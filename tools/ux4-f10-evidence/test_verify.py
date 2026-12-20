@@ -241,6 +241,10 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             v.verify_files(self.folder, checksum, TOOL)
         self.reject("0" * 64)
+        self.report["source"] = "windows-edge"
+        with self.assertRaisesRegex(ValueError, "test-only screenshot"):
+            v.verify_files(self.folder, self.seal(), TOOL)
+        self.report["source"] = TEST_ONLY
         self.report["acceptance"] = "passed"
         self.reject()
 

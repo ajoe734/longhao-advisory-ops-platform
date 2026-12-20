@@ -369,6 +369,8 @@ def verify_files(folder, checksum, tool, *, source="windows-edge"):
         if name.endswith(".png"):
             raw = (folder / name).read_bytes()
             require(digest(raw) == files[name], f"digest mismatch: {name}")
+            if source == "windows-edge":
+                require(b"source\0offline-test-only" not in raw, "test-only screenshot")
             check_png(raw)
 
 

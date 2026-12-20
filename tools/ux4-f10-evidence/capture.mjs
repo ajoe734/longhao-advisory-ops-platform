@@ -202,18 +202,18 @@ async function exercise(context, data, save, image) {
   // occur after the fieldset locks and before the backend can answer.
   async function submit(step) {
     gate = { arrived: Promise.withResolvers(), release: Promise.withResolvers(), seen: false };
-    const choice = step === "bad" ? page.waitForResponse(r => r.url() === origin + selection) : null;
-    const response = page.waitForResponse(r => r.url() === origin + applications && r.request().method() === "POST");
     const timeout = setTimeout(() => gate.arrived.reject(new Error("missing POST")), 30000);
     try {
-      await keyboard.press("Enter");
+      const [request, choice] = await Promise.all([
+        gate.arrived.promise,
+        step === "bad" ? page.waitForResponse(r => r.url() === origin + selection) : null,
+        keyboard.press("Enter"),
+      ]);
       if (choice) {
-        const result = await choice;
-        const request = result.request();
-        record("selection", { status: result.status(), actor: actor(request), path: selection,
-          body: request.postDataJSON(), ifMatch: request.headers()["if-match"], handoff: (await result.json()).handoff_id });
+        const selected = choice.request();
+        record("selection", { status: choice.status(), actor: actor(selected), path: selection,
+          body: selected.postDataJSON(), ifMatch: selected.headers()["if-match"], handoff: (await choice.json()).handoff_id });
       }
-      const request = await gate.arrived.promise;
       await page.locator(".screen fieldset:disabled").waitFor();
       await page.getByText("模型選擇已確認 · " + request.postDataJSON().handoff_id, { exact: true }).waitFor();
       const busy = await page.evaluate(() => window.f10Sample("preceding"));
@@ -223,6 +223,7 @@ async function exercise(context, data, save, image) {
         await lookup.click();
         await shot("moved");
       }
+      const response = page.waitForResponse(r => r.request() === request);
       gate.release.resolve();
       const result = await response;
       const received = performance.now();
@@ -275,11 +276,10 @@ async function exercise(context, data, save, image) {
   const roles = name === "desk" ? ["member-a", "sales", "member-b", "contract-operator"] : ["member-a"];
   for (const role of roles) {
     const path = applications + "/" + id;
-    const pending = page.waitForResponse(r => r.url() === origin + path && r.request().method() === "GET"
-      && actor(r.request()) === role);
-    if (role === "member-a") await page.reload();
-    else await page.goto(origin + "/admin/?as=" + role + "#/applications/" + id);
-    const res = await pending;
+    const [res] = await Promise.all([
+      page.waitForResponse(r => r.url() === origin + path && r.request().method() === "GET" && actor(r.request()) === role),
+      role === "member-a" ? page.reload() : page.goto(origin + "/admin/?as=" + role + "#/applications/" + id),
+    ]);
     const body = await res.json();
     if (res.status() === 200) await progress.getByText("草稿", { exact: true }).waitFor();
     else await page.getByText(new RegExp(body.code)).first().waitFor();
