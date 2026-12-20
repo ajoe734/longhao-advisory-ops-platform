@@ -1,6 +1,6 @@
 # UX5-KPI-DEV-13 · S21.4 跨頁來源成本
 
-接回 UX5-KPI 的 UI-21 `/crm/funnel` 與 UI-30 `/finance/revenue`，共用 AnalyticsWorkbench 的單期與雙期來源核對。保留 DEV-12 #308 與原卡候選。基準與同步時的 origin/dev 均為 `723698e80e39266ba5c0df249bea68774b44b00f`。無前輪退修。
+接回 UX5-KPI 的 UI-21 `/crm/funnel` 與 UI-30 `/finance/revenue`，共用 AnalyticsWorkbench 的單期與雙期來源核對。保留 DEV-12 #308 與原卡候選。基準與同步時的 origin/dev 均為 `723698e80e39266ba5c0df249bea68774b44b00f`。首輪送審記錄如下，PR #316 退修見末節。
 
 ## 版本與重現
 
@@ -48,3 +48,22 @@ git diff --check origin/dev...HEAD
 以上定稿結果各退出 0，Node 三批共 798 過，Python 33 過，0 敗、0 略過、0 取消。未計入重複執行。CI 專屬的 Chrome 測試本機未註冊。
 
 過程中 A 在 8b76de84 首次加比較案例時誤按「套用」，47 過、1 敗，退出 1。改按正式「比較同口徑群組」後單項及整檔通過。B 首次預設堆積上限執行時 Node 在成本第 507 例後耗盡記憶體，兩檔共 582 過、1 檔中斷，退出 1。調整記憶體與檔案並行數後整批重跑。D 首次缺 PYTHONPATH，3 檔收集失敗，退出 2。補齊模組路徑後全過。
+
+## PR #316 · Codex 首輪獨審退修
+
+基準 `723698e80e39266ba5c0df249bea68774b44b00f`，退回候選 `08495182315928c4bd1b696831853148f8cde846`。同卡追加以下證據，保留原測試與 DEV-12 歷史。
+
+| 觸發與驗收 | 原始碼依據與修正 | 可重跑結果 |
+| --- | --- | --- |
+| 客服主管有來源權限但無財務權限 | apps/api/src/modules/analytics/domain.py 的 service_cost_per_customer.detail_roles 包含 service_supervisor，ECON_ROLES 僅財務。service.py 的 AnalyticsService.view 產生 can_drill=true、can_view_economics=false，records 在摘要統計後依角色過濾。原 usePeriod 把整個 costConflict 放在財務成功條件內。 | 下方 F 在修前測試提交 `aa57337bfe4d64e3546f5eb58dc293efb54a232d` 使用退回版產品碼，退出 1，4 過、4 敗、0 略過。兩入口各 20 + 20 筆，120 與 99.99 對完整 guided_member 100 均仍顯示 20 筆，找不到重新核對按鈕。 |
+| 超額、完整少一分、持續拒算與安全重讀 | AnalyticsWorkbench.tsx 的 usePeriod 沿用 useCostEvidence.records。checkCosts 回傳 unchecked 時直接比對摘要、群組與互異明細。已授權財務載入中保留待核對狀態。僅已授權且 ready 才傳財務資料，比對鏈別、幣別及分攤來源版本。PeriodDetails 依權限提示重讀。 | F 在 `44a89916dd4e084506f743646a9b05f1eec077b1` 退出 0，8 過、0 敗、0 略過。矛盾時隱藏 2.5 元與來源，查資料缺口仍阻擋。按重新核對成本後再取摘要與兩頁，恢復顯示。 |
+| 合法子集及權限隔離 | A 的 samples 使用正式 service-supervisor 身分。50 筆時最後 10 筆限定 finance_operator，只授權 40 筆合計 80。完整性依摘要觀測與可歸屬 ID，未使用末頁或授權 total。 | F 兩入口完整 100 與 40/50 對照修前後皆可讀。所有客服主管案例零 service-economics 請求。矛盾限合成 GET 改分子，兩種反例均經 AnalyticsRecordResult schema 檢查。 |
+
+```bash
+# F
+node --test --test-name-pattern='service supervisor' tests/modules/analytics/ux5-cost-pagination.test.mjs
+# G
+(cd apps/admin && node_modules/.bin/tsc --noEmit -p tsconfig.app.json && node_modules/.bin/tsc --noEmit -p tsconfig.node.json)
+```
+
+測試準備期間，bdfcb717 的 Python fixture 讀不到 size，退出 1。6673c902 將參數置於 facts 後提早 return，50 筆對照缺失，2 過、6 敗，退出 1。aa57337b 移出迴圈後才採計上述重現。版本同上，Node v22.23.5、Python 3.12.3。
