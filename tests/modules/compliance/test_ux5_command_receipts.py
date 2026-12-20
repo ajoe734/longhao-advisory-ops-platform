@@ -381,38 +381,43 @@ def test_target_revision_requires_frozen_fields_even_when_snapshots_agree(platfo
         assert accepted["kind"] == "accepted"
         rows = [row for _, _, row in _receipt_snapshots(runtime.store, record)]
 
-        def check(field, value=missing, *, sides=rows):
+        def check(*, sides=rows, **changes):
             with monkeypatch.context() as patch:
                 for row in sides:
-                    if value is missing:
-                        patch.delitem(row, field)
-                    else:
-                        patch.setitem(row, field, copy.deepcopy(value))
+                    for field, value in changes.items():
+                        if value is missing:
+                            patch.delitem(row, field)
+                        else:
+                            patch.setitem(row, field, copy.deepcopy(value))
                 if _lookup_record(service, record) != {"kind": "unknown"}:
-                    defect = "missing" if value is missing else "replaced"
-                    unexpected.append((op, version, field, defect, len(sides)))
+                    unexpected.append((op, version, list(changes), len(sides)))
             assert _lookup_record(service, record) == accepted
 
-        check("created_at")
-        check("created_at", "2000-01-01T00:00:00Z", sides=rows[:1])
+        check(created_at=missing)
+        check(created_at="2000-01-01T00:00:00Z", sides=rows[:1])
         if op == POLICY_DECIDE:
             for field in ("change_summary", "applicability", "system_impact", "filing_note"):
-                check(field, "不同的制度提案")
+                check(**{field: "不同的制度提案"})
             for field in ("document_evidence", "training_evidence", "filing_receipt"):
-                check(field)
-                check(field, {**rows[0][field], "sha256": "0" * 64})
-            check("filing_receipt", None)
+                check(**{field: missing})
+                check(**{field: {**rows[0][field], "sha256": "0" * 64}})
+            check(filing_receipt=None)
         else:
-            check("title", "另一份素材")
-            check("channel", "print")
-            check("content", "兩份快照同時替換")
-            check("content_evidence")
+            check(title="另一份素材")
+            check(channel="print")
+            check(content="兩份快照同時替換")
+            check(content_evidence=missing)
+            # An internally consistent attachment from another revision still
+            # cannot prove this command's original revision digest.
+            first = record[-1]["versions"][0]
+            check(content=first["content"], content_evidence=first["content_evidence"])
             evidence = rows[0]["content_evidence"]
             for field, value in (("sha256", "0" * 64), ("asset_id", "invalid"), ("label", "")):
-                check("content_evidence", {**evidence, field: value})
+                check(content_evidence={**evidence, field: value})
+            check(content_evidence={**evidence, "unexpected": "field"})
             # The material digest binds the bytes but excludes asset identity and label.
-            check("content_evidence", {**evidence, "asset_id": str(uuid4())}, sides=rows[:1])
-            check("content_evidence", {**evidence, "label": "另一個標籤"}, sides=rows[1:])
+            check(content_evidence={**evidence, "asset_id": str(uuid4())}, sides=rows[:1])
+            check(content_evidence={**evidence, "label": "另一個標籤"}, sides=rows[1:])
     assert not unexpected, str(unexpected)
 
 
