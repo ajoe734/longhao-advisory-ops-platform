@@ -157,11 +157,14 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence 
 function costConflict(summary: Metrics, data: Economics, chainTotals: ReadonlyMap<string, bigint>, page?: RecordPage) {
   const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
   if (!metric || metric.state === "restricted" || metric.state === "unavailable") return false;
+  // All five categories have been verified, even if reported totals disagree.
+  const allocated = [...chainTotals.values()].reduce((sum, amount) => sum + amount, 0n);
   return metric.groups.some(group => {
     if (group.state !== "complete") return false;
     // A returned chain can lack its displayed total even with complete allocations.
     const chain = data.chains.find(row => row.id === group.key);
     const numerator = costCents(group.numerator);
+    if (numerator !== null && numerator > allocated) return true;
     // Complete allocations cover omitted rows regardless of sample count.
     // A revenue gap can leave independent multi-sample groups without a finance row.
     if ((data.state === "complete" || chain || group.observations === 1) && Object.hasOwn(chainLabels, group.key) &&
