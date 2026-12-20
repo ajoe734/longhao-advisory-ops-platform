@@ -17,11 +17,12 @@ const id = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const actor = id(1), tenant = id(2), maker = id(3), materialId = id(4);
 const path = "/materials/" + materialId;
 const at = "2026-12-01T10:00:00Z";
-const asset = n => ({ asset_id: id(n), label: "合成附件", sha256: createHash("sha256").update(String(n)).digest("hex") });
+const asset = (n, content = String(n)) => ({ asset_id: id(n), label: "合成附件", sha256: createHash("sha256").update(content).digest("hex") });
+// Fixed revision hashes from service.py::_digest on the _revise / _propose inputs.
 const draft = {
-  revision: 1, revision_sha256: "a".repeat(64), state: "draft", title: "合成素材",
+  revision: 1, revision_sha256: "b4b681a40afc06ef955eced37d814e012ad945e3f38307238f1afdba8213a2a4", state: "draft", title: "合成素材",
   created_by: actor, created_at: at, purpose: "event", audience: "members", channel: "event",
-  source_ref: "event-1", content: "合成內文", content_evidence: asset(7), service_scope: "existing_services",
+  source_ref: "event-1", content: "合成內文", content_evidence: asset(7, "合成內文"), service_scope: "existing_services",
   decisions: [], submitted_at: null, effective_at: null,
 };
 function material(row, version, action) {
@@ -60,7 +61,8 @@ async function mount(t, scenario = submit) {
     if (init.headers.get("Authorization") !== user.authorization) return new Response(null, { status: 403 });
     if (url === "/internal/platform/world/assets") {
       uploads.push(JSON.parse(init.body));
-      return Response.json(asset(10 + uploads.length), { status: 201 });
+      const content = scenario.fields?.content ? uploads.at(-1).content : undefined;
+      return Response.json(asset(10 + uploads.length, content), { status: 201 });
     }
     if (url === lookup) {
       queries.push({ method: init.method, body: JSON.parse(init.body), cache: init.cache,
@@ -117,7 +119,8 @@ test("SUBMIT identical newer aggregate cannot confirm the original key", async t
 // Fixed CREATE vector from uuid.uuid5(http._MATERIAL_NAMESPACE, tenant:actor:uc18:<id(99)>).
 const created = "a7a4fefe-9751-5701-a38a-1e44a1abc9d8";
 const fields = { title: "送出原稿", source_ref: "event-2", content: "合成版本二" };
-const savedDraft = { ...draft, ...fields, content_evidence: asset(11) };
+const savedDraft = { ...draft, ...fields, content_evidence: asset(11, fields.content),
+  revision_sha256: "7df94de302dfc509a596bcbbe7a55661dd6e128d1732d6d9f58c446d20b49b66" };
 const decision = { decision: "approve", reason: "原始理由", evidence: "合成覆核附件" };
 const record = { decision: "approve", reason: decision.reason, evidence: asset(11), actor_id: actor, at };
 const submitted = { ...draft, state: "submitted", created_by: maker, submitted_at: at };
@@ -125,7 +128,8 @@ const approved = { ...submitted, state: "approved", decisions: [record], effecti
 const scope = "model_signal_subscription";
 const selector = { service_scope: scope, document: "contract" };
 const version = { ...selector, change_summary: "原制度", applicability: "適用範圍", system_impact: "影響",
-  filing_note: "送件", revision: 1, revision_sha256: "b".repeat(64), created_at: at, created_by: maker, effective_at: null,
+  filing_note: "送件", revision: 1, revision_sha256: "ab825693742a406e936f9de41ae6fbe1f2e65a35de241ac11026218669591d39",
+  created_at: at, created_by: maker, effective_at: null,
   state: "submitted", document_evidence: asset(6), training_evidence: asset(7), filing_receipt: null, decision: null };
 function board(v, row, actions = []) {
   return { version: v, allowed_actions: actions,
@@ -140,7 +144,7 @@ const create = { operation: "create_compliance_material", role: "marketing", rou
 const revise = { operation: "revise_compliance_material", role: "marketing", route: path + "/versions",
   label: "建立補正版", fields, uploads: 1, view: material(draft, 1, "revise_compliance_material"),
   saved: () => ({ ...material(draft, 2), versions: [{ ...draft, state: "superseded" },
-    { ...savedDraft, revision: 2, revision_sha256: "d".repeat(64) }] }) };
+    { ...savedDraft, revision: 2, revision_sha256: "337db5bbee71706370321f2e260ec5be2b784fd64c60125b72a63430a063df8e" }] }) };
 const decide = { operation: "decide_compliance_material", role: "compliance_reviewer", route: path + "/decisions",
   label: "提交覆核決定", fields: decision, uploads: 1, view: material(submitted, 2, "decide_compliance_material"),
   saved: () => material(approved, 3) };
@@ -163,6 +167,7 @@ const propose = { operation: "propose_compliance_policy", role: "compliance_revi
   fields: { summary: version.change_summary, applicability: version.applicability, impact: version.system_impact,
     filing_note: version.filing_note, document: "合成文件", training: "訓練", filing: "回執" },
   saved: () => board(2, { ...version, created_by: actor, document_evidence: asset(11),
+    revision_sha256: "11c11482ba67237c07ae5fd83ae209327a57f543fd26a3e02965b984e45fc758",
     training_evidence: asset(12), filing_receipt: asset(13) }) };
 const policyDecide = { operation: "decide_compliance_policy", role: "compliance_supervisor", policy: true,
   route: "/policies/decisions", label: "提交制度覆核", uploads: 1, view: board(2, version, ["decide_compliance_policy"]),
@@ -293,6 +298,50 @@ test("an accepted label cannot substitute for the exact command, original payloa
   for (const response of [{ kind: "accepted" }, { ...proof, receipt: null }, { ...proof, result: null }]) {
     await stillUnknown(ui, () => Response.json(response));
   }
+  assert.equal(ui.uploads.length, 1);
+});
+
+for (const [name, scenario, corrupt] of [
+  ["missing content", submit, result => { delete result.versions[0].content; }],
+  ["substituted content", decide, result => { result.versions[0].content = "回傳機密"; }],
+  ["different frozen channel", withdraw, result => { result.versions[0].channel = "website"; }],
+  ["wrong use ID", use, result => { result.uses[0].id = id(42); }],
+  ["unexpected policy reference", use, result => { result.uses[0].policy_versions = [{}]; }],
+  ["missing applicability", policyDecide, result => { delete result.lines[0].versions[0].applicability; }],
+  ["changed training evidence", policyDecide, result => { result.lines[0].versions[0].training_evidence = asset(31); }],
+]) {
+  test("frozen evidence rejects " + name + " before any current read", async t => {
+    const ui = await mount(t, scenario);
+    const proof = structuredClone(accepted(scenario, ui.posts[0]));
+    ui.model.current = scenario.saved();
+    corrupt(proof.result);
+    await stillUnknown(ui, () => Response.json(proof));
+    assert.equal(ui.uploads.length, scenario.uploads);
+  });
+}
+
+test("frozen evidence requires each policy document exactly once for a new service use", async t => {
+  const row = { ...priorApproval, service_scope: scope,
+    revision_sha256: "f84ad520cc177ab7c945119540724081089f74518a96cdabd87d9faab06d475a" };
+  const refs = ["contract", "disclosure", "internal_control", "business_plan_v25"].map((document, i) =>
+    ({ document, revision: i + 1, revision_sha256: asset(20 + i).sha256 }));
+  const scenario = { ...use, view: material(row, 3, use.operation),
+    saved: () => ({ ...material(row, 4), uses: [
+      { ...use.saved().uses[0], revision_sha256: row.revision_sha256, policy_versions: refs },
+    ] }) };
+  const ui = await mount(t, scenario);
+  const proof = accepted(scenario, ui.posts[0]);
+  ui.model.current = scenario.saved();
+  for (const invalid of [[], [...refs.slice(1), refs[1]], [{ ...refs[0], revision: 0 }, ...refs.slice(1)],
+    [{ ...refs[0], revision_sha256: "invalid" }, ...refs.slice(1)]]) {
+    const bad = structuredClone(proof);
+    bad.result.uses[0].policy_versions = invalid;
+    await stillUnknown(ui, () => Response.json(bad));
+  }
+  ui.model.lookup = () => Response.json(proof);
+  await ui.click("查詢原筆");
+  await until(() => ui.text().includes("原命令已確認提交"));
+  assert.equal(ui.posts.length, 1);
   assert.equal(ui.uploads.length, 1);
 });
 
