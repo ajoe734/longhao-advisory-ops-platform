@@ -17,7 +17,7 @@ const [bundle] = await require("vite").build({
 const script = bundle.output.find(item => item.type === "chunk").code;
 
 const cutoff = "2026-12-20T03:30:00.123456Z";
-const identities = ["finance-operator", "delivery-operator"].map((key, i) => ({
+const identities = ["finance-operator", "delivery-operator", "service-supervisor"].map((key, i) => ({
   key, label: key, group: "合成測試", roles: [key.replace("-", "_")], actor_type: "human",
   actor_id: "00000000-0000-4000-8000-00000000000" + i, authorization: "Bearer synthetic-" + key,
 }));
@@ -53,37 +53,45 @@ class Costs(MockFacts):
             return d
         r = next(row for row in d.samples if row.group == "guided_member")
         return replace(d, samples=tuple(replace(r, id=f"sample-{i:02}", denominator=Decimal(1),
-            numerator=Decimal(100)/size, detail_roles=None if i < 40 else frozenset({"service_supervisor"}),
+            numerator=Decimal(100)/size, detail_roles=None if i < 40 else frozenset({hidden_role}),
             evidence=(source("active_service_customer", f"customer-{i:02}", START), r.evidence[2+i%5]))
             for i in range(size)))
 
-p = PERSONAS_BY_KEY["finance-operator"].principal()
-facts = Costs(str(p.tenant_id))
-service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("${cutoff}"))
 args = ("2026-12-01", "2027-01-01", "mock_reconciliation", None)
 doc = yaml.safe_load(open("api/openapi.yaml"))
 def checked(name, value):
     Draft202012Validator({"components":doc["components"], "$ref":"#/components/schemas/Analytics"+name}).validate(value)
     return value
-out = {}
-for size in (40, 50):
-    overview = checked("Overview", service.view(p, *args))
-    pages = [service.records(p, "service_cost_per_customer", *args, None, offset, 20) for offset in (0,20)]
-    out[str(size)] = dict(overview=overview, economics=checked("Economics", service.economics(p, *args)),
-                          pages=[checked("RecordResult", page) for page in pages])
-    if size == 40:
-        over = json.loads(json.dumps(pages))
-        for page in over:
-            for row in page["records"]:
-                row["numerator"] = "3"
-            checked("RecordResult", page)
-        out["over"] = dict(out["40"], pages=over)
+def samples(actor, hidden_role):
+    p = PERSONAS_BY_KEY[actor].principal()
+    facts = Costs(str(p.tenant_id))
+    service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("${cutoff}"))
+    out = {}
+    for size in (40, 50):
+        overview = checked("Overview", service.view(p, *args))
+        pages = [service.records(p, "service_cost_per_customer", *args, None, offset, 20) for offset in (0,20)]
+        out[str(size)] = dict(overview=overview,
+            economics=checked("Economics", service.economics(p, *args)) if overview["can_view_economics"] else None,
+                              pages=[checked("RecordResult", page) for page in pages])
+        if size == 40:
+            over = json.loads(json.dumps(pages))
+            for page in over:
+                for row in page["records"]:
+                    row["numerator"] = "3"
+                checked("RecordResult", page)
+            out["over"] = dict(out["40"], pages=over)
+            short = json.loads(json.dumps(pages))
+            short[1]["records"][-1]["numerator"] = "2.49"
+            out["short"] = dict(out["40"], pages=[checked("RecordResult", page) for page in short])
+        return out
+out = samples("finance-operator", "service_supervisor")
+out["supervisor"] = samples("service-supervisor", "finance_operator")
 print(json.dumps(out))
 `], { env: { ...process.env, PYTHONPATH: ".:apps/api/src" }, encoding: "utf8" }));
 
-async function mount(t, route, data, finance) {
+async function mount(t, route, data, finance, identity = "finance-operator") {
   const { window } = new JSDOM('<div id="root"></div>', {
-    url: "https://example.invalid/admin/?as=finance-operator#" + route, runScripts: "outside-only", pretendToBeVisual: true,
+    url: "https://example.invalid/admin/?as=" + identity + "#" + route, runScripts: "outside-only", pretendToBeVisual: true,
   });
   t.after(() => window.close());
   const reads = [];
@@ -96,7 +104,7 @@ async function mount(t, route, data, finance) {
     const actor = identities.find(i => i.authorization === new Headers(init.headers).get("Authorization"))?.key;
     const params = Object.fromEntries(searchParams);
     if (pathname.startsWith("/api/v1/analytics/")) reads.push({ pathname, actor, ...params });
-    if (params.mode === "mock_reconciliation" && actor === "finance-operator") {
+    if (params.mode === "mock_reconciliation" && actor === identity) {
       if (pathname.endsWith("/metrics")) return Response.json(data.overview);
       assert.equal(params.as_of, data.overview.period.as_of);
       if (pathname.endsWith("/service-economics")) {
@@ -134,7 +142,7 @@ async function mount(t, route, data, finance) {
   change(".analytics select", "mock_reconciliation");
   await delay(0);
   button("套用").click();
-  await until(() => open() && (finance || ready()));
+  await until(() => open() && (!data.overview.can_view_economics || finance || ready()));
   await click("查看每戶服務成本來源");
   assert.equal(rows().length, 20);
   return { window, reads, change, click, button, rows, ready, conflict, amount, open, find };
@@ -305,3 +313,44 @@ test("rejected source version cannot enter evidence, retry keeps the valid first
   await v.click("重試");
   assert.ok(v.conflict(), "60 + 50 exceeds 100 after retry");
 });
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const scenario of ["over", "short", "40", "50"]) {
+    test(route + " service supervisor " + scenario, async t => {
+      const data = structuredClone(fixtures.supervisor[scenario]);
+      const metric = costMetric(data);
+      const group = metric.groups.find(g => g.key === "guided_member");
+      assert.equal(data.overview.can_view_economics, false);
+      assert.equal(metric.can_drill, true);
+      assert.equal(group.state, "complete");
+      assert.equal(Number(group.numerator), 100);
+      assert.equal(group.observations, scenario === "50" ? 50 : 40);
+      assert.equal(data.pages[1].total, 40);
+      assert.equal(data.pages[1].next_offset, null);
+      const v = await mount(t, route, data, undefined, "service-supervisor");
+      const noFinance = () => assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
+      await v.click("下一頁");
+      noFinance();
+      assert.deepEqual(v.reads.filter(r => r.offset).map(r => r.offset), ["0", "20"]);
+      if (scenario === "over" || scenario === "short") {
+        assert.ok(v.conflict(), "expected reread, visible rows " + v.rows()?.length);
+        assert.ok(!v.rows() && !v.open());
+        assert.doesNotMatch(v.find(".analytics table").textContent, /2\.5 元/);
+        v.button("查資料缺口").click();
+        await until(() => v.find('.analytics section[aria-label="資料缺口"]'));
+        assert.ok(v.conflict() && !v.open());
+        Object.assign(data, structuredClone(fixtures.supervisor[40]));
+        v.conflict().click();
+        await until(v.open);
+        assert.equal(v.reads.filter(r => r.mode === "mock_reconciliation" && r.pathname.endsWith("/metrics")).length, 2);
+        await v.click("查看每戶服務成本來源");
+        await v.click("下一頁");
+      }
+      assert.ok(!v.conflict() && v.open());
+      assert.equal(v.rows().length, 20);
+      assert.match(v.rows()[19].textContent, /customer-39/);
+      assert.match(v.find(".analytics table").textContent, scenario === "50" ? /2 元/ : /2\.5 元/);
+      noFinance();
+    });
+  }
+}
