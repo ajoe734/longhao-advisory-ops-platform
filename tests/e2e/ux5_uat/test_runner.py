@@ -77,7 +77,7 @@ def test_isolated_environment(monkeypatch):
     assert "LONGHAO_TEST_DATABASE_URL" not in env and "NODE_OPTIONS" not in env
 
 
-@pytest.mark.parametrize("screen", [receipt.SCREEN, "S16.2", "S15.1", "S07.1", "S21.2"])
+@pytest.mark.parametrize("screen", [receipt.SCREEN, "S16.2", "S15.1", "S07.1", "S17.3", "S21.2"])
 def test_missing_node_is_blocked(tmp_path, monkeypatch, screen):
     monkeypatch.setattr(run.shutil, "which", lambda _: None)
     rows = receipt.ledger(receipt.sources())
@@ -205,10 +205,10 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "prepare", lambda *args: None)
     monkeypatch.setattr(run, "fixture", fixture)
     monkeypatch.setattr(subprocess, "run", dispatch)
-    failures = {"matching", "service", "people", "delivery", "refund", "reconciliation", "recovery", "research"}
+    failures = {"matching", "service", "people", "delivery", "refund", "reconciliation", "recovery", "aml", "research"}
     commands = {}
     run.capture(repo, output, context, commands)
-    assert batches == [names - {"research"}, {"research"}]
+    assert batches == [names - {"aml", "research"}, {"aml"}, {"research"}]
     assert observed.index("refund") < observed.index("reconciliation") < observed.index("delivery") < observed.index("recovery")
     assert observed == [p.command for p in active]
     assert len(set(observed)) == len(active)
@@ -288,7 +288,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
     # A real assertion failure must outrank the unmapped rows even with --all.
-    for name in ("service", "people", "refund", "reconciliation", "delivery", "recovery", "research"):
+    for name in ("service", "people", "refund", "reconciliation", "delivery", "recovery", "aml", "research"):
         probe, = [p for p in active if p.command == name]
         path = tmp_path / f"{probe.evidence_stem}.json"
         failed = json.loads(json.dumps(traces[name]))

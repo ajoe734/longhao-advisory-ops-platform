@@ -1080,16 +1080,92 @@ class ServiceWorld:
                             for a in after.audit_events[offset:]])
 
 
+class AmlWorld:
+    """Use the native M04 composition and start observation only after drafting."""
+
+    def __init__(self, directory):
+        from longhao_platform.http import create_app
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from modules.aml_cft import filing
+        from modules.aml_cft.synthetic_filing import SyntheticFilingProvider
+
+        # The native-entry helpers import their local pytest conftest by name.
+        previous = sys.modules.pop("conftest", None)
+        sys.path.insert(0, str(Path("tests/modules/aml_cft").resolve()))
+        try:
+            from test_ux5_filing_composition import _actors, _bootstrap_m04, _open_case
+        finally:
+            sys.path.pop(0)
+            sys.modules.pop("conftest", None)
+            if previous is not None:
+                sys.modules["conftest"] = previous
+
+        composed = _bootstrap_m04()
+        self.repository = composed.repository
+        self.provider = composed.filing_provider
+        self.store = composed.runtime.store
+        self.actors = [PERSONAS_BY_KEY[key] for key in ("aml-officer", "sales")]
+        receipt.require(composed.tenant_id == receipt.TENANT and type(self.provider) is SyntheticFilingProvider
+                        and composed.runtime.config.environment == "test", "synthetic AML fixture required")
+        actors = _actors(composed.tenant_id)
+        actors["officer"] = replace(actors["officer"], actor_id=str(self.actors[0].id))
+        self.identifier, asset, _ = _open_case(composed, actors)
+        for i in (1, 2):
+            composed.service.command_aml_filing(
+                actors["officer"], self.identifier,
+                dict(action="draft", content=f"合成受限申報紀錄 {i}", restricted_evidence_ids=[asset]),
+                expected_version=i, idempotency_key=f"uat-draft-{i}")
+        self.app = create_app(composed.runtime)
+        self.before = self.repository.snapshot()
+        self.counts = self.facts(self.before)
+        key = (receipt.TENANT, self.identifier)
+        self.history = dict(version=self.before.cases[key].version,
+                            revisions=[filing.detail(row) for row in self.before.filings[key]])
+        self.http = []
+        self.writes = 0
+        (directory / "aml-subject.json").write_text(json.dumps(dict(id=self.identifier)), encoding="utf-8")
+
+    def facts(self, state):
+        return dict(outbox=len(state.outbox), commands=len(state.idempotency), receipts=len(state.filing_receipts),
+                    platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()),
+                    submissions=len(self.provider.submissions), lookups=len(self.provider.lookups))
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+        from starlette.responses import Response
+
+        if scope["type"] == "http":
+            if scope["method"] != "GET":
+                self.writes += 1
+                return await Response(status_code=405)(scope, receive, send)
+            if scope["path"].startswith("/api/"):
+                auth = Headers(scope=scope).get("authorization")
+                actor = next(((p.key, str(p.id)) for p in self.actors if auth == p.authorization), (None, None))
+                return await observe_http(self.app, scope, receive, send, actor, self.http)
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        after = self.repository.snapshot()
+        count = len(self.before.audit_events)
+        return dict(binding=binding, id=self.identifier, history=self.history, http=self.http, writes=self.writes,
+                    before=self.counts, after=self.facts(after),
+                    unchanged=replace(after, audit_events=after.audit_events[:count]) == self.before,
+                    audits=[dict(correlation=a.correlation_id, actor=a.actor_id, action=a.action, tenant=a.tenant_id,
+                                 subject=a.aggregate_id, version=a.aggregate_version, result=a.result)
+                            for a in after.audit_events[count:]])
+
+
 def build_worlds(directory):
     from contextlib import ExitStack
     from unittest.mock import patch
 
     names = {probe.command for probe in receipt.PROBES.values()
              if probe.world and (directory / f"{probe.command}-binding.json").is_file()}
-    if "research" in names:
-        receipt.require(names == {"research"}, "research requires an isolated fixture")
-        preview = ResearchWorld(directory)
-        return preview, {"research": preview}
+    for name, factory in (("research", ResearchWorld), ("aml", AmlWorld)):
+        if name in names:
+            receipt.require(names == {name}, f"{name} requires an isolated fixture")
+            isolated = factory(directory)
+            return isolated, {name: isolated}
     with ExitStack() as setup:
         if "catalog" in names:
             from modules import catalog

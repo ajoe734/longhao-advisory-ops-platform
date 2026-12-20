@@ -36,9 +36,9 @@ def test_one_candidate_job_without_path_routing():
         assert commands.count(entry) == 1
     assert all("continue-on-error" not in s for s in JOB["steps"])
     assert "if" not in STEPS["pair"]
-    # S00.1 and S21.2 use the hosted pair entry. S07.1 and S15.1 use the authorized browser CLI.
+    # S00.1 and S21.2 use the hosted pair entry. S07.1, S15.1 and S17.3 use the authorized browser CLI.
     # CI runs their offline tests with the rest of the suite.
-    assert receipt.PROBES.keys() - set(BROWSER_STEPS.values()) == {receipt.SCREEN, "S07.1", "S15.1", "S21.2"}
+    assert receipt.PROBES.keys() - set(BROWSER_STEPS.values()) == {receipt.SCREEN, "S07.1", "S15.1", "S17.3", "S21.2"}
     for script in ("run.py", "receipt.py"):
         assert commands.count(f"{SUITE}/{script}") == len(BROWSER_STEPS)
     for name, screen in BROWSER_STEPS.items():
