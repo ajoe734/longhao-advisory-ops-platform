@@ -2152,9 +2152,13 @@ def profile_read(history, step, http, original, seen):
     subject = history["latest"]["id"] if registration else step["entry"].split("/")[-1]
     path = f"/api/v1/legendflow/registrations/{subject}" if registration else f"/api/v1/customers/{subject}/360"
     if denied:
+        problem_id = http["body"]["correlation_id"]
+        require(str(UUID(problem_id)) == problem_id and problem_id not in seen and original["audit_ids"] == [],
+                "wrong M01 refusal")
+        seen.add(problem_id)
         body = dict(type="https://problems.example.invalid/m01/forbidden", title="Forbidden", status=403,
-                    detail="staff role is not allowed for this operation", instance="urn:longhao:correlation:" + cid,
-                    code="forbidden", correlation_id=cid, retryable=False, field_errors=[], current_version=None)
+                    detail="staff role is not allowed for this operation", instance="urn:longhao:correlation:" + problem_id,
+                    code="forbidden", correlation_id=problem_id, retryable=False, field_errors=[], current_version=None)
     elif registration:
         body = dict(history["latest"], allowed_actions=["request_legendflow_correction"], open_corrections=[])
     else:
@@ -2169,7 +2173,10 @@ def profile_read(history, step, http, original, seen):
             and original["correlation"] == cid and original["sha256"] == canonical(http), "wrong M01 GET")
     seen.add(cid)
     if not denied:
-        return dict(actor=PROFILE_ACTORS[actor], correlation=cid, tenant=TENANT, result="succeeded",
+        audit_id, = original["audit_ids"]
+        require(str(UUID(audit_id)) == audit_id and audit_id not in seen, "wrong M01 audit ID")
+        seen.add(audit_id)
+        return dict(actor=PROFILE_ACTORS[actor], correlation=audit_id, tenant=TENANT, result="succeeded",
                     subject=subject, version=version,
                     action="m01.get_legendflow_registration" if registration else "m01.get_customer_360")
 
@@ -2190,7 +2197,7 @@ def profile_observations(world, context, checks):
                 and same(check["before"], checks[0]["before"])
                 and same([check["read_requests"], check["write_requests"], check["external_requests"]], [size, 0, 0]),
                 "wrong profile reads or interval")
-        steps = list(profile_steps(history, check["http"][-1]["correlation"]))
+        steps = list(profile_steps(history, check["http"][-1]["body"]["correlation_id"]))
         require(same(check["steps"], steps), "wrong profile screen or identity")
         last = start
         for j, (step, http) in enumerate(zip(steps, check["http"], strict=True), i * size):

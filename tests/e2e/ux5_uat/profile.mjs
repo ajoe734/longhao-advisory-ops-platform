@@ -111,7 +111,7 @@ async function observe(page, trace, check, actors, subject) {
       check.screenshots[phase] = digest(await page.screenshot({ path, mask: [page.locator(".identity")] }));
     }
     assert.deepEqual(observation, phase === "denied" ? { ...subject.steps.at(-1), view: { ...subject.steps.at(-1).view,
-      alert: subject.steps.at(-1).view.alert + http.correlation } } : subject.steps[check.steps.length - 1]);
+      alert: subject.steps.at(-1).view.alert + http.body.correlation_id } } : subject.steps[check.steps.length - 1]);
   }
 
   const current = customer(latest.customer_id);

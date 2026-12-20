@@ -1092,8 +1092,11 @@ class ReadOnlyWorld:
             if scope["path"].startswith("/api/"):
                 auth = Headers(scope=scope).get("authorization")
                 actor = next(((p.key, str(p.id)) for p in self.actors if auth == p.authorization), (None, None))
-                return await observe_http(self.app, scope, receive, send, actor, self.http)
+                return await self.observe(scope, receive, send, actor)
         await self.app(scope, receive, send)
+
+    async def observe(self, scope, receive, send, actor):
+        await observe_http(self.app, scope, receive, send, actor, self.http)
 
     def evidence(self, binding):
         after = self.repository.snapshot()
@@ -1217,6 +1220,14 @@ class ProfileWorld(ReadOnlyWorld):
         self.writes = 0
         (directory / "profile-subject.json").write_text(
             json.dumps(dict(self.history, steps=list(receipt.profile_steps(self.history)))), encoding="utf-8")
+
+    async def observe(self, scope, receive, send, actor):
+        # Platform middleware replaces M01's correlation header. Bind the
+        # independently generated M01 audit ID to this exact serial exchange.
+        offset = self.repository.read(lambda state: len(state.audit_events))
+        await super().observe(scope, receive, send, actor)
+        self.http[-1]["audit_ids"] = self.repository.read(
+            lambda state: [event.correlation_id for event in state.audit_events[offset:]])
 
     def facts(self, state):
         return dict(customers=len(state.customers), registrations=len(state.registrations),
