@@ -234,6 +234,8 @@ def cases(*, rls):
     ]:
         statements.append(reject(label, insert("internal_audit.population", population, **change), code))
 
+    extra_scope = dict(tenant_id=plan["tenant_id"], plan_id=plan["id"], source_type="invoice", subject_id=UUID(int=999))
+    changed_original = insert("internal_audit.sample", samples[1], source_type="invoice", subject_id=UUID(int=999))
     statements += [
         reject("retroactive proof", insert("internal_audit.population", population, plan_id=OTHER_PLAN,
                                           approval_record_id=UUID(int=907), selection_version=2),
@@ -265,9 +267,13 @@ def cases(*, rls):
         verify("first capture committed independently", "SELECT count(*) = 1 FROM internal_audit.sample_capture"),
         reject("premature lock", advance(3, "evidence_ready") + seal +
                insert("internal_audit.sample_lock", lock, lock_version=4), "23503"),
+        reject("two originals on one version", next_original + next_capture, message="capture order"),
         advance(3),
+        reject("scope extended after approval", insert("internal_audit.scope", extra_scope) + changed_original +
+               next_capture, message="invalid original"),
         reject("original missing its binding", next_original, message="unbound original"),
-        next_original, next_capture, "COMMIT;", begin, advance(4, "evidence_ready"), seal,
+        next_original, next_capture, "COMMIT;", begin, advance(4, "evidence_ready"),
+        reject("seal without matching lock", seal, message="unbound seal"), seal,
     ]
     for label, change, code in [
         ("foreign actor", dict(locked_by=FOREIGN_ACTOR), "23503"),
