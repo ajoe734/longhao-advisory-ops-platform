@@ -79,3 +79,62 @@ ux5-snapshot-consistency.test.mjs，將 import.meta.url 固定為原檔 URI，
 保留收入、下鑽原分層及刷新後恢復。此為記憶體診斷，未修改授權外檔案。
 待 Supervisor 擴充 write_scopes 後落實，重跑原始 Python 入口、node --test、
 pytest 及新 SHA 的 CI。未交審，未合併。
+
+## PR #289 接續修復與兩項 CI 失敗
+
+原分支共同基準仍為 `ca89fd8075b9b8302b6e776c6f1e85a732fd9359`。本輪 fetch 時
+origin/dev 為 `c44a74a8701ef60a3271608b1cba25d7db6c3bfe`，未改寫分支。
+本機、遠端與 PR 舊 head 均為 `ebfe89190a10fe1276d3600b5af2eb260f16a505`。
+[run 50558047228 / job 156001892993](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50558047228/job/156001892993)
+的 head、delivery/receipt.json 的 product_sha 和 tool_sha 均為此版本。
+
+### 第 17 步 S08.1 Chrome
+
+下載 [artifact 17337373962](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50558047228/artifacts/17337373962)
+核對 delivery/receipt.json SHA256 為
+`fd584ae17bb87881f256fc49afc735bd77699f4e211fccdbc1d73722cadcdbc5`，與日誌相同。
+delivery.json 顯示 1280、1440 通過，1600 在 publication 階段讀兩次、未記入第一個 step，
+截圖為「正在載入發布監控…」。tests/e2e/ux5_uat/delivery.mjs:322 只保存 interaction，
+未保留例外堆疊。依下列資料定位第一個不成立的斷言為 visit:161 的
+`assert.ok((await request.allHeaders()).authorization === actor.authorization)`。
+
+- 前兩個寬度各有五筆送達 ASGI 的 GET（另一次由瀏覽器中止）。
+  delivery-world.json 的 http[10] 是 1600 第一筆，早於 failure 日誌，http[11] 在該日誌後。
+- 以 TestClient(create_app(PlatformRuntime.bootstrap())) 匿名 GET
+  `/api/v1/publications?limit=50` 得 401 AUTHENTICATION_REQUIRED。依 run.py 的 observe_http
+  取 actor、actor_id、etag 均為 null，method 為 GET，path 為上述相對 URL，status 為 401，
+  correlation 與回應 body.correlation_id 均用 http[10].correlation。
+  receipt.canonical(record) 等於 http[10].sha256
+  `46c319ed3f3ce481e26964044a583ea3b66c64515c9caf3362cd4a66b56324d2`（比對退出 0）。
+- App.tsx 的 useDevIdentity 非同步載入，moduleReady 可在 identity 仍為 null 時掛載畫面，
+  shell/runtime.ts 的 authorizedFetch 此時不加身分。visit:156 依 URL 取首個回應，
+  GET 符合第 160 行，匿名請求無法符合第 161 行的 service-agent 身分。
+  此為依封存資料還原的啟動時序問題。未修改 S08.1 探針、授權或 App，未在 VM 啟動瀏覽器。
+
+### 第 21 步 KPI DOM
+
+舊版 CI 日誌與本機均顯示 workbench_fixtures:162 的 ANALYTICS_GROUP_NOT_FOUND。
+沿用本文件開頭 export 的環境（未設 PYTHONPATH 時無法匯入 qa）。
+修復版本 `4c710d8c9ce00c4a9598b470c7a27688b14d23e4` 依上述兩點替換 fixture，
+兩份畸形回應各自複製 original。正式服務拒算、test_ux5_cost_completeness.py
+的失效分層 404、前端負向斷言與 OpenAPI 驗證均保留。
+
+```bash
+python3 tests/modules/analytics/test_ux5_snapshot_consistency.py </dev/null
+node --test --test-name-pattern='allocation basis: blank(Version|Id)' tests/modules/analytics/ux5-snapshot-consistency.test.mjs
+node --test tests/modules/analytics/ux5-snapshot-consistency.test.mjs
+```
+
+Python 入口由退出 1 變為 0。Node v22.23.5 兩條皆退出 0，具名 2/2，
+完整 75/75（第 54、55 項為 blankVersion、blankId），無跳過。
+
+同版 Python 3.12.3 合併執行回歸時中斷（退出 143），拆開重跑如下。
+兩組皆退出 0，合計 97 passed、0 failed、0 skipped，僅既有 Starlette 棄用警告。
+
+```bash
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/analytics/     # 75 passed, 106.96s
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs qa/test_ux_v4_analytics.py  # 22 passed, 151.33s
+```
+
+本輪只變更 fixture 及本文件。git diff --check 通過。含文件的 PR head、
+必要 CI 及 Antigravity 獨審以原生狀態與 PR #289 同 SHA 記錄為準。
