@@ -165,7 +165,7 @@ async function observe(page, trace, check, actors) {
   }
 }
 
-async function viewport(browser, trace, actors, width) {
+export async function viewport(browser, trace, actors, width) {
   const { binding } = trace;
   const context = await browser.newContext({ viewport: { width, height: 900 }, locale: "zh-TW",
     timezoneId: "Asia/Taipei", serviceWorkers: "block", acceptDownloads: false });

@@ -234,3 +234,91 @@ def test_fixture_refuses_extra_reads_and_writes(tmp_path, observations):
         world = app.evidence(context)
     assert world["unexpected_reads"] == 3 and world["writes"] == 1 and world["http"] == []
     assert world["unchanged"] and world["before"] == world["after"]
+
+
+@pytest.mark.parametrize("method,path,allowed", [
+    ("GET", None, True),
+    ("GET", "/favicon.ico", True),
+    ("GET", "/favicon.ico?other=1", False),
+    ("POST", "/favicon.ico", False),
+    ("GET", "https://other.invalid/favicon.ico", False),
+    ("GET", "/api/v1/compliance/service-gates", False),
+    ("GET", "/api/v1/compliance/policies?other=1", False),
+    ("GET", "/internal/platform/world", False),
+])
+def test_viewport_observe_and_route(tmp_path, observations, method, path, allowed):
+    """Stub browser events and effect reads only. Exercise the probe's own route and HTTP capture."""
+    _, _, trace, _ = observations
+    script = r"""
+    import assert from "node:assert/strict";
+    import { readFileSync } from "node:fs";
+    import { viewport } from "./tests/e2e/ux5_uat/compliance.mjs";
+    const {binding, entry, sample, method, path, allowed} = JSON.parse(readFileSync(0, "utf8"));
+    const {http, steps, width} = sample;
+    const origin = process.argv[2];
+    const actor = i => ({key: http[i].actor, actor_id: http[i].actor_id, authorization: "sample-" + http[i].actor});
+    const actors = {actor: actor(0), sales: actor(2), admin: {authorization: "sample-admin"}};
+    globalThis.fetch = async url => {
+      assert.ok(["/internal/platform/world", "/internal/platform/outbox"].includes(new URL(url).pathname));
+      return Response.json({tenant_id: binding.tenant_id, assets: [], pending_retries: [], items: [], relayed_events: 0});
+    };
+    let route, current, index = 0;
+    const decisions = [];
+    async function dispatch(url, verb = "GET") {
+      const request = {url: () => url, method: () => verb};
+      await route({request: () => request, continue: () => decisions.push(true), abort: () => decisions.push(false)});
+      return request;
+    }
+    const locator = {
+      locator: () => locator, getByRole: () => locator, getByText: () => locator, filter: () => locator,
+      inputValue: () => current.actor, getAttribute: () => "true", count: () => 0,
+      click() {}, waitFor() {}, selectOption() {}, boundingBox: () => ({y: 0, height: 10}),
+      evaluate: fn => fn.name === "readPolicy" ? steps[1] : "",
+    };
+    const page = {
+      ...locator, setDefaultTimeout() {}, on() {}, goto() {}, url: () => origin + entry,
+      evaluate: () => ({width, height: 900, brands: [{brand: "Google Chrome"}]}),
+      screenshot: async () => Buffer.from("offline"),
+      async waitForResponse(matches) {
+        current = http[index++];
+        const request = await dispatch(origin + current.path);
+        request.allHeaders = () => ({authorization: "sample-" + current.actor});
+        const response = {
+          request: () => request, url: request.url, status: () => current.status, json: () => current.body,
+          headers: () => ({"x-actor-id": current.actor_id, "x-tenant-id": binding.tenant_id,
+                           "x-correlation-id": current.correlation, etag: current.etag}),
+        };
+        assert.ok(matches(response));
+        return response;
+      },
+    };
+    const context = {
+      routeWebSocket() {}, route(pattern, handler) { route = handler; }, close() {},
+      async newPage() {
+        if (path) await dispatch(new URL(path, origin).href, method);
+        return page;
+      },
+    };
+    const trace = {binding, entry, checks: []};
+    await viewport({newContext: () => context}, trace, actors, width);
+    const [check] = trace.checks;
+    if (path) assert.equal(decisions.shift(), allowed);
+    if (allowed) {
+      assert.deepEqual(check.http, http);
+      assert.deepEqual(check.steps, steps);
+      assert.equal(check.read_requests, 4);
+      assert.deepEqual(decisions, [true, true, true, true]);
+      assert.equal(check.result, "PASS");
+    } else {
+      assert.equal(check.result, "FAIL");
+      assert.equal(check.stage, "effects");
+      assert.equal(check.write_requests, Number(method !== "GET"));
+      assert.equal(check.external_requests, Number(new URL(path, origin).origin !== origin));
+      assert.equal(process.exitCode, 1);
+      process.exitCode = 0;
+    }
+    """
+    payload = dict(binding=trace["binding"], entry=trace["entry"], sample=trace["checks"][0],
+                   method=method, path=path, allowed=allowed)
+    subprocess.run(["node", "--input-type=module", "-e", script, "stub", "https://app.invalid", str(tmp_path)],
+                   input=json.dumps(payload), text=True, check=True, cwd=receipt.ROOT, timeout=15)
