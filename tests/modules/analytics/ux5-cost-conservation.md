@@ -253,3 +253,7 @@ node --test --test-name-pattern='unit cost (group|parent)' tests/modules/analyti
 | 1．12 敗。親帶 313.33 / 2 只改 value 成 2497.5、0、156.66，或 / 3 報 104.443334，父層 800.01 / 5 報 999，MetricRows 的 Value 仍顯示。財務晚到時先開親帶明細仍未擋住 | apps/api/src/modules/analytics/service.py 的 summarize 與 domain.py 的 decimal_wire 對應 unitCostIssue。以整分及正整數戶數用 BigInt 核對六位小數、平手取偶，只顯示原始值。costConflict 拒算，缺口指出每戶成本與分子戶數不符，遮蔽成本、貢獻及明細，保留認列 5,800。重讀 156.665 可再開 313.33 / 2。104.443333 與 9.791562 通過，9.791563 被擋。 |
 | 2a．4 敗。總來源 50，父值或收入缺口省略鏈的分組缺分子，仍顯示 2,497.5 元 | api/openapi.yaml 的 AnalyticsMetric 與分組允許空值。usePeriod 給 MetricRows、AnalyticsComparison 與 AnalyticsDataGaps 的 costDisplay 將缺證列標為不可計算，保留來源與缺口。50 與 -50 仍可核對，未提供的金額不填零。 |
 | 2b．10 敗。缺分子或同時缺親帶鏈額抹去全表，真零亦受影響。缺分母仍列數字，缺 value 在金額處列完整 | costConflict 只用可用分子核對鏈額與 observed 明細，保留分子、頁小計與來源版本限制。下鑽仍見獨立證據，總額 800.01、另兩鏈 248.35、238.33、貢獻 4,999.99 可見。缺鏈額保留破折號，已核實零額仍列 0。零戶及 0.5 戶不列每戶成本。 |
+
+定稿沿用本文第 155–174 行命令，全部退出 0。analytics ux5 全套 536 過、0 敗、0 略過，涵蓋 10/999、正常與零分攤、收入缺口下獨立 153.33、暫估、明細與版本矛盾、重讀及權限切換。另跑專測 356 過、0 敗、0 略過，2,189 份回應經 test_ux5_snapshot_consistency.py 檢查符合 OpenAPI。兩份 tsconfig 的 tsc、Vite 8.3.8 write:false 與 git diff --check 通過。
+
+交審前 origin/dev `2bb295a138696cceedfc9bafd0a9d7270c44284f` 相對共同基準只動 matching 與 tests/e2e/ux5_uat，PR 可合併。實作定稿後只補本文件，完整候選 SHA 依本文開頭命令及 handoff 核對。無樣式、授權、契約、migration 或正式設定變動。依 VM 限制未啟動服務、瀏覽器、PG 或外部整合。待 Codex 同 SHA 獨審、必要 CI 與合併，兩入口回接 UX5-KPI 正式來源及營運外驗。
