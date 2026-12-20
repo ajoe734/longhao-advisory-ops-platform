@@ -380,7 +380,7 @@ test("UI-23 sends one versioned release through a same-customer refresh and rend
   assert.doesNotMatch(main.textContent, /處理中|釋出成功/);
 });
 
-test("UI-23 handles a 412 internally without reporting success or automatically retrying", async t => {
+test("P3 UI-23 blocks another click on the rejected version after a 412", async t => {
   const result = Promise.withResolvers();
   const { reads, posts } = await transfers(t, row => page([row]), result.promise);
   await choose(first);
@@ -394,6 +394,12 @@ test("UI-23 handles a 412 internally without reporting success or automatically 
   assert.doesNotMatch(main.textContent, /釋出成功|已釋出|處理中/);
   assert.deepEqual(reads, [poolPath, historyPath(first)]);
   assert.equal(posts.length, 1);
+  const disabled = release().disabled;
+  const canReload = !!button("重載與檢視差異");
+  await act(async () => release().click());
+  assert.deepEqual({ disabled, canReload, versions: posts.map(post => post.headers.get("If-Match")) },
+    { disabled: true, canReload: true, versions: ['"3"'] });
+  assert.doesNotMatch(main.textContent, /private detail/);
 });
 
 test("unmounting UI-23 before a late release response leaves the next screen alone", async t => {
@@ -409,3 +415,26 @@ test("unmounting UI-23 before a late release response leaves the next screen alo
   assert.deepEqual(reads, [poolPath, historyPath(first)]);
   assert.equal(posts.length, 1);
 });
+
+for (const [id, status] of [["P1", 412], ["P2", 201]]) {
+  test(`${id} UI-23 ignores a former customer's late POST ${status}`, async t => {
+    const response = Promise.withResolvers();
+    const { reads, posts } = await transfers(t, row => page([row]), response.promise);
+    await choose(first);
+    act(() => release().click());
+    await choose(second);
+    assert.match(main.textContent, /sales-b/);
+    assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(second)]);
+    outside.focus();
+    await act(async () => response.resolve(status === 201
+      ? Response.json({ id: "entry-a" }, { status })
+      : Response.json({ ...problem, status, code: "stale_version", current_version: 4, correlation_id: "old-a" }, { status })));
+    assert.equal(document.activeElement, outside);
+    assert.equal(posts.length, 1);
+    assert.match(main.textContent, /sales-b/);
+    assert.doesNotMatch(main.textContent, /sales-a|private detail|old-a|stale_version|尚未確認/);
+    assert.equal(main.querySelector(".action-error"), null);
+    assert.ok(!release().disabled);
+    assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(second)]);
+  });
+}
