@@ -80,10 +80,13 @@ for (const [name, submit] of [["form submits", submitDirectly], ["clicks", () =>
     assert.equal(run.mock.callCount(), 1);
     assert.deepEqual(run.mock.calls[0].arguments, [policy.policy_version, first + "+08:00"]);
     assert.ok(field().disabled && button().disabled);
+    assert.equal(field().form.getAttribute("aria-busy"), "true");
+    assert.doesNotMatch(main.textContent, /尚未試算/);
     act(submitDirectly);
     await act(async () => pending.resolve());
     assert.equal(run.mock.callCount(), 1);
     assert.ok(!field().disabled && !button().disabled);
+    assert.equal(field().form.getAttribute("aria-busy"), "false");
     assert.equal(main.querySelector('[role="status"]'), null);
   });
 }
@@ -93,6 +96,7 @@ test("pending preview retains the submitted version and Taipei time through edit
   const run = t.mock.fn(async () => {});
   run.mock.mockImplementationOnce(() => pending.promise);
   const { render } = preview(t, run);
+  const initialValue = field().value; // datetime-local can normalize whole seconds to .000.
   act(() => button().click());
   assert.equal(button().disabled, true);
   enter(later);
@@ -100,14 +104,14 @@ test("pending preview retains the submitted version and Taipei time through edit
   render({ kind: "ready", value: newer });
   act(submitDirectly);
   assert.equal(version(), policy.policy_version);
-  assert.equal(field().value, first);
+  assert.equal(field().value, initialValue);
   const status = main.querySelector('[role="status"]').textContent;
   assert.match(status, /預演中/);
   assert.ok(status.includes(policy.policy_version) && status.includes(first + "+08:00"));
   await act(async () => pending.resolve());
   assert.equal(run.mock.callCount(), 1);
   assert.equal(version(), newer.policy_version);
-  assert.equal(field().value, first);
+  assert.equal(field().value, initialValue);
   enter(later);
   await act(async () => button().click());
   assert.deepEqual(run.mock.calls[1].arguments, [newer.policy_version, later + ":00+08:00"]);
@@ -118,12 +122,13 @@ test("a rejected callback lets the user correct the time and submit explicitly",
   const run = t.mock.fn(async () => {});
   run.mock.mockImplementationOnce(() => pending.promise);
   preview(t, run);
+  const initialValue = field().value;
   act(submitDirectly);
   await act(async () => pending.reject(new Error("private detail")));
   assert.equal(run.mock.callCount(), 1);
   assert.match(main.querySelector('[role="alert"]').textContent, /預演/);
   assert.doesNotMatch(main.textContent, /private detail|預演中|成功/);
-  assert.equal(field().value, first);
+  assert.equal(field().value, initialValue);
   assert.ok(!field().disabled && !button().disabled);
   enter(later);
   await act(async () => button().click());
