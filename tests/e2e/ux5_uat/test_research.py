@@ -132,7 +132,7 @@ def unsafe(check):
 
 
 @pytest.mark.parametrize("path,value", [
-    ("binding.tool_sha", "0"*40), ("binding.selected", []), ("before.state", "signed"),
+    ("binding.tool_sha", "0" * 40), ("binding.selected", []), ("before.state", "signed"),
     ("after.version", 3), ("before.version_number", 4), ("after.known_to_staff", True),
     ("after.requests", 1), ("after.signatures", 1), ("after.sessions", 1), ("after.publications", 1),
     ("after.jobs", 1), ("after.verified_reports", 1), ("after.report_commands", 1),
@@ -145,6 +145,7 @@ def unsafe(check):
 @pytest.mark.parametrize("failed", [False, True])
 def test_repository_evidence_required_even_on_failure(tmp_path, observations, path, value, failed):
     context, rows, trace, world, _ = deepcopy(observations)
+    world["binding"] = deepcopy(context)
     if failed:
         unsafe(trace["checks"][0])
         trace["result"] = "FAIL"

@@ -204,10 +204,11 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
         assert (output / f"{name}-world.json").read_text() == name
 
 
-def test_all_selected_share_one_receipt(tmp_path, monkeypatch):
+def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     """Replay HTTP checks in capture order. UI/PNG samples only test the format."""
     from fastapi.testclient import TestClient
     from test_receipt import sample, validate, write_json
+    from test_research import unsafe
 
     head = receipt.git("rev-parse", "HEAD").decode().strip()
     monkeypatch.setattr(sys, "argv", ["run.py", str(tmp_path), "--all", "--product-sha", head,
@@ -270,13 +271,18 @@ def test_all_selected_share_one_receipt(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
     # A real assertion failure must outrank the unmapped rows even with --all.
-    for name in ("service", "people", "refund", "delivery"):
+    for name in ("service", "people", "refund", "delivery", "research"):
         failed = json.loads(json.dumps(traces[name]))
         failed["result"] = "FAIL"
-        failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
+        if name == "research":
+            unsafe(failed["checks"][1])
+        else:
+            failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
         write_json(tmp_path / f"{name}.json", failed)
         failure = receipt.report(tmp_path, context, rows, selected, {**codes, name: 1})
-        assert failure["totals"]["FAIL"] == 1 and failure["totals"]["PASS"] == len(active) - 1
+        assert failure["totals"] == dict(FAIL=1, PASS=len(active) - 1, BLOCKED=len(rows) - len(active), NOT_RUN=0)
+        failed_row, = (row for row in failure["cases"] if row["result"] == "FAIL")
+        assert failed_row["test_id"] == f"{name}.mjs::{name}" and failed_row["evidence"]
         assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1
         write_json(tmp_path / f"{name}.json", traces[name])
     for command in codes:
