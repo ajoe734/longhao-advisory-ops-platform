@@ -129,3 +129,18 @@ node --test --test-reporter=spec --test-name-pattern='duplicate .* gap with' tes
 55c6f82f 及 12c96b99 的 C 均為 294 過、0 敗、0 略過，退出 0，含原 10/999、零與缺值、獨立多筆 153.33、非成本下鑽、來源版本與恢復。定稿依前段 node --input-type=module -e 方式攔截 A 的 Response.json，after 逐行送 test_ux5_snapshot_consistency.py，114 過、0 敗、0 略過，599 份回應均無 OpenAPI 錯誤，無 not ok，退出 0。上列雙 tsc --noEmit、Vite 8.3.8 write:false、git diff --check origin/dev...HEAD 均退出 0。
 
 本輪僅修改 AnalyticsWorkbench.tsx 與本驗收文件、同名 .test.mjs。交審提交只補本段證據，完整 SHA 由本文最後提交與 PR #308 handoff 核對。dev 前進到 499bd658389fab981535ce327860f20e2c9b5293，僅 matching 變動，保留原共同基準。無 API、授權、樣式、migration 或正式設定變更。VM 未啟動服務、瀏覽器、PG，未接外部供應商。待 Codex 同 SHA 獨審、必要 CI 與合併，正式成本政策、來源及外驗仍由 UX5-KPI 接回。
+
+## PR #308 Codex 退修，部分鏈超額與財務列重複
+
+相鄰候選 3a76e49a48afa98dc6b104aacfd66411bd1851c4 → 27e402599b7cae5b72ede1574eddd6f6f4f7242b，共同 dev 8f285fc20206c17a30b2dbddb85ffe47ddc134f4。測試提交 ec90095a80d7739bd456c398c99d0acaf7c7da48 仍為舊 App。雙入口以同名專測 mount 正式 App，jsdom 僅替換 GET，finance-operator 同快照。
+
+1. finance.otherVersion 移除親帶認列與財務列，標準組缺席或 unavailable，親帶 observations 為 2 或 null。AnalyticsWorkbench.tsx 的 usePeriod 已拒重複群組，但 costConflict 只限單組上界。module_facts.py、mock_facts.py 的 Sample 與 service.py summarize、economics 共用非負分攤。551.67 + 248.35 超過 800.01 一分，應隱藏兩組金額並允許重讀，保留獨立多筆觀測。
+2. 複製親帶列（金額相同或不同），或複製別鏈並清空親帶總額。摘要與明細同步取 revised，labor-v7 相同。checkCosts 在驗證 AnalyticsEconomics.allocations 前返回，usePeriod 與 AnalyticsComparison.tsx Source 放行 323.33 / 2。應保留重複提示，僅以完整同幣別五類唯一來源逐筆驗平後的分攤比對，不挑重複列。
+
+Node v22.23.5，以下第一行修前退出 1，36 過、20 敗、0 略過。第一項 8 敗顯示 275.835 元。第二項財務先到仍可下鑽 6 敗，後到仍保留明細 6 敗。
+
+```sh
+node --test --test-reporter=spec --test-name-pattern='551.67|duplicate (equal guided|without total|guided) gap' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-reporter=spec --test-name-pattern='revenue gap omitted' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-reporter=spec --test-name-pattern='duplicate' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```

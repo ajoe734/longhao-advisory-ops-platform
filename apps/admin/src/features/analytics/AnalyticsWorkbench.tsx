@@ -164,13 +164,19 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   const allChainsObserved = Object.keys(chainLabels).every(id =>
     metric.groups.some(group => group.key === id && group.state === "complete"));
   const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
+  // usePeriod rejects duplicate keys. Even a subset of distinct chains
+  // cannot consume more than the entire verified allocation.
+  let observed = 0n;
   return metric.groups.some(group => {
     if (group.state !== "complete") return false;
     // A returned chain can lack its displayed total even with complete allocations.
     const matches = data.chains.filter(row => row.id === group.key);
     const chain = matches.length === 1 ? matches[0] : undefined;
     const numerator = costCents(group.numerator);
-    if (allocated !== undefined && numerator !== null && numerator > allocated) return true;
+    if (allocated !== undefined && numerator !== null) {
+      if (Object.hasOwn(chainLabels, group.key)) observed += numerator;
+      if (numerator > allocated || observed > allocated) return true;
+    }
     const checkAllocation = data.state === "complete" || allChainsObserved || chain || group.observations === 1;
     if (chainTotals && checkAllocation && Object.hasOwn(chainLabels, group.key) &&
         numerator !== (chainTotals.get(group.key) ?? 0n)) return true;
