@@ -780,7 +780,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     assert.doesNotMatch(v.find(".analytics-table").textContent, /999 元/);
   });
 
-  for (const field of ["numerator", "denominator", "value", "both"]) {
+  for (const field of ["numerator", "denominator", "value", "both", "zero denominator", "fractional denominator"]) {
     test(route + " unit cost missing " + field, async t => {
       const snapshot = structuredClone(finance.otherVersion);
       const metric = snapshot.overview.metrics.find(m => m.id === "service_cost_per_customer");
@@ -789,7 +789,9 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
         guided.numerator = guided.value = null;
         const chain = snapshot.economics.chains.find(c => c.id === guided.key);
         chain.total_cost = chain.contribution = null;
-      } else guided[field] = null;
+      } else if (field === "zero denominator") guided.denominator = "0";
+      else if (field === "fractional denominator") guided.denominator = "0.5";
+      else guided[field] = null;
       const v = await mount(t, statement(), route, [], snapshot);
       await until(() => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800");
       const row = [...v.window.document.querySelectorAll(".analytics-table li")]

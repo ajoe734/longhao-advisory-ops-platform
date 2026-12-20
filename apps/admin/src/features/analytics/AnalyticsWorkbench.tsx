@@ -174,7 +174,7 @@ function unitCostIssue(row: Summary) {
 function costDisplay<T extends Summary>(row: T, hasGroups: boolean) {
   const issue = unitCostIssue(row);
   if (!issue) return row;
-  const gap = issue === "missing" ? "每戶服務成本缺少有效的分子、戶數或金額。" : "每戶服務成本與分子、戶數不符。";
+  const gap = issue === "missing" ? "每戶服務成本缺少有效的分子、戶數或金額。" : "成本來源不一致，每戶服務成本與分子、戶數不符。";
   return { ...row, value: null, state: hasGroups ? "segmented" : "unavailable", gaps: [...row.gaps, gap] };
 }
 
@@ -188,7 +188,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   // Complete segmentation identifies each chain even if revenue gaps suppress
   // finance rows. A partial, multi-sample observation can be independent.
   const allChainsObserved = Object.keys(chainLabels).every(id =>
-    metric.groups.some(group => group.key === id && group.state === "complete"));
+    metric.groups.some(group => group.key === id && group.state === "complete" && isAmount(group.numerator)));
   const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
   function conflictsWithChain(key: string, numerator: bigint, single: boolean, observedTotal = 0n) {
     const matches = data.chains.filter(row => row.id === key);
