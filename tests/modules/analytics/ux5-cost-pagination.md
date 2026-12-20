@@ -36,3 +36,15 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q $D/test_ux5_{cost_completeness,co
 npm --prefix apps/admin run typecheck
 git diff --check origin/dev...HEAD
 ```
+
+| 檢查 | 執行版本 | 結果 |
+| --- | --- | --- |
+| A | bb67b661，含兩個原反例 | 48 過 |
+| B | bb67b661，DEV-12 成本守恆 570 例、快照 75 例 | 645 過 |
+| C | 8b76de841c7e63890063bd842ab9080c66329809，與定稿的差異僅 A 的比較按鈕選取及本文 | 105 過 |
+| D | 4c97eb27，正式碼與定稿相同 | 33 過，Starlette TestClient 棄用警告 1 |
+| E | 4c97eb27 型別、提交後再查差異 | 通過 |
+
+以上定稿結果各退出 0，Node 三批共 798 過，Python 33 過，0 敗、0 略過、0 取消。未計入重複執行。CI 專屬的 Chrome 測試本機未註冊。
+
+過程中 A 在 8b76de84 首次加比較案例時誤按「套用」，47 過、1 敗，退出 1。改按正式「比較同口徑群組」後單項及整檔通過。B 首次預設堆積上限執行時 Node 在成本第 507 例後耗盡記憶體，兩檔共 582 過、1 檔中斷，退出 1。調整記憶體與檔案並行數後整批重跑。D 首次缺 PYTHONPATH，3 檔收集失敗，退出 2。補齊模組路徑後全過。
