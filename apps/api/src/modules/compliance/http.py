@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_world import existing_world
-from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
+from longhao_platform.types import Command, PlatformError, Principal, Request as PlatformRequest
 
 from .service import (
     COMMAND_ACTORS, CREATE, DECIDE, GATE_READER, MATERIAL, MATERIAL_COMMANDS, POLICY, POLICY_COMMANDS,
@@ -98,6 +98,15 @@ def _response(body: dict, status: int = 200, replayed: bool | None = None) -> JS
     return JSONResponse(body, status_code=status, headers=headers)
 
 
+def _read_response(body: dict, actor: Principal) -> JSONResponse:
+    # Bind recovery to the verified reader, who may differ from the material's creator.
+    response = _response(body)
+    response.headers["X-Actor-Id"] = str(actor.actor_id)
+    response.headers["X-Tenant-Id"] = str(actor.tenant_id)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def register(runtime) -> None:
     router = APIRouter(prefix="/compliance", tags=["M14"])
     service = ComplianceService(runtime, SyntheticEvidencePort(existing_world(runtime)))
@@ -163,7 +172,8 @@ def register(runtime) -> None:
 
     @router.get("/materials", operation_id="list_compliance_materials")
     def list_materials(request: Request, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
-        return service.queue(principal(request), cursor, limit)
+        actor = principal(request)
+        return _read_response(service.queue(actor, cursor, limit), actor)
 
     @router.post("/materials", status_code=201, operation_id=CREATE)
     async def create_material(request: Request):
@@ -171,7 +181,8 @@ def register(runtime) -> None:
 
     @router.get("/materials/{material_id}", operation_id="get_compliance_material")
     def get_material(request: Request, material_id: UUID):
-        return _response(service.material(principal(request), material_id))
+        actor = principal(request)
+        return _read_response(service.material(actor, material_id), actor)
 
     @router.post("/materials/{material_id}/versions", status_code=201, operation_id=REVISE)
     async def revise_material(request: Request, material_id: UUID):
@@ -191,7 +202,8 @@ def register(runtime) -> None:
 
     @router.get("/policies", operation_id="get_compliance_policies")
     def get_policies(request: Request):
-        return _response(service.policies(principal(request)))
+        actor = principal(request)
+        return _read_response(service.policies(actor), actor)
 
     @router.post("/policies/versions", status_code=201, operation_id=PROPOSE)
     async def propose_policy(request: Request):
