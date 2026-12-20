@@ -46,6 +46,8 @@ node --test --test-reporter=spec --test-name-pattern="highest authorized version
 | 上列 TypeScript 與 Vite | `ca39fe7e` 退出 0。Vite 仍提示主 JS 超過 500 kB |
 | `node --test --test-concurrency=2 --test-reporter=spec tests/modules/compliance/ux5-*.test.mjs` | `ca39fe7e` 85 過，0 敗，0 略過，退出 0。收據 54、命令恢復 15、撤回影響 8、制度適用 8 |
 | `node --test --test-reporter=spec apps/admin/tests/foundation.test.mjs` 及文末 DEV-4 互通 probe | `cf242e3b` 分別 107／107、11／11，退出 0。之後只補收據測試與本文 |
+| 沿用文末 `pytest` 命令執行 `tests/modules/compliance/` 與 `qa/test_ux_v4_compliance.py` | `cf242e3b` 啟動，39 過，0 敗，0 略過，退出 0。既有 OpenTelemetry 和 Starlette httpx 棄用警告各一。未改 Python、資料表或 migration |
+| 文末三項契約、文件及公開倉庫檢查，另執行 `git diff --check origin/dev...HEAD` 並逐筆 `git show --format= --check` | `d20eda45ffb0f478c755041fc5dc8583b2c5e0a3` 的三項檢查皆退出 0。240 個操作、407 個 schema、64 個事件，查原 HTTP 仍未登錄。全 PR 八檔均在派工範圍內，差異檢查退出 0 |
 | 獨審與 CI | 交接後由 Codex2 和 GitHub bus 核對新候選。首輪證據及下列本機結果均不替代同版獨審、CI、合併與母卡營運驗收 |
 
 ## 查原條件和驗收對照
