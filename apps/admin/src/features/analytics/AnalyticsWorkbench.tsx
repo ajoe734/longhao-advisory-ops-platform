@@ -102,6 +102,10 @@ function checkCosts(authorized: boolean, result: Load<Economics>): { checked: Co
   // verified category, but an absent display value must stay unavailable.
   const differs = (value: Amount | undefined, expected: bigint) => isAmount(value) && costCents(value) !== expected;
   const chainTotals = new Map<string, bigint>();
+  for (const { id } of data.chains) {
+    if (chainTotals.has(id)) return { checked: "allocationGap", mismatch: `${chainLabels[id]} · 鏈別重複` };
+    chainTotals.set(id, 0n);
+  }
   const categories = new Map<string, { total: bigint; shares: Map<string, bigint> }>();
   for (const row of data.allocations) {
     const allocation = verifiedAllocation(row);
@@ -350,20 +354,20 @@ function ServiceEconomics({ view }: { view: PeriodResult }) {
     <Gaps gaps={data.gaps} />
     <div className="analytics-table"><table>
       <thead><tr><th scope="col">項目</th><th scope="col">全體</th>
-        {data.chains.map((chain) => <th scope="col" key={chain.id}>{chainLabels[chain.id]}</th>)}</tr></thead>
+        {data.chains.map((chain, index) => <th scope="col" key={index}>{chainLabels[chain.id]}</th>)}</tr></thead>
       <tbody>
         {Object.entries(flowLabels).map(([key, label]) => <tr key={key}>
           <th scope="row">{label}</th><td>{amount(ledgerVerified ? data.consolidated[key] : null)}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(ledgerVerified ? chain.flows[key] : null)}</td>)}
+          {data.chains.map((chain, index) => <td key={index}>{amount(ledgerVerified ? chain.flows[key] : null)}</td>)}
         </tr>)}
         {Object.entries(costLabels).map(([key, label]) => <tr key={key}>
           <th scope="row">{label}</th><td>{amount(trusted(state, data.cost_totals[key]))}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.costs[key]))}</td>)}
+          {data.chains.map((chain, index) => <td key={index}>{amount(trusted(state, chain.costs[key]))}</td>)}
         </tr>)}
         <tr><th scope="row">總服務成本</th><td>{amount(trusted(state, data.total_cost))}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.total_cost))}</td>)}</tr>
+          {data.chains.map((chain, index) => <td key={index}>{amount(trusted(state, chain.total_cost))}</td>)}</tr>
         <tr><th scope="row">服務貢獻</th>
-          {contributions.map(({ id, value }) => <td key={id}>{value ?? labels.unavailable}</td>)}</tr>
+          {contributions.map(({ value }, index) => <td key={index}>{value ?? labels.unavailable}</td>)}</tr>
       </tbody>
     </table></div>
     <details><summary>財務紀錄與分攤依據</summary>
