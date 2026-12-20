@@ -162,9 +162,9 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: ReadonlyMa
     // A returned chain can lack its displayed total even with complete allocations.
     const chain = data.chains.find(row => row.id === group.key);
     const numerator = costCents(group.numerator);
-    // Without a finance row, only the adapters' single-sample group has a
-    // direct allocation basis. Never backfill the missing display amount.
-    if ((chain || group.observations === 1) && Object.hasOwn(chainLabels, group.key) &&
+    // Complete allocations cover omitted rows regardless of sample count.
+    // A revenue gap can leave independent multi-sample groups without a finance row.
+    if ((data.state === "complete" || chain || group.observations === 1) && Object.hasOwn(chainLabels, group.key) &&
         numerator !== (chainTotals.get(group.key) ?? 0n)) return true;
     if (isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost)) return true;
     if (page?.metric !== metric.id) return false;
