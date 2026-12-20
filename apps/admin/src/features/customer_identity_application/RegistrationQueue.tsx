@@ -23,6 +23,7 @@ type Request = {
   filters: Pick<RegistrationQuery, "state" | "hasOpenCorrection">;
   cursors: string[];
   restarted?: boolean;
+  previous?: { api: M01Api; at: string; content: string };
 };
 
 // Remount before paint even when a new login reuses the same client.
@@ -39,6 +40,7 @@ function Queue({ api, customerId, onOpen }: Props) {
   useLayoutEffect(() => {
     let current = true;
     setResult({ kind: "loading" });
+    const { filters, restarted } = request;
     api.listLegendFlowRegistrations({ ...filters, customerId, cursor }).then(page => {
       if (current) setResult({ kind: "ready", value: page });
     }, error => {
@@ -51,18 +53,23 @@ function Queue({ api, customerId, onOpen }: Props) {
       }
     });
     return () => { current = false; };
-  }, [api, customerId, request]);
+  }, [api, customerId, request, cursor]);
 
   const first = (next: Request["filters"]) => setRequest({ filters: next, cursors: [] });
   const go = (next: string[]) => setRequest({ filters, cursors: next });
   const page = result.kind === "ready" ? result.value : undefined;
   const next = page?.next_cursor;
+  const previous = request.previous?.api === api ? request.previous : undefined;
+  const refresh = () => setRequest({
+    filters, cursors: [],
+    previous: page ? { api, at: localTime(page.as_of), content: `本頁 ${page.items.length} 筆` } : undefined,
+  });
   return <section className="m01-panel m01-stack" aria-label="網站註冊收件">
     <h2>網站註冊收件</h2>
     <div className="worklist-controls">
       <label>來源檢核狀態
         <select name="state" value={filters.state ?? ""} onChange={event =>
-          first({ ...filters, state: event.target.value as RegistrationQuery["state"] || undefined })}>
+          first({ ...filters, state: (event.target.value || undefined) as RegistrationQuery["state"] })}>
           <option value="">全部狀態</option>
           {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
@@ -73,13 +80,14 @@ function Queue({ api, customerId, onOpen }: Props) {
           <option value="">不限</option><option value="true">有</option><option value="false">無</option>
         </select>
       </label>
-      <button type="button" onClick={() => first(filters)}>更新清單</button>
+      <button type="button" onClick={refresh}>更新清單</button>
     </div>
     {restarted && result.kind !== "denied" && <p role="status">收件清單已變更，已捨棄舊分頁並重新查詢首頁。</p>}
     {result.kind === "loading" && <StatePanel kind="loading" title="載入網站註冊收件" />}
     {result.kind === "denied" && <StatePanel kind="denied" title="無權限查看網站註冊收件" reference={result.correlationId ?? "M01"} />}
     {result.kind === "error" && <StatePanel kind="failed" title="註冊收件清單載入失敗"
-      reference={result.problem.correlation_id} retry={() => go(cursors)} />}
+      reference={result.problem.correlation_id} previous={result.problem.status === 503 ? previous : undefined}
+      retry={() => setRequest({ filters, cursors, previous })} />}
     {page && (page.items.length === 0
       ? <StatePanel kind="empty" scope="網站註冊收件" updated={localTime(page.as_of)} clear={() => first({})} />
       : <>
