@@ -34,7 +34,7 @@ function line(document, service_scope = scope, state = "returned") {
     responsible_role: "contract_supervisor", company_status: "TBD", versions: [row] };
 }
 
-async function mount(t) {
+async function mount(t, projected = true) {
   const { window } = new JSDOM(html, { url: "https://example.invalid/admin/?as=checker#/compliance",
     runScripts: "outside-only", pretendToBeVisual: true });
   const identities = ["checker", "other"].map((key, i) => ({ key, label: key, group: "合成",
@@ -59,7 +59,7 @@ async function mount(t) {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M14", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
     const actor = identities.find(item => item.authorization === init.headers.get("Authorization"));
-    const headers = { "X-Actor-Id": actor.actor_id, "X-Tenant-Id": tenant };
+    const headers = projected ? { "X-Actor-Id": actor.actor_id, "X-Tenant-Id": ui.tenant ?? tenant } : {};
     if (url === "/api/v1/compliance/materials") return Response.json({ items: [], next_cursor: null }, { headers });
     if (url !== "/api/v1/compliance/policies") return new Response(null, { status: 404 });
     ui.reads++;
@@ -112,4 +112,134 @@ test("同版重新載入只還原提案及覆核文字", async t => {
     .map(name => ui.field(name).value), ["", "新影響", "新說明", "", "", ""]);
   assert.equal(ui.field("decision", 2).value, "return");
   assert.equal(ui.field("evidence", 2).value, "");
+});
+
+test("取消保留所有控制項，沒有重查", async t => {
+  const ui = await mount(t);
+  ui.leave = false;
+  ui.edit("summary", "草案");
+  ui.edit("reason", "理由", 2);
+  ui.edit("decision", "approve", 2);
+  ui.edit("evidence", "附件", 2);
+  ui.button("重新載入").click();
+  await delay(30);
+  assert.deepEqual([ui.prompts, ui.reads, ui.field("summary").value, ui.field("reason", 2).value,
+    ui.field("decision", 2).value, ui.field("evidence", 2).value], [1, 1, "草案", "理由", "approve", "附件"]);
+});
+
+test("503 後重試同版恢復，無重複提示", async t => {
+  const ui = await mount(t);
+  ui.edit("summary", "保留");
+  ui.edit("reason", "理由", 2);
+  ui.status = 503;
+  await ui.reload(0);
+  await until(() => ui.find('.compliance-workspace [role="alert"]'));
+  ui.status = 200;
+  await ui.reload();
+  assert.deepEqual([ui.field("summary").value, ui.field("reason", 2).value, ui.prompts, ui.reads],
+    ["保留", "理由", 1, 3]);
+});
+
+test("同範圍兩文件及跨範圍同名文件重排後各自恢復，首版提案可清除", async t => {
+  const ui = await mount(t);
+  ui.board.lines[3].versions = [];
+  await ui.reload();
+  ui.edit("summary", "契約");
+  ui.edit("summary", "揭露", 1);
+  ui.edit("summary", "另一服務", 3);
+  const lines = ui.board.lines;
+  [lines[0], lines[1]] = [lines[1], lines[0]];
+  await ui.reload();
+  const summaries = () => [0, 1, 3].map(index => ui.field("summary", index).value);
+  assert.deepEqual(summaries(), ["揭露", "契約", "另一服務"]);
+  ui.edit("summary", "", 3);
+  await ui.reload();
+  assert.deepEqual(summaries(), ["揭露", "契約", ""]);
+});
+
+for (const [name, change] of [
+  ["制度總版前進", board => board.version++],
+  ["文件版前進", board => board.lines.forEach(line => line.versions[0].revision++)],
+  ["文件摘要改變", board => board.lines.forEach(line => line.versions[0].revision_sha256 = "b".repeat(64))],
+]) {
+  test(name + "不恢復舊決定、證據及文字", async t => {
+    const ui = await mount(t);
+    ui.edit("summary", "舊提案");
+    ui.edit("reason", "舊理由", 2);
+    ui.edit("decision", "approve", 2);
+    ui.edit("evidence", "舊附件", 2);
+    change(ui.board);
+    await ui.reload();
+    assert.deepEqual([ui.field("summary").value, ui.field("reason", 2).value,
+      ui.field("decision", 2).value, ui.field("evidence", 2).value], ["原文", "", "return", ""]);
+  });
+}
+
+test("撤回覆核權限再授權不回填，仍可編輯的提案保留", async t => {
+  const ui = await mount(t);
+  ui.edit("summary", "保留");
+  ui.edit("reason", "不得保留", 2);
+  ui.board.allowed_actions = [propose];
+  await ui.reload(3);
+  assert.equal(ui.find('.compliance-form [name="reason"]'), null);
+  ui.board.allowed_actions.push(decide);
+  await ui.reload();
+  assert.deepEqual([ui.field("summary").value, ui.field("reason", 2).value], ["保留", ""]);
+});
+
+test("403 後重新授權不回填", async t => {
+  const ui = await mount(t);
+  ui.edit("summary", "敏感");
+  ui.status = 403;
+  await ui.reload(0);
+  await until(() => ui.find('[data-state="denied"]'));
+  ui.status = 200;
+  await ui.reload();
+  assert.equal(ui.field("summary").value, "原文");
+});
+
+test("切換同角色帳號再切回不復現", async t => {
+  const ui = await mount(t);
+  ui.edit("summary", "敏感");
+  ui.edit("reason", "敏感", 2);
+  await ui.reload();
+  assert.equal(ui.field("summary").value, "敏感");
+  for (const key of ["other", "checker"]) {
+    const select = ui.find(".identity select");
+    select.value = key;
+    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+    await ui.open();
+    assert.deepEqual([ui.field("summary").value, ui.field("reason", 2).value], ["原文", ""]);
+  }
+  assert.equal(ui.reads, 4);
+});
+
+test("僅改核准選項或附件也提示，確認重查後不回填", async t => {
+  const ui = await mount(t);
+  ui.edit("decision", "approve", 2);
+  await ui.reload();
+  assert.equal(ui.field("decision", 2).value, "return");
+  ui.edit("training", "證據");
+  await ui.reload();
+  assert.equal(ui.field("training").value, "");
+  await ui.reload();
+  assert.deepEqual([ui.prompts, ui.reads], [2, 4]);
+});
+
+test("缺少伺服器身分投影時提示但不恢復", async t => {
+  const ui = await mount(t, false);
+  ui.edit("summary", "敏感");
+  await ui.reload();
+  assert.deepEqual([ui.prompts, ui.field("summary").value], [1, "原文"]);
+});
+
+test("同一登入的租戶標頭改變時拒絕，回到原租戶也不恢復", async t => {
+  const ui = await mount(t);
+  ui.edit("summary", "敏感");
+  ui.tenant = "10000000-0000-4000-8000-000000000002";
+  await ui.reload(0);
+  await until(() => ui.find('[data-state="denied"]'));
+  ui.tenant = tenant;
+  await ui.reload();
+  assert.equal(ui.field("summary").value, "原文");
 });

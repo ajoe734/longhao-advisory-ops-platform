@@ -76,8 +76,12 @@ export function leaveMaterial(api: ComplianceApi, id: string) {
 export function leaveEditors<T>(slot: Slot<T>, subject: string) {
   if (slot.attempt || !slot.editors) return true;
   const edits = Array.from(slot.editors.keys(), read => read());
-  if (edits.some(edit => edit.dirty) &&
-      !window.confirm(`有尚未送出的變更，確定離開${subject}？同版文字將暫存，選項與證據須重新填寫。`)) return false;
+  if (edits.some(edit => edit.dirty)) {
+    const notice = Array.from(slot.editors.values()).includes(undefined)
+      ? "無法核對登入身分，離開後須重新填寫。"
+      : "同版文字將暫存，選項與證據須重新填寫。";
+    if (!window.confirm(`有尚未送出的變更，確定離開${subject}？${notice}`)) return false;
+  }
   edits.forEach(edit => edit.save());
   return true;
 }
