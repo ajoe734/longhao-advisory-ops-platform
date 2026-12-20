@@ -194,3 +194,7 @@ node --test --test-name-pattern='parent excess|zero online' tests/modules/analyt
 | 40/39 超筆，金額相等或少一分 | costConflict 在去重並排除診斷後檢查 complete 父層的非空 observations。12 例全拒算，39 筆加一筆 999 元診斷仍可讀。 |
 | 缺席組 0 元但明示 1 戶 | 僅在 fullParent 已成立且 complete 組缺席時，沿用 customerCount 判斷有效正戶數。6 例全拒算。真零元戶的 39+1、授權 40/41、缺戶數與明示組筆數對照均通過。未拿授權 total、末頁或財務推定完整。 |
 | 雙入口雙角色及收合後財務晚到 | 第二頁觸發後隱藏單價、來源與下鑽，保留已認列收入 5,800，總成本為破折號、貢獻不可計算。查看缺口仍拒算，重新核對後第二次摘要 GET 與兩頁恢復正確單價及貢獻。客服主管無財務 GET。 |
+
+上文 A–D 均在修正提交啟動，設 PYTHONDONTWRITEBYTECODE=1，之後只補本文。A 190 過（含跨頁超額與少一分、重訪去重、快照／身分／查詢隔離及前輪 J、K），B 645 過（含 DEV-12 成本守恆及快照），C 105 過，D 33 過（既有 Starlette 棄用警告 1）。去重後 Node 940 過、Python 33 過，均退出 0，0 敗、0 略過。G 兩份 tsc 各加 `--incremental false --composite false` 及 `git diff --check origin/dev...HEAD` 退出 0。
+
+本輪僅改 apps/admin/src/features/analytics/AnalyticsWorkbench.tsx、tests/modules/analytics/ux5-cost-pagination.test.mjs 與本文。API、授權、政策、正式設定、畫面設計與 DB 均未改，無 migration。只測記憶體 App 與合成 GET，未啟動服務、瀏覽器或外部整合。完整候選 SHA 見本卡 handoff 與 PR #316。待 Codex 同版獨審、必要 CI 與合併，Windows 實機與營運驗收留原卡 UX5-KPI。
