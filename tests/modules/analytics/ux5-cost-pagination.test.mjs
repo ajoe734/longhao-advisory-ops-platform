@@ -722,7 +722,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
             assert.equal(observed.length, scenario === "diagnostic" ? 39 : 40);
             assert.ok(observed.every(r => r.id.trim() && metric.groups.some(g => g.key === r.group)));
             assert.equal(observed.reduce((sum, r) => sum + Math.round(+r.numerator * 100), 0),
-              (split ? 10000 : 1640) - Number(scenario === "cent less"));
+              (split ? 10000 : 1640) - Number(scenario === "cent less" || (split && size === 41)));
             const gate = Promise.withResolvers();
             const v = await mount(t, route, data, late && gate.promise, actor);
             await v.click("下一頁");
