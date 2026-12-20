@@ -28,3 +28,17 @@
 | `node --test --test-reporter=spec tests/modules/service_cases/*.test.mjs` | C 退出 0，80 過，含上述 12 項，0 敗、0 跳過 |
 | `npm --prefix apps/admin run build` | C 退出 0，tsc -b 和 Vite 8.3.8 成功，主 JS 976.38 kB 超過 500 kB 警告 |
 | `python3 -B -m pytest -q --tb=short -rs -p no:cacheprovider tests/modules/service_cases` | Python 3.12.3，B 啟動、C 時結束，兩版 Python 與 API 相同。退出 0，244 過、0 敗、0 跳過，Starlette TestClient 使用 httpx 的棄用警告 1 則 |
+
+## PR #294 退修 1A–1C（Antigravity）
+
+審查來源為 UX5-SERVICE-DEV-10 的 REVIEWED_SHA `cb279fe42048484c22dcf90617d0d19fd9bc91e7`。分支基準仍為 A，fetch 後 origin/dev 的 bc4839f6 僅改歸屬模組與 operations 畫面，PR 可合併，未重寫或重套 DEV-9。D 為只補測試的 `9b1dd997f4869c1499e52578564026c63676a220`（產品碼同退修版），E 為 `10ac2b3bf909d073ad3584b4c9e101bcf1190950`，其後僅更新本文。
+
+正式宿主 ServiceWorkspaceQueueScreen 以 fetcher 記憶 API，loading 期間 page 為空而拆下 CaseIntake。六個 queue resolves 測試直接在上述 React 測具切換 null 與同 API 的正式元件，合成傳輸控制 POST 結算時點。未操作宿主分頁按鈕或啟動瀏覽器。沿用上列 Node 版本及專測命令，D 退出 1（13 過、5 敗），加 `--test-name-pattern='queue resolves'` 退出 1（1 過、5 敗），E 專測退出 0（18 過），均無跳過。
+
+| 觸發與驗收 | 原始碼及修正 | D → E | 限制 |
+| --- | --- | --- | --- |
+| 1A 進行中重掛再雙送 | CaseIntake.sessions 依 API 保存 pending，IntakeForm 比對命令狀態並在 await 前同步設 sending | 201、422、503 三組均 2 POST → 各 1 POST；受理中禁用按鈕與欄位 | 同一 API 記憶體內 |
+| 1B 首次 422 | catch 先清除 session.pending，active 只限制原表單提示 | 卸載時拒絕後誤鎖 → 可編輯，重掛後才拒絕亦保留主旨，修正換鍵 | 卸載期間已拒絕不另存草稿 |
+| 1C 有案號的 201 | 成功通知同 API 監聽者重設表單，僅原掛載仍有效時導頁 | 卸載時成功後誤鎖 → 兩種時序皆無導頁、無舊主旨，可新鍵受理 | 合成成功回執 |
+| 503、重播拒絕及前輪驗收 | update 在無掛載時仍保存 unknown，讀取 failure.problem?.status | 卸載期間 503 兩版均可原鍵原文重播，E 重掛後才收到 503 也可恢復。前輪 12 項均通過，含換 API 隔離、同輪防重、缺案號、408、斷線、拒絕重播、422 與 429 | 非物件錯誤防護僅核碼，未獨立注入 |
+| 同版審查與 CI | PR #294 後續 handoff 的完整 SHA | 待 Antigravity 與 hosted CI 核對 | 不沿用舊候選 CI，母卡驗收與前述外部限制維持 |
