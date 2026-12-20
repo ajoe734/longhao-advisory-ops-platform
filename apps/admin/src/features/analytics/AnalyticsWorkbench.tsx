@@ -153,6 +153,24 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence 
   return { checked: incomplete ? "incompleteTotals" : "complete", chainTotals };
 }
 
+// summarize divides cents by a positive customer count. Compare the wire
+// amount at six decimal places with Decimal's round-half-even, never backfill it.
+function unitCostIssue(row: Summary) {
+  if (row.state !== "complete" && row.state !== "partial") return null;
+  const cents = costCents(row.numerator);
+  if (cents === null || !isAmount(row.value) || !row.denominator || !/^\d+(?:\.0{1,6})?$/.test(row.denominator)) {
+    return "missing";
+  }
+  const count = BigInt(row.denominator.split(".")[0]!);
+  if (!count) return "missing";
+  const micros = cents * 10_000n;
+  const quotient = micros / count;
+  const twiceRemainder = 2n * (micros % count);
+  const roundUp = twiceRemainder > count || (twiceRemainder === count && quotient % 2n === 1n);
+  const [whole, fraction = ""] = row.value.split(".");
+  return BigInt(whole + fraction.padEnd(6, "0")) === quotient + (roundUp ? 1n : 0n) ? null : "conflict";
+}
+
 // Both adapters emit one observed unit-cost sample per service chain. Compare
 // only available evidence. A revenue gap can legitimately suppress finance totals.
 function costConflict(summary: Metrics, data: Economics, chainTotals: CostEvidence["chainTotals"], page?: RecordPage) {
@@ -181,6 +199,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   }
 
   const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
+  if (unitCostIssue(metric) === "conflict" || complete.some(group => unitCostIssue(group) === "conflict")) return true;
   // Only the allocated numerator is in cents. A per-customer quotient can be finer.
   // Groups and pages are separate subsets of the same complete parent.
   let subsetLimit = allocated;
