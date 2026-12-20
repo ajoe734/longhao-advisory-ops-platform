@@ -184,6 +184,20 @@ function laterPolicyBoard(scenario, actions = []) {
   return current;
 }
 
+function laterMaterial(saved) {
+  const current = structuredClone(saved);
+  const last = current.versions.at(-1);
+  if (last.state === "draft") last.state = "superseded";
+  if (last.state === "submitted") {
+    last.state = "returned";
+    last.decisions.push({ ...record, actor_id: id(16), decision: "return" });
+  }
+  current.versions.push({ ...draft, title: "目前素材", revision: last.revision + 1, created_by: current.created_by,
+    revision_sha256: last.revision === 1 ? "34f4b225a1cbbfa99d03ac01528be866bb38fd11567221f42305219c428db859"
+      : "726a0cc6e9af7e7e3e1567728bf559f37f60b889380a56c583eca52c982fe5f5" });
+  return { ...current, version: 8 };
+}
+
 // Build the proposed HTTP response from the captured business POST only.
 // No information from the lookup request participates in this fixture.
 function accepted(scenario, post) {
@@ -232,9 +246,7 @@ for (const scenario of [create, revise, submit, decide, withdraw, use, propose, 
     assert.equal(reads[before], base + (scenario.policy ? "/policies" : "/materials/" + proof.command.aggregate_id));
     assert.ok(!find(".compliance-form fieldset:enabled"));
     assert.doesNotMatch(text(), /原始理由|合成版本二|原制度|原命令已確認/);
-    const latest = scenario.policy
-      ? laterPolicyBoard(scenario)
-      : { ...proof.result, version: 8, versions: proof.result.versions.map(row => ({ ...row, title: "目前素材" })) };
+    const latest = scenario.policy ? laterPolicyBoard(scenario) : laterMaterial(proof.result);
     model.current = latest;
     current.resolve(Response.json(latest, { headers: model.headers }));
     await until(() => text().includes("原命令已確認提交") && text().includes(scenario.policy ? "目前制度" : "目前素材"));
@@ -320,6 +332,57 @@ for (const scenario of [submit, decide, withdraw, use]) {
       assert.equal(ui.uploads.length, scenario.uploads);
     });
   }
+}
+
+for (const [scenario, name, corrupt] of [
+  [submit, "creation time", row => { row.created_at = "2026-11-01T10:00:00Z"; }],
+  [withdraw, "original approval label", row => { row.decisions[0].evidence.label = "替換過的附件名稱"; }],
+  [use, "matching copies of a different approval", (row, view) => {
+    row.decisions[0].evidence.asset_id = view.uses[0].approval_evidence.asset_id = id(42);
+  }],
+]) {
+  test("original material evidence rejects changed " + name + " before any current read", async t => {
+    const ui = await mount(t, scenario);
+    const proof = structuredClone(accepted(scenario, ui.posts[0]));
+    corrupt(proof.result.versions[0], proof.result);
+    ui.model.current = scenario.saved();
+    await stillUnknown(ui, () => Response.json(proof));
+    assert.equal(ui.uploads.length, scenario.uploads);
+  });
+}
+
+for (const [scenario, name, corrupt] of [
+  [create, "draft attachment", view => { view.versions[0].content_evidence.label = "其他檔案"; }],
+  [revise, "appended revision", view => { view.versions.pop(); }],
+  [submit, "submitted attachment", view => { view.versions[0].content_evidence.asset_id = id(42); }],
+  [submit, "submission time", view => { view.versions[0].submitted_at = null; }],
+  [decide, "approval", view => { view.versions[0].decisions = []; }],
+  [withdraw, "withdrawal", view => Object.assign(view, { ...withdraw.view, version: view.version })],
+  [use, "use receipt", view => { view.uses = []; }],
+  [use, "unique use ID", view => { view.uses.push(view.uses[0]); }],
+  [policyDecide, "policy approval", view => { view.lines[0].versions[0].decision = null; }],
+]) {
+  test("current GET missing accepted " + name + " keeps the original key locked", async t => {
+    const ui = await mount(t, scenario);
+    const proof = accepted(scenario, ui.posts[0]);
+    const view = structuredClone(proof.result);
+    corrupt(view);
+    ui.model.lookup = () => Response.json(proof);
+    ui.model.current = view;
+    const before = ui.reads.length;
+    await ui.click("查詢原筆");
+    await until(() => ui.queries.length && !ui.find('[data-state="loading"]'));
+    assert.equal(ui.reads.length, before + 1);
+    assert.ok(ui.find('[data-state="unknown"]')?.textContent.includes(ui.posts[0].key));
+    assert.ok(!ui.find(".compliance-form fieldset:enabled"));
+    assert.doesNotMatch(ui.text(), /原命令已確認/);
+    ui.model.current = proof.result;
+    await ui.click("查詢原筆");
+    await until(() => ui.text().includes("原命令已確認提交"));
+    assert.deepEqual(ui.queries[1], ui.queries[0]);
+    assert.equal(ui.posts.length, 1);
+    assert.equal(ui.uploads.length, scenario.uploads);
+  });
 }
 
 test("receipt UTC timestamps reject invalid calendar dates before any current read", async t => {
