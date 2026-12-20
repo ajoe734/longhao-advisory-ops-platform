@@ -20,6 +20,7 @@ def test_real_selection():
     ("S21.2", "UX5-OPS", "recovery", ["UC-21-C", "UC-21-F", "UC-21-G", "S21.3", "E2E-07"]),
     ("S15.1", "UX5-LEDGER", "reconciliation", ["UC-15-A", "S15.2", "S15.3", "E2E-03"]),
     ("S16.2", "UX5-REFUND", "refund", ["UC-16-C", "S16.1", "S16.3", "E2E-05", "E2E-07"]),
+    ("S00.2", "UX5-PROFILE", "profile", ["UC-01-A", "S01.1", "S01.2"]),
     ("S17.3", "UX5-AML", "aml", ["UC-17-A", "S17.1", "S17.2"]),
     ("S07.1", "UX5-RESEARCH", "research", ["UC-07-A", "UC-07-B", "UC-07-C", "UC-07-D", "S07.2", "E2E-02"]),
 ])
