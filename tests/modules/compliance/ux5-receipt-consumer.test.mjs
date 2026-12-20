@@ -229,3 +229,170 @@ for (const scenario of [create, revise, submit, decide, withdraw, use, propose, 
     assert.equal(queries.length, 1);
   });
 }
+
+async function stillUnknown(ui, respond) {
+  const { queries, posts, reads, model, find, text, click } = ui;
+  const n = queries.length, before = reads.length;
+  model.lookup = respond;
+  await click("查詢原筆");
+  await until(() => queries.length > n && !find('[data-state="loading"]'));
+  assert.equal(queries.length, n + 1);
+  assert.deepEqual(queries[n], queries[0]);
+  assert.ok(find('[data-state="unknown"]')?.textContent.includes(posts[0].key));
+  assert.doesNotMatch(text(), /原命令已確認|已查到相符|回傳機密|synthetic-operator/);
+  assert.equal(reads.length, before, "no fallback to a matching object");
+  assert.equal(posts.length, 1);
+}
+
+test("unknown, missing endpoint, malformed HTTP and lost lookup keep the same request locked", async t => {
+  const ui = await mount(t, decide);
+  const proof = accepted(decide, ui.posts[0]);
+  ui.model.current = proof.result;
+  for (const respond of [
+    () => Response.json({ kind: "unknown" }),
+    ...[202, 404, 405, 409, 412, 422, 500, 501, 503].map(status => () => Response.json(proof, { status })),
+    () => new Response("回傳機密"),
+    () => { throw new TypeError("回傳機密"); },
+  ]) await stillUnknown(ui, respond);
+  await ui.click("制度版本");
+  await until(() => !ui.find('[data-state="unknown"]'));
+  await ui.click("廣告與活動素材");
+  await ui.click(/^合成素材/);
+  await until(() => ui.button("查詢原筆"));
+  assert.ok(ui.text().includes(ui.posts[0].key));
+  ui.model.lookup = () => Response.json(proof);
+  await ui.click("查詢原筆");
+  await until(() => ui.text().includes("原命令已確認提交"));
+  assert.deepEqual(ui.queries.at(-1), ui.queries[0]);
+  assert.equal(ui.uploads.length, 1);
+  assert.equal(ui.posts.length, 1);
+});
+
+test("an accepted label cannot substitute for the exact command, original payload, event or result", async t => {
+  const ui = await mount(t, decide);
+  const post = ui.posts[0];
+  const proof = accepted(decide, post);
+  ui.model.current = proof.result;
+  const changed = accepted(decide, { ...post, body: { ...post.body, reason: "異文" } });
+  for (const patch of [
+    { name: "m14.other" }, { operation: submit.operation }, { aggregate_id: id(33) },
+    { aggregate_type: "compliance_policy" }, { expected_version: 3 }, { idempotency_key: post.key + "-other" },
+    { tenant_id: id(34) }, { actor_id: id(35) }, { fingerprint_basis: "raw_body" },
+    { command_fingerprint: changed.command.command_fingerprint }, { command_fingerprint: undefined },
+  ]) await stillUnknown(ui, () => Response.json({ ...proof, command: { ...proof.command, ...patch } }));
+  for (const patch of [
+    { aggregate_id: id(36) }, { aggregate_version: 4 }, { replayed: false }, { event_ids: undefined },
+    { event_ids: [] }, { event_ids: ["invalid"] }, { event_ids: [id(90), id(91)] },
+  ]) await stillUnknown(ui, () => Response.json({ ...proof, receipt: { ...proof.receipt, ...patch } }));
+  for (const patch of [
+    { version: 4 }, { id: id(37) }, { tenant_id: id(38) }, { created_by: id(39) }, { versions: [] },
+    { allowed_actions: undefined }, { allowed_actions: ["decide_compliance_material"] },
+    ...[{ actor_id: id(40) }, { reason: "回傳機密" }, { evidence: asset(42) }].map(update =>
+      ({ versions: [{ ...approved, decisions: [{ ...record, ...update }] }] })),
+  ]) await stillUnknown(ui, () => Response.json({ ...proof, result: { ...proof.result, ...patch } }));
+  for (const response of [{ kind: "accepted" }, { ...proof, receipt: null }, { ...proof, result: null }]) {
+    await stillUnknown(ui, () => Response.json(response));
+  }
+  assert.equal(ui.uploads.length, 1);
+});
+
+for (const [scenario, corrupt] of [
+  [create, result => { result.versions[0].content = "回傳機密"; }],
+  [revise, result => { result.versions[1].content_evidence.sha256 = "e".repeat(64); }],
+  [submit, result => { result.versions[0].submitted_at = null; }],
+  [withdraw, result => { result.effective_revision = 1; }],
+  [use, result => { result.uses[0].cost_twd_cents++; }],
+  [propose, result => { result.lines[0].versions[0].training_evidence = asset(14); }],
+  [policyDecide, result => { result.lines[0].versions[0].decision.actor_id = id(14); }],
+]) {
+  test(scenario.label + " rejects contradictory historical evidence even with the original fingerprint", async t => {
+    const ui = await mount(t, scenario);
+    const proof = structuredClone(accepted(scenario, ui.posts[0]));
+    corrupt(proof.result);
+    await stillUnknown(ui, () => Response.json(proof));
+    assert.equal(ui.uploads.length, scenario.uploads);
+  });
+}
+
+for (const scenario of [decide, policyDecide]) {
+  for (const stage of ["lookup", "current"]) {
+    test(scenario.label + " " + stage + " denial clears the prior request and prevents disclosure on return", async t => {
+      const ui = await mount(t, scenario);
+      const proof = accepted(scenario, ui.posts[0]);
+      const denial = () => new Response("回傳機密", { status: stage === "lookup" ? 401 : 403 });
+      ui.model.lookup = stage === "lookup" ? denial : () => Response.json(proof);
+      ui.model.current = denial;
+      await ui.click("查詢原筆");
+      await until(() => ui.find('[data-state="denied"]'));
+      assert.doesNotMatch(ui.text(), /原始理由|回傳機密|合成內文|原制度|原命令已確認|uc18:/);
+      ui.model.current = scenario.view;
+      await ui.click("重新載入");
+      if (!scenario.policy) await ui.click(/^合成素材/);
+      await until(() => ui.button(scenario.label));
+      assert.doesNotMatch(ui.text(), /原始理由|原命令已確認|uc18:/);
+      assert.equal(ui.posts.length, 1);
+      assert.equal(ui.queries.length, 1);
+    });
+
+    test(scenario.label + " changing identity during " + stage + " discards the old response", async t => {
+      const ui = await mount(t, scenario);
+      const proof = accepted(scenario, ui.posts[0]);
+      const late = Promise.withResolvers();
+      const before = ui.reads.length;
+      ui.model.lookup = () => stage === "lookup" ? late.promise : Response.json(proof);
+      ui.model.current = () => late.promise;
+      await ui.click("查詢原筆");
+      await until(() => stage === "lookup" ? ui.queries.length : ui.reads.length > before);
+      const select = ui.find(".identity select");
+      select.value = "other";
+      select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+      await until(() => ui.find('[data-state="denied"]'));
+      late.resolve(Response.json(stage === "lookup" ? proof : proof.result, { headers: ui.model.headers }));
+      await delay(30);
+      assert.doesNotMatch(ui.text(), /原始理由|合成內文|原制度|原命令已確認|uc18:|查詢原筆/);
+      assert.equal(ui.reads.length, before + Number(stage === "current"));
+      assert.equal(ui.posts.length, 1);
+      assert.equal(ui.uploads.length, 1);
+    });
+  }
+}
+
+test("cross-tenant policy receipts and cross-tenant current reads cannot publish results", async t => {
+  const ui = await mount(t, policyDecide);
+  const proof = accepted(policyDecide, ui.posts[0]);
+  await stillUnknown(ui, () => Response.json({ ...proof, command: { ...proof.command, tenant_id: id(51) } }));
+  ui.model.lookup = () => Response.json(proof);
+  ui.model.headers["X-Tenant-Id"] = id(52);
+  ui.model.current = board(9, { ...version, change_summary: "回傳機密" }, ["decide_compliance_policy"]);
+  await ui.click("查詢原筆");
+  await until(() => ui.find('[data-state="denied"]'));
+  assert.doesNotMatch(ui.text(), /回傳機密|原制度|原命令已確認|uc18:/);
+  assert.ok(!ui.find(".compliance-form"));
+});
+
+test("failed or stale current reads never grant historical actions, only a fresh GET enables new work", async t => {
+  const ui = await mount(t, propose);
+  const proof = accepted(propose, ui.posts[0]);
+  const gate = proof.result.service_gates.items[0];
+  Object.assign(gate, { customer_display_allowed: true, service_activation_allowed: true, company_status: "approved" });
+  ui.model.lookup = () => Response.json(proof);
+  for (const current of [
+    () => new Response(null, { status: 503 }), () => new Response(null, { status: 404 }),
+    () => { throw new TypeError("回傳機密"); }, propose.view, { ...proof.result, allowed_actions: undefined },
+  ]) {
+    ui.model.current = current;
+    const before = ui.reads.length;
+    await ui.click("查詢原筆");
+    await until(() => ui.reads.length > before && ui.button("查詢原筆"));
+    assert.doesNotMatch(ui.text(), /原制度|原命令已確認|已允許|回傳機密/);
+    assert.ok(!ui.find(".compliance-form"));
+  }
+  ui.model.current = board(6, { ...version, state: "returned", change_summary: "目前制度" }, ["propose_compliance_policy"]);
+  await ui.click("查詢原筆");
+  await until(() => ui.text().includes("原命令已確認提交"));
+  assert.ok(!ui.button(propose.label).matches(":disabled"));
+  assert.match(ui.text(), /目前制度/);
+  assert.doesNotMatch(ui.text(), /原制度|已允許/);
+  assert.equal(ui.uploads.length, 3);
+  assert.equal(ui.posts.length, 1);
+});
