@@ -124,11 +124,26 @@ function matchesReceipt(input: Input, result: CaseDetail, current: CaseDetail) {
 
 export class RecoverySession {
   readonly id = ++nextSession;
+  readonly drafts = new Map<string, { kind: Kind; version: number; relatedId: string; reason: Reason }>();
   readonly attempts = new Map<string, Attempt>();
   detail?: { id: string; receive: (outcome: Outcome) => void };
   refresh?: () => void;
 
   constructor(readonly api: RecoveryApi) {}
+
+  edit(current: Versioned, reason: Reason | "") {
+    const { value, etag } = current;
+    const id = rowId(value);
+    if (reason && etag && value.allowed_actions.includes("handoff") && !this.attempts.has(id)) {
+      this.drafts.set(id, { kind: value.kind, version: value.version, relatedId: value.related_id, reason });
+    } else this.drafts.delete(id);
+  }
+
+  matchesDraft(value: Summary) {
+    const draft = this.drafts.get(rowId(value));
+    return draft && draft.version === value.version && draft.relatedId === value.related_id
+      && value.allowed_actions.includes("handoff");
+  }
 
   async send(current: Versioned, request: Draft | Attempt) {
     const { value, etag } = current;
@@ -146,6 +161,7 @@ export class RecoverySession {
       },
     };
     // Acquire before focus changes, React updates, or the first await.
+    this.drafts.delete(id);
     this.attempts.set(id, pending);
     this.detail.receive(pending);
     let outcome: Outcome;
@@ -178,6 +194,8 @@ export class RecoverySession {
     if (this.attempts.get(id) !== pending) return;
     if (outcome.kind === "unknown" || outcome.kind === "changed") this.attempts.set(id, outcome);
     else this.attempts.delete(id);
+    if (outcome.kind === "failed" && this.detail?.id === id) this.edit(current, draft);
+    if (outcome.kind === "denied" && outcome.error.status === 401) this.drafts.clear();
     if (this.detail?.id === id) this.detail.receive(outcome);
     const sameView = !this.detail || this.detail.id === id;
     if (outcome.kind === "denied" || (sameView && (outcome.kind === "saved" || outcome.kind === "changed"))) {
