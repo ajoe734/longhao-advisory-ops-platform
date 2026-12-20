@@ -313,3 +313,99 @@ test("late settlement after unmount cannot clear a new lock or move focus", asyn
   assert.equal(main.childElementCount, 0);
   assert.equal(send.mock.callCount(), 2);
 });
+
+test("a delayed rejection of the old version does not block an explicitly authorized newer version", async t => {
+  const pending = Promise.withResolvers();
+  const send = t.mock.fn(async () => {});
+  send.mock.mockImplementationOnce(() => pending.promise);
+  const render = timeline(t, send);
+  render(ready());
+  act(() => release().click());
+  render(ready({ ...first, version: 6 }));
+  assert.ok(release().disabled);
+  await act(async () => pending.reject(new Error("former version")));
+  assert.ok(!release().disabled);
+  assert.equal(main.querySelector('[role="alert"]'), null);
+  assert.equal(send.mock.callCount(), 1);
+  await act(async () => release().click());
+  assert.deepEqual(send.mock.calls[1].arguments, [first.id, '"6"']);
+});
+
+test("reused assignment IDs in another tenant do not inherit locks or unconfirmed results", async t => {
+  const old = Promise.withResolvers();
+  const send = t.mock.fn(async () => {});
+  send.mock.mockImplementationOnce(() => old.promise);
+  const render = timeline(t, send);
+  render(ready());
+  act(() => release().click());
+  render(ready({ ...first, tenant_id: "tenant-b" }));
+  assert.ok(!release().disabled);
+  await act(async () => old.reject(new Error("other tenant")));
+  assert.equal(main.querySelector('[role="alert"]'), null);
+  await act(async () => release().click());
+  assert.equal(send.mock.callCount(), 2);
+});
+
+test("UI-23 sends one versioned release through a same-customer refresh and renders the authoritative history", async t => {
+  const result = Promise.withResolvers();
+  let version = 2;
+  const { reads, posts } = await transfers(t, row => {
+    version++;
+    return page([{ ...row, version, ...(version === 5
+      ? { state: "released", allowed_actions: [], valid_until: "2026-12-02T00:00:00Z" } : {}) }]);
+  }, result.promise);
+  await choose(first);
+  act(() => {
+    release().click();
+    release().click();
+  });
+  await choose(first);
+  assert.equal(release().type, "button");
+  assert.ok(release().disabled);
+  assert.match(main.textContent, /處理中.*版本 3/);
+  act(() => release().click());
+  assert.equal(posts.length, 1);
+  const [{ url, headers, body }] = posts;
+  assert.equal(url, "/api/v1/ownership/assignments/assignment-a/release");
+  assert.equal(headers.get("If-Match"), '"3"');
+  assert.match(headers.get("Idempotency-Key"), /^release_maintenance_owner:[a-f0-9-]+$/);
+  assert.deepEqual(body, { reason_code: "handoff" });
+  outside.focus();
+  await act(async () => result.resolve(Response.json({ id: "pool-a" }, { status: 201 })));
+  assert.equal(document.activeElement, outside);
+  assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(first), poolPath, historyPath(first)]);
+  assert.equal(posts.length, 1);
+  assert.match(main.textContent, /released/);
+  assert.equal(release(), undefined);
+  assert.doesNotMatch(main.textContent, /處理中|釋出成功/);
+});
+
+test("UI-23 handles a 412 internally without reporting success or automatically retrying", async t => {
+  const result = Promise.withResolvers();
+  const { reads, posts } = await transfers(t, row => page([row]), result.promise);
+  await choose(first);
+  act(() => release().click());
+  outside.focus();
+  await act(async () => result.resolve(Response.json({
+    ...problem, status: 412, code: "stale_version", current_version: 4, correlation_id: "synthetic-412",
+  }, { status: 412 })));
+  assert.match(main.querySelector(".action-error").textContent, /stale_version.*synthetic-412/);
+  assert.equal(document.activeElement, outside);
+  assert.doesNotMatch(main.textContent, /釋出成功|已釋出|處理中/);
+  assert.deepEqual(reads, [poolPath, historyPath(first)]);
+  assert.equal(posts.length, 1);
+});
+
+test("unmounting UI-23 before a late release response leaves the next screen alone", async t => {
+  const result = Promise.withResolvers();
+  const { reads, posts, remove } = await transfers(t, row => page([row]), result.promise);
+  await choose(first);
+  act(() => release().click());
+  remove();
+  outside.focus();
+  await act(async () => result.resolve(Response.json({ id: "pool-a" }, { status: 201 })));
+  assert.equal(main.childElementCount, 0);
+  assert.equal(document.activeElement, outside);
+  assert.deepEqual(reads, [poolPath, historyPath(first)]);
+  assert.equal(posts.length, 1);
+});
