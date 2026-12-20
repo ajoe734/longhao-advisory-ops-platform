@@ -59,7 +59,7 @@ export function PolicyPreview({ policyState, state, onPreview }: {
     </form>
     {pending ? <p role="status">政策預演中…{submitted && `送出版本 ${submitted.policyVersion}，評估時間 ${submitted.timestamp}`}</p>
       : unconfirmed ? <p role="alert">無法確認預演結果，請核對政策版本與評估時間後再試。</p>
-      : <Result state={state} />}
+      : <Result state={state} policyVersion={policy?.policy_version} />}
   </section>;
 }
 
@@ -77,17 +77,22 @@ function PolicyState({ state }: { state: ViewState<CompanyPoolPolicyVersion> }) 
   </dl>;
 }
 
-function Result({ state }: { state: ViewState<PoolEvaluationResult> }) {
+function Result({ state, policyVersion }: { state: ViewState<PoolEvaluationResult>; policyVersion: string | undefined }) {
   if (state.kind === "loading") return <p role="status">評估中…</p>;
   if (state.kind === "denied") return <p role="alert">沒有權限執行政策預演。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
   if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）{state.problem.code === "policy_not_approved" && "：政策尚未核准，無法正式執行，只能預演。"}</p>;
   if (state.kind === "empty") return <p>{state.message}</p>;
   if (state.kind === "processing") return <p role="status">處理中，收據：{state.receiptId}</p>;
   const result = state.value;
+  if (!policyVersion) return <p role="status">目前無法讀取政策，已隱藏預演結果。</p>;
+  if (result.policy_version !== policyVersion) {
+    return <p role="status">預演結果與目前政策版本不符，請核對版本後重新預演。</p>;
+  }
   return <>
     {state.kind === "stale" && <div role="status" className="m11-banner-stale"><p>{state.message}</p></div>}
     {state.kind === "conflict" && <div role="alert"><p>{state.message}</p></div>}
     <dl>
+      <dt>預演政策版本</dt><dd>{result.policy_version}</dd>
       <dt>規則狀態</dt><dd>{result.rule_status === "approved" ? "已核准" : "待核定（僅供預演）"}</dd>
       <dt>評估人數</dt><dd>{result.evaluated_count}</dd>
       <dt>符合候選</dt><dd>{result.eligible_count}</dd>
