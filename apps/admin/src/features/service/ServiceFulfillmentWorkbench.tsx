@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { addDays, idempotencyKey } from "../../shell/runtime";
 import { CaseDecision, getCaseWithClosure } from "../service_cases/CaseDetail";
 import { M13ApiError } from "../service_cases/api";
@@ -440,8 +440,33 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
   api: ServiceWorkspaceApi; item: ServiceWorkspaceCase;
   workflow: Snapshot["workflow"]; pager: Pager; run: Execute;
 }) {
-  const [receipt, setReceipt] = useState<ServiceResponse | null>(null);
-  const [receiptError, setReceiptError] = useState("");
+  const [lookup, setLookup] = useState<
+    | { status: "pending"; id: string }
+    | { status: "ready"; receipt: ServiceResponse }
+    | { status: "failed"; id: string; message: string }
+    | null
+  >(null);
+  const latest = useRef(0);
+  // CaseWorkbench remounts on case or login change. Invalidate outstanding reads on teardown.
+  useLayoutEffect(() => () => { latest.current++; }, []);
+
+  async function lookupReceipt(id: string) {
+    const request = ++latest.current;
+    setLookup({ status: "pending", id });
+    try {
+      const { value } = await api.cases.getResponse(id);
+      if (request !== latest.current) return;
+      if (value.id !== id || value.case_id !== item.id || value.tenant_id !== item.tenant_id) {
+        setLookup({ status: "failed", id, message: "回執與目前案件或回覆不符，請重新查閱。" });
+        return;
+      }
+      setLookup({ status: "ready", receipt: value });
+    } catch (failure) {
+      if (request === latest.current) setLookup({ status: "failed", id, message: readable(failure) });
+    }
+  }
+
+  const receipt = lookup?.status === "ready" ? lookup.receipt : null;
   const drafts = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "draft" ? [entry.draft] : []);
   const approvals = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "approval" && entry.approval.decision === "approve" ? [entry.approval] : []);
   const responses = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "response" ? [entry.response] : []);
@@ -505,16 +530,12 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
       <button type="submit">排程已核准回覆</button>
     </form>}
     <ul>{responses.map((row) => <li key={row.id}>
-      {row.id}・{DELIVERY[row.state]} <button onClick={async () => {
-        try {
-          setReceiptError("");
-          setReceipt((await api.cases.getResponse(row.id)).value);
-        } catch (failure) { setReceipt(null); setReceiptError(readable(failure)); }
-      }}>查原回執</button>
+      {row.id}・{DELIVERY[row.state]} <button type="button" onClick={() => lookupReceipt(row.id)}>查原回執</button>
     </li>)}</ul>
+    {lookup?.status === "pending" && <p role="status">正在查詢回覆 {lookup.id} 的原回執…</p>}
     {receipt && <p role="status">回覆 {receipt.id}・{DELIVERY[receipt.state]}
       {receipt.delivered_at && `・送達時間 ${receipt.delivered_at}`}{receipt.read_at && `・讀取時間 ${receipt.read_at}`}</p>}
-    {receiptError && <p role="alert">{receiptError}</p>}
+    {lookup?.status === "failed" && <p role="alert">回覆 {lookup.id}：{lookup.message}</p>}
     <TimelinePaging label="回覆分頁" next={workflow.next_cursor} asOf={workflow.as_of} pager={pager} />
   </section>;
 }
