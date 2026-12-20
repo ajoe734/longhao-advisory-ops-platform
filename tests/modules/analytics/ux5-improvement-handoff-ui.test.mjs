@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
@@ -37,7 +38,7 @@ async function until(check) {
   }
   assert.fail(String(check));
 }
-async function mount(t, port) {
+async function mount(t, port, cost) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/#/crm/funnel", runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -63,6 +64,7 @@ async function mount(t, port) {
   window.fetch = async (url, init) => {
     reads.push([url, init?.method ?? "GET"]);
     const params = Object.fromEntries(new URL(url, window.location.href).searchParams);
+    if (cost) return Response.json(url.includes("/records") ? cost.page : url.includes("service-economics") ? cost.ledger : cost.overview);
     const base = { mode: params.mode, metric_version: "v2", period: { start: params.period_start, end: params.period_end,
       as_of: selection.as_of, timezone: "Asia/Taipei" } };
     const summary = { state: "complete", value: "0.5", numerator: "1", denominator: "2", observations: 2, pending: 0, gaps: [] };
@@ -77,12 +79,16 @@ async function mount(t, port) {
   const sent = [];
   if (port) window.port = {
     expected_version: 7,
-    preview: async input => { assert.deepEqual({...input}, selection); return port.preview ? port.preview(snapshot) : snapshot; },
+    preview: async input => {
+      const source = cost?.source ?? snapshot;
+      assert.deepEqual({ ...input }, source.selection);
+      return port.preview ? port.preview(source) : source;
+    },
     submit: async request => { sent.push(JSON.parse(JSON.stringify(request))); return port.submit(request); },
   };
   t.after(() => {
     window.close();
-    assert.ok(reads.every(([url, method]) => method === "GET" && url.startsWith("/api/v1/analytics/metrics")));
+    assert.ok(reads.every(([url, method]) => method === "GET" && (url.startsWith("/api/v1/analytics/metrics") || (cost && url.startsWith("/api/v1/analytics/service-economics")))));
   });
   window.eval(script);
   await until(() => button("套用"));
@@ -109,4 +115,178 @@ test("正式分層下鑽固定來源與台北快照，未接通僅保留草稿",
   assert.equal(button("送出改善提案"), undefined);
   assert.equal(form().elements.measure.value, fields.measure);
   assert.equal(reads.length, count);
+});
+
+test("合成承接只傳 DEV-18 Request，連點與確認後不重送", async t => {
+  const { click, sent, form, snapshot, button } = await mount(t, { submit: () => ({ state: "confirmed", work_id: "W1" }) });
+  assert.deepEqual([...form().querySelectorAll("input")].map(i => i.name), Object.keys(fields));
+  await click("核對改善來源");
+  const submit = button("送出改善提案");
+  submit.click();
+  submit.click();
+  await until(() => form().textContent.includes("已確認改善工作 W1"));
+  assert.equal(button("送出改善提案"), undefined);
+  assert.match(sent[0].idempotency_key, /^[A-Za-z0-9._:-]{8,128}$/);
+  assert.deepEqual(sent, [{ ...fields, module: "M10", selection: snapshot.selection,
+    expected_version: 7, fingerprint: snapshot.fingerprint, idempotency_key: sent[0].idempotency_key }]);
+});
+
+test("責任人、問題、措施、比例精度、台北跨日與半開觀察期驗證", async t => {
+  const { edit, button, sent } = await mount(t, {});
+  for (const [name, value] of [["owner_id", "00000000-0000-0000-0000-000000000000"], ["problem", " "],
+    ["measure", " "], ["measure", "字".repeat(1001)], ["target", "1.000001"], ["target", "-1"],
+    ["target", "1e-2"], ["target", "0.1234567"], ["observe_from", "2027-01-01"], ["observe_until", fields.observe_from]]) {
+    edit('[name="'+name+'"]', value);
+    await until(() => button("核對改善來源").disabled);
+    edit('[name="'+name+'"]', fields[name]);
+    await until(() => !button("核對改善來源").disabled);
+  }
+  assert.equal(sent.length, 0);
+});
+
+for (const [status, message] of [[403, "權限不足"], [409, "版本或來源不一致"]]) {
+  test("合成承接 " + status + " 保留唯讀草稿且不可重播", async t => {
+    const { click, button, sent, form } = await mount(t, { submit() { throw { status }; } });
+    await click("核對改善來源");
+    await click("送出改善提案");
+    assert.ok(form().textContent.includes(message));
+    assert.equal(form().elements.measure.value, fields.measure);
+    assert.ok(form().elements.measure.readOnly);
+    assert.equal(button("送出改善提案"), undefined);
+    assert.equal(button("以原提案查回並續辦"), undefined);
+    assert.equal(sent.length, 1);
+  });
+}
+
+test("未知、斷線與缺工作編號都不自動重送，明示續辦沿用原鍵與全部欄位", async t => {
+  const results = [{ state: "unknown" }, null, { state: "confirmed" }, { state: "confirmed", work_id: "W2" }];
+  const { click, sent, form, window } = await mount(t, { submit() {
+    const result = results.shift();
+    if (!result) throw new Error("timeout");
+    return result;
+  } });
+  await click("核對改善來源");
+  await click("送出改善提案");
+  for (let count = 1; count <= 3; count++) {
+    window.render();
+    await delay(25);
+    assert.equal(sent.length, count);
+    assert.match(form().textContent, /結果未知/);
+    assert.ok(form().elements.target.readOnly);
+    assert.equal(form().elements.target.value, fields.target);
+    await click("以原提案查回並續辦");
+    assert.deepEqual(sent[count], sent[0]);
+  }
+  assert.match(form().textContent, /已確認改善工作 W2/);
+});
+
+test("核對發現來源換版或數值、規則、證據不符時禁止送出", async t => {
+  for (const change of [{ source_version: "v3" }, { value: "1" }, { rule_versions: ["new"] }, { evidence: [] }]) {
+    const { click, form, sent, button } = await mount(t, { preview: source => ({ ...source, ...change }) });
+    await click("核對改善來源");
+    assert.match(form().textContent, /來源不一致/);
+    assert.equal(button("送出改善提案"), undefined);
+    assert.equal(sent.length, 0);
+  }
+});
+
+test("切換群組篩選使延遲核對失效，重新下鑽不帶舊草稿", async t => {
+  const pending = Promise.withResolvers();
+  const { click, edit, form, snapshot, sent, button } = await mount(t, { preview: () => pending.promise });
+  await click("核對改善來源");
+  edit('select[name="source"]', "S03");
+  await until(() => !form());
+  pending.resolve(snapshot);
+  await click("查看分層來源");
+  await click("提出改善");
+  assert.equal(form().elements.measure.value, "");
+  assert.equal(button("送出改善提案"), undefined);
+  assert.equal(sent.length, 0);
+});
+
+test("期間編輯、重新套用與撤權移除舊來源及續辦入口", async t => {
+  const { click, edit, form, state, sent, button, find } = await mount(t, { submit: () => ({ state: "unknown" }) });
+  await click("核對改善來源");
+  await click("送出改善提案");
+  assert.ok(button("以原提案查回並續辦"));
+  edit('[aria-describedby="analytics-range"]', "2026-12-02");
+  await until(() => !form());
+  state.can_drill = false;
+  await click("套用");
+  await until(() => find("caption"));
+  assert.equal(button("查看分層來源"), undefined);
+  assert.equal(button("以原提案查回並續辦"), undefined);
+  assert.equal(sent.length, 1);
+});
+
+test("承接版本改變拒絕舊鍵重播", async t => {
+  const { click, window, form, sent } = await mount(t, { submit: () => ({ state: "unknown" }) });
+  await click("核對改善來源");
+  await click("送出改善提案");
+  window.port.expected_version++;
+  await click("以原提案查回並續辦");
+  assert.match(form().textContent, /版本或來源不一致/);
+  assert.equal(sent.length, 1);
+});
+
+test("M13 使用正式 AnalyticsService 與 DEV-18 預覽，合成帳務與承接，金額可大於一", async t => {
+  const cost = JSON.parse(execFileSync("python3", ["-c", `
+import json
+from datetime import datetime
+from dataclasses import replace
+from modules.analytics.mock_facts import MockFacts, START
+from modules.analytics.domain import Evidence
+from modules.analytics.service import AnalyticsService
+from modules.analytics.improvement_handoff import ImprovementHandoff
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+
+metric = "service_cost_per_customer"
+class Costs(MockFacts):
+    def metric(self, tenant, identifier, period, principal):
+        data = super().metric(tenant, identifier, period, principal)
+        if identifier != metric:
+            return data
+        return replace(data, samples=tuple(replace(row, id=row.group,
+            evidence=(*row.evidence, Evidence("M14", "active_contract_service", row.group, START, data.version)))
+            for row in data.samples))
+
+p = PERSONAS_BY_KEY["finance-operator"].principal()
+facts = Costs(str(p.tenant_id))
+service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("2026-12-31T16:00:00Z"))
+args = ("2026-12-01", "2027-01-01", "module_data")
+overview = service.view(p, *args)
+overview["metrics"] = [m for m in overview["metrics"] if m["id"] == metric]
+group = overview["metrics"][0]["groups"][0]["key"]
+cutoff = overview["period"]["as_of"]
+selection = dict(metric=metric, group=group, start=args[0], end=args[1], as_of=cutoff, record_id=group)
+print(json.dumps(dict(overview=overview, ledger=service.economics(p, *args, cutoff),
+    page=service.records(p, metric, *args, cutoff, group, 0, 20),
+    source=ImprovementHandoff(service).preview(p, selection).model_dump())))
+`], { env: { ...process.env, PYTHONPATH: "apps/api/src", PYTHONDONTWRITEBYTECODE: "1" } }));
+  const { click, edit, form, sent } = await mount(t, { submit: () => ({ state: "not_connected" }) }, cost);
+  edit('[name="target"]', "120.55");
+  await click("核對改善來源");
+  await click("送出改善提案");
+  assert.equal(sent[0].module, "M13");
+  assert.equal(sent[0].target, "120.55");
+  assert.equal(sent[0].fingerprint, cost.source.fingerprint);
+  assert.match(form().textContent, /未接通.*尚未建立/);
+  assert.equal(form().elements.target.value, "120.55");
+});
+
+test("改選第二筆授權依據不沿用第一筆，換版重讀不保留送出能力", async t => {
+  const { click, edit, form, state, sent, button } = await mount(t, {});
+  await click("核對改善來源");
+  await click("關閉提案");
+  edit('select[name="record"]', "1");
+  await click("提出改善");
+  assert.match(form().textContent, /紀錄 r2/);
+  assert.equal(form().elements.measure.value, "");
+  state.source_version = "v3";
+  await click("套用");
+  await click("查看分層來源");
+  await click("提出改善");
+  assert.match(form().textContent, /來源版本 v3/);
+  assert.equal(button("送出改善提案"), undefined);
+  assert.equal(sent.length, 0);
 });

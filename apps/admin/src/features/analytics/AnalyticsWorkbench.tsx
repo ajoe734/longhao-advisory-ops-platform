@@ -612,7 +612,7 @@ function layoutSettled(period: PeriodResult) {
     (!period.column?.data.can_view_economics || period.economicsResult.kind !== "loading");
 }
 
-function Results({ fetcher, query, reload, saved, improvementPort }: { improvementPort?: ImprovementPort;  saved: View; fetcher: typeof fetch; query: Query; reload: () => void }) {
+function Results({ fetcher, query, reload, saved, improvementPort }: { improvementPort?: ImprovementPort; saved: View; fetcher: typeof fetch; query: Query; reload: () => void }) {
   const [filter, setFilter] = useState(saved.filter);
   const analysis = usePeriod(fetcher, query.analysis, true, saved, "analysis");
   const current = analysis.column;

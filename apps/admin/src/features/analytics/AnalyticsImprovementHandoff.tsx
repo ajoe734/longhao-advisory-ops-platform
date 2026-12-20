@@ -41,7 +41,7 @@ function bind(view: PeriodResult) {
   const rules = new Set<string>();
   for (const row of page.records) {
     if (cost) {
-      if (row.id !== group.key || !row.sources.some(s => s.module === "M14" &&
+      if (!["online_model", "standard_advisory", "guided_member"].includes(group.key) || row.id !== group.key || !row.sources.some(s => s.module === "M14" &&
         s.resource === "active_contract_service" && s.version === metric.source_version)) return;
       rules.add(metric_version);
     } else {
@@ -51,13 +51,14 @@ function bind(view: PeriodResult) {
     }
   }
   if (rules.size !== 1) return;
+  const { value, numerator, denominator } = group;
   const sources: Source[] = page.records.map(row => ({
     selection: { metric: metric.id, group: group.key, record_id: row.id, start: period.start, end: period.end, as_of: period.as_of },
     metric_version, source_version: page.source_version, rule_versions: [...rules], unit: metric.unit,
-    value: group.value!, numerator: group.numerator!, denominator: group.denominator!,
+    value, numerator, denominator,
     evidence: row.sources.map(({ module, resource, id, version, at }) => ({ module, resource, id, version, at })),
   }));
-  return { page, sources };
+  return sources;
 }
 
 function matches(source: Source, preview: Source) {
@@ -160,15 +161,22 @@ function Proposal({ source, port, close }: { source: Source; port?: ImprovementP
 }
 
 export function AnalyticsImprovementHandoff({ view, port }: { view: PeriodResult; port?: ImprovementPort }) {
-  const binding = bind(view);
-  const [opened, setOpened] = useState<{ page: RecordPage; index: number; port?: ImprovementPort }>();
-  if (!binding) return null;
-  const { page, sources } = binding;
-  const active = opened?.page === page && opened.port === port && sources[opened.index];
+  const sources = bind(view);
+  if (!sources) return null;
+  return <SourcePicker key={JSON.stringify(sources.map(s => s.selection))} sources={sources} port={port} />;
+}
+
+function SourcePicker({ sources, port }: { sources: Source[]; port?: ImprovementPort }) {
+  const record = useRef<HTMLSelectElement>(null);
+  const [opened, setOpened] = useState<{ index: number; port?: ImprovementPort }>();
+  const active = opened && opened.port === port && sources[opened.index];
   if (active) return <Proposal source={active} port={port} close={() => setOpened(undefined)} />;
   return <div className="analytics-controls">
-    {sources.map(({ selection }, index) => <label key={selection.record_id}>紀錄 {selection.record_id}
-      <button type="button" onClick={() => setOpened({ page, index, port })}>提出改善</button>
-    </label>)}
+    <label>改善依據<select ref={record} name="record">
+      {sources.map(({ selection }, index) => <option key={selection.record_id} value={index}>{selection.record_id}</option>)}
+    </select></label>
+    <button type="button" onClick={() => {
+      if (record.current) setOpened({ index: record.current.selectedIndex, port });
+    }}>提出改善</button>
   </div>;
 }
