@@ -33,6 +33,58 @@ const dateTime = new Intl.DateTimeFormat("zh-TW", {
 export const timestamp = (value: string) => Number.isFinite(Date.parse(value))
   ? `${dateTime.format(new Date(value))}（臺北時間）` : "尚未取得";
 
+const riskLabels: Record<string, string> = { low: "低", moderate: "中", high: "高", very_high: "很高" };
+type Candidate = MatchingView["candidates"][number];
+const knownRisk = (code: string) => Object.hasOwn(riskLabels, code);
+
+export function marketRisk({ market, risk_level }: Candidate) {
+  const risk = knownRisk(risk_level) ? riskLabels[risk_level]
+    : risk_level?.trim() ? `未知（${risk_level}）` : "尚未取得";
+  return `${market?.trim() || "尚未取得"}／${risk}`;
+}
+
+// Guard positive display only. Command authorization still uses the server state.
+function supportsEligibility(view: MatchingView, row: Candidate) {
+  return Boolean(row.state === "eligible" && row.reason === "meets_versioned_rules"
+    && view.evaluation_version && view.rule_version?.trim() && view.profile_version?.trim()
+    && view.assessment_ref?.trim() && view.evaluated_at && Number.isFinite(Date.parse(view.evaluated_at))
+    && row.portfolio_ref?.trim() && row.market?.trim() && knownRisk(row.risk_level) && Number.isFinite(Date.parse(row.risk_as_of))
+    && Number.isSafeInteger(row.listing_version) && row.listing_version > 0
+    && row.description_version?.trim() && row.offer?.offer_version?.trim());
+}
+
+export function resultLabel(view: MatchingView, row?: Candidate, includeReason = false) {
+  const { state, reason } = row ?? view;
+  if (state === "eligible") {
+    const supported = row ? supportsEligibility(view, row)
+      : reason === "eligible_listings" && view.candidates.some(item => supportsEligibility(view, item));
+    if (!supported) return "依據不足";
+  }
+  const label = !row && reason === "source_unavailable" ? "暫時無法評估" : labels[state];
+  return includeReason ? `${label} · ${reasonText(reason)}` : label;
+}
+
+export function historyLabel(view: MatchingView, run: MatchingView["history"][number], previous?: string) {
+  if (run.evaluation_version !== view.evaluation_version) {
+    return run.state === "eligible" ? previous ?? "待查看依據" : labels[run.state];
+  }
+  if (view.stale && view.reason === "evaluation_stale") {
+    return originalRunLabel(view);
+  }
+  return resultLabel(view);
+}
+
+// The stale latest run retains its state in history, but not its original reason.
+function originalRunLabel(view: MatchingView) {
+  const matches = view.history.filter(run => run.evaluation_version === view.evaluation_version);
+  const [run] = matches;
+  if (!run || matches.length !== 1 || run.evaluated_at !== view.evaluated_at || run.rule_version !== view.rule_version) {
+    return "依據不足";
+  }
+  if (run.state === "eligible" && !view.candidates.some(row => supportsEligibility(view, row))) return "依據不足";
+  return labels[run.state] ?? "依據不足";
+}
+
 interface DrawerProps {
   view: MatchingView;
   subject: string;
@@ -102,7 +154,7 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
         {readOnly && <p>當時結果不可供新申辦。</p>}
         <dl>
           <div><dt>客戶 ID</dt><dd>{subject}</dd></div>
-          <div><dt>目前匹配資料版本</dt><dd>{view.version}</dd></div>
+          {!historical && <div><dt>目前匹配資料版本</dt><dd>{view.version}</dd></div>}
           <div><dt>Profile 版本</dt><dd>{view.profile_version ?? "尚未取得"}</dd></div>
           <div><dt>適合度評估引用</dt><dd>{view.assessment_ref ?? "尚未取得"}</dd></div>
           <div><dt>評估版本</dt><dd>{view.evaluation_version}</dd></div>
@@ -112,16 +164,17 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
           <div><dt>資料有效期限</dt><dd>尚未取得</dd></div>
         </dl>
         <h3>觸發規則與疑點</h3>
-        <p>{unavailable ? "暫時無法評估" : labels[view.state]} · {reasonText(view.reason)}</p>
+        <p>{historical && view.stale && view.reason === "evaluation_stale"
+          ? originalRunLabel(view) : resultLabel(view, undefined, true)}</p>
         {view.candidates.length > 0 && <table className="data">
           <caption>逐項評估依據</caption>
-          <thead><tr><th scope="col">模型與來源版本</th><th scope="col">風險資料時點</th><th scope="col">狀態與原因</th></tr></thead>
+          <thead><tr><th scope="col">模型與來源版本</th><th scope="col">市場／風險級別與資料時點</th><th scope="col">狀態與原因</th></tr></thead>
           <tbody>{view.candidates.map(row => <tr key={row.portfolio_ref}>
-            <th scope="row">{row.name}<div>{row.portfolio_ref}</div>
-              <div>上架版 {row.listing_version} · 說明版 {row.description_version}</div>
-              {row.offer && <div>方案版 {row.offer.offer_version}</div>}</th>
-            <td>{timestamp(row.risk_as_of)}</td>
-            <td>{labels[row.state]} · {reasonText(row.reason)}</td>
+            <th scope="row">{row.name}<div>{row.portfolio_ref?.trim() ? row.portfolio_ref : "尚未取得"}</div>
+              <div>上架版 {row.listing_version ?? "尚未取得"} · 說明版 {row.description_version?.trim() || "尚未取得"}</div>
+              {row.offer && <div>方案版 {row.offer.offer_version?.trim() || "尚未取得"}</div>}</th>
+            <td>{marketRisk(row)}<div>{timestamp(row.risk_as_of)}</div></td>
+            <td>{resultLabel(view, row, true)}</td>
           </tr>)}</tbody>
         </table>}
         <h3>釐清與既有服務</h3>

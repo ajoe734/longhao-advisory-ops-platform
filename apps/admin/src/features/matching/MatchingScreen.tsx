@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
-import { ClarificationDrawer, labels, reasonText, timestamp } from "./ClarificationDrawer";
+import { ClarificationDrawer, historyLabel, labels, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
 
 export type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
 
@@ -60,7 +60,6 @@ interface Metrics {
 }
 
 const intervalLabels: Record<string, string> = { year: "年繳", month: "月繳", one_time: "單次" };
-const riskLabels: Record<string, string> = { low: "低", moderate: "中", high: "高", very_high: "很高" };
 const percentage = (value: number | null) => value === null ? "不可計算" : new Intl.NumberFormat("zh-TW", {
   style: "percent", maximumFractionDigits: 1,
 }).format(value);
@@ -81,8 +80,21 @@ type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
   | { kind: "loading" | "sending" | "check" }
   | { kind: "denied"; reference: string }
   | { kind: "failed"; reference: string; previous?: { at: string; content: string } }
-  | { kind: "ready"; scope: string; view: MatchingView; at: string; error?: string }
+  | { kind: "ready"; scope: string; view: MatchingView; runLabels: ReadonlyMap<string, string>; at: string; error?: string }
 );
+
+function runKey(run: MatchingRun) {
+  return JSON.stringify([run.evaluation_version, run.evaluated_at, run.rule_version, run.state]);
+}
+
+// Keep only labels for unchanged summaries in this authorized customer's history.
+function historyLabels(view: MatchingView, scope: string, previous: Page | null) {
+  const prior = previous?.kind === "ready" && previous.scope === scope ? previous.runLabels : undefined;
+  return new Map(view.history.map(run => {
+    const key = runKey(run);
+    return [key, historyLabel(view, run, prior?.get(key))];
+  }));
+}
 
 // Only App knows which identity it used to construct authorizedFetch.
 // A fresh roster can disqualify that identity, never select a replacement.
@@ -217,7 +229,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
           return;
         }
         setPage({ endpoint, run, scope, attempt: run === null ? observeCurrent(scope, data.version) : undefined,
-          kind: "ready", view: data, at: new Date().toISOString() });
+          kind: "ready", view: data, runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
       }
     } catch {
       if (!signal.aborted) setPage({ ...target, kind: "failed", reference: "MATCHING_READ", previous });
@@ -304,7 +316,8 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         replaceAttempt(scope, request);
         // A receipt may be older than the currently displayed evaluation.
         if (replay) await load(endpoint);
-        else setPage({ ...target, scope, kind: "ready", view: data, at: new Date().toISOString() });
+        else setPage({ ...target, scope, kind: "ready", view: data,
+          runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
         return;
       }
     } catch {
@@ -364,7 +377,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
       <h4 aria-live="polite">{requestedRun !== null ? "歷史評估 · 唯讀" : view.stale ? "結果已過期"
         : view.reason === "source_unavailable" ? `暫時無法評估 · ${reasonText(view.reason)}`
         : view.evaluation_version === null ? "尚未評估"
-        : view.state === "no_match" ? "目前無可提供的合適組合" : labels[view.state]}</h4>
+        : view.state === "no_match" ? "目前無可提供的合適組合" : resultLabel(view)}</h4>
       {(view.stale || requestedRun !== null) && <p>此結果不可供新申辦，請先核對目前評估。</p>}
       {view.evaluation_version !== null && <p>Profile 版本 {view.profile_version ?? "尚未取得"} · 評估 {view.evaluation_version}</p>}
       {view.clarification_requested && <p role="status">已登記釐清。</p>}
@@ -382,8 +395,8 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態</th><th>固定方案</th></tr></thead>
         <tbody>{view.candidates.map((row) => <tr key={row.portfolio_ref}>
           <td><strong>{row.name}</strong><div>{row.description}</div></td>
-          <td>{row.market}／{riskLabels[row.risk_level] ?? row.risk_level}</td>
-          <td>{labels[row.state]}</td>
+          <td>{marketRisk(row)}</td>
+          <td>{resultLabel(view, row)}</td>
           <td>{row.offer ? <>{row.offer.service_name}<div>{row.offer.currency} {row.offer.amount} · {
             intervalLabels[row.offer.billing_interval]}</div><small>{row.offer.term_months} 個月</small></> : "—"}</td>
         </tr>)}</tbody>
@@ -394,7 +407,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         <ul>{view.history.map((run) => <li key={run.evaluation_version}>
           <button disabled={requestedRun === run.evaluation_version}
             onClick={() => void load(page.endpoint, run.evaluation_version)}>
-            第 {run.evaluation_version} 次 · {labels[run.state]} · {timestamp(run.evaluated_at)}
+            第 {run.evaluation_version} 次 · {page.runLabels.get(runKey(run))} · {timestamp(run.evaluated_at)}
           </button>
         </li>)}</ul>
       </div>}
