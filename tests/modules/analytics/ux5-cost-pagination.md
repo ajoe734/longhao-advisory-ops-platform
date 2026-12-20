@@ -131,3 +131,14 @@ PYTHONDONTWRITEBYTECODE=1 node --test --test-name-pattern='segmented coverage' t
 - 兩入口掛正式 App。SplitCosts 以 shared_research 權重 1999 與 1、其餘四類全歸親帶，各類 20 元。AnalyticsService.view、records 及獲授權時的 economics 產生 GET。39 筆親帶共 40 戶（38 × 2.50 加 4.99）與線上 1 筆 0.01。依 api/openapi.yaml 的 nullable observations 將親帶組計數設 null。另一套 41 筆樣本中，線上限另一角色，授權後親帶 39 × 2.50 加 2.49。兩套 GET 經 OpenAPI 驗證。反例把後者兩頁配給前者摘要，另在記憶體改組計數或金額隔離單一證據。
 - J 修前退出 1，18 過、14 敗、0 略過。兩入口客服主管及財務先到均仍見 20 筆，財務晚到前收合仍見總成本 100。正確 39+1、授權 40/41、明示親帶 39 的拒算及重讀均符合預期。
 - 定位 apps/api/src/modules/analytics/service.py 的 summarize、view 在 records 依 detail_roles 過濾前計數。AnalyticsWorkbench.tsx 的 usePeriod → useCostEvidence → costConflict 已證明 fullParent，但 byChain 僅有親帶。修正限完整覆蓋時反查 complete 摘要中缺席且有正額或正觀測數的組。沿用 observed、可歸屬、互異 ID 條件，不以財務、授權 total 或末頁推定完整，不補零。
+
+修正提交 `1bfc1f6e101ae87ce4afac8db2fa4abb0b609aca`。只在 costConflict 的 fullParent 成立時巡查缺席完整組，正觀測數或 costCents 確認的正額任一成立即沿用既有衝突狀態。測試定稿 `fc156b22615b8aa8179bc554a99884e56dd3e7ce` 加驗兩組遮蔽、恢復及摘要 GET 次數，之後只補本文。含本文候選 SHA 由本卡 handoff 與 PR #316 head 記錄。
+
+| 觸發與驗收 | 修後結果 |
+| --- | --- |
+| 缺組與獨立證據 | J 32 過。雙入口雙角色 40/40 少一分拒算。線上觀測未知但有正額也拒算，客服主管另驗零元但有一筆觀測。親帶明示 39 時仍擋。 |
+| 財務先到及先收合再到、重讀 | A 定稿含 J。兩組單價均為「成本來源不一致，待核對」，明細與下鑽隱藏，財務成本為破折號、貢獻不可計算、已認列收入保留 5,800。查資料缺口仍拒算，重新核對後第二次摘要 GET、正確兩頁恢復 2.49975 元及 0.01 元。 |
+| 正向與權限 | 正確 39+1 和合法授權 40/41 均可讀，財務貢獻 5,700，客服主管零財務請求。A 同時覆蓋前輪超額、重訪、診斷排除、父層、身分與查詢隔離。B 包含快照與錯組重試。 |
+| 整體回歸 | 上文 A–E、G 及 J，設 PYTHONDONTWRITEBYTECODE=1。修正提交 A 98、B 645、C 105、D 33 過，定稿再跑 A 98 過。去重後 Node 848、Python 33 過。均退出 0，0 敗、0 略過。D 一則既有 Starlette 棄用警告。E、G 及 git diff --check 通過。 |
+
+本輪無 API、授權、視覺、政策、DB、migration 或正式設定變更。只用記憶體 App 與合成 GET，未啟動伺服器、瀏覽器或外部整合。待 Codex 新候選同版獨審、必要 CI 及合併。Windows 與營運驗收仍由 UX5-KPI 接回。
