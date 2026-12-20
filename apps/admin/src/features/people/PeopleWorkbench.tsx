@@ -554,7 +554,8 @@ function WorkRow({ work, command, fetcher, drafts, draftId }: {
     {attempt?.state !== "changed" && work.allowed_actions.length > 0 && <details open={!!initial.reason}>
       <summary>記錄迴避或改派</summary>
       <form className="people-form" inert={!!attempt} onSubmit={submit}>
-        {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id" required={!work.allowed_actions.includes("recuse")} defaultValue={initial.assignee}>
+        {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id"
+          required={!attempt && work.eligible_assignees.length > 0 && !work.allowed_actions.includes("recuse")} defaultValue={initial.assignee}>
           <option value="">選擇承辦人</option>{work.eligible_assignees.map((person) =>
             <option key={person.staff_id} value={person.staff_id}>{person.name}</option>)}
         </select></label>}
