@@ -213,6 +213,29 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
   return { current: restricted ? undefined : current, commands, panel, reload };
 }
 
+function applyFields(form: HTMLFormElement, fields: DraftFields) {
+  for (const [name, text] of Object.entries(fields)) {
+    const input = form.elements.namedItem(name);
+    if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) input.value = text;
+  }
+}
+
+function readDraft(form: HTMLFormElement, names: string[]) {
+  let dirty = false;
+  const fields: DraftFields = {};
+  for (const input of Array.from(form.elements)) {
+    if (input instanceof HTMLSelectElement) {
+      const initial = Array.from(input.options).find(option => option.defaultSelected) ?? input.options[0];
+      if (input.value !== initial?.value) dirty = true;
+    } else if ((input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement)
+        && input.value !== input.defaultValue) {
+      dirty = true;
+      if (names.includes(input.name)) fields[input.name] = input.value;
+    }
+  }
+  return { dirty, fields };
+}
+
 function Conflict<T extends RecordView>({ attempt, current, conflictForm, finish }: {
   attempt: Attempt<T>; current: T; conflictForm: Commands<T>["conflictForm"]; finish: () => void;
 }) {
@@ -227,10 +250,7 @@ function Conflict<T extends RecordView>({ attempt, current, conflictForm, finish
     reapplyValid={!valid ? undefined : () => {
       const form = conflictForm.current;
       if (!form) return;
-      for (const [name, text] of Object.entries(attempt.edits)) {
-        const input = form.elements.namedItem(name);
-        if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) input.value = text;
-      }
+      applyFields(form, attempt.edits);
       form.closest("details")?.setAttribute("open", "");
       finish();
     }} />;
@@ -259,25 +279,9 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
     const drafts = slot.drafts ??= new Map<string, MaterialDraft>();
     const editors = slot.editors ??= new Set();
     const saved = drafts.get(action);
-    if (saved && !slot.attempt) {
-      for (const [name, text] of Object.entries(saved.fields)) {
-        const input = form.elements.namedItem(name);
-        if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) input.value = text;
-      }
-    }
+    if (saved && !slot.attempt) applyFields(form, saved.fields);
     const read = () => {
-      let dirty = false;
-      const fields: DraftFields = {};
-      for (const input of Array.from(form.elements)) {
-        if (input instanceof HTMLSelectElement) {
-          const initial = Array.from(input.options).find(option => option.defaultSelected) ?? input.options[0];
-          if (input.value !== initial?.value) dirty = true;
-        } else if ((input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement)
-            && input.value !== input.defaultValue) {
-          dirty = true;
-          if (names.includes(input.name)) fields[input.name] = input.value;
-        }
-      }
+      const { dirty, fields } = readDraft(form, names);
       return { dirty, save: () => {
         if (!Object.keys(fields).length) drafts.delete(action);
         else drafts.set(action, { fields, version: current.version, principal: api.principal,

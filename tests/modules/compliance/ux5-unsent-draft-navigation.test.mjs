@@ -97,3 +97,155 @@ test("補正 A → B → A 保留同版文字，兩筆互不覆蓋", async t => 
   assert.deepEqual(ui.reads, ["", "/A", "/B", "/A", "/B"].map(route => ["operator", route]));
   assert.deepEqual([ui.posts, ui.uploads], [[], []]);
 });
+
+test("取消保留目前素材與全部輸入，確認只還原理由，手動送出才上傳", async t => {
+  const ui = await mount(t, decide);
+  ui.edit("reason", "覆核 A");
+  ui.edit("decision", "approve");
+  ui.edit("evidence", "原附件");
+  ui.leave = false;
+  ui.button("B").click();
+  await delay(20);
+  assert.equal(ui.button("A").getAttribute("aria-pressed"), "true");
+  assert.deepEqual(["reason", "decision", "evidence"].map(k => ui.field(k).value), ["覆核 A", "approve", "原附件"]);
+  assert.equal(ui.reads.length, 2);
+  assert.match(ui.prompts[0], /未送出/);
+  ui.leave = true;
+  await ui.open("B");
+  assert.equal(ui.field("reason").value, "");
+  ui.edit("reason", "覆核 B");
+  await ui.open("A");
+  assert.deepEqual(["reason", "decision", "evidence"].map(k => ui.field(k).value), ["覆核 A", "return", ""]);
+  assert.equal(ui.prompts.length, 3);
+  assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [4, 0, 0]);
+  ui.edit("evidence", "新證據");
+  ui.field("reason").form.requestSubmit();
+  await until(() => ui.find('[data-state="unknown"]'));
+  assert.deepEqual([ui.posts.length, ui.uploads.length], [1, 1]);
+  assert.equal(ui.posts[0].decision, "return");
+  assert.equal(ui.posts[0].reason, "覆核 A");
+  assert.equal(ui.posts[0].evidence_asset_id, "asset-1");
+  await ui.open("B");
+  await ui.open("A");
+  assert.ok(ui.find('[data-state="unknown"]'));
+  assert.equal(ui.field("reason").value, "");
+  assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [6, 1, 1]);
+});
+
+test("只有決定或證據變動仍提示，清回預設值不提示", async t => {
+  const ui = await mount(t, decide);
+  ui.edit("decision", "approve");
+  await ui.open("B");
+  ui.edit("evidence", "證據");
+  await ui.open("A");
+  assert.equal(ui.field("decision").value, "return");
+  ui.edit("reason", "暫填");
+  ui.edit("reason", "");
+  await ui.open("B");
+  assert.equal(ui.field("evidence").value, "");
+  assert.equal(ui.prompts.length, 2);
+  assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [5, 0, 0]);
+});
+
+test("切換同角色登入身分再切回不沿用草稿", async t => {
+  const ui = await mount(t);
+  ui.edit("title", "敏感草稿");
+  await ui.open("B");
+  for (const key of ["other", "operator"]) {
+    const select = ui.find(".identity select");
+    select.value = key;
+    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+    await until(() => ui.reads.at(-1)[0] === key && ui.button("A"));
+    await ui.open("A");
+    assert.equal(ui.field("title").value, "素材A");
+  }
+  assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [7, 0, 0]);
+});
+
+for (const [name, change] of [
+  ["aggregate 版本前進", row => row.version++],
+  ["同版摘要改變", row => row.versions[0].revision_sha256 = "b".repeat(64)],
+  ["建立者改變", row => row.created_by = "other"],
+]) {
+  test(name + "不套用舊文字", async t => {
+    const ui = await mount(t);
+    ui.edit("source_ref", "敏感來源");
+    await ui.open("B");
+    change(ui.rows.A);
+    await ui.open("A");
+    assert.equal(ui.field("source_ref").value, revision.source_ref);
+    assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [4, 0, 0]);
+  });
+}
+
+test("撤回操作權限立即移除草稿，再授權同版本也不回填", async t => {
+  const ui = await mount(t, decide);
+  ui.edit("reason", "敏感理由");
+  await ui.open("B");
+  ui.rows.A.allowed_actions = [];
+  await ui.open("A");
+  assert.equal(ui.field("reason"), null);
+  await ui.open("B");
+  ui.rows.A.allowed_actions = [decide];
+  await ui.open("A");
+  assert.equal(ui.field("reason").value, "");
+  assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [6, 0, 0]);
+});
+
+test("403 清除整個登入身分的暫存，重新載入後不復現", async t => {
+  const ui = await mount(t);
+  ui.edit("title", "敏感草稿");
+  await ui.open("B");
+  ui.rows.B = 403;
+  const reload = () => [...ui.window.document.querySelectorAll("button")].find(b => b.textContent === "重新載入").click();
+  reload();
+  await until(() => ui.find('[data-state="denied"]'));
+  assert.equal(ui.field("title"), null);
+  reload();
+  await ui.open("A");
+  assert.equal(ui.field("title").value, "素材A");
+  assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [7, 0, 0]);
+});
+
+test("同素材覆核與撤回的理由分開暫存，兩份證據均不回填", async t => {
+  const ui = await mount(t, decide);
+  const row = ui.rows.B;
+  row.effective_revision = 1;
+  row.allowed_actions.push("withdraw_compliance_material");
+  row.versions = [
+    { ...row.versions[0], state: "approved" },
+    { ...row.versions[0], revision: 2, revision_sha256: "b".repeat(64) },
+  ];
+  const inputs = name => [...ui.window.document.querySelectorAll('.compliance-form [name="' + name + '"]')];
+  await ui.open("B");
+  inputs("reason")[0].value = "覆核 v2";
+  inputs("reason")[1].value = "撤回 v1";
+  inputs("evidence").forEach(el => el.value = "證據");
+  await ui.open("A");
+  await ui.open("B");
+  assert.deepEqual(inputs("reason").map(el => el.value), ["覆核 v2", "撤回 v1"]);
+  assert.deepEqual(inputs("evidence").map(el => el.value), ["", ""]);
+  assert.equal(ui.prompts.length, 1);
+  assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [5, 0, 0]);
+});
+
+test("重新載入可取消，確認後保留空字串，改回原值清除暫存", async t => {
+  const ui = await mount(t);
+  ui.edit("title", "");
+  const reload = [...ui.window.document.querySelectorAll("button")].find(b => b.textContent === "重新載入");
+  ui.leave = false;
+  reload.click();
+  await delay(20);
+  assert.equal(ui.field("title").value, "");
+  assert.equal(ui.reads.length, 2);
+  ui.leave = true;
+  reload.click();
+  await until(() => ui.reads.length === 4 && ui.field("title"));
+  assert.equal(ui.field("title").value, "");
+  ui.edit("title", "素材A");
+  await ui.open("B");
+  await ui.open("A");
+  assert.equal(ui.field("title").value, "素材A");
+  assert.equal(ui.prompts.length, 2);
+  assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [6, 0, 0]);
+});
