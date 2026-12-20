@@ -116,6 +116,7 @@ def test_offline_never_grants_credit(tmp_path, observations):
     ("world.after.commands", 2, "mixed compliance world"),
     ("world.after.outbox", 2, "mixed compliance world"),
     ("world.after.audits", 2, "mixed compliance world"),
+    ("world.unexpected_reads", 1, "unexpected compliance read"),
     ("world.writes", 1, "mixed compliance world"),
     ("trace.checks", [], "incomplete probe"),
     ("check.result", "SKIP", "invalid compliance check"),
@@ -217,3 +218,19 @@ def test_real_app_policy_disclosure_and_role_switch(observations):
     """
     subprocess.run(["node", "--input-type=module", "-e", script], input=json.dumps(trace["checks"][0]),
                    text=True, check=True, cwd=receipt.ROOT, timeout=60)
+
+
+def test_fixture_refuses_extra_reads_and_writes(tmp_path, observations):
+    context, _, _, _ = observations
+    write_json(tmp_path / "compliance-binding.json", context)
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        app, _ = run.build_worlds(tmp_path)
+        with TestClient(app) as client:
+            headers = {"Authorization": app.actors[0].authorization}
+            for path in ("materials?cursor=other", "policies", "service-gates"):
+                assert client.get("/api/v1/compliance/" + path, headers=headers).status_code == 403
+            assert client.post("/api/v1/compliance/materials", headers=headers, json={}).status_code == 405
+        world = app.evidence(context)
+    assert world["unexpected_reads"] == 3 and world["writes"] == 1 and world["http"] == []
+    assert world["unchanged"] and world["before"] == world["after"]

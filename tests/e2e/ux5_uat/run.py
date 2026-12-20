@@ -1265,9 +1265,23 @@ class ComplianceWorld(ReadOnlyWorld):
             receipt.require(result.status_code == 201, "synthetic proposal failed")
             self.board = result.json()
         self.binding = binding
+        self.unexpected_reads = 0
         self.before = deepcopy(self.snapshot())
         self.http = []
         self.writes = 0
+
+    async def observe(self, scope, receive, send, actor):
+        from starlette.responses import Response
+
+        # The App mounts Materials first, including after the identity switch.
+        # Reject any other API call before it reaches a module.
+        index = len(self.http) % len(receipt.POLICY_READS)
+        path = "/api/v1/compliance/" + receipt.POLICY_READS[index]
+        expected = self.actors[index // 2]
+        if scope["path"] != path or scope["query_string"] or actor != (expected.key, str(expected.id)):
+            self.unexpected_reads += 1
+            return await Response(status_code=403)(scope, receive, send)
+        await super().observe(scope, receive, send, actor)
 
     def snapshot(self):
         return dict(commands=self.store._receipts, aggregates=self.store._aggregates,
@@ -1275,7 +1289,9 @@ class ComplianceWorld(ReadOnlyWorld):
 
     def evidence(self, binding):
         after = self.snapshot()
+        receipt.require(receipt.same(binding, self.binding), "changed compliance binding")
         return dict(binding=binding, board=self.board, writes=self.writes, http=self.http,
+                    unexpected_reads=self.unexpected_reads,
                     before={key: len(value) for key, value in self.before.items()},
                     after={key: len(value) for key, value in after.items()}, unchanged=self.before == after)
 

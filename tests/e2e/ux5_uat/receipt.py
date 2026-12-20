@@ -2283,7 +2283,10 @@ def policy_steps(board, context):
 
 
 def compliance_observations(world, context, checks):
+    # Two bootstrap assets and three proposal attachments. Neither GET nor
+    # authorization denial appends a command audit in this module.
     counts = dict(commands=1, aggregates=1, audits=1, outbox=1, assets=5)
+    require(same(world["unexpected_reads"], 0), "unexpected compliance read")
     require(same(world["binding"], context) and context["tenant_id"] == TENANT and context["provider_mode"] == "synthetic"
             and context["persistence_mode"] == "memory" and world["unchanged"] is True and same(world["writes"], 0)
             and same(world["before"], counts) and same(world["after"], counts), "mixed compliance world or write")
