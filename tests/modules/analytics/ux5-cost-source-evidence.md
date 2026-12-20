@@ -138,3 +138,39 @@ python3 -m pytest -q -p no:cacheprovider --tb=short -rs qa/test_ux_v4_analytics.
 
 本輪只變更 fixture 及本文件。git diff --check 通過。含文件的 PR head、
 必要 CI 及 Antigravity 獨審以原生狀態與 PR #289 同 SHA 記錄為準。
+
+## PR #289 第 17 步身分時序修正（接回 UX5-KPI）
+
+依本輪 Supervisor 擴列的 App 範圍接續
+`3b708453ed4576398eb4cdd7a1e75f27429e9c4f`。該版 run 50564124998 /
+job 156021127314 第 17 步 S08.1 失敗，artifact 17340224523 的首筆符合匿名 401，
+第 21 步 1283/1283 通過。正常合併 dev
+`210a146684b0a8039736677f3271baf5b0d871bc` 得
+`b8a2e9cf99b6387e19875f01b7bea6446f0fccbf`，App 與原版一致。
+以下 JS 測試使用 Node v22.23.5、Vite 打包正式 App、jsdom 及合成 HTTP，
+不啟動伺服器。先跑前兩個延遲案例，再補失敗與恢復。
+
+| 情境 | 正式路徑及修復 | 前後實測 |
+| --- | --- | --- |
+| readiness 先完成，身分回應暫停 | receipt.py S08.1 → App → UI-17 PublicationScreen → FetchM08Api.listPublications。App 統一在身分可用後才掛載，仍保留 moduleReady | b8a2e9cf 首筆 /api/v1/publications?limit=50 授權為 null。19b219cb 起等待期間零讀取 |
+| /work 同時序 | shell/workbench.tsx Workbench 的 effect 已有空身分保護。改由 App 在掛載前顯示確認身分 | 舊版零讀取但已顯示「正在載入我的工作」。兩項舊版皆失敗，19b219cb 兩項通過 |
+| 503、404、空陣列、空白授權 | useDevIdentity 以 undefined 表示等待，無法解析時 StatePanel 顯示 IDENTITY_UNAVAILABLE，可重試。忽略已取消回應 | 19b219cb 過濾壞列後會誤選 admin，兩頁皆重現。7a755679 改為拒用畸形清單，10/10 通過 |
+| 恢復、換人 | shell/runtime.ts 的 authorizedFetch 沿用所選 key 對應的 authorization，未改預設選擇規則、角色政策或 delivery.mjs:156–161 | 兩頁重試等待時仍零業務請求，第一筆即 service-agent，切換後下一筆即 sales |
+| 既有會員畫面 | 7a755679 額外要求 actor_id 造成 ux5-source-draft-retention「a newer list」單測退出 1。43b2f981 移除該限制，檢查 key、authorization 與 roles 陣列 | 保留原身分服務與伺服器授權。未改 fixture、API、事件、資料表或 migration |
+
+本輪重跑（沿用文首 export，Python 3.12.3）。程式 head
+`43b2f981b05ff5c236039d483c7aff4ed76721ca` 後只補本文件。
+自 b8a2e9cf 起 Python 原始碼與測試均未變。
+
+```bash
+node --test tests/modules/analytics/ux5-identity-readiness.test.mjs
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/analytics/ qa/test_ux_v4_analytics.py
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/e2e/ux5_uat/test_delivery.py tests/e2e/ux5_uat/test_service.py::test_mounted_service_app
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/e2e/ux5_uat/test_{delivery,service}.py -k mounted
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 tests/modules/analytics/ux5-*.test.mjs tests/modules/member_portfolio/ux5-*.test.mjs
+```
+
+- build 退出 0，Vite 有大於 500 kB 的 chunk 提示。Node 合併回歸 206/206，退出 0，無跳過，含身分 10、snapshot 75 及會員頁 121。
+- 分析及 QA 共 97 passed，退出 0，含成本缺證、完整性、兩組財務截止、snapshot 與 HTTP 隔離。發布及客服組 83 passed，退出 0（7a755679 啟動）。43b2f981 再選兩個 mounted App 測試 2 passed、145 deselected，退出 0。Python 各組無跳過，均有既有 Starlette 棄用提示。
+- git diff --check 通過。PR #289 最終 SHA 與 hosted 第 17、21 步由同版 GitHub run 記錄。VM 未執行瀏覽器。送審須待 UX5-DELIVERY-DEV-6 原生交接完成或槽位釋出。獨審、CI、合併、原卡政策與營運驗收均不可由上述本機結果代替。
