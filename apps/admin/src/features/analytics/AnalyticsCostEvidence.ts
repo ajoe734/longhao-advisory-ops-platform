@@ -51,7 +51,8 @@ export function useCostEvidence(summary: Metrics | undefined, page: RecordPage |
     let conflict = false;
     for (const row of page.records) {
       const prior = records.get(row.id);
-      if (!row.id.trim() || (prior && !sameRecord(prior, row))) {
+      // Even a first occurrence reaches customerCount, which expects a wire string.
+      if (!row.id.trim() || typeof row.denominator !== "string" || (prior && !sameRecord(prior, row))) {
         conflict = true;
         break;
       }

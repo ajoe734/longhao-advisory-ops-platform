@@ -171,16 +171,16 @@ const equivalents = {
 const conflicts = {
   numeratorMicro: [{}, { numerator: "2.500001" }],
   denominatorMicro: [{}, { denominator: "1.000001" }],
-  nullVsZero: [{ denominator: null }, { denominator: "0" }],
+  nullVsZero: [{ denominator: null }, { denominator: "0" }, 0],
   emptyVsZero: [{ denominator: "" }, { denominator: "0" }],
   sameInvalid: [{ denominator: "1e0" }, { denominator: "1e0" }],
-  sameNull: [{ denominator: null }, { denominator: null }],
+  sameNull: [{ denominator: null }, { denominator: null }, 0],
   negativeZero: [{ numerator: "0" }, { numerator: "-0" }],
   tooLong: [{}, { denominator: "0".repeat(120) + "1" }],
   excessScale: [{}, { denominator: "1.0000000" }],
   whitespace: [{}, { denominator: " 1" }],
   numericType: [{}, { denominator: 1 }],
-  numericTypeFirst: [{ denominator: 1 }, {}],
+  numericTypeFirst: [{ denominator: 1 }, {}, 0],
   unsafeInteger: [
     { state: "diagnostic", numerator: "9007199254740992" },
     { state: "diagnostic", numerator: "9007199254740993" },
@@ -234,15 +234,20 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       }
     }
 
-    for (const [variant, pair] of Object.entries(conflicts)) {
+    for (const [variant, [first, second, conflictOffset = 20]] of Object.entries(conflicts)) {
       test(`${route} ${actor} conflict, sticky error and safe reread for ${variant}`, async t => {
-        const data = overlap(actor, ...pair);
+        const data = overlap(actor, first, second);
         const v = await mount(t, route, data, actor);
         const noFinance = () => assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
 
-        await v.click("查看每戶服務成本來源", () => v.rows()?.length === 20);
-        await v.click("下一頁", () => v.conflict() || (v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38")));
-        assert.ok(v.conflict(), `${route} ${actor} ${variant} did not trigger cost conflict at offset 20`);
+        await v.click("查看每戶服務成本來源", () => v.conflict() || v.rows()?.length === 20);
+        if (conflictOffset === 20) {
+          assert.ok(!v.conflict(), `${variant} raised a premature conflict`);
+          await v.click("下一頁", () => v.conflict() || (v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38")));
+        }
+        assert.ok(v.conflict(), `${route} ${actor} ${variant} did not trigger cost conflict at offset ${conflictOffset}`);
+        assert.deepEqual(v.reads.filter(r => r.offset !== undefined).map(r => r.offset),
+          conflictOffset === 0 ? ["0"] : ["0", "20"]);
         assert.ok(!v.rows() && !v.open());
         assert.match(v.metricText(), /成本來源不一致，待核對/);
         assert.doesNotMatch(v.metricText(), /2\.5 元/);
