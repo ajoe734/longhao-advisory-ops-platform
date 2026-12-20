@@ -38,6 +38,7 @@ def test_all_m04_openapi_operations_have_http_routes():
         "submit_aml_declaration", "start_aml_screening", "receive_aml_screening", "list_aml_cases",
         "get_aml_case", "add_aml_case_action", "decide_aml_case", "get_business_clearance",
         "list_aml_check_statuses", "refer_third_party_payment",
+        "get_aml_filing", "command_aml_filing",
     }
 
 
