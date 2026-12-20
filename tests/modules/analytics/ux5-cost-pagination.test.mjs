@@ -276,7 +276,7 @@ test("comparison isolates identical snapshots across analysis and baseline", asy
     input.dispatchEvent(new v.window.Event("input", { bubbles: true }));
     await delay(0);
   }
-  v.button("套用").click();
+  v.button("比較同口徑群組").click();
   const periods = () => [...v.window.document.querySelectorAll(".analytics-periods > div")];
   const sources = () => [...v.find(".analytics-comparison tbody").rows]
     .find(row => row.cells[0].textContent.startsWith("每戶服務成本")).querySelectorAll("button");
