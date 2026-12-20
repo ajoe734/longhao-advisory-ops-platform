@@ -51,3 +51,7 @@ git diff --check fc17fafbc751ddc89afdda33d33844ee240643b6
 | HTTP 最小重現 313abd7f | 2 | 0 | 0 | 0 |
 | QA analytics 313abd7f，後續未改產品程式 | 22 | 0 | 0 | 0 |
 | HTTP 29 項及全模組掛載 5 項 14ad9ca9 | 34 | 0 | 0 | 0 |
+| analytics Python 14ad9ca9，含 HTTP 29 項 | 180 | 0 | 0 | 0 |
+| analytics Node 313abd7f，套件內容未變 | 1161 | 0 | 0 | 0 |
+
+Python 與 QA 合計 202 項，掛載檢查額外 5 項。HTTP 29 項不重複加計。Starlette TestClient 使用 httpx 有一項棄用警告。Node 取消 0。JSON 解析、中央生成一致性、契約驗證（240 operations、407 schemas、64 event contracts）、文件及空白檢查均 exit 0。回退可移除兩個路由和依賴並還原局部提案，無資料遷移。
