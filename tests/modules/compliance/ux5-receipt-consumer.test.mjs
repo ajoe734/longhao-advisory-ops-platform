@@ -77,7 +77,7 @@ async function mount(t, scenario = submit) {
     }
     reads.push(url);
     if (url === base + "/materials") return Response.json({ items: [
-      { id: materialId, title: draft.title, latest_revision: 1, state: "draft" },
+      { id: scenario.listId ?? materialId, title: draft.title, latest_revision: 1, state: "draft" },
     ], next_cursor: null }, { headers: model.headers });
     if (typeof model.current === "function") return model.current();
     return Response.json(model.current, { headers: model.headers });
@@ -249,6 +249,32 @@ async function stillUnknown(ui, respond) {
   assert.equal(posts.length, 1);
 }
 
+test("receipt UTC timestamps reject invalid calendar dates before any current read", async t => {
+  const ui = await mount(t, submit);
+  const proof = structuredClone(accepted(submit, ui.posts[0]));
+  ui.model.current = submit.saved();
+  for (const invalid of ["2026-02-30T10:00:00Z", "2026-02-29T10:00:00.012345Z", "2026-12-01T24:00:00Z",
+    "0000-12-01T10:00:00Z", "2026-12-01T10:00:00.123Z", "2026-12-01T10:00:00.000000Z"]) {
+    proof.result.updated_at = proof.result.versions[0].submitted_at = invalid;
+    await stillUnknown(ui, () => Response.json(proof));
+  }
+  assert.equal(ui.uploads.length, 0);
+});
+
+for (const time of [at, "2028-02-29T10:00:00.000001Z", "2028-02-29T10:00:00.123456Z"]) {
+  test("receipt UTC timestamps accept service output " + time, async t => {
+    const ui = await mount(t, submit);
+    const proof = accepted(submit, ui.posts[0]);
+    proof.result.updated_at = proof.result.versions[0].submitted_at = time;
+    ui.model.lookup = () => Response.json(proof);
+    ui.model.current = proof.result;
+    await ui.click("查詢原筆");
+    await until(() => ui.text().includes("原命令已確認提交"));
+    assert.ok(ui.text().includes(time));
+    assert.equal(ui.posts.length, 1);
+  });
+}
+
 test("unknown, missing endpoint, malformed HTTP and lost lookup keep the same request locked", async t => {
   const ui = await mount(t, decide);
   const proof = accepted(decide, ui.posts[0]);
@@ -417,6 +443,78 @@ test("cross-tenant policy receipts and cross-tenant current reads cannot publish
   await until(() => ui.find('[data-state="denied"]'));
   assert.doesNotMatch(ui.text(), /回傳機密|原制度|原命令已確認|uc18:/);
   assert.ok(!ui.find(".compliance-form"));
+});
+
+async function rejectOlderRead(ui, scenario, older, action) {
+  const proof = accepted(scenario, ui.posts[0]);
+  ui.model.lookup = () => Response.json(proof);
+  ui.model.current = older;
+  const before = ui.reads.length;
+  await ui.click("查詢原筆");
+  await until(() => ui.reads.length > before && !ui.find('[data-state="loading"]'));
+  assert.equal(ui.reads[before], base + (scenario.policy ? "/policies" : "/materials/" + proof.command.aggregate_id));
+  assert.ok(!ui.button(action), "a stale GET must not restore the action");
+  assert.ok(ui.find('[data-state="unknown"]')?.textContent.includes(ui.posts[0].key));
+  assert.doesNotMatch(ui.text(), /原命令已確認|已允許/);
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.uploads.length, scenario.uploads);
+}
+
+test("highest authorized version prevents SUBMIT recovery from reviving a withdrawn material", async t => {
+  const ui = await mount(t, submit);
+  const row = { ...priorApproval, created_by: actor };
+  const withdrawn = material({ ...row, state: "withdrawn",
+    decisions: [...row.decisions, { ...record, actor_id: id(17), decision: "withdraw" }] }, 4);
+  ui.model.current = withdrawn;
+  await ui.click("重新載入");
+  await until(() => ui.text().includes("內部核准已撤回"));
+  assert.ok(ui.text().includes(ui.posts[0].key));
+  await rejectOlderRead(ui, submit, material(row, 3, use.operation), use.label);
+  ui.model.current = withdrawn;
+  await ui.click("查詢原筆");
+  await until(() => ui.text().includes("原命令已確認提交"));
+  assert.match(ui.text(), /內部核准已撤回/);
+  assert.ok(!ui.button(use.label));
+  assert.deepEqual(ui.queries[1], ui.queries[0]);
+  assert.equal(ui.posts.length, 1);
+});
+
+test("highest authorized version survives switching tabs and stale policy reloads", async t => {
+  const ui = await mount(t, propose);
+  ui.model.current = board(6, { ...version, change_summary: "最新制度" });
+  await ui.click("重新載入");
+  await until(() => ui.text().includes("最新制度"));
+  await ui.click("廣告與活動素材");
+  await until(() => ui.button(/^合成素材/));
+  const older = board(5, { ...version, state: "returned", change_summary: "舊制度" }, [propose.operation]);
+  older.service_gates.items[0].service_activation_allowed = true;
+  ui.model.current = older;
+  await ui.click("制度版本");
+  await until(() => ui.button("查詢原筆"));
+  assert.doesNotMatch(ui.text(), /舊制度|已允許/);
+  await rejectOlderRead(ui, propose, older, propose.label);
+  ui.model.current = board(7, { ...version, state: "returned", change_summary: "新修訂" }, [propose.operation]);
+  await ui.click("查詢原筆");
+  await until(() => ui.text().includes("原命令已確認提交"));
+  assert.match(ui.text(), /新修訂/);
+  assert.ok(!ui.button(propose.label).matches(":disabled"));
+  assert.deepEqual(ui.queries[1], ui.queries[0]);
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.uploads.length, 3);
+});
+
+test("highest authorized version for CREATE follows the resolved material ID across readers", async t => {
+  const ui = await mount(t, { ...create, listId: created });
+  const view = { ...create.saved(), version: 2, versions: [{ ...savedDraft, state: "submitted", submitted_at: at }] };
+  ui.model.current = view;
+  await ui.click(/^合成素材/);
+  await until(() => ui.text().includes("待法遵覆核"));
+  await rejectOlderRead(ui, create, { ...create.saved(), allowed_actions: [submit.operation] }, submit.label);
+  ui.model.current = view;
+  await ui.click("查詢原筆");
+  await until(() => ui.text().includes("原命令已確認提交") && ui.text().includes("待法遵覆核"));
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.uploads.length, 1);
 });
 
 test("failed or stale current reads never grant historical actions, only a fresh GET enables new work", async t => {
