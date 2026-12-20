@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { CompanyPoolPolicyVersion, PoolEvaluationResult, ViewState } from "./types";
 
 function taipeiTimestamp(value: string): string | null {
@@ -14,25 +14,52 @@ function taipeiTimestamp(value: string): string | null {
 export function PolicyPreview({ policyState, state, onPreview }: {
   policyState: ViewState<CompanyPoolPolicyVersion>;
   state: ViewState<PoolEvaluationResult>;
-  onPreview: (policyVersion: string, asOf: string) => void;
+  onPreview: (policyVersion: string, asOf: string) => void | Promise<void>;
 }) {
   const [asOf, setAsOf] = useState("");
+  const [pending, setPending] = useState<{ policyVersion: string; timestamp: string } | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const inFlight = useRef(false);
+  useEffect(() => () => { inFlight.current = false; }, []);
+
   const policy = policyState.kind === "ready" || policyState.kind === "stale" || policyState.kind === "conflict" ? policyState.value : null;
   const timestamp = taipeiTimestamp(asOf);
-  const submit = (event: React.FormEvent) => {
+  const submitted = policy && pending;
+  const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (policy && timestamp) onPreview(policy.policy_version, timestamp);
+    // A second submit can arrive before React commits the disabled controls.
+    if (inFlight.current || !policy || !timestamp) return;
+    inFlight.current = true;
+    const request = { policyVersion: policy.policy_version, timestamp };
+    setPending(request);
+    setUnconfirmed(false);
+    try {
+      const completion = onPreview(request.policyVersion, request.timestamp);
+      if (completion && typeof completion.then === "function") await completion;
+    } catch {
+      if (inFlight.current) setUnconfirmed(true);
+    } finally {
+      if (inFlight.current) {
+        inFlight.current = false;
+        setPending(null);
+      }
+    }
   };
   return <section className="m11-panel" aria-labelledby="policy-preview-title">
     <h1 id="policy-preview-title">政策預演</h1>
     <PolicyState state={policyState} />
     <p id="policy-preview-help">依目前已核准的政策讀取服務中斷規則；預演不會實際回收客戶。</p>
-    <form onSubmit={submit} aria-describedby="policy-preview-help">
-      <label>政策版本<input value={policy?.policy_version ?? ""} readOnly aria-readonly="true" /></label>
-      <label>評估時間（台北時間 UTC+08:00）<input type="datetime-local" step="1" value={asOf} onChange={event => setAsOf(event.target.value)} required /></label>
-      <button type="submit" disabled={!policy || !timestamp}>預演（dry_run）</button>
+    <form onSubmit={submit} aria-describedby="policy-preview-help" aria-busy={!!pending}>
+      <label>政策版本<input value={submitted?.policyVersion ?? policy?.policy_version ?? ""} readOnly aria-readonly="true" /></label>
+      <label>評估時間（台北時間 UTC+08:00）
+        <input type="datetime-local" step="1" value={asOf} disabled={!!pending}
+          onChange={event => { if (!inFlight.current) setAsOf(event.target.value); }} required />
+      </label>
+      <button type="submit" disabled={!!pending || !policy || !timestamp}>預演（dry_run）</button>
     </form>
-    <Result state={state} />
+    {pending ? <p role="status">政策預演中…{submitted && `送出版本 ${submitted.policyVersion}，評估時間 ${submitted.timestamp}`}</p>
+      : unconfirmed ? <p role="alert">無法確認預演結果，請核對政策版本與評估時間後再試。</p>
+      : <Result state={state} />}
   </section>;
 }
 
