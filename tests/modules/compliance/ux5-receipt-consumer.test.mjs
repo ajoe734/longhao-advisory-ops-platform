@@ -173,6 +173,17 @@ const policyDecide = { operation: "decide_compliance_policy", role: "compliance_
   route: "/policies/decisions", label: "提交制度覆核", uploads: 1, view: board(2, version, ["decide_compliance_policy"]),
   fields: decision, saved: () => board(3, { ...version, state: "approved", effective_at: at, decision: record }) };
 
+// _propose appends a version. Later decisions can change its state, never its frozen fields.
+function laterPolicyBoard(scenario, actions = []) {
+  const original = scenario.saved().lines[0].versions[0];
+  const returned = { ...record, actor_id: id(16), decision: "return", reason: "請補過渡方案" };
+  const current = board(7, scenario === propose ? { ...original, state: "returned", decision: returned } : original, actions);
+  current.lines[0].versions.push({ ...version, revision: 2, change_summary: "目前制度",
+    revision_sha256: "35f38e85b0e6fc3480c8f9309e1834b37afa708852dcd5ab5fdcb088b398a294",
+    state: "returned", decision: returned });
+  return current;
+}
+
 // Build the proposed HTTP response from the captured business POST only.
 // No information from the lookup request participates in this fixture.
 function accepted(scenario, post) {
@@ -222,7 +233,7 @@ for (const scenario of [create, revise, submit, decide, withdraw, use, propose, 
     assert.ok(!find(".compliance-form fieldset:enabled"));
     assert.doesNotMatch(text(), /原始理由|合成版本二|原制度|原命令已確認/);
     const latest = scenario.policy
-      ? board(7, { ...version, change_summary: "目前制度" })
+      ? laterPolicyBoard(scenario)
       : { ...proof.result, version: 8, versions: proof.result.versions.map(row => ({ ...row, title: "目前素材" })) };
     model.current = latest;
     current.resolve(Response.json(latest, { headers: model.headers }));
@@ -247,6 +258,68 @@ async function stillUnknown(ui, respond) {
   assert.doesNotMatch(text(), /原命令已確認|已查到相符|回傳機密|synthetic-operator/);
   assert.equal(reads.length, before, "no fallback to a matching object");
   assert.equal(posts.length, 1);
+}
+
+for (const scenario of [propose, policyDecide]) {
+  for (const [name, corrupt] of [
+    ["missing revision", line => { line.versions = []; }],
+    ["other scope", line => { line.service_scope = "dedicated_member_portfolio"; }],
+    ["other document", line => { line.document = "disclosure"; }],
+    ["duplicate document", (line, view) => { view.lines.push({ ...line, versions: [] }); }],
+    ["duplicate revision", line => { line.versions.push(line.versions[0]); }],
+    ["wrong revision", line => { line.versions[0].revision++; }],
+    ["wrong digest", line => { line.versions[0].revision_sha256 = "f".repeat(64); }],
+    ["different proposer", line => { line.versions[0].created_by = id(42); }],
+    ["changed filing evidence", line => { line.versions[0].filing_receipt = asset(42); }],
+  ]) {
+    test("current policy target " + scenario.label + " rejects " + name, async t => {
+      const ui = await mount(t, scenario);
+      const proof = accepted(scenario, ui.posts[0]);
+      ui.model.lookup = () => Response.json(proof);
+      const view = structuredClone(proof.result);
+      view.allowed_actions = [scenario.operation];
+      view.service_gates.items[0].service_activation_allowed = true;
+      corrupt(view.lines[0], view);
+      ui.model.current = view;
+      const before = ui.reads.length;
+      await ui.click("查詢原筆");
+      await until(() => ui.queries.length && !ui.find('[data-state="loading"]'));
+      assert.deepEqual(ui.reads.slice(before), [base + "/policies"]);
+      assert.ok(ui.find('[data-state="unknown"]')?.textContent.includes(ui.posts[0].key));
+      assert.doesNotMatch(ui.text(), /原命令已確認|已允許/);
+      assert.ok(!ui.find(".compliance-form fieldset:enabled"));
+      ui.model.current = laterPolicyBoard(scenario, scenario === propose ? [propose.operation] : []);
+      await ui.click("查詢原筆");
+      await until(() => ui.text().includes("原命令已確認提交"));
+      assert.deepEqual(ui.queries[1], ui.queries[0]);
+      assert.match(ui.text(), /目前制度/);
+      assert.doesNotMatch(ui.text(), /已允許/);
+      assert.equal(!!ui.button(propose.label)?.matches(":enabled"), scenario === propose);
+      assert.ok(!ui.button(policyDecide.label));
+      assert.equal(ui.posts.length, 1);
+      assert.equal(ui.uploads.length, scenario.uploads);
+    });
+  }
+}
+
+for (const scenario of [submit, decide, withdraw, use]) {
+  for (const patch of [{ asset_id: id(42) }, { label: "替換過的附件名稱" }]) {
+    test("frozen material attachment " + scenario.label + " rejects changed " + Object.keys(patch)[0], async t => {
+      const ui = await mount(t, scenario);
+      const proof = accepted(scenario, ui.posts[0]);
+      const changed = structuredClone(proof);
+      Object.assign(changed.result.versions[0].content_evidence, patch);
+      ui.model.current = scenario.saved();
+      await stillUnknown(ui, () => Response.json(changed));
+      assert.ok(!ui.find(".compliance-form fieldset:enabled"));
+      ui.model.lookup = () => Response.json(proof);
+      await ui.click("查詢原筆");
+      await until(() => ui.text().includes("原命令已確認提交"));
+      assert.deepEqual(ui.queries[1], ui.queries[0]);
+      assert.equal(ui.posts.length, 1);
+      assert.equal(ui.uploads.length, scenario.uploads);
+    });
+  }
 }
 
 test("receipt UTC timestamps reject invalid calendar dates before any current read", async t => {
@@ -507,10 +580,10 @@ test("highest authorized version survives switching tabs and stale policy reload
   await until(() => ui.button("查詢原筆"));
   assert.doesNotMatch(ui.text(), /舊制度|已允許/);
   await rejectOlderRead(ui, propose, older, propose.label);
-  ui.model.current = board(7, { ...version, state: "returned", change_summary: "新修訂" }, [propose.operation]);
+  ui.model.current = laterPolicyBoard(propose, [propose.operation]);
   await ui.click("查詢原筆");
   await until(() => ui.text().includes("原命令已確認提交"));
-  assert.match(ui.text(), /新修訂/);
+  assert.match(ui.text(), /目前制度/);
   assert.ok(!ui.button(propose.label).matches(":disabled"));
   assert.deepEqual(ui.queries[1], ui.queries[0]);
   assert.equal(ui.posts.length, 1);
@@ -562,12 +635,12 @@ test("failed or stale current reads never grant historical actions, only a fresh
     assert.doesNotMatch(ui.text(), /原制度|原命令已確認|已允許|回傳機密/);
     assert.ok(!ui.find(".compliance-form"));
   }
-  ui.model.current = board(6, { ...version, state: "returned", change_summary: "目前制度" }, ["propose_compliance_policy"]);
+  ui.model.current = laterPolicyBoard(propose, [propose.operation]);
   await ui.click("查詢原筆");
   await until(() => ui.text().includes("原命令已確認提交"));
   assert.ok(!ui.button(propose.label).matches(":disabled"));
   assert.match(ui.text(), /目前制度/);
-  assert.doesNotMatch(ui.text(), /原制度|已允許/);
+  assert.doesNotMatch(ui.text(), /已允許/);
   assert.equal(ui.uploads.length, 3);
   assert.equal(ui.posts.length, 1);
 });
