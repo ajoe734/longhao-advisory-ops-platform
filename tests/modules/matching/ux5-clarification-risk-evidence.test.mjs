@@ -164,3 +164,66 @@ test("switching customers replaces risk facts without another fetch on open or c
   await dismiss(ui);
   assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", path(customer)], ["GET", path(other)]]);
 });
+
+const firstRun = { evaluation_version: 1, state: "eligible", evaluated_at: "2026-10-01T01:00:00Z", rule_version: "rule-1" };
+const staleCurrent = { ...current, stale: true, state: "needs_review", reason: "evaluation_stale" };
+
+for (const [scenario, fields, expected] of [
+  ["blank market", { market: " " }, "依據不足"],
+  ["unknown risk", { risk_level: "future" }, "依據不足"],
+  ["complete evidence", {}, "符合資格"],
+]) {
+  for (const historical of [false, true]) {
+    test(`stale sources preserve the loaded ${historical ? "historical" : "current"} run label with ${scenario}`, async t => {
+      const snapshot = { ...current, ...firstRun, stale: true, history: [firstRun], candidates: [{ ...eligible, ...fields }] };
+      const ui = await mount(t, ({ url }) => Response.json(historical
+        ? url === path(customer) ? { ...staleCurrent, history: [firstRun] } : snapshot
+        : { ...snapshot, state: "needs_review", reason: "evaluation_stale" }));
+      const reads = [path(customer)];
+      if (historical) {
+        button(ui.panel(), /^第 1 次/).click();
+        await until(() => ui.panel().textContent.includes("歷史評估"));
+        reads.push(path(customer) + "?evaluation_version=1");
+      }
+      const drawer = await ui.open();
+      assert.match(drawer.textContent, historical ? /歷史評估 · 唯讀/ : /結果已過期 · 唯讀/);
+      assert.equal(drawer.querySelectorAll("button").length, 1);
+      for (const root of [ui.panel(), drawer]) assert.ok(rows(root)[0].includes(expected));
+      await dismiss(ui);
+      assert.deepEqual(ui.requests.map(r => [r.method, r.url]), reads.map(url => ["GET", url]));
+      assert.ok(button(ui.panel(), /^第 1 次/).textContent.includes(` · ${expected} · `));
+    });
+  }
+}
+
+for (const [scenario, fields] of [
+  ["empty reference", { portfolio_ref: "" }],
+  ["whitespace reference", { portfolio_ref: "  " }],
+  ["empty reference and name", { portfolio_ref: "", name: "" }],
+]) {
+  test(`${scenario} cannot support eligibility in the page, drawer or run label`, async t => {
+    const ui = await mount(t, () => Response.json({ ...current, ...firstRun, history: [firstRun],
+      candidates: [{ ...eligible, ...fields }] }));
+    const drawer = await ui.open();
+    for (const root of [ui.panel(), drawer]) {
+      assert.doesNotMatch(root.textContent, /符合資格|符合該次評估規則|已核定/);
+      assert.match(rows(root)[0], /依據不足/);
+    }
+    assert.equal(ui.panel().querySelector("h4[aria-live]").textContent, "依據不足");
+    assert.equal(drawer.querySelector("dl + h3 + p").textContent, "依據不足");
+    assert.match(button(ui.panel(), /^第 1 次/).textContent, /依據不足/);
+  });
+}
+
+test("only the identified eligible model supports a mixed result", async t => {
+  const ui = await mount(t, () => Response.json({ ...current, ...firstRun, history: [firstRun],
+    candidates: [{ ...eligible, portfolio_ref: " ", name: "無引用模型" }, eligible] }));
+  const drawer = await ui.open();
+  for (const root of [ui.panel(), drawer]) {
+    assert.match(rows(root)[0], /無引用模型.*依據不足/);
+    assert.match(rows(root)[1], /合成模型丙.*符合資格/);
+  }
+  assert.equal(ui.panel().querySelector("h4[aria-live]").textContent, "符合資格");
+  assert.match(drawer.querySelector("dl + h3 + p").textContent, /^符合資格/);
+  assert.match(button(ui.panel(), /^第 1 次/).textContent, /符合資格/);
+});
