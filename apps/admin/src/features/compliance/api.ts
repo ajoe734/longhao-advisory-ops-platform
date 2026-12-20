@@ -160,13 +160,32 @@ async function frozenPolicy(row: PolicyVersion) {
       applicability, system_impact, filing_note, revision, document_evidence, training_evidence, filing_receipt });
 }
 
+function completeDecision(item: Decision, row: Revision) {
+  return uuid(item?.actor_id) && item.actor_id !== row.created_by && recorded(item.at)
+    && typeof item.reason === "string" && !!item.reason.trim() && evidence(item.evidence);
+}
+
+// _policy_decide replaces an approval only when another revision is approved.
+// A newer proposal or return alone leaves the earlier approval in force.
+function consistentPolicyStates(rows: PolicyVersion[]) {
+  const approved = rows.findLast(row => row.decision?.decision === "approve");
+  return rows.every(row => {
+    const { decision, state, effective_at } = row;
+    if (decision === null) return row === rows.at(-1) && state === "submitted" && effective_at === null;
+    if (!completeDecision(decision, row)) return false;
+    if (decision.decision === "return") return state === "returned" && effective_at === null;
+    return decision.decision === "approve" && effective_at === decision.at
+      && state === (row === approved ? "approved" : "superseded");
+  });
+}
+
 // Each document has its own append-only sequence, independent of the board version.
 function policyVersions(view: Material | PolicyBoard, scope: unknown, document: unknown) {
   if (!("lines" in view) || !Array.isArray(view.lines) || !Array.isArray(view.service_gates?.items)) return;
   const lines = view.lines.filter(line => line?.service_scope === scope && line.document === document);
   const rows = lines.length === 1 ? lines[0]?.versions : undefined;
   if (Array.isArray(rows) && rows.every((row, index) => row?.revision === index + 1
-      && row.service_scope === scope && row.document === document)) return rows;
+      && row.service_scope === scope && row.document === document) && consistentPolicyStates(rows)) return rows;
 }
 
 async function policyHistory(view: Material | PolicyBoard, query: Lookup, principal: Principal) {
@@ -175,16 +194,17 @@ async function policyHistory(view: Material | PolicyBoard, query: Lookup, princi
   if (!row || !completeRevision(row) || !await frozenPolicy(row)) return;
   if (operation === "propose_compliance_policy") {
     if (row.created_by !== principal.actor || row.decision !== null) return;
-  } else if (!row.decision || !recorded(row.decision.at) || !evidence(row.decision.evidence)
-      || (row.decision.decision === "approve" && row.effective_at !== row.decision.at)) return;
+  } else if (!row.decision) return;
   return row;
 }
 
 // A later return, approval or replacement can change state and append revisions.
 // The original revision and any decision already taken must remain in place.
-async function retainsPolicy(current: Material | PolicyBoard, saved: PolicyVersion) {
-  const row = policyVersions(current, saved.service_scope, saved.document)?.[saved.revision - 1];
-  if (!row || row.revision_sha256 !== saved.revision_sha256 || row.created_by !== saved.created_by
+async function retainsPolicy(current: Material | PolicyBoard, saved: PolicyVersion, version: number) {
+  const rows = policyVersions(current, saved.service_scope, saved.document);
+  const row = rows?.[saved.revision - 1];
+  if (!row || (current.version === version && (row.state !== saved.state || rows.length !== saved.revision))
+      || row.revision_sha256 !== saved.revision_sha256 || row.created_by !== saved.created_by
       || row.created_at !== saved.created_at || !await frozenPolicy(row)) return false;
   return !saved.decision || (row.effective_at === saved.effective_at
     && canonicalJson(row.decision) === canonicalJson(saved.decision));
@@ -202,15 +222,41 @@ export function retainsMaterialRevision(row: Variant | undefined, original: Vari
       canonicalJson(row.decisions[index]) === canonicalJson(decision));
 }
 
+// _revise supersedes an unsubmitted draft. _decide preserves the approval
+// and its time on withdrawal, without reactivating an older approval.
+function consistentMaterialStates(view: Material) {
+  const approved = view.versions.findLast(row => row.decisions?.[0]?.decision === "approve");
+  const effective = approved?.decisions.length === 1 ? approved.revision : null;
+  return view.effective_revision === effective && view.versions.every(row => {
+    const { state, decisions, submitted_at, effective_at } = row;
+    const latest = row === view.versions.at(-1);
+    if (row.created_by !== view.created_by || !Array.isArray(decisions)
+        || !decisions.every(item => completeDecision(item, row))) return false;
+    if (submitted_at === null) return !decisions.length && effective_at === null
+      && state === (latest ? "draft" : "superseded");
+    if (!recorded(submitted_at)) return false;
+    if (!decisions.length) return latest && state === "submitted" && effective_at === null;
+    const [first, second] = decisions;
+    if (first?.decision === "return") return decisions.length === 1 && state === "returned" && effective_at === null;
+    if (first?.decision !== "approve" || effective_at !== first.at) return false;
+    if (decisions.length === 2) return second?.decision === "withdraw" && state === "withdrawn";
+    return decisions.length === 1 && state === (row === approved ? "approved" : "superseded");
+  });
+}
+
 function materialRevision(view: Material, revision?: number) {
-  if (Array.isArray(view.versions) && view.versions.every((row, index) => row?.revision === index + 1))
+  if (Array.isArray(view.versions) && view.versions.every((row, index) => row?.revision === index + 1)
+      && consistentMaterialStates(view))
     return view.versions[(revision ?? view.versions.length) - 1];
 }
 
-async function retainsMaterial(current: Material | PolicyBoard, saved: Variant, use?: { index: number; record: Use }) {
+async function retainsMaterial(current: Material | PolicyBoard, history: Material, saved: Variant, use?: { index: number; record: Use }) {
   if (!("id" in current)) return false;
   const row = materialRevision(current, saved.revision);
   if (!row || !retainsMaterialRevision(row, saved) || !await frozenMaterial(row)) return false;
+  if (current.version === history.version && (row.state !== saved.state
+      || current.effective_revision !== history.effective_revision || current.versions.length !== history.versions.length
+      || current.uses.length !== history.uses.length)) return false;
   return !use || (canonicalJson(current.uses[use.index]) === canonicalJson(use.record)
     && current.uses.filter(entry => entry.id === use.record.id).length === 1);
 }
@@ -347,7 +393,7 @@ export class ComplianceApi {
       const saved = await policyHistory(result, request, principal);
       if (!saved || !verifyResult(result, principal.actor)) return unknown;
       return { kind: "accepted", path: "/policies", version: result.version,
-        verifyCurrent: current => retainsPolicy(current, saved) };
+        verifyCurrent: current => retainsPolicy(current, saved, result.version) };
     }
     if (!("id" in result)) return unknown;
     const revision = request.payload.revision;
@@ -357,7 +403,7 @@ export class ComplianceApi {
     const use = operation === "record_compliance_material_use"
       ? { index: result.uses.length - 1, record: result.uses.at(-1)! } : undefined;
     return { kind: "accepted", path: "/materials/" + id, version: result.version,
-      verifyCurrent: current => retainsMaterial(current, saved, use) };
+      verifyCurrent: current => retainsMaterial(current, result, saved, use) };
   }
 
   post<T>(path: string, body: string, key: string, version?: number) {
