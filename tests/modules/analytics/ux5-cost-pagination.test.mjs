@@ -38,7 +38,7 @@ from decimal import Decimal
 from dataclasses import replace
 from jsonschema import Draft202012Validator
 from modules.analytics.mock_facts import MockFacts, START, source
-from modules.analytics.service import AnalyticsService
+from modules.analytics.service import AnalyticsService, Period, summarize
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 
 class Costs(MockFacts):
@@ -62,7 +62,7 @@ doc = yaml.safe_load(open("api/openapi.yaml"))
 def checked(name, value):
     Draft202012Validator({"components":doc["components"], "$ref":"#/components/schemas/Analytics"+name}).validate(value)
     return value
-def samples(actor, hidden_role):
+def samples(actor, hidden_role, parent=False):
     p = PERSONAS_BY_KEY[actor].principal()
     facts = Costs(str(p.tenant_id))
     service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("${cutoff}"))
@@ -70,6 +70,13 @@ def samples(actor, hidden_role):
     for size in (40, 50):
         facts.size, facts.hidden_role = size, hidden_role
         overview = checked("Overview", service.view(p, *args))
+        if parent:
+            # view normally segments this metric. Exercise the complete parent allowed by OpenAPI.
+            m = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
+            period = Period.parse(*args[:2], None, service.clock())
+            d = facts.metric(str(p.tenant_id), m["id"], period, p)
+            m.update(summarize(list(d.samples), d.gaps), groups=[])
+            checked("Overview", overview)
         pages = [service.records(p, "service_cost_per_customer", *args, None, offset, 20) for offset in (0,20)]
         out[str(size)] = dict(overview=overview,
             economics=checked("Economics", service.economics(p, *args)) if overview["can_view_economics"] else None,
@@ -84,9 +91,17 @@ def samples(actor, hidden_role):
             short = json.loads(json.dumps(pages))
             short[1]["records"][-1]["numerator"] = "2.49"
             out["short"] = dict(out["40"], pages=[checked("RecordResult", page) for page in short])
+            if parent:
+                extra = json.loads(json.dumps(pages))
+                extra[1]["records"][-1]["numerator"] = "2.51"
+                out["extra"] = dict(out["40"], pages=[checked("RecordResult", page) for page in extra])
+                unknown = json.loads(json.dumps(overview))
+                next(m for m in unknown["metrics"] if m["id"] == "service_cost_per_customer")["observations"] = None
+                out["unknown"] = dict(out["short"], overview=checked("Overview", unknown))
     return out
 out = samples("finance-operator", "service_supervisor")
 out["supervisor"] = samples("service-supervisor", "finance_operator")
+out["parent"] = samples("service-supervisor", "finance_operator", parent=True)
 print(json.dumps(out))
 `], { env: { ...process.env, PYTHONPATH: ".:apps/api/src" }, encoding: "utf8" }));
 
@@ -316,16 +331,29 @@ test("rejected source version cannot enter evidence, retry keeps the valid first
 });
 
 for (const route of ["/crm/funnel", "/finance/revenue"]) {
-  for (const scenario of ["over", "short", "40", "50"]) {
+  for (const scenario of ["over", "short", "40", "50", "parent short", "parent extra", "parent 40", "parent 50", "parent unknown"]) {
     test(route + " service supervisor " + scenario, async t => {
-      const data = structuredClone(fixtures.supervisor[scenario]);
+      const parent = scenario.startsWith("parent ");
+      const cases = parent ? fixtures.parent : fixtures.supervisor;
+      const key = scenario.replace(/^parent /, "");
+      const data = structuredClone(cases[key]);
       const metric = costMetric(data);
-      const group = metric.groups.find(g => g.key === "guided_member");
+      const summary = parent ? metric : metric.groups.find(g => g.key === "guided_member");
+      if (parent) {
+        assert.deepEqual(metric.groups, []);
+        assert.equal(Number(metric.denominator), key === "50" ? 50 : 40);
+        const rows = data.pages.flatMap(page => page.records);
+        assert.equal(new Set(rows.map(row => row.id)).size, 40);
+        assert.ok(rows.every(row => row.id.trim() && row.state === "observed" &&
+          row.group === "guided_member" && Number(row.denominator) === 1));
+        assert.equal(rows.reduce((sum, row) => sum + Math.round(Number(row.numerator) * 100), 0),
+          { short: 9999, extra: 10001, 40: 10000, 50: 8000, unknown: 9999 }[key]);
+      }
       assert.equal(data.overview.can_view_economics, false);
       assert.equal(metric.can_drill, true);
-      assert.equal(group.state, "complete");
-      assert.equal(Number(group.numerator), 100);
-      assert.equal(group.observations, scenario === "50" ? 50 : 40);
+      assert.equal(summary.state, "complete");
+      assert.equal(Number(summary.numerator), 100);
+      assert.equal(summary.observations, key === "unknown" ? null : key === "50" ? 50 : 40);
       assert.equal(data.pages[1].total, 40);
       assert.equal(data.pages[1].next_offset, null);
       const v = await mount(t, route, data, undefined, "service-supervisor");
@@ -333,14 +361,14 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       await v.click("下一頁");
       noFinance();
       assert.deepEqual(v.reads.filter(r => r.offset).map(r => r.offset), ["0", "20"]);
-      if (scenario === "over" || scenario === "short") {
+      if (["over", "short", "extra"].includes(key)) {
         assert.ok(v.conflict(), "expected reread, visible rows " + v.rows()?.length);
         assert.ok(!v.rows() && !v.open());
         assert.doesNotMatch(v.find(".analytics table").textContent, /2\.5 元/);
         v.button("查資料缺口").click();
         await until(() => v.find('.analytics section[aria-label="資料缺口"]'));
         assert.ok(v.conflict() && !v.open());
-        Object.assign(data, structuredClone(fixtures.supervisor[40]));
+        Object.assign(data, structuredClone(cases[40]));
         v.conflict().click();
         await until(v.open);
         assert.equal(v.reads.filter(r => r.mode === "mock_reconciliation" && r.pathname.endsWith("/metrics")).length, 2);
@@ -350,7 +378,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       assert.ok(!v.conflict() && v.open());
       assert.equal(v.rows().length, 20);
       assert.match(v.rows()[19].textContent, /customer-39/);
-      assert.match(v.find(".analytics table").textContent, scenario === "50" ? /2 元/ : /2\.5 元/);
+      assert.match(v.find(".analytics table").textContent, key === "50" ? /2 元/ : /2\.5 元/);
       noFinance();
     });
   }
