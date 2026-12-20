@@ -103,14 +103,61 @@ export type Commands<T> = {
   conflictForm: RefObject<HTMLFormElement | null>;
 };
 
+// HTTP projections are untrusted even on 2xx. Check the fields consumed by
+// the renderers without enumerating business states or granted actions.
+const objectRow = (value: unknown) => !!value && typeof value === "object" && !Array.isArray(value);
+const textField = (value: unknown) => typeof value === "string";
+const optionalText = (value: unknown) => value == null || textField(value);
+const labelKey = (value: string) => textField(value) && !Object.hasOwn(Object.prototype, value);
+const validEvidence = (asset: Evidence) => objectRow(asset)
+  && [asset.asset_id, asset.sha256, asset.label].every(textField);
+const validDecision = (record: Decision) => objectRow(record) && labelKey(record.decision)
+  && textField(record.actor_id) && textField(record.reason) && optionalText(record.at) && validEvidence(record.evidence);
+const validRevision = (row: PolicyLine["versions"][number] | Material["versions"][number]) =>
+  objectRow(row) && Number.isSafeInteger(row.revision) && textField(row.revision_sha256)
+  && labelKey(row.state) && textField(row.created_by) && labelKey(row.service_scope)
+  && optionalText(row.created_at) && optionalText(row.effective_at);
+
 function validRecord(view: RecordView, path: string, owner?: MaterialOwner) {
-  if (!Number.isSafeInteger(view.version) || view.version < 1 || !Array.isArray(view.allowed_actions)) return false;
-  if (path === "/policies") return "lines" in view && Array.isArray(view.lines) && Array.isArray(view.service_gates?.items);
-  return "id" in view && !!view.id && (path === "/materials" || path === `/materials/${view.id}`)
-    && typeof view.tenant_id === "string" && !!view.tenant_id.trim()
-    && typeof view.created_by === "string" && !!view.created_by.trim()
+  if (!objectRow(view) || !Number.isSafeInteger(view.version) || view.version < 1
+      || !Array.isArray(view.allowed_actions) || !view.allowed_actions.every(textField)) return false;
+  if (path === "/policies") {
+    return "lines" in view && Array.isArray(view.lines) && view.lines.every(line =>
+      objectRow(line) && labelKey(line.service_scope) && labelKey(line.document) && textField(line.company_status)
+      && optionalText(line.baseline_source) && optionalText(line.gap)
+      && (line.responsible_role === undefined || labelKey(line.responsible_role))
+      // DocumentLine already renders an isolated retry alert for a null history.
+      && (line.versions === null || (Array.isArray(line.versions) && line.versions.every(row =>
+        validRevision(row) && labelKey(row.document) && textField(row.change_summary)
+        && [row.applicability, row.system_impact, row.filing_note].every(optionalText)
+        && validEvidence(row.document_evidence) && validEvidence(row.training_evidence)
+        && (row.filing_receipt === null || validEvidence(row.filing_receipt))
+        && (row.decision === null || validDecision(row.decision))))))
+      && objectRow(view.service_gates) && Array.isArray(view.service_gates.items)
+      && view.service_gates.items.every(gate => objectRow(gate) && labelKey(gate.service_scope)
+        && textField(gate.company_status) && [gate.customer_display_allowed, gate.service_activation_allowed]
+          .every(flag => flag === undefined || typeof flag === "boolean"));
+  }
+  return "id" in view && textField(view.id) && !!view.id.trim() && (path === "/materials" || path === `/materials/${view.id}`)
+    && textField(view.tenant_id) && !!view.tenant_id.trim()
+    && textField(view.created_by) && !!view.created_by.trim()
     && (!owner || (owner.id === view.id && owner.tenant_id === view.tenant_id && owner.created_by === view.created_by))
-    && !!view.versions?.length && Array.isArray(view.uses) && Array.isArray(view.metrics_by_source);
+    && (view.effective_revision === null || Number.isSafeInteger(view.effective_revision))
+    && Array.isArray(view.versions) && view.versions.length > 0 && view.versions.every(row =>
+      validRevision(row) && [row.title, row.source_ref, row.content].every(textField)
+      && [row.purpose, row.audience, row.channel].every(labelKey) && optionalText(row.submitted_at)
+      && validEvidence(row.content_evidence) && Array.isArray(row.decisions) && row.decisions.every(validDecision))
+    && Array.isArray(view.uses) && view.uses.every(use =>
+      objectRow(use) && [use.id, use.placement_ref, use.revision_sha256, use.source_ref].every(textField)
+      && optionalText(use.used_at) && [use.purpose, use.audience, use.channel].every(labelKey)
+      && [use.revision, use.cost_twd_cents, use.opportunities, use.conversions].every(Number.isSafeInteger)
+      && validEvidence(use.evidence) && validEvidence(use.approval_evidence)
+      && Array.isArray(use.policy_versions) && use.policy_versions.every(ref => objectRow(ref)
+        && labelKey(ref.document) && Number.isSafeInteger(ref.revision) && textField(ref.revision_sha256)))
+    && Array.isArray(view.metrics_by_source) && view.metrics_by_source.every(metrics => objectRow(metrics)
+      && [metrics.source_ref, metrics.first_used_at, metrics.last_used_at].every(textField)
+      && [metrics.uses, metrics.cost_twd_cents, metrics.opportunities, metrics.conversions].every(Number.isFinite)
+      && [metrics.conversion_rate_bps, metrics.cost_per_conversion_twd_cents].every(n => n === null || Number.isFinite(n)));
 }
 
 export function useCommands<T extends RecordView>(api: ComplianceApi, resource: string, options: {

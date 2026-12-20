@@ -93,3 +93,98 @@ async function recover(t, route, broken, restored, expected) {
 
 test("null policy line keeps the workspace and recovers by GET", t =>
   recover(t, policies, { ...board, lines: [null] }, board, policy.change_summary));
+
+const gate = board.service_gates.items[0];
+const usage = {
+  id: "use-1", placement_ref: "合成位置", used_at: "2026-12-01T00:00:00Z",
+  revision: 1, revision_sha256: revision.revision_sha256, source_ref: revision.source_ref,
+  purpose: revision.purpose, channel: revision.channel, audience: revision.audience,
+  cost_twd_cents: 0, opportunities: 0, conversions: 0, evidence: evidence(2),
+  approval_evidence: evidence(3), policy_versions: [], actor_id: "operator", mode: "synthetic",
+};
+for (const [name, patch] of [
+  ["missing line fields", { lines: [{}] }],
+  ["null gate", { service_gates: { items: [null] } }],
+  ["non-boolean display gate", { service_gates: { items: [{ ...gate, customer_display_allowed: "false" }] } }],
+  ["non-array versions", { lines: [{ ...line, versions: {} }] }],
+  ["null revision", { lines: [{ ...line, versions: [null] }] }],
+  ["missing training evidence", { lines: [{ ...line, versions: [{ ...policy, training_evidence: null }] }] }],
+  ["invalid decision", { lines: [{ ...line, versions: [{ ...policy, decision: {} }] }] }],
+  ["object summary", { lines: [{ ...line, versions: [{ ...policy, change_summary: {} }] }] }],
+]) {
+  test("policy GET recovery · " + name, t => recover(t, policies, { ...board, ...patch, version: 99 },
+    { ...board, lines: [{ ...line, company_status: "future", versions: [] }] }, "待提出版本"));
+}
+
+for (const [name, patch] of [
+  ["array-like versions", { versions: { length: 1 } }],
+  ["null historical version", { versions: [null, revision] }],
+  ["missing content", { versions: [{ ...revision, content_evidence: null }] }],
+  ["null decision", { versions: [{ ...revision, decisions: [null] }] }],
+  ["object evidence label", { versions: [{ ...revision, content_evidence: { ...evidence(0), label: {} } }] }],
+  ["null use", { uses: [null] }],
+  ["missing approval evidence", { uses: [{ ...usage, approval_evidence: null }] }],
+  ["missing references", { uses: [{ ...usage, policy_versions: null }] }],
+  ["null policy reference", { uses: [{ ...usage, policy_versions: [null] }] }],
+  ["null metric", { metrics_by_source: [null] }],
+]) {
+  test("material GET recovery · " + name, t => recover(t, path, { ...material, ...patch, version: 99 },
+    { ...material, versions: [{ ...revision, state: "future" }], uses: [usage] }, usage.placement_ref));
+}
+
+for (const status of [401, 403]) {
+  test("malformed policy followed by denied GET " + status, async t => {
+    const ui = await mount(t, policies, { ...board, lines: [null] });
+    await until(() => ui.text().includes("無法取得原筆"));
+    ui.current = status;
+    await ui.click("重新載入");
+    await until(() => ui.find('[data-state="denied"]'));
+    assert.equal(ui.find(".compliance-form"), null);
+    assert.deepEqual(ui.posts, []);
+    assert.deepEqual(ui.reads, [policies, policies]);
+  });
+}
+
+async function decide(t, route, response) {
+  const ui = await mount(t, route, route === policies ? board : material, response);
+  const label = route === policies ? "提交制度覆核" : "提交覆核決定";
+  await until(() => ui.button(label));
+  const button = ui.button(label);
+  for (const [name, value] of Object.entries(fields)) button.form.elements.namedItem(name).value = value;
+  button.form.requestSubmit(button);
+  return ui;
+}
+
+for (const [route, saved, broken] of [
+  [policies, { ...board, version: 3, lines: [{ ...line, versions: [{ ...policy, state: "approved", decision: receipt }] }] },
+    { service_gates: { items: [null] } }],
+  [path, { ...material, version: 3, versions: [{ ...revision, state: "approved", decisions: [receipt] }], effective_revision: 1 },
+    { uses: [null] }],
+]) {
+  test(route + " malformed 200 keeps the original key across failed and successful reload", async t => {
+    const ui = await decide(t, route, () => Response.json({ ...saved, ...broken }));
+    await until(() => ui.find('[data-state="unknown"]'));
+    const key = ui.posts[1].key;
+    assert.ok(key);
+    for (const [current, marker] of [[{ ...saved, ...broken }, "無法取得原筆"], [saved, "asset-1"]]) {
+      ui.current = current;
+      await ui.click("重新載入");
+      await until(() => ui.text().includes(marker) && ui.find('[data-state="unknown"]'));
+      assert.ok(ui.find('[data-state="unknown"]').textContent.includes(key));
+      assert.doesNotMatch(ui.text(), /已保存|原命令已確認/);
+    }
+    assert.deepEqual(ui.posts.map(post => post.url), ["/internal/platform/world/assets", "/api/v1/compliance" + route + "/decisions"]);
+    assert.equal(ui.posts[1].body.evidence_asset_id, "asset-1");
+  });
+}
+
+test("412 with a broken read waits for a valid comparison without resubmitting", async t => {
+  const ui = await decide(t, policies, () => failure(412));
+  ui.current = { ...board, lines: [null] };
+  await until(() => ui.text().includes("無法取得原筆") && ui.button("查詢原筆"));
+  ui.current = { ...board, version: 4 };
+  await ui.click("查詢原筆");
+  await until(() => ui.find('[data-state="changed"]'));
+  assert.match(ui.text(), /版本 .*2.*版本 .*4/);
+  assert.equal(ui.posts.length, 2);
+});
