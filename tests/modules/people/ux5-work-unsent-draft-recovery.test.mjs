@@ -1,5 +1,5 @@
 // Run after the admin build. Mount the real App, AccessScreen and PeopleWorkbench.
-// Only fetch is replaced so we can lose or delay a response after a commit.
+// Simulate HTTP responses and confirm native draft prompts.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -122,3 +122,120 @@ test("successful staff decision remounts research and restores only each report'
   assert.equal(window.sessionStorage.length, 0);
   assert.equal(posts.length, 1);
 });
+
+test("slow work refresh hides inputs, 503 retry restores only after a verified read", async t => {
+  const { form, model, refresh, button, posts } = await mount(t);
+  fill(form(), fields);
+  const delayed = Promise.withResolvers();
+  model[path] = () => delayed.promise;
+  await refresh();
+  assert.equal(form(), undefined);
+  delayed.resolve(failure(503));
+  await until(() => button("重新載入"));
+  assert.equal(form(), undefined);
+  assert.equal(posts.length, 1);
+  model[path] = list(work);
+  button("重新載入").click();
+  await until(() => form());
+  assert.equal(form().elements.reason.value, fields.reason);
+  assert.equal(form().elements.evidence_id.value, "");
+  assert.equal(posts.length, 1);
+});
+
+for (const [label, response] of [
+  ["403", () => failure(403)],
+  ["missing report", list(second)],
+  ["permission withdrawn", list({ ...work, allowed_actions: [] }, second)],
+  ["different action", list({ ...work, allowed_actions: ["recuse"] }, second)],
+  ["different revision", list({ ...work, revision: 2 }, second)],
+  ["new policy", { items: [work, second], policy: { ...policy, version: "next" } }],
+]) {
+  test(label + " permanently drops the previous reason even when the old view returns", async t => {
+    const { window, model, form, refresh, find, posts } = await mount(t);
+    fill(form(), fields);
+    fill(form(second), { reason: "另一筆" });
+    model[path] = response;
+    await refresh();
+    await until(() => label === "403" ? find('[data-state="denied"]') : form(second));
+    assert.ok(!form() || form().elements.reason.value === "");
+    assert.equal(posts.length, 1);
+    model[path] = list(work, second);
+    const previous = form(second);
+    window.location.hash = "#/admin/access?return";
+    await until(() => form() && form(second) !== previous);
+    assert.equal(form().elements.reason.value, "");
+    assert.equal(form(second).elements.reason.value, ["403", "new policy"].includes(label) ? "" : "另一筆");
+    assert.equal(posts.length, 1);
+  });
+}
+
+test("late old actor response cannot restore or overwrite a new actor's draft", async t => {
+  const { window, model, form, refresh, find, posts } = await mount(t);
+  fill(form(), fields);
+  const delayed = Promise.withResolvers();
+  model[path] = () => delayed.promise;
+  await refresh();
+  model[path] = list(work, second);
+  choose(find(".identity select"), other.key);
+  await until(() => form());
+  assert.equal(form().elements.reason.value, "");
+  fill(form(), { reason: "新承辦理由" });
+  delayed.resolve(Response.json(list(second)));
+  await delay(20);
+  assert.equal(form().elements.reason.value, "新承辦理由");
+  const previous = form();
+  choose(find(".identity select"), operator.key);
+  await until(() => form() && !previous.isConnected);
+  assert.equal(form().elements.reason.value, "");
+  assert.equal(posts.length, 1);
+});
+
+for (const status of [412, 503]) {
+  test(status + " uses the original work lookup and preserves the other unsent reason", async t => {
+    const { model, form, refresh, button, posts, reads, window } = await mount(t);
+    fill(form(), fields);
+    fill(form(second), { reason: "迴避保留" });
+    await refresh();
+    await until(() => form());
+    assert.equal(form().elements.reason.value, fields.reason);
+    fill(form(), { evidence_id: id(13) });
+    model.post = () => failure(status);
+    button("改派").click();
+    assert.equal(posts.length, 1);
+    choose(form().elements.assignee_id, person.staff_id);
+    button("改派").click();
+    await until(() => button("查詢原筆"));
+    assert.equal(posts.length, 2);
+    assert.deepEqual(posts[1], { route: path + "/" + work.report_version_id + "/actions", version: '"1"',
+      body: { action: "assign", reason: fields.reason, assignee_id: person.staff_id, evidence_id: id(13) } });
+    const count = reads.length;
+    const history = status === 412 ? [] : [{ ...posts[1].body, actor_id: operator.actor_id, at,
+      previous_assignee_id: null, revision: 2 }];
+    model[path] = list({ ...work, revision: 2, assignee_id: status === 412 ? id(14) : person.staff_id, history }, second);
+    button("查詢原筆").click();
+    if (status === 412) {
+      await until(() => button("比較差異"));
+      assert.ok(!form());
+      button("比較差異").click();
+      await until(() => button("重新套入仍有效內容"));
+      button("重新套入仍有效內容").click();
+      await until(() => form());
+      assert.equal(form().elements.reason.value, fields.reason);
+      assert.equal(form().elements.evidence_id.value, "");
+    } else {
+      await until(() => window.document.body.textContent.includes("已查到相符的原筆紀錄"));
+      assert.equal(form().elements.reason.value, "");
+    }
+    assert.deepEqual(reads.slice(count), [path]);
+    if (status === 412) {
+      const previous = form();
+      window.location.hash = "#/admin/access?return";
+      await until(() => form() && !previous.isConnected);
+      assert.equal(form().elements.reason.value, fields.reason);
+      assert.equal(form().elements.assignee_id.value, "");
+    }
+    assert.equal(form(second).elements.reason.value, "迴避保留");
+    assert.equal(window.sessionStorage.length, 0);
+    assert.equal(posts.length, 2);
+  });
+}

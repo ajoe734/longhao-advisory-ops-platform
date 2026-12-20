@@ -68,24 +68,6 @@ function CommandStatus({ command, attempt, current, after, reapply }: {
     </>} reapplyValid={reapply} />;
 }
 
-// Restore only editable inputs after comparison. Evidence and decisions require
-// an explicit selection again. The incoming form is mounted on the new revision.
-function useDraftForm() {
-  const form = useRef<HTMLFormElement>(null);
-  const [draft, setDraft] = useState<FormData>();
-  useLayoutEffect(() => {
-    if (!draft || !form.current) return;
-    for (const field of form.current.elements) {
-      if (field instanceof HTMLInputElement && field.type === "checkbox") field.checked = draft.getAll(field.name).includes(field.value);
-      else if ((field instanceof HTMLInputElement || field instanceof HTMLSelectElement) &&
-        !["evidence_id", "access_rule", "delegator_id"].includes(field.name) && draft.has(field.name)) field.value = String(draft.get(field.name));
-    }
-    form.current.closest("details")?.setAttribute("open", "");
-    setDraft(undefined);
-  }, [draft]);
-  return { form, setDraft };
-}
-
 function EvidenceField({ fetcher, locked }: { fetcher: typeof fetch; locked: boolean }) {
   const [value, setValue] = useState("");
   const [error, setError] = useState<unknown>(null);
@@ -235,8 +217,6 @@ function sameView(draft: StaffDraft, view: StaffView) {
   return draft.staff === view.staff.staff_id && draft.revision === view.staff.revision && draft.policy === view.policy.version;
 }
 
-// One shell draft for the login. A single leave decision covers all open and
-// collapsed forms for this person, but a type switch only replaces the proposal.
 function workDraftKey(work: Work, policy: string) {
   return JSON.stringify([work.tenant_id, work.report_version_id, work.revision, work.assignee_id,
     policy, [...work.allowed_actions].sort()]);
@@ -244,6 +224,8 @@ function workDraftKey(work: Work, policy: string) {
 
 type PeopleDrafts = { staff: StaffDraft[]; work: Record<string, string> };
 
+// One shell draft for the login. A single leave decision covers all open and
+// collapsed forms for this person, but a type switch only replaces the proposal.
 function usePeopleDrafts(session: PeopleSession) {
   const key = `people:${session.id}`;
   const shell = useContext(Drafts);
@@ -532,10 +514,11 @@ function workSummary(row: Pick<Work, "state" | "assignee_id">) {
 function WorkRow({ work, command, fetcher, drafts, draftId }: {
   work: Work; command: Command; fetcher: typeof fetch; drafts: WorkDrafts; draftId: string;
 }) {
-  const { form, setDraft } = useDraftForm();
   const attempt = command.attempts.get(work.report_version_id);
   const intent = attempt?.intent;
-  const [initial] = useState(() => attempt ? "" : drafts.reasons[draftId] ?? "");
+  const [initial, setInitial] = useState(() => ({
+    reason: attempt ? "" : drafts.reasons[draftId] ?? "", assignee: "",
+  }));
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
@@ -555,20 +538,27 @@ function WorkRow({ work, command, fetcher, drafts, draftId }: {
   return <section className="people-work">
     {attempt && intent?.type === "work" && <CommandStatus attempt={attempt} command={command}
       current={work.revision} after={workSummary(work)}
-      reapply={!eligible ? undefined : () => { setDraft(attempt.draft?.fields); command.release(attempt); }} />}
+      reapply={!eligible ? undefined : () => {
+        // Only explicit comparison can bring a still-eligible target forward.
+        // A subsequent refresh retains just the reason, like any unsent edit.
+        const { body } = intent;
+        setInitial({ reason: body.reason, assignee: body.action === "assign" ? body.assignee_id : "" });
+        drafts.setReason(draftId, body.reason);
+        command.release(attempt);
+      }} />}
     <h4>{work.title}</h4>
     <CommandFeedback command={command} resource={work.report_version_id} />
     <p>{work.instruments.join("、")}・{WORK_STATES[work.state]}・{formatTime(work.expires_at)}</p>
     <p>承辦 {work.assignee_id ?? "待安排"}{work.signing_block ? `・本人簽署狀態：${BLOCKS[work.signing_block] ?? work.signing_block}` : ""}</p>
     {!work.signing_block && work.state === "ready_to_sign" && <a href={`#/report-versions/${work.report_version_id}/sign`}>開啟簽署</a>}
-    {attempt?.state !== "changed" && work.allowed_actions.length > 0 && <details open={!!initial}>
+    {attempt?.state !== "changed" && work.allowed_actions.length > 0 && <details open={!!initial.reason}>
       <summary>記錄迴避或改派</summary>
-      <form className="people-form" inert={!!attempt} onSubmit={submit} ref={form}>
-        {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id">
+      <form className="people-form" inert={!!attempt} onSubmit={submit}>
+        {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id" defaultValue={initial.assignee}>
           <option value="">選擇承辦人</option>{work.eligible_assignees.map((person) =>
             <option key={person.staff_id} value={person.staff_id}>{person.name}</option>)}
         </select></label>}
-        <label>原因 <input required name="reason" maxLength={400} defaultValue={initial}
+        <label>原因 <input required name="reason" maxLength={400} defaultValue={initial.reason}
           onChange={event => { if (!attempt) drafts.setReason(draftId, event.target.value); }} /></label>
         <EvidenceField locked={!!attempt} fetcher={fetcher} />
         {work.allowed_actions.includes("recuse") && <button type="submit" value="recuse" disabled={!!attempt}>迴避此件</button>}
