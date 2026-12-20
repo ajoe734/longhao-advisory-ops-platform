@@ -73,6 +73,7 @@ async function mount(t, projected = true, submission) {
     if (url === "/api/v1/compliance/materials") return Response.json({ items: [], next_cursor: null }, { headers });
     if (url !== "/api/v1/compliance/policies") return new Response(null, { status: 404 });
     ui.reads++;
+    if (ui.holdRead) await ui.holdRead;
     if (ui.status !== 200) return new Response(null, { status: ui.status });
     return Response.json(board, { headers });
   };
@@ -292,3 +293,24 @@ for (const pending of [false, true]) {
     });
   }
 }
+
+test("契約重讀尚未回應時揭露上傳完成，仍顯示同版草稿且不送命令", async t => {
+  const uploads = Promise.withResolvers();
+  const read = Promise.withResolvers();
+  const ui = await mount(t, true, { wait: uploads.promise });
+  ui.edit("summary", "契約草稿");
+  ui.edit("summary", "揭露送審", 1);
+  ui.edit("document", "文件", 1);
+  ui.edit("training", "訓練", 1);
+  ui.field("summary", 1).form.querySelector("button").click();
+  await until(() => ui.uploads === 2);
+  ui.holdRead = read.promise;
+  ui.button("重新載入").click();
+  await until(() => ui.reads === 2 && !ui.field("summary"));
+  uploads.resolve();
+  await until(() => !ui.find(".compliance-workspace").textContent.includes("處理中…請勿重複送出"));
+  read.resolve();
+  await until(() => ui.field("summary"));
+  assert.deepEqual([ui.reads, ui.prompts, ui.field("summary").value, ui.field("summary", 1).value],
+    [2, 1, "契約草稿", "原文"]);
+});
