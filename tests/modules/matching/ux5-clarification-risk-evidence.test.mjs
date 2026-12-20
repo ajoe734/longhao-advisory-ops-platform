@@ -287,3 +287,18 @@ test("summary-only eligibility stays neutral across customer and reviewer change
   await until(() => button(ui.panel(), "回目前版本")?.disabled);
   checkSummary();
 });
+
+test("changed history metadata invalidates a prior positive label and keeps non-eligible states", async t => {
+  const ui = await mount(t, ({ url }) => Response.json(url === path(customer) ? snapshot(run4) : {
+    ...snapshot(firstRun), history: [
+      { ...run4, rule_version: "replaced-rule" },
+      { ...run4, evaluation_version: 3, state: "needs_review" },
+      { ...run4, evaluation_version: 2, state: "no_match" },
+      firstRun,
+    ],
+  }));
+  assert.equal(runLabel(ui, 4), "符合資格");
+  await switchRun(ui, true);
+  assert.deepEqual([4, 3, 2, 1].map(version => runLabel(ui, version)),
+    ["待查看依據", "需釐清", "無匹配", "符合資格"]);
+});
