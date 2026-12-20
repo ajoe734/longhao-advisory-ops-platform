@@ -1992,6 +1992,110 @@ def research_evidence(folder, context, trace, code, evidence):
     return ", ".join(failures) or None
 
 
+AML_IMAGES = ("latest", "history", "return", "denied")
+AML_READS = ("case", "filing", "case", "filing", "case", "case", "filing", "denied-case", "denied-filing")
+AML_OFFICER = "cfadbc54-c2a4-5801-9e83-32a33cb72672"
+AML_SALES = "3c4e11d4-71ff-5c5f-be11-d4133354d779"
+
+
+def aml_history(world):
+    history = world["history"]
+    rows = history["revisions"]
+    require(str(UUID(world["id"])) == world["id"] and same(history["version"], 3)
+            and isinstance(rows, list) and len(rows) == 2, "wrong AML case or history")
+    for i, row in enumerate(rows, 1):
+        doc = row["document"]
+        require(isinstance(doc["evidence"], list) and len(doc["evidence"]) == 1, "missing AML attachment")
+        asset, checksum = doc["evidence"][0]
+        require(str(UUID(asset)) == asset and re.fullmatch("[0-9a-f]{64}", checksum)
+                and same(doc, dict(tenant_id=TENANT, case_id=world["id"], revision=i, maker_id=AML_OFFICER,
+                                   content=f"合成受限申報紀錄 {i}", evidence=rows[0]["document"]["evidence"],
+                                   created_at=doc["created_at"], correction_of=None, original_receipt_id=None))
+                and same(row, dict(version=i + 1, revision=i, state="draft", document_sha256=canonical(doc),
+                                   approval_sha256=None, submission_id=None, receipt=None, document=doc,
+                                   decision=None, intent=None, received_at=None)), "invalid AML draft")
+    return rows
+
+
+def aml_steps(identifier, rows):
+    def filing(index):
+        row = rows[index]
+        doc = row["document"]
+        labels = [f"第 {r['revision']} 版・待核決" for r in rows]
+        return dict(context=f"案件 {identifier}・版本 3", title=labels[index],
+                    buttons=[[labels[i], str(i == index).lower()] for i in (1, 0)],
+                    maker=f"建稿人 {doc['maker_id']}・{doc['created_at']}", content=doc["content"],
+                    digest="全文摘要（SHA-256） " + row["document_sha256"],
+                    evidence=["・".join(pair) for pair in doc["evidence"]])
+
+    case = dict(title="案件 " + identifier, open=True, cleared=True)
+    denied = dict(alert="無權限檢視此資料，或資料不存在。", open=False, cleared=True)
+    for phase, reads, view in (("case", 1, case), ("latest", 2, filing(1)), ("history", 2, filing(0)),
+                               ("refresh", 4, filing(1)), ("return", 5, case), ("reload", 6, case),
+                               ("reopen", 7, filing(1)), ("denied", 9, denied)):
+        yield dict(phase=phase, reads=reads, identity="sales" if phase == "denied" else "aml-officer",
+                   entry=PROBES["S17.3"].entry.replace(":id", identifier), view=view,
+                   key="Enter" if phase == "return" else None)
+
+
+def aml_read(world, kind, http, original, audit, seen):
+    denied, filing = kind.startswith("denied"), kind.endswith("filing")
+    actor, actor_id = ("sales", AML_SALES) if denied else ("aml-officer", AML_OFFICER)
+    cid, identifier = http["correlation"], world["id"]
+    path = "/api/v1/aml/cases/" + identifier + ("/filing" if filing else "")
+    if denied:
+        body = dict(type="https://problems.example.invalid/m04/forbidden", title="Forbidden", status=403,
+                    detail="staff role is not allowed for this operation" if filing else "actor cannot read this AML case",
+                    instance="urn:longhao:correlation:" + cid,
+                    code="forbidden", correlation_id=cid, retryable=False, field_errors=[], current_version=None)
+    elif filing:
+        body = world["history"]
+    else:
+        body = http["body"]
+        require(body["id"] == identifier and body["tenant_id"] == TENANT and same(body["version"], 3)
+                and "revisions" not in body, "wrong AML case")
+    expected = dict(method="GET", actor=actor, actor_id=actor_id, path=path, status=403 if denied else 200,
+                    correlation=cid, etag=None if denied else '"3"', body=body)
+    event = dict(correlation=cid, actor=actor_id, tenant=TENANT, subject=None if denied and filing else identifier,
+                 action="m04.get_aml_filing" if filing else "m04.get_aml_case",
+                 result="rejected" if denied else "succeeded", version=None if denied else 3)
+    require(str(UUID(cid)) == cid and cid not in seen and same(http, expected) and same(audit, event)
+            and original["correlation"] == cid and original["sha256"] == canonical(http), "wrong AML GET or audit")
+    seen.add(cid)
+
+
+def aml_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "aml-world.json")
+    evidence["aml-world.json"] = digest(raw)
+    world = decode(raw)
+    counts = dict(outbox=4, commands=4, receipts=0, platform_commands=0, platform_outbox=0, submissions=0, lookups=0)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT and context["provider_mode"] == "synthetic"
+            and context["persistence_mode"] == "memory" and world["unchanged"] is True and same(world["writes"], 0)
+            and same(world["before"], counts) and same(world["after"], counts), "mixed AML world or side effect")
+    rows = aml_history(world)
+    failure = screen_evidence(folder, trace, code, evidence, "aml", set(AML_IMAGES), ("http", "read_requests"))
+    if failure:
+        return failure
+    seen = set()
+    last = datetime.fromisoformat(rows[-1]["document"]["created_at"])
+    size = len(AML_READS)
+    require(len(world["http"]) == len(world["audits"]) == len(WIDTHS) * size, "missing AML originals")
+    for i, check in enumerate(trace["checks"]):
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(last <= start < end and same(check["before"], check["after"])
+                and same(check["before"], trace["checks"][0]["before"])
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [size, 0, 0])
+                and same(check["steps"], list(aml_steps(world["id"], rows))), "wrong AML observations")
+        last = start
+        for j, (kind, http) in enumerate(zip(AML_READS, check["http"], strict=True), i * size):
+            original = world["http"][j]
+            at = datetime.fromisoformat(original["at"])
+            require(last <= at < end + timedelta(milliseconds=1), "mixed AML interval")
+            aml_read(world, kind, http, original, world["audits"][j], seen)
+            last = at
+        last = end
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
@@ -2016,6 +2120,8 @@ PROBES = {
                    "publication_member_receipt_read", delivery_evidence, same_revision=True, world=True),
     "S21.2": Probe("recovery.mjs", "recovery", "/admin/?as=finance-operator#/operations/jobs",
                    "recovery_unknown_read", recovery_evidence, same_revision=True, world=True, json_prefix="effects-"),
+    "S17.3": Probe("aml.mjs", "aml", "/admin/?as=aml-officer#/aml/cases/:id",
+                   "restricted_filing_read", aml_evidence, same_revision=True, world=True, fixture="aml"),
     "S07.1": Probe("research.mjs", "research", "/admin/?as=analyst-signer#/report-versions/:id/sign",
                    "research_pre_sign_qualification", research_evidence, same_revision=True, world=True,
                    fixture="research"),
