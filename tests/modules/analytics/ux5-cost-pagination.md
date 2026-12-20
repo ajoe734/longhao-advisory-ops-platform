@@ -100,3 +100,21 @@ sed 's|../../../apps/admin/|./apps/admin/|;s/short\(.*\)"2.49"/short\1"2.51"/' t
 ```
 
 修後各命令退出 0，0 敗、0 略過、0 取消。A–G 去重後 Node 806 過、Python 33 過，單案與補充探測另列。新候選的完整 SHA、Codex 獨審與必要 CI 依原卡及 PR 同版紀錄核對。保留母卡 UX5-KPI 的 Windows 與營運驗收。
+
+## PR #316 · 客服主管僅有完整父層金額
+
+Codex 獨審退回 `5da24919adbdc9c1f5989487bb09e80e7528f821`。前輪 `08495182315928c4bd1b696831853148f8cde846` 的完整分組案例保留。本輪在原分支合併 origin/dev `41d531f62959ae2294787298037381fa9c215176`（M04），保留 DEV-12。修前專測 `4a10f13b7916c1ba6dfbef6ecd966e8f148585c6` 沿用退回版 analytics 產品碼。修後 `4c144059452aa4ab259420298f34b331e5645244` 僅改 AnalyticsWorkbench.tsx，後續只補本文。含本文候選 SHA 見本卡 handoff 與 PR head。
+
+```bash
+# I，版本與執行目錄同 A
+node --test --test-name-pattern='service supervisor parent' tests/modules/analytics/ux5-cost-pagination.test.mjs
+```
+
+| 觸發與驗收 | 依據與修正 | 實跑結果 |
+| --- | --- | --- |
+| UI-21、UI-30 兩頁各 20 筆，完整父層少一分 | ux5-cost-pagination.test.mjs 的 samples 使用 service-supervisor。AnalyticsService.view 通常回 segmented，合成 GET 改以 service.py 的 summarize 彙總同批樣本並清空 groups。Overview、RecordResult 均通過 OpenAPI 驗證。父層 complete、100 元、40 戶、40 筆。39 × 2.50 + 2.49，互異非空 ID、guided_member、observed。 | I 修前退出 1，8 過、2 敗、0 略過。兩入口都在 offset 20 出現 `expected reread, visible rows 20`。空分組且無財務資料時，原 costConflict 只比對上限。 |
+| 等值、持續拒算及重讀 | usePeriod → costConflict 保留完整父層的 parentAmount（整數分）。沿用 useCostEvidence 的 Map 和 fullParent，完整覆蓋才要求 observedTotal 等於已知父層金額。財務分攤只作父層上限，不代替父層金額。 | I 修後退出 0，10 過、0 敗、0 略過。99.99、100.01 都隱藏單價、來源及下鑽，查資料缺口後仍阻擋。重新核對成本取得新摘要，再讀兩頁恢復正常。 |
+| 合法子集、證據不足與權限 | 同為授權 total 40、末頁 next_offset=null。保留原觀測完整性判斷，未變更權限。 | I 兩入口完整 100、40/50 合計 80、observations=null 合計 99.99 均可讀。客服主管全程零 service-economics 請求。 |
+| 前輪回歸與隔離 | 沿用上文 A–E、G。A 含 I、原完整分組、跨頁超額、晚到、重訪去重、診斷、身分及查詢切換。B 含快照錯群組拒絕及重試。 | A 66、B 645、C 105、D 33 過，均退出 0，0 敗、0 略過。D 有 1 則既有 Starlette 棄用警告。E、G 與 git diff --check 通過。 |
+
+本輪未改契約、DB、migration、政策、正式設定或視覺設計。僅在記憶體掛正式 App，未啟動服務、瀏覽器或外部整合。新候選須由 Codex 同版獨審及必要 CI，合併後接回 UX5-KPI 的 Windows 與營運驗收。
