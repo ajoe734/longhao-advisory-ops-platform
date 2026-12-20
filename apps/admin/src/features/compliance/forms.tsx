@@ -64,6 +64,8 @@ function validRecord(view: RecordView, path: string, owner?: MaterialOwner) {
   if (!Number.isSafeInteger(view.version) || view.version < 1 || !Array.isArray(view.allowed_actions)) return false;
   if (path === "/policies") return "lines" in view && Array.isArray(view.lines) && Array.isArray(view.service_gates?.items);
   return "id" in view && !!view.id && (path === "/materials" || path === `/materials/${view.id}`)
+    && typeof view.tenant_id === "string" && !!view.tenant_id.trim()
+    && typeof view.created_by === "string" && !!view.created_by.trim()
     && (!owner || (owner.id === view.id && owner.tenant_id === view.tenant_id && owner.created_by === view.created_by))
     && !!view.versions?.length && Array.isArray(view.uses) && Array.isArray(view.metrics_by_source);
 }

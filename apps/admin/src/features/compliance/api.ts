@@ -251,7 +251,10 @@ function materialRevision(view: Material, revision?: number) {
 }
 
 async function retainsMaterial(current: Material | PolicyBoard, history: Material, saved: Variant, use?: { index: number; record: Use }) {
-  if (!("id" in current)) return false;
+  // CREATE has no previous owner in the form. completeMaterialHistory already
+  // bound this result to the original principal and derived material ID.
+  if (!("id" in current) || current.id !== history.id || current.tenant_id !== history.tenant_id
+      || current.created_by !== history.created_by) return false;
   const row = materialRevision(current, saved.revision);
   if (!row || !retainsMaterialRevision(row, saved) || !await frozenMaterial(row)) return false;
   if (current.version === history.version && (row.state !== saved.state
