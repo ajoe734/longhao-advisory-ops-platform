@@ -45,8 +45,9 @@ function transport(respond) {
     const actor = identities.find(i => i.authorization === new Headers(init.headers).get("Authorization"))?.key;
     const request = { path, actor, params: Object.fromEntries(searchParams), signal: init.signal, method: init.method ?? "GET" };
     reads.push(request);
-    if (path === "/health/ready") return Response.json({ modules: [{ module_id: "M10", status: "loaded" }] });
+    if (path === "/health/ready") return Response.json({ modules: ["M10", "M14"].map(module_id => ({ module_id, status: "loaded" })) });
     if (path === "/internal/platform/dev-identities") return Response.json({ items: identities });
+    if (path === "/api/v1/finance/revenue-runs") return Response.json({ items: [], next_cursor: null });
     // SalesFunnel also mounts two independent CRM panels.
     if (path.startsWith("/api/v1/crm/")) return Response.json({ detail: "無可用來源" }, { status: 403 });
     const data = await respond(request, overview(request.params));
@@ -63,9 +64,9 @@ async function until(check) {
   assert.fail(String(check));
 }
 
-async function mount(t, respond = (_, data) => data, actor = "finance-operator") {
+async function mount(t, respond = (_, data) => data, actor = "finance-operator", route = "/crm/funnel") {
   const { window } = new JSDOM('<div id="root"></div>', {
-    url: "https://example.invalid/admin/?as=" + actor + "#/crm/funnel", runScripts: "outside-only", pretendToBeVisual: true,
+    url: "https://example.invalid/admin/?as=" + actor + "#" + route, runScripts: "outside-only", pretendToBeVisual: true,
   });
   const api = transport(respond);
   window.fetch = api.fetch;
@@ -598,4 +599,70 @@ test("late financial denial cannot overwrite the next comparison or its cost evi
   await delay(20);
   assert.equal(view.window.document.querySelectorAll(table).length, 2);
   assert.doesNotMatch(view.text(), /無權|權限不足|重試/);
+});
+
+// Compose the other real caller with AnalyticsService responses. The only
+// adapter inputs are synthetic settlement batches. No socket or database.
+test("UI-30 uses the same comparison with M14 settlement imports, economics and source records", async t => {
+  const { execFileSync } = await import("node:child_process");
+  const fixture = JSON.parse(execFileSync("python3", ["-c", `
+import json, sys
+from datetime import date, datetime
+from types import SimpleNamespace
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from modules.analytics.module_facts import ModuleFacts
+from modules.analytics.service import AnalyticsService
+from qa.test_ux_v4_analytics import response_contract
+
+dates = json.loads(sys.argv[1])
+principal = PERSONAS_BY_KEY["finance-operator"].principal()
+metric = "automatic_reconciliation_rate"
+class Settlements(ModuleFacts):
+    def metric(self, tenant, identifier, period, actor):
+        if identifier != metric:
+            return super().metric(tenant, identifier, period, actor)
+        imports = {}
+        for start, matched in [(dates[0], 8), (dates[2], 3)]:
+            imports[tenant, start] = SimpleNamespace(
+                tenant_id=tenant, id=start, settlement_date=date.fromisoformat(start),
+                created_at=datetime.fromisoformat(start + "T04:00:00Z"), status="exceptions",
+                matched_count=matched, exception_count=2, declared_count=matched + 2)
+        return self._reconciliation(SimpleNamespace(settlement_imports=imports), tenant, period)
+
+facts = Settlements(lambda: None)
+service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat(sys.argv[2]))
+contract = response_contract()
+responses = {}
+for start, end in [dates[:2], dates[2:]]:
+    args = start, end, "module_data", sys.argv[2]
+    entries = responses[start] = {}
+    for path, schema, body in [
+        ("metrics", "Overview", service.view(principal, *args)),
+        ("service-economics", "Economics", service.economics(principal, *args)),
+        ("metrics/" + metric + "/records", "RecordResult", service.records(principal, metric, *args, None, 0, 20)),
+    ]:
+        contract.evolve(schema={"$ref": "#/components/schemas/Analytics" + schema}).validate(body)
+        entries[path] = body
+print(json.dumps(responses))
+`, JSON.stringify(dates), cutoff], {
+    cwd: new URL("../../../", import.meta.url), encoding: "utf8",
+    env: { ...process.env, PYTHONPATH: ".:apps/api/src", LONGHAO_DECISION_SQLITE_PATH: ":memory:" },
+  }));
+  const view = await mount(t, ({ params, path }, initial) =>
+    [dates[1], dates[3]].includes(params.period_end) ? fixture[params.period_start][path] : initial,
+  "finance-operator", "/finance/revenue");
+  await view.compare();
+  await until(() => view.window.document.querySelectorAll(".analytics-economics table").length === 2);
+  const rows = [...view.window.document.querySelectorAll(".analytics-comparison tbody tr")];
+  assert.equal(rows.length, 13);
+  const reconciliation = rows.find(row => row.cells[0].textContent.includes("對帳自動匹配率"));
+  assert.equal(reconciliation.cells[3].textContent, "+20 個百分點");
+  for (const [cell, label] of [[1, "8 / 10"], [2, "3 / 5"]]) {
+    reconciliation.cells[cell].querySelector("button").click();
+    await until(() => view.window.document.querySelectorAll(".analytics-drill table").length === cell);
+    const drill = view.window.document.querySelectorAll(".analytics-drill")[cell - 1];
+    assert.ok(drill.textContent.includes(label));
+    assert.equal(drill.querySelector("a").getAttribute("href"), "#/finance/reconciliation");
+  }
+  assert.deepEqual(view.reads.filter(r => r.path.endsWith("/records")).map(r => r.params.period_start), [dates[0], dates[2]]);
 });
