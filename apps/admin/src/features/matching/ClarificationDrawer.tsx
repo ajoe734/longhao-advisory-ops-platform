@@ -78,7 +78,7 @@ export function historyLabel(view: MatchingView, run: MatchingView["history"][nu
 function originalRunLabel(view: MatchingView) {
   const matches = view.history.filter(run => run.evaluation_version === view.evaluation_version);
   const [run] = matches;
-  if (matches.length !== 1 || run.evaluated_at !== view.evaluated_at || run.rule_version !== view.rule_version) {
+  if (!run || matches.length !== 1 || run.evaluated_at !== view.evaluated_at || run.rule_version !== view.rule_version) {
     return "依據不足";
   }
   if (run.state === "eligible" && !view.candidates.some(row => supportsEligibility(view, row))) return "依據不足";
