@@ -224,3 +224,15 @@ test("switch during pagination resets filters, cursor and rows, ignores late pri
   await ui.state("empty");
   assert.ok(!ui.text().includes(id(5)));
 });
+
+test("same-session refresh failure shows only dated count, never after denial", async t => {
+  const ui = mount(t, [page([row(3)]), problem(503), problem(403)]);
+  await ui.shown(3);
+  ui.button("更新清單").click();
+  await ui.state("failed");
+  assert.match(ui.text(), /舊資料.*台北.*本頁 1 筆/);
+  assert.ok(!ui.text().includes(id(3)) && !ui.button("開啟收件"));
+  ui.button("重新載入").click();
+  await ui.state("denied");
+  assert.doesNotMatch(ui.text(), /舊資料|本頁|台北/);
+});
