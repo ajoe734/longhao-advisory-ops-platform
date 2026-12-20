@@ -232,3 +232,47 @@ test("initial rate limit is an explicit refusal, with no automatic retry", async
   assert.notEqual(http.posts[1].key, http.posts[0].key);
   assert.equal(JSON.parse(http.posts[1].body).subject, "更正主旨");
 });
+
+for (const status of [201, 422, 503]) {
+  for (const during of [true, false]) {
+    test(`queue resolves ${status} ${during ? "while unmounted" : "after remount"}`, async t => {
+      const wait = Promise.withResolvers();
+      const http = provider(() => wait.promise, () => success(status === 503));
+      const ui = await mount(t, http);
+      await ui.submit();
+      await ui.render(null);
+      if (!during) {
+        await ui.render();
+        await ui.submit(2);
+        assert.equal(http.posts.length, 1);
+        const button = ui.host.querySelector("button");
+        assert.ok(button.disabled);
+        assert.equal(button.textContent, "受理中…");
+        assert.ok(ui.field("subject").disabled);
+        assert.equal(ui.host.querySelector('[role="alert"]'), null);
+      }
+      await act(async () => wait.resolve(status === 201 ? success() : problem(status)));
+      if (during) await ui.render();
+      assert.equal(window.location.hash, "#/support");
+      assert.equal(http.posts.length, 1);
+      assert.equal(ui.host.querySelector("button").disabled, false);
+      assert.equal(ui.field("subject").disabled, status === 503);
+      if (status === 503) {
+        assert.match(ui.host.textContent, /尚未確認/);
+        assert.equal(ui.field("subject").value, "合成案件");
+        await ui.submit(2);
+        assert.deepEqual(http.posts, [http.posts[0], http.posts[0]]);
+      } else {
+        assert.doesNotMatch(ui.host.textContent, /尚未確認|重送原請求/);
+        if (status === 201) assert.equal(ui.field("subject").value, "");
+        if (!during && status === 422) assert.equal(ui.field("subject").value, "合成案件");
+        ui.field("subject").value = "下一次提交";
+        ui.field("description").value = "合成摘要";
+        await ui.submit();
+        assert.equal(http.posts.length, 2);
+        assert.notEqual(http.posts[1].key, http.posts[0].key);
+      }
+      assert.equal(window.location.hash, "#/support/" + id);
+    });
+  }
+}
