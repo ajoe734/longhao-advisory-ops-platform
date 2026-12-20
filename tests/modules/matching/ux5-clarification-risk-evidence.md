@@ -83,3 +83,26 @@ Codex 退回 `e227bebe1f5bce84cec4a6a7082837e08d184ced`（generation `f2e183936f
 | `git diff --check origin/dev...HEAD` | F 退出 0 |
 
 無 API、授權、事件或資料庫變更，無 migration 或回填。本輪未跑 Python、TestClient 探測、桌面或外部驗收。原生資格、Codex 獨審、同版 CI 與合併待候選流程，FOUNDATION、完整 UC-03、桌面證據及政策核定留在母卡。
+
+## PR #307 第三輪退修｜指定最新評次後來源過期
+
+Codex 獨審退回 `a0fbb1c4d7c5a3f71fb91b787e459d9384dabda8`（generation `013b42578a0a4391b67eb0a2e1128bc2`）。共同基底仍為 `836b57f3bcd03ebf3f521e8d222b61e2e1f938ec`，fetch 時 origin/dev 為 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`，新增提交未碰匹配。G 為只加測試的 `7f3e53afc1323dfe2c770d865e60d1786d11ab23`，H 為修正版 `304e525569decc2dd044b76157516f50ccaaf348`。其後僅補本紀錄，候選 SHA 見 handoff。
+
+[service.py](../../../apps/api/src/modules/matching/service.py) 的 _view 在 run is current 且 stale 時遮蓋頂層判斷。MatchingScreen 已傳 historical。ClarificationDrawer 原先一律以 resultLabel 讀取頂層。現在歷史總覽遇 evaluation_stale 且 stale 時與 historyLabel 共用 originalRunLabel，要求同版唯一摘要、評估時點與規則版一致，合資格仍須同次完整列支持。摘要沒有原總原因，僅顯示原狀態。逐列原因沿用原候選。未使用其他評次或先前回應補值。
+
+正式 App 沿用合成 HTTP 與 JSDOM。初查第 4 次，點「第 4 次」後指定 evaluation_version=4，回傳同次快照並覆蓋 stale、state、reason。核對按鈕及抽屜 dl + h3 + p。
+
+| 案例與觸發 | G → H |
+|---|---|
+| 19 完整列、20 空 portfolio_ref、21 唯一 excluded/risk_outside_profile | 按鈕正確，總覽均誤顯需釐清與來源更新 → 依序符合資格、依據不足、無匹配。21 保留逐列超出有效風險範圍 |
+| 22 僅剩其他評次、23 同次規則版不符 | 22 總覽誤顯過期，23 按鈕誤判合格 → 總覽均依據不足，23 按鈕亦依據不足 |
+| 5–10 現況及較舊評次對照、1–18 既有回歸 | 現況保留過期警示，較舊評次保留可取得的原原因或依據不足。歷史唯讀、不可新申辦，19–23 各兩次 GET、零命令。逐列、切客換人、焦點與背景隔離回歸通過 |
+
+| Node 22.23.5 命令 | 結果 |
+|---|---|
+| `node --test tests/modules/matching/ux5-clarification-risk-evidence.test.mjs` | G 退出 1，18 過 5 敗 0 略。H 退出 0，23 過 0 敗 0 略 |
+| `node --test tests/modules/matching/*.test.mjs` | H 退出 0，64 過 0 敗 0 略 |
+| `apps/admin/node_modules/.bin/tsc -p apps/admin/tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null`，另換 tsconfig.node.json | 中間版 c2a0e081 的 app 退出 1（TS18048），補明確空值防護後 H 兩者均退出 0 |
+| `git diff --check origin/dev...HEAD` | H 退出 0 |
+
+本輪無樣式、API、命令、授權、資料庫或生產設定變更，無 migration。未跑 Python、瀏覽器、桌面或外部驗收。UX5-MATCH W02 接回位置不變，獨審、同版 CI、合併待候選流程。
