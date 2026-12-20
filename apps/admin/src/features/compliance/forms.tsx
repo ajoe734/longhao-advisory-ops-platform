@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
-import { ComplianceApi, ComplianceError, denied, type Decision, type Evidence, type Material, type PolicyBoard } from "./api";
+import { ComplianceApi, ComplianceError, denied, type Decision, type Evidence, type Material, type Operation, type PolicyBoard } from "./api";
 
 type RecordView = Material | PolicyBoard;
-type Prepared<T> = { body: object; matches: (current: T) => boolean };
+type Prepared<T> = { body: object; verifyResult: (saved: T, actor?: string) => boolean };
 type Intent<T> = {
+  operation: Operation;
   label: string;
   path: string;
   subject: string;
@@ -17,7 +18,7 @@ type MaterialOwner = Pick<Material, "id" | "tenant_id" | "created_by">;
 type Attempt<T> = Intent<T> & {
   key: string; sent: string; version?: number; viewed: string;
   kind: "pending" | "unknown" | "changed";
-  request?: { body: string; matches: (current: T) => boolean };
+  request?: { body: string; principal: ComplianceApi["principal"]; verifyResult: Prepared<T>["verifyResult"] };
   edits: Record<string, string>;
   reference?: string;
   owner?: MaterialOwner;
@@ -30,6 +31,10 @@ type Slot<T> = { attempt?: Attempt<T>; notify?: (result?: Result<T>) => void };
 // App memoizes authorizedFetch for one signed-in identity. Credential strings
 // never become command keys or browser storage entries.
 const sessions = new WeakMap<typeof fetch, Map<string, Slot<unknown>>>();
+export function forgetAttempts(api: ComplianceApi) {
+  sessions.get(api.fetcher)?.forEach(slot => { delete slot.attempt; });
+}
+
 function slotFor<T>(api: ComplianceApi, resource: string): Slot<T> {
   let slots = sessions.get(api.fetcher);
   if (!slots) sessions.set(api.fetcher, slots = new Map());
@@ -52,7 +57,7 @@ function validRecord(view: RecordView, path: string, owner?: MaterialOwner) {
 }
 
 export function useCommands<T extends RecordView>(api: ComplianceApi, resource: string, options: {
-  onSaved?: (next: T) => void; onDenied?: () => void; createLookup?: string;
+  onSaved?: (next: T) => void; onDenied?: () => void;
 } = {}) {
   const create = resource === "/materials";
   const slot = slotFor<T>(api, resource);
@@ -64,16 +69,14 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
   const [notice, setNotice] = useState("");
   const [last, setLast] = useState("尚未查詢");
   const [reading, setReading] = useState(!create);
-  const [read, setRead] = useState(() => create ? undefined : { path: resource });
-  const reload = () => {
-    const path = create ? options.createLookup : resource;
-    if (!path) {
-      setError("請先從素材清單選擇要核對的原筆。");
-      return;
-    }
-    setCurrent(undefined); setError(""); setNotice(""); setReading(true); setRead({ path });
+  const [read, setRead] = useState(() => create ? undefined : { lookup: false });
+  const startRead = (lookup: boolean) => {
+    setCurrent(undefined); setError(""); setNotice(""); setReading(true); setRead({ lookup });
   };
+  const reload = () => startRead(false);
   const restrict = () => {
+    forgetAttempts(api);
+    setAttempt(undefined);
     setCurrent(undefined); setRestricted(true); setNotice(""); setError("");
     options.onDenied?.();
   };
@@ -94,23 +97,39 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
   useEffect(() => {
     if (!read) return;
     const abort = new AbortController();
-    const { path } = read;
     const original = slot.attempt;
-    api.get<T>(path, abort.signal).then(next => {
-      if (abort.signal.aborted || original !== slot.attempt) return;
-      if (!validRecord(next, path, original?.owner)) throw new Error();
+    const stale = () => abort.signal.aborted || original !== slot.attempt;
+    const load = async () => {
+      let path = resource;
+      let acceptedVersion: number | undefined;
+      if (read.lookup) {
+        if (original?.kind !== "unknown" || !original.request) return;
+        const { body, principal, verifyResult } = original.request;
+        const proof = await api.lookupReceipt({
+          operation: original.operation, key: original.key, version: original.version,
+          materialId: original.owner?.id, body, principal,
+        }, (result, actor) => validRecord(result, resource, original.owner) && verifyResult(result as T, actor), abort.signal);
+        if (stale() || proof.kind !== "accepted") return;
+        path = proof.path;
+        acceptedVersion = proof.version;
+      }
+      const next = await api.get<T>(path, abort.signal);
+      if (stale()) return;
+      if (!validRecord(next, path, original?.owner) || (acceptedVersion && next.version < acceptedVersion)
+          || (create && "id" in next && next.created_by !== original?.request?.principal?.actor)) throw new Error();
       setRestricted(false);
-      if (original?.kind === "unknown" && next.version > (original.version ?? 0) && original.request?.matches(next)) {
+      if (acceptedVersion !== undefined) {
         delete slot.attempt;
         setAttempt(undefined);
-        setNotice(`${original.label}已查到相符的原筆紀錄，請核對版本與證據。`);
+        setNotice("原命令已確認提交。已重新讀取目前版本與操作權限。");
         options.onSaved?.(next);
       }
       if (!create) setCurrent(next);
-    }).catch((failure: unknown) => {
-      if (abort.signal.aborted) return;
-      if (denied(failure)) restrict();
-      else if (original === slot.attempt) setError(failure instanceof ComplianceError ? failure.message : "無法取得原筆，請重新查詢。");
+    };
+    load().catch((failure: unknown) => {
+      if (stale()) return;
+      if (denied(failure) && !(read.lookup && failure instanceof ComplianceError && failure.status === 404)) restrict();
+      else setError(!read.lookup && failure instanceof ComplianceError ? failure.message : "無法取得原筆，請重新查詢。");
     }).finally(() => {
       if (!abort.signal.aborted) {
         setReading(false);
@@ -118,7 +137,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
       }
     });
     return () => abort.abort();
-  }, [api, read, slot]);
+  }, [api, read, resource, slot]);
 
   const commands: Commands<T> = {
     api, slot, resource, current, attempt, conflictForm,
@@ -132,8 +151,8 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
     {!reading && attempt?.kind === "unknown" && <StatePanel kind="unknown"
       request={`${attempt.subject} · ${attempt.label} · ${attempt.version ? "版本 " + attempt.version : "新增"} · ${attempt.key}`}
       sent={attempt.sent} owner="目前登入者" last={last}
-      guidance={`尚無可核對的回執。${create ? "請重新載入清單，選擇原素材後查詢。" : ""}${attempt.reference ?? ""}`}
-      query={reload} />}
+      guidance={`尚未完成原鍵收據與目前權限核對。${attempt.reference ?? ""}`}
+      query={() => startRead(true)} />}
     {attempt?.kind === "changed" && !reading && (
       current && current.version > (attempt.version ?? 0)
         ? <Conflict attempt={attempt} current={current} conflictForm={conflictForm} finish={() => { delete slot.attempt; setAttempt(undefined); }} />
@@ -195,6 +214,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
     try {
       const prepared = await prepare(data);
       // Navigation or identity change during upload must not start a command.
+      if (slot.attempt !== original) return;
       if (!mounted.current) {
         delete slot.attempt;
         slot.notify?.();
@@ -202,13 +222,15 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
       }
       const body = JSON.stringify(prepared.body);
       original.sent = new Date().toISOString();
-      original.request = { body, matches: prepared.matches };
+      original.request = { body, principal: api.principal, verifyResult: prepared.verifyResult };
       const saved = await api.post<T>(intent.path, body, original.key, original.version);
+      if (slot.attempt !== original) return;
       if (!validRecord(saved, commands.resource, original.owner) || saved.version !== (original.version ?? 0) + 1
-          || !prepared.matches(saved)) throw new Error();
+          || !prepared.verifyResult(saved, original.request.principal?.actor)) throw new Error();
       delete slot.attempt;
       slot.notify?.({ saved, message: complete });
     } catch (failure) {
+      if (slot.attempt !== original) return;
       const http = failure instanceof ComplianceError ? failure : undefined;
       if (denied(failure)) {
         delete slot.attempt;
