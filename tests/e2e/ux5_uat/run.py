@@ -1264,6 +1264,7 @@ class ComplianceWorld(ReadOnlyWorld):
             result = write(client, "/policies/versions", fields, REVIEWER, version=1)
             receipt.require(result.status_code == 201, "synthetic proposal failed")
             self.board = result.json()
+        self.binding = binding
         self.before = deepcopy(self.snapshot())
         self.http = []
         self.writes = 0
