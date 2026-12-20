@@ -329,11 +329,12 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       });
     }
 
-    for (const [numerator, value, offset] of [
+    for (const [numerator, value, offset, standard = "complete"] of [
       ["4995", "2497.5", false], ["313.34", "156.67", false],
       ["313.32", "156.66", false], ["313.34", "156.67", true],
+      ["551.67", "275.835", false, "absent"], ["551.67", "275.835", false, "unavailable"],
     ]) {
-      test(route + " revenue gap omitted guided " + numerator + ", offset " + offset + ", observations " + count, async t => {
+      test(route + " revenue gap omitted guided " + numerator + ", standard " + standard + ", offset " + offset + ", observations " + count, async t => {
         const snapshot = structuredClone(finance.otherVersion);
         const data = snapshot.economics;
         data.state = "unavailable";
@@ -356,12 +357,18 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
         Object.assign(group, { numerator, value, observations: count });
         const online = metric.groups.find(row => row.key === "online_model");
         if (offset) Object.assign(online, { numerator: "248.34", value: "124.17", observations: count });
-        metric.observations = count === null ? null : offset ? 5 : 4;
+        if (standard === "absent") metric.groups = metric.groups.filter(row => row.key !== "standard_advisory");
+        if (standard === "unavailable") {
+          Object.assign(metric.groups.find(row => row.key === "standard_advisory"), {
+            state: "unavailable", numerator: null, value: null, denominator: "0", gaps: ["該期間沒有可用分母。"],
+          });
+        }
+        metric.observations = count === null ? null : metric.groups.length + (offset ? 2 : 1);
         const revenue = offset ? "1,800" : "2,400";
         const v = await mount(t, statement(), route, [], snapshot);
         await until(() => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === revenue);
         assert.match(v.find(".analytics table").textContent, /成本來源不一致/);
-        assert.doesNotMatch(v.find(".analytics table").textContent, /(?:2,497\.5|156\.67|156\.66|124\.17) 元/);
+        assert.doesNotMatch(v.find(".analytics table").textContent, /(?:2,497\.5|156\.67|156\.66|124\.17|275\.835|124\.175) 元/);
         if (offset) Object.assign(online, { numerator: "248.35", value: "124.175" });
         Object.assign(group, { numerator: "313.33", value: "156.665" });
         v.button("重新核對成本").click();
@@ -393,6 +400,14 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     ["aggregate", "全體 · 總服務成本", data => { data.total_cost = "800.02"; }],
     ["duplicate chain", "鏈別重複", data => { data.chains[1] = structuredClone(data.chains[0]); }],
     ["duplicate source", "分攤來源重複", data => { data.allocations.push(structuredClone(data.allocations[0])); }],
+    ["duplicate equal guided", "鏈別重複", data => {
+      data.chains[0] = structuredClone(data.chains.find(row => row.id === "guided_member"));
+    }],
+    ["duplicate without total", "鏈別重複", data => {
+      data.chains[1] = structuredClone(data.chains[0]);
+      const guided = data.chains.find(row => row.id === "guided_member");
+      guided.total_cost = guided.contribution = null;
+    }],
     ["duplicate guided", "鏈別重複", data => {
       const guided = data.chains.find(row => row.id === "guided_member");
       data.chains[0] = { ...guided, total_cost: "323.33" };
@@ -400,7 +415,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
   ]) {
     for (const late of [false, true]) {
       const cases = ["revised", "original", "otherVersion"];
-      if (kind === "duplicate chain" || kind === "duplicate source") cases.push("matching revised");
+      if (kind.startsWith("duplicate")) cases.push("matching revised");
       for (const source of cases) {
         test(route + " " + kind + " gap with " + source + " records, late finance " + late, async t => {
           const snapshot = structuredClone(finance.otherVersion);
