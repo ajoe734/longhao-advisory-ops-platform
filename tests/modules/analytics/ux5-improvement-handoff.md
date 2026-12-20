@@ -45,5 +45,6 @@ git diff --check origin/dev
 ```
 
 - 窄測 45 passed，0 failed，0 skipped，exit 0。
+- analytics 與 QA 合跑 173 passed，0 failed，0 skipped，293.20 秒，exit 0。FastAPI telemetry、Starlette TestClient 各一項棄用警告。
 - JSON 解析、契約、文件、SQL 語法與空白檢查均 exit 0。涵蓋 240 個既有 API 操作、407 個 schema、64 個事件契約、7 個 SQL 檔。局部提案未發佈至中央契約。
 - 未跑 PG、瀏覽器或外部驗收。S21.4 建立改善工作的畫面、中央接線、真實授權承接、實際原件查回、稽核與 outbox 原子性及第 5 步成熟後淨貢獻與品質驗證均留母卡。無新增畫面可截圖。
