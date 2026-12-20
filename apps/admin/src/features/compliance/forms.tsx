@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
-import { ComplianceApi, ComplianceError, denied, type AcceptedReceipt, type Decision, type Evidence, type Material, type Operation, type PolicyBoard } from "./api";
+import { ComplianceApi, ComplianceError, denied, type AcceptedReceipt, type Decision, type Evidence, type Material, type Operation, type PolicyBoard, type PolicyLine } from "./api";
 
 type RecordView = Material | PolicyBoard;
 type Prepared<T> = { body: object; verifyResult: (saved: T, actor?: string) => boolean };
@@ -16,10 +16,11 @@ type Intent<T> = {
 };
 type MaterialOwner = Pick<Material, "id" | "tenant_id" | "created_by">;
 type Attempt<T> = Intent<T> & {
-  key: string; sent: string; version?: number; viewed: string;
+  editor: symbol; key: string; sent: string; version?: number; viewed: string;
   kind: "pending" | "unknown" | "changed";
   request?: { body: string; principal: ComplianceApi["principal"]; verifyResult: Prepared<T>["verifyResult"] };
   edits: Record<string, string>;
+  releasedWithoutSave?: boolean;
   reference?: string;
   owner?: MaterialOwner;
 };
@@ -28,14 +29,26 @@ type Result<T> = { saved: T; message: string } | { denied: ComplianceError };
 // One mounted reader per aggregate. The slot survives tab, row and version
 // changes. A completion can notify only the current reader of this same slot.
 type DraftFields = Record<string, string>;
-type MaterialDraft = {
-  version: number; tenant: string; creator: string; principal: ComplianceApi["principal"];
-  revision: number; digest: string; fields: DraftFields;
-};
+type DraftTarget =
+  | { action: string; row: Material["versions"][number] }
+  | { policy: Pick<PolicyLine, "service_scope" | "document">; actorId?: string; row?: PolicyLine["versions"][number] };
+type Editor = () => { dirty: boolean; save: () => void };
+
+// Compute from the newly authorized form, never retain a row or permission callback.
+function draftKey(view: RecordView, target: DraftTarget, operation: Operation, principal: ComplianceApi["principal"]) {
+  const row = target.row;
+  const version = [view.version, row?.revision, row?.revision_sha256, row?.created_by, row?.state];
+  if ("policy" in target) {
+    const { service_scope, document } = target.policy;
+    if (!principal || principal.actor !== target.actorId) return;
+    return JSON.stringify([principal.tenant, principal.actor, service_scope, document, operation, ...version]);
+  }
+  if ("id" in view) return JSON.stringify([principal?.actor, view.tenant_id, view.id, view.created_by, target.action, ...version]);
+}
 type Slot<T> = {
   highestVersion: number; attempt?: Attempt<T>; notify?: (result?: Result<T>) => void;
-  drafts?: Map<string, MaterialDraft>;
-  editors?: Set<() => { dirty: boolean; save: () => void }>;
+  drafts?: Map<string, DraftFields>;
+  editors?: Map<Editor, string | undefined>;
 };
 // App memoizes authorizedFetch for one signed-in identity. Credential strings
 // never become command keys or browser storage entries.
@@ -58,11 +71,18 @@ function slotFor<T>(api: ComplianceApi, resource: string): Slot<T> {
 // Sample the mounted controls only when leaving. Cancellation changes neither
 // the selection nor the controls, including evidence and the chosen decision.
 export function leaveMaterial(api: ComplianceApi, id: string) {
-  const slot = slotFor<Material>(api, `/materials/${id}`);
-  if (slot.attempt || !slot.editors) return true;
-  const edits = Array.from(slot.editors, read => read());
-  if (edits.some(edit => edit.dirty) &&
-      !window.confirm("有尚未送出的變更，確定離開此素材？同版文字將暫存，選項與證據須重新填寫。")) return false;
+  return leaveEditors(slotFor<Material>(api, `/materials/${id}`), "此素材");
+}
+
+export function leaveEditors<T>(slot: Slot<T>, subject: string) {
+  if (!slot.editors) return true;
+  const edits = Array.from(slot.editors.keys(), read => read());
+  if (edits.some(edit => edit.dirty)) {
+    const notice = Array.from(slot.editors.values()).includes(undefined)
+      ? "無法核對登入身分，離開後須重新填寫。"
+      : "同版文字將暫存，選項與證據須重新填寫。";
+    if (!window.confirm(`有尚未送出的變更，確定離開${subject}？${notice}`)) return false;
+  }
   edits.forEach(edit => edit.save());
   return true;
 }
@@ -73,16 +93,8 @@ function observeVersion(api: ComplianceApi, path: string, view: RecordView, acce
   const resource = path === "/materials" && "id" in view ? `/materials/${view.id}` : path;
   const target = slotFor(api, resource);
   if (view.version < Math.max(acceptedVersion, target.highestVersion)) throw new Error();
+  if (view.version > target.highestVersion) target.drafts?.clear();
   target.highestVersion = view.version;
-  if ("id" in view && target.drafts) {
-    for (const [action, draft] of target.drafts) {
-      const row = action === "withdraw_compliance_material" || action === "record_compliance_material_use"
-        ? view.versions.find(item => item.revision === view.effective_revision) : view.versions.at(-1);
-      if (draft.version !== view.version || draft.tenant !== view.tenant_id || draft.creator !== view.created_by
-          || draft.principal !== api.principal || !view.allowed_actions.includes(action)
-          || draft.revision !== row?.revision || draft.digest !== row.revision_sha256) target.drafts.delete(action);
-    }
-  }
 }
 
 export type Commands<T> = {
@@ -130,6 +142,14 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
     options.onDenied?.();
   };
 
+  // Child layout effects register only forms rendered for the current permissions.
+  // Prune revoked actions even if a later GET restores them at the same version.
+  useLayoutEffect(() => {
+    if (!current || !slot.drafts) return;
+    const visible = new Set(slot.editors?.values());
+    for (const key of slot.drafts.keys()) if (!visible.has(key)) slot.drafts.delete(key);
+  }, [slot, current]);
+
   useLayoutEffect(() => {
     slot.notify = result => {
       setAttempt(slot.attempt);
@@ -147,7 +167,15 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
     if (!read) return;
     const abort = new AbortController();
     const original = slot.attempt;
-    const stale = () => abort.signal.aborted || original !== slot.attempt;
+    const stale = () => {
+      if (abort.signal.aborted) return true;
+      if (original === slot.attempt) return false;
+      // A policy reload unmounts the uploading editor. Its cancellation or
+      // definite rejection can release the lock before this GET completes.
+      if (resource !== "/policies" || read.lookup || original?.kind !== "pending") return true;
+      if (!slot.attempt) return !original.releasedWithoutSave;
+      return slot.attempt.key !== original.key || slot.attempt.kind !== "unknown";
+    };
     const load = async () => {
       let accepted: AcceptedReceipt | undefined;
       if (read.lookup) {
@@ -259,7 +287,7 @@ function Conflict<T extends RecordView>({ attempt, current, conflictForm, finish
 export function ActionForm<T extends RecordView>({ commands, prepare, complete, children, draft, ...intent }: Intent<T> & {
   commands: Commands<T>; prepare: (data: FormData) => Promise<Prepared<T>>;
   complete: string; children?: ReactNode;
-  draft?: { action: string; row: Material["versions"][number] };
+  draft?: DraftTarget;
 }) {
   const { api, slot, current, attempt } = commands;
   const [error, setError] = useState("");
@@ -269,41 +297,43 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  // MaterialDetail remounts per aggregate/version. A fresh authorized GET
-  // has already pruned stale drafts before these controls can be mounted.
+  const [editor] = useState(() => Symbol());
+  const key = draft && current && draftKey(current, draft, intent.operation, api.principal);
   useLayoutEffect(() => {
     const form = formRef.current;
-    if (!form || !draft || !current || !("id" in current) || !intent.reapply) return;
-    const { action, row } = draft;
+    if (!form || !draft || !current || !intent.reapply) return;
     const names = intent.reapply.fields;
-    const drafts = slot.drafts ??= new Map<string, MaterialDraft>();
-    const editors = slot.editors ??= new Set();
-    const saved = drafts.get(action);
-    if (saved && !slot.attempt) applyFields(form, saved.fields);
+    const drafts = slot.drafts ??= new Map<string, DraftFields>();
+    const editors = slot.editors ??= new Map<Editor, string | undefined>();
+    const saved = key && drafts.get(key);
+    // Submission removes its own draft. Sibling forms can still restore their
+    // authorized text while the aggregate command lock keeps them disabled.
+    if (saved) applyFields(form, saved);
     const read = () => {
+      if (slot.attempt?.editor === editor) return { dirty: false, save: () => {} };
       const { dirty, fields } = readDraft(form, names);
       return { dirty, save: () => {
-        if (!Object.keys(fields).length) drafts.delete(action);
-        else drafts.set(action, { fields, version: current.version, principal: api.principal,
-          tenant: current.tenant_id, creator: current.created_by, revision: row.revision, digest: row.revision_sha256 });
+        if (!key) return;
+        if (Object.keys(fields).length) drafts.set(key, fields);
+        else drafts.delete(key);
       } };
     };
-    editors.add(read);
+    editors.set(read, key);
     return () => { editors.delete(read); };
-  }, [api, slot, current]);
+  }, [editor, key, slot, current]);
   const run = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (slot.attempt || !mounted.current) return;
     const data = new FormData(event.currentTarget);
     const original: Attempt<T> = {
-      ...intent, kind: "pending", key: idempotencyKey("uc18"), version: current?.version,
+      ...intent, editor, kind: "pending", key: idempotencyKey("uc18"), version: current?.version,
       sent: "", viewed: current ? intent.describe(current) : "新增",
       owner: current && "id" in current
         ? { id: current.id, tenant_id: current.tenant_id, created_by: current.created_by } : undefined,
       edits: Object.fromEntries((intent.reapply?.fields ?? []).map(name => [name, value(data, name)])),
     };
     setError("");
-    if (draft) slot.drafts?.delete(draft.action);
+    if (key) slot.drafts?.delete(key);
     commands.begin();
     slot.attempt = original;
     slot.notify?.();
@@ -312,6 +342,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
       // Navigation or identity change during upload must not start a command.
       if (slot.attempt !== original) return;
       if (!mounted.current) {
+        original.releasedWithoutSave = true;
         delete slot.attempt;
         slot.notify?.();
         return;
@@ -336,6 +367,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
         slot.attempt = { ...original, kind: http?.status === 412 ? "changed" : "unknown", reference: http?.reference };
         slot.notify?.();
       } else {
+        original.releasedWithoutSave = true;
         delete slot.attempt;
         slot.notify?.();
         setError(http?.message ?? "證據上傳未完成，尚未送出命令。");

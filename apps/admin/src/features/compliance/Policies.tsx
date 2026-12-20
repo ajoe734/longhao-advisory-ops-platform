@@ -1,5 +1,5 @@
 import { ComplianceApi, documents, services, states, target, type PolicyBoard, type PolicyLine, type PolicyVersion } from "./api";
-import { ActionForm, Asset, Choices, DecisionRecord, Notes, sameEvidence, useCommands, value, type Commands } from "./forms";
+import { ActionForm, Asset, Choices, DecisionRecord, Notes, leaveEditors, sameEvidence, useCommands, value, type Commands } from "./forms";
 
 const roleNames: Record<string, string> = {
   compliance_supervisor: "法遵主管", compliance_reviewer: "法遵審查員", contract_supervisor: "契約主管",
@@ -42,6 +42,7 @@ function DocumentLine({ commands, board, line, actorId }: {
     return !!actorId && row?.state === "submitted" && row.created_by !== actorId && view.allowed_actions.includes("decide_compliance_policy");
   };
   const selector = { service_scope: line.service_scope, document: line.document };
+  const draft = { policy: selector, actorId, row: latest };
   const sameVersion = (view: PolicyBoard) => {
     const row = versions(view)?.at(-1);
     return row?.revision === latest?.revision && row?.revision_sha256 === latest?.revision_sha256;
@@ -67,7 +68,7 @@ function DocumentLine({ commands, board, line, actorId }: {
       {row.decision && <DecisionRecord decision={row.decision} />}
     </details>)}
     {canPropose(board) &&
-      <ActionForm commands={commands} label="建立制度版本並送審" complete="已送交法遵主管。"
+      <ActionForm commands={commands} draft={draft} label="建立制度版本並送審" complete="已送交法遵主管。"
         operation="propose_compliance_policy"
         subject={subject} describe={describe} path="/policies/versions"
         reapply={{ fields: ["summary", "applicability", "impact", "filing_note"], allowed: next =>
@@ -103,7 +104,7 @@ function DocumentLine({ commands, board, line, actorId }: {
         <Notes name="filing" label="合成送件回執（選填）" required={false} />
       </ActionForm>}
     {latest && canDecide(board) &&
-      <ActionForm commands={commands} label="提交制度覆核" complete="已保存合成覆核。"
+      <ActionForm commands={commands} draft={draft} label="提交制度覆核" complete="已保存合成覆核。"
         operation="decide_compliance_policy"
         subject={subject} describe={describe} path="/policies/decisions"
         reapply={{ fields: ["reason"], allowed: next => canDecide(next) && sameVersion(next) }}
@@ -134,7 +135,7 @@ export function Policies({ api, actorId }: { api: ComplianceApi; actorId?: strin
   return <section className="panel">
     <h3>制度版本與公司核定</h3>
     <p>合成核准僅供演練。正式對客顯示與服務啟用須分別核對公司核定結果。</p>
-    <button type="button" onClick={reload}>重新載入</button>
+    <button type="button" onClick={() => { if (leaveEditors(commands.slot, "制度改版表單")) reload(); }}>重新載入</button>
     {panel}
     {board && board.service_gates.items.map(gate => <section key={`${gate.service_scope}:${board.version}`}>
         <h4>{services[gate.service_scope]}</h4>
