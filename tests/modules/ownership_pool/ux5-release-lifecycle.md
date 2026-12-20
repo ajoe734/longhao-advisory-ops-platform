@@ -1,6 +1,6 @@
 # UX5-ATTRIBUTION-DEV-5 維護歸屬釋出與時間軸讀取恢復
 
-本卡接回 [UX5-ATTRIBUTION](../../../project/ux-v5-execution.md#ux5-attribution-分派成交歸屬來源績效與公司名單) 的 UC-12-A 交接及 UC-12-F 公司名單，落在 UI-23 `/ownership/transfers`。本機已驗證元件和正式畫面的讀取、釋出請求。**共享頁面仍有跨客戶延遲回應及同版再點三項失敗**，下方 P 可重現。已透過本卡 `ai-status.sh progress` 請 Supervisor 協調唯一寫入者，未修改母卡、共享頁面或契約。
+本卡接回 [UX5-ATTRIBUTION](../../../project/ux-v5-execution.md#ux5-attribution-分派成交歸屬來源績效與公司名單) 的 UC-12-A 交接及 UC-12-F 公司名單，落在 UI-23 `/ownership/transfers`。**首輪退修中，整頁 P1–P6 仍失敗**。時間軸直接收到例外時的 R1、R2 已通過。已透過本卡 `ai-status.sh progress` 請 Supervisor 協調唯一寫入者，未修改母卡、共享頁面或契約。
 
 ## 版本與範圍
 
@@ -12,7 +12,7 @@
 ## 正式行為與授權
 
 - [OwnershipTransfersScreen](../../../apps/admin/src/screens/operations.tsx#L229) 的 `selectCustomer` 選定客戶，[useViewState](../../../apps/admin/src/shell/runtime.ts#L74) 讓舊讀取失效。[FetchM11Api](../../../apps/admin/src/features/ownership_pool/api.ts) 執行 `getOwnershipHistory`，由 [failedState](../../../apps/admin/src/features/ownership_pool/viewState.ts) 將 403／404 轉為拒絕，有舊值與目前版本的 412 轉為衝突，其餘讀取錯誤提供重試。
-- [MaintenanceAssignment](../../../apps/admin/src/features/ownership_pool/types.ts) 只有 `ready`、`active` 且後端 `allowed_actions` 包含 `release_maintenance_owner` 才可釋出。`ReleaseAction.submit` 透過 `MaintenanceTimeline.release` 先以租戶、客戶、assignment ID 同步上鎖，再等待唯一呼叫端的 `Promise<void>`。鎖內的送出版本用於顯示及 If-Match，換版後原請求仍受保護。回呼結束後依最新資料判斷權限。原列同版直接拒絕時只提供重讀核對，沒有自動重送或推定成功。
+- [MaintenanceAssignment](../../../apps/admin/src/features/ownership_pool/types.ts) 只有 `ready`、`active` 且後端 `allowed_actions` 包含 `release_maintenance_owner` 才可釋出。`ReleaseAction` 透過 `MaintenanceTimeline.release` 先以租戶、客戶、assignment ID 同步上鎖，再等待唯一呼叫端的 `Promise<void>`。鎖內的送出版本用於顯示及 If-Match，換版後原請求仍受保護。回呼結束後依最新資料判斷權限。原列同版直接拒絕時只提供重讀核對，沒有自動重送或推定成功。
 - [OpenAPI](../../../api/openapi.yaml#L6900) 與 [M11 服務](../../../apps/api/src/modules/ownership_pool/service.py#L681) 維持原契約。正式頁面送出 `POST /api/v1/ownership/assignments/{id}/release`，帶引號版號、操作冪等鍵與 `{"reason_code":"handoff"}`。由 `_assignment_actions` 提供可用操作，服務端重查可信任身分、主管、租戶、離職、版本及有效區間。釋出不給獎金。
 - 核對 `database/migrations/0001_domains.sql` 的 `ownership.assignment` 主鍵 (tenant_id, id) 與正整數版本、`0002_isolation_indexes.sql` 的租戶隔離及版本觸發器、`0003_business_guards.sql` 的 `one_current_assignment`。未變更 API、事件、migration、共享程式、設定或正式資料，回退只需還原元件。
 
@@ -50,7 +50,7 @@ B、D 有 Starlette TestClient 的 httpx 棄用警告。F 主 JS 974.72 kB，Vit
 
 Codex2 獨審 [PR #290](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/290)，base `c44a74a8701ef60a3271608b1cba25d7db6c3bfe`、候選 `b001eae6596b6e1339cff2f04fb016f8cdcde616`。[首輪 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50561105710) 三項成功，未涵蓋以下手動反例。退修開工於 UTC 01:22:07 用 Supervisor release 的 `health.collect_lane_summary`、`active_worker_agent_counts`、`max_tasks_per_agent_for_lane` 核對，codex、codex2 各 2/3，皆啟用、未暫停且 provider 分開。`origin/dev` 已至 `8e20cb172d8bf4ed6d8c615d2d096b9737156d4f`，僅改 matching，未重寫候選歷史。
 
-原本文件內的 P1、P2 已移入 [專測](ux5-release-lifecycle.test.mjs)，P3 擴充 A16。三項皆從 `transfers` 掛載正式 `OwnershipTransfersScreen`，僅替換 HTTP 回應。以首輪候選的產品碼執行下列命令，0 通過、3 失敗、0 略過、退出 1。
+原本文件內的 P1、P2 已移入 [專測](ux5-release-lifecycle.test.mjs)，P3 擴充 A16。三項皆從 `transfers` 掛載正式 `OwnershipTransfersScreen`，僅替換 HTTP 回應。反例提交 `1f9d9f9a84b00f0b527b54c4173f4637f43b8d93` 沿用首輪候選的產品碼，執行下列命令，0 通過、3 失敗、0 略過、退出 1。
 
 ```bash
 node --test --test-reporter=spec --test-name-pattern='^P[123] ' tests/modules/ownership_pool/ux5-release-lifecycle.test.mjs
@@ -63,3 +63,24 @@ node --test --test-reporter=spec --test-name-pattern='^P[123] ' tests/modules/ow
 | P3／2、4 | 同頁 v3 釋出收到 412，`current_version=4`。父頁攔截例外後正常返回，`MaintenanceTimeline.release` 解鎖 | 無自動重送，但按鈕可用、無重載入口。手動再點後兩次 If-Match 均為 `"3"` | 鎖住舊版、提供唯讀重查，只依重新讀取的版本及授權恢復 |
 
 [App](../../../apps/admin/src/App.tsx#L62) 依身分建立 fetcher，畫面 key 含身分及位置。父頁必須在副作用前核對掛載、工作階段、客戶及選取世代，並傳遞目前釋出的衝突或未確認結果。唯一呼叫端在共享檔 `apps/admin/src/screens/operations.tsx`，已請 Supervisor 協調唯一寫入者與範圍。首輪元件通過項與此處的整頁失敗分列。
+
+## 退修進度與未解項
+
+R1、R2 在 `d7687daab8e97968cda6a1d43799accc2d30334e` 各失敗一次，退出 1。修正 `f92de8266d64204cc9dcd428315417e04a9a05e6` 將原本跟隨列卸載的提示改為時間軸的 `ReleaseState`。`blocksRelease` 同時用於按鈕與同步鎖，重讀期間不會丟失拒絕的版本。相同命令重跑 2 通過、0 失敗、0 略過、退出 0。R 測試控制回呼的拒絕，不能證明父頁已傳遞例外。
+
+```bash
+node --test --test-reporter=spec --test-name-pattern='^R[12] ' tests/modules/ownership_pool/ux5-release-lifecycle.test.mjs
+node --test --test-reporter=spec --test-name-pattern='^P[1-6] ' tests/modules/ownership_pool/ux5-release-lifecycle.test.mjs
+```
+
+下表對應程式與測試提交 `d65911076faa9bb5ad57ce39dca35a3fd0005b5e`。已用上表 A–G 原命令重跑。A 為 18 通過、6 失敗、0 略過、退出 1。單跑 P 為 0 通過、6 失敗、0 略過、退出 1。B、C、D、G 依序 14、6、164、16 通過，均無失敗或略過，退出 0。E、F 與 `git diff --check origin/dev...HEAD` 均退出 0。B、D 仍有 httpx 棄用警告，F 主 JS 975.68 kB，超過 Vite 預設警告值。
+
+| Finding／驗收項 | 位置與實測結果 | 限制及接續驗證 |
+| --- | --- | --- |
+| 1、3 | A1、4–7、15、17 通過。同步連點及重入各只送一次，讀取失敗重試僅執行 GET，重讀同客戶期間不解鎖，正常 201 後重查 Pool 與時間軸 | 同一掛載內驗證，無跨分頁承諾 |
+| R1／2、4 | 原先直接收到 `M11ApiError` 412 只顯示未知。現在顯示送出 v3、伺服器 v5、錯誤碼與追蹤碼。重讀 v4 仍鎖住，v5 撤權仍停用，v6 有權手動再點才送新版本。A2、3、R1 通過 | P3 仍卡在舊版再點，後續重讀及恢復斷言尚未到達 |
+| R2／4 | 原先未知結果在列卸載後遺失。現在重讀失敗、重試讀回 v3 仍不可送，另一客戶及授權 v4 可操作。A8–10、13、R2 通過 | P4 回應遺失時父頁 `catch` 正常返回，舊按鈕仍可用。後續只重查原 history 的斷言尚未到達 |
+| P1–P3／2、4、5 | 仍重現上節三項。時間軸收到的回呼均已正常返回，無法辨識衝突或阻止之前的頁面副作用 | 需由父頁丟棄過期回應，將當前例外傳給時間軸。失敗時不得顯示原始 detail |
+| P5／5 | A→B→A 後舊 201 仍將 GET 從 4 增至 6。A11、12、14 的元件隔離及 A17 卸載案例通過 | 須比對選取世代，僅比對客戶 ID 不足。同客戶直接重查仍應保留 A15 行為 |
+| P6／5 | 同一掛載更新 fetcher 與 identity，選回同客戶後，舊 412 仍顯示 `old-session` 和合成 detail | 直接更新正式畫面的 props。未測真實登入，App 切換身分 key 時另有卸載保護 |
+| 6 | 認領及 M11 本機回歸通過。現有提交為開發檢查點 | 尚無新候選獨審、同版綠燈或合併。未啟動本機服務、瀏覽器或資料庫，母卡外部驗收保留 |
