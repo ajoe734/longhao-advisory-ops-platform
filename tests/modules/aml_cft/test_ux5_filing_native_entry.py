@@ -89,10 +89,16 @@ def test_native_recovery_and_correction(entry, schemas):
     provider.failure_mode = "lost_response"
     pending = request(officer, *original, status=202)
     assert pending["state"] == "pending" and pending["receipt"] is None
-    for role, status in (("sales", 403), ("foreign", 404)):
-        for args in ((), original):
-            denied = request(role, *args, status=status)
-            assert pending["submission_id"] not in str(denied)
+
+    def assert_isolated(*private_values):
+        for role, status in (("sales", 403), ("foreign", 404)):
+            for args in ((), original):
+                denied = request(role, *args, status=status)
+                assert denied["current_version"] is None
+                for value in (pending["submission_id"], approved["approval_sha256"], *private_values):
+                    assert value not in str(denied)
+
+    assert_isolated()
     assert provider.lookups == ()
     provider.failure_mode = "lookup_unknown"
     assert request(officer, *original, status=202, replay=True, audits=0) == pending
@@ -103,6 +109,7 @@ def test_native_recovery_and_correction(entry, schemas):
     correction = {**entry.draft, "action": "correct", "correction_of": 1, "content": "合成補正"}
     revised = request(officer, correction, 5, "correct-2")
     assert revised["revision"] == 2 and revised["approval_sha256"] is None
+    assert_isolated(saved["receipt"]["receipt_id"], correction["content"])
     assert request(officer, *original, replay=True, audits=0) == saved
     first, second = request(supervisor)["revisions"]
     assert first["document"]["maker_id"] != first["decision"]["reviewer_id"]
