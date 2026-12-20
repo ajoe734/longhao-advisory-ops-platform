@@ -103,18 +103,18 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence 
   // Only compare reported amounts. An absent share contributes nothing to a
   // verified category, but an absent display value must stay unavailable.
   const differs = (value: Amount | undefined, expected: bigint) => isAmount(value) && costCents(value) !== expected;
+  // Duplicate statement rows invalidate the display, not the independent allocation ledger.
+  const duplicate = data.chains.find(({ id }, index) => data.chains.findIndex(row => row.id === id) !== index);
+  const duplicateGap: CostEvidence | undefined = duplicate &&
+    { checked: "allocationGap", mismatch: `${chainLabels[duplicate.id]} · 鏈別重複` };
   const chainTotals = new Map<string, bigint>();
-  for (const { id } of data.chains) {
-    if (chainTotals.has(id)) return { checked: "allocationGap", mismatch: `${chainLabels[id]} · 鏈別重複` };
-    chainTotals.set(id, 0n);
-  }
   const categories = new Map<string, { total: bigint; shares: Map<string, bigint> }>();
   const sources = new Set<string>();
   for (const row of data.allocations) {
     const allocation = verifiedAllocation(row);
-    if (!allocation) return { checked: "allocationGap" };
+    if (!allocation) return duplicateGap ?? { checked: "allocationGap" };
     const key = sourceKey(row.source);
-    if (sources.has(key)) return { checked: "allocationGap", mismatch: `${costLabels[row.category]} · 分攤來源重複` };
+    if (sources.has(key)) return duplicateGap ?? { checked: "allocationGap", mismatch: `${costLabels[row.category]} · 分攤來源重複` };
     sources.add(key);
     const category = categories.get(row.category) ?? { total: 0n, shares: new Map<string, bigint>() };
     category.total += allocation.total;
@@ -124,7 +124,8 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence 
     }
     categories.set(row.category, category);
   }
-  if (Object.keys(costLabels).some(key => !categories.has(key))) return { checked: "missing" };
+  if (Object.keys(costLabels).some(key => !categories.has(key))) return duplicateGap ?? { checked: "missing" };
+  if (duplicateGap) return { ...duplicateGap, chainTotals };
   // A ledger gap can disable the statement without invalidating independent
   // unit-cost observations. Still flag inconsistent figures on the statement.
   const mismatch = (field: string): CostEvidence => ({
@@ -177,7 +178,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       if (Object.hasOwn(chainLabels, group.key)) observed += numerator;
       if (numerator > allocated || observed > allocated) return true;
     }
-    const checkAllocation = data.state === "complete" || allChainsObserved || chain || group.observations === 1;
+    const checkAllocation = data.state === "complete" || allChainsObserved || matches.length > 0 || group.observations === 1;
     if (chainTotals && checkAllocation && Object.hasOwn(chainLabels, group.key) &&
         numerator !== (chainTotals.get(group.key) ?? 0n)) return true;
     // A unique finance row remains evidence when duplicate rows prevent summation.

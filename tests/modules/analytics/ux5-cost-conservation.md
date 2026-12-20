@@ -144,3 +144,5 @@ node --test --test-reporter=spec --test-name-pattern='551.67|duplicate (equal gu
 node --test --test-reporter=spec --test-name-pattern='revenue gap omitted' tests/modules/analytics/ux5-cost-conservation.test.mjs
 node --test --test-reporter=spec --test-name-pattern='duplicate' tests/modules/analytics/ux5-cost-conservation.test.mjs
 ```
+
+第一項 281b84e1a368350339d50759154fff9b4135d4a3，第二行 32 過、0 敗、0 略過，退出 0。costConflict 以整數分累計不同已知鏈的完整分子，保留單組上限。重讀 313.33 / 2 恢復 156.665 元及認列 2,400，缺總成本仍為破折號。
