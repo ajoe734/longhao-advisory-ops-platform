@@ -94,9 +94,12 @@ async function transfers(t, history, result) {
   await render(fetcher, null);
   return {
     reads, posts, remove: () => act(() => app.render(null)),
-    switchSession: () => render((...args) => fetcher(...args), {
-      key: "new-user", actor_id: "new-actor", roles: ["sales_supervisor"], actor_type: "human",
-    }),
+    switchSession: (change = "both") => render(
+      change === "identity" ? fetcher : (...args) => fetcher(...args),
+      change === "fetcher" ? null : {
+        key: "new-user", actor_id: "new-actor", roles: ["sales_supervisor"], actor_type: "human",
+      },
+    ),
   };
 }
 
@@ -526,6 +529,8 @@ test("P4 UI-23 recovers a lost POST response with history GETs only", async t =>
   assert.doesNotMatch(main.textContent, /private detail|已釋出|成功/);
   await act(async () => button("重新整理").click());
   assert.ok(release().disabled);
+  await act(async () => release().click());
+  assert.equal(posts.length, 1);
   current = { ...first, version: 4 };
   await act(async () => button("重新整理").click());
   assert.ok(!release().disabled);
@@ -566,3 +571,50 @@ test("P6 UI-23 ignores a former session's 412 on the same customer", async t => 
   assert.deepEqual(reads, before);
   assert.equal(posts.length, 1);
 });
+
+test("UI-23 discards the old 412 after A → B → A without losing the in-flight lock", async t => {
+  const result = Promise.withResolvers();
+  const { reads, posts } = await transfers(t, row => page([row]), result.promise);
+  await choose(first);
+  act(() => release().click());
+  await choose(second);
+  await choose(first);
+  assert.ok(release().disabled);
+  act(() => release().click());
+  await act(async () => result.resolve(Response.json({
+    ...problem, status: 412, code: "stale_version", current_version: 4, correlation_id: "former-selection",
+  }, { status: 412 })));
+  assert.match(main.textContent, /sales-a/);
+  assert.doesNotMatch(main.textContent, /private detail|stale_version|former-selection|處理中|尚未確認/);
+  assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(second), historyPath(first)]);
+  assert.equal(posts.length, 1);
+});
+
+for (const change of ["identity", "fetcher"]) {
+  test(`UI-23 isolates a new pending release when only the ${change} changes`, async t => {
+    const old = Promise.withResolvers(), current = Promise.withResolvers();
+    const { reads, posts, switchSession } = await transfers(t, row => page([row]), attempt =>
+      attempt === 1 ? old.promise : current.promise);
+    await choose(first);
+    act(() => release().click());
+    await switchSession(change);
+    assert.equal(Boolean(release()), false);
+    assert.doesNotMatch(main.textContent, /sales-a|處理中/);
+    await choose(first);
+    assert.ok(!release().disabled);
+    act(() => release().click());
+    assert.equal(posts.length, 2);
+    assert.notEqual(posts[0].headers.get("Idempotency-Key"), posts[1].headers.get("Idempotency-Key"));
+    outside.focus();
+    await act(async () => old.resolve(Response.json({ id: "old-entry" }, { status: 201 })));
+    assert.equal(document.activeElement, outside);
+    assert.match(main.textContent, /處理中.*版本 3/);
+    assert.ok(release().disabled);
+    act(() => release().click());
+    await act(async () => current.reject(new TypeError("private detail")));
+    assert.match(main.textContent, /尚未確認/);
+    assert.doesNotMatch(main.textContent, /private detail|成功|處理中/);
+    assert.deepEqual(reads, [poolPath, historyPath(first), poolPath, historyPath(first)]);
+    assert.equal(posts.length, 2);
+  });
+}
