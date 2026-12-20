@@ -180,6 +180,7 @@ const conflicts = {
   excessScale: [{}, { denominator: "1.0000000" }],
   whitespace: [{}, { denominator: " 1" }],
   numericType: [{}, { denominator: 1 }],
+  numericTypeFirst: [{ denominator: 1 }, {}],
   unsafeInteger: [
     { state: "diagnostic", numerator: "9007199254740992" },
     { state: "diagnostic", numerator: "9007199254740993" },
