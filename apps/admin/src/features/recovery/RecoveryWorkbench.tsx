@@ -57,6 +57,16 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
   const [search, setSearch] = useState("");
   const [cursors, setCursors] = useState<string[]>([]);
   const [selected, setSelected] = useState<Summary | null>(null);
+  const [departure, setDeparture] = useState<{ id: string; leave: () => void } | null>(null);
+  const prompt = useRef<HTMLDialogElement>(null);
+  function guard(leave: () => void) {
+    const id = selected && rowId(selected);
+    if (id && session.drafts.has(id)) setDeparture({ id, leave });
+    else leave();
+  }
+  useLayoutEffect(() => {
+    if (departure) prompt.current?.showModal();
+  }, [departure]);
   const [revision, setRevision] = useState(0);
   const title = useRef<HTMLHeadingElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -93,6 +103,10 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
 
   useLayoutEffect(() => {
     if (data.kind === "error" && accessLost(data.error)) {
+      for (const [id, draft] of session.drafts) {
+        if (data.error.status === 401 || !kind || draft.kind === kind) session.drafts.delete(id);
+      }
+      setDeparture(null);
       // A filtered 403 says nothing about pending commands in other domains.
       for (const [id, attempt] of session.attempts) {
         if (data.error.status === 401 || !kind || attempt.command.kind === kind) session.attempts.delete(id);
@@ -100,6 +114,20 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
       setSelected(null);
     }
   }, [data, session, kind]);
+
+  // A fresh queue can withdraw a grant while Detail is still mounted.
+  useLayoutEffect(() => {
+    if (data.kind !== "ready" || !data.value) return;
+    for (const row of data.value.items) {
+      const id = rowId(row);
+      if (!session.drafts.has(id) || session.matchesDraft(row)) continue;
+      session.drafts.delete(id);
+      if (session.detail?.id === id) {
+        setDeparture(null);
+        setSelected(null);
+      }
+    }
+  }, [data, session]);
 
   // Only a refresh of the same queue may resume a pending return.
   useLayoutEffect(() => {
@@ -167,7 +195,7 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
         style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", marginTop: "var(--space-3)" }}>
         {(Object.keys(modes) as Mode[]).map(key =>
           <button type="button" className="worklist-reload" key={key} ref={node => { openers.current[key] = node; }}
-            onClick={() => open(key)}>{modes[key]}</button>)}
+            onClick={() => guard(() => open(key))}>{modes[key]}</button>)}
       </div>
     </header>
     {page && <dl className="recovery-counts" aria-label="篩選結果統計">
@@ -192,7 +220,7 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
           </select>
         </label>
         <button type="submit">搜尋</button>
-        <button type="button" onClick={() => { setSelected(null); setCursors([]); refresh(); }}>重新載入</button>
+        <button type="button" onClick={() => guard(() => { setSelected(null); setCursors([]); refresh(); })}>重新載入</button>
       </form>
       {data.kind === "loading" && <p ref={loading} tabIndex={-1} role="status">載入異常佇列中…</p>}
       {data.kind === "error" && <p role="alert">{errorText(data.error)}</p>}
@@ -204,9 +232,12 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
             <tbody>{page.items.map((row) => <tr key={`${row.kind}:${row.id}`}>
               <th scope="row"><button type="button" id={rowId(row)} className="recovery-link" aria-expanded={selected?.id === row.id && selected.kind === row.kind}
                 onClick={() => {
-                  returnId.current = null;
-                  position.current = list.current && queuePosition(list.current);
-                  setSelected(row);
+                  if (selected && rowId(selected) === rowId(row)) return;
+                  guard(() => {
+                    returnId.current = null;
+                    position.current = list.current && queuePosition(list.current);
+                    setSelected(row);
+                  });
                 }}>
                 {kindLabel[row.kind]} <small>{row.id}</small>
               </button></th>
@@ -225,11 +256,24 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
       </>}
     </section>
     {selected && <Detail key={rowId(selected)} session={session} row={selected}
-      queueLoading={data.kind === "loading"} onChanged={refresh} onClose={() => {
+      queueLoading={data.kind === "loading"} onChanged={refresh} onClose={() => guard(() => {
         refreshFocus.current = null;
         returnId.current = rowId(selected);
         setSelected(null);
-      }} />}
+      })} />}
+    {departure && <dialog ref={prompt} aria-labelledby="handoff-leave" onCancel={() => setDeparture(null)}>
+      <h3 id="handoff-leave">交接原因尚未送出，要保留草稿嗎？</h3>
+      <p>草稿只保留在本次登入期間，重新整理網頁後會清除。</p>
+      <div className="recovery-actions">
+        <button type="button" onClick={() => setDeparture(null)}>取消離開</button>
+        <button type="button" onClick={() => {
+          session.drafts.delete(departure.id);
+          setDeparture(null);
+          departure.leave();
+        }}>捨棄草稿並離開</button>
+        <button type="button" onClick={() => { setDeparture(null); departure.leave(); }}>保留草稿並離開</button>
+      </div>
+    </dialog>}
   </div>;
 }
 
@@ -248,6 +292,7 @@ function Detail({ session, row, queueLoading, onChanged, onClose }: {
     const current = await session.api.get(row.kind, row.id, signal);
     const original = session.attempts.get(id);
     if (current.value.related_id !== row.related_id || (original && current.value.related_id !== original.relatedId)) {
+      if (!signal.aborted) session.drafts.delete(id);
       throw new Error("RECOVERY_TARGET_CHANGED");
     }
     return current;
@@ -267,6 +312,8 @@ function Detail({ session, row, queueLoading, onChanged, onClose }: {
   useLayoutEffect(() => {
     // A grant can disappear between the queue response and opening the detail.
     if (detail.kind === "error" && accessLost(detail.error)) {
+      if (detail.error.status === 401) session.drafts.clear();
+      else session.drafts.delete(id);
       session.attempts.delete(id);
       setAttempt(undefined);
       setNotice("");
@@ -275,6 +322,18 @@ function Detail({ session, row, queueLoading, onChanged, onClose }: {
       onChanged();
     }
   }, [detail, session, id, onChanged]);
+
+  useLayoutEffect(() => {
+    if (detail.kind !== "ready" || session.attempts.has(id)) return;
+    const current = detail.value;
+    if (!current.etag || !session.matchesDraft(current.value)) session.drafts.delete(id);
+    setReason(session.drafts.get(id)?.reason ?? "");
+  }, [detail, session, id]);
+
+  function edit(current: Versioned, next: Reason | "") {
+    session.edit(current, next);
+    setReason(next);
+  }
 
   function preserveDetailFocus() {
     const active = document.activeElement;
@@ -316,7 +375,7 @@ function Detail({ session, row, queueLoading, onChanged, onClose }: {
     session.attempts.delete(id);
     setAttempt(undefined);
     setNotice("");
-    setReason(restore && current.value.allowed_actions.includes("handoff") ? original.draft : "");
+    edit(current, restore && current.value.allowed_actions.includes("handoff") ? original.draft : "");
     back.current?.focus();
   }
 
@@ -342,7 +401,7 @@ function Detail({ session, row, queueLoading, onChanged, onClose }: {
       {attempt?.kind === "changed"
         ? <Conflict current={data.value} attempt={attempt} reload={reload}
             confirm={restore => confirm(data.value, attempt, restore)} />
-        : <Actions session={session} current={data.value} attempt={attempt} reason={reason} setReason={setReason} reload={reload} />}
+        : <Actions session={session} current={data.value} attempt={attempt} reason={reason} setReason={next => edit(data.value, next)} reload={reload} />}
     </>}
   </section>;
 }
