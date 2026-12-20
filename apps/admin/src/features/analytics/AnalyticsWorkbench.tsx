@@ -401,7 +401,8 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
       costConflict(summary, economicsResult.value, drill.result.kind === "ready" ? drill.result.value : undefined)));
   useEffect(() => {
     setDisputed(conflict ? summary : undefined);
-  }, [conflict, summary]);
+    if (conflict && saved[side]?.id === "service_cost_per_customer") saved[side] = undefined;
+  }, [conflict, summary, saved, side]);
   const costs = conflict ? "conflict" : checked;
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
   return {
@@ -506,7 +507,15 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
   const [generation, setGeneration] = useState(0);
   const [error, setError] = useState("");
   const comparing = !!(baseStart || baseEnd);
-  const reload = () => setGeneration(n => n + 1);
+  // Explicit retries and submissions start a new result set. Only navigation
+  // back to the applied query should reopen its previous drill-downs.
+  function reload() {
+    saved.filter = allCohorts;
+    saved.analysis = undefined;
+    saved.baseline = undefined;
+    saved.focus = undefined;
+    setGeneration(n => n + 1);
+  }
   function submit(event: FormEvent) {
     event.preventDefault();
     const baseline = comparing ? { mode: draft.mode, period_start: baseStart, period_end: baseEnd } : undefined;
@@ -515,10 +524,6 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
       return;
     }
     saved.query = { analysis: draft, baseline };
-    saved.filter = allCohorts;
-    saved.analysis = undefined;
-    saved.baseline = undefined;
-    saved.focus = undefined;
     setQuery(saved.query);
     reload();
   }
