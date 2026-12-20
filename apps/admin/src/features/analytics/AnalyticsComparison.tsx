@@ -254,14 +254,16 @@ export function AnalyticsComparison({ analysis, baseline, view }: { analysis: Co
       <tbody>{Array.from(keys, key => {
         const a = current.get(key), b = previous.get(key);
         const delta = difference(analysis, baseline, periodIssue, a, b);
-        const { metric, group } = (a ?? b)!;
-        if (!view.visible(metric, group) && !(b && view.visible(b.metric, b.group))) return null;
+        const showA = a && view.visible(a.metric, a.group);
+        const showB = b && view.visible(b.metric, b.group);
+        if (!showA && !showB) return null;
+        const { metric, group } = (showA ? a : b)!;
         return <tr key={key}>
           <th scope="row">{metric.title}<small>{group ? group.key : metric.formula}</small>
             {a && b && a.metric.formula !== b.metric.formula && <small>基準期公式 · {b.metric.formula}</small>}
           </th>
-          <Cell column={analysis} entry={a} period="分析期" />
-          <Cell column={baseline} entry={b} period="基準期" />
+          {a && !showA ? <td>群組不可判讀</td> : <Cell column={analysis} entry={a} period="分析期" />}
+          {b && !showB ? <td>群組不可判讀</td> : <Cell column={baseline} entry={b} period="基準期" />}
           <td>{delta}</td>
         </tr>;
       })}</tbody>

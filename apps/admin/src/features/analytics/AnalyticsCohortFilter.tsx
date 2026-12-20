@@ -15,6 +15,7 @@ function assignmentMetric(metric: Metric) {
 export function cohort(data: Metrics, metric: Metric, group: Group): Filter | null {
   if (data.mode !== "module_data" || metric.source_version !== "m10-source-generation-v1" ||
       !assignmentMetric(metric) || metric.state !== "segmented" || metric.unit !== "ratio") return null;
+  if (typeof group.key !== "string" || Array.from(group.key).length > 200) return null;
   const parts = group.key.split("／");
   if (parts.length !== 6 || parts.some(part => !part || part !== part.trim())) return null;
   const [source = "", offer = "", rule = "", month = ""] = parts;
