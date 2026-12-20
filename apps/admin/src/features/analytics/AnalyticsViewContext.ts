@@ -1,4 +1,5 @@
 import { createContext, useLayoutEffect, useRef, useState } from "react";
+import { useDraft } from "../../shell/drafts";
 import { currentPath } from "../../platform";
 import { allCohorts, cohortView, readableGroups } from "./AnalyticsCohortFilter";
 import type { Metrics, Query, Selection } from "./AnalyticsWorkbench";
@@ -27,7 +28,8 @@ export function useEntry(fetcher: typeof fetch, initial: () => Query) {
     entries.set(entry, view);
     sessions.set(fetcher, entries);
   }, [entry, fetcher, view]);
-  return view;
+  const [draft, saveDraft] = useDraft("analytics:" + entry);
+  return { view, draft, saveDraft };
 }
 
 export function restoreDrill(data: Metrics | undefined, drill: Drill | undefined, filter: View["filter"]): Selection | null {

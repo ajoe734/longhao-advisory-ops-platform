@@ -497,12 +497,21 @@ function validRange({ period_start, period_end }: Filters) {
     Date.parse(period_end) - Date.parse(period_start) <= 366 * 86_400_000;
 }
 
+type QueryDraft = { analysis: Filters; baseStart: string; baseEnd: string };
+
 export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
-  const saved = useEntry(fetcher, () => ({ analysis: initialFilters() }));
-  const [draft, setDraft] = useState(saved.query.analysis);
-  const [baseStart, setBaseStart] = useState(saved.query.baseline?.period_start ?? "");
-  const [baseEnd, setBaseEnd] = useState(saved.query.baseline?.period_end ?? "");
-  const [query, setQuery] = useState<Query | null>(saved.query);
+  const { view: saved, draft: edits, saveDraft } = useEntry(fetcher, () => ({ analysis: initialFilters() }));
+  // Empty fields are intentional edits. Only fall back to the applied query as a whole.
+  const fields: QueryDraft = edits ? JSON.parse(edits) : {
+    analysis: saved.query.analysis,
+    baseStart: saved.query.baseline?.period_start ?? "",
+    baseEnd: saved.query.baseline?.period_end ?? "",
+  };
+  const { analysis: draft, baseStart, baseEnd } = fields;
+  function edit(changes: Partial<QueryDraft>) {
+    saveDraft(JSON.stringify({ ...fields, ...changes }));
+    setError("");
+  }
   const [generation, setGeneration] = useState(0);
   const [error, setError] = useState("");
   const comparing = !!(baseStart || baseEnd);
@@ -523,33 +532,31 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
       return;
     }
     saved.query = { analysis: draft, baseline };
-    setQuery(saved.query);
+    saveDraft("");
     reload();
   }
   return <section className="panel analytics" aria-label="經營分析與單位服務經濟">
     <h2>經營分析與單位服務經濟</h2>
-    <form className="analytics-controls" onSubmit={submit} onChange={() => { setQuery(null); setError(""); }} noValidate>
-      <label>資料模式<select value={draft.mode} onChange={(event) => setDraft(event.target.value === "mock_reconciliation"
+    <form className="analytics-controls" onSubmit={submit} noValidate>
+      <label>資料模式<select value={draft.mode} onChange={(event) => edit({ analysis: event.target.value === "mock_reconciliation"
         ? { mode: "mock_reconciliation", period_start: "2026-12-01", period_end: "2027-01-01" }
-        : initialFilters())}>
+        : initialFilters() })}>
         <option value="module_data">已接通的模組資料</option><option value="mock_reconciliation">合成對帳情境</option>
       </select></label>
       <label>分析起始日<input type="date" required value={draft.period_start} aria-describedby="analytics-range"
-        onChange={(event) => setDraft({ ...draft, period_start: event.target.value })} /></label>
+        onChange={(event) => edit({ analysis: { ...draft, period_start: event.target.value } })} /></label>
       <label>分析結束日（不含）<input type="date" required value={draft.period_end} aria-describedby="analytics-range"
-        onChange={(event) => setDraft({ ...draft, period_end: event.target.value })} /></label>
+        onChange={(event) => edit({ analysis: { ...draft, period_end: event.target.value } })} /></label>
       <label>基準起日<input type="date" value={baseStart} required={comparing} aria-describedby="analytics-range"
-        onChange={event => setBaseStart(event.target.value)} /></label>
+        onChange={event => edit({ baseStart: event.target.value })} /></label>
       <label>基準迄日（不含）<input type="date" value={baseEnd} required={comparing} aria-describedby="analytics-range"
-        onChange={event => setBaseEnd(event.target.value)} /></label>
+        onChange={event => edit({ baseEnd: event.target.value })} /></label>
       <button type="submit">{comparing ? "比較同口徑群組" : "套用"}</button>
-      {comparing && <button type="button" onClick={() => {
-        setQuery(null); setError(""); setBaseStart(""); setBaseEnd("");
-      }}>清除基準</button>}
+      {comparing && <button type="button" onClick={() => edit({ baseStart: "", baseEnd: "" })}>清除基準</button>}
     </form>
     <p id="analytics-range" role={error ? "alert" : undefined}>
       {error || "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。"}
     </p>
-    {query && <Results saved={saved} key={generation} query={query} fetcher={fetcher} reload={reload} />}
+    {!edits && <Results saved={saved} key={generation} query={saved.query} fetcher={fetcher} reload={reload} />}
   </section>;
 }
