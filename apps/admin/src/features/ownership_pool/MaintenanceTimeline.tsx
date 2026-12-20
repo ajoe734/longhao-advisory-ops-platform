@@ -5,10 +5,10 @@ import { isAllowed } from "./viewState";
 
 const assignmentKey = (row: MaintenanceAssignment) => `${row.tenant_id}:${row.customer_id}:${row.id}`;
 
-type ReleaseState =
-  | { kind: "pending"; version: number }
-  | { kind: "unconfirmed"; version: number }
-  | { kind: "conflict"; version: number; currentVersion?: number; reference: string };
+type ReleaseCheck =
+  | { kind: "stale" }
+  | { kind: "conflict"; currentVersion?: number; reference?: string };
+type ReleaseState = { version: number } & (ReleaseCheck | { kind: "pending" | "unconfirmed" });
 
 function blocksRelease(request: ReleaseState | undefined, version: number) {
   if (!request) return false;
@@ -18,7 +18,7 @@ function blocksRelease(request: ReleaseState | undefined, version: number) {
 
 export function MaintenanceTimeline({ state, onRelease, onReload }: {
   state: ViewState<MaintenanceAssignment[]>;
-  onRelease: (assignmentId: string, etag: string) => Promise<void>;
+  onRelease: (assignmentId: string, etag: string) => Promise<void | ReleaseCheck>;
   onReload: () => void;
 }) {
   // Reading history can replace every row while a release is still running.
@@ -38,9 +38,11 @@ export function MaintenanceTimeline({ state, onRelease, onReload }: {
     requests.set(key, request);
     setReleases(new Map(requests));
     try {
-      await onRelease(row.id, `"${row.version}"`);
+      const check = await onRelease(row.id, `"${row.version}"`);
       if (requests.get(key) !== request) return;
-      requests.delete(key);
+      // A selection change invalidates the refresh, not the submitted version.
+      if (check) requests.set(key, { ...check, version: row.version });
+      else requests.delete(key);
     } catch (failure) {
       if (requests.get(key) !== request) return;
       // A retry can unmount every row. Keep the rejected version fenced even
@@ -107,8 +109,8 @@ function ReleaseAction({ allowed, version, request, onSubmit, onReload }: {
         ? "請重載確認目前版本" : `伺服器版本 ${request.currentVersion}`}。{request.reference}
       <button type="button" onClick={onReload}>重載與檢視差異</button>
     </p>}
-    {allowed && blocked && request?.kind === "unconfirmed" && <span role="alert">
-      尚未確認釋出結果，請重新整理時間軸核對。
+    {allowed && blocked && (request?.kind === "unconfirmed" || request?.kind === "stale") && <span role="alert">
+      {request.kind === "stale" ? "請重新整理時間軸，核對最新的維護歸屬。" : "尚未確認釋出結果，請重新整理時間軸核對。"}
       <button type="button" onClick={onReload}>重新整理</button>
     </span>}
     {!blocked && request?.kind === "conflict" && <span role="status">

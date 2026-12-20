@@ -13,7 +13,7 @@ import { SourceCasePanel } from "../features/crm/SourceCasePanel";
 import { useSourceQuery, type SourceCase } from "../features/crm/sourceApi";
 import { M10ApiError } from "../features/crm/api";
 import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
-import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
+import { CompanyPoolWorkbench, FetchM11Api, M11ApiError, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
 import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commissions";
 import { getCaseWithClosure } from "../features/service_cases/CaseDetail";
@@ -256,14 +256,19 @@ export function OwnershipTransfersScreen({ fetcher, identity }: ScreenProps) {
     setHistory({ kind: "loading" });
   };
   const release = async (assignmentId: string, etag: string) => {
-    if (!customerId || selection !== currentSelection.current) return;
+    const stale = { kind: "stale" } as const;
+    if (!customerId || selection !== currentSelection.current) return stale;
     try {
       await api.releaseMaintenanceOwner(assignmentId, etag, { reason_code: "handoff" }, idempotencyKey("release_maintenance_owner"));
     } catch (failure) {
-      if (selection !== currentSelection.current) return;
-      throw failure;
+      if (selection === currentSelection.current) throw failure;
+      // Keep the version constraint without carrying error details into a later selection.
+      if (failure instanceof M11ApiError && failure.problem.status === 412) {
+        return { kind: "conflict" as const, currentVersion: failure.problem.current_version ?? undefined };
+      }
+      return stale;
     }
-    if (selection !== currentSelection.current) return;
+    if (selection !== currentSelection.current) return stale;
     poolPagination.reset();
     reloadPool();
     reload();
