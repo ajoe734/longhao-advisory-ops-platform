@@ -57,6 +57,12 @@ def test_default_composition_authenticates_all_routes_and_denies_unconfigured_op
     existing_world(runtime).add_worker("governance-probe", lambda: ticks.append(True))
     uid = str(uuid4())
     with TestClient(create_app(runtime)) as client:
+        # Guard the scope of the middleware's no-tick prefix if another module adds routes.
+        paths = client.app.openapi()["paths"]
+        assert {p.split("/")[4] for p in paths if p.startswith(OPS + "/")} == {
+            "recovery", "security-incidents", "privacy-requests", "vendor-engagements",
+        }
+        assert not any("/operations/recovery/operations/" in p or "/api/v1/api/v1/" in p for p in paths)
         for root, actor, body, denial, extra in (
             (INCIDENT, "compliance-reviewer", {"action": "assess", "digest": "a" * 64},
              "INCIDENT_ACCESS_DENIED", ["/investigation", f"/notices/{uuid4()}"]),
@@ -82,6 +88,16 @@ def test_default_composition_authenticates_all_routes_and_denies_unconfigured_op
         # A non-recovery POST still drives the real development middleware.
         assert client.post("/internal/platform/world/assets", json={}).status_code == 401
         assert ticks
+
+
+def test_synthetic_configuration_is_closed_without_a_synthetic_world():
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=False))
+    assert existing_world(runtime) is None
+    with pytest.raises(PlatformError, match="GOVERNANCE_SYNTHETIC_ONLY"):
+        configure_governance(runtime, GovernancePorts())
+    with TestClient(create_app(runtime)) as client:
+        assert client.get(f"{INCIDENT}/{uuid4()}", headers=auth(REVIEWER)).status_code == 404
+    assert not runtime.store.audits() and not runtime.store.outbox()
 
 
 @pytest.fixture
@@ -281,3 +297,115 @@ def test_client_claims_never_replace_server_evidence_and_lost_original_blocks_re
             assert post(client, path, auth(name), body).status_code == 404
             assert post(client, path, auth(name), body, key="new-key-2", version=1).status_code == 404
     assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 3
+
+
+def commit(client, path, name, version, action, **fields):
+    response = post(client, path, auth(name), {"action": action, **fields},
+                    version=version, key=f"command-{version}")
+    assert response.status_code == 200, response.text
+    assert response.json()["version"] == version + 1
+    assert response.headers["idempotency-replayed"] == "false"
+    return response.json()
+
+
+def test_incident_needs_actual_proofs_and_replays_historical_lookup_after_rebuild(sources, proposal_config):
+    runtime = sources.bootstrap(proposal_config)
+    source = sources.incident
+    facts = source.facts
+    uid = facts.incident_id
+    path = f"{INCIDENT}/{uid}"
+    notice, = facts.notices
+    sources.grant(REVIEWER, uid, "investigation", "contain", "preserve", "notice", "lookup")
+    sources.grant(CHECKER, uid, "approve")
+    with TestClient(create_app(runtime)) as client:
+        digest = client.get(path + "/investigation", headers=auth(REVIEWER)).json()["digest"]
+        commit(client, path, REVIEWER, 0, "assess", digest=digest)
+        for version, action, outcome, name in (
+            (1, "contain", "contained", REVIEWER),
+            (2, "preserve", "preserved", REVIEWER),
+            (3, "approve", "approved", CHECKER),
+        ):
+            fields = {"digest": digest} if action == "approve" else {}
+            denied = post(client, path, auth(name), {"action": action, **fields}, version=version)
+            assert denied.status_code == 409 and denied.json()["code"] == "INCIDENT_EVIDENCE_INVALID"
+            assert len(runtime.store.outbox()) == len(runtime.store._receipts) == version
+            source.proofs[action, version] = Evidence(
+                facts.tenant_id, uid, action, version, digest, PERSONAS_BY_KEY[name].id,
+                uuid4(), utc_now(), outcome, synthetic=True, verified=True,
+            )
+            commit(client, path, name, version, action, **fields)
+        reference = client.get(f"{path}/notices/{notice.operation_id}", headers=auth(REVIEWER))
+        assert reference.json() == {"content_sha256": notice.content_sha256}
+        operation = str(notice.operation_id)
+        original = commit(client, path, REVIEWER, 4, "lookup", operation_id=operation)
+        assert client.get(path, headers=auth(REVIEWER)).json()["notification"] == "unknown"
+        source.receipts[notice.operation_id] = IncidentReceipt(
+            facts.tenant_id, uid, source.proofs["approve", 3].evidence_id, digest, notice.operation_id,
+            notice.audience_id, notice.content_sha256, utc_now(), "delivered", uuid4(), synthetic=True, verified=True,
+        )
+        commit(client, path, REVIEWER, 5, "lookup", operation_id=operation)
+
+    with TestClient(create_app(runtime)) as second:
+        replay = post(second, path, auth(REVIEWER), {"action": "lookup", "operation_id": operation},
+                      version=4, key="command-4")
+        assert replay.json() == original and replay.headers["idempotency-replayed"] == "true"
+        current = second.get(path, headers=auth(REVIEWER)).json()
+        assert current["version"] == 6 and current["notification"] == "delivered" and not current["complete"]
+    assert source.lookups == [(facts.tenant_id, uid, notice.operation_id)] * 2
+    assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 6
+
+
+def test_privacy_lookup_requires_bound_original_and_limits_service_case(sources, proposal_config):
+    runtime = sources.bootstrap(proposal_config)
+    source = sources.privacy
+    uid = source.original.request_id
+    path = f"{PRIVACY}/{uid}"
+    sources.grant(OWNER, uid, "process", "lookup")
+    sources.grant(REVIEWER, uid, "assess")
+    sources.grant(CHECKER, uid, "view", "approve")
+    sources.grant("service-agent", uid, "case_view")
+    with TestClient(create_app(runtime)) as client:
+        commit(client, path, OWNER, 0, "receive")
+        commit(client, path, REVIEWER, 1, "assess")
+        target = client.get(path, headers=auth(CHECKER)).json()["target"]
+        commit(client, path, CHECKER, 2, "approve", **target)
+        commit(client, path, OWNER, 3, "process")
+        item, = client.get(path, headers=auth(OWNER)).json()["operations"]
+        op = UUID(item["operation_id"])
+        source.receipts[op] = PrivacyReceipt(SYNTHETIC_TENANT_ID, uuid4(), op, "confirmed", uuid4(), utc_now())
+        wrong = post(client, path, auth(OWNER), {"action": "lookup", "operation_id": str(op)}, version=4)
+        assert wrong.status_code == 409 and wrong.json()["code"] == "PRIVACY_RECEIPT_MISMATCH"
+        source.receipts[op] = replace(source.receipts[op], request_id=uid)
+        assert commit(client, path, OWNER, 4, "lookup", operation_id=str(op))["status"] == "reply_ready"
+        assert client.get(path, headers=auth("service-agent")).status_code == 403
+        case = client.get(path + "/case", headers=auth("service-agent")).json()
+        assert set(case) == {"status", "received_at", "customer_result"} and case["customer_result"] is None
+    assert source.calls == [(SYNTHETIC_TENANT_ID, uid, op)] * 2
+    assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 5
+
+
+def test_vendor_eligibility_and_exit_read_original_obligations_only(sources, proposal_config):
+    runtime = sources.bootstrap(proposal_config)
+    source = sources.vendor
+    uid = source.source.engagement_id
+    path = f"{VENDOR}/{uid}"
+    sources.grant(CONTRACT, uid, "eligible", "begin_exit", "check_exit")
+    sources.grant(CHECKER, uid, "approve")
+    with TestClient(create_app(runtime)) as client:
+        commit(client, path, CONTRACT, 0, "submit", scope_digest=source.source.digest)
+        target = client.get(path, headers=auth(CONTRACT)).json()["target"]
+        assert client.get(path + "/eligible", headers=auth(CONTRACT), params=target).json() == {"eligible": False}
+        commit(client, path, CHECKER, 1, "approve", **target)
+        assert client.get(path + "/eligible", headers=auth(CONTRACT), params=target).json() == {"eligible": True}
+        commit(client, path, CONTRACT, 2, "begin_exit")
+        assert commit(client, path, CONTRACT, 3, "check_exit")["status"] == "exiting"
+        items = client.get(path, headers=auth(CONTRACT)).json()["remaining"]
+        assert {item["kind"] for item in items} == {"data", "access"}
+        for item in items:
+            op = UUID(item["operation_id"])
+            result = "returned" if item["kind"] == "data" else "revoked"
+            source.receipts[op] = ExitReceipt(SYNTHETIC_TENANT_ID, uid, op, item["digest"], item["kind"],
+                                              item["item"], result, uuid4(), utc_now())
+        assert commit(client, path, CONTRACT, 4, "check_exit")["status"] == "exited"
+    assert source.lookups == [(SYNTHETIC_TENANT_ID, uid, UUID(item["operation_id"])) for item in items] * 2
+    assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 5
