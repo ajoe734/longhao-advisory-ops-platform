@@ -181,8 +181,7 @@ function costDisplay<T extends Summary>(row: T, hasGroups: boolean) {
   return { ...row, value: null, state: hasGroups ? "segmented" : "unavailable", gaps: [...row.gaps, gap] };
 }
 
-// Both adapters emit one observed unit-cost sample per service chain. Compare
-// only available evidence. A revenue gap can legitimately suppress finance totals.
+// A revenue gap can legitimately suppress finance totals. Compare available evidence only.
 function costConflict(summary: Metrics, data: Economics, chainTotals: CostEvidence["chainTotals"], page?: RecordPage) {
   const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
   if (!metric || metric.state === "restricted") return false;
@@ -193,19 +192,19 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   const allChainsObserved = Object.keys(chainLabels).every(id =>
     metric.groups.some(group => group.key === id && group.state === "complete" && isAmount(group.numerator)));
   const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
-  function conflictsWithChain(key: string, numerator: bigint, single: boolean, observedTotal = 0n) {
+  function conflictsWithChain(key: string, numerator: bigint, coverage: "full" | "subset" | "summary") {
     const matches = data.chains.filter(row => row.id === key);
     const chain = matches.length === 1 ? matches[0] : undefined;
     if (chainTotals && Object.hasOwn(chainLabels, key)) {
       // Independent samples may cover less than this chain, never more.
       const limit = chainTotals.get(key) ?? 0n;
-      if (observedTotal > limit) return true;
-      const exact = single || data.state === "complete" || allChainsObserved || matches.length > 0;
+      const exact = coverage === "full" || (coverage === "summary" &&
+        (data.state === "complete" || allChainsObserved || matches.length > 0));
       if (exact ? numerator !== limit : numerator > limit) return true;
     }
     if (!comparable || !isAmount(chain?.total_cost)) return false;
     const limit = costCents(chain.total_cost);
-    return numerator !== limit || (limit !== null && observedTotal > limit);
+    return limit === null || (coverage === "subset" ? numerator > limit : numerator !== limit);
   }
 
   const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
@@ -230,7 +229,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
     if (numerator === null) return true;
     subtotal += numerator;
     if (subsetLimit !== undefined && subtotal > subsetLimit) return true;
-    if (conflictsWithChain(group.key, numerator, group.observations === 1)) return true;
+    if (conflictsWithChain(group.key, numerator, group.observations === 1 ? "full" : "summary")) return true;
   }
 
   // Both the group and whole-metric drills can return observed chain records
@@ -240,8 +239,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   // and an unspecified chain still counts toward the overall upper bound.
   let pageCount = 0n;
   let pageTotal = 0n;
-  const byChain = new Map<string, bigint>();
-  const countsByChain = new Map<string, bigint>();
+  const byChain = new Map<string, { amount: bigint; customers: bigint; rows: number; missingCount: boolean }>();
   for (const record of page.records) {
     if (record.state !== "observed") continue;
     const count = customerCount(record.denominator);
@@ -252,27 +250,33 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
     pageTotal += numerator;
     if (subsetLimit !== undefined && pageTotal > subsetLimit) return true;
     if (record.group) {
-      // Group and unique statement amounts remain evidence even with an incomplete ledger.
-      const total = (byChain.get(record.group) ?? 0n) + numerator;
-      // Zero-cost rows still consume the same group's customer count.
-      const counted = count === null ? null : (countsByChain.get(record.group) ?? 0n) + count;
-      if (counted !== null) countsByChain.set(record.group, counted);
-      for (const group of complete) {
-        if (group.key !== record.group) continue;
-        const customers = customerCount(group.denominator);
-        if (customers !== null && counted !== null) {
-          if (counted > customers) return true;
-          if (group.observations === 1 && customers !== count) return true;
-        }
-        if (!isAmount(group.numerator)) continue;
-        const limit = costCents(group.numerator);
-        if (limit === null || numerator !== limit || total > limit) return true;
-      }
-      if (conflictsWithChain(record.group, numerator, true, total)) return true;
-      byChain.set(record.group, total);
+      const part = byChain.get(record.group) ?? { amount: 0n, customers: 0n, rows: 0, missingCount: false };
+      part.amount += numerator;
+      part.rows++;
+      if (count === null) part.missingCount = true;
+      else part.customers += count;
+      byChain.set(record.group, part);
     }
     if (record.sources.some(ref => data.allocations.some(({ source }) =>
       traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version))) return true;
+  }
+  for (const [key, part] of byChain) {
+    // observations precedes role filtering and pagination. Even unavailable
+    // summaries retain this count. Page total alone cannot prove coverage.
+    const group = metric.groups.find(row => row.key === key);
+    const expected = group?.observations;
+    const full = expected != null ? part.rows === expected : part.rows === 1;
+    if (expected != null && part.rows > expected) return true;
+    if (group && complete.includes(group)) {
+      const customers = customerCount(group.denominator);
+      if (customers !== null && (part.customers > customers ||
+          (expected === part.rows && !part.missingCount && part.customers !== customers))) return true;
+      if (isAmount(group.numerator)) {
+        const limit = costCents(group.numerator);
+        if (limit === null || (full ? part.amount !== limit : part.amount > limit)) return true;
+      }
+    }
+    if (conflictsWithChain(key, part.amount, full ? "full" : "subset")) return true;
   }
   return false;
 }
