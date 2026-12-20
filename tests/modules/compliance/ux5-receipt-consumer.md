@@ -22,7 +22,7 @@ Codex2 於 2026-12-20 04:38:54 UTC 退回 [PR #293](https://github.com/ajoe734/l
 |---|---|---|---|
 | 1. `_policy_decide`、`_propose` 的同一公開版，核准變待審，或未核決變退回 | 原鍵消失，顯示確認，`DocumentLine.canDecide` 或 `canPropose` 再次開放 | `api.ts::consistentPolicyStates` 比對目標文件各版核決、獨立覆核人、時間與生效狀態。`retainsPolicy` 要求同版目標狀態與版數不變。後續退回或提案保留先前核准，新核准才取代原版 | `current lifecycle`、`later lifecycle` 及原有 `current policy target`。授權與服務開關只讀 GET |
 | 1. `_submit`、`_decide` 的素材送審變草稿、核准變待審、撤回又變核准且恢復指標 | 三例皆誤確認，`MaterialDetail` 重新開放原動作。另可在同一公開版追加完整核決，或只改 `effective_revision` | `consistentMaterialStates` 依送審、核決序列與生效時間驗證狀態，`retainsMaterial` 核對同版狀態、指標、版數及使用筆數。依 `_revise` 允許另立草稿。後續可合法退回、核准、取代、撤回，撤回替代版不會恢復舊核准 | 兩類物件合計 16 個 GET 矛盾案例皆保留原鍵、無可送表單，重新查詢同一命令可恢復。另 6 個後續狀態正例皆過。原有 8 個表單時序涵蓋退回、追加新版及跨版本保留 |
-| 1. 歷史快照本身矛盾，草稿帶送審時間、送審已有退回、制度提案已生效 | 前兩例仍發 GET，第三例清掉原鍵 | `materialRevision`、`policyVersions` 在歷史與目前兩端共用狀態檢查。`completeDecision` 核對本人以外的核決人、原因、UTC 時間與附件。3 例皆在 GET 前維持未知 | 僅驗既有欄位。後端負責驗證當下角色及鎖內收據 |
+| 1. 歷史快照本身矛盾，草稿帶送審時間、送審已有退回、制度提案已生效 | 前兩例仍發 GET，第三例清掉原鍵 | `materialRevision`、`policyVersions` 在歷史與目前兩端共用狀態檢查。`completeDecision` 核對核決人與建立者相異，並核對原因、UTC 時間與附件。3 例皆在 GET 前維持未知 | 僅驗既有欄位。後端負責驗證當下角色及鎖內收據 |
 | 2. `ComplianceMaterial` 必填 `tenant_id`。CREATE 尚無 `original.owner`，查原後同一 ID、建立者與可信標頭，GET 本文卻缺租戶 | 舊版清鍵並確認。未觀察到跨租戶資料外洩 | `forms.tsx::validRecord` 要求素材具備租戶及建立者。`retainsMaterial` 另比對已由 `completeMaterialHistory` 綁定原身分的租戶、ID 與建立者。缺租戶不確認，合法重查恢復。明確跨租戶沿用 `ComplianceApi.get` 拒絕及 `restrict` 清理，重新載入不顯示舊鍵或內文 | `material ownership` 兩例。身分來自合成 GET 投影。所有新案例各有一次原業務 POST，查原未重送、未重傳附件 |
 
 ### 第三輪重跑方式與結果
@@ -43,6 +43,7 @@ node --test --test-reporter=spec --test-name-pattern="$pattern" tests/modules/co
 | `6d46c9b2` 補歷史矛盾、自行核准與替代版撤回，以上相同 27 例對兩版跑 | 舊 `index-CqxmJyYY.js` 7 過、20 敗，退出 1。新 `index-D06uw_6l.js` 27 過、0 敗，退出 0。兩版零略過 |
 | `6d46c9b2` 完整 DOM 命令 | 收據 119、命令恢復 15、撤回影響 8、制度適用 8、foundation 107，共 257 過，0 敗、0 略過，退出 0。Vite 提示主 JS 大於 500 kB |
 | `934788ad` 啟動文末 Python 3.12.3 的 pytest 命令，之後只補 DOM 與本文 | 法遵 39 過、0 敗、0 略過，退出 0。既有 OpenTelemetry 與 Starlette httpx 棄用警告各一。沿用合成身分、記憶體庫及行程內測試，未改 migration 或啟動服務 |
+| `fa8056d54f4882b0e2ee0f4c818fdca37028c8d4` 文末三項 Python 契約、文件、公開倉庫檢查及逐筆 Git 差異檢查 | 均退出 0。240 個操作、407 個 schema、64 個事件，查原 HTTP 尚未登錄。PR 八檔在授權內，DEV-4 五檔與 `21af4727` 無差異 |
 | 同版獨審與 CI | 舊候選 [run 50581592521](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50581592521/job/156075734678) 的 `ux5-uat` 在 S08.1 Chrome 發布與會員回執步驟失敗。新候選交 Codex2 獨審，CI 與合併由 GitHub bus 收錄。正式 HTTP、可信身分投影、共享契約、持久化與整頁驗收仍由 UX5-COMPLIANCE 接回，詳見本文「HTTP 模擬範圍與母卡接回」 |
 
 ## PR #293 第二輪退修與驗證
