@@ -1215,7 +1215,8 @@ class ProfileWorld(ReadOnlyWorld):
         self.counts = self.facts(self.before)
         self.http = []
         self.writes = 0
-        (directory / "profile-subject.json").write_text(json.dumps(self.history), encoding="utf-8")
+        (directory / "profile-subject.json").write_text(
+            json.dumps(dict(self.history, steps=list(receipt.profile_steps(self.history)))), encoding="utf-8")
 
     def facts(self, state):
         return dict(customers=len(state.customers), registrations=len(state.registrations),

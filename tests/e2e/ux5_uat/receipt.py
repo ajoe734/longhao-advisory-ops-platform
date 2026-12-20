@@ -2096,6 +2096,131 @@ def aml_evidence(folder, context, trace, code, evidence):
         last = end
 
 
+PROFILE_IMAGES = {"latest", "other", "return", "denied"}
+PROFILE_PHASES = ("customer", "latest", "refresh", "other", "return", "reopen", "switch", "denied")
+PROFILE_ACTORS = {"cms-operator": "0b292c70-89e6-50dc-8eb8-42f63f2a0bc9",
+                  "finance-operator": "21d700ea-4060-54df-a142-90a34fbdd373"}
+
+
+def profile_steps(history, denied_correlation=""):
+    row = history["latest"]
+    attachment, = row["attachments"]
+    for n, phase in enumerate(PROFILE_PHASES, 1):
+        detail = phase in ("latest", "refresh", "reopen")
+        denied = phase == "denied"
+        customer = history["other"] if phase == "other" else row["customer_id"]
+        view = dict(customer="合成核對乙" if phase == "other" else "合成核對甲",
+                    lookup=row["id"] if detail or denied else "", alert=None)
+        if detail:
+            view.update(title="客戶 360・資料核對模式", status="已自動檢核・來源版次 2。自動檢核不代表人員覆核或開通服務。",
+                        ids=[row["id"], customer, row["event_id"]],
+                        summary=[f'問卷 Q-2・雜湊 {row["answer_sha256"]}', "本次未列授權紀錄",
+                                 f'附件 {attachment["asset_id"]}・application/pdf・版本 3・可讀・{attachment["sha256"]}',
+                                 "已自動檢核 "])
+        else:
+            view["cleared"] = True
+            if denied:
+                view["alert"] = "無權限查看此收件，請洽契約營運請洽授權人員接手。參考代碼：" + denied_correlation
+        yield dict(phase=phase, reads=n, identity="finance-operator" if phase in ("switch", "denied") else "cms-operator",
+                   entry=PROBES["S00.2"].entry.replace(":id", customer), view=view)
+
+
+def profile_history(world):
+    history = world["history"]
+    first, row = history["first"], history["latest"]
+    attachment, = row["attachments"]
+    ids = [world["id"], row["customer_id"], history["other"], first["event_id"], row["event_id"],
+           row["answer_snapshot_asset_id"], attachment["asset_id"]]
+    require(len(set(ids)) == len(ids) and all(str(UUID(value)) == value for value in ids), "invalid profile IDs")
+    for i, item in enumerate((first, row), 1):
+        require(item["id"] == world["id"] and item["tenant_id"] == TENANT and item["customer_id"] == row["customer_id"]
+                and same([item["version"], item["event_version"]], [i, i]), "wrong registration version")
+    require(first["state"] == first["submission_state"] == "unsubmitted" and first["answers_version"] is None
+            and first["attachments"] == [] and row["state"] == "validated" and row["submission_state"] == "submitted"
+            and row["answers_version"] == "Q-2" and row["answer_sha256"] == digest(b"synthetic asset: profile answers")
+            and same(attachment, dict(asset_id=attachment["asset_id"], attachment_version=3, state="readable",
+                                      media_type="application/pdf", sha256=digest(b"synthetic asset: profile attachment")))
+            and datetime.fromisoformat(first["created_at"]) <= datetime.fromisoformat(row["created_at"]),
+            "wrong profile source evidence")
+    return history
+
+
+def profile_read(history, step, http, original, seen):
+    actor, cid = step["identity"], http["correlation"]
+    denied = step["phase"] == "denied"
+    registration = bool(step["view"]["lookup"])
+    subject = history["latest"]["id"] if registration else step["entry"].split("/")[-1]
+    path = f"/api/v1/legendflow/registrations/{subject}" if registration else f"/api/v1/customers/{subject}/360"
+    if denied:
+        body = dict(type="https://problems.example.invalid/m01/forbidden", title="Forbidden", status=403,
+                    detail="staff role is not allowed for this operation", instance="urn:longhao:correlation:" + cid,
+                    code="forbidden", correlation_id=cid, retryable=False, field_errors=[], current_version=None)
+    elif registration:
+        body = dict(history["latest"], allowed_actions=["request_legendflow_correction"], open_corrections=[])
+    else:
+        body = http["body"]
+        customer = body["customer"]
+        require(customer["id"] == subject and customer["tenant_id"] == TENANT and same(customer["version"], 1)
+                and customer["display_name"] == step["view"]["customer"] and body["sources"], "wrong customer 360")
+    version = 2 if registration else 1
+    expected = dict(actor=actor, actor_id=PROFILE_ACTORS[actor], correlation=cid, method="GET", path=path,
+                    status=403 if denied else 200, etag=None if denied else f'"{version}"', body=body)
+    require(str(UUID(cid)) == cid and cid not in seen and same(http, expected)
+            and original["correlation"] == cid and original["sha256"] == canonical(http), "wrong M01 GET")
+    seen.add(cid)
+    if not denied:
+        return dict(actor=PROFILE_ACTORS[actor], correlation=cid, tenant=TENANT, result="succeeded",
+                    subject=subject, version=version,
+                    action="m01.get_legendflow_registration" if registration else "m01.get_customer_360")
+
+
+def profile_observations(world, context, checks):
+    counts = dict(customers=2, registrations=3, commands=3, outbox=4, platform_commands=0, platform_outbox=0)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT and context["provider_mode"] == "synthetic"
+            and context["persistence_mode"] == "memory" and world["unchanged"] is True and same(world["writes"], 0)
+            and same(world["before"], counts) and same(world["after"], counts), "mixed profile world or write")
+    history = profile_history(world)
+    last = datetime.fromisoformat(history["latest"]["created_at"])
+    size = len(PROFILE_PHASES)
+    require(len(checks) == len(WIDTHS) and len(world["http"]) == size * len(WIDTHS), "missing profile originals")
+    seen, audits = set(), []
+    for i, check in enumerate(checks):
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(len(check["http"]) == size and last <= start < end and same(check["before"], check["after"])
+                and same(check["before"], checks[0]["before"])
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [size, 0, 0]),
+                "wrong profile reads or interval")
+        steps = list(profile_steps(history, check["http"][-1]["correlation"]))
+        require(same(check["steps"], steps), "wrong profile screen or identity")
+        last = start
+        for j, (step, http) in enumerate(zip(steps, check["http"], strict=True), i * size):
+            original = world["http"][j]
+            at = datetime.fromisoformat(original["at"])
+            require(last <= at < end + timedelta(milliseconds=1), "mixed profile interval")
+            if audit := profile_read(history, step, http, original, seen):
+                audits.append(audit)
+            last = at
+        last = end
+    require(same(world["audits"], audits), "wrong M01 read audits")
+
+
+def profile_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "profile-world.json")
+    evidence["profile-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context), "mixed profile run")
+    failure = screen_evidence(folder, trace, code, evidence, "profile", PROFILE_IMAGES, ("http", "read_requests"))
+    if failure:
+        return failure
+    profile_observations(world, context, trace["checks"])
+    require(trace["os_version"] != "offline", "offline samples are not browser evidence")
+    for width in WIDTHS:
+        for state in PROFILE_IMAGES:
+            png = artifact(folder, f"profile-{state}-{width}.png")
+            # Chromium emits RGB or RGBA. Reject the grayscale format-test fixtures.
+            require(png[25] in (2, 6), "expected browser screenshot")
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
@@ -2120,6 +2245,8 @@ PROBES = {
                    "publication_member_receipt_read", delivery_evidence, same_revision=True, world=True),
     "S21.2": Probe("recovery.mjs", "recovery", "/admin/?as=finance-operator#/operations/jobs",
                    "recovery_unknown_read", recovery_evidence, same_revision=True, world=True, json_prefix="effects-"),
+    "S00.2": Probe("profile.mjs", "profile", "/admin/?as=cms-operator#/customers/:id",
+                   "registration_receipt_read", profile_evidence, same_revision=True, world=True, fixture="profile"),
     "S17.3": Probe("aml.mjs", "aml", "/admin/?as=aml-officer#/aml/cases/:id",
                    "restricted_filing_read", aml_evidence, same_revision=True, world=True, fixture="aml"),
     "S07.1": Probe("research.mjs", "research", "/admin/?as=analyst-signer#/report-versions/:id/sign",
