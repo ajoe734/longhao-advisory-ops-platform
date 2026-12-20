@@ -1,6 +1,6 @@
 # UX5-PROFILE-DEV-7｜M01 網站收件清單路由與前端
 
-接回 [UX5-PROFILE W01](../../../project/ux-v5-workpackets/UX5-PROFILE.md) 的 UC-01-A／E02、S00.2 → S01.1。已驗證合成環境的標準平台入口與前端讀取。**M01 有兩個舊測試待更新，尚未交審。** 母卡候選、畫面與營運驗收維持原流程。
+接回 [UX5-PROFILE W01](../../../project/ux-v5-workpackets/UX5-PROFILE.md) 的 UC-01-A／E02、S00.2 → S01.1。已驗證合成環境的標準平台入口與前端讀取。兩個舊斷言已更新，最新回歸見末段。 母卡候選、畫面與營運驗收維持原流程。
 
 ## 版本與重現
 
@@ -18,7 +18,7 @@
 | 權限與錯誤 | [平台測試](test_ux5_registration_queue_router_client.py) test_normal_queue、exercise。M、J | 缺身分 401，冒用租戶 header 400，業務／會員／服務 403。主管無未結欄位，篩選該欄 403。跨租戶空頁，跨租戶游標與五種重複參數 422。同一 token 移除角色後首查及續頁 403。 |
 | 換版及來源缺件 | [前端測試](ux5-registration-queue-client.test.mjs) J、N | 正式 webhook 寫入第 2 版，舊游標拋 M01ApiError 409 registration_list_changed。client 無頁面快取，測試呼叫端捨棄舊頁並省略游標重查，結果只含新首頁。移除最新版後 503 dependency_unavailable、retryable=true，無舊版或空頁替代。畫面清除仍待實作。 |
 | 查閱稽核 | http.py 取 request.state.correlation_id。M、J | 偽造關聯值無效。成功含空頁各增一筆查閱稽核，與回應同 ID，錯誤 Problem 同標頭。扣除成功稽核後整份 StoreState 相同，無新增命令、outbox 或冪等紀錄。 |
-| 既有回歸、獨審與 CI | M、F、N | M 唯二失敗見下。Antigravity 同 SHA 獨審、必要 CI 與 merge 均未執行。 |
+| 既有回歸、獨審與 CI | M、F、N | 初跑 M 的兩項失敗已修復。Antigravity 同 SHA 獨審、必要 CI 與 merge 由候選流程記錄。 |
 
 Python 3.12.3、Node 22.23.5，根目錄執行。平台使用原合成 IdP、People、InMemoryRepository 和程序內 TestClient。僅改當次合成 issuer 的租戶／角色及注入缺件。Node 每次啟動 Python 取得實際授權回應，取代網路傳輸，逐次核對前端 URL、參數、方法，交原 client 解析狀態、標頭和本文。未啟動服務。
 
@@ -36,7 +36,7 @@ python3 scripts/validate_contracts.py # C
 
 實跑 head 的 M 退出 1，128 通過、2 失敗、0 略過，含 P 的 2 項通過。F 退出 0，13 通過。J 退出 0，4 通過。N 退出 0，49 通過含 J。F、J、N 各 0 失敗、0 略過。pytest 有 Starlette TestClient 棄用警告，Node 有 stripTypeScriptTypes 實驗性提示。C 退出 0，中央既有 240 operations、407 schemas、64 events、447 正例、475 反例，未含新 GET。
 
-## 交審前需協調的兩個斷言
+## 擴圍前的兩個斷言（歷史）
 
 依協作指南 §0.7 請 Supervisor 核對平行衝突並擴充本卡 write_scopes。兩檔均在本目錄，未改寫或跳過。
 
@@ -69,3 +69,16 @@ python3 -m pytest -q --tb=short \
   "$D/test_contract_worker_http.py::test_all_18_openapi_operations_have_http_routes" \
   "$D/test_ux5_registration_queue_http.py::test_normal_router_does_not_mount_proposed_get"
 ```
+
+## 八檔授權後的修復與回歸
+
+本輪唯一 running worker `codex-20261220T142715Z-2ddf8f3c`。本地與遠端原 head `0344b9a6df474fe1628d00576a6eb6d9e0770fd1`，無既有 PR 或候選。正常合併 origin/dev `41d531f62959ae2294787298037381fa9c215176`（含 DEV-6），在 `eb712578ac434d360cc2697802f153f4c1867004` 執行上方最小重現，退出 1，0 通過、2 失敗、0 略過。
+
+| 觸發情境 | 修正及結果 |
+|---|---|
+| 清單掛載後比原集合多一項 | test_contract_worker_http.py 的 test_all_18_openapi_operations_have_http_routes 保留 18 個名稱，讀取 OpenAPI 的 M01 方法、路徑與 operationId，唯一額外項明列 GET /legendflow/registrations。比對完整集合與 19 筆總數，防止少列、多列或重複。 |
+| 一般 router 首查實得 200，原預期 404 | test_ux5_registration_queue_http.py 第二節點改名 test_normal_router_serves_registration_queue_and_detail。驗 200、空 items、null 游標與 as_of，再收件並用清單 id 查單筆，比對三方 event_id。保留隔離 fixture、換版及撤權測試。 |
+
+上方最小命令替換第二節點名稱後在首筆修改提交前同內容退出 0，2 通過、0 失敗、0 略過。首筆修改 `fff5bb56d1f088d887a7ebd964ecd1ef2e161a74` 僅兩測試。此 SHA 依上列命令順序 P、M、F、N、T、C 實跑，全數退出 0。P 2、M 130（含 P）、F 13、N 49（含 J）通過，各 0 失敗、0 略過。pytest 有 Starlette 棄用警告。T 建置成功，C 原有 240 operations、407 schemas、64 events、447 正例及 475 反例通過，仍未納入新 GET。
+
+相對上述 base 的 git diff --check 通過，路徑與八檔 write_scopes 雙向比對一致。後續僅更新本文，交審 SHA 以 handoff 及 PR head 核對。獨審和 hosted CI 待候選流程確認。母卡待接回項目及環境限制如上。
