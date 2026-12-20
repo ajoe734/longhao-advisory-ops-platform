@@ -118,3 +118,105 @@ def test_reject_incomplete_or_mixed(tmp_path, observations, path, value):
         (tmp_path / "aml-denied-1600.png").unlink()
     with pytest.raises(ValueError):
         receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+def test_app_native_dom(tmp_path):
+    """Bridge jsdom fetch to TestClient over pipes. No listener, route stub or browser credit."""
+    script = r"""
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { readAml } from "./tests/e2e/ux5_uat/aml.mjs";
+const require = createRequire(resolve("apps/admin/package.json"));
+const { JSDOM } = require("jsdom");
+const { output } = await require("vite").build({ root: resolve("apps/admin"), configFile: false,
+  logLevel: "error", build: { write: false } });
+const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const receive = async () => JSON.parse((await input.next()).value);
+const { steps, history } = await receive();
+let reads = 0;
+let pending = Promise.resolve();
+function mount() {
+  const { window } = new JSDOM('<div id="root"></div>', { url: "https://example.invalid" + steps[0].entry,
+    runScripts: "outside-only", pretendToBeVisual: true });
+  window.TextEncoder = TextEncoder;
+  Object.defineProperty(window, "crypto", { value: globalThis.crypto });
+  window.fetch = (path, init = {}) => pending = pending.then(async () => {
+    assert.equal(init.method ?? "GET", "GET");
+    assert.ok(!init.body);
+    if (path.startsWith("/api/")) reads++;
+    console.log(JSON.stringify({ path, authorization: new Headers(init.headers).get("authorization") }));
+    const { body, status, headers } = await receive();
+    return Response.json(body, { status, headers });
+  });
+  window.eval(output.find(file => file.isEntry).code);
+  return window;
+}
+let window = mount();
+function button(name) {
+  return [...window.document.querySelectorAll(".screen button")].find(b => b.textContent === name && !b.disabled);
+}
+try {
+  for (const step of steps) {
+    const phase = step.phase;
+    if (phase === "latest" || phase === "reopen") button("受限申報").click();
+    if (phase === "history") button("第 1 版・待核決").click();
+    if (phase === "refresh") button("重讀申報紀錄").click();
+    if (phase === "return") {
+      const back = button("返回案件明細");
+      back.focus();
+      assert.equal(window.document.activeElement, back);
+      back.click(); // Native Enter activation is reserved for the browser capture.
+    }
+    if (phase === "reload") {
+      window.close();
+      window = mount();
+    }
+    const document = window.document;
+    if (phase === "denied") {
+      const select = document.querySelector(".identity select");
+      select.value = "sales";
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    }
+    const read = window.eval("(" + readAml.toString() + ")");
+    let view;
+    for (let i = 0; i < 200; i++) {
+      await delay(10);
+      if (!document.querySelector(".screen")) continue;
+      view = JSON.parse(JSON.stringify(read({ phase, history })));
+      if (JSON.stringify(view) === JSON.stringify(step.view)) break;
+    }
+    assert.deepEqual(view, step.view);
+    assert.equal(document.querySelector(".identity select").value, step.identity);
+    assert.equal(reads, phase === "denied" ? step.reads - 1 : step.reads);
+    assert.equal(window.location.href.slice(window.location.origin.length), step.entry);
+  }
+} finally {
+  window.close();
+  process.stdin.destroy();
+}
+"""
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        app = run.AmlWorld(tmp_path)
+        with TestClient(app) as client, subprocess.Popen(
+            ["node", "--input-type=module", "--eval", script], cwd=receipt.ROOT, text=True, encoding="utf-8",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=run.environment(),
+        ) as node:
+            try:
+                print((tmp_path / "aml-subject.json").read_text(encoding="utf-8"), file=node.stdin, flush=True)
+                for line in node.stdout:
+                    request = json.loads(line)
+                    headers = {"Authorization": request["authorization"]} if request["authorization"] else {}
+                    response = client.get(request["path"], headers=headers)
+                    print(json.dumps(dict(body=response.json(), status=response.status_code,
+                                          headers=dict(response.headers))), file=node.stdin, flush=True)
+                assert node.wait(timeout=10) == 0
+            finally:
+                if node.poll() is None:
+                    node.kill()
+        source = app.evidence({})
+        assert source["unchanged"] and not source["writes"] and source["before"] == source["after"]
+        assert len(source["http"]) == len(source["audits"]) == 8
