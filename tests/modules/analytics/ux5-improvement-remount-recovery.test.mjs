@@ -102,18 +102,137 @@ async function mount(t, submit = () => ({ state: "unknown" })) {
   return { window, button, click, find, edit, form, state, snapshot, sent, reopen };
 }
 
-test("unknown proposal preserves original key after query edit and return", async t => {
- const {click, edit, sent, form, snapshot, reopen} = await mount(t);
- await click("核對改善來源"); await click("送出改善提案");
- assert.equal(sent.length,1);
- edit('[aria-describedby="analytics-range"]', "2026-12-02"); await until(() => !form());
- edit('[aria-describedby="analytics-range"]', snapshot.selection.start);
- await reopen();
- assert.equal(sent.length, 1);
- if (form().elements.measure.value === "") {
-   for (const [name,value] of Object.entries(fields)) edit('[name="'+name+'"]',value);
-   await delay(10); await click("核對改善來源"); await click("送出改善提案");
- } else await click("以原提案查回並續辦");
- assert.equal(sent.length,2);
- assert.equal(sent[1].idempotency_key,sent[0].idempotency_key,"same unresolved proposal must reuse its original key");
+async function send(ui) {
+  await ui.click("核對改善來源");
+  await ui.click("送出改善提案");
+  assert.equal(ui.sent.length, 1);
+}
+
+function assertFresh({ form, button, sent }) {
+  assert.equal(form().elements.measure.value, "");
+  assert.equal(button("以原提案查回並續辦"), undefined);
+  assert.equal(button("送出改善提案"), undefined);
+  assert.equal(sent.length, 1);
+}
+
+test("結果未知後編輯再返回，明示查回的 HTTP 本文及原鍵一致", async t => {
+  const ui = await mount(t);
+  const { edit, form, snapshot, reopen, sent, click, button } = ui;
+  await send(ui);
+  edit('[aria-describedby="analytics-range"]', "2026-12-02");
+  await until(() => !form());
+  edit('[aria-describedby="analytics-range"]', snapshot.selection.start);
+  await reopen();
+  assert.match(form().textContent, /結果未知/);
+  for (const [name, value] of Object.entries(fields)) {
+    assert.equal(form().elements[name].value, value);
+    assert.ok(form().elements[name].readOnly);
+  }
+  assert.equal(button("核對改善來源"), undefined);
+  assert.equal(sent.length, 1);
+  await click("以原提案查回並續辦");
+  assert.ok(sent[0].idempotency_key);
+  assert.equal(sent[1].idempotency_key, sent[0].idempotency_key);
+  assert.deepEqual(sent[1], sent[0]);
+  await reopen();
+  assert.ok(button("以原提案查回並續辦"));
+  assert.equal(sent.length, 2);
+});
+
+for (const state of ["confirmed", "unknown"]) {
+  test("送出中重掛不得重送，延遲完成同步 " + state, async t => {
+    const pending = Promise.withResolvers();
+    const ui = await mount(t, () => pending.promise);
+    await send(ui);
+    await ui.reopen();
+    assert.match(ui.form().textContent, /送出中/);
+    for (const label of ["核對改善來源", "送出改善提案", "以原提案查回並續辦"]) {
+      assert.equal(ui.button(label), undefined);
+    }
+    pending.resolve({ state, work_id: "W-late" });
+    await until(() => ui.form().textContent.includes(state === "confirmed" ? "已確認改善工作 W-late" : "結果未知"));
+    assert.equal(ui.sent.length, 1);
+  });
+}
+
+test("來源換版隔離延遲確認，原來源回來可讀取原結果", async t => {
+  const pending = Promise.withResolvers();
+  const ui = await mount(t, () => pending.promise);
+  await send(ui);
+  ui.state.source_version = "v3";
+  await ui.reopen();
+  pending.resolve({ state: "confirmed", work_id: "W-old" });
+  await delay(25);
+  assertFresh(ui);
+  assert.doesNotMatch(ui.form().textContent, /W-old/);
+  ui.state.source_version = ui.snapshot.source_version;
+  await ui.reopen();
+  assert.match(ui.form().textContent, /已確認改善工作 W-old/);
+  assert.equal(ui.sent.length, 1);
+});
+
+test("403 後舊請求延遲完成不得復活", async t => {
+  const pending = Promise.withResolvers();
+  const ui = await mount(t, () => pending.promise);
+  await send(ui);
+  ui.state.forbidden = true;
+  await ui.click("套用");
+  await until(() => ui.find('[role="alert"]'));
+  assert.equal(ui.form(), null);
+  pending.resolve({ state: "unknown" });
+  ui.state.forbidden = false;
+  await ui.reopen();
+  assertFresh(ui);
+});
+
+test("切換 authorized fetch 即使沿用 port 與來源也不得讀取未知提案", async t => {
+  const ui = await mount(t);
+  await send(ui);
+  ui.window.fetch = ui.window.fetch.bind(ui.window);
+  ui.window.render();
+  await until(() => !ui.form());
+  await ui.reopen();
+  assertFresh(ui);
+});
+
+test("未送出已核對草稿重掛時清除", async t => {
+  const ui = await mount(t);
+  await ui.click("核對改善來源");
+  await ui.reopen();
+  assert.equal(ui.form().elements.measure.value, "");
+  assert.equal(ui.button("送出改善提案"), undefined);
+  assert.equal(ui.sent.length, 0);
+});
+
+test("未知提案不可在換版來源或未接通表單查回", async t => {
+  const ui = await mount(t);
+  await send(ui);
+  ui.state.source_version = "v3";
+  await ui.reopen();
+  assertFresh(ui);
+  ui.state.source_version = ui.snapshot.source_version;
+  ui.window.port = undefined;
+  ui.window.render();
+  await ui.reopen();
+  assertFresh(ui);
+  assert.match(ui.form().textContent, /未接通/);
+});
+
+test("原鍵查回遭 403 拒絕，重開不能再重播", async t => {
+  let first = true;
+  const ui = await mount(t, () => {
+    if (!first) return new Response(null, { status: 403 });
+    first = false;
+    return { state: "unknown" };
+  });
+  await send(ui);
+  await ui.reopen();
+  await ui.click("以原提案查回並續辦");
+  assert.match(ui.form().textContent, /權限不足/);
+  assert.equal(ui.button("以原提案查回並續辦"), undefined);
+  await ui.reopen();
+  assert.equal(ui.form().elements.measure.value, "");
+  assert.equal(ui.button("以原提案查回並續辦"), undefined);
+  assert.equal(ui.sent.length, 2);
+  assert.deepEqual(ui.sent[1], ui.sent[0]);
 });

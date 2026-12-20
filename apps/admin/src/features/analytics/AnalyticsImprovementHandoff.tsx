@@ -1,4 +1,4 @@
-import type { ImprovementSession } from "./AnalyticsImprovementSession";
+import { ImprovementSession } from "./AnalyticsImprovementSession";
 import { useRef, useState, useSyncExternalStore } from "react";
 import { isAmount } from "./AnalyticsComparison";
 import { validDay } from "./AnalyticsTime";
@@ -99,7 +99,7 @@ type Connection = { port?: ImprovementPort; session: ImprovementSession };
 
 function Proposal({ source, port, session, close }: Connection & { source: Source; close: () => void }) {
   // bind constructs the complete snapshot in a fixed order, including evidence and versions.
-  const [attempt] = useState(() => session.open(JSON.stringify(source)));
+  const [attempt] = useState(() => (port ? session : new ImprovementSession()).open(JSON.stringify(source)));
   const submitted = useSyncExternalStore(attempt.subscribe, attempt.read);
   const [draft, setDraft] = useState<Draft>(() => {
     if (!submitted) return empty;
