@@ -69,6 +69,7 @@ class PostgresRepository:
     def _connection(self):
         try:
             with psycopg.connect(self._dsn, row_factory=dict_row, connect_timeout=5) as db:
+                db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 login = db.execute("""
                     SELECT NOT rolsuper AND NOT rolbypassrls AND pg_has_role(session_user,'longhao_m04','MEMBER') AS ok
                     FROM pg_roles WHERE rolname=session_user
@@ -92,7 +93,8 @@ class PostgresRepository:
         )
         mutable = ("aml.screening", "aml.case_file", "aml.declaration_receipt", "core.idempotency_record",
                    "core.outbox", "core.inbox", "core.job_lease")
-        for table in (*append, *mutable, "core.audit_event", "core.legal_hold", "kyc.submission"):
+        read_only = ("core.legal_hold", "kyc.submission", "customer.application")
+        for table in (*append, *mutable, "core.audit_event", *read_only):
             flags = db.execute("""
                 SELECT row_security_active(oid) AND relforcerowsecurity AS isolated,
                        has_table_privilege(oid,'SELECT') AS readable,
@@ -102,7 +104,7 @@ class PostgresRepository:
             """, (table,)).fetchone()
             _require(flags and flags["isolated"])
             _require(table == "core.audit_event" or flags["readable"])
-            _require(table in ("core.legal_hold", "kyc.submission") or flags["writable"])
+            _require(table in read_only or flags["writable"])
             _require(table not in mutable or flags["mutable"])
         db.execute("SELECT scope,reason_code,manual_required FROM aml.screening LIMIT 0")
 
@@ -254,6 +256,7 @@ class _Unit:
             doc = FilingDocument(**_values(FilingDocument, r), content=self.get(r["content_asset_id"]).decode(),
                                  evidence=tuple(evidence[n]))
             _require(doc.digest == r["document_sha256"])
+            _require(r["case_version"] <= state.cases[scope].version and r["case_version"] not in self.stages)
             item = FilingRevision(doc, r["case_version"])
             history.append(item)
             self.stages[item.case_version] = item
@@ -262,8 +265,9 @@ class _Unit:
                 i = r["revision"] - 1
                 item = history[i]
                 version = r["case_version"]
-                _require(item.case_version < version <= state.cases[scope].version)
+                _require(item.case_version < version <= state.cases[scope].version and version not in self.stages)
                 if table == "filing_decision":
+                    self.get(r["qualification_asset_id"])
                     decision = FilingDecision(**_values(FilingDecision, r), reason=self.get(r["reason_asset_id"]).decode())
                     _require(decision.document_sha256 == item.document.digest and decision.digest == r["decision_sha256"])
                     item = replace(item, decision=decision, case_version=version)
@@ -272,6 +276,7 @@ class _Unit:
                     _require(item.decision and intent.approval_sha256 == item.decision.digest)
                     item = replace(item, intent=intent, case_version=version)
                 else:
+                    self.get(r["receipt_asset_id"])
                     receipt = FilingReceipt(**_values(FilingReceipt, r))
                     item = replace(item, receipt=receipt, received_at=r["received_at"], case_version=version)
                     state.filing_receipts[self.tenant, receipt.provider, receipt.receipt_id] = receipt.submission_id
@@ -327,13 +332,18 @@ class _Unit:
             SELECT request_sha256, completed_at, response_status, redacted_response FROM core.idempotency_record
             WHERE tenant_id=%s AND actor_id=%s AND operation=%s AND idempotency_key=%s FOR UPDATE
         """, actor, operation, key), None)
-        if not row and operation == "command_aml_filing":
-            # Retention of ordinary core receipts cannot authorise a second submission.
-            row = next(self.rows("""
+        if operation == "command_aml_filing":
+            # A shared response locator cannot override or change the original intent.
+            intent = next(self.rows("""
                 SELECT request_sha256, submitted_at AS completed_at, 202 AS response_status,
                        jsonb_build_object('case_id',case_id,'version',case_version) AS redacted_response
                 FROM aml.filing_intent WHERE tenant_id=%s AND submitted_by=%s AND operation=%s AND key_sha256=%s
             """, actor, operation, key), None)
+            if intent:
+                if row:
+                    _require(row["redacted_response"] == intent["redacted_response"]
+                             and row["request_sha256"] == intent["request_sha256"] and row["response_status"] == 202)
+                row = intent
         if not row:
             return
         ref = row["redacted_response"]
@@ -343,6 +353,13 @@ class _Unit:
                 raise ConflictError("Idempotency-Key used on another case", code="idempotency_conflict")
             stage = self.stages.get(ref["version"])
             _require(stage)
+            if operation == "command_aml_filing":
+                _require(not stage.receipt and bool(stage.intent) == bool(intent))
+                if not stage.intent:
+                    owner = stage.decision.reviewer_id if stage.decision else stage.document.maker_id
+                    _require(actor == owner)
+            else:
+                _require(stage.receipt and stage.intent.submitted_by == actor)
             response = filing.summary(stage)
         else:
             stored = json.loads(self.get(ref["asset_id"]))
@@ -463,7 +480,9 @@ class _Unit:
                 self.update("aml.screening", item, old, **data)
             else:
                 if not next(self.rows("""
-                    SELECT 1 FROM kyc.submission WHERE tenant_id=%s AND id=%s AND customer_id=%s AND application_id=%s
+                    SELECT 1 FROM kyc.submission k JOIN customer.application a
+                      ON (k.tenant_id,k.application_id,k.customer_id)=(a.tenant_id,a.id,a.customer_id)
+                    WHERE k.tenant_id=%s AND k.id=%s AND k.customer_id=%s AND k.application_id=%s
                 """, item.submission_id, item.customer_id, item.application_id), None):
                     raise ValidationError("invalid screening submission")
                 self.insert("aml.screening", tenant_id=item.tenant_id, id=item.id, created_at=item.created_at,
@@ -487,7 +506,7 @@ class _Unit:
                 last_error_code=job.last_error_code, redrive_reason=job.redrive_reason,
                 next_attempt_at=wire_time(job.next_attempt_at) if job.next_attempt_at else None,
             ))
-            new_fence = fence + int(job.status == "leased" and job.lease_until != old.lease_until)
+            new_fence = fence + int(job.status == "leased" and (not old or job.lease_until != old.lease_until))
             owner, until = job.lease_owner or "", job.lease_until or job.created_at
             if not old:
                 self.insert("core.job_lease", tenant_id=job.tenant_id, id=job.id, job_key="M04:dispatch:" + sid,

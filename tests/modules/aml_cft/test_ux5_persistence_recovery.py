@@ -118,17 +118,19 @@ class Channel:
     is_fake = True
     name = "synthetic-offline"
 
-    def __init__(self, folder, crash=False):
+    def __init__(self, folder, crash=None):
         self.folder, self.crash = folder, crash
 
     def submit(self, intent, document):
+        if self.crash == "before":
+            os._exit(71)  # committed intent, no bytes sent
         receipt = FilingReceipt(intent.tenant_id, intent.submission_id, intent.provider, intent.approval_sha256,
                                 "proof-" + intent.submission_id, "accepted")
         with (self.folder / "calls").open("a") as log:
             log.write("submit\n")
         with (self.folder / intent.submission_id).open("x") as proof:
             json.dump(asdict(receipt), proof)
-        if self.crash:
+        if self.crash == "crash":
             os._exit(72)  # remote accepted, no response reached the service
         return receipt
 
@@ -139,7 +141,7 @@ class Channel:
         return FilingReceipt(**json.loads(path.read_bytes())) if path.exists() else None
 
 
-def _service(dsn, folder, crash=False):
+def _service(dsn, folder, crash=None):
     store = PostgresRepository(dsn, Archive(folder))
     evidence = FakeEvidenceStore()
     for asset in (HIT, NOTE):
@@ -216,6 +218,17 @@ def test_persistent_chain(pg):
     settled = _command(pg.service(), case, body, 3, "submit-01")
     assert settled.status == 200 and settled.data["version"] == 5
     assert _command(pg.service(), case, body, 3, "submit-01").data == settled.data
+    assert _command(pg.service(), case, DRAFT, 1, "draft-01").data["state"] == "draft"
+    with pytest.raises(StaleVersionError):
+        _command(pg.service(), case, body, 3, "new-key-01")
+    with pytest.raises(ForbiddenError):
+        _command(pg.service(), case, body, 3, "submit-01", replace(OFFICER, roles=frozenset({"sales"})))
+    assert (pg.folder / "calls").read_text() == "submit\n"
+    pg.db.execute("""UPDATE core.idempotency_record SET redacted_response=jsonb_set(redacted_response,'{version}','2')
+                     WHERE operation='command_aml_filing' AND response_status=202""")
+    with pytest.raises(DependencyUnavailableError):
+        _command(pg.service(), case, body, 3, "submit-01")
+    assert (pg.folder / "calls").read_text() == "submit\n"
 
 
 def _counts(pg, case):
@@ -232,7 +245,7 @@ def _counts(pg, case):
 
 
 def _child(dsn, folder, case, mode, body, key, barrier):
-    service = _service(dsn, folder, crash=mode == "crash")
+    service = _service(dsn, folder, crash=mode)
     if barrier:
         barrier.wait(timeout=45)
     if mode == "draft":
@@ -265,6 +278,16 @@ def _processes(pg, case, mode, bodies):
             if child.is_alive():
                 child.kill()
                 child.join()
+
+
+def test_restart_before_remote_acceptance_never_submits_again(pg):
+    case = _open(pg)
+    body = _approve(pg, case)
+    assert _processes(pg, case, "before", [(body, "submit-01")]) == [71]
+    pending = _command(pg.service(), case, body, 3, "submit-01")
+    assert pending.idempotency_replayed and pending.status == 202 and pending.data["receipt"] is None
+    assert _counts(pg, case) == (4, 1, 0, 3, 3, 3)
+    assert (pg.folder / "calls").read_text() == "lookup\n"
 
 
 def test_restart_after_remote_acceptance_and_replay_after_ttl(pg):

@@ -85,7 +85,15 @@ def register(runtime: Any) -> None:
         if runtime.config.synthetic_providers is not False:
             raise RuntimeError("M04 persistent composition requires synthetic world disabled")
         repository = configured_repository(getattr(adapters, "archive", None), environment=env)
-        if not adapters or not all((adapters.screening, adapters.evidence, adapters.applications)):
+        if env == "production" and isinstance(getattr(runtime, "base_authenticator", None), SyntheticAuthenticator):
+            raise RuntimeError("M04 requires a verified production authenticator")
+        if not adapters or not all((
+            callable(getattr(adapters.screening, "start", None)),
+            all(callable(getattr(adapters.evidence, method, None))
+                for method in ("exists", "restricted_preview", "restricted_sha256")),
+            all(callable(getattr(adapters.applications, method, None))
+                for method in ("customer_for", "application_ids")),
+        )):
             raise RuntimeError("M04 screening, evidence and application access required")
         screening, evidence, applications = adapters.screening, adapters.evidence, adapters.applications
         payments, filing_provider = adapters.original_payments, adapters.filing_provider
