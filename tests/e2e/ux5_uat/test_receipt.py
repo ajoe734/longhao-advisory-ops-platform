@@ -16,16 +16,21 @@ def test_real_selection():
     assert "UX5-OPS" in rows["E2E-07"]["owners"]
 
 
-def test_refund_requires_same_revision_and_never_selects_the_flow():
+@pytest.mark.parametrize("screen,owner,command,unmapped", [
+    ("S16.2", "UX5-REFUND", "refund", ["UC-16-C", "S16.1", "S16.3", "E2E-05", "E2E-07"]),
+    ("S07.1", "UX5-RESEARCH", "research", ["UC-07-A", "UC-07-B", "UC-07-C", "UC-07-D", "S07.2", "E2E-02"]),
+])
+def test_probe_requires_same_revision_and_never_selects_the_flow(screen, owner, command, unmapped):
     rows = receipt.ledger(receipt.sources())
-    selected = receipt.select(rows, ["S16.2"])
+    selected = receipt.select(rows, [screen])
     context = dict(product_sha="a" * 40, tool_sha="b" * 40, negative=False, selected=selected)
     with pytest.raises(ValueError, match="same revision"):
         receipt.validate_selection(context, selected)
-    assert rows["S16.2"]["owner"] == "UX5-REFUND"
-    assert selected == ["S16.2"]
-    assert receipt.probes(selected)[0].test_id == "refund.mjs::refund"
-    assert not receipt.probes(receipt.select(rows, ["UC-16-C", "S16.1", "S16.3", "E2E-05", "E2E-07"]))
+    assert rows[screen]["owner"] == owner
+    assert selected == [screen]
+    probe, = receipt.probes(selected)
+    assert probe.test_id == f"{command}.mjs::{command}" and probe.world
+    assert not receipt.probes(receipt.select(rows, unmapped))
 
 
 @pytest.mark.parametrize("requested", [
