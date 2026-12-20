@@ -1,3 +1,4 @@
+import { useCostEvidence } from "./AnalyticsCostEvidence";
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
 import { restoreDrill, SourceNavigation, useEntry, useSourceReturn, type Side, type View } from "./AnalyticsViewContext";
 import { useContext, useEffect, useLayoutEffect, useMemo, useState, type FormEvent } from "react";
@@ -19,7 +20,7 @@ export type Metric = Summary & {
 export type Metrics = Envelope & { metrics: Metric[]; can_view_economics: boolean };
 type Source = { module: string; resource: string; id: string; at: string; version: string; link: string | null };
 export type Selection = { metric: Metric; group?: string; offset: number };
-type RecordPage = Envelope & {
+export type RecordPage = Envelope & {
   metric: string; source_version: string;
   records: { id: string; at: string; numerator: Amount; denominator: Amount; group: string | null; state: string; sources: Source[] }[];
   gaps: string[]; total: number; next_offset: number | null;
@@ -182,7 +183,7 @@ function costDisplay<T extends Summary>(row: T, hasGroups: boolean) {
 }
 
 // A revenue gap can legitimately suppress finance totals. Compare available evidence only.
-function costConflict(summary: Metrics, data: Economics, chainTotals: CostEvidence["chainTotals"], page?: RecordPage) {
+function costConflict(summary: Metrics, data: Economics, chainTotals: CostEvidence["chainTotals"], records: ReadonlyMap<string, RecordPage["records"][number]>) {
   const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
   if (!metric || metric.state === "restricted") return false;
   // All five categories have been verified, even if reported totals disagree.
@@ -210,7 +211,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
   if ((metric.state === "complete" && unitCostIssue(metric) === "conflict") || complete.some(group => unitCostIssue(group) === "conflict")) return true;
   // Only the allocated numerator is in cents. A per-customer quotient can be finer.
-  // Groups and pages are separate subsets of the same complete parent.
+  // Groups and distinct records are separate subsets of the same complete parent.
   let subsetLimit = allocated;
   if (metric.state === "complete" && isAmount(metric.numerator)) {
     const parent = costCents(metric.numerator);
@@ -232,23 +233,20 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
     if (conflictsWithChain(group.key, numerator, group.observations === 1 ? "full" : "summary")) return true;
   }
 
-  // Both the group and whole-metric drills can return observed chain records
-  // even when a denominator or the summary group is missing.
-  if (page?.metric !== metric.id) return false;
-  // A page may be partial. Only observed rows consume the verified budget,
-  // and an unspecified chain still counts toward the overall upper bound.
-  let pageCount = 0n;
-  let pageTotal = 0n;
+  // Whole-metric and group drills can overlap. Count each observed ID once,
+  // including unassigned costs in the overall upper bound.
+  let observedCount = 0n;
+  let observedTotal = 0n;
   const byChain = new Map<string, { amount: bigint; customers: bigint; rows: number; missingCount: boolean }>();
-  const observed = page.records.filter(record => record.state === "observed");
+  const observed = [...records.values()].filter(record => record.state === "observed");
   for (const record of observed) {
     const count = customerCount(record.denominator);
-    if (count !== null) pageCount += count;
-    if (parentCount !== null && pageCount > parentCount) return true;
+    if (count !== null) observedCount += count;
+    if (parentCount !== null && observedCount > parentCount) return true;
     const numerator = costCents(record.numerator);
     if (numerator === null) return true;
-    pageTotal += numerator;
-    if (subsetLimit !== undefined && pageTotal > subsetLimit) return true;
+    observedTotal += numerator;
+    if (subsetLimit !== undefined && observedTotal > subsetLimit) return true;
     if (record.group) {
       const part = byChain.get(record.group) ?? { amount: 0n, customers: 0n, rows: 0, missingCount: false };
       part.amount += numerator;
@@ -537,12 +535,13 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
     if ((summary && !selection) || result.kind === "error" ||
         (drill.result.kind === "error" && drill.result.forbidden)) saved[side] = undefined;
   }, [summary, selection, result, drill.result, saved, side]);
+  const evidence = useCostEvidence(summary, drill.result.kind === "ready" ? drill.result.value : undefined);
   const { checked, mismatch, chainTotals } = checkCosts(!!summary?.can_view_economics, economicsResult);
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
-  const conflict = summary && (disputed === summary ||
+  const conflict = summary && (disputed === summary || evidence.conflict ||
     (summary.can_view_economics && economicsResult.kind === "ready" &&
-      costConflict(summary, economicsResult.value, chainTotals, drill.result.kind === "ready" ? drill.result.value : undefined)));
+      costConflict(summary, economicsResult.value, chainTotals, evidence.records)));
   useEffect(() => {
     setDisputed(conflict ? summary : undefined);
     if (conflict && saved[side]?.id === "service_cost_per_customer") saved[side] = undefined;
