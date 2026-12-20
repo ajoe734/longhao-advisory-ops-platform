@@ -261,16 +261,16 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version))) return true;
   }
   for (const [key, part] of byChain) {
-    // observations precedes role filtering and pagination. Even unavailable
-    // summaries retain this count. Page total alone cannot prove coverage.
+    // Only a matching pre-filter group count proves coverage. A single
+    // visible row can be a role-filtered subset even on the last page.
     const group = metric.groups.find(row => row.key === key);
     const expected = group?.observations;
-    const full = expected != null ? part.rows === expected : part.rows === 1;
+    const full = part.rows === expected;
     if (expected != null && part.rows > expected) return true;
     if (group && complete.includes(group)) {
       const customers = customerCount(group.denominator);
       if (customers !== null && (part.customers > customers ||
-          (expected === part.rows && !part.missingCount && part.customers !== customers))) return true;
+          (full && !part.missingCount && part.customers !== customers))) return true;
       if (isAmount(group.numerator)) {
         const limit = costCents(group.numerator);
         if (limit === null || (full ? part.amount !== limit : part.amount > limit)) return true;
