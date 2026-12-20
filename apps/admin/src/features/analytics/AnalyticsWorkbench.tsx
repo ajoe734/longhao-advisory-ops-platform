@@ -177,7 +177,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       if (record.group !== group.key || record.state !== "observed") return false;
       if (numerator === null || costCents(record.numerator) !== numerator) return true;
       return record.sources.some(ref => data.allocations.some(({ source }) =>
-        sourceKey(source) === sourceKey(ref) && source.version !== ref.version));
+        traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version));
     });
   });
 }
