@@ -12,11 +12,18 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, Request as PlatformRequest
 
+from .composition import compose_recovery
+from .privacy_http import create_privacy_router
+from .security_incident_http import create_security_incident_router
 from .service import RecoveryWorkbench
-from .sources import READ_ROLES, RecoverySources
+from .sources import READ_ROLES
+from .vendor_http import create_vendor_router
 
 
-RECOVERY_PATH = "/operations/recovery"
+# The platform middleware excludes this entire namespace from synthetic worker
+# ticks. All four workbenches must be safe even on a denied or replayed POST.
+RECOVERY_PATH = "/operations"
+PROVIDER_RECOVERY_PATH = f"{RECOVERY_PATH}/recovery"
 STATUSES = frozenset({"waiting", "unknown", "failed", "succeeded", "closed"})
 
 
@@ -50,13 +57,18 @@ def _action_headers(request: Request) -> tuple[int, str]:
 
 
 def create_router(runtime, world: SyntheticWorld) -> APIRouter:
-    router = APIRouter(prefix=RECOVERY_PATH, tags=["M14"])
-    workbench = getattr(runtime, "_recovery_workbench", None)
-    if workbench is None:
-        workbench = RecoveryWorkbench(runtime, RecoverySources(world))
-        # A second FastAPI app can be composed around the same test runtime.
-        # Reuse its registered command handler and persisted recovery aggregate.
-        setattr(runtime, "_recovery_workbench", workbench)
+    services = compose_recovery(runtime, world)
+    # Each child already owns its absolute /operations/... prefix.
+    router = APIRouter()
+    router.include_router(_provider_router(runtime, services.workbench))
+    router.include_router(create_security_incident_router(runtime.authenticator, services.incidents))
+    router.include_router(create_privacy_router(runtime.authenticator, services.privacy))
+    router.include_router(create_vendor_router(runtime.authenticator, services.vendors))
+    return router
+
+
+def _provider_router(runtime, workbench: RecoveryWorkbench) -> APIRouter:
+    router = APIRouter(prefix=PROVIDER_RECOVERY_PATH, tags=["M14"])
 
     def principal(request: Request):
         return runtime.authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
