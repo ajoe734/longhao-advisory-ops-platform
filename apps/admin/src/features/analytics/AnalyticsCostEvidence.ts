@@ -1,5 +1,5 @@
 import { useLayoutEffect, useState } from "react";
-import { sameInstant } from "./AnalyticsTime";
+import { sameUtcInstant } from "./AnalyticsTime";
 import type { Metrics, RecordPage } from "./AnalyticsWorkbench";
 
 type Row = RecordPage["records"][number];
@@ -11,12 +11,12 @@ type Evidence = {
 };
 
 function sameRecord(a: Row, b: Row) {
-  return sameInstant(a.at, b.at) && a.group === b.group && a.state === b.state &&
+  return sameUtcInstant(a.at, b.at) && a.group === b.group && a.state === b.state &&
     a.numerator === b.numerator && a.denominator === b.denominator &&
     a.sources.length === b.sources.length && a.sources.every((ref, i) => {
       const other = b.sources[i]!;
       return ref.module === other.module && ref.resource === other.resource && ref.id === other.id &&
-        ref.version === other.version && sameInstant(ref.at, other.at) && ref.link === other.link;
+        ref.version === other.version && sameUtcInstant(ref.at, other.at) && ref.link === other.link;
     });
 }
 

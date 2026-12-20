@@ -14,8 +14,13 @@ export function instantMicros(at: string): bigint | null {
   return BigInt(millis) * 1000n + BigInt((parts[2] ?? "").padEnd(6, "0"));
 }
 
-export function sameInstant(a: string, b: string): boolean {
-  const left = instantMicros(a);
-  const right = instantMicros(b);
+// OpenAPI restricts AnalyticsRecord.at and AnalyticsSource.at to UTC Z timestamps.
+export function utcInstantMicros(at: string): bigint | null {
+  return at.endsWith("Z") ? instantMicros(at) : null;
+}
+
+export function sameUtcInstant(a: string, b: string): boolean {
+  const left = utcInstantMicros(a);
+  const right = utcInstantMicros(b);
   return left !== null && right !== null && left === right;
 }
