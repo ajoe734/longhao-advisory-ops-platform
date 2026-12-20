@@ -1,11 +1,12 @@
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
 import { useEffect, useState, type FormEvent } from "react";
 import { AnalyticsComparison, MetricRows, amount, Gaps, isAmount, labels, trusted } from "./AnalyticsComparison";
+import { AnalyticsDataGaps, PeriodHeading } from "./AnalyticsDataGaps";
 import "./analytics.css";
 
 type Mode = "module_data" | "mock_reconciliation";
 export type Amount = string | null;
-type Filters = { period_start: string; period_end: string; mode: Mode };
+export type Filters = { period_start: string; period_end: string; mode: Mode };
 type Period = { start: string; end: string; timezone: string; as_of: string };
 type Envelope = { period: Period; mode: Mode; metric_version: string };
 export type Summary = { state: string; value: Amount; numerator: Amount; denominator: Amount; observations: number | null; pending: number | null; gaps: string[] };
@@ -275,11 +276,8 @@ function DrillRecords({ result, onRetry, selected, onSelect }: {
   </section>;
 }
 
-function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>; costs: CostCheck; onRetry: () => void }) {
-  if (result.kind !== "ready") return <Status result={result} onRetry={onRetry} />;
-  const data = result.value;
+function summarizeEconomics(data: Economics, costs: CostCheck) {
   const state = costs === "complete" || costs === "incompleteTotals" ? data.state : costs;
-  const ledgerVerified = ledgerCurrencyMatches(data);
   // Zero revenue still requires a ledger entry for that chain. Never infer or recompute amounts.
   function hasRecognition(id: string) {
     const entries = data.entries.filter(row => row.kind === "recognized" && row.chain === id);
@@ -296,7 +294,18 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
     ...data.chains.map(chain => ({ id: chain.id, value: contribution(chain.total_cost, chain.costs,
       chain.flows.recognized, hasRecognition(chain.id), chain.contribution) })),
   ];
-  const status = state === "complete" && contributions.some(item => item.value === null) ? "部分貢獻不可計算" : labels[state];
+  const incomplete = contributions.some(item => item.value === null);
+  const status = state === "complete" && incomplete ? "部分貢獻不可計算" : labels[state];
+  const gap = costs === "incompleteTotals" ? labels.missing : state !== "complete" || incomplete ? status : null;
+  return { state, contributions, status, gap };
+}
+
+function ServiceEconomics({ view }: { view: PeriodResult }) {
+  const { economicsResult: result, economics, retryEconomics } = view;
+  if (result.kind !== "ready" || !economics) return <Status result={result} onRetry={retryEconomics} />;
+  const data = result.value;
+  const { state, contributions, status } = economics;
+  const ledgerVerified = ledgerCurrencyMatches(data);
   return <section className="analytics-economics">
     <h3>三條服務鏈的收入與成本</h3>
     <p>幣別 {data.currency?.trim() || "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {status}</p>
@@ -369,33 +378,29 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, an
     setDisputed(conflict ? summary : undefined);
   }, [conflict, summary]);
   const costs = conflict ? "conflict" : checked;
+  const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
   return {
+    economics: economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, costs) : undefined,
     result, column: summary && { data: summary, costs, onSelect: setSelection },
-    selection, setSelection, drill, conflict, costs, economicsResult,
+    selection: showDrill, setSelection, drill, conflict, costs, economicsResult,
     retryEconomics: () => setEconRetry(n => n + 1),
   };
 }
 
-type PeriodResult = ReturnType<typeof usePeriod>;
-type Query = { analysis: Filters; baseline?: Filters };
+export type PeriodResult = ReturnType<typeof usePeriod>;
+export type Query = { analysis: Filters; baseline?: Filters };
 
 function PeriodDetails({ view, reload, label }: { view: PeriodResult; reload: () => void; label?: string }) {
-  const { column, selection, conflict, setSelection, drill, economicsResult, costs, retryEconomics } = view;
+  const { column, selection, conflict, setSelection, drill } = view;
   if (!column || (!selection && !column.data.can_view_economics && !conflict)) return null;
   return <div>
     {label && <h3>{label}來源與勾稽</h3>}
     {conflict && <div role="alert">成本來源不一致，請重讀摘要與財務資料。
       <button type="button" onClick={reload}>重新核對成本</button></div>}
-    {selection && !(conflict && selection.metric.id === "service_cost_per_customer") &&
+    {selection &&
       <DrillRecords {...drill} selected={selection} onSelect={setSelection} />}
-    {column.data.can_view_economics && <ServiceEconomics costs={costs} result={economicsResult} onRetry={retryEconomics} />}
+    {column.data.can_view_economics && <ServiceEconomics view={view} />}
   </div>;
-}
-
-function PeriodHeading({ data, label }: { data: Metrics; label?: string }) {
-  const { start, end, timezone, as_of } = data.period;
-  return <p>{label && <strong>{label} </strong>}{start} 至 {end}（不含） · {timezone}
-    {" · "}快照 {label ? as_of : time.format(new Date(as_of))} · 指標口徑 {data.metric_version}</p>;
 }
 
 function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Query; reload: () => void }) {
@@ -406,14 +411,16 @@ function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Que
   // to it, even when the response uses an equivalent timezone offset.
   const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!current, current?.data);
   const previous = baseline.column;
+  const view = cohortView(filter, ...(current ? [current.data] : []), ...(previous ? [previous.data] : []));
+  const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} />;
   if (!current) return <>
+    {gaps}
     {query.baseline && analysis.result.kind === "error" && <p>不可比 · 分析期間無法取得資料。</p>}
     <Status result={analysis.result} onRetry={reload} />
   </>;
-  const view = cohortView(filter, current.data, ...(previous ? [previous.data] : []));
   return <>
     {query.analysis.mode === "mock_reconciliation" && <p role="note">合成對帳情境 · 固定測試資料 · 公司制度待核定</p>}
-    <PeriodHeading data={current.data} label={query.baseline && "分析期間"} />
+    <PeriodHeading data={current.data} formatted={time.format(new Date(current.data.period.as_of))} label={query.baseline && "分析期間"} />
     {query.baseline && !previous && <>
       <p>{baseline.result.kind === "error" ? "不可比 · 基準期間無法取得資料。" : "正在核對基準期間。"}</p>
       <Status result={baseline.result} onRetry={reload} />
@@ -424,6 +431,7 @@ function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Que
       analysis.setSelection(null);
       baseline.setSelection(null);
     }} />
+    {gaps}
     {previous ? <AnalyticsComparison analysis={current} baseline={previous} view={view} />
       : <MetricRows {...current} view={view} />}
     <div className={previous ? "analytics-periods" : undefined}>
