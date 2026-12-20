@@ -332,3 +332,31 @@ sed -n '158,174p' tests/modules/analytics/ux5-cost-conservation.md | NODE_OPTION
 ```
 
 origin/dev `d9154e4e47fe3d465e3457a5e70848abe08d760b` 相對共同基準未改本卡三個路徑。無 API、migration、樣式、權限或正式設定變動。VM 未執行瀏覽器、PG 或外部整合。待 Codex 同 SHA 獨審、必要 CI 與合併。UX5-KPI 仍由 UI-21、UI-30 接回正式來源、政策與營運驗收。
+
+## PR #308 Codex 退修｜組筆數未知時誤拒授權子集
+
+共同基準 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。相鄰候選 `caae8b02665b3913a3bb6033d1f5acca80efc1b6` → `dace785dabdb8857e4681a12b28998743e81e5f7`。只加測試 `c56f6444b368d210cbbf6e74489ad91c0037e0e8`，修正 `12fefc59749369c3e97b7bbe9eb0d4ce2b68c1d8`，之後僅補本文。完整候選依本文開頭 git log、PR head 與 handoff 核對。
+
+api/openapi.yaml 的 AnalyticsGroup.observations 允許 null。apps/api/src/modules/analytics/service.py 的 summarize、view 在 records 按角色和頁碼過濾前計數。splitCosts 沿用正式 AnalyticsService 與 finance-operator，第二筆限 service_supervisor。最小重現只在合成 GET 把 guided_member.observations 從 2 改為 null，父筆數 4、整組 313.33 / 2 和財務不動。App/jsdom 的 /crm/funnel、/finance/revenue 各測財務先到與晚到，分層及整體皆測，省略組時僅測整體。
+
+AnalyticsWorkbench.tsx 的 usePeriod → costConflict 原在組筆數未知時以單列推定完整。本輪取代上一節該規則，僅當當頁同組 observed 列數等於已知組筆數才核對等值。無組或筆數未知仍查金額、戶數上限與逐列來源版本，診斷列仍排除。無補值或權限變動。
+
+| split costs 觸發 | 修前 → 修後 |
+| --- | --- |
+| 僅組筆數 null、父組皆 null、父組皆 null 且 gap、無親帶組 | 8 + 8 + 8 + 4 例誤拒 → 全過。僅見 165 / 1，未顯示 148.33 / 1，總成本 800.01、貢獻 4,999.99。有缺口保留「同期有效服務戶待核對」。 |
+| 組筆數 null 或無親帶組，改為 313.34 | 8 + 4 例皆攔下超額，修前改回 165 重讀仍誤拒 → 修後超額仍報成本來源不一致，明細隱藏、成本為破折號、貢獻不可計算，重新核對並開來源恢復授權子集。 |
+| 前輪 56 例 | 前後全過，含已知單筆及完整兩筆差正負一分拒算、已知子集、缺口和重讀。 |
+
+Node v22.23.5，依序執行，首項測試於修前及修後各跑一次。
+
+```sh
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: NODE_OPTIONS=--max-old-space-size=4096
+node --test --test-name-pattern='split costs' tests/modules/analytics/ux5-cost-conservation.test.mjs
+sed -n '156,157p' tests/modules/analytics/ux5-cost-conservation.md | bash -e
+sed -n '155p' tests/modules/analytics/ux5-cost-conservation.md | bash
+sed -n '158,174p' tests/modules/analytics/ux5-cost-conservation.md | bash
+```
+
+修前 56 過、40 敗（valid detail was rejected），退出 1。修後 96 過。兩份 tsc、Vite 8.3.8 write:false（230 模組）、git diff --check 通過。UX5 全套 734 過，含原 10/999、明確零、缺值、戶數、版本與身分切換。單跑專測 554 過，3,447 份回應通過 OpenAPI。修後各命令退出 0、0 敗，各輪皆無取消或略過。
+
+origin/dev `d9154e4e47fe3d465e3457a5e70848abe08d760b` 相對共同基準未改本卡三個路徑。沒有 API、migration、樣式或正式設定變更。VM 未啟動服務或執行瀏覽器、PG、外部驗收。待 Codex 同 SHA 獨審、必要 CI 及合併。正式來源、政策與營運驗收由 UX5-KPI 在 UI-21、UI-30 接回。
