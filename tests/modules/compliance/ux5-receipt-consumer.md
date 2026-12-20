@@ -20,7 +20,7 @@ Codex2 於 2026-12-20 04:18:07 UTC 退回 [PR #293](https://github.com/ajoe734/l
 |---|---|---|---|
 | 1. PROPOSE 受理看板 v2，GET 仍是 v2，原文件的 `versions` 卻為空。對照 `service.py::_propose`、`policy_view`、`Policies.tsx::canPropose` | `validRecord` 只核對外層陣列。原鍵消失，「建立制度版本並送審」可再操作。PROPOSE、POLICY_DECIDE 的缺版、錯服務、錯文件、重複文件或版次、錯版號、錯摘要、換提案人及換回執共 18 敗 | `api.ts::policyVersions` 依服務及文件找唯一一列，核對版號位置。`policyHistory` 取歷史末版，`retainsPolicy` 按原位置比對建檔人、時間、重算的凍結摘要及既有核決。18 案皆鎖原鍵、不顯示當前動作或啟用狀態。合法退回及追加新版後，以同一鍵可查回 | `forms.tsx::useCommands.load` 在目前 GET 驗證後再核對取消訊號與 attempt，才可解除未知。歷史權限和服務開關不帶回畫面。制度顯示與動作仍由原 `DocumentLine` 及當前 GET 決定 |
 | 2. SUBMIT 送出時與當前物件的內容附件皆為 `id(7)`，歷史附件單獨換成 `id(42)`。提案 §2、`_revise` 及 `_matches_frozen_revision` 說明版次摘要未涵蓋 UUID 與標籤 | 舊版僅比版號及摘要，仍發 GET 並清掉原鍵。SUBMIT、DECIDE 核准、DECIDE 撤回、USE 各換一次 UUID 或標籤，共 8 敗 | `Materials.tsx::verifyResult` 在上述路徑共用 `api.ts::retainsMaterialRevision`，從送出時的指定版次比對附件、建立者、時間與已知核決。新傳附件的 `sameEvidence` 也比對標籤。8 案均不發 GET、保留原鍵，恢復原收據才成功。草稿比較與歷史使用篩選仍用 `sameRevision` | 只核對既有欄位，未重傳或回讀檔案。各案業務 POST 一次，SUBMIT 無上傳，其他三案各上傳一次 |
-| 延伸核對同一版次的原始證據。依 `_matches_decision`、`_matches_use` 及 `_submit` | 舊版 12 敗。歷史換建立時間、撤回前的核准標籤或同步替換 USE 兩份核准附件仍被接受。GET 缺新增版、換附件、缺送審時間、丟失核准或撤回、少用量紀錄或重複使用 ID 也能解除待查 | 前三例在 GET 前擋下。其餘九例由 `AcceptedReceipt.verifyCurrent` 核對原版、已存在的時間與核決序列、使用紀錄位置及 ID 唯一性。異常維持未知，重查原件可恢復。12 例均過 | 只比對指定版次與已知證據，允許追加新核決或版本。伺服器的鎖內比對與即時授權責任不變 |
+| 延伸核對同一版次的原始證據。依 `_matches_decision`、`_matches_use` 及 `_submit` | 舊版 12 敗。歷史換建立時間、撤回前的核准標籤或同步替換 USE 兩份核准附件仍被接受。GET 缺新增版、換附件、缺送審時間、丟失核准或撤回、缺少使用紀錄或重複使用 ID 也能解除待查 | 前三例在 GET 前擋下。其餘九例由 `AcceptedReceipt.verifyCurrent` 核對原版、已存在的時間與核決序列、使用紀錄位置及 ID 唯一性。異常維持未知，重查原件可恢復。12 例均過 | 只比對指定版次與已知證據，允許追加新核決或版本。伺服器的鎖內比對與即時授權責任不變 |
 
 ### 本輪重現與檢查
 
@@ -52,6 +52,9 @@ node --test --test-concurrency=2 --test-reporter=spec tests/modules/compliance/u
 | 上列兩次建置與相同 46 例。八個合法後續狀態均保留原版，新內容另立新版 | `84c537d1` 的 `index-COG5217E.js` 8 過、38 敗，退出 1。失敗包含誤觸成功後的清單刷新。`9a0617b2` 的 `index-CqxmJyYY.js` 46 過、0 敗，退出 0。兩次均零略過 |
 | `9a0617b2` 型別、建置與完整 DOM | 均退出 0。收據 92、命令恢復 15、制度適用 8、撤回影響 8、foundation 107，共 230 過，0 敗，0 略過。Vite 仍提示主 JS 大於 500 kB |
 | `dev` 前進至 `1b9bacc79ac6006367554e972e85e7e1a9e218c6`，共用 App 的身分載入有變。用 `git merge-tree --write-tree` 與 `9a0617b2` 產生 `88486491874dcbfadd98d3ce48e036f1f83d421e`，暫存匯出 `apps/admin`、`tests/modules/compliance` 再做上列型別、建置及法遵 DOM | 123 過，0 敗，0 略過，退出 0。未改分支或共享 App。此樹只供相容性檢查，未合併 |
+| `9a0617b2` 沿用文末 Python 3.12.3 的 pytest 命令與擴充的 DEV-4 互通檢查 | 法遵 Python 39 過，0 敗，0 略過，退出 0。既有 OpenTelemetry 與 Starlette httpx 棄用警告。11 筆收據及其當前物件均通過，退出 0 |
+| `75ecb14e0d6ff4f3fb2cef82c58fec4e3b22e4bf` 文末契約、文件、公開倉庫及逐筆差異檢查 | 全部退出 0。240 個操作、407 個 schema、64 個事件。DEV-4 五檔與 `21af4727` 無差異。這輪只改 `api.ts`、`forms.tsx`、`Materials.tsx`、收據 DOM 與本文，整個 PR 在八檔授權內 |
+| 待驗的同版獨審與 CI | 舊候選 [run 50579784810](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50579784810) 的 `ux5-uat` 在 S08.1、1440 寬的發布互動失敗，退出 1。未在本機啟動瀏覽器或伺服器。新候選由 Codex2 獨審，CI、合併由 GitHub bus 記錄。下列母卡四項接線及營運驗收仍待辦 |
 
 ## PR #293 首輪退修與驗證
 
@@ -100,9 +103,9 @@ node --test --test-reporter=spec --test-name-pattern="highest authorized version
 | 只有原鍵的完整受理收據才能解除未知。物件相似或新版均不足 | `useCommands` 的一般重讀只更新當前物件。「查詢原筆」才用 `ComplianceApi.lookupReceipt` 核對命令、事件、歷史證據，再讀當前物件 | 紅燈 `fc66b935d4b1807dcd1229315c74909c7ae1fcc1` 沿用 base 產品碼。DOM 首例 SUBMIT 失聯，只有相符 GET 即丟失原鍵，1 敗、退出 1。修正 `a4f67fba3b3c11625bb267dbba2096a4e325457d` 同案通過、退出 0 | 提案端點由合成 fetch 提供 |
 | 七命令原鍵、原本文、原版本、制度換算 | `ActionForm` 送出前保存操作、序列化本文、原鍵、送出時間、原始公開版及資源歸屬。`Draft`、`MaterialDetail`、`DocumentLine` 傳入正式 operation 及歷史結果核對函式。指紋沿用 `store.command_fingerprint`，UTF-8、排序緊湊 JSON，平坦欄位含整數與 null | DOM 的八個表單時序含 DECIDE 核准與撤回。CREATE 以原身分及鍵按 `http.py::_MATERIAL_NAMESPACE` 算 UUIDv5，版本 0。REVISE、SUBMIT、DECIDE、USE 沿原 ID 及 If-Match。PROPOSE、POLICY_DECIDE 以租戶作聚合 ID，原 If-Match 1／2 對應命令 0／1，收據聚合版 1／2，歷史公開版 2／3。11 筆 DEV-4 實例另驗互通 | 指紋核對 canonical command，無 HTTP 原始位元組保存主張 |
 | 查詢無重送、無上傳 | `lookupReceipt` 僅向提案操作送唯讀 POST，鍵與本文放 JSON。查詢不附業務 Idempotency-Key／If-Match 或自報 actor／tenant。查後只允許授權 GET | 八例皆核對真實 POST 本文、鍵與版號。編輯原表單、再次觸發 submit、重複查詢後業務寫入仍各 1 次。附件 CREATE／REVISE／DECIDE／USE／POLICY_DECIDE 各 1，SUBMIT 0，PROPOSE 3 | 計數為 fake fetch 邊界。未驗查核 HTTP 路由的資料庫增量 |
-| 未實作、異文、錯版、缺證、傳輸或查詢失敗 | 僅 200 且 accepted，命令全欄、原指紋、receipt 同一物件與下一聚合版、replayed、單一 UUID 事件、空歷史權限、`completeHistory` 和 `verifyResult` 必須一致 | DOM 測 202／404／405／409／412／422／500／501／503、斷線、壞 JSON、unknown、改鍵／異文／錯人／缺事件等，均保留原鍵。探測 `e886c4ecd621f87b9466eb5005a83310716ed61b` 另發現六種歷史缺證仍啟動 GET。補查版次摘要、建立／送審／決定時間、核准證據及文件唯一性，`0f1ace03bb8c075b6ff368a2de239e11a5f8902c` 全 35 過 | 鎖內跨快照一致性及當下角色仍由服務負責 |
+| 未實作、異文、錯版、缺證、傳輸或查詢失敗 | 僅 200 且 accepted，命令全欄、原指紋、receipt 同一物件與下一聚合版、replayed、單一 UUID 事件、空歷史權限、`policyHistory` 或 `completeMaterialHistory` 與 `verifyResult` 必須一致 | DOM 測 202／404／405／409／412／422／500／501／503、斷線、壞 JSON、unknown、改鍵／異文／錯人／缺事件等，均保留原鍵。探測 `e886c4ecd621f87b9466eb5005a83310716ed61b` 另發現六種歷史缺證仍啟動 GET。補查版次摘要、建立／送審／決定時間、核准證據及文件唯一性，`0f1ace03bb8c075b6ff368a2de239e11a5f8902c` 全 35 過 | 鎖內跨快照一致性及當下角色仍由服務負責 |
 | 換身分、撤權與跨租戶隔離 | `App` 按 identity 建立 fetcher 並切換掛載，`slotFor` 以 fetcher 和資源隔離，查詢有 AbortSignal 和原 attempt 比對。401／403 隱藏並清除暫存，未將憑證、命令或回應寫入瀏覽器儲存 | DOM 測收據及 GET 兩個時點換人、401／403、跨租戶、換頁、舊查詢晚回。探測 `2dc770acb3a91e0f038f20456b1af679eee85841` 發現普通 404 隱藏後清掉待查鍵，1 敗 1 過。實作 head 兩例過，404 後再授權仍鎖原鍵 | 缺本人或租戶的可信來源時維持未知，見下節 |
-| 歷史受理與目前動作分離 | adapter 僅交出重讀路徑與公開版。`useCommands` 等原目標的授權 GET 成功且版本不倒退才解除待查。後續動作與 service gates 只取自 GET。命令 412 的 `Conflict` 仍須主動比較才允許套回文字 | DOM 暫扣 GET，確認沒有可送表單或歷史權限。舊版、缺 allowed_actions、傳輸失敗都未開放。新 GET 才依目前權限顯示提案。原 412 比較、撤權、附件清空回歸皆通過 | 尚無整頁恢復 |
+| 歷史受理與目前動作分離 | adapter 交出重讀路徑、公開版及 `verifyCurrent`。`useCommands` 等原目標的授權 GET 成功、保有受理證據且版本不倒退才解除待查。後續動作與 service gates 只取自 GET。命令 412 的 `Conflict` 仍須主動比較才允許套回文字 | DOM 暫扣 GET，確認沒有可送表單或歷史權限。舊版、缺 allowed_actions、傳輸失敗都未開放。新 GET 才依目前權限顯示提案。原 412 比較、撤權、附件清空回歸皆通過 | 尚無整頁恢復 |
 | 同一候選獨審與 CI | 原生 candidate lifecycle | 由 Codex2 獨審，GitHub bus 核對相同候選的 CI 和合併。依本卡及 PR 查實際狀態 | 本機檢查不計入獨審、CI 或母卡驗收 |
 
 ## 首輪接回與重現
@@ -137,7 +140,7 @@ Node 22.23.5、Python 3.12.3，從工作樹根目錄執行。沿用預置依賴�
 | 依次以 `"$ORCH_STATUS_ROOT/.venv/bin/python"` 執行 `scripts/validate_contracts.py`、`scripts/validate_docs.py`、`scripts/check_public_repository.py` | 均退出 0。既有 240 個操作、407 個 schema、64 個事件，未新增查原端點 |
 | `git diff --check origin/dev...HEAD`，逐筆 `git show --format= --check` | 退出 0 |
 
-以下 probe 在實作 head 用正式合成命令及記憶體查核產出 11 筆結果。直接呼叫 TypeScript adapter 核對請求、指紋與回傳，11／11，退出 0。以函式替身連接 HTTP 傳輸及表單回呼。正式表單的各命令內容檢查另由 DOM 專項覆蓋。Node 有實驗性 TypeScript 警告。
+以下 probe 用正式合成命令及記憶體查核產出 11 筆結果。首輪檢查請求、指紋與回傳，第二輪另從同一服務讀出當前物件並執行 `verifyCurrent`。兩輪各 11／11，退出 0。重跑首輪舊程式時略去 `verifyCurrent` 這行。以函式替身連接 HTTP 傳輸及表單回呼。正式表單的各命令內容檢查另由 DOM 專項覆蓋。Node 有實驗性 TypeScript 警告。
 
 ```bash
 set -o pipefail
@@ -149,13 +152,14 @@ with contextlib.contextmanager(tests.platform.__wrapped__)() as env:
     for actor, op, obj, v, key, payload, _ in tests.committed_commands.__wrapped__(env):
         proof = tests._lookup_record(service, (actor, op, obj, v, key, payload, None))
         assert proof["kind"] == "accepted"
-        print(json.dumps([payload,proof]))
+        current = service.policies(actor) if op in (tests.PROPOSE, tests.POLICY_DECIDE) else service.material(actor, obj)
+        print(json.dumps([payload, proof, current]))
 ' | node --experimental-transform-types --input-type=module -e '
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {ComplianceApi} from "./apps/admin/src/features/compliance/api.ts";
 const rows = readFileSync(0,"utf8").trim().split("\n").map(line=>JSON.parse(line));
-for (const [payload,proof] of rows) {
+for (const [payload,proof,current] of rows) {
  const c=proof.command;
  const policy=c.aggregate_type==="compliance_policy", create=c.operation==="create_compliance_material";
  const adapter=new ComplianceApi(async (url,init)=>{
@@ -167,6 +171,7 @@ for (const [payload,proof] of rows) {
  await adapter.get(policy?"/policies":"/materials");
  const result=await adapter.lookupReceipt({principal:adapter.principal,operation:c.operation,body:JSON.stringify(payload),key:c.idempotency_key,version:create?undefined:c.expected_version+Number(policy),materialId:create||policy?undefined:c.aggregate_id},(view,actor)=>actor===c.actor_id&&view.version===proof.result.version,new AbortController().signal);
  assert.equal(result.kind,"accepted");
+ assert.equal(await result.verifyCurrent(current), true);
  console.log(c.operation,payload.decision??"",result.version);
 }
 assert.equal(rows.length,11);
