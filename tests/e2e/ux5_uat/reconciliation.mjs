@@ -67,7 +67,7 @@ export function readReconciliation(root, denied) {
     forms: all("form").length,
     records: all("table, dl, " + source).length,
     title: all(source + " > h3, " + source + " > p").map(text),
-    fields: all(source + " dt").map(dt => [text(dt), text(dt.nextElementSibling)]),
+    fields: all(source + " dt").map(dt => [text(dt), dt.nextElementSibling ? text(dt.nextElementSibling) : null]),
     sha256: all(source + " code").map(text),
     alerts: all('[role="alert"]').map(text),
     deniedText: denied ? root.textContent : null,
@@ -132,7 +132,7 @@ async function reconciliation(page, trace, check, actors) {
   const screen = page.locator(".screen");
   const identity = page.locator(".identity select");
   const refresh = screen.getByRole("button", { name: "重新整理", exact: true });
-  const open = screen.getByRole("button", { name: "查看來源", exact: true });
+  const open = screen.locator("tbody").getByRole("button", { name: "查看來源", exact: true });
   let entry = trace.entry;
   let item;
 
@@ -161,30 +161,38 @@ async function reconciliation(page, trace, check, actors) {
     if (phase === "source") step.keys = keys;
     const items = denied ? [] : paths.includes(list) ? http[0].body.items : [item];
     const source = denied || phase === "list" ? null : http.at(-1).body;
-    if (denied) {
-      await screen.getByRole("alert").nth(1).waitFor();
-    } else {
+    if (!denied) {
       assert.equal(items.length, 1);
       item ??= items[0];
       assert.deepEqual(items, [item]);
       assert.equal(item.tenant_id, trace.binding.tenant_id);
       assert.deepEqual(item.allowed_actions, []);
-      await open.waitFor();
       if (source) {
         assert.deepEqual(source.item, item);
         assert.equal(http.at(-1).etag, '"' + item.version + '"');
-        await screen.locator(detail).waitFor();
       }
     }
+    // Once HTTP has completed, a missing detail or alert is a display mismatch.
+    // Preserve the DOM and screenshot so the verifier can reproduce that FAIL.
+    const targets = denied ? [screen.getByRole("alert").nth(1)] : [open];
+    if (source) targets.push(screen.locator(detail));
+    await Promise.all(targets.map(target => target.waitFor({ timeout: 5000 }).catch(error => {
+      if (error.name !== "TimeoutError") throw error;
+    })));
     step.view = await screen.evaluate(readReconciliation, denied);
     if (!matchesReconciliation(step.view, items, source, denied ? http.map(r => r.body) : [])) {
       check.failures.push(phase);
     }
     check.steps.push(step);
     // Keep the selected control, top of the linked page and attachment visible in separate frames.
-    if (phase === "source") await open.scrollIntoViewIfNeeded();
-    if (phase === "linked") await page.evaluate(() => window.scrollTo(0, 0));
-    if (phase === "reload") await screen.locator(detail).evaluate(node => node.scrollIntoView({ block: "end" }));
+    if (phase === "source" && await open.isVisible()) await open.scrollIntoViewIfNeeded();
+    if (phase === "linked") {
+      if (await refresh.isVisible()) await refresh.focus();
+      await page.evaluate(() => window.scrollTo(0, 0));
+    }
+    if (phase === "reload") {
+      await screen.evaluate((root, selector) => root.querySelector(selector)?.scrollIntoView({ block: "end" }), detail);
+    }
     await screenshot(page, check, phase);
   }
 

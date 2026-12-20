@@ -1503,7 +1503,7 @@ def finance_denials(world, attempts, seen, resource):
     for item, (status, path) in zip(world["denials"], attempts, strict=True):
         tenant = item["tenant"]
         other = status == 404
-        require((tenant != TENANT and str(UUID(tenant)) == tenant) if other else tenant == TENANT,
+        require((isinstance(tenant, str) and tenant != TENANT and str(UUID(tenant)) == tenant) if other else tenant == TENANT,
                 "wrong denial tenant")
         expected = dict(tenant=tenant, method="GET", path=path, actor=FINANCE_OPERATOR if other else SALES_ACTOR,
                         roles=["finance_operator" if other else "sales"], status=status, etag=None,
@@ -1569,6 +1569,7 @@ def refund_evidence(folder, context, trace, code, evidence):
 
 RECONCILIATION_PHASES = ("list", "source", "linked", "reload", "denied")
 RECONCILIATION_BASE = "/api/v1/finance/reconciliation-items"
+RECONCILIATION_LIST = RECONCILIATION_BASE + "?limit=30"
 
 
 def reconciliation_view(phase, source, problems):
@@ -1607,7 +1608,7 @@ def reconciliation_original(world, selected):
     item = source["item"]
     ids = [item["id"], item["settlement_id"], batch["id"], batch["asset"]]
     date = batch["date"]
-    require(len(set(ids)) == 4 and all(str(UUID(i)) == i for i in ids)
+    require(len(set(ids)) == 4 and all(isinstance(i, str) and str(UUID(i)) == i for i in ids)
             and datetime.fromisoformat(date).date().isoformat() == date
             and batch["ref"] == "settle-" + date.replace("-", "")
             and batch["sha256"] == digest(f"synthetic settlement statement {date}".encode()),
@@ -1639,18 +1640,56 @@ def reconciliation_original(world, selected):
     return source
 
 
+def reconciliation_reads(step, paths, source, samples, seen, audits, denied_reads, start, end):
+    """Validate the two independent GETs without imposing a completion order on them."""
+    problems, actions = [], set()
+    denied = step["phase"] == "denied"
+    for http, target in zip(step["http"], paths, strict=True):
+        cid = finance_reference(seen, http["correlation"])
+        require(cid in samples and samples[cid][0] == canonical(http), "mixed reconciliation HTTP")
+        listing = target == RECONCILIATION_LIST
+        action = "list_reconciliation_items" if listing else "get_reconciliation_source"
+        etag = None
+        if denied:
+            body = finance_problem(403, finance_reference(seen, http["body"]["correlation_id"]))
+            problems.append(body)
+            denied_reads.append(dict(operation=action, actor=SALES_ACTOR, correlation=cid, code="forbidden"))
+        else:
+            actions.add("m14." + action)
+            if listing:
+                stamp = http["body"]["as_of"]
+                require(start <= datetime.fromisoformat(stamp) <= samples[cid][1], "stale list")
+                body = dict(items=[source["item"]], total_estimate=1, next_cursor=None, as_of=stamp)
+            else:
+                body, etag = source, f'"{source["item"]["version"]}"'
+        expected = dict(actor="sales" if denied else "finance-operator",
+                        actor_id=SALES_ACTOR if denied else FINANCE_OPERATOR, method="GET",
+                        path=target, status=403 if denied else 200, etag=etag, correlation=cid, body=body)
+        require(same(http, expected), "wrong reconciliation HTTP, identity or version")
+    while actions:
+        audit = next(audits, None)
+        require(audit and audit["action"] in actions, "unexpected reconciliation read audit")
+        action = audit["action"]
+        actions.remove(action)
+        audit_id = finance_reference(seen, audit["id"])
+        # M14 list-level audit records self-reference their event ID.
+        subject = audit_id if action == "m14.list_reconciliation_items" else source["item"]["id"]
+        require(start <= datetime.fromisoformat(audit["at"]) <= end + timedelta(milliseconds=1)
+                and same(audit, dict(id=audit_id, at=audit["at"], actor=FINANCE_OPERATOR, tenant=TENANT,
+                                     action=action, result="success", subject=subject)), "wrong reconciliation audit")
+    return problems
+
+
 def reconciliation_evidence(folder, context, trace, code, evidence):
     world = finance_world(folder, context, evidence, "reconciliation")
     source = reconciliation_original(world, context["selected"])
     item = source["item"]
     path = f'{RECONCILIATION_BASE}/{item["id"]}/source'
-    queue = RECONCILIATION_BASE + "?limit=30"
+    queue = RECONCILIATION_LIST
     seen = set()
     finance_denials(world, [(404, path)], seen, "reconciliation item")
     screen_evidence(folder, trace, code, evidence, "reconciliation", set(RECONCILIATION_PHASES),
                     ("read_requests", "failures"), measured=True)
-    # The list and source are concurrent after deep linking. Match by correlation
-    # within each phase, without assuming the browser and ASGI complete in the same order.
     originals = iter(world["http"])
     audits = iter(world["audits"])
     denied_reads, failures = [], []
@@ -1659,20 +1698,21 @@ def reconciliation_evidence(folder, context, trace, code, evidence):
         start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
         require(last <= start < end and same(check["before"], check["after"])
                 and same(check["before"], trace["checks"][0]["before"])
+                and check["before"]["assets"] > 0 and check["before"]["relayed_events"] > 0
                 and same([check["read_requests"], check["write_requests"], check["external_requests"]], [8, 0, 0])
                 and isinstance(check["steps"], list) and len(check["steps"]) == len(RECONCILIATION_PHASES),
                 "wrong reconciliation interval, requests or steps")
         last, mismatches = start, []
         for step, phase in zip(check["steps"], RECONCILIATION_PHASES, strict=True):
-            denied = phase == "denied"
-            paths = [queue] if phase == "list" else [path] if phase == "source" else [queue, path]
+            paths = {"list": [queue], "source": [path]}.get(phase, [queue, path])
             entry = trace["entry"] + ("?item=" + item["id"] if len(paths) == 2 else "")
-            expected = dict(phase=phase, entry=entry, actor_type="human", roles=["sales" if denied else "finance_operator"],
-                            http=[], view=step["view"])
+            expected = dict(phase=phase, entry=entry, actor_type="human", http=step["http"], view=step["view"],
+                            roles=["sales" if phase == "denied" else "finance_operator"])
             if phase in ("list", "reload"):
                 expected["navigation"] = "navigate" if phase == "list" else "reload"
             if phase == "source":
                 expected["keys"] = ["Tab", "Enter"]
+            require(same(step, expected) and isinstance(step["http"], list), "wrong reconciliation role, route or key")
             samples = {}
             for _ in paths:
                 record = next(originals, None)
@@ -1681,38 +1721,10 @@ def reconciliation_evidence(folder, context, trace, code, evidence):
                 require(last <= at <= end + timedelta(milliseconds=1), "stale reconciliation HTTP")
                 last = at
                 samples[record["correlation"]] = (record["sha256"], at)
-            problems, actions = [], []
-            for http, target in zip(step["http"], paths, strict=True):
-                cid = finance_reference(seen, http["correlation"])
-                require(cid in samples and samples[cid][0] == canonical(http), "mixed reconciliation HTTP")
-                action = "list_reconciliation_items" if target == queue else "get_reconciliation_source"
-                etag = None
-                if denied:
-                    body = finance_problem(403, finance_reference(seen, http["body"]["correlation_id"]))
-                    problems.append(body)
-                    denied_reads.append(dict(operation=action, actor=SALES_ACTOR, correlation=cid, code="forbidden"))
-                else:
-                    actions.append("m14." + action)
-                    if target == queue:
-                        stamp = http["body"]["as_of"]
-                        require(start <= datetime.fromisoformat(stamp) <= samples[cid][1], "stale list")
-                        body = dict(items=[item], total_estimate=1, next_cursor=None, as_of=stamp)
-                    else:
-                        body, etag = source, f'"{item["version"]}"'
-                expected["http"].append(dict(actor="sales" if denied else "finance-operator",
-                                             actor_id=SALES_ACTOR if denied else FINANCE_OPERATOR, method="GET",
-                                             path=target, status=403 if denied else 200, etag=etag, correlation=cid, body=body))
-            require(same(step, expected), "wrong reconciliation role, route, key, HTTP or version")
-            for _ in paths if not denied else ():
-                audit = next(audits, None)
-                require(audit and audit["action"] in actions, "unexpected reconciliation read audit")
-                action = audit["action"]
-                actions.remove(action)
-                subject = None if action == "m14.list_reconciliation_items" else item["id"]
-                require(same(audit, dict(actor=FINANCE_OPERATOR, tenant=TENANT, action=action,
-                                         result="success", subject=subject)), "wrong reconciliation audit")
+            problems = reconciliation_reads(step, paths, source, samples, seen, audits, denied_reads, start, end)
             view = reconciliation_view(phase, source, problems)
-            require(step["view"].keys() == view.keys(), "missing reconciliation observation")
+            require(isinstance(step["view"], dict) and step["view"].keys() == view.keys(),
+                    "missing reconciliation observation")
             if not same(step["view"], view):
                 mismatches.append(phase)
         require(same(check["failures"], mismatches) and check["result"] == ("FAIL" if mismatches else "PASS"),

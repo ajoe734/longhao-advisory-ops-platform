@@ -634,6 +634,10 @@ class FinanceWorld:
         self.before = self.repository.snapshot()
         self.counts = self.facts(self.before)
 
+    def audit(self, event):
+        return dict(actor=event.actor_id, tenant=event.tenant_id, action=event.action,
+                    result=event.outcome, subject=event.aggregate_id)
+
     async def __call__(self, scope, receive, send):
         from starlette.datastructures import Headers
 
@@ -657,9 +661,7 @@ class FinanceWorld:
         return dict(binding=binding, denials=self.denials, http=self.http, **self.originals,
                     before=self.counts, after=self.facts(after), writes=self.writes,
                     unchanged=replace(after, audit_events=after.audit_events[:offset]) == self.before,
-                    audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.outcome,
-                                 subject=None if a.aggregate_id == a.id else a.aggregate_id)
-                            for a in after.audit_events[offset:]])
+                    audits=[self.audit(event) for event in after.audit_events[offset:]])
 
 
 class RefundWorld(FinanceWorld):
@@ -733,8 +735,9 @@ class ReconciliationWorld(FinanceWorld):
                                              [("other-finance", f"/{item.id}/source")])
         # The fake records submissions only. Observe actual lookups as well.
         self.provider.query = Mock(wraps=self.provider.query)
-        self.originals = dict(source=dict(item=item.to_api([]), statement_line=item.source_line,
-                                          original_payment=None, resolution_evidence_asset_id=item.resolution_evidence_asset_id),
+        source = dict(item=item.to_api([]), statement_line=item.source_line,
+                      original_payment=None, resolution_evidence_asset_id=item.resolution_evidence_asset_id)
+        self.originals = dict(source=source,
                               batch=dict(id=batch.id, asset=asset.asset_id, sha256=asset.sha256,
                                          ref=batch.batch_ref, date=batch.settlement_date.isoformat()),
                               denied_reads=self.denied_reads)
@@ -745,6 +748,9 @@ class ReconciliationWorld(FinanceWorld):
         # closes its audit interval before the first reconciliation read.
         if self.refund:
             self.refund.end = self.before
+
+    def audit(self, event):
+        return dict(super().audit(event), id=event.id, at=event.occurred_at.isoformat())
 
     def facts(self, state):
         return dict(commands=len(state.idempotency), payments=len(state.payments), refunds=len(state.refunds),
