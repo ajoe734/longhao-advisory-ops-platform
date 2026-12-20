@@ -20,6 +20,7 @@ type Attempt<T> = Intent<T> & {
   kind: "pending" | "unknown" | "changed";
   request?: { body: string; principal: ComplianceApi["principal"]; verifyResult: Prepared<T>["verifyResult"] };
   edits: Record<string, string>;
+  releasedWithoutSave?: boolean;
   reference?: string;
   owner?: MaterialOwner;
 };
@@ -166,7 +167,15 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
     if (!read) return;
     const abort = new AbortController();
     const original = slot.attempt;
-    const stale = () => abort.signal.aborted || original !== slot.attempt;
+    const stale = () => {
+      if (abort.signal.aborted) return true;
+      if (original === slot.attempt) return false;
+      // A policy reload unmounts the uploading editor. Its cancellation or
+      // definite rejection can release the lock before this GET completes.
+      if (resource !== "/policies" || read.lookup || original?.kind !== "pending") return true;
+      if (!slot.attempt) return !original.releasedWithoutSave;
+      return slot.attempt.key !== original.key || slot.attempt.kind !== "unknown";
+    };
     const load = async () => {
       let accepted: AcceptedReceipt | undefined;
       if (read.lookup) {
@@ -333,6 +342,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
       // Navigation or identity change during upload must not start a command.
       if (slot.attempt !== original) return;
       if (!mounted.current) {
+        original.releasedWithoutSave = true;
         delete slot.attempt;
         slot.notify?.();
         return;
@@ -357,6 +367,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
         slot.attempt = { ...original, kind: http?.status === 412 ? "changed" : "unknown", reference: http?.reference };
         slot.notify?.();
       } else {
+        original.releasedWithoutSave = true;
         delete slot.attempt;
         slot.notify?.();
         setError(http?.message ?? "證據上傳未完成，尚未送出命令。");
