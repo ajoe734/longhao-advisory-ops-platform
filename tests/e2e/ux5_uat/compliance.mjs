@@ -182,7 +182,7 @@ export async function viewport(browser, trace, actors, width) {
     if ([base + "materials", base + "policies"].includes(url.pathname) && !url.search) {
       check.read_requests++;
     } else if (!(url.href === origin + trace.entry.split("#")[0] || url.pathname.startsWith("/admin/assets/")
-      || ["/health/ready", "/internal/platform/dev-identities"].includes(url.pathname) && !url.search)) {
+      || ["/favicon.ico", "/health/ready", "/internal/platform/dev-identities"].includes(url.pathname) && !url.search)) {
       unhealthy = true;
       return route.abort();
     }
