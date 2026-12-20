@@ -248,7 +248,7 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
   const [reloadId, setReloadId] = useState(0);
   const [error, setError] = useState("");
   const [restricted, setRestricted] = useState(false);
-  const restrict = () => { forgetAttempts(api); setRestricted(true); setQueue(undefined); setSelected(undefined); };
+  const restrict = () => { setRestricted(true); setQueue(undefined); setSelected(undefined); };
   const refresh = () => setTick(n => n + 1);
 
   useEffect(() => {
@@ -259,7 +259,10 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
       if (!abort.signal.aborted) { setQueue(next); setError(""); }
     }).catch((failure: unknown) => {
       if (abort.signal.aborted) return;
-      if (denied(failure)) restrict();
+      if (denied(failure)) {
+        if (failure.status !== 404) forgetAttempts(api);
+        restrict();
+      }
       else setError("無法取得素材清單，請重新載入。");
     });
     return () => abort.abort();

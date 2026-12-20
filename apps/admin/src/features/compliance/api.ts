@@ -72,7 +72,7 @@ export class ComplianceError extends Error {
   }
 }
 
-export function denied(error: unknown) {
+export function denied(error: unknown): error is ComplianceError {
   return error instanceof ComplianceError && [401, 403, 404].includes(error.status);
 }
 

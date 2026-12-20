@@ -23,7 +23,7 @@ type Attempt<T> = Intent<T> & {
   reference?: string;
   owner?: MaterialOwner;
 };
-type Result<T> = { saved: T; message: string } | { denied: true };
+type Result<T> = { saved: T; message: string } | { denied: ComplianceError };
 
 // One mounted reader per aggregate. The slot survives tab, row and version
 // changes. A completion can notify only the current reader of this same slot.
@@ -74,9 +74,12 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
     setCurrent(undefined); setError(""); setNotice(""); setReading(true); setRead({ lookup });
   };
   const reload = () => startRead(false);
-  const restrict = () => {
-    forgetAttempts(api);
-    setAttempt(undefined);
+  const restrict = (failure: ComplianceError) => {
+    // A missing object hides the view but says nothing about pending keys.
+    if (failure.status !== 404) {
+      forgetAttempts(api);
+      setAttempt(undefined);
+    }
     setCurrent(undefined); setRestricted(true); setNotice(""); setError("");
     options.onDenied?.();
   };
@@ -84,7 +87,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
   useLayoutEffect(() => {
     slot.notify = result => {
       setAttempt(slot.attempt);
-      if (result && "denied" in result) restrict();
+      if (result && "denied" in result) restrict(result.denied);
       else if (result) {
         if (!create) setCurrent(result.saved);
         setNotice(result.message);
@@ -128,7 +131,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
     };
     load().catch((failure: unknown) => {
       if (stale()) return;
-      if (denied(failure) && !(read.lookup && failure instanceof ComplianceError && failure.status === 404)) restrict();
+      if (denied(failure) && !(read.lookup && failure.status === 404)) restrict(failure);
       else setError(!read.lookup && failure instanceof ComplianceError ? failure.message : "無法取得原筆，請重新查詢。");
     }).finally(() => {
       if (!abort.signal.aborted) {
@@ -234,7 +237,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
       const http = failure instanceof ComplianceError ? failure : undefined;
       if (denied(failure)) {
         delete slot.attempt;
-        slot.notify?.({ denied: true });
+        slot.notify?.({ denied: failure });
       } else if (original.request && (!http || http.status === 412 || http.status === 408 || http.status < 400 || http.status >= 500)) {
         slot.attempt = { ...original, kind: http?.status === 412 ? "changed" : "unknown", reference: http?.reference };
         slot.notify?.();
