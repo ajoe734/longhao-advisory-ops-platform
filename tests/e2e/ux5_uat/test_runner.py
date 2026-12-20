@@ -77,7 +77,7 @@ def test_isolated_environment(monkeypatch):
     assert "LONGHAO_TEST_DATABASE_URL" not in env and "NODE_OPTIONS" not in env
 
 
-@pytest.mark.parametrize("screen", [receipt.SCREEN, "S16.2", "S15.1", "S07.1"])
+@pytest.mark.parametrize("screen", [receipt.SCREEN, "S16.2", "S15.1", "S07.1", "S21.2"])
 def test_missing_node_is_blocked(tmp_path, monkeypatch, screen):
     monkeypatch.setattr(run.shutil, "which", lambda _: None)
     rows = receipt.ledger(receipt.sources())
@@ -129,22 +129,35 @@ def browser_pair():
     receipt.require(not args.negative and selected == [receipt.SCREEN] and len(args.run_id) <= 71,
                     "supply one S00.1 run prefix of at most 71 characters")
     args.folder.mkdir(parents=True, exist_ok=False)
-    for name, expected in (("positive", 0), ("negative", 1)):
+    runs = [("positive", receipt.SCREEN, 0), ("negative", receipt.SCREEN, 1)]
+    # ci.yml supplies UX5_SHA and retains pair/*/{receipt.json,effects-*.json,work-*.png}.
+    # Keep the desktop smoke pair unchanged and give the candidate its own S21.2 receipt.
+    if "UX5_SHA" in os.environ:
+        receipt.require(os.environ["UX5_SHA"] == args.product_sha == args.tool_sha, "wrong hosted candidate")
+        runs.append(("recovery", "S21.2", 0))
+    for name, screen, expected in runs:
         output = args.folder / name
-        options = [output, "--product-sha", args.product_sha, "--tool-sha", args.tool_sha,
+        options = [output, "--case", screen, "--product-sha", args.product_sha, "--tool-sha", args.tool_sha,
                    "--channel", args.channel, "--run-id", f"{args.run_id}-{name}"]
         if expected:
             options.append("--negative")
         code = subprocess.run([sys.executable, receipt.HERE / "run.py", *options]).returncode
         receipt.require(code == expected, f"{name} runner exited {code}")
         raw = receipt.artifact(output, "receipt.json")
-        check = subprocess.run([sys.executable, receipt.HERE / "receipt.py", *options,
-                                "--receipt-sha256", receipt.digest(raw)])
+        verify = [sys.executable, receipt.HERE / "receipt.py", *options, "--receipt-sha256", receipt.digest(raw)]
+        check = subprocess.run(verify)
         report = receipt.decode(raw)
         receipt.require(check.returncode == report["exit_code"] == expected, f"{name} receipt mismatch")
-        probe = next(row for row in report["cases"] if row["case_id"] == receipt.SCREEN)
+        probe = next(row for row in report["cases"] if row["case_id"] == screen)
         receipt.require(probe["executed"] == 1 and probe["skipped"] == 0 and
                         probe["result"] == ("FAIL" if expected else "PASS"), "missing smoke result")
+        if screen == "S21.2":
+            # The same genuine files must fail with a different run pin, for that reason.
+            verify[verify.index("--run-id") + 1] = args.run_id + "-positive"
+            mixed = subprocess.run(verify, capture_output=True, text=True)
+            receipt.require(mixed.returncode == 2 and "mixed browser run or entry" in mixed.stderr,
+                            "recovery verifier did not reject the mixed run")
+            print("S21.2 verified. Wrong run ID rejected. Coverage remains PARTIAL.")
         if expected:
             receipt.require(probe["reason"] == "completed-count", "negative failed for the wrong reason")
     print("Workbench probe distinguished 12 from 13. UX5 coverage remains PARTIAL.")
@@ -166,7 +179,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     observed = []
     active = receipt.probes(context["selected"])
     names = {p.command for p in active if p.world}
-    assert {"people", "delivery", "refund", "reconciliation"} <= names and "analytics" not in names
+    assert {"people", "delivery", "refund", "reconciliation", "recovery"} <= names and "analytics" not in names
     batches = []
 
     @contextmanager
@@ -192,16 +205,17 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "prepare", lambda *args: None)
     monkeypatch.setattr(run, "fixture", fixture)
     monkeypatch.setattr(subprocess, "run", dispatch)
-    failures = {"matching", "service", "people", "delivery", "refund", "reconciliation", "research"}
+    failures = {"matching", "service", "people", "delivery", "refund", "reconciliation", "recovery", "research"}
     commands = {}
     run.capture(repo, output, context, commands)
     assert batches == [names - {"research"}, {"research"}]
-    assert observed.index("refund") < observed.index("reconciliation") < observed.index("delivery")
+    assert observed.index("refund") < observed.index("reconciliation") < observed.index("delivery") < observed.index("recovery")
     assert observed == [p.command for p in active]
     assert len(set(observed)) == len(active)
     assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, **dict.fromkeys(failures, 1)}
-    for name in names:
-        assert (output / f"{name}-world.json").read_text() == name
+    for probe in active:
+        if probe.world:
+            assert (output / f"{probe.evidence_stem}-world.json").read_text() == probe.command
 
 
 def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
@@ -259,6 +273,9 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     _, _, codes = sample(tmp_path)
     for path in tmp_path.glob("*.json"):
         write_json(path, dict(receipt.decode(path.read_bytes()), binding=context))
+    assert worlds["recovery"].refund is worlds["refund"]
+    assert worlds["recovery"].world is worlds["refund"].world
+    assert worlds["recovery"].provider.submit_calls == ["ux4-finance-" + worlds["refund"].identifier]
     originals = {name: world.evidence(context) for name, world in worlds.items()}
     for name, trace in traces.items():
         extra = [originals[name]] if name in originals else []
@@ -271,7 +288,9 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
     # A real assertion failure must outrank the unmapped rows even with --all.
-    for name in ("service", "people", "refund", "reconciliation", "delivery", "research"):
+    for name in ("service", "people", "refund", "reconciliation", "delivery", "recovery", "research"):
+        probe, = [p for p in active if p.command == name]
+        path = tmp_path / f"{probe.evidence_stem}.json"
         failed = json.loads(json.dumps(traces[name]))
         failed["result"] = "FAIL"
         if name == "research":
@@ -282,13 +301,13 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
             wrong_amount(failed["checks"][1])
         else:
             failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
-        write_json(tmp_path / f"{name}.json", failed)
+        write_json(path, failed)
         failure = receipt.report(tmp_path, context, rows, selected, {**codes, name: 1})
         assert failure["totals"] == dict(FAIL=1, PASS=len(active) - 1, BLOCKED=len(rows) - len(active), NOT_RUN=0)
         failed_row, = (row for row in failure["cases"] if row["result"] == "FAIL")
         assert failed_row["test_id"] == f"{name}.mjs::{name}" and failed_row["evidence"]
         assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1
-        write_json(tmp_path / f"{name}.json", traces[name])
+        write_json(path, traces[name])
     for command in codes:
         incomplete = dict(codes)
         del incomplete[command]
