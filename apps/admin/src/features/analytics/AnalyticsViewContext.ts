@@ -1,4 +1,4 @@
-import { createContext, useLayoutEffect, useState } from "react";
+import { createContext, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { currentPath } from "../../platform";
 import { allCohorts, cohortView, readableGroups } from "./AnalyticsCohortFilter";
 import type { Metrics, Query, Selection } from "./AnalyticsWorkbench";
@@ -42,4 +42,24 @@ export function restoreDrill(data: Metrics | undefined, drill: Drill | undefined
   return { metric, group: drill.group, offset: drill.offset };
 }
 
-export const SourceNavigation = createContext<{ side: Side; view: View } | null>(null);
+// Consume the previous visit's target only on this return. Any new interaction
+// cancels delayed focus, even if the newly focused control is later removed.
+export function useReturnFocus(view: View) {
+  const pending = useRef(view.focus);
+  useLayoutEffect(() => {
+    view.focus = undefined;
+    const cancel = () => { pending.current = undefined; };
+    if (document.activeElement !== document.body) cancel();
+    document.addEventListener("focusin", cancel);
+    document.addEventListener("pointerdown", cancel);
+    return () => {
+      document.removeEventListener("focusin", cancel);
+      document.removeEventListener("pointerdown", cancel);
+    };
+  }, [view]);
+  return pending;
+}
+
+export const SourceNavigation = createContext<{
+  side: Side; view: View; pending: RefObject<string | undefined>;
+} | null>(null);

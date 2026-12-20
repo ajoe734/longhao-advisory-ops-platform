@@ -1,5 +1,5 @@
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
-import { restoreDrill, SourceNavigation, useEntry, type Side, type View } from "./AnalyticsViewContext";
+import { restoreDrill, SourceNavigation, useEntry, useReturnFocus, type Side, type View } from "./AnalyticsViewContext";
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AnalyticsComparison, MetricRows, amount, Gaps, isAmount, labels, trusted } from "./AnalyticsComparison";
 import { AnalyticsDataGaps, PeriodHeading } from "./AnalyticsDataGaps";
@@ -192,7 +192,7 @@ function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: numb
     async function load() {
       let forbidden = false;
       try {
-        const response = await fetcher(requestPath, { signal: request.signal, headers: { Accept: "application/json" } });
+        const response = await fetcher(requestPath, { signal: request.signal, cache: "no-store", headers: { Accept: "application/json" } });
         forbidden = response.status === 403;
         if (forbidden) throw new Error("目前身分無權查看此資料。");
         const body = await response.json();
@@ -222,8 +222,8 @@ function SourceRef({ source, record }: { source: Source; record?: string }) {
   const ref = useRef<HTMLAnchorElement>(null);
   const target = JSON.stringify([navigation?.side, record, sourceKey(source), source.link]);
   useLayoutEffect(() => {
-    if (!navigation || navigation.view.focus !== target || !ref.current) return;
-    navigation.view.focus = undefined;
+    if (!navigation || navigation.pending.current !== target || !ref.current) return;
+    navigation.pending.current = undefined;
     if (document.activeElement !== document.body) return;
     const details = ref.current.closest("details");
     if (details) details.open = true;
@@ -429,6 +429,7 @@ function PeriodDetails({ view, reload, label }: { view: PeriodResult; reload: ()
 }
 
 function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: typeof fetch; query: Query; reload: () => void }) {
+  const pending = useReturnFocus(saved);
   const [filter, setFilter] = useState(saved.filter);
   const analysis = usePeriod(fetcher, query.analysis, true, saved, "analysis");
   const current = analysis.column;
@@ -475,10 +476,10 @@ function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: type
     {previous ? <AnalyticsComparison analysis={current} baseline={previous} view={view} />
       : <MetricRows {...current} view={view} />}
     <div className={previous ? "analytics-periods" : undefined}>
-      <SourceNavigation.Provider value={{ side: "analysis", view: saved }}>
+      <SourceNavigation.Provider value={{ side: "analysis", view: saved, pending }}>
         <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload} />
       </SourceNavigation.Provider>
-      {previous && <SourceNavigation.Provider value={{ side: "baseline", view: saved }}>
+      {previous && <SourceNavigation.Provider value={{ side: "baseline", view: saved, pending }}>
         <PeriodDetails view={baseline} label="基準期間" reload={reload} />
       </SourceNavigation.Provider>}
     </div>
@@ -515,7 +516,9 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
     }
     saved.query = { analysis: draft, baseline };
     saved.filter = allCohorts;
-    saved.analysis = saved.baseline = saved.focus = undefined;
+    saved.analysis = undefined;
+    saved.baseline = undefined;
+    saved.focus = undefined;
     setQuery(saved.query);
     reload();
   }

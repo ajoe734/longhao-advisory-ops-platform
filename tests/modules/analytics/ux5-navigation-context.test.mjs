@@ -180,3 +180,95 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     assert.equal(reads.find(r => r.path.includes("automatic")).params.period_start, dates[2]);
   });
 }
+
+test("mock mode and applied dates stay local to the entry, ignoring an unsubmitted edit", async t => {
+  const v = await mount(t, respond);
+  const mode = v.find(".analytics select");
+  mode.value = "mock_reconciliation";
+  mode.dispatchEvent(new v.window.Event("change", { bubbles: true }));
+  await delay(0);
+  await v.compare();
+  await until(() => v.find(".analytics-comparison"));
+  await v.setDates(["2026-12-09"]);
+  v.window.location.hash = "/finance/revenue";
+  await until(() => v.find(".analytics table"));
+  assert.equal(v.find(".analytics select").value, "module_data");
+  assert.equal(range(v)[2], "");
+  v.window.history.back();
+  await until(() => v.find(".analytics-comparison"));
+  assert.deepEqual(range(v), dates);
+  assert.equal(v.find(".analytics select").value, "mock_reconciliation");
+  assert.equal(v.reads.filter(r => r.path === "metrics").at(-1).params.mode, "mock_reconciliation");
+});
+
+for (const scenario of ["forbidden", "restricted", "wrong snapshot", "focus moved", "missing source"]) {
+  test("fresh evidence after return: " + scenario, async t => {
+    let returning = false;
+    const gate = Promise.withResolvers();
+    const v = await mount(t, async (r, data) => {
+      if (!returning) return respond(r, data);
+      await gate.promise;
+      if (scenario === "forbidden") return Response.json({}, { status: 403 });
+      const result = respond(r, data, fresh);
+      if (scenario === "restricted") data.metrics.forEach(m => { m.can_drill = false; });
+      if (r.path.includes("automatic")) {
+        if (scenario === "wrong snapshot") result.period.as_of = cutoff;
+        if (scenario === "missing source") result.records[0].sources[0].id = "replacement";
+      }
+      return result;
+    });
+    const start = await leave(v);
+    returning = true;
+    v.window.history.back();
+    await until(() => v.reads.slice(start).some(r => r.path === "metrics"));
+    assert.doesNotMatch(v.text(), /assignment|batch|會員@v1|8 \/ 10/);
+    const identity = v.find(".identity select");
+    if (scenario === "focus moved") identity.focus();
+    gate.resolve();
+    if (scenario === "forbidden" || scenario === "restricted") {
+      await until(() => v.find(scenario === "forbidden" ? ".analytics [role=alert]" : ".analytics-comparison"));
+      assert.doesNotMatch(v.text(), /assignment|batch|會員@v1/);
+      assert.equal(v.reads.slice(start).filter(r => r.path.endsWith("/records")).length, 0);
+      if (scenario === "forbidden") assert.equal(v.reads.slice(start).filter(r => r.path === "metrics").length, 1);
+    } else if (scenario === "wrong snapshot") {
+      await until(() => v.text().includes("快照時間與目前查詢不一致"));
+      assert.equal(v.find(link), null);
+    } else {
+      await until(() => v.find(link));
+      assert.equal(v.window.document.activeElement, scenario === "focus moved" ? identity : v.window.document.body);
+    }
+  });
+}
+
+test("identity switch aborts restored drill and A → B → A never revives the old view", async t => {
+  const gate = Promise.withResolvers();
+  let pending;
+  let returning = false;
+  const v = await mount(t, async (r, data) => {
+    if (returning && r.path.includes("automatic")) {
+      pending = r;
+      await gate.promise;
+    }
+    if (r.actor === "delivery-operator") return data;
+    return respond(r, data);
+  });
+  await leave(v);
+  returning = true;
+  v.window.history.back();
+  await until(() => pending);
+  const identity = v.find(".identity select");
+  for (const actor of ["delivery-operator", "finance-operator"]) {
+    const start = v.reads.length;
+    identity.value = actor;
+    identity.dispatchEvent(new v.window.Event("change", { bubbles: true }));
+    await until(() => v.reads.slice(start).some(r => r.actor === actor && r.path === "metrics") && v.find(".analytics table"));
+    assert.equal(range(v)[2], "");
+    assert.equal(v.find(".analytics-drill"), null);
+    if (actor === "delivery-operator") {
+      assert.ok(pending.signal.aborted);
+      gate.resolve();
+      await delay(30);
+      assert.doesNotMatch(v.text(), /batch|assignment|會員@v1|8 \/ 10/);
+    } else assert.equal(v.find(".analytics select[name=rule]").value, "");
+  }
+});
