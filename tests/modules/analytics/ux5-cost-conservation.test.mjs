@@ -631,10 +631,10 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
   }
 }
 
-function assertDisputed(v) {
+function assertDisputed(v, recognized = "5,800") {
   assert.ok(v.button("重新核對成本"), v.find(".analytics-drill tbody")?.textContent);
   assert.ok(!v.find(".analytics-drill tbody"));
-  assert.equal(v.cells("已認列收入")[0], "5,800");
+  assert.equal(v.cells("已認列收入")[0], recognized);
   assert.deepEqual(v.cells("總服務成本"), Array(4).fill("—"));
   assert.deepEqual(v.cells("服務貢獻"), Array(4).fill("不可計算"));
 }
@@ -900,6 +900,75 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
         assert.equal(v.cells("總服務成本")[0], "800.01");
         assert.equal(v.cells("服務貢獻")[0], "4,999.99");
       });
+    }
+  }
+}
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const observations of [1, 2, null]) {
+    const cases = ["zero duplicate", "zero single", "zero diagnostic"];
+    if (observations !== 1) cases.push("record", "whole", "partial");
+    for (const scenario of cases) {
+      for (const late of [false, true]) {
+        test(`${route} group count limit ${scenario}, observations ${observations}, late finance ${late}`, async t => {
+          const snapshot = structuredClone(finance.otherVersion);
+          const metric = snapshot.overview.metrics.find(m => m.id === "service_cost_per_customer");
+          const guided = metric.groups.find(g => g.key === "guided_member");
+          const zero = scenario.startsWith("zero");
+          const whole = scenario === "whole";
+          if (whole) snapshot.records = structuredClone(allCosts);
+          const page = snapshot.records;
+          const record = page.records.find(r => r.group === guided.key);
+          guided.observations = observations;
+          metric.observations = zero || observations === null ? observations : observations + 2;
+          if (zero) {
+            const data = statement();
+            for (const row of [...data.entries, ...data.allocations]) row.source.at = snapshot.economics.period.as_of;
+            Object.assign(snapshot.economics, data);
+            metric.groups = [guided];
+            guided.numerator = guided.value = record.numerator = "0";
+            record.sources = record.sources.filter(ref => ref.resource === "active_service_customer");
+            assert.ok(record.sources.length);
+            if (scenario !== "zero single") {
+              page.records.push({ ...structuredClone(record), id: "extra",
+                state: scenario === "zero diagnostic" ? "diagnostic" : "observed" });
+              page.total++;
+            }
+          } else record.denominator = scenario === "partial" ? "1" : "3";
+
+          const gate = Promise.withResolvers();
+          if (late) snapshot.waitForFinance = gate.promise;
+          const v = await mount(t, statement(), route, [], snapshot);
+          const ready = () => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === (zero ? "0" : "5,800");
+          const drill = () => v.find(".analytics-drill tbody");
+          const open = () => whole ? v.button("查看每戶服務成本來源")
+            : [...v.window.document.querySelectorAll(".analytics-table li")]
+              .find(li => li.textContent.startsWith("guided_member"))?.querySelector("button");
+          await until(() => open() && (late || ready()));
+          open().click();
+          if (late) await until(drill);
+          gate.resolve();
+          await until(() => ready() && (drill() || v.button("重新核對成本")));
+          if (["record", "whole", "zero duplicate"].includes(scenario)) {
+            assertDisputed(v, zero ? "0" : "5,800");
+            assert.match(v.find(".analytics").textContent, /成本來源不一致/);
+            if (zero) {
+              page.records.pop();
+              page.total--;
+            } else record.denominator = "2";
+            v.button("重新核對成本").click();
+            await until(() => ready() && open());
+            open().click();
+            await until(drill);
+          }
+          assert.ok(!v.button("重新核對成本"));
+          assert.equal(drill().rows.length, page.records.length);
+          assert.match(drill().textContent, zero ? /0 \/ 2/ : scenario === "partial" ? /313\.33 \/ 1/ : /313\.33 \/ 2/);
+          assert.match(v.find(".analytics-table").textContent, zero ? /0 元/ : /156\.665 元/);
+          assert.equal(v.cells("總服務成本")[0], zero ? "50" : "800.01");
+          assert.equal(v.cells("服務貢獻")[0], zero ? "-50" : "4,999.99");
+        });
+      }
     }
   }
 }
