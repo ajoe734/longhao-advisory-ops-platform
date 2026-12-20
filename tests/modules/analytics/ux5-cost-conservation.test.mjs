@@ -996,17 +996,17 @@ class Split(MockFacts):
                     evidence=(e[0], e[2], e[3]))
         b = replace(r, id="guided-b", numerator=Decimal("148.33"), denominator=Decimal(1),
                     evidence=(e[1], *e[4:]))
-        if scenario == "subset":
+        if scenario in ("subset", "subset gap"):
             b = replace(b, detail_roles=frozenset({"service_supervisor"}))
         return replace(data, samples=(*(row for row in data.samples if row != r), a, b),
-                       gaps=("同期有效服務戶待核對。",) if scenario == "gap" else ())
+                       gaps=("同期有效服務戶待核對。",) if scenario in ("gap", "subset gap") else ())
 
 p = PERSONAS_BY_KEY["finance-operator"].principal()
 facts = Split(str(p.tenant_id))
 service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("2026-12-12T10:20:00.123456Z"))
 args = (QUERY["period_start"], QUERY["period_end"], QUERY["mode"], None)
 results = {}
-for scenario in ("full", "subset", "gap"):
+for scenario in ("full", "subset", "gap", "subset gap"):
     results[scenario] = dict(overview=service.view(p, *args), economics=service.economics(p, *args),
         **{key: service.records(p, "service_cost_per_customer", *args, group, 0, 20)
            for key, group in (("group", "guided_member"), ("whole", None))})
@@ -1016,18 +1016,32 @@ print(json.dumps(results))
 for (const route of ["/crm/funnel", "/finance/revenue"]) {
   for (const scope of ["group", "whole"]) {
     for (const late of [false, true]) {
-      for (const scenario of ["full", "subset", "gap", "over", "under", "single over", "single under"]) {
+      for (const scenario of [
+        "full", "subset", "gap", "over", "under", "single over", "single under",
+        "subset unknown", "subset unknown over", "subset both unknown", "subset gap unknown",
+        "subset absent", "subset absent over",
+      ]) {
+        const absent = scenario.startsWith("subset absent");
+        if (absent && scope === "group") continue;
         test(`${route} split costs ${scenario}, ${scope}, late finance ${late}`, async t => {
           const single = scenario.startsWith("single");
-          const data = splitCosts[scenario] ?? splitCosts.full;
+          const subset = scenario.startsWith("subset");
+          const gap = scenario.includes("gap");
+          const data = subset ? splitCosts[gap ? "subset gap" : "subset"] : splitCosts[scenario] ?? splitCosts.full;
           const snapshot = single ? structuredClone(finance.otherVersion)
-            : { overview: data.overview, economics: data.economics, records: structuredClone(data[scope]) };
+            : { overview: structuredClone(data.overview), economics: data.economics, records: structuredClone(data[scope]) };
           if (single && scope === "whole") snapshot.records = structuredClone(allCosts);
+          const metric = snapshot.overview.metrics.find(row => row.id === "service_cost_per_customer");
+          if (absent) metric.groups = metric.groups.filter(row => row.key !== "guided_member");
+          if (scenario.includes("unknown")) {
+            metric.groups.find(row => row.key === "guided_member").observations = null;
+            if (gap || scenario.includes("both")) metric.observations = null;
+          }
           const guided = snapshot.records.records.filter(row => row.group === "guided_member");
-          assert.equal(guided.length, single || scenario === "subset" ? 1 : 2);
+          assert.equal(guided.length, single || subset ? 1 : 2);
           const first = guided[0];
           const original = first.numerator;
-          if (scenario.endsWith("over")) first.numerator = single ? "313.34" : "165.01";
+          if (scenario.endsWith("over")) first.numerator = single || subset ? "313.34" : "165.01";
           if (scenario.endsWith("under")) first.numerator = single ? "313.32" : "164.99";
           const gate = Promise.withResolvers();
           if (late) snapshot.waitForFinance = gate.promise;
@@ -1054,9 +1068,9 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           assert.ok(!v.button("重新核對成本"), "valid detail was rejected");
           assert.equal(drill().rows.length, snapshot.records.records.length);
           assert.match(drill().textContent, single ? /313\.33 \/ 2/ : /165 \/ 1/);
-          if (scenario === "subset") assert.doesNotMatch(drill().textContent, /148\.33 \/ 1/);
+          if (subset) assert.doesNotMatch(drill().textContent, /148\.33 \/ 1/);
           else if (!single) assert.match(drill().textContent, /148\.33 \/ 1/);
-          assert.match(v.find(".analytics-table").textContent, scenario === "gap" ? /同期有效服務戶待核對/ : /156\.665 元/);
+          if (!absent) assert.match(v.find(".analytics-table").textContent, gap ? /同期有效服務戶待核對/ : /156\.665 元/);
           assert.equal(v.cells("總服務成本")[0], "800.01");
           assert.equal(v.cells("服務貢獻")[0], "4,999.99");
         });
