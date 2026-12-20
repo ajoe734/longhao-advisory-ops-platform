@@ -20,8 +20,7 @@ const row = {
   last_lookup: { state: "unknown", unavailable: false, at, provider_ref: null, correlation_id: crypto.randomUUID() },
   responsible_role: null, allowed_actions: ["query_original", "handoff"],
 };
-const newer = { ...row, version: 3, domain_state: "checking",
-  last_lookup: { ...row.last_lookup, state: "succeeded", correlation_id: crypto.randomUUID() } };
+const other = { ...row, id: crypto.randomUUID(), related_id: crypto.randomUUID() };
 const reason = "callback_evidence_required";
 const failure = status => Response.json({}, { status });
 const detail = (value, headers = {}) => Response.json({ timeline: [], ...value },
@@ -48,8 +47,9 @@ async function mount(t) {
     actor_type: "human", authorization: "synthetic-" + key,
   }));
   const posts = [], reads = [];
+  t.after(() => assert.deepEqual(posts, [], "draft navigation must never POST"));
   const model = {
-    items: [row],
+    items: [row, other],
     get: value => detail(value),
     post: () => { throw new TypeError("lost response"); },
   };
@@ -70,6 +70,7 @@ async function mount(t) {
   };
   // jsdom lacks the native modal API. React owns the decisions and navigation.
   window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close ??= function () { this.open = false; };
   window.eval(script);
   const find = selector => window.document.querySelector(selector);
   const button = name => [...window.document.querySelectorAll("button")].find(b => b.textContent === name);
@@ -80,12 +81,23 @@ async function mount(t) {
     find(selector).click();
     await until(() => find(".recovery-facts dd")?.textContent === item.id && text().includes(item.related_id));
   };
+  const decide = async label => {
+    await until(() => find(".provider-recovery dialog[open]"));
+    button(label).click();
+    await until(() => !find(".provider-recovery dialog"));
+  };
+  const keep = async () => {
+    choose(find(field), reason);
+    button("返回佇列").click();
+    await decide("保留草稿並離開");
+    await until(() => !find(".recovery-detail"));
+  };
   const back = async () => {
     button("返回佇列").click();
     await until(() => !find(".recovery-detail"));
   };
   await open();
-  return { window, find, button, text, model, posts, reads, open, back };
+  return { window, find, button, model, posts, reads, open, back, keep, decide };
 }
 
 const field = ".recovery-actions select";
@@ -96,7 +108,94 @@ test("keep and return to the same authorized version without submitting", async 
   await until(() => button("保留草稿並離開") || !find(".recovery-detail"));
   button("保留草稿並離開")?.click();
   await until(() => !find(".recovery-detail"));
+  assert.equal(find(".recovery-link").ownerDocument.activeElement, find(".recovery-link"));
   await open();
   assert.equal(find(field).value, reason);
   assert.equal(posts.length, 0);
 });
+
+test("cancel return keeps the original case and input, discard removes it", async t => {
+  const { find, button, decide, open } = await mount(t);
+  const original = find(field);
+  choose(original, reason);
+  button("返回佇列").click();
+  await decide("取消離開");
+  assert.equal(find(field), original);
+  assert.equal(original.value, reason);
+  button("返回佇列").click();
+  await decide("捨棄草稿並離開");
+  await until(() => !find(".recovery-detail"));
+  await open();
+  assert.equal(find(field).value, "");
+});
+
+test("switch case prompts before reading, keeps each reason in memory only", async t => {
+  const { find, decide, reads, window } = await mount(t);
+  const switchTo = item => find("#recovery-delivery-" + item.id).click();
+  choose(find(field), reason);
+  const before = reads.length;
+  switchTo(other);
+  await decide("取消離開");
+  assert.equal(reads.length, before);
+  assert.equal(find(field).value, reason);
+  switchTo(other);
+  await decide("保留草稿並離開");
+  await until(() => find(".recovery-facts dd")?.textContent === other.id);
+  assert.equal(find(field).value, "");
+  choose(find(field), "domain_follow_up");
+  switchTo(row);
+  await decide("保留草稿並離開");
+  await until(() => find(".recovery-facts dd")?.textContent === row.id);
+  assert.equal(find(field).value, reason);
+  assert.doesNotMatch(JSON.stringify([window.localStorage, window.sessionStorage]), /callback_evidence_required|domain_follow_up/);
+});
+
+test("identity switch drops kept drafts even on switching back", async t => {
+  const { keep, find, reads, open } = await mount(t);
+  await keep();
+  for (const identity of ["two", "one"]) {
+    choose(find(".identity select"), identity);
+    await until(() => reads.at(-1).auth === "synthetic-" + identity);
+    await open();
+    assert.equal(find(field).value, "");
+  }
+});
+
+for (const change of ["version", "related_id", "ETag", "handoff removed", 401, 403, 404]) {
+  test("detail invalidates the draft permanently on " + change, async t => {
+    const { keep, open, find, model, back } = await mount(t);
+    await keep();
+    if (typeof change === "number") model.get = () => failure(change);
+    if (change === "version") model.get = () => detail({ ...row, version: 3 });
+    if (change === "related_id") model.get = () => detail({ ...row, related_id: other.related_id });
+    if (change === "ETag") model.get = () => detail(row, { ETag: '"9"' });
+    if (change === "handoff removed") model.get = () => detail({ ...row, allowed_actions: ["query_original"] });
+    find(".recovery-link").click();
+    await until(() => find(".recovery-detail [role=alert], .recovery-facts"));
+    assert.ok(!find(field)?.value);
+    if (change === "ETag") assert.equal(find(field).disabled, true);
+    else if (change !== "version") assert.equal(find(field), null);
+    await back();
+    model.get = detail;
+    await open();
+    assert.equal(find(field).value, "");
+  });
+}
+
+for (const change of ["queue denial", "queue handoff removed", "queue related_id changed"]) {
+  test(change + " clears active input and prevents restoration after regrant", async t => {
+    const { find, button, model, open } = await mount(t);
+    choose(find(field), reason);
+    if (change === "queue denial") model.list = () => failure(403);
+    else model.items = [change === "queue handoff removed"
+      ? { ...row, allowed_actions: ["query_original"] } : { ...row, related_id: other.related_id }];
+    button("搜尋").click();
+    await until(() => !find(".recovery-detail"));
+    model.list = undefined;
+    model.items = [row];
+    button("搜尋").click();
+    await until(() => find(".recovery-link small")?.textContent === row.id);
+    await open();
+    assert.equal(find(field).value, "");
+  });
+}

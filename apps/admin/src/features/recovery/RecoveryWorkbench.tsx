@@ -65,8 +65,16 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
     else leave();
   }
   useLayoutEffect(() => {
-    if (departure) prompt.current?.showModal();
+    if (departure && prompt.current && !prompt.current.open) prompt.current.showModal();
   }, [departure]);
+  function decide(choice: "cancel" | "discard" | "keep") {
+    if (!departure) return;
+    prompt.current?.close();
+    setDeparture(null);
+    if (choice === "cancel") return;
+    if (choice === "discard") session.drafts.delete(departure.id);
+    departure.leave();
+  }
   const [revision, setRevision] = useState(0);
   const title = useRef<HTMLHeadingElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -261,17 +269,13 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
         returnId.current = rowId(selected);
         setSelected(null);
       })} />}
-    {departure && <dialog ref={prompt} aria-labelledby="handoff-leave" onCancel={() => setDeparture(null)}>
+    {departure && <dialog ref={prompt} aria-labelledby="handoff-leave" onCancel={() => decide("cancel")}>
       <h3 id="handoff-leave">交接原因尚未送出，要保留草稿嗎？</h3>
       <p>草稿只保留在本次登入期間，重新整理網頁後會清除。</p>
       <div className="recovery-actions">
-        <button type="button" onClick={() => setDeparture(null)}>取消離開</button>
-        <button type="button" onClick={() => {
-          session.drafts.delete(departure.id);
-          setDeparture(null);
-          departure.leave();
-        }}>捨棄草稿並離開</button>
-        <button type="button" onClick={() => { setDeparture(null); departure.leave(); }}>保留草稿並離開</button>
+        <button type="button" onClick={() => decide("cancel")}>取消離開</button>
+        <button type="button" onClick={() => decide("discard")}>捨棄草稿並離開</button>
+        <button type="button" onClick={() => decide("keep")}>保留草稿並離開</button>
       </div>
     </dialog>}
   </div>;
