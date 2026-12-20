@@ -155,7 +155,7 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence 
 
 function customerCount(value: string | null) {
   if (!value || !/^\d+(?:\.0{1,6})?$/.test(value)) return null;
-  const count = BigInt(value.split(".")[0]);
+  const count = BigInt(value.replace(/\.0+$/, ""));
   return count > 0n ? count : null;
 }
 
