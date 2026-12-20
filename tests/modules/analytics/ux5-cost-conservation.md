@@ -360,3 +360,23 @@ sed -n '158,174p' tests/modules/analytics/ux5-cost-conservation.md | bash
 修前 56 過、40 敗（valid detail was rejected），退出 1。修後 96 過。兩份 tsc、Vite 8.3.8 write:false（230 模組）、git diff --check 通過。UX5 全套 734 過，含原 10/999、明確零、缺值、戶數、版本與身分切換。單跑專測 554 過，3,447 份回應通過 OpenAPI。修後各命令退出 0、0 敗，各輪皆無取消或略過。
 
 origin/dev `d9154e4e47fe3d465e3457a5e70848abe08d760b` 相對共同基準未改本卡三個路徑。沒有 API、migration、樣式或正式設定變更。VM 未啟動服務或執行瀏覽器、PG、外部驗收。待 Codex 同 SHA 獨審、必要 CI 及合併。正式來源、政策與營運驗收由 UX5-KPI 在 UI-21、UI-30 接回。
+
+## PR #308 Codex 退修｜整體來源涵蓋全部觀測，親帶少一分仍列完整成本
+
+dev 共同基準 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。相鄰候選 `dace785dabdb8857e4681a12b28998743e81e5f7` → `87d1fa5850a0ae9c87adf570e80ccdc7cfaa0056`。新增反例 `78553defc23997cc8b7a24bbb82ca5fac3a4a890` 保留修前 App，修正 `f56ed5806cb28d17e5789ed8bc3e0721c8dfaa44`，此後只補本文。本輪候選 SHA 依本文開頭 git log、PR head 和 handoff 核對。
+
+正式 AnalyticsService.summarize、view 計數後，records 再按角色及分頁取值。OpenAPI AnalyticsMetric 與 AnalyticsGroup 的 observations 各自可為 null。AnalyticsWorkbench.tsx 的 useDrill 先驗快照與來源版本，usePeriod → costConflict 原只看組筆數。這次補上另一個充分條件。當頁 observed 筆數等於父層已知筆數、ID 非空且互異、每筆可歸入已知鏈時，各鏈加總沿用完整組的等值核對。診斷列不計入。授權 total、末頁和單列均不作完整證據。
+
+正式 App/jsdom 在 /crm/funnel、/finance/revenue 點「查看每戶服務成本來源」，各測財務先到與晚到。合成 GET 沿用正式服務資料，將親帶組筆數置 null 或移除親帶組。
+
+| split costs 觸發 | 修前 → 修後 |
+| --- | --- |
+| single unknown under、single absent under，父層三筆且可見三筆，313.32 + 248.35 + 238.33 | 8 例仍顯示錯配明細，沒有重新核對按鈕 → 8 例拒算，改回 313.33 後重新核對並再開可見 313.33 / 2 |
+| unknown under、absent under，父層四筆且可見四筆，164.99 + 148.33 | 8 例同樣漏擋 → 8 例拒算，改回 165 重讀再開可見 165 / 1、148.33 / 1 |
+| 前輪 96 例，含父層四筆僅授權三筆 | 前後全過。子集保留 165 / 1，不顯示 148.33 / 1，超額仍拒算 |
+
+16 例拒算均顯示成本來源不一致、隱藏明細，四欄總服務成本為破折號、貢獻不可計算，保留已認列收入 5,800。重讀恢復總成本 800.01、貢獻 4,999.99。
+
+Node v22.23.5，重跑上一節命令區塊。split costs 修前 96 過、16 敗，退出 1，修後 112 過。兩份 tsc、Vite 8.3.8 write:false（230 模組）、git diff --check 通過。UX5 全套 750 過，涵蓋 10/999、明確零、缺值、獨立觀測、部分頁、診斷、戶數、版本及身分切換。單跑專測 570 過，3,575 份回應通過 OpenAPI。各輪皆 0 略過、0 取消，修後各命令退出 0。
+
+origin/dev `fb1f19634ba237fce4f33bbd133ea158e3d4c856` 相對共同基準未改本卡路徑。無 API、migration、權限、樣式或正式設定變更。VM 未執行瀏覽器、PG 或外部驗收。待 Codex 同 SHA 獨審、必要 CI 及合併。UX5-KPI 在 UI-21、UI-30 接回正式來源、政策和營運驗收。
