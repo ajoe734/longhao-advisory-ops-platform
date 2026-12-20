@@ -169,7 +169,7 @@ export async function viewport(browser, trace, actors, width) {
   const { binding } = trace;
   const context = await browser.newContext({ viewport: { width, height: 900 }, locale: "zh-TW",
     timezoneId: "Asia/Taipei", serviceWorkers: "block", acceptDownloads: false });
-  const check = { width, steps: [], screenshots: {}, read_requests: 0, write_requests: 0, external_requests: 0 };
+  const check = { width, http: [], steps: [], screenshots: {}, read_requests: 0, write_requests: 0, external_requests: 0 };
   trace.checks.push(check);
   let unhealthy = false;
   await context.routeWebSocket("**/*", socket => { check.external_requests++; socket.close(); });
