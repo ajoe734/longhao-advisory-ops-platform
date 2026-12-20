@@ -51,7 +51,7 @@ async function mount(t, route) {
   assert.match(document.body.textContent, /14\/14 模組已載入/);
   assert.equal(requests.length, 1);
   assert.deepEqual(reads, []);
-  assert.match(document.querySelector("main [data-state=loading]")?.textContent ?? "", /工作身分/);
+  assert.match(document.querySelector("main .screen [data-state=loading]")?.textContent ?? "", /工作身分/);
   return { reads, requests };
 }
 
@@ -98,11 +98,11 @@ for (const [route, endpoint] of [
       const state = await mount(t, route);
       await act(async () => { state.requests[0].resolve(response()); });
       assert.deepEqual(state.reads, []);
-      const panel = document.querySelector("main [data-state=failed]");
+      const panel = document.querySelector("main .screen [data-state=failed]");
       assert.match(panel?.textContent ?? "", /IDENTITY_UNAVAILABLE/);
       await act(async () => panel.querySelector("button").click());
       assert.equal(state.requests.length, 2);
-      assert.match(document.querySelector("main [data-state=loading]").textContent, /工作身分/);
+      assert.match(document.querySelector("main .screen [data-state=loading]").textContent, /工作身分/);
       assert.deepEqual(state.reads, []);
       await resolveAndSwitch(state);
     });

@@ -182,9 +182,13 @@ export function App() {
             </section>
           )}
           {(isWorkHome || selected) && (
-            identities === undefined ? <StatePanel kind="loading" title="正在確認工作身分" />
-            : !identity ? <StatePanel kind="failed" title="無法確認工作身分" reference="IDENTITY_UNAVAILABLE" retry={retryIdentity} />
-            : isWorkHome ? (
+            !identity ? (
+              <div className="screen">
+                {identities === undefined
+                  ? <StatePanel kind="loading" title="正在確認工作身分" />
+                  : <StatePanel kind="failed" title="無法確認工作身分" reference="IDENTITY_UNAVAILABLE" retry={retryIdentity} />}
+              </div>
+            ) : isWorkHome ? (
               <CandidateSession.Provider value={candidateSession(identity)}>
                 <Workbench key={identity.key} fetcher={fetcher} identity={identity} />
               </CandidateSession.Provider>
