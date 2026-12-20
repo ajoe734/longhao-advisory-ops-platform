@@ -38,13 +38,13 @@ function useDevIdentity() {
     const controller = new AbortController();
     fetchDevIdentities(controller.signal).then(rows => {
       if (controller.signal.aborted) return;
-      const usable = rows?.filter(row =>
+      const usable = rows?.length && rows.every(row =>
         typeof row?.key === "string" && row.key.trim() &&
         typeof row.actor_id === "string" && row.actor_id.trim() &&
         typeof row.authorization === "string" && row.authorization.trim() &&
         Array.isArray(row.roles)
       );
-      setIdentities(usable?.length ? usable : null);
+      setIdentities(usable ? rows : null);
     }).catch(() => {
       if (!controller.signal.aborted) setIdentities(null);
     });
@@ -113,6 +113,7 @@ export function App() {
               <label className="identity">
                 <span>目前身分（開發環境）</span>
                 <select value={identity?.key ?? ""} onChange={(event) => chooseIdentity(event.target.value)}>
+                  {!identity && <option value="" disabled>請選擇工作身分</option>}
                   {[...new Set(identities.map((row) => row.group))].map((group) => (
                     <optgroup key={group} label={group}>
                       {identities.filter((row) => row.group === group).map((row) => (

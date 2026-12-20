@@ -55,11 +55,56 @@ async function mount(t, route) {
   return { reads, requests };
 }
 
+function persona(key, role, id) {
+  return {
+    key, label: key, group: "測試", roles: [role], actor_type: "human",
+    actor_id: "00000000-0000-4000-8000-00000000000" + id,
+    authorization: "Bearer synthetic-" + key,
+  };
+}
+const service = persona("service-agent", "service_agent", 1);
+const sales = persona("sales", "sales", 2);
+const admin = persona("platform-admin", "platform_admin", 3);
+
 for (const [route, endpoint] of [
   ["/publications/synthetic-id", "/api/v1/publications?limit=50"],
   ["/work", "/api/v1/work-items"],
 ]) {
+  async function resolveAndSwitch({ reads, requests }) {
+    await act(async () => {
+      requests.at(-1).resolve(Response.json({ items: [admin, service, sales] }));
+    });
+    assert.deepEqual(reads, [[endpoint, service.authorization]]);
+    const select = document.querySelector(".identity select");
+    assert.equal(select.value, service.key);
+    await act(async () => {
+      select.value = sales.key;
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    assert.deepEqual(reads, [[endpoint, service.authorization], [endpoint, sales.authorization]]);
+  }
+
   test(route + " waits for identity after readiness", async t => {
-    await mount(t, route);
+    await resolveAndSwitch(await mount(t, route));
   });
+
+  for (const [name, response] of [
+    ["failed", () => new Response(null, { status: 503 })],
+    ["unavailable", () => new Response(null, { status: 404 })],
+    ["empty", () => Response.json({ items: [] })],
+    ["invalid authorization", () => Response.json({ items: [{ ...service, authorization: " " }, admin] })],
+  ]) {
+    test(route + " retries after " + name, async t => {
+      const state = await mount(t, route);
+      await act(async () => { state.requests[0].resolve(response()); });
+      assert.deepEqual(state.reads, []);
+      const panel = document.querySelector("main [data-state=failed]");
+      assert.match(panel?.textContent ?? "", /IDENTITY_UNAVAILABLE/);
+      await act(async () => panel.querySelector("button").click());
+      assert.equal(state.requests.length, 2);
+      assert.match(document.querySelector("main [data-state=loading]").textContent, /工作身分/);
+      assert.deepEqual(state.reads, []);
+      await resolveAndSwitch(state);
+    });
+  }
 }
