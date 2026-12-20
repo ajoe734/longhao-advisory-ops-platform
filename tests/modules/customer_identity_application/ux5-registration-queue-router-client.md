@@ -55,3 +55,17 @@ python3 scripts/validate_contracts.py # C
 本輪 run `codex-20261220T132208Z-e32543b5`。本機與遠端原 head 均為 `a4cbd22b493c67a4013d707444ee98c60912eb31`，未有 PR、候選或分支 CI。合併 base `dac24ebf229b048770623fa69f708bcbf0e7cbbb` 後，實跑及推送 head `bfc340731f20f5eb43494bafd16ed78c0fc9c5f1`。相對 base 僅本卡六檔，`git diff --check origin/dev HEAD` 通過。
 
 沿用上列命令。M 退出 1，128 通過、2 失敗、0 略過。仍只有上列第 40 行多出清單操作及第 47 行預期 404 實得 200。F、N 各退出 0，分別 13、49 通過，均 0 失敗、0 略過。T、C 各退出 0，中央契約數量不變。兩個舊測試仍在 write_scopes 外，待 Supervisor 協調後更新及重跑。未交審。
+
+## 清單與單筆詳情並存復驗
+
+Base `dac24ebf229b048770623fa69f708bcbf0e7cbbb`。在 `c19ef29e66a53502a9b26418710edeea77952b95` 重跑 M 退出 1，128 通過、2 失敗。F、N 各退出 0，分別 13、49 通過，皆 0 略過。T、C 退出 0。另用 Python 讀取 api/openapi.yaml 的 paths，依 x-module=M01 取出 (大寫 HTTP 方法、路徑、operationId) 與 ROUTES 做雙向差集，退出 0。已發布 18 項全部保留，19 條路由中唯一新增項為 GET /legendflow/registrations。
+
+`293cb3cf3d1646200f7df809a1246b2c4c3cdddf` 僅擴充 test_ux5_registration_queue_router_client.py 的 exercise。由標準入口清單首筆 id 查詳情，核對 customer_id、version、event_id、state 與 ETag。換版後舊頁 409，同筆詳情 200、ETag 為 "2" 且事件已更換。P 於提交前同內容退出 0，2 通過。提交後 N 退出 0，49 通過。M 退出 1，128 通過，仍僅上列兩個舊斷言失敗。均 0 略過。未更動產品碼及範圍外測試。
+
+最小重現（沿用上方 PYTHONPATH 和 D）可從 M 單取失敗節點。
+
+```bash
+python3 -m pytest -q --tb=short \
+  "$D/test_contract_worker_http.py::test_all_18_openapi_operations_have_http_routes" \
+  "$D/test_ux5_registration_queue_http.py::test_normal_router_does_not_mount_proposed_get"
+```
