@@ -135,3 +135,206 @@ def fixture_rows(plan):
                 population_sha256=plan["sample_lock"]["population_sha256"], seal_record_id=UUID(int=803),
                 locked_by=pack["prepared_by"], locked_at=pack["ready_at"], pack_sha256=pack["sha256"])
     return population_row, winners, samples, captures, lock
+
+
+OTHER_TENANT = UUID(int=900)
+OTHER_PLAN = UUID(int=901)
+OTHER_SAMPLE = UUID(int=902)
+FOREIGN_ASSET = UUID(int=903)
+FOREIGN_ACTOR = UUID(int=904)
+
+
+def seed(plan, population, samples, lock):
+    tenant = plan["tenant_id"]
+    retention = UUID(int=804)
+    for tid, actors in [(tenant, [plan["lead_id"], plan["reviewer_id"]]), (OTHER_TENANT, [FOREIGN_ACTOR])]:
+        yield insert("core.tenant", dict(id=tid, code=str(tid)))
+        for actor in actors:
+            yield insert("core.actor", dict(tenant_id=tid, id=actor, subject_ref=str(actor),
+                                             actor_type="human", display_label="synthetic"))
+        yield insert("core.retention_policy", dict(tenant_id=tid, id=retention, policy_code="synthetic-audit",
+                                                   policy_version=1, trigger_event="synthetic"))
+    approval_hash = digest(plan["approval"])
+    approval_asset, seal_asset = UUID(int=805), UUID(int=806)
+    for asset, checksum in [
+        (population["manifest_asset_id"], population["manifest_sha256"]),
+        (FOREIGN_ASSET, population["manifest_sha256"]),
+        (approval_asset, approval_hash), (seal_asset, lock["pack_sha256"]),
+        *((s["snapshot_asset_id"], s["source_sha256"]) for s in samples),
+    ]:
+        yield insert("core.object_asset", dict(
+            tenant_id=OTHER_TENANT if asset == FOREIGN_ASSET else tenant, id=asset,
+            storage_key=f"synthetic/{asset}", object_version="1", sha256=checksum, byte_length=1,
+            media_type="application/json", classification="internal", key_ref="synthetic", retention_policy_id=retention,
+        ))
+    for pid in [plan["id"], OTHER_PLAN]:
+        yield insert("internal_audit.plan", dict(
+            tenant_id=tenant, id=pid, version=2, plan_kind=plan["kind"], status="fieldwork",
+            lead_id=plan["lead_id"], reviewer_id=plan["reviewer_id"], period_start=plan["period_start"],
+            period_end=plan["period_end"], scope_sha256=plan["scope_sha256"],
+        ))
+        for item in plan["scopes"]:
+            yield insert("internal_audit.scope", dict(tenant_id=tenant, plan_id=pid,
+                                                      source_type=item["aggregate_type"], subject_id=item["aggregate_id"]))
+        yield insert("internal_audit.record", dict(
+            tenant_id=tenant, plan_id=pid, id=population["approval_record_id"] if pid == plan["id"] else UUID(int=907),
+            kind="approval", actor_id=plan["reviewer_id"], recorded_at=plan["approval"]["at"],
+            document_asset_id=approval_asset, document_sha256=approval_hash,
+        ))
+    # Same source and hash under a different plan. A legacy original has no selection.
+    yield insert("internal_audit.sample", samples[0], plan_id=OTHER_PLAN, id=OTHER_SAMPLE)
+    yield """GRANT USAGE ON SCHEMA internal_audit TO longhao_m14;
+             GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA internal_audit TO longhao_m14;
+             GRANT UPDATE ON internal_audit.plan TO longhao_m14;"""
+    for name in TABLES:
+        # Test-only privileges make mutation attempts reach the triggers.
+        yield f"GRANT UPDATE, DELETE, TRUNCATE ON internal_audit.{name} TO longhao_m14;"
+    yield "SET ROLE longhao_m14;"
+
+
+def cases(*, rls):
+    plan = sealed_plan()
+    population, winners, samples, captures, lock = fixture_rows(plan)
+    tenant = literal(plan["tenant_id"])
+    pid = literal(plan["id"])
+    begin = f"BEGIN; SET LOCAL app.tenant_id = {tenant};"
+    pop = insert("internal_audit.population", population)
+    first, second = [insert("internal_audit.selection", row) for row in winners]
+    original, next_original = [insert("internal_audit.sample", row) for row in samples]
+    capture, next_capture = [insert("internal_audit.sample_capture", row) for row in captures]
+    seal = insert("internal_audit.record", dict(
+        tenant_id=plan["tenant_id"], plan_id=plan["id"], id=lock["seal_record_id"], kind="seal",
+        actor_id=lock["locked_by"], recorded_at=lock["locked_at"], document_asset_id=UUID(int=806),
+        document_sha256=lock["pack_sha256"],
+    ))
+    locked = insert("internal_audit.sample_lock", lock)
+
+    def advance(version, status="fieldwork"):
+        return (f"UPDATE internal_audit.plan SET status='{status}' "
+                f"WHERE tenant_id={tenant} AND id={pid} AND version={version};")
+
+    statements = [ASSERTIONS, *seed(plan, population, samples, lock), begin, advance(2)]
+    for label, change, code in [
+        ("foreign manifest asset", dict(manifest_asset_id=FOREIGN_ASSET), "23503"),
+        ("other plan approval", dict(approval_record_id=UUID(int=907)), "23503"),
+        ("stale selection version", dict(selection_version=2), "23514"),
+        ("wrong as-of", dict(as_of="2000-01-01T00:00:00Z"), "23514"),
+        ("altered scope", dict(scope_json="{}"), "23514"),
+        ("altered manifest digest", dict(manifest_sha256="f" * 64), "23514"),
+        ("unverified declaration", dict(complete=False), "23514"),
+        ("blank source version", dict(source_version=" "), "23514"),
+        ("missing outcome", dict(outcomes=["failed", "success"]), "23514"),
+        ("missing failures", dict(failed_count=0, success_count=2), "23514"),
+        ("missing successes", dict(success_count=0, failed_count=2), "23514"),
+        ("wrong total", dict(population_count=4), "23514"),
+        ("invalid digest", dict(population_sha256="x" * 64), "23514"),
+        ("sample too large", dict(sample_size=4), "23514"),
+        ("invalid method", dict(method="manual"), "23514"),
+        ("blank seed", dict(seed=" "), "23514"),
+    ]:
+        statements.append(reject(label, insert("internal_audit.population", population, **change), code))
+
+    statements += [
+        reject("retroactive proof", insert("internal_audit.population", population, plan_id=OTHER_PLAN,
+                                          approval_record_id=UUID(int=907), selection_version=2),
+               message="pre-existing sample"),
+        reject("missing rank at commit", pop + second + original + capture, message="incomplete initial selection"),
+        reject("missing first original at commit", pop + first + second, message="incomplete initial selection"),
+        pop,
+        reject("duplicate basis", pop, "23505"),
+        reject("other plan selection", insert("internal_audit.selection", winners[0], plan_id=OTHER_PLAN), "23503"),
+        reject("wrong basis version", insert("internal_audit.selection", winners[0], selection_version=4), "23503"),
+        reject("wrong policy size", insert("internal_audit.selection", winners[0], sample_size=3), "23503"),
+        reject("rank outside sample", insert("internal_audit.selection", winners[0], selection_rank=3)),
+        reject("zero event version", insert("internal_audit.selection", winners[0], event_version=0)),
+        first,
+        reject("duplicate rank", insert("internal_audit.selection", winners[1], selection_rank=1), "23505"),
+        reject("duplicate source", insert("internal_audit.selection", winners[0], selection_rank=2,
+                                          source_sha256="b" * 64), "23505"),
+        second, original,
+        reject("other plan sample", insert("internal_audit.sample_capture", captures[0], sample_id=OTHER_SAMPLE), "23503"),
+        reject("incorrect event for sample", insert("internal_audit.sample_capture", captures[1],
+                                                   capture_position=1, sample_id=samples[0]["id"]), "23503"),
+        reject("incorrect capture version", insert("internal_audit.sample_capture", captures[0],
+                                                  selection_version=4), "23503"),
+        reject("incorrect capture hash", insert("internal_audit.sample_capture", captures[0],
+                                               source_sha256="b" * 64), "23503"),
+        reject("capture order gap", insert("internal_audit.sample_capture", captures[0], capture_position=2),
+               message="capture order"),
+        capture, "COMMIT;", begin,
+        verify("first capture committed independently", "SELECT count(*) = 1 FROM internal_audit.sample_capture"),
+        reject("premature lock", advance(3, "evidence_ready") + seal +
+               insert("internal_audit.sample_lock", lock, lock_version=4), "23503"),
+        advance(3),
+        reject("original missing its binding", next_original, message="unbound original"),
+        next_original, next_capture, "COMMIT;", begin, advance(4, "evidence_ready"), seal,
+    ]
+    for label, change, code in [
+        ("foreign actor", dict(locked_by=FOREIGN_ACTOR), "23503"),
+        ("other plan seal", dict(seal_record_id=UUID(int=907)), "23503"),
+        ("approval used as seal", dict(seal_record_id=population["approval_record_id"]), "23514"),
+        ("reviewer used as lead", dict(locked_by=plan["reviewer_id"]), "23514"),
+        ("wrong selection at lock", dict(selection_version=4), "23503"),
+        ("wrong population at lock", dict(population_sha256="f" * 64), "23503"),
+        ("partial lock", dict(sample_size=1), "23503"),
+        ("lock before basis", dict(lock_version=2), "23514"),
+        ("wrong CAS at lock", dict(lock_version=6), "23514"),
+        ("altered pack digest", dict(pack_sha256="f" * 64), "23514"),
+    ]:
+        statements.append(reject(label, insert("internal_audit.sample_lock", lock, **change), code))
+    statements += [locked, reject("duplicate lock", locked, "23505"), "COMMIT;", begin, advance(5, "reported")]
+    statements.extend(readback(plan))
+    for name, row in zip(TABLES, (pop, first, capture, locked), strict=True):
+        table = f"internal_audit.{name}"
+        statements += [
+            verify(f"{name} forced RLS flags",
+                   f"SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='{table}'::regclass"),
+            reject(f"{name} update", f"UPDATE {table} SET selection_version=42", message="append-only evidence"),
+            reject(f"{name} delete", f"DELETE FROM {table}", message="append-only evidence"),
+            reject(f"{name} truncate", f"TRUNCATE {table} CASCADE", message="append-only evidence"),
+        ]
+        if rls:
+            statements += [
+                verify(f"{name} active RLS", f"row_security_active('{table}')"),
+                f"SET LOCAL app.tenant_id = {literal(OTHER_TENANT)};",
+                verify(f"{name} cross-tenant read", f"NOT EXISTS (SELECT FROM {table})"),
+                reject(f"{name} cross-tenant write", row, "42501", "row-level security"),
+                "SET LOCAL app.tenant_id = '';",
+                verify(f"{name} no tenant", f"NOT EXISTS (SELECT FROM {table})"),
+                f"SET LOCAL app.tenant_id = {tenant};",
+            ]
+    return "\n".join([*statements, "COMMIT; RESET ROLE;"])
+
+
+def readback(plan):
+    proof, lock, pack = plan["population"], plan["sample_lock"], plan["evidence_pack"]
+    yield verify("committed population and manifest object", f"""
+        SELECT p.scope_json::jsonb = {literal(json.dumps(proof["scope"]))}::jsonb
+          AND p.tenant_id = {literal(proof["tenant_id"])} AND p.plan_id = {literal(plan["id"])}
+          AND p.as_of = {literal(proof["as_of"])} AND p.scope_sha256 = {literal(proof["scope_sha256"])}
+          AND p.source_version = {literal(proof["source_version"])} AND p.complete
+          AND p.outcomes = {literal(proof["outcomes"])}::text[] AND p.population_count = {proof["count"]}
+          AND (p.denied_count, p.failed_count, p.success_count) = (1, 1, 1)
+          AND p.manifest_sha256 = {literal(digest(proof["manifest"]))} AND a.sha256 = p.manifest_sha256
+        FROM internal_audit.population p JOIN core.object_asset a
+          ON (a.tenant_id,a.id) = (p.tenant_id,p.manifest_asset_id)""")
+    yield verify("frozen policy and ranked event versions", f"""
+        SELECT jsonb_build_object(
+          'lock_version', l.lock_version, 'selection_version', l.selection_version,
+          'population_sha256', l.population_sha256, 'source_ids', array_agg(s.source_event_id ORDER BY s.selection_rank),
+          'policy', jsonb_build_object('method', p.method, 'seed', p.seed, 'size', p.sample_size)
+        ) = {literal(json.dumps(lock))}::jsonb AND bool_and(s.event_version = 1)
+        FROM internal_audit.sample_lock l JOIN internal_audit.population p USING (tenant_id, plan_id, selection_version)
+          JOIN internal_audit.selection s USING (tenant_id, plan_id, selection_version)
+        GROUP BY l.tenant_id,l.plan_id,l.lock_version,p.tenant_id,p.plan_id,p.selection_version""")
+    yield verify("sealed originals in capture order after plan advanced", f"""
+        SELECT l.lock_version = {lock["lock_version"]} AND l.pack_sha256 = {literal(pack["sha256"])}
+          AND l.locked_by = {literal(pack["prepared_by"])} AND l.locked_at = {literal(pack["ready_at"])}
+          AND array_agg(s.id ORDER BY c.capture_position) = {literal(pack["sample_ids"])}::uuid[]
+          AND sum(s.collection_minutes) = {pack["collection_minutes"]}
+          AND array_agg(c.selection_reason ORDER BY c.capture_position)
+              = {literal([s["selection_reason"] for s in plan["samples"]])}::text[]
+        FROM internal_audit.sample_lock l
+          JOIN internal_audit.sample_capture c USING (tenant_id, plan_id, selection_version)
+          JOIN internal_audit.sample s ON (s.tenant_id,s.plan_id,s.id) = (c.tenant_id,c.plan_id,c.sample_id)
+        GROUP BY l.tenant_id,l.plan_id,l.lock_version""")

@@ -42,8 +42,10 @@ def execute(bindir: Path, cases: str, *, standalone: bool) -> None:
             result = subprocess.run(
                 [bindir / program, *args], env=env, input=script, capture_output=True, text=True, check=False,
             )
-            if result.returncode or re.search(r"\b(ERROR|FATAL|PANIC):", result.stderr):
-                raise RuntimeError(f"{program} failed ({result.returncode})\n{result.stderr[-2500:]}")
+            errors = [line for line in result.stderr.splitlines() if re.search(r"\b(ERROR|FATAL|PANIC):", line)]
+            if result.returncode or errors:
+                detail = "\n".join(errors) or result.stderr[-1000:]
+                raise RuntimeError(f"{program} failed ({result.returncode})\n{detail}")
             return result.stderr
 
         run("initdb", "-D", data, "-A", "trust", "-U", "postgres", "-E", "UTF8", "--no-locale")
@@ -52,7 +54,7 @@ def execute(bindir: Path, cases: str, *, standalone: bool) -> None:
             # SQL comments, dollar bodies and transaction boundaries in each file.
             script = "\n\n".join("\n".join(line for line in part.splitlines() if line.strip())
                                   for part in parts) + "\n\n"
-            notices = run("postgres", "--single", "-j", "-D", data, "-c", "exit_on_error=on",
+            notices = run("postgres", "--single", "-j", "-D", data, "-c", "log_min_messages=notice",
                           "-c", "shared_memory_type=mmap", "-c", "dynamic_shared_memory_type=mmap",
                           "postgres", script=script)
         else:
