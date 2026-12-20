@@ -1,3 +1,4 @@
+import { useCostEvidence } from "./AnalyticsCostEvidence";
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
 import { restoreDrill, SourceNavigation, useEntry, useSourceReturn, type Side, type View } from "./AnalyticsViewContext";
 import { useContext, useEffect, useLayoutEffect, useMemo, useState, type FormEvent } from "react";
@@ -19,7 +20,7 @@ export type Metric = Summary & {
 export type Metrics = Envelope & { metrics: Metric[]; can_view_economics: boolean };
 type Source = { module: string; resource: string; id: string; at: string; version: string; link: string | null };
 export type Selection = { metric: Metric; group?: string; offset: number };
-type RecordPage = Envelope & {
+export type RecordPage = Envelope & {
   metric: string; source_version: string;
   records: { id: string; at: string; numerator: Amount; denominator: Amount; group: string | null; state: string; sources: Source[] }[];
   gaps: string[]; total: number; next_offset: number | null;
@@ -182,7 +183,7 @@ function costDisplay<T extends Summary>(row: T, hasGroups: boolean) {
 }
 
 // A revenue gap can legitimately suppress finance totals. Compare available evidence only.
-function costConflict(summary: Metrics, data: Economics, chainTotals: CostEvidence["chainTotals"], page?: RecordPage) {
+function costConflict(summary: Metrics, data: Economics | undefined, chainTotals: CostEvidence["chainTotals"], records: ReadonlyMap<string, RecordPage["records"][number]>) {
   const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
   if (!metric || metric.state === "restricted") return false;
   // All five categories have been verified, even if reported totals disagree.
@@ -191,8 +192,9 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   // finance rows. A partial, multi-sample observation can be independent.
   const allChainsObserved = Object.keys(chainLabels).every(id =>
     metric.groups.some(group => group.key === id && group.state === "complete" && isAmount(group.numerator)));
-  const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
+  const comparable = data && metric.unit === data.currency && ledgerCurrencyMatches(data);
   function conflictsWithChain(key: string, numerator: bigint, coverage: "full" | "subset" | "summary") {
+    if (!data) return false;
     const matches = data.chains.filter(row => row.id === key);
     const chain = matches.length === 1 ? matches[0] : undefined;
     if (chainTotals && Object.hasOwn(chainLabels, key)) {
@@ -210,13 +212,11 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
   if ((metric.state === "complete" && unitCostIssue(metric) === "conflict") || complete.some(group => unitCostIssue(group) === "conflict")) return true;
   // Only the allocated numerator is in cents. A per-customer quotient can be finer.
-  // Groups and pages are separate subsets of the same complete parent.
-  let subsetLimit = allocated;
-  if (metric.state === "complete" && isAmount(metric.numerator)) {
-    const parent = costCents(metric.numerator);
-    if (parent === null || (allocated !== undefined && parent > allocated)) return true;
-    subsetLimit = parent;
-  }
+  // Groups and distinct records are separate subsets of the same complete parent.
+  const parentAmount = metric.state === "complete" && isAmount(metric.numerator)
+    ? costCents(metric.numerator) : undefined;
+  if (parentAmount === null || (allocated !== undefined && parentAmount !== undefined && parentAmount > allocated)) return true;
+  const subsetLimit = parentAmount ?? allocated;
   const parentCount = metric.state === "complete" ? customerCount(metric.denominator) : null;
   let groupCount = 0n;
   let subtotal = 0n;
@@ -232,23 +232,32 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
     if (conflictsWithChain(group.key, numerator, group.observations === 1 ? "full" : "summary")) return true;
   }
 
-  // Both the group and whole-metric drills can return observed chain records
-  // even when a denominator or the summary group is missing.
-  if (page?.metric !== metric.id) return false;
-  // A page may be partial. Only observed rows consume the verified budget,
-  // and an unspecified chain still counts toward the overall upper bound.
-  let pageCount = 0n;
-  let pageTotal = 0n;
+  // Whole-metric and group drills can overlap. Count each observed ID once,
+  // including unassigned costs in the overall upper bound.
+  let observedCount = 0n;
+  let missingCustomerCount = false;
+  let observedTotal = 0n;
   const byChain = new Map<string, { amount: bigint; customers: bigint; rows: number; missingCount: boolean }>();
-  const observed = page.records.filter(record => record.state === "observed");
+  const observed = [...records.values()].filter(record => record.state === "observed");
+  if (metric.observations != null && observed.length > metric.observations) {
+    if (metric.state === "complete") return true;
+    if (metric.state === "segmented") {
+      // Even without group counts, rows in listed complete groups share the
+      // parent limit. Incomplete summaries can omit other groups.
+      const keys = new Set(complete.map(group => group.key));
+      const listed = observed.filter(row => row.group != null && keys.has(row.group));
+      if (listed.length > metric.observations) return true;
+    }
+  }
   for (const record of observed) {
     const count = customerCount(record.denominator);
-    if (count !== null) pageCount += count;
-    if (parentCount !== null && pageCount > parentCount) return true;
+    if (count !== null) observedCount += count;
+    else missingCustomerCount = true;
+    if (parentCount !== null && observedCount > parentCount) return true;
     const numerator = costCents(record.numerator);
     if (numerator === null) return true;
-    pageTotal += numerator;
-    if (subsetLimit !== undefined && pageTotal > subsetLimit) return true;
+    observedTotal += numerator;
+    if (subsetLimit !== undefined && observedTotal > subsetLimit) return true;
     if (record.group) {
       const part = byChain.get(record.group) ?? { amount: 0n, customers: 0n, rows: 0, missingCount: false };
       part.amount += numerator;
@@ -257,7 +266,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       else part.customers += count;
       byChain.set(record.group, part);
     }
-    if (record.sources.some(ref => data.allocations.some(({ source }) =>
+    if (data && record.sources.some(ref => data.allocations.some(({ source }) =>
       traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version))) return true;
   }
   // Parent and group counts precede role filtering. The authorized page total
@@ -265,6 +274,19 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   const fullParent = observed.length === metric.observations &&
     observed.every(row => row.id.trim() && row.group && Object.hasOwn(chainLabels, row.group)) &&
     new Set(observed.map(row => row.id)).size === observed.length;
+  if (fullParent) {
+    if (parentAmount !== undefined && observedTotal !== parentAmount) return true;
+    if (parentCount !== null && !missingCustomerCount && observedCount !== parentCount) return true;
+    // Every declared complete group must account for its rows, even when absent.
+    for (const group of complete) {
+      const part = byChain.get(group.key);
+      if (group.observations != null && (part?.rows ?? 0) !== group.observations) return true;
+      if (part) continue;
+      if (customerCount(group.denominator) !== null) return true;
+      const amount = costCents(group.numerator);
+      if (amount !== null && amount > 0n) return true;
+    }
+  }
   for (const [key, part] of byChain) {
     const group = metric.groups.find(row => row.key === key);
     const expected = group?.observations;
@@ -537,12 +559,15 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
     if ((summary && !selection) || result.kind === "error" ||
         (drill.result.kind === "error" && drill.result.forbidden)) saved[side] = undefined;
   }, [summary, selection, result, drill.result, saved, side]);
+  const evidence = useCostEvidence(summary, drill.result.kind === "ready" ? drill.result.value : undefined);
   const { checked, mismatch, chainTotals } = checkCosts(!!summary?.can_view_economics, economicsResult);
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
-  const conflict = summary && (disputed === summary ||
-    (summary.can_view_economics && economicsResult.kind === "ready" &&
-      costConflict(summary, economicsResult.value, chainTotals, drill.result.kind === "ready" ? drill.result.value : undefined)));
+  // Preserve pending finance reads. A drill-only role can reconcile the
+  // overview and observed rows without ever requesting the ledger.
+  const ledger = summary?.can_view_economics && economicsResult.kind === "ready" ? economicsResult.value : undefined;
+  const conflict = summary && (disputed === summary || evidence.conflict ||
+    (checked !== "pending" && costConflict(summary, ledger, chainTotals, evidence.records)));
   useEffect(() => {
     setDisputed(conflict ? summary : undefined);
     if (conflict && saved[side]?.id === "service_cost_per_customer") saved[side] = undefined;
@@ -581,7 +606,7 @@ function PeriodDetails({ view, reload, label }: { view: PeriodResult; reload: ()
   if (!column || (!selection && !column.data.can_view_economics && !conflict)) return null;
   return <div>
     {label && <h3>{label}來源與勾稽</h3>}
-    {conflict && <div role="alert">成本來源不一致，請重讀摘要與財務資料。
+    {conflict && <div role="alert">{column.data.can_view_economics ? "成本來源不一致，請重讀摘要與財務資料。" : "成本來源不一致，請重讀摘要並核對來源。"}
       <button type="button" onClick={reload}>重新核對成本</button></div>}
     {selection &&
       <DrillRecords {...drill} selected={selection} onSelect={setSelection} />}

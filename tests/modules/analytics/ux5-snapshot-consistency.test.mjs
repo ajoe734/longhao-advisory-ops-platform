@@ -541,7 +541,7 @@ test("a drill-down into one group that answers with another group's records is r
     id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", formula: "已歸集分攤的服務成本 ÷ 同期有效服務戶",
     denominator_label: "各服務鏈的同期有效服務戶", state: "segmented", value: null, numerator: null, denominator: null,
     observations: null, pending: null,
-    groups: [{ key: "guided_member", state: "complete", value: "313.33", numerator: "626.66", denominator: "2", observations: 1, pending: 0, gaps: [] }],
+    groups: [{ key: "guided_member", state: "complete", value: "1", numerator: "2", denominator: "2", observations: 2, pending: 0, gaps: [] }],
   });
   let attempt = 0;
   const seenGroups = [];
