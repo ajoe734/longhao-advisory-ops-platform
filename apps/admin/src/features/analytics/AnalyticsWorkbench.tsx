@@ -72,65 +72,216 @@ function costCents(value: Amount) {
   return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0").slice(0, 2));
 }
 
-function validAllocation(row: Economics["allocations"][number]) {
-  let remaining = costCents(row.source_cost);
-  if (remaining === null || !traceable(row.source) || !row.shares.length) return false;
-  const seen = new Set<string>();
+function verifiedAllocation(row: Economics["allocations"][number]) {
+  const total = costCents(row.source_cost);
+  if (total === null || !Object.hasOwn(costLabels, row.category) || !traceable(row.source) || !row.shares.length) return null;
+  let remaining = total;
+  const shares = new Map<string, bigint>();
   for (const share of row.shares) {
     const cents = costCents(share.amount);
-    if (cents === null || !Object.hasOwn(chainLabels, share.chain) || seen.has(share.chain) ||
-        !Number.isSafeInteger(share.weight) || share.weight <= 0) return false;
-    seen.add(share.chain);
+    if (cents === null || !Object.hasOwn(chainLabels, share.chain) || shares.has(share.chain) ||
+        !Number.isSafeInteger(share.weight) || share.weight <= 0) return null;
+    shares.set(share.chain, cents);
     remaining -= cents;
   }
-  return remaining === 0n;
+  return remaining === 0n ? { total, shares } : null;
 }
 
 function ledgerCurrencyMatches(data: Economics) {
   return data.currency === "TWD" && data.entries.every(row => row.currency === data.currency);
 }
 
-function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
-  if (!authorized) return "unchecked";
-  if (result.kind === "loading") return "pending";
-  if (result.kind === "error") return result.forbidden ? "restricted" : "failed";
+type CostEvidence = { checked: CostCheck; mismatch?: string; chainTotals?: ReadonlyMap<string, bigint> };
+
+function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence {
+  if (!authorized) return { checked: "unchecked" };
+  if (result.kind === "loading") return { checked: "pending" };
+  if (result.kind === "error") return { checked: result.forbidden ? "restricted" : "failed" };
   // A revenue gap also nulls cost totals. Allocations still identify the cost categories.
   const data = result.value;
-  if (!ledgerCurrencyMatches(data) || data.allocations.some(row => row.currency !== data.currency)) return "currencyGap";
-  if (!data.allocations.every(validAllocation)) return "allocationGap";
-  for (const category of Object.keys(costLabels)) {
-    const rows = data.allocations.filter(row => row.category === category);
-    if (!rows.length) return "missing";
-    // A chain may legitimately have no share of a category (e.g. zero online labor).
+  if (!ledgerCurrencyMatches(data) || data.allocations.some(row => row.currency !== data.currency)) return { checked: "currencyGap" };
+  // Only compare reported amounts. An absent share contributes nothing to a
+  // verified category, but an absent display value must stay unavailable.
+  const differs = (value: Amount | undefined, expected: bigint) => isAmount(value) && costCents(value) !== expected;
+  // Duplicate statement rows invalidate the display, not the independent allocation ledger.
+  const duplicate = data.chains.find(({ id }, index) => data.chains.findIndex(row => row.id === id) !== index);
+  const duplicateGap: CostEvidence | undefined = duplicate &&
+    { checked: "allocationGap", mismatch: `${chainLabels[duplicate.id]} · 鏈別重複` };
+  const chainTotals = new Map<string, bigint>();
+  const categories = new Map<string, { total: bigint; shares: Map<string, bigint> }>();
+  const sources = new Set<string>();
+  for (const row of data.allocations) {
+    const allocation = verifiedAllocation(row);
+    if (!allocation) return duplicateGap ?? { checked: "allocationGap" };
+    const key = sourceKey(row.source);
+    if (sources.has(key)) return duplicateGap ?? { checked: "allocationGap", mismatch: `${costLabels[row.category]} · 分攤來源重複` };
+    sources.add(key);
+    const category = categories.get(row.category) ?? { total: 0n, shares: new Map<string, bigint>() };
+    category.total += allocation.total;
+    for (const [id, cents] of allocation.shares) {
+      category.shares.set(id, (category.shares.get(id) ?? 0n) + cents);
+      chainTotals.set(id, (chainTotals.get(id) ?? 0n) + cents);
+    }
+    categories.set(row.category, category);
+  }
+  if (Object.keys(costLabels).some(key => !categories.has(key))) return duplicateGap ?? { checked: "missing" };
+  if (duplicateGap) return { ...duplicateGap, chainTotals };
+  // A ledger gap can disable the statement without invalidating independent
+  // unit-cost observations. Still flag inconsistent figures on the statement.
+  const mismatch = (field: string): CostEvidence => ({
+    checked: data.state === "unavailable" ? "complete" : "allocationGap", mismatch: field, chainTotals,
+  });
+  let grandTotal = 0n;
+  for (const [category, { total: categoryTotal, shares }] of categories) {
+    const label = costLabels[category];
+    grandTotal += categoryTotal;
+    if (differs(data.cost_totals[category], categoryTotal)) return mismatch(`全體 · ${label}`);
     for (const chain of data.chains) {
-      const cost = chain.costs[category];
-      if (isAmount(cost) && costCents(cost) !== 0n &&
-          !rows.some(row => row.shares.some(s => s.chain === chain.id && (costCents(s.amount) ?? 0n) > 0n))) return "allocationGap";
+      if (differs(chain.costs[category], shares.get(chain.id) ?? 0n)) {
+        return mismatch(`${chainLabels[chain.id]} · ${label}`);
+      }
+    }
+  }
+  if (differs(data.total_cost, grandTotal)) return mismatch("全體 · 總服務成本");
+  for (const chain of data.chains) {
+    if (differs(chain.total_cost, chainTotals.get(chain.id) ?? 0n)) {
+      return mismatch(`${chainLabels[chain.id]} · 總服務成本`);
     }
   }
   // An invalid aggregate blocks the cost summary but does not invalidate independent chain amounts.
-  return data.state === "complete" && Object.keys(costLabels).some(key => !isAmount(data.cost_totals[key]))
-    ? "incompleteTotals" : "complete";
+  const incomplete = data.state === "complete" && Object.keys(costLabels).some(key => !isAmount(data.cost_totals[key]));
+  return { checked: incomplete ? "incompleteTotals" : "complete", chainTotals };
 }
 
-// Both adapters emit one observed unit-cost sample per service chain. Compare
-// only available evidence. A revenue gap can legitimately suppress finance totals.
-function costConflict(summary: Metrics, data: Economics, page?: RecordPage) {
+function customerCount(value: string | null) {
+  if (!value || !/^\d+(?:\.0{1,6})?$/.test(value)) return null;
+  const count = BigInt(value.replace(/\.0+$/, ""));
+  return count > 0n ? count : null;
+}
+
+// summarize divides cents by a positive customer count. Compare the wire
+// amount at six decimal places with Decimal's round-half-even, never backfill it.
+function unitCostIssue(row: Summary) {
+  if (row.state !== "complete" && row.state !== "partial") return null;
+  const cents = costCents(row.numerator);
+  const count = customerCount(row.denominator);
+  if (cents === null || !isAmount(row.value) || count === null) return "missing";
+  const micros = cents * 10_000n;
+  const quotient = micros / count;
+  const twiceRemainder = 2n * (micros % count);
+  const roundUp = twiceRemainder > count || (twiceRemainder === count && quotient % 2n === 1n);
+  const [whole, fraction = ""] = row.value.split(".");
+  return BigInt(whole + fraction.padEnd(6, "0")) === quotient + (roundUp ? 1n : 0n) ? null : "conflict";
+}
+
+function costDisplay<T extends Summary>(row: T, hasGroups: boolean) {
+  const issue = unitCostIssue(row);
+  if (!issue) return row;
+  const gap = issue === "missing" ? "每戶服務成本缺少有效的分子、戶數或金額。" : "成本來源不一致，每戶服務成本與分子、戶數不符。";
+  return { ...row, value: null, state: hasGroups ? "segmented" : "unavailable", gaps: [...row.gaps, gap] };
+}
+
+// A revenue gap can legitimately suppress finance totals. Compare available evidence only.
+function costConflict(summary: Metrics, data: Economics, chainTotals: CostEvidence["chainTotals"], page?: RecordPage) {
   const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
-  if (!metric || metric.state === "restricted" || metric.state === "unavailable") return false;
-  return metric.groups.some(group => {
-    if (group.state !== "complete") return false;
-    const total = data.chains.find(chain => chain.id === group.key)?.total_cost;
+  if (!metric || metric.state === "restricted") return false;
+  // All five categories have been verified, even if reported totals disagree.
+  const allocated = chainTotals && [...chainTotals.values()].reduce((sum, amount) => sum + amount, 0n);
+  // Complete segmentation identifies each chain even if revenue gaps suppress
+  // finance rows. A partial, multi-sample observation can be independent.
+  const allChainsObserved = Object.keys(chainLabels).every(id =>
+    metric.groups.some(group => group.key === id && group.state === "complete" && isAmount(group.numerator)));
+  const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
+  function conflictsWithChain(key: string, numerator: bigint, coverage: "full" | "subset" | "summary") {
+    const matches = data.chains.filter(row => row.id === key);
+    const chain = matches.length === 1 ? matches[0] : undefined;
+    if (chainTotals && Object.hasOwn(chainLabels, key)) {
+      // Independent samples may cover less than this chain, never more.
+      const limit = chainTotals.get(key) ?? 0n;
+      const exact = coverage === "full" || (coverage === "summary" &&
+        (data.state === "complete" || allChainsObserved || matches.length > 0));
+      if (exact ? numerator !== limit : numerator > limit) return true;
+    }
+    if (!comparable || !isAmount(chain?.total_cost)) return false;
+    const limit = costCents(chain.total_cost);
+    return limit === null || (coverage === "subset" ? numerator > limit : numerator !== limit);
+  }
+
+  const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
+  if ((metric.state === "complete" && unitCostIssue(metric) === "conflict") || complete.some(group => unitCostIssue(group) === "conflict")) return true;
+  // Only the allocated numerator is in cents. A per-customer quotient can be finer.
+  // Groups and pages are separate subsets of the same complete parent.
+  let subsetLimit = allocated;
+  if (metric.state === "complete" && isAmount(metric.numerator)) {
+    const parent = costCents(metric.numerator);
+    if (parent === null || (allocated !== undefined && parent > allocated)) return true;
+    subsetLimit = parent;
+  }
+  const parentCount = metric.state === "complete" ? customerCount(metric.denominator) : null;
+  let groupCount = 0n;
+  let subtotal = 0n;
+  for (const group of complete) {
+    const count = customerCount(group.denominator);
+    if (count !== null) groupCount += count;
+    if (parentCount !== null && groupCount > parentCount) return true;
+    if (!isAmount(group.numerator)) continue;
     const numerator = costCents(group.numerator);
-    if (isAmount(total) && (numerator === null || numerator !== costCents(total))) return true;
-    if (page?.metric !== metric.id) return false;
-    return page.records.some(record => {
-      if (record.group !== group.key || record.state !== "observed") return false;
-      if (numerator === null || costCents(record.numerator) !== numerator) return true;
-      return record.sources.some(ref => data.allocations.some(({ source }) =>
-        sourceKey(source) === sourceKey(ref) && source.version !== ref.version));
-    });
-  });
+    if (numerator === null) return true;
+    subtotal += numerator;
+    if (subsetLimit !== undefined && subtotal > subsetLimit) return true;
+    if (conflictsWithChain(group.key, numerator, group.observations === 1 ? "full" : "summary")) return true;
+  }
+
+  // Both the group and whole-metric drills can return observed chain records
+  // even when a denominator or the summary group is missing.
+  if (page?.metric !== metric.id) return false;
+  // A page may be partial. Only observed rows consume the verified budget,
+  // and an unspecified chain still counts toward the overall upper bound.
+  let pageCount = 0n;
+  let pageTotal = 0n;
+  const byChain = new Map<string, { amount: bigint; customers: bigint; rows: number; missingCount: boolean }>();
+  const observed = page.records.filter(record => record.state === "observed");
+  for (const record of observed) {
+    const count = customerCount(record.denominator);
+    if (count !== null) pageCount += count;
+    if (parentCount !== null && pageCount > parentCount) return true;
+    const numerator = costCents(record.numerator);
+    if (numerator === null) return true;
+    pageTotal += numerator;
+    if (subsetLimit !== undefined && pageTotal > subsetLimit) return true;
+    if (record.group) {
+      const part = byChain.get(record.group) ?? { amount: 0n, customers: 0n, rows: 0, missingCount: false };
+      part.amount += numerator;
+      part.rows++;
+      if (count === null) part.missingCount = true;
+      else part.customers += count;
+      byChain.set(record.group, part);
+    }
+    if (record.sources.some(ref => data.allocations.some(({ source }) =>
+      traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version))) return true;
+  }
+  // Parent and group counts precede role filtering. The authorized page total
+  // cannot prove coverage, but distinct, attributable observations can.
+  const fullParent = observed.length === metric.observations &&
+    observed.every(row => row.id.trim() && row.group && Object.hasOwn(chainLabels, row.group)) &&
+    new Set(observed.map(row => row.id)).size === observed.length;
+  for (const [key, part] of byChain) {
+    const group = metric.groups.find(row => row.key === key);
+    const expected = group?.observations;
+    const full = part.rows === expected || fullParent;
+    if (expected != null && part.rows > expected) return true;
+    if (group && complete.includes(group)) {
+      const customers = customerCount(group.denominator);
+      if (customers !== null && (part.customers > customers ||
+          (full && !part.missingCount && part.customers !== customers))) return true;
+      if (isAmount(group.numerator)) {
+        const limit = costCents(group.numerator);
+        if (limit === null || (full ? part.amount !== limit : part.amount > limit)) return true;
+      }
+    }
+    if (conflictsWithChain(key, part.amount, full ? "full" : "subset")) return true;
+  }
+  return false;
 }
 
 // domain.wire emits up to six fractional digits. Parse the offset on whole seconds
@@ -284,7 +435,7 @@ function DrillRecords({ result, onRetry, selected, onSelect }: {
   </section>;
 }
 
-function summarizeEconomics(data: Economics, costs: CostCheck) {
+function summarizeEconomics(data: Economics, costs: CostCheck, mismatch?: string) {
   const state = costs === "complete" || costs === "incompleteTotals" ? data.state : costs;
   // Zero revenue still requires a ledger entry for that chain. Never infer or recompute amounts.
   function hasRecognition(id: string) {
@@ -303,7 +454,8 @@ function summarizeEconomics(data: Economics, costs: CostCheck) {
       chain.flows.recognized, hasRecognition(chain.id), chain.contribution) })),
   ];
   const incomplete = contributions.some(item => item.value === null);
-  const status = state === "complete" && incomplete ? "部分貢獻不可計算" : labels[state];
+  const status = mismatch ? `不可計算（分攤金額不一致：${mismatch}）`
+    : state === "complete" && incomplete ? "部分貢獻不可計算" : labels[state];
   const gap = costs === "incompleteTotals" ? labels.missing : state !== "complete" || incomplete ? status : null;
   return { state, contributions, status, gap };
 }
@@ -320,31 +472,31 @@ function ServiceEconomics({ view }: { view: PeriodResult }) {
     <Gaps gaps={data.gaps} />
     <div className="analytics-table"><table>
       <thead><tr><th scope="col">項目</th><th scope="col">全體</th>
-        {data.chains.map((chain) => <th scope="col" key={chain.id}>{chainLabels[chain.id]}</th>)}</tr></thead>
+        {data.chains.map((chain, index) => <th scope="col" key={index}>{chainLabels[chain.id]}</th>)}</tr></thead>
       <tbody>
         {Object.entries(flowLabels).map(([key, label]) => <tr key={key}>
           <th scope="row">{label}</th><td>{amount(ledgerVerified ? data.consolidated[key] : null)}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(ledgerVerified ? chain.flows[key] : null)}</td>)}
+          {data.chains.map((chain, index) => <td key={index}>{amount(ledgerVerified ? chain.flows[key] : null)}</td>)}
         </tr>)}
         {Object.entries(costLabels).map(([key, label]) => <tr key={key}>
           <th scope="row">{label}</th><td>{amount(trusted(state, data.cost_totals[key]))}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.costs[key]))}</td>)}
+          {data.chains.map((chain, index) => <td key={index}>{amount(trusted(state, chain.costs[key]))}</td>)}
         </tr>)}
         <tr><th scope="row">總服務成本</th><td>{amount(trusted(state, data.total_cost))}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.total_cost))}</td>)}</tr>
+          {data.chains.map((chain, index) => <td key={index}>{amount(trusted(state, chain.total_cost))}</td>)}</tr>
         <tr><th scope="row">服務貢獻</th>
-          {contributions.map(({ id, value }) => <td key={id}>{value ?? labels.unavailable}</td>)}</tr>
+          {contributions.map(({ value }, index) => <td key={index}>{value ?? labels.unavailable}</td>)}</tr>
       </tbody>
     </table></div>
     <details><summary>財務紀錄與分攤依據</summary>
       {data.entries.length === 0 ? <p>沒有可用財務紀錄。</p> : <ul>{data.entries.map((entry) => <li key={entry.kind + entry.source.id}>
         {flowLabels[entry.kind]} {entry.chain ? chainLabels[entry.chain] : "待歸屬"} {amount(entry.amount)} {entry.currency.trim() || "幣別待確認"} · <SourceRef source={entry.source} />
       </li>)}</ul>}
-      {data.allocations.map((allocation) => <section key={sourceKey(allocation.source)}>
+      {data.allocations.map((allocation, index) => <section key={index}>
         <h4>{costLabels[allocation.category]} {amount(allocation.source_cost)} {allocation.currency.trim() || "幣別待確認"}</h4>
         {!allocation.source.id.trim() && <p>缺少分攤來源識別碼。</p>}
         {!allocation.source.version.trim() && <p>缺少分攤來源版本。</p>}
-        {traceable(allocation.source) && !validAllocation(allocation) && <p>分攤金額、分鏈或權重無法核對。</p>}
+        {traceable(allocation.source) && !verifiedAllocation(allocation) && <p>分攤金額、分鏈或權重無法核對。</p>}
         <SourceRef source={allocation.source} />
         <ul>{allocation.shares.map((share, index) => <li key={index}>{chainLabels[share.chain]}：{amount(share.amount)}，權重 {share.weight}</li>)}</ul>
       </section>)}
@@ -385,21 +537,37 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
     if ((summary && !selection) || result.kind === "error" ||
         (drill.result.kind === "error" && drill.result.forbidden)) saved[side] = undefined;
   }, [summary, selection, result, drill.result, saved, side]);
-  const checked = checkCosts(!!summary?.can_view_economics, economicsResult);
+  const { checked, mismatch, chainTotals } = checkCosts(!!summary?.can_view_economics, economicsResult);
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
   const conflict = summary && (disputed === summary ||
-    ((checked === "complete" || checked === "incompleteTotals") && economicsResult.kind === "ready" &&
-      costConflict(summary, economicsResult.value, drill.result.kind === "ready" ? drill.result.value : undefined)));
+    (summary.can_view_economics && economicsResult.kind === "ready" &&
+      costConflict(summary, economicsResult.value, chainTotals, drill.result.kind === "ready" ? drill.result.value : undefined)));
   useEffect(() => {
     setDisputed(conflict ? summary : undefined);
     if (conflict && saved[side]?.id === "service_cost_per_customer") saved[side] = undefined;
   }, [conflict, summary, saved, side]);
   const costs = conflict ? "conflict" : checked;
+  const statementCosts = checked === "missing" || checked === "allocationGap" ? checked : costs;
+  const economics = economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, statementCosts, mismatch) : undefined;
+  // Conflict disables the drill. Keep the statement's field-level reason visible alongside it.
+  const allocationGap = conflict && statementCosts !== costs ? economics?.gap : null;
+  // Keep the original evidence for drill and ledger checks. Suppress only
+  // unsupported KPI values, leaving independently verified siblings visible.
+  const display = summary && {
+    ...summary,
+    metrics: summary.metrics.map(metric => {
+      if (metric.id !== "service_cost_per_customer" || metric.state === "restricted" || metric.state === "unavailable") return metric;
+      const parent = costDisplay(metric, metric.groups.length > 0);
+      return {
+        ...parent, groups: metric.groups.map(group => costDisplay(group, false)),
+        gaps: allocationGap ? [...parent.gaps, allocationGap] : parent.gaps,
+      };
+    }),
+  };
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
   return {
-    economics: economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, costs) : undefined,
-    result, column: summary && { data: summary, costs, onSelect: setSelection },
+    economics, result, column: display && { data: display, costs, onSelect: setSelection },
     selection: showDrill, setSelection, drill, conflict, costs, economicsResult,
     retryEconomics: () => setEconRetry(n => n + 1),
   };
@@ -433,7 +601,8 @@ function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: type
   const current = analysis.column;
   // Only the first overview chooses the server cutoff. Every other GET is pinned
   // to it, even when the response uses an equivalent timezone offset.
-  const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!current, saved, "baseline", current?.data);
+  const anchor = analysis.result.kind === "ready" ? analysis.result.value : undefined;
+  const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!anchor, saved, "baseline", anchor);
   const previous = baseline.column;
   const restore = useSourceReturn(saved, layoutSettled(analysis) &&
     (!current || !query.baseline || layoutSettled(baseline)));
