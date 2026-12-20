@@ -33,3 +33,27 @@ git diff --check origin/dev...HEAD
 | 候選審查及 CI | PR 與 candidate lifecycle | 交接後由 Codex 及 GitHub bus 核對同一 SHA | 以 handoff 為準 | 獨審、CI、合併及母卡外部驗收待辦 |
 
 VM 未啟動服務、瀏覽器或 Compose。未使用擷取函式作驗收。正式成本來源、政策版本 TBD 與營運簽核仍由 UX5-KPI 跟進。
+
+## PR #308 首輪退修與再驗
+
+Codex 唯讀退修的候選為 `5cdc1fe5f69e32119dce96fd41c3d870358ab412`，本輪 dev 基底仍為 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。下表使用上方命令 A、C、同一 Node 與環境，兩入口都走正式 App、身分選擇及工作台，僅以合成 GET 代替 HTTP。A 的窄測在 `--test` 後加入 `--test-name-pattern='表列模式'`。
+
+只補測試的 `6bb2fe34df9002edac66e901c0940bb489966ada` 執行 A 退出 1，18 過、8 敗、0 略過。每個反例在兩入口各失敗一次。另於修後發現整列省略的邊界，先以 `6aa159ac011c990cf1160628d038f768b53d6f86` 重現。最終程式與專測版本為 `a7b484f7d1b8bcb994196c0987f62eec2d5899b8`，其後僅提交本證據，交審 SHA 依 handoff 與 PR head。
+
+| 情境與窄測模式 | 正式依據與修改 | 修前 → 修後 | 窄測結果 |
+| --- | --- | --- | --- |
+| ① `duplicate chain\|reordered` | AnalyticsEconomics.chains 允許最多三列。checkCosts 先以鏈 ID 建立 chainTotals，拒絕重複鍵。ServiceEconomics 以列序區隔重複欄位 | 全體 50，鏈列 50、50、0 → 成本全遮、貢獻不可計算，資料缺口指出線上訂閱鏈別重複。換序仍呈現 -50、0、0、-50 | c05a426efb6be5c73af7571b23e3e4621e0a7a93，4 過，退出 0 |
+| ② `duplicate source\|distinct sources` | service.py 的 _source_key、period_costs 依 module/resource/id 辨識單據。checkCosts 累加前查 sourceKey | 同單重送顯示 60、-60 → 指出共用研究分攤來源重複，不補算 50。不同單據仍接受 60、-60 | c17b5d5c0ce5124bcaf30775a0ddb7474cb2c179，4 過，退出 0 |
+| ③ `group numerator` | module_facts.py 的 _unit_cost 每鏈一筆觀測。usePeriod 將 checkCosts 已驗的分攤合計（單位為分）傳給 costConflict，沿用來源衝突狀態 | unavailable 且鏈列誤報 4995，或線上總額與貢獻為 null，兩者分攤均僅 50。原顯示 2,497.5 元 → 提示成本來源不一致，已驗收入 0 保留。僅缺收入仍可顯示 25 元 | b868f50e61b1b54b768ca73ca80620b45dbcf40e，6 過，退出 0。C 206 過 |
+| ③ 延伸 `without finance rows` | chains 為空時仍比對已知鏈的單筆觀測。無對應財務列且為多筆觀測時，沿用既有獨立群組語義 | 6aa159ac 兩例仍顯示 2,497.5 元，退出 1 → 兩例均拒算，總表缺值維持 — | 最終 A 28 過、0 敗、0 略過，退出 0 |
+
+最終 A 包括原 10/999、明確零、缺欄、換身分及重讀恢復。另從 tests/modules/analytics 以 `node --input-type=module --test-name-pattern='duplicate|distinct sources|reordered|group numerator|without finance rows'` 讀入專測，在記憶體攔取 Response.json 的 period 回應，逐行傳入 `python3 tests/modules/analytics/test_ux5_snapshot_consistency.py`。16 例通過，32 份 Overview/Economics 回應均回傳空錯誤陣列，退出 0。無契約或 migration 變動。
+
+最終 C 208 過、0 敗、0 略過，退出 0。以下兩個 TypeScript 專案、Vite 8.3.8 記憶體建置與差異檢查均退出 0。
+
+```sh
+(cd apps/admin && node_modules/.bin/tsc -p tsconfig.app.json --noEmit && node_modules/.bin/tsc -p tsconfig.node.json --noEmit && node --input-type=module -e 'import {build} from "vite"; await build({build:{write:false}})')
+git diff --check origin/dev...HEAD
+```
+
+未啟動瀏覽器、伺服器或 PG，未操作外部系統。新候選獨審、必要 CI、合併由既有流程追蹤。UX5-KPI 外驗與正式成本政策 TBD 維持原卡。
