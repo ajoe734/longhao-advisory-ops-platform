@@ -1,8 +1,20 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
+import { M11ApiError } from "./api";
 import type { MaintenanceAssignment, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 const assignmentKey = (row: MaintenanceAssignment) => `${row.tenant_id}:${row.customer_id}:${row.id}`;
+
+type ReleaseState =
+  | { kind: "pending"; version: number }
+  | { kind: "unconfirmed"; version: number }
+  | { kind: "conflict"; version: number; currentVersion?: number; reference: string };
+
+function blocksRelease(request: ReleaseState | undefined, version: number) {
+  if (!request) return false;
+  if (request.kind === "pending" || version <= request.version) return true;
+  return request.kind === "conflict" && request.currentVersion !== undefined && version < request.currentVersion;
+}
 
 export function MaintenanceTimeline({ state, onRelease, onReload }: {
   state: ViewState<MaintenanceAssignment[]>;
@@ -11,9 +23,9 @@ export function MaintenanceTimeline({ state, onRelease, onReload }: {
 }) {
   // Reading history can replace every row while a release is still running.
   // Lock before invoking the callback, independently of React commits and ETags.
-  const active = useRef(new Map<string, number>());
-  const [pending, setPending] = useState<ReadonlyMap<string, number>>(() => new Map());
-  useEffect(() => {
+  const active = useRef(new Map<string, ReleaseState>());
+  const [releases, setReleases] = useState<ReadonlyMap<string, ReleaseState>>(() => new Map());
+  useLayoutEffect(() => {
     const requests = active.current;
     return () => requests.clear();
   }, []);
@@ -21,14 +33,25 @@ export function MaintenanceTimeline({ state, onRelease, onReload }: {
   async function release(row: MaintenanceAssignment) {
     const key = assignmentKey(row);
     const requests = active.current;
-    if (requests.has(key)) return;
-    requests.set(key, row.version);
-    setPending(new Map(requests));
+    if (blocksRelease(requests.get(key), row.version)) return;
+    const request = { kind: "pending" as const, version: row.version };
+    requests.set(key, request);
+    setReleases(new Map(requests));
     try {
       await onRelease(row.id, `"${row.version}"`);
-    } finally {
-      if (requests.delete(key)) setPending(new Map(requests));
+      if (requests.get(key) !== request) return;
+      requests.delete(key);
+    } catch (failure) {
+      if (requests.get(key) !== request) return;
+      // A retry can unmount every row. Keep the rejected version fenced even
+      // when the next read fails or returns the same allowed_actions.
+      const problem = failure instanceof M11ApiError ? failure.problem : undefined;
+      requests.set(key, problem?.status === 412 ? {
+        kind: "conflict", version: row.version, currentVersion: problem.current_version ?? undefined,
+        reference: `${problem.code}（${problem.correlation_id}）`,
+      } : { kind: "unconfirmed", version: row.version });
     }
+    setReleases(new Map(requests));
   }
 
   if (state.kind === "loading") return <p role="status">維護責任時間軸載入中…</p>;
@@ -54,9 +77,9 @@ export function MaintenanceTimeline({ state, onRelease, onReload }: {
           <small>{row.valid_from} ～ {row.valid_until ?? "進行中"}</small>
           <small>此筆計獎歸屬不因後續移交改變——commission_entitlement_granted: {String(row.commission_entitlement_granted)}</small>
           {row.state === "active" && <ReleaseAction
-            key={row.version}
+            version={row.version}
             allowed={state.kind === "ready" && isAllowed(row.allowed_actions, "release_maintenance_owner")}
-            pendingVersion={pending.get(assignmentKey(row))}
+            request={releases.get(assignmentKey(row))}
             onSubmit={() => release(row)}
             onReload={onReload}
           />}
@@ -66,32 +89,30 @@ export function MaintenanceTimeline({ state, onRelease, onReload }: {
   </section>;
 }
 
-// Only this displayed assignment/version may show a rejected callback's warning.
-// The screen handles HTTP errors itself, so resolution never implies success.
-function ReleaseAction({ allowed, pendingVersion, onSubmit, onReload }: {
+function ReleaseAction({ allowed, version, request, onSubmit, onReload }: {
   allowed: boolean;
-  pendingVersion?: number;
+  version: number;
+  request?: ReleaseState;
   onSubmit: () => Promise<void>;
   onReload: () => void;
 }) {
-  const [unconfirmed, setUnconfirmed] = useState(false);
-  const disabled = !allowed || pendingVersion !== undefined || unconfirmed;
-  async function submit() {
-    if (disabled) return;
-    try {
-      await onSubmit();
-    } catch {
-      setUnconfirmed(true);
-    }
-  }
+  const blocked = blocksRelease(request, version);
 
   return <>
-    <button type="button" disabled={disabled} onClick={submit}
+    <button type="button" disabled={!allowed || blocked} onClick={onSubmit}
       title={!allowed ? "目前狀態或權限不可釋出" : undefined}>釋出維護關係</button>
-    {pendingVersion !== undefined && <span role="status">釋出處理中（送出版本 {pendingVersion}）</span>}
-    {allowed && unconfirmed && <span role="alert">
+    {request?.kind === "pending" && <span role="status">釋出處理中（送出版本 {request.version}）</span>}
+    {allowed && blocked && request?.kind === "conflict" && <p role="alert" className="action-error">
+      維護歸屬已更新。送出版本 {request.version}，{request.currentVersion === undefined
+        ? "請重載確認目前版本" : `伺服器版本 ${request.currentVersion}`}。{request.reference}
+      <button type="button" onClick={onReload}>重載與檢視差異</button>
+    </p>}
+    {allowed && blocked && request?.kind === "unconfirmed" && <span role="alert">
       尚未確認釋出結果，請重新整理時間軸核對。
       <button type="button" onClick={onReload}>重新整理</button>
+    </span>}
+    {!blocked && request?.kind === "conflict" && <span role="status">
+      送出版本 {request.version}，重讀版本 {version}。{allowed ? "請核對變更後再決定是否釋出。" : "目前不可釋出。"}
     </span>}
   </>;
 }
