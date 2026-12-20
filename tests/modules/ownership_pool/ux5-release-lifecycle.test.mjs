@@ -438,3 +438,56 @@ for (const [id, status] of [["P1", 412], ["P2", 201]]) {
     assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(second)]);
   });
 }
+
+test("R1 a rejected 412 callback keeps stale reads locked until the indicated version and grant arrive", async t => {
+  const send = t.mock.fn(async () => {}), reload = t.mock.fn();
+  send.mock.mockImplementationOnce(async () => {
+    throw new M11ApiError({ ...problem, status: 412, code: "stale_version", current_version: 5, correlation_id: "conflict-a" });
+  });
+  const render = timeline(t, send, reload);
+  render(ready());
+  await act(async () => release().click());
+  assert.match(main.querySelector('[role="alert"]').textContent, /版本 3.*版本 5/);
+  assert.match(main.textContent, /stale_version.*conflict-a/);
+  assert.doesNotMatch(main.textContent, /private detail|成功|尚未確認/);
+  for (const version of [3, 4]) {
+    assert.ok(release().disabled);
+    act(() => release().click());
+    act(() => button("重載與檢視差異").click());
+    render({ kind: "loading" });
+    render(ready({ ...first, version: version + 1, allowed_actions: version === 4 ? [] : first.allowed_actions }));
+  }
+  assert.ok(release().disabled);
+  assert.equal(reload.mock.callCount(), 2);
+  assert.equal(send.mock.callCount(), 1);
+  render(ready({ ...first, version: 6 }));
+  assert.ok(!release().disabled);
+  assert.equal(main.querySelector('[role="alert"]'), null);
+  await act(async () => release().click());
+  assert.deepEqual(send.mock.calls.map(call => call.arguments), [[first.id, '"3"'], [first.id, '"6"']]);
+});
+
+test("R2 an unknown release survives a failed read and an unchanged authorized version", async t => {
+  const send = t.mock.fn(async () => { throw new Error("private detail"); });
+  const reload = t.mock.fn();
+  const render = timeline(t, send, reload);
+  render(ready());
+  await act(async () => release().click());
+  act(() => button("重新整理").click());
+  render({ kind: "loading" });
+  render(failedState(new M11ApiError(problem)));
+  act(() => button("重試").click());
+  render({ kind: "loading" });
+  render(ready());
+  assert.ok(release().disabled);
+  act(() => release().click());
+  assert.match(main.textContent, /尚未確認/);
+  assert.doesNotMatch(main.textContent, /private detail|成功/);
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(reload.mock.callCount(), 2);
+  render(ready(second));
+  assert.ok(!release().disabled);
+  assert.doesNotMatch(main.textContent, /尚未確認/);
+  render(ready({ ...first, version: 4 }));
+  assert.ok(!release().disabled);
+});
