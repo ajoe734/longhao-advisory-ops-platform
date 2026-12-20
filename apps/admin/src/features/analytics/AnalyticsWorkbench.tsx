@@ -239,7 +239,16 @@ function costConflict(summary: Metrics, data: Economics | undefined, chainTotals
   let observedTotal = 0n;
   const byChain = new Map<string, { amount: bigint; customers: bigint; rows: number; missingCount: boolean }>();
   const observed = [...records.values()].filter(record => record.state === "observed");
-  if (metric.state === "complete" && metric.observations != null && observed.length > metric.observations) return true;
+  if (metric.observations != null && observed.length > metric.observations) {
+    if (metric.state === "complete") return true;
+    if (metric.state === "segmented") {
+      // Even without group counts, rows in listed complete groups share the
+      // parent limit. Incomplete summaries can omit other groups.
+      const keys = new Set(complete.map(group => group.key));
+      const listed = observed.filter(row => row.group != null && keys.has(row.group));
+      if (listed.length > metric.observations) return true;
+    }
+  }
   for (const record of observed) {
     const count = customerCount(record.denominator);
     if (count !== null) observedCount += count;
