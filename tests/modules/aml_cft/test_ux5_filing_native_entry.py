@@ -31,7 +31,9 @@ def test_native_filing_entry(entry, method):
         response = entry.client.post(entry.url, headers=headers, json=entry.draft)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    assert entry.repository.snapshot().audit_events[-1].correlation_id == response.headers["x-correlation-id"]
+    action = "m04.get_aml_filing" if method == "GET" else "m04.draft_aml_filing"
+    record, = [row for row in entry.repository.snapshot().audit_events if row.action == action]
+    assert record.correlation_id == response.headers["x-correlation-id"]
 
 
 def test_native_recovery_and_correction(entry, schemas):
@@ -59,6 +61,8 @@ def test_native_recovery_and_correction(entry, schemas):
         correlation = response.headers["x-correlation-id"]
         assert UUID(correlation) != UUID(client_id)
         records = entry.repository.snapshot().audit_events[before:]
+        # POST also ticks the synthetic world and audits unrelated screening work.
+        records = [record for record in records if "filing" in record.action]
         assert [record.correlation_id for record in records] == [correlation] * audits
         data = response.json()
         if status >= 400:
