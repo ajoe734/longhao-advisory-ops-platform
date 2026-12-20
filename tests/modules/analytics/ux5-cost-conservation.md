@@ -103,3 +103,10 @@ node --test --test-name-pattern='gap with' tests/modules/analytics/ux5-cost-cons
 最終 C 262 過、0 敗、0 略過，退出 0。涵蓋原 10/999、零值與缺值、獨立多筆觀測、非成本下鑽、重讀及身分切換。沿用上輪 node --input-type=module -e 動態載入 A 的 Response.json 驗證方式，82 過、0 敗、0 略過，383 份回應逐行經 test_ux5_snapshot_consistency.py 通過 OpenAPI，退出 0。兩個 tsc --noEmit、Vite 8.3.8 write:false 與 git diff --check origin/dev...HEAD 均退出 0。候選最後只加本段，完整 SHA 依本文頂端 git log 指令及 PR #308 handoff 核對。
 
 未改 API、migration、授權、樣式或設定。依 VM 限制未啟動服務、瀏覽器或 PG。Codex 同候選獨審、必要 CI 及合併待候選流程，UX5-KPI 的正式來源、政策與外部驗收仍由原卡接回。
+
+## PR #308 Codex 退修，分鏈一分差額及清冊重複時的唯一鏈列
+
+相鄰候選 9df24e1b676a7dce77e6ea3ac365b15f352ed41a → 3a76e49a48afa98dc6b104aacfd66411bd1851c4，dev 8f285fc20206c17a30b2dbddb85ffe47ddc134f4。先以同名專測 mount 正式 App，兩入口、合成 finance-operator GET。
+
+1. finance.otherVersion 省略親帶認列及鏈列，三組完整時將親帶 313.33 加減一分，或再省略線上並由線上挪一分給親帶。module_facts.py、mock_facts.py 的 Sample 與 service.py 的 summarize、economics 共用按鏈分攤。AnalyticsWorkbench.tsx 的 usePeriod → costConflict 在 unavailable 缺列且 observations 為 2 或 null 時只限全體上界。應按已驗清冊比完整三組，保留單獨多筆觀測和缺列。
+2. 重複非親帶鏈或來源，親帶摘要與明細同步換 revised，labor-v7 版本相同。checkCosts 提前返回令 costConflict 略過唯一的親帶 313.33，AnalyticsComparison.tsx Source 仍可開啟 323.33 / 2。只比同幣別唯一列，保留重複原因與重讀。

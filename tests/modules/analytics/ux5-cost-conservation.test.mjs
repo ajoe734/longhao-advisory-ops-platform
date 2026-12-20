@@ -329,33 +329,47 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       });
     }
 
-    test(route + " revenue gap omitted guided chain, observations " + count, async t => {
-      const snapshot = structuredClone(finance.otherVersion);
-      const data = snapshot.economics;
-      data.state = "unavailable";
-      data.gaps = ["缺少收入認列證據"];
-      data.entries = data.entries.filter(row => row.chain !== "guided_member" || row.kind !== "recognized");
-      data.chains = data.chains.filter(row => row.id !== "guided_member");
-      data.consolidated.recognized = "2400";
-      data.cost_totals = costs(null);
-      data.total_cost = data.contribution = null;
-      for (const chain of data.chains) {
-        chain.costs = costs(null);
-        chain.total_cost = chain.contribution = null;
-      }
-      const metric = snapshot.overview.metrics.find(row => row.id === "service_cost_per_customer");
-      const group = metric.groups.find(row => row.key === "guided_member");
-      Object.assign(group, { numerator: "4995", value: "2497.5", observations: count });
-      metric.observations = count === null ? null : 4;
-      const v = await mount(t, statement(), route, [], snapshot);
-      await until(() => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "2,400");
-      assert.doesNotMatch(v.find(".analytics table").textContent, /2,497\.5 元/);
-      Object.assign(group, { numerator: "313.33", value: "156.665" });
-      v.button("重新核對成本").click();
-      await until(() => v.find(".analytics-economics table") && v.find(".analytics table")?.textContent.includes("156.665 元"));
-      assert.deepEqual(v.cells("總服務成本"), Array(3).fill("—"));
-      assert.equal(v.cells("已認列收入")[0], "2,400");
-    });
+    for (const [numerator, value, offset] of [
+      ["4995", "2497.5", false], ["313.34", "156.67", false],
+      ["313.32", "156.66", false], ["313.34", "156.67", true],
+    ]) {
+      test(route + " revenue gap omitted guided " + numerator + ", offset " + offset + ", observations " + count, async t => {
+        const snapshot = structuredClone(finance.otherVersion);
+        const data = snapshot.economics;
+        data.state = "unavailable";
+        data.gaps = ["缺少收入認列證據"];
+        data.entries = data.entries.filter(row => row.chain !== "guided_member" || row.kind !== "recognized");
+        data.chains = data.chains.filter(row => row.id !== "guided_member");
+        if (offset) {
+          data.entries = data.entries.filter(row => row.chain !== "online_model" || row.kind !== "recognized");
+          data.chains = data.chains.filter(row => row.id !== "online_model");
+        }
+        data.consolidated.recognized = offset ? "1800" : "2400";
+        data.cost_totals = costs(null);
+        data.total_cost = data.contribution = null;
+        for (const chain of data.chains) {
+          chain.costs = costs(null);
+          chain.total_cost = chain.contribution = null;
+        }
+        const metric = snapshot.overview.metrics.find(row => row.id === "service_cost_per_customer");
+        const group = metric.groups.find(row => row.key === "guided_member");
+        Object.assign(group, { numerator, value, observations: count });
+        const online = metric.groups.find(row => row.key === "online_model");
+        if (offset) Object.assign(online, { numerator: "248.34", value: "124.17", observations: count });
+        metric.observations = count === null ? null : offset ? 5 : 4;
+        const revenue = offset ? "1,800" : "2,400";
+        const v = await mount(t, statement(), route, [], snapshot);
+        await until(() => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === revenue);
+        assert.match(v.find(".analytics table").textContent, /成本來源不一致/);
+        assert.doesNotMatch(v.find(".analytics table").textContent, /(?:2,497\.5|156\.67|156\.66|124\.17) 元/);
+        if (offset) Object.assign(online, { numerator: "248.35", value: "124.175" });
+        Object.assign(group, { numerator: "313.33", value: "156.665" });
+        v.button("重新核對成本").click();
+        await until(() => v.find(".analytics-economics table") && v.find(".analytics table")?.textContent.includes("156.665 元"));
+        assert.deepEqual(v.cells("總服務成本"), Array(offset ? 2 : 3).fill("—"));
+        assert.equal(v.cells("已認列收入")[0], revenue);
+      });
+    }
 
     test(route + " omitted chain with observations " + count, async t => {
       const data = statement();
@@ -381,11 +395,17 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     ["duplicate source", "分攤來源重複", data => { data.allocations.push(structuredClone(data.allocations[0])); }],
   ]) {
     for (const late of [false, true]) {
-      for (const source of ["revised", "original", "otherVersion"]) {
+      const cases = ["revised", "original", "otherVersion"];
+      if (kind !== "aggregate") cases.push("matching revised");
+      for (const source of cases) {
         test(route + " " + kind + " gap with " + source + " records, late finance " + late, async t => {
           const snapshot = structuredClone(finance.otherVersion);
           change(snapshot.economics);
-          snapshot.records = finance[source].records;
+          const matching = source === "matching revised";
+          const guidedGroup = version => version.overview.metrics.find(row => row.id === "service_cost_per_customer")
+            .groups.find(row => row.key === "guided_member");
+          if (matching) Object.assign(guidedGroup(snapshot), guidedGroup(finance.revised));
+          snapshot.records = finance[matching ? "revised" : source].records;
           const gate = Promise.withResolvers();
           if (late) snapshot.waitForFinance = gate.promise;
           const v = await mount(t, statement(), route, [], snapshot);
@@ -393,11 +413,16 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
             .find(li => li.textContent.includes("guided_member"))?.querySelector("button");
           const gap = () => v.find(".analytics-economics p")?.textContent.includes(reason);
           const drill = () => v.find(".analytics-drill tbody");
-          await until(() => guided() && (late || gap()));
-          guided().click();
+          await until(() => late ? guided() : gap());
+          if (!matching || late) guided().click();
           if (late) await until(drill);
           gate.resolve();
-          await until(() => gap() && (drill() || v.button("重新核對成本")));
+          if (matching) {
+            await until(gap);
+            assert.ok(v.button("重新核對成本"), drill()?.textContent ?? "財務先到仍可下鑽 " + Boolean(guided()));
+          } else {
+            await until(() => gap() && (drill() || v.button("重新核對成本")));
+          }
           assert.equal(v.cells("已認列收入")[0], "5,800");
           assert.equal(v.cells("服務貢獻")[0], "不可計算");
           if (source === "otherVersion") {
