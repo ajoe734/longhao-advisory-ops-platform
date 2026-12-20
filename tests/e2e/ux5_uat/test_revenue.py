@@ -285,3 +285,197 @@ def test_mounted_app_and_receipt(tmp_path, mounted):
     row.update(skipped=1)
     with pytest.raises(ValueError, match="receipt differs"):
         validate(tmp_path, context, rows, [SCREEN], report)
+
+
+@pytest.mark.parametrize("part", ["trace", "world"])
+@pytest.mark.parametrize("key,value", [
+    ("product_sha", "0" * 40), ("tool_sha", "0" * 40), ("run_id", "other"),
+    ("selected", ["S15.1"]), ("channel", "msedge"), ("persistence_mode", "postgres"),
+])
+def test_mixed_capture(tmp_path, mounted, part, key, value):
+    context, rows, trace, world = mounted
+    changed = dict(context, **{key: value})
+    if part == "trace":
+        trace = dict(trace, binding=changed)
+    else:
+        world = dict(world, binding=changed)
+    artifacts(tmp_path, trace, world)
+    with pytest.raises(ValueError, match="mixed"):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+def test_relabeling_both_files_cannot_reuse_the_previous_run(tmp_path, mounted):
+    context, rows, trace, world = mounted
+    changed = dict(context, run_id="other")
+    artifacts(tmp_path, dict(trace, binding=changed), dict(world, binding=changed))
+    with pytest.raises(ValueError, match="manifest"):
+        receipt.report(tmp_path, changed, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("phase", PHASES)
+@pytest.mark.parametrize("missing", ["step", "hash", "file"])
+def test_required_samples(tmp_path, mounted, phase, missing):
+    context, rows, trace, world = mounted
+    trace = deepcopy(trace)
+    check = trace["checks"][1]
+    if missing == "step":
+        del check["steps"][PHASES.index(phase)]
+    if missing == "hash":
+        del check["screenshots"][phase]
+    artifacts(tmp_path, trace, world)
+    if missing == "file":
+        (tmp_path / f"revenue-{phase}-1440.png").unlink()
+    with pytest.raises(ValueError, match="invalid revenue check|wrong revenue interval|missing evidence"):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("missing", ["checks", "steps", "http", "command", "world", "trace", "skip"])
+def test_empty_or_skipped(tmp_path, mounted, missing):
+    context, rows, trace, world = mounted
+    trace = deepcopy(trace)
+    if missing == "checks":
+        trace["checks"] = []
+    elif missing == "steps":
+        trace["checks"][0]["steps"] = []
+    elif missing == "http":
+        world = dict(world, http=[])
+    elif missing == "skip":
+        trace["checks"][0].update(skipped=1)
+    artifacts(tmp_path, trace, world)
+    if missing in ("world", "trace"):
+        (tmp_path / ("revenue-world.json" if missing == "world" else "revenue.json")).unlink()
+    commands = dict.fromkeys(receipt.SETUP, 0) if missing == "command" else COMMANDS
+    with pytest.raises(ValueError, match="incomplete|wrong revenue interval|missing|invalid revenue check"):
+        receipt.report(tmp_path, context, rows, [SCREEN], commands)
+
+
+@pytest.mark.parametrize("field", ["runs", "recognitions", "journals", "payments", "payables", "adjustments",
+                                   "payout_batches", "payout_lines", "commands", "outbox", "platform_commands"])
+def test_no_new_financial_facts(mounted, field):
+    context, _, trace, world = mounted
+    after = dict(world["after"])
+    after[field] += 1
+    with pytest.raises(ValueError, match="ledger"):
+        receipt.revenue_observations(dict(world, after=after), context, trace["checks"])
+
+
+def test_real_extra_requests_are_rejected(mounted, observations):
+    context, _, trace, world = mounted
+    attempted, extra = observations[-2:]
+    with pytest.raises(ValueError, match="ledger"):
+        receipt.revenue_observations(attempted, context, trace["checks"])
+    # Independently exercise the extra GET without the preceding refused write.
+    with pytest.raises(ValueError, match="extra revenue read"):
+        receipt.revenue_observations(dict(extra, writes=0), context, trace["checks"])
+    with pytest.raises(ValueError, match="ledger"):
+        receipt.revenue_observations(dict(world, unchanged=False), context, trace["checks"])
+
+
+@pytest.mark.parametrize("phase,field", [
+    ("list", "rows"), ("calculated", "title"), ("posted", "title"), ("posted", "digest"),
+    ("posted", "fields"), ("denied", "deniedText"), ("denied", "inputs"), ("denied_detail", "alerts"),
+])
+def test_display_error_must_fail(mounted, phase, field):
+    context, _, trace, world = mounted
+    checks = deepcopy(trace["checks"])
+    check = checks[-1]
+    view = check["steps"][PHASES.index(phase)]["view"]
+    if field == "fields":
+        view[field][0] = view[field][0].replace("1714.29 TWD", "1714.290001 TWD")
+    elif field == "deniedText":
+        view[field] += world["journal"]
+    else:
+        view[field] = ["stale"]
+    with pytest.raises(ValueError, match="display verdict"):
+        receipt.revenue_observations(world, context, checks)
+    check.update(result="FAIL", failures=[phase])
+    assert receipt.revenue_observations(world, context, checks) == ["1600 " + phase]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("recognized_untaxed_total", dict(amount="34285.710001", currency="TWD")),
+    ("recognized_untaxed_total", dict(amount=34285.71, currency="TWD")),
+    ("deferred_remaining", dict(amount="1714.29000000000001", currency="TWD")),
+    ("deferred_remaining", dict(amount="1714.29", currency="USD")),
+    ("recognition_policy_version", "other"), ("version", 1), ("entry_count", True),
+    ("period_start", "2000-01-01"), ("calculation_manifest_sha256", "0" * 64), ("journal_ids", []),
+])
+def test_detail_must_match_original_even_with_new_digest(mounted, field, value):
+    context, _, trace, world = deepcopy(mounted)
+    http = trace["checks"][0]["steps"][2]["http"][0]
+    http["body"][field] = value
+    world["http"][4]["sha256"] = receipt.canonical(http)
+    with pytest.raises(ValueError, match="wrong revenue request"):
+        receipt.revenue_observations(world, context, trace["checks"])
+    posted, = [r for r in world["rows"] if r["state"] == "posted"]
+    posted[field] = value
+    with pytest.raises(ValueError, match="original or manifest"):
+        receipt.revenue_observations(world, context, trace["checks"])
+
+
+@pytest.mark.parametrize("fault", [
+    "extra", "missing", "unbound", "snapshot", "as_of", "metrics", "economics", "analytics denied",
+    "extra denied", "audit", "reused", "stale", "actor", "etag", "keys", "ledger", "cross tenant",
+    "denied data", "denied status", "write", "external", "reads", "swapped", "summary", "currency",
+])
+def test_reads_are_closed_and_bound(mounted, fault):
+    context, _, trace, world = deepcopy(mounted)
+    check = trace["checks"][0]
+    listing, calculated, posted, denied, detail = check["steps"]
+    page, metrics, economics = listing["http"]
+    if fault == "extra":
+        listing["http"].append(economics)
+    elif fault == "missing":
+        listing["http"].pop(1)
+    elif fault == "unbound":
+        world["http"][0]["sha256"] = "f" * 64
+    elif fault == "snapshot":
+        economics["body"]["period"]["as_of"] = "2000-01-01T00:00:00Z"
+    elif fault == "as_of":
+        economics["path"] = economics["path"].split("&as_of=")[0]
+    elif fault == "metrics":
+        metrics["path"] += "&mode=mock_reconciliation"
+    elif fault == "economics":
+        economics["body"]["entries"] = []
+    elif fault == "analytics denied":
+        denied["http"][1]["body"]["metrics"] = metrics["body"]["metrics"]
+    elif fault == "extra denied":
+        denied["http"].append(economics)
+    elif fault == "audit":
+        world["audits"][2]["subject"] = calculated["http"][0]["body"]["id"]
+    elif fault == "reused":
+        trace["checks"][1]["steps"] = check["steps"]
+    elif fault == "stale":
+        world["http"][1]["at"] = "2000-01-01T00:00:00Z"
+    elif fault == "actor":
+        detail["http"][0]["actor_id"] = receipt.FINANCE_OPERATOR
+    elif fault == "etag":
+        posted["http"][0]["etag"] = '"1"'
+    elif fault == "keys":
+        posted["keys"] = ["Enter"]
+    elif fault == "ledger":
+        world["lines"][1][2] = "34285.72"
+    elif fault == "cross tenant":
+        world["denials"][0]["tenant"] = receipt.TENANT
+    elif fault == "denied data":
+        detail["http"][0]["body"]["id"] = world["journal"]
+    elif fault == "denied status":
+        denied["http"][0]["status"] = 200
+    elif fault in ("write", "external", "reads"):
+        check["read_requests" if fault == "reads" else fault + "_requests"] += 1
+    elif fault == "swapped":
+        calculated["http"], posted["http"] = posted["http"], calculated["http"]
+    elif fault == "summary":
+        page["body"]["items"].pop()
+    elif fault == "currency":
+        page["body"]["items"][0]["recognized_untaxed_total"]["currency"] = "USD"
+    else:
+        pytest.fail(fault)
+    # Re-hash changed HTTP to exercise semantic checks as well as the ASGI binding.
+    if fault != "unbound":
+        hashes = {h["correlation"]: receipt.canonical(h) for s in check["steps"] for h in s["http"]}
+        for sample in world["http"][:8]:
+            if sample["correlation"] in hashes:
+                sample["sha256"] = hashes[sample["correlation"]]
+    with pytest.raises(ValueError):
+        receipt.revenue_observations(world, context, trace["checks"])
