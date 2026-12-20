@@ -3,6 +3,7 @@
 接回 [UX5-AUDIT W01、W04](../../../project/ux-v5-workpackets/UX5-AUDIT.md) 的 UC-20-A 步驟 3–4 與證據保全。這是 PostgreSQL 16+ 提案及隔離測試。未分配 migration、套用正式資料庫、建立 production repository 或改動原卡。
 
 - 分支 `codex/ux5-audit-dev-13`。開工時 `git fetch origin` 後 HEAD 與 origin/dev 均為 `d9154e4e47fe3d465e3457a5e70848abe08d760b`。`git merge-base --is-ancestor d22129a49d86b6a9b81f206cabf93a50e726ac0b HEAD` 退出 0，已含 DEV-12。
+- 回歸期間再次 fetch，origin/dev 前進到 `fb1f19634ba237fce4f33bbd133ea158e3d4c856`。增量只有 #312 的四份 AML 檔，稽核及資料基線無差異。遠端分支與本機同步，當時尚無 PR 或已鎖候選，保留開工基準。
 - 實作及測試 head 為 `692e47dc7c945be7404eb1e6619d9a2ff5d522b5`。後續僅補本文件。最終候選完整 SHA 以本卡 handoff 的 `candidate_sha` 和 PR head 核對。CI checkout、獨審及 merge 各自留證。
 - 交付 [population-lock.sql](../../../database/proposals/ux-v5/audit/population-lock.sql)、[test_ux5_population_schema.py](test_ux5_population_schema.py)、[verify_population_schema.py](verify_population_schema.py) 及本文件。未納入既有依賴連結或 Supervisor 工作區的訂閱草稿。
 
@@ -67,5 +68,9 @@ PY
 | B | `PYTHONPATH=.:apps/api/src python3 -m tests.modules.audit.verify_population_schema --standalone` | 77 項通過、0 失敗，退出 0。9 項正向或目錄檢查，68 項預期拒絕，分辨 23503、23505、23514。無網路監聽。即使 SET ROLE，單機模式仍略過 RLS |
 | C | `python3 scripts/validate_sql.py`、`python3 scripts/validate_contracts.py` | 各退出 0。共用 SQL 7 檔 2600 敘述，範圍不含提案。14 模組、240 操作、407 schema、64 事件、447 正例、475 負例 |
 | D | `PYTHONPATH=.:apps/api/src python3 -m tests.modules.audit.verify_population_schema --ephemeral` | 本 VM 未跑。既有 hosted 模組 pytest 以 test_hosted_forced_rls 執行相同入口。正常後端須先確認 row_security_active，再逐表驗別租戶讀取無列、寫入拒絕 42501、空租戶無列。共另 16 項待驗。缺 PG 16+ 時 pytest 明列 skip，直接執行工具退出非零 |
+| E | `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/audit/ qa/test_ux_v4_audit.py qa/test_ux_v4_analytics.py::test_audit_pack_must_be_sealed_and_assigned` | 160 過、0 敗、1 略過，退出 0，454.96 秒。含 A，唯一略過為 D。Starlette TestClient 使用 httpx 有一則棄用警告 |
+| F | `python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py`、`git diff --check d9154e4e HEAD` | 文件、公開倉庫指定項及空白檢查各退出 0。用 `git diff --exit-code 692e47dc HEAD -- database/proposals/ux-v5/audit/population-lock.sql tests/modules/audit/{test_ux5_population_schema.py,verify_population_schema.py}` 核對受測程式未變 |
 
 兩種入口只接受新建的臨時 PGDATA，依序載入 database/migrations/0001–0004、UX4 001_audit_plan.sql、本提案及合成資料。正常後端限定私有目錄 Unix socket，無 TCP 或外部 DSN。既有 CI 的 database-runtime-and-isolation 只覆蓋正式基線，請另看 contracts-and-documentation 的 audit 模組結果及實際 checkout。
+
+本卡沒有畫面改動，未跑瀏覽器或畫面驗收。未驗正式 PG repository、並行競爭、重啟回復、私有物件實體或外部供應商。M14 正式母體宣告未接通，抽樣政策仍為 TBD。不得以本卡合成案例計入母卡外部驗收。
