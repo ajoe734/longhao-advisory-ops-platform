@@ -91,7 +91,9 @@ function ledgerCurrencyMatches(data: Economics) {
   return data.currency === "TWD" && data.entries.every(row => row.currency === data.currency);
 }
 
-function checkCosts(authorized: boolean, result: Load<Economics>): { checked: CostCheck; mismatch?: string } {
+type CostEvidence = { checked: CostCheck; mismatch?: string; chainTotals?: ReadonlyMap<string, bigint> };
+
+function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence {
   if (!authorized) return { checked: "unchecked" };
   if (result.kind === "loading") return { checked: "pending" };
   if (result.kind === "error") return { checked: result.forbidden ? "restricted" : "failed" };
@@ -125,8 +127,8 @@ function checkCosts(authorized: boolean, result: Load<Economics>): { checked: Co
   if (Object.keys(costLabels).some(key => !categories.has(key))) return { checked: "missing" };
   // A ledger gap can disable the statement without invalidating independent
   // unit-cost observations. Still flag inconsistent figures on the statement.
-  const mismatch = (field: string): { checked: CostCheck; mismatch: string } => ({
-    checked: data.state === "unavailable" ? "complete" : "allocationGap", mismatch: field,
+  const mismatch = (field: string): CostEvidence => ({
+    checked: data.state === "unavailable" ? "complete" : "allocationGap", mismatch: field, chainTotals,
   });
   let grandTotal = 0n;
   for (const [category, { total: categoryTotal, shares }] of categories) {
@@ -147,19 +149,21 @@ function checkCosts(authorized: boolean, result: Load<Economics>): { checked: Co
   }
   // An invalid aggregate blocks the cost summary but does not invalidate independent chain amounts.
   const incomplete = data.state === "complete" && Object.keys(costLabels).some(key => !isAmount(data.cost_totals[key]));
-  return { checked: incomplete ? "incompleteTotals" : "complete" };
+  return { checked: incomplete ? "incompleteTotals" : "complete", chainTotals };
 }
 
 // Both adapters emit one observed unit-cost sample per service chain. Compare
 // only available evidence. A revenue gap can legitimately suppress finance totals.
-function costConflict(summary: Metrics, data: Economics, page?: RecordPage) {
+function costConflict(summary: Metrics, data: Economics, chainTotals: ReadonlyMap<string, bigint>, page?: RecordPage) {
   const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
   if (!metric || metric.state === "restricted" || metric.state === "unavailable") return false;
   return metric.groups.some(group => {
     if (group.state !== "complete") return false;
-    const total = data.chains.find(chain => chain.id === group.key)?.total_cost;
+    // A returned chain can lack its displayed total even with complete allocations.
+    const chain = data.chains.find(row => row.id === group.key);
     const numerator = costCents(group.numerator);
-    if (isAmount(total) && (numerator === null || numerator !== costCents(total))) return true;
+    if (chain && (numerator !== chainTotals.get(chain.id) ||
+        (isAmount(chain.total_cost) && numerator !== costCents(chain.total_cost)))) return true;
     if (page?.metric !== metric.id) return false;
     return page.records.some(record => {
       if (record.group !== group.key || record.state !== "observed") return false;
@@ -423,12 +427,12 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
     if ((summary && !selection) || result.kind === "error" ||
         (drill.result.kind === "error" && drill.result.forbidden)) saved[side] = undefined;
   }, [summary, selection, result, drill.result, saved, side]);
-  const { checked, mismatch } = checkCosts(!!summary?.can_view_economics, economicsResult);
+  const { checked, mismatch, chainTotals } = checkCosts(!!summary?.can_view_economics, economicsResult);
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
   const conflict = summary && (disputed === summary ||
-    ((checked === "complete" || checked === "incompleteTotals") && economicsResult.kind === "ready" &&
-      costConflict(summary, economicsResult.value, drill.result.kind === "ready" ? drill.result.value : undefined)));
+    (chainTotals && (checked === "complete" || checked === "incompleteTotals") && economicsResult.kind === "ready" &&
+      costConflict(summary, economicsResult.value, chainTotals, drill.result.kind === "ready" ? drill.result.value : undefined)));
   useEffect(() => {
     setDisputed(conflict ? summary : undefined);
     if (conflict && saved[side]?.id === "service_cost_per_customer") saved[side] = undefined;

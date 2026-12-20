@@ -269,7 +269,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       if (valid) assert.match(metrics, /25 元/);
       else {
         assert.doesNotMatch(metrics, /2,497\.5 元/);
-        assert.match(metrics, /每戶服務成本.*不可計算/);
+        assert.match(metrics, /每戶服務成本.*成本來源不一致/);
       }
       assert.deepEqual(v.cells("總服務成本"), Array(4).fill("—"));
       assert.deepEqual(v.cells("服務貢獻"), Array(4).fill("不可計算"));
