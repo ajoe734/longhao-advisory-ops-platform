@@ -235,12 +235,14 @@ function costConflict(summary: Metrics, data: Economics | undefined, chainTotals
   // Whole-metric and group drills can overlap. Count each observed ID once,
   // including unassigned costs in the overall upper bound.
   let observedCount = 0n;
+  let missingCustomerCount = false;
   let observedTotal = 0n;
   const byChain = new Map<string, { amount: bigint; customers: bigint; rows: number; missingCount: boolean }>();
   const observed = [...records.values()].filter(record => record.state === "observed");
   for (const record of observed) {
     const count = customerCount(record.denominator);
     if (count !== null) observedCount += count;
+    else missingCustomerCount = true;
     if (parentCount !== null && observedCount > parentCount) return true;
     const numerator = costCents(record.numerator);
     if (numerator === null) return true;
@@ -262,12 +264,14 @@ function costConflict(summary: Metrics, data: Economics | undefined, chainTotals
   const fullParent = observed.length === metric.observations &&
     observed.every(row => row.id.trim() && row.group && Object.hasOwn(chainLabels, row.group)) &&
     new Set(observed.map(row => row.id)).size === observed.length;
-  if (fullParent && parentAmount !== undefined && observedTotal !== parentAmount) return true;
-  // Only full coverage makes an absent group contradict explicit summary evidence.
   if (fullParent) {
+    if (parentAmount !== undefined && observedTotal !== parentAmount) return true;
+    if (parentCount !== null && !missingCustomerCount && observedCount !== parentCount) return true;
+    // Every declared complete group must account for its rows, even when absent.
     for (const group of complete) {
-      if (byChain.has(group.key)) continue;
-      if (group.observations !== null && group.observations > 0) return true;
+      const part = byChain.get(group.key);
+      if (group.observations != null && (part?.rows ?? 0) !== group.observations) return true;
+      if (part) continue;
       const amount = costCents(group.numerator);
       if (amount !== null && amount > 0n) return true;
     }
