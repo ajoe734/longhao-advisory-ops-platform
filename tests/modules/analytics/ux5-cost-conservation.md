@@ -236,3 +236,20 @@ node --test --test-name-pattern='parent subset' tests/modules/analytics/ux5-cost
 定稿執行本文第 155–174 行四項命令，均退出 0。analytics ux5 全套 494 過、0 敗、0 略過，含 10/999、正常分攤、真零與缺值、segmented、獨立觀測、來源版本、非成本下鑽及權限切換。另跑專測 314 過、0 敗、0 略過，1,987 份回應通過 test_ux5_snapshot_consistency.py 的 OpenAPI 驗證。兩份 tsconfig 的 tsc、Vite 8.3.8 write:false 及 git diff --check 通過。
 
 交審前再 fetch，origin/dev 前進至 `2bb295a138696cceedfc9bafd0a9d7270c44284f`，新增差異只在 tests/e2e/ux5_uat，PR 可合併，共同基準不變。定稿後僅補本文，候選 SHA 依本文開頭命令及 handoff 核對。無樣式、授權、契約、migration 或正式設定變更。未啟動服務、瀏覽器、PG 或外部整合。待 Codex 同 SHA 獨審、必要 CI 與合併，正式來源及營運驗收回接 UX5-KPI。
+
+## PR #308 Codex 退修｜完整每戶服務成本的商數與缺證隔離
+
+共同 dev `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。相鄰候選 `c5810a74d6f5f70314815f15cb1ce414aeabd57b` → `31f4fc22056f4336347a12e9d11b72e03cc0c647`。本次測試提交 `55140ec74b3eafb750268286ef6a0cf7050e2b93` 保留後者 App。Node v22.23.5，ux5-cost-conservation.test.mjs 的 mount 透過 jsdom 掛正式 App，在 /crm/funnel 與 /finance/revenue 僅模擬合成 GET。沿用 finance.otherVersion、statement、costMetric 與 missingRevenue。
+
+```sh
+node --test --test-name-pattern='unit cost' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-name-pattern='unit cost (group|parent)' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```
+
+第一行修前 8 過、26 敗，退出 1。商數首修 `12d6cae95a185311b313b8f1f74a9b0c5810fd55` 跑第二行 18 過，退出 0。補缺證隔離及平手取偶對照後，`f7dc1a8ebfec507dec7db92cc639b98bb5cd4422` 跑第一行 26 過、12 敗，退出 1。分組已隱藏錯值並說明分子戶數不符，但未列「成本來源不一致」。補明確提示、零戶及非整戶對照後，實作定稿 `e38567341a02285be3a469d139d92482a865cfa4` 重跑第一行 42 過、0 敗，退出 0。各輪皆 0 略過。
+
+| 退修觸發與舊版畫面 | 正式依據與 AnalyticsWorkbench.tsx 修後畫面 |
+| --- | --- |
+| 1．12 敗。親帶 313.33 / 2 只改 value 成 2497.5、0、156.66，或 / 3 報 104.443334，父層 800.01 / 5 報 999，MetricRows 的 Value 仍顯示。財務晚到時先開親帶明細仍未擋住 | apps/api/src/modules/analytics/service.py 的 summarize 與 domain.py 的 decimal_wire 對應 unitCostIssue。以整分及正整數戶數用 BigInt 核對六位小數、平手取偶，只顯示原始值。costConflict 拒算，缺口指出每戶成本與分子戶數不符，遮蔽成本、貢獻及明細，保留認列 5,800。重讀 156.665 可再開 313.33 / 2。104.443333 與 9.791562 通過，9.791563 被擋。 |
+| 2a．4 敗。總來源 50，父值或收入缺口省略鏈的分組缺分子，仍顯示 2,497.5 元 | api/openapi.yaml 的 AnalyticsMetric 與分組允許空值。usePeriod 給 MetricRows、AnalyticsComparison 與 AnalyticsDataGaps 的 costDisplay 將缺證列標為不可計算，保留來源與缺口。50 與 -50 仍可核對，未提供的金額不填零。 |
+| 2b．10 敗。缺分子或同時缺親帶鏈額抹去全表，真零亦受影響。缺分母仍列數字，缺 value 在金額處列完整 | costConflict 只用可用分子核對鏈額與 observed 明細，保留分子、頁小計與來源版本限制。下鑽仍見獨立證據，總額 800.01、另兩鏈 248.35、238.33、貢獻 4,999.99 可見。缺鏈額保留破折號，已核實零額仍列 0。零戶及 0.5 戶不列每戶成本。 |
