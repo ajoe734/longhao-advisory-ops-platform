@@ -630,3 +630,102 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     }
   }
 }
+
+function assertDisputed(v) {
+  assert.ok(v.button("重新核對成本"), v.find(".analytics-drill tbody")?.textContent);
+  assert.ok(!v.find(".analytics-drill tbody"));
+  assert.equal(v.cells("已認列收入")[0], "5,800");
+  assert.deepEqual(v.cells("總服務成本"), Array(4).fill("—"));
+  assert.deepEqual(v.cells("服務貢獻"), Array(4).fill("不可計算"));
+}
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const scenario of ["groups", "page", "zero", "partial", "both"]) {
+    for (const late of scenario === "groups" ? [false] : [false, true]) {
+      test(route + " parent subset " + scenario + ", late finance " + late, async t => {
+        const snapshot = structuredClone(finance.otherVersion);
+        const metric = snapshot.overview.metrics.find(row => row.id === "service_cost_per_customer");
+        const valid = scenario === "both" || scenario === "partial";
+        Object.assign(metric, { state: "complete", denominator: "5",
+          numerator: valid ? "800.01" : scenario === "zero" ? "0" : "800",
+          value: valid ? "160.002" : scenario === "zero" ? "0" : "160" });
+        if (scenario !== "groups" && scenario !== "both") metric.groups = [];
+        snapshot.records = structuredClone(allCosts);
+        if (scenario === "partial") snapshot.records.records.pop();
+        const gate = Promise.withResolvers();
+        if (late) snapshot.waitForFinance = gate.promise;
+        const v = await mount(t, statement(), route, [], snapshot);
+        const ready = () => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800";
+        const drill = () => v.find(".analytics-drill tbody");
+        const open = () => v.button("查看每戶服務成本來源");
+        if (scenario !== "groups") {
+          await until(() => open() && (late || ready()));
+          open().click();
+          if (late) await until(drill);
+        }
+        gate.resolve();
+        await until(() => ready() && (scenario === "groups" || drill() || v.button("重新核對成本")));
+        if (!valid) {
+          assertDisputed(v);
+          assert.doesNotMatch(v.find(".analytics table").textContent, /160 元|\b0 元/);
+          Object.assign(metric, { numerator: "800.01", value: "160.002" });
+          v.button("重新核對成本").click();
+          await until(() => ready() && open());
+          open().click();
+          await until(drill);
+        }
+        assert.equal(drill().rows.length, snapshot.records.records.length);
+        assert.match(v.find(".analytics table").textContent, /160\.002 元/);
+        assert.equal(v.cells("服務貢獻")[0], "4,999.99");
+      });
+    }
+  }
+
+  for (const gap of ["duplicate", "missing"]) {
+    for (const evidence of ["both", "group", "statement", "diagnostic"]) {
+      for (const late of [false, true]) {
+        test(route + " gap chain " + gap + " " + evidence + ", late finance " + late, async t => {
+          const snapshot = structuredClone(finance.otherVersion);
+          const data = snapshot.economics;
+          if (gap === "duplicate") data.allocations.push(structuredClone(data.allocations[0]));
+          else data.allocations = data.allocations.filter(row => row.category !== "labor");
+          if (evidence === "group") data.chains.find(row => row.id === "guided_member").total_cost = null;
+          if (evidence === "statement") {
+            const metric = snapshot.overview.metrics.find(row => row.id === "service_cost_per_customer");
+            Object.assign(metric.groups.find(row => row.key === "guided_member"),
+              { state: "unavailable", numerator: null, denominator: "0", value: null });
+          }
+          const page = snapshot.records;
+          page.records.push({ ...structuredClone(page.records[0]), id: "extra",
+            state: evidence === "diagnostic" ? "diagnostic" : "observed" });
+          page.total++;
+          const gate = Promise.withResolvers();
+          if (late) snapshot.waitForFinance = gate.promise;
+          const v = await mount(t, statement(), route, [], snapshot);
+          const open = () => [...v.window.document.querySelectorAll(".analytics li")]
+            .find(li => li.textContent.includes("guided_member"))?.querySelector("button");
+          const ready = () => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800";
+          const drill = () => v.find(".analytics-drill tbody");
+          await until(() => open() && (late || ready()));
+          open().click();
+          if (late) await until(drill);
+          gate.resolve();
+          await until(() => ready() && (drill() || v.button("重新核對成本")));
+          const reason = gap === "duplicate" ? /分攤來源重複/ : /成本缺類/;
+          if (evidence !== "diagnostic") {
+            assertDisputed(v);
+            assert.match(v.find(".analytics").textContent, reason);
+            snapshot.records = finance.otherVersion.records;
+            v.button("重新核對成本").click();
+            await until(() => ready() && open());
+            open().click();
+            await until(drill);
+          }
+          assert.equal(drill().rows.length, evidence === "diagnostic" ? 2 : 1);
+          assert.match(drill().textContent, /313\.33 \/ 2.*labor-v7/);
+          assert.match(v.find(".analytics-economics").textContent, reason);
+        });
+      }
+    }
+  }
+}
