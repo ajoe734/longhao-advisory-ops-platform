@@ -341,3 +341,133 @@ def test_two_processes_compete_on_same_case_version(pg):
     with pytest.raises(ConflictError):
         _command(pg.service(), case, dict(body, content="changed"), 1, key)
     assert _counts(pg, case) == (2, 0, 0, 1, 1, 1)
+
+
+def test_real_roles_native_plugin_and_missing_storage(pg, monkeypatch):
+    from fastapi.testclient import TestClient
+    from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from uuid import UUID
+
+    case = _open(pg)
+    body = _approve(pg, case)
+    original = _command(pg.service(), case, body, 3, "submit-01")
+    archive = Archive(pg.folder)
+    with pytest.raises(RuntimeError):
+        PostgresRepository(make_conninfo(pg.dsn, user="fixture_other"), archive)
+    with pytest.raises(RuntimeError):
+        PostgresRepository(pg.db.info.dsn, archive)  # never run with migration privileges
+    with psycopg.connect(pg.dsn) as conn:
+        for tenant, visible in ((T, 1), (OTHER, 0)):
+            conn.execute("SELECT set_config('app.tenant_id',%s,true)", (tenant,))
+            assert conn.execute("SELECT count(*) FROM aml.filing_receipt").fetchone() == (visible,)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute(
+                "INSERT INTO aml.case_read_grant(tenant_id,case_id,auditor_actor_id,granted_by,reason_code,expires_at) "
+                "VALUES (%s,%s,%s,%s,'test',now()+interval '1 hour')", (T, case, OFFICER.actor_id, REVIEWER.actor_id))
+    with psycopg.connect(make_conninfo(pg.dsn, user="fixture_other")) as conn:
+        conn.execute("SELECT set_config('app.tenant_id',%s,true)", (T,))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("SELECT * FROM aml.filing_intent")
+
+    monkeypatch.setenv("LONGHAO_M04_DATABASE_URL", pg.dsn)
+    issuer = SyntheticAuthenticator()
+    actor = replace(issuer._principals["Bearer synthetic-aml-officer"], tenant_id=UUID(T), actor_id=UUID(OFFICER.actor_id))
+    issuer._principals = {"test": actor, "sales": replace(actor, roles=frozenset({"sales"})),
+                          "other": replace(actor, tenant_id=UUID(OTHER))}
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=False),
+                                        authenticator=issuer, discover_modules=False)
+    with pytest.raises(RuntimeError, match="archive"):
+        plugin.register(runtime)
+    service = pg.service()
+    runtime.aml_adapters = plugin.AmlAdapters(archive, service.screening_provider, service.evidence,
+                                             service.application_access, filing_provider=service.filing_provider)
+    plugin.register(runtime)
+    path = f"/api/v1/aml/cases/{case}/filing"
+    with TestClient(create_app(runtime)) as client:
+        for identity, status in (("test", 200), ("sales", 403), ("other", 404)):
+            result = client.get(path, headers={"Authorization": identity})
+            assert result.status_code == status and result.headers["cache-control"] == "no-store"
+            assert (original.data["receipt"]["receipt_id"] in result.text) == (status == 200)
+        asset = pg.db.execute("SELECT storage_key FROM core.object_asset JOIN aml.filing_revision "
+                              "ON content_asset_id=id").fetchone()[0]
+        (pg.folder / asset).write_bytes(b"substituted")
+        assert client.get(path, headers={"Authorization": "test"}).status_code == 503
+    pg.db.execute("REVOKE INSERT ON aml.filing_intent FROM longhao_m04")
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        plugin.register(runtime)
+
+
+def test_other_state_and_worker_recovery(pg, monkeypatch):
+    from workers.tasks.aml_cft import configured_workers
+
+    case = _open(pg)
+    service = pg.service()
+    auditor = replace(OFFICER, roles=frozenset({"internal_auditor"}))
+    with pytest.raises(ForbiddenError):
+        service.get_aml_case(auditor, case)
+    service.grant_case_read(REVIEWER, case, auditor.actor_id, reason_code="fixture", expires_at=utc_now()+timedelta(hours=1))
+    action = dict(action="record_investigation", reason_code="test", restricted_note_asset_id=NOTE)
+    service.add_aml_case_action(OFFICER, case, action, expected_version=1, idempotency_key="action-01")
+    detail = pg.service().get_aml_case(auditor, case).data
+    assert detail["actions"][0]["note_asset_id"] == NOTE
+    assert detail["screenings"][0]["policy_version"] == "test-v1"
+    assert set(detail["restricted_evidence_ids"]) == {HIT, NOTE}
+    with pytest.raises(ForbiddenError):
+        pg.service().get_aml_filing(auditor, case)
+    draft = _command(service, case, dict(DRAFT, restricted_evidence_ids=[NOTE, HIT]), 2, "draft-02", replace(REVIEWER, roles=OFFICER.roles))
+    with pytest.raises(ForbiddenError, match="independent review"):
+        _command(pg.service(), case, dict(action="approve", revision=1, reason=REASON,
+                                         document_sha256=draft.data["document_sha256"]), 3, "approve-02",
+                 replace(OFFICER, roles=REVIEWER.roles))
+    assert pg.service().get_aml_filing(REVIEWER, case).data["revisions"][0]["document"]["evidence"][0][0] == NOTE
+    pg.db.execute("""INSERT INTO core.legal_hold(tenant_id,target_type,target_id,action,reason_code,actor_id,effective_at)
+                     VALUES (%s,'aml.case_file',%s,'hold','fixture',%s,now())""", (T, case, REVIEWER.actor_id))
+    assert RetentionSweeper(pg.service().repository).sweep(T).skipped_hold == 1
+    with pytest.raises(DependencyUnavailableError):
+        service.apply_legal_hold(REVIEWER, case, reason_code="unauthorized_local_hold")
+    service.original_payments = SimpleNamespace(confirmed_payment=lambda tenant, payment: OriginalPayment(APP, CUSTOMER))
+    finance = replace(OFFICER, roles=frozenset({"finance_operator"}))
+    service.refer_third_party_payment(finance, {"original_payment_id": PAYMENT}, idempotency_key="payment-01")
+    items = pg.service().list_aml_cases(OFFICER, reference=PAYMENT).data["items"]
+    assert [item["id"] for item in items] == [case]
+    assert pg.service().get_business_clearance(replace(REVIEWER, roles=frozenset({"company_acceptor"})),
+                                                APP).data["decision"] == "pending"
+
+    monkeypatch.setenv("LONGHAO_M04_DATABASE_URL", pg.dsn)
+    bus = LocalEventBus()
+    workers = configured_workers(T, Archive(pg.folder), FakeScreeningProvider(), bus, environment="test")
+    with pytest.raises(ValidationError):
+        workers.outbox.run_once("unscoped")
+    assert workers.run_once("restart")[1].processed == 6
+    assert OutboxPublisher(pg.service().repository, bus).run_once("again", tenant_id=T).processed == 0
+    events = sorted((e for e in bus.envelopes.values() if e["event_type"] == "aml.case_changed"),
+                    key=lambda e: e["sequence_no"])
+    assert [e["sequence_no"] for e in events] == [1, 2, 3, 4]
+    with pytest.raises(ForbiddenError):
+        workers.consumer.consume(dict(events[0], tenant_id=OTHER))
+    assert workers.consumer.consume(events[1]).status == "retry"
+    for event in events[:2]:
+        assert AmlEventConsumer(pg.service().repository, tenant_id=T).consume(event).status == "applied"
+    assert workers.consumer.consume(events[1]).status == "duplicate"
+    assert pg.db.execute("SELECT count(*) FROM core.inbox WHERE consumer='M04' AND status='applied'").fetchone() == (2,)
+    assert pg.db.execute("SELECT status FROM core.outbox WHERE producer='M07'").fetchone() == ("pending",)
+
+
+def test_declaration_has_its_own_cas_and_receipt(pg):
+    consent = pg.db.execute("""
+        INSERT INTO customer.consent(tenant_id,customer_id,purpose,notice_version,granted,recorded_at,evidence_asset_id,channel)
+        VALUES (%s,%s,'fixture','v1',true,now(),%s,'test') RETURNING id
+    """, (T, CUSTOMER, NOTE)).fetchone()[0]
+    signature = pg.db.execute("SELECT id FROM contract.customer_signature WHERE application_id=%s", (APP,)).fetchone()[0]
+    body = dict(form_version="fixture", declaration_consent_id=str(consent), customer_signature_id=str(signature),
+                restricted_answer_asset_id=HIT, restricted_document_ids=[])
+    first = pg.service().submit_aml_declaration(OFFICER, APP, body, expected_version=None, idempotency_key="declare-1")
+    updated = dict(body, restricted_document_ids=[NOTE])
+    second = pg.service().submit_aml_declaration(OFFICER, APP, updated, expected_version=1, idempotency_key="declare-2")
+    assert second.data["version"] == 2 and second.data["id"] == first.data["id"]
+    assert pg.service().submit_aml_declaration(OFFICER, APP, body, expected_version=None,
+                                               idempotency_key="declare-1").data == first.data
+    with pytest.raises(StaleVersionError):
+        pg.service().submit_aml_declaration(OFFICER, APP, body, expected_version=1, idempotency_key="declare-3")
