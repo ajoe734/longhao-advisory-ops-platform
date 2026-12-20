@@ -65,3 +65,33 @@ npm run build
 | E admin build | 成功 | 0 | 不適用 | 0 |
 
 定稿 A–D 共 1,044 過。B 有 Starlette TestClient 棄用警告，E 的 Vite 主檔 1,024.60 kB 超過 500 kB 警告線。未變更 API、授權、業務寫入、資料庫、migration 或正式設定。未啟動服務、瀏覽器或 Docker，未驗證實際供應商。僅變更上述 TS、測試與本文件。
+
+## PR #333 首輪獨審退修 F1｜首見分母為 JSON 數字
+
+Codex 在候選 `b52346406f811c5e46bf9ee5f4e4b40f294598d8` 將 numericType 交換頁序後發現 App 卸載。基準仍為 `61b863bc9db24d84da4e044c35e699dfe911f7fd`。本輪重現提交 `138f31b40c8d1243333b056a275c1b8a943c91f5` 只加 numericTypeFirst。修正及測試提交 `536c7688fd38a49bbaa1705ff7f2ff9e6c55845e`，後續僅更新本文件。含證據的完整候選以本輪 handoff 與 PR head 為準。
+
+`api/openapi.yaml` 的 AnalyticsRecord.denominator 必填且為字串。原先 `useCostEvidence` 只在 ID 重複時呼叫 `sameRecord`。offset 0 的 sample-00 若為數字 1，首見即存入 Map，`AnalyticsWorkbench.tsx` 的 `usePeriod → costConflict → customerCount` 會在正則比對後對數字呼叫 replace。現在 `AnalyticsCostEvidence.ts` 在入表前拒絕非字串分母，沿用 evidence.conflict 與 disputed 封鎖計算，不轉型。空字串仍由 missingCustomerCount 處理。
+
+沿用上方版本、合成角色、正式 App 與 fake GET。從根目錄以本輪測試重跑上方 A0–E。另以以下命令核對 F1，窄測不重複計入總數。
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1
+D=tests/modules/analytics
+T=$D/ux5-cost-decimal-equivalence.test.mjs
+dest=$(mktemp -d)
+git archive b52346406f811c5e46bf9ee5f4e4b40f294598d8 apps/admin | tar -x -C "$dest"
+ln -s "$PWD/apps/admin/node_modules" "$dest/apps/admin/node_modules"
+mkdir -p "$dest/$D"
+cp "$T" "$dest/$T"
+node --test --test-name-pattern=numericType "$dest/$T"
+node --test --test-name-pattern='numericType|nullVsZero|sameNull|missingCount' "$T"
+```
+
+| 項目 | 修前 | 本輪結果 |
+|---|---|---|
+| F1 雙入口 × 雙角色 | 重現提交執行 `node --test --test-name-pattern=numericType "$T"` 及上述舊候選副本各 4 過 4 敗，退出 1。反向均出現 `TypeError: e.replace is not a function` | 窄測 24 過，退出 0。numericTypeFirst、nullVsZero、sameNull 僅讀 offset 0 即衝突，numericType 讀 0、20 才衝突。缺口檢視後仍拒算，重新核對後合法三頁恢復。missingCount 雙向可讀 |
+| A0 → A 十進位與安全重讀 | 36 過、56 敗，退出 1。補零與缺戶數 40 敗，sameInvalid、sameNull、nullVsZero、numericTypeFirst 各 4 敗。nullVsZero 本輪要求首頁即拒算 | 92 過，退出 0。含補零與缺戶數 40 例、最小精度差異與大數 12 例、其他無效或不等值 40 例。財務保留收入並封鎖成本與貢獻，客服主管無財務 GET |
+| B、C、D 既有回歸 | 前輪結果見上表 | 守恆 570、分頁 234、時間／快照／身分 152 過，各退出 0。B 有 Starlette 棄用警告 |
+| E admin build 與獨審 | 前輪建置見上表 | tsc -b 與 Vite 8.3.8 建置 233 模組，退出 0。主檔 1,024.63 kB 觸發 500 kB 警告。新候選待 Codex 獨審、CI 與合併 |
+
+本輪 A–D 合計 1,048 過、0 敗。所有 Node 批次均 0 取消、0 略過。無 API、DB、migration、授權、業務寫入或正式設定變更。未啟動伺服器、Docker 或瀏覽器，Windows、營運及真實外部驗收仍由 UX5-KPI 接回。
