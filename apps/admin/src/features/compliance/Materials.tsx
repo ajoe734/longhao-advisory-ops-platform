@@ -4,7 +4,7 @@ import {
   type Material, type Queue, type Use, type Variant,
 } from "./api";
 import { StatePanel } from "../../shell/states";
-import { ActionForm, Asset, Choices, DecisionRecord, Notes, Text, forgetAttempts, sameEvidence, useCommands, value, type Commands } from "./forms";
+import { ActionForm, Asset, Choices, DecisionRecord, Notes, Text, forgetAttempts, leaveMaterial, sameEvidence, useCommands, value, type Commands } from "./forms";
 
 const money = (cents: number) => `NT$ ${(cents / 100).toLocaleString("zh-TW", { minimumFractionDigits: 2 })}`;
 const externalNotice = "外部通路撤下狀態未知。尚無撤下回執，請逐一核實各使用位置。";
@@ -64,6 +64,7 @@ function Draft({ commands }: { commands: Commands<Material> }) {
   const row = material?.versions.at(-1);
   const label = material ? "建立補正版" : "建立素材草稿";
   return <ActionForm commands={commands} label={label} complete="已保存草稿。"
+    draft={row && { action: "revise_compliance_material", row }}
     operation={material ? "revise_compliance_material" : "create_compliance_material"}
     subject={material ? `素材 ${material.id} 補正` : "新增素材"} describe={describe}
     path={material ? `/materials/${material.id}/versions` : "/materials"}
@@ -107,7 +108,7 @@ function MaterialDetail({ commands, material, canCreate }: {
   function decision(row: Variant, withdraw: boolean) {
     const label = withdraw ? "撤回核准版" : "提交覆核決定";
     const action = withdraw ? "withdraw_compliance_material" : "decide_compliance_material";
-    return <ActionForm commands={commands} label={label} path={base + "/decisions"} operation="decide_compliance_material"
+    return <ActionForm commands={commands} label={label} draft={{ action, row }} path={base + "/decisions"} operation="decide_compliance_material"
       complete={withdraw ? `v${row.revision} 內部核准已撤回，已阻擋此版新增使用。` : "已保存法遵決定。"}
       subject={`素材 ${material.id} v${row.revision} ${withdraw ? "撤回內部核准" : "覆核"}`}
       describe={withdraw ? describeWithdrawal : describe}
@@ -168,6 +169,7 @@ function MaterialDetail({ commands, material, canCreate }: {
     {effective && allowed("withdraw_compliance_material") && decision(effective, true)}
     {effective && allowed("record_compliance_material_use") &&
       <ActionForm commands={commands} label={`記錄 v${effective.revision} 合成使用`} complete="已保存使用回執。"
+        draft={{ action: "record_compliance_material_use", row: effective }}
         operation="record_compliance_material_use"
         subject={`素材 ${material.id} v${effective.revision} 使用`} describe={describe} path={base + "/uses"}
         reapply={{ fields: ["placement", "cost", "opportunities", "conversions"], allowed: next =>
@@ -268,7 +270,13 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
     return () => abort.abort();
   }, [api, cursor, tick, restricted]);
 
+  const select = (id: string) => {
+    if (selected && selected !== id && !leaveMaterial(api, selected)) return false;
+    setSelected(id);
+    return true;
+  };
   const reload = () => {
+    if (selected && !leaveMaterial(api, selected)) return;
     setQueue(undefined); setRestricted(false); setError(""); setReloadId(n => n + 1); refresh();
   };
   if (restricted) return <>
@@ -280,12 +288,10 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
       <h3>素材與使用證據</h3>
       <button type="button" onClick={reload}>重新載入</button>
       {canCreate && queue && <CreateMaterial api={api} restrict={restrict}
-        saved={next => { setSelected(next.id); refresh(); setReloadId(n => n + 1); }} />}
+        saved={next => { if (select(next.id)) setReloadId(n => n + 1); refresh(); }} />}
       {error ? <p role="alert">{error}</p> : !queue ? <p role="status">載入素材中…</p> :
         queue.items.length === 0 ? <p>尚無素材。</p> : <ul>
-          {queue.items.map((row) => <li key={row.id}><button type="button" aria-pressed={selected === row.id} onClick={() => {
-            setSelected(row.id);
-          }}>{row.title} · v{row.latest_revision} · {materialState(row.state)}{row.effective_revision && ` · 可用 v${row.effective_revision}`}</button></li>)}
+          {queue.items.map((row) => <li key={row.id}><button type="button" aria-pressed={selected === row.id} onClick={() => select(row.id)}>{row.title} · v{row.latest_revision} · {materialState(row.state)}{row.effective_revision && ` · 可用 v${row.effective_revision}`}</button></li>)}
         </ul>}
       {cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(null); }}>回第一頁</button>}
       {queue?.next_cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(queue.next_cursor); }}>下一頁</button>}
