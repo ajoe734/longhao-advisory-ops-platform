@@ -1,3 +1,4 @@
+import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
 import { useEffect, useState, type FormEvent } from "react";
 import { AnalyticsComparison, MetricRows, amount, Gaps, isAmount, labels, trusted } from "./AnalyticsComparison";
 import "./analytics.css";
@@ -398,6 +399,7 @@ function PeriodHeading({ data, label }: { data: Metrics; label?: string }) {
 }
 
 function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Query; reload: () => void }) {
+  const [filter, setFilter] = useState(allCohorts);
   const analysis = usePeriod(fetcher, query.analysis, true);
   const current = analysis.column;
   // Only the first overview chooses the server cutoff. Every other GET is pinned
@@ -408,6 +410,7 @@ function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Que
     {query.baseline && analysis.result.kind === "error" && <p>不可比 · 分析期間無法取得資料。</p>}
     <Status result={analysis.result} onRetry={reload} />
   </>;
+  const view = cohortView(filter, current.data, ...(previous ? [previous.data] : []));
   return <>
     {query.analysis.mode === "mock_reconciliation" && <p role="note">合成對帳情境 · 固定測試資料 · 公司制度待核定</p>}
     <PeriodHeading data={current.data} label={query.baseline && "分析期間"} />
@@ -415,10 +418,14 @@ function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Que
       <p>{baseline.result.kind === "error" ? "不可比 · 基準期間無法取得資料。" : "正在核對基準期間。"}</p>
       <Status result={baseline.result} onRetry={reload} />
     </>}
-    {previous ? <>
-      <PeriodHeading data={previous.data} label="基準期間" />
-      <AnalyticsComparison analysis={current} baseline={previous} />
-    </> : <MetricRows {...current} />}
+    {previous && <PeriodHeading data={previous.data} label="基準期間" />}
+    <AnalyticsCohortFilter view={view} filter={filter} onChange={next => {
+      setFilter(next);
+      analysis.setSelection(null);
+      baseline.setSelection(null);
+    }} />
+    {previous ? <AnalyticsComparison analysis={current} baseline={previous} view={view} />
+      : <MetricRows {...current} view={view} />}
     <div className={previous ? "analytics-periods" : undefined}>
       <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload} />
       {previous && <PeriodDetails view={baseline} label="基準期間" reload={reload} />}

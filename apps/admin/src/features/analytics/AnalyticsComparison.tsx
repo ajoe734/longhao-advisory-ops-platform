@@ -1,3 +1,4 @@
+import { cohort, readableGroups, type CohortView } from "./AnalyticsCohortFilter";
 import type { Amount, CostCheck, Metric, Metrics, Selection, Summary } from "./AnalyticsWorkbench";
 
 /** `state` is the authoritative completeness signal; a value field must never be trusted once the
@@ -99,18 +100,19 @@ function Source({ column, metric, group, state, period }: {
   </>;
 }
 
-export function MetricRows(column: Column) {
+export function MetricRows(column: Column & { view: CohortView }) {
   const { data, costs } = column;
   return <div className="analytics-table"><table>
     <caption>指標與分母</caption>
     <thead><tr><th scope="col">指標</th><th scope="col">值與樣本</th><th scope="col">來源與完整性</th></tr></thead>
     <tbody>{data.metrics.map(metric => {
       const state = metricState(metric, metric, costs);
+      const groups = readableGroups(metric).filter(group => column.view.visible(metric, group));
       return <tr key={metric.id}>
         <th scope="row"><strong>{metric.title}</strong><small>{metric.formula}</small></th>
         <td>
           <Value metric={metric} row={metric} state={state} />
-          {state !== "restricted" && metric.groups.length > 0 && <ul>{metric.groups.map(group => {
+          {groups.length > 0 && <ul>{groups.map(group => {
             const groupState = metricState(metric, group, costs);
             return <li key={group.key}>
               {group.key} · <Value metric={metric} row={group} state={groupState} />
@@ -147,23 +149,9 @@ function indexRows(data: Metrics) {
     rows.set(metric.id, { metric });
     if (metric.state === "restricted") continue;
     const populationGap = metric.state === "segmented" && !populationMatches(metric);
-    for (const group of metric.groups) rows.set(JSON.stringify([metric.id, group.key]), { metric, group, populationGap });
+    for (const group of readableGroups(metric)) rows.set(JSON.stringify([metric.id, group.key]), { metric, group, populationGap });
   }
   return rows;
-}
-
-// Only _assigned checks the rule and maturity of every M10 assignment.
-// Match the unmodified six-part cohort_key, including assignment month.
-function matureAssignments(data: Metrics, metric: Metric, group: Group) {
-  if (data.mode !== "module_data" || metric.source_version !== "m10-source-generation-v1" ||
-      metric.state !== "segmented" || metric.unit !== "ratio" ||
-      !["same_source_upgrade_rate", "rule_conversion_rate"].includes(metric.id)) return false;
-  const fields = group.key.split("／");
-  if (fields.length !== 6 || fields.some(field => !field.trim())) return false;
-  const [source = "", offer = "", rule = "", month = ""] = fields;
-  return /^S0[1-7]$/.test(source) && (metric.id !== "same_source_upgrade_rate" || /^S0[34]$/.test(source)) &&
-    /^[^@]+@[^@]+$/.test(offer) && /^[1-9]\d*$/.test(rule) && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(month) &&
-    month >= data.period.start.slice(0, 7) && month + "-01" < data.period.end;
 }
 
 function evidenceGap(column: Column, { metric, group, populationGap }: Entry) {
@@ -196,7 +184,7 @@ function evidenceGap(column: Column, { metric, group, populationGap }: Entry) {
   }
   if (group || metric.groups.length || ["same_source_upgrade_rate", "rule_conversion_rate",
       "renewal_rate", "recommendation_acceptance_rate"].includes(metric.id)) {
-    if (!group || !matureAssignments(column.data, metric, group) || denominator !== BigInt(row.observations) * scale) {
+    if (!group || !cohort(column.data, metric, group) || denominator !== BigInt(row.observations) * scale) {
       return "無法確認來源、方案、規則與群組成熟度";
     }
   }
@@ -254,7 +242,7 @@ function Cell({ column, entry, period }: { column: Column; entry?: Entry; period
   </td>;
 }
 
-export function AnalyticsComparison({ analysis, baseline }: { analysis: Column; baseline: Column }) {
+export function AnalyticsComparison({ analysis, baseline, view }: { analysis: Column; baseline: Column; view: CohortView }) {
   const current = indexRows(analysis.data), previous = indexRows(baseline.data);
   const periodIssue = periodGap(analysis.data.period, baseline.data.period);
   const keys = new Set([...current.keys(), ...previous.keys()]);
@@ -265,14 +253,16 @@ export function AnalyticsComparison({ analysis, baseline }: { analysis: Column; 
       <thead><tr><th scope="col">指標與分層</th><th scope="col">分析期間</th><th scope="col">基準期間</th><th scope="col">差額或不可比原因</th></tr></thead>
       <tbody>{Array.from(keys, key => {
         const a = current.get(key), b = previous.get(key);
+        const delta = difference(analysis, baseline, periodIssue, a, b);
         const { metric, group } = (a ?? b)!;
+        if (!view.visible(metric, group) && !(b && view.visible(b.metric, b.group))) return null;
         return <tr key={key}>
           <th scope="row">{metric.title}<small>{group ? group.key : metric.formula}</small>
             {a && b && a.metric.formula !== b.metric.formula && <small>基準期公式 · {b.metric.formula}</small>}
           </th>
           <Cell column={analysis} entry={a} period="分析期" />
           <Cell column={baseline} entry={b} period="基準期" />
-          <td>{difference(analysis, baseline, periodIssue, a, b)}</td>
+          <td>{delta}</td>
         </tr>;
       })}</tbody>
     </table>
