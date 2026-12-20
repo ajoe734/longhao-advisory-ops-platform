@@ -179,8 +179,11 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       if (numerator > allocated || observed > allocated) return true;
     }
     const checkAllocation = data.state === "complete" || allChainsObserved || matches.length > 0 || group.observations === 1;
-    if (chainTotals && checkAllocation && Object.hasOwn(chainLabels, group.key) &&
-        numerator !== (chainTotals.get(group.key) ?? 0n)) return true;
+    if (chainTotals && Object.hasOwn(chainLabels, group.key)) {
+      // Independent samples may cover less than this chain, never more.
+      const limit = chainTotals.get(group.key) ?? 0n;
+      if (numerator === null || numerator > limit || (checkAllocation && numerator !== limit)) return true;
+    }
     // A unique finance row remains evidence when duplicate rows prevent summation.
     if (comparable && isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost)) return true;
     // Duplicate rows prevent summation, but the observed record and its
