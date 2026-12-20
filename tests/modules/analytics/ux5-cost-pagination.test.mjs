@@ -62,6 +62,9 @@ doc = yaml.safe_load(open("api/openapi.yaml"))
 def checked(name, value):
     Draft202012Validator({"components":doc["components"], "$ref":"#/components/schemas/Analytics"+name}).validate(value)
     return value
+def merge_guided(rows):
+    return (replace(rows[0], numerator=rows[0].numerator + rows[1].numerator, denominator=Decimal(2)), *rows[2:])
+
 class SplitCosts(Costs):
     online = Decimal("0.01")
     guided_weight = 1999
@@ -84,7 +87,7 @@ class SplitCosts(Costs):
         elif self.variant == "hidden_guided":
             rows.append(replace(rows[0], id="hidden-guided", numerator=Decimal(0),
                                 detail_roles=frozenset({self.hidden_role})))
-        return replace(d, samples=tuple(rows))
+        return replace(d, samples=merge_guided(rows) if self.variant == "merged" else tuple(rows))
 
 class ZeroOnlineCosts(SplitCosts):
     online = Decimal(0)
@@ -99,8 +102,9 @@ class HouseholdCosts(Costs):
         d = super().metric(tenant, identifier, period, principal)
         if identifier != "service_cost_per_customer":
             return d
-        return replace(d, samples=tuple(replace(r, numerator=Decimal("0.41" if i < 40 else "0"))
-                                        for i, r in enumerate(d.samples)))
+        rows = tuple(replace(r, numerator=Decimal("0.41" if i < 40 else "0"))
+                                        for i, r in enumerate(d.samples))
+        return replace(d, samples=merge_guided(rows) if self.variant == "merged" else rows)
 
 def samples(actor, hidden_role, parent=False, split=None, households=False):
     p = PERSONAS_BY_KEY[actor].principal()
@@ -136,9 +140,12 @@ def samples(actor, hidden_role, parent=False, split=None, households=False):
             pages=[checked("RecordResult", page) for page in pages])
         if size == 40 and (households or split is SplitCosts):
             # Merge two guided rows in the summary only. Amount and households stay constant.
-            fewer = json.loads(json.dumps(out["segmented40"] if households else overview))
+            facts.variant = "merged"
+            fewer = service.view(p, *args)
+            facts.variant = None
             metric = next(m for m in fewer["metrics"] if m["id"] == "service_cost_per_customer")
-            metric["observations"] = 39
+            assert metric["observations"] == 39
+            metric["groups"][0]["observations"] = None
             out["segmented39"] = checked("Overview", fewer)
             cheaper = json.loads(json.dumps(pages))
             cheaper[1]["records"][-1 if households else -2]["numerator"] = "0.40" if households else "4.98"
@@ -698,7 +705,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
         for (const late of finance && reject ? [false, true] : [false]) {
           test(`${route} segmented limit ${actor} split ${split} ${scenario}, late ${late}`, async t => {
             const size = scenario === "40/41" ? 41 : scenario === "40/40" ? 40 : 39;
-            const data = { ...cases[40] };
+            const data = { ...cases[size === 41 ? 41 : 40] };
             data.overview = size === 39 ? cases.segmented39 : split ? cases[size].overview : cases["segmented" + size];
             if (scenario === "diagnostic") data.pages = cases.diagnostic.pages;
             if (scenario === "cent less") data.pages = cases.centLess;
@@ -747,7 +754,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
               await v.click("下一頁");
             }
             assert.ok(!v.conflict() && v.rows().length === 20);
-            assert.ok(table().includes(split ? "2.49975 元" : "0.41 元"));
+            assert.ok(table().includes(+costMetric(data).groups[0].value + " 元"));
             assert.equal(v.reads.filter(r => r.mode === "mock_reconciliation" && r.pathname.endsWith("/metrics")).length,
               reject ? 2 : 1);
             if (finance) assert.equal(v.amount("服務貢獻"), split ? "5,700" : "5,783.6");
