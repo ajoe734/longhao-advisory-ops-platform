@@ -173,6 +173,9 @@ const conflicts = {
   nullVsZero: [{ denominator: null }, { denominator: "0" }],
   emptyVsZero: [{ denominator: "" }, { denominator: "0" }],
   sameInvalid: [{ denominator: "1e0" }, { denominator: "1e0" }],
+  sameNull: [{ denominator: null }, { denominator: null }],
+  negativeZero: [{ numerator: "0" }, { numerator: "-0" }],
+  tooLong: [{}, { denominator: "0".repeat(120) + "1" }],
   excessScale: [{}, { denominator: "1.0000000" }],
   whitespace: [{}, { denominator: " 1" }],
   numericType: [{}, { denominator: 1 }],
@@ -207,7 +210,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           assert.match(v.rows()[19].textContent, /customer-19/);
 
           // Advance offset=0 -> 20 -> 40 to accumulate all 40 unique records (= 100 TWD).
-          // Double-counting sample-00 would reach 41 rows / 102.50 TWD and trigger conflict.
+          // Double-counting sample-00 would reach 41 rows and trigger conflict.
           await v.click("下一頁", () => (v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38")) || v.conflict());
           assert.ok(!v.conflict());
           await v.click("下一頁", () => (v.rows()?.length === 1 && v.rows()[0].textContent.includes("customer-39")) || v.conflict());
@@ -227,7 +230,6 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           );
         });
       }
-
     }
 
     for (const [variant, pair] of Object.entries(conflicts)) {

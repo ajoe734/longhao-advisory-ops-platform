@@ -1,4 +1,5 @@
 import { useLayoutEffect, useState } from "react";
+import { isAmount } from "./AnalyticsComparison";
 import { sameUtcInstant } from "./AnalyticsTime";
 import type { Metrics, RecordPage } from "./AnalyticsWorkbench";
 
@@ -10,9 +11,22 @@ type Evidence = {
   conflict: boolean;
 };
 
+// AnalyticsRecord requires strings of at most 120 characters. Compare the
+// nonnegative cost fields at decimal_wire precision without rounding either row.
+function costUnits(value: Row["numerator"]) {
+  if (!isAmount(value) || value.length > 120 || value.startsWith("-")) return null;
+  const [whole, fraction = ""] = value.split(".");
+  return BigInt(whole + fraction.padEnd(6, "0"));
+}
+
+function sameDecimal(a: Row["numerator"], b: Row["numerator"]) {
+  const units = costUnits(a);
+  return units !== null && units === costUnits(b);
+}
+
 function sameRecord(a: Row, b: Row) {
   return sameUtcInstant(a.at, b.at) && a.group === b.group && a.state === b.state &&
-    a.numerator === b.numerator && a.denominator === b.denominator &&
+    sameDecimal(a.numerator, b.numerator) && sameDecimal(a.denominator, b.denominator) &&
     a.sources.length === b.sources.length && a.sources.every((ref, i) => {
       const other = b.sources[i]!;
       return ref.module === other.module && ref.resource === other.resource && ref.id === other.id &&
