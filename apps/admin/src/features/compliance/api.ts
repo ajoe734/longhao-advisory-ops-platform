@@ -84,11 +84,121 @@ async function unpack<T>(response: Response): Promise<T> {
     response.headers.get("X-Correlation-Id") ?? value?.correlation_id ?? "");
 }
 
+// Local consumer of the DEV-4 proposal. There is no registered HTTP lookup yet.
+export type Operation =
+  | "create_compliance_material" | "revise_compliance_material" | "submit_compliance_material"
+  | "decide_compliance_material" | "record_compliance_material_use"
+  | "propose_compliance_policy" | "decide_compliance_policy";
+type Principal = Readonly<{ actor: string; tenant: string }>;
+type Lookup = {
+  operation: Operation; aggregate_id: string; expected_version: number; idempotency_key: string;
+  payload: Record<string, string | number | null>;
+};
+type Receipt = {
+  kind: "accepted";
+  command: Omit<Lookup, "payload"> & {
+    name: string; aggregate_type: string; tenant_id: string; actor_id: string;
+    command_fingerprint: string; fingerprint_basis: "canonical_command_json";
+  };
+  receipt: { aggregate_id: string; aggregate_version: number; event_ids: string[]; replayed: true };
+  result: Material | PolicyBoard;
+};
+type LookupResult = { kind: "unknown" } | { kind: "accepted"; path: string; version: number };
+const unknown = { kind: "unknown" } as const;
+const uuid = (value: unknown): value is string => typeof value === "string"
+  && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
+const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+
+// http.py::mutate derives the CREATE id before a response exists. Never infer
+// it from the selected row, a copy of a draft, or a historical result.
+async function createdMaterialId({ tenant, actor }: Principal, key: string) {
+  const namespace = "3243ebd8dc8b4f27a7920326e2dafcb3";
+  const name = new TextEncoder().encode(`${tenant}:${actor}:${key}`);
+  const bytes = new Uint8Array(16 + name.length);
+  for (let i = 0; i < 16; i++) bytes[i] = parseInt(namespace.slice(i * 2, i * 2 + 2), 16);
+  bytes.set(name, 16);
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-1", bytes));
+  hash[6] = (hash[6]! & 15) | 80;
+  hash[8] = (hash[8]! & 63) | 128;
+  const id = hex(hash.slice(0, 16));
+  return [id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20)].join("-");
+}
+
+// store.py::command_fingerprint. All seven validated bodies are flat and use
+// ASCII field names, UTF-8 text, bounded integers and nullable asset IDs.
+async function fingerprint({ operation, aggregate_id, expected_version, payload }: Lookup, aggregate_type: string) {
+  const command = { aggregate_id, aggregate_type, expected_version, name: "m14." + operation,
+    payload: Object.fromEntries(Object.keys(payload).sort().map(key => [key, payload[key]])) };
+  const bytes = new TextEncoder().encode(JSON.stringify(command));
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+}
+
+// The current shell passes a session-bound fetcher but no tenant or material
+// actor. The local adapter models verified identity on authorized GET responses.
+// These response headers are pending steward agreement. Never send them back.
+const principals = new WeakMap<typeof fetch, Principal>();
+
 export class ComplianceApi {
   constructor(readonly fetcher: typeof fetch) {}
 
-  get<T>(path: string, signal?: AbortSignal) {
-    return this.fetcher(`/api/v1/compliance${path}`, { signal }).then(unpack<T>);
+  get principal() { return principals.get(this.fetcher); }
+
+  async get<T>(path: string, signal?: AbortSignal) {
+    const response = await this.fetcher(`/api/v1/compliance${path}`, { signal, cache: "no-store" });
+    const value = await unpack<T>(response);
+    signal?.throwIfAborted();
+    const actor = response.headers.get("X-Actor-Id");
+    const tenant = response.headers.get("X-Tenant-Id");
+    const prior = this.principal;
+    if (actor !== null || tenant !== null || prior) {
+      if (!uuid(actor) || !uuid(tenant) || (prior && (actor !== prior.actor || tenant !== prior.tenant))
+          || (value && typeof value === "object" && "tenant_id" in value && value.tenant_id !== tenant)) {
+        throw new ComplianceError(403, "AUTHORIZATION_DENIED", "");
+      }
+      if (!prior) principals.set(this.fetcher, { actor, tenant });
+    }
+    return value;
+  }
+
+  async lookupReceipt(original: {
+    operation: Operation; key: string; version?: number; body: string; materialId?: string; principal?: Principal;
+  }, verifyResult: (result: Material | PolicyBoard, actor: string) => boolean, signal: AbortSignal): Promise<LookupResult> {
+    const { operation, key, version, body, principal } = original;
+    if (!principal || principal !== this.principal) return unknown;
+    const policy = operation === "propose_compliance_policy" || operation === "decide_compliance_policy";
+    const type = policy ? "compliance_policy" : "compliance_material";
+    const id = policy ? principal.tenant : operation === "create_compliance_material"
+      ? await createdMaterialId(principal, key) : original.materialId;
+    if (!uuid(id)) return unknown;
+    const expected = (version ?? 0) - Number(policy);
+    const request: Lookup = { operation, aggregate_id: id, expected_version: expected,
+      idempotency_key: key, payload: JSON.parse(body) };
+    signal.throwIfAborted();
+    const response = await this.fetcher("/api/v1/compliance/command-receipts:lookup", {
+      method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store", redirect: "error",
+      signal, body: JSON.stringify(request),
+    });
+    if (response.status === 401 || response.status === 403) {
+      throw new ComplianceError(response.status, "AUTHORIZATION_DENIED", "");
+    }
+    // In particular a missing route (404) says nothing about the original key.
+    if (response.status !== 200) return unknown;
+    const value: Receipt | { kind: "unknown" } = await response.json();
+    if (value?.kind !== "accepted") return unknown;
+    const { command, receipt, result } = value;
+    if (command?.name !== "m14." + operation || command.operation !== operation
+        || command.tenant_id !== principal.tenant || command.actor_id !== principal.actor
+        || command.aggregate_type !== type || command.aggregate_id !== id
+        || command.idempotency_key !== key || command.expected_version !== expected
+        || command.fingerprint_basis !== "canonical_command_json"
+        || command.command_fingerprint !== await fingerprint(request, type)
+        || receipt?.aggregate_id !== id || receipt.aggregate_version !== expected + 1 || receipt.replayed !== true
+        || !Array.isArray(receipt.event_ids) || receipt.event_ids.length !== 1 || !uuid(receipt.event_ids[0])
+        || result?.version !== (version ?? 0) + 1 || !Array.isArray(result.allowed_actions) || result.allowed_actions.length
+        || (!policy && (!("id" in result) || result.id !== id || result.tenant_id !== principal.tenant))
+        || !verifyResult(result, principal.actor)) return unknown;
+    // Only the target and public version cross this boundary, never historical grants or gates.
+    return { kind: "accepted", path: policy ? "/policies" : "/materials/" + id, version: result.version };
   }
 
   post<T>(path: string, body: string, key: string, version?: number) {
