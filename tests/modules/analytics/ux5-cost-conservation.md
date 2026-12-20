@@ -64,3 +64,17 @@ dev `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`，相鄰候選 `5cdc1fe5f69e32119
 
 1. 兩入口省略 online_model，五類各 10，觀測 2 或 null。costConflict 依筆數跳過 checkCosts 已累加的分攤，4 例仍顯示 2,497.5 元。service.py 的 summarize 加總分子，economics 與 module_facts.py 的 _unit_cost 使用同一分攤。完整清冊應按已知鏈比對，保留 unavailable 收入缺口的獨立多筆觀測，不補列。
 2. workbench_fixtures 的 otherVersion 總表改為 800.02，分攤 800.01。usePeriod 依 checked 跳過已有 chainTotals 的 costConflict，AnalyticsComparison.Source 仍允許開啟。兩入口、財務先到或後到，revised 分子 323.33 或 original 舊單據均顯示（8 敗），合法 313.33 與 labor-v7 均通過。應保留 mismatch 欄位並繼續核對明細，僅阻擋衝突成本，重讀可恢復。
+
+### 修正與再驗
+
+修前 App 重現提交 `967102ac61a66713adf270f304f792b8961f6495`。首次失敗時直接比較 DOM 節點造成大量輸出，中止後改比對文字，以上採完整重跑結果。
+
+| 案例 | 修正位置與版本 | 驗證結果 |
+| --- | --- | --- |
+| 省略鏈列 | `f56c902cbd69e3740d5974f5dfc428b709d114a1`，AnalyticsWorkbench.tsx 的 costConflict 對 complete 清冊比對已知鏈分攤，不再依賴 observations | A 加 `--test-name-pattern='omitted chain'` 4 過、0 敗、0 略過，退出 0。遮蔽成本、貢獻，收入 0 保留。分子還原 50 後顯示 25 元，總表仍只有原三欄 |
+| 總表及明細同時錯配 | `510508d584106a0296278cc8062d38e569ff6105`，usePeriod 以 checkCosts 回傳的 chainTotals 決定能否比對。未驗完分攤的提前返回仍無 chainTotals | 兩入口各 6 例通過。保留全體總服務成本缺口與收入 5,800，錯配隱藏下鑽，重新核對後可開啟 323.33 / 2。合法 313.33 / 2 明細可見 |
+| 正式服務合成資料省略親帶列 | 同上，沿用 test_ux5_snapshot_consistency.py 的 workbench_fixtures。新增的兩例初次使用錯誤按鈕名稱（44 過、2 敗），改用正式「查看對帳自動匹配率來源」 | 兩入口均擋住 2,497.5 元，保留收入與非成本來源下鑽 |
+
+上表 510508d5 為第二項修正的中間版本，完整 SHA 依上方 git log 命令及 PR #308 handoff 核對。沿用 A 的測試檔，以 `node --input-type=module -e` 動態 import，在 Response.json 收集含 period 的回應，按 metrics、records 或其餘分派 Overview、RecordResult、Economics，將 [名稱, 回應] 逐行送入 `PYTHONPATH=.:apps/api/src python3 tests/modules/analytics/test_ux5_snapshot_consistency.py`。46 過、0 敗、0 略過，175 份回應均無 OpenAPI 錯誤，退出 0。兩個 tsc 及 Vite write:false 同上，退出 0。
+
+第一次 C 退出 1，225 過、1 敗、0 略過。ux5-snapshot-consistency 的 allocation basis: unbacked chain 將人工 170 全移到標準鏈。拒算正確，但衝突狀態蓋掉指標列的分攤說明。`fb93493b6b3e3dda015edddfe742aecbdb17b2a6` 將 economics.gap 加入顯示用成本指標的 gaps，保留衝突狀態與總表欄位，並補專測斷言。Results 的比較期間請求使用原始 analysis.result 快照，避免顯示用副本觸發重複請求。

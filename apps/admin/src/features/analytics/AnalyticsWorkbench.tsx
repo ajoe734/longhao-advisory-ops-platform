@@ -485,7 +485,8 @@ function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: type
   const current = analysis.column;
   // Only the first overview chooses the server cutoff. Every other GET is pinned
   // to it, even when the response uses an equivalent timezone offset.
-  const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!current, saved, "baseline", current?.data);
+  const anchor = analysis.result.kind === "ready" ? analysis.result.value : undefined;
+  const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!anchor, saved, "baseline", anchor);
   const previous = baseline.column;
   const restore = useSourceReturn(saved, layoutSettled(analysis) &&
     (!current || !query.baseline || layoutSettled(baseline)));
