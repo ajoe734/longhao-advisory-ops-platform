@@ -1020,9 +1020,10 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
         "full", "subset", "gap", "over", "under", "single over", "single under",
         "subset unknown", "subset unknown over", "subset both unknown", "subset gap unknown",
         "subset absent", "subset absent over",
+        "unknown under", "single unknown under", "absent under", "single absent under",
       ]) {
-        const absent = scenario.startsWith("subset absent");
-        if (absent && scope === "group") continue;
+        const absent = scenario.includes("absent");
+        if (scope === "group" && (absent || scenario.endsWith("unknown under"))) continue;
         test(`${route} split costs ${scenario}, ${scope}, late finance ${late}`, async t => {
           const single = scenario.startsWith("single");
           const subset = scenario.startsWith("subset");
