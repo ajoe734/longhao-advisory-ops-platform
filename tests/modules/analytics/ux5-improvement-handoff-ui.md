@@ -1,0 +1,38 @@
+# UX5-KPI-DEV-19｜S21.4 改善提案
+
+接回 [UX5-KPI 工作包](../../../project/ux-v5-workpackets/UX5-KPI.md) 的 UC-21-H 第 4 步。此卡從授權分層紀錄開啟提案。正式環境尚未建立工作。母卡與外部驗收不變。
+
+## 基線與範圍
+
+- 起始 `ba51d3cbede0720fa703d7b687f9a04ad7ebfc43`。fetch 後快轉至 `476be57c5fba9fd23e0b05ad5089ed38ca6738f8`。本地與遠端 `codex2/ux5-kpi-dev-18` 均為 `ea06235bf7ae44a4071c8978f52bf927500bedc3`。PR #342 的 head 和 merge 分別對應此候選與本卡基線。單親 squash 已在 origin/dev，原候選非祖先，四檔逐檔 diff 無差異。
+- [AnalyticsWorkbench.tsx](../../../apps/admin/src/features/analytics/AnalyticsWorkbench.tsx) 的 Results 只在分析期掛一個 [AnalyticsImprovementHandoff.tsx](../../../apps/admin/src/features/analytics/AnalyticsImprovementHandoff.tsx)。operations.tsx 的營運入口與 finance.tsx 的營收入口沿用同一 Workbench，均未注入 port。沿用 analytics-controls、原有標籤與狀態提示。比較期保留讀取。
+- [DEV-18 adapter](../../../apps/api/src/modules/analytics/improvement_handoff.py) 與[契約提案](../../../database/proposals/ux-v5/analytics/improvement-handoff-contract.json) 的 transport、M10 與 M13 command 仍空缺。核對 api/openapi.yaml、crm 與 service_cases 後，現有商機行動、規則變更、客服受理及內控改善均不能承接此來源與觀察期。沒有變更 API、事件、資料表、中央路由、角色或外部模組。無 migration，回退限本卡前端與測試文件。
+
+## 操作與驗證
+
+[具名測試](ux5-improvement-handoff-ui.test.mjs) 用 Vite 記憶體編譯及 jsdom 掛載正式 AnalyticsWorkbench。測試替換 GET 與選用的 ImprovementPort，未模擬表單、下鑽、驗證或重播邏輯。原功能缺口於 `19d79c067d6941d582717231782209bff380a227`（只有測試）跑專測，授權紀錄已顯示但找不到「提出改善」，0 通過、1 失敗、0 略過，exit 1。首次送審，無前輪退修。
+
+| 情境 | 核對位置及修正版行為 |
+| --- | --- |
+| 分層下鑽與未接通 | usePeriod、useDrill、bind 沿用同一 module_data 摘要及當頁明細。須可下鑽、群組完整、無缺口、筆數吻合、觀測列有依據。選擇紀錄後顯示 metric、group、record_id、台北 start/end、原 as_of、metric_version、source_version、rule_versions、value、unit、numerator、denominator。正式預設明示未接通及尚未建立，只保留當前畫面草稿，無送出或新增 HTTP 請求。 |
+| 責任與目標 | bind 將同來源升級、規則轉換、續約限定為 M10，逐筆核對 source_generation 版本。服務成本限 M13，須財務核對完整、鏈別及 M14 active_contract_service 版本吻合。M13 案用合成 Facts 經正式 AnalyticsService 與 ImprovementHandoff.preview 取得資料，驗證 TWD 120.55。validate 檢查非零小寫 UUID、問題及措施非空各至多千字、非負 18.6 十進位字串、比例上限 1、台北快照日後且分析期外的非空半開觀察期。 |
+| 來源與權限變更 | matches 核對預覽、來源版本、規則、數值及 evidence 的 module/resource/id/version/at。換紀錄、重讀、篩選、日期編輯、撤權使舊畫面失效，延遲預覽不能自行送出。群組跨頁完整性、租戶及 actor 綁定由 adapter 在 preview 與 submit 重新驗證。 |
+| 合成成功與拒絕 | Proposal.act 只送 selection、伺服器 fingerprint、module、owner_id、problem、measure、target、observe_from、observe_until、承接端 expected_version 與 idempotency_key。未傳數值、導覽連結或身分。連點僅一次。403、409 保留唯讀參考並要求重查。 |
+| 未知與恢復 | unknown、斷線及無有效 work_id 都不報成功或自動重送。明示續辦用同一完整 Request，版本改變阻擋重播。只有合成 port 可執行。實際 lookup、原子去重、寫入、稽核及 outbox 待目標模組驗收。關閉或切換來源清除草稿，未做跨會話持久化。 |
+
+## 可重跑檢查
+
+Node 22.23.5、Python 3.12，共用 venv。程式及測試版 `82ec9846dbf6c36f9f8485b08ca371c64d3603e1`，後續只補本文。Python 套件在基線啟動，期間無 Python 或契約變更。
+
+```sh
+export PATH="$PWD/../../../../.venv/bin:$PATH" PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+python -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/analytics/ qa/test_ux_v4_analytics.py
+export LONGHAO_DECISION_SQLITE_PATH=:memory:
+node --test tests/modules/analytics/ux5-improvement-handoff-ui.test.mjs
+node --test --test-concurrency=2 tests/modules/analytics/ux5-*.test.mjs
+npm --prefix apps/admin run typecheck
+git diff --check origin/dev...HEAD
+```
+
+- Python analytics 與 QA 173 通過、0 失敗、0 略過，exit 0。FastAPI telemetry 及 Starlette TestClient 兩項棄用警告。
+- 正式元件專測 12 通過、0 失敗、0 略過，exit 0。已計入全套。型別檢查 exit 0。
