@@ -7,7 +7,7 @@ export function trusted<T>(state: string, value: T | null): T | null {
 }
 
 function metricState(metric: Metric, row: Summary, costs: CostCheck): string {
-  if (metric.state === "restricted") return metric.state;
+  if (metric.state === "restricted" || row.state === "restricted") return "restricted";
   if (!metric.source_version?.trim()) return "unversioned";
   if (metric.state === "unavailable") return metric.state;
   if (metric.unit === "TWD" && (row.state === "complete" || row.state === "partial") && costs !== "complete") {
@@ -71,7 +71,7 @@ function Value({ metric, row, state, compare }: { metric: Metric; row: Summary; 
     <strong>{trusted(state, row.value) === null ? labels[state] : amount(row.value, metric.unit)}</strong>
     {note && <small>（{note}）</small>}
     {state !== "restricted" && <>
-      {compare && <small>分子 / 分母（{metric.denominator_label}） {amount(row.numerator)} / {amount(row.denominator)}</small>}
+      {compare && <small>分子 / 分母（{metric.denominator_label}） {amount(trusted(state, row.numerator))} / {amount(row.denominator)}</small>}
       {row.observations !== null && <small>
         {!compare && <>分母：{metric.denominator_label} {amount(row.denominator)} · </>}
         觀測 {row.observations} · 待結果 {row.pending ?? "未知"}
@@ -136,17 +136,18 @@ function evidenceGap(column: Column, { metric, group }: Entry) {
   const row = group ?? metric;
   const state = metricState(metric, row, column.costs);
   if (state === "restricted") return "權限不足";
-  if (state === "unversioned") return "缺少來源版本";
+  if (state === "unversioned" || !metric.source_version?.trim()) return "缺少來源版本";
   if (row.state === "partial" || (row.pending ?? 0) > 0) return "仍有待結果樣本，僅供觀察";
   if (row.gaps.length || metric.gaps.length) return row.gaps[0] || metric.gaps[0] || "來源有缺口";
   if (state === "segmented") return "請核對各分層";
-  if (metric.unit === "TWD") {
+  if (metric.unit === "TWD" || metric.id === "service_cost_per_customer") {
     if (column.costs === "unchecked") return "無權核對財務來源";
     if (state !== "complete") return labels[state] ?? "成本缺證";
     // AnalyticsEconomics.policy_state is only TBD. A statement version or
     // mock_closed cannot stand in for an approved allocation policy version.
     return "成本分攤政策版本待核定";
   }
+  if (metric.unit !== "minutes" && metric.unit !== "ratio") return "無法確認單位";
   if (state !== "complete" || row.pending !== 0 || !Number.isSafeInteger(row.observations) || !row.observations ||
       row.observations < 0 || !isAmount(row.denominator) || units(row.denominator) <= 0n) return "成熟樣本或分母不足";
   if (!isAmount(row.value) || !isAmount(row.numerator)) return "缺少指標數值或分子";
@@ -164,7 +165,10 @@ function evidenceGap(column: Column, { metric, group }: Entry) {
       metric.id === "renewal_rate" || metric.id === "recommendation_acceptance_rate") {
     // Only _assigned supplies a checked rule and a maturity cutoff for every
     // assignment. Keep all six cohort_key fields, including the assignment month.
-    if (!group || metric.state !== "segmented" || column.data.mode !== "module_data" ||
+    const month = group?.key.split("／")[3];
+    const { start, end } = column.data.period;
+    if (!group || !month || month < start.slice(0, 7) || month + "-01" >= end ||
+        !group.key.split("／").every(field => field.trim()) || metric.state !== "segmented" || column.data.mode !== "module_data" ||
         !["same_source_upgrade_rate", "rule_conversion_rate"].includes(metric.id) ||
         metric.source_version !== "m10-source-generation-v1" ||
         !/^S0[1-7]／[^／@]+@[^／@]+／[1-9]\d*／\d{4}-(?:0[1-9]|1[0-2])／[^／]+／[^／]+$/.test(group.key) ||
@@ -174,7 +178,24 @@ function evidenceGap(column: Column, { metric, group }: Entry) {
   return null;
 }
 
-function difference(analysis: Column, baseline: Column, a?: Entry, b?: Entry) {
+// Compare closed Taipei windows of equal duration, or the same number of
+// whole calendar months (February and March do not have equal day counts).
+function periodGap(a: Metrics["period"], b: Metrics["period"]) {
+  for (const period of [a, b]) {
+    if (Date.parse(period.as_of) < Date.parse(period.end + "T00:00:00+08:00")) {
+      return (period === a ? "分析" : "基準") + "期間在快照時尚未結束";
+    }
+  }
+  const days = (p: typeof a) => Date.parse(p.end) - Date.parse(p.start);
+  const month = (day: string) => Number(day.slice(0, 4)) * 12 + Number(day.slice(5, 7));
+  const months = (p: typeof a) => month(p.end) - month(p.start);
+  if (days(a) !== days(b) && !([a.start, a.end, b.start, b.end].every(day => day.endsWith("-01")) && months(a) === months(b))) {
+    return "期間長度與整月口徑不同";
+  }
+  return null;
+}
+
+function difference(analysis: Column, baseline: Column, periodIssue: string | null, a?: Entry, b?: Entry) {
   if (!a || !b) return "不可比 · " + (a ? "基準" : "分析") + "期間缺少相同指標或分層";
   if (analysis.data.metric_version !== baseline.data.metric_version) return "不可比 · 指標口徑版本不同";
   const left = a.metric, right = b.metric;
@@ -186,6 +207,7 @@ function difference(analysis: Column, baseline: Column, a?: Entry, b?: Entry) {
   const currentGap = evidenceGap(analysis, a);
   const baseGap = evidenceGap(baseline, b);
   if (currentGap || baseGap) return "不可比 · " + (currentGap ? "分析期間" + currentGap : "基準期間" + baseGap);
+  if (periodIssue) return "不可比 · " + periodIssue;
   const current = (a.group ?? left).value, base = (b.group ?? right).value;
   if (!isAmount(current) || !isAmount(base)) return "不可比 · 缺少數值";
   const delta = units(current) - units(base);
@@ -198,12 +220,14 @@ function Cell({ column, entry, period }: { column: Column; entry?: Entry; period
   const state = metricState(metric, group ?? metric, column.costs);
   return <td>
     <Value metric={metric} row={group ?? metric} state={state} compare />
+    {state !== "complete" && state !== "restricted" && trusted(state, (group ?? metric).value) !== null && <small>{labels[state]}</small>}
     <Source column={column} metric={metric} group={group} state={state} period={period} />
   </td>;
 }
 
 export function AnalyticsComparison({ analysis, baseline }: { analysis: Column; baseline: Column }) {
   const current = indexRows(analysis.data), previous = indexRows(baseline.data);
+  const periodIssue = periodGap(analysis.data.period, baseline.data.period);
   const keys = new Set([...current.keys(), ...previous.keys()]);
   if (!keys.size) return <p role="status">兩期都沒有可核對的指標。</p>;
   return <div className="analytics-table analytics-comparison" tabIndex={0} role="region" aria-label="兩期指標對照">
@@ -217,7 +241,7 @@ export function AnalyticsComparison({ analysis, baseline }: { analysis: Column; 
           <th scope="row">{metric.title}<small>{group ? group.key : metric.formula}</small></th>
           <Cell column={analysis} entry={a} period="分析期" />
           <Cell column={baseline} entry={b} period="基準期" />
-          <td>{difference(analysis, baseline, a, b)}</td>
+          <td>{difference(analysis, baseline, periodIssue, a, b)}</td>
         </tr>;
       })}</tbody>
     </table>
