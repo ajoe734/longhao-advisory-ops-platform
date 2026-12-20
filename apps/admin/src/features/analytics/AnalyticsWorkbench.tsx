@@ -165,16 +165,19 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   const allChainsObserved = Object.keys(chainLabels).every(id =>
     metric.groups.some(group => group.key === id && group.state === "complete"));
   const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
-  function conflictsWithChain(key: string, numerator: bigint | null, single: boolean) {
+  function conflictsWithChain(key: string, numerator: bigint | null, single: boolean, observedTotal = 0n) {
     const matches = data.chains.filter(row => row.id === key);
     const chain = matches.length === 1 ? matches[0] : undefined;
     if (chainTotals && Object.hasOwn(chainLabels, key)) {
       // Independent samples may cover less than this chain, never more.
       const limit = chainTotals.get(key) ?? 0n;
+      if (observedTotal > limit) return true;
       const exact = single || data.state === "complete" || allChainsObserved || matches.length > 0;
       if (exact ? numerator !== limit : numerator !== null && numerator > limit) return true;
     }
-    return comparable && isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost);
+    if (!comparable || !isAmount(chain?.total_cost)) return false;
+    const limit = costCents(chain.total_cost);
+    return numerator !== limit || (limit !== null && observedTotal > limit);
   }
 
   const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
@@ -211,15 +214,16 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
     if (numerator === null) return true;
     pageTotal += numerator;
     if (subsetLimit !== undefined && pageTotal > subsetLimit) return true;
-    const group = complete.find(row => row.key === record.group);
-    if (group && numerator !== costCents(group.numerator)) return true;
     if (record.group) {
-      if (conflictsWithChain(record.group, numerator, true)) return true;
-      if (chainTotals && Object.hasOwn(chainLabels, record.group)) {
-        const total = (byChain.get(record.group) ?? 0n) + numerator;
-        if (total > (chainTotals.get(record.group) ?? 0n)) return true;
-        byChain.set(record.group, total);
+      // Group and unique statement amounts remain evidence even with an incomplete ledger.
+      const total = (byChain.get(record.group) ?? 0n) + numerator;
+      for (const group of complete) {
+        if (group.key !== record.group) continue;
+        const limit = costCents(group.numerator);
+        if (limit === null || numerator !== limit || total > limit) return true;
       }
+      if (conflictsWithChain(record.group, numerator, true, total)) return true;
+      byChain.set(record.group, total);
     }
     if (record.sources.some(ref => data.allocations.some(({ source }) =>
       traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version))) return true;
@@ -491,9 +495,10 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
     if (conflict && saved[side]?.id === "service_cost_per_customer") saved[side] = undefined;
   }, [conflict, summary, saved, side]);
   const costs = conflict ? "conflict" : checked;
-  const economics = economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, costs, mismatch) : undefined;
+  const statementCosts = checked === "missing" || checked === "allocationGap" ? checked : costs;
+  const economics = economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, statementCosts, mismatch) : undefined;
   // Conflict disables the drill. Keep the statement's field-level reason visible alongside it.
-  const allocationGap = conflict && checked === "allocationGap" ? economics?.gap : null;
+  const allocationGap = conflict && statementCosts !== costs ? economics?.gap : null;
   const display = summary && allocationGap ? {
     ...summary,
     metrics: summary.metrics.map(metric => metric.id === "service_cost_per_customer"
