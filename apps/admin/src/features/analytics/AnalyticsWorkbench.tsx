@@ -100,7 +100,7 @@ function checkCosts(authorized: boolean, result: Load<Economics>): { checked: Co
   if (!ledgerCurrencyMatches(data) || data.allocations.some(row => row.currency !== data.currency)) return { checked: "currencyGap" };
   // Only compare reported amounts. An absent share contributes nothing to a
   // verified category, but an absent display value must stay unavailable.
-  const differs = (value: Amount, expected: bigint) => isAmount(value) && costCents(value) !== expected;
+  const differs = (value: Amount | undefined, expected: bigint) => isAmount(value) && costCents(value) !== expected;
   const chainTotals = new Map<string, bigint>();
   const categories = new Map<string, { total: bigint; shares: Map<string, bigint> }>();
   for (const row of data.allocations) {

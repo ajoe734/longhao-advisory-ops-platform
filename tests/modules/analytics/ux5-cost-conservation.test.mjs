@@ -48,7 +48,7 @@ function statement(amount = "10", total = "50") {
   };
 }
 
-async function mount(t, data, route = "/crm/funnel") {
+async function mount(t, data, route = "/crm/funnel", metrics = []) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/?as=finance-operator#" + route, runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -64,7 +64,7 @@ async function mount(t, data, route = "/crm/funnel") {
     const params = Object.fromEntries(searchParams);
     const envelope = { mode: params.mode, metric_version: "ux4-kpi-v2",
       period: { start: params.period_start, end: params.period_end, timezone: "Asia/Taipei", as_of: cutoff } };
-    if (pathname.endsWith("/metrics")) return Response.json({ ...envelope, can_view_economics: actor === "finance-operator", metrics: [] });
+    if (pathname.endsWith("/metrics")) return Response.json({ ...envelope, can_view_economics: actor === "finance-operator", metrics: actor === "finance-operator" ? metrics : [] });
     if (pathname.endsWith("/service-economics")) {
       reads.push([actor, params.as_of]);
       return Response.json({ ...envelope, ...data });
@@ -175,4 +175,35 @@ test("switching identity drops finance evidence and its open gap", async t => {
   await until(() => v.find(panel)?.textContent.includes("沒有可核對的指標"));
   assert.doesNotMatch(v.find(".analytics").textContent, /分攤金額不一致|cost-v1|三條服務鏈的收入與成本/);
   assert.equal(v.reads.length, 1);
+});
+
+test("a contradictory statement masks the cost KPI, a ledger-only gap preserves its independent evidence", async t => {
+  const data = statement();
+  const metric = {
+    id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", source: "服務成本清冊",
+    formula: "成本 ÷ 有效戶", denominator_label: "有效戶", source_version: "cost-v1", state: "segmented",
+    can_drill: false, numerator: null, denominator: null, value: null, observations: 1, pending: 0, gaps: [],
+    groups: [{ key: chains[0], numerator: "50", denominator: "2", value: "25",
+      state: "complete", observations: 1, pending: 0, gaps: [] }],
+  };
+  data.cost_totals.ai = "11";
+  const v = await mount(t, data, "/finance/revenue", [metric]);
+  rejected(v);
+  assert.match(v.find(".analytics table").textContent, /每戶服務成本.*不可計算.*分攤/);
+  assert.doesNotMatch(v.find(".analytics table").textContent, /25 元/);
+  data.state = "unavailable";
+  data.gaps = ["缺少收入認列證據"];
+  data.entries = [];
+  data.consolidated.recognized = null;
+  for (const row of data.chains) {
+    row.costs = costs(null);
+    row.total_cost = row.contribution = null;
+  }
+  data.cost_totals = costs(null);
+  data.total_cost = data.contribution = null;
+  v.button("套用").click();
+  await until(() => v.find(".analytics-economics")?.textContent.includes("缺少收入認列證據"));
+  assert.match(v.find(".analytics table").textContent, /25 元/);
+  assert.deepEqual(v.cells("總服務成本"), Array(4).fill("—"));
+  assert.deepEqual(v.cells("服務貢獻"), Array(4).fill("不可計算"));
 });
