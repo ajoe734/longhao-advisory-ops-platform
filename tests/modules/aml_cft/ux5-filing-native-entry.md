@@ -41,3 +41,14 @@ C1 除既有十項清單外，新測試將 middleware 的 world.tick() 觸發的
 ## 未驗項
 
 [HTTP 契約提案](../../../database/proposals/ux-v5/aml/filing-http-contract.md) 的請求與回應 schema 未改，對應 apps/admin/src/features/aml_cft/api.ts 的 getFiling、commandFiling。中央 OpenAPI、RBAC、catalog、產生器與 fixtures 待 steward。未變動共用 App、UI、migration。僅記憶體與合成通路，未驗 PG、RLS、重啟恢復、瀏覽器 S17.3、真實申報、BIZ-AML-01 或完整母卡。Antigravity 獨審與同版 CI 待候選流程。
+
+## 續驗回執與補正後的隔離
+
+從已發布的 `04d512c32be6942fea2bc420ac5ef03a893d6f29` 接續。`origin/dev` 前進至 `2bb295a138696cceedfc9bafd0a9d7270c44284f`，差異只在 tests/e2e/ux5_uat，本次保留原基線。查無既有 PR 或鎖定候選。
+
+| 觸發情境 | 依據與修正 | 實跑與限制 |
+| --- | --- | --- |
+| 原生隔離斷言原只在 pending 時執行 | test_native_recovery_and_correction 的 assert_isolated 在失聯及保存回執、建立補正後各執行一次。sales／異租戶 GET 與同鍵 POST 分別拒絕為 403／404，案件版本為空，無提交 ID、核決雜湊、回執 ID 或補正文。原承辦重播仍取得原回執，提交總數維持一次。 | 測試覆蓋補強，未發現舊版產品洩漏。沿用上方環境，A 命令於提交前同份測試碼 3 過、0 敗、0 略過，exit 0。合成身分及 provider。 |
+| 模組操作清單仍少兩項 | 於 `1b69ac8fc0b5995d6bf0c6b444111fcc9cfe0a44` 重跑 D 與 C2 命令。 | D 4 過、0 敗、0 略過，exit 0。C2 116 過、1 敗、0 略過，exit 1。唯一失敗仍為 [test_contract_worker_http.py:37](test_contract_worker_http.py#L37)。 |
+
+最小重現為 `"$p" -m pytest -q "$d/test_contract_worker_http.py::test_all_m04_openapi_operations_have_http_routes"`。此測試直接匯入 M04 ROUTES，比對固定集合。請 Supervisor 核對衝突並在本卡 write_scopes 加入該檔，再由 Codex2 保留集合等值斷言，明列模組已掛載、中央尚未登錄的兩個申報操作。未交審，無同版 CI 結論。
