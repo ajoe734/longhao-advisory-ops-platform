@@ -315,7 +315,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
             failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
         write_json(path, failed)
         failure = receipt.report(tmp_path, context, rows, selected, {**codes, name: 1})
-        assert failure["totals"] == dict(FAIL=1, PASS=len(active) - 1, BLOCKED=len(rows) - len(active) - 1, NOT_RUN=1)
+        assert failure["totals"] == dict(FAIL=1, PASS=len(active) - 1, BLOCKED=len(rows) - len(active) - 2, NOT_RUN=2)
         failed_row, = (row for row in failure["cases"] if row["result"] == "FAIL")
         assert failed_row["test_id"] == f"{name}.mjs::{name}" and failed_row["evidence"]
         assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1

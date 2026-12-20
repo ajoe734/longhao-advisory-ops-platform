@@ -102,3 +102,118 @@ def test_offline_never_grants_credit(tmp_path, observations):
         validate(tmp_path, context, rows, [SCREEN], report)
 
 
+@pytest.mark.parametrize("path,value,reason", [
+    ("world.binding.run_id", "different", "mixed compliance run"),
+    ("trace.binding.product_sha", "b" * 40, "mixed browser run"),
+    ("world.board.version", 3, "wrong company gates"),
+    ("world.board.lines.2.versions.0.revision", 2, "wrong policy revision"),
+    ("world.board.lines.2.versions.0.effective_at", "2026-12-01", "wrong policy revision"),
+    ("world.board.lines.2.versions.0.training_evidence.sha256", "0" * 64, "wrong policy asset"),
+    ("world.board.service_gates.items.1.customer_display_allowed", True, "wrong company gates"),
+    ("world.http.5.sha256", "0" * 64, "wrong compliance GET"),
+    ("world.http", [], "missing compliance samples"),
+    ("world.unchanged", False, "mixed compliance world"),
+    ("world.after.commands", 2, "mixed compliance world"),
+    ("world.after.outbox", 2, "mixed compliance world"),
+    ("world.after.audits", 2, "mixed compliance world"),
+    ("world.writes", 1, "mixed compliance world"),
+    ("trace.checks", [], "incomplete probe"),
+    ("check.result", "SKIP", "invalid compliance check"),
+    ("check.steps", [], "wrong compliance screen"),
+    ("check.steps.1.details.適用判斷", "舊約", "wrong compliance screen"),
+    ("check.steps.1.latest", "合成核准", "wrong compliance screen"),
+    ("check.steps.2.cleared", False, "wrong compliance screen"),
+    ("check.steps.3.cleared", False, "wrong compliance screen"),
+    ("check.http.1.etag", '"3"', "wrong compliance GET"),
+    ("check.http.1.body.lines.2.versions.0.change_summary", "改寫", "wrong compliance GET"),
+    ("check.http.3.actor", "compliance-reviewer", "wrong compliance GET"),
+    ("check.write_requests", 1, "wrong compliance screen"),
+    ("check.read_requests", 5, "wrong compliance screen"),
+])
+def test_reject_changed_observation(tmp_path, observations, path, value, reason):
+    context, rows, trace, world = observations
+    trace, world = deepcopy(trace), deepcopy(world)
+    target = dict(trace=trace, world=world, check=trace["checks"][1])
+    *parts, key = path.split(".")
+    for field in parts:
+        target = target[int(field) if isinstance(target, list) else field]
+    target[key] = value
+    artifacts(tmp_path, trace, world)
+    with pytest.raises(ValueError, match=reason):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("state", sorted(receipt.POLICY_IMAGES))
+def test_missing_image(tmp_path, observations, state):
+    context, rows, trace, world = observations
+    artifacts(tmp_path, trace, world)
+    (tmp_path / f"compliance-{state}-1440.png").unlink()
+    with pytest.raises(ValueError, match="missing evidence"):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+def test_real_app_policy_disclosure_and_role_switch(observations):
+    """Render the real App in jsdom. Replay only the four captured HTTP exchanges."""
+    _, _, trace, _ = observations
+    script = r"""
+    import assert from "node:assert/strict";
+    import { createRequire } from "node:module";
+    import { readFileSync } from "node:fs";
+    import { setTimeout as delay } from "node:timers/promises";
+    import { assertPolicy, cleared, readPolicy } from "./tests/e2e/ux5_uat/compliance.mjs";
+    const load = createRequire(process.cwd() + "/apps/admin/package.json");
+    const { JSDOM } = load("jsdom");
+    const { build } = load("vite");
+    const bundle = await build({ root: "apps/admin", logLevel: "error", configFile: false, build: { write: false } });
+    const { http, steps } = JSON.parse(readFileSync(0, "utf8"));
+    const { window } = new JSDOM('<div id="root"></div>', {
+      url: "https://example.invalid/admin/?as=compliance-reviewer#/compliance",
+      runScripts: "outside-only", pretendToBeVisual: true,
+    });
+    globalThis.document = window.document;
+    const identities = [http[0], http[2]].map(({actor, actor_id}) => ({
+      key: actor, actor_id, group: "合成", label: actor, authorization: "sample-" + actor, roles: [actor.replace("-", "_")],
+    }));
+    const requests = [];
+    window.fetch = async (url, init = {}) => {
+      if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M14", status: "loaded" }] });
+      if (url === "/internal/platform/dev-identities") return Response.json({items: identities});
+      const sample = http[requests.length];
+      requests.push([url, init.method ?? "GET", init.headers.get("Authorization")]);
+      return Response.json(sample.body, {status: sample.status});
+    };
+    async function find(selector) {
+      for (let i = 0; i < 200; i++) {
+        const el = document.querySelector(".compliance-workspace " + selector);
+        if (el) return el;
+        await delay(10);
+      }
+      assert.fail(selector);
+    }
+    try {
+      window.eval(bundle.output.find(item => item.isEntry).code);
+      await find(".panel p:not([role])");
+      (await find("nav button:nth-child(2)")).click();
+      const revision = await find("details details[open]");
+      revision.parentElement.querySelector("summary").click();
+      assert.ok(revision.parentElement.open);
+      const view = readPolicy(revision);
+      assert.deepEqual(view, steps[1]);
+      const row = assertPolicy(http[1].body, view);
+      assert.throws(() => assertPolicy(http[1].body, {...view, latest: "已生效"}));
+      assert.equal(cleared(row, row.training_evidence.asset_id), false);
+      const select = document.querySelector(".identity select");
+      select.value = "sales";
+      select.dispatchEvent(new window.Event("change", {bubbles: true}));
+      await find('[data-state="denied"]');
+      assert.ok(cleared(row, document.body.innerHTML));
+      (await find("nav button:nth-child(2)")).click();
+      await find('section.panel [data-state="denied"]');
+      assert.ok(cleared(row, document.body.innerHTML));
+      assert.deepEqual(requests, http.map(h => [h.path, h.method, "sample-" + h.actor]));
+    } finally {
+      window.close();
+    }
+    """
+    subprocess.run(["node", "--input-type=module", "-e", script], input=json.dumps(trace["checks"][0]),
+                   text=True, check=True, cwd=receipt.ROOT, timeout=60)

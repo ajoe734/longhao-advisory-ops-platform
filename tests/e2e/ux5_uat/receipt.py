@@ -2283,7 +2283,7 @@ def policy_steps(board, context):
 
 
 def compliance_observations(world, context, checks):
-    counts = dict(commands=1, aggregates=1, audits=1, outbox=1, assets=3)
+    counts = dict(commands=1, aggregates=1, audits=1, outbox=1, assets=5)
     require(same(world["binding"], context) and context["tenant_id"] == TENANT and context["provider_mode"] == "synthetic"
             and context["persistence_mode"] == "memory" and world["unchanged"] is True and same(world["writes"], 0)
             and same(world["before"], counts) and same(world["after"], counts), "mixed compliance world or write")
@@ -2297,7 +2297,8 @@ def compliance_observations(world, context, checks):
     for check in checks:
         start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
         require(previous <= start < end and same(check["steps"], steps) and same(check["before"], check["after"])
-                and same(check["before"], checks[0]["before"]) and check["before"]["assets"] == 3
+                and same(check["before"], checks[0]["before"])
+                and same(check["before"], dict(assets=5, outbox=1, pending_retries=0, relayed_events=0))
                 and same([check["read_requests"], check["write_requests"], check["external_requests"]], [4, 0, 0]),
                 "wrong compliance screen, effects or interval")
         previous = start

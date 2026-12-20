@@ -53,6 +53,25 @@ async function effects(admin, tenant) {
 
 const base = "/api/v1/compliance/";
 
+// Shared with the socket-free App test. Playwright serializes this function.
+export function readPolicy(revision) {
+  const line = revision.parentElement;
+  const group = line.parentElement;
+  const summary = line.querySelector(":scope > summary");
+  const text = (el, selector) => el.querySelector(selector).textContent.trim();
+  const [current, latest] = summary.querySelectorAll("span");
+  const [created, checksum] = revision.querySelectorAll(":scope > p");
+  return {
+    actor: document.querySelector(".identity select").value,
+    scope: text(group, "h4"), gate: text(group, ":scope > p"), warning: text(group.parentElement, ":scope > p"),
+    document: summary.textContent.split(current.textContent)[0].trim(),
+    current: current.textContent, latest: latest.textContent,
+    revision: text(revision, "summary"), created: created.textContent, checksum: checksum.textContent,
+    details: Object.fromEntries(Array.from(revision.querySelectorAll("dt"),
+      dt => [dt.textContent, dt.nextElementSibling.textContent])),
+  };
+}
+
 export function assertPolicy(board, view) {
   const line = board.lines.find(l => l.service_scope === "model_signal_subscription" && l.document === "contract");
   const [row] = line.versions;
@@ -97,6 +116,10 @@ async function observe(page, trace, check, actors) {
     assert.equal(res.status(), actor === actors.sales ? 403 : 200);
     assert.equal(page.url(), origin + trace.entry);
     assert.equal(await identity.inputValue(), actor.key);
+    if (res.status() === 200) {
+      assert.equal(res.headers()["x-actor-id"], actor.actor_id);
+      assert.equal(res.headers()["x-tenant-id"], trace.binding.tenant_id);
+    }
     const body = await res.json();
     check.http.push({ actor: actor.key, actor_id: actor.actor_id, method: res.request().method(), path,
       status: res.status(), correlation: res.headers()["x-correlation-id"], etag: res.headers().etag ?? null, body });
@@ -122,20 +145,7 @@ async function observe(page, trace, check, actors) {
   await summary.click();
   const revision = summary.locator("..").locator(":scope > details[open]");
   await revision.locator("dl").waitFor();
-  const text = async el => {
-    await el.waitFor();
-    return (await el.textContent()).trim();
-  };
-  const view = {
-    actor: await identity.inputValue(), scope: await text(group.locator("h4")),
-    gate: await text(group.locator(":scope > p")), warning: await text(panel.locator(":scope > p")),
-    document: await summary.evaluate(el => el.innerText.split("\n")[0].trim()),
-    current: await text(summary.locator("span").first()), latest: await text(summary.locator("span").last()),
-    revision: await text(revision.locator("summary")), created: await text(revision.locator("p").first()),
-    checksum: await text(revision.locator("p").nth(1)),
-    details: await revision.locator("dt").evaluateAll(nodes =>
-      Object.fromEntries(nodes.map(dt => [dt.textContent, dt.nextElementSibling.textContent]))),
-  };
+  const view = await revision.evaluate(readPolicy);
   const row = assertPolicy(board, view);
   check.steps.push(view);
   await shot("scope", group.locator("h4"));
