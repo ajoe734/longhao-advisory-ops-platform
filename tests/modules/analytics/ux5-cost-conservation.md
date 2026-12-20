@@ -216,3 +216,23 @@ node --test --test-name-pattern='omitted guided|parent bound' tests/modules/anal
 定稿沿用本文第 155–174 行四項命令，皆退出 0。analytics ux5 全套 444 過、0 敗、0 略過，含 10/999、明確零、缺值、獨立 153.33、暫估、同單版本錯配、非成本下鑽與身分切換。另跑專測 264 過、0 敗、0 略過，1,637 份回應經 test_ux5_snapshot_consistency.py 驗證均符合 OpenAPI。兩份 tsconfig 的 tsc、Vite 8.3.8 write:false 與 git diff --check 通過。
 
 origin/dev `499bd658389fab981535ce327860f20e2c9b5293` 僅新增配對相關變更，沿用共同基準。定稿後只更新本文件，候選 SHA 依本文開頭命令及 handoff 核對。無視覺、授權、契約、migration 或正式設定變更。依 VM 限制未啟動服務、瀏覽器、PG 或外部驗收。待 Codex 同 SHA 獨審、必要 CI 與合併，正式來源與營運驗收由 UX5-KPI 接回。
+
+## PR #308 Codex 退修｜完整父分子與清冊缺口下的同鏈累計
+
+共同 dev `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`，origin/dev `499bd658389fab981535ce327860f20e2c9b5293`。上兩次候選 `6ebdd87619d4e242e671ea93b8f689123220ec7a` → `c5810a74d6f5f70314815f15cb1ce414aeabd57b`。測試提交 `a5210d7e2783422186403339c6e9b6382dd293eb` 保留後者 App，在 ux5-cost-conservation.test.mjs 用 mount、finance.otherVersion 與 allCosts 重現。Node v22.23.5，正式 App/jsdom 的 /crm/funnel、/finance/revenue 僅攔截合成 GET。下鑽分財務先到及晚到。
+
+```sh
+node --test --test-name-pattern='parent subset|gap chain' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-name-pattern='parent subset' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```
+
+第一行修前 16 過、34 敗、0 略過，退出 1。父額修正 `38350770b5a5cd47e4d826f84f94449abd10391c` 跑第二行 18 過、0 敗、0 略過，退出 0。定稿 `3e4483a288c5744c155ef969f1531e80a46f1f50` 重跑第一行 50 過、0 敗、0 略過，退出 0。
+
+| 情境與修前結果 | 依據、修改位置及修後畫面 |
+| --- | --- |
+| parent subset，10 敗。完整父額 800 小於三組 800.01，未下鑽即矛盾。無組時父額 800 或 0，當頁已納入 313.33、248.35、238.33 仍無重新核對 | api/openapi.yaml 的 AnalyticsMetric 允許此組合。apps/api/src/modules/analytics/service.py 的 summarize、records 對相同樣本彙總與分頁。AnalyticsWorkbench.tsx 的 costConflict 先驗父額，再以可用完整父額分別限制完整組小計及 observed 頁小計。兩個視圖同時存在與部分頁面均可查。重讀 800.01 / 5 恢復 160.002 元與貢獻 4,999.99。 |
+| gap chain，24 敗。重複首筆分攤或移除 labor，親帶兩筆 313.33 / 2 仍同列已納入。各自移除可用財務鏈額或將群組改 unavailable，另一依據仍可證明 626.66 超額 | checkCosts 維持不採用未驗清冊。costConflict 依 AnalyticsRecord.state 只累加 observed，分別核對完整群組及唯一、同幣別財務列。usePeriod 保留來源重複或成本缺類。重讀單筆可查 labor-v7，diagnostic 不占額。兩項矛盾均隱藏明細、總成本及貢獻，保留認列收入 5,800 與重新核對操作。 |
+
+定稿執行本文第 155–174 行四項命令，均退出 0。analytics ux5 全套 494 過、0 敗、0 略過，含 10/999、正常分攤、真零與缺值、segmented、獨立觀測、來源版本、非成本下鑽及權限切換。另跑專測 314 過、0 敗、0 略過，1,987 份回應通過 test_ux5_snapshot_consistency.py 的 OpenAPI 驗證。兩份 tsconfig 的 tsc、Vite 8.3.8 write:false 及 git diff --check 通過。
+
+交審前再 fetch，origin/dev 前進至 `2bb295a138696cceedfc9bafd0a9d7270c44284f`，新增差異只在 tests/e2e/ux5_uat，PR 可合併，共同基準不變。定稿後僅補本文，候選 SHA 依本文開頭命令及 handoff 核對。無樣式、授權、契約、migration 或正式設定變更。未啟動服務、瀏覽器、PG 或外部整合。待 Codex 同 SHA 獨審、必要 CI 與合併，正式來源及營運驗收回接 UX5-KPI。
