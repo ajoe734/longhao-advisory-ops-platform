@@ -175,3 +175,23 @@ await import("./tests/modules/analytics/ux5-cost-conservation.test.mjs");'
 ```
 
 本輪限 AnalyticsWorkbench.tsx 與同名專測、驗收文件。origin/dev 499bd658389fab981535ce327860f20e2c9b5293 未動本輪 analytics 路徑，保留共同基準。最後提交只補證據，完整候選 SHA 依本文開頭 git log 指令與 PR #308 handoff 核對。無 API、授權、樣式、migration 或正式設定變動。VM 未啟動服務、瀏覽器、PG 或外部整合。待同 SHA 的 Codex 獨審、必要 CI 及合併。UX5-KPI 仍負責正式來源、政策與營運外驗。
+
+## PR #308｜部分分層與無完整摘要的明細（Codex 獨審退修）
+
+共同基準 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。相鄰候選 `27e402599b7cae5b72ede1574eddd6f6f4f7242b` → `5360f4017f8845868e6010fd923cca716bd55522`。後者的 App 配上本輪專測為 `6be29b1e15bd3276bb21ef0c9d03019ecbad3f64`。以下均用 Node v22.23.5 啟動正式 App 的 jsdom 測試，兩入口只攔截合成 GET。
+
+```sh
+node --test --test-name-pattern='incomplete summary|omitted guided' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-name-pattern='omitted guided' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```
+
+第一行修前 36 過、32 敗、0 略過，退出 1。定稿 `5c7b44f336be22da49d63654283fd8b6de34bb6f` 同命令 68 過、0 敗、0 略過，退出 0。
+
+| 退修觸發與修前行為 | 核對依據、修正位置與修後行為 |
+| --- | --- |
+| 標準組缺席或 unavailable，缺親帶認列及財務列，觀測 2 或 null。親帶 313.34 或 323.33 未超全表，仍顯示 156.67 或 161.665 元，8 敗 | module_facts.py、mock_facts.py 的每鏈分子來自非負分攤。AnalyticsWorkbench.tsx 的 costConflict 以 checkCosts 已驗五類分鏈合計限制完整分子。親帶上限 313.33，其他鏈餘額不能挪用。第一步 `e1929ed5e25b79d158e9729094d9670a0772f659` 第二行 32 過、0 敗、0 略過，退出 0。重讀恢復 156.665 元、認列 2,400，缺總額維持破折號。 |
+| AnalyticsComparison.tsx 的分層或整體來源按鈕在親帶不可用、缺組或整個指標不可用時仍可開啟。兩種到達順序均露出 323.33 / 2 或舊單版本，24 敗 | usePeriod、useDrill 原授權及快照檢查後，costConflict 對 AnalyticsRecordResult 內每筆 observed 單獨比對分鏈分攤、唯一同幣別鏈列、同 module/resource/id 的來源版本，有完整組再比摘要。分組頁及 AnalyticsService.records(group=None) 三鏈頁均遮蔽錯配明細、成本與貢獻，保留認列 5,800。重新核對及合法對照均見 313.33 / 2、labor-v7、800.01 與 4,999.99。 |
+
+定稿沿用上節四項命令，均退出 0。analytics ux5 全套 382 過、0 敗、0 略過，涵蓋 10/999、零與缺值、獨立多筆 153.33、暫估、重複列、非成本下鑽與身分隔離。另跑專測 202 過、0 敗、0 略過，1,205 份回應經 test_ux5_snapshot_consistency.py 驗證均符合 OpenAPI。兩份 tsconfig 的 tsc 與 Vite 8.3.8 write:false、git diff --check 均通過。
+
+origin/dev 499bd658389fab981535ce327860f20e2c9b5293 未改 analytics，沿用共同基準。最後提交僅補本文件，完整 SHA 依本文開頭指令及 handoff 核對。無契約、migration、權限、視覺或正式設定變更。依 VM 限制未跑服務、瀏覽器、PG 或外部驗收。待 Codex 同 SHA 獨審、必要 CI 與合併，正式資料與營運驗收仍由 UX5-KPI 接回。
