@@ -33,9 +33,10 @@ d=tests/modules/aml_cft
 | A | 0 | 2 | 0 | 1 |
 | B | 34 | 1 | 0 | 1 |
 | C1 | 115 | 2 | 0 | 1 |
+| C2 | 116 | 1 | 0 | 1 |
 | D | 4 | 0 | 0 | 0 |
 
-C1 除既有十項清單外，新測試將 middleware 的 world.tick() 觸發的其他背景工作稽核一併計入，首筆建稿多算兩筆。於 `84d9c078cbabcfa34ed0b73368ac3d46ce5a4a37` 改按申報動作比對，不按 correlation ID 篩選。執行 `"$p" -m pytest -q -rs --tb=short "$d/test_ux5_filing_native_entry.py" -k recovery` 得 1 通過、2 未選、0 失敗、0 略過，exit 0。C2 於此版重跑完整模組。各組不重複加總。
+C1 除既有十項清單外，新測試將 middleware 的 world.tick() 觸發的其他背景工作稽核一併計入，首筆建稿多算兩筆。於 `84d9c078cbabcfa34ed0b73368ac3d46ce5a4a37` 改按申報動作比對，不按 correlation ID 篩選。執行 `"$p" -m pytest -q -rs --tb=short "$d/test_ux5_filing_native_entry.py" -k recovery` 得 1 通過、2 未選、0 失敗、0 略過，exit 0。C2 於此版重跑完整模組。C2 僅剩 test_contract_worker_http.py:37 的清單差異，須經 Supervisor 擴權才可同步。各組不重複加總。兩項相依套件棄用警告來自 OpenTelemetry 與 Starlette TestClient。
 
 ## 未驗項
 
