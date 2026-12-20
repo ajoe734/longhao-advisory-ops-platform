@@ -38,7 +38,7 @@ async function until(check) {
   }
   assert.fail(String(check));
 }
-async function mount(t, port, cost) {
+async function mount(t, port, cost, { compare = false, drillOnly = false } = {}) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/#/crm/funnel", runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -94,9 +94,21 @@ async function mount(t, port, cost) {
   await until(() => button("套用"));
   edit('[aria-describedby="analytics-range"]', selection.start);
   edit('form label:nth-child(3) input', selection.end);
-  await click("套用");
-  await click("查看分層來源");
+  if (compare) {
+    edit("form label:nth-child(4) input", selection.start);
+    edit("form label:nth-child(5) input", selection.end);
+    await click("比較同口徑群組");
+    const group = () => [...window.document.querySelectorAll(".analytics-comparison tbody tr")]
+      .find(row => row.textContent.includes(selection.group));
+    await until(group);
+    for (const button of group().querySelectorAll("button")) button.click();
+    await until(() => window.document.querySelectorAll(".analytics-drill tbody").length === 2);
+  } else {
+    await click("套用");
+    await click("查看分層來源");
+  }
   await until(() => find(".analytics-drill tbody"));
+  if (drillOnly) return { find, button, sent };
   await click("提出改善");
   const form = () => find('form[aria-label="改善提案"]');
   await until(form);
@@ -289,4 +301,20 @@ test("改選第二筆授權依據不沿用第一筆，換版重讀不保留送�
   assert.match(form().textContent, /來源版本 v3/);
   assert.equal(button("送出改善提案"), undefined);
   assert.equal(sent.length, 0);
+});
+
+test("比較雙欄在開啟及關閉改善提案時維持分析與基準兩個容器", async t => {
+  const { find, form, click, button } = await mount(t, undefined, undefined, { compare: true });
+  const periods = find(".analytics-periods");
+  function check(control) {
+    assert.equal(periods.children.length, 2);
+    const [analysis, baseline] = periods.children;
+    assert.match(analysis.querySelector("h3").textContent, /分析期間/);
+    assert.match(baseline.querySelector("h3").textContent, /基準期間/);
+    assert.ok(analysis.contains(control));
+    assert.equal(baseline.querySelector('select[name="record"], form'), null);
+  }
+  check(form());
+  await click("關閉提案");
+  check(button("提出改善"));
 });

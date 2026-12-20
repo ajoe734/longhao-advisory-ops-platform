@@ -3,7 +3,7 @@ import { useCostEvidence } from "./AnalyticsCostEvidence";
 import { instantMicros, validDay } from "./AnalyticsTime";
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
 import { restoreDrill, SourceNavigation, useEntry, useSourceReturn, type Side, type View } from "./AnalyticsViewContext";
-import { useContext, useEffect, useLayoutEffect, useMemo, useState, type FormEvent } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { AnalyticsComparison, MetricRows, amount, Gaps, isAmount, labels, trusted } from "./AnalyticsComparison";
 import { AnalyticsDataGaps, PeriodHeading } from "./AnalyticsDataGaps";
 import "./analytics.css";
@@ -593,7 +593,9 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
 export type PeriodResult = ReturnType<typeof usePeriod>;
 export type Query = { analysis: Filters; baseline?: Filters };
 
-function PeriodDetails({ view, reload, label }: { view: PeriodResult; reload: () => void; label?: string }) {
+function PeriodDetails({ view, reload, label, children }: {
+  view: PeriodResult; reload: () => void; label?: string; children?: ReactNode;
+}) {
   const { column, selection, conflict, setSelection, drill } = view;
   if (!column || (!selection && !column.data.can_view_economics && !conflict)) return null;
   return <div>
@@ -602,6 +604,7 @@ function PeriodDetails({ view, reload, label }: { view: PeriodResult; reload: ()
       <button type="button" onClick={reload}>重新核對成本</button></div>}
     {selection &&
       <DrillRecords {...drill} selected={selection} onSelect={setSelection} />}
+    {children}
     {column.data.can_view_economics && <ServiceEconomics view={view} />}
   </div>;
 }
@@ -663,8 +666,9 @@ function Results({ fetcher, query, reload, saved, improvementPort }: { improveme
       : <MetricRows {...current} view={view} />}
     <div className={previous ? "analytics-periods" : undefined}>
       <SourceNavigation.Provider value={{ side: "analysis", view: saved, restore }}>
-        <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload} />
-        <AnalyticsImprovementHandoff view={analysis} port={improvementPort} />
+        <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload}>
+          <AnalyticsImprovementHandoff view={analysis} port={improvementPort} />
+        </PeriodDetails>
       </SourceNavigation.Provider>
       {previous && <SourceNavigation.Provider value={{ side: "baseline", view: saved, restore }}>
         <PeriodDetails view={baseline} label="基準期間" reload={reload} />
