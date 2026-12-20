@@ -395,7 +395,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     ["duplicate source", "分攤來源重複", data => { data.allocations.push(structuredClone(data.allocations[0])); }],
     ["duplicate guided", "鏈別重複", data => {
       const guided = data.chains.find(row => row.id === "guided_member");
-      data.chains.unshift({ ...guided, total_cost: "323.33" });
+      data.chains[0] = { ...guided, total_cost: "323.33" };
     }],
   ]) {
     for (const late of [false, true]) {
