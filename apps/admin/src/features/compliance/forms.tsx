@@ -118,21 +118,33 @@ const validRevision = (row: PolicyLine["versions"][number] | Material["versions"
   && labelKey(row.state) && textField(row.created_by) && labelKey(row.service_scope)
   && optionalText(row.created_at) && optionalText(row.effective_at);
 
+function validPolicyLine(line: PolicyLine) {
+  if (!objectRow(line) || !labelKey(line.service_scope) || !labelKey(line.document) || !textField(line.company_status)
+      || !optionalText(line.baseline_source) || !optionalText(line.gap)
+      || (line.responsible_role !== undefined && !labelKey(line.responsible_role))) return false;
+  // DocumentLine already renders an isolated retry alert for a null history.
+  return line.versions === null || (Array.isArray(line.versions) && line.versions.every(row =>
+    validRevision(row) && labelKey(row.document) && textField(row.change_summary)
+    && [row.applicability, row.system_impact, row.filing_note].every(optionalText)
+    && validEvidence(row.document_evidence) && validEvidence(row.training_evidence)
+    && (row.filing_receipt === null || validEvidence(row.filing_receipt))
+    && (row.decision === null || validDecision(row.decision))));
+}
+
+function validUse(use: Material["uses"][number]) {
+  return objectRow(use) && [use.id, use.placement_ref, use.revision_sha256, use.source_ref].every(textField)
+    && optionalText(use.used_at) && [use.purpose, use.audience, use.channel].every(labelKey)
+    && [use.revision, use.cost_twd_cents, use.opportunities, use.conversions].every(Number.isSafeInteger)
+    && validEvidence(use.evidence) && validEvidence(use.approval_evidence)
+    && Array.isArray(use.policy_versions) && use.policy_versions.every(ref => objectRow(ref)
+      && labelKey(ref.document) && Number.isSafeInteger(ref.revision) && textField(ref.revision_sha256));
+}
+
 function validRecord(view: RecordView, path: string, owner?: MaterialOwner) {
   if (!objectRow(view) || !Number.isSafeInteger(view.version) || view.version < 1
       || !Array.isArray(view.allowed_actions) || !view.allowed_actions.every(textField)) return false;
   if (path === "/policies") {
-    return "lines" in view && Array.isArray(view.lines) && view.lines.every(line =>
-      objectRow(line) && labelKey(line.service_scope) && labelKey(line.document) && textField(line.company_status)
-      && optionalText(line.baseline_source) && optionalText(line.gap)
-      && (line.responsible_role === undefined || labelKey(line.responsible_role))
-      // DocumentLine already renders an isolated retry alert for a null history.
-      && (line.versions === null || (Array.isArray(line.versions) && line.versions.every(row =>
-        validRevision(row) && labelKey(row.document) && textField(row.change_summary)
-        && [row.applicability, row.system_impact, row.filing_note].every(optionalText)
-        && validEvidence(row.document_evidence) && validEvidence(row.training_evidence)
-        && (row.filing_receipt === null || validEvidence(row.filing_receipt))
-        && (row.decision === null || validDecision(row.decision))))))
+    return "lines" in view && Array.isArray(view.lines) && view.lines.every(validPolicyLine)
       && objectRow(view.service_gates) && Array.isArray(view.service_gates.items)
       && view.service_gates.items.every(gate => objectRow(gate) && labelKey(gate.service_scope)
         && textField(gate.company_status) && [gate.customer_display_allowed, gate.service_activation_allowed]
@@ -147,13 +159,7 @@ function validRecord(view: RecordView, path: string, owner?: MaterialOwner) {
       validRevision(row) && [row.title, row.source_ref, row.content].every(textField)
       && [row.purpose, row.audience, row.channel].every(labelKey) && optionalText(row.submitted_at)
       && validEvidence(row.content_evidence) && Array.isArray(row.decisions) && row.decisions.every(validDecision))
-    && Array.isArray(view.uses) && view.uses.every(use =>
-      objectRow(use) && [use.id, use.placement_ref, use.revision_sha256, use.source_ref].every(textField)
-      && optionalText(use.used_at) && [use.purpose, use.audience, use.channel].every(labelKey)
-      && [use.revision, use.cost_twd_cents, use.opportunities, use.conversions].every(Number.isSafeInteger)
-      && validEvidence(use.evidence) && validEvidence(use.approval_evidence)
-      && Array.isArray(use.policy_versions) && use.policy_versions.every(ref => objectRow(ref)
-        && labelKey(ref.document) && Number.isSafeInteger(ref.revision) && textField(ref.revision_sha256)))
+    && Array.isArray(view.uses) && view.uses.every(validUse)
     && Array.isArray(view.metrics_by_source) && view.metrics_by_source.every(metrics => objectRow(metrics)
       && [metrics.source_ref, metrics.first_used_at, metrics.last_used_at].every(textField)
       && [metrics.uses, metrics.cost_twd_cents, metrics.opportunities, metrics.conversions].every(Number.isFinite)

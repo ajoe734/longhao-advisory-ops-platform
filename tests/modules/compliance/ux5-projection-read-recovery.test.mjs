@@ -161,6 +161,13 @@ for (const [route, saved, broken] of [
   [path, { ...material, version: 3, versions: [{ ...revision, state: "approved", decisions: [receipt] }], effective_revision: 1 },
     { uses: [null] }],
 ]) {
+  test(route + " intact decision response confirms the same submission", async t => {
+    const ui = await decide(t, route, () => Response.json(saved));
+    await until(() => ui.text().includes("已保存"));
+    assert.equal(ui.find('[data-state="unknown"]'), null);
+    assert.equal(ui.posts.length, 2);
+  });
+
   test(route + " malformed 200 keeps the original key across failed and successful reload", async t => {
     const ui = await decide(t, route, () => Response.json({ ...saved, ...broken }));
     await until(() => ui.find('[data-state="unknown"]'));
@@ -179,8 +186,11 @@ for (const [route, saved, broken] of [
 }
 
 test("412 with a broken read waits for a valid comparison without resubmitting", async t => {
-  const ui = await decide(t, policies, () => failure(412));
+  let respond;
+  const pending = new Promise(resolve => { respond = resolve; });
+  const ui = await decide(t, policies, () => pending);
   ui.current = { ...board, lines: [null] };
+  respond(failure(412));
   await until(() => ui.text().includes("無法取得原筆") && ui.button("查詢原筆"));
   ui.current = { ...board, version: 4 };
   await ui.click("查詢原筆");
