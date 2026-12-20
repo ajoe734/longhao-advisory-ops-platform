@@ -211,6 +211,7 @@ for (const [scenario, fields] of [
     }
     assert.equal(ui.panel().querySelector("h4[aria-live]").textContent, "依據不足");
     assert.equal(drawer.querySelector("dl + h3 + p").textContent, "依據不足");
+    assert.equal(drawer.querySelector("tbody th div").textContent, "尚未取得");
     assert.match(button(ui.panel(), /^第 1 次/).textContent, /依據不足/);
   });
 }

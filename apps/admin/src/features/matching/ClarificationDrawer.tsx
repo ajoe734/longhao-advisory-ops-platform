@@ -48,7 +48,7 @@ function supportsEligibility(view: MatchingView, row: Candidate) {
   return Boolean(row.state === "eligible" && row.reason === "meets_versioned_rules"
     && view.evaluation_version && view.rule_version?.trim() && view.profile_version?.trim()
     && view.assessment_ref?.trim() && view.evaluated_at && Number.isFinite(Date.parse(view.evaluated_at))
-    && row.market?.trim() && knownRisk(row.risk_level) && Number.isFinite(Date.parse(row.risk_as_of))
+    && row.portfolio_ref?.trim() && row.market?.trim() && knownRisk(row.risk_level) && Number.isFinite(Date.parse(row.risk_as_of))
     && Number.isSafeInteger(row.listing_version) && row.listing_version > 0
     && row.description_version?.trim() && row.offer?.offer_version?.trim());
 }
@@ -158,7 +158,7 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
           <caption>逐項評估依據</caption>
           <thead><tr><th scope="col">模型與來源版本</th><th scope="col">市場／風險級別與資料時點</th><th scope="col">狀態與原因</th></tr></thead>
           <tbody>{view.candidates.map(row => <tr key={row.portfolio_ref}>
-            <th scope="row">{row.name}<div>{row.portfolio_ref}</div>
+            <th scope="row">{row.name}<div>{row.portfolio_ref?.trim() ? row.portfolio_ref : "尚未取得"}</div>
               <div>上架版 {row.listing_version ?? "尚未取得"} · 說明版 {row.description_version?.trim() || "尚未取得"}</div>
               {row.offer && <div>方案版 {row.offer.offer_version?.trim() || "尚未取得"}</div>}</th>
             <td>{marketRisk(row)}<div>{timestamp(row.risk_as_of)}</div></td>
