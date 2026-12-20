@@ -54,3 +54,32 @@ Codex 退回的候選為 `2e5b2fa7eb08276fc15aa739a236be0160679838`。本輪 fet
 | `git diff --check origin/dev...HEAD` | C 退出 0 |
 
 本輪只改前端顯示，以合成 HTTP 回應模擬正式服務的現況與歷史欄位。未重跑 Python、獨審者的 TestClient 探測或實機瀏覽器。無 API、資料庫或 migration 變更。新候選的原生資格核對、Codex 獨審和同版 CI 待管理器收錄。母卡外部驗收範圍不變。
+
+## PR #307 第二輪獨審退修｜切換評次
+
+Codex 退回 `e227bebe1f5bce84cec4a6a7082837e08d184ced`（generation `f2e183936f704f4ea84cdb7475088668`）。共同基底 `836b57f3bcd03ebf3f521e8d222b61e2e1f938ec`，本輪 fetch 的 origin/dev 仍為 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`，新增的對帳 UAT 與本卡無交集。沿用原分支，接回 UX5-MATCH W02 的 UI-08 歷次評估。
+
+退回版 MatchingScreen.tsx:393–396 呼叫 ClarificationDrawer.tsx:67–74 的 historyLabel。切走後第 68 行直接採用摘要狀態。apps/api/src/modules/matching/service.py 的 _view 第 341–344 行及 OpenAPI PortfolioMatchingRun 只提供評次、時間、原狀態與規則版，無逐列依據。此次只改歷次按鈕的文字來源。MatchingScreen 的 load 與 command 成功後均以 historyLabels 建立 ready 畫面的標籤。requestScope 核對人員及客戶端點，runKey 核對摘要四欄。只沿用同範圍且仍在清單內的標籤，不保存其他評次的候選列。選取時 historyLabel 重新以該次完整回應判讀，沿用原 stale 邏輯。
+
+- D `67ee693a53cdcdae8dbc03ebb40877dee318aa0d` 只加反例，產品同退回版。
+- E `bec348f1fab404579afa832f6ee0a8356af4c224` 修正按鈕。
+- F `5ec4498a6d7aae89894eb41a681a0c3ff9ba1ec8` 加入摘要變動對照。交審版僅再更新本紀錄，完整 SHA 見 handoff。
+
+正式 App mount 沿用合成 HTTP、JSDOM 與既有 dialog 原語。案例 15、16 共用兩筆 eligible 摘要，兩次 GET 類型分別回目前第 4 次、歷史第 1 次，均為 eligible_listings、stale=false，每次只有一列。
+
+| 觸發與驗收 | D 修前 | E／F 修後 |
+|---|---|---|
+| 15 第 1 次市場純空白，選 1 → 回目前 → 選 1 | 第 1 次依據不足 → 符合資格 → 依據不足 | 三步均依據不足，第 4 次保留符合資格。含初查共 4 GET，零命令 |
+| 16 第 4 次模型引用空字串，目前 → 選 1 → 回目前 | 第 4 次同樣在中途誤標 | 三步均依據不足，第 1 次保留符合資格。共 3 GET，零命令 |
+| 17 未查看、切客與換人 | 首次只見摘要即誤標符合資格，斷言停止 | 摘要顯示待查看依據，讀取完整列後符合資格，切客與換人後均回到中性提示 |
+| 18 同評次規則版改變，另有需釐清、無匹配 | F 新增對照 | F 不沿用舊資格，其他狀態原樣呈現 |
+| 逐列事實、歷史快照、未知風險、過期唯讀、空白引用及混合列、開關與焦點隔離 | 前輪案例 1–14 保留 | F 及 DEV-3 抽屜回歸通過，無新增查詢、命令或樣式 |
+
+| 命令（Node 22.23.5） | 結果 |
+|---|---|
+| `node --test tests/modules/matching/ux5-clarification-risk-evidence.test.mjs` | D 退出 1，14 過 3 敗 0 略。E 退出 0，17 過 0 敗 0 略。F 退出 0，18 過 0 敗 0 略 |
+| `node --test tests/modules/matching/*.test.mjs` | F 退出 0，59 過 0 敗 0 略 |
+| `apps/admin/node_modules/.bin/tsc -p apps/admin/tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null`，另以 tsconfig.node.json 執行 | F 兩次皆退出 0 |
+| `git diff --check origin/dev...HEAD` | F 退出 0 |
+
+無 API、授權、事件或資料庫變更，無 migration 或回填。本輪未跑 Python、TestClient 探測、桌面或外部驗收。原生資格、Codex 獨審、同版 CI 與合併待候選流程，FOUNDATION、完整 UC-03、桌面證據及政策核定留在母卡。
