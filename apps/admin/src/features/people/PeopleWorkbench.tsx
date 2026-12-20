@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useDraft } from "../../shell/drafts";
 import { attachSyntheticEvidence, type DevIdentity } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import {
@@ -193,11 +194,100 @@ function canDecide(view: StaffView, change: Change, identity: DevIdentity) {
     (!["trade_declaration", "conflict_disclosure", "clear_conflict"].includes(change.kind) || identity.roles.includes("compliance_supervisor"));
 }
 
+// Only user-editable values may cross a form boundary. Evidence, credentials,
+// authority, referenced objects and the decision itself need a fresh selection.
+const editable = new Set(["reason", "effective_at", "roles", "role", "valid_until", "course_code",
+  "review_due_at", "period", "instruments"]);
+type StaffDraft = {
+  staff: string; revision: number; policy: string; purpose: string; fields: [string, string][];
+};
+
+function reviewKey(row: Change) {
+  return JSON.stringify([row.id, row.revision, row.kind, row.maker_id, row.evidence_id, row.policy_version]);
+}
+
+function editableFields(data: FormData): [string, string][] {
+  return [...data].filter((item): item is [string, string] => editable.has(item[0]) && typeof item[1] === "string");
+}
+
+function edited(form: HTMLFormElement) {
+  return [...form.elements].some(field => {
+    if (field instanceof HTMLSelectElement) return !!field.name && field.selectedIndex > 0;
+    if (!(field instanceof HTMLInputElement)) return false;
+    if (field.type === "checkbox") return field.checked;
+    return field.value !== (field.name === "course_code" ? "analyst_report" : "");
+  });
+}
+
+// One shell draft for the login. A single leave decision covers all open and
+// collapsed forms for this person, but a type switch only replaces the proposal.
+function useStaffDrafts(session: PeopleSession) {
+  const [saved, save] = useDraft(`people:${session.id}`);
+  const [entries] = useState<StaffDraft[]>(() => saved ? JSON.parse(saved) : []);
+  const [forms] = useState(() => new Map<HTMLFormElement, string>());
+
+  function persist() {
+    save(entries.length ? JSON.stringify(entries) : "");
+  }
+  function remove(matches: (entry: StaffDraft) => boolean) {
+    const count = entries.length;
+    for (let i = count - 1; i >= 0; --i) if (matches(entries[i]!)) entries.splice(i, 1);
+    if (entries.length !== count) persist();
+  }
+  function put(view: StaffView, purpose: string, fields: [string, string][]) {
+    const staff = view.staff.staff_id;
+    const index = entries.findIndex(row => row.staff === staff && row.purpose === purpose);
+    if (index >= 0) entries.splice(index, 1);
+    if (fields.length) entries.unshift({ staff, revision: view.staff.revision, policy: view.policy.version, purpose, fields });
+    persist();
+  }
+  function leave(destination: string, purpose?: string) {
+    const dirty = [...forms].some(([form, key]) => (!purpose || key === purpose) && !form.inert && edited(form));
+    return !dirty || window.confirm(`尚有未送出的內容。確定要保留草稿並切換至「${destination}」嗎？\n證據、憑證、關聯 ID 和授權範圍須重新填選。取消會留在原表單。`);
+  }
+  return { entries, forms, put, remove, leave };
+}
+
+type StaffDrafts = ReturnType<typeof useStaffDrafts>;
+
+function StaffForm({ drafts, view, purpose, locked, submit, children }: {
+  drafts: StaffDrafts; view: StaffView; purpose: string; locked: boolean;
+  submit: (event: FormEvent<HTMLFormElement>) => void; children: ReactNode;
+}) {
+  const form = useRef<HTMLFormElement>(null);
+  const { forms } = drafts;
+  const [initial] = useState(() => drafts.entries.find(row => row.staff === view.staff.staff_id &&
+    row.revision === view.staff.revision && row.policy === view.policy.version && row.purpose === purpose));
+  useLayoutEffect(() => {
+    const node = form.current!;
+    forms.set(node, purpose);
+    if (initial) {
+      for (const field of node.elements) {
+        if (!(field instanceof HTMLInputElement || field instanceof HTMLSelectElement)) continue;
+        const values = initial.fields.filter(([name]) => field.name === name).map(([, value]) => value);
+        if (field instanceof HTMLInputElement && field.type === "checkbox") field.checked = values.includes(field.value);
+        else if (values[0] !== undefined) field.value = values[0];
+      }
+      node.closest("details")?.setAttribute("open", "");
+    }
+    return () => { forms.delete(node); };
+  }, [forms, initial, purpose]);
+  return <form className="people-form" ref={form} inert={locked} onSubmit={submit} onChange={event => {
+    if (locked || !event.target.name) return;
+    const node = event.currentTarget;
+    drafts.put(view, purpose, edited(node) ? editableFields(new FormData(node)) : []);
+  }}>
+    {initial && <span role="status">已恢復未送出的草稿，請重新核對。</span>}
+    {children}
+  </form>;
+}
+
 function staffSummary(staff: Staff) {
   return `${STAFF_STATES[staff.employment]}・職務 ${staff.roles.join("、") || "—"}・複核期限 ${formatTime(staff.review_due_at)}`;
 }
 
-function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
+function StaffDetail({ id, session, identity, drafts, onRefresh, onDenied }: {
+  drafts: StaffDrafts;
   onDenied: (error: unknown) => void;
   id: string; session: PeopleSession; identity: DevIdentity; onRefresh: () => void;
 }) {
@@ -205,14 +295,25 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
   const { result } = command;
   const attempt = command.attempts.get(id);
   const [selected, setSelected] = useState<ChangeKind | null>(null);
-  const { form, setDraft } = useDraftForm();
-  const [reviewId, setReviewId] = useState("");
   const [invalidScope, setInvalidScope] = useState("");
+  useLayoutEffect(() => {
+    if (result.kind !== "ready") return;
+    const view = result.value;
+    const valid = new Set<string>(allowedChanges(view));
+    for (const change of view.history) if (canDecide(view, change, identity)) valid.add(reviewKey(change));
+    drafts.remove(row => row.staff === id && (row.revision !== view.staff.revision ||
+      row.policy !== view.policy.version || !valid.has(row.purpose)));
+  }, [result, id, identity]);
   if (result.kind === "loading") return <p role="status">正在載入人員資格與職權歷史…</p>;
   if (result.kind === "error") return <QueryFailure command={command} error={result.error} />;
   const view = result.value;
-  const allowed = view.allowed_changes.filter(item => !scoped(item) || accessRules(view.policy, item).length);
-  const kind = selected && allowed.includes(selected) ? selected : allowed[0];
+  function allowedChanges(view: StaffView) {
+    return view.allowed_changes.filter(item => !scoped(item) || accessRules(view.policy, item).length);
+  }
+  const allowed = allowedChanges(view);
+  const saved = drafts.entries.find(row => row.staff === id && row.revision === view.staff.revision &&
+    row.policy === view.policy.version && allowed.includes(row.purpose as ChangeKind));
+  const kind = selected && allowed.includes(selected) ? selected : (saved?.purpose as ChangeKind | undefined) ?? allowed[0];
 
   function propose(event: FormEvent<HTMLFormElement>, proposal: ChangeKind) {
     event.preventDefault();
@@ -235,6 +336,7 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
       ...(rule ? { policy_version: view.policy.version } : {}),
       reason: String(fields.get("reason")), evidence_id: String(fields.get("evidence_id")),
     } }, fields, "異動已送出，等待獨立覆核。", staffSummary(view.staff));
+    if (command.attempts.has(id)) drafts.remove(row => row.staff === id && row.purpose === proposal);
   }
 
   function review(event: FormEvent<HTMLFormElement>, change: Change) {
@@ -247,6 +349,7 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
     void command.submit({ type: "decision", change: { staff_id, id, revision, kind, maker_id, evidence_id, policy_version },
       staffRevision: view.staff.revision, body: { decision: action, reason: String(fields.get("reason")) } },
       fields, action === "approve" ? "核准已記錄。" : "退回原因已記錄。", CHANGE_STATES[change.state]);
+    if (command.attempts.has(staff_id)) drafts.remove(row => row.staff === staff_id && row.purpose === reviewKey(change));
   }
 
   function status(original: Attempt) {
@@ -256,8 +359,7 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
       reapply={!allowed.includes(intent.body.kind) ||
         (scoped(intent.body.kind) && intent.body.policy_version !== view.policy.version) ? undefined : () => {
         setSelected(intent.body.kind);
-        setReviewId("");
-        setDraft(original.draft?.fields);
+        if (original.draft) drafts.put(view, intent.body.kind, editableFields(original.draft.fields));
         command.release(original);
       }} />;
     if (intent.type !== "decision") return null;
@@ -265,8 +367,7 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
     return <CommandStatus command={command} attempt={original} current={row?.revision}
       after={row ? CHANGE_STATES[row.state] : "無可見紀錄"}
       reapply={!row || !canDecide(view, row, identity) || row.evidence_id !== intent.change.evidence_id ? undefined : () => {
-        setReviewId(row.id);
-        setDraft(original.draft?.fields);
+        if (original.draft) drafts.put(view, reviewKey(row), editableFields(original.draft.fields));
         command.release(original);
       }} />;
   }
@@ -281,9 +382,15 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
       <p role="status">目前無符合政策的授權範圍。</p>}
     {kind && attempt?.state !== "changed" && <details key={view.staff.revision}>
       <summary>提出人員異動或申報</summary>
-      <form className="people-form" ref={!reviewId ? form : undefined} inert={!!attempt}
-        onChange={() => setInvalidScope("")} onSubmit={(event) => propose(event, kind)}>
-        <label>異動類型 <select value={kind} onChange={(event) => setSelected(event.target.value as ChangeKind)}>
+      <StaffForm key={kind} drafts={drafts} view={view} purpose={kind} locked={!!attempt}
+        submit={(event) => propose(event, kind)}>
+        <label>異動類型 <select value={kind} onChange={event => {
+          const next = event.target.value as ChangeKind;
+          if (!attempt && next !== kind && allowed.includes(next) && drafts.leave(CHANGE_LABELS[next], kind)) {
+            setInvalidScope("");
+            setSelected(next);
+          }
+        }}>
           {allowed.map((item) => <option key={item} value={item}>{CHANGE_LABELS[item]}</option>)}
         </select></label>
         <label>預定生效時間（台北時間）<input required name="effective_at" type="datetime-local" /></label>
@@ -293,7 +400,7 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
         <label>提出原因 <input required name="reason" maxLength={400} /></label>
         <EvidenceField locked={!!attempt} fetcher={session.fetcher} />
         <button type="submit" disabled={!!attempt}>送出異動</button>
-      </form>
+      </StaffForm>
     </details>}
     <h4>沿革與證據</h4>
     {view.history.length === 0 && <p>目前沒有已記錄的異動。</p>}
@@ -310,12 +417,13 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
       <dl>{Object.entries(item.details).filter(([, value]) => value !== null).map(([field, value]) =>
         <div key={field}><dt>{detailLabel(field)}</dt><dd>{Array.isArray(value) ? (value.join("、") || "—") : value}</dd></div>)}</dl>
       {attempt?.state !== "changed" && canDecide(view, item, identity) &&
-        <form className="people-form" ref={reviewId === item.id ? form : undefined} inert={!!attempt} onSubmit={(event) => review(event, item)}>
+        <StaffForm key={reviewKey(item)} drafts={drafts} view={view} purpose={reviewKey(item)} locked={!!attempt}
+          submit={event => review(event, item)}>
           <label>決定原因 <input required name="reason" maxLength={400} /></label>
           <button type="submit" value="approve" disabled={!!attempt ||
             (scoped(item.kind) && item.policy_version !== view.policy.version)}>核准</button>
           <button type="submit" value="return" disabled={!!attempt}>退回</button>
-        </form>}
+        </StaffForm>}
     </details>)}
   </section>;
 }
@@ -417,6 +525,7 @@ export function PeopleWorkbench({ fetcher, identity }: { fetcher: typeof fetch; 
 
 function PeopleContent({ session, identity }: { session: PeopleSession; identity: DevIdentity }) {
   const staff = usePeopleQuery<StaffList>(session, "/staff");
+  const drafts = useStaffDrafts(session);
   const [chosen, setChosen] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const list = staff.result.kind === "ready" ? staff.result.value.items : [];
@@ -428,6 +537,10 @@ function PeopleContent({ session, identity }: { session: PeopleSession; identity
     if (preferred && selected === preferred) setChosen(preferred);
   }, [preferred, selected]);
   const restricted = staff.result.kind === "error" && denied(staff.result.error);
+  useLayoutEffect(() => {
+    if (restricted) drafts.remove(() => true);
+    if (staff.result.kind === "ready") drafts.remove(entry => !list.some(row => row.staff_id === entry.staff));
+  }, [staff.result, restricted]);
   return <section className="people-stack" aria-label="人員資格與權限">
     <h2>人員資格與權限</h2>
     {staff.result.kind === "loading" && <p role="status">載入人員名錄…</p>}
@@ -439,12 +552,19 @@ function PeopleContent({ session, identity }: { session: PeopleSession; identity
       </details>
       {missing && <p role="alert">原人員目前無法核對，仍待查。
         <button type="button" onClick={staff.refresh}>查詢原筆</button></p>}
-      {selected ? <label>選擇人員 <select value={selected} onChange={(event) => setChosen(event.target.value)}>
+      {selected ? <label>選擇人員 <select value={selected} onChange={event => {
+        const next = list.find(row => row.staff_id === event.target.value);
+        if (next && next.staff_id !== selected && drafts.leave(next.name)) setChosen(next.staff_id);
+      }}>
         {list.map((row) => <option key={row.staff_id} value={row.staff_id}>{row.name}（{STAFF_STATES[row.employment]}）</option>)}
       </select></label> : <p>沒有可檢視的人員。</p>}
     </>}
-    {selected && <StaffDetail key={selected} id={selected} session={session} identity={identity} onDenied={staff.restrict}
-      onRefresh={() => { staff.refresh(); setReloadKey((value) => value + 1); }} />}
+    {selected && <StaffDetail key={selected} id={selected} session={session} identity={identity} drafts={drafts} onDenied={staff.restrict}
+      onRefresh={() => {
+        drafts.remove(row => row.staff === selected);
+        staff.refresh();
+        setReloadKey((value) => value + 1);
+      }} />}
     {!restricted && identity.roles.some(role => REVIEW_ROLES.includes(role)) &&
       <ResearchWork key={reloadKey} session={session} onDenied={error => {
         if (error instanceof PeopleError && error.status === 401) staff.restrict(error);
