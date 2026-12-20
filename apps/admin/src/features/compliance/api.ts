@@ -119,9 +119,37 @@ function completeRevision(row: Revision) {
     && uuid(row.created_by) && recorded(row.created_at);
 }
 
+function completePolicyReferences(scope: Variant["service_scope"], refs: Use["policy_versions"]) {
+  if (!Array.isArray(refs)) return false;
+  if (scope === "existing_services") return refs.length === 0;
+  const remaining = new Set(Object.keys(documents));
+  return Object.hasOwn(services, scope) && refs.every(ref => remaining.delete(ref?.document)
+    && Number.isSafeInteger(ref.revision) && ref.revision > 0 && digest(ref.revision_sha256))
+    && remaining.size === 0;
+}
+
+// The command fingerprint covers the request. The selected revision has its
+// own digest over the frozen fields from ComplianceService._revise / _propose.
+async function frozenMaterial(row: Variant) {
+  const { title, purpose, audience, channel, service_scope, source_ref, revision, content, content_evidence } = row;
+  return typeof content === "string" && !!content.trim() && evidence(content_evidence)
+    && await sha256(content) === content_evidence.sha256
+    && row.revision_sha256 === await canonicalHash({ title, purpose, audience, channel,
+      service_scope, source_ref, revision, content_sha256: content_evidence.sha256 });
+}
+
+async function frozenPolicy(row: PolicyVersion) {
+  const { service_scope, document, change_summary, applicability, system_impact, filing_note,
+    revision, document_evidence, training_evidence, filing_receipt } = row;
+  return evidence(document_evidence) && evidence(training_evidence)
+    && (filing_receipt === null || evidence(filing_receipt))
+    && row.revision_sha256 === await canonicalHash({ service_scope, document, change_summary,
+      applicability, system_impact, filing_note, revision, document_evidence, training_evidence, filing_receipt });
+}
+
 // Check the selected historical record before accepting its proof. The
 // service alone can compare both snapshots under the receipt ledger lock.
-function completeHistory(view: Material | PolicyBoard, query: Lookup, principal: Principal) {
+async function completeHistory(view: Material | PolicyBoard, query: Lookup, principal: Principal) {
   const { operation, payload } = query;
   if (operation === "propose_compliance_policy" || operation === "decide_compliance_policy") {
     if (!("lines" in view) || !Array.isArray(view.lines) || !Array.isArray(view.service_gates?.items)) return false;
@@ -129,9 +157,7 @@ function completeHistory(view: Material | PolicyBoard, query: Lookup, principal:
     if (lines.length !== 1 || !Array.isArray(lines[0]?.versions)) return false;
     const rows = lines[0].versions;
     const row = rows.at(-1);
-    if (!row || !completeRevision(row) || rows.length !== row.revision
-        || !evidence(row.document_evidence) || !evidence(row.training_evidence)
-        || (row.filing_receipt !== null && !evidence(row.filing_receipt))) return false;
+    if (!row || !completeRevision(row) || rows.length !== row.revision || !await frozenPolicy(row)) return false;
     if (operation === "propose_compliance_policy") return row.created_by === principal.actor && row.decision === null;
     return !!row.decision && recorded(row.decision.at) && evidence(row.decision.evidence)
       && (row.decision.decision !== "approve" || row.effective_at === row.decision.at);
@@ -141,7 +167,7 @@ function completeHistory(view: Material | PolicyBoard, query: Lookup, principal:
   const index = typeof payload.revision === "number" ? payload.revision : view.versions.length;
   const row = view.versions[index - 1];
   if (!row || row.revision !== index || !completeRevision(row) || row.created_by !== view.created_by
-      || !evidence(row.content_evidence) || !Array.isArray(row.decisions)) return false;
+      || !Array.isArray(row.decisions) || !await frozenMaterial(row)) return false;
   switch (operation) {
     case "create_compliance_material":
     case "revise_compliance_material":
@@ -156,21 +182,25 @@ function completeHistory(view: Material | PolicyBoard, query: Lookup, principal:
     case "record_compliance_material_use": {
       const use = view.uses?.at(-1);
       const approval = row.decisions[0];
-      return !!use && uuid(use.id) && use.used_at === view.updated_at && evidence(use.evidence)
+      return !!use && use.used_at === view.updated_at && evidence(use.evidence)
+        && use.id === await uuid5(view.id, "synthetic-use:" + use.evidence.asset_id)
+        && view.uses.filter(entry => entry.id === use.id).length === 1
         && row.state === "approved" && approval?.decision === "approve" && evidence(use.approval_evidence)
         && approval.evidence.asset_id === use.approval_evidence.asset_id
-        && approval.evidence.sha256 === use.approval_evidence.sha256 && Array.isArray(use.policy_versions);
+        && approval.evidence.sha256 === use.approval_evidence.sha256
+        && approval.evidence.label === use.approval_evidence.label
+        && completePolicyReferences(row.service_scope, use.policy_versions);
     }
   }
 }
 
-// http.py::mutate derives the CREATE id before a response exists. Never infer
-// it from the selected row, a copy of a draft, or a historical result.
-async function createdMaterialId({ tenant, actor }: Principal, key: string) {
-  const namespace = "3243ebd8dc8b4f27a7920326e2dafcb3";
-  const name = new TextEncoder().encode(`${tenant}:${actor}:${key}`);
+// http.py::mutate and service.py::_use bind IDs to the original command.
+const materialNamespace = "3243ebd8-dc8b-4f27-a792-0326e2dafcb3";
+async function uuid5(namespace: string, value: string) {
+  const digits = namespace.replaceAll("-", "");
+  const name = new TextEncoder().encode(value);
   const bytes = new Uint8Array(16 + name.length);
-  for (let i = 0; i < 16; i++) bytes[i] = parseInt(namespace.slice(i * 2, i * 2 + 2), 16);
+  for (let i = 0; i < 16; i++) bytes[i] = parseInt(digits.slice(i * 2, i * 2 + 2), 16);
   bytes.set(name, 16);
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-1", bytes));
   hash[6] = (hash[6]! & 15) | 80;
@@ -179,13 +209,18 @@ async function createdMaterialId({ tenant, actor }: Principal, key: string) {
   return [id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20)].join("-");
 }
 
-// store.py::command_fingerprint. All seven validated bodies are flat and use
-// ASCII field names, UTF-8 text, bounded integers and nullable asset IDs.
-async function fingerprint({ operation, aggregate_id, expected_version, payload }: Lookup, aggregate_type: string) {
-  const command = { aggregate_id, aggregate_type, expected_version, name: "m14." + operation,
-    payload: Object.fromEntries(Object.keys(payload).sort().map(key => [key, payload[key]])) };
-  const bytes = new TextEncoder().encode(JSON.stringify(command));
+async function sha256(value: string) {
+  const bytes = new TextEncoder().encode(value);
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+}
+
+// store.py::command_fingerprint and service.py::_digest sort every object,
+// including nested evidence. The contracts use ASCII keys and bounded integers.
+function canonicalHash(value: object) {
+  return sha256(JSON.stringify(value, (_, field: unknown) =>
+    field && typeof field === "object" && !Array.isArray(field)
+      ? Object.fromEntries(Object.entries(field).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+      : field));
 }
 
 // The current shell passes a session-bound fetcher but no tenant or material
@@ -223,7 +258,7 @@ export class ComplianceApi {
     const policy = operation === "propose_compliance_policy" || operation === "decide_compliance_policy";
     const type = policy ? "compliance_policy" : "compliance_material";
     const id = policy ? principal.tenant : operation === "create_compliance_material"
-      ? await createdMaterialId(principal, key) : original.materialId;
+      ? await uuid5(materialNamespace, `${principal.tenant}:${principal.actor}:${key}`) : original.materialId;
     if (!uuid(id)) return unknown;
     const expected = (version ?? 0) - Number(policy);
     const request: Lookup = { operation, aggregate_id: id, expected_version: expected,
@@ -246,11 +281,12 @@ export class ComplianceApi {
         || command.aggregate_type !== type || command.aggregate_id !== id
         || command.idempotency_key !== key || command.expected_version !== expected
         || command.fingerprint_basis !== "canonical_command_json"
-        || command.command_fingerprint !== await fingerprint(request, type)
+        || command.command_fingerprint !== await canonicalHash({ name: command.name, aggregate_type: type,
+          aggregate_id: id, expected_version: expected, payload: request.payload })
         || receipt?.aggregate_id !== id || receipt.aggregate_version !== expected + 1 || receipt.replayed !== true
         || !Array.isArray(receipt.event_ids) || receipt.event_ids.length !== 1 || !uuid(receipt.event_ids[0])
         || result?.version !== (version ?? 0) + 1 || !Array.isArray(result.allowed_actions) || result.allowed_actions.length
-        || !completeHistory(result, request, principal)
+        || !await completeHistory(result, request, principal)
         || !verifyResult(result, principal.actor)) return unknown;
     // Only the target and public version cross this boundary, never historical grants or gates.
     return { kind: "accepted", path: policy ? "/policies" : "/materials/" + id, version: result.version };
