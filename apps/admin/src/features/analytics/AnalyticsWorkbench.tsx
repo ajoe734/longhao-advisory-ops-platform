@@ -159,15 +159,17 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   if (!metric || metric.state === "restricted" || metric.state === "unavailable") return false;
   // All five categories have been verified, even if reported totals disagree.
   const allocated = chainTotals && [...chainTotals.values()].reduce((sum, amount) => sum + amount, 0n);
+  // Complete segmentation identifies each chain even if revenue gaps suppress
+  // finance rows. A partial, multi-sample observation can be independent.
+  const allChainsObserved = Object.keys(chainLabels).every(id =>
+    metric.groups.some(group => group.key === id && group.state === "complete"));
   return metric.groups.some(group => {
     if (group.state !== "complete") return false;
     // A returned chain can lack its displayed total even with complete allocations.
     const chain = data.chains.find(row => row.id === group.key);
     const numerator = costCents(group.numerator);
     if (allocated !== undefined && numerator !== null && numerator > allocated) return true;
-    // Complete allocations cover omitted rows regardless of sample count.
-    // A revenue gap can leave independent multi-sample groups without a finance row.
-    if (chainTotals && (data.state === "complete" || chain || group.observations === 1) && Object.hasOwn(chainLabels, group.key) &&
+    if (chainTotals && (data.state === "complete" || allChainsObserved || chain || group.observations === 1) && Object.hasOwn(chainLabels, group.key) &&
         numerator !== (chainTotals.get(group.key) ?? 0n)) return true;
     if (chainTotals && isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost)) return true;
     // Duplicate rows prevent summation, but the observed record and its
