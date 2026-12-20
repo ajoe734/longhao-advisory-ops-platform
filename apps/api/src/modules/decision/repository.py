@@ -9,6 +9,7 @@ substitute.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -146,7 +147,14 @@ class SQLiteDecisionRepository:
 
     def read(self, callback: Callable[[DecisionStore], T]) -> T:
         with self._lock:
-            return deepcopy(callback(self._load()))
+            # Pin all SELECTs to one snapshot without reserving the writer lock.
+            # A nested read borrows its caller's transaction and must not end it.
+            db = self._connection
+            owns_transaction = not db.in_transaction
+            with db if owns_transaction else nullcontext():
+                if owns_transaction:
+                    db.execute("BEGIN")
+                return deepcopy(callback(self._load()))
 
     def snapshot(self) -> DecisionStore:
         return self.read(lambda store: store)
