@@ -127,3 +127,19 @@ def test_same_instant_does_not_hide_source_drift(change):
         evidence.capture(LEAD, PLAN, None, "recheck")
     assert error.value.code == "AUDIT_POPULATION_UNVERIFIED"
     assert snapshot["occurred_at"] == "2026-11-30T16:30:00-08:00"
+
+
+@pytest.mark.parametrize("field", ["created_at", "updated_at"])
+def test_offset_exception_does_not_extend_to_metadata(field):
+    source = Ledger(event(1, occurred_at="2026-12-01T00:30:00Z"))
+    page = source.list_audit_events
+
+    def offset_metadata(context, **kwargs):
+        response = page(context, **kwargs)
+        response.data["items"][0][field] = "2026-11-30T16:30:00-08:00"
+        return response
+
+    source.list_audit_events = offset_metadata
+    with pytest.raises(PlatformError) as error:
+        reader(source).page(LEAD, PLAN, None, 10, "list")
+    assert error.value.code == "AUDIT_POPULATION_INVALID_PAGE"
