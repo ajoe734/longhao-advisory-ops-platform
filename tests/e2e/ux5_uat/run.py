@@ -658,7 +658,8 @@ class FinanceWorld:
                     before=self.counts, after=self.facts(after), writes=self.writes,
                     unchanged=replace(after, audit_events=after.audit_events[:offset]) == self.before,
                     audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.outcome,
-                                 subject=a.aggregate_id) for a in after.audit_events[offset:]])
+                                 subject=None if a.aggregate_id == a.id else a.aggregate_id)
+                            for a in after.audit_events[offset:]])
 
 
 class RefundWorld(FinanceWorld):
@@ -703,6 +704,7 @@ class RefundWorld(FinanceWorld):
                     key_sha256=receipt.digest(row.provider_idempotency_key.encode()),
                     submit_calls=calls.count(self.key), total_submit_calls=len(calls), commands=len(state.idempotency),
                     refunds=len(state.refunds), journals=len(state.journals), outbox=len(state.outbox))
+
 
 class ReconciliationWorld(FinanceWorld):
     """Use the unmatched settlement already imported by synthetic_seed.finance_operations."""
