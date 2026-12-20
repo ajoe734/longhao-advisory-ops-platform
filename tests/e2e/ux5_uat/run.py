@@ -443,10 +443,13 @@ class ResearchWorld:
         self.store = runtime.store
         self.reports = world.modules["M07"].repository
         self.publications = world.modules["M08"].repository
+        self.people = runtime.people.repository
         receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
                         and world.tenant_id == receipt.TENANT and self.reports.is_fake and self.publications.is_fake
+                        and self.people._private_directory is not None
                         and type(self.provider) is FakeSignatureProvider and type(self.registry) is FakeQualificationRegistry,
                         "isolated synthetic research fixture required")
+        self.seed_staff(world, PERSONAS_BY_KEY)
         self.identifier = self.seed_preview(world, str(PERSONAS_BY_KEY["analyst"].id))
         self.credential = str(uuid4())
         self.path = "/api/v1/report-versions/" + self.identifier
@@ -458,6 +461,32 @@ class ResearchWorld:
         (directory / "research-subject.json").write_text(json.dumps(dict(
             id=self.identifier, credential=self.credential, version=self.counts["version"],
             version_number=self.counts["version_number"])), encoding="utf-8")
+
+    def seed_staff(self, world, personas):
+        """People strips the role without current records. Supply a different credential, never a decision."""
+        from dataclasses import asdict
+        from datetime import timedelta
+        from modules.people.policy import Change, utc_now, wire
+        from modules.people.repository import Projection, _encode
+        from uuid import uuid4
+
+        now, actor = utc_now(), str(self.signer.id)
+        until = wire(now + timedelta(days=1))
+        projection = Projection(revisions={actor: 7})
+        for order, (kind, details) in enumerate((
+            ("qualification", dict(credential_id=str(uuid4()), valid_until=until)),
+            ("training", dict(course_code="analyst_report", valid_until=until)),
+            ("review", dict(review_due_at=until)),
+        ), 1):
+            key = str(uuid4())
+            projection.changes[key] = Change(
+                id=key, tenant=world.tenant_id, staff_id=actor, maker_id=str(personas["hr-operator"].id),
+                checker_id=str(personas["hr-supervisor"].id), kind=kind, details=details, reason="合成角色投影",
+                evidence_id=world.register_asset("S07.1 " + kind).asset_id, proposed_at=now, effective_at=now,
+                state="approved", revision=2, decided_at=now, approval_order=order)
+        with self.people._connect() as db, db:
+            db.execute("INSERT INTO staff_work_projection(tenant, payload) VALUES (?, ?)",
+                       (world.tenant_id, json.dumps(asdict(projection), default=_encode)))
 
     def seed_preview(self, world, author):
         """Supply stored shared lineage for authorize_report, without invoking a business command."""
@@ -511,8 +540,13 @@ class ResearchWorld:
 
     def facts(self, reports, publications):
         row = reports.versions[receipt.TENANT, self.identifier]
+        staff = self.people.read(receipt.TENANT)
+        with self.people._connect() as db:
+            commands, = db.execute("SELECT COUNT(*) FROM people_command").fetchone()
         return dict(id=row.id, version=row.version, version_number=row.version_number, state=row.status,
                     original_sha256=receipt.canonical(row.to_api([])), credentials=len(self.registry._credentials),
+                    people_commands=commands, known_to_staff=any(c.details.get("credential_id") == self.credential
+                                                                 for c in staff.changes.values()),
                     reviews=len(reports.reviews), requests=len(reports.signature_requests),
                     signatures=len(reports.signatures), sessions=len(self.provider._sessions),
                     verified_reports=len(publications.verified_reports), publications=len(publications.publications),
@@ -891,6 +925,10 @@ def build_worlds(directory):
 
     names = {probe.command for probe in receipt.PROBES.values()
              if probe.world and (directory / f"{probe.command}-binding.json").is_file()}
+    if "research" in names:
+        receipt.require(names == {"research"}, "research requires an isolated fixture")
+        preview = ResearchWorld(directory)
+        return preview, {"research": preview}
     with ExitStack() as setup:
         if "catalog" in names:
             from modules import catalog
@@ -1016,7 +1054,19 @@ def prepare(repo, context, commands, env):
 def capture(repo, folder, context, commands):
     env = environment()
     prepare(repo, context, commands, env)
-    active = receipt.probes(context["selected"])
+    for active in fixture_groups(context["selected"]):
+        capture_fixture(repo, folder, context, commands, env, active)
+
+
+def fixture_groups(selected):
+    """Keep registry order, separating probes that must never run the common seed."""
+    from itertools import groupby
+
+    for _, group in groupby(receipt.probes(selected), key=lambda probe: probe.fixture):
+        yield list(group)
+
+
+def capture_fixture(repo, folder, context, commands, env, active):
     worlds = [probe.command for probe in active if probe.world]
     for name in worlds:
         (repo / f"{name}-binding.json").write_text(json.dumps(context), encoding="utf-8")
@@ -1030,7 +1080,9 @@ def capture(repo, folder, context, commands):
                 receipt.require(proc.returncode in (0, 1),
                                 f"{probe.script} exited {proc.returncode}, check channel and readiness")
     finally:
+        (repo / "listener.port").unlink(missing_ok=True)
         for name in worlds:
+            (repo / f"{name}-binding.json").unlink()
             path = repo / f"{name}-world.json"
             if path.is_file():
                 shutil.copyfile(path, folder / path.name)
