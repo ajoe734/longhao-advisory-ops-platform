@@ -1743,6 +1743,219 @@ def reconciliation_evidence(folder, context, trace, code, evidence):
     return ", ".join(failures) or None
 
 
+REVENUE_BASE = "/api/v1/finance/revenue-runs"
+REVENUE_LIST = REVENUE_BASE + "?limit=30"
+REVENUE_PHASES = ("list", "calculated", "posted", "denied", "denied_detail")
+TAIPEI = timezone(timedelta(hours=8))
+
+
+def revenue_period(day):
+    start = day.replace(day=1)
+    return start.isoformat(), (start + timedelta(days=31)).replace(day=1).isoformat()
+
+
+def revenue_originals(world, context, seen):
+    """Recompute both manifests from the synthetic schedules, policy, cutoff and exact wire amounts."""
+    counts = dict(runs=2, recognitions=1, journals=1, payments=1, refunds=0, commands=6, outbox=2,
+                  payables=0, adjustments=0, payout_batches=0, payout_lines=0,
+                  platform_commands=0, platform_outbox=0, platform_audits=0)
+    require(same(world["before"], counts) and same(world["after"], counts)
+            and world["unchanged"] is True and same(world["writes"], 0), "revenue ledger or payment changed")
+    for key in ("schedule", "recognition", "journal"):
+        finance_reference(seen, world[key])
+    require(world["lines"] == [["deferred_revenue_liability", "34285.71", "0"],
+                               ["service_revenue", "0", "34285.71"]], "wrong revenue journal lines")
+    rows = world["rows"]
+    require(isinstance(rows, list) and len(rows) == 2 and rows[0]["id"] < rows[1]["id"]
+            and {row["state"] for row in rows} == {"calculated", "posted"}, "missing revenue runs")
+    cutoff = datetime.fromisoformat(world["cutoff"])
+    start, end = revenue_period(cutoff.date())
+    previous, _ = revenue_period(cutoff.date().replace(day=1) - timedelta(days=1))
+    for row in rows:
+        posted = row["state"] == "posted"
+        policy = "service_period_straight_line_v1" if posted else "synthetic-" + canonical(context)
+        total = "34285.71" if posted else "0"
+        key = dict(period_start=start if posted else previous, period_end=end if posted else start,
+                   policy=policy, cutoff_at=world["cutoff"], dry_run=not posted)
+        manifest = canonical(dict(included=[world["schedule"]] if posted else [], excluded=[],
+                                  total=total, run_key=canonical(key)))
+        expected = dict(id=finance_reference(seen, row["id"]), tenant_id=TENANT, version=2 if posted else 1,
+                        state=row["state"], created_at=row["created_at"], allowed_actions=[],
+                        updated_at=row["updated_at"] if posted else row["created_at"],
+                        period_start=key["period_start"], period_end=key["period_end"],
+                        recognition_policy_version=policy, entry_count=int(posted), exception_count=0,
+                        recognized_untaxed_total=dict(amount=total, currency="TWD"),
+                        deferred_remaining=dict(amount="1714.29" if posted else "0", currency="TWD"),
+                        calculation_manifest_sha256=manifest, journal_ids=[world["journal"]] if posted else [])
+        require(same(row, expected) and cutoff <= datetime.fromisoformat(row["created_at"])
+                <= datetime.fromisoformat(row["updated_at"]), "wrong revenue original or manifest")
+    return {r["state"]: r for r in rows}
+
+
+def revenue_view(rows, row, problems, lookup):
+    """Reconstruct the entire finance panel and both panels' refusal state from validated GETs."""
+    def money(m):
+        return m["amount"] + " " + m["currency"]
+
+    def period(r):
+        return r["period_start"] + " 至 " + r["period_end"]
+
+    alerts = [f'操作失敗：{p["code"]}：{p["detail"]}（{p["correlation_id"]}）' for p in problems]
+    view = dict(heading=["期間收入認列"], buttons=[["查詢", False], ["重新整理", False]],
+                inputs=[["id", lookup]], rows=[], fields=[], digest=[], title=[], alerts=alerts, hidden=0,
+                economics=["三條服務鏈的收入與成本"], deniedText=None)
+    if problems:
+        view.update(economics=[], deniedText=(
+            "收款與對帳退款案件收入認列月結與匯出獎金調整經營分析與單位服務經濟"
+            "資料模式已接通的模組資料合成對帳情境分析起始日分析結束日（不含）基準起日基準迄日套用"
+            "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。查資料缺口目前身分無權查看此資料。重試"
+            "期間收入認列認列批次 ID查詢重新整理" + "".join(alerts)))
+        return view
+    for item in rows:
+        view["rows"].append(" · ".join([period(item), item["state"], money(item["recognized_untaxed_total"])]))
+        view["buttons"].append([period(item), False])
+    if row:
+        manifest = row["calculation_manifest_sha256"]
+        view.update(title=["批次 " + row["id"]], digest=[manifest], fields=[
+            " · ".join([row["state"], "政策 " + row["recognition_policy_version"],
+                        "未稅認列 " + money(row["recognized_untaxed_total"]),
+                        "預收餘額 " + money(row["deferred_remaining"]), f'{row["entry_count"]} 筆']),
+            "計算 SHA-256 " + manifest])
+        if row["journal_ids"]:
+            view["fields"].append("總帳索引 " + "、".join(row["journal_ids"]))
+    return view
+
+
+def revenue_analytics(metrics, economics, world, posted, start, end):
+    """The finance view requests the current Taipei month, then economics at the overview cutoff."""
+    from urllib.parse import urlencode
+
+    stamp = metrics["period"]["as_of"]
+    at = datetime.fromisoformat(stamp)
+    first, following = revenue_period(at.astimezone(TAIPEI).date())
+    query = urlencode(dict(period_start=first, period_end=following, mode="module_data"))
+    envelope = dict(mode="module_data", metric_version="ux4-kpi-v2",
+                    period=dict(start=first, end=following, timezone="Asia/Taipei", as_of=stamp))
+    require(start <= at <= end and metrics["can_view_economics"] is True
+            and isinstance(metrics["metrics"], list) and metrics["metrics"]
+            and all(same({k: body[k] for k in envelope}, envelope) for body in (metrics, economics)),
+            "wrong revenue analytics snapshot")
+    recognized = [e for e in economics["entries"] if e["kind"] == "recognized"]
+    when = datetime.fromisoformat(posted["updated_at"])
+    expected = dict(kind="recognized", chain="standard_advisory", **posted["recognized_untaxed_total"],
+                    source=dict(module="M14", resource="posted_revenue", id=world["recognition"],
+                                version=posted["recognition_policy_version"], link="/finance/revenue",
+                                at=when.isoformat().replace("+00:00", "Z")))
+    in_month = first <= when.astimezone(TAIPEI).date().isoformat() < following
+    require(same(recognized, [expected] if in_month else []), "wrong recognized analytics entry")
+    base = "/api/v1/analytics/"
+    return base + "metrics?" + query, base + "service-economics?" + query + "&" + urlencode(dict(as_of=stamp))
+
+
+def revenue_observations(world, context, checks):
+    seen = set()
+    runs = revenue_originals(world, context, seen)
+    posted = runs["posted"]
+    path = REVENUE_BASE + "/" + posted["id"]
+    finance_denials(world, [(404, path)], seen, "revenue run")
+    originals = iter(world["http"])
+    audits = iter(world["audits"])
+    last = datetime.fromisoformat(posted["updated_at"])
+    failures = []
+    require(len(checks) == len(WIDTHS), "incomplete revenue checks")
+    for check in checks:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        steps = check["steps"]
+        require(last <= start < end and same(check["before"], check["after"])
+                and same(check["before"], checks[0]["before"])
+                and check["before"]["relayed_events"] > 0 and check["before"]["assets"] > 0
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [8, 0, 0])
+                and isinstance(steps, list) and len(steps) == len(REVENUE_PHASES)
+                and all(isinstance(s["http"], list) for s in steps)
+                and [len(s["http"]) for s in steps] == [3, 1, 1, 2, 1], "wrong revenue interval or requests")
+        first = steps[0]["http"]
+        metrics, economics = revenue_analytics(first[1]["body"], first[2]["body"], world, posted, start, end)
+        paths = {"list": [REVENUE_LIST, metrics, economics], "denied": [REVENUE_LIST, metrics],
+                 "calculated": [REVENUE_BASE + "/" + runs["calculated"]["id"]],
+                 "posted": [path], "denied_detail": [path]}
+        last, problems, mismatches = start, [], []
+        for phase, step in zip(REVENUE_PHASES, steps, strict=True):
+            denied = phase.startswith("denied")
+            row = runs.get(phase)
+            lookup = posted["id"] if phase == "denied_detail" else ""
+            keys = ["Tab"] * (world["rows"].index(row) + 1) + ["Enter"] if row else ["Enter"] if lookup else []
+            expected = dict(phase=phase, http=step["http"], keys=keys, view=step["view"],
+                            roles=["sales" if denied else "finance_operator"], actor_type="human")
+            require(same(step, expected), "wrong revenue role, phase or keyboard selection")
+            # The list and overview can finish in either order. Exhaust each phase before the next.
+            samples = {}
+            for _ in paths[phase]:
+                sample = next(originals, None)
+                require(sample, "missing revenue HTTP")
+                at = datetime.fromisoformat(sample["at"])
+                require(last <= at < end + timedelta(milliseconds=1), "stale revenue HTTP")
+                last = at
+                samples[sample["correlation"]] = (sample["sha256"], at)
+            for http, target in zip(step["http"], paths[phase], strict=True):
+                cid = finance_reference(seen, http["correlation"])
+                require(cid in samples and samples[cid][0] == canonical(http), "mixed revenue HTTP")
+                at = samples[cid][1]
+                etag = None
+                if target in (metrics, economics):
+                    if denied:
+                        body = dict(type="https://example.invalid/problems/analytics_access_denied",
+                                    title="ANALYTICS_ACCESS_DENIED", code="ANALYTICS_ACCESS_DENIED", status=403,
+                                    detail="目前身分無權查看此經營分析資料。", correlation_id=cid, retryable=False)
+                    else:
+                        body = http["body"]
+                        require(datetime.fromisoformat(body["period"]["as_of"]) <= at, "future revenue analytics")
+                elif denied:
+                    body = finance_problem(403, finance_reference(seen, http["body"]["correlation_id"]))
+                    problems.append(body)
+                else:
+                    audit = next(audits, None)
+                    require(audit, "missing revenue read audit")
+                    audit_id = finance_reference(seen, audit["id"])
+                    action = "m14.get_revenue_run" if row else "m14.list_revenue_runs"
+                    require(start <= datetime.fromisoformat(audit["at"]) <= at and same(audit, dict(
+                        id=audit_id, at=audit["at"], actor=FINANCE_OPERATOR, tenant=TENANT, action=action,
+                        result="success", subject=row["id"] if row else audit_id)), "wrong revenue read audit")
+                    if row:
+                        body, etag = row, f'"{row["version"]}"'
+                    else:
+                        stamp = http["body"]["as_of"]
+                        require(start <= datetime.fromisoformat(stamp) <= at, "stale revenue list")
+                        body = dict(items=world["rows"], next_cursor=None, total_estimate=2, as_of=stamp)
+                require(same(http, dict(actor="sales" if denied else "finance-operator",
+                                        actor_id=SALES_ACTOR if denied else FINANCE_OPERATOR, method="GET",
+                                        path=target, status=403 if denied else 200, etag=etag,
+                                        correlation=cid, body=body)), "wrong revenue request, response or role")
+            view = revenue_view(world["rows"], row, problems, lookup)
+            require(isinstance(step["view"], dict) and step["view"].keys() == view.keys(),
+                    "missing revenue observations")
+            if not same(step["view"], view):
+                mismatches.append(phase)
+        require(same(check["failures"], mismatches) and check["result"] == ("FAIL" if mismatches else "PASS"),
+                "incorrect revenue display verdict")
+        failures.extend(f'{check["width"]} {phase}' for phase in mismatches)
+        last = end
+    require(not list(originals) and not list(audits), "extra revenue read or audit")
+    return failures
+
+
+def revenue_evidence(folder, context, trace, code, evidence):
+    world = finance_world(folder, context, evidence, "revenue")
+    screen_evidence(folder, trace, code, evidence, "revenue", set(REVENUE_PHASES),
+                    ("read_requests", "failures"), measured=True)
+    failures = revenue_observations(world, context, trace["checks"])
+    require(code == int(bool(failures)), "revenue exit mismatch")
+    require(trace["os_version"] != "offline", "offline samples are not browser evidence")
+    for width in WIDTHS:
+        for phase in REVENUE_PHASES:
+            require(artifact(folder, f"revenue-{phase}-{width}.png")[25] in (2, 6), "expected browser screenshot")
+    return ", ".join(failures) or None
+
+
 RECOVERY_BASE = "/api/v1/operations/recovery"
 RECOVERY_IMAGES = {"queue", "empty", "detail", "return", "refresh", "denied"}
 RECOVERY_DETAIL = {"detail", "reopen", "reselect"}
@@ -2373,6 +2586,8 @@ PROBES = {
                    fixture="research"),
     "S18.3": Probe("compliance.mjs", "compliance", "/admin/?as=compliance-reviewer#/compliance",
                    "policy_version_read", compliance_evidence, same_revision=True, world=True, fixture="compliance"),
+    "S15.2": Probe("revenue.mjs", "revenue", "/admin/?as=finance-operator#/finance/revenue",
+                   "revenue_batch_read", revenue_evidence, same_revision=True, world=True, fixture="revenue"),
 }
 
 

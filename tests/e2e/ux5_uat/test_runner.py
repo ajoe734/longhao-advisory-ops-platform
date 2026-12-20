@@ -211,8 +211,8 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     failures = {"matching", *FAILURE_PROBES}
     commands = {}
     run.capture(repo, output, context, commands)
-    assert batches == [names - {"aml", "research", "profile", "compliance"},
-                       {"profile"}, {"aml"}, {"research"}, {"compliance"}]
+    assert batches == [names - {"aml", "research", "profile", "compliance", "revenue"},
+                       {"profile"}, {"aml"}, {"research"}, {"compliance"}, {"revenue"}]
     assert observed.index("refund") < observed.index("reconciliation") < observed.index("delivery") < observed.index("recovery")
     assert observed == [p.command for p in active]
     assert len(set(observed)) == len(active)
@@ -234,12 +234,12 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     _, context, rows, selected = receipt.arguments()
     active = receipt.probes(selected)
     assert selected == list(rows) and active == list(receipt.PROBES.values())
-    # The offline replay has no browser evidence for S00.2 or S18.3. Keep the full dispatch
-    # assertion above and verify that omission cannot grant credit in either mode.
+    # These probes explicitly reject offline format samples as browser evidence.
+    browser_required = {"S00.2", "S18.3", "S15.2"}
     blocked = receipt.report(tmp_path, context, rows, selected, {}, "offline")
-    assert next(r for r in blocked["cases"] if r["case_id"] == "S00.2")["result"] == "BLOCKED"
-    assert next(r for r in blocked["cases"] if r["case_id"] == "S18.3")["result"] == "BLOCKED"
-    selected = [key for key in selected if key not in ("S00.2", "S18.3")]
+    for screen in browser_required:
+        assert next(r for r in blocked["cases"] if r["case_id"] == screen)["result"] == "BLOCKED"
+    selected = [key for key in selected if key not in browser_required]
     context["selected"] = selected
     active = receipt.probes(selected)
     worlds, traces = {}, {}
@@ -294,8 +294,9 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
         import_module(f"test_{name}").artifacts(tmp_path, trace, *extra)
     codes.update({p.command: 0 for p in active})
     report = receipt.report(tmp_path, context, rows, selected, codes)
-    assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == receipt.PROBES.keys() - {"S00.2", "S18.3"}
-    assert report["totals"] == dict(PASS=len(active), BLOCKED=len(rows) - len(active) - 2, FAIL=0, NOT_RUN=2)
+    assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == receipt.PROBES.keys() - browser_required
+    assert report["totals"] == dict(PASS=len(active), BLOCKED=len(selected) - len(active),
+                                    FAIL=0, NOT_RUN=len(browser_required))
     assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
@@ -315,7 +316,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
             failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
         write_json(path, failed)
         failure = receipt.report(tmp_path, context, rows, selected, {**codes, name: 1})
-        assert failure["totals"] == dict(FAIL=1, PASS=len(active) - 1, BLOCKED=len(rows) - len(active) - 2, NOT_RUN=2)
+        assert failure["totals"] == dict(report["totals"], FAIL=1, PASS=len(active) - 1)
         failed_row, = (row for row in failure["cases"] if row["result"] == "FAIL")
         assert failed_row["test_id"] == f"{name}.mjs::{name}" and failed_row["evidence"]
         assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1
