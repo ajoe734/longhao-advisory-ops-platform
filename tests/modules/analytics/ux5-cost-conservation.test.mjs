@@ -277,3 +277,17 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     });
   }
 }
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  test(route + " checks a single unit-cost sample even without finance rows", async t => {
+    const data = statement();
+    missingRevenue(data);
+    data.chains = [];
+    data.cost_totals = costs(null);
+    data.total_cost = null;
+    const v = await mount(t, data, route, [costMetric("4995", "2497.5")]);
+    assert.doesNotMatch(v.find(".analytics table").textContent, /2,497\.5 元/);
+    assert.match(v.find(".analytics table").textContent, /成本來源不一致/);
+    assert.deepEqual(v.cells("總服務成本"), ["—"]);
+  });
+}
