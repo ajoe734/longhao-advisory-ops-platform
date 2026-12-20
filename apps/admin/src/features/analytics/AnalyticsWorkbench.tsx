@@ -153,16 +153,19 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence 
   return { checked: incomplete ? "incompleteTotals" : "complete", chainTotals };
 }
 
+function customerCount(value: string | null) {
+  if (!value || !/^\d+(?:\.0{1,6})?$/.test(value)) return null;
+  const count = BigInt(value.split(".")[0]);
+  return count > 0n ? count : null;
+}
+
 // summarize divides cents by a positive customer count. Compare the wire
 // amount at six decimal places with Decimal's round-half-even, never backfill it.
 function unitCostIssue(row: Summary) {
   if (row.state !== "complete" && row.state !== "partial") return null;
   const cents = costCents(row.numerator);
-  if (cents === null || !isAmount(row.value) || !row.denominator || !/^\d+(?:\.0{1,6})?$/.test(row.denominator)) {
-    return "missing";
-  }
-  const count = BigInt(row.denominator.replace(/\.0+$/, ""));
-  if (!count) return "missing";
+  const count = customerCount(row.denominator);
+  if (cents === null || !isAmount(row.value) || count === null) return "missing";
   const micros = cents * 10_000n;
   const quotient = micros / count;
   const twiceRemainder = 2n * (micros % count);
@@ -215,8 +218,13 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
     if (parent === null || (allocated !== undefined && parent > allocated)) return true;
     subsetLimit = parent;
   }
+  const parentCount = metric.state === "complete" ? customerCount(metric.denominator) : null;
+  let groupCount = 0n;
   let subtotal = 0n;
   for (const group of complete) {
+    const count = customerCount(group.denominator);
+    if (count !== null) groupCount += count;
+    if (parentCount !== null && groupCount > parentCount) return true;
     if (!isAmount(group.numerator)) continue;
     const numerator = costCents(group.numerator);
     if (numerator === null) return true;
@@ -230,10 +238,14 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   if (page?.metric !== metric.id) return false;
   // A page may be partial. Only observed rows consume the verified budget,
   // and an unspecified chain still counts toward the overall upper bound.
+  let pageCount = 0n;
   let pageTotal = 0n;
   const byChain = new Map<string, bigint>();
   for (const record of page.records) {
     if (record.state !== "observed") continue;
+    const count = customerCount(record.denominator);
+    if (count !== null) pageCount += count;
+    if (parentCount !== null && pageCount > parentCount) return true;
     const numerator = costCents(record.numerator);
     if (numerator === null) return true;
     pageTotal += numerator;
@@ -242,7 +254,10 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       // Group and unique statement amounts remain evidence even with an incomplete ledger.
       const total = (byChain.get(record.group) ?? 0n) + numerator;
       for (const group of complete) {
-        if (group.key !== record.group || !isAmount(group.numerator)) continue;
+        if (group.key !== record.group) continue;
+        const customers = customerCount(group.denominator);
+        if (group.observations === 1 && customers !== null && count !== null && customers !== count) return true;
+        if (!isAmount(group.numerator)) continue;
         const limit = costCents(group.numerator);
         if (limit === null || numerator !== limit || total > limit) return true;
       }
