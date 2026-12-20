@@ -89,6 +89,7 @@ const messages = {
   checking: "正在核對完整群組與來源。", ready: "來源已核對，請確認提案。",
   pending: "送出中，請勿重送。", unknown: "結果未知。請用原提案查回，確認不存在時才會建立。",
   denied: "權限不足，請重新核對權限並套用查詢。", conflict: "版本或來源不一致，請重新套用查詢。",
+  rejected: "提案驗證未通過，請修正草稿後重新核對來源。",
   failed: "無法核對來源，請稍後再核對。", not_connected: "承接端未接通，尚未建立工作。",
   confirmed: "已確認改善工作",
 };
@@ -102,7 +103,7 @@ function Proposal({ source, port, close }: { source: Source; port?: ImprovementP
   const { selection } = source;
   const module = source.unit === "ratio" ? "M10" : "M13";
   const error = validate(draft, source);
-  const editable = state === "draft" || state === "failed" || state === "not_connected";
+  const editable = state === "draft" || state === "rejected" || state === "failed" || state === "not_connected";
   const replay = state === "unknown";
   const send = state === "ready" || replay;
   async function act() {
@@ -129,7 +130,12 @@ function Proposal({ source, port, close }: { source: Source; port?: ImprovementP
       } else setState(result.state === "not_connected" && !replay ? "not_connected" : "unknown");
     } catch (failure) {
       const status = (failure as { status?: number } | null)?.status;
-      setState(status === 403 || status === 401 ? "denied" : status === 409 ? "conflict" : send ? "unknown" : "failed");
+      if (status === 401 || status === 403) setState("denied");
+      else if (status === 409 || status === 412) setState("conflict");
+      else if (send && (status === 400 || status === 422)) {
+        original.current = undefined;
+        setState("rejected");
+      } else setState(send ? "unknown" : "failed");
     } finally {
       busy.current = false;
     }

@@ -157,7 +157,7 @@ test("責任人、問題、措施、比例精度、台北跨日與半開觀察�
   assert.equal(sent.length, 0);
 });
 
-for (const [status, message] of [[403, "權限不足"], [409, "版本或來源不一致"]]) {
+for (const [status, message] of [[403, "權限不足"], [409, "版本或來源不一致"], [412, "版本或來源不一致"]]) {
   test("合成承接 " + status + " 保留唯讀草稿且不可重播", async t => {
     const { click, button, sent, form } = await mount(t, { submit() { throw { status }; } });
     await click("核對改善來源");
@@ -345,3 +345,26 @@ test("比較雙欄在開啟及關閉改善提案時維持分析與基準兩個�
   await click("關閉提案");
   check(button("提出改善"));
 });
+
+for (const status of [400, 422]) {
+  test("明確拒收 " + status + " 可修正草稿，重新核對後以新鍵送出", async t => {
+    const { click, form, edit, button, sent } = await mount(t, { submit() { throw { status }; } });
+    await click("核對改善來源");
+    await click("送出改善提案");
+    assert.doesNotMatch(form().textContent, /結果未知|已確認改善工作/);
+    assert.match(form().textContent, /驗證未通過/);
+    assert.equal(form().elements.measure.value, fields.measure);
+    assert.equal(form().elements.measure.readOnly, false);
+    assert.equal(button("以原提案查回並續辦"), undefined);
+    assert.equal(button("送出改善提案"), undefined);
+    edit('[name="measure"]', "覆核分層規則");
+    await click("核對改善來源");
+    assert.equal(sent.length, 1);
+    await click("送出改善提案");
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].measure, "覆核分層規則");
+    assert.notEqual(sent[1].idempotency_key, sent[0].idempotency_key);
+    await click("關閉提案");
+    assert.equal(form(), null);
+  });
+}
