@@ -1,23 +1,8 @@
-"""``longhao_platform.app.PlatformRuntime.discover_modules()`` registration hook.
-
-Wires this module's InMemory repository and its own fake/synthetic adapters
-(the same composition used by tests/modules/aml_cft). The service's own
-environment guard rejects fake ports outside local/development/test, so in
-production module discovery reports M04 as broken instead of silently
-serving through synthetic adapters.
-
-The module's synthetic filing adapter is injected only when synthetic providers
-are enabled in ``development`` or ``test``, and remains unconfigured otherwise.
-S17.3 uses the same module router as other M04 operations.
-
-With synthetic providers the module also joins the development
-``SyntheticWorld``: its consumer receives the events it subscribes to, its fake
-evidence store learns every registered synthetic asset, and its fakes are
-exposed to the world's cross-module projections.
-"""
+"""Native M04 registration. Only synthetic test harnesses may use the in-memory fixture."""
 from __future__ import annotations
 
-from dataclasses import fields
+from dataclasses import dataclass, fields
+import os
 from typing import Any
 
 from longhao_platform.synthetic_projections import SyntheticOriginalPaymentAccess
@@ -26,8 +11,11 @@ from longhao_platform.types import PlatformError, Principal, Request as Platform
 
 from .domain import ActorContext
 from .http import create_fastapi_router
-from .ports import FakeApplicationAccess, FakeEvidenceStore, FakeScreeningProvider
-from .repository import InMemoryRepository
+from .ports import (
+    ApplicationAccessPort, EvidencePort, FakeApplicationAccess, FakeEvidenceStore, FakeScreeningProvider,
+    FilingProviderPort, OriginalPaymentPort, ScreeningProviderPort,
+)
+from .repository import InMemoryRepository, RestrictedArchive, configured_repository
 from .service import AmlCftService
 from .synthetic_filing import synthetic_filing_for
 
@@ -65,17 +53,46 @@ def _context_resolver(runtime: Any):
     return resolve
 
 
+@dataclass(frozen=True)
+class AmlAdapters:
+    archive: RestrictedArchive
+    screening: ScreeningProviderPort
+    evidence: EvidencePort
+    applications: ApplicationAccessPort
+    original_payments: OriginalPaymentPort | None = None
+    filing_provider: FilingProviderPort | None = None
+
+
 def register(runtime: Any) -> None:
+    from longhao_platform.app import SyntheticAuthenticator
+
+    adapters: AmlAdapters | None = getattr(runtime, "aml_adapters", None)
     env = runtime.config.environment
     filing_provider = synthetic_filing_for(runtime.config)
-    repository = InMemoryRepository()
-    screening = FakeScreeningProvider()
-    evidence = FakeEvidenceStore()
-    applications = FakeApplicationAccess()
-    world = world_for(runtime)
+    harness = env == "test" or (
+        env == "development" and (
+            filing_provider is not None or isinstance(getattr(runtime, "base_authenticator", None), SyntheticAuthenticator)
+        )
+    )
+    if harness and adapters is None and "LONGHAO_M04_DATABASE_URL" not in os.environ:
+        world = world_for(runtime)
+        repository = InMemoryRepository()
+        screening = FakeScreeningProvider()
+        evidence = FakeEvidenceStore()
+        applications = FakeApplicationAccess()
+        payments = SyntheticOriginalPaymentAccess(world) if world is not None else None
+    else:
+        if runtime.config.synthetic_providers is not False:
+            raise RuntimeError("M04 persistent composition requires synthetic world disabled")
+        repository = configured_repository(getattr(adapters, "archive", None), environment=env)
+        if not adapters or not all((adapters.screening, adapters.evidence, adapters.applications)):
+            raise RuntimeError("M04 screening, evidence and application access required")
+        screening, evidence, applications = adapters.screening, adapters.evidence, adapters.applications
+        payments, filing_provider = adapters.original_payments, adapters.filing_provider
+        world = None
     service = AmlCftService(
         repository, screening, evidence, applications, environment=env,
-        original_payments=SyntheticOriginalPaymentAccess(world) if world is not None else None,
+        original_payments=payments,
         filing_provider=filing_provider,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))

@@ -38,7 +38,7 @@ from .domain import (
     wire_time,
 )
 from .ports import ApplicationAccessPort, EvidencePort, FilingProviderPort, OriginalPaymentPort, ScreeningProviderPort
-from .repository import InMemoryRepository, StoreState
+from .repository import Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -112,7 +112,7 @@ class AmlCftService:
 
     def __init__(
         self,
-        repository: InMemoryRepository,
+        repository: Repository,
         screening_provider: ScreeningProviderPort,
         evidence: EvidencePort,
         application_access: ApplicationAccessPort,
@@ -122,8 +122,8 @@ class AmlCftService:
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
-        if environment == "production" and any(
-            getattr(adapter, "is_fake", False)
+        if environment not in {"test", "development"} and any(
+            adapter is not None and getattr(adapter, "is_fake", True)
             for adapter in (repository, screening_provider, evidence, application_access, original_payments, filing_provider)
         ):
             raise RuntimeError("fake M04 adapters are forbidden in production")
@@ -506,13 +506,15 @@ class AmlCftService:
             return self._filing_outcome(case, revision, f"{action}_aml_filing")
 
         # Commit the immutable intent, audit, outbox and command receipt before any remote call.
-        result = self._run_command(context, operation, key, request, correlation_id, mutate)
+        result = self._run_command(context, operation, key, request, correlation_id, mutate, filing_case_id=case_id)
         if action != "submit":
             return replace(result, etag=self._etag(result.data["version"]))
 
         # Never resolve a historical replay against a newer correction.
         index = result.data["revision"] - 1
-        original = self.repository.read(lambda state: state.filings[scope][index])
+        original = self.repository.read(
+            lambda state: state.filings[scope][index], scope=Scope(context.tenant_id, "filing", case_id),
+        )
         if original.receipt:
             return ServiceResponse(filing.summary(original), 200, self._etag(original.case_version), True)
         receipt = filing.contact_provider(self.filing_provider, original, lookup_only=result.idempotency_replayed)
@@ -535,6 +537,7 @@ class AmlCftService:
         record_key = canonical_hash(["record_aml_filing_receipt", context.tenant_id, receipt.submission_id])
         confirmed = self._run_command(
             context, "record_aml_filing_receipt", record_key, asdict(receipt), correlation_id, record,
+            filing_case_id=case_id,
         )
         return replace(
             confirmed, etag=self._etag(confirmed.data["version"]),
@@ -569,7 +572,7 @@ class AmlCftService:
             )
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.atomic(query, scope=Scope(context.tenant_id, "filing", case_id))
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -743,7 +746,7 @@ class AmlCftService:
                 "allowed_actions": ["refer_third_party_payment"] if self._staff(context, _FINANCE_ROLES) else [],
             })
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, "clearance"))
 
     def _case_detail(self, state: StoreState, case: AmlCaseFile, context: ActorContext) -> dict[str, Any]:
         screenings = [state.screenings[(case.tenant_id, ref)] for ref in case.screening_ids]
@@ -837,7 +840,7 @@ class AmlCftService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, "cases"))
 
     def get_aml_case(self, context: ActorContext, aml_case_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         aml_case_id = require_uuid(aml_case_id, "aml_case_id")
@@ -854,7 +857,7 @@ class AmlCftService:
             return ServiceResponse(self._case_detail(state, case, context), etag=self._etag(case.version))
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.atomic(query, scope=Scope(context.tenant_id, "cases", aml_case_id))
         except DomainError as exc:
             self._audit_failure(context, "get_aml_case", correlation_id, exc.code, aml_case_id)
             raise
@@ -879,7 +882,7 @@ class AmlCftService:
                 return ServiceResponse(self._nullable_clearance_payload(synthetic, now))
             return ServiceResponse(clearance.to_api([], as_of=now), etag=self._etag(clearance.version))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, "clearance"))
 
     # ---- internal administrative capability (not yet a public route) -----
 
@@ -913,9 +916,10 @@ class AmlCftService:
         def save(state: StoreState) -> AmlCaseReadGrant:
             self._stored_case(state, context.tenant_id, case_id)
             state.read_grants[(context.tenant_id, grant.id)] = grant
+            self._audit(state, context, "grant_case_read", "aml_case", case_id, None, new_id(), "succeeded")
             return grant
 
-        return self.repository.atomic(save)
+        return self.repository.atomic(save, scope=Scope(context.tenant_id, "cases", case_id))
 
     def apply_legal_hold(self, context: ActorContext, case_id: str, *, reason_code: str) -> AmlCaseFile:
         """Fail-closed internal retention capability pending shared core.legal_hold API."""
@@ -931,7 +935,7 @@ class AmlCftService:
             case.updated_at = self._clock()
             return case
 
-        return self.repository.atomic(apply)
+        return self.repository.atomic(apply, scope=Scope(context.tenant_id, "cases", case_id))
 
     # ---- command transaction helpers --------------------------------------
 
@@ -943,6 +947,7 @@ class AmlCftService:
         request: dict[str, Any],
         correlation_id: str,
         mutate: Callable[[StoreState], _Outcome],
+        *, filing_case_id: str | None = None,
     ) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
@@ -975,7 +980,13 @@ class AmlCftService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            area = {
+                "submit_aml_declaration": "declarations",
+                "start_aml_screening": "start",
+            }.get(operation, "domain")
+            scope = Scope(context.tenant_id, "filing" if filing_case_id else area,
+                          filing_case_id, (context.actor_id, operation, key))
+            outcome, replayed = self.repository.atomic(transaction, scope=scope)
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -1238,4 +1249,4 @@ class AmlCftService:
         def record(state: StoreState) -> None:
             self._audit(state, context, action, "security" if aggregate_id is None else "aml_case", aggregate_id, None, correlation, "rejected", reason_code)
 
-        self.repository.atomic(record)
+        self.repository.atomic(record, scope=Scope(context.tenant_id, "audit"))
