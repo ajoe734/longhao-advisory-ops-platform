@@ -24,7 +24,7 @@ def boundary(case, monkeypatch):
         "other-tenant": replace(actor, tenant_id=uuid4()),
         "other-actor": replace(actor, actor_id=uuid4()),
     }
-    runtime = PlatformRuntime.bootstrap(authenticator=issuer)
+    runtime = PlatformRuntime.bootstrap(authenticator=issuer, discover_modules=False)
     monkeypatch.setattr(http, "AnalyticsService", lambda live, mock: adapter.analytics)
     with TestClient(http.create_app(runtime)) as client:
         yield client, payload, facts, target
