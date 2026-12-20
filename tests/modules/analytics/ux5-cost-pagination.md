@@ -81,3 +81,22 @@ H 僅在記憶體將此例摘要對齊既有兩筆明細並調整 stdin 相對�
 set -o pipefail
 sed 's|../../../apps/admin/|./apps/admin/|;s|new URL("../../../",|new URL("./",|;544s/value: "313.33", numerator: "626.66", denominator: "2", observations: 1/value: "1", numerator: "2", denominator: "2", observations: 2/' tests/modules/analytics/ux5-snapshot-consistency.test.mjs | PYTHONDONTWRITEBYTECODE=1 node --input-type=module
 ```
+
+## PR #316 · 錯群組下鑽後的正確重讀
+
+原 PR head `46d6e6692b042c14ba7d12434dff011d76821e7a` 的 CI [50629720247](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50629720247) 中，ux5-uat 失敗，另兩項通過。Supervisor 擴圍後，同步 origin/dev `dac24ebf229b048770623fa69f708bcbf0e7cbbb`（僅合規變動）。以下修正版為 `08819dac79d212809c34be8708b9cd6bba2e53c4`，後續僅補本文。
+
+| 驗收 | 依據及修正 | 結果 |
+| --- | --- | --- |
+| 錯群組拒絕與正確重讀 | 僅改 ux5-snapshot-consistency.test.mjs:544 的 groupedMetric。依 summarize 與 recordsPage 的兩筆互異 observed，總額 2 元、2 戶、每戶 1 元、2 筆觀測。保留 usePeriod → costConflict、全部斷言及兩次請求的 guided_member 限制。 | 下方單案在原 head 第 568 行 1 敗，退出 1。修後 1 過，退出 0。首讀 online_model 仍拒絕，正確重讀顯示兩筆並清除警示。 |
+| 雙入口、跨頁完整性、授權子集與恢復 | 正式 App 與 A–G 命令同上。F 覆蓋客服主管 120、99.99、100 元及 40/50。補充探測只在記憶體把 short 最末筆 2.49 換為 2.51，沿用相同斷言。 | A 56 過，含 F 獨跑 8 過。補充探測 2 過，兩入口 100.01 元皆拒算，重讀恢復且零財務請求。 |
+| 既有回歸 | Node v22.23.5、Python 3.12.3，無正式碼、API、權限、政策、資料庫或設定變動。 | B 645 過（成本 570、快照 75），C 105 過，D 33 過及既有 Starlette 棄用警告 1，E、G 通過。 |
+
+```bash
+node --test --test-name-pattern='a drill-down into one group' tests/modules/analytics/ux5-snapshot-consistency.test.mjs
+# 補充探測
+set -o pipefail
+sed 's|../../../apps/admin/|./apps/admin/|;s/short\(.*\)"2.49"/short\1"2.51"/' tests/modules/analytics/ux5-cost-pagination.test.mjs | node --input-type=module --test-name-pattern='service supervisor short'
+```
+
+修後各命令退出 0，0 敗、0 略過、0 取消。A–G 去重後 Node 806 過、Python 33 過，單案與補充探測另列。新候選的完整 SHA、Codex 獨審與必要 CI 依原卡及 PR 同版紀錄核對。保留母卡 UX5-KPI 的 Windows 與營運驗收。
