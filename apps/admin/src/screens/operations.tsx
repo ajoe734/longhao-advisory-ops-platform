@@ -2,7 +2,7 @@ import { StatePanel } from "../shell/states";
 import { canReadCompanyPool } from "../shell/workbench";
 import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
 import { PeopleWorkbench } from "../features/people/PeopleWorkbench";
@@ -226,36 +226,47 @@ function CompanyPoolPolicy({ api }: { api: FetchM11Api }) {
   return <PolicyPreview policyState={policy} state={preview} onPreview={runPreview} />;
 }
 
-export function OwnershipTransfersScreen({ fetcher }: ScreenProps) {
-  const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher]);
-  const [customerId, setCustomerId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+export function OwnershipTransfersScreen({ fetcher, identity }: ScreenProps) {
+  const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher, identity?.key, identity?.actor_id]);
+  const [selection, setSelection] = useState<{ api: FetchM11Api; customerId: string } | null>(null);
+  const currentSelection = useRef<typeof selection>(null);
+  const customerId = selection?.api === api ? selection.customerId : null;
+  useLayoutEffect(() => {
+    setSelection(null);
+    return () => { currentSelection.current = null; };
+  }, [api]);
   const poolPagination = useCursorPagination();
   const [pool, reloadPool] = useViewState<M11View<M11Page<PoolEntry>>>(
     () => api.listCompanyPool({ limit: 50, cursor: poolPagination.cursor, asOf: poolPagination.asOf })
       .then((value) => ({ kind: "ready" as const, value })).catch((failure) => m11Failed<M11Page<PoolEntry>>(failure)),
     { kind: "loading" }, [api, poolPagination.cursor, poolPagination.asOf],
   );
-  const [state, reload] = useViewState<M11View<MaintenanceAssignment[]>>(
+  const [state, reload, setHistory] = useViewState<M11View<MaintenanceAssignment[]> | null>(
     () => customerId ? api.getOwnershipHistory(customerId).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
       : { kind: "empty" as const, message: "此客戶沒有維護歸屬紀錄。" }).catch((failure) => m11Failed<MaintenanceAssignment[]>(failure))
-      : Promise.resolve({ kind: "empty", message: "選擇公司 Pool 客戶或輸入客戶 ID，以檢視維護歸屬與交接。" }),
-    { kind: "loading" }, [api, customerId],
+      : Promise.resolve(null),
+    { kind: "loading" }, [api, selection],
   );
   const selectCustomer = (id: string) => {
     if (!id) return;
-    setError(null);
-    if (id === customerId) reload();
-    else setCustomerId(id);
+    if (id === currentSelection.current?.customerId) return reload();
+    // A new object invalidates in-flight releases immediately, even for A → B → A.
+    currentSelection.current = { api, customerId: id };
+    setSelection(currentSelection.current);
+    setHistory({ kind: "loading" });
   };
   const release = async (assignmentId: string, etag: string) => {
+    if (!customerId || selection !== currentSelection.current) return;
     try {
       await api.releaseMaintenanceOwner(assignmentId, etag, { reason_code: "handoff" }, idempotencyKey("release_maintenance_owner"));
-      setError(null);
-      poolPagination.reset();
-      reloadPool();
-      reload();
-    } catch (failure) { setError(describe(failure)); }
+    } catch (failure) {
+      if (selection !== currentSelection.current) return;
+      throw failure;
+    }
+    if (selection !== currentSelection.current) return;
+    poolPagination.reset();
+    reloadPool();
+    reload();
   };
   const page = (pool.kind === "ready" || pool.kind === "stale" || pool.kind === "conflict") ? pool.value : null;
   const nextCursor = page?.next_cursor;
@@ -282,8 +293,9 @@ export function OwnershipTransfersScreen({ fetcher }: ScreenProps) {
           <button type="submit">查詢</button>
         </form>
       </section>
-      <ActionError error={error} />
-      <MaintenanceTimeline state={state} onRelease={release} onReload={reload} />
+      {customerId && state
+        ? <MaintenanceTimeline state={state} onRelease={release} onReload={reload} />
+        : <p>選擇公司 Pool 客戶或輸入客戶 ID，以檢視維護歸屬與交接。</p>}
     </>
   );
 }
