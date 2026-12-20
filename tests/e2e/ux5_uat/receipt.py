@@ -2228,6 +2228,118 @@ def profile_evidence(folder, context, trace, code, evidence):
             require(png[25] in (2, 6), "expected browser screenshot")
 
 
+POLICY_IMAGES = {"scope", "revision", "evidence", "denied"}
+POLICY_ACTOR = "fd93c2e1-023b-5aa7-a83c-30af43b1dea1"
+POLICY_ASSETS = {"document_asset_id": "", "training_asset_id": " 訓練", "filing_receipt_asset_id": " 回執"}
+POLICY_READS = ("materials", "policies", "materials", "policies")
+
+
+def proposal(context):
+    return dict(service_scope="model_signal_subscription", document="contract",
+                change_summary="合成契約修訂 " + context["run_id"], applicability="僅適用新訂閱",
+                system_impact="保留舊約引用", filing_note="合成送件")
+
+
+def policy_steps(board, context):
+    fields = proposal(context)
+    scopes = [fields["service_scope"], "dedicated_member_portfolio"]
+    gates = [dict(service_scope=s, company_status="TBD", customer_display_allowed=False,
+                  service_activation_allowed=False) for s in scopes]
+    require(same(board["service_gates"], dict(items=gates)) and same(board["version"], 2)
+            and board["allowed_actions"] == ["propose_compliance_policy"], "wrong company gates or board")
+    keys = [(s, d) for s in scopes for d in ("business_plan_v25", "internal_control", "contract", "disclosure")]
+    require([(line["service_scope"], line["document"]) for line in board["lines"]] == keys
+            and all(line["company_status"] == "TBD" and (i == 2 or line["versions"] == [])
+                    for i, line in enumerate(board["lines"])), "wrong policy lines")
+    line = board["lines"][2]
+    row, = line["versions"]
+    assets = []
+    ids = set()
+    for name, suffix in zip(("document_evidence", "training_evidence", "filing_receipt"),
+                            POLICY_ASSETS.values(), strict=True):
+        asset = row[name]
+        key = asset["asset_id"]
+        require(str(UUID(key)) == key and key not in ids and asset["label"].startswith("合成證據 ")
+                and asset["sha256"] == digest((fields["change_summary"] + suffix).encode()), "wrong policy asset")
+        ids.add(key)
+        fields[name] = asset
+        assets.append(f'{asset["label"]}（{key}，SHA-256 {asset["sha256"]}）')
+    material = dict(fields, revision=1)
+    sha = canonical(material)
+    require(same(row, dict(material, revision_sha256=sha, created_at=row["created_at"], created_by=POLICY_ACTOR,
+                           state="submitted", effective_at=None, decision=None)), "wrong policy revision")
+    return [
+        dict(actor="compliance-reviewer", empty=True),
+        dict(actor="compliance-reviewer", scope="模型組合訊號訂閱", gate="公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉",
+             warning="合成核准僅供演練。正式對客顯示與服務啟用須分別核對公司核定結果。",
+             document="服務契約 · 公司核定 TBD", current="現行合成適用版 · 尚無核准版本",
+             latest=f'最新改版 · v1 · 待法遵覆核 · 尚未生效 · {fields["change_summary"]} · SHA-256 {sha}',
+             revision=f"v1 · 待法遵覆核 · 提案人 {POLICY_ACTOR}", created=row["created_at"], checksum="版次 SHA-256 " + sha,
+             details={"修訂內容": fields["change_summary"], "適用判斷": fields["applicability"],
+                      "制度／契約／系統影響": fields["system_impact"], "版本證據": assets[0], "訓練證據": assets[1],
+                      "送件判斷及回執": fields["filing_note"] + assets[2]}),
+        dict(actor="sales", denied=True, cleared=True), dict(actor="sales", denied=True, cleared=True),
+    ]
+
+
+def compliance_observations(world, context, checks):
+    # Two bootstrap assets and three proposal attachments. Neither GET nor
+    # authorization denial appends a command audit in this module.
+    counts = dict(commands=1, aggregates=1, audits=1, outbox=1, assets=5)
+    require(same(world["unexpected_reads"], 0), "unexpected compliance read")
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT and context["provider_mode"] == "synthetic"
+            and context["persistence_mode"] == "memory" and world["unchanged"] is True and same(world["writes"], 0)
+            and same(world["before"], counts) and same(world["after"], counts), "mixed compliance world or write")
+    board = world["board"]
+    steps = policy_steps(board, context)
+    previous = datetime.fromisoformat(steps[1]["created"])
+    require([c["width"] for c in checks] == WIDTHS and len(world["http"]) == len(WIDTHS) * len(POLICY_READS),
+            "missing compliance samples")
+    originals = iter(world["http"])
+    seen = set()
+    for check in checks:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(previous <= start < end and same(check["steps"], steps) and same(check["before"], check["after"])
+                and same(check["before"], checks[0]["before"])
+                and same(check["before"], dict(assets=5, outbox=1, pending_retries=0, relayed_events=0))
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [4, 0, 0]),
+                "wrong compliance screen, effects or interval")
+        previous = start
+        for i, (path, http) in enumerate(zip(POLICY_READS, check["http"], strict=True)):
+            original = next(originals)
+            at = datetime.fromisoformat(original["at"])
+            cid = http["correlation"]
+            denied = i >= 2
+            body = board if i == 1 else dict(items=[], next_cursor=None)
+            if denied:
+                body = dict(type="https://example.invalid/problems/authorization_denied", title="AUTHORIZATION_DENIED",
+                            status=403, code="AUTHORIZATION_DENIED", detail="", correlation_id=cid, retryable=False)
+            expected = dict(actor=steps[i]["actor"], actor_id=SALES_ACTOR if denied else POLICY_ACTOR, method="GET",
+                            path="/api/v1/compliance/" + path, etag='"2"' if i == 1 else None, correlation=cid,
+                            body=body, status=403 if denied else 200)
+            require(previous <= at < end + timedelta(milliseconds=1) and str(UUID(cid)) == cid and cid not in seen
+                    and same(http, expected) and same(original, dict(at=original["at"], correlation=cid,
+                                                                    sha256=canonical(http))), "wrong compliance GET")
+            seen.add(cid)
+            previous = at
+        previous = end
+
+
+def compliance_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "compliance-world.json")
+    evidence["compliance-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context), "mixed compliance run")
+    failure = screen_evidence(folder, trace, code, evidence, "compliance", POLICY_IMAGES, ("http", "read_requests"))
+    if failure:
+        return failure
+    compliance_observations(world, context, trace["checks"])
+    require(trace["os_version"] != "offline", "offline samples are not browser evidence")
+    for width in WIDTHS:
+        for state in POLICY_IMAGES:
+            require(artifact(folder, f"compliance-{state}-{width}.png")[25] in (2, 6), "expected browser screenshot")
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
@@ -2259,6 +2371,8 @@ PROBES = {
     "S07.1": Probe("research.mjs", "research", "/admin/?as=analyst-signer#/report-versions/:id/sign",
                    "research_pre_sign_qualification", research_evidence, same_revision=True, world=True,
                    fixture="research"),
+    "S18.3": Probe("compliance.mjs", "compliance", "/admin/?as=compliance-reviewer#/compliance",
+                   "policy_version_read", compliance_evidence, same_revision=True, world=True, fixture="compliance"),
 }
 
 

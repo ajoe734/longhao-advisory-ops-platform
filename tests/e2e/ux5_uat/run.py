@@ -1235,13 +1235,75 @@ class ProfileWorld(ReadOnlyWorld):
                     platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()))
 
 
+class ComplianceWorld(ReadOnlyWorld):
+    """A single proposal on an empty test runtime, before the read-only interval."""
+
+    def __init__(self, directory):
+        from copy import deepcopy
+        from fastapi.testclient import TestClient
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.http import create_app
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+        from qa.test_ux_v4_compliance import REVIEWER, asset, read, write
+
+        binding = receipt.decode((directory / "compliance-binding.json").read_bytes())
+        runtime = PlatformRuntime.bootstrap()
+        self.app = create_app(runtime)
+        self.store = runtime.store
+        self.world = existing_world(runtime)
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and self.world.tenant_id == receipt.TENANT == binding["tenant_id"], "synthetic M14 required")
+        self.actors = [PERSONAS_BY_KEY[key] for key in (REVIEWER, "sales")]
+        with TestClient(self.app) as client:
+            board = read(client, "/policies", REVIEWER)
+            receipt.require(board.status_code == 200 and board.json()["version"] == 1, "expected empty policy board")
+            fields = receipt.proposal(binding)
+            for key, suffix in receipt.POLICY_ASSETS.items():
+                fields[key] = asset(client, fields["change_summary"] + suffix, REVIEWER)["asset_id"]
+            result = write(client, "/policies/versions", fields, REVIEWER, version=1)
+            receipt.require(result.status_code == 201, "synthetic proposal failed")
+            self.board = result.json()
+        self.binding = binding
+        self.unexpected_reads = 0
+        self.before = deepcopy(self.snapshot())
+        self.http = []
+        self.writes = 0
+
+    async def observe(self, scope, receive, send, actor):
+        from starlette.responses import Response
+
+        # The App mounts Materials first, including after the identity switch.
+        # Reject any other API call before it reaches a module.
+        index = len(self.http) % len(receipt.POLICY_READS)
+        path = "/api/v1/compliance/" + receipt.POLICY_READS[index]
+        expected = self.actors[index // 2]
+        if scope["path"] != path or scope["query_string"] or actor != (expected.key, str(expected.id)):
+            self.unexpected_reads += 1
+            return await Response(status_code=403)(scope, receive, send)
+        await super().observe(scope, receive, send, actor)
+
+    def snapshot(self):
+        return dict(commands=self.store._receipts, aggregates=self.store._aggregates,
+                    outbox=self.store.outbox(), audits=self.store.audits(), assets=self.world.assets)
+
+    def evidence(self, binding):
+        after = self.snapshot()
+        receipt.require(receipt.same(binding, self.binding), "changed compliance binding")
+        return dict(binding=binding, board=self.board, writes=self.writes, http=self.http,
+                    unexpected_reads=self.unexpected_reads,
+                    before={key: len(value) for key, value in self.before.items()},
+                    after={key: len(value) for key, value in after.items()}, unchanged=self.before == after)
+
+
 def build_worlds(directory):
     from contextlib import ExitStack
     from unittest.mock import patch
 
     names = {probe.command for probe in receipt.PROBES.values()
              if probe.world and (directory / f"{probe.command}-binding.json").is_file()}
-    for name, factory in (("research", ResearchWorld), ("aml", AmlWorld), ("profile", ProfileWorld)):
+    for name, factory in (("research", ResearchWorld), ("aml", AmlWorld), ("profile", ProfileWorld),
+                          ("compliance", ComplianceWorld)):
         if name in names:
             receipt.require(names == {name}, f"{name} requires an isolated fixture")
             isolated = factory(directory)
