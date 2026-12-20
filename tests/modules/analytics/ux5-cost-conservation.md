@@ -97,3 +97,9 @@ node --test --test-name-pattern='gap with' tests/modules/analytics/ux5-cost-cons
 | --- | --- | --- |
 | 收入缺口、省略財務鏈、observations 為 2 或 null。service.py 的 summarize、economics 與 module_facts.py 的 _unit_cost 使用同清冊非負分攤。AnalyticsWorkbench.tsx 的 costConflict 原本略過無列的非單筆群組 | 來源 50 搭配報表 50 或 4995 的 8 例、來源 800.01 且親帶分攤 313.33 的 4 例都顯示每戶 2,497.5 元 | `c7029e3208e6fb0fc74b4ac26ff3f201bdfd80a5` 只用 checkCosts 驗完五類的 chainTotals，以整數分限制分子上限。12 過、0 敗，退出 0。更正分子後可見 156.665 元、收入 2,400，總成本三欄維持缺值，不補鏈列 |
 | 重複鏈或來源讓 checkCosts 提早返回，usePeriod 連帶略過成本下鑽核對。財務先到與晚到均測 | revised 金額 323.33 與 original 舊版來源均可見，16 敗。otherVersion 合法明細 8 過 | `c1c84d2e570641bd00b06659a0c613a6428ee91a` 依授權與就緒快照進入 costConflict，無驗畢合計仍核對觀測金額及同單版本。沿用 AnalyticsComparison.tsx 的 Source 衝突控制與 usePeriod 遮蔽。含 800.02 對照共 36 過、0 敗，退出 0。保留重複原因、收入 5,800 與合法 313.33 / 2，錯配後可重新核對並下鑽 323.33 / 2 |
+
+首次 C 於 c1c84d2e（只加上述證據的 7d4aded6 同碼）261 過、1 敗、0 略過，退出 1。既有 allocation basis: blankVersion 在財務人工單據版本空白時誤判衝突，無法查看合法明細。最終實作 `5c3370f6ade610c356416da97910bdbdf1db821a` 在 costConflict 以 traceable 確認財務來源可識別才比版本，空白仍保留分攤缺口。執行 `node --test --test-name-pattern='allocation basis: blank|duplicate .* gap with' tests/modules/analytics/ux5-cost-conservation.test.mjs tests/modules/analytics/ux5-snapshot-consistency.test.mjs`，26 過、0 敗、0 略過，退出 0。
+
+最終 C 262 過、0 敗、0 略過，退出 0。涵蓋原 10/999、零值與缺值、獨立多筆觀測、非成本下鑽、重讀及身分切換。沿用上輪 node --input-type=module -e 動態載入 A 的 Response.json 驗證方式，82 過、0 敗、0 略過，383 份回應逐行經 test_ux5_snapshot_consistency.py 通過 OpenAPI，退出 0。兩個 tsc --noEmit、Vite 8.3.8 write:false 與 git diff --check origin/dev...HEAD 均退出 0。候選最後只加本段，完整 SHA 依本文頂端 git log 指令及 PR #308 handoff 核對。
+
+未改 API、migration、授權、樣式或設定。依 VM 限制未啟動服務、瀏覽器或 PG。Codex 同候選獨審、必要 CI 及合併待候選流程，UX5-KPI 的正式來源、政策與外部驗收仍由原卡接回。
