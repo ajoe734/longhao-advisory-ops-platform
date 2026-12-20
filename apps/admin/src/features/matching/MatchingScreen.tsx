@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
-import { ClarificationDrawer, labels, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
+import { ClarificationDrawer, historyLabel, labels, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
 
 export type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
 
@@ -393,7 +393,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         <ul>{view.history.map((run) => <li key={run.evaluation_version}>
           <button disabled={requestedRun === run.evaluation_version}
             onClick={() => void load(page.endpoint, run.evaluation_version)}>
-            第 {run.evaluation_version} 次 · {run.evaluation_version === view.evaluation_version && !view.stale ? resultLabel(view) : labels[run.state]} · {timestamp(run.evaluated_at)}
+            第 {run.evaluation_version} 次 · {historyLabel(view, run)} · {timestamp(run.evaluated_at)}
           </button>
         </li>)}</ul>
       </div>}

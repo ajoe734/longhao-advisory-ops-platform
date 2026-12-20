@@ -64,6 +64,16 @@ export function resultLabel(view: MatchingView, row?: Candidate, includeReason =
   return includeReason ? `${label} · ${reasonText(reason)}` : label;
 }
 
+export function historyLabel(view: MatchingView, run: MatchingView["history"][number]) {
+  if (run.evaluation_version !== view.evaluation_version) return labels[run.state];
+  // The API masks the stale current decision, but retains its original state in history.
+  if (view.stale && view.reason === "evaluation_stale") {
+    if (run.state === "eligible" && !view.candidates.some(row => supportsEligibility(view, row))) return "依據不足";
+    return labels[run.state];
+  }
+  return resultLabel(view);
+}
+
 interface DrawerProps {
   view: MatchingView;
   subject: string;
