@@ -159,7 +159,7 @@ export function indexRows(data: Metrics) {
 export function evidence(column: Column, { metric, group, populationGap }: Entry) {
   const row = group ?? metric;
   const state = metricState(metric, row, column.costs);
-  if (state === "restricted") return { state, reason: labels.restricted, issues: ["權限不足"], gaps: [] };
+  if (state === "restricted") return { state, reason: "權限不足", issues: ["權限不足"], gaps: [] };
   const issues: string[] = [];
   if (state === "unversioned") issues.push("缺少來源版本");
   if (row.state === "partial" || (row.pending ?? 0) > 0) issues.push("仍有待結果樣本，僅供觀察");
@@ -171,7 +171,9 @@ export function evidence(column: Column, { metric, group, populationGap }: Entry
     else if (state !== "complete" && state !== "segmented" && state !== "unversioned") {
       issues.push(labels[state] ?? "成本缺證");
     }
-  } else if (row.state !== "segmented" && state !== "unversioned" && row.state !== "partial") {
+  } else if (!reason && !populationGap) {
+    // An upstream gap can suppress every number. Nulls alone then say
+    // nothing about sample size, so preserve the reported cause instead.
     const issue = sampleGap(column, metric, group, row, state);
     if (issue) issues.push(issue);
   }

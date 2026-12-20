@@ -294,8 +294,10 @@ function summarizeEconomics(data: Economics, costs: CostCheck) {
     ...data.chains.map(chain => ({ id: chain.id, value: contribution(chain.total_cost, chain.costs,
       chain.flows.recognized, hasRecognition(chain.id), chain.contribution) })),
   ];
-  const status = state === "complete" && contributions.some(item => item.value === null) ? "部分貢獻不可計算" : labels[state];
-  return { state, contributions, status };
+  const incomplete = contributions.some(item => item.value === null);
+  const status = state === "complete" && incomplete ? "部分貢獻不可計算" : labels[state];
+  const gap = costs === "incompleteTotals" ? labels.missing : state !== "complete" || incomplete ? status : null;
+  return { state, contributions, status, gap };
 }
 
 function ServiceEconomics({ view }: { view: PeriodResult }) {
@@ -410,7 +412,7 @@ function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Que
   const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!current, current?.data);
   const previous = baseline.column;
   const view = cohortView(filter, ...(current ? [current.data] : []), ...(previous ? [previous.data] : []));
-  const gaps = <AnalyticsDataGaps analysis={analysis} baseline={baseline} query={query} view={view} />;
+  const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} />;
   if (!current) return <>
     {gaps}
     {query.baseline && analysis.result.kind === "error" && <p>不可比 · 分析期間無法取得資料。</p>}

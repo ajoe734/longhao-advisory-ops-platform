@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from "react";
 import type { CohortView } from "./AnalyticsCohortFilter";
-import { evidence, Gaps, indexRows, labels } from "./AnalyticsComparison";
+import { evidence, Gaps, indexRows } from "./AnalyticsComparison";
 import type { Filters, Metrics, PeriodResult, Query } from "./AnalyticsWorkbench";
 
 export function PeriodHeading({ data, label, formatted }: { data: Metrics; label?: string; formatted?: string }) {
@@ -18,7 +18,7 @@ function readStatus(result: PeriodResult["result"] | PeriodResult["economicsResu
 function PeriodGaps({ period, filters, label, view, waiting }: {
   period: PeriodResult; filters: Filters; label: string; view: CohortView; waiting?: boolean;
 }) {
-  const { column, selection, drill, economics, economicsResult, costs } = period;
+  const { column, selection, drill, economics, economicsResult } = period;
   if (!column) return <p><strong>{label}</strong> {filters.period_start} 至 {filters.period_end}（不含） · Asia/Taipei ·
     {waiting ? "尚未取得分析期快照，未查詢基準期。" : readStatus(period.result)}</p>;
 
@@ -28,21 +28,21 @@ function PeriodGaps({ period, filters, label, view, waiting }: {
     if (!view.visible(metric, group)) continue;
     const { state, issues, gaps } = evidence(column, entry);
     if (!issues.length && !gaps.length) continue;
-    rows.push(<li key={key}>
+    rows.push(<li key={"metric:" + key}>
       <strong>{metric.title}</strong>
       {state === "restricted" ? " · 權限不足" : <>
         {group && <> · {group.key}</>}
         <small>{metric.source} · {metric.source_version?.trim() || "來源版本缺漏"}</small>
-        {state === "unavailable" && <small>不可計算（NA）</small>}
+        {(group ?? metric).state === "unavailable" && <small>不可計算（NA）</small>}
         <Gaps gaps={issues} />
-        {gaps.length > 0 && <>來源回報<Gaps gaps={gaps} /></>}
+        {gaps.length > 0 && <>來源缺口<Gaps gaps={gaps} /></>}
       </>}
     </li>);
   }
   if (column.data.can_view_economics) {
     const gaps = economicsResult.kind === "ready" ? economicsResult.value.gaps : [];
-    const status = readStatus(economicsResult) ?? (costs === "incompleteTotals" ? labels.missing : economics?.status);
-    if (costs !== "complete" || status !== labels.complete || gaps.length) {
+    const status = readStatus(economicsResult) ?? economics?.gap;
+    if (status || gaps.length) {
       rows.push(<li key="finance"><strong>服務成本與貢獻</strong> · {status}<Gaps gaps={gaps} /></li>);
     }
   }
