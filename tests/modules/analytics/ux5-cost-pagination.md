@@ -198,3 +198,31 @@ node --test --test-name-pattern='parent excess|zero online' tests/modules/analyt
 上文 A–D 均在修正提交啟動，設 PYTHONDONTWRITEBYTECODE=1，之後只補本文。A 190 過（含跨頁超額與少一分、重訪去重、快照／身分／查詢隔離及前輪 J、K），B 645 過（含 DEV-12 成本守恆及快照），C 105 過，D 33 過（既有 Starlette 棄用警告 1）。去重後 Node 940 過、Python 33 過，均退出 0，0 敗、0 略過。G 兩份 tsc 各加 `--incremental false --composite false` 及 `git diff --check origin/dev...HEAD` 退出 0。
 
 本輪僅改 apps/admin/src/features/analytics/AnalyticsWorkbench.tsx、tests/modules/analytics/ux5-cost-pagination.test.mjs 與本文。API、授權、政策、正式設定、畫面設計與 DB 均未改，無 migration。只測記憶體 App 與合成 GET，未啟動服務、瀏覽器或外部整合。完整候選 SHA 見本卡 handoff 與 PR #316。待 Codex 同版獨審、必要 CI 與合併，Windows 實機與營運驗收留原卡 UX5-KPI。
+
+## PR #316 · segmented 父層 39 筆，已列完整組跨頁實讀 40 筆
+
+Codex 獨審退回 `e17fc337ce4469ed2d4e0ed3952dcf5d66ab89a7`。前輪 `d4feb81b75aa041a4ff2ac97a61482bb5d986e49` 的 complete 父層與缺席零元組已由 L 覆蓋。本輪沿用原基準 `723698e80e39266ba5c0df249bea68774b44b00f`、共同基準 `41d531f62959ae2294787298037381fa9c215176`。fetch 時 origin/dev 為 `8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036`，新增差異未涉及 analytics，PR 可合併，保留已發布歷史。
+
+### 定位與修正邊界
+
+- apps/api/src/modules/analytics/service.py 的 summarize、AnalyticsService.view 先計算父層 len(rows)，分組時保留該數。records 才按角色過濾。api/openapi.yaml 的 AnalyticsGroup.observations 允許 null。
+- apps/admin/src/features/analytics/AnalyticsWorkbench.tsx 的 usePeriod 經 AnalyticsCostEvidence.ts 的 useCostEvidence 取得依 ID 去重的同摘要紀錄。costConflict 原先只在 complete 檢查父層上限，40 與 39 不等使 fullParent 為假，親帶組又無明示筆數，金額與戶數未超出便漏擋。
+- 僅修改 costConflict。當 segmented 有明示父筆數且 observed 總筆數超界，按摘要所列 complete 組鍵集合核對跨組筆數上限。排除診斷，未列或不可用組不納入此上限。沿用原本完整性與相等檢查，不以授權 total、末頁、財務或本次列組計數推定完整。
+
+### 可重跑的正式 App 對照
+
+```bash
+# M，根目錄 Bash、Node v22.23.5、Python 3.12.3
+PYTHONDONTWRITEBYTECODE=1 node --test --test-name-pattern='segmented limit' tests/modules/analytics/ux5-cost-pagination.test.mjs
+```
+
+tests/modules/analytics/ux5-cost-pagination.test.mjs 只在合成 Facts 與 GET 配對製造差異。merge_guided 將兩筆親帶合為同額兩戶，正式 view 產生 39 筆母體，再隱去親帶組筆數。records 取原 40 筆，少一分版只調一筆親帶。沿用上文 OpenAPI 驗證與 jsdom，兩入口、兩角色、offset 0 和 20 各 20 筆，ID 非空互異。
+
+| 觸發 | 修前 → 修後 |
+| --- | --- |
+| 單組親帶 39 筆 40 戶 16.40 元 | 40 筆共 16.40 或 16.39。原先 12 例漏擋，修後均拒算。 |
+| 親帶 38 筆、線上 1 筆 | 實讀親帶 39 加線上 1，共 100 或 99.99。原先 12 例漏擋，修後均拒算。 |
+| 財務先到或晚到前收合、客服主管 | 原先仍見 20 筆或收合後仍見 16.4／100。修後隱藏單價、明細與下鑽，收入保留 5,800，總成本顯示破折號，貢獻不可計算。查看缺口仍拒算，重新核對後第二次摘要 GET、兩頁可讀，貢獻恢復 5,783.6／5,700。客服主管零財務 GET。 |
+| 合法對照 | 單組與跨組 40/40、40/41，單組 39 加 999 元診斷，20 例均可讀。 |
+
+M 的兩次初測 `0f184361c1c547ac69f399b1338912c0b6cdaf38` 與 `ac03b44f0c2e5187bc56ef57727701065e21ab6a` 各退出 1，16 過、28 敗。除漏擋外，先後各有 4 例測試預期誤差，已改按摘要單價檢查 41 戶、扣除授權外線上 0.01 元。定稿 `c0db2d7067169aef88c72620d44e0acca0874b65` 仍用退修版產品碼，退出 1，20 過、24 敗，均缺少重新核對。修正 `cbaeb8a4fae8344c5cb337b62de1321ca3d7eef5` 同命令退出 0，44 過、0 敗。各次 0 略過、0 取消。
