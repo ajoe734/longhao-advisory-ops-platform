@@ -40,7 +40,6 @@ function useDevIdentity() {
       if (controller.signal.aborted) return;
       const usable = rows?.length && rows.every(row =>
         typeof row?.key === "string" && row.key.trim() &&
-        typeof row.actor_id === "string" && row.actor_id.trim() &&
         typeof row.authorization === "string" && row.authorization.trim() &&
         Array.isArray(row.roles)
       );
