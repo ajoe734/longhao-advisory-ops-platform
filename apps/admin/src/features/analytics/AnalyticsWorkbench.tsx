@@ -178,11 +178,21 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   }
 
   const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
+  // Only the allocated numerator is in cents. A per-customer quotient can be finer.
+  // Check the parent separately so it is never added to its own breakdown.
+  if (metric.state === "complete" && isAmount(metric.numerator)) {
+    const parent = costCents(metric.numerator);
+    if (parent === null || (allocated !== undefined && parent > allocated)) return true;
+  }
+  let subtotal = 0n;
   for (const group of complete) {
     const numerator = costCents(group.numerator);
-    // Unknown group keys have only the global bound. Known chains are disjoint
-    // (usePeriod rejects duplicate keys), so their individual limits imply it.
-    if (allocated !== undefined && numerator !== null && numerator > allocated) return true;
+    if (numerator === null) {
+      if (isAmount(group.numerator)) return true;
+    } else {
+      subtotal += numerator;
+      if (allocated !== undefined && subtotal > allocated) return true;
+    }
     if (conflictsWithChain(group.key, numerator, group.observations === 1)) return true;
   }
 
