@@ -199,15 +199,30 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   // Both the group and whole-metric drills can return observed chain records
   // even when a denominator or the summary group is missing.
   if (page?.metric !== metric.id) return false;
-  return page.records.some(record => {
-    if (record.state !== "observed") return false;
+  // A page may be partial. Only observed rows consume the verified budget,
+  // and an unspecified chain still counts toward the overall upper bound.
+  let pageTotal = 0n;
+  const byChain = new Map<string, bigint>();
+  for (const record of page.records) {
+    if (record.state !== "observed") continue;
     const numerator = costCents(record.numerator);
+    if (numerator === null) return true;
+    pageTotal += numerator;
+    if (allocated !== undefined && pageTotal > allocated) return true;
     const group = complete.find(row => row.key === record.group);
-    if (group && (numerator === null || numerator !== costCents(group.numerator))) return true;
-    if (record.group && conflictsWithChain(record.group, numerator, true)) return true;
-    return record.sources.some(ref => data.allocations.some(({ source }) =>
-      traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version));
-  });
+    if (group && numerator !== costCents(group.numerator)) return true;
+    if (record.group) {
+      if (conflictsWithChain(record.group, numerator, true)) return true;
+      if (chainTotals && Object.hasOwn(chainLabels, record.group)) {
+        const total = (byChain.get(record.group) ?? 0n) + numerator;
+        if (total > (chainTotals.get(record.group) ?? 0n)) return true;
+        byChain.set(record.group, total);
+      }
+    }
+    if (record.sources.some(ref => data.allocations.some(({ source }) =>
+      traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version))) return true;
+  }
+  return false;
 }
 
 // domain.wire emits up to six fractional digits. Parse the offset on whole seconds
