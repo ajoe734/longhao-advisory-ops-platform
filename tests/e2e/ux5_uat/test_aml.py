@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -70,7 +71,9 @@ def observations(tmp_path_factory):
     write_json(directory / "aml-binding.json", context)
     with patch.dict(os.environ, run.environment(), clear=True), \
             patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        before = sys.path.copy()
         app, worlds = run.build_worlds(directory)
+        assert sys.path == before
         assert worlds == {"aml": app}
         with TestClient(app) as client:
             actors = {r["key"]: r for r in client.get("/internal/platform/dev-identities").json()["items"]}
@@ -93,6 +96,7 @@ def test_native_reads_and_partial_receipt(tmp_path, observations):
 
 @pytest.mark.parametrize("path,value", [
     ("world.binding.run_id", "other"), ("trace.binding.tool_sha", "a" * 40),
+    ("world.history.revisions.0.document.evidence", []),
     ("world.history.revisions", []), ("world.writes", 1), ("world.unchanged", False),
     ("world.after.submissions", 1), ("world.after.lookups", 1), ("world.after.outbox", 5),
     ("world.audits.1.action", "m04.approve_aml_filing"), ("world.audits", []),
@@ -113,6 +117,10 @@ def test_reject_incomplete_or_mixed(tmp_path, observations, path, value):
         for part in parts:
             target = target[int(part) if part.isdigit() else part]
         target[field] = value
+    if path.startswith("check.http."):
+        # Even an internally consistent ASGI digest cannot excuse an invalid response.
+        index = int(path.split(".")[2])
+        world["http"][len(receipt.AML_READS) + index]["sha256"] = receipt.canonical(trace["checks"][1]["http"][index])
     artifacts(tmp_path, trace, world)
     if path == "png":
         (tmp_path / "aml-denied-1600.png").unlink()
@@ -189,6 +197,14 @@ try {
       if (JSON.stringify(view) === JSON.stringify(step.view)) break;
     }
     assert.deepEqual(view, step.view);
+    if (phase === "denied") {
+      const stale = document.createElement("textarea");
+      stale.hidden = true;
+      stale.value = history.revisions[0].document.content;
+      document.querySelector(".screen").append(stale);
+      assert.equal(read({ phase, history }).cleared, false);
+      stale.remove();
+    }
     assert.equal(document.querySelector(".identity select").value, step.identity);
     assert.equal(reads, phase === "denied" ? step.reads - 1 : step.reads);
     assert.equal(window.location.href.slice(window.location.origin.length), step.entry);

@@ -2005,8 +2005,9 @@ def aml_history(world):
             and isinstance(rows, list) and len(rows) == 2, "wrong AML case or history")
     for i, row in enumerate(rows, 1):
         doc = row["document"]
+        require(isinstance(doc["evidence"], list) and len(doc["evidence"]) == 1, "missing AML attachment")
         asset, checksum = doc["evidence"][0]
-        require(len(doc["evidence"]) == 1 and str(UUID(asset)) == asset and re.fullmatch("[0-9a-f]{64}", checksum)
+        require(str(UUID(asset)) == asset and re.fullmatch("[0-9a-f]{64}", checksum)
                 and same(doc, dict(tenant_id=TENANT, case_id=world["id"], revision=i, maker_id=AML_OFFICER,
                                    content=f"合成受限申報紀錄 {i}", evidence=rows[0]["document"]["evidence"],
                                    created_at=doc["created_at"], correction_of=None, original_receipt_id=None))

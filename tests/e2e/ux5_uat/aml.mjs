@@ -38,6 +38,7 @@ export function readAml({ phase, history }) {
     cleared: !screen.querySelector(".m04-filing") && privateValues.every(value => !rendered.includes(value)),
   };
 }
+
 async function read(path, admin) {
   const response = await fetch(origin + path, { redirect: "error", signal: AbortSignal.timeout(10000),
     headers: admin ? { Authorization: admin.authorization } : {} });
@@ -204,8 +205,9 @@ async function viewport(browser, trace, actors, subject, width) {
   } catch (error) {
     check.result = "FAIL";
     check.failure = error.name === "TimeoutError" ? "timeout" : "interaction";
-    await page.screenshot({ path: join(output, "aml-failure-" + width + ".png"),
-      mask: [page.locator(".identity")], timeout: 5000 }).catch(() => {});
+    const path = join(output, "aml-failure-" + width + ".png");
+    const image = await page.screenshot({ path, mask: [page.locator(".identity")], timeout: 5000 }).catch(() => null);
+    if (image) check.screenshots.failure = digest(image);
   } finally {
     await context.close();
     if (check.result === "FAIL") {

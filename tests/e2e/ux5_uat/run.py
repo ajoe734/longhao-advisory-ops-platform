@@ -1090,12 +1090,13 @@ class AmlWorld:
         from modules.aml_cft.synthetic_filing import SyntheticFilingProvider
 
         # The native-entry helpers import their local pytest conftest by name.
+        original_path = sys.path.copy()
         previous = sys.modules.pop("conftest", None)
         sys.path.insert(0, str(Path("tests/modules/aml_cft").resolve()))
         try:
             from test_ux5_filing_composition import _actors, _bootstrap_m04, _open_case
         finally:
-            sys.path.pop(0)
+            sys.path[:] = original_path
             sys.modules.pop("conftest", None)
             if previous is not None:
                 sys.modules["conftest"] = previous
