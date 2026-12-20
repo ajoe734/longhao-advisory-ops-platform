@@ -179,10 +179,12 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
 
   const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
   // Only the allocated numerator is in cents. A per-customer quotient can be finer.
-  // Check the parent separately so it is never added to its own breakdown.
+  // Groups and pages are separate subsets of the same complete parent.
+  let subsetLimit = allocated;
   if (metric.state === "complete" && isAmount(metric.numerator)) {
     const parent = costCents(metric.numerator);
     if (parent === null || (allocated !== undefined && parent > allocated)) return true;
+    subsetLimit = parent;
   }
   let subtotal = 0n;
   for (const group of complete) {
@@ -191,7 +193,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       if (isAmount(group.numerator)) return true;
     } else {
       subtotal += numerator;
-      if (allocated !== undefined && subtotal > allocated) return true;
+      if (subsetLimit !== undefined && subtotal > subsetLimit) return true;
     }
     if (conflictsWithChain(group.key, numerator, group.observations === 1)) return true;
   }
@@ -208,7 +210,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
     const numerator = costCents(record.numerator);
     if (numerator === null) return true;
     pageTotal += numerator;
-    if (allocated !== undefined && pageTotal > allocated) return true;
+    if (subsetLimit !== undefined && pageTotal > subsetLimit) return true;
     const group = complete.find(row => row.key === record.group);
     if (group && numerator !== costCents(group.numerator)) return true;
     if (record.group) {
