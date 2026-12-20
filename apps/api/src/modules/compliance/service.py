@@ -67,38 +67,7 @@ def _matches_appended_revision(
             return False
     if original.get("state") != ("submitted" if op == PROPOSE else "draft"):
         return False
-
-    # Rebuild the handler's digest from the original command and frozen evidence.
-    # Never query the asset provider or include mutable review state.
-    fields = {**payload, "revision": revision}
-    assets = {
-        "document_asset_id": "document_evidence",
-        "training_asset_id": "training_evidence",
-        "filing_receipt_asset_id": "filing_receipt",
-    } if op == PROPOSE else {"content_asset_id": "content_evidence"}
-    try:
-        for field, name in assets.items():
-            asset_id = fields.pop(field)
-            evidence = original[name]
-            if asset_id is None and field == "filing_receipt_asset_id":
-                if evidence is not None:
-                    return False
-            elif not isinstance(asset_id, str) or evidence["asset_id"] != str(UUID(asset_id)):
-                return False
-            fields[name] = evidence
-        if any(original[key] != value or present[key] != value for key, value in fields.items()):
-            return False
-        if op != PROPOSE:
-            content = original["content"]
-            if not isinstance(content, str) or present["content"] != content:
-                return False
-            fields["content_sha256"] = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            if fields.pop("content_evidence")["sha256"] != fields["content_sha256"]:
-                return False
-        digest = _digest(fields)
-        return original["revision_sha256"] == present["revision_sha256"] == digest
-    except (KeyError, TypeError, ValueError):
-        return False
+    return _matches_frozen_revision(original, present, is_policy=op == PROPOSE, draft=payload)
 
 
 def _recorded_at(value: Any) -> bool:
@@ -128,6 +97,61 @@ def _matches_asset(evidence: Any, asset_id: Any) -> bool:
         and isinstance(evidence.get("label"), str)
         and 1 <= len(evidence["label"]) <= 160
     )
+
+
+def _matches_frozen_revision(
+    original: Mapping, present: Mapping, *, is_policy: bool, draft: Mapping | None = None,
+) -> bool:
+    """Compare the immutable inputs of _revise or _propose and verify their digest."""
+    if is_policy:
+        names = ("service_scope", "document", "change_summary", "applicability", "system_impact", "filing_note")
+        assets = {
+            "document_asset_id": "document_evidence",
+            "training_asset_id": "training_evidence",
+            "filing_receipt_asset_id": "filing_receipt",
+        }
+    else:
+        names = ("title", *SCOPE_FIELDS, "service_scope", "source_ref")
+        assets = {"content_asset_id": "content_evidence"}
+
+    # Appending commands also bind the draft and asset IDs. Later commands
+    # supply only the target revision and digest, checked by matches_object.
+    try:
+        fields = {name: original[name] for name in names}
+        if draft is not None and {key: value for key, value in draft.items() if key not in assets} != fields:
+            return False
+        fields["revision"] = original["revision"]
+        for key, name in assets.items():
+            evidence = original[name]
+            if evidence is None and name == "filing_receipt":
+                if draft is not None and draft[key] is not None:
+                    return False
+            else:
+                if not isinstance(evidence, Mapping) or evidence.keys() != {"asset_id", "sha256", "label"}:
+                    return False
+                asset_id = draft[key] if draft is not None else evidence["asset_id"]
+                if not _matches_asset(evidence, asset_id):
+                    return False
+            fields[name] = evidence
+
+        if not _recorded_at(original["created_at"]) or original["created_at"] != present["created_at"]:
+            return False
+        if any(present[key] != value for key, value in fields.items()):
+            return False
+        if not is_policy:
+            # Material hashes include the content digest, not the asset ID or label.
+            content = original["content"]
+            if (
+                not isinstance(content, str) or not content.strip()
+                or len(content) > 12000 or present["content"] != content
+            ):
+                return False
+            fields["content_sha256"] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if fields.pop("content_evidence")["sha256"] != fields["content_sha256"]:
+                return False
+        return original["revision_sha256"] == present["revision_sha256"] == _digest(fields)
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _matches_decision(
@@ -454,6 +478,8 @@ class ComplianceService:
                 return True
 
             present = current_versions[revision - 1]
+            if not _matches_frozen_revision(row, present, is_policy=is_policy):
+                return False
             if op == SUBMIT:
                 at = row.get("submitted_at")
                 return (
