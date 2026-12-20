@@ -78,3 +78,5 @@ dev `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`，相鄰候選 `5cdc1fe5f69e32119
 上表 510508d5 為第二項修正的中間版本，完整 SHA 依上方 git log 命令及 PR #308 handoff 核對。沿用 A 的測試檔，以 `node --input-type=module -e` 動態 import，在 Response.json 收集含 period 的回應，按 metrics、records 或其餘分派 Overview、RecordResult、Economics，將 [名稱, 回應] 逐行送入 `PYTHONPATH=.:apps/api/src python3 tests/modules/analytics/test_ux5_snapshot_consistency.py`。46 過、0 敗、0 略過，175 份回應均無 OpenAPI 錯誤，退出 0。兩個 tsc 及 Vite write:false 同上，退出 0。
 
 第一次 C 退出 1，225 過、1 敗、0 略過。ux5-snapshot-consistency 的 allocation basis: unbacked chain 將人工 170 全移到標準鏈。拒算正確，但衝突狀態蓋掉指標列的分攤說明。`fb93493b6b3e3dda015edddfe742aecbdb17b2a6` 將 economics.gap 加入顯示用成本指標的 gaps，保留衝突狀態與總表欄位，並補專測斷言。Results 的比較期間請求使用原始 analysis.result 快照，避免顯示用副本觸發重複請求。
+
+最終實作及測試 `8e0a7b36e00a8947eefe97328e6bcbd9dcbc9fa1`。C 重跑 226 過、0 敗、0 略過，退出 0，涵蓋上述 46 例、unbacked chain、收入缺口獨立觀測、比較期間與前輪回歸。兩個 tsc、Vite 8.3.8 write:false、git diff --check origin/dev...HEAD 均退出 0。最後候選只補本段，SHA 以本文件最後提交和 PR #308 handoff 為準。未改 API、資料庫、migration、樣式或權限。未跑瀏覽器、PG 或外部驗收，未啟動服務。新 SHA 的 Codex 獨審、CI 及合併待候選流程，UX5-KPI 正式政策與外驗由原卡接回。
