@@ -212,3 +212,7 @@ node --test --test-name-pattern='omitted guided|parent bound' tests/modules/anal
 | 1．缺親帶收入與財務列，標準組缺席或 unavailable，觀測 2 或 null。313.332、4995.001、-100 被 costCents 轉成 null 後略過上限，仍見 156.666、2,497.5005、-50 元，24 敗 | module_facts.py 的分鏈分攤及 service.py 的 summarize 使用非負整分。完整組有數字卻無法轉成非負整分時拒算。完整組小計亦受核實總額限制。重讀 313.33 / 2 恢復 156.665 元與認列 2,400，缺總額仍為破折號。 |
 | 2．點查看每戶服務成本來源，財務先到或晚到。null 或 other 的 4995、323.33（頁計 810.01）、負值或非整分仍列已納入。複製親帶並改 id，三鏈頁與只列兩筆親帶的頁面均放行，32 敗 | OpenAPI AnalyticsRecord.group 可空，AnalyticsService.records 在分頁前按權限篩選。usePeriod 傳入當頁後只加總 observed，拒絕無效分子，已知鏈另核對累計。626.66 雖低於 800.01 仍超親帶 313.33。未知鏈不推定歸屬，分頁只驗上限。診斷列 4 例前後皆過。拒算時遮蔽明細、總成本與貢獻，保留認列 5,800。重讀三鏈恢復 labor-v7、800.01 與 4,999.99。 |
 | 3．complete 且 groups 為空，AnalyticsComparison.tsx 的 MetricRows / Value 顯示 4995 / 5 的 999 元，2 敗 | 完整父值單獨檢查分子與核實總額，不與分組重複累加。拒算後重讀 800.01 / 5 可見 160.002 元與貢獻 4,999.99。segmented 父欄維持缺值語義。 |
+
+定稿沿用本文第 155–174 行四項命令，皆退出 0。analytics ux5 全套 444 過、0 敗、0 略過，含 10/999、明確零、缺值、獨立 153.33、暫估、同單版本錯配、非成本下鑽與身分切換。另跑專測 264 過、0 敗、0 略過，1,637 份回應經 test_ux5_snapshot_consistency.py 驗證均符合 OpenAPI。兩份 tsconfig 的 tsc、Vite 8.3.8 write:false 與 git diff --check 通過。
+
+origin/dev `499bd658389fab981535ce327860f20e2c9b5293` 僅新增配對相關變更，沿用共同基準。定稿後只更新本文件，候選 SHA 依本文開頭命令及 handoff 核對。無視覺、授權、契約、migration 或正式設定變更。依 VM 限制未啟動服務、瀏覽器、PG 或外部驗收。待 Codex 同 SHA 獨審、必要 CI 與合併，正式來源與營運驗收由 UX5-KPI 接回。
