@@ -1,0 +1,225 @@
+import type { Amount, CostCheck, Metric, Metrics, Selection, Summary } from "./AnalyticsWorkbench";
+
+/** `state` is the authoritative completeness signal; a value field must never be trusted once the
+ * state says the number is unavailable, restricted or still segmented by group. */
+export function trusted<T>(state: string, value: T | null): T | null {
+  return state === "complete" || state === "partial" ? value : null;
+}
+
+function metricState(metric: Metric, row: Summary, costs: CostCheck): string {
+  if (metric.state === "restricted") return metric.state;
+  if (!metric.source_version?.trim()) return "unversioned";
+  if (metric.state === "unavailable") return metric.state;
+  if (metric.unit === "TWD" && (row.state === "complete" || row.state === "partial") && costs !== "complete") {
+    // Summary access is independent of financial detail access and drill permission.
+    if (costs === "incompleteTotals") return "missing";
+    if (costs === "unchecked") return "partial";
+    return costs === "pending" ? "checking" : costs;
+  }
+  return row.state;
+}
+
+/** A trusted "partial" number is real but not final: for a ratio/time metric it is disclosed as
+ * observation-only, for a cost (TWD) figure it is an estimate pending the samples still missing.
+ * Parent rows and their groups share this same judgment so a group's own completeness is never
+ * silently flattened into its parent's (a "segmented" parent can still have a "partial" group). */
+function completenessNote(state: string, unit?: Metric["unit"]): string | null {
+  return state === "partial" ? (unit === "TWD" ? "暫估" : "僅供觀察") : null;
+}
+
+export const labels: Record<string, string> = {
+  complete: "完整", partial: "含未完成樣本", unavailable: "不可計算", restricted: "權限不足", segmented: "依分層呈現",
+  conflict: "成本來源不一致，待核對", unversioned: "來源版本缺漏，無法核對，請重新套用篩選。",
+  allocationGap: "不可計算（分攤來源或分鏈依據不完整）", currencyGap: "不可計算（幣別缺漏或與新臺幣口徑不符）",
+  missing: "不可計算（成本缺類）", failed: "成本核對失敗", checking: "成本待核對", pending: "待結果", observed: "已納入", excluded: "已排除", diagnostic: "來源觀測",
+};
+export function Gaps({ gaps }: { gaps: string[] }) {
+  return gaps.length > 0 ? <ul>{gaps.map((gap) => <li key={gap}>{gap}</li>)}</ul> : null;
+}
+
+// domain.decimal_wire is fixed point, rounded to six places. Never coerce a ledger
+// amount or the difference of two wire values to a binary floating-point number.
+const scale = 1_000_000n;
+const integer = new Intl.NumberFormat("zh-TW");
+export function isAmount(value: Amount | undefined): value is string {
+  return typeof value === "string" && /^-?\d+(?:\.\d{1,6})?$/.test(value);
+}
+
+function units(value: string) {
+  const [whole, fraction = ""] = value.split(".");
+  return BigInt(whole + fraction.padEnd(6, "0"));
+}
+
+function formatUnits(value: bigint) {
+  const magnitude = value < 0n ? -value : value;
+  const fraction = String(magnitude % scale).padStart(6, "0").replace(/0+$/, "");
+  return (value < 0n ? "-" : "") + integer.format(magnitude / scale) + (fraction ? "." + fraction : "");
+}
+
+export function amount(value: Amount | undefined, unit?: Metric["unit"]): string {
+  if (!isAmount(value)) return "—";
+  if (unit === "ratio") return formatUnits(units(value) * 100n) + "%";
+  return formatUnits(units(value)) + (unit === "minutes" ? " 分鐘" : unit === "TWD" ? " 元" : "");
+}
+
+type Column = { data: Metrics; costs: CostCheck; onSelect: (selection: Selection) => void };
+type Group = Metric["groups"][number];
+
+function Value({ metric, row, state, compare }: { metric: Metric; row: Summary; state: string; compare?: boolean }) {
+  const note = completenessNote(state, metric.unit);
+  return <>
+    <strong>{trusted(state, row.value) === null ? labels[state] : amount(row.value, metric.unit)}</strong>
+    {note && <small>（{note}）</small>}
+    {state !== "restricted" && <>
+      {compare && <small>分子 / 分母（{metric.denominator_label}） {amount(row.numerator)} / {amount(row.denominator)}</small>}
+      {row.observations !== null && <small>
+        {!compare && <>分母：{metric.denominator_label} {amount(row.denominator)} · </>}
+        觀測 {row.observations} · 待結果 {row.pending ?? "未知"}
+      </small>}
+    </>}
+  </>;
+}
+
+function Source({ column, metric, group, state, period }: {
+  column: Column; metric: Metric; group?: Group; state: string; period?: string;
+}) {
+  if (state === "restricted") return null;
+  const drill = metric.can_drill && state !== "unversioned" &&
+    !(column.costs === "conflict" && metric.id === "service_cost_per_customer");
+  return <>
+    {(!group || period) && <small>{metric.source}{metric.source_version?.trim() && " · " + metric.source_version}</small>}
+    <Gaps gaps={group?.gaps.length || group?.state === state ? group.gaps : metric.gaps} />
+    {drill && <button type="button" onClick={() => column.onSelect({ metric, group: group?.key, offset: 0 })}>
+      {period ? "查看" + period + "來源" : group ? "查看分層來源" : "查看" + metric.title + "來源"}
+    </button>}
+  </>;
+}
+
+export function MetricRows(column: Column) {
+  const { data, costs } = column;
+  return <div className="analytics-table"><table>
+    <caption>指標與分母</caption>
+    <thead><tr><th scope="col">指標</th><th scope="col">值與樣本</th><th scope="col">來源與完整性</th></tr></thead>
+    <tbody>{data.metrics.map(metric => {
+      const state = metricState(metric, metric, costs);
+      return <tr key={metric.id}>
+        <th scope="row"><strong>{metric.title}</strong><small>{metric.formula}</small></th>
+        <td>
+          <Value metric={metric} row={metric} state={state} />
+          {state !== "restricted" && metric.groups.length > 0 && <ul>{metric.groups.map(group => {
+            const groupState = metricState(metric, group, costs);
+            return <li key={group.key}>
+              {group.key} · <Value metric={metric} row={group} state={groupState} />
+              <Source column={column} metric={metric} group={group} state={groupState} />
+            </li>;
+          })}</ul>}
+        </td>
+        <td><strong>{labels[state]}</strong><Source column={column} metric={metric} state={state} /></td>
+      </tr>;
+    })}</tbody>
+  </table></div>;
+}
+
+type Entry = { metric: Metric; group?: Group };
+
+function indexRows(data: Metrics) {
+  const rows = new Map<string, Entry>();
+  for (const metric of data.metrics) {
+    rows.set(metric.id, { metric });
+    if (metric.state === "restricted") continue;
+    for (const group of metric.groups) rows.set(JSON.stringify([metric.id, group.key]), { metric, group });
+  }
+  return rows;
+}
+
+function evidenceGap(column: Column, { metric, group }: Entry) {
+  const row = group ?? metric;
+  const state = metricState(metric, row, column.costs);
+  if (state === "restricted") return "權限不足";
+  if (state === "unversioned") return "缺少來源版本";
+  if (row.state === "partial" || (row.pending ?? 0) > 0) return "仍有待結果樣本，僅供觀察";
+  if (row.gaps.length || metric.gaps.length) return row.gaps[0] || metric.gaps[0] || "來源有缺口";
+  if (state === "segmented") return "請核對各分層";
+  if (metric.unit === "TWD") {
+    if (column.costs === "unchecked") return "無權核對財務來源";
+    if (state !== "complete") return labels[state] ?? "成本缺證";
+    // AnalyticsEconomics.policy_state is only TBD. A statement version or
+    // mock_closed cannot stand in for an approved allocation policy version.
+    return "成本分攤政策版本待核定";
+  }
+  if (state !== "complete" || row.pending !== 0 || !Number.isSafeInteger(row.observations) || !row.observations ||
+      row.observations < 0 || !isAmount(row.denominator) || units(row.denominator) <= 0n) return "成熟樣本或分母不足";
+  if (!isAmount(row.value) || !isAmount(row.numerator)) return "缺少指標數值或分子";
+  const value = units(row.value), numerator = units(row.numerator), denominator = units(row.denominator);
+  if (value < 0n || numerator < 0n || denominator % scale !== 0n ||
+      (metric.unit === "ratio" && (value > scale || numerator > denominator || numerator % scale !== 0n))) {
+    return "數值與分母口徑不符";
+  }
+  // Both the numerator and quotient can have been rounded by decimal_wire.
+  const residual = value * denominator - numerator * scale;
+  if (2n * (residual < 0n ? -residual : residual) > denominator + (metric.unit === "minutes" ? scale : 0n)) {
+    return "數值與分子、分母不符";
+  }
+  if (group || metric.groups.length || metric.id === "same_source_upgrade_rate" || metric.id === "rule_conversion_rate" ||
+      metric.id === "renewal_rate" || metric.id === "recommendation_acceptance_rate") {
+    // Only _assigned supplies a checked rule and a maturity cutoff for every
+    // assignment. Keep all six cohort_key fields, including the assignment month.
+    if (!group || metric.state !== "segmented" || column.data.mode !== "module_data" ||
+        !["same_source_upgrade_rate", "rule_conversion_rate"].includes(metric.id) ||
+        metric.source_version !== "m10-source-generation-v1" ||
+        !/^S0[1-7]／[^／@]+@[^／@]+／[1-9]\d*／\d{4}-(?:0[1-9]|1[0-2])／[^／]+／[^／]+$/.test(group.key) ||
+        (metric.id === "same_source_upgrade_rate" && !/^S0[34]／/.test(group.key)) ||
+        denominator !== BigInt(row.observations) * scale) return "無法確認來源、方案、規則與群組成熟度";
+  }
+  return null;
+}
+
+function difference(analysis: Column, baseline: Column, a?: Entry, b?: Entry) {
+  if (!a || !b) return "不可比 · " + (a ? "基準" : "分析") + "期間缺少相同指標或分層";
+  if (analysis.data.metric_version !== baseline.data.metric_version) return "不可比 · 指標口徑版本不同";
+  const left = a.metric, right = b.metric;
+  if (left.state === "restricted" || right.state === "restricted") return "不可比 · 權限不足";
+  if (left.source_version && right.source_version && left.source_version !== right.source_version) return "不可比 · 來源版本不同";
+  if (!left.source.trim() || !left.formula.trim() || !left.denominator_label.trim() ||
+      left.source !== right.source || left.formula !== right.formula || left.denominator_label !== right.denominator_label ||
+      left.unit !== right.unit) return "不可比 · 來源、公式、分母或單位不一致";
+  const currentGap = evidenceGap(analysis, a);
+  const baseGap = evidenceGap(baseline, b);
+  if (currentGap || baseGap) return "不可比 · " + (currentGap ? "分析期間" + currentGap : "基準期間" + baseGap);
+  const current = (a.group ?? left).value, base = (b.group ?? right).value;
+  if (!isAmount(current) || !isAmount(base)) return "不可比 · 缺少數值";
+  const delta = units(current) - units(base);
+  return (delta > 0n ? "+" : "") + (left.unit === "ratio" ? formatUnits(delta * 100n) + " 個百分點" : formatUnits(delta) + " 分鐘");
+}
+
+function Cell({ column, entry, period }: { column: Column; entry?: Entry; period: string }) {
+  if (!entry) return <td>無相同指標或分層</td>;
+  const { metric, group } = entry;
+  const state = metricState(metric, group ?? metric, column.costs);
+  return <td>
+    <Value metric={metric} row={group ?? metric} state={state} compare />
+    <Source column={column} metric={metric} group={group} state={state} period={period} />
+  </td>;
+}
+
+export function AnalyticsComparison({ analysis, baseline }: { analysis: Column; baseline: Column }) {
+  const current = indexRows(analysis.data), previous = indexRows(baseline.data);
+  const keys = new Set([...current.keys(), ...previous.keys()]);
+  if (!keys.size) return <p role="status">兩期都沒有可核對的指標。</p>;
+  return <div className="analytics-table analytics-comparison" tabIndex={0} role="region" aria-label="兩期指標對照">
+    <table>
+      <caption>比較同口徑群組 · 差額為分析期間減基準期間</caption>
+      <thead><tr><th scope="col">指標與分層</th><th scope="col">分析期間</th><th scope="col">基準期間</th><th scope="col">差額或不可比原因</th></tr></thead>
+      <tbody>{Array.from(keys, key => {
+        const a = current.get(key), b = previous.get(key);
+        const { metric, group } = (a ?? b)!;
+        return <tr key={key}>
+          <th scope="row">{metric.title}<small>{group ? group.key : metric.formula}</small></th>
+          <Cell column={analysis} entry={a} period="分析期" />
+          <Cell column={baseline} entry={b} period="基準期" />
+          <td>{difference(analysis, baseline, a, b)}</td>
+        </tr>;
+      })}</tbody>
+    </table>
+  </div>;
+}

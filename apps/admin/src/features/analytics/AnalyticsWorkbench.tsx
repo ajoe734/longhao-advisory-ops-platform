@@ -1,20 +1,21 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { AnalyticsComparison, MetricRows, amount, Gaps, isAmount, labels, trusted } from "./AnalyticsComparison";
 import "./analytics.css";
 
 type Mode = "module_data" | "mock_reconciliation";
-type Amount = string | null;
+export type Amount = string | null;
 type Filters = { period_start: string; period_end: string; mode: Mode };
 type Period = { start: string; end: string; timezone: string; as_of: string };
 type Envelope = { period: Period; mode: Mode; metric_version: string };
-type Summary = { state: string; value: Amount; numerator: Amount; denominator: Amount; observations: number | null; pending: number | null; gaps: string[] };
-type Metric = Summary & {
+export type Summary = { state: string; value: Amount; numerator: Amount; denominator: Amount; observations: number | null; pending: number | null; gaps: string[] };
+export type Metric = Summary & {
   id: string; title: string; source: string; formula: string; denominator_label: string;
   unit: "ratio" | "minutes" | "TWD"; source_version: string | null; can_drill: boolean;
   groups: (Summary & { key: string })[];
 };
-type Metrics = Envelope & { metrics: Metric[]; can_view_economics: boolean };
+export type Metrics = Envelope & { metrics: Metric[]; can_view_economics: boolean };
 type Source = { module: string; resource: string; id: string; at: string; version: string; link: string | null };
-type Selection = { metric: Metric; group?: string; offset: number };
+export type Selection = { metric: Metric; group?: string; offset: number };
 type RecordPage = Envelope & {
   metric: string; source_version: string;
   records: { id: string; at: string; numerator: Amount; denominator: Amount; group: string | null; state: string; sources: Source[] }[];
@@ -51,13 +52,7 @@ function snapshotMismatch(
   return null;
 }
 
-/** `state` is the authoritative completeness signal; a value field must never be trusted once the
- * state says the number is unavailable, restricted or still segmented by group. */
-function trusted<T>(state: string, value: T | null): T | null {
-  return state === "complete" || state === "partial" ? value : null;
-}
-
-type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing" | "incompleteTotals" | "allocationGap" | "currencyGap" | "conflict";
+export type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing" | "incompleteTotals" | "allocationGap" | "currencyGap" | "conflict";
 
 function sourceKey(source: Source) {
   return JSON.stringify([source.module, source.resource, source.id]);
@@ -106,8 +101,8 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
     // A chain may legitimately have no share of a category (e.g. zero online labor).
     for (const chain of data.chains) {
       const cost = chain.costs[category];
-      if (isAmount(cost) && Number(cost) !== 0 &&
-          !rows.some(row => row.shares.some(s => s.chain === chain.id && Number(s.amount) > 0))) return "allocationGap";
+      if (isAmount(cost) && costCents(cost) !== 0n &&
+          !rows.some(row => row.shares.some(s => s.chain === chain.id && (costCents(s.amount) ?? 0n) > 0n))) return "allocationGap";
     }
   }
   // An invalid aggregate blocks the cost summary but does not invalidate independent chain amounts.
@@ -133,19 +128,6 @@ function costConflict(summary: Metrics, data: Economics, page?: RecordPage) {
         sourceKey(source) === sourceKey(ref) && source.version !== ref.version));
     });
   });
-}
-
-function metricState(metric: Metric, row: Summary, costs: CostCheck): string {
-  if (metric.state === "restricted") return metric.state;
-  if (!metric.source_version?.trim()) return "unversioned";
-  if (metric.state === "unavailable") return metric.state;
-  if (metric.unit === "TWD" && (row.state === "complete" || row.state === "partial") && costs !== "complete") {
-    // Summary access is independent of financial detail access and drill permission.
-    if (costs === "incompleteTotals") return "missing";
-    if (costs === "unchecked") return "partial";
-    return costs === "pending" ? "checking" : costs;
-  }
-  return row.state;
 }
 
 // domain.wire emits up to six fractional digits. Parse the offset on whole seconds
@@ -175,28 +157,12 @@ function recordMatchesSnapshot(record: RecordPage["records"][number], period: Pe
     record.sources.every(source => notAfterSnapshot(source.at, period.as_of));
 }
 
-/** A trusted "partial" number is real but not final: for a ratio/time metric it is disclosed as
- * observation-only, for a cost (TWD) figure it is an estimate pending the samples still missing.
- * Parent rows and their groups share this same judgment so a group's own completeness is never
- * silently flattened into its parent's (a "segmented" parent can still have a "partial" group). */
-function completenessNote(state: string, unit?: Metric["unit"]): string | null {
-  return state === "partial" ? (unit === "TWD" ? "暫估" : "僅供觀察") : null;
-}
-
-const labels: Record<string, string> = {
-  complete: "完整", partial: "含未完成樣本", unavailable: "不可計算", restricted: "權限不足", segmented: "依分層呈現",
-  conflict: "成本來源不一致，待核對", unversioned: "來源版本缺漏，無法核對，請重新套用篩選。",
-  allocationGap: "不可計算（分攤來源或分鏈依據不完整）", currencyGap: "不可計算（幣別缺漏或與新臺幣口徑不符）",
-  missing: "不可計算（成本缺類）", failed: "成本核對失敗", checking: "成本待核對", pending: "待結果", observed: "已納入", excluded: "已排除", diagnostic: "來源觀測",
-};
 const flowLabels: Record<string, string> = {
   receivable: "應收", collected: "實收", settled: "實際入帳", psp_fee: "金流手續費", prepaid: "預收",
   recognized: "已認列收入", refunded: "已退款", commission_paid: "已發佣金",
 };
 const costLabels: Record<string, string> = { shared_research: "共用研究", ai: "AI", data: "資料", labor: "人工", fulfilment: "履約" };
 const chainLabels: Record<string, string> = { online_model: "線上訂閱", standard_advisory: "標準會員", guided_member: "親帶會員" };
-const number = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 6 });
-const percentage = new Intl.NumberFormat("zh-TW", { style: "percent", maximumFractionDigits: 2 });
 const time = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", dateStyle: "short", timeStyle: "medium" });
 
 function initialFilters(): Filters {
@@ -208,17 +174,6 @@ function initialFilters(): Filters {
     period_end: new Date(Date.UTC(year, month, 1)).toISOString().slice(0, 10),
     mode: "module_data",
   };
-}
-
-// decimal_wire emits fixed-point strings. Number alone also accepts blanks and hex literals.
-function isAmount(value: Amount | undefined): value is string {
-  return typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value));
-}
-
-function amount(value: Amount | undefined, unit?: Metric["unit"]): string {
-  if (!isAmount(value)) return "—";
-  if (unit === "ratio") return percentage.format(Number(value));
-  return number.format(Number(value)) + (unit === "minutes" ? " 分鐘" : unit === "TWD" ? " 元" : "");
 }
 
 function apiPath(path: string, filters: Filters, options: Record<string, string> = {}) {
@@ -257,10 +212,6 @@ function Status<T>({ result, onRetry }: { result: Load<T>; onRetry: () => void }
   if (result.kind === "loading") return <p role="status">載入中…</p>;
   if (result.kind === "error") return <div role="alert"><p>{result.message}</p><button type="button" onClick={onRetry}>重試</button></div>;
   return null;
-}
-
-function Gaps({ gaps }: { gaps: string[] }) {
-  return gaps.length > 0 ? <ul>{gaps.map((gap) => <li key={gap}>{gap}</li>)}</ul> : null;
 }
 
 function SourceRef({ source }: { source: Source }) {
@@ -321,45 +272,6 @@ function DrillRecords({ result, onRetry, selected, onSelect }: {
       </div>
     </>}
   </section>;
-}
-
-function MetricRows({ data, costs, onSelect }: {
-  data: Metrics; costs: CostCheck; onSelect: (selection: Selection) => void;
-}) {
-  return <div className="analytics-table"><table>
-    <caption>指標與分母</caption>
-    <thead><tr><th scope="col">指標</th><th scope="col">值與樣本</th><th scope="col">來源與完整性</th></tr></thead>
-    <tbody>{data.metrics.map((metric) => {
-      const state = metricState(metric, metric, costs);
-      const canDrill = metric.can_drill && state !== "restricted" && state !== "unversioned" &&
-        !(costs === "conflict" && metric.id === "service_cost_per_customer");
-      const metricNote = completenessNote(state, metric.unit);
-      return <tr key={metric.id}>
-      <th scope="row"><strong>{metric.title}</strong><small>{metric.formula}</small></th>
-      <td>
-        <strong>{trusted(state, metric.value) === null ? labels[state] : amount(metric.value, metric.unit)}</strong>
-        {metricNote && <small>（{metricNote}）</small>}
-        {metric.observations !== null && <small>分母：{metric.denominator_label} {amount(metric.denominator)} · 觀測 {metric.observations} · 待結果 {metric.pending}</small>}
-        {metric.groups.length > 0 && <ul>{metric.groups.map((group) => {
-          const groupState = metricState(metric, group, costs);
-          const groupNote = completenessNote(groupState, metric.unit);
-          return <li key={group.key}>
-            {group.key} · <strong>{trusted(groupState, group.value) === null ? labels[groupState] : amount(group.value, metric.unit)}</strong>
-            {groupNote && <small>（{groupNote}）</small>}
-            {" · "}分母 {amount(group.denominator)}
-            {group.observations !== null && <small>觀測 {group.observations} · 待結果 {group.pending}</small>}
-            <Gaps gaps={group.gaps.length || groupState === group.state ? group.gaps : metric.gaps} />
-            {canDrill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
-          </li>;
-        })}</ul>}
-      </td>
-      <td><strong>{labels[state]}</strong><small>{metric.source}{metric.source_version?.trim() && " · " + metric.source_version}</small>
-        <Gaps gaps={metric.gaps} />
-        {canDrill && <button type="button" onClick={() => onSelect({ metric, offset: 0 })}>查看{metric.title}來源</button>}
-      </td>
-    </tr>;
-    })}</tbody>
-  </table></div>;
 }
 
 function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>; costs: CostCheck; onRetry: () => void }) {
