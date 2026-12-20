@@ -77,7 +77,7 @@ def test_isolated_environment(monkeypatch):
     assert "LONGHAO_TEST_DATABASE_URL" not in env and "NODE_OPTIONS" not in env
 
 
-@pytest.mark.parametrize("screen", [receipt.SCREEN, "S16.2", "S07.1"])
+@pytest.mark.parametrize("screen", [receipt.SCREEN, "S16.2", "S15.1", "S07.1"])
 def test_missing_node_is_blocked(tmp_path, monkeypatch, screen):
     monkeypatch.setattr(run.shutil, "which", lambda _: None)
     rows = receipt.ledger(receipt.sources())
@@ -166,7 +166,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     observed = []
     active = receipt.probes(context["selected"])
     names = {p.command for p in active if p.world}
-    assert {"people", "delivery", "refund"} <= names and "analytics" not in names
+    assert {"people", "delivery", "refund", "reconciliation"} <= names and "analytics" not in names
     batches = []
 
     @contextmanager
@@ -192,11 +192,11 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "prepare", lambda *args: None)
     monkeypatch.setattr(run, "fixture", fixture)
     monkeypatch.setattr(subprocess, "run", dispatch)
-    failures = {"matching", "service", "people", "delivery", "refund", "research"}
+    failures = {"matching", "service", "people", "delivery", "refund", "reconciliation", "research"}
     commands = {}
     run.capture(repo, output, context, commands)
     assert batches == [names - {"research"}, {"research"}]
-    assert observed[-2:] == ["delivery", "research"]
+    assert observed.index("refund") < observed.index("reconciliation") < observed.index("delivery")
     assert observed == [p.command for p in active]
     assert len(set(observed)) == len(active)
     assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, **dict.fromkeys(failures, 1)}
@@ -271,11 +271,15 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
     # A real assertion failure must outrank the unmapped rows even with --all.
-    for name in ("service", "people", "refund", "delivery", "research"):
+    for name in ("service", "people", "refund", "reconciliation", "delivery", "research"):
         failed = json.loads(json.dumps(traces[name]))
         failed["result"] = "FAIL"
         if name == "research":
             unsafe(failed["checks"][1])
+        elif name == "reconciliation":
+            from test_reconciliation import wrong_amount
+
+            wrong_amount(failed["checks"][1])
         else:
             failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
         write_json(tmp_path / f"{name}.json", failed)

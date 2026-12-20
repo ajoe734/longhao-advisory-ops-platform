@@ -2,7 +2,7 @@
 
 `UX5-UAT-DEV` 接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md)，`UX5-UAT-DEV-2` 接回同一工作包 **W03**。母卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 保留完整驗收。`UX5-UAT-DEV-3` 接回 UX5-UAT W01、W03 與 [UX5-AUDIT W01、W05](../../../project/ux-v5-workpackets/UX5-AUDIT.md) 的 UC-20-A 步驟 3–4。`UX5-UAT-DEV-4` 接回 UX5-UAT W01、W03、PREP W01–W03 及 [UX5-KPI W01、W04](../../../project/ux-v5-workpackets/UX5-KPI.md) 的成本缺口、分層下鑽及授權檢查。
 
-`UX5-UAT-DEV-5` 接回 UX5-UAT W01、W03 與 [UX5-MATCH W02、W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-A 匹配依據、重載和角色隔離。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S02.1 目錄來源、S03.1 適合度匹配、S07.1 簽署前資格、S08.1 發布與逐會員回執、S09.1 會員專屬工作區、S14.2 同案查閱、S16.2 退款未知查原筆、S19.1 人員資格與權限、S20.1 母體與鎖樣、S21.4 經營分析等局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
+`UX5-UAT-DEV-5` 接回 UX5-UAT W01、W03 與 [UX5-MATCH W02、W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-A 匹配依據、重載和角色隔離。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S02.1 目錄來源、S03.1 適合度匹配、S07.1 簽署前資格、S08.1 發布與逐會員回執、S09.1 會員專屬工作區、S14.2 同案查閱、S15.1 收款對帳來源、S16.2 退款未知查原筆、S19.1 人員資格與權限、S20.1 母體與鎖樣、S21.4 經營分析等局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
 
 ## 離線檢查
 
@@ -190,6 +190,33 @@ python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
 - [候選 CI](../../../.github/workflows/ci.yml) 的 `ux5-uat` 以 `ci-<run_id>-<run_attempt>-service` 執行，runner、重驗任一失敗即失敗。保存 `service.exit`、`service.log`、`service/receipt.json`、`service/service.json`、`service/service-world.json` 和 `service/service-{queue,initial,switch,reload,denied}-<width>.png`。失敗另記階段及可取得的 `service-failure-<width>.png`。共用的 admin 依賴安裝移至 offline 與 dom 之前。
 - **回報 UX5-SERVICE**。現有入口分為工作與歷程兩頁，整頁重載回工作分頁。原稿「儲存處理、轉交權責人、送專業覆核、預覽對客回覆」與完整來源、交接、恢復仍須由產品卡逐項核對。本探測沒有執行互動、退款、通知、結案或成本命令。S14.1、S14.3、UC-14、E2E-04 及其他未選案不取得通過證據。
 
+### S15.1 收款對帳清單與來源查閱
+
+`UX5-UAT-DEV-14` 接回 [UX5-UAT W01、W03](../../../project/ux-v5-workpackets/UX5-UAT.md) 和 [UX5-LEDGER W01、W02](../../../project/ux-v5-workpackets/UX5-LEDGER.md) 的 UC-15-A 步驟 2、3 查閱部分。對照 [S15.1 原稿](../../../docs/ux-v5/source/S15_1.dc.html)，本案只驗合成工作台已有的未配對清算差異。原付款為空，不能據此認定已收款、完成配對或啟用權益。
+
+**實機限授權環境。** 從同一乾淨 checkout 執行 [run.py](run.py)，每輪用新目錄和 run ID。Windows 可見桌面另用 `--channel msedge`。用當次紀錄中的 `receipt SHA256` 設定 `RECEIPT_SHA256` 後重驗。
+
+```bash
+U=tests/e2e/ux5_uat
+SHA=$(git rev-parse HEAD)
+args=(artifacts/ux5-reconciliation --case S15.1 --channel chrome --product-sha "$SHA" --tool-sha "$SHA" --run-id reconciliation-01)
+python3 "$U/run.py" "${args[@]}"
+python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
+```
+
+[reconciliation.mjs](reconciliation.mjs) 走 [App](../../../apps/admin/src/App.tsx) 的 UI-28 [FinanceReconciliationScreen](../../../apps/admin/src/screens/finance.tsx)。[RBAC](../../../config/rbac-matrix.csv) 對清單與來源均授權 `finance_operator`。覆核命令屬於 `finance_checker`，探測不使用該權限。
+
+| 階段 | 同一寬度必須觀察的行為 |
+|---|---|
+| `list` | 從 `/admin/?as=finance-operator#/finance/reconciliation` 進入。比對 `GET /api/v1/finance/reconciliation-items?limit=30` 所有列、欄位、幣別、狀態與可操作按鈕。合成頁只有一列 `unmatched_settlement`，應收 0、實收 1200 TWD，沒有下一頁。清單無 ETag |
+| `source` | 在「重新整理」按 Tab 至「查看來源」，以 Enter 啟動查閱，核對焦點和兩次可信鍵盤事件。比對 `GET /api/v1/finance/reconciliation-items/{id}/source` 的完整 item、版本 1、強 ETag `"1"` 與 [StatementDetails](../../../apps/admin/src/features/finance/TraceDetails.tsx) 的 PSP、批次、原交易、結算日、銀行入帳行、總額 1200、費用 24、淨額 1176 TWD、附件 ID 和 SHA-256 |
+| `linked`、`reload` | 按鈕只改 React 選取狀態。另以已選 ID 進入正式 `#/finance/reconciliation?item={id}`，再整頁重載並確認瀏覽器導覽類型為 `reload`。兩次都須有新清單及同版來源。未聲稱按鈕自動更新網址 |
+| `denied` | 保留同一深連結切換為 `sales`。兩項 GET 都須 403，錯誤文字各自對應當次 problem 追蹤碼，清單、原始證據、金額及附件均須消失。另用 [TwoTenantAuthenticator](../../../qa/test_ux_v4_finance.py) 核對另一租戶的財會人員讀同一來源為 404 |
+
+[ReconciliationWorld](run.py) 重用 [finance_operations](../../../apps/api/src/longhao_platform/synthetic_seed.py) 的清算匯入與原始附件。瀏覽器阻擋非 GET、外站、WebSocket 和 service worker，API 只放行清單及該筆來源。查閱前後比對 M14 整庫快照、命令、付款、退款、分錄、清算、outbox、平台稽核與假 provider 提交和查詢次數。單選不建立 S16.2 的逾時退款。合選時先完成 S16.2，用首筆對帳請求前的快照切開兩案稽核，先前的一次合成提交必須維持一次。
+
+[reconciliation_evidence](receipt.py) 綁定選案、雙 SHA、同輪 ASGI 摘要、時間、追蹤碼、畫面和計數。1280、1440、1600 × 900 各需 8 筆 GET、6 筆唯一 M14 成功查閱稽核、2 筆 HTTP 拒讀。M14 先拒絕無權角色，403 不會產生業務命令稽核。保存 `reconciliation.json`、`reconciliation-world.json`、每寬五張遮蔽身分的 `reconciliation-<階段>-<寬度>.png` 及 `receipt.json`。同一步並發的清單與來源可亂序完成。資料完整但畫面錯誤時保留 `FAIL`，缺證或錯版不給執行信用。候選 CI 跑離線測試，沒有新增瀏覽器工作流程。
+
 ### S16.2 退款結果未知與查原筆
 
 `UX5-UAT-DEV-11` 接回 [UX5-UAT W01、W03](../../../project/ux-v5-workpackets/UX5-UAT.md) 與 [UX5-REFUND W03](../../../project/ux-v5-workpackets/UX5-REFUND.md)。[refund.mjs](refund.mjs) 的 `refund_unknown_read` 只驗 [UC-16-C](../../../project/reviews/2026-12-15-ux5/flow-acceptance.json) 第一步的原案查閱及防重送。對照 [S16.2 原稿](../../../docs/ux-v5/text/S16_2.txt)，目前「查詢原筆」重讀 M14，另有「前往作業與事件查原單」連結。此處未查外部 PSP 或銀行，未處理明確失敗、拒付、恢復與帳務結清。
@@ -303,6 +330,28 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 | 2 | 有 BLOCKED、缺依賴、無效證據或參數錯誤。無可信版本、選案或可用輸出目錄時直接拒絕，不寫收據 |
 
 `receipt.json` 保存來源與 fixture 雜湊、命令退出碼、逐列 SHA、run/tenant、test ID、入口、實跑與略過數、結果、原因與證據 SHA256。未接線列保留空 test ID 與入口。每個 test 跨寬度只算一次。`browser.json` 是去識別的操作與斷言紀錄，`work-<width>.png` 和 `effects-<width>.json` 是對應的截圖與副作用核對。保留整個輸出目錄和獨立的收據雜湊。校驗器重建每列並比對，不信任傳入總數。雜湊無法證明操作者或業務正確性，須獨審畫面。不得上傳含 headers 或憑證的原始網路紀錄。
+
+## UX5-UAT-DEV-14 驗證紀錄
+
+首次交付，無前輪退修。隔離分支 `codex/ux5-uat-dev-14`，基準 `origin/dev` 為 `1d1b502e7cd1652322dca321f47746d250980bb8`。下表的程式版為 `b7dccc4b8be3a43e7243f0a2a6a485f7b22afec3`。收尾只更新本文件，最終完整 head 以本卡 PR 與 handoff 的同一 SHA 為準。測試環境為 Python 3.12.3、pytest 9.2.0、Node 22.23.5。
+
+| 驗收與觸發條件 | 實際檢查與結果 | 界線 |
+|---|---|---|
+| 未登錄、產品與工具不同版 | 基準用上方單案參數、run ID `pre-reconciliation`，退出 2，1 BLOCKED、354 NOT_RUN、0 執行、0 略過。收據 SHA256 `b402ef7da3f987399a314469f799793b01c2d80b7c4c9b5c95bd5b0f49f8bb48`。只加入 [test_receipt.py](test_receipt.py) 新反例時 `-k reconciliation` 為 1 敗，退出 1。登錄 `PROBES` 後 1 過，退出 0 | 只登錄 S15.1，UC-15-A 與 E2E-03 不連帶通過 |
+| 清單、來源、角色及副作用 | [test_read_boundary](test_reconciliation.py) 禁止 socket bind，TestClient 共 24 筆正式 GET，18 筆 200、6 筆 403。M14 新增 18 筆成功讀取稽核，另核 6 筆拒讀及準備期跨租戶 404。整庫除讀取稽核外一致，0 業務寫入、0 退款提交、0 provider 查詢 | 合成記憶體工作台。沿用 M14 的 `list_reconciliation_items` 與 `get_reconciliation_source`，沒有 API、事件、migration、權限或政策變更 |
+| 操作、重載及清除 | [test_mounted_reconciliation_app](test_reconciliation.py) 於記憶體建置正式 App，僅在 fetch 邊界回放同輪原件。實際聚焦並啟動「查看來源」、變更 hash、以深連結重新掛載、切換業務身分。逐步核對 DOM，含兩個錯誤與舊資料清除 | jsdom 無原生 Tab 走訪及整頁導覽。鍵盤事件、實機重載、版面與截圖待授權入口 |
+| 缺證、變造與實際失敗 | [test_reconciliation_cli、test_required_observations、test_reject_even_rehashed_exchange](test_reconciliation.py) 核對缺圖、重用圖、零樣本、跳步、錯版、錯人、錯批次、重播、額外稽核及寫入。清單與來源同時讀取可亂序完成。金額混用淨額或拒讀後仍殘留資料的格式反例，在 runner 及重驗均保留 FAIL，退出 1 | PNG、按鍵、導覽和瀏覽器版本均為格式樣本，不能作 UAT 通過證明 |
+| 缺環境 | PATH 僅供 git，以 Python 絕對路徑跑上述兩個 CLI，run ID `offline-no-node`。兩者退出 2，1 BLOCKED、354 NOT_RUN、0 執行、0 略過，收據 SHA256 `d2676d2880aca1c998a921b7a28929deaa2d041ff979a9befc3ee63124e37a95` | 未啟動服務、瀏覽器或外部供應商 |
+| 同候選獨審、CI、合併與外部驗收 | [test_runner.py](test_runner.py) 核對共用工作台、全選收據及失敗優先。[test_ci_integration.py](test_ci_integration.py) 保留其他探測的 CI 接線檢查。本卡由 Antigravity 獨審，CI、merge SHA 由候選流程另記 | Chrome 與 Windows Edge 各 0 次，均為 NOT_RUN。原卡保留 UC-15 全流程、差異覆核、實際款項、關帳、實機與完整 UAT |
+
+離線回歸使用 `export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1`、`U=tests/e2e/ux5_uat`、`out=$(mktemp -d)`。pytest 有 Starlette TestClient 的 httpx 棄用提示。各列有重疊，分列不累加。
+
+| 程式版命令 | 實跑結果 |
+|---|---|
+| `python3 -m pytest -q -rs --tb=short "$U/test_reconciliation.py" "$U/test_receipt.py" --junitxml="$out/s151.xml"` | S15.1 105、收據 44，共 149 過、0 敗、0 略過，退出 0 |
+| `python3 -m pytest -q -rs --tb=short "$U" --junitxml="$out/ux5.xml"` | 843 過、0 敗、0 錯誤、0 略過，退出 0 |
+| `node --test --test-reporter=tap "$U/audit-reload-races.test.mjs"` | 13 過、0 敗、0 略過、0 待辦，退出 0 |
+| `set -e; for mod in "$U"/*.mjs; do node --check "$mod"; done` | 13 支語法通過，退出 0 |
 
 ## UX5-UAT-DEV-13 驗證紀錄
 
