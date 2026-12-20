@@ -27,7 +27,16 @@ type Result<T> = { saved: T; message: string } | { denied: ComplianceError };
 
 // One mounted reader per aggregate. The slot survives tab, row and version
 // changes. A completion can notify only the current reader of this same slot.
-type Slot<T> = { highestVersion: number; attempt?: Attempt<T>; notify?: (result?: Result<T>) => void };
+type DraftFields = Record<string, string>;
+type MaterialDraft = {
+  version: number; tenant: string; creator: string; principal: ComplianceApi["principal"];
+  revision: number; digest: string; fields: DraftFields;
+};
+type Slot<T> = {
+  highestVersion: number; attempt?: Attempt<T>; notify?: (result?: Result<T>) => void;
+  drafts?: Map<string, MaterialDraft>;
+  editors?: Set<() => { dirty: boolean; save: () => void }>;
+};
 // App memoizes authorizedFetch for one signed-in identity. Credential strings
 // never become command keys or browser storage entries.
 const sessions = new WeakMap<typeof fetch, Map<string, Slot<unknown>>>();
@@ -35,6 +44,7 @@ export function forgetAttempts(api: ComplianceApi) {
   sessions.get(api.fetcher)?.forEach(slot => {
     delete slot.attempt;
     slot.highestVersion = 0;
+    slot.drafts?.clear();
   });
 }
 
@@ -45,6 +55,18 @@ function slotFor<T>(api: ComplianceApi, resource: string): Slot<T> {
   return slots.get(resource) as Slot<T>;
 }
 
+// Sample the mounted controls only when leaving. Cancellation changes neither
+// the selection nor the controls, including evidence and the chosen decision.
+export function leaveMaterial(api: ComplianceApi, id: string) {
+  const slot = slotFor<Material>(api, `/materials/${id}`);
+  if (slot.attempt || !slot.editors) return true;
+  const edits = Array.from(slot.editors, read => read());
+  if (edits.some(edit => edit.dirty) &&
+      !window.confirm("有尚未送出的變更，確定離開此素材？同版文字將暫存，選項與證據須重新填寫。")) return false;
+  edits.forEach(edit => edit.save());
+  return true;
+}
+
 // Only validated current views advance the public version. CREATE shares the
 // resolved material's slot with its detail reader, even across remounts.
 function observeVersion(api: ComplianceApi, path: string, view: RecordView, acceptedVersion = 0) {
@@ -52,6 +74,15 @@ function observeVersion(api: ComplianceApi, path: string, view: RecordView, acce
   const target = slotFor(api, resource);
   if (view.version < Math.max(acceptedVersion, target.highestVersion)) throw new Error();
   target.highestVersion = view.version;
+  if ("id" in view && target.drafts) {
+    for (const [action, draft] of target.drafts) {
+      const row = action === "withdraw_compliance_material" || action === "record_compliance_material_use"
+        ? view.versions.find(item => item.revision === view.effective_revision) : view.versions.at(-1);
+      if (draft.version !== view.version || draft.tenant !== view.tenant_id || draft.creator !== view.created_by
+          || draft.principal !== api.principal || !view.allowed_actions.includes(action)
+          || draft.revision !== row?.revision || draft.digest !== row.revision_sha256) target.drafts.delete(action);
+    }
+  }
 }
 
 export type Commands<T> = {
@@ -89,6 +120,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
   };
   const reload = () => startRead(false);
   const restrict = (failure: ComplianceError) => {
+    slot.drafts?.clear();
     // A missing object hides the view but says nothing about pending keys.
     if (failure.status !== 404) {
       forgetAttempts(api);
@@ -181,6 +213,29 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
   return { current: restricted ? undefined : current, commands, panel, reload };
 }
 
+function applyFields(form: HTMLFormElement, fields: DraftFields) {
+  for (const [name, text] of Object.entries(fields)) {
+    const input = form.elements.namedItem(name);
+    if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) input.value = text;
+  }
+}
+
+function readDraft(form: HTMLFormElement, names: string[]) {
+  let dirty = false;
+  const fields: DraftFields = {};
+  for (const input of Array.from(form.elements)) {
+    if (input instanceof HTMLSelectElement) {
+      const initial = Array.from(input.options).find(option => option.defaultSelected) ?? input.options[0];
+      if (input.value !== initial?.value) dirty = true;
+    } else if ((input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement)
+        && input.value !== input.defaultValue) {
+      dirty = true;
+      if (names.includes(input.name)) fields[input.name] = input.value;
+    }
+  }
+  return { dirty, fields };
+}
+
 function Conflict<T extends RecordView>({ attempt, current, conflictForm, finish }: {
   attempt: Attempt<T>; current: T; conflictForm: Commands<T>["conflictForm"]; finish: () => void;
 }) {
@@ -195,26 +250,47 @@ function Conflict<T extends RecordView>({ attempt, current, conflictForm, finish
     reapplyValid={!valid ? undefined : () => {
       const form = conflictForm.current;
       if (!form) return;
-      for (const [name, text] of Object.entries(attempt.edits)) {
-        const input = form.elements.namedItem(name);
-        if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) input.value = text;
-      }
+      applyFields(form, attempt.edits);
       form.closest("details")?.setAttribute("open", "");
       finish();
     }} />;
 }
 
-export function ActionForm<T extends RecordView>({ commands, prepare, complete, children, ...intent }: Intent<T> & {
+export function ActionForm<T extends RecordView>({ commands, prepare, complete, children, draft, ...intent }: Intent<T> & {
   commands: Commands<T>; prepare: (data: FormData) => Promise<Prepared<T>>;
   complete: string; children?: ReactNode;
+  draft?: { action: string; row: Material["versions"][number] };
 }) {
   const { api, slot, current, attempt } = commands;
   const [error, setError] = useState("");
+  const formRef = useRef<HTMLFormElement>(null);
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  // MaterialDetail remounts per aggregate/version. A fresh authorized GET
+  // has already pruned stale drafts before these controls can be mounted.
+  useLayoutEffect(() => {
+    const form = formRef.current;
+    if (!form || !draft || !current || !("id" in current) || !intent.reapply) return;
+    const { action, row } = draft;
+    const names = intent.reapply.fields;
+    const drafts = slot.drafts ??= new Map<string, MaterialDraft>();
+    const editors = slot.editors ??= new Set();
+    const saved = drafts.get(action);
+    if (saved && !slot.attempt) applyFields(form, saved.fields);
+    const read = () => {
+      const { dirty, fields } = readDraft(form, names);
+      return { dirty, save: () => {
+        if (!Object.keys(fields).length) drafts.delete(action);
+        else drafts.set(action, { fields, version: current.version, principal: api.principal,
+          tenant: current.tenant_id, creator: current.created_by, revision: row.revision, digest: row.revision_sha256 });
+      } };
+    };
+    editors.add(read);
+    return () => { editors.delete(read); };
+  }, [api, slot, current]);
   const run = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (slot.attempt || !mounted.current) return;
@@ -227,6 +303,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
       edits: Object.fromEntries((intent.reapply?.fields ?? []).map(name => [name, value(data, name)])),
     };
     setError("");
+    if (draft) slot.drafts?.delete(draft.action);
     commands.begin();
     slot.attempt = original;
     slot.notify?.();
@@ -266,7 +343,10 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
     }
   };
   const compared = attempt?.kind === "changed" && attempt.path === intent.path && attempt.subject === intent.subject;
-  return <form onSubmit={run} className="compliance-form" ref={compared ? commands.conflictForm : undefined}>
+  return <form onSubmit={run} className="compliance-form" ref={form => {
+    formRef.current = form;
+    if (compared) commands.conflictForm.current = form;
+  }}>
     <fieldset disabled={!!attempt}>{children}<button type="submit" disabled={!!attempt}>{intent.label}</button></fieldset>
     {error && <p role="alert">{error}</p>}
   </form>;
