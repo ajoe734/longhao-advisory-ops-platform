@@ -84,6 +84,12 @@ def exercise(runtime, client):
     first = read("first", filters)
     row = first["items"][0]
     assert row["has_open_correction"] is False
+    detail = client.get(f"{URL}/{row['id']}", headers=auth(OPERATOR))
+    assert detail.status_code == 200
+    assert detail.headers["etag"] == f'"{row["version"]}"'
+    receipt = detail.json()
+    for key in ("id", "customer_id", "version", "event_id", "state"):
+        assert receipt[key] == row[key]
     cursor = first["next_cursor"]
     assert cursor
     more = dict(filters, cursor=cursor, limit=2)
@@ -103,6 +109,10 @@ def exercise(runtime, client):
     issuer._principals[token] = principal
     receive(row["id"], 2)
     assert read("changed", more, 409)["code"] == "registration_list_changed"
+    latest = client.get(f"{URL}/{row['id']}", headers=auth(OPERATOR))
+    assert latest.status_code == 200
+    assert latest.headers["etag"] == '"2"'
+    assert latest.json()["event_id"] != row["event_id"]
     fresh = read("fresh", filters)
     assert fresh["items"] != first["items"]
     store = repo.snapshot()
