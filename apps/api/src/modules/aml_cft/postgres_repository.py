@@ -317,7 +317,7 @@ class _Unit:
     def load_command(self, state):
         actor, operation, key = self.scope.command
         row = next(self.rows("""
-            SELECT * FROM core.idempotency_record
+            SELECT request_sha256, completed_at, response_status, redacted_response FROM core.idempotency_record
             WHERE tenant_id=%s AND actor_id=%s AND operation=%s AND idempotency_key=%s FOR UPDATE
         """, actor, operation, key), None)
         if not row and operation == "command_aml_filing":
