@@ -2,7 +2,7 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md) 的 UC-18-A／B／C 和 S18.1–S18.3。入口為 `#/compliance`，沿用正式素材與制度表單和 `StatePanel`。母卡、母卡候選及外部驗收均未異動。
 
-**退修後法遵 DOM 85／85 通過，零略過。** 其中收據專項 54 例。前端只在原鍵、原命令及歷史受理證據皆相符，且另行取得未倒退的目前授權資料後解除未知。正式 HTTP 與可信身分投影仍待母卡接通。
+**本輪法遵 DOM 123／123 通過，零略過。** 其中收據專項 92 例。前端核對原鍵、命令及受理證據後，另讀目前授權物件。物件版本不能倒退，且須保有原受理版次與執行證據。正式 HTTP 與可信身分投影仍待母卡接通。
 
 ## 基準與責任
 
@@ -12,7 +12,48 @@
 - Owner 為 Codex，提交訊息含 `LLM-Agent: codex`。共用 Git 設定的作者與提交者顯示為 Claude2。保留實際歷史，由 Codex2 依最終候選作者、提交訊息與原生准入核對獨審資格。
 - 改動在 [api.ts](../../../apps/admin/src/features/compliance/api.ts)、[forms.tsx](../../../apps/admin/src/features/compliance/forms.tsx)、[Materials.tsx](../../../apps/admin/src/features/compliance/Materials.tsx)、[Policies.tsx](../../../apps/admin/src/features/compliance/Policies.tsx)、[收據專項](ux5-receipt-consumer.test.mjs)、[命令恢復](ux5-command-recovery.test.mjs)、[撤回影響](ux5-withdrawal-impact.test.mjs)與本文。無後端、權限、共享畫面、樣式、鎖檔、migration 或設定變更。
 
-## PR #293 退修與驗證
+## PR #293 第二輪退修與驗證
+
+Codex2 於 2026-12-20 04:18:07 UTC 退回 [PR #293](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/293) 候選 `84c537d12547a7fcdd7bfc252f66dd5ddd2c6dde`。前輪版本倒退與 UTC 日曆回歸已過。獨審在該版 192 例之外加跑首例和兩個探測，1 過、2 敗。下表保留兩個新觸發條件與 owner 延伸檢查。實作與測試 head 為 `9a0617b234469efc01035cbf4752d3e8af943de9`，其後補本檔。完整交審 SHA 由同卡 handoff 與 PR head 核對。
+
+| 觸發與依據 | 舊候選的正式 App 行為 | 修正位置與重跑結果 | 驗收邊界 |
+|---|---|---|---|
+| 1. PROPOSE 受理看板 v2，GET 仍是 v2，原文件的 `versions` 卻為空。對照 `service.py::_propose`、`policy_view`、`Policies.tsx::canPropose` | `validRecord` 只核對外層陣列。原鍵消失，「建立制度版本並送審」可再操作。PROPOSE、POLICY_DECIDE 的缺版、錯服務、錯文件、重複文件或版次、錯版號、錯摘要、換提案人及換回執共 18 敗 | `api.ts::policyVersions` 依服務及文件找唯一一列，核對版號位置。`policyHistory` 取歷史末版，`retainsPolicy` 按原位置比對建檔人、時間、重算的凍結摘要及既有核決。18 案皆鎖原鍵、不顯示當前動作或啟用狀態。合法退回及追加新版後，以同一鍵可查回 | `forms.tsx::useCommands.load` 在目前 GET 驗證後再核對取消訊號與 attempt，才可解除未知。歷史權限和服務開關不帶回畫面。制度顯示與動作仍由原 `DocumentLine` 及當前 GET 決定 |
+| 2. SUBMIT 送出時與當前物件的內容附件皆為 `id(7)`，歷史附件單獨換成 `id(42)`。提案 §2、`_revise` 及 `_matches_frozen_revision` 說明版次摘要未涵蓋 UUID 與標籤 | 舊版僅比版號及摘要，仍發 GET 並清掉原鍵。SUBMIT、DECIDE 核准、DECIDE 撤回、USE 各換一次 UUID 或標籤，共 8 敗 | `Materials.tsx::verifyResult` 在上述路徑共用 `api.ts::retainsMaterialRevision`，從送出時的指定版次比對附件、建立者、時間與已知核決。新傳附件的 `sameEvidence` 也比對標籤。8 案均不發 GET、保留原鍵，恢復原收據才成功。草稿比較與歷史使用篩選仍用 `sameRevision` | 只核對既有欄位，未重傳或回讀檔案。各案業務 POST 一次，SUBMIT 無上傳，其他三案各上傳一次 |
+| 延伸核對同一版次的原始證據。依 `_matches_decision`、`_matches_use` 及 `_submit` | 舊版 12 敗。歷史換建立時間、撤回前的核准標籤或同步替換 USE 兩份核准附件仍被接受。GET 缺新增版、換附件、缺送審時間、丟失核准或撤回、少用量紀錄或重複使用 ID 也能解除待查 | 前三例在 GET 前擋下。其餘九例由 `AcceptedReceipt.verifyCurrent` 核對原版、已存在的時間與核決序列、使用紀錄位置及 ID 唯一性。異常維持未知，重查原件可恢復。12 例均過 | 只比對指定版次與已知證據，允許追加新核決或版本。伺服器的鎖內比對與即時授權責任不變 |
+
+### 本輪重現與檢查
+
+Node 22.23.5、Vite 8.3.8。工作樹根目錄執行，沿用預置依賴。以下第一段在暫存目錄用舊候選建置正式 App，載入本輪測試。第二段在任務分支核對同一套 46 例及完整回歸。合成 fetch 邊界見下節「HTTP 模擬範圍與母卡接回」。
+
+```bash
+pattern='current policy target|frozen material attachment|current GET missing accepted|original material evidence|separate current GET'
+(
+  set -e -o pipefail
+  previous=$(mktemp -d)
+  git archive 84c537d12547a7fcdd7bfc252f66dd5ddd2c6dde apps/admin | tar -x -C "$previous"
+  ln -s "$PWD/apps/admin/node_modules" "$previous/apps/admin/node_modules"
+  mkdir -p "$previous/tests/modules/compliance"
+  cp tests/modules/compliance/ux5-receipt-consumer.test.mjs "$previous/tests/modules/compliance/"
+  cd "$previous"
+  (cd apps/admin && node_modules/.bin/vite build --configLoader native)
+  node --test --test-reporter=spec --test-name-pattern="$pattern" tests/modules/compliance/ux5-receipt-consumer.test.mjs
+)
+(cd apps/admin && node_modules/.bin/tsc --project tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null && node_modules/.bin/vite build --configLoader native)
+node --test --test-reporter=spec --test-name-pattern="$pattern" tests/modules/compliance/ux5-receipt-consumer.test.mjs
+node --test --test-concurrency=2 --test-reporter=spec tests/modules/compliance/ux5-*.test.mjs apps/admin/tests/foundation.test.mjs
+```
+
+| 版本與命令 | 實際結果 |
+|---|---|
+| `083835ab32945a188884ed270ae935c045643b8a` 增補首批回歸，仍用舊候選產品。上述 Node 單檔命令的篩選為 `current policy target\|frozen material attachment` | 26 敗，0 過，退出 1。均在保留原鍵斷言失敗 |
+| `9341b2e417f0bb76815346a4c41d2a1afb56775a` 制度，`3c397675ee114ebb70045149aa4dba3d52170835` 素材。各重做型別與建置 | 篩選 `current policy target\|highest authorized version\|failed or stale\|separate current GET\|denial clears\|changing identity` 39／39，`frozen material attachment\|frozen evidence\|separate current GET\|contradictory historical` 31／31。當時完整 DOM 218／218，均退出 0 |
+| `28ee36a131b7cb3e11cda9669aff649dcdb817e6` 延伸同一檢查，篩選 `current GET missing accepted\|original material evidence\|separate current GET` | 10 過、10 敗，退出 1。建檔時間、制度原核決與八個合法後續狀態已通過。修正 `9a0617b2` 後 20／20，退出 0 |
+| 上列兩次建置與相同 46 例。八個合法後續狀態均保留原版，新內容另立新版 | `84c537d1` 的 `index-COG5217E.js` 8 過、38 敗，退出 1。失敗包含誤觸成功後的清單刷新。`9a0617b2` 的 `index-CqxmJyYY.js` 46 過、0 敗，退出 0。兩次均零略過 |
+| `9a0617b2` 型別、建置與完整 DOM | 均退出 0。收據 92、命令恢復 15、制度適用 8、撤回影響 8、foundation 107，共 230 過，0 敗，0 略過。Vite 仍提示主 JS 大於 500 kB |
+| `dev` 前進至 `1b9bacc79ac6006367554e972e85e7e1a9e218c6`，共用 App 的身分載入有變。用 `git merge-tree --write-tree` 與 `9a0617b2` 產生 `88486491874dcbfadd98d3ce48e036f1f83d421e`，暫存匯出 `apps/admin`、`tests/modules/compliance` 再做上列型別、建置及法遵 DOM | 123 過，0 敗，0 略過，退出 0。未改分支或共享 App。此樹只供相容性檢查，未合併 |
+
+## PR #293 首輪退修與驗證
 
 Codex2 獨審 [PR #293](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/293) 首輪候選 `df805a72d808b1e665b1d8dc71875a748b330344`，於本卡 2026-12-20 03:55:40 UTC 的 reopen 記錄兩項退修。原 76 例都過，另加的兩個 DOM 探測均失敗。本輪只改 `forms.tsx`、`api.ts`、`ux5-receipt-consumer.test.mjs` 與本文。沒有變更畫面設計、共享契約或資料庫。
 
