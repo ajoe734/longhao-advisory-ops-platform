@@ -11,17 +11,23 @@ export interface SigningCredential {
 export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }: {
   state: ViewState<ReportVersion>;
   signer: SigningCredential;
-  onConfirmSign: () => void;
+  onConfirmSign: () => void | Promise<void>;
   onReload: () => void;
 }) {
   const [recheck, setRecheck] = React.useState<{
     tenantId: string; reportId: string; versionId: string; minimumVersion: number;
   }>();
   const [reviewed, setReviewed] = React.useState(false);
+  const [submission, setSubmission] = React.useState<"idle" | "pending" | "error">("idle");
+  const pending = submission === "pending";
+  const activeRequest = React.useRef<{ previewChanged: boolean } | null>(null);
   React.useLayoutEffect(() => {
     // A reload goes through loading and may fail. Keep the version we must
     // catch up to, but never carry a confirmation to another read or signer.
     setReviewed(false);
+    // A new preview invalidates feedback, but cannot release an outstanding request.
+    if (activeRequest.current) activeRequest.current.previewChanged = true;
+    setSubmission(previous => previous === "error" ? "idle" : previous);
     if (state.kind !== "conflict" && state.kind !== "stale") return;
     const { tenant_id: tenantId, report_id: reportId, id: versionId, version } = state.value;
     const minimum = state.kind === "conflict" ? state.currentVersion : version;
@@ -32,11 +38,13 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
     }));
   }, [state, signer.credentialId, signer.qualificationStatus, signer.signerDisplayName]);
 
+  const waiting = pending && <p id="sign-pending" role="status">簽署請求送出中，請稍候。</p>;
   if (state.kind === "loading") return <p role="status">簽署確認頁載入中…</p>;
   if (state.kind === "denied") return <p role="alert">無權限或版本不存在。</p>;
   if (state.kind === "error") return <div role="alert">
     <p>{state.problem.code}（{state.problem.correlation_id}）</p>
-    {state.problem.retryable && <button type="button" onClick={onReload}>重載版本</button>}
+    {waiting}
+    {state.problem.retryable && <button type="button" disabled={pending} onClick={onReload}>重載版本</button>}
   </div>;
   if (state.kind === "empty") return <p>{state.message}</p>;
   if (state.kind === "processing") return <p role="status">簽署請求處理中，收據：{state.receiptId}</p>;
@@ -59,13 +67,38 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
   }
   const showReview = needsReview && !blockedReason;
   const missingReason = showReview && !reviewed ? "請先確認已重新檢視此版本" : blockedReason;
-  const allowed = missingReason === undefined;
+  const allowed = !pending && missingReason === undefined;
+
+  async function confirmSign() {
+    // A second activation can arrive before React commits the disabled button.
+    if (!allowed || activeRequest.current) return;
+    const request = { previewChanged: false };
+    activeRequest.current = request;
+    setSubmission("pending");
+    let rejected = false;
+    try {
+      const completion = onConfirmSign();
+      if (completion) await completion;
+    } catch {
+      rejected = true;
+    } finally {
+      // SignScreen owns the API result. Never infer signature or publication success here.
+      if (activeRequest.current === request) {
+        setSubmission(rejected && !request.previewChanged ? "error" : "idle");
+      }
+      // Also guard synchronous returns and throws for the rest of this turn.
+      queueMicrotask(() => {
+        if (activeRequest.current === request) activeRequest.current = null;
+      });
+    }
+  }
+
   return <section className="m07-panel" aria-labelledby="sign-confirm-title">
     <h1 id="sign-confirm-title">簽署確認</h1>
     {mustReload && <div role={state.kind === "stale" ? "status" : "alert"}>
       <strong id="sign-blocked">{missingReason}</strong>
       {state.message && <p>{state.message}</p>}
-      <button type="button" onClick={onReload}>重載版本</button>
+      <button type="button" disabled={pending} onClick={onReload}>重載版本</button>
     </div>}
     <dl>
       <dt>將簽的精確版本</dt><dd>{version.id}（v{version.version_number}）</dd>
@@ -88,12 +121,15 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
     </section>
     <p role="status" className="m07-auto-publish-notice">簽署後自動發布；成功驗證簽章後系統會自動依上列通路與受眾規則發布，沒有另外的人工發布步驟。</p>
     {showReview && <label>
-      <input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} />
+      <input type="checkbox" disabled={pending} checked={reviewed} onChange={event => setReviewed(event.target.checked)} />
       我已重新檢視此版本的內容、通路文案與受眾規則
     </label>}
     {missingReason && !mustReload && <p id="sign-blocked" role="status">{missingReason}</p>}
-    <button type="button" disabled={!allowed} title={missingReason} aria-describedby={allowed ? undefined : "sign-blocked"}
-      onClick={allowed ? onConfirmSign : undefined}>
+    {waiting}
+    {submission === "error" && <p role="alert">無法確認簽署結果，請先查詢原筆狀態。</p>}
+    <button type="button" disabled={!allowed} title={missingReason} aria-busy={pending}
+      aria-describedby={missingReason ? "sign-blocked" : pending ? "sign-pending" : undefined}
+      onClick={allowed ? confirmSign : undefined}>
       確認簽署（簽署後自動發布）
     </button>
   </section>;
