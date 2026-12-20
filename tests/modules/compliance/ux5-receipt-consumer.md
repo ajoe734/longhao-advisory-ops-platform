@@ -6,11 +6,47 @@
 
 ## 基準與責任
 
-- 分支 `codex/ux5-compliance-dev-5` 由正常同步的 `origin/dev` 建立，merge base `2f599ef3cc37bb8b40ea926f97188ac4e1de694f`。再取回 `origin/dev` 到 `bc4839f69c130f21815aeb50555676d946c53f7b` 時核對兩側無本卡重疊變更，未重寫發布歷史。
+- 分支 `codex/ux5-compliance-dev-5` 由正常同步的 `origin/dev` 建立，原基準 `2f599ef3cc37bb8b40ea926f97188ac4e1de694f`。接回 #289 後的 merge base 為 `803c4849df6377d85bd72237982c73816184b67b`，保留已發布歷史。
 - [DEV-4 #214](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/214) 的 `21af4727eeada451f1601af061d8663889d89f18` 與 base 比對 `longhao_platform/store.py`、`modules/compliance/service.py`、[測試](test_ux5_command_receipts.py)、[紀錄](ux5-command-receipts.md)及[收據契約提案](../../../database/proposals/ux-v5/compliance/command-receipt-contract.md) 五檔均無差異。
 - 首輪接回 `90644c8607cff3a3149f3f21bb44103be5f5e9fc`，原工作樹與遠端一致，無追蹤檔修改。Supervisor 已納入兩個舊套件。首輪實作與測試 head `b3db6bf204ca4a3ef3bb15f543ce06a9475bc0a1`。各輪補本文後的完整候選 SHA 見 PR head 及本卡 handoff。
 - Owner 為 Codex，提交訊息含 `LLM-Agent: codex`。共用 Git 設定的作者與提交者顯示為 Claude2。保留實際歷史，由 Codex2 依最終候選作者、提交訊息與原生准入核對獨審資格。
 - 改動在 [api.ts](../../../apps/admin/src/features/compliance/api.ts)、[forms.tsx](../../../apps/admin/src/features/compliance/forms.tsx)、[Materials.tsx](../../../apps/admin/src/features/compliance/Materials.tsx)、[Policies.tsx](../../../apps/admin/src/features/compliance/Policies.tsx)、[收據專項](ux5-receipt-consumer.test.mjs)、[命令恢復](ux5-command-recovery.test.mjs)、[撤回影響](ux5-withdrawal-impact.test.mjs)與本文。無後端、權限、共享畫面、樣式、鎖檔、migration 或設定變更。
+
+## PR #293 同步共用身分載入修正
+
+[舊候選 `f298bd61a912b7146c3c1201c9e9ffe6511670b7`](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/293) 以 `2f599ef3cc37bb8b40ea926f97188ac4e1de694f` 為基準。Codex2 於 2026-12-20 04:56:22 UTC 通過該版獨審。[run 50582989344](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50582989344) 的資料庫與契約文件工作均通過，[ux5-uat 第 17 步](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50582989344/job/156080041554) 在同一 SHA 的 S08.1 失敗，退出 1。該 job 的 Node 與 DOM 測試 1,402 過、零略過。
+
+| 觸發與依據 | 舊版重現 | 同步及驗證 |
+|---|---|---|
+| S08.1 首次進入發布清單，模組先就緒，工作身分尚未載入 | [artifact 17348628110](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50582989344/artifacts/17348628110) 的 `delivery/delivery.json` 在 1280 寬記錄 `publication interaction`，2 讀、0 寫，未完成第一步。1440、1600 各 6 讀通過。下述比對證實首筆為匿名 401 | `App.tsx` 先掛載 `screens/research.tsx::PublicationScreen`，`useViewState` 呼叫 `FetchM08Api.listPublications`。`authorizedFetch(null)` 沒有使用者身分。[delivery.mjs 的 visit](../../../tests/e2e/ux5_uat/delivery.mjs) 依 URL 取首個回應並檢查所選身分。採用 [#289](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/289) 已整合的身分等待修正，保留原探測及授權要求 |
+| [身分回歸](../analytics/ux5-identity-readiness.test.mjs) 使用正式 App、jsdom 與合成 HTTP | 對原基準及舊候選分別執行下列命令，各 0 過、10 敗、0 略過，退出 1。發布清單等待時實際發出未帶身分的 GET，工作清單等待時顯示錯誤的載入狀態。另在兩版控制回應順序，先取得身分僅 1 筆已授權 GET，延後身分則先匿名、再以所選身分讀取 | 舊候選與 `d4525bf5cbbc57534201f7051b04a41d9986dcd2` 的 `git merge-tree --write-tree HEAD origin/dev` 結果 `e7b2aa61976a0bb16ee7685e75eb15f89ffa740c` 匯出後同案 10 過，退出 0。等待期間零業務請求，取得身分後才讀取，拒讀、重試與換人均覆蓋 |
+
+**首筆回應比對。** 下載上述 zip，`delivery/receipt.json` 的 SHA-256 為 `3135689ac9c16a2eefd7f10ecece2f37942b4b8d0f22a458b2ba7303f2cc41a3`，與日誌一致。用 [run.environment()](../../../tests/e2e/ux5_uat/run.py) 和 FastAPI `TestClient(create_app())` 在行程內匿名 GET `/api/v1/publications?limit=50`，得 `401 AUTHENTICATION_REQUIRED`。依 `observe_http` 組合 method、path、status、body，actor、actor_id、etag 為 null。以 `delivery/delivery-world.json` 的 `http[0].correlation` 對齊 correlation 及 body.correlation_id，`receipt.canonical(record)` 等於 `http[0].sha256` 的 `1e7e90a99a8ef9419ec2d774d82d88d2ee4aee9c32daf4abed1340b5f91d03c9`，退出 0。未啟動服務或瀏覽器。
+
+```bash
+set -e -o pipefail
+testfile=tests/modules/analytics/ux5-identity-readiness.test.mjs
+for ref in 2f599ef3cc37bb8b40ea926f97188ac4e1de694f f298bd61a912b7146c3c1201c9e9ffe6511670b7 HEAD; do
+  previous=$(mktemp -d)
+  git archive "$ref" apps/admin | tar -x -C "$previous"
+  ln -s "$PWD/apps/admin/node_modules" "$previous/apps/admin/node_modules"
+  mkdir -p "$previous/tests/modules/analytics"
+  git show "3d12389022f686350618fd5f19bc7afb23fd6c5c:$testfile" > "$previous/$testfile"
+  code=0
+  (cd "$previous" && node --test --test-reporter=spec "$testfile") || code=$?
+  echo "$ref exit=$code"
+  if [ "$ref" = HEAD ]; then test "$code" = 0; else test "$code" = 1; fi
+done
+```
+
+`ux5-uat` 直接簽出 PR head。為納入上述修正，於任務分支執行 `git merge origin/dev`，新基準 `803c4849df6377d85bd72237982c73816184b67b`，合併提交 `c1c4fbe259a7ab75391000020d66c7d004f96f58`。合併前後核對八個任務檔案完全相同。後續只補本文，與新基準的 PR 差異仍限原八檔。未自行修改共用 App、測試、後端、權限或工作流程。下表為合併提交的本機檢查，最終候選 SHA 由本卡 handoff 與 PR head 對照。
+
+| 命令與環境 | 結果 |
+|---|---|
+| 用 `git archive` 匯出合併提交的 `apps/admin` 與下列測試，沿用「第二輪退修與驗證」的相依套件、TypeScript 與 Vite 命令。Node 22.23.5，`node --test --test-concurrency=2 --test-reporter=spec apps/admin/tests/foundation.test.mjs tests/modules/analytics/ux5-identity-readiness.test.mjs tests/modules/{compliance,publication,legendflow_delivery}/ux5-*.test.mjs` | 型別、建置均通過，主檔 `index-CLY3rT7S.js` 有大於 500 kB 提示。326 過、0 敗、0 略過，含法遵 150、foundation 107、身分 10、發布與交付 59。均退出 0 |
+| 文末法遵 pytest、DEV-4 互通命令，另用相同 Python 3.12.3 與 pytest 參數執行 `tests/e2e/ux5_uat/test_delivery.py::test_delivery_read_boundary tests/e2e/ux5_uat/test_delivery.py::test_mounted_delivery_app` | 舊候選與合併提交分別為法遵 39 過、S08.1 離線 2 過、DEV-4 記憶體收據與當前投影 11／11，零略過，均退出 0。既有 OpenTelemetry、Starlette 棄用及 Node 實驗性型別轉換提示 |
+| 文末契約、文件、公開倉庫及 Git 差異檢查 | 均退出 0。240 個操作、407 個 schema、64 個事件。`git diff --exit-code` 核對 DEV-4 五檔與 `21af4727` 一致，身分修正與 `3d123890` 一致，並核對法遵實作與測試和 `f298bd61` 一致 |
+| 同候選獨審、CI 及合併 | 新 SHA 交 Codex2 重新獨審，由 GitHub bus 記錄同版 CI 與合併。上述離線結果未驗 Chrome。查原 HTTP、可信身分投影、共享契約、持久化及整頁營運驗收仍交 UX5-COMPLIANCE，見下文「HTTP 模擬範圍與母卡接回」 |
 
 ## PR #293 第三輪退修與驗證
 
