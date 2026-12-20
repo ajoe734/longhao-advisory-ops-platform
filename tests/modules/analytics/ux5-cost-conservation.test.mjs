@@ -1,5 +1,6 @@
 // The shipped App, authenticated UI-21 and UI-30 forms, with synthetic GET responses only.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -48,7 +49,7 @@ function statement(amount = "10", total = "50") {
   };
 }
 
-async function mount(t, data, route = "/crm/funnel", metrics = []) {
+async function mount(t, data, route = "/crm/funnel", metrics = [], snapshot) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/?as=finance-operator#" + route, runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -62,6 +63,14 @@ async function mount(t, data, route = "/crm/funnel", metrics = []) {
     if (pathname.endsWith("/revenue-runs")) return Response.json({ items: [], next_cursor: null });
     const actor = identities.find(i => i.authorization === new Headers(init.headers).get("Authorization"))?.key;
     const params = Object.fromEntries(searchParams);
+    if (snapshot && params.mode === "mock_reconciliation") {
+      if (pathname.endsWith("/metrics")) return Response.json(snapshot.overview);
+      if (pathname.endsWith("/records")) return Response.json(snapshot.records);
+      if (pathname.endsWith("/service-economics")) {
+        await snapshot.waitForFinance;
+        return Response.json(snapshot.economics);
+      }
+    }
     const envelope = { mode: params.mode, metric_version: "ux4-kpi-v2",
       period: { start: params.period_start, end: params.period_end, timezone: "Asia/Taipei", as_of: cutoff } };
     if (pathname.endsWith("/metrics")) return Response.json({ ...envelope, can_view_economics: actor === "finance-operator", metrics: actor === "finance-operator" ? metrics : [] });
@@ -78,6 +87,13 @@ async function mount(t, data, route = "/crm/funnel", metrics = []) {
   const button = name => [...window.document.querySelectorAll(".analytics button")].find(b => b.textContent === name);
   await until(() => find(".analytics-economics table"));
   assert.deepEqual(reads, [["finance-operator", cutoff]]);
+  if (snapshot) {
+    const select = find(".analytics select");
+    select.value = "mock_reconciliation";
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await delay(0);
+    button("套用").click();
+  }
   return { window, find, cells, button, reads };
 }
 
@@ -290,4 +306,66 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     assert.match(v.find(".analytics table").textContent, /成本來源不一致/);
     assert.deepEqual(v.cells("總服務成本"), ["—"]);
   });
+}
+
+const finance = JSON.parse(execFileSync("python3", ["tests/modules/analytics/test_ux5_snapshot_consistency.py"], {
+  cwd: new URL("../../../", import.meta.url), env: { ...process.env, PYTHONPATH: ".:apps/api/src" },
+  input: "", encoding: "utf8",
+}))["finance-operator"];
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const count of [2, null]) {
+    test(route + " omitted chain with observations " + count, async t => {
+      const data = statement();
+      data.chains.shift();
+      const metric = costMetric("4995", "2497.5");
+      metric.observations = metric.groups[0].observations = count;
+      const v = await mount(t, data, route, [metric]);
+      assert.doesNotMatch(v.find(".analytics table").textContent, /2,497\.5 元/);
+      assert.match(v.find(".analytics table").textContent, /成本來源不一致/);
+      assert.deepEqual(v.cells("總服務成本"), ["—", "—", "—"]);
+      assert.deepEqual(v.cells("服務貢獻"), Array(3).fill("不可計算"));
+      assert.deepEqual(v.cells("已認列收入"), ["0", "0", "0"]);
+      Object.assign(metric.groups[0], { numerator: "50", value: "25" });
+      v.button("重新核對成本").click();
+      await until(() => v.find(".analytics table")?.textContent.includes("25 元") && v.find(".analytics-economics table"));
+      assert.deepEqual(v.cells("總服務成本"), ["50", "0", "0"]);
+    });
+  }
+
+  for (const late of [false, true]) {
+    for (const source of ["revised", "original", "otherVersion"]) {
+      test(route + " aggregate gap with " + source + " records, late finance " + late, async t => {
+        const snapshot = structuredClone(finance.otherVersion);
+        snapshot.economics.total_cost = "800.02";
+        snapshot.records = finance[source].records;
+        const gate = Promise.withResolvers();
+        if (late) snapshot.waitForFinance = gate.promise;
+        const v = await mount(t, statement(), route, [], snapshot);
+        const guided = () => [...v.window.document.querySelectorAll(".analytics li")]
+          .find(li => li.textContent.includes("guided_member"))?.querySelector("button");
+        const gap = () => v.find(".analytics-economics p")?.textContent.includes("全體 · 總服務成本");
+        const drill = () => v.find(".analytics-drill tbody");
+        await until(() => guided() && (late || gap()));
+        guided().click();
+        if (late) await until(drill);
+        gate.resolve();
+        await until(() => gap() && (drill() || v.button("重新核對成本")));
+        assert.equal(v.cells("已認列收入")[0], "5,800");
+        assert.equal(v.cells("服務貢獻")[0], "不可計算");
+        if (source === "otherVersion") {
+          assert.match(drill().textContent, /313\.33 \/ 2.*labor-v7/);
+          return;
+        }
+        assert.equal(drill()?.textContent, undefined);
+        assert.ok(!guided());
+        Object.assign(snapshot, finance.revised);
+        v.button("重新核對成本").click();
+        await until(() => guided() && v.find(".analytics table")?.textContent.includes("161.665 元"));
+        guided().click();
+        await until(drill);
+        assert.match(drill().textContent, /323\.33 \/ 2.*labor-v7/);
+      });
+    }
+  }
 }

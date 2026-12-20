@@ -57,3 +57,10 @@ git diff --check origin/dev...HEAD
 ```
 
 未啟動瀏覽器、伺服器或 PG，未操作外部系統。新候選獨審、必要 CI、合併由既有流程追蹤。UX5-KPI 外驗與正式成本政策 TBD 維持原卡。
+
+## PR #308 第二輪退修（Codex）
+
+dev `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`，相鄰候選 `5cdc1fe5f69e32119dce96fd41c3d870358ab412` → `69bd0ac58db52b6e312926badc70a9a790971220`。前輪單筆群組等案例保留。Node v22.23.5 正式 App/jsdom，僅合成 GET。修前 `node --test --test-name-pattern='omitted chain|aggregate gap' tests/modules/analytics/ux5-cost-conservation.test.mjs` 4 過、12 敗、0 略過，退出 1。
+
+1. 兩入口省略 online_model，五類各 10，觀測 2 或 null。costConflict 依筆數跳過 checkCosts 已累加的分攤，4 例仍顯示 2,497.5 元。service.py 的 summarize 加總分子，economics 與 module_facts.py 的 _unit_cost 使用同一分攤。完整清冊應按已知鏈比對，保留 unavailable 收入缺口的獨立多筆觀測，不補列。
+2. workbench_fixtures 的 otherVersion 總表改為 800.02，分攤 800.01。usePeriod 依 checked 跳過已有 chainTotals 的 costConflict，AnalyticsComparison.Source 仍允許開啟。兩入口、財務先到或後到，revised 分子 323.33 或 original 舊單據均顯示（8 敗），合法 313.33 與 labor-v7 均通過。應保留 mismatch 欄位並繼續核對明細，僅阻擋衝突成本，重讀可恢復。
