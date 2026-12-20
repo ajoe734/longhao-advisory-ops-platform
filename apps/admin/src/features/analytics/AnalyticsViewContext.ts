@@ -1,4 +1,4 @@
-import { createContext, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { createContext, useLayoutEffect, useRef, useState } from "react";
 import { currentPath } from "../../platform";
 import { allCohorts, cohortView, readableGroups } from "./AnalyticsCohortFilter";
 import type { Metrics, Query, Selection } from "./AnalyticsWorkbench";
@@ -10,7 +10,7 @@ export type View = {
   filter: typeof allCohorts;
   analysis?: Drill;
   baseline?: Drill;
-  focus?: string;
+  returnTo?: { target: string; top: number };
 };
 
 // App creates a new authorizedFetch on every identity transition, including A → B → A.
@@ -42,24 +42,45 @@ export function restoreDrill(data: Metrics | undefined, drill: Drill | undefined
   return { metric, group: drill.group, offset: drill.offset };
 }
 
-// Consume the previous visit's target only on this return. Any new interaction
-// cancels delayed focus, even if the newly focused control is later removed.
-export function useReturnFocus(view: View) {
-  const pending = useRef(view.focus);
+// Only the matching link in the fresh, authorized render receives this ref.
+// Consume even a missing target once the layout settles, so a retry cannot revive it.
+export function useSourceReturn(view: View, settled: boolean) {
+  const [destination] = useState(view.returnTo);
+  const link = useRef<HTMLAnchorElement>(null);
+  const cancelled = useRef(false);
   useLayoutEffect(() => {
-    view.focus = undefined;
-    const cancel = () => { pending.current = undefined; };
-    if (document.activeElement !== document.body) cancel();
-    document.addEventListener("focusin", cancel);
-    document.addEventListener("pointerdown", cancel);
-    return () => {
-      document.removeEventListener("focusin", cancel);
-      document.removeEventListener("pointerdown", cancel);
-    };
-  }, [view]);
-  return pending;
+    if (view.returnTo === destination) view.returnTo = undefined;
+    if (!destination || cancelled.current) return;
+    if (document.activeElement !== document.body) {
+      cancelled.current = true;
+      return;
+    }
+    if (!settled) {
+      const controller = new AbortController();
+      const cancel = () => {
+        cancelled.current = true;
+        controller.abort();
+      };
+      const options = { signal: controller.signal, passive: true };
+      for (const name of ["focusin", "pointerdown", "keydown", "wheel", "touchstart"]) {
+        document.addEventListener(name, cancel, options);
+      }
+      window.addEventListener("scroll", cancel, options);
+      return () => controller.abort();
+    }
+    cancelled.current = true;
+    const anchor = link.current;
+    if (!anchor) return;
+    const details = anchor.closest("details");
+    if (details) details.open = true;
+    anchor.focus({ preventScroll: true });
+    const height = (document.scrollingElement ?? document.documentElement).scrollHeight;
+    const bottom = height ? Math.max(0, height - window.innerHeight) : destination.top;
+    window.scrollTo({ top: Math.min(destination.top, bottom), behavior: "instant" });
+  }, [destination, settled, view]);
+  return { target: destination?.target, link };
 }
 
 export const SourceNavigation = createContext<{
-  side: Side; view: View; pending: RefObject<string | undefined>;
+  side: Side; view: View; restore: ReturnType<typeof useSourceReturn>;
 } | null>(null);

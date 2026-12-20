@@ -1,6 +1,6 @@
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
-import { restoreDrill, SourceNavigation, useEntry, useReturnFocus, type Side, type View } from "./AnalyticsViewContext";
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { restoreDrill, SourceNavigation, useEntry, useSourceReturn, type Side, type View } from "./AnalyticsViewContext";
+import { useContext, useEffect, useLayoutEffect, useMemo, useState, type FormEvent } from "react";
 import { AnalyticsComparison, MetricRows, amount, Gaps, isAmount, labels, trusted } from "./AnalyticsComparison";
 import { AnalyticsDataGaps, PeriodHeading } from "./AnalyticsDataGaps";
 import "./analytics.css";
@@ -219,20 +219,12 @@ function Status<T>({ result, onRetry }: { result: Load<T>; onRetry: () => void }
 
 function SourceRef({ source, record }: { source: Source; record?: string }) {
   const navigation = useContext(SourceNavigation);
-  const ref = useRef<HTMLAnchorElement>(null);
-  const target = JSON.stringify([navigation?.side, record, sourceKey(source), source.link]);
-  useLayoutEffect(() => {
-    if (!navigation || navigation.pending.current !== target || !ref.current) return;
-    navigation.pending.current = undefined;
-    if (document.activeElement !== document.body) return;
-    const details = ref.current.closest("details");
-    if (details) details.open = true;
-    ref.current.focus();
-  }, [navigation, target]);
+  const target = JSON.stringify([navigation?.side, record, sourceKey(source), source.version, source.link]);
+  const ref = navigation?.restore.target === target ? navigation.restore.link : undefined;
   return <>{source.module} {source.resource}{" "}
     {source.link ? <a ref={ref} href={"#" + source.link} onClick={event => {
-      if (navigation && event.currentTarget === document.activeElement && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-        navigation.view.focus = target;
+      if (navigation && !event.defaultPrevented && event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        navigation.view.returnTo = { target, top: window.scrollY };
       }
     }}>{source.id}</a> : <code>{source.id}</code>}
     {" · "}{time.format(new Date(source.at))}{" · "}{source.version}</>;
@@ -429,8 +421,13 @@ function PeriodDetails({ view, reload, label }: { view: PeriodResult; reload: ()
   </div>;
 }
 
+function layoutSettled(period: PeriodResult) {
+  return period.result.kind !== "loading" &&
+    (!period.selection || period.drill.result.kind !== "loading") &&
+    (!period.column?.data.can_view_economics || period.economicsResult.kind !== "loading");
+}
+
 function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: typeof fetch; query: Query; reload: () => void }) {
-  const pending = useReturnFocus(saved);
   const [filter, setFilter] = useState(saved.filter);
   const analysis = usePeriod(fetcher, query.analysis, true, saved, "analysis");
   const current = analysis.column;
@@ -438,12 +435,14 @@ function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: type
   // to it, even when the response uses an equivalent timezone offset.
   const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!current, saved, "baseline", current?.data);
   const previous = baseline.column;
+  const restore = useSourceReturn(saved, layoutSettled(analysis) &&
+    (!current || !query.baseline || layoutSettled(baseline)));
   const view = cohortView(filter, ...(current ? [current.data] : []), ...(previous ? [previous.data] : []));
   useLayoutEffect(() => {
     if (analysis.result.kind === "error") {
       saved.filter = allCohorts;
       saved.baseline = undefined;
-      saved.focus = undefined;
+      saved.returnTo = undefined;
     }
     if (!current || (query.baseline && baseline.result.kind === "loading")) return;
     if ((filter.source && !view.options.source.has(filter.source)) ||
@@ -477,10 +476,10 @@ function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: type
     {previous ? <AnalyticsComparison analysis={current} baseline={previous} view={view} />
       : <MetricRows {...current} view={view} />}
     <div className={previous ? "analytics-periods" : undefined}>
-      <SourceNavigation.Provider value={{ side: "analysis", view: saved, pending }}>
+      <SourceNavigation.Provider value={{ side: "analysis", view: saved, restore }}>
         <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload} />
       </SourceNavigation.Provider>
-      {previous && <SourceNavigation.Provider value={{ side: "baseline", view: saved, pending }}>
+      {previous && <SourceNavigation.Provider value={{ side: "baseline", view: saved, restore }}>
         <PeriodDetails view={baseline} label="基準期間" reload={reload} />
       </SourceNavigation.Provider>}
     </div>
@@ -513,7 +512,7 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
     saved.filter = allCohorts;
     saved.analysis = undefined;
     saved.baseline = undefined;
-    saved.focus = undefined;
+    saved.returnTo = undefined;
     setGeneration(n => n + 1);
   }
   function submit(event: FormEvent) {
