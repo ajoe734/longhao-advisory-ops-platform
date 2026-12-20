@@ -1,4 +1,4 @@
-"""UX5-PROFILE W01. The proposed GET is mounted only in isolated tests."""
+"""UX5-PROFILE W01. Normal router coexistence and isolated queue contract checks."""
 from dataclasses import replace
 from uuid import uuid4
 
@@ -40,13 +40,22 @@ def test_controller_exposes_existing_queue_without_command_headers(m01, operator
     assert set(result.headers) == {"X-Correlation-Id"}
 
 
-def test_normal_router_does_not_mount_proposed_get(m01, operator):
+def test_normal_router_serves_registration_queue_and_detail(m01, operator):
     app = FastAPI()
     app.include_router(http.create_fastapi_router(m01["service"], lambda _: operator), prefix="/api/v1")
     with TestClient(app) as client:
-        assert client.get(URL).status_code == 404
-        receive(m01, FIRST)
-        assert client.get(f"{URL}/{FIRST}").status_code == 200
+        empty = client.get(URL)
+        assert empty.status_code == 200
+        assert empty.json() == {"items": [], "next_cursor": None, "as_of": wire_time(NOW)}
+
+        received = receive(m01, FIRST)
+        page = client.get(URL)
+        assert page.status_code == 200
+        [row] = page.json()["items"]
+        assert row["id"] == FIRST
+        detail = client.get(f"{URL}/{row['id']}")
+        assert detail.status_code == 200
+        assert detail.json()["event_id"] == row["event_id"] == received["event_id"]
 
 
 @pytest.fixture(scope="module")

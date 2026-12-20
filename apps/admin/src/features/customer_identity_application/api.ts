@@ -1,4 +1,4 @@
-import type { ApiProblem, Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page, RegistrationCorrectionRequest } from "./types";
+import type { ApiProblem, Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page, RegistrationCorrectionRequest, RegistrationPage, RegistrationQuery } from "./types";
 
 export class M01ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -169,6 +169,7 @@ export interface M01Api {
   listCustomers(params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<Customer>>;
   getCustomer(customerId: string): Promise<Versioned<Customer>>;
   getCustomer360(customerId: string): Promise<Versioned<Customer360>>;
+  listLegendFlowRegistrations(params?: RegistrationQuery): Promise<RegistrationPage>;
   getLegendFlowRegistration(registrationId: string): Promise<Versioned<LegendFlowRegistration>>;
   requestLegendFlowCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<CorrectionResult>;
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Customer>>;
@@ -236,6 +237,13 @@ export class FetchM01Api implements M01Api {
     const result = await this.versioned<Customer360>(`/customers/${encodeURIComponent(customerId)}/360`);
     this.customer = result.value.customer;
     return result;
+  }
+  // Stateless page reads. Propagate conflicts so callers can clear displayed
+  // pages before restarting, and never turn a failed read into an empty page.
+  listLegendFlowRegistrations({ state, customerId, hasOpenCorrection, cursor, limit }: RegistrationQuery = {}) {
+    return this.query<RegistrationPage>("/legendflow/registrations", {
+      state, customerId, has_open_correction: hasOpenCorrection, cursor, limit,
+    });
   }
   async getLegendFlowRegistration(registrationId: string) {
     const path = `/legendflow/registrations/${encodeURIComponent(registrationId.toLowerCase())}`;
