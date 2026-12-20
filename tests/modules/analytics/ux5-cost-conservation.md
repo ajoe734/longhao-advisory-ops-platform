@@ -195,3 +195,20 @@ node --test --test-name-pattern='omitted guided' tests/modules/analytics/ux5-cos
 定稿沿用上節四項命令，均退出 0。analytics ux5 全套 382 過、0 敗、0 略過，涵蓋 10/999、零與缺值、獨立多筆 153.33、暫估、重複列、非成本下鑽與身分隔離。另跑專測 202 過、0 敗、0 略過，1,205 份回應經 test_ux5_snapshot_consistency.py 驗證均符合 OpenAPI。兩份 tsconfig 的 tsc 與 Vite 8.3.8 write:false、git diff --check 均通過。
 
 origin/dev 499bd658389fab981535ce327860f20e2c9b5293 未改 analytics，沿用共同基準。最後提交僅補本文件，完整 SHA 依本文開頭指令及 handoff 核對。無契約、migration、權限、視覺或正式設定變更。依 VM 限制未跑服務、瀏覽器、PG 或外部驗收。待 Codex 同 SHA 獨審、必要 CI 與合併，正式資料與營運驗收仍由 UX5-KPI 接回。
+
+## PR #308｜Codex 退修後的分子、下鑽與父值核對
+
+共同 dev `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。相鄰候選 `5360f4017f8845868e6010fd923cca716bd55522` → `6ebdd87619d4e242e671ea93b8f689123220ec7a`。本輪測試提交 `8c6fdaff615228b1ea2661236a9b0349e5a58954` 保留後者的正式 App。Node v22.23.5，沿用 mount、finance.otherVersion 與 AnalyticsService.records 產生的 allCosts，在 jsdom 操作 /crm/funnel 與 /finance/revenue，僅模擬合成 GET。
+
+```sh
+node --test --test-name-pattern='omitted guided (313\.332|4995\.001|-100)|page bound|parent bound' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-name-pattern='omitted guided|parent bound' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```
+
+第一行修前 4 過、58 敗、0 略過，退出 1。摘要與父值提交 `eeb972fe56f8150efb7888e44328524bf2e5b96a` 跑第二行 58 過、0 敗、0 略過，退出 0。實作定稿 `11ab7481d6929e20e06ed00cbcd93629edf22a1a` 重跑第一行 62 過、0 敗、0 略過，退出 0。
+
+| 退修項與修前 DOM | 正式依據與 AnalyticsWorkbench.tsx 的 costConflict 修後結果 |
+| --- | --- |
+| 1．缺親帶收入與財務列，標準組缺席或 unavailable，觀測 2 或 null。313.332、4995.001、-100 被 costCents 轉成 null 後略過上限，仍見 156.666、2,497.5005、-50 元，24 敗 | module_facts.py 的分鏈分攤及 service.py 的 summarize 使用非負整分。完整組有數字卻無法轉成非負整分時拒算。完整組小計亦受核實總額限制。重讀 313.33 / 2 恢復 156.665 元與認列 2,400，缺總額仍為破折號。 |
+| 2．點查看每戶服務成本來源，財務先到或晚到。null 或 other 的 4995、323.33（頁計 810.01）、負值或非整分仍列已納入。複製親帶並改 id，三鏈頁與只列兩筆親帶的頁面均放行，32 敗 | OpenAPI AnalyticsRecord.group 可空，AnalyticsService.records 在分頁前按權限篩選。usePeriod 傳入當頁後只加總 observed，拒絕無效分子，已知鏈另核對累計。626.66 雖低於 800.01 仍超親帶 313.33。未知鏈不推定歸屬，分頁只驗上限。診斷列 4 例前後皆過。拒算時遮蔽明細、總成本與貢獻，保留認列 5,800。重讀三鏈恢復 labor-v7、800.01 與 4,999.99。 |
+| 3．complete 且 groups 為空，AnalyticsComparison.tsx 的 MetricRows / Value 顯示 4995 / 5 的 999 元，2 敗 | 完整父值單獨檢查分子與核實總額，不與分組重複累加。拒算後重讀 800.01 / 5 可見 160.002 元與貢獻 4,999.99。segmented 父欄維持缺值語義。 |
