@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useDraft } from "../../shell/drafts";
 import { addDays, idempotencyKey } from "../../shell/runtime";
 import { CaseDecision, getCaseWithClosure } from "../service_cases/CaseDetail";
 import { M13ApiError } from "../service_cases/api";
@@ -133,9 +134,59 @@ const DELIVERY = {
   failed: "送出失敗", unknown: "結果待查", cancelled: "已取消", expired: "已過期",
 };
 
-function usePager(): Pager {
+type Edits = Record<string, Record<string, string>>;
+
+// Keep unsent controls above the loading/error branches. Only opted-in forms
+// participate, and workflow rows must still refer to the same review target.
+function useWorkspaceDrafts(key: string, snapshot: Snapshot | null) {
+  const [saved, save] = useDraft(key);
+  const fieldset = useRef<HTMLFieldSetElement>(null);
+  const item = snapshot?.caseRow.value;
+  const owner = JSON.stringify([item?.tenant_id, item?.customer_id, item?.id]);
+  const edits = useMemo<Edits>(() => {
+    const stored = saved && JSON.parse(saved);
+    return stored && stored.owner === owner ? stored.edits : {};
+  }, [saved, owner]);
+
+  function persist(next: Edits) {
+    save(Object.keys(next).length ? JSON.stringify({ owner, edits: next }) : "");
+  }
+
+  function capture(submitted?: string) {
+    if (!fieldset.current || fieldset.current.disabled) return;
+    const next = { ...edits };
+    for (const form of fieldset.current.querySelectorAll<HTMLFormElement>("form[data-draft]")) {
+      const purpose = form.dataset.draft!;
+      delete next[purpose];
+      if (purpose === submitted) continue;
+      const values: Record<string, string> = {};
+      for (const [name, value] of new FormData(form)) {
+        const control = form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+        const initial = "options" in control ? control.dataset.initial ?? control.options[0]?.value : control.defaultValue;
+        if (typeof value === "string" && value !== initial) values[name] = value;
+      }
+      if (Object.keys(values).length) next[purpose] = values;
+    }
+    persist(next);
+  }
+
+  useLayoutEffect(() => {
+    // Restore once per read. Never overwrite a live edit on a keystroke.
+    if (!snapshot || !fieldset.current) return;
+    for (const form of fieldset.current.querySelectorAll<HTMLFormElement>("form[data-draft]")) {
+      for (const [name, value] of Object.entries(edits[form.dataset.draft!] ?? {})) {
+        const control = form.elements.namedItem(name);
+        if (control && "value" in control) control.value = value;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot]);
+  return { fieldset, capture, edits };
+}
+
+function usePager(beforePage: () => void): Pager {
   const [position, setPosition] = useState<PagePosition>({});
-  return { position, first: () => setPosition({}), next: (cursor, asOf) => setPosition({ cursor, asOf }) };
+  return { position, first: () => { beforePage(); setPosition({}); }, next: (cursor, asOf) => { beforePage(); setPosition({ cursor, asOf }); } };
 }
 
 function TimelinePaging({ label, next, asOf, pager }: { label: string; next: string | null; asOf: string; pager: Pager }) {
@@ -178,11 +229,12 @@ export function ServiceFulfillmentWorkbench(props: WorkbenchProps) {
 function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session: Session }) {
   const transport = useMemo(() => workspaceFetch(fetcher), [fetcher]);
   const api = useMemo(() => new ServiceWorkspaceApi(transport), [transport]);
-  const contactPager = usePager();
-  const workflowPager = usePager();
-  const fulfillmentPager = usePager();
   const [revision, setRevision] = useState(0);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const drafts = useWorkspaceDrafts(`service:${session.id}:${caseId}`, snapshot);
+  const contactPager = usePager(drafts.capture);
+  const workflowPager = usePager(drafts.capture);
+  const fulfillmentPager = usePager(drafts.capture);
   const [loadError, setLoadError] = useState("");
   const [result, setResult] = useState<Result>({});
   const [pending, setPending] = useState(() => session.pending.get(caseId));
@@ -263,6 +315,10 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
 
   const run: Execute = async (command, body) => {
     if (session.pending.has(caseId)) return;
+    // From here the original request belongs exclusively to session.pending.
+    drafts.capture(command.action === "approve_service_response_draft"
+      ? reviewKey(command.draftId, command.draftVersion)
+      : command.action === "send_service_response" ? dispatchKey(workflow) : command.action);
     update({ phase: "sending" });
     if (command.action === "approve_service_response_draft") {
       try {
@@ -304,7 +360,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
         {!blocked && <button onClick={() => retry(pending, snapshot)}>重送原請求</button>}
       </div>
     </aside>}
-    <fieldset className="ux-service-stack ux-service-fieldset" disabled={!!pending}>
+    <fieldset ref={drafts.fieldset} onChange={() => drafts.capture()} className="ux-service-stack ux-service-fieldset" disabled={!!pending}>
       <section className="panel ux-service-stack">
         <h3>跨通路受理</h3>
         {contacts.items.length > 0 ? <ul className="ux-service-channels">
@@ -314,7 +370,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
           </li>)}
         </ul> : <p>目前沒有附加互動。</p>}
         <TimelinePaging label="互動分頁" next={contacts.next_cursor} asOf={contacts.as_of} pager={contactPager} />
-        {item.allowed_actions.includes("add_case_interaction") && <InteractionForm submit={(body) => run({ action: "add_case_interaction" }, body)} />}
+        {item.allowed_actions.includes("add_case_interaction") && <InteractionForm initial={drafts.edits.add_case_interaction} submit={(body) => run({ action: "add_case_interaction" }, body)} />}
       </section>
       <CaseHandoff item={item}
         escalate={(body) => run({ action: "escalate_service_case" }, body)}
@@ -327,7 +383,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
           <p>契約服務 {row.contract_service_id}{row.report_version_id && `・研究版本 ${row.report_version_id}`}</p>
         </li>)}</ol> : <p>尚無履約紀錄。</p>}
         <TimelinePaging label="履約分頁" next={fulfillments.next_cursor} asOf={fulfillments.as_of} pager={fulfillmentPager} />
-        {item.allowed_actions.includes("record_service_fulfillment") && <FulfillmentForm item={item}
+        {item.allowed_actions.includes("record_service_fulfillment") && <FulfillmentForm item={item} initial={drafts.edits.record_service_fulfillment}
           submit={(body) => run({ action: "record_service_fulfillment" }, body)} />}
       </section>
       <ServiceCostEvidence api={api} serviceCase={item} />
@@ -343,10 +399,10 @@ function queueLabel(queue: string) {
   return { analyst: "合資格分析師", finance: "財會", compliance: "獨立法遵／申訴", technical: "資訊", service_supervisor: "客服主管" }[queue] ?? queue;
 }
 
-function InteractionForm({ submit }: { submit: (body: Record<string, unknown>) => void }) {
-  const [channel, setChannel] = useState("web");
-  const [direction, setDirection] = useState("inbound");
-  return <form className="ux-service-form" onSubmit={(event) => {
+function InteractionForm({ initial, submit }: { initial?: Record<string, string>; submit: (body: Record<string, unknown>) => void }) {
+  const [channel, setChannel] = useState(initial?.channel ?? "web");
+  const [direction, setDirection] = useState(initial?.direction ?? "inbound");
+  return <form data-draft="add_case_interaction" className="ux-service-form" onSubmit={(event) => {
     const value = formReader(event);
     submit({
       channel, direction, occurred_at: toUtc(value("occurred")),
@@ -355,10 +411,10 @@ function InteractionForm({ submit }: { submit: (body: Record<string, unknown>) =
       ...(value("consent") ? { recording_consent_evidence_id: value("consent") } : {}),
     });
   }}>
-    <label>沿用本案的通路<select value={channel} onChange={(event) => setChannel(event.target.value)}>
+    <label>沿用本案的通路<select name="channel" value={channel} onChange={(event) => setChannel(event.target.value)}>
       {Object.entries(CHANNELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
     </select></label>
-    <label>摘要可見範圍<select value={direction} onChange={(event) => setDirection(event.target.value)}>
+    <label>摘要可見範圍<select name="direction" value={direction} onChange={(event) => setDirection(event.target.value)}>
       <option value="inbound">客戶可見的來訊摘要</option><option value="internal">內部筆記</option>
     </select></label>
     <label>互動時間（本地）<input name="occurred" type="datetime-local" required /></label>
@@ -381,7 +437,7 @@ function CaseHandoff({ item, escalate, assign }: {
   if (!canEscalate && !canAssign) return null;
   return <section className="panel ux-service-stack">
     <h3>原案件交接</h3>
-    {canEscalate && <form className="ux-service-form" onSubmit={(event) => {
+    {canEscalate && <form data-draft="escalate_service_case" className="ux-service-form" onSubmit={(event) => {
       const value = formReader(event);
       escalate({
         target_queue: value("queue"), reason_code: value("reason"), due_at: toUtc(value("due")),
@@ -398,7 +454,7 @@ function CaseHandoff({ item, escalate, assign }: {
       <label>必要案情證據 ID<input name="context" required /></label>
       <button type="submit">交接原案件</button>
     </form>}
-    {canAssign && (!specialist || item.handoff_queue) && <form className="ux-service-form" onSubmit={(event) => {
+    {canAssign && (!specialist || item.handoff_queue) && <form data-draft="assign_service_case" className="ux-service-form" onSubmit={(event) => {
       const value = formReader(event);
       assign({ assignee_id: value("handler"), reason_code: value("reason") });
     }}>
@@ -412,11 +468,10 @@ function CaseHandoff({ item, escalate, assign }: {
   </section>;
 }
 
-function FulfillmentForm({ item, submit }: { item: ServiceWorkspaceCase; submit: (body: Record<string, unknown>) => void }) {
-  const [outcome, setOutcome] = useState<keyof typeof OUTCOME>(
-    item.category === "research_question" ? "research_explained" : "request_addressed",
-  );
-  return <form className="ux-service-form" onSubmit={(event) => {
+function FulfillmentForm({ item, initial, submit }: { initial?: Record<string, string>; item: ServiceWorkspaceCase; submit: (body: Record<string, unknown>) => void }) {
+  const defaultOutcome = item.category === "research_question" ? "research_explained" : "request_addressed";
+  const [outcome, setOutcome] = useState(initial?.outcome ?? defaultOutcome);
+  return <form data-draft="record_service_fulfillment" className="ux-service-form" onSubmit={(event) => {
     const value = formReader(event);
     submit({
       occurred_at: toUtc(value("occurred")), minutes_spent: Number(value("minutes")), outcome,
@@ -425,7 +480,7 @@ function FulfillmentForm({ item, submit }: { item: ServiceWorkspaceCase; submit:
   }}>
     <label>實際完成時間（本地）<input name="occurred" type="datetime-local" required /></label>
     <label>實際分鐘數<input name="minutes" type="number" min={1} max={1440} step={1} required /></label>
-    <label>服務成果<select value={outcome} onChange={(event) => setOutcome(event.target.value as keyof typeof OUTCOME)}>
+    <label>服務成果<select name="outcome" data-initial={defaultOutcome} value={outcome} onChange={(event) => setOutcome(event.target.value as keyof typeof OUTCOME)}>
       {Object.entries(OUTCOME).filter(([key]) => key !== "research_explained" || item.category === "research_question")
         .map(([key, label]) => <option key={key} value={key}>{label}</option>)}
     </select></label>
@@ -434,6 +489,16 @@ function FulfillmentForm({ item, submit }: { item: ServiceWorkspaceCase; submit:
     <label>成果摘要<textarea name="summary" maxLength={2000} required /></label>
     <button type="submit">記錄實際履約</button>
   </form>;
+}
+
+function reviewKey(id: string, version: number) {
+  return JSON.stringify(["review", id, version]);
+}
+
+function dispatchKey(workflow: Snapshot["workflow"]) {
+  return JSON.stringify(["dispatch", ...workflow.items.flatMap(entry =>
+    "record_type" in entry && entry.record_type === "approval" && entry.approval.decision === "approve"
+      ? [[entry.approval.id, entry.approval.version]] : [])]);
 }
 
 function ResponseFlow({ api, item, workflow, pager, run }: {
@@ -474,7 +539,7 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
   const canSend = item.allowed_actions.includes("send_service_response");
   return <section className="panel ux-service-stack">
     <h3>回覆草稿、覆核與回執</h3>
-    {item.allowed_actions.includes("draft_service_response") && <form className="ux-service-form" onSubmit={(event) => {
+    {item.allowed_actions.includes("draft_service_response") && <form data-draft="draft_service_response" className="ux-service-form" onSubmit={(event) => {
       const value = formReader(event);
       const body = {
         knowledge_version: value("kb_version"), approved_source_refs: Object.freeze(value("refs").split(/[\s,]+/).filter(Boolean)),
@@ -493,7 +558,7 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
     {drafts.length > 0 && <ul>{drafts.map((draft) => <li key={draft.id}>
       <strong>草稿 {draft.id}</strong>
       <p>{draft.text ?? "需要合資格人工處理。"}</p>
-      {draft.allowed_actions.includes("approve_service_response_draft") && <form className="ux-service-form" onSubmit={(event) => {
+      {draft.allowed_actions.includes("approve_service_response_draft") && <form data-draft={reviewKey(draft.id, draft.version)} className="ux-service-form" onSubmit={(event) => {
         const value = formReader(event);
         const decision = value("decision");
         const reason = value("reason");
@@ -511,7 +576,7 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
         <button type="submit">記錄覆核</button>
       </form>}
     </li>)}</ul>}
-    {canSend && !!approvals.length && <form className="ux-service-form" onSubmit={(event) => {
+    {canSend && !!approvals.length && <form data-draft={dispatchKey(workflow)} className="ux-service-form" onSubmit={(event) => {
       const value = formReader(event);
       const approval = approvals.find((row) => row.id === value("approval"));
       if (!approval) return;
