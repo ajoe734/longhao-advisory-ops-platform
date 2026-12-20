@@ -142,3 +142,23 @@ PYTHONDONTWRITEBYTECODE=1 node --test --test-name-pattern='segmented coverage' t
 | 整體回歸 | 上文 A–E、G 及 J，設 PYTHONDONTWRITEBYTECODE=1。修正提交 A 98、B 645、C 105、D 33 過，定稿再跑 A 98 過。去重後 Node 848、Python 33 過。均退出 0，0 敗、0 略過。D 一則既有 Starlette 棄用警告。E、G 及 git diff --check 通過。 |
 
 本輪無 API、授權、視覺、政策、DB、migration 或正式設定變更。只用記憶體 App 與合成 GET，未啟動伺服器、瀏覽器或外部整合。待 Codex 新候選同版獨審、必要 CI 及合併。Windows 與營運驗收仍由 UX5-KPI 接回。
+
+## PR #316 · 完整覆蓋時已出現的組少一筆、父層少一戶
+
+Codex 獨審退回 `e718e78e1abdade9b3c68024b8fa251af01af699`。前輪 J 的整組缺席已通過，這次另核對組已出現和父層金額相等的情況。保留 DEV-12 與前述原基準。分支與 dev 的共同基準 `41d531f62959ae2294787298037381fa9c215176`。fetch 時 origin/dev 為 `8785c8f0a44722d51cb43800186da33454c21ae5`，新增變更未涉及 analytics，PR 可合併，未改寫或重排歷史。
+
+```bash
+# K，根目錄，Node v22.23.5、Python 3.12.3
+export PYTHONDONTWRITEBYTECODE=1
+node --test --test-name-pattern='exact coverage' tests/modules/analytics/ux5-cost-pagination.test.mjs
+```
+
+- 修前測試 `3298b822966ae14999c6732f8387c1c63a073d9d`，產品與退修版相同。K 退出 1，30 過、12 敗、0 略過。修正 `5833b853849edbf6720838fad36dce37b8909416` 原樣重跑 K 退出 0，42 過、0 敗、0 略過。
+- UI-21、UI-30 在 jsdom 掛正式 App。合成 GET 以 apps/api/src/modules/analytics/service.py 的 AnalyticsService.view、records、economics 和 summarize 產生資料，經 api/openapi.yaml 驗證。summarize 在 records 套用 detail_roles 前加總分母與計算筆數。兩頁同快照 offset 0、20，各 20 筆 observed，ID 非空互異且可歸屬。矛盾在測試配對摘要與明細時注入。
+- apps/admin/src/features/analytics/AnalyticsWorkbench.tsx 的 usePeriod → useCostEvidence → costConflict 只在既有 fullParent 成立時新增核等。保留未完整時已知數值上限、診斷排除、摘要物件隔離與重讀機制。未用授權 total、next_offset 或財務回應判斷完整。
+
+| 觸發與驗收 | 原因與修正 | K 修前 → 修後 |
+| --- | --- | --- |
+| segmented 唯一 complete 親帶組 40 筆、40 戶、99.99 元 | 原先遇到已出現的組就跳過，後續只擋筆數超額。改以每個 complete 組已知 observations 核對實際筆數，缺席仍檢查正額。 | 親帶 38 × 2.50 加 4.99，共 39 筆 40 戶，線上 1 筆 0.01，符合五類 100 元。原先 6 例仍可讀或收合後顯示 100，修後均拒算。40 筆親帶正常可讀。 |
+| complete 父層 groups=[]、40 筆、41 戶、16.40 元 | 原先只擋戶數超額。沿用 customerCount，父分母有效且每筆 observed 均有有效戶數才核等。 | 每筆 0.41 元 1 戶，合計 40 戶。原先 6 例仍可讀或收合後顯示 16.4，修後均拒算。正確 40 戶、40/41、父觀測未知、明細分母空字串均保留可讀。 |
+| 財務先到、晚到前收合及客服主管 | 雙入口兩角色沿用既有衝突狀態。 | 修後隱藏單價、來源和下鑽，財務保留已認列收入 5,800，總成本為破折號、貢獻不可計算。查資料缺口後仍拒算。重新核對成本發出第二次摘要 GET，再讀兩頁恢復單價及貢獻。客服主管零財務請求。 |
