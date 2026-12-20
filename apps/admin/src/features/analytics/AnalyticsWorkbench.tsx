@@ -162,8 +162,11 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: ReadonlyMa
     // A returned chain can lack its displayed total even with complete allocations.
     const chain = data.chains.find(row => row.id === group.key);
     const numerator = costCents(group.numerator);
-    if (chain && (numerator !== chainTotals.get(chain.id) ||
-        (isAmount(chain.total_cost) && numerator !== costCents(chain.total_cost)))) return true;
+    // Without a finance row, only the adapters' single-sample group has a
+    // direct allocation basis. Never backfill the missing display amount.
+    if ((chain || group.observations === 1) && Object.hasOwn(chainLabels, group.key) &&
+        numerator !== (chainTotals.get(group.key) ?? 0n)) return true;
+    if (isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost)) return true;
     if (page?.metric !== metric.id) return false;
     return page.records.some(record => {
       if (record.group !== group.key || record.state !== "observed") return false;
