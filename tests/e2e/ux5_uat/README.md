@@ -878,3 +878,27 @@ Python 3.12.3、Node 22.23.5，`U=tests/e2e/ux5_uat`，`PYTHONPATH=apps/api/src:
 | `ce74870f9cc186df37641dfa81bf7c5ae44cc9ac`，下列三檔初驗 | 73 過、2 敗、0 略過。平台另有兩份預載資產，修正總數為五份。合併重播時 S00.2 與 S18.3 皆無瀏覽器樣本，修正失敗分支的 NOT_RUN 為 2。 |
 | `702aac3cc465131ca310b00024a7f66f6372bb50`，`python -m pytest -q "$U"/{test_compliance,test_runner,test_receipt}.py -rs --tb=short` | 退出 0，108 過（含新增檔 34 項）、0 敗、0 略過。`node --check "$U/compliance.mjs"` 退出 0。 |
 | 同版 `python -m pytest -q "$U/test_ci_integration.py" -rs --tb=short` | 退出 1，38 過、1 敗、0 略過。`test_one_candidate_job_without_path_routing` 第 41 行明列 CLI 專用畫面，差集多出 S18.3。需同步此測試的預期清單，已請 Supervisor 擴充本卡七檔範圍。 |
+
+#### S18.3 CLI 清單修正與候選回歸
+
+保留原 anchor `946258343ffbb01b276755983a3d83f0a635be99`，合併基準 `61b863bc9db24d84da4e044c35e699dfe911f7fd` 後，在 `d5cfa749d0af31fbb26027e4012adf954b66894c` 執行下方單案，1 敗、退出 1。差集唯一多出的畫面為 [receipt.PROBES](receipt.py) 已登錄的 S18.3。擴權後僅在 [test_one_candidate_job_without_path_routing](test_ci_integration.py) 的預期集合與註解加入該畫面，保留候選綁定、失敗傳遞和拒絕略過的檢查。
+
+程式候選 `29e9aeebf052a76b7dd0e24e2234bc0c049b2834`，其後僅補本文。最終候選由 `codex2/ux5-uat-dev-18` 的 PR head 與本卡 handoff 同一 SHA 識別。Python 3.12.3、pytest 9.2.0、Node 22.23.5，在倉庫根目錄用 Bash 執行。
+
+```bash
+U=tests/e2e/ux5_uat
+export PYTHONPATH=.:apps/api/src:$U LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+python3 -m pytest -q -rs --tb=short -p no:cacheprovider "$U/test_ci_integration.py::test_one_candidate_job_without_path_routing"
+node --check "$U/compliance.mjs"
+git diff --check origin/dev...HEAD
+git diff --check
+out=$(mktemp -d)
+echo "$out"
+python3 -m pytest -q -rs --tb=short -p no:cacheprovider "$U"/{test_compliance,test_runner,test_receipt,test_ci_integration}.py --junitxml="$out/s183.xml"
+python3 -c 'import collections, sys, xml.etree.ElementTree as ET
+s = ET.parse(sys.argv[1]).find("testsuite")
+print(s.attrib, collections.Counter(t.get("classname").split(".")[-1] for t in s.findall("testcase")))
+assert s.get("tests") == "147" and all(s.get(k) == "0" for k in ("errors", "failures", "skipped"))' "$out/s183.xml"
+```
+
+修正版各命令退出 0。單案 1 過，已包含於四檔合跑的 147 過（制度 34、runner 26、收據 48、CI 接線 39），JUnit 0 敗、0 錯誤、0 略過。Starlette TestClient 有一則 httpx 棄用提示。包含正式 App 離線角色切換、錯版與缺圖等拒絕案例。未啟服務或瀏覽器，維持 PARTIAL／NOT_RUN。三寬授權實測、Antigravity 同候選獨審、必要 CI、合併及 UX5-UAT W01／W03 全部驗收仍待證。
