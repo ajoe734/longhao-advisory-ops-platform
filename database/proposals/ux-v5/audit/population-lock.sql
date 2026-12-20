@@ -61,11 +61,14 @@ CREATE TABLE internal_audit.sample_capture (
   plan_id uuid NOT NULL,
   selection_version integer NOT NULL,
   capture_position smallint NOT NULL CHECK (capture_position BETWEEN 1 AND 500),
+  capture_version integer NOT NULL,
   sample_id uuid NOT NULL,
   source_event_id uuid NOT NULL,
   source_sha256 char(64) NOT NULL,
   selection_reason text NOT NULL CHECK (selection_reason ~ '[^[:space:]]' AND length(selection_reason) <= 1000),
+  CHECK (capture_version >= selection_version AND (capture_position = 1) = (capture_version = selection_version)),
   PRIMARY KEY (tenant_id, plan_id, selection_version, capture_position),
+  UNIQUE (tenant_id, plan_id, capture_version),
   UNIQUE (tenant_id, plan_id, sample_id),
   FOREIGN KEY (tenant_id, plan_id, selection_version, source_event_id, source_sha256)
     REFERENCES internal_audit.selection(tenant_id, plan_id, selection_version, source_event_id, source_sha256),
@@ -163,6 +166,12 @@ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION internal_audit.requi
 -- must be bound in its own transaction and in collection order.
 CREATE FUNCTION internal_audit.require_capture() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+  -- Serialize with first capture. A changed tenant context at commit must
+  -- not make an existing population appear to be an unconfigured plan.
+  PERFORM 1 FROM internal_audit.plan WHERE (tenant_id, id) = (NEW.tenant_id, NEW.plan_id) FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'sample plan unavailable' USING ERRCODE = '23514';
+  END IF;
   IF EXISTS (SELECT FROM internal_audit.population
              WHERE (tenant_id, plan_id) = (NEW.tenant_id, NEW.plan_id))
      AND NOT EXISTS (SELECT FROM internal_audit.sample_capture
@@ -177,9 +186,13 @@ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION internal_audit.requi
 CREATE FUNCTION internal_audit.guard_capture() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   PERFORM 1 FROM internal_audit.plan p
+    JOIN internal_audit.population b ON (b.tenant_id, b.plan_id) = (p.tenant_id, p.id)
     JOIN internal_audit.sample s ON (s.tenant_id, s.plan_id) = (p.tenant_id, p.id)
     JOIN core.object_asset a ON (a.tenant_id, a.id) = (s.tenant_id, s.snapshot_asset_id)
     WHERE (p.tenant_id, p.id) = (NEW.tenant_id, NEW.plan_id) AND p.status = 'fieldwork'
+      AND p.version = NEW.capture_version AND p.scope_sha256 = b.scope_sha256
+      AND b.scope_json::jsonb->'scopes' @> jsonb_build_array(
+        jsonb_build_object('aggregate_type', s.source_type, 'aggregate_id', s.subject_id))
       AND p.lead_id = s.collector_id AND s.id = NEW.sample_id
       AND a.classification = 'internal' AND a.sha256 = NEW.source_sha256
     FOR UPDATE OF p;
@@ -219,5 +232,20 @@ BEGIN
 END $$;
 CREATE TRIGGER verified_sample_lock AFTER INSERT ON internal_audit.sample_lock
 FOR EACH ROW EXECUTE FUNCTION internal_audit.guard_sample_lock();
+
+-- A new UX4 seal must not commit on its own. Pre-existing records are untouched.
+CREATE FUNCTION internal_audit.require_sample_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT FROM internal_audit.sample_lock
+    WHERE (tenant_id, plan_id, seal_record_id) = (NEW.tenant_id, NEW.plan_id, NEW.id)
+  ) THEN
+    RAISE EXCEPTION 'unbound seal' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE CONSTRAINT TRIGGER bound_seal AFTER INSERT ON internal_audit.record
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind = 'seal')
+EXECUTE FUNCTION internal_audit.require_sample_lock();
 
 COMMIT;

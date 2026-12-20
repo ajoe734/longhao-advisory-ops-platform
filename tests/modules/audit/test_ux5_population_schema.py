@@ -93,13 +93,13 @@ END $$;
 def sealed_plan():
     # Real CommandBus, handlers, selection and pack digests. Only M14 is a fixture.
     plan = Plan()
-    plan.sample(ORIGINALS[2]["id"], 2)
-    plan.sample(ORIGINALS[0]["id"], 3)
+    first = plan.sample(ORIGINALS[2]["id"], 2)
+    second = plan.sample(ORIGINALS[0]["id"], 3)
     plan.seal()
-    return plan.state()
+    return plan.state(), (first.version, second.version)
 
 
-def fixture_rows(plan):
+def fixture_rows(plan, capture_versions):
     population, basis = plan["population"], plan["sampling"]
     policy, counts = basis["policy"], population["outcome_counts"]
     pack, approval = plan["evidence_pack"], plan["approval"]
@@ -130,6 +130,7 @@ def fixture_rows(plan):
                             collector_id=original["captured_by"], collected_at=original["captured_at"],
                             collection_minutes=original["collection_minutes"]))
         captures.append(dict(**version, **identity, sample_id=original["id"], capture_position=i,
+                             capture_version=capture_versions[i - 1],
                              selection_reason=original["selection_reason"]))
     lock = dict(**version, lock_version=plan["sample_lock"]["lock_version"], sample_size=policy["size"],
                 population_sha256=plan["sample_lock"]["population_sha256"], seal_record_id=UUID(int=803),
@@ -193,8 +194,8 @@ def seed(plan, population, samples, lock):
 
 
 def cases(*, rls):
-    plan = sealed_plan()
-    population, winners, samples, captures, lock = fixture_rows(plan)
+    plan, capture_versions = sealed_plan()
+    population, winners, samples, captures, lock = fixture_rows(plan, capture_versions)
     tenant = literal(plan["tenant_id"])
     pid = literal(plan["id"])
     begin = f"BEGIN; SET LOCAL app.tenant_id = {tenant};"
@@ -256,13 +257,11 @@ def cases(*, rls):
         second, original,
         reject("other plan sample", insert("internal_audit.sample_capture", captures[0], sample_id=OTHER_SAMPLE), "23503"),
         reject("incorrect event for sample", insert("internal_audit.sample_capture", captures[1],
-                                                   capture_position=1, sample_id=samples[0]["id"]), "23503"),
+                                                   capture_position=1, capture_version=3, sample_id=samples[0]["id"]), "23503"),
         reject("incorrect capture version", insert("internal_audit.sample_capture", captures[0],
-                                                  selection_version=4), "23503"),
+                                                  selection_version=4, capture_version=4), "23503"),
         reject("incorrect capture hash", insert("internal_audit.sample_capture", captures[0],
                                                source_sha256="b" * 64), "23503"),
-        reject("capture order gap", insert("internal_audit.sample_capture", captures[0], capture_position=2),
-               message="capture order"),
         capture, "COMMIT;", begin,
         verify("first capture committed independently", "SELECT count(*) = 1 FROM internal_audit.sample_capture"),
         reject("premature lock", advance(3, "evidence_ready") + seal +
@@ -272,7 +271,10 @@ def cases(*, rls):
         reject("scope extended after approval", insert("internal_audit.scope", extra_scope) + changed_original +
                next_capture, message="invalid original"),
         reject("original missing its binding", next_original, message="unbound original"),
-        next_original, next_capture, "COMMIT;", begin, advance(4, "evidence_ready"),
+        next_original,
+        reject("capture order gap", insert("internal_audit.sample_capture", captures[1], capture_position=3),
+               message="capture order"),
+        next_capture, "COMMIT;", begin, advance(4, "evidence_ready"),
         reject("seal without matching lock", seal, message="unbound seal"), seal,
     ]
     for label, change, code in [
