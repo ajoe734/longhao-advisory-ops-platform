@@ -34,7 +34,7 @@ function line(document, service_scope = scope, state = "returned") {
     responsible_role: "contract_supervisor", company_status: "TBD", versions: [row] };
 }
 
-async function mount(t, projected = true) {
+async function mount(t, projected = true, submission) {
   const { window } = new JSDOM(html, { url: "https://example.invalid/admin/?as=checker#/compliance",
     runScripts: "outside-only", pretendToBeVisual: true });
   const identities = ["checker", "other"].map((key, i) => ({ key, label: key, group: "合成",
@@ -47,13 +47,23 @@ async function mount(t, projected = true) {
   const ui = { board, reads: 0, uploads: 0, commands: 0, prompts: 0, leave: true, status: 200 };
   t.after(() => {
     window.close();
-    assert.deepEqual([ui.uploads, ui.commands], [0, 0]);
+    assert.deepEqual([ui.uploads, ui.commands], submission ? [2, submission.wait ? 0 : 1] : [0, 0]);
   });
   window.confirm = () => { ui.prompts++; return ui.leave; };
   window.fetch = async (url, init = {}) => {
     if (init.method && init.method !== "GET") {
       if (url === "/internal/platform/world/assets") ui.uploads++;
       else ui.commands++;
+      if (submission && url === "/internal/platform/world/assets") {
+        const asset = evidence(ui.uploads);
+        await submission.wait;
+        return Response.json(asset, { status: 201 });
+      }
+      if (submission && url === "/api/v1/compliance/policies/versions") {
+        ui.key = init.headers.get("Idempotency-Key");
+        ui.body = JSON.parse(init.body);
+        return new Response(null, { status: 503 });
+      }
       return new Response(null, { status: 405 });
     }
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M14", status: "loaded" }] });
@@ -243,3 +253,42 @@ test("同一登入的租戶標頭改變時拒絕，回到原租戶也不恢復",
   await ui.reload();
   assert.equal(ui.field("summary").value, "原文");
 });
+
+for (const pending of [false, true]) {
+  for (const cancel of [true, false]) {
+    test(`揭露送審${pending ? "上傳中" : "結果未知"}，${cancel ? "取消" : "確認"}重新載入保留契約草稿`, async t => {
+      const uploads = Promise.withResolvers();
+      const ui = await mount(t, true, { wait: pending ? uploads.promise : undefined });
+      ui.edit("summary", "契約草稿");
+      ui.edit("document", "契約附件");
+      ui.edit("summary", "揭露送審", 1);
+      ui.edit("document", "揭露文件", 1);
+      ui.edit("training", "揭露訓練", 1);
+      ui.field("summary", 1).form.querySelector("button").click();
+      const showsKey = () => ui.key && ui.find(".compliance-workspace").textContent.includes(ui.key);
+      await until(() => ui.uploads === 2 && (pending ? ui.field("summary").matches(":disabled") : showsKey()));
+      if (!pending) assert.equal(ui.body.document, "disclosure");
+      const key = ui.key;
+      if (cancel) {
+        ui.leave = false;
+        ui.button("重新載入").click();
+        await delay(30);
+      } else {
+        await ui.reload();
+      }
+      assert.deepEqual([ui.prompts, ui.reads, ui.field("summary").value, ui.field("document").value,
+        ui.field("summary", 1).value, ui.field("document", 1).value, ui.field("training", 1).value],
+        [1, cancel ? 1 : 2, "契約草稿", cancel ? "契約附件" : "",
+          cancel ? "揭露送審" : "原文", cancel ? "揭露文件" : "", cancel ? "揭露訓練" : ""]);
+      assert.equal(ui.field("summary", 1).matches(":disabled"), true);
+      if (!pending) {
+        assert.equal(ui.key, key);
+        assert.ok(showsKey());
+      } else if (!cancel) {
+        uploads.resolve();
+        await until(() => !ui.field("summary").matches(":disabled"));
+        assert.equal(ui.field("summary").value, "契約草稿");
+      }
+    });
+  }
+}
