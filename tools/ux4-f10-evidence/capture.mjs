@@ -113,30 +113,37 @@ async function exercise(context, data, save, image) {
   const page = await context.newPage();
   const identities = await context.request.get(origin + "/internal/platform/dev-identities", { maxRedirects: 0 });
   const actors = new Map((await identities.json()).items.map(i => [i.authorization, i.key]));
-  const actor = async request => actors.get(await request.headerValue("authorization"));
+  const actor = request => actors.get(request.headers().authorization);
   let gate;
   let unexpected = false;
   let posts = 0;
+  page.on("pageerror", () => { unexpected = true; });
+  await context.routeWebSocket("**/*", socket => socket.close());
   await context.route("**/*", async route => {
-    const req = route.request();
-    const url = new URL(req.url());
-    if (url.origin !== origin || req.redirectedFrom() || !["GET", "POST"].includes(req.method())) {
-      unexpected = true;
-      return route.abort();
-    }
-    if (req.method() === "POST") {
-      posts++;
-      if (req.url() === origin + applications && gate && !gate.seen) {
+    try {
+      const req = route.request();
+      const url = new URL(req.url());
+      assert.ok(url.origin === origin && !url.username && !url.password && !req.redirectedFrom());
+      assert.ok(["GET", "POST"].includes(req.method()));
+      if (req.method() === "POST") {
+        posts++;
         const current = gate;
-        current.seen = true;
-        current.arrived.resolve(req);
-        await current.release.promise;
-      } else if (req.url() !== origin + selection || posts !== 1 || !gate) {
-        unexpected = true;
-        return route.abort();
+        assert.ok(current && !current.seen && actor(req) === "member-a");
+        if (req.url() === origin + applications) {
+          current.seen = true;
+          current.arrived.resolve(req);
+          await current.release.promise;
+        } else {
+          assert.ok(req.url() === origin + selection && posts === 1);
+        }
       }
+      const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+      assert.ok(response.status() < 300 || response.status() >= 400);
+      await route.fulfill({ response });
+    } catch {
+      unexpected = true;
+      await route.abort().catch(() => {});
     }
-    await route.continue();
   });
 
   const health = await page.goto(origin + "/health/ready");
@@ -203,12 +210,14 @@ async function exercise(context, data, save, image) {
       if (choice) {
         const result = await choice;
         const request = result.request();
-        record("selection", { status: result.status(), actor: await actor(request), path: selection,
+        record("selection", { status: result.status(), actor: actor(request), path: selection,
           body: request.postDataJSON(), ifMatch: request.headers()["if-match"], handoff: (await result.json()).handoff_id });
       }
       const request = await gate.arrived.promise;
+      await page.locator(".screen fieldset:disabled").waitFor();
+      await page.getByText("模型選擇已確認 · " + request.postDataJSON().handoff_id, { exact: true }).waitFor();
       const busy = await page.evaluate(() => window.f10Sample("preceding"));
-      record(step + "-request", { busy, path: applications, actor: await actor(request), body: request.postDataJSON(),
+      record(step + "-request", { busy, path: applications, actor: actor(request), body: request.postDataJSON(),
         keyHash: sha256(request.headers()["idempotency-key"]) });
       if (step === "move") {
         await lookup.click();
@@ -266,15 +275,15 @@ async function exercise(context, data, save, image) {
   const roles = name === "desk" ? ["member-a", "sales", "member-b", "contract-operator"] : ["member-a"];
   for (const role of roles) {
     const path = applications + "/" + id;
-    const pending = page.waitForResponse(async r => r.url() === origin + path && r.request().method() === "GET"
-      && await actor(r.request()) === role);
+    const pending = page.waitForResponse(r => r.url() === origin + path && r.request().method() === "GET"
+      && actor(r.request()) === role);
     if (role === "member-a") await page.reload();
     else await page.goto(origin + "/admin/?as=" + role + "#/applications/" + id);
     const res = await pending;
     const body = await res.json();
     if (res.status() === 200) await progress.getByText("草稿", { exact: true }).waitFor();
     else await page.getByText(new RegExp(body.code)).first().waitFor();
-    record(role, { actor: await actor(res.request()), path, status: res.status(),
+    record(role, { actor: actor(res.request()), path, status: res.status(),
       id: body.application_id ?? null, state: body.state ?? null, code: body.code ?? null,
       ...await page.evaluate(() => ({ selected: document.querySelector(".identity select").value,
         foreground: document.hasFocus() && document.visibilityState === "visible", viewport: [innerWidth, innerHeight] })) });
@@ -311,7 +320,7 @@ async function runCase(name, browser, python, options, report, write) {
     const save = () => write(name + ".json", JSON.stringify(data, null, 2));
     save();
     context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1,
-      locale: "zh-TW", serviceWorkers: "block" });
+      locale: "zh-TW", serviceWorkers: "block", acceptDownloads: false });
     await exercise(context, data, save, async (page, event) => {
       assert.equal(new URL(page.url()).origin, seed.origin);
       write(name + "-" + event + ".png", await page.screenshot({ fullPage: false }));

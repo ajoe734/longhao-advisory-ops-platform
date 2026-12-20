@@ -255,11 +255,14 @@ def check_case(data, name, report):
             exact(row["focusRect"], row["fieldRect"], "wrong focused rectangle")
         if alert:
             rectangle(row["hintRect"], invalid)
+        selection_text = None if lookup else "可選一個或多個合資格模型。"
+        if handoff:
+            selection_text = "模型選擇已確認 · " + handoff
         exact(row, dict(trace=row["trace"], viewport=VIEW, hash="#/applications", foreground=True,
                         actor="member-a", field=field, value=value, disabled=disabled, fieldRect=row["fieldRect"],
                         focus=row["focus"], focusRect=row["focusRect"], scroll=row["scroll"], hint=alert,
                         hintRect=row["hintRect"] if alert else None, hintId=hint_id, described=hint_id if invalid else None,
-                        invalid="true" if invalid else "false", handoff="模型選擇已確認 · " + handoff if handoff else None),
+                        invalid="true" if invalid else "false", handoff=selection_text),
               f"field, hint, actor or viewport mismatch at {name}/{position}")
 
     for step in ("empty-1", "empty-2"):

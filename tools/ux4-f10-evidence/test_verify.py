@@ -157,7 +157,8 @@ def simulated_case(name, index, run):
                     dict(visible=True, box=[500, 680, 310, 32]), hint=hint, hintId=hint_id,
                     hintRect=dict(visible=True, box=[470, 450, 550, 70]) if hint else None,
                     invalid="true" if invalid else "false", described=hint_id if invalid else None,
-                    handoff="模型選擇已確認 · " + handoff if confirmed else None)
+                    handoff="模型選擇已確認 · " + handoff if confirmed else
+                    None if lookup else "可選一個或多個合資格模型。")
 
     for step in ("empty-1", "empty-2"):
         emit(step, **sample("   ", "Tab/lookup focusin/open Enter/open submit/open focusin/lookup",
@@ -292,8 +293,10 @@ class EvidenceTests(unittest.TestCase):
         desk = self.cases.pop("desk")
         self.reject()
         self.cases["desk"] = desk
-        self.cases["upgrade"]["contract"] = self.cases["blank"]["contract"]
+        self.cases["desk"]["contract"] = self.cases["blank"]["contract"]
         self.reject()
+        for path in self.folder.iterdir():
+            path.unlink()
         self.cases.clear()
         self.reject()
 
