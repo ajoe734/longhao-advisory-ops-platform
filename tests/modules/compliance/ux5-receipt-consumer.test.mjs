@@ -261,6 +261,16 @@ test("receipt UTC timestamps reject invalid calendar dates before any current re
   assert.equal(ui.uploads.length, 0);
 });
 
+test("receipt UTC timestamps also protect policy decisions with matching effective times", async t => {
+  const ui = await mount(t, policyDecide);
+  const proof = structuredClone(accepted(policyDecide, ui.posts[0]));
+  const row = proof.result.lines[0].versions[0];
+  row.effective_at = row.decision.at = "2026-04-31T10:00:00.123456Z";
+  ui.model.current = policyDecide.saved();
+  await stillUnknown(ui, () => Response.json(proof));
+  assert.equal(ui.uploads.length, 1);
+});
+
 for (const time of [at, "2028-02-29T10:00:00.000001Z", "2028-02-29T10:00:00.123456Z"]) {
   test("receipt UTC timestamps accept service output " + time, async t => {
     const ui = await mount(t, submit);
@@ -394,6 +404,10 @@ for (const scenario of [decide, policyDecide]) {
     test(scenario.label + " " + stage + " denial clears the prior request and prevents disclosure on return", async t => {
       const ui = await mount(t, scenario);
       const proof = accepted(scenario, ui.posts[0]);
+      // After denial a new authorized read must not inherit the previous version floor.
+      ui.model.current = { ...proof.result, version: 6 };
+      await ui.click("重新載入");
+      await until(() => ui.text().includes("原始理由") && ui.button("查詢原筆"));
       const denial = () => new Response("回傳機密", { status: stage === "lookup" ? 401 : 403 });
       ui.model.lookup = stage === "lookup" ? denial : () => Response.json(proof);
       ui.model.current = denial;
@@ -513,6 +527,20 @@ test("highest authorized version for CREATE follows the resolved material ID acr
   ui.model.current = view;
   await ui.click("查詢原筆");
   await until(() => ui.text().includes("原命令已確認提交") && ui.text().includes("待法遵覆核"));
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.uploads.length, 1);
+});
+
+test("highest authorized version of a different material does not block CREATE recovery", async t => {
+  const ui = await mount(t, create);
+  ui.model.current = material({ ...draft, title: "另一份素材" }, 9);
+  await ui.click(/^合成素材/);
+  await until(() => ui.text().includes("另一份素材"));
+  ui.model.lookup = () => Response.json(accepted(create, ui.posts[0]));
+  ui.model.current = create.saved();
+  await ui.click("查詢原筆");
+  await until(() => ui.text().includes("原命令已確認提交") && ui.text().includes(fields.title));
+  assert.equal(ui.queries[0].body.aggregate_id, created);
   assert.equal(ui.posts.length, 1);
   assert.equal(ui.uploads.length, 1);
 });
