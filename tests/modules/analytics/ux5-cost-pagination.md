@@ -118,3 +118,16 @@ node --test --test-name-pattern='service supervisor parent' tests/modules/analyt
 | 前輪回歸與隔離 | 沿用上文 A–E、G。A 含 I、原完整分組、跨頁超額、晚到、重訪去重、診斷、身分及查詢切換。B 含快照錯群組拒絕及重試。 | A 66、B 645、C 105、D 33 過，均退出 0，0 敗、0 略過。D 有 1 則既有 Starlette 棄用警告。E、G 與 git diff --check 通過。 |
 
 本輪未改契約、DB、migration、政策、正式設定或視覺設計。僅在記憶體掛正式 App，未啟動服務、瀏覽器或外部整合。新候選須由 Codex 同版獨審及必要 CI，合併後接回 UX5-KPI 的 Windows 與營運驗收。
+
+## PR #316 · segmented 父層完整覆蓋，但一個 complete 組完全缺席
+
+Codex 獨審退回 `3372633d94ec0443913824e0a266161dc065090f`。保留前兩輪完整分組及無分組 complete 父層案例。dev 仍為 `41d531f62959ae2294787298037381fa9c215176`。修前測試提交 `7789bcc1bc78ee34bfa41799c1187191add92c8c`。
+
+```bash
+# J，根目錄，Node v22.23.5、Python 3.12.3
+PYTHONDONTWRITEBYTECODE=1 node --test --test-name-pattern='segmented coverage' tests/modules/analytics/ux5-cost-pagination.test.mjs
+```
+
+- 兩入口掛正式 App。SplitCosts 以 shared_research 權重 1999 與 1、其餘四類全歸親帶，各類 20 元。AnalyticsService.view、records 及獲授權時的 economics 產生 GET。39 筆親帶共 40 戶（38 × 2.50 加 4.99）與線上 1 筆 0.01。依 api/openapi.yaml 的 nullable observations 將親帶組計數設 null。另一套 41 筆樣本中，線上限另一角色，授權後親帶 39 × 2.50 加 2.49。兩套 GET 經 OpenAPI 驗證。反例把後者兩頁配給前者摘要，另在記憶體改組計數或金額隔離單一證據。
+- J 修前退出 1，18 過、14 敗、0 略過。兩入口客服主管及財務先到均仍見 20 筆，財務晚到前收合仍見總成本 100。正確 39+1、授權 40/41、明示親帶 39 的拒算及重讀均符合預期。
+- 定位 apps/api/src/modules/analytics/service.py 的 summarize、view 在 records 依 detail_roles 過濾前計數。AnalyticsWorkbench.tsx 的 usePeriod → useCostEvidence → costConflict 已證明 fullParent，但 byChain 僅有親帶。修正限完整覆蓋時反查 complete 摘要中缺席且有正額或正觀測數的組。沿用 observed、可歸屬、互異 ID 條件，不以財務、授權 total 或末頁推定完整，不補零。

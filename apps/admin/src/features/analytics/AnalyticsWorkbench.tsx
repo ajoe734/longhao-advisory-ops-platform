@@ -263,6 +263,15 @@ function costConflict(summary: Metrics, data: Economics | undefined, chainTotals
     observed.every(row => row.id.trim() && row.group && Object.hasOwn(chainLabels, row.group)) &&
     new Set(observed.map(row => row.id)).size === observed.length;
   if (fullParent && parentAmount !== undefined && observedTotal !== parentAmount) return true;
+  // Only full coverage makes an absent group contradict explicit summary evidence.
+  if (fullParent) {
+    for (const group of complete) {
+      if (byChain.has(group.key)) continue;
+      if (group.observations !== null && group.observations > 0) return true;
+      const amount = costCents(group.numerator);
+      if (amount !== null && amount > 0n) return true;
+    }
+  }
   for (const [key, part] of byChain) {
     const group = metric.groups.find(row => row.key === key);
     const expected = group?.observations;
