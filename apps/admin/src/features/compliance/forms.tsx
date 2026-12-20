@@ -16,7 +16,7 @@ type Intent<T> = {
 };
 type MaterialOwner = Pick<Material, "id" | "tenant_id" | "created_by">;
 type Attempt<T> = Intent<T> & {
-  key: string; sent: string; version?: number; viewed: string;
+  editor: symbol; key: string; sent: string; version?: number; viewed: string;
   kind: "pending" | "unknown" | "changed";
   request?: { body: string; principal: ComplianceApi["principal"]; verifyResult: Prepared<T>["verifyResult"] };
   edits: Record<string, string>;
@@ -74,7 +74,7 @@ export function leaveMaterial(api: ComplianceApi, id: string) {
 }
 
 export function leaveEditors<T>(slot: Slot<T>, subject: string) {
-  if (slot.attempt || !slot.editors) return true;
+  if (!slot.editors) return true;
   const edits = Array.from(slot.editors.keys(), read => read());
   if (edits.some(edit => edit.dirty)) {
     const notice = Array.from(slot.editors.values()).includes(undefined)
@@ -288,6 +288,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  const [editor] = useState(() => Symbol());
   const key = draft && current && draftKey(current, draft, intent.operation, api.principal);
   useLayoutEffect(() => {
     const form = formRef.current;
@@ -296,8 +297,11 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
     const drafts = slot.drafts ??= new Map<string, DraftFields>();
     const editors = slot.editors ??= new Map<Editor, string | undefined>();
     const saved = key && drafts.get(key);
-    if (saved && !slot.attempt) applyFields(form, saved);
+    // Submission removes its own draft. Sibling forms can still restore their
+    // authorized text while the aggregate command lock keeps them disabled.
+    if (saved) applyFields(form, saved);
     const read = () => {
+      if (slot.attempt?.editor === editor) return { dirty: false, save: () => {} };
       const { dirty, fields } = readDraft(form, names);
       return { dirty, save: () => {
         if (!key) return;
@@ -307,13 +311,13 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
     };
     editors.set(read, key);
     return () => { editors.delete(read); };
-  }, [key, slot, current]);
+  }, [editor, key, slot, current]);
   const run = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (slot.attempt || !mounted.current) return;
     const data = new FormData(event.currentTarget);
     const original: Attempt<T> = {
-      ...intent, kind: "pending", key: idempotencyKey("uc18"), version: current?.version,
+      ...intent, editor, kind: "pending", key: idempotencyKey("uc18"), version: current?.version,
       sent: "", viewed: current ? intent.describe(current) : "新增",
       owner: current && "id" in current
         ? { id: current.id, tenant_id: current.tenant_id, created_by: current.created_by } : undefined,
