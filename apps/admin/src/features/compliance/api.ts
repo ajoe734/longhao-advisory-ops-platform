@@ -25,6 +25,7 @@ export type Use = Pick<Variant, "revision" | "revision_sha256" | "purpose" | "au
   cost_twd_cents: number; opportunities: number; conversions: number; mode: "synthetic";
 };
 export type Material = {
+  created_at: string; updated_at: string;
   id: string; tenant_id: string; created_by: string; version: number; effective_revision: number | null; versions: Variant[]; uses: Use[]; allowed_actions: string[];
   metrics_by_source: Array<{
     source_ref: string; uses: number; first_used_at: string; last_used_at: string; cost_twd_cents: number;
@@ -108,6 +109,60 @@ const unknown = { kind: "unknown" } as const;
 const uuid = (value: unknown): value is string => typeof value === "string"
   && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
 const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+const digest = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const recorded = (value: unknown) => typeof value === "string" && value.endsWith("Z") && Number.isFinite(Date.parse(value));
+const evidence = (item?: Evidence) => !!item && uuid(item.asset_id) && digest(item.sha256)
+  && typeof item.label === "string" && !!item.label.trim();
+
+function completeRevision(row: Revision) {
+  return Number.isSafeInteger(row?.revision) && row.revision > 0 && digest(row.revision_sha256)
+    && uuid(row.created_by) && recorded(row.created_at);
+}
+
+// Check the selected historical record before accepting its proof. The
+// service alone can compare both snapshots under the receipt ledger lock.
+function completeHistory(view: Material | PolicyBoard, query: Lookup, principal: Principal) {
+  const { operation, payload } = query;
+  if (operation === "propose_compliance_policy" || operation === "decide_compliance_policy") {
+    if (!("lines" in view) || !Array.isArray(view.lines) || !Array.isArray(view.service_gates?.items)) return false;
+    const lines = view.lines.filter(line => line?.document === payload.document && line.service_scope === payload.service_scope);
+    if (lines.length !== 1 || !Array.isArray(lines[0]?.versions)) return false;
+    const rows = lines[0].versions;
+    const row = rows.at(-1);
+    if (!row || !completeRevision(row) || rows.length !== row.revision
+        || !evidence(row.document_evidence) || !evidence(row.training_evidence)
+        || (row.filing_receipt !== null && !evidence(row.filing_receipt))) return false;
+    if (operation === "propose_compliance_policy") return row.created_by === principal.actor && row.decision === null;
+    return !!row.decision && recorded(row.decision.at) && evidence(row.decision.evidence)
+      && (row.decision.decision !== "approve" || row.effective_at === row.decision.at);
+  }
+  if (!("id" in view) || view.id !== query.aggregate_id || view.tenant_id !== principal.tenant
+      || !recorded(view.created_at) || !recorded(view.updated_at) || !Array.isArray(view.versions)) return false;
+  const index = typeof payload.revision === "number" ? payload.revision : view.versions.length;
+  const row = view.versions[index - 1];
+  if (!row || row.revision !== index || !completeRevision(row) || row.created_by !== view.created_by
+      || !evidence(row.content_evidence) || !Array.isArray(row.decisions)) return false;
+  switch (operation) {
+    case "create_compliance_material":
+    case "revise_compliance_material":
+      return row.created_at === view.updated_at;
+    case "submit_compliance_material":
+      return row.submitted_at === view.updated_at;
+    case "decide_compliance_material": {
+      const record = row.decisions.at(-1);
+      return !!record && record.at === view.updated_at && evidence(record.evidence)
+        && (record.decision !== "approve" || row.effective_at === record.at);
+    }
+    case "record_compliance_material_use": {
+      const use = view.uses?.at(-1);
+      const approval = row.decisions[0];
+      return !!use && uuid(use.id) && use.used_at === view.updated_at && evidence(use.evidence)
+        && row.state === "approved" && approval?.decision === "approve" && evidence(use.approval_evidence)
+        && approval.evidence.asset_id === use.approval_evidence.asset_id
+        && approval.evidence.sha256 === use.approval_evidence.sha256 && Array.isArray(use.policy_versions);
+    }
+  }
+}
 
 // http.py::mutate derives the CREATE id before a response exists. Never infer
 // it from the selected row, a copy of a draft, or a historical result.
@@ -195,7 +250,7 @@ export class ComplianceApi {
         || receipt?.aggregate_id !== id || receipt.aggregate_version !== expected + 1 || receipt.replayed !== true
         || !Array.isArray(receipt.event_ids) || receipt.event_ids.length !== 1 || !uuid(receipt.event_ids[0])
         || result?.version !== (version ?? 0) + 1 || !Array.isArray(result.allowed_actions) || result.allowed_actions.length
-        || (!policy && (!("id" in result) || result.id !== id || result.tenant_id !== principal.tenant))
+        || !completeHistory(result, request, principal)
         || !verifyResult(result, principal.actor)) return unknown;
     // Only the target and public version cross this boundary, never historical grants or gates.
     return { kind: "accepted", path: policy ? "/policies" : "/materials/" + id, version: result.version };
