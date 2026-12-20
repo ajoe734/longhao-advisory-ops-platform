@@ -7,7 +7,7 @@
 - `codex/ux5-match-dev-8` 從 `origin/dev` 的 `3c8380334ed236ac75047c9504110754021e7d6f` 開始。`git merge-base --is-ancestor` 確認含 [DEV-6](ux5-validity-snapshot.md) `aca12d3889ba69d48453782b4911bcf1af4f9fd4` 與 [DEV-7](ux5-idempotency-headers.md) `c3b875bfd4f5abeca00826557e67034f647bb051`，兩次均退出 0。
 - A `022d137154ebee0f276949124563b0b29a32674a` 只加[原始 HTTP 專測](test_ux5_json_member_uniqueness.py)，保留基準的 `request.json()`。B `375864eb6cf3a59d90b1e71df3e78c7e1d4504f9` 只改 [matching/http.py](../../../apps/api/src/modules/matching/http.py)，以完全相同的 28 項測試比對。
 - C `0efde55d15c3a4b698ad6b2554a594782bd30d9d` 只調整測試。24 個重複欄名請求按入口及有無回執共用四次應用初始化，每筆仍單獨檢查派送及全快照。另保留兩項非法本文與兩項合法控制，補未知欄位及一項授權與標頭順序測試，共 9 項。
-- C 後僅新增本檔。候選為本檔首次提交的完整 SHA，可用 `git log --diff-filter=A -1 --format=%H -- tests/modules/matching/ux5-json-member-uniqueness.md` 查得。PR 本文與 Supervisor 任務紀錄保存完整候選 SHA，交審前須比對本機、遠端分支和 PR head。
+- C 後僅新增本檔，形成 [PR #285](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/285) 首版 `1637cf26679daf21222324388023135a4492fed6`。下方保留這一版的兩輪 CI 結果，另列同步後的驗證。
 
 ## 實際路徑與變更
 
@@ -47,6 +47,43 @@ Python 3.12.3、pytest 9.2.0、FastAPI 0.165.0、Starlette 1.10.0、httpx 0.28.1
 | B、C | `node --test tests/modules/matching/*.test.mjs` | 0 | 各 41 / 0 / 0 |
 | B、C | `python3 -B scripts/validate_contracts.py` | 0 | 各 14 模組、240 操作、407 schemas、64 事件、447 正例與 475 反例，無失敗或略過 |
 | C | `git diff --check 3c8380334ed236ac75047c9504110754021e7d6f...HEAD` | 0 | 無空白錯誤 |
+
+## PR #285 同步與補驗
+
+### 舊版 S20.1 封存後重載失敗
+
+回讀 [run 50505724068](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50505724068) 的兩份 ZIP，核對下載摘要、`revisions.txt`、三案的退出碼、收據 SHA-256 與各證據檔摘要。兩輪 checkout、產品和工具均為 `1637cf26679daf21222324388023135a4492fed6`。Chrome 159.0.8154.58 的寬度依序為 1280、1440、1600。
+
+| ux5-uat 工作與證據 | S03.1 匹配 | S20.1 稽核 | S08.1 發布與回執 |
+|---|---|---|---|
+| [第一次](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50505724068/job/155838699924) · [證據](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50505724068/artifacts/17317016745) | 三寬通過 | 1280 通過，1440、1600 重載失敗，退出 1 | 1600 發布互動失敗，退出 1 |
+| [第二次](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50505724068/job/155846835502) · [證據](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50505724068/artifacts/17318143021) | 三寬通過 | 1280、1600 通過，1440 重載失敗，退出 1 | 三寬通過 |
+
+第二次的 `audit/receipt.json` SHA-256 為 `f92bffdf4ecd938ae0325ce2491b0d60622124f98952d782cd8eab256cabf78b`。1440 的 `audit/audit.json` 在第 10 步 `lock` 後記為 `stage=reload`、`http=200`、`failure=interaction`，缺少重讀和三筆原件。舊紀錄無從辨別是哪次 GET 或其本文是否完整。兩輪失敗均保留，歷史根因未確定。
+
+### 同步後的請求身分與本文
+
+在原分支執行 `git fetch origin` 和 `git merge origin/dev`，無衝突，均退出 0。同步提交 D `b02397dcf86add18efcfe2482a89e76ae0d542d9` 的第一父提交為舊版，第二父提交為 [#288](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/288) 的 `a00350476a9df01d964e9d8ed63df8db29396e64`。用 `git merge-base --is-ancestor` 核對舊版、DEV-6、DEV-7 與 #288 均退出 0。相對新版 dev 只差本卡三檔，沿用原匹配實作與測試。
+
+| 觸發情境 | 核對位置及實測 |
+|---|---|
+| 封存後自動讀取與按鈕重讀同一計畫 | [Workbench](../../../apps/admin/src/features/audit/Workbench.tsx) 的 `savedPlan` 觸發自動 GET，`refresh` 觸發手動 GET。[上游重現](../../e2e/ux5_uat/audit-reload-races.md) 中，舊探測的取消與延遲兩例失敗。D 先執行 `node --test tests/e2e/ux5_uat/audit-reload-races.test.mjs`，13 通過、0 失敗、0 略過、0 取消，退出 0。自動讀取 plan5 取消或晚到時，僅 plan7 進入 probe、parsed，畫面重讀 v6。手動本文失敗時即使舊本文成功，仍顯示錯誤。Node 有 MockTimers 實驗性警告。 |
+| 回應標頭已到，本文尚未完成 | [audit.mjs](../../e2e/ux5_uat/audit.mjs) 的 `observe` 等候封存後自動 GET 啟動，再供手動重讀配對。僅接受 `res.request() === request`，等 `response.json()` 完成。`exchange` 核對合成操作者，`verifyReload` 對整份封存與重讀 JSON 作深度相等檢查，驗 v6、`evidence_ready`、樣本順序與禁止再抽樣或封存。上述 13 項含僅收到標頭、原件改動、錯序、版本錯誤與權限恢復的反例。 |
+
+### 匹配回歸與同版 CI
+
+D 在上述專測後依序重跑「實跑紀錄」的 matching Python、QA、Node 和契約命令，版本同 C。46 項（含 9 項欄名專測）、8 項與 41 項共 95 通過、0 失敗、0 略過。契約檢查仍為 14 模組、240 操作、407 schemas、64 事件、447 正例與 475 反例。`git diff --check origin/dev...HEAD` 通過。以上命令均退出 0。
+
+D 後只更新本檔。最終 SHA、同版重跑結果及 hosted run、job、artifact 和收據摘要記在 [PR #285](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/285) 與本卡交接紀錄，避免補寫 SHA 使候選再次改變。核對 [CI](../../../.github/workflows/ci.yml) 的 `revisions.txt`、`audit.exit`、`audit/audit.json` 及 `audit/audit-world.json`。每個寬度須完成 14 步，含第 11 步手動重讀和三次唯讀查看原件。收據可從該 SHA 工作樹離線重驗，`out` 指向解壓目錄，`run_id` 和 `attempt` 取自該次 GitHub Actions 執行。
+
+```bash
+sha=$(git rev-parse HEAD)
+python3 -B tests/e2e/ux5_uat/receipt.py "$out/audit" --case S20.1 --channel chrome \
+  --product-sha "$sha" --tool-sha "$sha" --run-id "ci-${run_id}-${attempt}-audit" \
+  --receipt-sha256 "$(awk '/receipt SHA256/ {print $NF}' "$out/audit.log")"
+```
+
+此重驗從原始資料重算樣本、鎖與證據包摘要，並核對操作者、步驟、原件與截圖。請求物件配對及完整 JSON 比對在 Chrome 執行期斷言，收據不留授權標頭或整份 GET 本文。單案即使通過，覆蓋仍為 `PARTIAL`，整體驗收為 `NOT_RUN`。
 
 ## 尚待驗收
 
