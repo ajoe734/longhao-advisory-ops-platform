@@ -17,7 +17,7 @@ from modules.aml_cft.domain import (
     wire_time,
 )
 from modules.aml_cft.ports import ScreeningProviderPort
-from modules.aml_cft.repository import InMemoryRepository, StoreState
+from modules.aml_cft.repository import Repository, Scope, StoreState
 from modules.aml_cft.telemetry import M04Telemetry
 
 
@@ -81,16 +81,19 @@ class OutboxPublisher:
     decision/expiry summary before the event reaches the outbox.
     """
 
-    def __init__(self, repository: InMemoryRepository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
+    def __init__(self, repository: Repository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
         self.repository = repository
         self.publisher = publisher
         self.max_attempts = max_attempts
 
-    def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
-        leased = self._lease(worker_id, limit)
+    def run_once(self, worker_id: str, limit: int = 50, *, tenant_id: str | None = None) -> WorkerResult:
+        worker_id = f"{worker_id}:{new_id()}"
+        leased = self._lease(worker_id, limit, tenant_id=tenant_id)
         processed = retried = dead = 0
         for tenant_id, event_id in leased:
-            event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)])
+            event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)], scope=Scope(tenant_id, "outbox"))
+            if event.lease_owner != worker_id or not event.lease_until or event.lease_until <= utc_now():
+                raise ConflictError("outbox lease was lost", code="worker_lease_lost")
             try:
                 result = self.publisher.publish(event.envelope())
                 if result != "accepted":
@@ -111,13 +114,14 @@ class OutboxPublisher:
                 retried += int(not is_dead)
         return WorkerResult(processed, retried, dead)
 
-    def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
+    def _lease(self, worker_id: str, limit: int, *, tenant_id: str | None = None) -> list[tuple[str, str]]:
         now = utc_now()
 
         def lease(state: StoreState) -> list[tuple[str, str]]:
             candidates = sorted(
                 (
                     (key, event) for key, event in state.outbox.items()
+                    if tenant_id is None or key[0] == tenant_id
                     if (
                         event.status in {"pending", "retry"}
                         and (event.next_attempt_at is None or event.next_attempt_at <= now)
@@ -139,7 +143,7 @@ class OutboxPublisher:
                 keys.append(key)
             return keys
 
-        return self.repository.atomic(lease)
+        return self.repository.atomic(lease, scope=Scope(tenant_id, "outbox"))
 
     def _complete(self, tenant_id: str, event_id: str, worker_id: str) -> None:
         def complete(state: StoreState) -> None:
@@ -151,7 +155,7 @@ class OutboxPublisher:
             event.lease_until = None
             event.last_error_code = None
 
-        self.repository.atomic(complete)
+        self.repository.atomic(complete, scope=Scope(tenant_id, "outbox"))
 
     def _fail(self, tenant_id: str, event_id: str, worker_id: str, code: str) -> bool:
         now = utc_now()
@@ -171,7 +175,7 @@ class OutboxPublisher:
             event.next_attempt_at = now + timedelta(seconds=min(300, 2 ** event.attempt_count))
             return False
 
-        return self.repository.atomic(fail)
+        return self.repository.atomic(fail, scope=Scope(tenant_id, "outbox"))
 
     def dead_letters(self, tenant_id: str) -> list[OutboxEvent]:
         """Operator-facing query: outbox rows that exhausted retries and need a decision."""
@@ -179,7 +183,7 @@ class OutboxPublisher:
             lambda state: sorted(
                 (event for (tenant, _), event in state.outbox.items() if tenant == tenant_id and event.status == "dead_letter"),
                 key=lambda event: (event.emitted_at, event.sequence_no),
-            )
+            ), scope=Scope(tenant_id, "outbox"),
         )
 
     def redrive(self, tenant_id: str, event_id: str, *, operator_id: str, reason_code: str) -> None:
@@ -205,7 +209,7 @@ class OutboxPublisher:
                 reason_code=reason_code, recorded_at=now,
             ))
 
-        self.repository.atomic(apply)
+        self.repository.atomic(apply, scope=Scope(tenant_id, "outbox"))
 
 
 @dataclass(frozen=True)
@@ -222,34 +226,39 @@ class ScreeningDispatchWorker:
     dead-letters so an officer must start a fresh screening request.
     """
 
-    def __init__(self, repository: InMemoryRepository, provider: ScreeningProviderPort, telemetry: M04Telemetry | None = None) -> None:
+    def __init__(self, repository: Repository, provider: ScreeningProviderPort, telemetry: M04Telemetry | None = None) -> None:
         self.repository = repository
         self.provider = provider
         self.telemetry = telemetry or M04Telemetry()
 
-    def run_once(self, worker_id: str, limit: int = 20) -> DispatchResult:
-        jobs = self._lease(worker_id, limit)
+    def run_once(self, worker_id: str, limit: int = 20, *, tenant_id: str | None = None) -> DispatchResult:
+        worker_id = f"{worker_id}:{new_id()}"
+        jobs = self._lease(worker_id, limit, tenant_id=tenant_id)
         dispatched = manual_required = 0
         for tenant_id, job_id in jobs:
-            job = self.repository.read(lambda state: state.jobs[(tenant_id, job_id)])
+            job = self.repository.read(lambda state: state.jobs[(tenant_id, job_id)], scope=Scope(tenant_id, "dispatch"))
             screening_id = job.payload["screening_id"]
+            if job.lease_owner != worker_id or not job.lease_until or job.lease_until <= utc_now():
+                raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
             try:
                 acceptance = self.provider.start(tenant_id, job.payload["request_sha256"], job.payload["scope"])
-                self._apply_acceptance(tenant_id, screening_id, job_id, worker_id, acceptance)
-                dispatched += 1
             except DependencyUnavailableError:
                 self._mark_manual_required(tenant_id, screening_id, job_id, worker_id)
                 self.telemetry.dependency_failure("screening_provider")
                 manual_required += 1
+            else:
+                # A storage fault after a provider response is not a provider timeout.
+                self._apply_acceptance(tenant_id, screening_id, job_id, worker_id, acceptance)
+                dispatched += 1
         return DispatchResult(dispatched, manual_required)
 
-    def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
+    def _lease(self, worker_id: str, limit: int, *, tenant_id: str | None = None) -> list[tuple[str, str]]:
         now = utc_now()
 
         def lease(state: StoreState) -> list[tuple[str, str]]:
             selected = [
                 (tenant, job.id) for (tenant, _), job in state.jobs.items()
-                if job.kind == "dispatch_aml_screening"
+                if (tenant_id is None or tenant == tenant_id) and job.kind == "dispatch_aml_screening"
                 and (
                     (
                         job.status in {"pending", "retry"}
@@ -270,31 +279,41 @@ class ScreeningDispatchWorker:
                 job.updated_at = now
             return selected
 
-        return self.repository.atomic(lease)
+        return self.repository.atomic(lease, scope=Scope(tenant_id, "dispatch"))
 
     def _apply_acceptance(self, tenant_id: str, screening_id: str, job_id: str, worker_id: str, acceptance) -> None:
         def apply(state: StoreState) -> None:
-            screening = state.screenings[(tenant_id, screening_id)]
-            screening.provider = acceptance.provider
-            screening.provider_request_id = acceptance.provider_request_id
-            screening.provider_ref = acceptance.provider_ref
-            screening.updated_at = utc_now()
             job = state.jobs[(tenant_id, job_id)]
-            if job.lease_owner != worker_id:
+            if job.lease_owner != worker_id or job.status != "leased":
                 raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
+            screening = state.screenings[(tenant_id, screening_id)]
+            if screening.state == "pending":
+                screening.provider = acceptance.provider
+                screening.provider_request_id = acceptance.provider_request_id
+                screening.provider_ref = acceptance.provider_ref
+                screening.updated_at = utc_now()
+                screening.version += 1
+                state.screening_request_index[(tenant_id, acceptance.provider, acceptance.provider_request_id)] = screening_id
+                state.audit_events.append(AuditEvent(
+                    id=new_id(), tenant_id=tenant_id, actor_id=SYSTEM_ACTOR_ID, purpose="automated_dispatch",
+                    action="m04.screening_dispatched", aggregate_type="aml_screening", aggregate_id=screening.id,
+                    aggregate_version=screening.version, correlation_id=new_id(), result="succeeded", reason_code=None,
+                ))
             job.status = "done"
+            job.lease_owner = job.lease_until = None
             job.updated_at = utc_now()
 
-        self.repository.atomic(apply)
+        self.repository.atomic(apply, scope=Scope(tenant_id, "dispatch"))
 
     def _mark_manual_required(self, tenant_id: str, screening_id: str, job_id: str, worker_id: str) -> None:
         now = utc_now()
 
         def apply(state: StoreState) -> None:
             job = state.jobs[(tenant_id, job_id)]
-            if job.lease_owner != worker_id:
+            if job.lease_owner != worker_id or job.status != "leased":
                 raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
             job.status = "dead_letter"
+            job.lease_owner = job.lease_until = None
             job.last_error_code = "screening_provider_timeout"
             job.updated_at = now
             screening = state.screenings[(tenant_id, screening_id)]
@@ -351,7 +370,7 @@ class ScreeningDispatchWorker:
                 reason_code="screening_provider_timeout", recorded_at=now,
             ))
 
-        self.repository.atomic(apply)
+        self.repository.atomic(apply, scope=Scope(tenant_id, "dispatch"))
 
     def dead_letters(self, tenant_id: str) -> list[Job]:
         """Operator-facing query: dispatch jobs that exhausted retries and need a decision."""
@@ -359,7 +378,7 @@ class ScreeningDispatchWorker:
             lambda state: sorted(
                 (job for (tenant, _), job in state.jobs.items() if tenant == tenant_id and job.status == "dead_letter"),
                 key=lambda job: job.updated_at,
-            )
+            ), scope=Scope(tenant_id, "dispatch"),
         )
 
     def redrive(self, tenant_id: str, job_id: str, *, operator_id: str, reason_code: str) -> None:
@@ -386,7 +405,7 @@ class ScreeningDispatchWorker:
                 result="redriven", reason_code=reason_code, recorded_at=now,
             ))
 
-        self.repository.atomic(apply)
+        self.repository.atomic(apply, scope=Scope(tenant_id, "dispatch"))
 
 
 @dataclass(frozen=True)
@@ -398,7 +417,7 @@ class RetentionSweepResult:
 class RetentionSweeper:
     """Demonstrates REQ-M04-011: an open legal hold always wins over routine retention."""
 
-    def __init__(self, repository: InMemoryRepository) -> None:
+    def __init__(self, repository: Repository) -> None:
         self.repository = repository
 
     def sweep(self, tenant_id: str) -> RetentionSweepResult:
@@ -413,4 +432,4 @@ class RetentionSweeper:
                     retained += 1
             return RetentionSweepResult(retained, skipped)
 
-        return self.repository.atomic(run)
+        return self.repository.atomic(run, scope=Scope(tenant_id, "cases"))
