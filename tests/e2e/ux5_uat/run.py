@@ -576,6 +576,7 @@ class ResearchWorld:
         reports, publications = self.reports.snapshot(), self.publications.snapshot()
         original = self.before.versions[receipt.TENANT, self.identifier]
         return dict(binding=binding, credential=self.credential, original=original.to_api([]),
+                    evidence_snapshot_asset_ids=original.evidence_snapshot_asset_ids,
                     before=self.counts, after=self.facts(reports, publications), writes=self.writes, http=self.http,
                     unchanged=replace(reports, audit_events=[]) == self.before and publications == self.publication_before,
                     audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,
