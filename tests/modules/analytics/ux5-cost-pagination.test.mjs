@@ -53,9 +53,9 @@ class Costs(MockFacts):
             return d
         r = next(row for row in d.samples if row.group == "guided_member")
         return replace(d, samples=tuple(replace(r, id=f"sample-{i:02}", denominator=Decimal(1),
-            numerator=Decimal(100)/size, detail_roles=None if i < 40 else frozenset({hidden_role}),
+            numerator=Decimal(100)/self.size, detail_roles=None if i < 40 else frozenset({self.hidden_role}),
             evidence=(source("active_service_customer", f"customer-{i:02}", START), r.evidence[2+i%5]))
-            for i in range(size)))
+            for i in range(self.size)))
 
 args = ("2026-12-01", "2027-01-01", "mock_reconciliation", None)
 doc = yaml.safe_load(open("api/openapi.yaml"))
@@ -68,6 +68,7 @@ def samples(actor, hidden_role):
     service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("${cutoff}"))
     out = {}
     for size in (40, 50):
+        facts.size, facts.hidden_role = size, hidden_role
         overview = checked("Overview", service.view(p, *args))
         pages = [service.records(p, "service_cost_per_customer", *args, None, offset, 20) for offset in (0,20)]
         out[str(size)] = dict(overview=overview,
