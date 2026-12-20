@@ -351,6 +351,31 @@ for (const [scenario, name, corrupt] of [
   });
 }
 
+async function rejectCurrentAndRetry(t, scenario, corrupt) {
+  const ui = await mount(t, scenario);
+  const proof = accepted(scenario, ui.posts[0]);
+  const view = structuredClone(proof.result);
+  view.allowed_actions = scenario.view?.allowed_actions ?? [submit.operation];
+  corrupt(view);
+  ui.model.lookup = () => Response.json(proof);
+  ui.model.current = view;
+  const before = ui.reads.length;
+  await ui.click("查詢原筆");
+  await until(() => ui.queries.length && !ui.find('[data-state="loading"]'));
+  assert.ok(ui.find('[data-state="unknown"]')?.textContent.includes(ui.posts[0].key));
+  assert.equal(ui.reads.length, before + 1);
+  assert.ok(!ui.find(".compliance-form fieldset:enabled"));
+  assert.doesNotMatch(ui.text(), /原命令已確認/);
+  ui.model.current = proof.result;
+  await ui.click("查詢原筆");
+  await until(() => ui.text().includes("原命令已確認提交"));
+  assert.ok(!ui.text().includes(ui.posts[0].key));
+  assert.equal(ui.queries.length, 2);
+  assert.deepEqual(ui.queries[1], ui.queries[0]);
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.uploads.length, scenario.uploads);
+}
+
 for (const [scenario, name, corrupt] of [
   [create, "draft attachment", view => { view.versions[0].content_evidence.label = "其他檔案"; }],
   [revise, "appended revision", view => { view.versions.pop(); }],
@@ -362,28 +387,124 @@ for (const [scenario, name, corrupt] of [
   [use, "unique use ID", view => { view.uses.push(view.uses[0]); }],
   [policyDecide, "policy approval", view => { view.lines[0].versions[0].decision = null; }],
 ]) {
-  test("current GET missing accepted " + name + " keeps the original key locked", async t => {
+  test("current GET missing accepted " + name + " keeps the original key locked",
+    t => rejectCurrentAndRetry(t, scenario, corrupt));
+}
+
+const laterReturn = { ...record, actor_id: id(16), decision: "return" };
+const laterApproval = { ...record, actor_id: id(17), evidence: asset(17) };
+const laterWithdrawal = { ...record, actor_id: id(18), decision: "withdraw", evidence: asset(18) };
+
+for (const [scenario, name, corrupt] of [
+  [policyDecide, "approved policy back to submitted", view => { view.lines[0].versions[0].state = "submitted"; }],
+  [propose, "policy return without a decision", view => { view.lines[0].versions[0].state = "returned"; }],
+  [submit, "submission back to draft", view => { view.versions[0].state = "draft"; }],
+  [decide, "approval back to submitted", view => {
+    view.versions[0].state = "submitted";
+    view.effective_revision = null;
+  }],
+  [withdraw, "withdrawal back to approved", view => {
+    view.versions[0].state = "approved";
+    view.effective_revision = 1;
+  }],
+  [create, "submission at the same version", view => {
+    Object.assign(view.versions[0], { state: "submitted", submitted_at: at });
+  }],
+  [revise, "replacement without a successor", view => { view.versions[1].state = "superseded"; }],
+  [propose, "complete return at the same version", view => {
+    Object.assign(view.lines[0].versions[0], { state: "returned", decision: laterReturn });
+  }],
+  [decide, "complete withdrawal at the same version", view => {
+    view.versions[0].state = "withdrawn";
+    view.versions[0].decisions.push(laterWithdrawal);
+    view.effective_revision = null;
+  }],
+  [use, "missing active approval pointer", view => { view.effective_revision = null; }],
+  [withdraw, "pointer to a withdrawn revision", view => { view.effective_revision = 1; }],
+  [submit, "later approval without evidence", view => {
+    view.version++;
+    Object.assign(view.versions[0], { state: "approved", effective_at: at });
+    view.effective_revision = 1;
+  }],
+  [decide, "later withdrawal still marked active", view => {
+    view.version++;
+    view.versions[0].decisions.push(laterWithdrawal);
+  }],
+  [propose, "later approval with mismatched effective time", view => {
+    view.version++;
+    Object.assign(view.lines[0].versions[0], { state: "approved", decision: laterApproval, effective_at: null });
+  }],
+  [policyDecide, "later supersession without another approval", view => {
+    Object.assign(view, laterPolicyBoard(policyDecide));
+    view.lines[0].versions[0].state = "superseded";
+  }],
+]) {
+  test("current lifecycle rejects " + name, t => rejectCurrentAndRetry(t, scenario, corrupt));
+}
+
+for (const [scenario, name, advance] of [
+  [submit, "approval opens use only on the authorized GET", view => {
+    Object.assign(view.versions[0], { state: "approved", effective_at: at, decisions: [laterApproval] });
+    view.effective_revision = 1;
+    view.allowed_actions = [use.operation];
+  }],
+  [use, "withdrawal retains historical use", view => {
+    view.versions[0].state = "withdrawn";
+    view.versions[0].decisions.push(laterWithdrawal);
+    view.effective_revision = null;
+  }],
+  [decide, "a new approved material supersedes the original", view => {
+    Object.assign(view, laterMaterial(view));
+    view.versions[0].state = "superseded";
+    Object.assign(view.versions[1], { state: "approved", submitted_at: at, effective_at: at, decisions: [laterApproval] });
+    view.effective_revision = 2;
+  }],
+  [propose, "independent approval of a proposal", view => {
+    Object.assign(view.lines[0].versions[0], { state: "approved", decision: laterApproval, effective_at: at });
+  }],
+  [policyDecide, "a new approved policy supersedes the original", view => {
+    Object.assign(view, laterPolicyBoard(policyDecide));
+    const rows = view.lines[0].versions;
+    rows[0].state = "superseded";
+    Object.assign(rows[1], { state: "approved", decision: laterApproval, effective_at: at });
+  }],
+]) {
+  test("later lifecycle accepts " + name, async t => {
     const ui = await mount(t, scenario);
     const proof = accepted(scenario, ui.posts[0]);
     const view = structuredClone(proof.result);
-    corrupt(view);
+    view.version++;
+    advance(view);
     ui.model.lookup = () => Response.json(proof);
     ui.model.current = view;
-    const before = ui.reads.length;
-    await ui.click("查詢原筆");
-    await until(() => ui.queries.length && !ui.find('[data-state="loading"]'));
-    assert.equal(ui.reads.length, before + 1);
-    assert.ok(ui.find('[data-state="unknown"]')?.textContent.includes(ui.posts[0].key));
-    assert.ok(!ui.find(".compliance-form fieldset:enabled"));
-    assert.doesNotMatch(ui.text(), /原命令已確認/);
-    ui.model.current = proof.result;
     await ui.click("查詢原筆");
     await until(() => ui.text().includes("原命令已確認提交"));
-    assert.deepEqual(ui.queries[1], ui.queries[0]);
+    assert.equal(!!ui.button(use.label)?.matches(":enabled"), scenario === submit);
+    assert.ok(!ui.text().includes(ui.posts[0].key));
     assert.equal(ui.posts.length, 1);
     assert.equal(ui.uploads.length, scenario.uploads);
   });
 }
+
+test("material ownership requires tenant_id on the current CREATE result",
+  t => rejectCurrentAndRetry(t, create, view => { delete view.tenant_id; }));
+
+test("material ownership denies a cross-tenant CREATE read and clears the original key", async t => {
+  const ui = await mount(t, create);
+  const proof = accepted(create, ui.posts[0]);
+  ui.model.lookup = () => Response.json(proof);
+  ui.model.current = { ...proof.result, tenant_id: id(52) };
+  await ui.click("查詢原筆");
+  await until(() => ui.find('[data-state="denied"]'));
+  assert.doesNotMatch(ui.text(), /原命令已確認|送出原稿|合成版本二|uc18:/);
+  await ui.click("重新載入");
+  await ui.click("新增素材");
+  await until(() => ui.button(create.label)?.matches(":enabled"));
+  assert.ok(!ui.button("查詢原筆"));
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.uploads.length, 1);
+  assert.equal(ui.queries.length, 1);
+});
 
 test("receipt UTC timestamps reject invalid calendar dates before any current read", async t => {
   const ui = await mount(t, submit);
