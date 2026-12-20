@@ -107,9 +107,13 @@ function checkCosts(authorized: boolean, result: Load<Economics>): { checked: Co
     chainTotals.set(id, 0n);
   }
   const categories = new Map<string, { total: bigint; shares: Map<string, bigint> }>();
+  const sources = new Set<string>();
   for (const row of data.allocations) {
     const allocation = verifiedAllocation(row);
     if (!allocation) return { checked: "allocationGap" };
+    const key = sourceKey(row.source);
+    if (sources.has(key)) return { checked: "allocationGap", mismatch: `${costLabels[row.category]} · 分攤來源重複` };
+    sources.add(key);
     const category = categories.get(row.category) ?? { total: 0n, shares: new Map<string, bigint>() };
     category.total += allocation.total;
     for (const [id, cents] of allocation.shares) {
@@ -374,7 +378,7 @@ function ServiceEconomics({ view }: { view: PeriodResult }) {
       {data.entries.length === 0 ? <p>沒有可用財務紀錄。</p> : <ul>{data.entries.map((entry) => <li key={entry.kind + entry.source.id}>
         {flowLabels[entry.kind]} {entry.chain ? chainLabels[entry.chain] : "待歸屬"} {amount(entry.amount)} {entry.currency.trim() || "幣別待確認"} · <SourceRef source={entry.source} />
       </li>)}</ul>}
-      {data.allocations.map((allocation) => <section key={sourceKey(allocation.source)}>
+      {data.allocations.map((allocation, index) => <section key={index}>
         <h4>{costLabels[allocation.category]} {amount(allocation.source_cost)} {allocation.currency.trim() || "幣別待確認"}</h4>
         {!allocation.source.id.trim() && <p>缺少分攤來源識別碼。</p>}
         {!allocation.source.version.trim() && <p>缺少分攤來源版本。</p>}
