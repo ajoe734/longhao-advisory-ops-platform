@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
-import { ComplianceApi, ComplianceError, denied, type Decision, type Evidence, type Material, type Operation, type PolicyBoard } from "./api";
+import { ComplianceApi, ComplianceError, denied, type AcceptedReceipt, type Decision, type Evidence, type Material, type Operation, type PolicyBoard } from "./api";
 
 type RecordView = Material | PolicyBoard;
 type Prepared<T> = { body: object; verifyResult: (saved: T, actor?: string) => boolean };
@@ -115,8 +115,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
     const original = slot.attempt;
     const stale = () => abort.signal.aborted || original !== slot.attempt;
     const load = async () => {
-      let path = resource;
-      let acceptedVersion: number | undefined;
+      let accepted: AcceptedReceipt | undefined;
       if (read.lookup) {
         if (original?.kind !== "unknown" || !original.request) return;
         const { body, principal, verifyResult } = original.request;
@@ -125,16 +124,18 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
           materialId: original.owner?.id, body, principal,
         }, (result, actor) => validRecord(result, resource, original.owner) && verifyResult(result as T, actor), abort.signal);
         if (stale() || proof.kind !== "accepted") return;
-        path = proof.path;
-        acceptedVersion = proof.version;
+        accepted = proof;
       }
+      const path = accepted?.path ?? resource;
       const next = await api.get<T>(path, abort.signal);
       if (stale()) return;
       if (!validRecord(next, path, original?.owner)
-          || (create && "id" in next && next.created_by !== original?.request?.principal?.actor)) throw new Error();
-      observeVersion(api, path, next, acceptedVersion);
+          || (create && "id" in next && next.created_by !== original?.request?.principal?.actor)
+          || (accepted?.verifyCurrent && !await accepted.verifyCurrent(next))) throw new Error();
+      if (stale()) return;
+      observeVersion(api, path, next, accepted?.version);
       setRestricted(false);
-      if (acceptedVersion !== undefined) {
+      if (accepted) {
         delete slot.attempt;
         setAttempt(undefined);
         setNotice("原命令已確認提交。已重新讀取目前版本與操作權限。");

@@ -104,7 +104,11 @@ type Receipt = {
   receipt: { aggregate_id: string; aggregate_version: number; event_ids: string[]; replayed: true };
   result: Material | PolicyBoard;
 };
-type LookupResult = { kind: "unknown" } | { kind: "accepted"; path: string; version: number };
+export type AcceptedReceipt = {
+  kind: "accepted"; path: string; version: number;
+  verifyCurrent?: (current: Material | PolicyBoard) => Promise<boolean>;
+};
+type LookupResult = { kind: "unknown" } | AcceptedReceipt;
 const unknown = { kind: "unknown" } as const;
 const uuid = (value: unknown): value is string => typeof value === "string"
   && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
@@ -156,21 +160,38 @@ async function frozenPolicy(row: PolicyVersion) {
       applicability, system_impact, filing_note, revision, document_evidence, training_evidence, filing_receipt });
 }
 
-// Check the selected historical record before accepting its proof. The
-// service alone can compare both snapshots under the receipt ledger lock.
-async function completeHistory(view: Material | PolicyBoard, query: Lookup, principal: Principal) {
+// Each document has its own append-only sequence, independent of the board version.
+function policyVersions(view: Material | PolicyBoard, scope: unknown, document: unknown) {
+  if (!("lines" in view) || !Array.isArray(view.lines) || !Array.isArray(view.service_gates?.items)) return;
+  const lines = view.lines.filter(line => line?.service_scope === scope && line.document === document);
+  const rows = lines.length === 1 ? lines[0]?.versions : undefined;
+  if (Array.isArray(rows) && rows.every((row, index) => row?.revision === index + 1
+      && row.service_scope === scope && row.document === document)) return rows;
+}
+
+async function policyHistory(view: Material | PolicyBoard, query: Lookup, principal: Principal) {
   const { operation, payload } = query;
-  if (operation === "propose_compliance_policy" || operation === "decide_compliance_policy") {
-    if (!("lines" in view) || !Array.isArray(view.lines) || !Array.isArray(view.service_gates?.items)) return false;
-    const lines = view.lines.filter(line => line?.document === payload.document && line.service_scope === payload.service_scope);
-    if (lines.length !== 1 || !Array.isArray(lines[0]?.versions)) return false;
-    const rows = lines[0].versions;
-    const row = rows.at(-1);
-    if (!row || !completeRevision(row) || rows.length !== row.revision || !await frozenPolicy(row)) return false;
-    if (operation === "propose_compliance_policy") return row.created_by === principal.actor && row.decision === null;
-    return !!row.decision && recorded(row.decision.at) && evidence(row.decision.evidence)
-      && (row.decision.decision !== "approve" || row.effective_at === row.decision.at);
-  }
+  const row = policyVersions(view, payload.service_scope, payload.document)?.at(-1);
+  if (!row || !completeRevision(row) || !await frozenPolicy(row)) return;
+  if (operation === "propose_compliance_policy") {
+    if (row.created_by !== principal.actor || row.decision !== null) return;
+  } else if (!row.decision || !recorded(row.decision.at) || !evidence(row.decision.evidence)
+      || (row.decision.decision === "approve" && row.effective_at !== row.decision.at)) return;
+  return row;
+}
+
+// A later return, approval or replacement can change state and append revisions.
+// The original revision and any decision already taken must remain in place.
+async function retainsPolicy(current: Material | PolicyBoard, saved: PolicyVersion) {
+  const row = policyVersions(current, saved.service_scope, saved.document)?.[saved.revision - 1];
+  if (!row || row.revision_sha256 !== saved.revision_sha256 || row.created_by !== saved.created_by
+      || row.created_at !== saved.created_at || !await frozenPolicy(row)) return false;
+  return !saved.decision || (!!row.decision && row.effective_at === saved.effective_at
+    && await canonicalHash(row.decision) === await canonicalHash(saved.decision));
+}
+
+async function completeMaterialHistory(view: Material | PolicyBoard, query: Lookup, principal: Principal) {
+  const { operation, payload } = query;
   if (!("id" in view) || view.id !== query.aggregate_id || view.tenant_id !== principal.tenant
       || !recorded(view.created_at) || !recorded(view.updated_at) || !Array.isArray(view.versions)) return false;
   const index = typeof payload.revision === "number" ? payload.revision : view.versions.length;
@@ -294,11 +315,16 @@ export class ComplianceApi {
           aggregate_id: id, expected_version: expected, payload: request.payload })
         || receipt?.aggregate_id !== id || receipt.aggregate_version !== expected + 1 || receipt.replayed !== true
         || !Array.isArray(receipt.event_ids) || receipt.event_ids.length !== 1 || !uuid(receipt.event_ids[0])
-        || result?.version !== (version ?? 0) + 1 || !Array.isArray(result.allowed_actions) || result.allowed_actions.length
-        || !await completeHistory(result, request, principal)
-        || !verifyResult(result, principal.actor)) return unknown;
-    // Only the target and public version cross this boundary, never historical grants or gates.
-    return { kind: "accepted", path: policy ? "/policies" : "/materials/" + id, version: result.version };
+        || result?.version !== (version ?? 0) + 1 || !Array.isArray(result.allowed_actions) || result.allowed_actions.length) return unknown;
+    // Never expose historical grants or gates to the current reader.
+    if (policy) {
+      const saved = await policyHistory(result, request, principal);
+      if (!saved || !verifyResult(result, principal.actor)) return unknown;
+      return { kind: "accepted", path: "/policies", version: result.version,
+        verifyCurrent: current => retainsPolicy(current, saved) };
+    }
+    if (!await completeMaterialHistory(result, request, principal) || !verifyResult(result, principal.actor)) return unknown;
+    return { kind: "accepted", path: "/materials/" + id, version: result.version };
   }
 
   post<T>(path: string, body: string, key: string, version?: number) {
