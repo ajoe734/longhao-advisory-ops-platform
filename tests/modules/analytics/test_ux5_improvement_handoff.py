@@ -19,6 +19,7 @@ GROUP = "S03／plan@1／2／2026-01／segment／campaign"
 
 class Facts:
     def __init__(self):
+        self.metric_id = METRIC
         self.rows = tuple(
             Sample(str(i), AT, Decimal(i % 2), Decimal(1), (
                 Evidence("M10", "source_generation", "batch", AT, "S03@2.1"),
@@ -30,7 +31,7 @@ class Facts:
         self.change_page = False
 
     def metric(self, tenant, identifier, period, principal):
-        if identifier != METRIC:
+        if identifier != self.metric_id:
             return Dataset("other")
         self.tenants.append(tenant)
         if self.change_page and len(self.tenants) == 3:
@@ -207,3 +208,38 @@ def test_unknown_reconcile_before_retry(case):
     target.writes[payload["idempotency_key"]] = Receipt(digest=target.calls[-1][2].digest, work_id=" ")
     assert adapter.submit(actor, payload) == result
     assert [call[0] for call in target.calls].count("execute") == 1
+
+
+def test_service_cost_requires_finance_detail_and_statement(case):
+    adapter, actor, payload, facts, target = case
+    facts.metric_id = "service_cost_per_customer"
+    chain = "standard_advisory"
+    facts.dataset = Dataset("statement-v1", (Sample(
+        chain, AT, Decimal(300), Decimal(2),
+        (Evidence("M14", "active_contract_service", "contract-service", AT, "statement-v1"),
+         Evidence("M13", "cost", "item", AT, "3")),
+        chain, detail_roles=frozenset({"finance_checker"}),
+    ),))
+    adapter = ImprovementHandoff(adapter.analytics, {"M13": target})
+    payload["selection"].update(metric=facts.metric_id, group=chain, record_id=chain)
+    payload.update(module="M13", target="120")
+    finance = replace(actor, roles=frozenset({"finance_checker"}))
+    target.actor = finance
+    source = adapter.preview(finance, payload["selection"])
+    assert (source.value, source.unit, source.source_version) == ("150", "TWD", "statement-v1")
+    payload.update(fingerprint=source.fingerprint)
+    with pytest.raises(PlatformError):
+        adapter.submit(replace(actor, roles=frozenset({"service_supervisor"})), payload)
+    assert not target.calls
+    assert adapter.submit(finance, payload).state == "confirmed"
+    facts.dataset = replace(facts.dataset, version="statement-v2")
+    with pytest.raises(PlatformError, match="SOURCE_CHANGED"):
+        adapter.submit(finance, payload)
+    assert len(target.writes) == 1
+
+
+def test_unrelated_receipt_is_unknown(case, monkeypatch):
+    adapter, actor, payload, _, target = case
+    monkeypatch.setattr(target, "lookup", lambda principal, command: Receipt(digest="other", work_id="unrelated"))
+    result = adapter.submit(actor, payload)
+    assert result.state == "unknown" and result.work_id is None and not target.writes

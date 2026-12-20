@@ -12,7 +12,7 @@ from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import PlatformError, Principal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .domain import TAIPEI, decimal_wire
+from .domain import CHAINS, TAIPEI, decimal_wire
 from .service import AnalyticsService
 
 OWNERS = {
@@ -140,7 +140,8 @@ class ImprovementHandoff:
                     or any(page[k] != overview[k] for k in ("period", "mode", "metric_version"))):
                 raise _stale()
             for row in page["records"]:
-                if row["state"] != "observed" or row["group"] != selected.group or row["id"] in rows:
+                if (row["state"] != "observed" or row["group"] != selected.group
+                        or not row["id"].strip() or row["id"] in rows):
                     raise _stale()
                 rows[row["id"]] = row
             offset = page["next_offset"]
@@ -155,11 +156,22 @@ class ImprovementHandoff:
         # Bind the entire cohort, but forward only selected evidence without navigation links.
         evidence = tuple(Reference(**{k: ref[k] for k in Reference.model_fields})
                          for ref in rows[selected.record_id]["sources"])
-        rules = {ref.version for ref in evidence if ref.module == "M10" and ref.resource == "source_generation"}
         if selected.metric == "service_cost_per_customer":
+            if (selected.group not in CHAINS or selected.record_id != selected.group
+                    or not any(ref.module == "M14" and ref.resource == "active_contract_service"
+                               and ref.version == metric["source_version"] for ref in evidence)):
+                raise _stale()
             rules = {overview["metric_version"]}  # computation rule, separate from statement version
-        if not rules:
-            raise _stale()
+        else:
+            rules = set()
+            for row in rows.values():
+                versions = {ref["version"] for ref in row["sources"]
+                            if ref["module"] == "M10" and ref["resource"] == "source_generation"}
+                if len(versions) != 1:
+                    raise _stale()
+                rules.update(versions)
+            if len(rules) != 1:
+                raise _stale()
         data = dict(selection=selected.model_dump(), metric_version=overview["metric_version"],
                     source_version=metric["source_version"], rule_versions=tuple(sorted(rules)),
                     value=group["value"], unit=metric["unit"], numerator=group["numerator"],
