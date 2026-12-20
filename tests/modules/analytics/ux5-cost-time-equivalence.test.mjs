@@ -66,7 +66,7 @@ def checked(name, value):
     validator(name).validate(value)
     return value
 
-def make_pages(envelope_meta, all_rows, p0_mut, p1_mut, p0_extra=None):
+def make_pages(envelope_meta, all_rows, p0_mut, p1_mut, p0_extra=None, invalid_offsets=()):
     rows0 = copy.deepcopy(all_rows[0:20])
     p0_mut(rows0[0])
     if p0_extra:
@@ -76,6 +76,7 @@ def make_pages(envelope_meta, all_rows, p0_mut, p1_mut, p0_extra=None):
     rows1 = [replay, *copy.deepcopy(all_rows[20:39])]
     rows2 = [copy.deepcopy(all_rows[39])]
     pages = []
+    rec_validator = validator("RecordResult")
     for offset, rows, nxt in [(0, rows0, 20), (20, rows1, 40), (40, rows2, None)]:
         page = {
             **copy.deepcopy(envelope_meta),
@@ -84,7 +85,12 @@ def make_pages(envelope_meta, all_rows, p0_mut, p1_mut, p0_extra=None):
             "total": 40,
             "next_offset": nxt,
         }
-        pages.append(checked("RecordResult", page))
+        if offset in invalid_offsets:
+            errors = [e.message for e in rec_validator.iter_errors(page)]
+            assert errors and all("does not match" in msg for msg in errors), errors
+            pages.append(page)
+        else:
+            pages.append(checked("RecordResult", page))
     return pages
 
 def set_times(record_at=None, source0_at=None, source1_at=None, numerator=None, version_suffix=None):
@@ -104,9 +110,11 @@ def set_times(record_at=None, source0_at=None, source1_at=None, numerator=None, 
 REC_SHORT = "2026-12-02T01:00:00.1234Z"
 REC_PADDED = "2026-12-02T01:00:00.123400Z"
 REC_ONE_US = "2026-12-02T01:00:00.123401Z"
+REC_OFFSET = "2026-12-02T09:00:00.123400+08:00"
 SRC_PLAIN = "2026-12-02T01:00:00Z"
 SRC_PADDED = "2026-12-02T01:00:00.000000Z"
 SRC_ONE_US = "2026-12-02T01:00:00.000001Z"
+SRC_OFFSET = "2026-12-02T09:00:00+08:00"
 BND_PLAIN = "2026-11-30T16:00:00Z"
 BND_PADDED = "2026-11-30T16:00:00.000000Z"
 BEFORE_PERIOD = "2026-11-30T15:59:59.999999Z"
@@ -149,6 +157,17 @@ for actor in ("finance-operator", "service-supervisor"):
         "sourceVersionChanged": make_pages(meta, all_rows,
             set_times(record_at=REC_SHORT, source0_at=SRC_PLAIN, source1_at=SRC_PLAIN),
             set_times(record_at=REC_PADDED, source0_at=SRC_PADDED, source1_at=SRC_PADDED, version_suffix="-changed")),
+        "recordOffsetForward": make_pages(meta, all_rows,
+            set_times(record_at=REC_SHORT), set_times(record_at=REC_OFFSET), invalid_offsets=(20,)),
+        "recordOffsetSwapped": make_pages(meta, all_rows,
+            set_times(record_at=REC_OFFSET), set_times(record_at=REC_SHORT), invalid_offsets=(0,)),
+        "sourceOffsetForward": make_pages(meta, all_rows,
+            set_times(source0_at=SRC_PLAIN), set_times(source0_at=SRC_OFFSET), invalid_offsets=(20,)),
+        "sourceOffsetSwapped": make_pages(meta, all_rows,
+            set_times(source0_at=SRC_OFFSET), set_times(source0_at=SRC_PLAIN), invalid_offsets=(0,)),
+        "bothOffsetSame": make_pages(meta, all_rows,
+            set_times(record_at=REC_OFFSET, source0_at=SRC_OFFSET),
+            set_times(record_at=REC_OFFSET, source0_at=SRC_OFFSET), invalid_offsets=(0, 20)),
         "boundaryEquivalent": make_pages(meta, all_rows,
             set_times(record_at=BND_PLAIN, source0_at=SRC_PLAIN),
             set_times(record_at=BND_PADDED, source0_at=SRC_PADDED)),
@@ -336,15 +355,20 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       });
     }
 
-    for (const variant of ["recordOneMicro", "sourceOneMicro", "amountChanged", "sourceVersionChanged"]) {
+    for (const variant of [
+      "recordOneMicro", "sourceOneMicro", "amountChanged", "sourceVersionChanged",
+      "recordOffsetForward", "recordOffsetSwapped",
+      "sourceOffsetForward", "sourceOffsetSwapped",
+      "bothOffsetSame",
+    ]) {
       test(`${route} ${actor} conflict, sticky error and safe reread for ${variant}`, async t => {
         const data = buildData(actor, variant);
         const v = await mount(t, route, data, undefined, actor);
         const noFinance = () => assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
 
         await v.click("查看每戶服務成本來源", () => v.rows()?.length === 20);
-        await v.click("下一頁", () => v.conflict());
-        assert.ok(v.conflict());
+        await v.click("下一頁", () => v.conflict() || (v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38")));
+        assert.ok(v.conflict(), `${route} ${actor} ${variant} did not trigger cost conflict at offset 20`);
         assert.ok(!v.rows() && !v.open());
         assert.match(v.metricText(), /成本來源不一致，待核對/);
         assert.doesNotMatch(v.metricText(), /2\.5 元/);
