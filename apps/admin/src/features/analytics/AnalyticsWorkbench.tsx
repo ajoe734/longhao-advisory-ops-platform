@@ -1,3 +1,4 @@
+import { AnalyticsImprovementHandoff, type ImprovementPort } from "./AnalyticsImprovementHandoff";
 import { useCostEvidence } from "./AnalyticsCostEvidence";
 import { instantMicros, validDay } from "./AnalyticsTime";
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
@@ -611,7 +612,7 @@ function layoutSettled(period: PeriodResult) {
     (!period.column?.data.can_view_economics || period.economicsResult.kind !== "loading");
 }
 
-function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: typeof fetch; query: Query; reload: () => void }) {
+function Results({ fetcher, query, reload, saved, improvementPort }: { improvementPort?: ImprovementPort;  saved: View; fetcher: typeof fetch; query: Query; reload: () => void }) {
   const [filter, setFilter] = useState(saved.filter);
   const analysis = usePeriod(fetcher, query.analysis, true, saved, "analysis");
   const current = analysis.column;
@@ -663,6 +664,7 @@ function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: type
     <div className={previous ? "analytics-periods" : undefined}>
       <SourceNavigation.Provider value={{ side: "analysis", view: saved, restore }}>
         <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload} />
+        <AnalyticsImprovementHandoff view={analysis} port={improvementPort} />
       </SourceNavigation.Provider>
       {previous && <SourceNavigation.Provider value={{ side: "baseline", view: saved, restore }}>
         <PeriodDetails view={baseline} label="基準期間" reload={reload} />
@@ -678,7 +680,7 @@ function validRange({ period_start, period_end }: Filters) {
 
 type QueryDraft = { analysis: Filters; baseStart: string; baseEnd: string };
 
-export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
+export function AnalyticsWorkbench({ fetcher, improvementPort }: { fetcher: typeof fetch; improvementPort?: ImprovementPort }) {
   const { view: saved, draft: edits, saveDraft } = useEntry(fetcher, () => ({ analysis: initialFilters() }));
   // Empty fields are intentional edits. Only fall back to the applied query as a whole.
   const fields: QueryDraft = edits ? JSON.parse(edits) : {
@@ -736,6 +738,6 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
     <p id="analytics-range" role={error ? "alert" : undefined}>
       {error || "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。"}
     </p>
-    {!edits && <Results saved={saved} key={generation} query={saved.query} fetcher={fetcher} reload={reload} />}
+    {!edits && <Results improvementPort={improvementPort} saved={saved} key={generation} query={saved.query} fetcher={fetcher} reload={reload} />}
   </section>;
 }
