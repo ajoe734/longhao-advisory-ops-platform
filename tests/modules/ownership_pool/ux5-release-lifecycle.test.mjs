@@ -76,7 +76,7 @@ async function transfers(t, history, result) {
   const fetcher = async (url, init) => {
     if (init.method === "POST") {
       posts.push({ url, headers: new Headers(init.headers), body: JSON.parse(init.body) });
-      return result;
+      return typeof result === "function" ? result(posts.length) : result;
     }
     reads.push(url);
     if (url === poolPath) return page([first, second].map(row => ({
@@ -86,12 +86,18 @@ async function transfers(t, history, result) {
     assert.ok(customer, url);
     return history(customer);
   };
-  await act(async () => {
+  const render = (sessionFetch, identity) => act(async () => {
     app.render(createElement(OwnershipTransfersScreen, {
-      path: "/ownership/transfers", template: "/ownership/transfers", fetcher,
+      path: "/ownership/transfers", template: "/ownership/transfers", fetcher: sessionFetch, identity,
     }));
   });
-  return { reads, posts, remove: () => act(() => app.render(null)) };
+  await render(fetcher, null);
+  return {
+    reads, posts, remove: () => act(() => app.render(null)),
+    switchSession: () => render((...args) => fetcher(...args), {
+      key: "new-user", actor_id: "new-actor", roles: ["sales_supervisor"], actor_type: "human",
+    }),
+  };
 }
 
 test("two clicks before React commits submit only one pending release", async t => {
@@ -382,7 +388,9 @@ test("UI-23 sends one versioned release through a same-customer refresh and rend
 
 test("P3 UI-23 blocks another click on the rejected version after a 412", async t => {
   const result = Promise.withResolvers();
-  const { reads, posts } = await transfers(t, row => page([row]), result.promise);
+  let current = first;
+  const { reads, posts } = await transfers(t, () => page([current]), attempt => attempt === 1
+    ? result.promise : Response.json({ id: "pool-a" }, { status: 201 }));
   await choose(first);
   act(() => release().click());
   outside.focus();
@@ -400,6 +408,20 @@ test("P3 UI-23 blocks another click on the rejected version after a 412", async 
   assert.deepEqual({ disabled, canReload, versions: posts.map(post => post.headers.get("If-Match")) },
     { disabled: true, canReload: true, versions: ['"3"'] });
   assert.doesNotMatch(main.textContent, /private detail/);
+  current = { ...first, version: 4, allowed_actions: [] };
+  await act(async () => button("重載與檢視差異").click());
+  assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(first)]);
+  assert.match(main.textContent, /版本 3.*版本 4/);
+  assert.ok(release().disabled);
+  current = { ...first, version: 5 };
+  await choose(first);
+  assert.equal(posts.length, 1);
+  assert.ok(!release().disabled);
+  current = { ...first, version: 6, state: "released", allowed_actions: [], valid_until: first.updated_at };
+  await act(async () => release().click());
+  assert.deepEqual(posts.map(post => post.headers.get("If-Match")), ['"3"', '"5"']);
+  assert.notEqual(posts[0].headers.get("Idempotency-Key"), posts[1].headers.get("Idempotency-Key"));
+  assert.equal(release(), undefined);
 });
 
 test("unmounting UI-23 before a late release response leaves the next screen alone", async t => {
@@ -490,4 +512,57 @@ test("R2 an unknown release survives a failed read and an unchanged authorized v
   assert.doesNotMatch(main.textContent, /尚未確認/);
   render(ready({ ...first, version: 4 }));
   assert.ok(!release().disabled);
+});
+
+test("P4 UI-23 recovers a lost POST response with history GETs only", async t => {
+  let current = first;
+  const { reads, posts } = await transfers(t, () => page([current]), async () => {
+    throw new TypeError("private detail");
+  });
+  await choose(first);
+  await act(async () => release().click());
+  assert.ok(release().disabled);
+  assert.match(main.textContent, /尚未確認/);
+  assert.doesNotMatch(main.textContent, /private detail|已釋出|成功/);
+  await act(async () => button("重新整理").click());
+  assert.ok(release().disabled);
+  current = { ...first, version: 4 };
+  await act(async () => button("重新整理").click());
+  assert.ok(!release().disabled);
+  assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(first), historyPath(first)]);
+  assert.equal(posts.length, 1);
+});
+
+test("P5 UI-23 ignores a late success after leaving and returning to the same customer", async t => {
+  const result = Promise.withResolvers();
+  const { reads, posts } = await transfers(t, row => page([row]), result.promise);
+  await choose(first);
+  act(() => release().click());
+  await choose(second);
+  await choose(first);
+  assert.ok(release().disabled);
+  const before = [...reads];
+  await act(async () => result.resolve(Response.json({ id: "pool-a" }, { status: 201 })));
+  assert.deepEqual(reads, before);
+  assert.equal(posts.length, 1);
+  assert.match(main.textContent, /sales-a/);
+  assert.doesNotMatch(main.textContent, /sales-b|處理中|已釋出|成功/);
+});
+
+test("P6 UI-23 ignores a former session's 412 on the same customer", async t => {
+  const result = Promise.withResolvers();
+  const { reads, posts, switchSession } = await transfers(t, row => page([row]), result.promise);
+  await choose(first);
+  act(() => release().click());
+  await switchSession();
+  await choose(first);
+  assert.match(main.textContent, /sales-a/);
+  const before = [...reads];
+  await act(async () => result.resolve(Response.json({
+    ...problem, status: 412, code: "stale_version", current_version: 4, correlation_id: "old-session",
+  }, { status: 412 })));
+  assert.doesNotMatch(main.textContent, /private detail|old-session|stale_version|尚未確認|處理中/);
+  assert.ok(!release().disabled);
+  assert.deepEqual(reads, before);
+  assert.equal(posts.length, 1);
 });
