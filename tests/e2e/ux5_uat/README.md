@@ -364,7 +364,7 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 
 ## UX5-UAT-DEV-15 驗證紀錄
 
-首次交付，無前輪退修。隔離分支 `codex/ux5-uat-dev-15` 的基準為 [DEV-14 合併](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/306) `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。下表程式版 `3adf50b63a99d622c6cf7e6548486f9ea26d6c0f` 後只補本文件。候選完整 SHA、同版 CI、Antigravity 獨審及合併 SHA 分別見本卡 handoff、PR 與 GitHub bus。
+首次交付，無前輪退修。隔離分支 `codex/ux5-uat-dev-15` 的基準為 [DEV-14 合併](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/306) `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。下表首版程式為 `3adf50b63a99d622c6cf7e6548486f9ea26d6c0f`，只補文件後的首輪 PR head 為 `76e7e2901f7cb6ccdcc57ac53ef24b38d789de40`。候選完整 SHA、同版 CI、Antigravity 獨審及合併 SHA 分別見本卡 handoff、PR 與 GitHub bus。
 
 | 驗收與觸發方式 | 實作與實跑結果 | 界線 |
 |---|---|---|
@@ -381,6 +381,13 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 | `python3 -m pytest -q -rs --tb=short "$U" --junitxml="$out/ux5.xml"` 與 `grep -q ' skipped="0"' "$out/ux5.xml"` | 928 過、0 敗、0 錯誤、0 略過，退出 0。含 S21.2 的 81 項。有 Starlette TestClient 的 httpx 棄用提示 |
 | `for mod in "$U"/*.mjs; do node --check "$mod" || exit 1; done`、`node --test --test-reporter=tap "$U/audit-reload-races.test.mjs"` | 14 支語法通過，13 項重載回歸通過，0 敗、0 略過、0 待辦，皆退出 0 |
 | `python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/check_public_repository.py` | 240 個操作、407 個 schema、64 份事件契約，7 份 SQL 語法，1,790 個檔案的指定公開檢查，皆退出 0。未執行資料庫或 RLS |
+
+### 首輪 CI 的拒讀詳情逾時
+
+[PR #309](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/309) 首輪 `76e7e2901f7cb6ccdcc57ac53ef24b38d789de40` 本機重跑 928 過、0 略過，退出 0。[Chrome 工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50602845719/job/156141466201) 的 S00.1 正負例符合預期，S21.2 三寬均在 `denied_detail` 逾時。[原件 17355934858](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50602845719/artifacts/17355934858) ZIP 摘要核對相符。以原版及 `ci-50602845719-1-recovery` 重驗 `85a251a2df8ed021a89ff9e3af8487ae086ad3a1b853df0e914c0dfc2dde745d`，結果 FAIL、退出 1。
+
+- `effects-recovery-world.json` 已記錄 36 筆 GET、6 筆拒讀及 0 寫入。`effects-recovery.json` 每寬完成至切換身分的拒讀佇列，缺最後一筆詳情回應。原 `page.evaluate` 等到 fetch 回傳標頭後即結束，頁面未消耗本文。以 Node 22.23.5 對原回呼傳入 403 JSON Response，`assert.ok(response.bodyUsed)` 失敗，退出 1。
+- 修正僅及探測器的直接拒讀 GET。[readDeniedDetail](recovery.mjs) 在頁面內讀完並回傳 JSON，保留對實際請求、身分、狀態、ETag、追蹤碼與 ASGI 摘要的核對。相同 Node 重現改用新回呼，本文已讀且拒絕碼正確，退出 0。[test_denied_detail_reads_body_in_page](test_recovery.py) 使用同輪 TestClient 原件回歸。未放寬超時、必查欄位或零重送斷言。修後實機結論須以新 head 的 run 與原件為準。
 
 ## UX5-UAT-DEV-14 驗證紀錄
 

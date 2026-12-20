@@ -150,6 +150,14 @@ export function assertRecovery(step, original) {
   }
 }
 
+// Consume the body in the page. A fetch resolved at headers alone can leave
+// Playwright waiting for the unused response until the viewport deadline.
+export async function readDeniedDetail({ path, authorization }) {
+  const response = await fetch(path, { headers: { Authorization: authorization }, redirect: "error",
+    signal: AbortSignal.timeout(10000) });
+  return response.json();
+}
+
 async function recovery(page, trace, check, actors) {
   const root = page.locator(".screen .provider-recovery");
   const identity = page.locator(".identity select");
@@ -174,7 +182,7 @@ async function recovery(page, trace, check, actors) {
     check.stage = phase;
     const denied = phase.startsWith("denied");
     const actor = actors[denied ? "sales" : operator];
-    const [response, keys] = await Promise.all([
+    const [response, observation] = await Promise.all([
       path && page.waitForResponse(r => requestPath(r.url()) === path),
       act(),
     ]);
@@ -187,13 +195,14 @@ async function recovery(page, trace, check, actors) {
       const headers = response.headers();
       step.http = { actor: actor.key, actor_id: actor.actor_id, method: request.method(),
         path: requestPath(response.url()), status: response.status(), etag: headers.etag ?? null,
-        correlation: headers["x-correlation-id"], body: await response.json() };
+        correlation: headers["x-correlation-id"],
+        body: phase === "denied_detail" ? observation : await response.json() };
     }
     if (phase === "queue" || phase === "reload") {
       step.navigation = await page.evaluate(() => performance.getEntriesByType("navigation")[0].type);
       assert.equal(step.navigation, phase === "queue" ? "navigate" : "reload");
     }
-    if (Array.isArray(keys)) step.keys = keys;
+    if (Array.isArray(observation)) step.keys = observation;
     if (phase === "queue") {
       assert.equal(step.http.body.items.length, 1);
       original = step.http.body.items[0];
@@ -237,9 +246,8 @@ async function recovery(page, trace, check, actors) {
   await visit("denied", base, async () => { await identity.selectOption("sales"); }, queue);
   // The denied UI has no row to open. Recheck the same original directly with
   // that identity. No route fulfilment, UI override or command is involved.
-  await visit("denied_detail", detail, () => page.evaluate(async ({ path, authorization }) => {
-    await fetch(path, { headers: { Authorization: authorization }, redirect: "error" });
-  }, { path: detail, authorization: actors.sales.authorization }));
+  await visit("denied_detail", detail, () => page.evaluate(readDeniedDetail,
+    { path: detail, authorization: actors.sales.authorization }));
 }
 
 async function main() {

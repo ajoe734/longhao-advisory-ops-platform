@@ -141,6 +141,31 @@ def test_read_boundary(tmp_path, observations):
     assert all(r["result"] == "NOT_RUN" for r in report["cases"] if r["source"].get("flow_id") == "UC-21-C")
 
 
+def test_denied_detail_reads_body_in_page(observations):
+    """A response handle alone cannot establish the redacted problem returned by the GET."""
+    _, _, trace, _, _ = observations
+    script = r"""
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { readDeniedDetail } from "./tests/e2e/ux5_uat/recovery.mjs";
+const { path, body, actor, status } = JSON.parse(readFileSync(0, "utf8"));
+const response = Response.json(body, { status });
+globalThis.fetch = async (url, options) => {
+  assert.equal(url, path);
+  assert.equal(options.headers.Authorization, "sales");
+  assert.equal(options.method ?? "GET", "GET");
+  assert.equal(options.redirect, "error");
+  return response;
+};
+const observed = await readDeniedDetail({ path, authorization: actor });
+assert.equal(response.bodyUsed, true);
+assert.deepEqual(observed, body);
+"""
+    http = trace["checks"][0]["steps"][-1]["http"]
+    subprocess.run(["node", "--input-type=module", "--eval", script], input=json.dumps(http), text=True,
+                   cwd=receipt.ROOT, check=True, timeout=10, env=run.environment())
+
+
 def test_mounted_recovery_app(observations):
     """Replay only recorded responses at fetch. Mount the real shell twice and operate its controls."""
     _, _, trace, _, bootstrap = observations
