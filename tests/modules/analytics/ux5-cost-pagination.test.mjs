@@ -101,6 +101,7 @@ def samples(actor, hidden_role, parent=False, split=False, households=False):
         facts.size, facts.hidden_role = size, hidden_role
         overview = checked("Overview", service.view(p, *args))
         if split:
+            out[f"known{size}"] = json.loads(json.dumps(overview))
             m = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
             m["groups"][0]["observations"] = None
             checked("Overview", overview)
@@ -154,6 +155,9 @@ out["supervisor"] = samples("service-supervisor", "finance_operator")
 out["parent"] = samples("service-supervisor", "finance_operator", parent=True)
 out["finance-operator"] = samples("finance-operator", "service_supervisor", split=True)
 out["service-supervisor"] = samples("service-supervisor", "finance_operator", split=True)
+extra = json.loads(json.dumps(out["service-supervisor"]["40"]["pages"]))
+extra[1]["records"][-2]["numerator"] = "5"
+out["extraOnline"] = [checked("RecordResult", page) for page in extra]
 out["households"] = {actor: samples(actor, hidden, parent=True, households=True)
                      for actor, hidden in [("finance-operator", "service_supervisor"), ("service-supervisor", "finance_operator")]}
 print(json.dumps(out))
@@ -200,7 +204,7 @@ async function mount(t, route, data, finance, identity = "finance-operator") {
   const conflict = () => button("重新核對成本");
   const rows = () => find(".analytics-drill tbody")?.rows;
   const amount = label => [...(find(".analytics-economics table")?.rows ?? [])].find(r => r.cells[0].textContent === label)?.cells[1].textContent;
-  const ready = () => amount("總服務成本") === String(Number(data.economics?.total_cost ?? 100));
+  const ready = () => amount("總服務成本") === String(Number(data.economics?.total_cost));
   async function click(name) {
     const before = reads.length;
     const target = button(name);
@@ -539,6 +543,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
             assert.equal(+metric.numerator, 16.4);
             assert.equal(+metric.denominator, ["40", "missing"].includes(scenario) ? 40 : 41);
             assert.ok(rows.every(r => +r.numerator === 0.41));
+            assert.equal(rows.filter(r => +r.denominator === 1).length, scenario === "missing" ? 39 : 40);
           }
           const gate = Promise.withResolvers();
           const v = await mount(t, route, data, late && gate.promise, actor);
@@ -580,6 +585,30 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           else assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
         });
       }
+    }
+  }
+}
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  test(route + " exact coverage supervisor extra online cent", async t => {
+    const data = { ...fixtures.supervisor[40], pages: fixtures.extraOnline };
+    const v = await mount(t, route, data, undefined, "service-supervisor");
+    await v.click("下一頁");
+    assert.ok(v.conflict() && !v.open() && !v.rows());
+    assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
+  });
+
+  for (const actor of ["service-supervisor", "finance-operator"]) {
+    for (const size of [40, 41]) {
+      test(`${route} exact coverage ${actor} known 39+1 of ${size}`, async t => {
+        const split = fixtures[actor];
+        const data = { ...split[40], overview: split["known" + size] };
+        assert.equal(costMetric(data).groups[0].observations, size - 1);
+        const v = await mount(t, route, data, undefined, actor);
+        await v.click("下一頁");
+        assert.ok(!v.conflict() && v.open() && v.rows().length === 20);
+        if (actor === "service-supervisor") assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
+      });
     }
   }
 }
