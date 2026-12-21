@@ -146,6 +146,20 @@ def original(diagnostic, request):
         yield s, service, agent, analyst, case, now, assigned.etag, replays
 
 
+def test_manual_annual_intake_cannot_replace_s06(diagnostic):
+    with diagnostic["scenario"]() as (s, subject):
+        request, raw = diagnostic["command"](s, subject, "M13", "manual-annual")
+        service = s.service("M13", "service")
+        agent = staff_context(s.client.app.state.runtime, request["actor"])
+        before = effects(s)
+        denied = M13Controller(service).handle(
+            "create_service_case", agent, raw_body=raw,
+            headers={"Idempotency-Key": request["key"]},
+        )
+        assert denied.status == 409 and denied.body["code"] == "annual_obligation_required"
+        assert effects(s) == before
+
+
 def test_original_authorization_and_replay(original):
     s, service, agent, analyst, case, now, etag, _ = original
     version = int(etag.strip('"'))
@@ -230,6 +244,13 @@ def test_original_schedule(original):
         )
 
     baseline = effects(s)
+    # An available authority with no matching cycle is distinct from an outage.
+    inputs = s.service("M10", "service").source_inputs
+    with patch.object(inputs, "lookup", return_value=None) as lookup:
+        denied = schedule()
+        lookup.assert_called_once_with(*next(iter(baseline[1].annual_review_cases)))
+        assert denied.status == 409 and denied.body["code"] == "annual_obligation_missing"
+        assert effects(s) == baseline
     with patch.object(s.service("M10", "service"), "source_inputs", None):
         denied = schedule()
         assert denied.status == 503 and denied.body["code"] == "dependency_unavailable"
