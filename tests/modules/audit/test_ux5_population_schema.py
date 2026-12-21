@@ -1,4 +1,4 @@
-"""UX5-AUDIT W01/W04. Exercise the proposal on top of the real UX4 and core DDL."""
+"""UX5-AUDIT W01/W04. Exercise the numbered audit schema and its runtime grants."""
 import json
 import os
 from uuid import UUID
@@ -7,31 +7,36 @@ import pytest
 from pglast import ast, parse_sql
 from psycopg import sql
 
+from database.tools.verify_database import numbered_migrations
 from modules.audit.population import digest
 from tests.modules.audit.test_ux5_population_lock import Plan, ORIGINALS
-from tests.modules.audit.verify_population_schema import PROPOSAL, UX4, binaries, execute
+from tests.modules.audit.verify_population_schema import binaries, execute
 
 TABLES = ("population", "selection", "sample_capture", "sample_lock")
+HISTORY = ("scope", "sample", "record", *TABLES)
 
 
-def test_postgresql_proposal_reuses_ux4_tables_and_tenant_keys():
-    def tables(path):
-        return {stmt.stmt.relation.relname: stmt.stmt for stmt in parse_sql(path.read_text())
-                if isinstance(stmt.stmt, ast.CreateStmt)}
-
-    new = tables(PROPOSAL)
-    assert set(new) == set(TABLES)
+def test_numbered_audit_tables_and_tenant_keys():
+    tables = {}
+    for path in numbered_migrations():
+        for raw in parse_sql(path.read_text(encoding="utf-8")):
+            stmt = raw.stmt
+            if isinstance(stmt, ast.CreateStmt) and stmt.relation.schemaname == "internal_audit":
+                assert stmt.relation.relname not in tables
+                tables[stmt.relation.relname] = stmt
+    assert set(tables) == {"plan", *HISTORY}
     targets = set()
-    for table in new.values():
-        assert table.relation.schemaname == "internal_audit"
+    for name, table in tables.items():
         for fk in table.tableElts:
             if isinstance(fk, ast.Constraint) and fk.pktable:
                 assert fk.fk_attrs[0].sval == fk.pk_attrs[0].sval == "tenant_id"
                 if fk.pktable.schemaname == "internal_audit":
-                    targets.add(fk.pktable.relname)
+                    assert fk.pktable.relname in tables
+                    if name in TABLES:
+                        targets.add(fk.pktable.relname)
                     assert fk.fk_attrs[1].sval == "plan_id"
                     assert fk.pk_attrs[1].sval == ("id" if fk.pktable.relname == "plan" else "plan_id")
-    assert targets & tables(UX4).keys() == {"plan", "sample", "record"}
+    assert targets == {"plan", "sample", "record", "population", "selection", "sample_capture"}
 
 
 def test_offline_constraints():
@@ -192,13 +197,6 @@ def seed(plan, population, samples, lock):
         ))
     # Same source and hash under a different plan. A legacy original has no selection.
     yield insert("internal_audit.sample", samples[0], plan_id=OTHER_PLAN, id=OTHER_SAMPLE)
-    yield """GRANT USAGE ON SCHEMA internal_audit TO longhao_m14;
-             GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA internal_audit TO longhao_m14;
-             GRANT UPDATE ON internal_audit.plan TO longhao_m14;"""
-    for name in TABLES:
-        # Test-only privileges make mutation attempts reach the triggers.
-        yield f"GRANT UPDATE, DELETE, TRUNCATE ON internal_audit.{name} TO longhao_m14;"
-    yield "SET ROLE longhao_m14;"
 
 
 def cases(*, rls):
@@ -222,7 +220,7 @@ def cases(*, rls):
         return (f"UPDATE internal_audit.plan SET status='{status}' "
                 f"WHERE tenant_id={tenant} AND id={pid} AND version={version};")
 
-    statements = [ASSERTIONS, *seed(plan, population, samples, lock), begin, advance(2)]
+    statements = [ASSERTIONS, *seed(plan, population, samples, lock), "SET ROLE longhao_m14;", begin, advance(2)]
     for label, change, code in [
         ("foreign manifest asset", dict(manifest_asset_id=FOREIGN_ASSET), "23503"),
         ("non-internal manifest", dict(manifest_asset_id=NON_INTERNAL_ASSET), "23514"),
@@ -317,9 +315,6 @@ def cases(*, rls):
         statements += [
             verify(f"{name} forced RLS flags",
                    f"SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='{table}'::regclass"),
-            reject(f"{name} update", f"UPDATE {table} SET selection_version=42", message="append-only evidence"),
-            reject(f"{name} delete", f"DELETE FROM {table}", message="append-only evidence"),
-            reject(f"{name} truncate", f"TRUNCATE {table} CASCADE", message="append-only evidence"),
             f"SET LOCAL app.tenant_id = {literal(str(OTHER_TENANT))};",
             reject(f"{name} references another tenant", insert(table, row, tenant_id=OTHER_TENANT), "23503"),
         ]
@@ -332,7 +327,21 @@ def cases(*, rls):
                 verify(f"{name} no tenant", f"NOT EXISTS (SELECT FROM {table})"),
             ]
         statements.append(f"SET LOCAL app.tenant_id = {tenant};")
-    return "\n".join([*statements, "COMMIT; RESET ROLE;"])
+    # The runtime role must fail before the trigger. Repeat as the cluster
+    # owner on the committed rows to exercise the trigger itself.
+    statements.extend(mutation_checks("longhao_m14", "42501", "permission denied"))
+    statements.extend(["COMMIT; RESET ROLE;", begin])
+    statements.extend(mutation_checks("postgres", "23514", "append-only evidence"))
+    return "\n".join([*statements, "COMMIT;"])
+
+
+def mutation_checks(role, state, reason):
+    yield verify(f"mutations as {role}", f"current_user = {literal(role)}")
+    for name in HISTORY:
+        table = f"internal_audit.{name}"
+        yield reject(f"{role} {name} update", f"UPDATE {table} SET plan_id=plan_id", state, reason)
+        yield reject(f"{role} {name} delete", f"DELETE FROM {table}", state, reason)
+        yield reject(f"{role} {name} truncate", f"TRUNCATE {table} CASCADE", state, reason)
 
 
 def readback(plan):
