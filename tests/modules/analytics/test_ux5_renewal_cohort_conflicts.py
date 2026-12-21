@@ -174,7 +174,7 @@ def test_approved_renewal_window(at, expected):
     assert any(ref["id"] == "win" for ref in record["sources"]) == (expected == "1")
 
 
-def generated_batch(*, switch_rule=False, replay=True, split_at=None):
+def generated_batch(*, switch_rule=False, replay=True, split_at=None, before_second=None):
     item = replace(ITEM, feature_code="STANDARD_ADVISORY")
     contracts, crm = Entitlements(), CRM()
     contract = Contract(item.contract_id, TENANT, "app", item.customer_id, "signature", "acceptance",
@@ -198,13 +198,20 @@ def generated_batch(*, switch_rule=False, replay=True, split_at=None):
                             {"number": 2 if switch_rule else 1}, expected_version=1,
                             key="generate-renewal", correlation_id=new_id())
     if split_at is not None:
+        if before_second:
+            crm.atomic(before_second)
         feed.signal_records["replay"] = replace(original, id="replay")
         second = SourceCrmService(crm, FakeEvidencePort(), source_inputs=feed, clock=lambda: split_at)
         second.generate_source(ActorContext(TENANT, str(ACTOR.actor_id), ACTOR.roles), "S05",
                                {"number": 1}, expected_version=1, key="generate-again", correlation_id=new_id())
         assert len(crm.snapshot().source_generations) == 2
     state = crm.snapshot()
-    assert len(state.opportunities) == len(state.source_assignments) == 1
+    assert len(state.source_assignments) == 1
+    if not before_second:
+        assert len(state.opportunities) == 1
+    if split_at and split_at > EXPIRY:
+        assert state.source_decisions[TENANT, "replay"].reason == "prior_service_inactive"
+        return item, crm
     assert [row.reason for row in state.source_decisions.values()] == (
         ["assigned", "duplicate_open_opportunity"] if replay else ["assigned"])
     return item, crm
@@ -314,3 +321,103 @@ def test_event_rule_can_precede_generation_rule():
     preview = ImprovementHandoff(analytics(contracts, crm)).preview(ACTOR, selection)
     assert preview.rule_versions == ("2",)
     assert [ref.version for ref in preview.evidence if ref.resource == "source_decision"] == ["1"]
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_split_assignment_boundary(delta):
+    item, crm = generated_batch(split_at=AT + (2 + delta) * TICK)
+    metric, detail = snapshot(items=(item,), repository=crm)
+    assert (metric, detail) == snapshot(items=(item,), repository=crm, setup=reverse_decisions)
+    if delta < 0:
+        assert metric["state"] == "unavailable" and "衝突" in detail["gaps"][0]
+    else:
+        assert metric["groups"][0]["denominator"] == "1"
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_split_original_approval_window(delta):
+    item, crm = generated_batch(split_at=AT + 4 * TICK)
+
+    def add_approval(state):
+        opportunity, = state.opportunities.values()
+        approve(state, opportunity.id)
+        state.conversions[TENANT, "win"].decision_at = opportunity.created_at + delta * TICK
+
+    metric, detail = snapshot(items=(item,), repository=crm, setup=add_approval)
+    group, = metric["groups"]
+    assert (group["numerator"], group["denominator"]) == (str(int(delta >= 0)), "1")
+    assert (metric, detail) == snapshot(items=(item,), repository=crm, setup=reverse_decisions)
+
+
+@pytest.mark.parametrize("change", [
+    "missing", "source", "event", "rule", "offer", "assigned_at", "foreign", "contract", "target",
+    "unknown_close", "ambiguous", "replacement",
+])
+def test_split_requires_unique_original_target(change):
+    def replace_target(state):
+        original, = state.opportunities.values()
+        other = replace(original, id="other", kind="upgrade", contract_service_id="another")
+        state.opportunities[TENANT, other.id] = other
+        if change == "replacement":
+            original.status = "lost"
+            original.updated_at = state.source_assignments[TENANT, original.id].failed_at = AT + 3 * TICK
+
+    item, crm = generated_batch(split_at=AT + 4 * TICK,
+                                before_second=replace_target if change in {"replacement", "ambiguous"} else None)
+
+    def damage(state):
+        key, = state.source_assignments
+        link = state.source_assignments[key]
+        opportunity = state.opportunities[key]
+        if change == "missing":
+            del state.source_assignments[key]
+        elif change == "source":
+            link.source = "S04"
+        elif change == "event":
+            link.signal = replace(link.signal, id="replay")
+        elif change == "rule":
+            link.rule_number += 1
+        elif change == "offer":
+            link.offer = replace(link.offer, version="other")
+        elif change == "assigned_at":
+            link.assigned_at += TICK
+        elif change == "foreign":
+            opportunity.tenant_id = "other"
+        elif change == "contract":
+            opportunity.contract_service_id = "other"
+        elif change == "target":
+            opportunity.target_service_code = "other"
+        elif change == "unknown_close":
+            opportunity.status = "converted"
+
+    metric, detail = snapshot(items=(item,), repository=crm, setup=damage)
+    assert (metric, detail) == snapshot(items=(item,), repository=crm, setup=reverse_decisions)
+    assert metric["state"] == "unavailable" and "衝突" in detail["gaps"][0]
+    assert detail["records"][0]["state"] == "diagnostic"
+
+
+def test_split_isolation_and_other_expiry():
+    item, crm = generated_batch(split_at=EXPIRY - TICK)
+    other = replace(item, id="second", contract_id="another")
+    expected = snapshot(decision("second-event", other), items=(item, other), repository=crm)
+    assert expected[0]["groups"][0]["denominator"] == "2"
+
+    def unrelated(state):
+        original, = state.opportunities.values()
+        state.opportunities["foreign", original.id] = replace(original, tenant_id="foreign")
+        state.opportunities[TENANT, "later"] = replace(original, id="later", created_at=EXPIRY + TICK)
+        reverse_decisions(state)
+
+    assert snapshot(items=(other, item), repository=crm, setup=unrelated) == expected
+
+
+def test_generated_after_expiry_does_not_change_snapshot():
+    item, crm = generated_batch(split_at=EXPIRY + TICK)
+    actual = snapshot(items=(item,), repository=crm)
+
+    def remove_late(state):
+        late = state.source_decisions.pop((TENANT, "replay"))
+        del state.source_generations[TENANT, late.generation_id]
+        del state.source_signal_receipts[TENANT, "S05", "replay"]
+
+    assert actual == snapshot(items=(item,), repository=crm, setup=remove_late)
