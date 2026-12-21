@@ -87,3 +87,34 @@ export interface WithdrawalPage {
   policy_version: string;
   policy_sha256: string;
 }
+
+export type ExecutionUnavailable = "no_provider" | "access_denied" | "provider_unavailable" | "no_source" | "invalid_source";
+export type ExecutionCorrection = "fill_cancelled" | "valuation_adjusted" | "other";
+
+// `execution_view.project` on the API side. Self-report fields and
+// provider-verified dealing fields never derive from one another; this type
+// keeps that split instead of merging them into one "outcome" shape.
+export interface ExecutionOutcomeView {
+  decision_id: string;
+  purpose: "service" | "internal_business_analysis";
+  unavailable: ExecutionUnavailable | null;
+  adoption_status: AdoptionStatus | "unknown";
+  execution_status: "member_reported" | "unknown";
+  report_id: string | null;
+  reported_at: string | null;
+  reported_execution_at: string | null;
+  verified_execution: boolean | null;
+  source_kind: string | null;
+  observed_at: string | null;
+  period_start: string | null;
+  period_end: string | null;
+  currency: "TWD" | null;
+  method: string | null;
+  gaps: string[];
+  net_profit_minor: number | null;
+  change_minor: number | null;
+  version: number | null;
+  previous_version: number | null;
+  correction_reason: ExecutionCorrection | null;
+  evidence_ref: string | null;
+}

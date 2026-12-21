@@ -1,0 +1,143 @@
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { StatePanel } from "../../shell/states";
+import { MemberPortfolioApi, MemberWorkspaceError } from "./api";
+import type { DecisionReference, ExecutionOutcomeView, Workspace } from "./types";
+
+const ADOPTION_TEXT: Record<string, string> = { unknown: "尚無採納回報", adopted: "已採納", not_adopted: "未採納" };
+
+const UNAVAILABLE_TEXT: Record<string, string> = {
+  no_provider: "實際執行與報酬未知（尚未接上可信來源）",
+  no_source: "實際執行與報酬未知（尚無可信來源紀錄）",
+  access_denied: "沒有權限查閱此成交證據",
+  provider_unavailable: "來源暫時無法連線，請稍後再試",
+  invalid_source: "來源資料不完整或矛盾，已停止顯示細節",
+};
+
+const GAP_TEXT: Record<string, string> = {
+  execution: "缺成交證據", period: "缺期間", valuation: "缺估值", cash_flow: "缺入出金", costs: "缺歷史成本",
+};
+
+const CORRECTION_TEXT: Record<string, string> = {
+  fill_cancelled: "本版已撤銷先前成交", valuation_adjusted: "同期間估值已更正", other: "本版內容已更正",
+};
+
+function money(minor: number, currency: string) {
+  const sign = minor < 0 ? "-" : "";
+  return `${currency} ${sign}${(Math.abs(minor) / 100).toFixed(2)}`;
+}
+
+type View =
+  | { kind: "loading" }
+  | { kind: "ready"; outcome: ExecutionOutcomeView }
+  | { kind: "denied" }
+  | { kind: "changed" }
+  | { kind: "failed" };
+
+// Mirrors ReportEvidencePanel's useReportEvidence: one on-demand read at a
+// time, owned by the whole workspace, cancelled whenever the fetcher or the
+// workspace snapshot it was read against changes -- never the decision row
+// alone -- so a late response from a previous member or login can never
+// surface under a newer work context.
+export function useExecutionOutcome(api: MemberPortfolioApi, workspace: Workspace | null, onExpired: () => void) {
+  const [selection, setSelection] = useState<{ row: DecisionReference; view: View }>();
+  const current = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    setSelection(undefined);
+    return () => current.current?.abort();
+  }, [api, workspace]);
+
+  function close() {
+    current.current?.abort();
+    setSelection(undefined);
+  }
+
+  async function read(row: DecisionReference) {
+    if (!workspace) return;
+    current.current?.abort();
+    const controller = new AbortController();
+    current.current = controller;
+    const { signal } = controller;
+    setSelection({ row, view: { kind: "loading" } });
+    try {
+      const outcome = await api.executionOutcome(workspace.contract_id, row.decision_id, signal);
+      if (signal.aborted) return;
+      setSelection({ row, view: { kind: "ready", outcome } });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof MemberWorkspaceError && error.status === 401) {
+        close();
+        onExpired();
+        return;
+      }
+      if (error instanceof MemberWorkspaceError && error.status === 409) {
+        setSelection({ row, view: { kind: "changed" } });
+        return;
+      }
+      if (error instanceof MemberWorkspaceError && [403, 404].includes(error.status)) {
+        setSelection({ row, view: { kind: "denied" } });
+        return;
+      }
+      setSelection({ row, view: { kind: "failed" } });
+    }
+  }
+
+  return { selection, read, close };
+}
+
+export function ExecutionOutcomesPanel({ row, outcome }: {
+  row: DecisionReference; outcome: ReturnType<typeof useExecutionOutcome>;
+}) {
+  const panelId = useId();
+  const view = outcome.selection?.row === row ? outcome.selection.view : undefined;
+  const open = () => void outcome.read(row);
+  return <>
+    <div className="member-actions">
+      <button type="button" aria-expanded={!!view} aria-controls={view ? panelId : undefined}
+        aria-label={`${view ? "收合" : "檢視"}實績證據・決策 ${row.decision_id}`}
+        onClick={view ? outcome.close : open}>{view ? "收合實績證據" : "檢視實績證據"}</button>
+    </div>
+    {view && <section id={panelId} aria-label="實績證據">
+      {view.kind === "loading" && <StatePanel kind="loading" title="正在查閱實績證據" />}
+      {view.kind === "denied" && <StatePanel kind="denied" title="沒有權限查閱此實績證據" reference={row.decision_id} />}
+      {view.kind === "failed" && <StatePanel kind="failed" title="實績證據讀取失敗" reference={row.decision_id} retry={open} />}
+      {view.kind === "changed" && <p role="alert">工作區於查詢期間已變更，請重新查詢。 <button type="button" onClick={open}>重新查詢</button></p>}
+      {view.kind === "ready" && <OutcomeFields data={view.outcome} />}
+    </section>}
+  </>;
+}
+
+function OutcomeFields({ data }: { data: ExecutionOutcomeView }) {
+  return <>
+    {/* 本人自述與可信成交分行顯示，互不推導、互不合併。 */}
+    <section aria-label="本人自述">
+      <h5>本人自述</h5>
+      <dl className="member-fields">
+        <div><dt>採納結果</dt><dd>{ADOPTION_TEXT[data.adoption_status]}</dd></div>
+        <div><dt>執行狀態（自述）</dt><dd>{data.execution_status === "member_reported" ? "已自述執行" : "尚無自述"}</dd></div>
+        {data.reported_at && <div><dt>自述時間</dt><dd>{data.reported_at}</dd></div>}
+        {data.reported_execution_at && <div><dt>本人回報執行時間</dt><dd>{data.reported_execution_at}</dd></div>}
+      </dl>
+    </section>
+    <section aria-label="可信成交">
+      <h5>可信成交</h5>
+      {data.unavailable && <p>{UNAVAILABLE_TEXT[data.unavailable] ?? "實際執行與報酬未知"}</p>}
+      {!data.unavailable && data.verified_execution == null && <p>實際執行與報酬未知（無成交證據）</p>}
+      {!data.unavailable && data.verified_execution && <dl className="member-fields">
+        <div><dt>驗證來源</dt><dd>{data.source_kind === "verified_member_statement" ? "已驗證本人對帳單" : data.source_kind ?? "未提供"}</dd></div>
+        {data.observed_at && <div><dt>資料時點</dt><dd>{data.observed_at}</dd></div>}
+        {data.period_start && data.period_end && <div><dt>對帳期間</dt><dd>{data.period_start} ～ {data.period_end}</dd></div>}
+        <div><dt>計算方法</dt><dd>{data.method ?? "未提供"}</dd></div>
+        {data.gaps.length > 0 && <div><dt>缺資料清單</dt><dd>{data.gaps.map(gap => GAP_TEXT[gap] ?? gap).join("、")}</dd></div>}
+        <div><dt>期間淨損益</dt><dd>{
+          data.net_profit_minor != null && data.currency
+            ? money(data.net_profit_minor, data.currency)
+            : "缺資料，不顯示精準總獲利"
+        }</dd></div>
+        {data.change_minor != null && data.currency && <div><dt>與前次報表差額</dt><dd>{money(data.change_minor, data.currency)}</dd></div>}
+        <div><dt>版本</dt><dd>{data.version}{data.previous_version != null ? `（前版 ${data.previous_version}）` : ""}</dd></div>
+        {data.correction_reason && <div><dt>更正類型</dt><dd>{CORRECTION_TEXT[data.correction_reason] ?? data.correction_reason}</dd></div>}
+        {data.evidence_ref && <div><dt>證據雜湊參照</dt><dd>{data.evidence_ref}</dd></div>}
+      </dl>}
+    </section>
+  </>;
+}

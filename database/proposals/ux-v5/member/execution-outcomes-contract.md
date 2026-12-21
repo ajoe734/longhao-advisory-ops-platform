@@ -51,3 +51,27 @@
 本投影仍未接 HTTP、OpenAPI 或任何 UI；`contracts_entitlements/plugin.py` 組裝 M02 時未注入
 `executions`，`http.py` 無對應路由。待第 1 點的 API steward 公開契約核定後，才建議由該路由直接
 呼叫 `execution_outcome_view` 取代自行重新投影。
+
+## UX5-MEMBER-DEV-8 唯讀 HTTP 端點與 S10.2 工作頁面板（本卡新增）
+
+本節補記 UX5-MEMBER-DEV-8 的實作：把上一節已存在、仍未接線的
+`execution_outcome_view` 直接掛上第 1 點建議的那條唯讀路由，再把既有工作頁接上這條路由；
+不新增計算、授權路徑或旁路，也不改動任何共享產生檔。
+
+| 變更 | 依據與限制 |
+| --- | --- |
+| `GET /api/v1/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/execution-outcome` | `http.py` 新增路由，`purpose` 固定由伺服器端寫死為 `"service"` 後直接呼叫 `MemberPortfolioService.execution_outcome_view`；請求本身無法傳入或覆寫 `purpose`，也無法自填 tenant、member、用途證明。回應即上一節的允許清單字典，逐欄不變。讀取不改變任何 aggregate、audit 或 outbox；本卡新增的 [HTTP 測試](../../../../tests/modules/member_portfolio/test_ux5_execution_outcome_http.py) 對同一候選重跑三次（member／advisor／supervisor）後核對 store、audits、outbox 三者的前後快照完全相等。 |
+| 存取控制 | 完全重用既有 `_execution_context`（即 `_record`→`_binding`→`_decisions`→`_published_for`，外加 `REPORTING` scope 與讀中重查）。未調整 `compliance/entrypoints.py` 的公司能力閘門：該閘門目前只白名單 `list_member_portfolio_workspaces`、`get_member_portfolio_workspace`、`report_member_portfolio_adoption` 與兩個寫入命令，對不在清單內的 `operation_id`（包含既有的 `list_member_portfolio_withdrawable_authorizations`）一律放行、交由路由自身的資源與角色規則把關——本卡新路由延續這個既有、非新增的留白，是否該把這條唯讀查詢也併入公司能力閘門，留待第 1 點的 API steward 與本提案一併核定，本卡不代為決定。 |
+| 正式組裝未接外部來源 | `contracts_entitlements/plugin.py` 不在本卡 `write_scopes`，本卡未注入任何 `ExecutionEvidencePort`。正式環境呼叫此路由固定得到 `unavailable: "no_provider"`，自述欄位（`adoption_status`／`execution_status`／`report_id`／`reported_at`／`reported_execution_at`）照常填入，成交群組（`verified_execution` 起到 `evidence_ref` 止）全數為 `null`／`[]`，不產生任何損益數值。 |
+| `apps/admin/.../api.ts` | 新增 `MemberPortfolioApi.executionOutcome(contract, decisionId, signal?)`，固定打上述路徑，不帶 `purpose` 參數；沿用既有 `request()` 的 401/403/其餘非 2xx 分流，409（`MEMBER_WORKSPACE_CHANGED`）走一般分流交呼叫端處理。 |
+| `apps/admin/.../ExecutionOutcomesPanel.tsx` | 新檔。`useExecutionOutcome` 比照既有 `useReportEvidence`：同一時間只開一筆查詢，`AbortController` 隨 `[api, workspace]`（fetcher／工作區快照）變動而取消並重置；工作區本身已經在契約切換（`key={contract}`）與版本切換（`key={view.data.version}`）時整組卸載重掛，兩者疊加後任何遲到回應都不會出現在新的會員、身分或工作區上下文。畫面文案對齊 [S10.2](../../../../docs/ux-v5/text/S10_2.txt)：按鈕「檢視實績證據」／「收合實績證據」；本人自述與可信成交分兩個 `<section>`呈現、互不推導；`unavailable` 非空或 `verified_execution` 為 `null` 時顯示「實際執行與報酬未知」字樣（未接來源／尚無來源兩種明確區分文案）；`gaps` 非空時列出中文缺項清單且恆不顯示 `net_profit_minor`；`version`／`previous_version`／`change_minor`／`correction_reason` 原樣顯示，前端不重算；409 顯示「工作區於查詢期間已變更，請重新查詢」並提供重新查詢按鈕。所有顏色與間距沿用既有 `member-fields`／`member-actions`／`StatePanel`，未新增色票或版面。 |
+| `MemberPortfolioScreen.tsx` | `WorkspaceContent` 新增 `api` 參數並建立 `outcomes = useExecutionOutcome(api, stale ? null : data, onExpired)`；`canViewOutcome` 需同時滿足未過時、`reportingPending` 未決、且目前可見的 `authorization.scopes` 含 `member_execution_reporting`（僅前端便捷判斷，伺服器仍為唯一權威）；逐一 `DecisionCard` 再疊加 `!!row.publication_id`（無發布即無按鈕）後才掛載面板。 |
+| 測試 | [`test_ux5_execution_outcome_http.py`](../../../../tests/modules/member_portfolio/test_ux5_execution_outcome_http.py) 經正式 `create_router` 建置第二個路由（與正式 HTTP app 共用同一 aggregate store，僅另掛測試用 `ExecutionEvidencePort`），覆蓋未接線恆未知且零異動、跨租戶／錯會員／未發布／缺 `REPORTING` 的 404、可信成交與自述分流且零內部識別碼外洩、讀中版本變更的 409、缺資料不產生損益、同鏈兩版更正的版本與差額。[`ux5-execution-outcome-panel.test.mjs`](../../../../tests/modules/member_portfolio/ux5-execution-outcome-panel.test.mjs) 以正式 App 建置覆蓋面板文案、無發布或無用途授權時不掛按鈕、409 重新查詢、403／404 拒讀、以及收合重開／切契約／切身分三種遲到回應情境。 |
+
+本卡未變更：`api/openapi.yaml`、`database/catalog.json`、`config/rbac-matrix.csv`、任何 SDK 產生檔、
+`compliance/entrypoints.py`、`contracts_entitlements/plugin.py`、事件契約，以及上一節列出、仍待
+API／資料／授權／UI steward 協調的任何事項（外部來源、KPI／PRICING 內部用途、落庫與保存政策）。
+上一節「待協調的公開契約及消費者」第 1、3、4 點的狀態不因本卡而變；本卡只是把第 1 點建議的唯讀
+端點從「建議」實作為「存在但未經 steward 核定為正式對外契約」的具體路由與畫面，供後續協調與驗收
+使用。母卡 UX5-MEMBER 仍保留 S09.1、S09.2、S10.1、S10.2 正式瀏覽器驗收、目的與計算方法核定及最終
+UC-09／10 驗收。

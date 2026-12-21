@@ -1,0 +1,255 @@
+"""GET .../decisions/{id}/execution-outcome through the real M02 HTTP router.
+
+UX5-MEMBER-DEV-8's only server-side change is this new, read-only route in
+`http.py`: it calls the existing `MemberPortfolioService.execution_outcome_view`
+(delivered by UX5-MEMBER-DEV-7) with a hardcoded `purpose="service"` and
+returns its projection verbatim. No new computation, authorization path or
+bypass is added here.
+
+The production composition (`contracts_entitlements/plugin.py`, out of this
+card's write_scopes) never injects an `ExecutionEvidencePort`, so the real
+app's own router can only prove the "unconfigured source stays unknown, never
+produces a profit figure" and access-control paths. A second router -- built
+with the exact same `create_router` factory, over a second
+`MemberPortfolioService` sharing the real app's aggregate store but
+constructed with a synthetic, test-only provider -- proves the
+verified-execution, incomplete-period, correction and stale-read paths. This
+mirrors the provider-injection technique already used by
+`test_ux5_execution_outcomes.py` for DEV-7, now exercised through the actual
+HTTP router instead of direct Python calls.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import timedelta
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+
+from longhao_platform.bus import CommandBus
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.types import Command, PlatformError, utc_now
+from modules.member_portfolio.http import create_router
+from modules.member_portfolio.ports import (
+    ExecutionAccess, ExecutionRevision, ExecutionTarget, MemberFill, PeriodFacts,
+)
+from modules.member_portfolio.service import AGGREGATE, REPORT_ADOPTION, MemberPortfolioService
+from modules.member_portfolio.synthetic import SyntheticMemberEligibility
+from qa import test_ux_v4_member_portfolio as qa
+from qa.test_ux_v4_member_portfolio import scenario, validator  # noqa: F401
+
+
+class Provider:
+    """A reader-specific grant and a single immutable statement, standing in
+    for an external ExecutionEvidencePort. `on_read`, when set, runs inside
+    `revisions()` so a caller can simulate a concurrent change that lands
+    between the service's first and second authority check."""
+
+    def __init__(self, target, reader):
+        now = utc_now()
+        self.grant = ExecutionAccess(
+            uuid4(), target, reader.actor_id, "service", target.binding.bound_at,
+            now + timedelta(hours=1), None, uuid4(), 1, "a" * 64,
+        )
+        self.original = ExecutionRevision(
+            target, self.grant.source_id, "verified_member_statement", 1, "a" * 64, now,
+            (MemberFill(uuid4(), target.decision.published_at),), (),
+            PeriodFacts(target.decision.published_at, now, True, "TWD", 10000, 11000, 200, 100, True),
+        )
+        self.rows = (self.original,)
+        self.on_read = None
+
+    def access(self, target, reader_id, purpose):
+        return self.grant
+
+    def revisions(self, access):
+        if self.on_read:
+            self.on_read()
+        return self.rows
+
+
+def _problem_app(router) -> TestClient:
+    app = FastAPI()
+
+    @app.exception_handler(PlatformError)
+    async def _platform_error(_request, exc: PlatformError):
+        return JSONResponse(status_code=exc.status, content={"code": exc.code, "detail": exc.detail}, media_type="application/problem+json")
+
+    app.include_router(router, prefix="/api/v1")
+    return TestClient(app)
+
+
+@pytest.fixture
+def case(scenario):
+    s, runtime, _, entry = scenario
+    route = qa.workspace(entry)
+    authorized = qa.consent(s, route, s.call(qa.MEMBER, "GET", route).etag)
+    bound = qa.bind(s, route, authorized.etag, qa.source_for(s, entry))
+    binding = qa.get_binding(s, s.call(qa.MEMBER, "GET", route).body["member_portfolio_ref"])
+    decision = qa.decision_for(s, binding)
+    path = f"{route}/decisions/{decision.id}/adoption-reports"
+    receipt = s.call(qa.MEMBER, "POST", path, {
+        "adoption": "adopted", "executed_at": qa.iso(decision.published_at),
+    }, etag=bound.etag)
+    exec_path = f"{route}/decisions/{decision.id}/execution-outcome"
+
+    reader = PERSONAS_BY_KEY[qa.ADVISOR].principal()
+    member_principal = PERSONAS_BY_KEY[qa.MEMBER].principal()
+    provider = Provider(ExecutionTarget(binding, decision), reader)
+    # Share the real HTTP aggregate store and M01/M02 repositories; the
+    # provider-backed service gets its own command bus so no live handler on
+    # the real app is replaced.
+    provider_service = MemberPortfolioService(
+        SimpleNamespace(store=runtime.store, commands=CommandBus(runtime.store)),
+        SyntheticMemberEligibility(s.world), s.service("M02", "member_portfolio_inputs"),
+        executions=provider,
+    )
+    client = _problem_app(create_router(SimpleNamespace(authenticator=runtime.authenticator), provider_service))
+
+    return SimpleNamespace(
+        s=s, runtime=runtime, route=route, exec_path=exec_path, binding=binding, decision=decision,
+        receipt=receipt, version=receipt.body["version"], provider=provider, provider_service=provider_service,
+        member_principal=member_principal, client=client,
+    )
+
+
+def test_unconfigured_provider_stays_unknown_and_never_mutates_or_produces_profit(scenario):
+    s, runtime, _, entry = scenario
+    route = qa.workspace(entry)
+    authorized = qa.consent(s, route, s.call(qa.MEMBER, "GET", route).etag)
+    bound = qa.bind(s, route, authorized.etag, qa.source_for(s, entry))
+    binding = qa.get_binding(s, s.call(qa.MEMBER, "GET", route).body["member_portfolio_ref"])
+    decision = qa.decision_for(s, binding)
+    path = f"{route}/decisions/{decision.id}/adoption-reports"
+    receipt = s.call(qa.MEMBER, "POST", path, {
+        "adoption": "adopted", "executed_at": qa.iso(decision.published_at),
+    }, etag=bound.etag)
+    exec_path = f"{route}/decisions/{decision.id}/execution-outcome"
+    reported_at = next(
+        row["recorded_at"] for row in s.call(qa.MEMBER, "GET", route).body["adoption_reports"]
+        if row["id"] == receipt.body["adoption_report_id"]
+    )
+    before = (runtime.store.aggregate(binding.tenant_id, AGGREGATE, binding.contract_id),
+              runtime.store.audits(), runtime.store.outbox())
+    expected = {
+        "decision_id": str(decision.id), "purpose": "service", "unavailable": "no_provider",
+        "adoption_status": "adopted", "execution_status": "member_reported",
+        "report_id": receipt.body["adoption_report_id"], "reported_at": reported_at,
+        "reported_execution_at": qa.iso(decision.published_at),
+        "verified_execution": None, "source_kind": None, "observed_at": None,
+        "period_start": None, "period_end": None, "currency": None, "method": None,
+        "gaps": [], "net_profit_minor": None, "change_minor": None,
+        "version": None, "previous_version": None, "correction_reason": None, "evidence_ref": None,
+    }
+    for persona in (qa.MEMBER, qa.ADVISOR, qa.SUPERVISOR):
+        assert s.call(persona, "GET", exec_path).body == expected
+    # A read is never allowed to leave any trace -- no new aggregate version, audit or outbox row.
+    assert (runtime.store.aggregate(binding.tenant_id, AGGREGATE, binding.contract_id),
+            runtime.store.audits(), runtime.store.outbox()) == before
+
+
+def test_access_control_matches_existing_binding_reporting_and_publication_checks(scenario):
+    s, runtime, config, entry = scenario
+    route = qa.workspace(entry)
+    authorized = qa.consent(s, route, s.call(qa.MEMBER, "GET", route).etag)
+    bound = qa.bind(s, route, authorized.etag, qa.source_for(s, entry))
+    binding = qa.get_binding(s, s.call(qa.MEMBER, "GET", route).body["member_portfolio_ref"])
+    decision = qa.decision_for(s, binding)
+    receipt = s.call(qa.MEMBER, "POST", f"{route}/decisions/{decision.id}/adoption-reports", {
+        "adoption": "adopted",
+    }, etag=bound.etag)
+    exec_path = f"{route}/decisions/{decision.id}/execution-outcome"
+
+    s.call(qa.SUPERVISOR, "GET", exec_path, headers=qa.auth(qa.SUPERVISOR, other_tenant=True), expect=(404,))
+    qa.onboard_customer(s, config, "member-b", "合成親帶會員乙", "+886900000102", stop_after="accepted")
+    s.call("member-b", "GET", exec_path, expect=(404,))
+    s.call(qa.OTHER_ADVISOR, "GET", exec_path, expect=(404,))
+
+    unpublished = qa.decision_for(s, binding, publication_id=None, recipient_customer_id=None, published_at=None)
+    s.call(qa.MEMBER, "GET", f"{route}/decisions/{unpublished.id}/execution-outcome", expect=(404,))
+
+    analysis_only = qa.consent(s, route, receipt.etag, scopes=(qa.ANALYSIS,))
+    assert qa.get_binding(s, s.call(qa.MEMBER, "GET", route).body["member_portfolio_ref"]) is not None
+    s.call(qa.MEMBER, "GET", exec_path, expect=(404,))
+    s.call(qa.ADVISOR, "GET", exec_path, expect=(404,))
+
+    reporting_again = qa.consent(s, route, analysis_only.etag)
+    assert s.call(qa.MEMBER, "GET", exec_path).body["unavailable"] == "no_provider"
+    assert s.call(qa.ADVISOR, "GET", exec_path).body["unavailable"] == "no_provider"
+    assert reporting_again.etag != analysis_only.etag
+
+
+def test_verified_execution_is_distinct_from_self_report_and_hides_internal_identifiers(case):
+    response = case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["unavailable"] is None
+    assert (body["adoption_status"], body["execution_status"]) == ("adopted", "member_reported")
+    assert body["verified_execution"] is True
+    assert body["source_kind"] == "verified_member_statement"
+    assert body["currency"] == "TWD" and body["gaps"] == []
+    # opening 10000, closing before costs 11000, external flow 200, costs 100.
+    assert body["net_profit_minor"] == 700
+    assert body["version"] == 1 and body["previous_version"] is None and body["correction_reason"] is None
+    assert body["evidence_ref"] == "a" * 64
+    assert set(body) == {
+        "decision_id", "purpose", "unavailable", "adoption_status", "execution_status", "report_id",
+        "reported_at", "reported_execution_at", "verified_execution", "source_kind", "observed_at",
+        "period_start", "period_end", "currency", "method", "gaps", "net_profit_minor", "change_minor",
+        "version", "previous_version", "correction_reason", "evidence_ref",
+    }
+    raw_fill_id = str(case.provider.original.fills[0].id)
+    assert raw_fill_id not in response.text
+    assert str(case.binding.member_id) not in response.text
+    assert str(case.provider.grant.id) not in response.text
+
+
+def test_workspace_version_change_during_read_is_rejected_as_stale(case):
+    def bump():
+        case.provider_service.execute(case.member_principal, Command(
+            REPORT_ADOPTION, AGGREGATE, case.binding.contract_id, case.version - 1,
+            f"bump-{uuid4()}", {"decision_id": str(case.decision.id), "adoption": "adopted", "executed_at": None}, uuid4(),
+        ))
+
+    case.provider.on_read = bump
+    response = case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR))
+    assert response.status_code == 409
+    assert response.json()["code"] == "MEMBER_WORKSPACE_CHANGED"
+    # The read-only GET through the real app never advanced the real workspace either.
+    current = case.s.call(qa.MEMBER, "GET", case.route).body
+    assert current["version"] == case.version + 1  # only the bump itself landed, exactly once
+
+
+def test_incomplete_period_withholds_profit_but_keeps_self_report_separate(case):
+    case.provider.rows = (replace(case.provider.original, period=replace(case.provider.original.period, costs_minor=None)),)
+    body = case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR)).json()
+    assert body["verified_execution"] is True
+    assert body["gaps"] == ["costs"]
+    assert body["net_profit_minor"] is None
+    assert (body["adoption_status"], body["execution_status"]) == ("adopted", "member_reported")
+
+
+def test_correction_surfaces_version_and_change_without_any_frontend_recomputation(case):
+    corrected_period = replace(case.provider.original.period, closing_before_costs_minor=9700)
+    corrected = replace(
+        case.provider.original, version=2, evidence_sha256="b" * 64, previous_sha256="a" * 64,
+        # Later than the original revision, but never later than "now" at read
+        # time -- a microsecond keeps the ordering strict without risking a
+        # future timestamp on a slow test run.
+        observed_at=case.provider.original.observed_at + timedelta(microseconds=1),
+        correction_reason="the source's own free-text reason, never projected",
+        period=corrected_period,
+    )
+    case.provider.rows = (case.provider.original, corrected)
+    case.provider.grant = replace(case.provider.grant, head_version=2, head_sha256="b" * 64)
+    response = case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR))
+    body = response.json()
+    assert body["version"] == 2 and body["previous_version"] == 1
+    # new profit 9700-10000-200-100 = -600; previous was 700; delta -1300.
+    assert body["net_profit_minor"] == -600 and body["change_minor"] == -1300
+    assert body["correction_reason"] == "valuation_adjusted"
+    assert "never projected" not in response.text
