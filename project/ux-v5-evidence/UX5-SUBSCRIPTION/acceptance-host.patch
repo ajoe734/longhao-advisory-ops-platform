@@ -1,7 +1,7 @@
 Base-commit: 593d15abe76e1d1dad681184af57789ed136bd7f
 
 diff --git a/apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx b/apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx
-index 1d35878d8e9dd14415778b665ed91f8413aa99d5..9f6908d1cbe5e071afefd9424717fe37b5a8ca67 100644
+index 1d35878d8e9dd14415778b665ed91f8413aa99d5..eec7d45652bb819d7998f6d2fc16f20f9c836b7e 100644
 --- a/apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx
 +++ b/apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx
 @@ -1,5 +1,6 @@
@@ -20,7 +20,7 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..9f6908d1cbe5e071afefd9424717fe37
  }
 
  const GATE_LABELS: Record<Exclude<keyof GateSummary, "references">, string> = {
-@@ -34,15 +36,19 @@ const GATE_KEYS = ["kyc", "suitability", "clearance", "payment"] as const;
+@@ -34,27 +36,46 @@ const GATE_KEYS = ["kyc", "suitability", "clearance", "payment"] as const;
  const PASSING = new Set(["approved", "suitable", "conditional", "authorized", "paid"]);
 
  export function AcceptanceWorkbench({
@@ -41,10 +41,14 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..9f6908d1cbe5e071afefd9424717fe37
 +  const [unknown, setUnknown] = useState(false);
    if (state.kind === "loading") return <p role="status">公司接受工作台載入中…</p>;
    if (state.kind === "denied") return <p role="alert">您無權限處理此公司接受決策（需 company_acceptor 職務，且不可為本契約條款製作／核准者）。</p>;
-   if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p>;
-@@ -50,11 +56,24 @@ export function AcceptanceWorkbench({
+-  if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p>;
++  if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）
++    <button type="button" onClick={onReload}>重查申辦</button></p>;
+   if (state.kind === "empty" && !applicationStatus) return <p>{state.message}</p>;
 
-   const allGatesPass = GATE_KEYS.every((key) => key === "payment" ? true : PASSING.has(gates[key]));
+-  const allGatesPass = GATE_KEYS.every((key) => key === "payment" ? true : PASSING.has(gates[key]));
++  const allGatesPass = GATE_KEYS.every(key => key === "payment" || PASSING.has(gates[key]))
++    && gates.references.kycSubmissionId && gates.references.suitabilityAssessmentId && gates.references.businessClearanceId;
    const acceptance = state.kind === "conflict" || state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
 -  const alreadyAccepted = Boolean(applicationStatus?.companyAcceptedAt);
 -  const canDecide = !alreadyAccepted && (acceptance ? isAllowed(acceptance.allowed_actions, "decide_company_acceptance") : true);
@@ -53,7 +57,7 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..9f6908d1cbe5e071afefd9424717fe37
 -    if (reasonCode.trim()) onDecide(decision, reasonCode.trim());
 +  const alreadyAccepted = Boolean(applicationStatus?.companyAcceptedAt) || applicationStatus?.applicationState === "accepted";
 +  const pending = applicationStatus && ["customer_signed", "due_diligence_pending", "review_in_progress"].includes(applicationStatus.applicationState);
-+  const canDecide = !busy && !hold && !alreadyAccepted && pending && Boolean(gates.references.customerSignatureId)
++  const canDecide = !busy && !hold && !alreadyAccepted && pending && !applicationStatus.contractId && Boolean(gates.references.customerSignatureId)
 +    && (state.kind === "empty" || (state.kind === "ready" && isAllowed(state.value.allowed_actions, "decide_company_acceptance")));
 +  const submit = async (decision: CompanyAcceptance["decision"]) => {
 +    const reason = reasonCode.trim();
@@ -72,7 +76,7 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..9f6908d1cbe5e071afefd9424717fe37
    };
 
    return (
-@@ -62,12 +81,21 @@ export function AcceptanceWorkbench({
+@@ -62,12 +83,21 @@ export function AcceptanceWorkbench({
        <h1 id="acceptance-title">公司接受工作台</h1>
        {state.kind === "conflict" && <div role="alert"><p>{state.message}</p><button onClick={onReload}>重載版本</button></div>}
        {state.kind === "processing" && <p role="status">決策處理中，收據：{state.receiptId}</p>}
@@ -95,7 +99,7 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..9f6908d1cbe5e071afefd9424717fe37
        <table>
          <caption>四項審核狀態（全部通過才可接受；付款不是必要前提，拒絕可在收款後發生）</caption>
          <thead><tr><th scope="col">項目</th><th scope="col">狀態</th></tr></thead>
-@@ -83,16 +111,16 @@ export function AcceptanceWorkbench({
+@@ -83,16 +113,16 @@ export function AcceptanceWorkbench({
          <dt>適合度評估紀錄</dt><dd>{gates.references.suitabilityAssessmentId ?? "尚未建立"}</dd>
          <dt>業務放行紀錄</dt><dd>{gates.references.businessClearanceId ?? "尚未建立"}</dd>
        </dl>
@@ -118,8 +122,49 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..9f6908d1cbe5e071afefd9424717fe37
          {alreadyAccepted && <p>此申請已承接，不能在此重複作成公司接受決策。</p>}
        </form>
      </section>
+diff --git a/apps/admin/src/features/contracts_entitlements/api.ts b/apps/admin/src/features/contracts_entitlements/api.ts
+index 1bb03449780a7f8c400ddcd7f6cb7dc286c2aeb9..84603473c422a6f84976f20395daad9152071711 100644
+--- a/apps/admin/src/features/contracts_entitlements/api.ts
++++ b/apps/admin/src/features/contracts_entitlements/api.ts
+@@ -40,7 +40,19 @@ export class FetchM02Api implements M02Api {
+     return this.command<SignatureSession>("POST", `/applications/${encodeURIComponent(applicationId)}/customer-signature`, body, key, etag);
+   }
+   decideCompanyAcceptance(applicationId: string, etag: string, body: Record<string, unknown>, key: string) {
+-    return this.command<CompanyAcceptance>("POST", `/applications/${encodeURIComponent(applicationId)}/company-acceptance`, body, key, etag);
++    return this.command<CompanyAcceptance>("POST", `/applications/${encodeURIComponent(applicationId)}/company-acceptance`,
++      body, key, etag, async response => {
++        // Only a synchronous 200 can carry a completed decision. Authorization
++        // failures at the gateway may have no Problem body at all.
++        if (response.status === 200) return this.read<CompanyAcceptance>(response);
++        const problem = await response.json().catch(() => null);
++        throw new M02ApiError({
++          status: response.status, code: problem?.code ?? "acceptance_unconfirmed",
++          detail: problem?.detail ?? "無法確認公司決策結果。",
++          correlation_id: response.headers.get("X-Correlation-Id") ?? problem?.correlation_id ?? "",
++          retryable: false,
++        });
++      });
+   }
+   getContract(contractId: string) { return this.versioned<Contract>(`/contracts/${encodeURIComponent(contractId)}`); }
+   createContractAmendment(contractId: string, etag: string, body: Record<string, unknown>, key: string) {
+@@ -71,12 +83,13 @@ export class FetchM02Api implements M02Api {
+     return { value: await this.read<T>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
+   }
+
+-  private async command<T>(method: string, path: string, body: Record<string, unknown>, key: string, etag?: string): Promise<Versioned<T>> {
++  private async command<T>(method: string, path: string, body: Record<string, unknown>, key: string, etag?: string,
++    read = (response: Response) => this.read<T>(response)): Promise<Versioned<T>> {
+     const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": key };
+     if (etag) headers["If-Match"] = etag;
+     const response = await this.fetcher(`${this.baseUrl}${path}`, { method, headers, body: JSON.stringify(body), credentials: "same-origin" });
+     return {
+-      value: await this.read<T>(response),
++      value: await read(response),
+       etag: response.headers.get("ETag") ?? "",
+       replayed: response.headers.get("Idempotency-Replayed") === "true",
+     };
 diff --git a/apps/admin/src/screens/onboarding.tsx b/apps/admin/src/screens/onboarding.tsx
-index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa877f236eaa 100644
+index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..b1c7252ee5577d9adb5fba92c724e24e3a23791d 100644
 --- a/apps/admin/src/screens/onboarding.tsx
 +++ b/apps/admin/src/screens/onboarding.tsx
 @@ -1,10 +1,11 @@
@@ -136,7 +181,7 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
  import type { GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
  import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
  import type { KycSubmission, SuitabilityAssessment, ViewState as M03View } from "../features/kyc_suitability/types";
-@@ -215,22 +216,54 @@ function gatesFrom(application: Application | null): GateSummary {
+@@ -215,22 +216,55 @@ function gatesFrom(application: Application | null): GateSummary {
    };
  }
 
@@ -160,7 +205,9 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
    const m01 = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher]);
    const m02 = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
    const m03 = useMemo(() => new FetchM03Api("/api/v1", fetcher), [fetcher]);
-   const [application, setApplication] = useState<Application | null>(null);
+-  const [application, setApplication] = useState<Application | null>(null);
++  const [loaded, setLoaded] = useState<{ source: FetchM01Api; row: Application }>();
++  const application = loaded?.source === m01 ? loaded.row : null;
    const [error, setError] = useState<string | null>(null);
 -  const [state, reload, setState] = useViewState<M02View<CompanyAcceptance>>(
 -    () => id ? m01.getApplication(id).then((result) => {
@@ -184,7 +231,7 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
 +      if (!actor) return setState({ kind: "denied" });
 +      const row = checkedApplication(result, id);
 +      reconcile(row, actor);
-+      setApplication(row);
++      setLoaded({ source: m01, row });
 +      setState({ kind: "empty", message: result.value.company_accepted_at
          ? `申請已於 ${new Date(result.value.company_accepted_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })} 由公司承接。`
 -        : `申請狀態：${result.value.state}。尚未作出公司承接決策。` };
@@ -193,14 +240,14 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
 -  );
 +        : `申請狀態：${result.value.state}。尚未作出公司承接決策。` });
 +    }).catch(failure => {
-+      if (!cancelled) setState(acceptanceDenied(failure) ? { kind: "denied" } : m02Failed(failure));
++      if (!cancelled) setState(m01Failed<CompanyAcceptance>(failure));
 +    });
 +    return () => { cancelled = true; session.live = false; };
 +  }, [session, m01, id, actor]);
    const [assessments, reloadAssessments] = useViewState<M03View<SuitabilityAssessment[]>>(
      () => id ? m03.listSuitabilityAssessments(id).then((result) => result.items.length
        ? { kind: "ready" as const, value: result.items }
-@@ -240,10 +273,26 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
+@@ -240,10 +274,27 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
      { kind: "loading" }, [m03, id],
    );
    if (!id) return <IdLookup label="申請 ID" base="/applications" />;
@@ -210,6 +257,7 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
 +    const reservation = acquire(scope);
 +    if (!reservation) return;
 +    const original = { actor, version: application.version, decision, key: idempotencyKey("decide_company_acceptance") };
++    setError(null);
 +    let sent = false;
      try {
        const current = await m01.getApplication(id);
@@ -229,7 +277,7 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
        if (!value.customer_signature_id) throw new Error("申請尚無客戶簽署紀錄，無法送出公司決策。");
        const body: Record<string, unknown> = {
          decision, reason_code: reasonCode, package_version_id: value.package_version_id,
-@@ -260,19 +309,48 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
+@@ -260,25 +311,56 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
            intended_effective_at: new Date().toISOString(), payment_condition_version: "payment-terms-2026.11",
          });
        }
@@ -243,7 +291,8 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
 +      sent = true;
 +      const result = await m02.decideCompanyAcceptance(id, current.etag, body, original.key);
 +      const receipt = result.value;
-+      if (receipt?.id && receipt.application_id === value.id && receipt.tenant_id === value.tenant_id
++      if (typeof receipt?.id === "string" && receipt.id && receipt.application_id === value.id && receipt.tenant_id === value.tenant_id
++          && Number.isSafeInteger(receipt.version) && receipt.version > 0 && result.etag === '"' + receipt.version + '"'
 +          && receipt.actor_id === actor && receipt.decision === decision && Array.isArray(receipt.allowed_actions)
 +          && Number.isFinite(Date.parse(receipt.decided_at))) {
 +        reservation.save({ ...original, kind: "confirmed", reference: receipt.id });
@@ -261,7 +310,8 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
 +      }
 +      if (session.live) {
 +        if (acceptanceDenied(failure)) setState({ kind: "denied" });
-+        else if (!sent || (failure instanceof M02ApiError && [400, 422, 428].includes(failure.problem.status))) {
++        else if (!sent) setState(m01Failed<CompanyAcceptance>(failure));
++        else if (failure instanceof M02ApiError && [400, 422, 428].includes(failure.problem.status)) {
 +          setError(describe(failure));
 +        }
 +      }
@@ -271,7 +321,8 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
    return (
      <>
        <ActionError error={error} />
-       <AcceptanceWorkbench
+-      <AcceptanceWorkbench
++      {!application && state.kind === "loading" ? <p role="status">公司接受工作台載入中…</p> : <AcceptanceWorkbench
 +        key={JSON.stringify([id, identity?.key, actor])}
 +        hold={hold}
          state={state}
@@ -282,9 +333,28 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..7ff2f200ea2c98419ca2443b780cfa87
            companyAcceptedAt: application.company_accepted_at,
            contractId: application.contract_id ?? null,
          } : null}
+         onDecide={decide}
+         onReload={reload}
+-      />
++      />}
+       <SuitabilityHistory state={assessments} onReload={reloadAssessments} />
+     </>
+   );
+diff --git a/apps/admin/src/screens/subscriptions.tsx b/apps/admin/src/screens/subscriptions.tsx
+index 8cc64046e5c4c611ca3b9b02769bc4b573899ba1..d0b9654ade5e3a477cce6ce1fc07390a71bfa9fd 100644
+--- a/apps/admin/src/screens/subscriptions.tsx
++++ b/apps/admin/src/screens/subscriptions.tsx
+@@ -19,6 +19,6 @@ export function SubscriptionApplicationScreen(props: ScreenProps) {
+   const member = props.identity?.actor_type === "customer";
+   return <>
+     {id && <ProgressPanel key={id + ":" + props.identity?.actor_id} id={id} fetcher={props.fetcher} member={member} />}
+-    {!member && <AcceptanceScreen key={id + ":" + props.identity?.actor_id} {...props} />}
++    {!member && <AcceptanceScreen key={JSON.stringify(["acceptance", id, props.identity?.key, props.identity?.actor_id])} {...props} />}
+   </>;
+ }
 diff --git a/apps/admin/src/features/contracts_entitlements/acceptanceCommand.ts b/apps/admin/src/features/contracts_entitlements/acceptanceCommand.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..14edea09478c6bc029a7a046c866df2b81ce7aaf
+index 0000000000000000000000000000000000000000..7db16096cf87def5bed5be80da863d8f0ab53bfa
 --- /dev/null
 +++ b/apps/admin/src/features/contracts_entitlements/acceptanceCommand.ts
 @@ -0,0 +1,89 @@
@@ -364,8 +434,8 @@ index 0000000000000000000000000000000000000000..14edea09478c6bc029a7a046c866df2b
 +    if (sessionStorage.getItem(scope) !== saved) throw new Error("原操作已變更。");
 +    if (marker) sessionStorage.setItem(scope, JSON.stringify(marker));
 +    else sessionStorage.removeItem(scope);
-+    saved = JSON.stringify(marker);
-+    if (marker && sessionStorage.getItem(scope) !== saved) throw new Error("無法保存原操作。");
++    saved = marker ? JSON.stringify(marker) : null;
++    if (sessionStorage.getItem(scope) !== saved) throw new Error("無法保存原操作。");
 +  }
 +  return {
 +    save,
