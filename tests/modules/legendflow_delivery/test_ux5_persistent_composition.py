@@ -641,3 +641,38 @@ def test_replayed_consent_revocation_cannot_restore_grant(pg):
     assert not configured_repository(pg.dsn).read(
         lambda state: state.consents[TENANT, consent]["granted"], scope=Scope(TENANT, "preference"),
     )
+
+
+def test_provider_round_trips_do_not_hold_a_postgres_transaction(pg, member_a):
+    from test_uat import _track_report
+
+    host = _host(pg.dsn)
+    _track_report(vars(host))
+
+    def instrument(name, method):
+        def checked(*args, **kwargs):
+            active = pg.db.execute("""
+                SELECT count(*) AS n FROM pg_stat_activity
+                WHERE datname=current_database() AND usename='fixture_m09' AND xact_start IS NOT NULL
+            """).fetchone()["n"]
+            assert active == 0, name
+            return method(*args, **kwargs)
+        return checked
+
+    for port, names in (
+        (host.publications, ["get", "permits", "report_readable"]),
+        (host.entitlements, ["current"]), (host.channel_send, ["send", "lookup"]),
+        (host.publications.report_eligibility, ["resolve"]), (host.report_access, ["content_sha256", "sign"]),
+    ):
+        for name in names:
+            setattr(port, name, instrument(name, getattr(port, name)))
+
+    assert host.consumer(environment="test").consume(_created()).status == "applied"
+    assert host.dispatch_worker(environment="test").run_once("outside", TENANT).accepted == 1
+    service = host.service(environment="test")
+    assert service.get_member_feed(member_a).data["items"]
+    grant = service.request_member_report_access(member_a, REPORT_VERSION_X)
+    audit = pg.db.execute("SELECT redacted_changes FROM core.audit_event WHERE id=%s",
+                          (grant.data["audit_access_id"],)).fetchone()["redacted_changes"]
+    assert audit["eligibility"]["report_version_id"] == REPORT_VERSION_X
+    assert "download_url" not in str(audit)

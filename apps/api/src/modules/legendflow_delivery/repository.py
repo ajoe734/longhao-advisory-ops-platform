@@ -73,8 +73,9 @@ class Scope:
     """
 
     tenant_id: str | None
-    area: str = "domain"
+    area: str
     command: tuple[str, str, str] | None = None
+    customer_id: str | None = None
 
 
 class Repository(Protocol):

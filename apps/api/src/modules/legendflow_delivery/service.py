@@ -193,6 +193,16 @@ class LegendflowDeliveryService:
         snapshot_at = as_of or self._clock()
         now = self._clock()
 
+        scope = Scope(context.tenant_id, area="feed", customer_id=context.customer_id)
+        candidates = self.repository.read(
+            lambda state: [m for (t, _), m in state.deliveries.items()
+                           if t == context.tenant_id and m.customer_id == context.customer_id
+                           and m.channel == "legendflow" and m.status not in {"suppressed", "expired"}
+                           and m.expires_at > now and m.created_at <= snapshot_at and (not cursor or m.id > cursor)],
+            scope=scope,
+        )
+        authorized = {m.id: m for m in candidates if self._currently_entitled(m, context.tenant_id, now)}
+
         def query(state: StoreState) -> ServiceResponse:
             rows = sorted(
                 (
@@ -208,7 +218,7 @@ class LegendflowDeliveryService:
                     and (tenant, state.publications[tenant, message.publication_id].report_version_id) not in state.revoked_signatures
                     and (not state_filter or state.publications[(tenant, message.publication_id)].state == state_filter)
                     and not self._contract_ended(state, message)
-                    and self._currently_entitled(message, context.tenant_id, now)
+                    and authorized.get(message_id) == message
                     and (not cursor or message_id > cursor)
                 ),
                 key=lambda row: row[0],
@@ -224,7 +234,7 @@ class LegendflowDeliveryService:
                 }
             )
 
-        return self.repository.atomic(query, scope=Scope(context.tenant_id, area="feed"))
+        return self.repository.atomic(query, scope=scope)
 
     def request_member_report_access(
         self, context: ActorContext, report_version_id: str, *, correlation_id: str | None = None
@@ -233,8 +243,10 @@ class LegendflowDeliveryService:
         correlation_id = self._correlation(correlation_id)
         action = "request_member_report_access"
 
-        def query(state: StoreState) -> ServiceResponse:
+        scope = Scope(context.tenant_id, area="report_access")
+        try:
             self._require_member(context)
+            state = self.repository.read(lambda state: state, scope=scope)
             now = self._clock()
             evidence = self._report_eligibility(state, context, report_version_id, now)
             if evidence is None:
@@ -254,7 +266,13 @@ class LegendflowDeliveryService:
                 action=action, aggregate_type="report_version", aggregate_id=report_version_id, aggregate_version=None,
                 correlation_id=correlation_id, result="succeeded", reason_code=None, recorded_at=now, eligibility=evidence,
             )
-            state.audit_events.append(audit)
+            def record_access(latest: StoreState) -> None:
+                if (expires_at <= self._clock() or
+                        not self._local_access_allowed(latest, context, evidence)):
+                    raise ForbiddenError("report access policy denied the request", code="report_access_not_entitled")
+                latest.audit_events.append(audit)
+
+            self.repository.atomic(record_access, scope=scope)
             return ServiceResponse({
                 "report_version_id": report_version_id,
                 "download_url": grant.download_url,
@@ -263,16 +281,25 @@ class LegendflowDeliveryService:
                 "audit_access_id": audit.id,
             })
 
-        scope = Scope(context.tenant_id, area="feed")
-        try:
-            return self.repository.atomic(query, scope=scope)
         except (ForbiddenError, DependencyUnavailableError) as exc:
-            # atomic() rolls back on raise. Commit the refusal in its own transaction.
+            if exc.code == "persistence_unavailable":
+                raise
+            # Record an explicit denial separately. No ticket was returned.
             result = "denied" if isinstance(exc, ForbiddenError) else "failed"
             self.repository.atomic(lambda state: self._audit(
                 state, context, action, "report_version", report_version_id, None, correlation_id, result, exc.code,
             ), scope=Scope(context.tenant_id, area="audit_only"))
             raise
+
+    @staticmethod
+    def _local_access_allowed(state: StoreState, context: ActorContext, evidence: ReportEligibility) -> bool:
+        tenant = context.tenant_id
+        publication = state.publications.get((tenant, evidence.publication_id))
+        return ((tenant, evidence.report_version_id) not in state.revoked_signatures
+                and (tenant, context.customer_id, evidence.contract_id) not in state.terminated_customers
+                and (publication is None or (
+                    publication.state == "published" and publication.report_version_id == evidence.report_version_id
+                    and publication.signature_id == evidence.signature_id)))
 
     def _report_eligibility(
         self, state: StoreState, context: ActorContext, report_version_id: str, now: datetime,
@@ -310,12 +337,7 @@ class LegendflowDeliveryService:
                     or not re.fullmatch(r"[0-9a-f]{64}", evidence.policy_sha256)
                     or not re.fullmatch(r"[0-9a-f]{64}", evidence.content_sha256)):
                 return None
-            # Local revocations can veto a grant, but a projection can never grant access.
-            if (tenant, context.customer_id, evidence.contract_id) in state.terminated_customers:
-                return None
-            publication = state.publications.get((tenant, evidence.publication_id))
-            if publication and (publication.state != "published" or publication.report_version_id != report_version_id
-                                or publication.signature_id != evidence.signature_id):
+            if not self._local_access_allowed(state, context, evidence):
                 return None
             if self.report_access.content_sha256(tenant, report_version_id) != evidence.content_sha256:
                 return None
@@ -738,6 +760,19 @@ class LegendflowDeliveryService:
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
+        def preflight(state: StoreState) -> Delivery | None:
+            if (context.tenant_id, *command) in state.idempotency:
+                return None
+            job = state.jobs.get((context.tenant_id, dead_letter_id))
+            if (job and job.version == expected_version and job.status == "dead_letter"
+                    and job.dead_letter_event_id == expected_event_id):
+                return state.deliveries.get((context.tenant_id, job.message_id))
+            return None
+
+        command = (context.actor_id, "redrive_delivery_event", idempotency_key)
+        candidate = self.repository.read(preflight, scope=Scope(context.tenant_id, "redrive", command))
+        entitled = candidate and candidate.expires_at > now and self._currently_entitled(candidate, context.tenant_id, now)
+
         def mutate(state: StoreState) -> _Outcome:
             job = state.jobs.get((context.tenant_id, dead_letter_id))
             if job is None:
@@ -754,7 +789,10 @@ class LegendflowDeliveryService:
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "content_expired", reason_code)
                 error = ConflictError("message content has expired and cannot be redriven", code="content_expired_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
-            if self._contract_ended(state, message) or not self._currently_entitled(message, context.tenant_id, now):
+            projection = state.publications.get((context.tenant_id, message.publication_id))
+            if (not entitled or candidate != message or self._contract_ended(state, message)
+                    or not projection or projection.state != "published"
+                    or (context.tenant_id, projection.report_version_id) in state.revoked_signatures):
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "entitlement_not_active", reason_code)
                 error = ConflictError("entitlement is not currently active and cannot be redriven", code="entitlement_not_active_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
@@ -1326,7 +1364,8 @@ class LegendflowDeliveryService:
             status = self.entitlements.current(tenant_id, message.entitlement_id)
         except DependencyUnavailableError:
             return False
-        return (status.customer_id == message.customer_id and status.state in _ACTIVE_ENTITLEMENT_STATES
+        return (status.entitlement_id == message.entitlement_id and status.customer_id == message.customer_id
+                and status.state in _ACTIVE_ENTITLEMENT_STATES
                 and status.valid_until > now and self.publications.permits(
                     tenant_id, message.publication_id, message.customer_id, message.entitlement_id))
 

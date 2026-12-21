@@ -114,7 +114,7 @@ class PostgresRepository:
                 yield db
         except (psycopg.Error, OSError, UnicodeError, json.JSONDecodeError):
             # Neither connection strings nor constraint DETAILS belong in the HTTP problem.
-            raise DependencyUnavailableError("M09 persistence unavailable") from None
+            raise DependencyUnavailableError("M09 persistence unavailable", code="persistence_unavailable") from None
 
     @staticmethod
     def _check_schema(db) -> None:
@@ -228,14 +228,12 @@ class _Unit:
             self.load_channel_bindings(state)
         if area in ("preference", "dispatch", "process", "consumer"):
             self.load_preferences(state)
-        if area in ("feed", "dispatch", "process", "consumer", "redrive"):
+        if area in ("feed", "dispatch", "process", "consumer", "redrive", "report_access"):
             self.load_publications(state)
-        if area in ("dispatch", "consumer", "process", "feed", "redrive"):
-            self.load_entitlements(state)
-        if area in ("feed", "process", "dispatch", "consumer", "redrive"):
             self.load_revoked_signatures(state)
-        if area in ("feed", "process", "dispatch", "consumer", "redrive"):
             self.load_terminated_customers(state)
+            if area != "report_access":
+                self.load_entitlements(state)
         if area in ("dispatch", "consumer"):
             self.load_correction_links(state)
         if area == "consumer":
@@ -260,7 +258,13 @@ class _Unit:
         return state
 
     def load_deliveries(self, state: StoreState) -> None:
-        for row in self.rows("SELECT * FROM delivery.message WHERE tenant_id=%s"):
+        query = "SELECT * FROM delivery.message WHERE tenant_id=%s"
+        if self.scope.area == "feed":
+            rows = self.rows(query + " AND customer_id=%s AND channel='legendflow'",
+                             require_uuid(self.scope.customer_id, "customer_id"))
+        else:
+            rows = self.rows(query)
+        for row in rows:
             message = Delivery(**_values(Delivery, row))
             state.deliveries[self.tenant, message.id] = message
             state.delivery_by_idempotency_key[self.tenant, message.provider_idempotency_key] = message.id
