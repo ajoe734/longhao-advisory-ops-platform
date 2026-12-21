@@ -37,6 +37,7 @@ from .ports import (
 )
 from .repository import InMemoryRepository
 from .service import ServiceCaseService
+from .synthetic_annual_review import SyntheticAnnualReviewSource
 from .synthetic_costs import SyntheticFinanceCosts
 from .synthetic_fulfillment import FakeServiceQualifications, SyntheticServiceEvidence
 
@@ -91,6 +92,9 @@ def register(runtime: Any) -> None:
     contacts = FakeContactEvidence()
     refunds = FakeRefundOutcomes()
     world = world_for(runtime)
+    annual_source = getattr(runtime, "annual_review_source", None)
+    if annual_source is None and world is not None and env in {"development", "test"}:
+        annual_source = SyntheticAnnualReviewSource(world)
     finance_costs = SyntheticFinanceCosts(environment=env) if world is not None else None
     qualifications = FakeServiceQualifications()
     if world is not None:
@@ -110,7 +114,7 @@ def register(runtime: Any) -> None:
         qualifications=qualifications if world is not None else None,
         service_evidence=SyntheticServiceEvidence(world) if world is not None else None,
         finance_costs=finance_costs,
-        annual_review_source=getattr(runtime, "annual_review_source", None),
+        annual_review_source=annual_source,
         review_availability=getattr(runtime, "review_availability", None),
     )
     router = create_fastapi_router(service, _context_resolver(runtime))

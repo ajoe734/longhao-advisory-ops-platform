@@ -5,15 +5,20 @@ from pathlib import Path
 import runpy
 import sys
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 
-from modules.service_cases.domain import ForbiddenError, NotFoundError, wire_time
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.synthetic_seed import sha256_text
+from modules.service_cases import plugin
+from modules.service_cases.domain import ForbiddenError, NotFoundError, ValidationError, wire_time
 from modules.service_cases.fulfillment import INVESTMENT, QualifiedHandler
 from modules.service_cases.http import M13Controller
-from tests.modules.service_cases.conftest import OTHER_TENANT
-from tests.modules.service_cases.test_ux5_annual_review import Availability, completion
-from tests.modules.service_cases.test_ux5_cost_composition import staff_context
+from tests.modules.service_cases.conftest import OTHER_TENANT, WEBHOOK_PROVIDER, WEBHOOK_SECRET, receive_receipt
+from tests.modules.service_cases.test_ux5_annual_review import Availability, change, completion
+from tests.modules.service_cases.test_ux5_cost_composition import snapshot, staff_context
 
 
 @pytest.fixture(scope="module")
@@ -138,11 +143,25 @@ def original(diagnostic, request):
         assert current["initial_due_at"] == receipt["initial_due_at"]
         for replay in replays:
             replay()
-        yield s, service, agent, analyst, case, now, assigned.etag
+        yield s, service, agent, analyst, case, now, assigned.etag, replays
+
+
+def test_manual_annual_intake_cannot_replace_s06(diagnostic):
+    with diagnostic["scenario"]() as (s, subject):
+        request, raw = diagnostic["command"](s, subject, "M13", "manual-annual")
+        service = s.service("M13", "service")
+        agent = staff_context(s.client.app.state.runtime, request["actor"])
+        before = effects(s)
+        denied = M13Controller(service).handle(
+            "create_service_case", agent, raw_body=raw,
+            headers={"Idempotency-Key": request["key"]},
+        )
+        assert denied.status == 409 and denied.body["code"] == "annual_obligation_required"
+        assert effects(s) == before
 
 
 def test_original_authorization_and_replay(original):
-    s, service, agent, analyst, case, now, etag = original
+    s, service, agent, analyst, case, now, etag, _ = original
     version = int(etag.strip('"'))
     baseline = effects(s)
     with pytest.raises(NotFoundError):
@@ -168,30 +187,147 @@ def test_original_authorization_and_replay(original):
     assert effects(s) == baseline
 
 
-class MissingAnnualAuthority(AssertionError):
-    """The composed M13 cannot revalidate the original S06 obligation."""
-
-
-@pytest.mark.xfail(
-    strict=True, raises=MissingAnnualAuthority,
-    reason="BUS-20-01: S06 attaches authority only to its intake copy of M13",
-)
-def test_original_schedule(original):
-    s, service, agent, analyst, case, now, etag = original
-    slot = now + timedelta(days=2)
-    service.review_availability = Availability()
-    service.review_availability.slots.add((agent.tenant_id, case, analyst.actor_id, slot))
-    baseline = effects(s)
-    result = M13Controller(service).handle(
-        "update_annual_review", agent, path={"case_id": case},
-        body={"action": "scheduled", "appointment_at": wire_time(slot)},
-        headers={"If-Match": etag, "Idempotency-Key": "annual-slot"},
+def delivered_invitation(s, service, agent, case, now, version):
+    runtime = s.client.app.state.runtime
+    source = s.asset("合成年度回顧安排流程").asset_id
+    s.service("M13", "knowledge_base").approve(agent.tenant_id, "kb-v1", source)
+    draft = service.draft_service_response(agent, case, {
+        "knowledge_version": "kb-v1", "approved_source_refs": [source], "intent": "procedure",
+        "requested_tone": "professional", "model_policy_version": "policy-v1",
+    }, expected_version=version, idempotency_key="annual-draft").data
+    text = service.get_service_response_draft(agent, draft["id"]).data
+    common = {
+        "draft_content_sha256": sha256_text(text["text"]), "approval_mode": "human_reviewed",
+        "template_version": "manual", "publication_reference_ids": [], "valid_until": wire_time(now + timedelta(days=4)),
+    }
+    approval = service.approve_service_response_draft(staff_context(runtime, "service-agent-2"), draft["id"], {
+        **common, "decision": "approve", "policy_version": "policy-v1", "reason_code": "facts_checked",
+    }, expected_version=text["version"], idempotency_key="annual-approve").data
+    binding = str(uuid4())
+    current = service.get_service_case(agent, case).data
+    s.service("M13", "channel_bindings").add(agent.tenant_id, binding, current["customer_id"], "email")
+    sent = service.send_service_response(agent, case, {
+        **common, "draft_id": draft["id"], "approval_id": approval["id"], "channel_binding_id": binding,
+        "channel": "email",
+    }, expected_version=current["version"], idempotency_key="annual-invite").data
+    with patch("workers.tasks.service_cases.tasks.utc_now", return_value=now):
+        s.world.tick()
+    dispatch = service.get_service_response(agent, sent["id"]).data
+    assert dispatch["state"] == "accepted" and dispatch["provider_message_ref"]
+    proof = s.asset("合成通路送達回執").asset_id
+    s.service("M13", "integration_keys").add(agent.tenant_id, WEBHOOK_PROVIDER, WEBHOOK_SECRET)
+    receipt = receive_receipt(
+        {"service": service, "clock": service._clock}, staff_context(runtime, "service-messaging-adapter"),
+        {"event_id": str(uuid4()), "response_id": sent["id"], "provider_message_ref": dispatch["provider_message_ref"],
+         "provider_status": "delivered", "provider_occurred_at": wire_time(now), "provider_receipt_asset_id": proof},
+        idempotency_key="annual-receipt",
     )
-    if result.status != 200:
+    assert receipt.data["status"] == "accepted"
+    assert service.get_service_response(agent, sent["id"]).data["state"] == "delivered"
+    return proof
+
+
+def test_original_schedule(original):
+    s, service, agent, analyst, case, now, etag, replays = original
+    first, second = (now + timedelta(days=n) for n in (2, 3))
+    service.review_availability = Availability()
+    for slot in (first, second):
+        service.review_availability.slots.add((agent.tenant_id, case, analyst.actor_id, slot))
+    initial = service.get_annual_review(agent, case).data
+    sla = service.get_service_case(agent, case).data["first_response_due_at"]
+
+    def schedule():
+        return M13Controller(service).handle(
+            "update_annual_review", agent, path={"case_id": case},
+            body={"action": "scheduled", "appointment_at": wire_time(first)},
+            headers={"If-Match": etag, "Idempotency-Key": "annual-slot"},
+        )
+
+    baseline = effects(s)
+    # An available authority with no matching cycle is distinct from an outage.
+    inputs = s.service("M10", "service").source_inputs
+    with patch.object(inputs, "lookup", return_value=None) as lookup:
+        denied = schedule()
+        lookup.assert_called_once_with(*next(iter(baseline[1].annual_review_cases)))
+        assert denied.status == 409 and denied.body["code"] == "annual_obligation_missing"
         assert effects(s) == baseline
-    if result.status == 503 and result.body["detail"] == "annual review authority is unavailable":
-        assert result.body["code"] == "dependency_unavailable"
-        assert service.annual_review_source is None and service.service_evidence is not None
-        raise MissingAnnualAuthority(f"update_annual_review returned 503: {result.body['detail']}")
+    with patch.object(s.service("M10", "service"), "source_inputs", None):
+        denied = schedule()
+        assert denied.status == 503 and denied.body["code"] == "dependency_unavailable"
+        assert effects(s) == baseline
+    with patch.dict(s.world.modules):
+        del s.world.modules["M02"]
+        denied = schedule()
+        assert denied.status == 503 and denied.body["code"] == "dependency_unavailable"
+        assert effects(s) == baseline
+    result = schedule()
     assert result.status == 200, result.body
     assert result.body["case_id"] == case and result.body["status"] == "scheduled"
+    proof = delivered_invitation(s, service, agent, case, now, result.body["version"])
+    version = service.get_annual_review(agent, case).data["version"]
+    before = effects(s)
+    with pytest.raises(ValidationError, match="unanswered"):
+        change(service, agent, case, version, "no_response", notice_id=proof)
+    assert effects(s) == before
+    service._clock = lambda: now + timedelta(days=1)
+    unanswered = change(service, agent, case, version, "no_response", notice_id=proof).data
+    assert unanswered["case_state"] == "waiting_customer"
+    assert not effects(s)[1].fulfillments and not effects(s)[1].cost_snapshots
+    revision = {"appointment_at": wire_time(second), "reason": "改用備選時段"}
+    revised = change(service, agent, case, unanswered["version"], "rescheduled", **revision).data
+    service._clock = lambda: second
+    params = {"expected_version": revised["version"], "idempotency_key": "annual-actual"}
+    done = service.record_service_fulfillment(analyst, case, completion(second), **params).data
+    finished = service.get_annual_review(analyst, case).data
+    assert finished["status"] == "completed"
+    for step in (result.body, unanswered, revised, finished):
+        for key in ("case_id", "event_id", "obligation_id", "cycle_id", "initial_due_at", "contract_service_id"):
+            assert step[key] == initial[key]
+    history = finished["history"]
+    assert [h["action"] for h in history] == ["scheduled", "no_response", "rescheduled", "completed"]
+    assert [h["appointment_at"] for h in history] == [wire_time(first)] * 2 + [wire_time(second)] * 2
+    assert history[1]["notice_id"] == proof and history[2]["reason"] == revision["reason"]
+    assert history[-1]["fulfillment_id"] == done["id"]
+    assert service.get_service_case(agent, case).data["first_response_due_at"] == sla
+    reader = replace(staff_context(s.client.app.state.runtime, "service-supervisor"),
+                     scopes=frozenset({"service_cost:read"}))
+    missing = service.get_service_costs(reader, case).data
+    assert missing["status"] == "unknown" and missing["total"] is None and missing["revision"] is None
+    assert not effects(s)[1].cost_snapshots
+    record, = effects(s)[1].fulfillments.values()
+    assert record.id == done["id"] and record.minutes_spent == 30
+    service.finance_costs.register(snapshot(record))
+    cost = service.get_service_costs(reader, case).data
+    assert cost["status"] == "actual" and cost["total"] == "77.51"
+    assert cost["items"][0]["fulfillment_id"] == done["id"]
+    assert cost["items"][0]["contract_id"] == initial["contract_id"]
+    s.world.tick()  # Relay the original completion before measuring HTTP replay effects.
+    final = effects(s)
+    state = final[1]
+    assert len(state.cases) == len(state.annual_review_cases) == len(state.fulfillments) == len(state.cost_snapshots) == 1
+    assert sum(e.event_type == "support.service_fulfilled" for e in state.outbox.values()) == 1
+    assert final[0].opportunities == baseline[0].opportunities
+    assert final[0].source_assignments == baseline[0].source_assignments
+    assert final[0].conversions == baseline[0].conversions
+    assert final[2:] == baseline[2:]
+    assert schedule().body == result.body
+    assert change(service, agent, case, version, "no_response", notice_id=proof).idempotency_replayed
+    assert change(service, agent, case, unanswered["version"], "rescheduled", **revision).idempotency_replayed
+    replay = service.record_service_fulfillment(analyst, case, completion(second), **params)
+    assert replay.idempotency_replayed and replay.data == done
+    assert service.get_service_costs(reader, case).data == cost
+    assert effects(s) == final
+    for repeat in replays:
+        repeat()
+
+
+@pytest.mark.parametrize("synthetic,explicit", [(False, False), (False, True), (True, True)])
+def test_registration_preserves_source_boundary(synthetic, explicit):
+    runtime = PlatformRuntime.bootstrap(
+        PlatformConfig(environment="test", synthetic_providers=synthetic), discover_modules=False,
+    )
+    supplied = object() if explicit else None
+    runtime.annual_review_source = supplied
+    with patch.object(plugin, "create_fastapi_router", wraps=plugin.create_fastapi_router) as router:
+        plugin.register(runtime)
+    assert router.call_args.args[0].annual_review_source is supplied
