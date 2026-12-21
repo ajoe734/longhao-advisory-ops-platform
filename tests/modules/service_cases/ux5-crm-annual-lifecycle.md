@@ -110,3 +110,32 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -v tests/modules/service_cases tests
 | 最小回歸 | 中間提交 `e023cd3b6c9e621444b63802edfac247acacd54f` 第一條退出 1，1 passed、1 failed。M13 收件回執無 contract_service_id，改從 signal.obligation 取服務列，回執核對義務及週期。72997e6e 相同內容重跑退出 0，2 passed。 |
 | 原案、授權、成本及重播 | 第二條退出 0，285 passed，202.13 秒。service_cases 266（含原案 8、成本組裝 13、成本 HTTP 4），CRM 年度 7、CRM QA 7、service QA 5。雙序首次排程、未回改期原期限、同案完成與成本、同鍵重播、撤權、跨租戶、來源不可用、缺義務手建拒絕及零業務副作用均通過。各次無 skip 或 xfail，均有一項 TestClient httpx 棄用警告。Supervisor 中止的隔離重跑未計入。 |
 | 接回 UX5-SERVICE W01／W05 | 未放寬 service.py，未增備援，無 API、事件或 migration 變動。僅合成 TestClient 與既有模組 port。待 Codex 獨審、同版必要 CI 及合併，母卡完整畫面、PG、Windows、正式義務與成本來源、外部供應商及 E2E 驗收保留。 |
+
+### DEV-16｜PR #376 第一次獨審退修
+
+[PR #376](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/376) 的 Codex 獨審基線為 `e1736cf22692877a839b35c8475b97bd029b4a34`，舊候選為 `cdecc6872b776481e23d7a30c2cfdbd03c24fd7d`。修正及驗證提交為 `dc49d1c6c2a978f0f77248e0b6005735a79ca96e`。後續只補本文件，最終候選完整 SHA 見本卡 handoff 與 PR head。fetch 時 origin/dev 的 `1bbf3a821ecec83f333b2ff2574fd7d71099b6e4` 僅新增 audit 測試與證據，保留原 merge base，已核對包含 dc51d6c5。
+
+兩個入口共用 [service QA](../../../qa/test_ux_v4_service.py) 的 `scenario()`。抽出一般 context manager `service_seeder()`，在通過 14 模組 ready 檢查後 yield Seeder。雙佇列的 seeder fixture 保留 S06 方案設定與獨立開戶。預設 scenario 無參數，在同一 TestClient 內開戶並 yield 二元組，呼叫端用完才關閉。
+
+Python 3.12.3、pytest 9.2.0、Node v22.23.5。下表 A–E 依序對應下列命令。前三項在舊版與修正版各跑一次，後兩項舊版數據引自本輪獨審。pytest 各組有一項 TestClient httpx 棄用警告，修正版無 skip、xfail 或失敗。
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+python3 -m pytest -p no:cacheprovider -q qa/test_ux_v4_analytics.py::test_fulfillment_is_evidence_without_inventing_labor_rate --runxfail --tb=short
+python3 -B -c "from qa.test_ux_v4_service import specialist_projection; specialist_projection()"
+node --test --test-reporter=spec tests/modules/service_cases/ux5-closure-evidence.test.mjs
+python3 -m pytest -p no:cacheprovider -q qa/test_ux_v4_service.py qa/test_ux_v4_analytics.py::test_renewal_requires_expiry_and_not_just_assignment qa/test_ux_v4_analytics.py::test_fulfillment_is_evidence_without_inventing_labor_rate --runxfail --tb=short
+python3 -m pytest -p no:cacheprovider -q tests/modules/service_cases tests/modules/crm/test_ux5_annual_obligation.py qa/test_ux_v4_crm.py qa/test_ux_v4_service.py --runxfail --tb=short
+```
+
+| 觸發情境及依據 | 舊候選 → 修正版 |
+| --- | --- |
+| A．analytics 僅匯入 fulfillment_scenario、fulfillment_schemas | 退出 1，setup 找不到 seeder，未進入成本斷言 → 退出 0，1 passed。實際讀取履約指標，缺單價維持 diagnostic、分母為 0，finance-checker 無資料。 |
+| B．specialist_projection 以 contextmanager 呼叫 scenario.__wrapped__ | 退出 1，TypeError 缺 seeder → 退出 0，取得授權 HTTP 投影。 |
+| C．ux5-closure-evidence.test.mjs:276 專責結案雙頁籤 | 退出 1，18 passed、1 failed → 退出 0，19 passed。保留互動內容資產遮蔽與動作限制斷言。 |
+| D．service QA 與 analytics 續約、履約併跑 | 退出 1，6 passed、1 setup error → 退出 0，7 passed。未改 analytics 或 JS。 |
+| E．M13、CRM 年度義務與兩組 QA | 兩版均退出 0，285 passed。修正版 179.38 秒，含 test_ux5_crm_annual_lifecycle.py 8 例，細項如下。 |
+| E．原服務及雙序首次排程 | plugin.register 的來源選擇與 SyntheticAnnualReviewSource.lookup 保留。test_registration_preserves_source_boundary 及 test_original_schedule 通過，S05、S06 兩序均由原服務重新查驗義務並排程成功，無 strict xfail。 |
+| E．未回、改期、完成、成本與重播 | test_original_schedule 核對原期限與同案歷程，缺成本維持 unknown，登錄後 30 分鐘、77.51。同鍵重播後案件、履約、成本快照及履約事件各一筆。 |
+| E．拒絕與副作用 | test_manual_annual_intake_cannot_replace_s06 仍拒絕手建 409。test_original_authorization_and_replay 與 test_original_schedule 保留撤權、跨租戶、缺義務 409、來源不可用 503 及 effects 不變。 |
+| 接回 UX5-SERVICE W01／W05 | 本輪只改 service QA 及本文，無 API、事件、migration 或產品行為變更。合成 TestClient 與 jsdom 未涵蓋正式來源、PG、Windows、完整瀏覽器畫面或外部供應商。待新候選 Codex 獨審、同版 CI、合併及母卡驗收。 |
