@@ -75,15 +75,25 @@ def _response(read: AssessmentRead) -> JSONResponse:
     }, headers=headers)
 
 
-def create_assessment_router(authenticator: Authenticator, service: AssessmentService | None) -> APIRouter:
+def create_assessment_router(authenticator: Authenticator | None, service: AssessmentService | None) -> APIRouter:
     router = APIRouter(prefix="/pricing/opportunities", tags=["M02"])
+
+    def authenticate(identity: PlatformRequest):
+        if authenticator is None:
+            raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
+        try:
+            return authenticator.authenticate(identity)
+        except PlatformError:
+            raise
+        except Exception:
+            raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE") from None
 
     @router.get("/{opportunity_id}/assessment", operation_id="read_pricing_assessment")
     async def read(request: Request, opportunity_id: str):
         if len(request.headers.getlist("authorization")) > 1:
             raise PlatformError(401, "AUTHENTICATION_REQUIRED")
         identity = PlatformRequest(request.method, request.url.path, dict(request.headers))
-        actor = await run_in_threadpool(authenticator.authenticate, identity)
+        actor = await run_in_threadpool(authenticate, identity)
         if service is None:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         if request.query_params:
@@ -106,7 +116,7 @@ def create_assessment_router(authenticator: Authenticator, service: AssessmentSe
             except (ValueError, OverflowError, TypeError):
                 raise PlatformError(503, "INVALID_ASSESSMENT_SOURCE") from None
             # Also discard the reply if the issuer or current staff projection changed during I/O.
-            if authenticator.authenticate(identity) != actor:
+            if authenticate(identity) != actor:
                 raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED")
             return response
 

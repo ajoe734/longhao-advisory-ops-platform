@@ -88,6 +88,7 @@ def test_one_source_read_between_live_grant_checks(service, authority, source, a
     OPS, replace(SALES, enabled=False), replace(SALES, actor_type="service"),
     replace(SALES, actor_type="customer"), replace(SALES, roles=frozenset({"platform_admin"})),
     replace(SALES, actor_id=None), replace(SALES, tenant_id=None), replace(SALES, subject=""),
+    replace(SALES, roles=None),
 ])
 def test_role_or_identity_is_insufficient(service, authority, source, actor):
     reject(service, 403, actor=actor)
@@ -108,12 +109,16 @@ def test_no_source_read_outside_the_authorized_binding(service, authority, sourc
 @pytest.mark.parametrize("grant", [
     replace(GRANT, identity_scope=""), replace(GRANT, revision=" "),
     replace(GRANT, ref=replace(REF, source_version="")),
-    replace(GRANT, ref=replace(REF, as_of=REF.as_of.replace(tzinfo=None))),
 ])
 def test_incomplete_authority_has_no_default_version_or_time(service, authority, source, grant):
     authority.grant = grant
     reject(service, 503)
     assert not source.calls
+
+
+def test_source_reference_requires_an_explicit_time_zone():
+    with pytest.raises(ValueError, match="time zone"):
+        replace(REF, as_of=REF.as_of.replace(tzinfo=None))
 
 
 def test_request_revision_is_only_a_precondition(service, authority, source):

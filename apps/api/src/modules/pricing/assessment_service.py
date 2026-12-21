@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID
 
@@ -18,6 +18,12 @@ class SourceRef:
     customer_id: UUID
     source_version: str
     as_of: datetime
+
+    def __post_init__(self) -> None:
+        # Equal local wall times can be different instants during a DST rollback.
+        if type(self.as_of) is not datetime or self.as_of.utcoffset() is None:
+            raise ValueError("source time requires a time zone")
+        object.__setattr__(self, "as_of", self.as_of.astimezone(UTC))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -66,7 +72,7 @@ def _stale() -> PlatformError:
 
 def _provider_error(exc: Exception) -> PlatformError:
     # Provider details and arbitrary problem codes must never reach the caller.
-    if isinstance(exc, PermissionError) or isinstance(exc, PlatformError) and exc.status in (401, 403, 404):
+    if isinstance(exc, PermissionError) or (isinstance(exc, PlatformError) and exc.status in (401, 403, 404)):
         return _hidden()
     return PlatformError(503, "ASSESSMENT_UNAVAILABLE", retryable=True)
 
@@ -76,11 +82,13 @@ def _label(value: str) -> bool:
 
 
 class AssessmentService:
-    def __init__(self, authority: AssessmentAuthority, source: AssessmentSource):
+    def __init__(self, authority: AssessmentAuthority | None, source: AssessmentSource | None):
         self._authority = authority
         self._source = source
 
     def _current(self, actor: Principal, case_id: UUID) -> AssessmentGrant:
+        if self._authority is None:
+            raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         try:
             grant = self._authority.current(actor, case_id)
         except Exception as exc:
@@ -90,20 +98,19 @@ class AssessmentService:
                 or grant.ref.case_id != case_id or not isinstance(grant.ref.customer_id, UUID)
                 or ("sales_supervisor" not in actor.roles and grant.owner_actor_id != actor.actor_id)):
             raise _hidden()
-        if (not _label(grant.identity_scope) or not _label(grant.revision)
-                or not _label(grant.ref.source_version) or not isinstance(grant.ref.as_of, datetime)
-                or grant.ref.as_of.utcoffset() is None):
+        if not _label(grant.identity_scope) or not _label(grant.revision) or not _label(grant.ref.source_version):
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         return grant
 
     def read(self, actor: Principal, case_id: UUID, *, expected_revision: str) -> AssessmentRead:
         if (not isinstance(actor, Principal) or actor.enabled is not True or actor.actor_type != "human"
                 or not isinstance(actor.tenant_id, UUID) or not isinstance(actor.actor_id, UUID)
-                or not _label(actor.subject) or actor.roles.isdisjoint({"sales", "sales_supervisor"})):
+                or not _label(actor.subject) or not isinstance(actor.roles, frozenset)
+                or actor.roles.isdisjoint({"sales", "sales_supervisor"})):
             raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED")
         if not isinstance(case_id, UUID):
             raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
-        if self._authority is None or self._source is None:
+        if self._source is None:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         grant = self._current(actor, case_id)
         if expected_revision != grant.revision:
@@ -131,9 +138,9 @@ class AssessmentService:
         if (actual.tenant_id != ref.tenant_id or actual.case_id != ref.case_id
                 or actual.customer_id != ref.customer_id or snapshot.evidence.purpose != "commercial_assessment"):
             raise _hidden()
-        if actual != ref or snapshot.evidence.as_of != ref.as_of:
-            raise _stale()
         try:
+            if actual != ref or snapshot.evidence.as_of.astimezone(UTC) != ref.as_of:
+                raise _stale()
             return assess(original=snapshot.original, proposal=snapshot.proposal,
                           evidence=snapshot.evidence, policy_version=snapshot.policy_version)
         except (ArithmeticError, TypeError, ValueError):
