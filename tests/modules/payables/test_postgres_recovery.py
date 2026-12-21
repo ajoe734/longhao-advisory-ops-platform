@@ -15,7 +15,6 @@ import subprocess
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import uuid4
 
 import psycopg
 import pytest
@@ -69,7 +68,7 @@ class _Case:
                       "acceptance_version": 2}
 
 
-def _run(config, source, persistence, calls):
+def _run(config, source, persistence, calls, *, disconnect_source=False):
     """Top-level so ProcessPoolExecutor(spawn) can pickle it. Returns JSON-safe tuples."""
     import pathlib
     import tempfile
@@ -78,6 +77,11 @@ def _run(config, source, persistence, calls):
 
     tmp_path = pathlib.Path(tempfile.mkdtemp())
     case = _Case(tmp_path, source)
+    if disconnect_source:
+        # Prove replay needs nothing from the source, not just that it happens not to
+        # be called: if the command path ever re-read it, this would raise and fail
+        # the request outright, instead of a silent call-count coincidence.
+        case.source.offline = True
     runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
     compose_payables(runtime, source=case.source, persistence=persistence)
     operator = PERSONAS_BY_KEY["finance-operator"].authorization
@@ -136,9 +140,19 @@ def engine():
             subprocess.run([*ctl, "-m", "fast", "stop"], env=env, check=True)
 
 
-def process(operation, *args):
+def process(operation, *args, **kwargs):
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as worker:
-        return worker.submit(operation, *args).result(timeout=90)
+        return worker.submit(operation, *args, **kwargs).result(timeout=90)
+
+
+def counts(db, uid):
+    return db.execute("""
+        SELECT (SELECT count(*) FROM finance.payable_history WHERE tenant_id=%(t)s AND payable_id=%(u)s),
+               (SELECT count(*) FROM core.idempotency_record
+                 WHERE tenant_id=%(t)s AND redacted_response->>'aggregate_id'=%(us)s),
+               (SELECT count(*) FROM core.audit_event WHERE tenant_id=%(t)s AND resource_id=%(u)s AND outcome='success'),
+               (SELECT count(*) FROM core.outbox WHERE tenant_id=%(t)s AND aggregate_id=%(u)s)
+    """, {"t": TENANT, "u": uid, "us": str(uid)}).fetchone()
 
 
 def _read(config, source, persistence, uid):
@@ -194,7 +208,10 @@ def test_two_process_reconstruction_replays_without_resource_rereads(engine):
 
     # A brand-new interpreter, brand-new runtime, brand-new PostgresRepository --
     # only PostgreSQL carries the aggregate, its history and the receipts forward.
-    second = process(_run, config, source, persistence, {0, 1, 2, 3})
+    # The source is also deliberately disconnected in this second process: if replay
+    # ever fell back to re-reading it, the request would hard-fail rather than merely
+    # leave a call counter looking coincidentally unchanged.
+    second = process(_run, config, source, persistence, {0, 1, 2, 3}, disconnect_source=True)
     reconstructed_uid, replayed, calls_in_second_process = second
     assert reconstructed_uid == uid
     assert [r[0] for r in replayed] == [201, 200, 200, 200]
@@ -203,6 +220,12 @@ def test_two_process_reconstruction_replays_without_resource_rereads(engine):
     # The second process replayed every original receipt; it must never have asked
     # the external source for the voucher, acceptance or policy a second time.
     assert calls_in_second_process == 0
+    # And it must not have re-run the command or re-emitted any event either --
+    # the four tables stay at exactly four rows for this aggregate, not eight.
+    # longhao_m14 only has INSERT on core.audit_event (not SELECT), so this reads
+    # as the cluster superuser rather than through the application's own role.
+    with psycopg.connect(host=root, user="postgres", dbname="postgres") as reader:
+        assert counts(reader, uid) == (4, 4, 4, 4)
 
 
 def test_two_process_reconstruction_reads_current_and_history(engine):

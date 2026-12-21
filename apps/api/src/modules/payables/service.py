@@ -16,7 +16,6 @@ from .domain import (
     check_acceptance, check_policy, check_voucher, payable_id,
 )
 from .ports import Originals, PayableSource
-from .repository import PayablesRepository
 
 
 _INPUTS = {CREATE: Claim, VERIFY: Verification, SUBMIT: Empty, APPROVE: Empty}
@@ -46,13 +45,15 @@ def _participant(state: dict, name: str, actor: Principal) -> None:
 
 class Payables:
     def __init__(self, runtime: PlatformRuntime, source: PayableSource | None, *,
-                 store: PayablesRepository | None = None):
+                 bus: CommandBus | None = None):
         if runtime.config.environment not in {"test", "development"} or runtime.config.synthetic_providers is not True:
             raise PlatformError(500, "PAYABLE_SYNTHETIC_ONLY")
         self.source = source
-        # Explicit injection only: a durable store replaces the runtime's in-memory
+        # Explicit injection only: a durable bus replaces the runtime's in-memory
         # bus wholesale. There is no second, parallel command path or dual write.
-        self.bus = CommandBus(store) if store is not None else runtime.commands
+        # Composing twice on the same runtime must fail the same way regardless of
+        # which bus backs it -- CommandBus.register() below is what enforces that.
+        self.bus = bus if bus is not None else runtime.commands
         # As in M14 VendorGovernance, a receipt can be returned before the handler.
         # Require entry via execute() even for replay, never a login role alone.
         self._dispatch = str(uuid4())

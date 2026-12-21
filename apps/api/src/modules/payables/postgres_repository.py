@@ -167,8 +167,11 @@ class PostgresRepository:
         occurred = now.isoformat(timespec="microseconds").replace("+00:00", "Z")
         # core.outbox is unique on (tenant,producer,idempotency_key). The caller's raw key
         # alone is not: different actors, or the same actor issuing a different operation,
-        # may reuse it. Namespace by actor, operation and this aggregate's new version.
-        key = f"{principal.actor_id}:{command.name}:{command.idempotency_key}:{version}"
+        # may reuse it. Namespace by actor, operation and this aggregate's new version --
+        # as a fixed-length digest, since the caller's key may already be up to 128 chars
+        # (IDEMPOTENCY_PATTERN) and the envelope's idempotency_key caps at 160.
+        key = _digest({"actor_id": str(principal.actor_id), "operation": command.name,
+                       "idempotency_key": command.idempotency_key, "version": version})
         envelope = dict(
             tenant_id=str(tenant), producer=producer, event_id=str(event_id), event_type=pending_event.event_type,
             schema_version=definition.schema_version, aggregate_type=command.aggregate_type,
@@ -188,12 +191,16 @@ class PostgresRepository:
         voucher = state["voucher"]
         if version == 1:
             try:
-                if db.execute("""
-                    INSERT INTO finance.payable (tenant_id,id,voucher_id,supplier_id,created_by,purpose)
-                    VALUES (%s,%s,%s,%s,%s,%s)
-                """, (tenant, uid, UUID(voucher["voucher_id"]), UUID(voucher["supplier_id"]),
-                      UUID(state["created_by"]), state["purpose"])).rowcount != 1:
-                    raise _unavailable()
+                # A savepoint so a UniqueViolation here aborts only this statement, not
+                # the whole transaction -- otherwise the outer connection is left INERROR
+                # and _connection's own finally turns our intended 412 into a 503.
+                with db.transaction():
+                    if db.execute("""
+                        INSERT INTO finance.payable (tenant_id,id,voucher_id,supplier_id,created_by,purpose)
+                        VALUES (%s,%s,%s,%s,%s,%s)
+                    """, (tenant, uid, UUID(voucher["voucher_id"]), UUID(voucher["supplier_id"]),
+                          UUID(state["created_by"]), state["purpose"])).rowcount != 1:
+                        raise _unavailable()
             except errors.UniqueViolation:
                 # Another connection already claimed this original (or this aggregate id).
                 raise PlatformError(412, "STALE_AGGREGATE_VERSION") from None
