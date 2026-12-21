@@ -104,3 +104,63 @@ check "$T" -k test_generated_replay
 ```
 
 SyntheticSourceInputs 只改事件 ID。crm/ux_sources.py 的 generate_source、_pending 依收據生成兩批，_evaluate、_unclosed_target 依同客戶與目標服務排重。_assign 只存一筆 SourceAssignment 和 Opportunity。AnalyticsService.view、records 經 module_facts.py 的 _renewal 強制同批，導致同時、相差 1µs 的兩批都把原商機與空值當衝突，正反序皆 unavailable，同批仍為 0/1 或 1/1。修正限制在跨批時能還原重播當時唯一原商機的情況，保留事件、批次、原核准窗和不明來源的診斷。
+
+### 跨批修正與驗證
+
+回歸提交 `88546ffc23b3c46daef4faaa6e6df2b31bfad55d`。第一次修正 `e051e719a849aa1fbe29435f3054a49a7bbe4e9b` 執行上列 test_generated_replay，6 通過、31 未選，退出 0。補強測試 `0522840432c22b1ca424e843d2440b43dc60d375` 續約檔 57 通過。再加取消與結案時點案例，執行 `check "$T" -k 'cancelled_upgrade or closure_must'`，1 失敗、3 通過、57 未選，退出 1。修正後產品與測試 SHA `47f31e9f3f0b267f661424d7684726a7a4c26797` 同命令 4 通過、57 未選，退出 0。以上均無略過。
+
+| 觸發與驗收 | 依據與修正 | 驗證結果 |
+| --- | --- | --- |
+| 同一 S05 分兩次抵達 | module_facts.py 的 _renewal 保留收據、批次、事件、到期與租戶檢查。_renewal_replay 核對同租戶指派、原事件、規則、資格、完整報價、契約與商機。跨批再查重播時開啟的同目標商機。 | test_generated_replay 同批與跨批 6 通過。兩批各自有事件證據，正反序都與未重播的摘要一致，未核准 0/1、核准 1/1。 |
+| 原核准窗與時間界線 | crm/service.py 核准寫 converted_at，crm/ux_sources.py 的 close_failed 寫 failed_at。只有原指派判定取核准紀錄。 | test_split_assignment_boundary、test_split_original_approval_window、test_split_closure_must_follow_replay 覆蓋同時、前後 1µs。重播早於指派或結案與重播同時且無先後證據，保留不可比。 |
+| 其他商機、來源不明與真正衝突 | _unclosed_target 只依客戶與目標服務，排除 S06。crm/service.py 建立不符適合度的 upgrade 即 cancelled。 | test_split_requires_unique_original_target 的 12 例保留 diagnostic，包含第二次真實生成前另植入他案、原案已結或兩案同時開啟。test_split_cancelled_upgrade_never_competed 排除已取消升級案後恢復分母。 |
+| 不同權益、截止及租戶 | UC_11.txt 第 232 行按件計算。_renewal 僅取到期前且不晚於快照的判定。 | test_split_isolation_and_other_expiry 同戶兩件保留 2，外租戶及後建商機無影響。test_generated_after_expiry_does_not_change_snapshot 比較第二批移除前後一致。既有跨規則、同戶 1/2、公式、診斷、零樣本仍通過。 |
+
+沿用上列 check 函式，Python 3.12.3。以下先執行回歸，再獨立驗證 3! + 4! 種排列的摘要與下鑽。兩段各自退出碼見下表。
+
+```sh
+set -e
+check "$T" -k test_generated_replay
+check "$T"
+check tests/modules/analytics/ --ignore="$T"
+check qa/test_ux_v4_analytics.py
+check tests/modules/crm/test_ux5_annual_obligation.py::test_order_replay_and_new_demand
+git diff --check 90a5117d93fd14afa86fa371d5d6d3234b2a0e9e HEAD
+echo checks-passed
+```
+
+```sh
+PYTHONPATH=apps/api/src:tests/modules/analytics python3 -B - <<'PY'
+from itertools import permutations
+from test_ux5_renewal_cohort_conflicts import *
+from test_ux5_source_cutoff import validate_contract
+count = 0
+for conflict in (False, True):
+    item, crm = generated_batch(split_at=AT+3*TICK)
+    other = replace(item, id="second", contract_id="another")
+    extra = [decision("second-event", other)]
+    if conflict:
+        extra.append(decision("bad", item, eligible=False))
+    expected = snapshot(*extra, items=(item,other), repository=crm)
+    assert bool(expected[0]["gaps"]) == conflict
+    for order in permutations(crm.snapshot().source_decisions.items()):
+        def reorder(state):
+            state.source_decisions = dict(order)
+        result = snapshot(items=(other,item), repository=crm, setup=reorder)
+        assert result == expected
+        validate_contract("AnalyticsMetric", result[0])
+        validate_contract("AnalyticsRecordResult", result[1])
+        count += 1
+assert count == 30
+print(count, "permutations passed")
+PY
+```
+
+| 檢查 | 47f31e9f 結果 | 退出碼 |
+| --- | --- | --- |
+| test_generated_replay | 6 通過、55 未選，計入完整續約檔 | 0 |
+| 續約檔、既有 analytics、QA、CRM | 61、180、22、2 通過，共 265 通過、0 失敗、0 略過 | 各 0 |
+| 排列與 OpenAPI | 30 種通過，AnalyticsMetric、AnalyticsRecordResult 各 30 份 | 0 |
+| git diff --check | 通過 | 0 |
+
+既有 analytics、QA 與排列檢查各一則 Starlette TestClient 的 httpx 棄用警告。只用合成 M02、M10 記憶體資料與 FakeEvidencePort，核准、結案、異常資料由測試注入。未變更 CRM、中央契約、migration、畫面或正式設定。未跑本機 PG、瀏覽器或外部驗收。最後提交只更新本檔，候選完整 SHA 由 PR #384 與 handoff 核對。待 Codex 同 SHA 獨審與必要 CI，合併後接回 UX5-KPI W02，保留母卡驗收。
