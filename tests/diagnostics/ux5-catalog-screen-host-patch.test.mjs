@@ -2,12 +2,11 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const copy = mkdtempSync(join(tmpdir(), "catalog-host-"));
@@ -19,7 +18,7 @@ for (const file of ["src", "package.json", "tsconfig.app.json", "vite.config.ts"
   cpSync(join(root, "apps/admin", file), join(dir, file), { recursive: true });
 }
 symlinkSync(join(root, "apps/admin/node_modules"), join(dir, "node_modules"), "dir");
-if (!process.env.CATALOG_BASELINE) {
+if (process.env.CATALOG_BASELINE !== "1") {
   for (const flags of [["--check"], []]) execFileSync("git", ["apply", ...flags, patch], { cwd: copy });
 }
 test("isolated admin typecheck", () => {
@@ -145,3 +144,178 @@ for (const [label, action] of [["法遵核准上架", "compliance_approved"], ["
     assert.deepEqual(JSON.parse(command.body), { action, reason_code: "reason_1", evidence_ref: "proof" });
   });
 }
+
+const reviews = ui => ui.requests.filter(r => r.url?.endsWith("/reviews"));
+const correction = "退回補正";
+async function send(ui) {
+  const confirm = await choose(ui.button(correction));
+  await edit(ui, "fix_source");
+  confirm.click();
+  return confirm;
+}
+
+for (const [name, row] of [["same revision", latest], ["newer list", { ...latest, version: 5 }],
+  ["different tenant", { ...latest, tenant_id: other.id }], ["different snapshot", { ...latest, source_snapshot_sha256: "c".repeat(64) }]]) {
+  test("412 compares before explicit reapply and reselection: " + name, async t => {
+    let reads = 0;
+    let commands = 0;
+    const ui = await mountApp(t, ({ url }) => {
+      if (url === listPath) return listResponse(++reads === 1 ? model : row);
+      if (url === assetPath) return asset();
+      if (url === reviewPath) return ++commands === 1 ? problem(412) : Response.json({ ...row, version: 5 });
+      assert.equal(url, listPath + "/" + model.id);
+      return Response.json(latest);
+    });
+    const stale = await send(ui);
+    await until(() => ui.screen().querySelector('[data-state="changed"]'));
+    assert.match(ui.screen().textContent, /版本 v3.*版本 v4/);
+    assert.ok(!ui.screen().textContent.includes("fix_source"));
+    click(ui, "比較差異");
+    await until(() => ui.screen().textContent.includes("fix_source"));
+    assert.ok(ui.screen().textContent.includes(model.source_snapshot_sha256 + " → " + latest.source_snapshot_sha256));
+    click(ui, "重新套入仍有效內容");
+    await until(() => reads === 2 && ui.actions());
+    stale.click();
+    assert.ok(!panel(ui));
+    const confirm = await choose(ui.button(correction));
+    assert.equal(commands, 1);
+    assert.equal(input(ui).value, row === latest ? "fix_source" : "source_or_description_correction");
+    if (row !== latest) return;
+    confirm.click();
+    await until(() => reads === 3);
+    const [first, next] = reviews(ui);
+    assert.equal(commands, 2);
+    assert.equal(next.headers.get("If-Match"), '"4"');
+    assert.notEqual(next.headers.get("Idempotency-Key"), first.headers.get("Idempotency-Key"));
+    assert.equal(JSON.parse(next.body).reason_code, "fix_source");
+  });
+}
+
+for (const [name, detail] of [["revoked", () => problem(403)], ["unavailable", () => problem(503)],
+  ["wrong record", () => Response.json(other)], ["wrong tenant", () => Response.json({ ...latest, tenant_id: other.id })]]) {
+  test("412 cannot reuse a draft after detail read: " + name, async t => {
+    const ui = await mountApp(t, ({ url }) => url === listPath ? listResponse(model)
+      : url === assetPath ? asset() : url === reviewPath ? problem(412) : detail());
+    await send(ui);
+    await until(() => ui.screen().querySelector(".panel.error"));
+    assert.doesNotMatch(ui.screen().textContent, /fix_source|合成模型|比較差異/);
+    assert.equal(reviews(ui).length, 1);
+  });
+}
+
+test("change of identity during upload drops the old command and draft", async t => {
+  const upload = Promise.withResolvers();
+  const ui = await mountApp(t, ({ url }) => url === listPath ? listResponse(model) : upload.promise);
+  await send(ui);
+  await until(() => ui.requests.at(-1).url === assetPath);
+  const select = ui.window.document.querySelector(".identity select");
+  select.value = "alternate";
+  select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+  await until(() => ui.requests.at(-1).headers.get("Authorization") === "synthetic-alternate" && ui.actions());
+  await choose(ui.button(correction));
+  upload.resolve(asset());
+  await delay(20);
+  assert.equal(input(ui).value, "source_or_description_correction");
+  assert.deepEqual(ui.requests.map(r => r.url), [listPath, assetPath, listPath]);
+});
+
+test("reload invalidates the selected version immediately, including a detached button", async t => {
+  let reads = 0;
+  const ui = await mountApp(t, () => listResponse(++reads === 1 ? model : latest));
+  const stale = await choose(ui.button(correction));
+  await edit(ui, "old");
+  click(ui, "重新載入");
+  stale.click();
+  await until(() => reads === 2 && ui.actions());
+  stale.click();
+  await choose(ui.button(correction));
+  assert.match(panel(ui).textContent, /審查版本v4/);
+  assert.notEqual(input(ui).value, "old");
+  assert.deepEqual(ui.requests.map(r => r.url), [listPath, listPath]);
+});
+
+for (const phase of ["upload", "command", "detail"]) {
+  test("late " + phase + " cannot replace a different selection", async t => {
+    const pending = Promise.withResolvers();
+    const ui = await mountApp(t, ({ url }) => {
+      if (url === listPath) return listResponse(model, other);
+      if (url === assetPath && phase !== "upload") return asset();
+      if (url === reviewPath && phase === "detail") return problem(412);
+      return pending.promise;
+    });
+    await send(ui);
+    const count = { upload: 2, command: 3, detail: 4 }[phase];
+    await until(() => ui.requests.length === count && ui.button(correction).disabled);
+    ui.button(correction).click();
+    await choose(ui.button(correction, 1));
+    await edit(ui, "other_draft");
+    pending.resolve(phase === "upload" ? asset() : Response.json(latest));
+    await until(() => !ui.actions().textContent.includes("處理中"));
+    assert.ok(panel(ui).textContent.includes(other.id));
+    assert.equal(input(ui).value, "other_draft");
+    assert.equal(ui.requests.length, count);
+    assert.equal(reviews(ui).length, phase === "upload" ? 0 : 1);
+  });
+}
+
+for (const failure of ["unknown", "denied", "upload"]) {
+  test(failure + " requires a fresh read and explicit decision", async t => {
+    let reads = 0;
+    const ui = await mountApp(t, ({ url }) => {
+      if (url === listPath) return listResponse(++reads === 1 ? model : latest);
+      if (url === assetPath) return failure === "upload" && reads === 1 ? problem(503) : asset();
+      if (reads > 1) return Response.json({ ...latest, version: 5 });
+      if (failure === "denied") return problem(403);
+      throw new TypeError("offline");
+    });
+    const stale = await send(ui);
+    if (failure === "denied") {
+      await until(() => ui.screen().querySelector(".panel.error a"));
+      assert.ok(!ui.actions());
+      ui.screen().querySelector(".panel.error a").click();
+    } else {
+      await until(() => ui.screen().querySelector(".action-error"));
+      assert.match(ui.screen().textContent, failure === "upload" ? /未送出審查/ : /審查結果未確認/);
+      assert.ok(ui.button(correction).disabled);
+      click(ui, "重新載入");
+    }
+    await until(() => reads === 2 && ui.actions() && !ui.button(correction).disabled);
+    stale.click();
+    const confirm = await choose(ui.button(correction));
+    assert.equal(reviews(ui).length, failure === "upload" ? 0 : 1);
+    assert.notEqual(input(ui).value, "fix_source");
+    confirm.click();
+    await until(() => reads === 3);
+    assert.equal(reviews(ui).at(-1).headers.get("If-Match"), '"4"');
+  });
+}
+
+test("a late response for v3 cannot mark v4 as failed or block its new decision", async t => {
+  const response = Promise.withResolvers();
+  let reads = 0;
+  const ui = await mountApp(t, ({ url }) => url === listPath ? listResponse(++reads === 1 ? model : latest)
+    : url === assetPath ? asset() : response.promise);
+  await send(ui);
+  await until(() => reviews(ui).length === 1);
+  click(ui, "重新載入");
+  await until(() => reads === 2 && ui.actions());
+  assert.ok(ui.button(correction).disabled);
+  response.resolve(problem(412));
+  await until(() => !ui.button(correction).disabled);
+  await choose(ui.button(correction));
+  assert.match(panel(ui).textContent, /審查版本v4/);
+  assert.doesNotMatch(ui.screen().textContent, /核對原筆|他人已修改/);
+  assert.deepEqual(ui.requests.map(r => r.url), [listPath, assetPath, reviewPath, listPath]);
+});
+
+test("no draft when the reread no longer permits correction", async t => {
+  const ui = await mountApp(t, ({ url }) => url === listPath ? listResponse(model)
+    : url === assetPath ? asset() : url === reviewPath ? problem(412)
+      : Response.json({ ...latest, allowed_actions: [] }));
+  await send(ui);
+  await until(() => ui.screen().querySelector('[data-state="changed"]'));
+  click(ui, "比較差異");
+  await until(() => ui.screen().textContent.includes("來源摘要"));
+  assert.doesNotMatch(ui.screen().textContent, /fix_source|重新套入/);
+  assert.equal(reviews(ui).length, 1);
+});

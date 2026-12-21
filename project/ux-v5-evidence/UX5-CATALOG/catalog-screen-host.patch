@@ -5,7 +5,7 @@ index ef3cded..b7f229f 100644
 @@ -70,13 +70,16 @@ function ImpactSummary({ preview }: { preview: Preview }) {
    }
  }
- 
+
 -export function CatalogReviewConfirmation({ record, action, isCurrent, onCancel, onConfirm }: {
 +export function CatalogReviewConfirmation({ record, action, initialReason, isCurrent, onCancel, onConfirm }: {
    record: CatalogListRow;
@@ -32,7 +32,7 @@ index ef3cded..b7f229f 100644
        if (!controller.signal.aborted && isCurrent()) setPreview({ status: "error", message: impactError(error) });
 @@ -122,10 +125,10 @@ export function CatalogReviewConfirmation({ record, action, isCurrent, onCancel,
    }
- 
+
    function confirm() {
 -    if (request.current) return;
 +    if (request.current || !reason.trim() || !isCurrent()) return;
@@ -41,7 +41,7 @@ index ef3cded..b7f229f 100644
 -    else onConfirm();
 +    else onConfirm(reason.trim());
    }
- 
+
    return <section className="panel worklist-state work-item" aria-labelledby="catalog-review-title">
 @@ -148,11 +151,16 @@ export function CatalogReviewConfirmation({ record, action, isCurrent, onCancel,
          : <p>服務影響未知，這份清單未提供查詢連線。請重新載入型錄。</p>}</div>
@@ -62,7 +62,7 @@ index ef3cded..b7f229f 100644
    </section>;
  }
 diff --git a/apps/admin/src/features/catalog/CatalogWorkbench.tsx b/apps/admin/src/features/catalog/CatalogWorkbench.tsx
-index 112e6b8..21e0904 100644
+index 112e6b8..b6dbc22 100644
 --- a/apps/admin/src/features/catalog/CatalogWorkbench.tsx
 +++ b/apps/admin/src/features/catalog/CatalogWorkbench.tsx
 @@ -1,4 +1,4 @@
@@ -71,26 +71,32 @@ index 112e6b8..21e0904 100644
  import { CatalogReviewConfirmation } from "./CatalogReviewConfirmation";
  import { formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, reviewLabel } from "./PortfolioSourceDetails";
  import { SourceRevisionComparison } from "./SourceRevisionComparison";
-@@ -6,6 +6,7 @@ import type { CatalogListRow, ListingState, PortfolioCatalogRecord, ReviewAction
- 
+@@ -6,8 +6,13 @@ import type { CatalogListRow, ListingState, PortfolioCatalogRecord, ReviewAction
+
  type ReviewStatus =
    | { kind: "pending" }
 +  | { kind: "refresh"; version: number }
    | { kind: "unconfirmed"; version: number; action: ReviewAction };
- 
+
++function needsRefresh(status: ReviewStatus | undefined, version: number) {
++  return status?.kind === "refresh" && status.version === version;
++}
++
  type ReviewChoice = {
-@@ -15,6 +16,7 @@ type ReviewChoice = {
+   records: CatalogListRow[];
+   record: CatalogListRow;
+@@ -15,6 +20,7 @@ type ReviewChoice = {
    action: ReviewAction;
    trigger: HTMLButtonElement;
    sequence: number;
 +  initialReason?: string;
  };
- 
+
  // Only recognize values in the catalog contract. Eligibility still comes from allowed_actions.
-@@ -44,22 +46,32 @@ function currentReview(state: ViewState<CatalogListRow[]>, choice: ReviewChoice)
+@@ -44,22 +50,33 @@ function currentReview(state: ViewState<CatalogListRow[]>, choice: ReviewChoice)
        supportedActions.has(choice.action) && row.allowed_actions.includes(choice.action)) return row;
  }
- 
+
 -export function CatalogWorkbench({ state, onReview, onReload }: {
 +export function CatalogWorkbench({ state, onReview, onReload, takeDraft }: {
    state: ViewState<CatalogListRow[]>;
@@ -113,22 +119,23 @@ index 112e6b8..21e0904 100644
 -    return () => active.clear();
 +    return () => { sequence.current++; active.clear(); };
    }, []);
- 
+
++  const rows = state.kind === "ready" ? state.value : undefined;
 +  useLayoutEffect(() => {
 +    for (const [key, status] of reviews.current) {
 +      if (status.kind === "refresh") reviews.current.delete(key);
 +    }
 +    setStatuses(new Map(reviews.current));
 +    return () => { sequence.current++; };
-+  }, [state]);
++  }, [rows]);
 +
    function dismiss() {
      // Invalidate the old button synchronously, even before React commits a new view.
      sequence.current++;
-@@ -74,19 +86,23 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
+@@ -74,19 +91,23 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
      return false;
    }
- 
+
 -  async function confirm(choice: ReviewChoice) {
 +  async function confirm(choice: ReviewChoice, reason: string) {
      if (sequence.current !== choice.sequence) return;
@@ -140,7 +147,7 @@ index 112e6b8..21e0904 100644
 -    if (active.get(key)?.kind === "pending") return;
 +    const generation = sequence.current;
 +    const isCurrent = () => generation === sequence.current && !!currentReview(state, choice);
-+    if (active.get(key)?.kind === "pending" || active.get(key)?.kind === "refresh") return;
++    if (active.get(key)?.kind === "pending" || needsRefresh(active.get(key), record.version)) return;
      active.set(key, { kind: "pending" });
      setStatuses(new Map(active));
      let failure: ReviewStatus | undefined;
@@ -152,28 +159,28 @@ index 112e6b8..21e0904 100644
      } catch {
        // The screen handles API errors. An unexpected rejection cannot confirm a decision.
        failure = { kind: "unconfirmed", version: record.version, action: choice.action };
-@@ -106,15 +122,17 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
+@@ -106,15 +127,17 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
      const binding = actions.length ? reviewBinding(record) : undefined;
- 
+
      return <div className="catalog-actions">
 -      {actions.map(action => <button key={action} type="button" disabled={pending || !binding || !supportedActions.has(action)}
-+      {actions.map(action => <button key={action} type="button" disabled={pending || status?.kind === "refresh" || !binding || !supportedActions.has(action)}
++      {actions.map(action => <button key={action} type="button" disabled={pending || needsRefresh(status, record.version) || !binding || !supportedActions.has(action)}
          aria-pressed={choice?.record === record && choice.action === action}
          onClick={event => {
 -          if (!binding || reviews.current.get(key)?.kind === "pending") return;
 +          const lock = reviews.current.get(key);
-+          if (!binding || lock?.kind === "pending" || lock?.kind === "refresh") return;
++          if (!binding || lock?.kind === "pending" || needsRefresh(lock, record.version)) return;
            if (picked && picked.id !== record.id) setPicked(null);
 -          setChoice({ records, record, binding, action, trigger: event.currentTarget, sequence: ++sequence.current });
 +          setChoice({ records, record, binding, action, initialReason: takeDraft?.(record, action), trigger: event.currentTarget, sequence: ++sequence.current });
          }}>{reviewLabel(action)}</button>)}
        {!binding && actions.length > 0 && <span role="alert">審查版本資料不完整，請重新載入核對。</span>}
        {pending && actions.length > 0 && <span role="status">審查處理中…</span>}
-+      {status?.kind === "refresh" && <span role="alert">請重新載入核對原筆審查結果。</span>}
++      {needsRefresh(status, record.version) && <span role="alert">請重新載入核對原筆審查結果。</span>}
        {status?.kind === "unconfirmed" && status.version === record.version && actions.includes(status.action) &&
          <span role="alert">無法確認審查結果，請重新載入核對。</span>}
      </div>;
-@@ -147,8 +165,8 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
+@@ -147,8 +170,8 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
      <SourceRevisionComparison records={state.value} />
      {selected && <PortfolioSourceDetails record={selected} onClose={() => setPicked(null)} />}
      {choice && reviewing && <CatalogReviewConfirmation key={choice.sequence} record={reviewing} action={choice.action}
@@ -196,7 +203,7 @@ index 71282e2..1adfbdd 100644
  import type { PortfolioCatalogRecord, ReviewAction, ViewState } from "../features/catalog";
  import { attachSyntheticEvidence, idempotencyKey, useViewState } from "../shell/runtime";
  import { ActionError, describe, type ScreenProps } from "./common";
- 
+
 -export function PortfolioCatalogScreen({ fetcher }: ScreenProps) {
 +function samePortfolio(a: PortfolioCatalogRecord, b: PortfolioCatalogRecord) {
 +  return a.tenant_id === b.tenant_id && a.id === b.id && a.portfolio_ref === b.portfolio_ref;
