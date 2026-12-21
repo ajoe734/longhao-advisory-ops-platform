@@ -104,17 +104,21 @@ export function validDocument(doc: QuoteDocument, id: string, number: number) {
     && !!instant(doc.valid_from) && instant(doc.valid_from) < instant(doc.valid_until);
 }
 
+// Keep a fixed field order for comparisons and exclude internal fields from the preview.
+function publicDocument(value: QuoteDocument): QuoteDocument {
+  const { quote_id, version, service_code, service_scope, billing_interval, relationship, service_start,
+    service_end, start_condition, withdrawal_condition, valid_from, valid_until } = value;
+  const { amount, currency } = value.fixed_price;
+  return { quote_id, version, service_code, service_scope, fixed_price: { amount, currency }, billing_interval,
+    relationship, service_start, service_end, start_condition, withdrawal_condition, valid_from, valid_until };
+}
+
 export async function previewQuote(fetcher: typeof fetch, current: QuoteHead): Promise<QuoteDocument> {
   const { quote_id, number } = current;
   check(validHead(current, quote_id));
   const { value } = await request(fetcher, quote_id, "/preview");
   check(validDocument(value, quote_id, number));
-  // Project only the customer document, even if an upstream response gains internal fields.
-  const { version, service_code, service_scope, billing_interval, relationship, service_start,
-    service_end, start_condition, withdrawal_condition, valid_from, valid_until } = value;
-  const { amount, currency } = value.fixed_price;
-  return { quote_id, version, service_code, service_scope, fixed_price: { amount, currency }, billing_interval,
-    relationship, service_start, service_end, start_condition, withdrawal_condition, valid_from, valid_until };
+  return publicDocument(value);
 }
 
 export async function checkAcceptance(fetcher: typeof fetch, current: QuoteHead): Promise<boolean> {
@@ -167,16 +171,24 @@ export function prepareQuote(id: string, work: QuoteWork, current?: QuoteHead) {
   return Object.freeze({
     id, operation: work.operation, etag: current?.etag ?? '"0"', version: current?.version ?? 0,
     number: work.document.version, digest: current?.digest,
+    // Local comparison only. Retain no references to mutable host objects, including fixed_price.
+    document: JSON.stringify(publicDocument(work.document)),
     action: work.operation === "decide_quote" ? work.action : undefined,
+    reason: work.operation === "decide_quote" ? work.reason : undefined,
     key: idempotencyKey(work.operation), body: references(work),
   });
 }
 export type QuoteRequest = ReturnType<typeof prepareQuote>;
 
-export function matchesRequest(command: QuoteRequest, work: QuoteWork, current: QuoteHead) {
+export function matchesTerms(command: QuoteRequest, work: QuoteWork, current: QuoteHead) {
   return command.id === current.quote_id && command.etag === current.etag && command.digest === current.digest
     && command.operation === work.operation && command.number === work.document.version
-    && (work.operation !== "decide_quote" || command.action === work.action) && command.body === references(work);
+    && command.document === JSON.stringify(publicDocument(work.document));
+}
+
+export function matchesRequest(command: QuoteRequest, work: QuoteWork, current: QuoteHead) {
+  return matchesTerms(command, work, current) && command.body === references(work)
+    && (work.operation !== "decide_quote" || (command.action === work.action && command.reason === work.reason));
 }
 
 function matchesResult(command: QuoteRequest, result: QuoteResult) {

@@ -95,6 +95,7 @@ function message(error: QuoteError) {
   if (error.status === 401 || error.status === 403) return "身分失效或無權操作，請由授權人員核對原件。";
   if (error.status === 404) return "查無報價或此版本不可見，請核對原案件。";
   if (error.status === 409 || error.status === 412) return "版本、有效期或原件衝突，請重新檢視最新報價與核定條件。";
+  if (error.code === "QUOTE_ORIGINAL_CHANGED") return "原件、固定條件或核決理由已變更，請重新取得原件並核對。";
   if (error.code === "QUOTE_AUTHORITY_UNAVAILABLE") return "權威來源目前無法使用，請稍後查原報價。";
   if (error.status === 503) return "報價服務暫時無法使用，請查詢原件。";
   if (error.code === "QUOTE_TERMS_UNAVAILABLE") return "找不到固定條件原件，請由原機會重新確認。";
@@ -184,10 +185,12 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const allowed = work && grants.includes(work.operation) && (human
     ? work.operation !== "receive_quote_receipt" : work.operation === "receive_quote_receipt");
   const valid = allowed && validWork(id, work, current);
-  const retry = failure?.status === 503 && failure.code === "QUOTE_AUTHORITY_UNAVAILABLE"
+  const canRecover = failure?.status === 503 && failure.code === "QUOTE_AUTHORITY_UNAVAILABLE"
     && latest && view?.kind === "read" && view.after === attempt && attempt && !mismatch && pinned && valid
-    && matchesRequest(attempt.command, work, pinned) ? attempt.command : undefined;
-  const error = view?.kind === "failed" ? view.error : readDenial ?? (retry ? undefined : failure);
+    && !readDenial;
+  const retry = canRecover && matchesRequest(attempt.command, work, pinned) ? attempt.command : undefined;
+  const error = view?.kind === "failed" ? view.error : readDenial ?? (retry ? undefined
+    : canRecover ? new QuoteError(0, "QUOTE_ORIGINAL_CHANGED") : failure);
   const denied = readDenial || accessDenied(error) || accessDenied(failure);
   const conflict = error && [409, 412].includes(error.status);
   // Missing router composition fails before dispatch. Transport or persistence failure may follow commit.
@@ -256,6 +259,10 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
 
   async function submit() {
     if (blocked || !work || busy || reading.current || slot.get() !== snapshot) return;
+    if (retry && (!pinned || !validWork(id, work, pinned) || !matchesRequest(retry, work, pinned))) {
+      setView({ kind: "failed", error: new QuoteError(0, "QUOTE_ORIGINAL_CHANGED") });
+      return;
+    }
     const command = retry ?? prepareQuote(id, work, current);
     const doc = work.document;
     const consequence = work.operation === "receive_quote_receipt" ? "由服務查驗原回執，不代客決定。"

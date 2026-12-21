@@ -635,6 +635,19 @@ for (const [field, change] of [
   });
 }
 
+test("503 recovery rechecks nested terms at the click even if the host mutated them without rendering", async t => {
+  const source = structuredClone(checker);
+  const ui = await mount(t, source, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"), internal());
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  await ui.click("查詢原筆");
+  source.work.document.fixed_price.amount = "9999.00";
+  await ui.click("核准此版");
+  assert.equal(ui.confirmations.length, 1);
+  assert.equal(ui.posts().length, 1);
+  assert.ok(!ui.button("核准此版"));
+});
+
 test("same-version duplicate receipt permits a fresh original once and keeps both old references closed", async t => {
   const located = [];
   const props = { onLocateOriginal: key => located.push(key) };
