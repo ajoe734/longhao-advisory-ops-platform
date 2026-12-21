@@ -148,3 +148,98 @@ test("unknown result permits one synchronous replay with identical wire data aft
   await read("A", 2);
   check(1, "A", "A", "A");
 });
+
+test("leaving A permits B, returning preserves A in flight and then its unknown attempt", async t => {
+  const { open, post, read, check } = fixture(t);
+  await open("A");
+  await prepare();
+  await click("確認送出");
+  const a = post("A");
+  await click("返回佇列");
+  await open("B");
+  await prepare();
+  await click("確認送出");
+  const b = post("B");
+  assert.notEqual(b.key, a.key);
+  await b.finish();
+  await read("B", 2);
+  await open("A");
+  assert.ok(document.querySelector("textarea").matches(":disabled"));
+  await act(async () => { submit(); });
+  check(2, "B");
+  await a.lost();
+  await click("返回佇列");
+  await open("A");
+  assert.equal(document.querySelector("textarea").value, "合成原因");
+  await click("重送原操作");
+  const retry = post("A");
+  assert.deepEqual(retry.options, a.options);
+  await retry.finish();
+  await read("A", 2);
+  check(2, "B", "A");
+});
+
+test("412 keeps the draft but reconfirmation uses the new version and a fresh key", async t => {
+  const { open, post, read, check } = fixture(t);
+  await open("A");
+  await prepare();
+  await click("確認送出");
+  const stale = post("A");
+  await stale.finish(412);
+  await read("A", 2);
+  check(1, "A");
+  assert.match(document.body.textContent, /v1 更新到 v2/);
+  assert.equal(document.querySelector("textarea").value.trim(), "合成原因");
+  assert.equal(button("重送原操作"), undefined);
+  await click("確認送出");
+  const next = post("A", 2);
+  assert.notEqual(next.key, stale.key);
+  await next.finish();
+  await read("A", 3);
+  check(2, "A", "A");
+});
+
+test("403 clears the draft and hides actions until an authorized reload", async t => {
+  const { open, post, read, check } = fixture(t);
+  await open("A");
+  await prepare();
+  await click("確認送出");
+  const denied = post("A");
+  await denied.finish(403);
+  check(1);
+  assert.ok(document.querySelector('[role="alert"]'));
+  assert.equal(document.querySelector("form"), null);
+  await click("重新載入案件");
+  await read("A");
+  assert.equal(document.querySelector("textarea").value, "");
+  await prepare();
+  await click("確認送出");
+  const allowed = post("A");
+  assert.notEqual(allowed.key, denied.key);
+  await allowed.finish();
+  await read("A", 2, []);
+  assert.equal(document.querySelector("form"), null);
+  check(2, "A");
+});
+
+test("unknown command cannot replay after ETag or permission changes, newer version releases it", async t => {
+  const { open, post, read, check } = fixture(t);
+  await open("A");
+  await prepare();
+  await click("確認送出");
+  await post("A").finish(503);
+  await click("查看原筆目前狀態");
+  await read("A", 1, ["take"], '"changed"');
+  assert.equal(button("重送原操作"), undefined);
+  await act(async () => { submit(); });
+  check(1, "A");
+  await click("查看原筆目前狀態");
+  await read("A", 1, []);
+  assert.equal(button("重送原操作"), undefined);
+  assert.equal(button("確認送出"), undefined);
+  await click("查看原筆目前狀態");
+  await read("A", 2);
+  assert.match(document.body.textContent, /v1 更新到 v2/);
+  assert.ok(!document.querySelector("textarea").matches(":disabled"));
+  check(1, "A", "A", "A");
+});
