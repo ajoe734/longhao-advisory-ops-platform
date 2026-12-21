@@ -80,8 +80,9 @@ def cluster():
 @pytest.fixture
 def pg(cluster, capsys, request):
     name = "m03_" + uuid4().hex
+    template = getattr(request, "param", "postgres")
     with psycopg.connect(cluster, dbname="template1", autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE postgres").format(sql.Identifier(name)))
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(name), sql.Identifier(template)))
     with psycopg.connect(cluster, dbname=name, autocommit=True) as db:
         yield SimpleNamespace(admin=db, dsn=make_conninfo(cluster, dbname=name, user="fixture_m03"))
         with capsys.disabled():
@@ -165,6 +166,11 @@ def _snapshot(dsn, tenant=TENANT):
     return PostgresRepository(dsn, FixturePorts()).for_tenant(tenant).read(lambda state: state)
 
 
+def _revisions(db):
+    # A replay must not append even a byte-identical copy that _load would hide.
+    return db.execute("SELECT tableoid, xmin, * FROM kyc.m03_state_revision ORDER BY ordinal").fetchall()
+
+
 def _restart(dsn, replay):
     runtime, ports, _ = _mount(dsn)
     with TestClient(create_app(runtime)) as client:
@@ -196,9 +202,11 @@ def test_restart_preserves_exact_receipts_and_historical_handoff(pg):
     with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as first:
         original = first.submit(_restart, pg.dsn, False).result(timeout=60)
     committed = _snapshot(pg.dsn)
+    rows = _revisions(pg.admin)
     with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as second:
         assert second.submit(_restart, pg.dsn, True).result(timeout=60) == original
     assert _snapshot(pg.dsn) == committed
+    assert _revisions(pg.admin) == rows
     assert len(committed.idempotency) == len(committed.submissions) == 1
     assert len(committed.audit_events) == 3 and len(committed.outbox) == 2
     workspace = committed.matching_workspaces[TENANT, CUSTOMER]
@@ -210,6 +218,12 @@ def test_restart_preserves_exact_receipts_and_historical_handoff(pg):
     assert runtime.m03_matching.subscription_input(TENANT, CUSTOMER, handoff_id) is None
     runtime.m03_matching.refresh_tracked(tenant_id=TENANT)
     updated = _snapshot(pg.dsn).matching_workspaces[TENANT, CUSTOMER]
+    after_refresh = _revisions(pg.admin)
+    assert after_refresh[:len(rows)] == rows
+    assert pg.admin.execute("""
+        SELECT revision FROM kyc.m03_state_revision WHERE collection='matching_workspaces' ORDER BY ordinal
+    """).fetchall() == [(1,), (2,), (3,)]
+    assert updated.runs[0] == workspace.runs[0] and updated.receipts == workspace.receipts
     assert [run.decision.profile_valid_until for run in updated.runs] == [UNTIL, UNTIL + timedelta(days=1)]
     assert updated.handoffs == workspace.handoffs and updated.pending_handoff is None
     assert updated.closed_handoffs[handoff_id] == frozenset({"model-a"})
@@ -220,6 +234,7 @@ def test_restart_preserves_exact_receipts_and_historical_handoff(pg):
         ports.principal = MEMBER_ACTOR
         assert _choose(client).json() == original[2]
         assert runtime.m03_matching.subscription_input(TENANT, CUSTOMER, handoff_id) is None
+    assert _revisions(pg.admin) == after_refresh
 
 
 def _compete(dsn, key, barrier):
@@ -247,6 +262,7 @@ def test_first_write_competition(pg, same_key):
     workspace = state.matching_workspaces[TENANT, CUSTOMER]
     assert len(workspace.runs) == len(workspace.receipts) == len(workspace.activity) == 1
     assert len(state.audit_events) == len(state.outbox) == 1
+    assert len(_revisions(pg.admin)) == 3
 
 
 @pytest.mark.parametrize("timing", ["before_insert", "commit"])
@@ -266,6 +282,7 @@ def test_rollback_after_audit_and_outbox(pg, timing):
         failure = _post(client)
         assert failure.status_code == 503 and "synthetic failure" not in failure.text
         assert _snapshot(pg.dsn) == StoreState()
+        assert _revisions(pg.admin) == []
         pg.admin.execute("DROP TRIGGER fault ON kyc.m03_state_revision")
         assert _post(client).headers["Idempotency-Replayed"] == "false"
         committed = _snapshot(pg.dsn)
