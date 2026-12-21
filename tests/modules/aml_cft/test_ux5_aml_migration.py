@@ -46,9 +46,15 @@ def test_upgrade_interrupted_then_retry(tmp_path):
             ("missing_screening_context",), ("missing_action_original",), ("missing_receipt_original",)}
         assert db.execute("SELECT count(*) FROM aml.filing_receipt").fetchone() == (0,)
         db.execute("CREATE ROLE upgraded LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m04")
+        db.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
+                      VALUES (%s,%s,'fixture-upgrade-officer','human','synthetic')""", (T, OFFICER.actor_id))
         service = _service(make_conninfo(uri, user="upgraded"), tmp_path)
         with pytest.raises(DependencyUnavailableError):
             service.get_aml_case(OFFICER, str(case))
+        # A legacy reference alone is not a filing revision. Audit writes must work
+        # so missing actor FKs cannot masquerade as a missing-original rejection.
+        assert service.get_aml_filing(OFFICER, str(case)).data["revisions"] == []
+        assert db.execute("SELECT count(*) FROM aml.audit_link").fetchone() == (2,)
         assert db.execute("SELECT count(*) FROM aml.case_action").fetchone() == (1,)
         # Same migration may not silently overlay an already upgraded database.
         with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match="clean 0004"):
