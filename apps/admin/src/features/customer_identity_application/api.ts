@@ -45,6 +45,14 @@ function scopeChanged() {
     correlation_id: "M01", retryable: false });
 }
 
+function checkRegistrationVersion(row: Pick<LegendFlowRegistration, "version" | "event_version">, etag?: string) {
+  if (!Number.isSafeInteger(row.version) || row.version < 1 || row.event_version !== row.version
+      || (etag !== undefined && etag !== '"' + row.version + '"')) {
+    throw new M01ApiError({ status: 503, code: "registration_version_unavailable",
+      detail: "無法核對收件版本。", correlation_id: "M01", retryable: true });
+  }
+}
+
 export class Review {
   private listeners = new Set<() => void>();
   private outcome: Outcome = { kind: "idle" };
@@ -220,11 +228,7 @@ export class FetchM01Api implements M01Api {
               || ![row.source_customer_id, row.target_customer_id].includes(customer.id))) {
         throw scopeChanged();
       }
-      if ("customer_id" in row && (!Number.isSafeInteger(row.version) || row.version < 1
-          || row.event_version !== row.version || result.etag !== '"' + row.version + '"')) {
-        throw new M01ApiError({ status: 503, code: "registration_version_unavailable",
-          detail: "無法核對收件版本。", correlation_id: "M01", retryable: true });
-      }
+      if ("customer_id" in row) checkRegistrationVersion(row, result.etag);
       review.observe(row, result.etag, operation);
       byRow.set(row, review);
       return result;
@@ -257,10 +261,9 @@ export class FetchM01Api implements M01Api {
     const page = await this.query<RegistrationPage>("/legendflow/registrations", {
       state, customerId, has_open_correction: hasOpenCorrection, cursor, limit,
     });
-    if (page.items.some(row => customerId && row.customer_id !== customerId.toLowerCase())) throw scopeChanged();
-    if (page.items.some(row => !Number.isSafeInteger(row.version) || row.version < 1 || row.event_version !== row.version)) {
-      throw new M01ApiError({ status: 503, code: "registration_version_unavailable",
-        detail: "無法核對收件版本。", correlation_id: "M01", retryable: true });
+    for (const row of page.items) {
+      if (customerId && row.customer_id !== customerId.toLowerCase()) throw scopeChanged();
+      checkRegistrationVersion(row);
     }
     return page;
   }

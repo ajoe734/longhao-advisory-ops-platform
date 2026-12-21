@@ -35,20 +35,21 @@ const returns = new WeakMap<typeof fetch, { scope: string; request: Request }>()
 
 // Remount before paint even when a new login reuses the same client.
 export function RegistrationQueue(props: Props) {
-  return <Queue key={JSON.stringify([props.identityKey, props.customerId])} {...props} />;
+  return <Queue key={JSON.stringify([props.identityKey, props.customerId, props.allowCorrectionFilter])} {...props} />;
 }
 
 function Queue({ api, identityKey, customerId, session, allowCorrectionFilter = true, onOpen }: Props) {
   const scope = JSON.stringify([identityKey, customerId, allowCorrectionFilter]);
-  const [request, setRequest] = useState<Request>(() => {
+  const [request, setRequest] = useState<Request | null>(() => {
     const saved = session && returns.get(session);
     return saved?.scope === scope ? saved.request : { filters: {}, cursors: [] };
   });
   const [result, setResult] = useState<ViewState<RegistrationPage>>({ kind: "loading" });
-  const { filters, cursors, restarted } = request;
+  const { filters, cursors, restarted } = request ?? { filters: {}, cursors: [] };
   const cursor = cursors.at(-1);
 
   useLayoutEffect(() => {
+    if (!request) return;
     let current = true;
     if (session) returns.delete(session);
     setResult({ kind: "loading" });
@@ -61,6 +62,7 @@ function Queue({ api, identityKey, customerId, session, allowCorrectionFilter = 
       if (failure.kind === "error" && failure.problem.status === 409 && !restarted) {
         setRequest({ filters, cursors: [], restarted: true });
       } else {
+        if (failure.kind === "denied") setRequest(null);
         setResult(failure);
       }
     });
@@ -71,7 +73,7 @@ function Queue({ api, identityKey, customerId, session, allowCorrectionFilter = 
   const go = (next: string[]) => setRequest({ filters, cursors: next });
   const page = result.kind === "ready" ? result.value : undefined;
   const next = page?.next_cursor;
-  const previous = request.previous?.api === api ? request.previous : undefined;
+  const previous = request?.previous?.api === api ? request.previous : undefined;
   const refresh = () => setRequest({
     filters, cursors: [],
     previous: page ? { api, at: localTime(page.as_of), content: `本頁 ${page.items.length} 筆` } : undefined,
@@ -113,7 +115,7 @@ function Queue({ api, identityKey, customerId, session, allowCorrectionFilter = 
             <td>{labels[row.state]}</td>
             <td>{row.has_open_correction === undefined ? "未提供" : row.has_open_correction ? "有" : "無"}</td>
             <td><button type="button" className="worklist-reload" aria-label={`開啟收件 ${row.id}`}
-              autoFocus={row.id === request.focus} onClick={() => {
+              autoFocus={row.id === request?.focus} onClick={() => {
                 if (session) returns.set(session, { scope, request: { filters, cursors, focus: row.id } });
                 onOpen(row);
               }}>開啟收件</button></td>

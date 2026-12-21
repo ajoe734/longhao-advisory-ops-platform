@@ -279,3 +279,35 @@ test("lost correction response, restart and provider receipt lookup never resend
   assert.deepEqual(fresh.reads.map(r => r.url), [work, card, read, read]);
   assert.deepEqual(fresh.writes, []);
 });
+
+test("inconsistent event version or ETag blocks the original until a consistent read", async t => {
+  const reads = [
+    json({ ...original.detail, event_version: 2 }),
+    Response.json(original.detail, { headers: { ETag: '"2"' } }),
+    json(original.detail),
+  ];
+  const ui = login(t, operator, link, { detail: () => reads.shift() });
+  for (const remaining of [2, 1]) {
+    await ui.until(() => reads.length === remaining && ui.find('[data-state="failed"]'));
+    assert.ok(!ui.button("提出更正要求") && !ui.text().includes(digest));
+    ui.button("重新載入").click();
+  }
+  await ui.until(() => ui.button("提出更正要求"));
+  assert.deepEqual(ui.writes, []);
+});
+
+test("same customer queue drops restricted filters and cursor after a 403", async t => {
+  const pages = [pageWith({}), pageWith({}, "revoked"), problem(403), pageWith({})];
+  const ui = login(t, operator, queuePath, { page: () => pages.shift() });
+  await ui.until(() => ui.find("tbody tr button"));
+  ui.change(ui.find("select[name=has_open_correction]"), "false");
+  await ui.until(() => ui.button("下一頁"));
+  ui.button("下一頁").click();
+  await ui.until(() => ui.find('[data-state="denied"]'));
+  assert.equal(ui.find("select[name=has_open_correction]").value, "");
+  assert.ok(!ui.text().includes(id));
+  ui.button("更新清單").click();
+  await ui.until(() => ui.find("tbody tr button"));
+  assert.equal(ui.reads.at(-1).url, scoped);
+  assert.deepEqual(ui.writes, []);
+});
