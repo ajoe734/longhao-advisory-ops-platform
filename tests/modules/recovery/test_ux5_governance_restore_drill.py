@@ -151,7 +151,8 @@ def test_hosted_cli_backup_restore_rebuild_and_replay(hosted, tmp_path, capsys):
 @pytest.mark.parametrize(("fault", "reason"), [
     ("missing-db", "missing:governance.dump"), ("corrupt-db", "corrupt:governance.dump"),
     ("missing-evidence", "missing:controls.json"), ("corrupt-evidence", "corrupt:controls.json"),
-    ("incompatible-version", "incompatible_version"), ("restore-failed", "pg_restore_failed"),
+    ("incompatible-version", "incompatible_version"), ("restore-failed", "pg_restore_schema_conflict"),
+    ("missing-revisions", "tenant_visibility_mismatch"),
 ])
 def test_hosted_rejected_images_leave_source_intact(hosted, fault, reason, monkeypatch, capsys):
     records, storage, tool = governance._records, governance._Cluster.storage, governance._Cluster.tool
@@ -169,17 +170,25 @@ def test_hosted_rejected_images_leave_source_intact(hosted, fault, reason, monke
 
     def capture(cluster, name, *args, **kwargs):
         tools.append(name)
+        if fault == "missing-revisions" and name == "pg_dump":
+            # Complete, checksummed archive with a genuine logical omission.
+            # It must restore successfully and fail before replay.
+            args = (*args, "--exclude-table-data=recovery.governance_revision")
         return tool(cluster, name, *args, **kwargs)
 
     monkeypatch.setattr(governance, "_records", observe)
     monkeypatch.setattr(governance._Cluster, "storage", application)
     monkeypatch.setattr(governance._Cluster, "tool", capture)
-    assert drill.main(["--source", "governance", "--fault", fault]) == 1
+    args = ["--source", "governance"]
+    if fault != "missing-revisions":
+        args.extend(["--fault", fault])
+    assert drill.main(args) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "failed" and report["reason"] == reason
     assert len(snapshots) == 2 and snapshots[0] == snapshots[1]
-    assert databases == ["ops_source"]
-    assert tools.count("pg_dump") == 1 and tools.count("pg_restore") == int(fault == "restore-failed")
+    assert databases == (["ops_source", "ops_restored"] if fault == "missing-revisions" else ["ops_source"])
+    assert tools.count("pg_dump") == 1
+    assert tools.count("pg_restore") == int(fault in ("restore-failed", "missing-revisions"))
     assert tools[-1] == "pg_ctl"
     with capsys.disabled():
         print(f"OPS-23 {fault} rejected={reason} source unchanged", snapshots[1]["counts"])

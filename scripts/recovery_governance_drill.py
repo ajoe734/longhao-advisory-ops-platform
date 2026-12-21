@@ -59,14 +59,18 @@ def _seal(folder: Path, dump: bytes, before: dict) -> dict:
 
 def _verified_dump(folder: Path, trusted: dict) -> bytes:
     _verify_manifest(folder, trusted, "governance")
-    # Feed these exact bytes to pg_restore rather than reopening an archive by name.
-    for name in (CONTROLS, DUMP):
+
+    def read(name):
         try:
             content = (folder / name).read_bytes()
         except FileNotFoundError:
             raise DrillError(f"missing:{name}") from None
         _require(sha256(content).hexdigest() == trusted["sha256"][name], f"corrupt:{name}")
-    return content
+        return content
+
+    read(CONTROLS)
+    # Feed the verified bytes directly to pg_restore to avoid a second read.
+    return read(DUMP)
 
 
 def _proposal_config(root: Path):
@@ -102,6 +106,7 @@ def _effects(cases):
 
 @contextmanager
 def _client(config, cases, storage: PostgresConfig, *, foreign=False):
+    _require(type(storage) is PostgresConfig, "postgres_required")
     issuer = Issuer()
     if foreign:
         # Same actors, case identifiers and grants. The foreign tenant has no
@@ -173,6 +178,10 @@ class _Cluster:
                 [self.binaries / name, *args], env={"LC_ALL": "C", "PATH": os.defpath},
                 input=data, capture_output=True, timeout=90, check=True,
             ).stdout
+        except subprocess.CalledProcessError as error:
+            if name == "pg_restore" and b'schema "recovery" already exists' in error.stderr:
+                raise DrillError("pg_restore_schema_conflict") from None
+            raise DrillError(f"{name}_failed") from None
         except (OSError, subprocess.SubprocessError):
             raise DrillError(f"{name}_failed") from None
 
@@ -359,5 +368,5 @@ def run_governance(fault: str | None) -> dict:
     try:
         with _cluster() as cluster:
             return _exercise(cluster, fault)
-    except psycopg.Error:
-        raise DrillError("postgres_operation_failed") from None
+    except psycopg.Error as error:
+        raise DrillError(f"postgres_operation_failed:{error.sqlstate or 'unavailable'}") from None
