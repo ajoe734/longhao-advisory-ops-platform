@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from hashlib import sha256
 from uuid import UUID
 
 import psycopg
@@ -11,7 +12,8 @@ import pytest
 from psycopg import sql
 
 from database.tools.verify_database import AUDIT_SCHEMA_SQL, ROOT, numbered_migrations
-from modules.audit.postgres_repository import snapshot_id
+from modules.audit.postgres_repository import PostgresRepository, snapshot_id
+from modules.audit.repository import ObjectRef
 from qa.test_ux_v4_audit import OWNER, REVIEWER, get, post
 from tests.modules.audit import test_ux5_persistence_recovery as recovery
 from tests.modules.audit.test_ux5_population_lock import ORIGINALS, TENANT, Source
@@ -218,6 +220,36 @@ def check_runtime_access(root, tables):
             assert not app.execute(read).fetchall()
 
 
+def check_archived_originals(client, saved):
+    # HTTP reads the snapshot embedded in the current plan. Also follow each
+    # capture's own asset reference so a broken historical object cannot hide.
+    runtime = client.app.state.runtime
+    repository = PostgresRepository(runtime.catalog, runtime.config.audit_providers)
+    tenant = UUID(TENANT)
+    with repository.transaction(tenant) as tx:
+        rows = tx.db.execute("""
+            SELECT c.sample_id, c.capture_version, w.event_version,
+                   a.sha256, a.byte_length, a.storage_key, a.object_version, a.key_ref, a.retention_policy_id
+            FROM internal_audit.sample_capture c
+            JOIN internal_audit.selection w USING (tenant_id, plan_id, selection_version, source_event_id)
+            JOIN internal_audit.sample s ON (s.tenant_id, s.plan_id, s.id) = (c.tenant_id, c.plan_id, c.sample_id)
+            JOIN core.object_asset a ON (a.tenant_id, a.id) = (s.tenant_id, s.snapshot_asset_id)
+            WHERE c.tenant_id=%s AND c.plan_id=%s ORDER BY c.capture_position
+        """, (tenant, UUID(saved["id"]))).fetchall()
+    for version, (row, sample, original) in enumerate(
+        zip(rows, saved["samples"], reversed(ORIGINALS[::2]), strict=True), start=3
+    ):
+        sample_id, captured, event_version, checksum, length, *asset = row
+        assert (str(sample_id), captured, event_version) == (sample["id"], version, 1)
+        ref = ObjectRef(*asset)
+        assert ref.object_version == "1"
+        content = repository.providers.archive.get(tenant, ref)
+        assert len(content) == length and sha256(content).hexdigest() == checksum == sample["source_sha256"]
+        assert json.loads(content) == original
+        evidence = recovery.success(get(client, f"/plans/{saved['id']}/samples/{sample_id}/evidence", REVIEWER))
+        assert evidence == {**original, "captured_at": sample["captured_at"], "source_sha256": checksum}
+
+
 def test_reinstall_refused_with_committed_receipt_and_originals(cluster):
     root, db = cluster
     db.execute(AUDIT_SCHEMA_SQL)
@@ -258,10 +290,7 @@ def test_reinstall_refused_with_committed_receipt_and_originals(cluster):
         # A later provider revision must not replace either archived original.
         for row in source.rows:
             row["after_sha256"] = "b" * 64
-        for sample, original in zip(saved["samples"], reversed(ORIGINALS[::2]), strict=True):
-            evidence = recovery.success(get(restarted, path + "/samples/" + sample["id"] + "/evidence", REVIEWER))
-            assert evidence == {**original, "captured_at": sample["captured_at"],
-                                "source_sha256": sample["source_sha256"]}
+        check_archived_originals(restarted, saved)
         assert history() == before
 
         # The isolated cluster injects a deferred receipt failure for this key.
