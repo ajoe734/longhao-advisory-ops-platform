@@ -766,7 +766,7 @@ class FinanceControlService:
 
             included: list[str] = []
             excluded: list[str] = []
-            recognized_total = Decimal("0")
+            currencies: set[str] = set()
             touched_invoices: set[str] = set()
             available_after_refund: dict[str, Decimal | None] = {}
             for (tenant, schedule_id), schedule in state.service_schedules.items():
@@ -808,9 +808,19 @@ class FinanceControlService:
                         continue
                     available_after_refund[invoice.id] = available - schedule.untaxed_amount
                 included.append(schedule_id)
-                recognized_total += schedule.untaxed_amount
+                currencies.add(schedule.currency)
                 touched_invoices.add(invoice.id)
 
+            if len(currencies) > 1:
+                raise ConflictError(
+                    "Eligible schedules must share one currency. Submit separate revenue runs by currency.",
+                    code="revenue_run_mixed_currency",
+                )
+            currency = next(iter(currencies), "TWD")
+            recognized_total = sum(
+                (state.service_schedules[(context.tenant_id, sid)].untaxed_amount for sid in included),
+                Decimal("0"),
+            )
             deferred_remaining = Decimal("0")
             for invoice_id in touched_invoices:
                 invoice = state.invoices[(context.tenant_id, invoice_id)]
@@ -826,9 +836,6 @@ class FinanceControlService:
                 limited = available_after_refund[invoice_id]
                 deferred_remaining += limited if limited is not None else max(invoice.paid_amount - already - newly, Decimal("0"))
 
-            currency = "TWD"
-            if included:
-                currency = state.service_schedules[(context.tenant_id, included[0])].currency
             manifest = canonical_hash({"included": sorted(included), "excluded": sorted(excluded), "total": str(recognized_total), "run_key": run_key})
             run_id = new_id()
             run = RevenueRun(
