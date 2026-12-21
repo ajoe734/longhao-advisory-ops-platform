@@ -247,3 +247,38 @@ PY
 | git diff --check | 通過 | 0 |
 
 其餘 analytics、QA 與 OpenAPI 各一則 Starlette TestClient 的 httpx 棄用警告。只改 analytics 唯讀投影、測試及本證據。CRM、API、事件、migration、畫面及正式設定無變更。未執行本機 PG、瀏覽器或外部驗收。同候選 Codex 獨審、必要 hosted CI 與合併待原流程核對，接回 UX5-KPI W02，保留母卡驗收。
+
+## PR #384 退修紀錄 · M02 到期重評與終止
+
+Codex 獨審退回 `ba6da649a1e36a68b8b4b9a908ebb5ffdc3dc8ae`。共同基底 `90a5117d93fd14afa86fa371d5d6d3234b2a0e9e`。本次觸發為 M02 權益改版，前輪 M10 退款回歸保留。僅改 `apps/api/src/modules/analytics/module_facts.py`、`tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py` 與本檔。
+
+### 重現及修正邊界
+
+- 測試提交 `d492c799ad3fc950d63680a7929cb37c8de567dc` 沿用退回版產品碼。初次測試傳入未正規化的 as_of，preview 拒絕，未計入重現。改用 records 回傳的 period.as_of 後，下方第一條 check 退出 1，10 失敗、74 未選、0 略過。三例固定到期時刻明細實得 v4、預期 v2，七例無法核實事件或判定卻回空 gaps。
+- `contracts_entitlements/service.py` 建立 locked v1，evaluate_entitlements 啟用時記錄付款依據，到期重評及 terminate_contract 會再改版。_emit 在同一交易按權益遞增序號，發出 entitlement.changed。原 ModuleFacts.metric → _renewal 在 valid_until 顯示最新版本，連帶改變 ImprovementHandoff.preview 的 rows 指紋。
+- `5ef69119e38249c735da57c69e127bbb01d02eef` 同命令 10 通過、74 未選，退出 0。_expiring_entitlements 於同次 M02 讀取中處理截止後改版的權益。_expiry_version 依同租戶 outbox 序號核對連續版本、事件時間、身分、狀態、判定及截止前已啟用證據，取 occurred_at 不晚於截止的最後一筆實際版本。截止當下仍有效的現行列直接取用。缺證時 _renewal 保留分母和 S05，省略無法核實的 M02 引用並揭露缺口。
+- 最終產品與回歸提交 `2f3c330e72276bd32d8f2ca148bd833094a98aa4` 補查重評後立即重讀、狀態與時間相容性、序號、客戶及到期日。後續只提交本檔，候選完整 SHA 由 PR head 與 handoff 對照。
+
+Python 3.12.3、pytest 9.2.0。合成身分、M02 記憶體庫及假外部提供者、M10 FakeEvidencePort，核准例植入 Conversion。實跑簽約、接受、評估、終止、SourceCrmService.generate_source、AnalyticsService.view、records 與改善預覽，未送出改善單。
+
+```sh
+export PYTHONPATH=apps/api/src
+T=tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py
+check(){ python3 -B -m pytest -q -p no:cacheprovider --tb=short -rs "$@"; }
+check "$T" -k test_m02
+check "$T"
+check tests/modules/analytics/ --ignore="$T"
+check qa/test_ux_v4_analytics.py
+check tests/modules/crm/test_ux5_annual_obligation.py::test_order_replay_and_new_demand
+check tests/modules/crm/test_crm_contract_worker_http.py::test_refund_confirmed_reverses_an_approved_conversion
+sed -n '133,156p;200,240p' tests/modules/analytics/ux5-renewal-cohort-conflicts.md | bash -e
+git diff --check 90a5117d93fd14afa86fa371d5d6d3234b2a0e9e HEAD
+```
+
+| 驗收項 | 2f3c330e 實跑結果 | 退出碼 |
+| --- | --- | --- |
+| M02 截止、異租戶及缺證 | test_m02 選取 14 通過、74 未選。到期、+1µs 重評、+2µs 終止、+3µs 分別引用 v2、v3、v4、v4。重讀前兩個截止的摘要、明細、預覽指紋相同。倒序及外租戶同 ID 不變，同批及跨批 0/1、跨批核准 1/1。11 項缺證或衝突保留一件、兩個 S05 來源，無 M02 未核實引用，分組值為空。 | 0 |
+| S05 換序、衝突、等價重播、不同權益及 M10 沖回 | 續約檔 88（含上列 14）、其餘 analytics 180、QA 22、CRM 重播 2、退款 consumer 1，共 293 通過，0 失敗、0 略過。 | 各 0 |
+| 契約及排列 | 上文兩段 probe 實跑 30 種排列符合 OpenAPI，120 種順序一致，分頁、403、改善預覽 v2 通過。git diff --check 通過。 | 各 0 |
+
+其餘 analytics、QA 與 OpenAPI 各一則 Starlette TestClient 的 httpx 棄用警告。上游、中央契約、資料庫 schema、畫面及正式設定均未更動，無 migration。未在 VM 跑 PG、瀏覽器或真實外部驗收。同候選 Codex 獨審、必要 hosted CI 與合併待原流程核對，接回 UX5-KPI W02，保留母卡外部驗收。
