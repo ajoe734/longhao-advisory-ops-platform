@@ -1,11 +1,11 @@
 """M14 payable command storage. One service-owned, tenant-scoped transaction per call.
 
-Mirrors the proposal in ``database/proposals/ux-v5/ledger/payables.sql`` (DEV-4/DEV-6,
-still an isolated test-only proposal; this adapter does not promote it to a central
-migration or grant). Every method opens and commits its own connection, matching the
-self-contained shape of ``longhao_platform.store.InMemoryAtomicStore`` -- there is no
-cross-call session to share, so ``Payables`` does not need to change how it calls its
-storage interface, only which implementation it is given.
+Targets the canonical ``database/migrations/0009_payables.sql`` (DEV-8; formerly the
+isolated DEV-4/DEV-6 test-only proposal, now a central migration and grant). Every
+method opens and commits its own connection, matching the self-contained shape of
+``longhao_platform.store.InMemoryAtomicStore`` -- there is no cross-call session to
+share, so ``Payables`` does not need to change how it calls its storage interface,
+only which implementation it is given.
 """
 from __future__ import annotations
 

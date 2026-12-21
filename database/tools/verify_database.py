@@ -124,6 +124,47 @@ BEGIN
 END $$;
 """
 
+PAYABLES_SCHEMA_SQL = """
+DO $$
+DECLARE head regclass := 'finance.payable'::regclass; hist regclass := 'finance.payable_history'::regclass;
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_class WHERE oid=head AND relrowsecurity AND relforcerowsecurity)
+       OR NOT EXISTS (SELECT FROM pg_class WHERE oid=hist AND relrowsecurity AND relforcerowsecurity)
+       OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=head AND polname='tenant_isolation'
+                      AND polqual IS NOT NULL AND polwithcheck IS NOT NULL)
+       OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=hist AND polname='tenant_isolation'
+                      AND polqual IS NOT NULL AND polwithcheck IS NOT NULL) THEN
+        RAISE EXCEPTION 'missing payable tenant isolation';
+    END IF;
+    IF (SELECT count(*) FROM pg_constraint WHERE conrelid=head AND contype='f' AND convalidated) <> 3
+       OR (SELECT count(*) FROM pg_constraint WHERE conrelid=head AND contype='u') <> 1
+       OR (SELECT count(*) FROM pg_constraint WHERE conrelid=hist AND contype='f' AND convalidated) <> 3
+       OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=head AND tgname='fixed_original' AND tgenabled='O'
+                      AND tgfoid='core.guard_fixed_record()'::regprocedure)
+       OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=head AND tgname='guard_row' AND tgenabled='O'
+                      AND tgfoid='core.touch_version()'::regprocedure)
+       OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=hist AND tgname='guard_row' AND tgenabled='O'
+                      AND tgfoid='core.reject_evidence_mutation()'::regprocedure)
+       OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=hist AND tgname='check_revision' AND tgenabled='O'
+                      AND tgfoid='finance.guard_payable_revision()'::regprocedure) THEN
+        RAISE EXCEPTION 'missing payable evidence constraints';
+    END IF;
+    IF NOT has_table_privilege('longhao_m14',head,'SELECT')
+       OR NOT has_any_column_privilege('longhao_m14',head,'INSERT')
+       OR NOT has_column_privilege('longhao_m14',head,'updated_at','UPDATE')
+       OR has_column_privilege('longhao_m14',head,'purpose','UPDATE')
+       OR has_table_privilege('longhao_m14',head,'DELETE,TRUNCATE,REFERENCES,TRIGGER')
+       OR NOT has_table_privilege('longhao_m14',hist,'SELECT')
+       OR NOT has_any_column_privilege('longhao_m14',hist,'INSERT')
+       OR has_table_privilege('longhao_m14',hist,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+       OR EXISTS (SELECT FROM pg_roles WHERE rolname ~ '^longhao_m[0-9]{2}$' AND rolname <> 'longhao_m14'
+                  AND (has_table_privilege(oid,head,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                       OR has_table_privilege(oid,hist,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))) THEN
+        RAISE EXCEPTION 'unexpected payable module grants';
+    END IF;
+END $$;
+"""
+
 WIRE_SQL="""SELECT jsonb_build_object(
  'event_id',event_id,'event_type',event_type,'schema_version',schema_version,
  'tenant_id',tenant_id,'producer',producer,'aggregate_type',aggregate_type,
@@ -192,6 +233,7 @@ def main():
                 print(f'PASS {file.relative_to(ROOT.parent)} ({passed} assertions)')
             execute(COMPLIANCE_SCHEMA_SQL)
             execute(AUDIT_SCHEMA_SQL)
+            execute(PAYABLES_SCHEMA_SQL)
             wire_out=execute("SELECT encode(convert_to(envelope::text,'UTF8'),'hex') AS wire_hex FROM ("+WIRE_SQL+") q;")
             wire_match=re.search(r'wire_hex = "([0-9a-f]+)"',wire_out)
             if not wire_match:raise RuntimeError('persisted outbox wire row missing')
@@ -220,6 +262,7 @@ def main():
                     print(f'PASS {file.relative_to(ROOT.parent)} ({passed} assertions)')
                 conn.execute(COMPLIANCE_SCHEMA_SQL)
                 conn.execute(AUDIT_SCHEMA_SQL)
+                conn.execute(PAYABLES_SCHEMA_SQL)
                 with conn.transaction():
                     conn.execute("SET LOCAL ROLE longhao_m14")
                     if not conn.execute("SELECT row_security_active('compliance.command_revision')").fetchone()[0]:
@@ -229,14 +272,21 @@ def main():
                         FROM pg_class WHERE relnamespace='internal_audit'::regnamespace AND relkind='r'
                     """).fetchone()[0]:
                         raise RuntimeError('UC-20 RLS inactive for M14')
+                    if not conn.execute("""
+                        SELECT bool_and(row_security_active(oid))
+                        FROM pg_class WHERE oid IN ('finance.payable'::regclass,'finance.payable_history'::regclass)
+                    """).fetchone()[0]:
+                        raise RuntimeError('payables RLS inactive for M14')
                 result['compliance_m14_rls_active']='passed'
                 result['audit_m14_rls_active']='passed'
+                result['payables_m14_rls_active']='passed'
                 stored=conn.execute(WIRE_SQL).fetchone()
                 if not stored:raise RuntimeError('persisted outbox row missing')
                 validate_persisted_event(stored[0],result)
             result['rls_execution']='passed'
         result['compliance_schema_metadata']='passed'
         result['audit_schema_metadata']='passed'
+        result['payables_schema_metadata']='passed'
         result['status']='passed'
         result['assertions_passed']=sum(f['assertions'] for f in result['files'])
         if a.report:

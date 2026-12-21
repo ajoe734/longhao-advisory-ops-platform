@@ -632,6 +632,41 @@ def apply_compliance_catalog(tables):
                       descriptions, personal={"state", "projection"})
 
 
+def apply_payables_catalog(tables):
+    """M14 / UX5-LEDGER W03, W05. Canonical payable id supplied by the application."""
+    from pglast import ast, parse_sql
+    from pglast.stream import RawStream
+
+    purposes = {
+        "payable": "供應商請款原件、CAS 版本與目前狀態",
+        "payable_history": "請款逐版不可變證據，含送核與核准歷史",
+    }
+    descriptions = {
+        "tenant_id": "組織隔離鍵", "id": "請款識別碼，租戶內唯一",
+        "voucher_id": "原憑證識別碼，租戶內唯一", "supplier_id": "供應商識別碼",
+        "created_by": "原建立人", "purpose": "請款用途說明",
+        "simulation_only": "固定 true，無出款效力", "payment_status": "固定 not_initiated，未啟動出款",
+        "version": "請款逐版序號；payable.version 為目前版，history 固定對應各次送出的版本",
+        "created_at": "建立時間", "updated_at": "最近更新時間",
+        "payable_id": "所屬請款", "recorded_at": "本版寫入時間",
+        "status": "版本狀態：draft / verified / submitted / approved",
+        "voucher": "送出當版的完整原憑證快照", "acceptance": "送出當版的驗收快照，draft 為 null",
+        "policy": "送核／核准當版鎖定的試算政策快照，draft／verified 為 null",
+        "submitted_by": "送核人，須為原建立人", "approved_by": "核准人，須與建立人及送核人皆異人",
+        "voucher_version": "voucher 內的來源版本", "supplier_version": "voucher 內的供應商版本",
+        "acceptance_id": "acceptance 內的驗收識別碼", "acceptance_version": "acceptance 內的驗收版本",
+        "currency": "voucher 總額幣別", "gross_amount": "voucher 總額",
+        "untaxed_amount": "voucher 未稅額", "tax_amount": "voucher 稅額",
+    }
+    append_m14_tables(tables, "0009_payables.sql", purposes, descriptions, personal=set(), mutable={"payable"})
+    index = {t["name"]: t for t in tables}
+    for entry in parse_sql((ROOT / "migrations/0009_payables.sql").read_text()):
+        stmt = entry.stmt
+        if isinstance(stmt, ast.AlterTableStmt) and stmt.relation.relname == "payable":
+            index["finance.payable"]["constraints"].extend(
+                RawStream()(cmd.def_) for cmd in stmt.cmds if cmd.def_)
+
+
 def apply_audit_catalog(tables):
     purposes = {
         "plan": "稽核計畫、指派及目前命令版本",
@@ -770,8 +805,9 @@ END $$;
     apply_aml_catalog(tables)
     apply_compliance_catalog(tables)
     apply_audit_catalog(tables)
-    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.3.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
-    md=["# 資料字典\n\n版本 1.3.0。由 `tools/build_schema.py` 生成，包含 0001–0007，受限缺件見 `aml.history_gap`。\n\n"
+    apply_payables_catalog(tables)
+    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.4.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
+    md=["# 資料字典\n\n版本 1.4.0。由 `tools/build_schema.py` 生成，包含 0001–0007、0009；0008 由 MATCH-DEV-13 另案保留，尚未在此列入。受限缺件見 `aml.history_gap`。\n\n"
         "除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。\n\n"
         "保存類型是 `core.retention_policy.policy_code` 的分類，不是自動套用的天數。政策未核准／起算事件未發生／legal hold 未解除時禁止刪除。\n\n"]
     for t in tables:

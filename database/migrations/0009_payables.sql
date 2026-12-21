@@ -1,6 +1,19 @@
--- M14 / UX5-LEDGER W03, W05. Proposal only, once after central 0001..0005.
+-- M14 / UX5-LEDGER W03, W05. Apply once after 0007; 0008 is a sibling migration
+-- owned elsewhere and finance.payable has no dependency on it.
 -- The application supplies the canonical payable_id. No payment authority.
 BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
+
+-- Both proposal generations used this table. Refuse even an empty overlay;
+-- never infer ownership or silently attach an empty ledger alongside existing evidence.
+DO $$
+BEGIN
+    IF to_regclass('internal_audit.sample_lock') IS NULL OR to_regclass('finance.payable') IS NOT NULL THEN
+        RAISE EXCEPTION '0009 requires a clean 0007 baseline without finance.payable'
+            USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 CREATE TABLE finance.payable (
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),

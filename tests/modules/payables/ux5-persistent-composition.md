@@ -1,6 +1,8 @@
 # UX5-LEDGER-DEV-7｜應付命令 PostgreSQL 原子儲存與跨程序恢復
 
-原卡 [UX5-LEDGER](../../../project/ux-v5-workpackets/UX5-LEDGER.md) W03、W05，接回 UC-15-C 步驟 1–2。本卡只做可獨立驗證的開發：把 DEV-3～DEV-6 已交付的 `Payables.execute`/`read`、HTTP 入口換成明確注入的 PostgreSQL 儲存介面，沿用 DEV-4/DEV-6 的 [`payables.sql`](../../../database/proposals/ux-v5/ledger/payables.sql) 提案（仍未晉升中央 migration）。原卡 W03/W05 的正式來源、分攤沖銷、待核、月結控制、支付批次、銀行對帳與整體母卡驗收不在本卡範圍。
+> 本文保留 DEV-7 歷史結果。DEV-8 起只套用[編號 migration](../../../database/migrations/0009_payables.sql)，測試不再追加提案或表權限。刪除的提案 SQL 與現行命令見[DEV-8 驗證紀錄](ux5-payables-migration.md)。
+
+原卡 [UX5-LEDGER](../../../project/ux-v5-workpackets/UX5-LEDGER.md) W03、W05，接回 UC-15-C 步驟 1–2。本卡只做可獨立驗證的開發：把 DEV-3～DEV-6 已交付的 `Payables.execute`/`read`、HTTP 入口換成明確注入的 PostgreSQL 儲存介面，沿用 DEV-4/DEV-6 當時的 `payables.sql` 提案（已由 DEV-8 移至正式 0009，仍未晉升中央 migration）。原卡 W03/W05 的正式來源、分攤沖銷、待核、月結控制、支付批次、銀行對帳與整體母卡驗收不在本卡範圍。
 
 ## 版本與差異
 
@@ -104,4 +106,4 @@ A+B+C+D 合計 195 通過、0 失敗、0 略過（第一輪為 183；退修新�
 
 ## 未驗範圍與母卡接回
 
-本卡沿用 DEV-4/DEV-6 隔離測試庫（非中央 migration）的 `payables.sql` 提案，未新增重複補丁，未晉升權限或 schema。正式 data steward migration、公司核決政策（[BIZ-FIN-01](../../../docs/18-decision-register.md)）、正式來源接線、S15.3 畫面、支付批次、異人放行、銀行對帳及完整母卡驗收仍交回 [UX5-LEDGER](../../../project/ux-v5-workpackets/UX5-LEDGER.md) W03/W05 與母卡外部驗收流程，本卡不代填。
+本卡當時沿用 DEV-4/DEV-6 隔離測試庫（非中央 migration）的 `payables.sql` 提案，未新增重複補丁，未晉升權限或 schema；DEV-8 已將該提案移至正式 [0009](../../../database/migrations/0009_payables.sql)。公司核決政策（[BIZ-FIN-01](../../../docs/18-decision-register.md)）、正式來源接線、S15.3 畫面、支付批次、異人放行、銀行對帳及完整母卡驗收仍交回 [UX5-LEDGER](../../../project/ux-v5-workpackets/UX5-LEDGER.md) W03/W05 與母卡外部驗收流程，本卡不代填。

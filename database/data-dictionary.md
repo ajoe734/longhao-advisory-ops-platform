@@ -1,6 +1,6 @@
 # 資料字典
 
-版本 1.3.0。由 `tools/build_schema.py` 生成，包含 0001–0007，受限缺件見 `aml.history_gap`。
+版本 1.4.0。由 `tools/build_schema.py` 生成，包含 0001–0007、0009；0008 由 MATCH-DEV-13 另案保留，尚未在此列入。受限缺件見 `aml.history_gap`。
 
 除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。
 
@@ -3187,3 +3187,82 @@
 - `FOREIGN KEY (tenant_id, plan_id, seal_record_id) REFERENCES internal_audit.record (tenant_id, plan_id, id)`
 - `FOREIGN KEY (tenant_id, locked_by) REFERENCES core.actor (tenant_id, id)`
 - UNIQUE `(tenant_id, plan_id, selection_version)`。
+
+## finance.payable
+
+**寫入負責：** M14。**用途：** 供應商請款原件、CAS 版本與目前狀態
+
+**保存分類：** `audit`。**歷史保護：** 版本化更新，version 由 DB 遞增；依服務狀態機操作。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 FK: `core.tenant`。 |
+| `id` | `uuid` | 是 | internal | 請款識別碼，租戶內唯一 |
+| `voucher_id` | `uuid` | 是 | internal | 原憑證識別碼，租戶內唯一 |
+| `supplier_id` | `uuid` | 是 | internal | 供應商識別碼 |
+| `created_by` | `uuid` | 是 | internal | 原建立人 |
+| `purpose` | `text` | 是 | internal | 請款用途說明 |
+| `simulation_only` | `boolean` | 是 | internal | 固定 true，無出款效力 預設 `TRUE`。 |
+| `payment_status` | `text` | 是 | internal | 固定 not_initiated，未啟動出款 預設 `'not_initiated'`。 |
+| `version` | `bigint` | 是 | internal | 請款逐版序號；payable.version 為目前版，history 固定對應各次送出的版本 預設 `1`。 |
+| `created_at` | `timestamptz` | 是 | internal | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | internal | 最近更新時間 預設 `clock_timestamp()`。 |
+
+**約束：**
+
+- `CHECK (length(purpose) BETWEEN 1 AND 240 AND purpose !~ '^[[:space:]]|[[:space:]]$')`
+- `CHECK (simulation_only)`
+- `CHECK (payment_status = 'not_initiated')`
+- `CHECK (version > 0)`
+- `PRIMARY KEY (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, created_by) REFERENCES core.actor (tenant_id, id)`
+- `CONSTRAINT payable_current_revision FOREIGN KEY (tenant_id, id, version) REFERENCES finance.payable_history (tenant_id, payable_id, version) DEFERRABLE INITIALLY DEFERRED`
+- `CREATE INDEX ix_payable_maker ON finance.payable (tenant_id, created_by)`
+- UNIQUE `(tenant_id, voucher_id)`。
+
+## finance.payable_history
+
+**寫入負責：** M14。**用途：** 請款逐版不可變證據，含送核與核准歷史
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 |
+| `payable_id` | `uuid` | 是 | internal | 所屬請款 |
+| `version` | `bigint` | 是 | internal | 請款逐版序號；payable.version 為目前版，history 固定對應各次送出的版本 |
+| `recorded_at` | `timestamptz` | 是 | internal | 本版寫入時間 預設 `clock_timestamp()`。 |
+| `status` | `text` | 是 | internal | 版本狀態：draft / verified / submitted / approved |
+| `voucher` | `jsonb` | 是 | internal | 送出當版的完整原憑證快照 |
+| `acceptance` | `jsonb` | 否 | internal | 送出當版的驗收快照，draft 為 null |
+| `policy` | `jsonb` | 否 | internal | 送核／核准當版鎖定的試算政策快照，draft／verified 為 null |
+| `submitted_by` | `uuid` | 否 | internal | 送核人，須為原建立人 |
+| `approved_by` | `uuid` | 否 | internal | 核准人，須與建立人及送核人皆異人 |
+| `voucher_version` | `bigint` | 是 | internal | voucher 內的來源版本 |
+| `supplier_version` | `bigint` | 是 | internal | voucher 內的供應商版本 |
+| `acceptance_id` | `uuid` | 否 | internal | acceptance 內的驗收識別碼 |
+| `acceptance_version` | `bigint` | 否 | internal | acceptance 內的驗收版本 |
+| `currency` | `text` | 是 | internal | voucher 總額幣別 |
+| `gross_amount` | `numeric(20, 6)` | 是 | internal | voucher 總額 |
+| `untaxed_amount` | `numeric(20, 6)` | 是 | internal | voucher 未稅額 |
+| `tax_amount` | `numeric(20, 6)` | 是 | internal | voucher 稅額 |
+
+**約束：**
+
+- `CHECK (version > 0)`
+- `CHECK (status IN ('draft', 'verified', 'submitted', 'approved'))`
+- `CHECK ((status = 'draft') = (version = 1))`
+- `CHECK ((status = 'draft') = (acceptance IS NULL))`
+- `CHECK (status IN ('submitted', 'approved') = (policy IS NOT NULL))`
+- `CHECK ((submitted_by IS NULL) = (policy IS NULL))`
+- `CHECK ((status = 'approved') = (approved_by IS NOT NULL))`
+- `CHECK (approved_by IS NULL OR approved_by <> submitted_by)`
+- `CONSTRAINT payable_voucher CHECK ((voucher_version > 0 AND supplier_version > 0 AND voucher @> jsonb_build_object('tenant_id', tenant_id, 'version', voucher_version, 'supplier_version', supplier_version) AND voucher - ARRAY['tenant_id', 'version', 'voucher_id', 'supplier_id', 'supplier_version', 'gross', 'untaxed_amount', 'tax_amount', 'tax_code', 'period_start', 'period_end', 'expense_category', 'cost_center', 'cost_driver', 'allocation_version', 'budget_cleared', 'account_verified'] = CAST('{}' AS jsonb) AND jsonb_typeof(voucher -> 'budget_cleared') = 'boolean' AND jsonb_typeof(voucher -> 'account_verified') = 'boolean' AND finance.payable_code(voucher -> 'tax_code') AND finance.payable_code(voucher -> 'expense_category') AND finance.payable_code(voucher -> 'cost_center') AND (voucher -> 'cost_driver' = CAST('null' AS jsonb) OR finance.payable_code(voucher -> 'cost_driver')) AND (voucher -> 'allocation_version' = CAST('null' AS jsonb) OR (jsonb_typeof(voucher -> 'allocation_version') = 'number' AND CAST(voucher ->> 'allocation_version' AS bigint) > 0)) AND voucher ->> 'period_start' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND voucher ->> 'period_end' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND CAST(voucher ->> 'period_start' AS date) <= CAST(voucher ->> 'period_end' AS date) AND currency COLLATE "C" ~ '^[A-Z]{3}$' AND (voucher -> 'gross') - ARRAY['currency', 'amount'] = CAST('{}' AS jsonb) AND finance.payable_amount(voucher #> '{gross,amount}') AND finance.payable_amount(voucher -> 'untaxed_amount') AND finance.payable_amount(voucher -> 'tax_amount') AND gross_amount > 0 AND gross_amount = untaxed_amount + tax_amount) IS TRUE)`
+- `CONSTRAINT payable_acceptance CHECK (acceptance IS NULL OR (acceptance_id IS NOT NULL AND acceptance_version > 0 AND acceptance = jsonb_build_object('tenant_id', tenant_id, 'acceptance_id', acceptance_id, 'version', acceptance_version, 'voucher_id', voucher -> 'voucher_id', 'voucher_version', voucher_version, 'supplier_id', voucher -> 'supplier_id', 'accepted', TRUE)) IS TRUE)`
+- `CONSTRAINT payable_trial_policy CHECK (policy IS NULL OR (voucher @> '{"budget_cleared":true,"account_verified":true}' AND policy @> jsonb_build_object('tenant_id', tenant_id, 'tax_code', voucher -> 'tax_code') AND policy - ARRAY['tenant_id', 'approval_version', 'ceiling', 'tax_version', 'tax_code', 'tax_rate'] = CAST('{}' AS jsonb) AND finance.payable_code(policy -> 'approval_version') AND finance.payable_code(policy -> 'tax_version') AND (policy -> 'ceiling') - ARRAY['currency', 'amount'] = CAST('{}' AS jsonb) AND policy #>> '{ceiling,currency}' = currency AND finance.payable_amount(policy #> '{ceiling,amount}') AND CAST(policy #>> '{ceiling,amount}' AS numeric) >= gross_amount AND jsonb_typeof(policy -> 'tax_rate') = 'string' AND policy ->> 'tax_rate' ~ '^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$' AND untaxed_amount * CAST(policy ->> 'tax_rate' AS numeric) = tax_amount) IS TRUE)`
+- `PRIMARY KEY (tenant_id, payable_id, version)`
+- `FOREIGN KEY (tenant_id, payable_id) REFERENCES finance.payable (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, submitted_by) REFERENCES core.actor (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, approved_by) REFERENCES core.actor (tenant_id, id)`
+- `CREATE INDEX ix_payable_submission ON finance.payable_history (tenant_id, submitted_by)`
+- `CREATE INDEX ix_payable_approval ON finance.payable_history (tenant_id, approved_by)`

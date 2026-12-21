@@ -36,8 +36,7 @@ from test_commands import CHECKER, MAKER, TENANT, Source, proposal
 from test_http import OPERATOR, REVIEWER, ROOT as API_ROOT, headers, problem, write
 from tests.modules.audit.verify_population_schema import binaries
 
-SCHEMA = [*sorted((PLATFORM_ROOT / "database/migrations").glob("*.sql")),
-          PLATFORM_ROOT / "database/proposals/ux-v5/ledger/payables.sql"]
+SCHEMA = sorted((PLATFORM_ROOT / "database/migrations").glob("*.sql"))
 OTHER = UUID(int=15307)
 APP = "payables_pc_test"
 
