@@ -9,7 +9,6 @@ silently serving member data through synthetic channel/entitlement ports.
 """
 from __future__ import annotations
 
-from dataclasses import asdict
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
@@ -19,8 +18,6 @@ from longhao_platform.types import PlatformError, Principal, Request as Platform
 from modules.compliance.gate import CUSTOMER_DISPLAY, SERVICE_ACTIVATION, capability_for_service_code
 from modules.decision.research import MEMBER_REVIEW_SCOPE
 from modules.publication.audience import availability, resolve_signed_audience
-from modules.publication.domain import Publication
-from modules.publication.ports import FrozenAudience
 from modules.report_signature.domain import ReportVersion, canonical_hash, wire_time
 from modules.research.artifacts import shared_asset
 
@@ -89,39 +86,6 @@ class SyntheticReportEligibility:
             return None
         return report
 
-    @staticmethod
-    def _published(state, report: ReportVersion, kind: str, ref: str, now: datetime) -> Publication | None:
-        tenant = report.tenant_id
-        verified = state.verified_reports.get((tenant, report.id))
-        if (not verified or verified.revoked is not False or verified.revocation_id
-                or (tenant, report.signature_id) in state.revoked_signatures
-                or (verified.tenant_id, verified.report_version_id, verified.signature_id)
-                != (tenant, report.id, report.signature_id)
-                or verified.report_content_sha256 != report.report_content_sha256
-                or verified.bundle_manifest_sha256 != report.bundle_manifest_sha256
-                or verified.valid_until != report.valid_until):
-            return None
-        for recommendation in report.bundle_manifest["recommendation_version_ids"]:
-            publication_id = state.publications_by_version.get((tenant, recommendation))
-            row = state.publications.get((tenant, publication_id))
-            if (not row or row.state != "published" or not row.published_at
-                    or not report.signed_at <= verified.verified_at <= row.published_at <= now < row.valid_until
-                    or (row.tenant_id, row.id, row.recommendation_version_id) != (tenant, publication_id, recommendation)
-                    or (row.report_version_id, row.signature_id) != (report.id, report.signature_id)
-                    or row.bundle_manifest_sha256 != report.bundle_manifest_sha256 or not row.audience
-                    or (row.audience["kind"], row.audience["portfolio_ref"]) != (kind, ref)):
-                continue
-            # Verify the original scope digest. Its recipients do not determine who
-            # can read the shared version today.
-            snapshot = state.snapshots.get((tenant, row.audience_snapshot_id))
-            if (not snapshot or (snapshot.tenant_id, snapshot.id, snapshot.publication_id)
-                    != (tenant, row.audience_snapshot_id, row.id)):
-                continue
-            frozen = FrozenAudience(kind, ref, report.audience_policy["audience_policy_sha256"], snapshot.candidates)
-            if canonical_hash(asdict(frozen)) == snapshot.snapshot_sha256 == row.audience["snapshot_sha256"]:
-                return row
-        return None
-
     def _scope(self, report: ReportVersion, customer: str) -> str | None:
         """Only unowned research can be shared. A scoped Decision retains its own authority."""
         tenant = report.tenant_id
@@ -173,7 +137,7 @@ class SyntheticReportEligibility:
         if kind is None:
             return None
         ref = report.decision_scope["portfolio_ref"] if report.decision_scope else ""
-        publication = modules["M08"].repository.read(lambda state: self._published(state, report, kind, ref, now))
+        publication = self.world.service("M08", "service").readable_publication(report, kind, ref, now)
         if publication is None:
             return None
 
