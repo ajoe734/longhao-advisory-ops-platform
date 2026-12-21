@@ -38,8 +38,7 @@ from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versio
 from tests.modules.compliance.test_ux5_principal_projection import _revoke
 from tests.modules.compliance.test_ux5_receipt_native_http import LOOKUP, UNKNOWN
 
-SCHEMA = [*sorted((ROOT / "database/migrations").glob("*.sql")),
-          ROOT / "database/proposals/ux-v5/compliance/persistence.sql"]
+SCHEMA = sorted((ROOT / "database/migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
 
 
 def test_memory_restart_loses_aggregate_and_original_receipt():
@@ -82,7 +81,7 @@ def engine():
         yield pg, env, root, data
 
 
-def test_offline_proposal(engine):
+def test_offline_migrations(engine):
     pg, env, _, data = engine
     checks = """
     DO $$
@@ -93,7 +92,7 @@ def test_offline_proposal(engine):
         END IF;
         IF (SELECT count(*) FROM pg_constraint WHERE conrelid='compliance.command_revision'::regclass
             AND contype='f') <> 4 THEN RAISE EXCEPTION 'missing evidence links'; END IF;
-        RAISE NOTICE 'UC-18 proposal installed';
+        RAISE NOTICE 'UC-18 migration installed';
     END $$;
     """
     scripts = [path.read_text() for path in SCHEMA] + [checks]
@@ -102,7 +101,7 @@ def test_offline_proposal(engine):
                           "-c", "shared_memory_type=mmap", "-c", "dynamic_shared_memory_type=mmap", "postgres"],
                          env=env, input=script + "\n\n", text=True, capture_output=True, check=True)
     assert not any(word in run.stderr for word in ("ERROR:", "FATAL:", "PANIC:")), run.stderr
-    assert "NOTICE:  UC-18 proposal installed" in run.stderr
+    assert "NOTICE:  UC-18 migration installed" in run.stderr
 
 
 APP = "uc18_test"
@@ -206,8 +205,6 @@ def cluster(request, capsys):
             admin.execute("""
                 CREATE ROLE uc18_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
                 CREATE ROLE other_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10;
-                GRANT USAGE ON SCHEMA compliance TO longhao_m14;
-                GRANT SELECT, INSERT ON compliance.command_revision TO longhao_m14;
                 CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
                     SET search_path=pg_catalog AS $$
                         SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
@@ -223,7 +220,7 @@ def cluster(request, capsys):
                     admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
                                      VALUES (%s,%s,%s,'human','synthetic')""", (tenant, actor.actor_id, marker))
             with capsys.disabled():
-                print(f"UC-18 {request.node.name} PG {admin.info.server_version} migrations + proposal, {APP}/longhao_m14")
+                print(f"UC-18 {request.node.name} PG {admin.info.server_version} numbered migrations, {APP}/longhao_m14")
             yield root, admin
     finally:
         subprocess.run([*ctl, "-m", "fast", "stop"], env=env, check=True)
