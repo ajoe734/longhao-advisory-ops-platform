@@ -42,11 +42,16 @@ def test_adoption(platform):
     projection = before.json()["adoption"]
     assert stored.source_artifact_ref == projection["artifact"]
     note = json.loads(world.assets[stored.evidence_snapshot_asset_ids[0]].content)
+    for attachment in projection["attachments"]:
+        assert attachment.pop("preview") == world.assets[attachment["id"]].content
     assert note["adoption"] == projection
     assert note["confirmation"]["audience"] == version["adoption"]["audience"] == body["audience"]
     assert note["confirmation"]["risks"] == version["adoption"]["risks"] == body["risks"]
     assert note["actor_id"] == stored.created_by and note["confirmed_at"]
-    assert len(state.reports) == len(state.versions) == 1 and state.audit_events and state.outbox
+    assert len(state.reports) == len(state.versions) == 1 and not state.outbox
+    assert [(row.action, row.aggregate_id) for row in state.audit_events if row.result == "succeeded"] == [
+        ("m07.create_report", stored.report_id), ("m07.create_report_version", stored.id),
+    ]
     assets = set(world.assets)
     receipt = client.post(url, headers=request, json=body)
     assert receipt.headers["idempotency-replayed"] == "true" and receipt.json() == result.json()

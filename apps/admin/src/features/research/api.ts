@@ -26,7 +26,7 @@ export type Workspace = {
   adoption_blocker?: string;
   adoption?: {
     digest: string; artifact: { version: string; external_id: string }; available_at: string; created_at: string;
-    license: string; attachments: Array<{ id: string; ref: { external_id: string; checksum_sha256: string } }>;
+    license: string; attachments: Array<{ id: string; preview: string; ref: { external_id: string; checksum_sha256: string } }>;
   };
   review_case_id: string; candidate_id: string; assignee_id: string | null;
   source_ref: { system: string; external_id: string; checksum_sha256?: string }; source_artifact: Artifact | null;

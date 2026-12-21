@@ -109,11 +109,18 @@ export function AdoptSourceForm({ api, source, decision, etag, onChanged, onLock
     <p>{source.artifact.external_id} · v{source.artifact.version} · 資料可用於 {time(source.available_at)}
       {" · "}原稿建立於 {time(source.created_at)} · 授權 {source.license}</p>
     <details><summary>來源附件（{source.attachments.length}）</summary>
-      <ul>{source.attachments.map(({ id, ref }) => <li key={id + ref.external_id}>
+      <ul>{source.attachments.map(({ id, ref, preview }) => <li key={id + ref.external_id}>
         {ref.external_id} · <code>{ref.checksum_sha256}</code>
+        <pre className="research-preview" tabIndex={0}>{preview}</pre>
       </li>)}</ul>
     </details>
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={(event) => {
+      if ((event.target as HTMLInputElement).type !== "checkbox") {
+        event.currentTarget.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach(check => {
+          check.checked = false;
+        });
+      }
+    }}>
       <fieldset className="research-form" disabled={command.busy || !!command.retry}>
         <legend>保留原文建立草稿，覆核後仍須由合格本人確認簽署</legend>
         <ReportFields decision={decision} adopting />

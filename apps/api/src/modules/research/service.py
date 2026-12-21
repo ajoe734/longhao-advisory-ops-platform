@@ -110,10 +110,11 @@ class ResearchWorkbench:
         if not (signature or professional or compliance or ("analyst" in roles and case.assignee_id == actor)):
             raise self._not_found()
         candidate = self._binding("M05").repository.read(lambda state: state.candidates.get((tenant, case.candidate_id)))
-        if (candidate is None or (candidate.artifact_ref.get("kind") == "report" and (
-                candidate.license_scope_ref != SHARED_DISTRIBUTION_SCOPE or not candidate.customer_distribution_allowed
-                or candidate.tenant_id != tenant or case.tenant_id != tenant or case.id != case_id
-                or candidate.id != case.candidate_id or candidate.review_case_id != case.id))):
+        if (candidate is None or candidate.tenant_id != tenant or case.tenant_id != tenant or case.id != case_id
+                or candidate.id != case.candidate_id or candidate.review_case_id != case.id):
+            raise self._not_found()
+        if candidate.artifact_ref.get("kind") == "report" and (
+                candidate.license_scope_ref != SHARED_DISTRIBUTION_SCOPE or not candidate.customer_distribution_allowed):
             raise self._not_found()
         port: DecisionReadPort | None = self.world.service("M05", "decision_research_read")
         license_scope = candidate.license_scope_ref
@@ -326,7 +327,7 @@ class ResearchWorkbench:
             scope = self._scope(principal, case_id)
             return self._view(principal, scope, selected_id, base_asset_id)
 
-    def _adoption(self, principal: Principal, scope: Scope) -> dict:
+    def _adoption(self, principal: Principal, scope: Scope, *, preview=False) -> dict:
         case, candidate, source = scope.case, scope.candidate, scope.source
         tenant = str(principal.tenant_id)
         if "analyst" not in principal.roles or case.assignee_id != str(principal.actor_id):
@@ -335,8 +336,8 @@ class ResearchWorkbench:
                 or not candidate.customer_distribution_allowed or candidate.license_scope_ref != SHARED_DISTRIBUTION_SCOPE):
             raise PlatformError(403, "RESEARCH_LICENSE_REQUIRED", "缺少可採用的原稿授權，請回來源核對。")
         if (not self._editable(scope) or candidate.superseded_by_candidate_id or candidate.validation_failure_codes
-                or case.current_report_version_id or case.tenant_id != tenant or candidate.tenant_id != tenant
-                or candidate.id != case.candidate_id or candidate.review_case_id != case.id
+                or case.current_report_version_id or case.status not in {"assigned", "reviewing", "changes_requested"}
+                or case.artifact_ref.get("checksum_sha256", case.content_sha256) != case.content_sha256
                 or case.artifact_ref.get("system") != "pantheon" or case.artifact_ref.get("external_id") != candidate.id
                 or case.artifact_ref.get("kind") != "research_candidate" or case.content_sha256 != candidate.content_sha256
                 or candidate.artifact_ref.get("system") != "pantheon" or candidate.artifact_ref.get("kind") != "report"
@@ -344,13 +345,17 @@ class ResearchWorkbench:
                 or candidate.artifact_ref.get("version") != str(candidate.external_version)
                 or candidate.artifact_ref.get("checksum_sha256", case.content_sha256) != case.content_sha256):
             raise PlatformError(409, "RESEARCH_SOURCE_CHANGED", "案件或來源版次不符，請回來源核對後重新載入。")
+        service = self._report_service(scope)
+        if not service.review_cases.exists(tenant, case.id) or not service.candidates.exists(tenant, candidate.id):
+            raise PlatformError(409, "RESEARCH_REVIEW_NOT_READY", "案件與候選尚未交給正式研究，請回來源核對。")
         now = utc_now()
         committed = candidate.source_committed_at
         if (not candidate.source_available_at or not candidate.source_occurred_at
                 or not candidate.source_available_at <= candidate.source_occurred_at <= now
                 or (committed and not candidate.source_occurred_at <= committed <= now)):
             raise PlatformError(409, "RESEARCH_SOURCE_TIME", "來源時點無效，請退回補正。")
-        if not source or not source.content.strip():
+        if (not source or not source.content.strip() or not service.assets.exists(tenant, source.asset_id)
+                or service.assets.sha256_of(tenant, source.asset_id) not in (None, source.sha256)):
             raise PlatformError(409, "RESEARCH_SOURCE_MISSING", "缺少可核驗的原稿全文，請退回補研究。")
         check_file("source-research.txt", source.content)
         head, rows = self._binding("M05").repository.read(lambda state: (
@@ -360,6 +365,10 @@ class ResearchWorkbench:
         if head != candidate.id:
             raise PlatformError(409, "RESEARCH_SOURCE_CHANGED", "來源已有新版，請重新檢視。")
         assets = dict(self.world.assets)
+        by_hash = {}
+        for key, asset in assets.items():
+            if key == asset.asset_id and shared_asset(asset, asset.sha256):
+                by_hash.setdefault(asset.sha256, asset)
         snapshots = []
         for key in (candidate.snapshot_asset_id, candidate.validated_snapshot_asset_id):
             asset = assets.get(key)
@@ -373,8 +382,7 @@ class ResearchWorkbench:
         for ref in candidate.raw_evidence_refs:
             row = evidence.pop(external_ref_key(ref), None)
             checksum = ref.get("checksum_sha256")
-            file = next((item for key, item in assets.items()
-                         if key == item.asset_id and shared_asset(item, checksum)), None)
+            file = by_hash.get(checksum)
             if (not row or not file or not file.content.strip() or row.evidence_sha256 != checksum
                     or row.license_scope != candidate.license_scope_ref or row.available_time != candidate.source_available_at
                     or row.event_time != candidate.source_occurred_at or row.snapshot_asset_id not in (None, file.asset_id)):
@@ -388,7 +396,11 @@ class ResearchWorkbench:
             "committed_at": wire_time(committed) if committed else None, "license": candidate.license_scope_ref,
             "attachments": attachments, "snapshots": snapshots, "decision": scope.decision, "source": case.current_artifact_ref(),
         }
-        return {**projection, "digest": canonical_hash(projection)}
+        projection["digest"] = canonical_hash(projection)
+        if preview:
+            for item in attachments:
+                item["preview"] = assets[item["id"]].content
+        return projection
 
     def _view(self, principal: Principal, scope: Scope, selected_id: str | None = None, base_asset_id: str | None = None):
         report, versions, reviews = self._report(scope)
@@ -426,7 +438,7 @@ class ResearchWorkbench:
         }
         if not report and not scope.customer_id:
             try:
-                value["adoption"] = self._adoption(principal, scope)
+                value["adoption"] = self._adoption(principal, scope, preview=True)
             except PlatformError as exc:
                 value["adoption_blocker"] = exc.detail
         return value, self._etag(scope, report)
@@ -571,7 +583,10 @@ class ResearchWorkbench:
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
             return value, etag, False
 
-    def _create_version(self, principal: Principal, scope: Scope, report, body: dict, fingerprint: str, correlation: str, adoption: dict | None):
+    def _create_version(
+        self, principal: Principal, scope: Scope, report, body: dict,
+        fingerprint: str, correlation: str, adoption: dict | None,
+    ):
         service = self._report_service(scope)
         context = self._context(principal)
         if not service.review_cases.exists(scope.case.tenant_id, scope.case.id):
@@ -607,7 +622,8 @@ class ResearchWorkbench:
                 "restriction_policy_version": "ux4-research-draft",
             }
             version = service.create_report_version(context, report_id, {
-                "source_candidate_id": scope.case.candidate_id, "source_artifact_ref": adoption["artifact"] if adoption else scope.case.current_artifact_ref(),
+                "source_candidate_id": scope.case.candidate_id,
+                "source_artifact_ref": adoption["artifact"] if adoption else scope.case.current_artifact_ref(),
                 "report_asset_id": asset.asset_id, "report_content_sha256": asset.sha256,
                 "evidence_snapshot_asset_ids": [evidence_record.asset_id],
                 "recommendation_version_ids": [reserved_id],
