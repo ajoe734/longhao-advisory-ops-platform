@@ -12,7 +12,6 @@ import yaml
 from jsonschema import Draft202012Validator, FormatChecker
 
 from longhao_platform.contracts import ROOT
-from longhao_platform.synthetic_identities import PERSONAS, SYNTHETIC_TENANT_ID
 from longhao_platform.types import PlatformError, Principal, utc_now
 from modules.finance_control.domain import ActorContext, DomainError
 
@@ -26,6 +25,8 @@ _SNAPSHOT_FIELDS = (*_SAFE_FIELDS, "actor_id", "correlation_id", "evidence_asset
 
 
 def directory(actor: Principal, *, owners: bool) -> list[dict]:
+    from longhao_platform.synthetic_identities import PERSONAS, SYNTHETIC_TENANT_ID
+
     if actor.tenant_id != SYNTHETIC_TENANT_ID:
         return []
     candidates = OWNER if owners else AUDITOR
@@ -86,8 +87,8 @@ def _context(actor: Principal) -> ActorContext:
 
 
 class M14AuditEvidence:
-    def __init__(self, world):
-        self.service = world.service("M14", "service") if world else None
+    def __init__(self, world=None, *, source=None):
+        self.service = world.service("M14", "service") if world else source
 
     def _page(self, actor: Principal, cursor: str | None, limit: int, as_of: datetime, correlation_id: str) -> dict:
         if self.service is None:

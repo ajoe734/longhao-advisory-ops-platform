@@ -9,6 +9,7 @@ from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
 from .evidence import AUDITOR, OWNER, M14AuditEvidence, audit_schema, directory, wire_time
+from .repository import SyntheticPlans
 from .population import CAPACITY, digest, lock_selection, select, selection_complete
 
 PLAN = "audit_plan"
@@ -70,8 +71,16 @@ def _owner_view(plan: dict, finding: dict) -> dict:
 
 
 class AuditService:
-    def __init__(self, runtime, evidence: M14AuditEvidence, *, sampling_policy: dict | None = None):
-        self.store = runtime.store
+    def __init__(self, runtime, evidence: M14AuditEvidence, *, sampling_policy: dict | None = None,
+                 repository=None, staff_directory=None):
+        if repository is None:
+            if not runtime.config.synthetic_providers:
+                raise PlatformError(503, "AUDIT_PROVIDER_UNAVAILABLE")
+            repository = SyntheticPlans(runtime)
+            staff_directory = directory
+        self.repository = repository
+        self.bus = repository.bus
+        self.directory = staff_directory
         self.evidence = evidence
         self.sampling_policy = sampling_policy
         self.commands = {
@@ -80,15 +89,15 @@ class AuditService:
             REVIEW: self._review, REPORT: self._report,
         }
         for name, handler in self.commands.items():
-            runtime.commands.register(HandlerSpec(
+            self.bus.register(HandlerSpec(
                 f"m14.{name}", PLAN, "M14", OWNER if name == REMEDIATE else AUDITOR, handler,
             ))
 
     def _record(self, actor: Principal, plan_id: UUID) -> dict:
-        row = self.store.aggregate(actor.tenant_id, PLAN, plan_id)
+        row = self.repository.load(actor.tenant_id, plan_id)
         if row is None:
             raise PlatformError(404, "AUDIT_PLAN_NOT_FOUND")
-        return row.state
+        return row
 
     def read_plan(self, actor: Principal, plan_id: UUID) -> dict:
         record = self._record(actor, plan_id)
@@ -105,11 +114,8 @@ class AuditService:
             _plan_visibility(record, actor)
 
     def workspace(self, actor: Principal, cursor: UUID | None, limit: int) -> dict:
-        plan_ids = [row.resource_id for row in self.store.audits(actor.tenant_id)
-                    if row.action == f"m14.{CREATE}" and row.outcome == "success"]
         visible: list[tuple[UUID, dict]] = []
-        for plan_id in plan_ids:
-            plan = self._record(actor, plan_id)
+        for plan_id, plan in self.repository.plans(actor.tenant_id):
             if _assigned(plan, actor) or any(_owns(finding, actor) for finding in plan["findings"]):
                 visible.append((plan_id, plan))
         visible_ids = [plan_id for plan_id, _ in visible]
@@ -121,8 +127,8 @@ class AuditService:
         return {
             "plans": [{key: plan[key] for key in _SUMMARY} for _, plan in page if _assigned(plan, actor)],
             "assignments": [_owner_view(plan, finding) for _, plan in page for finding in plan["findings"] if _owns(finding, actor)],
-            "reviewers": directory(actor, owners=False) if auditing else [],
-            "owners": directory(actor, owners=True) if auditing else [],
+            "reviewers": self.directory(actor, owners=False) if auditing else [],
+            "owners": self.directory(actor, owners=True) if auditing else [],
             "next_cursor": str(page[-1][0]) if start + limit < len(visible) else None,
         }
 
@@ -196,7 +202,7 @@ class AuditService:
             raise PlatformError(422, "AUDIT_DUPLICATE_REFERENCE")
         if body["period_start"] >= body["period_end"]:
             raise PlatformError(422, "AUDIT_PERIOD_INVALID")
-        if body["reviewer_id"] not in {row["id"] for row in directory(actor, owners=False)}:
+        if body["reviewer_id"] not in {row["id"] for row in self.directory(actor, owners=False)}:
             raise PlatformError(422, "AUDIT_REVIEWER_INVALID")
         at = wire_time()
         scope = {key: body[key] for key in ("period_start", "period_end", "scopes")}
@@ -300,7 +306,7 @@ class AuditService:
         if body["due_on"] < utc_now().date().isoformat():
             raise PlatformError(422, "AUDIT_REMEDIATION_DUE_DATE_INVALID")
         if (body["owner_id"], body["responsible_unit"]) not in {
-            (row["id"], row["responsible_unit"]) for row in directory(actor, owners=True)
+            (row["id"], row["responsible_unit"]) for row in self.directory(actor, owners=True)
             if row["id"] != record["reviewer_id"]
         }:
             raise PlatformError(422, "AUDIT_REMEDIATION_ASSIGNMENT_INVALID")
