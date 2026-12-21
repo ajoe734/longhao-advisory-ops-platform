@@ -97,10 +97,10 @@ class M09Host:
             raise RuntimeError("M09 requires a server-side identity resolver")
         return create_fastapi_router(self.service(environment=environment), context_resolver)
 
-    def consumer(self, *, environment: str = "production") -> "M09EventConsumer":
+    def consumer(self, *, tenant_id: str | None = None, environment: str = "production") -> "M09EventConsumer":
         from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
 
-        return M09EventConsumer(self.repository, self.service(environment=environment))
+        return M09EventConsumer(self.repository, self.service(environment=environment), tenant_id=tenant_id)
 
     def dispatch_worker(self, *, environment: str = "production") -> "DispatchWorker":
         from workers.tasks.legendflow_delivery.tasks import DispatchWorker

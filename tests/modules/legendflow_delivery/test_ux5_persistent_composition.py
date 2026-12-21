@@ -339,6 +339,34 @@ def test_unrelated_role_has_no_grant_at_all(pg):
             direct.execute("SELECT * FROM delivery.message")
 
 
+def test_persistent_consumer_requires_a_tenant_from_the_subscription(pg):
+    from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
+
+    host = _host(pg.dsn)
+    with pytest.raises(RuntimeError, match="tenant"):
+        host.consumer(environment="test")
+    with pytest.raises(RuntimeError, match="tenant"):
+        M09EventConsumer(host.repository, host.service(environment="test"))
+    assert _counts(pg)["core.inbox"] == 0
+
+
+def test_consumer_rejects_another_subscription_before_reading_or_calling_ports(pg):
+    from unittest.mock import Mock
+    from modules.legendflow_delivery.domain import ValidationError
+
+    host = _host(pg.dsn)
+    host.publications.get = Mock(wraps=host.publications.get)
+    consumer = host.consumer(tenant_id=str(uuid4()), environment="test")
+    before = _counts(pg)
+    with pytest.raises(ValidationError) as error:
+        consumer.consume(_created())
+    assert error.value.code == "event_scope_mismatch"
+    assert _counts(pg) == before
+    host.publications.get.assert_not_called()
+    assert host.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
+    assert _counts(pg)["core.inbox"] == 1
+
+
 def _created():
     from test_contract_worker_http import _envelope
 
@@ -377,7 +405,7 @@ def _counts(pg):
 
 def test_consume_commit_failure_leaves_no_fanout(pg):
     host = _host(pg.dsn)
-    consumer = host.consumer(environment="test")
+    consumer = host.consumer(tenant_id=TENANT, environment="test")
     before = _counts(pg)
     _break_commit(pg, "inbox")
     with pytest.raises(DependencyUnavailableError):
@@ -443,7 +471,7 @@ def test_routed_two_members_recover_original_without_resend(pg, operator, member
     first.entitlements.set(TENANT, second_right)
     key = f"{PUBLICATION_X}:{RECIPIENT_B}:legendflow"
     first.channel_send.queue(key, SendOutcome("timeout"))
-    assert first.consumer(environment="test").consume(_created()).status == "applied"
+    assert first.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
     worker = first.dispatch_worker(environment="test").run_once("initial", TENANT)
     assert (worker.leased, worker.accepted, worker.unknown) == (2, 1, 1)
 
@@ -543,7 +571,7 @@ def test_restart_refuses_stale_authority(pg, cause):
     from test_contract_worker_http import _envelope
 
     first = _host(pg.dsn)
-    consumer = first.consumer(environment="test")
+    consumer = first.consumer(tenant_id=TENANT, environment="test")
     assert consumer.consume(_created()).status == "applied"
     if cause == "withdrawal":
         assert consumer.consume(_envelope("publication.withdrawn", "publication", PUBLICATION_X, {
@@ -601,7 +629,7 @@ def test_revoked_supporting_report_survives_restart_and_prevents_replacement(pg)
     original = first.publications.get(TENANT, PUBLICATION_X)
     snapshot = replace(original, report_version_ids=(REPORT_VERSION_X, linked))
     first.publications.register(TENANT, snapshot)
-    consumer = first.consumer(environment="test")
+    consumer = first.consumer(tenant_id=TENANT, environment="test")
     assert consumer.consume(_created()).status == "applied"
     signature = str(uuid4())
     event = _envelope("report.signature_revoked", "signature", signature, {
@@ -693,8 +721,8 @@ def test_replayed_consent_revocation_cannot_restore_grant(pg):
         event = _envelope("customer.consent_changed", "customer", MEMBER_A, {
             "customer_id": MEMBER_A, "consent_id": consent, "purpose": "marketing", "granted": granted,
         }, producer="M01", sequence_no=seq, event_id=str(uuid4()))
-        assert _host(pg.dsn).consumer(environment="test").consume(event).status == "applied"
-        assert _host(pg.dsn).consumer(environment="test").consume(event).status == "duplicate"
+        assert _host(pg.dsn).consumer(tenant_id=TENANT, environment="test").consume(event).status == "applied"
+        assert _host(pg.dsn).consumer(tenant_id=TENANT, environment="test").consume(event).status == "duplicate"
     assert not configured_repository(pg.dsn).read(
         lambda state: state.consents[TENANT, consent]["granted"], scope=Scope(TENANT, "preference"),
     )
@@ -724,7 +752,7 @@ def test_provider_round_trips_do_not_hold_a_postgres_transaction(pg, member_a):
         for name in names:
             setattr(port, name, instrument(name, getattr(port, name)))
 
-    assert host.consumer(environment="test").consume(_created()).status == "applied"
+    assert host.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
     assert host.dispatch_worker(environment="test").run_once("outside", TENANT).accepted == 1
     service = host.service(environment="test")
     assert service.get_member_feed(member_a).data["items"]
@@ -778,11 +806,11 @@ def test_inbox_preserves_aggregate_version_independently_of_sequence(pg):
     from modules.legendflow_delivery.domain import ConflictError
 
     event = dict(_created(), aggregate_version=7)
-    assert _host(pg.dsn).consumer(environment="test").consume(event).status == "applied"
+    assert _host(pg.dsn).consumer(tenant_id=TENANT, environment="test").consume(event).status == "applied"
     row = pg.db.execute("SELECT aggregate_version,sequence_no FROM core.inbox").fetchone()
     assert row == {"aggregate_version": 7, "sequence_no": 1}
     with pytest.raises(ConflictError):
-        _host(pg.dsn).consumer(environment="test").consume(dict(event, aggregate_version=8))
+        _host(pg.dsn).consumer(tenant_id=TENANT, environment="test").consume(dict(event, aggregate_version=8))
     assert _counts(pg)["core.outbox"] == 1
 
 
@@ -818,7 +846,7 @@ def test_interrupted_timeout_lookup_preserves_reference_before_restart(pg, opera
 
     key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
     host = _host(pg.dsn)
-    host.consumer(environment="test").consume(_created())
+    host.consumer(tenant_id=TENANT, environment="test").consume(_created())
     host.channel_send.queue(key, SendOutcome("timeout", "original-ref"))
     host.channel_send.lookup = Mock(side_effect=InterruptedError("worker stopped during lookup"))
     with pytest.raises(InterruptedError):
@@ -847,7 +875,7 @@ def test_unrelated_rejection_cannot_make_unknown_retryable(pg, operator, caller)
 
     key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
     first = _host(pg.dsn)
-    first.consumer(environment="test").consume(_created())
+    first.consumer(tenant_id=TENANT, environment="test").consume(_created())
     first.channel_send.queue(key, SendOutcome("timeout", "original-ref"))
     assert first.dispatch_worker(environment="test").run_once("timeout", TENANT).unknown == 1
     host = _host(pg.dsn)

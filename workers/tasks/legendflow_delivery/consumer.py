@@ -19,6 +19,7 @@ from modules.legendflow_delivery.domain import (
     ValidationError,
     canonical_hash,
     new_id,
+    require_uuid,
     utc_now,
 )
 from modules.legendflow_delivery.repository import Repository, Scope, StoreState
@@ -75,15 +76,20 @@ class M09EventConsumer:
     the write lock and commit fan-out, projections, inbox and audit together.
     """
 
-    def __init__(self, repository: Repository, service: LegendflowDeliveryService) -> None:
+    def __init__(self, repository: Repository, service: LegendflowDeliveryService, *, tenant_id: str | None = None) -> None:
         if service.repository is not repository:
             raise ValueError("M09 consumer and service must share a repository")
+        if tenant_id is None and repository.is_fake is not True:
+            raise RuntimeError("M09 requires a trusted subscription tenant")
+        self.tenant_id = require_uuid(tenant_id, "tenant_id") if tenant_id is not None else None
         self.repository = repository
         self.service = service
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
         tenant_id = envelope["tenant_id"]
+        if self.tenant_id is not None and tenant_id != self.tenant_id:
+            raise ValidationError("event is outside the subscribed tenant", code="event_scope_mismatch")
         event_id = envelope["event_id"]
         event_type = envelope["event_type"]
         key = (tenant_id, "M09", envelope["producer"], event_id)
