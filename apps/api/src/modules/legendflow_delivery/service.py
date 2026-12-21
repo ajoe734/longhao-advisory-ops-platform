@@ -661,7 +661,7 @@ class LegendflowDeliveryService:
         delivery_id = require_uuid(delivery_id, "delivery_id")
         self._body(body, {"reason_code", "last_known_provider_message_ref"}, {"reason_code"})
         reason_code = body["reason_code"]
-        if not 1 <= len(reason_code) <= _REASON_RE_MAX:
+        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= _REASON_RE_MAX:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
@@ -721,7 +721,6 @@ class LegendflowDeliveryService:
                     message.status, message.last_error_code, changed = "failed", outcome.error_code, True
             message.version += 1
             message.updated_at = now
-            self._audit(state, context, "reconcile_delivery", "delivery", message.id, message.version, correlation_id, "succeeded", None, reason_code)
             if changed:
                 self._emit_status_changed(state, message, correlation_id=correlation_id, causation_id=None, now=now)
             return _Outcome(message.to_api(self._delivery_actions(state, message, context)), 202, "delivery", message.id, message.version)
@@ -746,7 +745,7 @@ class LegendflowDeliveryService:
             {"reason_code", "expected_event_id", "approved_by", "revalidate_entitlement", "revalidate_content_expiry"},
         )
         reason_code = body["reason_code"]
-        if not 1 <= len(reason_code) <= _REASON_RE_MAX:
+        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= _REASON_RE_MAX:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
         expected_event_id = require_uuid(body["expected_event_id"], "expected_event_id")
         approved_by = require_uuid(body["approved_by"], "approved_by")
@@ -784,7 +783,6 @@ class LegendflowDeliveryService:
             message = state.deliveries[(context.tenant_id, job.message_id)]
             checked_at = self._clock()
             if message.expires_at <= checked_at:
-                self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "content_expired", reason_code)
                 error = ConflictError("message content has expired and cannot be redriven", code="content_expired_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
             projection = state.publications.get((context.tenant_id, message.publication_id))
@@ -792,7 +790,6 @@ class LegendflowDeliveryService:
                     or self._entitlement_denial(state, context.tenant_id, message.customer_id, message.entitlement_id, checked_at)
                     or not projection or projection.state != "published"
                     or self._report_revoked(state, context.tenant_id, projection)):
-                self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "entitlement_not_active", reason_code)
                 error = ConflictError("entitlement is not currently active and cannot be redriven", code="entitlement_not_active_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
             if message.status != "failed":
@@ -805,7 +802,6 @@ class LegendflowDeliveryService:
             job.redriven_by = approved_by
             job.version += 1
             job.updated_at = now
-            self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "succeeded", None, reason_code)
             return _Outcome(
                 {"receipt_id": new_id(), "event_id": expected_event_id, "status": "accepted", "received_at": wire_time(now), "correlation_id": correlation_id},
                 202, "dispatch_job", job.id, job.version,
@@ -1211,7 +1207,8 @@ class LegendflowDeliveryService:
             outcome = mutate(state)
             self._audit(
                 state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
-                correlation_id, "denied" if outcome.error else "succeeded", outcome.error.code if outcome.error else None,
+                correlation_id, "denied" if outcome.error else "succeeded",
+                outcome.error.code if outcome.error else request.get("reason_code"),
             )
             state.idempotency[receipt_key] = IdempotencyReceipt(
                 tenant_id=context.tenant_id, actor_id=context.actor_id, operation=operation, key=key,
@@ -1561,13 +1558,12 @@ class LegendflowDeliveryService:
         correlation_id: str,
         result: str,
         reason_code: str | None = None,
-        extra: str | None = None,
     ) -> None:
         state.audit_events.append(
             AuditEvent(
                 id=new_id(), tenant_id=context.tenant_id, actor_id=context.actor_id, purpose=context.purpose,
                 action=action, aggregate_type=aggregate_type, aggregate_id=aggregate_id, aggregate_version=aggregate_version,
-                correlation_id=correlation_id, result=result, reason_code=reason_code or extra, recorded_at=self._clock(),
+                correlation_id=correlation_id, result=result, reason_code=reason_code, recorded_at=self._clock(),
             )
         )
 

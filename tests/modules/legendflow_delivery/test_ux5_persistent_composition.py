@@ -270,6 +270,13 @@ def test_concurrent_same_idempotency_key_single_effect(pg):
     attempts = pg.db.execute("SELECT count(*) AS n FROM delivery.attempt WHERE tenant_id=%s", (TENANT,)).fetchone()["n"]
     assert attempts == 1
     assert _counts(pg)["core.idempotency_record"] == 1
+    audits = pg.db.execute(
+        "SELECT a.resource_id, a.redacted_changes FROM core.audit_event a "
+        "JOIN delivery.audit_link l USING (tenant_id,id) WHERE a.action='reconcile_delivery'"
+    ).fetchall()
+    assert len(audits) == 1
+    assert audits[0]["resource_id"] == delivery_id
+    assert audits[0]["redacted_changes"]["reason_code"] == "race"
 
 
 def test_different_payload_same_key_is_a_conflict(pg):
@@ -442,7 +449,7 @@ def test_reconcile_commit_failure_rolls_back_command_and_audit(pg, operator):
     assert command().data["provider_message_ref"] == "original-ref"
     assert command().idempotency_replayed
     after = _counts(pg)
-    for table in ("delivery.attempt", "core.idempotency_record", "core.outbox"):
+    for table in ("delivery.attempt", "core.idempotency_record", "core.outbox", "core.audit_event", "delivery.audit_link"):
         assert after[table] == before[table] + 1
 
 
@@ -962,6 +969,7 @@ def test_rebuilt_http_redrive_rechecks_deadline_and_records_latest_send_decision
         body = {"reason_code": "confirmed", "expected_event_id": job["event_id"], "approved_by": staff.actor_id,
                 "revalidate_entitlement": True, "revalidate_content_expiry": True}
         headers = {"If-Match": f'"{job["version"]}"', "Idempotency-Key": "expired-right"}
+        assert client.post(path, headers=headers, json=dict(body, reason_code=["bad"])).status_code == 422
         denied = client.post(path, headers=headers, json=body)
         assert denied.status_code == 409 and denied.json()["code"] == "entitlement_not_active_cannot_redrive"
         restart.entitlements.set(TENANT, right)
@@ -975,6 +983,14 @@ def test_rebuilt_http_redrive_rechecks_deadline_and_records_latest_send_decision
     with _client(sender, staff) as client:
         replay = client.post(path, headers=headers, json=body)
         assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == accepted.json()
+    audits = pg.db.execute(
+        "SELECT outcome, redacted_changes->>'reason_code' AS reason FROM core.audit_event "
+        "WHERE action='redrive_delivery_event' AND resource_id=%s ORDER BY outcome", (job["id"],)
+    ).fetchall()
+    assert audits == [
+        {"outcome": "denied", "reason": "entitlement_not_active_cannot_redrive"},
+        {"outcome": "success", "reason": "confirmed"},
+    ]
     decision = str(uuid4())
     sender.entitlements.set(TENANT, replace(right, decision_id=decision))
     sender.channel_send.send = Mock(wraps=sender.channel_send.send)
@@ -1354,6 +1370,8 @@ def _assert_platform_recovery(pg, runtime, key):
         assert (row["state"], row["provider_message_ref"]) == ("unknown", "original-ref")
         recovery = path + "/" + row["id"] + "/reconciliation"
         headers = {"If-Match": f'"{row["version"]}"', "Idempotency-Key": "platform-replay"}
+        assert client.post(recovery, headers=headers, json={"reason_code": ["bad"]}).status_code == 422
+        assert not auth.lookups
         response = client.post(recovery, headers=headers, json={"reason_code": "check"})
         assert response.status_code == 202
         assert (response.json()["id"], response.json()["state"]) == (row["id"], "accepted")
