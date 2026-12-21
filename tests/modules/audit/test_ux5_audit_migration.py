@@ -1,12 +1,16 @@
 """UC-20 numbered migrations only. Offline checks never claim runtime RLS."""
+import json
 import os
 import re
 import subprocess
 
 import pytest
 
-from database.tools.verify_database import ROOT, numbered_migrations
+from database.tools.verify_database import AUDIT_SCHEMA_SQL, ROOT, numbered_migrations
 from tests.modules.audit.verify_population_schema import binaries
+
+BASELINE = [path for path in numbered_migrations() if path.name[:4] <= "0006"]
+MIGRATION, = (path for path in numbered_migrations() if path.name.startswith("0007_"))
 
 
 @pytest.fixture
@@ -47,4 +51,73 @@ def test_numbered_install_supports_repository(offline):
                'internal_audit.sample'::regclass, 'internal_audit.record'::regclass,
                'internal_audit.population'::regclass, 'internal_audit.selection'::regclass,
                'internal_audit.sample_capture'::regclass, 'internal_audit.sample_lock'::regclass;
+    """, "RESET ROLE;", AUDIT_SCHEMA_SQL)
+
+
+def test_seeded_upgrade_and_catalog(offline):
+    # Compare the persisted object references and event, including every column.
+    snapshot = """
+        SET TIME ZONE 'UTC';
+        DO $$ BEGIN
+            RAISE NOTICE 'history=%', jsonb_build_array(
+                (SELECT jsonb_agg(to_jsonb(a) ORDER BY tenant_id,id) FROM core.object_asset a),
+                (SELECT jsonb_agg(to_jsonb(o) ORDER BY tenant_id,id) FROM core.outbox o)
+            );
+        END $$;
+    """
+    before = offline(*(path.read_text() for path in BASELINE),
+                     (ROOT / "seeds/001_synthetic.sql").read_text(), snapshot)
+    after = offline(MIGRATION.read_text(), AUDIT_SCHEMA_SQL, snapshot, """
+        DO $$
+        DECLARE rel regclass; populated boolean;
+        BEGIN
+            FOR rel IN SELECT oid FROM pg_class
+                       WHERE relnamespace='internal_audit'::regnamespace AND relkind='r' LOOP
+                EXECUTE format('SELECT EXISTS (SELECT FROM %s)', rel) INTO populated;
+                IF populated THEN RAISE EXCEPTION 'invented history in %', rel; END IF;
+                RAISE NOTICE 'columns=%', jsonb_build_array(rel::text, (
+                    SELECT jsonb_agg(jsonb_build_array(attname, format_type(atttypid,atttypmod), attnotnull)
+                                     ORDER BY attnum)
+                    FROM pg_attribute WHERE attrelid=rel AND attnum>0 AND NOT attisdropped
+                ));
+            END LOOP;
+        END $$;
     """)
+
+    def notices(log, name):
+        return [json.loads(value) for value in re.findall(rf"NOTICE:\s+{name}=(.+)", log)]
+
+    history, = notices(before, "history")
+    assert all(history) and notices(after, "history") == [history]
+    aliases = {"char(64)": "character(64)", "timestamptz": "timestamp with time zone"}
+    expected = {
+        table["name"]: [[col["name"], aliases.get(col["sql_type"], col["sql_type"]), col["required"]]
+                        for col in table["columns"]]
+        for table in json.loads((ROOT / "catalog.json").read_text())["tables"]
+        if table["name"].startswith("internal_audit.")
+    }
+    assert len(expected) == 8 and dict(notices(after, "columns")) == expected
+
+
+@pytest.mark.parametrize("overlay", [False, True], ids=["missing-0006", "existing-namespace"])
+def test_unsafe_baseline_is_preserved(offline, overlay):
+    paths = BASELINE if overlay else [path for path in BASELINE if path.name[:4] < "0006"]
+    offline(*(path.read_text() for path in paths))
+    if overlay:
+        offline("CREATE SCHEMA internal_audit; COMMENT ON SCHEMA internal_audit IS 'synthetic overlay';")
+    offline(MIGRATION.read_text(), "ROLLBACK;", refusal="0007 requires a clean 0006")
+    result = offline("""
+        DO $$ BEGIN
+            IF to_regclass('internal_audit.plan') IS NOT NULL THEN
+                RAISE EXCEPTION 'partial 0007';
+            END IF;
+            RAISE NOTICE 'existing=%', obj_description(to_regnamespace('internal_audit'), 'pg_namespace');
+        END $$;
+    """)
+    assert ("existing=synthetic overlay" if overlay else "existing=<NULL>") in result
+
+
+def test_verifier_detects_missing_runtime_privilege(offline):
+    offline(*(path.read_text() for path in numbered_migrations()))
+    offline("REVOKE INSERT ON internal_audit.sample_lock FROM longhao_m14;",
+            AUDIT_SCHEMA_SQL, refusal="unexpected UC-20 grants on internal_audit.sample_lock")
