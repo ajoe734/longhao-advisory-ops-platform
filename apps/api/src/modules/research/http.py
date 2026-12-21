@@ -42,6 +42,19 @@ class Upload(StrictModel):
     instrument: Instrument | None = None
 
 
+class AdoptSource(StrictModel):
+    source_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+    title: ShortText
+    instrument: Instrument
+    signal_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12_000)]
+    risks: ShortText
+    audience: ShortText
+    source_confirmed: StrictBool
+    recommendation_confirmed: StrictBool
+    risks_confirmed: StrictBool
+    audience_confirmed: StrictBool
+
+
 class Checklist(StrictModel):
     source_confirmed: StrictBool
     figures_confirmed: StrictBool
@@ -191,6 +204,16 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
         version, key = _preconditions(request)
         value, etag, replayed = service.upload(
             actor, _uuid(review_case_id), await _payload(request, Upload), version, key, request.state.correlation_id,
+        )
+        return _versioned(value, etag, replayed, 201)
+
+    @router.post("/research-versions/adopt-source", operation_id="adopt_research_source")
+    async def adopt_research_source(request: Request, review_case_id: str):
+        actor = principal(request)
+        version, key = _preconditions(request)
+        value, etag, replayed = service.upload(
+            actor, _uuid(review_case_id), await _payload(request, AdoptSource), version, key,
+            request.state.correlation_id, adopt=True,
         )
         return _versioned(value, etag, replayed, 201)
 
