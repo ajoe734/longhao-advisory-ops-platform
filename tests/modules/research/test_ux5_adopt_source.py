@@ -227,7 +227,11 @@ if __name__ == "__main__":
                 world.modules["M05"].repository.atomic(
                     lambda s: setattr(s.candidates[world.tenant_id, candidate_id], "version", 3)
                 )
-            response = client.request(call["method"], call["url"], content=call.get("body"),
-                                      headers={**auth("analyst"), **call.get("headers", {})})
+            with patch.context() as materials:
+                if call.get("missing"):
+                    candidate = world.modules["M05"].repository.snapshot().candidates[world.tenant_id, candidate_id]
+                    materials.delitem(world.assets, candidate.validated_snapshot_asset_id)
+                response = client.request(call["method"], call["url"], content=call.get("body"),
+                                          headers={**auth("analyst"), **call.get("headers", {})})
             print(json.dumps({"status": response.status_code, "headers": dict(response.headers),
                               "body": response.text}), flush=True)

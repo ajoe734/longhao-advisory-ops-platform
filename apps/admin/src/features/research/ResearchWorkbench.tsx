@@ -113,6 +113,7 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
     })()}
     {workspace?.adoption_blocker && <section className="panel">
       <p role="alert">{workspace.adoption_blocker}</p>
+      <p><a href={`#/research/candidates/${encodeURIComponent(workspace.candidate_id)}`}>返回候選核對來源與補件</a></p>
       <button type="button" onClick={() => reload("")}>重新核對來源</button>
     </section>}
     {snapshot && workspace?.adoption && !workspace.report && !uploadBase?.editing &&

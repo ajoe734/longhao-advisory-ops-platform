@@ -47,7 +47,7 @@ test("assigned analyst rechecks changed source and recovers a lost M07 receipt t
     const request = { url, method, body, headers };
     if (method === "POST") posts.push(request);
     else assert.match(url, /research-workbench/);
-    python.stdin.write(JSON.stringify({ ...request, advance: method === "POST" && posts.length === 1 }) + "\n");
+    python.stdin.write(JSON.stringify({ ...request, missing: results.length === 0, advance: method === "POST" && posts.length === 1 }) + "\n");
     const result = await read();
     results.push(result);
     if (method === "POST" && posts.length === 2) throw new Error("lost reply");
@@ -71,7 +71,13 @@ test("assigned analyst rechecks changed source and recovers a lost M07 receipt t
     await act(async () => target.click());
     await settle();
   }
+  assert.match(page(), /來源驗證快照缺漏/);
+  assert.ok(!adopt());
+  assert.equal(document.querySelector('a[href^="#/research/candidates/"]').getAttribute("href"),
+    "#/research/candidates/" + JSON.parse(results[0].body).candidate_id);
+  await click(button("重新核對來源"));
   assert.match(page(), /synthetic Pantheon research/);
+  assert.match(page(), /synthetic evidence bundle/);
   assert.ok(button("上傳並建立新版本"));
   for (let round = 0; round < 2; round++) {
     const fields = adopt().form.elements;
@@ -85,6 +91,13 @@ test("assigned analyst rechecks changed source and recovers a lost M07 receipt t
     await click(adopt());
     assert.equal(posts.length, round);
     for (const check of checks) await click(check);
+    if (!round) {
+      fields.instrument_type.value = "etf";
+      await act(() => fields.instrument_type.dispatchEvent(new window.Event("change", { bubbles: true })));
+      assert.ok(checks.every(f => !f.checked));
+      fields.instrument_type.value = "equity";
+      for (const check of checks) await click(check);
+    }
     await click(adopt());
     if (!round) assert.match(page(), /來源或附件已更新/);
   }
@@ -95,7 +108,7 @@ test("assigned analyst rechecks changed source and recovers a lost M07 receipt t
   assert.equal(posts[1].url, "/api/v1/review-cases/" + caseId + "/research-versions/adopt-source");
   assert.notEqual(JSON.parse(posts[0].body).source_digest, JSON.parse(posts[1].body).source_digest);
   assert.ok(!("content" in JSON.parse(posts[1].body)));
-  assert.deepEqual(results.map(r => r.status), [200, 409, 200, 201, 201, 200]);
+  assert.deepEqual(results.map(r => r.status), [200, 200, 409, 200, 201, 201, 200]);
   assert.equal(results.at(-2).headers["idempotency-replayed"], "true");
   assert.equal(JSON.parse(results.at(-1).body).versions.length, 1);
   assert.match(page(), /市場風險/);
