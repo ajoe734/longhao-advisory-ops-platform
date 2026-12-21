@@ -215,9 +215,9 @@ def browser_evidence(folder, context, probe, code):
             "invalid browser platform")
     require((trace["result"], code) in (("PASS", 0), ("FAIL", 1)), "browser exit mismatch")
     checks = trace["checks"]
+    require(isinstance(checks, list) and len(checks) <= len(WIDTHS), "invalid checks")
     require("skip" not in trace and "skipped" not in trace
             and all("skip" not in check and "skipped" not in check for check in checks), "skip marker")
-    require(isinstance(checks, list) and len(checks) <= len(WIDTHS), "invalid checks")
     if code == 0:
         require(not context["negative"] and not trace.get("reason") and len(checks) == len(WIDTHS),
                 "incomplete probe")
@@ -2690,7 +2690,7 @@ def apply_refund_chain(folder, context, cases):
     require(same(original["after"], recovery["before"]), "mixed refund and recovery effects")
     validate_settlement(decode(raw), context, original)
     for key, scope in zip(REFUND_CASES, ("confirmed_refund", "unknown_investigation", "commission_reversal"), strict=True):
-        by_id[key].update(test_id="run.py::settle_refund/" + scope, scope="partial_" + scope,
+        by_id[key].update(test_id="run.py::settle_refund", scope="partial_" + scope,
                           entry=screens[0]["entry"].replace(":id", original["after"]["id"]),
                           executed=1, result="PASS", reason="synthetic partial probe only", evidence=evidence)
 

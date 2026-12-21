@@ -235,7 +235,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     active = receipt.probes(selected)
     assert selected == list(rows) and active == list(receipt.PROBES.values())
     # These probes explicitly reject offline format samples as browser evidence.
-    browser_required = {"S00.2", "S18.3", "S15.2", *receipt.REFUND_CASES}
+    browser_required = {"S00.2", "S18.3", "S15.2"}
     blocked = receipt.report(tmp_path, context, rows, selected, {}, "offline")
     for screen in browser_required:
         assert next(r for r in blocked["cases"] if r["case_id"] == screen)["result"] == "BLOCKED"
@@ -289,13 +289,17 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     assert worlds["recovery"].world is worlds["refund"].world
     assert worlds["recovery"].provider.submit_calls == ["ux4-finance-" + worlds["refund"].identifier]
     originals = {name: world.evidence(context) for name, world in worlds.items()}
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        write_json(tmp_path / "settlement.json", run.settle_refund(worlds["refund"], context))
     for name, trace in traces.items():
         extra = [originals[name]] if name in originals else []
         import_module(f"test_{name}").artifacts(tmp_path, trace, *extra)
     codes.update({p.command: 0 for p in active})
     report = receipt.report(tmp_path, context, rows, selected, codes)
-    assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == receipt.PROBES.keys() - browser_required
-    assert report["totals"] == dict(PASS=len(active), BLOCKED=len(selected) - len(active),
+    passed = (receipt.PROBES.keys() - browser_required) | set(receipt.REFUND_CASES)
+    assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == passed
+    assert report["totals"] == dict(PASS=len(passed), BLOCKED=len(selected) - len(passed),
                                     FAIL=0, NOT_RUN=len(browser_required))
     assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
     checked = validate(tmp_path, context, rows, selected, report)
@@ -316,7 +320,9 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
             failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
         write_json(path, failed)
         failure = receipt.report(tmp_path, context, rows, selected, {**codes, name: 1})
-        assert failure["totals"] == dict(report["totals"], FAIL=1, PASS=len(active) - 1)
+        lost = len(receipt.REFUND_CASES) if name in ("refund", "recovery") else 0
+        assert failure["totals"] == dict(report["totals"], FAIL=1, PASS=len(passed) - 1 - lost,
+                                         BLOCKED=report["totals"]["BLOCKED"] + lost)
         failed_row, = (row for row in failure["cases"] if row["result"] == "FAIL")
         assert failed_row["test_id"] == f"{name}.mjs::{name}" and failed_row["evidence"]
         assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1

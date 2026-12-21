@@ -180,10 +180,10 @@ def test_missing_or_corrupt_artifact(tmp_path, name):
         validate(tmp_path, binding, rows, ["S00.1"], report)
 
 
-@pytest.mark.parametrize("fault", ["mixed", "mutated", "writes", "non_windows", "width", "count", "image"])
+@pytest.mark.parametrize("fault", ["mixed", "mutated", "writes", "non_windows", "width", "count", "image", "skip"])
 def test_reject_invalid_observation_before_credit(tmp_path, fault):
     binding, rows, commands = sample(tmp_path, channel="msedge")
-    path = tmp_path / ("browser.json" if fault in ("non_windows", "width", "count") else "effects-1280.json")
+    path = tmp_path / ("browser.json" if fault in ("non_windows", "width", "count", "skip") else "effects-1280.json")
     data = json.loads(path.read_bytes())
     if fault == "mixed":
         data["binding"]["run_id"] = "different-run"
@@ -193,6 +193,8 @@ def test_reject_invalid_observation_before_credit(tmp_path, fault):
         data["after"]["outbox"] += 1
     if fault == "writes":
         data["write_requests"] = 1
+    if fault == "skip":
+        data["checks"][0]["skipped"] = 1
     if fault == "non_windows":
         data["platform"] = "linux"
     if fault == "width":
