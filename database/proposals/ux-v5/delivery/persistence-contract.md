@@ -1,6 +1,6 @@
 # M09 逐會員交付的 PostgreSQL 提案
 
-本提案接回 [UX5-DELIVERY](../../../../project/ux-v5-workpackets/UX5-DELIVERY.md) 的 W02、W03、W04。實測與尚未接通的入口見[驗證紀錄](../../../../tests/modules/legendflow_delivery/ux5-persistent-composition.md)。
+本提案接回 [UX5-DELIVERY](../../../../project/ux-v5-workpackets/UX5-DELIVERY.md) 的 W02、W03、W04。實測與平台自動探索的缺口見[驗證紀錄](../../../../tests/modules/legendflow_delivery/ux5-persistent-composition.md)。
 
 ## 適用條件
 
@@ -11,7 +11,9 @@
 ## 身分與組裝
 
 - 啟動端以私有設定傳入 DSN 給 `configured_repository`，將結果和權威、金鑰、通路及事件 ports 注入 `M09Host`。不得從 HTTP 參數選 backend 或傳入租戶。服務、router、consumer、dispatch worker 及 outbox publisher 共用該 repository。正式模式要求每個使用的 port 明示 `is_fake=False` 並具備對應操作。只允許明示 test 組裝搭配合成 ports。合成平台另保留記憶體測試實作。
-- 正式平台自動載入仍須接入 `plugin.register`。目前只驗證到 `M09Host.router → create_fastapi_router → M09Controller → LegendflowDeliveryService`。由主機注入已驗證的 ActorContext resolver，會員對應應取自 M01 授權身分，staff 權限取自伺服器 principal。webhook 租戶取自通過簽章驗證的 key，事件來自驗證過的上游，worker 必須給定受信租戶。
+- 明示掛載時，啟動端提供 `runtime.m09_host` 及 `runtime.m09_context_resolver = M09ContextResolver(runtime.authenticator, bindings)`。兩個身分介面都須宣告 `is_fake=False`。`register_configured(runtime)` 要求 `synthetic_providers=False`、同一個平台驗證器及尚未掛載的 M09。每次請求重新驗證 principal 與啟用狀態，僅 human 轉為 staff。會員以 M01 的 `bindings.customer_for(principal)` 在該租戶解析，缺對應即拒絕。webhook 租戶仍取自驗簽後的 key。
+- 已透過 `PlatformRuntime.bootstrap(discover_modules=False)`、明示掛載及 `create_app` 實跑查詢與對帳。此路徑不設定任何模組的 readiness。`PlatformRuntime.discover_modules` 仍須由 `plugin.register` 在 configured 分支呼叫上述入口，不能同時掛載兩個 M09 路由。
+- 持久化訂閱由排程端呼叫 `host.consumer(tenant_id=trusted_tenant)`，缺少租戶即拒絕建構。事件 envelope 的租戶必須與訂閱相符，才可讀取原件或寫入 inbox。派送與 outbox 的 `run_once` 也須由排程端提供租戶。上游事件來源驗證仍由 broker 接線負責。
 - login 須為非 superuser、無 BYPASSRLS、可切換至 `longhao_m09` 的專用角色。每次建立連線均檢查有效權限及強制 RLS，交易內設定角色、時區及 `app.tenant_id`。RLS 防範受信租戶上下文內的跨戶存取，持有 DSN 的任意 SQL 執行者仍可自行設定 GUC，故 DSN 僅交受信主機。缺設定或錯誤角色在啟動時拒絕，連線中斷回 503，無記憶體回落、雙寫或雙讀。
 - 預先由身分權威建立同租戶 core.actor，包含申請會員、經辦與主管、consumer 使用的服務 actor，以及由 M09 namespace 與 integration key ID 算出的 webhook 服務 actor。M09 沒有建立這些身分的權限。外部金鑰、加密及輪替均由部署端管理。
 
@@ -22,7 +24,8 @@
 | W02 查詢 | `Scope` 從伺服器取得租戶。feed 另依會員及 legendflow 通路過濾，權益即時重查。授權 staff 由現有 deliveries 清單讀取逐人、通路、狀態、權益版本、回執及可用動作。讀取交易用 REPEATABLE READ，需寫稽核的查詢另於提交時檢查本機否決條件。 |
 | W03 事件與命令 | READ COMMITTED 寫入先取得租戶級 transaction advisory lock，等候者再讀已提交狀態。命令以租戶、actor、操作、key 和請求雜湊判定回放或 409，版本不符回 412。資料列以舊版本 CAS 更新。事件以 tenant、consumer、producer、event_id 去重，獨立保存 aggregate_version 與 sequence_no。publication.created 在交易外準備權威資料，交易內再判重並寫 message、job、投影、inbox、audit 和 outbox。命令交易寫各自的冪等收據。 |
 | W03 回執 | 交易內檢查 nonce，再判斷命令與 provider event。相同 nonce 一律拒絕，合法重試用新 nonce。message、receipt、nonce、冪等收據、audit、適用的 outbox 一起提交。失敗全數回滾。可確定的權限拒絕另行稽核。 |
-| W03 派送 | 每個 publication、recipient、channel 唯一，provider key 不變。租約與外部送出意圖先落庫，再呼叫 provider，最後以租約核對完成狀態。逾期工作若仍有 provider_pending 或訊息未知，只查原鍵。未確認結果可進有界重試及死信，明確失敗才允許重送。已成功的訊息不再送出。即使程序在意圖提交後、網路呼叫前停止，也採保守查詢策略。外部恰好一次無法由資料庫保證。 |
+| W03 派送 | 每個 publication、recipient、channel 唯一，provider key 不變。送出前核對完整發布快照，包含有序的關聯報告、建議版本及核定文案。外部查核後再次檢查權益及內容期限與本機撤銷紀錄，先提交送出意圖，再呼叫通路。 |
+| W03 原筆恢復 | 通路回 timeout 或 unknown 時，先在同一交易保存原編號、未知狀態、attempt、outbox 並保留租約與送出意圖，提交後才 lookup。即時查詢仍未知且沒有編號時只更新重試工作。逾期工作若仍有 provider_pending 或訊息未知，只查原鍵。人工或自動查詢如回傳異筆編號，即使是拒絕也不能把原筆轉為可重送。未確認結果可進有界重試及死信，明確失敗才允許重送。已成功的訊息不再送出。若程序在收到編號後、提交前停止，仍只靠原鍵查詢。外部恰好一次無法由資料庫保證。 |
 | W04 撤回與訂正 | 保存發布版本、簽章、內容雜湊、核准文字、報告清單、撤回、撤銷及訂正連結。撤回取消待送工作。替代訊息以 replaces_delivery_id 回連舊筆。現行權益、契約終止、通路與確切版本讀取條件仍可拒送。 |
 | 證據與轉送 | append-only attempts、receipts、automation drafts/reviews 及稽核鏈。共用 core.audit_event 和 M09 audit_link 用同一事件 ID。outbox 限 M09 producer，事件序號依 aggregate 累加，已發布狀態可重建。傳輸端仍需依 event_id 去重。 |
 

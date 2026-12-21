@@ -48,6 +48,57 @@ PY
 
 反例退出 0，test 掛一個記憶體路由，production 拒絕 fake。欲接通既有平台，只需 Supervisor 核對並在本卡增列 `apps/api/src/modules/legendflow_delivery/plugin.py`。建議明示 synthetic 且非 production 才進原合成世界。configured 模式從受信啟動端取得 M09Host 與身分解析器，缺件拒絕，在 `runtime.include_router` 掛一次路由。可用 `bootstrap(discover_modules=False)` 注入後呼叫現有 discovery，使用本卡測試檔驗缺件、已組裝、租戶與身分隔離。尚無此檔寫入範圍，未改入口或用 monkeypatch 替換 discovery。
 
+### 提供相同主機和身分的對照實測
+
+本輪 Codex 租約 `codex-20261221T182102Z-4a3a8726`，開工時同卡僅此一位 running worker。承接分支及遠端 `a7764eadaa805c2e439610b8da390178b0a6224c`，基準仍為 `74193271ac02e968a9fdd27d3146c83d98e98bd5`。以下在實作 `aa89491987a50749f0f298a1cdf3067a4888f770` 執行，退出 0。合成 M08 事件先透過受信訂閱寫入一筆，固定相同資料庫、平台驗證器、會員對應及 M09Host，切換掛載入口。
+
+| 平台環境 | `discover_modules()` 自動探索 | `register_configured(runtime)` 明示掛載 |
+| --- | --- | --- |
+| test，synthetic 關閉 | M09 loaded，GET 200，0 筆 | GET 200，1 筆 |
+| production，synthetic 關閉 | M09 broken，GET 404 | GET 200，1 筆 |
+
+四次檢查均未建立 SyntheticWorld。前兩欄的差異來自 `plugin.register` 仍自行建立記憶體與 fake。明示掛載以 `create_app` 實跑平台路由，不填寫 discovery 或 readiness 狀態。production 是隔離測試中的設定值，驗證器與通路實作為測試限定的 `_HostContract`，沒有對外連線。自動探索仍未通過。待 Supervisor 在原卡增列上述一檔後，configured 分支應交給 `composition.register_configured`，合成分支只允許明示開啟且無混用主機的 test/development。交審前須再跑缺件、混用、逐次授權、原筆恢復與重複掛載。
+
+```bash
+PYTHONPATH=tests/modules/legendflow_delivery:.:apps/api/src python3 - <<'PY'
+from contextlib import contextmanager
+from dataclasses import replace
+from fastapi.testclient import TestClient
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_world import existing_world
+from modules.legendflow_delivery.composition import register_configured
+import test_ux5_persistent_composition as t
+
+with contextmanager(t.cluster.__wrapped__)() as cluster, contextmanager(t.pg.__wrapped__)(cluster) as pg:
+    t._host(pg.dsn).consumer(tenant_id=t.TENANT, environment="test").consume(t._created())
+    for mode in ("test", "production"):
+        for entry in ("discovery", "explicit"):
+            runtime = t._runtime(pg)
+            runtime.config = replace(runtime.config, environment=mode)
+            if entry == "discovery":
+                runtime.discover_modules()
+                status = next(m.status for m in runtime.module_statuses if m.module_id == "M09")
+            else:
+                register_configured(runtime)
+                status = "manual"
+            with TestClient(create_app(runtime)) as client:
+                response = client.get("/api/v1/deliveries", headers={"authorization": "Bearer synthetic-host"})
+            count = len(response.json()["items"]) if response.status_code == 200 else None
+            print(mode, entry, status, bool(existing_world(runtime)), response.status_code, count)
+PY
+```
+
+## 本輪逐項修復
+
+以下是 owner 自查，不計作獨立 review。窄測均以當時程式配新增測試先重現，未改動發佈歷史。以 `M=tests/modules/legendflow_delivery`、`P=$M/test_ux5_persistent_composition.py` 執行 `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider -rs --tb=short "$P" -k '<下列條件>'`，其他檔案如表內所列。失敗組退出 1，修正後退出 0，各組均無略過。
+
+| 觸發與驗收 | 正式路徑、舊版觀察 | 變更、驗證與限制 |
+| --- | --- | --- |
+| W03 有編號的 timeout 後查詢中斷，或查詢回覆另一筆拒絕 | `service.process_job/reconcile_delivery`。a7764ead 的 `interrupted_timeout or unrelated_rejection` 三敗。重建後為 queued、無編號、零次嘗試。worker 與人工對帳都接受異筆拒絕 | 4504904a77a67cd8469fe93e3037dc2728f4c76d 先提交未知結果再 lookup，兩條路徑都比對編號。加跑 `test_ux5_postgres_recovery.py`、`test_ux5_partial_recovery.py`，條件加 `or timeout or unknown or routed_two_members or competing_lookup`，8 過。查回原筆不再送出。通路為 fake |
+| W03/W04 重建後關聯報告、建議版本、核定文案變動或查核途中失權 | `service._publication_snapshot/prepare_dispatch/process_job`。4504904a 的 `restart_refuses_stale_authority` 5 過 4 敗，四例皆呼叫 send 一次 | f074492a64c8076bc2fc7312cd44b00b19ac0b8b 比對完整發布快照，記錄送出意圖前重驗時效。加跑 `test_uat.py`、`test_ux5_partial_recovery.py`，條件加 `or routed_two_members or uat or partial_recovery`，42 過。另跑 `revoked_supporting` 1 過，舊快照不可改，已撤銷的關聯報告阻止派送 |
+| 租戶隔離與 inbox | `M09Host.consumer/M09EventConsumer`。f074492a 的 `requires_a_tenant` 1 敗，持久化訂閱未指定租戶仍可建構 | c700f2f846464e26c5963381dc0a177c05e23a2d 由排程端綁定訂閱，直建 consumer 也檢查。跨戶不呼叫 publication port，業務與 inbox 無新增，同戶可套用。加跑 `test_contract_worker_http.py`，條件 `consumer or inbox or consume_commit_failure`，11 過。實際 broker 仍待驗 |
+| W02/W03 受信組裝至平台 HTTP | `composition.M09ContextResolver/M09Host.router/register_configured`。c700f2f8 的 `unverified_identity` 1 敗，任意 callback 能以正式設定建立路由 | aa89491987a50749f0f298a1cdf3067a4888f770 的 `unverified_identity or configured_mount or configured_platform` 3 過。未登入 401、停用與錯誤角色 403、會員無對應 403、同 actor 異租戶讀不到原筆及冪等回覆，改會員對應立即重驗。對帳 202、同鍵重放僅 lookup 一次。平台自動探索的失敗另列於上表 |
+
 ## 逐項定位與驗證
 
 下列版本是 owner 開發與回歸紀錄，未經獨審。首輪實跑以原稿為準。表內的窄測使用同一列所指測試函式搭配 `python3 -m pytest -q --tb=short`，舊版為將對應新案例放到指定程式版本重現。初次輸入錯誤另列，不計入缺陷重現。
@@ -86,3 +137,46 @@ git diff --check origin/dev...HEAD
 - 實作與測試 HEAD `81654f6a69c723c4296e29a496bb245a0395efee`。完整模組 183 過、0 敗、0 error、0 略過，退出 0，215.75 秒。JUnit 逐案核對為既有 152，新增 composition 28（27 PG 加 1 空 DSN），跨程序 3 PG。合計 PostgreSQL 16.2 實跑 30 過、0 敗、0 略過。S08.1 合成 82 過、0 略過，退出 0，49.47 秒。兩套各有一則 Starlette TestClient/httpx 棄用警告。
 - 同版 SQL 語法檢查 10 檔、2728 個頂層陳述式。契約檢查 14 模組、240 operations、407 schemas、64 events、正例 447、反例 475。公開倉庫定向檢查 2075 檔。三個腳本與 diff 空白檢查均退出 0。提案實跑證據來自上述 PG suite。後續提交只補本驗證紀錄，完整遠端分支 SHA 另記於原任務。
 - 尚待 Supervisor 最小擴權與 plugin 實修，未鎖候選。Antigravity 的新容量證據、同 SHA 獨審、必要 hosted CI、正常合併及母卡外部驗收均仍待處理。沒有代行 reviewer 或解除暫停。
+
+### 本輪整體回歸
+
+實作及測試版 `aa89491987a50749f0f298a1cdf3067a4888f770`，Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、隔離 PostgreSQL 16.2。下列命令皆退出 0。僅有兩套各一則 Starlette TestClient/httpx 棄用警告。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+M=tests/modules/legendflow_delivery
+R=$(mktemp -d)
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short "$M" --junitxml="$R/full.xml"
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short tests/e2e/ux5_uat/test_delivery.py --junitxml="$R/e2e.xml"
+python3 scripts/validate_sql.py
+python3 scripts/validate_contracts.py
+python3 scripts/check_public_repository.py
+git diff --check origin/dev...HEAD
+```
+
+- M09 完整 196 過，0 敗、0 error、0 略過，203.66 秒。JUnit 逐檔核對為既有 152、組裝 41、跨程序 3。組裝中只有空 DSN 1 項不連資料庫。PostgreSQL 實跑 40 + 3 = 43 過，0 敗、0 略過。範圍為 0001–0006 加提案。S08.1 合成回歸 82 過，0 敗、0 error、0 略過，60.83 秒。
+- SQL 語法 10 檔、2728 陳述式。契約 14 模組、240 operations、407 schemas、64 events、447 正例、475 反例。公開倉庫定向檢查 2075 檔。未修改共用 migration、契約、前端或外部專案。
+- 開工後 `origin/dev` 前進到 `2d306238a288d1205f9ba73dde90157732c6de44`，新增獨立稽核 migration，不涉及 M09 路由或服務。未改寫已推歷史。另以下列命令取出該版 0007，套用於 0001–0006 後及 M09 提案前，實跑一次平台明示掛載、HTTP 原筆對帳及身分隔離，輸出 `PG 160002 0001-0007 + M09 HTTP recovery PASS`，退出 0。這項相容性抽驗不重複加計套件數。
+
+```bash
+PYTHONPATH=tests/modules/legendflow_delivery:.:apps/api/src python3 - <<'PY'
+import subprocess
+from types import SimpleNamespace
+import test_ux5_persistent_composition as t
+sha = '2d306238a288d1205f9ba73dde90157732c6de44'
+extra = subprocess.check_output(['git', 'show', sha + ':database/migrations/0007_audit.sql'], text=True)
+with t._cluster() as uri, t.psycopg.connect(uri, autocommit=True, row_factory=t.dict_row) as db:
+    for path in t.SCHEMA[:-1]:
+        db.execute(path.read_text())
+    db.execute(extra)
+    db.execute(t.SCHEMA[-1].read_text())
+    with db.transaction():
+        db.execute("CREATE ROLE fixture_m09 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m09")
+        t._seed_upstream(db)
+    pg = SimpleNamespace(db=db, dsn=t.make_conninfo(uri,user='fixture_m09'))
+    t.test_configured_platform_http_reauthenticates_and_recovers_the_original_record(pg)
+    print("PG", db.info.server_version, "0001-0007 + M09 HTTP recovery PASS")
+PY
+```
+
+後續提交僅更新本紀錄和提案契約。獨審、同候選 CI、合併與母卡驗收仍未完成。未啟動任何產品或瀏覽器伺服器。外部 LegendFlow、正式通路、會員身分、權益、報告及 broker 仍為 NOT_CONNECTED。
