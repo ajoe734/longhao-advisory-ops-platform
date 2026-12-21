@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hmac
 from hashlib import sha256
@@ -52,6 +52,7 @@ from .ports import (
     PublicationRecipientPort,
     ReportAccessPort,
     ReportEligibility,
+    SendOutcome,
 )
 from .repository import Repository, Scope, StoreState
 
@@ -705,8 +706,7 @@ class LegendflowDeliveryService:
             state.attempts[(context.tenant_id, attempt.id)] = attempt
             message.attempt_count += 1
             changed = False
-            if outcome.outcome != "rejected":
-                self._remember_reference(message, outcome.provider_message_id)
+            self._remember_reference(message, outcome.provider_message_id)
             if outcome.outcome == "accepted":
                 changed = message.apply_receipt("accepted", now)
                 message.last_error_code = None
@@ -1075,12 +1075,8 @@ class LegendflowDeliveryService:
 
             return self.repository.atomic(revoked, scope=Scope(tenant_id, area="process"))
 
-        # The provider call is a network round-trip; it must never run while
-        # holding the in-process transaction lock (or, against a real
-        # repository, an open DB transaction).
-        if prep.message_status == "unknown":
-            result = self.channel_send.lookup(prep.channel, prep.idempotency_key)
-        else:
+        scope = Scope(tenant_id, area="process")
+        if prep.message_status != "unknown":
             def mark_sending(state: StoreState) -> JobOutcome | None:
                 # Recheck local vetoes after the external authorization round trip.
                 current = prepare(state)
@@ -1091,26 +1087,26 @@ class LegendflowDeliveryService:
                 state.provider_pending.add((tenant_id, job_id))
                 return None
 
-            done = self.repository.atomic(mark_sending, scope=Scope(tenant_id, area="process"))
+            done = self.repository.atomic(mark_sending, scope=scope)
             if done is not None:
                 return done
-            result = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
-            if result.outcome in {"timeout", "unknown"}:
-                original = result.provider_message_id
-                result = self.channel_send.lookup(prep.channel, prep.idempotency_key)
-                if original:
-                    if result.provider_message_id and result.provider_message_id != original:
-                        raise ConflictError("provider reference changed", code="receipt_reference_mismatch")
-                    result = replace(result, provider_message_id=original)
 
-        def finalize(state: StoreState) -> JobOutcome:
+        def record(state: StoreState, result: SendOutcome, *, awaiting_lookup: bool = False) -> JobOutcome:
             job = state.jobs.get((tenant_id, job_id))
             message = state.deliveries.get((tenant_id, prep.message_id))
             if (job is None or message is None or job.lease_owner != worker_id
                     or job.lease_until != prep.lease_until or job.status != "leased"):
                 raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
 
-            state.provider_pending.discard((tenant_id, job_id))
+            if not awaiting_lookup:
+                state.provider_pending.discard((tenant_id, job_id))
+            # A rejection for another request must never unlock a resend.
+            self._remember_reference(message, result.provider_message_id)
+            if (not awaiting_lookup and prep.message_status != "unknown"
+                    and result.outcome in {"timeout", "unknown"} and not result.provider_message_id):
+                # The immediate lookup added no evidence to the recorded send.
+                dead = self._fail_job(job, "provider_result_unknown", now)
+                return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
             message.attempt_count += 1
             attempt = DeliveryAttempt(
                 id=new_id(), tenant_id=tenant_id, message_id=message.id, attempt_no=message.attempt_count,
@@ -1121,8 +1117,6 @@ class LegendflowDeliveryService:
             )
             state.attempts[(tenant_id, attempt.id)] = attempt
 
-            if result.outcome != "rejected":
-                self._remember_reference(message, result.provider_message_id)
             if result.outcome == "accepted":
                 message.apply_receipt("accepted", now)
                 message.last_error_code = job.last_error_code = None
@@ -1150,12 +1144,26 @@ class LegendflowDeliveryService:
                 message.last_error_code = "provider_result_unknown"
             message.version += 1
             message.updated_at = now
-            dead = self._fail_job(job, "provider_result_unknown", now)
             if message.status == "unknown":
                 self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=now)
+            if awaiting_lookup:
+                return JobOutcome(job.id, message.id, "unknown")
+            dead = self._fail_job(job, "provider_result_unknown", now)
             return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
 
-        return self.repository.atomic(finalize, scope=Scope(tenant_id, area="process"))
+        if prep.message_status != "unknown":
+            sent = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
+            if sent.outcome not in {"timeout", "unknown"}:
+                return self.repository.atomic(lambda state: record(state, sent), scope=scope)
+            # Keep the lease and intent. A crash during the next round trip
+            # must not lose a provider reference already returned by send().
+            self.repository.atomic(lambda state: record(state, sent, awaiting_lookup=True), scope=scope)
+
+        try:
+            lookup = self.channel_send.lookup(prep.channel, prep.idempotency_key)
+        except (DependencyUnavailableError, TimeoutError):
+            lookup = SendOutcome("unknown", error_code="provider_lookup_unavailable")
+        return self.repository.atomic(lambda state: record(state, lookup), scope=scope)
 
     # ---- command transaction helpers -------------------------------------
 

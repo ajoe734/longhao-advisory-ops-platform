@@ -762,3 +762,63 @@ def test_timeout_reference_survives_empty_lookup_and_refuses_replacement(pg, ope
                                            expected_version=row["version"], idempotency_key="right-ref")
     assert confirmed.data["state"] == "accepted"
     assert confirmed.data["provider_message_ref"] == "original-ref"
+
+
+def test_interrupted_timeout_lookup_preserves_reference_before_restart(pg, operator):
+    from unittest.mock import Mock
+    from modules.legendflow_delivery.ports import SendOutcome
+
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    host = _host(pg.dsn)
+    host.consumer(environment="test").consume(_created())
+    host.channel_send.queue(key, SendOutcome("timeout", "original-ref"))
+    host.channel_send.lookup = Mock(side_effect=InterruptedError("worker stopped during lookup"))
+    with pytest.raises(InterruptedError):
+        host.dispatch_worker(environment="test").run_once("interrupted", TENANT)
+    host.channel_send.lookup.assert_called_once_with("legendflow", key)
+
+    restarted = _host(pg.dsn)
+    row, = restarted.service(environment="test").list_deliveries(operator).data["items"]
+    assert (row["state"], row["provider_message_ref"], row["attempt_count"]) == ("unknown", "original-ref", 1)
+    assert pg.db.execute("SELECT provider_message_id FROM delivery.attempt").fetchone()["provider_message_id"] == "original-ref"
+    restarted.clock.advance(60)
+    restarted.channel_send.send = Mock(wraps=restarted.channel_send.send)
+    restarted.channel_send.lookup = Mock(return_value=SendOutcome("accepted"))
+    assert restarted.dispatch_worker(environment="test").run_once("restart", TENANT).accepted == 1
+    restarted.channel_send.lookup.assert_called_once_with("legendflow", key)
+    restarted.channel_send.send.assert_not_called()
+    recovered, = restarted.service(environment="test").list_deliveries(operator).data["items"]
+    assert (recovered["id"], recovered["state"], recovered["provider_message_ref"]) == (row["id"], "accepted", "original-ref")
+
+
+@pytest.mark.parametrize("caller", ["worker", "operator"])
+def test_unrelated_rejection_cannot_make_unknown_retryable(pg, operator, caller):
+    from unittest.mock import Mock
+    from modules.legendflow_delivery.domain import ConflictError
+    from modules.legendflow_delivery.ports import SendOutcome
+
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    first = _host(pg.dsn)
+    first.consumer(environment="test").consume(_created())
+    first.channel_send.queue(key, SendOutcome("timeout", "original-ref"))
+    assert first.dispatch_worker(environment="test").run_once("timeout", TENANT).unknown == 1
+    host = _host(pg.dsn)
+    host.clock.advance(60)
+    service = host.service(environment="test")
+    row, = service.list_deliveries(operator).data["items"]
+    host.channel_send.lookup = Mock(return_value=SendOutcome("rejected", "other-ref"))
+    host.channel_send.send = Mock(wraps=host.channel_send.send)
+    with pytest.raises(ConflictError) as error:
+        if caller == "worker":
+            host.dispatch_worker(environment="test").run_once("restart", TENANT)
+        else:
+            service.reconcile_delivery(operator, row["id"], {"reason_code": "verify"},
+                                       expected_version=row["version"], idempotency_key="unrelated-rejection")
+    assert error.value.code == "receipt_reference_mismatch"
+    host.channel_send.lookup.assert_called_once_with("legendflow", key)
+    assert service.list_deliveries(operator).data["items"] == [row]
+    assert _counts(pg)["core.idempotency_record"] == 0
+    host.clock.advance(60)
+    host.channel_send.lookup.return_value = SendOutcome("accepted", "original-ref")
+    assert host.dispatch_worker(environment="test").run_once("recover", TENANT).accepted == 1
+    host.channel_send.send.assert_not_called()
