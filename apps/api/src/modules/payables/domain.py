@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Annotated
 from uuid import UUID, uuid5
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from longhao_platform.types import PlatformError
 from .ports import Acceptance, Originals, TrialPolicy, Version, Voucher
@@ -30,14 +30,14 @@ class Empty(BaseModel):
 
 
 class Claim(Empty):
-    voucher_id: UUID
+    voucher_id: UUID = Field(strict=False)
     voucher_version: Version
     purpose: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
 
 
 class Verification(Empty):
     voucher_version: Version
-    acceptance_id: UUID
+    acceptance_id: UUID = Field(strict=False)
     acceptance_version: Version
 
 
