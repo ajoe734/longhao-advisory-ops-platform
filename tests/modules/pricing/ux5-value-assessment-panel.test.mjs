@@ -166,3 +166,39 @@ test("case, session and access changes discard late replies even when the host i
   assert.match(ui.text(), /需要授權/);
   assert.doesNotMatch(ui.text(), /TWD/);
 });
+
+test("identity change clears visible data and rejects mismatched identity or revision", async t => {
+  let finish;
+  const ui = await mount(t, async scope => {
+    if (scope.identityScope === "next") return new Promise(resolve => {
+      finish = () => resolve(authorized({ ...scope, identityScope: "previous" }));
+    });
+    return authorized(scope.revision === "v1" ? scope : { ...scope, revision: "v1" });
+  });
+  assert.match(ui.text(), /TWD/);
+  await ui.update({ identityScope: "next" });
+  assert.match(ui.text(), /載入中/);
+  assert.doesNotMatch(ui.text(), /TWD/);
+  await act(async () => finish());
+  assert.match(ui.text(), /需要授權/);
+  await ui.update({ identityScope: "other", revision: "v2" });
+  assert.match(ui.text(), /需要授權/);
+  assert.doesNotMatch(ui.text(), /TWD/);
+});
+
+test("incompatible terms and invalid provenance cannot render a comparison", async t => {
+  const { normal } = fixtures;
+  const changeTerms = patch => ({ ...normal, proposal: { ...normal.proposal,
+    scenario: { ...normal.proposal.scenario, ...patch } } });
+  const bad = [changeTerms({ currency: "USD" }), changeTerms({ end: "2029-01-01" }),
+    changeTerms({ retention_probability: "1.001" }), changeTerms({ fixed_fee: 1200 }),
+    { ...normal, evidence: { ...normal.evidence, as_of: "2027-01-01T00:00:00" } },
+    { ...normal, mode: "approved" }];
+  let index = 0;
+  const ui = await mount(t, async scope => authorized(scope, bad[index++]));
+  for (let i = 0; i < bad.length; i++) {
+    if (i) await act(async () => ui.button().click());
+    assert.match(ui.text(), /載入失敗/);
+    assert.doesNotMatch(ui.text(), /TWD|USD/);
+  }
+});

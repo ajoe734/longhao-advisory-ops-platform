@@ -90,6 +90,6 @@ export function assessmentView(input: unknown) {
   }
   return { original, proposal, delta, declining: delta?.startsWith("-") && /[1-9]/.test(delta),
     policy: a.policy_version == null ? "未知" : label(a.policy_version), source, at,
-    usage: purpose === "commercial_assessment" ? "商業評估" : "用途受限",
+    usage: purpose === "commercial_assessment" ? "商業評估" : purpose === "other" ? "用途受限" : "用途未知，使用受限",
     quality: evidence.source === "verified_customer" && at ? "來源已驗證" : "實績來源未知" };
 }
