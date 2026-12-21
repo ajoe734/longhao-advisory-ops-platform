@@ -23,11 +23,12 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from longhao_platform.app import PlatformRuntime  # noqa: E402
 from longhao_platform.contracts import PlatformConfig  # noqa: E402
 from longhao_platform.http import create_app  # noqa: E402
-from longhao_platform.types import PlatformError, Principal  # noqa: E402
+from longhao_platform.types import Principal  # noqa: E402
 from modules.decision.composition import DecisionHost, require_trusted  # noqa: E402
 from modules.decision.intake import DecisionIntake, PortfolioSource  # noqa: E402
 from modules.decision.postgres_repository import PostgresDecisionRepository  # noqa: E402
-from modules.decision.repository import InMemoryDecisionRepository  # noqa: E402
+from modules.decision.repository import InMemoryDecisionRepository, SQLiteDecisionRepository  # noqa: E402
+from modules.decision.synthetic import SyntheticSourceAuthority  # noqa: E402
 from modules.pantheon_intake.domain import canonical_hash  # noqa: E402
 from modules.pantheon_intake.ports import FakeWebhookSignatureVerifier  # noqa: E402
 from modules.pantheon_intake.plugin import SYNTHETIC_PANTHEON_KEY_ID, SYNTHETIC_PANTHEON_SECRET  # noqa: E402
@@ -143,6 +144,19 @@ def test_validate_rejects_untrusted_or_mismatched_dependencies(pg):
         replace(host, find_research=None)._validate()
     with pytest.raises(RuntimeError):
         require_trusted(SimpleNamespace(is_fake=False), "missing_method")
+
+
+def test_host_rejects_undeclared_webhook_trust(pg):
+    unknown = SimpleNamespace(verify=lambda **kwargs: None)
+    with pytest.raises(RuntimeError, match="trusted"):
+        _host(pg, verifier=unknown).inbox()
+
+
+def test_host_rejects_synthetic_source_authority(pg):
+    host = _host(pg)
+    host.intake.source_authority = SyntheticSourceAuthority()
+    with pytest.raises(RuntimeError, match="trusted"):
+        host.inbox()
 
 
 def test_bad_dsn_raises_before_any_host_or_router_exists(pg):

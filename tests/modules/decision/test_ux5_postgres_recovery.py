@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import timedelta
 import multiprocessing
 import os
@@ -28,7 +28,9 @@ from modules.decision.intake import DecisionIntake, PortfolioSource  # noqa: E40
 from modules.decision.postgres_repository import (  # noqa: E402
     DecisionPersistenceUnavailable, PostgresDecisionRepository,
 )
+from modules.decision.repository import SQLiteDecisionRepository  # noqa: E402
 from modules.decision.service import DecisionCase, DecisionInbox  # noqa: E402
+from modules.decision.source_authority import SourceCondition  # noqa: E402
 from modules.pantheon_intake.domain import canonical_hash, wire_time  # noqa: E402
 
 DB = ROOT / "database"
@@ -79,13 +81,33 @@ def _event(tenant: str, source: PortfolioSource, *, event_id: str | None = None,
     return body
 
 
-def _inbox(dsn: str, tenant: str):
-    repository = PostgresDecisionRepository(dsn, tenant)
-    inbox = DecisionInbox(
+def _service(repository, tenant):
+    return DecisionInbox(
         _intake(tenant), lambda case, now: [], lambda case, correlation_id: (str(uuid4()), str(uuid4())),
         lambda case: [], lambda case, principal, analyst_id, key, correlation_id: None, repository=repository,
     )
-    return inbox, repository
+
+
+def _inbox(dsn: str, tenant: str):
+    repository = PostgresDecisionRepository(dsn, tenant)
+    return _service(repository, tenant), repository
+
+
+def _sqlite_worker(path, event, write):
+    with closing(SQLiteDecisionRepository(path)) as repository:
+        if write:
+            _service(repository, TENANT).ingest(TENANT, ADAPTER_ACTOR, event, "ingest:local", str(uuid4()))
+        return os.getpid(), repository.has_event(TENANT, event["event_id"])
+
+
+def test_sqlite_recovery_requires_the_same_local_file(tmp_path):
+    event = _event(TENANT, _model_source(TENANT))
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"), max_tasks_per_child=1) as pool:
+        writer, saved = pool.submit(_sqlite_worker, tmp_path / "a.db", event, True).result()
+        reader, found = pool.submit(_sqlite_worker, tmp_path / "b.db", event, False).result()
+    assert writer != reader and saved and not found
+    with closing(SQLiteDecisionRepository(tmp_path / "a.db")) as reopened:
+        assert reopened.has_event(TENANT, event["event_id"])
 
 
 @contextmanager
@@ -125,14 +147,14 @@ def cluster():
             db.execute("CREATE ROLE wrong_module LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10")
             for tenant in (TENANT, OTHER):
                 db.execute("INSERT INTO core.tenant(id,code) VALUES (%s,%s)", (tenant, tenant))
-                for actor in (ADAPTER_ACTOR, ANALYST):
+                for actor in (ADAPTER_ACTOR, MEMBER_ADAPTER_ACTOR, ANALYST):
                     # core.audit_event and core.idempotency_record both FK
                     # (tenant_id, actor_id) to core.actor; a real deployment
                     # already has these rows from identity bootstrap.
                     db.execute(
                         "INSERT INTO core.actor(tenant_id, id, subject_ref, actor_type, display_label) "
                         "VALUES (%s, %s, %s, %s, 'synthetic')",
-                        (tenant, actor, actor, "service" if actor == ADAPTER_ACTOR else "human"),
+                        (tenant, actor, actor, "human" if actor == ANALYST else "service"),
                     )
             template = db.info.dbname
         yield uri, template
@@ -173,14 +195,61 @@ def test_wrong_module_role_is_rejected_before_any_query(pg):
 
 
 def test_revoked_privilege_is_rejected_without_fallback(pg):
-    PostgresDecisionRepository(pg.dsn, pg.tenant)
+    repository = PostgresDecisionRepository(pg.dsn, pg.tenant)
     pg.db.execute("REVOKE INSERT ON research.decision_case FROM longhao_m05")
     try:
         with pytest.raises(RuntimeError):
             PostgresDecisionRepository(pg.dsn, pg.tenant)
+        with pytest.raises(DecisionPersistenceUnavailable):
+            repository.snapshot()
     finally:
         pg.db.execute("GRANT INSERT ON research.decision_case TO longhao_m05")
-    PostgresDecisionRepository(pg.dsn, pg.tenant)
+    assert not repository.snapshot().cases
+
+
+def test_snapshot_does_not_mix_commits_between_tables(pg, monkeypatch):
+    inbox, repository = _inbox(pg.dsn, pg.tenant)
+    event = _event(pg.tenant, _model_source(pg.tenant))
+    receipt, _ = inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:snapshot", str(uuid4()))
+    case_id = receipt["decision_case_id"]
+    principal = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
+    writer, _ = _inbox(pg.dsn, pg.tenant)
+    execute = psycopg.Connection.execute
+    committed = []
+
+    def interleave(connection, query, *args, **kwargs):
+        cursor = execute(connection, query, *args, **kwargs)
+        if str(query).startswith("SELECT state FROM research.decision_case WHERE") and not committed:
+            committed.append(writer)
+            writer.act(principal, case_id, {"action": "take", "reason": "接手"}, 1, "act:snapshot", str(uuid4()))
+        return cursor
+
+    monkeypatch.setattr(psycopg.Connection, "execute", interleave)
+    before = repository.snapshot()
+    after = repository.snapshot()
+    assert committed == [writer]
+    assert (before.cases[case_id].version, len(before.receipts), len(before.outbox)) == (1, 0, 1)
+    assert (after.cases[case_id].version, len(after.receipts), len(after.outbox)) == (2, 1, 2)
+
+
+def test_core_receipt_keeps_research_private_and_replays_the_original_version(pg):
+    inbox, _ = _inbox(pg.dsn, pg.tenant)
+    event = _event(pg.tenant, _model_source(pg.tenant))
+    accepted, _ = inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:privacy", str(uuid4()))
+    case_id = accepted["decision_case_id"]
+    principal = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
+    command = {"action": "take", "reason": "合成研究理由"}
+    first, _ = inbox.act(principal, case_id, command, 1, "act:privacy", str(uuid4()))
+    inbox.act(principal, case_id, {"action": "request_evidence", "reason": "補件"}, 2, "act:later", str(uuid4()))
+    restarted, _ = _inbox(pg.dsn, pg.tenant)
+    assert restarted.act(principal, case_id, command, 1, "act:privacy", str(uuid4())) == (first, True)
+    locator, operation, completed = pg.db.execute(
+        "SELECT redacted_response,operation,completed_at FROM core.idempotency_record "
+        "WHERE idempotency_key='act:privacy'"
+    ).fetchone()
+    assert set(locator) == {"decision_case_id", "version"}
+    assert locator == {"decision_case_id": case_id, "version": 2}
+    assert operation == "act_on_decision_case" and completed is not None
 
 
 def test_connection_failure_raises_and_never_falls_back(pg):
