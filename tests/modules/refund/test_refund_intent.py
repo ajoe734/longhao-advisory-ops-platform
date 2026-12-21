@@ -10,8 +10,9 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-# An editable API installation can point at a different worktree.
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "apps/api/src"))
+# Keep both pytest entry points on this worktree's API and synthetic fixtures.
+ROOT = Path(__file__).resolve().parents[3]
+sys.path[:0] = [str(ROOT / "apps/api/src"), str(ROOT)]
 
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.contracts import PlatformConfig
@@ -215,6 +216,10 @@ def test_lookup_requires_current_maker_tenant_payment_key_and_digest(finance):
     demo, repo, draft = finance
     client = demo.client
     path, lookup, submit, raw = reserve(demo, draft)
+    # A different maker must never be able to obtain the pre-submit command bytes.
+    denied = client.get(path, headers={**lookup, "Authorization": SECOND_MAKER})
+    assert denied.status_code == 404 and "body" not in denied.json()
+    assert draft["customer_request_evidence_id"] not in denied.text
     assert client.post(REFUNDS, headers=submit, content=raw).status_code == 201
     saved = repo.snapshot()
     other_payment, = [p.id for p in saved.payments.values() if p.id != draft["original_payment_id"]]
