@@ -15,8 +15,8 @@ There is no SQLite or in-memory fallback: a missing or wrong-typed
 repository, a missing adapter, or a repository construction failure all
 raise before any router is mounted.
 
-The M05 plugin mounts the host supplied as ``runtime.decision_host`` before
-discovery. Decision shares M05's manifest slot and signed Pantheon ingress.
+Supply ``runtime.decision_host`` before discovery. The M05 plugin mounts its
+router alongside candidate and catalogue routes with the same signed ingress.
 """
 from __future__ import annotations
 

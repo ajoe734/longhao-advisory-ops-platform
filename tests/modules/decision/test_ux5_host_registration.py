@@ -108,6 +108,31 @@ def test_m05_registers_decision_once(pg, monkeypatch):
     assert existing_world(runtime) is None
 
 
+def test_discovery_reports_broken_m05_until_host_is_configured(pg, monkeypatch):
+    runtime = _configured(pg)
+    # Keep the actual manifest, discovery and M05 plugin. Exclude all other
+    # plugins so this production-mode probe cannot consult their configuration.
+    manifest = json.loads(runtime.config.manifest_path.read_text(encoding="utf-8"))
+    for row in manifest["modules"]:
+        if row["id"] != "M05":
+            monkeypatch.setitem(sys.modules, f"modules.{row['slug']}.plugin", None)
+
+    host = runtime.decision_host
+    del runtime.decision_host
+    runtime.discover_modules()
+    status, report = runtime.readiness()
+    assert status == 503 and report["broken_modules"] == ["M05"]
+    assert not runtime.routers
+    runtime.decision_host = host
+    runtime.discover_modules()
+    status, report = runtime.readiness()
+    assert report["broken_modules"] == [] and report["loaded_modules"] == 1
+    assert status == 503 and report["missing_module_count"] == 13
+    _assert_routes(runtime)
+    with TestClient(create_app(runtime)) as client:
+        assert client.get(CASES).json()["items"] == []
+
+
 class _AsyncVerifier:
     is_fake = False
 
