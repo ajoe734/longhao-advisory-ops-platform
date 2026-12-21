@@ -1270,17 +1270,19 @@ def test_production_router_refuses_unverified_identity_callback(pg, operator):
         host.router(lambda request: operator)
 
 
-def _runtime(pg, *, synthetic=False):
+def _runtime(pg, *, environment="production", synthetic=False, host=True, resolver=True):
     from longhao_platform.app import PlatformRuntime
     from longhao_platform.contracts import PlatformConfig
     from modules.legendflow_delivery.composition import M09ContextResolver
 
     ports = _HostContract()
-    config = PlatformConfig(environment="test" if synthetic else "production",
+    config = PlatformConfig(environment=environment,
                             synthetic_providers=synthetic, allow_missing_modules=False)
     runtime = PlatformRuntime.bootstrap(config, authenticator=ports, discover_modules=False)
-    runtime.m09_host = _configured_host(pg, ports)
-    runtime.m09_context_resolver = M09ContextResolver(ports, ports)
+    if host:
+        runtime.m09_host = _configured_host(pg, ports)
+    if resolver:
+        runtime.m09_context_resolver = M09ContextResolver(ports, ports)
     return runtime
 
 
@@ -1289,7 +1291,7 @@ def test_configured_mount_rejects_missing_mixed_and_untrusted_dependencies(pg):
     from longhao_platform.synthetic_world import existing_world
     from modules.legendflow_delivery.composition import M09ContextResolver, register_configured
 
-    mixed = _runtime(pg, synthetic=True)
+    mixed = _runtime(pg, environment="test", synthetic=True)
     with pytest.raises(RuntimeError):
         register_configured(mixed)
     assert not mixed.routers
@@ -1313,12 +1315,7 @@ def test_configured_mount_rejects_missing_mixed_and_untrusted_dependencies(pg):
     assert not runtime.routers and existing_world(runtime) is None
 
 
-def test_configured_platform_http_reauthenticates_and_recovers_the_original_record(pg):
-    from uuid import UUID
-    from fastapi.testclient import TestClient
-    from longhao_platform.http import create_app
-    from longhao_platform.synthetic_world import existing_world
-    from modules.legendflow_delivery.composition import register_configured
+def _seed_unknown_delivery(pg):
     from modules.legendflow_delivery.ports import SendOutcome
 
     first = _host(pg.dsn)
@@ -1326,14 +1323,29 @@ def test_configured_platform_http_reauthenticates_and_recovers_the_original_reco
     first.channel_send.queue(key, SendOutcome("timeout", "original-ref"))
     assert first.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
     assert first.dispatch_worker(environment="test").run_once("initial", TENANT).unknown == 1
+    return key
 
+
+def test_configured_platform_http_reauthenticates_and_recovers_the_original_record(pg):
+    from longhao_platform.synthetic_world import existing_world
+    from modules.legendflow_delivery.composition import register_configured
+
+    key = _seed_unknown_delivery(pg)
     runtime = _runtime(pg)
-    auth = runtime.authenticator
     register_configured(runtime)
     with pytest.raises(RuntimeError, match="already registered"):
         register_configured(runtime)
     assert len(runtime.routers) == 1 and existing_world(runtime) is None
     assert not runtime.module_statuses  # explicit mount does not claim plugin discovery
+    _assert_platform_recovery(pg, runtime, key)
+
+
+def _assert_platform_recovery(pg, runtime, key):
+    from uuid import UUID
+    from fastapi.testclient import TestClient
+    from longhao_platform.http import create_app
+
+    auth = runtime.authenticator
     with TestClient(create_app(runtime)) as client:
         path = "/api/v1/deliveries"
         assert client.get(path).status_code == 401
@@ -1345,6 +1357,7 @@ def test_configured_platform_http_reauthenticates_and_recovers_the_original_reco
         response = client.post(recovery, headers=headers, json={"reason_code": "check"})
         assert response.status_code == 202
         assert (response.json()["id"], response.json()["state"]) == (row["id"], "accepted")
+        assert response.json()["provider_message_ref"] == "original-ref"
         replay = client.post(recovery, headers=headers, json={"reason_code": "check"})
         assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == response.json()
         assert auth.lookups == [("legendflow", key)]
@@ -1352,6 +1365,10 @@ def test_configured_platform_http_reauthenticates_and_recovers_the_original_reco
         staff = auth.principal
         auth.principal = replace(staff, enabled=False)
         assert client.get(path).status_code == 403
+        assert client.post(recovery, headers=headers, json={"reason_code": "check"}).status_code == 403
+        auth.principal = replace(staff, roles=frozenset({"service_agent"}))
+        assert client.get(path).status_code == 200
+        assert client.post(recovery, headers=headers, json={"reason_code": "check"}).status_code == 403
         auth.principal = replace(staff, actor_type="service")
         assert client.get(path).status_code == 403
         auth.principal = replace(staff, actor_type="customer", roles=frozenset({"member"}), actor_id=UUID(MEMBER_B))
@@ -1372,3 +1389,55 @@ def test_configured_platform_http_reauthenticates_and_recovers_the_original_reco
         assert client.get(path, params={"tenant_id": TENANT}).json()["items"] == []
         assert client.post(recovery, headers=headers, json={"reason_code": "check"}).status_code == 404
         assert auth.lookups == [("legendflow", key)]
+    runtime.m09_host.clock.advance(60)
+    worker = runtime.m09_host.dispatch_worker()
+    worker.run_once("post-reconciliation", TENANT)
+    assert worker.run_once("again", TENANT).leased == 0
+    assert auth.lookups == [("legendflow", key)]
+    assert pg.db.execute("SELECT status, provider_message_ref FROM delivery.message").fetchone() == {
+        "status": "accepted", "provider_message_ref": "original-ref",
+    }
+
+
+@pytest.mark.parametrize(("environment", "case"), [
+    (mode, case)
+    for mode in ("test", "development", "production")
+    for case in ("configured", "no-host", "no-resolver", "mixed", "synthetic")
+    if mode != "production" or case not in {"mixed", "synthetic"}
+])
+def probe_platform_discovery(pg, monkeypatch, environment, case):
+    """Run with pytest -o python_functions=probe_* until plugin.register is in scope."""
+    from fastapi.testclient import TestClient
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_world import existing_world
+    from modules.legendflow_delivery.plugin import register
+
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    key = _seed_unknown_delivery(pg)
+    runtime = _runtime(pg, environment=environment, synthetic=case in {"mixed", "synthetic"},
+                       host=case not in {"no-host", "synthetic"}, resolver=case not in {"no-resolver", "synthetic"})
+    runtime.discover_modules()
+    status, = [m.status for m in runtime.module_statuses if m.module_id == "M09"]
+    world = existing_world(runtime)
+
+    def mounts():
+        return sum("M09" in getattr(router, "tags", ()) for router in runtime.routers)
+
+    if case == "synthetic":
+        assert (status, mounts()) == ("loaded", 1)
+        assert world is not None and world.modules["M09"].repository.is_fake
+    elif case == "configured":
+        with TestClient(create_app(runtime)) as client:
+            response = client.get("/api/v1/deliveries", headers={"authorization": "Bearer synthetic-host"})
+        count = len(response.json()["items"]) if response.status_code == 200 else None
+        initial = mounts()
+        try:
+            register(runtime)
+        except RuntimeError:
+            pass
+        assert (status, initial, response.status_code, count, mounts()) == ("loaded", 1, 200, 1, 1)
+        assert world is None
+        _assert_platform_recovery(pg, runtime, key)
+    else:
+        assert (status, mounts()) == ("broken", 0)
+        assert world is None or "M09" not in world.modules
