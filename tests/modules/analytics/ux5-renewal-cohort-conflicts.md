@@ -32,3 +32,33 @@ python3 -m pytest -q qa/test_ux_v4_analytics.py --tb=short -rs
 | 同 SHA 獨審及 CI | Codex 與 GitHub bus | 待交接後核對，未宣告合併或母卡驗收 |
 
 修正後上述後三條 pytest 命令各退出 0，新增 21 通過、既有 analytics 180 通過、QA 22 通過（含 test_renewal_requires_expiry_and_not_just_assignment），共 223 通過、0 失敗、0 略過。後兩組各有一則 Starlette TestClient 的 httpx 棄用警告。git diff --check 通過。
+
+## PR #384 第一輪退修（Codex 獨審）
+
+基線 `90a5117d93fd14afa86fa371d5d6d3234b2a0e9e`，被退回的候選 `78f38c21ab8c3767f4145869e2aeefac99c7daf7`。[前輪 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50750915416) 不適用新提交。抓取 origin/dev 至 `2730a11cf12bb520bf14ed604cb1e2854e2649f2`，共同基線未變，dev 側 analytics 無差異，沿用已發布分支。本輪以下均為檢查點，尚未交審。
+
+Python 3.12.3，pytest 9.2.0。以下 T 為原測試檔。重現提交 `5b920c83f22f68a2030ae391edda405c5ee0360d` 僅增測試，沿用退修版產品碼。執行第一條 pytest 退出 1，4 失敗、1 通過、20 未選、0 略過。使用合成有效契約、權益、SyntheticSourceInputs 及 FakeEvidencePort，實際呼叫 SourceCrmService.generate_source、AnalyticsService.view 與 records，已核准結果以合成 Conversion 注入。
+
+```sh
+export PYTHONPATH=apps/api/src:tests/modules/analytics
+T=tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py
+python3 -m pytest -q -p no:cacheprovider --tb=short "$T" -k 'generated or expiry_units'
+python3 -m pytest -q -p no:cacheprovider --tb=short "$T" -k 'generated_replay or unverified_replay'
+python3 -m pytest -q -p no:cacheprovider --tb=short "$T" -k 'generated_rule_switch or event_rule'
+python3 -m pytest -q -p no:cacheprovider --tb=short "$T" -k event_rule
+export PYTHONPATH=apps/api/src
+python3 -m pytest -q -p no:cacheprovider --tb=short "$T"
+python3 -m pytest -q -p no:cacheprovider tests/modules/analytics/ --ignore="$T" --tb=short -rs
+python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_analytics.py --ignore="$T" --tb=short -rs
+python3 -m pytest -q -p no:cacheprovider tests/modules/crm/test_ux5_annual_obligation.py::test_order_replay_and_new_demand --ignore="$T" --tb=short -rs
+```
+
+| 退修項 | 正式路徑及界線 | 前後結果 |
+| --- | --- | --- |
+| 同批 assigned 與 duplicate_open_opportunity | crm/ux_sources.py 的 _evaluate 只依客戶及目標服務擋重複，不能憑原因直接合併。module_facts.py 的 _renewal 核實唯一指派、同批、同事件規則、同報價及除 ID 外全訊號相等。保留兩訊號，核准時間依原指派。跨批無直接商機連結不推定同源。 | 舊版 0/1、1/1 各自重播皆 unavailable。修正 `b9465ea392d3e78b7c38a7012cfcdbac5cd60a38` 第二條 pytest 退出 0，9 通過。正反序等同未重播摘要，商機、方案、規則、同意、原因、限制及資格差異仍擋比較。 |
+| 同批跨規則 | _renewal 按 SourceGeneration.rule_number 引批次，SourceDecision.rule_number 引事件及分層。AT、AT+1µs 事件在 AT+2µs 同批執行。 | 舊版同批列 1、2。修正 `14257916ec8297e93d78f8a0e653cc27a0885cc9` 第三條 pytest 退出 0，2 通過。衝突仍不可比，批次僅 2，判定保留 1、2。單筆舊事件仍分 S05@1。補測 `232bf6e9f2c2af2357d3c0585d45c24de334fb44` 第四條退出 0，1 通過。ImprovementHandoff.preview 沿用批次版本 2，判定證據 1，未呼叫 submit。 |
+| 同戶兩權益一續約 | UC-11 要求有效續約件數 ÷ 全部可續約到期件數。domain.py Definition 經 service.py _description 傳到 AnalyticsComparison.tsx。 | test_expiry_units 兩筆明細及 1/2 正確，公式仍寫「完成有效續約客戶 ÷ 到期可續約客戶」，分母仍寫「到期且可續約客戶」。待 Supervisor 核對並擴充原卡 write_scopes 至 apps/api/src/modules/analytics/domain.py。未改共享畫面或繞過定義。 |
+
+續約檔在 `232bf6e9f2c2af2357d3c0585d45c24de334fb44` 退出 1，32 通過、1 失敗、0 略過。唯一失敗是上述件數標示。原順序、時區、矛盾、截止、隔租戶、零樣本、重播及不同權益均通過。
+
+其餘三組使用同一產品碼（14257916 至 232bf6e9 僅補續約檔的 preview 測試）。既有 analytics 180、QA 22、CRM 2 通過，各退出 0、0 失敗、0 略過。analytics 與 QA 各有一則 Starlette TestClient 的 httpx 棄用警告。git diff --check 通過。無 migration、契約或 CRM 修改。未執行 PG、瀏覽器及外部驗收。待修復件數標示並重跑後，再交同 SHA 獨審與 CI，保留原卡 W02。
