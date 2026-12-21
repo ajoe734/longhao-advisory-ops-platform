@@ -27,12 +27,18 @@ await cp(fileURLToPath(new URL("src", admin)), join(root, "src"), { recursive: t
 await symlink(fileURLToPath(new URL("node_modules", admin)), join(root, "node_modules"), "dir");
 const patch = fileURLToPath(new URL("../../project/ux-v5-evidence/UX5-BONUS/payout-batch-host.patch", import.meta.url));
 
+// Both runs execute the same assertions. Only the source tree changes.
+const baseline = process.env.PAYOUT_BASELINE === "1";
+assert.equal(execFileSync("git", ["hash-object", join(root, "src/features/commissions/PayoutPanel.tsx")],
+  { encoding: "utf8" }).trim(), "bd0bb4863de6f1a6240a39498dc01556cb5eaafc");
+await cp(fileURLToPath(new URL("package.json", admin)), join(root, "package.json"));
+
 async function bundle(name) {
   const [result] = await build({
     root, cacheDir: join(tree, "cache-" + name), configFile: false, logLevel: "error",
     build: {
       write: false,
-      lib: { entry: "src/features/commissions/PayoutPanel.tsx", formats: ["cjs"] },
+      lib: { entry: "src/features/commissions/index.ts", formats: ["cjs"] },
       rolldownOptions: { external: ["react", "react/jsx-runtime"] },
     },
   });
@@ -41,14 +47,15 @@ async function bundle(name) {
   return mod.exports;
 }
 
-const { PayoutPanel: Before } = await bundle("before");
 const git = args => execFileSync("git", ["apply", ...args, patch], {
   cwd: tree, env: { PATH: process.env.PATH, GIT_CEILING_DIRECTORIES: tmpdir() },
 });
 assert.match(git(["--numstat"]).toString(), /^\d+\s+\d+\tapps\/admin\/src\/features\/commissions\/PayoutPanel\.tsx\n$/);
-git(["--check"]);
-git([]);
-const { PayoutPanel: After } = await bundle("after");
+if (!baseline) {
+  git(["--check", "--whitespace=error"]);
+  git(["--whitespace=error"]);
+}
+const { CommissionWorkbench, FetchM12Api } = await bundle(baseline ? "before" : "after");
 
 const uuid = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const A = {
@@ -62,9 +69,11 @@ const B = {
   ...A, id: uuid(2), version: 8, run_ids: [uuid(12)],
   total: { amount: "200", currency: "TWD" }, control_sha256: "b".repeat(64),
 };
-const response = value => ({ value, etag: '"' + value.version + '"', replayed: false });
-const find = selector => document.querySelector(selector);
-const button = name => [...document.querySelectorAll("button")].find(b => b.textContent === name);
+const response = (value, etag = '"' + value.version + '"') => Response.json(value, { headers: { ETag: etag } });
+const approved = { ...A, state: "approved", version: 4, allowed_actions: [] };
+const panel = () => document.querySelector('[aria-labelledby="m12-payout-title"]');
+const find = selector => panel().querySelector(selector);
+const button = name => [...panel().querySelectorAll("button")].find(b => b.textContent === name);
 const form = () => find('form[aria-label="核定發放批次"]');
 const query = () => find(".m12-inline-query input");
 const screen = () => ({
@@ -80,33 +89,40 @@ function enter(input, value) {
   });
 }
 
-function mount(t, Component) {
-  const reads = [], commands = [], keys = new Set();
-  const api = {
-    getCommissionPayoutBatch(id) {
+function mount(t) {
+  const reads = [], commands = [], unexpected = [];
+  const random = t.mock.method(globalThis.crypto, "getRandomValues");
+  const url = "/api/v1/commissions/payout-batches/";
+  function session() {
+    const api = new FetchM12Api("/api/v1", (path, init) => {
       const gate = Promise.withResolvers();
-      reads.push({ id, gate });
+      if (!init.method && path.startsWith(url)) {
+        reads.push({ path, gate });
+      } else if (init.method === "POST" && path.startsWith(url) && path.endsWith("/approval")) {
+        const { "If-Match": etag, "Idempotency-Key": key } = init.headers;
+        commands.push({ path, etag, body: JSON.parse(init.body), key, gate });
+      } else {
+        unexpected.push({ path, method: init.method });
+      }
       return gate.promise;
-    },
-    approveCommissionPayoutBatch(id, etag, body, key) {
-      const gate = Promise.withResolvers();
-      keys.add(key);
-      commands.push({ id, etag, body: { ...body }, key, gate });
-      return gate.promise;
-    },
-  };
-  const root = createRoot(find("main"));
-  act(() => root.render(createElement(Component, { api })));
-  t.after(() => act(() => root.unmount()));
+    });
+    act(() => root.render(createElement(CommissionWorkbench, { api })));
+  }
+  const root = createRoot(document.querySelector("main"));
+  session();
+  t.after(() => {
+    act(() => root.unmount());
+    assert.deepEqual(unexpected, []);
+  });
 
-  function start(batch) {
+  function start(batch, trigger = "查詢") {
     const count = reads.length;
-    enter(query(), batch.id);
-    act(() => button("查詢").click());
+    if (trigger === "查詢") enter(query(), batch.id);
+    act(() => button(trigger).click());
     assert.equal(reads.length, count + 1);
-    assert.equal(reads[count].id, batch.id);
+    assert.equal(reads[count].path, url + batch.id);
     return {
-      finish: () => act(async () => { reads[count].gate.resolve(response(batch)); }),
+      finish: (value = batch, etag) => act(async () => { reads[count].gate.resolve(response(value, etag)); }),
       fail: () => act(async () => { reads[count].gate.reject(new Error("synthetic network failure")); }),
     };
   }
@@ -114,141 +130,45 @@ function mount(t, Component) {
   async function open(decision = "approve") {
     await start(A).finish();
     assert.deepEqual(screen(), ready(A));
+    confirm(decision, "CHECK_A");
+  }
+
+  function confirm(decision, reason) {
     act(() => button("開始核定").click());
     const select = form().querySelector("select");
+    assert.equal(select.value, "approve");
+    assert.equal(form().querySelector("input").value, "");
     act(() => {
       select.value = decision;
       select.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
-    enter(form().querySelector("input"), "CHECK_A");
+    enter(form().querySelector("input"), reason);
     assert.equal(select.value, decision);
-    assert.equal(form().querySelector("input").value, "CHECK_A");
+    assert.equal(form().querySelector("input").value, reason);
     assert.equal(button("送出").disabled, false);
   }
 
   function check(expected) {
-    const actual = commands.map(({ id, etag, body }) => ({ id, etag, body }));
-    t.diagnostic(JSON.stringify({ screen: screen(), count: actual.length, distinctKeys: keys.size, actual }));
+    const actual = commands.map(({ path, etag, body }) => ({ path, etag, body }));
+    const keys = new Set(commands.map(command => command.key));
+    const generated = random.mock.calls.filter(call => call.arguments[0].length === 16).length;
+    t.diagnostic(JSON.stringify({ screen: screen(), generated, distinctKeys: keys.size, actual }));
     assert.deepEqual(actual, expected);
+    assert.equal(keys.size, expected.length);
+    assert.equal(generated, expected.length);
     for (const { key } of commands) assert.match(key, /^m12-[0-9a-f]{32}$/);
   }
-  return { start, open, check, commands };
+  return { start, open, confirm, check, commands, session };
 }
 
-const approvalOnA = { id: A.id, etag: '"3"', body: { decision: "approve", reason_code: "CHECK_A" } };
+const approvalOnA = {
+  path: "/api/v1/commissions/payout-batches/" + A.id + "/approval",
+  etag: '"3"', body: { decision: "approve", reason_code: "CHECK_A" },
+};
 const submit = () => button("送出").click();
 
-// --- Baseline: the unpatched production component reproduces the DEV-4 findings. ---
-
-test("before: finding 1 — B finishes first, late A replaces B (bug)", async t => {
-  const { start } = mount(t, Before);
-  const a = start(A), b = start(B);
-  await b.finish();
-  assert.deepEqual(screen(), ready(B));
-  await a.finish();
-  assert.deepEqual(screen(), ready(A), "unpatched panel lets the late A response overwrite B");
-});
-
-test("before: finding 2 — A finishes first, intermediate screen leaks A instead of staying pending", async t => {
-  const { start } = mount(t, Before);
-  const a = start(A), b = start(B);
-  await a.finish();
-  const intermediate = screen();
-  await b.finish();
-  assert.deepEqual(screen(), ready(B));
-  assert.deepEqual(intermediate, ready(A), "unpatched panel shows A mid-flight though B was requested last");
-});
-
-test("before: finding 3 — late A failure after B success hides B behind an error", async t => {
-  const { start } = mount(t, Before);
-  const a = start(A), b = start(B);
-  await b.finish();
-  assert.deepEqual(screen(), ready(B));
-  await a.fail();
-  const after = screen();
-  assert.equal(after.alert, "失敗：ui_unexpected_error（unknown）");
-  assert.equal(after.id, undefined, "B's result is wiped by the late A rejection");
-});
-
-test("before: control — no approval action on initial read", async t => {
-  const { start, check } = mount(t, Before);
-  await start({ ...A, allowed_actions: [] }).finish();
-  assert.deepEqual(screen(), ready(A));
-  assert.equal(button("開始核定"), undefined);
-  assert.equal(form(), null);
-  check([]);
-});
-
-test("before: control — cancel sends nothing", async t => {
-  const { open, check } = mount(t, Before);
-  await open();
-  act(() => button("取消").click());
-  assert.equal(form(), null);
-  assert.deepEqual(screen(), ready(A));
-  check([]);
-});
-
-test("before: control — single approval of A", async t => {
-  const { open, check, commands } = mount(t, Before);
-  await open();
-  act(submit);
-  check([approvalOnA]);
-  await act(async () => {
-    commands[0].gate.resolve(response({ ...A, state: "approved", version: 4, allowed_actions: [] }));
-  });
-  assert.equal(form(), null);
-  assert.deepEqual(screen(), ready(A));
-  assert.match(document.body.textContent, /批次已核准/);
-  check([approvalOnA]);
-});
-
-test("before: finding 7 — A rejection form leaks onto B after switching query (bug)", async t => {
-  const { start, open, check } = mount(t, Before);
-  await open("reject");
-  await start(B).finish();
-  assert.deepEqual(screen(), ready(B));
-  assert.equal(form().querySelector("select").value, "reject");
-  assert.equal(form().querySelector("input").value, "CHECK_A");
-  act(submit);
-  check([{ id: B.id, etag: '"8"', body: { decision: "reject", reason_code: "CHECK_A" } }]);
-});
-
-test("before: finding 8 — stale form authorizes a batch without allowed_actions (bug)", async t => {
-  const { start, open, check } = mount(t, Before);
-  await open();
-  await start({ ...B, allowed_actions: [] }).finish();
-  assert.deepEqual(screen(), ready(B));
-  assert.equal(button("開始核定"), undefined);
-  assert.notEqual(form(), null, "stale decision form keeps rendering over the unauthorized batch");
-  act(submit);
-  check([{ id: B.id, etag: '"8"', body: { decision: "approve", reason_code: "CHECK_A" } }]);
-});
-
-test("before: finding 9 — synchronous double submit sends two commands (bug)", async t => {
-  const { open, check } = mount(t, Before);
-  await open();
-  const send = button("送出");
-  act(() => {
-    send.click();
-    send.click();
-  });
-  check([approvalOnA, approvalOnA]);
-});
-
-test("before: finding 10 — re-entry while processing sends a second command (bug)", async t => {
-  const { open, check } = mount(t, Before);
-  await open();
-  act(submit);
-  assert.match(screen().status, /處理中/);
-  check([approvalOnA]);
-  if (form()) act(submit);
-  check([approvalOnA, approvalOnA]);
-});
-
-// --- Patched: the isolated copy with payout-batch-host.patch applied closes every finding. ---
-
-test("after: B finishes first, late A must not replace B", async t => {
-  const { start } = mount(t, After);
+test("DEV-4 B finishes first, late A must not replace B", async t => {
+  const { start } = mount(t);
   const a = start(A), b = start(B);
   await b.finish();
   assert.deepEqual(screen(), ready(B));
@@ -256,8 +176,8 @@ test("after: B finishes first, late A must not replace B", async t => {
   assert.deepEqual(screen(), ready(B));
 });
 
-test("after: A finishes first, B must stay pending until B completes", async t => {
-  const { start } = mount(t, After);
+test("DEV-4 A finishes first, B must stay pending until B completes", async t => {
+  const { start } = mount(t);
   const a = start(A), b = start(B);
   await a.finish();
   const intermediate = screen();
@@ -266,8 +186,8 @@ test("after: A finishes first, B must stay pending until B completes", async t =
   assert.deepEqual(intermediate, { ...ready(B), id: undefined, status: "載入中…" });
 });
 
-test("after: late A failure must not hide B", async t => {
-  const { start } = mount(t, After);
+test("DEV-4 late A failure must not hide B", async t => {
+  const { start } = mount(t);
   const a = start(A), b = start(B);
   await b.finish();
   assert.deepEqual(screen(), ready(B));
@@ -275,61 +195,68 @@ test("after: late A failure must not hide B", async t => {
   assert.deepEqual(screen(), ready(B));
 });
 
-test("after: control — no approval action on initial read", async t => {
-  const { start, check } = mount(t, After);
+test("DEV-4 control — no approval action on initial read", async t => {
+  const { start, check } = mount(t);
   await start({ ...A, allowed_actions: [] }).finish();
   assert.deepEqual(screen(), ready(A));
-  assert.equal(button("開始核定"), undefined);
-  assert.equal(form(), null);
+  assert.ok(!button("開始核定"), "approval must be unavailable");
+  assert.ok(!form(), "decision form must be closed");
   check([]);
 });
 
-test("after: control — cancel sends nothing", async t => {
-  const { open, check } = mount(t, After);
+test("DEV-4 control — cancel sends nothing", async t => {
+  const { open, check } = mount(t);
   await open();
   act(() => button("取消").click());
-  assert.equal(form(), null);
+  assert.ok(!form(), "decision form must be closed");
   assert.deepEqual(screen(), ready(A));
   check([]);
 });
 
-test("after: control — single approval of A", async t => {
-  const { open, check, commands } = mount(t, After);
+test("DEV-4 control — single approval of A", async t => {
+  const { open, check, commands } = mount(t);
   await open();
   act(submit);
   check([approvalOnA]);
   await act(async () => {
-    commands[0].gate.resolve(response({ ...A, state: "approved", version: 4, allowed_actions: [] }));
+    commands[0].gate.resolve(response(approved));
   });
-  assert.equal(form(), null);
+  assert.ok(!form(), "decision form must be closed");
   assert.deepEqual(screen(), ready(A));
   assert.match(document.body.textContent, /批次已核准/);
   check([approvalOnA]);
 });
 
-test("after: A rejection must not transfer to B", async t => {
-  const { start, open, check } = mount(t, After);
+test("DEV-4 A rejection must not transfer to B", async t => {
+  const { start, open, confirm, check } = mount(t);
   await open("reject");
   await start(B).finish();
   assert.deepEqual(screen(), ready(B));
-  assert.equal(form().querySelector("select").value, "reject");
-  assert.equal(form().querySelector("input").value, "CHECK_A");
+  // DEV-4 allowed a genuinely pinned A form. This patch explicitly revokes it instead.
+  if (form()) act(submit);
+  check([]);
+  assert.ok(!form(), "decision form must be closed");
+  confirm("approve", "CHECK_B");
+  assert.ok(form().textContent.includes(B.id));
+  assert.match(form().textContent, /版本 8/);
   act(submit);
-  check([{ id: A.id, etag: '"3"', body: { decision: "reject", reason_code: "CHECK_A" } }]);
+  check([{ path: "/api/v1/commissions/payout-batches/" + B.id + "/approval",
+    etag: '"8"', body: { decision: "approve", reason_code: "CHECK_B" } }]);
 });
 
-test("after: A form must not authorize B without allowed_actions", async t => {
-  const { start, open, check } = mount(t, After);
+test("DEV-4 A form must not authorize B without allowed_actions", async t => {
+  const { start, open, check } = mount(t);
   await open();
   await start({ ...B, allowed_actions: [] }).finish();
   assert.deepEqual(screen(), ready(B));
-  assert.equal(button("開始核定"), undefined);
+  assert.ok(!button("開始核定"), "approval must be unavailable");
   if (form()) act(submit);
   check([]);
+  assert.ok(!form(), "decision form must be closed");
 });
 
-test("after: synchronous double submit before React commits", async t => {
-  const { open, check } = mount(t, After);
+test("DEV-4 synchronous double submit before React commits", async t => {
+  const { open, check } = mount(t);
   await open();
   const send = button("送出");
   act(() => {
@@ -339,12 +266,15 @@ test("after: synchronous double submit before React commits", async t => {
   check([approvalOnA]);
 });
 
-test("after: processing blocks re-entry while the first command is unresolved", async t => {
-  const { open, check } = mount(t, After);
+test("DEV-4 processing blocks re-entry while the first command is unresolved", async t => {
+  const { open, check } = mount(t);
   await open();
   act(submit);
   assert.match(screen().status, /處理中/);
   check([approvalOnA]);
-  if (form()) act(submit);
+  act(submit);
+  check([approvalOnA]);
+  assert.equal(button("送出").disabled, true);
+  act(() => form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
   check([approvalOnA]);
 });
