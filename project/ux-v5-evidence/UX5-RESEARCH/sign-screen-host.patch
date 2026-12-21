@@ -1,0 +1,170 @@
+--- a/apps/admin/src/screens/research.tsx
++++ b/apps/admin/src/screens/research.tsx
+@@ -5,3 +5,3 @@
+ import { useCandidateDecisions } from "./candidateDecisions";
+-import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
++import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+ import { DecisionInbox, DecisionReviewOrigin } from "../features/decision/DecisionInbox";
+@@ -14,2 +14,4 @@
+ import type { ReportVersion, ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
++import { SignatureRequestUnknown, type Versioned } from "../features/report_signature/api";
++import { SigningPreviewSession, type SigningContext, type SigningReview } from "../features/report_signature/signingPreviewSession";
+ import type { SigningCredential } from "../features/report_signature/SignatureConfirmation";
+@@ -312,27 +314,126 @@
+ export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
+-  const id = routeParam(path.replace(/\/sign$/, "/sign"), template);
+-  const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
++  const id = routeParam(path, template);
++  const actorId = identity?.actor_id;
++  const signerDisplayName = identity?.label ?? "未登入";
++  const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher, identity, actorId, signerDisplayName]);
++  const [revision, setRevision] = useState(0);
++  const request = useMemo(() => ({ api, id, revision }), [api, id, revision]);
++  const [page, setPage] = useState<{
++    request: typeof request;
++    state: M07View<ReportVersion>;
++    reviewed?: Versioned<ReportVersion>;
++  }>();
++  const state: M07View<ReportVersion> = page?.request === request ? page.state : { kind: "loading" };
++  const reviewed = state.kind === "ready" ? page?.reviewed : undefined;
+   const [credentialId, setCredentialId] = useState("");
+   const [error, setError] = useState<string | null>(null);
+-  const [state, reload] = useViewState<M07View<ReportVersion>>(
+-    () => id ? api.getReportVersion(id).then((result) => ({ kind: "ready" as const, value: result.value }))
+-      .catch((failure) => m07Failed<ReportVersion>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
+-    { kind: "loading" }, [api, id],
+-  );
++  const [review, setReview] = useState<SigningReview | null>(null);
++  const [pending, setPending] = useState(false);
++  const [unknown, setUnknown] = useState(false);
++  const live = useRef<SigningContext | null>(null);
++  const [session] = useState(() => new SigningPreviewSession(() => live.current));
++  const active = useRef<typeof request | null>(null);
++
++  function resetConsent() {
++    session.invalidate();
++    setReview(null);
++    setError(null);
++  }
++  function reload() {
++    resetConsent();
++    active.current = null;
++    setRevision(n => n + 1);
++  }
++
++  useLayoutEffect(() => {
++    active.current = request;
++    setPending(false);
++    setUnknown(false);
++    setError(null);
++    let cancelled = false;
++    if (id && actorId) {
++      api.getReportVersion(id).then(result => {
++        if (cancelled) return;
++        setPage({ request, reviewed: result, state: { kind: "ready", value: result.value } });
++      }, failure => {
++        if (!cancelled) setPage({ request, state: m07Failed(failure) });
++      });
++    } else {
++      setPage({ request, state: { kind: "denied" } });
++    }
++    return () => {
++      cancelled = true;
++      active.current = null;
++    };
++  }, [request, api, id, actorId]);
++
++  // Compare nested evidence even when a caller retains the same object.
++  const snapshot = JSON.stringify(reviewed);
++  useLayoutEffect(() => {
++    setReview(null);
++    if (!reviewed || !id || !actorId || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(credentialId)) return;
++    const context = { api, actorId, signerDisplayName, credentialId, reportVersionId: id, reviewed };
++    live.current = context;
++    let timer: ReturnType<typeof setTimeout>;
++    function expire() {
++      const remaining = Date.parse(context.reviewed.value.valid_until) - Date.now();
++      if (remaining > 0) {
++        timer = setTimeout(expire, Math.min(remaining, 2_147_483_647));
++      } else {
++        session.invalidate();
++        setReview(null);
++      }
++    }
++    expire();
++    session.preview().then(result => {
++      if (live.current === context && result) setReview(result);
++    }, failure => {
++      if (live.current !== context) return;
++      const failed = m07Failed(failure, reviewed.value);
++      if (failed.kind === "conflict" || failed.kind === "denied") setPage({ request, state: failed });
++      else setError(describe(failure));
++    });
++    return () => {
++      clearTimeout(timer);
++      live.current = null;
++      session.invalidate();
++    };
++  }, [session, request, api, actorId, signerDisplayName, id, reviewed, snapshot, credentialId]);
++
+   if (!id) return <IdLookup label="報告版本 ID" base="/report-versions" hint="網址格式為 /report-versions/{id}/sign。" />;
+   const signer: SigningCredential = {
+-    signerDisplayName: identity?.label ?? "未登入", credentialId: credentialId || "（請輸入資格憑證 ID）",
+-    qualificationStatus: credentialId ? "qualified" : "unknown",
++    signerDisplayName, credentialId: credentialId || "（請輸入資格憑證 ID）",
++    qualificationStatus: !pending && !unknown && review?.qualification === "valid" ? "qualified" : "unknown",
+   };
+   const sign = async () => {
+-    try {
+-      const current = await api.getReportVersion(id);
+-      const value = current.value as unknown as { report_content_sha256: string; bundle_manifest_sha256: string; required_review_ids?: string[] };
+-      await api.requestSignature(id, current.etag, {
+-        report_content_sha256: value.report_content_sha256, bundle_manifest_sha256: value.bundle_manifest_sha256,
+-        credential_id: credentialId, required_review_ids: value.required_review_ids ?? [], signing_intent_confirmed: true,
+-      }, idempotencyKey("request_analyst_signature"));
+-      setError(null);
+-      reload();
+-    } catch (failure) { setError(describe(failure)); }
++    if (!review || !reviewed || active.current !== request || pending || unknown) return;
++    setPending(true);
++    setReview(null);
++    try {
++      await review.submit(true, idempotencyKey("request_analyst_signature"));
++      if (active.current === request) reload();
++    } catch (failure) {
++      if (active.current !== request) return;
++      setPending(false);
++      const failed = m07Failed(failure, reviewed.value);
++      if (failed.kind === "conflict" || failed.kind === "denied") setPage({ request, state: failed });
++      else {
++        setUnknown(failure instanceof SignatureRequestUnknown);
++        setError(describe(failure));
++      }
++    }
++  };
++  const recover = async () => {
++    setPending(true);
++    try {
++      const result = await api.recoverSignatureRequest(id);
++      if (active.current !== request) return;
++      if (result && (result.state === "waiting" || result.state === "unknown")) {
++        setError("原筆簽署尚待確認，請稍後再查。");
++      } else reload();
++    } catch (failure) {
++      if (active.current === request) setError(describe(failure));
++    } finally {
++      if (active.current === request) setPending(false);
++    }
+   };
+@@ -342,3 +443,10 @@
+       {state.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(state.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
+-      <section className="panel"><label>資格憑證 ID<input value={credentialId} onChange={(event) => setCredentialId(event.target.value)} /></label></section>
++      <section className="panel">
++        <label>資格憑證 ID<input value={credentialId} disabled={pending || unknown} onChange={event => {
++          resetConsent();
++          setCredentialId(event.target.value);
++        }} /></label>
++        {unknown ? <button disabled={pending} onClick={recover}>查詢原筆簽署</button>
++          : state.kind === "ready" && <button disabled={pending} onClick={reload}>重載版本</button>}
++      </section>
+       <ActionError error={error} />
