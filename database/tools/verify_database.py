@@ -48,6 +48,56 @@ BEGIN
 END $$;
 """
 
+AUDIT_SCHEMA_SQL = """
+DO $$
+DECLARE
+    relation regclass;
+    expected_fks integer;
+    mutable boolean;
+BEGIN
+    IF NOT has_schema_privilege('longhao_m14','internal_audit','USAGE')
+       OR has_schema_privilege('longhao_m14','internal_audit','CREATE')
+       OR has_any_column_privilege('longhao_m14','core.audit_event','SELECT') THEN
+        RAISE EXCEPTION 'unexpected UC-20 schema or audit chain access';
+    END IF;
+    FOR relation, expected_fks IN
+        SELECT ('internal_audit.' || tab)::regclass, n FROM (VALUES
+            ('plan',3), ('scope',1), ('sample',3), ('record',4),
+            ('population',3), ('selection',1), ('sample_capture',2), ('sample_lock',4)
+        ) AS expected(tab,n)
+    LOOP
+        mutable := relation = 'internal_audit.plan'::regclass;
+        IF NOT EXISTS (SELECT FROM pg_class WHERE oid=relation AND relrowsecurity AND relforcerowsecurity)
+           OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=relation AND polname='tenant_isolation'
+                          AND polqual IS NOT NULL AND polwithcheck IS NOT NULL) THEN
+            RAISE EXCEPTION 'missing UC-20 tenant isolation on %', relation;
+        END IF;
+        IF (SELECT count(*) FROM pg_constraint WHERE conrelid=relation AND contype='f' AND convalidated)
+              <> expected_fks
+           OR (mutable AND NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=relation AND tgenabled='O'
+                                       AND tgfoid='core.touch_version()'::regprocedure))
+           OR (NOT mutable AND (SELECT count(*) FROM pg_trigger WHERE tgrelid=relation AND tgenabled='O'
+                                AND tgname IN ('immutable_evidence','no_truncate')
+                                AND tgfoid='core.reject_evidence_mutation()'::regprocedure) <> 2) THEN
+            RAISE EXCEPTION 'missing UC-20 evidence constraints on %', relation;
+        END IF;
+        IF NOT has_table_privilege('longhao_m14',relation,'SELECT')
+           OR NOT has_table_privilege('longhao_m14',relation,'INSERT')
+           OR has_table_privilege('longhao_m14',relation,'UPDATE') <> mutable
+           OR has_any_column_privilege('longhao_m14',relation,'UPDATE') <> mutable
+           OR has_table_privilege('longhao_m14',relation,'DELETE,TRUNCATE,REFERENCES,TRIGGER')
+           OR EXISTS (SELECT FROM pg_roles
+                      WHERE rolname ~ '^longhao_(m[0-9]{2}|tenant_access|audit|aml_audit)$'
+                        AND rolname <> 'longhao_m14'
+                        AND (has_schema_privilege(oid,'internal_audit','USAGE,CREATE')
+                             OR has_any_column_privilege(oid,relation,'SELECT,INSERT,UPDATE,REFERENCES')
+                             OR has_table_privilege(oid,relation,'DELETE,TRUNCATE,TRIGGER'))) THEN
+            RAISE EXCEPTION 'unexpected UC-20 grants on %', relation;
+        END IF;
+    END LOOP;
+END $$;
+"""
+
 WIRE_SQL="""SELECT jsonb_build_object(
  'event_id',event_id,'event_type',event_type,'schema_version',schema_version,
  'tenant_id',tenant_id,'producer',producer,'aggregate_type',aggregate_type,
@@ -115,6 +165,7 @@ def main():
                 result['files'].append({'path':str(file.relative_to(ROOT.parent)),'sha256':hashlib.sha256(text.encode()).hexdigest(),'assertions':passed,'status':'passed'})
                 print(f'PASS {file.relative_to(ROOT.parent)} ({passed} assertions)')
             execute(COMPLIANCE_SCHEMA_SQL)
+            execute(AUDIT_SCHEMA_SQL)
             wire_out=execute("SELECT encode(convert_to(envelope::text,'UTF8'),'hex') AS wire_hex FROM ("+WIRE_SQL+") q;")
             wire_match=re.search(r'wire_hex = "([0-9a-f]+)"',wire_out)
             if not wire_match:raise RuntimeError('persisted outbox wire row missing')
@@ -142,16 +193,24 @@ def main():
                     result['files'].append({'path':str(file.relative_to(ROOT.parent)),'sha256':hashlib.sha256(text.encode()).hexdigest(),'assertions':passed,'status':'passed'})
                     print(f'PASS {file.relative_to(ROOT.parent)} ({passed} assertions)')
                 conn.execute(COMPLIANCE_SCHEMA_SQL)
+                conn.execute(AUDIT_SCHEMA_SQL)
                 with conn.transaction():
                     conn.execute("SET LOCAL ROLE longhao_m14")
                     if not conn.execute("SELECT row_security_active('compliance.command_revision')").fetchone()[0]:
                         raise RuntimeError('UC-18 RLS inactive for M14')
+                    if not conn.execute("""
+                        SELECT count(*) = 8 AND bool_and(row_security_active(oid))
+                        FROM pg_class WHERE relnamespace='internal_audit'::regnamespace AND relkind='r'
+                    """).fetchone()[0]:
+                        raise RuntimeError('UC-20 RLS inactive for M14')
                 result['compliance_m14_rls_active']='passed'
+                result['audit_m14_rls_active']='passed'
                 stored=conn.execute(WIRE_SQL).fetchone()
                 if not stored:raise RuntimeError('persisted outbox row missing')
                 validate_persisted_event(stored[0],result)
             result['rls_execution']='passed'
         result['compliance_schema_metadata']='passed'
+        result['audit_schema_metadata']='passed'
         result['status']='passed'
         result['assertions_passed']=sum(f['assertions'] for f in result['files'])
         if a.report:
