@@ -25,7 +25,13 @@ def _iso(value: datetime | None) -> str | None:
     # reinterpret it in the host's local timezone instead of failing closed.
     if value is None or value.utcoffset() is None:
         return None
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except OverflowError:
+        # The source's instant is real but its UTC equivalent falls outside
+        # datetime's representable range; withhold it like any other
+        # unavailable timestamp instead of aborting the whole read.
+        return None
 
 
 def _correction_kind(revisions: tuple) -> str | None:
@@ -35,10 +41,15 @@ def _correction_kind(revisions: tuple) -> str | None:
     directly — a cancelled fill's id embedded in that text must not leak."""
     if len(revisions) < 2:
         return None
-    current, previous = revisions[-1].evidence, revisions[-2].evidence
-    if set(current.cancelled_fill_ids) - set(previous.cancelled_fill_ids):
+    current, previous = revisions[-1], revisions[-2]
+    if set(current.evidence.cancelled_fill_ids) - set(previous.evidence.cancelled_fill_ids):
         return "fill_cancelled"
-    if previous.period != current.period:
+    # outcomes.py's active_fills is already deduped per version; comparing
+    # as sets ignores ordering so a dealing change is never mistaken for a
+    # pure valuation correction just because the source restated fills in a
+    # different order.
+    if (frozenset(current.active_fills) == frozenset(previous.active_fills)
+            and previous.evidence.period != current.evidence.period):
         return "valuation_adjusted"
     return "other"
 

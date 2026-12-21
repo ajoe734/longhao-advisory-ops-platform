@@ -264,16 +264,154 @@ git diff --check
 外部 provider；未啟動本機服務（依本 VM 限制）。退修前同 SHA 的 hosted CI
 結果由 GitHub bus 另記，不在本機覆蓋範圍。
 
+## 第三輪：Codex 第二輪獨審退修（PR #409，base `74193271`，candidate `893e2985`，generation `08f106de7316497681ceec4506d7a230`）
+
+首輪 `9a81d80d` 的 F1（原始識別碼外流）／F2（naive 時區套用主機時間）在本輪
+審查確認已消除。Codex 以正式入口（`case`／`Statements`、`view_of(case,
+purpose=purpose)`，`service` 與 `internal_business_analysis` 各自獨立
+`ExecutionAccess`）重現以下兩項，均只落在本卡既有唯讀投影層
+（`execution_view.py`），未要求也未觸碰 `service.py:414-419`、`outcomes.py`
+的既有授權／判讀或公開契約；`outcomes.py` 不在本卡 `write_scopes`。
+
+### F3（中）：`_correction_kind` 未檢查成交是否改變即先比對 `period`
+
+退修前 `execution_view.py`（candidate `893e2985`）第 38-43、51-53 行的
+`_correction_kind` 只比對 `cancelled_fill_ids` 的新增撤銷，其餘情形一律落到
+「`period` 是否變動」分支，從未檢查成交集合本身是否改變；契約提案限定
+`valuation_adjusted` 為「成交未變、僅 `period` 變動」。
+
+以下在 base `74193271` 對 candidate `893e2985` 的 `execution_view.project`
+實跑（先用 `git show 893e2985:…/execution_view.py` 暫換本機檔案，驗證後以
+`diff` 核對已還原為本候選修正版，`outcomes.py`／`service.py` 全程未被此
+驗證步驟觸碰），`exit 1`（反例重現）：
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -q --tb=line \
+  tests/modules/member_portfolio/test_ux5_execution_view.py -k \
+  "mixed_fill_and_valuation or adding_the_first_dealing_fill or period_end_overflowing"
+```
+
+- `test_mixed_fill_and_valuation_change_is_other_not_valuation_adjusted`
+  （`service`／`internal_business_analysis` 各一）：`f=r.fills[0]`、
+  `late=MemberFill(uuid4(), f.executed_at)`，`v2` 在無撤銷的情況下新增
+  `late`（`fills=(f, late)`）並同時把 `period.costs_minor` 改為 `200`，
+  損益 `700->600`、差額 `-100`。candidate `893e2985` 判為
+  `valuation_adjusted`（`AssertionError: assert 'valuation_adjusted' ==
+  'other'`），正確值應為 `other`（成交集合已變）。
+- `test_adding_the_first_dealing_fill_is_other_not_valuation_adjusted`
+  （兩用途各一）：`v1` 無成交、`costs_minor=0`，`v2` 補回原始成交並把
+  `costs_minor` 改為 `100`，`verified_execution` 由 `None`（未知）翻轉為
+  `True`。candidate `893e2985` 同樣誤判為 `valuation_adjusted`。
+
+修正：`execution_view.py` 的 `_correction_kind` 改先比對
+`frozenset(current.active_fills) == frozenset(previous.active_fills)`（讀
+`outcomes.py` 已產出、`_history` 逐版去重後的 `AssessedRevision.active_fills`，
+不新增查詢或判讀路徑），兩版成交集合相同時才進一步比對 `period`；否則（成交
+集合有變，或兩者皆非但確有更正）一律分類為 `other`；`fill_cancelled` 的
+撤銷優先權不變。另補 3 項邊界回歸：`test_only_adding_a_fill_without_a_
+valuation_change_is_other`（純新增成交、`period` 未變，仍須判 `other`，
+不可因 `period` 相同而落回 `valuation_adjusted`）、
+`test_duplicate_fill_entries_still_match_prior_version_for_classification`
+（同一成交在新版重複列出兩次，經 `outcomes.py` 既有去重後與前版集合相同，
+應仍判 `valuation_adjusted`，確認比對口徑是「去重後集合」而非原始序列）、
+`test_cancellation_takes_priority_over_a_concurrent_fill_addition`（同版
+既新增成交又撤銷既有成交，`fill_cancelled` 優先於 `other`）。
+
+舊／新結果：
+
+| 反例 | candidate `893e2985`（修正前） | 本候選（修正後） |
+| --- | --- | --- |
+| 新增成交＋估值同動（兩用途） | `correction_reason == 'valuation_adjusted'`（誤判） | `correction_reason == 'other'`，`net_profit_minor`/`change_minor` 為 `(600, -100)` 不變 |
+| 首次成交＋費用同動（兩用途） | `correction_reason == 'valuation_adjusted'`（誤判） | `correction_reason == 'other'`，`verified_execution is True` 不變 |
+| 純新增成交、`period` 未變 | 未測（退修前無此案例） | `correction_reason == 'other'` |
+| 同一成交重複列出兩次 | 未測 | `correction_reason == 'valuation_adjusted'`（去重後集合相同） |
+| 同版新增＋撤銷並存 | 未測 | `correction_reason == 'fill_cancelled'`（撤銷優先） |
+
+### F4（低）：`_iso` 對換算 UTC 會溢位的帶時區端點中斷整筆讀取
+
+退修前 `_iso`（candidate `893e2985`）對 `value.utcoffset() is not None`
+的端點直接呼叫 `.astimezone(timezone.utc)`，未預期該呼叫在源時刻貼近
+`datetime.max`／`datetime.min` 且帶負（或正）時區偏移、換算後超出
+`datetime` 可表示範圍時會拋 `OverflowError`，使整筆讀取中斷而非如其他
+缺值／缺時區情形一樣留白。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -q --tb=line \
+  tests/modules/member_portfolio/test_ux5_execution_view.py -k \
+  "period_end_overflowing or period_end_in_range"
+```
+
+- `test_period_end_overflowing_utc_conversion_withholds_as_null_not_raising`
+  （`service`／`internal_business_analysis` 各一）：
+  `end = datetime.fromisoformat("9999-12-31T23:59:59-05:00")`，
+  `c.read(purpose=purpose)` 本身正常得到 `current.gaps == ("period",)`、
+  `net_profit_minor is None`（`outcomes.py` 既有缺口判讀不受影響），但
+  `view_of(case, purpose=purpose)` 在 candidate `893e2985` 的 `_iso` 內
+  對該端點呼叫 `astimezone(timezone.utc)` 直接拋
+  `OverflowError: date value out of range`（兩用途皆如此，整筆讀取連同
+  `period_start`、其餘可讀欄位一併中斷，而非如預期僅該欄位留白）。
+
+修正：`_iso` 的 `astimezone` 呼叫改以 `try/except OverflowError` 包裹，
+溢位時回 `None`（與缺時區、缺值同一行為：只留白該欄位，不中斷整筆讀取，
+也不吞除 `OverflowError` 以外的其他業務例外）。另補
+`test_period_end_in_range_offset_still_converts_to_utc` 正例：同為
+`9999-12-31` 但偏移改為 `+08:00`（UTC 等效時刻為
+`9999-12-31T15:59:59Z`，在可表示範圍內），確認修正只攔截真正溢位的端點，
+不影響既有合法時區換算（與 F2 的 `+08:00` 正例同一精神，驗證修正未收窄
+既有合法輸入的行為）。
+
+舊／新結果：
+
+| 反例 | candidate `893e2985`（修正前） | 本候選（修正後） |
+| --- | --- | --- |
+| `period.end` 帶 `-05:00`、UTC 等效溢位（兩用途） | `OverflowError: date value out of range`（整筆讀取中斷） | `period_end is None`，`period` 缺口與 `net_profit_minor is None` 不變，其餘欄位正常輸出 |
+| 同日期帶 `+08:00`（UTC 等效在範圍內，正例） | 未測（退修前無此案例） | `period_end == '9999-12-31T15:59:59Z'`，正確轉換 |
+
+### 本輪完整回歸（F3／F4 修正後，同 PR head）
+
+```bash
+# A''：本卡投影 + 既有判讀測試（13 原有 + 6 新增 F3/F4 反例共 10 筆參數化案例 = 23；
+#      加 test_ux5_execution_outcomes.py 既有 12 = 35）
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short -ra \
+  tests/modules/member_portfolio/test_ux5_execution_view.py tests/modules/member_portfolio/test_ux5_execution_outcomes.py
+# B''：同 B'，零迴歸
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short -ra \
+  tests/modules/member_portfolio/ qa/test_ux_v4_member_portfolio.py tests/e2e/ux4_uat/test_bound_receipts.py
+# C''：同 C'，零迴歸（無 HTTP/UI 改動）
+node --test tests/modules/member_portfolio/ux5-authorization-recovery.test.mjs tests/modules/member_portfolio/ux5-report-evidence.test.mjs tests/modules/member_portfolio/ux5-source-draft-retention.test.mjs
+# D''：同 D'，本卡未動 OpenAPI/事件
+python3 -B scripts/validate_contracts.py
+# E''：本卡新增兩個檔案的空白／換行檢查
+git diff --check
+```
+
+- A''：`exit 0`，35 passed，0 failed，0 skipped（`test_ux5_execution_view.py`
+  單獨跑為 23 passed，較上輪 13 passed 增加本輪 6 個新測試函式展開的 10 筆
+  參數化案例；`test_ux5_execution_outcomes.py` 既有 12 passed 不變）。
+- B''：`exit 0`，58 passed（較上輪 48 passed 增加本輪 10 筆新案例；既有
+  48 項結果不變），0 failed，0 skipped，約 399 秒。同一則既有 httpx 棄用
+  警告，非本輪新增。
+- C''：`exit 0`，Node v22.23.5，121 passed，0 failed，0 skipped，約 15 秒，
+  與上輪計數一致，確認本輪未改 DOM 消費端或 HTTP。
+- D''：`exit 0`，14 模組、240 operations、407 schemas、64 event contracts、
+  447 正例及 475 反例，與上輪計數一致，本輪未改 OpenAPI／事件。
+- E''：`exit 0`，無空白或換行問題。
+
+未驗項與限制：僅驗合成來源與既有授權（同前兩輪），未跑正式 PG、瀏覽器或
+外部 provider；未啟動本機服務（依本 VM 限制）。退修前同 SHA 的 hosted CI
+結果由 GitHub bus 另記，不在本機覆蓋範圍。
+
 ## 接回範圍
 
 首輪改動為 `apps/api/src/modules/member_portfolio/{execution_view.py,service.py}`、
 本目錄新增測試、本文件，以及[契約與接線提案](../../../database/proposals/ux-v5/member/execution-outcomes-contract.md)
-的補記段落。本輪（Codex 第一次退修，F1／F2）只再改 `execution_view.py`、本目錄
-測試與上述契約文件的對應段落；`service.py:414-419` 的既有讀取路徑與
-`outcomes.py` 的既有授權／判讀邏輯本輪未改動（`outcomes.py` 本不在本卡
-`write_scopes`，F1 的分類已改在 `execution_view.py` 內僅讀既有
-`ExecutionOutcome.revisions` 推導，未新增查詢或路徑）。原卡 UX5-MEMBER
-保留 UC-09／UC-10 全流程、E2E、S09.1、S09.2、S10.1、S10.2 正式畫面／
-瀏覽器、外部提供者契約、目的與計算方法核定、資料保存、消費端整合及最終
-驗收。本機沒有正式來源、瀏覽器或外部驗收結果。未修改原卡、舊候選、共享
-產生器、既有公開回應、其他卡檔案或本專用工作區 `subscriptions` 草稿。
+的補記段落。Codex 兩輪退修（F1／F2，F3／F4）皆只再改 `execution_view.py`、
+本目錄測試與上述契約文件的對應段落；`service.py:414-419` 的既有讀取路徑與
+`outcomes.py` 的既有授權／判讀邏輯三輪皆未改動（`outcomes.py` 本不在本卡
+`write_scopes`，F1、F3 的分類皆改在 `execution_view.py` 內僅讀既有
+`ExecutionOutcome.revisions`／`AssessedRevision.active_fills` 推導，未新增
+查詢或路徑）。原卡 UX5-MEMBER 保留 UC-09／UC-10 全流程、E2E、S09.1、S09.2、
+S10.1、S10.2 正式畫面／瀏覽器、外部提供者契約、目的與計算方法核定、資料
+保存、消費端整合及最終驗收。本機沒有正式來源、瀏覽器或外部驗收結果。未
+修改原卡、舊候選、共享產生器、既有公開回應、其他卡檔案或本專用工作區
+`subscriptions` 草稿。

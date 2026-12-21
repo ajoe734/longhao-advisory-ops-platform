@@ -7,7 +7,7 @@ projection path: MemberPortfolioService.execution_outcome_view.
 """
 import json
 from dataclasses import asdict, replace
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -15,6 +15,7 @@ import pytest
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import PlatformError, utc_now
 from modules.member_portfolio import execution_view
+from modules.member_portfolio.ports import MemberFill
 from qa import test_ux_v4_member_portfolio as qa
 from qa.test_ux_v4_member_portfolio import scenario  # noqa: F401
 from test_ux5_execution_outcomes import Statements, case  # noqa: F401
@@ -246,3 +247,124 @@ def test_period_endpoints_convert_a_valid_non_utc_offset_to_utc(case):
     assert view["period_start"] == execution_view._iso(r.period.start)
     assert view["period_end"] == execution_view._iso(r.period.end)
     assert view["net_profit_minor"] == 700
+
+
+@pytest.mark.parametrize("purpose", ["service", "internal_business_analysis"])
+def test_mixed_fill_and_valuation_change_is_other_not_valuation_adjusted(case, purpose):
+    """Codex retest F3 (medium): a correction that both adds a dealing fill
+    and updates a period fact must not be classified as a pure valuation
+    correction for either purpose — a change in active fills takes priority
+    over diffing the period, and the free-text reason embedding the new
+    fill's id must not leak either way."""
+    p, r = case.provider, case.provider.original
+    f = r.fills[0]
+    late = MemberFill(uuid4(), f.executed_at)
+    v2 = replace(
+        r, version=2, previous_sha256=r.evidence_sha256, evidence_sha256="b" * 64,
+        observed_at=utc_now(), correction_reason=f"late fees {late.id}",
+        fills=(f, late), period=replace(r.period, costs_minor=200),
+    )
+    p.rows = (r, v2)
+    p.grant = replace(p.grant, id=uuid4(), purpose=purpose, head_version=2, head_sha256=v2.evidence_sha256)
+    view = view_of(case, purpose=purpose)
+    assert (view["net_profit_minor"], view["change_minor"]) == (600, -100)
+    assert view["correction_reason"] == "other"
+    assert str(late.id) not in json.dumps(view)
+
+
+@pytest.mark.parametrize("purpose", ["service", "internal_business_analysis"])
+def test_adding_the_first_dealing_fill_is_other_not_valuation_adjusted(case, purpose):
+    """Second F3 regression, for either purpose: moving from no dealing
+    evidence to a first fill (verified_execution unknown -> True) is a
+    dealing change, not a valuation-only correction, even though the period
+    facts also change in the same revision."""
+    p, r = case.provider, case.provider.original
+    v1 = replace(r, fills=(), period=replace(r.period, costs_minor=0))
+    v2 = replace(
+        v1, version=2, previous_sha256=v1.evidence_sha256, evidence_sha256="b" * 64,
+        observed_at=utc_now(), correction_reason="first statement received",
+        fills=r.fills, period=replace(v1.period, costs_minor=100),
+    )
+    p.rows = (v1, v2)
+    p.grant = replace(p.grant, id=uuid4(), purpose=purpose, head_version=2, head_sha256=v2.evidence_sha256)
+    view = view_of(case, purpose=purpose)
+    assert view["verified_execution"] is True
+    assert view["correction_reason"] == "other"
+
+
+def test_only_adding_a_fill_without_a_valuation_change_is_other(case):
+    """F3 fill-only regression: a dealing change with no period diff at all
+    is still a dealing change, not left to default toward
+    valuation_adjusted just because the period happens to be unchanged."""
+    p, r = case.provider, case.provider.original
+    f = r.fills[0]
+    late = MemberFill(uuid4(), f.executed_at)
+    v2 = replace(
+        r, version=2, previous_sha256=r.evidence_sha256, evidence_sha256="b" * 64,
+        observed_at=utc_now(), correction_reason="late fill, no valuation change",
+        fills=(f, late),
+    )
+    p.rows = (r, v2)
+    p.grant = replace(p.grant, head_version=2, head_sha256=v2.evidence_sha256)
+    assert view_of(case)["correction_reason"] == "other"
+
+
+def test_duplicate_fill_entries_still_match_prior_version_for_classification(case):
+    """F3 duplicate regression: restating the same fill twice in one version
+    must not look like a dealing change once outcomes.py's own dedup
+    collapses it back to the same single active fill as the prior version."""
+    p, r = case.provider, case.provider.original
+    f = r.fills[0]
+    v2 = replace(
+        r, version=2, previous_sha256=r.evidence_sha256, evidence_sha256="b" * 64,
+        observed_at=utc_now(), correction_reason="late fees, same fill restated twice",
+        fills=(f, f), period=replace(r.period, closing_before_costs_minor=9900),
+    )
+    p.rows = (r, v2)
+    p.grant = replace(p.grant, head_version=2, head_sha256=v2.evidence_sha256)
+    assert view_of(case)["correction_reason"] == "valuation_adjusted"
+
+
+def test_cancellation_takes_priority_over_a_concurrent_fill_addition(case):
+    """F3 priority regression: a version that both adds a fill and cancels
+    an existing one is classified fill_cancelled, not other — cancellation
+    keeps priority over any other concurrent dealing change."""
+    p, r = case.provider, case.provider.original
+    f = r.fills[0]
+    late = MemberFill(uuid4(), f.executed_at)
+    v2 = replace(
+        r, version=2, previous_sha256=r.evidence_sha256, evidence_sha256="b" * 64,
+        observed_at=utc_now(), correction_reason="late fill plus a cancellation",
+        fills=(f, late), cancelled_fill_ids=(f.id,),
+    )
+    p.rows = (r, v2)
+    p.grant = replace(p.grant, head_version=2, head_sha256=v2.evidence_sha256)
+    assert view_of(case)["correction_reason"] == "fill_cancelled"
+
+
+@pytest.mark.parametrize("purpose", ["service", "internal_business_analysis"])
+def test_period_end_overflowing_utc_conversion_withholds_as_null_not_raising(case, purpose):
+    """Codex retest F4 (low): a timezone-aware period end whose UTC-equivalent
+    instant overflows datetime's representable range must not crash the
+    read for either purpose; it stays null like any other unavailable
+    timestamp while the existing gap and empty profit are unaffected."""
+    p, r = case.provider, case.provider.original
+    end = datetime.fromisoformat("9999-12-31T23:59:59-05:00")
+    p.rows = (replace(r, period=replace(r.period, complete=False, end=end)),)
+    p.grant = replace(p.grant, id=uuid4(), purpose=purpose)
+    outcome = case.read(purpose=purpose)
+    assert outcome.current.gaps == ("period",) and outcome.current.net_profit_minor is None
+    view = view_of(case, purpose=purpose)
+    assert view["period_end"] is None
+    assert "period" in view["gaps"] and view["net_profit_minor"] is None
+
+
+def test_period_end_in_range_offset_still_converts_to_utc(case):
+    """F4 regression: an equally extreme calendar date in an offset whose
+    UTC equivalent stays in range must still convert, confirming the fix
+    withholds only the specific instant that overflows."""
+    p, r = case.provider, case.provider.original
+    end = datetime.fromisoformat("9999-12-31T23:59:59+08:00")
+    p.rows = (replace(r, period=replace(r.period, complete=False, end=end)),)
+    view = view_of(case)
+    assert view["period_end"] == "9999-12-31T15:59:59Z"
