@@ -115,7 +115,7 @@ export function AdoptSourceForm({ api, source, decision, etag, onChanged, onLock
       </li>)}</ul>
     </details>
     <form onSubmit={submit} onChange={(event) => {
-      if ((event.target as HTMLInputElement).type !== "checkbox") {
+      if (!event.target.matches('input[type="checkbox"]')) {
         event.currentTarget.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach(check => {
           check.checked = false;
         });
