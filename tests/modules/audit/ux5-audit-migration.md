@@ -93,3 +93,35 @@ with TemporaryDirectory() as root:
     print(expected, 'checks;', result.count(' rejected ('), 'rejections; offline only')
 PY
 ```
+
+## 觸發器與提交失敗的追加驗證
+
+本輪從 `7e3a4ab4f3edfe581d2a0ef8ed4619e3ae0784cd` 接續。基準仍為 `999f4673c4aa79466354d2403329f5d7c20df850`。fetch 後 `origin/dev` 到 `c5543a84e146e324fe97fda395a912142ec126a3`，增量只有退款診斷及定價宿主與測試，無 0007 或稽核檔。未改寫已發布歷史。下列 I–L 的程式與測試提交為 `c00e767275662986a76b5947ea4e79d83a2b871f`，本機與遠端一致，後續只補說明。Python 3.12.3、pytest 9.2.0、PostgreSQL 16.2、Node 22.23.5。
+
+| 觸發情境 | 修正與驗證位置 | 實測結果與限制 |
+| --- | --- | --- |
+| 停用選樣完整性、原件順序或封包綁定仍通過驗證 | [test_verifier_detects_disabled_binding](test_ux5_audit_migration.py) 在三個獨立合成庫分別停用 initial_selection、verified_capture、bound_seal。[AUDIT_SCHEMA_SQL](../../../database/tools/verify_database.py) 補驗六處綁定的表、函式、啟用狀態、AFTER INSERT 及延遲時機，亦核對 M14 欄位層 REFERENCES 權限 | 僅加反例的 `6782b158a0e1b68afc49c54b8b0a9b4f7729b2cb` 跑 G 為 3 敗，exit 1。舊檢查均未報錯。修正後 `146467da603b0461e206b9cfff453bd729ca5e01` 跑 H 為 4 過，exit 0，含正式空庫正例。 |
+| 封包缺鎖樣，提交前可見新版本 | [test_unbound_seal_rolls_back_at_commit](test_ux5_audit_migration.py) 僅載入正式編號 SQL 和既有 seed。以 M14 寫入不完整的 seal，核對 COMMIT 前確有第 2 版與封包，再以新程序查庫 | I 為 1 過，exit 0。0007 的 require_sample_lock 在 COMMIT 拒絕 unbound seal。重讀為第 1 版 fieldwork，record 無殘留。僅證明 SQL 交易回滾。 |
+| 正式 HTTP 提交失敗後原鍵重送 | [test_reinstall_refused_with_committed_receipt_and_originals](test_ux5_audit_migration.py) 用 DEV-15 的合成延遲故障，503 後逐列比較十二表，移除該隔離叢集的故障觸發器後以原鍵重試，要求只前進到第 8 版一次，再重播原回應 | J 中略過，須在授權 hosted runner 核對。只比對 SQL 引用，外部物件本體不參與 SQL 回滾。未更動 DEV-16 收據鍵或觀測規則。 |
+| 舊驗證入口仍會附加提案 | [verify_population_schema.SCHEMA](verify_population_schema.py)、[test_offline_constraints](test_ux5_population_schema.py) | D 在 7e3a4ab4 再現 1 敗，exit 1。J 重跑 E 為 **33 過、1 敗、4 略**，exit 1。唯一失敗仍是重複建立 internal_audit。三個稽核及一個法遵 hosted 案略過，收據 targeted / observed。 |
+| 既有授權與操作回歸 | K 走行程內 HTTP 與合成來源，核對撤權、原件更新、重播、責任人與主查複查拒絕、異人複查和報告。L 走既有 Node 測試 | K 為 10 過，L 為 189 過，均無失敗或略過，exit 0。這兩組沒有使用 PostgreSQL 持久化或真實瀏覽器。 |
+
+```bash
+export PYTHONPATH=.:apps/api/src
+# G
+python3 -m pytest -q -p no:cacheprovider --tb=short tests/modules/audit/test_ux5_audit_migration.py::test_verifier_detects_disabled_binding
+# H
+python3 -m pytest -q -p no:cacheprovider --tb=short tests/modules/audit/test_ux5_audit_migration.py::{test_numbered_install_supports_repository,test_verifier_detects_disabled_binding}
+# I
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/audit/test_ux5_audit_migration.py::test_unbound_seal_rolls_back_at_commit
+# J 重跑上列 E 及 C。C 各項 exit 0，52 項斷言、outbox、結構、catalog 重建及 SQL 語法均通過。
+# K
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short qa/test_ux_v4_audit.py \
+  tests/modules/audit/test_ux5_population_lock.py::test_reproducible_lock_preserves_originals_and_one_atomic_receipt \
+  tests/modules/audit/test_ux5_snapshot_access.py::test_http_revoked_reader_blocks_previously_readable_sample \
+  tests/modules/audit/test_ux5_snapshot_access.py::test_http_current_reader_and_trace_get_only_the_original_version
+# L
+node --test --test-concurrency=2 tests/modules/audit/*.test.mjs
+```
+
+目前仍需 Supervisor 依協作指南 §0.7 在本卡補列上文八個路徑。35 項寫入範圍缺少三個載入與授權入口以及五份有效文件。未改寫範圍外檔案，亦未刪除仍在使用的提案。無 PR、候選、獨審、CI checkout 或合併 SHA。尚未完成 W01–W04 接回。
