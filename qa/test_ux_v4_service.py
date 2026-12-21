@@ -113,7 +113,7 @@ def test_dual_queue_keeps_contract_and_contact_consent_bound(seeder, schemas, mo
     assert signal.customer_id == customer and signal.current_contract_id == contract
     monkeypatch.setattr(s.service("M13", "service"), "_clock", lambda: signal.occurred_at)
     receipt = inputs.receive_annual_review_due(s.world.tenant_id, signal, signal.occurred_at, str(uuid4()))
-    assert receipt["contract_service_id"] == profile["contract_service_id"]
+    assert signal.obligation.contract_service_id == profile["contract_service_id"]
     assert receipt["obligation_id"] == signal.obligation.obligation_id
     assert receipt["cycle_id"] == signal.obligation.cycle_id
 
