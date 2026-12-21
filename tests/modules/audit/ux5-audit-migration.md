@@ -34,3 +34,62 @@ python3 -m pytest -q -p no:cacheprovider --tb=short tests/modules/audit/test_ux5
 | 獨審、必要 CI、合併 | Antigravity、GitHub bus | 目前僅有工作提交，未鎖候選。候選完整 SHA、遠端、PR head 與 REVIEWED_SHA 須一致，CI checkout 和最終 merge SHA 另記。 |
 
 測試僅用合成身分、來源、物件與稽核鏈。正式來源完整性、保存期限、加密物件、共用稽核鏈、目錄與公司抽樣政策仍依[儲存契約](../../../database/proposals/ux-v5/audit/runtime-storage-contract.md)接回。未變更畫面，未做瀏覽器或實際外部驗收。
+
+## 入口衝突與回歸紀錄
+
+程式及測試版本 `4fb54d9e1a1e53b082ac784c539e4da2755aa710`。新增的 `test_reinstall_refused_with_committed_receipt_and_originals` 重用 DEV-15 的 cluster 及寫入程序，核對八表讀寫、缺租戶、M14 禁止刪改、已提交後重套拒絕、依原鍵重播第 5 版封包、來源更新後兩件原件內容及十二表前後一致。該案不在 DEV-16 的兩個收據鍵內，須另核對執行結果。尚未實跑一般 PostgreSQL。原入口仍有附加提案和 GRANT，待一起移除後才可驗證正式權限。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+# E
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short \
+  tests/modules/audit/test_ux5_audit_migration.py \
+  tests/modules/audit/test_ux5_persistence_{receipt,recovery}.py \
+  tests/modules/audit/test_ux5_population_schema.py \
+  tests/modules/compliance/test_ux5_compliance_migration.py \
+  tests/modules/compliance/test_ux5_postgres_recovery.py::test_offline_migrations
+# F
+python3 scripts/validate_docs.py
+python3 scripts/validate_contracts.py
+python3 scripts/check_public_repository.py
+git diff --check 999f4673 HEAD
+git diff --exit-code 999f4673 HEAD -- database/migrations/000{1,2,3,4,5,6}_*.sql
+python3 -m pyflakes database/tools/verify_database.py tests/modules/audit/test_ux5_audit_migration.py
+```
+
+- C 和 F 均 exit 0。既有六份 SQL 未改，契約涵蓋 14 模組、240 操作、407 schemas、64 事件、447 正例與 475 反例。文件 224 項驗收對照，公開庫檢查 2063 檔。初次 pyflakes 提示 pytest fixture 直接匯入與參數同名，改由 recovery 模組提供並重驗通過。
+- E 為 **29 過、1 敗、4 略**，exit 1。唯一失敗為 D 的重複載入。稽核三項 hosted 案及法遵一項 hosted 案略過。收據 targeted / observed，兩個必要 call 均未通過。另有 Starlette TestClient 的 httpx 棄用警告。未跑完整模組、Node 或瀏覽器。
+- 寫入範圍尚缺同目錄的 `verify_population_schema.py`、`test_ux5_population_schema.py`、`test_ux5_persistence_recovery.py`、`ux5-idempotency-headers.md`、`ux5-json-member-uniqueness.md`、`ux5-population-schema.md`、`ux5-persistence-recovery.md` 和 [UX4 說明](../../../database/proposals/ux-v4/audit/README.md)。其餘有效連結已指向 0007。刪舊 SQL 必須與改 SCHEMA、解析正式表及移除補授權同步，否則讀檔與文件仍會失敗。
+
+### 僅限 4fb54d9e 的離線定位
+
+在記憶體中取既有 `cases` 產生的合成 SQL。先只去除七條測試授權，並用正式編號清單執行，exit 1。M14 的 population 更新先被權限拒絕 42501，未抵達預期的不可變觸發器 23514。以下定位再限定只有觸發器反例以資料庫擁有者執行，其餘保留既有角色。結果 77 項通過，含 68 項預期拒絕，exit 0。這個探針只驗 0007 的約束，未修復 D，亦無一般角色 RLS 或多連線結論。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 - <<'PY'
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from database.tools.verify_database import numbered_migrations, AUDIT_SCHEMA_SQL
+from tests.modules.audit.test_ux5_audit_migration import offline
+from tests.modules.audit.test_ux5_population_schema import cases
+with TemporaryDirectory() as root:
+    sql = cases(rls=False)
+    assert sql.count('GRANT ') == 7
+    def statements():
+        for line in sql.splitlines():
+            if line.lstrip().startswith('GRANT '):
+                continue
+            mutation = line.startswith("SELECT pg_temp.reject(") and "append-only evidence" in line
+            if mutation:
+                yield 'RESET ROLE;'
+            yield line
+            if mutation:
+                yield 'SET ROLE longhao_m14;'
+    sql = '\n'.join(statements())
+    expected = sql.count('SELECT pg_temp.verify(') + sql.count('SELECT pg_temp.reject(')
+    run = offline.__wrapped__(Path(root))
+    result = run(*(p.read_text() for p in numbered_migrations()), AUDIT_SCHEMA_SQL, sql)
+    assert result.count('AUDIT-PASS:') == expected == 77
+    print(expected, 'checks;', result.count(' rejected ('), 'rejections; offline only')
+PY
+```
