@@ -114,6 +114,9 @@ class PublicationPort(Protocol):
 
     def permits(self, tenant_id: str, publication_id: str, customer_id: str, entitlement_id: str) -> bool: ...
 
+    def report_readable(self, tenant_id: str, publication_id: str, customer_id: str,
+                        entitlement_id: str, now: datetime) -> bool: ...
+
 
 class FakePublicationPort:
     is_fake = True
@@ -122,6 +125,17 @@ class FakePublicationPort:
         self.report_eligibility = report_eligibility if report_eligibility is not None else FakeReportEligibilityPort()
         self._snapshots: dict[tuple[str, str], PublicationSnapshot] = {}
         self._guards: dict[tuple[str, str], Callable[[str, str], bool]] = {}
+        self._report_checks: dict[tuple[str, str], Callable[[str, str, datetime], bool]] = {}
+
+    def guard_report(self, tenant_id: str, publication_id: str, check: Callable[[str, str, datetime], bool]) -> None:
+        self._report_checks[tenant_id, publication_id] = check
+
+    def report_readable(self, tenant_id: str, publication_id: str, customer_id: str,
+                        entitlement_id: str, now: datetime) -> bool:
+        # Standalone fake snapshots represent readable links. The synthetic
+        # platform binds a live check to each M08 publication.created event.
+        check = self._report_checks.get((tenant_id, publication_id))
+        return check(customer_id, entitlement_id, now) if check else (tenant_id, publication_id) in self._snapshots
 
     def guard(self, tenant_id: str, publication_id: str, check: Callable[[str, str], bool]) -> None:
         self._guards[tenant_id, publication_id] = check

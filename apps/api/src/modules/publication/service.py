@@ -393,7 +393,7 @@ class PublicationService:
     # ---- queries -------------------------------------------------------
 
     def readable_publication(
-        self, report: ReportVersion, kind: str, ref: str, now: datetime,
+        self, report: ReportVersion, kind: str, ref: str, now: datetime, *, for_publication: str | None = None,
     ) -> Publication | None:
         """Recheck the exact M07 version and frozen audience, independent of today's reader."""
         tenant = report.tenant_id
@@ -418,6 +418,8 @@ class PublicationService:
                 if (row.state in {"corrected", "withdrawn"} or row.correction_publication_id is not None
                         or row.withdrawal_reason_code is not None):
                     return None
+                if for_publication is not None and for_publication != publication_id:
+                    continue
                 if (row.state != "published" or not row.published_at
                         or not report.signed_at <= verified.verified_at <= row.published_at <= now < row.valid_until
                         or (row.tenant_id, row.id, row.recommendation_version_id) != (tenant, publication_id, recommendation)

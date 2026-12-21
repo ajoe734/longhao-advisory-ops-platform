@@ -34,6 +34,7 @@ from .ports import (
     FakePublicationPort,
     FakePublicationRecipientPort,
     FakeReportAccessPort,
+    PublicationSnapshot,
     ReportEligibility,
 )
 from .repository import InMemoryRepository
@@ -187,6 +188,39 @@ class SyntheticReportEligibility:
         if (not customer or tenant != self.world.tenant_id
                 or self.world.customer_links.get(context.actor_id) != customer):
             return None
+        return self._resolve(tenant, customer, context.actor_id, report_version_id, now)
+
+    def guard_delivery(self, world: SyntheticWorld, event: dict) -> None:
+        """Bind the original signal to its report. Never mint a ticket or add recipients."""
+        tenant = world.tenant_id
+        payload = event["payload"]
+        publication_id = payload["publication_id"]
+        publications = world.service("M09", "publications")
+
+        def readable(customer: str, entitlement_id: str, now: datetime) -> bool:
+            try:
+                if (event["producer"], event["tenant_id"], event["aggregate_id"]) != ("M08", tenant, publication_id):
+                    return False
+                snapshot = publications.get(tenant, publication_id)
+                if (snapshot.report_version_id, snapshot.signature_id) != (payload["report_version_id"], payload["signature_id"]):
+                    return False
+                actor = next((actor for actor, owner in world.customer_links.items() if owner == customer), None)
+                if not actor:
+                    return False
+                proof = self._resolve(tenant, customer, actor, snapshot.report_version_id, now,
+                                      signal=snapshot, entitlement_id=entitlement_id)
+                return bool(proof and proof.entitlement.entitlement_id == entitlement_id
+                            and world.service("M09", "report_access").content_sha256(
+                                tenant, snapshot.report_version_id) == proof.content_sha256)
+            except (DependencyUnavailableError, LookupError, AttributeError, TypeError, ValueError, OSError, RuntimeError):
+                return False
+
+        publications.guard_report(tenant, publication_id, readable)
+
+    def _resolve(
+        self, tenant: str, customer: str, actor: str, report_version_id: str, now: datetime, *,
+        signal: PublicationSnapshot | None = None, entitlement_id: str | None = None,
+    ) -> ReportEligibility | None:
         modules = self.world.modules
         member = modules["M01"].repository.read(lambda state: state.customers.get((tenant, customer)))
         if not member or (member.tenant_id, member.id, member.status) != (tenant, customer, "active"):
@@ -199,15 +233,24 @@ class SyntheticReportEligibility:
         if kind is None:
             return None
         ref = report.decision_scope["portfolio_ref"] if report.decision_scope else ""
-        publication = self.world.service("M08", "service").readable_publication(report, kind, ref, now)
+        publication = self.world.service("M08", "service").readable_publication(
+            report, kind, ref, now, for_publication=signal.publication_id if signal else None,
+        )
         if publication is None:
+            return None
+        if signal and (signal.recommendation_version_id != publication.recommendation_version_id
+                       or signal.signature_id != report.signature_id
+                       or signal.report_version_ids != (report.id,)
+                       or not any(text["channel"] == "legendflow" and signal.recommendation_version_id
+                                  in text["recommendation_version_ids"] and text["body"] == signal.approved_text
+                                  and text["body_sha256"] == signal.body_sha256 for text in report.channel_texts)):
             return None
 
         # Member Decisions are always exclusive. A restricted model version
         # still needs the original subscription and signed service code.
         grant = None if kind == "member" else self._common_grant(report, now)
         binding = None
-        if report.decision_scope and grant is None:
+        if report.decision_scope and (grant is None or signal):
             try:
                 audience = resolve_signed_audience(self.world, report)
             except PlatformError:
@@ -225,10 +268,11 @@ class SyntheticReportEligibility:
             for (owner, key), right in state.entitlements.items():
                 if owner != tenant or (right.tenant_id, right.id, right.customer_id) != (tenant, key, customer):
                     continue
-                if grant is not None:
-                    if not grant.eligible_feature(right.feature_code):
-                        continue
-                elif right.feature_code not in codes:
+                if signal and right.id != entitlement_id:
+                    continue
+                if grant is not None and not grant.eligible_feature(right.feature_code):
+                    continue
+                if (grant is None or signal) and right.feature_code not in codes:
                     continue
                 if binding and (right.contract_id, right.id, right.version) != (
                     binding.contract_id, binding.entitlement_id, binding.entitlement_version,
@@ -257,7 +301,7 @@ class SyntheticReportEligibility:
                         continue
                     deadline = min(deadline, approval.valid_until)
                 return ReportEligibility(
-                    tenant_id=tenant, actor_id=context.actor_id, report_version_id=report.id,
+                    tenant_id=tenant, actor_id=actor, report_version_id=report.id,
                     publication_id=publication.id, signature_id=report.signature_id,
                     content_sha256=report.report_content_sha256, policy_sha256=report.audience_policy["audience_policy_sha256"],
                     scope=kind, owner_customer_id=customer if kind == "member" else None,
@@ -273,7 +317,8 @@ class SyntheticReportEligibility:
 def register(runtime: Any) -> None:
     repository = InMemoryRepository()
     world = world_for(runtime)
-    publications = FakePublicationPort(report_eligibility=SyntheticReportEligibility(world) if world else None)
+    eligibility = SyntheticReportEligibility(world) if world else None
+    publications = FakePublicationPort(report_eligibility=eligibility)
     recipients = FakePublicationRecipientPort()
     entitlements = FakeEntitlementPort()
     report_access = FakeReportAccessPort()
@@ -331,6 +376,7 @@ def register(runtime: Any) -> None:
             channel_send=channel_send,
             integration_keys=integration_keys,
         )
+        world.on("publication.created", eligibility.guard_delivery, before_consumers=True)
         from workers.tasks.legendflow_delivery.tasks import DispatchWorker
 
         dispatcher = DispatchWorker(service)
