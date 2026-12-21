@@ -10,11 +10,13 @@
 | [migrations/0002_isolation_indexes.sql](migrations/0002_isolation_indexes.sql) | 全表 tenant RLS、版本／歷史保護、FK 索引 |
 | [migrations/0003_business_guards.sql](migrations/0003_business_guards.sql) | 接受／權益／簽章／發布／Pool／正式計獎／過帳的跨表完整性 |
 | [migrations/0004_database_roles.sql](migrations/0004_database_roles.sql) | NOLOGIN 模組能力角色及明確 read dependencies |
+| [migrations/0005_aml_cft.sql](migrations/0005_aml_cft.sql) | M04 查核、申請歷史、受限申報與回執、摘要及稽核鏈。已納入 M04/001、002 和 filing-lifecycle 提案，禁止再次套用 |
 | [catalog.json](catalog.json) | 機器可讀的表與逐欄規格 |
 | [data-dictionary.md](data-dictionary.md) | 模組 ownership、用途、PII 分級、保存分類、逐欄資料字典 |
 | [seeds/001_synthetic.sql](seeds/001_synthetic.sql) | 僅開發／測試用合成案例，不含真客戶或真憑證 |
 | [tests/001_invariants.sql](tests/001_invariants.sql) | PostgreSQL 實際 constraint／歷史保護／業務 gates 測試 |
 | [tests/002_rls_roles.sql](tests/002_rls_roles.sql) | 一般 PostgreSQL server 執行的 tenant/角色隔離測試；standalone 不可取代 |
+| [tests/003_aml_cft.sql](tests/003_aml_cft.sql) | 一般 server 的 M04 原件缺口、歷史、租戶與角色檢查 |
 | [tools/verify_database.py](tools/verify_database.py) | 在 disposable PostgreSQL 完整執行 migrations、seed、tests |
 | [migration-operations.md](migration-operations.md) | 版本管理、回復、並行變更與線上升級程序 |
 
@@ -84,3 +86,9 @@ OpenAPI 是對外契約，資料表是內部持久化模型，以下差異必須
 ## 已決定與待核定的分界
 
 客戶先簽、再 KYC；公司接受後才依條件生效並開權益。驗簽成功與發布 outbox 必須同一交易，無第二個人工 Publish。七天未聯絡不得作為回 Pool 規則；資料模型支援**全部付費服務中斷連續七天**的待核定解讀及離職立即回 Pool。3% 獎金池率未經核准，seed 的 base_pool_rate 為 null，正式計獎被阻擋；100%／50%／25% 與介入續約 30/70 已記錄，交互算法待政策核定。
+
+## M04 版本核對
+
+依 [升級程序](migration-operations.md#7-m04-0005) 檢查版本、缺件與停損點。`python3 database/tools/build_schema.py` 使用 requirements-dev 的 pglast，核對凍結的 0001、0002，只輸出 catalog 和資料字典。0005 內複合主鍵與外鍵見 catalog 的 constraints，部分唯一索引見 indexes。`aml.history_gap` 是依呼叫者權限查詢的檢視表。
+
+新建、0004 升級及跨程序恢復請見 [M04 驗證紀錄](../tests/modules/aml_cft/ux5-aml-migration.md)。DEV-8 的提案測試另開空叢集，只套 0001–0004 和提案。正式驗證器與 DEV-9 恢復測試只套編號 migration。
