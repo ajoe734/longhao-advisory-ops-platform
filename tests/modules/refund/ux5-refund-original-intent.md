@@ -32,3 +32,31 @@ G20-07，UX5-REFUND-W01／W03，UC-16-A 的送核及 UC-16-C 的原件查回原�
 | 退回、查無、未決 | [RefundIntent](../../../apps/api/src/modules/finance_control/domain.py) 與 [StoreState](../../../apps/api/src/modules/finance_control/repository.py) 同交易保存原意圖、收據、索引與稽核。 | `test_stale_source_returns_original_refusal_even_if_response_is_lost` 與 App 的 stale preview 案驗另一申請先占餘額，原提交 409，GET 確認退回後才能改稿，重新試算餘額為 950 TWD，未自動送件。另驗獨立覆核 request_changes 後查回原 ID 的 rejected v2，移除成功收據後只回 unknown，原鍵不能另建。 | 製單衝突的補正與已受理後覆核退回分開。完整覆核後同案補版重核仍屬母卡。 |
 | 授權恢復及副作用 | M14 的 _refund_request／_run_command 在讀重播前核對精確位元組，[OriginalRefundDetails](../../../apps/admin/src/features/finance/TraceDetails.tsx) 顯示原試算。 | App 的 unconsumed server reservation 案在傳輸送達前中斷。查回本文遭增加一個空白時繼續待查，取得完整原件後人工恢復。兩次傳輸同鍵同位元組，僅一次進入伺服器建案。每次回覆核對成功 audit ID 與案件集合、M14／平台 outbox、journal、provider。 | 未消耗保留紀錄須與同鍵無收據及無退款索引同時成立。單純查無不提供重送。 |
 | 同版交接 | [原 HTTP 回歸與新增案例](test_refund_intent.py)、App 測試及下列命令 | PR head、Antigravity 獨審、CI 實際 checkout 與 merge 由原 candidate lifecycle 分別記錄。 | 不以本機檢查代填獨審、CI 或合併後驗收。 |
+
+## 實跑命令與結果
+
+以下在上述修後產品與測試版的工作樹根目錄執行。Python 回歸先執行 `export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src`。每組 pytest 各一則 Starlette TestClient 使用 httpx 的棄用警告。各組有重疊，不相加為獨立案例數。
+
+| 命令 | 退出碼 | 觀察 |
+| --- | --- | --- |
+| `node tests/modules/refund/ux5-refund-intent.repro.mjs --control` | 0 | 1 案，1 次送核，原 ID 明細及申請證據相符 |
+| `node tests/modules/refund/ux5-refund-intent.repro.mjs` | 0 | control、recalculate、edit、remount 全通過 |
+| `node --test tests/modules/refund/ux5-refund-original-intent.test.mjs` | 0 | 5 個子情境及上層測試共 6 pass，0 skip、0 todo |
+| `pytest tests/modules/refund -q -p no:cacheprovider` | 0 | 4 pass，另以不加 PYTHONPATH 的同命令加 `--tb=short` 驗過收集及執行 |
+| `python3 -m pytest -q -p no:cacheprovider tests/modules/finance_control` | 0 | 53 pass，含 #363 的認列與退款保留額檢查 |
+| `python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_finance.py qa/test_ux_v4_recovery.py tests/modules/finance_control/test_m14_uat.py` | 0 | 38 pass，含 `test_refund_timeout_queries_same_key_without_resubmitting_and_accounts_once`，核准後原 provider key 只出款呼叫一次，重複回調一筆分錄 |
+| `python3 -m pytest -q -p no:cacheprovider qa/test_module_integration.py` | 0 | 5 pass，含 14 模組組裝與路由 |
+| `(cd apps/admin && node_modules/.bin/tsc --project tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null)` | 0 | 型別檢查通過 |
+| `python3 -B scripts/validate_contracts.py` | 0 | 14 模組、240 operations、407 schemas、64 events，正例 447、反例 475。只核共用契約基線 |
+| `git diff --exit-code 5231007c HEAD -- api/ database/migrations config/rbac-matrix.csv tests/modules/refund/{ux5-refund-intent.repro.mjs,ux5-refund-intent-reproduction.md}` | 0 | 未改共享契約、migration、舊診斷及其證據 |
+| `git diff --check 5231007c HEAD` | 0 | 無空白錯誤 |
+
+### 過程中的失敗與修正
+
+- 初版新測試在量測開始後另建立第二筆付款，`python3 -B -m pytest -q -p no:cacheprovider tests/modules/refund --tb=short` 退出 1。將兩筆入款都置於開始快照前，保留完整 outbox 比對，重跑 4 過。
+- `6b9d97326bd7fa754da0f8e239962253cf56190a` 跑舊探針重掛時短暫顯示停用的空表單，退出 2。改為重掛查詢期間僅呈現原款及查詢狀態，`e0e760f236dbe6869c4cf3df58cd410a152376bd` 和上列產品版均退出 0。未改舊判準。
+- 在 `0383dc3db0b9579c740c9e3c0d5b1a7c5f9ecb4c` 直接用 pytest 收集找不到 qa，退出 2。測試指定本工作樹 API 與根目錄，兩種 pytest 入口均可執行。另外將整個 M14 目錄排在 qa 前合跑會誤匯入 qa/conftest.py，退出 2。依 CI 逐目錄跑 M14，再依原工作包順序跑財會、恢復與 M14 UAT，並另跑組裝測試，結果如上。
+
+## 保留驗收
+
+母卡 `UX5-REFUND` 仍待整合版的 `operational_acceptance_sha` 及 `ux_v5_acceptance_report`。本機未執行正式 PG migration、雙連線競爭、跨程序復原、Windows Edge 實機／各寬度截圖、真實金流或外部串接。VM 禁止開服務、瀏覽器測試伺服器和 Compose。合成記憶體模式不提供跨程序持久性，瀏覽器指標需同來源保留。正式資料保存、政策與授權設定待 steward 和業務核定。完整 UC-16-A/B/C、S16.1–3、E2E-04/05/07 的終止、退回重核、拒付、收入與佣金追調、其他契約隔離及合併後驗收均保留。
