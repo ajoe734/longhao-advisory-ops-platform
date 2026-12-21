@@ -10,7 +10,7 @@
 +import { SignatureRequestUnknown, type Versioned } from "../features/report_signature/api";
 +import { SigningPreviewSession, type SigningContext, type SigningReview } from "../features/report_signature/signingPreviewSession";
  import type { SigningCredential } from "../features/report_signature/SignatureConfirmation";
-@@ -312,27 +314,126 @@
+@@ -312,27 +314,129 @@
  export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
 -  const id = routeParam(path.replace(/\/sign$/, "/sign"), template);
 -  const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
@@ -40,6 +40,9 @@
 +  const live = useRef<SigningContext | null>(null);
 +  const [session] = useState(() => new SigningPreviewSession(() => live.current));
 +  const active = useRef<typeof request | null>(null);
++  // Keep conflict history across reloads, but isolate child pending state by case and login.
++  const [screen, setScreen] = useState(0);
++  useLayoutEffect(() => setScreen(n => n + 1), [api, id]);
 +
 +  function resetConsent() {
 +    session.invalidate();
@@ -156,7 +159,7 @@
 +      if (active.current === request) setPending(false);
 +    }
    };
-@@ -342,3 +443,10 @@
+@@ -342,5 +446,12 @@
        {state.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(state.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
 -      <section className="panel"><label>資格憑證 ID<input value={credentialId} onChange={(event) => setCredentialId(event.target.value)} /></label></section>
 +      <section className="panel">
@@ -168,3 +171,6 @@
 +          : state.kind === "ready" && <button disabled={pending} onClick={reload}>重載版本</button>}
 +      </section>
        <ActionError error={error} />
+-      <SignatureConfirmation state={state} signer={signer} onConfirmSign={sign} onReload={reload} />
++      <SignatureConfirmation key={screen} state={state} signer={signer} onConfirmSign={sign} onReload={reload} />
+     </>

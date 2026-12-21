@@ -43,6 +43,15 @@ async function bundle(name) {
   return { ...require(join(outDir, "research.cjs")), ...require(join(outDir, "runtime.cjs")) };
 }
 const before = await bundle("before");
+// Confine git to the disposable copy even when invoked by a hook.
+const git = args => execFileSync("git", ["apply", ...args, patch], {
+  cwd: tree, env: { PATH: process.env.PATH, GIT_CEILING_DIRECTORIES: tmpdir() },
+});
+assert.match(git(["--numstat"]).toString(), /^\d+\s+\d+\tapps\/admin\/src\/screens\/research\.tsx\n$/);
+git(["--check"]);
+git([]);
+const patched = await bundle("after");
+
 const template = require("./src/registry.json").find(row => row.id === "UI-16").path;
 
 const id = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
@@ -208,3 +217,221 @@ for (const drift of [false, true]) {
     assert.equal(posts[0].body.report_content_sha256, (drift ? replacement : original).report_content_sha256);
   });
 }
+
+for (const drift of [false, true]) {
+  test("patched blocks " + (drift ? "unseen replacement" : "nonempty credential"), async t => {
+    const { enabled, server, posts } = await probe(t, patched, drift);
+    assert.equal(enabled, drift);
+    assert.deepEqual(posts, []);
+    server.counts(drift ? 2 : 1, 1, 0);
+    blocked();
+  });
+}
+
+const click = element => act(() => element.click());
+const later = () => Promise.withResolvers();
+async function ready(t) {
+  const server = await mount(t, patched);
+  await enter();
+  await consent();
+  server.counts(1, 1, 0);
+  return server;
+}
+
+function checkOriginal(server) {
+  const posts = server.calls.filter(c => c.kind === "sign");
+  assert.equal(posts.length, 1);
+  const [post] = posts;
+  assert.equal(post.url, resource + "/signature");
+  assert.equal(post.etag, '"4"');
+  assert.match(post.key, /^request_analyst_signature:[\da-f-]{36}$/);
+  assert.match(post.correlation, /^[\da-f-]{36}$/);
+  assert.deepEqual(post.body, {
+    report_content_sha256: original.report_content_sha256, bundle_manifest_sha256: original.bundle_manifest_sha256,
+    required_review_ids: original.required_review_ids, credential_id: controlCredential, signing_intent_confirmed: true,
+  });
+  return post;
+}
+
+for (const [reason, preview] of Object.entries({
+  unknown: row => reply({ ...row, qualification: "unknown" }),
+  offline: () => { throw new TypeError("offline"); },
+  actor: row => reply({ ...row, actor_id: id(56) }),
+  bundle: row => reply({ ...row, bundle_manifest_sha256: replacement.bundle_manifest_sha256 }),
+  audience: row => reply({ ...row, audience_policy_sha256: replacement.audience_policy.audience_policy_sha256 }),
+  channel: row => reply({ ...row, channels: replacement.channel_texts }),
+  etag: row => Response.json(row, { headers: { ETag: '"5"' } }),
+})) {
+  test("previous valid cleared on " + reason, async t => {
+    const server = await ready(t);
+    server.preview = preview;
+    await enter(id(4));
+    blocked();
+    await click(confirm());
+    server.counts(1, 2, 0);
+  });
+}
+
+test("same credential again cannot reuse consent or late valid", async t => {
+  const server = await ready(t);
+  const old = later();
+  server.preview = async row => { await old.promise; return reply(row); };
+  await enter(id(4));
+  blocked();
+  server.preview = row => reply({ ...row, qualification: "unknown" });
+  await enter();
+  await act(() => old.resolve());
+  blocked();
+  server.preview = reply;
+  await enter("");
+  await enter();
+  await consent();
+  server.counts(1, 4, 0);
+});
+
+test("same case reload clears consent and reads the changed package before another confirmation", async t => {
+  const server = await ready(t);
+  await click(button("重載版本"));
+  await consent();
+  server.row = replacement;
+  await click(button("重載版本"));
+  assert.equal(field("內容雜湊"), replacement.report_content_sha256);
+  assert.match(document.body.textContent, /未閱合成文案.*UNSEEN/);
+  await consent();
+  server.counts(3, 3, 0);
+});
+
+test("new identity, logout and return with the same display name", async t => {
+  const server = await ready(t);
+  await server.render({ ...identity, actor_id: id(50), authorization: "synthetic-second" });
+  await consent();
+  await server.render(null);
+  assert.equal(confirm(), undefined);
+  await server.render();
+  await consent();
+  server.counts(3, 3, 0);
+});
+
+for (const phase of ["read", "preview", "sign"]) {
+  test("switch away and back ignores late " + phase, async t => {
+    const server = await ready(t);
+    const old = later();
+    if (phase === "read") {
+      server.read = () => old.promise;
+      await click(button("重載版本"));
+      server.read = null;
+    } else if (phase === "preview") {
+      server.preview = () => old.promise;
+      await enter(id(4));
+      server.preview = reply;
+    } else {
+      server.sign = () => old.promise;
+      await click(confirm());
+      checkOriginal(server);
+    }
+    server.row = { ...original, id: id(42) };
+    await server.render();
+    await consent();
+    server.row = original;
+    await server.render();
+    await consent();
+    await act(() => old.resolve(phase === "read" ? reply(replacement) : conflict()));
+    assert.equal(field("內容雜湊"), original.report_content_sha256);
+    assert.equal(confirm().disabled, false);
+    assert.equal(document.querySelector('[role="alert"]'), null);
+    server.counts(phase === "preview" ? 3 : 4, phase === "preview" ? 4 : 3, phase === "sign" ? 1 : 0);
+  });
+}
+
+test("unmount discards pending qualification", async t => {
+  const server = await mount(t, patched);
+  const old = later();
+  server.preview = async row => { await old.promise; return reply(row); };
+  await enter();
+  blocked();
+  await server.unmount();
+  await act(() => old.resolve());
+  assert.equal(confirm(), undefined);
+  server.counts(1, 1, 0);
+});
+
+for (const late of [false, true]) {
+  test("valid_until boundary, pending preview = " + late, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(original.valid_until) - 1000 });
+    const server = await mount(t, patched);
+    const wait = later();
+    if (late) server.preview = async row => { await wait.promise; return reply(row); };
+    await enter();
+    if (!late) await consent();
+    await act(() => t.mock.timers.tick(999));
+    assert.equal(confirm().disabled, late);
+    await act(() => t.mock.timers.tick(1));
+    await act(() => wait.resolve());
+    blocked();
+    await click(confirm());
+    server.counts(1, 1, 0);
+  });
+}
+
+for (const stage of ["preview", "sign"]) {
+  test(stage + " 412 requires catch-up then fresh consent", async t => {
+    const server = await mount(t, patched);
+    server[stage] = conflict;
+    await enter();
+    if (stage === "sign") {
+      await consent();
+      await click(confirm());
+      checkOriginal(server);
+    }
+    assert.match(document.body.textContent, /版本衝突/);
+    blocked();
+    server.preview = reply;
+    await click(button("重載版本"));
+    assert.equal(confirm().disabled, true);
+    server.row = replacement;
+    await click(button("重載版本"));
+    await consent();
+    assert.match(checkbox().labels[0].textContent, /重新檢視/);
+    server.counts(stage === "sign" ? 4 : 3, 3, stage === "sign" ? 1 : 0);
+  });
+}
+
+for (const key of ["version", "report_content_sha256", "bundle_manifest_sha256", "required_review_ids"]) {
+  test("target GET changed " + key, async t => {
+    const server = await ready(t);
+    server.row = { ...original, [key]: replacement[key] };
+    await click(confirm());
+    blocked();
+    assert.match(document.body.textContent, /請重新檢視/);
+    server.counts(2, 1, 0);
+  });
+}
+
+test("double activation sends original once then reloads", async t => {
+  const server = await ready(t);
+  const submit = confirm();
+  await act(() => { submit.click(); submit.click(); });
+  checkOriginal(server);
+  server.counts(3, 1, 1);
+  assert.deepEqual(server.calls.map(c => c.kind), ["GET", "preview", "GET", "sign", "GET"]);
+  assert.equal(window.sessionStorage.length, 0);
+  assert.equal(confirm().disabled, true);
+});
+
+test("lost reply keeps original and queries without retry", async t => {
+  const server = await ready(t);
+  server.sign = () => { throw new TypeError("offline"); };
+  await click(confirm());
+  const post = checkOriginal(server);
+  const storage = window.sessionStorage;
+  assert.equal(storage.length, 1);
+  const raw = storage.getItem(storage.key(0));
+  const saved = JSON.parse(raw);
+  for (const key of ["etag", "key", "correlation"]) assert.equal(saved[key], post[key]);
+  assert.equal(saved.body, post.raw);
+  blocked();
+  await click(button("查詢原筆簽署"));
+  assert.match(document.body.textContent, /簽署結果待查/);
+  assert.equal(storage.getItem(storage.key(0)), raw);
+  server.counts(3, 1, 1);
+});
