@@ -68,24 +68,6 @@ function CommandStatus({ command, attempt, current, after, reapply }: {
     </>} reapplyValid={reapply} />;
 }
 
-// Restore only editable inputs after comparison. Evidence and decisions require
-// an explicit selection again. The incoming form is mounted on the new revision.
-function useDraftForm() {
-  const form = useRef<HTMLFormElement>(null);
-  const [draft, setDraft] = useState<FormData>();
-  useLayoutEffect(() => {
-    if (!draft || !form.current) return;
-    for (const field of form.current.elements) {
-      if (field instanceof HTMLInputElement && field.type === "checkbox") field.checked = draft.getAll(field.name).includes(field.value);
-      else if ((field instanceof HTMLInputElement || field instanceof HTMLSelectElement) &&
-        !["evidence_id", "access_rule", "delegator_id"].includes(field.name) && draft.has(field.name)) field.value = String(draft.get(field.name));
-    }
-    form.current.closest("details")?.setAttribute("open", "");
-    setDraft(undefined);
-  }, [draft]);
-  return { form, setDraft };
-}
-
 function EvidenceField({ fetcher, locked }: { fetcher: typeof fetch; locked: boolean }) {
   const [value, setValue] = useState("");
   const [error, setError] = useState<unknown>(null);
@@ -235,9 +217,16 @@ function sameView(draft: StaffDraft, view: StaffView) {
   return draft.staff === view.staff.staff_id && draft.revision === view.staff.revision && draft.policy === view.policy.version;
 }
 
+function workDraftKey(work: Work, policy: string) {
+  return JSON.stringify([work.tenant_id, work.report_version_id, work.revision, work.assignee_id,
+    policy, [...work.allowed_actions].sort()]);
+}
+
+type PeopleDrafts = { staff: StaffDraft[]; work: Record<string, string> };
+
 // One shell draft for the login. A single leave decision covers all open and
 // collapsed forms for this person, but a type switch only replaces the proposal.
-function useStaffDrafts(session: PeopleSession) {
+function usePeopleDrafts(session: PeopleSession) {
   const key = `people:${session.id}`;
   const shell = useContext(Drafts);
   const [saved, save] = useDraft(key);
@@ -245,20 +234,41 @@ function useStaffDrafts(session: PeopleSession) {
     // A hash-only remount renders before the previous useDraft cleanup asks
     // whether to keep edits. Consume that handoff after cleanup, before any GET resolves.
     const kept = shell?.get(key);
-    if (kept) save(kept);
+    if (kept) update(JSON.parse(kept));
   }, [shell, key]);
-  const entries = useMemo<StaffDraft[]>(() => saved ? JSON.parse(saved) : [], [saved]);
+  const snapshot = useMemo<PeopleDrafts>(() => saved ? JSON.parse(saved) : { staff: [], work: {} }, [saved]);
+  // Staff and research reads can complete in the same commit. Apply both
+  // cleanups to the latest contents, even before the next render.
+  const current = useRef(snapshot);
+  function update(next: PeopleDrafts) {
+    current.current = next;
+    save(next.staff.length || Object.keys(next.work).length ? JSON.stringify(next) : "");
+  }
+  function setReason(key: string, reason: string) {
+    const work = { ...current.current.work };
+    if (reason) work[key] = reason;
+    else delete work[key];
+    update({ ...current.current, work });
+  }
+  function retainWork(valid: Set<string>) {
+    const work = { ...current.current.work };
+    const removed = Object.keys(work).filter(key => !valid.has(key));
+    if (!removed.length) return;
+    for (const key of removed) delete work[key];
+    update({ ...current.current, work });
+  }
   const [forms] = useState(() => new Map<HTMLFormElement, ReturnType<typeof draftKey>>());
 
   function persist(next: StaffDraft[]) {
-    save(next.length ? JSON.stringify(next) : "");
+    update({ ...current.current, staff: next });
   }
   function remove(matches: (entry: StaffDraft) => boolean) {
+    const entries = current.current.staff;
     const next = entries.filter(row => !matches(row));
     if (next.length !== entries.length) persist(next);
   }
   function put(...changes: StaffDraft[]) {
-    const other = entries.filter(row => !changes.some(edit => edit.staff === row.staff && edit.purpose === row.purpose));
+    const other = current.current.staff.filter(row => !changes.some(edit => edit.staff === row.staff && edit.purpose === row.purpose));
     persist([...changes.filter(row => row.fields.length), ...other]);
   }
   function leave(destination: string, purpose?: string) {
@@ -275,10 +285,14 @@ function useStaffDrafts(session: PeopleSession) {
     put(...changes);
     return true;
   }
-  return { entries, forms, put, remove, leave };
+  return {
+    staff: { entries: snapshot.staff, forms, put, remove, leave },
+    work: { reasons: snapshot.work, setReason, retainWork },
+  };
 }
 
-type StaffDrafts = ReturnType<typeof useStaffDrafts>;
+type StaffDrafts = ReturnType<typeof usePeopleDrafts>["staff"];
+type WorkDrafts = ReturnType<typeof usePeopleDrafts>["work"];
 
 function StaffForm({ drafts, view, purpose, locked, submit, onEdit, children }: {
   drafts: StaffDrafts; view: StaffView; purpose: string; locked: boolean; onEdit?: () => void;
@@ -311,7 +325,7 @@ function StaffForm({ drafts, view, purpose, locked, submit, onEdit, children }: 
     {initial && entry && <span role="status">已恢復未送出的草稿，請重新核對。</span>}
     {children}
     {entry && !locked && <button type="button" onClick={() => {
-      drafts.remove(row => row === entry);
+      drafts.remove(row => sameView(row, view) && row.purpose === purpose);
       setForm({ initial: undefined, reset: reset + 1 });
       onEdit?.();
     }}>捨棄本表單草稿</button>}
@@ -497,20 +511,26 @@ function workSummary(row: Pick<Work, "state" | "assignee_id">) {
   return `${WORK_STATES[row.state]}・承辦 ${row.assignee_id ?? "待安排"}`;
 }
 
-function WorkRow({ work, command, fetcher }: { work: Work; command: Command; fetcher: typeof fetch }) {
-  const { form, setDraft } = useDraftForm();
+function WorkRow({ work, command, fetcher, drafts, draftId }: {
+  work: Work; command: Command; fetcher: typeof fetch; drafts: WorkDrafts; draftId: string;
+}) {
   const attempt = command.attempts.get(work.report_version_id);
   const intent = attempt?.intent;
+  const [initial, setInitial] = useState(() => ({
+    reason: attempt ? "" : drafts.reasons[draftId] ?? "", assignee: "",
+  }));
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
     if (attempt || (action !== "assign" && action !== "recuse") || !work.allowed_actions.includes(action)) return;
     const fields = new FormData(event.currentTarget);
     const { tenant_id, report_version_id, assignee_id, revision } = work;
+    if (action === "assign" && !work.eligible_assignees.some(row => row.staff_id === fields.get("assignee_id"))) return;
     void command.submit({ type: "work", work: { tenant_id, report_version_id, assignee_id, revision }, body: {
       ...(action === "assign" ? { action, assignee_id: String(fields.get("assignee_id")) } : { action }),
       reason: String(fields.get("reason")), evidence_id: String(fields.get("evidence_id")),
     } }, fields, action === "assign" ? "改派已記錄。" : "迴避已記錄。", workSummary(work));
+    if (command.attempts.has(report_version_id)) drafts.setReason(draftId, "");
   }
   const eligible = intent?.type === "work" && intent.work.tenant_id === work.tenant_id &&
     work.allowed_actions.includes(intent.body.action) &&
@@ -518,20 +538,29 @@ function WorkRow({ work, command, fetcher }: { work: Work; command: Command; fet
   return <section className="people-work">
     {attempt && intent?.type === "work" && <CommandStatus attempt={attempt} command={command}
       current={work.revision} after={workSummary(work)}
-      reapply={!eligible ? undefined : () => { setDraft(attempt.draft?.fields); command.release(attempt); }} />}
+      reapply={!eligible ? undefined : () => {
+        // Only explicit comparison can bring a still-eligible target forward.
+        // A subsequent refresh retains just the reason, like any unsent edit.
+        const { body } = intent;
+        setInitial({ reason: body.reason, assignee: body.action === "assign" ? body.assignee_id : "" });
+        drafts.setReason(draftId, body.reason);
+        command.release(attempt);
+      }} />}
     <h4>{work.title}</h4>
     <CommandFeedback command={command} resource={work.report_version_id} />
     <p>{work.instruments.join("、")}・{WORK_STATES[work.state]}・{formatTime(work.expires_at)}</p>
     <p>承辦 {work.assignee_id ?? "待安排"}{work.signing_block ? `・本人簽署狀態：${BLOCKS[work.signing_block] ?? work.signing_block}` : ""}</p>
     {!work.signing_block && work.state === "ready_to_sign" && <a href={`#/report-versions/${work.report_version_id}/sign`}>開啟簽署</a>}
-    {attempt?.state !== "changed" && work.allowed_actions.length > 0 && <details>
+    {attempt?.state !== "changed" && work.allowed_actions.length > 0 && <details open={!!initial.reason}>
       <summary>記錄迴避或改派</summary>
-      <form className="people-form" inert={!!attempt} onSubmit={submit} ref={form}>
-        {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id">
+      <form className="people-form" inert={!!attempt} onSubmit={submit}>
+        {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id"
+          required={!attempt && work.eligible_assignees.length > 0 && !work.allowed_actions.includes("recuse")} defaultValue={initial.assignee}>
           <option value="">選擇承辦人</option>{work.eligible_assignees.map((person) =>
             <option key={person.staff_id} value={person.staff_id}>{person.name}</option>)}
         </select></label>}
-        <label>原因 <input required name="reason" maxLength={400} /></label>
+        <label>原因 <input required name="reason" maxLength={400} defaultValue={initial.reason}
+          onChange={event => { if (!attempt) drafts.setReason(draftId, event.target.value); }} /></label>
         <EvidenceField locked={!!attempt} fetcher={fetcher} />
         {work.allowed_actions.includes("recuse") && <button type="submit" value="recuse" disabled={!!attempt}>迴避此件</button>}
         {work.allowed_actions.includes("assign") && <button type="submit" value="assign" disabled={!!attempt || !work.eligible_assignees.length}>改派</button>}
@@ -545,9 +574,18 @@ function WorkRow({ work, command, fetcher }: { work: Work; command: Command; fet
   </section>;
 }
 
-function ResearchWork({ session, onDenied }: { session: PeopleSession; onDenied: (error: unknown) => void }) {
+function ResearchWork({ session, drafts, onDenied }: {
+  session: PeopleSession; drafts: WorkDrafts; onDenied: (error: unknown) => void;
+}) {
   const command = usePeopleCommand<WorkList>(session, "/work-items", onDenied);
   const { result } = command;
+  useLayoutEffect(() => {
+    if (result.kind !== "ready") return;
+    const { items, policy } = result.value;
+    drafts.retainWork(new Set(items.filter(work => work.allowed_actions.length &&
+      !result.pending.has(work.report_version_id) && !command.attempts.has(work.report_version_id))
+      .map(work => workDraftKey(work, policy.version))));
+  }, [result]);
   if (result.kind === "loading") return <p role="status">正在載入研究簽署待辦…</p>;
   if (result.kind === "error") return <QueryFailure command={command} error={result.error} />;
   const items = result.value.items;
@@ -557,7 +595,10 @@ function ResearchWork({ session, onDenied }: { session: PeopleSession; onDenied:
     {missing && <p role="alert">原待辦目前無法核對，仍待查。
       <button type="button" onClick={command.refresh}>查詢原筆</button></p>}
     {!missing && items.length === 0 && <p>目前沒有可處理的簽署待辦。</p>}
-    {items.map(work => <WorkRow key={work.report_version_id} work={work} command={command} fetcher={session.fetcher} />)}
+    {items.map(work => {
+      const draftId = workDraftKey(work, result.value.policy.version);
+      return <WorkRow key={draftId} draftId={draftId} drafts={drafts} work={work} command={command} fetcher={session.fetcher} />;
+    })}
   </section>;
 }
 
@@ -569,7 +610,7 @@ export function PeopleWorkbench({ fetcher, identity }: { fetcher: typeof fetch; 
 
 function PeopleContent({ session, identity }: { session: PeopleSession; identity: DevIdentity }) {
   const staff = usePeopleQuery<StaffList>(session, "/staff");
-  const drafts = useStaffDrafts(session);
+  const { staff: drafts, work: workDrafts } = usePeopleDrafts(session);
   const [chosen, setChosen] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const list = staff.result.kind === "ready" ? staff.result.value.items : [];
@@ -582,7 +623,10 @@ function PeopleContent({ session, identity }: { session: PeopleSession; identity
   }, [preferred, selected]);
   const restricted = staff.result.kind === "error" && denied(staff.result.error);
   useLayoutEffect(() => {
-    if (restricted) drafts.remove(() => true);
+    if (restricted) {
+      drafts.remove(() => true);
+      workDrafts.retainWork(new Set());
+    }
     if (staff.result.kind === "ready") drafts.remove(entry => !list.some(row => row.staff_id === entry.staff));
   }, [staff.result, restricted]);
   return <section className="people-stack" aria-label="人員資格與權限">
@@ -610,7 +654,8 @@ function PeopleContent({ session, identity }: { session: PeopleSession; identity
         setReloadKey((value) => value + 1);
       }} />}
     {!restricted && identity.roles.some(role => REVIEW_ROLES.includes(role)) &&
-      <ResearchWork key={reloadKey} session={session} onDenied={error => {
+      <ResearchWork key={reloadKey} session={session} drafts={workDrafts} onDenied={error => {
+        workDrafts.retainWork(new Set());
         if (error instanceof PeopleError && error.status === 401) staff.restrict(error);
       }} />}
   </section>;
