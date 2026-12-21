@@ -45,3 +45,8 @@ python3 scripts/check_public_repository.py
 | 退回與稽核鏈 | U 的 return_replay_and_chain 用 aml_officer 製稿、aml_supervisor 退回，重播同鍵、重開新稿，保留原理由、零 submit。逐筆由 core.audit_event 重算 canonical_hash，核對 prior_hash 與 aml.audit_link，M04 未增加共用 audit SELECT。 | 0005 以前不虛構鏈結，正式封存驗證交平台 |
 | 摘要與字典 | U 的 scoped_summary_storage_and_catalog 綁定 Scope(T, automation, case) 呼叫 CaseSummaryAutomationService，重開 repository 讀回原草稿，異租戶不可見。逐欄比對 PG 的名稱、型別與必填性。 | 測試為既有無 scope 的 assistant 綁定參數。正式宿主尚須傳入可信範圍，未啟用摘要服務 |
 | 資料庫與契約 | V 的 standalone 52、一般 server 52+12+10 共 74，含 RLS 與持久化事件檢查。另跑 DEV-8 原提案 34 個預期 SQLSTATE。SQL 語法 9 檔 2712 敘述。契約 240 operations、407 schemas、64 events，以上各 exit 0。 | standalone 無角色驗收，提案結果獨立列計 |
+| 模組回歸 | R 共 147 過、0 敗、0 略過，972.20 秒，exit 0。唯一警告為 Starlette TestClient 使用 httpx 的棄用提示。包含 #318 十項及 UX4 QA。啟動後僅補 U 的測試控制、字典文字與交付文件，新增控制已由上述 U 獨立驗證。 | 非全平台 E2E |
+| 文件及追溯 | V 重生字典無差異，validate_docs 與 check_public_repository 各 exit 0。 | 公開倉庫檢查僅涵蓋既定規則 |
+| 同候選交接 | codex2/ux5-aml-dev-10 → dev，交 Antigravity。候選完整 SHA 以 PR 和 Supervisor handoff 記錄核對。 | 同版獨審、hosted CI、merge 及合併後驗收待原流程回寫 |
+
+正式宿主、M04 專用登入、真實 KMS 與不可變物件、權威身分與業務 ports、摘要 scope 接線、服務容量、外部申報通路與 BIZ-AML-01 由原卡和相應 steward 接續。維持正式通路關閉。未驗正式通知、下游解除限制、付款或退款，未宣告母卡或全平台通過。
