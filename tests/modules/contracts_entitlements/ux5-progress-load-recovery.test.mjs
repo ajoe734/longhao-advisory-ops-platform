@@ -207,6 +207,38 @@ test("application change prevents a late recovery response from restoring anothe
   assert.equal(window.document.body.textContent, "");
 });
 
+test("switching only the case isolates an unavailable case and ignores a late denial", async t => {
+  const window = mount(t);
+  const { document } = window;
+  const late = Promise.withResolvers();
+  const calls = [];
+  const other = { ...progress, application_id: uuid(9), preceding_contract_id: uuid(10) };
+  const fetcher = async (path, options) => {
+    calls.push({ path, options });
+    if (path === endpoint) return calls.length === 1 ? Response.json(draft) : late.promise;
+    return calls.length === 3 ? problem(503) : Response.json(other);
+  };
+  window.render({ id, member: true, fetcher });
+  await until(() => document.querySelector("form"));
+  document.querySelector('button[type="button"]').click();
+  await until(() => calls.length === 2);
+  window.render({ id: other.application_id, member: true, fetcher });
+  await until(() => document.body.textContent.includes(uuid(503)));
+  assert.ok(!document.querySelector("dl, time, a"));
+  assert.doesNotMatch(document.body.textContent, /草稿|舊資料/);
+  noCommands(document.body);
+  document.querySelector('button[type="button"]').click();
+  const link = () => document.querySelector('a[href="#/contracts/' + other.preceding_contract_id + '"]');
+  await until(link);
+  late.resolve(problem(403));
+  await new Promise(resolve => window.requestAnimationFrame(resolve));
+  assert.ok(link());
+  assert.ok(!document.querySelector('[role="alert"]'));
+  const otherPath = "/api/v1/subscriptions/applications/" + other.application_id;
+  assert.deepEqual(calls.map(call => call.path), [endpoint, endpoint, otherPath, otherPath]);
+  checkReads(calls);
+});
+
 test("a 200 with a different ID, missing facts or invalid version never unlocks commands", async t => {
   const invalid = [{ ...draft, application_id: uuid(9) }, { ...draft, checks: null }, { ...draft, application_version: 0 }];
   const { document, calls, retry } = page(t, true, n => Response.json(invalid[n - 1] ?? draft));
