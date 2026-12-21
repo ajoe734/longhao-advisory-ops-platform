@@ -1,4 +1,5 @@
 """UC-14 through the published M01/M02/M08/M13 HTTP routes with fake providers."""
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -45,20 +46,26 @@ def auth(persona, *, other_tenant=False):
     return {"Authorization": f"qa-other-tenant {marker}" if other_tenant else marker}
 
 
-@pytest.fixture
-def seeder():
+@contextmanager
+def service_seeder():
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator())
     with TestClient(create_app(runtime)) as client:
         ready = client.get("/health/ready")
         assert ready.status_code == 200 and ready.json()["loaded_modules"] == 14
-        s = Seeder(client, existing_world(runtime))
+        yield Seeder(client, existing_world(runtime))
+
+
+@pytest.fixture
+def seeder():
+    with service_seeder() as s:
         yield s
 
 
 @pytest.fixture
-def scenario(seeder):
-    profile = onboard_customer(seeder, seed_configuration(seeder), MEMBER, "合成標準會員甲", "+886900000101")
-    return seeder, profile
+def scenario():
+    with service_seeder() as s:
+        profile = onboard_customer(s, seed_configuration(s), MEMBER, "合成標準會員甲", "+886900000101")
+        yield s, profile
 
 
 @pytest.fixture(scope="module")
@@ -386,8 +393,6 @@ def verified_call(s, case_id, etag):
 
 def specialist_projection():
     """Build the jsdom input from the actual authorized HTTP routes, without a server."""
-    from contextlib import contextmanager
-
     with contextmanager(scenario.__wrapped__)() as (s, profile):
         opened = open_case(s, profile["customer_id"], "complaint")
         case_id = opened.body["id"]
