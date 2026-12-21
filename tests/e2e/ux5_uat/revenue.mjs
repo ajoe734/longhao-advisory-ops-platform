@@ -160,20 +160,36 @@ async function revenue(page, trace, check, actors) {
   async function visit(phase, paths, action, row = null, lookup = "") {
     const denied = phase.startsWith("denied");
     const actor = actors[denied ? "sales" : operator];
-    const waiting = paths.map(path => page.waitForResponse(r =>
-      path === metrics || path === economics ? new URL(r.url()).pathname === path : r.url() === origin + path));
-    const [responses, keys] = await Promise.all([Promise.all(waiting), action()]);
-    assert.equal(await identity.inputValue(), actor.key);
+    async function timed(stage, operation) {
+      const start = performance.now();
+      const log = result => console.error("S15.2", check.width, phase, stage, result,
+        Math.round(performance.now() - start), "ms");
+      log("start");
+      try {
+        const value = await operation();
+        log("ok");
+        return value;
+      } catch (error) {
+        log(error.name === "TimeoutError" ? "timeout" : "error");
+        throw error;
+      }
+    }
+    const waiting = paths.map((path, index) => timed("response-" + index, () => page.waitForResponse(r =>
+      path === metrics || path === economics ? new URL(r.url()).pathname === path : r.url() === origin + path)));
+    const [responses, keys] = await Promise.all([Promise.all(waiting), timed("action", action)]);
+    assert.equal(await timed("identity", () => identity.inputValue()), actor.key);
     assert.equal(page.url(), origin + trace.entry);
     const http = [];
-    for (const response of responses) {
+    for (const [index, response] of responses.entries()) {
       const request = response.request();
-      assert.ok((await request.allHeaders()).authorization === actor.authorization);
+      await timed("headers-" + index, async () => {
+        assert.ok((await request.allHeaders()).authorization === actor.authorization);
+      });
       const headers = response.headers();
       assert.equal(response.status(), denied ? 403 : 200);
       http.push({ actor: actor.key, actor_id: actor.actor_id, method: request.method(),
         path: response.url().slice(origin.length), status: response.status(), etag: headers.etag ?? null,
-        correlation: headers["x-correlation-id"], body: await response.json() });
+        correlation: headers["x-correlation-id"], body: await timed("json-" + index, () => response.json()) });
     }
     if (phase === "list" || phase === "denied") checkAnalytics(http, denied);
     if (phase === "list") {
@@ -190,17 +206,17 @@ async function revenue(page, trace, check, actors) {
       screen.locator(".analytics [role=alert]")] : [buttons.nth(1), screen.locator(".analytics-economics")];
     if (row) targets.push(panel.getByRole("heading", { name: "批次 " + row.id, exact: true }));
     // Preserve a complete but wrong rendering as a measured failure.
-    await Promise.all(targets.map(target => target.waitFor({ timeout: 5000 }).catch(error => {
+    await Promise.all(targets.map((target, index) => timed("dom-" + index, () => target.waitFor({ timeout: 5000 })).catch(error => {
       if (error.name !== "TimeoutError") throw error;
     })));
-    const view = await screen.evaluate(readRevenue, denied);
+    const view = await timed("view", () => screen.evaluate(readRevenue, denied));
     if (!matchesRevenue(view, denied ? [] : rows, row, problems, lookup)) check.failures.push(phase);
     check.steps.push({ phase, http, keys: Array.isArray(keys) ? keys : [], view,
       roles: actor.roles, actor_type: actor.actor_type });
-    await panel.evaluate(node => node.scrollIntoView({ block: "center" }));
-    const box = await panel.boundingBox();
+    await timed("scroll", () => panel.evaluate(node => node.scrollIntoView({ block: "center" })));
+    const box = await timed("bounds", () => panel.boundingBox());
     assert.ok(box && box.y >= 0 && box.y + box.height <= 900);
-    await screenshot(page, check, phase);
+    await timed("screenshot", () => screenshot(page, check, phase));
   }
 
   await visit("list", [list, metrics, economics], () => page.goto(origin + trace.entry));
