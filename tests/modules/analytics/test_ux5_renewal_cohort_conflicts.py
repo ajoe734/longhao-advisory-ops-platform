@@ -7,6 +7,7 @@ import pytest
 
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from modules.analytics.domain import TAIPEI
+from modules.analytics.improvement_handoff import ImprovementHandoff
 from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
 from modules.contracts_entitlements.domain import Contract, Entitlement
@@ -53,13 +54,17 @@ def snapshot(*rows, items=(ITEM,), setup=None, cutoff=EXPIRY, repository=None):
             setup(state)
 
     crm.atomic(populate)
-    world = SimpleNamespace(tenant_id=TENANT, modules={
-        "M02": SimpleNamespace(repository=contracts), "M10": SimpleNamespace(repository=crm)})
-    service = AnalyticsService(ModuleFacts(lambda: world), None, clock=lambda: EXPIRY + timedelta(days=1))
+    service = analytics(contracts, crm)
     query = ("2026-01-01", "2026-02-01", "module_data", cutoff.isoformat())
     view = service.view(ACTOR, *query)
     metric = next(row for row in view["metrics"] if row["id"] == "renewal_rate")
     return metric, service.records(ACTOR, "renewal_rate", *query, None, 0, 100)
+
+
+def analytics(contracts, crm):
+    world = SimpleNamespace(tenant_id=TENANT, modules={
+        "M02": SimpleNamespace(repository=contracts), "M10": SimpleNamespace(repository=crm)})
+    return AnalyticsService(ModuleFacts(lambda: world), None, clock=lambda: EXPIRY + timedelta(days=1))
 
 
 @pytest.mark.parametrize("at", [AT, AT.astimezone(TAIPEI), AT + TICK])
@@ -290,3 +295,10 @@ def test_event_rule_can_precede_generation_rule():
     record, = detail["records"]
     assert {ref["resource"]: ref["version"] for ref in record["sources"] if ref["module"] == "M10"} == {
         "source_generation": "2", "source_decision": "1"}
+    contracts = Entitlements()
+    contracts.atomic(lambda state: state.entitlements.update({(TENANT, item.id): item}))
+    selection = dict(metric="renewal_rate", group=group["key"], record_id=item.id,
+                     start="2026-01-01", end="2026-02-01", as_of=detail["period"]["as_of"])
+    preview = ImprovementHandoff(analytics(contracts, crm)).preview(ACTOR, selection)
+    assert preview.rule_versions == ("2",)
+    assert [ref.version for ref in preview.evidence if ref.resource == "source_decision"] == ["1"]
