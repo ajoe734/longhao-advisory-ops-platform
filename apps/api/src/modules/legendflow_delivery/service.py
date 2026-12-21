@@ -664,7 +664,6 @@ class LegendflowDeliveryService:
         if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= _REASON_RE_MAX:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
         correlation_id = self._correlation(correlation_id)
-        now = self._clock()
 
         request = {"delivery_id": delivery_id, **body}
         # Skip the pre-CAS read and the provider network lookup whenever a
@@ -688,12 +687,14 @@ class LegendflowDeliveryService:
             return message
 
         snapshot = self.repository.read(fetch, scope=Scope(context.tenant_id, "reconcile", command))
+        started_at = self._clock()
         try:
             outcome = None if snapshot is None else self.channel_send.lookup(snapshot.channel, snapshot.provider_idempotency_key)
         except TimeoutError:
             # No provider evidence was received. Leave the version and
             # command key available for a retry against the same message.
             raise DependencyUnavailableError("provider lookup timed out", code="lookup_unavailable") from None
+        now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
             assert outcome is not None  # only reached when no idempotency receipt existed above
@@ -705,7 +706,7 @@ class LegendflowDeliveryService:
             attempt = DeliveryAttempt(
                 id=new_id(), tenant_id=context.tenant_id, message_id=message.id, attempt_no=message.attempt_count + 1,
                 provider=CHANNEL_PROVIDER_NAME.get(message.channel, message.channel), outcome=attempt_outcome,
-                started_at=now, created_at=now, updated_at=now, finished_at=now,
+                started_at=started_at, created_at=now, updated_at=now, finished_at=now,
                 provider_message_id=outcome.provider_message_id, error_code=outcome.error_code,
             )
             state.attempts[(context.tenant_id, attempt.id)] = attempt
@@ -961,8 +962,6 @@ class LegendflowDeliveryService:
         Commit the intent before sending. An expired lease with an unresolved
         intent can only look up the original provider key.
         """
-        now = self._clock()
-
         def prepare(state: StoreState) -> _JobPrep:
             checked_at = self._clock()
             job = state.jobs[(tenant_id, job_id)]
@@ -977,7 +976,7 @@ class LegendflowDeliveryService:
                 # left for this worker to do.
                 state.provider_pending.pop((tenant_id, job_id), None)
                 job.status, job.lease_owner, job.lease_until = "sent", None, None
-                job.updated_at = now
+                job.updated_at = checked_at
                 return _JobPrep(JobOutcome(job.id, message.id, message.status))
 
             # A stopped publication can still have reached the provider.
@@ -997,10 +996,10 @@ class LegendflowDeliveryService:
                 self._suppress(state, message, job, denial or "publication_missing", checked_at, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
             if publication.state in {"withdrawn", "corrected"}:
-                self._suppress(state, message, job, f"publication_{publication.state}", now, final_job_status="cancelled")
+                self._suppress(state, message, job, f"publication_{publication.state}", checked_at, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
             if self._report_revoked(state, tenant_id, publication):
-                self._suppress(state, message, job, "signature_revoked", now, final_job_status="cancelled")
+                self._suppress(state, message, job, "signature_revoked", checked_at, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
 
             fingerprint = message.channel
@@ -1015,7 +1014,7 @@ class LegendflowDeliveryService:
                 )
                 allowed, reason = resolve_delivery_permission(purpose="service", binding=binding, preference=preference)
                 if not allowed:
-                    self._suppress(state, message, job, reason, now, final_job_status="cancelled")
+                    self._suppress(state, message, job, reason, checked_at, final_job_status="cancelled")
                     return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
                 fingerprint = binding.destination_hmac if binding else message.channel
 
@@ -1077,7 +1076,8 @@ class LegendflowDeliveryService:
             if done is not None:
                 return done
 
-        def record(state: StoreState, result: SendOutcome, *, awaiting_lookup: bool = False) -> JobOutcome:
+        def record(state: StoreState, result: SendOutcome, started_at: datetime, finished_at: datetime,
+                   *, awaiting_lookup: bool = False) -> JobOutcome:
             job = state.jobs.get((tenant_id, job_id))
             message = state.deliveries.get((tenant_id, prep.message_id))
             if (job is None or message is None or job.lease_owner != worker_id
@@ -1092,26 +1092,26 @@ class LegendflowDeliveryService:
             if (not awaiting_lookup and not prep.lookup_only
                     and result.outcome in {"timeout", "unknown"} and not result.provider_message_id):
                 # The immediate lookup added no evidence to the recorded send.
-                dead = self._fail_job(job, "provider_result_unknown", now)
+                dead = self._fail_job(job, "provider_result_unknown", finished_at)
                 return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
             message.attempt_count += 1
             attempt = DeliveryAttempt(
                 id=new_id(), tenant_id=tenant_id, message_id=message.id, attempt_no=message.attempt_count,
                 provider=CHANNEL_PROVIDER_NAME.get(message.channel, message.channel),
                 outcome={"accepted": "accepted", "rejected": "rejected", "timeout": "unknown", "unknown": "unknown"}[result.outcome],
-                started_at=now, finished_at=now, created_at=now, updated_at=now,
+                started_at=started_at, finished_at=finished_at, created_at=finished_at, updated_at=finished_at,
                 provider_message_id=result.provider_message_id, error_code=result.error_code,
             )
             state.attempts[(tenant_id, attempt.id)] = attempt
 
             if result.outcome == "accepted":
-                message.apply_receipt("accepted", now)
+                message.apply_receipt("accepted", finished_at)
                 message.last_error_code = job.last_error_code = None
                 message.version += 1
-                message.updated_at = now
+                message.updated_at = finished_at
                 job.status, job.lease_owner, job.lease_until = "sent", None, None
-                job.updated_at = now
-                self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=now)
+                job.updated_at = finished_at
+                self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=finished_at)
                 return JobOutcome(job.id, message.id, "accepted")
 
             if result.outcome == "rejected":
@@ -1119,9 +1119,9 @@ class LegendflowDeliveryService:
                     message.status = "failed"
                 message.last_error_code = result.error_code
                 message.version += 1
-                message.updated_at = now
-                self._fail_job(job, result.error_code, now)
-                self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=now)
+                message.updated_at = finished_at
+                self._fail_job(job, result.error_code, finished_at)
+                self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=finished_at)
                 return JobOutcome(job.id, message.id, "failed")
 
             # still unknown after a provider lookup: safe bounded retry on the same key.
@@ -1130,30 +1130,40 @@ class LegendflowDeliveryService:
                 message.status = "unknown"
                 message.last_error_code = "provider_result_unknown"
             message.version += 1
-            message.updated_at = now
+            message.updated_at = finished_at
             if message.status == "unknown":
-                self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=now)
+                self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=finished_at)
             if awaiting_lookup:
                 return JobOutcome(job.id, message.id, "unknown")
-            dead = self._fail_job(job, "provider_result_unknown", now)
+            dead = self._fail_job(job, "provider_result_unknown", finished_at)
             return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
 
+        # Timestamp each provider call separately, after the authorization
+        # commit and before waiting for the transaction that stores its result.
         if not prep.lookup_only:
+            send_started = self._clock()
             try:
                 sent = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
             except (DependencyUnavailableError, TimeoutError):
                 sent = SendOutcome("unknown", error_code="provider_send_unavailable")
-            if sent.outcome not in {"timeout", "unknown"}:
-                return self.repository.atomic(lambda state: record(state, sent), scope=scope)
+            send_finished = self._clock()
+            awaiting_lookup = sent.outcome in {"timeout", "unknown"}
             # Keep the lease and intent. A crash during the next round trip
             # must not lose a provider reference already returned by send().
-            self.repository.atomic(lambda state: record(state, sent, awaiting_lookup=True), scope=scope)
+            outcome = self.repository.atomic(
+                lambda state: record(state, sent, send_started, send_finished, awaiting_lookup=awaiting_lookup),
+                scope=scope,
+            )
+            if not awaiting_lookup:
+                return outcome
 
+        lookup_started = self._clock()
         try:
             lookup = self.channel_send.lookup(prep.channel, prep.idempotency_key)
         except (DependencyUnavailableError, TimeoutError):
             lookup = SendOutcome("unknown", error_code="provider_lookup_unavailable")
-        return self.repository.atomic(lambda state: record(state, lookup), scope=scope)
+        lookup_finished = self._clock()
+        return self.repository.atomic(lambda state: record(state, lookup, lookup_started, lookup_finished), scope=scope)
 
     # ---- command transaction helpers -------------------------------------
 

@@ -894,6 +894,54 @@ def test_unknown_after_stop_still_resolves_original_without_resending(pg, operat
     assert service.get_member_feed(member_a).data["items"] == []
 
 
+@pytest.mark.parametrize("accepted_by", ["send", "lookup", "reconcile"])
+def test_attempt_times_follow_authorization_and_the_actual_provider_call(pg, operator, accepted_by):
+    """An accepted attempt must finish after the decision that authorized its send."""
+    from modules.legendflow_delivery.ports import SendOutcome
+    from modules.legendflow_delivery.repository import Scope
+
+    host = _host(pg.dsn)
+    assert host.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    if accepted_by != "send":
+        host.channel_send.queue(key, SendOutcome("timeout", "original-ref"))
+    if accepted_by == "lookup":
+        host.channel_send.seed_accepted(key, "original-ref")
+
+    def delayed(method, seconds):
+        def call(*args):
+            host.clock.advance(seconds)
+            return method(*args)
+        return call
+
+    host.entitlements.current = delayed(host.entitlements.current, 1)
+    host.channel_send.send = delayed(host.channel_send.send, 2)
+    host.channel_send.lookup = delayed(host.channel_send.lookup, 3)
+    tally = host.dispatch_worker(environment="test").run_once("timing", TENANT)
+    if accepted_by == "reconcile":
+        assert tally.unknown == 1
+        host.channel_send.seed_accepted(key, "original-ref")
+        service = host.service(environment="test")
+        row, = service.list_deliveries(operator).data["items"]
+        service.reconcile_delivery(operator, row["id"], {"reason_code": "check"},
+                                   expected_version=row["version"], idempotency_key="timed-lookup")
+    else:
+        assert tally.accepted == 1
+
+    state = configured_repository(pg.dsn).read(lambda s: s, scope=Scope(TENANT, "staff_list"))
+    message, = state.deliveries.values()
+    attempts = sorted(state.attempts.values(), key=lambda a: a.attempt_no)
+    accepted = attempts[-1]
+    assert message.status == accepted.outcome == "accepted"
+    assert message.last_authorized_at == attempts[0].started_at > NOW
+    assert (attempts[0].finished_at - attempts[0].started_at).total_seconds() == 2
+    assert accepted.finished_at == message.accepted_at == host.clock()
+    if accepted_by != "send":
+        assert attempts[0].outcome == "unknown" and len(attempts) == 2
+        assert accepted.started_at >= attempts[0].finished_at
+        assert (accepted.finished_at - accepted.started_at).total_seconds() == 3
+
+
 def test_worker_crash_after_send_recovers_lease_by_lookup_only(pg):
     from unittest.mock import Mock
     from test_contract_worker_http import _envelope
