@@ -164,3 +164,86 @@ PY
 | git diff --check | 通過 | 0 |
 
 既有 analytics、QA 與排列檢查各一則 Starlette TestClient 的 httpx 棄用警告。只用合成 M02、M10 記憶體資料與 FakeEvidencePort，核准、結案、異常資料由測試注入。未變更 CRM、中央契約、migration、畫面或正式設定。未跑本機 PG、瀏覽器或外部驗收。最後提交只更新本檔，候選完整 SHA 由 PR #384 與 handoff 核對。待 Codex 同 SHA 獨審與必要 CI，合併後接回 UX5-KPI W02，保留母卡驗收。
+
+## PR #384 截止後沖回退修（Codex 獨審）
+
+共同基底 `90a5117d93fd14afa86fa371d5d6d3234b2a0e9e`，退修候選 `17b3b2077ff88ad1c9678740cb9e11249bcb33e2`。本次觸發為 M10 沖回覆寫核准，與上輪跨批重播不同。測試提交 `96c40cafba19038eeedfe5bd1fff33359ef8cf3d` 保留舊產品碼。修正與補測提交 `dded5ce40dcc53170e70e47ce3f04b7c8aa878aa`。最後只更新本檔，候選完整 SHA 見機器 handoff 和 PR head。
+
+UC_11 到期件數口徑沿用。crm/service.py 的 decide_conversion 同步寫入 decision_at、converted_at 及核准事件。workers/tasks/crm/consumer.py 將 finance.refund_confirmed 交給 reverse_conversion_for_refund，原列變 reversed、版本加一、updated_at 更新。_emit_conversion_decided 依 crm.conversion_decided v1 發事件，payload.contract_id 對應 contract_service_id。_emit 再取時鐘，故事件時間可稍晚。原 _renewal 只認當前 approved，造成歷史查詢遺失核准。
+
+最小重現使用記憶體 M02、M10、SyntheticSourceInputs、FakeEvidencePort。refunded_batch 兩次正式 generate_source，注入已轉換商機和核准列，呼叫正式核准事件產生器與 reverse_conversion_for_refund。以 2026-01-09 00:00:00 UTC 為核准與截止，1µs 後沖回，逐欄比對 AnalyticsService.view 的 renewal_rate 與 records。沒有重跑 reviewer 的完整銷售命令鏈，退款 consumer 另跑既有 CRM 測試。
+
+| 觸發／驗收 | 修改與驗證 | 舊版 → 修正版 |
+| --- | --- | --- |
+| 固定截止、兩種順序及版本 | module_facts.py 的 _renewal 在 decision_at ≤ as_of < updated_at 查 _prior_renewal_version，核對同租戶商機、服務索引、事件時間、序號及相鄰版本。test_refund_preserves_approval_snapshot | 沖回後 0/1、complete、無缺口 → 正反序均維持 1/1，核准 v2 或 v4，無未來版本。 |
+| 沖回邊界、跨租戶與缺證 | test_refund_effective_at_boundary、test_refund_unverified_history、test_refund_delayed_emit_and_foreign_collision | 同時核准與沖回、沖回當下及後 1µs 維持 0/1。缺任一同租戶事件、版本／服務／時間／商機不符從靜默 0/1 改為顯示缺口、分層無比率。另驗延遲發事件和異租戶同 ID 不改結果。 |
+| S05 衝突、重播、無核准、不同權益 | 保留 _renewal_replay、來源規則和衝突診斷，續約全檔與上節 30 排列 | 衝突仍不可比，等價重播單一分母，無核准 0/1，不同權益分列。 |
+
+Python 3.12.3、pytest 9.2.0。舊產品碼第一條 check 退出 1，8 失敗、4 通過、61 未選。修正後同命令退出 0，13 通過、61 未選，含新增延遲發事件案例。
+
+```sh
+export PYTHONPATH=apps/api/src
+T=tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py
+check(){ python3 -B -m pytest -q -p no:cacheprovider --tb=short -rs "$@"; }
+check "$T" -k test_refund
+check "$T"
+check tests/modules/analytics/ --ignore="$T"
+check qa/test_ux_v4_analytics.py
+check tests/modules/crm/test_ux5_annual_obligation.py::test_order_replay_and_new_demand
+check tests/modules/crm/test_crm_contract_worker_http.py::test_refund_confirmed_reverses_an_approved_conversion
+git diff --check 90a5117d93fd14afa86fa371d5d6d3234b2a0e9e HEAD
+```
+
+另以兩批正式生成、三批合成同源重播及第二權益檢查分頁、權限、改善預覽與五批排列，退出 0。
+
+```sh
+PYTHONPATH=apps/api/src:tests/modules/analytics python3 -B - <<'PY'
+from itertools import permutations
+from longhao_platform.types import PlatformError
+from test_ux5_renewal_cohort_conflicts import *
+item, crm, before = refunded_batch(EXPIRY + TICK)
+contracts = Entitlements()
+other = replace(item, id="second", contract_id="another")
+contracts.atomic(lambda s: s.entitlements.update({(TENANT,x.id):x for x in (item,other)}))
+svc = analytics(contracts, crm)
+args = ("renewal_rate","2026-01-01","2026-02-01","module_data",EXPIRY.isoformat())
+crm.atomic(lambda s: seed(s,decision("second-event",other)))
+def page(actor,offset):
+    return svc.records(actor,*args,None,offset,1)
+first, second = page(ACTOR,0), page(ACTOR,1)
+assert first["next_offset"] == 1 and second["next_offset"] is None
+assert first["records"] == before[1]["records"] and second["records"][0]["id"] == other.id
+try:
+    page(replace(ACTOR,roles=frozenset()),0)
+except PlatformError as exc:
+    assert exc.status == 403
+else:
+    raise AssertionError
+preview = ImprovementHandoff(svc).preview(ACTOR,dict(metric=args[0],group=first["records"][0]["group"],
+    record_id=item.id,start=args[1],end=args[2],as_of=before[1]["period"]["as_of"]))
+assert [r.version for r in preview.evidence if r.resource=="approved_renewal"] == ["2"]
+print("pagination, 403, preview v2 passed")
+def extra(s):
+    replay = s.source_decisions[TENANT,"replay"]
+    for i in range(4,7):
+        seed(s,replace(replay,signal=replace(replay.signal,id=str(i)),generation_id="run-"+str(i),evaluated_at=AT+i*TICK))
+crm.atomic(extra)
+expected = snapshot(items=(item,other),repository=crm)
+assert expected[0]["groups"][0]["numerator"] == "1" and not expected[0]["gaps"]
+entries = crm.snapshot().source_decisions
+for n,order in enumerate(permutations(k for k in entries if k[1]!="second-event"),1):
+    def reorder(s):
+        s.source_decisions = {k:entries[k] for k in (*order,(TENANT,"second-event"))}
+    assert snapshot(items=(item,other),repository=crm,setup=reorder) == expected
+assert n == 120
+print(n,"orders passed")
+PY
+```
+
+| 檢查 | dded5ce4 結果 | 退出碼 |
+| --- | --- | --- |
+| 續約檔、其餘 analytics、QA、CRM 重播、CRM 退款 consumer | 74、180、22、2、1 通過，共 279 通過，0 失敗、0 略過 | 各 0 |
+| 上節 OpenAPI 排列、上列五批排列 | 30 組摘要與明細符合契約、120 種順序一致。分頁正確，無權限 403，preview 只引用 v2 | 各 0 |
+| git diff --check | 通過 | 0 |
+
+其餘 analytics、QA 與 OpenAPI 各一則 Starlette TestClient 的 httpx 棄用警告。只改 analytics 唯讀投影、測試及本證據。CRM、API、事件、migration、畫面及正式設定無變更。未執行本機 PG、瀏覽器或外部驗收。同候選 Codex 獨審、必要 hosted CI 與合併待原流程核對，接回 UX5-KPI W02，保留母卡驗收。
