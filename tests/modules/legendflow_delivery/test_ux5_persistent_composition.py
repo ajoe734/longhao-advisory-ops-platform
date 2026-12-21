@@ -1366,7 +1366,9 @@ def _assert_platform_recovery(pg, runtime, key):
         path = "/api/v1/deliveries"
         assert client.get(path).status_code == 401
         client.headers["authorization"] = "Bearer synthetic-host"
-        row, = client.get(path).json()["items"]
+        page = client.get(path)
+        assert page.status_code == 200
+        row, = page.json()["items"]
         assert (row["state"], row["provider_message_ref"]) == ("unknown", "original-ref")
         recovery = path + "/" + row["id"] + "/reconciliation"
         headers = {"If-Match": f'"{row["version"]}"', "Idempotency-Key": "platform-replay"}
@@ -1423,10 +1425,8 @@ def _assert_platform_recovery(pg, runtime, key):
     for case in ("configured", "no-host", "no-resolver", "mixed", "synthetic")
     if mode != "production" or case not in {"mixed", "synthetic"}
 ])
-def probe_platform_discovery(pg, monkeypatch, environment, case):
-    """Run with pytest -o python_functions=probe_* until plugin.register is in scope."""
-    from fastapi.testclient import TestClient
-    from longhao_platform.http import create_app
+def test_platform_discovery(pg, monkeypatch, environment, case):
+    """Discover M09 from the platform manifest after committing an unknown delivery."""
     from longhao_platform.synthetic_world import existing_world
     from modules.legendflow_delivery.plugin import register
 
@@ -1441,21 +1441,30 @@ def probe_platform_discovery(pg, monkeypatch, environment, case):
     def mounts():
         return sum("M09" in getattr(router, "tags", ()) for router in runtime.routers)
 
-    if case == "synthetic":
-        assert (status, mounts()) == ("loaded", 1)
-        assert world is not None and world.modules["M09"].repository.is_fake
-    elif case == "configured":
-        with TestClient(create_app(runtime)) as client:
-            response = client.get("/api/v1/deliveries", headers={"authorization": "Bearer synthetic-host"})
-        count = len(response.json()["items"]) if response.status_code == 200 else None
-        initial = mounts()
-        try:
-            register(runtime)
-        except RuntimeError:
-            pass
-        assert (status, initial, response.status_code, count, mounts()) == ("loaded", 1, 200, 1, 1)
-        assert world is None
-        _assert_platform_recovery(pg, runtime, key)
-    else:
+    if case not in {"configured", "synthetic"}:
         assert (status, mounts()) == ("broken", 0)
         assert world is None or "M09" not in world.modules
+        return
+
+    assert (status, mounts()) == ("loaded", 1)
+    with pytest.raises(RuntimeError, match="already registered"):
+        register(runtime)
+    assert mounts() == 1
+    if case == "synthetic":
+        assert world is not None and world.modules["M09"].repository.is_fake
+        assert world.status()["workers"].count("M09.dispatch") == 1
+    else:
+        assert world is None
+        _assert_platform_recovery(pg, runtime, key)
+
+
+@pytest.mark.parametrize("injected", ["host", "resolver"])
+def test_synthetic_registration_rejects_even_one_configured_dependency(pg, injected):
+    from longhao_platform.synthetic_world import existing_world
+    from modules.legendflow_delivery.plugin import register
+
+    runtime = _runtime(pg, environment="test", synthetic=True,
+                       host=injected == "host", resolver=injected == "resolver")
+    with pytest.raises(RuntimeError, match="configured host"):
+        register(runtime)
+    assert not runtime.routers and existing_world(runtime) is None

@@ -1,11 +1,8 @@
 """``longhao_platform.app.PlatformRuntime.discover_modules()`` registration hook.
 
-Wires this module's own fake/synthetic adapters when the platform is running
-with synthetic providers (local/development/test). There is no real
-LINE/SMS/email/entitlement/publication adapter yet, so in production
-``LegendflowDeliveryService``'s own guard raises and module discovery
-correctly reports M09 as broken (``MODULE_REGISTRATION_FAILED``) rather than
-silently serving member data through synthetic channel/entitlement ports.
+Only explicit synthetic test/development runtimes can use the in-memory
+world. Configured runtimes must supply a trusted host and identity resolver
+before discovery. Registration failures propagate to the platform.
 """
 from __future__ import annotations
 
@@ -322,6 +319,20 @@ class SyntheticReportEligibility:
 
 
 def register(runtime: Any) -> None:
+    synthetic = (
+        getattr(runtime.config, "environment", None) in {"test", "development"}
+        and getattr(runtime.config, "synthetic_providers", None) is True
+        and getattr(runtime, "m09_host", None) is None
+        and getattr(runtime, "m09_context_resolver", None) is None
+    )
+    if not synthetic:
+        from . import composition
+
+        composition.register_configured(runtime)
+        return
+
+    if any(MODULE_ID in getattr(router, "tags", ()) for router in runtime.routers):
+        raise RuntimeError("M09 router already registered")
     repository = InMemoryRepository()
     world = world_for(runtime)
     eligibility = SyntheticReportEligibility(world) if world else None
