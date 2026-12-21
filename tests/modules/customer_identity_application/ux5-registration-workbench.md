@@ -60,3 +60,43 @@ git diff --check 42aa7dbc..HEAD
 - **契約交接**。沿 [registration-queue-http-contract](../../../database/proposals/ux-v5/profile/registration-queue-http-contract.md) 交 API／RBAC steward。公開列表保留原五個 query、無 tenant 欄和條件式 has_open_correction。工作台傳送授權到 M01 讀取投影 `GET /api/v1/legendflow/registration-work-items`。此模組轉接路徑不列入自動 schema，無查詢參數，僅傳同一次伺服器授權的 tenant、as_of 與工作必要欄位給 WorkItemSource，再由 shell 比對 tenant 並去除。只將簽署游標傳給清單，每頁核對身分、as_of；至多 40 頁、每頁 200，衝突自首查重試一次，超限或來源失效不回局部清單。此處未改共用 OpenAPI、產生器、RBAC、事件或 migration。
 - **母卡仍待驗**。保留原 UC-01-A 至 D、W01–W05、E2E-01／06／07 與 `operational_acceptance_sha`、`ux_v5_acceptance_report`。本卡接通已有的唯讀問卷與附件版本摘要，逐題內容與原檔取用、正式人工／獨立核對命令及 UC03/04 結論、UC21 修復子工作、真正網站更正結案、身分合併影響和單案取消仍需原卡驗收。未把任何自動檢核列為人工通過。
 - **環境與上線**。本 VM 禁止啟動產品或瀏覽器伺服器。未執行真機 Chrome／Windows Edge、1280／1440／1600、鍵盤、讀屏、縮放、畫面錄製，未驗 PostgreSQL／RLS 或跨程序恢復。正式來源權限、指派與期限政策、游標金鑰、持久化及外部端點待設定與驗證。LegendFlow 為 NOT_CONNECTED。無外部專案變更。
+
+## PR #366 首次 CI 退回與復驗
+
+首次候選 `38bdf15f3d80eedcb8d2f06f255ef3f70954cc97`，開發基底仍為 `42aa7dbc281aa33ba9c131a3e40472acf51ef5bc`。本輪依 [GitHub run 50708392329](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50708392329) 的兩個失敗工作修正。當時未收到獨立審查結論。
+
+- [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50708392329/job/156473085652) 直接 checkout 首次候選。離線 pytest 1154 過、10 敗，退出 1，全部出在 `test_profile.py`。同一工作 Node 測試 2860 過、0 略過，不能抵銷上述失敗。
+- [contracts-and-documentation](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50708392329/job/156473085228) checkout GitHub 測試合併 `7dfc639ccb441448fc4cf8b9f51f902b43099e75`，當次 dev 為 `72526deb0ba9479c2fe0ef6746897d83e7ada655`。全 qa 271 過、1 敗，退出 1。[資料庫工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50708392329/job/156473085669) 通過，未驗 M01 跨程序持久化。
+
+| 觸發與驗收 | 正式來源、修正邊界 | 首次候選 → 修正版 | 仍待驗 |
+|---|---|---|---|
+| S00.2 原 360 路徑，切換到可看客戶但無收件讀權的財務人員 | [onboarding.tsx](../../../apps/admin/src/screens/onboarding.tsx) 的 Customer360Screen、RegistrationPanel。依 get_customer_360 與 get_legendflow_registration 的不同權限，保留原頁手動查詢，清單及連結自動讀取只給六角色 | A 舊版退出 1，換身分後缺空白查詢欄。B 以新案例驗舊產品也退出 1，原欄位在關閉的 details 內。[既有操作腳本](../../e2e/ux5_uat/profile.mjs) 直接等候並填寫該欄。修正 `d3f984b38266e66641940e34322f7625b778b8c6` 後 A、B 各 1 過，退出 0。A 經正式 App 和 TestClient 走八次 GET、七筆讀取稽核、零寫入，財務主動查詢得到 403 和參考碼 | JSDOM 無幾何可見性，B 檢查遮蔽祖先與實際送出。實機操作仍待驗 |
+| S00.2 回執驗證、缺件後重查 | [http.py](../../../apps/api/src/modules/customer_identity_application/http.py) 的 create_fastapi_router。平台覆寫回應標頭，詳情 GET 成功稽核和拒絕問題沿用 M01 獨立識別，不採用外部傳入值。只有缺件 503 對齊平台標頭、問題編號與 instance。清單保留原規則 | C 舊版退出 1，[profile_read](../../e2e/ux5_uat/receipt.py) 報 wrong M01 audit ID，亦使八個缺步驟反例提前失敗。D 加入實際讀回稽核的斷言後，修正前僅 3 個相異識別，預期 4，退出 1。`e45e785df62bf71eb07dc7d398b8fd69b9748c8d` 後 D 1 過、2 未選，E 53 過，均退出 0 | 合成來源，無 schema、migration 或 RBAC 異動 |
+| 從未結更正或同戶佇列換到財務身分 | P 透過正式 API 取財務 360，另驗清單和詳情均 403。J 的兩個 switch to finance 案例檢查當前 DOM 和請求身分 | `f176d57bbcf002bf7f455ab15be079a793364ddc` 補測。兩案均只重讀財務可見的同戶摘要，無清單或詳情預載、殘留原件或 POST。初寫案例曾在 main 掛載前讀取文字，改等原筆按鈕後兩案通過 | 非瀏覽器截圖證據 |
+| 工作來源全等檢查 | [plugin.register](../../../apps/api/src/modules/customer_identity_application/plugin.py) 在 PlatformRuntime.discover_modules 期間註冊 REGISTRATION_SOURCE。無資料時仍須能發現來源，不能延至第一筆資料或用既有名稱掩蓋 | Q 於 `e45e785d` 45 過、1 敗。H 在首次候選和 `f176d57b` 均退出 1，唯一額外項為 `legendflow_registrations` | **阻擋合併**。請 Supervisor 協調 QA steward 或擴原卡範圍，在 [第 215 行的預期集合](../../../qa/test_ux_v4_shell.py#L215) 加入該字串，保留全等及原拒絕案例。先例為 [#78 的 people-signing](https://github.com/ajoe734/longhao-advisory-ops-platform/commit/79ebaea4ee15c7dad3ae6ef8ddf53af5024400ce)。此檔未改 |
+
+沿用上節 M、Q 和 D。A、C、H 為原測試，B、D 的增量斷言先在未修正的對應產品碼執行。各組分開執行。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+T=tests/modules/customer_identity_application
+U=tests/e2e/ux5_uat/test_profile.py
+python3 -m pytest -q --tb=short "$U::test_app_native_dom" # A
+node --test --test-name-pattern="legacy Customer360" "$T/ux5-registration-workbench.test.mjs" # B
+python3 -m pytest -q --tb=short "$U::test_offline_never_grants_credit" # C
+python3 -m pytest -q -rs --tb=short "$U" # E
+python3 -m pytest -q -rs --tb=short qa/test_ux_v4_shell.py::test_normal_empty_response_and_unauthorized_staff_boundary # H
+node --test --test-concurrency=2 "$T"/ux5-*.test.mjs # N2
+```
+
+產品和測試版 `f176d57bbcf002bf7f455ab15be079a793364ddc` 的 M 133 過、N2 81 過（含原清單 8 案和工作台 24 案）、E 53 過。三組皆退出 0，無略過，Python 有既有 TestClient 棄用警告。上節 TypeScript、契約及差異檢查均退出 0，中央契約數量不變。H 仍失敗。後續只補本紀錄，最終候選須另核 PR head、獨審及 CI。母卡 W01–W05、兩項 required_acceptance 與上述環境限制均保留。
+
+### 本輪各修正提交的 GitHub 結果
+
+| 修正提交 | ux5-uat 直接 checkout 該提交 | 共用 QA 在 GitHub 測試合併的結果 |
+|---|---|---|
+| [d3f984b3](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50710430123) | 360 換身分已恢復。pytest 1155 過、9 敗，剩稽核識別問題。Node 2861 過 | `c438183559ef509b7df47be243daa6fd2b109c70`，271 過、H 失敗 |
+| [e45e785d](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50710651951) | 稽核識別修復。pytest 1164 過，Node 2861 過 | `e9d58f9c463776567e2fa5f8fb875e6b449c0020`，271 過、H 失敗 |
+| [f176d57b](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50711038730) | [pytest 1164 過，Node 2863 過、0 略過](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50711038730/job/156481381393)。Node 第 2114–2116 案為兩次換身分和原查詢入口 | [`973758b1b0309b8632d9a52f20521a78caff3261`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50711038730/job/156481381119)，271 過、H 失敗 |
+
+三次資料庫工作均成功，三次共用 QA 均退出 1。實跑 `PYTHONPATH=.:apps/api/src python3 -c 'from longhao_platform.app import PlatformRuntime as R; print([(s.name, s.endpoint) for s in R.bootstrap().work_item_sources]); print(R.bootstrap(discover_modules=False).work_item_sources)'` 退出 0。預設八個來源包含 `legendflow_registrations` 與原有七項，關閉模組探索時為空。此結果不替代 H 的全等斷言。
