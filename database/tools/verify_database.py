@@ -55,6 +55,8 @@ DECLARE
     expected_fks integer;
     mutable boolean;
     binding record;
+    -- regprocedure and pg_get_expr use the same search path for qualification.
+    tenant_filter CONSTANT text := format('(tenant_id = %s)', 'core.current_tenant_id()'::regprocedure);
 BEGIN
     IF NOT has_schema_privilege('longhao_m14','internal_audit','USAGE')
        OR has_schema_privilege('longhao_m14','internal_audit','CREATE')
@@ -69,8 +71,11 @@ BEGIN
     LOOP
         mutable := relation = 'internal_audit.plan'::regclass;
         IF NOT EXISTS (SELECT FROM pg_class WHERE oid=relation AND relrowsecurity AND relforcerowsecurity)
+           OR (SELECT count(*) FROM pg_policy WHERE polrelid=relation) <> 1
            OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=relation AND polname='tenant_isolation'
-                          AND polqual IS NOT NULL AND polwithcheck IS NOT NULL) THEN
+                          AND polcmd='*' AND polpermissive AND polroles=ARRAY[0::oid]
+                          AND pg_get_expr(polqual,polrelid)=tenant_filter
+                          AND pg_get_expr(polwithcheck,polrelid)=tenant_filter) THEN
             RAISE EXCEPTION 'missing UC-20 tenant isolation on %', relation;
         END IF;
         IF (SELECT count(*) FROM pg_constraint WHERE conrelid=relation AND contype='f' AND convalidated)

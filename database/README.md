@@ -108,4 +108,6 @@ OpenAPI 是對外契約，資料表是內部持久化模型，以下差異必須
 
 新庫依序執行 0001–0007，乾淨 0006 庫依[升級程序](migration-operations.md#9-uc-20-0007)只執行 0007。八表均強制租戶 RLS。`longhao_m14` 只有 schema USAGE、八表 SELECT 與 INSERT，以及 plan 的 UPDATE。計畫版次由資料庫遞增，核定範圍、原件、紀錄、母體、排名、擷取及鎖樣只可追加。不得另外載入稽核 SQL 或補授權。
 
-產生器從 0007 取得欄位、鍵、約束與索引，納入 catalog 和字典 1.3.0。驗證器離線核對權限和結構，包括母體、擷取及鎖樣的六個觸發器是否啟用、綁定正確函式且依約在寫入或提交時檢查。一般 PostgreSQL 另切換 M14 核對八表實際 RLS。跨程序重播與隔離結果見[稽核驗證紀錄](../tests/modules/audit/ux5-audit-migration.md)。[儲存契約](proposals/ux-v5/audit/runtime-storage-contract.md)列出物件、身分、來源、共用稽核鏈及政策的接線責任。
+產生器從 0007 取得欄位、鍵、約束與索引，納入 catalog 和字典 1.3.0。驗證器離線逐表核對授權、強制 RLS 和唯一的 tenant_isolation 政策。政策須涵蓋全部操作與角色，USING 及 WITH CHECK 均比對當前租戶。另檢查母體、擷取及鎖樣的六個觸發器是否啟用、綁定正確函式且依約在寫入或提交時檢查。
+
+一般 PostgreSQL 另切換 M14 核對八表實際 RLS。跨程序重播與隔離結果見[稽核驗證紀錄](../tests/modules/audit/ux5-audit-migration.md)。[儲存契約](proposals/ux-v5/audit/runtime-storage-contract.md)列出物件、身分、來源、共用稽核鏈及政策的接線責任。
