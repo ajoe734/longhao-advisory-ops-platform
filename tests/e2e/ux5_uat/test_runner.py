@@ -444,3 +444,22 @@ def test_business_case_cli_dependencies(case, monkeypatch, tmp_path):
     assert cases[case]["test_id"] == "run.py::settle_refund"
     assert cases[case]["reason"] == "missing browser" and cases[case]["result"] == "BLOCKED"
     assert all(cases[k]["result"] == "NOT_RUN" for k in receipt.REFUND_CASES if k != case)
+
+
+def test_install_from_exported_admin_preserves_npm_error(tmp_path, capfd):
+    """Real git archive and process boundary, no package downloads or listeners."""
+    repo = tmp_path / "export with spaces"
+    repo.mkdir()
+    npm = tmp_path / "npm"
+    npm.write_text('#!/bin/sh\n[ -f package.json ] && [ "$1" = install ] || exit 9\n'
+                   'echo "npm error code ENOENT" >&2\nexit 42\n')
+    npm.chmod(0o755)
+    env = run.environment()
+    env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+    context = dict(channel="chrome", product_sha=receipt.git("rev-parse", "HEAD").decode().strip(),
+                   fixture_sha256=receipt.digest((receipt.ROOT / receipt.FIXTURE).read_bytes()))
+    commands = {}
+    with pytest.raises(ValueError, match="install exited 42"):
+        run.prepare(repo, context, commands, env)
+    assert commands == {"archive": 0, "install": 42}
+    assert "npm error code ENOENT" in capfd.readouterr().err

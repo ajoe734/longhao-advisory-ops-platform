@@ -1577,11 +1577,11 @@ def prepare(repo, context, commands, env):
     receipt.require(context["channel"] != "msedge" or sys.platform == "win32", "visible Edge requires Windows")
     receipt.require(shutil.which("node") and shutil.which(npm), "Node and npm required")
 
-    def execute(name, *args):
+    def execute(name, *args, cwd=repo):
         print("Running", name, flush=True)
-        proc = subprocess.run(args, cwd=repo, env=env, timeout=300,
+        proc = subprocess.run(args, cwd=cwd, env=env, timeout=300,
                               stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                              stdout=subprocess.DEVNULL)
         commands[name] = proc.returncode
         receipt.require(proc.returncode == 0, f"{name} exited {proc.returncode}")
 
@@ -1593,9 +1593,11 @@ def prepare(repo, context, commands, env):
         source.extractall(repo)
     receipt.require(receipt.digest((repo / receipt.FIXTURE).read_bytes()) == context["fixture_sha256"],
                     "fixture mismatch")
-    execute("install", npm, "install", "--prefix", "apps/admin", "--ignore-scripts",
-            "--no-package-lock", "--no-audit", "--no-fund")
-    execute("build", npm, "run", "build", "--prefix", "apps/admin")
+    admin = repo / "apps/admin"
+    receipt.require((admin / "package.json").is_file(), "missing archived admin package")
+    execute("install", npm, "install", "--ignore-scripts", "--no-package-lock",
+            "--no-audit", "--no-fund", cwd=admin)
+    execute("build", npm, "run", "build", cwd=admin)
     receipt.require((repo / "apps/admin/dist/index.html").is_file(), "missing admin build")
     for probe in receipt.probes(context["selected"]):
         execute("playwright", "node", receipt.HERE / probe.script, "--preflight")
