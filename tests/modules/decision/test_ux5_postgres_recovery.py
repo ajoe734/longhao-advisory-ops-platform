@@ -1,0 +1,352 @@
+"""Real migrations + proposal in a disposable Unix socket cluster. No environment DSNs."""
+from __future__ import annotations
+
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import timedelta
+import multiprocessing
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Barrier
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT / "apps/api/src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "apps/api/src"))
+
+from longhao_platform.types import PlatformError, Principal, utc_now  # noqa: E402
+from modules.decision.intake import DecisionIntake, PortfolioSource  # noqa: E402
+from modules.decision.postgres_repository import (  # noqa: E402
+    DecisionPersistenceUnavailable, PostgresDecisionRepository,
+)
+from modules.decision.service import DecisionCase, DecisionInbox  # noqa: E402
+from modules.pantheon_intake.domain import canonical_hash, wire_time  # noqa: E402
+
+DB = ROOT / "database"
+TENANT = "10000000-0000-0000-0000-000000000001"
+OTHER = "10000000-0000-0000-0000-000000000002"
+ADAPTER_ACTOR = "20000000-0000-0000-0000-000000000005"
+MEMBER_ADAPTER_ACTOR = "20000000-0000-0000-0000-000000000006"
+ANALYST = "30000000-0000-0000-0000-000000000001"
+
+
+class _NullAuthority:
+    """No provider adapter exists yet (matches intake.py's own module docstring)."""
+
+    def condition(self, key):
+        return None
+
+    def lookup(self, key):
+        return None
+
+
+def _model_source(tenant: str) -> PortfolioSource:
+    return PortfolioSource(
+        tenant, ADAPTER_ACTOR, "model", "MODEL-SYN-01", "AGENT-SYN-MODEL", "INVESTMENT-CO-SYN", "POOL-SYN-01",
+        frozenset({ANALYST}),
+    )
+
+
+def _intake(tenant: str) -> DecisionIntake:
+    source = _model_source(tenant)
+    return DecisionIntake(
+        [source], lambda source, ref: True, SimpleNamespace(lookup=lambda t, r: None), MEMBER_ADAPTER_ACTOR, {},
+        source_authority=_NullAuthority(),
+    )
+
+
+def _event(tenant: str, source: PortfolioSource, *, event_id: str | None = None, weight: str = "8") -> dict:
+    now = utc_now()
+    instrument = {"market": "TWSE", "instrument_code": "2330"}
+    body = {
+        "schema_version": "1.0", "event_id": event_id or str(uuid4()), "event_version": 1,
+        "portfolio": source.reference(), "instrument": instrument, "decision_type": "entry",
+        "rationale": "UX5-DECISION-DEV-5 持久化測試用決策理由。", "data_at": wire_time(now - timedelta(hours=2)),
+        "decided_at": wire_time(now - timedelta(hours=1)), "executed_at": wire_time(now - timedelta(minutes=30)),
+        "research_at": None, "before": [], "after": [{"instrument": instrument, "weight_pct": weight}],
+        "evidence": [{"asset_id": "asset-01", "sha256": "a" * 64}],
+    }
+    body["payload_sha256"] = canonical_hash(body)
+    return body
+
+
+def _inbox(dsn: str, tenant: str):
+    repository = PostgresDecisionRepository(dsn, tenant)
+    inbox = DecisionInbox(
+        _intake(tenant), lambda case, now: [], lambda case, correlation_id: (str(uuid4()), str(uuid4())),
+        lambda case: [], lambda case, principal, analyst_id, key, correlation_id: None, repository=repository,
+    )
+    return inbox, repository
+
+
+@contextmanager
+def _cluster():
+    # Same isolated fixture mode as the sibling UX5-OPS-DEV-22/UX5-PROFILE-DEV-10 tests.
+    with TemporaryDirectory(prefix="m05-") as root:
+        try:
+            import pgserver
+        except ImportError:
+            bins = [p.parent for p in Path("/usr/lib/postgresql").glob("*/bin/initdb")
+                    if int(p.parents[1].name) >= 16]
+            if not bins or os.geteuid() == 0:
+                pytest.skip("requires a disposable PostgreSQL 16+ binary or the pgserver package")
+            pg_bin = sorted(bins)[-1]
+            data = Path(root) / "data"
+            subprocess.run([pg_bin / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8"], check=True)
+            ctl = [pg_bin / "pg_ctl", "-D", data, "-w"]
+            subprocess.run([*ctl, "-o", f"-h '' -k {root}", "-l", str(data / "log"), "start"], check=True)
+            try:
+                yield make_conninfo(host=root, user="postgres", dbname="postgres")
+            finally:
+                subprocess.run([*ctl, "-m", "fast", "stop"], check=True)
+        else:
+            with pgserver.get_server(str(Path(root) / "data"), cleanup_mode="delete") as server:
+                yield server.get_uri()
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    with _cluster() as uri:
+        with psycopg.connect(uri, autocommit=True) as db:
+            assert db.info.server_version >= 160000
+            for migration in sorted((DB / "migrations").glob("*.sql")):
+                db.execute(migration.read_text())
+            db.execute((DB / "proposals/ux-v5/decision/persistence.sql").read_text())
+            db.execute("CREATE ROLE fixture_m05 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m05")
+            db.execute("CREATE ROLE wrong_module LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10")
+            for tenant in (TENANT, OTHER):
+                db.execute("INSERT INTO core.tenant(id,code) VALUES (%s,%s)", (tenant, tenant))
+                for actor in (ADAPTER_ACTOR, ANALYST):
+                    # core.audit_event and core.idempotency_record both FK
+                    # (tenant_id, actor_id) to core.actor; a real deployment
+                    # already has these rows from identity bootstrap.
+                    db.execute(
+                        "INSERT INTO core.actor(tenant_id, id, subject_ref, actor_type, display_label) "
+                        "VALUES (%s, %s, %s, %s, 'synthetic')",
+                        (tenant, actor, actor, "service" if actor == ADAPTER_ACTOR else "human"),
+                    )
+            template = db.info.dbname
+        yield uri, template
+
+
+@pytest.fixture
+def pg(cluster):
+    uri, template = cluster
+    name = "m05_" + uuid4().hex
+    with psycopg.connect(uri, dbname="template1", autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(name), sql.Identifier(template)))
+    dsn = make_conninfo(uri, user="fixture_m05", dbname=name)
+    with psycopg.connect(uri, dbname=name, autocommit=True) as db:
+        yield SimpleNamespace(db=db, dsn=dsn, tenant=TENANT)
+
+
+def test_schema_force_rls_and_tenant_isolation_policy(cluster):
+    uri, template = cluster
+    with psycopg.connect(uri, dbname=template, autocommit=True) as db:
+        rows = db.execute(
+            "SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class "
+            "WHERE relnamespace = 'research'::regnamespace "
+            "AND relname IN ('decision_case', 'decision_source_quarantine')"
+        ).fetchall()
+        assert {row[0] for row in rows} == {"decision_case", "decision_source_quarantine"}
+        assert all(row[1] and row[2] for row in rows)
+        policies = db.execute(
+            "SELECT count(*) FROM pg_policies WHERE schemaname = 'research' "
+            "AND tablename IN ('decision_case', 'decision_source_quarantine') AND policyname = 'tenant_isolation'"
+        ).fetchone()
+        assert policies[0] == 2
+
+
+def test_wrong_module_role_is_rejected_before_any_query(pg):
+    wrong_dsn = make_conninfo(pg.dsn, user="wrong_module")
+    with pytest.raises(RuntimeError):
+        PostgresDecisionRepository(wrong_dsn, pg.tenant)
+
+
+def test_revoked_privilege_is_rejected_without_fallback(pg):
+    PostgresDecisionRepository(pg.dsn, pg.tenant)
+    pg.db.execute("REVOKE INSERT ON research.decision_case FROM longhao_m05")
+    try:
+        with pytest.raises(RuntimeError):
+            PostgresDecisionRepository(pg.dsn, pg.tenant)
+    finally:
+        pg.db.execute("GRANT INSERT ON research.decision_case TO longhao_m05")
+    PostgresDecisionRepository(pg.dsn, pg.tenant)
+
+
+def test_connection_failure_raises_and_never_falls_back(pg):
+    with pytest.raises(RuntimeError):
+        PostgresDecisionRepository("postgresql://nobody@127.0.0.1:1/does-not-exist", pg.tenant)
+
+
+def test_ingest_and_act_through_real_tables(pg):
+    inbox, repository = _inbox(pg.dsn, pg.tenant)
+    source = _model_source(pg.tenant)
+    event = _event(pg.tenant, source)
+    accepted, duplicate = inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:1", str(uuid4()))
+    assert not duplicate and accepted["status"] == "accepted"
+    assert repository.has_event(pg.tenant, event["event_id"])
+    principal = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
+    value, replayed = inbox.act(
+        principal, accepted["decision_case_id"], {"action": "take", "reason": "接手"}, 1, "action:1", str(uuid4()),
+    )
+    assert not replayed and value["state"] == "opened" and value["version"] == 2
+    replay_value, replay_flag = inbox.act(
+        principal, accepted["decision_case_id"], {"action": "take", "reason": "接手"}, 1, "action:1", str(uuid4()),
+    )
+    assert replay_flag and replay_value == value
+
+
+def test_cross_process_read_preserves_case_version_conflict_and_quarantine(pg):
+    event_id = str(uuid4())
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(1, mp_context=ctx) as pool:
+        case_id = pool.submit(_subprocess_ingest, pg.dsn, pg.tenant, event_id, "8").result()
+        code = pool.submit(_subprocess_conflicting_ingest, pg.dsn, pg.tenant, event_id).result()
+        assert code == "DECISION_HASH_CONFLICT"
+        version, conflict_count, state = pool.submit(_subprocess_read, pg.dsn, pg.tenant, case_id).result()
+    assert (version, conflict_count, state) == (2, 1, "received")
+    # A third, independent instance (this test process) must see the exact same thing.
+    _, repository = _inbox(pg.dsn, pg.tenant)
+    case = repository.snapshot().cases[case_id]
+    assert case.version == 2 and len(case.conflicts) == 1 and case.state == "received"
+    (row,) = case.conflicts.values()
+    assert row["resolved_at"] is None and row["query_reason"] == "DECISION_SOURCE_NOT_FOUND"
+
+
+def test_transaction_fault_rolls_back_case_and_audit_together(pg):
+    inbox, repository = _inbox(pg.dsn, pg.tenant)
+    source = _model_source(pg.tenant)
+    event = _event(pg.tenant, source)
+    inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:ok", str(uuid4()))
+    before = repository.snapshot()
+
+    def fault(store):
+        now = utc_now()
+        reused_event_id = next(iter(store.events))[1]
+        store.cases["11111111-1111-1111-1111-111111111111"] = DecisionCase(
+            "11111111-1111-1111-1111-111111111111", source, {**event, "event_id": reused_event_id}, [], now, now,
+        )
+        store.audit_events.append({
+            "id": str(uuid4()), "tenant_id": pg.tenant, "decision_case_id": "11111111-1111-1111-1111-111111111111",
+            "event_id": reused_event_id, "action": "receive", "actor_id": ADAPTER_ACTOR,
+            "actor_role": "pantheon_adapter", "correlation_id": str(uuid4()), "recorded_at": wire_time(now),
+            "version": 1, "reason_code": None, "target_payload_sha256": None,
+        })
+
+    with pytest.raises(DecisionPersistenceUnavailable):
+        repository.atomic(fault)
+    assert repository.snapshot() == before
+
+
+def test_concurrent_same_key_and_body_has_one_side_effect_and_replays(pg):
+    inbox, _ = _inbox(pg.dsn, pg.tenant)
+    source = _model_source(pg.tenant)
+    event = _event(pg.tenant, source)
+    accepted, _ = inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:race", str(uuid4()))
+    case_id = accepted["decision_case_id"]
+    principal = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
+    barrier = Barrier(2)
+
+    def attempt(_):
+        local_inbox, _repo = _inbox(pg.dsn, pg.tenant)
+        barrier.wait(timeout=10)
+        return local_inbox.act(principal, case_id, {"action": "take", "reason": "race"}, 1, "action:race", str(uuid4()))
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(attempt, range(2)))
+    values = [value for value, _replayed in results]
+    replayed_flags = sorted(replayed for _value, replayed in results)
+    assert values[0] == values[1]
+    assert replayed_flags == [False, True]
+    _, repository = _inbox(pg.dsn, pg.tenant)
+    assert repository.snapshot().cases[case_id].version == 2
+
+
+def test_concurrent_same_key_different_body_rejects_the_mismatch(pg):
+    inbox, _ = _inbox(pg.dsn, pg.tenant)
+    source = _model_source(pg.tenant)
+    event = _event(pg.tenant, source)
+    accepted, _ = inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:mismatch", str(uuid4()))
+    case_id = accepted["decision_case_id"]
+    principal = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
+    barrier = Barrier(2)
+
+    def attempt(reason):
+        local_inbox, _repo = _inbox(pg.dsn, pg.tenant)
+        barrier.wait(timeout=10)
+        try:
+            return local_inbox.act(principal, case_id, {"action": "take", "reason": reason}, 1, "action:mismatch", str(uuid4()))
+        except PlatformError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(attempt, ["接手甲", "接手乙"]))
+    outcomes = [result if isinstance(result, str) else "ok" for result in results]
+    assert outcomes.count("DECISION_IDEMPOTENCY_CONFLICT") == 1 and outcomes.count("ok") == 1
+    _, repository = _inbox(pg.dsn, pg.tenant)
+    assert repository.snapshot().cases[case_id].version == 2
+
+
+def test_concurrent_same_version_different_keys_one_stale(pg):
+    inbox, _ = _inbox(pg.dsn, pg.tenant)
+    source = _model_source(pg.tenant)
+    event = _event(pg.tenant, source)
+    accepted, _ = inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:stale", str(uuid4()))
+    case_id = accepted["decision_case_id"]
+    principal = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
+    inbox.act(principal, case_id, {"action": "take", "reason": "先手"}, 1, "action:take", str(uuid4()))
+    barrier = Barrier(2)
+
+    def attempt(body):
+        local_inbox, _repo = _inbox(pg.dsn, pg.tenant)
+        barrier.wait(timeout=10)
+        try:
+            return local_inbox.act(principal, case_id, body, 2, f"action:{body['action']}", str(uuid4()))
+        except PlatformError as exc:
+            return exc.code
+
+    bodies = [
+        {"action": "request_evidence", "reason": "請補證據"},
+        {"action": "return_to_source", "reason": "退回來源"},
+    ]
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(attempt, bodies))
+    outcomes = [result if isinstance(result, str) else "ok" for result in results]
+    assert outcomes.count("DECISION_VERSION_STALE") == 1 and outcomes.count("ok") == 1
+    _, repository = _inbox(pg.dsn, pg.tenant)
+    assert repository.snapshot().cases[case_id].version == 3
+
+
+def _subprocess_ingest(dsn: str, tenant: str, event_id: str, weight: str) -> str:
+    inbox, _ = _inbox(dsn, tenant)
+    source = _model_source(tenant)
+    event = _event(tenant, source, event_id=event_id, weight=weight)
+    accepted, _ = inbox.ingest(tenant, ADAPTER_ACTOR, event, f"ingest:{event_id}", str(uuid4()))
+    return accepted["decision_case_id"]
+
+
+def _subprocess_conflicting_ingest(dsn: str, tenant: str, event_id: str) -> str:
+    inbox, _ = _inbox(dsn, tenant)
+    source = _model_source(tenant)
+    event = _event(tenant, source, event_id=event_id, weight="9")
+    try:
+        inbox.ingest(tenant, ADAPTER_ACTOR, event, f"ingest-conflict:{event_id}", str(uuid4()))
+    except PlatformError as exc:
+        return exc.code
+    return "NO_ERROR_RAISED"
+
+
+def _subprocess_read(dsn: str, tenant: str, case_id: str) -> tuple[int, int, str]:
+    _, repository = _inbox(dsn, tenant)
+    case = repository.snapshot().cases[case_id]
+    return case.version, len(case.conflicts), case.state
