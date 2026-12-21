@@ -129,7 +129,7 @@ function host(t, { get = id => read({ id }), post = () => success(), copies = 1,
         posts.push(request);
         return post(request);
       }
-      if (method !== "GET" || init.body || headers.has("If-Match") || headers.has("Idempotency-Key")) break;
+      if (method !== "GET" || init.body || headers.has("If-Match") || headers.has("Idempotency-Key")) continue;
       if (url === path(id)) {
         reads.push(request);
         return get(id, reads.length, request);
@@ -154,6 +154,11 @@ function host(t, { get = id => read({ id }), post = () => success(), copies = 1,
   }
   render(a);
   const forms = () => [...document.querySelectorAll(".m02-panel form")];
+  function restart() {
+    window.unmount();
+    window.eval(code);
+    render(a, identity, window.authorize(identity));
+  }
   const ready = () => until(() => forms().length === copies, "acceptance form");
   const reason = (index = 0) => {
     const input = forms()[index].querySelector("input");
@@ -171,7 +176,13 @@ function host(t, { get = id => read({ id }), post = () => success(), copies = 1,
     assert.equal(document.querySelectorAll(".m02-panel form button:enabled").length, 0);
     for (const form of forms()) for (const button of form.querySelectorAll("button")) button.click();
   };
-  return { window, document, render, ready, forms, reason, click, text, waitFor, blocked, reads, posts };
+  const control = label => {
+    const button = [...document.querySelectorAll("button:enabled")].find(item => item.textContent === label);
+    assert.ok(button, label);
+    button.click();
+  };
+  const settle = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+  return { window, document, render, restart, ready, forms, reason, click, text, waitFor, blocked, reads, posts, control, settle };
 }
 
 for (const action of actions) test("same turn and pending POST starting with " + action, async t => {
@@ -204,6 +215,7 @@ for (const action of actions) test("same turn and pending POST starting with " +
   ui.blocked();
   send.resolve(success({ decision: action, contract_id: action === "accept" ? uuid(12) : null }));
   await ui.waitFor("本次公司決策：" + action);
+  assert.ok(ui.text().includes(receipt.id));
   ui.blocked();
   assert.deepEqual([ui.reads.length, ui.posts.length], [2, 1]);
 });
@@ -220,4 +232,205 @@ test("two mounted hosts compete for the same case before the first await", async
   await until(() => ui.posts.length > 0, "POST");
   assert.deepEqual([ui.reads.length, ui.posts.length], [3, 1]);
   assert.equal(JSON.parse(ui.posts[0].body).decision, "accept");
+});
+
+for (const change of ["case", "role", "session"]) test("pending M01 cannot post after change of " + change, async t => {
+  const late = Promise.withResolvers();
+  const ui = host(t, {
+    get: (id, n) => n === 2 ? late.promise : read({ id, customer_signature_id: n >= 3 ? uuid(17) : uuid(7) }),
+    post: () => success({ application_id: change === "case" ? b : a, decision_evidence_ids: [uuid(17)] }),
+  });
+  await ui.ready();
+  ui.reason();
+  ui.click("reject");
+  assert.equal(ui.reads.length, 2);
+  if (change === "case") ui.render(b);
+  if (change === "role") ui.render(a, { ...actor, roles: ["cms_operator"] });
+  if (change === "session") ui.render(a, actor, ui.window.authorize(actor));
+  await until(() => ui.reads.length === 3, "new session read");
+  late.resolve(read());
+  await ui.settle();
+  assert.equal(ui.posts.length, 0);
+  if (change === "role") {
+    assert.match(ui.text(), /無權限/);
+    assert.equal(ui.forms().length, 0);
+    assert.ok(!ui.text().includes(uuid(7)));
+  } else {
+    await ui.waitFor(uuid(17));
+    assert.equal(ui.forms()[0].querySelector("input").value, "");
+    ui.reason();
+    ui.click("accept");
+    await until(() => ui.posts.length === 1, "independent decision");
+    assert.equal(ui.posts[0].url, path(change === "case" ? b : a) + "/company-acceptance");
+    assert.equal(JSON.parse(ui.posts[0].body).customer_signature_id, uuid(17));
+    await ui.waitFor(receipt.id);
+  }
+});
+
+test("late receipt stays with the original case and survives return to a lagging M01 read", async t => {
+  const late = Promise.withResolvers();
+  const ui = host(t, { post: () => late.promise });
+  await ui.ready();
+  ui.reason();
+  ui.click("accept");
+  await until(() => ui.posts.length === 1, "original POST");
+  ui.render(b);
+  await ui.ready();
+  late.resolve(success());
+  await ui.settle();
+  assert.ok(!ui.text().includes(receipt.id));
+  assert.doesNotMatch(ui.text(), /本次公司決策/);
+  ui.render(a);
+  await ui.waitFor(receipt.id);
+  ui.blocked();
+  assert.deepEqual(ui.reads.map(row => row.url), [a, a, b, a].map(path));
+  assert.equal(ui.posts.length, 1);
+});
+
+for (const step of ["initial", "preflight", "POST", "non-JSON POST"]) test("authority lost at " + step, async t => {
+  const ui = host(t, {
+    get: (_, n) => step === "initial" || (step === "preflight" && n === 2) ? problem(404) : read(),
+    post: () => step === "non-JSON POST" ? new Response(null, { status: 403 }) : problem(403),
+  });
+  if (step !== "initial") {
+    await ui.ready();
+    ui.reason();
+    ui.click("request_changes");
+  }
+  await ui.waitFor("無權限");
+  assert.equal(ui.forms().length, 0);
+  assert.ok(!ui.text().includes(uuid(7)));
+  assert.equal(ui.posts.length, step.endsWith("POST") ? 1 : 0);
+});
+
+test("authenticating a reader does not grant acceptance, and a customer has no workbench", async t => {
+  const ui = host(t, { identity: { ...actor, roles: ["cms_operator"] } });
+  await until(() => ui.reads.length === 1, "M01 read");
+  await ui.settle();
+  assert.equal(ui.forms().length, 0);
+  ui.render(a, { ...actor, actor_type: "customer", roles: ["member"] });
+  await ui.settle();
+  assert.equal(ui.forms().length, 0);
+  assert.deepEqual([ui.reads.length, ui.posts.length], [1, 0]);
+});
+
+for (const [name, projection] of [
+  ["wrong case", () => read({ id: b })],
+  ["wrong tenant", () => read({ tenant_id: uuid(50) })],
+  ["wrong customer", () => read({ customer_id: uuid(51) })],
+  ["missing ETag", () => read({}, "")],
+  ["changed signature", () => read({ customer_signature_id: uuid(50) })],
+  ["revoked clearance", () => read({ business_clearance: "denied" })],
+  ["already decided", () => read({ state: "rejected", version: 8 })],
+]) test("no POST on preflight with " + name, async t => {
+  const ui = host(t, { get: (_, n) => n === 1 ? read() : projection() });
+  await ui.ready();
+  ui.reason();
+  ui.click("accept");
+  assert.equal(ui.reads.length, 2);
+  await ui.settle();
+  assert.equal(ui.posts.length, 0);
+  assert.ok(ui.document.querySelector('[role="alert"]'));
+});
+
+for (const conflict of ["preflight", "412"]) test("version conflict at " + conflict + " preserves draft and requires a fresh decision", async t => {
+  const ui = host(t, {
+    get: (_, n) => read({ version: (n === 2 && conflict === "preflight") || n >= 4 ? 8 : 7 }),
+    post: () => problem(412),
+  });
+  await ui.ready();
+  ui.reason();
+  ui.click("request_changes");
+  await ui.waitFor("申辦內容已改變");
+  assert.match(ui.text(), /原版本 7/);
+  ui.blocked();
+  ui.control("重載版本");
+  await until(() => ui.reads.length === 3, "lagging version");
+  await ui.settle();
+  ui.blocked();
+  ui.control("重載版本");
+  await ui.waitFor("申辦版本 8");
+  assert.equal(ui.forms()[0].querySelector("input").value.trim(), "CASE_CHECK");
+  assert.equal(ui.forms()[0].querySelectorAll("button:enabled").length, 3);
+  assert.equal(ui.posts.length, conflict === "412" ? 1 : 0);
+  if (ui.posts.length) assert.equal(ui.posts[0].headers.get("If-Match"), '"7"');
+  assert.deepEqual(ui.reads.map(row => row.url), Array(4).fill(path(a)));
+});
+
+for (const [name, post, reference] of [
+  ["connection lost", () => { throw new TypeError("synthetic disconnect"); }],
+  ["503", () => problem(503), uuid(503)],
+  ["409 idempotency conflict", () => problem(409), uuid(409)],
+  ["malformed reply", () => new Response("invalid")],
+  ["unrelated receipt", () => success({ application_id: b })],
+  ["another actor's receipt", () => success({ actor_id: uuid(50) })],
+  ["unconfirmed response", () => Response.json(receipt, { status: 202, headers: { "X-Correlation-Id": uuid(202) } }), uuid(202)],
+]) test("unknown " + name + " keeps original operation across reload and GET-only recovery", async t => {
+  const ui = host(t, {
+    get: (_, n) => n <= 3 ? read() : n === 4 ? read({ version: 8 })
+      : read({ version: 9, state: "accepted", company_accepted_at: at, contract_id: uuid(12) }),
+    post,
+  });
+  await ui.ready();
+  ui.reason();
+  ui.click("accept");
+  await until(() => ui.posts.length === 1, "POST");
+  const key = ui.posts[0].headers.get("Idempotency-Key");
+  const check = () => {
+    assert.match(ui.text(), /結果未知.*原版本 7/);
+    assert.ok(ui.text().includes(key));
+    assert.ok(!ui.text().includes(receipt.id));
+    if (reference) assert.ok(ui.text().includes(reference));
+    ui.blocked();
+  };
+  await ui.settle();
+  check();
+  ui.restart();
+  await ui.ready();
+  check();
+  ui.control("查詢原筆");
+  await ui.waitFor("申辦版本 8");
+  check();
+  ui.control("查詢原筆");
+  await ui.waitFor("公司已承接");
+  assert.match(ui.text(), /申辦版本 9/);
+  assert.doesNotMatch(ui.text(), /本次公司決策/);
+  ui.blocked();
+  assert.deepEqual(ui.reads.map(row => row.url), Array(5).fill(path(a)));
+  assert.equal(ui.posts.length, 1);
+});
+
+test("unresolved request cannot be disclosed or replaced by a different actor", async t => {
+  const ui = host(t, { post: () => problem(503) });
+  await ui.ready();
+  ui.reason();
+  ui.click("reject");
+  await ui.waitFor("結果未知");
+  const key = ui.posts[0].headers.get("Idempotency-Key");
+  const other = { ...actor, key: "other", actor_id: uuid(91), authorization: "synthetic-other" };
+  ui.render(a, other, ui.window.authorize(other));
+  await ui.ready();
+  assert.ok(!ui.text().includes(key) && !ui.text().includes(uuid(503)));
+  ui.blocked();
+  ui.render(a, actor, ui.window.authorize(actor));
+  await ui.waitFor(key);
+  ui.blocked();
+  assert.equal(ui.posts.length, 1);
+});
+
+test("denied recovery read hides all details without forgetting the original operation", async t => {
+  const ui = host(t, { get: (_, n) => n === 3 ? problem(403) : read(), post: () => problem(503) });
+  await ui.ready();
+  ui.reason();
+  ui.click("reject");
+  await ui.waitFor("結果未知");
+  const key = ui.posts[0].headers.get("Idempotency-Key");
+  ui.control("查詢原筆");
+  await ui.waitFor("無權限");
+  assert.ok(!ui.text().includes(key) && !ui.text().includes(uuid(503)));
+  assert.equal(ui.forms().length, 0);
+  ui.restart();
+  await ui.waitFor(key);
+  ui.blocked();
+  assert.equal(ui.posts.length, 1);
 });
