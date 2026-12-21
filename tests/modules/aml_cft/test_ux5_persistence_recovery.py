@@ -156,16 +156,11 @@ def _service(dsn, folder, crash=None):
 def pg(tmp_path):
     with _cluster() as uri, psycopg.connect(uri, autocommit=True) as db:
         assert db.info.server_version >= 160000
-        for migration in sorted((DB / "migrations").glob("000[1-4]_*.sql")):
+        for migration in sorted((DB / "migrations").glob("*.sql")):
             db.execute(migration.read_text())
         db.execute((DB / "seeds/001_synthetic.sql").read_text())
         with db.transaction():
-            for proposal in ("M04/001_aml_cft.sql", "M04/002_ux4_payment_referrals.sql", "ux-v5/aml/filing-lifecycle.sql"):
-                db.execute((DB / "proposals" / proposal).read_text())
             db.execute("""
-                GRANT SELECT,INSERT ON aml.case_screening_link,aml.case_evidence_link,aml.case_read_grant,
-                  aml.filing_revision,aml.filing_evidence,aml.filing_decision,aml.filing_intent,aml.filing_receipt TO longhao_m04;
-                GRANT SELECT,INSERT,UPDATE ON aml.declaration_receipt TO longhao_m04;
                 CREATE ROLE fixture_m04 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m04;
                 CREATE ROLE fixture_other LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10
             """)
