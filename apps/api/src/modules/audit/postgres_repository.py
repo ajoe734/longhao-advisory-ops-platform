@@ -47,7 +47,7 @@ class PostgresRepository:
 
     @contextmanager
     def transaction(self, tenant, *, write=False):
-        if not self.providers.dsn.strip() or not isinstance(tenant, UUID) or not tenant.int:
+        if not self.providers.dsn or not self.providers.dsn.strip() or not isinstance(tenant, UUID) or not tenant.int:
             raise unavailable()
         try:
             with closing(psycopg.connect(self.providers.dsn, connect_timeout=5)) as db, db.transaction():
@@ -99,7 +99,7 @@ class PostgresRepository:
             raise PlatformError(403, "AUDIT_STAFF_REQUIRED")
         if type(command.expected_version) is not int or command.expected_version < 0:
             raise PlatformError(422, "INVALID_EXPECTED_VERSION")
-        if not IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key):
+        if not isinstance(command.idempotency_key, str) or not IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key):
             raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
         fingerprint = command_fingerprint(command)
         with self.transaction(principal.tenant_id, write=True) as tx:
@@ -125,6 +125,8 @@ class PostgresRepository:
             current = tx.load(pid)
             if (current["version"] if current else 0) != command.expected_version:
                 raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+            if current is None and command.name != "m14.create_audit_plan":
+                raise PlatformError(404, "AUDIT_PLAN_NOT_FOUND")
             outcome = handler(current, command, principal)
             event, = outcome.events
             action = event.payload["action"]
@@ -154,6 +156,8 @@ class Transaction:
     def asset(self, value, asset_id=None):
         content = canonical(value)
         ref = self.providers.archive.put(self.tenant, content)
+        if self.providers.archive.get(self.tenant, ref) != content:
+            raise unavailable()
         asset_id = asset_id or uuid4()
         insert(self.db, "core.object_asset", tenant_id=self.tenant, id=asset_id, storage_key=ref.storage_key,
                object_version=ref.object_version, key_ref=ref.key_ref, retention_policy_id=ref.retention_policy_id,

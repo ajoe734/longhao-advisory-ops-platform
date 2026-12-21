@@ -11,12 +11,12 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, FormatChecker
 
-from longhao_platform.contracts import ROOT
 from starlette.concurrency import run_in_threadpool
 
-from .repository import AuditConfig
+from longhao_platform.contracts import ROOT
 from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
-from .evidence import AUDITOR, OWNER, M14AuditEvidence
+from .repository import AuditConfig, SyntheticPlans
+from .evidence import AUDITOR, OWNER, M14AuditEvidence, directory
 from .service import APPROVE, CREATE, FINDING, PLAN, REMEDIATE, REPORT, REVIEW, SAMPLE, SEAL, WORKPAPER, AuditService
 
 _NAMESPACE = UUID("efd46e1a-84a8-4b73-9bc2-233ee67dad81")
@@ -107,7 +107,8 @@ def register(runtime) -> None:
 
         world = existing_world(runtime)
         if world is not None:
-            audit = AuditService(runtime, M14AuditEvidence(world))
+            audit = AuditService(runtime, M14AuditEvidence(world), repository=SyntheticPlans(runtime),
+                                 staff_directory=directory)
 
     def actor(request: Request, allowed=AUDITOR):
         # Preserve first-value auth semantics without collapsing command keys or

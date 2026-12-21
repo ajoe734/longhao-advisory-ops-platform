@@ -27,7 +27,7 @@ class AuditChain(Protocol):
 
 @dataclass(frozen=True)
 class AuditProviders:
-    dsn: str
+    dsn: str = field(repr=False)
     archive: Archive
     chain: AuditChain
     directory: Callable
