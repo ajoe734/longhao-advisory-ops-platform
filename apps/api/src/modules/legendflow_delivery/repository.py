@@ -34,6 +34,8 @@ class StoreState:
     preferences: dict[tuple[str, str], CommunicationPreference] = field(default_factory=dict)
     preference_index: dict[tuple[str, str, str, str], str] = field(default_factory=dict)
     jobs: dict[tuple[str, str], DispatchJob] = field(default_factory=dict)
+    # An interrupted send must be resolved by lookup even if finalization never committed.
+    provider_pending: set[tuple[str, str]] = field(default_factory=set)
     job_by_message: dict[tuple[str, str], str] = field(default_factory=dict)
     publications: dict[tuple[str, str], PublicationProjection] = field(default_factory=dict)
     entitlements: dict[tuple[str, str], EntitlementProjection] = field(default_factory=dict)

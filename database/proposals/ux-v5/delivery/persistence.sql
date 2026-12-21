@@ -72,6 +72,10 @@ CREATE TABLE IF NOT EXISTS delivery.dispatch_job (
   CHECK (status <> 'dead_letter' OR dead_letter_event_id IS NOT NULL),
   UNIQUE (tenant_id, message_id)
 );
+ALTER TABLE delivery.dispatch_job
+  ADD COLUMN IF NOT EXISTS provider_pending boolean NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS ix_m09_dispatch_job_expired
+  ON delivery.dispatch_job (tenant_id, lease_until) WHERE status = 'leased';
 CREATE INDEX IF NOT EXISTS ix_m09_dispatch_job_due
   ON delivery.dispatch_job (tenant_id, status, next_attempt_at)
   WHERE status IN ('pending', 'retry');

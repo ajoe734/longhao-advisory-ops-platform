@@ -123,6 +123,9 @@ class _JobPrep:
     content_sha256: str | None = None
     publication_id: str | None = None
     message_status: str | None = None
+    report_version_id: str | None = None
+    signature_id: str | None = None
+    lease_until: datetime | None = None
     customer_id: str | None = None
 
 
@@ -204,6 +207,7 @@ class LegendflowDeliveryService:
                     and state.publications[tenant, message.publication_id].state != "withdrawn"
                     and (tenant, state.publications[tenant, message.publication_id].report_version_id) not in state.revoked_signatures
                     and (not state_filter or state.publications[(tenant, message.publication_id)].state == state_filter)
+                    and not self._contract_ended(state, message)
                     and self._currently_entitled(message, context.tenant_id, now)
                     and (not cursor or message_id > cursor)
                 ),
@@ -681,6 +685,8 @@ class LegendflowDeliveryService:
             if outcome.outcome == "accepted":
                 changed = message.apply_receipt("accepted", now)
                 if outcome.provider_message_id:
+                    if message.provider_message_ref and message.provider_message_ref != outcome.provider_message_id:
+                        raise ConflictError("provider reference changed", code="receipt_reference_mismatch")
                     message.provider_message_ref = outcome.provider_message_id
             elif outcome.outcome == "rejected":
                 if message.status in {"queued", "unknown"}:
@@ -748,7 +754,7 @@ class LegendflowDeliveryService:
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "content_expired", reason_code)
                 error = ConflictError("message content has expired and cannot be redriven", code="content_expired_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
-            if not self._currently_entitled(message, context.tenant_id, now):
+            if self._contract_ended(state, message) or not self._currently_entitled(message, context.tenant_id, now):
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "entitlement_not_active", reason_code)
                 error = ConflictError("entitlement is not currently active and cannot be redriven", code="entitlement_not_active_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
@@ -902,7 +908,7 @@ class LegendflowDeliveryService:
             selected = [
                 job for (tenant, _), job in state.jobs.items()
                 if tenant == tenant_id
-                and job.status in {"pending", "retry"}
+                and job.status in {"pending", "retry", "leased"}
                 and (job.next_attempt_at is None or job.next_attempt_at <= now)
                 and (job.lease_until is None or job.lease_until <= now)
             ][:limit]
@@ -922,17 +928,16 @@ class LegendflowDeliveryService:
         message's stable idempotency key before deciding retry/dead-letter, so
         a worker restart never produces a second logical message; a job that
         is *retrying* an already-``unknown`` message looks the result up
-        first and only sends if the provider genuinely never saw it, so a
-        bounded retry can never blind-send a second real request. Revalidation
-        (expiry, withdrawal, revoked signature, binding/preference, live
-        entitlement) and the provider call itself run outside the repository
-        transaction; only the final commit re-checks the lease.
+        first. Only a definitive rejection makes another send eligible.
+        Commit the intent before sending. An expired lease with an unresolved
+        intent can only look up the original provider key.
         """
         now = self._clock()
 
         def prepare(state: StoreState) -> _JobPrep:
             job = state.jobs[(tenant_id, job_id)]
-            if job.lease_owner != worker_id or job.status != "leased":
+            if (job.lease_owner != worker_id or job.status != "leased"
+                    or job.lease_until is None or job.lease_until <= self._clock()):
                 raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
             message = state.deliveries[(tenant_id, job.message_id)]
 
@@ -949,10 +954,14 @@ class LegendflowDeliveryService:
                 return _JobPrep(JobOutcome(job.id, message.id, "expired"))
 
             publication = state.publications.get((tenant_id, message.publication_id))
-            if publication is not None and publication.state in {"withdrawn", "corrected"}:
+            if publication is None or self._contract_ended(state, message):
+                self._suppress(state, message, job, "contract_terminated" if publication else "publication_missing",
+                               now, final_job_status="cancelled")
+                return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
+            if publication.state in {"withdrawn", "corrected"}:
                 self._suppress(state, message, job, f"publication_{publication.state}", now, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
-            if publication is not None and (tenant_id, publication.report_version_id) in state.revoked_signatures:
+            if (tenant_id, publication.report_version_id) in state.revoked_signatures:
                 self._suppress(state, message, job, "signature_revoked", now, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
 
@@ -976,7 +985,9 @@ class LegendflowDeliveryService:
                 None, message_id=message.id, entitlement_id=message.entitlement_id, channel=message.channel,
                 publication_id=message.publication_id,
                 fingerprint=fingerprint, idempotency_key=message.provider_idempotency_key,
-                content_sha256=message.rendered_sha256, message_status=message.status, customer_id=message.customer_id,
+                content_sha256=message.rendered_sha256, customer_id=message.customer_id, lease_until=job.lease_until,
+                message_status="unknown" if (tenant_id, job_id) in state.provider_pending else message.status,
+                report_version_id=publication.report_version_id, signature_id=publication.signature_id,
             )
 
         prep = self.repository.atomic(prepare, scope=Scope(tenant_id, area="process"))
@@ -990,7 +1001,8 @@ class LegendflowDeliveryService:
             def unavailable(state: StoreState) -> JobOutcome:
                 job = state.jobs.get((tenant_id, job_id))
                 message = state.deliveries.get((tenant_id, prep.message_id))
-                if job is None or message is None or job.lease_owner != worker_id or job.status != "leased":
+                if (job is None or message is None or job.lease_owner != worker_id
+                        or job.lease_until != prep.lease_until or job.status != "leased"):
                     raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
                 dead = self._fail_job(job, "entitlement_lookup_unavailable", now)
                 return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
@@ -998,20 +1010,26 @@ class LegendflowDeliveryService:
             return self.repository.atomic(unavailable, scope=Scope(tenant_id, area="process"))
 
         reason = None
-        if (entitlement.customer_id != prep.customer_id or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
+        if (entitlement.entitlement_id != prep.entitlement_id or entitlement.customer_id != prep.customer_id
+                or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
                 or entitlement.valid_until <= now
                 or not self.publications.permits(tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id)):
             reason = "entitlement_revoked"
-        elif prep.message_status != "unknown" and not self.publications.report_readable(
-            tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, now,
-        ):
-            reason = "report_not_readable"
+        elif prep.message_status != "unknown":
+            current = self.publications.get(tenant_id, prep.publication_id)
+            if ((current.publication_id, current.report_version_id, current.signature_id, current.body_sha256)
+                    != (prep.publication_id, prep.report_version_id, prep.signature_id, prep.content_sha256)
+                    or current.valid_until <= self._clock()
+                    or not self.publications.report_readable(
+                        tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, now)):
+                reason = "report_not_readable"
 
         if reason:
             def revoked(state: StoreState) -> JobOutcome:
                 job = state.jobs.get((tenant_id, job_id))
                 message = state.deliveries.get((tenant_id, prep.message_id))
-                if job is None or message is None or job.lease_owner != worker_id or job.status != "leased":
+                if (job is None or message is None or job.lease_owner != worker_id
+                        or job.lease_until != prep.lease_until or job.status != "leased"):
                     raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
                 message.last_entitlement_decision_id = entitlement.decision_id
                 self._suppress(state, message, job, reason, now, final_job_status="cancelled")
@@ -1025,6 +1043,19 @@ class LegendflowDeliveryService:
         if prep.message_status == "unknown":
             result = self.channel_send.lookup(prep.channel, prep.idempotency_key)
         else:
+            def mark_sending(state: StoreState) -> JobOutcome | None:
+                # Recheck local vetoes after the external authorization round trip.
+                current = prepare(state)
+                if current.done is not None:
+                    return current.done
+                if current != prep:
+                    raise ConflictError("dispatch job changed", code="worker_lease_lost")
+                state.provider_pending.add((tenant_id, job_id))
+                return None
+
+            done = self.repository.atomic(mark_sending, scope=Scope(tenant_id, area="process"))
+            if done is not None:
+                return done
             result = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
             if result.outcome in {"timeout", "unknown"}:
                 result = self.channel_send.lookup(prep.channel, prep.idempotency_key)
@@ -1032,9 +1063,11 @@ class LegendflowDeliveryService:
         def finalize(state: StoreState) -> JobOutcome:
             job = state.jobs.get((tenant_id, job_id))
             message = state.deliveries.get((tenant_id, prep.message_id))
-            if job is None or message is None or job.lease_owner != worker_id or job.status != "leased":
+            if (job is None or message is None or job.lease_owner != worker_id
+                        or job.lease_until != prep.lease_until or job.status != "leased"):
                 raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
 
+            state.provider_pending.discard((tenant_id, job_id))
             message.attempt_count += 1
             attempt = DeliveryAttempt(
                 id=new_id(), tenant_id=tenant_id, message_id=message.id, attempt_no=message.attempt_count,
@@ -1047,7 +1080,11 @@ class LegendflowDeliveryService:
 
             if result.outcome == "accepted":
                 message.apply_receipt("accepted", now)
-                message.provider_message_ref = result.provider_message_id
+                if result.provider_message_id:
+                    if message.provider_message_ref and message.provider_message_ref != result.provider_message_id:
+                        raise ConflictError("provider reference changed", code="receipt_reference_mismatch")
+                    message.provider_message_ref = result.provider_message_id
+                message.last_error_code = job.last_error_code = None
                 message.version += 1
                 message.updated_at = now
                 job.status, job.lease_owner, job.lease_until = "sent", None, None
@@ -1276,6 +1313,13 @@ class LegendflowDeliveryService:
     @staticmethod
     def _etag(version: int) -> str:
         return f'"{version}"'
+
+    @staticmethod
+    def _contract_ended(state: StoreState, message: Delivery) -> bool:
+        right = state.entitlements.get((message.tenant_id, message.entitlement_id))
+        return right is not None and (
+            message.tenant_id, message.customer_id, right.contract_id
+        ) in state.terminated_customers
 
     def _currently_entitled(self, message: Delivery, tenant_id: str, now: datetime) -> bool:
         try:

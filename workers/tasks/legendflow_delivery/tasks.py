@@ -98,7 +98,7 @@ class OutboxPublisher:
                 (
                     (key, event) for key, event in state.outbox.items()
                     if (tenant_id is None or key[0] == tenant_id)
-                    and event.status in {"pending", "retry"}
+                    and event.status in {"pending", "retry", "leased"}
                     and (event.next_attempt_at is None or event.next_attempt_at <= now)
                     and (event.lease_until is None or event.lease_until <= now)
                 ),

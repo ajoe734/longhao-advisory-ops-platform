@@ -139,6 +139,7 @@ class PostgresRepository:
             _require(table in insert_only or flags["readable"])
         db.execute("SELECT customer_id, entitlement_id, purpose, attempt_count, read_capability FROM delivery.message LIMIT 0")
         db.execute("SELECT applied, provider_receipt_asset_id FROM delivery.receipt LIMIT 0")
+        db.execute("SELECT provider_pending FROM delivery.dispatch_job LIMIT 0")
         db.execute("SELECT masked_destination FROM delivery.channel_binding LIMIT 0")
 
     def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope) -> T:
@@ -220,19 +221,19 @@ class _Unit:
             self.load_receipts(state)
         if area == "webhook":
             self.load_webhook_nonces(state)
-        if area in ("staff_list", "redrive", "dispatch", "lease", "process", "consumer"):
+        if area in ("staff_list", "reconcile", "redrive", "dispatch", "lease", "process", "consumer"):
             self.load_jobs(state)
         if area in ("channel", "dispatch", "process", "consumer"):
             self.load_channel_bindings(state)
         if area in ("preference", "dispatch", "process", "consumer"):
             self.load_preferences(state)
-        if area in ("feed", "dispatch", "process", "consumer"):
+        if area in ("feed", "dispatch", "process", "consumer", "redrive"):
             self.load_publications(state)
-        if area in ("dispatch", "consumer"):
+        if area in ("dispatch", "consumer", "process", "feed", "redrive"):
             self.load_entitlements(state)
-        if area in ("feed", "process", "dispatch", "consumer"):
+        if area in ("feed", "process", "dispatch", "consumer", "redrive"):
             self.load_revoked_signatures(state)
-        if area in ("feed", "dispatch", "consumer"):
+        if area in ("feed", "process", "dispatch", "consumer", "redrive"):
             self.load_terminated_customers(state)
         if area in ("dispatch", "consumer"):
             self.load_correction_links(state)
@@ -277,6 +278,8 @@ class _Unit:
         for row in self.rows("SELECT * FROM delivery.dispatch_job WHERE tenant_id=%s"):
             job = DispatchJob(**_values(DispatchJob, row))
             state.jobs[self.tenant, job.id] = job
+            if row["provider_pending"]:
+                state.provider_pending.add((self.tenant, job.id))
             state.job_by_message[self.tenant, job.message_id] = job.id
 
     def load_channel_bindings(self, state: StoreState) -> None:
@@ -410,8 +413,13 @@ class _Unit:
             self.insert("delivery.webhook_nonce", key_id=nonce.key_id, nonce=nonce.nonce, received_at=nonce.received_at)
 
     def save_jobs(self, before: StoreState, state: StoreState) -> None:
-        for old, job in _changed(before.jobs, state.jobs):
+        changed_pending = state.provider_pending ^ before.provider_pending
+        for key, job in state.jobs.items():
+            old = before.jobs.get(key)
+            if job == old and key not in changed_pending:
+                continue
             data = {k: v for k, v in asdict(job).items() if k not in {"tenant_id", "id", "version", "created_at"}}
+            data["provider_pending"] = key in state.provider_pending
             if old:
                 self.update_cas("delivery.dispatch_job", {"tenant_id": self.tenant, "id": job.id}, old.version, **data)
             else:
