@@ -87,6 +87,10 @@ function errorOf(cause: unknown) {
   return cause instanceof QuoteError ? cause : new QuoteError(0, "NETWORK");
 }
 
+function accessDenied(error?: QuoteError) {
+  return error && [401, 403, 404].includes(error.status);
+}
+
 function message(error: QuoteError) {
   if (error.status === 401 || error.status === 403) return "身分失效或無權操作，請由授權人員核對原件。";
   if (error.status === 404) return "查無報價或此版本不可見，請核對原案件。";
@@ -109,11 +113,16 @@ type Attempt = { command: QuoteRequest; sent: string } & (
 let nextSlot = 0;
 function createSlot() {
   const listeners = new Set<() => void>();
-  let value: Attempt | undefined;
+  let value: { last?: Attempt; readDenial?: QuoteError } = {};
+  function update(next: typeof value) {
+    value = next;
+    listeners.forEach(listener => listener());
+  }
   return {
     id: ++nextSlot,
     get: () => value,
-    set(next: Attempt) { value = next; listeners.forEach(listener => listener()); },
+    set(last: Attempt) { update({ ...value, last }); },
+    setReadDenial(readDenial?: QuoteError) { update({ ...value, readDenial }); },
     subscribe(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); },
   };
 }
@@ -160,7 +169,8 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const field = useId();
   const reading = useRef(false);
   const highest = useRef(pinned?.version ?? 0);
-  const last = useSyncExternalStore(slot.subscribe, slot.get);
+  const snapshot = useSyncExternalStore(slot.subscribe, slot.get);
+  const { last, readDenial } = snapshot;
   const pending = last?.kind === "pending";
   const busy = loading || pending;
   const attempt = last && (pending || last.command.version >= (pinned?.version ?? 0)) ? last : undefined;
@@ -177,8 +187,8 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const retry = failure?.status === 503 && failure.code === "QUOTE_AUTHORITY_UNAVAILABLE"
     && latest && view?.kind === "read" && view.after === attempt && attempt && !mismatch && pinned && valid
     && matchesRequest(attempt.command, work, pinned) ? attempt.command : undefined;
-  const error = view?.kind === "failed" ? view.error : retry ? undefined : failure;
-  const denied = error && [401, 403, 404].includes(error.status);
+  const error = view?.kind === "failed" ? view.error : readDenial ?? (retry ? undefined : failure);
+  const denied = readDenial || accessDenied(error) || accessDenied(failure);
   const conflict = error && [409, 412].includes(error.status);
   // Missing router composition fails before dispatch. Transport or persistence failure may follow commit.
   const uncertain = failure && (!failure.status || failure.status === 408
@@ -186,18 +196,23 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const unknown = uncertain || (latest ? observation(latest) === "unknown" : result?.status === "unknown");
 
   async function query(load: () => Promise<View>) {
-    if (reading.current || slot.get()?.kind === "pending") return;
+    if (reading.current || slot.get().last?.kind === "pending") return;
     reading.current = true;
     setLoading(true);
     setInvalid(false);
     setView(undefined);
     try {
-      setView(await load());
+      const next = await load();
+      // A history lookup or a stale response cannot restore access to the current original.
+      if (slot.get() !== snapshot) return;
+      if (readDenial && next.kind === "read" && !next.archived) slot.setReadDenial();
+      setView(next);
     } catch (cause) {
       const error = errorOf(cause);
+      if (canRead && accessDenied(error)) slot.setReadDenial(error);
       const previous = view?.kind === "read" ? version(view.read) + " · " + view.at
         : view?.kind === "failed" ? view.previous : undefined;
-      setView({ kind: "failed", error, previous: !error.status || error.status >= 500 ? previous : undefined });
+      setView({ kind: "failed", error, previous: !denied && (!error.status || error.status >= 500) ? previous : undefined });
     } finally {
       reading.current = false;
       setLoading(false);
@@ -240,7 +255,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const blocked = blockReason();
 
   async function submit() {
-    if (blocked || !work || busy || reading.current || slot.get() !== last) return;
+    if (blocked || !work || busy || reading.current || slot.get() !== snapshot) return;
     const command = retry ?? prepareQuote(id, work, current);
     const doc = work.document;
     const consequence = work.operation === "receive_quote_receipt" ? "由服務查驗原回執，不代客決定。"
@@ -261,7 +276,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
 
   const canCheck = human && pinned && approved && !attempt && !denied && !conflict && !mismatch && !unknown
     && !(view?.kind === "read" && view.archived);
-  const showWork = valid && approved && (!attempt || retry) && !error && !mismatch && view?.kind !== "preview"
+  const showWork = valid && approved && !denied && (!attempt || retry) && !error && !mismatch && view?.kind !== "preview"
     && !(view?.kind === "read" && view.archived);
   return <section className="workbench" aria-label="固定報價" aria-busy={busy}>
     <header>
@@ -282,7 +297,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     </div>}
     {loading && <StatePanel kind="loading" title="正在核對報價" />}
     {pending && <StatePanel kind="pending" request={id} owner="原案件承辦人" sent={last.sent} last="尚未查詢" next="待回應後核對原件" />}
-    {error && !loading && (denied && error.status !== 404
+    {error && !loading && (accessDenied(error) && error.status !== 404
       ? <StatePanel kind="denied" title={message(error)} reference={error.reference} />
       : <p className="panel error" role="alert">{message(error)} 參考代碼：{error.reference}</p>)}
     {view?.kind === "failed" && view.previous && <p className="notice">舊資料 · {view.previous}</p>}
