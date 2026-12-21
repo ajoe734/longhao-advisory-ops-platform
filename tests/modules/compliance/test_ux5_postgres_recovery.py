@@ -1,4 +1,5 @@
 """UC-18 recovery via the registered module, using synthetic identities and assets only."""
+import json
 import multiprocessing
 import os
 import subprocess
@@ -252,8 +253,13 @@ def _issue(client):
         assert posted.headers["ETag"] == f'"{original["version"]}"'
         assert posted.headers["Idempotency-Replayed"] == "false"
         policy = operation in (PROPOSE, POLICY_DECIDE)
+        # Preserve the actual caller's proof, before the server trims strings.
+        request = posted.request
+        assert request.headers.get("If-Match") == (None if match is None else f'"{match}"')
+        assert request.headers["Idempotency-Key"] == key
         proof = dict(operation=operation, aggregate_id=str(TENANT) if policy else original["id"],
-                     expected_version=(match or 0) - int(policy), idempotency_key=key, payload=body)
+                     expected_version=(match or 0) - int(policy), idempotency_key=key,
+                     payload=json.loads(request.content))
         found = lookup(client, proof, marker)
         assert found["kind"] == "accepted" and found["result"] == {**original, "allowed_actions": []}
         assert found["receipt"]["aggregate_version"] == proof["expected_version"] + 1
@@ -295,6 +301,13 @@ def _issue(client):
     return attempts
 
 
+def original_command(proof):
+    kind = POLICY if proof["operation"] in (PROPOSE, POLICY_DECIDE) else MATERIAL
+    payload = {k: v.strip() if isinstance(v, str) else v for k, v in proof["payload"].items()}
+    return Command("m14." + proof["operation"], kind, UUID(proof["aggregate_id"]), proof["expected_version"],
+                   proof["idempotency_key"], payload)
+
+
 def _recover(client, attempts):
     path = "/materials/" + attempts[0][3]["aggregate_id"]
     current = read(client, path)
@@ -313,7 +326,15 @@ def _recover(client, attempts):
     last = read(client, "/materials", params={"cursor": page["next_cursor"]}).json()
     assert last["next_cursor"] is None and last["items"][0]["id"] == attempts[-1][3]["aggregate_id"]
     for route, marker, match, proof, status, _, original, found in attempts:
-        assert lookup(client, proof, marker) == found
+        recovered = lookup(client, proof, marker)
+        assert recovered == found
+        cmd = original_command(proof)
+        assert recovered["command"] == dict(
+            name=cmd.name, operation=proof["operation"], aggregate_type=cmd.aggregate_type,
+            aggregate_id=proof["aggregate_id"], expected_version=cmd.expected_version,
+            actor_id=str(PERSONAS_BY_KEY[marker].id), tenant_id=str(TENANT), idempotency_key=cmd.idempotency_key,
+            fingerprint_basis="canonical_command_json", command_fingerprint=command_fingerprint(cmd),
+        )
         replay = write(client, route, proof["payload"], marker, version=match, key=proof["idempotency_key"])
         assert replay.status_code == status and replay.json() == original
         assert replay.headers["Idempotency-Replayed"] == "true"
@@ -345,14 +366,17 @@ def test_postgres_cross_process_original_receipts(cluster):
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as writer:
         first, attempts = writer.submit(_process, root, None).result(timeout=120)
         assert counts(db) == (len(attempts),) * 4
-        with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as reader:
-            second, _ = reader.submit(_process, root, attempts).result(timeout=120)
-            assert first != second
+    # The writer has exited before a fresh process looks up each original request.
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as reader:
+        second, _ = reader.submit(_process, root, attempts).result(timeout=120)
+        assert first != second
     assert counts(db) == (len(attempts),) * 4
+    assert db.execute("SELECT count(*) FROM core.audit_event").fetchone() == (len(attempts),)
     rows = db.execute("""
         SELECT v.aggregate_id,v.version,a.action,a.actor_id,o.event_id,o.event_type,o.sequence_no,o.correlation_id,
                r.idempotency_key,r.request_sha256,r.response_status,r.redacted_response,
-               v.xmin=a.xmin AND a.xmin=o.xmin AND o.xmin=r.xmin,a.prior_hash,a.event_hash
+               v.xmin=a.xmin AND a.xmin=o.xmin AND o.xmin=r.xmin,a.prior_hash,a.event_hash,
+               v.state || v.projection
         FROM compliance.command_revision v
         JOIN core.audit_event a ON (a.tenant_id,a.id)=(v.tenant_id,v.audit_id)
         JOIN core.outbox o ON (o.tenant_id,o.event_id)=(v.tenant_id,v.event_id)
@@ -363,18 +387,16 @@ def test_postgres_cross_process_original_receipts(cluster):
           AND r.completed_at IS NOT NULL AND a.outcome='success' ORDER BY v.ordinal
     """, (TENANT,)).fetchall()
     previous = None
-    for saved, (_, marker, _, proof, status, correlation, _, found) in zip(rows, attempts, strict=True):
-        kind = POLICY if proof["operation"] in (PROPOSE, POLICY_DECIDE) else MATERIAL
-        event_type = "compliance.policy_changed" if kind == POLICY else "compliance.material_changed"
-        payload = {k: v.strip() if isinstance(v, str) else v for k, v in proof["payload"].items()}
-        cmd = Command("m14." + proof["operation"], kind, UUID(proof["aggregate_id"]), proof["expected_version"],
-                      proof["idempotency_key"], payload)
+    for saved, (_, marker, _, proof, status, correlation, original, found) in zip(rows, attempts, strict=True):
+        cmd = original_command(proof)
+        event_type = "compliance.policy_changed" if cmd.aggregate_type == POLICY else "compliance.material_changed"
         version = cmd.expected_version + 1
         assert saved[:11] == (cmd.aggregate_id, version, cmd.name, PERSONAS_BY_KEY[marker].id,
                               UUID(found["receipt"]["event_ids"][0]), event_type, version, UUID(correlation),
                               cmd.idempotency_key, command_fingerprint(cmd), status)
         assert set(saved[11]) == {"aggregate_type", "aggregate_id", "version", "event_id", "snapshot_sha256"}
         assert saved[12] and saved[13] == previous
+        assert saved[15] == original
         previous = saved[14]
 
 
