@@ -92,7 +92,8 @@ def _renewal_replay(state, tenant, original, row):
     elif opportunity.status == "lost":
         if not assignment.failed_at or assignment.failed_at <= at:
             return False
-    elif opportunity.status not in OPPORTUNITY_OPEN_STATES:
+    elif (opportunity.status not in OPPORTUNITY_OPEN_STATES
+          or opportunity.converted_at is not None or assignment.failed_at is not None):
         return False
 
     for (owner, identifier), other in state.opportunities.items():
@@ -102,6 +103,9 @@ def _renewal_replay(state, tenant, original, row):
             continue
         link = state.source_assignments.get((tenant, identifier))
         if link and link.source == "S06":
+            continue
+        # M10 creates unsuitable upgrades already cancelled.
+        if other.kind == "upgrade" and other.status == "cancelled":
             continue
         # Only a demonstrably earlier closure rules out a competing target.
         if other.status == "converted" and other.converted_at and other.converted_at < at:

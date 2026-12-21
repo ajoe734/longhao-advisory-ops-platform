@@ -193,17 +193,19 @@ def generated_batch(*, switch_rule=False, replay=True, split_at=None, before_sec
     if switch_rule:
         rule = replace(feed.initial_rule(TENANT, "S05"), number=2, effective_from=AT + TICK)
         crm.atomic(lambda state: state.source_rules.update({(TENANT, "S05", 2): rule}))
-    service = SourceCrmService(crm, FakeEvidencePort(), source_inputs=feed, clock=lambda: AT + 2 * TICK)
-    service.generate_source(ActorContext(TENANT, str(ACTOR.actor_id), ACTOR.roles), "S05",
-                            {"number": 2 if switch_rule else 1}, expected_version=1,
-                            key="generate-renewal", correlation_id=new_id())
+
+    def generate(at, key):
+        service = SourceCrmService(crm, FakeEvidencePort(), source_inputs=feed, clock=lambda: at)
+        service.generate_source(ActorContext(TENANT, str(ACTOR.actor_id), ACTOR.roles), "S05",
+                                {"number": 2 if switch_rule else 1}, expected_version=1,
+                                key=key, correlation_id=new_id())
+
+    generate(AT + 2 * TICK, "generate-renewal")
     if split_at is not None:
         if before_second:
             crm.atomic(before_second)
         feed.signal_records["replay"] = replace(original, id="replay")
-        second = SourceCrmService(crm, FakeEvidencePort(), source_inputs=feed, clock=lambda: split_at)
-        second.generate_source(ActorContext(TENANT, str(ACTOR.actor_id), ACTOR.roles), "S05",
-                               {"number": 1}, expected_version=1, key="generate-again", correlation_id=new_id())
+        generate(split_at, "generate-again")
         assert len(crm.snapshot().source_generations) == 2
     state = crm.snapshot()
     assert len(state.source_assignments) == 1
@@ -421,3 +423,32 @@ def test_generated_after_expiry_does_not_change_snapshot():
         del state.source_signal_receipts[TENANT, "S05", "replay"]
 
     assert actual == snapshot(items=(item,), repository=crm, setup=remove_late)
+
+
+def test_split_cancelled_upgrade_never_competed():
+    def cancelled(state):
+        original, = state.opportunities.values()
+        state.opportunities[TENANT, "cancelled"] = replace(
+            original, id="cancelled", kind="upgrade", status="cancelled", contract_service_id="other")
+
+    item, crm = generated_batch(split_at=AT + 3 * TICK, before_second=cancelled)
+    metric, _ = snapshot(items=(item,), repository=crm)
+    assert metric["groups"][0]["denominator"] == "1"
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_split_closure_must_follow_replay(delta):
+    replay_at = AT + 4 * TICK
+    item, crm = generated_batch(split_at=replay_at)
+
+    def close(state):
+        original, = state.opportunities.values()
+        original.status = "converted"
+        original.updated_at = original.converted_at = replay_at + delta * TICK
+
+    metric, detail = snapshot(items=(item,), repository=crm, setup=close)
+    assert (metric, detail) == snapshot(items=(item,), repository=crm, setup=reverse_decisions)
+    if delta > 0:
+        assert metric["groups"][0]["denominator"] == "1"
+    else:
+        assert "衝突" in metric["gaps"][0]
