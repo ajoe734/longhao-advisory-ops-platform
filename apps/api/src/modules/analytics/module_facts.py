@@ -68,6 +68,7 @@ def _expiry_version(state, item, cutoff, events):
     previous = item.created_at
     version = None
     activated = False
+    status = "locked"
     for sequence, event in enumerate(sorted(events, key=lambda e: e.sequence_no), 1):
         payload = event.payload
         status = payload.get("state")
@@ -78,6 +79,8 @@ def _expiry_version(state, item, cutoff, events):
                 or payload.get("entitlement_id") != item.id or payload.get("contract_id") != item.contract_id
                 or payload.get("customer_id") != item.customer_id
                 or status not in {"locked", "eligible", "active", "suspended", "expired", "revoked"}
+                or (status == "active" and not item.valid_from <= event.occurred_at < item.valid_until)
+                or (status == "expired" and event.occurred_at < item.valid_until)
                 # Manual suspension may carry its own restriction end.
                 or (status != "suspended" and payload.get("valid_until") != wire_time(item.valid_until))
                 or not decision or decision.id != decision_id or decision.tenant_id != item.tenant_id
@@ -87,7 +90,7 @@ def _expiry_version(state, item, cutoff, events):
         previous = event.occurred_at
         if previous <= cutoff:
             version = event.aggregate_version
-            activated |= status == "active"
+            activated = activated or status == "active"
     # Only activation sets payment_condition_ref. A later payment cannot
     # establish membership in an earlier paid cohort.
     if not activated or previous != item.updated_at or status != item.status:
@@ -536,16 +539,16 @@ class ModuleFacts:
 
         samples = []
         for item in expiring.values():
+            version = versions.get(item.id, item.version)
+            if version is None:
+                gaps.add("無法核對截止時的 M02 到期權益版本與判定證據，無法比較。")
             rows = candidates[item.id]
             if not rows:
                 gaps.add("到期權益缺少相符的 S05 可續約判定。")
                 continue
             at = item.valid_until
-            version = versions.get(item.id, item.version)
             refs = []
-            if version is None:
-                gaps.add("無法核對截止時的 M02 到期權益版本與判定證據，無法比較。")
-            else:
+            if version is not None:
                 refs.append(Evidence("M02", "expiring_entitlement", item.id, at, str(version)))
             # A run can contain several signals. Preserve their individual identities
             # even when the run reference and the cohort outcome are identical.

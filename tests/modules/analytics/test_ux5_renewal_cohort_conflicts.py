@@ -610,6 +610,7 @@ def expiry_history(monkeypatch):
         before = read(expiry)
         clock.advance(microseconds=1)
         evaluate(2)
+        assert read(expiry) == before
         expired = read(clock())
         clock.advance(microseconds=1)
         evidence = new_id()
@@ -649,7 +650,8 @@ def test_m02_expiry_history(expiry_history, split, approved):
             assert result == (before, expired)[delta]
 
 
-@pytest.mark.parametrize("fault", ["foreign", "middle", "latest", "contract", "time", "duplicate", "decision"])
+@pytest.mark.parametrize("fault", ["foreign", "middle", "latest", "contract", "time", "duplicate", "decision",
+                                   "sequence", "customer", "valid_until", "state"])
 def test_m02_unverified_history(expiry_history, fault):
     exercise, read, repo, _, expiry = expiry_history
     exercise()
@@ -662,8 +664,14 @@ def test_m02_unverified_history(expiry_history, fault):
                 if fault in ("foreign", "middle", "latest"):
                     del state.outbox[key]
                     state.outbox["foreign", event.event_id] = replace(event, tenant_id="foreign")
-                elif fault == "contract":
-                    event.payload["contract_id"] = "other"
+                elif fault in ("contract", "customer"):
+                    event.payload[f"{fault}_id"] = "other"
+                elif fault == "valid_until":
+                    event.payload["valid_until"] = (expiry + TICK).isoformat()
+                elif fault == "sequence":
+                    state.outbox[key] = replace(event, sequence_no=2)
+                elif fault == "state":
+                    event.payload["state"] = "expired"
                 elif fault == "time":
                     state.outbox[key] = replace(event, occurred_at=expiry + TICK)
                 elif fault == "duplicate":
@@ -675,4 +683,7 @@ def test_m02_unverified_history(expiry_history, fault):
     metric, detail, _ = read(expiry)
     assert metric["gaps"] and metric["gaps"] == detail["gaps"]
     assert metric["groups"][0]["value"] is None
-    assert all(r["module"] != "M02" for r in detail["records"][0]["sources"])
+    row, = detail["records"]
+    assert row["denominator"] == "1"
+    assert all(r["module"] != "M02" for r in row["sources"])
+    assert sum(r["resource"] == "source_decision" for r in row["sources"]) == 2
