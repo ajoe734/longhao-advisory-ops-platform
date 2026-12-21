@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { ActionError, describe } from "../../screens/common";
 import { idempotencyKey } from "../../shell/runtime";
+import { StatePanel } from "../../shell/states";
 import { request, SubscriptionApiError, type Progress } from "./api";
 
 const labels: Record<string, string> = {
@@ -11,29 +12,88 @@ const labels: Record<string, string> = {
 
 const label = (state: string) => labels[state] ?? state;
 
-export function ProgressPanel({ id, fetcher, member }: { id: string; fetcher: typeof fetch; member: boolean }) {
-  const [progress, setProgress] = useState<Progress | null>(null);
+type PanelProps = { id: string; fetcher: typeof fetch; member: boolean };
+type ReadResult = {
+  source: PanelProps;
+  attempt: number;
+  last?: { at: string; version: number; state: string };
+} & (
+  | { kind: "ready"; progress: Progress }
+  | { kind: "absent" }
+  | { kind: "denied"; reference: string }
+  | { kind: "failed"; reference: string }
+);
+
+// request<T> parses JSON without checking the case, version or required status groups.
+function matchesApplication(value: Progress, id: string) {
+  return typeof value?.application_id === "string" && value.application_id.toLowerCase() === id.toLowerCase()
+    && Number.isSafeInteger(value.application_version) && value.application_version >= 1
+    && [value.state, value.customer_signature?.state, value.checks?.kyc, value.checks?.suitability,
+      value.checks?.business_clearance, value.company_acceptance, value.payment?.state,
+      value.entitlement?.state, value.legendflow?.state].every(state => typeof state === "string" && state.length > 0)
+    && Array.isArray(value.entitlement?.active_ids) && Array.isArray(value.portfolios)
+    && typeof value.can_withdraw === "boolean";
+}
+
+export function ProgressPanel({ id, fetcher, member }: PanelProps) {
+  // App binds the authorized fetcher to the selected identity.
+  const source = useMemo(() => ({ id, fetcher, member }), [id, fetcher, member]);
+  const [attempt, setAttempt] = useState(0);
+  const [read, setRead] = useState<ReadResult>();
+  const reload = () => setAttempt(value => value + 1);
+
+  useEffect(() => {
+    let active = true;
+    const context = { source, attempt };
+    request<Progress>(source.fetcher, "/subscriptions/applications/" + encodeURIComponent(source.id)).then(({ value }) => {
+      if (!active) return;
+      if (!matchesApplication(value, source.id)) {
+        setRead({ ...context, kind: "failed", reference: "無法核對申辦案件、版本或進度" });
+        return;
+      }
+      const last = { at: new Date().toISOString(), version: value.application_version, state: value.state };
+      setRead(previous => previous?.source === source && previous.last && previous.last.version > last.version
+        ? { ...context, kind: "failed", reference: "查得的申辦版本較舊", last: previous.last }
+        : { ...context, kind: "ready", progress: value, last });
+    }).catch(failure => {
+      if (!active) return;
+      const error = failure instanceof SubscriptionApiError ? failure : null;
+      const reference = error?.problem?.correlation_id ?? error?.problem?.code ?? "未提供";
+      if (error?.status === 401 || error?.status === 403) {
+        setRead({ ...context, kind: "denied", reference });
+      } else if (error?.status === 404 && !source.member) {
+        // Non-subscription applications still have the staff acceptance workbench.
+        setRead({ ...context, kind: "absent" });
+      } else {
+        const temporary = error ? error.status >= 500 || error.status === 429 : failure instanceof TypeError;
+        setRead(previous => ({ ...context, kind: "failed",
+          reference: error?.problem ? describe(error) : "暫時無法讀取訂閱進度",
+          last: temporary && previous?.source === source ? previous.last : undefined,
+        }));
+      }
+    });
+    return () => { active = false; };
+  }, [source, attempt]);
+
+  if (read?.source !== source || read.attempt !== attempt) return <StatePanel kind="loading" title="訂閱進度" />;
+  if (read.kind === "absent") return null;
+  if (read.kind === "denied") return <StatePanel kind="denied" title="目前無權查看訂閱進度" reference={read.reference} />;
+  if (read.kind === "failed") return <section className="panel" aria-label="訂閱進度載入失敗">
+    <h2>目前無法確認訂閱進度</h2>
+    <ActionError error={read.reference} />
+    {read.last && <p>舊資料・最後成功載入 <time dateTime={read.last.at}>
+      {new Date(read.last.at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", timeZoneName: "short" })}
+    </time>・申辦版本 {read.last.version}・{label(read.last.state)}</p>}
+    <button type="button" onClick={reload}>重新查詢</button>
+  </section>;
+  return <LoadedProgress {...source} progress={read.progress} reload={reload} />;
+}
+
+function LoadedProgress({ id, fetcher, member, progress, reload }: PanelProps & { progress: Progress; reload: () => void }) {
   const [error, setError] = useState<string | null>(null);
-  const [reload, setReload] = useState(0);
   const [busy, setBusy] = useState(false);
   const [signingUrl, setSigningUrl] = useState<string | null>(null);
   const path = "/applications/" + encodeURIComponent(id);
-  useEffect(() => {
-    let active = true;
-    setProgress(null);
-    setError(null);
-    request<Progress>(fetcher, "/subscriptions" + path).then(result => {
-      if (active) setProgress(result.value);
-    }).catch(failure => {
-      if (active && (member || !(failure instanceof SubscriptionApiError && failure.status === 404))) setError(describe(failure));
-    });
-    return () => { active = false; };
-  }, [fetcher, path, reload, member]);
-
-  if (!progress) return error ? <section className="panel" aria-label="訂閱進度載入失敗">
-    <ActionError error={error} />
-    <button type="button" onClick={() => setReload(value => value + 1)}>重新查詢</button>
-  </section> : <ActionError error={error} />;
   const invoke = async (action: () => Promise<void>) => {
     setBusy(true);
     setError(null);
@@ -63,8 +123,9 @@ export function ProgressPanel({ id, fetcher, member }: { id: string; fetcher: ty
   return <section className="panel" aria-labelledby="subscription-progress">
     <h2 id="subscription-progress">訂閱進度</h2>
     <ActionError error={error} />
-    <button type="button" onClick={() => setReload(value => value + 1)}>重新查詢</button>
+    <button type="button" disabled={busy} onClick={reload}>重新查詢</button>
     <dl>
+      <dt>申辦版本</dt><dd>{progress.application_version}</dd>
       <dt>申辦狀態</dt><dd>{label(progress.state)}</dd>
       <dt>方案成交總額</dt><dd>{progress.fixed_total ? progress.fixed_total.amount + " " + progress.fixed_total.currency : "待核定"}</dd>
       <dt>客簽</dt><dd>{label(progress.customer_signature.state)} {progress.customer_signature.at}</dd>
@@ -95,7 +156,7 @@ export function ProgressPanel({ id, fetcher, member }: { id: string; fetcher: ty
           body: { reason_code: "member_declined_subscription" }, key: idempotencyKey("withdraw_application"),
           etag: '"' + progress.application_version + '"',
         });
-        setReload(value => value + 1);
+        reload();
       });
     }}>放棄本次申辦</button>}
   </section>;

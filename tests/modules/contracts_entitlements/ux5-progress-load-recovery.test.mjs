@@ -207,17 +207,37 @@ test("application change prevents a late recovery response from restoring anothe
   assert.equal(window.document.body.textContent, "");
 });
 
-test("a 200 for another application or without a valid source version never unlocks commands", async t => {
-  const { document, calls, retry } = page(t, true, n => Response.json(n === 1
-    ? { ...draft, application_id: uuid(9) } : n === 2 ? { ...draft, application_version: 0 } : draft));
-  for (const n of [1, 2]) {
+test("a 200 with a different ID, missing facts or invalid version never unlocks commands", async t => {
+  const invalid = [{ ...draft, application_id: uuid(9) }, { ...draft, checks: null }, { ...draft, application_version: 0 }];
+  const { document, calls, retry } = page(t, true, n => Response.json(invalid[n - 1] ?? draft));
+  for (const n of [1, 2, 3]) {
     await until(() => calls.length === n && retry());
     noCommands(document.body);
     assert.ok(!document.querySelector("dl, a"));
     retry().click();
   }
   await until(() => document.querySelector("form"));
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
+});
+
+test("an older draft cannot restore commands, and another member cannot inherit the last read", async t => {
+  const { window, document, calls, retry } = page(t, true, n => Response.json(n === 1 ? progress : draft));
+  await until(() => document.querySelector("dl"));
+  retry().click();
+  await until(() => calls.length === 2 && retry());
+  assert.match(document.body.textContent, /舊資料.*申辦版本.*3/);
+  noCommands(document.body);
+  const other = [];
+  window.render({ id, member: true, fetcher: async (path, options) => {
+    other.push({ path, options });
+    return problem(503);
+  } });
+  assert.doesNotMatch(document.body.textContent, /已承接|舊資料/);
+  await until(() => document.body.textContent.includes(uuid(503)));
+  assert.ok(!document.querySelector("dl, a, time"));
+  noCommands(document.body);
+  assert.deepEqual(other.map(call => call.path), [endpoint]);
+  checkReads(other);
 });
 
 test("App: return via the applications workspace, reopen the same case and switch identity during a retry", async t => {
