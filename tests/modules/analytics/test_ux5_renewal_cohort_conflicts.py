@@ -452,3 +452,75 @@ def test_split_closure_must_follow_replay(delta):
         assert metric["groups"][0]["denominator"] == "1"
     else:
         assert "衝突" in metric["gaps"][0]
+
+
+def refunded_batch(refund_at, *, version=2):
+    item, crm = generated_batch(split_at=AT + 3 * TICK)
+    now = EXPIRY
+    service = SourceCrmService(crm, FakeEvidencePort(), clock=lambda: now)
+
+    def converted(state):
+        opportunity, = state.opportunities.values()
+        opportunity.status = "converted"
+        opportunity.converted_at = opportunity.updated_at = now
+        approve(state, opportunity.id)
+        win = state.conversions[TENANT, "win"]
+        win.version = version
+        state.conversion_by_contract_service[TENANT, win.contract_service_id] = win.id
+        service._emit_conversion_decided(state, win, "approved", None, new_id(), new_id())
+
+    crm.atomic(converted)
+    before = snapshot(items=(item,), repository=crm, cutoff=refund_at - TICK)
+    now = refund_at
+    assert crm.atomic(lambda state: service.reverse_conversion_for_refund(
+        state, TENANT, "service", now, new_id())) == "conversions_reversed:1"
+    return item, crm, before
+
+
+@pytest.mark.parametrize("version", [2, 4])
+def test_refund_preserves_approval_snapshot(version):
+    refund_at = EXPIRY + TICK
+    item, crm, before = refunded_batch(refund_at, version=version)
+    assert before[0]["groups"][0]["numerator"] == "1"
+    assert [ref["version"] for ref in before[1]["records"][0]["sources"]
+            if ref["resource"] == "approved_renewal"] == [str(version)]
+    for setup in (None, reverse_decisions):
+        assert snapshot(items=(item,), repository=crm, setup=setup, cutoff=refund_at - TICK) == before
+
+
+@pytest.mark.parametrize("refund_at", [EXPIRY, EXPIRY + TICK])
+@pytest.mark.parametrize("delta", [0, 1])
+def test_refund_effective_at_boundary(refund_at, delta):
+    item, crm, _ = refunded_batch(refund_at)
+    for setup in (None, reverse_decisions):
+        metric, detail = snapshot(items=(item,), repository=crm, setup=setup, cutoff=refund_at + delta * TICK)
+        group, = metric["groups"]
+        assert (group["numerator"], group["denominator"], metric["gaps"]) == ("0", "1", [])
+        assert not any(ref["resource"] == "approved_renewal" for ref in detail["records"][0]["sources"])
+
+
+@pytest.mark.parametrize("fault", ["approved", "reversed", "version", "service", "time", "opportunity"])
+def test_refund_unverified_history(fault):
+    item, crm, _ = refunded_batch(EXPIRY + TICK)
+
+    def corrupt(state):
+        for key, event in list(state.outbox.items()):
+            if event.event_type != "crm.conversion_decided":
+                continue
+            if event.payload["decision"] == fault:
+                del state.outbox[key]
+                state.outbox["other", event.event_id] = replace(event, tenant_id="other")
+            elif event.payload["decision"] == "approved":
+                if fault == "version":
+                    state.outbox[key] = replace(event, aggregate_version=1)
+                elif fault == "service":
+                    event.payload["contract_id"] = "another"
+                elif fault == "time":
+                    state.outbox[key] = replace(event, occurred_at=EXPIRY - TICK)
+        if fault == "opportunity":
+            opportunity, = state.opportunities.values()
+            opportunity.converted_at += TICK
+
+    metric, detail = snapshot(items=(item,), repository=crm, setup=corrupt)
+    assert metric["gaps"] and metric["gaps"] == detail["gaps"] and metric["groups"][0]["value"] is None
+    assert not any(ref["resource"] == "approved_renewal" for ref in detail["records"][0]["sources"])
