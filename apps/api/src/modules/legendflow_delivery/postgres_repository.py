@@ -62,7 +62,7 @@ _INBOX_AGGREGATE_TYPE = {
 
 def _require(condition: Any) -> None:
     if not condition:
-        raise DependencyUnavailableError("M09 storage evidence unavailable or inconsistent")
+        raise DependencyUnavailableError("M09 storage evidence unavailable or inconsistent", code="persistence_unavailable")
 
 
 def _values(model: type, row: dict[str, Any]) -> dict[str, Any]:
@@ -111,14 +111,15 @@ class PostgresRepository:
                 db.execute("SET LOCAL search_path = pg_catalog")
                 db.execute("SET LOCAL TIME ZONE 'UTC'")
                 db.execute("SET LOCAL lock_timeout = '10s'")
+                self._check_role_access(db)
                 yield db
         except (psycopg.Error, OSError, UnicodeError, json.JSONDecodeError):
             # Neither connection strings nor constraint DETAILS belong in the HTTP problem.
             raise DependencyUnavailableError("M09 persistence unavailable", code="persistence_unavailable") from None
 
     @staticmethod
-    def _check_schema(db) -> None:
-        mutable = (
+    def _check_role_access(db) -> None:
+        tables = (
             "delivery.message", "delivery.attempt", "delivery.receipt", "delivery.channel_binding",
             "delivery.communication_preference", "delivery.dispatch_job", "delivery.publication_projection",
             "delivery.entitlement_projection", "delivery.revoked_signature", "delivery.terminated_customer",
@@ -127,17 +128,22 @@ class PostgresRepository:
             "delivery.automation_run", "delivery.automation_review",
             "core.outbox", "core.inbox", "core.idempotency_record",
         )
-        insert_only = ("core.audit_event",)
-        for table in (*mutable, *insert_only):
-            flags = db.execute("""
-                SELECT row_security_active(oid) AND relforcerowsecurity AS isolated,
-                       has_table_privilege(oid,'SELECT') AS readable,
-                       has_table_privilege(oid,'INSERT') AS writable,
-                       has_table_privilege(oid,'UPDATE') AS mutable
-                FROM pg_class WHERE oid=%s::regclass
-            """, (table,)).fetchone()
-            _require(flags and flags["isolated"] and flags["writable"])
-            _require(table in insert_only or flags["readable"])
+        # Check the effective role after SET LOCAL ROLE. Repeat on every
+        # connection to detect grants or FORCE RLS changing after startup.
+        mutable = ["delivery.message", "delivery.channel_binding", "delivery.communication_preference",
+                   "delivery.dispatch_job", "delivery.publication_projection", "delivery.entitlement_projection",
+                   "delivery.consent_projection", "delivery.suppression", "core.inbox", "core.outbox"]
+        flags = db.execute("""
+            SELECT bool_and(row_security_active(c.oid) AND c.relforcerowsecurity
+                       AND has_table_privilege(c.oid,'INSERT')
+                       AND (t.name='core.audit_event' OR has_table_privilege(c.oid,'SELECT'))
+                       AND (t.name <> ALL(%s::text[]) OR has_table_privilege(c.oid,'UPDATE'))) AS ok
+            FROM unnest(%s::text[]) AS t(name) JOIN pg_class c ON c.oid=t.name::regclass
+        """, (mutable, [*tables, "core.audit_event"])).fetchone()
+        _require(flags and flags["ok"])
+
+    @staticmethod
+    def _check_schema(db) -> None:
         db.execute("SELECT customer_id, entitlement_id, purpose, attempt_count, read_capability FROM delivery.message LIMIT 0")
         db.execute("SELECT applied, provider_receipt_asset_id FROM delivery.receipt LIMIT 0")
         db.execute("SELECT provider_pending FROM delivery.dispatch_job LIMIT 0")
@@ -275,7 +281,7 @@ class _Unit:
             state.attempts[self.tenant, attempt.id] = attempt
 
     def load_receipts(self, state: StoreState) -> None:
-        for row in self.rows("SELECT * FROM delivery.receipt WHERE tenant_id=%s"):
+        for row in self.rows("SELECT * FROM delivery.receipt WHERE tenant_id=%s ORDER BY received_at, id"):
             receipt = DeliveryReceiptRecord(**_values(DeliveryReceiptRecord, row))
             state.receipts[self.tenant, receipt.id] = receipt
             state.receipt_index[self.tenant, receipt.provider, receipt.provider_event_id] = receipt.id
@@ -350,7 +356,9 @@ class _Unit:
     def load_inbox(self, state: StoreState) -> None:
         for row in self.rows("SELECT * FROM core.inbox WHERE tenant_id=%s AND consumer='M09'"):
             receipt = InboxReceipt(**_values(InboxReceipt, row))
-            state.inbox[self.tenant, receipt.consumer, receipt.producer, receipt.event_id] = receipt
+            key = self.tenant, receipt.consumer, receipt.producer, receipt.event_id
+            state.inbox[key] = receipt
+            state.inbox_versions[key] = row["aggregate_version"]
 
     def load_outbox(self, state: StoreState) -> None:
         for row in self.rows("""
@@ -515,7 +523,9 @@ class _Unit:
 
     def save_correction_links(self, before: StoreState, state: StoreState) -> None:
         for key, original_publication_id in state.correction_links.items():
-            if key in before.correction_links or key[0] != self.tenant:
+            _require(key[0] == self.tenant)
+            if key in before.correction_links:
+                _require(original_publication_id == before.correction_links[key])
                 continue
             self.insert("delivery.correction_link", replacement_publication_id=key[1], original_publication_id=original_publication_id)
 
@@ -561,12 +571,14 @@ class _Unit:
 
     def save_inbox(self, before: StoreState, state: StoreState) -> None:
         for old, item in _changed(before.inbox, state.inbox):
+            _require(item.tenant_id == self.tenant and item.consumer == "M09")
             if old is None:
                 self.insert(
                     "core.inbox", consumer=item.consumer, producer=item.producer, event_id=item.event_id,
                     payload_sha256=item.payload_sha256, event_type=item.event_type, schema_version="1.0.0",
                     aggregate_type=_INBOX_AGGREGATE_TYPE.get(item.event_type, "unknown"),
-                    aggregate_id=item.aggregate_id, aggregate_version=item.sequence_no,
+                    aggregate_id=item.aggregate_id,
+                    aggregate_version=state.inbox_versions[self.tenant, item.consumer, item.producer, item.event_id],
                     sequence_no=item.sequence_no, received_at=utc_now(), status=item.status,
                     applied_at=item.applied_at, result_code=item.result_code,
                 )

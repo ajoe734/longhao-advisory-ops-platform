@@ -15,7 +15,7 @@ import os
 
 import pytest
 
-from conftest import OPERATOR, PUBLICATION_X, RECIPIENT_A1, TENANT, WEBHOOK_KEY_ID, WEBHOOK_SECRET, sign_webhook
+from conftest import NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, TENANT, WEBHOOK_KEY_ID, WEBHOOK_SECRET, sign_webhook
 from modules.legendflow_delivery.domain import UnauthorizedError
 from modules.legendflow_delivery.repository import Scope
 from test_ux5_persistent_composition import _host, cluster, pg
@@ -38,7 +38,7 @@ def _dispatch_and_deliver(dsn, webhook_idempotency_key):
     outcome = service.process_job("worker-1", TENANT, jobs[0].id)
     delivery_id = outcome.message_id
 
-    now = service._clock()
+    now = NOW
     body = {
         "event_id": "e1000000-0000-0000-0000-000000000001", "provider_message_ref": f"synthetic-{DISPATCH_KEY}",
         "delivery_id": delivery_id, "provider_status": "delivered",
@@ -151,7 +151,8 @@ def _reconcile_unknown_after_restart(dsn, provider_message_id):
     this up before ever calling send() again, and must keep the provider's own reference."""
     from modules.legendflow_delivery.ports import FakeChannelSendPort
 
-    service = _build_service(dsn)
+    host = _host(dsn)
+    service = host.service(environment="test")
     message_id, job_id = service.repository.read(
         lambda s: next((m.id, s.job_by_message[TENANT, m.id]) for (t, _), m in s.deliveries.items() if t == TENANT),
         scope=Scope(TENANT, area="staff_list"),
@@ -176,9 +177,10 @@ def _reconcile_unknown_after_restart(dsn, provider_message_id):
     counting = _CountingChannelSendPort(inner)
     service.channel_send = counting
 
-    service._clock.advance(30)
+    host.clock.advance(30)
     jobs = service.lease_jobs("worker-2", TENANT)
-    outcome = service.process_job("worker-2", TENANT, jobs[0].id)
+    assert [job.id for job in jobs] == [job_id]
+    outcome = service.process_job("worker-2", TENANT, job_id)
     message = service.repository.read(lambda s: s.deliveries[TENANT, message_id], scope=Scope(TENANT, area="staff_list"))
     return os.getpid(), outcome.result, message.provider_message_ref, counting.send_calls
 

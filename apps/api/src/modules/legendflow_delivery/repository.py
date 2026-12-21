@@ -53,6 +53,7 @@ class StoreState:
     audit_events: list[AuditEvent] = field(default_factory=list)
     outbox: dict[tuple[str, str], OutboxEvent] = field(default_factory=dict)
     inbox: dict[tuple[str, str, str, str], InboxReceipt] = field(default_factory=dict)
+    inbox_versions: dict[tuple[str, str, str, str], int] = field(default_factory=dict)
     idempotency: dict[tuple[str, str, str, str], IdempotencyReceipt] = field(default_factory=dict)
     automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
     automation_reviews: dict[tuple[str, str], Any] = field(default_factory=dict)

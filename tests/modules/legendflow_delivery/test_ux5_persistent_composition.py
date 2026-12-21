@@ -90,7 +90,7 @@ def _seed_upstream(db) -> None:
     real, trigger-validated chain all the way from a research candidate is
     out of this card's scope (M09's own persistence, not the upstream
     pipeline's schema). ``session_replication_role=replica`` bypasses
-    triggers ONLY for these two upstream rows -- exactly standing in for
+    triggers ONLY for these upstream rows -- exactly standing in for
     what ``FakePublicationPort``/``FakePublicationRecipientPort`` already
     represent in every other M09 test. Every M09-owned write in this test
     file runs with full triggers, FKs and RLS under the non-privileged
@@ -316,18 +316,27 @@ def test_cross_tenant_isolation_with_nonprivileged_role(pg):
     page = service.list_deliveries(operator)
     assert page.data["items"] == []
 
-    direct = psycopg.connect(pg.dsn)
-    direct.execute("SELECT set_config('app.tenant_id', %s, false)", (other_tenant,))
-    assert direct.execute("SELECT count(*) AS n FROM delivery.message").fetchone()[0] == 0
-    direct.close()
+    with psycopg.connect(pg.dsn) as direct:
+        assert direct.execute("""
+            SELECT NOT rolsuper AND NOT rolbypassrls AND row_security_active('delivery.message')
+            FROM pg_roles WHERE rolname=current_user
+        """).fetchone()[0]
+        direct.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+        assert direct.execute("SELECT count(*) FROM delivery.message").fetchone()[0] == 1
+        direct.execute("SELECT set_config('app.tenant_id', %s, true)", (other_tenant,))
+        for table in ("delivery.message", "delivery.dispatch_job", "delivery.publication_projection", "core.outbox"):
+            assert direct.execute(sql.SQL("SELECT count(*) FROM {}").format(
+                sql.Identifier(*table.split(".")))).fetchone()[0] == 0
+        assert direct.execute("UPDATE delivery.message SET status='failed'").rowcount == 0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            direct.execute("INSERT INTO delivery.webhook_nonce VALUES (%s, 'fixture', 'denied', now())", (TENANT,))
 
 
 def test_unrelated_role_has_no_grant_at_all(pg):
-    direct = psycopg.connect(pg.unrelated_dsn)
-    direct.execute("SELECT set_config('app.tenant_id', %s, false)", (TENANT,))
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        direct.execute("SELECT * FROM delivery.message")
-    direct.close()
+    with psycopg.connect(pg.unrelated_dsn) as direct:
+        direct.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            direct.execute("SELECT * FROM delivery.message")
 
 
 def _created():
@@ -676,3 +685,54 @@ def test_provider_round_trips_do_not_hold_a_postgres_transaction(pg, member_a):
                           (grant.data["audit_access_id"],)).fetchone()["redacted_changes"]
     assert audit["eligibility"]["report_version_id"] == REPORT_VERSION_X
     assert "download_url" not in str(audit)
+
+
+def test_webhook_commit_failure_does_not_burn_nonce_or_receipt(pg):
+    from conftest import send_receipt
+
+    host = _host(pg.dsn)
+    service = host.service(environment="test")
+    service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id=str(uuid4()))
+    assert host.dispatch_worker(environment="test").run_once("sent", TENANT).accepted == 1
+    message = pg.db.execute("SELECT id, provider_message_ref FROM delivery.message").fetchone()
+    body = {"delivery_id": str(message["id"]), "provider_message_ref": message["provider_message_ref"],
+            "event_id": str(uuid4()), "provider_status": "delivered", "provider_occurred_at": wire_time(NOW),
+            "provider_receipt_asset_id": "71000000-0000-0000-0000-000000000001"}
+    before = _counts(pg)
+    _break_commit(pg, "outbox")
+
+    def deliver():
+        return send_receipt({"service": service, "clock": host.clock}, body, idempotency_key="webhook-after-rollback")
+
+    with pytest.raises(DependencyUnavailableError):
+        deliver()
+    assert pg.db.execute("SELECT is_called FROM delivery.failure_probe").fetchone()["is_called"]
+    assert _counts(pg) == before
+    assert pg.db.execute("SELECT status FROM delivery.message").fetchone()["status"] == "accepted"
+    pg.db.execute("DROP TRIGGER fail_commit ON core.outbox")
+    assert deliver().status == 202
+    after = _counts(pg)
+    for table in ("delivery.receipt", "delivery.webhook_nonce", "core.idempotency_record",
+                  "core.audit_event", "delivery.audit_link", "core.outbox"):
+        assert after[table] == before[table] + 1
+
+
+def test_runtime_role_loses_forced_rls_after_startup(pg, operator):
+    host = _host(pg.dsn)
+    pg.db.execute("ALTER TABLE delivery.message NO FORCE ROW LEVEL SECURITY")
+    with pytest.raises(DependencyUnavailableError):
+        host.service(environment="test").list_deliveries(operator)
+    with pytest.raises(RuntimeError):
+        configured_repository(pg.dsn)
+
+
+def test_inbox_preserves_aggregate_version_independently_of_sequence(pg):
+    from modules.legendflow_delivery.domain import ConflictError
+
+    event = dict(_created(), aggregate_version=7)
+    assert _host(pg.dsn).consumer(environment="test").consume(event).status == "applied"
+    row = pg.db.execute("SELECT aggregate_version,sequence_no FROM core.inbox").fetchone()
+    assert row == {"aggregate_version": 7, "sequence_no": 1}
+    with pytest.raises(ConflictError):
+        _host(pg.dsn).consumer(environment="test").consume(dict(event, aggregate_version=8))
+    assert _counts(pg)["core.outbox"] == 1

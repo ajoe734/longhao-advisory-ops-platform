@@ -109,6 +109,7 @@ class M09EventConsumer:
             decision, info = self._decide(state, envelope, key)
             if decision == "duplicate":
                 return ConsumeResult("duplicate", info or "")
+            state.inbox_versions[key] = envelope["aggregate_version"]
             if decision == "sequence_gap":
                 state.inbox[key] = self._receipt(envelope, "retry", "sequence_gap", None)
                 return ConsumeResult("retry", "sequence_gap")
@@ -130,7 +131,11 @@ class M09EventConsumer:
     def _decide(self, state: StoreState, envelope: dict[str, Any], key: tuple[str, str, str, str]) -> tuple[str, str | None]:
         existing = state.inbox.get(key)
         if existing:
-            if existing.payload_sha256 != envelope["payload_sha256"]:
+            if (existing.payload_sha256 != envelope["payload_sha256"]
+                    or existing.aggregate_id != envelope["aggregate_id"]
+                    or existing.event_type != envelope["event_type"]
+                    or existing.sequence_no != envelope["sequence_no"]
+                    or state.inbox_versions.get(key, envelope["aggregate_version"]) != envelope["aggregate_version"]):
                 raise ConflictError("event_id was replayed with a different payload", code="inbox_payload_mismatch")
             if existing.status != "retry":
                 return "duplicate", existing.result_code
