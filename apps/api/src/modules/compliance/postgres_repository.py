@@ -50,7 +50,6 @@ class PostgresRepository:
             raise PlatformError(500, "COMPLIANCE_PERSISTENCE_INVALID")
         self.catalog = catalog
         self.config = config
-        self.store = self
         self.bus = CommandBus(self)
         self._session = ContextVar[_Session | None]("compliance_session", default=None)
 
@@ -100,6 +99,8 @@ class PostgresRepository:
 
     @contextmanager
     def scope(self, actor: Principal, command: Command | None = None):
+        if not actor.enabled or actor.actor_type != "human":
+            raise PlatformError(403, "AUTHORIZATION_DENIED")
         if self._session.get() is not None:
             raise _unavailable()
         with self._connection(actor.tenant_id, write=command is not None) as db:
@@ -186,7 +187,7 @@ class PostgresRepository:
                 and (kind, uid, version) == (cmd.aggregate_type, cmd.aggregate_id, cmd.expected_version + 1)
                 and not state.keys() & projection.keys()):
             response = {**state, **projection}
-            if locator == _locator(cmd, actor, version, event, response):
+            if locator == _locator(cmd, actor, fingerprint, version, event, response):
                 return CommandResult(uid, version, response, (event,), True)
         # An incomplete/expired receipt is neither proof nor permission to rerun.
         if lookup:
@@ -246,8 +247,10 @@ class PostgresRepository:
         current = self.aggregate(tenant, kind, uid)
         if current is None and kind == MATERIAL and command.name != f"m14.{CREATE}":
             raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
-        if (current.version if current else 0) != command.expected_version:
-            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        current_version = current.version if current else 0
+        if current_version != command.expected_version:
+            raise PlatformError(412, "STALE_AGGREGATE_VERSION",
+                                f"Expected {command.expected_version}; current version is {current_version}.")
         result = handler(current.state if current else None, command, principal)
         if (not isinstance(result, HandlerResult) or result.classification not in AUDIT_CLASSIFICATIONS
                 or len(result.events) != 1 or not result.state.items() <= result.response.items()):
@@ -260,14 +263,15 @@ class PostgresRepository:
         _insert(db, "core.idempotency_record", tenant_id=tenant, id=receipt_id, actor_id=principal.actor_id,
                 operation=command.name, idempotency_key=command.idempotency_key, request_sha256=fingerprint,
                 response_status=response_status(command.name), completed_at=utc_now(), expires_at="infinity",
-                redacted_response=Jsonb(_locator(command, principal, version, event_id, result.response)))
+                redacted_response=Jsonb(_locator(command, principal, fingerprint, version, event_id, result.response)))
         _insert(db, "compliance.command_revision", tenant_id=tenant, aggregate_type=kind, aggregate_id=uid,
                 version=version, state=Jsonb(result.state), projection=Jsonb(projection),
                 receipt_id=receipt_id, audit_id=audit_id, event_id=event_id)
         return CommandResult(uid, version, result.response, (event_id,))
 
 
-def _locator(cmd, actor, version, event_id, response):
-    binding = dict(actor_id=str(actor.actor_id), operation=cmd.name, key=cmd.idempotency_key, response=response)
+def _locator(cmd, actor, fingerprint, version, event_id, response):
+    binding = dict(tenant_id=str(actor.tenant_id), actor_id=str(actor.actor_id), operation=cmd.name,
+                   key=cmd.idempotency_key, fingerprint=fingerprint, response=response)
     return dict(aggregate_type=cmd.aggregate_type, aggregate_id=str(cmd.aggregate_id), version=version,
                 event_id=str(event_id), snapshot_sha256=_digest(binding))

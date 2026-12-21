@@ -16,7 +16,9 @@ from jsonschema import Draft202012Validator, FormatChecker
 from longhao_platform.bus import HandlerSpec
 from longhao_platform.contracts import ROOT
 from longhao_platform.store import IDEMPOTENCY_PATTERN, command_fingerprint
-from longhao_platform.types import AggregateRecord, Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
+from longhao_platform.types import (
+    AggregateRecord, Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now,
+)
 
 from . import policy
 from .repository import repository_for
@@ -357,9 +359,9 @@ class ComplianceService:
     def __init__(self, runtime, evidence_port, *, register_handlers: bool = True):
         self.runtime = runtime
         self.repository = repository_for(runtime)
-        self.store = self.repository.store
+        self.store = self.repository.bus.store
         self.evidence_port = evidence_port
-        if register_handlers:
+        if register_handlers and runtime.config.synthetic_providers:
             material_handlers = {
                 CREATE: partial(self._revise, new=True), REVISE: partial(self._revise, new=False),
                 SUBMIT: self._submit, DECIDE: self._decide, USE: self._use,
@@ -388,7 +390,7 @@ class ComplianceService:
         self.runtime.require_roles(actor, roles)
         return actor
 
-    def execute(self, cmd: Command, actor: Principal):
+    def execute(self, cmd: Command, actor: Principal) -> CommandResult:
         """Authorize the current human before the bus can return even a replay."""
         actor = self._current_principal(actor)
         if not self.runtime.config.synthetic_providers:
@@ -399,7 +401,8 @@ class ComplianceService:
         self.runtime.require_roles(actor, ALL_COMMANDS[op])
         if op in POLICY_COMMANDS and cmd.aggregate_id != actor.tenant_id:
             raise PlatformError(403, "AUTHORIZATION_DENIED")
-        if type(cmd.expected_version) is not int or cmd.expected_version < 0 or (op == CREATE and cmd.expected_version):
+        if (type(cmd.expected_version) is not int or cmd.expected_version < 0
+                or (op == CREATE and cmd.expected_version != 0)):
             raise PlatformError(422, "INVALID_EXPECTED_VERSION")
         cmd = replace(cmd, payload=command_payload(op, cmd.payload))
         if not isinstance(cmd.idempotency_key, str) or not IDEMPOTENCY_PATTERN.fullmatch(cmd.idempotency_key):

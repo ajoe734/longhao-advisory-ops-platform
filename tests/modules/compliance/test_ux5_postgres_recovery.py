@@ -70,6 +70,8 @@ def test_memory_restart_loses_aggregate_and_original_receipt():
 def engine():
     pg = binaries()
     if not pg:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail("PostgreSQL 16+ required for the hosted UC-18 suite")
         pytest.skip("PostgreSQL 16+ executables missing")
     env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
     env["LC_ALL"] = "C"
@@ -412,6 +414,19 @@ def test_postgres_current_authority_and_isolation(cluster):
         assert db.execute("SELECT count(*) FROM core.audit_event WHERE outcome='denied'").fetchone() == (3,)
         assert counts(db) == (5,) * 4
 
+        selector = {"service_scope": SCOPE, "document": "contract"}
+        proposal = dict(**selector, change_summary="合成條文", applicability="新訂閱", system_impact="保留舊約",
+                        filing_note="合成送件", document_asset_id=asset(client, "文件")["asset_id"],
+                        training_asset_id=asset(client, "訓練")["asset_id"], filing_receipt_asset_id=None)
+        board = write(client, "/policies/versions", proposal, "dual-role", version=1)
+        assert board.status_code == 201
+        proposed = versions(board.json())[-1]
+        problem(decision(client, "/policies/decisions", proposed, 2, "approve", "dual-role", **selector),
+                403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED")
+        assert decision(client, "/policies/decisions", proposed, 2, "approve", SUPERVISOR, **selector).status_code == 200
+        assert read(client, "/policies", "tenant-b").json()["version"] == 1
+        assert counts(db) == (7,) * 4
+
         def denied():
             assert lookup(client, proof, status=403)["code"] == "AUTHORIZATION_DENIED"
             assert write(client, "/materials", body, key=key).status_code == 403
@@ -424,9 +439,9 @@ def test_postgres_current_authority_and_isolation(cluster):
         assert lookup(client, proof)["kind"] == "accepted"
         _revoke(client, client.app.state.runtime)
         denied()
-        assert counts(db) == (5,) * 4
+        assert counts(db) == (7,) * 4
 
-    for tenant, expected in ((TENANT, 5), (OTHER, 0)):
+    for tenant, expected in ((TENANT, 7), (OTHER, 0)):
         with psycopg.connect(config(root).compliance_storage.dsn) as reader:
             reader.execute("SET LOCAL ROLE longhao_m14")
             reader.execute("SELECT set_config('app.tenant_id',%s,true)", (str(tenant),))
@@ -444,7 +459,7 @@ def test_postgres_current_authority_and_isolation(cluster):
         unavailable(read(client, path))
         unavailable(write(client, "/materials", body, key=key))
         assert lookup(client, proof, status=503)["code"] == "COMPLIANCE_PERSISTENCE_UNAVAILABLE"
-    assert counts(db) == (5,) * 4
+    assert counts(db) == (7,) * 4
 
 
 def test_postgres_expired_incomplete_and_missing_evidence(cluster):

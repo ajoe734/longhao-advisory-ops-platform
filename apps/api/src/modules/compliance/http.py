@@ -13,9 +13,8 @@ from longhao_platform.types import Command, PlatformError, Principal, Request as
 
 from .repository import ComplianceConfig
 from .service import (
-    ALL_COMMANDS, command_payload, response_status,
-    COMMAND_ACTORS, CREATE, DECIDE, GATE_READER, MATERIAL, MATERIAL_COMMANDS, POLICY, POLICY_COMMANDS,
-    POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USE, ComplianceService,
+    ALL_COMMANDS, COMMAND_ACTORS, CREATE, DECIDE, GATE_READER, MATERIAL, POLICY, POLICY_COMMANDS,
+    POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USE, ComplianceService, command_payload, response_status,
 )
 
 _MATERIAL_NAMESPACE = UUID("3243ebd8-dc8b-4f27-a792-0326e2dafcb3")
@@ -76,7 +75,8 @@ def register(runtime) -> None:
     router = APIRouter(prefix="/compliance", tags=["M14"])
     service = None
     if runtime.config.synthetic_providers or isinstance(runtime.config, ComplianceConfig):
-        service = ComplianceService(runtime, SyntheticEvidencePort(existing_world(runtime)))
+        evidence = SyntheticEvidencePort(existing_world(runtime)) if runtime.config.synthetic_providers else None
+        service = ComplianceService(runtime, evidence)
 
     def principal(request: Request, roles=READERS, *, actor_type="human"):
         actor = runtime.authenticator.authenticate(
@@ -91,7 +91,7 @@ def register(runtime) -> None:
 
     async def mutate(request, name, *, material_id=None):
         is_policy = name in POLICY_COMMANDS
-        actor = principal(request, (POLICY_COMMANDS if is_policy else MATERIAL_COMMANDS)[name])
+        actor = principal(request, ALL_COMMANDS[name])
         if not runtime.config.synthetic_providers:
             raise PlatformError(503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
         key = request.headers.get("idempotency-key", "")
