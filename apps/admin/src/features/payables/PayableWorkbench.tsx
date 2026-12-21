@@ -131,11 +131,17 @@ function OpenCase({ entry, identity, fetcher, id }: {
   const { attempt } = view;
   const tenant = identity.tenant_id.toLowerCase();
   const [read, setRead] = useState<{ view: View; fetcher: typeof fetch } & (
-    { at: string; row: Payable } | { error: PayableError }
+    { at: string; row: Payable } | { error: PayableError; previous?: { at: string; content: string } }
   )>();
   const reload = () => {
     if (entry.get() === view) entry.set({ query: true, attempt });
   };
+  // A new authenticated mount can recheck access. A denied command alone never triggers another request.
+  useEffect(() => {
+    const last = entry.get().attempt;
+    if (last?.kind === "rejected" && denied(last.error)) entry.set({ query: true });
+  }, [entry, fetcher]);
+
   useEffect(() => {
     if (!view.query) return;
     const controller = new AbortController();
@@ -145,7 +151,13 @@ function OpenCase({ entry, identity, fetcher, id }: {
         setRead({ view, fetcher, error: new PayableError(0, "INVALID_PAYABLE_RESPONSE") });
       } else setRead({ view, fetcher, row, at: new Date().toISOString() });
     }, cause => {
-      if (!controller.signal.aborted) setRead({ view, fetcher, error: errorOf(cause) });
+      if (controller.signal.aborted) return;
+      const error = errorOf(cause);
+      setRead(prior => {
+        const retain = prior?.fetcher === fetcher && (error.status >= 500 || error.code === "NETWORK");
+        const previous = retain && ("row" in prior ? { at: prior.at, content: summary(prior.row) } : prior.previous);
+        return { view, fetcher, error, previous: previous || undefined };
+      });
     });
     return () => controller.abort();
   }, [fetcher, tenant, id, view, attempt]);
@@ -188,13 +200,14 @@ function OpenCase({ entry, identity, fetcher, id }: {
     {attempt?.kind === "pending" && <p role="status" aria-busy="true">{actions[attempt.action]}送出中，請勿重送。</p>}
     {attempt?.kind === "saved" && <p role="status">{actions[attempt.action]}{attempt.replayed ? "取得原收據" : "已儲存"}，收據版本 {attempt.version + 1}。</p>}
     {rejected && !denied(rejected) && <p className="action-error" role="alert">
-      {problems[rejected.code] ?? "命令未成立，請核對原件及版本。"} 參考代碼 {rejected.reference}
+      {Object.hasOwn(problems, rejected.code) ? problems[rejected.code] : "命令未成立，請核對原件及版本。"} 參考代碼 {rejected.reference}
     </p>}
     {unknown && <StatePanel kind="unknown" request={`${attempt.key} · 第 ${attempt.version} 版`} owner="財會"
       sent={attempt.sent} last={result?.at ?? "尚無可確認的結果"} guidance="僅查詢原應付案件。相同版本仍須等待。"
       query={waiting || failure ? undefined : reload} />}
     {waiting && <StatePanel kind="loading" title="讀取應付案件" />}
-    {failure && <StatePanel kind="failed" title="無法確認原應付案件及版本" reference={failure.reference} retry={reload} />}
+    {current && "error" in current && <StatePanel kind="failed" title="無法確認原應付案件及版本"
+      reference={current.error.reference} previous={current.previous} retry={reload} />}
     {row && <Details row={row} />}
     {(row || rejected) && !unknown && !waiting && !failure && <button type="button" onClick={reload}>查詢原筆</button>}
     {row && !unknown && (conflict && attempt
@@ -263,9 +276,9 @@ function Verification({ row, decide, cancel }: { row: Payable; decide: (decision
     { label: "驗收 ID", value: id, change: setId, valid: validId(id.trim()) },
     { label: "驗收版次", value: revision, change: setRevision, valid: positive(revision) },
   ];
-  const first = fields.findIndex(f => !f.valid);
+  const [first, ...rest] = fields.flatMap((field, i) => field.valid ? [] : [{ id: prefix + i, message: field.label }]);
   return <>
-    {checked && first >= 0 && <StatePanel kind="invalid" issues={[{ id: prefix + first, message: fields[first]!.label }]} />}
+    {checked && first && <StatePanel kind="invalid" issues={[first, ...rest]} />}
     <div className="worklist-controls">{fields.map((field, i) =>
       <label key={field.label} htmlFor={prefix + i}>{field.label}
         <input id={prefix + i} value={field.value} onChange={e => field.change(e.target.value)} autoComplete="off"
@@ -276,7 +289,7 @@ function Verification({ row, decide, cancel }: { row: Payable; decide: (decision
     </div>
     <ActionBar condition="" primary={{ label: actions.verification, run: () => {
       setChecked(true);
-      if (first < 0) decide({ action: "verification", voucher_version: Number(voucher),
+      if (!first) decide({ action: "verification", voucher_version: Number(voucher),
         acceptance_id: id.trim().toLowerCase(), acceptance_version: Number(revision) });
     } }} />
   </>;
