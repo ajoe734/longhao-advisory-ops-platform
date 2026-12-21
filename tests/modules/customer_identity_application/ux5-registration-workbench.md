@@ -1,5 +1,7 @@
 # UX5-PROFILE-DEV-9｜網站收件從我的工作進入客戶 360
 
+**最新結果**　共用 QA 已補齊第八個來源，本機 272 項全數通過。前兩輪的阻擋紀錄保留供追溯，見[第二次退回與復驗](#pr-366-第二次-ci-退回與來源集合修正)。
+
 接回 [UX5-PROFILE](../../../project/ux-v5-workpackets/UX5-PROFILE.md) 的 W01–W04、S00.1 → S00.2 → S01.1／S01.2。依 [PR #323 G20-01](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/260042368d5d516d5e514089d90e923645e75b72/project/reviews/2026-12-20-ux5/correction-plan.json#L572-L668) 及同版 supervisor-handoff、e2e-acceptance 核對。保留 [#321 正式清單及 client](ux5-registration-queue-router-client.md)、[#322 清單元件與 8 個案例](ux5-registration-queue-view.md) 和原診斷。
 
 ## 版本與重現
@@ -100,3 +102,23 @@ node --test --test-concurrency=2 "$T"/ux5-*.test.mjs # N2
 | [f176d57b](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50711038730) | [pytest 1164 過，Node 2863 過、0 略過](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50711038730/job/156481381393)。Node 第 2114–2116 案為兩次換身分和原查詢入口 | [`973758b1b0309b8632d9a52f20521a78caff3261`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50711038730/job/156481381119)，271 過、H 失敗 |
 
 三次資料庫工作均成功，三次共用 QA 均退出 1。實跑 `PYTHONPATH=.:apps/api/src python3 -c 'from longhao_platform.app import PlatformRuntime as R; print([(s.name, s.endpoint) for s in R.bootstrap().work_item_sources]); print(R.bootstrap(discover_modules=False).work_item_sources)'` 退出 0。預設八個來源包含 `legendflow_registrations` 與原有七項，關閉模組探索時為空。此結果不替代 H 的全等斷言。
+
+## PR #366 第二次 CI 退回與來源集合修正
+
+本節更新前兩輪「共用 QA 阻擋合併」的結果。原卡已納入 `qa/test_ux_v4_shell.py`，本輪只在 [test_normal_empty_response_and_unauthorized_staff_boundary](../../../qa/test_ux_v4_shell.py#L202-L219) 的全等集合加上 `"legendflow_registrations"`，並補本紀錄。保留上文的歷次失敗和待驗範圍。
+
+- 第二次候選 `d120817b03bbf486c20d250d72bb04f7a1a9014f` 的 [共用 QA](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50713132222/job/156487981884) 在測試合併版 `77d534bad67359b720c9154d0dec23090f0eb1c9` 得 271 過、1 敗，退出 1。與首次候選相同，空庫探索時實際有八個來源，預期只有七個。
+- 在原分支以 `git merge origin/dev` 合入 `5231007c720ba37ae7da05507a67e74fe66d3ab4`，得到 `04199e2daf962437b34680802cb71d6b877b3626`。其 Git tree 與上述測試合併版同為 `8c4dde5a35927501ac6d02a4a6eb7ee77810dea6`。修正提交 `f4d74a7bccc6ac37fc65e7c8c469afc2d77d57c9` 相對同步版只有一行新增。
+- [PlatformRuntime.discover_modules](../../../apps/api/src/longhao_platform/app.py#L125) 在啟動時呼叫 [M01 plugin.register](../../../apps/api/src/modules/customer_identity_application/plugin.py#L111)，直接註冊 [REGISTRATION_SOURCE](../../../apps/api/src/modules/customer_identity_application/work_items.py#L42)。是否有可見收件由授權後的 [list_work_items](../../../apps/api/src/longhao_platform/work_items.py#L379) 決定。空庫仍須發現來源，停用探索則應無來源。本輪保留註冊時機及端點，無產品、契約或 migration 變更。
+
+沿用上節環境及命令 H、M、N2、E，完整 QA 另執行 `python -m pytest -q qa`（920.86 秒）。Python 3.12.3、pytest 9.2.0、Node 22.23.5。通過列均退出 0，無失敗或略過。Python 提示 OpenTelemetry 及 Starlette TestClient 棄用警告。
+
+| 觸發與原卡驗收 | 同步版重現與修正提交實測 | 邊界 |
+|---|---|---|
+| 來源集合及未授權人員 | H 在 `04199e2d` 退出 1，第 215 行僅多 `legendflow_registrations`。在 `f4d74a7b` 1 過，完整 QA **272 過** | 八來源全等、兩種啟動模式空清單、停用探索、無身分 401、會員及 worker 403、拒絕回應無 items、跨租戶隔離均保留 |
+| G20-01，W01–W04 工作入口、例外、退回與恢復 | M 133 過、N2 81 過。含原清單 8 案及工作台 24 案，覆蓋六角色免輸 ID、同戶同版重讀、409 重查首頁、403 及換身分清資料、503 重查、錯戶錯版零寫入、更正僅送一次及重開取原回執 | 合成事件、記憶體儲存、local adapter 與 JSDOM，未連外 |
+| S00.2 原深連結、財務手查及稽核 | E 53 過，含 [test_app_native_dom](../../e2e/ux5_uat/test_profile.py#L189)。正式 App 與 TestClient 經管線通訊，8 次 GET、7 筆稽核、0 次寫入。另跑 `npm run typecheck --prefix apps/admin`、`python scripts/validate_contracts.py` 及 `git diff --check 5231007c..HEAD` 通過 | 保留清單 API／RBAC 提案，中央契約檢查不涵蓋該提案 |
+
+修正提交的 [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50716886026/job/156499976711) 直接 checkout `f4d74a7b`，pytest 1164 過、Node 2877 過。[共用資料庫工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50716886026/job/156499977046) 通過。以上為分項結果。
+
+最終候選只補本紀錄，完整 SHA 以 [PR #366](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/366) head 及 `UX5-PROFILE-DEV-9` 的 handoff 為準。最終候選另取 Antigravity 獨審及完整 CI。母卡 `UX5-PROFILE` 保留 W01–W05、UC-01-A 至 D、E2E-01／06／07、`operational_acceptance_sha` 與 `ux_v5_acceptance_report`。M01 PostgreSQL／RLS 與跨程序恢復、實機多尺寸和無障礙、真實 LegendFlow adapter 及上文未驗項均待驗。
