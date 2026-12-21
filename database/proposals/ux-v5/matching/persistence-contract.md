@@ -1,6 +1,6 @@
-# M03 原請求與評估歷史持久化提案
+# M03 原請求與評估歷史持久化契約
 
-對應 UX5-MATCH-DEV-12，合併後接回 [UX5-MATCH W05](../../../../project/ux-v5-workpackets/UX5-MATCH.md)。[persistence.sql](persistence.sql) 只交資料 steward 評估。API 啟動不建表，沒有自動回填或切換現役設定。
+UX5-MATCH-DEV-13 承接 DEV-12，接回 [UX5-MATCH W05](../../../../project/ux-v5-workpackets/UX5-MATCH.md)。唯一安裝來源為 [0008_matching.sql](../../../migrations/0008_matching.sql)，執行證據與待同步項目見[驗收紀錄](../../../../tests/modules/matching/ux5-matching-migration.md)。API 啟動不建表，沒有自動回填或切換現役設定。
 
 ## 宿主接線
 
@@ -48,6 +48,14 @@ runtime.m03_host = M03Host(
 
 ## Migration 與回復
 
-隔離測試依序套用 [0001 到 0005](../../../migrations/) 及本提案。測試使用新建的合成租戶，不讀既有環境。本表是這組 callback 的唯一儲存位置，沒有同步寫入或查找其他表、快取或合成世界。現有 kyc 正規表、[M03 原提案](../../M03/README.md) 及共用 core audit/outbox 沒有改動。此處保留模組稽核與事件，由模組 publisher 取出，未聲稱已與共用稽核查詢或外部事件匯流排整合。
+1. 依[共用程序](../../../migration-operations.md)停寫，保存可還原備份與對應金鑰版本。受控 runner 取得互斥鎖，核對所有已發行的前序版本與 checksum。空庫按 [numbered_migrations()](../../../tools/verify_database.py) 排序套用正式檔。既有正式庫僅補未登錄的版本。0007 由 AUDIT 持有，若已發行則依序套用。0008 檢查 0006 的 `compliance.command_revision` 標記，未依賴 AUDIT 的資料表。標記不能替代 runner 的完整歷史檢查。
+2. 已登錄 0008 且 checksum 一致由 runner 跳過。歷史不明或 checksum 不符即停止。若未登錄，先檢查下列查詢，第一欄應存在，第二欄須為 NULL。缺少前置表、同名空表、DEV-12 舊表及直接重套均會以 SQLSTATE `55000` 中止。收到錯誤先 ROLLBACK，保留原件與金鑰並停止放流量。交資料 steward 核對租戶、來源、集合、每鍵完整修訂、原回應與事件序號。禁止以相同欄位推定歸屬、改名避檢、刪表重建或補登已遷移。舊庫轉換需另案驗證。
 
-資料 steward 仍需分配正式 migration 編號、核定資料模型、權限、保存計畫與既存資料轉換。空白新庫無法恢復其他程序先前丟失的合成資料。正式轉換前需停寫、核對來源快照及筆數、驗證每個舊鍵／交接與事件序號，再單次切換。出錯時停止寫入，保留歷史與金鑰，從經驗證的備份回復或前向修補。不得直接丟表或自動切回記憶體。
+```sql
+SELECT to_regclass('compliance.command_revision'), to_regclass('kyc.m03_state_revision');
+```
+
+3. 0008 單一交易建立空的 `kyc.m03_state_revision`、identity 序列及複合主鍵索引，附租戶 FK、FORCE RLS、權限與拒絕 UPDATE／DELETE 的 trigger。只授予 longhao_m03 查詢與新增。建立 FK 會鎖定 core.tenant，單次等鎖上限 5 秒、單敘述上限 120 秒，總維護窗由 runner 限制。無回填或既有表重寫。升級前後核對既有 KYC 答案、評估、core 收據與 outbox。確認新表空白，檢查 [MATCHING_SCHEMA_SQL](../../../../tests/modules/matching/test_ux5_matching_migration.py) 與受限角色查原、隔離及重播，再開放寫入。
+4. 提交前失敗整筆回滾。提交後先停寫並保留修訂，優先前向修補。必要時從備份還原至隔離庫，逐戶比對原命令、訂閱交接、稽核、事件及停機後增量，核對原鍵重播不新增資料，再受控切換。禁止為回復而重送事件或切回記憶體。空庫無法恢復程序先前丟失的合成資料。
+
+本表是這組 callback 的唯一儲存位置。現有 kyc 正規表、[M03 原提案](../../M03/README.md) 及共用 core audit/outbox 未改動。模組 publisher 從本表取出事件，共用稽核查詢、外部事件匯流排、正式保護介面、容量與保存政策仍待相應 steward 驗證。

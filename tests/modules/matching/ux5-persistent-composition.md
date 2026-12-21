@@ -1,4 +1,6 @@
-# UX5-MATCH-DEV-12 驗證與接回紀錄
+# UX5-MATCH-DEV-12 驗證與接回紀錄（歷史版本）
+
+本頁保留 [PR #398](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/398) 當時的結果。候選與獨審 SHA 為 `5b533e2c31f86ccb8daa880f6a4541816797f867`，合併 SHA 為 `85cf832e062498afe41c37aa483580e2467db42f`。[模組 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50803293812/job/156782601516) 實際 checkout `e23f833e583f52c4e2634640680ba7bca4d4c77a`，matching 65 過、0 敗、0 略過，含 8 個另載提案的 PostgreSQL 18.7 案例。以下「本卡」和命令均限於 DEV-12。現行安裝改用 [0008_matching.sql](../../../database/migrations/0008_matching.sql)，新版本結果另見 [DEV-13 驗收紀錄](ux5-matching-migration.md)。
 
 本卡只接回 [UX5-MATCH W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的跨程序原請求與歷史證據，沿用 W01 的原鍵重送及版本衝突處理。S03.1 既有評估、選擇與歷史投影，S03.2 釐清及重評，均沿用原 API。未修改母卡、既有候選、前端或外部系統。保留完整 UC-03-A/B/C、整頁重載、跨角色、桌面、端到端及外部驗收。
 
@@ -8,7 +10,7 @@
 - 起始探針 `2b1cafd613844de6d9d1cf34f8b90b521b6f6557` 的產品程式與 base 相同。租戶交易及註冊 `5abc9fc154489e604cc66e96ce5922b52ba1cb3f`。收據授權反例基準 `0da6de11bf153c811575c9b537fbbf12d2d11c18`，修正 `c73b024ab550495045796815d3c7286ca0e251a8`。實作與測試提交 `5586aa9a131d990db1cf3090f9e0359b20faf58e`。最終 SHA 由 PR head、遠端分支及本卡 handoff 共同指認，避免把測試 anchor 當作審查版本。
 - 首輪送審，無既有退修。機器指派與 commit trailer 為 Codex，Git author 沿用共用環境 Claude2，獨審為 Claude。CI、review、merge 各自保留結果與 SHA。
 - [repository.py](../../../apps/api/src/modules/kyc_suitability/repository.py)、[postgres_repository.py](../../../apps/api/src/modules/kyc_suitability/postgres_repository.py) 和 [KYC service](../../../apps/api/src/modules/kyc_suitability/service.py) 維護 StoreState 的租戶交易與收據權限。[plugin.py](../../../apps/api/src/modules/kyc_suitability/plugin.py) 與 [matching service](../../../apps/api/src/modules/matching/service.py) 維護正式註冊、租戶、原鍵及 worker 範圍。
-- [SQL proposal](../../../database/proposals/ux-v5/matching/persistence.sql) 與[資料和宿主契約](../../../database/proposals/ux-v5/matching/persistence-contract.md) 列出角色、保護介面、版本格式、部署與回復限制。無核心 migration、OpenAPI、事件 schema、共用入口或 CI 變更。
+- DEV-12 的 SQL 提案與[資料和宿主契約](../../../database/proposals/ux-v5/matching/persistence-contract.md) 列出角色、保護介面、版本格式、部署與回復限制。該版無核心 migration、OpenAPI、事件 schema、共用入口或 CI 變更。提案 SQL 已在 DEV-13 移除。
 - H 為[註冊及重現測試](test_ux5_persistent_composition.py)，P 為[隔離 PostgreSQL 測試](test_ux5_postgres_recovery.py)。下表的 P 預期由既有 ci.yml 的 contracts-and-documentation → Module test suites → tests/modules/matching/ 驗證。此文件提交時尚未取得 hosted 結果，以同版 job 的實際 checkout、M03 測試列與 handoff 讀回為準。
 
 ## 原始問題及驗收對照
@@ -42,7 +44,7 @@ Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、Node 22.23.5。Python 命令使�
 | `python3 -m pytest -q tests/modules/kyc_suitability --tb=short` | 34 通過、0 失敗、0 略過，退出 0 |
 | `node --test tests/modules/matching/*.test.mjs` | 95 通過、0 失敗、0 略過，退出 0。記憶體建置與 DOM 回歸，無實機驗收 |
 | `python3 scripts/validate_contracts.py` | 240 operations、407 schemas、64 events、447 正例、475 負例，退出 0 |
-| `python3 scripts/validate_sql.py` | 核心 9 份、2712 statements，退出 0。另以 `python3 -c 'from pglast import parse_sql; print(len(parse_sql(open("database/proposals/ux-v5/matching/persistence.sql").read())))'` 解析提案 8 statements，退出 0 |
+| `python3 scripts/validate_sql.py` | 核心 9 份、2712 statements，退出 0。當時另以 pglast.parse_sql 解析提案 8 statements，退出 0 |
 | `python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py`、`python3 -m longhao_platform.main --check` | 各退出 0。文件 224 案追蹤，公開倉庫定向檢查 2028 檔，合成環境 14 模組載入、0 broken |
 | `git diff --check f4b85534...HEAD`、比對本卡 write_scopes 與 git diff --name-only、檢查兩份文件相對連結 | 各退出 0，10 個准入路徑一致、19 個連結有效 |
 | `python3 -m pytest -q qa/test_ux_v4_matching.py qa/test_platform_runtime.py qa/test_synthetic_world.py --tb=short` | 35 通過、0 失敗、0 略過，退出 0，含匹配 8 例 |
