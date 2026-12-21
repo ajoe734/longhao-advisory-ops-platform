@@ -10,7 +10,7 @@
 
 ## 實跑命令與證據
 
-根目錄執行。正式 SQL、repository、P、U 版 `0cd50009a2dabcbdeb74c91f663906c5f09d7834`。其後 `7511932cffc97717c96815239f9cac4938b8cd97` 更新字典描述與分類，無 runtime 變更。PR head、遠端及 handoff 的完整 SHA 須相同。核對執行版本可用 `git diff --exit-code 0cd50009 HEAD -- database/migrations database/tests database/tools/verify_database.py apps/api/src/modules/aml_cft 'tests/modules/aml_cft/*.py'`。
+根目錄執行。R 啟動時的正式 SQL、repository、P、U 版 `0cd50009a2dabcbdeb74c91f663906c5f09d7834`。其後 `7511932cffc97717c96815239f9cac4938b8cd97` 更新字典描述與分類，無 runtime 變更。U 的升級測試於 `bb15ea4406e27be46050509c47562cfd5ba5c039` 增加人員與兩筆稽核斷言，另行重跑 U。PR head、遠端及 handoff 的完整 SHA 須相同。核對執行版本可用 `git diff --exit-code bb15ea44 HEAD -- database/migrations database/tests database/tools/verify_database.py apps/api/src/modules/aml_cft 'tests/modules/aml_cft/*.py'`。
 
 ```bash
 export PYTHONPATH=.:apps/api/src
@@ -39,8 +39,8 @@ python3 scripts/check_public_repository.py
 |---|---|---|
 | 正式 DDL 啟動與原回執 | B 在起點只換 P 的正式 fixture，1 敗、9 未選、exit 1，_open → _service → PostgresRepository 無法啟動。加入 0005 與 repository 映射後 P 首輪 10 過、exit 0。persistent_chain 從 draft 到 accepted v5，重播原鍵不再提交。 | 無正式 provider |
 | 程序中斷與原子性 | P 的 restart_before/after_remote_acceptance 子程序退出 71／72。前者只 lookup，後者 submit、lookup 各一次，移除一般 TTL 收據後沿原意圖查回並補正。fault_at_commit 兩階段回滾至 v3／v4，檢查 audit、outbox、冪等、意圖、回執，恢復至 v5。two_processes_compete 同版只允許一勝。 | 物件預寫孤件需另對帳 |
-| 權限與租戶 | P 的 real_roles_native_plugin 以 fixture_m04 非特權登入。原生 GET /api/v1/aml/cases/{id}/filing 本人員 200、sales 403、異租戶 404、替換原件 503。M10 及跨租戶寫拒絕。other_state_and_worker_recovery 驗限時內稽、保全、原付款、例外，以及 inbox/outbox。 | 未操作瀏覽器或正式帳戶 |
-| 舊版升級與回復 | U 的 upgrade_interrupted_then_retry 在 0004 加合成舊資料，讀鎖觸發 5 秒等鎖逾時，ROLLBACK 保留風險及版本。重試 0.532 秒，原密文、時間、版本保留。缺查核上下文、動作與回執原件列三項缺口，詳情拒讀，零合成回執。首輪 U 去掉 -k，4 過 1 敗 exit 1，重套先報缺舊約束。新增 55000 前置檢查後 U 2 過、3 未選、exit 0。 | 未做容量、WAL、備份 PITR 演練 |
+| 權限與租戶 | P 的 real_roles_native_plugin 以 fixture_m04 非特權登入。原生 GET /api/v1/aml/cases/{id}/filing aml_officer 200、sales 403、異租戶 404、替換原件 503。M10 及跨租戶寫拒絕。other_state_and_worker_recovery 驗限時內稽、保全、原付款、例外，以及 inbox/outbox。 | 未操作瀏覽器或正式帳戶 |
+| 舊版升級與回復 | U 的 upgrade_interrupted_then_retry 在 0004 加合成舊資料，讀鎖觸發 5 秒等鎖逾時，ROLLBACK 保留風險及版本。重試 0.650 秒，原密文、時間、版本保留。缺查核上下文、動作與回執原件列三項缺口，詳情拒讀，零合成回執。首輪 U 去掉 -k，4 過 1 敗 exit 1，重套先報缺舊約束。新增 55000 前置檢查。初版缺測試人員會使稽核 FK 失敗，不能單靠拒讀作證。補齊後 U 2 過、3 未選、exit 0。拒讀詳情及查得空申報歷史共兩筆稽核。 | 未做容量、WAL、備份 PITR 演練 |
 | 正常與逾期 | U 的 clearance_history_and_checkpoint 走 start → worker → receive。舊 CHECK 只接受未來期限，新版 1 天樣本 approved，181 天 expired 且人工覆核，原期限與前版保留，非 expired 倒填仍被 003 拒絕。改 provider_ref 後讀取拒絕。 | 效期沿用既有 service 規則 |
 | 退回與稽核鏈 | U 的 return_replay_and_chain 用 aml_officer 製稿、aml_supervisor 退回，重播同鍵、重開新稿，保留原理由、零 submit。逐筆由 core.audit_event 重算 canonical_hash，核對 prior_hash 與 aml.audit_link，M04 未增加共用 audit SELECT。 | 0005 以前不虛構鏈結，正式封存驗證交平台 |
 | 摘要與字典 | U 的 scoped_summary_storage_and_catalog 綁定 Scope(T, automation, case) 呼叫 CaseSummaryAutomationService，重開 repository 讀回原草稿，異租戶不可見。逐欄比對 PG 的名稱、型別與必填性。 | 測試為既有無 scope 的 assistant 綁定參數。正式宿主尚須傳入可信範圍，未啟用摘要服務 |
