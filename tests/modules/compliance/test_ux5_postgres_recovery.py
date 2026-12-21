@@ -234,3 +234,141 @@ def counts(db):
                (SELECT count(*) FROM core.audit_event WHERE outcome='success'),
                (SELECT count(*) FROM core.outbox)
     """).fetchone()
+
+
+def _issue(client):
+    attempts = []
+
+    def commit(path, operation, body, marker, match=None):
+        key = str(uuid4())
+        posted = write(client, path, body, marker, key=key, version=match)
+        expected_status = 201 if operation in (CREATE, REVISE, USE, PROPOSE) else 200
+        assert posted.status_code == expected_status, posted.text
+        original = posted.json()
+        assert posted.headers["ETag"] == f'"{original["version"]}"'
+        assert posted.headers["Idempotency-Replayed"] == "false"
+        policy = operation in (PROPOSE, POLICY_DECIDE)
+        proof = dict(operation=operation, aggregate_id=str(TENANT) if policy else original["id"],
+                     expected_version=(match or 0) - int(policy), idempotency_key=key, payload=body)
+        found = lookup(client, proof, marker)
+        assert found["kind"] == "accepted" and found["result"] == {**original, "allowed_actions": []}
+        assert found["receipt"]["aggregate_version"] == proof["expected_version"] + 1
+        assert original["version"] == found["receipt"]["aggregate_version"] + int(policy)
+        attempts.append((path, marker, match, proof, posted.status_code, posted.headers["X-Correlation-Id"],
+                         original, found))
+        return original
+
+    created = commit("/materials", CREATE, {**draft(client), "title": "  合成活動  "}, MARKETING)
+    path = "/materials/" + created["id"]
+    revised = commit(path + "/versions", REVISE, draft(client, "修訂合成內容", scope=SCOPE), MARKETING, 1)
+    row = revised["versions"][-1]
+    commit(path + "/submissions", SUBMIT, target(row), MARKETING, 2)
+    approval = {**target(row), "decision": "approve", "reason": "合成確認",
+                "evidence_asset_id": asset(client, "合成審查", REVIEWER)["asset_id"]}
+    commit(path + "/decisions", DECIDE, approval, REVIEWER, 3)
+    problem(write(client, path + "/uses", use(client, row), version=4), 409, "COMPLIANCE_POLICY_REVIEW_REQUIRED")
+
+    board = read(client, "/policies", REVIEWER).json()
+    assert board["version"] == 1
+    for document in ("business_plan_v25", "internal_control", "contract", "disclosure", "contract"):
+        selector = dict(service_scope=SCOPE, document=document)
+        proposal = dict(**selector, change_summary="合成條文更新", applicability="新訂閱", system_impact="追蹤舊約",
+                        filing_note="合成申報", document_asset_id=asset(client, document, REVIEWER)["asset_id"],
+                        training_asset_id=asset(client, "合成訓練", REVIEWER)["asset_id"], filing_receipt_asset_id=None)
+        board = commit("/policies/versions", PROPOSE, proposal, REVIEWER, board["version"])
+        decision_body = {**selector, **target(versions(board, document)[-1]), "decision": "approve",
+                         "reason": "核對合成版", "evidence_asset_id": asset(client, "合成決定", SUPERVISOR)["asset_id"]}
+        board = commit("/policies/decisions", POLICY_DECIDE, decision_body, SUPERVISOR, board["version"])
+        if document == "disclosure":
+            assert USE in read(client, path).json()["allowed_actions"]
+            used = commit(path + "/uses", USE, use(client, row), MARKETING, 4)
+            assert [ref["revision"] for ref in used["uses"][0]["policy_versions"]] == [1] * 4
+
+    withdraw = dict(approval, decision="withdraw", evidence_asset_id=asset(client, "合成撤回", SUPERVISOR)["asset_id"])
+    commit(path + "/decisions", DECIDE, withdraw, SUPERVISOR, 5)
+    commit("/materials", CREATE, draft(client, "第二筆"), MARKETING)
+    assert {a[3]["operation"] for a in attempts} == {CREATE, REVISE, SUBMIT, DECIDE, USE, PROPOSE, POLICY_DECIDE}
+    return attempts
+
+
+def _recover(client, attempts):
+    path = "/materials/" + attempts[0][3]["aggregate_id"]
+    current = read(client, path)
+    assert current.headers["ETag"] == '"6"'
+    assert current.headers["X-Actor-Id"] == str(MARKETER.actor_id)
+    assert current.headers["X-Tenant-Id"] == str(TENANT)
+    assert current.json()["versions"][-1]["state"] == "withdrawn"
+    assert [ref["revision"] for ref in current.json()["uses"][0]["policy_versions"]] == [1] * 4
+    board = read(client, "/policies")
+    assert board.headers["ETag"] == '"11"'
+    assert [row["state"] for row in versions(board.json())] == ["superseded", "approved"]
+    assert all(g["company_status"] == "TBD" for g in board.json()["service_gates"]["items"])
+    page = read(client, "/materials", params={"limit": 1}).json()
+    assert page["next_cursor"] == page["items"][0]["id"] == current.json()["id"]
+    assert page["items"][0]["state"] == "withdrawn"
+    last = read(client, "/materials", params={"cursor": page["next_cursor"]}).json()
+    assert last["next_cursor"] is None and last["items"][0]["id"] == attempts[-1][3]["aggregate_id"]
+    for route, marker, match, proof, status, _, original, found in attempts:
+        assert lookup(client, proof, marker) == found
+        replay = write(client, route, proof["payload"], marker, version=match, key=proof["idempotency_key"])
+        assert replay.status_code == status and replay.json() == original
+        assert replay.headers["Idempotency-Replayed"] == "true"
+        assert replay.headers["ETag"] == f'"{original["version"]}"'
+    proof = attempts[0][3]
+    altered = dict(proof["payload"], title="不同內容")
+    problem(write(client, "/materials", altered, key=proof["idempotency_key"]), 409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    assert lookup(client, dict(proof, payload=altered)) == UNKNOWN
+
+
+def test_seven_command_http_sequence_on_synthetic_fixture():
+    # Check the exact hosted scenario locally, without claiming durable recovery.
+    with TestClient(create_app(PlatformRuntime.bootstrap(PlatformConfig(environment="test")))) as client:
+        _recover(client, _issue(client))
+
+
+def _process(root, attempts):
+    with persistent(root) as client:
+        if attempts is None:
+            return os.getpid(), _issue(client)
+        world = existing_world(client.app.state.runtime)
+        assert attempts[0][3]["payload"]["content_asset_id"] not in world.assets
+        _recover(client, attempts)
+        return os.getpid(), None
+
+
+def test_postgres_cross_process_original_receipts(cluster):
+    root, db = cluster
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as writer:
+        first, attempts = writer.submit(_process, root, None).result(timeout=120)
+        assert counts(db) == (len(attempts),) * 4
+        with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as reader:
+            second, _ = reader.submit(_process, root, attempts).result(timeout=120)
+            assert first != second
+    assert counts(db) == (len(attempts),) * 4
+    rows = db.execute("""
+        SELECT v.aggregate_id,v.version,a.action,a.actor_id,o.event_id,o.event_type,o.sequence_no,o.correlation_id,
+               r.idempotency_key,r.request_sha256,r.response_status,r.redacted_response,
+               v.xmin=a.xmin AND a.xmin=o.xmin AND o.xmin=r.xmin,a.prior_hash,a.event_hash
+        FROM compliance.command_revision v
+        JOIN core.audit_event a ON (a.tenant_id,a.id)=(v.tenant_id,v.audit_id)
+        JOIN core.outbox o ON (o.tenant_id,o.event_id)=(v.tenant_id,v.event_id)
+        JOIN core.idempotency_record r ON (r.tenant_id,r.id)=(v.tenant_id,v.receipt_id)
+        WHERE v.tenant_id=%s AND o.aggregate_id=a.resource_id AND a.resource_id=v.aggregate_id
+          AND o.aggregate_version=v.version AND o.aggregate_type=v.aggregate_type AND o.producer='M14'
+          AND a.correlation_id=o.correlation_id AND r.actor_id=a.actor_id AND r.operation=a.action
+          AND r.completed_at IS NOT NULL AND a.outcome='success' ORDER BY v.ordinal
+    """, (TENANT,)).fetchall()
+    previous = None
+    for saved, (_, marker, _, proof, status, correlation, _, found) in zip(rows, attempts, strict=True):
+        kind = POLICY if proof["operation"] in (PROPOSE, POLICY_DECIDE) else MATERIAL
+        event_type = "compliance.policy_changed" if kind == POLICY else "compliance.material_changed"
+        payload = {k: v.strip() if isinstance(v, str) else v for k, v in proof["payload"].items()}
+        cmd = Command("m14." + proof["operation"], kind, UUID(proof["aggregate_id"]), proof["expected_version"],
+                      proof["idempotency_key"], payload)
+        version = cmd.expected_version + 1
+        assert saved[:11] == (cmd.aggregate_id, version, cmd.name, PERSONAS_BY_KEY[marker].id,
+                              UUID(found["receipt"]["event_ids"][0]), event_type, version, UUID(correlation),
+                              cmd.idempotency_key, command_fingerprint(cmd), status)
+        assert set(saved[11]) == {"aggregate_type", "aggregate_id", "version", "event_id", "snapshot_sha256"}
+        assert saved[12] and saved[13] == previous
+        previous = saved[14]
