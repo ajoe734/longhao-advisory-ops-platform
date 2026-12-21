@@ -1074,6 +1074,27 @@ class FinanceControlService:
             raise NotFoundError("refund intent unavailable")
         return intent
 
+    @staticmethod
+    def _matches_refund(intent: RefundIntent, command: dict[str, Any], refund: Refund, receipt: IdempotencyReceipt) -> bool:
+        # Approval changes the version, status and permitted actions. Compare
+        # only the original maker's immutable terms against the 201 snapshot.
+        original = receipt.response_value
+        current = refund.to_api([])
+        fields = ("id", "tenant_id", "prepared_by", "original_payment_id", "customer_id",
+                  "contract_id", "requested_amount", "allocations")
+        return (
+            isinstance(original, dict) and all(original.get(field) == current[field] for field in fields)
+            and refund.tenant_id == intent.tenant_id and refund.prepared_by == intent.actor_id
+            and refund.idempotency_key == intent.key and refund.original_payment_id == intent.payment_id
+            and refund.preview_sha256 == command["preview_sha256"]
+            and (refund.requested_amount, refund.currency) == parse_money(command["requested_amount"], "requested_amount")
+            and refund.customer_id == require_uuid(command["customer_id"], "customer_id")
+            and refund.contract_id == require_uuid(command["contract_id"], "contract_id")
+            and refund.customer_request_evidence_id == require_uuid(command["customer_request_evidence_id"], "customer_request_evidence_id")
+            and refund.reason_code == command["reason_code"]
+            and refund.calculation_policy_version == command["calculation_policy_version"]
+        )
+
     def get_refund_intent(self, context: ActorContext, payment_id: str, *, key: str, digest: str,
                           correlation_id: str | None = None) -> ServiceResponse:
         """Check the maker's reservation and command receipt, never a provider receipt."""
@@ -1104,13 +1125,7 @@ class FinanceControlService:
                     result.update(status="returned", code=receipt.error.code)
                 elif intent.status == "accepted" and refund_id and receipt.response_status == 201 and not receipt.error:
                     refund = state.refunds.get((tenant, refund_id))
-                    if (refund and refund.id == refund_id == receipt.response_value["id"]
-                            and refund.tenant_id == tenant and refund.prepared_by == context.actor_id
-                            and refund.idempotency_key == key and refund.original_payment_id == intent.payment_id
-                            and refund.preview_sha256 == command["preview_sha256"]
-                            and (refund.requested_amount, refund.currency) == parse_money(command["requested_amount"], "requested_amount")
-                            and refund.customer_id == command["customer_id"] and refund.contract_id == command["contract_id"]
-                            and refund.customer_request_evidence_id == command["customer_request_evidence_id"]):
+                    if refund and refund.id == refund_id and self._matches_refund(intent, command, refund, receipt):
                         result.update(status="accepted", refund=refund.to_api(self._refund_actions(refund, context)))
             self._audit(state, context, "get_refund_intent", "payment", intent.payment_id, correlation_id,
                         "success", "customer_confidential")
@@ -1128,13 +1143,17 @@ class FinanceControlService:
         self._authorize(context, {FINANCE_OPERATOR, SERVICE_AGENT})
         if intent_key is not None or intent_digest is not None:
             self._intent_maker(context)
-        if intent_key is not None and (not _KEY_RE.fullmatch(intent_key) or "preview_sha256" in body):
-            raise ValidationError("a new refund intent requires a valid key and draft")
         self._body(
             body,
             {"customer_id", "contract_id", "original_payment_id", "case_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id", "preview_sha256"},
             {"customer_id", "contract_id", "original_payment_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id"},
         )
+        if intent_key is not None:
+            if not _KEY_RE.fullmatch(intent_key) or "preview_sha256" in body:
+                raise ValidationError("a new refund intent requires a valid key and draft")
+            for field in ("reason_code", "calculation_policy_version"):
+                if not isinstance(body[field], str) or not 1 <= len(body[field]) <= 80:
+                    raise ValidationError("a refund intent requires the complete value", field_name=field)
         customer_id = require_uuid(body["customer_id"], "customer_id")
         contract_id = require_uuid(body["contract_id"], "contract_id")
         original_payment_id = require_uuid(body["original_payment_id"], "original_payment_id")
@@ -1251,7 +1270,9 @@ class FinanceControlService:
             return _Outcome(refund.to_api(self._refund_actions(refund, context)), 201, "refund", refund_id, refund.version, classification="customer_confidential")
 
         if preview:
-            request = body if intent_key is None else {"intent_key": intent_key, "draft": body}
+            # An opt-in preview must replay the same serialization. A different
+            # property order would otherwise produce a digest for different bytes.
+            request = body if intent_key is None else {"intent_key": intent_key, "draft": json.dumps(body)}
             return self._run_command(context, "preview_refund", idempotency_key, request, correlation_id, mutate)
 
         slot = (context.tenant_id, idempotency_key)

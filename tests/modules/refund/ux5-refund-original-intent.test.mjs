@@ -1,7 +1,7 @@
 // Built admin App -> stdio -> real M14 FastAPI router. No listener or external provider.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, webcrypto } from "node:crypto";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
@@ -133,6 +133,7 @@ test("UX5-REFUND-W01/W03 original submission recovery", async t => {
           if (fault === "after") { fault = null; drop = true; }
         } else if (lookup) {
           queries.push(result);
+          if (fault === "corrupt") result.body.body += " ";
         } else if (url.endsWith("/impact")) impacts.push(result);
         else if (url.endsWith("/preview")) previews.push(result);
         if (!drop) return Response.json(result.body, { status: result.status, headers: result.headers });
@@ -155,6 +156,8 @@ test("UX5-REFUND-W01/W03 original submission recovery", async t => {
       old.close();
     }
     window.fetch = fetcher;
+    Object.defineProperty(window.crypto, "subtle", { value: webcrypto.subtle });
+    window.TextEncoder = TextEncoder;
     window.eval(script);
     await until(() => find("main .lookup input[name=id]"));
   }
@@ -223,9 +226,18 @@ test("UX5-REFUND-W01/W03 original submission recovery", async t => {
     fault = "before";
     click(submitLabel);
     await until(() => find('[data-state="unknown"]'));
+    fault = "corrupt";
+    const count = queries.length;
+    click("查詢原筆");
+    await until(() => queries.length > count && find('[data-state="unknown"]'));
+    assert.ok(!button(retryLabel), "a change to the exact recovered bytes must prevent replay");
+    fault = null;
     await mount();
     await load(draft);
     await until(() => button(retryLabel));
+    const original = find('[aria-label="原送核試算"]').textContent;
+    for (const text of [draft.reason_code, draft.customer_request_evidence_id, draft.calculation_policy_version,
+      "100 TWD", draft.allocations[0].invoice_line_ref]) assert.ok(original.includes(text));
     assert.equal(queries.at(-1).body.status, "retry_allowed");
     assert.equal(posts.length, 2);
     assert.ok(!button(submitLabel));

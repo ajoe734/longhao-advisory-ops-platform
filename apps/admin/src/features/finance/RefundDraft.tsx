@@ -6,9 +6,9 @@ import { M14ApiError } from "../finance_control/api";
 import type { Money, Refund } from "../finance_control/types";
 import {
   financeRequest, lookupRefundIntent, readPendingRefund, refundSlot, totalMoney,
-  type PaymentTrace, type PendingRefund, type RefundPreview,
+  type OriginalRefund, type PaymentTrace, type PendingRefund, type RefundPreview,
 } from "./api";
-import { AllocationTable, money, PaymentDetails } from "./TraceDetails";
+import { AllocationTable, money, OriginalRefundDetails, PaymentDetails } from "./TraceDetails";
 
 interface AllocationInput {
   key: string;
@@ -27,7 +27,7 @@ type Submission =
   | { kind: "editing"; returned?: string }
   | { kind: "blocked" | "denied" }
   | { kind: "pending" | "checking" | "unknown"; pending: PendingRefund }
-  | { kind: "retry"; pending: PendingRefund; body: string; amount: Money };
+  | { kind: "retry"; pending: PendingRefund; body: string; original: OriginalRefund };
 
 const storageFailure = { kind: "blocked" } as const;
 
@@ -84,12 +84,12 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
         setPreview(null);
         setSubmission({ kind: "editing", returned: result.code });
       } else if (result.status === "retry_allowed") {
-        const original = JSON.parse(result.body);
+        const original: OriginalRefund = JSON.parse(result.body);
         if (original.original_payment_id !== payment.payment_id || original.customer_id !== invoice?.customer_id ||
             original.contract_id !== invoice?.contract_id || original.preview_sha256 !== pending.preview ||
             original.requested_amount.amount !== result.requested_amount.amount ||
             original.requested_amount.currency !== result.requested_amount.currency) throw new Error("原試算有異。");
-        setSubmission({ kind: "retry", pending, body: result.body, amount: result.requested_amount });
+        setSubmission({ kind: "retry", pending, body: result.body, original });
       } else {
         setSubmission({ kind: "unknown", pending });
       }
@@ -220,8 +220,10 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
       query={() => void query(submission.pending)} />}
     {submission.kind === "retry" && <section className="panel worklist-state" role="status">
       <h3>原送核意圖尚未使用</h3>
-      <p>已確認可沿原試算送交獨立覆核。退款 {money(submission.amount)}，不會直接出款。</p>
-      <button type="button" onClick={() => void send(submission.pending, submission.body, submission.amount)}>依原試算恢復送核</button>
+      <OriginalRefundDetails original={submission.original} />
+      <p>請核對原申請與分配。恢復送核只會送交獨立覆核，不會直接出款。</p>
+      <button type="button" onClick={() => void query(submission.pending)}>查詢原筆</button>
+      <button type="button" onClick={() => void send(submission.pending, submission.body, submission.original.requested_amount)}>依原試算恢復送核</button>
     </section>}
     {(submission.kind === "editing" || preview) && <form onSubmit={calculate} onChange={() => setPreview(null)}>
       <fieldset disabled={busy || submission.kind !== "editing"}>

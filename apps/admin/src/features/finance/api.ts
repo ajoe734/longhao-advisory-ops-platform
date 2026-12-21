@@ -80,6 +80,18 @@ export interface PendingRefund {
   sent: string;
 }
 
+export interface OriginalRefund {
+  original_payment_id: string;
+  customer_id: string;
+  contract_id: string;
+  preview_sha256: string;
+  requested_amount: Money;
+  allocations: RefundAllocation[];
+  calculation_policy_version: string;
+  reason_code: string;
+  customer_request_evidence_id: string;
+}
+
 export type RefundIntentResult = {
   scope: string;
   key: string;
@@ -120,6 +132,11 @@ export async function lookupRefundIntent(fetcher: typeof fetch, payment: Payment
       value.original_payment_id !== payment.payment_id || value.preview_sha256 !== pending.preview ||
       value.requested_amount?.currency !== payment.original_payment.currency) {
     throw new Error("無法核對原申請。");
+  }
+  if (value.status === "retry_allowed") {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value.body));
+    const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+    if (hex !== pending.sha256) throw new Error("原送核本文摘要不符。");
   }
   return value;
 }
