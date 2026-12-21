@@ -22,12 +22,12 @@
 | 觸發操作 | 交易範圍與復原依據 |
 | --- | --- |
 | W02 查詢 | `Scope` 從伺服器取得租戶。feed 另依會員及 legendflow 通路過濾，權益即時重查。授權 staff 由現有 deliveries 清單讀取逐人、通路、狀態、權益版本、回執及可用動作。讀取交易用 REPEATABLE READ。feed 在稽核交易重驗期限及主報告、關聯報告撤銷。feed、報告存取、重驅及送出前均用同筆權益的本機投影否決已知失權、過期或歸屬不符。投影不能獨立授權，其他契約的終止不影響本筆。 |
-| W03 事件與命令 | READ COMMITTED 寫入先取得租戶級 transaction advisory lock，等候者再讀已提交狀態。命令以租戶、actor、操作、key 和請求雜湊判定回放或 409，版本不符回 412。資料列以舊版本 CAS 更新。事件以 tenant、consumer、producer、event_id 去重，獨立保存 aggregate_version 與 sequence_no。publication.created 在交易外準備權威資料，交易內再判重並寫 message、job、投影、inbox、audit 和 outbox。命令交易寫各自的冪等收據。 |
+| W03 事件與命令 | READ COMMITTED 寫入先取得租戶級 transaction advisory lock，等候者再讀已提交狀態。命令以租戶、actor、操作、key 和請求雜湊判定回放或 409，版本不符回 412。資料列以舊版本 CAS 更新。事件以 tenant、consumer、producer、event_id 去重。StoredInboxReceipt 隨原筆保存經驗證的 schema_version、aggregate_type、aggregate_version 及 sequence_no。序號比較限同租戶、producer、aggregate_type 與 aggregate_id，避免同 UUID 的合約事件擋住權益撤銷。publication.created 在交易外準備權威資料，交易內再判重並寫 message、job、投影、inbox、audit 和 outbox。對帳及重驅由 _run_command 一次寫入冪等收據和一筆命令稽核。成功保留經驗證的操作原因，拒絕以應用錯誤碼為準。同鍵重播不增加命令稽核。 |
 | W03 回執 | 交易內檢查 nonce，再判斷命令與 provider event。相同 nonce 一律拒絕，合法重試用新 nonce。message、receipt、nonce、冪等收據、audit、適用的 outbox 一起提交。失敗全數回滾。可確定的權限拒絕另行稽核。 |
 | W03 派送 | 每個 publication、recipient、channel 唯一，provider key 不變。送出前核對完整發布快照，包含有序的關聯報告、建議版本及核定文案。外部查核後再次檢查權益、內容期限、本機撤銷及並行對帳結果。先在 dispatch_job 提交送出意圖與查核時間、權益決策 ID，再呼叫通路。結果、回執或對帳將原查核證據帶回 message，查原筆不會用查詢時間覆蓋它。 |
-| W03 原筆恢復 | 通路回 timeout 或 unknown 時，先在同一交易保存原編號、未知狀態、attempt、outbox 並保留租約與送出意圖，提交後才 lookup。即時查詢仍未知且沒有編號時只更新重試工作。逾期工作若仍有 provider_pending 或訊息未知，只查原鍵。人工或自動查詢如回傳異筆編號，即使是拒絕也不能把原筆轉為可重送。未確認結果可進有界重試及死信，明確失敗才允許重送。已成功的訊息不再送出。若程序在收到編號後、提交前停止，仍只靠原鍵查詢。外部恰好一次無法由資料庫保證。 |
+| W03 原筆恢復 | 通路回 timeout 或 unknown 時，先在同一交易保存原編號、未知狀態、attempt、outbox 並保留租約與送出意圖，提交後才 lookup。即時查詢仍未知且沒有編號時只更新重試工作。逾期工作若仍有 provider_pending 或訊息未知，只查原鍵。人工查詢直接拋 TimeoutError 時回可重試的 HTTP 503，保留原狀態、編號、版本與可重試的命令鍵。人工或自動查詢如回傳異筆編號，即使是拒絕也不能把原筆轉為可重送。未確認結果可進有界重試及死信，明確失敗才允許重送。已成功的訊息不再送出。若程序在收到編號後、提交前停止，仍只靠原鍵查詢。外部恰好一次無法由資料庫保證。 |
 | W04 撤回與訂正 | 保存發布版本、簽章、內容雜湊、核准文字、報告清單、撤回、撤銷及訂正連結。撤回取消尚未送出的工作。已送出但結果未知或意圖尚待確認的工作保留查詢原鍵的能力。查詢只用通路及原鍵，不傳收件人或內容。查回受理不恢復會員讀取權，若確認失敗，後續派送仍受撤回及權益檢查阻擋。替代訊息以 replaces_delivery_id 回連舊筆。 |
-| 證據與轉送 | append-only attempts、receipts、automation drafts/reviews 及稽核鏈。共用 core.audit_event 和 M09 audit_link 用同一事件 ID。outbox 限 M09 producer，事件序號依 aggregate 累加，已發布狀態可重建。傳輸端仍需依 event_id 去重。 |
+| 證據與轉送 | append-only attempts、receipts、automation drafts/reviews 及稽核鏈。共用 core.audit_event 和 M09 audit_link 用同一事件 ID。outbox 限 M09 producer，事件序號依 aggregate 累加，已發布狀態可重建。初始事件沿用 dispatch 鍵。後續 worker、對帳及回執的狀態事件採用 `status-changed:{message.id}:{message.version}`，避免不同操作者或整合身分合法重用同一 HTTP 鍵時撞上 (tenant_id, producer, idempotency_key) 唯一約束。既有已提交事件及通路原鍵維持不變。傳輸端仍需依 event_id 去重。 |
 
 ## 仍待正式整合
 

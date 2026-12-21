@@ -2,6 +2,67 @@
 
 原卡 [UX5-DELIVERY](../../../project/ux-v5-workpackets/UX5-DELIVERY.md) 的 W02 逐會員狀態、W03 原筆查詢與拒送、W04 撤回與更正。資料表、交易、身分與部署前提見[提案契約](../../../database/proposals/ux-v5/delivery/persistence-contract.md)。本次未改母卡或其候選。
 
+## 2026-12-22 正式探索、原筆與事件隔離
+
+本輪為 Codex 自驗，沒有獨立審查結論。唯一執行中租約 `codex-20261221T190421Z-3f7ec09c`。分支 `codex/ux5-delivery-dev-8` 起點 `7f0c094b616b12ba5ab5b2e377c90acd71231047`。共同基準 `74193271ac02e968a9fdd27d3146c83d98e98bd5` 已含 DEV-7，`origin/dev` 為 `aef7042f57fffab179fadfde22ffa5efb4d0a870`。實作與測試版 `11e0b2ad6153ff1fb8c84e911300bb322f4bb227` 已普通推送。後續只改本紀錄與提案契約。
+
+### 仍未接通的正式入口
+
+`PlatformRuntime.discover_modules` 依正式 manifest 匯入 `modules.legendflow_delivery.plugin`，呼叫 `register(runtime)`。該函式第 324 行起無條件建立記憶體 repository 和 fake。現行 12 檔未含 `apps/api/src/modules/legendflow_delivery/plugin.py`，已以原卡 progress 請 Supervisor 依 §0.7 核對平行衝突並增列此檔。請在建立任何合成物件前分流，僅允許 test 或 development 明示 synthetic 且未提供 host 或 resolver 者走原合成流程，其餘呼叫 `composition.register_configured(runtime)` 並返回。
+
+在 `a138500efe0998403a1aeebfb5e0fd6f8cc98dea` 將下方 13 組腳本整理為 [probe_platform_discovery](test_ux5_persistent_composition.py)。每組都先實際提交一筆有原編號的未知交付，再啟動全新 runtime。只隔離 M05 的測試 SQLite 位置，未替換註冊或路由。探測獨立執行，尚未併入預設收集。增列檔案後須將函式改名為 `test_platform_discovery` 納入常態回歸，同一套件重驗。沒有設 xfail 或 skip。
+
+| 組態 | test | development | production |
+| --- | --- | --- | --- |
+| 關閉 synthetic，具備主機與身分解析器 | 200 零筆，重入後兩個路由，失敗 | 同左 | broken，404，失敗 |
+| 缺主機、缺解析器各一例 | 兩例皆誤載，失敗 | 同左 | 兩例皆拒絕且無路由，通過 |
+| synthetic 並注入兩件 | 誤載，失敗 | 同左 | PlatformConfig 禁止，未列入 13 組 |
+| 純 synthetic | 已載入一個合成路由，通過 | 同左 | PlatformConfig 禁止，未列入 13 組 |
+
+在 a138500e 與 11e0b2ad 各實跑 13 組，均為 **4 過、9 敗、0 略過，退出 1**。三組完整配置都未能進入 `_assert_platform_recovery`。明示掛載的對照案例在同一個檢查函式驗證身分停用、角色降級、會員對應改變、租戶切換、原筆查詢、重播與後續 worker 不再送出。只計為明示掛載通過，禁止以此替代正式探索。
+
+### 本輪逐項證據
+
+下列重現皆在該列舊版先加入對應檢查，舊版失敗組退出 1。窄測修正後皆退出 0、無略過。主檔 `P` 為 [test_ux5_persistent_composition.py](test_ux5_persistent_composition.py)，跨程序檔 `X` 為 [test_ux5_postgres_recovery.py](test_ux5_postgres_recovery.py)。
+
+| 驗收項與觸發 | 原始碼依據及舊版重現 | 修正與結果 | 限制 |
+| --- | --- | --- | --- |
+| W02、W03 兩位經辦或兩個 webhook 身分使用同一個命令鍵 | `0001_domains.sql` 的命令鍵依 actor 及 operation 隔離，outbox 依 tenant 和 producer 隔離。7f0c094b 的 P `outbox_does_not_collide` 兩敗，第二筆在 `_Unit.save_outbox` 衝突回滾 | `ccddfdc1b127253390c68e9310d40f5684711179` 由 `service._emit_status_changed` 統一使用交付 ID 及版本。重建後轉送兩會員各三個事件，回執 ID 仍在。合跑 30 過 | provider 及 broker 為測試替身 |
+| W03 對帳查詢拋 TimeoutError | ccddfdc1 的 P `http_lookup_timeout` 一敗，`service.reconcile_delivery` 讓例外逸出 HTTP controller | `e4364c7b8e4a86a07061b4f89ceb74baf83bf4c5` 回可重試的 503，不傳出 adapter 細節，保留原版本。重建後原鍵可再查及重播，查回原編號且重新排程無 send。合跑 9 過 | HTTP 使用既有 router 及合成身分 |
+| W03 並行同鍵、提交失敗重試、拒絕及成功重驅的稽核 | a138500e 的 P `concurrent_same_idempotency or reconcile_commit_failure or rebuilt_http_redrive` 三敗。命令內與 `_run_command` 各寫一次。另驗 P `rebuilt_http_redrive or configured_platform`，陣列 reason_code 回 409 和 202，兩敗 | `fc7d04f30a49cbf5b080d54f809145f46bca562e` 由 `_run_command` 一次保存收據、稽核與連結。拒絕留錯誤碼，成功留原因，重播不新增。原因型別不合 OpenAPI 回 422。合跑 25 過 | 沒有更動公開契約或歷史資料 |
+| W03、W04 重啟後合約與權益共用 UUID，兩個串流皆為序號 1 | fc7d04f3 的 X `inbox_ordering_after_restart` 一敗，`M09EventConsumer._decide` 誤判撤權為 stale，假通路受理一筆 | `11e0b2ad6153ff1fb8c84e911300bb322f4bb227` 由 `repository.StoredInboxReceipt` 保留類型和版本，`_Unit.load_inbox/save_inbox` 直接讀寫，consumer 依正式串流分開排序。新程序套用撤權，重播去重，派送抑制一筆，無 send、feed 為空。合跑 20 過 | 正式 core.inbox 已有這些欄位，未改 migration。外部事件來源仍待驗 |
+
+```bash
+export PYTHONPATH=.:apps/api/src
+M=tests/modules/legendflow_delivery
+P=$M/test_ux5_persistent_composition.py
+X=$M/test_ux5_postgres_recovery.py
+C=$M/test_contract_worker_http.py
+U=$M/test_ux5_partial_recovery.py
+R=$(mktemp -d)
+run_m09_tests() { python3 -m pytest -q -p no:cacheprovider -rs --tb=short "$@"; }
+run_m09_tests "$P" "$C" "$U" -k 'outbox or webhook or reconcile or routed_two_members or same_idempotency or same_key or version_race or partial_recovery'
+run_m09_tests "$P" "$U" "$X" -k 'timeout or lookup or competing or reconciliation or configured_platform'
+run_m09_tests "$P" "$U" "$C" -k 'concurrent_same_idempotency or reconcile or redrive or configured_platform or commit_failure or partial_recovery or outbox'
+run_m09_tests "$P" "$X" "$C" -k 'inbox or consumer or durable_revocation or sequence or contract_termination or consume_commit or unknown_after_stop'
+run_m09_tests "$M" --junitxml="$R/full.xml"
+run_m09_tests tests/e2e/ux5_uat/test_delivery.py --junitxml="$R/e2e.xml"
+run_m09_tests "$P" -o 'python_functions=probe_*' -rf --junitxml="$R/discovery.xml"
+```
+
+### 11e0b2ad 的整體回歸與缺口
+
+Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、隔離 PostgreSQL 16.2。依 JUnit 分檔核對，以下三套各有一則 Starlette TestClient/httpx 棄用警告。環境限制下只跑程序內 HTTP 及既有隔離 PG 測試工具，未啟動產品或預覽服務。
+
+| 項目 | 實跑、退出碼及範圍 |
+| --- | --- |
+| M09 預設套件 | 210 過，0 敗、0 error、0 略過，退出 0，225.23 秒。既有 152、組裝 54、跨程序 4。組裝僅空 DSN 一例不連線。PostgreSQL 0001–0006 加提案合計 57 過，含獨立程序讀回、回執、工作、原筆查詢、提交故障回滾、同鍵與異內容、版本競爭、非特權 RLS 與斷線拒絕 |
+| S08.1 合成 | 82 過，0 敗、0 error、0 略過，退出 0，76.39 秒 |
+| 正式探索另跑 | 13 組都使用 PostgreSQL 建立未知交付，4 過、9 敗、0 error、0 略過，退出 1，97.84 秒。與預設套件合計 PG 70 組，61 過、9 敗、0 略過。無法由 production 設定的 discovery 提供本卡路由 |
+| migration 相容性 | 本文件末段 0007 抽驗腳本以 aef7042f57fffab179fadfde22ffa5efb4d0a870 取代原 sha，輸出 `PG 160002 0001-0007 + M09 HTTP recovery PASS`，退出 0。明示掛載抽驗，未重複加計 |
+| 契約與公開倉庫 | `python3 scripts/validate_sql.py` 10 檔、2728 陳述式。`python3 scripts/validate_contracts.py` 14 模組、240 operations、407 schemas、64 events、447 正例、475 反例。`python3 scripts/check_public_repository.py` 2075 檔。`git diff --check origin/dev...HEAD` 無空白錯誤。各退出 0 |
+| 交接門檻 | 沒有 PR 或鎖定候選。Antigravity 同版獨審、必要 hosted CI、合併、正式 migration 以及母卡 W02/W03/W04、Windows 與外部驗收待辦。服務使用合成身分及通路替身，LegendFlow、通路、權益、身分、報告、broker 均為 NOT_CONNECTED。未改母卡、前端、共用 migration、API、事件 schema 或外部專案 |
+
 ## 2026-12-22 原筆恢復與撤權競爭
 
 本輪 Codex 租約 `codex-20261221T184038Z-f332a758`，同卡唯一 running worker。基準 `74193271ac02e968a9fdd27d3146c83d98e98bd5` 已含 DEV-7。開工分支與遠端同為 `6e68744adcee6b802a566c58ad4db03f19057974`。`origin/dev` 為 `aef7042f57fffab179fadfde22ffa5efb4d0a870`，多出稽核 0007 與定價測試，未同步或改寫歷史。下列為 owner 自驗，未交審。
