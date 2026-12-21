@@ -17,6 +17,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+from database.tools.verify_database import numbered_migrations
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
@@ -28,8 +29,7 @@ from scripts.recovery_drill import (
     DrillError, FORMAT_VERSION, SOURCES, _damage, _elapsed_ms, _require, _verify_manifest,
 )
 
-# This test-only drill shares DEV-22's synthetic projections, issuer, proposal
-# registry and schema list. Its sibling imports normally resolve via pytest.
+# Share DEV-22's synthetic projections, issuer and temporary event registry.
 sys.path.insert(0, str(ROOT / "tests/modules/recovery"))
 try:
     import test_ux5_governance_persistence as fixtures
@@ -241,14 +241,12 @@ def _cluster():
 
 
 def _prepare_source(db, cases):
-    # Same proposal-only setup as DEV-22. Roles are cluster-wide. The target
+    # Roles are cluster-wide. The target
     # must recover every object, grant, policy and row solely from the dump.
-    for path in fixtures.SCHEMA:
+    for path in numbered_migrations():
         db.execute(path.read_text(encoding="utf-8"))
     db.execute("""
         CREATE ROLE recovery_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
-        GRANT USAGE ON SCHEMA recovery TO longhao_m14;
-        GRANT SELECT, INSERT ON recovery.governance_revision TO longhao_m14;
         CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
             SET search_path=pg_catalog AS $$
                 SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
@@ -306,7 +304,7 @@ def _check_rls(storage):
         for tenant, count in ((SYNTHETIC_TENANT_ID, 4), (fixtures.OTHER, 0)):
             reader.execute("SELECT set_config('app.tenant_id',%s,true)", (str(tenant),))
             visible = reader.execute("""
-                SELECT (SELECT count(*) FROM recovery.governance_revision),
+                SELECT (SELECT count(version) FROM recovery.governance_revision),
                        (SELECT count(*) FROM core.idempotency_record),
                        (SELECT count(*) FROM core.outbox)
             """).fetchone()
@@ -356,7 +354,8 @@ def _exercise(cluster: _Cluster, fault):
             _require(all(original[key] == before[key] for key in original), "source_changed")
 
         return {
-            "source": "governance", "scope": "synthetic PostgreSQL, proposal-only",
+            "source": "governance", "scope": "synthetic PostgreSQL, numbered migrations, temporary event catalog",
+            "migrations": [path.name for path in numbered_migrations()],
             "postgres_version": source.info.server_version, "recovery_point_utc": point,
             "backup_ms": backup_ms, "restore_and_verify_ms": restore_ms, "backup": trusted,
             "before": before, "restored": restored, "after_replay": after,

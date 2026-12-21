@@ -1,5 +1,19 @@
--- UC-21-D/E/F proposal only. Apply after the platform migrations.
+-- UC-21-D/E/F. Apply once after 0001-0009 under the migration runner's lock.
 BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
+
+-- Never adopt a proposal namespace, even if empty or apparently identical.
+DO $$
+BEGIN
+    IF to_regclass('kyc.m03_state_revision') IS NULL
+       OR to_regclass('finance.payable_history') IS NULL
+       OR to_regnamespace('recovery') IS NOT NULL THEN
+        RAISE EXCEPTION '0010 requires a clean 0009 baseline without a recovery schema'
+            USING ERRCODE = '55000';
+    END IF;
+END $$;
+
 CREATE SCHEMA recovery;
 
 -- One immutable snapshot per command. The key receipt in core contains only a
@@ -26,9 +40,19 @@ CREATE TABLE recovery.governance_revision (
 );
 ALTER TABLE recovery.governance_revision ENABLE ROW LEVEL SECURITY;
 ALTER TABLE recovery.governance_revision FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON recovery.governance_revision
+CREATE POLICY tenant_isolation ON recovery.governance_revision TO longhao_m14
     USING (tenant_id = core.current_tenant_id())
     WITH CHECK (tenant_id = core.current_tenant_id());
 CREATE TRIGGER guard_revision BEFORE UPDATE OR DELETE ON recovery.governance_revision
     FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
+CREATE TRIGGER no_truncate BEFORE TRUNCATE ON recovery.governance_revision
+    FOR EACH STATEMENT EXECUTE FUNCTION core.reject_evidence_mutation();
+
+REVOKE ALL ON SCHEMA recovery FROM PUBLIC;
+REVOKE ALL ON recovery.governance_revision FROM PUBLIC;
+GRANT USAGE ON SCHEMA recovery TO longhao_m14;
+-- The repository writes the audit link but never reads it. Only the DB timestamps a revision.
+GRANT SELECT (tenant_id, aggregate_type, aggregate_id, version, state, response, receipt_id, event_id),
+      INSERT (tenant_id, aggregate_type, aggregate_id, version, state, response, receipt_id, audit_id, event_id)
+    ON recovery.governance_revision TO longhao_m14;
 COMMIT;

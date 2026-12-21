@@ -127,7 +127,8 @@ def test_hosted_cli_backup_restore_rebuild_and_replay(hosted, tmp_path, capsys):
     assert run.returncode == 0, run.stdout
     report = json.loads(run.stdout)
     assert report["status"] == "passed" and report["source"] == "governance"
-    assert report["postgres_version"] >= 160000 and "proposal-only" in report["scope"]
+    assert report["postgres_version"] >= 160000 and "numbered migrations" in report["scope"]
+    assert "0010_recovery_governance.sql" in report["migrations"]
     assert set(report["backup"]["sha256"]) == {"governance.dump", "controls.json"}
     before = report["before"]
     assert before == report["restored"] == report["after_replay"]

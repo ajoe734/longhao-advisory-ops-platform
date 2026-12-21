@@ -208,6 +208,8 @@ def test_offline_numbered_install(engine):
 def cluster(request, capsys):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("multi-connection PostgreSQL requires the authorized hosted workflow")
+    assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert os.environ.get("GITHUB_JOB") == "contracts-and-documentation"
     pg, env, root, data = request.getfixturevalue("engine")
     ctl = [pg / "pg_ctl", "-D", data, "-w"]
     subprocess.run([*ctl, "start", "-l", Path(root) / "log", "-o", f"-h '' -k {root}"], env=env, check=True)
@@ -218,8 +220,6 @@ def cluster(request, capsys):
             admin.execute("""
                 CREATE ROLE recovery_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
                 CREATE ROLE other_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10;
-                GRANT USAGE ON SCHEMA recovery TO longhao_m14;
-                GRANT SELECT, INSERT ON recovery.governance_revision TO longhao_m14;
                 CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
                     SET search_path=pg_catalog AS $$
                         SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
@@ -234,7 +234,7 @@ def cluster(request, capsys):
                     admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
                                      VALUES (%s,%s,%s,'human','synthetic')""", (tenant, PERSONAS_BY_KEY[name].id, name))
             with capsys.disabled():
-                print(f"OPS-22 {request.node.name} PG {admin.info.server_version} migrations + proposal applied, "
+                print(f"OPS-22 {request.node.name} PG {admin.info.server_version} through {SCHEMA[-1].name}, "
                       "recovery_test / longhao_m14")
             yield root, admin
     finally:
@@ -366,14 +366,20 @@ def test_tenant_isolation_and_database_role(cluster, proposal_config):
         with persistent(proposal_config, cases, socket, user=role) as client:
             unavailable(client.get(path, headers=auth(name)))
             unavailable(post(client, path, auth(name), body))
-    db.execute("REVOKE SELECT ON recovery.governance_revision FROM longhao_m14")
+    db.execute("REVOKE SELECT (state) ON recovery.governance_revision FROM longhao_m14")
     with persistent(proposal_config, cases, socket) as client:
         unavailable(client.get(path, headers=auth(name)))
-    db.execute("GRANT SELECT ON recovery.governance_revision TO longhao_m14")
+    assert counts(db) == (2,) * 4
+
+
+def test_force_rls_required(cluster, proposal_config):
+    socket, db = cluster
+    cases = Cases()
+    root, uid, name, _, body = cases.cases[1]
     db.execute("ALTER TABLE recovery.governance_revision NO FORCE ROW LEVEL SECURITY")
     with persistent(proposal_config, cases, socket) as client:
-        unavailable(post(client, path, auth(name), body))
-    assert counts(db) == (2,) * 4
+        unavailable(post(client, f"{root}/{uid}", auth(name), body))
+    assert counts(db) == (0,) * 4
 
 
 def test_competing_connections(cluster, proposal_config):
