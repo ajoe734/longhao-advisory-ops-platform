@@ -93,3 +93,20 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/service_cases tests
 | 成本與雙佇列舊測資 | 上述 work 仍阻斷成本組裝 4 例及 HTTP 3 例。雙佇列仍於手建年度案得到 409。QA 更新時需保留 advisory 共 4 案、兩頁 ID 聯集、獨立 support 案及跨租戶空集合。兩檔仍待 Supervisor 協調，未調整防護或縮減斷言。 |
 
 本輪只更新證據，獨審、同版 CI 與母卡驗收仍待辦。
+
+### DEV-16 擴充測資範圍後的修復與交審
+
+Codex2 接手時本地與遠端均為 `71165e85d38e579f8b1812474dc819baac23a41f`。fetch 後 origin/dev 為 `e1736cf22692877a839b35c8475b97bd029b4a34`，已含 dc51d6c5，merge 回報已同步。Supervisor 已將下列兩個測試檔列入六檔範圍。實作與整組驗證版本為 `72997e6e148b62909b66602c1608de9bb0a50c04`，後續僅補本文件，最終 SHA 由 PR head 與 handoff 對照。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/service_cases/test_ux5_cost_composition.py::test_unregistered_work_stays_unknown_until_explicit_registration qa/test_ux_v4_service.py::test_dual_queue_keeps_contract_and_contact_consent_bound --runxfail --tb=short
+PYTHONPATH=.:apps/api/src python3 -m pytest -v tests/modules/service_cases tests/modules/crm/test_ux5_annual_obligation.py qa/test_ux_v4_crm.py qa/test_ux_v4_service.py --runxfail --tb=short
+```
+
+| 觸發情境與驗收項 | 依據、修正及實跑結果 |
+| --- | --- |
+| 成本 setup | 第一條在 71165e85 退出 1，work 於 service.py:262 發生 1 error，另有下列 QA 失敗。test_ux5_cost_composition.py 的 work 改用原契約服務列的 contract_service，保留成本未知、登錄與授權檢查。單跑第一個 nodeid 退出 0，1 passed。 |
+| 雙佇列 409 | 71165e85 手建案 1 failed。qa/test_ux_v4_service.py 將 seeder 與預設開戶拆開，僅雙佇列用標準顧問方案。M10 SyntheticSourceInputs.signals 讀取 S06，於訊號時點經 receive_annual_review_due 送 M13，核對同戶、契約、服務列、義務及週期。四筆 advisory、兩頁 ID 聯集、唯一 support、跨租戶空集合與撤回同意拒絕均保留。 |
+| 最小回歸 | 中間提交 `e023cd3b6c9e621444b63802edfac247acacd54f` 第一條退出 1，1 passed、1 failed。M13 收件回執無 contract_service_id，改從 signal.obligation 取服務列，回執核對義務及週期。72997e6e 相同內容重跑退出 0，2 passed。 |
+| 原案、授權、成本及重播 | 第二條退出 0，285 passed，202.13 秒。service_cases 266（含原案 8、成本組裝 13、成本 HTTP 4），CRM 年度 7、CRM QA 7、service QA 5。雙序首次排程、未回改期原期限、同案完成與成本、同鍵重播、撤權、跨租戶、來源不可用、缺義務手建拒絕及零業務副作用均通過。各次無 skip 或 xfail，均有一項 TestClient httpx 棄用警告。Supervisor 中止的隔離重跑未計入。 |
+| 接回 UX5-SERVICE W01／W05 | 未放寬 service.py，未增備援，無 API、事件或 migration 變動。僅合成 TestClient 與既有模組 port。待 Codex 獨審、同版必要 CI 及合併，母卡完整畫面、PG、Windows、正式義務與成本來源、外部供應商及 E2E 驗收保留。 |
