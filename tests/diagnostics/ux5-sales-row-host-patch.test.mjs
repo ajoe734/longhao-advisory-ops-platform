@@ -21,6 +21,7 @@ symlinkSync(realpathSync(join(repo, "apps/admin/node_modules")), join(admin, "no
 assert.equal(readFileSync(patch, "utf8").split("\n")[0], "Base-commit: " + base);
 
 seven(false);
+console.log("DEV-9 base: 3 pass, 4 assertion failures (1, 2, 3, 5)");
 for (const flags of [["--check"], []]) {
   execFileSync("git", ["apply", ...flags, "--whitespace=error", patch], { cwd: dir });
 }
@@ -59,7 +60,6 @@ function seven(patched) {
   assert.deepEqual([...log.matchAll(/^not ok (\d+) -/gm)].map(m => Number(m[1])), patched ? [] : [1, 2, 3, 5], log);
   if (!patched) assert.equal(log.match(/ERR_ASSERTION/g)?.length, 4, log);
 }
-
 
 test("DEV-9 unchanged after patch: 7/7", () => seven(true));
 test("patched admin TypeScript", () => {
@@ -123,8 +123,7 @@ async function mount(t, { detail = false, source = false, items = rows, allowed 
   const buttons = () => [...app.querySelectorAll("tbody tr button")];
   const click = (...indices) => act(async () => { for (const i of indices) buttons()[i].click(); });
   const locked = () => buttons().map(b => b.disabled);
-  const gets = () => calls.filter(c => c.method === "GET" && c.path.endsWith(id(30)) ||
-    c.method === "GET" && c.path.endsWith(id(31)));
+  const gets = () => calls.filter(c => c.method === "GET" && (c.path.endsWith(id(30)) || c.path.endsWith(id(31))));
   const posts = () => calls.filter(c => c.method === "POST");
   const counts = () => [calls.filter(c => c.method === "GET").length, posts().length];
   const reload = () => act(async () => [...app.querySelectorAll("button")].find(b => b.textContent === "重載並比較").click());
@@ -164,8 +163,16 @@ test("worklist denial, missing link and no identity never issue an opportunity G
   await h.click(0, 1);
   assert.deepEqual(h.locked(), [true, true]);
   assert.deepEqual(h.counts(), [1, 0]);
+});
+
+test("logout disables otherwise assignable rows and invalidates the pending GET", async t => {
+  const h = await mount(t);
+  await h.click(0);
   await h.render(null);
-  assert.deepEqual(h.counts(), [2, 0]);
+  await finish(h.gets()[0], json(opportunity(0)));
+  await h.click(0, 1);
+  assert.deepEqual(h.locked(), [true, true]);
+  assert.deepEqual(h.counts(), [3, 0]);
 });
 
 test("fresh permissions, 403 and absent ETag block POST and allow retry", async t => {
@@ -284,5 +291,21 @@ test("detail actor change during fallback ETag fetch cannot POST for old actor",
   await finish(h.gets()[3], json(opportunity(0)));
   await finish(h.posts()[0], failure(403, "denied"));
   assert.deepEqual(h.counts(), [6, 1]);
+  assert.equal(formOf(h).querySelector("button").disabled, false);
+});
+
+test("detail manual reload isolates the previous POST from the new form", async t => {
+  const h = await mount(t, { detail: true, source: true });
+  await submitTwice(h);
+  await finish(h.posts()[0], failure(412, "version_conflict"));
+  await submitTwice(h);
+  await h.reload();
+  await submitTwice(h);
+  assert.deepEqual(h.counts(), [2, 3]);
+  await finish(h.posts()[1], json(rows[0]));
+  assert.equal(formOf(h).querySelector("button").disabled, true);
+  assert.deepEqual(h.counts(), [2, 3]);
+  await finish(h.posts()[2], failure(412, "current_conflict"));
+  assert.match(h.app.textContent, /current_conflict/);
   assert.equal(formOf(h).querySelector("button").disabled, false);
 });
