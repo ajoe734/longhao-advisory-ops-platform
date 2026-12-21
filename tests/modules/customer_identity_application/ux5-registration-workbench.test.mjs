@@ -120,6 +120,19 @@ const pageWith = (changes, next_cursor = null) => Response.json({
 });
 const newer = { ...original.detail, version: 2, event_version: 2, answers_version: "Q-02", answer_sha256: "b".repeat(64) };
 
+test("legacy Customer360 lookup is directly usable and only reads a receipt on submit", async t => {
+  const ui = login(t, operator, "/customers/" + customer);
+  await ui.until(() => ui.find(".lookup input"));
+  const field = ui.find(".lookup input");
+  assert.ok(!field.closest("details:not([open]), [hidden]"), "the existing lookup must be visible");
+  assert.deepEqual(ui.reads.map(r => r.url), [card]);
+  ui.change(field, id);
+  ui.button("開啟收件").click();
+  await ui.until(() => ui.text().includes(digest));
+  assert.deepEqual(ui.reads.map(r => r.url), [card, read]);
+  assert.deepEqual(ui.writes, []);
+});
+
 test("global queue restores filter and focus through a fresh GET, selecting the exact customer", async t => {
   const ui = login(t, operator, "/customers?registrations");
   await ui.until(() => ui.find("tbody tr button"));

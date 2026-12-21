@@ -81,9 +81,8 @@ export function Customer360Screen({ path, template, fetcher, identity, search }:
     } catch (failure) { setError(describe(failure)); }
   };
   // Customer360View mounts the panel only after the authorized customer GET.
-  const registrationPanel = canReadRegistrations(identity)
-    ? <RegistrationPanel api={api} customerId={id.toLowerCase()} identity={identity} fetcher={fetcher} search={search} />
-    : null;
+  const registrationPanel = identity &&
+    <RegistrationPanel api={api} customerId={id.toLowerCase()} identity={identity} fetcher={fetcher} search={search} />;
   return <><ActionError error={error} /><Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel} /></>;
 }
 
@@ -92,26 +91,30 @@ function RegistrationPanel({ api, customerId, identity, fetcher, search }: Recei
 }) {
   const [manual, setManual] = useState({ id: "", attempt: 0 });
   const path = "/customers/" + encodeURIComponent(customerId);
+  const query = new URLSearchParams(search);
+  const pinned = query.has("registration") || query.has("version");
+  const canBrowse = canReadRegistrations(identity);
+  // A 360 reader may still submit the original lookup for an API decision.
+  // Never preload a queue or linked receipt for a non-reader.
+  if (!canBrowse && (pinned || search === "registrations")) {
+    return <StatePanel kind="denied" title="無權限查看網站註冊收件" reference="M01" />;
+  }
   if (search === "registrations") return <>
     <button type="button" onClick={() => navigate(path)}>返回客戶總覽</button>
     <ReceiptQueue api={api} identity={identity} fetcher={fetcher} customerId={customerId} />
   </>;
-  const query = new URLSearchParams(search);
-  const pinned = query.has("registration") || query.has("version");
   const registrationId = pinned ? query.get("registration") : manual.id;
   const version = query.get("version") ?? "";
   const invalid = pinned && (query.getAll("registration").length !== 1 || query.getAll("version").length !== 1
     || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(registrationId ?? "")
     || !/^[1-9][0-9]*$/.test(version) || !Number.isSafeInteger(Number(version)));
   return <>
-    <nav className="work-actions" aria-label="註冊收件清單">
+    {canBrowse && <nav className="work-actions" aria-label="註冊收件清單">
       {query.get("from") === "registrations" &&
         <button type="button" onClick={() => navigate("/customers?registrations")}>返回收件清單</button>}
       <button type="button" onClick={() => navigate(path + "?registrations")}>查看本戶收件清單</button>
-    </nav>
-    {!pinned && <details><summary>以既有收件 ID 查詢</summary>
-      <RegistrationLookup onOpen={id => setManual(last => ({ id, attempt: last.attempt + 1 }))} />
-    </details>}
+    </nav>}
+    {!pinned && <RegistrationLookup onOpen={id => setManual(last => ({ id, attempt: last.attempt + 1 }))} />}
     {invalid ? <StatePanel kind="failed" title="收件連結缺少有效的收件編號或版本" reference="M01"
       retry={() => navigate(path + "?registrations")} /> : registrationId &&
       <ReceiptReview key={pinned ? search : manual.attempt} api={api} registrationId={registrationId} expected={pinned ? Number(version) : undefined} />}
