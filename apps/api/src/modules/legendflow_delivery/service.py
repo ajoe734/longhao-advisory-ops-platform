@@ -125,6 +125,7 @@ class _JobPrep:
     content_sha256: str | None = None
     publication_id: str | None = None
     lookup_only: bool = False
+    message_version: int | None = None
     publication: PublicationSnapshot | None = None
     lease_until: datetime | None = None
     customer_id: str | None = None
@@ -202,24 +203,30 @@ class LegendflowDeliveryService:
                            and m.expires_at > now and m.created_at <= snapshot_at and (not cursor or m.id > cursor)],
             scope=scope,
         )
-        authorized = {m.id: m for m in candidates if self._currently_entitled(m, context.tenant_id, now)}
+        authorized = {}
+        for message in candidates:
+            deadline = self._entitled_until(message, now)
+            if deadline is not None:
+                authorized[message.id] = (message, deadline)
 
         def query(state: StoreState) -> ServiceResponse:
+            checked_at = self._clock()
             rows = sorted(
                 (
                     (message_id, state.publications[(tenant, message.publication_id)])
                     for (tenant, message_id), message in state.deliveries.items()
                     if tenant == context.tenant_id
                     and message.customer_id == context.customer_id
-                    and message.status not in {"suppressed", "expired"} and message.expires_at > now
+                    and message.status not in {"suppressed", "expired"} and message.expires_at > checked_at
                     and message.channel == "legendflow"
                     and message.created_at <= snapshot_at
                     and (tenant, message.publication_id) in state.publications
                     and state.publications[tenant, message.publication_id].state != "withdrawn"
-                    and (tenant, state.publications[tenant, message.publication_id].report_version_id) not in state.revoked_signatures
+                    and not self._report_revoked(state, tenant, state.publications[tenant, message.publication_id])
                     and (not state_filter or state.publications[(tenant, message.publication_id)].state == state_filter)
-                    and not self._contract_ended(state, message)
-                    and authorized.get(message_id) == message
+                    and not self._entitlement_denial(state, tenant, message.customer_id, message.entitlement_id, checked_at)
+                    and message_id in authorized and authorized[message_id][0] == message
+                    and authorized[message_id][1] > checked_at
                     and (not cursor or message_id > cursor)
                 ),
                 key=lambda row: row[0],
@@ -293,12 +300,12 @@ class LegendflowDeliveryService:
             ), scope=Scope(context.tenant_id, area="audit_only"))
             raise
 
-    @staticmethod
-    def _local_access_allowed(state: StoreState, context: ActorContext, evidence: ReportEligibility) -> bool:
+    def _local_access_allowed(self, state: StoreState, context: ActorContext, evidence: ReportEligibility) -> bool:
         tenant = context.tenant_id
         publication = state.publications.get((tenant, evidence.publication_id))
         return ((tenant, evidence.report_version_id) not in state.revoked_signatures
-                and (tenant, context.customer_id, evidence.contract_id) not in state.terminated_customers
+                and not self._entitlement_denial(state, tenant, context.customer_id, evidence.entitlement.entitlement_id,
+                                                 self._clock(), contract_id=evidence.contract_id)
                 and (publication is None or (
                     publication.state == "published" and publication.report_version_id == evidence.report_version_id
                     and publication.signature_id == evidence.signature_id)))
@@ -771,7 +778,7 @@ class LegendflowDeliveryService:
 
         command = (context.actor_id, "redrive_delivery_event", idempotency_key)
         candidate = self.repository.read(preflight, scope=Scope(context.tenant_id, "redrive", command))
-        entitled = candidate and candidate.expires_at > now and self._currently_entitled(candidate, context.tenant_id, now)
+        deadline = self._entitled_until(candidate, now) if candidate and candidate.expires_at > now else None
 
         def mutate(state: StoreState) -> _Outcome:
             job = state.jobs.get((context.tenant_id, dead_letter_id))
@@ -785,14 +792,16 @@ class LegendflowDeliveryService:
                 error = ConflictError("expected_event_id does not match the dead-lettered event", code="expected_event_id_mismatch")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
             message = state.deliveries[(context.tenant_id, job.message_id)]
-            if message.expires_at <= now:
+            checked_at = self._clock()
+            if message.expires_at <= checked_at:
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "content_expired", reason_code)
                 error = ConflictError("message content has expired and cannot be redriven", code="content_expired_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
             projection = state.publications.get((context.tenant_id, message.publication_id))
-            if (not entitled or candidate != message or self._contract_ended(state, message)
+            if (deadline is None or deadline <= checked_at or candidate != message
+                    or self._entitlement_denial(state, context.tenant_id, message.customer_id, message.entitlement_id, checked_at)
                     or not projection or projection.state != "published"
-                    or (context.tenant_id, projection.report_version_id) in state.revoked_signatures):
+                    or self._report_revoked(state, context.tenant_id, projection)):
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "entitlement_not_active", reason_code)
                 error = ConflictError("entitlement is not currently active and cannot be redriven", code="entitlement_not_active_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
@@ -879,10 +888,8 @@ class LegendflowDeliveryService:
                     if (tenant_id, key) in state.delivery_by_idempotency_key:
                         skipped += 1
                         continue
-                    # keyed per contract: terminating one of a customer's contracts
-                    # must never block dispatch tied to a different, still-active one.
-                    projection = state.entitlements.get((tenant_id, recipient.entitlement_id))
-                    blocked = projection is not None and (tenant_id, recipient.customer_id, projection.contract_id) in state.terminated_customers
+                    denial = self._entitlement_denial(state, tenant_id, recipient.customer_id,
+                                                      recipient.entitlement_id, self._clock())
                     replaces_delivery_id = (
                         self._find_replaced_delivery(state, tenant_id, original_publication_id, recipient.customer_id, channel)
                         if original_publication_id
@@ -901,8 +908,8 @@ class LegendflowDeliveryService:
                     state.deliveries[(tenant_id, message.id)] = message
                     state.delivery_by_idempotency_key[(tenant_id, key)] = message.id
                     unavailable = (existing is not None and existing.state != "published"
-                                   or (tenant_id, snapshot.report_version_id) in state.revoked_signatures)
-                    if readable and not blocked and not unavailable:
+                                   or self._report_revoked(state, tenant_id, snapshot))
+                    if readable and not denial and not unavailable:
                         message.status = "queued"
                         job = DispatchJob(id=new_id(), tenant_id=tenant_id, version=1, created_at=now, updated_at=now, message_id=message.id, status="pending")
                         state.jobs[(tenant_id, job.id)] = job
@@ -912,7 +919,7 @@ class LegendflowDeliveryService:
                         message.status = "suppressed"
                         message.suppression_reason = (
                             recipient.eligibility_reason if not recipient.eligible else
-                            "contract_terminated" if blocked else
+                            denial if denial else
                             "entitlement_not_active" if not entitled else "report_not_readable"
                         )
                         attempt = DeliveryAttempt(
@@ -999,15 +1006,14 @@ class LegendflowDeliveryService:
                 return _JobPrep(JobOutcome(job.id, message.id, "expired"))
 
             publication = state.publications.get((tenant_id, message.publication_id))
-            if publication is None or self._contract_ended(state, message):
-                self._suppress(state, message, job, "contract_terminated" if publication else "publication_missing",
-                               now, final_job_status="cancelled")
+            denial = self._entitlement_denial(state, tenant_id, message.customer_id, message.entitlement_id, checked_at)
+            if publication is None or denial:
+                self._suppress(state, message, job, denial or "publication_missing", checked_at, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
             if publication.state in {"withdrawn", "corrected"}:
                 self._suppress(state, message, job, f"publication_{publication.state}", now, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
-            if any((tenant_id, report) in state.revoked_signatures
-                   for report in (publication.report_version_id, *publication.report_version_ids)):
+            if self._report_revoked(state, tenant_id, publication):
                 self._suppress(state, message, job, "signature_revoked", now, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
 
@@ -1029,7 +1035,7 @@ class LegendflowDeliveryService:
 
             return _JobPrep(
                 None, message_id=message.id, entitlement_id=message.entitlement_id, channel=message.channel,
-                publication_id=message.publication_id,
+                publication_id=message.publication_id, message_version=message.version,
                 fingerprint=fingerprint, idempotency_key=message.provider_idempotency_key,
                 content_sha256=message.rendered_sha256, customer_id=message.customer_id, lease_until=job.lease_until,
                 publication=self._publication_snapshot(publication),
@@ -1369,21 +1375,35 @@ class LegendflowDeliveryService:
         message.provider_message_ref = reference
 
     @staticmethod
-    def _contract_ended(state: StoreState, message: Delivery) -> bool:
-        right = state.entitlements.get((message.tenant_id, message.entitlement_id))
-        return right is not None and (
-            message.tenant_id, message.customer_id, right.contract_id
-        ) in state.terminated_customers
+    def _report_revoked(state: StoreState, tenant_id: str, publication: PublicationProjection | PublicationSnapshot) -> bool:
+        return any((tenant_id, report) in state.revoked_signatures
+                   for report in (publication.report_version_id, *publication.report_version_ids))
 
-    def _currently_entitled(self, message: Delivery, tenant_id: str, now: datetime) -> bool:
+    @staticmethod
+    def _entitlement_denial(state: StoreState, tenant_id: str, customer_id: str, entitlement_id: str,
+                            now: datetime, *, contract_id: str | None = None) -> str | None:
+        """Local events can veto a stale positive response, never authorize access."""
+        right = state.entitlements.get((tenant_id, entitlement_id))
+        if right is not None:
+            if (right.customer_id != customer_id or contract_id is not None and right.contract_id != contract_id
+                    or right.state not in _ACTIVE_ENTITLEMENT_STATES or right.valid_until <= now):
+                return "entitlement_not_active"
+            contract_id = right.contract_id
+        if contract_id is not None and (tenant_id, customer_id, contract_id) in state.terminated_customers:
+            return "contract_terminated"
+        return None
+
+    def _entitled_until(self, message: Delivery, now: datetime) -> datetime | None:
+        tenant_id = message.tenant_id
         try:
             status = self.entitlements.current(tenant_id, message.entitlement_id)
         except DependencyUnavailableError:
-            return False
-        return (status.entitlement_id == message.entitlement_id and status.customer_id == message.customer_id
-                and status.state in _ACTIVE_ENTITLEMENT_STATES
-                and status.valid_until > now and self.publications.permits(
-                    tenant_id, message.publication_id, message.customer_id, message.entitlement_id))
+            return None
+        if (status.entitlement_id == message.entitlement_id and status.customer_id == message.customer_id
+                and status.state in _ACTIVE_ENTITLEMENT_STATES and status.valid_until > now
+                and self.publications.permits(tenant_id, message.publication_id, message.customer_id, message.entitlement_id)):
+            return status.valid_until
+        return None
 
     @staticmethod
     def _publication_snapshot(projection: PublicationProjection) -> PublicationSnapshot:

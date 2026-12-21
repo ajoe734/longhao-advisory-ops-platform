@@ -238,8 +238,7 @@ class _Unit:
             self.load_publications(state)
             self.load_revoked_signatures(state)
             self.load_terminated_customers(state)
-            if area != "report_access":
-                self.load_entitlements(state)
+            self.load_entitlements(state)
         if area in ("dispatch", "consumer"):
             self.load_correction_links(state)
         if area == "consumer":

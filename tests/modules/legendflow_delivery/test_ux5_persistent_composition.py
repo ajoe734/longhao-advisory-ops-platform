@@ -619,7 +619,7 @@ def test_restart_refuses_stale_authority(pg, cause):
     assert pg.db.execute("SELECT status FROM delivery.message").fetchone()["status"] == "suppressed"
 
 
-def test_revoked_supporting_report_survives_restart_and_prevents_replacement(pg):
+def test_revoked_supporting_report_survives_restart_and_prevents_replacement(pg, member_a):
     from unittest.mock import Mock
     from modules.legendflow_delivery.domain import ConflictError
     from test_contract_worker_http import _envelope
@@ -639,6 +639,7 @@ def test_revoked_supporting_report_survives_restart_and_prevents_replacement(pg)
     assert consumer.consume(event).status == "applied"
 
     host = _host(pg.dsn)
+    assert host.service(environment="test").get_member_feed(member_a).data["items"] == []
     with pytest.raises(ConflictError, match="publication content"):
         host.service(environment="test").dispatch_publication(TENANT, PUBLICATION_X, correlation_id=str(uuid4()))
     host.publications.register(TENANT, snapshot)
@@ -646,6 +647,69 @@ def test_revoked_supporting_report_survives_restart_and_prevents_replacement(pg)
     assert host.dispatch_worker(environment="test").run_once("after-restart", TENANT).suppressed == 1
     host.channel_send.send.assert_not_called()
     assert pg.db.execute("SELECT suppression_reason FROM delivery.message").fetchone()["suppression_reason"] == "signature_revoked"
+
+
+@pytest.mark.parametrize("entry", ["send", "feed", "report"])
+def test_durable_revocation_overrides_a_stale_positive_port(pg, member_a, entry):
+    from unittest.mock import Mock
+    from modules.legendflow_delivery.domain import ForbiddenError
+    from test_contract_worker_http import _envelope
+    from test_uat import _track_report
+
+    first = _host(pg.dsn)
+    consumer = first.consumer(tenant_id=TENANT, environment="test")
+    assert consumer.consume(_created()).status == "applied"
+
+    def change(status, sequence):
+        event = _envelope("entitlement.changed", "entitlement", ENTITLEMENT_A1, {
+            "entitlement_id": ENTITLEMENT_A1, "customer_id": MEMBER_A,
+            "contract_id": "f0000000-0000-0000-0000-000000000001", "state": status,
+            "decision_id": str(uuid4()), "valid_until": "2027-01-01T00:00:00Z",
+        }, producer="M02", event_id=str(uuid4()), sequence_no=sequence)
+        assert consumer.consume(event).status == "applied"
+
+    change("active", 1)
+    if entry != "send":
+        change("revoked", 2)
+    host = _host(pg.dsn)
+    service = host.service(environment="test")
+    if entry == "send":
+        def revoke_during_check(*args):
+            change("revoked", 2)
+            return True
+
+        host.publications.guard_report(TENANT, PUBLICATION_X, revoke_during_check)
+        host.channel_send.send = Mock(wraps=host.channel_send.send)
+        assert host.dispatch_worker(environment="test").run_once("stale", TENANT).suppressed == 1
+        host.channel_send.send.assert_not_called()
+    elif entry == "feed":
+        assert service.get_member_feed(member_a).data["items"] == []
+        change("active", 3)
+        assert len(service.get_member_feed(member_a).data["items"]) == 1
+    else:
+        _track_report(vars(host))
+        host.report_access.sign = Mock(wraps=host.report_access.sign)
+        with pytest.raises(ForbiddenError):
+            service.request_member_report_access(member_a, REPORT_VERSION_X)
+        host.report_access.sign.assert_not_called()
+        change("active", 3)
+        assert service.request_member_report_access(member_a, REPORT_VERSION_X).status == 200
+
+
+def test_feed_rechecks_expiry_after_external_checks(pg, member_a):
+    from datetime import timedelta
+
+    host = _host(pg.dsn)
+    host.consumer(tenant_id=TENANT, environment="test").consume(_created())
+    right = host.entitlements.current(TENANT, ENTITLEMENT_A1)
+    host.entitlements.set(TENANT, replace(right, valid_until=NOW + timedelta(seconds=1)))
+
+    def delayed_permission(*args):
+        host.clock.advance(2)
+        return True
+
+    host.publications.guard(TENANT, PUBLICATION_X, delayed_permission)
+    assert host.service(environment="test").get_member_feed(member_a).data["items"] == []
 
 
 def test_reconciliation_wins_during_failed_send_authorization(pg, operator):
