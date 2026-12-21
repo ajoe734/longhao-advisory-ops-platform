@@ -20,7 +20,7 @@ from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
 from .domain import ActorContext
-from .http import create_fastapi_router
+from .http import M01Controller, create_fastapi_router
 from .ports import FakeCustomerSources, FakeEvidenceStore, FakeIdentityProvider
 from .repository import InMemoryRepository
 from .service import CustomerIdentityApplicationService
@@ -66,6 +66,8 @@ def _context_resolver(runtime: Any):
 
 
 def register(runtime: Any) -> None:
+    from .work_items import REGISTRATION_SOURCE, mount_work_items
+
     env = runtime.config.environment
     repository = InMemoryRepository()
     identity_provider = FakeIdentityProvider(_SYNTHETIC_ISSUERS, _SYNTHETIC_AUDIENCE)
@@ -77,7 +79,9 @@ def register(runtime: Any) -> None:
         repository, identity_provider, evidence, customer_sources,
         hmac_key=_SYNTHETIC_HMAC_KEY, environment=env,
     )
-    router = create_fastapi_router(service, _context_resolver(runtime))
+    resolve = _context_resolver(runtime)
+    router = create_fastapi_router(service, resolve)
+    mount_work_items(router, M01Controller(service), resolve)
 
     world = world_for(runtime)
     if world is not None:
@@ -104,3 +108,4 @@ def register(runtime: Any) -> None:
         )
         world.add_worker("M01.legendflow_correction", lambda: correction_worker.run_once("dev-world"))
     runtime.include_router(router)
+    runtime.register_work_item_source(REGISTRATION_SOURCE)
