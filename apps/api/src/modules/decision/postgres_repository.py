@@ -21,6 +21,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from longhao_platform.types import PlatformError
 from modules.pantheon_intake.domain import canonical_hash, wire_time
 
 from .repository import DecisionStore, _case_from_json, _case_to_json, _parse_time
@@ -41,13 +42,16 @@ _ACTION_OPERATION = "decision_action"
 _RECEIPT_RETENTION_INTERVAL = "400 days"
 
 
-class DecisionPersistenceUnavailable(RuntimeError):
+class DecisionPersistenceUnavailable(PlatformError):
     """Raised instead of leaking driver diagnostics (DSNs, SQL, row values)."""
+
+    def __init__(self) -> None:
+        super().__init__(503, "DECISION_PERSISTENCE_UNAVAILABLE", "決策資料暫時無法存取，請稍後重試。", retryable=True)
 
 
 def _require(ok: Any) -> None:
     if not ok:
-        raise DecisionPersistenceUnavailable("UC-05 persistent data unavailable or inconsistent")
+        raise DecisionPersistenceUnavailable()
 
 
 def _uuid_str(value: Any) -> str | None:
@@ -70,7 +74,9 @@ class PostgresDecisionRepository:
         self.tenant_id = tenant
         try:
             with self._connection(write=False) as db:
-                self._check_schema(db)
+                db.execute("SELECT state, version FROM research.decision_case LIMIT 0")
+                db.execute("SELECT state FROM research.decision_source_quarantine LIMIT 0")
+                db.execute("SELECT redacted_response FROM core.idempotency_record LIMIT 0")
         except DecisionPersistenceUnavailable:
             raise RuntimeError("UC-05 PostgreSQL role, schema or connection unavailable") from None
 
@@ -78,9 +84,10 @@ class PostgresDecisionRepository:
     def _connection(self, *, write: bool):
         try:
             with psycopg.connect(self._dsn, row_factory=dict_row, connect_timeout=5) as db:
-                db.execute(
-                    "SET TRANSACTION ISOLATION LEVEL READ COMMITTED" + ("" if write else " READ ONLY")
-                )
+                # Readers must see one snapshot across all tables. Writers
+                # need a new snapshot after waiting for the tenant lock.
+                db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED" if write else
+                           "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 db.execute("SET LOCAL search_path = pg_catalog")
                 db.execute("SET LOCAL TIME ZONE 'UTC'")
                 db.execute("SET LOCAL lock_timeout = '10s'")
@@ -94,10 +101,12 @@ class PostgresDecisionRepository:
                 ))
                 db.execute("SET LOCAL ROLE longhao_m05")
                 db.execute("SELECT set_config('app.tenant_id', %s, true)", (self.tenant_id,))
+                self._check_schema(db)
+                _require(db.execute("SELECT 1 FROM core.tenant WHERE id=%s", (self.tenant_id,)).fetchone())
                 yield db
         except (psycopg.Error, OSError):
             # Driver diagnostics can contain DSNs, SQL arguments and row values.
-            raise DecisionPersistenceUnavailable("UC-05 persistence unavailable") from None
+            raise DecisionPersistenceUnavailable() from None
 
     @staticmethod
     def _check_schema(db) -> None:
@@ -120,12 +129,11 @@ class PostgresDecisionRepository:
         _require(row is not None and row["n"] == len(tables))
         writable = db.execute(
             "SELECT has_table_privilege('research.decision_case', 'UPDATE') "
-            "AND has_table_privilege('research.decision_source_quarantine', 'UPDATE') AS ok"
+            "AND has_table_privilege('research.decision_source_quarantine', 'UPDATE') "
+            "AND NOT pg_has_role(session_user, datdba, 'MEMBER') AS ok "
+            "FROM pg_database WHERE datname = current_database()"
         ).fetchone()
         _require(writable is not None and writable["ok"])
-        db.execute("SELECT state, version FROM research.decision_case LIMIT 0")
-        db.execute("SELECT state FROM research.decision_source_quarantine LIMIT 0")
-        db.execute("SELECT redacted_response FROM core.idempotency_record LIMIT 0")
 
     def atomic(self, callback: Callable[[DecisionStore], T]) -> T:
         with self._connection(write=True) as db:
@@ -134,8 +142,6 @@ class PostgresDecisionRepository:
             # COMMITTED takes a fresh snapshot after the lock wait, so the
             # load below can never race a writer that committed first.
             db.execute("SELECT pg_advisory_xact_lock(hashtextextended('decision:' || %s, 0))", (self.tenant_id,))
-            if not db.execute("SELECT 1 FROM core.tenant WHERE id=%s", (self.tenant_id,)).fetchone():
-                raise DecisionPersistenceUnavailable("UC-05 tenant is unavailable")
             store = self._load(db)
             baseline = deepcopy(store)
             result = callback(store)
@@ -163,7 +169,9 @@ class PostgresDecisionRepository:
         from .service import DecisionCase
 
         store = DecisionStore()
-        for row in db.execute("SELECT state FROM research.decision_case WHERE tenant_id=%s", (self.tenant_id,)):
+        for row in db.execute(
+            "SELECT state FROM research.decision_case WHERE tenant_id=%s ORDER BY created_at, id", (self.tenant_id,),
+        ):
             case = _case_from_json(row["state"], DecisionCase)
             store.cases[case.id] = case
             store.events[(self.tenant_id, case.event["event_id"])] = case
@@ -196,7 +204,8 @@ class PostgresDecisionRepository:
         for row in db.execute(
             "SELECT event_id, event_type, schema_version, aggregate_type, aggregate_id, aggregate_version, "
             "sequence_no, idempotency_key, classification, payload_sha256, payload, correlation_id, "
-            "causation_id, occurred_at, emitted_at FROM core.outbox WHERE tenant_id=%s AND producer='M05'",
+            "causation_id, occurred_at, emitted_at FROM core.outbox WHERE tenant_id=%s AND producer='M05' "
+            "AND aggregate_type='decision_case' AND event_type='decision.case_changed'",
             (self.tenant_id,),
         ):
             event_id = str(row["event_id"])

@@ -18,7 +18,7 @@ raise before any router is mounted.
 Decision has no ``plugin.py``/manifest slot of its own yet -- its synthetic
 wiring today is reached from
 ``apps/api/src/modules/pantheon_intake/plugin.py``'s ``register`` (it calls
-``modules.decision.synthetic.register`` unconditionally). Mounting this host
+``modules.decision.synthetic.register`` when a synthetic world exists). Mounting this host
 in a real deployment is a follow-up integration at that same call site (or a
 future decision-owned plugin module); this module only provides the
 assembly, proven end to end by test through the existing ``create_router``.
@@ -30,7 +30,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.types import utc_now
+from longhao_platform.types import Principal, utc_now
 from modules.pantheon_intake.ports import WebhookSignaturePort
 
 from .http import create_router
@@ -40,7 +40,7 @@ from .service import DecisionCase, DecisionInbox
 
 
 def require_trusted(port: Any, *methods: str) -> None:
-    if getattr(port, "is_fake", False) is True or not all(
+    if getattr(port, "is_fake", None) is not False or not all(
         callable(getattr(port, method, None)) for method in methods
     ):
         raise RuntimeError("UC-05 requires an explicitly trusted adapter")
@@ -56,7 +56,7 @@ class DecisionHost:
     find_research: Callable[[DecisionCase, datetime], list[dict[str, Any]]]
     handoff: Callable[[DecisionCase, str], tuple[str, str]]
     eligible_analysts: Callable[[DecisionCase], list[dict[str, str]]]
-    assign: Callable[[DecisionCase, Any, str, str, str], None]
+    assign: Callable[[DecisionCase, Principal, str, str, str], None]
     verifier: WebhookSignaturePort
     tenant_id: str
     clock: Callable[[], datetime] = utc_now
@@ -70,10 +70,15 @@ class DecisionHost:
         if type(self.intake) is not DecisionIntake:
             raise RuntimeError("UC-05 requires the real DecisionIntake, not a stand-in")
         require_trusted(self.verifier, "verify")
-        if not all(callable(value) for value in (
-            self.find_research, self.handoff, self.eligible_analysts, self.assign,
-        )):
-            raise RuntimeError("UC-05 requires explicit research hand-off callables")
+        # DecisionIntake accepts the same ports in synthetic mode. Check
+        # the actual dependencies it will use, not a second host-side list.
+        require_trusted(self.intake.source_authority, "condition", "lookup")
+        require_trusted(self.intake._member_lookup, "lookup")
+        for callback in (self.intake._evidence_exists, self.find_research, self.handoff,
+                         self.eligible_analysts, self.assign):
+            if not callable(callback):
+                raise RuntimeError("UC-05 requires explicit evidence and research callables")
+            require_trusted(getattr(callback, "__self__", callback))
 
     def inbox(self) -> DecisionInbox:
         self._validate()

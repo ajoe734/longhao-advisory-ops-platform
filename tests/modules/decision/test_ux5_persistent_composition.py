@@ -1,6 +1,7 @@
 """Exercise the actual DecisionHost through the unmodified create_router. No synthetic world."""
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import replace
 import hashlib
 import hmac
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi.testclient import TestClient
+from psycopg import sql
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -28,7 +30,7 @@ from modules.decision.composition import DecisionHost, require_trusted  # noqa: 
 from modules.decision.intake import DecisionIntake, PortfolioSource  # noqa: E402
 from modules.decision.postgres_repository import PostgresDecisionRepository  # noqa: E402
 from modules.decision.repository import InMemoryDecisionRepository, SQLiteDecisionRepository  # noqa: E402
-from modules.decision.synthetic import SyntheticSourceAuthority  # noqa: E402
+from modules.decision.synthetic import SyntheticMemberPortfolioLookup, SyntheticSourceAuthority  # noqa: E402
 from modules.pantheon_intake.domain import canonical_hash  # noqa: E402
 from modules.pantheon_intake.ports import FakeWebhookSignatureVerifier  # noqa: E402
 from modules.pantheon_intake.plugin import SYNTHETIC_PANTHEON_KEY_ID, SYNTHETIC_PANTHEON_SECRET  # noqa: E402
@@ -62,20 +64,45 @@ def _model_source(tenant: str) -> PortfolioSource:
     )
 
 
+class _FixturePorts(_NullAuthority):
+    """Declare the host contract for positive tests. No real provider is connected."""
+
+    is_fake = False
+
+    def lookup(self, *args):
+        return None
+
+    def evidence_exists(self, source, ref):
+        return True
+
+    def find_research(self, case, now):
+        return []
+
+    def eligible_analysts(self, case):
+        return []
+
+    def handoff(self, case, correlation_id):
+        raise AssertionError("unexpected handoff")
+
+    def assign(self, case, principal, analyst_id, key, correlation_id):
+        raise AssertionError("unexpected assignment")
+
+
 def _intake(tenant: str) -> DecisionIntake:
     source = _model_source(tenant)
+    ports = _FixturePorts()
     return DecisionIntake(
-        [source], lambda source, ref: True, SimpleNamespace(lookup=lambda t, r: None),
-        "00000000-0000-0000-0000-00000000dead", {}, source_authority=_NullAuthority(),
+        [source], ports.evidence_exists, ports,
+        "00000000-0000-0000-0000-00000000dead", {}, source_authority=ports,
     )
 
 
 def _host(pg, *, repository=None, verifier=None, tenant_id=None):
+    ports = _FixturePorts()
     return DecisionHost(
         repository=repository if repository is not None else PostgresDecisionRepository(pg.dsn, pg.tenant),
-        intake=_intake(pg.tenant), find_research=lambda case, now: [],
-        handoff=lambda case, correlation_id: (str(uuid4()), str(uuid4())), eligible_analysts=lambda case: [],
-        assign=lambda case, principal, analyst_id, key, correlation_id: None,
+        intake=_intake(pg.tenant), find_research=ports.find_research,
+        handoff=ports.handoff, eligible_analysts=ports.eligible_analysts, assign=ports.assign,
         verifier=verifier if verifier is not None else _TrustedVerifier({SYNTHETIC_PANTHEON_KEY_ID: SYNTHETIC_PANTHEON_SECRET}),
         tenant_id=tenant_id if tenant_id is not None else pg.tenant,
     )
@@ -133,6 +160,9 @@ def test_validate_rejects_untrusted_or_mismatched_dependencies(pg):
     host._validate()  # the trusted configuration itself must pass
     with pytest.raises(RuntimeError, match="PostgreSQL"):
         replace(host, repository=InMemoryDecisionRepository())._validate()
+    with closing(SQLiteDecisionRepository(":memory:")) as sqlite:
+        with pytest.raises(RuntimeError, match="PostgreSQL"):
+            replace(host, repository=sqlite).inbox()
     mismatched = PostgresDecisionRepository(pg.dsn, OTHER)
     with pytest.raises(RuntimeError, match="tenant"):
         replace(host, repository=mismatched)._validate()
@@ -142,6 +172,11 @@ def test_validate_rejects_untrusted_or_mismatched_dependencies(pg):
         replace(host, intake=object())._validate()
     with pytest.raises(RuntimeError):
         replace(host, find_research=None)._validate()
+    with pytest.raises(RuntimeError, match="trusted"):
+        replace(host, handoff=lambda *args: None).inbox()
+    host.intake._member_lookup = SyntheticMemberPortfolioLookup(())
+    with pytest.raises(RuntimeError, match="trusted"):
+        host.inbox()
     with pytest.raises(RuntimeError):
         require_trusted(SimpleNamespace(is_fake=False), "missing_method")
 
@@ -164,7 +199,9 @@ def test_bad_dsn_raises_before_any_host_or_router_exists(pg):
         PostgresDecisionRepository("postgresql://nobody@127.0.0.1:1/absent", pg.tenant)
 
 
-def test_mounted_host_serves_real_http_backed_by_postgres(pg):
+def test_mounted_host_serves_real_http_backed_by_postgres(pg, tmp_path, monkeypatch):
+    sqlite = tmp_path / "forbidden.sqlite"
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", str(sqlite))
     _register_actor(pg, PANTHEON_ACTOR, "service")
     principal = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
     authenticator = _Authenticator(principal)
@@ -187,17 +224,30 @@ def test_mounted_host_serves_real_http_backed_by_postgres(pg):
         record = client.get(f"{CASES}/{case_id}", headers={})
         assert record.status_code == 200 and record.headers["etag"] == '"1"'
 
-        action = client.post(
-            f"{CASES}/{case_id}/actions",
-            headers={"If-Match": '"1"', "Idempotency-Key": f"action:{uuid4()}"},
-            json={"action": "take", "reason": "宿主裝配測試接手"},
-        )
+        endpoint = f"{CASES}/{case_id}/actions"
+        command = {"action": "take", "reason": "宿主裝配測試接手"}
+        key = {"If-Match": '"1"', "Idempotency-Key": f"action:{uuid4()}"}
+        action = client.post(endpoint, headers=key, json=command)
         assert action.status_code == 200 and action.headers["etag"] == '"2"'
+        replay = client.post(endpoint, headers=key, json=command)
+        assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == action.json()
 
         # A different authenticated identity in another tenant must not see it.
         authenticator.principal = replace(principal, tenant_id=UUID(OTHER))
         assert client.get(f"{CASES}/{case_id}", headers={}).status_code == 404
+        assert client.post(endpoint, headers=key, json=command).status_code == 404
         authenticator.principal = principal
+
+        # Deny new connections after mounting, including an exact replay.
+        name = sql.Identifier(pg.db.info.dbname)
+        pg.db.execute(sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS false").format(name))
+        try:
+            assert client.get(CASES).status_code == 503
+            assert client.post(endpoint, headers=key, json=command).status_code == 503
+        finally:
+            pg.db.execute(sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(name))
+        assert client.get(f"{CASES}/{case_id}").headers["etag"] == '"2"'
+        assert not sqlite.exists()
 
     # A second, wholly independent repository/host instance (same dsn/tenant,
     # a fresh connection) must read back the exact same persisted state --
