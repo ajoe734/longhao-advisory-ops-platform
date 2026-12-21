@@ -23,3 +23,31 @@
 2. **S10.2** 由 `MemberPortfolioApi`、`WorkspaceContent` 及 `DecisionCard` 於「檢視實績證據」按需取回最小投影。建議傳 decision_id、publication_id、report_version_id、research_kind、adoption_status、reported_at、reported_execution_at、verified_execution、source_kind、observed_at、period_start/end、currency、method、gaps[]、net_profit_minor（可空）、version、previous_version、change_minor、correction_reason 和受限 evidence_ref。不得直接序列化內部 target、原始明細、用途證明或商業資料。送達、閱讀回執另向 UC-08 查原 delivery。載入、拒讀、無資料、資料不足、來源矛盾、重算與歷史比較需獨立狀態。差異案件與更正命令另走授權、版本、冪等、稽核與 outbox。
 3. **UX5-KPI W01／W03、S12.3、S21.4** 與 **UX5-PRICING W02、S13.2** 待接同一個受限內部讀取。由授權 steward 制定角色、個人用途依據及最小化投影，商業端固定 `internal_business_analysis`，不可重用服務結果或擴大現行工作區讀者。由 `analytics/module_facts.py` 的 ModuleFacts 經唯讀 adapter 向 AnalyticsService 供應同期間、同方法、同帳戶去重的版本化摘要，含 as_of、證據參照、期間、來源版、用途證明參照、完整度、缺項和可空淨損益。保留損失樣本與全名單分母。固定報價評估由 PRICING 新工作頁取相同摘要，不以獲利比例計費。缺用途或不完整不產生評分。更正後依來源版標記受影響報表／報價評估重新驗證，保留原決策快照與差異。
 4. **M02、資料與平台 steward** 協調 `contracts_entitlements/plugin.py` 注入正式來源、受限查閱稽核及消費端唯讀能力。若需落庫，由資料 steward 核准 tenant／contract／source／version 唯一鍵、前版摘要、不可變更正證據、RLS、目的撤回、保存與刪除政策、遷移及回退。現階段前版由 provider 提供，沒有本地耐久化或歷史快取。待明確權限版本、資料涵蓋窗、對帳及更正事件、提供者固定版本與契約實測後才能接正式來源。母卡仍須完成 UC-09／10、瀏覽器、外部與最終驗收。
+
+## UX5-MEMBER-DEV-7 模組內最小投影（本卡新增）
+
+本節補記 UX5-MEMBER-DEV-7 的實作，仍只提供模組內唯讀投影，不改變上述待協調事項的狀態。
+
+`MemberPortfolioService.execution_outcome_view(principal, contract_id, decision_id, *, purpose="service")`
+是對既有 `execution_outcome` 的薄封裝：先呼叫既有方法（沿用其授權、來源查詢、取證後重查版本與
+`purpose` 判定，未新增任何路徑），再交 `execution_view.project(decision_id, outcome)` 轉為允許清單
+字典。`execution_view` 模組不持有 `runtime`、`eligibility`、`inputs` 或 `executions`，無法獨立發動
+任何查詢。
+
+| 投影欄位 | 來源與限制 |
+| --- | --- |
+| `decision_id`、`purpose` | 呼叫端既有輸入的原樣回顯，非新查詢 |
+| `unavailable` | 原樣回傳 `ExecutionOutcome.unavailable`（`no_provider`／`access_denied`／`provider_unavailable`／`no_source`／`invalid_source`／`None`） |
+| `adoption_status`、`execution_status`、`report_id`、`reported_at`、`reported_execution_at` | 會員自述群組，僅 `purpose="service"` 時由既有 `evaluate_execution` 填入；`internal_business_analysis` 時維持 `unknown`／`None`，與可信成交互不推導 |
+| `verified_execution`、`source_kind`、`observed_at`、`period_start`、`period_end`、`currency`、`method`、`gaps`、`net_profit_minor`、`change_minor` | 可信成交群組，取自 `ExecutionOutcome.current`（`AssessedRevision`／`ExecutionRevision.period`）；`current` 為 `None`（無資料或拒用）時全數留白，`gaps` 非空時 `net_profit_minor` 恆為 `None` |
+| `version`、`previous_version`、`correction_reason` | 取自當前版本的 `evidence.version`／`evidence.correction_reason`；`previous_version` 僅在版號 > 1 時填入版號減一，不額外查詢歷史列表 |
+| `evidence_ref` | 當前版本既有的 `evidence_sha256` 內容雜湊參照，不序列化原始對帳單、`fills`、`target` 或 `access` |
+
+未輸出：`target`（含 tenant／member／customer／contract／portfolio／授權／Profile／權益／來源等內部參照）、
+`access`（存取證明物件）、`revisions` 原始列表與逐筆 `fills`。驗證見
+[`tests/modules/member_portfolio/ux5-execution-view.md`](../../../../tests/modules/member_portfolio/ux5-execution-view.md)：
+樸素 `dataclasses.asdict(outcome)` 會洩漏上述內部識別碼與原始成交，本投影逐案確認輸出鍵集合固定且不含這些值。
+
+本投影仍未接 HTTP、OpenAPI 或任何 UI；`contracts_entitlements/plugin.py` 組裝 M02 時未注入
+`executions`，`http.py` 無對應路由。待第 1 點的 API steward 公開契約核定後，才建議由該路由直接
+呼叫 `execution_outcome_view` 取代自行重新投影。
