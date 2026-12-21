@@ -86,3 +86,26 @@ ROLLBACK;
 ```
 
 5. 在隔離庫照[恢復驗證](../tests/modules/compliance/ux5-compliance-migration.md)確認同鍵查原、重播、撤權及跨租戶拒絕。正式接線沿用 DEV-12 repository 及交易內稽核鏈，合成附件只可用於測試。舊版虛擬資料不自動匯入。未提交時先 ROLLBACK，核清原因後從乾淨 0005 重試。提交後停寫並保留所有證據，優先前向修補。需要還原時依第 3 節在隔離庫核對每個租戶及聚合版號、原收據指紋、事件與稽核唯一關聯、備份後增量及附件版本。未確認的命令先查原，禁止切回空白記憶體、自動重送或重播外部副作用。
+
+## 9. UC-20 0007
+
+1. 暫停稽核寫入，取得第 2 節的互斥鎖並備份資料庫及被引用的物件版本。驗證 0001–0006 的歷史及 checksum。新庫順序執行所有編號檔案。已登錄 0007 且 checksum 一致時由 runner 跳過，歷史不全或 checksum 不符時停止。
+2. 乾淨 0006 庫先確認下列查詢首欄存在、次欄為 NULL，再執行一次 [0007](migrations/0007_audit.sql)。缺少 0006 標記、已有空 namespace、任一代提案或重跑都會得到 SQLSTATE 55000。保留原結構及資料，交資料 steward 按租戶與計畫核對唯一鍵、筆數、版本、收據和物件歸屬。本版沒有自動轉換。禁止刪表、改名繞過檢查或從現況補造舊鎖樣證明。
+
+```sql
+SELECT to_regclass('compliance.command_revision'), to_regnamespace('internal_audit');
+```
+
+3. 單一交易建立八張空表，無資料回填。外鍵將在 core.tenant、core.actor、core.object_asset 取得 SHARE ROW EXCLUSIVE 鎖，須協調其他模組的寫入。先用合成資料量測等鎖、WAL 和複寫延遲。單次等鎖上限 5 秒、單一敘述上限 120 秒。總持鎖時間受維護窗限制，由 runner 逾時取消並回滾。
+4. 放行前比對既有物件版本、稽核及 outbox 與備份一致。確認新表空白且只有 M14 有 schema USAGE、八表 SELECT、INSERT 及 plan UPDATE。以受控帳號在正常 PostgreSQL 執行下列查詢，應有八列且每列三個布林值均為 true。另以[模組測試](../tests/modules/audit/ux5-audit-migration.md)核對指派、撤權、獨立複查、同鍵重播及提交失敗。
+
+```sql
+BEGIN;
+SET LOCAL ROLE longhao_m14;
+SELECT relname, relrowsecurity, relforcerowsecurity, row_security_active(oid)
+FROM pg_class WHERE relnamespace='internal_audit'::regnamespace AND relkind='r'
+ORDER BY relname;
+ROLLBACK;
+```
+
+5. 提交前失敗先 ROLLBACK，核清原因後從乾淨 0006 重試。提交後先停寫及保全，優先前向修補。若需還原，依第 3 節在隔離庫比對每個租戶及計畫的版本物件、原收據指紋、事件與稽核，逐筆核對選樣排名、擷取順序、封包及原件摘要和備份後增量。缺件時停止該範圍服務，不以記憶體補寫。不確定提交結果時先查原收據，禁止盲目重送。未引用的預寫物件依[儲存契約](proposals/ux-v5/audit/runtime-storage-contract.md)隔離保全。

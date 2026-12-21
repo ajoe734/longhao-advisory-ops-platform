@@ -12,6 +12,7 @@
 | [migrations/0004_database_roles.sql](migrations/0004_database_roles.sql) | NOLOGIN 模組能力角色及明確 read dependencies |
 | [migrations/0005_aml_cft.sql](migrations/0005_aml_cft.sql) | M04 查核、申請歷史、受限申報與回執、摘要及稽核鏈。已納入 M04/001、002 和 filing-lifecycle 提案，禁止再次套用 |
 | [migrations/0006_compliance.sql](migrations/0006_compliance.sql) | M14 UC-18 素材及制度的命令版本、收據／稽核／事件關聯與模組授權。已有 compliance schema 時停止 |
+| [migrations/0007_audit.sql](migrations/0007_audit.sql) | M14 UC-20 計畫、抽樣、原件與底稿。已有 internal_audit schema 時停止，禁止重套提案 |
 | [catalog.json](catalog.json) | 機器可讀的表與逐欄規格 |
 | [data-dictionary.md](data-dictionary.md) | 模組 ownership、用途、PII 分級、保存分類、逐欄資料字典 |
 | [seeds/001_synthetic.sql](seeds/001_synthetic.sql) | 僅開發／測試用合成案例，不含真客戶或真憑證 |
@@ -99,6 +100,12 @@ OpenAPI 是對外契約，資料表是內部持久化模型，以下差異必須
 
 ## M14 法遵命令與查原
 
-新建庫只依序執行 0001–0006。乾淨 0005 庫依[升級程序](migration-operations.md#8-uc-18-0006)執行 0006 一次。請勿載入法遵提案或另補授權。`longhao_m14` 對新 schema 只有 USAGE，對 `compliance.command_revision` 只有 SELECT、INSERT。稽核鏈由平台在同一交易取得前筆摘要，模組沒有整表讀取權。
+乾淨 0005 庫依[升級程序](migration-operations.md#8-uc-18-0006)執行 0006 一次。請勿載入法遵提案或另補授權。`longhao_m14` 對新 schema 只有 USAGE，對 `compliance.command_revision` 只有 SELECT、INSERT。稽核鏈由平台在同一交易取得前筆摘要，模組沒有整表讀取權。
 
-`python3 database/tools/build_schema.py` 從 0006 讀取欄位、複合鍵、檢查條件及素材分頁索引，更新 catalog 1.2.0 和資料字典。驗證器與法遵測試共用編號清單。一般 server 另確認切到 M14 後 RLS 生效。合成帳號的讀寫隔離、競爭、故障回滾及重啟後查原由 [UC-18 模組測試](../tests/modules/compliance/ux5-compliance-migration.md)驗證。正式保存、附件來源與公司核定仍依[持久化契約](proposals/ux-v5/compliance/persistence-contract.md)接管。
+`python3 database/tools/build_schema.py` 從 0006 讀取欄位、複合鍵、檢查條件及素材分頁索引，更新 catalog 和資料字典。驗證器與法遵測試共用編號清單。一般 server 另確認切到 M14 後 RLS 生效。合成帳號的讀寫隔離、競爭、故障回滾及重啟後查原由 [UC-18 模組測試](../tests/modules/compliance/ux5-compliance-migration.md)驗證。正式保存、附件來源與公司核定仍依[持久化契約](proposals/ux-v5/compliance/persistence-contract.md)接管。
+
+## M14 稽核與鎖樣
+
+新庫依序執行 0001–0007，乾淨 0006 庫依[升級程序](migration-operations.md#9-uc-20-0007)只執行 0007。八表均強制租戶 RLS。`longhao_m14` 只有 schema USAGE、八表 SELECT 與 INSERT，以及 plan 的 UPDATE。計畫版次由資料庫遞增，核定範圍、原件、紀錄、母體、排名、擷取及鎖樣只可追加。不得另外載入稽核 SQL 或補授權。
+
+產生器從 0007 取得欄位、鍵、約束與索引，納入 catalog 和字典 1.3.0。驗證器離線核對權限和結構，一般 PostgreSQL 另切換 M14 核對八表實際 RLS。跨程序重播與隔離結果見[稽核驗證紀錄](../tests/modules/audit/ux5-audit-migration.md)。[儲存契約](proposals/ux-v5/audit/runtime-storage-contract.md)列出物件、身分、來源、共用稽核鏈及政策的接線責任。
