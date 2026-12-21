@@ -29,3 +29,22 @@
 [consumer.py](../../../workers/tasks/kyc_suitability/consumer.py) 的 consume 及 [tasks.py](../../../workers/tasks/kyc_suitability/tasks.py) 的三個 worker 使用 atomic/read，原本的 InMemoryRepository 型別註記未作執行期限制。傳入排程綁定的 TenantRepository 即可，無需變動 worker 檔案。[automation.py](../../../apps/api/src/modules/kyc_suitability/automation.py) 同樣以 atomic 保存建議與覆核。RepositoryApplicationGateway 仍是合成投影。SyntheticMatchingInputs、SyntheticWorld、ModuleFacts 與合成訂閱入口依原世界讀取，非合成 M03 不註冊合成世界。正式接線使用同一 host repository 與 runtime.m03_matching，沒有額外讀寫副本。
 
 受信註冊入口不會自動提供正式租戶、簽署、客戶對照、政策、金鑰、資料來源或 broker。資料轉換、正式環境吞吐量、保護提供者及審計整合仍待資料及平台 steward 驗證。未建立產品開發伺服器、瀏覽器伺服器、Docker Compose 或外部整合。
+
+## 可重跑命令與實際結果
+
+Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、Node 22.23.5。Python 命令使用 `export PYTHONPATH=.:apps/api/src`。最後回歸從 5586aa9a 開始，1e242b3f 只新增兩份說明，之後只補本節。同一測試重跑不累計。pytest 會提示 Starlette TestClient 的 httpx 棄用警告。
+
+| 命令 | 實跑與退出碼 |
+| --- | --- |
+| `python3 -m pytest -qs tests/modules/matching/test_ux5_persistent_composition.py --tb=short` | 起始探針 2b1cafd6，1 通過、3 失敗、0 略過，退出 1。test/dev 缺宿主未拒，production 原先拒絕假件，錯誤未指明宿主。5abc9fc1 同四例全過，退出 0 |
+| `python3 -m pytest -q tests/modules/matching/test_ux5_persistent_composition.py -k original_kyc --tb=short` | 0da6de11 加新反例 1 失敗，退出 1。c73b024a 1 通過，退出 0。各排除 10 例 |
+| `python3 -m pytest -q tests/modules/matching --tb=short -rs` | 57 通過、0 失敗、8 略過，退出 0。P 的 8 例僅在 hosted GitHub Actions 建立隔離 PG16+ Unix socket，執行既有 migration 與本提案，無 PG 執行檔時 hosted 直接失敗 |
+| `python3 -m pytest -q tests/modules/kyc_suitability --tb=short` | 34 通過、0 失敗、0 略過，退出 0 |
+| `node --test tests/modules/matching/*.test.mjs` | 95 通過、0 失敗、0 略過，退出 0。記憶體建置與 DOM 回歸，無實機驗收 |
+| `python3 scripts/validate_contracts.py` | 240 operations、407 schemas、64 events、447 正例、475 負例，退出 0 |
+| `python3 scripts/validate_sql.py` | 核心 9 份、2712 statements，退出 0。另以 `python3 -c 'from pglast import parse_sql; print(len(parse_sql(open("database/proposals/ux-v5/matching/persistence.sql").read())))'` 解析提案 8 statements，退出 0 |
+| `python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py`、`python3 -m longhao_platform.main --check` | 各退出 0。文件 224 案追蹤，公開倉庫定向檢查 2028 檔，合成環境 14 模組載入、0 broken |
+| `git diff --check f4b85534...HEAD`、比對本卡 write_scopes 與 git diff --name-only、檢查兩份文件相對連結 | 各退出 0，10 個准入路徑一致、19 個連結有效 |
+| `python3 -m pytest -q qa/test_ux_v4_matching.py qa/test_platform_runtime.py qa/test_synthetic_world.py --tb=short` | 35 通過、0 失敗、0 略過，退出 0，含匹配 8 例 |
+
+最初一次將 tests/modules/kyc_suitability 與 qa/test_ux_v4_matching.py 放在同一 pytest 程序，兩邊的 conftest 名稱衝突，收集錯誤 2 件、退出 2。依既有 CI 分開執行後如表。Hosted 要確認 P 所有案例、實際 runner PostgreSQL 版本及 65 項 matching 測試結果。獨立的 database-runtime-and-isolation job 只檢查共用資料庫，無法單獨證明此提案。
