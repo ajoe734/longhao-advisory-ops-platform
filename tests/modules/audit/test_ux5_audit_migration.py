@@ -132,6 +132,18 @@ def test_verifier_detects_missing_runtime_privilege(offline):
             AUDIT_SCHEMA_SQL, refusal="unexpected UC-20 grants on internal_audit.sample_lock")
 
 
+@pytest.mark.parametrize("change", [
+    "ALTER POLICY tenant_isolation ON internal_audit.sample USING (false)",
+    "ALTER POLICY tenant_isolation ON internal_audit.sample WITH CHECK (false)",
+    "ALTER POLICY tenant_isolation ON internal_audit.sample TO longhao_m10",
+    "CREATE POLICY extra_filter ON internal_audit.sample AS RESTRICTIVE FOR SELECT USING (false)",
+], ids=["read-filter", "write-filter", "wrong-role", "extra-policy"])
+def test_verifier_detects_tenant_policy_drift(offline, change):
+    # FORCE and non-null predicates alone don't ensure M14 can use the tenant's rows.
+    offline(*(path.read_text() for path in numbered_migrations()))
+    offline(change + ";", AUDIT_SCHEMA_SQL, refusal="missing UC-20 tenant isolation on internal_audit.sample")
+
+
 @pytest.mark.parametrize("table, trigger", [
     ("population", "initial_selection"),
     ("record", "bound_seal"),
