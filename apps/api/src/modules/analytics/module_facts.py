@@ -10,8 +10,9 @@ from uuid import UUID
 
 from longhao_platform.types import Principal
 
+from .cost_statement_port import CostStatementPort, SyntheticWorldCostStatementPort, matches
 from .domain import (
-    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, CostStatement, Dataset, EconomyInput, Evidence, LedgerRow,
+    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, Dataset, EconomyInput, Evidence, LedgerRow,
     Period, Sample, local_date_time,
 )
 
@@ -202,9 +203,14 @@ def _renewal_replay(state, tenant, original, row):
 
 
 class ModuleFacts:
-    def __init__(self, world: Callable[[], Any], store=None):
+    def __init__(self, world: Callable[[], Any], store=None, cost_statement_source: CostStatementPort | None = None):
         self.store = store
         self.world = world
+        # No production M14 cost-statement provider is wired in yet (see
+        # README.md). Callers that need one must inject it explicitly;
+        # the synthetic default here is the dev/test-only fallback and
+        # must never be treated as an authoritative source.
+        self.cost_statement_source = cost_statement_source or SyntheticWorldCostStatementPort(world)
 
     def _read(self, tenant, module, action):
         world = self.world()
@@ -691,15 +697,15 @@ class ModuleFacts:
         return Dataset("m09-original-lookup-v1", tuple(rows))
 
     def _statement(self, tenant, period):
-        world = self.world()
-        if world is None or world.tenant_id != tenant or "M14" not in world.modules:
+        # The injected port is the single read path: a missing or failing
+        # explicit source never falls back to the synthetic world registry.
+        # `matches` is the same tenant/period/cutoff/version gate regardless
+        # of which port supplied the candidate.
+        try:
+            statement = self.cost_statement_source.read(tenant, period)
+        except Exception:
             return None
-        statement = world.modules["M14"].services.get("analytics_cost_statement")
-        if (isinstance(statement, CostStatement) and statement.tenant == tenant
-                and (statement.start, statement.end) == (period.start, period.end)
-                and statement.version and statement.recorded_at <= period.as_of):
-            return statement
-        return None
+        return statement if matches(statement, tenant, period) else None
 
     @staticmethod
     def _unit_cost(state, tenant, period, statement):

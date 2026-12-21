@@ -19,7 +19,7 @@ UC-12、15、21 的入口為 `#/crm/funnel` 和 `#/finance/revenue`。以台北�
 
 ## 核算與修復證據
 
-- `module_data` 透過 SyntheticWorld 讀正式模組。三鏈測試使用合成 M02 公司承接及生效事件、M14 正式消費器、開票、付款回執、收入試算和覆核入帳。合成成本提供者只注入有租戶、期間、版本及有效服務清單的 CostStatement。該清冊尚無正式供應端，預設缺值。服務代碼 RESEARCH_ACCESS 在兩個合成目錄含義不同，僅依可辨認的固定報價映射。生產方案、成本動因、關帳及費率均待核定。
+- `module_data` 透過 SyntheticWorld 讀正式模組。三鏈測試使用合成 M02 公司承接及生效事件、M14 正式消費器、開票、付款回執、收入試算和覆核入帳。`ModuleFacts._statement` 讀 `cost_statement_port.py` 的 `CostStatementPort`，不再直接讀 SyntheticWorld 的 services 字典；未明確注入時預設綁定該檔的 `SyntheticWorldCostStatementPort`（唯一仍讀該字典的位置），只注入有租戶、期間、版本及有效服務清單的 CostStatement。`cost_statement_port.matches` 是唯一的租戶、期間、`as_of`、版本核對關卡，對任何來源一致套用；來源故障或核對失敗一律回傳未知，不回落該預設字典讀取。該清冊尚無正式供應端，正式 M14 供應端與宿主注入仍待後續卡片接線（見 `tests/modules/analytics/ux5-authoritative-cost-statement.md`）。服務代碼 RESEARCH_ACCESS 在兩個合成目錄含義不同，僅依可辨認的固定報價映射。生產方案、成本動因、關帳及費率均待核定。
 - 三鏈測試收現 109200，未稅認列 104000。研究 300.01 重送後仍只分攤一次，再計 AI 150、資料 90、人工 300、履約 60。按最大餘數分配至分，三鏈貢獻 842.85、33985.71、68271.43，合計 103099.99。錯租戶、缺服務戶、錯期間、缺認列或衝突單據均不計貢獻。
 - `mock_reconciliation` 是獨立的 2026 年 12 月固定資料，來源標記 MOCK。該例貢獻 4999.99，僅供核對演算法。
 - `9b3712d → a4b72ba` 的來源別名、不同金額、期間外重播與缺收入四例由失敗轉通過。M10 在獨立上游 c32b03e 的七筆指派由零筆待處理修為七筆，整合後經 HTTP 再驗。整合點 `4aab0c6 → 4a5f4d2` 的退款缺核准、稽核空白與重試重算三例轉通過。
