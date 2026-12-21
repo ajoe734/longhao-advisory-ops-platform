@@ -378,7 +378,10 @@ def test_standard_upgrade_renewal_and_annual_review_apply_separate_source_rules(
     assert renewal["reason"] == "assigned" and renewal["offer"]["code"] == "standard"
     m10._clock = lambda: ends - timedelta(days=20)
     annual = generate(s, "S06").body["decisions"][0]
-    assert annual["reason"] == "duplicate_open_opportunity"
+    assert annual["reason"] == ("annual_review_received" if hasattr(s.service("M13", "service"),
+                                                                 "receive_annual_review_due") else "annual_review_pending")
+    assert annual["opportunity_id"] is annual["owner_id"] is annual["offer"] is None
+    assert not generate(s, "S05").body["decisions"]
     assert annual["consent_evidence_id"] != renewal["consent_evidence_id"]
     seller = actor_for(s, renewal)
     current = call(s, seller, "GET", case_path(renewal))

@@ -1,13 +1,15 @@
 """Local UC-11 source feed and fixed offers. These values are synthetic only."""
 from __future__ import annotations
 
+from copy import copy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import NAMESPACE_URL, uuid5
 
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 
-from .source_policy import FixedOffer, RuleSettings, SOURCE_CONDITIONS, SourceRule, SourceSignal
+from .domain import ConflictError, DependencyUnavailableError, wire_time
+from .source_policy import AnnualObligation, FixedOffer, RuleSettings, SOURCE_CONDITIONS, SourceRule, SourceSignal
 
 
 SETTINGS = {
@@ -20,7 +22,8 @@ SETTINGS = {
     "S07": RuleSettings(7, 3, 1),
 }
 
-SYNTHETIC_REVIEW_NOTICE_DAYS = 30
+# Explicit synthetic contract terms, independent of the sales catalogue.
+SYNTHETIC_ANNUAL_TERMS = {"STANDARD_ADVISORY": 30, "GUIDED_ADVISORY": 30}
 
 OFFERS = {
     "online": FixedOffer("online", "offer-2026.11", "線上研究訂閱", "12000.00", "TWD", "year",
@@ -75,7 +78,14 @@ class SyntheticSourceInputs:
         if tenant_id != self.world.tenant_id:
             return ()
         feed = tuple(row for row in self.signal_records.values() if row.source == source)
-        if source not in {"S03", "S04", "S05", "S06"}:
+        if source == "S06":
+            return feed + tuple(SourceSignal(
+                synthetic_id(f"annual/{fact.cycle_id}/v{fact.version}"), source, fact.customer_id,
+                fact.due_at, "annual_review_due", "契約年度回顧", "合成履約訊號", "", "service_review",
+                None, False, 0, current_contract_id=fact.contract_id, current_entitlement_id=fact.entitlement_id,
+                service_ends_at=fact.valid_until, obligation=fact,
+            ) for fact in self._annual_terms(tenant_id))
+        if source not in {"S03", "S04", "S05"}:
             return feed
 
         def read(state):
@@ -87,13 +97,9 @@ class SyntheticSourceInputs:
                     continue
                 if (source == "S03" and level != "online") or (source == "S04" and level != "standard"):
                     continue
-                if source == "S06" and level == "online":
-                    continue
                 target = {"S03": "standard", "S04": "guided"}.get(source, level)
                 condition, _, purpose = SOURCE_CONDITIONS[source]
                 received_at = max(self.start, entitlement.valid_from)
-                if source == "S06":
-                    received_at = max(received_at, entitlement.valid_until - timedelta(days=SYNTHETIC_REVIEW_NOTICE_DAYS))
                 if source == "S05":
                     received_at = max(received_at, entitlement.valid_until - timedelta(days=SETTINGS[source].renewal_window_days))
                 result.append(SourceSignal(
@@ -105,6 +111,65 @@ class SyntheticSourceInputs:
             return tuple(result)
 
         return feed + (self._read("M02", read) or ())
+
+    def _annual_terms(self, tenant_id):
+        """Fixture only. Production must supply explicit M02 obligations and periods."""
+        def read(state):
+            facts = []
+            for (tenant, _), row in state.entitlements.items():
+                days = SYNTHETIC_ANNUAL_TERMS.get(row.feature_code)
+                if tenant != tenant_id or days is None or row.status != "active":
+                    continue
+                obligation = synthetic_id(f"review/{row.contract_service_id}")
+                cycle = synthetic_id(f"{obligation}/{wire_time(row.valid_from)}/{wire_time(row.valid_until)}")
+                facts.append(AnnualObligation(
+                    tenant, row.contract_id, obligation, cycle, 1, row.customer_id, row.contract_service_id,
+                    row.id, row.valid_from, row.valid_until, row.valid_until - timedelta(days=days),
+                ))
+            return facts
+
+        facts = self._read("M02", read)
+        if facts is None:
+            raise DependencyUnavailableError("annual source unavailable")
+        return facts
+
+    def lookup(self, tenant_id, contract_id, obligation_id, cycle_id):
+        from modules.service_cases.annual_review import AnnualReviewObligation
+
+        if tenant_id == self.world.tenant_id:
+            for fact in self._annual_terms(tenant_id):
+                if (fact.contract_id, fact.obligation_id, fact.cycle_id) == (contract_id, obligation_id, cycle_id):
+                    return AnnualReviewObligation(**vars(fact))
+        return None
+
+    def receive_annual_review_due(self, tenant_id, signal, at, correlation_id):
+        from modules.service_cases.domain import ActorContext, DomainError
+
+        service = self.world.service("M13", "service")
+        if tenant_id != self.world.tenant_id or not hasattr(service, "receive_annual_review_due"):
+            raise DependencyUnavailableError("M13 annual intake unavailable")
+        # Isolate the fixture clock and authority from concurrent M13 requests.
+        receiver = copy(service)
+        receiver._clock = lambda: at
+        if receiver.annual_review_source is None:
+            receiver.annual_review_source = self
+        fact = signal.obligation
+        context = ActorContext(tenant_id, synthetic_id("annual-relay"), frozenset(),
+                               frozenset({"annual_review:ingest"}), principal_type="service")
+        body = {"event_id": signal.id, "contract_id": fact.contract_id, "obligation_id": fact.obligation_id,
+                "cycle_id": fact.cycle_id, "due_at": wire_time(fact.due_at)}
+        try:
+            result = receiver.receive_annual_review_due(
+                context, body, expected_version=fact.version, idempotency_key=f"annual-{signal.id}",
+                correlation_id=correlation_id,
+            )
+        except DomainError as exc:
+            if exc.status in (409, 412, 422):
+                raise ConflictError("annual intake rejected", code=exc.code) from exc
+            raise DependencyUnavailableError("M13 intake unavailable") from exc
+        if result.status not in (200, 201):
+            raise DependencyUnavailableError("M13 intake unconfirmed")
+        return result.data
 
     def offer(self, tenant_id, code, at):
         return OFFERS.get(code) if tenant_id == self.world.tenant_id else None
