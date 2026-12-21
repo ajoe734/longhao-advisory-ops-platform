@@ -111,6 +111,7 @@ for (const [state, role, reason] of [
   test(state.kind + " blocks mouse, Enter and Space even after focus, and only offers reload", t => {
     const { render, calls } = mount(t);
     render(ready());
+    act(() => review().click());
     confirm().focus();
     assert.equal(document.activeElement, confirm());
     render(state);
@@ -226,6 +227,7 @@ test("denied, processing, loading and empty never retain the sign control or pre
     { kind: "loading" }, { kind: "empty", message: "沒有版本" },
   ]) {
     render(ready());
+    act(() => review().click());
     const old = confirm();
     render(state);
     assert.equal(confirm(), undefined);
@@ -251,7 +253,10 @@ test("a conflict does not attach a previous report's review to an unrelated read
   const { render, calls } = mount(t);
   render(conflict());
   render(ready({ report_id: crypto.randomUUID(), id: crypto.randomUUID() }));
-  assert.equal(review(), null);
+  assert.equal(review().checked, false);
+  assert.doesNotMatch(review().labels[0].textContent, /重新檢視/);
+  assertBlocked(calls, /已檢視/);
+  act(() => review().click());
   assert.equal(confirm().disabled, false);
   assert.deepEqual(calls, { sign: 0, reload: 0 });
 });
@@ -260,7 +265,9 @@ for (const key of ["click", "Enter", " "]) {
   test("normal ready accepts one explicit " + (key === " " ? "Space" : key), t => {
     const { render, calls } = mount(t);
     render(ready());
-    assert.equal(review(), null);
+    assert.equal(review().checked, false);
+    assertBlocked(calls, /已檢視/);
+    act(() => review().click());
     assert.equal(confirm().disabled, false);
     assert.equal(confirm().hasAttribute("title"), false);
     if (key === "click") act(() => confirm().click());
