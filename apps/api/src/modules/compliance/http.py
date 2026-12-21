@@ -2,34 +2,23 @@
 from __future__ import annotations
 
 import re
-from functools import lru_cache
 from uuid import UUID, uuid5
 
-import yaml
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
-from jsonschema import Draft202012Validator, FormatChecker
+from starlette.concurrency import run_in_threadpool
 
-from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Command, PlatformError, Principal, Request as PlatformRequest
 
+from .repository import ComplianceConfig
 from .service import (
-    COMMAND_ACTORS, CREATE, DECIDE, GATE_READER, MATERIAL, MATERIAL_COMMANDS, POLICY, POLICY_COMMANDS,
-    POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USE, ComplianceService,
+    ALL_COMMANDS, COMMAND_ACTORS, CREATE, DECIDE, GATE_READER, MATERIAL, POLICY, POLICY_COMMANDS,
+    POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USE, ComplianceService, command_payload, response_status,
 )
 
 _MATERIAL_NAMESPACE = UUID("3243ebd8-dc8b-4f27-a792-0326e2dafcb3")
 _ETAG = re.compile(r'^"([1-9][0-9]{0,17})"$')
-_COMMAND_SCHEMAS = {
-    CREATE: "ComplianceMaterialDraft",
-    REVISE: "ComplianceMaterialDraft",
-    SUBMIT: "ComplianceMaterialTarget",
-    DECIDE: "ComplianceMaterialDecision",
-    USE: "ComplianceMaterialUseRequest",
-    PROPOSE: "CompliancePolicyProposal",
-    POLICY_DECIDE: "CompliancePolicyDecision",
-}
 _LOOKUP_FIELDS = {"operation", "aggregate_id", "expected_version", "idempotency_key", "payload"}
 
 
@@ -49,36 +38,11 @@ class SyntheticEvidencePort:
         return {"asset_id": key, "sha256": asset.sha256, "label": asset.label}, asset.content
 
 
-@lru_cache(maxsize=1)
-def _components() -> dict:
-    return yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))["components"]
-
-
-@lru_cache
-def _validator(schema_name: str) -> Draft202012Validator:
-    return Draft202012Validator(
-        {"$ref": f"#/components/schemas/{schema_name}", "components": _components()},
-        format_checker=FormatChecker(),
-    )
-
-
 async def _json(request: Request) -> object:
     try:
         return await request.json()
     except (ValueError, RecursionError) as exc:
         raise PlatformError(400, "COMPLIANCE_INVALID_JSON") from exc
-
-
-def _command_payload(name: str, value: object) -> dict:
-    # The receipt fingerprint covers the command after validation and trimming.
-    error = next(_validator(_COMMAND_SCHEMAS[name]).iter_errors(value), None)
-    if error is not None:
-        field = ".".join(map(str, error.absolute_path)) or "$"
-        raise PlatformError(422, "COMPLIANCE_INVALID_REQUEST", f"欄位 {field} 未符合契約。")
-    fields = {key: item.strip() if isinstance(item, str) else item for key, item in value.items()}
-    if any(item == "" for item in fields.values()):
-        raise PlatformError(422, "COMPLIANCE_REQUIRED_TEXT")
-    return fields
 
 
 def _expected(request: Request) -> int:
@@ -109,7 +73,10 @@ def _read_response(body: dict, actor: Principal) -> JSONResponse:
 
 def register(runtime) -> None:
     router = APIRouter(prefix="/compliance", tags=["M14"])
-    service = ComplianceService(runtime, SyntheticEvidencePort(existing_world(runtime)))
+    service = None
+    if runtime.config.synthetic_providers or isinstance(runtime.config, ComplianceConfig):
+        evidence = SyntheticEvidencePort(existing_world(runtime)) if runtime.config.synthetic_providers else None
+        service = ComplianceService(runtime, evidence)
 
     def principal(request: Request, roles=READERS, *, actor_type="human"):
         actor = runtime.authenticator.authenticate(
@@ -118,11 +85,13 @@ def register(runtime) -> None:
         runtime.require_roles(actor, roles)
         if actor.actor_type != actor_type:
             raise PlatformError(403, "COMPLIANCE_PRINCIPAL_TYPE_DENIED")
+        if actor_type == "human" and service is None:
+            raise PlatformError(503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
         return actor
 
-    async def mutate(request, name, *, material_id=None, status=200):
+    async def mutate(request, name, *, material_id=None):
         is_policy = name in POLICY_COMMANDS
-        actor = principal(request, (POLICY_COMMANDS if is_policy else MATERIAL_COMMANDS)[name])
+        actor = principal(request, ALL_COMMANDS[name])
         if not runtime.config.synthetic_providers:
             raise PlatformError(503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
         key = request.headers.get("idempotency-key", "")
@@ -134,19 +103,12 @@ def register(runtime) -> None:
             expected = _expected(request) - 1
         else:
             aggregate_id = material_id
-            if runtime.store.aggregate(actor.tenant_id, MATERIAL, aggregate_id) is None:
-                raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
             expected = _expected(request)
-        body = _command_payload(name, await _json(request))
+        body = await _json(request)
         cmd = Command(f"m14.{name}", POLICY if is_policy else MATERIAL, aggregate_id, expected, key,
                       body, UUID(request.state.correlation_id))
-        try:
-            result = runtime.commands.execute(cmd, actor)
-        except PlatformError as exc:
-            if exc.status == 403:
-                runtime.store.record_denial(cmd, actor, exc.code)
-            raise
-        return _response(dict(result.response), status, result.replayed)
+        result = await run_in_threadpool(service.execute, cmd, actor)
+        return _response(dict(result.response), response_status(cmd.name), result.replayed)
 
     @router.post("/command-receipts:lookup", operation_id="lookup_compliance_command_receipt")
     async def lookup_receipt(request: Request):
@@ -156,16 +118,16 @@ def register(runtime) -> None:
             return {"kind": "unknown"}
         operation = proof["operation"]
         name = operation.removeprefix("m14.") if isinstance(operation, str) else None
-        if name not in _COMMAND_SCHEMAS:
+        if name not in ALL_COMMANDS:
             return {"kind": "unknown"}
         try:
-            payload = _command_payload(name, proof["payload"])
+            payload = command_payload(name, proof["payload"])
         except PlatformError as exc:
             if exc.status != 422:
                 raise
             return {"kind": "unknown"}
-        return service.lookup_command_receipt(
-            actor, operation=operation, aggregate_id=proof["aggregate_id"],
+        return await run_in_threadpool(
+            service.lookup_command_receipt, actor, operation=operation, aggregate_id=proof["aggregate_id"],
             expected_version=proof["expected_version"], idempotency_key=proof["idempotency_key"],
             payload=payload,
         )
@@ -177,7 +139,7 @@ def register(runtime) -> None:
 
     @router.post("/materials", status_code=201, operation_id=CREATE)
     async def create_material(request: Request):
-        return await mutate(request, CREATE, status=201)
+        return await mutate(request, CREATE)
 
     @router.get("/materials/{material_id}", operation_id="get_compliance_material")
     def get_material(request: Request, material_id: UUID):
@@ -186,7 +148,7 @@ def register(runtime) -> None:
 
     @router.post("/materials/{material_id}/versions", status_code=201, operation_id=REVISE)
     async def revise_material(request: Request, material_id: UUID):
-        return await mutate(request, REVISE, material_id=material_id, status=201)
+        return await mutate(request, REVISE, material_id=material_id)
 
     @router.post("/materials/{material_id}/submissions", operation_id=SUBMIT)
     async def submit_material(request: Request, material_id: UUID):
@@ -198,7 +160,7 @@ def register(runtime) -> None:
 
     @router.post("/materials/{material_id}/uses", status_code=201, operation_id=USE)
     async def record_use(request: Request, material_id: UUID):
-        return await mutate(request, USE, material_id=material_id, status=201)
+        return await mutate(request, USE, material_id=material_id)
 
     @router.get("/policies", operation_id="get_compliance_policies")
     def get_policies(request: Request):
@@ -207,7 +169,7 @@ def register(runtime) -> None:
 
     @router.post("/policies/versions", status_code=201, operation_id=PROPOSE)
     async def propose_policy(request: Request):
-        return await mutate(request, PROPOSE, status=201)
+        return await mutate(request, PROPOSE)
 
     @router.post("/policies/decisions", operation_id=POLICY_DECIDE)
     async def decide_policy(request: Request):
