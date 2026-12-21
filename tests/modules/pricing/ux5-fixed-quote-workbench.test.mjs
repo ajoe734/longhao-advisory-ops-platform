@@ -652,7 +652,7 @@ test("same-version duplicate receipt permits a fresh original once and keeps bot
   const located = [];
   const props = { onLocateOriginal: key => located.push(key) };
   const fresh = { ...adapter, work: { ...adapter.work, evidence_id: "new-accepted" } };
-  const ui = await mount(t, adapter, written("awaiting_customer", { version: 4 }), written("accepted", { version: 4 }));
+  const ui = await mount(t, adapter, written("awaiting_customer", { version: 4 }), written("accepted"));
   await ui.render(adapter, props);
   await ui.click("核對並登錄回執");
   assert.match(ui.text(), /狀態版 4.*待客戶決定/);
@@ -660,11 +660,16 @@ test("same-version duplicate receipt permits a fresh original once and keeps bot
   assert.deepEqual(located, [id]);
   await ui.render(adapter, props);
   assert.ok(!ui.button("核對並登錄回執"));
+  await ui.render({ ...fresh, work: { ...fresh.work, document: { ...terms, service_scope: "另一份服務" } } }, props);
+  assert.ok(!ui.button("核對並登錄回執"));
   await ui.render(fresh, props);
   assert.equal(ui.posts().length, 1);
-  await ui.click("核對並登錄回執");
+  const submit = ui.button("核對並登錄回執");
+  assert.ok(submit && !submit.disabled);
+  await act(async () => { submit.click(); submit.click(); });
   assert.match(ui.text(), /收到接受回執/);
-  for (const source of [fresh, adapter, fresh]) {
+  const updated = { ...head, version: 5, etag: '"5"' };
+  for (const source of [fresh, adapter, { ...adapter, current: updated }, { ...fresh, current: updated }]) {
     await ui.render(undefined);
     await ui.render(source, props);
     assert.ok(!ui.button("核對並登錄回執"));
@@ -675,6 +680,48 @@ test("same-version duplicate receipt permits a fresh original once and keeps bot
   assert.deepEqual(ui.posts().map(c => c.headers["if-match"]), ['"4"', '"4"']);
   assert.notEqual(ui.posts()[0].headers["idempotency-key"], ui.posts()[1].headers["idempotency-key"]);
 });
+
+test("same-version duplicate receipts cannot be resubmitted by alternating earlier originals", async t => {
+  const props = { onLocateOriginal() {} };
+  const second = { ...adapter, work: { ...adapter.work, evidence_id: "previously-delivered" } };
+  const ui = await mount(t, adapter, written("awaiting_customer", { version: 4 }), written("awaiting_customer", { version: 4 }));
+  for (const source of [adapter, second]) {
+    await ui.render(source, props);
+    await ui.click("核對並登錄回執");
+    await ui.click("查詢原筆");
+  }
+  await ui.render(adapter, props);
+  assert.ok(!ui.button("核對並登錄回執"));
+  assert.equal(ui.posts().length, 2);
+});
+
+for (const [name, reply] of [
+  ["uncertain write", problem(503, "QUOTE_PERSISTENCE_UNAVAILABLE")],
+  ["unresolved outcome", written("unknown", { version: 4 })],
+  ["stale head", written("awaiting_customer")],
+  ["replay", written("awaiting_customer", { version: 4 }, true)],
+  ["expired", written("expired", { version: 4 })],
+]) {
+  test("receipt switch during pending and after " + name + " cannot dispatch a second request", async t => {
+    let release;
+    const props = { onLocateOriginal() {} };
+    const fresh = { ...adapter, work: { ...adapter.work, evidence_id: "new-accepted" } };
+    const ui = await mount(t, adapter, () => new Promise(resolve => { release = resolve; }));
+    await ui.render(adapter, props);
+    await ui.click("核對並登錄回執");
+    await ui.render(fresh, props);
+    assert.match(ui.text(), /處理中/);
+    assert.ok(!ui.button("核對並登錄回執"));
+    await act(async () => release(reply));
+    await ui.click("查詢原筆");
+    for (const source of [adapter, fresh]) {
+      await ui.render(source, props);
+      assert.ok(!ui.button("核對並登錄回執"));
+    }
+    assert.equal(ui.confirmations.length, 1);
+    assert.equal(ui.posts().length, 1);
+  });
+}
 
 test("a different decision in a successful response needs verification, never infers consent", async t => {
   const ui = await mount(t, checker, internal(), written("accepted"));
