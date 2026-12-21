@@ -314,6 +314,7 @@ def test_unanswered_reschedule_completion_and_cost_use_one_original(
     unanswered = change(service, agent, case, current["version"], "no_response", notice_id=RECEIPT_EVIDENCE)
     assert unanswered.data["case_state"] == "waiting_customer"
     assert not service.list_service_fulfillments(agent, case).data["items"]
+    assert "resolve_service_case" not in service.get_service_case(analyst, case).data["allowed_actions"]
     with pytest.raises(ConflictError, match="pending"):
         service.resolve_service_case(analyst, case, {
             "resolution_code": "fixed", "resolution_summary": "未完成", "customer_notice_evidence_id": RECEIPT_EVIDENCE,
@@ -338,6 +339,11 @@ def test_unanswered_reschedule_completion_and_cost_use_one_original(
     replay = service.record_service_fulfillment(analyst, case, work, **params)
     assert replay.idempotency_replayed and replay.data == done.data
     finished = service.get_annual_review(agent, case).data
+    with pytest.raises(ConflictError):
+        service.resolve_service_case(analyst, case, {
+            "resolution_code": "fixed", "resolution_summary": "不能重用先前邀約通知",
+            "customer_notice_evidence_id": RECEIPT_EVIDENCE,
+        }, expected_version=finished["version"], idempotency_key="reuse-earlier-notice")
     assert finished["initial_due_at"] == body["due_at"] and finished["status"] == "completed"
     assert [h["action"] for h in finished["history"]] == ["scheduled", "no_response", "rescheduled", "completed"]
     assert [h["appointment_at"] for h in finished["history"]] == [first, first, second, second]
@@ -425,3 +431,139 @@ def test_explicit_decline_reopen_and_new_service_instance(assigned, m13, agent):
     assert [step["action"] for step in again.data["history"]] == ["declined", "rescheduled"]
     state = service.repository.snapshot()
     assert len(state.cases) == len(state.case_resolutions) == 1 and not state.fulfillments
+
+
+def test_composed_m13_without_sales_inputs_and_zero_sales_effects(monkeypatch):
+    from datetime import datetime
+
+    from fastapi.testclient import TestClient
+    from longhao_platform import synthetic_seed as seed
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_world import existing_world
+    from modules.service_cases.domain import utc_now
+    from tests.modules.service_cases.test_ux5_cost_composition import staff_context
+
+    monkeypatch.setenv("LONGHAO_M10_STATE_PATH", "")
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
+    runtime.annual_review_source = Obligations()
+    runtime.review_availability = Availability()
+    runtime.discover_modules()
+    world = existing_world(runtime)
+    with TestClient(create_app(runtime)) as client:
+        s = seed.Seeder(client, world)
+        monkeypatch.setattr(seed, "SERVICE_CODE", "STANDARD_ADVISORY")
+        profile = seed.onboard_customer(s, seed.seed_configuration(s), "member-a", "合成回顧會員", "+886900000101")
+        customer, tenant = profile["customer_id"], world.tenant_id
+        entitlement, = s.call("contract-operator", "GET", f"/customers/{customer}/entitlements").body["items"]
+        assert entitlement["state"] == "active" and entitlement["contract_id"] == profile["contract_id"]
+        fact = replace(new_fact(tenant, customer), contract_id=profile["contract_id"],
+                       contract_service_id=profile["contract_service_id"], entitlement_id=entitlement["id"],
+                       valid_from=datetime.fromisoformat(entitlement["valid_from"]),
+                       valid_until=datetime.fromisoformat(entitlement["valid_until"]), due_at=utc_now())
+        service = s.service("M13", "service")
+        agent = staff_context(runtime, "service-agent")
+        controller = M13Controller(service)
+        sales = s.service("M10", "service")
+        sales.source_inputs = None  # No offer or assignment roster.
+        before = sales.repository.snapshot()
+        financial = {module: world.modules[module].repository.snapshot() for module in ("M12", "M14")}
+        caller, body = relay(tenant), event(fact)
+        headers = {"If-Match": '"3"', "Idempotency-Key": "original-due-event"}
+        operation = "receive_annual_review_due"
+        rejected = controller.handle(operation, caller, body=body, headers=headers)
+        assert rejected.status == 409 and rejected.body["code"] == "annual_obligation_missing"
+        assert controller.handle(operation, agent, body=body, headers=headers).status == 403
+        assert controller.handle(operation, None, body=body, headers=headers).status == 401
+        manual_body = dict(manual(fact.contract_id, fact.contract_service_id), customer_id=customer)
+        s.call("service-agent", "POST", "/service-cases", manual_body, expect=(409,))
+        assert not service.repository.snapshot().cases
+        runtime.annual_review_source.rows[fact.key] = fact
+        opened = controller.handle(operation, caller, body=body, headers=headers)
+        assert opened.status == 201, opened.body
+        case = opened.body["case_id"]
+        path = {"case_id": case}
+        world.tick()
+        page = s.call("service-agent", "GET", "/service-cases?queue=advisory")
+        item, = page.body["items"]
+        assert item["id"] == case and item["linked_contract_id"] == fact.contract_id
+        assert item["service_origin"] == "annual_review" and item["state"] == "new"
+        assert not item["maintenance_owner_id"] and not item["assignee_id"]
+        s.call("service-agent", "POST", "/service-cases", manual_body, expect=(409,))
+        analyst_id = s.actor("analyst-signer")
+        assigned = s.call("service-agent", "POST", f"/service-cases/{case}/escalations", {
+            "target_queue": "analyst", "target_actor_id": analyst_id, "reason_code": "annual_review",
+            "due_at": wire_time(fact.due_at + timedelta(days=1)),
+            "minimum_necessary_context_asset_id": s.asset("合成年度回顧交接").asset_id,
+        }, etag=opened.headers["ETag"])
+        slot = fact.due_at + timedelta(hours=1)
+        runtime.review_availability.slots.add((tenant, case, analyst_id, slot))
+        schedule = controller.handle("update_annual_review", agent, path=path,
+                                     body={"action": "scheduled", "appointment_at": wire_time(slot)},
+                                     headers={"If-Match": assigned.etag, "Idempotency-Key": "slot-command"})
+        assert schedule.status == 200
+        service._clock = lambda: slot
+        url = f"/service-cases/{case}/fulfillments"
+        for _ in range(2):
+            work = s.call("analyst-signer", "POST", url, completion(slot), etag=schedule.headers["ETag"],
+                          headers={"Idempotency-Key": "work-command"})
+        assert s.call("service-agent", "GET", url).body["items"] == [work.body]
+        finished = controller.handle("get_annual_review", agent, path=path)
+        assert finished.body["status"] == "completed"
+        replay = controller.handle(operation, caller, body=body, headers=headers)
+        assert replay.body == opened.body and replay.headers["Idempotency-Replayed"] == "true"
+        assert receive(service, relay(tenant), event(fact)).data["case_id"] == case
+        world.tick()
+        assert not world.failures and not world.status()["pending_retries"]
+        after = sales.repository.snapshot()
+        assert (tenant, case) in after.support_cases
+        for field in ("opportunities", "source_assignments", "source_generations", "source_decisions",
+                      "source_signal_receipts", "conversions", "outbox"):
+            assert getattr(after, field) == getattr(before, field), field
+        for module, original in financial.items():
+            assert world.modules[module].repository.snapshot() == original
+        state = service.repository.snapshot()
+        assert len(state.cases) == len(state.fulfillments) == 1
+        assert not state.jobs and not state.response_dispatches
+        assert [e.event_type for e in state.outbox.values()] == [
+            "support.case_opened", "support.case_escalated", "support.service_fulfilled",
+        ]
+
+
+def test_authoritative_date_correction_keeps_original_slot_and_cost_line(assigned, agent):
+    service, fact, caller, body, case, analyst = assigned
+    slot = wire_time(NOW + timedelta(hours=1))
+    scheduled = change(service, agent, case, 2, "scheduled", appointment_at=slot)
+    revised = replace(fact, due_at=NOW, version=4)
+    register(service, revised)
+    with pytest.raises(ConflictError, match="reconcile"):
+        change(service, agent, case, 3, "rescheduled", appointment_at=wire_time(NOW + timedelta(hours=2)), reason="改期")
+    with pytest.raises(ConflictError):
+        receive(service, caller, event(revised), "corrected-event", 4)
+    corrected = replace(revised, correction_reason="契約營運核對原約")
+    register(service, corrected)
+    notification = event(corrected)
+    receipt = receive(service, caller, notification, "corrected-event", 4)
+    assert receipt.status == 200 and receipt.data["case_id"] == case
+    assert receipt.data["initial_due_at"] == body["due_at"]
+    assert receive(service, caller, notification, "corrected-event", 4).idempotency_replayed
+    view = service.get_annual_review(analyst, case).data
+    assert view["version"] == 4 and view["initial_due_at"] == body["due_at"]
+    assert view["history"] == scheduled.data["history"]
+    assert view["corrections"] == [{"event_id": notification["event_id"], "source_version": 4,
+                                    "due_at": wire_time(NOW), "reason": "契約營運核對原約"}]
+    assert receive(service, caller, body).idempotency_replayed
+    register(service, fact)
+    with pytest.raises(ConflictError):
+        receive(service, relay(), event(fact))
+    wrong = replace(corrected, version=5, entitlement_id=str(uuid4()))
+    register(service, wrong)
+    with pytest.raises(ConflictError):
+        receive(service, relay(), event(wrong), version=5)
+    register(service, corrected)
+    again = change(service, agent, case, 4, "rescheduled", appointment_at=wire_time(NOW + timedelta(hours=2)), reason="改期")
+    assert again.data["corrections"] == view["corrections"]
+    state = service.repository.snapshot()
+    assert len(state.cases) == 1 and len(state.outbox) == 2 and not state.fulfillments

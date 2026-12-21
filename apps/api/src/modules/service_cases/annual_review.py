@@ -22,6 +22,7 @@ class AnnualReviewObligation:
     valid_from: datetime
     valid_until: datetime
     due_at: datetime
+    correction_reason: str | None = None
 
     @property
     def key(self) -> tuple[str, str, str, str]:
