@@ -15,6 +15,8 @@ const labels: Record<LegendFlowRegistrationSummary["state"], string> = {
 type Props = {
   api: M01Api;
   identityKey: string;
+  session?: typeof fetch;
+  allowCorrectionFilter?: boolean;
   customerId?: string;
   onOpen: (row: LegendFlowRegistrationSummary) => void;
 };
@@ -22,23 +24,34 @@ type Props = {
 type Request = {
   filters: Pick<RegistrationQuery, "state" | "hasOpenCorrection">;
   cursors: string[];
+  focus?: string;
   restarted?: boolean;
   previous?: { api: M01Api; at: string; content: string };
 };
 
+// The App replaces authorizedFetch on every login. Only retain navigation
+// state for the return trip, never the rows or the operator's previous count.
+const returns = new WeakMap<typeof fetch, { scope: string; request: Request }>();
+
 // Remount before paint even when a new login reuses the same client.
 export function RegistrationQueue(props: Props) {
-  return <Queue key={JSON.stringify([props.identityKey, props.customerId])} {...props} />;
+  return <Queue key={JSON.stringify([props.identityKey, props.customerId, props.allowCorrectionFilter])} {...props} />;
 }
 
-function Queue({ api, customerId, onOpen }: Props) {
-  const [request, setRequest] = useState<Request>({ filters: {}, cursors: [] });
+function Queue({ api, identityKey, customerId, session, allowCorrectionFilter = true, onOpen }: Props) {
+  const scope = JSON.stringify([identityKey, customerId, allowCorrectionFilter]);
+  const [request, setRequest] = useState<Request | null>(() => {
+    const saved = session && returns.get(session);
+    return saved?.scope === scope ? saved.request : { filters: {}, cursors: [] };
+  });
   const [result, setResult] = useState<ViewState<RegistrationPage>>({ kind: "loading" });
-  const { filters, cursors, restarted } = request;
+  const { filters, cursors, restarted } = request ?? { filters: {}, cursors: [] };
   const cursor = cursors.at(-1);
 
   useLayoutEffect(() => {
+    if (!request) return;
     let current = true;
+    if (session) returns.delete(session);
     setResult({ kind: "loading" });
     const { filters, restarted } = request;
     api.listLegendFlowRegistrations({ ...filters, customerId, cursor }).then(page => {
@@ -49,17 +62,18 @@ function Queue({ api, customerId, onOpen }: Props) {
       if (failure.kind === "error" && failure.problem.status === 409 && !restarted) {
         setRequest({ filters, cursors: [], restarted: true });
       } else {
+        if (failure.kind === "denied") setRequest(null);
         setResult(failure);
       }
     });
     return () => { current = false; };
-  }, [api, customerId, request, cursor]);
+  }, [api, customerId, session, request, cursor]);
 
   const first = (next: Request["filters"]) => setRequest({ filters: next, cursors: [] });
   const go = (next: string[]) => setRequest({ filters, cursors: next });
   const page = result.kind === "ready" ? result.value : undefined;
   const next = page?.next_cursor;
-  const previous = request.previous?.api === api ? request.previous : undefined;
+  const previous = request?.previous?.api === api ? request.previous : undefined;
   const refresh = () => setRequest({
     filters, cursors: [],
     previous: page ? { api, at: localTime(page.as_of), content: `本頁 ${page.items.length} 筆` } : undefined,
@@ -74,12 +88,12 @@ function Queue({ api, customerId, onOpen }: Props) {
           {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>
-      <label>未結更正要求
+      {allowCorrectionFilter && <label>未結更正要求
         <select name="has_open_correction" value={String(filters.hasOpenCorrection ?? "")} onChange={event =>
           first({ ...filters, hasOpenCorrection: event.target.value === "" ? undefined : event.target.value === "true" })}>
           <option value="">不限</option><option value="true">有</option><option value="false">無</option>
         </select>
-      </label>
+      </label>}
       <button type="button" onClick={refresh}>更新清單</button>
     </div>
     {restarted && result.kind !== "denied" && <p role="status">收件清單已變更，已捨棄舊分頁並重新查詢首頁。</p>}
@@ -101,7 +115,10 @@ function Queue({ api, customerId, onOpen }: Props) {
             <td>{labels[row.state]}</td>
             <td>{row.has_open_correction === undefined ? "未提供" : row.has_open_correction ? "有" : "無"}</td>
             <td><button type="button" className="worklist-reload" aria-label={`開啟收件 ${row.id}`}
-              onClick={() => onOpen(row)}>開啟收件</button></td>
+              autoFocus={row.id === request?.focus} onClick={() => {
+                if (session) returns.set(session, { scope, request: { filters, cursors, focus: row.id } });
+                onOpen(row);
+              }}>開啟收件</button></td>
           </tr>)}</tbody>
         </table></div>
         <nav className="work-actions" aria-label="註冊收件分頁">
