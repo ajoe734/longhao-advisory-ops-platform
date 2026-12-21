@@ -440,7 +440,11 @@ class ResearchWorkbench:
         return {
             "id": version.id, "version": version.version, "version_number": version.version_number,
             "state": version.status, "created_at": wire_time(version.created_at),
-            "author_id": version.created_by, "change_summary": summary,
+            "author_id": version.created_by, "change_summary": provenance["summary"] if provenance else None,
+            **({"adoption": {
+                "risks": provenance["confirmation"]["risks"], "audience": provenance["confirmation"]["audience"],
+                "confirmed_at": provenance["confirmed_at"], "digest": provenance["adoption"]["digest"],
+            }} if provenance and "adoption" in provenance else {}),
             "report_content_sha256": version.report_content_sha256, "bundle_manifest_sha256": version.bundle_manifest_sha256,
             "publication_scope_pending": version.research_intake_only,
             "decision_scope": version.decision_scope,
