@@ -1,0 +1,102 @@
+diff --git a/apps/admin/src/features/commissions/PayoutPanel.tsx b/apps/admin/src/features/commissions/PayoutPanel.tsx
+index bd0bb486..feb9a4c9 100644
+--- a/apps/admin/src/features/commissions/PayoutPanel.tsx
++++ b/apps/admin/src/features/commissions/PayoutPanel.tsx
+@@ -1,4 +1,4 @@
+-import React, { FormEvent, useEffect, useState } from "react";
++import React, { FormEvent, useEffect, useRef, useState } from "react";
+ import type { M12Api } from "./api";
+ import { failedState, isAllowed, newIdempotencyKey } from "./viewState";
+ import type { PayoutBatch, ViewState } from "./types";
+@@ -9,13 +9,22 @@ interface CreateForm {
+   payrollMappingVersion: string;
+ }
+ 
++interface DecisionForm {
++  decision: "approve" | "reject";
++  reasonCode: string;
++  targetId: string;
++  targetVersion: number;
++}
++
+ const emptyCreate: CreateForm = { approvedRunIds: "", payoutPeriod: "", payrollMappingVersion: "" };
+ 
+ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?: string }) {
+   const [form, setForm] = useState<CreateForm>(emptyCreate);
+   const [batchId, setBatchId] = useState("");
+   const [batchState, setBatchState] = useState<ViewState<PayoutBatch>>({ kind: "empty", message: "尚未建立發放批次。試算結果不可付款；只有已核准批次能入批次。" });
+-  const [decisionForm, setDecisionForm] = useState<{ decision: "approve" | "reject"; reasonCode: string } | null>(null);
++  const [decisionForm, setDecisionForm] = useState<DecisionForm | null>(null);
++  const requestSeqRef = useRef(0);
++  const submittingRef = useRef(false);
+ 
+   const currentBatch = "value" in batchState ? batchState.value : undefined;
+ 
+@@ -40,31 +49,49 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+   }
+ 
+   async function refresh(id: string) {
++    const seq = ++requestSeqRef.current;
+     setBatchState({ kind: "loading" });
+     try {
+       const result = await api.getCommissionPayoutBatch(id);
++      if (seq !== requestSeqRef.current) return;
+       setBatchId(id);
+       setBatchState({ kind: "ready", value: result.value });
+     } catch (error) {
+-      setBatchState(failedState(error, currentBatch));
++      if (seq !== requestSeqRef.current) return;
++      setBatchState(prev => failedState(error, "value" in prev ? prev.value : undefined));
+     }
+   }
+ 
+   async function submitDecision(event: FormEvent) {
+     event.preventDefault();
+-    if (!currentBatch || !decisionForm) return;
+-    setBatchState({ kind: "processing", value: currentBatch, receiptId: currentBatch.id });
++    if (!decisionForm || submittingRef.current) return;
++    if (!currentBatch || !isAllowed(currentBatch.allowed_actions, "approve_commission_payout_batch")) return;
++    const { targetId, targetVersion, decision, reasonCode } = decisionForm;
++    submittingRef.current = true;
++    if (currentBatch.id === targetId) {
++      setBatchState({ kind: "processing", value: currentBatch, receiptId: targetId });
++    }
+     try {
+       const result = await api.approveCommissionPayoutBatch(
+-        currentBatch.id,
+-        `"${currentBatch.version}"`,
+-        { decision: decisionForm.decision, reason_code: decisionForm.reasonCode },
++        targetId,
++        `"${targetVersion}"`,
++        { decision, reason_code: reasonCode },
+         newIdempotencyKey(),
+       );
+-      setBatchState({ kind: "ready", value: result.value, message: decisionForm.decision === "approve" ? "批次已核准，待匯出薪酬介接。" : "批次已拒絕。" });
+-      setDecisionForm(null);
++      setBatchState(prev => {
++        const liveId = "value" in prev && prev.value ? prev.value.id : undefined;
++        if (liveId !== targetId) return prev;
++        return { kind: "ready", value: result.value, message: decision === "approve" ? "批次已核准，待匯出薪酬介接。" : "批次已拒絕。" };
++      });
++      setDecisionForm(prev => (prev && prev.targetId === targetId && prev.targetVersion === targetVersion ? null : prev));
+     } catch (error) {
+-      setBatchState(failedState(error, currentBatch));
++      setBatchState(prev => {
++        const liveValue = "value" in prev ? prev.value : undefined;
++        if (liveValue?.id !== targetId) return prev;
++        return failedState(error, liveValue);
++      });
++    } finally {
++      submittingRef.current = false;
+     }
+   }
+ 
+@@ -82,7 +109,7 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+         state={batchState}
+         onRefresh={refresh}
+         canApprove={!!currentBatch && isAllowed(currentBatch.allowed_actions, "approve_commission_payout_batch")}
+-        onStartDecision={() => setDecisionForm({ decision: "approve", reasonCode: "" })}
++        onStartDecision={() => currentBatch && setDecisionForm({ decision: "approve", reasonCode: "", targetId: currentBatch.id, targetVersion: currentBatch.version })}
+       />
+       {decisionForm && currentBatch && (
+         <form onSubmit={submitDecision} className="m12-form-grid" aria-label="核定發放批次">
