@@ -321,3 +321,84 @@ def test_unrelated_role_has_no_grant_at_all(pg):
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         direct.execute("SELECT * FROM delivery.message")
     direct.close()
+
+
+def _created():
+    from test_contract_worker_http import _envelope
+
+    return _envelope("publication.created", "publication", PUBLICATION_X, {
+        "publication_id": PUBLICATION_X, "report_version_id": REPORT_VERSION_X,
+        "signature_id": SIGNATURE_X, "audience_snapshot_id": "32000000-0000-0000-0000-000000000001",
+        "bundle_manifest_sha256": "c" * 64, "valid_until": "2027-11-23T01:02:03Z",
+    })
+
+
+def _break_commit(pg, table):
+    # An initially deferred trigger runs after the unit has flushed every row.
+    # nextval survives rollback, proving the injected failure actually ran.
+    assert table in {"inbox", "idempotency_record", "outbox"}
+    pg.db.execute(f"""
+        CREATE SEQUENCE delivery.failure_probe;
+        GRANT USAGE ON SEQUENCE delivery.failure_probe TO longhao_m09;
+        CREATE FUNCTION delivery.fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM nextval('delivery.failure_probe');
+          RAISE EXCEPTION 'injected at commit';
+        END $$;
+        CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON core.{table}
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION delivery.fail_commit();
+    """)
+
+
+def _counts(pg):
+    return {table: pg.db.execute(sql.SQL("SELECT count(*) AS n FROM {}").format(
+        sql.Identifier(*table.split(".")))).fetchone()["n"] for table in (
+        "delivery.message", "delivery.publication_projection", "delivery.dispatch_job", "delivery.attempt",
+        "delivery.receipt", "delivery.webhook_nonce", "delivery.audit_link", "core.idempotency_record",
+        "core.inbox", "core.audit_event", "core.outbox",
+    )}
+
+
+def test_consume_commit_failure_leaves_no_fanout(pg):
+    from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
+
+    host = _host(pg.dsn)
+    consumer = M09EventConsumer(host.repository, host.service(environment="test"))
+    before = _counts(pg)
+    _break_commit(pg, "inbox")
+    with pytest.raises(DependencyUnavailableError):
+        consumer.consume(_created())
+    assert pg.db.execute("SELECT is_called FROM delivery.failure_probe").fetchone()["is_called"]
+    assert _counts(pg) == before
+    pg.db.execute("DROP TRIGGER fail_commit ON core.inbox")
+    assert consumer.consume(_created()).status == "applied"
+    assert consumer.consume(_created()).status == "duplicate"
+    after = _counts(pg)
+    for table in ("delivery.message", "delivery.dispatch_job", "core.inbox", "core.audit_event", "core.outbox"):
+        assert after[table] == 1
+
+
+def test_reconcile_commit_failure_rolls_back_command_and_audit(pg, operator):
+    host = _host(pg.dsn)
+    service = host.service(environment="test")
+    service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id=str(uuid4()))
+    (row,) = service.list_deliveries(operator).data["items"]
+    host.channel_send.seed_accepted(f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow", "original-ref")
+    _break_commit(pg, "idempotency_record")
+    before = _counts(pg)
+
+    def command():
+        return service.reconcile_delivery(operator, row["id"], {"reason_code": "probe"},
+                                          expected_version=1, idempotency_key="probe-rollback")
+
+    with pytest.raises(DependencyUnavailableError):
+        command()
+    assert pg.db.execute("SELECT is_called FROM delivery.failure_probe").fetchone()["is_called"]
+    assert _counts(pg) == before
+    assert pg.db.execute("SELECT status,version FROM delivery.message").fetchone() == {"status": "queued", "version": 1}
+    pg.db.execute("DROP TRIGGER fail_commit ON core.idempotency_record")
+    assert command().data["provider_message_ref"] == "original-ref"
+    assert command().idempotency_replayed
+    after = _counts(pg)
+    for table in ("delivery.attempt", "core.idempotency_record", "core.outbox"):
+        assert after[table] == before[table] + 1

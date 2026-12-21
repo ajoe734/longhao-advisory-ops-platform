@@ -5,7 +5,7 @@ from datetime import timedelta
 from typing import Any, Protocol
 
 from modules.legendflow_delivery.domain import ConflictError, utc_now
-from modules.legendflow_delivery.repository import InMemoryRepository, Scope, StoreState
+from modules.legendflow_delivery.repository import Repository, Scope, StoreState
 from modules.legendflow_delivery.service import LegendflowDeliveryService
 
 
@@ -60,7 +60,7 @@ class OutboxWorkerResult:
 class OutboxPublisher:
     """Publishes committed ``delivery.status_changed`` events to M08/M13."""
 
-    def __init__(self, repository: InMemoryRepository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
+    def __init__(self, repository: Repository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
         self.repository = repository
         self.publisher = publisher
         self.max_attempts = max_attempts

@@ -53,7 +53,7 @@ from .ports import (
     ReportAccessPort,
     ReportEligibility,
 )
-from .repository import InMemoryRepository, Scope, StoreState
+from .repository import Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -139,7 +139,7 @@ class LegendflowDeliveryService:
 
     def __init__(
         self,
-        repository: InMemoryRepository,
+        repository: Repository,
         *,
         publications: PublicationPort,
         recipients: PublicationRecipientPort,
@@ -156,7 +156,7 @@ class LegendflowDeliveryService:
             raise ValueError("M09 HMAC key must contain at least 32 bytes")
         adapters = (repository, publications, publications.report_eligibility, recipients, entitlements,
                     report_access, channel_proof, channel_send, integration_keys)
-        if environment == "production" and any(getattr(adapter, "is_fake", False) for adapter in adapters):
+        if environment not in {"test", "development"} and any(getattr(adapter, "is_fake", None) is not False for adapter in adapters):
             raise RuntimeError("fake M09 adapters are forbidden in production")
         self.repository = repository
         self.publications = publications
@@ -644,21 +644,23 @@ class LegendflowDeliveryService:
         # needs _run_command to return the cached 202, and a conflicting
         # body needs _run_command to raise 409 -- neither path should run
         # (or re-run) the external side effect or a stale-version check.
-        if self._has_idempotency_receipt(context, "reconcile_delivery", idempotency_key, area="reconcile"):
-            outcome = None
-        else:
-            def fetch(state: StoreState) -> Delivery:
-                message = state.deliveries.get((context.tenant_id, delivery_id))
-                if message is None:
-                    raise NotFoundError("delivery was not found")
-                return message
+        if not _KEY_RE.fullmatch(idempotency_key):
+            raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
+        command = (context.actor_id, "reconcile_delivery", idempotency_key)
 
-            snapshot = self.repository.read(fetch, scope=Scope(context.tenant_id, area="reconcile"))
-            self._cas(snapshot.version, expected_version)
-            # The provider lookup is a network call; it must never run while holding
-            # the in-process transaction lock (or, against a real repository, an
-            # open DB transaction) the way the commit callback below does.
-            outcome = self.channel_send.lookup(snapshot.channel, snapshot.provider_idempotency_key)
+        def fetch(state: StoreState) -> Delivery | None:
+            # A single consistent read prevents seeing a winner's bumped version
+            # without its receipt between two separate preflight queries.
+            if (context.tenant_id, *command) in state.idempotency:
+                return None
+            message = state.deliveries.get((context.tenant_id, delivery_id))
+            if message is None:
+                raise NotFoundError("delivery was not found")
+            self._cas(message.version, expected_version)
+            return message
+
+        snapshot = self.repository.read(fetch, scope=Scope(context.tenant_id, "reconcile", command))
+        outcome = None if snapshot is None else self.channel_send.lookup(snapshot.channel, snapshot.provider_idempotency_key)
 
         def mutate(state: StoreState) -> _Outcome:
             assert outcome is not None  # only reached when no idempotency receipt existed above
@@ -779,13 +781,45 @@ class LegendflowDeliveryService:
         the audience snapshot; additionally fans out to any other verified,
         service-enabled channel binding the recipient already holds.
         """
+        mutate = self.prepare_dispatch(tenant_id, publication_id, correlation_id=correlation_id, causation_id=causation_id)
+        return self.repository.atomic(mutate, scope=Scope(tenant_id, area="dispatch"))
+
+    def prepare_dispatch(
+        self, tenant_id: str, publication_id: str, *, correlation_id: str, causation_id: str | None = None,
+        report_version_id: str | None = None, signature_id: str | None = None,
+    ) -> Callable[[StoreState], DispatchSummary]:
+        """Resolve external authorities before the consumer's single local commit."""
         snapshot = self.publications.get(tenant_id, publication_id)
+        if (snapshot.publication_id != publication_id
+                or report_version_id is not None and snapshot.report_version_id != report_version_id
+                or signature_id is not None and snapshot.signature_id != signature_id):
+            raise ConflictError("publication authority mismatch", code="publication_mismatch")
         recipient_rows = self.recipients_port.recipients(tenant_id, publication_id)
         now = self._clock()
+        checks = []
+        for recipient in recipient_rows:
+            try:
+                right = self.entitlements.current(tenant_id, recipient.entitlement_id)
+                entitled = (
+                    right.entitlement_id == recipient.entitlement_id and right.customer_id == recipient.customer_id
+                    and right.state in _ACTIVE_ENTITLEMENT_STATES and right.valid_until > now
+                    and self.publications.permits(tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id)
+                )
+                decision_id = right.decision_id
+            except DependencyUnavailableError:
+                entitled, decision_id = False, None
+            readable = recipient.eligible and entitled and self.publications.report_readable(
+                tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id, now,
+            )
+            checks.append((recipient, entitled, decision_id, readable))
 
         def mutate(state: StoreState) -> DispatchSummary:
             existing = state.publications.get((tenant_id, publication_id))
-            if existing is None or existing.state == "published":
+            if existing and (existing.report_version_id, existing.signature_id, existing.body_sha256, existing.approved_text) != (
+                snapshot.report_version_id, snapshot.signature_id, snapshot.body_sha256, snapshot.approved_text,
+            ):
+                raise ConflictError("publication content changed", code="publication_mismatch")
+            if existing is None:
                 state.publications[(tenant_id, publication_id)] = PublicationProjection(
                     tenant_id=tenant_id, publication_id=snapshot.publication_id, report_version_id=snapshot.report_version_id,
                     signature_id=snapshot.signature_id, recommendation_series_id=snapshot.recommendation_series_id,
@@ -793,29 +827,16 @@ class LegendflowDeliveryService:
                     approved_text=snapshot.approved_text, body_sha256=snapshot.body_sha256,
                     report_version_ids=list(snapshot.report_version_ids), published_at=snapshot.published_at,
                     valid_until=snapshot.valid_until, updated_at=now,
-                    state=existing.state if existing else "published",
-                    correction_publication_id=existing.correction_publication_id if existing else None,
-                    withdrawal_record_id=existing.withdrawal_record_id if existing else None,
                 )
             created = suppressed = skipped = 0
             original_publication_id = state.correction_links.get((tenant_id, publication_id))
-            for recipient in recipient_rows:
+            for recipient, entitled, decision_id, readable in checks:
                 for channel in self._dispatch_channels(state, tenant_id, recipient.customer_id):
                     binding_id = self._binding_id_for(state, tenant_id, recipient.customer_id, channel)
                     key = f"{publication_id}:{recipient.recipient_id}:{channel}"
                     if (tenant_id, key) in state.delivery_by_idempotency_key:
                         skipped += 1
                         continue
-                    try:
-                        entitlement = self.entitlements.current(tenant_id, recipient.entitlement_id)
-                        entitled = (
-                            entitlement.customer_id == recipient.customer_id
-                            and entitlement.state in _ACTIVE_ENTITLEMENT_STATES and entitlement.valid_until > now
-                            and self.publications.permits(tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id)
-                        )
-                        decision_id = entitlement.decision_id
-                    except DependencyUnavailableError:
-                        entitled, decision_id = False, None
                     # keyed per contract: terminating one of a customer's contracts
                     # must never block dispatch tied to a different, still-active one.
                     projection = state.entitlements.get((tenant_id, recipient.entitlement_id))
@@ -837,10 +858,9 @@ class LegendflowDeliveryService:
                     )
                     state.deliveries[(tenant_id, message.id)] = message
                     state.delivery_by_idempotency_key[(tenant_id, key)] = message.id
-                    ready = recipient.eligible and entitled and not blocked and self.publications.report_readable(
-                        tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id, now,
-                    )
-                    if ready:
+                    unavailable = (existing is not None and existing.state != "published"
+                                   or (tenant_id, snapshot.report_version_id) in state.revoked_signatures)
+                    if readable and not blocked and not unavailable:
                         message.status = "queued"
                         job = DispatchJob(id=new_id(), tenant_id=tenant_id, version=1, created_at=now, updated_at=now, message_id=message.id, status="pending")
                         state.jobs[(tenant_id, job.id)] = job
@@ -860,6 +880,7 @@ class LegendflowDeliveryService:
                             error_code=message.suppression_reason,
                         )
                         state.attempts[(tenant_id, attempt.id)] = attempt
+                        message.attempt_count = 1
                         suppressed += 1
                     self._emit(
                         state, event_type="delivery.status_changed", tenant_id=tenant_id, aggregate_type="delivery",
@@ -872,7 +893,7 @@ class LegendflowDeliveryService:
                     )
             return DispatchSummary(publication_id, created, suppressed, skipped)
 
-        return self.repository.atomic(mutate, scope=Scope(tenant_id, area="dispatch"))
+        return mutate
 
     def lease_jobs(self, worker_id: str, tenant_id: str, limit: int = 20) -> list[DispatchJob]:
         now = self._clock()
@@ -1121,6 +1142,10 @@ class LegendflowDeliveryService:
 
         try:
             outcome, replayed = self.repository.atomic(transaction, scope=scope)
+        except DependencyUnavailableError:
+            # A lost commit acknowledgement is ambiguous. Never start another
+            # transaction to record a failure for that same command.
+            raise
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise

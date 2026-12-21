@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from .domain import ActorContext, ForbiddenError, ValidationError, canonical_hash, new_id, require_uuid, utc_now
-from .repository import InMemoryRepository, StoreState
+from .repository import Repository, StoreState
 
 
 @dataclass(frozen=True)
@@ -85,7 +85,7 @@ class DeliveryExceptionAutomationService:
     before any operational action is taken.
     """
 
-    def __init__(self, repository: InMemoryRepository, assistant: ExceptionSummaryAssistantPort, *, environment: str = "test") -> None:
+    def __init__(self, repository: Repository, assistant: ExceptionSummaryAssistantPort, *, environment: str = "test") -> None:
         if environment == "production" and getattr(assistant, "is_fake", False):
             raise RuntimeError("fake M09 automation adapter is forbidden in production")
         self.repository = repository

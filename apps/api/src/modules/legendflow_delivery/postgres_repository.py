@@ -97,10 +97,11 @@ class PostgresRepository:
             raise RuntimeError("M09 PostgreSQL role, schema or connection unavailable") from None
 
     @contextmanager
-    def _connection(self):
+    def _connection(self, *, write: bool = True):
         try:
             with psycopg.connect(self._dsn, row_factory=dict_row, connect_timeout=5) as db:
-                db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED" if write else
+                           "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 login = db.execute("""
                     SELECT NOT rolsuper AND NOT rolbypassrls AND pg_has_role(session_user,'longhao_m09','MEMBER') AS ok
                     FROM pg_roles WHERE rolname=session_user
@@ -148,7 +149,7 @@ class PostgresRepository:
 
     def _run(self, callback, scope: Scope, *, write: bool):
         tenant = require_uuid(scope.tenant_id, "tenant_id")
-        with self._connection() as db:
+        with self._connection(write=write) as db:
             db.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
             if write:
                 # One lock per tenant serializes every M09 writer, including the
