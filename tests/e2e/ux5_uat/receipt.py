@@ -219,14 +219,29 @@ def browser_evidence(folder, context, probe, code):
     if code == 0:
         require(not context["negative"] and not trace.get("reason") and len(checks) == len(WIDTHS),
                 "incomplete probe")
+    interrupted = []
     for i, check in enumerate(checks):
         require(check["width"] == WIDTHS[i] and type(check["width"]) is int, "unexpected width")
+        # revenue.mjs records the exception before viewport metadata is available.
+        if code == 1 and probe.command == "revenue" and "failure" in check:
+            failure = check["failure"]
+            width = check["width"]
+            require(check["result"] == "FAIL" and failure in ("timeout", "interaction")
+                    and isinstance(check["steps"], list), "invalid revenue interruption")
+            image = f"revenue-failure-{width}.png"
+            evidence[image] = screenshot(folder, image, width)
+            require(check["screenshots"]["failure"] == evidence[image], "wrong interruption screenshot")
+            interrupted.append(f'{width} {failure} after {len(check["steps"])} steps')
+            continue
         if code == 0 or trace.get("reason") == "completed-count" or "failures" in check:
             require(check["height"] == 900 and check["locale"] == "zh-TW"
                     and check["timezone"] == "Asia/Taipei"
                     and check["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
                     and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", check["version"])
                     and check["version"] == checks[0]["version"], "invalid browser observations")
+    if interrupted:
+        finance_world(folder, context, evidence, "revenue")
+        return "BLOCKED", ", ".join(interrupted), evidence
     reason = probe.validate(folder, context, trace, code, evidence)
     require("skip" not in trace and "skipped" not in trace
             and all("skip" not in check and "skipped" not in check for check in checks), "skip marker")

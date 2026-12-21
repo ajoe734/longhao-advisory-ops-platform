@@ -246,3 +246,30 @@ def test_registry_and_negative_mode(monkeypatch):
             monkeypatch.setattr(sys, "argv", [*args, "--negative", "--case", key, *extra])
             with pytest.raises(ValueError, match="negative requires S00.1 alone"):
                 receipt.arguments()
+
+
+def test_interrupted_revenue_keeps_other_results(tmp_path):
+    binding, rows, commands = sample(tmp_path)
+    selected = receipt.select(rows, ["S00.1", "S15.2"])
+    binding.update(tool_sha=binding["product_sha"], selected=selected,
+                   provider_mode="synthetic", persistence_mode="memory")
+    for path in tmp_path.glob("*.json"):
+        write_json(path, dict(json.loads(path.read_text()), binding=binding))
+    commands["revenue"] = 1
+    write_json(tmp_path / "revenue-world.json", dict(binding=binding))
+    image = png(1280)
+    (tmp_path / "revenue-failure-1280.png").write_bytes(image)
+    check = dict(width=1280, steps=[{}, {}, {}], failures=[], result="FAIL",
+                 failure="timeout", screenshots={"failure": receipt.digest(image)})
+    trace = dict(binding=binding, entry=receipt.PROBES["S15.2"].entry, platform="linux",
+                 os_version="test", headed=False, checks=[check], result="FAIL")
+    write_json(tmp_path / "revenue.json", trace)
+    data = receipt.report(tmp_path, binding, rows, selected, commands)
+    assert validate(tmp_path, binding, rows, selected, data)["exit_code"] == 2
+    assert data["totals"] == dict(PASS=1, FAIL=0, BLOCKED=1, NOT_RUN=353)
+    row = next(case for case in data["cases"] if case["case_id"] == "S15.2")
+    assert row["reason"] == "1280 timeout after 3 steps"
+    assert row["executed"] == 0
+    (tmp_path / "revenue-failure-1280.png").unlink()
+    with pytest.raises(ValueError, match="missing evidence"):
+        validate(tmp_path, binding, rows, selected, data)
