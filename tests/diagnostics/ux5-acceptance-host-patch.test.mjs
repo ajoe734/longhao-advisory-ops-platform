@@ -97,6 +97,17 @@ const application = {
   suitability_assessment_id: uuid(9), business_clearance: "approved", business_clearance_id: uuid(10),
   payment_status: "pending",
 };
+const progress = {
+  application_id: a, application_version: application.version, state: application.state,
+  plan_id: "standard_member", policy_status: "TBD", package_version_id: uuid(6),
+  package_sha256: null, fixed_total: null, portfolios: [], shared_model_ref: null,
+  preceding_contract_id: null, handoff_id: null, evaluation_version: null,
+  customer_signature: { state: "verified", at, id: uuid(7) },
+  checks: { kyc: "passed", suitability: "passed", business_clearance: "passed" },
+  company_acceptance: "pending", contract_id: null, contract_state: null, effective_at: null,
+  payment: { state: "pending", id: null }, entitlement: { state: "locked", active_ids: [] },
+  legendflow: { state: "pending", receipt: null }, can_withdraw: false,
+};
 const receipt = {
   id: uuid(11), tenant_id: application.tenant_id, application_id: a, actor_id: actor.actor_id,
   version: 1, decision: "accept", allowed_actions: [], decided_at: at, created_at: at, updated_at: at,
@@ -106,7 +117,9 @@ const read = (overrides = {}, etag) => {
   const row = { ...application, ...overrides };
   return Response.json(row, { headers: { ETag: etag ?? '"' + row.version + '"' } });
 };
-const success = (overrides = {}) => Response.json({ ...receipt, ...overrides },
+const success = (overrides = {}) => Response.json({
+  ...receipt, ...(overrides.decision && overrides.decision !== "accept" && { intended_effective_at: null }), ...overrides,
+},
   { headers: { ETag: '"1"', "Idempotency-Replayed": "false" } });
 const problem = status => Response.json({
   status, code: status === 412 ? "stale_version" : "synthetic_failure", correlation_id: uuid(status),
@@ -149,8 +162,8 @@ function host(t, { get = id => read({ id }), post = () => success(), copies = 1,
         reads.push(request);
         return get(id, reads.length, request);
       }
-      if (url === path(id) + "/suitability-assessments") return Response.json({ items: [] });
-      if (url === "/api/v1/subscriptions/applications/" + id) return problem(404);
+      if (url === path(id) + "/suitability-assessments") return problem(403);
+      if (url === "/api/v1/subscriptions/applications/" + id) return app && id === a ? Response.json(progress) : problem(404);
     }
     unexpected.push([method, url]);
     return problem(404);
@@ -346,7 +359,7 @@ for (const [name, projection] of [
   assert.equal(ui.reads.length, 2);
   await ui.settle();
   assert.equal(ui.posts.length, 0);
-  assert.ok(ui.document.querySelector('[role="alert"]'));
+  assert.match(ui.text(), /無權限處理此公司|ui_unexpected_error|申辦內容已改變/);
 });
 
 for (const conflict of ["preflight", "412"]) test("version conflict at " + conflict + " preserves draft and requires a fresh decision", async t => {
@@ -456,9 +469,11 @@ test("App UI-04 deep link uses the same authorized command for mixed clicks", as
   const ui = host(t, { app: true, post: () => success({ decision: "reject", contract_id: null }) });
   await ui.ready();
   assert.ok(ui.document.querySelector("#main .screen .m02-panel"));
+  await until(() => ui.document.querySelector("#main .screen #subscription-progress"), "subscription alongside acceptance");
   ui.reason();
   for (const action of ["reject", "accept", "request_changes"]) ui.click(action);
   await until(() => ui.posts.length > 0, "routed command");
+  t.diagnostic("App M01 GET / M02 POST = " + ui.reads.length + "/" + ui.posts.length);
   assert.deepEqual([ui.reads.length, ui.posts.length], [2, 1]);
   assert.equal(JSON.parse(ui.posts[0].body).decision, "reject");
   for (const request of [...ui.reads, ...ui.posts]) {
