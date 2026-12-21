@@ -702,6 +702,21 @@ def apply_audit_catalog(tables):
                       personal={"selection_reason"}, mutable={"plan"})
 
 
+def apply_governance_catalog(tables):
+    descriptions = {
+        "tenant_id": "組織隔離鍵", "aggregate_type": "資安事件、個資請求或供應商案件",
+        "aggregate_id": "原案件識別碼", "version": "成功命令的案件版本，從一開始",
+        "state": "當版案件完整狀態，含受限原件參照及處理歷史",
+        "response": "原命令回應，重播仍須重新授權",
+        "receipt_id": "同租戶原鍵及請求指紋所在的命令回執",
+        "audit_id": "同租戶成功稽核紀錄", "event_id": "同租戶 outbox 事件識別碼",
+        "created_at": "資料庫記錄的新增時間",
+    }
+    append_m14_tables(tables, "0010_recovery_governance.sql",
+                      {"governance_revision": "UC-21 治理案件逐版狀態、原回應與提交證據"},
+                      descriptions, personal={"state"})
+
+
 def append_m14_tables(tables, migration, purposes, descriptions, *, personal, mutable=()):
     """Read the numbered SQL directly so indexes and constraints stay with their table."""
     from pglast import ast, parse_sql
@@ -809,8 +824,9 @@ END $$;
     apply_compliance_catalog(tables)
     apply_audit_catalog(tables)
     apply_payables_catalog(tables)
-    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.4.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
-    md=["# 資料字典\n\n版本 1.4.0。由 `tools/build_schema.py` 生成，包含 0001–0007、0009；0008 由 MATCH-DEV-13 另案保留，尚未在此列入。受限缺件見 `aml.history_gap`。\n\n"
+    apply_governance_catalog(tables)
+    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.5.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
+    md=["# 資料字典\n\n版本 1.5.0。由 `tools/build_schema.py` 生成，包含 0001–0007、0009–0010。0008 的 `kyc.m03_state_revision` 已有正式 migration，尚未列入字典。受限缺件見 `aml.history_gap`。\n\n"
         "除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。\n\n"
         "保存類型是 `core.retention_policy.policy_code` 的分類，不是自動套用的天數。政策未核准／起算事件未發生／legal hold 未解除時禁止刪除。\n\n"]
     for t in tables:

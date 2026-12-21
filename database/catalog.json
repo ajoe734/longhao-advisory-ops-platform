@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.4.0",
+  "schema_version": "1.5.0",
   "dialect": "PostgreSQL 16+",
   "tables": [
     {
@@ -14437,6 +14437,120 @@
         "CREATE INDEX ix_payable_submission ON finance.payable_history (tenant_id, submitted_by)",
         "CREATE INDEX ix_payable_approval ON finance.payable_history (tenant_id, approved_by)"
       ]
+    },
+    {
+      "name": "recovery.governance_revision",
+      "module": "M14",
+      "purpose": "UC-21 治理案件逐版狀態、原回應與提交證據",
+      "retention": "audit",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal",
+          "references": "core.tenant"
+        },
+        {
+          "name": "aggregate_type",
+          "sql_type": "text",
+          "description": "資安事件、個資請求或供應商案件",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "aggregate_id",
+          "sql_type": "uuid",
+          "description": "原案件識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "version",
+          "sql_type": "integer",
+          "description": "成功命令的案件版本，從一開始",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "state",
+          "sql_type": "jsonb",
+          "description": "當版案件完整狀態，含受限原件參照及處理歷史",
+          "required": true,
+          "default": null,
+          "classification": "personal"
+        },
+        {
+          "name": "response",
+          "sql_type": "jsonb",
+          "description": "原命令回應，重播仍須重新授權",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "receipt_id",
+          "sql_type": "uuid",
+          "description": "同租戶原鍵及請求指紋所在的命令回執",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "audit_id",
+          "sql_type": "uuid",
+          "description": "同租戶成功稽核紀錄",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "event_id",
+          "sql_type": "uuid",
+          "description": "同租戶 outbox 事件識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "created_at",
+          "sql_type": "timestamptz",
+          "description": "資料庫記錄的新增時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "internal"
+        }
+      ],
+      "checks": [
+        "CHECK (aggregate_type IN ('security_incident', 'privacy_request', 'vendor_engagement'))",
+        "CHECK (version > 0)",
+        "CHECK (jsonb_typeof(state) = 'object')",
+        "CHECK (jsonb_typeof(response) = 'object')"
+      ],
+      "uniques": [
+        [
+          "receipt_id"
+        ],
+        [
+          "audit_id"
+        ],
+        [
+          "event_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, aggregate_type, aggregate_id, version)",
+        "FOREIGN KEY (tenant_id, receipt_id) REFERENCES core.idempotency_record (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, audit_id) REFERENCES core.audit_event (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, event_id) REFERENCES core.outbox (tenant_id, event_id)"
+      ],
+      "indexes": []
     }
   ]
 }
