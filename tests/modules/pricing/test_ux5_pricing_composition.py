@@ -1,5 +1,6 @@
-"""In-process M02 host. Only identity, upstream originals and the clock are synthetic."""
+"""In-process M02 host with synthetic identity, originals, clock and connection failure."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from threading import Barrier
 from unittest.mock import patch
@@ -13,6 +14,8 @@ import pytest
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError
 from modules.pricing.assessment_http import create_assessment_router
 from modules.pricing.composition import compose_pricing
@@ -158,54 +161,58 @@ def test_concurrent_and_repeated_composition_preserves_first_binding(runtime, po
     assert counts(other) == (0, 0, 0, 0, 0)
 
 
-def test_both_routers_use_runtime_identity_and_injected_originals(
-    runtime, ports, path, sources, authority, source,
-):
-    sources.terms["terms-1"] = replace(TERMS, amount="1789.25")
+def test_both_routers_use_runtime_identity_and_injected_originals(runtime, ports, path, authority, source):
     ref = replace(REF, source_version="host-snapshot")
     authority.grant = replace(GRANT, ref=ref, identity_scope="host-session")
     source.snapshot = replace(SNAPSHOT, ref=ref, policy_version="host-policy")
     assert runtime.authenticator is not runtime.base_authenticator
-    with patch.object(runtime.authenticator, "authenticate", wraps=runtime.authenticator.authenticate) as auth:
-        services = compose_pricing(runtime, **ports)
-        assert not authority.calls and not source.calls
-        with TestClient(create_app(runtime)) as client:
-            quote.reject(client, path, "POST", quote.URL, 401, "AUTHENTICATION_REQUIRED", json=CREATE_CASE.payload)
-            assessment.reject(client, 401, "AUTHENTICATION_REQUIRED", headers={})
-            auth.reset_mock()
+    services = compose_pricing(runtime, **ports)
+    assert not authority.calls and not source.calls
+    with TestClient(create_app(runtime)) as client:
+        quote.reject(client, path, "POST", quote.URL, 401, "AUTHENTICATION_REQUIRED", json=CREATE_CASE.payload)
+        assessment.reject(client, 401, "AUTHENTICATION_REQUIRED", headers={})
+        with patch.object(runtime.authenticator, "authenticate", wraps=runtime.authenticator.authenticate) as auth:
             created = create(client)
-            assert created.status_code == 201 and created.json()["status"] == "pending_approval"
             view = assessment.get(client, headers=READ)
             assert [call.args[0].path for call in auth.call_args_list] == [quote.URL, assessment.URL, assessment.URL]
-            assert authority.calls == [(SALES, CASE), (SALES, CASE)] and source.calls == [ref]
-            assert view["identity_scope"] == "host-session" and view["source_version"] == "host-snapshot"
-            assert view["result"]["policy_version"] == "host-policy"
-            assert view["result"]["mode"] == "internal_simulation"
+    assert created.status_code == 201 and created.json()["status"] == "pending_approval"
+    draft = services.quotes.get(SALES, QUOTE).snapshot
+    assert draft.digest == created.json()["digest"] and draft.created_at == START
+    assert authority.calls == [(SALES, CASE), (SALES, CASE)] and source.calls == [ref]
+    assert view["identity_scope"] == "host-session" and view["source_version"] == "host-snapshot"
+    assert view["result"]["policy_version"] == "host-policy"
+    assert view["result"]["mode"] == "internal_simulation"
 
-            draft = services.quotes.get(SALES, QUOTE).snapshot
-            assert draft.digest == created.json()["digest"] and draft.created_at == START
-            sources.reviews["review"] = VerifiedReview(
-                quote_digest=draft.digest, evidence_id="review", actor_id=str(CHECKER.actor_id),
-                authority_ref="synthetic-band", action="approve", decided_at=START, reason="internal cost floor",
-            )
-            decision = client.post(quote.DECISIONS, headers=quote.headers("checker", REVIEW), json=REVIEW.payload)
-            assert decision.status_code == 200 and decision.json()["status"] == "awaiting_customer"
-            preview = client.get(quote.PREVIEW, headers={"Authorization": "ops"})
-            assert preview.json()["fixed_price"] == {"amount": "1789.25", "currency": "TWD"}
-            for private in ("internal cost floor", "host-policy", "host-snapshot", "expected_contribution"):
-                assert private not in preview.text
-            sources.receipts["accept"] = VerifiedReceipt(
-                tenant_id=draft.tenant_id, customer_id=draft.customer_id, quote_digest=draft.digest,
-                approval_id="review", evidence_id="accept", outcome="accepted", occurred_at=START,
-            )
-            receipt = client.post(quote.RECEIPTS, headers=quote.headers("adapter", ACCEPT), json=ACCEPT.payload)
-            assert receipt.status_code == 200 and receipt.json()["status"] == "accepted"
-            quote.check_acceptance(client, 3, True)
-            revised = client.post(quote.REVISIONS, headers=quote.headers("sales", REVISE), json=REVISE.payload)
-            assert revised.status_code == 200 and revised.json()["number"] == 2
-            quote.check_acceptance(client, 4, False)
-            history = client.get(quote.URL + "?version=3", headers={"Authorization": "sales"})
-            assert history.json()["receipts"] == ["accepted"] and history.headers["etag"] == '"3"'
+
+def test_quote_review_preview_receipt_and_revision_use_the_same_store(client, path, sources):
+    sources.terms["terms-1"] = replace(TERMS, amount="1789.25")
+    created = create(client)
+    assert created.status_code == 201
+    digest = created.json()["digest"]
+    sources.reviews["review"] = VerifiedReview(
+        quote_digest=digest, evidence_id="review", actor_id=str(CHECKER.actor_id),
+        authority_ref="synthetic-band", action="approve", decided_at=START, reason="internal cost floor",
+    )
+    decision = client.post(quote.DECISIONS, headers=quote.headers("checker", REVIEW), json=REVIEW.payload)
+    assert decision.status_code == 200 and decision.json()["status"] == "awaiting_customer"
+    preview = client.get(quote.PREVIEW, headers={"Authorization": "ops"})
+    assert preview.json()["fixed_price"] == {"amount": "1789.25", "currency": "TWD"}
+    for private in ("internal cost floor", "policy_version", "source_version", "expected_contribution"):
+        assert private not in preview.text
+    sources.receipts["accept"] = VerifiedReceipt(
+        tenant_id=sources.binding.tenant_id, customer_id=str(REF.customer_id), quote_digest=digest,
+        approval_id="review", evidence_id="accept", outcome="accepted", occurred_at=START,
+    )
+    quote.reject(client, path, "POST", quote.RECEIPTS, 412, "STALE_AGGREGATE_VERSION",
+                 headers=quote.headers("adapter", replace(ACCEPT, expected_version=1)), json=ACCEPT.payload)
+    receipt = client.post(quote.RECEIPTS, headers=quote.headers("adapter", ACCEPT), json=ACCEPT.payload)
+    assert receipt.status_code == 200 and receipt.json()["status"] == "accepted"
+    quote.check_acceptance(client, 3, True)
+    revised = client.post(quote.REVISIONS, headers=quote.headers("sales", REVISE), json=REVISE.payload)
+    assert revised.status_code == 200 and revised.json()["number"] == 2
+    quote.check_acceptance(client, 4, False)
+    history = client.get(quote.URL + "?version=3", headers={"Authorization": "sales"})
+    assert history.json()["receipts"] == ["accepted"] and history.headers["etag"] == '"3"'
     assert counts(path) == (1, 4, 4, 4, 4)
 
 
@@ -228,7 +235,7 @@ def test_competing_creates_and_replay_commit_one_version(client, path, same_key)
         assert sorted(r.status_code for r in responses) == [201, 412]
         assert next(r for r in responses if r.status_code == 412).json()["code"] == "STALE_AGGREGATE_VERSION"
     assert counts(path) == (1, 1, 1, 1, 1)
-    winner = (CREATE_CASE, second)[next(i for i, r in enumerate(responses) if r.status_code == 201)]
+    winner = CREATE_CASE if responses[0].status_code == 201 else second
     quote.reject(client, path, "POST", quote.URL, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT",
                  headers=quote.headers("sales", winner), json={**winner.payload, "terms_ref": "terms-2"})
 
@@ -318,3 +325,29 @@ def test_assessment_rechecks_after_load_and_never_writes(client, runtime, ports,
         write.assert_not_called()
         execute.assert_not_called()
     assert (quote.snapshot(path), runtime.store.audits(), runtime.store.outbox()) == before
+
+
+def test_assessment_alongside_discovered_modules_leaves_subscriptions_unchanged(ports, authority, source):
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    persona = PERSONAS_BY_KEY["sales"]
+    actor = persona.principal()
+    ref = replace(REF, tenant_id=actor.tenant_id)
+    authority.grant = replace(GRANT, principal=actor, owner_actor_id=actor.actor_id, ref=ref)
+    source.snapshot = replace(SNAPSHOT, ref=ref)
+    compose_pricing(runtime, **ports)
+    with TestClient(create_app(runtime)) as client:
+        world = existing_world(runtime)
+        subscriptions = world.service("M02", "subscriptions")
+
+        def records():
+            return (tuple(world.modules[m].repository.snapshot() for m in ("M01", "M02", "M10", "M12", "M14")),
+                    deepcopy((subscriptions.requests, subscriptions.records, world.events, world.failures)),
+                    runtime.store.audits(), runtime.store.outbox())
+
+        before = records()
+        headers = {**READ, "Authorization": persona.authorization}
+        assert assessment.get(client, headers=headers)["kind"] == "authorized"
+        assert records() == before
+        authority.grant = None
+        assessment.reject(client, 404, "ASSESSMENT_NOT_FOUND", headers=headers)
+        assert records() == before
