@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from .domain import ActorContext, ForbiddenError, ValidationError, canonical_hash, new_id, require_uuid, utc_now
-from .repository import Repository, StoreState
+from .repository import Repository, Scope, StoreState
 
 
 @dataclass(frozen=True)
@@ -86,7 +86,8 @@ class DeliveryExceptionAutomationService:
     """
 
     def __init__(self, repository: Repository, assistant: ExceptionSummaryAssistantPort, *, environment: str = "test") -> None:
-        if environment == "production" and getattr(assistant, "is_fake", False):
+        if environment not in {"test", "development"} and any(
+                getattr(port, "is_fake", None) is not False for port in (assistant, repository)):
             raise RuntimeError("fake M09 automation adapter is forbidden in production")
         self.repository = repository
         self.assistant = assistant
@@ -119,7 +120,7 @@ class DeliveryExceptionAutomationService:
             state.automation_runs[(context.tenant_id, run.id)] = run
             return run
 
-        return self.repository.atomic(save)
+        return self.repository.atomic(save, scope=Scope(context.tenant_id, "automation"))
 
     def record_review(self, context: ActorContext, run_id: str, *, action: str, reason_code: str) -> AutomationReview:
         if context.principal_type != "staff" or not context.roles & {"delivery_operator", "delivery_supervisor"}:
@@ -137,4 +138,4 @@ class DeliveryExceptionAutomationService:
             state.automation_reviews[(context.tenant_id, review.id)] = review
             return review
 
-        return self.repository.atomic(save)
+        return self.repository.atomic(save, scope=Scope(context.tenant_id, "automation"))

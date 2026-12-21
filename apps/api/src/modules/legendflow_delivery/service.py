@@ -1168,7 +1168,7 @@ class LegendflowDeliveryService:
             outcome = mutate(state)
             self._audit(
                 state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
-                correlation_id, outcome.error.code if outcome.error else "succeeded", outcome.error.code if outcome.error else None,
+                correlation_id, "denied" if outcome.error else "succeeded", outcome.error.code if outcome.error else None,
             )
             state.idempotency[receipt_key] = IdempotencyReceipt(
                 tenant_id=context.tenant_id, actor_id=context.actor_id, operation=operation, key=key,

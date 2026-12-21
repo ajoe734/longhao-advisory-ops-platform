@@ -590,3 +590,54 @@ def test_worker_crash_after_send_recovers_lease_by_lookup_only(pg):
     host.channel_send.lookup.assert_called_once_with("legendflow", key)
     host.channel_send.send.assert_not_called()
     assert pg.db.execute("SELECT provider_message_ref FROM delivery.message").fetchone()["provider_message_ref"] == "before-crash"
+
+
+def test_rejected_redrive_receipt_survives_rebuild(pg, supervisor):
+    from modules.legendflow_delivery.domain import ConflictError
+    from modules.legendflow_delivery.repository import Scope
+
+    host = _host(pg.dsn)
+    host.service(environment="test").dispatch_publication(TENANT, PUBLICATION_X, correlation_id=str(uuid4()))
+    job, = host.repository.read(lambda state: list(state.jobs.values()), scope=Scope(TENANT, "lease"))
+    body = {"reason_code": "not-dead", "expected_event_id": str(uuid4()), "approved_by": supervisor.actor_id,
+            "revalidate_entitlement": True, "revalidate_content_expiry": True}
+    for _ in range(2):
+        with pytest.raises(ConflictError) as error:
+            _host(pg.dsn).service(environment="test").redrive_delivery_event(
+                supervisor, job.id, body, expected_version=job.version, idempotency_key="reject-durable",
+            )
+        assert error.value.code == "job_not_dead_letter"
+    assert _counts(pg)["core.idempotency_record"] == _counts(pg)["core.audit_event"] == 1
+    assert pg.db.execute("SELECT outcome FROM core.audit_event").fetchone()["outcome"] == "denied"
+
+
+def test_automation_review_uses_durable_scoped_repository(pg, operator):
+    from modules.legendflow_delivery.automation import DeliveryExceptionAutomationService, LocalExceptionSummaryAssistant
+    from modules.legendflow_delivery.repository import Scope
+
+    def automation():
+        return DeliveryExceptionAutomationService(configured_repository(pg.dsn), LocalExceptionSummaryAssistant(),
+                                                  environment="test")
+
+    run = automation().summarize(operator, [{"delivery_id": str(uuid4()), "error_code": "content_expired", "attempt_count": 1}])
+    review = automation().record_review(operator, run.id, action="rejected", reason_code="superseded")
+    state = configured_repository(pg.dsn).read(lambda state: state, scope=Scope(TENANT, "automation"))
+    assert state.automation_runs[TENANT, run.id] == run
+    assert state.automation_reviews[TENANT, review.id] == review
+    assert _counts(pg)["delivery.message"] == 0
+
+
+def test_replayed_consent_revocation_cannot_restore_grant(pg):
+    from test_contract_worker_http import _envelope
+    from modules.legendflow_delivery.repository import Scope
+
+    consent = str(uuid4())
+    for seq, granted in enumerate((True, False), 1):
+        event = _envelope("customer.consent_changed", "customer", MEMBER_A, {
+            "customer_id": MEMBER_A, "consent_id": consent, "purpose": "marketing", "granted": granted,
+        }, producer="M01", sequence_no=seq, event_id=str(uuid4()))
+        assert _host(pg.dsn).consumer(environment="test").consume(event).status == "applied"
+        assert _host(pg.dsn).consumer(environment="test").consume(event).status == "duplicate"
+    assert not configured_repository(pg.dsn).read(
+        lambda state: state.consents[TENANT, consent]["granted"], scope=Scope(TENANT, "preference"),
+    )

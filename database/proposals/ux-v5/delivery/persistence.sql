@@ -185,7 +185,9 @@ ALTER TABLE delivery.receipt
   ADD COLUMN IF NOT EXISTS applied boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS provider_receipt_asset_id uuid;
 ALTER TABLE delivery.receipt
-  ALTER COLUMN provider_receipt_asset_id SET NOT NULL;
+  ALTER COLUMN provider_receipt_asset_id SET NOT NULL,
+  ADD CONSTRAINT m09_receipt_asset_fk FOREIGN KEY (tenant_id, provider_receipt_asset_id)
+    REFERENCES core.object_asset (tenant_id, id);
 COMMENT ON COLUMN delivery.receipt.applied IS '此回執是否實際推進 delivery.message 狀態；亂序/重複回呼可 false 但仍保留證據列。';
 COMMENT ON COLUMN delivery.receipt.provider_receipt_asset_id IS '呼叫端（上游 adapter）已上傳的原始回呼 payload 資產 ID；M09 不自行上傳，僅保留參照。';
 
@@ -203,7 +205,8 @@ ALTER TABLE delivery.channel_binding
 ALTER TABLE delivery.channel_binding
   ADD COLUMN IF NOT EXISTS masked_destination text;
 ALTER TABLE delivery.channel_binding
-  ALTER COLUMN masked_destination SET NOT NULL;
+  ALTER COLUMN masked_destination SET NOT NULL,
+  ADD CONSTRAINT m09_destination_pair CHECK ((destination_ciphertext IS NULL) = (key_ref IS NULL));
 COMMENT ON COLUMN delivery.channel_binding.destination_ciphertext IS '實際收件address/subject加密；本模組網域物件尚未攜帶密文，暫為 NULL（既有缺口，見 database/proposals/M09/README.md）。';
 COMMENT ON COLUMN delivery.channel_binding.key_ref IS 'KMS reference；同上，暫為 NULL。';
 COMMENT ON COLUMN delivery.channel_binding.masked_destination IS '遮罩後顯示用目的地（例：LINE:****abcd）；由已驗證的 ChannelProofPort 回傳。';
@@ -333,6 +336,35 @@ CREATE TABLE IF NOT EXISTS delivery.suppression (
 );
 COMMENT ON TABLE delivery.suppression IS 'M10 crm.suppression_changed 的 M09 本地投影；marketing_opt_in_blocked_by_suppression 判斷使用。可重複切換，非 append-only。';
 
+-- Drafts have no dispatch authority. Human reviews refer to the same tenant's
+-- immutable draft and actor, and never update the original assistant output.
+CREATE TABLE delivery.automation_run (
+  tenant_id uuid NOT NULL REFERENCES core.tenant (id),
+  id uuid NOT NULL,
+  capability text NOT NULL CHECK (capability = 'delivery_exception_summary'),
+  model_version text NOT NULL,
+  prompt_version text NOT NULL,
+  ruleset_version text NOT NULL,
+  source_refs uuid[] NOT NULL,
+  input_sha256 char(64) NOT NULL,
+  summaries jsonb NOT NULL CHECK (jsonb_typeof(summaries) = 'array'),
+  created_at timestamptz NOT NULL,
+  status text NOT NULL CHECK (status = 'untrusted_draft'),
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE TABLE delivery.automation_review (
+  tenant_id uuid NOT NULL,
+  id uuid NOT NULL,
+  run_id uuid NOT NULL,
+  reviewer_id uuid NOT NULL,
+  action text NOT NULL CHECK (action IN ('adopted','modified','rejected')),
+  reason_code text NOT NULL,
+  reviewed_at timestamptz NOT NULL,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, run_id) REFERENCES delivery.automation_run (tenant_id, id),
+  FOREIGN KEY (tenant_id, reviewer_id) REFERENCES core.actor (tenant_id, id)
+);
+
 CREATE TABLE IF NOT EXISTS delivery.webhook_nonce (
   tenant_id uuid NOT NULL,
   key_id text NOT NULL,
@@ -362,7 +394,8 @@ DECLARE
 BEGIN
   FOREACH table_name IN ARRAY ARRAY[
     'publication_projection', 'entitlement_projection', 'revoked_signature', 'terminated_customer',
-    'correction_link', 'identity_link', 'consent_projection', 'suppression', 'webhook_nonce', 'audit_link'
+    'correction_link', 'identity_link', 'consent_projection', 'suppression', 'webhook_nonce', 'audit_link',
+    'automation_run', 'automation_review'
   ]
   LOOP
     EXECUTE format('ALTER TABLE delivery.%I ENABLE ROW LEVEL SECURITY', table_name);
@@ -387,7 +420,7 @@ CREATE TRIGGER guard_row BEFORE UPDATE ON delivery.entitlement_projection
 FOR EACH ROW EXECUTE FUNCTION core.touch_version();
 
 -- revoked_signature / terminated_customer / correction_link / identity_link /
--- consent_projection / suppression / webhook_nonce / audit_link are
+-- automation_run / automation_review / webhook_nonce / audit_link are
 -- insert-only facts (no UPDATE path in the domain model): reject mutation
 -- instead of silently allowing an evidence row to change underneath a
 -- recovered read.
@@ -397,7 +430,7 @@ DECLARE
 BEGIN
   FOREACH table_name IN ARRAY ARRAY[
     'revoked_signature', 'terminated_customer', 'correction_link', 'identity_link',
-    'consent_projection', 'webhook_nonce', 'audit_link'
+    'webhook_nonce', 'audit_link', 'automation_run', 'automation_review'
   ]
   LOOP
     EXECUTE format('DROP TRIGGER IF EXISTS guard_row ON delivery.%I', table_name);
@@ -422,7 +455,10 @@ $m09_append_only$;
 GRANT SELECT, INSERT, UPDATE ON
   delivery.communication_preference, delivery.dispatch_job,
   delivery.publication_projection, delivery.entitlement_projection,
+  delivery.consent_projection, delivery.suppression
+TO longhao_m09;
+GRANT SELECT, INSERT ON
   delivery.revoked_signature, delivery.terminated_customer, delivery.correction_link,
-  delivery.identity_link, delivery.consent_projection, delivery.suppression,
-  delivery.webhook_nonce, delivery.audit_link
+  delivery.identity_link, delivery.webhook_nonce, delivery.audit_link,
+  delivery.automation_run, delivery.automation_review
 TO longhao_m09;

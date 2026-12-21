@@ -23,6 +23,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .automation import AutomationReview, AutomationRun, ExceptionSummary
 from .domain import (
     AuditEvent,
     ChannelBinding,
@@ -41,7 +42,6 @@ from .domain import (
     StaleVersionError,
     WebhookNonceReceipt,
     canonical_hash,
-    new_id,
     require_uuid,
     utc_now,
 )
@@ -124,6 +124,7 @@ class PostgresRepository:
             "delivery.entitlement_projection", "delivery.revoked_signature", "delivery.terminated_customer",
             "delivery.correction_link", "delivery.identity_link", "delivery.consent_projection",
             "delivery.suppression", "delivery.webhook_nonce", "delivery.audit_link",
+            "delivery.automation_run", "delivery.automation_review",
             "core.outbox", "core.inbox", "core.idempotency_record",
         )
         insert_only = ("core.audit_event",)
@@ -245,6 +246,13 @@ class _Unit:
         if area == "preference":
             self.load_consents(state)
             self.load_suppressions(state)
+        if area == "automation":
+            for row in self.rows("SELECT * FROM delivery.automation_run WHERE tenant_id=%s"):
+                row["source_refs"] = tuple(map(str, row["source_refs"]))
+                row["summaries"] = tuple(ExceptionSummary(**item) for item in row["summaries"])
+                state.automation_runs[self.tenant, row["id"]] = AutomationRun(**row)
+            for row in self.rows("SELECT * FROM delivery.automation_review WHERE tenant_id=%s"):
+                state.automation_reviews[self.tenant, row["id"]] = AutomationReview(**row)
         if area == "outbox":
             self.load_outbox(state)
         if self.scope.command:
@@ -357,11 +365,19 @@ class _Unit:
         """, actor, operation, key), None)
         if not row:
             return
+        _require(row["completed_at"] and isinstance(row["redacted_response"], dict))
+        response = row["redacted_response"]
+        error = None
+        if row["response_status"] == 409:
+            _require("code" in response and "detail" in response)
+            error = ConflictError(response["detail"], code=response["code"])
+            response = {}
+        else:
+            _require(row["response_status"] in (200, 201, 202))
         state.idempotency[self.tenant, actor, operation, key] = IdempotencyReceipt(
             tenant_id=self.tenant, actor_id=actor, operation=operation, key=key,
             request_sha256=row["request_sha256"], response_status=row["response_status"],
-            response_value=dict(row["redacted_response"]) if row["redacted_response"] is not None else None,
-            error=None, completed_at=row["completed_at"],
+            response_value=response, error=error, completed_at=row["completed_at"],
         )
 
     # ---- flush ----------------------------------------------------------
@@ -382,6 +398,15 @@ class _Unit:
         self.save_identity_links(before, state)
         self.save_consents(before, state)
         self.save_suppressions(before, state)
+        for old, run in _changed(before.automation_runs, state.automation_runs):
+            _require(not old)
+            data = asdict(run)
+            data["source_refs"] = [UUID(value) for value in run.source_refs]
+            data["summaries"] = Jsonb(data["summaries"])
+            self.insert("delivery.automation_run", **data)
+        for old, review in _changed(before.automation_reviews, state.automation_reviews):
+            _require(not old)
+            self.insert("delivery.automation_review", **asdict(review))
         self.save_inbox(before, state)
         self.save_idempotency(before, state)
         self.save_audit(before, state)
@@ -499,16 +524,21 @@ class _Unit:
                 self.insert("delivery.identity_link", customer_id=key[1], provider=provider, linked_at=utc_now())
 
     def save_consents(self, before: StoreState, state: StoreState) -> None:
-        # Append-only: every customer.consent_changed event carries a fresh
-        # consent_id (grant and withdrawal are separate events/rows), so an
-        # existing key is never legitimately re-written.
         for key, consent in state.consents.items():
-            if key in before.consents or key[0] != self.tenant:
+            old = before.consents.get(key)
+            if old == consent:
                 continue
-            self.insert(
-                "delivery.consent_projection", consent_id=key[1], customer_id=consent["customer_id"],
-                purpose=consent["purpose"], granted=consent["granted"], recorded_at=utc_now(),
-            )
+            _require(key[0] == self.tenant)
+            if old:
+                _require((old["customer_id"], old["purpose"]) == (consent["customer_id"], consent["purpose"]))
+                changed = self.db.execute(
+                    "UPDATE delivery.consent_projection SET granted=%s, recorded_at=%s "
+                    "WHERE tenant_id=%s AND consent_id=%s",
+                    (consent["granted"], utc_now(), self.tenant, key[1]),
+                ).rowcount
+                _require(changed == 1)
+            else:
+                self.insert("delivery.consent_projection", consent_id=key[1], recorded_at=utc_now(), **consent)
 
     def save_suppressions(self, before: StoreState, state: StoreState) -> None:
         # Mutable: CRM can re-toggle the same (customer_id, scope) suppression.
@@ -547,12 +577,20 @@ class _Unit:
                 _require(updated == 1)
 
     def save_idempotency(self, before: StoreState, state: StoreState) -> None:
-        for old, receipt in _changed(before.idempotency, state.idempotency):
-            _require(not old and not receipt.error)
+        # Exceptions compare by identity after deepcopy. Replayed immutable
+        # conflicts are existing receipts, never fresh INSERTs.
+        for key in state.idempotency.keys() - before.idempotency.keys():
+            receipt = state.idempotency[key]
+            _require(key == (self.tenant, receipt.actor_id, receipt.operation, receipt.key)
+                     and receipt.tenant_id == self.tenant)
+            response = receipt.response_value
+            if receipt.error:
+                _require(isinstance(receipt.error, ConflictError) and receipt.response_status == 409)
+                response = {"code": receipt.error.code, "detail": receipt.error.detail}
             self.insert(
                 "core.idempotency_record", actor_id=receipt.actor_id, operation=receipt.operation,
                 idempotency_key=receipt.key, request_sha256=receipt.request_sha256,
-                response_status=receipt.response_status, redacted_response=Jsonb(receipt.response_value),
+                response_status=receipt.response_status, redacted_response=Jsonb(response),
                 completed_at=receipt.completed_at, expires_at="infinity",
             )
 
@@ -563,12 +601,16 @@ class _Unit:
         position, prior = (tip["position"], tip["event_hash"]) if tip else (0, None)
         for event in state.audit_events:
             record = dict(
-                actor_id=event.actor_id, action=event.action, resource_type="delivery." + event.aggregate_type,
+                id=event.id, tenant_id=event.tenant_id, actor_id=event.actor_id, action=event.action,
+                resource_type="delivery." + event.aggregate_type,
                 resource_id=event.aggregate_id or event.id, correlation_id=event.correlation_id,
                 outcome="denied" if event.result in {"denied", "failed"} else "success", classification="personal",
                 occurred_at=event.recorded_at, prior_hash=prior,
             )
             meta = dict(purpose=event.purpose, result=event.result, reason_code=event.reason_code, aggregate_version=event.aggregate_version)
+            if hasattr(event, "eligibility"):
+                # Persist the authorization evidence without the access URL.
+                meta["eligibility"] = json.loads(json.dumps(asdict(event.eligibility), default=str))
             prior = canonical_hash(dict(record, redacted_changes=meta))
             self.insert("core.audit_event", **record, redacted_changes=Jsonb(meta), event_hash=prior)
             position += 1
