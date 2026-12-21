@@ -79,6 +79,7 @@ export interface ReportVersion {
   signed_file_sha256: string | null;
   state: ReportVersionState;
   channel_texts: ChannelText[];
+  recommendation_version_ids: string[];
   audience_policy: AudiencePolicy;
   valid_from: string;
   valid_until: string;
@@ -86,6 +87,17 @@ export interface ReportVersion {
   signed_at: string | null;
   signature_id: string | null;
   required_review_ids: string[];
+}
+
+export interface SigningPreview extends Pick<ReportVersion,
+  "tenant_id" | "report_id" | "version" | "version_number" | "report_content_sha256" |
+  "bundle_manifest_sha256" | "required_review_ids" | "recommendation_version_ids"> {
+  actor_id: string;
+  credential_id: string;
+  report_version_id: string;
+  qualification: "valid" | "invalid" | "unknown";
+  channels: Pick<ChannelText, "channel" | "body_sha256" | "recommendation_version_ids">[];
+  audience_policy_sha256: string;
 }
 
 export interface ReviewDecision {
