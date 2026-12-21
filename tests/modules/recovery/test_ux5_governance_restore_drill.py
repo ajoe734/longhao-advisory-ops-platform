@@ -77,3 +77,24 @@ def test_fake_port_attempts_cannot_be_hidden_by_failed_calls():
         cases.vendor.notify()
     with pytest.raises(drill.DrillError, match="unexpected_provider_call"):
         governance._effects(cases)
+
+
+def test_vm_cannot_launch_postgres_or_consult_configured_database(monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("LONGHAO_TEST_DATABASE_URL", "private-value")
+    monkeypatch.setattr(governance.fixtures, "binaries", lambda: pytest.fail("PG discovery"))
+    monkeypatch.setattr(governance.psycopg, "connect", lambda *a, **kw: pytest.fail("connected"))
+    assert drill.main(["--source", "governance"]) == 1
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["status"] == "failed" and report["reason"] == "hosted_postgres_required"
+    assert "private-value" not in output.out + output.err
+
+
+@pytest.mark.parametrize("key", ["PGHOSTADDR", "PGSERVICE", "PGOPTIONS", "LONGHAO_ENV"])
+def test_unsafe_environment_fails_before_initdb(monkeypatch, key):
+    monkeypatch.setattr(governance, "hosted", lambda: True)
+    monkeypatch.setenv(key, "production")
+    monkeypatch.setattr(governance.fixtures, "binaries", lambda: pytest.fail("PG discovery"))
+    with pytest.raises(drill.DrillError, match="unsafe_environment"):
+        drill.run_drill(source="governance")
