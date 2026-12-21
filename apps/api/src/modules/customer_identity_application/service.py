@@ -109,10 +109,14 @@ class CustomerIdentityApplicationService:
     ) -> None:
         if not isinstance(hmac_key, bytes) or len(hmac_key) < 32:
             raise ValueError("M01 HMAC key must contain at least 32 bytes")
-        if environment not in {"development", "test"} and any(
-            getattr(adapter, "is_fake", None) is not False for adapter in (repository, identity_provider, evidence, customer_sources)
-        ):
-            raise RuntimeError("fake M01 adapters are forbidden in production")
+        if environment not in {"development", "test"}:
+            from .postgres_repository import PostgresRepository
+
+            if type(repository) is not PostgresRepository or any(
+                getattr(adapter, "is_fake", None) is not False
+                for adapter in (repository, repository.protection, identity_provider, evidence, customer_sources)
+            ):
+                raise RuntimeError("fake M01 adapters are forbidden in production")
         self.repository = repository
         self.identity_provider = identity_provider
         self.evidence = evidence
