@@ -213,3 +213,202 @@ def test_late_receipt_failure_rolls_back_every_write(pg):
     pg.db.execute("ALTER TABLE customer.command_response DROP CONSTRAINT fixture_failure")
     assert not _ingest(pg.service(), body).idempotency_replayed
     assert _counts(pg.db) == (1, 1, 1, 1, 1, 1, 1, 2, 1, 1)
+
+
+def _race(*calls):
+    barrier = Barrier(len(calls))
+
+    def run(call):
+        barrier.wait(timeout=10)
+        try:
+            return call()
+        except (StaleVersionError, ConflictError) as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        return list(pool.map(run, calls))
+
+
+def test_two_connections_same_key_and_version_competition(pg, operator, supervisor):
+    a, b = pg.service(), pg.service()
+    first, second = _race(
+        lambda: create_customer(a, operator, PROOF_A, "same-key"),
+        lambda: create_customer(b, operator, PROOF_A, "same-key"),
+    )
+    assert first.data == second.data and first.idempotency_replayed != second.idempotency_replayed
+    assert _counts(pg.db) == (1, 1, 1, 0, 0, 0, 1, 2, 1, 1)
+    customer = first.data["id"]
+
+    def update(service, name):
+        return service.update_customer(operator, customer, {"display_name": name},
+                                       expected_version=1, idempotency_key="change-" + name)
+
+    results = _race(lambda: update(a, "left"), lambda: update(b, "right"))
+    assert sorted(r.status for r in results) == [200, 412]
+    winner = next(r for r in results if r.status == 200)
+    loser = next(r for r in results if r.status == 412)
+    assert loser.current_version == 2
+    current = pg.service().get_customer(operator, customer)
+    assert current.etag == '"2"' and current.data["display_name"] == winner.data["display_name"]
+    assert _counts(pg.db)[7:] == (3, 2, 2)
+    assert not pg.db.execute("""SELECT 1 FROM core.idempotency_record WHERE tenant_id=%s
+                                AND redacted_response::text LIKE '%%display_name%%'""", (TENANT,)).fetchall()
+    assert create_customer(b, operator, PROOF_A, "same-key").data == first.data
+    # HTTP keys belong to one actor and operation. The outbox is producer-wide.
+    peer = replace(operator, actor_id=SUPERVISOR)
+    other = create_customer(b, peer, PROOF_B, "same-key")
+    assert other.data["id"] != customer and _counts(pg.db)[7:] == (5, 3, 3)
+    assert len(a.list_customer_merges(supervisor).data["items"]) == 1
+
+
+def test_rls_role_and_worker_tenant_isolation(pg, operator):
+    for login in ("postgres", "wrong_module"):
+        with pytest.raises(RuntimeError, match="role"):
+            _service(make_conninfo(pg.dsn, user=login), pg.folder)
+    service = pg.service()
+    with pytest.raises(ForbiddenError):
+        service.repository.atomic(lambda state: None, scope=None)
+    with pytest.raises(ForbiddenError):
+        service.list_customers(replace(operator, actor_id=str(uuid4())))
+    body = _body(1)
+    customer = _ingest(service, body).data["customer_id"]
+    foreign = replace(operator, tenant_id=OTHER)
+    with pytest.raises(NotFoundError):
+        service.get_legendflow_registration(foreign, RID)
+    with pytest.raises(NotFoundError):
+        service.get_customer(foreign, customer)
+    with psycopg.connect(pg.dsn) as db:
+        db.execute("SET LOCAL ROLE longhao_m01")
+        assert db.execute("SELECT * FROM customer.registration").fetchall() == []
+        db.execute("SELECT set_config('app.tenant_id', %s, true)", (OTHER,))
+        assert db.execute("SELECT * FROM customer.registration_version").fetchall() == []
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            db.execute("INSERT INTO customer.registration VALUES (%s,%s,%s)", (TENANT, uuid4(), customer))
+    # The same subject, event, key and registration ID in another tenant are independent.
+    other = _ingest(service, body, replace(ADAPTER, tenant_id=OTHER))
+    assert other.data["customer_id"] != customer
+    assert service.get_legendflow_registration(foreign, RID).data["customer_id"] == other.data["customer_id"]
+    bus = LocalEventBus()
+    assert OutboxPublisher(service.repository, bus, scope=WORKER).run_once("fixture").processed == 2
+    assert {e["tenant_id"] for e in bus.envelopes.values()} == {TENANT}
+    assert pg.db.execute("SELECT status FROM core.outbox WHERE tenant_id=%s", (OTHER,)).fetchall() == [
+        ("pending",), ("pending",),
+    ]
+
+
+def test_competing_corrections_and_restart_after_unknown_dispatch(pg, operator):
+    a, b = pg.service(), pg.service()
+    _ingest(a, _body(1))
+    body = dict(requested_fields=["answers_version"], reason_code="fixture")
+
+    def request(service, key):
+        return service.request_legendflow_correction(operator, RID, body, expected_version=1, idempotency_key=key)
+
+    calls = _race(lambda: request(a, "request-a"), lambda: request(b, "request-b"))
+    assert sorted(r.status for r in calls) == [202, 409]
+    original = next(r for r in calls if r.status == 202)
+    key = "request-a" if calls[0] is original else "request-b"
+    adapter = LocalLegendFlowCorrectionAdapter()
+    adapter.failure_mode = "unknown"
+    assert LegendFlowCorrectionWorker(a.repository, adapter, scope=WORKER).run_once("one").retried == 1
+    [sent_id] = adapter.requests
+    assert sent_id == original.data["id"]
+    pg.db.execute("UPDATE customer.m01_job SET next_attempt_at=NULL WHERE tenant_id=%s", (TENANT,))
+    _ingest(b, _body(2))
+    adapter.request_correction = lambda _: pytest.fail("unknown result must only be looked up")
+    worker = LegendFlowCorrectionWorker(pg.service().repository, adapter, scope=WORKER)
+    assert worker.run_once("two").processed == 1
+    assert worker.run_once("three").processed == 0
+    replay = request(pg.service(), key)
+    assert replay.idempotency_replayed and replay.data == original.data
+    receipt = pg.service().get_legendflow_registration(operator, RID, include_open_corrections=True)
+    [entry] = receipt.data["open_corrections"]
+    assert receipt.etag == '"2"' and entry["original_registration_version"] == 1
+    assert entry["job_id"] and entry["request"]["state"] == "sent"
+    assert entry["request"]["provider_reference"] == adapter.lookup_correction(sent_id)
+    assert pg.db.execute("SELECT status,attempt_count FROM customer.m01_job WHERE tenant_id=%s",
+                         (TENANT,)).fetchall() == [("completed", 2)]
+
+
+def test_inbox_projection_rollback_replay_hash_and_scope(pg, operator):
+    service = pg.service()
+    customer = create_customer(service, operator, PROOF_A, "inbox-create").data["id"]
+    assignment = str(uuid4())
+    event = incoming("ownership.assignment_changed", "M11", "maintenance_assignment", assignment, 1, {
+        "assignment_id": assignment, "customer_id": customer, "salesperson_id": SUPERVISOR,
+        "effective_at": NOW.isoformat(), "state": "active",
+    })
+    consumer = M01EventConsumer(service.repository, scope=WORKER)
+    with pytest.raises(ValidationError, match="tenant"):
+        consumer.consume(dict(event, tenant_id=OTHER))
+    pg.db.execute("ALTER TABLE core.inbox ADD CONSTRAINT fixture_failure CHECK (false) NOT VALID")
+    with pytest.raises(DependencyUnavailableError):
+        consumer.consume(event)
+    assert pg.db.execute("SELECT count(*) FROM core.inbox WHERE tenant_id=%s", (TENANT,)).fetchone() == (0,)
+    assert service.get_customer(operator, customer).etag == '"1"'
+    pg.db.execute("ALTER TABLE core.inbox DROP CONSTRAINT fixture_failure")
+    other = M01EventConsumer(pg.service().repository, scope=WORKER)
+    results = _race(lambda: consumer.consume(event), lambda: other.consume(event))
+    assert sorted(r.status for r in results) == ["applied", "duplicate"]
+    assert pg.service().get_customer(operator, customer).data["maintenance_owner_id"] == SUPERVISOR
+    payload = {**event["payload"], "state": "released"}
+    with pytest.raises(ConflictError, match="different payload"):
+        other.consume(dict(event, payload=payload, payload_sha256=canonical_hash(payload)))
+    assert pg.db.execute("SELECT count(*) FROM core.audit_event WHERE tenant_id=%s AND action LIKE 'm01.consume.%%'",
+                         (TENANT,)).fetchone() == (1,)
+    assert pg.db.execute("SELECT status,aggregate_type FROM core.inbox WHERE tenant_id=%s",
+                         (TENANT,)).fetchall() == [("applied", "maintenance_assignment")]
+
+
+def test_outbox_reclaims_expired_lease_and_reconciles_before_publish(pg, operator):
+    service = pg.service()
+    create_customer(service, operator, PROOF_A, "outbox-create")
+    bus = LocalEventBus()
+    publisher = OutboxPublisher(service.repository, bus, scope=WORKER)
+    [(lease, reconcile)] = publisher._lease("old", 1)
+    assert not reconcile and lease.sequence_no == 1
+    bus.publish(lease.envelope())  # Simulate process loss between external acceptance and commit.
+    pg.db.execute("UPDATE core.outbox SET lease_until=now()-interval '1 minute' WHERE event_id=%s", (lease.event_id,))
+    publish = bus.publish
+
+    def dispatch(event):
+        assert event["event_id"] != lease.event_id
+        return publish(event)
+
+    bus.publish = dispatch
+    other = OutboxPublisher(pg.service().repository, bus, scope=WORKER)
+    results = _race(lambda: publisher.run_once("new-a"), lambda: other.run_once("new-b"))
+    assert sum(r.processed for r in results) == 2
+    assert sorted(e["sequence_no"] for e in bus.envelopes.values()) == [1, 2]
+    assert other.run_once("restart").processed == 0
+    with pytest.raises(ConflictError):
+        publisher._complete(lease)
+
+
+def test_applications_touches_withdrawal_consent_and_alias(pg, operator, supervisor):
+    a, b = pg.service(), pg.service()
+    customer = create_customer(a, operator, PROOF_A, "app-create").data["id"]
+    actor = customer_context(customer)
+    first = a.create_application(actor, application_body(customer), idempotency_key="application-1")
+    second = b.create_application(actor, application_body(customer, "touch:2"), idempotency_key="application-2")
+    assert first.data == second.data
+    application = first.data["id"]
+    assert a.repository.atomic(lambda s: s.applications[TENANT, application].acquisition_touches,
+                               scope=Scope.of(actor)) == ["touch:first", "touch:2"]
+    b.withdraw_application(actor, application, {"reason_code": "fixture"}, expected_version=1,
+                           idempotency_key="withdraw-1")
+    assert a.get_application(actor, application).data["state"] == "withdrawn"
+    b.evidence.add(TENANT, PROOF_B, customer)
+    consent = b.record_consent(actor, customer, dict(purpose="privacy", document_version="one",
+                               document_sha256="b"*64, granted=True, evidence_asset_id=PROOF_B),
+                               expected_version=2, idempotency_key="consent-1")
+    saved = a.repository.atomic(lambda s: s.consents[TENANT, consent.data["id"]], scope=Scope.of(actor))
+    assert saved.document_sha256 == "b"*64
+    source = create_customer(a, operator, PROOF_B, "app-other").data["id"]
+    [case] = b.list_customer_merges(supervisor).data["items"]
+    b.decide_customer_merge(supervisor, case["id"], {
+        "decision": "approve", "reason_code": "fixture", "evidence_asset_ids": [PROOF_A],
+    }, expected_version=1, idempotency_key="merge-case")
+    assert a.repository.atomic(lambda s: s.aliases[TENANT, source], scope=Scope.of(operator)) == customer
+    assert pg.db.execute("SELECT evidence_role FROM customer.merge_case_evidence WHERE tenant_id=%s ORDER BY 1",
+                         (TENANT,)).fetchall() == [("proposal",), ("review",)]
