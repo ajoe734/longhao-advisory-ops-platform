@@ -1,11 +1,12 @@
-"""Read projections and original-request lookup adapters for M07, M09 and M14."""
+"""Read-only UC-21 provider and governance projections."""
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
-from typing import Any
+from typing import Any, Callable, Protocol, TypeVar
+from uuid import UUID
 
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, Principal
@@ -16,6 +17,8 @@ from modules.legendflow_delivery.domain import (
 from modules.people.policy import RecoveryAccess, SIGNING_ROLE
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
 from modules.report_signature.service import RecoverySession
+
+from . import privacy_ports as personal, security_incident_ports as incident, vendor_ports as vendor
 
 # Internal command capability, never a directory or login role.
 ORIGINAL_SIGNER = "signature_recovery_owner"
@@ -286,3 +289,88 @@ class RecoverySources:
     def _require_synthetic(adapter: Any) -> None:
         if not getattr(adapter, "is_fake", False):
             raise PlatformError(503, "RECOVERY_ADAPTER_UNAVAILABLE", "合成查詢 adapter 未載入。", retryable=True)
+
+
+@dataclass(frozen=True, slots=True)
+class CaseGrant:
+    """Current duty and last committed aggregate version from the authoritative journal.
+
+    Zero explicitly attests a new case. Missing history must never default to zero.
+    """
+    principal: Principal
+    aggregate: str
+    case_id: UUID
+    action: str
+    committed_version: int
+
+
+class CaseAuthority(Protocol):
+    def resolve(self, tenant_id: UUID, actor_id: UUID, aggregate: str, case_id: UUID,
+                action: str) -> CaseGrant | None:
+        """Resolve current identity, employment and purpose against this exact original."""
+        ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TrustedGovernanceSources:
+    """Server adapters only. No defaults, inferred rights or synthetic world."""
+    authority: CaseAuthority
+    incident_evidence: incident.IncidentEvidence
+    incident_receipts: incident.IncidentReceipts
+    privacy_originals: personal.PrivacyOriginals
+    privacy_receipts: personal.PrivacyReceipts
+    vendor_scopes: vendor.VendorScopes
+    vendor_assessments: vendor.VendorAssessments
+    vendor_receipts: vendor.VendorReceipts
+
+
+_Projection = TypeVar("_Projection")
+
+
+def _read(expected: type[_Projection], reader: Callable[..., _Projection | None],
+          *args: object) -> _Projection | None:
+    try:
+        value = reader(*args)
+    except Exception:
+        # Even PlatformError from a backend may contain privileged details.
+        raise PlatformError(503, "GOVERNANCE_SOURCE_UNAVAILABLE") from None
+    if value is not None and type(value) is not expected:
+        raise PlatformError(503, "GOVERNANCE_SOURCE_INVALID")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class GovernanceProjections:
+    """Check concrete records at the boundary. Domain handlers verify material and identity."""
+    sources: TrustedGovernanceSources
+    test_fixture: bool
+
+    def impact(self, tenant_id: UUID, uid: UUID) -> incident.Impact | None:
+        value = _read(incident.Impact, self.sources.incident_evidence.impact, tenant_id, uid)
+        if value is not None and value.synthetic is True and not self.test_fixture:
+            raise PlatformError(403, "INCIDENT_ACCESS_DENIED")
+        return value
+
+    def evidence(self, tenant_id: UUID, uid: UUID, action: str, version: int) -> incident.Evidence | None:
+        return _read(incident.Evidence, self.sources.incident_evidence.evidence, tenant_id, uid, action, version)
+
+    def read(self, tenant_id: UUID, uid: UUID) -> personal.Original | None:
+        return _read(personal.Original, self.sources.privacy_originals.read, tenant_id, uid)
+
+    def scope(self, tenant_id: UUID, uid: UUID) -> vendor.VendorScope | None:
+        value = _read(vendor.VendorScope, self.sources.vendor_scopes.scope, tenant_id, uid)
+        if value is not None and value.synthetic is True and not self.test_fixture:
+            raise PlatformError(403, "VENDOR_ACCESS_DENIED")
+        return value
+
+    def assessment(self, tenant_id: UUID, uid: UUID, digest: str) -> vendor.Terms | None:
+        return _read(vendor.Terms, self.sources.vendor_assessments.assessment, tenant_id, uid, digest)
+
+
+@dataclass(frozen=True, slots=True)
+class OriginalReceipts:
+    expected: type[incident.Receipt] | type[personal.Receipt] | type[vendor.ExitReceipt]
+    reader: Callable[[UUID, UUID, UUID], incident.Receipt | personal.Receipt | vendor.ExitReceipt | None]
+
+    def lookup(self, tenant_id: UUID, uid: UUID, operation_id: UUID):
+        return _read(self.expected, self.reader, tenant_id, uid, operation_id)

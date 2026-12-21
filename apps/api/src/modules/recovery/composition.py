@@ -1,4 +1,4 @@
-"""Server-side composition for the synthetic UC-21 recovery workbenches."""
+"""Server-side composition for the UC-21 recovery workbenches."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,16 +6,19 @@ from threading import Lock
 from typing import Never
 from uuid import UUID
 
-from longhao_platform.app import PlatformRuntime
+from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, Principal
 
+from . import privacy, privacy_ports, security_incident, security_incident_ports, vendor, vendor_ports
 from .privacy import PrivacyRequests
 from .privacy_ports import PrivacyAccess, PrivacyOriginals, PrivacyReceipts
 from .security_incident import SecurityIncidents
 from .security_incident_ports import IncidentAccess, IncidentEvidence, IncidentReceipts
 from .service import RecoveryWorkbench
-from .sources import RecoverySources
+from .sources import (
+    CaseAuthority, CaseGrant, GovernanceProjections, OriginalReceipts, RecoverySources, TrustedGovernanceSources,
+)
 from .vendor import VendorGovernance
 from .vendor_ports import VendorAccess, VendorAssessments, VendorReceipts, VendorScopes
 
@@ -52,7 +55,7 @@ class GovernancePorts:
 
 @dataclass(frozen=True, slots=True)
 class RecoveryServices:
-    workbench: RecoveryWorkbench
+    workbench: RecoveryWorkbench | None
     incidents: SecurityIncidents
     privacy: PrivacyRequests
     vendors: VendorGovernance
@@ -68,6 +71,66 @@ class _Access:
         except Exception:
             # Let the core record its normal denial, without exposing provider details.
             return False
+
+
+@dataclass(frozen=True, slots=True)
+class _CaseAccess:
+    runtime: PlatformRuntime
+    authority: CaseAuthority
+    aggregate: str
+
+    def allowed(self, actor: Principal, uid: UUID, action: str) -> bool:
+        if (type(actor) is not Principal or actor.enabled is not True or actor.actor_type != "human"
+                or not actor.subject or not actor.roles or not isinstance(actor.roles, frozenset)
+                or not all(isinstance(value, UUID) for value in (actor.actor_id, actor.tenant_id, uid))):
+            return False
+        grant = self.authority.resolve(actor.tenant_id, actor.actor_id, self.aggregate, uid, action)
+        if (type(grant) is not CaseGrant or type(grant.principal) is not Principal
+                or grant.principal.enabled is not True or grant.principal != actor
+                or (grant.aggregate, grant.case_id, grant.action) != (self.aggregate, uid, action)
+                or type(grant.committed_version) is not int):
+            return False
+        # A fresh process with an empty store cannot accept an old creation
+        # command as new. The independent journal must attest version zero.
+        row = self.runtime.commands.store.aggregate(actor.tenant_id, self.aggregate, uid)
+        return grant.committed_version == (row.version if row else 0)
+
+
+def configure_trusted_governance(runtime: PlatformRuntime, sources: TrustedGovernanceSources) -> None:
+    """Bind the native issuer and owner projections before creating the router."""
+    with _COMPOSITION_LOCK:
+        if (runtime.config.synthetic_providers is not False or runtime.config.environment == "production"
+                or isinstance(runtime.base_authenticator, SyntheticAuthenticator)
+                or isinstance(runtime.authenticator, SyntheticAuthenticator)):
+            raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
+        if hasattr(runtime, "_recovery_services") or hasattr(runtime, "_governance_ports"):
+            raise PlatformError(500, "GOVERNANCE_ALREADY_CONFIGURED")
+        if type(sources) is not TrustedGovernanceSources:
+            raise PlatformError(500, "GOVERNANCE_PORTS_INVALID")
+
+        projections = GovernanceProjections(sources, runtime.config.environment == "test")
+
+        def access(aggregate: str, **readers: object):
+            return _access(_CaseAccess(runtime, sources.authority, aggregate),
+                           resolve=sources.authority, **readers)
+
+        def receipts(expected: type, port: object):
+            lookup = getattr(port, "lookup", None)
+            return OriginalReceipts(expected, lookup) if callable(lookup) else _CLOSED
+
+        runtime._governance_ports = GovernancePorts(
+            incident_access=access(security_incident.AGGREGATE, impact=sources.incident_evidence,
+                                   evidence=sources.incident_evidence, lookup=sources.incident_receipts),
+            incident_evidence=projections,
+            incident_receipts=receipts(security_incident_ports.Receipt, sources.incident_receipts),
+            privacy_access=access(privacy.AGGREGATE, read=sources.privacy_originals, lookup=sources.privacy_receipts),
+            privacy_originals=projections,
+            privacy_receipts=receipts(privacy_ports.Receipt, sources.privacy_receipts),
+            vendor_access=access(vendor.AGGREGATE, scope=sources.vendor_scopes,
+                                 assessment=sources.vendor_assessments, lookup=sources.vendor_receipts),
+            vendor_scopes=projections, vendor_assessments=projections,
+            vendor_receipts=receipts(vendor_ports.ExitReceipt, sources.vendor_receipts),
+        )
 
 
 def configure_governance(runtime: PlatformRuntime, ports: GovernancePorts) -> None:
@@ -89,15 +152,17 @@ def _access(authority: IncidentAccess | PrivacyAccess | VendorAccess, **readers:
     return _Access(authority)
 
 
-def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld) -> RecoveryServices:
+def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld | None) -> RecoveryServices:
     """Each constructor registers a handler on this runtime's command bus exactly once."""
     with _COMPOSITION_LOCK:
+        if (world is not None) != runtime.config.synthetic_providers:
+            raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
         services = getattr(runtime, "_recovery_services", None)
         if services is None:
             ports = getattr(runtime, "_governance_ports", GovernancePorts())
             bus = runtime.commands
             services = RecoveryServices(
-                workbench=RecoveryWorkbench(runtime, RecoverySources(world)),
+                workbench=RecoveryWorkbench(runtime, RecoverySources(world)) if world is not None else None,
                 incidents=SecurityIncidents(
                     bus, ports.incident_evidence, ports.incident_receipts,
                     access=_access(ports.incident_access, impact=ports.incident_evidence,
@@ -114,6 +179,7 @@ def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld) -> Recover
                 ),
             )
             # S21.2 RecoveryWorld checks the identity of the seeded provider workbench.
-            runtime._recovery_workbench = services.workbench
+            if services.workbench is not None:
+                runtime._recovery_workbench = services.workbench
             runtime._recovery_services = services
         return services
