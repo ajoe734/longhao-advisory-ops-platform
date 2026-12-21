@@ -78,3 +78,18 @@ python3 -m pytest -q tests/modules/service_cases --ignore="$file" tests/modules/
 | 舊入口仍不相容 | 在測試提交執行上節兩例最小重現，退出 1，成本 1 setup error、QA 1 failed，均命中同一手建防護。兩次執行各有 TestClient 棄用警告。整組結果沿用 A，本輪未修改產品碼或重跑整組。 |
 
 兩個入口仍未列入 write_scopes，待 Supervisor 協調後重跑整組。未送獨審或同版 CI。
+
+### DEV-16 同版整組回歸
+
+在 `95eb62f8f5e7a038e8e1bb72aa0f34749bcd4315`（與遠端分支一致，origin/dev 仍為 `e1736cf22692877a839b35c8475b97bd029b4a34`）合併執行專測及原回歸。已核對 dc51d6c5 為祖先，`git diff --check origin/dev...HEAD` 退出 0。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/service_cases tests/modules/crm/test_ux5_annual_obligation.py qa/test_ux_v4_crm.py qa/test_ux_v4_service.py --runxfail --tb=short
+```
+
+| 觸發情境 | 同版實跑結果及修正邊界 |
+| --- | --- |
+| 原案全流程與其餘回歸 | 退出 1，277 passed（含原專測 8 例）、1 failed、7 errors、1 項 TestClient 棄用警告，無跳過。 |
+| 成本與雙佇列舊測資 | 上述 work 仍阻斷成本組裝 4 例及 HTTP 3 例。雙佇列仍於手建年度案得到 409。QA 更新時需保留 advisory 共 4 案、兩頁 ID 聯集、獨立 support 案及跨租戶空集合。兩檔仍待 Supervisor 協調，未調整防護或縮減斷言。 |
+
+本輪只更新證據，獨審、同版 CI 與母卡驗收仍待辦。
