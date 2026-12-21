@@ -38,12 +38,17 @@ const { ValueAssessmentPanel } = load("panel");
 const { createAssessmentHostRead } = load("host");
 
 const child = spawn("python3", ["-B", "-u", "tests/modules/pricing/assessment_http_bridge.py"], {
-  cwd: repo, stdio: ["pipe", "pipe", "inherit"], timeout: 120_000, killSignal: "SIGKILL",
+  cwd: repo, stdio: ["pipe", "pipe", "inherit"],
   env: { ...process.env, PYTHONPATH: [".", "apps/api/src"].join(delimiter) },
 });
 let childError;
 child.on("error", error => { childError = error; });
-const closed = new Promise(resolve => child.once("close", (code, signal) => resolve({ code, signal })));
+// Node's spawn timeout can keep the test process alive after ENOENT (there is no exit event).
+const watchdog = setTimeout(() => child.kill("SIGKILL"), 120_000).unref();
+const closed = new Promise(resolve => child.once("close", (code, signal) => {
+  clearTimeout(watchdog);
+  resolve({ code, signal });
+}));
 after(async () => {
   child.stdin.end();
   const exit = await closed;
@@ -205,7 +210,7 @@ for (const [scenario, status, code, reads] of [
   ["other-tenant", 404, "ASSESSMENT_NOT_FOUND", [1, 0]],
   ["other-owner", 404, "ASSESSMENT_NOT_FOUND", [1, 0]],
   ["revoked", 404, "ASSESSMENT_NOT_FOUND", [2, 1]],
-  ["other", 404, "ASSESSMENT_NOT_FOUND", [1, 1]],
+  ["other-purpose", 404, "ASSESSMENT_NOT_FOUND", [1, 1]],
   ["unknown-purpose", 404, "ASSESSMENT_NOT_FOUND", [1, 1]],
 ]) {
   test(scenario + " returns " + status + " and denies display without retry", async t => {

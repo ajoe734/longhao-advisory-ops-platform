@@ -34,9 +34,9 @@ def prepare(scenario, authority, source, grant):
         return auth("sales", "qa-other-tenant ")
     if scenario == "revoked":
         source.on_load = lambda: setattr(authority, "grant", None)
-    elif scenario in ("other", "unknown-purpose"):
-        purpose = "other" if scenario == "other" else "unknown"
-        source.snapshot = replace(source.snapshot, evidence=replace(http.EVIDENCE, purpose=purpose))
+    elif scenario in ("other-purpose", "unknown-purpose"):
+        evidence = replace(http.EVIDENCE, purpose=scenario.removesuffix("-purpose"))
+        source.snapshot = replace(source.snapshot, evidence=evidence)
     elif scenario == "absent":
         source.snapshot = None
     elif scenario == "incomplete":
