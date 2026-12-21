@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Protocol
 
-from .domain import utc_now
+from longhao_platform.types import PlatformError, Principal, Request
 
+from .domain import ActorContext, ValidationError, require_uuid, utc_now
 from .http import create_fastapi_router
 from .ports import (
     ChannelProofPort,
@@ -27,6 +28,7 @@ from .repository import Repository
 from .service import LegendflowDeliveryService
 
 if TYPE_CHECKING:
+    from longhao_platform.app import Authenticator, PlatformRuntime
     from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
     from workers.tasks.legendflow_delivery.tasks import DispatchWorker, EventPublisherPort, OutboxPublisher
 
@@ -41,6 +43,45 @@ def configured_repository(dsn: str) -> Repository:
     if not dsn or not dsn.strip():
         raise RuntimeError("M09 PostgreSQL DSN is required (LONGHAO_M09_DATABASE_URL)")
     return PostgresRepository(dsn)
+
+
+class CustomerBindingPort(Protocol):
+    """M01 resolves the verified subject within the principal's tenant."""
+
+    is_fake: bool
+
+    def customer_for(self, principal: Principal) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class M09ContextResolver:
+    authenticator: Authenticator
+    bindings: CustomerBindingPort
+
+    def __post_init__(self) -> None:
+        require_trusted(self.authenticator, "authenticate")
+        require_trusted(self.bindings, "customer_for")
+
+    def __call__(self, request) -> ActorContext:
+        principal = self.authenticator.authenticate(Request(request.method, request.url.path, dict(request.headers)))
+        if (not isinstance(principal, Principal) or principal.enabled is not True
+                or principal.actor_type not in {"customer", "human", "service"}):
+            raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED")
+        customer = None
+        if principal.actor_type == "customer":
+            customer = self.bindings.customer_for(principal)
+            if not customer:
+                raise PlatformError(403, "CUSTOMER_BINDING_REQUIRED")
+        try:
+            return ActorContext(
+                tenant_id=require_uuid(str(principal.tenant_id), "tenant_id"),
+                actor_id=require_uuid(str(principal.actor_id), "actor_id"),
+                roles=principal.roles,
+                principal_type="staff" if principal.actor_type == "human" else principal.actor_type,
+                customer_id=require_uuid(customer, "customer_id") if customer else None,
+            )
+        except ValidationError as exc:
+            raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED") from exc
 
 
 @dataclass(frozen=True)
@@ -69,6 +110,8 @@ class M09Host:
 
     def service(self, *, environment: str = "production") -> LegendflowDeliveryService:
         self._validate_repository(environment)
+        if not isinstance(self.hmac_key, bytes) or len(self.hmac_key) < 32:
+            raise RuntimeError("M09 requires a host-supplied HMAC key")
         if environment == "production":
             require_trusted(self.publications, "get", "permits", "report_readable")
             require_trusted(getattr(self.publications, "report_eligibility", None), "resolve")
@@ -93,7 +136,7 @@ class M09Host:
 
     def router(self, context_resolver, *, environment: str = "production"):
         """The HTTP router's only trusted-assembly entry point for a real repository."""
-        if not callable(context_resolver):
+        if not callable(context_resolver) or (environment != "test" and type(context_resolver) is not M09ContextResolver):
             raise RuntimeError("M09 requires a server-side identity resolver")
         return create_fastapi_router(self.service(environment=environment), context_resolver)
 
@@ -116,3 +159,17 @@ class M09Host:
         if environment == "production":
             require_trusted(self.publisher, "publish", "lookup")
         return OutboxPublisher(self.repository, self.publisher)
+
+
+def register_configured(runtime: PlatformRuntime) -> None:
+    """Mount the configured M09 router without enabling any synthetic ports."""
+    host = getattr(runtime, "m09_host", None)
+    resolver = getattr(runtime, "m09_context_resolver", None)
+    if (getattr(runtime.config, "synthetic_providers", None) is not False
+            or getattr(runtime.config, "environment", None) not in {"production", "development", "test"}
+            or type(host) is not M09Host or type(resolver) is not M09ContextResolver
+            or resolver.authenticator is not runtime.authenticator):
+        raise RuntimeError("M09 requires a configured host and platform identity resolver")
+    if any("M09" in getattr(router, "tags", ()) for router in runtime.routers):
+        raise RuntimeError("M09 router already registered")
+    runtime.include_router(host.router(resolver))

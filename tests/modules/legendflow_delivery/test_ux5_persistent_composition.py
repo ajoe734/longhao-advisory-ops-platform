@@ -898,3 +898,165 @@ def test_unrelated_rejection_cannot_make_unknown_retryable(pg, operator, caller)
     host.channel_send.lookup.return_value = SendOutcome("accepted", "original-ref")
     assert host.dispatch_worker(environment="test").run_once("recover", TENANT).accepted == 1
     host.channel_send.send.assert_not_called()
+
+
+class _HostContract:
+    """Test-only host declarations. No external adapter is connected."""
+
+    is_fake = False
+
+    def __init__(self):
+        from uuid import UUID
+        from longhao_platform.types import Principal
+
+        self.principal = Principal(UUID(OPERATOR), UUID(TENANT), "fixture", frozenset({"delivery_operator"}))
+        self.customer_id = None
+        self.report_eligibility = self
+        self.lookups = []
+
+    def authenticate(self, request):
+        from longhao_platform.types import PlatformError
+
+        if request.headers.get("authorization") != "Bearer synthetic-host":
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+        return self.principal
+
+    def customer_for(self, principal):
+        assert principal == self.principal and principal.actor_type == "customer"
+        return self.customer_id
+
+    def current(self, tenant_id, entitlement_id):
+        assert (tenant_id, entitlement_id) == (TENANT, ENTITLEMENT_A1)
+        return EntitlementStatus(ENTITLEMENT_A1, MEMBER_A, "active", str(uuid4()), NOW.replace(year=NOW.year + 1))
+
+    def permits(self, tenant_id, publication_id, customer_id, entitlement_id):
+        return (tenant_id, publication_id, customer_id, entitlement_id) == (TENANT, PUBLICATION_X, MEMBER_A, ENTITLEMENT_A1)
+
+    def lookup(self, channel, key):
+        from modules.legendflow_delivery.ports import SendOutcome
+
+        self.lookups.append((channel, key))
+        return SendOutcome("accepted", "original-ref")
+
+    def _unexpected(self, *args, **kwargs):
+        pytest.fail("unexpected adapter call")
+
+    get = report_readable = recipients = content_sha256 = sign = verify = send = resolve = _unexpected
+
+
+def _configured_host(pg, ports):
+    return M09Host(
+        repository=configured_repository(pg.dsn), publications=ports, recipients=ports,
+        entitlements=ports, report_access=ports, channel_proof=ports, channel_send=ports,
+        integration_keys=ports, hmac_key=HMAC_KEY, clock=FixedClock(),
+    )
+
+
+def test_production_router_refuses_unverified_identity_callback(pg, operator):
+    host = _configured_host(pg, _HostContract())
+    with pytest.raises(RuntimeError, match="identity"):
+        host.router(lambda request: operator)
+
+
+def _runtime(pg, *, synthetic=False):
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from modules.legendflow_delivery.composition import M09ContextResolver
+
+    ports = _HostContract()
+    config = PlatformConfig(environment="test" if synthetic else "production",
+                            synthetic_providers=synthetic, allow_missing_modules=False)
+    runtime = PlatformRuntime.bootstrap(config, authenticator=ports, discover_modules=False)
+    runtime.m09_host = _configured_host(pg, ports)
+    runtime.m09_context_resolver = M09ContextResolver(ports, ports)
+    return runtime
+
+
+def test_configured_mount_rejects_missing_mixed_and_untrusted_dependencies(pg):
+    from longhao_platform.app import SyntheticAuthenticator
+    from longhao_platform.synthetic_world import existing_world
+    from modules.legendflow_delivery.composition import M09ContextResolver, register_configured
+
+    mixed = _runtime(pg, synthetic=True)
+    with pytest.raises(RuntimeError):
+        register_configured(mixed)
+    assert not mixed.routers
+    runtime = _runtime(pg)
+    host, auth = runtime.m09_host, runtime.authenticator
+    for bad in (None, SimpleNamespace(customer_for=lambda p: MEMBER_A), SyntheticAuthenticator()):
+        with pytest.raises(RuntimeError):
+            M09ContextResolver(auth, bad)
+        with pytest.raises(RuntimeError):
+            M09ContextResolver(bad, auth)
+    for invalid in (None, _host(pg.dsn), replace(host, hmac_key=None),
+                    replace(host, hmac_key="x" * 32), replace(host, channel_send=FakeChannelSendPort())):
+        runtime.m09_host = invalid
+        with pytest.raises(RuntimeError):
+            register_configured(runtime)
+    runtime.m09_host = host
+    for invalid in (None, lambda request: MEMBER_A, M09ContextResolver(_HostContract(), auth)):
+        runtime.m09_context_resolver = invalid
+        with pytest.raises(RuntimeError):
+            register_configured(runtime)
+    assert not runtime.routers and existing_world(runtime) is None
+
+
+def test_configured_platform_http_reauthenticates_and_recovers_the_original_record(pg):
+    from uuid import UUID
+    from fastapi.testclient import TestClient
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_world import existing_world
+    from modules.legendflow_delivery.composition import register_configured
+    from modules.legendflow_delivery.ports import SendOutcome
+
+    first = _host(pg.dsn)
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    first.channel_send.queue(key, SendOutcome("timeout", "original-ref"))
+    assert first.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
+    assert first.dispatch_worker(environment="test").run_once("initial", TENANT).unknown == 1
+
+    runtime = _runtime(pg)
+    auth = runtime.authenticator
+    register_configured(runtime)
+    with pytest.raises(RuntimeError, match="already registered"):
+        register_configured(runtime)
+    assert len(runtime.routers) == 1 and existing_world(runtime) is None
+    assert not runtime.module_statuses  # explicit mount does not claim plugin discovery
+    with TestClient(create_app(runtime)) as client:
+        path = "/api/v1/deliveries"
+        assert client.get(path).status_code == 401
+        client.headers["authorization"] = "Bearer synthetic-host"
+        row, = client.get(path).json()["items"]
+        assert (row["state"], row["provider_message_ref"]) == ("unknown", "original-ref")
+        recovery = path + "/" + row["id"] + "/reconciliation"
+        headers = {"If-Match": f'"{row["version"]}"', "Idempotency-Key": "platform-replay"}
+        response = client.post(recovery, headers=headers, json={"reason_code": "check"})
+        assert response.status_code == 202
+        assert (response.json()["id"], response.json()["state"]) == (row["id"], "accepted")
+        replay = client.post(recovery, headers=headers, json={"reason_code": "check"})
+        assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == response.json()
+        assert auth.lookups == [("legendflow", key)]
+
+        staff = auth.principal
+        auth.principal = replace(staff, enabled=False)
+        assert client.get(path).status_code == 403
+        auth.principal = replace(staff, actor_type="service")
+        assert client.get(path).status_code == 403
+        auth.principal = replace(staff, actor_type="customer", roles=frozenset({"member"}), actor_id=UUID(MEMBER_B))
+        feed = "/api/v1/member/feed"
+        assert client.get(feed).json()["code"] == "CUSTOMER_BINDING_REQUIRED"
+        auth.customer_id = MEMBER_A
+        assert client.get(path).status_code == 403
+        item, = client.get(feed, params={"customer_id": MEMBER_B}).json()["items"]
+        assert item["publication_id"] == PUBLICATION_X
+        auth.customer_id = MEMBER_B
+        assert client.get(feed, params={"customer_id": MEMBER_A}).json()["items"] == []
+
+        other = uuid4()
+        pg.db.execute("INSERT INTO core.tenant (id, code) VALUES (%s, 'other')", (other,))
+        pg.db.execute("INSERT INTO core.actor (tenant_id, id, subject_ref, actor_type, display_label) "
+                      "VALUES (%s,%s,'other-staff','human','fixture')", (other, OPERATOR))
+        auth.principal = replace(staff, tenant_id=other)
+        assert client.get(path, params={"tenant_id": TENANT}).json()["items"] == []
+        assert client.post(recovery, headers=headers, json={"reason_code": "check"}).status_code == 404
+        assert auth.lookups == [("legendflow", key)]
