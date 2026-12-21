@@ -571,6 +571,23 @@ test("denied read keeps the original hidden through a delayed denial and outage 
   assert.deepEqual(ui.paths(), ["GET " + url, "GET " + url, "GET " + url, "GET " + url + "?version=3", "GET " + url]);
 });
 
+test("denied read arriving after a same-case remount clears the visible internal record too", async t => {
+  let release;
+  const ui = await mount(t, checker, () => new Promise(resolve => { release = resolve; }),
+    internal({ review: "approve", reason: "PRIVATE-REVIEW" }), internal());
+  await ui.click("讀取最新報價");
+  await ui.render(undefined);
+  await ui.render(checker);
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /PRIVATE-REVIEW/);
+  await act(async () => release(problem(403, "QUOTE_ACCESS_DENIED")));
+  assert.match(ui.text(), /無權/);
+  assert.doesNotMatch(ui.text(), /PRIVATE-REVIEW|工作來源|條件版 2|1200\.00 TWD/);
+  await ui.click("讀取最新報價");
+  assert.ok(ui.button("核准此版"));
+  assert.equal(ui.posts().length, 0);
+});
+
 test("pre-dispatch 503 distinguishes missing authority from an uncertain write", async t => {
   const ui = await mount(t, checker, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"));
   await ui.click("讀取最新報價");
@@ -707,6 +724,22 @@ test("same-version duplicate receipts cannot be resubmitted by alternating earli
   await ui.render(adapter, props);
   assert.ok(!ui.button("核對並登錄回執"));
   assert.equal(ui.posts().length, 2);
+});
+
+test("same-version duplicate cannot unlock a new receipt if its terms change before confirmation", async t => {
+  const props = { onLocateOriginal() {} };
+  const fresh = structuredClone(adapter);
+  fresh.work.evidence_id = "new-accepted";
+  const ui = await mount(t, adapter, written("awaiting_customer", { version: 4 }));
+  await ui.render(adapter, props);
+  await ui.click("核對並登錄回執");
+  await ui.click("查詢原筆");
+  await ui.render(fresh, props);
+  fresh.work.document.fixed_price.amount = "9999.00";
+  await ui.click("核對並登錄回執");
+  assert.equal(ui.confirmations.length, 1);
+  assert.equal(ui.posts().length, 1);
+  assert.ok(!ui.button("核對並登錄回執"));
 });
 
 for (const [name, reply] of [
