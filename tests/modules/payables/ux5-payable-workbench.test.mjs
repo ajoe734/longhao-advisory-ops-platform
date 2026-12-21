@@ -33,48 +33,48 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4, UUID
 from fastapi.testclient import TestClient
 from longhao_platform.http import create_app
-from modules.payables.domain import CREATE, VERIFY, SUBMIT, APPROVE
-from test_commands import Case, proposal, MAKER, CHECKER, TENANT
+from modules.payables.domain import CREATE, VERIFY, SUBMIT, APPROVE, payable_id
+from test_commands import Case, Source, proposal, MAKER, CHECKER, TENANT
 from test_http import ROOT, OPERATOR, REVIEWER, write
 
 def identity(actor):
     return dict(tenant_id=str(actor.tenant_id), actor_id=str(actor.actor_id), actor_type=actor.actor_type,
                 roles=sorted(actor.roles), enabled=actor.enabled)
 
-def checked(request, actor, key, operation):
+def checked(request, actor, key, operation, uid):
     before = case.snapshot()
     response = request()
     after = case.snapshot()
     data = response.json()
-    row = case.store.aggregate(TENANT, "payable", case.uid)
+    row = case.store.aggregate(TENANT, "payable", uid)
     if response.is_success:
         assert response.headers["etag"] == '"%s"' % data["version"]
         assert data["payment_status"] == "not_initiated" and data["simulation_only"] is True
         assert row.state == {k:v for k,v in data.items() if k not in ("version", "payable_id")}
-        assert str(case.uid) == data["payable_id"] and row.version == data["version"]
+        assert str(uid) == data["payable_id"] and row.version == data["version"]
     if operation and response.is_success:
         assert response.headers["idempotency-replayed"] == "false"
-        assert case.counts() == (1, len(before[1])+1, len(before[2])+1, len(before[3])+1)
+        assert case.counts() == (len(before[0])+int(operation==CREATE), len(before[1])+1, len(before[2])+1, len(before[3])+1)
         receipt = after[1][TENANT, actor.actor_id, operation, key].result
         audit, event = after[2][-1], after[3][-1]
         assert receipt.response == data and receipt.event_ids == (event.event_id,)
         assert receipt.version == event.aggregate_version == event.sequence_no == row.version
         assert audit.action == operation and audit.outcome == "success" and audit.classification == "financial"
-        assert audit.actor_id == actor.actor_id and audit.resource_id == event.aggregate_id == case.uid
+        assert audit.actor_id == actor.actor_id and audit.resource_id == event.aggregate_id == uid
         assert audit.correlation_id == event.correlation_id == UUID(response.headers["x-correlation-id"])
         assert event.event_type == "finance.payable_changed" and event.payload["status"] == data["status"]
     elif operation and response.status_code == 403:
         assert after[:2] == before[:2] and after[3] == before[3] and after[2][:-1] == before[2]
         denial = after[2][-1]
         assert denial.outcome == "denied" and denial.actor_id == actor.actor_id
-        assert denial.resource_id == case.uid and denial.correlation_id == UUID(response.headers["x-correlation-id"])
+        assert denial.resource_id == uid and denial.correlation_id == UUID(response.headers["x-correlation-id"])
     else:
         assert before == after
     return dict(status=response.status_code, headers=dict(response.headers), data=data,
                 state=row.state["status"], version=row.version, counts=case.counts())
 
 def setup(step):
-    return checked(lambda: write(client, case, step), MAKER, "original-%s"%step, (CREATE, VERIFY, SUBMIT)[step])
+    return checked(lambda: write(client, case, step), MAKER, "original-%s"%step, (CREATE, VERIFY, SUBMIT)[step], case.uid)
 
 def handle(msg):
     global case, client, principals
@@ -97,6 +97,15 @@ def handle(msg):
                     maker=identity(principals[OPERATOR]), checker=identity(CHECKER), counts=case.counts())
     if "compete" in msg:
         return setup(msg["compete"])
+    if "second" in msg:
+        other = Source()
+        uid = payable_id(TENANT, other.voucher.voucher_id)
+        body = dict(case.claim, voucher_id=str(other.voucher.voucher_id), purpose="第二筆合成請款")
+        case.service.source = other
+        try:
+            return checked(lambda: write(client, case, 0, body=body, key="other-draft"), MAKER, "other-draft", CREATE, uid)
+        finally:
+            case.service.source = case.source
     if "source" in msg:
         source = case.source
         change = msg["source"]
@@ -121,7 +130,8 @@ def handle(msg):
     if msg["method"] == "POST":
         operation = {"verification":VERIFY, "submission":SUBMIT, "approval":APPROVE}[msg["path"].split("/")[-1]]
     return checked(lambda: client.request(msg["method"], msg["path"], content=msg.get("body"),
-                   headers={**headers,"Authorization":token}), principals[token], headers.get("idempotency-key"), operation)
+                   headers={**headers,"Authorization":token}), principals[token], headers.get("idempotency-key"), operation,
+                   UUID(msg["path"].removeprefix(ROOT + "/").split("/")[0]))
 
 with TemporaryDirectory() as tmp:
     config = proposal(Path(tmp))
@@ -208,7 +218,7 @@ async function mount(t, options = {}) {
     return [who, action, reply.status, reply.state, reply.version, ...reply.counts].join(" ");
   });
   return { ...data, calls, confirms, main, render, click, fill, button, settle, trace, text: () => main.textContent,
-    intercept: handler => { next = handler; }, posts: () => calls.filter(c => c.method === "POST") };
+    renew: who => { hosts[who] = host(who); }, intercept: handler => { next = handler; }, posts: () => calls.filter(c => c.method === "POST") };
 }
 
 test("existing draft → verification → submission → independent approval, only the reviewed ETags", async t => {
@@ -381,4 +391,138 @@ test("reverify the revised original explicitly, cancel submission and retain the
     "maker GET 200 submitted 5 1 5 5 5", "checker GET 200 submitted 5 1 5 5 5",
     "checker POST/approval 200 approved 6 1 6 6 6", "checker GET 200 approved 6 1 6 6 6",
   ]);
+});
+
+for (const [source, who, action, code, expected] of [
+  ["self", "checker", approve, "PAYABLE_SELF_APPROVAL", "checker POST/approval 403 submitted 3 1 3 4 3"],
+  ["revoke", "maker", submit, "PAYABLE_ACCESS_DENIED", "maker POST/submission 403 verified 2 1 2 3 2"],
+]) {
+  test("server rejects " + source + " after the read with just a denial audit", async t => {
+    const ui = await mount(t, { start: who === "checker" ? 3 : 2 });
+    await ui.render(who);
+    await rpc({ source });
+    await ui.click(action);
+    assert.equal(ui.posts()[0].reply.data.code, code);
+    assert.match(ui.text(), /無權/);
+    assert.ok(!ui.text().includes(ui.voucher));
+    assert.equal(ui.main.querySelector("input,button"), null);
+    assert.deepEqual(ui.trace(), [who === "checker" ? "checker GET 200 submitted 3 1 3 3 3" : "maker GET 200 verified 2 1 2 2 2", expected]);
+  });
+}
+
+for (const [source, status] of [["tenant", 404], ["revoke", 403]]) {
+  test("GET " + status + " clears even an already visible case and form", async t => {
+    const ui = await mount(t);
+    await ui.render();
+    await ui.fill();
+    await rpc({ source });
+    await ui.click(query);
+    assert.ok(ui.main.querySelector('[data-state="denied"]'));
+    assert.equal(ui.main.querySelector("input,button"), null);
+    assert.ok(!ui.text().includes(ui.voucher));
+    assert.deepEqual(ui.trace(), ["maker GET 200 draft 1 1 1 1 1", "maker GET " + status + " draft 1 1 1 1 1"]);
+  });
+}
+
+test("lost reply after commit: one key across double click and navigation, GET before any next decision", async t => {
+  const ui = await mount(t);
+  await ui.render();
+  await ui.fill();
+  const gate = Promise.withResolvers();
+  ui.intercept(async () => { await gate.promise; throw new TypeError("reply lost"); });
+  await ui.click(verify, false, 2);
+  assert.equal(ui.posts().length, 1);
+  assert.equal(ui.confirms.length, 1);
+  assert.match(ui.text(), /送出中/);
+  assert.equal(ui.main.querySelector("button"), null);
+  const other = await rpc({ second: true });
+  const otherId = other.data.payable_id;
+  assert.deepEqual(other.counts, [2, 3, 3, 3]);
+  await ui.render("maker", otherId, ui.maker, false);
+  await act(async () => { gate.resolve(); await ui.settle(); });
+  assert.match(ui.text(), /第二筆合成請款/);
+  assert.doesNotMatch(ui.text(), /結果未知|合成資料授權/);
+  assert.equal(ui.calls[2].path, api + otherId);
+  await ui.render();
+  assert.match(ui.text(), /結果未知/);
+  assert.ok(ui.text().includes(ui.posts()[0].headers["idempotency-key"]));
+  assert.ok(!ui.button(verify) && !ui.button(submit));
+  await ui.click(query);
+  assert.match(ui.text(), /已核對/);
+  assert.ok(!ui.button(submit));
+  await ui.click("比較差異");
+  assert.ok(ui.button(submit));
+  assert.deepEqual(ui.calls.map(c => [c.method, c.path, c.reply.state, ...c.reply.counts]), [
+    ["GET", api + ui.id, "draft", 1, 1, 1, 1],
+    ["POST", api + ui.id + "/verification", "verified", 1, 2, 2, 2],
+    ["GET", api + otherId, "draft", 2, 3, 3, 3],
+    ["GET", api + ui.id, "verified", 2, 3, 3, 3],
+  ]);
+});
+
+test("a lost rejection and same-version GET cannot prove an outcome, even on return", async t => {
+  const ui = await mount(t, { start: 2 });
+  await ui.render();
+  await rpc({ source: "offline" });
+  ui.intercept(() => { throw new TypeError("lost"); });
+  await ui.click(submit);
+  await rpc({ source: "online" });
+  await ui.click(query);
+  await ui.render("maker", ui.id, null);
+  assert.doesNotMatch(ui.text(), /結果未知|合成資料授權/);
+  ui.renew("maker");
+  await ui.render();
+  assert.match(ui.text(), /結果未知.*相同版本仍須等待/);
+  assert.deepEqual([...ui.main.querySelectorAll("button")].map(b => b.textContent), [query]);
+  await rpc({ source: "revoke" });
+  await ui.click(query);
+  assert.ok(!ui.text().includes(ui.voucher));
+  assert.ok(!ui.text().includes(ui.posts()[0].headers["idempotency-key"]));
+  assert.deepEqual(ui.trace(), [
+    "maker GET 200 verified 2 1 2 2 2", "maker POST/submission 503 verified 2 1 2 2 2",
+    "maker GET 200 verified 2 1 2 2 2", "maker GET 200 verified 2 1 2 2 2", "maker GET 403 verified 2 1 2 2 2",
+  ]);
+});
+
+test("a late authorized read never restores data after role withdrawal", async t => {
+  const ui = await mount(t);
+  const gate = Promise.withResolvers();
+  ui.intercept(async (_, deliver) => { await gate.promise; return deliver(); });
+  await ui.render("maker", ui.id, ui.maker, false);
+  assert.ok(ui.main.querySelector('[data-state="loading"]'));
+  await ui.render("maker", ui.id, { ...ui.maker, roles: [] }, false);
+  gate.resolve();
+  await ui.settle();
+  assert.match(ui.text(), /無權/);
+  assert.ok(!ui.text().includes(ui.voucher));
+  assert.deepEqual(ui.trace(), ["maker GET 200 draft 1 1 1 1 1"]);
+});
+
+test("wrong ETag, tenant, history or simulation flags cannot open an actionable snapshot", async t => {
+  const ui = await mount(t, { start: 2 });
+  for (const change of [
+    r => { r.headers.etag = 'W/"2"'; },
+    r => { r.data.voucher.tenant_id = ui.id; },
+    r => { r.data.previous_reviews[0].voucher.voucher_id = ui.id; },
+    r => { r.data.simulation_only = false; },
+    r => { r.data.payment_status = "paid"; },
+  ]) {
+    ui.intercept((r, deliver) => { change(r); return deliver(); });
+    if (!ui.calls.length) await ui.render();
+    else await ui.click("重新載入");
+    assert.ok(ui.main.querySelector('[data-state="failed"]'));
+    assert.ok(!ui.text().includes(ui.voucher) && !ui.button(submit));
+  }
+  assert.deepEqual(ui.trace(), Array(5).fill("maker GET 200 verified 2 1 2 2 2"));
+});
+
+test("same-turn refresh cannot erase a pending command and its unknown result", async t => {
+  const ui = await mount(t, { start: 2 });
+  await ui.render();
+  ui.intercept(() => { throw new TypeError("lost"); });
+  const refresh = ui.button(query);
+  await act(async () => { ui.button(submit).click(); refresh.click(); });
+  await ui.settle();
+  assert.deepEqual(ui.trace(), ["maker GET 200 verified 2 1 2 2 2", "maker POST/submission 200 submitted 3 1 3 3 3"]);
+  assert.match(ui.text(), /結果未知/);
 });
