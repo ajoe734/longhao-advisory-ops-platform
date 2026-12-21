@@ -10,7 +10,7 @@ const require = createRequire(new URL("package.json", admin));
 const { JSDOM } = require("jsdom");
 // Mount the shipped workbench. Only GET responses and the optional adapter boundary are synthetic.
 const [bundle] = await require("vite").build({
-  root: fileURLToPath(admin), logLevel: "error",
+  root: fileURLToPath(admin), logLevel: "error", configLoader: "native",
   define: { "process.env.NODE_ENV": JSON.stringify("production") },
   plugins: [{
     name: "workbench-harness",
@@ -228,6 +228,7 @@ test("期間編輯、重新套用與撤權移除舊來源及續辦入口", async
   await click("套用");
   await until(() => find("caption"));
   assert.equal(button("查看分層來源"), undefined);
+  assert.equal(form(), null);
   assert.equal(button("以原提案查回並續辦"), undefined);
   assert.equal(sent.length, 1);
 });

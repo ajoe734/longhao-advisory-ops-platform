@@ -15,7 +15,8 @@ from .inputs import FIELDS, cas, invalid, object_fields, parse_details, text, ti
 from .policy import (
     ACCESS_KINDS, CHECKERS, CLASSIFICATION, COMPLIANCE, HR_MAKERS, POLICY_VERSION, PURPOSE, REQUIRED_COURSES,
     SIGNING_ROLE, STAFF_READERS, SYNTHETIC_POLICIES, UNCONFIGURED, AccessPolicy,
-    Change, RecoveryAccess, ResearchQueue, ResearchWork, StaffIdentity, StaffState, WorkAssignment, utc_now, wire,
+    Change, RecoveryAccess, ResearchQueue, ResearchWork, SigningCheck, StaffIdentity, StaffState, WorkAssignment,
+    utc_now, wire,
 )
 
 from .repository import Projection, Result, SQLitePeopleRepository
@@ -246,10 +247,16 @@ class PeopleService:
         projection = self.repository.read(tenant)
         return self._signing_denial(projection, tenant, actor, resource, instruments, credential_id, purpose, classification, at)
 
-    def list_work(self, principal: Principal) -> Result:
+    def list_work(self, principal: Principal, *, report_version_id: str | None = None) -> Result:
         tenant, actor = self._staff_actor(principal)
         if principal.roles.isdisjoint({REVIEWER, "analyst", SIGNING_ROLE}):
             raise PlatformError(403, "PEOPLE_WORK_DENIED", "需要研究工作區權限。")
+        if report_version_id is not None:
+            qualification = self._signing_qualification(principal, report_version_id)
+            # Never include assignment history, supervisor choices or other
+            # versions in the signer's projection, including on denial.
+            return Result({"items": [], "policy": self._policy(tenant).project(),
+                           "signing_qualification": qualification})
         rows = self.research.list_for_tenant(tenant)
         projection = self.repository.read(tenant)
         now = self.clock()
@@ -272,6 +279,63 @@ class PeopleService:
             if supervisor or blocked is None or assignment.assignee == actor or actor in assignment.recusals:
                 items.append(self._work_view(projection, tenant, row, assignment, actor, supervisor, blocked, now))
         return Result({"items": items, "policy": self._policy(tenant).project()})
+
+    def _signing_check(
+        self, principal: Principal, resource: str, credential_id: str | None = None,
+    ) -> SigningCheck:
+        tenant, actor = self._principal_key(principal)
+        if (tenant, actor) not in self.identities:
+            raise PlatformError(403, "PEOPLE_WORK_DENIED", "目前無權簽署此版本。")
+        # Read M07 before the People snapshot. The issuer strips the signing
+        # role on expiry, so resolve the appointment for a reason only. A
+        # positive result always needs BOTH the issued role and live authority.
+        row = self.research.signing_work(principal, resource) if SIGNING_ROLE in principal.roles else None
+        projection = self.repository.read(tenant)
+        now = self.clock()
+        authority = self._role_state(projection, tenant, actor, now, credential_id=credential_id)
+        denial = self._authority_denial(authority, resource)
+        if denial and denial == authority.qualification_block:
+            raise PlatformError(403, denial, "目前不符合簽署資格，請重新核對。")
+        if denial or SIGNING_ROLE not in principal.roles:
+            raise PlatformError(403, "PEOPLE_WORK_DENIED", "目前無權簽署此版本。")
+        assignment = projection.work.get(resource)
+        if row is None or row.version_id != resource or (assignment and assignment.assignee not in {None, actor}):
+            raise PlatformError(404, "PEOPLE_WORK_NOT_FOUND", "找不到待辦。")
+        if row.status != "ready_to_sign" or row.expires_at <= now or row.report_revision is None:
+            return SigningCheck(blocking_reason="version_unavailable")
+        blocked = self._signing_denial(projection, tenant, actor, resource, row.instruments, credential_id,
+                                       PURPOSE, CLASSIFICATION, now, authority=authority)
+        if blocked:
+            return SigningCheck(blocking_reason="work_restricted")
+        return SigningCheck(report_revision=row.report_revision, credentials=authority.valid_credentials(now))
+
+    def _signing_qualification(self, principal: Principal, resource: str) -> dict:
+        tenant, actor = self._principal_key(principal)
+        initial = self._signing_check(principal, resource)
+        if initial.blocking_reason:
+            return {"qualified": False, "blocking_reason": initial.blocking_reason}
+        # Only independently approved IDs are candidates. A registry rejection
+        # of one ID must not hide a second valid credential for the same person.
+        for identifier in sorted(initial.credentials):
+            verified_until = self.research.credential_expiry(tenant, actor, identifier)
+            if verified_until is None:
+                continue
+            # A registry lookup can span an expiry, reassignment or version
+            # change. Recheck the exact credential before disclosing its ID.
+            current = self._signing_check(principal, resource, identifier)
+            if current.blocking_reason or current.report_revision != initial.report_revision:
+                return {"qualified": False, "blocking_reason": current.blocking_reason or "version_unavailable"}
+            expiry = min(current.credentials[identifier], verified_until)
+            if self.clock() >= expiry:
+                continue
+            return {
+                "tenant_id": tenant, "actor_id": actor, "report_version_id": resource,
+                "report_revision": current.report_revision, "qualified": True, "blocking_reason": None,
+                "credential_id": identifier, "valid_until": wire(expiry),
+                "service_scope": {"role": SIGNING_ROLE, "purpose": PURPOSE,
+                                  "classification": CLASSIFICATION, "resource_id": resource},
+            }
+        return {"qualified": False, "blocking_reason": "credential_unverified"}
 
     def change_work(self, principal: Principal, resource: str, body: dict, expected: int | None, key: str) -> Result:
         tenant, actor = self._staff_actor(principal)
@@ -493,7 +557,7 @@ class PeopleService:
 
     @staticmethod
     def _qualification_denial(state: StaffState, now: datetime, credential_id: str | None = None) -> str | None:
-        valid = {identifier for identifier, until in state.credentials.items() if now < until}
+        valid = state.valid_credentials(now)
         if not valid or (credential_id is not None and credential_id not in valid):
             return "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING"
         courses = REQUIRED_COURSES.get(SIGNING_ROLE)

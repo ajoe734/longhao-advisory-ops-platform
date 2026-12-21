@@ -45,6 +45,7 @@ from .domain import (
 from .ports import (
     ChannelProofPort,
     ChannelSendPort,
+    CommonReportGrant,
     EntitlementPort,
     IntegrationKeyPort,
     PublicationPort,
@@ -287,8 +288,17 @@ class LegendflowDeliveryService:
                     return None
             elif evidence.scope not in {"research", "model"} or evidence.owner_customer_id is not None:
                 return None
-            if (not isinstance(evidence.service_codes, tuple) or not evidence.feature_code
-                    or evidence.feature_code not in evidence.service_codes
+            grant = evidence.common_grant
+            if grant is None:
+                if evidence.feature_code not in evidence.service_codes:
+                    return None
+            elif (not isinstance(grant, CommonReportGrant) or evidence.scope not in {"research", "model"}
+                    or not grant.eligible_feature(evidence.feature_code)
+                    or not grant.covers(tenant, report_version_id, evidence.signature_id, evidence.policy_sha256,
+                                        evidence.content_sha256, now)
+                    or evidence.valid_until > grant.valid_until):
+                return None
+            if (not isinstance(evidence.service_codes, tuple) or not evidence.service_codes or not evidence.feature_code
                     or right.state != "active" or right.valid_until <= now or evidence.valid_until <= now
                     or not right.entitlement_id or not right.decision_id or evidence.entitlement_version < 1
                     or not evidence.contract_id or not evidence.publication_id or not evidence.signature_id
@@ -826,7 +836,10 @@ class LegendflowDeliveryService:
                     )
                     state.deliveries[(tenant_id, message.id)] = message
                     state.delivery_by_idempotency_key[(tenant_id, key)] = message.id
-                    if recipient.eligible and entitled and not blocked:
+                    ready = recipient.eligible and entitled and not blocked and self.publications.report_readable(
+                        tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id, now,
+                    )
+                    if ready:
                         message.status = "queued"
                         job = DispatchJob(id=new_id(), tenant_id=tenant_id, version=1, created_at=now, updated_at=now, message_id=message.id, status="pending")
                         state.jobs[(tenant_id, job.id)] = job
@@ -836,7 +849,8 @@ class LegendflowDeliveryService:
                         message.status = "suppressed"
                         message.suppression_reason = (
                             recipient.eligibility_reason if not recipient.eligible else
-                            "contract_terminated" if blocked else "entitlement_not_active"
+                            "contract_terminated" if blocked else
+                            "entitlement_not_active" if not entitled else "report_not_readable"
                         )
                         attempt = DeliveryAttempt(
                             id=new_id(), tenant_id=tenant_id, message_id=message.id, attempt_no=1,
@@ -961,17 +975,24 @@ class LegendflowDeliveryService:
 
             return self.repository.atomic(unavailable)
 
+        reason = None
         if (entitlement.customer_id != prep.customer_id or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
                 or entitlement.valid_until <= now
                 or not self.publications.permits(tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id)):
+            reason = "entitlement_revoked"
+        elif prep.message_status != "unknown" and not self.publications.report_readable(
+            tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, now,
+        ):
+            reason = "report_not_readable"
 
+        if reason:
             def revoked(state: StoreState) -> JobOutcome:
                 job = state.jobs.get((tenant_id, job_id))
                 message = state.deliveries.get((tenant_id, prep.message_id))
                 if job is None or message is None or job.lease_owner != worker_id or job.status != "leased":
                     raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
                 message.last_entitlement_decision_id = entitlement.decision_id
-                self._suppress(state, message, job, "entitlement_revoked", now, final_job_status="cancelled")
+                self._suppress(state, message, job, reason, now, final_job_status="cancelled")
                 return JobOutcome(job.id, message.id, "suppressed")
 
             return self.repository.atomic(revoked)

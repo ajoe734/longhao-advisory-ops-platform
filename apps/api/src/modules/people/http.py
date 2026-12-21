@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from longhao_platform.types import PlatformError, Principal
 
-from .inputs import invalid
+from .inputs import invalid, work_query
 from .service import PeopleService, Result
 
 ETAG = re.compile(rb'"([1-9][0-9]{0,8})"')
@@ -66,8 +66,10 @@ def people_router(service: PeopleService | None, auth: Callable[..., Principal])
         return response(configured().decide_change(principal, change_id, *await inputs(request)), command=True)
 
     @router.get("/work-items", operation_id="list_people_work_items")
-    def list_work(principal: Principal = Depends(auth)):
-        return response(configured().list_work(principal))
+    def list_work(request: Request, principal: Principal = Depends(auth)):
+        return response(configured().list_work(
+            principal, report_version_id=work_query(request.query_params.multi_items()),
+        ))
 
     @router.post("/work-items/{report_version_id}/actions", operation_id="change_people_work_item")
     async def change_work(report_version_id: str, request: Request, principal: Principal = Depends(auth)):

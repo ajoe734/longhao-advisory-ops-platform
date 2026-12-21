@@ -130,10 +130,23 @@ class ResearchWork:
     instruments: tuple[str, ...]
     status: str
     expires_at: datetime
+    report_revision: int | None = None
 
 
 class ResearchQueue(Protocol):
     def list_for_tenant(self, tenant: str) -> list[ResearchWork]: ...
+
+    def signing_work(self, principal: Principal, resource: str) -> ResearchWork | None: ...
+
+    def credential_expiry(self, tenant: str, actor: str, credential_id: str) -> datetime | None: ...
+
+
+@dataclass(frozen=True)
+class SigningCheck:
+    """Internal only. Never serialize the set of staff credentials."""
+    blocking_reason: str | None = None
+    report_revision: int | None = None
+    credentials: dict[str, datetime] = field(default_factory=dict)
 
 
 @dataclass
@@ -185,6 +198,9 @@ class StaffState:
     grants: dict[str, Change] = field(default_factory=dict)
     delegations: dict[str, Change] = field(default_factory=dict)
     qualification_block: str | None = None
+
+    def valid_credentials(self, now: datetime) -> dict[str, datetime]:
+        return {identifier: until for identifier, until in self.credentials.items() if now < until}
 
     @property
     def signing_required(self) -> bool:

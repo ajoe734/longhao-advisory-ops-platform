@@ -156,16 +156,11 @@ def _service(dsn, folder, crash=None):
 def pg(tmp_path):
     with _cluster() as uri, psycopg.connect(uri, autocommit=True) as db:
         assert db.info.server_version >= 160000
-        for migration in sorted((DB / "migrations").glob("000[1-4]_*.sql")):
+        for migration in sorted((DB / "migrations").glob("*.sql")):
             db.execute(migration.read_text())
         db.execute((DB / "seeds/001_synthetic.sql").read_text())
         with db.transaction():
-            for proposal in ("M04/001_aml_cft.sql", "M04/002_ux4_payment_referrals.sql", "ux-v5/aml/filing-lifecycle.sql"):
-                db.execute((DB / "proposals" / proposal).read_text())
             db.execute("""
-                GRANT SELECT,INSERT ON aml.case_screening_link,aml.case_evidence_link,aml.case_read_grant,
-                  aml.filing_revision,aml.filing_evidence,aml.filing_decision,aml.filing_intent,aml.filing_receipt TO longhao_m04;
-                GRANT SELECT,INSERT,UPDATE ON aml.declaration_receipt TO longhao_m04;
                 CREATE ROLE fixture_m04 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m04;
                 CREATE ROLE fixture_other LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10
             """)
@@ -182,7 +177,7 @@ def pg(tmp_path):
         yield SimpleNamespace(db=db, dsn=dsn, folder=tmp_path, service=lambda: _service(dsn, tmp_path))
 
 
-def _open(pg):
+def _screen(pg, result, age=0):
     service = pg.service()
     request = dict(application_id=APP, customer_id=CUSTOMER, kyc_submission_id=KYC, screening_policy_version="test-v1",
                    scope=["sanctions"], restricted_identity_asset_id=HIT, reason_code="test")
@@ -192,10 +187,15 @@ def _open(pg):
     assert pg.service().start_aml_screening(OFFICER, request, idempotency_key="screen-01").data == created.data
     now = utc_now()
     callback = dict(screening_id=created.data["id"], event_id=str(uuid4()), provider_ref="test", list_version="list-1",
-                    screened_at=now.isoformat(), result="possible_match", restricted_result_asset_id=HIT,
+                    screened_at=(now - timedelta(days=age)).isoformat(), result=result, restricted_result_asset_id=HIT,
                     result_sha256=sha256(HIT.encode()).hexdigest())
     service.receive_aml_screening(ADAPTER, callback, webhook_timestamp=str(int(now.timestamp())),
                                   webhook_nonce="n"*32, integration_key_id="synthetic", idempotency_key="callback-01")
+    return created.data["id"]
+
+
+def _open(pg):
+    _screen(pg, "possible_match")
     case, = pg.service().list_aml_cases(OFFICER, state_filter="open").data["items"]
     assert case["version"] == 1 and case["restricted_evidence_ids"] == [HIT]
     return case["id"]

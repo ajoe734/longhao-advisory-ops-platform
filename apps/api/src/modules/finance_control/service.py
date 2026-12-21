@@ -742,6 +742,21 @@ class FinanceControlService:
     # UC-M14-B: revenue recognition
     # ======================================================================
 
+    @staticmethod
+    def _revenue_currency(
+        state: StoreState, tenant_id: str, schedule_ids: list[str], *, expected: str | None = None,
+    ) -> str:
+        currencies = {state.service_schedules[(tenant_id, sid)].currency for sid in schedule_ids}
+        if expected is not None:
+            currencies.add(expected)
+        if len(currencies) > 1:
+            raise ConflictError(
+                "A revenue run requires one currency. Check the service periods and submit separate batches.",
+                code="revenue_run_mixed_currency",
+            )
+        # Preserve the existing denomination for an empty selection.
+        return next(iter(currencies), "TWD")
+
     def run_revenue_recognition(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {FINANCE_OPERATOR})
         self._body(body, {"period_start", "period_end", "recognition_policy_version", "cutoff_at", "dry_run"}, {"period_start", "period_end", "recognition_policy_version", "cutoff_at", "dry_run"})
@@ -762,11 +777,11 @@ class FinanceControlService:
             existing_id = state.revenue_run_key_index.get((context.tenant_id, run_key))
             if existing_id:
                 run = state.revenue_runs[(context.tenant_id, existing_id)]
+                self._revenue_currency(state, context.tenant_id, run.included_schedule_ids, expected=run.currency)
                 return _Outcome(run.to_api(self._revenue_run_actions(run, context)), 202, "revenue_run", run.id, run.version)
 
             included: list[str] = []
             excluded: list[str] = []
-            recognized_total = Decimal("0")
             touched_invoices: set[str] = set()
             available_after_refund: dict[str, Decimal | None] = {}
             for (tenant, schedule_id), schedule in state.service_schedules.items():
@@ -808,9 +823,13 @@ class FinanceControlService:
                         continue
                     available_after_refund[invoice.id] = available - schedule.untaxed_amount
                 included.append(schedule_id)
-                recognized_total += schedule.untaxed_amount
                 touched_invoices.add(invoice.id)
 
+            currency = self._revenue_currency(state, context.tenant_id, included)
+            recognized_total = sum(
+                (state.service_schedules[(context.tenant_id, sid)].untaxed_amount for sid in included),
+                Decimal("0"),
+            )
             deferred_remaining = Decimal("0")
             for invoice_id in touched_invoices:
                 invoice = state.invoices[(context.tenant_id, invoice_id)]
@@ -826,9 +845,6 @@ class FinanceControlService:
                 limited = available_after_refund[invoice_id]
                 deferred_remaining += limited if limited is not None else max(invoice.paid_amount - already - newly, Decimal("0"))
 
-            currency = "TWD"
-            if included:
-                currency = state.service_schedules[(context.tenant_id, included[0])].currency
             manifest = canonical_hash({"included": sorted(included), "excluded": sorted(excluded), "total": str(recognized_total), "run_key": run_key})
             run_id = new_id()
             run = RevenueRun(
@@ -943,6 +959,7 @@ class FinanceControlService:
                 raise ConflictError("calculation manifest no longer matches the run", code="calculation_manifest_mismatch")
             if run.exception_count:
                 raise ConflictError("revenue run has unresolved exceptions", code="run_has_unresolved_exceptions")
+            self._revenue_currency(state, context.tenant_id, run.included_schedule_ids, expected=run.currency)
             lines: list[JournalLine] = []
             recognitions: list[RevenueRecognition] = []
             fresh_prepayment: dict[str, Decimal | None] = {}
