@@ -648,6 +648,93 @@ def test_revoked_supporting_report_survives_restart_and_prevents_replacement(pg)
     assert pg.db.execute("SELECT suppression_reason FROM delivery.message").fetchone()["suppression_reason"] == "signature_revoked"
 
 
+def test_reconciliation_wins_during_failed_send_authorization(pg, operator):
+    from unittest.mock import Mock
+
+    host = _host(pg.dsn)
+    host.consumer(tenant_id=TENANT, environment="test").consume(_created())
+    other = _host(pg.dsn)
+    service = other.service(environment="test")
+    row, = service.list_deliveries(operator).data["items"]
+    other.channel_send.seed_accepted(f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow", "original")
+
+    def denied(*args):
+        response = service.reconcile_delivery(operator, row["id"], {"reason_code": "check"},
+                                              expected_version=row["version"], idempotency_key="lookup-concurrent")
+        assert response.data["state"] == "accepted"
+        return False
+
+    host.publications.guard_report(TENANT, PUBLICATION_X, denied)
+    host.channel_send.send = Mock(wraps=host.channel_send.send)
+    host.dispatch_worker(environment="test").run_once("concurrent", TENANT)
+    host.channel_send.send.assert_not_called()
+    recovered, = service.list_deliveries(operator).data["items"]
+    assert (recovered["state"], recovered["provider_message_ref"], recovered["attempt_count"]) == (
+        "accepted", "original", 1,
+    )
+    assert pg.db.execute("SELECT status FROM delivery.dispatch_job").fetchone()["status"] == "sent"
+
+
+def test_send_raises_timeout_preserves_lookup_only_recovery(pg, operator):
+    from unittest.mock import Mock
+
+    host = _host(pg.dsn)
+    host.consumer(tenant_id=TENANT, environment="test").consume(_created())
+    host.channel_send.send = Mock(side_effect=TimeoutError())
+    host.channel_send.lookup = Mock(side_effect=TimeoutError())
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    assert host.dispatch_worker(environment="test").run_once("initial", TENANT).unknown == 1
+    host.channel_send.send.assert_called_once()
+    host.channel_send.lookup.assert_called_once_with("legendflow", key)
+    restarted = _host(pg.dsn)
+    row, = restarted.service(environment="test").list_deliveries(operator).data["items"]
+    assert (row["state"], row["attempt_count"]) == ("unknown", 1)
+    restarted.clock.advance(60)
+    restarted.channel_send.seed_accepted(key, "after-timeout")
+    restarted.channel_send.send = Mock(wraps=restarted.channel_send.send)
+    assert restarted.dispatch_worker(environment="test").run_once("restart", TENANT).accepted == 1
+    restarted.channel_send.send.assert_not_called()
+
+
+@pytest.mark.parametrize("stop", ["withdrawal", "revocation", "expiry"])
+def test_unknown_after_stop_still_resolves_original_without_resending(pg, operator, member_a, stop):
+    from unittest.mock import Mock
+    from modules.legendflow_delivery.ports import SendOutcome
+    from test_contract_worker_http import _envelope
+
+    first = _host(pg.dsn)
+    consumer = first.consumer(tenant_id=TENANT, environment="test")
+    assert consumer.consume(_created()).status == "applied"
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    first.channel_send.queue(key, SendOutcome("timeout", "before-stop"))
+    assert first.dispatch_worker(environment="test").run_once("initial", TENANT).unknown == 1
+    original, = first.service(environment="test").list_deliveries(operator).data["items"]
+    if stop == "withdrawal":
+        assert consumer.consume(_envelope("publication.withdrawn", "publication", PUBLICATION_X, {
+            "publication_id": PUBLICATION_X, "withdrawal_record_id": str(uuid4()),
+            "effective_at": wire_time(NOW), "notify_recipients": True,
+        }, sequence_no=2, event_id=str(uuid4()))).status == "applied"
+
+    host = _host(pg.dsn)
+    host.clock.advance(366 * 86400 if stop == "expiry" else 60)
+    if stop == "revocation":
+        right = host.entitlements.current(TENANT, ENTITLEMENT_A1)
+        host.entitlements.set(TENANT, replace(right, state="revoked"))
+    host.channel_send.send = Mock(wraps=host.channel_send.send)
+    host.channel_send.lookup = Mock(return_value=SendOutcome("accepted", "before-stop"))
+    worker = host.dispatch_worker(environment="test")
+    assert worker.run_once("recover", TENANT).accepted == 1
+    host.channel_send.lookup.assert_called_once_with("legendflow", key)
+    assert worker.run_once("again", TENANT).leased == 0
+    host.channel_send.send.assert_not_called()
+    service = host.service(environment="test")
+    recovered, = service.list_deliveries(operator).data["items"]
+    assert (recovered["id"], recovered["state"], recovered["provider_message_ref"]) == (
+        original["id"], "accepted", "before-stop",
+    )
+    assert service.get_member_feed(member_a).data["items"] == []
+
+
 def test_worker_crash_after_send_recovers_lease_by_lookup_only(pg):
     from unittest.mock import Mock
 

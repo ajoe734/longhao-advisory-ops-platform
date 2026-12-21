@@ -124,7 +124,7 @@ class _JobPrep:
     idempotency_key: str | None = None
     content_sha256: str | None = None
     publication_id: str | None = None
-    message_status: str | None = None
+    lookup_only: bool = False
     publication: PublicationSnapshot | None = None
     lease_until: datetime | None = None
     customer_id: str | None = None
@@ -982,9 +982,17 @@ class LegendflowDeliveryService:
                 # already advanced (e.g. a concurrent receipt or a duplicate
                 # lease after this job's lease expired mid-flight); nothing
                 # left for this worker to do.
+                state.provider_pending.discard((tenant_id, job_id))
                 job.status, job.lease_owner, job.lease_until = "sent", None, None
                 job.updated_at = now
                 return _JobPrep(JobOutcome(job.id, message.id, message.status))
+
+            # A stopped publication can still have reached the provider.
+            # Only resolve the original key. No content or destination is needed.
+            if message.status == "unknown" or (tenant_id, job_id) in state.provider_pending:
+                return _JobPrep(None, message_id=message.id, channel=message.channel,
+                                idempotency_key=message.provider_idempotency_key,
+                                lease_until=job.lease_until, lookup_only=True)
 
             if message.expires_at <= checked_at:
                 self._suppress(state, message, job, "content_expired", checked_at, final_job_status="cancelled")
@@ -1024,71 +1032,51 @@ class LegendflowDeliveryService:
                 publication_id=message.publication_id,
                 fingerprint=fingerprint, idempotency_key=message.provider_idempotency_key,
                 content_sha256=message.rendered_sha256, customer_id=message.customer_id, lease_until=job.lease_until,
-                message_status="unknown" if (tenant_id, job_id) in state.provider_pending else message.status,
                 publication=self._publication_snapshot(publication),
             )
 
-        prep = self.repository.atomic(prepare, scope=Scope(tenant_id, area="process"))
+        scope = Scope(tenant_id, area="process")
+        prep = self.repository.atomic(prepare, scope=scope)
         if prep.done is not None:
             return prep.done
 
-        try:
-            entitlement = self.entitlements.current(tenant_id, prep.entitlement_id)
-        except DependencyUnavailableError:
+        if not prep.lookup_only:
+            reason = None
+            try:
+                entitlement = self.entitlements.current(tenant_id, prep.entitlement_id)
+            except DependencyUnavailableError:
+                entitlement = None
+            else:
+                if (entitlement.entitlement_id != prep.entitlement_id or entitlement.customer_id != prep.customer_id
+                        or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
+                        or entitlement.valid_until <= self._clock()
+                        or not self.publications.permits(tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id)):
+                    reason = "entitlement_revoked"
+                else:
+                    snapshot = self.publications.get(tenant_id, prep.publication_id)
+                    if (snapshot != prep.publication or snapshot.body_sha256 != prep.content_sha256
+                            or snapshot.valid_until <= self._clock()
+                            or not self.publications.report_readable(
+                                tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, self._clock())):
+                        reason = "report_not_readable"
 
-            def unavailable(state: StoreState) -> JobOutcome:
-                job = state.jobs.get((tenant_id, job_id))
-                message = state.deliveries.get((tenant_id, prep.message_id))
-                if (job is None or message is None or job.lease_owner != worker_id
-                        or job.lease_until != prep.lease_until or job.status != "leased"):
-                    raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
-                dead = self._fail_job(job, "entitlement_lookup_unavailable", now)
-                return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
-
-            return self.repository.atomic(unavailable, scope=Scope(tenant_id, area="process"))
-
-        reason = None
-        if (entitlement.entitlement_id != prep.entitlement_id or entitlement.customer_id != prep.customer_id
-                or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
-                or entitlement.valid_until <= now
-                or not self.publications.permits(tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id)):
-            reason = "entitlement_revoked"
-        elif prep.message_status != "unknown":
-            current = self.publications.get(tenant_id, prep.publication_id)
-            if (current != prep.publication or current.body_sha256 != prep.content_sha256
-                    or current.valid_until <= self._clock()
-                    or not self.publications.report_readable(
-                        tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, self._clock())):
-                reason = "report_not_readable"
-
-        if reason:
-            def revoked(state: StoreState) -> JobOutcome:
-                job = state.jobs.get((tenant_id, job_id))
-                message = state.deliveries.get((tenant_id, prep.message_id))
-                if (job is None or message is None or job.lease_owner != worker_id
-                        or job.lease_until != prep.lease_until or job.status != "leased"):
-                    raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
-                message.last_entitlement_decision_id = entitlement.decision_id
-                self._suppress(state, message, job, reason, now, final_job_status="cancelled")
-                return JobOutcome(job.id, message.id, "suppressed")
-
-            return self.repository.atomic(revoked, scope=Scope(tenant_id, area="process"))
-
-        scope = Scope(tenant_id, area="process")
-        if prep.message_status != "unknown":
             def mark_sending(state: StoreState) -> JobOutcome | None:
-                # Recheck local vetoes after the external authorization round trip.
+                # A receipt or reconciliation may have won during any authority check,
+                # including one that returned a denial or failed.
                 current = prepare(state)
                 if current.done is not None:
                     return current.done
                 if current != prep:
                     raise ConflictError("dispatch job changed", code="worker_lease_lost")
                 checked_at = self._clock()
-                if entitlement.valid_until <= checked_at:
-                    job = state.jobs[tenant_id, job_id]
+                job = state.jobs[tenant_id, job_id]
+                if entitlement is None:
+                    dead = self._fail_job(job, "entitlement_lookup_unavailable", checked_at)
+                    return JobOutcome(job.id, job.message_id, "dead_letter" if dead else "unknown")
+                if reason or entitlement.valid_until <= checked_at:
                     message = state.deliveries[tenant_id, job.message_id]
                     message.last_entitlement_decision_id = entitlement.decision_id
-                    self._suppress(state, message, job, "entitlement_revoked", checked_at, final_job_status="cancelled")
+                    self._suppress(state, message, job, reason or "entitlement_revoked", checked_at, final_job_status="cancelled")
                     return JobOutcome(job.id, job.message_id, "suppressed")
                 state.provider_pending.add((tenant_id, job_id))
                 return None
@@ -1108,7 +1096,7 @@ class LegendflowDeliveryService:
                 state.provider_pending.discard((tenant_id, job_id))
             # A rejection for another request must never unlock a resend.
             self._remember_reference(message, result.provider_message_id)
-            if (not awaiting_lookup and prep.message_status != "unknown"
+            if (not awaiting_lookup and not prep.lookup_only
                     and result.outcome in {"timeout", "unknown"} and not result.provider_message_id):
                 # The immediate lookup added no evidence to the recorded send.
                 dead = self._fail_job(job, "provider_result_unknown", now)
@@ -1157,8 +1145,11 @@ class LegendflowDeliveryService:
             dead = self._fail_job(job, "provider_result_unknown", now)
             return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
 
-        if prep.message_status != "unknown":
-            sent = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
+        if not prep.lookup_only:
+            try:
+                sent = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
+            except (DependencyUnavailableError, TimeoutError):
+                sent = SendOutcome("unknown", error_code="provider_send_unavailable")
             if sent.outcome not in {"timeout", "unknown"}:
                 return self.repository.atomic(lambda state: record(state, sent), scope=scope)
             # Keep the lease and intent. A crash during the next round trip
@@ -1500,18 +1491,17 @@ class LegendflowDeliveryService:
     def cancel_queued_deliveries(self, state: StoreState, tenant_id: str, publication_id: str, reason: str) -> int:
         """Cancel any delivery that has not yet reached the provider for ``publication_id``.
 
-        Used when a publication is withdrawn so a still-queued or
-        unresolved-retry job is never dispatched with retracted content; a
-        message that already advanced to accepted/sent/delivered is untouched.
+        Unresolved sends keep their lookup job. The publication's withdrawal
+        prevents any subsequent send even if lookup confirms a failure.
         """
         now = self._clock()
         cancelled = 0
         for (tenant, _), message in state.deliveries.items():
-            if tenant != tenant_id or message.publication_id != publication_id or message.status not in {"queued", "unknown", "failed"}:
+            if tenant != tenant_id or message.publication_id != publication_id or message.status not in {"queued", "failed"}:
                 continue
             job_id = state.job_by_message.get((tenant_id, message.id))
             job = state.jobs.get((tenant_id, job_id)) if job_id else None
-            if job is None or job.status not in {"pending", "retry", "leased"}:
+            if job is None or job.status not in {"pending", "retry", "leased"} or (tenant_id, job.id) in state.provider_pending:
                 continue
             self._suppress(state, message, job, reason, now, final_job_status="cancelled")
             cancelled += 1
