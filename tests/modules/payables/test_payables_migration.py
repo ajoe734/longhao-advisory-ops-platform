@@ -105,21 +105,45 @@ def test_offline_missing_baseline_or_existing_overlay_refused():
 
 
 def test_schema_metadata_detects_revoked_insert_column_and_tampered_policy():
-    """PAYABLES_SCHEMA_SQL must flag column-level grant drift and policy-expression
-    drift -- not merely "polwithcheck IS NOT NULL" (true even for WITH CHECK (false))
-    or has_any_column_privilege "at least one column" (true even after a single
-    INSERT column is revoked while the rest of the grant survives)."""
+    """PAYABLES_SCHEMA_SQL must flag column-level grant drift and policy-role or
+    -expression drift -- not merely "polwithcheck IS NOT NULL" (true even for WITH
+    CHECK (false)), has_any_column_privilege "at least one column" (true even
+    after a single INSERT column is revoked while the rest of the grant
+    survives), or has_table_privilege alone, which a column-only grant never
+    sets: GRANT SELECT (purpose) ... TO <other module> and GRANT UPDATE (status)
+    ... TO longhao_m14 on the append-only history both leave has_table_privilege
+    false while has_column_privilege is true for the drifted column."""
     probes = offline_sql([
         *(path.read_text() for path in BASELINE), MIGRATION.read_text(),
+        # Clean positive: the fixed PAYABLES_SCHEMA_SQL must still pass when
+        # nothing has drifted, before probing each negative case below.
+        "BEGIN;", PAYABLES_SCHEMA_SQL, "ROLLBACK;",
         "BEGIN;", "REVOKE INSERT (purpose) ON finance.payable FROM longhao_m14;",
         PAYABLES_SCHEMA_SQL, "ROLLBACK;",
         "BEGIN;", "ALTER POLICY tenant_isolation ON finance.payable_history WITH CHECK (false);",
         PAYABLES_SCHEMA_SQL, "ROLLBACK;",
+        # Policy re-scoped to the wrong role must be caught on each table
+        # independently -- polroles drifting to {longhao_m12} still leaves
+        # polqual/polwithcheck untouched, so only a role check catches it.
+        "BEGIN;", "ALTER POLICY tenant_isolation ON finance.payable TO longhao_m12;",
+        PAYABLES_SCHEMA_SQL, "ROLLBACK;",
+        "BEGIN;", "ALTER POLICY tenant_isolation ON finance.payable_history TO longhao_m12;",
+        PAYABLES_SCHEMA_SQL, "ROLLBACK;",
+        # Column-only grants: has_table_privilege stays false for both, so only
+        # has_any_column_privilege(...) catches the drift.
+        "BEGIN;", "GRANT SELECT (purpose) ON finance.payable TO longhao_m12;",
+        PAYABLES_SCHEMA_SQL, "ROLLBACK;",
+        "BEGIN;", "GRANT UPDATE (status) ON finance.payable_history TO longhao_m14;",
+        PAYABLES_SCHEMA_SQL, "ROLLBACK;",
     ])
     errors_found = [line for line in probes.splitlines() if re.search(r"\b(ERROR|FATAL|PANIC):", line)]
-    assert len(errors_found) == 2, probes
+    assert len(errors_found) == 6, probes
     assert "unexpected payable module grants" in errors_found[0], probes
     assert "missing payable tenant isolation" in errors_found[1], probes
+    assert "missing payable tenant isolation" in errors_found[2], probes
+    assert "missing payable tenant isolation" in errors_found[3], probes
+    assert "unexpected payable module grants" in errors_found[4], probes
+    assert "unexpected payable module grants" in errors_found[5], probes
 
 
 @pytest.fixture

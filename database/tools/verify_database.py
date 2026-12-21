@@ -131,11 +131,19 @@ DECLARE
     -- regprocedure and pg_get_expr use the same search path for qualification.
     tenant_filter CONSTANT text := format('(tenant_id = %s)', 'core.current_tenant_id()'::regprocedure);
 BEGIN
+    -- Checking policy existence/expressions alone would miss the policy being
+    -- re-scoped to the wrong role (ALTER POLICY ... TO longhao_m12) or a second
+    -- policy being added alongside it; pin polcmd/polpermissive/polroles and the
+    -- exact policy count on each table too.
     IF NOT EXISTS (SELECT FROM pg_class WHERE oid=head AND relrowsecurity AND relforcerowsecurity)
        OR NOT EXISTS (SELECT FROM pg_class WHERE oid=hist AND relrowsecurity AND relforcerowsecurity)
+       OR (SELECT count(*) FROM pg_policy WHERE polrelid=head) <> 1
+       OR (SELECT count(*) FROM pg_policy WHERE polrelid=hist) <> 1
        OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=head AND polname='tenant_isolation'
+                      AND polcmd='*' AND polpermissive AND polroles=ARRAY['longhao_m14'::regrole]::oid[]
                       AND pg_get_expr(polqual,polrelid)=tenant_filter AND pg_get_expr(polwithcheck,polrelid)=tenant_filter)
        OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=hist AND polname='tenant_isolation'
+                      AND polcmd='*' AND polpermissive AND polroles=ARRAY['longhao_m14'::regrole]::oid[]
                       AND pg_get_expr(polqual,polrelid)=tenant_filter AND pg_get_expr(polwithcheck,polrelid)=tenant_filter) THEN
         RAISE EXCEPTION 'missing payable tenant isolation';
     END IF;
@@ -155,6 +163,12 @@ BEGIN
     -- has_any_column_privilege alone would miss a single column being revoked (e.g.
     -- INSERT on "purpose") as long as any other granted column survives; count the
     -- exact privileged column set on each side instead of merely "at least one".
+    -- has_table_privilege alone would miss a column-only grant (e.g. GRANT SELECT
+    -- (purpose) ... TO <other module>, or GRANT UPDATE (status) ... TO longhao_m14
+    -- on the append-only history) because a column grant does not imply the
+    -- whole-table privilege; has_any_column_privilege must cover both the M14
+    -- column drift (UPDATE/REFERENCES beyond the named columns) and the other
+    -- modules' forbidden access.
     IF NOT has_table_privilege('longhao_m14',head,'SELECT')
        OR (SELECT count(*) FROM pg_attribute WHERE attrelid=head AND attnum>0 AND NOT attisdropped
                   AND has_column_privilege('longhao_m14',head,attname,'INSERT')) <> 6
@@ -167,6 +181,7 @@ BEGIN
        OR (SELECT count(*) FROM pg_attribute WHERE attrelid=head AND attnum>0 AND NOT attisdropped
                   AND has_column_privilege('longhao_m14',head,attname,'UPDATE')) <> 1
        OR NOT has_column_privilege('longhao_m14',head,'updated_at','UPDATE')
+       OR has_any_column_privilege('longhao_m14',head,'REFERENCES')
        OR has_table_privilege('longhao_m14',head,'DELETE,TRUNCATE,REFERENCES,TRIGGER')
        OR NOT has_table_privilege('longhao_m14',hist,'SELECT')
        OR (SELECT count(*) FROM pg_attribute WHERE attrelid=hist AND attnum>0 AND NOT attisdropped
@@ -180,10 +195,14 @@ BEGIN
            AND has_column_privilege('longhao_m14',hist,'policy','INSERT')
            AND has_column_privilege('longhao_m14',hist,'submitted_by','INSERT')
            AND has_column_privilege('longhao_m14',hist,'approved_by','INSERT'))
+       OR has_any_column_privilege('longhao_m14',hist,'UPDATE')
+       OR has_any_column_privilege('longhao_m14',hist,'REFERENCES')
        OR has_table_privilege('longhao_m14',hist,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
        OR EXISTS (SELECT FROM pg_roles WHERE rolname ~ '^longhao_m[0-9]{2}$' AND rolname <> 'longhao_m14'
                   AND (has_table_privilege(oid,head,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-                       OR has_table_privilege(oid,hist,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))) THEN
+                       OR has_any_column_privilege(oid,head,'SELECT,INSERT,UPDATE,REFERENCES')
+                       OR has_table_privilege(oid,hist,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                       OR has_any_column_privilege(oid,hist,'SELECT,INSERT,UPDATE,REFERENCES'))) THEN
         RAISE EXCEPTION 'unexpected payable module grants';
     END IF;
 END $$;
