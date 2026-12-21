@@ -21,7 +21,7 @@ from modules.legendflow_delivery.domain import (
     new_id,
     utc_now,
 )
-from modules.legendflow_delivery.repository import InMemoryRepository, StoreState
+from modules.legendflow_delivery.repository import InMemoryRepository, Scope, StoreState
 from modules.legendflow_delivery.service import LegendflowDeliveryService
 
 
@@ -91,16 +91,17 @@ class M09EventConsumer:
         event_id = envelope["event_id"]
         event_type = envelope["event_type"]
         key = (tenant_id, "M09", envelope["producer"], event_id)
+        scope = Scope(tenant_id, area="consumer")
 
         if event_type == "publication.created":
-            decision, info = self.repository.read(lambda state: self._decide(state, envelope, key))
+            decision, info = self.repository.read(lambda state: self._decide(state, envelope, key), scope=scope)
             if decision == "duplicate":
                 return ConsumeResult("duplicate", info or "")
             if decision == "sequence_gap":
-                self.repository.atomic(lambda state: state.inbox.__setitem__(key, self._receipt(envelope, "retry", "sequence_gap", None)))
+                self.repository.atomic(lambda state: state.inbox.__setitem__(key, self._receipt(envelope, "retry", "sequence_gap", None)), scope=scope)
                 return ConsumeResult("retry", "sequence_gap")
             if decision == "stale":
-                self.repository.atomic(lambda state: self._finalize(state, envelope, key, "stale_sequence_ignored"))
+                self.repository.atomic(lambda state: self._finalize(state, envelope, key, "stale_sequence_ignored"), scope=scope)
                 return ConsumeResult("applied", "stale_sequence_ignored")
             try:
                 summary = self.service.dispatch_publication(
@@ -110,7 +111,7 @@ class M09EventConsumer:
             except DependencyUnavailableError:
                 return ConsumeResult("retry", "publication_dependency_unavailable")
             result_code = f"dispatched:created={summary.created},suppressed={summary.suppressed},skipped={summary.skipped_existing}"
-            self.repository.atomic(lambda state: self._finalize(state, envelope, key, result_code))
+            self.repository.atomic(lambda state: self._finalize(state, envelope, key, result_code), scope=scope)
             return ConsumeResult("applied", result_code)
 
         def transaction(state: StoreState) -> ConsumeResult:
@@ -127,7 +128,7 @@ class M09EventConsumer:
             self._finalize(state, envelope, key, result_code)
             return ConsumeResult("applied", result_code)
 
-        return self.repository.atomic(transaction)
+        return self.repository.atomic(transaction, scope=scope)
 
     def _decide(self, state: StoreState, envelope: dict[str, Any], key: tuple[str, str, str, str]) -> tuple[str, str | None]:
         existing = state.inbox.get(key)

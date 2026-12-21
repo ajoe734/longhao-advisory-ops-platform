@@ -53,7 +53,7 @@ from .ports import (
     ReportAccessPort,
     ReportEligibility,
 )
-from .repository import InMemoryRepository, StoreState
+from .repository import InMemoryRepository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -220,7 +220,7 @@ class LegendflowDeliveryService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, area="feed"))
 
     def request_member_report_access(
         self, context: ActorContext, report_version_id: str, *, correlation_id: str | None = None
@@ -259,14 +259,15 @@ class LegendflowDeliveryService:
                 "audit_access_id": audit.id,
             })
 
+        scope = Scope(context.tenant_id, area="feed")
         try:
-            return self.repository.atomic(query)
+            return self.repository.atomic(query, scope=scope)
         except (ForbiddenError, DependencyUnavailableError) as exc:
             # atomic() rolls back on raise. Commit the refusal in its own transaction.
             result = "denied" if isinstance(exc, ForbiddenError) else "failed"
             self.repository.atomic(lambda state: self._audit(
                 state, context, action, "report_version", report_version_id, None, correlation_id, result, exc.code,
-            ))
+            ), scope=Scope(context.tenant_id, area="audit_only"))
             raise
 
     def _report_eligibility(
@@ -336,7 +337,7 @@ class LegendflowDeliveryService:
         # that _run_command will reject as 409) would fail even though the
         # proof was already consumed. Only re-verify when no receipt exists
         # yet for this key, i.e. this is genuinely a brand-new request.
-        if self._has_idempotency_receipt(context, "bind_member_channel", idempotency_key):
+        if self._has_idempotency_receipt(context, "bind_member_channel", idempotency_key, area="channel"):
             proof = None
         else:
             try:
@@ -389,7 +390,7 @@ class LegendflowDeliveryService:
             state.binding_index[index_key] = binding.id
             return _Outcome(binding.to_api([]), 201, "channel_binding", binding.id, binding.version)
 
-        return self._run_command(context, "bind_member_channel", idempotency_key, request, correlation_id, mutate)
+        return self._run_command(context, "bind_member_channel", idempotency_key, request, correlation_id, mutate, area="channel")
 
     def set_communication_preference(
         self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None
@@ -443,7 +444,7 @@ class LegendflowDeliveryService:
             state.preference_index[index_key] = preference.id
             return _Outcome(preference.to_api([]), 200, "communication_preference", preference.id, preference.version)
 
-        return self._run_command(context, "set_communication_preference", idempotency_key, {"customer_id": context.customer_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "set_communication_preference", idempotency_key, {"customer_id": context.customer_id, **body}, correlation_id, mutate, area="preference")
 
     # ---- staff-facing operations ----------------------------------------
 
@@ -509,7 +510,7 @@ class LegendflowDeliveryService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, area="staff_list"))
 
     def receive_message_receipt(
         self,
@@ -615,7 +616,7 @@ class LegendflowDeliveryService:
 
         return self._run_command(
             context, "receive_message_receipt", idempotency_key, {"raw": body, "key_id": key_id}, correlation_id, mutate,
-            default_status=202, before_idempotency_check=check_and_burn_nonce,
+            default_status=202, before_idempotency_check=check_and_burn_nonce, area="webhook",
         )
 
     def reconcile_delivery(
@@ -643,7 +644,7 @@ class LegendflowDeliveryService:
         # needs _run_command to return the cached 202, and a conflicting
         # body needs _run_command to raise 409 -- neither path should run
         # (or re-run) the external side effect or a stale-version check.
-        if self._has_idempotency_receipt(context, "reconcile_delivery", idempotency_key):
+        if self._has_idempotency_receipt(context, "reconcile_delivery", idempotency_key, area="reconcile"):
             outcome = None
         else:
             def fetch(state: StoreState) -> Delivery:
@@ -652,7 +653,7 @@ class LegendflowDeliveryService:
                     raise NotFoundError("delivery was not found")
                 return message
 
-            snapshot = self.repository.read(fetch)
+            snapshot = self.repository.read(fetch, scope=Scope(context.tenant_id, area="reconcile"))
             self._cas(snapshot.version, expected_version)
             # The provider lookup is a network call; it must never run while holding
             # the in-process transaction lock (or, against a real repository, an
@@ -698,7 +699,7 @@ class LegendflowDeliveryService:
                 )
             return _Outcome(message.to_api(self._delivery_actions(state, message, context)), 202, "delivery", message.id, message.version)
 
-        return self._run_command(context, "reconcile_delivery", idempotency_key, request, correlation_id, mutate, default_status=202)
+        return self._run_command(context, "reconcile_delivery", idempotency_key, request, correlation_id, mutate, default_status=202, area="reconcile")
 
     def redrive_delivery_event(
         self,
@@ -765,7 +766,7 @@ class LegendflowDeliveryService:
                 202, "dispatch_job", job.id, job.version,
             )
 
-        return self._run_command(context, "redrive_delivery_event", idempotency_key, {"dead_letter_id": dead_letter_id, **body}, correlation_id, mutate, default_status=202)
+        return self._run_command(context, "redrive_delivery_event", idempotency_key, {"dead_letter_id": dead_letter_id, **body}, correlation_id, mutate, default_status=202, area="redrive")
 
     # ---- worker-facing dispatch -------------------------------------------
 
@@ -871,7 +872,7 @@ class LegendflowDeliveryService:
                     )
             return DispatchSummary(publication_id, created, suppressed, skipped)
 
-        return self.repository.atomic(mutate)
+        return self.repository.atomic(mutate, scope=Scope(tenant_id, area="dispatch"))
 
     def lease_jobs(self, worker_id: str, tenant_id: str, limit: int = 20) -> list[DispatchJob]:
         now = self._clock()
@@ -891,7 +892,7 @@ class LegendflowDeliveryService:
                 job.updated_at = now
             return selected
 
-        return self.repository.atomic(lease)
+        return self.repository.atomic(lease, scope=Scope(tenant_id, area="lease"))
 
     def process_job(self, worker_id: str, tenant_id: str, job_id: str) -> JobOutcome:
         """Revalidate, call the provider adapter and record one attempt.
@@ -957,7 +958,7 @@ class LegendflowDeliveryService:
                 content_sha256=message.rendered_sha256, message_status=message.status, customer_id=message.customer_id,
             )
 
-        prep = self.repository.atomic(prepare)
+        prep = self.repository.atomic(prepare, scope=Scope(tenant_id, area="process"))
         if prep.done is not None:
             return prep.done
 
@@ -973,7 +974,7 @@ class LegendflowDeliveryService:
                 dead = self._fail_job(job, "entitlement_lookup_unavailable", now)
                 return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
 
-            return self.repository.atomic(unavailable)
+            return self.repository.atomic(unavailable, scope=Scope(tenant_id, area="process"))
 
         reason = None
         if (entitlement.customer_id != prep.customer_id or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
@@ -995,7 +996,7 @@ class LegendflowDeliveryService:
                 self._suppress(state, message, job, reason, now, final_job_status="cancelled")
                 return JobOutcome(job.id, message.id, "suppressed")
 
-            return self.repository.atomic(revoked)
+            return self.repository.atomic(revoked, scope=Scope(tenant_id, area="process"))
 
         # The provider call is a network round-trip; it must never run while
         # holding the in-process transaction lock (or, against a real
@@ -1055,11 +1056,11 @@ class LegendflowDeliveryService:
                 self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=now)
             return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
 
-        return self.repository.atomic(finalize)
+        return self.repository.atomic(finalize, scope=Scope(tenant_id, area="process"))
 
     # ---- command transaction helpers -------------------------------------
 
-    def _has_idempotency_receipt(self, context: ActorContext, operation: str, key: str) -> bool:
+    def _has_idempotency_receipt(self, context: ActorContext, operation: str, key: str, *, area: str) -> bool:
         """True when ``key`` already has a committed receipt for ``operation``, regardless of body.
 
         Lets a caller skip re-running a single-use or network external side
@@ -1072,7 +1073,8 @@ class LegendflowDeliveryService:
         if not _KEY_RE.fullmatch(key):
             return False
         receipt_key = (context.tenant_id, context.actor_id, operation, key)
-        return self.repository.read(lambda state: receipt_key in state.idempotency)
+        scope = Scope(context.tenant_id, area=area, command=(context.actor_id, operation, key))
+        return self.repository.read(lambda state: receipt_key in state.idempotency, scope=scope)
 
     def _run_command(
         self,
@@ -1085,11 +1087,13 @@ class LegendflowDeliveryService:
         *,
         default_status: int = 200,
         before_idempotency_check: Callable[[StoreState], None] | None = None,
+        area: str,
     ) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
         fingerprint = canonical_hash(request)
         receipt_key = (context.tenant_id, context.actor_id, operation, key)
+        scope = Scope(context.tenant_id, area=area, command=(context.actor_id, operation, key))
 
         def transaction(state: StoreState) -> tuple[_Outcome, bool]:
             if before_idempotency_check is not None:
@@ -1116,7 +1120,7 @@ class LegendflowDeliveryService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            outcome, replayed = self.repository.atomic(transaction, scope=scope)
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -1411,4 +1415,4 @@ class LegendflowDeliveryService:
         def record(state: StoreState) -> None:
             self._audit(state, context, action, "delivery", None, None, correlation_id or new_id(), result, code)
 
-        self.repository.atomic(record)
+        self.repository.atomic(record, scope=Scope(context.tenant_id, area="audit_only"))
