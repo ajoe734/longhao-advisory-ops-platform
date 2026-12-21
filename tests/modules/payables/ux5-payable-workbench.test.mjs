@@ -119,6 +119,7 @@ def handle(msg):
             source.voucher = source.voucher.model_copy(update={"version":8})
             source.acceptance = source.acceptance.model_copy(update={"version":3, "voucher_version":8})
         elif change == "revoke": principals[OPERATOR] = replace(MAKER, enabled=False)
+        elif change == "restore": principals[OPERATOR] = MAKER
         elif change == "self": principals[REVIEWER] = replace(MAKER, roles=MAKER.roles | CHECKER.roles)
         elif change == "tenant": principals[OPERATOR] = replace(MAKER, tenant_id=uuid4())
         else: raise ValueError(change)
@@ -526,4 +527,41 @@ test("same-turn refresh cannot erase a pending command and its unknown result", 
   await ui.settle();
   assert.deepEqual(ui.trace(), ["maker GET 200 verified 2 1 2 2 2", "maker POST/submission 200 submitted 3 1 3 3 3"]);
   assert.match(ui.text(), /結果未知/);
+});
+
+test("restored access after a rejected command needs a new authorized GET", async t => {
+  const ui = await mount(t, { start: 2 });
+  await ui.render();
+  await rpc({ source: "revoke" });
+  await ui.click(submit);
+  assert.match(ui.text(), /無權/);
+  await ui.render("maker", ui.id, null);
+  await rpc({ source: "restore" });
+  ui.renew("maker");
+  await ui.render();
+  assert.ok(ui.button(submit));
+  assert.deepEqual(ui.trace(), ["maker GET 200 verified 2 1 2 2 2", "maker POST/submission 403 verified 2 1 2 3 2",
+    "maker GET 200 verified 2 1 2 3 2"]);
+});
+
+test("failed refresh retains a dated inert summary until the next authorized read", async t => {
+  const ui = await mount(t, { start: 3 });
+  await ui.render("checker");
+  ui.intercept(() => { throw new TypeError("lost read"); });
+  await ui.click(query);
+  assert.match(ui.text(), /舊資料.*第 3 版.*待異人覆核/);
+  assert.equal(ui.main.querySelector("input"), null);
+  assert.ok(!ui.button(approve));
+  await ui.click("重新載入");
+  assert.doesNotMatch(ui.text(), /舊資料/);
+  assert.deepEqual(ui.trace(), Array(3).fill("checker GET 200 submitted 3 1 3 3 3"));
+});
+
+test("all invalid evidence fields appear in the accessible error count", async t => {
+  const ui = await mount(t);
+  await ui.render();
+  await ui.click(verify);
+  assert.equal(ui.main.querySelectorAll('[aria-invalid="true"]').length, 2);
+  assert.match(ui.main.querySelector('[data-state="invalid"]').textContent, /有 2 個欄位/);
+  assert.equal(ui.calls.length, 1);
 });
