@@ -1,0 +1,576 @@
+UX5-OPS-DEV-21 M14 governance events and recovery regressions
+Base-commit: 06d0491776937cead65fe0070522f4f9b6025ac1
+
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+index 2b8dc68b84be602ff5c93eec559aa7e872a058b2..693974496695a70649ec163bb2861b42ab5ef8b1 100644
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -1342,6 +1342,17 @@ evt('operations.recovery_recorded','M14','','provider_recovery',{
+  'state':enum('waiting','unknown','failed','succeeded','closed'),
+  'responsible_role':nullable(enum('compliance_reviewer','delivery_operator','finance_checker')),'observed_at':T,
+ },'internal','UC-21 安全恢復查原與責任交接的最小必要索引；不含 provider key、憑證或原始 payload。')
++evt('operations.security_incident_changed','M14','','security_incident',{
++ 'action':enum('assess','contain','preserve','approve','verify','lookup'),
++},'internal','UC-21-D 資安事件動作索引，須經授權重查，不含調查證據或通知內容。')
++evt('operations.privacy_request_changed','M14','','privacy_request',{
++ 'action':enum('receive','refresh','assess','approve','process','reply','lookup'),
++ 'status':enum('needs_supplement','ready','review','approved','processing','reply_ready','reply_pending','returned','responded'),
++},'internal','UC-21-E 個資請求進度索引，不含原件、身分證據或回覆內容。')
++evt('operations.vendor_governance_changed','M14','','vendor_engagement',{
++ 'action':enum('submit','approve','begin_exit','check_exit'),
++ 'status':enum('pending','review','approved','exiting','exited'),
++},'internal','UC-21-F 供應商治理進度索引，不含條款、存取權限或退出證明。')
+ evt(compliance_material_event,'M14','','compliance_material',{'compliance_material_id':U,'revision':POS,'revision_sha256':SHA,'action':enum('create','revise','submit','approve','return','withdraw','use'),'use_id':nullable(U)},purpose='UC-18 素材變動與合成使用證據索引；無外部觸達。')
+ evt(compliance_policy_event,'M14','','compliance_policy',{'compliance_policy_id':U,**policy_target,**material_target,'action':enum('propose','approve','return'),'company_status':enum('TBD')},purpose='UC-18 制度演練證據；不授權正式顯示或啟用。')
+ envelope={
+diff --git a/events/examples/operations.privacy_request_changed.v1.json b/events/examples/operations.privacy_request_changed.v1.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..34e814f3fb4166d69ee58ae2ec770af3bc326477
+--- /dev/null
++++ b/events/examples/operations.privacy_request_changed.v1.json
+@@ -0,0 +1,22 @@
++{
++  "event_id": "a92d9412-cef9-56e6-940d-a9bac3c922cf",
++  "event_type": "operations.privacy_request_changed",
++  "schema_version": "1.0.0",
++  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++  "producer": "M14",
++  "aggregate_type": "privacy_request",
++  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
++  "aggregate_version": 1,
++  "sequence_no": 1,
++  "occurred_at": "2026-11-22T00:00:00Z",
++  "emitted_at": "2026-11-22T00:00:00Z",
++  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
++  "causation_id": null,
++  "idempotency_key": "operations.privacy_request_changed:synthetic-1",
++  "classification": "internal",
++  "payload_sha256": "9d2ff3b5787187e0c356cb53c701fe066f6fe988225fecf61f44bf878df9b7c1",
++  "payload": {
++    "action": "receive",
++    "status": "needs_supplement"
++  }
++}
+diff --git a/events/examples/operations.security_incident_changed.v1.json b/events/examples/operations.security_incident_changed.v1.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..df803ca5769b0238026f77428c42a69f9012525f
+--- /dev/null
++++ b/events/examples/operations.security_incident_changed.v1.json
+@@ -0,0 +1,21 @@
++{
++  "event_id": "9cb8d24e-66d2-58d0-89fe-fa4414503fc6",
++  "event_type": "operations.security_incident_changed",
++  "schema_version": "1.0.0",
++  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++  "producer": "M14",
++  "aggregate_type": "security_incident",
++  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
++  "aggregate_version": 1,
++  "sequence_no": 1,
++  "occurred_at": "2026-11-22T00:00:00Z",
++  "emitted_at": "2026-11-22T00:00:00Z",
++  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
++  "causation_id": null,
++  "idempotency_key": "operations.security_incident_changed:synthetic-1",
++  "classification": "internal",
++  "payload_sha256": "9ffee72ac0b701d1a019a1fb28700b1780b8398801425328bf733f25bc050cc0",
++  "payload": {
++    "action": "assess"
++  }
++}
+diff --git a/events/examples/operations.vendor_governance_changed.v1.json b/events/examples/operations.vendor_governance_changed.v1.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..757ac21e5de60c472cc016b5c3332b87bde5f23f
+--- /dev/null
++++ b/events/examples/operations.vendor_governance_changed.v1.json
+@@ -0,0 +1,22 @@
++{
++  "event_id": "8450e284-b432-5d2a-88a2-d4d4d785e18c",
++  "event_type": "operations.vendor_governance_changed",
++  "schema_version": "1.0.0",
++  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++  "producer": "M14",
++  "aggregate_type": "vendor_engagement",
++  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
++  "aggregate_version": 1,
++  "sequence_no": 1,
++  "occurred_at": "2026-11-22T00:00:00Z",
++  "emitted_at": "2026-11-22T00:00:00Z",
++  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
++  "causation_id": null,
++  "idempotency_key": "operations.vendor_governance_changed:synthetic-1",
++  "classification": "internal",
++  "payload_sha256": "fffe33a743bce0842c0b1df444894871ecf6129ff3d2c67143fc3d97c717f63b",
++  "payload": {
++    "action": "submit",
++    "status": "pending"
++  }
++}
+diff --git a/events/registry.json b/events/registry.json
+index 062740db8db57e7eaf1853ae7bc6a254d4025238..c6f1b71e58109ea6111a5a691e30b09c963b0b19 100644
+--- a/events/registry.json
++++ b/events/registry.json
+@@ -1023,6 +1023,48 @@
+     "delivery_semantics": "at_least_once",
+     "dedup_key": "consumer:tenant_id:event_id"
+   },
++  {
++    "event_type": "operations.security_incident_changed",
++    "schema_version": "1.0.0",
++    "producer": "M14",
++    "consumers": [],
++    "aggregate_type": "security_incident",
++    "classification": "internal",
++    "purpose": "UC-21-D 資安事件動作索引，須經授權重查，不含調查證據或通知內容。",
++    "schema": "schemas/operations.security_incident_changed.v1.schema.json",
++    "example": "examples/operations.security_incident_changed.v1.json",
++    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
++    "delivery_semantics": "at_least_once",
++    "dedup_key": "consumer:tenant_id:event_id"
++  },
++  {
++    "event_type": "operations.privacy_request_changed",
++    "schema_version": "1.0.0",
++    "producer": "M14",
++    "consumers": [],
++    "aggregate_type": "privacy_request",
++    "classification": "internal",
++    "purpose": "UC-21-E 個資請求進度索引，不含原件、身分證據或回覆內容。",
++    "schema": "schemas/operations.privacy_request_changed.v1.schema.json",
++    "example": "examples/operations.privacy_request_changed.v1.json",
++    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
++    "delivery_semantics": "at_least_once",
++    "dedup_key": "consumer:tenant_id:event_id"
++  },
++  {
++    "event_type": "operations.vendor_governance_changed",
++    "schema_version": "1.0.0",
++    "producer": "M14",
++    "consumers": [],
++    "aggregate_type": "vendor_engagement",
++    "classification": "internal",
++    "purpose": "UC-21-F 供應商治理進度索引，不含條款、存取權限或退出證明。",
++    "schema": "schemas/operations.vendor_governance_changed.v1.schema.json",
++    "example": "examples/operations.vendor_governance_changed.v1.json",
++    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
++    "delivery_semantics": "at_least_once",
++    "dedup_key": "consumer:tenant_id:event_id"
++  },
+   {
+     "event_type": "compliance.material_changed",
+     "schema_version": "1.0.0",
+diff --git a/events/schemas/operations.privacy_request_changed.v1.schema.json b/events/schemas/operations.privacy_request_changed.v1.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..a51d1894fb67dd3f7e055a2e6fadeb75b98b1da1
+--- /dev/null
++++ b/events/schemas/operations.privacy_request_changed.v1.schema.json
+@@ -0,0 +1,140 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://schemas.example.invalid/longgood/operations.privacy_request_changed.v1.schema.json",
++  "title": "operations.privacy_request_changed",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "event_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "event_type": {
++      "const": "operations.privacy_request_changed",
++      "type": "string"
++    },
++    "schema_version": {
++      "const": "1.0.0",
++      "type": "string"
++    },
++    "tenant_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "producer": {
++      "const": "M14",
++      "type": "string"
++    },
++    "aggregate_type": {
++      "const": "privacy_request",
++      "type": "string"
++    },
++    "aggregate_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "aggregate_version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "sequence_no": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "occurred_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "emitted_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "correlation_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "causation_id": {
++      "anyOf": [
++        {
++          "type": "string",
++          "format": "uuid"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
++    "idempotency_key": {
++      "type": "string",
++      "maxLength": 160
++    },
++    "classification": {
++      "const": "internal",
++      "type": "string"
++    },
++    "payload_sha256": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "payload": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "action": {
++          "type": "string",
++          "enum": [
++            "receive",
++            "refresh",
++            "assess",
++            "approve",
++            "process",
++            "reply",
++            "lookup"
++          ]
++        },
++        "status": {
++          "type": "string",
++          "enum": [
++            "needs_supplement",
++            "ready",
++            "review",
++            "approved",
++            "processing",
++            "reply_ready",
++            "reply_pending",
++            "returned",
++            "responded"
++          ]
++        }
++      },
++      "required": [
++        "action",
++        "status"
++      ]
++    }
++  },
++  "required": [
++    "event_id",
++    "event_type",
++    "schema_version",
++    "tenant_id",
++    "producer",
++    "aggregate_type",
++    "aggregate_id",
++    "aggregate_version",
++    "sequence_no",
++    "occurred_at",
++    "emitted_at",
++    "correlation_id",
++    "causation_id",
++    "idempotency_key",
++    "classification",
++    "payload_sha256",
++    "payload"
++  ],
++  "description": "UC-21-E 個資請求進度索引，不含原件、身分證據或回覆內容。"
++}
+diff --git a/events/schemas/operations.security_incident_changed.v1.schema.json b/events/schemas/operations.security_incident_changed.v1.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ad168576c7adc5bf3fbb6e3068f3757309a4d4e
+--- /dev/null
++++ b/events/schemas/operations.security_incident_changed.v1.schema.json
+@@ -0,0 +1,124 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://schemas.example.invalid/longgood/operations.security_incident_changed.v1.schema.json",
++  "title": "operations.security_incident_changed",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "event_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "event_type": {
++      "const": "operations.security_incident_changed",
++      "type": "string"
++    },
++    "schema_version": {
++      "const": "1.0.0",
++      "type": "string"
++    },
++    "tenant_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "producer": {
++      "const": "M14",
++      "type": "string"
++    },
++    "aggregate_type": {
++      "const": "security_incident",
++      "type": "string"
++    },
++    "aggregate_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "aggregate_version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "sequence_no": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "occurred_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "emitted_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "correlation_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "causation_id": {
++      "anyOf": [
++        {
++          "type": "string",
++          "format": "uuid"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
++    "idempotency_key": {
++      "type": "string",
++      "maxLength": 160
++    },
++    "classification": {
++      "const": "internal",
++      "type": "string"
++    },
++    "payload_sha256": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "payload": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "action": {
++          "type": "string",
++          "enum": [
++            "assess",
++            "contain",
++            "preserve",
++            "approve",
++            "verify",
++            "lookup"
++          ]
++        }
++      },
++      "required": [
++        "action"
++      ]
++    }
++  },
++  "required": [
++    "event_id",
++    "event_type",
++    "schema_version",
++    "tenant_id",
++    "producer",
++    "aggregate_type",
++    "aggregate_id",
++    "aggregate_version",
++    "sequence_no",
++    "occurred_at",
++    "emitted_at",
++    "correlation_id",
++    "causation_id",
++    "idempotency_key",
++    "classification",
++    "payload_sha256",
++    "payload"
++  ],
++  "description": "UC-21-D 資安事件動作索引，須經授權重查，不含調查證據或通知內容。"
++}
+diff --git a/events/schemas/operations.vendor_governance_changed.v1.schema.json b/events/schemas/operations.vendor_governance_changed.v1.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca9dc349e8496ef13cf10822b3f191a6382a61ed
+--- /dev/null
++++ b/events/schemas/operations.vendor_governance_changed.v1.schema.json
+@@ -0,0 +1,133 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://schemas.example.invalid/longgood/operations.vendor_governance_changed.v1.schema.json",
++  "title": "operations.vendor_governance_changed",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "event_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "event_type": {
++      "const": "operations.vendor_governance_changed",
++      "type": "string"
++    },
++    "schema_version": {
++      "const": "1.0.0",
++      "type": "string"
++    },
++    "tenant_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "producer": {
++      "const": "M14",
++      "type": "string"
++    },
++    "aggregate_type": {
++      "const": "vendor_engagement",
++      "type": "string"
++    },
++    "aggregate_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "aggregate_version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "sequence_no": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "occurred_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "emitted_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "correlation_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "causation_id": {
++      "anyOf": [
++        {
++          "type": "string",
++          "format": "uuid"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
++    "idempotency_key": {
++      "type": "string",
++      "maxLength": 160
++    },
++    "classification": {
++      "const": "internal",
++      "type": "string"
++    },
++    "payload_sha256": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "payload": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "action": {
++          "type": "string",
++          "enum": [
++            "submit",
++            "approve",
++            "begin_exit",
++            "check_exit"
++          ]
++        },
++        "status": {
++          "type": "string",
++          "enum": [
++            "pending",
++            "review",
++            "approved",
++            "exiting",
++            "exited"
++          ]
++        }
++      },
++      "required": [
++        "action",
++        "status"
++      ]
++    }
++  },
++  "required": [
++    "event_id",
++    "event_type",
++    "schema_version",
++    "tenant_id",
++    "producer",
++    "aggregate_type",
++    "aggregate_id",
++    "aggregate_version",
++    "sequence_no",
++    "occurred_at",
++    "emitted_at",
++    "correlation_id",
++    "causation_id",
++    "idempotency_key",
++    "classification",
++    "payload_sha256",
++    "payload"
++  ],
++  "description": "UC-21-F 供應商治理進度索引，不含條款、存取權限或退出證明。"
++}
