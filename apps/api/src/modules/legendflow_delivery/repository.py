@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
 from threading import RLock
 from typing import Any, Callable, Protocol, TypeVar
 
@@ -22,6 +23,12 @@ from .domain import (
 )
 
 
+@dataclass(frozen=True)
+class PendingSend:
+    authorized_at: datetime
+    decision_id: str
+
+
 @dataclass
 class StoreState:
     deliveries: dict[tuple[str, str], Delivery] = field(default_factory=dict)
@@ -35,7 +42,7 @@ class StoreState:
     preference_index: dict[tuple[str, str, str, str], str] = field(default_factory=dict)
     jobs: dict[tuple[str, str], DispatchJob] = field(default_factory=dict)
     # An interrupted send must be resolved by lookup even if finalization never committed.
-    provider_pending: set[tuple[str, str]] = field(default_factory=set)
+    provider_pending: dict[tuple[str, str], PendingSend] = field(default_factory=dict)
     job_by_message: dict[tuple[str, str], str] = field(default_factory=dict)
     publications: dict[tuple[str, str], PublicationProjection] = field(default_factory=dict)
     entitlements: dict[tuple[str, str], EntitlementProjection] = field(default_factory=dict)

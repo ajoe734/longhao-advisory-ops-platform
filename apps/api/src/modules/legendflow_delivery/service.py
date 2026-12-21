@@ -55,7 +55,7 @@ from .ports import (
     ReportEligibility,
     SendOutcome,
 )
-from .repository import Repository, Scope, StoreState
+from .repository import PendingSend, Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -138,8 +138,7 @@ class LegendflowDeliveryService:
     domain state, the append-only evidence rows, the audit trail and the
     outbox entry commit atomically. Cross-module authority (entitlement,
     publication content, provider sends) is always re-checked live through
-    the injected ports; local projections fed by consumed events are display
-    and audit aids only, never the sole gate for sending or disclosure.
+    the injected ports. Local events may veto stale authority responses.
     """
 
     def __init__(
@@ -618,6 +617,8 @@ class LegendflowDeliveryService:
                 raise ValidationError("integration key provider does not match the delivery channel", code="receipt_provider_mismatch", field_name="key_id")
             payload_sha256 = canonical_hash(body)
             changed = message.apply_receipt(provider_status, occurred_at)
+            if changed:
+                self._apply_send_authorization(state, message)
             if changed or message.provider_message_ref:
                 self._remember_reference(message, provider_message_ref)
             if changed and provider_status == "failed":
@@ -713,6 +714,7 @@ class LegendflowDeliveryService:
             state.attempts[(context.tenant_id, attempt.id)] = attempt
             message.attempt_count += 1
             changed = False
+            self._apply_send_authorization(state, message)
             self._remember_reference(message, outcome.provider_message_id)
             if outcome.outcome == "accepted":
                 changed = message.apply_receipt("accepted", now)
@@ -989,7 +991,7 @@ class LegendflowDeliveryService:
                 # already advanced (e.g. a concurrent receipt or a duplicate
                 # lease after this job's lease expired mid-flight); nothing
                 # left for this worker to do.
-                state.provider_pending.discard((tenant_id, job_id))
+                state.provider_pending.pop((tenant_id, job_id), None)
                 job.status, job.lease_owner, job.lease_until = "sent", None, None
                 job.updated_at = now
                 return _JobPrep(JobOutcome(job.id, message.id, message.status))
@@ -1084,7 +1086,7 @@ class LegendflowDeliveryService:
                     message.last_entitlement_decision_id = entitlement.decision_id
                     self._suppress(state, message, job, reason or "entitlement_revoked", checked_at, final_job_status="cancelled")
                     return JobOutcome(job.id, job.message_id, "suppressed")
-                state.provider_pending.add((tenant_id, job_id))
+                state.provider_pending[tenant_id, job_id] = PendingSend(checked_at, entitlement.decision_id)
                 return None
 
             done = self.repository.atomic(mark_sending, scope=scope)
@@ -1098,8 +1100,9 @@ class LegendflowDeliveryService:
                     or job.lease_until != prep.lease_until or job.status != "leased"):
                 raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
 
+            self._apply_send_authorization(state, message)
             if not awaiting_lookup:
-                state.provider_pending.discard((tenant_id, job_id))
+                state.provider_pending.pop((tenant_id, job_id), None)
             # A rejection for another request must never unlock a resend.
             self._remember_reference(message, result.provider_message_id)
             if (not awaiting_lookup and not prep.lookup_only
@@ -1365,6 +1368,15 @@ class LegendflowDeliveryService:
     @staticmethod
     def _etag(version: int) -> str:
         return f'"{version}"'
+
+    @staticmethod
+    def _apply_send_authorization(state: StoreState, message: Delivery) -> None:
+        """Carry the send-time decision into the result, even when a different process resolves it."""
+        job_id = state.job_by_message.get((message.tenant_id, message.id))
+        pending = state.provider_pending.get((message.tenant_id, job_id))
+        if pending is not None:
+            message.last_authorized_at = pending.authorized_at
+            message.last_entitlement_decision_id = pending.decision_id
 
     @staticmethod
     def _remember_reference(message: Delivery, reference: str | None) -> None:

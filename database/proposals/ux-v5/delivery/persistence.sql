@@ -73,7 +73,13 @@ CREATE TABLE IF NOT EXISTS delivery.dispatch_job (
   UNIQUE (tenant_id, message_id)
 );
 ALTER TABLE delivery.dispatch_job
-  ADD COLUMN IF NOT EXISTS provider_pending boolean NOT NULL DEFAULT false;
+  ADD COLUMN IF NOT EXISTS provider_pending boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS pending_authorized_at timestamptz,
+  ADD COLUMN IF NOT EXISTS pending_decision_id uuid,
+  ADD CONSTRAINT m09_pending_authorization_ck CHECK (
+    provider_pending = (pending_authorized_at IS NOT NULL)
+    AND provider_pending = (pending_decision_id IS NOT NULL)
+  );
 CREATE INDEX IF NOT EXISTS ix_m09_dispatch_job_expired
   ON delivery.dispatch_job (tenant_id, lease_until) WHERE status = 'leased';
 CREATE INDEX IF NOT EXISTS ix_m09_dispatch_job_due

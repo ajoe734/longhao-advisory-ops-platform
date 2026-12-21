@@ -801,10 +801,16 @@ def test_unknown_after_stop_still_resolves_original_without_resending(pg, operat
 
 def test_worker_crash_after_send_recovers_lease_by_lookup_only(pg):
     from unittest.mock import Mock
+    from test_contract_worker_http import _envelope
 
     host = _host(pg.dsn)
     service = host.service(environment="test")
-    service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id=str(uuid4()))
+    consumer = host.consumer(tenant_id=TENANT, environment="test")
+    assert consumer.consume(_created()).status == "applied"
+    decision = str(uuid4())
+    host.clock.advance(10)
+    checked_at = host.clock()
+    host.entitlements.set(TENANT, replace(host.entitlements.current(TENANT, ENTITLEMENT_A1), decision_id=decision))
     job, = service.lease_jobs("lost", TENANT)
     _break_commit(pg, "outbox")
     host.channel_send.send = Mock(wraps=host.channel_send.send)
@@ -814,6 +820,10 @@ def test_worker_crash_after_send_recovers_lease_by_lookup_only(pg):
     assert pg.db.execute("SELECT is_called FROM delivery.failure_probe").fetchone()["is_called"]
     pg.db.execute("DROP TRIGGER fail_commit ON core.outbox")
     assert _counts(pg)["delivery.attempt"] == 0
+    assert consumer.consume(_envelope("publication.withdrawn", "publication", PUBLICATION_X, {
+        "publication_id": PUBLICATION_X, "withdrawal_record_id": str(uuid4()),
+        "effective_at": wire_time(checked_at), "notify_recipients": True,
+    }, sequence_no=2, event_id=str(uuid4()))).status == "applied"
 
     host = _host(pg.dsn)
     host.clock.advance(60)
@@ -825,7 +835,70 @@ def test_worker_crash_after_send_recovers_lease_by_lookup_only(pg):
     assert result.accepted == 1
     host.channel_send.lookup.assert_called_once_with("legendflow", key)
     host.channel_send.send.assert_not_called()
-    assert pg.db.execute("SELECT provider_message_ref FROM delivery.message").fetchone()["provider_message_ref"] == "before-crash"
+    evidence = pg.db.execute("SELECT provider_message_ref, last_authorized_at, last_entitlement_decision_id "
+                             "FROM delivery.message").fetchone()
+    assert evidence["provider_message_ref"] == "before-crash"
+    assert evidence["last_authorized_at"] == checked_at
+    assert str(evidence["last_entitlement_decision_id"]) == decision
+
+
+def test_rebuilt_http_redrive_rechecks_deadline_and_records_latest_send_decision(pg, supervisor, operator):
+    from datetime import timedelta
+    from unittest.mock import Mock
+    from modules.legendflow_delivery.ports import SendOutcome
+
+    staff = replace(supervisor, roles=supervisor.roles | operator.roles)
+    host = _host(pg.dsn)
+    host.consumer(tenant_id=TENANT, environment="test").consume(_created())
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    host.channel_send.queue(key, *[SendOutcome("rejected", error_code="temporary")] * 5)
+    worker = host.dispatch_worker(environment="test")
+    for _ in range(5):
+        assert worker.run_once("failure", TENANT).failed == 1
+        host.clock.advance(60)
+
+    restart = _host(pg.dsn)
+    restart.clock.advance(301)
+    right = restart.entitlements.current(TENANT, ENTITLEMENT_A1)
+    restart.entitlements.set(TENANT, replace(right, valid_until=restart.clock() + timedelta(seconds=1)))
+
+    def delayed_permission(*args):
+        restart.clock.advance(2)
+        return True
+
+    restart.publications.guard(TENANT, PUBLICATION_X, delayed_permission)
+    with _client(restart, staff) as client:
+        row, = client.get("/api/v1/deliveries").json()["items"]
+        job = row["dead_letter"]
+        path = f"/api/v1/dead-letters/{job['id']}/redrive"
+        body = {"reason_code": "confirmed", "expected_event_id": job["event_id"], "approved_by": staff.actor_id,
+                "revalidate_entitlement": True, "revalidate_content_expiry": True}
+        headers = {"If-Match": f'"{job["version"]}"', "Idempotency-Key": "expired-right"}
+        denied = client.post(path, headers=headers, json=body)
+        assert denied.status_code == 409 and denied.json()["code"] == "entitlement_not_active_cannot_redrive"
+        restart.entitlements.set(TENANT, right)
+        assert client.post(path, headers=headers, json=body).status_code == 409
+        headers["Idempotency-Key"] = "current-right"
+        accepted = client.post(path, headers=headers, json=body)
+        assert accepted.status_code == 202
+
+    sender = _host(pg.dsn)
+    sender.clock.advance(360)
+    with _client(sender, staff) as client:
+        replay = client.post(path, headers=headers, json=body)
+        assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == accepted.json()
+    decision = str(uuid4())
+    sender.entitlements.set(TENANT, replace(right, decision_id=decision))
+    sender.channel_send.send = Mock(wraps=sender.channel_send.send)
+    assert sender.dispatch_worker(environment="test").run_once("send", TENANT).accepted == 1
+    sender.channel_send.send.assert_called_once_with("legendflow", "legendflow", key, row["content_sha256"])
+    after = _host(pg.dsn)
+    after.clock.advance(420)
+    assert after.dispatch_worker(environment="test").run_once("again", TENANT).leased == 0
+    final, = after.service(environment="test").list_deliveries(staff).data["items"]
+    assert (final["id"], final["state"], final["attempt_count"]) == (row["id"], "accepted", 6)
+    assert final["last_entitlement_decision_id"] == decision
+    assert pg.db.execute("SELECT last_authorized_at FROM delivery.message").fetchone()["last_authorized_at"] == sender.clock()
 
 
 def test_rejected_redrive_receipt_survives_rebuild(pg, supervisor):

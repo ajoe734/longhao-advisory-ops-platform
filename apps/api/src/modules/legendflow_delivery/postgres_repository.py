@@ -45,7 +45,7 @@ from .domain import (
     require_uuid,
     utc_now,
 )
-from .repository import Scope, StoreState, T
+from .repository import PendingSend, Scope, StoreState, T
 
 
 #: InboxReceipt (unlike core.inbox) never carries aggregate_type -- it is
@@ -146,7 +146,7 @@ class PostgresRepository:
     def _check_schema(db) -> None:
         db.execute("SELECT customer_id, entitlement_id, purpose, attempt_count, read_capability FROM delivery.message LIMIT 0")
         db.execute("SELECT applied, provider_receipt_asset_id FROM delivery.receipt LIMIT 0")
-        db.execute("SELECT provider_pending FROM delivery.dispatch_job LIMIT 0")
+        db.execute("SELECT provider_pending, pending_authorized_at, pending_decision_id FROM delivery.dispatch_job LIMIT 0")
         db.execute("SELECT masked_destination FROM delivery.channel_binding LIMIT 0")
 
     def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope) -> T:
@@ -228,7 +228,7 @@ class _Unit:
             self.load_receipts(state)
         if area == "webhook":
             self.load_webhook_nonces(state)
-        if area in ("staff_list", "reconcile", "redrive", "dispatch", "lease", "process", "consumer"):
+        if area in ("staff_list", "webhook", "reconcile", "redrive", "dispatch", "lease", "process", "consumer"):
             self.load_jobs(state)
         if area in ("channel", "dispatch", "process", "consumer"):
             self.load_channel_bindings(state)
@@ -296,7 +296,7 @@ class _Unit:
             job = DispatchJob(**_values(DispatchJob, row))
             state.jobs[self.tenant, job.id] = job
             if row["provider_pending"]:
-                state.provider_pending.add((self.tenant, job.id))
+                state.provider_pending[self.tenant, job.id] = PendingSend(row["pending_authorized_at"], row["pending_decision_id"])
             state.job_by_message[self.tenant, job.message_id] = job.id
 
     def load_channel_bindings(self, state: StoreState) -> None:
@@ -449,13 +449,15 @@ class _Unit:
             self.insert("delivery.webhook_nonce", key_id=nonce.key_id, nonce=nonce.nonce, received_at=nonce.received_at)
 
     def save_jobs(self, before: StoreState, state: StoreState) -> None:
-        changed_pending = state.provider_pending ^ before.provider_pending
         for key, job in state.jobs.items():
             old = before.jobs.get(key)
-            if job == old and key not in changed_pending:
+            pending = state.provider_pending.get(key)
+            if job == old and pending == before.provider_pending.get(key):
                 continue
             data = {k: v for k, v in asdict(job).items() if k not in {"tenant_id", "id", "version", "created_at"}}
-            data["provider_pending"] = key in state.provider_pending
+            data["provider_pending"] = pending is not None
+            data["pending_authorized_at"] = pending.authorized_at if pending else None
+            data["pending_decision_id"] = pending.decision_id if pending else None
             if old:
                 self.update_cas("delivery.dispatch_job", {"tenant_id": self.tenant, "id": job.id}, old.version, **data)
             else:
