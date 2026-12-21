@@ -133,7 +133,7 @@ CREATE FUNCTION finance.guard_payable_revision() RETURNS trigger LANGUAGE plpgsq
 DECLARE
     head finance.payable%ROWTYPE;
     prior finance.payable_history%ROWTYPE;
-    actor uuid;
+    acting_id uuid;
     required_role text;
 BEGIN
     SELECT * INTO head FROM finance.payable
@@ -145,10 +145,10 @@ BEGIN
     IF NEW.submitted_by IS NOT NULL AND NEW.submitted_by <> head.created_by THEN
         RAISE EXCEPTION 'original maker required' USING ERRCODE='23514';
     END IF;
-    actor := coalesce(NEW.approved_by, head.created_by);
+    acting_id := coalesce(NEW.approved_by, head.created_by);
     required_role := CASE WHEN NEW.status='approved' THEN 'finance_checker' ELSE 'finance_operator' END;
-    PERFORM core.require_enabled_human(NEW.tenant_id, actor);
-    IF NOT EXISTS (SELECT 1 FROM core.actor WHERE tenant_id=NEW.tenant_id AND id=actor
+    PERFORM core.require_enabled_human(NEW.tenant_id, acting_id);
+    IF NOT EXISTS (SELECT 1 FROM core.actor WHERE tenant_id=NEW.tenant_id AND id=acting_id
                    AND role_codes @> jsonb_build_array(required_role)) THEN
         RAISE EXCEPTION 'missing payable role' USING ERRCODE='23514';
     END IF;
