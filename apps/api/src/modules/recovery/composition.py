@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import wraps
 from threading import Lock
-from typing import Never
+from typing import TYPE_CHECKING, Callable, Never
 from uuid import UUID
 
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+from longhao_platform.bus import CommandBus
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, Principal
 
@@ -21,6 +23,9 @@ from .sources import (
 )
 from .vendor import VendorGovernance
 from .vendor_ports import VendorAccess, VendorAssessments, VendorReceipts, VendorScopes
+
+if TYPE_CHECKING:
+    from .postgres_repository import PostgresConfig
 
 
 class _Unavailable:
@@ -62,6 +67,48 @@ class RecoveryServices:
 
 
 @dataclass(frozen=True, slots=True)
+class _Binding:
+    ports: GovernancePorts
+    persistent_bus: CommandBus | None = None
+
+
+def _command(method):
+    @wraps(method)
+    def call(self, command, actor):
+        with self.bus.store.scope(actor, command):
+            return method(self, command, actor)
+    return call
+
+
+def _query(method):
+    @wraps(method)
+    def call(self, actor, *args, **kwargs):
+        with self.bus.store.scope(actor):
+            return method(self, actor, *args, **kwargs)
+    return call
+
+
+# Keep preflight, handler and post-replay authorization on the same connection.
+class _StoredIncidents(SecurityIncidents):
+    execute = _command(SecurityIncidents.execute)
+    view = _query(SecurityIncidents.view)
+    investigation = _query(SecurityIncidents.investigation)
+    approved_notice = _query(SecurityIncidents.approved_notice)
+
+
+class _StoredPrivacy(PrivacyRequests):
+    execute = _command(PrivacyRequests.execute)
+    view = _query(PrivacyRequests.view)
+    case_view = _query(PrivacyRequests.case_view)
+
+
+class _StoredVendors(VendorGovernance):
+    execute = _command(VendorGovernance.execute)
+    view = _query(VendorGovernance.view)
+    eligible = _query(VendorGovernance.eligible)
+
+
+@dataclass(frozen=True, slots=True)
 class _Access:
     authority: IncidentAccess | PrivacyAccess | VendorAccess
 
@@ -75,7 +122,7 @@ class _Access:
 
 @dataclass(frozen=True, slots=True)
 class _CaseAccess:
-    runtime: PlatformRuntime
+    version: Callable[[Principal, str, UUID], int | None]
     authority: CaseAuthority
     aggregate: str
 
@@ -92,33 +139,45 @@ class _CaseAccess:
             return False
         # A fresh process with an empty store cannot accept an old creation
         # command as new. The independent journal must attest version zero.
-        row = self.runtime.commands.store.aggregate(actor.tenant_id, self.aggregate, uid)
-        return grant.committed_version == (row.version if row else 0)
+        return grant.committed_version == self.version(actor, self.aggregate, uid)
 
 
-def configure_trusted_governance(runtime: PlatformRuntime, sources: TrustedGovernanceSources) -> None:
+def configure_trusted_governance(runtime: PlatformRuntime, sources: TrustedGovernanceSources, *,
+                                 persistence: PostgresConfig | None = None) -> None:
     """Bind the native issuer and owner projections before creating the router."""
     with _COMPOSITION_LOCK:
         if (runtime.config.synthetic_providers is not False or runtime.config.environment == "production"
                 or isinstance(runtime.base_authenticator, SyntheticAuthenticator)
                 or isinstance(runtime.authenticator, SyntheticAuthenticator)):
             raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
-        if hasattr(runtime, "_recovery_services") or hasattr(runtime, "_governance_ports"):
+        if hasattr(runtime, "_recovery_services") or hasattr(runtime, "_governance_binding"):
             raise PlatformError(500, "GOVERNANCE_ALREADY_CONFIGURED")
         if type(sources) is not TrustedGovernanceSources:
             raise PlatformError(500, "GOVERNANCE_PORTS_INVALID")
 
         projections = GovernanceProjections(sources, runtime.config.environment == "test")
+        if persistence is None:
+            persistent_bus = None
+
+            def version(actor: Principal, aggregate: str, uid: UUID) -> int:
+                row = runtime.commands.store.aggregate(actor.tenant_id, aggregate, uid)
+                return row.version if row else 0
+        else:
+            from .postgres_repository import PostgresRepository
+
+            repository = PostgresRepository(runtime.catalog, persistence)
+            persistent_bus = CommandBus(repository)
+            version = repository.committed_version
 
         def access(aggregate: str, **readers: object):
-            return _access(_CaseAccess(runtime, sources.authority, aggregate),
+            return _access(_CaseAccess(version, sources.authority, aggregate),
                            resolve=sources.authority, **readers)
 
         def receipts(expected: type, port: object):
             lookup = getattr(port, "lookup", None)
             return OriginalReceipts(expected, lookup) if callable(lookup) else _CLOSED
 
-        runtime._governance_ports = GovernancePorts(
+        ports = GovernancePorts(
             incident_access=access(security_incident.AGGREGATE, impact=sources.incident_evidence,
                                    evidence=sources.incident_evidence, lookup=sources.incident_receipts),
             incident_evidence=projections,
@@ -131,6 +190,7 @@ def configure_trusted_governance(runtime: PlatformRuntime, sources: TrustedGover
             vendor_scopes=projections, vendor_assessments=projections,
             vendor_receipts=receipts(vendor_ports.ExitReceipt, sources.vendor_receipts),
         )
+        runtime._governance_binding = _Binding(ports, persistent_bus)
 
 
 def configure_governance(runtime: PlatformRuntime, ports: GovernancePorts) -> None:
@@ -140,9 +200,9 @@ def configure_governance(runtime: PlatformRuntime, ports: GovernancePorts) -> No
             raise PlatformError(500, "GOVERNANCE_SYNTHETIC_ONLY")
         if not isinstance(ports, GovernancePorts):
             raise PlatformError(500, "GOVERNANCE_PORTS_INVALID")
-        if hasattr(runtime, "_recovery_services") or hasattr(runtime, "_governance_ports"):
+        if hasattr(runtime, "_recovery_services") or hasattr(runtime, "_governance_binding"):
             raise PlatformError(500, "GOVERNANCE_ALREADY_CONFIGURED")
-        runtime._governance_ports = ports
+        runtime._governance_binding = _Binding(ports)
 
 
 def _access(authority: IncidentAccess | PrivacyAccess | VendorAccess, **readers: object) -> _Access | _Unavailable:
@@ -153,26 +213,32 @@ def _access(authority: IncidentAccess | PrivacyAccess | VendorAccess, **readers:
 
 
 def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld | None) -> RecoveryServices:
-    """Each constructor registers a handler on this runtime's command bus exactly once."""
+    """Register each handler once on the selected governance bus."""
     with _COMPOSITION_LOCK:
         if (world is not None) != runtime.config.synthetic_providers:
             raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
         services = getattr(runtime, "_recovery_services", None)
         if services is None:
-            ports = getattr(runtime, "_governance_ports", GovernancePorts())
-            bus = runtime.commands
+            binding = getattr(runtime, "_governance_binding", _Binding(GovernancePorts()))
+            ports = binding.ports
+            if binding.persistent_bus is None:
+                bus = runtime.commands
+                incidents, privacy_requests, vendors = SecurityIncidents, PrivacyRequests, VendorGovernance
+            else:
+                bus = binding.persistent_bus
+                incidents, privacy_requests, vendors = _StoredIncidents, _StoredPrivacy, _StoredVendors
             services = RecoveryServices(
                 workbench=RecoveryWorkbench(runtime, RecoverySources(world)) if world is not None else None,
-                incidents=SecurityIncidents(
+                incidents=incidents(
                     bus, ports.incident_evidence, ports.incident_receipts,
                     access=_access(ports.incident_access, impact=ports.incident_evidence,
                                    evidence=ports.incident_evidence, lookup=ports.incident_receipts),
                 ),
-                privacy=PrivacyRequests(
+                privacy=privacy_requests(
                     bus, _access(ports.privacy_access, read=ports.privacy_originals, lookup=ports.privacy_receipts),
                     ports.privacy_originals, ports.privacy_receipts,
                 ),
-                vendors=VendorGovernance(
+                vendors=vendors(
                     bus, ports.vendor_scopes, ports.vendor_assessments, ports.vendor_receipts,
                     access=_access(ports.vendor_access, scope=ports.vendor_scopes,
                                    assessment=ports.vendor_assessments, lookup=ports.vendor_receipts),
