@@ -188,11 +188,12 @@ async function mount(t, options = {}) {
     return promise;
   };
   const hosts = { maker: host("maker"), checker: host("checker") };
+  const session = {};
   const settle = async () => {
     while (pending.size) await act(async () => { await Promise.allSettled([...pending]); });
   };
   const render = async (who = "maker", id = data.id, identity = data[who], wait = true) => {
-    await act(async () => app.render(createElement(compiled.PayableWorkbench, { identity, payableId: id, fetcher: hosts[who] })));
+    await act(async () => app.render(createElement(compiled.PayableWorkbench, { session, identity, payableId: id, fetcher: hosts[who] })));
     if (wait) await settle();
   };
   const button = name => [...main.querySelectorAll("button")].find(b => b.textContent === name);

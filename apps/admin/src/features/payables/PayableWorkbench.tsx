@@ -3,10 +3,12 @@ import { idempotencyKey, type DevIdentity } from "../../shell/runtime";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import { decidePayable, PayableError, readPayable, validId, type Decision, type Payable, type Review } from "./api";
 
-// The host supplies one stable, authenticated fetcher per session and the same verified principal.
+// The host supplies a stable App session object across navigation and transport renewal,
+// and an authenticated fetcher paired with the currently verified principal.
 // The router does not project allowed_actions. All roles and participation are checked again there.
 type Identity = Pick<DevIdentity, "actor_id" | "actor_type" | "roles"> & { tenant_id: string; enabled: boolean };
 export interface PayableWorkbenchProps {
+  session: object;
   payableId: string;
   identity: Identity | null;
   fetcher: typeof fetch;
@@ -97,10 +99,10 @@ function createCase() {
   };
 }
 type Case = ReturnType<typeof createCase>;
-const sessions = new WeakMap<typeof fetch, Map<string, Case>>();
+const sessions = new WeakMap<object, Map<string, Case>>();
 
-export function PayableWorkbench({ payableId, identity, fetcher }: PayableWorkbenchProps) {
-  if (!identity || !validId(identity.actor_id) || !validId(identity.tenant_id) || identity.enabled !== true
+export function PayableWorkbench({ session, payableId, identity, fetcher }: PayableWorkbenchProps) {
+  if (!session || typeof session !== "object" || !identity || !validId(identity.actor_id) || !validId(identity.tenant_id) || identity.enabled !== true
     || identity.actor_type !== "human" || !Array.isArray(identity.roles)
     || !identity.roles.some(role => role === "finance_operator" || role === "finance_checker")) {
     return <StatePanel kind="denied" title="無權查閱應付案件" reference="未提供" />;
@@ -108,10 +110,10 @@ export function PayableWorkbench({ payableId, identity, fetcher }: PayableWorkbe
   if (!validId(payableId)) return <p role="alert">請從原請款開啟有效的應付案件 ID。</p>;
   const id = payableId.toLowerCase();
   const scope = [identity.tenant_id, identity.actor_id, id].join("/").toLowerCase();
-  let session = sessions.get(fetcher);
-  if (!session) sessions.set(fetcher, session = new Map());
-  let entry = session.get(scope);
-  if (!entry) session.set(scope, entry = createCase());
+  let cases = sessions.get(session);
+  if (!cases) sessions.set(session, cases = new Map());
+  let entry = cases.get(scope);
+  if (!entry) cases.set(scope, entry = createCase());
   return <OpenCase key={entry.id + JSON.stringify(identity.roles)} entry={entry} identity={identity} fetcher={fetcher} id={id} />;
 }
 
@@ -128,24 +130,28 @@ function OpenCase({ entry, identity, fetcher, id }: {
   const view = useSyncExternalStore(entry.subscribe, entry.get);
   const { attempt } = view;
   const tenant = identity.tenant_id.toLowerCase();
-  const [read, setRead] = useState<{ view: View; at: string; row: Payable } | { view: View; error: PayableError }>();
-  const reload = () => entry.set({ query: true, attempt });
+  const [read, setRead] = useState<{ view: View; fetcher: typeof fetch } & (
+    { at: string; row: Payable } | { error: PayableError }
+  )>();
+  const reload = () => {
+    if (entry.get() === view) entry.set({ query: true, attempt });
+  };
   useEffect(() => {
     if (!view.query) return;
     const controller = new AbortController();
     readPayable(fetcher, tenant, id, controller.signal).then(row => {
       if (controller.signal.aborted) return;
       if (attempt && row.version < attempt.version + Number(attempt.kind === "saved")) {
-        setRead({ view, error: new PayableError(0, "INVALID_PAYABLE_RESPONSE") });
-      } else setRead({ view, row, at: new Date().toISOString() });
+        setRead({ view, fetcher, error: new PayableError(0, "INVALID_PAYABLE_RESPONSE") });
+      } else setRead({ view, fetcher, row, at: new Date().toISOString() });
     }, cause => {
-      if (!controller.signal.aborted) setRead({ view, error: errorOf(cause) });
+      if (!controller.signal.aborted) setRead({ view, fetcher, error: errorOf(cause) });
     });
     return () => controller.abort();
   }, [fetcher, tenant, id, view, attempt]);
 
   async function send(row: Payable, decision: Decision) {
-    if (entry.get() !== view) return;
+    if (entry.get() !== view || !confirmDecision(row, decision)) return;
     const { action } = decision;
     const base = { key: idempotencyKey("payable." + action), version: row.version,
       sent: new Date().toISOString(), viewed: summary(row), action };
@@ -161,15 +167,15 @@ function OpenCase({ entry, identity, fetcher, id }: {
     }
   }
 
-  const current = read?.view === view ? read : undefined;
+  const current = read?.view === view && read.fetcher === fetcher ? read : undefined;
   const failure = current && "error" in current ? current.error : undefined;
   const result = current && "row" in current ? current : undefined;
   const row = result?.row;
   const rejected = attempt?.kind === "rejected" ? attempt.error : undefined;
-  if (failure && (denied(failure) || failure.status === 404) || !view.query && rejected && denied(rejected)) {
-    const error = failure ?? rejected!;
-    return <StatePanel kind="denied" reference={error.reference}
-      title={error.status === 404 ? "查無可見的應付案件" : "身分失效或無權操作，已清除案件資料"} />;
+  const denial = failure ?? (!view.query ? rejected : undefined);
+  if (denial && (denied(denial) || (failure && denial.status === 404))) {
+    return <StatePanel kind="denied" reference={denial.reference}
+      title={denial.status === 404 ? "查無可見的應付案件" : "身分失效或無權操作，已清除案件資料"} />;
   }
   const waiting = view.query && !current;
   const unknown = attempt?.kind === "unknown" && (!row || row.version === attempt.version);
@@ -204,6 +210,22 @@ function OpenCase({ entry, identity, fetcher, id }: {
 
 type Send = (row: Payable, decision: Decision) => void;
 
+function confirmDecision(row: Payable, decision: Decision) {
+  const v = row.voucher;
+  const verifying = decision.action === "verification";
+  const evidence = verifying
+    ? `憑證 ${v.voucher_id} v${decision.voucher_version}，驗收 ${decision.acceptance_id} v${decision.acceptance_version}`
+    : summary(row);
+  return confirmImpact({
+    subject: `${actions[decision.action]} · ${row.payable_id} · 供應商 ${v.supplier_id}`,
+    version: `案件 ${row.etag} · ${evidence}`,
+    amount: `原快照 ${v.gross.currency} ${v.gross.amount}`,
+    effective: `費用期間 ${v.period_start} 至 ${v.period_end}`,
+    consequence: verifying ? "依來源重新核對並撤銷既有送核，請核對回傳金額後再送核。"
+      : decision.action === "submission" ? "鎖定試算政策，交由其他財會覆核人核准。" : "僅合成試算，核准後仍未支付，不會過帳。",
+  });
+}
+
 function Decisions({ row, identity, send, correctionOnly }: {
   row: Payable; identity: Identity; send: Send; correctionOnly?: boolean;
 }) {
@@ -214,31 +236,15 @@ function Decisions({ row, identity, send, correctionOnly }: {
   const checker = !self && identity.roles.includes("finance_checker");
   if (row.status === "approved") return <ActionBar condition="應付已核准，僅供查閱。" />;
 
-  function decide(decision: Decision) {
-    const v = row.voucher;
-    const verifying = decision.action === "verification";
-    const evidence = verifying
-      ? `憑證 ${v.voucher_id} v${decision.voucher_version}，驗收 ${decision.acceptance_id} v${decision.acceptance_version}`
-      : summary(row);
-    if (confirmImpact({
-      subject: `${actions[decision.action]} · ${row.payable_id} · 供應商 ${v.supplier_id}`,
-      version: `案件 ${row.etag} · ${evidence}`,
-      amount: `原快照 ${v.gross.currency} ${v.gross.amount}`,
-      effective: `費用期間 ${v.period_start} 至 ${v.period_end}`,
-      consequence: verifying ? "依來源重新核對並撤銷既有送核，請核對回傳金額後再送核。"
-        : decision.action === "submission" ? "鎖定試算政策，交由其他財會覆核人核准。" : "僅合成試算，核准後仍未支付，不會過帳。",
-    })) send(row, decision);
-  }
-
   if (maker && (row.status === "draft" || correct || correctionOnly)) {
-    return <Verification row={row} decide={decide} cancel={correct ? () => setCorrect(false) : undefined} />;
+    return <Verification row={row} decide={decision => send(row, decision)} cancel={correct ? () => setCorrect(false) : undefined} />;
   }
   const submit = row.status === "verified" && maker && row.voucher.budget_cleared && row.voucher.account_verified;
   const approve = row.status === "submitted" && checker && !correctionOnly;
   const action = submit ? "submission" : approve ? "approval" : undefined;
   return <>
     {maker && <button type="button" onClick={() => setCorrect(true)}>補件重新核對</button>}
-    <ActionBar primary={action && { label: actions[action], run: () => decide({ action }) }}
+    <ActionBar primary={action && { label: actions[action], run: () => send(row, { action }) }}
       condition={correctionOnly ? "來源已變更，請由製單人重新核對並送核。"
         : row.status === "submitted" ? (self ? "製單人及送核人不可自核。" : "等待財會覆核人核准。")
         : maker ? "請先補正預算與帳戶核實資料。" : "僅原製單人可核對及送核。"} />
