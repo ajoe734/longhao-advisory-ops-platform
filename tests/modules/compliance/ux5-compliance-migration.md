@@ -4,7 +4,7 @@
 
 ## 版本與舊版重現
 
-- 分支 `codex/ux5-compliance-dev-13`，從當時的 origin/dev `f4abbcfe0a6ec16bf567a10ad92a8a85f4220e69` 開始，含 [DEV-12 #397](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/397) 合併 `10725fb29aa88c2498246b12cb83c1f170e32ee8`。當時未見 0006 或本卡 PR、候選與退修。後續 fetch 的 `562dfe35b553d5d7b2696754a527e67bd256e4e9` 只改 M13，保留已推歷史。
+- 分支 `codex/ux5-compliance-dev-13`，從當時的 origin/dev `f4abbcfe0a6ec16bf567a10ad92a8a85f4220e69` 開始，含 [DEV-12 #397](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/397) 合併 `10725fb29aa88c2498246b12cb83c1f170e32ee8`。當時未見 0006 或本卡 PR、候選與退修。後續 fetch 的 `562dfe35b553d5d7b2696754a527e67bd256e4e9` 與 `299c3674fa3d369df67d612580a862ca90c00475` 分別改 M13 與 M04，未動正式 migration 或本卡檔案，保留已推歷史。
 - [DEV-12 原證據](ux5-postgres-recovery.md)最後一輪 [hosted 模組結果](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50805476091/job/156790007464) 對應 head `cebbbe16b4ee02c5c9afb79b29db55f65da0fe1d`，checkout `b4a4a1dff94fcc7730b59bbb1731d51abb4413f2`。法遵 48 過、0 敗、0 略過，其中五項 PostgreSQL 18.7 另載提案並補權。此結果只說明先前環境。
 - 探針 `1eea5fcb6e8bf3f075b1bfda99756836a3f519cc` 只改原測試的載入、授權與命名。A 在私有臨時庫套用 0001–0005，於正式 repository 所需的 regclass 解析失敗，`relation "compliance.command_revision" does not exist`。1 敗、0 過、0 略過，exit 1。
 - 0006 修正 `34b39f2986247fcb9c3e47d526f4d438d39230ae`，A 同節點 1 過、0 敗、0 略過，exit 0。SQL SHA-256 為 `736915d69ec44c629a71cf8deada593137e7347dab55e1a00673e1fc032a1ae9`。程式與測試定版 `a6dd4d684ba9ef6d22c022a5a0b546d0e25c1a5a`。文件完成後的完整候選以同卡 handoff、遠端及 PR head 三者一致的 SHA 為準。
@@ -44,7 +44,7 @@ git diff --exit-code -- database
 git diff --exit-code f4abbcfe -- 'database/migrations/000[1-5]*'
 git diff --check f4abbcfe
 ! git grep -n -E 'ux-v5/compliance/persistence[.]sql|compliance.*persistence[.]sql'
-! git grep -n 'GRANT ' -- tests/modules/compliance
+! git grep -n 'GRANT ' -- 'tests/modules/compliance/*.py'
 python3 -B scripts/validate_sql.py
 python3 -B scripts/validate_contracts.py
 python3 -B scripts/validate_docs.py
@@ -53,6 +53,18 @@ python3 -B scripts/check_public_repository.py
 check_cases "$T::test_seven_command_http_sequence_on_synthetic_fixture"
 check_cases tests/modules/compliance qa/test_ux_v4_compliance.py -k 'not test_postgres_'
 ```
+
+## 本機結果
+
+| 組別 | 實跑、失敗與略過 | 版本及退出碼 |
+| --- | --- | --- |
+| A | 舊版 1 敗，修正後 1 過，兩次皆 0 略過 | 上述兩個探針版本。共用 metadata 核對加入後於 398cb7ea 再過 1，exit 0。 |
+| B | 六份 migration、合成 seed、52 項 SQL 斷言、UC-18 結構與 outbox schema／摘要通過。0 敗。一般 server 的兩份 SQL 測試未執行 | `db9ec00d754623c7c8894853ecfd206a46ecc725`，exit 0。standalone 無 RLS 行為、競爭或跨程序證明力。 |
+| C | 2 過、0 敗、0 略過。另 1 項 hosted 未選入 | `87867de9a3a27585ef1bfab4188eb3fb24c703a1`，exit 0。 |
+| D | 102 表、1390 欄，重建無差異。SQL 10 檔 2728 敘述。契約 240 操作、407 schemas、64 事件、447 正例、475 反例。文件 224 案、182 追溯列。公開倉庫 2049 檔。無舊載入引用，測試 Python 無補權。 | fe7df720 至 db9ec00d，檢查 exit 0。最初搜尋 GRANT 時包含本文指令自身，已限定 Python 執行檔並確認零命中。 |
+| E | 七命令合成 HTTP 1 過。完整本機選集 58 過、0 敗、0 略過，另 6 項 PostgreSQL 一般服務測試未選入，287.08 秒。Starlette 有 httpx 棄用提示。 | a6dd4d68，兩次 exit 0。 |
+
+## Hosted 核對
 
 H 由[既有 CI](../../../.github/workflows/ci.yml)執行。database-runtime-and-isolation 以 PostgreSQL 16 執行 `python database/tools/verify_database.py --dsn-env LONGHAO_TEST_DATABASE_URL`。contracts-and-documentation 逐模組執行 `python -m pytest -q -p no:cacheprovider tests/modules/compliance/`，各 PG 案例建獨立私有 Unix socket 叢集，不啟用 TCP。測試使用合成身分、附件、稽核鏈前筆摘要與故障 trigger。無 PostgreSQL 16+ 時 hosted 案例失敗，不能用本機單使用者模式抵充。
 
