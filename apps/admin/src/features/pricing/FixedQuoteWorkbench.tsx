@@ -62,22 +62,22 @@ function version(head: QuoteHead) {
   return `狀態版 ${head.version}（ETag ${head.etag}） · 條件版 ${head.number}`;
 }
 
-function observations(read: QuoteRead) {
-  if (read.withdrawn) return "已撤回";
-  if (read.review === "return") return "已退回";
-  if (read.receipts.includes("accepted") && read.receipts.includes("rejected")) return "回執衝突";
-  if (read.receipts.includes("rejected")) return "客戶已拒絕";
-  const decision = read.receipts.findLast(r => r === "accepted" || r === "unknown");
-  if (decision) return outcomeText[decision];
-  return read.review === "approve" ? "有核准紀錄，尚無接受回執" : "尚無核決紀錄";
+// History can show observations, never current validity or a consumable consent.
+function observation(read: QuoteRead) {
+  if (read.withdrawn) return "withdrawn";
+  if (read.review === "return") return "returned";
+  if (read.receipts.includes("rejected")) return read.receipts.includes("accepted") ? "conflict" : "rejected";
+  return read.receipts.findLast(r => r === "accepted" || r === "unknown");
 }
 
 function History({ read, archived }: { read: QuoteRead; archived: boolean }) {
+  const outcome = observation(read);
   return <section className="panel" aria-label="內部報價紀錄">
     <h3>{archived ? "歷史版本 · 僅供查閱" : "原報價紀錄"}</h3>
     <p>{version(read)}</p>
     <p>條件摘要 <code>{read.digest}</code></p>
-    <p>{observations(read)} · 有效期與現行政策須另行核對</p>
+    <p>{outcome ? statusText[outcome] : read.review === "approve" ? "有核准紀錄，尚無接受回執" : "尚無核決紀錄"}
+      {" · 有效期與現行政策須另行核對"}</p>
     {read.reason && <p>內部核決理由：{read.reason}</p>}
     {read.receipts.length > 0 && <p>回執順序：{read.receipts.map(r => outcomeText[r]).join(" → ")}</p>}
   </section>;
@@ -145,7 +145,7 @@ type View =
   | { kind: "read"; read: QuoteRead; archived: boolean; at: string }
   | { kind: "preview"; doc: QuoteDocument }
   | { kind: "acceptance"; accepted: boolean }
-  | { kind: "failed"; error: QuoteError };
+  | { kind: "failed"; error: QuoteError; previous?: string };
 
 function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: CaseProps) {
   const { current, quote_id: id, work, allowed_actions: grants } = source;
@@ -169,11 +169,14 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const error = view?.kind === "failed" ? view.error : failure;
   const denied = error && [401, 403, 404].includes(error.status);
   const latest = view?.kind === "read" && !view.archived ? view.read : undefined;
-  const mismatch = latest && pinned && (latest.version !== pinned.version
-    || latest.number !== pinned.number || latest.digest !== pinned.digest);
+  const compared = result ?? pinned;
+  const mismatch = latest && compared && (latest.version !== compared.version
+    || latest.number !== compared.number || latest.digest !== compared.digest);
   const conflict = error && [409, 412].includes(error.status);
-  const unknown = (failure && (!failure.status || failure.status >= 500 || failure.status === 408))
-    || result?.status === "unknown" || (latest && observations(latest) === "回執未知");
+  // Missing router composition fails before dispatch. Transport or persistence failure may follow commit.
+  const uncertain = failure && (!failure.status || failure.status === 408
+    || (failure.status >= 500 && failure.code !== "QUOTE_AUTHORITY_UNAVAILABLE"));
+  const unknown = uncertain || (latest ? observation(latest) === "unknown" : result?.status === "unknown");
 
   async function query(load: () => Promise<View>) {
     if (reading.current || slot.get()?.kind === "pending") return;
@@ -184,7 +187,10 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     try {
       setView(await load());
     } catch (cause) {
-      setView({ kind: "failed", error: errorOf(cause) });
+      const error = errorOf(cause);
+      const previous = view?.kind === "read" ? version(view.read) + " · " + view.at
+        : view?.kind === "failed" ? view.previous : undefined;
+      setView({ kind: "failed", error, previous: !error.status || error.status >= 500 ? previous : undefined });
     } finally {
       reading.current = false;
       setLoading(false);
@@ -271,8 +277,9 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     {error && !loading && (denied && error.status !== 404
       ? <StatePanel kind="denied" title={message(error)} reference={error.reference} />
       : <p className="panel error" role="alert">{message(error)} 參考代碼：{error.reference}</p>)}
-    {mismatch && <StatePanel kind="changed" viewed={version(pinned)} current={version(latest)}
-      differences={<p>原條件摘要 {pinned.digest} · 最新摘要 {latest.digest}。請從原機會重新取得授權與原件。</p>} />}
+    {view?.kind === "failed" && view.previous && <p className="notice">舊資料 · {view.previous}</p>}
+    {mismatch && <StatePanel kind="changed" viewed={version(compared)} current={version(latest)}
+      differences={<p>原條件摘要 {compared.digest} · 最新摘要 {latest.digest}。請從原機會重新取得授權與原件。</p>} />}
     {view?.kind === "read" && <History read={view.read} archived={view.archived} />}
     {result && !denied && <section className="panel" role="status">
       <h3>{result.replayed ? "原命令重播 · 非當前狀態" : "命令回應"}</h3>
