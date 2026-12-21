@@ -30,7 +30,7 @@ from .domain import (
     wire_time,
 )
 from .ports import ApplicationGatewayPort, CustomerGatewayPort
-from .repository import InMemoryRepository, StoreState
+from .repository import Repository, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -110,7 +110,7 @@ class KycSuitabilityService:
 
     def __init__(
         self,
-        repository: InMemoryRepository,
+        repository: Repository,
         application_gateway: ApplicationGatewayPort,
         customer_gateway: CustomerGatewayPort,
         *,
@@ -118,7 +118,7 @@ class KycSuitabilityService:
         environment: str = "test",
     ) -> None:
         if environment == "production" and any(
-            getattr(adapter, "is_fake", False) for adapter in (repository, application_gateway, customer_gateway)
+            getattr(adapter, "is_fake", None) is not False for adapter in (repository, application_gateway, customer_gateway)
         ):
             raise RuntimeError("fake M03 adapters are forbidden in production")
         self.repository = repository
@@ -649,7 +649,7 @@ class KycSuitabilityService:
             return ServiceResponse(view, etag=self._etag(submission.version))
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.for_tenant(context.tenant_id).atomic(query)
         except DomainError as exc:
             self._audit_failure(context, "get_kyc_submission", correlation_id, exc.code, submission_id)
             raise
@@ -693,7 +693,7 @@ class KycSuitabilityService:
             )
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.for_tenant(context.tenant_id).atomic(query)
         except DomainError as exc:
             self._audit_failure(
                 context,
@@ -730,7 +730,7 @@ class KycSuitabilityService:
             )
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.for_tenant(context.tenant_id).atomic(query)
         except DomainError as exc:
             self._audit_failure(
                 context,
@@ -757,7 +757,7 @@ class KycSuitabilityService:
             return ServiceResponse(document.to_status_api(), etag=self._etag(document.version))
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.for_tenant(context.tenant_id).atomic(query)
         except DomainError as exc:
             self._audit_failure(context, "get_document_status", correlation_id, exc.code, asset_id)
             raise
@@ -804,7 +804,7 @@ class KycSuitabilityService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            outcome, replayed = self.repository.for_tenant(context.tenant_id).atomic(transaction)
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -1128,4 +1128,4 @@ class KycSuitabilityService:
         def record(state: StoreState) -> None:
             self._audit(state, context, action, "security" if aggregate_id is None else aggregate_type, aggregate_id, None, correlation, "rejected", reason_code)
 
-        self.repository.atomic(record)
+        self.repository.for_tenant(context.tenant_id).atomic(record)
