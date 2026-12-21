@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useEffectEvent, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { assessmentView } from "./assessmentView";
 
@@ -26,9 +26,9 @@ function Scenario({ title, data }: { title: string; data: View["original"] }) {
       <dt>留存機率</dt><dd>{data.retention ?? "未知"}</dd>
       <dt>假設版本</dt><dd>{data.version}</dd>
       <dt>分攤依據</dt><dd>{data.basis ?? "未知"}</dd>
-      {data.lines.map(line => <div key={line.ref}>
+      {data.lines.map(line => <Fragment key={line.ref}>
         <dt>{line.kind}（{line.ref}）</dt><dd>{amount(line.amount)}</dd>
-      </div>)}
+      </Fragment>)}
       <dt>預期貢獻</dt><dd>{amount(data.contribution)}</dd>
     </dl>
     <p>資料完整度：{data.missing.length ? "缺少 " + data.missing.join("、")
@@ -56,12 +56,13 @@ const denied = <StatePanel kind="denied" reference="S13.2" />;
 function Request({ caseId, identityScope, revision, read }: AssessmentHost) {
   const [state, setState] = useState<State>("loading");
   const [attempt, retry] = useState(0);
+  const readCurrent = useEffectEvent(read);
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     setState("loading");
     async function load(): Promise<State> {
-      const response = await read({ caseId, identityScope, revision }, signal);
+      const response = await readCurrent({ caseId, identityScope, revision }, signal);
       if (response.kind === "failed" || response.kind === "unknown") return response.kind;
       if (response.kind !== "authorized" || response.caseId !== caseId
         || response.identityScope !== identityScope || response.revision !== revision) return "denied";
@@ -71,7 +72,7 @@ function Request({ caseId, identityScope, revision, read }: AssessmentHost) {
     void load().then(result => { if (!signal.aborted) setState(result); },
       () => { if (!signal.aborted) setState("failed"); });
     return () => controller.abort();
-  }, [caseId, identityScope, revision, read, attempt]);
+  }, [caseId, identityScope, revision, attempt]);
   if (state === "denied") return denied;
   if (state === "loading") return <StatePanel kind="loading" title="內部價值評估" />;
   if (state === "unknown") return <p role="status">內部價值評估來源未知，無可用試算。</p>;
