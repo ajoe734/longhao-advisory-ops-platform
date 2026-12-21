@@ -1,6 +1,6 @@
 # UX5-DECISION-DEV-6｜UC-05 可信宿主註冊
 
-[母卡 UX5-DECISION](../../../project/ux-v5-workpackets/UX5-DECISION.md) 的 S05.1 收件、S05.2 同案處理與恢復沿用既有入口。本卡範圍是 M05 正式裝配及驗證。依據為 `260042368d5d516d5e514089d90e923645e75b72` 的 [review 與交接](../../../project/reviews/2026-12-20-ux5/supervisor-handoff.md)，以及 [DEV-5 的接回限制](ux5-persistent-composition.md)。本輪未收到獨審退修。
+[母卡 UX5-DECISION](../../../project/ux-v5-workpackets/UX5-DECISION.md) 的 S05.1 收件、S05.2 同案處理與恢復沿用既有入口。本卡範圍是 M05 正式裝配及驗證。依據為 `260042368d5d516d5e514089d90e923645e75b72` 的 [review 與交接](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/260042368d5d516d5e514089d90e923645e75b72/project/reviews/2026-12-20-ux5/supervisor-handoff.md)，以及 [DEV-5 的接回限制](ux5-persistent-composition.md)。本輪未收到獨審退修。
 
 ## 版本與改動
 
@@ -55,6 +55,21 @@ python3 scripts/validate_docs.py
 python3 scripts/check_public_repository.py
 git diff --check 63402fca29af476ac43fec33a63c9aa09834abe0...HEAD
 ```
+
+## 本機結果
+
+| 組別與範圍 | 執行版本 | 通過 | 失敗 | 略過 | exit |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A 共用研究、快照一致性 | 0a942d76 | 50 | 0 | 0 | 0 |
+| B 來源權威、失效恢復 | 0a942d76 | 30 | 0 | 0 | 0 |
+| C Decision、模型及會員交付回執、catalog | 0a942d76 | 29 | 0 | 0 | 0 |
+| D pantheon_intake 與 catalog | 0a942d76 | 115 | 0 | 0 | 0 |
+| E 註冊、DEV-5 裝配及 PG、平台回歸 | 362fd270 | 78 | 0 | 0 | 0 |
+| F Decision 與 catalog 元件（jsdom） | 8de039f9 | 96 | 0 | 0 | 0 |
+
+各組採最後一輪結果，Python 合計 302 通過，元件 96 通過。完整 SHA 見反例表及版本段落。A 至 D 在 `0a942d76` 啟動，之後的 `362fd270` 僅補模組探索測試和修正文首註解。F 的前端與元件測試檔未改動。E 包含本卡 23 項（21 項使用 PG fixture，另 2 項合成）、DEV-5 的 24 項及 runtime 等 31 項。測試報告有 Starlette TestClient 的 httpx 棄用警告。
+
+產品與測試版本的 `py_compile`、契約檢查（14 模組、240 operations、407 schemas、64 events）及 SQL 語法檢查（12 檔、2777 敘述）均 exit 0。提案另由 pglast 解析 16 個敘述並在 PG fixture 實際套用。文件版 `a4eb2d914e5831ce10f2cbb0cc3780eb78a3980a` 首次文件檢查 exit 1，指定 12/20 報告不在目前 dev 工作樹。改用固定 commit 連結後，文件檢查（224 案例、182 筆追溯）及公開倉庫檢查均 exit 0。
 
 ## 交審與母卡保留事項
 
