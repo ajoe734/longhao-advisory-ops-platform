@@ -42,6 +42,14 @@ const version = {
 const ready = { kind: "ready", value: version };
 const confirm = () => document.querySelector(".m07-panel > button");
 
+function acceptPreview() {
+  const review = document.querySelector('input[type="checkbox"]');
+  assert.equal(review.checked, false);
+  assert.equal(confirm().disabled, true);
+  act(() => review.click());
+  assert.equal(confirm().disabled, false);
+}
+
 function mount(t, onConfirmSign) {
   const app = createRoot(document.querySelector("main"));
   t.after(() => act(() => app.unmount()));
@@ -50,6 +58,7 @@ function mount(t, onConfirmSign) {
     act(() => app.render(createElement(SignatureConfirmation, { ...props, ...changes })));
   }
   render();
+  acceptPreview();
   return render;
 }
 
@@ -160,6 +169,7 @@ test("a replacement callback, signer or preview cannot restart a pending confirm
   assert.equal(document.querySelector('[role="alert"]'), null);
   assert.equal(first.mock.callCount(), 1);
   assert.equal(next.mock.callCount(), 0);
+  acceptPreview();
   await act(async () => confirm().click());
   assert.equal(next.mock.callCount(), 1);
 });
@@ -171,6 +181,7 @@ test("late rejection after remount cannot clear a newer pending confirmation", a
   const render = mount(t, () => old.promise);
   act(() => confirm().click());
   render({ key: "new-mount", onConfirmSign: next });
+  acceptPreview();
   act(() => confirm().click());
   assert.equal(next.mock.callCount(), 1);
   await act(async () => old.reject(new Error("old operation")));
@@ -202,6 +213,7 @@ for (const [change, reason] of [
     assertBlocked(reason);
     assert.equal(sign.mock.callCount(), 0);
     render();
+    acceptPreview();
     act(() => confirm().click());
     render(change);
     assertBlocked(reason);
