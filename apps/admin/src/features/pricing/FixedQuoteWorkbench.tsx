@@ -106,10 +106,12 @@ type Attempt = { command: QuoteRequest; sent: string } & (
 
 // Keep one outstanding command across remounts of the same authenticated case. A late completion
 // updates only that case. No POST is dispatched by rendering, refreshing or reading an original.
+let nextSlot = 0;
 function createSlot() {
   const listeners = new Set<() => void>();
   let value: Attempt | undefined;
   return {
+    id: ++nextSlot,
     get: () => value,
     set(next: Attempt) { value = next; listeners.forEach(listener => listener()); },
     subscribe(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -120,9 +122,13 @@ const sessions = new WeakMap<typeof fetch, Map<string, Slot>>();
 
 export function FixedQuoteWorkbench(props: FixedQuoteWorkbenchProps) {
   const { source, fetcher } = props;
-  if (!source?.scope || !validId(source.quote_id) || !Array.isArray(source.allowed_actions)
+  if (typeof source?.scope !== "string" || !source.scope.trim() || !validId(source.quote_id) || !Array.isArray(source.allowed_actions)
     || !["human", "service"].includes(source.actor_type)) {
     return <section className="panel notice" role="status">缺少報價權威來源或有效的案件授權，請從原機會重新開啟。</section>;
+  }
+  if (!source.allowed_actions.some(action => source.actor_type === "service"
+    ? action === "receive_quote_receipt" : action !== "receive_quote_receipt")) {
+    return <StatePanel kind="denied" title="無權查閱或處理此報價" reference="未提供" />;
   }
   let session = sessions.get(fetcher);
   if (!session) sessions.set(fetcher, session = new Map());
@@ -130,18 +136,10 @@ export function FixedQuoteWorkbench(props: FixedQuoteWorkbenchProps) {
   let slot = session.get(key);
   if (!slot) session.set(key, slot = createSlot());
   // Reset sensitive reads synchronously on a new fetcher, permission set, case or document.
-  return <ScopedCase {...props} source={source} slot={slot} key={JSON.stringify(source)} />;
+  return <Case {...props} source={source} slot={slot} key={slot.id + JSON.stringify(source)} />;
 }
 
 type CaseProps = FixedQuoteWorkbenchProps & { source: QuoteSource; slot: Slot };
-function ScopedCase(props: CaseProps) {
-  const [slot, setSlot] = useState(props.slot);
-  if (slot !== props.slot) {
-    setSlot(props.slot);
-    return null;
-  }
-  return <Case {...props} />;
-}
 
 type View =
   | { kind: "read"; read: QuoteRead; archived: boolean; at: string }
@@ -165,8 +163,9 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const pending = last?.kind === "pending";
   const busy = loading || pending;
   const attempt = last && (pending || last.command.version >= (pinned?.version ?? 0)) ? last : undefined;
-  const result = attempt?.kind === "result" ? attempt.result : undefined;
-  const failure = attempt?.kind === "error" ? attempt.error : undefined;
+  const visible = attempt && grants.includes(attempt.command.operation);
+  const result = visible && attempt.kind === "result" ? attempt.result : undefined;
+  const failure = visible && attempt.kind === "error" ? attempt.error : undefined;
   const error = view?.kind === "failed" ? view.error : failure;
   const denied = error && [401, 403, 404].includes(error.status);
   const latest = view?.kind === "read" && !view.archived ? view.read : undefined;
@@ -207,17 +206,24 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const allowed = work && grants.includes(work.operation) && (human
     ? work.operation !== "receive_quote_receipt" : work.operation === "receive_quote_receipt");
   const valid = allowed && validWork(id, work, current);
-  const blocked = !approved ? "個別報價政策未核定，僅供內部試算。"
-    : !work ? "尚未提供可執行的條件或核決、回執原件。"
-    : !allowed ? "此身分無權執行這項報價操作。"
-    : !valid ? "缺少有效的固定條件、核決理由或同版原件，請核對權威來源。"
-    : attempt || error || mismatch || unknown ? "請查詢原報價並取得最新授權，原操作不會重送。"
-    : view?.kind === "read" && view.archived ? "歷史版本不能執行命令。"
-    : human && current && !latest ? "請先讀取最新報價，核對狀態版與條件版。"
-    : work.operation === "create_quote" && latest ? "已有報價，請重新檢視版本。"
-    : work.operation === "decide_quote" && latest && (latest.withdrawn || latest.review === "return"
-        || latest.receipts.includes("rejected") || (latest.review && work.action !== "withdraw"))
-      ? "此版已有核決或終止紀錄，請重新檢視。" : null;
+  const locate = canRead ? () => read() : onLocateOriginal ? () => onLocateOriginal(id) : undefined;
+  function blockReason() {
+    if (!approved) return "個別報價政策未核定，僅供內部試算。";
+    if (!work) return "尚未提供可執行的條件或核決、回執原件。";
+    if (!allowed) return "此身分無權執行這項報價操作。";
+    if (!valid) return "缺少有效的固定條件、核決理由或同版原件，請核對權威來源。";
+    if (!locate) return "缺少原報價查詢入口，請由授權人員接回。";
+    if (attempt || error || mismatch || unknown) return "請查詢原報價並取得最新授權，原操作不會重送。";
+    if (view?.kind === "read" && view.archived) return "歷史版本不能執行命令。";
+    if (human && current && !latest) return "請先讀取最新報價，核對狀態版與條件版。";
+    if (work.operation === "create_quote" && latest) return "已有報價，請重新檢視版本。";
+    if (work.operation === "decide_quote" && latest && (latest.withdrawn || latest.review === "return"
+      || latest.receipts.includes("rejected") || (latest.review && work.action !== "withdraw"))) {
+      return "此版已有核決或終止紀錄，請重新檢視。";
+    }
+    return null;
+  }
+  const blocked = blockReason();
 
   async function submit() {
     if (blocked || !work || busy || reading.current || slot.get() !== last) return;
@@ -239,8 +245,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     }
   }
 
-  const locate = canRead ? () => read() : onLocateOriginal ? () => onLocateOriginal(id) : undefined;
-  const canCheck = human && pinned && approved && !attempt && !error && !mismatch && !unknown
+  const canCheck = human && pinned && approved && !attempt && !denied && !conflict && !mismatch && !unknown
     && !(view?.kind === "read" && view.archived);
   const showWork = valid && approved && !attempt && !error && !mismatch && view?.kind !== "preview"
     && !(view?.kind === "read" && view.archived);
