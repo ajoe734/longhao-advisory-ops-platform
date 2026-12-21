@@ -2591,6 +2591,14 @@ PROBES = {
 }
 
 
+REFUND_CASES = ("UX5-UC-16-C-N01", "UX5-UC-16-C-E01", "E2E-05")
+REFUND_CHAIN = ("S16.2", "S21.2", *REFUND_CASES)
+
+
+def refund_chain(selected):
+    return set(REFUND_CHAIN).issubset(selected)
+
+
 def report(folder, context, rows, selected, commands, problem=None):
     """Rebuild every row from the trusted catalog and the probe's raw observations."""
     require(selected and select(rows, selected) == selected, "invalid selection")

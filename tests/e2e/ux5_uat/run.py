@@ -674,6 +674,8 @@ class UnknownRefund(FinanceWorld):
 
         super().__init__(app)
         world = self.world
+        self.product = app
+        self.commission_run = summary["month_close"]["commission_run_id"]
         receipt.require(not self.provider.submit_calls, "unexpected prior refund")
         entry, = (row for row in summary["customers"] if row["member"] == "member-a")
         self.payment_id = entry["payment_id"]
@@ -1447,6 +1449,48 @@ def build_worlds(directory):
     return app, worlds
 
 
+def settle_refund(refund, binding):
+    """After freezing both UI observations, continue in the same in-memory app."""
+    from decimal import Decimal
+    from fastapi.testclient import TestClient
+    from longhao_platform.synthetic_seed import Seeder
+    from qa.test_ux_v4_finance import confirmed_callback, send_callback, money
+
+    identifier = refund.identifier
+    path = f"/commissions/refunds/{identifier}/trace"
+    with TestClient(refund.product) as client:
+        seed = Seeder(client, refund.world)
+        missing = seed.call("commission-operator", "GET", path, expect=(404,))
+        callback, asset = confirmed_callback(seed, identifier, 500)
+        samples = []
+        for _ in range(2):
+            response = send_callback(seed, callback)
+            state = refund.repository.snapshot()
+            impact = seed.call("finance-checker", "GET", f"/finance/refunds/{identifier}/impact")
+            samples.append(dict(response=response, effects=refund.facts(state), impact=impact.body,
+                                etag=impact.etag, audits=len(state.audit_events)))
+        trace = seed.call("commission-operator", "GET", path).body
+        adjustments = []
+        for item in trace["items"]:
+            amount = Decimal(item["proposed_adjustment"]["amount"])
+            if not amount:
+                continue
+            request = dict(original_entry_id=item["original_entry_id"], refund_id=identifier,
+                           attributable_recognition_id=item["recognition_id"], adjustment_amount=money(amount),
+                           reason_code="synthetic_verified_reversal", evidence_asset_id=asset)
+            replies = [seed.call("commission-operator", "POST", "/commissions/adjustments", request).body
+                       for _ in range(2)]
+            adjustments.append(dict(request=request, replies=replies))
+        posted = seed.call("finance-checker", "GET", path).body
+        customer = refund.impact["refund"]["customer_id"]
+        rights = seed.call("contract-operator", "GET", f"/customers/{customer}/entitlements").body
+        events = [e["payload"]["refund_id"] for e in refund.world.events
+                  if e["event_type"] == "finance.refund_confirmed" and e["payload"]["refund_id"] == identifier]
+        return dict(binding=binding, callback=callback, samples=samples, missing=missing.status,
+                    trace=trace, posted=posted, adjustments=adjustments, rights=rights,
+                    confirmed=events, commission_run=refund.commission_run)
+
+
 def serve():
     import uvicorn
 
@@ -1468,6 +1512,10 @@ def serve():
         for name, world in worlds.items():
             binding = receipt.decode(Path(f"{name}-binding.json").read_bytes())
             Path(f"{name}-world.json").write_text(json.dumps(world.evidence(binding)), encoding="utf-8")
+
+        if "refund" in worlds and "recovery" in worlds and receipt.refund_chain(binding["selected"]):
+            result = settle_refund(worlds["refund"], binding)
+            Path("settlement.json").write_text(json.dumps(result), encoding="utf-8")
 
 
 @contextmanager
@@ -1558,6 +1606,8 @@ def capture_fixture(repo, folder, context, commands, env, active):
                 receipt.require(proc.returncode in (0, 1),
                                 f"{probe.script} exited {proc.returncode}, check channel and readiness")
     finally:
+        if "refund" in worlds and (repo / "settlement.json").is_file():
+            shutil.copyfile(repo / "settlement.json", folder / "settlement.json")
         (repo / "listener.port").unlink(missing_ok=True)
         for name in worlds:
             (repo / f"{name}-binding.json").unlink()
