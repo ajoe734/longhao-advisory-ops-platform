@@ -200,16 +200,66 @@ def test_zero_schedule_has_currency_even_when_total_is_zero(finance):
     assert empty.body["recognized_untaxed_total"] == empty.body["deferred_remaining"] == money("0", "TWD")
 
 
-def test_approval_rejects_mixed_schedules_in_existing_batch(finance):
+@pytest.mark.parametrize("operation", ["run_revenue_recognition", "approve_revenue_run"])
+def test_existing_mixed_batch_cannot_be_resubmitted_or_posted(finance, operation):
     seed, repo = finance
     _pay(seed, "TWD", JAN)
     _pay(seed, "TWD", JAN)
     pending = seed.call("finance-operator", "POST", RUNS, PERIOD, expect=(202,))
-    # Simulate a pre-fix batch whose second source has a different denomination.
+    # Only this legacy-state fixture changes a stored source after preparation.
     before = repo.snapshot()
     second = list(before.service_schedules.values())[1]
     second.currency = "USD"
     repo.replace_for_test(before)
-    result = _approve(seed, pending, expect=409)
+    if operation == "run_revenue_recognition":
+        actor = "finance-operator"
+        result = seed.call(actor, "POST", RUNS, PERIOD, expect=(409,))
+    else:
+        actor = "finance-checker"
+        result = _approve(seed, pending, expect=409)
     assert result.body["code"] == "revenue_run_mixed_currency"
-    _only_denial(before, repo.snapshot(), seed, result, "approve_revenue_run", "finance-checker")
+    _only_denial(before, repo.snapshot(), seed, result, operation, actor)
+
+
+def _hold_unearned_line(seed, invoice, payment_id):
+    line = invoice["lines"][-1]
+    amount = line["untaxed_service_amount"]
+    body = {
+        "customer_id": invoice["customer_id"], "contract_id": invoice["contract_id"],
+        "original_payment_id": payment_id, "reason_code": "synthetic_refund_review",
+        "requested_amount": amount, "calculation_policy_version": "synthetic-refund-v1",
+        "customer_request_evidence_id": seed.asset(f"synthetic refund {payment_id}").asset_id,
+        "allocations": [{
+            "invoice_line_ref": line["invoice_line_id"], "recognition_id": None, "unearned_amount": amount,
+            "earned_reversal_amount": money("0", amount["currency"]),
+            "tax_adjustment_amount": money("0", amount["currency"]),
+        }],
+    }
+    preview = seed.call("finance-operator", "POST", "/finance/refunds/preview", body, expect=(200,))
+    seed.call("finance-operator", "POST", "/finance/refunds",
+              {**body, "preview_sha256": preview.body["preview_sha256"]}, expect=(201,))
+
+
+def test_refund_holds_filter_before_currency_check_and_block_stale_approval(finance):
+    seed, repo = finance
+    twd, payment = _pay(seed, "TWD", JAN)
+    pending = seed.call("finance-operator", "POST", RUNS, PERIOD, expect=(202,))
+    _hold_unearned_line(seed, twd, payment)
+    before = repo.snapshot()
+    stale = _approve(seed, pending, expect=409)
+    assert stale.body["code"] == "revenue_refund_balance_stale"
+    _only_denial(before, repo.snapshot(), seed, stale, "approve_revenue_run", "finance-checker")
+
+    usd, payment = _pay(seed, "USD", JAN, FEB)
+    _hold_unearned_line(seed, usd, payment)
+    # TWD is fully reserved. USD has exactly 1000 available after the February hold.
+    result = seed.call("finance-operator", "POST", RUNS, {**PERIOD, "dry_run": True}, expect=(202,))
+    assert result.body["recognized_untaxed_total"] == money("1000", "USD")
+    assert result.body["deferred_remaining"] == money("0", "USD")
+    state = repo.snapshot()
+    run = state.revenue_runs[seed.world.tenant_id, result.body["id"]]
+    included, = run.included_schedule_ids
+    excluded, = run.exception_schedule_ids
+    assert state.service_schedules[seed.world.tenant_id, included].invoice_id == usd["id"]
+    assert state.service_schedules[seed.world.tenant_id, excluded].invoice_id == twd["id"]
+    assert not state.revenue_recognitions and not state.journals
