@@ -68,6 +68,8 @@ python3 scripts/check_public_repository.py
 git diff --check 74193271...HEAD
 ```
 
+- B 自 db5ac389 開始，其後只有文件變更。matching 59 過、0 敗、12 略過（僅限 hosted 的 M 四例及 P 八例），kyc_suitability 34 過、0 敗、0 略過，QA 三檔 35 過、0 敗、0 略過，均退出 0。
 - C 在 db5ac389 為 95 過、0 敗、0 略過，退出 0。以記憶體打包及 DOM 驗證，不含 Windows。
 - D 在 db5ac389 全部退出 0。240 operations、407 schemas、64 events、447 正例、475 負例。SQL 11 檔、2740 句。PostgreSQL 16.2 單使用者執行 7 份正式 migration、合成 seed、52 項斷言及 1 筆持久事件格式和摘要檢查。未驗多連線與執行期 RLS。合成宿主載入 14 模組、0 broken。
+- E 在 `88a58b927771c69ad74923037a62638a5a3eba65` 均退出 0。文件 224 案、182 列，公開倉庫定向檢查 2070 檔。以 `git diff --no-renames --name-only` 比對 live write_scopes，七個路徑相符。全庫 git grep 搜尋匹配舊 SQL 路徑，另查 matching 測試與契約中的舊檔名及載入訊息，均為零命中（grep 退出 1）。其他模組自己的提案不在變更範圍。
 - 另以 offline_sql 串接 M 的兩個補樣 INSERT 做診斷。第一次未加單使用者模式所需的 SQL 結束符，語法錯誤，退出 1。補上分隔後退出 0，升級後 2 筆提交、1 筆原收據、0 筆新修訂。正式 hosted 測試逐句呼叫 psycopg，內容與 xmin 比對另由該測試驗證。
