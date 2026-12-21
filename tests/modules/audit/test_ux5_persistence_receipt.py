@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import site
 import subprocess
 import sys
 
@@ -26,6 +27,7 @@ def observe(tmp_path):
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     (suite / "test_ux5_population_schema.py").write_text("def test_hosted_forced_rls(): pass\n")
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    env["PYTHONUSERBASE"] = site.getuserbase()
 
     def git(*args):
         return subprocess.check_output(
