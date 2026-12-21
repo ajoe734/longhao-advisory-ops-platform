@@ -54,6 +54,7 @@ DECLARE
     relation regclass;
     expected_fks integer;
     mutable boolean;
+    binding record;
 BEGIN
     IF NOT has_schema_privilege('longhao_m14','internal_audit','USAGE')
        OR has_schema_privilege('longhao_m14','internal_audit','CREATE')
@@ -85,7 +86,8 @@ BEGIN
            OR NOT has_table_privilege('longhao_m14',relation,'INSERT')
            OR has_table_privilege('longhao_m14',relation,'UPDATE') <> mutable
            OR has_any_column_privilege('longhao_m14',relation,'UPDATE') <> mutable
-           OR has_table_privilege('longhao_m14',relation,'DELETE,TRUNCATE,REFERENCES,TRIGGER')
+           OR has_any_column_privilege('longhao_m14',relation,'REFERENCES')
+           OR has_table_privilege('longhao_m14',relation,'DELETE,TRUNCATE,TRIGGER')
            OR EXISTS (SELECT FROM pg_roles
                       WHERE rolname ~ '^longhao_(m[0-9]{2}|tenant_access|audit|aml_audit)$'
                         AND rolname <> 'longhao_m14'
@@ -93,6 +95,25 @@ BEGIN
                              OR has_any_column_privilege(oid,relation,'SELECT,INSERT,UPDATE,REFERENCES')
                              OR has_table_privilege(oid,relation,'DELETE,TRUNCATE,TRIGGER'))) THEN
             RAISE EXCEPTION 'unexpected UC-20 grants on %', relation;
+        END IF;
+    END LOOP;
+    -- FKs alone do not enforce complete selections, capture order or matched seals.
+    FOR binding IN SELECT * FROM (VALUES
+        ('population', 'verified_population', 'guard_population', false),
+        ('population', 'initial_selection', 'require_initial_selection', true),
+        ('sample', 'bound_original', 'require_capture', true),
+        ('sample_capture', 'verified_capture', 'guard_capture', false),
+        ('sample_lock', 'verified_sample_lock', 'guard_sample_lock', false),
+        ('record', 'bound_seal', 'require_sample_lock', true)
+    ) AS expected(tab, name, procedure_name, at_commit)
+    LOOP
+        relation := ('internal_audit.' || binding.tab)::regclass;
+        -- pg_trigger.tgtype = ROW (1) | INSERT (4), with AFTER timing.
+        IF NOT EXISTS (SELECT FROM pg_trigger
+                       WHERE tgrelid=relation AND tgname=binding.name AND tgenabled='O' AND tgtype=5
+                         AND tgfoid=('internal_audit.' || binding.procedure_name || '()')::regprocedure
+                         AND tgdeferrable=binding.at_commit AND tginitdeferred=binding.at_commit) THEN
+            RAISE EXCEPTION 'missing UC-20 binding % on %', binding.name, relation;
         END IF;
     END LOOP;
 END $$;
