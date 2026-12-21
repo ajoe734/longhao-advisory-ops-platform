@@ -62,3 +62,32 @@ python3 -m pytest -q -p no:cacheprovider tests/modules/crm/test_ux5_annual_oblig
 續約檔在 `232bf6e9f2c2af2357d3c0585d45c24de334fb44` 退出 1，32 通過、1 失敗、0 略過。唯一失敗是上述件數標示。原順序、時區、矛盾、截止、隔租戶、零樣本、重播及不同權益均通過。
 
 其餘三組使用同一產品碼（14257916 至 232bf6e9 僅補續約檔的 preview 測試）。既有 analytics 180、QA 22、CRM 2 通過，各退出 0、0 失敗、0 略過。analytics 與 QA 各有一則 Starlette TestClient 的 httpx 棄用警告。git diff --check 通過。無 migration、契約或 CRM 修改。未執行 PG、瀏覽器及外部驗收。待修復件數標示並重跑後，再交同 SHA 獨審與 CI，保留原卡 W02。
+
+## PR #384 退修續辦與件數驗證
+
+Codex 審查 `78f38c21ab8c3767f4145869e2aeefac99c7daf7` 第三項。接手時本機、遠端及 PR head 均為 `c6f844e0ce09d2c769175a0637b3b526178ae72e`，共同基底 `90a5117d93fd14afa86fa371d5d6d3234b2a0e9e`。已取得 domain.py 寫入範圍。修正提交 `fb20fc8d3d53d564d9391bbffb19d83a2c7333f7` 僅替換 renewal_rate 的公式和分母。UC_11.txt 第 232 行按到期件數計算。AnalyticsService._description 直接輸出定義，AnalyticsComparison.tsx 第 79、81、112 行顯示分母與公式。
+
+Python 3.12.3。接手版執行第一條 pytest，實跑 1 失敗、32 未選、0 略過，退出 1。同戶兩權益的 1/2 與兩筆明細已通過，公式仍寫客戶。修正版依序執行以下命令。
+
+```sh
+export PYTHONPATH=apps/api/src PYTHONDONTWRITEBYTECODE=1
+T=tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py
+set -e
+python3 -m pytest -q -p no:cacheprovider "$T" -k test_expiry_units --tb=short -rs
+python3 -m pytest -q -p no:cacheprovider --tb=short "$T"
+python3 -m pytest -q -p no:cacheprovider tests/modules/analytics/ --ignore="$T" --tb=short -rs
+python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_analytics.py --ignore="$T" --tb=short -rs
+python3 -m pytest -q -p no:cacheprovider tests/modules/crm/test_ux5_annual_obligation.py::test_order_replay_and_new_demand --ignore="$T" --tb=short -rs
+git diff --check 90a5117d93fd14afa86fa371d5d6d3234b2a0e9e HEAD
+```
+
+| 驗證 | 修正版結果 | 退出碼 |
+| --- | --- | --- |
+| test_expiry_units | 1 通過、32 未選。1/2、兩筆明細、有效續約件數 ÷ 全部可續約到期件數、分母「全部可續約到期件數」一致 | 0 |
+| 完整續約檔 | 33 通過，含上列單例、前兩項退修的重播與跨規則、換序、時區、矛盾、零樣本、截止及隔租戶 | 0 |
+| 既有 analytics | 180 通過 | 0 |
+| QA v4 analytics | 22 通過 | 0 |
+| CRM 重播與新需求 | 2 通過 | 0 |
+| git diff --check | 通過 | 0 |
+
+四組共 237 通過、0 失敗、0 略過。既有 analytics 與 QA 各一則 Starlette TestClient 使用 httpx 的棄用警告。無契約、migration、前端或 CRM 變更。後續僅提交本證據，完整候選 SHA 由交接紀錄及 PR head 核對。待新候選 Codex 獨審及必要 CI，未執行本機 PG、瀏覽器或外部驗收。保留 UX5-KPI W02 與全部母卡驗收。
