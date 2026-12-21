@@ -783,6 +783,18 @@ class KycSuitabilityService:
             if receipt:
                 if receipt.request_sha256 != fingerprint:
                     raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
+                # A persisted response (including an upload ticket) does not
+                # confer the authority held when the command first ran.
+                if operation in {"request_kyc_upload", "submit_kyc", "create_kyc_submission"}:
+                    submission_id = request.get("submission_id") or receipt.response_value["id"]
+                    submission = self._stored_submission(state, context.tenant_id, submission_id)
+                    self._authorize_submission_subject(context, submission.customer_id, {"kyc_reviewer"})
+                elif operation == "decide_kyc":
+                    self._authorize_staff(context, {"kyc_reviewer"})
+                elif operation == "assess_suitability":
+                    assessment = self._stored_assessment(state, context.tenant_id, receipt.response_value["id"])
+                    if assessment.overridden:
+                        self._authorize_staff(context, {"suitability_authorizer"})
                 return _Outcome(receipt.response_value, receipt.response_status, "replay", None, receipt.aggregate_version, receipt.error), True
             outcome = mutate(state)
             self._audit(

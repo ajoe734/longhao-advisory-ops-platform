@@ -148,3 +148,36 @@ def test_closed_codec_round_trip_and_rejections(scenario):
             _unpack(invalid)
     with pytest.raises(PlatformError):
         _pack(object())
+
+
+def test_original_kyc_upload_requires_current_customer_binding():
+    from modules.kyc_suitability import domain
+    from modules.kyc_suitability.ports import FakeApplicationGateway, FakeCustomerGateway
+    from modules.kyc_suitability.repository import InMemoryRepository
+    from modules.kyc_suitability.service import KycSuitabilityService
+
+    actor = domain.ActorContext(str(UUID(int=1)), str(UUID(int=2)), frozenset({"member"}),
+                                principal_type="customer", customer_id=CUSTOMER)
+    app, signature = str(UUID(int=3)), str(UUID(int=4))
+    applications = FakeApplicationGateway()
+    applications.register(actor.tenant_id, app, CUSTOMER, signature, domain.utc_now())
+    service = KycSuitabilityService(InMemoryRepository(), applications, FakeCustomerGateway())
+    created = service.create_kyc_submission(
+        actor, app, {"form_version": "m03-kyc-form-v1", "customer_signature_id": signature},
+        expected_version=1, idempotency_key="create-kyc",
+    )
+
+    def upload(context):
+        return service.request_kyc_upload(
+            context, created.data["id"], {"document_type": "identity_front", "filename_extension": "pdf",
+                                          "media_type": "application/pdf", "size_bytes": 128, "sha256": "a" * 64},
+            expected_version=1, idempotency_key="upload-kyc",
+        )
+
+    first = upload(actor)
+    with pytest.raises(domain.NotFoundError):
+        upload(replace(actor, customer_id=str(UUID(int=5))))
+    with pytest.raises(domain.ForbiddenError):
+        upload(replace(actor, principal_type="staff", customer_id=None, roles=frozenset({"sales"})))
+    assert upload(actor).data == first.data
+    assert len(service.repository.snapshot().documents) == 1
