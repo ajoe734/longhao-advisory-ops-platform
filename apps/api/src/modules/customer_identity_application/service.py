@@ -1360,6 +1360,10 @@ class CustomerIdentityApplicationService:
 
         try:
             outcome, replayed = self.repository.atomic(transaction, scope=Scope.of(context))
+        except DependencyUnavailableError:
+            # A failed persistence transaction must not commit a separate
+            # rejection audit (and a second database call may fail as well).
+            raise
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
