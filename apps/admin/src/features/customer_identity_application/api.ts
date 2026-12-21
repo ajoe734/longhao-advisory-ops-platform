@@ -40,6 +40,11 @@ function denied(status?: number) {
   return status === 401 || status === 403 || status === 404;
 }
 
+function scopeChanged() {
+  return new M01ApiError({ status: 403, code: "scope_changed", detail: "無法讀取此資料。",
+    correlation_id: "M01", retryable: false });
+}
+
 export class Review {
   private listeners = new Set<() => void>();
   private outcome: Outcome = { kind: "idle" };
@@ -208,12 +213,17 @@ export class FetchM01Api implements M01Api {
       const row = result.value;
       const customer = this.customer;
       if (!customer || row.tenant_id !== customer.tenant_id || row.id !== id.toLowerCase()
+          || (operation === "request_legendflow_correction") !== ("customer_id" in row)
           || ("customer_id" in row ? row.customer_id !== customer.id
             || row.open_corrections?.some(item => !belongsToReceipt(row, item.request))
             : !this.receipt?.duplicate_review_case_ids.includes(row.id)
               || ![row.source_customer_id, row.target_customer_id].includes(customer.id))) {
-        throw new M01ApiError({ status: 403, code: "scope_changed", detail: "無法讀取此資料。",
-          correlation_id: "M01", retryable: false });
+        throw scopeChanged();
+      }
+      if ("customer_id" in row && (!Number.isSafeInteger(row.version) || row.version < 1
+          || row.event_version !== row.version || result.etag !== '"' + row.version + '"')) {
+        throw new M01ApiError({ status: 503, code: "registration_version_unavailable",
+          detail: "無法核對收件版本。", correlation_id: "M01", retryable: true });
       }
       review.observe(row, result.etag, operation);
       byRow.set(row, review);
@@ -234,16 +244,25 @@ export class FetchM01Api implements M01Api {
   }
   getCustomer(customerId: string) { return this.versioned<Customer>(`/customers/${encodeURIComponent(customerId)}`); }
   async getCustomer360(customerId: string) {
+    this.customer = undefined;
+    this.receipt = undefined;
     const result = await this.versioned<Customer360>(`/customers/${encodeURIComponent(customerId)}/360`);
+    if (!result.value.customer.tenant_id || result.value.customer.id !== customerId.toLowerCase()) throw scopeChanged();
     this.customer = result.value.customer;
     return result;
   }
   // Stateless page reads. Propagate conflicts so callers can clear displayed
   // pages before restarting, and never turn a failed read into an empty page.
-  listLegendFlowRegistrations({ state, customerId, hasOpenCorrection, cursor, limit }: RegistrationQuery = {}) {
-    return this.query<RegistrationPage>("/legendflow/registrations", {
+  async listLegendFlowRegistrations({ state, customerId, hasOpenCorrection, cursor, limit }: RegistrationQuery = {}) {
+    const page = await this.query<RegistrationPage>("/legendflow/registrations", {
       state, customerId, has_open_correction: hasOpenCorrection, cursor, limit,
     });
+    if (page.items.some(row => customerId && row.customer_id !== customerId.toLowerCase())) throw scopeChanged();
+    if (page.items.some(row => !Number.isSafeInteger(row.version) || row.version < 1 || row.event_version !== row.version)) {
+      throw new M01ApiError({ status: 503, code: "registration_version_unavailable",
+        detail: "無法核對收件版本。", correlation_id: "M01", retryable: true });
+    }
+    return page;
   }
   async getLegendFlowRegistration(registrationId: string) {
     const path = `/legendflow/registrations/${encodeURIComponent(registrationId.toLowerCase())}`;
