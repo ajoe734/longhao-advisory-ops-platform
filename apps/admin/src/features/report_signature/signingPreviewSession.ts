@@ -39,14 +39,16 @@ export class SigningPreviewSession {
     const original = snapshot(context);
     const reviewed = structuredClone(context.reviewed);
     const row = reviewed.value;
+    const validUntil = Date.parse(row.valid_until);
     if (!actorId.trim() || !credentialId.trim() || row.id !== reportVersionId ||
+        !Number.isFinite(validUntil) || Date.now() >= validUntil ||
         row.state !== "ready_to_sign" || !row.allowed_actions.includes("request_analyst_signature") ||
         !row.required_review_ids.length) return null;
 
     const active = () => {
       if (generation !== this.generation) return false;
       const live = this.current();
-      if (live && live.api === api && snapshot(live) === original) return true;
+      if (live && live.api === api && snapshot(live) === original && Date.now() < validUntil) return true;
       this.invalidate();
       return false;
     };

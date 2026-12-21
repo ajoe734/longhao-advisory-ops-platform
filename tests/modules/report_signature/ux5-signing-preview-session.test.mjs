@@ -25,6 +25,7 @@ const conflict = () => Response.json({
 }, { status: 412 });
 
 function setup(t) {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-31T23:59:59Z") });
   globalThis.window = new JSDOM("", { url: "https://admin.invalid/" }).window;
   t.after(() => { window.close(); delete globalThis.window; });
   const recommendation = id();
@@ -85,6 +86,57 @@ function setup(t) {
   }
   return { context, server, session, previewCall, checkCommand, storage: window.sessionStorage };
 }
+
+for (const deadline of ["2026-12-31T23:59:59Z", "invalid"]) {
+  test("no lookup for expired or unreadable valid_until: " + deadline, async t => {
+    const { session, context, server } = setup(t);
+    context.reviewed.value.valid_until = deadline;
+    assert.equal(await session.preview(), null);
+    assert.deepEqual(server.calls, []);
+  });
+}
+
+test("unchanged valid_until: one millisecond left", async t => {
+  const { session, checkCommand } = setup(t);
+  const review = await session.preview();
+  t.mock.timers.tick(999);
+  assert.equal(review.qualification, "valid");
+  const original = key();
+  assert.equal((await review.submit(true, original)).value.status, "pending");
+  checkCommand(original);
+});
+
+test("unchanged valid_until: expires during lookup", async t => {
+  const { session, server, previewCall } = setup(t);
+  const pending = session.preview();
+  t.mock.timers.tick(1000);
+  assert.equal(await pending, null);
+  assert.deepEqual(server.calls, [previewCall]);
+});
+
+for (const elapsed of [1000, 1001]) {
+  test("unchanged valid_until: confirmation after " + elapsed + " ms", async t => {
+    const { session, server, previewCall, storage } = setup(t);
+    const review = await session.preview();
+    assert.equal(review.qualification, "valid");
+    t.mock.timers.tick(elapsed);
+    // Confirm without reading qualification again, as a stale screen might.
+    await assert.rejects(review.submit(true, key()), /確認已閱/);
+    assert.equal(review.qualification, "unknown");
+    assert.deepEqual(server.calls, [previewCall]);
+    assert.equal(storage.length, 0);
+  });
+}
+
+test("unchanged valid_until: qualification expires even without a submit", async t => {
+  const { session, server, previewCall } = setup(t);
+  const review = await session.preview();
+  assert.equal(review.qualification, "valid");
+  t.mock.timers.tick(1000);
+  assert.equal(review.qualification, "unknown");
+  await assert.rejects(review.submit(true, key()), /確認已閱/);
+  assert.deepEqual(server.calls, [previewCall]);
+});
 
 test("only explicit consent sends the exact reviewed package once across rapid clicks", async t => {
   const { session, server, previewCall, checkCommand, storage } = setup(t);
