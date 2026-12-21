@@ -46,11 +46,11 @@ def acknowledge(demo, batch_id, entries):
     }, expect=(202,))
 
 
-def effects(demo):
+def effects(demo, *, include_refunds=True):
     """Exclude command receipts and access audits, which may grow on denial."""
     f = demo.world.modules["M14"].repository.snapshot()
     c = demo.world.modules["M12"].repository.snapshot()
-    return (f.payments, f.revenue_recognitions, f.journals, f.outbox,
+    return (f.refunds if include_refunds else None, f.payments, f.revenue_recognitions, f.journals, f.outbox,
             c.entries, c.payout_lines, c.payout_batches, c.pending_adjustment_drafts,
             c.adjustments, c.outbox, f.commission_adjustment_receipts)
 
@@ -58,7 +58,7 @@ def effects(demo):
 def submit(demo, customer, recognition_id, amount, *, fail=False):
     provider = demo.service("M14", "refund_provider")
     assert provider.is_fake
-    before = effects(demo)
+    before = effects(demo, include_refunds=False)
     body = refund_body(demo, customer, amount, recognition=recognition_id, earned=amount)
     preview = demo.call("finance-operator", "POST", "/finance/refunds/preview", body)
     refund = demo.call("finance-operator", "POST", "/finance/refunds",
@@ -80,7 +80,7 @@ def submit(demo, customer, recognition_id, amount, *, fail=False):
     stale = demo.call("refund-service", "POST", execution, command, etag=refund.etag, expect=(412,))
     assert stale.body["code"] == "stale_version"
     assert key not in provider.submit_calls and repo.snapshot().refunds == saved
-    assert effects(demo) == before
+    assert effects(demo, include_refunds=False) == before
 
     headers = {"Idempotency-Key": f"execute-{rid}"}
     result = demo.call("refund-service", "POST", execution, command, etag=approved.etag,
@@ -92,8 +92,39 @@ def submit(demo, customer, recognition_id, amount, *, fail=False):
     assert replay.body == result.body and repo.snapshot().refunds == saved
     assert provider.submit_calls.count(key) == 1
     demo.call("commission-operator", "GET", f"/commissions/refunds/{rid}/trace", expect=(404,))
-    assert effects(demo) == before
-    return rid
+    assert effects(demo, include_refunds=False) == before
+    return rid, (execution, command, approved.etag, headers, result.body)
+
+
+def approve_adjustments(demo, event, impact, entries, amount, paid):
+    rid = event["payload"]["refund_id"]
+    path = f"/commissions/refunds/{rid}/trace"
+    trace = demo.call("commission-operator", "GET", path).body
+    assert trace["allocation_snapshot_id"] == impact["allocation_snapshot_id"] == event["payload"]["allocation_snapshot_id"]
+    assert sorted(row["original_entry_id"] for row in trace["items"]) == sorted(entries)
+    for row in trace["items"]:
+        entry = entries[row["original_entry_id"]]
+        assert row["adjustment"] is None
+        assert row["original_run_id"] == entry.run_id and row["recognition_id"] == entry.recognition_id
+        assert row["original_recipient_id"] == entry.beneficiary_actor_id
+        assert row["refund_earned_reversal"] == money(amount)
+        # Synthetic approved policy: 10% pool, first-year assisted split 30/70.
+        offset = -amount * (3 if entry.beneficiary_type == "marketing" else 7) // 100
+        assert row["proposed_adjustment"] == money(offset)
+        command = {"original_entry_id": entry.id, "refund_id": rid,
+                   "attributable_recognition_id": entry.recognition_id, "adjustment_amount": money(offset),
+                   "reason_code": "verified_reversal", "evidence_asset_id": impact["provider_receipt_asset_id"]}
+        headers = {"Idempotency-Key": f"adjust-{uuid4()}"}
+        args = ("commission-operator", "POST", "/commissions/adjustments", command)
+        before = effects(demo)
+        demo.call("finance-operator", *args[1:], expect=(403,))
+        assert effects(demo) == before
+        result = demo.call(*args, headers=headers, expect=(201,)).body
+        assert result["payroll_offset_allowed"] is (not paid)
+        assert result["original_recipient_id"] == entry.beneficiary_actor_id
+        saved = effects(demo)
+        assert demo.call(*args, headers=headers, expect=(201,)).body == result
+        assert effects(demo) == saved
 
 
 @pytest.mark.parametrize("paid", [False, True], ids=["unpaid", "paid"])
@@ -105,6 +136,7 @@ def test_two_partial_refunds(account, paid):
     assert finance.is_fake and bonus.repository.is_fake
     initial = bonus.repository.snapshot()
     entries = {e.id: e for e in initial.entries.values() if e.award_amount > 0}
+    assert len(entries) == 2
     assert {e.beneficiary_type for e in entries.values()} == {"marketing", "sales"}
     if paid:
         acknowledge(demo, month["payout_batch_id"], entries)
@@ -127,11 +159,12 @@ def test_two_partial_refunds(account, paid):
         assert entry.beneficiary_actor_id
 
     confirmed = {}
+    deliveries = []
     for amount in (500, 300):
         if confirmed:
-            failed = submit(demo, customer, recognition.id, 100, fail=True)
+            failed, _ = submit(demo, customer, recognition.id, 100, fail=True)
             assert finance.snapshot().refunds[tenant, failed].status == "failed"
-        rid = submit(demo, customer, recognition.id, amount)
+        rid, execution = submit(demo, customer, recognition.id, amount)
         callback, receipt = confirmed_callback(demo, rid, amount)
         assert send_callback(demo, callback)["status"] == "accepted"
         confirmed[rid] = amount
@@ -155,34 +188,15 @@ def test_two_partial_refunds(account, paid):
                   and e["payload"]["refund_id"] == rid]
         assert event["payload"]["contract_id"] == customer["contract_id"]
         assert event["payload"]["original_payment_id"] == customer["payment_id"]
-        path = f"/commissions/refunds/{rid}/trace"
-        trace = demo.call("commission-operator", "GET", path).body
-        assert trace["allocation_snapshot_id"] == impact["allocation_snapshot_id"] == event["payload"]["allocation_snapshot_id"]
-        assert sorted(row["original_entry_id"] for row in trace["items"]) == sorted(entries)
-        for row in trace["items"]:
-            entry = entries[row["original_entry_id"]]
-            assert row["adjustment"] is None
-            assert row["original_run_id"] == run.id and row["recognition_id"] == recognition.id
-            assert row["original_recipient_id"] == entry.beneficiary_actor_id
-            assert row["refund_earned_reversal"] == money(amount)
-            # Synthetic approved policy: 10% pool, first-year assisted split 30/70.
-            offset = -amount * (3 if entry.beneficiary_type == "marketing" else 7) // 100
-            assert row["proposed_adjustment"] == money(offset)
-            command = {"original_entry_id": entry.id, "refund_id": rid,
-                       "attributable_recognition_id": recognition.id, "adjustment_amount": money(offset),
-                       "reason_code": "verified_reversal", "evidence_asset_id": receipt}
-            headers = {"Idempotency-Key": f"adjust-{uuid4()}"}
-            args = ("commission-operator", "POST", "/commissions/adjustments", command)
-            result = demo.call(*args, headers=headers, expect=(201,)).body
-            assert result["payroll_offset_allowed"] is (not paid)
-            assert result["original_recipient_id"] == entry.beneficiary_actor_id
-            saved = effects(demo)
-            assert demo.call(*args, headers=headers, expect=(201,)).body == result
-            assert effects(demo) == saved
+        approve_adjustments(demo, event, impact, entries, amount, paid)
 
         saved = effects(demo)
-        assert send_callback(demo, callback)["status"] == "duplicate"
-        assert bonus.consumer.consume(event).status == "duplicate"
+        deliveries.append((execution, callback, event))
+        for (path, body, etag, headers, response), old_callback, envelope in deliveries:
+            replay = demo.call("refund-service", "POST", path, body, etag=etag, headers=headers, expect=(202,))
+            assert replay.body == response
+            assert send_callback(demo, old_callback)["status"] == "duplicate"
+            assert bonus.consumer.consume(envelope).status == "duplicate"
         assert effects(demo) == saved
         current = bonus.repository.snapshot()
         assert current.entries == initial.entries and current.policies == initial.policies
