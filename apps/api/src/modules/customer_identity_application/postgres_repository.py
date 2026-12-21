@@ -57,6 +57,9 @@ class PostgresRepository:
             raise RuntimeError("M01 database and protection adapter required")
         if not isinstance(receipt_retention, timedelta) or receipt_retention <= timedelta():
             raise RuntimeError("M01 receipt retention required")
+        if type(getattr(protection, "is_fake", None)) is not bool:
+            raise RuntimeError("M01 protection adapter must declare its trust mode")
+        self.synthetic_only = protection.is_fake
         self._dsn = dsn
         self.protection = protection
         self.receipt_retention = receipt_retention
@@ -105,6 +108,25 @@ class PostgresRepository:
               AND NOT pg_has_role(session_user, relowner, 'MEMBER')
         """, (tables,)).fetchone()
         _require(row["n"] == len(tables))
+        privileges = db.execute("""
+            SELECT NOT pg_has_role(session_user,datdba,'MEMBER')
+                AND row_security_active('core.actor')
+                AND has_table_privilege('core.actor','SELECT')
+                AND has_table_privilege('core.actor','UPDATE')
+                AND has_table_privilege('customer.customer','UPDATE')
+                AND has_table_privilege('customer.application','UPDATE')
+                AND has_table_privilege('customer.merge_case','UPDATE')
+                AND has_table_privilege('customer.external_identity','UPDATE')
+                AND has_table_privilege('core.inbox','UPDATE')
+                AND has_table_privilege('core.outbox','UPDATE')
+                AND (SELECT bool_and(has_column_privilege('customer.correction_request',col,'UPDATE'))
+                     FROM unnest(ARRAY['status','provider_reference']) AS col)
+                AND (SELECT bool_and(has_column_privilege('customer.m01_job',col,'UPDATE'))
+                     FROM unnest(ARRAY['status','attempt_count','lease_owner','lease_until','next_attempt_at',
+                                       'last_error_code','redrive_reason']) AS col) AS ok
+            FROM pg_database WHERE datname=current_database()
+        """).fetchone()
+        _require(privileges and privileges["ok"])
         db.execute("""SELECT r.event_version, c.original_registration_version, j.correction_id,
                              a.ordinal, e.ordinal, s.ciphertext
                       FROM customer.registration_version r, customer.correction_request c,

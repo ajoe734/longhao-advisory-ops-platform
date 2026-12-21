@@ -108,7 +108,7 @@ class CustomerIdentityApplicationService:
     ) -> None:
         if not isinstance(hmac_key, bytes) or len(hmac_key) < 32:
             raise ValueError("M01 HMAC key must contain at least 32 bytes")
-        if environment not in {"development", "test"}:
+        if environment not in {"development", "test"} or not repository.synthetic_only:
             from .postgres_repository import PostgresRepository
 
             if type(repository) is not PostgresRepository or any(

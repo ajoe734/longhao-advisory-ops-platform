@@ -53,7 +53,7 @@ class M01Host:
     hmac_key: bytes = field(repr=False)
 
     def _validate(self) -> None:
-        if type(self.repository) is not PostgresRepository:
+        if type(self.repository) is not PostgresRepository or self.repository.synthetic_only:
             raise RuntimeError("M01 requires PostgreSQL")
         require_trusted(self.repository, "atomic")
         require_trusted(self.repository.protection, "seal", "unseal")

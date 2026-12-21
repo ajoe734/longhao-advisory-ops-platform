@@ -112,8 +112,16 @@ T = TypeVar("T")
 
 class Repository(Protocol):
     is_fake: bool
+    synthetic_only: bool
 
     def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope | None) -> T: ...
+
+
+def check_worker(repository: Repository, scope: Scope | None, *ports: Any) -> None:
+    if not repository.is_fake and (scope is None or scope.actor_type != "service"):
+        raise RuntimeError("M01 persistent workers require a tenant and service actor")
+    if not repository.synthetic_only and any(getattr(port, "is_fake", None) is not False for port in ports):
+        raise RuntimeError("M01 configured workers require trusted adapters")
 
 
 class InMemoryRepository:
@@ -124,6 +132,7 @@ class InMemoryRepository:
     """
 
     is_fake = True
+    synthetic_only = True
 
     def __init__(self) -> None:
         self._state = StoreState()

@@ -416,3 +416,68 @@ def test_applications_touches_withdrawal_consent_and_alias(pg, operator, supervi
     assert a.repository.atomic(lambda s: s.aliases[TENANT, source], scope=Scope.of(operator)) == customer
     assert pg.db.execute("SELECT evidence_role FROM customer.merge_case_evidence WHERE tenant_id=%s ORDER BY 1",
                          (TENANT,)).fetchall() == [("proposal",), ("review",)]
+
+
+def test_inbox_sequence_gap_recovers_same_receipt_after_restart(pg, operator):
+    service = pg.service()
+    customer = create_customer(service, operator, PROOF_A, "gap-create").data["id"]
+    actor = customer_context(customer)
+    application = service.create_application(actor, application_body(customer), idempotency_key="gap-draft").data["id"]
+    # M02-owned synthetic evidence is inserted by the fixture principal only.
+    signature = str(uuid4())
+    pg.db.execute("""INSERT INTO contract.customer_signature
+                     (tenant_id,id,application_id,package_version_id,customer_id,content_sha256,signed_file_sha256,
+                      signed_asset_id,provider,provider_transaction_id,assurance_level,customer_signed_at,evidence_asset_id)
+                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'fixture','fixture','aal2',%s,%s)""",
+                  (TENANT, signature, application, PACKAGE, customer, "a"*64, "a"*64, PROOF_A, NOW, PROOF_A))
+    signed = incoming("application.customer_signed", "M02", "application", application, 1, {
+        "application_id": application, "customer_signature_id": signature, "package_version_id": PACKAGE,
+        "document_sha256": "a"*64, "customer_signed_at": NOW.isoformat(),
+    })
+    decision = incoming("application.company_decided", "M02", "application", application, 2, {
+        "application_id": application, "acceptance_id": str(uuid4()), "decision": "reject", "contract_id": None,
+    })
+
+    def consume(event):
+        return M01EventConsumer(pg.service().repository, scope=WORKER).consume(event)
+
+    assert consume(decision).status == "retry"
+    assert service.get_application(actor, application).data["state"] == "draft"
+    assert consume(signed).status == "applied"
+    assert consume(decision).status == "applied"
+    assert consume(decision).status == "duplicate"
+    result = service.get_application(actor, application)
+    assert result.data["state"] == "rejected" and result.etag == '"3"'
+    assert pg.db.execute("SELECT sequence_no,status,version FROM core.inbox WHERE tenant_id=%s ORDER BY 1",
+                         (TENANT,)).fetchall() == [(1, "applied", 1), (2, "applied", 2)]
+
+
+def test_identity_conflict_error_replay_and_protected_data_failure(pg, operator):
+    service = pg.service()
+    first = create_customer(service, operator, PROOF_A, "customer-one").data
+    create_customer(service, operator, PROOF_B, "customer-two")
+    for _ in range(2):
+        with pytest.raises(ConflictError) as error:
+            pg.service().link_external_identity(
+                operator, first["id"], dict(provider="legendflow", verified_proof_ref=PROOF_B),
+                expected_version=1, idempotency_key="conflict-key",
+            )
+        assert error.value.code == "identity_link_conflict"
+    assert _counts(pg.db)[6:] == (3, 4, 3, 3)
+    for path in pg.folder.iterdir():
+        path.unlink()  # Simulate unavailable fixture vault after commit.
+    with pytest.raises(DependencyUnavailableError):
+        create_customer(pg.service(), operator, PROOF_A, "customer-one")
+    with pytest.raises(DependencyUnavailableError):
+        pg.service().get_customer(operator, first["id"])
+    assert _counts(pg.db)[6:] == (3, 4, 3, 3)
+
+
+def test_schema_and_runtime_grants_are_required(pg):
+    pg.db.execute("ALTER TABLE customer.registration_version NO FORCE ROW LEVEL SECURITY")
+    with pytest.raises(RuntimeError, match="schema"):
+        pg.service()
+    pg.db.execute("ALTER TABLE customer.registration_version FORCE ROW LEVEL SECURITY")
+    pg.db.execute("REVOKE UPDATE (provider_reference) ON customer.correction_request FROM longhao_m01")
+    with pytest.raises(RuntimeError, match="schema"):
+        pg.service()

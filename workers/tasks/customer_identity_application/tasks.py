@@ -5,7 +5,7 @@ from datetime import timedelta
 from typing import Any, Protocol
 
 from modules.customer_identity_application.domain import ConflictError, Job, OutboxEvent, utc_now
-from modules.customer_identity_application.repository import Repository, Scope, StoreState
+from modules.customer_identity_application.repository import Repository, Scope, StoreState, check_worker
 
 
 class RetryableTaskError(Exception):
@@ -93,6 +93,7 @@ class LegendFlowCorrectionWorker:
     """
 
     def __init__(self, repository: Repository, adapter: LegendFlowCorrectionPort, *, scope: Scope | None = None) -> None:
+        check_worker(repository, scope, adapter)
         self.repository = repository
         self.scope = scope
         self.adapter = adapter
@@ -192,6 +193,7 @@ class WorkerResult:
 
 class OutboxPublisher:
     def __init__(self, repository: Repository, publisher: EventPublisherPort, *, max_attempts: int = 5, scope: Scope | None = None) -> None:
+        check_worker(repository, scope, publisher)
         self.repository = repository
         self.scope = scope
         self.publisher = publisher
@@ -276,6 +278,7 @@ class TaskRunner:
     """Lease and run M01 operational jobs with bounded retry and safe redrive."""
 
     def __init__(self, repository: Repository, *, scope: Scope | None = None) -> None:
+        check_worker(repository, scope)
         self.repository = repository
         self.scope = scope
 

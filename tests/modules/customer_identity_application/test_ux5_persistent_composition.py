@@ -21,7 +21,9 @@ from modules.customer_identity_application.repository import InMemoryRepository
 from test_ux5_postgres_repository import (
     ADAPTER, OTHER, RID, WORKER, _body, _ingest, cluster, pg,
 )
-from workers.tasks.customer_identity_application.tasks import LocalEventBus, LocalLegendFlowCorrectionAdapter
+from workers.tasks.customer_identity_application.tasks import (
+    LegendFlowCorrectionWorker, LocalEventBus, LocalLegendFlowCorrectionAdapter, OutboxPublisher, TaskRunner,
+)
 
 
 @pytest.mark.parametrize("environment,synthetic", [
@@ -130,3 +132,15 @@ def test_missing_unmarked_and_synthetic_adapters_refused_before_mount(pg):
     with pytest.raises(RuntimeError):
         plugin.register(runtime)
     assert not runtime.routers and existing_world(runtime) is None
+
+
+def test_direct_persistent_workers_cannot_bypass_host_checks(pg):
+    store = _runtime(pg).m01_host.repository
+    with pytest.raises(RuntimeError, match="service actor"):
+        TaskRunner(store)
+    with pytest.raises(RuntimeError, match="service actor"):
+        TaskRunner(store, scope=replace(WORKER, actor_type="human"))
+    with pytest.raises(RuntimeError, match="trusted"):
+        OutboxPublisher(store, LocalEventBus(), scope=WORKER)
+    with pytest.raises(RuntimeError, match="trusted"):
+        LegendFlowCorrectionWorker(store, LocalLegendFlowCorrectionAdapter(), scope=WORKER)

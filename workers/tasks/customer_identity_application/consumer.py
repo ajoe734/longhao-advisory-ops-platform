@@ -16,7 +16,7 @@ from modules.customer_identity_application.domain import (
     new_id,
     utc_now,
 )
-from modules.customer_identity_application.repository import ReceivedEvent, Repository, Scope, StoreState
+from modules.customer_identity_application.repository import ReceivedEvent, Repository, Scope, StoreState, check_worker
 
 
 _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
@@ -96,6 +96,7 @@ class ConsumeResult:
 
 class M01EventConsumer:
     def __init__(self, repository: Repository, *, scope: Scope | None = None) -> None:
+        check_worker(repository, scope)
         self.repository = repository
         self.scope = scope
 
