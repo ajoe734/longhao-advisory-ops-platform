@@ -22,7 +22,7 @@ from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
 from .domain import ActorContext
-from .fulfillment import COMPLAINT, INVESTMENT, QualifiedHandler
+from .fulfillment import COMPLAINT, INVESTMENT, QualifiedHandler, ServiceQualificationPort
 from .http import create_fastapi_router
 from .automation import LocalDraftingAssistant
 from .ports import (
@@ -98,8 +98,9 @@ def register(runtime: Any) -> None:
     finance_costs = getattr(runtime, "finance_costs", None)
     if finance_costs is None and world is not None and env in {"development", "test"}:
         finance_costs = SyntheticFinanceCosts(environment=env)
-    qualifications = FakeServiceQualifications()
-    if world is not None:
+    qualifications: ServiceQualificationPort | None = getattr(runtime, "service_qualifications", None)
+    if qualifications is None and world is not None and env in {"development", "test"}:
+        qualifications = FakeServiceQualifications()
         until = datetime.now(timezone.utc) + timedelta(days=30)
         for persona_key, capability in (
             ("analyst-signer", INVESTMENT), ("compliance-reviewer", COMPLAINT), ("service-supervisor", COMPLAINT),
@@ -113,7 +114,7 @@ def register(runtime: Any) -> None:
         LocalDraftingAssistant(), integration_keys, environment=env,
         refund_outcomes=refunds, technical_results=technical, contact_evidence=contacts,
         no_response_after=timedelta(days=1) if world is not None else None,
-        qualifications=qualifications if world is not None else None,
+        qualifications=qualifications,
         service_evidence=SyntheticServiceEvidence(world) if world is not None else None,
         finance_costs=finance_costs,
         annual_review_source=annual_source,
@@ -136,7 +137,7 @@ def register(runtime: Any) -> None:
             knowledge_base=knowledge_base,
             channel_bindings=channel_bindings,
             integration_keys=integration_keys,
-            service_qualifications=qualifications,
+            service_qualifications=service.qualifications,
             finance_costs=service.finance_costs,
         )
         from workers.tasks.service_cases.tasks import LocalMessagingProvider, ResponseDispatchSender, SuppressionJobRunner
