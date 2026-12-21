@@ -17,6 +17,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
 
+from database.tools.verify_database import numbered_migrations
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig, ROOT
 from longhao_platform.http import create_app
@@ -65,7 +66,7 @@ def cluster():
             dsn = make_conninfo(host=root, dbname="postgres", user="postgres")
             with psycopg.connect(dsn, autocommit=True) as db:
                 assert db.info.server_version >= 160000
-                for migration in sorted((ROOT / "database/migrations").glob("[0-9][0-9][0-9][0-9]_*.sql")):
+                for migration in numbered_migrations():
                     db.execute(migration.read_text())
                 db.execute("CREATE ROLE fixture_m03 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m03")
                 db.execute("CREATE ROLE wrong_module LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10")
@@ -360,7 +361,14 @@ def test_database_scope_protection_and_host_guards(pg):
                           FROM kyc.m03_state_revision""", (OTHER,))
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             db.execute("UPDATE kyc.m03_state_revision SET revision=2")
-    pg.admin.execute("UPDATE kyc.m03_state_revision SET key_ref='wrong-purpose'")
+    # Append a bad revision as the fixture DBA. Original evidence stays immutable.
+    assert pg.admin.execute("""
+        INSERT INTO kyc.m03_state_revision
+            (tenant_id, collection, key_digest, revision, format_version, key_ref, ciphertext)
+        SELECT tenant_id, collection, key_digest, revision+1, format_version, 'wrong-purpose', ciphertext
+        FROM kyc.m03_state_revision WHERE collection='signed_applications'
+        RETURNING revision
+    """).fetchall() == [(2,)]
     with pytest.raises(PlatformError, match="INCONSISTENT"):
         store.read(lambda state: state)
 
