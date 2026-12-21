@@ -32,15 +32,13 @@ def _build_service(dsn, channel_send=None):
 
 def _dispatch_and_deliver(dsn, webhook_idempotency_key):
     """Process 1: dispatch, send successfully, then a provider 'delivered' webhook receipt."""
-    from modules.legendflow_delivery.domain import utc_now
-
     service = _build_service(dsn)
     service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id="c0000000-0000-0000-0000-000000000001")
     jobs = service.lease_jobs("worker-1", TENANT)
     outcome = service.process_job("worker-1", TENANT, jobs[0].id)
     delivery_id = outcome.message_id
 
-    now = utc_now()
+    now = service._clock()
     body = {
         "event_id": "e1000000-0000-0000-0000-000000000001", "provider_message_ref": f"synthetic-{DISPATCH_KEY}",
         "delivery_id": delivery_id, "provider_status": "delivered",
@@ -151,9 +149,6 @@ def _reconcile_unknown_after_restart(dsn, provider_message_id):
     """Process 2: a fresh provider port is seeded with what the provider actually did --
     the real send that process 1's local timeout never confirmed. process_job must look
     this up before ever calling send() again, and must keep the provider's own reference."""
-    from dataclasses import replace
-
-    from modules.legendflow_delivery.domain import utc_now
     from modules.legendflow_delivery.ports import FakeChannelSendPort
 
     service = _build_service(dsn)
@@ -181,14 +176,7 @@ def _reconcile_unknown_after_restart(dsn, provider_message_id):
     counting = _CountingChannelSendPort(inner)
     service.channel_send = counting
 
-    # Simulate the bounded-retry backoff window having elapsed, without burning real
-    # wall-clock time in the test -- an operator-visible "ready to retry now" state.
-    def pull_forward(state):
-        job = state.jobs[TENANT, job_id]
-        state.jobs[TENANT, job_id] = replace(job, next_attempt_at=utc_now())
-
-    service.repository.atomic(pull_forward, scope=Scope(TENANT, area="lease"))
-
+    service._clock.advance(30)
     jobs = service.lease_jobs("worker-2", TENANT)
     outcome = service.process_job("worker-2", TENANT, jobs[0].id)
     message = service.repository.read(lambda s: s.deliveries[TENANT, message_id], scope=Scope(TENANT, area="staff_list"))

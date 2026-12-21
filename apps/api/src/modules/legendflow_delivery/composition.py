@@ -1,19 +1,16 @@
-"""Trusted assembly for M09: the one place that may hand a real PostgresRepository
-to LegendflowDeliveryService, its HTTP router and its workers.
+"""M09 host wiring shared by the service, FastAPI router and workers.
 
-``register()`` in ``plugin.py`` still only builds the synthetic, in-memory
-composition for local/dev/test platform runs; wiring this entry point into
-that production bootstrap is a separate, not-yet-scheduled task. This module
-exists so tests (and that future task) share exactly one assembly path
-instead of each hand-rolling ``PostgresRepository(...)`` + ``Service(...)``
-differently. There is no fallback path here: if the DSN is missing, the
-connecting role is wrong, or the schema check fails, construction raises --
-callers never receive a silently-degraded in-memory repository instead.
+The host always opens PostgreSQL. Only the explicit test environment accepts
+synthetic authority and channel ports. No defaults select a storage backend
+from request data or switch stores after a connection error.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, Callable
+
+from .domain import utc_now
 
 from .http import create_fastapi_router
 from .ports import (
@@ -40,12 +37,7 @@ def require_trusted(port: object, *methods: str) -> None:
 
 
 def configured_repository(dsn: str) -> Repository:
-    """The only call site allowed to construct ``PostgresRepository``.
-
-    Never falls back to ``InMemoryRepository`` -- a missing DSN, wrong
-    connecting role, or RLS/grant mismatch raises instead of returning a
-    degraded repository.
-    """
+    """Validate the supplied private DSN, connecting role and schema on startup."""
     if not dsn or not dsn.strip():
         raise RuntimeError("M09 PostgreSQL DSN is required (LONGHAO_M09_DATABASE_URL)")
     return PostgresRepository(dsn)
@@ -66,13 +58,26 @@ class M09Host:
     hmac_key: bytes = field(repr=False)
     publisher: "EventPublisherPort | None" = None
 
-    def _validate_repository(self) -> None:
+    clock: Callable[[], datetime] = utc_now
+
+    def _validate_repository(self, environment: str) -> None:
+        if environment not in {"production", "test"}:
+            raise RuntimeError("invalid M09 host environment")
         if type(self.repository) is not PostgresRepository:
             raise RuntimeError("M09Host requires PostgresRepository")
         require_trusted(self.repository, "atomic", "read")
 
     def service(self, *, environment: str = "production") -> LegendflowDeliveryService:
-        self._validate_repository()
+        self._validate_repository(environment)
+        if environment == "production":
+            require_trusted(self.publications, "get", "permits", "report_readable")
+            require_trusted(getattr(self.publications, "report_eligibility", None), "resolve")
+            require_trusted(self.recipients, "recipients")
+            require_trusted(self.entitlements, "current")
+            require_trusted(self.report_access, "content_sha256", "sign")
+            require_trusted(self.channel_proof, "verify")
+            require_trusted(self.channel_send, "send", "lookup")
+            require_trusted(self.integration_keys, "resolve")
         return LegendflowDeliveryService(
             self.repository,
             publications=self.publications,
@@ -83,29 +88,31 @@ class M09Host:
             channel_send=self.channel_send,
             integration_keys=self.integration_keys,
             hmac_key=self.hmac_key,
-            environment=environment,
+            environment=environment, clock=self.clock,
         )
 
     def router(self, context_resolver, *, environment: str = "production"):
         """The HTTP router's only trusted-assembly entry point for a real repository."""
+        if not callable(context_resolver):
+            raise RuntimeError("M09 requires a server-side identity resolver")
         return create_fastapi_router(self.service(environment=environment), context_resolver)
 
-    def consumer(self) -> "M09EventConsumer":
+    def consumer(self, *, environment: str = "production") -> "M09EventConsumer":
         from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
 
-        self._validate_repository()
-        return M09EventConsumer(self.repository, self.service())
+        return M09EventConsumer(self.repository, self.service(environment=environment))
 
-    def dispatch_worker(self) -> "DispatchWorker":
+    def dispatch_worker(self, *, environment: str = "production") -> "DispatchWorker":
         from workers.tasks.legendflow_delivery.tasks import DispatchWorker
 
-        self._validate_repository()
-        return DispatchWorker(self.service())
+        return DispatchWorker(self.service(environment=environment))
 
-    def outbox_publisher(self) -> "OutboxPublisher":
+    def outbox_publisher(self, *, environment: str = "production") -> "OutboxPublisher":
         from workers.tasks.legendflow_delivery.tasks import OutboxPublisher
 
-        self._validate_repository()
+        self._validate_repository(environment)
         if self.publisher is None:
             raise RuntimeError("M09Host.outbox_publisher requires a publisher adapter")
+        if environment == "production":
+            require_trusted(self.publisher, "publish", "lookup")
         return OutboxPublisher(self.repository, self.publisher)

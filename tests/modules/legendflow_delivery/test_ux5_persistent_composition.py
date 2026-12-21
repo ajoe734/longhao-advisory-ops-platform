@@ -11,6 +11,8 @@ what this proves and does not prove.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -25,11 +27,11 @@ from psycopg.rows import dict_row
 import pytest
 
 from conftest import (
-    ENTITLEMENT_A1, HMAC_KEY, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, REPORT_VERSION_X,
+    FixedClock, ENTITLEMENT_A1, HMAC_KEY, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, REPORT_VERSION_X,
     SERVICE_AGENT, SIGNATURE_X, SUPERVISOR, TENANT, WEBHOOK_KEY_ID, WEBHOOK_SECRET,
 )
 from modules.legendflow_delivery.composition import M09Host, configured_repository
-from modules.legendflow_delivery.domain import ActorContext, DependencyUnavailableError, StaleVersionError
+from modules.legendflow_delivery.domain import ActorContext, DependencyUnavailableError, StaleVersionError, wire_time
 from modules.legendflow_delivery.ports import (
     EntitlementStatus, FakeChannelProofPort, FakeChannelSendPort, FakeEntitlementPort, FakeIntegrationKeyPort,
     FakePublicationPort, FakePublicationRecipientPort, FakeReportAccessPort, IntegrationKey, PublicationSnapshot, RecipientSnapshot,
@@ -39,7 +41,8 @@ from modules.legendflow_delivery.service import _RECIPIENT_NAMESPACE_ACTOR
 
 DB = Path(__file__).resolve().parents[3] / "database"
 SCHEMA = [*sorted((DB / "migrations").glob("*.sql")), DB / "proposals/ux-v5/delivery/persistence.sql"]
-CONTRACT_X = "41000000-0000-0000-0000-000000000001"
+RECIPIENT_B = "30000000-0000-0000-0000-000000000002"
+ENTITLEMENT_B = "40000000-0000-0000-0000-000000000002"
 
 
 def binaries() -> Path | None:
@@ -103,7 +106,8 @@ def _seed_upstream(db) -> None:
             "INSERT INTO core.actor (tenant_id, id, subject_ref, actor_type, display_label) VALUES (%s,%s,%s,%s,'fixture')",
             (TENANT, actor_id, actor_id, kind),
         )
-    db.execute("INSERT INTO customer.customer (tenant_id, id) VALUES (%s, %s)", (TENANT, MEMBER_A))
+    for member in (MEMBER_A, MEMBER_B):
+        db.execute("INSERT INTO customer.customer (tenant_id, id) VALUES (%s, %s)", (TENANT, member))
     db.execute(
         "INSERT INTO core.retention_policy (tenant_id, id, policy_code, policy_version, trigger_event) VALUES (%s,%s,'m09_fixture',1,'report_provided')",
         (TENANT, "72000000-0000-0000-0000-000000000001"),
@@ -136,6 +140,13 @@ def _seed_upstream(db) -> None:
             VALUES (%s, %s, %s, %s, %s, 1, 'active_entitlement')
             """,
             (TENANT, RECIPIENT_A1, "32000000-0000-0000-0000-000000000001", MEMBER_A, ENTITLEMENT_A1),
+        )
+        db.execute(
+            """
+            INSERT INTO publication.recipient (tenant_id, id, snapshot_id, customer_id, entitlement_id, entitlement_version, eligibility_reason)
+            VALUES (%s, %s, %s, %s, %s, 1, 'active_entitlement')
+            """,
+            (TENANT, RECIPIENT_B, "32000000-0000-0000-0000-000000000001", MEMBER_B, ENTITLEMENT_B),
         )
     finally:
         db.execute("RESET session_replication_role")
@@ -201,6 +212,7 @@ def _host(dsn: str, *, channel_send: FakeChannelSendPort | None = None) -> M09Ho
         repository=configured_repository(dsn), publications=publications, recipients=recipients,
         entitlements=entitlements, report_access=report_access, channel_proof=FakeChannelProofPort(),
         channel_send=channel_send or FakeChannelSendPort(), integration_keys=integration_keys, hmac_key=HMAC_KEY,
+        clock=FixedClock(),
     )
 
 
@@ -240,29 +252,24 @@ def test_concurrent_same_idempotency_key_single_effect(pg):
 
     operator = ActorContext(TENANT, OPERATOR, frozenset({"delivery_operator"}), principal_type="staff")
     barrier = threading.Barrier(2)
-    results = [None, None]
 
     def call(index):
-        barrier.wait()
-        try:
-            response = service.reconcile_delivery(
-                operator, str(delivery_id), {"reason_code": "race"}, expected_version=1,
-                idempotency_key="race-key-0001", correlation_id=f"c000000{index}-0000-0000-0000-000000000002",
-            )
-            results[index] = ("ok", response.idempotency_replayed)
-        except StaleVersionError:
-            results[index] = ("stale", None)
+        independent = _host(pg.dsn).service(environment="test")
+        barrier.wait(timeout=10)
+        response = independent.reconcile_delivery(
+            operator, str(delivery_id), {"reason_code": "race"}, expected_version=1,
+            idempotency_key="race-key-0001", correlation_id=f"c000000{index}-0000-0000-0000-000000000002",
+        )
+        return "ok", response.idempotency_replayed, response.data
 
-    threads = [threading.Thread(target=call, args=(i,)) for i in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(call, range(2)))
+    assert results[0][2] == results[1][2]
     assert sorted(r[0] for r in results) == ["ok", "ok"]
     assert sorted(r[1] for r in results) == [False, True]
     attempts = pg.db.execute("SELECT count(*) AS n FROM delivery.attempt WHERE tenant_id=%s", (TENANT,)).fetchone()["n"]
     assert attempts == 1
+    assert _counts(pg)["core.idempotency_record"] == 1
 
 
 def test_different_payload_same_key_is_a_conflict(pg):
@@ -360,10 +367,8 @@ def _counts(pg):
 
 
 def test_consume_commit_failure_leaves_no_fanout(pg):
-    from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
-
     host = _host(pg.dsn)
-    consumer = M09EventConsumer(host.repository, host.service(environment="test"))
+    consumer = host.consumer(environment="test")
     before = _counts(pg)
     _break_commit(pg, "inbox")
     with pytest.raises(DependencyUnavailableError):
@@ -402,3 +407,186 @@ def test_reconcile_commit_failure_rolls_back_command_and_audit(pg, operator):
     after = _counts(pg)
     for table in ("delivery.attempt", "core.idempotency_record", "core.outbox"):
         assert after[table] == before[table] + 1
+
+
+def _client(host, identity):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    app.include_router(host.router(lambda request: identity, environment="test"), prefix="/api/v1")
+    return TestClient(app)
+
+
+def test_routed_two_members_recover_original_without_resend(pg, operator, member_a, member_b):
+    from unittest.mock import Mock
+
+    from modules.legendflow_delivery.ports import SendOutcome
+    from workers.tasks.legendflow_delivery.tasks import LocalEventBus
+
+    first = _host(pg.dsn)
+    first.recipients.set(TENANT, PUBLICATION_X, [
+        RecipientSnapshot(RECIPIENT_A1, MEMBER_A, ENTITLEMENT_A1, 1, "active_entitlement"),
+        RecipientSnapshot(RECIPIENT_B, MEMBER_B, ENTITLEMENT_B, 1, "active_entitlement"),
+    ])
+    second_right = replace(first.entitlements.current(TENANT, ENTITLEMENT_A1),
+                           customer_id=MEMBER_B, entitlement_id=ENTITLEMENT_B)
+    first.entitlements.set(TENANT, second_right)
+    key = f"{PUBLICATION_X}:{RECIPIENT_B}:legendflow"
+    first.channel_send.queue(key, SendOutcome("timeout"))
+    assert first.consumer(environment="test").consume(_created()).status == "applied"
+    worker = first.dispatch_worker(environment="test").run_once("initial", TENANT)
+    assert (worker.leased, worker.accepted, worker.unknown) == (2, 1, 1)
+
+    host = replace(_host(pg.dsn), publisher=LocalEventBus())
+    host.entitlements.set(TENANT, second_right)
+    host.channel_send.seed_accepted(key, "original-messaging-reference")
+    host.channel_send.send = Mock(wraps=host.channel_send.send)
+    host.channel_send.lookup = Mock(wraps=host.channel_send.lookup)
+    with _client(host, operator) as client:
+        rows = {item["customer_id"]: item for item in client.get("/api/v1/deliveries").json()["items"]}
+        assert {m: item["state"] for m, item in rows.items()} == {MEMBER_A: "accepted", MEMBER_B: "unknown"}
+        row = rows[MEMBER_B]
+        path = f"/api/v1/deliveries/{row['id']}/reconciliation"
+        headers = {"Idempotency-Key": "lookup-original", "If-Match": f'"{row["version"]}"'}
+        response = client.post(path, headers=headers, json={"reason_code": "check"})
+        assert response.status_code == 202
+        assert response.json()["provider_message_ref"] == "original-messaging-reference"
+        replay = client.post(path, headers=headers, json={"reason_code": "check"})
+        assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == response.json()
+        assert client.post(path, headers=headers, json={"reason_code": "changed"}).status_code == 409
+    host.clock.advance(30)
+    host.dispatch_worker(environment="test").run_once("recovered", TENANT)
+    host.channel_send.lookup.assert_called_once_with("legendflow", key)
+    host.channel_send.send.assert_not_called()
+    host.entitlements.set(TENANT, replace(second_right, state="revoked"))
+    with _client(host, member_a) as client:
+        assert client.get("/api/v1/deliveries").status_code == 403
+        assert len(client.get("/api/v1/member/feed").json()["items"]) == 1
+    with _client(host, member_b) as client:
+        assert client.get("/api/v1/member/feed", params={"customer_id": MEMBER_A}).json()["items"] == []
+    publisher = host.outbox_publisher(environment="test")
+    assert publisher.run_once("events", tenant_id=TENANT).processed == 5
+    assert publisher.run_once("again", tenant_id=TENANT).processed == 0
+    assert sorted(e["sequence_no"] for e in host.publisher.envelopes.values()) == [1, 1, 2, 2, 3]
+
+
+def test_host_rejects_implicit_fakes_and_fails_closed_after_disconnect(pg, operator):
+    from modules.legendflow_delivery.repository import InMemoryRepository
+    from workers.tasks.legendflow_delivery.tasks import LocalEventBus
+
+    host = replace(_host(pg.dsn), publisher=LocalEventBus())
+    for build in (host.service, host.consumer, host.dispatch_worker, host.outbox_publisher):
+        with pytest.raises(RuntimeError):
+            build()
+    with pytest.raises(RuntimeError):
+        replace(host, repository=InMemoryRepository()).service(environment="test")
+    with _client(host, operator) as client:
+        assert client.get("/api/v1/deliveries").status_code == 200
+        with psycopg.connect(pg.superuser_dsn, dbname="template1", autocommit=True) as admin:
+            admin.execute(sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS false").format(
+                sql.Identifier(pg.db.info.dbname)))
+        response = client.get("/api/v1/deliveries")
+        assert response.status_code == 503
+        assert pg.dsn not in response.text
+        with pytest.raises(RuntimeError):
+            configured_repository(pg.dsn)
+        with pytest.raises(DependencyUnavailableError):
+            host.dispatch_worker(environment="test").run_once("worker", TENANT)
+
+
+def test_version_race_with_distinct_keys_rejects_one_writer(pg, operator):
+    host = _host(pg.dsn)
+    service = host.service(environment="test")
+    service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id=str(uuid4()))
+    row, = service.list_deliveries(operator).data["items"]
+    barrier = threading.Barrier(2)
+
+    def call(index):
+        worker = _host(pg.dsn)
+        lookup = worker.channel_send.lookup
+
+        def simultaneous(*args):
+            barrier.wait(timeout=10)
+            return lookup(*args)
+
+        worker.channel_send.lookup = simultaneous
+        try:
+            return worker.service(environment="test").reconcile_delivery(
+                operator, row["id"], {"reason_code": "race"}, expected_version=row["version"],
+                idempotency_key=f"distinct-race-{index}",
+            ).status
+        except StaleVersionError as error:
+            return error.status
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(call, range(2))) == [202, 412]
+    assert _counts(pg)["delivery.attempt"] == _counts(pg)["core.idempotency_record"] == 1
+
+
+@pytest.mark.parametrize("cause", ["withdrawal", "revocation", "unreadable", "different_version", "contract_ended"])
+def test_restart_refuses_stale_authority(pg, cause):
+    from unittest.mock import Mock
+    from test_contract_worker_http import _envelope
+
+    first = _host(pg.dsn)
+    consumer = first.consumer(environment="test")
+    assert consumer.consume(_created()).status == "applied"
+    if cause == "withdrawal":
+        assert consumer.consume(_envelope("publication.withdrawn", "publication", PUBLICATION_X, {
+            "publication_id": PUBLICATION_X, "withdrawal_record_id": str(uuid4()),
+            "effective_at": wire_time(NOW), "notify_recipients": True,
+        }, sequence_no=2, event_id=str(uuid4()))).status == "applied"
+    if cause == "contract_ended":
+        contract = str(uuid4())
+        assert consumer.consume(_envelope("entitlement.changed", "entitlement", ENTITLEMENT_A1, {
+            "entitlement_id": ENTITLEMENT_A1, "customer_id": MEMBER_A, "contract_id": contract,
+            "state": "active", "decision_id": str(uuid4()), "valid_until": "2027-01-01T00:00:00Z",
+        }, producer="M02", event_id=str(uuid4()))).status == "applied"
+        assert consumer.consume(_envelope("contract.terminated", "contract", contract, {
+            "contract_id": contract, "customer_id": MEMBER_A, "terminated_at": wire_time(NOW),
+            "refund_evaluation_required": False,
+        }, producer="M02", event_id=str(uuid4()))).status == "applied"
+
+    host = _host(pg.dsn)
+    if cause == "revocation":
+        right = host.entitlements.current(TENANT, ENTITLEMENT_A1)
+        host.entitlements.set(TENANT, replace(right, state="revoked"))
+    elif cause == "unreadable":
+        host.publications.guard_report(TENANT, PUBLICATION_X, lambda *args: False)
+    elif cause == "different_version":
+        original = host.publications.get(TENANT, PUBLICATION_X)
+        host.publications.register(TENANT, replace(original, report_version_id=str(uuid4())))
+    host.channel_send.send = Mock(wraps=host.channel_send.send)
+    host.dispatch_worker(environment="test").run_once("after-restart", TENANT)
+    host.channel_send.send.assert_not_called()
+    assert pg.db.execute("SELECT status FROM delivery.message").fetchone()["status"] == "suppressed"
+
+
+def test_worker_crash_after_send_recovers_lease_by_lookup_only(pg):
+    from unittest.mock import Mock
+
+    host = _host(pg.dsn)
+    service = host.service(environment="test")
+    service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id=str(uuid4()))
+    job, = service.lease_jobs("lost", TENANT)
+    _break_commit(pg, "outbox")
+    host.channel_send.send = Mock(wraps=host.channel_send.send)
+    with pytest.raises(DependencyUnavailableError):
+        service.process_job("lost", TENANT, job.id)
+    host.channel_send.send.assert_called_once()
+    assert pg.db.execute("SELECT is_called FROM delivery.failure_probe").fetchone()["is_called"]
+    pg.db.execute("DROP TRIGGER fail_commit ON core.outbox")
+    assert _counts(pg)["delivery.attempt"] == 0
+
+    host = _host(pg.dsn)
+    host.clock.advance(60)
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    host.channel_send.seed_accepted(key, "before-crash")
+    host.channel_send.send = Mock(wraps=host.channel_send.send)
+    host.channel_send.lookup = Mock(wraps=host.channel_send.lookup)
+    result = host.dispatch_worker(environment="test").run_once("restart", TENANT)
+    assert result.accepted == 1
+    host.channel_send.lookup.assert_called_once_with("legendflow", key)
+    host.channel_send.send.assert_not_called()
+    assert pg.db.execute("SELECT provider_message_ref FROM delivery.message").fetchone()["provider_message_ref"] == "before-crash"
