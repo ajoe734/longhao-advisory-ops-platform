@@ -84,8 +84,15 @@ class PostgresRepository:
                     raise _unavailable()
                 db.execute("SET LOCAL ROLE longhao_m14")
                 db.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
+                # Active RLS alone also describes a policy for the wrong role.
+                # A hidden ledger must never look like a new case at version zero.
                 if not db.execute("""
                     SELECT count(*) = 5 AND bool_and(relforcerowsecurity AND row_security_active(oid))
+                      AND (SELECT count(*) = 1 AND bool_and(
+                              polcmd='*' AND polpermissive AND polroles=ARRAY['longhao_m14'::regrole]::oid[]
+                              AND pg_get_expr(polqual,polrelid)='(tenant_id = core.current_tenant_id())'
+                              AND pg_get_expr(polwithcheck,polrelid)='(tenant_id = core.current_tenant_id())')
+                           FROM pg_policy WHERE polrelid='recovery.governance_revision'::regclass)
                     FROM pg_class WHERE oid IN (
                         'recovery.governance_revision'::regclass, 'core.actor'::regclass,
                         'core.idempotency_record'::regclass, 'core.audit_event'::regclass, 'core.outbox'::regclass)

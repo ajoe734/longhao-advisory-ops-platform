@@ -266,6 +266,27 @@ def _postgres(config, originals, version, socket):
     return saved
 
 
+def _historical_privacy(config, originals, socket):
+    cases = Cases(originals)
+    root, uid, name, _, body = cases.cases[1]
+    cases.versions[uid] = 2
+    path = f"{root}/{uid}"
+    with persistent(config, cases, socket) as client:
+        view = client.get(path, headers=auth(name))
+        assert view.status_code == 200 and view.json()["version"] == 2
+        original = post(client, path, auth(name), body)
+        assert original.status_code == 200 and original.headers["idempotency-replayed"] == "true"
+        assert client.get(path, headers=auth(name)).json() == view.json()
+        return original.json()
+
+
+def evidence(db):
+    # Retain raw JSON text, including receipt expiry at infinity, and all audit outcomes.
+    return {name: db.execute(sql.SQL("SELECT to_jsonb(t)::text FROM {} t ORDER BY 1").format(
+                sql.Identifier(*name.split(".")))).fetchall()
+            for name in ("recovery.governance_revision", "core.idempotency_record", "core.audit_event", "core.outbox")}
+
+
 def test_postgres_restart_and_authority(cluster, proposal_config):
     socket, db = cluster
     cases = Cases()
@@ -334,6 +355,10 @@ def test_postgres_restart_and_authority(cluster, proposal_config):
         denied(post(client, path, auth(name), body))
         assert counts(db) == (4,) * 4
 
+    before = evidence(db)
+    assert process(_historical_privacy, proposal_config, cases.originals, socket) == first[uid][0]
+    assert evidence(db) == before
+
 
 def test_tenant_isolation_and_database_role(cluster, proposal_config):
     socket, db = cluster
@@ -371,14 +396,25 @@ def test_tenant_isolation_and_database_role(cluster, proposal_config):
     assert counts(db) == (2,) * 4
 
 
-def test_force_rls_required(cluster, proposal_config):
+@pytest.mark.parametrize("drift", [
+    "ALTER TABLE recovery.governance_revision NO FORCE ROW LEVEL SECURITY",
+    "ALTER POLICY tenant_isolation ON recovery.governance_revision TO PUBLIC",
+    "ALTER POLICY tenant_isolation ON recovery.governance_revision TO longhao_m10",
+    "ALTER POLICY tenant_isolation ON recovery.governance_revision WITH CHECK (true)",
+])
+def test_force_rls_and_tenant_policy_required(cluster, proposal_config, drift):
     socket, db = cluster
     cases = Cases()
     root, uid, name, _, body = cases.cases[1]
-    db.execute("ALTER TABLE recovery.governance_revision NO FORCE ROW LEVEL SECURITY")
     with persistent(proposal_config, cases, socket) as client:
-        unavailable(post(client, f"{root}/{uid}", auth(name), body))
-    assert counts(db) == (0,) * 4
+        path = f"{root}/{uid}"
+        assert post(client, path, auth(name), body).status_code == 200
+        cases.versions[uid] = 1
+        before = evidence(db)
+        db.execute(drift)
+        unavailable(client.get(path, headers=auth(name)))
+        unavailable(post(client, path, auth(name), body))
+        assert evidence(db) == before
 
 
 def test_competing_connections(cluster, proposal_config):
