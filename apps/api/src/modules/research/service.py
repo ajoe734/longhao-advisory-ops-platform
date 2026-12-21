@@ -17,7 +17,7 @@ from modules.publication.domain import ActorContext as PublicationActorContext
 from modules.publication.domain import DomainError as PublicationDomainError
 
 from modules.pantheon_intake.domain import external_ref_key
-from modules.decision.research import MEMBER_REVIEW_SCOPE
+from modules.decision.research import MEMBER_REVIEW_SCOPE, SHARED_DISTRIBUTION_SCOPE
 from modules.report_signature.ports import FakeCandidateLineage, FakeReviewCaseDirectory, ObjectAssetPort
 from .artifacts import check_file, compare, evidence, metadata, save_file, shared_asset
 
@@ -110,7 +110,10 @@ class ResearchWorkbench:
         if not (signature or professional or compliance or ("analyst" in roles and case.assignee_id == actor)):
             raise self._not_found()
         candidate = self._binding("M05").repository.read(lambda state: state.candidates.get((tenant, case.candidate_id)))
-        if candidate is None:
+        if (candidate is None or (candidate.artifact_ref.get("kind") == "report" and (
+                candidate.license_scope_ref != SHARED_DISTRIBUTION_SCOPE or not candidate.customer_distribution_allowed
+                or candidate.tenant_id != tenant or case.tenant_id != tenant or case.id != case_id
+                or candidate.id != case.candidate_id or candidate.review_case_id != case.id))):
             raise self._not_found()
         port: DecisionReadPort | None = self.world.service("M05", "decision_research_read")
         license_scope = candidate.license_scope_ref
@@ -329,7 +332,7 @@ class ResearchWorkbench:
         if "analyst" not in principal.roles or case.assignee_id != str(principal.actor_id):
             raise PlatformError(403, "RESEARCH_AUTHOR_REQUIRED", "請由案件指派的分析師確認。")
         if (scope.customer_id or candidate.producer != "pantheon" or candidate.data_scope != "research_only"
-                or not candidate.customer_distribution_allowed or candidate.license_scope_ref != "customer_distribution_licensed"):
+                or not candidate.customer_distribution_allowed or candidate.license_scope_ref != SHARED_DISTRIBUTION_SCOPE):
             raise PlatformError(403, "RESEARCH_LICENSE_REQUIRED", "缺少可採用的原稿授權，請回來源核對。")
         if (not self._editable(scope) or candidate.superseded_by_candidate_id or candidate.validation_failure_codes
                 or case.current_report_version_id or case.tenant_id != tenant or candidate.tenant_id != tenant
@@ -430,8 +433,8 @@ class ResearchWorkbench:
 
     def _version(self, version, assets, reviews):
         file = assets.get(version.report_asset_id)
-        summary = next((
-            note["summary"] for asset_id in version.evidence_snapshot_asset_ids
+        provenance = next((
+            note for asset_id in version.evidence_snapshot_asset_ids
             if (note := self._note(asset_id, PROVENANCE)) is not None
         ), None)
         return {

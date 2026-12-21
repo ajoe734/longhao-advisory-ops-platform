@@ -3,8 +3,8 @@ import type { FormEvent } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { ResearchApi, ResearchProblem } from "./api";
-import type { Disposition, PublicationScope, Review, ReviewType, Revision, Snapshot, Upload, Workspace } from "./api";
-import { dispositionLabels, errorText, reviewLabels } from "./view";
+import type { Adoption, Disposition, PublicationScope, Review, ReviewType, Revision, Snapshot, Upload, Workspace } from "./api";
+import { dispositionLabels, errorText, reviewLabels, time } from "./view";
 
 const reviewChecklist: Record<keyof Review["checklist"], string> = {
   source_confirmed: "核對來源、決策與適用範圍",
@@ -57,9 +57,85 @@ function signalOf(version?: Revision) {
   return version?.channel_texts.find((row) => row.channel === "legendflow")?.body ?? "";
 }
 
-export function UploadForm({ api, workspace, etag, onChanged, comparison, baseId = workspace.report?.current_version_id }: {
+function reportMetadata(data: FormData) {
+  return {
+    title: String(data.get("title") ?? "").trim(),
+    instrument: {
+      market: String(data.get("market") ?? "").trim(),
+      instrument_code: String(data.get("instrument_code") ?? "").trim(),
+      instrument_type: String(data.get("instrument_type") ?? ""),
+    },
+  };
+}
+
+function ReportFields({ decision, adopting = false }: { decision: Workspace["decision"]; adopting?: boolean }) {
+  return <div className="research-form-row">
+    <label>報告標題<input name="title" required maxLength={200} /></label>
+    <label>市場<input name="market" required maxLength={40}
+      defaultValue={decision?.instrument.market ?? ""} readOnly={!!decision} /></label>
+    <label>標的<input name="instrument_code" required maxLength={40}
+      defaultValue={decision?.instrument.instrument_code ?? ""} readOnly={!!decision} /></label>
+    <label>類型<select name="instrument_type" required>
+      {adopting && <option value="">請選擇</option>}
+      <option value="equity">股票</option><option value="etf">ETF</option><option value="fund">基金</option>
+      <option value="bond">債券</option><option value="other_approved">其他已核准類型</option>
+    </select></label>
+  </div>;
+}
+
+export function AdoptSourceForm({ api, source, decision, etag, onChanged, onLock }: {
+  api: ResearchApi; source: NonNullable<Workspace["adoption"]>; decision: Workspace["decision"];
+  etag: string; onChanged: (text: string) => void; onLock: (locked: boolean) => void;
+}) {
+  const command = useCommand((body: Adoption, key: string) => api.adopt(body, etag, key), onChanged, (error) => {
+    onLock(false);
+    if ([401, 403, 404, 409, 412].includes(error.status)) onChanged(errorText(error));
+  });
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (command.busy || command.retry) return;
+    const data = new FormData(event.currentTarget);
+    onLock(true);
+    void command.send({
+      ...reportMetadata(data), source_digest: source.digest,
+      signal_text: String(data.get("signal_text") ?? "").trim(),
+      risks: String(data.get("risks") ?? "").trim(), audience: String(data.get("audience") ?? "").trim(),
+      source_confirmed: data.has("source_confirmed"), recommendation_confirmed: data.has("recommendation_confirmed"),
+      risks_confirmed: data.has("risks_confirmed"), audience_confirmed: data.has("audience_confirmed"),
+    }, idempotencyKey("research-adopt"), "已採用原稿建立首版，請交由另一位人員覆核。");
+  }
+  return <section className="panel">
+    <h3>直接採用原稿</h3>
+    <p>{source.artifact.external_id} · v{source.artifact.version} · 資料可用於 {time(source.available_at)}
+      {" · "}原稿建立於 {time(source.created_at)} · 授權 {source.license}</p>
+    <details><summary>來源附件（{source.attachments.length}）</summary>
+      <ul>{source.attachments.map(({ id, ref }) => <li key={id + ref.external_id}>
+        {ref.external_id} · <code>{ref.checksum_sha256}</code>
+      </li>)}</ul>
+    </details>
+    <form onSubmit={submit}>
+      <fieldset className="research-form" disabled={command.busy || !!command.retry}>
+        <legend>保留原文建立草稿，覆核後仍須由合格本人確認簽署</legend>
+        <ReportFields decision={decision} adopting />
+        <label>對客建議草案<textarea name="signal_text" required maxLength={12000} /></label>
+        <label>主要風險<input name="risks" required maxLength={200} /></label>
+        <label>適用受眾<input name="audience" required maxLength={200} /></label>
+        <label><input type="checkbox" name="source_confirmed" required />我已確認本版原稿、附件與時點有效</label>
+        <label><input type="checkbox" name="recommendation_confirmed" required />原稿支持本次建議</label>
+        <label><input type="checkbox" name="risks_confirmed" required />我已核對風險揭露</label>
+        <label><input type="checkbox" name="audience_confirmed" required />我已確認受眾範圍</label>
+        <button type="submit">採用此來源版本</button>
+      </fieldset>
+    </form>
+    {command.error && <p role="alert">{command.error}</p>}
+    {command.busy && <p role="status">正在確認首版…</p>}
+    {command.retry && <button type="button" disabled={command.busy} onClick={command.retry}>查回原筆採用結果（未建立時依原條件重送）</button>}
+  </section>;
+}
+
+export function UploadForm({ api, workspace, etag, onChanged, comparison, discard, baseId = workspace.report?.current_version_id }: {
   api: ResearchApi; workspace: Workspace; etag: string; onChanged: (text: string) => void;
-  baseId?: string | null;
+  baseId?: string | null; discard?: () => void;
   comparison?: { current: Snapshot | null; reload: (assetId: string) => void; accept: (snapshot: Snapshot) => void };
 }) {
   // The workspace at the start of editing stays pinned until explicit reconfirmation.
@@ -108,12 +184,7 @@ export function UploadForm({ api, workspace, etag, onChanged, comparison, baseId
       signal_text: String(data.get("signal_text") ?? "").trim(),
       ...(base ? { base_version_id: base.id } : {}),
       ...(!workspace.report ? {
-        title: String(data.get("title") ?? "").trim(),
-        instrument: {
-          market: String(data.get("market") ?? "").trim(),
-          instrument_code: String(data.get("instrument_code") ?? "").trim(),
-          instrument_type: String(data.get("instrument_type") ?? ""),
-        },
+        ...reportMetadata(data),
       } : {}),
     }, idempotencyKey("research-upload"), "已建立新版草案，可由另一位人員覆核。");
   }
@@ -144,17 +215,7 @@ export function UploadForm({ api, workspace, etag, onChanged, comparison, baseId
     <form onSubmit={(event) => void onSubmit(event)} onChange={() => { if (!stale) upload.clear(); }}>
       <fieldset className="research-form" disabled={blocked}>
         <legend>基底 {base ? `v${base.version_number}` : "原稿"} ／ 目前 {latest ? `v${latest.version_number}` : "原稿"}</legend>
-        {!workspace.report && <div className="research-form-row">
-          <label>報告標題<input name="title" required maxLength={200} /></label>
-          <label>市場<input name="market" required maxLength={40}
-            defaultValue={decision?.instrument.market ?? ""} readOnly={!!decision} /></label>
-          <label>標的<input name="instrument_code" required maxLength={40}
-            defaultValue={decision?.instrument.instrument_code ?? ""} readOnly={!!decision} /></label>
-          <label>類型<select name="instrument_type">
-            <option value="equity">股票</option><option value="etf">ETF</option><option value="fund">基金</option>
-            <option value="bond">債券</option><option value="other_approved">其他已核准類型</option>
-          </select></label>
-        </div>}
+        {!workspace.report && <ReportFields decision={decision} />}
         <label>編修文件<input name="file" type="file" accept=".txt,.md,.csv" required
           aria-invalid={fileError ? true : undefined} aria-describedby={fileError ? fileErrorId : undefined}
           onChange={() => setFileError("")} /></label>
@@ -165,6 +226,7 @@ export function UploadForm({ api, workspace, etag, onChanged, comparison, baseId
         <button type="submit">上傳並建立新版本</button>
       </fieldset>
     </form>
+    {discard && !stale && <button type="button" disabled={blocked} onClick={discard}>捨棄編修並返回原稿</button>}
     {unchanged && !stale && <>
       <p role="status">無實質變更。文件與對客訊號都與原稿一致，未建立新版。</p>
       <button type="button" onClick={() => onChanged("已返回原稿，可直接審查。")}>返回原稿</button>
