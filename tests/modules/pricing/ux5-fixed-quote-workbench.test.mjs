@@ -553,3 +553,38 @@ test("request and recheck reject cross-quote, forged ETag, invalid number and no
   assert.equal(ui.calls.length, 8);
   assert.equal(ui.posts().length, 0);
 });
+
+test("known unavailable authority: explicit recovery requires exact latest read and keeps original request", async t => {
+  const ui = await mount(t, checker, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"),
+    internal(), written("awaiting_customer"));
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  assert.ok(!ui.button("核准此版"));
+  await ui.click("查詢原筆");
+  assert.equal(ui.posts().length, 1);
+  await ui.click("核准此版");
+  assert.deepEqual(ui.posts()[0], ui.posts()[1]);
+  assert.equal(ui.confirmations.length, 2);
+  assert.match(ui.text(), /待客戶決定/);
+});
+
+test("a different decision in a successful response needs verification, never infers consent", async t => {
+  const ui = await mount(t, checker, internal(), written("accepted"));
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  assert.match(ui.text(), /結果未知/);
+  assert.doesNotMatch(ui.text(), /收到接受回執/);
+  assert.equal(ui.posts().length, 1);
+});
+
+test("latest version cannot regress to re-enable a stale grant, even after a historical read", async t => {
+  const ui = await mount(t, checker, internal({ version: 5, review: "approve" }),
+    internal({ version: 3 }), internal());
+  await ui.click("讀取最新報價");
+  await changeVersion(ui, "3");
+  await ui.click("查閱歷史版");
+  await ui.click("讀取最新報價");
+  assert.ok(!ui.button("核准此版"));
+  assert.match(ui.text(), /重新檢視/);
+  assert.equal(ui.posts().length, 0);
+});
