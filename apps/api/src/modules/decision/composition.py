@@ -15,18 +15,14 @@ There is no SQLite or in-memory fallback: a missing or wrong-typed
 repository, a missing adapter, or a repository construction failure all
 raise before any router is mounted.
 
-Decision has no ``plugin.py``/manifest slot of its own yet -- its synthetic
-wiring today is reached from
-``apps/api/src/modules/pantheon_intake/plugin.py``'s ``register`` (it calls
-``modules.decision.synthetic.register`` when a synthetic world exists). Mounting this host
-in a real deployment is a follow-up integration at that same call site (or a
-future decision-owned plugin module); this module only provides the
-assembly, proven end to end by test through the existing ``create_router``.
+Supply ``runtime.decision_host`` before discovery. The M05 plugin mounts its
+router alongside candidate and catalogue routes with the same signed ingress.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction
 from typing import Any, Callable
 
 from longhao_platform.app import PlatformRuntime
@@ -39,11 +35,20 @@ from .postgres_repository import PostgresDecisionRepository
 from .service import DecisionCase, DecisionInbox
 
 
+def _synchronous(callback: Any) -> bool:
+    # The adapter boundary calls verify() synchronously and relies on it raising
+    # on rejection. Returning a coroutine or generator would skip verification.
+    return callable(callback) and not isinstance(callback, type) and not any(
+        iscoroutinefunction(fn) or isasyncgenfunction(fn) or isgeneratorfunction(fn)
+        for fn in (callback, callback.__call__)
+    )
+
+
 def require_trusted(port: Any, *methods: str) -> None:
-    if getattr(port, "is_fake", None) is not False or not all(
-        callable(getattr(port, method, None)) for method in methods
+    if isinstance(port, type) or getattr(port, "is_fake", None) is not False or not all(
+        _synchronous(getattr(port, method, None)) for method in methods
     ):
-        raise RuntimeError("UC-05 requires an explicitly trusted adapter")
+        raise RuntimeError("M05 requires an explicitly trusted synchronous adapter")
 
 
 @dataclass(frozen=True)
@@ -69,6 +74,8 @@ class DecisionHost:
         require_trusted(self.repository, "atomic", "read", "snapshot", "has_event")
         if type(self.intake) is not DecisionIntake:
             raise RuntimeError("UC-05 requires the real DecisionIntake, not a stand-in")
+        if not _synchronous(self.clock):
+            raise RuntimeError("UC-05 requires a synchronous clock")
         require_trusted(self.verifier, "verify")
         # DecisionIntake accepts the same ports in synthetic mode. Check
         # the actual dependencies it will use, not a second host-side list.
@@ -76,7 +83,7 @@ class DecisionHost:
         require_trusted(self.intake._member_lookup, "lookup")
         for callback in (self.intake._evidence_exists, self.find_research, self.handoff,
                          self.eligible_analysts, self.assign):
-            if not callable(callback):
+            if not _synchronous(callback):
                 raise RuntimeError("UC-05 requires explicit evidence and research callables")
             require_trusted(getattr(callback, "__self__", callback))
 
@@ -88,10 +95,5 @@ class DecisionHost:
         )
 
     def router(self, runtime: PlatformRuntime) -> Any:
-        """Build a fresh inbox and mount it through the existing ``create_router``.
-
-        The caller still owns ``runtime.include_router(...)``; this only
-        proves the trusted host produces a router through the unmodified,
-        already-reviewed HTTP boundary.
-        """
+        """Build the validated router. M05 owns registration on the runtime."""
         return create_router(runtime, self.inbox(), self.verifier, self.tenant_id)
