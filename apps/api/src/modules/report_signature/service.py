@@ -540,41 +540,13 @@ class ReportSignatureService:
             return self._signable_version(state, context, report_version_id, expected_version)
 
         version = self.repository.read(target)
-        qualification = "unknown"
-        if self.eligibility is not None and self.qualifications is not None:
-            try:
-                credential = self.qualifications.verify(context.tenant_id, context.actor_id, credential_id)
-            except ForbiddenError:
-                qualification = "invalid"
-            except Exception:
-                # Never expose registry errors or infer eligibility from an outage.
-                qualification = "unknown"
-            else:
-                if (isinstance(credential, QualifiedCredential) and isinstance(credential.expires_at, datetime)
-                        and credential.expires_at.utcoffset() is not None):
-                    if (credential.signer_id, credential.credential_id, credential.scope) != (
-                        context.actor_id, credential_id, "analyst_report",
-                    ) or credential.expires_at <= self._clock():
-                        qualification = "invalid"
-                    else:
-                        qualification = "valid"
+        status = self._preview_qualification(context, version, credential_id)
 
         def result(state: StoreState) -> ServiceResponse:
             # Registry I/O may span a version change or a grant revocation.
             current = target(state)
             if current != version:
                 raise ConflictError("content has changed since freeze", code="content_changed_since_freeze")
-            status = qualification
-            if status == "valid":
-                try:
-                    denial = self._signing_denial(state, current, context.actor_id, credential_id, self._clock())
-                except Exception:
-                    status = "unknown"
-                else:
-                    if self.eligibility is None:
-                        status = "unknown"
-                    elif denial is not None or credential.expires_at <= self._clock():
-                        status = "invalid"
             return ServiceResponse({
                 "qualification": status, "actor_id": context.actor_id, "credential_id": credential_id,
                 "tenant_id": current.tenant_id, "report_id": current.report_id, "report_version_id": current.id,
@@ -589,6 +561,35 @@ class ReportSignatureService:
             }, etag=self._etag(current.version))
 
         return self.repository.read(result)
+
+    def _preview_qualification(self, context: ActorContext, version: ReportVersion, credential_id: str) -> str:
+        if self.eligibility is None or self.qualifications is None:
+            return "unknown"
+        try:
+            credential = self.qualifications.verify(context.tenant_id, context.actor_id, credential_id)
+        except ForbiddenError:
+            return "invalid"
+        except Exception:
+            # The port may be unavailable. Never expose provider details.
+            return "unknown"
+        if (not isinstance(credential, QualifiedCredential) or not isinstance(credential.expires_at, datetime)
+                or credential.expires_at.utcoffset() is None):
+            return "unknown"
+        if (credential.signer_id, credential.credential_id, credential.scope) != (
+            context.actor_id, credential_id, "analyst_report",
+        ):
+            return "invalid"
+        try:
+            denial = self.repository.read(lambda state: self._signing_denial(
+                state, version, context.actor_id, credential_id, self._clock(),
+            ))
+        except Exception:
+            return "unknown"
+        if self.eligibility is None:
+            return "unknown"
+        if denial is not None or credential.expires_at <= self._clock():
+            return "invalid"
+        return "valid"
 
     def request_analyst_signature(
         self,

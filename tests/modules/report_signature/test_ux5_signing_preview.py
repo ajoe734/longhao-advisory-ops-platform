@@ -67,3 +67,88 @@ def test_preview_exact_evidence_without_writes(preview):
         TENANT, SIGNER, version["id"], ("TWSE:2330",), CREDENTIAL_ID, "analyst_report", "research_confidential")
     assert service.repository.snapshot() == before
     assert not service.signature_provider._sessions
+
+
+def test_authentication_scope_and_preconditions(preview):
+    post, _, service = preview
+    service.qualifications.verify = Mock(wraps=service.qualifications.verify)
+    assert post("anonymous").status_code == 401
+    assert post("service").status_code == 401
+    assert post("analyst").status_code == 403
+    assert post("tenant").status_code == 404
+    assert post(tenant_id=TENANT, actor_id=SIGNER).status_code == 422
+    assert post(credential_id="nonempty").status_code == 422
+    assert post(tag=None).status_code == 428
+    assert post(tag='W/"4"').status_code == 422
+    assert post(tag='"3"').status_code == 412
+    service.report_access = Mock(side_effect=NotFoundError("hidden"))
+    assert post().status_code == 404
+    assert service.report_access.call_args.args[1] == "request_analyst_signature"
+    service.qualifications.verify.assert_not_called()
+    service.eligibility.signing_denial.assert_not_called()
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("expired", "invalid"), ("other", "invalid"), ("wrong_subject", "invalid"),
+    ("conflict", "invalid"), ("missing_policy", "unknown"), ("registry_failure", "unknown"),
+    ("policy_failure", "unknown"), ("malformed", "unknown"),
+])
+def test_live_authorities(preview, case, expected):
+    post, _, service = preview
+    registry = service.qualifications
+    credential = registry.verify(TENANT, SIGNER, CREDENTIAL_ID)
+    if case == "expired":
+        registry.register(TENANT, SIGNER, CREDENTIAL_ID, replace(credential, expires_at=credential.expires_at.replace(year=2000)))
+    if case == "wrong_subject":
+        registry.verify = Mock(return_value=replace(credential, signer_id=OTHER_TENANT))
+    if case == "missing_policy":
+        service.eligibility = None
+    if case == "conflict":
+        service.eligibility.signing_denial.return_value = "PEOPLE_INSTRUMENT_CONFLICT"
+    if case == "registry_failure":
+        registry.verify = Mock(side_effect=DependencyUnavailableError("private error"))
+    if case == "policy_failure":
+        service.eligibility.signing_denial.side_effect = TimeoutError("private error")
+    if case == "malformed":
+        registry.verify = Mock(return_value=None)
+    before = service.repository.snapshot()
+    response = post("other" if case == "other" else "signer")
+    assert response.status_code == 200 and response.json()["qualification"] == expected
+    assert "private error" not in response.text and "subject:" not in response.text
+    assert service.repository.snapshot() == before and not service.signature_provider._sessions
+
+
+@pytest.mark.parametrize("change", ["version", "superseded", "access"])
+def test_change_during_lookup(preview, change):
+    post, version, service = preview
+    verify = service.qualifications.verify
+
+    def lookup(*args):
+        state = service.repository.snapshot()
+        row = state.versions[TENANT, version["id"]]
+        if change == "version":
+            row.version += 1
+        elif change == "superseded":
+            state.superseded_candidates.add((TENANT, row.source_candidate_id))
+        else:
+            service.report_access = Mock(side_effect=NotFoundError("revoked"))
+        service.repository.replace_for_test(state)
+        return verify(*args)
+
+    service.qualifications.verify = lookup
+    response = post()
+    assert response.status_code == {"version": 412, "superseded": 409, "access": 404}[change]
+    assert "qualification" not in response.json() and not service.signature_provider._sessions
+
+
+def test_command_rechecks_after_valid_preview(preview):
+    post, _, service = preview
+    assert post().json()["qualification"] == "valid"
+    assert post(tag='"3"', sign=True).status_code == 412
+    service.eligibility.signing_denial.return_value = "PEOPLE_INSTRUMENT_CONFLICT"
+    assert post(sign=True).status_code == 403
+    service.eligibility.signing_denial.return_value = None
+    service.qualifications._credentials.clear()
+    assert post(sign=True).status_code == 403
+    assert not service.signature_provider._sessions
+    assert not service.repository.snapshot().signature_requests
