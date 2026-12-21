@@ -2,8 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+import json
+from pathlib import Path
 from uuid import uuid4
 
+from jsonschema import Draft202012Validator, FormatChecker
 import pytest
 
 from modules.service_cases.annual_review import AnnualReviewObligation
@@ -14,6 +17,7 @@ from modules.service_cases.domain import (
 from modules.service_cases.fulfillment import INVESTMENT, ContractServiceReference, QualifiedHandler
 from modules.service_cases.http import M13Controller
 from modules.service_cases.service import ServiceCaseService
+from modules.service_cases.synthetic_costs import SyntheticFinanceCosts
 from modules.service_cases.synthetic_fulfillment import FakeServiceQualifications
 from tests.modules.service_cases.conftest import (
     CONTEXT_EVIDENCE, CUSTOMER_ID, INTERACTION_CONTENT_ASSET, NOTICE_EVIDENCE, NOW, OTHER_TENANT,
@@ -21,7 +25,6 @@ from tests.modules.service_cases.conftest import (
 )
 from tests.modules.service_cases.test_ux5_closure_evidence import _reported
 from tests.modules.service_cases.test_ux5_cost_composition import snapshot
-from modules.service_cases.synthetic_costs import SyntheticFinanceCosts
 from tests.modules.service_cases.test_ux5_service_costs import Contracts
 
 
@@ -69,6 +72,24 @@ def test_legacy_manual_control_with_new_key_does_not_duplicate(m13, agent):
     state = service.repository.snapshot()
     assert (len(state.cases), len(state.sla_events), len(state.outbox)) == (1, 1, 1)
     assert first.data["id"] == second.data["id"]
+
+
+def test_unclassified_historical_intake_cannot_be_silently_adopted(source, agent):
+    service, fact = source
+    authority = service.annual_review_source
+    service.annual_review_source = None
+    original = service.create_service_case(
+        agent, manual(fact.contract_id, fact.contract_service_id), idempotency_key="legacy-case",
+    )
+    before = service.repository.snapshot()
+    service.annual_review_source = authority
+    with pytest.raises(ConflictError) as error:
+        receive(service, relay(), event(fact))
+    assert error.value.code == "annual_review_unclassified"
+    after = service.repository.snapshot()
+    assert after == replace(before, audit_events=after.audit_events)
+    with pytest.raises(NotFoundError):
+        service.get_annual_review(agent, original.data["id"])
 
 
 def new_fact(tenant=TENANT, customer=CUSTOMER_ID):
@@ -243,6 +264,33 @@ def test_rollback_includes_case_index_inbox_and_receipt(source, monkeypatch):
             receive(service, caller, body)
     assert service.repository.snapshot() == before
     assert receive(service, caller, body).status == 201
+
+
+def test_authority_timeout_recovery_and_receipt_with_revoked_scope(source, monkeypatch):
+    service, fact = source
+    caller, body = relay(), event(fact)
+    controller = M13Controller(service)
+    headers = {"If-Match": '"3"', "Idempotency-Key": "original-unknown"}
+
+    def submit(actor):
+        return controller.handle("receive_annual_review_due", actor, raw_body=json.dumps(body).encode(), headers=headers)
+
+    def unavailable(*_):
+        raise TimeoutError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.annual_review_source, "lookup", unavailable)
+        failure = submit(caller)
+        assert failure.status == 503 and failure.body["retryable"]
+        assert not service.repository.snapshot().cases
+    first = submit(caller)
+    assert first.status == 201
+    before = service.repository.snapshot()
+    monkeypatch.setattr(service.annual_review_source, "lookup", unavailable)
+    assert submit(replace(caller, scopes=frozenset())).status == 403
+    replay = submit(caller)
+    assert replay.body == first.body and replay.headers["Idempotency-Replayed"] == "true"
+    assert service.repository.snapshot() == before
 
 
 class Availability:
@@ -530,6 +578,9 @@ def test_composed_m13_without_sales_inputs_and_zero_sales_effects(monkeypatch):
         assert [e.event_type for e in state.outbox.values()] == [
             "support.case_opened", "support.case_escalated", "support.service_fulfilled",
         ]
+        for emitted in state.outbox.values():
+            path = Path(__file__).resolve().parents[3] / "events" / "schemas" / f"{emitted.event_type}.v1.schema.json"
+            Draft202012Validator(json.loads(path.read_text()), format_checker=FormatChecker()).validate(emitted.envelope())
 
 
 def test_authoritative_date_correction_keeps_original_slot_and_cost_line(assigned, agent):
