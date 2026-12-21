@@ -17,12 +17,12 @@ from psycopg.types.json import Jsonb
 
 from .domain import (
     Application, ConflictError, Consent, Customer, DependencyUnavailableError,
-    ExternalIdentity, ForbiddenError, IdempotencyReceipt, Job, LegendFlowRegistration,
+    ExternalIdentity, ForbiddenError, Job, LegendFlowRegistration,
     MergeCase, OutboxEvent, RegistrationAttachment, RegistrationConsentVersion,
     RegistrationCorrectionRequest, StaleVersionError, canonical_hash, new_id,
     require_uuid, utc_now,
 )
-from .repository import ReceivedEvent, Scope, StoreState, T
+from .repository import CommandReceipt, ReceivedEvent, Scope, StoreState, T
 
 
 class ProtectionPort(Protocol):
@@ -122,10 +122,10 @@ class PostgresRepository:
             # Serialize even absent keys (first subject, receipt and correction).
             # READ COMMITTED acquires fresh snapshots *after* the lock wait.
             db.execute("SELECT pg_advisory_xact_lock(hashtextextended('M01:' || %s, 0))", (tenant,))
-            if not db.execute("SELECT 1 FROM core.actor WHERE tenant_id=%s AND id=%s AND enabled FOR SHARE",
-                              (tenant, actor)).fetchone():
+            if not db.execute("SELECT 1 FROM core.actor WHERE tenant_id=%s AND id=%s AND actor_type=%s AND enabled FOR SHARE",
+                              (tenant, actor, scope.actor_type)).fetchone():
                 raise ForbiddenError("M01 actor is unavailable")
-            state = _UnitOfWork(db, self, Scope(tenant, actor))
+            state = _UnitOfWork(db, self, Scope(tenant, actor, scope.actor_type))
             result = callback(state)
             state.flush()
         return result
@@ -201,7 +201,15 @@ class _UnitOfWork(StoreState):
         def rows(query, decode, keys="id"):
             return _Rows(db, self.tenant, query, keys, decode)
 
-        self.customers = rows("SELECT * FROM customer.customer", self._customer)
+        self.customers = rows("""
+            SELECT c.*,
+                ARRAY(SELECT contact_hmac FROM customer.contact_lookup l
+                      WHERE l.tenant_id=c.tenant_id AND l.customer_id=c.id AND l.revoked_at IS NULL) AS contacts,
+                ARRAY(SELECT t.source_ref FROM customer.application_touch t
+                      JOIN customer.application a ON a.tenant_id=t.tenant_id AND a.id=t.application_id
+                      WHERE a.tenant_id=c.tenant_id AND a.customer_id=c.id ORDER BY t.created_at,t.ordinal,t.id) AS touches
+            FROM customer.customer c
+        """, self._customer)
         self.identities = rows("""SELECT *, subject_hmac AS subject_hash, proof_asset_id AS proof_ref
                                   FROM customer.external_identity""", lambda r: _model(ExternalIdentity, r))
         self.identity_index = rows("SELECT * FROM customer.external_identity", lambda r: r["id"],
@@ -255,14 +263,13 @@ class _UnitOfWork(StoreState):
 
     def _customer(self, row):
         pii = self._unseal("customer:" + row["id"], row["pii_key_ref"], row["pii_ciphertext"])
-        contacts = self.db.execute("""SELECT contact_hmac FROM customer.contact_lookup
-                                      WHERE tenant_id=%s AND customer_id=%s AND revoked_at IS NULL""",
-                                   (self.tenant, row["id"]))
+        origin = row["original_marketing_source_ref"]
+        touches = [origin] if origin else []
+        touches.extend(row["touches"])
         return _model(Customer, row, display_name=pii["display_name"], masked_email=pii["masked_email"],
                       masked_phone=pii["masked_phone"], preferred_locale=row["locale"],
                       merged_into_customer_id=row["merged_into_id"],
-                      contact_lookup_hmacs={r["contact_hmac"] for r in contacts},
-                      acquisition_touches=[row["original_marketing_source_ref"]] if row["original_marketing_source_ref"] else [])
+                      contact_lookup_hmacs=set(row["contacts"]), acquisition_touches=touches)
 
     def _application(self, row):
         touches = self.db.execute("""SELECT source_ref FROM customer.application_touch
@@ -301,7 +308,18 @@ class _UnitOfWork(StoreState):
         data = self._unseal("receipt:" + row["id"], row["key_ref"], row["ciphertext"])
         _require(data["request_sha256"] == row["request_sha256"])
         error = ConflictError(**data["error"]) if data["error"] else None
-        return _model(IdempotencyReceipt, row, key=row["idempotency_key"], response_value=data["value"], error=error)
+        return _model(CommandReceipt, row, key=row["idempotency_key"], response_value=data["value"],
+                      aggregate_version=data["aggregate_version"], error=error)
+
+    def due_events(self, scope, now, limit):
+        _require(scope == self.scope)
+        locked = self.db.execute("""
+            SELECT event_id FROM core.outbox
+            WHERE tenant_id=%s AND producer='M01' AND status IN ('pending','retry','leased')
+              AND (available_at IS NULL OR available_at <= %s) AND (lease_until IS NULL OR lease_until <= %s)
+            ORDER BY emitted_at,sequence_no,event_id LIMIT %s FOR UPDATE SKIP LOCKED
+        """, (self.tenant, now, now, limit))
+        return [self.outbox[self.tenant, str(row["event_id"])] for row in locked]
 
     def next_sequence(self, tenant_id, aggregate_type, aggregate_id):
         _require(tenant_id == self.tenant)
@@ -478,6 +496,7 @@ class _UnitOfWork(StoreState):
             ))
             ref, ciphertext = self._seal("receipt:" + receipt_id, {
                 "value": receipt.response_value, "request_sha256": receipt.request_sha256,
+                "aggregate_version": receipt.aggregate_version,
                 "error": _columns(receipt.error, "detail code") if receipt.error else None,
             })
             self._insert("customer.command_response", dict(id=receipt_id, key_ref=ref, ciphertext=ciphertext))

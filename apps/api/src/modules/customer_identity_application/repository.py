@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
 from threading import RLock
 from typing import Any, Callable, Protocol, TypeVar
 
@@ -26,10 +28,16 @@ from .domain import (
 class Scope:
     tenant_id: str
     actor_id: str
+    actor_type: str = "service"
 
     @classmethod
     def of(cls, context: ActorContext) -> Scope:
-        return cls(context.tenant_id, context.actor_id)
+        return cls(context.tenant_id, context.actor_id, "service" if context.principal_type == "service" else "human")
+
+
+@dataclass
+class CommandReceipt(IdempotencyReceipt):
+    aggregate_version: int | None = None
 
 
 @dataclass
@@ -41,27 +49,36 @@ class ReceivedEvent(InboxReceipt):
 @dataclass
 class StoreState:
     # Proof metadata needed for new rows, not exposed on the wire.
-    assurance_levels: dict[tuple[str, str], str] = field(default_factory=dict)
-    contact_types: dict[tuple[str, str], str] = field(default_factory=dict)
-    customers: dict[tuple[str, str], Customer] = field(default_factory=dict)
-    identities: dict[tuple[str, str], ExternalIdentity] = field(default_factory=dict)
-    identity_index: dict[tuple[str, str, str], str] = field(default_factory=dict)
-    contact_index: dict[tuple[str, str], set[str]] = field(default_factory=dict)
-    applications: dict[tuple[str, str], Application] = field(default_factory=dict)
-    consents: dict[tuple[str, str], Consent] = field(default_factory=dict)
-    registrations: dict[tuple[str, str, int], LegendFlowRegistration] = field(default_factory=dict)
-    registration_events: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
-    registration_latest_versions: dict[tuple[str, str], int] = field(default_factory=dict)
-    correction_requests: dict[tuple[str, str], RegistrationCorrectionRequest] = field(default_factory=dict)
-    merge_cases: dict[tuple[str, str], MergeCase] = field(default_factory=dict)
-    aliases: dict[tuple[str, str], str] = field(default_factory=dict)
+    assurance_levels: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
+    contact_types: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
+    customers: MutableMapping[tuple[str, str], Customer] = field(default_factory=dict)
+    identities: MutableMapping[tuple[str, str], ExternalIdentity] = field(default_factory=dict)
+    identity_index: MutableMapping[tuple[str, str, str], str] = field(default_factory=dict)
+    contact_index: MutableMapping[tuple[str, str], set[str]] = field(default_factory=dict)
+    applications: MutableMapping[tuple[str, str], Application] = field(default_factory=dict)
+    consents: MutableMapping[tuple[str, str], Consent] = field(default_factory=dict)
+    registrations: MutableMapping[tuple[str, str, int], LegendFlowRegistration] = field(default_factory=dict)
+    registration_events: MutableMapping[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    registration_latest_versions: MutableMapping[tuple[str, str], int] = field(default_factory=dict)
+    correction_requests: MutableMapping[tuple[str, str], RegistrationCorrectionRequest] = field(default_factory=dict)
+    merge_cases: MutableMapping[tuple[str, str], MergeCase] = field(default_factory=dict)
+    aliases: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
     audit_events: list[AuditEvent] = field(default_factory=list)
-    outbox: dict[tuple[str, str], OutboxEvent] = field(default_factory=dict)
-    inbox: dict[tuple[str, str, str, str], InboxReceipt] = field(default_factory=dict)
-    idempotency: dict[tuple[str, str, str, str], IdempotencyReceipt] = field(default_factory=dict)
-    jobs: dict[tuple[str, str], Job] = field(default_factory=dict)
-    automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
-    automation_reviews: dict[tuple[str, str], Any] = field(default_factory=dict)
+    outbox: MutableMapping[tuple[str, str], OutboxEvent] = field(default_factory=dict)
+    inbox: MutableMapping[tuple[str, str, str, str], InboxReceipt] = field(default_factory=dict)
+    idempotency: MutableMapping[tuple[str, str, str, str], CommandReceipt] = field(default_factory=dict)
+    jobs: MutableMapping[tuple[str, str], Job] = field(default_factory=dict)
+    automation_runs: MutableMapping[tuple[str, str], Any] = field(default_factory=dict)
+    automation_reviews: MutableMapping[tuple[str, str], Any] = field(default_factory=dict)
+
+    def due_events(self, scope: Scope | None, now: datetime, limit: int) -> list[OutboxEvent]:
+        return sorted((
+            event for event in self.outbox.values()
+            if (scope is None or event.tenant_id == scope.tenant_id)
+            and event.status in {"pending", "retry", "leased"}
+            and (event.next_attempt_at is None or event.next_attempt_at <= now)
+            and (event.lease_until is None or event.lease_until <= now)
+        ), key=lambda event: (event.emitted_at, event.sequence_no, event.event_id))[:limit]
 
     def next_sequence(self, tenant_id: str, aggregate_type: str, aggregate_id: str) -> int:
         return 1 + max((

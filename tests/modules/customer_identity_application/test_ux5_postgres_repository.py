@@ -194,7 +194,7 @@ def test_process_restart_preserves_versions_and_exact_receipt(pg, operator):
                               media_type="application/pdf", state="readable")
     replay = _ingest(service, first)
     assert replay.idempotency_replayed and replay.data["event_id"] == first["event_id"]
-    assert replay.data["answers_version"] == "Q-1"
+    assert replay.data["answers_version"] == "Q-1" and replay.etag == '"1"'
     assert _counts(pg.db) == (1, 1, 1, 1, 2, 2, 3, 2, 2, 2)
     assert service.list_legendflow_registrations(operator).data["items"][0]["version"] == 2
     assert _ingest(service, dict(second, event_id=str(uuid4()))).data["event_id"] == second["event_id"]
@@ -268,6 +268,8 @@ def test_rls_role_and_worker_tenant_isolation(pg, operator):
     service = pg.service()
     with pytest.raises(ForbiddenError):
         service.repository.atomic(lambda state: None, scope=None)
+    with pytest.raises(ForbiddenError):
+        service.repository.atomic(lambda state: None, scope=Scope(TENANT, OPERATOR))
     with pytest.raises(ForbiddenError):
         service.list_customers(replace(operator, actor_id=str(uuid4())))
     body = _body(1)
@@ -395,6 +397,8 @@ def test_applications_touches_withdrawal_consent_and_alias(pg, operator, supervi
     application = first.data["id"]
     assert a.repository.atomic(lambda s: s.applications[TENANT, application].acquisition_touches,
                                scope=Scope.of(actor)) == ["touch:first", "touch:2"]
+    assert a.repository.atomic(lambda s: s.customers[TENANT, customer].acquisition_touches,
+                               scope=Scope.of(actor)) == ["campaign:first", "touch:first", "touch:2"]
     b.withdraw_application(actor, application, {"reason_code": "fixture"}, expected_version=1,
                            idempotency_key="withdraw-1")
     assert a.get_application(actor, application).data["state"] == "withdrawn"

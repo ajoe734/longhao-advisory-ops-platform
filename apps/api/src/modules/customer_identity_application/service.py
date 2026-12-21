@@ -19,7 +19,6 @@ from .domain import (
     DomainError,
     ExternalIdentity,
     ForbiddenError,
-    IdempotencyReceipt,
     Job,
     LegendFlowRegistration,
     MergeCase,
@@ -39,7 +38,7 @@ from .domain import (
     wire_time,
 )
 from .ports import CustomerSourcePort, EvidencePort, IdentityProviderPort, VerifiedIdentity
-from .repository import Repository, Scope, StoreState
+from .repository import CommandReceipt, Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -1334,7 +1333,7 @@ class CustomerIdentityApplicationService:
                     receipt.response_status,
                     "replay",
                     None,
-                    None,
+                    receipt.aggregate_version,
                     receipt.error,
                 ), True
             outcome = mutate(state)
@@ -1349,7 +1348,8 @@ class CustomerIdentityApplicationService:
                 outcome.error.code if outcome.error else "succeeded",
                 outcome.error.code if outcome.error else None,
             )
-            state.idempotency[receipt_key] = IdempotencyReceipt(
+            state.idempotency[receipt_key] = CommandReceipt(
+                aggregate_version=outcome.aggregate_version,
                 tenant_id=context.tenant_id,
                 actor_id=context.actor_id,
                 operation=operation,

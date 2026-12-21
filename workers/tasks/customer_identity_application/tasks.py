@@ -224,16 +224,7 @@ class OutboxPublisher:
         now = utc_now()
 
         def lease(state: StoreState) -> list[tuple[OutboxEvent, bool]]:
-            candidates = sorted(
-                (
-                    event for event in state.outbox.values()
-                    if (self.scope is None or event.tenant_id == self.scope.tenant_id)
-                    and event.status in {"pending", "retry", "leased"}
-                    and (event.next_attempt_at is None or event.next_attempt_at <= now)
-                    and (event.lease_until is None or event.lease_until <= now)
-                ),
-                key=lambda event: (event.emitted_at, event.sequence_no),
-            )[:limit]
+            candidates = state.due_events(self.scope, now, limit)
             claimed = []
             for event in candidates:
                 claimed.append((event, event.status != "pending"))
