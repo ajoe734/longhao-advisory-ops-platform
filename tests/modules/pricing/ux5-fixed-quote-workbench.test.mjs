@@ -330,7 +330,7 @@ with TemporaryDirectory() as tmp:
                             quote_digest=q.snapshot.digest, actor_id=str(CHECKER.actor_id), action=action,
                             authority_ref="synthetic-band", evidence_id=action, decided_at=START, reason="請核對容量")
                 if q.review and q.review.action == "approve":
-                    for outcome in ("accepted", "unknown", "rejected"):
+                    for outcome in ("delivered", "accepted", "unknown", "rejected"):
                         sources.receipts[outcome] = VerifiedReceipt(
                             tenant_id=q.snapshot.tenant_id, customer_id=q.snapshot.customer_id,
                             quote_digest=q.snapshot.digest, approval_id=q.review.evidence_id,
@@ -339,7 +339,7 @@ with TemporaryDirectory() as tmp:
                                   counts=counts(path))))
 `;
 
-test("actual HTTP: return → revision → independent approval → preview → unknown → acceptance → expiry", async t => {
+test("actual HTTP: return → revision → independent approval → preview → duplicate → unknown → acceptance → expiry", async t => {
   const repo = new URL("../../", admin);
   const child = spawn("python3", ["-u", "-c", driver], {
     cwd: repo, stdio: ["pipe", "pipe", "inherit"],
@@ -376,7 +376,7 @@ test("actual HTTP: return → revision → independent approval → preview → 
   const present = (actor, source) => ui.render({ ...source, quote_id, scope: actor }, {
     fetcher: actors[actor], onLocateOriginal: key => located.push(key), onViewApplication: key => viewed.push(key),
   });
-  async function send(name, status, count) {
+  async function send(name, status, count, commands = count) {
     const before = calls.length;
     const button = ui.button(name);
     assert.ok(button && !button.disabled, name + " " + ui.text());
@@ -384,7 +384,7 @@ test("actual HTTP: return → revision → independent approval → preview → 
     assert.equal(calls.length, before + 1);
     const { reply } = calls.at(-1);
     assert.equal(reply.status, status);
-    assert.deepEqual(reply.counts, [1, count, count, count, count]); // head, history, commands, audit, outbox
+    assert.deepEqual(reply.counts, [1, count, commands, count, count]); // head, history, commands, audit, outbox
     return { ...reply.body, etag: reply.headers.etag };
   }
   const first = { ...terms, quote_id, version: 1 };
@@ -416,42 +416,56 @@ test("actual HTTP: return → revision → independent approval → preview → 
   assert.doesNotMatch(ui.text(), /核對容量|synthetic-band/);
   const receipt = (current, evidence_id) => present("adapter", { ...adapter, current,
     work: { ...adapter.work, digest: revised.digest, document: second, evidence_id } });
-  await receipt(approved, "unknown");
-  const unknown = await send("核對並登錄回執", 200, 5);
+  await receipt(approved, "delivered");
+  const delivered = await send("核對並登錄回執", 200, 5);
+  // A later signed-in session receives the same provider original. The following lookup and
+  // new observation keep this second fetcher, scope and aggregate ETag.
+  actors.adapter = actors.adapter.bind(null);
+  await receipt(delivered, "delivered");
+  const duplicate = await send("核對並登錄回執", 200, 5, 6);
+  assert.deepEqual(duplicate, delivered);
+  assert.equal(calls.at(-1).reply.headers["idempotency-replayed"], "false");
+  assert.ok(!ui.button("核對並登錄回執"));
+  await ui.click("查詢原筆");
+  assert.deepEqual(located, [quote_id]);
+  await receipt(delivered, "unknown");
+  const unknown = await send("核對並登錄回執", 200, 6, 7);
   assert.match(ui.text(), /回執未知/);
   assert.ok(!ui.button("讀取最新報價"));
   await ui.click("查詢原筆");
-  assert.deepEqual(located, [quote_id]);
+  assert.deepEqual(located, [quote_id, quote_id]);
   await present("sales", { ...sales, current: unknown });
-  await send("讀取最新報價", 200, 5);
+  await send("讀取最新報價", 200, 6, 7);
   assert.match(ui.text(), /回執未知/);
+  assert.match(ui.text(), /已送達 → 回執未知/);
   await receipt(unknown, "accepted");
-  const accepted = await send("核對並登錄回執", 200, 6);
+  const accepted = await send("核對並登錄回執", 200, 7, 8);
   assert.equal(accepted.digest, approved.digest);
   assert.equal(accepted.status, "accepted");
   assert.equal(accepted.number, 2);
-  assert.equal(accepted.version, 6);
+  assert.equal(accepted.version, 7);
   assert.ok(!ui.button("查看申辦"));
   await present("ops", { ...operator, current: accepted });
-  await send("重查接受證據", 200, 6);
+  await send("重查接受證據", 200, 7, 8);
   assert.match(ui.text(), /同版接受證據有效，待 UC-04 重驗/);
   await ui.click("查看申辦");
   assert.deepEqual(viewed, [quote_id]);
   expired = true;
-  await send("重查接受證據", 200, 6);
+  await send("重查接受證據", 200, 7, 8);
   assert.ok(!ui.button("查看申辦"));
   assert.match(ui.text(), /沒有有效/);
   await receipt(accepted, "rejected");
-  await send("核對並登錄回執", 409, 6);
+  await send("核對並登錄回執", 409, 7, 8);
   assert.match(ui.text(), /重新檢視/);
   const posts = calls.filter(c => c.method === "POST");
-  assert.equal(calls.length, 14);
+  assert.equal(calls.length, 16);
   assert.ok(calls.every(c => c.path.startsWith("/api/v1/pricing/quotes/" + quote_id)));
-  assert.deepEqual(posts.map(c => c.headers["if-match"]), ['"0"', '"1"', '"2"', '"3"', '"4"', '"5"', '"6"']);
-  assert.equal(new Set(posts.map(c => c.headers["idempotency-key"])).size, 7);
+  assert.deepEqual(posts.map(c => c.headers["if-match"]), ['"0"', '"1"', '"2"', '"3"', '"4"', '"5"', '"5"', '"6"', '"7"']);
+  assert.equal(new Set(posts.map(c => c.headers["idempotency-key"])).size, 9);
   assert.deepEqual(posts.map(c => JSON.parse(c.body)), [
     { opportunity_id: "opportunity", terms_ref: "terms-1" }, { evidence_id: "return" }, { terms_ref: "terms-2" },
-    { evidence_id: "approve" }, { evidence_id: "unknown" }, { evidence_id: "accepted" }, { evidence_id: "rejected" },
+    { evidence_id: "approve" }, { evidence_id: "delivered" }, { evidence_id: "delivered" },
+    { evidence_id: "unknown" }, { evidence_id: "accepted" }, { evidence_id: "rejected" },
   ]);
 });
 
