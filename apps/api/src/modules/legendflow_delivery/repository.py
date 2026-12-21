@@ -30,6 +30,15 @@ class PendingSend:
 
 
 @dataclass
+class StoredInboxReceipt(InboxReceipt):
+    """Keep the verified stream and version on the receipt across restarts."""
+
+    aggregate_type: str
+    aggregate_version: int
+    schema_version: str
+
+
+@dataclass
 class StoreState:
     deliveries: dict[tuple[str, str], Delivery] = field(default_factory=dict)
     delivery_by_idempotency_key: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -59,8 +68,7 @@ class StoreState:
     webhook_nonces: dict[tuple[str, str], WebhookNonceReceipt] = field(default_factory=dict)
     audit_events: list[AuditEvent] = field(default_factory=list)
     outbox: dict[tuple[str, str], OutboxEvent] = field(default_factory=dict)
-    inbox: dict[tuple[str, str, str, str], InboxReceipt] = field(default_factory=dict)
-    inbox_versions: dict[tuple[str, str, str, str], int] = field(default_factory=dict)
+    inbox: dict[tuple[str, str, str, str], StoredInboxReceipt] = field(default_factory=dict)
     idempotency: dict[tuple[str, str, str, str], IdempotencyReceipt] = field(default_factory=dict)
     automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
     automation_reviews: dict[tuple[str, str], Any] = field(default_factory=dict)

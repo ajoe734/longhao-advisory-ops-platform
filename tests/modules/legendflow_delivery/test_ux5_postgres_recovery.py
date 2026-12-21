@@ -12,13 +12,17 @@ from concurrent.futures import ProcessPoolExecutor
 import json
 import multiprocessing
 import os
+from uuid import uuid4
 
 import pytest
 
-from conftest import NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, TENANT, WEBHOOK_KEY_ID, WEBHOOK_SECRET, sign_webhook
+from conftest import (
+    ENTITLEMENT_A1, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, TENANT,
+    WEBHOOK_KEY_ID, WEBHOOK_SECRET, sign_webhook,
+)
 from modules.legendflow_delivery.domain import UnauthorizedError
 from modules.legendflow_delivery.repository import Scope
-from test_ux5_persistent_composition import _host, cluster, pg
+from test_ux5_persistent_composition import _created, _host, cluster, pg
 
 WEBHOOK_PATH = "/api/v1/webhooks/message-receipts"
 #: dispatch_publication's own key format (publication_id:recipient_id:channel); predictable
@@ -28,6 +32,40 @@ DISPATCH_KEY = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
 
 def _build_service(dsn, channel_send=None):
     return _host(dsn, channel_send=channel_send).service(environment="test")
+
+
+def _consume_in_new_process(dsn, event):
+    consumer = _host(dsn).consumer(tenant_id=TENANT, environment="test")
+    result = consumer.consume(event)
+    return os.getpid(), result.status, result.result_code
+
+
+def test_inbox_ordering_after_restart_distinguishes_contract_from_entitlement(pg, member_a):
+    """M02 may use the same UUID for two unrelated aggregate types."""
+    from unittest.mock import Mock
+    from test_contract_worker_http import _envelope
+
+    consumer = _host(pg.dsn).consumer(tenant_id=TENANT, environment="test")
+    assert consumer.consume(_created()).status == "applied"
+    unrelated = _envelope("contract.terminated", "contract", ENTITLEMENT_A1, {
+        "contract_id": ENTITLEMENT_A1, "customer_id": MEMBER_B, "terminated_at": "2026-11-22T00:00:00Z",
+        "refund_evaluation_required": False,
+    }, producer="M02", event_id=str(uuid4()))
+    assert consumer.consume(unrelated).status == "applied"
+    revoked = _envelope("entitlement.changed", "entitlement", ENTITLEMENT_A1, {
+        "entitlement_id": ENTITLEMENT_A1, "customer_id": MEMBER_A, "contract_id": str(uuid4()),
+        "state": "revoked", "decision_id": str(uuid4()), "valid_until": "2027-01-01T00:00:00Z",
+    }, producer="M02", event_id=str(uuid4()))
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        pid, status, result = pool.submit(_consume_in_new_process, pg.dsn, revoked).result()
+    assert pid != os.getpid() and status == "applied"
+    assert consumer.consume(revoked).status == "duplicate"
+    rebuilt = _host(pg.dsn)
+    rebuilt.channel_send.send = Mock(wraps=rebuilt.channel_send.send)
+    tally = rebuilt.dispatch_worker(environment="test").run_once("restart", TENANT)
+    assert (result, tally.suppressed, tally.accepted) == ("entitlement_projection_updated", 1, 0)
+    rebuilt.channel_send.send.assert_not_called()
+    assert rebuilt.service(environment="test").get_member_feed(member_a).data["items"] == []
 
 
 def _dispatch_and_deliver(dsn, webhook_idempotency_key):

@@ -36,7 +36,6 @@ from .domain import (
     DispatchJob,
     EntitlementProjection,
     IdempotencyReceipt,
-    InboxReceipt,
     OutboxEvent,
     PublicationProjection,
     StaleVersionError,
@@ -45,19 +44,7 @@ from .domain import (
     require_uuid,
     utc_now,
 )
-from .repository import PendingSend, Scope, StoreState, T
-
-
-#: InboxReceipt (unlike core.inbox) never carries aggregate_type -- it is
-#: never read back by any consumer decision, only written for the shared
-#: table's NOT NULL column and operator-facing audit.
-_INBOX_AGGREGATE_TYPE = {
-    "customer.identity_linked": "customer", "customer.consent_changed": "customer",
-    "contract.terminated": "contract", "entitlement.changed": "entitlement",
-    "report.signature_revoked": "signature", "publication.created": "publication",
-    "publication.withdrawn": "publication", "publication.corrected": "publication",
-    "crm.suppression_changed": "suppression",
-}
+from .repository import PendingSend, Scope, StoredInboxReceipt, StoreState, T
 
 
 def _require(condition: Any) -> None:
@@ -354,10 +341,9 @@ class _Unit:
 
     def load_inbox(self, state: StoreState) -> None:
         for row in self.rows("SELECT * FROM core.inbox WHERE tenant_id=%s AND consumer='M09'"):
-            receipt = InboxReceipt(**_values(InboxReceipt, row))
+            receipt = StoredInboxReceipt(**_values(StoredInboxReceipt, row))
             key = self.tenant, receipt.consumer, receipt.producer, receipt.event_id
             state.inbox[key] = receipt
-            state.inbox_versions[key] = row["aggregate_version"]
 
     def load_outbox(self, state: StoreState) -> None:
         for row in self.rows("""
@@ -574,15 +560,7 @@ class _Unit:
         for old, item in _changed(before.inbox, state.inbox):
             _require(item.tenant_id == self.tenant and item.consumer == "M09")
             if old is None:
-                self.insert(
-                    "core.inbox", consumer=item.consumer, producer=item.producer, event_id=item.event_id,
-                    payload_sha256=item.payload_sha256, event_type=item.event_type, schema_version="1.0.0",
-                    aggregate_type=_INBOX_AGGREGATE_TYPE.get(item.event_type, "unknown"),
-                    aggregate_id=item.aggregate_id,
-                    aggregate_version=state.inbox_versions[self.tenant, item.consumer, item.producer, item.event_id],
-                    sequence_no=item.sequence_no, received_at=utc_now(), status=item.status,
-                    applied_at=item.applied_at, result_code=item.result_code,
-                )
+                self.insert("core.inbox", **asdict(item), received_at=utc_now())
             else:
                 updated = self.db.execute(
                     """
