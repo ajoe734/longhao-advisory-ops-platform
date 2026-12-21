@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, FormatChecker
 
 from longhao_platform.contracts import ROOT
-from longhao_platform.synthetic_world import existing_world
+from .repository import AuditProviders
 from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
 from .evidence import AUDITOR, OWNER, M14AuditEvidence
 from .service import APPROVE, CREATE, FINDING, PLAN, REMEDIATE, REPORT, REVIEW, SAMPLE, SEAL, WORKPAPER, AuditService
@@ -88,10 +88,23 @@ def _idempotency_key(request: Request) -> str:
     return values[0].decode("latin-1") if values else ""
 
 
-def register(runtime) -> None:
+def register(runtime, *, providers: AuditProviders | None = None) -> None:
     router = APIRouter(prefix="/audit", tags=["M14"])
-    world = existing_world(runtime)
-    audit = AuditService(runtime, M14AuditEvidence(world))
+    audit = None
+    if providers is not None:
+        from .postgres_repository import PostgresRepository
+
+        audit = AuditService(
+            runtime, M14AuditEvidence(source=providers.source),
+            repository=PostgresRepository(runtime.catalog, providers),
+            staff_directory=providers.directory, sampling_policy=providers.sampling_policy,
+        )
+    elif runtime.config.synthetic_providers:
+        from longhao_platform.synthetic_world import existing_world
+
+        world = existing_world(runtime)
+        if world is not None:
+            audit = AuditService(runtime, M14AuditEvidence(world))
 
     def actor(request: Request, allowed=AUDITOR):
         # Preserve first-value auth semantics without collapsing command keys or
@@ -107,7 +120,7 @@ def register(runtime) -> None:
         runtime.require_roles(principal, allowed)
         if principal.actor_type != "human":
             raise PlatformError(403, "AUDIT_STAFF_REQUIRED")
-        if world is None:
+        if audit is None:
             raise PlatformError(503, "AUDIT_PROVIDER_UNAVAILABLE")
         return principal
 
@@ -133,16 +146,17 @@ def register(runtime) -> None:
             body["finding_id"] = str(finding_id)
         command = Command(f"m14.{name}", PLAN, plan_id, version, key, body, UUID(request.state.correlation_id))
         try:
-            result = runtime.commands.execute(command, principal)
+            result = audit.bus.execute(command, principal)
         except PlatformError as error:
             if error.status == 403:
-                runtime.store.record_denial(command, principal, error.code)
+                audit.bus.store.record_denial(command, principal, error.code)
             raise
         return response(dict(result.response), status, result.replayed)
 
     @router.get("/workspace", operation_id="get_audit_workspace")
     def workspace(request: Request, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
-        return audit.workspace(actor(request, AUDITOR | OWNER), cursor, limit)
+        principal = actor(request, AUDITOR | OWNER)
+        return audit.workspace(principal, cursor, limit)
 
     @router.post("/plans", status_code=201, operation_id=CREATE)
     async def create(request: Request):
@@ -150,7 +164,8 @@ def register(runtime) -> None:
 
     @router.get("/plans/{plan_id}", operation_id="get_audit_plan")
     def plan(request: Request, plan_id: UUID):
-        return response(audit.read_plan(actor(request), plan_id))
+        principal = actor(request)
+        return response(audit.read_plan(principal, plan_id))
 
     @router.post("/plans/{plan_id}/approval", operation_id=APPROVE)
     async def approve(request: Request, plan_id: UUID):
@@ -158,7 +173,8 @@ def register(runtime) -> None:
 
     @router.get("/plans/{plan_id}/source-events", operation_id="list_audit_plan_source_events")
     def sources(request: Request, plan_id: UUID, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
-        return audit.list_sources(actor(request), plan_id, str(cursor) if cursor is not None else None,
+        principal = actor(request)
+        return audit.list_sources(principal, plan_id, str(cursor) if cursor is not None else None,
                                   limit, request.state.correlation_id)
 
     @router.post("/plans/{plan_id}/samples", status_code=201, operation_id=SAMPLE)
@@ -167,7 +183,8 @@ def register(runtime) -> None:
 
     @router.get("/plans/{plan_id}/samples/{sample_id}/evidence", operation_id="read_audit_sample_evidence")
     def source_snapshot(request: Request, plan_id: UUID, sample_id: UUID):
-        return audit.read_evidence(actor(request), plan_id, sample_id, request.state.correlation_id)
+        principal = actor(request)
+        return audit.read_evidence(principal, plan_id, sample_id, request.state.correlation_id)
 
     @router.post("/plans/{plan_id}/evidence-pack", operation_id=SEAL)
     async def seal(request: Request, plan_id: UUID):
