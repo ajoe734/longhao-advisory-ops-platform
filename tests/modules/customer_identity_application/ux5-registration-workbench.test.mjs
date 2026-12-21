@@ -21,6 +21,7 @@ const records = JSON.parse(execFileSync("python3", [
   fileURLToPath(new URL("test_ux5_registration_work_items.py", import.meta.url)),
 ], { cwd: new URL("../../../", import.meta.url), env: { ...process.env, PYTHONPATH: ".:apps/api/src" }, encoding: "utf8" }));
 const operator = "cms-operator";
+const finance = "finance-operator";
 const original = records[operator];
 const { id, customer_id: customer, answer_sha256: digest } = original.detail;
 const list = "/api/v1/legendflow/registrations";
@@ -62,6 +63,7 @@ function login(t, actor = operator, path = "/work", overrides = {}) {
       return overrides.post?.() ?? problem(503);
     }
     reads.push({ url, key, include: init.headers.get("X-Include-Open-Corrections") });
+    if (key === finance && url !== card) { unexpected.push(url); return problem(403); }
     if (url === work) return Response.json(overrides.work ?? data.work);
     if (url === card) return overrides.card?.() ?? json(data.context);
     if (url === read) return overrides.detail?.(key) ?? json(data.detail);
@@ -90,7 +92,7 @@ function login(t, actor = operator, path = "/work", overrides = {}) {
   return { window, find, button, text, reads, writes, until, change, open };
 }
 
-for (const actor of Object.keys(records)) {
+for (const actor of Object.keys(records).filter(key => key !== finance)) {
   test(actor + " opens the original from My Work and the same customer queue without ID entry", async t => {
     const ui = login(t, actor);
     await ui.open();
@@ -119,6 +121,21 @@ const pageWith = (changes, next_cursor = null) => Response.json({
   ...original.page, next_cursor, items: [{ ...original.page.items[0], ...changes }],
 });
 const newer = { ...original.detail, version: 2, event_version: 2, answers_version: "Q-02", answer_sha256: "b".repeat(64) };
+
+for (const [path, initial] of [[link, read], [queuePath, scoped]]) {
+  test("switch to finance clears " + (path === link ? "the pinned receipt" : "the scoped queue") + " without preloading it", async t => {
+    const ui = login(t, operator, path, { detail: () => json(original.recovered) });
+    await ui.until(() => path === link ? ui.button("查詢原筆") : ui.find("tbody tr button"));
+    assert.ok(ui.text().includes(path === link ? original.body.reason_code : id));
+    ui.change(ui.find(".identity select"), finance);
+    await ui.until(() => ui.find('[data-state="denied"]'));
+    assert.deepEqual(ui.reads.map(r => [r.key, r.url]), [[operator, card], [operator, initial], [finance, card]]);
+    assert.ok(ui.text().includes(customer));
+    assert.ok(!ui.text().includes(id) && !ui.text().includes(digest) && !ui.text().includes(original.body.reason_code));
+    assert.ok(!ui.button("查看本戶收件清單") && !ui.button("開啟收件") && !ui.button("查詢原筆"));
+    assert.deepEqual(ui.writes, []);
+  });
+}
 
 test("legacy Customer360 lookup is directly usable and only reads a receipt on submit", async t => {
   const ui = login(t, operator, "/customers/" + customer);

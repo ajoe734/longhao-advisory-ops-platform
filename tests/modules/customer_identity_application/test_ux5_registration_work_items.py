@@ -96,6 +96,15 @@ def transcript():
         state = repo.snapshot()
         assert len(state.correction_requests) == len(state.jobs) == 1
         assert list(world.service("M01", "correction_adapter").requests) == [correction["id"]]
+        # This role can keep the customer summary open but cannot read the
+        # registration, its queue or the operator's existing correction.
+        finance = "finance-operator"
+        summary = client.get(f"/api/v1/customers/{customer}/360", headers=auth(finance))
+        assert summary.status_code == 200 and summary.json()["customer"]["id"] == customer
+        records[finance] = dict(context=summary.json())
+        for path in (f"{LIST}?customer_id={customer}", detail_path):
+            denied = client.get(path, headers={**auth(finance), "X-Include-Open-Corrections": "true"})
+            assert denied.status_code == 403 and correction["id"] not in denied.text
         return records
 
 
