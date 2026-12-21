@@ -27,10 +27,14 @@ function authorized(body: Record<string, unknown>, etag: string | null): Authori
   };
 }
 
-function envelope(value: unknown, etag: string | null): Reply {
+function envelope(value: unknown, etag: string | null, expectedRevision: string): Reply {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { kind: "failed" };
   const body = value as Record<string, unknown>;
-  if (body.kind === "unknown") return { kind: "unknown" };
+  if (body.kind === "unknown") {
+    // "No source" still carries the grant's revision in the ETag; an unknown reply with a
+    // missing or mismatched ETag is not distinguishable from a stale or substituted response.
+    return etag === `"${expectedRevision}"` ? { kind: "unknown" } : { kind: "failed" };
+  }
   if (body.kind !== "authorized") return { kind: "failed" };
   return authorized(body, etag) ?? { kind: "failed" };
 }
@@ -54,6 +58,6 @@ export function createAssessmentHostRead(fetcher: typeof fetch): Read {
       return { kind: DENIED_STATUSES.has(response.status) ? "denied" : "failed" };
     }
     const value = await response.json().catch(() => null);
-    return envelope(value, response.headers.get("ETag"));
+    return envelope(value, response.headers.get("ETag"), scope.revision);
   };
 }

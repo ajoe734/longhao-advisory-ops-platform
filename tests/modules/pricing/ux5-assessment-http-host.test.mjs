@@ -86,13 +86,28 @@ function fetcherOf(responder) {
     return responder(call);
   };
 }
-function deferredFetcher() {
+// A transport that genuinely cancels: it settles (rejects) the moment the caller aborts, exactly
+// like a real `fetch()` tied to the signal. Any later `resolve`/`reject` on that entry is then a
+// no-op, because the promise already settled — this is the transport to use when the assertion is
+// "the cancel signal reached the transport", not "a late reply was delivered and discarded".
+function cancelingFetcher() {
   const pending = [];
   const fetcher = fetcherOf(call => new Promise((resolve, reject) => {
     if (call.signal?.aborted) { reject(abortError()); return; }
     call.signal?.addEventListener("abort", () => reject(abortError()), { once: true });
     pending.push({ call, resolve, reject });
   }));
+  fetcher.pending = pending;
+  return fetcher;
+}
+
+// A transport that ignores the abort signal entirely: aborting only flips `signal.aborted` to
+// `true` on the recorded call, it never settles the promise by itself. This models a proxy or a
+// fetch polyfill that does not actually cancel the underlying request, so a test can resolve a
+// stale entry *after* the scope moved on and prove the panel — not the transport — discarded it.
+function ignoringFetcher() {
+  const pending = [];
+  const fetcher = fetcherOf(call => new Promise((resolve, reject) => { pending.push({ call, resolve, reject }); }));
   fetcher.pending = pending;
   return fetcher;
 }
@@ -140,11 +155,25 @@ test("access denial, hidden grant, superseded revision and missing identity all 
   }
 });
 
-test("unknown source renders distinctly from a denial or a transient failure", async t => {
-  const fetcher = fetcherOf(() => jsonResponse({ kind: "unknown" }));
-  const ui = await mount(t, fetcher);
-  assert.match(ui.text(), /來源未知/);
-  assert.doesNotMatch(ui.text(), /TWD|需要授權/);
+test("unknown source renders distinctly from a denial or a transient failure, but only when its ETag matches the requested revision", async t => {
+  {
+    const fetcher = fetcherOf(() => jsonResponse({ kind: "unknown" }, { etag: '"' + REV_1 + '"' }));
+    const ui = await mount(t, fetcher);
+    assert.match(ui.text(), /來源未知/, "matching ETag");
+    assert.doesNotMatch(ui.text(), /TWD|需要授權|載入失敗/, "matching ETag");
+  }
+  {
+    const fetcher = fetcherOf(() => jsonResponse({ kind: "unknown" }, { etag: '"' + REV_2 + '"' }));
+    const ui = await mount(t, fetcher);
+    assert.match(ui.text(), /載入失敗/, "mismatched ETag");
+    assert.doesNotMatch(ui.text(), /TWD|需要授權|來源未知/, "mismatched ETag");
+  }
+  {
+    const fetcher = fetcherOf(() => jsonResponse({ kind: "unknown" }));
+    const ui = await mount(t, fetcher);
+    assert.match(ui.text(), /載入失敗/, "missing ETag");
+    assert.doesNotMatch(ui.text(), /TWD|需要授權|來源未知/, "missing ETag");
+  }
 });
 
 test("a temporary failure (503) and a network error both retry only the read, then recover", async t => {
@@ -184,31 +213,86 @@ test("malformed envelopes, a case/identity/revision mismatch and a forged ETag n
   }
 });
 
-test("switching case or identity discards a late, abort-ignoring response from the previous scope", async t => {
-  const fetcher = deferredFetcher();
+test("switching case, then identity, discards every late abort-ignoring reply left over from the chain of stale requests", async t => {
+  // ignoringFetcher never settles a pending entry on its own: the abort signal is still delivered
+  // to the transport (asserted below), but only the manual resolve() calls decide when — and
+  // with what — each request finally settles. That is what makes "a late reply after the scope
+  // already moved on" a real scenario here, rather than a no-op on an already-rejected promise.
+  const fetcher = ignoringFetcher();
   const ui = await mount(t, fetcher);
   assert.match(ui.text(), /載入中/);
+
+  // Switch case while the CASE_A/SCOPE_A request is still in flight.
   await ui.update({ caseId: CASE_B });
   assert.equal(fetcher.pending[0].call.signal.aborted, true);
+
+  // Switch identity while the CASE_B/SCOPE_A request this just started is *also* still in flight.
+  await ui.update({ identityScope: SCOPE_B });
+  assert.equal(fetcher.pending[1].call.signal.aborted, true);
   assert.match(ui.text(), /載入中/);
   assert.doesNotMatch(ui.text(), /TWD/);
-  // The first transport ignores the abort and resolves anyway with authorized data for the old case.
-  await act(async () => fetcher.pending[0].resolve(jsonResponse(authorizedBody(), { etag: '"' + REV_1 + '"' })));
-  assert.doesNotMatch(ui.text(), /TWD/);
+
+  // The only request the panel now wants is CASE_B/SCOPE_B. Let it settle genuinely first, with
+  // its own source_version marker, so the next step can prove it is never overwritten.
+  await act(async () => fetcher.pending[2].resolve(jsonResponse(authorizedBody(
+    { case_id: CASE_B, identity_scope: SCOPE_B, source_version: "fresh-identity-b" }), { etag: '"' + REV_1 + '"' })));
+  assert.match(ui.text(), /fresh-identity-b/);
+
+  // Both earlier, abort-ignoring transports finally deliver their stale replies — read, but discarded.
+  await act(async () => fetcher.pending[0].resolve(jsonResponse(
+    authorizedBody({ source_version: "stale-case-a" }), { etag: '"' + REV_1 + '"' })));
+  assert.match(ui.text(), /fresh-identity-b/);
+  assert.doesNotMatch(ui.text(), /stale-case-a/);
+  await act(async () => fetcher.pending[1].resolve(jsonResponse(
+    authorizedBody({ case_id: CASE_B, source_version: "stale-identity-a" }), { etag: '"' + REV_1 + '"' })));
+  assert.match(ui.text(), /fresh-identity-b/);
+  assert.doesNotMatch(ui.text(), /stale-identity-a/);
+});
+
+test("switching only the revision discards a late abort-ignoring reply for the superseded revision", async t => {
+  const fetcher = ignoringFetcher();
+  const ui = await mount(t, fetcher);
+  await ui.update({ revision: REV_2 });
+  assert.equal(fetcher.pending[0].call.signal.aborted, true);
+  assert.match(ui.text(), /載入中/);
+  await act(async () => fetcher.pending[1].resolve(jsonResponse(
+    authorizedBody({ revision: REV_2, source_version: "fresh-rev-2" }), { etag: '"' + REV_2 + '"' })));
+  assert.match(ui.text(), /fresh-rev-2/);
+  await act(async () => fetcher.pending[0].resolve(jsonResponse(
+    authorizedBody({ source_version: "stale-rev-1" }), { etag: '"' + REV_1 + '"' })));
+  assert.match(ui.text(), /fresh-rev-2/);
+  assert.doesNotMatch(ui.text(), /stale-rev-1/);
+});
+
+test("revoking access during an in-flight read discards a late abort-ignoring reply and keeps the denied panel", async t => {
+  const fetcher = ignoringFetcher();
+  const ui = await mount(t, fetcher);
+  assert.equal(fetcher.pending.length, 1);
+  await ui.update({ allowed: false });
+  assert.equal(fetcher.pending[0].call.signal.aborted, true);
+  assert.match(ui.text(), /需要授權/);
+  await act(async () => fetcher.pending[0].resolve(
+    jsonResponse(authorizedBody({ source_version: "stale-revoked" }), { etag: '"' + REV_1 + '"' })));
+  assert.match(ui.text(), /需要授權/);
+  assert.doesNotMatch(ui.text(), /stale-revoked|TWD/);
+});
+
+test("a transport that honors cancellation rejects cleanly on abort without a stray failure state", async t => {
+  const fetcher = cancelingFetcher();
+  const ui = await mount(t, fetcher);
+  assert.equal(fetcher.pending.length, 1);
+  await ui.update({ caseId: CASE_B });
+  // The abort listener already rejected the first entry; the switch must show the new
+  // request's own state, never the rejected-but-ignored failure of the one it replaced.
+  assert.doesNotMatch(ui.text(), /載入失敗/);
   assert.match(ui.text(), /載入中/);
   await act(async () => fetcher.pending[1].resolve(
     jsonResponse(authorizedBody({ case_id: CASE_B }), { etag: '"' + REV_1 + '"' })));
   assert.match(ui.text(), /TWD/);
-  await ui.update({ identityScope: SCOPE_B });
-  assert.equal(fetcher.pending[1].call.signal.aborted, true);
-  assert.doesNotMatch(ui.text(), /TWD/);
-  await act(async () => fetcher.pending[2].resolve(
-    jsonResponse(authorizedBody({ case_id: CASE_B, identity_scope: SCOPE_B }), { etag: '"' + REV_1 + '"' })));
-  assert.match(ui.text(), /TWD/);
 });
 
-test("cancellation during an in-flight read never surfaces a late reply after unmount", async t => {
-  const fetcher = deferredFetcher();
+test("cancellation during an in-flight read never surfaces a late, abort-ignoring reply after unmount", async t => {
+  const fetcher = ignoringFetcher();
   const node = document.createElement("main");
   const root = createRoot(node);
   const read = createAssessmentHostRead(fetcher);
@@ -217,7 +301,9 @@ test("cancellation during an in-flight read never surfaces a late reply after un
   assert.equal(fetcher.pending.length, 1);
   await act(async () => root.unmount());
   assert.equal(fetcher.pending[0].call.signal.aborted, true);
-  // The transport settles only after unmount. Nothing observes it; no crash, no stray update.
+  // The transport ignores that abort and only settles now, well after unmount. Resolving it is a
+  // genuine late delivery — not a no-op on an already-rejected promise — and must still cause no
+  // crash and no stray update against the detached node.
   fetcher.pending[0].resolve(jsonResponse(authorizedBody(), { etag: '"' + REV_1 + '"' }));
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(node.textContent, "");
