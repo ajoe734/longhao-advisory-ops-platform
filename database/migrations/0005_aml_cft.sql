@@ -5,6 +5,15 @@ SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '120s';
 SET LOCAL row_security = off;
 
+DO $$
+BEGIN
+  IF to_regclass('aml.case_screening_link') IS NOT NULL
+     OR to_regclass('aml.case_payment_referral') IS NOT NULL
+     OR to_regclass('aml.filing_revision') IS NOT NULL THEN
+    RAISE EXCEPTION '0005 requires a clean 0004 baseline' USING ERRCODE='55000';
+  END IF;
+END $$;
+
 -- Preserve original risk and CAS values. Unknown history is not new evidence.
 ALTER TABLE aml.case_file
   ADD COLUMN legacy_risk_level text,
@@ -50,6 +59,7 @@ END $$;
 CREATE TRIGGER bind_application BEFORE INSERT OR UPDATE ON aml.case_file
   FOR EACH ROW EXECUTE FUNCTION aml.bind_application();
 
+LOCK TABLE aml.business_clearance IN ACCESS EXCLUSIVE MODE;
 -- Service allocates count + 1. Never renumber or discard old decisions.
 DO $$
 BEGIN
@@ -244,7 +254,7 @@ CREATE POLICY tenant_isolation ON aml.case_payment_referral TO longhao_m04
 CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON aml.case_payment_referral
   FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
 
--- This proposal follows the baseline role migration. Grant only the operations
+-- Grant only the operations
 -- M04 needs on the append-only referral, without granting cross-module access.
 GRANT SELECT, INSERT ON aml.case_payment_referral TO longhao_m04;
 

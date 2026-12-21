@@ -51,7 +51,7 @@ def test_upgrade_interrupted_then_retry(tmp_path):
             service.get_aml_case(OFFICER, str(case))
         assert db.execute("SELECT count(*) FROM aml.case_action").fetchone() == (1,)
         # Same migration may not silently overlay an already upgraded database.
-        with pytest.raises(psycopg.errors.DuplicateColumn):
+        with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match="clean 0004"):
             db.execute(migration)
         db.execute("ROLLBACK")
         assert db.execute("SELECT count(*) FROM aml.history_gap").fetchone() == (3,)
@@ -111,7 +111,11 @@ def test_scoped_summary_storage_and_catalog(pg):
     assert not pg.service().repository.read(lambda s: s.automation_runs, scope=Scope(OTHER, "automation", case))
     assert pg.db.execute("SELECT status FROM aml.automation_run").fetchone() == ("untrusted_draft",)
     catalog = json.loads((DB / "catalog.json").read_text())
-    expected = {(t["name"], c["name"]) for t in catalog["tables"] if t["module"] == "M04" for c in t["columns"]}
-    actual = pg.db.execute("""SELECT 'aml.'||table_name,column_name FROM information_schema.columns
-                              WHERE table_schema='aml' AND table_name<>'history_gap'""").fetchall()
+    expected = {(t["name"], c["name"], c["sql_type"], c["required"])
+                for t in catalog["tables"] if t["module"] == "M04" for c in t["columns"]}
+    actual = pg.db.execute("""SELECT 'aml.'||table_name,column_name,
+                              CASE data_type WHEN 'timestamp with time zone' THEN 'timestamptz'
+                                WHEN 'character' THEN 'char('||character_maximum_length||')'
+                                ELSE data_type END, is_nullable='NO'
+                              FROM information_schema.columns WHERE table_schema='aml' AND table_name<>'history_gap'""").fetchall()
     assert set(actual) == expected
