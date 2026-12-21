@@ -309,7 +309,7 @@ def cases(*, rls):
         advance(5, "reported"),
         verify("plan advanced", f"SELECT version = 6 FROM internal_audit.plan WHERE tenant_id={tenant} AND id={pid}"),
     ]
-    statements.extend(readback(plan))
+    statements.extend(readback(plan, capture_versions))
     for name, row in zip(TABLES, (population, winners[0], captures[0], lock), strict=True):
         table = f"internal_audit.{name}"
         statements += [
@@ -344,7 +344,7 @@ def mutation_checks(role, state, reason):
         yield reject(f"{role} {name} truncate", f"TRUNCATE {table} CASCADE", state, reason)
 
 
-def readback(plan):
+def readback(plan, capture_versions):
     proof, lock, pack = plan["population"], plan["sample_lock"], plan["evidence_pack"]
     yield verify("committed population and manifest object", f"""
         SELECT p.scope_json::jsonb = {literal(json.dumps(proof["scope"]))}::jsonb
@@ -369,10 +369,15 @@ def readback(plan):
         SELECT l.lock_version = {lock["lock_version"]} AND l.pack_sha256 = {literal(pack["sha256"])}
           AND l.locked_by = {literal(pack["prepared_by"])} AND l.locked_at = {literal(pack["ready_at"])}
           AND array_agg(s.id ORDER BY c.capture_position) = {literal(pack["sample_ids"])}::uuid[]
+          AND array_agg(c.capture_version ORDER BY c.capture_position) = {literal(list(capture_versions))}::integer[]
+          AND array_agg(a.sha256::text ORDER BY c.capture_position)
+              = {literal([s["source_sha256"] for s in plan["samples"]])}::text[]
+          AND bool_and(a.object_version = '1' AND a.sha256 = s.source_sha256)
           AND sum(s.collection_minutes) = {pack["collection_minutes"]}
           AND array_agg(c.selection_reason ORDER BY c.capture_position)
               = {literal([s["selection_reason"] for s in plan["samples"]])}::text[]
         FROM internal_audit.sample_lock l
           JOIN internal_audit.sample_capture c USING (tenant_id, plan_id, selection_version)
           JOIN internal_audit.sample s ON (s.tenant_id,s.plan_id,s.id) = (c.tenant_id,c.plan_id,c.sample_id)
+          JOIN core.object_asset a ON (a.tenant_id,a.id) = (s.tenant_id,s.snapshot_asset_id)
         GROUP BY l.tenant_id,l.plan_id,l.lock_version""")
