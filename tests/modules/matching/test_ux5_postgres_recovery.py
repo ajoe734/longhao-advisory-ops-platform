@@ -1,4 +1,4 @@
-"""Hosted disposable PostgreSQL, the M03 proposal and the actual FastAPI routes."""
+"""Hosted disposable PostgreSQL, numbered migrations and the actual FastAPI routes."""
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -65,9 +65,8 @@ def cluster():
             dsn = make_conninfo(host=root, dbname="postgres", user="postgres")
             with psycopg.connect(dsn, autocommit=True) as db:
                 assert db.info.server_version >= 160000
-                for migration in sorted((ROOT / "database/migrations").glob("*.sql")):
+                for migration in sorted((ROOT / "database/migrations").glob("[0-9][0-9][0-9][0-9]_*.sql")):
                     db.execute(migration.read_text())
-                db.execute((ROOT / "database/proposals/ux-v5/matching/persistence.sql").read_text())
                 db.execute("CREATE ROLE fixture_m03 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m03")
                 db.execute("CREATE ROLE wrong_module LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10")
                 for tenant in (TENANT, OTHER):
@@ -85,7 +84,9 @@ def pg(cluster, capsys, request):
     with psycopg.connect(cluster, dbname=name, autocommit=True) as db:
         yield SimpleNamespace(admin=db, dsn=make_conninfo(cluster, dbname=name, user="fixture_m03"))
         with capsys.disabled():
-            print(f"\nM03 {request.node.name} PG {db.info.server_version} migrations + proposal / longhao_m03")
+            table, = db.execute("SELECT to_regclass('kyc.m03_state_revision')").fetchone()
+            print(f"\nM03 {request.node.name} PG {db.info.server_version} numbered migrations / longhao_m03 "
+                  f"kyc.m03_state_revision={table}")
 
 
 class FixturePorts:
