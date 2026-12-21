@@ -252,3 +252,31 @@ def test_expiry_units():
     assert (group["numerator"], group["denominator"], detail["total"]) == ("1", "2", 2)
     assert metric["formula"] == "有效續約件數 ÷ 全部可續約到期件數"
     assert metric["denominator_label"] == "全部可續約到期件數"
+
+
+@pytest.mark.parametrize("change", ["opportunity", "offer", "rule", "consent", "reason", "restricted", "eligible"])
+def test_unverified_replay_is_conflict(change):
+    original = replace(decision("a", consent_purpose="renewal_contact"), reason="assigned", opportunity_id="opp")
+    duplicate = replace(original, signal=replace(original.signal, id="b"),
+                        reason="duplicate_open_opportunity", opportunity_id=None)
+    if change == "opportunity":
+        duplicate = replace(duplicate, opportunity_id="other", reason="assigned")
+    elif change == "rule":
+        duplicate = replace(duplicate, rule_number=2)
+    elif change == "reason":
+        duplicate = replace(duplicate, reason="unassigned")
+    else:
+        changes = {"offer": dict(offer_code="other"), "consent": dict(consent_granted=False),
+                   "restricted": dict(service_restricted=True), "eligible": dict(eligible=False)}
+        duplicate = replace(duplicate, signal=replace(duplicate.signal, **changes[change]))
+
+    def batch(state):
+        key = TENANT, original.generation_id
+        state.source_generations[key] = replace(state.source_generations[key], source_event_ids=("a", "b"),
+                                                rule_number=1, assigned_count=1)
+        approve(state, "opp")
+
+    metric, detail = snapshot(original, duplicate, setup=batch)
+    assert (metric, detail) == snapshot(duplicate, original, setup=batch)
+    assert metric["denominator"] is None and "衝突" in metric["gaps"][0]
+    assert detail["records"][0]["state"] == "diagnostic"

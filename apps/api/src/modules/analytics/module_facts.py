@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Callable
@@ -394,11 +395,20 @@ class ModuleFacts:
             refs = [Evidence("M02", "expiring_entitlement", item.id, at, str(item.version))]
             # A run can contain several signals. Preserve their individual identities
             # even when the run reference and the cohort outcome are identical.
+            # M10 suppresses a second opportunity for the same customer and
+            # target. That alone does not prove a replay of this entitlement.
+            assigned = [row for row in rows if row.reason == "assigned" and row.opportunity_id]
+            original = assigned[0] if len(assigned) == 1 else None
             outcomes = set()
             for row in sorted(rows, key=lambda r: r.signal.id):
                 version = str(row.rule_number)
                 refs.append(Evidence("M10", "source_generation", row.generation_id, row.evaluated_at, version))
                 refs.append(Evidence("M10", "source_decision", row.signal.id, row.evaluated_at, version))
+                if (original and row.reason == "duplicate_open_opportunity" and row.opportunity_id is None
+                        and row.generation_id == original.generation_id and row.rule_number == original.rule_number
+                        and row.offer == original.offer and row.signal == replace(original.signal, id=row.signal.id)):
+                    # Keep both references. Only the assignment owns the conversion window.
+                    continue
                 wins = [win for win in approved.get(row.opportunity_id, ())
                         if row.opportunity_id and win.customer_id == item.customer_id
                         and row.evaluated_at <= win.decision_at]
