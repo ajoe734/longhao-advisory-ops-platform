@@ -22,16 +22,30 @@ _INPUTS = {CREATE: Claim, VERIFY: Verification, SUBMIT: Empty, APPROVE: Empty}
 _READERS = frozenset({FINANCE_OPERATOR, FINANCE_CHECKER})
 
 
-def _authorize(actor: Principal, roles: frozenset[str]) -> None:
-    if (not isinstance(actor, Principal) or actor.enabled is not True or actor.actor_type != "human"
+def _identity(actor: Principal) -> None:
+    if (not isinstance(actor, Principal)
             or not isinstance(actor.actor_id, UUID) or not isinstance(actor.tenant_id, UUID)
-            or not actor.subject or not isinstance(actor.roles, frozenset) or actor.roles.isdisjoint(roles)):
+            or not actor.subject or not isinstance(actor.roles, frozenset)):
         raise PlatformError(403, "PAYABLE_ACCESS_DENIED")
+
+
+def _authorize(actor: Principal, roles: frozenset[str]) -> None:
+    if actor.enabled is not True or actor.actor_type != "human" or actor.roles.isdisjoint(roles):
+        raise PlatformError(403, "PAYABLE_ACCESS_DENIED")
+
+
+def _participant(state: dict, name: str, actor: Principal) -> None:
+    actor_id = str(actor.actor_id)
+    if name == APPROVE:
+        if actor_id in (state["created_by"], state["submitted_by"]):
+            raise PlatformError(403, "PAYABLE_SELF_APPROVAL")
+    elif state["created_by"] != actor_id:
+        raise PlatformError(403, "PAYABLE_MAKER_REQUIRED")
 
 
 class Payables:
     def __init__(self, runtime: PlatformRuntime, source: PayableSource | None):
-        if runtime.config.environment not in {"test", "development"} or not runtime.config.synthetic_providers:
+        if runtime.config.environment not in {"test", "development"} or runtime.config.synthetic_providers is not True:
             raise PlatformError(500, "PAYABLE_SYNTHETIC_ONLY")
         self.source = source
         self.bus = runtime.commands
@@ -42,6 +56,7 @@ class Payables:
             self.bus.register(HandlerSpec(name, AGGREGATE, "M14", frozenset({self._dispatch}), self._handle))
 
     def read(self, actor: Principal, uid: UUID) -> dict:
+        _identity(actor)
         _authorize(actor, _READERS)
         row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         if row is None:
@@ -53,7 +68,10 @@ class Payables:
         if (name not in _INPUTS or type(expected_version) is not int or expected_version < 0
                 or not isinstance(key, str) or not isinstance(payload, dict)):
             raise PlatformError(422, "PAYABLE_COMMAND_INVALID")
-        _authorize(actor, _READERS)
+        _identity(actor)
+        # Preserve the original JSON fields for the bus fingerprint. Trimming a
+        # business purpose for storage must not collapse two different requests.
+        payload = dict(payload)
         try:
             body = _INPUTS[name].model_validate(payload)
         except ValidationError:
@@ -65,17 +83,12 @@ class Payables:
         elif not isinstance(uid, UUID) or not expected_version:
             raise PlatformError(422, "PAYABLE_TARGET_INVALID")
 
-        command = Command(name, AGGREGATE, uid, expected_version, key, body.model_dump(mode="json"),
+        command = Command(name, AGGREGATE, uid, expected_version, key, payload,
                           correlation_id=correlation_id or uuid4())
         try:
             _authorize(actor, frozenset({FINANCE_CHECKER if name == APPROVE else FINANCE_OPERATOR}))
             if name != CREATE:
-                row = self.read(actor, uid)
-                maker = row["created_by"] == str(actor.actor_id)
-                if name == APPROVE and (maker or row["submitted_by"] == str(actor.actor_id)):
-                    raise PlatformError(403, "PAYABLE_SELF_APPROVAL")
-                if name != APPROVE and not maker:
-                    raise PlatformError(403, "PAYABLE_MAKER_REQUIRED")
+                _participant(self.read(actor, uid), name, actor)
             return self.bus.execute(command, replace(actor, roles=actor.roles | {self._dispatch}))
         except PlatformError as exc:
             if exc.status == 403:
@@ -99,6 +112,7 @@ class Payables:
 
     def _handle(self, state: dict | None, command: Command, actor: Principal) -> HandlerResult:
         name, tenant, actor_id = command.name, actor.tenant_id, str(actor.actor_id)
+        before = dict(state or {})
         if name == CREATE:
             claim = Claim.model_validate(command.payload)
             source = self._current(tenant, claim.voucher_id, None)
@@ -112,11 +126,7 @@ class Payables:
         else:
             if state is None:
                 raise PlatformError(404, "PAYABLE_NOT_FOUND")
-            if name == APPROVE:
-                if actor_id in (state["created_by"], state["submitted_by"]):
-                    raise PlatformError(403, "PAYABLE_SELF_APPROVAL")
-            elif state["created_by"] != actor_id:
-                raise PlatformError(403, "PAYABLE_MAKER_REQUIRED")
+            _participant(state, name, actor)
             self._transition(state, command, actor)
 
         event = PendingEvent(EVENT, {
@@ -127,7 +137,8 @@ class Payables:
         return HandlerResult(
             state, (event,), response={**state, "payable_id": str(command.aggregate_id),
                                        "version": command.expected_version + 1},
-            classification="financial", changed_fields=("status", "voucher", "acceptance", "policy"),
+            classification="financial",
+            changed_fields=tuple(key for key in state if key not in before or state[key] != before[key]),
         )
 
     def _transition(self, state: dict, command: Command, actor: Principal) -> None:
@@ -160,10 +171,11 @@ class Payables:
 
         if name == VERIFY:
             # A correction keeps the old evidence and always cancels a pending submission.
-            state["previous_reviews"].append({
+            previous_review = {
                 "version": command.expected_version,
                 **{field: state[field] for field in ("status", "voucher", "acceptance", "policy", "submitted_by")},
-            })
+            }
+            state["previous_reviews"] = [*state["previous_reviews"], previous_review]
             state.update(status="verified", voucher=current, acceptance=proof, submitted_by=None, policy=None)
             return
 
