@@ -88,6 +88,17 @@ def test_missing_or_incomplete_port_leaves_host_unchanged(runtime, ports, path, 
     assert counts(path) == (0, 0, 0, 0, 0)
 
 
+def test_async_source_cannot_be_used_by_the_synchronous_reader(runtime, ports):
+    class AsyncSource:
+        async def load(self, ref):
+            return None
+
+    ports["assessment_source"] = AsyncSource()
+    with pytest.raises(PlatformError, match="ASSESSMENT_AUTHORITY_UNAVAILABLE"):
+        compose_pricing(runtime, **ports)
+    assert not runtime.routers
+
+
 def test_failed_install_can_retry_without_partial_mount(runtime, ports):
     runtime.include_router(APIRouter(prefix="/other"))
     before = runtime.routers.copy()

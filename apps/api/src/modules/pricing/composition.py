@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from inspect import isasyncgenfunction, iscoroutinefunction
 from threading import Lock
 
 from fastapi import APIRouter
@@ -27,8 +28,15 @@ class PricingServices:
     assessments: AssessmentService
 
 
+def _synchronous(value: object) -> bool:
+    # Both services use their ports synchronously, including inside a write transaction.
+    return callable(value) and not any(
+        iscoroutinefunction(fn) or isasyncgenfunction(fn) for fn in (value, value.__call__)
+    )
+
+
 def _require(port: object, code: str, *methods: str) -> None:
-    if isinstance(port, type) or not all(callable(getattr(port, name, None)) for name in methods):
+    if isinstance(port, type) or not all(_synchronous(getattr(port, name, None)) for name in methods):
         raise PlatformError(503, code)
 
 
@@ -38,7 +46,7 @@ def compose_pricing(
     clock: Callable[[], datetime] = utc_now,
 ) -> PricingServices:
     """Install both sets of routes once. Never probe sources or select storage at startup."""
-    if not isinstance(runtime, PlatformRuntime) or not callable(clock):
+    if not isinstance(runtime, PlatformRuntime) or not _synchronous(clock):
         raise PlatformError(500, "PRICING_CONFIGURATION_INVALID")
     auth = getattr(runtime, "authenticator", None)
     _require(auth, "PRICING_AUTHENTICATOR_UNAVAILABLE", "authenticate")
