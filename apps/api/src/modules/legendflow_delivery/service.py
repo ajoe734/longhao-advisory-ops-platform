@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hmac
 from hashlib import sha256
@@ -266,6 +266,7 @@ class LegendflowDeliveryService:
                 action=action, aggregate_type="report_version", aggregate_id=report_version_id, aggregate_version=None,
                 correlation_id=correlation_id, result="succeeded", reason_code=None, recorded_at=now, eligibility=evidence,
             )
+
             def record_access(latest: StoreState) -> None:
                 if (expires_at <= self._clock() or
                         not self._local_access_allowed(latest, context, evidence)):
@@ -608,9 +609,9 @@ class LegendflowDeliveryService:
             if CHANNEL_PROVIDER_NAME.get(message.channel) != key.provider:
                 raise ValidationError("integration key provider does not match the delivery channel", code="receipt_provider_mismatch", field_name="key_id")
             payload_sha256 = canonical_hash(body)
-            if message.provider_message_ref and message.provider_message_ref != provider_message_ref:
-                raise ConflictError("receipt does not match the original delivery", code="receipt_reference_mismatch")
             changed = message.apply_receipt(provider_status, occurred_at)
+            if changed or message.provider_message_ref:
+                self._remember_reference(message, provider_message_ref)
             if changed and provider_status == "failed":
                 message.last_error_code = "provider_failed"
             receipt = DeliveryReceiptRecord(
@@ -704,12 +705,11 @@ class LegendflowDeliveryService:
             state.attempts[(context.tenant_id, attempt.id)] = attempt
             message.attempt_count += 1
             changed = False
+            if outcome.outcome != "rejected":
+                self._remember_reference(message, outcome.provider_message_id)
             if outcome.outcome == "accepted":
                 changed = message.apply_receipt("accepted", now)
-                if outcome.provider_message_id:
-                    if message.provider_message_ref and message.provider_message_ref != outcome.provider_message_id:
-                        raise ConflictError("provider reference changed", code="receipt_reference_mismatch")
-                    message.provider_message_ref = outcome.provider_message_id
+                message.last_error_code = None
             elif outcome.outcome == "rejected":
                 if message.status in {"queued", "unknown"}:
                     message.status, message.last_error_code, changed = "failed", outcome.error_code, True
@@ -1096,13 +1096,18 @@ class LegendflowDeliveryService:
                 return done
             result = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
             if result.outcome in {"timeout", "unknown"}:
+                original = result.provider_message_id
                 result = self.channel_send.lookup(prep.channel, prep.idempotency_key)
+                if original:
+                    if result.provider_message_id and result.provider_message_id != original:
+                        raise ConflictError("provider reference changed", code="receipt_reference_mismatch")
+                    result = replace(result, provider_message_id=original)
 
         def finalize(state: StoreState) -> JobOutcome:
             job = state.jobs.get((tenant_id, job_id))
             message = state.deliveries.get((tenant_id, prep.message_id))
             if (job is None or message is None or job.lease_owner != worker_id
-                        or job.lease_until != prep.lease_until or job.status != "leased"):
+                    or job.lease_until != prep.lease_until or job.status != "leased"):
                 raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
 
             state.provider_pending.discard((tenant_id, job_id))
@@ -1116,12 +1121,10 @@ class LegendflowDeliveryService:
             )
             state.attempts[(tenant_id, attempt.id)] = attempt
 
+            if result.outcome != "rejected":
+                self._remember_reference(message, result.provider_message_id)
             if result.outcome == "accepted":
                 message.apply_receipt("accepted", now)
-                if result.provider_message_id:
-                    if message.provider_message_ref and message.provider_message_ref != result.provider_message_id:
-                        raise ConflictError("provider reference changed", code="receipt_reference_mismatch")
-                    message.provider_message_ref = result.provider_message_id
                 message.last_error_code = job.last_error_code = None
                 message.version += 1
                 message.updated_at = now
@@ -1351,6 +1354,14 @@ class LegendflowDeliveryService:
     @staticmethod
     def _etag(version: int) -> str:
         return f'"{version}"'
+
+    @staticmethod
+    def _remember_reference(message: Delivery, reference: str | None) -> None:
+        if not reference:
+            return
+        if message.provider_message_ref and message.provider_message_ref != reference:
+            raise ConflictError("provider reference changed", code="receipt_reference_mismatch")
+        message.provider_message_ref = reference
 
     @staticmethod
     def _contract_ended(state: StoreState, message: Delivery) -> bool:

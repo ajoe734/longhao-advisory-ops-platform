@@ -736,3 +736,29 @@ def test_inbox_preserves_aggregate_version_independently_of_sequence(pg):
     with pytest.raises(ConflictError):
         _host(pg.dsn).consumer(environment="test").consume(dict(event, aggregate_version=8))
     assert _counts(pg)["core.outbox"] == 1
+
+
+def test_timeout_reference_survives_empty_lookup_and_refuses_replacement(pg, operator):
+    from modules.legendflow_delivery.domain import ConflictError
+    from modules.legendflow_delivery.ports import SendOutcome
+
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    host = _host(pg.dsn)
+    host.service(environment="test").dispatch_publication(TENANT, PUBLICATION_X, correlation_id=str(uuid4()))
+    host.channel_send.queue(key, SendOutcome("timeout", "original-ref"))
+    assert host.dispatch_worker(environment="test").run_once("timeout", TENANT).unknown == 1
+    restarted = _host(pg.dsn)
+    service = restarted.service(environment="test")
+    row, = service.list_deliveries(operator).data["items"]
+    assert row["state"] == "unknown" and row["provider_message_ref"] == "original-ref"
+    assert pg.db.execute("SELECT provider_message_id FROM delivery.attempt").fetchone()["provider_message_id"] == "original-ref"
+    restarted.channel_send.seed_accepted(key, "other-ref")
+    with pytest.raises(ConflictError, match="reference"):
+        service.reconcile_delivery(operator, row["id"], {"reason_code": "verify"},
+                                   expected_version=row["version"], idempotency_key="wrong-ref")
+    assert service.list_deliveries(operator).data["items"] == [row]
+    restarted.channel_send.seed_accepted(key, "original-ref")
+    confirmed = service.reconcile_delivery(operator, row["id"], {"reason_code": "verify"},
+                                           expected_version=row["version"], idempotency_key="right-ref")
+    assert confirmed.data["state"] == "accepted"
+    assert confirmed.data["provider_message_ref"] == "original-ref"
