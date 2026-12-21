@@ -21,6 +21,7 @@ from qa.test_ux_v4_research import publish_decision
 from tests.modules.people.test_ux5_effective_authority import (
     PROXY, ROLE, TICK, at, no_business_change, qualified_proxy, scope,
 )
+from tests.modules.report_signature.conftest import incoming
 
 WORK = "/api/v1/people/work-items"
 SUPERVISOR = "research-supervisor"
@@ -159,6 +160,15 @@ def test_registry_rejection_outage_and_recovery_do_not_create_a_session(people, 
             assert response.body["code"] == "PEOPLE_SIGNING_UNAVAILABLE" and response.body["retryable"]
             assert "private" not in str(response.body) and second not in str(response.body)
             request_signature(seed, version, content, etag, expected=(503,))
+        with monkeypatch.context() as patch:
+            patch.setattr(registry, "verify", lambda *_: None)
+            assert query(seed, version, status=503) == "PEOPLE_SIGNING_UNAVAILABLE"
+        for identifier, signer in ((second, seed.actor(PROXY)), (str(uuid4()), actor)):
+            registry.register(tenant, actor, second, QualifiedCredential(
+                identifier, signer, "analyst_report", expiry, "private",
+            ))
+            assert query(seed, version) == unverified
+        registry.register(tenant, actor, second, QualifiedCredential(second, actor, "analyst_report", expiry, "private"))
         assert query(seed, version) == ready
         registry.register(tenant, actor, second, QualifiedCredential(
             second, actor, "analyst_report", seed.now - timedelta(days=1), "private",
@@ -305,6 +315,29 @@ def test_work_deadline_never_becomes_a_credential_expiry(people):
     at(runtime, seed, seed.now + timedelta(days=30))
     with no_business_change(runtime, seed, version):
         assert query(seed, version) == {"qualified": False, "blocking_reason": "version_unavailable"}
+
+
+def test_superseded_candidate_invalidates_the_same_frozen_version(people):
+    runtime, seed = people
+    version, content, etag = frozen_report(seed)
+    signing_ready(seed, content["credential_id"])
+    assert query(seed, version)["qualified"]
+    candidate = report_version(seed, version).body["source_candidate_id"]
+    event = incoming(
+        "research.candidate_superseded", "M05", "research_candidate", candidate, 1,
+        {"candidate_id": candidate, "replacement_candidate_id": str(uuid4()),
+         "previous_artifact_sha256": "a" * 64, "replacement_artifact_sha256": "b" * 64},
+        occurred_at=seed.now,
+    )
+    event["tenant_id"] = seed.world.tenant_id
+    consumer = seed.world.modules["M07"].consumer
+    assert consumer.consume(event).result_code == "candidate_marked_superseded"
+    assert consumer.consume(event).status == "duplicate"
+    with no_business_change(runtime, seed, version):
+        assert query(seed, version) == {"qualified": False, "blocking_reason": "version_unavailable"}
+        assert request_signature(seed, version, content, etag, expected=(409,)).body["code"] == (
+            "source_candidate_superseded"
+        )
 
 
 def test_no_qualification_when_people_is_not_configured():

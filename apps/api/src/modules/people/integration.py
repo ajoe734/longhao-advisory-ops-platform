@@ -12,6 +12,7 @@ from longhao_platform.synthetic_identities import PERSONAS
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
 from modules.report_signature.domain import ActorContext, DomainError, ForbiddenError, NotFoundError
+from modules.report_signature.ports import QualifiedCredential
 
 from .policy import PURPOSE, ResearchWork, StaffIdentity
 from .repository import SQLitePeopleRepository
@@ -109,6 +110,9 @@ class SyntheticResearchQueue:
             return None
         except (DomainError, OSError):
             raise signing_unavailable() from None
+        if (not isinstance(credential, QualifiedCredential) or not isinstance(credential.expires_at, datetime)
+                or credential.expires_at.utcoffset() is None):
+            raise signing_unavailable()
         if (credential.signer_id, credential.credential_id, credential.scope) != (actor, credential_id, PURPOSE):
             return None
         return credential.expires_at
