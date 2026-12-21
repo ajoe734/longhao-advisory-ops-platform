@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 from pydantic import ValidationError
 
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.bus import HandlerSpec
+from longhao_platform.bus import CommandBus, HandlerSpec
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal
 from modules.finance_control.domain import FINANCE_CHECKER, FINANCE_OPERATOR
 
@@ -44,11 +44,16 @@ def _participant(state: dict, name: str, actor: Principal) -> None:
 
 
 class Payables:
-    def __init__(self, runtime: PlatformRuntime, source: PayableSource | None):
+    def __init__(self, runtime: PlatformRuntime, source: PayableSource | None, *,
+                 bus: CommandBus | None = None):
         if runtime.config.environment not in {"test", "development"} or runtime.config.synthetic_providers is not True:
             raise PlatformError(500, "PAYABLE_SYNTHETIC_ONLY")
         self.source = source
-        self.bus = runtime.commands
+        # Explicit injection only: a durable bus replaces the runtime's in-memory
+        # bus wholesale. There is no second, parallel command path or dual write.
+        # Composing twice on the same runtime must fail the same way regardless of
+        # which bus backs it -- CommandBus.register() below is what enforces that.
+        self.bus = bus if bus is not None else runtime.commands
         # As in M14 VendorGovernance, a receipt can be returned before the handler.
         # Require entry via execute() even for replay, never a login role alone.
         self._dispatch = str(uuid4())
