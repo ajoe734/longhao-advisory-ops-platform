@@ -2624,6 +2624,8 @@ def validate_return(data, original, settled):
 def validate_settlement(data, context, original):
     from decimal import Decimal
 
+    require(set(data) == {"binding", "callback", "samples", "missing", "trace", "posted", "adjustments",
+                          "rights", "confirmed", "commission_run", "correction"}, "invalid settlement fields")
     before = original["after"]
     identifier = before["id"]
     row = original["impact"]["refund"]
@@ -2642,6 +2644,7 @@ def validate_settlement(data, context, original):
     impact = first["impact"]
     final = impact["refund"]
     for index, sample in enumerate((first, replay)):
+        require(set(sample) == {"response", "effects", "impact", "etag", "audits"}, "invalid callback sample")
         response = sample["response"]
         finance_reference(seen, response["receipt_id"])
         finance_reference(seen, response["correlation_id"])
@@ -2698,9 +2701,13 @@ def validate_settlement(data, context, original):
     require(list(adjustments) == [], "extra adjustments")
 
 
-def apply_refund_chain(folder, context, cases):
+def apply_refund_chain(folder, context, cases, problem):
     by_id = {case["case_id"]: case for case in cases}
     screens = [by_id[k] for k in REFUND_CHAIN[:2]]
+    selected = [by_id[k] for k in REFUND_CASES if k in context["selected"]]
+    for case in selected:
+        case.update(test_id="run.py::settle_refund", scope="partial_refund_chain",
+                    entry=screens[0]["entry"], reason=problem or "requires both refund and recovery probes")
     if any(screen["result"] != "PASS" for screen in screens):
         return
     evidence = {k: v for screen in screens for k, v in screen["evidence"].items()}
@@ -2713,7 +2720,7 @@ def apply_refund_chain(folder, context, cases):
     for key, scope in zip(REFUND_CASES, ("confirmed_refund", "unknown_investigation", "commission_reversal"), strict=True):
         if key not in context["selected"]:
             continue
-        by_id[key].update(test_id="run.py::settle_refund", scope="partial_" + scope,
+        by_id[key].update(scope="partial_" + scope,
                           entry=screens[0]["entry"].replace(":id", original["after"]["id"]),
                           executed=1, result="PASS", reason="synthetic partial probe only", evidence=evidence)
 
@@ -2752,8 +2759,8 @@ def report(folder, context, rows, selected, commands, problem=None):
                           executed=int(state in ("PASS", "FAIL")), skipped=0, result=state,
                           reason=reason, evidence=evidence))
 
-    if refund_chain(selected) and not problem:
-        apply_refund_chain(folder, context, cases)
+    if refund_chain(selected):
+        apply_refund_chain(folder, context, cases, problem)
     totals = {state: sum(row["result"] == state for row in cases)
               for state in ("PASS", "FAIL", "BLOCKED", "NOT_RUN")}
     # No registered probe grants a complete screen or acceptance pass.

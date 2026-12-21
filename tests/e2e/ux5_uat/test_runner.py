@@ -384,7 +384,7 @@ def test_refund_chain(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["exit_code"] == 0 and checked["acceptance"] == "NOT_RUN"
     assert {r["case_id"] for r in checked["cases"] if r["result"] == "PASS"} == set(selected)
-    for fault in ("binding", "duplicate", "offset", "return", "empty", "missing"):
+    for fault in ("binding", "duplicate", "offset", "return", "skip", "empty", "missing"):
         broken = json.loads(json.dumps(settlement))
         if fault == "binding":
             broken["binding"]["run_id"] = "other"
@@ -392,6 +392,8 @@ def test_refund_chain(tmp_path, monkeypatch):
             broken["samples"][1]["effects"]["outbox"] += 1
         elif fault == "offset":
             broken["adjustments"][0]["replies"][1]["id"] = "other"
+        elif fault == "skip":
+            broken["samples"][0]["skipped"] = 1
         elif fault == "return":
             broken["correction"]["attempts"][1]["status"] = 200
         elif fault == "empty":
@@ -428,3 +430,17 @@ def test_candidate_matrix_missing_runtime(tmp_path, suite, channel):
     assert report["binding"]["channel"] == channel
     assert report["problem"] == ("visible Edge requires Windows" if channel == "msedge" else "Node and npm required")
     assert "run.py exit 2" in (root / "commands.log").read_text()
+
+@pytest.mark.parametrize("case", receipt.REFUND_CASES)
+def test_business_case_cli_dependencies(case, monkeypatch, tmp_path):
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    monkeypatch.setattr(sys, "argv", ["run.py", str(tmp_path), "--case", case, "--product-sha", head,
+                                     "--tool-sha", head, "--run-id", "individual"])
+    _, context, rows, selected = receipt.arguments()
+    assert selected == [case, "S16.2", "S21.2"]
+    report = receipt.report(tmp_path, context, rows, selected, {}, "missing browser")
+    assert report["exit_code"] == 2
+    cases = {row["case_id"]: row for row in report["cases"]}
+    assert cases[case]["test_id"] == "run.py::settle_refund"
+    assert cases[case]["reason"] == "missing browser" and cases[case]["result"] == "BLOCKED"
+    assert all(cases[k]["result"] == "NOT_RUN" for k in receipt.REFUND_CASES if k != case)

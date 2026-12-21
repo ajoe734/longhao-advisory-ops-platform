@@ -998,3 +998,22 @@ python3 -m pytest -q -rs --tb=short -p no:cacheprovider "$U"/{test_compliance,te
 ```
 
 修正版三項檢查均退出 0。JUnit 共 155 過（制度 42、runner 26、收據 48、CI 接線 39），0 敗、0 錯誤、0 略過，Starlette TestClient 提示 httpx 棄用一次。其後僅補本文，完整交審 SHA 由本卡 handoff 與 PR #332 head 對照。本輪未改契約、migration 或公司設定。VM 無開埠或瀏覽器實跑，替身不證明瀏覽器會送出圖示請求或畫面正確。上表三寬截圖、同版獨審、必要 CI、合併與母卡驗收待證，維持 PARTIAL／NOT_RUN。
+
+## UX5-UAT-PREP 同輪退款與獎金追調
+
+僅於允許啟動工作台的環境執行。用新目錄，同一乾淨 checkout、同一產品與工具 SHA。Windows PowerShell 使用 `python`、`--channel msedge` 和有桌面的 Windows 工作階段。保留 1280、1440、1600 × 900 的畫面、鍵盤步驟、去除授權資訊的 HTTP 與原件摘要。瀏覽器缺件或非 Windows 的 Edge 一律失敗。
+
+```bash
+set -euo pipefail
+sha=$(git rev-parse HEAD)
+out=$(mktemp -d)/chain
+args=("$out" --product-sha "$sha" --tool-sha "$sha" --run-id "refund-$(date +%s)"
+      --channel chrome --case S16.2 --case S21.2 --case UX5-UC-16-C-N01 --case UX5-UC-16-C-E01 --case E2E-05)
+python3 tests/e2e/ux5_uat/run.py "${args[@]}"
+pin=$(sha256sum "$out/receipt.json" | cut -d' ' -f1)
+python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$pin"
+```
+
+三個業務 ID 任選一個會帶入兩個畫面，僅回填所選 ID 的局部探測。兩畫面單獨執行仍維持唯讀。先封存兩份 world，再用同一個合成 app 的 TestClient 收確認回調、重播、核帳、讀權益與追調。另製一張 1 TWD 錯額草案測退回。這些 API 步驟沒有操作 S16.3 畫面。收據保留 355 列，`partial_*` 的 PASS 僅指探測斷言，`--require-full` 仍應退出 2。
+
+新增 `ux5-browser-evidence` 矩陣按候選原始 SHA 執行 Chrome 與 Edge 同輪退款。另一個 Chrome job 補 S00.2、S07.1、S15.1、S15.2、S17.3、S18.3 的獨立診斷。各隔離世界的證據只供該畫面使用。下載 `ux5-<suite>-<channel>-<run>-<attempt>` 核對 commands.log、receipt.json、兩組 JSON trace、PNG 與 settlement.json。另保留既有 ux5-uat 正負例與離線回歸。詳見[實作與證據邊界](../../../project/ux-v5-evidence/UX5-UAT-PREP/README.md)。
