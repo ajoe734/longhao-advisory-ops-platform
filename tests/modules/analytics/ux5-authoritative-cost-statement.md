@@ -159,3 +159,79 @@ python3 -B -m pytest -q qa/test_ux_v4_uat.py tests/e2e/ux5_uat/test_analytics.py
 執行而未重跑確認，留待下一張能啟動瀏覽器／Windows Edge 環境的卡片處理。
 正式 M14 供應端、其宿主注入（`http.py:163`）與正式分攤政策核定機制、與
 母卡的完整經營分析驗收仍待後續卡片與母卡處理。
+
+## 第三輪：CI 離線夾具缺口與修正
+
+候選 `66267c5a547dc38ab8ec68d07542f81ecd8217c1` 交 Codex 獨審後，CI run
+`50910973445` job `157155275456` 回報失敗。此套件
+（`tests/e2e/ux4_uat/windows/`）不需真正啟動瀏覽器或 Windows 桌面——
+`test_scenario_fixture.py`／`test_manual_scenarios.py` 經
+`build_fixture()` 直接以 `runpy` 在行程內執行
+`apps/admin/tests/serve-workbench.py` 並呼叫產出的 ASGI app，不經網路，
+故可在本 VM 以一般 `pytest` 離線重現與驗證，不受前述瀏覽器限制。
+
+**重現（修正前，`git stash` 還原 `run_windows.py` 到候選
+`66267c5a` 內容）：**
+
+```sh
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -q \
+  tests/e2e/ux4_uat/windows/test_scenario_fixture.py::test_taipei_periods_and_recognition \
+  tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_manual_preserves_replay_scenarios --tb=line
+```
+
+結果：2 敗、退出 1，與 CI 逐字相符——兩案例均在
+`test_scenario_fixture.py:125` 的 `check_ledger`
+斷言 `assert sum(source_cost) == Decimal('900.01')` 得
+`AssertionError: assert 0 == Decimal('900.01')`。
+
+**根因：** 本卡第二輪移除 `module_facts.py::ModuleFacts.__init__` 的隱式
+`cost_statement_source or SyntheticWorldCostStatementPort(world)` 預設後，
+`apps/api/src/longhao_platform/http.py:163`
+（`create_app` 內 `ModuleFacts(lambda: existing_world(runtime),
+runtime.store)`，**本卡明訂保留、不得修改的正式宿主注入缺口**）
+不再取得任何清冊來源，`cost_statement_source` 維持 `None`。
+`tests/e2e/ux4_uat/windows/scenario_fixture.py:155-160` 的 `midnight()`
+仍直接寫入 `world.modules["M14"].services["analytics_cost_statement"]`，
+這個鍵正是 `SyntheticWorldCostStatementPort.read()` 讀取的來源——此測試
+夾具本就是合成埠的消費端，只是本卡修正正式隱式回落後，`serve-workbench.py`
+啟動的正式 host 不再有任何管道把這筆合成資料接到 `ModuleFacts`。
+
+**修正（`tests/e2e/ux4_uat/windows/run_windows.py::build_fixture`）：**
+不改 `http.py`、不恢復正式隱式回落、不變動既有斷言（`900.01` 維持）。
+在 `runpy.run_path` 執行 `serve-workbench.py` 期間，以
+`unittest.mock.patch.object(ModuleFacts, "__init__", ...)` 暫時包覆
+建構子；包覆版只在呼叫端未顯式傳入 `cost_statement_source`
+（即 `http.py:163` 這條不可修改的正式呼叫）時，代入
+`SyntheticWorldCostStatementPort(world)` 再呼叫原建構子，顯式注入的呼叫
+（本卡其餘測試、`qa/test_ux_v4_analytics.py` 等）不受影響、原樣傳遞。
+範圍與既有手法（`apps/admin/tests/serve-workbench.py` 對
+`world.service('M09','channel_send').send` 的 monkeypatch）一致：只在
+這個離線測試夾具的行程內，比照缺件的宿主注入，不碰共享原始碼。
+
+**修正後重現同一組案例：**
+
+```sh
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -q tests/e2e/ux4_uat --tb=short
+```
+
+42 passed（77 subtests passed），退出 0，162.93 秒；涵蓋前述兩個失敗案例
+在內的整套 `tests/e2e/ux4_uat/`（`smoke`／`replay`／`manual` 三種
+fixture mode 皆經過，含本卡修改的 `build_fixture()`）。還原修正前
+（`git stash` 單獨還原 `run_windows.py`）僅重跑上述兩案例得 2 敗、退出 1，
+修正後同一組 42 項整套通過、退出 0。
+
+**write_scopes 範圍擴充申請：**
+`tests/e2e/ux4_uat/windows/run_windows.py` 不在本卡原始
+`write_scopes` 清單，但其既有斷言（`900.01`）在本卡第二輪移除正式隱式
+回落後必然失敗，且修正範圍與第二輪已核准擴充的
+`test_ux5_cost_source_evidence.py`（比照 `platform_http.create_app` 內
+`ModuleFacts` 的同手法）屬同一類別：修正被本卡移除之隱式預設所破壞的
+離線測試呼叫端，不放寬任何既有斷言、不回復正式隱式回落。依本卡既有先例
+一併記錄於此，供 Codex／Supervisor 核對是否需要正式更新 `write_scopes`。
+
+**本輪未變動：** `cost_statement_port.py`、`module_facts.py`、
+`domain.py`、`README.md` 與前兩輪一致，未再修改；`tests/modules/analytics/`
+30 項新測試與既有套件未受影響（本輪只改離線 e2e 測試夾具）。
+`http.py:163` 宿主注入、正式 M14 供應端、正式分攤政策核定機制，與母卡的
+完整經營分析驗收仍是本卡明確保留、待後續卡片與母卡處理的缺口，未在本輪
+變更。
