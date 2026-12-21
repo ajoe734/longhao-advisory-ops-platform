@@ -2,6 +2,10 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from pathlib import Path
+from runpy import run_path
+import sys
+from uuid import UUID
 
 import pytest
 
@@ -540,3 +544,135 @@ def test_refund_delayed_emit_and_foreign_collision():
 
     assert snapshot(items=(item,), repository=crm, setup=delayed, cutoff=EXPIRY + 2 * TICK) == before
     assert snapshot(items=(item,), repository=crm, cutoff=EXPIRY + 3 * TICK)[0]["groups"][0]["numerator"] == "0"
+
+
+@pytest.fixture
+def expiry_history(monkeypatch):
+    # Load the sibling module's synthetic providers without registering its
+    # conftest globally or retaining its import path changes.
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    z = SimpleNamespace(**run_path(str(Path(__file__).parents[1] / "contracts_entitlements/conftest.py")))
+    m = z.m02.__wrapped__()
+    tenant, application = z.TENANT, z.APPLICATION_A
+    actor = replace(ACTOR, tenant_id=UUID(tenant))
+    package, digest = z.create_approved_package(m)
+    z.register_application(m, application, z.CUSTOMER_ACTOR, package["id"],
+                           selections=[z.service_selection("STANDARD_ADVISORY", billing_interval="month")])
+    _, _, signature = z.sign_application(m, application, package, digest)
+    gates = dict(kyc_id=new_id(), suitability_id=new_id(), clearance_id=new_id())
+    z.set_gates(m, application, **gates)
+    contract = z.accept_application(m, application, package, signature, **gates).data["contract_id"]
+    m["payments"].set_condition(tenant, application, "paid")
+    clock, repo, crm = m["clock"], m["repository"], CRM()
+
+    def evaluate(version):
+        m["service"].evaluate_entitlements(
+            z.entitlement_service_ctx(), contract, dict(cause_event_id=new_id(), policy_version="v1"),
+            expected_version=version, idempotency_key=f"evaluate-{version}")
+
+    evaluate(1)
+    world = SimpleNamespace(tenant_id=tenant, modules={
+        "M02": SimpleNamespace(repository=repo), "M10": SimpleNamespace(repository=crm)})
+    feed = SyntheticSourceInputs(world, z.NOW)
+    signal, = feed.signals(tenant, "S05")
+    expiry = signal.service_ends_at
+    source = SourceCrmService(crm, FakeEvidencePort(), source_inputs=feed, clock=clock)
+    service = AnalyticsService(ModuleFacts(lambda: world), None, clock=clock)
+
+    def generate(key):
+        source.generate_source(ActorContext(tenant, str(actor.actor_id), actor.roles), "S05", {"number": 1},
+                               expected_version=1, key=key, correlation_id=new_id())
+
+    def read(at):
+        query = ("2026-12-01", "2027-01-01", "module_data", at.isoformat())
+        metric = next(row for row in service.view(actor, *query)["metrics"] if row["id"] == "renewal_rate")
+        detail = service.records(actor, "renewal_rate", *query, None, 0, 10)
+        fingerprint = None
+        if not metric["gaps"] and metric["groups"]:
+            selection = dict(metric="renewal_rate", group=metric["groups"][0]["key"],
+                             record_id=signal.current_entitlement_id, start=query[0], end=query[1], as_of=detail["period"]["as_of"])
+            fingerprint = ImprovementHandoff(service).preview(actor, selection).fingerprint
+        return metric, detail, fingerprint
+
+    def exercise(split=False, approved=False):
+        if split:
+            generate("generate-first")
+            clock.advance(microseconds=1)
+        feed.signal_records["replay"] = replace(signal, id="replay")
+        generate("generate-replay")
+        if approved:
+            opportunity, = crm.snapshot().opportunities.values()
+            win = Conversion("win", tenant, 2, expiry, expiry, signal.customer_id, opportunity.id, "service",
+                             "application", "renewal", "transaction", "salesperson", (), (), "approved",
+                             decision_at=expiry)
+            crm.atomic(lambda state: state.conversions.update({(tenant, win.id): win}))
+        clock.value = expiry
+        before = read(expiry)
+        clock.advance(microseconds=1)
+        evaluate(2)
+        expired = read(clock())
+        clock.advance(microseconds=1)
+        evidence = new_id()
+        m["evidence"].add(tenant, evidence)
+        m["service"].terminate_contract(
+            z.operator_ctx(), contract,
+            dict(requested_at=z.wire_time(clock()), effective_at=z.wire_time(clock()), reason_code="customer_withdrawal",
+                 customer_request_evidence_id=evidence, refund_evaluation_required=True),
+            expected_version=2, idempotency_key="terminate-contract")
+        clock.advance(microseconds=1)
+        return before, expired
+
+    return exercise, read, repo, crm, expiry
+
+
+@pytest.mark.parametrize("split,approved", [(False, False), (True, False), (True, True)])
+def test_m02_expiry_history(expiry_history, split, approved):
+    exercise, read, repo, crm, expiry = expiry_history
+    before, expired = exercise(split, approved)
+
+    def reorder(state):
+        state.outbox = dict(reversed(state.outbox.items()))
+        for event in list(state.outbox.values()):
+            state.outbox["foreign", event.event_id] = replace(event, tenant_id="foreign")
+
+    repo.atomic(reorder)
+    crm.atomic(reverse_decisions)
+    for delta, version in enumerate(("2", "3", "4", "4")):
+        result = read(expiry + delta * TICK)
+        metric, detail, fingerprint = result
+        group, = metric["groups"]
+        assert (group["numerator"], group["denominator"], metric["gaps"]) == (str(int(approved)), "1", [])
+        assert fingerprint
+        assert [r["version"] for r in detail["records"][0]["sources"]
+                if r["resource"] == "expiring_entitlement"] == [version]
+        if delta < 2:
+            assert result == (before, expired)[delta]
+
+
+@pytest.mark.parametrize("fault", ["foreign", "middle", "latest", "contract", "time", "duplicate", "decision"])
+def test_m02_unverified_history(expiry_history, fault):
+    exercise, read, repo, _, expiry = expiry_history
+    exercise()
+
+    def corrupt(state):
+        for key, event in list(state.outbox.items()):
+            if event.event_type != "entitlement.changed":
+                continue
+            if event.aggregate_version == {"middle": 3, "latest": 4}.get(fault, 2):
+                if fault in ("foreign", "middle", "latest"):
+                    del state.outbox[key]
+                    state.outbox["foreign", event.event_id] = replace(event, tenant_id="foreign")
+                elif fault == "contract":
+                    event.payload["contract_id"] = "other"
+                elif fault == "time":
+                    state.outbox[key] = replace(event, occurred_at=expiry + TICK)
+                elif fault == "duplicate":
+                    state.outbox[key[0], "duplicate"] = replace(event, event_id="duplicate")
+                else:
+                    del state.entitlement_decisions[key[0], event.payload["decision_id"]]
+
+    repo.atomic(corrupt)
+    metric, detail, _ = read(expiry)
+    assert metric["gaps"] and metric["gaps"] == detail["gaps"]
+    assert metric["groups"][0]["value"] is None
+    assert all(r["module"] != "M02" for r in detail["records"][0]["sources"])
