@@ -168,14 +168,6 @@ def test_original_authorization_and_replay(original):
     assert effects(s) == baseline
 
 
-class MissingAnnualAuthority(AssertionError):
-    """The composed M13 cannot revalidate the original S06 obligation."""
-
-
-@pytest.mark.xfail(
-    strict=True, raises=MissingAnnualAuthority,
-    reason="BUS-20-01: S06 attaches authority only to its intake copy of M13",
-)
 def test_original_schedule(original):
     s, service, agent, analyst, case, now, etag = original
     slot = now + timedelta(days=2)
@@ -189,9 +181,5 @@ def test_original_schedule(original):
     )
     if result.status != 200:
         assert effects(s) == baseline
-    if result.status == 503 and result.body["detail"] == "annual review authority is unavailable":
-        assert result.body["code"] == "dependency_unavailable"
-        assert service.annual_review_source is None and service.service_evidence is not None
-        raise MissingAnnualAuthority(f"update_annual_review returned 503: {result.body['detail']}")
     assert result.status == 200, result.body
     assert result.body["case_id"] == case and result.body["status"] == "scheduled"
