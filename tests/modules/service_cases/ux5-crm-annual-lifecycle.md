@@ -66,3 +66,15 @@ python3 -m pytest -q tests/modules/service_cases --ignore="$file" tests/modules/
 - `qa/test_ux_v4_service.py:92 test_dual_queue_keeps_contract_and_contact_consent_bound` 的 POST /service-cases 實得 409 annual_obligation_required。建議由 QA steward 保留拒絕斷言，改以有效來源建立佇列測資，維持分頁、歸屬及隔離覆蓋。
 
 兩檔均在本卡範圍外。未更動 CRM、共用 QA、上述 fixture 或手動建案防護。需協調上述兩檔後重跑，不能將此檢查點視作可合併候選。
+
+### DEV-16 再派工核對與拒絕路徑
+
+本輪起點 `9a43700ec8c02bac0ccdc865418d31a4cb439572` 與已推送分支一致，origin/dev 仍為上列基線。測試提交 `85a0f5a7f7065aacb7149a7606caed676a19a6ed` 僅擴充原專測。沿用上列 PYTHONPATH 與命令。
+
+| 觸發情境 | 檢查與結果 |
+| --- | --- |
+| 手建年度案缺義務、週期 | 新增 `test_manual_annual_intake_cannot_replace_s06`，用原診斷 M13 請求經 M13Controller 驗證 409 annual_obligation_required，四模組業務快照不變。獨立情境，未替 S06 補案。 |
+| 同一義務查無資料 | 兩序 `test_original_schedule` 僅在此拒絕步驟模擬 M10 lookup 回空，核對唯一呼叫的四項原鍵、409 annual_obligation_missing 與快照不變。原 503 與恢復後 200 仍走原組裝。專測 --runxfail 退出 0，8 passed，無 skip。 |
+| 舊入口仍不相容 | 在測試提交執行上節兩例最小重現，退出 1，成本 1 setup error、QA 1 failed，均命中同一手建防護。兩次執行各有 TestClient 棄用警告。整組結果沿用 A，本輪未修改產品碼或重跑整組。 |
+
+兩個入口仍未列入 write_scopes，待 Supervisor 協調後重跑整組。未送獨審或同版 CI。
