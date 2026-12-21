@@ -130,7 +130,11 @@ def test_offline_migrations_and_six_revisions(revisions):
 @pytest.fixture(scope="module")
 def cluster():
     """Normal PG on an authorized runner. No external DSN, TCP listener or reused data directory."""
-    with disposable() as (pg, data, env):
+    with disposable() as (pg, data, env), pytest.MonkeyPatch.context() as settings:
+        # libpq can otherwise inherit a service or host address even with an explicit socket path.
+        for key in list(os.environ):
+            if key.startswith("PG"):
+                settings.delenv(key)
         root = str(data.parent)
         ctl = [pg / "pg_ctl", "-D", data, "-w"]
         subprocess.run([*ctl, "-l", data / "log", "-o", f"-h '' -k {shlex.quote(root)}", "start"],
@@ -274,6 +278,17 @@ def test_m14_cannot_rewrite_identity_history_or_initiate_payment(cluster, revisi
         assert history(db, revisions[0]["payable_id"]) == expected(revisions[:1])
 
 
+@pytest.mark.parametrize("field", ["supplier_id", "voucher_id"])
+def test_correction_cannot_swap_the_original_even_with_matching_acceptance(cluster, revisions, field):
+    stage(cluster, revisions[:3])
+    correction = revisions[3]
+    correction["voucher"][field] = correction["acceptance"][field] = str(uuid4())
+    with pytest.raises(errors.CheckViolation, match="original or head mismatch"):
+        stage(cluster, [correction])
+    with session(cluster) as db:
+        assert history(db, correction["payable_id"]) == expected(revisions[:3])
+
+
 @pytest.mark.parametrize("actor", [MAKER.actor_id, SERVICE, DISABLED, WRONG_ROLE, OTHER_ONLY])
 def test_checker_must_be_distinct_enabled_authorized_human(cluster, revisions, actor):
     stage(cluster, revisions[:5])
@@ -283,3 +298,152 @@ def test_checker_must_be_distinct_enabled_authorized_human(cluster, revisions, a
     with session(cluster) as db:
         assert history(db, revisions[0]["payable_id"]) == expected(revisions[:5])
     stage(cluster, revisions[5:])
+
+
+@pytest.mark.parametrize(("version", "path", "value"), [
+    (1, "voucher.gross.amount", "1050.0000001"),   # would round to a valid total
+    (1, "voucher.tax_amount", "49.99"),
+    (1, "voucher.period_end", "2026-02-28"),
+    (1, "voucher.budget_cleared", "true"),
+    (1, "voucher.supplier_version", 0),
+    (2, "voucher.supplier_version", 4),             # same voucher version, changed evidence
+    (2, "acceptance.tenant_id", str(OTHER)),
+    (2, "acceptance.supplier_id", str(uuid4())),
+    (2, "acceptance.voucher_id", str(uuid4())),
+    (2, "acceptance.voucher_version", 6),
+    (2, "acceptance.accepted", False),
+    (2, "acceptance", None),
+    (3, "submitted_by", str(CHECKER.actor_id)),
+    (3, "policy", None),
+    (3, "policy.tenant_id", str(OTHER)),
+    (3, "policy.tax_rate", "0.049999"),
+    (3, "policy.tax_code", "OTHER"),
+    (3, "policy.ceiling.currency", "USD"),
+    (3, "policy.ceiling.amount", "1049.999999"),
+    (4, "acceptance.version", 2),                  # changed voucher binding, old proof version
+    (4, "acceptance.version", 1),
+    (4, "submitted_by", str(MAKER.actor_id)),       # correction must invalidate submission
+    (6, "policy.approval_version", "trial-3"),
+    (6, "policy.tax_version", "tax-3"),
+    (6, "policy.ceiling.amount", "1050.0"),        # equal number, different signed-off string
+    (6, "acceptance.version", 4),
+])
+def test_reject_inconsistent_snapshot(cluster, revisions, version, path, value):
+    stage(cluster, revisions[:version-1])
+    invalid = deepcopy(revisions[version-1])
+    target = invalid
+    *parents, field = path.split(".")
+    for parent in parents:
+        target = target[parent]
+    target[field] = value
+    with pytest.raises(errors.CheckViolation):
+        stage(cluster, [invalid])
+    with session(cluster) as db:
+        assert history(db, invalid["payable_id"]) == expected(revisions[:version-1])
+
+
+@pytest.mark.parametrize("control", ["budget_cleared", "account_verified"])
+def test_controls_block_submission_even_when_verified(cluster, revisions, control):
+    for row in revisions[:3]:
+        row["voucher"][control] = False
+    stage(cluster, revisions[:2])
+    with pytest.raises(errors.CheckViolation) as failure:
+        stage(cluster, [revisions[2]])
+    assert failure.value.diag.constraint_name == "payable_trial_policy"
+
+
+def test_rollback_before_and_after_evidence_and_at_commit(cluster, revisions):
+    draft, verified = revisions[:2]
+    uid = draft["payable_id"]
+    with pytest.raises(errors.DivisionByZero):
+        with session(cluster) as db:
+            db.execute(head(draft))
+            db.execute("SELECT 1/0")
+    with session(cluster) as db:
+        assert db.execute("SELECT version FROM finance.payable WHERE id=%s", (uid,)).fetchall() == []
+        assert history(db, uid) == []
+    stage(cluster, [draft])
+    with pytest.raises(errors.ForeignKeyViolation) as missing:
+        with session(cluster) as db:
+            assert db.execute(cas(verified)).fetchone() == (2,)
+    assert missing.value.diag.constraint_name == "payable_current_revision"
+    with pytest.raises(errors.DivisionByZero):
+        with session(cluster) as db:
+            assert db.execute(cas(verified)).fetchone() == (2,)
+            db.execute(revision(verified))
+            assert history(db, uid) == expected(revisions[:2])
+            db.execute("SELECT 1/0")
+    with session(cluster) as db:
+        assert db.execute("SELECT version FROM finance.payable WHERE id=%s", (uid,)).fetchone() == (1,)
+        assert history(db, uid) == expected([draft])
+        with pytest.raises(errors.CheckViolation, match="head mismatch"), db.transaction():
+            db.execute(revision(verified))
+    stage(cluster, [verified])
+
+
+def test_no_missing_revision_or_approval_shortcut(cluster, revisions):
+    stage(cluster, revisions[:1])
+    with pytest.raises(errors.CheckViolation, match="invalid payable predecessor"):
+        with session(cluster) as db:
+            for row in revisions[1:3]:
+                assert db.execute(cas(row)).fetchone() == (row["version"],)
+            db.execute(revision(revisions[2]))
+    with pytest.raises(errors.CheckViolation, match="invalid payable predecessor"):
+        stage(cluster, [{**revisions[5], "version": 2}])
+    stage(cluster, revisions[1:3])
+    with pytest.raises(errors.CheckViolation, match="invalid payable predecessor"):
+        stage(cluster, [{**revisions[2], "version": 4}])
+
+
+def test_two_creators_one_original(cluster, revisions):
+    barrier = Barrier(2, timeout=10)
+    draft = revisions[0]
+    voucher_id = draft["voucher"]["voucher_id"]
+
+    def create(row):
+        try:
+            with session(cluster) as db:
+                pid = db.info.backend_pid
+                assert db.execute("SELECT id FROM finance.payable WHERE voucher_id=%s",
+                                  (voucher_id,)).fetchone() is None
+                barrier.wait()
+                db.execute(head(row))
+                db.execute(revision(row))
+            return pid, row["payable_id"]
+        except errors.UniqueViolation as error:
+            assert error.diag.constraint_name == "payable_tenant_id_voucher_id_key"
+            return pid, None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(create, [draft, {**draft, "payable_id": str(uuid4())}]))
+    assert len({pid for pid, _ in results}) == 2
+    winner, = [uid for _, uid in results if uid is not None]
+    with session(cluster) as db:
+        assert db.execute("SELECT id::text FROM finance.payable WHERE voucher_id=%s",
+                          (voucher_id,)).fetchall() == [(winner,)]
+        assert history(db, winner) == expected([draft])
+
+
+def test_two_checkers_one_expected_version(cluster, revisions):
+    stage(cluster, revisions[:5])
+    barrier = Barrier(2, timeout=10)
+    approval = revisions[5]
+    uid = approval["payable_id"]
+
+    def compete(actor):
+        with session(cluster) as db:
+            assert db.execute("SELECT version FROM finance.payable WHERE id=%s", (uid,)).fetchone() == (5,)
+            barrier.wait()
+            updated = db.execute(cas(approval)).fetchall()
+            if updated:
+                assert updated == [(6,)]
+                db.execute(revision({**approval, "approved_by": str(actor)}))
+            return db.info.backend_pid, str(actor) if updated else None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(compete, [CHECKER.actor_id, SECOND_CHECKER]))
+    assert len({pid for pid, _ in results}) == 2
+    winner, = [actor for _, actor in results if actor is not None]
+    with session(cluster) as db:
+        assert db.execute("SELECT version FROM finance.payable WHERE id=%s", (uid,)).fetchone() == (6,)
+        assert history(db, uid) == expected([*revisions[:5], {**approval, "approved_by": winner}])
