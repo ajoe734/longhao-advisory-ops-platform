@@ -173,13 +173,21 @@ def test_linked_receipt_missing_latest_returns_retryable_problem():
         damaged = repo.snapshot()
         del damaged.registrations[world.tenant_id, rid, 1]
         repo.replace_for_test(damaged)
-        missing = client.get(f"{LIST}/{rid}", headers=auth(OPERATOR))
+        supplied = str(uuid4())
+        headers = {**auth(OPERATOR), "X-Correlation-Id": supplied}
+        missing = client.get(f"{LIST}/{rid}", headers=headers)
         assert missing.status_code == 503
         assert missing.json()["retryable"] and "items" not in missing.json()
-        assert missing.json()["correlation_id"] == missing.headers["X-Correlation-Id"]
+        reference = missing.headers["X-Correlation-Id"]
+        assert missing.json()["correlation_id"] == reference != supplied
+        assert missing.json()["instance"] == f"urn:longhao:correlation:{reference}"
         assert repo.snapshot() == damaged
         repo.replace_for_test(saved)
-        assert client.get(f"{LIST}/{rid}", headers=auth(OPERATOR)).json()["id"] == rid
+        recovered = client.get(f"{LIST}/{rid}", headers=headers)
+        assert recovered.status_code == 200 and recovered.json()["id"] == rid
+        audit, = repo.snapshot().audit_events[len(saved.audit_events):]
+        assert (audit.action, audit.aggregate_id) == ("m01.get_legendflow_registration", rid)
+        assert len({supplied, reference, recovered.headers["X-Correlation-Id"], audit.correlation_id}) == 4
 
 
 if __name__ == "__main__":

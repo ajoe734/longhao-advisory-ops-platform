@@ -313,17 +313,19 @@ def create_fastapi_router(
                     request_body = {}
             headers = dict(request.headers)
             query: dict[str, Any] = dict(request.query_params)
-            if operation_id in {_REGISTRATION_LIST, _REGISTRATION_DETAIL}:
-                # The platform generates this ID and overwrites the response header.
-                correlation_id = getattr(request.state, "correlation_id", None)
-                if correlation_id:
-                    headers["x-correlation-id"] = correlation_id
+            platform_id = getattr(request.state, "correlation_id", None)
             if operation_id == _REGISTRATION_LIST:
+                if platform_id:
+                    headers["x-correlation-id"] = platform_id
                 # A plain dict would silently accept the last occurrence of a filter.
                 for name in _REGISTRATION_QUERY & query.keys():
                     values = request.query_params.getlist(name)
                     if len(values) > 1:
                         query[name] = values
+            elif operation_id == _REGISTRATION_DETAIL and platform_id:
+                # Detail reads have their own M01 audit or refusal reference.
+                # Neither the caller nor the platform supplies that ID.
+                headers.pop("x-correlation-id", None)
             result = controller.handle(
                 operation_id,
                 context,
@@ -332,6 +334,13 @@ def create_fastapi_router(
                 query=query,
                 headers=headers,
             )
+            if operation_id == _REGISTRATION_DETAIL and result.status == 503 and platform_id:
+                # A missing original has no successful read audit. Use the
+                # platform's response reference for the retryable problem.
+                return JSONResponse(
+                    {**result.body, "correlation_id": platform_id, "instance": f"urn:longhao:correlation:{platform_id}"},
+                    status_code=result.status, headers={**result.headers, "X-Correlation-Id": platform_id},
+                )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 
         endpoint.__name__ = operation_id
