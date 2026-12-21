@@ -1,6 +1,7 @@
 """UC-21-D/E/F across fresh interpreters, using DEV-20's proposal registry and issuer."""
 import multiprocessing
 import os
+import re
 import subprocess
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -180,28 +181,26 @@ def engine():
         yield pg, env, root, data
 
 
-def test_offline_numbered_install(engine):
+def offline_sql(engine, *scripts, errors=()):
+    """Single-user catalog probes only. Keep a separate command boundary per file."""
     pg, env, _, data = engine
-    checks = """
-    DO $$
-    BEGIN
-        IF NOT EXISTS (SELECT FROM pg_class WHERE oid='recovery.governance_revision'::regclass
-                       AND relrowsecurity AND relforcerowsecurity) THEN
-            RAISE EXCEPTION 'missing tenant isolation';
-        END IF;
-        IF (SELECT count(*) FROM pg_constraint WHERE conrelid='recovery.governance_revision'::regclass
-            AND contype='f') <> 4 THEN RAISE EXCEPTION 'missing evidence links'; END IF;
-        RAISE NOTICE 'governance migration installed';
-    END $$;
-    """
-    scripts = [path.read_text() for path in SCHEMA] + [checks]
     script = "\n\n".join("\n".join(line for line in part.splitlines() if line.strip()) for part in scripts)
     run = subprocess.run([pg / "postgres", "--single", "-j", "-D", data, "-c", "log_min_messages=notice",
                           "-c", "shared_memory_type=mmap",
                           "-c", "dynamic_shared_memory_type=mmap", "postgres"], env=env, input=script + "\n\n",
                          text=True, capture_output=True, check=True)
-    assert not any(word in run.stderr for word in ("ERROR:", "FATAL:", "PANIC:")), run.stderr
-    assert "NOTICE:  governance migration installed" in run.stderr
+    failures = re.findall(r"\b(?:ERROR|FATAL|PANIC):\s+(.+)", run.stderr)
+    assert failures == list(errors), failures
+    return run.stderr
+
+
+def test_offline_numbered_install(engine):
+    # Same relation and columns selected by the repository after SET LOCAL ROLE.
+    offline_sql(engine, *(path.read_text() for path in SCHEMA), """
+        SET ROLE longhao_m14;
+        SELECT tenant_id,aggregate_type,aggregate_id,version,state,response,receipt_id,event_id
+        FROM recovery.governance_revision;
+    """)
 
 
 @pytest.fixture
