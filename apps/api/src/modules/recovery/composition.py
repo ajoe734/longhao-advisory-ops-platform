@@ -10,7 +10,7 @@ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, Principal
 
-from . import privacy, security_incident, vendor
+from . import privacy, privacy_ports, security_incident, security_incident_ports, vendor, vendor_ports
 from .privacy import PrivacyRequests
 from .privacy_ports import PrivacyAccess, PrivacyOriginals, PrivacyReceipts
 from .security_incident import SecurityIncidents
@@ -100,7 +100,8 @@ def configure_trusted_governance(runtime: PlatformRuntime, sources: TrustedGover
     """Bind the native issuer and owner projections before creating the router."""
     with _COMPOSITION_LOCK:
         if (runtime.config.synthetic_providers is not False or runtime.config.environment == "production"
-                or isinstance(runtime.base_authenticator, SyntheticAuthenticator)):
+                or isinstance(runtime.base_authenticator, SyntheticAuthenticator)
+                or isinstance(runtime.authenticator, SyntheticAuthenticator)):
             raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
         if hasattr(runtime, "_recovery_services") or hasattr(runtime, "_governance_ports"):
             raise PlatformError(500, "GOVERNANCE_ALREADY_CONFIGURED")
@@ -121,14 +122,14 @@ def configure_trusted_governance(runtime: PlatformRuntime, sources: TrustedGover
             incident_access=access(security_incident.AGGREGATE, impact=sources.incident_evidence,
                                    evidence=sources.incident_evidence, lookup=sources.incident_receipts),
             incident_evidence=projections,
-            incident_receipts=receipts(security_incident.Receipt, sources.incident_receipts),
+            incident_receipts=receipts(security_incident_ports.Receipt, sources.incident_receipts),
             privacy_access=access(privacy.AGGREGATE, read=sources.privacy_originals, lookup=sources.privacy_receipts),
             privacy_originals=projections,
-            privacy_receipts=receipts(privacy.Receipt, sources.privacy_receipts),
+            privacy_receipts=receipts(privacy_ports.Receipt, sources.privacy_receipts),
             vendor_access=access(vendor.AGGREGATE, scope=sources.vendor_scopes,
                                  assessment=sources.vendor_assessments, lookup=sources.vendor_receipts),
             vendor_scopes=projections, vendor_assessments=projections,
-            vendor_receipts=receipts(vendor.ExitReceipt, sources.vendor_receipts),
+            vendor_receipts=receipts(vendor_ports.ExitReceipt, sources.vendor_receipts),
         )
 
 

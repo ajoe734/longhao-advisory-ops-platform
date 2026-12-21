@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, replace
 from typing import Literal
 from uuid import UUID
 
@@ -9,8 +10,9 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from longhao_platform.app import Authenticator
 from longhao_platform.synthetic_world import SyntheticWorld
-from longhao_platform.types import PlatformError, Request as PlatformRequest
+from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
 from .composition import compose_recovery
 from .privacy_http import create_privacy_router
@@ -56,15 +58,35 @@ def _action_headers(request: Request) -> tuple[int, str]:
     return int(match[1:-1]), key
 
 
+@dataclass(frozen=True, slots=True)
+class _GovernanceIssuer:
+    issuer: Authenticator
+
+    def authenticate(self, request: PlatformRequest) -> Principal:
+        if "x-tenant-id" in request.headers:
+            raise PlatformError(400, "UNTRUSTED_TENANT_HEADER")
+        credential = request.headers.get("authorization")
+        if not credential or "," in credential:
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+        try:
+            actor = self.issuer.authenticate(replace(request, headers={"authorization": credential}))
+        except Exception:
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED") from None
+        if type(actor) is not Principal:
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+        return actor
+
+
 def create_router(runtime, world: SyntheticWorld | None) -> APIRouter:
     services = compose_recovery(runtime, world)
     # Each child already owns its absolute /operations/... prefix.
     router = APIRouter()
     if services.workbench is not None:
         router.include_router(_provider_router(runtime, services.workbench))
-    router.include_router(create_security_incident_router(runtime.authenticator, services.incidents))
-    router.include_router(create_privacy_router(runtime.authenticator, services.privacy))
-    router.include_router(create_vendor_router(runtime.authenticator, services.vendors))
+    issuer = runtime.authenticator if world is not None else _GovernanceIssuer(runtime.authenticator)
+    router.include_router(create_security_incident_router(issuer, services.incidents))
+    router.include_router(create_privacy_router(issuer, services.privacy))
+    router.include_router(create_vendor_router(issuer, services.vendors))
     return router
 
 

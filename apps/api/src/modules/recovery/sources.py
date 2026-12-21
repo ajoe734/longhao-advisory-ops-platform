@@ -1,4 +1,4 @@
-"""Read projections and original-request lookup adapters for M07, M09 and M14."""
+"""Read-only UC-21 provider and governance projections."""
 from __future__ import annotations
 
 import re
@@ -369,8 +369,8 @@ class GovernanceProjections:
 
 @dataclass(frozen=True, slots=True)
 class OriginalReceipts:
-    expected: type
-    reader: Callable
+    expected: type[incident.Receipt] | type[personal.Receipt] | type[vendor.ExitReceipt]
+    reader: Callable[[UUID, UUID, UUID], incident.Receipt | personal.Receipt | vendor.ExitReceipt | None]
 
     def lookup(self, tenant_id: UUID, uid: UUID, operation_id: UUID):
         return _read(self.expected, self.reader, tenant_id, uid, operation_id)
