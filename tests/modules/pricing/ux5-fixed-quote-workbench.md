@@ -2,11 +2,41 @@
 
 接回 [UX5-PRICING W04／W05](../../../project/ux-v5-workpackets/UX5-PRICING.md) 的 S13.2 固定條件原件、S13.3 核決及客戶決定、UC-13-C／E 與 UC-04 查核邊界。本卡僅提供可獨立渲染的元件。母卡、原候選及外部驗收未變更。
 
+## PR #380 第二輪獨審退修｜已接受後先預覽，再重查同版證據
+
+Codex2 於 2026-12-21 07:05 UTC 退回 [PR #380](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/380) 的候選 **Q** `26a38e79750812ffc00e8c94a0b38adc422b6798`，generation `1ad80db090494a1d99342e0aee742d14`。基準 **B** `f057fb8a8a52718c4e8947019f12f8a698b13c82`。取回 `origin/dev` 至 `90a5117d93fd14afa86fa371d5d6d3234b2a0e9e`，自派發起點 `8d21e252eaef885c203a5396abc2aa7c4114d7c8` 以來定價前後端、測試及資料庫提案均無新增，沿用原分支與基準。
+
+**H** `9559c8c6c6b9590e238b188b7cbde4512c8c0f9f` 只改 [FixedQuoteWorkbench.tsx](../../../apps/admin/src/features/pricing/FixedQuoteWorkbench.tsx) 和 [工作頁測試](ux5-fixed-quote-workbench.test.mjs)。H 到本輪交審版只更新本紀錄，完整候選 SHA 以本卡 handoff 和 PR head 核對。下方初版七項驗收表仍適用，請求數、回歸與待驗項以本節為準。
+
+| 情境 | 依據與邊界 | Q → H 實測 |
+|---|---|---|
+| 已接受同版先預覽，查詢原筆再回同一來源 | [Quote.customer_preview](../../../apps/api/src/modules/pricing/quotes.py) 僅允許 awaiting_customer。[QuoteCommands.preview、accepted_for_application](../../../apps/api/src/modules/pricing/commands.py) 分別查當前政策、時間和權限。契約人員沒有內部 read_quote。 | `actual HTTP` 以狀態版 7、條件版 2 取得預覽 409。Q 在宿主回呼後仍無重查按鈕。H 的 `Case.query` 保留失敗操作，僅 GET /preview 的 409 `QUOTE_PREVIEW_UNAVAILABLE` 顯示預覽限制並保留獨立查驗。手動重查 true 才可查看一次原申辦，到期再查 false 撤下入口。 |
+| 沒有 onLocateOriginal，或前一次查驗成功後再預覽 | `Case.canCheck` 仍檢查本人、授權來源、政策與版本。沿用 [checkAcceptance](../../../apps/admin/src/features/pricing/api.ts) 對報價 ID、版本、強 ETag 和布林值的檢查。 | `unavailable preview without` 在 Q 只發一次 GET 就無法重查。H 兩輪均由人員點預覽、重查，共 4 GET、0 POST。預覽失敗清除上次有效提示和申辦入口，無自動導航。 |
+| 不得放寬其他授權及錯誤 | `operator` 四例及 `unavailable preview never`。以合成回應區分端點、狀態與錯誤碼。 | 兩版均通過。預覽 403、其他 409、查驗端點意外回相同 409 代碼、查驗 412 均封鎖兩項查詢。只有預覽權或服務身分不能重查。各例僅 1 GET、0 POST。 |
+
+行程內 [FastAPI 路由](../../../apps/api/src/modules/pricing/http.py) 使用 TestClient、正式命令與 SQLiteQuoteRepository，身分、原件和時鐘為合成資料。17 次請求中有 4 次讀原筆、2 次預覽、2 次查驗。只有兩次查驗帶 `If-Match: "7"`，GET 均無本文與冪等鍵。9 次人工 POST 的原版本、鍵和本文逐筆核對，包含一筆同版重複送達及一筆到期後被拒的回執。接受後的預覽、兩次查驗及遲到回執都維持 head、history、command、audit、outbox 筆數 `[1,7,8,7,7]`。未新增申辦或變更原約。
+
+### 第二輪重現與回歸
+
+Node 22.23.5、jsdom 26.1.0、Python 3.12.3、FastAPI 0.165.0。修改前依 Codex2 步驟於 Q 的 `actual HTTP` 在 ops 取得 accepted 後插入預覽、查詢原筆、重呈相同來源，原重查斷言退出 1，1 敗、0 略。以下窄測在 Q 為 5 過、2 敗、0 略，退出 1，在 H 為 7 過、0 敗、0 略，退出 0。
+
+```bash
+node --test --test-name-pattern='actual HTTP|unavailable preview|operator .* still blocks' tests/modules/pricing/ux5-fixed-quote-workbench.test.mjs
+node --test tests/modules/pricing/ux5-fixed-quote-workbench.test.mjs
+node --test tests/modules/{pricing/ux5-fixed-quote-workbench,contracts_entitlements/ux5-progress-load-recovery}.test.mjs
+git diff --exit-code 9559c8c6c6b9590e238b188b7cbde4512c8c0f9f HEAD -- apps/admin/src/features/pricing tests/modules/pricing/ux5-fixed-quote-workbench.test.mjs
+```
+
+- 以首輪下方的 P 指令在本輪測試檔上改用 `OLD=26a38e79750812ffc00e8c94a0b38adc422b6798` 載入 Q。定價 51 過、上述兩例失敗、0 略，退出 1。H 定價 53 過，合跑申辦進度 66 過，均 0 敗、0 略、退出 0。首輪拒絕後隱藏原件、503 同鍵恢復、同版不同回執三組回歸均通過。
+- H 重跑首輪 TypeScript 7.0.2 指令及初版 B1、C、E、F1-check，皆退出 0。定價 pytest 179 過，僅略過 32 個需 hosted PostgreSQL 16+ 雙連線的案例。訂閱與 registry 14 過。契約及 SQL 語法數量同初版。既有 Starlette 棄用與 Vite 主包容量警告仍在。未改 client、HTTP、migration、角色或共用宿主。
+- 交審文件以 `python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py`、`git diff --check` 與 `git diff --cached --check` 檢查，均退出 0。文件檢查涵蓋 224 驗收案例與 182 追蹤列，公開庫定向檢查涵蓋 1962 檔。
+- 同候選 Codex2 獨審與 hosted CI 待記錄。母卡接回正式宿主、政策、原件、LegendFlow、UC-04 交易與瀏覽器驗收。此次無產品服務、外部供應商或完整 UC-13 實跑。
+
 ## PR #380 首輪獨審退修
 
 [PR #380](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/380) 由 Codex2 於 2026-12-21 06:37 UTC 退回。基準 **B** `f057fb8a8a52718c4e8947019f12f8a698b13c82`，原候選 **P** `7e33fc33b6829ab7651d0a5b537d6301c67ac458`，generation `0d080c9efe994f71a2e3a7bdb764f6c7`。原有 46 例通過，獨審另用正式元件發現下表三項缺口。取回 `origin/dev` 至 `99e319ce1f463cae770209a0259631201502eb54`，B 之後的 #376、#377 未改定價前後端及測試。沿用原分支及 PR，未改寫歷史。
 
-本輪修正版 **G** `2d822f4b771a8aa964f34887449e469555b8c020` 包含全部程式與測試。其後只更新本紀錄。含文件的候選由本卡 handoff 記錄完整 SHA，須與遠端分支和 PR head 相同。可用 `git diff --exit-code 2d822f4b771a8aa964f34887449e469555b8c020 HEAD -- apps/admin/src/features/pricing tests/modules/pricing/ux5-fixed-quote-workbench.test.mjs` 確認程式及測試相同。
+首輪修正版 **G** `2d822f4b771a8aa964f34887449e469555b8c020` 到候選 Q 只更新本紀錄。以 `git diff --exit-code 2d822f4b771a8aa964f34887449e469555b8c020 26a38e79750812ffc00e8c94a0b38adc422b6798 -- apps/admin/src/features/pricing tests/modules/pricing/ux5-fixed-quote-workbench.test.mjs` 確認程式及測試相同。
 
 | Codex2 退修情境 | 正式呼叫與修正 | P → G 的 DOM 與請求結果 | 證據與限制 |
 |---|---|---|---|
@@ -64,7 +94,7 @@ node --test tests/modules/{pricing/ux5-fixed-quote-workbench,contracts_entitleme
 
 [HTTP](../../../apps/api/src/modules/pricing/http.py) 與 [命令層](../../../apps/api/src/modules/pricing/commands.py) 為實際依據，路徑沿用 [DEV-4 提案](../../../database/proposals/ux-v5/pricing/quote-http-contract.md)。七個操作皆在 `/api/v1/pricing/quotes/{quote_id}` 下。GET 根路徑可帶單一歷史狀態版 version。GET /preview 只按條件版核對公開欄位，金額保留十進位字串。GET /acceptance 使用原狀態版 If-Match 並核對回應 ETag。POST 根路徑用強零版，/revisions 使用原狀態版且條件版加一，/decisions、/receipts 只送 evidence_id，核對同一條件版與摘要。各寫入保留原鍵、原 ETag 及固定本文。
 
-同 fetcher、scope、身分類別與報價內，送出中與未解命令跨元件重掛仍隔離。連點、查詢、重新渲染不自動 POST。未知結果即使讀回新狀態，仍不能僅由 GET 的觀察值證明該鍵成功。409／412 要求重查比較與重新取得來源。只有明確在派發前回 QUOTE_AUTHORITY_UNAVAILABLE 的 503，且人工讀回最新同版、原件與命令完全相符，才可再次確認原鍵。頁面重載與新登入不保留記憶體，正式宿主須依權威工作紀錄恢復未結命令，不能新建同意或猜測前次結果。
+同 fetcher、scope、身分類別與報價內，送出中與未解命令跨元件重掛仍隔離。連點、查詢、重新渲染不自動 POST。未知結果即使讀回新狀態，仍不能僅由 GET 的觀察值證明該鍵成功。GET /preview 的 409 QUOTE_PREVIEW_UNAVAILABLE 保留有權者手動查驗接受證據的入口。其餘 409 及 412 要求重查比較與重新取得來源。只有明確在派發前回 QUOTE_AUTHORITY_UNAVAILABLE 的 503，且人工讀回最新同版、原件與命令完全相符，才可再次確認原鍵。頁面重載與新登入不保留記憶體，正式宿主須依權威工作紀錄恢復未結命令，不能新建同意或猜測前次結果。
 
 ## 初版重現與修正
 
