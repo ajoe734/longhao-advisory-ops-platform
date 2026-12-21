@@ -127,6 +127,10 @@ class SourceDecision:
     generation_id: str | None = None
     annual_receipt: dict | None = None
 
+    @property
+    def retry_annual(self) -> bool:
+        return self.signal.source == "S06" and self.reason in {"annual_review_pending", "annual_review_unclassified"}
+
 
 @dataclass(frozen=True)
 class SourceGeneration:

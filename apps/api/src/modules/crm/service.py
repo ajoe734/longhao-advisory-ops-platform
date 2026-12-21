@@ -471,10 +471,10 @@ class CrmService:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._cas(opportunity.version, expected_version)
             assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
-            if assignment and assignment.source == "S06":
-                raise ConflictError("classify the original annual review", code="annual_review_unclassified")
             if assignment:
                 self._authorize_opportunity_owner(context, opportunity)
+                if assignment.source == "S06":
+                    raise ConflictError("classify the original annual review", code="annual_review_unclassified")
                 if not assignment.recommended_at or opportunity.status not in OPPORTUNITY_OPEN_STATES:
                     raise ConflictError("the source opportunity needs an open fixed recommendation", code="recommendation_required")
                 expected_kind = OPPORTUNITY_KIND_FROM_DB[opportunity.kind]

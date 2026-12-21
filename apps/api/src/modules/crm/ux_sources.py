@@ -177,7 +177,10 @@ class SourceCrmService(CrmService):
                     continue
                 decision = self._evaluate(state, tenant, signal, applicable, now)
                 if source == "S06":
-                    if decision.reason == "annual_review_due":
+                    # After a lost response, recover the original M13 receipt even
+                    # after expiry. M13 still checks validity for any new case.
+                    existing = state.source_decisions.get((tenant, signal.id))
+                    if decision.reason == "annual_review_due" or (existing and existing.retry_annual):
                         decision = self._relay_annual(tenant, decision, now, correlation_id)
                     decision = replace(decision, generation_id=generation_id)
                 elif decision.reason == "eligible":
@@ -193,7 +196,7 @@ class SourceCrmService(CrmService):
                 else:
                     decision = replace(decision, generation_id=generation_id)
                 state.source_decisions[(tenant, signal.id)] = decision
-                if decision.reason != "annual_review_pending":
+                if not decision.retry_annual:
                     state.source_signal_receipts[(tenant, source, signal.id)] = generation_id
                 source_event_ids.append(signal.id)
                 decisions.append(self._decision_wire(state, tenant, decision))
@@ -485,7 +488,7 @@ class SourceCrmService(CrmService):
     def _pending(self, state, tenant, source, now):
         # Retain the exact event across upstream feed rotation and lost responses.
         pending = {row.signal.id: row.signal for row in self._source_rows(state, tenant, source)
-                   if row.reason == "annual_review_pending"}
+                   if row.retry_annual}
         for row in self._source_provider().signals(tenant, source):
             if row.source != source or row.occurred_at > now:
                 continue
@@ -566,7 +569,7 @@ class SourceCrmService(CrmService):
         source = signal.source
         if source == "S06":
             return SourceDecision(signal, rule.number, now, self._annual_reason(tenant, signal, now))
-        if signal.annual_event_id:
+        if signal.annual_event_id is not None:
             annual = state.source_decisions.get((tenant, signal.annual_event_id))
             if (source not in {"S05", "S07"} or not annual or not annual.annual_receipt
                     or annual.signal.customer_id != signal.customer_id

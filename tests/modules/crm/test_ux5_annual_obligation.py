@@ -158,3 +158,33 @@ def test_denials_and_original_event_version(crm, actors, feed):
     feed.events = [replace(event, id=new_id(), obligation=replace(fact, cycle_id=new_id()))]
     run(crm, actor, key="next-cycle")
     assert len(feed.cases) == 2
+
+
+def test_historical_sales_record_is_read_only_and_does_not_block_renewal(crm, actors, feed):
+    from modules.crm.domain import Opportunity
+    from modules.crm.source_policy import SourceAssignment
+    from modules.crm.synthetic_sources import OFFERS
+
+    event, = feed.events
+    tenant = actors.tenant_id
+    old = Opportunity(new_id(), tenant, 1, NOW, NOW, event.customer_id, "renewal",
+                      OFFERS["standard"].service_code, NOW + timedelta(days=1), owner_actor_id=actors.sales_id)
+    legacy = SourceAssignment("S06", 1, OFFERS["standard"], replace(event, obligation=None),
+                              actors.sales_id, NOW, 21, None)
+    state = crm.repository.snapshot()
+    state.opportunities[tenant, old.id] = old
+    state.source_assignments[tenant, old.id] = legacy
+    crm.repository.replace_for_test(state)
+    assert not crm.get_opportunity(actors.sales(), old.id).data["allowed_actions"]
+    assert not crm.source_cohorts(actors.supervisor(), "S06", correlation_id=new_id()).data["cohorts"]
+    with pytest.raises(ConflictError, match="classify"):
+        crm.change_source_case(actors.sales(), old.id, {"action": "recommend"}, expected_version=1,
+                               key="legacy-sale", correlation_id=new_id())
+    feed.events = [replace(event, id=new_id(), source="S05", condition="renewable_contract", signals=1,
+                           offer_code="standard", consent_purpose="renewal_contact", consent_evidence_id=new_id(),
+                           consent_granted=True, obligation=None)]
+    feed.current_service_active = lambda *args: True
+    assert run(crm, actors.supervisor(), "S05").data["decisions"][0]["reason"] == "assigned"
+    recovered = crm.repository.snapshot()
+    assert recovered.opportunities[tenant, old.id] == old
+    assert recovered.source_assignments[tenant, old.id] == legacy
