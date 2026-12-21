@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Protocol
 
 from .domain import ActorContext, ForbiddenError, ValidationError, canonical_hash, new_id, require_uuid, utc_now
-from .repository import InMemoryRepository, StoreState
+from .repository import Repository, Scope, StoreState
 
 
 @dataclass(frozen=True)
@@ -65,7 +65,7 @@ class CaseSummaryAutomationService:
     only a count derived from already-keyed restricted evidence asset ids.
     """
 
-    def __init__(self, repository: InMemoryRepository, assistant: CaseSummaryAssistantPort, *, environment: str = "test") -> None:
+    def __init__(self, repository: Repository, assistant: CaseSummaryAssistantPort, *, environment: str = "test") -> None:
         if environment == "production" and getattr(assistant, "is_fake", False):
             raise RuntimeError("fake M04 automation adapter is forbidden in production")
         self.repository = repository
@@ -75,6 +75,7 @@ class CaseSummaryAutomationService:
         if not self._authorized(context):
             raise ForbiddenError("actor cannot request an AML case summary")
         case_id = require_uuid(case_id, "case_id")
+        scope = Scope(context.tenant_id, "automation", case_id)
 
         def build(state: StoreState) -> AutomationRun:
             case = state.cases.get((context.tenant_id, case_id))
@@ -91,7 +92,7 @@ class CaseSummaryAutomationService:
             state.automation_runs[(context.tenant_id, run.id)] = run
             return run
 
-        return self.repository.atomic(build)
+        return self.repository.atomic(build, scope=scope)
 
     @staticmethod
     def _authorized(context: ActorContext) -> bool:
