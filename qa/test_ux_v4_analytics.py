@@ -451,7 +451,10 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement(hour, minut
     assert before["consolidated"]["recognized"] == "104000" and before["contribution"] is None
     assert [row["flows"]["collected"] for row in before["chains"]] == ["1200", "36000", "72000"]
 
+    from modules.analytics.cost_statement_port import SyntheticWorldCostStatementPort
     from modules.analytics.domain import CHAINS, CostInput, CostStatement, Evidence
+    from modules.analytics.module_facts import ModuleFacts
+    from modules.analytics.service import AnalyticsService
 
     weights = tuple((chain, 1) for chain in CHAINS)
     costs = tuple(CostInput(kind, s.now, kind, Decimal(amount), "TWD", weights,
@@ -462,19 +465,36 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement(hour, minut
                               date.fromisoformat(query["period_end"]), utc_now(), "synthetic-v1",
                               frozenset(services), (*costs, replace(costs[0], id="study-replay")))
     finance.services["analytics_cost_statement"] = statement
-    result = read(client, "/service-economics", "finance-operator", **query)
+    # http.py's host wiring injects no CostStatementPort yet -- a documented,
+    # deferred gap (see cost_statement_port.py). Exercise the explicit
+    # injection contract this card requires directly: a fresh ModuleFacts
+    # per read, matching the live, read-each-time wiring the HTTP route
+    # would have if a provider were wired, rather than reusing one instance
+    # whose per-snapshot cache would mask the later mutations below.
+    finance_principal = PERSONAS_BY_KEY["finance-operator"].principal()
+
+    def live(mode=query["mode"]):
+        facts = ModuleFacts(lambda: existing_world(runtime), runtime.store,
+                            cost_statement_source=SyntheticWorldCostStatementPort(lambda: existing_world(runtime)))
+        return AnalyticsService(facts, None, clock=utc_now)
+
+    def economics(as_of=None):
+        return live().economics(finance_principal, query["period_start"], query["period_end"], query["mode"], as_of)
+
+    result = economics()
     assert result["state"] == "complete", result["gaps"]
     assert result["consolidated"]["collected"] == "109200"
     assert result["total_cost"] == "900.01" and result["contribution"] == "103099.99"
     assert [row["contribution"] for row in result["chains"]] == ["842.85", "33985.71", "68271.43"]
     assert len(result["allocations"]) == 5 and all(row["source"]["module"] == "M14" for row in result["entries"])
-    units = index(read(client, "/metrics", "finance-operator", **query))["service_cost_per_customer"]
+    units = index(live().view(finance_principal, query["period_start"], query["period_end"],
+                              query["mode"], None))["service_cost_per_customer"]
     assert {row["key"]: row["value"] for row in units["groups"]} == dict(zip(CHAINS, ("300.01", "300", "300")))
-    assert read(client, "/service-economics", "finance-operator", **query, as_of=before["period"]["as_of"])["contribution"] is None
+    assert economics(before["period"]["as_of"])["contribution"] is None
     for invalid in (replace(statement, tenant=str(uuid4())), replace(statement, active_service_ids=frozenset(services[:2])),
                     replace(statement, end=statement.end + timedelta(days=1))):
         finance.services["analytics_cost_statement"] = invalid
-        assert read(client, "/service-economics", "finance-operator", **query)["contribution"] is None
+        assert economics()["contribution"] is None
 
 
 

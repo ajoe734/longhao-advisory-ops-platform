@@ -9,6 +9,30 @@ dict. These tests exercise the explicit `CostStatementPort` contract added in
 priority over) the SyntheticWorld registry, a failing or mismatched source
 never falls back to it, and the tenant/period/as_of/version gate applies
 uniformly regardless of which source supplied the candidate.
+
+The tests below also permanently reproduce the five findings from the first
+review round of this card's candidate (5c1f7149):
+
+1. `cost_statement_source or SyntheticWorldCostStatementPort(world)` silently
+   defaulted to the synthetic adapter both when no source was injected and
+   when an explicitly injected but falsy port was given -- replacing the
+   caller's object outright and never calling its `read`. There is now no
+   implicit default at all; a missing source keeps cost unknown, and a
+   falsy-but-real injected port is preserved and read.
+2. `matches` only checked `bool(statement.version)`, so a whitespace-only
+   version passed the gate, and an incomparable `recorded_at` (e.g. naive vs
+   aware) raised `TypeError` past the gate instead of being rejected.
+3. Nothing constrained repeated reads of the same (tenant, period) snapshot
+   to one version: `metric()` and `economy()` each called the port
+   independently, so an alternating port could serve two different
+   versions within what should be one consistent snapshot.
+4. A matching statement with no M14 world binding returned `None` from
+   `_read`, which `service.py`'s `AnalyticsService._read` then crashed on
+   (`AttributeError` from `None.samples`) instead of staying an absent
+   `Dataset`.
+5. `economy()` labelled any injected statement `synthetic_cost_statement`
+   unconditionally, so an authoritative (non-test) source with no confirmed
+   allocation policy still counted a full net contribution.
 """
 from __future__ import annotations
 
@@ -36,6 +60,8 @@ PERIOD = Period.parse(QUERY["period_start"], QUERY["period_end"], None, CUTOFF)
 ARGS = QUERY["period_start"], QUERY["period_end"], "module_data", PERIOD.view()["as_of"]
 CATEGORY_GAP = "期間成本來源不完整或相互衝突。"
 M13_GAP = "尚缺完整成本清冊及可核對的同期有效服務戶。"
+M14_LEDGER_GAP = "尚缺同期間成本及有效服務戶清冊。"
+POLICY_GAP = "正式成本來源尚未取得核定分攤政策，淨貢獻維持未知。"
 
 
 def bare_statement(**changes):
@@ -64,6 +90,31 @@ class FakePort:
         return self.result
 
 
+class FalsyPort(FakePort):
+    """Explicitly injected but falsy in a boolean context (`__len__` == 0).
+
+    The old `cost_statement_source or SyntheticWorldCostStatementPort(world)`
+    default would silently replace this object -- never calling its `read`
+    -- purely because `bool(port)` is `False`. An explicitly injected port
+    must be preserved and read regardless of its own truthiness.
+    """
+
+    def __len__(self):
+        return 0
+
+
+class AlternatingPort:
+    """Returns the next candidate on each call -- proves memoization per snapshot."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.calls = 0
+
+    def read(self, tenant, period):
+        self.calls += 1
+        return self.results[min(self.calls, len(self.results)) - 1]
+
+
 def bootstrap():
     runtime = PlatformRuntime.bootstrap()
     return runtime, existing_world(runtime)
@@ -82,10 +133,25 @@ def assert_unknown(facts):
     assert metric["value"] is metric["numerator"] is metric["denominator"] is None
 
 
-def test_default_source_is_the_synthetic_world_adapter():
+# -- Finding 1: no implicit synthetic default; an explicit falsy port is kept --
+
+def test_no_injected_source_keeps_cost_unknown_without_reading_anything():
     runtime, world = bootstrap()
+    world.modules["M14"].services["analytics_cost_statement"] = bare_statement()
     facts = ModuleFacts(lambda: world, runtime.store)
-    assert isinstance(facts.cost_statement_source, SyntheticWorldCostStatementPort)
+    assert facts.cost_statement_source is None
+    assert_unknown(facts)
+
+
+def test_an_explicitly_injected_but_falsy_port_is_preserved_and_read_once():
+    runtime, world = bootstrap()
+    world.modules["M14"].services["analytics_cost_statement"] = bare_statement()
+    port = FalsyPort(None)
+    assert not port, "the port must be falsy for this case to be meaningful"
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    assert facts.cost_statement_source is port
+    assert_unknown(facts)
+    assert port.calls == 1
 
 
 def test_explicit_port_is_read_even_when_the_world_registry_disagrees():
@@ -114,12 +180,82 @@ def test_source_failure_keeps_cost_unknown_and_never_falls_back_to_world_registr
     lambda: bare_statement(end=PERIOD.end + timedelta(days=1)),
     lambda: bare_statement(recorded_at=CUTOFF + timedelta(microseconds=1)),
     lambda: bare_statement(version=""),
+    lambda: bare_statement(version="   "),
+    lambda: replace(bare_statement(), version=123),
+    lambda: bare_statement(recorded_at=CUTOFF.replace(tzinfo=None)),
     lambda: None,
-], ids=["wrong-tenant", "wrong-start", "wrong-end", "later-than-as-of", "missing-version", "no-source"])
+], ids=["wrong-tenant", "wrong-start", "wrong-end", "later-than-as-of", "missing-version",
+        "whitespace-version", "non-string-version", "incomparable-recorded-at", "no-source"])
 def test_mismatched_or_missing_candidate_keeps_cost_unknown(candidate):
     runtime, world = bootstrap()
     facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=FakePort(candidate()))
     assert_unknown(facts)
+
+
+# -- Finding 2: `matches` centrally rejects blank/non-string version and incomparable time --
+
+@pytest.mark.parametrize("candidate, ok", [
+    (lambda: bare_statement(), True),
+    (lambda: bare_statement(tenant=str(uuid4())), False),
+    (lambda: bare_statement(start=PERIOD.start + timedelta(days=1)), False),
+    (lambda: bare_statement(end=PERIOD.end + timedelta(days=1)), False),
+    (lambda: bare_statement(recorded_at=CUTOFF + timedelta(microseconds=1)), False),
+    (lambda: bare_statement(version=""), False),
+    (lambda: bare_statement(version="   "), False),
+    (lambda: replace(bare_statement(), version=123), False),
+    (lambda: bare_statement(recorded_at=CUTOFF.replace(tzinfo=None)), False),
+    (lambda: None, False),
+])
+def test_matches_is_the_single_tenant_period_cutoff_version_gate(candidate, ok):
+    assert matches(candidate(), TENANT, PERIOD) is ok
+
+
+def test_naive_recorded_at_keeps_cost_unknown_across_view_records_and_economy_without_raising():
+    """A port returning a candidate with no tzinfo must not crash any read entry point."""
+    runtime, world = bootstrap()
+    naive = bare_statement(recorded_at=CUTOFF.replace(tzinfo=None))
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=FakePort(naive))
+    service = AnalyticsService(facts, facts, clock=lambda: CUTOFF)
+    assert_unknown(facts)
+    detail = service.records(FINANCE, METRIC, *ARGS, None, 0, 20)
+    assert detail["gaps"] == [M13_GAP] and detail["records"] == []
+    economics = facts.economy(TENANT, PERIOD)
+    assert economics.gaps == (M14_LEDGER_GAP,)
+
+
+# -- Finding 3: one snapshot reads the port once and never mixes a later version --
+
+def test_one_snapshot_reads_the_port_once_and_never_mixes_a_later_version():
+    v1 = bare_statement(version="port-v1")
+    v2 = bare_statement(version="port-v2")
+    runtime, world = bootstrap()
+    port = AlternatingPort(v1, v2, v1)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    service = AnalyticsService(facts, facts, clock=lambda: CUTOFF)
+    overview = index(service.view(FINANCE, *ARGS))[METRIC]
+    detail = service.records(FINANCE, METRIC, *ARGS, None, 0, 20)
+    economics = facts.economy(TENANT, PERIOD)
+    again = index(service.view(FINANCE, *ARGS))[METRIC]
+    assert overview["source_version"] == detail["source_version"] == again["source_version"] == "port-v1"
+    assert overview["gaps"] == detail["gaps"] == [CATEGORY_GAP]
+    assert economics.close_state == "awaiting_policy_approval"
+    # Four independent reads of the same snapshot; the port was called once.
+    assert port.calls == 1
+
+
+def test_a_new_snapshot_recovers_with_a_fresh_read():
+    other_period = Period.parse("2027-02-01", "2027-03-01", None, CUTOFF)
+    v1 = bare_statement(version="port-v1")
+    v2 = CostStatement(TENANT, other_period.start, other_period.end, CUTOFF, "port-v2", frozenset(), ())
+    runtime, world = bootstrap()
+    port = AlternatingPort(v1, v2)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    first = facts._statement(TENANT, PERIOD)
+    again = facts._statement(TENANT, PERIOD)
+    second = facts._statement(TENANT, other_period)
+    assert first is again and first.version == "port-v1"
+    assert second is not None and second.version == "port-v2"
+    assert port.calls == 2
 
 
 def test_summary_and_drilldown_share_the_injected_sources_version_at_one_snapshot():
@@ -134,16 +270,36 @@ def test_summary_and_drilldown_share_the_injected_sources_version_at_one_snapsho
     # Re-reading the same snapshot is idempotent: no duplicated cost, no new candidate.
     again = index(service.view(FINANCE, *ARGS))[METRIC]
     assert again == overview
+    assert port.calls == 1
 
 
-@pytest.mark.parametrize("candidate, ok", [
-    (lambda: bare_statement(), True),
-    (lambda: bare_statement(tenant=str(uuid4())), False),
-    (lambda: bare_statement(start=PERIOD.start + timedelta(days=1)), False),
-    (lambda: bare_statement(end=PERIOD.end + timedelta(days=1)), False),
-    (lambda: bare_statement(recorded_at=CUTOFF + timedelta(microseconds=1)), False),
-    (lambda: bare_statement(version=""), False),
-    (lambda: None, False),
-])
-def test_matches_is_the_single_tenant_period_cutoff_version_gate(candidate, ok):
-    assert matches(candidate(), TENANT, PERIOD) is ok
+# -- Finding 4: a matching statement with no M14 world binding stays absent, not None --
+
+def test_matching_statement_with_no_m14_world_binding_stays_an_absent_dataset():
+    port = FakePort(bare_statement())
+    facts = ModuleFacts(lambda: None, None, cost_statement_source=port)
+    data = facts.metric(TENANT, METRIC, PERIOD, FINANCE)
+    assert data.version == "M14-unavailable"
+    assert data.samples == ()
+    assert data.gaps == ("M14 尚無本租戶的可讀來源。",)
+
+
+# -- Finding 5: an authoritative source without a confirmed policy withholds contribution --
+
+def test_economy_withholds_contribution_for_a_non_synthetic_source_without_confirmed_policy():
+    runtime, world = bootstrap()
+    port = FakePort(bare_statement())
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    inputs = facts.economy(TENANT, PERIOD)
+    assert POLICY_GAP in inputs.gaps
+    assert inputs.close_state == "awaiting_policy_approval"
+
+
+def test_economy_treats_the_synthetic_world_adapter_as_the_one_policy_approved_test_source():
+    runtime, world = bootstrap()
+    world.modules["M14"].services["analytics_cost_statement"] = bare_statement()
+    port = SyntheticWorldCostStatementPort(lambda: world)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    inputs = facts.economy(TENANT, PERIOD)
+    assert POLICY_GAP not in inputs.gaps
+    assert inputs.close_state == "synthetic_cost_statement"

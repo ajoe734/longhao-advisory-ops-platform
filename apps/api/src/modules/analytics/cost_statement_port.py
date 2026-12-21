@@ -2,16 +2,19 @@
 
 ``ModuleFacts`` no longer reaches into a module's internal service registry by
 a magic string. It depends on a ``CostStatementPort`` instead, injected at
-construction time. The production M14 provider and its host wiring are not
-part of this contract yet (see `README.md`): until that lands, every caller
-that does not inject an explicit port falls back to
-``SyntheticWorldCostStatementPort``, the one place still allowed to read the
-dev/test-only ``SyntheticWorld`` service registry.
+construction time. There is no implicit default: a caller that does not
+inject a port keeps the cost statement -- and everything derived from it --
+unknown. ``SyntheticWorldCostStatementPort`` is the one place still allowed
+to read the dev/test-only ``SyntheticWorld`` service registry, and it is only
+ever used where a caller explicitly constructs and injects it
+(``ModuleFacts(..., cost_statement_source=SyntheticWorldCostStatementPort(world))``).
+The production M14 provider and its host wiring are not part of this
+contract yet (see `README.md`).
 
 A port only fetches; it may return a statement for the wrong tenant, period,
 version or one stamped after the query's ``as_of``. `matches` is the single
 gate `ModuleFacts` applies to every port's result -- including the synthetic
-default -- so the tenant/period/cutoff/version isolation rule holds
+adapter -- so the tenant/period/cutoff/version isolation rule holds
 regardless of which source supplied the candidate. A port that raises is
 treated the same as one that returns ``None``: the cost and contribution stay
 unknown, never completed from a different source.
@@ -35,19 +38,33 @@ class CostStatementPort(Protocol):
 
 
 def matches(statement: CostStatement | None, tenant: str, period: Period) -> bool:
-    """The canonical completeness/isolation gate, applied to every port's result."""
-    return (isinstance(statement, CostStatement) and statement.tenant == tenant
-            and (statement.start, statement.end) == (period.start, period.end)
-            and bool(statement.version) and statement.recorded_at <= period.as_of)
+    """The canonical completeness/isolation gate, applied to every port's result.
+
+    Rejects a non-`CostStatement`, the wrong tenant or period bounds, a
+    blank/whitespace-only or non-string version, and a `recorded_at` later
+    than the query's `as_of`. A `recorded_at` that cannot be compared to
+    `as_of` (for example a naive datetime next to an aware one) is rejected
+    rather than left to raise past this gate.
+    """
+    if (not isinstance(statement, CostStatement) or statement.tenant != tenant
+            or (statement.start, statement.end) != (period.start, period.end)
+            or not isinstance(statement.version, str) or not statement.version.strip()):
+        return False
+    try:
+        return statement.recorded_at <= period.as_of
+    except TypeError:
+        return False
 
 
 class SyntheticWorldCostStatementPort:
-    """Dev/test-only default: fetches from the SyntheticWorld M14 service registry.
+    """Dev/test-only adapter: fetches from the SyntheticWorld M14 service registry.
 
     This is the sole remaining caller of ``world.modules["M14"].services``
-    for the cost statement. A real provider must be injected explicitly
-    through ``ModuleFacts(..., cost_statement_source=...)`` instead of
-    relying on this default, which stays bound to the synthetic fixtures.
+    for the cost statement. It is never used implicitly -- a caller must
+    construct and inject it explicitly through
+    ``ModuleFacts(..., cost_statement_source=...)``. A real provider must be
+    injected the same way instead of relying on this adapter, which stays
+    bound to the synthetic fixtures.
     """
 
     def __init__(self, world: Callable[[], Any]):

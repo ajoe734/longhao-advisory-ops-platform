@@ -194,9 +194,11 @@ class Facts(Protocol):
 class CostStatement:
     """Period-scoped cost ledger read through `cost_statement_port.CostStatementPort`.
 
-    Never populated by HTTP parameters. The only implementation wired in so
-    far is the synthetic/test default; an authoritative M14 provider must be
-    injected explicitly through that port, not assembled from partial data.
+    Never populated by HTTP parameters. There is no implicit source: a
+    caller must explicitly inject a port, and the only implementation
+    available so far is the dev/test-only `SyntheticWorldCostStatementPort`.
+    An authoritative M14 provider must be injected explicitly through that
+    same port, not assembled from partial data.
     """
     tenant: str
     start: date

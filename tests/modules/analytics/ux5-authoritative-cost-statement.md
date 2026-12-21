@@ -21,6 +21,33 @@
   其餘既有 analytics 測試、`qa/test_ux_v4_analytics.py`、`http.py` 及
   `AnalyticsService` 均未改動。
 
+  **第二輪更新**（接在 Codex 對候選 `5c1f7149e29ff669e9567fc2384f9964f4b10877`
+  的首輪退修後，見下方「第二輪退修」一節）：`cost_statement_port.py::matches`
+  重寫為集中拒絕空白／非字串版本與不可比較時間；`module_facts.py` 移除
+  `cost_statement_source or SyntheticWorldCostStatementPort(world)` 的隱式
+  預設（改為 `None`，沒有注入即維持未知）、`_statement` 加上同
+  `(tenant, period)` 快照的記憶化、`service_cost_per_customer` 的 M14 分支補
+  `or self._absent("M14")`、`economy`/`_ledger` 新增政策核定旗標
+  （`policy_approved = isinstance(self.cost_statement_source, SyntheticWorldCostStatementPort)`）
+  並據此決定 `close_state` 與是否追加政策缺口。`domain.py::CostStatement`
+  docstring 移除「預設」措辭，`README.md` 同步敘述新的無隱式預設、政策核定
+  與快照一致性規則。測試新增 13 項（原 17 項擴為 30 項），並更新
+  `qa/test_ux_v4_analytics.py::test_module_three_chain_postings_reconcile_to_one_cost_statement`
+  與 `tests/modules/analytics/test_ux5_cost_completeness.py::test_module_facts_rejects_missing_labor_before_reconciling_service_members`
+  （本卡 write_scopes 既列的兩個「合成正例」檔案）改為明確注入
+  `SyntheticWorldCostStatementPort`。
+
+  另外，執行既有完整 `tests/modules/analytics/` 套件後發現
+  `tests/modules/analytics/test_ux5_cost_source_evidence.py::test_http_evidence_recovery_permissions_and_tenant_isolation`
+  的 `module_data` 模式一節也依賴同一個被移除的隱式預設（透過
+  `platform_http.create_app` 的host 內建 `ModuleFacts`，未經任何
+  `ModuleFacts(...)` 建構子直接呼叫）。此檔案不在本卡 write_scopes 原始清單，
+  但其既有斷言在移除隱式預設後會失敗（見下方「第二輪退修」倒數第二項的
+  獨立確認）；比照前兩個已核准檔案的相同手法，改為
+  `monkeypatch.setattr(platform_http, "ModuleFacts", ...)` 明確注入
+  `SyntheticWorldCostStatementPort`，不放寬任何既有斷言。本節記明此擴充，
+  供 Codex／Supervisor 核對是否需要正式更新 write_scopes。
+
 ## 缺陷重現：目前 `ModuleFacts` 無法採用注入來源
 
 修改前，`_statement` 只會 `world.modules["M14"].services.get(...)`，建構子
@@ -50,42 +77,85 @@ argument 'cost_statement_source'`。這證實修改前沒有明確注入唯讀�
 才能生效。本卡新增 `cost_statement_source` 建構參數與 `CostStatementPort`
 後，同一呼叫可成功建構並由該介面的 `read` 供應候選。
 
-## 逐項驗收
+## 第二輪退修：五項 finding 的永久重現與修正
+
+Codex 第一輪退修 PR #415（`codex-20261221T201840Z-2bc55859`）對候選
+`5c1f7149e29ff669e9567fc2384f9964f4b10877` 提出五項 finding。以下改用
+`tests/modules/analytics/test_ux5_authoritative_cost_statement.py` 的永久
+pytest 案例逐項重現（不再依賴攔截函式 locals 的臨時 probe），並以
+`git stash` 單獨還原 `cost_statement_port.py`／`module_facts.py` 到舊候選
+內容、重跑同一組新測試，確認在舊候選下會失敗，修正版下全數通過。
+
+| Finding | 舊候選缺陷 | 重現測試 | 修正 | 舊候選結果 | 修正版結果 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `module_facts.py:213` `cost_statement_source or SyntheticWorldCostStatementPort(world)`：未注入與注入 falsy port（`__len__=0`、`read` 回 `None`）均得 synthetic-v1，falsy port 的 `read` 被呼叫 0 次 | `test_no_injected_source_keeps_cost_unknown_without_reading_anything`、`test_an_explicitly_injected_but_falsy_port_is_preserved_and_read_once` | `ModuleFacts.__init__` 的 `cost_statement_source` 不再有 `or` 預設，直接存 `None`；`_statement` 於 `cost_statement_source is None` 時立即回 `None`，不呼叫任何物件 | `test_no_injected_source_...`：`facts.cost_statement_source` 為 `SyntheticWorldCostStatementPort` 而非 `None`（斷言失敗）。`test_an_explicitly_injected_but_falsy_port_...`：`matches` 對 `world-registry` 候選拋 `TypeError`（見 finding 2 的連動） | 2 項皆過；falsy port 被保留（`facts.cost_statement_source is port`）且 `port.calls == 1` |
+| 2 | `cost_statement_port.py:40-44` 的 `matches` 僅 `bool(statement.version)`，空白字串 `" "` 視為有效版本；`recorded_at` 為 naive datetime 時 `<=` 比較拋 `TypeError`，未被任何 `try/except` 攔截 | `test_mismatched_or_missing_candidate_keeps_cost_unknown[whitespace-version/non-string-version/incomparable-recorded-at]`、`test_matches_is_the_single_tenant_period_cutoff_version_gate` 同三組、`test_naive_recorded_at_keeps_cost_unknown_across_view_records_and_economy_without_raising` | `matches` 改為先以 `isinstance`／`.strip()` 拒絕空白或非字串版本，再以 `try/except TypeError` 包覆 `recorded_at <= period.as_of` 比較，無法比較時回傳 `False` | 5 項全數失敗：空白／非字串版本被誤判為有效（`matches` 回 `True`，應為 `False`）；naive `recorded_at` 直接在 `_statement`／`view`／`records`／`economy` 呼叫鏈中拋出未攔截的 `TypeError`，測試以例外收場而非斷言失敗 | 全數過；三個讀取入口（`view`→`metric`、`records`、`economy`）對不可比較的 `recorded_at` 都維持未知,不拋例外 |
+| 3 | `module_facts.py` 的 `_statement` 在 `metric()`（:268）與 `economy()`（:758）各自獨立呼叫 port，同一租戶／期間的「同一快照」可能讀到不同版本 | `test_one_snapshot_reads_the_port_once_and_never_mixes_a_later_version`（交替回傳 v1/v2/v1 的 port）、`test_a_new_snapshot_recovers_with_a_fresh_read`、`test_summary_and_drilldown_share_the_injected_sources_version_at_one_snapshot` | `ModuleFacts.__init__` 新增 `_statement_snapshot`／`_statement_result`；`_statement` 以 `(tenant, period)` 為鍵做單一欄位記憶化，相同快照直接回快取,不重呼叫 port；快照改變才重讀 | `test_one_snapshot_...`：`overview`／`detail`／`again` 的 `source_version` 不一致（`port-v1` vs `port-v2`）；`test_summary_and_drilldown_...`：`port.calls == 3` 而非 `1` | 全數過；同一快照 `port.calls == 1`（涵蓋 `view`＋`records`＋`economy`＋重讀共 4 次呼叫站），不同 `(tenant, period)` 快照正確重讀（`port.calls == 2`） |
+| 4 | `module_facts.py:270`（修正前行號）`statement` 核對通過但 `self._read(tenant, "M14", ...)` 因 `self.world()` 回 `None` 而直接回 `None`，未補 `_absent("M14")`；`service.py:300`（`AnalyticsService._read`）對 `None` 的 `data.samples` 存取拋 `AttributeError` | `test_matching_statement_with_no_m14_world_binding_stays_an_absent_dataset` | `metric()` 的 `service_cost_per_customer` 分支改為 `self._read(...) or self._absent("M14")` | 直接拋 `AttributeError: 'NoneType' object has no attribute 'version'`（在呼叫 `data.version` 時，因為 `facts.metric(...)` 本身已回傳 `None`） | 過；回傳 `Dataset("M14-unavailable", (), ("M14 尚無本租戶的可讀來源。",))`，不拋例外 |
+| 5 | `module_facts.py:821-822`（修正前行號）的 `"synthetic_cost_statement" if statement else None`：任何注入來源只要有統計資料就一律標記為 `synthetic_cost_statement`，正式（非測試）來源與合成來源、政策核定與否均無法區分 | `test_economy_withholds_contribution_for_a_non_synthetic_source_without_confirmed_policy`、`test_economy_treats_the_synthetic_world_adapter_as_the_one_policy_approved_test_source` | `economy()` 新增 `policy_approved = isinstance(self.cost_statement_source, SyntheticWorldCostStatementPort)`；`_ledger` 在 `statement` 存在但 `policy_approved` 為否時追加政策缺口，`close_state` 依 `policy_approved` 分為 `synthetic_cost_statement`／`awaiting_policy_approval` | `test_economy_withholds_contribution_...` 失敗：`gaps` 僅含既有的成本完整性缺口，未見政策缺口（`close_state` 仍固定為 `synthetic_cost_statement`） | 過；非 `SyntheticWorldCostStatementPort` 的注入來源一律追加「正式成本來源尚未取得核定分攤政策，淨貢獻維持未知。」缺口、`close_state == "awaiting_policy_approval"`；明確注入 `SyntheticWorldCostStatementPort` 時不追加該缺口、`close_state == "synthetic_cost_statement"` |
+
+舊候選反例重跑（`git stash` 單獨還原 `cost_statement_port.py`、
+`module_facts.py` 兩檔到候選 `5c1f7149` 內容，測試檔維持修正版）：
+`tests/modules/analytics/test_ux5_authoritative_cost_statement.py`
+30 項中 14 敗、16 過，退出 1，64.51 秒；失敗項與上表一一對應（另有
+7 項 `test_mismatched_or_missing_candidate_keeps_cost_unknown`／
+`test_matches_is_the_single_tenant_period_cutoff_version_gate` 參數化反例
+一併失敗，因其共用同一個未修正的 `matches`）。還原修正後同一組測試
+30 過、0 敗，退出 0。
+
+## 逐項驗收（第二輪更新）
 
 | 驗收項 | 程式依據 | 新測試 | 結果 |
 | --- | --- | --- | --- |
-| 成本清冊可經明確注入的唯讀介面取得且正式來源缺件不回落合成資料 | `cost_statement_port.py::CostStatementPort`；`module_facts.py::ModuleFacts.__init__/_statement` 只呼叫 `self.cost_statement_source.read`，不再直接讀 `world.modules["M14"].services` | `test_default_source_is_the_synthetic_world_adapter`、`test_explicit_port_is_read_even_when_the_world_registry_disagrees`、`test_source_failure_keeps_cost_unknown_and_never_falls_back_to_world_registry` | 通過。注入來源被優先讀取；即使 world 登錄表另有一筆不同版本的清冊，仍以注入來源為準；注入來源拋例外時成本與淨貢獻維持未知（`source_version=m13-fulfillment-v1`、`gaps=[M13_GAP]`、`state=unavailable`、三值皆 `None`），不回落讀那筆登錄表 |
-| 租戶及期間及截至時間及版本不符均拒絕採計並保持成本與淨貢獻未知 | `cost_statement_port.py::matches` 是唯一的租戶／期間／`as_of`／版本核對關卡，對任何來源一致套用 | `test_mismatched_or_missing_candidate_keeps_cost_unknown`（錯租戶、錯起迄各一、晚於 as_of、缺版本、來源回 `None` 共 6 例）、`test_matches_is_the_single_tenant_period_cutoff_version_gate`（同 6 組反例＋ 1 組正例，共 7 例） | 通過，13 例全數維持未知或依預期布林值 |
-| 同一快照的摘要與下鑽使用一致來源版本且重讀不重複成本 | `service.py::AnalyticsService.view/records` 共用 `ModuleFacts._statement` 讀出的同一候選 | `test_summary_and_drilldown_share_the_injected_sources_version_at_one_snapshot` | 通過。摘要與下鑽的 `source_version`、`gaps` 相等；同一服務重讀同一快照得到相等結果（無新呼叫、無重複成本） |
-| 合成來源只經明示測試路徑使用且既有成本完整性與截止時間測試維持通過 | `SyntheticWorldCostStatementPort` 是唯一仍讀 `world.modules["M14"].services` 的位置，只在呼叫端未注入時作為 dev/test 預設；既有呼叫端（`qa/test_ux_v4_analytics.py`、`test_ux5_cost_completeness.py`、`test_ux5_cost_source_evidence.py`、`test_ux5_renewal_cohort_conflicts.py`、`tests/e2e/ux4_uat/windows/scenario_fixture.py`）未改動，仍直接寫 `world.modules["M14"].services["analytics_cost_statement"]`，經同一預設 adapter 讀回 | 既有 `tests/modules/analytics/` 全套、`qa/test_ux_v4_analytics.py` | 通過（見下方可重跑命令與結果） |
-| 新候選完成獨立審查與必要 CI並明列正式供應端及宿主注入尚缺的接線 | `apps/api/src/longhao_platform/http.py:163` 的 `create_app` 仍以 `ModuleFacts(lambda: existing_world(runtime), runtime.store)` 建構，未注入任何 `cost_statement_source`——正式 M14 供應端與該處的宿主注入是本卡明確保留、尚未接線的缺口，已記於 `cost_statement_port.py` 的 docstring 與 `README.md` | 不適用（待 Codex 獨審與必要 CI；合併與母卡接回另記） | 待辦：候選交 Codex 審查，CI 結果由 candidate lifecycle 記錄 |
+| 成本清冊可經明確注入的唯讀介面取得且正式來源缺件不回落合成資料 | `cost_statement_port.py::CostStatementPort`；`module_facts.py::ModuleFacts.__init__/_statement` 只呼叫 `self.cost_statement_source.read`，`cost_statement_source is None` 時直接回 `None`，不再有 `or SyntheticWorldCostStatementPort(world)` 隱式預設 | `test_no_injected_source_keeps_cost_unknown_without_reading_anything`、`test_an_explicitly_injected_but_falsy_port_is_preserved_and_read_once`、`test_explicit_port_is_read_even_when_the_world_registry_disagrees`、`test_source_failure_keeps_cost_unknown_and_never_falls_back_to_world_registry` | 通過。未注入時 `cost_statement_source` 為 `None` 且不呼叫任何物件；注入但 falsy 的 port 仍被保留並讀取一次；注入來源被優先讀取，即使 world 登錄表另有一筆不同版本的清冊；注入來源拋例外時成本與淨貢獻維持未知，不回落讀該登錄表 |
+| 租戶及期間及截至時間及版本不符均拒絕採計並保持成本與淨貢獻未知 | `cost_statement_port.py::matches` 是唯一的租戶／期間／`as_of`／版本核對關卡，對任何來源一致套用；集中拒絕空白或非字串版本，並以 `try/except` 拒絕不可比較的 `recorded_at` | `test_mismatched_or_missing_candidate_keeps_cost_unknown`（9 例，含錯租戶、錯起迄、晚於 as_of、缺版本、空白版本、非字串版本、不可比較時間、無來源）、`test_matches_is_the_single_tenant_period_cutoff_version_gate`（同 9 組反例＋ 1 組正例，共 10 例）、`test_naive_recorded_at_keeps_cost_unknown_across_view_records_and_economy_without_raising` | 通過，20 例全數維持未知或依預期布林值，三個讀取入口（view／records／economy）對不可比較時間皆不拋例外 |
+| 同一快照的摘要與下鑽使用一致來源版本且重讀不重複成本 | `module_facts.py::ModuleFacts._statement` 以 `(tenant, period)` 記憶化，`metric()`／`economy()` 共用同一候選；快照改變才重讀 | `test_summary_and_drilldown_share_the_injected_sources_version_at_one_snapshot`、`test_one_snapshot_reads_the_port_once_and_never_mixes_a_later_version`、`test_a_new_snapshot_recovers_with_a_fresh_read` | 通過。摘要、下鑽、economics 與重讀共 4 次呼叫站只讀 1 次 port；交替回傳不同版本的 port 不會在同一快照混入後來的版本；不同 `(tenant, period)` 快照正確重讀（`port.calls` 由 1 增至 2） |
+| 合成來源只經明示測試路徑使用且既有成本完整性與截止時間測試維持通過 | `SyntheticWorldCostStatementPort` 是唯一仍讀 `world.modules["M14"].services` 的位置，僅在呼叫端明確建構並注入時使用；`economy()`／`_ledger` 以 `isinstance(self.cost_statement_source, SyntheticWorldCostStatementPort)` 判定是否為已核定政策的測試來源，非此來源一律追加政策缺口、`close_state="awaiting_policy_approval"`，淨貢獻維持未知 | `test_economy_withholds_contribution_for_a_non_synthetic_source_without_confirmed_policy`、`test_economy_treats_the_synthetic_world_adapter_as_the_one_policy_approved_test_source`；既有呼叫端 `qa/test_ux_v4_analytics.py`、`test_ux5_cost_completeness.py`、`test_ux5_cost_source_evidence.py` 改為明確注入 `SyntheticWorldCostStatementPort`（見「版本與定位」的第二輪更新說明） | 通過（見下方可重跑命令與結果）。非合成來源正確追加政策缺口並停採淨貢獻；明確注入合成 adapter 時行為與第一輪一致（`close_state="synthetic_cost_statement"`，三鏈測試仍得 `contribution="103099.99"`） |
+| 新候選完成獨立審查與必要 CI並明列正式供應端及宿主注入尚缺的接線 | `apps/api/src/longhao_platform/http.py:163` 的 `create_app` 仍以 `ModuleFacts(lambda: existing_world(runtime), runtime.store)` 建構，未注入任何 `cost_statement_source`——正式 M14 供應端、該處的宿主注入，以及正式政策核定機制，是本卡明確保留、尚未接線的缺口，已記於 `cost_statement_port.py`／`module_facts.py` 的 docstring 與 `README.md` | 不適用（待 Codex 獨審與必要 CI；合併與母卡接回另記） | 待辦：新候選交 Codex 獨立審查，CI 結果由 candidate lifecycle 記錄 |
 
-## 可重跑命令與實跑結果
+## 可重跑命令與實跑結果（第二輪更新）
 
-Python 3.12.3、pytest 9.2.0、Node v22.23.5。從倉庫根目錄執行，`export
-PYTHONPATH=.:apps/api/src`。
+Python 3.12.3、pytest 9.2.0。從倉庫根目錄執行，`export
+PYTHONPATH=.:apps/api/src`、`export LONGHAO_DECISION_SQLITE_PATH=:memory:`。
 
 ```sh
-python3 -m pytest tests/modules/analytics/test_ux5_authoritative_cost_statement.py -q
-python3 -m pytest tests/modules/analytics/ -q
-python3 -m pytest qa/test_ux_v4_analytics.py -q
+python3 -B -m pytest -q tests/modules/analytics/test_ux5_authoritative_cost_statement.py
+python3 -B -m pytest -q tests/modules/analytics/
+python3 -B -m pytest -q qa/test_ux_v4_analytics.py
+python3 -B -m pytest -q qa/test_ux_v4_uat.py tests/e2e/ux5_uat/test_analytics.py \
+  tests/modules/analytics/test_ux5_improvement_handoff.py tests/modules/analytics/test_ux5_snapshot_consistency.py
 ```
 
-- 新測試 17 過、0 敗、0 略過，退出 0（單獨執行 38.90 秒，1 則既有的
-  Starlette TestClient httpx 棄用警告，與本卡無關）。
+- 新測試（第一輪 17 項擴為 30 項，含五項 finding 的永久重現）30 過、0 敗、
+  0 略過，退出 0（單獨執行 77.75 秒，1 則既有的 Starlette TestClient httpx
+  棄用警告，與本卡無關）。
 - 既有 `tests/modules/analytics/` 整套（含 `test_ux5_cost_completeness.py`、
-  `test_ux5_source_cutoff.py`、`test_ux5_ledger_source_cutoff.py` 等既有
-  成本完整性與截止時間測試，以及新測試本身）285 過、0 敗、0 略過，
-  退出 0，301.53 秒。
-- `qa/test_ux_v4_analytics.py` 22 過、0 敗、0 略過，退出 0，106.39 秒。
-- 上方「缺陷重現」一節的基準指令在 base
+  `test_ux5_cost_source_evidence.py`、`test_ux5_source_cutoff.py`、
+  `test_ux5_ledger_source_cutoff.py` 等既有成本完整性與截止時間測試，以及
+  新測試本身）298 過、0 敗、0 略過，退出 0，248.74 秒。
+- `qa/test_ux_v4_analytics.py`（含
+  `test_module_three_chain_postings_reconcile_to_one_cost_statement` 的
+  `[155959Z]`／`[160000Z]` 兩個參數化案例，改為明確注入後重跑）22 過、
+  0 敗、0 略過，退出 0，92.90 秒。
+- 其餘引用 `service_cost_per_customer` 或 `ModuleFacts` 但未在上方清單的
+  受影響 QA（`qa/test_ux_v4_uat.py`、`tests/e2e/ux5_uat/test_analytics.py`、
+  `test_ux5_improvement_handoff.py`、`test_ux5_snapshot_consistency.py`，
+  均未建構 `CostStatement`／`ModuleFacts`，故不受本卡影響）105 過、0 敗、
+  0 略過，退出 0，62.43 秒。
+- 第二輪的五項 finding 重現與修正前後結果，見上方「第二輪退修」表格；
+  舊候選（`git stash` 還原）下該 30 項測試 14 敗、16 過，退出 1；修正版下
+  30 過、0 敗，退出 0。
+- 上一輪「缺陷重現」一節的基準指令在 base
   `63402fca29af476ac43fec33a63c9aa09834abe0` 的 archive 下以
   `TypeError` 退出（非 0），證實修改前的缺陷；本卡程式碼下同一指令
-  不再拋出該例外。
+  不再拋出該例外（未重跑，行為未變）。
 
 本卡無 API、事件、資料型別、migration、資料庫寫入、正式設定或外部服務
-變更，只新增一個純 Python 介面檔與既有檔案的最小修改。未執行瀏覽器、
-`docker compose` 或正式 PG；`tests/e2e/ux4_uat/windows/` 下的手動 UAT
-情境需要真正啟動的環境，此 VM 依既有限制未啟站驗證，故未重跑。正式 M14
-供應端、其宿主注入（`http.py:163`）與母卡的完整經營分析驗收仍待後續卡片
-與母卡處理。
+變更，只修改既有 Python 介面檔與測試檔。未執行瀏覽器、`docker compose`
+或正式 PG；`tests/e2e/ux4_uat/windows/` 下的手動 UAT 情境需要真正啟動的
+環境，此 VM 依既有限制未啟站驗證，故未重跑——該情境的 `scenario_fixture.py`
+同樣依賴已移除的隱式預設（透過 `create_app` 寫入 `world.modules["M14"].services`），
+與 `qa/test_ux_v4_analytics.py` 的三鏈測試屬同一類缺口，但因無法在本 VM
+執行而未重跑確認，留待下一張能啟動瀏覽器／Windows Edge 環境的卡片處理。
+正式 M14 供應端、其宿主注入（`http.py:163`）與正式分攤政策核定機制、與
+母卡的完整經營分析驗收仍待後續卡片與母卡處理。

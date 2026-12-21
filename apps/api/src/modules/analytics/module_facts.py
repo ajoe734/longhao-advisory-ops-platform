@@ -12,8 +12,8 @@ from longhao_platform.types import Principal
 
 from .cost_statement_port import CostStatementPort, SyntheticWorldCostStatementPort, matches
 from .domain import (
-    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, Dataset, EconomyInput, Evidence, LedgerRow,
-    Period, Sample, local_date_time,
+    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, CostStatement, Dataset, EconomyInput, Evidence,
+    LedgerRow, Period, Sample, local_date_time,
 )
 
 from .portfolio import decisions, matching
@@ -207,10 +207,18 @@ class ModuleFacts:
         self.store = store
         self.world = world
         # No production M14 cost-statement provider is wired in yet (see
-        # README.md). Callers that need one must inject it explicitly;
-        # the synthetic default here is the dev/test-only fallback and
-        # must never be treated as an authoritative source.
-        self.cost_statement_source = cost_statement_source or SyntheticWorldCostStatementPort(world)
+        # README.md), and there is no implicit default. A caller that wants
+        # the dev/test-only SyntheticWorldCostStatementPort must construct
+        # and inject it explicitly; an uninjected source keeps cost and net
+        # contribution unknown rather than reaching into SyntheticWorld.
+        self.cost_statement_source = cost_statement_source
+        # One snapshot (tenant, period) sees exactly one cost statement
+        # version across every caller within this instance's lifetime --
+        # metric() and economy() alike. The port is read at most once per
+        # snapshot; re-reading the same snapshot reuses the cached result
+        # instead of calling the port again or mixing in a newer candidate.
+        self._statement_snapshot: tuple[str, Period] | None = None
+        self._statement_result: CostStatement | None = None
 
     def _read(self, tenant, module, action):
         world = self.world()
@@ -267,7 +275,8 @@ class ModuleFacts:
         if identifier == "service_cost_per_customer":
             statement = self._statement(tenant, period)
             if statement:
-                return self._read(tenant, "M14", lambda state: self._unit_cost(state, tenant, period, statement))
+                return (self._read(tenant, "M14", lambda state: self._unit_cost(state, tenant, period, statement))
+                        or self._absent("M14"))
             return self._read(tenant, "M13", lambda state: self._service_cost(state, tenant, period)) or self._absent("M13")
         if identifier == "audit_evidence_time" and self.store is not None:
             return self._audit(tenant, str(principal.actor_id), period)
@@ -698,14 +707,25 @@ class ModuleFacts:
 
     def _statement(self, tenant, period):
         # The injected port is the single read path: a missing or failing
-        # explicit source never falls back to the synthetic world registry.
-        # `matches` is the same tenant/period/cutoff/version gate regardless
-        # of which port supplied the candidate.
-        try:
-            statement = self.cost_statement_source.read(tenant, period)
-        except Exception:
+        # explicit source never falls back to the synthetic world registry,
+        # and an uninjected source (cost_statement_source is None) never
+        # reads anything. `matches` is the same tenant/period/cutoff/version
+        # gate regardless of which port supplied the candidate. The result
+        # is cached per (tenant, period) snapshot so every caller within
+        # this instance sees the same version and the port is not re-read
+        # for a snapshot already resolved.
+        if self.cost_statement_source is None:
             return None
-        return statement if matches(statement, tenant, period) else None
+        snapshot = (tenant, period)
+        if snapshot != self._statement_snapshot:
+            try:
+                candidate = self.cost_statement_source.read(tenant, period)
+                result = candidate if matches(candidate, tenant, period) else None
+            except Exception:
+                result = None
+            self._statement_snapshot = snapshot
+            self._statement_result = result
+        return self._statement_result
 
     @staticmethod
     def _unit_cost(state, tenant, period, statement):
@@ -756,13 +776,22 @@ class ModuleFacts:
 
     def economy(self, tenant: str, period: Period) -> EconomyInput:
         statement = self._statement(tenant, period)
-        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement))
+        # SyntheticWorldCostStatementPort is the only source this card treats
+        # as carrying a confirmed allocation policy, and only because a
+        # caller chose to inject it explicitly for dev/test use. Any other
+        # injected port is an authoritative source without a wired policy
+        # approval yet -- net contribution must stay unknown until that
+        # governance lands (a later card), not be counted by assumption.
+        policy_approved = isinstance(self.cost_statement_source, SyntheticWorldCostStatementPort)
+        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement, policy_approved))
         return result if result is not None else EconomyInput((), (), ("M14 財務來源尚未提供。",), frozenset())
 
     @staticmethod
-    def _ledger(state, tenant, period, statement):
+    def _ledger(state, tenant, period, statement, policy_approved):
         rows = []
         gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
+        if statement and not policy_approved:
+            gaps.append("正式成本來源尚未取得核定分攤政策，淨貢獻維持未知。")
         invoices = {}
         services = {}
         payments = {}
@@ -818,5 +847,6 @@ class ModuleFacts:
             gaps.append("結算批次仍有差異，入帳淨額及費用等待完整核對。")
         elif any(row.kind == "settled" for row in rows):
             complete.update({"settled", "psp_fee"})
+        close_state = ("synthetic_cost_statement" if policy_approved else "awaiting_policy_approval") if statement else None
         return EconomyInput(tuple(rows), statement.costs if statement and not gaps else (), tuple(gaps),
-                            frozenset(complete), "synthetic_cost_statement" if statement else None)
+                            frozenset(complete), close_state)
