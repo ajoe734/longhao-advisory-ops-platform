@@ -168,14 +168,18 @@ class SourceCrmService(CrmService):
             decisions = []
             source_event_ids = []
             assigned_count = 0
-            assignees = sorted(set(provider.assignees(tenant, now)))
+            assignees = () if source == "S06" else sorted(set(provider.assignees(tenant, now)))
             counts = Counter((a.cohort, a.owner_id) for (t, _), a in state.source_assignments.items() if t == tenant)
             for signal in self._pending(state, tenant, source, now):
                 applicable = self._active_rule(state, tenant, source, signal.occurred_at)
                 if applicable is None:
                     continue
                 decision = self._evaluate(state, tenant, signal, applicable, now)
-                if decision.reason == "eligible":
+                if source == "S06":
+                    if decision.reason == "annual_review_due":
+                        decision = self._relay_annual(tenant, decision, now, correlation_id)
+                    decision = replace(decision, generation_id=generation_id)
+                elif decision.reason == "eligible":
                     if not assignees:
                         raise ConflictError("no eligible salesperson is available", code="no_assignee")
                     offer = decision.offer
@@ -188,7 +192,8 @@ class SourceCrmService(CrmService):
                 else:
                     decision = replace(decision, generation_id=generation_id)
                 state.source_decisions[(tenant, signal.id)] = decision
-                state.source_signal_receipts[(tenant, source, signal.id)] = generation_id
+                if decision.reason != "annual_review_pending":
+                    state.source_signal_receipts[(tenant, source, signal.id)] = generation_id
                 source_event_ids.append(signal.id)
                 decisions.append(self._decision_wire(state, tenant, decision))
             generation = SourceGeneration(
@@ -291,10 +296,12 @@ class SourceCrmService(CrmService):
             versions = {rule.number: rule for rule in self._source_rules(state, tenant, source)}
             for assignments_key, assignment in state.source_assignments.items():
                 row_tenant, opportunity_id = assignments_key
-                if row_tenant == tenant and assignment.source == source:
+                if source != "S06" and row_tenant == tenant and assignment.source == source:
                     groups[assignment.cohort].append((opportunity_id, assignment))
             exclusions = Counter()
             for row in self._source_rows(state, tenant, source):
+                if source == "S06":
+                    continue
                 month = cohort_month(row.evaluated_at)
                 offer = f"{row.offer.code}@{row.offer.version}" if row.offer else row.signal.offer_code
                 exclusions[(row.rule_number, offer, month, row.signal.segment, row.signal.campaign, row.reason)] += 1
@@ -472,11 +479,53 @@ class SourceCrmService(CrmService):
         return [row for (t, _), row in state.source_decisions.items() if t == tenant and row.signal.source == source]
 
     def _pending(self, state, tenant, source, now):
-        return sorted((row for row in self._source_provider().signals(tenant, source)
-                       if row.source == source and row.occurred_at <= now
-                       and (tenant, source, row.id) not in state.source_signal_receipts
-                       and (tenant, row.id) not in state.source_decisions),
-                      key=lambda row: (row.occurred_at, row.id))
+        # Retain the exact event across upstream feed rotation and lost responses.
+        pending = {row.signal.id: row.signal for row in self._source_rows(state, tenant, source)
+                   if row.reason == "annual_review_pending"}
+        for row in self._source_provider().signals(tenant, source):
+            if row.source != source or row.occurred_at > now:
+                continue
+            existing = state.source_decisions.get((tenant, row.id))
+            if source == "S06" and existing and existing.signal.obligation != row.obligation:
+                raise ConflictError("annual event changed", code="annual_event_conflict")
+            if not existing and (tenant, source, row.id) not in state.source_signal_receipts:
+                pending.setdefault(row.id, row)
+        return sorted(pending.values(), key=lambda row: (row.occurred_at, row.id))
+
+    def _relay_annual(self, tenant, decision, now, correlation_id):
+        signal = decision.signal
+        fact = signal.obligation
+        try:
+            receipt = self._source_provider().receive_annual_review_due(tenant, signal, now, correlation_id)
+            if (not isinstance(receipt, dict) or receipt.get("event_id") != signal.id
+                    or receipt.get("obligation_id") != fact.obligation_id or receipt.get("cycle_id") != fact.cycle_id
+                    or type(receipt.get("source_version")) is not int or receipt["source_version"] != fact.version
+                    or type(receipt.get("version")) is not int or receipt["version"] < 1):
+                raise DependencyUnavailableError("unconfirmed annual review")
+            require_uuid(receipt.get("case_id"), "case_id")
+            initial = datetime.fromisoformat(receipt.get("initial_due_at", ""))
+            if initial.utcoffset() is None:
+                raise DependencyUnavailableError("unconfirmed initial due date")
+        except ConflictError as exc:
+            return replace(decision, reason=exc.code)
+        except (DependencyUnavailableError, TimeoutError, ValidationError, ValueError, TypeError):
+            return replace(decision, reason="annual_review_pending")
+        return replace(decision, reason="annual_review_received", annual_receipt=receipt)
+
+    @staticmethod
+    def _annual_reason(tenant, signal, now):
+        fact = signal.obligation
+        if signal.condition != "annual_review_due" or not fact:
+            return "annual_obligation_missing"
+        if (fact.tenant_id != tenant or fact.customer_id != signal.customer_id
+                or fact.contract_id != signal.current_contract_id or fact.entitlement_id != signal.current_entitlement_id
+                or type(fact.version) is not int or fact.version < 1):
+            return "annual_obligation_mismatch"
+        if not fact.valid_from <= fact.due_at < fact.valid_until or signal.occurred_at != fact.due_at:
+            return "annual_dates_require_clarification"
+        if not fact.due_at <= now < fact.valid_until:
+            return "contract_service_unavailable"
+        return "annual_review_due"
 
     def _preview(self, state, tenant, source, now):
         selected = set()
@@ -494,6 +543,8 @@ class SourceCrmService(CrmService):
 
     def _evaluate(self, state, tenant, signal, rule, now, *, selected=None, replay=False):
         source = signal.source
+        if source == "S06":
+            return SourceDecision(signal, rule.number, now, self._annual_reason(tenant, signal, now))
         condition = SOURCE_CONDITIONS[source][0]
         offer = self._source_provider().offer(tenant, signal.offer_code, now)
         if signal.condition != condition:
@@ -504,7 +555,7 @@ class SourceCrmService(CrmService):
             reason = "threshold_not_met"
         elif source in UPGRADE_FROM and signal.current_service != UPGRADE_FROM[source]:
             reason = "prior_service_mismatch"
-        elif source in {"S03", "S04", "S05", "S06"} and not self._source_provider().current_service_active(tenant, signal, now):
+        elif source in {"S03", "S04", "S05"} and not self._source_provider().current_service_active(tenant, signal, now):
             reason = "prior_service_inactive"
         elif source == "S05" and (not signal.service_ends_at or not
                 now < signal.service_ends_at <= now + timedelta(days=rule.settings.renewal_window_days)):
@@ -529,6 +580,8 @@ class SourceCrmService(CrmService):
                     or item.status not in OPPORTUNITY_OPEN_STATES):
                 continue
             assignment = state.source_assignments.get((tenant, item.id))
+            if assignment and assignment.source == "S06":
+                continue
             if not omit_source or not assignment or assignment.source != omit_source:
                 return True
         return False

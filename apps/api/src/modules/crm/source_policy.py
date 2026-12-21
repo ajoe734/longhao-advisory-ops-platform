@@ -18,7 +18,7 @@ SOURCE_CONDITIONS = {
     "S03": ("online_upgrade_signal", "upgrade", "marketing"),
     "S04": ("standard_upgrade_signal", "upgrade", "marketing"),
     "S05": ("renewable_contract", "renewal", "renewal_contact"),
-    "S06": ("annual_review_due", "renewal", "service_review"),
+    "S06": ("annual_review_due", None, "service_review"),
     "S07": ("customer_service_request", "new", "requested_contact"),
 }
 
@@ -37,6 +37,22 @@ class FixedOffer:
 
     def wire(self) -> dict:
         return vars(self).copy()
+
+
+@dataclass(frozen=True)
+class AnnualObligation:
+    """Trusted M02 event snapshot. The source signal ID is the original event ID."""
+    tenant_id: str
+    contract_id: str
+    obligation_id: str
+    cycle_id: str
+    version: int
+    customer_id: str
+    contract_service_id: str
+    entitlement_id: str
+    valid_from: datetime
+    valid_until: datetime
+    due_at: datetime
 
 
 @dataclass(frozen=True)
@@ -59,6 +75,7 @@ class SourceSignal:
     service_ends_at: datetime | None = None
     eligible: bool = True
     service_restricted: bool = False
+    obligation: AnnualObligation | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +123,7 @@ class SourceDecision:
     # to the exact durable source run without requiring a current provider
     # feed to reconstruct it after recovery.
     generation_id: str | None = None
+    annual_receipt: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +181,9 @@ def cohort_key(source: str, offer: FixedOffer, number: int, at: datetime, signal
 
 
 class SourceInputs(Protocol):
+    def receive_annual_review_due(
+        self, tenant_id: str, signal: SourceSignal, at: datetime, correlation_id: str,
+    ) -> dict: ...
     def initial_rule(self, tenant_id: str, source: str) -> SourceRule | None: ...
     def signals(self, tenant_id: str, source: str) -> tuple[SourceSignal, ...]: ...
     def offer(self, tenant_id: str, code: str, at: datetime) -> FixedOffer | None: ...
