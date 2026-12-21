@@ -17,14 +17,14 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from longhao_platform.contracts import PlatformConfig, ROOT
-
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.types import Command, PlatformError
 from modules.recovery.composition import configure_trusted_governance
 from modules.recovery.postgres_repository import PostgresConfig
 from modules.recovery.sources import CaseGrant
 from test_ux5_governance_composition import (
-    CHECKER, CONTRACT, OWNER, REVIEWER, auth, incident_catalog, local_state, post, privacy_catalog, proposal_config, vendor_catalog,
+    CHECKER, CONTRACT, OWNER, REVIEWER, auth, incident_catalog, local_state, post, privacy_catalog,
+    proposal_config, vendor_catalog,
 )
 from test_ux5_trusted_governance import NativeSources, bootstrap, mounted
 from tests.modules.audit.verify_population_schema import binaries
@@ -141,6 +141,11 @@ def unavailable(response):
     assert response.json()["code"] == "GOVERNANCE_PERSISTENCE_UNAVAILABLE"
     assert "idempotency-replayed" not in response.headers
     assert APP not in response.text and "synthetic fault" not in response.text
+
+
+def denied(response):
+    assert response.status_code == 403 and "version" not in response.json()
+    assert "idempotency-replayed" not in response.headers
 
 
 def test_configured_store_unavailable_never_uses_memory(tmp_path, proposal_config):
@@ -292,22 +297,17 @@ def test_postgres_restart_and_authority(cluster, proposal_config):
         for root, uid, name, module, body in cases.cases:
             path = f"{root}/{uid}"
 
-            def denied():
-                rejection = post(client, path, auth(name), body)
-                assert rejection.status_code == 403 and "version" not in rejection.json()
-                assert "idempotency-replayed" not in rejection.headers
-
-            denied()  # The independent journal still claims v0.
+            denied(post(client, path, auth(name), body))  # The independent journal still claims v0.
             cases.versions[uid] = 1
             assert post(client, path, auth(name), body, version=1).status_code == 409
             assert post(client, path, auth(name), body, key="stale-key").status_code == 412
-            assert post(client, path, auth(CHECKER), body).status_code == 403
+            denied(post(client, path, auth(CHECKER), body))
             cases.grants.remove((PERSONAS_BY_KEY[name].principal(), uid, body["action"]))
-            denied()
+            denied(post(client, path, auth(name), body))
             cases.grant(name, uid, body["action"])
             db.execute("UPDATE core.actor SET enabled=false WHERE tenant_id=%s AND id=%s",
                        (SYNTHETIC_TENANT_ID, PERSONAS_BY_KEY[name].id))
-            denied()
+            denied(post(client, path, auth(name), body))
             db.execute("UPDATE core.actor SET enabled=true WHERE tenant_id=%s AND id=%s",
                        (SYNTHETIC_TENANT_ID, PERSONAS_BY_KEY[name].id))
         assert counts(db) == (3,) * 4
@@ -332,7 +332,7 @@ def test_postgres_restart_and_authority(cluster, proposal_config):
             return original
 
         cases.privacy.read = revoke_after_read
-        denied()
+        denied(post(client, path, auth(name), body))
         assert counts(db) == (4,) * 4
 
 
@@ -366,6 +366,10 @@ def test_tenant_isolation_and_database_role(cluster, proposal_config):
         with persistent(proposal_config, cases, socket, user=role) as client:
             unavailable(client.get(path, headers=auth(name)))
             unavailable(post(client, path, auth(name), body))
+    db.execute("REVOKE SELECT ON recovery.governance_revision FROM longhao_m14")
+    with persistent(proposal_config, cases, socket) as client:
+        unavailable(client.get(path, headers=auth(name)))
+    db.execute("GRANT SELECT ON recovery.governance_revision TO longhao_m14")
     db.execute("ALTER TABLE recovery.governance_revision NO FORCE ROW LEVEL SECURITY")
     with persistent(proposal_config, cases, socket) as client:
         unavailable(post(client, path, auth(name), body))
@@ -442,6 +446,22 @@ def test_failure_at_each_write_and_commit(cluster, proposal_config):
         for root, uid, name, _, body in cases.cases:
             result = post(client, f"{root}/{uid}", auth(name), body)
             assert result.status_code == 200 and result.headers["idempotency-replayed"] == "false"
+        assert counts(db) == (3,) * 4
+
+        # A trigger can suppress an insert without raising an SQL error. A failed
+        # update must leave the existing version and its original receipt intact.
+        db.execute("""
+            CREATE FUNCTION core.omit_event() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RETURN NULL; END $$;
+            CREATE TRIGGER omit BEFORE INSERT ON core.outbox FOR EACH ROW EXECUTE FUNCTION core.omit_event();
+        """)
+        root, uid, name, _, body = cases.cases[1]
+        path = f"{root}/{uid}"
+        cases.versions[uid] = 1
+        cases.grant(name, uid, "refresh")
+        unavailable(post(client, path, auth(name), {"action": "refresh"}, version=1, key="refresh-key"))
+        assert client.get(path, headers=auth(name)).json()["version"] == 1
+        assert post(client, path, auth(name), body).headers["idempotency-replayed"] == "true"
         assert counts(db) == (3,) * 4
 
 

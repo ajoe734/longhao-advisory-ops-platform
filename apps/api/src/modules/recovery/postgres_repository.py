@@ -91,10 +91,14 @@ class PostgresRepository:
                         'core.idempotency_record'::regclass, 'core.audit_event'::regclass, 'core.outbox'::regclass)
                 """).fetchone()[0]:
                     raise _unavailable()
-                yield db
-                if db.info.transaction_status != psycopg.pq.TransactionStatus.INTRANS:
-                    raise _unavailable()
-        except (psycopg.Error, OSError, ValueError, TypeError):
+                try:
+                    yield db
+                finally:
+                    # The access ports deliberately turn lookup exceptions into a
+                    # denial. Never let an aborted transaction look like a clean read.
+                    if db.info.transaction_status != psycopg.pq.TransactionStatus.INTRANS:
+                        raise _unavailable() from None
+        except (psycopg.Error, OSError, ValueError):
             raise _unavailable() from None
 
     @contextmanager
@@ -154,7 +158,7 @@ class PostgresRepository:
         material = dict(tenant_id=str(actor.tenant_id), actor_id=str(actor.actor_id), action=cmd.name,
                         resource_type=cmd.aggregate_type, resource_id=str(cmd.aggregate_id),
                         correlation_id=str(cmd.correlation_id), outcome=outcome, classification=classification,
-                        occurred_at=utc_now().isoformat(), prior_hash=prior,
+                        occurred_at=utc_now().isoformat().replace("+00:00", "Z"), prior_hash=prior,
                         redacted_changes={key: "changed" for key in fields})
         checksum = _digest({**material, "event_id": str(audit_id)})
         material["redacted_changes"] = Jsonb(material["redacted_changes"])
@@ -203,12 +207,13 @@ class PostgresRepository:
             WHERE r.tenant_id=%s AND r.actor_id=%s AND r.operation=%s AND r.idempotency_key=%s
         """, (tenant, principal.actor_id, command.name, command.idempotency_key)).fetchone()
         if prior:
-            if prior[0] != fingerprint:
+            saved_hash, status, locator, completed, saved_kind, saved_id, saved_version, response, event_id = prior
+            if saved_hash != fingerprint:
                 raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
-            if (prior[1] != 200 or prior[3] is None or prior[4:7] != (kind, uid, version)
-                    or prior[2] != {"aggregate_id": str(uid), "version": version, "event_id": str(prior[8])}):
+            if (status != 200 or completed is None or (saved_kind, saved_id, saved_version) != (kind, uid, version)
+                    or locator != {"aggregate_id": str(uid), "version": version, "event_id": str(event_id)}):
                 raise _unavailable()
-            return CommandResult(uid, version, prior[7], (prior[8],), True)
+            return CommandResult(uid, version, response, (event_id,), True)
 
         row = self.aggregate(tenant, kind, uid)
         if (row.version if row else 0) != command.expected_version:
