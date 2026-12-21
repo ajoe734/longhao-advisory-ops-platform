@@ -16,7 +16,8 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from longhao_platform.contracts import PlatformConfig, ROOT
+from database.tools.verify_database import numbered_migrations
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.types import Command, PlatformError
 from modules.recovery.composition import configure_trusted_governance
@@ -29,8 +30,7 @@ from test_ux5_governance_composition import (
 from test_ux5_trusted_governance import NativeSources, bootstrap, mounted
 from tests.modules.audit.verify_population_schema import binaries
 
-PROPOSAL = ROOT / "database/proposals/ux-v5/ops/governance-persistence.sql"
-SCHEMA = [*sorted((ROOT / "database/migrations").glob("*.sql")), PROPOSAL]
+SCHEMA = numbered_migrations()
 OTHER = UUID(int=202621)
 APP = "recovery_test"
 
@@ -180,7 +180,7 @@ def engine():
         yield pg, env, root, data
 
 
-def test_offline_proposal(engine):
+def test_offline_numbered_install(engine):
     pg, env, _, data = engine
     checks = """
     DO $$
@@ -191,7 +191,7 @@ def test_offline_proposal(engine):
         END IF;
         IF (SELECT count(*) FROM pg_constraint WHERE conrelid='recovery.governance_revision'::regclass
             AND contype='f') <> 4 THEN RAISE EXCEPTION 'missing evidence links'; END IF;
-        RAISE NOTICE 'governance proposal installed';
+        RAISE NOTICE 'governance migration installed';
     END $$;
     """
     scripts = [path.read_text() for path in SCHEMA] + [checks]
@@ -201,7 +201,7 @@ def test_offline_proposal(engine):
                           "-c", "dynamic_shared_memory_type=mmap", "postgres"], env=env, input=script + "\n\n",
                          text=True, capture_output=True, check=True)
     assert not any(word in run.stderr for word in ("ERROR:", "FATAL:", "PANIC:")), run.stderr
-    assert "NOTICE:  governance proposal installed" in run.stderr
+    assert "NOTICE:  governance migration installed" in run.stderr
 
 
 @pytest.fixture
