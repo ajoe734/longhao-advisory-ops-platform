@@ -38,7 +38,7 @@ E 搜尋確認 9 個 Action 入口。[Plan.tsx](../../../apps/admin/src/features
 
 A 比對每批請求的完整方法、路徑、筆數及 POST JSON。前綴 `/api/v1/audit`，核定 `/plans/{plan_id}/approval`、選樣 `/plans/{plan_id}/samples`、改善 `/plans/{plan_id}/findings/{finding_id}/remediation` 各帶有雙引號的 If-Match 版本 1、2、6。新增 `/plans` 不傳 If-Match。四種命令均核對 `uc20:<UUID v4>` 的 Idempotency-Key。封存、底稿、缺失、複查、報告另由 D 跑正式 HTTP 流程，未逐一做延遲 UI 模擬。
 
-[HTTP actor、mutate](../../../apps/api/src/modules/audit/http.py) 和 [AuditService](../../../apps/api/src/modules/audit/service.py) 依租戶、角色、_assigned、_owns、check_access 和 expected_version 決定存取及命令，前端仍依 allowed_actions 或 open／returned 指派顯示。沿用 [OpenAPI](../../../api/openapi.yaml) 的 AuditPlanDetail、AuditFindingReceipt，未修改授權、事件、API、儲存或 [資料表提案](../../../database/proposals/ux-v4/audit/001_audit_plan.sql)。無 migration 或新增設定，回退只需還原本卡前端變更，已提交命令仍須查原紀錄。
+[HTTP actor、mutate](../../../apps/api/src/modules/audit/http.py) 和 [AuditService](../../../apps/api/src/modules/audit/service.py) 依租戶、角色、_assigned、_owns、check_access 和 expected_version 決定存取及命令，前端仍依 allowed_actions 或 open／returned 指派顯示。沿用 [OpenAPI](../../../api/openapi.yaml) 的 AuditPlanDetail、AuditFindingReceipt，未修改授權、事件、API、儲存或 [稽核表（現見 0007）](../../../database/migrations/0007_audit.sql)。無 migration 或新增設定，回退只需還原本卡前端變更，已提交命令仍須查原紀錄。
 
 ## 命令與分母
 

@@ -613,9 +613,7 @@ def apply_aml_catalog(tables):
 
 
 def apply_compliance_catalog(tables):
-    """Read the numbered DDL. UC-18 uses aggregate versions instead of a row id."""
-    from pglast import ast, parse_sql
-    from pglast.stream import RawStream
+    """UC-18 uses aggregate versions instead of a row id."""
 
     descriptions = {
         "tenant_id": "組織隔離鍵",
@@ -629,33 +627,83 @@ def apply_compliance_catalog(tables):
         "audit_id": "同租戶成功稽核紀錄",
         "event_id": "同租戶 outbox 事件識別碼",
     }
-    statements = [entry.stmt for entry in parse_sql((ROOT/"migrations/0006_compliance.sql").read_text())]
-    table, = (s for s in statements if isinstance(s, ast.CreateStmt))
-    name = f"{table.relation.schemaname}.{table.relation.relname}"
-    t = dict(name=name, module="M14", purpose="素材及制度命令的逐版狀態、原回應與提交證據",
-             retention="audit", immutable=True, columns=[], checks=[], uniques=[], constraints=[],
-             indexes=[RawStream()(s) for s in statements if isinstance(s, ast.IndexStmt)])
-    for part in table.tableElts:
-        if isinstance(part, ast.ColumnDef):
-            rules = [RawStream()(rule) for rule in part.constraints or ()]
-            t["checks"].extend(rule for rule in rules if rule.startswith("CHECK "))
-            desc = descriptions[part.colname]
-            identity = "GENERATED ALWAYS AS IDENTITY" in rules
-            if identity:
-                desc += "（GENERATED ALWAYS AS IDENTITY）"
-            col = c(part.colname, RawStream()(part.typeName), desc, identity or "NOT NULL" in rules,
-                    classification="personal" if part.colname in ("state", "projection") else "internal")
-            for rule in part.constraints or ():
-                if rule.contype.name == "CONSTR_FOREIGN":
-                    col["references"] = f"{rule.pktable.schemaname}.{rule.pktable.relname}"
-            t["columns"].append(col)
-        elif part.contype.name == "CONSTR_UNIQUE":
-            t["uniques"].append([key.sval for key in part.keys[1:]])
-        elif part.contype.name == "CONSTR_CHECK":
-            t["checks"].append(RawStream()(part))
-        else:
-            t["constraints"].append(RawStream()(part))
-    tables.append(t)
+    append_m14_tables(tables, "0006_compliance.sql",
+                      {"command_revision": "素材及制度命令的逐版狀態、原回應與提交證據"},
+                      descriptions, personal={"state", "projection"})
+
+
+def apply_audit_catalog(tables):
+    purposes = {
+        "plan": "稽核計畫、指派及目前命令版本",
+        "scope": "計畫核定範圍的來源主體",
+        "sample": "各次擷取的原始證據版本與摘要",
+        "record": "核定、封包、底稿、缺失、改善、獨立複查與報告的逐筆證據",
+        "population": "首次擷取時凍結的母體宣告、完整清單及選樣政策",
+        "selection": "該版全部選中來源的排名與事件版本",
+        "sample_capture": "原件與選樣的對應、擷取順序與當時版本",
+        "sample_lock": "封包鎖定版本與同版母體及末件的關聯",
+    }
+    descriptions = {
+        "tenant_id": "組織隔離鍵", "id": "計畫、樣本或紀錄識別碼", "version": "計畫命令版本",
+        "plan_id": "所屬稽核計畫", "plan_kind": "年度或專案稽核", "status": "計畫狀態",
+        "lead_id": "主查人員", "reviewer_id": "獨立複查人員", "period_start": "查核起日（含）",
+        "period_end": "查核迄日（不含）", "scope_sha256": "核定期間及有序範圍摘要",
+        "created_at": "建立時間", "updated_at": "最後命令時間", "source_type": "來源聚合類型",
+        "subject_id": "來源主體識別碼", "source_event_id": "原事件識別碼", "source_sha256": "原件快照摘要",
+        "snapshot_asset_id": "原件快照物件版本", "collector_id": "擷取人員", "collected_at": "擷取時間",
+        "collection_minutes": "擷取工時（分鐘）", "kind": "稽核紀錄類型", "parent_record_id": "同計畫上層紀錄",
+        "actor_id": "執行人員", "document_asset_id": "文件物件版本", "document_sha256": "文件摘要",
+        "recorded_at": "紀錄時間", "selection_version": "首次擷取的計畫版本", "approval_record_id": "核定紀錄",
+        "as_of": "母體核定時點", "scope_json": "核定範圍與期間的有序摘要輸入", "source_version": "母體來源版本",
+        "complete": "來源完整性聲明", "outcomes": "來源結果全集", "population_count": "授權母體筆數",
+        "denied_count": "拒絕筆數", "failed_count": "失敗筆數", "success_count": "成功筆數",
+        "manifest_asset_id": "母體清單物件版本", "manifest_sha256": "母體清單摘要", "population_sha256": "母體宣告摘要",
+        "method": "排名方法", "seed": "核定選樣種子", "sample_size": "核定樣本數", "selection_rank": "選樣排名",
+        "event_version": "選中事件版本", "capture_position": "擷取順序", "capture_version": "取得原件的計畫版本",
+        "sample_id": "同計畫樣本", "selection_reason": "選樣理由", "lock_version": "封包鎖定時的計畫版本",
+        "seal_record_id": "封包紀錄", "locked_by": "鎖定人員", "locked_at": "鎖定時間", "pack_sha256": "完整封包摘要",
+    }
+    append_m14_tables(tables, "0007_audit.sql", purposes, descriptions,
+                      personal={"selection_reason"}, mutable={"plan"})
+
+
+def append_m14_tables(tables, migration, purposes, descriptions, *, personal, mutable=()):
+    """Read the numbered SQL directly so indexes and constraints stay with their table."""
+    from pglast import ast, parse_sql
+    from pglast.stream import RawStream
+
+    statements = [entry.stmt for entry in parse_sql((ROOT / "migrations" / migration).read_text())]
+    for table in statements:
+        if not isinstance(table, ast.CreateStmt):
+            continue
+        schema, name = table.relation.schemaname, table.relation.relname
+        indexes = [RawStream()(s) for s in statements if isinstance(s, ast.IndexStmt)
+                   and (s.relation.schemaname, s.relation.relname) == (schema, name)]
+        t = dict(name=f"{schema}.{name}", module="M14", purpose=purposes[name],
+                 retention="audit", immutable=name not in mutable, columns=[], checks=[], uniques=[],
+                 constraints=[], indexes=indexes)
+        for part in table.tableElts:
+            if isinstance(part, ast.ColumnDef):
+                rules = [RawStream()(rule) for rule in part.constraints or ()]
+                t["checks"].extend(rule for rule in rules if rule.startswith("CHECK "))
+                desc = descriptions[part.colname]
+                identity = "GENERATED ALWAYS AS IDENTITY" in rules
+                if identity:
+                    desc += "（GENERATED ALWAYS AS IDENTITY）"
+                col = c(part.colname, RawStream()(part.typeName), desc, identity or "NOT NULL" in rules,
+                        default=next((r[8:] for r in rules if r.startswith("DEFAULT ")), None),
+                        classification="personal" if part.colname in personal else "internal")
+                for rule in part.constraints or ():
+                    if rule.contype.name == "CONSTR_FOREIGN":
+                        col["references"] = f"{rule.pktable.schemaname}.{rule.pktable.relname}"
+                t["columns"].append(col)
+            elif part.contype.name == "CONSTR_UNIQUE":
+                t["uniques"].append([key.sval for key in part.keys[1:]])
+            elif part.contype.name == "CONSTR_CHECK":
+                t["checks"].append(RawStream()(part))
+            else:
+                t["constraints"].append(RawStream()(part))
+        tables.append(t)
 
 
 def generate():
@@ -721,8 +769,9 @@ END $$;
     tables = deepcopy(TABLES)
     apply_aml_catalog(tables)
     apply_compliance_catalog(tables)
-    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.2.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
-    md=["# 資料字典\n\n版本 1.2.0。由 `tools/build_schema.py` 生成，包含 0001–0006，受限缺件見 `aml.history_gap`。\n\n"
+    apply_audit_catalog(tables)
+    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.3.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
+    md=["# 資料字典\n\n版本 1.3.0。由 `tools/build_schema.py` 生成，包含 0001–0007，受限缺件見 `aml.history_gap`。\n\n"
         "除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。\n\n"
         "保存類型是 `core.retention_policy.policy_code` 的分類，不是自動套用的天數。政策未核准／起算事件未發生／legal hold 未解除時禁止刪除。\n\n"]
     for t in tables:

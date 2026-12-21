@@ -1,6 +1,89 @@
--- UX5-AUDIT W01/W04 proposal. Apply after 0001..0004 and UX4 001_audit_plan.sql.
--- Only authenticated handlers supply verified declarations and sampling decisions.
+-- UC-20. Only authenticated handlers supply verified declarations and decisions.
 BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
+
+-- Both proposal generations used internal_audit. Refuse even an empty overlay.
+DO $$
+BEGIN
+  IF to_regclass('compliance.command_revision') IS NULL
+     OR to_regnamespace('internal_audit') IS NOT NULL THEN
+    RAISE EXCEPTION '0007 requires a clean 0006 baseline without an internal_audit schema'
+      USING ERRCODE = '55000';
+  END IF;
+END $$;
+
+CREATE SCHEMA internal_audit;
+
+CREATE TABLE internal_audit.plan (
+  tenant_id uuid NOT NULL REFERENCES core.tenant(id),
+  id uuid NOT NULL,
+  version integer NOT NULL DEFAULT 1 CHECK (version > 0),
+  plan_kind text NOT NULL CHECK (plan_kind IN ('annual','project')),
+  status text NOT NULL CHECK (status IN ('draft','fieldwork','evidence_ready','reported')),
+  lead_id uuid NOT NULL,
+  reviewer_id uuid NOT NULL,
+  period_start date NOT NULL,
+  period_end date NOT NULL CHECK (period_end > period_start),
+  scope_sha256 char(64) NOT NULL CHECK (scope_sha256 ~ '^[a-f0-9]{64}$'),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, id),
+  CHECK (lead_id <> reviewer_id),
+  FOREIGN KEY (tenant_id, lead_id) REFERENCES core.actor(tenant_id, id),
+  FOREIGN KEY (tenant_id, reviewer_id) REFERENCES core.actor(tenant_id, id)
+);
+
+CREATE TABLE internal_audit.scope (
+  tenant_id uuid NOT NULL,
+  plan_id uuid NOT NULL,
+  source_type text NOT NULL,
+  subject_id uuid NOT NULL,
+  PRIMARY KEY (tenant_id, plan_id, source_type, subject_id),
+  FOREIGN KEY (tenant_id, plan_id) REFERENCES internal_audit.plan(tenant_id, id)
+);
+
+CREATE TABLE internal_audit.sample (
+  tenant_id uuid NOT NULL,
+  plan_id uuid NOT NULL,
+  id uuid NOT NULL,
+  source_type text NOT NULL,
+  subject_id uuid NOT NULL,
+  source_event_id uuid NOT NULL,
+  source_sha256 char(64) NOT NULL CHECK (source_sha256 ~ '^[a-f0-9]{64}$'),
+  snapshot_asset_id uuid NOT NULL,
+  collector_id uuid NOT NULL,
+  collected_at timestamptz NOT NULL,
+  collection_minutes smallint NOT NULL CHECK (collection_minutes BETWEEN 1 AND 1440),
+  PRIMARY KEY (tenant_id, plan_id, id),
+  UNIQUE (tenant_id, plan_id, source_event_id),
+  FOREIGN KEY (tenant_id, plan_id, source_type, subject_id)
+    REFERENCES internal_audit.scope(tenant_id, plan_id, source_type, subject_id),
+  FOREIGN KEY (tenant_id, snapshot_asset_id) REFERENCES core.object_asset(tenant_id, id),
+  FOREIGN KEY (tenant_id, collector_id) REFERENCES core.actor(tenant_id, id)
+);
+
+CREATE TABLE internal_audit.record (
+  tenant_id uuid NOT NULL,
+  plan_id uuid NOT NULL,
+  id uuid NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('approval','seal','workpaper','finding','remediation','review','report')),
+  parent_record_id uuid,
+  actor_id uuid NOT NULL,
+  document_asset_id uuid NOT NULL,
+  document_sha256 char(64) NOT NULL CHECK (document_sha256 ~ '^[a-f0-9]{64}$'),
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, plan_id, id),
+  FOREIGN KEY (tenant_id, plan_id) REFERENCES internal_audit.plan(tenant_id, id),
+  FOREIGN KEY (tenant_id, plan_id, parent_record_id) REFERENCES internal_audit.record(tenant_id, plan_id, id),
+  FOREIGN KEY (tenant_id, actor_id) REFERENCES core.actor(tenant_id, id),
+  FOREIGN KEY (tenant_id, document_asset_id) REFERENCES core.object_asset(tenant_id, id)
+);
+CREATE UNIQUE INDEX audit_one_immutable_record_per_plan ON internal_audit.record (tenant_id, plan_id, kind)
+WHERE kind IN ('approval','seal','report');
+CREATE INDEX audit_record_parent_idx ON internal_audit.record (tenant_id, plan_id, parent_record_id);
+CREATE TRIGGER audit_plan_version BEFORE UPDATE ON internal_audit.plan
+FOR EACH ROW EXECUTE FUNCTION core.touch_version();
 
 CREATE TABLE internal_audit.population (
   tenant_id uuid NOT NULL,
@@ -26,7 +109,7 @@ CREATE TABLE internal_audit.population (
   sample_size smallint NOT NULL CHECK (sample_size BETWEEN 1 AND 500 AND sample_size <= population_count),
   CHECK (population_count = denied_count + failed_count + success_count),
   PRIMARY KEY (tenant_id, plan_id, selection_version),
-  -- One frozen basis per UX4 approval. No implicit reselection or replacement.
+  -- One frozen basis per approval. No implicit reselection or replacement.
   UNIQUE (tenant_id, plan_id),
   UNIQUE (tenant_id, plan_id, selection_version, sample_size),
   UNIQUE (tenant_id, plan_id, selection_version, population_sha256, sample_size),
@@ -52,7 +135,7 @@ CREATE TABLE internal_audit.selection (
     REFERENCES internal_audit.population(tenant_id, plan_id, selection_version, sample_size)
 );
 
--- UX4 sample remains the sole original. Tie its ID, source and hash together.
+-- The sample is the sole original. Tie its ID, source and hash together.
 CREATE UNIQUE INDEX audit_sample_identity ON internal_audit.sample
   (tenant_id, plan_id, id, source_event_id, source_sha256);
 
@@ -76,7 +159,7 @@ CREATE TABLE internal_audit.sample_capture (
     REFERENCES internal_audit.sample(tenant_id, plan_id, id, source_event_id, source_sha256)
 );
 
--- One seal per plan in UX4. The final position references the last capture
+-- One seal per plan. The final position references the last capture
 -- of this exact basis. The seal guard requires the whole ordered series.
 CREATE TABLE internal_audit.sample_lock (
   tenant_id uuid NOT NULL,
@@ -104,18 +187,23 @@ DO $$
 DECLARE
   relation regclass;
 BEGIN
-  FOREACH relation IN ARRAY ARRAY['internal_audit.population'::regclass, 'internal_audit.selection'::regclass,
-                                  'internal_audit.sample_capture'::regclass, 'internal_audit.sample_lock'::regclass]
-  LOOP
+  FOREACH relation IN ARRAY ARRAY[
+    'internal_audit.plan'::regclass, 'internal_audit.scope'::regclass,
+    'internal_audit.sample'::regclass, 'internal_audit.record'::regclass,
+    'internal_audit.population'::regclass, 'internal_audit.selection'::regclass,
+    'internal_audit.sample_capture'::regclass, 'internal_audit.sample_lock'::regclass
+  ] LOOP
     EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', relation);
     EXECUTE format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', relation);
     EXECUTE format('CREATE POLICY tenant_isolation ON %s USING (tenant_id = core.current_tenant_id()) WITH CHECK (tenant_id = core.current_tenant_id())', relation);
-    EXECUTE format('CREATE TRIGGER immutable_evidence BEFORE UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation()', relation);
-    EXECUTE format('CREATE TRIGGER no_truncate BEFORE TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION core.reject_evidence_mutation()', relation);
+    IF relation <> 'internal_audit.plan'::regclass THEN
+      EXECUTE format('CREATE TRIGGER immutable_evidence BEFORE UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation()', relation);
+      EXECUTE format('CREATE TRIGGER no_truncate BEFORE TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION core.reject_evidence_mutation()', relation);
+    END IF;
   END LOOP;
 END $$;
 
--- The handler first performs the UX4 plan CAS. Compare the resulting version
+-- The handler first performs the plan CAS. Compare the resulting version
 -- at insertion only: later workpapers and reports advance the mutable plan.
 CREATE FUNCTION internal_audit.guard_population() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -162,7 +250,7 @@ END $$;
 CREATE CONSTRAINT TRIGGER initial_selection AFTER INSERT ON internal_audit.population
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION internal_audit.require_initial_selection();
 
--- No change to standalone UX4 originals. Once a basis exists, every sample
+-- Plans without a configured policy can retain standalone originals. Once a basis exists, every sample
 -- must be bound in its own transaction and in collection order.
 CREATE FUNCTION internal_audit.require_capture() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -233,7 +321,7 @@ END $$;
 CREATE TRIGGER verified_sample_lock AFTER INSERT ON internal_audit.sample_lock
 FOR EACH ROW EXECUTE FUNCTION internal_audit.guard_sample_lock();
 
--- A new UX4 seal must not commit on its own. Pre-existing records are untouched.
+-- A seal must never commit without its corresponding lock.
 CREATE FUNCTION internal_audit.require_sample_lock() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF NOT EXISTS (
@@ -247,5 +335,14 @@ END $$;
 CREATE CONSTRAINT TRIGGER bound_seal AFTER INSERT ON internal_audit.record
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind = 'seal')
 EXECUTE FUNCTION internal_audit.require_sample_lock();
+
+REVOKE ALL ON SCHEMA internal_audit FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA internal_audit FROM PUBLIC;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA internal_audit FROM PUBLIC;
+GRANT USAGE ON SCHEMA internal_audit TO longhao_m14;
+GRANT SELECT, INSERT ON internal_audit.plan, internal_audit.scope,
+  internal_audit.sample, internal_audit.record, internal_audit.population,
+  internal_audit.selection, internal_audit.sample_capture, internal_audit.sample_lock TO longhao_m14;
+GRANT UPDATE ON internal_audit.plan TO longhao_m14;
 
 COMMIT;

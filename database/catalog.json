@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.2.0",
+  "schema_version": "1.3.0",
   "dialect": "PostgreSQL 16+",
   "tables": [
     {
@@ -13246,6 +13246,903 @@
       "indexes": [
         "CREATE INDEX compliance_material_queue ON compliance.command_revision (tenant_id, ordinal) WHERE aggregate_type = 'compliance_material' AND version = 1"
       ]
+    },
+    {
+      "name": "internal_audit.plan",
+      "module": "M14",
+      "purpose": "稽核計畫、指派及目前命令版本",
+      "retention": "audit",
+      "immutable": false,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal",
+          "references": "core.tenant"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "計畫、樣本或紀錄識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "version",
+          "sql_type": "integer",
+          "description": "計畫命令版本",
+          "required": true,
+          "default": "1",
+          "classification": "internal"
+        },
+        {
+          "name": "plan_kind",
+          "sql_type": "text",
+          "description": "年度或專案稽核",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "status",
+          "sql_type": "text",
+          "description": "計畫狀態",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "lead_id",
+          "sql_type": "uuid",
+          "description": "主查人員",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "reviewer_id",
+          "sql_type": "uuid",
+          "description": "獨立複查人員",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "period_start",
+          "sql_type": "date",
+          "description": "查核起日（含）",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "period_end",
+          "sql_type": "date",
+          "description": "查核迄日（不含）",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "scope_sha256",
+          "sql_type": "char(64)",
+          "description": "核定期間及有序範圍摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "created_at",
+          "sql_type": "timestamptz",
+          "description": "建立時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "internal"
+        },
+        {
+          "name": "updated_at",
+          "sql_type": "timestamptz",
+          "description": "最後命令時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "internal"
+        }
+      ],
+      "checks": [
+        "CHECK (version > 0)",
+        "CHECK (plan_kind IN ('annual', 'project'))",
+        "CHECK (status IN ('draft', 'fieldwork', 'evidence_ready', 'reported'))",
+        "CHECK (period_end > period_start)",
+        "CHECK (scope_sha256 ~ '^[a-f0-9]{64}$')",
+        "CHECK (lead_id <> reviewer_id)"
+      ],
+      "uniques": [],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, lead_id) REFERENCES core.actor (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, reviewer_id) REFERENCES core.actor (tenant_id, id)"
+      ],
+      "indexes": []
+    },
+    {
+      "name": "internal_audit.scope",
+      "module": "M14",
+      "purpose": "計畫核定範圍的來源主體",
+      "retention": "audit",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "plan_id",
+          "sql_type": "uuid",
+          "description": "所屬稽核計畫",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "source_type",
+          "sql_type": "text",
+          "description": "來源聚合類型",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "subject_id",
+          "sql_type": "uuid",
+          "description": "來源主體識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        }
+      ],
+      "checks": [],
+      "uniques": [],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, plan_id, source_type, subject_id)",
+        "FOREIGN KEY (tenant_id, plan_id) REFERENCES internal_audit.plan (tenant_id, id)"
+      ],
+      "indexes": []
+    },
+    {
+      "name": "internal_audit.sample",
+      "module": "M14",
+      "purpose": "各次擷取的原始證據版本與摘要",
+      "retention": "audit",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "plan_id",
+          "sql_type": "uuid",
+          "description": "所屬稽核計畫",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "計畫、樣本或紀錄識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "source_type",
+          "sql_type": "text",
+          "description": "來源聚合類型",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "subject_id",
+          "sql_type": "uuid",
+          "description": "來源主體識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "source_event_id",
+          "sql_type": "uuid",
+          "description": "原事件識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "source_sha256",
+          "sql_type": "char(64)",
+          "description": "原件快照摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "snapshot_asset_id",
+          "sql_type": "uuid",
+          "description": "原件快照物件版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "collector_id",
+          "sql_type": "uuid",
+          "description": "擷取人員",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "collected_at",
+          "sql_type": "timestamptz",
+          "description": "擷取時間",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "collection_minutes",
+          "sql_type": "smallint",
+          "description": "擷取工時（分鐘）",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        }
+      ],
+      "checks": [
+        "CHECK (source_sha256 ~ '^[a-f0-9]{64}$')",
+        "CHECK (collection_minutes BETWEEN 1 AND 1440)"
+      ],
+      "uniques": [
+        [
+          "plan_id",
+          "source_event_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, plan_id, id)",
+        "FOREIGN KEY (tenant_id, plan_id, source_type, subject_id) REFERENCES internal_audit.scope (tenant_id, plan_id, source_type, subject_id)",
+        "FOREIGN KEY (tenant_id, snapshot_asset_id) REFERENCES core.object_asset (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, collector_id) REFERENCES core.actor (tenant_id, id)"
+      ],
+      "indexes": [
+        "CREATE UNIQUE INDEX audit_sample_identity ON internal_audit.sample (tenant_id, plan_id, id, source_event_id, source_sha256)"
+      ]
+    },
+    {
+      "name": "internal_audit.record",
+      "module": "M14",
+      "purpose": "核定、封包、底稿、缺失、改善、獨立複查與報告的逐筆證據",
+      "retention": "audit",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "plan_id",
+          "sql_type": "uuid",
+          "description": "所屬稽核計畫",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "計畫、樣本或紀錄識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "kind",
+          "sql_type": "text",
+          "description": "稽核紀錄類型",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "parent_record_id",
+          "sql_type": "uuid",
+          "description": "同計畫上層紀錄",
+          "required": false,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "actor_id",
+          "sql_type": "uuid",
+          "description": "執行人員",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "document_asset_id",
+          "sql_type": "uuid",
+          "description": "文件物件版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "document_sha256",
+          "sql_type": "char(64)",
+          "description": "文件摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "recorded_at",
+          "sql_type": "timestamptz",
+          "description": "紀錄時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "internal"
+        }
+      ],
+      "checks": [
+        "CHECK (kind IN ('approval', 'seal', 'workpaper', 'finding', 'remediation', 'review', 'report'))",
+        "CHECK (document_sha256 ~ '^[a-f0-9]{64}$')"
+      ],
+      "uniques": [],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, plan_id, id)",
+        "FOREIGN KEY (tenant_id, plan_id) REFERENCES internal_audit.plan (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, plan_id, parent_record_id) REFERENCES internal_audit.record (tenant_id, plan_id, id)",
+        "FOREIGN KEY (tenant_id, actor_id) REFERENCES core.actor (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, document_asset_id) REFERENCES core.object_asset (tenant_id, id)"
+      ],
+      "indexes": [
+        "CREATE UNIQUE INDEX audit_one_immutable_record_per_plan ON internal_audit.record (tenant_id, plan_id, kind) WHERE kind IN ('approval', 'seal', 'report')",
+        "CREATE INDEX audit_record_parent_idx ON internal_audit.record (tenant_id, plan_id, parent_record_id)"
+      ]
+    },
+    {
+      "name": "internal_audit.population",
+      "module": "M14",
+      "purpose": "首次擷取時凍結的母體宣告、完整清單及選樣政策",
+      "retention": "audit",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "plan_id",
+          "sql_type": "uuid",
+          "description": "所屬稽核計畫",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "selection_version",
+          "sql_type": "integer",
+          "description": "首次擷取的計畫版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "approval_record_id",
+          "sql_type": "uuid",
+          "description": "核定紀錄",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "as_of",
+          "sql_type": "timestamptz",
+          "description": "母體核定時點",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "scope_json",
+          "sql_type": "text",
+          "description": "核定範圍與期間的有序摘要輸入",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "scope_sha256",
+          "sql_type": "char(64)",
+          "description": "核定期間及有序範圍摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "source_version",
+          "sql_type": "text",
+          "description": "母體來源版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "complete",
+          "sql_type": "boolean",
+          "description": "來源完整性聲明",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "outcomes",
+          "sql_type": "text[]",
+          "description": "來源結果全集",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "population_count",
+          "sql_type": "bigint",
+          "description": "授權母體筆數",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "denied_count",
+          "sql_type": "bigint",
+          "description": "拒絕筆數",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "failed_count",
+          "sql_type": "bigint",
+          "description": "失敗筆數",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "success_count",
+          "sql_type": "bigint",
+          "description": "成功筆數",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "manifest_asset_id",
+          "sql_type": "uuid",
+          "description": "母體清單物件版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "manifest_sha256",
+          "sql_type": "char(64)",
+          "description": "母體清單摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "population_sha256",
+          "sql_type": "char(64)",
+          "description": "母體宣告摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "method",
+          "sql_type": "text",
+          "description": "排名方法",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "seed",
+          "sql_type": "text",
+          "description": "核定選樣種子",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "sample_size",
+          "sql_type": "smallint",
+          "description": "核定樣本數",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        }
+      ],
+      "checks": [
+        "CHECK (selection_version > 0)",
+        "CHECK (isfinite(as_of))",
+        "CHECK (scope_sha256 = encode(sha256(convert_to(scope_json, 'UTF8')), 'hex'))",
+        "CHECK (source_version ~ '[^[:space:]]')",
+        "CHECK (complete)",
+        "CHECK (outcomes = ARRAY['denied', 'failed', 'success'])",
+        "CHECK (denied_count >= 0)",
+        "CHECK (failed_count > 0)",
+        "CHECK (success_count > 0)",
+        "CHECK (manifest_sha256 ~ '^[a-f0-9]{64}$')",
+        "CHECK (population_sha256 ~ '^[a-f0-9]{64}$')",
+        "CHECK (method = 'sha256-rank-v1')",
+        "CHECK (seed ~ '[^[:space:]]')",
+        "CHECK (sample_size BETWEEN 1 AND 500 AND sample_size <= population_count)",
+        "CHECK (population_count = denied_count + failed_count + success_count)"
+      ],
+      "uniques": [
+        [
+          "plan_id"
+        ],
+        [
+          "plan_id",
+          "selection_version",
+          "sample_size"
+        ],
+        [
+          "plan_id",
+          "selection_version",
+          "population_sha256",
+          "sample_size"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, plan_id, selection_version)",
+        "FOREIGN KEY (tenant_id, plan_id) REFERENCES internal_audit.plan (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, plan_id, approval_record_id) REFERENCES internal_audit.record (tenant_id, plan_id, id)",
+        "FOREIGN KEY (tenant_id, manifest_asset_id) REFERENCES core.object_asset (tenant_id, id)"
+      ],
+      "indexes": []
+    },
+    {
+      "name": "internal_audit.selection",
+      "module": "M14",
+      "purpose": "該版全部選中來源的排名與事件版本",
+      "retention": "audit",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "plan_id",
+          "sql_type": "uuid",
+          "description": "所屬稽核計畫",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "selection_version",
+          "sql_type": "integer",
+          "description": "首次擷取的計畫版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "sample_size",
+          "sql_type": "smallint",
+          "description": "核定樣本數",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "selection_rank",
+          "sql_type": "smallint",
+          "description": "選樣排名",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "source_event_id",
+          "sql_type": "uuid",
+          "description": "原事件識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "event_version",
+          "sql_type": "bigint",
+          "description": "選中事件版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "source_sha256",
+          "sql_type": "char(64)",
+          "description": "原件快照摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        }
+      ],
+      "checks": [
+        "CHECK (selection_rank BETWEEN 1 AND sample_size)",
+        "CHECK (event_version > 0)",
+        "CHECK (source_sha256 ~ '^[a-f0-9]{64}$')"
+      ],
+      "uniques": [
+        [
+          "plan_id",
+          "selection_version",
+          "source_event_id"
+        ],
+        [
+          "plan_id",
+          "selection_version",
+          "source_event_id",
+          "source_sha256"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, plan_id, selection_version, selection_rank)",
+        "FOREIGN KEY (tenant_id, plan_id, selection_version, sample_size) REFERENCES internal_audit.population (tenant_id, plan_id, selection_version, sample_size)"
+      ],
+      "indexes": []
+    },
+    {
+      "name": "internal_audit.sample_capture",
+      "module": "M14",
+      "purpose": "原件與選樣的對應、擷取順序與當時版本",
+      "retention": "audit",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "plan_id",
+          "sql_type": "uuid",
+          "description": "所屬稽核計畫",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "selection_version",
+          "sql_type": "integer",
+          "description": "首次擷取的計畫版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "capture_position",
+          "sql_type": "smallint",
+          "description": "擷取順序",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "capture_version",
+          "sql_type": "integer",
+          "description": "取得原件的計畫版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "sample_id",
+          "sql_type": "uuid",
+          "description": "同計畫樣本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "source_event_id",
+          "sql_type": "uuid",
+          "description": "原事件識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "source_sha256",
+          "sql_type": "char(64)",
+          "description": "原件快照摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "selection_reason",
+          "sql_type": "text",
+          "description": "選樣理由",
+          "required": true,
+          "default": null,
+          "classification": "personal"
+        }
+      ],
+      "checks": [
+        "CHECK (capture_position BETWEEN 1 AND 500)",
+        "CHECK (selection_reason ~ '[^[:space:]]' AND length(selection_reason) <= 1000)",
+        "CHECK (capture_version >= selection_version AND (capture_position = 1) = (capture_version = selection_version))"
+      ],
+      "uniques": [
+        [
+          "plan_id",
+          "capture_version"
+        ],
+        [
+          "plan_id",
+          "sample_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, plan_id, selection_version, capture_position)",
+        "FOREIGN KEY (tenant_id, plan_id, selection_version, source_event_id, source_sha256) REFERENCES internal_audit.selection (tenant_id, plan_id, selection_version, source_event_id, source_sha256)",
+        "FOREIGN KEY (tenant_id, plan_id, sample_id, source_event_id, source_sha256) REFERENCES internal_audit.sample (tenant_id, plan_id, id, source_event_id, source_sha256)"
+      ],
+      "indexes": []
+    },
+    {
+      "name": "internal_audit.sample_lock",
+      "module": "M14",
+      "purpose": "封包鎖定版本與同版母體及末件的關聯",
+      "retention": "audit",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "plan_id",
+          "sql_type": "uuid",
+          "description": "所屬稽核計畫",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "lock_version",
+          "sql_type": "integer",
+          "description": "封包鎖定時的計畫版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "selection_version",
+          "sql_type": "integer",
+          "description": "首次擷取的計畫版本",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "population_sha256",
+          "sql_type": "char(64)",
+          "description": "母體宣告摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "sample_size",
+          "sql_type": "smallint",
+          "description": "核定樣本數",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "seal_record_id",
+          "sql_type": "uuid",
+          "description": "封包紀錄",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "locked_by",
+          "sql_type": "uuid",
+          "description": "鎖定人員",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "locked_at",
+          "sql_type": "timestamptz",
+          "description": "鎖定時間",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "pack_sha256",
+          "sql_type": "char(64)",
+          "description": "完整封包摘要",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        }
+      ],
+      "checks": [
+        "CHECK (isfinite(locked_at))",
+        "CHECK (pack_sha256 ~ '^[a-f0-9]{64}$')",
+        "CHECK (lock_version > selection_version)"
+      ],
+      "uniques": [
+        [
+          "plan_id",
+          "selection_version"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, plan_id, lock_version)",
+        "FOREIGN KEY (tenant_id, plan_id, selection_version, population_sha256, sample_size) REFERENCES internal_audit.population (tenant_id, plan_id, selection_version, population_sha256, sample_size)",
+        "FOREIGN KEY (tenant_id, plan_id, selection_version, sample_size) REFERENCES internal_audit.sample_capture (tenant_id, plan_id, selection_version, capture_position)",
+        "FOREIGN KEY (tenant_id, plan_id, seal_record_id) REFERENCES internal_audit.record (tenant_id, plan_id, id)",
+        "FOREIGN KEY (tenant_id, locked_by) REFERENCES core.actor (tenant_id, id)"
+      ],
+      "indexes": []
     }
   ]
 }

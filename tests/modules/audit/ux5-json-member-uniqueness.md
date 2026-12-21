@@ -79,5 +79,5 @@ PY
 ## 驗證邊界
 
 - F 讀取已建置的管理端靜態入口與行程內合成流程，H 使用行程內 DOM。未啟動伺服器、瀏覽器或 Docker，未驗 PG、實際代理或外部服務。
-- 只改本卡 HTTP、專測和本文件。無 UI、共用 API、事件、RBAC、設定或 migration 變更。[internal_audit.plan.version](../../../database/proposals/ux-v4/audit/001_audit_plan.sql) 仍為提案。回退只需還原 HTTP 修改，無資料轉換。
+- 只改本卡 HTTP、專測和本文件。無 UI、共用 API、事件、RBAC、設定或 migration 變更。[internal_audit.plan.version](../../../database/migrations/0007_audit.sql) 後由 DEV-17 納入正式結構。回退只需還原 HTTP 修改，無資料轉換。
 - 保留母卡 UX5-FOUNDATION 相依、完整 UC-20、S20.1–S20.3 實機及營運驗收。合併後仍須由母卡取得 `operational_acceptance_sha` 與 `ux_v5_acceptance_report`。

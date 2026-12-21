@@ -169,4 +169,4 @@ Python 3.12.3、pytest 9.2.0、Node 22.23.5。O 為本輪起點 `a76cd994b6b2c2f
 
 - 以本卡 `ai-status.sh show` 輸出呼叫 Supervisor release `be411aefd0caebd9e9190c992f819bed572ead8b` 的 `control_plane.domain.task_records.validate_task_eligibility` 和 `task_is_dispatch_eligible_for_agent`。本卡無角色限制清單，Codex 與 Claude2 的角色結果皆為 True。這兩項檢查未比對 Git 作者。
 - `git log origin/dev..a76cd99 --format='%H %an %cn %b'` 顯示 13 筆作者及提交者均為 Claude2，正文為 `LLM-Agent: codex`、本卡 ID 及 `Reviewer: Claude2`。依指定 anchor 格式分段的尾註，`git interpret-trailers --parse` 只解析末段 Reviewer。原卡三次啟動及 owner 回報都指向 Codex。既有作者與指定 reviewer 重名，已請 Supervisor 於本卡改派，保留全部已推送歷史。新提交只在單次命令使用本倉庫既有 Codex 身分，未改共用 Git 設定。
-- 最終提交、遠端、PR head、CI 的實際 checkout 與審查進度由同卡狀態和 PR 記錄。未取得無衝突獨審前不交給原作者或自行核准。正式 HTTP 來源與抽樣設定、外部母體、PG 持久化提案、S20.1–S20.3、公司政策和合併後驗收仍交回 UX5-AUDIT。
+- 最終提交、遠端、PR head、CI 的實際 checkout 與審查進度由同卡狀態和 PR 記錄。未取得無衝突獨審前不交給原作者或自行核准。正式 HTTP 來源與抽樣設定、外部母體、S20.1–S20.3、公司政策和合併後驗收仍交回 UX5-AUDIT。PG 持久化後續見 [DEV-17](ux5-audit-migration.md)。
