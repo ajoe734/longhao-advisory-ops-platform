@@ -1,18 +1,19 @@
 # M09 逐會員交付的 PostgreSQL 提案
 
-本提案接回 [UX5-DELIVERY](../../../../project/ux-v5-workpackets/UX5-DELIVERY.md) 的 W02、W03、W04。實測與平台自動探索的缺口見[驗證紀錄](../../../../tests/modules/legendflow_delivery/ux5-persistent-composition.md)。
+本提案接回 [UX5-DELIVERY](../../../../project/ux-v5-workpackets/UX5-DELIVERY.md) 的 W02、W03、W04。平台探索、重啟與拒絕案例見[驗證紀錄](../../../../tests/modules/legendflow_delivery/ux5-persistent-composition.md)。
 
 ## 適用條件
 
-資料 steward 仍負責正式 migration。一次性測試順序為空白 PostgreSQL 16 資料庫、依序套用 `database/migrations/0001` 至 `0006` 的 SQL、最後套用同目錄的 [persistence.sql](persistence.sql)。此提案已含舊 M09 提案的 preference、job 與 correction FK，不要疊加兩份提案。未改共用 migration、API、事件 schema 或其他模組的資料表。
+資料 steward 仍負責正式 migration。測試從空白 PostgreSQL 16 資料庫開始，依序套用 `database/migrations/` 的全部 SQL（本版 0001 至 0008），最後套用 [persistence.sql](persistence.sql)。此提案已含舊 M09 提案的 preference、job 與 correction FK，不要疊加兩份提案。未改共用 migration、API、事件 schema 或其他模組的資料表。
 
 現有非空資料庫需另做資料盤點和回填。逐筆核對原 recipient、customer、entitlement、內容與證據資產、provider key、回執、工作與撤回狀態，再驗證外鍵與非空條件。無法對應的歷史資料要隔離查證，不能憑空補 ID、猜測已送達或重送。由 steward 決定正式遷移、備份、切換及還原程序。測試用資料庫可整庫丟棄，沒有對正式資料庫執行升降版。
 
 ## 身分與組裝
 
 - 啟動端以私有設定傳入 DSN 給 `configured_repository`，將結果和權威、金鑰、通路及事件 ports 注入 `M09Host`。不得從 HTTP 參數選 backend 或傳入租戶。服務、router、consumer、dispatch worker 及 outbox publisher 共用該 repository。正式模式要求每個使用的 port 明示 `is_fake=False` 並具備對應操作。只允許明示 test 組裝搭配合成 ports。合成平台另保留記憶體測試實作。
-- 明示掛載時，啟動端提供 `runtime.m09_host` 及 `runtime.m09_context_resolver = M09ContextResolver(runtime.authenticator, bindings)`。兩個身分介面都須宣告 `is_fake=False`。`register_configured(runtime)` 要求 `synthetic_providers=False`、同一個平台驗證器及尚未掛載的 M09。每次請求重新驗證 principal 與啟用狀態，僅 human 轉為 staff。會員以 M01 的 `bindings.customer_for(principal)` 在該租戶解析，缺對應即拒絕。webhook 租戶仍取自驗簽後的 key。
-- 已透過 `PlatformRuntime.bootstrap(discover_modules=False)`、明示掛載及 `create_app` 實跑查詢與對帳。此路徑不設定任何模組的 readiness。`PlatformRuntime.discover_modules` 仍須由 `plugin.register` 在 configured 分支呼叫上述入口，不能同時掛載兩個 M09 路由。現有自動探索在 test 與 development 會忽略受信主機並載入記憶體服務，production 則載入失敗。完成接線前不得將自動探索用於持久化交付。
+- 受信啟動端以 `synthetic_providers=False` 呼叫 `PlatformRuntime.bootstrap(config, authenticator=issuer, discover_modules=False)`，在探索前提供 `runtime.m09_host` 及 `runtime.m09_context_resolver = M09ContextResolver(runtime.authenticator, bindings)`。接著呼叫一次 `runtime.discover_modules()`，確認 M09 載入，再由 `create_app(runtime)` 掛入 HTTP 路由。manifest 會經 `plugin.register` 呼叫 `composition.register_configured(runtime)`，不另行明示掛載。三種環境都要求相同的平台驗證器與正式的 port 檢查。缺件或混用會使 M09 標記為 `broken`，不建立合成服務。重入會拒絕第二個路由。
+- 驗證器與會員對應介面均須宣告 `is_fake=False`。每次請求重新驗證 principal 與啟用狀態，僅 human 轉為 staff。會員以 M01 的 `bindings.customer_for(principal)` 在該租戶解析，缺對應即拒絕。webhook 租戶仍取自驗簽後的 key。
+- 只有 `test` 或 `development` 明示 `synthetic_providers=True`，且未提供主機或身分解析器，才建立記憶體 repository、合成通路、訂閱及派送工作。單獨注入任一項也會拒絕。正式啟動端仍須提供受信依賴，本卡不自動建立外部連線或變更全平台 readiness。
 - 持久化訂閱由排程端呼叫 `host.consumer(tenant_id=trusted_tenant)`，缺少租戶即拒絕建構。事件 envelope 的租戶必須與訂閱相符，才可讀取原件或寫入 inbox。派送與 outbox 的 `run_once` 也須由排程端提供租戶。上游事件來源驗證仍由 broker 接線負責。
 - login 須為非 superuser、無 BYPASSRLS、可切換至 `longhao_m09` 的專用角色。每次建立連線均檢查有效權限及強制 RLS，交易內設定角色、時區及 `app.tenant_id`。RLS 防範受信租戶上下文內的跨戶存取，持有 DSN 的任意 SQL 執行者仍可自行設定 GUC，故 DSN 僅交受信主機。缺設定或錯誤角色在啟動時拒絕，連線中斷回 503，無記憶體回落、雙寫或雙讀。
 - 預先由身分權威建立同租戶 core.actor，包含申請會員、經辦與主管、consumer 使用的服務 actor，以及由 M09 namespace 與 integration key ID 算出的 webhook 服務 actor。M09 沒有建立這些身分的權限。外部金鑰、加密及輪替均由部署端管理。
