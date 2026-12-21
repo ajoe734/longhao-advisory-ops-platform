@@ -18,6 +18,7 @@ const fieldLabels: Record<string, string> = {
   research_at: "研究時點", before: "原持倉", after: "新持倉", evidence: "證據",
 };
 type Attempt = { id: string; etag: string; key: string; body: ActionRequest; version: number };
+type NewCommand = Omit<Attempt, "key">;
 type Pending = { attempt: Attempt; checked: boolean; error: string | null };
 
 // DecisionInbox owns one API instance per signed-in identity. Navigating to
@@ -30,6 +31,21 @@ class CommandSlot {
     this.listeners.add(notify);
     return () => { this.listeners.delete(notify); };
   };
+  // React may dispatch multiple events against the same render. Claim the
+  // live slot before sending, and only replay the exact checked snapshot.
+  acquire(command: NewCommand | Pending): Attempt | null {
+    let attempt: Attempt;
+    if ("attempt" in command) {
+      if (this.current !== command || !command.error || !command.checked) return null;
+      attempt = command.attempt;
+    } else {
+      if (this.current) return null;
+      attempt = { ...command, key: idempotencyKey("decision-action") };
+    }
+    this.write({ attempt, checked: false, error: null });
+    return attempt;
+  }
+
   write = (next: Pending | null) => {
     this.current = next;
     this.listeners.forEach((notify) => notify());
@@ -86,7 +102,7 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
 
   const current = result.kind === "ready" ? result.value : null;
   useEffect(() => {
-    if (!pending?.checked || !pending.error || !current || current.value.id !== pending.attempt.id ||
+    if (slot.read() !== pending || !pending?.checked || !pending.error || !current || current.value.id !== pending.attempt.id ||
         current.value.version <= pending.attempt.version || !current.etag) return;
     // A new CAS version prevents the old command from executing again.
     // It does not prove who changed the case or that our request succeeded.
@@ -117,7 +133,7 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
       {pending?.error && <p role="alert">結果未知 · {pending.error} · 原操作 {actionLabels[pending.attempt.body.action]}
         {" · "}v{pending.attempt.version} · <code>{pending.attempt.key}</code>。請先查詢原案與處理紀錄。</p>}
       <DecisionActionForm api={api} snapshot={result.value} draft={draft} setDraft={setDraft}
-        pending={pending} setPending={slot.write}
+        pending={pending} slot={slot}
         onFailure={(message, forbidden) => {
           setFailure(message);
           setNotice("");
@@ -136,7 +152,8 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
           reload();
         }}
         onRefresh={() => {
-          if (pending) slot.write({ ...pending, checked: true });
+          if (!pending?.error || slot.read() !== pending) return;
+          slot.write({ ...pending, checked: true });
           onChanged();
           reload();
         }} />
@@ -270,9 +287,9 @@ function DecisionFacts({ detail }: { detail: DecisionCase }) {
   </>;
 }
 
-function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPending, onFailure, onSuccess, onStale, onRefresh }: {
+function DecisionActionForm({ api, snapshot, draft, setDraft, pending, slot, onFailure, onSuccess, onStale, onRefresh }: {
   api: DecisionApi; snapshot: VersionedCase; draft: Draft; setDraft: (update: (current: Draft) => Draft) => void;
-  pending: Pending | null; setPending: (value: Pending | null) => void;
+  pending: Pending | null; slot: CommandSlot;
   onFailure: (message: string, forbidden?: boolean) => void;
   onSuccess: (value: DecisionCase) => void; onStale: (seenVersion: number) => void; onRefresh: () => void;
 }) {
@@ -308,27 +325,28 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPendin
   const canReplay = pending?.checked && value.id === pending.attempt.id && value.version === pending.attempt.version
     && etag === pending.attempt.etag && !needsSelection && action === pending.attempt.body.action;
 
-  async function send(attempt: Attempt) {
-    setPending({ attempt, checked: false, error: null });
+  async function send(command: NewCommand | Pending) {
+    const attempt = slot.acquire(command);
+    if (!attempt) return;
     onFailure("");
     try {
       onSuccess(await api.act(attempt.id, attempt.etag, attempt.key, attempt.body));
-      setPending(null);
+      slot.write(null);
     } catch (error) {
       if (error instanceof DecisionProblem && (error.status === 412 || error.status === 409)) {
         // Either the version moved (412) or the case changed under the
         // request in some other way the server could detect (409, e.g. the
         // chosen retain_original target no longer exists) -- both need the
         // same "compare and reconfirm" recovery, not a bare retry.
-        setPending(null);
+        slot.write(null);
         onFailure(errorText(error));
         onStale(value.version);
       } else {
         const retryable = !(error instanceof DecisionProblem) || error.status >= 500;
         if (retryable) {
-          setPending({ attempt, checked: false, error: errorText(error) });
+          slot.write({ attempt, checked: false, error: errorText(error) });
         } else {
-          setPending(null);
+          slot.write(null);
           onFailure(errorText(error), [401, 403, 404].includes(error.status));
         }
       }
@@ -337,12 +355,12 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPendin
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!action || !reason.trim() || !etag || needsSelection || busy || pending) return;
+    if (!action || !reason.trim() || !etag || needsSelection) return;
     const body: ActionRequest = { action, reason: reason.trim() };
     if (action === "link_research") body.report_version_id = report;
     if (action === "assign_research") body.analyst_id = analyst;
     if (action === "retain_original" && target) body.target_payload_sha256 = target;
-    void send({ id: value.id, version: value.version, etag, key: idempotencyKey("decision-action"), body });
+    void send({ id: value.id, version: value.version, etag, body });
   }
 
   return <form onSubmit={submit}>
@@ -391,7 +409,7 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPendin
     </fieldset>}
     {busy && <p role="status">處理中…</p>}
     {pending?.error && <>
-      {canReplay && <button type="button" disabled={busy} onClick={() => void send(pending.attempt)}>重送原操作</button>}
+      {canReplay && <button type="button" disabled={busy} onClick={() => void send(pending)}>重送原操作</button>}
       {" "}
       <button type="button" disabled={busy} onClick={onRefresh}>查看原筆目前狀態</button>
     </>}
