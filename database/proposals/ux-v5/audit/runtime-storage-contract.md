@@ -1,6 +1,6 @@
-# UC-20 稽核交易與恢復提案
+# UC-20 稽核交易與恢復契約
 
-接回 [UX5-AUDIT W01–W04](../../../../project/ux-v5-workpackets/UX5-AUDIT.md)。[執行證據](../../../../tests/modules/audit/ux5-persistence-recovery.md) 分列離線與 hosted 結果。正式資料庫尚未啟用。
+接回 [UX5-AUDIT W01–W04](../../../../project/ux-v5-workpackets/UX5-AUDIT.md)。[執行證據](../../../../tests/modules/audit/ux5-audit-migration.md) 分列離線與 hosted 結果。正式資料庫尚未啟用。
 
 ## 宿主裝配
 
@@ -11,17 +11,11 @@
 - `chain.lock_prior_hash(db, tenant)` 必須在同一連線鎖住該租戶共用稽核鏈直到提交，只能在確認空鏈時回 None。平台須提供受限實作。測試的 synthetic_prior 函式只適用隔離叢集。
 - `archive.put(tenant, bytes)` 產生不可覆寫且版本唯一的加密物件，回傳 ObjectRef。get 應核對租戶、版本、金鑰與保存政策，未授權不得取得。每次提交前讀回核對。物件服務不參與 SQL 回滾，未被已提交 core.object_asset 引用的暫存物件禁止對外可見，後續由物件 steward 依保全政策清理。正式加密、保存、清理、來源驗證、逾時與容量上限均待部署驗證。
 
-## 最小 migration 差異供 data steward
+## 版本與授權
 
-先套用正式 core migrations，再依序晉升 [UX4](../../ux-v4/audit/001_audit_plan.sql)、[DEV-13](population-lock.sql)，維持觸發器與 FK。兩檔內容未改。接續的角色差異如下。
+正式結構與授權由 [0007](../../../migrations/0007_audit.sql) 一次建立。依[升級程序](../../../migration-operations.md#9-uc-20-0007)從乾淨 0006 升級。缺少前版標記或已有 internal_audit 時停止，禁止附加提案、另補權限或以停用 RLS 來恢復服務。
 
-```sql
-GRANT USAGE ON SCHEMA internal_audit TO longhao_m14;
-GRANT SELECT, INSERT ON internal_audit.plan, internal_audit.scope,
-  internal_audit.sample, internal_audit.record, internal_audit.population,
-  internal_audit.selection, internal_audit.sample_capture, internal_audit.sample_lock TO longhao_m14;
-GRANT UPDATE ON internal_audit.plan TO longhao_m14;
-```
+`longhao_m14` 只有 internal_audit 的 USAGE 及八表 SELECT、INSERT，只有 plan 可 UPDATE。scope、sample、record、population、selection、sample_capture、sample_lock 均拒絕更新、刪除與截斷。一般稽核讀者與其他模組不取得此 schema 的存取權。這些權限不取代 HTTP 人員指派、來源調閱與獨立複查檢查。
 
 ## 提交與重播
 
