@@ -1,3 +1,4 @@
+// PAYOUT_BASELINE=1 node --test --test-name-pattern='^DEV-4 ' tests/diagnostics/ux5-payout-batch-host-patch.test.mjs
 // node --test tests/diagnostics/ux5-payout-batch-host-patch.test.mjs
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
@@ -158,7 +159,7 @@ function mount(t) {
     assert.equal(generated, expected.length);
     for (const { key } of commands) assert.match(key, /^m12-[0-9a-f]{32}$/);
   }
-  return { start, open, confirm, check, commands, session };
+  return { start, open, confirm, check, commands, reads, session };
 }
 
 const approvalOnA = {
@@ -181,6 +182,7 @@ test("DEV-4 A finishes first, B must stay pending until B completes", async t =>
   const a = start(A), b = start(B);
   await a.finish();
   const intermediate = screen();
+  t.diagnostic(JSON.stringify({ intermediate }));
   await b.finish();
   assert.deepEqual(screen(), ready(B));
   assert.deepEqual(intermediate, { ...ready(B), id: undefined, status: "載入中…" });
@@ -223,7 +225,7 @@ test("DEV-4 control — single approval of A", async t => {
   });
   assert.ok(!form(), "decision form must be closed");
   assert.deepEqual(screen(), ready(A));
-  assert.match(document.body.textContent, /批次已核准/);
+  assert.match(panel().textContent, /批次已核准/);
   check([approvalOnA]);
 });
 
@@ -276,5 +278,180 @@ test("DEV-4 processing blocks re-entry while the first command is unresolved", a
   check([approvalOnA]);
   assert.equal(button("送出").disabled, true);
   act(() => form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+  check([approvalOnA]);
+});
+
+const problem = status => Response.json({
+  status, code: "synthetic_error", detail: "synthetic", correlation_id: uuid(30),
+  retryable: status >= 500, current_version: status === 412 ? 5 : null,
+}, { status });
+const notice = () => find('aside[aria-label="核定結果"]');
+const field = label => [...panel().querySelectorAll("dt")].find(dt => dt.textContent === label)?.nextElementSibling.textContent;
+function checkNotice(message) {
+  assert.ok(notice()?.textContent.includes(A.id));
+  assert.match(notice().textContent, /送出版本 3/);
+  assert.match(notice().textContent, message);
+}
+
+test("editing the query invalidates a pending read and the open confirmation immediately", async t => {
+  const { start, open, check } = mount(t);
+  await open("reject");
+  const old = button("送出");
+  enter(query(), B.id);
+  assert.ok(!form() && !button("開始核定"));
+  act(() => old.click());
+  const read = start(B);
+  enter(query(), A.id);
+  await read.finish();
+  assert.deepEqual(screen(), { ...ready(A), id: undefined });
+  assert.ok(!button("開始核定"));
+  check([]);
+});
+
+test("refresh of A revokes the old decision on lost permission and requires explicit confirmation of v5", async t => {
+  const { start, open, confirm, commands, check } = mount(t);
+  await open("reject");
+  assert.ok(form().textContent.includes(A.id));
+  assert.match(form().textContent, /版本 3/);
+  await start({ ...A, allowed_actions: [] }, "重新查詢批次").finish();
+  assert.ok(!form() && !button("開始核定"));
+  check([]);
+  await start({ ...A, version: 5 }).finish();
+  assert.ok(!form());
+  confirm("reject", "RECHECK_A");
+  assert.match(form().textContent, /版本 5/);
+  act(submit);
+  const rejection = { ...approvalOnA, etag: '"5"', body: { decision: "reject", reason_code: "RECHECK_A" } };
+  check([rejection]);
+  await act(async () => commands[0].gate.resolve(response({ ...A, version: 6, state: "failed", allowed_actions: [] })));
+  assert.match(notice().textContent, /送出版本 5.*批次已拒絕/);
+  assert.equal(field("version"), "6");
+  assert.equal(field("state"), "failed");
+  assert.ok(!form() && !button("開始核定"));
+  check([rejection]);
+});
+
+test("a different batch or inconsistent ETag cannot supply an approval target", async t => {
+  const { start, check } = mount(t);
+  for (const [batch, etag] of [[B, '"8"'], [A, '"4"'], [A, ""]]) {
+    await start(A).finish(batch, etag);
+    assert.equal(screen().id, undefined);
+    assert.ok(screen().alert && !form() && !button("開始核定"));
+  }
+  check([]);
+});
+
+for (const status of [403, 412, 422]) {
+  test("decision " + status + " keeps the original reference and unlocks only after another read", async t => {
+    const { start, open, confirm, commands, check } = mount(t);
+    await open();
+    act(submit);
+    await act(async () => commands[0].gate.resolve(problem(status)));
+    checkNotice(/核定失敗/);
+    assert.match(screen().alert, status === 403 ? /沒有權限/ : status === 412 ? /版本衝突.*5/ : /synthetic_error/);
+    if (status === 403) assert.equal(screen().id, undefined);
+    assert.ok(!form() && !button("開始核定"));
+    check([approvalOnA]);
+    await start({ ...A, version: 5 }, "查詢原批次").finish();
+    assert.ok(!form() && !notice());
+    confirm("approve", "CHECK_V5");
+    act(submit);
+    check([approvalOnA, { ...approvalOnA, etag: '"5"', body: { decision: "approve", reason_code: "CHECK_V5" } }]);
+  });
+}
+
+for (const [name, settle] of [
+  ["network failure", gate => gate.reject(new Error("synthetic disconnect"))],
+  ["503", gate => gate.resolve(problem(503))],
+  ["wrong batch", gate => gate.resolve(response({ ...approved, id: B.id }))],
+  ["wrong tenant", gate => gate.resolve(response({ ...approved, tenant_id: uuid(99) }))],
+  ["old version", gate => gate.resolve(response({ ...approved, version: 3 }))],
+  ["wrong decision", gate => gate.resolve(response({ ...approved, state: "failed" }))],
+]) {
+  test("unknown outcome after " + name + " requires only a manual GET of the original batch", async t => {
+    const { start, open, reads, commands, check } = mount(t);
+    await open();
+    act(submit);
+    await act(async () => settle(commands[0].gate));
+    checkNotice(/核定結果未知.*勿重送/);
+    assert.equal(field("id"), A.id);
+    assert.equal(field("version"), "3");
+    assert.equal(field("state"), "approval_pending");
+    assert.ok(!form() && !button("開始核定"));
+    assert.equal(reads.length, 1);
+    check([approvalOnA]);
+    await start(approved, "查詢原批次").finish();
+    assert.equal(field("state"), "approved");
+    assert.equal(field("version"), "4");
+    assert.ok(!notice() && !button("開始核定"));
+    check([approvalOnA]);
+  });
+}
+
+for (const [outcome, settle, message] of [
+  ["success", gate => gate.resolve(response(approved)), /批次已核准/],
+  ["denied", gate => gate.resolve(problem(403)), /核定失敗/],
+  ["unknown", gate => gate.reject(new Error("synthetic disconnect")), /核定結果未知/],
+]) {
+  test("switching to B isolates A's late " + outcome + " and releases the submission lock", async t => {
+    const { start, open, confirm, commands, check } = mount(t);
+    await open();
+    act(submit);
+    await start(B).finish();
+    assert.ok(!form() && !button("開始核定"));
+    checkNotice(/核定處理中/);
+    await act(async () => settle(commands[0].gate));
+    checkNotice(message);
+    assert.deepEqual(screen(), ready(B));
+    assert.equal(field("version"), "8");
+    assert.equal(field("state"), "approval_pending");
+    check([approvalOnA]);
+    confirm("approve", "CHECK_B");
+    act(submit);
+    check([approvalOnA, { path: "/api/v1/commissions/payout-batches/" + B.id + "/approval",
+      etag: '"8"', body: { decision: "approve", reason_code: "CHECK_B" } }]);
+  });
+}
+
+test("a read begun during approval does not resolve an unknown outcome or unlock the submitted version", async t => {
+  const { start, open, commands, check } = mount(t);
+  await open();
+  act(submit);
+  const a = start(A);
+  await act(async () => commands[0].gate.reject(new Error("synthetic disconnect")));
+  await a.finish();
+  checkNotice(/核定結果未知/);
+  assert.ok(!form() && !button("開始核定"));
+  await start(approved, "查詢原批次").finish();
+  assert.equal(field("version"), "4");
+  check([approvalOnA]);
+});
+
+test("a later read of the same ID wins over an earlier approval response", async t => {
+  const { start, open, commands, check } = mount(t);
+  await open();
+  act(submit);
+  await start({ ...approved, state: "exported", version: 5 }).finish();
+  await act(async () => commands[0].gate.resolve(response(approved)));
+  checkNotice(/批次已核准/);
+  assert.equal(field("state"), "exported");
+  assert.equal(field("version"), "5");
+  check([approvalOnA]);
+});
+
+test("CommissionWorkbench unmount on API change isolates both pending operations from the new session", async t => {
+  const { session, start, open, commands, check } = mount(t);
+  await open();
+  act(submit);
+  const a = start(A);
+  session();
+  assert.equal(query().value, "");
+  assert.ok(!form() && !notice());
+  await start({ ...B, allowed_actions: [] }).finish();
+  await a.finish();
+  await act(async () => commands[0].gate.resolve(response(approved)));
+  assert.deepEqual(screen(), ready(B));
+  assert.ok(!form() && !notice() && !button("開始核定"));
+  assert.ok(!panel().textContent.includes(A.id));
   check([approvalOnA]);
 });
