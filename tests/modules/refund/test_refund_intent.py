@@ -93,12 +93,19 @@ class MakerIdentities(SyntheticAuthenticator):
                             SECOND_MAKER: replace(self._principals[MAKER], actor_id=uuid4()),
                             OTHER_TENANT: replace(self._principals[MAKER], tenant_id=uuid4())}
 
+    def personas(self):
+        other = {**PERSONAS_BY_KEY["finance-operator"].public_view(), "key": "other-maker",
+                 "actor_id": str(self._principals[SECOND_MAKER].actor_id),
+                 "label": "合成製單人乙", "authorization": SECOND_MAKER}
+        return [*super().personas(), other]
+
 
 @contextmanager
-def finance_client():
+def finance_client(*, full=False):
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=True),
-                                        discover_modules=False, authenticator=MakerIdentities())
-    plugin.register(runtime)
+                                        discover_modules=full, authenticator=MakerIdentities())
+    if not full:
+        plugin.register(runtime)
     with TestClient(create_app(runtime)) as client:
         demo = Seeder(client, existing_world(runtime))
         repo = demo.world.modules["M14"].repository

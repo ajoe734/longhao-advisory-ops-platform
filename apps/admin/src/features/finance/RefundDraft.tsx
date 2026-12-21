@@ -223,7 +223,7 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
       <p>已確認可沿原試算送交獨立覆核。退款 {money(submission.amount)}，不會直接出款。</p>
       <button type="button" onClick={() => void send(submission.pending, submission.body, submission.amount)}>依原試算恢復送核</button>
     </section>}
-    <form onSubmit={calculate} onChange={() => setPreview(null)}>
+    {(submission.kind === "editing" || preview) && <form onSubmit={calculate} onChange={() => setPreview(null)}>
       <fieldset disabled={busy || submission.kind !== "editing"}>
         <label>退款理由代碼 <input name="reason" required maxLength={80} /></label>
         <label>試算政策版本 <input name="policy" required maxLength={80} /></label>
@@ -263,7 +263,7 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
         }}>新增分配</button>
         <button type="submit">試算</button>
       </fieldset>
-    </form>
+    </form>}
     {preview && submission.kind === "editing" && <section aria-label="退款試算結果">
       <p>退款 {money(preview.value.requested_amount)} · 可退餘額 {money(preview.value.available_payment_amount)}</p>
       <p>政策 {preview.value.calculation_policy_version} · 正式核定 {preview.value.policy_status}</p>
