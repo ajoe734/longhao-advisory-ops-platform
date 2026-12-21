@@ -8,6 +8,32 @@ from .domain import ActorContext, DependencyUnavailableError, UnauthorizedError,
 
 
 @dataclass(frozen=True, kw_only=True)
+class CommonReportGrant:
+    """M07 attestation for the reviewed body only, separate from signal distribution."""
+
+    tenant_id: str
+    report_version_id: str
+    signature_id: str
+    bundle_manifest_sha256: str
+    content_sha256: str
+    policy_sha256: str
+    source_candidate_id: str
+    source_artifact_sha256: str
+    evidence_sha256: tuple[str, ...]  # In signed manifest order.
+    classification: str
+    audience: str
+    source_distribution_allowed: bool
+    valid_from: datetime
+    valid_until: datetime
+
+
+class CommonReportAuthority(Protocol):
+    """Trusted M07 projection. No attestation means no cross-service access."""
+
+    def current(self, tenant_id: str, report_version_id: str) -> CommonReportGrant | None: ...
+
+
+@dataclass(frozen=True, kw_only=True)
 class ReportEligibility:
     """Evidence for one signed version and one current member, never a delivery."""
 
