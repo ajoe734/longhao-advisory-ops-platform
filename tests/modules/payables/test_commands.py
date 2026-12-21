@@ -318,3 +318,28 @@ def test_composition_cannot_enable_production_or_auto_register(case):
         with pytest.raises(PlatformError, match="PAYABLE_SYNTHETIC_ONLY"):
             compose_payables(runtime, source=case.source)
         assert not runtime.routers and not runtime.store.outbox()
+
+
+def test_revoked_command_leaves_only_denial(case):
+    case.run(CREATE)
+    before = case.snapshot()
+    revoked = replace(MAKER, roles=frozenset({"platform_admin"}))
+    with pytest.raises(PlatformError, match="PAYABLE_ACCESS_DENIED"):
+        case.run(CREATE, actor=revoked)
+    after = case.snapshot()
+    assert after[:2] == before[:2] and after[3] == before[3]
+    assert [a.outcome for a in after[2]] == ["success", "denied"]
+    assert after[2][-1].resource_id == case.uid and after[2][-1].actor_id == MAKER.actor_id
+
+
+def test_approval_audit_tracks_actor_without_claiming_voucher_change(case):
+    case.submit()
+    case.run(APPROVE)
+    assert set(case.store.audits()[-1].redacted_changes) == {"approved_by", "status"}
+
+
+def test_same_key_different_json_text_is_a_conflict(case):
+    case.run(CREATE)
+    with pytest.raises(PlatformError, match="IDEMPOTENCY_PAYLOAD_CONFLICT"):
+        case.run(CREATE, body={**case.claim, "purpose": case.claim["purpose"] + " "})
+    assert case.counts() == (1, 1, 1, 1)
