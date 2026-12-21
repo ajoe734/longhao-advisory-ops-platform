@@ -41,6 +41,7 @@ PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short
 | 版本 | pytest 參數 | 通過 / 失敗 / 略過 | 退出碼 |
 | --- | --- | --- | --- |
 | A → B | `"$T"` 最小測試 | 0 / 1 / 0 → 1 / 0 / 0 | 1 → 0 |
+| B 載入 | `tests/modules/people --ignore="$T" qa/test_ux_v4_people.py --durations=5` | 90 / 0 / 0，1332.85 秒 | 0 |
 | B 產品、C 測試前 7 例 | `"$T" --durations=5`，載入後才追加 3 例 | 7 / 0 / 0 | 0 |
 | C | `"$T" -k 'private_version or work_deadline or not_configured'` | 3 / 0 / 0，未選 7 | 0 |
 | D → E | `"$T" -k expiry_during` | 0 / 1 / 0 → 1 / 0 / 0，未選 10 | 1 → 0 |
@@ -49,8 +50,11 @@ PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short
 | G | `qa/test_ux_v4_recovery.py qa/test_ux_v4_member_research.py -k 'signature or signing'` | 9 / 0 / 0，未選 12 | 0 |
 | G | `tests/modules/people/test_ux5_effective_authority.py::test_departure_precedes_handover_and_successor_uses_own_credential qa/test_ux_v4_people.py::test_trade_conflict_recusal_and_reassignment_change_actual_signer qa/test_ux_v4_people.py::test_eligibility_expires_between_real_signature_request_and_callback` | 5 / 0 / 0 | 0 |
 
+- 90 例為既有 M11 與 QA，於 B 啟動，待該行程結束讀取結果。其後變動限新增查詢及其測試與文件，定版另跑 F、G 所列檢查。完整 90 例未於 F 重跑，同候選整套 CI 待收錄。
 - C 執行 `(cd apps/admin && node_modules/.bin/vite build --configLoader runner)` 退出 0，235 模組，主 JS 1,043.56 kB，有 500 kB 提醒。`node --test --test-concurrency=1 --test-reporter=dot tests/modules/people/ux5-*.test.mjs` 退出 0，93 項通過，含 DEV-7 與 DEV-8。jsdom 與合成 fetch 限原 People 前端。後續未改前端。
 - G 執行 `PYTHONPATH=.:apps/api/src python3 -B scripts/validate_contracts.py` 退出 0（240 操作、407 schemas、64 事件、447 正例、475 反例）。`PYTHONPATH=.:apps/api/src python3 -B -m longhao_platform.main --check` 退出 0（合成 14 模組載入，缺少及損壞各 0）。`git diff --check 2418d977 HEAD` 退出 0。共用契約檢查僅覆蓋既有規格，尚未收錄新模式。
+
+- 證據提交 `db0795754f01902a95e6b80fafcc3e685e86d846` 執行 `python3 scripts/check_public_repository.py` 退出 0（1893 檔），兩份新增 Markdown 的本機連結與 `git diff --check 2418d977 HEAD` 皆通過。此後僅補本紀錄。
 
 ## 接回與未驗
 
