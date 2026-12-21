@@ -23,3 +23,18 @@
 | S16.2 退回製單 | run.py::return_for_correction 使用同付款另一張錯額草案。製單人 403、錯誤 If-Match 412，覆核人以 v1 request_changes，製單人重讀 v2 rejected。原出款、分錄與 outbox 不增 | API 層。原草案終止，未證明 UI 修改重核 |
 
 公開契約、資料表、migration、產品程式及外部系統皆未更動。合成政策維持 TBD，無真實付款或通知。
+
+## 執行紀錄與交接
+
+在指定 worktree 以 Python 3.12、Node 22.23.5，設定 `PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:`。下表 pytest 命令均以 `python3 -m pytest -q` 開頭、`--tb=short` 結尾。U 代表 `tests/e2e/ux5_uat`。所有測試均等待結束，無略過。Starlette TestClient 對 httpx 有棄用提示。
+
+| 程式版本 | 命令 | 實際結果 |
+|---|---|---|
+| 995cbee9245bd342af72731bc17c70fdf5fa923e | `qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_receipts.py`，另逐檔 `node --check "$module"` 檢查 U 下 mjs | 28 通過，兩項命令退出 0 |
+| 995cbee9245bd342af72731bc17c70fdf5fa923e | `$U` | 1165 通過、1 失敗，退出 1。test_revenue.py::test_empty_or_skipped[skip] 收到通用 skip marker，提前蓋過應保留的收入診斷 |
+| 99a2a0c4eff8ba6adc524302a4f6c21adb4d5e7b | `$U/test_runner.py::test_candidate_matrix_missing_runtime $U/test_runner.py::test_refund_chain $U/test_receipt.py $U/test_revenue.py::test_empty_or_skipped` | 領域驗證先行，通用 skip 檢查在回傳前執行。61 通過、退出 0 |
+| c5260d78b03c1e0e20f207f061cc7c9a9d6b9b99 | `$U/{test_runner.py,test_receipt.py,test_revenue.py::test_empty_or_skipped,test_ci_integration.py::test_one_candidate_job_without_path_routing}` | 92 通過、退出 0，含全選、單案帶入依賴及缺件負例。另 `python3 scripts/validate_docs.py` 與 `git diff --check` 通過。後續僅加本紀錄 |
+
+離線 TestClient 走正式 handler，瀏覽器步驟與 PNG 是格式樣本。VM 禁止啟動服務及真瀏覽器。修正後完整套件、三組矩陣、Chromium 正反例、Edge 三寬鍵盤、原件目視與 Node/DOM 完整工作留同候選 CI 及獨審。CI 未執行項目均 NOT_RUN。
+
+候選完整 SHA 由本紀錄所在提交與 PR head、Supervisor handoff 綁定。獨審 SHA、各 job checkout SHA、合併 SHA、合併後 `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 尚待候選流程記錄。驗收 SHA 必須等於本卡合併版。UX5-UAT 另留整合證據。
