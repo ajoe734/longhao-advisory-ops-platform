@@ -20,9 +20,9 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
     define: { "process.env.NODE_ENV": JSON.stringify("production") },
     plugins: [{
       name: "workbench-test",
-      resolveId(id) { if (id === "virtual:comparison") return id; },
+      resolveId(id) { if (id.endsWith("/virtual:comparison")) return "\0virtual:comparison"; },
       load(id) {
-        if (id === "virtual:comparison") return `
+        if (id === "\0virtual:comparison") return `
           import React from "react";
           import { createRoot } from "react-dom/client";
           import { CommissionWorkbench, FetchM12Api } from "/src/features/commissions/index.ts";
@@ -64,7 +64,7 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
   fill("政策 B", request.compare_policy_id);
   fill("期間起", request.period_start);
   fill("期間迄", request.period_end);
-  fill("收入截止時間", "2026-01-31T23:59:59");
+  fill("收入截止時間", "2026-01-31T23:59:00");
   const keys = new Set();
   function submit() {
     const count = requests.length;
@@ -72,7 +72,7 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
     assert.equal(requests.length, count + 1);
     const { url, init, gate } = requests.at(-1);
     assert.equal(url, "/api/v1/commissions/previews");
-    assert.deepEqual(JSON.parse(init.body), { ...request, revenue_cutoff_at: "2026-01-31T23:59:59.000Z" });
+    assert.deepEqual(JSON.parse(init.body), request);
     const key = init.headers["Idempotency-Key"];
     assert.ok(key && !keys.has(key));
     keys.add(key);

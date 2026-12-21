@@ -126,6 +126,7 @@ def http_sample():
         a, b = [post("policies", policy_body(policy_code="synthetic-comparison", allocation_interpretation=mode))
                 for mode in ("marketing_decay_only", "whole_pool_decay")]
         body = dict(run_request(a["id"], []), compare_policy_id=b["id"])
+        body["revenue_cutoff_at"] = "2026-01-31T23:59:00.000Z"
         before = probe.repository.snapshot()
         original = post("previews", body)
         probe.inject("reattribute")
