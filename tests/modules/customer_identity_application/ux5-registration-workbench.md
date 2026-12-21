@@ -1,0 +1,62 @@
+# UX5-PROFILE-DEV-9｜網站收件從我的工作進入客戶 360
+
+接回 [UX5-PROFILE](../../../project/ux-v5-workpackets/UX5-PROFILE.md) 的 W01–W04、S00.1 → S00.2 → S01.1／S01.2。依 [PR #323 G20-01](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/260042368d5d516d5e514089d90e923645e75b72/project/reviews/2026-12-20-ux5/correction-plan.json#L572-L668) 及同版 supervisor-handoff、e2e-acceptance 核對。保留 [#321 正式清單及 client](ux5-registration-queue-router-client.md)、[#322 清單元件與 8 個案例](ux5-registration-queue-view.md) 和原診斷。
+
+## 版本與重現
+
+- 指派的隔離分支 `codex/ux5-profile-dev-9`。首次 fetch 後從未發布的 `8b5056e8` 快轉至 base `42aa7dbc281aa33ba9c131a3e40472acf51ef5bc`。執行 `git merge-base --is-ancestor bf2961901e99f545950107a31eb0cac729142e9d HEAD` 退出 0。後來的 dev `1f7751e0` 無本卡檔案差異。
+- 反例 `d0fbb4aeed51b87c3357f54eef3190107aad83c9` 到 base 的 M01、onboarding、App、shell/workbench 與平台 app/http/work_items 無差異。下列 R 用舊版匯出目錄，不切換工作樹。兩版同樣收到合成網站事件及重播，工作清單指向該筆的列數為 0，預期 1。首個 probe commit 為 `53a3ccd4fb1d993dcc94659e6d4b713ee83d5c01`。
+- 產品與測試實跑版本為 `b8e3acdf77fcf5f1f47ecb461a9d84a8bc5f21b1`。其後的證據提交由 PR head 和 Supervisor handoff 記錄完整 SHA。獨審、CI 實際 checkout、merge 和 merge 後驗收各自取證。不可用本機或其他候選結果代填。
+- 版本環境為 Python 3.12.3、Node 22.23.5。使用合成身分、平台 FastAPI TestClient、M01 InMemoryRepository、local correction adapter。Node 記憶體建置正式 App，JSDOM 走 hash 路由、工作卡片、按鈕和表單。HTTP transport 重播同次 Python 產生的合成回應，故障、延遲與新版本另由 transport 注入。無網路服務或真客戶通知。
+
+## 各項驗證
+
+下表的 P 指 [test_ux5_registration_work_items.py](test_ux5_registration_work_items.py)，J 指 [ux5-registration-workbench.test.mjs](ux5-registration-workbench.test.mjs)。兩檔另附於 M01 既有檢查中，未修改舊測試。
+
+| 觸發與驗收 | 正式來源與修正位置 | 修正前後、操作與副作用 | 重跑與界線 |
+|---|---|---|---|
+| G20-01，UC-01-A-N01 正常收件、重播 | [plugin.register](../../../apps/api/src/modules/customer_identity_application/plugin.py) 註冊 [REGISTRATION_SOURCE](../../../apps/api/src/modules/customer_identity_application/work_items.py)，沿用 M01Controller、list_legendflow_registrations 和目前 staff 身分 | R 退出 1。修正後 P 的 test_work_to_original_by_role_and_replay 經正式 /api/v1/work-items 取得一個穩定 registration 工作。GET 只有讀取稽核，移除這些稽核後庫存快照相同。工作不含回答雜湊、原事件、通知識別、租戶或虛構的個人指派與期限。validated 保持自動檢核 | M、N。沒有另建任務表或人工核決權 |
+| S00.1、S00.2、S01.1，原件與六角色 | [onboarding.tsx](../../../apps/admin/src/screens/onboarding.tsx) 的 CustomerSearchScreen、Customer360Screen、RegistrationPanel、ReceiptReview，沿用 [FetchM01Api](../../../apps/admin/src/features/customer_identity_application/api.ts) 與 Customer360View 的 ReceiptContext | `02af3a53e81d8b247bd96cbdd8a32470ec238f77` 僅後端接線時，J0 點開到 360 仍停在手輸欄位，退出 1。修正後點 /work 卡片，依序讀同戶 360 和該筆 GET，核對 tenant、customer、registration、version、event_version、強 ETag。無需填 ID。由本戶清單再選仍重讀兩者，可返回原工作。保留 /customers、/customers/:id、手動查詢及申辦至 360 舊路徑 | J 前 6 案、M 的 test_ui_contract.py。cms_operator 才有未結篩選及允許的更正動作，cms_supervisor、kyc_reviewer、suitability_reviewer、internal_auditor、platform_admin 不收到未結欄位。合成平台管理員兼稽核，單角色另由既有 queue 與 HTTP 參數化案例驗證 |
+| 409、403、換身分、跨租戶、503 | [RegistrationQueue](../../../apps/admin/src/features/customer_identity_application/RegistrationQueue.tsx)、work_items.mount_work_items、[M01Controller._dispatch](../../../apps/api/src/modules/customer_identity_application/http.py) | P 的 test_work_snapshot_restarts_on_change_and_discards_rows_on_revocation 縮小真實頁長，頁間送入新版。游標順序為首、續、首、續，僅返回新版。撤權丟棄整批，跨租戶不見原戶。原件缺失在 `ba9ee7f33293004dc9785eae8150622e455014b3` 回 500，D 退出 1。改為同一 correlation 的 503，資料恢復可重查。J 驗 409 清游標、503 明確再查、403 清資料及受限篩選、舊帳遲到回應無效、返回清單重新查詢和定位 | D、M、N。沒有把來源故障當空集合 |
+| UC-01-A-E02，跨戶、錯版及舊草稿 | api.ts 的 getCustomer360、readReview、checkRegistrationVersion 與既有 Review.submit／observe | J 驗 360 回錯戶時不讀詳情，錯租戶、錯客戶、錯 ID、跨案更正、重複版本參數、ETag 或事件版次不合均不送命令。初開已換版需回清單重選。已檢視後送出前換版，原意見可比較，核對新版後表單空白，POST 0 次 | M、N。合併覆核 403 後同 ID 重開的舊測試在 `bd7942ded1ce7cd5dadd4ac5eff79373c72b14ff` 失敗 1／57，改為每次明確查詢重掛，L 及 N 通過 |
+| UC-01-B，技術缺漏 | 沿用 LegendFlowRegistrationReceipt 的 sourceIssue、returned 及查來源證據 | J 的 technical failure 驗同步失敗交資訊維運，無更正或上傳動作。503 不留原件，重查同筆新版進比較，POST 0 次 | M、N。UC-21 技術子工作和外站檔案修復仍待驗 |
+| UC-01-C，退回網站與恢復 | 原更正 POST、X-Include-Open-Corrections 詳情 GET、OriginalCorrection 與 LegendFlowCorrectionWorker | P 驗 202、同筆原版本、原工作與 provider_reference。全程一筆更正、一個 job、一筆合成 adapter 請求。J 的 lost correction 雙擊只送一次，核對欄位、理由、If-Match 和冪等鍵。斷線後 unknown 只查原筆，新 App 從工作開啟讀回同 ID 與原通知回執，再查只有 GET | M、N。新 App 模擬跨登入，未驗後端跨程序持久化或 LegendFlow 真實發送 |
+
+## 命令與結果
+
+在 repository 根目錄執行。R 的失敗是修正前反例。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+T=tests/modules/customer_identity_application
+old=$(mktemp -d)
+git archive d0fbb4aeed51b87c3357f54eef3190107aad83c9 apps/api apps/admin workers qa config project/module-manifest.json api events database | tar -x -C "$old"
+probe="$PWD/$T/test_ux5_registration_work_items.py"
+(cd "$old" && PYTHONPATH=.:apps/api/src python3 "$probe") # R
+node --test --test-name-pattern=cms-operator "$T/ux5-registration-workbench.test.mjs" # J0
+python3 -m pytest -q --tb=short "$T/test_ux5_registration_work_items.py" -k missing_latest # D
+node --test --test-name-pattern="POST 403" "$T/ux5-merge-draft-recovery.test.mjs" # L
+python3 -m pytest -q -rs --tb=short "$T" # M
+node --test "$T"/ux5-*.test.mjs # N
+python3 -m pytest -q -rs --tb=short qa/test_ux_v4_profile.py qa/test_ux_v4_shell.py qa/test_ux_v5_foundation.py # Q
+python3 -m pytest -q -rs --tb=short qa/test_ux_v4_profile.py qa/test_ux_v4_shell.py::test_normal_empty_response_and_unauthorized_staff_boundary # S
+python3 -m pytest -q -rs --tb=short qa/test_ux_v4_profile.py qa/test_ux_v5_foundation.py::test_staff_home_and_authoritative_read_boundaries # F
+npm run typecheck --prefix apps/admin
+python3 scripts/validate_contracts.py
+git diff --check 42aa7dbc..HEAD
+```
+
+| 檢查 | 結果與限制 |
+|---|---|
+| R、J0 | R 於反例與 base 都因 0 筆失敗。J0 最初選中標題未導航，改用卡片直接子按鈕後確實進入 360，見手輸欄位且無原件才列為重現。修正後 J0 同一案例列入 N |
+| D、L | 缺件原版 500，修正版 1 通過、2 未選，退出 0。同 ID 重開 1 通過，退出 0。兩者都包含在最終回歸 |
+| M、N、F | 在 `b8e3acdf` 分開執行，M 133、N 78（原 57 加 J 21）、F 14（Profile 13 加工作台角色邊界 1）通過，均退出 0、無失敗或略過。Python 有 Starlette TestClient 棄用警告。初次混合收集 M 和 QA 因同名 conftest 出現 6 個收集錯誤、退出 2，已依 CI 分開重跑 |
+| Q、S | Q 於 `bd7942de` 的後端執行，45 通過、1 失敗，退出 1。S 在 `b8e3acdf` 再驗 13 通過、1 失敗，退出 1。均為下述同一個共用來源預期。未略過、未修改失敗判準 |
+| TypeScript、契約、差異 | 退出 0。契約計 14 模組、240 operations、407 schemas、64 events、447 正例、475 反例。既有中央契約驗證不含清單提案 |
+
+## 待協調與驗收
+
+- **共用 QA 尚有 1 個失敗**。[qa/test_ux_v4_shell.py 第 215 行](../../../qa/test_ux_v4_shell.py#L215) 的 test_normal_empty_response_and_unauthorized_staff_boundary 核對七項固定來源。實際多出本卡註冊的 `legendflow_registrations`。無模組、空清單、401 和 403 斷言都已先通過。須由 Supervisor 協調將第八項加入預期，保留集合全等檢查。本卡未獲授權改此檔。CI 會跑全 qa，未解前不能宣告可合併。
+- **契約交接**。沿 [registration-queue-http-contract](../../../database/proposals/ux-v5/profile/registration-queue-http-contract.md) 交 API／RBAC steward。公開列表保留原五個 query、無 tenant 欄和條件式 has_open_correction。工作台傳送授權到 M01 讀取投影 `GET /api/v1/legendflow/registration-work-items`。此模組轉接路徑不列入自動 schema，無查詢參數，僅傳同一次伺服器授權的 tenant、as_of 與工作必要欄位給 WorkItemSource，再由 shell 比對 tenant 並去除。只將簽署游標傳給清單，每頁核對身分、as_of；至多 40 頁、每頁 200，衝突自首查重試一次，超限或來源失效不回局部清單。此處未改共用 OpenAPI、產生器、RBAC、事件或 migration。
+- **母卡仍待驗**。保留原 UC-01-A 至 D、W01–W05、E2E-01／06／07 與 `operational_acceptance_sha`、`ux_v5_acceptance_report`。本卡接通已有的唯讀問卷與附件版本摘要，逐題內容與原檔取用、正式人工／獨立核對命令及 UC03/04 結論、UC21 修復子工作、真正網站更正結案、身分合併影響和單案取消仍需原卡驗收。未把任何自動檢核列為人工通過。
+- **環境與上線**。本 VM 禁止啟動產品或瀏覽器伺服器。未執行真機 Chrome／Windows Edge、1280／1440／1600、鍵盤、讀屏、縮放、畫面錄製，未驗 PostgreSQL／RLS 或跨程序恢復。正式來源權限、指派與期限政策、游標金鑰、持久化及外部端點待設定與驗證。LegendFlow 為 NOT_CONNECTED。無外部專案變更。
