@@ -58,6 +58,59 @@ def mins(start, end):
     return Decimal(str((end - start).total_seconds())) / 60
 
 
+def _expiry_version(state, item, cutoff, events):
+    from modules.contracts_entitlements.domain import wire_time
+
+    # M02 creates locked v1 without an event. Every subsequent transition
+    # increments the version and emits one change in the same transaction.
+    if not events or len(events) != item.version - 1:
+        return None
+    previous = item.created_at
+    version = None
+    activated = False
+    for sequence, event in enumerate(sorted(events, key=lambda e: e.sequence_no), 1):
+        payload = event.payload
+        status = payload.get("state")
+        decision_id = payload.get("decision_id")
+        decision = state.entitlement_decisions.get((item.tenant_id, decision_id))
+        if (event.sequence_no != sequence or event.aggregate_version != sequence + 1
+                or not previous <= event.occurred_at <= item.updated_at
+                or payload.get("entitlement_id") != item.id or payload.get("contract_id") != item.contract_id
+                or payload.get("customer_id") != item.customer_id
+                or status not in {"locked", "eligible", "active", "suspended", "expired", "revoked"}
+                # Manual suspension may carry its own restriction end.
+                or (status != "suspended" and payload.get("valid_until") != wire_time(item.valid_until))
+                or not decision or decision.id != decision_id or decision.tenant_id != item.tenant_id
+                or decision.contract_id != item.contract_id or item.id not in decision.entitlement_ids
+                or decision.decided_at != event.occurred_at):
+            return None
+        previous = event.occurred_at
+        if previous <= cutoff:
+            version = event.aggregate_version
+            activated |= status == "active"
+    # Only activation sets payment_condition_ref. A later payment cannot
+    # establish membership in an earlier paid cohort.
+    if not activated or previous != item.updated_at or status != item.status:
+        return None
+    return version
+
+
+def _expiring_entitlements(state, tenant, period):
+    expiring = {item.id: item for item in scoped(state.entitlements, tenant)
+                if period.contains(item.valid_until) and item.created_at <= period.as_of
+                and item.payment_condition_ref}
+    historical = {key for key, item in expiring.items() if item.updated_at > period.as_of}
+    events = defaultdict(list)
+    if historical:
+        for (owner, key), event in state.outbox.items():
+            if (owner == tenant and event.tenant_id == tenant and key == event.event_id
+                    and event.event_type == "entitlement.changed" and event.aggregate_type == "entitlement"
+                    and event.aggregate_id in historical):
+                events[event.aggregate_id].append(event)
+    versions = {key: _expiry_version(state, expiring[key], period.as_of, events[key]) for key in historical}
+    return expiring, versions
+
+
 def _prior_renewal_version(state, tenant, win, events):
     # M10 mutates the conversion in place. A refund increments the approved
     # version once, leaving decision_at and the converted opportunity intact.
@@ -195,7 +248,7 @@ class ModuleFacts:
         if identifier == "valid_delivery_rate":
             return self._delivery(tenant, period)
         if identifier == "renewal_rate":
-            entitlements = self._read(tenant, "M02", lambda state: scoped(state.entitlements, tenant))
+            entitlements = self._read(tenant, "M02", lambda state: _expiring_entitlements(state, tenant, period))
             if entitlements is None:
                 return self._absent("M02")
             return self._read(tenant, "M10", lambda state: self._renewal(
@@ -442,9 +495,7 @@ class ModuleFacts:
     def _renewal(state, tenant, period, entitlements):
         # S05 is the eligibility decision, not the population. Count the
         # expiring M02 entitlement even when no salesperson received a lead.
-        expiring = {item.id: item for item in entitlements
-                    if period.contains(item.valid_until) and item.created_at <= period.as_of
-                    and item.payment_condition_ref}
+        expiring, versions = entitlements
         candidates = defaultdict(list)
         gaps = set()
         for (owner, key), row in state.source_decisions.items():
@@ -490,7 +541,12 @@ class ModuleFacts:
                 gaps.add("到期權益缺少相符的 S05 可續約判定。")
                 continue
             at = item.valid_until
-            refs = [Evidence("M02", "expiring_entitlement", item.id, at, str(item.version))]
+            version = versions.get(item.id, item.version)
+            refs = []
+            if version is None:
+                gaps.add("無法核對截止時的 M02 到期權益版本與判定證據，無法比較。")
+            else:
+                refs.append(Evidence("M02", "expiring_entitlement", item.id, at, str(version)))
             # A run can contain several signals. Preserve their individual identities
             # even when the run reference and the cohort outcome are identical.
             # M10 suppresses a second opportunity for the same customer and
