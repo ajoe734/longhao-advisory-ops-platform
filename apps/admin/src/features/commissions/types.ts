@@ -193,4 +193,5 @@ export interface PolicyComparison {
   a: ComparisonSide;
   b: ComparisonSide;
   delta: Money;
+  split_delta: Pick<CommissionLineSnapshot, "marketing_award" | "sales_award" | "company_retained">;
 }

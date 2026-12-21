@@ -1,5 +1,5 @@
 import React, { FormEvent, useRef, useState } from "react";
-import type { M12Api } from "./api";
+import { M12ApiError, type M12Api } from "./api";
 import { failedState, matchesComparison, newIdempotencyKey } from "./viewState";
 import type { CommissionLineSnapshot, CommissionPreview, ComparisonSide, PolicyComparison, ViewState } from "./types";
 
@@ -40,7 +40,7 @@ export function PreviewPanel({ api }: { api: M12Api }) {
         recognition_ids: form.recognitionIds.split(",").map(v => v.trim().toLowerCase()).filter(Boolean),
       };
       let value: Result;
-      if (form.compareId.trim()) {
+      if ((event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "compare") {
         const request = { ...body, compare_policy_id: form.compareId.trim().toLowerCase() };
         const comparison = await api.comparePolicies?.(request, newIdempotencyKey());
         if (!comparison || !matchesComparison(request, comparison)) throw new Error("invalid comparison");
@@ -51,7 +51,9 @@ export function PreviewPanel({ api }: { api: M12Api }) {
       }
       if (generation.current === current) setState({ kind: "ready", value });
     } catch (error) {
-      if (generation.current === current) setState(failedState<Result>(error));
+      if (generation.current !== current) return;
+      if (error instanceof M12ApiError) setState(failedState<Result>(error));
+      else setState({ kind: "empty", message: "結果未知或共同基礎無法核對，請重新試算。" });
     }
   }
 
@@ -60,12 +62,14 @@ export function PreviewPanel({ api }: { api: M12Api }) {
       <h2 id="m12-preview-title">試算（純比較，不入正式台帳）</h2>
       <form onSubmit={submit} className="m12-form-grid" aria-label="執行試算">
         <label>policy_id（政策 A）<input required value={form.policyId} onChange={e => edit({ policyId: e.target.value })} /></label>
-        {api.comparePolicies && <label>政策 B（留空只試算 A）<input value={form.compareId} onChange={e => edit({ compareId: e.target.value })} /></label>}
+        {api.comparePolicies && <label>政策 B（並排試算必填）<input value={form.compareId} onChange={e => edit({ compareId: e.target.value })} /></label>}
         <label>期間起<input required type="date" value={form.periodStart} onChange={e => edit({ periodStart: e.target.value })} /></label>
         <label>期間迄<input required type="date" value={form.periodEnd} onChange={e => edit({ periodEnd: e.target.value })} /></label>
         <label>收入截止時間<input required type="datetime-local" value={form.revenueCutoffAt} onChange={e => edit({ revenueCutoffAt: e.target.value })} /></label>
         <label>recognition_ids（逗號分隔，留空＝全部）<input value={form.recognitionIds} onChange={e => edit({ recognitionIds: e.target.value })} /></label>
-        <button type="submit">{form.compareId.trim() ? "執行 A/B 並排試算" : "試算"}</button>
+        <button type="submit">試算 A</button>
+        {api.comparePolicies && <button type="submit" value="compare" disabled={!form.compareId.trim() ||
+          form.compareId.trim().toLowerCase() === form.policyId.trim().toLowerCase()}>執行 A/B 並排試算</button>}
       </form>
       <PreviewResult state={state} />
     </section>
@@ -76,7 +80,7 @@ function PreviewResult({ state }: { state: ViewState<Result> }) {
   if (state.kind === "loading") return <p role="status">試算中…</p>;
   if (state.kind === "empty") return <p>{state.message}</p>;
   if (state.kind === "denied") return <p role="alert">沒有權限執行試算。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
-  if (state.kind === "error") return <p role="alert">試算未完成，請確認條件後重試：{state.problem.code}（{state.problem.correlation_id}）</p>;
+  if (state.kind === "error") return <p role="alert">試算失敗，請確認條件後重試：{state.problem.code}（{state.problem.correlation_id}）</p>;
   if (state.kind === "processing") return <p role="status">處理中…</p>;
   const preview = "value" in state ? state.value : undefined;
   if (!preview) return null;
@@ -134,6 +138,7 @@ function Comparison({ result }: { result: PolicyComparison }) {
     <p>live_payable：否（試算不可付款）。逾期與離職結算規則待核定。</p>
     <p>{snapshot.period_start} 至 {snapshot.period_end}（不含迄日），截止 {snapshot.revenue_cutoff_at}</p>
     <details><summary>共同快照 · {snapshot.rows.length} 筆</summary>{result.basis_sha256}</details>
+    <p>分拆差額（B − A，{delta.currency}）行銷 {result.split_delta.marketing_award.amount} · 業務 {result.split_delta.sales_award.amount} · 公司留存 {result.split_delta.company_retained.amount}</p>
     <div className="m12-table-scroll">
       <table>
         <caption>獎金池差額（B − A）{delta.amount} {delta.currency}</caption>

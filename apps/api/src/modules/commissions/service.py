@@ -898,6 +898,9 @@ class CommissionService:
                     or not isinstance(cohort.continuous_auto_renew, bool)):
                 raise ConflictError("invalid cohort", code="comparison_basis_inconsistent")
             conversion = self.conversions.assisted_conversion(context.tenant_id, fact.recognition_id)
+            if conversion and (not conversion.salesperson_id or not conversion.conversion_id
+                               or not isinstance(conversion.approved, bool)):
+                raise ConflictError("invalid conversion", code="comparison_basis_inconsistent")
             frozen.append((fact, cohort, conversion))
             evidence.append({
                 "recognition_id": fact.recognition_id, "contract_id": fact.contract_id,
@@ -934,8 +937,15 @@ class CommissionService:
 
         a, total_a = side(left)
         b, total_b = side(right)
+        def difference(field: str) -> dict[str, Any]:
+            return money(sum(
+                Decimal(y[field]["amount"]) - Decimal(x[field]["amount"])
+                for x, y in zip(a["lines"], b["lines"], strict=True)
+            ), currency)
+
         return {
             "preview_id": new_id(), "live_payable": False, "basis_sha256": digest,
+            "split_delta": {name: difference(name) for name in ("marketing_award", "sales_award", "company_retained")},
             "snapshot": snapshot, "a": a, "b": b, "delta": money(total_b - total_a, currency),
         }
 

@@ -41,6 +41,8 @@ export function matchesComparison(request: ComparisonRequest, result: PolicyComp
       !/^[A-Z]{3}$/.test(currency) || !validMoney(delta) || !snapshot.rows.length ||
       snapshot.period_start !== request.period_start || snapshot.period_end !== request.period_end ||
       Date.parse(snapshot.revenue_cutoff_at) !== Date.parse(request.revenue_cutoff_at)) return false;
+  const split = result.split_delta;
+  if (![split.sales_award, split.marketing_award, split.company_retained].every(validMoney)) return false;
   const ids = new Set(snapshot.rows.map(row => row.recognition_id));
   if (ids.size !== snapshot.rows.length || (request.recognition_ids.length &&
       (ids.size !== request.recognition_ids.length || request.recognition_ids.some(id => !ids.has(id))))) return false;
@@ -58,6 +60,8 @@ export function matchesComparison(request: ComparisonRequest, result: PolicyComp
           line.recognition_id === row.recognition_id && line.customer_id === row.customer_id &&
           line.contract_id === row.contract_id && validMoney(row.basis) && line.basis.amount === row.basis.amount &&
           [line.basis, line.base_pool, line.marketing_award, line.sales_award, line.company_retained].every(validMoney) &&
+          typeof line.base_pool_rate === "string" && typeof line.marketing_age_coefficient === "string" &&
+          Number.isFinite(Date.parse(row.occurred_at)) && Date.parse(row.occurred_at) <= Date.parse(request.revenue_cutoff_at) &&
           positive(row.customer_year) && typeof row.continuous_auto_renew === "boolean" &&
           ref(row.current_owner_id) && ref(row.marketing_attribution_id) && ref(row.conversion_id) && ref(row.salesperson_id) &&
           (row.conversion_id ? typeof row.conversion_approved === "boolean" && row.salesperson_id !== null :
