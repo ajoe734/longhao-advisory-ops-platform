@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { delimiter } from "node:path";
 import { createRequire } from "node:module";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -291,4 +295,261 @@ test("grant loss while a receipt is pending never exposes the late response", as
   await act(async () => resolve(written("accepted")));
   assert.doesNotMatch(ui.text(), /接受回執|1200|狀態版 5/);
   assert.equal(ui.posts().length, 1);
+});
+
+// In-process DEV-4 FastAPI TestClient + DEV-3 SQLite, with only synthetic identities and originals.
+// A human review and provider observations are issued independently of browser-supplied references.
+const driver = String.raw`
+import json, sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from test_ux5_quote_http import isolated_app, SyntheticAuthenticator, TestClient
+from test_ux5_quote_commands import (
+    Sources, open_commands, counts, START, END, SALES, CHECKER, OPS, ADAPTER,
+    QUOTE, VerifiedReview, VerifiedReceipt,
+)
+auth = SyntheticAuthenticator()
+auth._principals = {"sales": SALES, "checker": CHECKER, "ops": OPS, "adapter": ADAPTER}
+sources = Sources()
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "test.sqlite3"
+    service = open_commands(path, sources)
+    with TestClient(isolated_app(auth, service)) as client:
+        print(json.dumps(str(QUOTE)))
+        for line in sys.stdin:
+            r = json.loads(line)
+            if r["expired"]:
+                sources.now = END
+            response = client.request(r["method"], r["path"], headers=r["headers"], content=r.get("body"))
+            body = response.json()
+            if response.is_success and r["method"] == "POST":
+                q = service.get(SALES, QUOTE)
+                if q.review is None:
+                    for action in ("approve", "return", "withdraw"):
+                        sources.reviews[action] = VerifiedReview(
+                            quote_digest=q.snapshot.digest, actor_id=str(CHECKER.actor_id), action=action,
+                            authority_ref="synthetic-band", evidence_id=action, decided_at=START, reason="請核對容量")
+                if q.review and q.review.action == "approve":
+                    for outcome in ("accepted", "unknown", "rejected"):
+                        sources.receipts[outcome] = VerifiedReceipt(
+                            tenant_id=q.snapshot.tenant_id, customer_id=q.snapshot.customer_id,
+                            quote_digest=q.snapshot.digest, approval_id=q.review.evidence_id,
+                            evidence_id=outcome, outcome=outcome, occurred_at=START)
+            print(json.dumps(dict(body=body, status=response.status_code, headers=dict(response.headers),
+                                  counts=counts(path))))
+`;
+
+test("actual HTTP: return → revision → independent approval → preview → unknown → acceptance → expiry", async t => {
+  const repo = new URL("../../", admin);
+  const child = spawn("python3", ["-u", "-c", driver], {
+    cwd: repo, stdio: ["pipe", "pipe", "inherit"],
+    env: { ...process.env, PYTHONPATH: [repo, new URL("apps/api/src/", repo), new URL(".", import.meta.url)]
+      .map(path => fileURLToPath(path)).join(delimiter) },
+  });
+  const exit = once(child, "exit");
+  t.after(async () => { child.stdin.end(); assert.equal((await exit)[0], 0); });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function receive() {
+    const line = await lines.next();
+    assert.ok(!line.done, "pricing TestClient stopped");
+    return JSON.parse(line.value);
+  }
+  const quote_id = await receive();
+  const ui = await mount(t);
+  let expired = false, pending;
+  const calls = [], located = [], viewed = [];
+  const actors = {};
+  for (const actor of ["sales", "checker", "adapter", "ops"]) {
+    actors[actor] = (path, init) => {
+      const headers = Object.fromEntries(new Headers(init.headers));
+      assert.ok(!headers.authorization && !headers["x-tenant-id"] && !headers["x-role"]);
+      const call = { path, headers, method: init.method, body: init.body };
+      calls.push(call);
+      child.stdin.write(JSON.stringify({ ...call, headers: { ...headers, authorization: actor }, expired }) + "\n");
+      pending = receive().then(reply => {
+        call.reply = reply;
+        return Response.json(reply.body, reply);
+      });
+      return pending;
+    };
+  }
+  const present = (actor, source) => ui.render({ ...source, quote_id, scope: actor }, {
+    fetcher: actors[actor], onLocateOriginal: key => located.push(key), onViewApplication: key => viewed.push(key),
+  });
+  async function send(name, status, count) {
+    const before = calls.length;
+    const button = ui.button(name);
+    assert.ok(button && !button.disabled, name + " " + ui.text());
+    await act(async () => { button.click(); await pending; });
+    assert.equal(calls.length, before + 1);
+    const { reply } = calls.at(-1);
+    assert.equal(reply.status, status);
+    assert.deepEqual(reply.counts, [1, count, count, count, count]); // head, history, commands, audit, outbox
+    return { ...reply.body, etag: reply.headers.etag };
+  }
+  const first = { ...terms, quote_id, version: 1 };
+  const second = { ...terms, quote_id, fixed_price: { amount: "1350.00", currency: "TWD" } };
+  const sales = { actor_type: "human", policy: "approved", allowed_actions: ["read_quote", "create_quote", "revise_quote"] };
+  await present("sales", { ...sales, work: { operation: "create_quote", opportunity_id: "opportunity",
+    terms_ref: "terms-1", document: first } });
+  const draft = await send("建立固定報價", 201, 1);
+  assert.equal(draft.status, "pending_approval");
+  await present("checker", { ...checker, current: draft, work: { ...work, action: "return", evidence_id: "return",
+    document: first, digest: draft.digest, reason: "請核對容量" } });
+  await send("讀取最新報價", 200, 1);
+  const returned = await send("退回修訂", 200, 2);
+  assert.equal(returned.status, "returned");
+  await present("sales", { ...sales, current: returned,
+    work: { operation: "revise_quote", terms_ref: "terms-2", document: second } });
+  await send("讀取最新報價", 200, 2);
+  assert.match(ui.text(), /請核對容量/);
+  const revised = await send("建立修訂版", 200, 3);
+  assert.notEqual(revised.digest, draft.digest);
+  assert.equal(revised.number, 2);
+  await present("checker", { ...checker, current: revised, work: { ...work, document: second,
+    digest: revised.digest, evidence_id: "approve" } });
+  await send("讀取最新報價", 200, 3);
+  const approved = await send("核准此版", 200, 4);
+  await present("ops", { ...operator, current: approved });
+  await send("預覽對客報價", 200, 4);
+  assert.match(ui.text(), /1350.00 TWD/);
+  assert.doesNotMatch(ui.text(), /核對容量|synthetic-band/);
+  const receipt = (current, evidence_id) => present("adapter", { ...adapter, current,
+    work: { ...adapter.work, digest: revised.digest, document: second, evidence_id } });
+  await receipt(approved, "unknown");
+  const unknown = await send("核對並登錄回執", 200, 5);
+  assert.match(ui.text(), /回執未知/);
+  assert.ok(!ui.button("讀取最新報價"));
+  await ui.click("查詢原筆");
+  assert.deepEqual(located, [quote_id]);
+  await present("sales", { ...sales, current: unknown });
+  await send("讀取最新報價", 200, 5);
+  assert.match(ui.text(), /回執未知/);
+  await receipt(unknown, "accepted");
+  const accepted = await send("核對並登錄回執", 200, 6);
+  assert.equal(accepted.digest, approved.digest);
+  assert.equal(accepted.status, "accepted");
+  assert.equal(accepted.number, 2);
+  assert.equal(accepted.version, 6);
+  assert.ok(!ui.button("查看申辦"));
+  await present("ops", { ...operator, current: accepted });
+  await send("重查接受證據", 200, 6);
+  assert.match(ui.text(), /同版接受證據有效，待 UC-04 重驗/);
+  await ui.click("查看申辦");
+  assert.deepEqual(viewed, [quote_id]);
+  expired = true;
+  await send("重查接受證據", 200, 6);
+  assert.ok(!ui.button("查看申辦"));
+  assert.match(ui.text(), /沒有有效/);
+  await receipt(accepted, "rejected");
+  await send("核對並登錄回執", 409, 6);
+  assert.match(ui.text(), /重新檢視/);
+  const posts = calls.filter(c => c.method === "POST");
+  assert.equal(calls.length, 14);
+  assert.ok(calls.every(c => c.path.startsWith("/api/v1/pricing/quotes/" + quote_id)));
+  assert.deepEqual(posts.map(c => c.headers["if-match"]), ['"0"', '"1"', '"2"', '"3"', '"4"', '"5"', '"6"']);
+  assert.equal(new Set(posts.map(c => c.headers["idempotency-key"])).size, 7);
+  assert.deepEqual(posts.map(c => JSON.parse(c.body)), [
+    { opportunity_id: "opportunity", terms_ref: "terms-1" }, { evidence_id: "return" }, { terms_ref: "terms-2" },
+    { evidence_id: "approve" }, { evidence_id: "unknown" }, { evidence_id: "accepted" }, { evidence_id: "rejected" },
+  ]);
+});
+
+test("withdrawal requires the same approved snapshot and a reason, then locks the old work", async t => {
+  const ui = await mount(t, { ...checker, work: { ...work, action: "withdraw", reason: "容量不足" } },
+    internal({ review: "approve" }), written("withdrawn"), internal({ version: 5, review: "approve", withdrawn: true }));
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /容量不足/);
+  await ui.click("撤回此版");
+  assert.match(ui.text(), /報價已撤回/);
+  await ui.click("查詢原筆");
+  assert.ok(!ui.button("撤回此版"));
+  assert.ok(!ui.button("查看申辦"));
+  assert.doesNotMatch(ui.text(), /他人已修改/);
+  assert.deepEqual(ui.paths(), ["GET " + url, "POST " + url + "/decisions", "GET " + url]);
+  assert.deepEqual(ui.posts()[0].body, { evidence_id: "review" });
+});
+
+for (const [status, message] of [
+  ["rejected", /客戶已拒絕/], ["conflict", /決定衝突/], ["unknown", /回執未知/],
+]) {
+  test("service-only receipt: " + status + " keeps original contract, never opens an application", async t => {
+    const ui = await mount(t, adapter, written(status));
+    assert.ok(!ui.button("核對並登錄回執"));
+    const inspected = [];
+    await ui.render(adapter, { onLocateOriginal: key => inspected.push(key) });
+    assert.equal(ui.main.querySelector("input,select"), null);
+    await ui.click("核對並登錄回執");
+    assert.match(ui.text(), message);
+    assert.match(ui.text(), /不改原契約/);
+    assert.ok(!ui.button("查看申辦"));
+    await ui.click("查詢原筆");
+    assert.deepEqual(inspected, [id]);
+    assert.deepEqual(ui.paths(), ["POST " + url + "/receipts"]);
+    assert.deepEqual(ui.calls[0].body, { evidence_id: "original" });
+  });
+}
+
+test("a replay of earlier consent does not say that approval is current", async t => {
+  const ui = await mount(t, adapter, written("accepted", {}, true));
+  await ui.render(adapter, { onLocateOriginal() {} });
+  await ui.click("核對並登錄回執");
+  assert.match(ui.text(), /原命令重播.*非當前狀態/);
+  assert.ok(!ui.button("查看申辦"));
+  assert.equal(ui.calls.length, 1);
+});
+
+test("403 on decision and 404 on readback clear the old snapshot and suppress commands", async t => {
+  const ui = await mount(t, checker, internal(), problem(403, "QUOTE_MAKER_CANNOT_REVIEW"), problem(404, "QUOTE_NOT_FOUND"));
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  assert.match(ui.text(), /無權/);
+  assert.doesNotMatch(ui.text(), /aaaaa|1200|PROVIDER_PRIVATE/);
+  await ui.click("查詢原筆");
+  assert.match(ui.text(), /查無報價/);
+  assert.doesNotMatch(ui.text(), /aaaaa|1200|PROVIDER_PRIVATE/);
+  assert.deepEqual(ui.paths(), ["GET " + url, "POST " + url + "/decisions", "GET " + url]);
+});
+
+test("temporary read outage retains only the last successful summary and disables approvals", async t => {
+  const ui = await mount(t, checker, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"), problem(403, "QUOTE_ACCESS_DENIED"));
+  await ui.click("讀取最新報價");
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /舊資料.*狀態版 4/);
+  assert.ok(!ui.button("核准此版"));
+  await ui.click("讀取最新報價");
+  assert.doesNotMatch(ui.text(), /舊資料|條件版 2|1200/);
+  assert.equal(ui.calls.length, 3);
+});
+
+test("pre-dispatch 503 distinguishes missing authority from an uncertain write", async t => {
+  const ui = await mount(t, checker, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"));
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  assert.match(ui.text(), /權威來源/);
+  assert.doesNotMatch(ui.text(), /結果未知/);
+  assert.ok(!ui.button("核准此版"));
+  assert.equal(ui.posts().length, 1);
+});
+
+test("request and recheck reject cross-quote, forged ETag, invalid number and non-boolean evidence", async t => {
+  const other = id.replace(/13$/, "14");
+  const ui = await mount(t, checker, internal({ quote_id: other }), internal({}, '"2"'),
+    internal({ number: 5 }), internal({ version: 0 }), internal({ digest: "wrong" }),
+    Response.json({ quote_id: other, version: 4, accepted: true }, { headers: { ETag: '"4"' } }),
+    Response.json({ quote_id: id, version: 4, accepted: true }, { headers: { ETag: '"2"' } }),
+    Response.json({ quote_id: id, version: 4, accepted: "true" }, { headers: { ETag: '"4"' } }));
+  for (let i = 0; i < 5; i++) {
+    await ui.click("讀取最新報價");
+    assert.match(ui.text(), /回應不符/);
+    assert.ok(!ui.button("核准此版"));
+  }
+  await ui.render(operator, { onViewApplication() {} });
+  for (let i = 0; i < 3; i++) {
+    await ui.click("重查接受證據");
+    assert.match(ui.text(), /回應不符/);
+    assert.ok(!ui.button("查看申辦"));
+  }
+  assert.equal(ui.calls.length, 8);
+  assert.equal(ui.posts().length, 0);
 });
