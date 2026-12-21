@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import timedelta
 from typing import Any, Callable, TypeVar
 from uuid import UUID
 
@@ -28,18 +29,9 @@ from .repository import DecisionStore, _case_from_json, _case_to_json, _parse_ti
 
 T = TypeVar("T")
 
-# Dedicated research.* tables only exist for the mutable case aggregate and
-# the source-authority quarantine ledger. Idempotency receipts for both the
-# ingest transport key and the action command key live in the platform's
-# shared core.idempotency_record, distinguished by `operation`; this module
-# never creates its own duplicate receipt table. No sealing/encryption port
-# is involved, so the receipt response is stored directly, matching how
-# UX5-OPS-DEV-22's governance_revision keeps its response column unsealed.
-_INGEST_OPERATION = "decision_ingest"
-_ACTION_OPERATION = "decision_action"
-# Retention is a placeholder pending a steward-approved decision receipt
-# policy; nothing in this module reads or depends on this value.
-_RECEIPT_RETENTION_INTERVAL = "400 days"
+# Match the OpenAPI operation IDs used by the shared receipt ledger.
+_INGEST_OPERATION = "ingest_decision_event"
+_ACTION_OPERATION = "act_on_decision_case"
 
 
 class DecisionPersistenceUnavailable(PlatformError):
@@ -63,7 +55,10 @@ class PostgresDecisionRepository:
 
     is_fake = False
 
-    def __init__(self, dsn: str, tenant_id: str) -> None:
+    def __init__(self, dsn: str, tenant_id: str, *, receipt_retention: timedelta) -> None:
+        if not isinstance(receipt_retention, timedelta) or receipt_retention <= timedelta():
+            raise RuntimeError("UC-05 requires a positive receipt retention interval")
+        self._receipt_retention = receipt_retention
         if not isinstance(dsn, str) or not dsn.strip():
             raise RuntimeError("UC-05 PostgreSQL repository requires a DSN")
         try:
@@ -76,6 +71,7 @@ class PostgresDecisionRepository:
             with self._connection(write=False) as db:
                 db.execute("SELECT state, version FROM research.decision_case LIMIT 0")
                 db.execute("SELECT state FROM research.decision_source_quarantine LIMIT 0")
+                db.execute("SELECT response FROM research.decision_action_response LIMIT 0")
                 db.execute("SELECT redacted_response FROM core.idempotency_record LIMIT 0")
         except DecisionPersistenceUnavailable:
             raise RuntimeError("UC-05 PostgreSQL role, schema or connection unavailable") from None
@@ -111,7 +107,7 @@ class PostgresDecisionRepository:
     @staticmethod
     def _check_schema(db) -> None:
         tables = [
-            "research.decision_case", "research.decision_source_quarantine",
+            "research.decision_case", "research.decision_source_quarantine", "research.decision_action_response",
             "core.outbox", "core.audit_event", "core.idempotency_record",
         ]
         row = db.execute(
@@ -190,12 +186,18 @@ class PostgresDecisionRepository:
                 row["redacted_response"]["event_id"], row["request_sha256"],
             )
         for row in db.execute(
-            "SELECT actor_id, idempotency_key, request_sha256, redacted_response FROM core.idempotency_record "
-            "WHERE tenant_id=%s AND operation=%s",
+            "SELECT r.actor_id, r.idempotency_key, r.request_sha256, r.redacted_response, a.response "
+            "FROM core.idempotency_record r LEFT JOIN research.decision_action_response a "
+            "ON (a.tenant_id, a.receipt_id, a.actor_id, a.request_sha256) = "
+            "(r.tenant_id, r.id, r.actor_id, r.request_sha256) WHERE r.tenant_id=%s AND r.operation=%s",
             (self.tenant_id, _ACTION_OPERATION),
         ):
+            response = row["response"]
+            _require(response and row["redacted_response"] == {
+                "decision_case_id": response["id"], "version": response["version"],
+            })
             store.receipts[(self.tenant_id, str(row["actor_id"]), row["idempotency_key"])] = (
-                row["request_sha256"], row["redacted_response"],
+                row["request_sha256"], response,
             )
         # core.audit_event is insert-only for this module (see _check_schema);
         # `store.audit_events` therefore starts empty on every load and is
@@ -250,11 +252,12 @@ class PostgresDecisionRepository:
                     (tenant, event_id, digest, Jsonb(row)),
                 )
             elif row != old:
-                db.execute(
+                result = db.execute(
                     "UPDATE research.decision_source_quarantine SET state=%s, updated_at=clock_timestamp() "
                     "WHERE tenant_id=%s AND event_id=%s AND payload_sha256=%s",
                     (Jsonb(row), tenant, event_id, digest),
                 )
+                _require(result.rowcount == 1)
         for key, value in store.ingest_keys.items():
             if key in baseline.ingest_keys:
                 continue
@@ -262,22 +265,28 @@ class PostgresDecisionRepository:
             event_id, digest = value
             db.execute(
                 "INSERT INTO core.idempotency_record "
-                "(tenant_id, actor_id, operation, idempotency_key, request_sha256, redacted_response, expires_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, clock_timestamp() + interval '" + _RECEIPT_RETENTION_INTERVAL + "')",
-                (tenant, actor, _INGEST_OPERATION, idempotency_key, digest, Jsonb({"event_id": event_id})),
+                "(tenant_id, actor_id, operation, idempotency_key, request_sha256, redacted_response, "
+                "completed_at, expires_at) VALUES (%s, %s, %s, %s, %s, %s, clock_timestamp(), clock_timestamp() + %s)",
+                (tenant, actor, _INGEST_OPERATION, idempotency_key, digest, Jsonb({"event_id": event_id}),
+                 self._receipt_retention),
             )
         for key, value in store.receipts.items():
             if key in baseline.receipts:
                 continue
             tenant, actor, idempotency_key = key
             fingerprint, response = value
-            db.execute(
+            locator = {"decision_case_id": response["id"], "version": response["version"]}
+            receipt = db.execute(
                 "INSERT INTO core.idempotency_record "
                 "(tenant_id, actor_id, operation, idempotency_key, request_sha256, redacted_response, "
-                "response_status, expires_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, 200, clock_timestamp() + interval '"
-                + _RECEIPT_RETENTION_INTERVAL + "')",
-                (tenant, actor, _ACTION_OPERATION, idempotency_key, fingerprint, Jsonb(response)),
+                "response_status, completed_at, expires_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, 200, clock_timestamp(), clock_timestamp() + %s) RETURNING id",
+                (tenant, actor, _ACTION_OPERATION, idempotency_key, fingerprint, Jsonb(locator), self._receipt_retention),
+            ).fetchone()
+            db.execute(
+                "INSERT INTO research.decision_action_response "
+                "(tenant_id, receipt_id, actor_id, request_sha256, response) VALUES (%s, %s, %s, %s, %s)",
+                (tenant, receipt["id"], actor, fingerprint, Jsonb(response)),
             )
         for audit in store.audit_events[len(baseline.audit_events):]:
             reason_code = audit.get("reason_code")

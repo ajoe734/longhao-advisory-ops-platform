@@ -88,8 +88,12 @@ def _service(repository, tenant):
     )
 
 
+def _repository(dsn, tenant):
+    return PostgresDecisionRepository(dsn, tenant, receipt_retention=timedelta(days=7))
+
+
 def _inbox(dsn: str, tenant: str):
-    repository = PostgresDecisionRepository(dsn, tenant)
+    repository = _repository(dsn, tenant)
     return _service(repository, tenant), repository
 
 
@@ -177,29 +181,29 @@ def test_schema_force_rls_and_tenant_isolation_policy(cluster):
         rows = db.execute(
             "SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class "
             "WHERE relnamespace = 'research'::regnamespace "
-            "AND relname IN ('decision_case', 'decision_source_quarantine')"
+            "AND relname IN ('decision_case', 'decision_source_quarantine', 'decision_action_response')"
         ).fetchall()
-        assert {row[0] for row in rows} == {"decision_case", "decision_source_quarantine"}
+        assert {row[0] for row in rows} == {"decision_case", "decision_source_quarantine", "decision_action_response"}
         assert all(row[1] and row[2] for row in rows)
         policies = db.execute(
             "SELECT count(*) FROM pg_policies WHERE schemaname = 'research' "
-            "AND tablename IN ('decision_case', 'decision_source_quarantine') AND policyname = 'tenant_isolation'"
+            "AND tablename IN ('decision_case', 'decision_source_quarantine', 'decision_action_response') AND policyname = 'tenant_isolation'"
         ).fetchone()
-        assert policies[0] == 2
+        assert policies[0] == 3
 
 
 def test_wrong_module_role_is_rejected_before_any_query(pg):
     wrong_dsn = make_conninfo(pg.dsn, user="wrong_module")
     with pytest.raises(RuntimeError):
-        PostgresDecisionRepository(wrong_dsn, pg.tenant)
+        _repository(wrong_dsn, pg.tenant)
 
 
 def test_revoked_privilege_is_rejected_without_fallback(pg):
-    repository = PostgresDecisionRepository(pg.dsn, pg.tenant)
+    repository = _repository(pg.dsn, pg.tenant)
     pg.db.execute("REVOKE INSERT ON research.decision_case FROM longhao_m05")
     try:
         with pytest.raises(RuntimeError):
-            PostgresDecisionRepository(pg.dsn, pg.tenant)
+            _repository(pg.dsn, pg.tenant)
         with pytest.raises(DecisionPersistenceUnavailable):
             repository.snapshot()
     finally:
@@ -254,7 +258,7 @@ def test_core_receipt_keeps_research_private_and_replays_the_original_version(pg
 
 def test_connection_failure_raises_and_never_falls_back(pg):
     with pytest.raises(RuntimeError):
-        PostgresDecisionRepository("postgresql://nobody@127.0.0.1:1/does-not-exist", pg.tenant)
+        _repository("postgresql://nobody@127.0.0.1:1/does-not-exist", pg.tenant)
 
 
 def test_ingest_and_act_through_real_tables(pg):
