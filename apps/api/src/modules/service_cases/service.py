@@ -365,6 +365,7 @@ class ServiceCaseService:
             seen = state.inbox.get(inbox_key)
             digest = canonical_hash(request)
             case_id = state.annual_review_cases.get(key)
+            result_code = "existing" if case_id else "opened"
             if seen:
                 if seen.payload_sha256 != digest or not case_id:
                     raise ConflictError("event identity conflict", code="inbox_payload_mismatch")
@@ -375,8 +376,12 @@ class ServiceCaseService:
                     raise ConflictError("clarify the due date with M02", code="annual_dates_require_clarification")
                 if case_id:
                     existing = self._stored_case(state, context.tenant_id, case_id)
-                    if not existing.annual_review or existing.annual_review.original != fact:
+                    if not existing.annual_review:
                         raise ConflictError("reconcile the original obligation", code="annual_obligation_changed")
+                    if existing.annual_review.reconcile(event_id, fact):
+                        existing.version += 1
+                        existing.updated_at = now
+                        result_code = "corrected"
                 else:
                     if any(
                         tenant == context.tenant_id and row.service_origin == "annual_review"
@@ -394,12 +399,15 @@ class ServiceCaseService:
                     state.annual_review_cases[key] = opened.id
                 state.inbox[inbox_key] = InboxReceipt(
                     context.tenant_id, "M13", "M02", event_id, "contract.annual_review_due", digest,
-                    fact.obligation_id, fact.version, "applied", "existing" if case_id else "opened", now,
+                    fact.obligation_id, fact.version, "applied", result_code, now,
                 )
             case = self._stored_case(state, context.tenant_id, state.annual_review_cases[key])
+            if not case.annual_review or case.annual_review.original.key != key:
+                raise ConflictError("review index mismatch", code="annual_obligation_mismatch")
             # A relay gets a stable link, never the staff timeline or cost evidence.
             value = {"case_id": case.id, "event_id": event_id, "obligation_id": key[2], "cycle_id": key[3],
-                     "source_version": expected_version, "initial_due_at": wire_time(due_at), "version": case.version}
+                     "source_version": expected_version, "initial_due_at": wire_time(case.annual_review.original.due_at),
+                     "version": case.version}
             return _Outcome(value, 200 if case_id else 201, "service_case", case.id, case.version)
 
         return self._run_command(context, "receive_annual_review_due", idempotency_key, request, correlation_id, mutate)
@@ -437,7 +445,7 @@ class ServiceCaseService:
             fields.add("reason")
         self._body(body, fields, fields)
         reason = body.get("reason")
-        if action == "rescheduled" and (not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 200):
+        if action == "rescheduled" and (not isinstance(reason, str) or not reason.strip() or len(reason) > 200):
             raise ValidationError("rescheduling requires a reason", field_name="reason")
         if expected_version is None:
             raise PreconditionRequiredError("If-Match is required")
@@ -469,7 +477,7 @@ class ServiceCaseService:
                 case.status = "waiting_customer"
             else:
                 slot = self._parse_time(body["appointment_at"], "appointment_at")
-                if slot <= now or slot >= review.original.valid_until:
+                if slot <= now or slot >= review.current.valid_until:
                     raise ValidationError("appointment outside the remaining term", field_name="appointment_at")
                 if (action == "scheduled") != (last is None) or (last and slot == last.appointment_at):
                     raise ConflictError("check the existing appointment", code="annual_appointment_conflict")
@@ -486,7 +494,7 @@ class ServiceCaseService:
 
     def _verify_current_review(self, review: AnnualReview, now: datetime) -> None:
         fact = verified_obligation(self.annual_review_source, self.service_evidence, review.original.key, now)
-        if fact != review.original:
+        if fact != review.current:
             raise ConflictError("reconcile the original obligation", code="annual_obligation_changed")
 
     def _check_review_slot(self, case: ServiceCase, slot: datetime) -> None:
@@ -1221,8 +1229,13 @@ class ServiceCaseService:
                 raise ConflictError("closed cases must be reopened before resolving again", code="case_closed")
             if case.status == "resolved":
                 raise ConflictError("case is already resolved", code="case_already_resolved")
-            if case.annual_review and case.annual_review.status != "completed" and resolution_code != "customer_rejected":
-                raise ConflictError("annual review is still pending", code="annual_review_pending")
+            if case.annual_review:
+                if case.annual_review.status != "completed" and resolution_code != "customer_rejected":
+                    raise ConflictError("annual review is still pending", code="annual_review_pending")
+                if case.annual_review.status == "completed" and resolution_code in {
+                    "customer_rejected", "customer_no_response", "withdrawn",
+                }:
+                    raise ConflictError("annual review already completed", code="annual_review_ended")
             refund_status = self._refund_result(state, case, linked_refund_id)
             technical_block = self._unknown_technical_result_block(state, case)
             if technical_block is not None:
@@ -1882,6 +1895,11 @@ class ServiceCaseService:
         pending = self._unknown_technical_result_block(state, case)
         if pending:
             return pending.code, None
+        if case.annual_review and case.annual_review.status != "completed":
+            try:
+                self._validate_claim(state, case, "customer_rejected", None, None, self._clock())
+            except ValidationError:
+                return "annual_review_pending", None
         notices = self._case_notices(state, case)
         return (None, notices[0]) if notices else ("notice_required", None)
 
@@ -1938,6 +1956,10 @@ class ServiceCaseService:
         notices = []
         now = self._clock()
         start = state.sla_events[case.tenant_id, case.round_id].occurred_at if case.round_id else case.created_at
+        if case.annual_review:
+            used.update(step.notice_id for step in case.annual_review.history if step.notice_id)
+            if case.annual_review.history:
+                start = max(start, case.annual_review.history[-1].recorded_at)
         for (tenant, _), row in state.interactions.items():
             if tenant != case.tenant_id or row.case_id != case.id or row.direction != "outbound":
                 continue
@@ -1954,6 +1976,8 @@ class ServiceCaseService:
                 continue
             if dispatch.round_id != case.round_id:
                 used.add(receipt.provider_receipt_asset_id)
+                continue
+            if case.annual_review and dispatch.created_at < start:
                 continue
             if not dispatch.created_at <= receipt.provider_occurred_at <= now:
                 continue

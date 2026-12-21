@@ -106,6 +106,23 @@ class AnnualReview:
     original: AnnualReviewObligation
     event_id: str
     history: list[ReviewStep] = field(default_factory=list)
+    corrections: list[tuple[str, AnnualReviewObligation]] = field(default_factory=list)
+
+    @property
+    def current(self) -> AnnualReviewObligation:
+        return self.corrections[-1][1] if self.corrections else self.original
+
+    def reconcile(self, event_id: str, fact: AnnualReviewObligation) -> bool:
+        previous = self.current
+        if previous == fact:
+            return False
+        if (fact.version <= previous.version or fact.key != previous.key
+                or fact.customer_id != previous.customer_id or fact.contract_service_id != previous.contract_service_id
+                or fact.entitlement_id != previous.entitlement_id or not isinstance(fact.correction_reason, str)
+                or not fact.correction_reason.strip() or len(fact.correction_reason) > 200):
+            raise ConflictError("reconcile the original obligation", code="annual_obligation_changed")
+        self.corrections.append((event_id, fact))
+        return True
 
     @property
     def status(self) -> str:
@@ -118,5 +135,10 @@ class AnnualReview:
             "contract_id": fact.contract_id, "contract_service_id": fact.contract_service_id,
             "obligation_id": fact.obligation_id, "cycle_id": fact.cycle_id, "source_version": fact.version,
             "event_id": self.event_id, "initial_due_at": wire_time(fact.due_at), "status": self.status,
+            "corrections": [
+                {"event_id": event_id, "source_version": revision.version, "due_at": wire_time(revision.due_at),
+                 "reason": revision.correction_reason}
+                for event_id, revision in self.corrections
+            ],
             "history": [step.to_api() for step in self.history],
         }
