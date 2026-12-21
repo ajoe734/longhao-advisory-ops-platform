@@ -89,8 +89,12 @@ def read(repo, path):
     return json.loads((repo / path).read_text())
 
 
-def test_only_adds_payables(patched):
-    spec = yaml.safe_load((patched / "api/openapi.yaml").read_text())
+@pytest.fixture(scope="module")
+def spec(patched):
+    return yaml.safe_load((patched / "api/openapi.yaml").read_text())
+
+
+def test_only_adds_payables(patched, spec):
     old = yaml.safe_load(run(patched, "git", "show", "HEAD:api/openapi.yaml"))
     for section in ("paths", "components"):
         for name, value in old[section].items():
@@ -103,7 +107,9 @@ def test_only_adds_payables(patched):
     assert index["schema_count"] == len(index["schemas"])
     for path in ("api/operation-catalog.json", "events/registry.json"):
         previous = json.loads(run(patched, "git", "show", "HEAD:" + path))
-        assert read(patched, path)[:len(previous)] == previous
+        current = read(patched, path)
+        assert current[:len(previous)] == previous
+        assert len(current) - len(previous) == (1 if path == "events/registry.json" else len(OPS))
     old_fixtures = json.loads(run(patched, "git", "show", "HEAD:mocks/fixtures.json"))
     fixtures = read(patched, "mocks/fixtures.json")
     assert {k: fixtures[k] for k in old_fixtures} == old_fixtures
@@ -126,9 +132,51 @@ def test_only_adds_payables(patched):
         assert wire["security"] == [{"staffBearer": []}] and wire["x-synthetic-only"] is True
         assert wire["x-idempotency-required"] == op["compare_and_set"] == (oid != "get_payable")
         assert op["emits"] == (None if oid == "get_payable" else EVENT)
-        assert not any(p.get("in") == "query" for p in wire["parameters"])
-        if oid != "get_payable":
+        parameters = [spec["components"]["parameters"][p["$ref"].split("/")[-1]] if "$ref" in p else p
+                      for p in wire["parameters"]]
+        assert not any(p["in"] == "query" for p in parameters)
+        required = {p["name"]: p["schema"] for p in parameters if p["in"] == "header" and p["required"]}
+        if oid == "get_payable":
+            assert not required and "requestBody" not in wire
+        else:
+            assert set(required) == {"If-Match", "Idempotency-Key"}
+            match = Draft202012Validator(required["If-Match"])
+            for invalid in ('W/"1"', '*', '"01"', '"1000000000000000000"', '"1", "2"'):
+                assert not match.is_valid(invalid)
+            assert match.is_valid('"0"') == (oid == "create_payable")
+            assert match.is_valid('"1"') == (oid != "create_payable")
             assert {"403", "409", "412", "422", "428", "500", "503"} <= wire["responses"].keys()
+
+
+def test_client_cannot_supply_authority_or_claim_payment(patched, spec):
+    fixtures = read(patched, "mocks/fixtures.json")
+
+    def validator(name):
+        return Draft202012Validator({"$ref": "#/components/schemas/" + name, "components": spec["components"]},
+                                    format_checker=FormatChecker())
+
+    for op in read(patched, "api/operation-catalog.json"):
+        oid = op["operation_id"]
+        if oid not in OPS:
+            continue
+        fixture = fixtures[oid]
+        response = validator(op["response"])
+        data = fixture["response"]
+        response.validate(data)
+        for change in ({"payment_status": "paid"}, {"simulation_only": False}, {"status": "paid"},
+                       {"voucher": {**data["voucher"], "gross": {"amount": "-1", "currency": "TWD"}}}):
+            assert not response.is_valid({**data, **change})
+        if oid != "get_payable":
+            request = validator(op["request"])
+            body = fixture["request"]
+            request.validate(body)
+            for field in ("tenant_id", "amount", "accepted", "approved_by", "policy", "payment_status"):
+                assert not request.is_valid({**body, field: "injected"})
+            if oid == "create_payable":
+                request.validate({**body, "purpose": " " + "合" * 240 + " "})
+                for change in ({"purpose": "   "}, {"purpose": "合" * 241}, {"voucher_version": 0},
+                               {"voucher_version": 2**63}, {"voucher_version": True}):
+                    assert not request.is_valid({**body, **change})
 
 
 def test_generated_payload_is_closed_and_synthetic(patched):
