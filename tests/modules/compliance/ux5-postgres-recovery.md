@@ -1,6 +1,6 @@
 # UX5-COMPLIANCE-DEV-12｜UC-18 命令持久化與查原驗證
 
-> 本文保留 DEV-12 歷史結果。DEV-13 起只套用[編號 migration](../../../database/migrations/0006_compliance.sql)，測試不再追加提案或表權限。重現與現行命令見同目錄 ux5-compliance-migration.md。
+> 本文保留 DEV-12 歷史結果。DEV-13 起只套用[編號 migration](../../../database/migrations/0006_compliance.sql)，測試不再追加提案或表權限。重現與現行命令見[DEV-13 驗證紀錄](ux5-compliance-migration.md)。
 
 本增量接回 [UX5-COMPLIANCE](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md) W01 素材修訂與核決、W02 使用證據、W03 撤回與政策演進、W04 政策看板。涵蓋 S18.1–S18.3 的既有後端及查原呼叫端。未變更母卡、其候選、前端、外部專案或正式設定。
 
