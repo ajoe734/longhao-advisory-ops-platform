@@ -60,8 +60,12 @@ git diff --exit-code b6a3bac435b4e85e1229bdfe6bc53b32bdfa00f0 HEAD -- apps/api/s
 | A | 1 | 0 | 0 | 重現提交 48a0c449，exit 0。未用 HTTP 或 PG。 |
 | B | 23、81 | 0 | 0 | `a79a0a72b39d45d6a8c6ed7f42e231fc582335ee`、`0e9331547b25b0547b51601cc1326d0b7ada6456`，各 exit 0。 |
 | C | 4 | 0 | 5 | `bcdabb56f0dc0020dc2e5f86c39f9f23ad751bd6`，exit 0。PG 16.2 單程序 DDL 1 過，其他三項為記憶體重現、斷線與合成 HTTP。五項多連線 PG 本機跳過。 |
+| D | 106 | 0 | 5 | 程式定版，365.06 秒，exit 0。略過同五項多連線 PG，Starlette 提示 TestClient 的 httpx 棄用。 |
 | E | 6、233 | 0 | 0 | 程式定版，兩次 Node 各 exit 0。Vite 建置 exit 0，有單一 JS 檔大於 500 kB 的提示。使用 TestClient 和 jsdom，未啟動瀏覽器或預覽服務。 |
+| F | 6 | 0 | 0 | 補入本文的 `9452413c14811cfe65504983783c1017e99069e7`，各 exit 0。共用 SQL 9 檔 2712 條，提案另由 D 驗。契約 240 操作、407 schemas、64 事件、447 正例、475 反例。文件 224 案、182 追溯列，公開倉庫 2021 檔。 |
 
 七命令合成案例第一次執行因測試直接迭代 service_gates 物件而失敗，exit 1。依契約讀取 service_gates.items 後，單項 1 過、exit 0，修正已收入 `c13bb208cb46c653631d0d61db6d38a601a3975e`。文件檢查首次於 `0d93d2d08e8c7cd5c6d0a51783f5502ce339ed5d` 因本文尚未加入而報斷鏈，exit 1。
+
+交審前 fetch 得 origin/dev `f4b85534a84d0760cf1936073dae018ae07939c1`，新增 M01 customer identity 工作與本卡八檔無交集，保留已推歷史及原基準。
 
 H 由既有 [CI](../../../.github/workflows/ci.yml) contracts-and-documentation 模組迴圈執行。核對 tests/modules/compliance/ 區段的五行 UC-18 節點名稱、PG 版本及 pytest 結果。各節點獨立 initdb、私有 Unix socket、無 TCP。僅臨時庫的 postgres 做建置、合成人員、故障注入、核對及拒絕特權登入反例，應用用 uc18_test 切 longhao_m14。合成稽核鏈只模擬前筆摘要權威。未替換 PostgreSQL repository、命令處理或核心表。database-runtime-and-isolation 只驗正式 migrations，不能替代本卡五項。CI 實際結果與獨審以同候選的 PR 和任務紀錄為準。
