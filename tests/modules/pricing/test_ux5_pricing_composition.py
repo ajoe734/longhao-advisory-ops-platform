@@ -145,3 +145,165 @@ def test_concurrent_and_repeated_composition_preserves_first_binding(runtime, po
         assert assessment.get(client, headers=READ)["kind"] == "authorized"
     assert counts(path) == (1, 1, 1, 1, 1)
     assert counts(other) == (0, 0, 0, 0, 0)
+
+
+def test_both_routers_use_runtime_identity_and_injected_originals(
+    runtime, ports, path, sources, authority, source,
+):
+    sources.terms["terms-1"] = replace(TERMS, amount="1789.25")
+    ref = replace(REF, source_version="host-snapshot")
+    authority.grant = replace(GRANT, ref=ref, identity_scope="host-session")
+    source.snapshot = replace(SNAPSHOT, ref=ref, policy_version="host-policy")
+    assert runtime.authenticator is not runtime.base_authenticator
+    with patch.object(runtime.authenticator, "authenticate", wraps=runtime.authenticator.authenticate) as auth:
+        services = compose_pricing(runtime, **ports)
+        assert not authority.calls and not source.calls
+        with TestClient(create_app(runtime)) as client:
+            quote.reject(client, path, "POST", quote.URL, 401, "AUTHENTICATION_REQUIRED", json=CREATE_CASE.payload)
+            assessment.reject(client, 401, "AUTHENTICATION_REQUIRED", headers={})
+            auth.reset_mock()
+            created = create(client)
+            assert created.status_code == 201 and created.json()["status"] == "pending_approval"
+            view = assessment.get(client, headers=READ)
+            assert [call.args[0].path for call in auth.call_args_list] == [quote.URL, assessment.URL, assessment.URL]
+            assert authority.calls == [(SALES, CASE), (SALES, CASE)] and source.calls == [ref]
+            assert view["identity_scope"] == "host-session" and view["source_version"] == "host-snapshot"
+            assert view["result"]["policy_version"] == "host-policy"
+            assert view["result"]["mode"] == "internal_simulation"
+
+            draft = services.quotes.get(SALES, QUOTE).snapshot
+            assert draft.digest == created.json()["digest"] and draft.created_at == START
+            sources.reviews["review"] = VerifiedReview(
+                quote_digest=draft.digest, evidence_id="review", actor_id=str(CHECKER.actor_id),
+                authority_ref="synthetic-band", action="approve", decided_at=START, reason="internal cost floor",
+            )
+            decision = client.post(quote.DECISIONS, headers=quote.headers("checker", REVIEW), json=REVIEW.payload)
+            assert decision.status_code == 200 and decision.json()["status"] == "awaiting_customer"
+            preview = client.get(quote.PREVIEW, headers={"Authorization": "ops"})
+            assert preview.json()["fixed_price"] == {"amount": "1789.25", "currency": "TWD"}
+            for private in ("internal cost floor", "host-policy", "host-snapshot", "expected_contribution"):
+                assert private not in preview.text
+            sources.receipts["accept"] = VerifiedReceipt(
+                tenant_id=draft.tenant_id, customer_id=draft.customer_id, quote_digest=draft.digest,
+                approval_id="review", evidence_id="accept", outcome="accepted", occurred_at=START,
+            )
+            receipt = client.post(quote.RECEIPTS, headers=quote.headers("adapter", ACCEPT), json=ACCEPT.payload)
+            assert receipt.status_code == 200 and receipt.json()["status"] == "accepted"
+            quote.check_acceptance(client, 3, True)
+            revised = client.post(quote.REVISIONS, headers=quote.headers("sales", REVISE), json=REVISE.payload)
+            assert revised.status_code == 200 and revised.json()["number"] == 2
+            quote.check_acceptance(client, 4, False)
+            history = client.get(quote.URL + "?version=3", headers={"Authorization": "sales"})
+            assert history.json()["receipts"] == ["accepted"] and history.headers["etag"] == '"3"'
+    assert counts(path) == (1, 4, 4, 4, 4)
+
+
+@pytest.mark.parametrize("same_key", [True, False])
+def test_competing_creates_and_replay_commit_one_version(client, path, same_key):
+    start = Barrier(2)
+    second = CREATE_CASE if same_key else replace(CREATE_CASE, idempotency_key=str(uuid4()))
+
+    def submit(cmd):
+        start.wait(timeout=5)
+        return create(client, cmd)
+
+    with ThreadPoolExecutor(2) as pool:
+        responses = list(pool.map(submit, (CREATE_CASE, second)))
+    if same_key:
+        assert all(r.status_code == 201 for r in responses)
+        assert {r.headers["idempotency-replayed"] for r in responses} == {"true", "false"}
+        assert responses[0].json() == responses[1].json()
+    else:
+        assert sorted(r.status_code for r in responses) == [201, 412]
+        assert next(r for r in responses if r.status_code == 412).json()["code"] == "STALE_AGGREGATE_VERSION"
+    assert counts(path) == (1, 1, 1, 1, 1)
+    winner = (CREATE_CASE, second)[next(i for i, r in enumerate(responses) if r.status_code == 201)]
+    quote.reject(client, path, "POST", quote.URL, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT",
+                 headers=quote.headers("sales", winner), json={**winner.payload, "terms_ref": "terms-2"})
+
+
+def test_cross_tenant_and_revoked_access_cannot_read_or_replay(client, path, issuer, sources, source):
+    created = create(client)
+    assert created.status_code == 201
+    assert assessment.get(client, headers=READ)["kind"] == "authorized"
+    before = quote.snapshot(path)
+    with patch.dict(issuer._principals, sales=replace(SALES, tenant_id=uuid4())):
+        quote.reject(client, path, "GET", quote.URL, 404, "QUOTE_NOT_FOUND", headers=READ)
+        quote.reject(client, path, "POST", quote.URL, 404, "QUOTE_NOT_FOUND",
+                     headers=quote.headers("sales", CREATE_CASE), json=CREATE_CASE.payload)
+        assessment.reject(client, 404, "ASSESSMENT_NOT_FOUND", headers=READ)
+    with patch.dict(issuer._principals, sales=replace(SALES, enabled=False)):
+        quote.reject(client, path, "POST", quote.URL, 403, "QUOTE_ACCESS_DENIED",
+                     headers=quote.headers("sales", CREATE_CASE), json=CREATE_CASE.payload)
+        assessment.reject(client, 403, "ASSESSMENT_ACCESS_DENIED", headers=READ)
+    sources.denied.add("create_quote")
+    quote.reject(client, path, "POST", quote.URL, 404, "QUOTE_NOT_FOUND",
+                 headers=quote.headers("sales", CREATE_CASE), json=CREATE_CASE.payload)
+    sources.denied.clear()
+    sources.now = END
+    replay = create(client)
+    assert replay.headers["idempotency-replayed"] == "true" and replay.json() == created.json()
+    assert source.calls == [REF] and quote.snapshot(path) == before
+
+
+def test_missing_terms_and_authority_outage_never_synthesize_approval(client, path, sources):
+    request = dict(headers=quote.headers("sales", CREATE_CASE), json=CREATE_CASE.payload)
+    with patch.dict(sources.terms, clear=True):
+        quote.reject(client, path, "POST", quote.URL, 422, "QUOTE_TERMS_UNAVAILABLE", **request)
+    failure = PlatformError(503, "QUOTE_AUTHORITY_UNAVAILABLE", retryable=True)
+    with patch.object(sources, "current_policy", side_effect=failure):
+        reply = quote.reject(client, path, "POST", quote.URL, 503, failure.code, **request)
+        assert reply.json()["retryable"]
+    assert counts(path) == (0, 0, 0, 0, 0)
+    sources.policy = None
+    assert create(client).json()["status"] == "internal_simulation"
+    quote.reject(client, path, "GET", quote.PREVIEW, 409, "QUOTE_PREVIEW_UNAVAILABLE",
+                 headers={"Authorization": "ops"})
+    assert counts(path) == (1, 1, 1, 1, 1)
+
+
+def test_disconnected_postgres_never_falls_back_to_local_storage(runtime, ports, path):
+    ports["quote_repository"] = PostgresQuoteRepository("dbname=synthetic", audit_chain=SyntheticChain())
+    with patch.object(psycopg, "connect", side_effect=psycopg.OperationalError("private-source")) as connect:
+        compose_pricing(runtime, **ports)
+        connect.assert_not_called()
+        with TestClient(create_app(runtime)) as client:
+            write = quote.reject(client, path, "POST", quote.URL, 503, "QUOTE_PERSISTENCE_UNAVAILABLE",
+                                 headers=quote.headers("sales", CREATE_CASE), json=CREATE_CASE.payload)
+            read = quote.reject(client, path, "GET", quote.URL, 503, "QUOTE_PERSISTENCE_UNAVAILABLE", headers=READ)
+            assert all(r.json()["retryable"] and "private-source" not in r.text for r in (read, write))
+            assert assessment.get(client, headers=READ)["kind"] == "authorized"
+        assert connect.call_count == 2
+    assert counts(path) == (0, 0, 0, 0, 0)
+    assert not runtime.store.audits() and not runtime.store.outbox()
+
+
+def test_assessment_rechecks_after_load_and_never_writes(client, runtime, ports, path, authority, source):
+    assert create(client).status_code == 201
+    assert counts(path) == (1, 1, 1, 1, 1)
+    before = quote.snapshot(path), runtime.store.audits(), runtime.store.outbox()
+    repository = ports["quote_repository"]
+    with (patch.object(repository, "write", wraps=repository.write) as write,
+          patch.object(repository, "read", wraps=repository.read) as read,
+          patch.object(runtime.commands, "execute", wraps=runtime.commands.execute) as execute):
+        assert assessment.get(client, headers=READ)["kind"] == "authorized"
+        assessment.reject(client, 412, "STALE_ASSESSMENT", headers={**READ, "If-Match": '"read-6"'})
+        with patch.object(authority, "current", side_effect=TimeoutError("private-source")):
+            assessment.reject(client, 503, "ASSESSMENT_UNAVAILABLE", headers=READ)
+        assert source.calls == [REF]
+        with patch.object(source, "load", side_effect=TimeoutError("private-source")):
+            assert assessment.reject(client, 503, "ASSESSMENT_UNAVAILABLE", headers=READ)["retryable"]
+        source.on_load = lambda: setattr(authority, "grant", replace(GRANT, revision="read-8"))
+        assessment.reject(client, 412, "STALE_ASSESSMENT", headers=READ)
+        authority.grant = GRANT
+        source.on_load = lambda: setattr(authority, "grant", None)
+        assessment.reject(client, 404, "ASSESSMENT_NOT_FOUND", headers=READ)
+        authority.grant = GRANT
+        source.on_load = None
+        source.snapshot = None
+        assert assessment.get(client, headers=READ) == {"kind": "unknown"}
+        assert source.calls == [REF] * 4
+        read.assert_not_called()
+        write.assert_not_called()
+        execute.assert_not_called()
+    assert (quote.snapshot(path), runtime.store.audits(), runtime.store.outbox()) == before
