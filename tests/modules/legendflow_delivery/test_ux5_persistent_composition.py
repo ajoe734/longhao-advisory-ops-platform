@@ -811,6 +811,43 @@ def test_send_raises_timeout_preserves_lookup_only_recovery(pg, operator):
     restarted.channel_send.send.assert_not_called()
 
 
+def test_http_lookup_timeout_allows_same_command_after_restart(pg, operator):
+    from unittest.mock import Mock, call
+    from modules.legendflow_delivery.ports import SendOutcome
+
+    key = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+    host = _host(pg.dsn)
+    host.channel_send.queue(key, SendOutcome("timeout", "original-ref"))
+    assert host.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
+    assert host.dispatch_worker(environment="test").run_once("initial", TENANT).unknown == 1
+    path = "/api/v1/deliveries"
+    lookup = Mock(side_effect=[TimeoutError("private adapter detail"), SendOutcome("accepted", "original-ref")])
+    with _client(host, operator) as client:
+        row, = client.get(path).json()["items"]
+        url = f"{path}/{row['id']}/reconciliation"
+        headers = {"If-Match": f'"{row["version"]}"', "Idempotency-Key": "timeout-retry"}
+        host.channel_send.lookup = lookup
+        failed = client.post(url, headers=headers, json={"reason_code": "check"})
+        assert failed.status_code == 503 and failed.json()["retryable"] is True
+        assert "private adapter detail" not in failed.text
+    assert _counts(pg)["core.idempotency_record"] == 0
+
+    restarted = _host(pg.dsn)
+    restarted.channel_send.lookup = lookup
+    restarted.channel_send.send = Mock(wraps=restarted.channel_send.send)
+    with _client(restarted, operator) as client:
+        assert client.get(path).json()["items"] == [row]
+        recovered = client.post(url, headers=headers, json={"reason_code": "check"})
+        assert recovered.status_code == 202
+        assert (recovered.json()["state"], recovered.json()["provider_message_ref"]) == ("accepted", "original-ref")
+        replayed = client.post(url, headers=headers, json={"reason_code": "check"})
+        assert replayed.headers["Idempotency-Replayed"] == "true" and replayed.json() == recovered.json()
+    restarted.clock.advance(60)
+    restarted.dispatch_worker(environment="test").run_once("restart", TENANT)
+    assert lookup.call_args_list == [call("legendflow", key)] * 2
+    restarted.channel_send.send.assert_not_called()
+
+
 @pytest.mark.parametrize("stop", ["withdrawal", "revocation", "expiry"])
 def test_unknown_after_stop_still_resolves_original_without_resending(pg, operator, member_a, stop):
     from unittest.mock import Mock

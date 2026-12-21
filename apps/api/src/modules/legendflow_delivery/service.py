@@ -688,7 +688,12 @@ class LegendflowDeliveryService:
             return message
 
         snapshot = self.repository.read(fetch, scope=Scope(context.tenant_id, "reconcile", command))
-        outcome = None if snapshot is None else self.channel_send.lookup(snapshot.channel, snapshot.provider_idempotency_key)
+        try:
+            outcome = None if snapshot is None else self.channel_send.lookup(snapshot.channel, snapshot.provider_idempotency_key)
+        except TimeoutError:
+            # No provider evidence was received. Leave the version and
+            # command key available for a retry against the same message.
+            raise DependencyUnavailableError("provider lookup timed out", code="lookup_unavailable") from None
 
         def mutate(state: StoreState) -> _Outcome:
             assert outcome is not None  # only reached when no idempotency receipt existed above
