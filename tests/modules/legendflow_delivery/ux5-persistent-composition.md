@@ -2,7 +2,85 @@
 
 原卡 [UX5-DELIVERY](../../../project/ux-v5-workpackets/UX5-DELIVERY.md) 的 W02 逐會員狀態、W03 原筆查詢與拒送、W04 撤回與更正。資料表、交易、身分與部署前提見[提案契約](../../../database/proposals/ux-v5/delivery/persistence-contract.md)。本次未改母卡或其候選。
 
-## 2026-12-22 正式探索、原筆與事件隔離
+## 2026-12-22 受信主機經正式 manifest 載入 M09
+
+**自驗結果**　`plugin.register` 已接上 `composition.register_configured`。正式探索由 4 過、9 敗改為 **13 過、0 敗、0 略過**。明示掛載仍是獨立的對照案例。以下使用平台原有 manifest、`PlatformRuntime.discover_modules`、`create_app` 和程序內 HTTP，沒有替換註冊函式或路由。
+
+Codex 租約 `codex-20261221T192840Z-ce55be59` 為同卡唯一執行中租約。已核對新增的 `plugin.py` 範圍及 DEV-7 合併 `c85b65b700a344434b5a56d2d6726e8b5455c49d`。本機及遠端起點 `4210034225c4475d2fb5e944eed9bda8820d7cfe`，開工時無 PR 或鎖定候選。以 `0ae0b2dc74af66f29aa2c3352ac3c44b3b93ea1f` 合併本次基準 `origin/dev` 的 `63402fca29af476ac43fec33a63c9aa09834abe0`。下列實作與測試版為 `bbbfaf5dd1b1033cc4b31f959ac468f1f02b1757`，之後只更新提案契約及本紀錄。最終候選完整 SHA 由原卡 handoff 與 PR head 核對。
+
+### 選擇入口與反例
+
+[plugin.register](../../../apps/api/src/modules/legendflow_delivery/plugin.py) 先判斷是否同時符合 test 或 development、`synthetic_providers is True`、沒有主機、沒有身分解析器。其餘設定直接交給 [register_configured](../../../apps/api/src/modules/legendflow_delivery/composition.py) 後返回，缺件與錯誤直接傳給探索器。合成路徑也在建立記憶體 repository、綁定訂閱與派送前檢查 M09 路由。原探測已改為 pytest 預設收集的 [test_platform_discovery](test_ux5_persistent_composition.py)，重入須明確拋錯並維持一份路由。
+
+| 觸發情境 | 42100342 實測 | bbbfaf5d 正式探索 |
+| --- | --- | --- |
+| 關閉合成且有受信主機與解析器，3 組 | test、development 各 GET 200 零筆，重入變兩條路由。production 為 broken、404 | 三種環境各 loaded 一次，GET 200 一筆 unknown，完成下列原筆及授權檢查 |
+| 關閉合成，分別缺主機、缺解析器，6 組 | test、development 誤載四組，production 拒絕兩組 | 全部 broken，零條 M09 路由，沒有 M09 合成綁定 |
+| 開啟合成並同時提供兩件，2 組 | test、development 均誤載 | 兩組皆拒絕，沒有 M09 路由或合成綁定 |
+| 純合成，2 組 | test、development 初次載入成功 | 各保留一份合成服務和一個 `M09.dispatch`，重入被拒。production 的合成設定由 PlatformConfig 先行拒絕，不列入 13 組 |
+
+另在合併後、改碼前的 `0ae0b2dc`，以同一個 `_runtime` 與真實 `register` 直接檢查 test 合成設定。只給 host 或只給 resolver 都會建立一條路由和一個 worker，純合成重入會各有兩份。探測列印觀察值，退出 0。新增 `test_synthetic_registration_rejects_even_one_configured_dependency` 兩例要求拒絕單件混用，原 13 組的純合成分支另驗重入。
+
+### 本卡驗收與母卡接回
+
+| 觸發與位置 | 正式行為及覆蓋案例 |
+| --- | --- |
+| W02、W03 三種環境逐次授權及原筆查詢 | 每組先用 consumer 和 worker 提交一筆有原編號的未知交付。配置齊全的三組各由新 runtime 經 `_assert_platform_recovery` 驗 `GET /api/v1/deliveries` 與 `POST /api/v1/deliveries/{id}/reconciliation`。錯誤原因型別 422，合法對帳 202 回相同 ID、accepted 及 `original-ref`。同鍵重播只查一次原鍵，後續 worker 無 send。未登入 401、停用或角色降級後禁止重播、會員對應變更及異租戶無法取得原筆。另由 `routed_two_members` 驗一人成功、一人未知，只對帳後者。 |
+| W02、W03 跨程序讀回與不重送 | [跨程序測試](test_ux5_postgres_recovery.py) 以 spawn 重建 repository 及服務，讀回 message、attempt、receipt、job、索引與 webhook 重播依據。成功重派零新工作，未知查原鍵後保留 provider 編號，零次重送。另驗 M02 合約與權益相同 UUID 的撤權事件。重跑下方「來源與重現」的記憶體對照，兩個程序仍由 1、1、1 變 0、0、0，均退出 0。 |
+| W03 原子提交、競爭及隔離 | [組裝測試](test_ux5_persistent_composition.py) 的 `commit_failure`、`worker_crash` 以延遲觸發器驗提交故障，核對業務資料、inbox、冪等收據、nonce、audit、outbox 按操作一起回滾。送出意圖已先提交的情境只查原鍵。`concurrent_same_idempotency`、`different_payload`、`version_race` 驗同鍵單一副作用、異內容 409、版本競爭 412。`cross_tenant_isolation`、`runtime_role_loses_forced_rls` 及 `fails_closed_after_disconnect` 驗非特權角色隔離、撤銷強制 RLS 後拒絕及斷線 503，無記憶體回落。 |
+| W03、W04 停止、撤權與歷史 | `restart_refuses_stale_authority`、`unknown_after_stop`、`durable_revocation` 覆蓋撤回、撤權、過期、報告版本及權益重驗。未知仍可查原筆，不能再送出。保留下方各輪逐項證據及正式外部驗收。 |
+
+### 重跑與實測數
+
+Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、pgserver 0.1.4 的 PostgreSQL 16.2、Node 22.23.5。舊版使用 0001–0006 加提案，新版整套使用 0001–0008 加本卡提案。只有合成上游 publication 與 recipient 由 fixture 管理員暫停觸發器建立。M09 業務寫入使用非特權角色及正式 FK、觸發器和 RLS。外部通路、權益、報告、身分與 broker 使用測試替身。production 僅為組態測試值。
+
+| 執行項目 | 通過 | 失敗 | error | 略過 | 退出碼 | 秒 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 舊版 42100342 探測 | 4 | 9 | 0 | 0 | 1 | 46.09 |
+| 新版正式 manifest 探索單跑 | 13 | 0 | 0 | 0 | 0 | 58.93 |
+| M09 完整預設收集 | 225 | 0 | 0 | 0 | 0 | 313.16 |
+| 跨程序 PostgreSQL 單跑 | 4 | 0 | 0 | 0 | 0 | 44.01 |
+| S08.1 合成 API 與掛載 App | 82 | 0 | 0 | 0 | 0 | 67.65 |
+| 平台、合成世界、逐會員交付 QA | 29 | 0 | 0 | 0 | 0 | 68.59 |
+| 逐會員部分恢復與重載 DOM | 27 | 0 | 0 | 0 | 0 | 27.60 |
+
+JUnit 逐檔核對 M09 為既有 152、組裝 69、跨程序 4。**PostgreSQL 實跑 71 過、0 敗、0 error、0 略過**，含組裝 67 組與跨程序 4 組。空 DSN 及單獨注入 resolver 各一例只驗設定，後者雖有 PG fixture 但未使用資料庫判斷結果。13 組探索及 4 組跨程序已含於 225，不再累加。除跨程序單跑外，各 pytest 命令均有一則 Starlette TestClient/httpx 棄用警告。DOM 測試以 jsdom 掛載並替代 HTTP，沒有啟動產品、預覽或瀏覽器服務。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+M=tests/modules/legendflow_delivery
+P=$M/test_ux5_persistent_composition.py
+X=$M/test_ux5_postgres_recovery.py
+R=$(mktemp -d)
+run_m09_tests() { python3 -m pytest -q -p no:cacheprovider -rs --tb=short "$@"; }
+# 只在 42100342 跑下行，預期退出 1
+run_m09_tests "$P" -o 'python_functions=probe_*' -rf --junitxml="$R/before.xml"
+# 自 bbbfaf5d 起跑以下命令
+run_m09_tests "$P::test_platform_discovery" -rf --junitxml="$R/discovery.xml"
+run_m09_tests "$M" --junitxml="$R/full.xml"
+run_m09_tests "$X" --junitxml="$R/process.xml"
+run_m09_tests tests/e2e/ux5_uat/test_delivery.py --junitxml="$R/e2e.xml"
+LONGHAO_DECISION_SQLITE_PATH=:memory: run_m09_tests qa/test_platform_runtime.py qa/test_synthetic_world.py qa/test_ux_v4_delivery.py --junitxml="$R/platform.xml"
+node --test --test-concurrency=1 "$M"/ux5-*.test.mjs
+LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m longhao_platform.main --check
+python3 scripts/validate_sql.py
+python3 scripts/validate_contracts.py
+python3 scripts/validate_docs.py
+python3 scripts/check_public_repository.py
+git diff --check origin/dev...HEAD
+```
+
+其餘命令均退出 0。合成 development 檢查載入 14 個模組。SQL 語法 12 檔、2777 陳述式。契約 240 operations、407 schemas、64 events、447 正例、475 反例。文件 224 案、182 列追溯。公開倉庫定向檢查 2084 檔，差異無空白錯誤。
+
+相對基準的 13 個檔案全部位於本卡範圍。API 模組為 `repository.py`、`postgres_repository.py`、`composition.py`、`plugin.py`、`service.py`、`automation.py`，worker 為 `consumer.py` 及 `tasks.py`，另含上述兩支測試、本紀錄、`persistence.sql` 與提案契約。未更動 API、事件 schema、正式 migration、前端或外部專案。
+
+**尚待驗收**　Antigravity 同候選獨審、必要 hosted CI 與合併由原卡生命週期記錄。正式 migration、存量回填、部署端私有設定、上游資產與權益版本對應、母卡 FOUNDATION／RESEARCH、W02–W04、Windows、歷史 URL 及外部驗收仍保留。LegendFlow、通路、權益、身分、報告及 broker 均為 NOT_CONNECTED。不保證外部恰好一次。
+
+---
+
+下方依舊版 SHA 保留各輪定位、失敗與修正。舊版要求增列 `plugin.py` 及接通 discovery 的事項已由本輪處理。
+
+## 2026-12-22 舊版正式探索、原筆與事件隔離
 
 本輪為 Codex 自驗，沒有獨立審查結論。唯一執行中租約 `codex-20261221T190421Z-3f7ec09c`。分支 `codex/ux5-delivery-dev-8` 起點 `7f0c094b616b12ba5ab5b2e377c90acd71231047`。共同基準 `74193271ac02e968a9fdd27d3146c83d98e98bd5` 已含 DEV-7，`origin/dev` 為 `aef7042f57fffab179fadfde22ffa5efb4d0a870`。實作與測試版 `11e0b2ad6153ff1fb8c84e911300bb322f4bb227` 已普通推送。後續只改本紀錄與提案契約。
 
