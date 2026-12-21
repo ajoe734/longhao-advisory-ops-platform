@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -15,9 +17,6 @@ Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
 after(() => window.close());
 const { act, createElement } = require("react");
 const { createRoot } = require("react-dom/client");
-
-import { tmpdir } from "node:os";
-import { execFileSync } from "node:child_process";
 
 const tree = await mkdtemp(join(tmpdir(), "sign-host-"));
 after(() => rm(tree, { recursive: true, force: true }));
@@ -155,12 +154,14 @@ async function mount(t, host) {
     const headers = new Headers(init.headers);
     const body = init.body && JSON.parse(init.body);
     const base = "/api/v1/report-versions/" + row.id;
-    const kind = url === base ? "GET" : url === base + "/signing-preview" ? "preview" :
+    const recovery = url.startsWith("/api/v1/operations/recovery");
+    const kind = recovery ? "GET" : url === base ? "GET" : url === base + "/signing-preview" ? "preview" :
       url === base + "/signature" ? "sign" : "unexpected";
     calls.push({ kind, url, method: init.method ?? "GET", body, raw: init.body,
       auth: headers.get("Authorization"), expected: actor?.authorization ?? null,
       etag: headers.get("If-Match"), reviewedTag: '"' + row.version + '"',
       key: headers.get("Idempotency-Key"), correlation: headers.get("X-Correlation-Id") });
+    if (recovery) return server.recovery(url);
     if (kind === "GET") return server.read ? server.read(row) : reply(row);
     if (kind === "preview") return server.preview({
       ...row, actor_id: actor.actor_id, credential_id: body.credential_id, report_version_id: row.id,
@@ -434,4 +435,42 @@ test("lost reply keeps original and queries without retry", async t => {
   assert.match(document.body.textContent, /簽署結果待查/);
   assert.equal(storage.getItem(storage.key(0)), raw);
   server.counts(3, 1, 1);
+
+  const detail = {
+    kind: "signature", id: id(61), version: 2, related_id: original.id, correlation_id: post.correlation,
+    state: "waiting", domain_state: "pending", timeline: [], allowed_actions: [],
+  };
+  const list = "/api/v1/operations/recovery?kind=signature&q=" + original.id;
+  const lookup = "/api/v1/operations/recovery/" + detail.id + "?kind=signature";
+  server.recovery = url => url === list ? Response.json({ items: [detail], next_after: null }) : reply(detail);
+  server.row = { ...original, version: 5, state: "signature_pending", allowed_actions: [] };
+  await click(button("查詢原筆簽署"));
+  assert.match(document.body.textContent, /原筆簽署尚待確認/);
+  assert.deepEqual(server.calls.slice(-3).map(c => c.url), [resource, list, lookup]);
+  blocked();
+  server.row = { ...original, version: 6, state: "signed", signature_id: id(62), allowed_actions: [] };
+  Object.assign(detail, { version: 3, state: "succeeded", domain_state: "verified" });
+  await click(button("查詢原筆簽署"));
+  assert.deepEqual(server.calls.slice(-3).map(c => c.url), [resource, lookup, resource]);
+  assert.equal(storage.length, 0);
+  assert.equal(confirm().disabled, true);
+  server.counts(9, 1, 1);
 });
+
+test("wrong original ETag cannot be reconstructed from version", async t => {
+  const server = await ready(t);
+  server.read = row => Response.json(row, { headers: { ETag: '"3"' } });
+  await click(button("重載版本"));
+  blocked();
+  server.counts(2, 1, 0);
+});
+
+for (const missing of ["allowed_actions", "required_review_ids"]) {
+  test("no lookup or command without " + missing, async t => {
+    const server = await ready(t);
+    server.row = { ...original, [missing]: [] };
+    await click(button("重載版本"));
+    blocked();
+    server.counts(2, 1, 0);
+  });
+}
