@@ -339,6 +339,87 @@ class ServiceCaseService:
         )
         return case
 
+    def receive_annual_review_due(
+        self, context: ActorContext, body: dict[str, Any], *, expected_version: int | None,
+        idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Internal M02 event, also accepted when relayed unchanged by M10."""
+        if context.principal_type != "service" or "annual_review:ingest" not in context.scopes:
+            raise ForbiddenError("annual review ingestion requires a scoped service principal")
+        names = {"event_id", "contract_id", "obligation_id", "cycle_id", "due_at"}
+        self._body(body, names, names)
+        event_id = require_uuid(body["event_id"], "event_id")
+        key = (context.tenant_id, require_uuid(body["contract_id"], "contract_id"),
+               require_uuid(body["obligation_id"], "obligation_id"), require_uuid(body["cycle_id"], "cycle_id"))
+        due_at = self._parse_time(body["due_at"], "due_at")
+        if expected_version is None:
+            raise PreconditionRequiredError("the annual obligation version is required")
+        if type(expected_version) is not int or expected_version < 1:
+            raise ValidationError("invalid annual obligation version")
+        request = {**body, "source_version": expected_version}
+        correlation_id = self._correlation(correlation_id)
+
+        def mutate(state: StoreState) -> _Outcome:
+            now = self._clock()
+            inbox_key = (context.tenant_id, "M13", "M02", event_id)
+            seen = state.inbox.get(inbox_key)
+            digest = canonical_hash(request)
+            case_id = state.annual_review_cases.get(key)
+            if seen:
+                if seen.payload_sha256 != digest or not case_id:
+                    raise ConflictError("event identity conflict", code="inbox_payload_mismatch")
+            else:
+                fact = verified_obligation(self.annual_review_source, self.service_evidence, key, now)
+                self._cas(fact.version, expected_version)
+                if fact.due_at != due_at:
+                    raise ConflictError("clarify the due date with M02", code="annual_dates_require_clarification")
+                if case_id:
+                    existing = self._stored_case(state, context.tenant_id, case_id)
+                    if not existing.annual_review or existing.annual_review.original != fact:
+                        raise ConflictError("reconcile the original obligation", code="annual_obligation_changed")
+                else:
+                    if any(
+                        tenant == context.tenant_id and row.service_origin == "annual_review"
+                        and row.annual_review is None and row.contract_id == fact.contract_id
+                        and row.contract_service_id in {None, fact.contract_service_id}
+                        for (tenant, _), row in state.cases.items()
+                    ):
+                        raise ConflictError("classify the historical review first", code="annual_review_unclassified")
+                    opened = self._open_case(
+                        state, context, now, correlation_id, f"annual-{event_id}", customer_id=fact.customer_id,
+                        intake_channel="web", category="contract", subject="契約年度回顧", description="契約年度回顧義務到期",
+                        priority="normal", contract_id=fact.contract_id, service_id=fact.contract_service_id,
+                        origin="annual_review", annual_review=AnnualReview(fact, event_id),
+                    )
+                    state.annual_review_cases[key] = opened.id
+                state.inbox[inbox_key] = InboxReceipt(
+                    context.tenant_id, "M13", "M02", event_id, "contract.annual_review_due", digest,
+                    fact.obligation_id, fact.version, "applied", "existing" if case_id else "opened", now,
+                )
+            case = self._stored_case(state, context.tenant_id, state.annual_review_cases[key])
+            # A relay gets a stable link, never the staff timeline or cost evidence.
+            value = {"case_id": case.id, "event_id": event_id, "obligation_id": key[2], "cycle_id": key[3],
+                     "source_version": expected_version, "initial_due_at": wire_time(due_at), "version": case.version}
+            return _Outcome(value, 200 if case_id else 201, "service_case", case.id, case.version)
+
+        return self._run_command(context, "receive_annual_review_due", idempotency_key, request, correlation_id, mutate)
+
+    def get_annual_review(
+        self, context: ActorContext, case_id: str, *, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        self._authorize_case_staff_principal(context)
+        case_id = require_uuid(case_id, "case_id")
+        correlation_id = self._correlation(correlation_id)
+
+        def query(state: StoreState) -> ServiceResponse:
+            case = self._stored_case(state, context.tenant_id, case_id)
+            if not case.annual_review or not self._can_read_case_as_staff(context, case):
+                raise NotFoundError("resource was not found")
+            self._audit(state, context, "get_annual_review", "service_case", case.id, case.version, correlation_id, "succeeded")
+            return ServiceResponse(case.annual_review.to_api(case), 200, self._etag(case.version))
+
+        return self.repository.atomic(query)
+
     def list_service_cases(
         self,
         context: ActorContext,
