@@ -12,7 +12,7 @@ from psycopg import sql
 
 from database.tools.verify_database import AUDIT_SCHEMA_SQL, ROOT, numbered_migrations
 from modules.audit.postgres_repository import snapshot_id
-from qa.test_ux_v4_audit import REVIEWER, get, post
+from qa.test_ux_v4_audit import OWNER, REVIEWER, get, post
 from tests.modules.audit import test_ux5_persistence_recovery as recovery
 from tests.modules.audit.test_ux5_population_lock import ORIGINALS, TENANT, Source
 from tests.modules.audit.verify_population_schema import binaries
@@ -143,6 +143,44 @@ def test_verifier_detects_disabled_binding(offline, table, trigger):
             AUDIT_SCHEMA_SQL, refusal=f"missing UC-20 binding {trigger} on internal_audit.{table}")
 
 
+def test_unbound_seal_rolls_back_at_commit(offline):
+    # This is a malformed write to the real deferred constraint. The hosted
+    # test below separately exercises commit failure through the HTTP handler.
+    offline(*(path.read_text() for path in numbered_migrations()),
+            (ROOT / "seeds/001_synthetic.sql").read_text(), """
+        INSERT INTO internal_audit.plan
+            (tenant_id,id,plan_kind,status,lead_id,reviewer_id,period_start,period_end,scope_sha256)
+        SELECT a.tenant_id,gen_random_uuid(),'project','fieldwork',a.id,b.id,'2025-01-01','2025-02-01',repeat('a',64)
+        FROM core.actor a JOIN core.actor b USING (tenant_id)
+        WHERE a.subject_ref='synthetic:analyst' AND b.subject_ref='synthetic:compliance';
+    """)
+    log = offline("""
+        BEGIN;
+        SELECT set_config('app.tenant_id',(SELECT tenant_id::text FROM internal_audit.plan),true);
+        SET LOCAL ROLE longhao_m14;
+        UPDATE internal_audit.plan SET status='evidence_ready';
+        INSERT INTO internal_audit.record
+            (tenant_id,plan_id,id,kind,actor_id,document_asset_id,document_sha256)
+        SELECT p.tenant_id,p.id,gen_random_uuid(),'seal',p.lead_id,a.id,a.sha256
+        FROM internal_audit.plan p JOIN core.object_asset a USING (tenant_id)
+        WHERE a.classification='internal' LIMIT 1;
+        DO $$ BEGIN
+            IF (SELECT version FROM internal_audit.plan) = 2 AND EXISTS (SELECT FROM internal_audit.record) THEN
+                RAISE NOTICE 'pending seal and version';
+            END IF;
+        END $$;
+    """, "COMMIT;", refusal="unbound seal")
+    assert "pending seal and version" in log
+    offline("""
+        DO $$ BEGIN
+            IF (SELECT version FROM internal_audit.plan WHERE status='fieldwork') IS DISTINCT FROM 1
+               OR EXISTS (SELECT FROM internal_audit.record) THEN
+                RAISE EXCEPTION 'partial commit';
+            END IF;
+        END $$;
+    """)
+
+
 def check_runtime_access(root, tables):
     # Use the same unprivileged login as the HTTP repository. Each write reuses
     # a valid committed row so that a duplicate-key error cannot pass for RLS.
@@ -212,4 +250,23 @@ def test_reinstall_refused_with_committed_receipt_and_originals(cluster):
             evidence = recovery.success(get(restarted, path + "/samples/" + sample["id"] + "/evidence", REVIEWER))
             assert evidence == {**original, "captured_at": sample["captured_at"],
                                 "source_sha256": sample["source_sha256"]}
-    assert history() == before
+        assert history() == before
+
+        # The isolated cluster injects a deferred receipt failure for this key.
+        # Compare all rows, including object references and the previous seal.
+        def remediate():
+            return post(restarted, path + "/findings/" + saved["findings"][0]["id"] + "/remediation",
+                        {"summary": "合成改善說明", "evidence_text": "已補上文件"},
+                        OWNER, version=7, key="rollback-commit")
+
+        assert remediate().status_code == 503
+        assert history() == before
+        db.execute("DROP TRIGGER synthetic_commit ON core.idempotency_record")
+        retry = remediate()
+        result = recovery.success(retry)
+        assert retry.headers["Idempotency-Replayed"] == "false"
+        assert recovery.success(get(restarted, path))["version"] == 8
+        committed = history()
+        replay = remediate()
+        assert recovery.success(replay) == result and replay.headers["Idempotency-Replayed"] == "true"
+        assert history() == committed
