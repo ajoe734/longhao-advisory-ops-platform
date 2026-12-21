@@ -141,6 +141,7 @@ class CrmService:
                 item.tenant_id == context.tenant_id and item.customer_id == customer_id
                 and item.target_service_code == service_code and item.status in OPPORTUNITY_OPEN_STATES
                 and (context.tenant_id, item.id) in state.source_assignments
+                and state.source_assignments[(context.tenant_id, item.id)].source != "S06"
                 for item in state.opportunities.values()
             ):
                 raise ConflictError("a source opportunity is already open for this customer and service",
@@ -206,7 +207,7 @@ class CrmService:
             self._audit(state, context, "list_opportunities", "opportunity", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [item.to_api(self._opportunity_actions(item, context)) for item in page],
+                    "items": [item.to_api(self._opportunity_actions(item, context, state)) for item in page],
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -224,7 +225,7 @@ class CrmService:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._authorize_opportunity_owner(context, opportunity)
             self._audit(state, context, "get_opportunity", "opportunity", opportunity.id, opportunity.version, correlation_id, "succeeded")
-            return ServiceResponse(opportunity.to_api(self._opportunity_actions(opportunity, context)), etag=self._etag(opportunity.version))
+            return ServiceResponse(opportunity.to_api(self._opportunity_actions(opportunity, context, state)), etag=self._etag(opportunity.version))
 
         try:
             return self.repository.atomic(query)
@@ -391,6 +392,8 @@ class CrmService:
             self._authorize_opportunity_owner(context, opportunity)
             self._cas(opportunity.version, expected_version)
             assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment and assignment.source == "S06":
+                raise ConflictError("classify the original annual review", code="annual_review_unclassified")
             if assignment and owner_id != assignment.owner_id:
                 raise ConflictError("source assignment must preserve its original assignee", code="source_assignment_fixed")
             if assignment and opportunity.status not in OPPORTUNITY_OPEN_STATES:
@@ -470,6 +473,8 @@ class CrmService:
             assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
             if assignment:
                 self._authorize_opportunity_owner(context, opportunity)
+                if assignment.source == "S06":
+                    raise ConflictError("classify the original annual review", code="annual_review_unclassified")
                 if not assignment.recommended_at or opportunity.status not in OPPORTUNITY_OPEN_STATES:
                     raise ConflictError("the source opportunity needs an open fixed recommendation", code="recommendation_required")
                 expected_kind = OPPORTUNITY_KIND_FROM_DB[opportunity.kind]
@@ -601,6 +606,8 @@ class CrmService:
                 return self._conversion_outcome(conversion, context, 200)
 
             assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment and assignment.source == "S06":
+                raise ConflictError("classify the original annual review", code="annual_review_unclassified")
             if assignment and (
                 opportunity.status not in OPPORTUNITY_OPEN_STATES
                 or not self.source_inputs
@@ -1175,6 +1182,8 @@ class CrmService:
         return False, None
 
     def _outreach_exclusion(self, state: StoreState, tenant: str, signal: SourceSignal, now: datetime) -> str | None:
+        if signal.source == "S06":
+            return "annual_review_unclassified"
         purpose = SOURCE_CONDITIONS[signal.source][2]
         if signal.consent_purpose != purpose or not signal.consent_granted or not signal.consent_evidence_id:
             return "contact_consent_required"
@@ -1384,13 +1393,17 @@ class CrmService:
             raise NotFoundError("conversion was not found")
         return conversion
 
-    def _opportunity_actions(self, opportunity: Opportunity, context: ActorContext) -> list[str]:
+    def _opportunity_actions(self, opportunity: Opportunity, context: ActorContext, state: StoreState | None = None) -> list[str]:
         """Mirror each command's real ``_authorize``/``_authorize_opportunity_owner``
         gate exactly, per-action -- not one blanket "owns" predicate for all
         three actions. ``record_sales_activity``/``claim_conversion`` are
         ``_authorize(context, {"sales"})`` only (``sales_supervisor`` always
         gets 403 from them); ``set_next_action`` is
         ``_authorize(context, {"sales", "sales_supervisor"})``."""
+        if state is not None:
+            assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment and assignment.source == "S06":
+                return []
         owner_sales = "sales" in context.roles and opportunity.owner_actor_id == context.actor_id
         supervisor = "sales_supervisor" in context.roles
         if opportunity.status in {"converted", "lost"}:
