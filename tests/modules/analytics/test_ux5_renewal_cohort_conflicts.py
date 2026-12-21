@@ -280,3 +280,13 @@ def test_unverified_replay_is_conflict(change):
     assert (metric, detail) == snapshot(duplicate, original, setup=batch)
     assert metric["denominator"] is None and "衝突" in metric["gaps"][0]
     assert detail["records"][0]["state"] == "diagnostic"
+
+
+def test_event_rule_can_precede_generation_rule():
+    item, crm = generated_batch(switch_rule=True, replay=False)
+    metric, detail = snapshot(items=(item,), repository=crm)
+    group, = metric["groups"]
+    assert group["key"].endswith("S05@1") and group["denominator"] == "1"
+    record, = detail["records"]
+    assert {ref["resource"]: ref["version"] for ref in record["sources"] if ref["module"] == "M10"} == {
+        "source_generation": "2", "source_decision": "1"}
