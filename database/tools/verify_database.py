@@ -46,7 +46,7 @@ def main():
     p.add_argument('--report',type=Path,help='Optional machine-readable verification report')
     a=p.parse_args()
     files=sorted((ROOT/'migrations').glob('*.sql'))+[ROOT/'seeds/001_synthetic.sql',ROOT/'tests/001_invariants.sql']
-    if not a.standalone:files.append(ROOT/'tests/002_rls_roles.sql')
+    if not a.standalone:files.extend([ROOT/'tests/002_rls_roles.sql',ROOT/'tests/003_aml_cft.sql'])
     result={'verified_at':datetime.now(timezone.utc).isoformat(),'mode':'standalone' if a.standalone else 'normal-server',
             'files':[],'rls_execution':'not_run_standalone_is_privileged' if a.standalone else 'required',
             'concurrency_execution':'not_run_requires_application_integration_tests','status':'running'}

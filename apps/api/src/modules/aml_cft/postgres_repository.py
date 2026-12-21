@@ -1,4 +1,4 @@
-"""M04 PostgreSQL unit of work against 0001–0004, M04/001–002 and DEV-8.
+"""M04 PostgreSQL unit of work against 0001–0005.
 
 A callback sees a fresh, tenant-scoped working set. Only changed rows are written.
 No connection, cache or transaction survives a call to the filing channel.
@@ -20,6 +20,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from . import filing
+from .automation import AutomationRun, CaseSummaryDraft
 from .domain import (
     AmlCaseAction, AmlCaseFile, AmlCaseReadGrant, AmlDeclaration, AmlScreening,
     AuditEvent, BusinessClearance, ConflictError, DependencyUnavailableError, FilingDecision,
@@ -87,7 +88,7 @@ class PostgresRepository:
     @staticmethod
     def _check_schema(db):
         append = (
-            "aml.case_action", "aml.business_clearance", "aml.case_screening_link", "aml.case_evidence_link",
+            "aml.audit_link", "aml.automation_run", "aml.case_action", "aml.business_clearance", "aml.case_screening_link", "aml.case_evidence_link",
             "aml.case_payment_referral", "aml.case_read_grant", "aml.filing_revision", "aml.filing_evidence",
             "aml.filing_decision", "aml.filing_intent", "aml.filing_receipt", "core.object_asset",
         )
@@ -106,7 +107,9 @@ class PostgresRepository:
             _require(table == "core.audit_event" or flags["readable"])
             _require(table in read_only or flags["writable"])
             _require(table not in mutable or flags["mutable"])
-        db.execute("SELECT scope,reason_code,manual_required FROM aml.screening LIMIT 0")
+        db.execute("""SELECT scope,reason_code,manual_required,policy_version,provider_ref,
+                      restricted_identity_asset_id,expires_at FROM aml.screening LIMIT 0""")
+        db.execute("SELECT application_id,legacy_risk_level FROM aml.case_file LIMIT 0")
 
     def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope) -> T:
         return self._run(callback, scope, write=True)
@@ -189,8 +192,18 @@ class _Unit:
                 state.clearance_by_application.setdefault((self.tenant, c.application_id), []).append(c.id)
         if area in ("domain", "cases", "inbox", "dispatch"):
             self.load_screenings(state)
-        if area in ("domain", "cases", "inbox", "filing"):
+        if area in ("domain", "cases", "inbox", "filing", "automation"):
             self.load_cases(state)
+        if area == "automation":
+            _require(self.scope.case_id)
+            for row in self.rows("SELECT * FROM aml.automation_run WHERE tenant_id=%s AND case_id=%s",
+                                 self.scope.case_id):
+                draft = CaseSummaryDraft(**json.loads(self.get(row.pop("draft_asset_id"))))
+                _require(draft.case_id == row.pop("case_id"))
+                row["source_refs"] = tuple(row["source_refs"])
+                run = AutomationRun(**row, draft=draft)
+                self.check_run(state, run)
+                state.automation_runs[self.tenant, run.id] = run
         if area == "declarations":
             for row in self.rows("SELECT * FROM aml.declaration_receipt WHERE tenant_id=%s"):
                 d = AmlDeclaration(**row)
@@ -211,8 +224,21 @@ class _Unit:
             self.load_command(state)
         return state
 
+    def check_run(self, state, run):
+        _require(self.scope.area == "automation" and run.draft.case_id == self.scope.case_id)
+        case = state.cases[self.tenant, self.scope.case_id]
+        _require(run.input_sha256 == canonical_hash(list(run.source_refs))
+                 and set(run.source_refs) <= set(case.restricted_evidence_ids)
+                 and run.draft.restricted_evidence_count == len(run.source_refs))
+
     def flush(self, before, state):
-        _require(not state.automation_runs)
+        for old, run in _changed(before.automation_runs, state.automation_runs):
+            _require(not old)
+            self.check_run(before, run)
+            data = asdict(run)
+            asset = self.put("summary", _json(data.pop("draft")))
+            data["source_refs"] = Jsonb(run.source_refs)
+            self.insert("aml.automation_run", **data, case_id=run.draft.case_id, draft_asset_id=asset)
         for old, d in _changed(before.declarations, state.declarations):
             data = {**asdict(d), "restricted_document_ids": Jsonb(d.restricted_document_ids)}
             if old:
@@ -382,14 +408,23 @@ class _Unit:
                         operation=receipt.operation, idempotency_key=receipt.key, request_sha256=receipt.request_sha256,
                         response_status=receipt.response_status, redacted_response=Jsonb(ref),
                         completed_at=receipt.completed_at, expires_at="infinity")
+        # The tenant transaction lock serialises new links, including genesis.
+        if state.audit_events:
+            tip = next(self.rows("""SELECT position,event_hash FROM aml.audit_link
+                                    WHERE tenant_id=%s ORDER BY position DESC LIMIT 1"""), None)
+            position, prior = (tip["position"], tip["event_hash"]) if tip else (0, None)
         for event in state.audit_events:
             meta = dict(purpose=event.purpose, result=event.result, reason_code=event.reason_code,
                         aggregate_version=event.aggregate_version)
-            self.insert("core.audit_event", tenant_id=event.tenant_id, id=event.id, actor_id=event.actor_id,
+            record = dict(tenant_id=event.tenant_id, id=event.id, actor_id=event.actor_id,
                         action=event.action, resource_type="aml." + event.aggregate_type,
                         resource_id=event.aggregate_id or event.id, correlation_id=event.correlation_id,
                         outcome="denied" if event.result == "rejected" else "success", classification="restricted_aml",
-                        redacted_changes=Jsonb(meta), occurred_at=event.recorded_at, event_hash=canonical_hash(asdict(event)))
+                        occurred_at=event.recorded_at, prior_hash=prior)
+            prior = canonical_hash(dict(record, redacted_changes=meta))
+            self.insert("core.audit_event", **record, redacted_changes=Jsonb(meta), event_hash=prior)
+            position += 1
+            self.insert("aml.audit_link", id=event.id, position=position, event_hash=prior)
         for old, event in _changed(before.outbox, state.outbox):
             fields = dict(status=event.status, available_at=event.next_attempt_at, lease_owner=event.lease_owner,
                           lease_until=event.lease_until, attempt_count=event.attempt_count, last_error_code=event.last_error_code)
@@ -452,14 +487,18 @@ class _Unit:
             sid = row["id"]
             context = contexts.get(sid)
             if not context:
-                # No dispatch authority for pre-001 historical rows.
+                # Stored metadata cannot confer dispatch authority.
                 _require(row["status"] != "pending")
-                context = dict(policy_version="", restricted_identity_asset_id="", provider_ref="", expires_at=None)
+            else:
+                _require(row["policy_version"] == context["policy_version"]
+                         and row["provider_ref"] == context["provider_ref"]
+                         and row["restricted_identity_asset_id"] == context["restricted_identity_asset_id"]
+                         and row["expires_at"] == (datetime.fromisoformat(context["expires_at"])
+                                                   if context["expires_at"] else None))
             row.update(state=row["status"], result_asset_id=row["restricted_result_asset_id"],
                        scope=row["scope"] or [], reason_code=row["reason_code"] or "",
-                       policy_version=context["policy_version"], provider_ref=context["provider_ref"],
-                       restricted_identity_asset_id=context["restricted_identity_asset_id"],
-                       expires_at=datetime.fromisoformat(context["expires_at"]) if context["expires_at"] else None)
+                       policy_version=row["policy_version"] or "", provider_ref=row["provider_ref"] or "",
+                       restricted_identity_asset_id=row["restricted_identity_asset_id"] or "")
             item = AmlScreening(**_values(AmlScreening, row))
             state.screenings[self.tenant, sid] = item
             if item.provider_request_id:
@@ -474,6 +513,8 @@ class _Unit:
         for old, item in _changed(before.screenings, state.screenings):
             changed.add(item.id)
             data = dict(status=item.state, provider=item.provider, provider_request_id=item.provider_request_id,
+                        policy_version=item.policy_version, provider_ref=item.provider_ref,
+                        restricted_identity_asset_id=item.restricted_identity_asset_id, expires_at=item.expires_at,
                         list_version=item.list_version, restricted_result_asset_id=item.result_asset_id,
                         screened_at=item.screened_at, manual_required=item.manual_required)
             if old:
@@ -528,15 +569,11 @@ class _Unit:
         """, case_id, self.scope.auditor_id), None):
             return  # service denies the grant before case lookup or decryption
         for row in self.rows("""
-            SELECT c.*, coalesce(k.application_id,p.application_id) AS application_id
-            FROM aml.case_file c
-            LEFT JOIN aml.screening s ON (c.tenant_id,c.screening_id,c.customer_id)=(s.tenant_id,s.id,s.customer_id)
-            LEFT JOIN kyc.submission k ON (s.tenant_id,s.submission_id,s.customer_id)=(k.tenant_id,k.id,k.customer_id)
-            LEFT JOIN LATERAL (SELECT application_id FROM aml.case_payment_referral r
-                WHERE (r.tenant_id,r.case_id)=(c.tenant_id,c.id) LIMIT 1) p ON true
+            SELECT c.*, a.id AS verified_application FROM aml.case_file c
+            LEFT JOIN customer.application a ON (a.tenant_id,a.id,a.customer_id)=(c.tenant_id,c.application_id,c.customer_id)
             WHERE c.tenant_id=%s AND c.id=coalesce(%s::uuid,c.id) FOR UPDATE OF c
         """, case_id):
-            _require(row["application_id"])
+            _require(row["verified_application"])
             case = AmlCaseFile(**_values(AmlCaseFile, row), screening_ids=[], opened_at=row["created_at"],
                                state=row["status"], assignee_id=row["owner_actor_id"], next_review_due_at=row["next_review_at"])
             if case.assignee_id:
@@ -556,7 +593,7 @@ class _Unit:
             if row["screening_id"] not in case.screening_ids:
                 case.screening_ids.append(row["screening_id"])
         for case in state.cases.values():
-            if self.scope.area != "filing":
+            if self.scope.area not in ("filing", "automation"):
                 for sid in case.screening_ids:
                     item = state.screenings.get((self.tenant, sid))
                     _require(item and item.application_id == case.application_id and item.customer_id == case.customer_id)
@@ -601,7 +638,7 @@ class _Unit:
                 self.update("aml.case_file", case, old, **data)
             else:
                 self.insert("aml.case_file", tenant_id=case.tenant_id, id=case.id, customer_id=case.customer_id,
-                            screening_id=case.screening_ids[0] if case.screening_ids else None,
+                            application_id=case.application_id, screening_id=case.screening_ids[0] if case.screening_ids else None,
                             created_at=case.created_at, updated_at=case.updated_at, **data)
             actor = state.audit_events[-1].actor_id
             for sid in case.screening_ids:

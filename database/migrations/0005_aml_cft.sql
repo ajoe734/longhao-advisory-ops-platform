@@ -50,6 +50,14 @@ END $$;
 CREATE TRIGGER bind_application BEFORE INSERT OR UPDATE ON aml.case_file
   FOR EACH ROW EXECUTE FUNCTION aml.bind_application();
 
+-- Service allocates count + 1. Never renumber or discard old decisions.
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM aml.business_clearance GROUP BY tenant_id,application_id
+             HAVING max(version) <> count(*)) THEN
+    RAISE EXCEPTION 'inconsistent clearance history' USING ERRCODE='23514';
+  END IF;
+END $$;
 ALTER TABLE aml.business_clearance
   DROP CONSTRAINT business_clearance_check,
   ADD CHECK (decision='expired' OR valid_until > decided_at),
@@ -183,28 +191,20 @@ BEGIN
   LOOP
     EXECUTE format('ALTER TABLE aml.%I ENABLE ROW LEVEL SECURITY', table_name);
     EXECUTE format('ALTER TABLE aml.%I FORCE ROW LEVEL SECURITY', table_name);
-    IF NOT EXISTS (
-      SELECT 1 FROM pg_policies WHERE schemaname = 'aml' AND tablename = table_name AND policyname = 'tenant_isolation'
-    ) THEN
-      EXECUTE format(
-        'CREATE POLICY tenant_isolation ON aml.%I TO longhao_m04 USING (tenant_id = core.current_tenant_id()) WITH CHECK (tenant_id = core.current_tenant_id())',
-        table_name
-      );
-    END IF;
+    EXECUTE format(
+      'CREATE POLICY tenant_isolation ON aml.%I TO longhao_m04 USING (tenant_id = core.current_tenant_id()) WITH CHECK (tenant_id = core.current_tenant_id())',
+      table_name
+    );
   END LOOP;
 END
 $m04_rls$;
 
-DROP TRIGGER IF EXISTS guard_row ON aml.case_screening_link;
 CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON aml.case_screening_link
 FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
-DROP TRIGGER IF EXISTS guard_row ON aml.case_evidence_link;
 CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON aml.case_evidence_link
 FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
-DROP TRIGGER IF EXISTS guard_row ON aml.declaration_receipt;
 CREATE TRIGGER guard_row BEFORE UPDATE ON aml.declaration_receipt
 FOR EACH ROW EXECUTE FUNCTION core.touch_version();
-DROP TRIGGER IF EXISTS guard_row ON aml.case_read_grant;
 CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON aml.case_read_grant
 FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
 
@@ -484,4 +484,14 @@ GRANT SELECT,INSERT ON aml.case_screening_link,aml.case_evidence_link,aml.case_r
   aml.filing_revision,aml.filing_evidence,aml.filing_decision,aml.filing_intent,aml.filing_receipt,
   aml.automation_run,aml.audit_link TO longhao_m04;
 GRANT SELECT,INSERT,UPDATE ON aml.declaration_receipt TO longhao_m04;
+-- A gap is a preservation flag, never a reconstructed decision or receipt.
+CREATE VIEW aml.history_gap WITH (security_invoker=true) AS
+  SELECT tenant_id,id,'missing_application' AS reason FROM aml.case_file WHERE application_id IS NULL
+  UNION ALL SELECT tenant_id,id,'missing_action_original' FROM aml.case_action
+    WHERE restricted_detail_ciphertext IS NULL
+  UNION ALL SELECT tenant_id,id,'missing_screening_context' FROM aml.screening
+    WHERE policy_version IS NULL OR restricted_identity_asset_id IS NULL OR scope IS NULL
+  UNION ALL SELECT tenant_id,id,'missing_receipt_original' FROM aml.case_action a
+    WHERE action_code='record_filing_reference';
+GRANT SELECT ON aml.history_gap TO longhao_m04;
 COMMIT;
