@@ -1,5 +1,5 @@
 diff --git a/apps/admin/src/features/commissions/PayoutPanel.tsx b/apps/admin/src/features/commissions/PayoutPanel.tsx
-index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b11578f060 100644
+index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..c1ab14b0c57fde4913e9bd0cb27b38709a794650 100644
 --- a/apps/admin/src/features/commissions/PayoutPanel.tsx
 +++ b/apps/admin/src/features/commissions/PayoutPanel.tsx
 @@ -1,5 +1,5 @@
@@ -10,7 +10,7 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
  import { failedState, isAllowed, newIdempotencyKey } from "./viewState";
  import type { PayoutBatch, ViewState } from "./types";
 
-@@ -9,15 +9,58 @@ interface CreateForm {
+@@ -9,15 +9,60 @@ interface CreateForm {
    payrollMappingVersion: string;
  }
 
@@ -43,8 +43,9 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
 -  const [decisionForm, setDecisionForm] = useState<{ decision: "approve" | "reject"; reasonCode: string } | null>(null);
 +  const [decisionForm, setDecisionForm] = useState<DecisionForm | null>(null);
 +  const [notice, setNotice] = useState<DecisionNotice | null>(null);
++  const [creating, setCreating] = useState(false);
 +  const requestSeqRef = useRef(0);
-+  const submittingRef = useRef(false);
++  const submittingRef = useRef<"create" | "decision" | null>(null);
 
    const currentBatch = "value" in batchState ? batchState.value : undefined;
 +  const canApprove = batchState.kind === "ready" && currentBatch?.id === batchId &&
@@ -54,7 +55,7 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
 +
 +  useEffect(() => () => {
 +    requestSeqRef.current++;
-+    submittingRef.current = false;
++    submittingRef.current = null;
 +  }, []);
 +
 +  function revokeDecision() {
@@ -63,6 +64,7 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
 +  }
 +
 +  function editQuery(id: string) {
++    if (submittingRef.current === "create") return;
 +    revokeDecision();
 +    setBatchId(id);
 +    setBatchState({ kind: "empty", message: "請查詢批次後再核定。" });
@@ -70,15 +72,19 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
 
    useEffect(() => {
      if (prefillRunId) setForm(f => ({ ...f, approvedRunIds: prefillRunId }));
-@@ -25,6 +68,7 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+@@ -25,6 +70,11 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
 
    async function submitCreate(event: FormEvent) {
      event.preventDefault();
++    // There is no batch ID to look up until the create response arrives.
++    if (submittingRef.current) return;
++    submittingRef.current = "create";
++    setCreating(true);
 +    const seq = revokeDecision();
      setBatchState({ kind: "loading" });
      try {
        const runIds = form.approvedRunIds.split(",").map(v => v.trim()).filter(Boolean);
-@@ -32,39 +76,67 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+@@ -32,39 +82,71 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
          { approved_run_ids: runIds, payout_period: form.payoutPeriod, payroll_mapping_version: form.payrollMappingVersion },
          newIdempotencyKey(),
        );
@@ -88,11 +94,15 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
      } catch (error) {
 -      setBatchState(failedState(error, currentBatch));
 +      if (seq === requestSeqRef.current) setBatchState(failedState<PayoutBatch>(error));
++    } finally {
++      if (submittingRef.current === "create") setCreating(false);
++      submittingRef.current = null;
      }
    }
 
 -  async function refresh(id: string) {
 +  async function refresh(input: string) {
++    if (submittingRef.current === "create") return;
 +    const id = input.trim().toLowerCase();
 +    const seq = revokeDecision();
 +    setBatchId(id);
@@ -120,7 +130,7 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
 +    const { targetId, targetVersion, decision, reasonCode, querySeq } = decisionForm;
 +    if (querySeq !== requestSeqRef.current || targetId !== currentBatch.id ||
 +        targetVersion !== currentBatch.version) return;
-+    submittingRef.current = true;
++    submittingRef.current = "decision";
 +    const target = { id: targetId, version: targetVersion };
 +    setNotice({ ...target, pending: true, message: "核定處理中。" });
      try {
@@ -140,7 +150,7 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
 +          result.value.version <= targetVersion || result.value.state !== (decision === "approve" ? "approved" : "failed")) {
 +        throw new Error("Inconsistent payout decision");
 +      }
-+      setNotice({ ...target, pending: false, message: decision === "approve" ? "批次已核准，待匯出薪酬介接。" : "批次已拒絕。" });
++      setNotice({ ...target, pending: false, message: decision === "approve" ? "批次已核准。" : "批次已拒絕。" });
 +      if (querySeq === requestSeqRef.current) setBatchState({ kind: "ready", value: result.value });
      } catch (error) {
 -      setBatchState(failedState(error, currentBatch));
@@ -154,20 +164,26 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
 +        { kind: "stale", value: currentBatch, message: "下方為送出前的批次資料。" });
 +    } finally {
 +      if (querySeq === requestSeqRef.current) setDecisionForm(null);
-+      submittingRef.current = false;
++      submittingRef.current = null;
      }
    }
 
-@@ -77,20 +149,28 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+@@ -75,22 +157,33 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+         <label>已核准 run_id（逗號分隔）<input required value={form.approvedRunIds} onChange={e => setForm({ ...form, approvedRunIds: e.target.value })} /></label>
+         <label>發放期間（YYYY-MM）<input required placeholder="2026-11" value={form.payoutPeriod} onChange={e => setForm({ ...form, payoutPeriod: e.target.value })} /></label>
          <label>薪酬對映版本<input required value={form.payrollMappingVersion} onChange={e => setForm({ ...form, payrollMappingVersion: e.target.value })} /></label>
-         <button type="submit">建立批次（202 受理）</button>
+-        <button type="submit">建立批次（202 受理）</button>
++        <button type="submit" disabled={creating || notice?.pending}>建立批次（202 受理）</button>
        </form>
 -      <label className="m12-inline-query">查詢既有批次 id<input value={batchId} onChange={e => setBatchId(e.target.value)} /><button type="button" onClick={() => batchId && refresh(batchId)}>查詢</button></label>
-+      <label className="m12-inline-query">查詢既有批次 id<input value={batchId} onChange={e => editQuery(e.target.value)} /><button type="button" onClick={() => batchId.trim() && refresh(batchId)}>查詢</button></label>
++      <label className="m12-inline-query">查詢既有批次 id
++        <input disabled={creating} value={batchId} onChange={e => editQuery(e.target.value)} />
++        <button type="button" disabled={creating || !batchId.trim()} onClick={() => refresh(batchId)}>查詢</button>
++      </label>
 +      {notice && <aside aria-label="核定結果" aria-live="polite">
 +        批次 {notice.id}（送出版本 {notice.version}）
 +        <span role={notice.pending ? "status" : undefined}>{notice.message}</span>
-+        {!notice.pending && <button type="button" onClick={() => refresh(notice.id)}>查詢原批次</button>}
++        {!notice.pending && <button type="button" disabled={creating} onClick={() => refresh(notice.id)}>查詢原批次</button>}
 +      </aside>}
        <PayoutResult
          state={batchState}
@@ -195,7 +211,7 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..8de999e6ad808bc02aa3848628fbe1b1
          </form>
        )}
      </section>
-@@ -119,6 +199,7 @@ function PayoutResult({ state, onRefresh, canApprove, onStartDecision }: {
+@@ -119,6 +212,7 @@ function PayoutResult({ state, onRefresh, canApprove, onStartDecision }: {
      {state.kind === "conflict" && <p role="alert">版本衝突（目前版本 {state.currentVersion}），請重新讀取。</p>}
      <dl className="m12-dl">
        <div><dt>id</dt><dd>{batch.id}</dd></div>

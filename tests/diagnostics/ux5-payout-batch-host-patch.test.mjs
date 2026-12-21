@@ -99,7 +99,8 @@ function mount(t) {
       const gate = Promise.withResolvers();
       if (!init.method && path.startsWith(url)) {
         reads.push({ path, gate });
-      } else if (init.method === "POST" && path.startsWith(url) && path.endsWith("/approval")) {
+      } else if (init.method === "POST" && (path === "/api/v1/commissions/payout-batches" ||
+          (path.startsWith(url) && path.endsWith("/approval")))) {
         const { "If-Match": etag, "Idempotency-Key": key } = init.headers;
         commands.push({ path, etag, body: JSON.parse(init.body), key, gate });
       } else {
@@ -165,6 +166,10 @@ function mount(t) {
 const approvalOnA = {
   path: "/api/v1/commissions/payout-batches/" + A.id + "/approval",
   etag: '"3"', body: { decision: "approve", reason_code: "CHECK_A" },
+};
+const approvalOnB = {
+  path: "/api/v1/commissions/payout-batches/" + B.id + "/approval",
+  etag: '"8"', body: { decision: "approve", reason_code: "CHECK_B" },
 };
 const submit = () => button("送出").click();
 
@@ -242,8 +247,7 @@ test("DEV-4 A rejection must not transfer to B", async t => {
   assert.ok(form().textContent.includes(B.id));
   assert.match(form().textContent, /版本 8/);
   act(submit);
-  check([{ path: "/api/v1/commissions/payout-batches/" + B.id + "/approval",
-    etag: '"8"', body: { decision: "approve", reason_code: "CHECK_B" } }]);
+  check([approvalOnB]);
 });
 
 test("DEV-4 A form must not authorize B without allowed_actions", async t => {
@@ -408,8 +412,7 @@ for (const [outcome, settle, message] of [
     check([approvalOnA]);
     confirm("approve", "CHECK_B");
     act(submit);
-    check([approvalOnA, { path: "/api/v1/commissions/payout-batches/" + B.id + "/approval",
-      etag: '"8"', body: { decision: "approve", reason_code: "CHECK_B" } }]);
+    check([approvalOnA, approvalOnB]);
   });
 }
 
@@ -454,4 +457,46 @@ test("CommissionWorkbench unmount on API change isolates both pending operations
   assert.ok(!form() && !notice() && !button("開始核定"));
   assert.ok(!panel().textContent.includes(A.id));
   check([approvalOnA]);
+});
+
+test("same-batch version change revokes the previous form even when both versions allow approval", async t => {
+  const { start, open, confirm, check } = mount(t);
+  await open("reject");
+  const old = button("送出");
+  const next = start({ ...A, version: 5 }, "重新查詢批次");
+  assert.ok(!form());
+  await next.finish();
+  act(() => old.click());
+  assert.ok(!form());
+  check([]);
+  confirm("approve", "CHECK_V5");
+  act(submit);
+  check([{ ...approvalOnA, etag: '"5"', body: { decision: "approve", reason_code: "CHECK_V5" } }]);
+});
+
+test("an outstanding lookup cannot hide the creation receipt or treat 202 as approval", async t => {
+  const { start, commands, check } = mount(t);
+  const late = start(A);
+  const create = find('form[aria-label="建立發放批次"]');
+  const [runs, period, mapping] = create.querySelectorAll("input");
+  enter(runs, B.run_ids[0]);
+  enter(period, "2026-11");
+  enter(mapping, "synthetic-v1");
+  const send = create.querySelector("button");
+  act(() => send.click());
+  await late.finish();
+  assert.equal(screen().id, undefined);
+  const locked = query().disabled && button("查詢").disabled && send.disabled;
+  if (!query().disabled) enter(query(), uuid(42));
+  act(() => button("查詢").click());
+  const prepared = { ...B, state: "prepared", allowed_actions: [], version: 1 };
+  await act(async () => commands[0].gate.resolve(Response.json(prepared, { status: 202, headers: { ETag: '"1"' } })));
+  assert.ok(!query().disabled && !send.disabled);
+  assert.equal(screen().id, B.id);
+  assert.ok(screen().status?.includes(B.id));
+  assert.ok(locked);
+  assert.equal(field("state"), "prepared");
+  assert.ok(!button("開始核定"));
+  check([{ path: "/api/v1/commissions/payout-batches", etag: undefined,
+    body: { approved_run_ids: B.run_ids, payout_period: "2026-11", payroll_mapping_version: "synthetic-v1" } }]);
 });
