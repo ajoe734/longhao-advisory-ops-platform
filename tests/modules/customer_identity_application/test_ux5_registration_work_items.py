@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_world import existing_world
+from modules.customer_identity_application.domain import ActorContext
 from qa.test_ux_v4_profile import (
     _asset, _create_linked_customer, _register_legendflow_proof, _registration, auth,
 )
@@ -134,7 +135,6 @@ def test_work_snapshot_restarts_on_change_and_discards_rows_on_revocation(monkey
                 issuer._principals[token] = replace(principal, roles=frozenset({"sales"}))
             return result
 
-        from modules.customer_identity_application.domain import ActorContext
         adapter = ActorContext(world.tenant_id, str(uuid4()), frozenset({"legendflow_adapter"}), principal_type="service")
         monkeypatch.setattr(service, "list_legendflow_registrations", paged)
         response = client.get(WORK, headers=auth(OPERATOR))
@@ -159,6 +159,27 @@ def test_work_snapshot_restarts_on_change_and_discards_rows_on_revocation(monkey
         assert failed.status_code == 503 and "items" not in failed.json() and failed.json()["retryable"]
         repo.replace_for_test(saved)
         assert first in client.get(WORK, headers=auth(OPERATOR)).text
+
+
+def test_linked_receipt_missing_latest_returns_retryable_problem():
+    runtime = PlatformRuntime.bootstrap()
+    world = existing_world(runtime)
+    repo = world.modules["M01"].repository
+    with TestClient(create_app(runtime), raise_server_exceptions=False) as client:
+        proof, customer = setup_customer(runtime, client)
+        rid = str(uuid4())
+        receive(client, proof, customer, rid)
+        saved = repo.snapshot()
+        damaged = repo.snapshot()
+        del damaged.registrations[world.tenant_id, rid, 1]
+        repo.replace_for_test(damaged)
+        missing = client.get(f"{LIST}/{rid}", headers=auth(OPERATOR))
+        assert missing.status_code == 503
+        assert missing.json()["retryable"] and "items" not in missing.json()
+        assert missing.json()["correlation_id"] == missing.headers["X-Correlation-Id"]
+        assert repo.snapshot() == damaged
+        repo.replace_for_test(saved)
+        assert client.get(f"{LIST}/{rid}", headers=auth(OPERATOR)).json()["id"] == rid
 
 
 if __name__ == "__main__":
