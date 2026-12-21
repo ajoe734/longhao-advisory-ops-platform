@@ -1871,11 +1871,22 @@ index 8966be4a6311da4cfc7f1ac19b7907feed69a0df..41d00c2c43bd0a329c23a4e6243e47e9
      assert case.counts() == (1, 4, 4, 4)
 
 diff --git a/tests/modules/payables/test_http.py b/tests/modules/payables/test_http.py
-index 6d1dde85d52e9d412a91513d4fad4f7ba3ec1718..7fde849254ec31686ddd6d903647ccae5aff6f2b 100644
+index 6d1dde85d52e9d412a91513d4fad4f7ba3ec1718..02b7af4e0dfe36183042ca470bee18c7af2fef06 100644
 --- a/tests/modules/payables/test_http.py
 +++ b/tests/modules/payables/test_http.py
-@@ -8,11 +8,12 @@ import pytest
+@@ -1,18 +1,23 @@
+ """UC-15-C through the platform FastAPI app. No HTTP server, bank or external traffic."""
++import json
+ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import replace
++from pathlib import Path
+ from threading import Barrier
+ from uuid import UUID, uuid4
+
+ import pytest
++import yaml
  from fastapi.testclient import TestClient
++from jsonschema import Draft202012Validator, FormatChecker
 
  from longhao_platform.app import PlatformRuntime
 -from longhao_platform.contracts import EventCatalog, PlatformConfig
@@ -1889,7 +1900,7 @@ index 6d1dde85d52e9d412a91513d4fad4f7ba3ec1718..7fde849254ec31686ddd6d903647ccae
 
 
  ROOT = "/api/v1/finance/payables"
-@@ -52,8 +53,8 @@ def local(monkeypatch):
+@@ -52,8 +57,8 @@ def local(monkeypatch):
 
 
  @pytest.fixture
@@ -1900,7 +1911,45 @@ index 6d1dde85d52e9d412a91513d4fad4f7ba3ec1718..7fde849254ec31686ddd6d903647ccae
 
 
  @pytest.fixture
-@@ -73,8 +74,33 @@ def test_real_router_and_historical_replay(case, client):
+@@ -62,7 +67,36 @@ def client(case):
+         yield http
+
+
+-def test_real_router_and_historical_replay(case, client):
++@pytest.fixture(scope="module")
++def spec():
++    return yaml.safe_load((Path(__file__).resolve().parents[3] / "api/openapi.yaml").read_text())
++
++
++def check_wire(spec, reply, uid, operation_id):
++    request = reply.request
++    path = request.url.path.removeprefix("/api/v1").replace(str(uid), "{payable_id}")
++    operation = spec["paths"][path][request.method.lower()]
++    assert operation["operationId"] == operation_id
++
++    def validate(schema, value):
++        validator = Draft202012Validator({**schema, "components": spec["components"]}, format_checker=FormatChecker())
++        validator.validate(value)
++
++    for parameter in operation["parameters"]:
++        if "$ref" in parameter:
++            header = spec["components"]["parameters"][parameter["$ref"].split("/")[-1]]
++            if header["required"]:
++                validate(header["schema"], request.headers[header["name"]])
++    if request.method == "POST":
++        validate(operation["requestBody"]["content"]["application/json"]["schema"], json.loads(request.content))
++    response = operation["responses"][str(reply.status_code)]
++    validate(response["content"]["application/json"]["schema"], reply.json())
++    for name, header in response["headers"].items():
++        value = reply.headers[name]
++        validate(header["schema"], json.loads(value) if name == "Idempotency-Replayed" else value)
++
++
++def test_real_router_and_historical_replay(case, client, spec):
+     replies = []
+     for step, status in enumerate(("draft", "verified", "submitted", "approved")):
+         result = write(client, case, step)
+@@ -73,8 +107,35 @@ def test_real_router_and_historical_replay(case, client):
          assert result.json()["status"] == status and result.json()["version"] == step+1
          assert result.json()["payment_status"] == "not_initiated"
          assert UUID(result.json()["payable_id"]) == case.uid
@@ -1909,6 +1958,7 @@ index 6d1dde85d52e9d412a91513d4fad4f7ba3ec1718..7fde849254ec31686ddd6d903647ccae
 +        version = step + 1
 +        actor = CHECKER if step == 3 else MAKER
 +        command = (CREATE, VERIFY, SUBMIT, APPROVE)[step]
++        check_wire(spec, result, case.uid, command.removeprefix("m14."))
 +        data = result.json()
 +        assert data["simulation_only"] is True
 +        assert case.counts() == (1, version, version, version)
@@ -1930,13 +1980,14 @@ index 6d1dde85d52e9d412a91513d4fad4f7ba3ec1718..7fde849254ec31686ddd6d903647ccae
 +                                 "simulation_only": True}
 +        before = case.snapshot()
 +        current = read(client, case)
++        check_wire(spec, current, case.uid, "get_payable")
 +        assert current.json() == data and current.headers["etag"] == result.headers["etag"]
 +        assert case.snapshot() == before
 +        replies.append(data)
      assert case.counts() == (1, 4, 4, 4)
      before = case.snapshot()
      case.source.offline = True
-@@ -224,36 +250,42 @@ def test_http_competition(case, client, step, same_key):
+@@ -224,36 +285,42 @@ def test_http_competition(case, client, step, same_key):
      assert read(client, case).json()["version"] == step+1
 
 
