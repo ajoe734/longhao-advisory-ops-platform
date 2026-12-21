@@ -477,7 +477,7 @@ def test_postgres_expired_incomplete_and_missing_evidence(cluster):
             assert lookup(client, proof)["kind"] == "accepted"
             if mutation == "history":
                 # Simulate an incomplete restore in this disposable database only.
-                with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
+                with pytest.raises(psycopg.errors.CheckViolation, match="append-only evidence: command_revision"):
                     db.execute("DELETE FROM compliance.command_revision WHERE version=1")
                 with db.transaction():
                     db.execute("ALTER TABLE compliance.command_revision DISABLE TRIGGER immutable_command_revision")

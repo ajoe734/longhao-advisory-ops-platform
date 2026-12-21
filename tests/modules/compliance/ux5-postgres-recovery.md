@@ -6,7 +6,7 @@
 
 - 指定工作樹 codex/ux5-compliance-dev-12。啟動點 `1e18ee78fd9fb03200f274a88034561766178d8d`，確認含 [DEV-11 #344](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/344) 合併 `98cb588857420bcde82422de078aa3d0b9f27726`。查無本卡已發布分支、PR、候選或 CI，git fetch origin 後 git merge --ff-only origin/dev 至 base `7bafa35ee6af793308ed72f621426c6fdcfd80ba`。新增的 [OPS #395](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/395) 提供相鄰的 PG 交易與測試組裝參考。
 - 初次交審，無前輪退修。Codex 獨立實作，首筆重現 `48a0c4491d3852015c9c7ca92d965af4b1e018c3` 的 Git 作者沿用工作樹預設 Claude2，該提交由本次 Codex 執行，LLM-Agent 為 codex。已發布歷史保留，後續逐筆指定 Codex。Claude2 未參與撰寫，依原生容量排程獨審。
-- 程式、測試與 SQL head `b6a3bac435b4e85e1229bdfe6bc53b32bdfa00f0`，其後只補兩份文件。含文件的完整候選以本卡 handoff 的 CANDIDATE_SHA、遠端分支及 PR head 三者同值為準。reviewed、CI checkout、merge SHA 各自記錄。
+- 程式與 SQL head `b6a3bac435b4e85e1229bdfe6bc53b32bdfa00f0`，其後只補兩份文件及修正一項測試例外型別。含文件的完整候選以本卡 handoff 的 CANDIDATE_SHA、遠端分支及 PR head 三者同值為準。reviewed、CI checkout、merge SHA 各自記錄。
 
 ## 修改與驗證對照
 
@@ -50,7 +50,7 @@ python3 -B scripts/validate_docs.py
 python3 -B scripts/check_public_repository.py
 git diff --check 7bafa35ee6af793308ed72f621426c6fdcfd80ba
 git diff --exit-code b6a3bac435b4e85e1229bdfe6bc53b32bdfa00f0 HEAD -- apps/api/src/modules/compliance \
-  "$T" database/proposals/ux-v5/compliance/persistence.sql
+  database/proposals/ux-v5/compliance/persistence.sql
 ```
 
 ## 實跑紀錄
@@ -69,3 +69,11 @@ git diff --exit-code b6a3bac435b4e85e1229bdfe6bc53b32bdfa00f0 HEAD -- apps/api/s
 交審前 fetch 得 origin/dev `f4b85534a84d0760cf1936073dae018ae07939c1`，新增 M01 customer identity 工作與本卡八檔無交集，保留已推歷史及原基準。
 
 H 由既有 [CI](../../../.github/workflows/ci.yml) contracts-and-documentation 模組迴圈執行。核對 tests/modules/compliance/ 區段的五行 UC-18 節點名稱、PG 版本及 pytest 結果。各節點獨立 initdb、私有 Unix socket、無 TCP。僅臨時庫的 postgres 做建置、合成人員、故障注入、核對及拒絕特權登入反例，應用用 uc18_test 切 longhao_m14。合成稽核鏈只模擬前筆摘要權威。未替換 PostgreSQL repository、命令處理或核心表。database-runtime-and-isolation 只驗正式 migrations，不能替代本卡五項。CI 實際結果與獨審以同候選的 PR 和任務紀錄為準。
+
+### PR #397 第一次 hosted 檢查與修正
+
+[CI 50799825103](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50799825103/job/156770818573) 對應交審前分支 head `f57f93465170540d96cb49294f17a724e4ea10d8`，模組工作 checkout `ffa3674628724ac64244af094bac9e4d719ca7d2` 是 PR 測試合併版。ux5-uat、database-runtime-and-isolation 通過，contracts-and-documentation 的模組迴圈 exit 1。法遵 47 過、1 敗、0 略過。PostgreSQL 18.7 五項連線測試 4 過、1 敗、0 略過。跨程序、撤權與隔離、兩連線競爭及故障回滾已執行通過。缺證案例在查驗歷史刪除防護時失敗，未完成最後的遺失版本驗證。
+
+[0001_domains.sql](../../../database/migrations/0001_domains.sql) core.reject_evidence_mutation 明訂 SQLSTATE 23514。該測試以 postgres 刪除第一版被正式 trigger 拒絕，卻預期一般 RaiseException。以 `python3 -B -c "from psycopg.errors import lookup, CheckViolation; assert lookup('23514') is CheckViolation"` 核對 exit 0，修正為精確比對 CheckViolation 與該表錯誤訊息。保留拒絕刪除、隔離庫缺歷史注入、原鍵 unknown、不得重送及無額外事件的斷言。產品與 SQL 未變。新 head 以 [PR #397](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/397) 及同 SHA handoff 記錄新 CI run、實跑數與獨審結果，前次結果不抵充。
+
+修正後重跑 C 專項，4 過、0 敗、5 項 hosted PG 略過，exit 0，86.73 秒。單程序 DDL 通過，實際刪除拒絕與後續缺歷史情境須由 hosted PG 重跑判定。
