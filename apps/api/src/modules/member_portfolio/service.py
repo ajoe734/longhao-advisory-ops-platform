@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal
 
+from . import execution_view
 from .outcomes import ExecutionOutcome, evaluate_execution
 from .ports import (
     ADVISOR, SUPERVISOR, ExecutionEvidencePort, ExecutionPurpose, ExecutionTarget,
@@ -409,6 +410,13 @@ class MemberPortfolioService:
             if (current, current_version) != (target, version):
                 raise PlatformError(409, "MEMBER_WORKSPACE_CHANGED")
         return outcome
+
+    def execution_outcome_view(self, principal: Principal, contract_id: UUID, decision_id: UUID,
+                               *, purpose: ExecutionPurpose = "service") -> dict:
+        """Minimal JSON-safe projection. Adds no authorization, source lookup
+        or computation of its own; execution_outcome above is the only path."""
+        outcome = self.execution_outcome(principal, contract_id, decision_id, purpose=purpose)
+        return execution_view.project(decision_id, outcome)
 
     @staticmethod
     def _decision_view(target: ExecutionTarget, principal: Principal, reports: list[dict]) -> dict:
