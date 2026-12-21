@@ -35,6 +35,7 @@ from .domain import (
 )
 from .ports import (
     CandidateLineagePort,
+    QualifiedCredential,
     ObjectAssetPort,
     ReviewCaseLookupPort,
     SignatureProviderPort,
@@ -511,6 +512,84 @@ class ReportSignatureService:
 
         return self._run_command(context, "freeze_report_version", idempotency_key, {"report_version_id": report_version_id, **body}, correlation_id, mutate)
 
+    def _signable_version(
+        self, state: StoreState, context: ActorContext, report_version_id: str, expected_version: int | None,
+    ) -> ReportVersion:
+        version = self._stored_version(state, context.tenant_id, report_version_id)
+        # CAS is part of the signability check itself: a stale/missing If-Match
+        # must fail here, before the qualification lookup or provider session
+        # creation below ever run, so a stale request cannot leak a provider session.
+        self._cas(version.version, expected_version)
+        if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
+            raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
+        if version.status != "ready_to_sign":
+            raise ConflictError("report version is not ready to sign", code="report_version_not_ready_to_sign")
+        return version
+
+    def preview_signing(
+        self, context: ActorContext, report_version_id: str, body: dict[str, Any], *, expected_version: int | None,
+    ) -> ServiceResponse:
+        self._authorize_staff(context, {"analyst_signer"})
+        report_version_id = require_uuid(report_version_id, "report_version_id")
+        self._body(body, {"credential_id"}, {"credential_id"})
+        credential_id = require_uuid(body["credential_id"], "credential_id")
+
+        def target(state: StoreState) -> ReportVersion:
+            # Member reports require the same signing grant as the command.
+            self._check_access(state, context, "request_analyst_signature", {"report_version_id": report_version_id})
+            return self._signable_version(state, context, report_version_id, expected_version)
+
+        version = self.repository.read(target)
+        qualification = "unknown"
+        if self.eligibility is not None and self.qualifications is not None:
+            try:
+                credential = self.qualifications.verify(context.tenant_id, context.actor_id, credential_id)
+            except ForbiddenError:
+                qualification = "invalid"
+            except Exception:
+                # Never expose registry errors or infer eligibility from an outage.
+                qualification = "unknown"
+            else:
+                if (isinstance(credential, QualifiedCredential) and isinstance(credential.expires_at, datetime)
+                        and credential.expires_at.utcoffset() is not None):
+                    if (credential.signer_id, credential.credential_id, credential.scope) != (
+                        context.actor_id, credential_id, "analyst_report",
+                    ) or credential.expires_at <= self._clock():
+                        qualification = "invalid"
+                    else:
+                        qualification = "valid"
+
+        def result(state: StoreState) -> ServiceResponse:
+            # Registry I/O may span a version change or a grant revocation.
+            current = target(state)
+            if current != version:
+                raise ConflictError("content has changed since freeze", code="content_changed_since_freeze")
+            status = qualification
+            if status == "valid":
+                try:
+                    denial = self._signing_denial(state, current, context.actor_id, credential_id, self._clock())
+                except Exception:
+                    status = "unknown"
+                else:
+                    if self.eligibility is None:
+                        status = "unknown"
+                    elif denial is not None or credential.expires_at <= self._clock():
+                        status = "invalid"
+            return ServiceResponse({
+                "qualification": status, "actor_id": context.actor_id, "credential_id": credential_id,
+                "tenant_id": current.tenant_id, "report_id": current.report_id, "report_version_id": current.id,
+                "version": current.version, "version_number": current.version_number,
+                "report_content_sha256": current.report_content_sha256,
+                "bundle_manifest_sha256": current.bundle_manifest_sha256,
+                "recommendation_version_ids": current.recommendation_version_ids,
+                "channels": [{key: row[key] for key in ("channel", "body_sha256", "recommendation_version_ids")}
+                             for row in current.channel_texts],
+                "audience_policy_sha256": current.audience_policy["audience_policy_sha256"],
+                "required_review_ids": current.required_review_ids,
+            }, etag=self._etag(current.version))
+
+        return self.repository.read(result)
+
     def request_analyst_signature(
         self,
         context: ActorContext,
@@ -554,15 +633,7 @@ class ReportSignatureService:
             return replay
 
         def check_signable(state: StoreState) -> ReportVersion:
-            version = self._stored_version(state, context.tenant_id, report_version_id)
-            # CAS is part of the signability check itself: a stale/missing If-Match
-            # must fail here, before the qualification lookup or provider session
-            # creation below ever run, so a stale request cannot leak a provider session.
-            self._cas(version.version, expected_version)
-            if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
-                raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
-            if version.status != "ready_to_sign":
-                raise ConflictError("report version is not ready to sign", code="report_version_not_ready_to_sign")
+            version = self._signable_version(state, context, report_version_id, expected_version)
             if version.report_content_sha256 != report_content_sha256 or version.bundle_manifest_sha256 != bundle_manifest_sha256:
                 raise ConflictError("content has changed since freeze", code="content_changed_since_freeze")
             if sorted(version.required_review_ids) != required_review_ids:
