@@ -165,11 +165,11 @@ export function FixedQuoteWorkbench(props: FixedQuoteWorkbenchProps) {
 
 type CaseProps = FixedQuoteWorkbenchProps & { source: QuoteSource; slot: Slot; renderedSource: string };
 
-type View =
+type QueryResult =
   | { kind: "read"; read: QuoteRead; archived: boolean; at: string }
   | { kind: "preview"; doc: QuoteDocument }
-  | { kind: "acceptance"; accepted: boolean }
-  | { kind: "failed"; error: QuoteError; previous?: string };
+  | { kind: "acceptance"; accepted: boolean };
+type View = QueryResult | { kind: "failed"; query?: QueryResult["kind"]; error: QuoteError; previous?: string };
 
 function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewApplication }: CaseProps) {
   const { current, quote_id: id, work, allowed_actions: grants } = source;
@@ -217,11 +217,14 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
   const recoveryError = canRecover && !retry ? new QuoteError(0, "QUOTE_ORIGINAL_CHANGED") : undefined;
   const error = view?.kind === "failed" ? view.error : readDenial ?? recoveryError ?? (retry ? undefined : failure);
   const denied = readDenial || accessDenied(error) || accessDenied(failure);
-  const conflict = error && [409, 412].includes(error.status);
+  // Only awaiting_customer can be previewed. Acceptance is a separate, versioned check.
+  const previewUnavailable = view?.kind === "failed" && view.query === "preview"
+    && view.error.status === 409 && view.error.code === "QUOTE_PREVIEW_UNAVAILABLE";
+  const conflict = error && !previewUnavailable && [409, 412].includes(error.status);
   const uncertain = failure && uncertainWrite(failure);
   const unknown = uncertain || (latest ? observation(latest) === "unknown" : result?.status === "unknown");
 
-  async function query(load: () => Promise<View>) {
+  async function query(kind: QueryResult["kind"], load: () => Promise<QueryResult>) {
     if (reading.current || slot.get().last?.kind === "pending") return;
     reading.current = true;
     setLoading(true);
@@ -242,7 +245,8 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
       if (slot.get() !== snapshot) return;
       const previous = view?.kind === "read" ? version(view.read) + " · " + view.at
         : view?.kind === "failed" ? view.previous : undefined;
-      setView({ kind: "failed", error, previous: !denied && (!error.status || error.status >= 500) ? previous : undefined });
+      setView({ kind: "failed", query: kind, error,
+        previous: !denied && (!error.status || error.status >= 500) ? previous : undefined });
     } finally {
       reading.current = false;
       setLoading(false);
@@ -250,7 +254,7 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
   }
   function read(v?: number) {
     if (!canRead) return;
-    void query(async () => {
+    void query("read", async () => {
       const read = await readQuote(fetcher, id, v);
       if (v === undefined && read.version < highest.current) throw new QuoteError(0, "INVALID_QUOTE_RESPONSE");
       highest.current = Math.max(highest.current, read.version);
@@ -334,7 +338,9 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     {pending && <StatePanel kind="pending" request={id} owner="原案件承辦人" sent={last.sent} last="尚未查詢" next="待回應後核對原件" />}
     {error && !loading && (accessDenied(error) && error.status !== 404
       ? <StatePanel kind="denied" title={message(error)} reference={error.reference} />
-      : <p className="panel error" role="alert">{message(error)} 參考代碼：{error.reference}</p>)}
+      : <p className="panel error" role="alert">
+        {previewUnavailable ? "目前無法預覽，只有待客戶決定的報價可供預覽。" : message(error)} 參考代碼：{error.reference}
+      </p>)}
     {view?.kind === "failed" && view.previous && <p className="notice">舊資料 · {view.previous}</p>}
     {mismatch && <StatePanel kind="changed" viewed={version(compared)} current={version(latest)}
       differences={<p>原條件摘要 {compared.digest} · 最新摘要 {latest.digest}。請從原機會重新取得授權與原件。</p>} />}
@@ -346,13 +352,13 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     {!busy && unknown && <StatePanel kind="unknown" request={id} owner="原案件承辦人"
       sent={attempt?.sent ?? "未提供"} last={view?.kind === "read" ? view.at : "尚未查詢"} query={locate}
       guidance="回執未知或命令結果待查。請由有讀權人員核對原報價與回執。" />}
-    {!busy && !unknown && (attempt || submitted || conflict) && locate &&
+    {!busy && !unknown && (attempt || submitted || conflict || previewUnavailable) && locate &&
       <button type="button" onClick={locate}>查詢原筆</button>}
     {canCheck && <div className="lookup">
       {grants.includes("preview_quote") && <button type="button" disabled={busy}
-        onClick={() => query(async () => ({ kind: "preview", doc: await previewQuote(fetcher, pinned) }))}>預覽對客報價</button>}
+        onClick={() => query("preview", async () => ({ kind: "preview", doc: await previewQuote(fetcher, pinned) }))}>預覽對客報價</button>}
       {grants.includes("check_accepted_quote") && <button type="button" disabled={busy}
-        onClick={() => query(async () => ({ kind: "acceptance", accepted: await checkAcceptance(fetcher, pinned) }))}>重查接受證據</button>}
+        onClick={() => query("acceptance", async () => ({ kind: "acceptance", accepted: await checkAcceptance(fetcher, pinned) }))}>重查接受證據</button>}
     </div>}
     {view?.kind === "preview" && <section className="work-item" aria-label="對客報價預覽">
       <h3>對客報價預覽</h3><Terms doc={view.doc} />

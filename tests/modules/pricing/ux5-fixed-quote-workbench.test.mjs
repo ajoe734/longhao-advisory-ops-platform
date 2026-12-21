@@ -191,6 +191,54 @@ test("preview and acceptance have separate projections, permissions and version 
   assert.ok(ui.calls.every(c => c.cache === "no-store" && !c.body && !c.headers["idempotency-key"]));
 });
 
+test("unavailable preview without an original locator still permits manual acceptance checks", async t => {
+  const viewed = [];
+  const unavailable = () => problem(409, "QUOTE_PREVIEW_UNAVAILABLE");
+  const acceptance = accepted => Response.json({ quote_id: id, version: head.version, accepted },
+    { headers: { ETag: head.etag } });
+  const ui = await mount(t, operator, unavailable, acceptance(true), unavailable, acceptance(false));
+  await ui.render(operator, { onViewApplication: key => viewed.push(key) });
+  for (const valid of [true, false]) {
+    await ui.click("預覽對客報價");
+    assert.ok(!ui.button("查詢原筆") && !ui.button("讀取最新報價") && !ui.button("查看申辦"));
+    assert.equal(ui.calls.at(-1).path, url + "/preview");
+    assert.ok(ui.button("重查接受證據"));
+    assert.match(ui.text(), /目前無法預覽/);
+    assert.doesNotMatch(ui.text(), /衝突|PROVIDER_PRIVATE|同版接受證據有效/);
+    await ui.click("重查接受證據");
+    assert.equal(!!ui.button("查看申辦"), valid);
+    assert.equal(ui.calls.at(-1).headers["if-match"], head.etag);
+  }
+  assert.deepEqual(viewed, []);
+  assert.deepEqual(ui.paths(), Array(2).fill(["GET " + url + "/preview", "GET " + url + "/acceptance"]).flat());
+});
+
+test("unavailable preview never grants acceptance checks to preview-only or service identities", async t => {
+  const source = { ...operator, allowed_actions: ["preview_quote"] };
+  const ui = await mount(t, source, problem(409, "QUOTE_PREVIEW_UNAVAILABLE"));
+  await ui.click("預覽對客報價");
+  assert.ok(!ui.button("重查接受證據") && !ui.button("查看申辦"));
+  await ui.render({ ...operator, actor_type: "service" });
+  assert.ok(!ui.button("預覽對客報價") && !ui.button("重查接受證據"));
+  assert.deepEqual(ui.paths(), ["GET " + url + "/preview"]);
+});
+
+for (const [action, status, code] of [
+  ["預覽對客報價", 403, "QUOTE_ACCESS_DENIED"],
+  ["預覽對客報價", 409, "QUOTE_DECISION_INVALID"],
+  ["重查接受證據", 409, "QUOTE_PREVIEW_UNAVAILABLE"],
+  ["重查接受證據", 412, "STALE_AGGREGATE_VERSION"],
+]) {
+  test(`operator ${action} ${status} ${code} still blocks both queries`, async t => {
+    const ui = await mount(t, operator, problem(status, code));
+    await ui.render(operator, { onViewApplication: assert.fail });
+    await ui.click(action);
+    assert.match(ui.text(), status === 403 ? /無權/ : /衝突/);
+    assert.ok(!ui.button("重查接受證據") && !ui.button("預覽對客報價") && !ui.button("查看申辦"));
+    assert.deepEqual(ui.paths(), ["GET " + url + (action === "預覽對客報價" ? "/preview" : "/acceptance")]);
+  });
+}
+
 test("authority must match the exact original, role and version before POST", async t => {
   const ui = await mount(t, checker, ...Array.from({ length: 9 }, () => internal()));
   for (const bad of [
@@ -446,20 +494,33 @@ test("actual HTTP: return → revision → independent approval → preview → 
   assert.equal(accepted.version, 7);
   assert.ok(!ui.button("查看申辦"));
   await present("ops", { ...operator, current: accepted });
-  await send("重查接受證據", 200, 7, 8);
+  const unavailable = await send("預覽對客報價", 409, 7, 8);
+  assert.equal(unavailable.code, "QUOTE_PREVIEW_UNAVAILABLE");
+  assert.ok(!ui.button("讀取最新報價") && !ui.button("查看申辦"));
+  await ui.click("查詢原筆");
+  assert.deepEqual(located, [quote_id, quote_id, quote_id]);
+  await present("ops", { ...operator, current: accepted });
+  assert.ok(!ui.button("查看申辦"));
+  assert.equal((await send("重查接受證據", 200, 7, 8)).accepted, true);
   assert.match(ui.text(), /同版接受證據有效，待 UC-04 重驗/);
   await ui.click("查看申辦");
   assert.deepEqual(viewed, [quote_id]);
   expired = true;
-  await send("重查接受證據", 200, 7, 8);
+  assert.equal((await send("重查接受證據", 200, 7, 8)).accepted, false);
   assert.ok(!ui.button("查看申辦"));
   assert.match(ui.text(), /沒有有效/);
+  assert.deepEqual(viewed, [quote_id]);
   await receipt(accepted, "rejected");
   await send("核對並登錄回執", 409, 7, 8);
   assert.match(ui.text(), /重新檢視/);
   const posts = calls.filter(c => c.method === "POST");
-  assert.equal(calls.length, 16);
-  assert.ok(calls.every(c => c.path.startsWith("/api/v1/pricing/quotes/" + quote_id)));
+  const gets = calls.filter(c => c.method === "GET");
+  const base = "/api/v1/pricing/quotes/" + quote_id;
+  assert.equal(calls.length, 17);
+  assert.ok(calls.every(c => c.path.startsWith(base)));
+  assert.deepEqual(gets.map(c => c.path.slice(base.length)), ["", "", "", "/preview", "", "/preview", "/acceptance", "/acceptance"]);
+  assert.deepEqual(gets.map(c => c.headers["if-match"]), [undefined, undefined, undefined, undefined, undefined, undefined, '"7"', '"7"']);
+  assert.ok(gets.every(c => !c.body && !c.headers["idempotency-key"]));
   assert.deepEqual(posts.map(c => c.headers["if-match"]), ['"0"', '"1"', '"2"', '"3"', '"4"', '"5"', '"5"', '"6"', '"7"']);
   assert.equal(new Set(posts.map(c => c.headers["idempotency-key"])).size, 9);
   assert.deepEqual(posts.map(c => JSON.parse(c.body)), [
