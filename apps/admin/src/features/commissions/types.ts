@@ -153,3 +153,45 @@ export type ViewState<T> =
   | { kind: "processing"; value?: T; receiptId: string }
   | { kind: "error"; problem: ApiProblem }
   | { kind: "ready"; value: T; message?: string };
+
+export interface ComparisonRequest {
+  policy_id: string;
+  compare_policy_id: string;
+  period_start: string;
+  period_end: string;
+  revenue_cutoff_at: string;
+  recognition_ids: string[];
+}
+
+export interface ComparisonSide extends Omit<CommissionPreview, "preview_id"> {
+  policy_version: number;
+  resource_version: number;
+  policy_sha256: string;
+  effective_from: string;
+  effective_until: string | null;
+  state: PolicyState;
+  basis_sha256: string;
+}
+
+export interface PolicyComparison {
+  preview_id: string;
+  live_payable: false;
+  basis_sha256: string;
+  snapshot: {
+    period_start: string;
+    period_end: string;
+    revenue_cutoff_at: string;
+    rows: Array<Pick<CommissionLineSnapshot, "recognition_id" | "contract_id" | "customer_id" | "basis" |
+      "marketing_attribution_id" | "salesperson_id" | "conversion_id"> & {
+      occurred_at: string;
+      current_owner_id: string | null;
+      customer_year: number;
+      continuous_auto_renew: boolean;
+      conversion_approved: boolean | null;
+    }>;
+  };
+  a: ComparisonSide;
+  b: ComparisonSide;
+  delta: Money;
+  split_delta: Pick<CommissionLineSnapshot, "marketing_award" | "sales_award" | "company_retained">;
+}

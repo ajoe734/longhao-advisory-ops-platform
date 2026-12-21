@@ -3,6 +3,8 @@ import type {
   CommissionAdjustment,
   CommissionPolicy,
   CommissionPreview,
+  ComparisonRequest,
+  PolicyComparison,
   CommissionRun,
   CommissionEntry,
   Page,
@@ -22,6 +24,7 @@ export interface Versioned<T> {
 }
 
 export interface M12Api {
+  comparePolicies?(body: ComparisonRequest, key: string): Promise<PolicyComparison>;
   createCommissionPolicy(body: Record<string, unknown>, key: string): Promise<Versioned<CommissionPolicy>>;
   approveCommissionPolicy(policyId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<CommissionPolicy>>;
   previewCommissions(body: Record<string, unknown>, key: string): Promise<Versioned<CommissionPreview>>;
@@ -44,6 +47,10 @@ export class FetchM12Api implements M12Api {
   }
   approveCommissionPolicy(policyId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<CommissionPolicy>("POST", `/commissions/policies/${encodeURIComponent(policyId)}/approval`, body, key, etag);
+  }
+  async comparePolicies(body: ComparisonRequest, key: string) {
+    const result = await this.command<PolicyComparison>("POST", "/commissions/previews", { ...body }, key, undefined, 201);
+    return result.value;
   }
   previewCommissions(body: Record<string, unknown>, key: string) {
     return this.command<CommissionPreview>("POST", "/commissions/previews", body, key);
@@ -88,12 +95,14 @@ export class FetchM12Api implements M12Api {
     return { value: await this.read<T>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
   }
 
-  private async command<T>(method: string, path: string, body: Record<string, unknown>, key: string, etag?: string): Promise<Versioned<T>> {
+  private async command<T>(method: string, path: string, body: Record<string, unknown>, key: string, etag?: string, expectedStatus?: number): Promise<Versioned<T>> {
     const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": key };
     if (etag) headers["If-Match"] = etag;
     const response = await this.fetcher(`${this.baseUrl}${path}`, { method, headers, body: JSON.stringify(body), credentials: "same-origin" });
+    const value = await this.read<T>(response);
+    if (expectedStatus && response.status !== expectedStatus) throw new Error("unexpected comparison status");
     return {
-      value: await this.read<T>(response),
+      value,
       etag: response.headers.get("ETag") ?? "",
       replayed: response.headers.get("Idempotency-Replayed") === "true",
     };
