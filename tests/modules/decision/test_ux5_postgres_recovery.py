@@ -29,7 +29,7 @@ from modules.decision.postgres_repository import (  # noqa: E402
     DecisionPersistenceUnavailable, PostgresDecisionRepository,
 )
 from modules.decision.repository import SQLiteDecisionRepository  # noqa: E402
-from modules.decision.service import DecisionCase, DecisionInbox  # noqa: E402
+from modules.decision.service import DecisionInbox  # noqa: E402
 from modules.decision.source_authority import SourceCondition  # noqa: E402
 from modules.pantheon_intake.domain import canonical_hash, wire_time  # noqa: E402
 
@@ -192,10 +192,69 @@ def test_schema_force_rls_and_tenant_isolation_policy(cluster):
         assert policies[0] == 3
 
 
-def test_wrong_module_role_is_rejected_before_any_query(pg):
+def test_wrong_module_and_privileged_logins_are_rejected(pg):
     wrong_dsn = make_conninfo(pg.dsn, user="wrong_module")
     with pytest.raises(RuntimeError):
         _repository(wrong_dsn, pg.tenant)
+    with pytest.raises(RuntimeError):
+        _repository(pg.db.info.dsn, pg.tenant)
+
+
+def test_nonprivileged_role_sees_only_its_tenant_and_rejects_foreign_write(pg):
+    inbox, repository = _inbox(pg.dsn, TENANT)
+    other, other_repository = _inbox(pg.dsn, OTHER)
+    event = _event(TENANT, _model_source(TENANT))
+    accepted, _ = inbox.ingest(TENANT, ADAPTER_ACTOR, event, "ingest:shared", str(uuid4()))
+    principal = Principal(UUID(ANALYST), UUID(TENANT), "analyst", frozenset({"analyst"}))
+    inbox.act(principal, accepted["decision_case_id"], {"action": "take", "reason": "接手"},
+              1, "action:shared", str(uuid4()))
+    _quarantine_member(inbox, TENANT)
+    assert not other_repository.has_event(OTHER, event["event_id"])
+    with pytest.raises(DecisionPersistenceUnavailable):
+        other_repository.has_event(TENANT, event["event_id"])
+    foreign, duplicate = other.ingest(OTHER, ADAPTER_ACTOR, event, "ingest:shared", str(uuid4()))
+    assert not duplicate and foreign["decision_case_id"] != accepted["decision_case_id"]
+    assert list(repository.snapshot().cases) == [accepted["decision_case_id"]]
+    assert list(other_repository.snapshot().cases) == [foreign["decision_case_id"]]
+
+    # No WHERE tenant_id here. Exercise the policies independently of Python filters.
+    with psycopg.connect(pg.dsn) as db:
+        db.execute("SET LOCAL ROLE longhao_m05")
+        assert db.execute("SELECT session_user, current_user, rolsuper, rolbypassrls "
+                          "FROM pg_roles WHERE rolname=session_user").fetchone() == (
+                              "fixture_m05", "longhao_m05", False, False)
+        for tenant, case_id, counts in [(OTHER, foreign["decision_case_id"], (0, 0, 1, 1)),
+                                        (TENANT, accepted["decision_case_id"], (1, 1, 3, 2))]:
+            db.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+            assert db.execute("SELECT id FROM research.decision_case").fetchall() == [(UUID(case_id),)]
+            assert db.execute("""
+                SELECT (SELECT count(*) FROM research.decision_source_quarantine),
+                       (SELECT count(*) FROM research.decision_action_response),
+                       (SELECT count(*) FROM core.idempotency_record),
+                       (SELECT count(*) FROM core.outbox)
+            """).fetchone() == counts
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), db.transaction():
+            db.execute("UPDATE research.decision_source_quarantine SET tenant_id=%s", (OTHER,))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), db.transaction():
+            db.execute("UPDATE research.decision_action_response SET response=response")
+    assert len(repository.snapshot().source_quarantine) == 1
+    assert not other_repository.snapshot().source_quarantine
+
+
+def test_revoked_membership_fails_closed_on_live_repository(pg):
+    inbox, repository = _inbox(pg.dsn, pg.tenant)
+    event = _event(pg.tenant, _model_source(pg.tenant))
+    pg.db.execute("REVOKE longhao_m05 FROM fixture_m05")
+    try:
+        with pytest.raises(DecisionPersistenceUnavailable):
+            repository.has_event(pg.tenant, event["event_id"])
+        with pytest.raises(DecisionPersistenceUnavailable):
+            inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:revoked", str(uuid4()))
+        assert _counts(pg) == (0, 0, 0, 0, 0)
+    finally:
+        pg.db.execute("GRANT longhao_m05 TO fixture_m05")
+    assert not inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:revoked", str(uuid4()))[1]
+    assert _counts(pg) == (1, 1, 0, 1, 1)
 
 
 def test_revoked_privilege_is_rejected_without_fallback(pg):
@@ -277,48 +336,149 @@ def test_ingest_and_act_through_real_tables(pg):
         principal, accepted["decision_case_id"], {"action": "take", "reason": "接手"}, 1, "action:1", str(uuid4()),
     )
     assert replay_flag and replay_value == value
+    assert _counts(pg) == (1, 2, 1, 2, 2)
+
+
+def _quarantine_member(inbox, tenant):
+    event = _event(tenant, _model_source(tenant))
+    event.update(
+        portfolio={"kind": "member", "portfolio_ref": "MEMBER-01", "agent_ref": "TEST-01",
+                   "agent_ref_version": "1", "owner_ref": str(uuid4()), "pool_ref": None},
+        executed_at=None,
+    )
+    del event["payload_sha256"]
+    event["payload_sha256"] = canonical_hash(event)
+    with pytest.raises(PlatformError) as caught:
+        inbox.ingest(tenant, MEMBER_ADAPTER_ACTOR, event, "ingest:member", str(uuid4()))
+    assert caught.value.code == "DECISION_MEMBER_BINDING_MISSING"
+    return tenant, event["event_id"], event["payload_sha256"]
+
+
+def _receive(dsn, tenant, original):
+    inbox, _ = _inbox(dsn, tenant)
+    accepted, _ = inbox.ingest(tenant, ADAPTER_ACTOR, original, "ingest:original", str(uuid4()))
+    return os.getpid(), accepted["decision_case_id"], _quarantine_member(inbox, tenant)
+
+
+def _conflict(dsn, tenant, resend):
+    inbox, _ = _inbox(dsn, tenant)
+    with pytest.raises(PlatformError) as caught:
+        inbox.ingest(tenant, ADAPTER_ACTOR, resend, "ingest:resend", str(uuid4()))
+    assert caught.value.code == "DECISION_HASH_CONFLICT"
+    return os.getpid()
+
+
+def _read_after_restart(dsn, tenant):
+    return os.getpid(), _repository(dsn, tenant).snapshot()
 
 
 def test_cross_process_read_preserves_case_version_conflict_and_quarantine(pg):
-    event_id = str(uuid4())
-    ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(1, mp_context=ctx) as pool:
-        case_id = pool.submit(_subprocess_ingest, pg.dsn, pg.tenant, event_id, "8").result()
-        code = pool.submit(_subprocess_conflicting_ingest, pg.dsn, pg.tenant, event_id).result()
-        assert code == "DECISION_HASH_CONFLICT"
-        version, conflict_count, state = pool.submit(_subprocess_read, pg.dsn, pg.tenant, case_id).result()
-    assert (version, conflict_count, state) == (2, 1, "received")
-    # A third, independent instance (this test process) must see the exact same thing.
-    _, repository = _inbox(pg.dsn, pg.tenant)
-    case = repository.snapshot().cases[case_id]
-    assert case.version == 2 and len(case.conflicts) == 1 and case.state == "received"
+    original = _event(pg.tenant, _model_source(pg.tenant))
+    resend = _event(pg.tenant, _model_source(pg.tenant), event_id=original["event_id"], weight="9")
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"), max_tasks_per_child=1) as pool:
+        first, case_id, key = pool.submit(_receive, pg.dsn, pg.tenant, original).result()
+        second = pool.submit(_conflict, pg.dsn, pg.tenant, resend).result()
+        third, store = pool.submit(_read_after_restart, pg.dsn, pg.tenant).result()
+    assert len({first, second, third, os.getpid()}) == 4
+    assert store == _repository(pg.dsn, pg.tenant).snapshot()
+    case = store.cases[case_id]
+    assert case.event == original and case.version == 2 and case.state == "received"
     (row,) = case.conflicts.values()
-    assert row["resolved_at"] is None and row["query_reason"] == "DECISION_SOURCE_NOT_FOUND"
+    assert row["event"] == resend and row["resolved_at"] is None and row["queried_at"]
+    assert row["query_reason"] == "DECISION_SOURCE_NOT_FOUND" and row["query_state"] == "not_found"
+    quarantine = store.source_quarantine[key]
+    assert quarantine["reason_code"] == "DECISION_MEMBER_BINDING_MISSING" and quarantine["resolved_at"] is None
+    assert len(store.cases) == 1 and len(store.ingest_keys) == 3 and len(store.outbox) == 2
+    assert pg.db.execute("SELECT count(*) FROM core.audit_event").fetchone() == (3,)
 
 
-def test_transaction_fault_rolls_back_case_and_audit_together(pg):
+def test_source_withdrawal_keeps_prior_block_and_original_event(pg):
+    inbox, _ = _inbox(pg.dsn, pg.tenant)
+    event = _event(pg.tenant, _model_source(pg.tenant))
+    accepted, _ = inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:notice", str(uuid4()))
+    case_id = accepted["decision_case_id"]
+    principal = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
+    withdrawn_at = utc_now()
+
+    class Authority(_NullAuthority):
+        unavailable = True
+
+        def condition(self, key):
+            if self.unavailable:
+                raise TimeoutError
+            return SourceCondition(key, "withdrawn", 7, withdrawn_at)
+
+    authority = Authority()
+    inbox.intake.source_authority = authority
+    for version, code in [(1, "DECISION_SOURCE_QUERY_UNKNOWN"), (2, "DECISION_SOURCE_WITHDRAWN")]:
+        with pytest.raises(PlatformError) as caught:
+            inbox.act(principal, case_id, {"action": "take", "reason": "接手"}, version, f"take:key{version}", str(uuid4()))
+        assert caught.value.code == code
+        authority.unavailable = False
+    restarted, repo = _inbox(pg.dsn, pg.tenant)
+    case = restarted.get_case(principal, case_id)
+    assert case["event"] == event and case["version"] == 3
+    assert case["state"] == "source_withdrawn" and case["allowed_actions"] == []
+    assert case["source_block"]["source_version"] == 7 and case["source_block"]["source_time"] == wire_time(withdrawn_at)
+    assert [row["reason_code"] for row in case["source_history"]] == ["DECISION_SOURCE_QUERY_UNKNOWN"]
+    assert len(repo.snapshot().outbox) == 3 and not repo.snapshot().receipts
+
+
+def _counts(pg):
+    # Audit is INSERT-only for M05. Observe committed rows via the fixture admin.
+    return pg.db.execute("""
+        SELECT (SELECT count(*) FROM research.decision_case),
+               (SELECT count(*) FROM core.idempotency_record),
+               (SELECT count(*) FROM research.decision_action_response),
+               (SELECT count(*) FROM core.audit_event),
+               (SELECT count(*) FROM core.outbox)
+    """).fetchone()
+
+
+def test_transaction_fault_rolls_back_at_commit_and_allows_same_key_retry(pg):
     inbox, repository = _inbox(pg.dsn, pg.tenant)
-    source = _model_source(pg.tenant)
-    event = _event(pg.tenant, source)
-    inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:ok", str(uuid4()))
-    before = repository.snapshot()
+    event = _event(pg.tenant, _model_source(pg.tenant))
+    principal = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
+    # A deferred trigger runs after the real outbox INSERT, during COMMIT.
+    # Sequence advances survive transaction rollback and prove we reached it.
+    pg.db.execute("""
+        CREATE SEQUENCE research.fault_reached;
+        GRANT USAGE ON SEQUENCE research.fault_reached TO longhao_m05;
+        CREATE FUNCTION research.fail_outbox() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM nextval('research.fault_reached');
+            RAISE EXCEPTION 'injected commit failure';
+        END $$;
+        CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON core.outbox
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION research.fail_outbox();
+    """)
 
-    def fault(store):
-        now = utc_now()
-        reused_event_id = next(iter(store.events))[1]
-        store.cases["11111111-1111-1111-1111-111111111111"] = DecisionCase(
-            "11111111-1111-1111-1111-111111111111", source, {**event, "event_id": reused_event_id}, [], now, now,
-        )
-        store.audit_events.append({
-            "id": str(uuid4()), "tenant_id": pg.tenant, "decision_case_id": "11111111-1111-1111-1111-111111111111",
-            "event_id": reused_event_id, "action": "receive", "actor_id": ADAPTER_ACTOR,
-            "actor_role": "pantheon_adapter", "correlation_id": str(uuid4()), "recorded_at": wire_time(now),
-            "version": 1, "reason_code": None, "target_payload_sha256": None,
-        })
+    def ingest():
+        return inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:fault", str(uuid4()))
 
     with pytest.raises(DecisionPersistenceUnavailable):
-        repository.atomic(fault)
+        ingest()
+    assert pg.db.execute("SELECT last_value, is_called FROM research.fault_reached").fetchone() == (1, True)
+    assert _counts(pg) == (0, 0, 0, 0, 0)
+    pg.db.execute("ALTER TABLE core.outbox DISABLE TRIGGER fail_commit")
+    accepted, duplicate = ingest()
+    assert not duplicate and _counts(pg) == (1, 1, 0, 1, 1)
+    before = repository.snapshot()
+
+    def act():
+        return inbox.act(principal, accepted["decision_case_id"], {"action": "take", "reason": "接手"},
+                         1, "action:fault", str(uuid4()))
+
+    pg.db.execute("ALTER TABLE core.outbox ENABLE TRIGGER fail_commit")
+    with pytest.raises(DecisionPersistenceUnavailable):
+        act()
+    assert pg.db.execute("SELECT last_value FROM research.fault_reached").fetchone() == (2,)
+    assert _counts(pg) == (1, 1, 0, 1, 1)
     assert repository.snapshot() == before
+    pg.db.execute("DROP TRIGGER fail_commit ON core.outbox")
+    value, replayed = act()
+    assert not replayed and value["version"] == 2 and _counts(pg) == (1, 2, 1, 2, 2)
+    assert act() == (value, True) and _counts(pg) == (1, 2, 1, 2, 2)
 
 
 def test_concurrent_same_key_and_body_has_one_side_effect_and_replays(pg):
@@ -343,6 +503,7 @@ def test_concurrent_same_key_and_body_has_one_side_effect_and_replays(pg):
     assert replayed_flags == [False, True]
     _, repository = _inbox(pg.dsn, pg.tenant)
     assert repository.snapshot().cases[case_id].version == 2
+    assert _counts(pg) == (1, 2, 1, 2, 2)
 
 
 def test_concurrent_same_key_different_body_rejects_the_mismatch(pg):
@@ -368,6 +529,7 @@ def test_concurrent_same_key_different_body_rejects_the_mismatch(pg):
     assert outcomes.count("DECISION_IDEMPOTENCY_CONFLICT") == 1 and outcomes.count("ok") == 1
     _, repository = _inbox(pg.dsn, pg.tenant)
     assert repository.snapshot().cases[case_id].version == 2
+    assert _counts(pg) == (1, 2, 1, 2, 2)
 
 
 def test_concurrent_same_version_different_keys_one_stale(pg):
@@ -398,28 +560,4 @@ def test_concurrent_same_version_different_keys_one_stale(pg):
     assert outcomes.count("DECISION_VERSION_STALE") == 1 and outcomes.count("ok") == 1
     _, repository = _inbox(pg.dsn, pg.tenant)
     assert repository.snapshot().cases[case_id].version == 3
-
-
-def _subprocess_ingest(dsn: str, tenant: str, event_id: str, weight: str) -> str:
-    inbox, _ = _inbox(dsn, tenant)
-    source = _model_source(tenant)
-    event = _event(tenant, source, event_id=event_id, weight=weight)
-    accepted, _ = inbox.ingest(tenant, ADAPTER_ACTOR, event, f"ingest:{event_id}", str(uuid4()))
-    return accepted["decision_case_id"]
-
-
-def _subprocess_conflicting_ingest(dsn: str, tenant: str, event_id: str) -> str:
-    inbox, _ = _inbox(dsn, tenant)
-    source = _model_source(tenant)
-    event = _event(tenant, source, event_id=event_id, weight="9")
-    try:
-        inbox.ingest(tenant, ADAPTER_ACTOR, event, f"ingest-conflict:{event_id}", str(uuid4()))
-    except PlatformError as exc:
-        return exc.code
-    return "NO_ERROR_RAISED"
-
-
-def _subprocess_read(dsn: str, tenant: str, case_id: str) -> tuple[int, int, str]:
-    _, repository = _inbox(dsn, tenant)
-    case = repository.snapshot().cases[case_id]
-    return case.version, len(case.conflicts), case.state
+    assert _counts(pg) == (1, 3, 2, 3, 3)
