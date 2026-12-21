@@ -1,0 +1,77 @@
+"""Opt-in M02 wiring. The host supplies the live ports before creating the app."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from threading import Lock
+
+from fastapi import APIRouter
+
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.types import PlatformError, utc_now
+
+from .assessment_http import create_assessment_router
+from .assessment_service import AssessmentAuthority, AssessmentService, AssessmentSource
+from .commands import QuoteAuthority, QuoteCommands
+from .http import create_quote_router
+from .repository import QuoteRepository
+
+
+_COMPOSITION_LOCK = Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class PricingServices:
+    quotes: QuoteCommands
+    assessments: AssessmentService
+
+
+def _require(port: object, code: str, *methods: str) -> None:
+    if isinstance(port, type) or not all(callable(getattr(port, name, None)) for name in methods):
+        raise PlatformError(503, code)
+
+
+def compose_pricing(
+    runtime: PlatformRuntime, *, quote_authority: QuoteAuthority, quote_repository: QuoteRepository,
+    assessment_authority: AssessmentAuthority, assessment_source: AssessmentSource,
+    clock: Callable[[], datetime] = utc_now,
+) -> PricingServices:
+    """Install both sets of routes once. Never probe sources or select storage at startup."""
+    if not isinstance(runtime, PlatformRuntime) or not callable(clock):
+        raise PlatformError(500, "PRICING_CONFIGURATION_INVALID")
+    auth = getattr(runtime, "authenticator", None)
+    _require(auth, "PRICING_AUTHENTICATOR_UNAVAILABLE", "authenticate")
+    _require(quote_authority, "QUOTE_AUTHORITY_UNAVAILABLE", "scope", "fixed_terms", "current_policy",
+             "verified_review", "verified_receipt")
+    _require(quote_repository, "QUOTE_PERSISTENCE_UNAVAILABLE", "read", "write")
+    _require(assessment_authority, "ASSESSMENT_AUTHORITY_UNAVAILABLE", "current")
+    _require(assessment_source, "ASSESSMENT_AUTHORITY_UNAVAILABLE", "load")
+
+    services = PricingServices(
+        QuoteCommands(quote_repository, quote_authority, clock=clock),
+        AssessmentService(assessment_authority, assessment_source),
+    )
+    quotes = create_quote_router(auth, services.quotes)
+    assessments = create_assessment_router(auth, services.assessments)
+    router = APIRouter()
+    router.include_router(quotes)
+    router.include_router(assessments)
+
+    # PlatformRuntime only detects identical router objects. Reserve the runtime
+    # before calling the host so concurrent or recursive installs cannot win twice.
+    with _COMPOSITION_LOCK:
+        if hasattr(runtime, "_pricing_router") or any(
+            getattr(existing, "prefix", None) in (quotes.prefix, assessments.prefix) for existing in runtime.routers
+        ):
+            raise PlatformError(500, "PRICING_ALREADY_CONFIGURED")
+        runtime._pricing_router = router
+    try:
+        runtime.include_router(router)
+    except BaseException:
+        with _COMPOSITION_LOCK:
+            if router in runtime.routers:
+                runtime.routers.remove(router)
+            del runtime._pricing_router
+        raise
+    return services
