@@ -73,11 +73,92 @@ def transcript():
         assert sum(row.action == "m01.list_legendflow_registrations" for row in reads) == 2 * len(READERS)
         after.audit_events = before.audit_events
         assert after == before
+        detail_path = f"{LIST}/{rid}"
+        body = {"requested_fields": ["answers_version"], "reason_code": "請回網站核對問卷日期"}
+        posted = client.post(detail_path + "/correction-requests", json=body, headers={
+            **auth(OPERATOR), "If-Match": '"1"', "Idempotency-Key": str(uuid4()),
+        })
+        assert posted.status_code == 202
+        correction = posted.json()
+        assert correction["state"] == "queued"
+        recovered = client.get(detail_path, headers={**auth(OPERATOR), "X-Include-Open-Corrections": "true"}).json()
+        original, = recovered["open_corrections"]
+        assert original["request"]["id"] == correction["id"] and original["request"]["provider_reference"]
+        assert original["original_registration_version"] == 1 and not recovered["allowed_actions"]
+        for actor in READERS:
+            reopened = client.get(WORK, headers=auth(actor)).json()
+            item, = [item for item in reopened["items"] if rid in item["open_path"]]
+            assert ("未結更正" in item["reason"]) == (actor == OPERATOR)
+            assert correction["id"] not in str(reopened) and body["reason_code"] not in str(reopened)
+            if actor == OPERATOR:
+                records[actor].update(body=body, correction=correction, recovered=recovered, reopened=reopened)
+        state = repo.snapshot()
+        assert len(state.correction_requests) == len(state.jobs) == 1
+        assert list(world.service("M01", "correction_adapter").requests) == [correction["id"]]
         return records
 
 
 def test_work_to_original_by_role_and_replay():
     transcript()
+
+
+def test_work_snapshot_restarts_on_change_and_discards_rows_on_revocation(monkeypatch):
+    runtime = PlatformRuntime.bootstrap()
+    world = existing_world(runtime)
+    service = world.service("M01", "service")
+    issuer = runtime.base_authenticator
+    issuer._principals = issuer._principals.copy()
+    token = auth(OPERATOR)["Authorization"]
+    principal = issuer._principals[token]
+    app = create_app(runtime)
+    with TestClient(app) as client:
+        proof, customer = setup_customer(runtime, client)
+        first, second = str(uuid4()), str(uuid4())
+        receive(client, proof, customer, first)
+        receive(client, proof, customer, second, state="sync_failed")
+        # Shorten the real page, then change the source between authorized
+        # reads. The service still signs, validates and compares every cursor.
+        original = service.list_legendflow_registrations
+        cursors = []
+
+        def paged(context, **kwargs):
+            cursors.append(kwargs.get("cursor"))
+            kwargs["limit"] = 1
+            result = original(context, **kwargs)
+            if len(cursors) == 1:
+                service.receive_legendflow_registration(
+                    adapter, _registration(first, 2, "unsubmitted", proof_ref=proof, customer_id=customer),
+                    idempotency_key=str(uuid4()),
+                )
+            elif len(cursors) == 5:
+                issuer._principals[token] = replace(principal, roles=frozenset({"sales"}))
+            return result
+
+        from modules.customer_identity_application.domain import ActorContext
+        adapter = ActorContext(world.tenant_id, str(uuid4()), frozenset({"legendflow_adapter"}), principal_type="service")
+        monkeypatch.setattr(service, "list_legendflow_registrations", paged)
+        response = client.get(WORK, headers=auth(OPERATOR))
+        assert response.status_code == 200, response.text
+        assert [bool(c) for c in cursors] == [False, True, False, True]
+        work = {row["work_item_id"]: row for row in response.json()["items"]}
+        assert work[f"registration:{first}"]["open_path"].endswith("&version=2")
+        assert work[f"registration:{second}"]["status"] == "blocked"
+        for actor in (OPERATOR, "sales"):
+            denied = client.get(WORK, headers=auth(actor))
+            assert denied.status_code == 200 and first not in denied.text and second not in denied.text
+        issuer._principals[token] = replace(principal, tenant_id=uuid4())
+        foreign = client.get(WORK, headers=auth(OPERATOR))
+        assert foreign.status_code == 200 and customer not in foreign.text
+        issuer._principals[token] = principal
+        repo = world.modules["M01"].repository
+        saved = repo.snapshot()
+        damaged = repo.snapshot()
+        del damaged.registrations[world.tenant_id, first, 2]
+        repo.replace_for_test(damaged)
+        failed = client.get(WORK, headers=auth(OPERATOR))
+        assert failed.status_code == 503 and "items" not in failed.json() and failed.json()["retryable"]
+        repo.replace_for_test(saved)
+        assert first in client.get(WORK, headers=auth(OPERATOR)).text
 
 
 if __name__ == "__main__":
