@@ -1,5 +1,7 @@
 # UX5-COMPLIANCE-DEV-12｜UC-18 命令持久化與查原驗證
 
+> 本文保留 DEV-12 歷史結果。DEV-13 起只套用[編號 migration](../../../database/migrations/0006_compliance.sql)，測試不再追加提案或表權限。重現與現行命令見同目錄 ux5-compliance-migration.md。
+
 本增量接回 [UX5-COMPLIANCE](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md) W01 素材修訂與核決、W02 使用證據、W03 撤回與政策演進、W04 政策看板。涵蓋 S18.1–S18.3 的既有後端及查原呼叫端。未變更母卡、其候選、前端、外部專案或正式設定。
 
 ## 基準與歸屬
@@ -19,7 +21,7 @@
 | 撤權、跨人、跨租戶、獨立核決 | 同一 scope 查 core.actor，取鎖後重核 People，拒絕稽核另記。清單不需額外讀取 core.audit_event | H 的 test_postgres_current_authority_and_isolation 核對同租戶換人查原、同鍵不同人、他租戶同人與游標隔離、素材和政策自核拒絕、撤回角色、停用及 People 調職。普通 M14 連線驗 RLS、無修改權，拒絕特權、錯模組、解除 FORCE。D、E 另覆蓋合成授權。 |
 | 缺證和過期 | _prior 檢查完成、期限、定位、歷史及事件。原鍵查詢不分派命令 | H 的 test_postgres_expired_incomplete_and_missing_evidence 分別注入未完成、過期、遺失定位及缺歷史。最新版 v2 仍存在時查原須 unknown，重送不可重建，四表無增量。 |
 | 兩連線同鍵和同版 | _lock 先鎖原鍵，再鎖政策及素材 | H 的 test_postgres_competing_connections 等到兩個 backend 均在等待鎖。同鍵建案一筆提交一次重播，不同鍵同版送審為 200 與 412，只有贏家可查原，事件序號 1、2。 |
-| 四階段及提交失敗 | [persistence.sql](../../../database/proposals/ux-v5/compliance/persistence.sql) 和[儲存契約](../../../database/proposals/ux-v5/compliance/persistence-contract.md) | H 的 test_postgres_rollback_at_every_write_and_commit 依序在 audit、outbox、receipt、revision 和延遲提交注入錯誤，四表須全空且查原 unknown，移除故障後原鍵可首送。C、D 的 test_offline_proposal 只驗正式 0001–0005 加提案、四外鍵及 RLS 旗標。 |
+| 四階段及提交失敗 | DEV-12 當時的法遵提案（已移至正式 0006） 和[儲存契約](../../../database/proposals/ux-v5/compliance/persistence-contract.md) | H 的 test_postgres_rollback_at_every_write_and_commit 依序在 audit、outbox、receipt、revision 和延遲提交注入錯誤，四表須全空且查原 unknown，移除故障後原鍵可首送。C、D 的 test_offline_proposal 只驗正式 0001–0005 加提案、四外鍵及 RLS 旗標。 |
 | 指定獨審與 CI | GitHub bus 和 Claude2 核對候選 | H 與 reviewer 結論須核對同一候選。母卡 UI、真實權威附件、公司核定、正式 migration、部署、E2E-06/07 及外部驗收維持原責任。 |
 
 ## 可重跑命令
@@ -50,7 +52,7 @@ python3 -B scripts/validate_docs.py
 python3 -B scripts/check_public_repository.py
 git diff --check 7bafa35ee6af793308ed72f621426c6fdcfd80ba
 git diff --exit-code b6a3bac435b4e85e1229bdfe6bc53b32bdfa00f0 HEAD -- apps/api/src/modules/compliance \
-  database/proposals/ux-v5/compliance/persistence.sql
+  database/proposals/ux-v5/compliance/
 ```
 
 ## 實跑紀錄

@@ -1,6 +1,19 @@
--- UC-18 proposal after the platform migrations. The v4 normalized proposal is not required.
+-- UC-18. Apply once after 0005 under the migration runner's lock.
 BEGIN;
-CREATE SCHEMA IF NOT EXISTS compliance;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
+
+-- Both proposal generations used this schema. Never infer ownership or
+-- silently attach an empty ledger alongside existing evidence.
+DO $$
+BEGIN
+    IF to_regclass('aml.audit_link') IS NULL OR to_regnamespace('compliance') IS NOT NULL THEN
+        RAISE EXCEPTION '0006 requires a clean 0005 baseline without a compliance schema'
+            USING ERRCODE = '55000';
+    END IF;
+END $$;
+
+CREATE SCHEMA compliance;
 
 -- One append per command. Keep the domain state once and only the additional
 -- response fields needed to reproduce the original projection.
@@ -35,4 +48,9 @@ CREATE POLICY tenant_isolation ON compliance.command_revision
     WITH CHECK (tenant_id = core.current_tenant_id());
 CREATE TRIGGER immutable_command_revision BEFORE UPDATE OR DELETE ON compliance.command_revision
     FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
+
+REVOKE ALL ON SCHEMA compliance FROM PUBLIC;
+REVOKE ALL ON compliance.command_revision FROM PUBLIC;
+GRANT USAGE ON SCHEMA compliance TO longhao_m14;
+GRANT SELECT, INSERT ON compliance.command_revision TO longhao_m14;
 COMMIT;
