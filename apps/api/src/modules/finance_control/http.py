@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import sha256
 import inspect
 from time import perf_counter
 from typing import Any, Callable
 
-from .domain import ActorContext, DomainError, UnauthorizedError, ValidationError, new_id, parse_date
+from .domain import ActorContext, DomainError, FINANCE_OPERATOR, RefundIntent, UnauthorizedError, ValidationError, new_id, parse_date
 from .service import FinanceControlService, ServiceResponse
 from .telemetry import M14Telemetry
 
@@ -57,6 +58,7 @@ class M14Controller:
         path: dict[str, str] | None = None,
         query: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        wire_body: bytes | None = None,
     ) -> ApiResponse:
         body = body or {}
         path = path or {}
@@ -67,8 +69,17 @@ class M14Controller:
         try:
             if context is None:
                 raise UnauthorizedError("authentication is required")
-            response = self._dispatch(operation_id, context, body, path, query, headers, correlation_id)
+            response = self._dispatch(operation_id, context, body, path, query, headers, correlation_id, wire_body)
             response_headers = {"X-Correlation-Id": correlation_id}
+            if operation_id == "get_payment_trace" and FINANCE_OPERATOR in context.roles and context.principal_type == "staff":
+                response_headers["X-Refund-Intent-Scope"] = RefundIntent.scope(context, response.data["payment_id"])
+            if operation_id == "preview_refund" and "x-refund-intent-key" in headers:
+                command = RefundIntent.serialize(body, response.data["preview_sha256"])
+                response_headers["X-Refund-Intent-SHA256"] = sha256(command.encode("utf-8")).hexdigest()
+                response_headers["X-Refund-Intent-Scope"] = RefundIntent.scope(context, response.data["original_payment_id"])
+            if operation_id == "request_refund" and "x-refund-intent-sha256" in headers:
+                response_headers["X-Refund-Intent-SHA256"] = headers["x-refund-intent-sha256"]
+                response_headers["X-Refund-Intent-Scope"] = RefundIntent.scope(context, response.data["original_payment_id"])
             if response.etag:
                 response_headers["ETag"] = response.etag
             if operation_id in _IDEMPOTENT_REPLAY_OPS:
@@ -107,6 +118,7 @@ class M14Controller:
         query: dict[str, Any],
         headers: dict[str, str],
         correlation_id: str,
+        wire_body: bytes | None,
     ) -> ServiceResponse:
         key = headers.get("idempotency-key", "")
         version = self._if_match(headers.get("if-match"))
@@ -152,11 +164,16 @@ class M14Controller:
         if operation_id == "approve_revenue_run":
             return service.approve_revenue_run(context, path["run_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "preview_refund":
-            return service.preview_refund(context, body, idempotency_key=key, correlation_id=correlation_id)
+            return service.preview_refund(context, body, idempotency_key=key, correlation_id=correlation_id,
+                                          intent_key=headers.get("x-refund-intent-key"))
+        if operation_id == "get_refund_intent":
+            return service.get_refund_intent(context, path["payment_id"], key=headers.get("x-refund-intent-key", ""),
+                                             digest=headers.get("x-refund-intent-sha256", ""), correlation_id=correlation_id)
         if operation_id == "get_refund_impact":
             return service.get_refund_impact(context, path["refund_id"], correlation_id=correlation_id)
         if operation_id == "request_refund":
-            return service.request_refund(context, body, idempotency_key=key, correlation_id=correlation_id)
+            return service.request_refund(context, body, idempotency_key=key, correlation_id=correlation_id,
+                                          intent_digest=headers.get("x-refund-intent-sha256"), wire_body=wire_body)
         if operation_id == "list_refunds":
             return service.list_refunds(
                 context,
@@ -296,6 +313,13 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
 )
 
 
+# Local M14 addition pending catalog/RBAC promotion. Keep the published ROUTES
+# inventory separate and exercise the same authenticated runtime adapter.
+PROPOSED_ROUTES = (
+    ("GET", "/finance/payments/{payment_id}/refund-intent", "get_refund_intent"),
+)
+
+
 def create_fastapi_router(service: FinanceControlService, context_resolver: Callable[[Any], ActorContext]) -> Any:
     """Build the integration router without forcing FastAPI into this module's lockfile.
 
@@ -330,6 +354,7 @@ def create_fastapi_router(service: FinanceControlService, context_resolver: Call
                 path=dict(request.path_params),
                 query=dict(request.query_params),
                 headers=dict(request.headers),
+                wire_body=await request.body() if operation_id == "request_refund" else None,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 
@@ -337,6 +362,6 @@ def create_fastapi_router(service: FinanceControlService, context_resolver: Call
         endpoint.__annotations__ = {"request": Request, "return": JSONResponse}
         return endpoint
 
-    for method, path, operation_id in ROUTES:
+    for method, path, operation_id in ROUTES + PROPOSED_ROUTES:
         router.add_api_route(path, endpoint_for(operation_id, method), methods=[method], operation_id=operation_id)
     return router

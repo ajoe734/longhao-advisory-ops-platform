@@ -5,6 +5,7 @@ from longhao_platform.event_ordering import is_sequence_gap
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import json
 from typing import Any, Callable
 import re
 
@@ -42,6 +43,7 @@ from .domain import (
     REFUND_SERVICE,
     Refund,
     RefundAllocation,
+    RefundIntent,
     RevenueRecognition,
     RevenueRun,
     SERVICE_AGENT,
@@ -1047,20 +1049,111 @@ class FinanceControlService:
     # UC-M14-C: refunds and accounting integration
     # ======================================================================
 
-    def request_refund(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
-        return self._refund_request(context, body, idempotency_key=idempotency_key, correlation_id=correlation_id, preview=False)
+    def request_refund(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str,
+                       correlation_id: str | None = None, intent_digest: str | None = None,
+                       wire_body: bytes | None = None) -> ServiceResponse:
+        return self._refund_request(context, body, idempotency_key=idempotency_key, correlation_id=correlation_id,
+                                    preview=False, intent_digest=intent_digest, wire_body=wire_body)
 
-    def preview_refund(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
-        return self._refund_request(context, body, idempotency_key=idempotency_key, correlation_id=correlation_id, preview=True)
+    def preview_refund(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str,
+                       correlation_id: str | None = None, intent_key: str | None = None) -> ServiceResponse:
+        return self._refund_request(context, body, idempotency_key=idempotency_key, correlation_id=correlation_id,
+                                    preview=True, intent_key=intent_key)
+
+    def _intent_maker(self, context: ActorContext) -> None:
+        self._authorize(context, {FINANCE_OPERATOR})
+        if context.principal_type != "staff":
+            raise ForbiddenError("a refund maker is required")
+
+    @staticmethod
+    def _original_intent(state: StoreState, context: ActorContext, payment_id: str, key: str, digest: str) -> RefundIntent:
+        intent = state.refund_intents.get((context.tenant_id, key))
+        if (not intent or intent.tenant_id != context.tenant_id or intent.actor_id != context.actor_id
+                or intent.payment_id != payment_id or intent.key != key or intent.digest != digest
+                or (context.tenant_id, payment_id) not in state.payments):
+            raise NotFoundError("refund intent unavailable")
+        return intent
+
+    @staticmethod
+    def _matches_refund(intent: RefundIntent, command: dict[str, Any], refund: Refund, receipt: IdempotencyReceipt) -> bool:
+        # Approval changes the version, status and permitted actions. Compare
+        # only the original maker's immutable terms against the 201 snapshot.
+        original = receipt.response_value
+        current = refund.to_api([])
+        fields = ("id", "tenant_id", "prepared_by", "original_payment_id", "customer_id",
+                  "contract_id", "requested_amount", "allocations")
+        return (
+            isinstance(original, dict) and all(original.get(field) == current[field] for field in fields)
+            and refund.tenant_id == intent.tenant_id and refund.prepared_by == intent.actor_id
+            and refund.idempotency_key == intent.key and refund.original_payment_id == intent.payment_id
+            and refund.preview_sha256 == command["preview_sha256"]
+            and (refund.requested_amount, refund.currency) == parse_money(command["requested_amount"], "requested_amount")
+            and refund.customer_id == require_uuid(command["customer_id"], "customer_id")
+            and refund.contract_id == require_uuid(command["contract_id"], "contract_id")
+            and refund.customer_request_evidence_id == require_uuid(command["customer_request_evidence_id"], "customer_request_evidence_id")
+            and refund.reason_code == command["reason_code"]
+            and refund.calculation_policy_version == command["calculation_policy_version"]
+        )
+
+    def get_refund_intent(self, context: ActorContext, payment_id: str, *, key: str, digest: str,
+                          correlation_id: str | None = None) -> ServiceResponse:
+        """Check the maker's reservation and command receipt, never a provider receipt."""
+        correlation_id = self._correlation(correlation_id)
+        tenant = context.tenant_id
+
+        def query(state: StoreState) -> ServiceResponse:
+            self._intent_maker(context)
+            if not _KEY_RE.fullmatch(key) or not _SHA_RE.fullmatch(digest):
+                raise ValidationError("refund intent key and SHA-256 required")
+            intent = self._original_intent(state, context, require_uuid(payment_id, "payment_id"), key, digest)
+            command = json.loads(intent.body)
+            receipt = state.idempotency.get((tenant, context.actor_id, "request_refund", key))
+            refund_id = state.refund_idempotency_index.get((tenant, key))
+            result = {
+                "scope": RefundIntent.scope(context, intent.payment_id), "key": key, "sha256": digest,
+                "original_payment_id": intent.payment_id, "preview_sha256": command["preview_sha256"],
+                "requested_amount": command["requested_amount"], "status": "unknown",
+            }
+            # A missing receipt alone can never grant a retry. Only an unconsumed
+            # reservation, checked under the command lock, permits its exact bytes.
+            if intent.status == "prepared" and receipt is None and refund_id is None:
+                result.update(status="retry_allowed", body=intent.body)
+            elif (receipt and receipt.tenant_id == tenant and receipt.actor_id == context.actor_id
+                  and receipt.operation == "request_refund" and receipt.key == key
+                  and receipt.request_sha256 == canonical_hash(command)):
+                if intent.status == "returned" and receipt.error and refund_id is None:
+                    result.update(status="returned", code=receipt.error.code)
+                elif intent.status == "accepted" and refund_id and receipt.response_status == 201 and not receipt.error:
+                    refund = state.refunds.get((tenant, refund_id))
+                    if refund and refund.id == refund_id and self._matches_refund(intent, command, refund, receipt):
+                        result.update(status="accepted", refund=refund.to_api(self._refund_actions(refund, context)))
+            self._audit(state, context, "get_refund_intent", "payment", intent.payment_id, correlation_id,
+                        "success", "customer_confidential")
+            return ServiceResponse(result)
+
+        try:
+            return self.repository.atomic(query)
+        except DomainError as exc:
+            self._audit_failure(context, "get_refund_intent", correlation_id, exc.code)
+            raise
 
     def _refund_request(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str,
-                        correlation_id: str | None, preview: bool) -> ServiceResponse:
+                        correlation_id: str | None, preview: bool, intent_key: str | None = None,
+                        intent_digest: str | None = None, wire_body: bytes | None = None) -> ServiceResponse:
         self._authorize(context, {FINANCE_OPERATOR, SERVICE_AGENT})
+        if intent_key is not None or intent_digest is not None:
+            self._intent_maker(context)
         self._body(
             body,
             {"customer_id", "contract_id", "original_payment_id", "case_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id", "preview_sha256"},
             {"customer_id", "contract_id", "original_payment_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id"},
         )
+        if intent_key is not None:
+            if not _KEY_RE.fullmatch(intent_key) or "preview_sha256" in body:
+                raise ValidationError("a new refund intent requires a valid key and draft")
+            for field in ("reason_code", "calculation_policy_version"):
+                if not isinstance(body[field], str) or not 1 <= len(body[field]) <= 80:
+                    raise ValidationError("a refund intent requires the complete value", field_name=field)
         customer_id = require_uuid(body["customer_id"], "customer_id")
         contract_id = require_uuid(body["contract_id"], "contract_id")
         original_payment_id = require_uuid(body["original_payment_id"], "original_payment_id")
@@ -1140,6 +1233,14 @@ class FinanceControlService:
             }
             preview_sha256 = canonical_hash(source)
             if preview:
+                if intent_key is not None:
+                    slot = (context.tenant_id, intent_key)
+                    if slot in state.refund_intents or slot in state.refund_idempotency_index:
+                        raise ConflictError("refund intent key unavailable", code="idempotency_conflict")
+                    state.refund_intents[slot] = RefundIntent(
+                        context.tenant_id, context.actor_id, payment.id, intent_key,
+                        RefundIntent.serialize(body, preview_sha256),
+                    )
                 return _Outcome({**source, "preview_sha256": preview_sha256}, 200, "payment", payment.id, None,
                                 classification="customer_confidential")
             if "preview_sha256" in body and body["preview_sha256"] != preview_sha256:
@@ -1168,8 +1269,42 @@ class FinanceControlService:
             state.refund_idempotency_index[(context.tenant_id, idempotency_key)] = refund_id
             return _Outcome(refund.to_api(self._refund_actions(refund, context)), 201, "refund", refund_id, refund.version, classification="customer_confidential")
 
-        operation = "preview_refund" if preview else "request_refund"
-        return self._run_command(context, operation, idempotency_key, body, correlation_id, mutate)
+        if preview:
+            # An opt-in preview must replay the same serialization. A different
+            # property order would otherwise produce a digest for different bytes.
+            request = body if intent_key is None else {"intent_key": intent_key, "draft": json.dumps(body)}
+            return self._run_command(context, "preview_refund", idempotency_key, request, correlation_id, mutate)
+
+        slot = (context.tenant_id, idempotency_key)
+
+        def check_original(state: StoreState) -> None:
+            if intent_digest is None and slot not in state.refund_intents:
+                return
+            self._intent_maker(context)
+            intent = self._original_intent(state, context, original_payment_id, idempotency_key, intent_digest or "")
+            if wire_body != intent.body.encode("utf-8") or body != json.loads(intent.body):
+                raise ConflictError("refund intent payload changed", code="idempotency_conflict")
+
+        def submit(state: StoreState) -> _Outcome:
+            # finance.refund is unique on tenant + key, even across different makers
+            # or after an HTTP receipt expires. Never replace its original index.
+            intent = state.refund_intents.get(slot)
+            if slot in state.refund_idempotency_index or (intent and intent.status != "prepared"):
+                raise ConflictError("refund intent key unavailable", code="idempotency_conflict")
+            if not intent:
+                return mutate(state)
+            try:
+                outcome = mutate(state)
+            except (ConflictError, ValidationError) as exc:
+                # All source checks precede insertion. Remember definitive refusals
+                # so even a lost conflict response can be read back by this maker.
+                intent.status = "returned"
+                return _Outcome({}, exc.status, "payment", original_payment_id, None, error=exc)
+            intent.status = "accepted"
+            return outcome
+
+        return self._run_command(context, "request_refund", idempotency_key, body, correlation_id, submit,
+                                 before_replay=check_original)
 
     def list_refunds(
         self,
@@ -2205,13 +2340,17 @@ class FinanceControlService:
     # Internal helpers
     # ======================================================================
 
-    def _run_command(self, context: ActorContext, operation: str, key: str, request: dict[str, Any], correlation_id: str, mutate: Callable[[StoreState], _Outcome]) -> ServiceResponse:
+    def _run_command(self, context: ActorContext, operation: str, key: str, request: dict[str, Any], correlation_id: str,
+                     mutate: Callable[[StoreState], _Outcome], *,
+                     before_replay: Callable[[StoreState], None] | None = None) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
         fingerprint = canonical_hash(request)
         receipt_key = (context.tenant_id, context.actor_id, operation, key)
 
         def transaction(state: StoreState) -> tuple[_Outcome, bool]:
+            if before_replay:
+                before_replay(state)
             receipt = state.idempotency.get(receipt_key)
             if receipt:
                 if receipt.request_sha256 != fingerprint:
