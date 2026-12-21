@@ -132,6 +132,17 @@ def test_verifier_detects_missing_runtime_privilege(offline):
             AUDIT_SCHEMA_SQL, refusal="unexpected UC-20 grants on internal_audit.sample_lock")
 
 
+@pytest.mark.parametrize("table, trigger", [
+    ("population", "initial_selection"),
+    ("record", "bound_seal"),
+    ("sample_capture", "verified_capture"),
+])
+def test_verifier_detects_disabled_binding(offline, table, trigger):
+    offline(*(path.read_text() for path in numbered_migrations()))
+    offline(f"ALTER TABLE internal_audit.{table} DISABLE TRIGGER {trigger};",
+            AUDIT_SCHEMA_SQL, refusal=f"missing UC-20 binding {trigger} on internal_audit.{table}")
+
+
 def check_runtime_access(root, tables):
     # Use the same unprivileged login as the HTTP repository. Each write reuses
     # a valid committed row so that a duplicate-key error cannot pass for RLS.
