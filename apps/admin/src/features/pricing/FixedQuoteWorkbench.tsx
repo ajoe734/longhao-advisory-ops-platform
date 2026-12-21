@@ -159,44 +159,50 @@ export function FixedQuoteWorkbench(props: FixedQuoteWorkbenchProps) {
   let slot = session.get(key);
   if (!slot) session.set(key, slot = createSlot());
   // Reset sensitive reads synchronously on a new fetcher, permission set, case or document.
-  return <Case {...props} source={source} slot={slot} key={slot.id + JSON.stringify(source)} />;
+  const renderedSource = JSON.stringify(source);
+  return <Case {...props} source={source} slot={slot} renderedSource={renderedSource} key={slot.id + renderedSource} />;
 }
 
-type CaseProps = FixedQuoteWorkbenchProps & { source: QuoteSource; slot: Slot };
+type CaseProps = FixedQuoteWorkbenchProps & { source: QuoteSource; slot: Slot; renderedSource: string };
 
 type View =
-  | { kind: "read"; read: QuoteRead; archived: boolean; at: string; after?: Attempt }
+  | { kind: "read"; read: QuoteRead; archived: boolean; at: string }
   | { kind: "preview"; doc: QuoteDocument }
   | { kind: "acceptance"; accepted: boolean }
   | { kind: "failed"; error: QuoteError; previous?: string };
 
-function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: CaseProps) {
+function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewApplication }: CaseProps) {
   const { current, quote_id: id, work, allowed_actions: grants } = source;
   const human = source.actor_type === "human";
   const canRead = human && grants.includes("read_quote");
   const approved = source.policy === "approved";
   const pinned = current && validHead(current, id) ? current : undefined;
-  const [view, setView] = useState<View>();
+  const snapshot = useSyncExternalStore(slot.subscribe, slot.get);
+  // A denial or a command in another mount invalidates this mount's earlier reads synchronously.
+  const [loaded, setLoaded] = useState<{ snapshot: typeof snapshot; view: View }>();
+  const view = loaded?.snapshot === snapshot ? loaded.view : undefined;
+  function setView(next?: View) {
+    setLoaded(next && { snapshot: slot.get(), view: next });
+  }
   const [loading, setLoading] = useState(false);
   const [history, setHistory] = useState("");
   const [invalid, setInvalid] = useState(false);
   const field = useId();
   const reading = useRef(false);
   const highest = useRef(pinned?.version ?? 0);
-  const snapshot = useSyncExternalStore(slot.subscribe, slot.get);
   const { last, readDenial } = snapshot;
   const pending = last?.kind === "pending";
   const busy = loading || pending;
   const allowed = work && grants.includes(work.operation) && (human
     ? work.operation !== "receive_quote_receipt" : work.operation === "receive_quote_receipt");
   const valid = allowed && validWork(id, work, current);
-  const receiptId = valid && work.operation === "receive_quote_receipt" ? work.evidence_id : undefined;
-  const submitted = receiptId && slot.hasReceipt(receiptId);
+  const receipt = valid && work.operation === "receive_quote_receipt" ? work : undefined;
+  const submitted = receipt && slot.hasReceipt(receipt.evidence_id);
   // Quote.receive may acknowledge a duplicate without advancing the aggregate. Only a different
   // original for those same terms may proceed, and only while the quote still accepts observations.
-  const nextReceipt = valid && receiptId && !submitted && pinned && last?.kind === "result" && !last.result.replayed
+  const nextReceipt = receipt && !submitted && pinned && last?.kind === "result" && !last.result.replayed
     && last.result.version === last.command.version && ["awaiting_customer", "accepted", "rejected"].includes(last.result.status)
-    && matchesTerms(last.command, work, pinned);
+    && matchesTerms(last.command, receipt, pinned);
   const attempt = last && !nextReceipt && (pending || last.command.version >= (pinned?.version ?? 0)) ? last : undefined;
   const visible = attempt && grants.includes(attempt.command.operation);
   const result = visible && attempt.kind === "result" ? attempt.result : undefined;
@@ -206,11 +212,10 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const mismatch = latest && compared && (latest.version !== compared.version
     || latest.number !== compared.number || latest.digest !== compared.digest);
   const canRecover = failure?.status === 503 && failure.code === "QUOTE_AUTHORITY_UNAVAILABLE"
-    && latest && view?.kind === "read" && view.after === attempt && attempt && !mismatch && pinned && valid
-    && !readDenial;
+    && attempt && latest && !mismatch && pinned && valid && !readDenial;
   const retry = canRecover && matchesRequest(attempt.command, work, pinned) ? attempt.command : undefined;
-  const error = view?.kind === "failed" ? view.error : readDenial ?? (retry ? undefined
-    : canRecover ? new QuoteError(0, "QUOTE_ORIGINAL_CHANGED") : failure);
+  const recoveryError = canRecover && !retry ? new QuoteError(0, "QUOTE_ORIGINAL_CHANGED") : undefined;
+  const error = view?.kind === "failed" ? view.error : readDenial ?? recoveryError ?? (retry ? undefined : failure);
   const denied = readDenial || accessDenied(error) || accessDenied(failure);
   const conflict = error && [409, 412].includes(error.status);
   const uncertain = failure && uncertainWrite(failure);
@@ -221,7 +226,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     reading.current = true;
     setLoading(true);
     setInvalid(false);
-    setView(undefined);
+    setView();
     try {
       const next = await load();
       // A history lookup or a stale response cannot restore access to the current original.
@@ -230,7 +235,11 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
       setView(next);
     } catch (cause) {
       const error = errorOf(cause);
-      if (canRead && accessDenied(error)) slot.setReadDenial(error);
+      if (canRead && accessDenied(error)) {
+        slot.setReadDenial(error);
+        return;
+      }
+      if (slot.get() !== snapshot) return;
       const previous = view?.kind === "read" ? version(view.read) + " · " + view.at
         : view?.kind === "failed" ? view.previous : undefined;
       setView({ kind: "failed", error, previous: !denied && (!error.status || error.status >= 500) ? previous : undefined });
@@ -245,7 +254,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
       const read = await readQuote(fetcher, id, v);
       if (v === undefined && read.version < highest.current) throw new QuoteError(0, "INVALID_QUOTE_RESPONSE");
       highest.current = Math.max(highest.current, read.version);
-      return { kind: "read", read, archived: v !== undefined, at: new Date().toISOString(), after: last };
+      return { kind: "read", read, archived: v !== undefined, at: new Date().toISOString() };
     });
   }
   function loadHistory() {
@@ -277,8 +286,8 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
 
   async function submit() {
     if (blocked || !work || busy || reading.current || slot.get() !== snapshot) return;
-    if ((retry && (!pinned || !validWork(id, work, pinned) || !matchesRequest(retry, work, pinned)))
-      || (work.operation === "receive_quote_receipt" && work.evidence_id !== receiptId)) {
+    // Also reject in-place host changes between the last render and this click.
+    if (JSON.stringify(source) !== renderedSource) {
       setView({ kind: "failed", error: new QuoteError(0, "QUOTE_ORIGINAL_CHANGED") });
       return;
     }
@@ -292,7 +301,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
       consequence: label(work) + "。" + consequence })) return;
     const request = { command, sent: new Date().toISOString() };
     slot.set({ ...request, kind: "pending" });
-    setView(undefined);
+    setView();
     try {
       slot.set({ ...request, kind: "result", result: await submitQuote(fetcher, command) });
     } catch (cause) {
