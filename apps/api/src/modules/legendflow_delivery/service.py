@@ -50,6 +50,7 @@ from .ports import (
     IntegrationKeyPort,
     PublicationPort,
     PublicationRecipientPort,
+    PublicationSnapshot,
     ReportAccessPort,
     ReportEligibility,
     SendOutcome,
@@ -124,8 +125,7 @@ class _JobPrep:
     content_sha256: str | None = None
     publication_id: str | None = None
     message_status: str | None = None
-    report_version_id: str | None = None
-    signature_id: str | None = None
+    publication: PublicationSnapshot | None = None
     lease_until: datetime | None = None
     customer_id: str | None = None
 
@@ -859,9 +859,7 @@ class LegendflowDeliveryService:
 
         def mutate(state: StoreState) -> DispatchSummary:
             existing = state.publications.get((tenant_id, publication_id))
-            if existing and (existing.report_version_id, existing.signature_id, existing.body_sha256, existing.approved_text) != (
-                snapshot.report_version_id, snapshot.signature_id, snapshot.body_sha256, snapshot.approved_text,
-            ):
+            if existing and self._publication_snapshot(existing) != snapshot:
                 raise ConflictError("publication content changed", code="publication_mismatch")
             if existing is None:
                 state.publications[(tenant_id, publication_id)] = PublicationProjection(
@@ -973,9 +971,10 @@ class LegendflowDeliveryService:
         now = self._clock()
 
         def prepare(state: StoreState) -> _JobPrep:
+            checked_at = self._clock()
             job = state.jobs[(tenant_id, job_id)]
             if (job.lease_owner != worker_id or job.status != "leased"
-                    or job.lease_until is None or job.lease_until <= self._clock()):
+                    or job.lease_until is None or job.lease_until <= checked_at):
                 raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
             message = state.deliveries[(tenant_id, job.message_id)]
 
@@ -987,8 +986,8 @@ class LegendflowDeliveryService:
                 job.updated_at = now
                 return _JobPrep(JobOutcome(job.id, message.id, message.status))
 
-            if message.expires_at <= now:
-                self._suppress(state, message, job, "content_expired", now, final_job_status="cancelled")
+            if message.expires_at <= checked_at:
+                self._suppress(state, message, job, "content_expired", checked_at, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "expired"))
 
             publication = state.publications.get((tenant_id, message.publication_id))
@@ -999,7 +998,8 @@ class LegendflowDeliveryService:
             if publication.state in {"withdrawn", "corrected"}:
                 self._suppress(state, message, job, f"publication_{publication.state}", now, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
-            if (tenant_id, publication.report_version_id) in state.revoked_signatures:
+            if any((tenant_id, report) in state.revoked_signatures
+                   for report in (publication.report_version_id, *publication.report_version_ids)):
                 self._suppress(state, message, job, "signature_revoked", now, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
 
@@ -1025,7 +1025,7 @@ class LegendflowDeliveryService:
                 fingerprint=fingerprint, idempotency_key=message.provider_idempotency_key,
                 content_sha256=message.rendered_sha256, customer_id=message.customer_id, lease_until=job.lease_until,
                 message_status="unknown" if (tenant_id, job_id) in state.provider_pending else message.status,
-                report_version_id=publication.report_version_id, signature_id=publication.signature_id,
+                publication=self._publication_snapshot(publication),
             )
 
         prep = self.repository.atomic(prepare, scope=Scope(tenant_id, area="process"))
@@ -1055,11 +1055,10 @@ class LegendflowDeliveryService:
             reason = "entitlement_revoked"
         elif prep.message_status != "unknown":
             current = self.publications.get(tenant_id, prep.publication_id)
-            if ((current.publication_id, current.report_version_id, current.signature_id, current.body_sha256)
-                    != (prep.publication_id, prep.report_version_id, prep.signature_id, prep.content_sha256)
+            if (current != prep.publication or current.body_sha256 != prep.content_sha256
                     or current.valid_until <= self._clock()
                     or not self.publications.report_readable(
-                        tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, now)):
+                        tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, self._clock())):
                 reason = "report_not_readable"
 
         if reason:
@@ -1084,6 +1083,13 @@ class LegendflowDeliveryService:
                     return current.done
                 if current != prep:
                     raise ConflictError("dispatch job changed", code="worker_lease_lost")
+                checked_at = self._clock()
+                if entitlement.valid_until <= checked_at:
+                    job = state.jobs[tenant_id, job_id]
+                    message = state.deliveries[tenant_id, job.message_id]
+                    message.last_entitlement_decision_id = entitlement.decision_id
+                    self._suppress(state, message, job, "entitlement_revoked", checked_at, final_job_status="cancelled")
+                    return JobOutcome(job.id, job.message_id, "suppressed")
                 state.provider_pending.add((tenant_id, job_id))
                 return None
 
@@ -1387,6 +1393,18 @@ class LegendflowDeliveryService:
                 and status.state in _ACTIVE_ENTITLEMENT_STATES
                 and status.valid_until > now and self.publications.permits(
                     tenant_id, message.publication_id, message.customer_id, message.entitlement_id))
+
+    @staticmethod
+    def _publication_snapshot(projection: PublicationProjection) -> PublicationSnapshot:
+        """Rebuild the original authority contract, including ordered supporting reports."""
+        return PublicationSnapshot(
+            publication_id=projection.publication_id, report_version_id=projection.report_version_id,
+            signature_id=projection.signature_id, recommendation_series_id=projection.recommendation_series_id,
+            recommendation_version_id=projection.recommendation_version_id, action=projection.action,
+            approved_text=projection.approved_text, body_sha256=projection.body_sha256,
+            report_version_ids=tuple(projection.report_version_ids),
+            published_at=projection.published_at, valid_until=projection.valid_until,
+        )
 
     @staticmethod
     def _feed_item(projection: PublicationProjection) -> dict[str, Any]:

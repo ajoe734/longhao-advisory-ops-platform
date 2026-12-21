@@ -533,8 +533,12 @@ def test_version_race_with_distinct_keys_rejects_one_writer(pg, operator):
     assert _counts(pg)["delivery.attempt"] == _counts(pg)["core.idempotency_record"] == 1
 
 
-@pytest.mark.parametrize("cause", ["withdrawal", "revocation", "unreadable", "different_version", "contract_ended"])
+@pytest.mark.parametrize("cause", [
+    "withdrawal", "revocation", "unreadable", "different_version", "contract_ended",
+    "linked_report", "recommendation", "approved_text", "right_expired_during_check",
+])
 def test_restart_refuses_stale_authority(pg, cause):
+    from datetime import timedelta
     from unittest.mock import Mock
     from test_contract_worker_http import _envelope
 
@@ -563,13 +567,57 @@ def test_restart_refuses_stale_authority(pg, cause):
         host.entitlements.set(TENANT, replace(right, state="revoked"))
     elif cause == "unreadable":
         host.publications.guard_report(TENANT, PUBLICATION_X, lambda *args: False)
-    elif cause == "different_version":
+    elif cause == "right_expired_during_check":
+        right = host.entitlements.current(TENANT, ENTITLEMENT_A1)
+        host.entitlements.set(TENANT, replace(right, valid_until=NOW + timedelta(seconds=1)))
+
+        def delayed_check(*args):
+            host.clock.advance(2)
+            return True
+
+        host.publications.guard_report(TENANT, PUBLICATION_X, delayed_check)
+    elif cause in {"different_version", "linked_report", "recommendation", "approved_text"}:
         original = host.publications.get(TENANT, PUBLICATION_X)
-        host.publications.register(TENANT, replace(original, report_version_id=str(uuid4())))
+        changes = {
+            "different_version": {"report_version_id": str(uuid4())},
+            "linked_report": {"report_version_ids": (REPORT_VERSION_X, str(uuid4()))},
+            "recommendation": {"recommendation_version_id": str(uuid4())},
+            "approved_text": {"approved_text": "不同的合成核定文案"},
+        }
+        host.publications.register(TENANT, replace(original, **changes[cause]))
     host.channel_send.send = Mock(wraps=host.channel_send.send)
     host.dispatch_worker(environment="test").run_once("after-restart", TENANT)
     host.channel_send.send.assert_not_called()
     assert pg.db.execute("SELECT status FROM delivery.message").fetchone()["status"] == "suppressed"
+
+
+def test_revoked_supporting_report_survives_restart_and_prevents_replacement(pg):
+    from unittest.mock import Mock
+    from modules.legendflow_delivery.domain import ConflictError
+    from test_contract_worker_http import _envelope
+
+    linked = str(uuid4())
+    first = _host(pg.dsn)
+    original = first.publications.get(TENANT, PUBLICATION_X)
+    snapshot = replace(original, report_version_ids=(REPORT_VERSION_X, linked))
+    first.publications.register(TENANT, snapshot)
+    consumer = first.consumer(environment="test")
+    assert consumer.consume(_created()).status == "applied"
+    signature = str(uuid4())
+    event = _envelope("report.signature_revoked", "signature", signature, {
+        "signature_id": signature, "report_version_id": linked, "revocation_id": str(uuid4()),
+        "effective_at": wire_time(NOW),
+    }, producer="M07", event_id=str(uuid4()))
+    assert consumer.consume(event).status == "applied"
+
+    host = _host(pg.dsn)
+    with pytest.raises(ConflictError, match="publication content"):
+        host.service(environment="test").dispatch_publication(TENANT, PUBLICATION_X, correlation_id=str(uuid4()))
+    host.publications.register(TENANT, snapshot)
+    host.channel_send.send = Mock(wraps=host.channel_send.send)
+    assert host.dispatch_worker(environment="test").run_once("after-restart", TENANT).suppressed == 1
+    host.channel_send.send.assert_not_called()
+    assert pg.db.execute("SELECT suppression_reason FROM delivery.message").fetchone()["suppression_reason"] == "signature_revoked"
 
 
 def test_worker_crash_after_send_recovers_lease_by_lookup_only(pg):
