@@ -177,7 +177,7 @@ def pg(tmp_path):
         yield SimpleNamespace(db=db, dsn=dsn, folder=tmp_path, service=lambda: _service(dsn, tmp_path))
 
 
-def _open(pg):
+def _screen(pg, result, age=0):
     service = pg.service()
     request = dict(application_id=APP, customer_id=CUSTOMER, kyc_submission_id=KYC, screening_policy_version="test-v1",
                    scope=["sanctions"], restricted_identity_asset_id=HIT, reason_code="test")
@@ -187,10 +187,15 @@ def _open(pg):
     assert pg.service().start_aml_screening(OFFICER, request, idempotency_key="screen-01").data == created.data
     now = utc_now()
     callback = dict(screening_id=created.data["id"], event_id=str(uuid4()), provider_ref="test", list_version="list-1",
-                    screened_at=now.isoformat(), result="possible_match", restricted_result_asset_id=HIT,
+                    screened_at=(now - timedelta(days=age)).isoformat(), result=result, restricted_result_asset_id=HIT,
                     result_sha256=sha256(HIT.encode()).hexdigest())
     service.receive_aml_screening(ADAPTER, callback, webhook_timestamp=str(int(now.timestamp())),
                                   webhook_nonce="n"*32, integration_key_id="synthetic", idempotency_key="callback-01")
+    return created.data["id"]
+
+
+def _open(pg):
+    _screen(pg, "possible_match")
     case, = pg.service().list_aml_cases(OFFICER, state_filter="open").data["items"]
     assert case["version"] == 1 and case["restricted_evidence_ids"] == [HIT]
     return case["id"]
