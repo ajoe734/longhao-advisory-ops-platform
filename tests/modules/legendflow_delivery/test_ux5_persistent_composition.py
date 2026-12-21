@@ -16,7 +16,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 import psycopg
 from psycopg import sql
@@ -26,20 +26,20 @@ import pytest
 
 from conftest import (
     ENTITLEMENT_A1, HMAC_KEY, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, REPORT_VERSION_X,
-    SERVICE_AGENT, SIGNATURE_X, SUPERVISOR, TENANT,
+    SERVICE_AGENT, SIGNATURE_X, SUPERVISOR, TENANT, WEBHOOK_KEY_ID, WEBHOOK_SECRET,
 )
 from modules.legendflow_delivery.composition import M09Host, configured_repository
 from modules.legendflow_delivery.domain import ActorContext, DependencyUnavailableError, StaleVersionError
 from modules.legendflow_delivery.ports import (
     EntitlementStatus, FakeChannelProofPort, FakeChannelSendPort, FakeEntitlementPort, FakeIntegrationKeyPort,
-    FakePublicationPort, FakePublicationRecipientPort, FakeReportAccessPort, PublicationSnapshot, RecipientSnapshot,
+    FakePublicationPort, FakePublicationRecipientPort, FakeReportAccessPort, IntegrationKey, PublicationSnapshot, RecipientSnapshot,
 )
 from modules.legendflow_delivery.postgres_repository import PostgresRepository
+from modules.legendflow_delivery.service import _RECIPIENT_NAMESPACE_ACTOR
 
 DB = Path(__file__).resolve().parents[3] / "database"
 SCHEMA = [*sorted((DB / "migrations").glob("*.sql")), DB / "proposals/ux-v5/delivery/persistence.sql"]
 CONTRACT_X = "41000000-0000-0000-0000-000000000001"
-ACTOR_SEED = "20000000-0000-0000-0000-000000000009"
 
 
 def binaries() -> Path | None:
@@ -95,7 +95,8 @@ def _seed_upstream(db) -> None:
     """
     db.execute("INSERT INTO core.tenant (id, code) VALUES (%s, 'ux5-delivery-dev-8')", (TENANT,))
     for actor_id, kind in (
-        (ACTOR_SEED, "human"), (MEMBER_A, "human"), (MEMBER_B, "human"),
+        (str(uuid5(_RECIPIENT_NAMESPACE_ACTOR, WEBHOOK_KEY_ID)), "service"),
+        ("00000000-0000-0000-0000-000000000001", "service"), (MEMBER_A, "human"), (MEMBER_B, "human"),
         (OPERATOR, "human"), (SUPERVISOR, "human"), (SERVICE_AGENT, "human"),
     ):
         db.execute(
@@ -114,6 +115,11 @@ def _seed_upstream(db) -> None:
         """,
         # dispatch_publication sets Delivery.rendered_asset_id = snapshot.report_version_id.
         (TENANT, REPORT_VERSION_X, "a" * 64, "72000000-0000-0000-0000-000000000001"),
+    )
+    db.execute(
+        "INSERT INTO core.object_asset (tenant_id, id, storage_key, object_version, sha256, byte_length, media_type, classification, key_ref, retention_policy_id) "
+        "VALUES (%s, %s, 'm09/fixture/receipt', '1', %s, 10, 'text/plain', 'personal', 'kms-ref-2', %s)",
+        (TENANT, "71000000-0000-0000-0000-000000000001", "b" * 64, "72000000-0000-0000-0000-000000000001"),
     )
     db.execute("SET session_replication_role = replica")
     try:
@@ -189,10 +195,12 @@ def _host(dsn: str, *, channel_send: FakeChannelSendPort | None = None) -> M09Ho
     ))
     report_access = FakeReportAccessPort()
     report_access.register(TENANT, REPORT_VERSION_X, "a" * 64)
+    integration_keys = FakeIntegrationKeyPort()
+    integration_keys.register(IntegrationKey(key_id=WEBHOOK_KEY_ID, tenant_id=TENANT, secret=WEBHOOK_SECRET, provider="legendflow"))
     return M09Host(
         repository=configured_repository(dsn), publications=publications, recipients=recipients,
         entitlements=entitlements, report_access=report_access, channel_proof=FakeChannelProofPort(),
-        channel_send=channel_send or FakeChannelSendPort(), integration_keys=FakeIntegrationKeyPort(), hmac_key=HMAC_KEY,
+        channel_send=channel_send or FakeChannelSendPort(), integration_keys=integration_keys, hmac_key=HMAC_KEY,
     )
 
 

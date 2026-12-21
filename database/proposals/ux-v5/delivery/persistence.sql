@@ -215,6 +215,7 @@ COMMENT ON COLUMN delivery.channel_binding.masked_destination IS '遮罩後顯�
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS delivery.publication_projection (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
   tenant_id uuid NOT NULL,
   publication_id uuid NOT NULL,
   report_version_id uuid NOT NULL,
@@ -240,6 +241,7 @@ CREATE TABLE IF NOT EXISTS delivery.publication_projection (
 COMMENT ON TABLE delivery.publication_projection IS 'M08 publication.created/withdrawn/corrected 的 M09 本地唯讀投影；不是權威來源，僅供 dispatch/process_job 避免內容安全判斷在重啟後回到空白狀態。不 FK 至 publication.publication：M09 從不信任聯結列優於已驗證事件，且避免強迫每個測試情境重建完整 publication 列。';
 
 CREATE TABLE IF NOT EXISTS delivery.entitlement_projection (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
   tenant_id uuid NOT NULL,
   entitlement_id uuid NOT NULL,
   customer_id uuid NOT NULL,

@@ -8,181 +8,26 @@ PostgreSQL 16+ toolchain is available.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from concurrent.futures import ProcessPoolExecutor
 import json
 import multiprocessing
 import os
-from pathlib import Path
-import subprocess
-from tempfile import TemporaryDirectory
-from types import SimpleNamespace
-from uuid import uuid4
 
-import psycopg
-from psycopg import sql
-from psycopg.conninfo import make_conninfo
-from psycopg.rows import dict_row
 import pytest
 
-from conftest import (
-    ENTITLEMENT_A1, HMAC_KEY, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, REPORT_VERSION_X,
-    SERVICE_AGENT, SIGNATURE_X, SUPERVISOR, WEBHOOK_KEY_ID, WEBHOOK_SECRET, sign_webhook,
-)
+from conftest import OPERATOR, PUBLICATION_X, RECIPIENT_A1, TENANT, WEBHOOK_KEY_ID, WEBHOOK_SECRET, sign_webhook
+from modules.legendflow_delivery.domain import UnauthorizedError
+from modules.legendflow_delivery.repository import Scope
+from test_ux5_persistent_composition import _host, cluster, pg
 
-DB = Path(__file__).resolve().parents[3] / "database"
-SCHEMA = [*sorted((DB / "migrations").glob("*.sql")), DB / "proposals/ux-v5/delivery/persistence.sql"]
-TENANT = "10000000-0000-0000-0000-000000000001"
-ACTOR_SEED = "20000000-0000-0000-0000-000000000009"
 WEBHOOK_PATH = "/api/v1/webhooks/message-receipts"
 #: dispatch_publication's own key format (publication_id:recipient_id:channel); predictable
 #: without reading anything back, since there is exactly one recipient/channel in this fixture.
 DISPATCH_KEY = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
 
 
-def binaries() -> Path | None:
-    try:
-        import pgserver
-
-        return Path(pgserver.__file__).parent / "pginstall" / "bin"
-    except ImportError:
-        pass
-    paths = sorted(Path("/usr/lib/postgresql").glob("*/bin"), reverse=True)
-    return paths[0] if paths else None
-
-
-@contextmanager
-def _cluster():
-    with TemporaryDirectory(prefix="m09-recovery-") as root:
-        bindir = binaries()
-        if bindir is None or not (bindir / "postgres").is_file():
-            pytest.fail("NOT RUN: disposable PostgreSQL 16+ (native or pgserver) is required")
-        try:
-            import pgserver
-
-            with pgserver.get_server(str(Path(root) / "data"), cleanup_mode="delete") as server:
-                yield server.get_uri()
-            return
-        except ImportError:
-            pass
-        data = Path(root) / "data"
-        env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
-        subprocess.run([bindir / "initdb", "-D", str(data), "-U", "postgres", "-A", "trust", "-E", "UTF8"], check=True, env=env)
-        ctl = [str(bindir / "pg_ctl"), "-D", str(data), "-w"]
-        subprocess.run([*ctl, "-o", f"-h '' -k {root}", "-l", str(data / "log"), "start"], check=True, env=env)
-        try:
-            yield make_conninfo(host=root, user="postgres", dbname="postgres")
-        finally:
-            subprocess.run([*ctl, "-m", "fast", "stop"], check=True, env=env)
-
-
-def _seed_upstream(db) -> None:
-    """See test_ux5_persistent_composition.py's ``_seed_upstream`` for the full rationale
-    (session_replication_role bypasses triggers only for the two upstream rows M09 never owns)."""
-    db.execute("INSERT INTO core.tenant (id, code) VALUES (%s, 'ux5-delivery-dev-8-recovery')", (TENANT,))
-    for actor_id, kind in (
-        (ACTOR_SEED, "human"), (MEMBER_A, "human"), (MEMBER_B, "human"),
-        (OPERATOR, "human"), (SUPERVISOR, "human"), (SERVICE_AGENT, "human"),
-    ):
-        db.execute(
-            "INSERT INTO core.actor (tenant_id, id, subject_ref, actor_type, display_label) VALUES (%s,%s,%s,%s,'fixture')",
-            (TENANT, actor_id, actor_id, kind),
-        )
-    db.execute("INSERT INTO customer.customer (tenant_id, id) VALUES (%s, %s)", (TENANT, MEMBER_A))
-    db.execute(
-        "INSERT INTO core.retention_policy (tenant_id, id, policy_code, policy_version, trigger_event) VALUES (%s,%s,'m09_fixture',1,'report_provided')",
-        (TENANT, "72000000-0000-0000-0000-000000000001"),
-    )
-    db.execute(
-        """
-        INSERT INTO core.object_asset (tenant_id, id, storage_key, object_version, sha256, byte_length, media_type, classification, key_ref, retention_policy_id)
-        VALUES (%s, %s, 'm09/fixture/rendered', '1', %s, 10, 'text/plain', 'personal', 'kms-ref-1', %s)
-        """,
-        (TENANT, REPORT_VERSION_X, "a" * 64, "72000000-0000-0000-0000-000000000001"),
-    )
-    db.execute(
-        "INSERT INTO core.object_asset (tenant_id, id, storage_key, object_version, sha256, byte_length, media_type, classification, key_ref, retention_policy_id) "
-        "VALUES (%s, %s, 'm09/fixture/receipt', '1', %s, 10, 'text/plain', 'personal', 'kms-ref-2', %s)",
-        (TENANT, "71000000-0000-0000-0000-000000000001", "b" * 64, "72000000-0000-0000-0000-000000000001"),
-    )
-    db.execute("SET session_replication_role = replica")
-    try:
-        db.execute(
-            """
-            INSERT INTO publication.publication (tenant_id, id, recommendation_version_id, signature_id, bundle_sha256, queued_at, published_at, expires_at, status)
-            VALUES (%s, %s, %s, %s, %s, now(), now(), %s, 'published')
-            """,
-            (TENANT, PUBLICATION_X, "83000000-0000-0000-0000-000000000001", SIGNATURE_X, "c" * 64, NOW.replace(year=NOW.year + 1)),
-        )
-        db.execute(
-            """
-            INSERT INTO publication.recipient (tenant_id, id, snapshot_id, customer_id, entitlement_id, entitlement_version, eligibility_reason)
-            VALUES (%s, %s, %s, %s, %s, 1, 'active_entitlement')
-            """,
-            (TENANT, RECIPIENT_A1, "32000000-0000-0000-0000-000000000001", MEMBER_A, ENTITLEMENT_A1),
-        )
-    finally:
-        db.execute("RESET session_replication_role")
-
-
-@pytest.fixture(scope="module")
-def cluster():
-    with _cluster() as uri:
-        with psycopg.connect(uri, autocommit=True, row_factory=dict_row) as db:
-            assert db.info.server_version >= 160000
-            for path in SCHEMA:
-                db.execute(path.read_text(encoding="utf-8"))
-            with db.transaction():
-                db.execute("CREATE ROLE fixture_m09r LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m09")
-                _seed_upstream(db)
-            template = db.info.dbname
-        yield uri, template
-
-
-@pytest.fixture
-def pg(cluster):
-    uri, template = cluster
-    name = "m09r_" + uuid4().hex
-    with psycopg.connect(uri, dbname="template1", autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(name), sql.Identifier(template)))
-    with psycopg.connect(uri, dbname=name, autocommit=True, row_factory=dict_row) as db:
-        yield SimpleNamespace(db=db, dsn=make_conninfo(uri, user="fixture_m09r", dbname=name))
-
-
 def _build_service(dsn, channel_send=None):
-    """Fresh repository + fresh fake ports; the exact shape every M09 process boots with."""
-    from modules.legendflow_delivery.composition import M09Host, configured_repository
-    from modules.legendflow_delivery.ports import (
-        EntitlementStatus, FakeChannelProofPort, FakeChannelSendPort, FakeEntitlementPort, FakeIntegrationKeyPort,
-        FakePublicationPort, FakePublicationRecipientPort, FakeReportAccessPort, IntegrationKey, PublicationSnapshot,
-        RecipientSnapshot,
-    )
-
-    publications = FakePublicationPort()
-    publications.register(TENANT, PublicationSnapshot(
-        publication_id=PUBLICATION_X, report_version_id=REPORT_VERSION_X, signature_id=SIGNATURE_X,
-        recommendation_series_id="a" * 8 + "-0000-0000-0000-000000000000",
-        recommendation_version_id="83000000-0000-0000-0000-000000000001",
-        action="entry", approved_text="合成核定文案", body_sha256="a" * 64,
-        report_version_ids=(REPORT_VERSION_X,), published_at=NOW, valid_until=NOW.replace(year=NOW.year + 1),
-    ))
-    recipients = FakePublicationRecipientPort()
-    recipients.set(TENANT, PUBLICATION_X, [RecipientSnapshot(RECIPIENT_A1, MEMBER_A, ENTITLEMENT_A1, 1, "active_entitlement")])
-    entitlements = FakeEntitlementPort()
-    entitlements.set(TENANT, EntitlementStatus(
-        entitlement_id=ENTITLEMENT_A1, customer_id=MEMBER_A, state="active",
-        decision_id="d" * 8 + "-0000-0000-0000-000000000000", valid_until=NOW.replace(year=NOW.year + 1),
-    ))
-    report_access = FakeReportAccessPort()
-    report_access.register(TENANT, REPORT_VERSION_X, "a" * 64)
-    integration_keys = FakeIntegrationKeyPort()
-    integration_keys.register(IntegrationKey(key_id=WEBHOOK_KEY_ID, tenant_id=TENANT, secret=WEBHOOK_SECRET, provider="legendflow"))
-    host = M09Host(
-        repository=configured_repository(dsn), publications=publications, recipients=recipients,
-        entitlements=entitlements, report_access=report_access, channel_proof=FakeChannelProofPort(),
-        channel_send=channel_send or FakeChannelSendPort(), integration_keys=integration_keys, hmac_key=HMAC_KEY,
-    )
-    return host.service(environment="test")
+    return _host(dsn, channel_send=channel_send).service(environment="test")
 
 
 def _dispatch_and_deliver(dsn, webhook_idempotency_key):
@@ -220,6 +65,16 @@ def _read_back(dsn):
     service = _build_service(dsn)
     staff = ActorContext(TENANT, OPERATOR, frozenset({"service_agent"}), principal_type="staff")
     page = service.list_deliveries(staff)
+    state = service.repository.read(lambda state: state, scope=Scope(TENANT, area="staff_list"))
+    (message,) = state.deliveries.values()
+    (attempt,) = state.attempts.values()
+    (receipt,) = state.receipts.values()
+    job = state.jobs[TENANT, state.job_by_message[TENANT, message.id]]
+    assert job.message_id == receipt.message_id == attempt.message_id == message.id
+    assert (job.status, message.status, receipt.receipt_type, attempt.outcome) == ("sent", "delivered", "delivered", "accepted")
+    assert attempt.provider_message_id == message.provider_message_ref == f"synthetic-{DISPATCH_KEY}"
+    assert state.delivery_by_idempotency_key[TENANT, DISPATCH_KEY] == message.id
+    assert state.receipt_index[TENANT, receipt.provider, receipt.provider_event_id] == receipt.id
     return os.getpid(), page.data
 
 
@@ -227,6 +82,13 @@ def _replay_webhook(dsn, webhook_idempotency_key, body, timestamp, nonce, signat
     """Process 3: replays the exact same webhook request process 1 made."""
     raw_body = json.dumps(body, sort_keys=True).encode("utf-8")
     service = _build_service(dsn)
+    with pytest.raises(UnauthorizedError, match="nonce"):
+        service.receive_message_receipt(
+            body, idempotency_key=webhook_idempotency_key, key_id=WEBHOOK_KEY_ID, timestamp=timestamp,
+            nonce=nonce, signature=signature, method="POST", path=WEBHOOK_PATH, raw_body=raw_body,
+        )
+    nonce = "r" * 16
+    signature = sign_webhook(WEBHOOK_SECRET, timestamp=timestamp, nonce=nonce, method="POST", path=WEBHOOK_PATH, raw_body=raw_body)
     response = service.receive_message_receipt(
         body, idempotency_key=webhook_idempotency_key, key_id=WEBHOOK_KEY_ID, timestamp=timestamp, nonce=nonce,
         signature=signature, method="POST", path=WEBHOOK_PATH, raw_body=raw_body, correlation_id="c0000000-0000-0000-0000-000000000003",
@@ -237,6 +99,7 @@ def _replay_webhook(dsn, webhook_idempotency_key, body, timestamp, nonce, signat
 def _redispatch(dsn):
     service = _build_service(dsn)
     summary = service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id="c0000000-0000-0000-0000-000000000099")
+    assert not service.lease_jobs("restart", TENANT)
     return os.getpid(), {"created": summary.created, "suppressed": summary.suppressed, "skipped_existing": summary.skipped_existing}
 
 
@@ -248,7 +111,7 @@ def test_two_process_recovery_reads_back_full_delivery_attempt_receipt_and_job_s
         third_pid, replayed, replay_data = pool.submit(_replay_webhook, pg.dsn, key, body, timestamp, nonce, signature).result()
 
     assert len({first_pid, second_pid, third_pid, os.getpid()}) == 4, "each step must run in a genuinely separate OS process"
-    assert replayed is True
+    assert replayed is True and replay_data["event_id"] == body["event_id"]
     (item,) = page["items"]
     assert item["id"] == delivery_id and item["state"] == "delivered" and item["attempt_count"] == 1
     assert len(item["receipts"]) == 1 and item["receipts"][0]["state"] == "delivered" and item["receipts"][0]["applied"] is True
@@ -292,7 +155,6 @@ def _reconcile_unknown_after_restart(dsn, provider_message_id):
 
     from modules.legendflow_delivery.domain import utc_now
     from modules.legendflow_delivery.ports import FakeChannelSendPort
-    from modules.legendflow_delivery.repository import Scope
 
     service = _build_service(dsn)
     message_id, job_id = service.repository.read(
