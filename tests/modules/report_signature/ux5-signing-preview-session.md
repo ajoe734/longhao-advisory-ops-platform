@@ -30,3 +30,23 @@
 3. 412 交 failedState(failure, previous) 顯示衝突，重載比較後重新查詢及確認。未知結果沿用原 api.recoverSignatureRequest 查原筆，不自動重送。伺服器仍負責命令時授權與版本核驗。
 
 未改中央契約、DB、migration 或設定，無資料回滾。正式資格來源及供應商仍待外部驗收。本輪未執行瀏覽器、PG 或外部 E2E，宿主與母卡均未驗收。
+
+## PR #382 首輪退修 · 快照不變但已達報告期限
+
+Codex 獨審的舊候選 `cdd9c5cd3dc26e2079ae283ede0c0283b97413e8`，base `99e319ce1f463cae770209a0259631201502eb54`。修復程式與測試 `7601d577a491687bc00dc82aad03860a6f4d5081`，後續只補本文件。最終候選完整 SHA 及同版重跑結果見本卡 handoff。下列測試沿用上表正式路徑與模擬邊界，Node v22.23.5 僅模擬 Date，固定起點為已閱 valid_until 前 1000 ms。
+
+| 觸發情境 | 原始碼依據與修正 | 舊候選重現 → 修正後 |
+| --- | --- | --- |
+| ETag 與內容不變，資格回應抵達時恰好到期 | M07 service.py 驗簽隔離 signed_at >= version.valid_until。SigningPreviewSession.preview 從已閱副本取得期限，active 在回應時再核對 | 舊版回傳可送簽的 review，探針送出 1 次。新版回 null，僅 1 次 preview，無 GET 或送簽 |
+| 收到 valid 後等待 1000 或 1001 ms，直接確認 | active 於 submit 交付 requestSignature 前核對時間並廢止該次確認 | 舊版各送 1 次。新版皆拒絕、資格 unknown，無 GET、送簽或儲存 |
+| 到期只讀資格、到期前 1 ms 確認 | qualification getter 同用 active | 到期時 valid → unknown。到期前兩版都正常送出 1 次，核對原 ETag、本文與 key |
+| 起查時已到期或日期無法解析 | preview 先檢查時間與有限數值 | 新增兩案均回 null，零網路請求 |
+
+倉庫根目錄執行。舊版在修改控制器前加入同檔五個 unchanged valid_until 案例。上述探針額外對晚到的非空 review 呼叫 submit(true, key()) 並檢視 server.calls。
+
+- `node --test --test-reporter=spec --test-name-pattern='unchanged valid_until' tests/modules/report_signature/ux5-signing-preview-session.test.mjs` 舊版退出 1，1 過、4 敗。修復後退出 0，5 過。
+- `node --test --test-reporter=spec tests/modules/report_signature/ux5-signing-preview-session.test.mjs` 44 過。上表 W03/W04、身分、憑證、內容、原版本送簽、防重與未知結果恢復一併回歸。
+- `node --test --test-reporter=spec tests/modules/report_signature/ux5-*.test.mjs` 124 過含上述 44。兩套皆退出 0，0 敗、0 略過。
+- `apps/admin/node_modules/.bin/tsc -p apps/admin/tsconfig.app.json --tsBuildInfoFile /dev/null`、`git diff --check 99e319ce1f463cae770209a0259631201502eb54 HEAD` 均退出 0。
+
+本機時間只供畫面防護，未新增資格 TTL。交給 requestSignature 後仍走既有非同步 GET、防重與恢復，控制器無法撤銷已交付的命令。伺服器授權、驗簽、契約與 migration 未改。SignScreen 尚待母卡依上節替換，屆期應重繪停用並清除勾選。未跑瀏覽器、PG 或真實供應商。新候選獨審、hosted CI、合併及外部驗收仍待確認。
