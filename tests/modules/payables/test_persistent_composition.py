@@ -187,6 +187,19 @@ def test_four_step_command_and_history_through_http(case, client, cluster):
     assert [row[0] for row in rows] == [1, 2, 3, 4]
     assert [row[1] for row in rows] == ["draft", "verified", "submitted", "approved"]
     assert rows[-1][5] == str(MAKER.actor_id) and rows[-1][6] == str(CHECKER.actor_id)
+    # Every step's history, receipt, audit and outbox row shares one PostgreSQL
+    # transaction -- the four rows for the same version are visible together or not at all.
+    atomic = db.execute("""
+        SELECT h.xmin = i.xmin AND i.xmin = o.xmin AND o.xmin = a.xmin
+        FROM finance.payable_history h
+        JOIN core.idempotency_record i ON i.tenant_id=h.tenant_id
+          AND i.redacted_response->>'aggregate_id'=h.payable_id::text
+          AND (i.redacted_response->>'version')::bigint=h.version
+        JOIN core.outbox o ON o.tenant_id=h.tenant_id AND o.aggregate_id=h.payable_id AND o.aggregate_version=h.version
+        JOIN core.audit_event a ON a.tenant_id=h.tenant_id AND a.correlation_id=o.correlation_id AND a.outcome='success'
+        WHERE h.tenant_id=%s AND h.payable_id=%s
+    """, (TENANT, case.uid)).fetchall()
+    assert atomic == [(True,)] * 4
     head = db.execute("""
         SELECT voucher_id, supplier_id, created_by, purpose, simulation_only, payment_status, version
         FROM finance.payable WHERE tenant_id=%s AND id=%s
