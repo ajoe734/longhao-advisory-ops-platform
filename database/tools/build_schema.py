@@ -532,6 +532,8 @@ def apply_aml_catalog(tables):
         time("expires_at", "原查核有效期限", False), j("scope", "查核範圍", False),
         txt("reason_code", "查核理由", False), c("manual_required", "boolean", "需人工覆核", default="false"),
     ])
+    for col in screening["columns"][-7:]:
+        col["classification"] = "restricted_aml"
     screening["checks"] = [check, "CHECK (scope IS NULL OR jsonb_typeof(scope)='array')"]
     screening["uniques"] = []
     screening["indexes"] = ["UNIQUE (tenant_id,provider,provider_request_id) WHERE provider_request_id <> ''"]
@@ -551,6 +553,35 @@ def apply_aml_catalog(tables):
         "filing_intent": "已核定版本的唯一提交意圖", "filing_receipt": "原提交回執與受限原件",
         "automation_run": "未核定摘要與輸入依據", "audit_link": "同租戶 M04 稽核順序與摘要",
     }
+    descriptions = {
+        "tenant_id": "組織隔離鍵", "id": "租戶內識別碼", "created_at": "建立時間",
+        "updated_at": "最近更新時間", "version": "資料版本", "case_id": "所屬受限案件",
+        "case_version": "完成此動作的案件版本", "application_id": "原服務申請",
+        "customer_id": "聲明客戶", "customer_signature_id": "原客戶簽署紀錄",
+        "screening_id": "關聯篩檢", "evidence_asset_id": "案件證據原件", "added_by": "加入證據者",
+        "policy_version": "轉介政策版本", "original_payment_id": "原付款識別碼", "referred_by": "轉介人",
+        "auditor_actor_id": "單案獲授權稽核人", "granted_by": "授權人", "expires_at": "讀取授權截止時間",
+        "reason_code": "授權事由碼", "form_version": "聲明表單版本", "state": "聲明收件或補件狀態",
+        "declaration_consent_id": "聲明同意紀錄", "restricted_answer_asset_id": "受限答案原件",
+        "restricted_document_ids": "受限附件識別碼清單", "received_at": "收件時間",
+        "revision": "同案申報版次", "maker_id": "原稿製作者", "content_asset_id": "逐字原稿物件",
+        "document_sha256": "核決所綁定的原稿摘要", "evidence_count": "封存時的證據總數",
+        "correction_of": "補正對應的舊版次", "original_receipt_id": "補正所依原回執號",
+        "position": "自 1 起的順序", "previous_position": "前一證據位置", "asset_id": "證據原件",
+        "object_version": "原件不可變版本", "sha256": "證據原件摘要", "reviewer_id": "獨立覆核人",
+        "qualification_asset_id": "覆核當時資格證明", "reason_asset_id": "核決或退回理由原件",
+        "decision": "異人核決結果", "decided_at": "核決時間", "decision_sha256": "核決紀錄摘要",
+        "submission_id": "首次提交識別碼，查回時沿用", "provider": "原申報通路",
+        "approval_sha256": "提交所依核准摘要", "submitted_by": "提交人", "submitted_at": "提交意圖建立時間",
+        "original_case_version": "提交前的案件版本", "operation": "冪等操作名稱",
+        "key_sha256": "原冪等鍵摘要", "request_sha256": "原命令內容摘要",
+        "receipt_id": "通路回執號", "receipt_asset_id": "回執原件", "outcome": "收件或要求補正",
+        "capability": "限案件摘要用途", "model_version": "模型版本", "prompt_version": "提示版本",
+        "ruleset_version": "規則版本", "source_refs": "產稿時使用的案件證據識別碼清單",
+        "input_sha256": "證據清單摘要", "draft_asset_id": "未核定草稿原件", "status": "限未受信任草稿",
+        "event_hash": "含上一筆摘要的稽核紀錄摘要",
+    }
+
     def render(node):
         return RawStream()(node)
 
@@ -570,7 +601,7 @@ def apply_aml_catalog(tables):
                 rules = [render(rule) for rule in part.constraints or ()]
                 default = next((r[8:] for r in rules if r.startswith("DEFAULT ")), None)
                 t["checks"].extend(r for r in rules if r.startswith("CHECK "))
-                desc = next((r for r in rules if r.startswith("GENERATED ")), part.colname.replace("_", " "))
+                desc = next((r for r in rules if r.startswith("GENERATED ")), descriptions[part.colname])
                 t["columns"].append(c(part.colname, render(part.typeName), desc,
                                       "NOT NULL" in rules, default, "restricted_aml"))
             elif part.contype.name == "CONSTR_UNIQUE":

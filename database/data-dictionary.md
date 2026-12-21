@@ -783,13 +783,13 @@
 | `request_sha256` | `char(64)` | 是 | internal | 查核輸入 fingerprint |
 | `restricted_result_asset_id` | `uuid` | 否 | internal | 指向 core.object_asset，必須同一 tenant。 FK: `core.object_asset`。 |
 | `screened_at` | `timestamptz` | 否 | internal | 查核時間 |
-| `policy_version` | `text` | 否 | internal | 原查核政策版本 |
-| `provider_ref` | `text` | 否 | internal | 通路回覆參照 |
-| `restricted_identity_asset_id` | `uuid` | 否 | internal | 受限身份原件 FK: `core.object_asset`。 |
-| `expires_at` | `timestamptz` | 否 | internal | 原查核有效期限 |
-| `scope` | `jsonb` | 否 | internal | 查核範圍 |
-| `reason_code` | `text` | 否 | internal | 查核理由 |
-| `manual_required` | `boolean` | 是 | internal | 需人工覆核 預設 `false`。 |
+| `policy_version` | `text` | 否 | restricted_aml | 原查核政策版本 |
+| `provider_ref` | `text` | 否 | restricted_aml | 通路回覆參照 |
+| `restricted_identity_asset_id` | `uuid` | 否 | restricted_aml | 受限身份原件 FK: `core.object_asset`。 |
+| `expires_at` | `timestamptz` | 否 | restricted_aml | 原查核有效期限 |
+| `scope` | `jsonb` | 否 | restricted_aml | 查核範圍 |
+| `reason_code` | `text` | 否 | restricted_aml | 查核理由 |
+| `manual_required` | `boolean` | 是 | restricted_aml | 需人工覆核 預設 `false`。 |
 
 **約束：**
 
@@ -2539,13 +2539,13 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `id` | `uuid` | 是 | restricted_aml | id 預設 `gen_random_uuid()`。 |
-| `version` | `integer` | 是 | restricted_aml | version 預設 `1`。 |
-| `created_at` | `timestamptz` | 是 | restricted_aml | created at 預設 `clock_timestamp()`。 |
-| `updated_at` | `timestamptz` | 是 | restricted_aml | updated at 預設 `clock_timestamp()`。 |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `screening_id` | `uuid` | 是 | restricted_aml | screening id |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `version` | `integer` | 是 | restricted_aml | 資料版本 預設 `1`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | restricted_aml | 最近更新時間 預設 `clock_timestamp()`。 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `screening_id` | `uuid` | 是 | restricted_aml | 關聯篩檢 |
 
 **約束：**
 
@@ -2563,14 +2563,14 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `id` | `uuid` | 是 | restricted_aml | id 預設 `gen_random_uuid()`。 |
-| `version` | `integer` | 是 | restricted_aml | version 預設 `1`。 |
-| `created_at` | `timestamptz` | 是 | restricted_aml | created at 預設 `clock_timestamp()`。 |
-| `updated_at` | `timestamptz` | 是 | restricted_aml | updated at 預設 `clock_timestamp()`。 |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `evidence_asset_id` | `uuid` | 是 | restricted_aml | evidence asset id |
-| `added_by` | `uuid` | 是 | restricted_aml | added by |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `version` | `integer` | 是 | restricted_aml | 資料版本 預設 `1`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | restricted_aml | 最近更新時間 預設 `clock_timestamp()`。 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `evidence_asset_id` | `uuid` | 是 | restricted_aml | 案件證據原件 |
+| `added_by` | `uuid` | 是 | restricted_aml | 加入證據者 |
 
 **約束：**
 
@@ -2589,20 +2589,20 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `id` | `uuid` | 是 | restricted_aml | id 預設 `gen_random_uuid()`。 |
-| `version` | `integer` | 是 | restricted_aml | version 預設 `1`。 |
-| `created_at` | `timestamptz` | 是 | restricted_aml | created at 預設 `clock_timestamp()`。 |
-| `updated_at` | `timestamptz` | 是 | restricted_aml | updated at 預設 `clock_timestamp()`。 |
-| `application_id` | `uuid` | 是 | restricted_aml | application id |
-| `customer_id` | `uuid` | 是 | restricted_aml | customer id |
-| `form_version` | `text` | 是 | restricted_aml | form version |
-| `declaration_consent_id` | `uuid` | 是 | restricted_aml | declaration consent id |
-| `restricted_answer_asset_id` | `uuid` | 是 | restricted_aml | restricted answer asset id |
-| `restricted_document_ids` | `jsonb` | 是 | restricted_aml | restricted document ids 預設 `CAST('[]' AS jsonb)`。 |
-| `customer_signature_id` | `uuid` | 是 | restricted_aml | customer signature id |
-| `received_at` | `timestamptz` | 是 | restricted_aml | received at |
-| `state` | `text` | 是 | restricted_aml | state 預設 `'received'`。 |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `version` | `integer` | 是 | restricted_aml | 資料版本 預設 `1`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | restricted_aml | 最近更新時間 預設 `clock_timestamp()`。 |
+| `application_id` | `uuid` | 是 | restricted_aml | 原服務申請 |
+| `customer_id` | `uuid` | 是 | restricted_aml | 聲明客戶 |
+| `form_version` | `text` | 是 | restricted_aml | 聲明表單版本 |
+| `declaration_consent_id` | `uuid` | 是 | restricted_aml | 聲明同意紀錄 |
+| `restricted_answer_asset_id` | `uuid` | 是 | restricted_aml | 受限答案原件 |
+| `restricted_document_ids` | `jsonb` | 是 | restricted_aml | 受限附件識別碼清單 預設 `CAST('[]' AS jsonb)`。 |
+| `customer_signature_id` | `uuid` | 是 | restricted_aml | 原客戶簽署紀錄 |
+| `received_at` | `timestamptz` | 是 | restricted_aml | 收件時間 |
+| `state` | `text` | 是 | restricted_aml | 聲明收件或補件狀態 預設 `'received'`。 |
 
 **約束：**
 
@@ -2625,16 +2625,16 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `id` | `uuid` | 是 | restricted_aml | id 預設 `gen_random_uuid()`。 |
-| `version` | `integer` | 是 | restricted_aml | version 預設 `1`。 |
-| `created_at` | `timestamptz` | 是 | restricted_aml | created at 預設 `clock_timestamp()`。 |
-| `updated_at` | `timestamptz` | 是 | restricted_aml | updated at 預設 `clock_timestamp()`。 |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `auditor_actor_id` | `uuid` | 是 | restricted_aml | auditor actor id |
-| `granted_by` | `uuid` | 是 | restricted_aml | granted by |
-| `reason_code` | `text` | 是 | restricted_aml | reason code |
-| `expires_at` | `timestamptz` | 是 | restricted_aml | expires at |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `version` | `integer` | 是 | restricted_aml | 資料版本 預設 `1`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | restricted_aml | 最近更新時間 預設 `clock_timestamp()`。 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `auditor_actor_id` | `uuid` | 是 | restricted_aml | 單案獲授權稽核人 |
+| `granted_by` | `uuid` | 是 | restricted_aml | 授權人 |
+| `reason_code` | `text` | 是 | restricted_aml | 授權事由碼 |
+| `expires_at` | `timestamptz` | 是 | restricted_aml | 讀取授權截止時間 |
 
 **約束：**
 
@@ -2654,14 +2654,14 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `id` | `uuid` | 是 | restricted_aml | id 預設 `gen_random_uuid()`。 |
-| `created_at` | `timestamptz` | 是 | restricted_aml | created at 預設 `clock_timestamp()`。 |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `application_id` | `uuid` | 是 | restricted_aml | application id |
-| `original_payment_id` | `uuid` | 是 | restricted_aml | original payment id |
-| `policy_version` | `text` | 是 | restricted_aml | policy version |
-| `referred_by` | `uuid` | 是 | restricted_aml | referred by |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `application_id` | `uuid` | 是 | restricted_aml | 原服務申請 |
+| `original_payment_id` | `uuid` | 是 | restricted_aml | 原付款識別碼 |
+| `policy_version` | `text` | 是 | restricted_aml | 轉介政策版本 |
+| `referred_by` | `uuid` | 是 | restricted_aml | 轉介人 |
 
 **約束：**
 
@@ -2681,17 +2681,17 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `revision` | `integer` | 是 | restricted_aml | revision |
-| `case_version` | `integer` | 是 | restricted_aml | case version |
-| `maker_id` | `uuid` | 是 | restricted_aml | maker id |
-| `created_at` | `timestamptz` | 是 | restricted_aml | created at |
-| `content_asset_id` | `uuid` | 是 | restricted_aml | content asset id |
-| `document_sha256` | `char(64)` | 是 | restricted_aml | document sha256 |
-| `evidence_count` | `integer` | 是 | restricted_aml | evidence count |
-| `correction_of` | `integer` | 否 | restricted_aml | correction of |
-| `original_receipt_id` | `text` | 否 | restricted_aml | original receipt id |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `case_version` | `integer` | 是 | restricted_aml | 完成此動作的案件版本 |
+| `maker_id` | `uuid` | 是 | restricted_aml | 原稿製作者 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 |
+| `content_asset_id` | `uuid` | 是 | restricted_aml | 逐字原稿物件 |
+| `document_sha256` | `char(64)` | 是 | restricted_aml | 核決所綁定的原稿摘要 |
+| `evidence_count` | `integer` | 是 | restricted_aml | 封存時的證據總數 |
+| `correction_of` | `integer` | 否 | restricted_aml | 補正對應的舊版次 |
+| `original_receipt_id` | `text` | 否 | restricted_aml | 補正所依原回執號 |
 
 **約束：**
 
@@ -2718,15 +2718,15 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `revision` | `integer` | 是 | restricted_aml | revision |
-| `position` | `integer` | 是 | restricted_aml | position |
-| `evidence_count` | `integer` | 是 | restricted_aml | evidence count |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `position` | `integer` | 是 | restricted_aml | 自 1 起的順序 |
+| `evidence_count` | `integer` | 是 | restricted_aml | 封存時的證據總數 |
 | `previous_position` | `integer` | 否 | restricted_aml | GENERATED ALWAYS AS (NULLIF(position, 1) - 1) STORED |
-| `asset_id` | `uuid` | 是 | restricted_aml | asset id |
-| `object_version` | `text` | 是 | restricted_aml | object version |
-| `sha256` | `char(64)` | 是 | restricted_aml | sha256 |
+| `asset_id` | `uuid` | 是 | restricted_aml | 證據原件 |
+| `object_version` | `text` | 是 | restricted_aml | 原件不可變版本 |
+| `sha256` | `char(64)` | 是 | restricted_aml | 證據原件摘要 |
 
 **約束：**
 
@@ -2748,18 +2748,18 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `revision` | `integer` | 是 | restricted_aml | revision |
-| `maker_id` | `uuid` | 是 | restricted_aml | maker id |
-| `document_sha256` | `char(64)` | 是 | restricted_aml | document sha256 |
-| `reviewer_id` | `uuid` | 是 | restricted_aml | reviewer id |
-| `qualification_asset_id` | `uuid` | 是 | restricted_aml | qualification asset id |
-| `reason_asset_id` | `uuid` | 是 | restricted_aml | reason asset id |
-| `decision` | `text` | 是 | restricted_aml | decision |
-| `decided_at` | `timestamptz` | 是 | restricted_aml | decided at |
-| `case_version` | `integer` | 是 | restricted_aml | case version |
-| `decision_sha256` | `char(64)` | 是 | restricted_aml | decision sha256 |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `maker_id` | `uuid` | 是 | restricted_aml | 原稿製作者 |
+| `document_sha256` | `char(64)` | 是 | restricted_aml | 核決所綁定的原稿摘要 |
+| `reviewer_id` | `uuid` | 是 | restricted_aml | 獨立覆核人 |
+| `qualification_asset_id` | `uuid` | 是 | restricted_aml | 覆核當時資格證明 |
+| `reason_asset_id` | `uuid` | 是 | restricted_aml | 核決或退回理由原件 |
+| `decision` | `text` | 是 | restricted_aml | 異人核決結果 |
+| `decided_at` | `timestamptz` | 是 | restricted_aml | 核決時間 |
+| `case_version` | `integer` | 是 | restricted_aml | 完成此動作的案件版本 |
+| `decision_sha256` | `char(64)` | 是 | restricted_aml | 核決紀錄摘要 |
 
 **約束：**
 
@@ -2783,20 +2783,20 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `submission_id` | `uuid` | 是 | restricted_aml | submission id |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `revision` | `integer` | 是 | restricted_aml | revision |
-| `provider` | `text` | 是 | restricted_aml | provider |
-| `approval_sha256` | `char(64)` | 是 | restricted_aml | approval sha256 |
-| `decision` | `text` | 是 | restricted_aml | decision 預設 `'approve'`。 |
-| `submitted_by` | `uuid` | 是 | restricted_aml | submitted by |
-| `submitted_at` | `timestamptz` | 是 | restricted_aml | submitted at |
-| `original_case_version` | `integer` | 是 | restricted_aml | original case version |
-| `case_version` | `integer` | 是 | restricted_aml | case version |
-| `operation` | `text` | 是 | restricted_aml | operation 預設 `'command_aml_filing'`。 |
-| `key_sha256` | `char(64)` | 是 | restricted_aml | key sha256 |
-| `request_sha256` | `char(64)` | 是 | restricted_aml | request sha256 |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `submission_id` | `uuid` | 是 | restricted_aml | 首次提交識別碼，查回時沿用 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `provider` | `text` | 是 | restricted_aml | 原申報通路 |
+| `approval_sha256` | `char(64)` | 是 | restricted_aml | 提交所依核准摘要 |
+| `decision` | `text` | 是 | restricted_aml | 異人核決結果 預設 `'approve'`。 |
+| `submitted_by` | `uuid` | 是 | restricted_aml | 提交人 |
+| `submitted_at` | `timestamptz` | 是 | restricted_aml | 提交意圖建立時間 |
+| `original_case_version` | `integer` | 是 | restricted_aml | 提交前的案件版本 |
+| `case_version` | `integer` | 是 | restricted_aml | 完成此動作的案件版本 |
+| `operation` | `text` | 是 | restricted_aml | 冪等操作名稱 預設 `'command_aml_filing'`。 |
+| `key_sha256` | `char(64)` | 是 | restricted_aml | 原冪等鍵摘要 |
+| `request_sha256` | `char(64)` | 是 | restricted_aml | 原命令內容摘要 |
 
 **約束：**
 
@@ -2823,17 +2823,17 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `submission_id` | `uuid` | 是 | restricted_aml | submission id |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `revision` | `integer` | 是 | restricted_aml | revision |
-| `provider` | `text` | 是 | restricted_aml | provider |
-| `approval_sha256` | `char(64)` | 是 | restricted_aml | approval sha256 |
-| `receipt_id` | `text` | 是 | restricted_aml | receipt id |
-| `outcome` | `text` | 是 | restricted_aml | outcome |
-| `received_at` | `timestamptz` | 是 | restricted_aml | received at |
-| `case_version` | `integer` | 是 | restricted_aml | case version |
-| `receipt_asset_id` | `uuid` | 是 | restricted_aml | receipt asset id |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `submission_id` | `uuid` | 是 | restricted_aml | 首次提交識別碼，查回時沿用 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `provider` | `text` | 是 | restricted_aml | 原申報通路 |
+| `approval_sha256` | `char(64)` | 是 | restricted_aml | 提交所依核准摘要 |
+| `receipt_id` | `text` | 是 | restricted_aml | 通路回執號 |
+| `outcome` | `text` | 是 | restricted_aml | 收件或要求補正 |
+| `received_at` | `timestamptz` | 是 | restricted_aml | 收件時間 |
+| `case_version` | `integer` | 是 | restricted_aml | 完成此動作的案件版本 |
+| `receipt_asset_id` | `uuid` | 是 | restricted_aml | 回執原件 |
 
 **約束：**
 
@@ -2856,18 +2856,18 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `id` | `uuid` | 是 | restricted_aml | id |
-| `case_id` | `uuid` | 是 | restricted_aml | case id |
-| `capability` | `text` | 是 | restricted_aml | capability |
-| `model_version` | `text` | 是 | restricted_aml | model version |
-| `prompt_version` | `text` | 是 | restricted_aml | prompt version |
-| `ruleset_version` | `text` | 是 | restricted_aml | ruleset version |
-| `source_refs` | `jsonb` | 是 | restricted_aml | source refs |
-| `input_sha256` | `char(64)` | 是 | restricted_aml | input sha256 |
-| `draft_asset_id` | `uuid` | 是 | restricted_aml | draft asset id |
-| `status` | `text` | 是 | restricted_aml | status |
-| `created_at` | `timestamptz` | 是 | restricted_aml | created at |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `capability` | `text` | 是 | restricted_aml | 限案件摘要用途 |
+| `model_version` | `text` | 是 | restricted_aml | 模型版本 |
+| `prompt_version` | `text` | 是 | restricted_aml | 提示版本 |
+| `ruleset_version` | `text` | 是 | restricted_aml | 規則版本 |
+| `source_refs` | `jsonb` | 是 | restricted_aml | 產稿時使用的案件證據識別碼清單 |
+| `input_sha256` | `char(64)` | 是 | restricted_aml | 證據清單摘要 |
+| `draft_asset_id` | `uuid` | 是 | restricted_aml | 未核定草稿原件 |
+| `status` | `text` | 是 | restricted_aml | 限未受信任草稿 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 |
 
 **約束：**
 
@@ -2887,10 +2887,10 @@
 
 | 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
 |---|---|---|---|---|
-| `tenant_id` | `uuid` | 是 | restricted_aml | tenant id |
-| `id` | `uuid` | 是 | restricted_aml | id |
-| `position` | `bigint` | 是 | restricted_aml | position |
-| `event_hash` | `char(64)` | 是 | restricted_aml | event hash |
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 |
+| `position` | `bigint` | 是 | restricted_aml | 自 1 起的順序 |
+| `event_hash` | `char(64)` | 是 | restricted_aml | 含上一筆摘要的稽核紀錄摘要 |
 
 **約束：**
 
