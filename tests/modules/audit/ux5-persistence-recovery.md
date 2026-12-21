@@ -44,3 +44,18 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs --tb=short \
   tests/modules/audit/test_ux5_population_lock.py::test_http_projection_and_retries_with_explicit_synthetic_source \
   qa/test_ux_v4_audit.py qa/test_ux_v4_analytics.py::test_audit_pack_must_be_sealed_and_assigned
 ```
+
+## 完整回歸與交審
+
+早期接線回歸為 223 通過、1 失敗、1 略過。未裝配 provider 時，GET /audit/workspace 先取用空的 audit.workspace，未執行身分及可用性檢查。早期未提交狀態無獨立 SHA。自 `8e615eb17567ba739bd69c4c32dea28621281c45` 起，http.register 的 workspace 先求值 actor(request, AUDITOR | OWNER)。`qa/test_ux_v4_audit.py::test_audit_without_synthetic_provider_is_unavailable` 在上述焦點及下列完整回歸均通過。
+
+在 `4db1ea8423ca819775f0c45b4ec012ff39d00629` 執行，後續交審提交僅補本頁。兩個命令均退出 0。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs --tb=short tests/modules/audit qa/test_ux_v4_audit.py qa/test_ux_v4_analytics.py
+node --test --test-concurrency=2 tests/modules/audit/*.test.mjs
+```
+
+- Python 225 通過、0 失敗、2 略過，861.63 秒。1 項 Starlette TestClient 棄用警告。離線 PostgreSQL 約束通過。
+- Node 189 通過、0 失敗、0 略過。
+- 略過的 test_postgres_restart_and_transactions 與 test_hosted_forced_rls 需要授權 runner 上的多連線 PostgreSQL。請在同候選 ci.yml 的 contracts-and-documentation 模組測試核對兩案確有執行。若 runner 缺 PostgreSQL 16+，略過時仍須保留恢復、原子回滾、併發與 RLS 驗收缺口。獨審及 CI 結果由本卡候選紀錄接回 UX5-AUDIT W01–W04。
