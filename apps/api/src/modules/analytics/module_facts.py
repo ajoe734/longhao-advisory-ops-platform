@@ -58,6 +58,60 @@ def mins(start, end):
     return Decimal(str((end - start).total_seconds())) / 60
 
 
+def _renewal_replay(state, tenant, original, row):
+    from modules.crm.domain import OPPORTUNITY_OPEN_STATES
+
+    at = row.evaluated_at
+    signal = original.signal
+    offer = original.offer
+    if (row.reason != "duplicate_open_opportunity" or row.opportunity_id is not None
+            or at < original.evaluated_at or row.rule_number != original.rule_number
+            or not offer or row.offer != offer or offer.code != signal.offer_code or offer.status != "approved"
+            or not signal.eligible or signal.service_restricted or row.signal != replace(signal, id=row.signal.id)):
+        return False
+
+    key = tenant, original.opportunity_id
+    assignment = state.source_assignments.get(key)
+    opportunity = state.opportunities.get(key)
+    if (not assignment or assignment.source != "S05" or assignment.signal != signal
+            or assignment.rule_number != original.rule_number or assignment.offer != offer
+            or assignment.assigned_at != original.evaluated_at
+            or not opportunity or opportunity.id != original.opportunity_id or opportunity.tenant_id != tenant
+            or opportunity.created_at != assignment.assigned_at or opportunity.customer_id != signal.customer_id
+            or opportunity.kind != "renewal" or opportunity.contract_service_id != signal.current_contract_id
+            or opportunity.target_service_code != offer.service_code or opportunity.open_reason_code != signal.condition):
+        return False
+
+    # Within one atomic generation M10 just created this target. Across
+    # receipts the duplicate has no direct link, so reconstruct the open set.
+    if row.generation_id == original.generation_id:
+        return True
+    if opportunity.status == "converted":
+        if not opportunity.converted_at or opportunity.converted_at <= at:
+            return False
+    elif opportunity.status == "lost":
+        if not assignment.failed_at or assignment.failed_at <= at:
+            return False
+    elif opportunity.status not in OPPORTUNITY_OPEN_STATES:
+        return False
+
+    for (owner, identifier), other in state.opportunities.items():
+        if (owner != tenant or other.tenant_id != tenant or identifier == original.opportunity_id
+                or other.customer_id != signal.customer_id or other.target_service_code != offer.service_code
+                or other.created_at > at):
+            continue
+        link = state.source_assignments.get((tenant, identifier))
+        if link and link.source == "S06":
+            continue
+        # Only a demonstrably earlier closure rules out a competing target.
+        if other.status == "converted" and other.converted_at and other.converted_at < at:
+            continue
+        if other.status == "lost" and link and link.failed_at and link.failed_at < at:
+            continue
+        return False
+    return True
+
+
 class ModuleFacts:
     def __init__(self, world: Callable[[], Any], store=None):
         self.store = store
@@ -404,9 +458,7 @@ class ModuleFacts:
                 run = state.source_generations[tenant, row.generation_id]
                 refs.append(Evidence("M10", "source_generation", run.id, run.generated_at, str(run.rule_number)))
                 refs.append(Evidence("M10", "source_decision", row.signal.id, row.evaluated_at, str(row.rule_number)))
-                if (original and row.reason == "duplicate_open_opportunity" and row.opportunity_id is None
-                        and row.generation_id == original.generation_id and row.rule_number == original.rule_number
-                        and row.offer == original.offer and row.signal == replace(original.signal, id=row.signal.id)):
+                if original and _renewal_replay(state, tenant, original, row):
                     # Keep both references. Only the assignment owns the conversion window.
                     continue
                 wins = [win for win in approved.get(row.opportunity_id, ())
