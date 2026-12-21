@@ -245,11 +245,25 @@ class CommissionService:
         self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None
     ) -> ServiceResponse:
         self._authorize(context, {"commission_operator"})
-        policy_id, period_start, period_end, revenue_cutoff_at, recognition_ids = self._parse_run_request(body)
+        request = body.copy()
+        compare_id = require_uuid(request.pop("compare_policy_id"), "compare_policy_id") if "compare_policy_id" in request else None
+        policy_id, period_start, period_end, revenue_cutoff_at, recognition_ids = self._parse_run_request(request)
+        if compare_id:
+            if compare_id == policy_id or "assumption_overrides_asset_id" in request:
+                raise ValidationError("comparison requires distinct policies without overrides", field_name="compare_policy_id")
+            ids = request.get("recognition_ids", [])
+            if not isinstance(ids, list) or len(ids) != len(recognition_ids):
+                raise ValidationError("expected unique recognition IDs", field_name="recognition_ids")
         correlation_id = self._correlation(correlation_id)
 
         def mutate(state: StoreState) -> _Outcome:
             policy = self._stored_policy(state, context.tenant_id, policy_id)
+            if compare_id:
+                other = self._stored_policy(state, context.tenant_id, compare_id)
+                result = self._compare_policies(
+                    context, policy, other, period_start, period_end, revenue_cutoff_at, recognition_ids
+                )
+                return _Outcome(result, 201, None, None, None)
             lines, unapproved, control_total, currency, _years = self._compute_lines(
                 context, policy, period_start, period_end, revenue_cutoff_at, recognition_ids
             )
@@ -856,6 +870,84 @@ class CommissionService:
         return self.repository.atomic(mutate)
 
     # ---- calculation helpers -------------------------------------------------
+
+    def _compare_policies(
+        self, context: ActorContext, left: CommissionPolicy, right: CommissionPolicy,
+        start: date, end: date, cutoff: datetime, ids: set[str],
+    ) -> dict[str, Any]:
+        # Materialize the immutable port facts once. Neither calculation reads a provider.
+        facts = sorted(self.revenue.eligible_recognitions(
+            context.tenant_id, period_start=start, period_end=end, revenue_cutoff_at=cutoff,
+            recognition_ids=tuple(sorted(ids)),
+        ), key=lambda fact: fact.recognition_id)
+        actual = {fact.recognition_id for fact in facts}
+        if not facts or len(actual) != len(facts) or (ids and actual != ids):
+            raise ConflictError("missing or duplicate comparison revenue", code="comparison_basis_incomplete")
+        currency = facts[0].currency
+        cohorts = {}
+        frozen = []
+        evidence = []
+        for fact in facts:
+            if (fact.currency != currency or fact.occurred_at > cutoff
+                    or not start <= fact.occurred_at.date() < end):
+                raise ConflictError("inconsistent comparison revenue", code="comparison_basis_inconsistent")
+            if fact.customer_id not in cohorts:
+                cohorts[fact.customer_id] = self.ownership.cohort(context.tenant_id, fact.customer_id, cutoff)
+            cohort = cohorts[fact.customer_id]
+            if (cohort.customer_id != fact.customer_id or cohort.customer_year < 1
+                    or not isinstance(cohort.continuous_auto_renew, bool)):
+                raise ConflictError("invalid cohort", code="comparison_basis_inconsistent")
+            conversion = self.conversions.assisted_conversion(context.tenant_id, fact.recognition_id)
+            if conversion and (not conversion.salesperson_id or not conversion.conversion_id
+                               or not isinstance(conversion.approved, bool)):
+                raise ConflictError("invalid conversion", code="comparison_basis_inconsistent")
+            frozen.append((fact, cohort, conversion))
+            evidence.append({
+                "recognition_id": fact.recognition_id, "contract_id": fact.contract_id,
+                "customer_id": fact.customer_id, "occurred_at": wire_time(fact.occurred_at),
+                "basis": money(fact.eligible_untaxed_amount, currency),
+                "customer_year": cohort.customer_year, "continuous_auto_renew": cohort.continuous_auto_renew,
+                "current_owner_id": cohort.current_owner_id, "marketing_attribution_id": cohort.marketing_attribution_id,
+                "conversion_id": conversion.conversion_id if conversion else None,
+                "salesperson_id": conversion.salesperson_id if conversion else None,
+                "conversion_approved": conversion.approved if conversion else None,
+            })
+        snapshot = {
+            "period_start": start.isoformat(), "period_end": end.isoformat(),
+            "revenue_cutoff_at": wire_time(cutoff), "rows": evidence,
+        }
+        digest = canonical_hash({"tenant": context.tenant_id, "snapshot": snapshot})
+
+        def side(policy: CommissionPolicy) -> tuple[dict[str, Any], Decimal]:
+            assumptions = {f"policy:{name}" for name in policy.unresolved_parameters()}
+            total = Decimal(0)
+            lines = []
+            for fact, cohort, conversion in frozen:
+                split = calculation.compute_split(fact, cohort, conversion, policy)
+                assumptions.update(split.unapproved_assumptions)
+                total += split.base_pool
+                lines.append(calculation.line_snapshot(fact, cohort, conversion, policy, split))
+            return {
+                "policy_id": policy.id, "policy_version": policy.policy_version, "resource_version": policy.version,
+                "policy_sha256": policy.content_hash(), "effective_from": wire_time(policy.effective_from),
+                "effective_until": wire_time(policy.effective_until) if policy.effective_until else None,
+                "state": policy.state, "live_payable": False, "unapproved_assumptions": sorted(assumptions),
+                "basis_sha256": digest, "lines": lines, "control_total": money(total, currency),
+            }, total
+
+        a, total_a = side(left)
+        b, total_b = side(right)
+        def difference(field: str) -> dict[str, Any]:
+            return money(sum(
+                Decimal(y[field]["amount"]) - Decimal(x[field]["amount"])
+                for x, y in zip(a["lines"], b["lines"], strict=True)
+            ), currency)
+
+        return {
+            "preview_id": new_id(), "live_payable": False, "basis_sha256": digest,
+            "split_delta": {name: difference(name) for name in ("marketing_award", "sales_award", "company_retained")},
+            "snapshot": snapshot, "a": a, "b": b, "delta": money(total_b - total_a, currency),
+        }
 
     def _compute_lines(
         self,

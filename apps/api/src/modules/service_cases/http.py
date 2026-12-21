@@ -54,7 +54,9 @@ def _request_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 
 _UNSET = object()
+_REVIEW_COMMANDS = {"receive_annual_review_due", "update_annual_review"}
 _IDEMPOTENT_OPERATIONS = {
+    *_REVIEW_COMMANDS,
     "create_service_case",
     "record_service_fulfillment",
     "add_case_interaction",
@@ -92,7 +94,7 @@ class M13Controller:
         headers = _request_headers(headers or {})
         correlation_id = headers.get("x-correlation-id") or new_id()
         response_headers = {"X-Correlation-Id": correlation_id}
-        if operation_id == "get_service_costs":
+        if operation_id in {"get_service_costs", "get_annual_review", *_REVIEW_COMMANDS}:
             response_headers["Cache-Control"] = "private, no-store"
         started = perf_counter()
         try:
@@ -164,6 +166,18 @@ class M13Controller:
             )
         key = headers["idempotency-key"]
         version = self._if_match(headers.get("if-match"))
+        # Internal dispatch only. No public grants or uncatalogued FastAPI routes.
+        if operation_id == "receive_annual_review_due":
+            return self.service.receive_annual_review_due(
+                context, body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
+            )
+        if operation_id == "get_annual_review":
+            return self.service.get_annual_review(context, path.get("case_id", ""), correlation_id=correlation_id)
+        if operation_id == "update_annual_review":
+            return self.service.update_annual_review(
+                context, path.get("case_id", ""), body, expected_version=version,
+                idempotency_key=key, correlation_id=correlation_id,
+            )
         if operation_id == "create_service_case":
             return self.service.create_service_case(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "list_service_cases":
@@ -288,7 +302,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/webhooks/service-response-receipts", "receive_service_response_receipt"),
     ("POST", "/service-response-drafts/{draft_id}/approval", "approve_service_response_draft"),
 )
-_JSON_OPERATIONS = frozenset(operation for method, _, operation in ROUTES if method == "POST")
+_JSON_OPERATIONS = frozenset(operation for method, _, operation in ROUTES if method == "POST") | _REVIEW_COMMANDS
 
 
 def create_fastapi_router(

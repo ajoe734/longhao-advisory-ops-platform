@@ -1,8 +1,8 @@
 # 資料字典
 
-版本 1.0.0。由 `tools/build_schema.py` 生成，與 `migrations/0001_domains.sql` 同一來源。
+版本 1.1.0。由 `tools/build_schema.py` 生成，包含 0001–0005，受限缺件見 `aml.history_gap`。
 
-所有業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。
+除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。
 
 保存類型是 `core.retention_policy.policy_code` 的分類，不是自動套用的天數。政策未核准／起算事件未發生／legal hold 未解除時禁止刪除。
 
@@ -774,20 +774,28 @@
 | `version` | `integer` | 是 | internal | CAS 樂觀鎖版本；更新時由資料庫遞增。 預設 `1`。 |
 | `created_at` | `timestamptz` | 是 | internal | 建立的 UTC 絕對時間。 預設 `clock_timestamp()`。 |
 | `updated_at` | `timestamptz` | 是 | internal | 最近更新時間；歷史證據列不可更新。 預設 `clock_timestamp()`。 |
-| `status` | `text` | 是 | internal | 狀態：pending / clear / possible_match / confirmed_match / error 預設 `'pending'`。 |
+| `status` | `text` | 是 | internal | 狀態：pending / clear / possible_match / confirmed_match / error / identity_conflict / edd_required 預設 `'pending'`。 |
 | `customer_id` | `uuid` | 是 | internal | 指向 customer.customer，必須同一 tenant。 FK: `customer.customer`。 |
 | `submission_id` | `uuid` | 是 | internal | 指向 kyc.submission，必須同一 tenant。 FK: `kyc.submission`。 |
 | `provider` | `text` | 是 | internal | 名單 provider |
 | `provider_request_id` | `text` | 是 | internal | 查核唯一請求 |
-| `list_version` | `text` | 是 | internal | 名單版本 |
+| `list_version` | `text` | 否 | internal | 名單版本 |
 | `request_sha256` | `char(64)` | 是 | internal | 查核輸入 fingerprint |
 | `restricted_result_asset_id` | `uuid` | 否 | internal | 指向 core.object_asset，必須同一 tenant。 FK: `core.object_asset`。 |
 | `screened_at` | `timestamptz` | 否 | internal | 查核時間 |
+| `policy_version` | `text` | 否 | restricted_aml | 原查核政策版本 |
+| `provider_ref` | `text` | 否 | restricted_aml | 通路回覆參照 |
+| `restricted_identity_asset_id` | `uuid` | 否 | restricted_aml | 受限身份原件 FK: `core.object_asset`。 |
+| `expires_at` | `timestamptz` | 否 | restricted_aml | 原查核有效期限 |
+| `scope` | `jsonb` | 否 | restricted_aml | 查核範圍 |
+| `reason_code` | `text` | 否 | restricted_aml | 查核理由 |
+| `manual_required` | `boolean` | 是 | restricted_aml | 需人工覆核 預設 `false`。 |
 
 **約束：**
 
-- `CHECK (status IN ('pending','clear','possible_match','confirmed_match','error'))`
-- UNIQUE `(tenant_id, provider, provider_request_id)`。
+- `CHECK (status IN ('pending','clear','possible_match','confirmed_match','error','identity_conflict','edd_required'))`
+- `CHECK (scope IS NULL OR jsonb_typeof(scope)='array')`
+- `UNIQUE (tenant_id,provider,provider_request_id) WHERE provider_request_id <> ''`
 
 ## aml.case_file
 
@@ -804,17 +812,19 @@
 | `updated_at` | `timestamptz` | 是 | internal | 最近更新時間；歷史證據列不可更新。 預設 `clock_timestamp()`。 |
 | `status` | `text` | 是 | internal | 狀態：open / under_review / escalated / cleared / rejected / closed 預設 `'open'`。 |
 | `customer_id` | `uuid` | 是 | internal | 指向 customer.customer，必須同一 tenant。 FK: `customer.customer`。 |
-| `screening_id` | `uuid` | 是 | internal | 指向 aml.screening，必須同一 tenant。 FK: `aml.screening`。 |
+| `screening_id` | `uuid` | 否 | internal | 指向 aml.screening，必須同一 tenant。 FK: `aml.screening`。 |
 | `owner_actor_id` | `uuid` | 否 | internal | 指向 core.actor，必須同一 tenant。 FK: `core.actor`。 |
-| `risk_level` | `text` | 是 | internal | low/medium/high/undetermined |
+| `risk_level` | `text` | 是 | internal | low/standard/high |
 | `restricted_notes_ciphertext` | `bytea` | 否 | restricted_aml | 案件註記加密 |
 | `key_ref` | `text` | 否 | internal | KMS ref |
 | `next_review_at` | `timestamptz` | 否 | internal | 下一個必要覆核時間 |
+| `legacy_risk_level` | `text` | 否 | internal | 升級前 medium 或 undetermined 原值 |
+| `application_id` | `uuid` | 否 | internal | 缺歷史歸屬時保留 NULL 並拒絕處理 FK: `customer.application`。 |
 
 **約束：**
 
 - `CHECK (status IN ('open','under_review','escalated','cleared','rejected','closed'))`
-- `CHECK (risk_level IN ('low','medium','high','undetermined'))`
+- `CHECK (risk_level IN ('low','standard','high'))`
 
 ## aml.case_action
 
@@ -862,7 +872,8 @@
 **約束：**
 
 - `CHECK (decision IN ('approved','pending','denied','expired'))`
-- `CHECK (valid_until > decided_at)`
+- `CHECK (decision='expired' OR valid_until > decided_at)`
+- UNIQUE `(tenant_id, application_id, version)`。
 
 ## research.candidate
 
@@ -2519,3 +2530,372 @@
 
 - `CHECK (amount >= 0)`
 - UNIQUE `(tenant_id, entry_id)`。
+
+## aml.case_screening_link
+
+**寫入負責：** M04。**用途：** 同案查核歷史
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `version` | `integer` | 是 | restricted_aml | 資料版本 預設 `1`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | restricted_aml | 最近更新時間 預設 `clock_timestamp()`。 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `screening_id` | `uuid` | 是 | restricted_aml | 關聯篩檢 |
+
+**約束：**
+
+- `CHECK (version > 0)`
+- `PRIMARY KEY (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, screening_id) REFERENCES aml.screening (tenant_id, id)`
+- UNIQUE `(tenant_id, case_id, screening_id)`。
+
+## aml.case_evidence_link
+
+**寫入負責：** M04。**用途：** 同案受限證據
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `version` | `integer` | 是 | restricted_aml | 資料版本 預設 `1`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | restricted_aml | 最近更新時間 預設 `clock_timestamp()`。 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `evidence_asset_id` | `uuid` | 是 | restricted_aml | 案件證據原件 |
+| `added_by` | `uuid` | 是 | restricted_aml | 加入證據者 |
+
+**約束：**
+
+- `CHECK (version > 0)`
+- `PRIMARY KEY (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, evidence_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, added_by) REFERENCES core.actor (tenant_id, id)`
+- UNIQUE `(tenant_id, case_id, evidence_asset_id)`。
+
+## aml.declaration_receipt
+
+**寫入負責：** M04。**用途：** 申請聲明收件，不能作為核准
+
+**保存分類：** `aml`。**歷史保護：** 版本化更新，version 由 DB 遞增；依服務狀態機操作。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `version` | `integer` | 是 | restricted_aml | 資料版本 預設 `1`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | restricted_aml | 最近更新時間 預設 `clock_timestamp()`。 |
+| `application_id` | `uuid` | 是 | restricted_aml | 原服務申請 |
+| `customer_id` | `uuid` | 是 | restricted_aml | 聲明客戶 |
+| `form_version` | `text` | 是 | restricted_aml | 聲明表單版本 |
+| `declaration_consent_id` | `uuid` | 是 | restricted_aml | 聲明同意紀錄 |
+| `restricted_answer_asset_id` | `uuid` | 是 | restricted_aml | 受限答案原件 |
+| `restricted_document_ids` | `jsonb` | 是 | restricted_aml | 受限附件識別碼清單 預設 `CAST('[]' AS jsonb)`。 |
+| `customer_signature_id` | `uuid` | 是 | restricted_aml | 原客戶簽署紀錄 |
+| `received_at` | `timestamptz` | 是 | restricted_aml | 收件時間 |
+| `state` | `text` | 是 | restricted_aml | 聲明收件或補件狀態 預設 `'received'`。 |
+
+**約束：**
+
+- `CHECK (version > 0)`
+- `CHECK (state IN ('received', 'requires_information'))`
+- `CHECK (jsonb_typeof(restricted_document_ids) = 'array')`
+- `PRIMARY KEY (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, application_id) REFERENCES customer.application (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, customer_id) REFERENCES customer.customer (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, declaration_consent_id) REFERENCES customer.consent (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, restricted_answer_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, customer_signature_id) REFERENCES contract.customer_signature (tenant_id, id)`
+- UNIQUE `(tenant_id, application_id)`。
+
+## aml.case_read_grant
+
+**寫入負責：** M04。**用途：** 內稽限時單案授權
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `version` | `integer` | 是 | restricted_aml | 資料版本 預設 `1`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | restricted_aml | 最近更新時間 預設 `clock_timestamp()`。 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `auditor_actor_id` | `uuid` | 是 | restricted_aml | 單案獲授權稽核人 |
+| `granted_by` | `uuid` | 是 | restricted_aml | 授權人 |
+| `reason_code` | `text` | 是 | restricted_aml | 授權事由碼 |
+| `expires_at` | `timestamptz` | 是 | restricted_aml | 讀取授權截止時間 |
+
+**約束：**
+
+- `CHECK (version > 0)`
+- `CHECK (length(reason_code) BETWEEN 1 AND 80)`
+- `CHECK (expires_at > created_at)`
+- `PRIMARY KEY (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, auditor_actor_id) REFERENCES core.actor (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, granted_by) REFERENCES core.actor (tenant_id, id)`
+
+## aml.case_payment_referral
+
+**寫入負責：** M04。**用途：** 原付款與申請轉介
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 預設 `gen_random_uuid()`。 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 預設 `clock_timestamp()`。 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `application_id` | `uuid` | 是 | restricted_aml | 原服務申請 |
+| `original_payment_id` | `uuid` | 是 | restricted_aml | 原付款識別碼 |
+| `policy_version` | `text` | 是 | restricted_aml | 轉介政策版本 |
+| `referred_by` | `uuid` | 是 | restricted_aml | 轉介人 |
+
+**約束：**
+
+- `CHECK (length(policy_version) BETWEEN 1 AND 80)`
+- `PRIMARY KEY (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, application_id) REFERENCES customer.application (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, original_payment_id) REFERENCES finance.payment (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, referred_by) REFERENCES core.actor (tenant_id, id)`
+- UNIQUE `(tenant_id, original_payment_id)`。
+
+## aml.filing_revision
+
+**寫入負責：** M04。**用途：** 逐版申報原稿與補正來源
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `case_version` | `integer` | 是 | restricted_aml | 完成此動作的案件版本 |
+| `maker_id` | `uuid` | 是 | restricted_aml | 原稿製作者 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 |
+| `content_asset_id` | `uuid` | 是 | restricted_aml | 逐字原稿物件 |
+| `document_sha256` | `char(64)` | 是 | restricted_aml | 核決所綁定的原稿摘要 |
+| `evidence_count` | `integer` | 是 | restricted_aml | 封存時的證據總數 |
+| `correction_of` | `integer` | 否 | restricted_aml | 補正對應的舊版次 |
+| `original_receipt_id` | `text` | 否 | restricted_aml | 補正所依原回執號 |
+
+**約束：**
+
+- `CHECK (revision > 0)`
+- `CHECK (case_version > 0)`
+- `CHECK (document_sha256 ~ '^[0-9a-f]{64}$')`
+- `CHECK (evidence_count > 0)`
+- `CHECK ((correction_of IS NULL) = (original_receipt_id IS NULL))`
+- `CHECK (correction_of < revision)`
+- `PRIMARY KEY (tenant_id, case_id, revision)`
+- `FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, maker_id) REFERENCES core.actor (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, content_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- `CONSTRAINT filing_last_evidence FOREIGN KEY (tenant_id, case_id, revision, evidence_count) REFERENCES aml.filing_evidence (tenant_id, case_id, revision, position) DEFERRABLE INITIALLY DEFERRED`
+- `CONSTRAINT filing_correction_source FOREIGN KEY (tenant_id, case_id, correction_of, original_receipt_id) REFERENCES aml.filing_receipt (tenant_id, case_id, revision, receipt_id)`
+- UNIQUE `(tenant_id, case_id, revision, maker_id, document_sha256)`。
+- UNIQUE `(tenant_id, case_id, revision, evidence_count)`。
+
+## aml.filing_evidence
+
+**寫入負責：** M04。**用途：** 有序原件版本與摘要
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `position` | `integer` | 是 | restricted_aml | 自 1 起的順序 |
+| `evidence_count` | `integer` | 是 | restricted_aml | 封存時的證據總數 |
+| `previous_position` | `integer` | 否 | restricted_aml | GENERATED ALWAYS AS (NULLIF(position, 1) - 1) STORED |
+| `asset_id` | `uuid` | 是 | restricted_aml | 證據原件 |
+| `object_version` | `text` | 是 | restricted_aml | 原件不可變版本 |
+| `sha256` | `char(64)` | 是 | restricted_aml | 證據原件摘要 |
+
+**約束：**
+
+- `CHECK (position BETWEEN 1 AND evidence_count)`
+- `CHECK (btrim(object_version) <> '')`
+- `CHECK (sha256 ~ '^[0-9a-f]{64}$')`
+- `PRIMARY KEY (tenant_id, case_id, revision, position)`
+- `FOREIGN KEY (tenant_id, case_id, revision, evidence_count) REFERENCES aml.filing_revision (tenant_id, case_id, revision, evidence_count)`
+- `FOREIGN KEY (tenant_id, case_id, revision, previous_position) REFERENCES aml.filing_evidence (tenant_id, case_id, revision, position)`
+- `FOREIGN KEY (tenant_id, case_id, asset_id) REFERENCES aml.case_evidence_link (tenant_id, case_id, evidence_asset_id)`
+- `FOREIGN KEY (tenant_id, asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- UNIQUE `(tenant_id, case_id, revision, asset_id)`。
+
+## aml.filing_decision
+
+**寫入負責：** M04。**用途：** 異人核定或退回依據
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `maker_id` | `uuid` | 是 | restricted_aml | 原稿製作者 |
+| `document_sha256` | `char(64)` | 是 | restricted_aml | 核決所綁定的原稿摘要 |
+| `reviewer_id` | `uuid` | 是 | restricted_aml | 獨立覆核人 |
+| `qualification_asset_id` | `uuid` | 是 | restricted_aml | 覆核當時資格證明 |
+| `reason_asset_id` | `uuid` | 是 | restricted_aml | 核決或退回理由原件 |
+| `decision` | `text` | 是 | restricted_aml | 異人核決結果 |
+| `decided_at` | `timestamptz` | 是 | restricted_aml | 核決時間 |
+| `case_version` | `integer` | 是 | restricted_aml | 完成此動作的案件版本 |
+| `decision_sha256` | `char(64)` | 是 | restricted_aml | 核決紀錄摘要 |
+
+**約束：**
+
+- `CHECK (document_sha256 ~ '^[0-9a-f]{64}$')`
+- `CHECK (reviewer_id <> maker_id)`
+- `CHECK (decision IN ('approve', 'return'))`
+- `CHECK (case_version > 0)`
+- `CHECK (decision_sha256 ~ '^[0-9a-f]{64}$')`
+- `PRIMARY KEY (tenant_id, case_id, revision)`
+- `FOREIGN KEY (tenant_id, case_id, revision, maker_id, document_sha256) REFERENCES aml.filing_revision (tenant_id, case_id, revision, maker_id, document_sha256)`
+- `FOREIGN KEY (tenant_id, reviewer_id) REFERENCES core.actor (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, qualification_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, reason_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- UNIQUE `(tenant_id, case_id, revision, decision, decision_sha256, case_version)`。
+
+## aml.filing_intent
+
+**寫入負責：** M04。**用途：** 已核定版本的唯一提交意圖
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `submission_id` | `uuid` | 是 | restricted_aml | 首次提交識別碼，查回時沿用 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `provider` | `text` | 是 | restricted_aml | 原申報通路 |
+| `approval_sha256` | `char(64)` | 是 | restricted_aml | 提交所依核准摘要 |
+| `decision` | `text` | 是 | restricted_aml | 異人核決結果 預設 `'approve'`。 |
+| `submitted_by` | `uuid` | 是 | restricted_aml | 提交人 |
+| `submitted_at` | `timestamptz` | 是 | restricted_aml | 提交意圖建立時間 |
+| `original_case_version` | `integer` | 是 | restricted_aml | 提交前的案件版本 |
+| `case_version` | `integer` | 是 | restricted_aml | 完成此動作的案件版本 |
+| `operation` | `text` | 是 | restricted_aml | 冪等操作名稱 預設 `'command_aml_filing'`。 |
+| `key_sha256` | `char(64)` | 是 | restricted_aml | 原冪等鍵摘要 |
+| `request_sha256` | `char(64)` | 是 | restricted_aml | 原命令內容摘要 |
+
+**約束：**
+
+- `CHECK (btrim(provider) <> '')`
+- `CHECK (approval_sha256 ~ '^[0-9a-f]{64}$')`
+- `CHECK (decision = 'approve')`
+- `CHECK (original_case_version > 0)`
+- `CHECK (case_version = original_case_version + 1)`
+- `CHECK (operation = 'command_aml_filing')`
+- `CHECK (key_sha256 ~ '^[0-9a-f]{64}$')`
+- `CHECK (request_sha256 ~ '^[0-9a-f]{64}$')`
+- `PRIMARY KEY (tenant_id, submission_id)`
+- `FOREIGN KEY (tenant_id, submitted_by) REFERENCES core.actor (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, case_id, revision, decision, approval_sha256, original_case_version) REFERENCES aml.filing_decision (tenant_id, case_id, revision, decision, decision_sha256, case_version)`
+- UNIQUE `(tenant_id, case_id, revision)`。
+- UNIQUE `(tenant_id, submitted_by, operation, key_sha256)`。
+- UNIQUE `(tenant_id, submission_id, case_id, revision, provider, approval_sha256)`。
+
+## aml.filing_receipt
+
+**寫入負責：** M04。**用途：** 原提交回執與受限原件
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `submission_id` | `uuid` | 是 | restricted_aml | 首次提交識別碼，查回時沿用 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `revision` | `integer` | 是 | restricted_aml | 同案申報版次 |
+| `provider` | `text` | 是 | restricted_aml | 原申報通路 |
+| `approval_sha256` | `char(64)` | 是 | restricted_aml | 提交所依核准摘要 |
+| `receipt_id` | `text` | 是 | restricted_aml | 通路回執號 |
+| `outcome` | `text` | 是 | restricted_aml | 收件或要求補正 |
+| `received_at` | `timestamptz` | 是 | restricted_aml | 收件時間 |
+| `case_version` | `integer` | 是 | restricted_aml | 完成此動作的案件版本 |
+| `receipt_asset_id` | `uuid` | 是 | restricted_aml | 回執原件 |
+
+**約束：**
+
+- `CHECK (btrim(provider) <> '')`
+- `CHECK (approval_sha256 ~ '^[0-9a-f]{64}$')`
+- `CHECK (btrim(receipt_id) <> '')`
+- `CHECK (outcome IN ('accepted', 'correction_required'))`
+- `CHECK (case_version > 0)`
+- `PRIMARY KEY (tenant_id, submission_id)`
+- `FOREIGN KEY (tenant_id, receipt_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, submission_id, case_id, revision, provider, approval_sha256) REFERENCES aml.filing_intent (tenant_id, submission_id, case_id, revision, provider, approval_sha256)`
+- UNIQUE `(tenant_id, provider, receipt_id)`。
+- UNIQUE `(tenant_id, case_id, revision, receipt_id)`。
+
+## aml.automation_run
+
+**寫入負責：** M04。**用途：** 未核定摘要與輸入依據
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 |
+| `case_id` | `uuid` | 是 | restricted_aml | 所屬受限案件 |
+| `capability` | `text` | 是 | restricted_aml | 限案件摘要用途 |
+| `model_version` | `text` | 是 | restricted_aml | 模型版本 |
+| `prompt_version` | `text` | 是 | restricted_aml | 提示版本 |
+| `ruleset_version` | `text` | 是 | restricted_aml | 規則版本 |
+| `source_refs` | `jsonb` | 是 | restricted_aml | 產稿時使用的案件證據識別碼清單 |
+| `input_sha256` | `char(64)` | 是 | restricted_aml | 證據清單摘要 |
+| `draft_asset_id` | `uuid` | 是 | restricted_aml | 未核定草稿原件 |
+| `status` | `text` | 是 | restricted_aml | 限未受信任草稿 |
+| `created_at` | `timestamptz` | 是 | restricted_aml | 建立時間 |
+
+**約束：**
+
+- `CHECK (capability = 'aml_case_summary')`
+- `CHECK (jsonb_typeof(source_refs) = 'array')`
+- `CHECK (input_sha256 ~ '^[0-9a-f]{64}$')`
+- `CHECK (status = 'untrusted_draft')`
+- `PRIMARY KEY (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, draft_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+
+## aml.audit_link
+
+**寫入負責：** M04。**用途：** 同租戶 M04 稽核順序與摘要
+
+**保存分類：** `aml`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | restricted_aml | 組織隔離鍵 |
+| `id` | `uuid` | 是 | restricted_aml | 租戶內識別碼 |
+| `position` | `bigint` | 是 | restricted_aml | 自 1 起的順序 |
+| `event_hash` | `char(64)` | 是 | restricted_aml | 含上一筆摘要的稽核紀錄摘要 |
+
+**約束：**
+
+- `CHECK (position > 0)`
+- `CHECK (event_hash ~ '^[0-9a-f]{64}$')`
+- `PRIMARY KEY (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, id) REFERENCES core.audit_event (tenant_id, id)`
+- UNIQUE `(tenant_id, position)`。

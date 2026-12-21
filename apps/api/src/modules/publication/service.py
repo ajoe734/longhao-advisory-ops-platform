@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 import re
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from .domain import (
     ActorContext,
@@ -38,6 +38,9 @@ from .domain import (
 )
 from .ports import ContentAssetPort, EntitlementAudiencePort, EvidencePort, ReportBundlePort
 from .repository import InMemoryRepository, StoreState
+
+if TYPE_CHECKING:
+    from modules.report_signature.domain import ReportVersion
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -388,6 +391,76 @@ class PublicationService:
         return self._run_command(context, "link_publication_correction", idempotency_key, request, correlation_id, mutate)
 
     # ---- queries -------------------------------------------------------
+
+    def readable_publication(
+        self, report: ReportVersion, kind: str, ref: str, now: datetime, *,
+        for_publication: str | None = None, recipient: tuple[str, str] | None = None,
+    ) -> Publication | None:
+        """Recheck the exact M07 version and frozen audience, independent of today's reader."""
+        tenant = report.tenant_id
+
+        def read(state: StoreState) -> Publication | None:
+            verified = state.verified_reports.get((tenant, report.id))
+            if (not verified or verified.revoked is not False or verified.revocation_id is not None
+                    or (tenant, report.signature_id) in state.revoked_signatures
+                    or (verified.tenant_id, verified.report_version_id, verified.signature_id)
+                    != (tenant, report.id, report.signature_id)
+                    or verified.report_content_sha256 != report.report_content_sha256
+                    or verified.bundle_manifest_sha256 != report.bundle_manifest_sha256
+                    or verified.valid_until != report.valid_until):
+                return None
+            # A sibling signal must not resurrect a corrected or withdrawn report URL.
+            rows = []
+            for recommendation in report.recommendation_version_ids:
+                publication_id = state.publications_by_version.get((tenant, recommendation))
+                row = state.publications.get((tenant, publication_id))
+                if row is None:
+                    continue
+                if (row.state in {"corrected", "withdrawn"} or row.correction_publication_id is not None
+                        or row.withdrawal_reason_code is not None):
+                    return None
+                if for_publication is not None and for_publication != publication_id:
+                    continue
+                if (row.state != "published" or not row.published_at
+                        or not report.signed_at <= verified.verified_at <= row.published_at <= now < row.valid_until
+                        or (row.tenant_id, row.id, row.recommendation_version_id) != (tenant, publication_id, recommendation)
+                        or (row.report_version_id, row.signature_id) != (report.id, report.signature_id)
+                        or row.bundle_manifest_sha256 != report.bundle_manifest_sha256 or not row.audience
+                        or recommendation not in row.recommendation_version_ids
+                        or (row.audience["kind"], row.audience["portfolio_ref"]) != (kind, ref)):
+                    continue
+                version = state.versions.get((tenant, recommendation))
+                snapshot = state.snapshots.get((tenant, row.audience_snapshot_id))
+                if (not version or (version.tenant_id, version.id) != (tenant, recommendation)
+                        or not version.valid_from <= now < row.valid_until <= version.valid_until
+                        or version.source_candidate_id != report.source_candidate_id
+                        or report.id not in version.supporting_report_version_ids
+                        or not snapshot or (snapshot.tenant_id, snapshot.id, snapshot.publication_id)
+                        != (tenant, row.audience_snapshot_id, row.id)):
+                    continue
+                try:
+                    bundle = self.report_bundles.verify(tenant, report.id, recommendation, version.content_sha256)
+                except (DependencyUnavailableError, NotFoundError):
+                    return None
+                audience = bundle.audience
+                if (bundle.consistent is not True or bundle.bundle_manifest_sha256 != report.bundle_manifest_sha256
+                        or bundle.report_content_sha256 != report.report_content_sha256 or not audience
+                        or (audience.kind, audience.portfolio_ref) != (kind, ref)
+                        or audience.policy_sha256 != report.audience_policy["audience_policy_sha256"]
+                        or audience.candidates != snapshot.candidates
+                        or not canonical_hash(asdict(audience)) == snapshot.snapshot_sha256 == row.audience["snapshot_sha256"]):
+                    return None
+                # A signal needs both the frozen recipient and a current
+                # entitlement. Reading a report only needs the latter.
+                if recipient is not None and not any(
+                    candidate.eligible is True and (candidate.customer_id, candidate.entitlement_id) == recipient
+                    for candidate in audience.candidates
+                ):
+                    return None
+                rows.append(row)
+            return max(rows, key=lambda row: (row.published_at, row.id), default=None)
+
+        return self.repository.read(read)
 
     def get_publication(self, context: ActorContext, publication_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {"analyst", "service_agent", "compliance_reviewer"}, operation="get_publication", correlation_id=correlation_id)

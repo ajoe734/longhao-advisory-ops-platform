@@ -8,7 +8,7 @@
 
 ## 2. 部署 gate
 
-1. CI 在全新 PostgreSQL 16 執行 migrations、synthetic seed、兩份 SQL assertion suites。
+1. CI 在全新 PostgreSQL 16 執行 migrations、synthetic seed、三份 SQL assertion suites。
 2. 在空白與上一版真實結構的匿名化資料量測試 migration；不得把真客戶資料複製到 public repo 或開發者機器。
 3. 檢查 table lock、最長 statement time、backfill batch、WAL 增長、磁碟、複寫延遲、RLS grants 變化。
 4. migration principal 持有 DDL/CREATEROLE；runtime principals 沒有 DDL 或 BYPASSRLS。分離 DB/schema owner 與應用登入。
@@ -41,3 +41,21 @@ Pool assignment 以 tenant/customer advisory transaction lock 序列化歸屬調
 ## 6. 驗證的真實範圍
 
 `--standalone` 會執行 PostgreSQL 16 真正 DDL、PL/pgSQL、FK、CHECK、transaction、deferred constraint、seed 及業務 gate assertions；它不使用網路 socket。PostgreSQL single-user mode 始終特權執行，因此 **不得用這個模式宣稱 RLS/角色隔離通過**。`tests/002_rls_roles.sql` 只能由 `--dsn-env`／`--ephemeral` 的一般 server 執行；CI 應使用一般 server。跨連線 race、效能、備份還原及正式 provider integration 屬後續實作驗收，不能由本 schema 測試替代。
+
+## 7. M04 0005
+
+1. 僅由 migration runner 在核對歷史 checksum 及取得互斥鎖後，自乾淨 0004 升級一次。若已見 0005，核對 checksum 後跳過。已有提案物件時停止，先盤點差異與原件，禁止刪表重建或重套。需要能讀全租戶並修改 schema 的隔離 migration principal。`row_security=off` 使無權全量回填的連線報錯，不能用受 RLS 過濾的結果推定全量成功。
+2. 停 M04 寫入及依賴 clearance 的流量，先保存可還原 DB 與對應受限物件版本。比對每個 tenant/application 的 count、distinct version、max(version) 三者相等。重號或缺號會中止，交 steward 對原件，不能重編歷史。0005 在同一交易持有 case_file、business_clearance、screening 的 ACCESS EXCLUSIVE 鎖。lock_timeout 5 秒限單次等鎖，statement_timeout 120 秒限單敘述，兩者均非總持鎖上限。runner 另設維護窗截止點，逾窗取消並 rollback。
+3. 案件回填只採同租戶同客戶的 screening → kyc.submission → customer.application。交易內暫停 case_file 的版本 trigger，保留原版次、更新時間與舊密文，恢復 trigger 後才提交。medium、undetermined 原值另存 legacy_risk_level，standard 僅是現行契約的相容值，不能據此核准。沒有原件的查核不回推政策或期限。歷史動作不轉成申報或回執。全表更新與同步唯一索引可能增加 WAL、延遲複寫並阻塞讀取。大表須先用同量級匿名測資量測，超窗時另提分批方案，不在此交易內部分提交。
+4. 回放前後比較案件數、原版本、密文及 clearance 歷史，確認 guard_row 啟用。以下查詢按授權租戶核對，缺件交 AML 專責保全。未明歸屬、待派送缺 checkpoint 或詳情缺密文可使相應讀取拒絕，含載入全租戶的工作流程。未核清前不要恢復該範圍流量。
+
+```sql
+SELECT reason,count(*) FROM aml.history_gap GROUP BY reason;
+SELECT legacy_risk_level,count(*) FROM aml.case_file GROUP BY legacy_risk_level;
+SELECT tgname,tgenabled FROM pg_trigger WHERE tgrelid='aml.case_file'::regclass AND tgname='guard_row';
+SELECT tenant_id,application_id FROM aml.business_clearance GROUP BY tenant_id,application_id
+HAVING count(*)<>max(version) OR count(*)<>count(DISTINCT version);
+```
+
+5. 每租戶的 M04 新稽核鏈自 0005 第一筆 repository 寫入開始，首筆 prior_hash 為 NULL。依 audit_link.position 核對 core.audit_event 的 id、摘要及前筆摘要，舊獨立摘要原樣保留。M04 無 core.audit_event SELECT。由授權稽核端另行驗證及封存。不得以鏈重建缺失原件。
+6. 失敗先 ROLLBACK，排除鎖或資料衝突後從 0004 重試。提交後不可單獨切回舊寫入程式，它不會寫入新查核欄位與稽核鏈。停寫並優先前向修補。必要時依第 3 節隔離還原，核對意圖、原回執、物件、冪等、audit/outbox 及中斷後增量，逐筆查原提交再切換。禁止因恢復重送。物件預寫後的孤件另對帳，保全期間不清除。

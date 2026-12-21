@@ -53,6 +53,14 @@ def uuid(value, name) -> str:
     raise invalid(f"{name} 必須為 UUID")
 
 
+def work_query(params: list[tuple[str, str]]) -> str | None:
+    if not params:
+        return None
+    if len(params) != 1 or params[0][0] != "report_version_id":
+        raise invalid("僅可指定一個 report_version_id。")
+    return uuid(params[0][1], "report_version_id")
+
+
 def timestamp(value, name) -> datetime:
     try:
         value = text(value, name, 40)

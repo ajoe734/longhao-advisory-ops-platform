@@ -110,6 +110,8 @@ def register(runtime: Any) -> None:
         qualifications=qualifications if world is not None else None,
         service_evidence=SyntheticServiceEvidence(world) if world is not None else None,
         finance_costs=finance_costs,
+        annual_review_source=getattr(runtime, "annual_review_source", None),
+        review_availability=getattr(runtime, "review_availability", None),
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 

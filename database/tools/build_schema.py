@@ -514,7 +514,106 @@ table("commission.payout_line","M12","獎金列與付款批次關係，避免一
 def q_literal(s):
     return "'" + s.replace("'", "''") + "'"
 
+def apply_aml_catalog(tables):
+    """Overlay 0005 after checking frozen baseline SQL. Never regenerate 0005."""
+    from pglast import ast, parse_sql
+    from pglast.stream import RawStream
+
+    index = {t["name"]: t for t in tables}
+    screening = index["aml.screening"]
+    case = index["aml.case_file"]
+    for t, field in [(screening, "list_version"), (case, "screening_id")]:
+        next(col for col in t["columns"] if col["name"] == field)["required"] = False
+    states, check = st("pending clear possible_match confirmed_match error identity_conflict edd_required", "pending")
+    screening["columns"][5] = states
+    screening["columns"].extend([
+        txt("policy_version", "原查核政策版本", False), txt("provider_ref", "通路回覆參照", False),
+        ref("restricted_identity_asset_id", "core.object_asset", "受限身份原件", False),
+        time("expires_at", "原查核有效期限", False), j("scope", "查核範圍", False),
+        txt("reason_code", "查核理由", False), c("manual_required", "boolean", "需人工覆核", default="false"),
+    ])
+    for col in screening["columns"][-7:]:
+        col["classification"] = "restricted_aml"
+    screening["checks"] = [check, "CHECK (scope IS NULL OR jsonb_typeof(scope)='array')"]
+    screening["uniques"] = []
+    screening["indexes"] = ["UNIQUE (tenant_id,provider,provider_request_id) WHERE provider_request_id <> ''"]
+    case["columns"].extend([txt("legacy_risk_level", "升級前 medium 或 undetermined 原值", False),
+                            ref("application_id", "customer.application", "缺歷史歸屬時保留 NULL 並拒絕處理", False)])
+    next(col for col in case["columns"] if col["name"] == "risk_level")["description"] = "low/standard/high"
+    case["checks"][-1] = "CHECK (risk_level IN ('low','standard','high'))"
+    clearance = index["aml.business_clearance"]
+    clearance["checks"][-1] = "CHECK (decision='expired' OR valid_until > decided_at)"
+    clearance["uniques"].append(("application_id", "version"))
+
+    purposes = {
+        "case_screening_link": "同案查核歷史", "case_evidence_link": "同案受限證據",
+        "case_payment_referral": "原付款與申請轉介", "declaration_receipt": "申請聲明收件，不能作為核准",
+        "case_read_grant": "內稽限時單案授權", "filing_revision": "逐版申報原稿與補正來源",
+        "filing_evidence": "有序原件版本與摘要", "filing_decision": "異人核定或退回依據",
+        "filing_intent": "已核定版本的唯一提交意圖", "filing_receipt": "原提交回執與受限原件",
+        "automation_run": "未核定摘要與輸入依據", "audit_link": "同租戶 M04 稽核順序與摘要",
+    }
+    descriptions = {
+        "tenant_id": "組織隔離鍵", "id": "租戶內識別碼", "created_at": "建立時間",
+        "updated_at": "最近更新時間", "version": "資料版本", "case_id": "所屬受限案件",
+        "case_version": "完成此動作的案件版本", "application_id": "原服務申請",
+        "customer_id": "聲明客戶", "customer_signature_id": "原客戶簽署紀錄",
+        "screening_id": "關聯篩檢", "evidence_asset_id": "案件證據原件", "added_by": "加入證據者",
+        "policy_version": "轉介政策版本", "original_payment_id": "原付款識別碼", "referred_by": "轉介人",
+        "auditor_actor_id": "單案獲授權稽核人", "granted_by": "授權人", "expires_at": "讀取授權截止時間",
+        "reason_code": "授權事由碼", "form_version": "聲明表單版本", "state": "聲明收件或補件狀態",
+        "declaration_consent_id": "聲明同意紀錄", "restricted_answer_asset_id": "受限答案原件",
+        "restricted_document_ids": "受限附件識別碼清單", "received_at": "收件時間",
+        "revision": "同案申報版次", "maker_id": "原稿製作者", "content_asset_id": "逐字原稿物件",
+        "document_sha256": "核決所綁定的原稿摘要", "evidence_count": "封存時的證據總數",
+        "correction_of": "補正對應的舊版次", "original_receipt_id": "補正所依原回執號",
+        "position": "自 1 起的順序", "previous_position": "前一證據位置", "asset_id": "證據原件",
+        "object_version": "原件不可變版本", "sha256": "證據原件摘要", "reviewer_id": "獨立覆核人",
+        "qualification_asset_id": "覆核當時資格證明", "reason_asset_id": "核決或退回理由原件",
+        "decision": "異人核決結果", "decided_at": "核決時間", "decision_sha256": "核決紀錄摘要",
+        "submission_id": "首次提交識別碼，查回時沿用", "provider": "原申報通路",
+        "approval_sha256": "提交所依核准摘要", "submitted_by": "提交人", "submitted_at": "提交意圖建立時間",
+        "original_case_version": "提交前的案件版本", "operation": "冪等操作名稱",
+        "key_sha256": "原冪等鍵摘要", "request_sha256": "原命令內容摘要",
+        "receipt_id": "通路回執號", "receipt_asset_id": "回執原件", "outcome": "收件或要求補正",
+        "capability": "限案件摘要用途", "model_version": "模型版本", "prompt_version": "提示版本",
+        "ruleset_version": "規則版本", "source_refs": "產稿時使用的案件證據識別碼清單",
+        "input_sha256": "證據清單摘要", "draft_asset_id": "未核定草稿原件", "status": "限未受信任草稿",
+        "event_hash": "含上一筆摘要的稽核紀錄摘要",
+    }
+
+    def render(node):
+        return RawStream()(node)
+
+    for entry in parse_sql((ROOT/"migrations/0005_aml_cft.sql").read_text()):
+        stmt = entry.stmt
+        if isinstance(stmt, ast.AlterTableStmt) and stmt.relation.relname == "filing_revision":
+            index["aml.filing_revision"]["constraints"].extend(render(cmd.def_) for cmd in stmt.cmds if cmd.def_)
+        if not isinstance(stmt, ast.CreateStmt):
+            continue
+        name = stmt.relation.relname
+        t = dict(name="aml."+name, module="M04", purpose=purposes[name], retention="aml",
+                 immutable=name != "declaration_receipt", columns=[], checks=[], uniques=[], constraints=[])
+        tables.append(t)
+        index[t["name"]] = t
+        for part in stmt.tableElts:
+            if isinstance(part, ast.ColumnDef):
+                rules = [render(rule) for rule in part.constraints or ()]
+                default = next((r[8:] for r in rules if r.startswith("DEFAULT ")), None)
+                t["checks"].extend(r for r in rules if r.startswith("CHECK "))
+                desc = next((r for r in rules if r.startswith("GENERATED ")), descriptions[part.colname])
+                t["columns"].append(c(part.colname, render(part.typeName), desc,
+                                      "NOT NULL" in rules, default, "restricted_aml"))
+            elif part.contype.name == "CONSTR_UNIQUE":
+                t["uniques"].append([key.sval for key in part.keys[1:]])
+            elif part.contype.name == "CONSTR_CHECK":
+                t["checks"].append(render(part))
+            else:
+                t["constraints"].append(render(part))
+
+
 def generate():
+    from copy import deepcopy
     schemas = list(dict.fromkeys(t["name"].split(".")[0] for t in TABLES))
     header = "-- Generated from database/tools/build_schema.py; version 1.0.\n-- PostgreSQL 16+; UTC; synthetic data only.\nBEGIN;\nSET TIME ZONE 'UTC';\n"
     sql = [header]
@@ -556,7 +655,8 @@ END $$;
             if "references" in f:
                 sql.append(f"ALTER TABLE {t['name']} ADD FOREIGN KEY (tenant_id, {f['name']}) REFERENCES {f['references']} (tenant_id, id) DEFERRABLE INITIALLY IMMEDIATE;\n")
     sql.append("\nCOMMIT;\n")
-    (ROOT/"migrations/0001_domains.sql").write_text("".join(sql))
+    if (ROOT/"migrations/0001_domains.sql").read_text() != "".join(sql):
+        raise RuntimeError("Frozen 0001_domains differs from baseline")
     security=[header]
     for t in TABLES:
         name=t["name"]
@@ -570,24 +670,27 @@ END $$;
                 security.append(f"CREATE INDEX {index} ON {name} (tenant_id, {f['name']});\n")
     security.append("ALTER TABLE core.tenant ENABLE ROW LEVEL SECURITY;\nALTER TABLE core.tenant FORCE ROW LEVEL SECURITY;\nCREATE POLICY tenant_isolation ON core.tenant USING (id = core.current_tenant_id()) WITH CHECK (id = core.current_tenant_id());\n")
     security.append("COMMIT;\n")
-    (ROOT/"migrations/0002_isolation_indexes.sql").write_text("".join(security))
-    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.0.0",dialect="PostgreSQL 16+",tables=TABLES),ensure_ascii=False,indent=2)+"\n")
-    md=["# 資料字典\n\n版本 1.0.0。由 `tools/build_schema.py` 生成，與 `migrations/0001_domains.sql` 同一來源。\n\n"
-        "所有業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。\n\n"
+    if (ROOT/"migrations/0002_isolation_indexes.sql").read_text() != "".join(security):
+        raise RuntimeError("Frozen 0002_isolation_indexes differs from baseline")
+    tables = deepcopy(TABLES)
+    apply_aml_catalog(tables)
+    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.1.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
+    md=["# 資料字典\n\n版本 1.1.0。由 `tools/build_schema.py` 生成，包含 0001–0005，受限缺件見 `aml.history_gap`。\n\n"
+        "除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。\n\n"
         "保存類型是 `core.retention_policy.policy_code` 的分類，不是自動套用的天數。政策未核准／起算事件未發生／legal hold 未解除時禁止刪除。\n\n"]
-    for t in TABLES:
+    for t in tables:
         md += [f"## {t['name']}\n\n",f"**寫入負責：** {t['module']}。**用途：** {t['purpose']}\n\n**保存分類：** `{t['retention']}`。**歷史保護：** {'append-only，UPDATE/DELETE 被拒絕' if t['immutable'] else '版本化更新，version 由 DB 遞增；依服務狀態機操作'}。\n\n",
                "| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |\n|---|---|---|---|---|\n"]
         for f in t["columns"]:
             desc=f["description"] + (f" FK: `{f['references']}`。" if "references" in f else "") + (f" 預設 `{f['default']}`。" if f["default"] is not None else "")
             md.append(f"| `{f['name']}` | `{f['sql_type']}` | {'是' if f['required'] else '否'} | {f['classification']} | {desc.replace('|','/')} |\n")
-        if t["checks"] or t["uniques"]:
+        if t["checks"] or t["uniques"] or t.get("constraints"):
             md.append("\n**約束：**\n\n")
-            md += [f"- `{x}`\n" for x in t["checks"]]
+            md += [f"- `{x}`\n" for x in t["checks"] + t.get("constraints", []) + t.get("indexes", [])]
             md += [f"- UNIQUE `(tenant_id, {', '.join(x)})`。\n" for x in t["uniques"]]
         md.append("\n")
-    (ROOT/"data-dictionary.md").write_text("".join(md))
-    print(f"Generated {len(TABLES)} tables, {sum(len(t['columns']) for t in TABLES)} columns")
+    (ROOT/"data-dictionary.md").write_text("".join(md).rstrip()+"\n")
+    print(f"Generated {len(tables)} tables, {sum(len(t['columns']) for t in tables)} columns")
 
 if __name__ == "__main__":
     generate()
