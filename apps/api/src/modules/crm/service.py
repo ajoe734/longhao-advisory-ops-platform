@@ -141,6 +141,7 @@ class CrmService:
                 item.tenant_id == context.tenant_id and item.customer_id == customer_id
                 and item.target_service_code == service_code and item.status in OPPORTUNITY_OPEN_STATES
                 and (context.tenant_id, item.id) in state.source_assignments
+                and state.source_assignments[(context.tenant_id, item.id)].source != "S06"
                 for item in state.opportunities.values()
             ):
                 raise ConflictError("a source opportunity is already open for this customer and service",
@@ -391,6 +392,8 @@ class CrmService:
             self._authorize_opportunity_owner(context, opportunity)
             self._cas(opportunity.version, expected_version)
             assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment and assignment.source == "S06":
+                raise ConflictError("classify the original annual review", code="annual_review_unclassified")
             if assignment and owner_id != assignment.owner_id:
                 raise ConflictError("source assignment must preserve its original assignee", code="source_assignment_fixed")
             if assignment and opportunity.status not in OPPORTUNITY_OPEN_STATES:
@@ -468,6 +471,8 @@ class CrmService:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._cas(opportunity.version, expected_version)
             assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment and assignment.source == "S06":
+                raise ConflictError("classify the original annual review", code="annual_review_unclassified")
             if assignment:
                 self._authorize_opportunity_owner(context, opportunity)
                 if not assignment.recommended_at or opportunity.status not in OPPORTUNITY_OPEN_STATES:
@@ -601,6 +606,8 @@ class CrmService:
                 return self._conversion_outcome(conversion, context, 200)
 
             assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment and assignment.source == "S06":
+                raise ConflictError("classify the original annual review", code="annual_review_unclassified")
             if assignment and (
                 opportunity.status not in OPPORTUNITY_OPEN_STATES
                 or not self.source_inputs

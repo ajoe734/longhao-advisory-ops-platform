@@ -158,6 +158,8 @@ class SqliteRepository:
         # State files created before source-event uniqueness was introduced
         # remain recoverable: decisions were already the old logical receipt.
         for (tenant_id, signal_id), decision in state.source_decisions.items():
+            if decision.reason == "annual_review_pending":
+                continue
             state.source_signal_receipts.setdefault((tenant_id, decision.signal.source, signal_id), signal_id)
         return state
 

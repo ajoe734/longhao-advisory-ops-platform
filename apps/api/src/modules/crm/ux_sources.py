@@ -169,7 +169,8 @@ class SourceCrmService(CrmService):
             source_event_ids = []
             assigned_count = 0
             assignees = () if source == "S06" else sorted(set(provider.assignees(tenant, now)))
-            counts = Counter((a.cohort, a.owner_id) for (t, _), a in state.source_assignments.items() if t == tenant)
+            counts = Counter((a.cohort, a.owner_id) for (t, _), a in state.source_assignments.items()
+                             if source != "S06" and t == tenant and a.source == source)
             for signal in self._pending(state, tenant, source, now):
                 applicable = self._active_rule(state, tenant, source, signal.occurred_at)
                 if applicable is None:
@@ -247,6 +248,8 @@ class SourceCrmService(CrmService):
         def mutate(state: StoreState) -> _Outcome:
             opportunity, assignment = self._case(state, context, opportunity_id)
             self._cas(opportunity.version, expected_version)
+            if assignment.source == "S06":
+                raise ConflictError("classify the original annual review", code="annual_review_unclassified")
             if opportunity.status not in OPPORTUNITY_OPEN_STATES:
                 raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
             if action == "close_failed":
@@ -486,7 +489,8 @@ class SourceCrmService(CrmService):
             if row.source != source or row.occurred_at > now:
                 continue
             existing = state.source_decisions.get((tenant, row.id))
-            if source == "S06" and existing and existing.signal.obligation != row.obligation:
+            original = existing.signal if existing else pending.get(row.id)
+            if source == "S06" and original and original != row:
                 raise ConflictError("annual event changed", code="annual_event_conflict")
             if not existing and (tenant, source, row.id) not in state.source_signal_receipts:
                 pending.setdefault(row.id, row)
@@ -496,7 +500,16 @@ class SourceCrmService(CrmService):
         signal = decision.signal
         fact = signal.obligation
         try:
-            receipt = self._source_provider().receive_annual_review_due(tenant, signal, now, correlation_id)
+            receive = getattr(self._source_provider(), "receive_annual_review_due", None)
+            if receive is None:
+                raise DependencyUnavailableError("annual review adapter unavailable")
+            receipt = receive(tenant, signal, now, correlation_id)
+        except ConflictError as exc:
+            return replace(decision, reason=exc.code)
+        except (DependencyUnavailableError, TimeoutError, ConnectionError):
+            return replace(decision, reason="annual_review_pending")
+
+        try:
             if (not isinstance(receipt, dict) or receipt.get("event_id") != signal.id
                     or receipt.get("obligation_id") != fact.obligation_id or receipt.get("cycle_id") != fact.cycle_id
                     or type(receipt.get("source_version")) is not int or receipt["source_version"] != fact.version
@@ -506,11 +519,10 @@ class SourceCrmService(CrmService):
             initial = datetime.fromisoformat(receipt.get("initial_due_at", ""))
             if initial.utcoffset() is None:
                 raise DependencyUnavailableError("unconfirmed initial due date")
-        except ConflictError as exc:
-            return replace(decision, reason=exc.code)
-        except (DependencyUnavailableError, TimeoutError, ValidationError, ValueError, TypeError):
+        except (DependencyUnavailableError, ValidationError, ValueError, TypeError):
             return replace(decision, reason="annual_review_pending")
-        return replace(decision, reason="annual_review_received", annual_receipt=receipt)
+        fields = ("case_id", "version", "event_id", "obligation_id", "cycle_id", "source_version", "initial_due_at")
+        return replace(decision, reason="annual_review_received", annual_receipt={k: receipt[k] for k in fields})
 
     @staticmethod
     def _annual_reason(tenant, signal, now):
@@ -521,7 +533,15 @@ class SourceCrmService(CrmService):
                 or fact.contract_id != signal.current_contract_id or fact.entitlement_id != signal.current_entitlement_id
                 or type(fact.version) is not int or fact.version < 1):
             return "annual_obligation_mismatch"
-        if not fact.valid_from <= fact.due_at < fact.valid_until or signal.occurred_at != fact.due_at:
+        try:
+            for name in ("contract_id", "contract_service_id", "customer_id", "entitlement_id", "obligation_id", "cycle_id"):
+                require_uuid(getattr(fact, name), name)
+            require_uuid(signal.id, "event_id")
+        except ValidationError:
+            return "annual_obligation_mismatch"
+        if (any(not isinstance(t, datetime) or t.utcoffset() is None
+                for t in (fact.valid_from, fact.valid_until, fact.due_at))
+                or not fact.valid_from <= fact.due_at < fact.valid_until or signal.occurred_at != fact.due_at):
             return "annual_dates_require_clarification"
         if not fact.due_at <= now < fact.valid_until:
             return "contract_service_unavailable"
