@@ -420,6 +420,88 @@ class ServiceCaseService:
 
         return self.repository.atomic(query)
 
+    def update_annual_review(
+        self, context: ActorContext, case_id: str, body: dict[str, Any], *, expected_version: int | None,
+        idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Record a slot or a verified unanswered invitation, never a completion."""
+        self._authorize_case_staff_principal(context)
+        self._authorize_staff(context, _SERVICE_STAFF)
+        case_id = require_uuid(case_id, "case_id")
+        self._body(body, {"action", "appointment_at", "reason", "notice_id"}, {"action"})
+        action = body["action"]
+        if action not in ("scheduled", "rescheduled", "no_response"):
+            raise ValidationError("invalid review action", field_name="action")
+        fields = {"action", "notice_id"} if action == "no_response" else {"action", "appointment_at"}
+        if action == "rescheduled":
+            fields.add("reason")
+        self._body(body, fields, fields)
+        reason = body.get("reason")
+        if action == "rescheduled" and (not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 200):
+            raise ValidationError("rescheduling requires a reason", field_name="reason")
+        if expected_version is None:
+            raise PreconditionRequiredError("If-Match is required")
+        if type(expected_version) is not int or expected_version < 1:
+            raise ValidationError("invalid case version")
+        correlation_id = self._correlation(correlation_id)
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, context.tenant_id, case_id)
+            review = case.annual_review
+            if not review:
+                raise NotFoundError("resource was not found")
+            self._cas(case.version, expected_version)
+            now = self._clock()
+            if case.status in {"resolved", "closed"} or review.status == "completed":
+                raise ConflictError("review ended", code="annual_review_ended")
+            self._verify_current_review(review, now)
+            last = review.history[-1] if review.history else None
+            if action == "no_response":
+                if not last or last.action not in {"scheduled", "rescheduled"}:
+                    raise ConflictError("a current invitation is required", code="annual_invitation_required")
+                notice_id = require_uuid(body["notice_id"], "notice_id")
+                notice = next((n for n in self._case_notices(state, case)
+                               if n.asset_id == notice_id and n.occurred_at >= last.recorded_at), None)
+                if any(step.notice_id == notice_id for step in review.history):
+                    raise ConflictError("invitation already used", code="customer_notice_stale")
+                self._validate_claim(state, case, "customer_no_response", None, notice, now)
+                step = ReviewStep(action, context.actor_id, now, case.assignee_id, last.appointment_at, notice_id=notice_id)
+                case.status = "waiting_customer"
+            else:
+                slot = self._parse_time(body["appointment_at"], "appointment_at")
+                if slot <= now or slot >= review.original.valid_until:
+                    raise ValidationError("appointment outside the remaining term", field_name="appointment_at")
+                if (action == "scheduled") != (last is None) or (last and slot == last.appointment_at):
+                    raise ConflictError("check the existing appointment", code="annual_appointment_conflict")
+                self._check_review_slot(case, slot)
+                step = ReviewStep(action, context.actor_id, now, case.assignee_id, slot, reason)
+                case.status = "assigned"
+            review.history.append(step)
+            case.updated_at = now
+            case.version += 1
+            return _Outcome(review.to_api(case), 200, "service_case", case.id, case.version)
+
+        request = {"case_id": case_id, "version": expected_version, **body}
+        return self._run_command(context, "update_annual_review", idempotency_key, request, correlation_id, mutate)
+
+    def _verify_current_review(self, review: AnnualReview, now: datetime) -> None:
+        fact = verified_obligation(self.annual_review_source, self.service_evidence, review.original.key, now)
+        if fact != review.original:
+            raise ConflictError("reconcile the original obligation", code="annual_obligation_changed")
+
+    def _check_review_slot(self, case: ServiceCase, slot: datetime) -> None:
+        if (not case.assignee_id or case.escalated_queue != "analyst" or not case.handoff_credential_ref
+                or not any(h.actor_id == case.assignee_id and h.credential_ref == case.handoff_credential_ref
+                           and h.valid_until > slot for h in self._qualified_handlers(case.tenant_id, INVESTMENT))):
+            raise ForbiddenError("a qualified assigned analyst is required", code="case_assignee_not_eligible")
+        if not self.review_availability:
+            raise DependencyUnavailableError("review availability is unavailable")
+        try:
+            if self.review_availability.available(case.tenant_id, case.id, case.assignee_id, slot) is not True:
+                raise ConflictError("review slot unavailable", code="annual_slot_unavailable")
+        except OSError as exc:
+            raise DependencyUnavailableError("review availability is unavailable") from exc
+
     def list_service_cases(
         self,
         context: ActorContext,
@@ -743,11 +825,19 @@ class ServiceCaseService:
         service_id = require_uuid(body["contract_service_id"], "contract_service_id") if body.get("contract_service_id") else None
         correlation_id = self._correlation(correlation_id)
 
-        def mutate(state: StoreState) -> _Outcome:
+        def authorize(state: StoreState) -> None:
             case = self._stored_case(state, context.tenant_id, case_id)
             if not self._can_record_fulfillment(context, case):
                 raise ForbiddenError("actor cannot record advisory work for this case", code="case_fulfillment_not_authorized")
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, context.tenant_id, case_id)
             self._cas(case.version, expected_version)
+            review = case.annual_review
+            if review:
+                if not self._review_ready(case) or at < review.history[-1].appointment_at:
+                    raise ConflictError("review requires an active appointment", code="annual_review_not_scheduled")
+                self._verify_current_review(review, now)
             if self.service_evidence is None:
                 raise DependencyUnavailableError("contract and publication evidence is unavailable")
             contract_service_id = case.contract_service_id or service_id
@@ -758,6 +848,9 @@ class ServiceCaseService:
             )
             if service is None:
                 raise ConflictError("active service for this customer and contract is required", code="contract_service_unavailable")
+            if review and (service.contract_service_id != review.original.contract_service_id
+                           or service.entitlement_id != review.original.entitlement_id):
+                raise ConflictError("review entitlement changed", code="annual_obligation_mismatch")
             if outcome == "research_explained":
                 if not self._is_assigned_specialist(context, case) or self._required_qualification(case) != INVESTMENT:
                     raise ForbiddenError("research explanation requires the assigned qualified analyst")
@@ -773,6 +866,11 @@ class ServiceCaseService:
                 context.actor_id, at, now, minutes, outcome, summary, publication_id, report_version_id,
             )
             state.fulfillments[(context.tenant_id, record.id)] = record
+            if review and outcome == "review_completed":
+                review.history.append(ReviewStep(
+                    "completed", context.actor_id, now, case.assignee_id,
+                    review.history[-1].appointment_at, fulfillment_id=record.id,
+                ))
             case.version += 1
             case.updated_at = now
             self._emit(
@@ -785,7 +883,16 @@ class ServiceCaseService:
             )
             return _Outcome(record.to_api(), 201, "service_fulfillment", record.id, record.version)
 
-        return self._run_command(context, "record_service_fulfillment", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "record_service_fulfillment", idempotency_key,
+                                 {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize)
+
+    @staticmethod
+    def _review_ready(case: ServiceCase) -> bool:
+        review = case.annual_review
+        return review is None or (
+            case.status == "assigned" and review.status in {"scheduled", "rescheduled"}
+            and review.history[-1].assignee_id == case.assignee_id
+        )
 
     def _can_record_fulfillment(self, context: ActorContext, case: ServiceCase) -> bool:
         if context.principal_type != "staff" or case.work_queue != "advisory" or not case.customer_id or not case.contract_id:
@@ -1114,6 +1221,8 @@ class ServiceCaseService:
                 raise ConflictError("closed cases must be reopened before resolving again", code="case_closed")
             if case.status == "resolved":
                 raise ConflictError("case is already resolved", code="case_already_resolved")
+            if case.annual_review and case.annual_review.status != "completed" and resolution_code != "customer_rejected":
+                raise ConflictError("annual review is still pending", code="annual_review_pending")
             refund_status = self._refund_result(state, case, linked_refund_id)
             technical_block = self._unknown_technical_result_block(state, case)
             if technical_block is not None:
@@ -1133,6 +1242,10 @@ class ServiceCaseService:
                 follow_up_due_at=follow_up_due_at,
             )
             state.case_resolutions[(context.tenant_id, resolution.id)] = resolution
+            if case.annual_review and case.annual_review.status != "completed":
+                case.annual_review.history.append(ReviewStep(
+                    "declined", context.actor_id, now, case.assignee_id, notice_id=notice_evidence_id,
+                ))
             case.status = "resolved"
             case.resolved_at = now
             case.resolution_code = resolution_code
@@ -1672,7 +1785,7 @@ class ServiceCaseService:
 
     @staticmethod
     def _required_qualification(case: ServiceCase) -> str | None:
-        if case.category == "research_question":
+        if case.category == "research_question" or case.annual_review:
             return INVESTMENT
         if case.category == "complaint":
             return COMPLAINT
@@ -1680,7 +1793,7 @@ class ServiceCaseService:
 
     @staticmethod
     def _handoff_queue_matches(case: ServiceCase, queue: str | None) -> bool:
-        if case.category == "research_question":
+        if case.category == "research_question" or case.annual_review:
             return queue == "analyst"
         if case.category == "complaint":
             return queue in {"service_supervisor", "compliance"}
@@ -2032,7 +2145,7 @@ class ServiceCaseService:
         _, notice = closure or self._closure_state(state, case, context)
         if notice is not None:
             actions.append("resolve_service_case")
-        if self._can_record_fulfillment(context, case):
+        if self._can_record_fulfillment(context, case) and self._review_ready(case):
             actions.append("record_service_fulfillment")
         if self._authorized(context, _RESPONSE_SENDERS) and case.customer_id and case.status not in {"resolved", "closed"}:
             actions.append("send_service_response")
