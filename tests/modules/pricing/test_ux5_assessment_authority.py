@@ -1,7 +1,8 @@
 """UC-13-B. Only the live authorization and source ports use synthetic fakes."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -73,7 +74,7 @@ def reject(service, status, **kwargs):
 
 
 @pytest.mark.parametrize("actor", [SALES, CHECKER], ids=["assigned", "authorized-supervisor"])
-def test_live_grant_sandwiches_one_snapshot_and_domain_comparison(service, authority, source, actor):
+def test_one_source_read_between_live_grant_checks(service, authority, source, actor):
     authority.grant = replace(GRANT, principal=actor)
     reply = read(service, actor)
     assert reply.grant == authority.grant
@@ -173,3 +174,18 @@ def test_absent_read_also_requires_live_access(service, authority, source):
     source.on_load = lambda: setattr(authority, "grant", None)
     reject(service, 404)
     assert source.calls == [REF, REF]
+
+
+def test_repeated_wall_time_does_not_hide_a_different_instant(service, authority, source):
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/New_York"))
+    second = first.replace(fold=1)
+    assert first.astimezone(UTC) != second.astimezone(UTC)
+    authority.grant = replace(GRANT, ref=replace(REF, as_of=first))
+    source.snapshot = replace(SNAPSHOT, ref=replace(REF, as_of=second), evidence=replace(EVIDENCE, as_of=second))
+    reject(service, 412)
+    source.snapshot = replace(source.snapshot, ref=authority.grant.ref)
+    reject(service, 412)
+    source.snapshot = replace(source.snapshot, evidence=replace(EVIDENCE, as_of=first))
+    assert read(service).result.evidence.as_of.astimezone(UTC) == first.astimezone(UTC)
+    source.on_load = lambda: setattr(authority, "grant", replace(GRANT, ref=replace(REF, as_of=second)))
+    reject(service, 412)

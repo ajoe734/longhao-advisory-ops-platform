@@ -152,6 +152,17 @@ def test_unconfigured_host_never_substitutes_a_fake(issuer):
             reject(client, 503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
 
 
+@pytest.mark.parametrize("missing", [True, False])
+def test_unavailable_authenticator_returns_a_problem(issuer, reader, source, missing):
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=issuer,
+                                        discover_modules=False)
+    runtime.include_router(create_assessment_router(None if missing else runtime.authenticator, reader))
+    with (patch.object(issuer, "authenticate", side_effect=RuntimeError("private-source")),
+          TestClient(create_app(runtime), raise_server_exceptions=False) as client):
+        reject(client, 503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
+    assert not source.calls
+
+
 def test_wrong_case_tenant_actor_or_revoked_grant_hides_assessment(client, issuer, authority, source):
     assert get(client)["kind"] == "authorized"
     reject(client, 404, "ASSESSMENT_NOT_FOUND", url=URL.replace(str(CASE), str(uuid4())))
