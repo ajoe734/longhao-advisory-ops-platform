@@ -1,0 +1,853 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { delimiter } from "node:path";
+import { createRequire } from "node:module";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const admin = new URL("../../../apps/admin/", import.meta.url);
+const require = createRequire(new URL("package.json", admin));
+const { JSDOM } = require("jsdom");
+const { window } = new JSDOM("<main></main>");
+const { document } = window;
+Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+after(() => window.close());
+const { act, createElement } = require("react");
+const { createRoot } = require("react-dom/client");
+const [bundle] = await require("vite").build({
+  root: fileURLToPath(admin), configFile: false, logLevel: "error",
+  build: {
+    write: false, lib: { entry: "src/features/pricing/FixedQuoteWorkbench.tsx", formats: ["cjs"] },
+    rolldownOptions: { external: ["react", "react/jsx-runtime"] },
+  },
+});
+const compiled = {};
+Function("require", "exports", bundle.output.find(item => item.type === "chunk").code)(require, compiled);
+const { FixedQuoteWorkbench } = compiled;
+
+const id = "00000000-0000-4000-8000-000000000013";
+const url = "/api/v1/pricing/quotes/" + id;
+const head = { quote_id: id, version: 4, number: 2, digest: "a".repeat(64), etag: '"4"' };
+const terms = {
+  quote_id: id, version: 2, service_code: "synthetic", service_scope: "每月服務檢視",
+  fixed_price: { amount: "1200.00", currency: "TWD" }, billing_interval: "year", relationship: "next_term",
+  service_start: "2027-01-01", service_end: "2028-01-01", start_condition: "次期生效",
+  withdrawal_condition: "成立前可撤回", valid_from: "2026-12-18T00:00:00+00:00", valid_until: "2026-12-21T00:00:00+00:00",
+};
+const work = { operation: "decide_quote", document: terms, digest: head.digest, action: "approve", evidence_id: "review" };
+const checker = {
+  scope: "synthetic-checker", quote_id: id, actor_type: "human", policy: "approved",
+  allowed_actions: ["read_quote", "decide_quote"], current: head, work,
+};
+const internal = (changes = {}, etag) => {
+  const { etag: _, ...body } = { ...head, review: null, reason: null, withdrawn: false, receipts: [], ...changes };
+  return Response.json(body, { headers: { ETag: etag ?? '"' + body.version + '"' } });
+};
+const problem = (status, code) => Response.json({ code, detail: "PROVIDER_PRIVATE" },
+  { status, headers: { "X-Correlation-Id": id } });
+const written = (status, changes = {}, replayed = false) => {
+  const body = { quote_id: id, number: 2, version: 5, digest: head.digest, status, ...changes };
+  return Response.json(body, { status: body.version === 1 ? 201 : 200,
+    headers: { ETag: '"' + body.version + '"', "Idempotency-Replayed": String(replayed) } });
+};
+
+async function mount(t, source, ...responses) {
+  const calls = [], confirmations = [];
+  window.confirm = text => { confirmations.push(text); return true; };
+  const fetcher = async (path, init) => {
+    const call = { path, method: init.method, headers: Object.fromEntries(new Headers(init.headers)),
+      body: init.body && JSON.parse(init.body), cache: init.cache };
+    calls.push(call);
+    const response = responses.shift();
+    return typeof response === "function" ? response(call) : response;
+  };
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const render = (source, props) => act(async () => root.render(
+    createElement(FixedQuoteWorkbench, { fetcher, source, ...props })));
+  await render(source);
+  const button = name => [...main.querySelectorAll("button")].find(b => b.textContent === name);
+  const click = async name => {
+    const b = button(name);
+    assert.ok(b && !b.disabled, `expected enabled ${name} in ${main.textContent}`);
+    await act(async () => b.click());
+  };
+  return { main, calls, confirmations, render, fetcher, button, click, text: () => main.textContent,
+    paths: () => calls.map(c => c.method + " " + c.path), posts: () => calls.filter(c => c.method === "POST") };
+}
+
+test("no authority means no request or evidence input", async t => {
+  const ui = await mount(t);
+  assert.match(ui.text(), /缺少.*權威來源/);
+  assert.equal(ui.main.querySelector("input,button"), null);
+  assert.equal(ui.calls.length, 0);
+});
+
+test("an evidence reference alone cannot replace an approved policy", async t => {
+  const ui = await mount(t, { ...checker, policy: undefined }, internal());
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /政策未核定/);
+  assert.ok(!ui.button("核准此版"));
+  assert.deepEqual(ui.paths(), ["GET " + url]);
+});
+
+test("approve only the reviewed terms, preserving the independent aggregate ETag", async t => {
+  const ui = await mount(t, checker, internal(), written("awaiting_customer"));
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /狀態版 4.*條件版 2/);
+  await ui.click("核准此版");
+  assert.deepEqual(ui.paths(), ["GET " + url, "POST " + url + "/decisions"]);
+  assert.deepEqual(ui.calls[1].body, { evidence_id: "review" });
+  assert.equal(ui.calls[1].headers["if-match"], '"4"');
+  assert.match(ui.calls[1].headers["idempotency-key"], /^[A-Za-z0-9._:-]{8,128}$/);
+  assert.match(ui.text(), /狀態版 5.*條件版 2/);
+  assert.match(ui.text(), /待客戶決定/);
+});
+
+for (const [status, code, expected] of [
+  [403, "QUOTE_ACCESS_DENIED", /無權/],
+  [409, "QUOTE_DECISION_INVALID", /重新檢視/],
+  [503, "QUOTE_AUTHORITY_UNAVAILABLE", /權威來源.*無法/],
+]) {
+  test(`read ${status} remains distinct, no raw problem or automatic retry`, async t => {
+    const ui = await mount(t, checker, problem(status, code));
+    await ui.click("讀取最新報價");
+    assert.match(ui.text(), expected);
+    assert.doesNotMatch(ui.text(), /PROVIDER_PRIVATE/);
+    assert.ok(!ui.button("核准此版"));
+    assert.deepEqual(ui.paths(), ["GET " + url]);
+  });
+}
+
+test("an unresolved receipt followed by read is still unknown, query only the original", async t => {
+  const ui = await mount(t, checker,
+    internal({ review: "approve", receipts: ["unknown", "read"] }),
+    internal({ version: 5, review: "approve", receipts: ["unknown", "read", "accepted"] }));
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /回執未知/);
+  assert.ok(!ui.button("核准此版"));
+  await ui.click("查詢原筆");
+  assert.match(ui.text(), /接受回執/);
+  assert.deepEqual(ui.paths(), ["GET " + url, "GET " + url]);
+});
+
+const operator = { ...checker, scope: "synthetic-operator", work: undefined,
+  allowed_actions: ["preview_quote", "check_accepted_quote"] };
+const adapter = { ...checker, scope: "synthetic-adapter", actor_type: "service",
+  allowed_actions: ["receive_quote_receipt"],
+  work: { operation: "receive_quote_receipt", evidence_id: "original", digest: head.digest, document: terms } };
+
+function changeVersion(ui, version) {
+  const input = ui.main.querySelector("input");
+  return act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, version);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+}
+
+test("history is requested by aggregate, never writable, malformed input sends nothing", async t => {
+  const ui = await mount(t, checker, internal({ version: 3 }), internal());
+  for (const value of ["", "01", "0", "1.0", "2147483648"]) {
+    await changeVersion(ui, value);
+    await ui.click("查閱歷史版");
+    assert.equal(ui.main.querySelector("input").getAttribute("aria-invalid"), "true");
+  }
+  await changeVersion(ui, "3");
+  await ui.click("查閱歷史版");
+  assert.match(ui.text(), /歷史版本.*狀態版 3.*條件版 2/);
+  assert.ok(!ui.button("核准此版"));
+  await ui.click("查閱歷史版");
+  assert.match(ui.text(), /回應不符/);
+  assert.ok(!ui.button("核准此版"));
+  assert.deepEqual(ui.paths(), Array(2).fill("GET " + url + "?version=3"));
+});
+
+test("preview and acceptance have separate projections, permissions and version checks", async t => {
+  const price = "99999999999999.999999";
+  const ui = await mount(t, operator,
+    Response.json({ ...terms, fixed_price: { ...terms.fixed_price, amount: price, cost: "SECRET" },
+      reason: "SECRET", willingness: "SECRET", digest: head.digest }),
+    Response.json({ quote_id: id, version: 4, accepted: false }, { headers: { ETag: '"4"' } }),
+    Response.json({ ...terms, version: head.version }));
+  assert.ok(!ui.button("讀取最新報價"));
+  await ui.click("預覽對客報價");
+  const preview = ui.main.querySelector('[aria-label="對客報價預覽"]').textContent;
+  for (const part of [price, "TWD", "條件版 2", "下期切換", terms.valid_until, terms.valid_from,
+    terms.service_scope, terms.service_code, terms.start_condition, terms.withdrawal_condition,
+    terms.service_start, terms.service_end]) assert.ok(preview.includes(part), part);
+  assert.doesNotMatch(ui.text(), /SECRET|aaaaaa/);
+  assert.equal(ui.calls[0].headers["if-match"], undefined);
+  await ui.click("重查接受證據");
+  assert.match(ui.text(), /沒有有效/);
+  assert.ok(!ui.button("查看申辦"));
+  assert.equal(ui.calls[1].headers["if-match"], '"4"');
+  await ui.click("預覽對客報價");
+  assert.match(ui.text(), /回應不符/);
+  assert.doesNotMatch(ui.text(), /每月服務檢視/);
+  assert.deepEqual(ui.paths(), ["GET " + url + "/preview", "GET " + url + "/acceptance", "GET " + url + "/preview"]);
+  assert.ok(ui.calls.every(c => c.cache === "no-store" && !c.body && !c.headers["idempotency-key"]));
+});
+
+test("unavailable preview without an original locator still permits manual acceptance checks", async t => {
+  const viewed = [];
+  const unavailable = () => problem(409, "QUOTE_PREVIEW_UNAVAILABLE");
+  const acceptance = accepted => Response.json({ quote_id: id, version: head.version, accepted },
+    { headers: { ETag: head.etag } });
+  const ui = await mount(t, operator, unavailable, acceptance(true), unavailable, acceptance(false));
+  await ui.render(operator, { onViewApplication: key => viewed.push(key) });
+  for (const valid of [true, false]) {
+    await ui.click("預覽對客報價");
+    assert.ok(!ui.button("查詢原筆") && !ui.button("讀取最新報價") && !ui.button("查看申辦"));
+    assert.equal(ui.calls.at(-1).path, url + "/preview");
+    assert.ok(ui.button("重查接受證據"));
+    assert.match(ui.text(), /目前無法預覽/);
+    assert.doesNotMatch(ui.text(), /衝突|PROVIDER_PRIVATE|同版接受證據有效/);
+    await ui.click("重查接受證據");
+    assert.equal(!!ui.button("查看申辦"), valid);
+    assert.equal(ui.calls.at(-1).headers["if-match"], head.etag);
+  }
+  assert.deepEqual(viewed, []);
+  assert.deepEqual(ui.paths(), Array(2).fill(["GET " + url + "/preview", "GET " + url + "/acceptance"]).flat());
+});
+
+test("unavailable preview never grants acceptance checks to preview-only or service identities", async t => {
+  const source = { ...operator, allowed_actions: ["preview_quote"] };
+  const ui = await mount(t, source, problem(409, "QUOTE_PREVIEW_UNAVAILABLE"));
+  await ui.click("預覽對客報價");
+  assert.ok(!ui.button("重查接受證據") && !ui.button("查看申辦"));
+  await ui.render({ ...operator, actor_type: "service" });
+  assert.ok(!ui.button("預覽對客報價") && !ui.button("重查接受證據"));
+  assert.deepEqual(ui.paths(), ["GET " + url + "/preview"]);
+});
+
+for (const [action, status, code] of [
+  ["預覽對客報價", 403, "QUOTE_ACCESS_DENIED"],
+  ["預覽對客報價", 409, "QUOTE_DECISION_INVALID"],
+  ["重查接受證據", 409, "QUOTE_PREVIEW_UNAVAILABLE"],
+  ["重查接受證據", 412, "STALE_AGGREGATE_VERSION"],
+]) {
+  test(`operator ${action} ${status} ${code} still blocks both queries`, async t => {
+    const ui = await mount(t, operator, problem(status, code));
+    await ui.render(operator, { onViewApplication: assert.fail });
+    await ui.click(action);
+    assert.match(ui.text(), status === 403 ? /無權/ : /衝突/);
+    assert.ok(!ui.button("重查接受證據") && !ui.button("預覽對客報價") && !ui.button("查看申辦"));
+    assert.deepEqual(ui.paths(), ["GET " + url + (action === "預覽對客報價" ? "/preview" : "/acceptance")]);
+  });
+}
+
+test("authority must match the exact original, role and version before POST", async t => {
+  const ui = await mount(t, checker, ...Array.from({ length: 9 }, () => internal()));
+  for (const bad of [
+    { current: { ...head, etag: 'W/"4"' } }, { current: { ...head, etag: '"2"' } },
+    { work: { ...work, document: undefined } }, { work: { ...work, digest: "b".repeat(64) } },
+    { work: { ...work, document: { ...terms, version: 4 } } }, { work: { ...work, evidence_id: "bad ref" } },
+    { work: { ...work, action: "return", reason: "" } }, { work: { ...work, document: { ...terms, fixed_price: null } } },
+    { work: adapter.work, allowed_actions: ["read_quote", "receive_quote_receipt"] },
+  ]) {
+    await ui.render({ ...checker, ...bad });
+    await ui.click("讀取最新報價");
+    assert.equal(ui.main.querySelector(".work-actions button"), null);
+  }
+  assert.equal(ui.calls.length, 9);
+  assert.equal(ui.posts().length, 0);
+});
+
+test("cancel, double click, remount and unknown outcome preserve one POST, original GET only", async t => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const ui = await mount(t, checker, internal(), () => pending, internal(), internal({ review: "approve", version: 5 }));
+  await ui.click("讀取最新報價");
+  const confirm = window.confirm;
+  window.confirm = () => false;
+  await ui.click("核准此版");
+  assert.equal(ui.posts().length, 0);
+  window.confirm = confirm;
+  const button = ui.button("核准此版");
+  await act(async () => { button.click(); button.click(); });
+  assert.equal(ui.posts().length, 1);
+  assert.deepEqual(ui.confirmations.length, 1);
+  assert.match(ui.confirmations[0], /狀態版 4.*條件版 2[\s\S]*1200.00 TWD/);
+  assert.ok(ui.button("讀取最新報價").disabled);
+  await ui.render(undefined);
+  await ui.render(checker);
+  assert.match(ui.text(), /處理中/);
+  await act(async () => { release(problem(503, "QUOTE_PERSISTENCE_UNAVAILABLE")); });
+  assert.match(ui.text(), /結果未知/);
+  assert.equal(ui.calls.length, 2);
+  await ui.click("查詢原筆");
+  assert.ok(!ui.button("核准此版"));
+  await ui.click("查詢原筆");
+  assert.match(ui.text(), /有核准紀錄/);
+  assert.deepEqual(ui.paths(), ["GET " + url, "POST " + url + "/decisions", "GET " + url, "GET " + url]);
+});
+
+for (const [name, reply] of [
+  ["network failure", () => { throw new Error("PROVIDER_PRIVATE"); }],
+  ["broken JSON", () => new Response("{")], ["wrong digest", () => written("awaiting_customer", { digest: "b".repeat(64) })],
+  ["wrong terms", () => written("awaiting_customer", { number: 3 })],
+  ["wrong aggregate", () => written("awaiting_customer", { version: 6 })],
+]) {
+  test(name + " after submission cannot infer approval or resubmit", async t => {
+    const ui = await mount(t, checker, internal(), reply, internal());
+    await ui.click("讀取最新報價");
+    await ui.click("核准此版");
+    assert.match(ui.text(), /結果未知/);
+    assert.doesNotMatch(ui.text(), /PROVIDER_PRIVATE|待客戶決定/);
+    await ui.click("查詢原筆");
+    assert.ok(!ui.button("核准此版"));
+    assert.deepEqual(ui.paths(), ["GET " + url, "POST " + url + "/decisions", "GET " + url]);
+  });
+}
+
+for (const status of [409, 412]) {
+  test(status + " blocks stale evidence and compares only after explicit current read", async t => {
+    const ui = await mount(t, checker, internal(), problem(status, "QUOTE_DECISION_INVALID"),
+      internal({ version: 5, number: 3, digest: "b".repeat(64) }));
+    await ui.click("讀取最新報價");
+    await ui.click("核准此版");
+    assert.match(ui.text(), /重新檢視/);
+    assert.equal(ui.calls.length, 2);
+    await ui.click("查詢原筆");
+    await ui.click("比較差異");
+    assert.match(ui.text(), /原條件摘要 a+.*最新摘要 b+/);
+    assert.ok(!ui.button("核准此版"));
+    assert.deepEqual(ui.paths(), ["GET " + url, "POST " + url + "/decisions", "GET " + url]);
+  });
+}
+
+test("a different authorized fetcher cannot inherit even a late internal read", async t => {
+  let resolve;
+  const ui = await mount(t, checker, internal({ reason: "PRIVATE-A", review: "approve" }),
+    () => new Promise(done => { resolve = done; }));
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /PRIVATE-A/);
+  await ui.render(checker, { fetcher: async () => internal() });
+  assert.doesNotMatch(ui.text(), /PRIVATE-A/);
+  await ui.render(checker);
+  await ui.click("讀取最新報價");
+  await ui.render(checker, { fetcher: async () => internal() });
+  await act(async () => resolve(internal({ review: "approve", reason: "PRIVATE-LATE" })));
+  assert.doesNotMatch(ui.text(), /PRIVATE/);
+});
+
+test("grant loss while a receipt is pending never exposes the late response", async t => {
+  let resolve;
+  const ui = await mount(t, adapter, () => new Promise(done => { resolve = done; }));
+  await ui.render(adapter, { onLocateOriginal() {} });
+  await ui.click("核對並登錄回執");
+  await ui.render({ ...adapter, allowed_actions: [] });
+  await act(async () => resolve(written("accepted")));
+  assert.doesNotMatch(ui.text(), /接受回執|1200|狀態版 5/);
+  assert.equal(ui.posts().length, 1);
+});
+
+// In-process DEV-4 FastAPI TestClient + DEV-3 SQLite, with only synthetic identities and originals.
+// A human review and provider observations are issued independently of browser-supplied references.
+const driver = String.raw`
+import json, sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from test_ux5_quote_http import isolated_app, SyntheticAuthenticator, TestClient
+from test_ux5_quote_commands import (
+    Sources, open_commands, counts, START, END, SALES, CHECKER, OPS, ADAPTER,
+    QUOTE, VerifiedReview, VerifiedReceipt,
+)
+auth = SyntheticAuthenticator()
+auth._principals = {"sales": SALES, "checker": CHECKER, "ops": OPS, "adapter": ADAPTER}
+sources = Sources()
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "test.sqlite3"
+    service = open_commands(path, sources)
+    with TestClient(isolated_app(auth, service)) as client:
+        print(json.dumps(str(QUOTE)))
+        for line in sys.stdin:
+            r = json.loads(line)
+            if r["expired"]:
+                sources.now = END
+            response = client.request(r["method"], r["path"], headers=r["headers"], content=r.get("body"))
+            body = response.json()
+            if response.is_success and r["method"] == "POST":
+                q = service.get(SALES, QUOTE)
+                if q.review is None:
+                    for action in ("approve", "return", "withdraw"):
+                        sources.reviews[action] = VerifiedReview(
+                            quote_digest=q.snapshot.digest, actor_id=str(CHECKER.actor_id), action=action,
+                            authority_ref="synthetic-band", evidence_id=action, decided_at=START, reason="請核對容量")
+                if q.review and q.review.action == "approve":
+                    for outcome in ("delivered", "accepted", "unknown", "rejected"):
+                        sources.receipts[outcome] = VerifiedReceipt(
+                            tenant_id=q.snapshot.tenant_id, customer_id=q.snapshot.customer_id,
+                            quote_digest=q.snapshot.digest, approval_id=q.review.evidence_id,
+                            evidence_id=outcome, outcome=outcome, occurred_at=START)
+            print(json.dumps(dict(body=body, status=response.status_code, headers=dict(response.headers),
+                                  counts=counts(path))))
+`;
+
+test("actual HTTP: return → revision → independent approval → preview → duplicate → unknown → acceptance → expiry", async t => {
+  const repo = new URL("../../", admin);
+  const child = spawn("python3", ["-u", "-c", driver], {
+    cwd: repo, stdio: ["pipe", "pipe", "inherit"],
+    env: { ...process.env, PYTHONPATH: [repo, new URL("apps/api/src/", repo), new URL(".", import.meta.url)]
+      .map(path => fileURLToPath(path)).join(delimiter) },
+  });
+  const exit = once(child, "exit");
+  t.after(async () => { child.stdin.end(); assert.equal((await exit)[0], 0); });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function receive() {
+    const line = await lines.next();
+    assert.ok(!line.done, "pricing TestClient stopped");
+    return JSON.parse(line.value);
+  }
+  const quote_id = await receive();
+  const ui = await mount(t);
+  let expired = false, pending;
+  const calls = [], located = [], viewed = [];
+  const actors = {};
+  for (const actor of ["sales", "checker", "adapter", "ops"]) {
+    actors[actor] = (path, init) => {
+      const headers = Object.fromEntries(new Headers(init.headers));
+      assert.ok(!headers.authorization && !headers["x-tenant-id"] && !headers["x-role"]);
+      const call = { path, headers, method: init.method, body: init.body };
+      calls.push(call);
+      child.stdin.write(JSON.stringify({ ...call, headers: { ...headers, authorization: actor }, expired }) + "\n");
+      pending = receive().then(reply => {
+        call.reply = reply;
+        return Response.json(reply.body, reply);
+      });
+      return pending;
+    };
+  }
+  const present = (actor, source) => ui.render({ ...source, quote_id, scope: actor }, {
+    fetcher: actors[actor], onLocateOriginal: key => located.push(key), onViewApplication: key => viewed.push(key),
+  });
+  async function send(name, status, count, commands = count) {
+    const before = calls.length;
+    const button = ui.button(name);
+    assert.ok(button && !button.disabled, name + " " + ui.text());
+    await act(async () => { button.click(); await pending; });
+    assert.equal(calls.length, before + 1);
+    const { reply } = calls.at(-1);
+    assert.equal(reply.status, status);
+    assert.deepEqual(reply.counts, [1, count, commands, count, count]); // head, history, commands, audit, outbox
+    return { ...reply.body, etag: reply.headers.etag };
+  }
+  const first = { ...terms, quote_id, version: 1 };
+  const second = { ...terms, quote_id, fixed_price: { amount: "1350.00", currency: "TWD" } };
+  const sales = { actor_type: "human", policy: "approved", allowed_actions: ["read_quote", "create_quote", "revise_quote"] };
+  await present("sales", { ...sales, work: { operation: "create_quote", opportunity_id: "opportunity",
+    terms_ref: "terms-1", document: first } });
+  const draft = await send("建立固定報價", 201, 1);
+  assert.equal(draft.status, "pending_approval");
+  await present("checker", { ...checker, current: draft, work: { ...work, action: "return", evidence_id: "return",
+    document: first, digest: draft.digest, reason: "請核對容量" } });
+  await send("讀取最新報價", 200, 1);
+  const returned = await send("退回修訂", 200, 2);
+  assert.equal(returned.status, "returned");
+  await present("sales", { ...sales, current: returned,
+    work: { operation: "revise_quote", terms_ref: "terms-2", document: second } });
+  await send("讀取最新報價", 200, 2);
+  assert.match(ui.text(), /請核對容量/);
+  const revised = await send("建立修訂版", 200, 3);
+  assert.notEqual(revised.digest, draft.digest);
+  assert.equal(revised.number, 2);
+  await present("checker", { ...checker, current: revised, work: { ...work, document: second,
+    digest: revised.digest, evidence_id: "approve" } });
+  await send("讀取最新報價", 200, 3);
+  const approved = await send("核准此版", 200, 4);
+  await present("ops", { ...operator, current: approved });
+  await send("預覽對客報價", 200, 4);
+  assert.match(ui.text(), /1350.00 TWD/);
+  assert.doesNotMatch(ui.text(), /核對容量|synthetic-band/);
+  const receipt = (current, evidence_id) => present("adapter", { ...adapter, current,
+    work: { ...adapter.work, digest: revised.digest, document: second, evidence_id } });
+  await receipt(approved, "delivered");
+  const delivered = await send("核對並登錄回執", 200, 5);
+  // A later signed-in session receives the same provider original. The following lookup and
+  // new observation keep this second fetcher, scope and aggregate ETag.
+  actors.adapter = actors.adapter.bind(null);
+  await receipt(delivered, "delivered");
+  const duplicate = await send("核對並登錄回執", 200, 5, 6);
+  assert.deepEqual(duplicate, delivered);
+  assert.equal(calls.at(-1).reply.headers["idempotency-replayed"], "false");
+  assert.ok(!ui.button("核對並登錄回執"));
+  await ui.click("查詢原筆");
+  assert.deepEqual(located, [quote_id]);
+  await receipt(delivered, "unknown");
+  const unknown = await send("核對並登錄回執", 200, 6, 7);
+  assert.match(ui.text(), /回執未知/);
+  assert.ok(!ui.button("讀取最新報價"));
+  await ui.click("查詢原筆");
+  assert.deepEqual(located, [quote_id, quote_id]);
+  await present("sales", { ...sales, current: unknown });
+  await send("讀取最新報價", 200, 6, 7);
+  assert.match(ui.text(), /回執未知/);
+  assert.match(ui.text(), /已送達 → 回執未知/);
+  await receipt(unknown, "accepted");
+  const accepted = await send("核對並登錄回執", 200, 7, 8);
+  assert.equal(accepted.digest, approved.digest);
+  assert.equal(accepted.status, "accepted");
+  assert.equal(accepted.number, 2);
+  assert.equal(accepted.version, 7);
+  assert.ok(!ui.button("查看申辦"));
+  await present("ops", { ...operator, current: accepted });
+  const unavailable = await send("預覽對客報價", 409, 7, 8);
+  assert.equal(unavailable.code, "QUOTE_PREVIEW_UNAVAILABLE");
+  assert.ok(!ui.button("讀取最新報價") && !ui.button("查看申辦"));
+  await ui.click("查詢原筆");
+  assert.deepEqual(located, [quote_id, quote_id, quote_id]);
+  await present("ops", { ...operator, current: accepted });
+  assert.ok(!ui.button("查看申辦"));
+  assert.equal((await send("重查接受證據", 200, 7, 8)).accepted, true);
+  assert.match(ui.text(), /同版接受證據有效，待 UC-04 重驗/);
+  await ui.click("查看申辦");
+  assert.deepEqual(viewed, [quote_id]);
+  expired = true;
+  assert.equal((await send("重查接受證據", 200, 7, 8)).accepted, false);
+  assert.ok(!ui.button("查看申辦"));
+  assert.match(ui.text(), /沒有有效/);
+  assert.deepEqual(viewed, [quote_id]);
+  await receipt(accepted, "rejected");
+  await send("核對並登錄回執", 409, 7, 8);
+  assert.match(ui.text(), /重新檢視/);
+  const posts = calls.filter(c => c.method === "POST");
+  const gets = calls.filter(c => c.method === "GET");
+  const base = "/api/v1/pricing/quotes/" + quote_id;
+  assert.equal(calls.length, 17);
+  assert.ok(calls.every(c => c.path.startsWith(base)));
+  assert.deepEqual(gets.map(c => c.path.slice(base.length)), ["", "", "", "/preview", "", "/preview", "/acceptance", "/acceptance"]);
+  assert.deepEqual(gets.map(c => c.headers["if-match"]), [undefined, undefined, undefined, undefined, undefined, undefined, '"7"', '"7"']);
+  assert.ok(gets.every(c => !c.body && !c.headers["idempotency-key"]));
+  assert.deepEqual(posts.map(c => c.headers["if-match"]), ['"0"', '"1"', '"2"', '"3"', '"4"', '"5"', '"5"', '"6"', '"7"']);
+  assert.equal(new Set(posts.map(c => c.headers["idempotency-key"])).size, 9);
+  assert.deepEqual(posts.map(c => JSON.parse(c.body)), [
+    { opportunity_id: "opportunity", terms_ref: "terms-1" }, { evidence_id: "return" }, { terms_ref: "terms-2" },
+    { evidence_id: "approve" }, { evidence_id: "delivered" }, { evidence_id: "delivered" },
+    { evidence_id: "unknown" }, { evidence_id: "accepted" }, { evidence_id: "rejected" },
+  ]);
+});
+
+test("withdrawal requires the same approved snapshot and a reason, then locks the old work", async t => {
+  const ui = await mount(t, { ...checker, work: { ...work, action: "withdraw", reason: "容量不足" } },
+    internal({ review: "approve" }), written("withdrawn"), internal({ version: 5, review: "approve", withdrawn: true }));
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /容量不足/);
+  await ui.click("撤回此版");
+  assert.match(ui.text(), /報價已撤回/);
+  await ui.click("查詢原筆");
+  assert.ok(!ui.button("撤回此版"));
+  assert.ok(!ui.button("查看申辦"));
+  assert.doesNotMatch(ui.text(), /他人已修改/);
+  assert.deepEqual(ui.paths(), ["GET " + url, "POST " + url + "/decisions", "GET " + url]);
+  assert.deepEqual(ui.posts()[0].body, { evidence_id: "review" });
+});
+
+for (const [status, message] of [
+  ["rejected", /客戶已拒絕/], ["conflict", /決定衝突/], ["unknown", /回執未知/],
+]) {
+  test("service-only receipt: " + status + " keeps original contract, never opens an application", async t => {
+    const ui = await mount(t, adapter, written(status));
+    assert.ok(!ui.button("核對並登錄回執"));
+    const inspected = [];
+    await ui.render(adapter, { onLocateOriginal: key => inspected.push(key) });
+    assert.equal(ui.main.querySelector("input,select"), null);
+    await ui.click("核對並登錄回執");
+    assert.match(ui.text(), message);
+    assert.match(ui.text(), /不改原契約/);
+    assert.ok(!ui.button("查看申辦"));
+    await ui.click("查詢原筆");
+    assert.deepEqual(inspected, [id]);
+    assert.deepEqual(ui.paths(), ["POST " + url + "/receipts"]);
+    assert.deepEqual(ui.calls[0].body, { evidence_id: "original" });
+  });
+}
+
+test("a replay of earlier consent does not say that approval is current", async t => {
+  const ui = await mount(t, adapter, written("accepted", {}, true));
+  await ui.render(adapter, { onLocateOriginal() {} });
+  await ui.click("核對並登錄回執");
+  assert.match(ui.text(), /原命令重播.*非當前狀態/);
+  assert.ok(!ui.button("查看申辦"));
+  assert.equal(ui.calls.length, 1);
+});
+
+test("403 on decision and 404 on readback clear the old snapshot and suppress commands", async t => {
+  const ui = await mount(t, checker, internal(), problem(403, "QUOTE_MAKER_CANNOT_REVIEW"), problem(404, "QUOTE_NOT_FOUND"));
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  assert.match(ui.text(), /無權/);
+  assert.doesNotMatch(ui.text(), /aaaaa|1200|PROVIDER_PRIVATE/);
+  await ui.click("查詢原筆");
+  assert.match(ui.text(), /查無報價/);
+  assert.doesNotMatch(ui.text(), /aaaaa|1200|PROVIDER_PRIVATE/);
+  assert.deepEqual(ui.paths(), ["GET " + url, "POST " + url + "/decisions", "GET " + url]);
+});
+
+test("temporary read outage retains only the last successful summary and disables approvals", async t => {
+  const ui = await mount(t, checker, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"), problem(403, "QUOTE_ACCESS_DENIED"));
+  await ui.click("讀取最新報價");
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /舊資料.*狀態版 4/);
+  assert.ok(!ui.button("核准此版"));
+  await ui.click("讀取最新報價");
+  assert.doesNotMatch(ui.text(), /舊資料|條件版 2|1200/);
+  assert.equal(ui.calls.length, 3);
+});
+
+test("denied read keeps the original hidden through a delayed denial and outage until a successful latest read", async t => {
+  let release;
+  const ui = await mount(t, checker, problem(403, "QUOTE_ACCESS_DENIED"),
+    () => new Promise(resolve => { release = resolve; }),
+    problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"), internal({ version: 3 }), internal());
+  function hidden() {
+    assert.doesNotMatch(ui.text(), /工作來源|狀態版 4|每月服務檢視|1200\.00 TWD/);
+    assert.ok(!ui.main.querySelector('[aria-label="待核對原件"]'));
+    assert.ok(!ui.button("核准此版"));
+  }
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /無權/);
+  hidden();
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /正在核對報價/);
+  hidden();
+  await act(async () => release(problem(403, "QUOTE_ACCESS_DENIED")));
+  assert.match(ui.text(), /無權/);
+  hidden();
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /權威來源/);
+  hidden();
+  await ui.render(undefined);
+  await ui.render(checker);
+  hidden();
+  await changeVersion(ui, "3");
+  await ui.click("查閱歷史版");
+  assert.match(ui.text(), /歷史版本.*狀態版 3/);
+  hidden();
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /工作來源.*狀態版 4.*每月服務檢視.*1200\.00 TWD/);
+  assert.ok(ui.button("核准此版"));
+  assert.deepEqual(ui.paths(), ["GET " + url, "GET " + url, "GET " + url, "GET " + url + "?version=3", "GET " + url]);
+});
+
+test("denied read arriving after a same-case remount clears the visible internal record too", async t => {
+  let release;
+  const ui = await mount(t, checker, () => new Promise(resolve => { release = resolve; }),
+    internal({ review: "approve", reason: "PRIVATE-REVIEW" }), internal());
+  await ui.click("讀取最新報價");
+  await ui.render(undefined);
+  await ui.render(checker);
+  await ui.click("讀取最新報價");
+  assert.match(ui.text(), /PRIVATE-REVIEW/);
+  await act(async () => release(problem(403, "QUOTE_ACCESS_DENIED")));
+  assert.match(ui.text(), /無權/);
+  assert.doesNotMatch(ui.text(), /PRIVATE-REVIEW|工作來源|條件版 2|1200\.00 TWD/);
+  await ui.click("讀取最新報價");
+  assert.ok(ui.button("核准此版"));
+  assert.equal(ui.posts().length, 0);
+});
+
+test("pre-dispatch 503 distinguishes missing authority from an uncertain write", async t => {
+  const ui = await mount(t, checker, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"));
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  assert.match(ui.text(), /權威來源/);
+  assert.doesNotMatch(ui.text(), /結果未知/);
+  assert.ok(!ui.button("核准此版"));
+  assert.equal(ui.posts().length, 1);
+});
+
+test("request and recheck reject cross-quote, forged ETag, invalid number and non-boolean evidence", async t => {
+  const other = id.replace(/13$/, "14");
+  const ui = await mount(t, checker, internal({ quote_id: other }), internal({}, '"2"'),
+    internal({ number: 5 }), internal({ version: 0 }), internal({ digest: "wrong" }),
+    Response.json({ quote_id: other, version: 4, accepted: true }, { headers: { ETag: '"4"' } }),
+    Response.json({ quote_id: id, version: 4, accepted: true }, { headers: { ETag: '"2"' } }),
+    Response.json({ quote_id: id, version: 4, accepted: "true" }, { headers: { ETag: '"4"' } }));
+  for (let i = 0; i < 5; i++) {
+    await ui.click("讀取最新報價");
+    assert.match(ui.text(), /回應不符/);
+    assert.ok(!ui.button("核准此版"));
+  }
+  await ui.render(operator, { onViewApplication() {} });
+  for (let i = 0; i < 3; i++) {
+    await ui.click("重查接受證據");
+    assert.match(ui.text(), /回應不符/);
+    assert.ok(!ui.button("查看申辦"));
+  }
+  assert.equal(ui.calls.length, 8);
+  assert.equal(ui.posts().length, 0);
+});
+
+test("known unavailable authority: explicit recovery requires exact latest read and keeps original request", async t => {
+  const ui = await mount(t, checker, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"),
+    internal(), written("awaiting_customer"));
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  assert.ok(!ui.button("核准此版"));
+  await ui.click("查詢原筆");
+  assert.equal(ui.posts().length, 1);
+  await ui.click("核准此版");
+  assert.deepEqual(ui.posts()[0], ui.posts()[1]);
+  assert.equal(ui.confirmations.length, 2);
+  assert.match(ui.text(), /待客戶決定/);
+});
+
+for (const [field, change] of [
+  ["amount", copy => { copy.document.fixed_price.amount = "9999.00"; }],
+  ["reason", copy => { copy.reason = "改以新容量核決"; }],
+  ["withdrawal condition", copy => { copy.document.withdrawal_condition = "須書面撤回"; }],
+]) {
+  test("503 recovery refuses a changed " + field + " despite identical head, digest and evidence", async t => {
+    const original = structuredClone({ ...work, reason: "容量已核對" });
+    const ui = await mount(t, { ...checker, work: original }, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"),
+      internal(), internal(), written("awaiting_customer"));
+    await ui.click("讀取最新報價");
+    await ui.click("核准此版");
+    const changed = field === "withdrawal condition" ? original : structuredClone(original);
+    change(changed);
+    await ui.render({ ...checker, work: changed });
+    await ui.click("查詢原筆");
+    assert.ok(!ui.button("核准此版"));
+    assert.doesNotMatch(ui.text(), /沿用原命令|9999\.00|改以新容量核決|須書面撤回/);
+    assert.equal(ui.confirmations.length, 1);
+    assert.equal(ui.posts().length, 1);
+    const restored = { ...work, reason: "容量已核對", document: { ...terms, fixed_price: { currency: "TWD", amount: "1200.00" } } };
+    await ui.render({ ...checker, work: restored });
+    assert.ok(!ui.button("核准此版"));
+    await ui.click("查詢原筆");
+    await ui.click("核准此版");
+    assert.equal(ui.confirmations.length, 2);
+    assert.equal(ui.confirmations[0], ui.confirmations[1]);
+    assert.equal(ui.posts().length, 2);
+    assert.deepEqual(ui.posts()[0], ui.posts()[1]);
+    assert.deepEqual(ui.posts()[1].body, { evidence_id: "review" });
+  });
+}
+
+test("503 recovery rechecks nested terms at the click even if the host mutated them without rendering", async t => {
+  const source = structuredClone(checker);
+  const ui = await mount(t, source, internal(), problem(503, "QUOTE_AUTHORITY_UNAVAILABLE"), internal());
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  await ui.click("查詢原筆");
+  source.work.document.fixed_price.amount = "9999.00";
+  await ui.click("核准此版");
+  assert.equal(ui.confirmations.length, 1);
+  assert.equal(ui.posts().length, 1);
+  assert.ok(!ui.button("核准此版"));
+});
+
+test("same-version duplicate receipt permits a fresh original once and keeps both old references closed", async t => {
+  const located = [];
+  const props = { onLocateOriginal: key => located.push(key) };
+  const fresh = { ...adapter, work: { ...adapter.work, evidence_id: "new-accepted" } };
+  const ui = await mount(t, adapter, written("awaiting_customer", { version: 4 }), written("accepted"));
+  await ui.render(adapter, props);
+  await ui.click("核對並登錄回執");
+  assert.match(ui.text(), /狀態版 4.*待客戶決定/);
+  await ui.click("查詢原筆");
+  assert.deepEqual(located, [id]);
+  await ui.render(adapter, props);
+  assert.ok(!ui.button("核對並登錄回執"));
+  await ui.render({ ...fresh, work: { ...fresh.work, document: { ...terms, service_scope: "另一份服務" } } }, props);
+  assert.ok(!ui.button("核對並登錄回執"));
+  await ui.render(fresh, props);
+  assert.equal(ui.posts().length, 1);
+  const submit = ui.button("核對並登錄回執");
+  assert.ok(submit && !submit.disabled);
+  await act(async () => { submit.click(); submit.click(); });
+  assert.match(ui.text(), /收到接受回執/);
+  const updated = { ...head, version: 5, etag: '"5"' };
+  for (const source of [fresh, adapter, { ...adapter, current: updated }, { ...fresh, current: updated }]) {
+    await ui.render(undefined);
+    await ui.render(source, props);
+    assert.ok(!ui.button("核對並登錄回執"));
+  }
+  assert.equal(ui.confirmations.length, 2);
+  assert.deepEqual(ui.paths(), Array(2).fill("POST " + url + "/receipts"));
+  assert.deepEqual(ui.posts().map(c => c.body), [{ evidence_id: "original" }, { evidence_id: "new-accepted" }]);
+  assert.deepEqual(ui.posts().map(c => c.headers["if-match"]), ['"4"', '"4"']);
+  assert.notEqual(ui.posts()[0].headers["idempotency-key"], ui.posts()[1].headers["idempotency-key"]);
+});
+
+test("same-version duplicate receipts cannot be resubmitted by alternating earlier originals", async t => {
+  const props = { onLocateOriginal() {} };
+  const second = { ...adapter, work: { ...adapter.work, evidence_id: "previously-delivered" } };
+  const ui = await mount(t, adapter, written("awaiting_customer", { version: 4 }), written("awaiting_customer", { version: 4 }));
+  for (const source of [adapter, second]) {
+    await ui.render(source, props);
+    await ui.click("核對並登錄回執");
+    await ui.click("查詢原筆");
+  }
+  await ui.render(adapter, props);
+  assert.ok(!ui.button("核對並登錄回執"));
+  assert.equal(ui.posts().length, 2);
+});
+
+test("same-version duplicate cannot unlock a new receipt if its terms change before confirmation", async t => {
+  const props = { onLocateOriginal() {} };
+  const fresh = structuredClone(adapter);
+  fresh.work.evidence_id = "new-accepted";
+  const ui = await mount(t, adapter, written("awaiting_customer", { version: 4 }));
+  await ui.render(adapter, props);
+  await ui.click("核對並登錄回執");
+  await ui.click("查詢原筆");
+  await ui.render(fresh, props);
+  fresh.work.document.fixed_price.amount = "9999.00";
+  await ui.click("核對並登錄回執");
+  assert.equal(ui.confirmations.length, 1);
+  assert.equal(ui.posts().length, 1);
+  assert.ok(!ui.button("核對並登錄回執"));
+});
+
+for (const [name, reply] of [
+  ["uncertain write", problem(503, "QUOTE_PERSISTENCE_UNAVAILABLE")],
+  ["unresolved outcome", written("unknown", { version: 4 })],
+  ["stale head", written("awaiting_customer")],
+  ["replay", written("awaiting_customer", { version: 4 }, true)],
+  ["expired", written("expired", { version: 4 })],
+]) {
+  test("receipt switch during pending and after " + name + " cannot dispatch a second request", async t => {
+    let release;
+    const props = { onLocateOriginal() {} };
+    const fresh = { ...adapter, work: { ...adapter.work, evidence_id: "new-accepted" } };
+    const ui = await mount(t, adapter, () => new Promise(resolve => { release = resolve; }));
+    await ui.render(adapter, props);
+    await ui.click("核對並登錄回執");
+    await ui.render(fresh, props);
+    assert.match(ui.text(), /處理中/);
+    assert.ok(!ui.button("核對並登錄回執"));
+    await act(async () => release(reply));
+    await ui.click("查詢原筆");
+    for (const source of [adapter, fresh]) {
+      await ui.render(source, props);
+      assert.ok(!ui.button("核對並登錄回執"));
+    }
+    assert.equal(ui.confirmations.length, 1);
+    assert.equal(ui.posts().length, 1);
+  });
+}
+
+test("a different decision in a successful response needs verification, never infers consent", async t => {
+  const ui = await mount(t, checker, internal(), written("accepted"));
+  await ui.click("讀取最新報價");
+  await ui.click("核准此版");
+  assert.match(ui.text(), /結果未知/);
+  assert.doesNotMatch(ui.text(), /收到接受回執/);
+  assert.equal(ui.posts().length, 1);
+});
+
+test("latest version cannot regress to re-enable a stale grant, even after a historical read", async t => {
+  const ui = await mount(t, checker, internal({ version: 5, review: "approve" }),
+    internal({ version: 3 }), internal());
+  await ui.click("讀取最新報價");
+  await changeVersion(ui, "3");
+  await ui.click("查閱歷史版");
+  await ui.click("讀取最新報價");
+  assert.ok(!ui.button("核准此版"));
+  assert.match(ui.text(), /重新檢視/);
+  assert.equal(ui.posts().length, 0);
+});
