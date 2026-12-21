@@ -2,8 +2,15 @@
 import json
 import re
 
+import psycopg
+import pytest
+
 from database.tools.verify_database import GOVERNANCE_SCHEMA_SQL, ROOT, numbered_migrations
-from test_ux5_governance_persistence import engine, offline_sql
+from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+from test_ux5_governance_persistence import (
+    OTHER, Cases, auth, cluster, engine, evidence, incident_catalog, local_state, offline_sql, persistent,
+    post, privacy_catalog, proposal_config, storage, vendor_catalog,
+)
 
 BASE = [path for path in numbered_migrations() if path.name[:4] < "0010"]
 MIGRATION, = (path for path in numbered_migrations() if path.name.startswith("0010_"))
@@ -146,3 +153,57 @@ def test_verifier_rejects_policy_trigger_and_acl_drift(engine, capsys):
                 *scripts, GOVERNANCE_SCHEMA_SQL, errors=errors)
     with capsys.disabled():
         print(f"OPS-24 refused {len(errors)} metadata faults between two clean checks")
+
+
+def test_hosted_permissions_immutability_and_repeat_install(cluster, proposal_config, capsys):
+    socket, admin = cluster
+    cases = Cases()
+    root, uid, name, _, body = cases.cases[1]
+    path = f"{root}/{uid}"
+    with persistent(proposal_config, cases, socket) as client:
+        first = post(client, path, auth(name), body)
+        assert first.status_code == 200 and first.headers["idempotency-replayed"] == "false"
+        cases.versions[uid] = 1
+        before = evidence(admin)
+        assert all(len(rows) == 1 for rows in before.values())
+        oid = admin.execute("SELECT 'recovery.governance_revision'::regclass::oid").fetchone()
+        with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match=REFUSAL):
+            admin.execute(MIGRATION.read_text())
+        admin.execute("ROLLBACK")
+        assert admin.execute("SELECT 'recovery.governance_revision'::regclass::oid").fetchone() == oid
+        admin.execute(GOVERNANCE_SCHEMA_SQL)
+
+        mutations = [f"UPDATE {LEDGER} SET response='{{}}'", f"DELETE FROM {LEDGER}", f"TRUNCATE {LEDGER}"]
+        for statement in mutations:
+            # A table owner bypassing RLS must still hit the immutable-evidence guards.
+            with pytest.raises(psycopg.errors.CheckViolation, match="append-only evidence"):
+                admin.execute(statement)
+        with psycopg.connect(storage(socket, "other_test").dsn) as other:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                other.execute(f"SELECT state FROM {LEDGER}")
+        with psycopg.connect(storage(socket).dsn) as app:
+            app.execute("SET LOCAL ROLE longhao_m14")
+            assert app.execute(f"SELECT row_security_active('{LEDGER}')").fetchone() == (True,)
+            assert app.execute(f"SELECT version FROM {LEDGER}").fetchall() == []
+            app.execute("SELECT set_config('app.tenant_id',%s,true)", (str(SYNTHETIC_TENANT_ID),))
+            assert app.execute(f"SELECT aggregate_id,version FROM {LEDGER}").fetchall() == [(uid, 1)]
+            for statement in [*mutations, f"SELECT audit_id FROM {LEDGER}", f"SELECT created_at FROM {LEDGER}",
+                              f"INSERT INTO {LEDGER}(created_at) VALUES (now())", "SELECT id FROM core.audit_event"]:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), app.transaction():
+                    app.execute(statement)
+            links = admin.execute(f"SELECT receipt_id,audit_id,event_id FROM {LEDGER}").fetchone()
+            insert = f"""INSERT INTO {LEDGER} (tenant_id,aggregate_type,aggregate_id,version,state,response,
+                                               receipt_id,audit_id,event_id)
+                         VALUES (%s,'privacy_request',%s,1,'{{}}','{{}}',%s,%s,%s)"""
+            with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"), app.transaction():
+                app.execute(insert, (OTHER, uid, *links))
+            app.execute("SELECT set_config('app.tenant_id',%s,true)", (str(OTHER),))
+            assert app.execute(f"SELECT version FROM {LEDGER}").fetchall() == []
+            with pytest.raises(psycopg.errors.ForeignKeyViolation), app.transaction():
+                app.execute(insert, (OTHER, uid, *links))
+
+        replay = post(client, path, auth(name), body)
+        assert replay.headers["idempotency-replayed"] == "true" and replay.json() == first.json()
+        assert evidence(admin) == before
+    with capsys.disabled():
+        print("OPS-24 hosted RLS, column ACLs, cross-tenant FK, immutable evidence and repeat refusal verified")
