@@ -47,7 +47,7 @@ class PersistenceReceipt:
         )
         options = config.option
         self.filtered = any((options.keyword, options.markexpr, options.collectonly,
-                             options.deselect, options.ignore, options.ignore_glob, options.lf))
+                             options.deselect, options.ignore, options.ignore_glob, getattr(options, "lf", False)))
         self.checkout, self.candidate = revisions()
         self.github_sha = github_value("GITHUB_SHA", r"[0-9a-f]{40}")
         self.run_id = github_value("GITHUB_RUN_ID")
@@ -92,7 +92,7 @@ class PersistenceReceipt:
         line = "AUDIT_PG_RECEIPT " + json.dumps(receipt, separators=(",", ":"))
         terminal = session.config.pluginmanager.get_plugin("terminalreporter")
         if terminal:
-            terminal.ensure_newline()
+            terminal.write_line("")
             terminal.write_line(line)
         else:
             print(line)

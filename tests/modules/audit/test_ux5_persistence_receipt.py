@@ -22,8 +22,7 @@ def observe(tmp_path):
     suite.mkdir(parents=True)
     for name in ("conftest.py", "persistence_receipt.py"):
         source = Path(__file__).with_name(name)
-        if source.exists():
-            shutil.copy(source, suite)
+        shutil.copy(source, suite)
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     (suite / "test_ux5_population_schema.py").write_text("def test_hosted_forced_rls(): pass\n")
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
@@ -44,7 +43,7 @@ def observe(tmp_path):
     git("merge", "--no-ff", "-qm", "test merge", "candidate")
     checkout = git("rev-parse", "HEAD")
 
-    def run(source, *, args=(SUITE + "/",), hosted=True, code=1, **overrides):
+    def run(source, *, args=(SUITE + "/",), hosted=True, code=1, rls=PASS, **overrides):
         (suite / "test_ux5_persistence_recovery.py").write_text("import pytest\n" + source + "\n")
         ci = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="pull_request", GITHUB_SHA=checkout,
                   GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2") if hosted else {}
@@ -58,7 +57,7 @@ def observe(tmp_path):
         assert "private-marker" not in lines[0]
         receipt = json.loads(lines[0][len(PREFIX):])
         assert receipt["checkout"] == checkout
-        assert receipt["cases"][RLS] == PASS
+        assert receipt["cases"][RLS] == rls
         return receipt
 
     return run, candidate, checkout
@@ -121,3 +120,26 @@ def test_local_selection(observe, args):
     assert receipt["scope"] == "targeted"
     assert receipt["result"] == "observed"
     assert receipt["cases"][RESTART] == dict.fromkeys(PASS)
+
+
+def test_missing_rls(observe, tmp_path):
+    run, _, _ = observe
+    (tmp_path / SUITE / "test_ux5_population_schema.py").unlink()
+    receipt = run(GOOD, rls=dict.fromkeys(PASS))
+    assert receipt["result"] == "failed"
+    assert receipt["cases"][RESTART] == PASS
+
+
+def test_filtered_directory_cannot_attest(observe):
+    run, _, _ = observe
+    receipt = run(GOOD, args=(SUITE, "-k", "forced_rls"))
+    assert receipt["scope"] == "targeted"
+    assert receipt["result"] == "failed"
+
+
+def test_local_skip_is_observation(observe):
+    run, _, _ = observe
+    receipt = run(GOOD.replace("pass", "pytest.skip()"), hosted=False, code=0)
+    assert receipt["scope"] == "audit_directory"
+    assert receipt["result"] == "observed"
+    assert receipt["cases"][RESTART] == PASS | {"call": "skipped"}
