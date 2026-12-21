@@ -1,7 +1,9 @@
 """Host-supplied UC-20 ports. Production never resolves a synthetic directory."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Protocol
 from uuid import UUID
+
+from longhao_platform.contracts import PlatformConfig
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,14 @@ class AuditProviders:
     directory: Callable
     source: object
     sampling_policy: dict | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AuditConfig(PlatformConfig):
+    """Supply trusted adapters through the existing PlatformRuntime.bootstrap(config)."""
+
+    synthetic_providers: bool = False
+    audit_providers: AuditProviders = field(repr=False)
 
 
 class SyntheticPlans:

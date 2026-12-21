@@ -12,7 +12,9 @@ from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, FormatChecker
 
 from longhao_platform.contracts import ROOT
-from .repository import AuditProviders
+from starlette.concurrency import run_in_threadpool
+
+from .repository import AuditConfig
 from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
 from .evidence import AUDITOR, OWNER, M14AuditEvidence
 from .service import APPROVE, CREATE, FINDING, PLAN, REMEDIATE, REPORT, REVIEW, SAMPLE, SEAL, WORKPAPER, AuditService
@@ -88,10 +90,11 @@ def _idempotency_key(request: Request) -> str:
     return values[0].decode("latin-1") if values else ""
 
 
-def register(runtime, *, providers: AuditProviders | None = None) -> None:
+def register(runtime) -> None:
     router = APIRouter(prefix="/audit", tags=["M14"])
     audit = None
-    if providers is not None:
+    if isinstance(runtime.config, AuditConfig):
+        providers = runtime.config.audit_providers
         from .postgres_repository import PostgresRepository
 
         audit = AuditService(
@@ -136,7 +139,7 @@ def register(runtime, *, providers: AuditProviders | None = None) -> None:
         principal = actor(request, OWNER if owner else AUDITOR)
         version = 0
         if name != CREATE:
-            audit.check_access(principal, plan_id, finding_id, owner=owner)
+            await run_in_threadpool(audit.check_access, principal, plan_id, finding_id, owner=owner)
             version = _expected_version(request)
         key = _idempotency_key(request)
         if name == CREATE:
@@ -146,10 +149,10 @@ def register(runtime, *, providers: AuditProviders | None = None) -> None:
             body["finding_id"] = str(finding_id)
         command = Command(f"m14.{name}", PLAN, plan_id, version, key, body, UUID(request.state.correlation_id))
         try:
-            result = audit.bus.execute(command, principal)
+            result = await run_in_threadpool(audit.bus.execute, command, principal)
         except PlatformError as error:
             if error.status == 403:
-                audit.bus.store.record_denial(command, principal, error.code)
+                await run_in_threadpool(audit.bus.store.record_denial, command, principal, error.code)
             raise
         return response(dict(result.response), status, result.replayed)
 
