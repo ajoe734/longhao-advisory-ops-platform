@@ -1,0 +1,147 @@
+"""UC-13-B. Read one authorized, versioned pair of scenarios for the original opportunity."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Protocol
+from uuid import UUID
+
+from longhao_platform.types import PlatformError, Principal
+
+from .assessment import Assessment, Evidence, Scenario, assess
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SourceRef:
+    tenant_id: UUID
+    case_id: UUID
+    customer_id: UUID
+    source_version: str
+    as_of: datetime
+
+    def __post_init__(self) -> None:
+        # Equal local wall times can be different instants during a DST rollback.
+        if type(self.as_of) is not datetime or self.as_of.utcoffset() is None:
+            raise ValueError("source time requires a time zone")
+        object.__setattr__(self, "as_of", self.as_of.astimezone(UTC))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AssessmentGrant:
+    principal: Principal
+    owner_actor_id: UUID | None
+    identity_scope: str
+    revision: str
+    ref: SourceRef
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AssessmentSnapshot:
+    ref: SourceRef
+    original: Scenario
+    proposal: Scenario
+    evidence: Evidence
+    policy_version: str
+
+
+class AssessmentAuthority(Protocol):
+    def current(self, actor: Principal, case_id: UUID) -> AssessmentGrant | None:
+        """Recheck session, assignment, case, customer and commercial purpose. None hides the case."""
+        ...
+
+
+class AssessmentSource(Protocol):
+    def load(self, ref: SourceRef) -> AssessmentSnapshot | None:
+        """Read both sides and evidence atomically. None means absent data. Raise on failure."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class AssessmentRead:
+    grant: AssessmentGrant
+    result: Assessment | None
+
+
+def _hidden() -> PlatformError:
+    return PlatformError(404, "ASSESSMENT_NOT_FOUND")
+
+
+def _stale() -> PlatformError:
+    return PlatformError(412, "STALE_ASSESSMENT")
+
+
+def _provider_error(exc: Exception) -> PlatformError:
+    # Provider details and arbitrary problem codes must never reach the caller.
+    if isinstance(exc, PermissionError) or (isinstance(exc, PlatformError) and exc.status in (401, 403, 404)):
+        return _hidden()
+    return PlatformError(503, "ASSESSMENT_UNAVAILABLE", retryable=True)
+
+
+def _label(value: str) -> bool:
+    return type(value) is str and bool(value) and value == value.strip()
+
+
+class AssessmentService:
+    def __init__(self, authority: AssessmentAuthority | None, source: AssessmentSource | None):
+        self._authority = authority
+        self._source = source
+
+    def _current(self, actor: Principal, case_id: UUID) -> AssessmentGrant:
+        if self._authority is None:
+            raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
+        try:
+            grant = self._authority.current(actor, case_id)
+        except Exception as exc:
+            raise _provider_error(exc) from None
+        if (type(grant) is not AssessmentGrant or grant.principal != actor
+                or type(grant.ref) is not SourceRef or grant.ref.tenant_id != actor.tenant_id
+                or grant.ref.case_id != case_id or not isinstance(grant.ref.customer_id, UUID)
+                or ("sales_supervisor" not in actor.roles and grant.owner_actor_id != actor.actor_id)):
+            raise _hidden()
+        if not _label(grant.identity_scope) or not _label(grant.revision) or not _label(grant.ref.source_version):
+            raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
+        return grant
+
+    def read(self, actor: Principal, case_id: UUID, *, expected_revision: str) -> AssessmentRead:
+        if (not isinstance(actor, Principal) or actor.enabled is not True or actor.actor_type != "human"
+                or not isinstance(actor.tenant_id, UUID) or not isinstance(actor.actor_id, UUID)
+                or not _label(actor.subject) or not isinstance(actor.roles, frozenset)
+                or actor.roles.isdisjoint({"sales", "sales_supervisor"})):
+            raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED")
+        if not isinstance(case_id, UUID):
+            raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
+        if self._source is None:
+            raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
+        grant = self._current(actor, case_id)
+        if expected_revision != grant.revision:
+            raise _stale()
+        try:
+            snapshot = self._source.load(grant.ref)
+        except Exception as exc:
+            raise _provider_error(exc) from None
+
+        result = None if snapshot is None else self._evaluate(grant.ref, snapshot)
+        # The source may have blocked. Never release even an empty read under a superseded grant.
+        current = self._current(actor, case_id)
+        if current.identity_scope != grant.identity_scope or current.ref.customer_id != grant.ref.customer_id:
+            raise _hidden()
+        if current != grant:
+            raise _stale()
+        return AssessmentRead(grant, result)
+
+    @staticmethod
+    def _evaluate(ref: SourceRef, snapshot: AssessmentSnapshot) -> Assessment:
+        if (type(snapshot) is not AssessmentSnapshot or type(snapshot.ref) is not SourceRef
+                or type(snapshot.evidence) is not Evidence):
+            raise PlatformError(503, "INVALID_ASSESSMENT_SOURCE")
+        actual = snapshot.ref
+        if (actual.tenant_id != ref.tenant_id or actual.case_id != ref.case_id
+                or actual.customer_id != ref.customer_id or snapshot.evidence.purpose != "commercial_assessment"):
+            raise _hidden()
+        try:
+            if actual != ref or snapshot.evidence.as_of.astimezone(UTC) != ref.as_of:
+                raise _stale()
+            return assess(original=snapshot.original, proposal=snapshot.proposal,
+                          evidence=snapshot.evidence, policy_version=snapshot.policy_version)
+        except (ArithmeticError, TypeError, ValueError):
+            raise PlatformError(503, "INVALID_ASSESSMENT_SOURCE") from None
