@@ -8,6 +8,12 @@ export interface SigningCredential {
   qualificationStatus: "qualified" | "unknown";
 }
 
+// Snapshot the JSON contract by value, including nested channel, audience and
+// review data. The caller may update an existing object between renders.
+function previewKey(state: ViewState<ReportVersion>, signer: SigningCredential) {
+  return JSON.stringify([state, signer.credentialId, signer.qualificationStatus, signer.signerDisplayName]);
+}
+
 export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }: {
   state: ViewState<ReportVersion>;
   signer: SigningCredential;
@@ -17,14 +23,16 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
   const [recheck, setRecheck] = React.useState<{
     tenantId: string; reportId: string; versionId: string; minimumVersion: number;
   }>();
-  const [reviewed, setReviewed] = React.useState(false);
+  const preview = previewKey(state, signer);
+  const [reviewedPreview, setReviewedPreview] = React.useState<string>();
+  const reviewed = reviewedPreview === preview;
   const [submission, setSubmission] = React.useState<"idle" | "pending" | "error">("idle");
   const pending = submission === "pending";
   const activeRequest = React.useRef<{ previewChanged: boolean } | null>(null);
   React.useLayoutEffect(() => {
     // A reload goes through loading and may fail. Keep the version we must
     // catch up to, but never carry a confirmation to another read or signer.
-    setReviewed(false);
+    setReviewedPreview(undefined);
     // A new preview invalidates feedback, but cannot release an outstanding request.
     if (activeRequest.current) activeRequest.current.previewChanged = true;
     setSubmission(previous => previous === "error" ? "idle" : previous);
@@ -36,7 +44,7 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
       minimumVersion: previous && previous.tenantId === tenantId && previous.versionId === versionId
         ? Math.max(previous.minimumVersion, minimum) : minimum,
     }));
-  }, [state, signer.credentialId, signer.qualificationStatus, signer.signerDisplayName]);
+  }, [state, preview]);
 
   const waiting = pending && <p id="sign-pending" role="status">簽署請求送出中，請稍候。</p>;
   if (state.kind === "loading") return <p role="status">簽署確認頁載入中…</p>;
@@ -49,10 +57,10 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
   if (state.kind === "empty") return <p>{state.message}</p>;
   if (state.kind === "processing") return <p role="status">簽署請求處理中，收據：{state.receiptId}</p>;
   const version = state.value;
-  const needsReview = recheck !== undefined && recheck.tenantId === version.tenant_id && recheck.reportId === version.report_id;
+  const reinspection = recheck !== undefined && recheck.tenantId === version.tenant_id && recheck.reportId === version.report_id;
   // currentVersion is the CAS version of this resource, not the report's edition number.
   const mustReload = state.kind !== "ready"
-    || (needsReview && recheck.versionId === version.id && version.version < recheck.minimumVersion);
+    || (reinspection && recheck.versionId === version.id && version.version < recheck.minimumVersion);
   let blockedReason: string | undefined;
   if (mustReload) {
     blockedReason = state.kind === "stale"
@@ -65,13 +73,14 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
   } else if (signer.qualificationStatus !== "qualified") {
     blockedReason = "目前簽署者資格未確認，暫不能簽署";
   }
-  const showReview = needsReview && !blockedReason;
-  const missingReason = showReview && !reviewed ? "請先確認已重新檢視此版本" : blockedReason;
+  const showReview = !blockedReason;
+  const reviewAction = reinspection ? "重新檢視" : "檢視";
+  const missingReason = showReview && !reviewed ? `請先確認已${reviewAction}此版本` : blockedReason;
   const allowed = !pending && missingReason === undefined;
 
   async function confirmSign() {
     // A second activation can arrive before React commits the disabled button.
-    if (!allowed || activeRequest.current) return;
+    if (!allowed || activeRequest.current || previewKey(state, signer) !== reviewedPreview) return;
     const request = { previewChanged: false };
     activeRequest.current = request;
     setSubmission("pending");
@@ -121,8 +130,8 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
     </section>
     <p role="status" className="m07-auto-publish-notice">簽署後自動發布；成功驗證簽章後系統會自動依上列通路與受眾規則發布，沒有另外的人工發布步驟。</p>
     {showReview && <label>
-      <input type="checkbox" disabled={pending} checked={reviewed} onChange={event => setReviewed(event.target.checked)} />
-      我已重新檢視此版本的內容、通路文案與受眾規則
+      <input type="checkbox" disabled={pending} checked={reviewed} onChange={event => setReviewedPreview(event.target.checked ? preview : undefined)} />
+      我已{reviewAction}此版本的內容、通路文案與受眾規則
     </label>}
     {missingReason && !mustReload && <p id="sign-blocked" role="status">{missingReason}</p>}
     {waiting}
