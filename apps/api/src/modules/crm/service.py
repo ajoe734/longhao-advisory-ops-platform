@@ -207,7 +207,7 @@ class CrmService:
             self._audit(state, context, "list_opportunities", "opportunity", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [item.to_api(self._opportunity_actions(item, context)) for item in page],
+                    "items": [item.to_api(self._opportunity_actions(item, context, state)) for item in page],
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -225,7 +225,7 @@ class CrmService:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._authorize_opportunity_owner(context, opportunity)
             self._audit(state, context, "get_opportunity", "opportunity", opportunity.id, opportunity.version, correlation_id, "succeeded")
-            return ServiceResponse(opportunity.to_api(self._opportunity_actions(opportunity, context)), etag=self._etag(opportunity.version))
+            return ServiceResponse(opportunity.to_api(self._opportunity_actions(opportunity, context, state)), etag=self._etag(opportunity.version))
 
         try:
             return self.repository.atomic(query)
@@ -1182,6 +1182,8 @@ class CrmService:
         return False, None
 
     def _outreach_exclusion(self, state: StoreState, tenant: str, signal: SourceSignal, now: datetime) -> str | None:
+        if signal.source == "S06":
+            return "annual_review_unclassified"
         purpose = SOURCE_CONDITIONS[signal.source][2]
         if signal.consent_purpose != purpose or not signal.consent_granted or not signal.consent_evidence_id:
             return "contact_consent_required"
@@ -1391,13 +1393,17 @@ class CrmService:
             raise NotFoundError("conversion was not found")
         return conversion
 
-    def _opportunity_actions(self, opportunity: Opportunity, context: ActorContext) -> list[str]:
+    def _opportunity_actions(self, opportunity: Opportunity, context: ActorContext, state: StoreState | None = None) -> list[str]:
         """Mirror each command's real ``_authorize``/``_authorize_opportunity_owner``
         gate exactly, per-action -- not one blanket "owns" predicate for all
         three actions. ``record_sales_activity``/``claim_conversion`` are
         ``_authorize(context, {"sales"})`` only (``sales_supervisor`` always
         gets 403 from them); ``set_next_action`` is
         ``_authorize(context, {"sales", "sales_supervisor"})``."""
+        if state is not None:
+            assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment and assignment.source == "S06":
+                return []
         owner_sales = "sales" in context.roles and opportunity.owner_actor_id == context.actor_id
         supervisor = "sales_supervisor" in context.roles
         if opportunity.status in {"converted", "lost"}:

@@ -76,6 +76,8 @@ class SourceSignal:
     eligible: bool = True
     service_restricted: bool = False
     obligation: AnnualObligation | None = None
+    # Optional trusted lineage for a separate, independently qualified demand.
+    annual_event_id: str | None = None
 
 
 @dataclass(frozen=True)

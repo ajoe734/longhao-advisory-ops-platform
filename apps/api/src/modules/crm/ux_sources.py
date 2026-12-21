@@ -394,7 +394,8 @@ class SourceCrmService(CrmService):
         tenant = context.tenant_id
         blocked = self._outreach_exclusion(state, tenant, signal, now)
         actions = []
-        if "sales" in context.roles and opportunity.owner_actor_id == context.actor_id and opportunity.status in OPPORTUNITY_OPEN_STATES:
+        if (assignment.source != "S06" and "sales" in context.roles
+                and opportunity.owner_actor_id == context.actor_id and opportunity.status in OPPORTUNITY_OPEN_STATES):
             actions.append("close_failed")
             if not blocked:
                 actions.append("record_outcome")
@@ -409,7 +410,7 @@ class SourceCrmService(CrmService):
              if row.tenant_id == tenant and row.opportunity_id == opportunity.id),
             key=lambda row: (row.occurred_at, row.id), reverse=True,
         )
-        legacy_actions = self._opportunity_actions(opportunity, context)
+        legacy_actions = self._opportunity_actions(opportunity, context, state)
         if not assignment.recommended_at:
             legacy_actions = [item for item in legacy_actions if item != "claim_conversion"]
         if blocked:
@@ -565,6 +566,14 @@ class SourceCrmService(CrmService):
         source = signal.source
         if source == "S06":
             return SourceDecision(signal, rule.number, now, self._annual_reason(tenant, signal, now))
+        if signal.annual_event_id:
+            annual = state.source_decisions.get((tenant, signal.annual_event_id))
+            if (source not in {"S05", "S07"} or not annual or not annual.annual_receipt
+                    or annual.signal.customer_id != signal.customer_id
+                    or annual.signal.current_contract_id != signal.current_contract_id
+                    or annual.signal.current_entitlement_id != signal.current_entitlement_id
+                    or annual.signal.occurred_at > signal.occurred_at):
+                return SourceDecision(signal, rule.number, now, "annual_reference_mismatch")
         condition = SOURCE_CONDITIONS[source][0]
         offer = self._source_provider().offer(tenant, signal.offer_code, now)
         if signal.condition != condition:

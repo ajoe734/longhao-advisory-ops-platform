@@ -81,11 +81,17 @@ def test_order_replay_and_new_demand(crm, feed, actors, order):
 
     # A different service request needs its own evidence and qualification.
     request = replace(renewal, id=new_id(), source="S07", condition="customer_service_request",
-                      consent_purpose="requested_contact", offer_code="guided", consent_granted=False)
-    feed.events += [request, replace(request, id=new_id(), consent_granted=True, consent_evidence_id=new_id())]
+                      consent_purpose="requested_contact", offer_code="guided", consent_granted=False,
+                      annual_event_id=annual.id, occurred_at=NOW)
+    qualified = replace(request, id=new_id(), consent_granted=True, consent_evidence_id=new_id())
+    feed.events += [request, qualified, replace(qualified, id=new_id(), customer_id=new_id())]
     rows = run(crm, supervisor, "S07", "new-request").data["decisions"]
-    assert sorted(row["reason"] for row in rows) == ["assigned", "contact_consent_required"]
-    assert len(crm.repository.snapshot().opportunities) == 2
+    assert sorted(row["reason"] for row in rows) == [
+        "annual_reference_mismatch", "assigned", "contact_consent_required"]
+    state = crm.repository.snapshot()
+    assert len(state.opportunities) == 2
+    link = state.source_decisions[supervisor.tenant_id, qualified.id].signal.annual_event_id
+    assert state.source_decisions[supervisor.tenant_id, link].annual_receipt["case_id"] in feed.cases.values()
 
 
 @pytest.mark.parametrize("failure", ["lost", "wrong_version", "wrong_event"])
