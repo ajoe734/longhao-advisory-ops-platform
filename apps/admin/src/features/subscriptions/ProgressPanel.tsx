@@ -30,7 +30,10 @@ export function ProgressPanel({ id, fetcher, member }: { id: string; fetcher: ty
     return () => { active = false; };
   }, [fetcher, path, reload, member]);
 
-  if (!progress) return <ActionError error={error} />;
+  if (!progress) return error ? <section className="panel" aria-label="訂閱進度載入失敗">
+    <ActionError error={error} />
+    <button type="button" onClick={() => setReload(value => value + 1)}>重新查詢</button>
+  </section> : <ActionError error={error} />;
   const invoke = async (action: () => Promise<void>) => {
     setBusy(true);
     setError(null);
