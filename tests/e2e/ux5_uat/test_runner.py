@@ -342,3 +342,55 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     write_json(tmp_path / "analytics.json", dict(traces["analytics"], binding=dict(context, selected=["S21.4"])))
     with pytest.raises(ValueError, match="mixed browser run"):
         receipt.report(tmp_path, context, rows, selected, codes)
+
+
+def test_refund_chain(tmp_path, monkeypatch):
+    """Real in-process requests. Browser metadata and PNGs are offline format samples."""
+    from fastapi.testclient import TestClient
+    from test_receipt import write_json, validate
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    context, rows = receipt.binding(head, head, "refund-chain", "chrome", False)
+    selected = context["selected"] = list(receipt.REFUND_CHAIN)
+    commands = dict.fromkeys((*receipt.SETUP, "refund", "recovery"), 0)
+    monkeypatch.chdir(receipt.ROOT)
+    monkeypatch.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
+    monkeypatch.syspath_prepend(str(receipt.ROOT))
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        for probe in receipt.probes(selected):
+            write_json(tmp_path / f"{probe.command}-binding.json", context)
+        app, worlds = run.build_worlds(tmp_path)
+        with TestClient(app) as client:
+            actors = {row["key"]: row for row in client.get("/internal/platform/dev-identities").json()["items"]}
+            for probe in receipt.probes(selected):
+                module = import_module("test_" + probe.command)
+                world = worlds[probe.command]
+                checks = [module.exercise(client, actors, world, width) for width in receipt.WIDTHS]
+                trace = dict(binding=context, entry=probe.entry, platform="linux", os_version="offline",
+                             headed=False, checks=checks, result="PASS")
+                module.artifacts(tmp_path, trace, world.evidence(context))
+        settlement = run.settle_refund(worlds["refund"], context)
+    path = tmp_path / "settlement.json"
+    assert "Bearer " not in json.dumps(settlement)
+    write_json(path, settlement)
+    report = receipt.report(tmp_path, context, rows, selected, commands)
+    checked = validate(tmp_path, context, rows, selected, report)
+    assert checked["exit_code"] == 0 and checked["acceptance"] == "NOT_RUN"
+    assert {r["case_id"] for r in checked["cases"] if r["result"] == "PASS"} == set(selected)
+    for fault in ("binding", "duplicate", "offset", "empty", "missing"):
+        broken = json.loads(json.dumps(settlement))
+        if fault == "binding":
+            broken["binding"]["run_id"] = "other"
+        elif fault == "duplicate":
+            broken["samples"][1]["effects"]["outbox"] += 1
+        elif fault == "offset":
+            broken["adjustments"][0]["replies"][1]["id"] = "other"
+        elif fault == "empty":
+            broken["samples"] = []
+        if fault == "missing":
+            path.unlink()
+        else:
+            write_json(path, broken)
+        with pytest.raises(ValueError):
+            receipt.report(tmp_path, context, rows, selected, commands)
