@@ -60,3 +60,28 @@
 - `874b75cceb5b928171ceee317ac9f18e36e36593` 依首個完整觀測比對版本。`python3 -m pytest -q $U/test_receipt.py -k 'interrupted or invalid_observation' --tb=short` 9 通過，退出 0。
 - `python3 -m pytest -q $U/{test_receipt.py,test_runner.py,test_revenue.py,test_research.py,test_ci_integration.py::test_one_candidate_job_without_path_routing} qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_receipts.py --tb=short` 從 75f9866c 開始，期間提交 874b75cc，302 通過、1 失敗、0 skip、1 warning，退出 1。test_unmapped_cli_roundtrip 的驗證子程序因 HEAD 已移動而拒絕 wrong tool checkout。這輪不能作為固定版全綠證據。
 - 固定 874b75cc 重跑 `python3 -m pytest -q $U/test_runner.py::test_unmapped_cli_roundtrip $U/test_receipt.py --tb=short`，52 通過、0 skip，退出 0。後續只補本紀錄。新候選 CI、獨審、merge SHA、合併後 operational_acceptance_sha 與 ux_v5_acceptance_report 均待驗。
+
+## W02、W03、W05 退修追蹤｜S15.2 切換 sales 後停在第七次 GET
+
+PR #358。舊候選 `ddcf0a12e71c130c2e7139f9b6bcb3e02fb60982` 在 `8a49dffe` 合入 dev `5231007c720ba37ae7da05507a67e74fe66d3ab4`。以下 SHA 依各次 commands.log checkout 記錄。沿用上節 U、PYTHONPATH 與記憶體環境。產品、契約、migration、授權及 receipt.py 驗證規則不變。
+
+| 觸發情境與依據 | 修改及驗證 | 邊界 |
+|---|---|---|
+| 相鄰 c3c44656、ddcf0a12，runs 50704322277、50707671230 | Chrome 三寬只完成 list、calculated、posted，讀取 7 次，缺 denied_detail。第二輪 job 156470818948 的 receipt SHA256 `318e2093b6e60d6b6915bbc08ef183b65a8d41ce072572b723b6be1d03ba117e`，4 PASS、1 FAIL、1 BLOCKED、349 NOT_RUN | 截圖有兩處拒讀，不能據此推斷等待點 |
+| `123da117f9cefa0384fa24bbbb91b9122826c560`，run 50712468791 job 156485846204 | revenue.mjs 的 visit 記錄寬度、階段、操作、結果與毫秒。三寬 denied action、兩次 response、兩次 headers 與 json-0 均完成。json-1 在視窗逾時後才報錯，59467、59550、59494 ms | AnalyticsWorkbench.tsx 的 useAnalytics 遇 403 在讀取本文前拋錯。阻塞點是 Playwright 讀 metrics 本文。未證明瀏覽器內部機制 |
+| `c61281ebe5b5720bc7410791eb587793ba7cba14`，[run 50714060340](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50714060340) job 156490971416 | 在切換身分前注入 observeDeniedMetrics，只讀同源 metrics 403 的副本。保留原 response.json()、身分、原件摘要及 DOM 核對。1280/1440/1600 的 json-1 為 0/0/1 ms。各以 Enter 提交已入帳批次 ID，8 GET、0 寫入、0 外連。revenue-world.json 有 24 筆 HTTP、9 筆稽核、unchanged=true。S15.2 PASS | 只涵蓋合成 UI-30 局部讀取。未增請求或放寬八筆要求 |
+| 同版 S07.1、整體 CI | diagnostics 收據 `9817c4e9fdfdcb31e37942fade8ee39d928d713304c3623d950d70517ed6e9e2`。run.py 與本機 receipt.py 各退出 1，5 PASS、1 FAIL、0 BLOCKED、349 NOT_RUN。唯一 FAIL 是三寬 unverified-qualification、unverified-enabled、unverified-reason | UX5-RESEARCH W03 仍需修 apps/admin/src/screens/research.tsx 的 SignScreen 資格判定。此卡不改產品或排除診斷 |
+| 同版退款、鍵盤與其他 CI | Chrome job 156490971708、Edge job 156490971531 各 5 PASS、350 NOT_RUN，run.py 與 receipt.py 均退出 0。ux5-uat、contracts-and-documentation、database-runtime-and-isolation 成功 | 整體 CI 仍失敗。未合併。後續證據提交的 review、CI、merge SHA、合併後 operational_acceptance_sha 與 ux_v5_acceptance_report 待驗 |
+
+### 離線與 hosted 重驗
+
+- Node 22.23.5、Python 3.12。`python3 -m pytest -q $U/test_runner.py -k denied_stream --tb=short` 用原生 ReadableStream 模擬待讀本文。123da117 無觀測函式時重現 0 次 pull，預期 1，1 敗。修正後直接呼叫正式函式，1 過、35 未選，退出 0。另核對 200、其他路徑、原回應可讀及不重送。瀏覽器等待另由上表實機驗證。
+- `node --check $U/revenue.mjs` 退出 0。`python3 -m pytest -q $U/{test_revenue.py,test_runner.py::test_revenue_denied_stream_is_consumed_once,test_receipt.py::test_interrupted_revenue_keeps_other_results} --tb=short` 在 c61281eb 94 過。上節 303 項回歸在 123da117 至 c61281eb 間執行，303 過，未作固定版本證據。固定 c61281eb 重跑上節完整命令含新增案例，304 過、0 skip、1 Starlette 警告，退出 0。
+- `gh run download 50714060340 -p 'ux5-diagnostics-chrome-*'` 後將 U 設為該版本 tests/e2e/ux5_uat 絕對路徑，在該 artifact 目錄以 c61281eb 完整 SHA 為 H，執行下列命令。另兩輪同模式換 run 編號可查 commands.log。VM 未啟動服務或瀏覽器。
+
+```bash
+python3 "$U/receipt.py" capture --channel chrome --product-sha "$H" --tool-sha "$H" \
+  --run-id ci-50714060340-1-chrome-diagnostics --case S00.2 --case S07.1 --case S15.1 \
+  --case S15.2 --case S17.3 --case S18.3 \
+  --receipt-sha256 9817c4e9fdfdcb31e37942fade8ee39d928d713304c3623d950d70517ed6e9e2
+```
