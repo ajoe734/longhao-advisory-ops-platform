@@ -11,6 +11,9 @@ from conftest import (
 from modules.report_signature.domain import DependencyUnavailableError, NotFoundError
 from modules.report_signature.http import create_fastapi_router
 from modules.report_signature.ports import SigningEligibilityPort
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from qa.test_ux_v4_people import SIGNER as PERSONA, frozen_report, people, propose, signing_ready
+from tests.modules.people.test_ux5_effective_authority import no_business_change
 
 
 @pytest.fixture
@@ -152,3 +155,24 @@ def test_command_rechecks_after_valid_preview(preview):
     assert post(sign=True).status_code == 403
     assert not service.signature_provider._sessions
     assert not service.repository.snapshot().signature_requests
+
+
+def test_platform_auth_and_live_people_conflict(people):
+    runtime, seed = people
+    version, content, etag = frozen_report(seed)
+    signing_ready(seed, content["credential_id"])
+    url = f"/api/v1/report-versions/{version}/signing-preview"
+    body = {"credential_id": content["credential_id"]}
+    headers = {"Authorization": PERSONAS_BY_KEY[PERSONA].authorization, "If-Match": etag}
+    with no_business_change(runtime, seed, version):
+        assert seed.client.post(url, json=body).status_code == 401
+        other = dict(headers, Authorization="Bearer synthetic-other-analyst-signer")
+        assert seed.client.post(url, headers=other, json=body).status_code in (403, 404)
+        response = seed.client.post(url, headers=headers, json=body)
+        assert response.status_code == 200, response.text
+        assert response.headers["etag"] == etag
+        assert response.json()["actor_id"] == seed.actor(PERSONA)
+        assert response.json()["qualification"] == "valid"
+    propose(seed, "conflict_disclosure", {"instruments": ["TWSE:2330"]}, maker=PERSONA)
+    with no_business_change(runtime, seed, version):
+        assert seed.client.post(url, headers=headers, json=body).json()["qualification"] == "invalid"
