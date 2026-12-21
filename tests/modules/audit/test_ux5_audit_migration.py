@@ -17,10 +17,12 @@ from modules.audit.repository import ObjectRef
 from qa.test_ux_v4_audit import OWNER, REVIEWER, get, post
 from tests.modules.audit import test_ux5_persistence_recovery as recovery
 from tests.modules.audit.test_ux5_population_lock import ORIGINALS, TENANT, Source
+from tests.modules.audit.test_ux5_population_schema import ASSERTIONS, reject
 from tests.modules.audit.verify_population_schema import binaries
 
 BASELINE = [path for path in numbered_migrations() if path.name[:4] <= "0006"]
 MIGRATION, = (path for path in numbered_migrations() if path.name.startswith("0007_"))
+TABLES = ("plan", "scope", "sample", "record", "population", "selection", "sample_capture", "sample_lock")
 cluster = recovery.cluster
 
 
@@ -56,13 +58,27 @@ def offline(tmp_path):
 
 def test_numbered_install_supports_repository(offline):
     # PostgresRepository.transaction resolves these relations before any handler runs.
-    offline(*(path.read_text() for path in numbered_migrations()), """
-        SET ROLE longhao_m14;
-        SELECT 'internal_audit.plan'::regclass, 'internal_audit.scope'::regclass,
-               'internal_audit.sample'::regclass, 'internal_audit.record'::regclass,
-               'internal_audit.population'::regclass, 'internal_audit.selection'::regclass,
-               'internal_audit.sample_capture'::regclass, 'internal_audit.sample_lock'::regclass;
-    """, "RESET ROLE;", AUDIT_SCHEMA_SQL)
+    relations = ", ".join(f"'internal_audit.{name}'::regclass" for name in TABLES)
+    offline(*(path.read_text() for path in numbered_migrations()),
+            f"SET ROLE longhao_m14; SELECT {relations};", "RESET ROLE;", AUDIT_SCHEMA_SQL)
+
+
+def test_numbered_grants_reject_unauthorized_statements(offline):
+    # Check privileges before row triggers. No fixture grants, even on empty
+    # tables. The hosted suite separately checks row visibility with a login.
+    checks = [ASSERTIONS, "SET ROLE longhao_m14;"]
+    for name in TABLES:
+        table = "internal_audit." + name
+        checks.append(reject(name + " delete", f"DELETE FROM {table}", "42501"))
+        checks.append(reject(name + " truncate", f"TRUNCATE {table} CASCADE", "42501"))
+        if name != "plan":
+            checks.append(reject(name + " update", f"UPDATE {table} SET plan_id=plan_id", "42501"))
+    for role in ("longhao_m10", "longhao_audit", "longhao_aml_audit"):
+        checks.append(f"RESET ROLE; SET ROLE {role};")
+        checks.append(reject(role + " read", "SELECT * FROM internal_audit.plan", "42501"))
+        checks.append(reject(role + " insert", "INSERT INTO internal_audit.plan DEFAULT VALUES", "42501"))
+    log = offline(*(path.read_text() for path in numbered_migrations()), *checks)
+    assert log.count("rejected (42501)") == 29
 
 
 def test_seeded_upgrade_and_catalog(offline):
