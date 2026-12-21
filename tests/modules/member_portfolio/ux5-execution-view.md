@@ -106,7 +106,7 @@ PY
 | 自述與可信成交分列且資料不足不生成獲利值 | `execution_view.project` 把 `adoption_status`／`execution_status`／`report_id`／`reported_at`／`reported_execution_at`（自述）與 `verified_execution`／`source_kind`／`net_profit_minor`／`gaps`（可信成交）列為互不覆寫的獨立欄位 | `test_self_report_and_verified_dealing_are_disjoint_and_gaps_withhold_profit` 證明改為不採納後自述翻轉但可信成交不受影響；缺成本仍可信但 `net_profit_minor` 為 `None` 且 `gaps` 含 `costs` | 合成計算口徑同 DEV-2，未算報酬率或服務歸因 |
 | 服務用途與內部商業分析用途不得互相推導授權 | 沿用 `service.py` 既有 `_execution_context`／`evaluate_execution` 的目的匹配；投影層不新增判斷 | `test_business_purpose_never_carries_self_report_and_cannot_reuse_service_grant` 證明服務用途的授權不可被商業用途借用、反之亦然，且商業投影不帶 `adoption_status`／`report_id`／自述時間 | 商業角色核定、KPI／PRICING 接線仍待協調（契約提案第 3 點） |
 | 覆蓋錯會員、錯租戶、撤權、來源不可用與讀取期間版本改變 | `_execution_context`、`_allowed`、`evaluate_execution` 既有檢查；投影層原樣轉傳例外或 `unavailable` | `test_wrong_member_wrong_tenant_and_revocation_are_covered` 覆蓋錯租戶 404、跨顧問 404、他會員 404、停用 403、撤權後 `access_denied`；`test_source_unavailable_surfaces_as_provider_unavailable_not_an_error` 覆蓋來源逾時 `provider_unavailable`；`test_version_change_during_read_is_rejected_not_silently_projected` 覆蓋讀取期間授權改版 | 僅驗合成 provider 例外與既有工作區命令，未驗正式來源斷線 |
-| 更正版本可追溯且輸出不洩漏未授權原始資料 | `execution_view.project` 的 `version`／`previous_version`／`change_minor`／`correction_reason`／`evidence_ref`（既有 `evidence_sha256` 參照，非原始對帳單） | `test_correction_chain_is_traceable_and_cancellation_withholds_profit` 驗證一版→二版（修正）→三版（全數撤銷）的 `version`/`previous_version`/`change_minor` 鏈與撤銷後 `net_profit_minor` 轉 `None`；`test_projection_never_includes_raw_identifiers_or_statement_fields` 逐案核對輸出鍵集合固定且不含會員／客戶／投組參照、原始成交 UUID 或存取證明 ID | 上游持久化、正式 RLS 與保存政策仍待資料 steward 核定（契約提案第 4 點） |
+| 更正版本可追溯且輸出不洩漏未授權原始資料 | `execution_view.project` 的 `version`／`previous_version`／`change_minor`／`evidence_ref`（既有 `evidence_sha256` 參照，非原始對帳單）；`correction_reason` 改由 `_correction_kind` 僅讀 `outcome.revisions` 既有結構化欄位分類（見下方第二輪 F1 修正），不再回傳來源自由文字 | `test_correction_chain_is_traceable_and_cancellation_withholds_profit` 驗證一版→二版（修正）→三版（全數撤銷）的 `version`/`previous_version`/`change_minor` 鏈、撤銷後 `net_profit_minor` 轉 `None`，以及 `correction_reason` 從 `None`→`valuation_adjusted`→`fill_cancelled` 且原始自由文字不外流；`test_correction_reason_never_echoes_a_source_controlled_fill_identifier` 專測 F1 反例；`test_projection_never_includes_raw_identifiers_or_statement_fields` 逐案核對輸出鍵集合固定且不含會員／客戶／投組參照、原始成交 UUID 或存取證明 ID | 上游持久化、正式 RLS 與保存政策仍待資料 steward 核定（契約提案第 4 點） |
 | 同候選通過獨審及必要 CI 並記錄全部實跑與略過 | 無 HTTP、OpenAPI、事件、fixture、研究、決策、共享組裝或 subscriptions 草稿修改 | 下方命令 A／B／C／D 記錄全部實跑與 exit code；C／D 為既有公開契約與 DOM 測試的零迴歸確認（略過：無瀏覽器、無正式 PG、無外部 provider） | Antigravity 獨審、hosted CI、merge、驗收待 lifecycle 記錄，作者不代審 |
 
 ### 實跑命令與結果
@@ -134,12 +134,146 @@ python3 scripts/validate_contracts.py
   卡的既有變動，非本卡新增）。本卡未修改任何 OpenAPI、event catalog 或
   generator 輸入。
 
+## 第二輪：Codex 首輪獨審退修（PR #409，base `74193271`，candidate `9a81d80d`）
+
+Codex 對本卡上一候選 `9a81d80d8535f38b7d4ca7254361eb2ec71cec04` 獨審退修兩項，列於
+task brief `next`。兩項均只落在本卡既有唯讀投影層（`execution_view.py`），
+未動 `service.py:414-419` 的既有讀取路徑、`outcomes.py` 的既有判讀，或任何
+授權／計算路徑；`outcomes.py` 不在本卡 `write_scopes`，F1 的分類改在
+`execution_view.py` 內僅讀既有 `ExecutionOutcome.revisions` 推導，未改該檔案。
+
+### F1（高）：`currency`／`correction_reason` 直接回顯來源可控字串
+
+`execution_view.py`（退修前）第 48、55 行把 `period.currency` 與
+`current.evidence.correction_reason` 原樣塞進投影。`outcomes.py` 只檢查
+`period.currency != "TWD"` 時標 `valuation` 缺口（第 77-79 行）、`correction_reason`
+只檢查非空字串（第 113-114 行），兩者都不限制或清理*內容*，即使缺口已標示，
+原始字串仍整段外流。
+
+以下在 base `74193271`（本卡既有 `case`／`Statements` 固定裝置、PY 3.12.3）
+對 candidate `9a81d80d` 的 `execution_view.project` 實跑，`exit 1`（反例重現：
+缺口已標示但仍外流來源字串）：
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -q --tb=line \
+  tests/modules/member_portfolio/test_ux5_execution_view.py -k \
+  "correction_reason_never_echoes or currency_only_passes"
+```
+
+- `test_correction_reason_never_echoes_a_source_controlled_fill_identifier`：
+  仿更正測試建立 `v2`（`previous_sha256=r.evidence_sha256`、
+  `evidence_sha256='b'*64`、`cancelled_fill_ids=(fid,)`、
+  `correction_reason=f'Reversal of fill {fid}'`），`service` 與
+  `internal_business_analysis`（各自獨立 grant）兩用途的 `json.dumps(view)`
+  在 candidate `9a81d80d` 皆含原始成交 UUID（`AssertionError: ... not in ...`，
+  見下方「舊／新結果」）。
+- `test_currency_only_passes_a_legal_code_never_the_tainted_source_string`：
+  從 `v1` 單獨把 `period.currency` 改成
+  `f'TWD ({case.binding.customer_id})'`，兩用途在 candidate `9a81d80d` 皆有
+  `valuation` 缺口、`net_profit_minor` 為 `None`，但 `currency` 仍含客戶 UUID。
+
+修正：`execution_view.py` 新增 `_LEGAL_CURRENCY_CODES = frozenset({"TWD"})`，
+`currency` 只在等於合法代碼時才輸出，否則 `None`（與 `_period_result` 的
+`valuation` 判定同一口徑，不新增業務規則）；新增 `_correction_kind(revisions)`
+只讀既有 `ExecutionOutcome.revisions`（`outcomes.py` 已產出的
+`AssessedRevision.evidence.cancelled_fill_ids`／`.period`），對相鄰兩版的
+結構化欄位比對後分類為 `None`／`fill_cancelled`／`valuation_adjusted`／`other`，
+取代原本直接回顯的 `evidence.correction_reason` 自由文字。
+
+舊／新結果（同一 `case` 固定裝置，僅暫換 `execution_view.py` 內容驗證，
+未改動其他任何檔案）：
+
+| 反例 | candidate `9a81d80d`（修正前） | 本候選（修正後） |
+| --- | --- | --- |
+| `correction_reason` 洩漏成交 UUID | `AssertionError`：`json.dumps(view)` 含 `b88ee045-...`（成交 UUID） | `correction_reason == "fill_cancelled"`，UUID 不在輸出中 |
+| `currency` 洩漏客戶 UUID | `AssertionError`：`json.dumps(view)` 含 `284a02d2-...`（客戶 UUID），值為 `"TWD (284a02d2-...)"` | `currency is None`，`valuation` 缺口與 `net_profit_minor is None` 不變 |
+
+### F2（中）：`_iso` 對無時區時間呼叫 `astimezone` 套用主機時區
+
+`execution_view.py`（退修前）第 17-18、46-47 行的 `_iso` 對任何非 `None`
+的 `datetime` 直接呼叫 `.astimezone(timezone.utc)`。Python 對 naive
+datetime 的 `astimezone()` 會假設其為*主機*本地時間再轉換，而非失敗關閉；
+`outcomes.py` 第 71-76、119 行只在 `period.start`／`period.end` 缺時區時標
+`period` 缺口，不會把該筆列拒於 `invalid_source`（只有「帶時區且早於
+`authorized_at`」才整筆拒用，見第 119 行），缺口與欄位值互不影響——投影因此
+仍會輸出一個隨主機 `TZ` 而變、且可能早於授權起點的 `Z` 時間。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -q --tb=line \
+  tests/modules/member_portfolio/test_ux5_execution_view.py -k \
+  "period_endpoints_without_timezone"
+```
+
+- `test_period_endpoints_without_timezone_withhold_as_null_not_host_local_time`：
+  令 `old = p.grant.valid_from - timedelta(days=1)`（早於授權起點），先驗證
+  帶時區版本確實觸發既有 `invalid_source`（既有行為不變），再替換為
+  `old.replace(tzinfo=None)`：`period` 缺口如預期出現，但 candidate `9a81d80d`
+  的 `period_start` 仍輸出 `2026-12-20T09:54:54...Z`（在本機 `TZ=Asia/Taipei`
+  下實測得到，實際字串隨主機時區而變）而非 `None`。同一函式對 naive
+  `period.end` 有相同問題。
+
+修正：`_iso` 先檢查 `value.utcoffset() is None`（與 `outcomes.py` 既有
+`_aware` 同一判準），缺時區一律回 `None`，缺口與 `net_profit_minor`
+留白不變。另補 `test_period_endpoints_convert_a_valid_non_utc_offset_to_utc`
+正例：來源以合法 `+08:00` 偏移回報同一時刻的 `period.start`／`period.end`，
+投影正確轉為 UTC `Z`，`net_profit_minor` 不受影響（`700`，與既有基準一致）；
+此正例在修正前後皆通過，確認修正只排除 naive 情形，不影響既有合法時區換算。
+
+舊／新結果：
+
+| 反例 | candidate `9a81d80d`（修正前） | 本候選（修正後） |
+| --- | --- | --- |
+| naive `period.start`（授權前時點） | `AssertionError`：`period_start` 為 `'2026-12-20T09:54:54...Z'`，應為 `None` | `period_start is None`，`period` 缺口與空損益不變 |
+| naive `period.end` | 同上模式（host-TZ 推算的 `Z` 字串） | `period_end is None` |
+| 合法 `+08:00` → UTC（正例） | 通過（修正前後皆正確） | 通過，與 `_iso(r.period.start/end)` 結果一致 |
+
+以上「修正前」結果取自暫時以
+`git show 9a81d80d8535f38b7d4ca7254361eb2ec71cec04:apps/api/src/modules/member_portfolio/execution_view.py`
+覆蓋本機檔案後，對本候選新增的四個測試單獨執行（`-k` 篩選）：3 failed、
+1 passed（`convert_a_valid_non_utc_offset`，確認既有合法換算本就正確，F2
+只影響 naive 情形），`exit 1`；驗證後以 `diff` 核對已還原為本候選修正版
+（無殘留覆蓋），`apps/api/src/modules/member_portfolio/outcomes.py`／
+`service.py` 全程未被此驗證步驟觸碰。
+
+### 本輪完整回歸（修正後，同 PR head，F1／F2 修正合併執行）
+
+```bash
+# A'：本卡投影測試（9 原有 + 4 新增 F1/F2 反例 = 13）
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -q --tb=short tests/modules/member_portfolio/test_ux5_execution_view.py
+# B'：同 B，零迴歸
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -q --tb=short tests/modules/member_portfolio/ qa/test_ux_v4_member_portfolio.py tests/e2e/ux4_uat/test_bound_receipts.py
+# C'：同 C，零迴歸（無 HTTP/UI 改動）
+node --test tests/modules/member_portfolio/ux5-authorization-recovery.test.mjs tests/modules/member_portfolio/ux5-report-evidence.test.mjs tests/modules/member_portfolio/ux5-source-draft-retention.test.mjs
+# D'：同 D，本卡未動 OpenAPI/事件
+python3 -B scripts/validate_contracts.py
+# E'：本卡新增兩個檔案的空白／換行檢查
+git diff --check
+```
+
+- A'：`exit 0`，13 passed，0 failed，0 skipped，約 70 秒。
+- B'：`exit 0`，48 passed（較上輪 44 passed 增加本卡新增的 4 項 F1／F2
+  反例測試；既有 44 項結果不變），0 failed，0 skipped，約 359 秒。同一則
+  既有 httpx 棄用警告，非本輪新增。
+- C'：`exit 0`，Node v22.23.5，121 passed，0 failed，0 skipped，約 13 秒，
+  與上輪計數一致，確認本輪未改 DOM 消費端或 HTTP。
+- D'：`exit 0`，14 模組、240 operations、407 schemas、64 event contracts、
+  447 正例及 475 反例，與上輪計數一致，本輪未改 OpenAPI／事件。
+- E'：`exit 0`，無空白或換行問題。
+
+未驗項與限制：僅驗合成來源與既有授權（同上輪），未跑正式 PG、瀏覽器或
+外部 provider；未啟動本機服務（依本 VM 限制）。退修前同 SHA 的 hosted CI
+結果由 GitHub bus 另記，不在本機覆蓋範圍。
+
 ## 接回範圍
 
-改動為 `apps/api/src/modules/member_portfolio/{execution_view.py,service.py}`、
+首輪改動為 `apps/api/src/modules/member_portfolio/{execution_view.py,service.py}`、
 本目錄新增測試、本文件，以及[契約與接線提案](../../../database/proposals/ux-v5/member/execution-outcomes-contract.md)
-的補記段落。原卡 UX5-MEMBER 保留 UC-09／UC-10 全流程、E2E、S09.1、S09.2、
-S10.1、S10.2 正式畫面／瀏覽器、外部提供者契約、目的與計算方法核定、資料
-保存、消費端整合及最終驗收。本機沒有正式來源、瀏覽器或外部驗收結果。
-未修改原卡、舊候選、共享產生器、既有公開回應、其他卡檔案或本專用工作區
-`subscriptions` 草稿。
+的補記段落。本輪（Codex 第一次退修，F1／F2）只再改 `execution_view.py`、本目錄
+測試與上述契約文件的對應段落；`service.py:414-419` 的既有讀取路徑與
+`outcomes.py` 的既有授權／判讀邏輯本輪未改動（`outcomes.py` 本不在本卡
+`write_scopes`，F1 的分類已改在 `execution_view.py` 內僅讀既有
+`ExecutionOutcome.revisions` 推導，未新增查詢或路徑）。原卡 UX5-MEMBER
+保留 UC-09／UC-10 全流程、E2E、S09.1、S09.2、S10.1、S10.2 正式畫面／
+瀏覽器、外部提供者契約、目的與計算方法核定、資料保存、消費端整合及最終
+驗收。本機沒有正式來源、瀏覽器或外部驗收結果。未修改原卡、舊候選、共享
+產生器、既有公開回應、其他卡檔案或本專用工作區 `subscriptions` 草稿。

@@ -13,9 +13,34 @@ from uuid import UUID
 
 from .outcomes import ExecutionOutcome
 
+# The computation only ever reconciles a single-currency TWD account period
+# (outcomes.py's _period_result flags any other value as a "valuation" gap).
+# Treat that as the only legal code; anything else is source-controlled free
+# text and must not reach the projection verbatim.
+_LEGAL_CURRENCY_CODES = frozenset({"TWD"})
+
 
 def _iso(value: datetime | None) -> str | None:
-    return None if value is None else value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    # A naive datetime has no reliable instant: astimezone() would silently
+    # reinterpret it in the host's local timezone instead of failing closed.
+    if value is None or value.utcoffset() is None:
+        return None
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _correction_kind(revisions: tuple) -> str | None:
+    """Classify the latest correction from the structural diff against the
+    prior revision only. `evidence.correction_reason` is the source's own
+    free text, never sanitized upstream, and must never reach this output
+    directly — a cancelled fill's id embedded in that text must not leak."""
+    if len(revisions) < 2:
+        return None
+    current, previous = revisions[-1].evidence, revisions[-2].evidence
+    if set(current.cancelled_fill_ids) - set(previous.cancelled_fill_ids):
+        return "fill_cancelled"
+    if previous.period != current.period:
+        return "valuation_adjusted"
+    return "other"
 
 
 def project(decision_id: UUID, outcome: ExecutionOutcome) -> dict[str, Any]:
@@ -45,13 +70,13 @@ def project(decision_id: UUID, outcome: ExecutionOutcome) -> dict[str, Any]:
         "observed_at": _iso(current.evidence.observed_at) if current else None,
         "period_start": _iso(period.start) if period else None,
         "period_end": _iso(period.end) if period else None,
-        "currency": period.currency if period else None,
+        "currency": period.currency if period and period.currency in _LEGAL_CURRENCY_CODES else None,
         "method": current.method if current else None,
         "gaps": list(current.gaps) if current else [],
         "net_profit_minor": current.net_profit_minor if current else None,
         "change_minor": current.change_minor if current else None,
         "version": version,
         "previous_version": version - 1 if version and version > 1 else None,
-        "correction_reason": current.evidence.correction_reason if current else None,
+        "correction_reason": _correction_kind(outcome.revisions) if current else None,
         "evidence_ref": current.evidence.evidence_sha256 if current else None,
     }
