@@ -22,19 +22,20 @@
 
 ## 可重跑檢查
 
-Python 3.12.3、pytest 9.2.0、Node v22.23.5。從 repo 根目錄分別執行各模組，避免同名測試與 conftest 衝突。各次含重疊案例，數量分開列。Python 有 Starlette TestClient 對 httpx 的棄用警告。
+Python 3.12.3、pytest 9.2.0、Node v22.23.5。從 repo 根目錄分別執行各模組，避免同名測試與 conftest 衝突。各次含重疊案例，數量分開列。D–H 無失敗或跳過。Python 有 Starlette TestClient 對 httpx 的棄用警告。
 
 | 編號 | 版本、命令 | 實際結果 |
 |---|---|---|
 | A | `39b980acd722c2473cdc1c424b26e798e6282520` 只新增回執型別及測試，尚未改執行路徑。下方命令 A | 退出 1，2 failed。兩次在 `_read` 期待 200 收到 403／report_access_not_entitled |
 | B | `bff4df1c99b320a8dc8333d71bee2cdf90c9c42f` 命令 B | 退出 0，48 passed，含 A 兩反例、原資格 40 項及兩套 receipts |
 | C | `2f4e82ec0f1332b2cac4dd8be83394bd420016c5` 命令 C → `a8b0c182a35c8726939c5117aefbc7bbf0d6bff4` 同命令 | 退出 1，1 failed、2 deselected，send 實際 1 次 → 退出 0，1 passed、2 deselected |
-| D | 產品及測試版，命令 D | 執行中 |
-| E | 產品及測試版，命令 E | 執行中 |
+| D | 產品及測試版，命令 D | 退出 0，152 passed，含原資格 40 項與本卡 29 項，290.30 秒 |
+| E | 產品及測試版，命令 E | 退出 0，30 passed，342.54 秒 |
 | F | 產品及測試版，命令 F | 退出 0，5 passed |
 | G | 產品及測試版，命令 G | 退出 0，49 passed |
-| H | `61210e12d67e9bf2e26eb1314430f9e5988730b3` 命令 H | 退出 0，27 passed，0 skipped。原 Node／JSDOM 交付恢復回歸 |
+| H | `05aa77ebfa2fb7bccc23965431a319fc0e6f7dcd` 命令 H | 退出 0，27 passed，0 skipped。原 Node／JSDOM 交付恢復回歸 |
 | I | 同 H，`python3 scripts/validate_contracts.py` | 退出 0，14 模組、240 operations、407 schemas、64 event contracts、447 正例、475 反例 |
+| J | 同 H，`python3 scripts/check_public_repository.py`、`git diff --check d0fbb4ae...HEAD` | 各退出 0，公開庫指定檢查 1889 檔，無空白錯誤 |
 
 ```bash
 # A
@@ -58,6 +59,6 @@ node --test tests/modules/legendflow_delivery/ux5-partial-recovery.test.mjs test
 ## M07 與 steward 接回
 
 1. M07 `create_report_version`／`_validate_audience_policy` 目前凍結交付政策、正文摘要、證據 ID、文案、建議與 Decision 範圍。缺少獨立、可撤回的正式共讀權威。請 UX5-RESEARCH-W05 與契約 steward 在覆核前把「僅共同正文」、會員範圍、來源再散布授權及有序附件摘要納入簽署範圍。簽驗成功後提供唯讀 `CommonReportAuthority.current(tenant_id, report_version_id)`，以簽章及原件核對，修訂須重新審查。此版僅在合成測試注入 M07 `common_report_authority`，未提供可由客戶設定的欄位。
-2. 回執對應 M09 `CommonReportGrant`。必須綁 tenant、確切 report version、signature、bundle／正文／受眾 policy 摘要、source candidate、來源引用 canonical hash、按 manifest 順序的證據摘要、有效起訖、`common_research_body`、`active_members` 及明確的 `source_distribution_allowed=true`。模型來源 `decision_model_review` 僅授權原決策覆核，不能推導公開權利。回執另證明經審核正文可供會員閱讀，原始 pool、決策資料、附件與個別建議不對外。缺回執僅按舊受限規則核對，失聯或矛盾回執拒絕。M07 實際產製、M05 來源授權供應方與外部核驗仍待接線。
+2. 回執對應 M09 `CommonReportGrant`。必須綁 tenant、確切 report version、signature、bundle／正文／受眾 policy 摘要、source candidate、來源引用 canonical hash、按 manifest 順序的證據摘要、有效起訖、`common_research_body`、`active_members` 及明確的 `source_distribution_allowed=true`。模型來源 `decision_model_review` 僅授權原決策覆核，不能推導公開權利。回執另證明經審核正文可供會員閱讀，原始 pool、決策資料、附件與個別建議不對外。缺回執僅按舊受限規則核對，共讀權威失聯或回執矛盾時拒絕共讀。本人專屬件只走原本人授權。M07 實際產製、M05 來源授權供應方與外部核驗仍待接線。
 3. M02、平台與 M08/M09 steward 需提供正式會員產品資格清單、正式版即時來源與持久化稽核，並落實 `PublicationPort.report_readable`。本機使用現有標準會員方案、受公司核准門檻管控的模型及親帶服務。獨立單元測試的 FakePublicationPort 可直接註冊合成快照，平台簽驗發布事件另綁即時檢查。真實 LegendFlow 及下載 origin 仍為 NOT_CONNECTED，需在兌票時重查失權、撤銷及原件，另驗外部 provider 契約。
 4. 本卡只驗內部 HTTP、worker 與既有離線元件。未跑 PostgreSQL、瀏覽器、正式通知或外部整鏈。更正案例使用兩個經核驗的合成發布，完整從原案退回研究、歷史提示 UI、撤回通知及各通路恢復仍由母卡在整合 SHA 驗收。無新歷史存取政策，權益失效時保留原件及受控查核。未修改 Pantheon、LegendFlow、Agora／Servant。
