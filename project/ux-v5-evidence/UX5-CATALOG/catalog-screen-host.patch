@@ -325,3 +325,245 @@ index 71282e2..1adfbdd 100644
 -  return <><ActionError error={error} /><CatalogWorkbench state={state} onReview={review} onReload={reload} /></>;
 +  return <><ActionError error={error} /><CatalogWorkbench state={state} onReview={review} takeDraft={takeDraft} onReload={() => refresh()} /></>;
  }
+diff --git a/apps/admin/tests/foundation.test.mjs b/apps/admin/tests/foundation.test.mjs
+index 45c7bac..7f7adde 100644
+--- a/apps/admin/tests/foundation.test.mjs
++++ b/apps/admin/tests/foundation.test.mjs
+@@ -462,7 +462,6 @@ async function catalogConflict(t, action, allowed) {
+     integrity_codes: [], source_refs: {}, allowed_actions: [action] };
+   const now = { ...before, version: 2, listing_state: "pending_research", allowed_actions: allowed };
+   const commands = [];
+-  const defaults = [];
+   let uploads = 0;
+   await mount(t, ["research_supervisor"], "/catalog", (path, init) => {
+     if (path === "/internal/platform/world/assets") return Response.json({ asset_id: "proof" + ++uploads });
+@@ -473,14 +472,14 @@ async function catalogConflict(t, action, allowed) {
+     return commands.length === 1 ? Response.json({ status: 412, detail: "stale" }, { status: 412 }) : Response.json(now);
+   });
+   injectBuiltCss();
+-  window.prompt = (_, value) => { defaults.push(value); return defaults.length === 1 ? "check_source" : value; };
+   await until(() => find(".catalog-actions button"));
+   find(".catalog-actions button").click();
+   const confirm = action === "request_changes" ? "確認退回補正" : "確認研究核對完成";
+   await until(() => button(confirm));
+   assert.equal(commands.length, 0);
+   assert.equal(uploads, 0);
+-  assert.equal(defaults.length, 0);
++  change('input[name="reason_code"]', "check_source");
++  await delay(0);
+   button(confirm).click();
+   await until(() => button("比較差異"));
+   assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
+@@ -494,25 +493,23 @@ async function catalogConflict(t, action, allowed) {
+   assertSharedControlSized(button("重新載入並核對新版"), "catalog reload button");
+   button("比較差異").click();
+   await until(() => find('[data-state="changed"] dl'));
+-  return { commands, defaults, uploads: () => uploads };
++  return { commands, uploads: () => uploads };
+ }
+
+ test("catalog compares, restores only the reason and requires a fresh explicit review", async t => {
+-  const { commands, defaults, uploads } = await catalogConflict(t, "request_changes", ["research_verified", "request_changes"]);
++  const { commands, uploads } = await catalogConflict(t, "request_changes", ["research_verified", "request_changes"]);
+   assert.ok(button("重新套入仍有效內容"));
+   button("重新套入仍有效內容").click();
+   await until(() => button("研究核對完成") && button("退回補正"));
+   assert.equal(commands.length, 1);
+   assert.equal(uploads(), 1);
+-  assert.equal(defaults.length, 1);
+   button("退回補正").click();
+   await until(() => button("確認退回補正"));
+   assert.equal(commands.length, 1);
+   assert.equal(uploads(), 1);
+-  assert.equal(defaults.length, 1);
++  assert.equal(find('input[name="reason_code"]').value, "check_source");
+   button("確認退回補正").click();
+   await until(() => commands.length === 2);
+-  assert.equal(defaults[1], "check_source");
+   assert.deepEqual(commands[1], { etag: '"2"', action: "request_changes", reason_code: "check_source", evidence_ref: "proof2" });
+ });
+
+diff --git a/tests/modules/catalog/ux5-review-inflight.test.mjs b/tests/modules/catalog/ux5-review-inflight.test.mjs
+index a1c4253..7bc4d1a 100644
+--- a/tests/modules/catalog/ux5-review-inflight.test.mjs
++++ b/tests/modules/catalog/ux5-review-inflight.test.mjs
+@@ -230,7 +230,7 @@ async function mountApp(t, respond) {
+     group: "合成", label: "合成法遵", authorization: "synthetic-reviewer" };
+   const alternate = { ...actor, key: "alternate", actor_id: "alternate", label: "合成法遵乙", authorization: "synthetic-alternate" };
+   const requests = [];
+-  window.prompt = () => "  check_source  ";
++  window.prompt = () => { requests.push({ url: "unexpected prompt" }); return null; };
+   window.fetch = async (url, init) => {
+     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M05", status: "loaded" }] });
+     if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor, alternate] });
+@@ -243,6 +243,13 @@ async function mountApp(t, respond) {
+   return { ...ui, requests, screen: () => window.document.querySelector(".screen") };
+ }
+
++async function editReason(screen, value) {
++  const field = screen().querySelector('input[name="reason_code"]');
++  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, value);
++  field.dispatchEvent(new field.ownerDocument.defaultView.Event("input", { bubbles: true }));
++  await delay(0);
++}
++
+ test("App holds the row across evidence upload and HTTP review, then shows the rejection", async t => {
+   const upload = Promise.withResolvers();
+   const review = Promise.withResolvers();
+@@ -253,7 +260,9 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
+     assert.fail(url);
+   });
+   const approve = button("法遵核准上架");
+-  await submit(approve);
++  const confirm = await choose(approve);
++  await editReason(screen, "  check_source  ");
++  confirm.click();
+   await until(() => requests.some(r => r.url === assetPath));
+   await delay(0);
+   const busyDuringUpload = approve.disabled;
+@@ -279,7 +288,7 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
+   });
+   review.resolve(Response.json({ status: 409, code: "catalog_source_version_stale", detail: "來源已變更",
+     correlation_id: "request-409", retryable: false }, { status: 409 }));
+-  await until(() => screen().querySelector(".action-error") && !approve.disabled);
++  await until(() => screen().querySelector(".action-error") && approve.disabled && !actions().textContent.includes("處理中"));
+   assert.match(screen().textContent, /來源已變更.*request-409/);
+   assert.match(screen().textContent, /待法遵核准/);
+   assert.doesNotMatch(screen().textContent, /已核准|處理中/);
+@@ -313,7 +322,9 @@ test("App can review a second record and reload without unlocking the first or r
+   button("退回補正", 1).click();
+   first.resolve(Response.json({ status: 409, code: "catalog_source_version_stale", detail: "來源已變更",
+     correlation_id: "request-409", retryable: false }, { status: 409 }));
+-  await until(() => screen().querySelector(".action-error") && !button("退回補正", 1).disabled);
++  await until(() => actions(1).textContent.includes("核對原筆"));
++  assert.ok(button("退回補正", 1).disabled);
++  assert.ok(!screen().querySelector(".action-error"));
+   assert.ok(!button("法遵核准上架", 1));
+   assert.doesNotMatch(screen().textContent, /已核准|處理中/);
+   assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, assetPath, secondPath, listPath]);
+@@ -328,14 +339,15 @@ test("App cancellation and failed evidence upload never send a review", async t
+     assert.fail(url);
+   });
+   let prompts = 0;
+-  window.prompt = () => ++prompts === 1 ? null : "check_source";
+-  await submit(button("法遵核准上架"));
++  window.prompt = () => { prompts++; return null; };
++  await choose(button("法遵核准上架"));
++  screen().querySelector("#catalog-review-title").parentElement.querySelector("footer button").click();
+   await delay(0);
+   await until(() => !button("退回補正").disabled);
+   assert.equal(requests.length, 1);
+   await submit(button("退回補正"));
+-  await until(() => screen().querySelector(".action-error") && !button("法遵核准上架").disabled);
+-  assert.equal(prompts, 2);
++  await until(() => screen().querySelector(".action-error") && button("法遵核准上架").disabled && !screen().textContent.includes("處理中"));
++  assert.equal(prompts, 0);
+   assert.deepEqual(requests.map(r => r.url), [listPath, assetPath]);
+   assert.match(screen().textContent, /EVIDENCE_UPLOAD_FAILED_503/);
+   assert.doesNotMatch(screen().textContent, /已核准|已退修|處理中/);
+@@ -456,7 +468,9 @@ test("App manual reload keeps a pending review locked when the same actions retu
+   assert.match(actions().textContent, /處理中/);
+
+   review.reject(new TypeError("synthetic network failure"));
+-  await until(() => screen().querySelector(".action-error") && !actions().querySelector("button:disabled"));
++  await until(() => actions().textContent.includes("核對原筆"));
++  assert.equal(actions().querySelectorAll("button:disabled").length, 3);
++  assert.ok(!screen().querySelector(".action-error"));
+   assert.match(screen().textContent, /待法遵核准/);
+   assert.doesNotMatch(screen().textContent, /已核准|已退修|處理中/);
+   assert.deepEqual(requests.map(r => [r.method, r.url]), [
+@@ -482,9 +496,10 @@ test("App cancels before prompts, attachment or command and preserves the existi
+   assert.equal(impacts.length, 0);
+   assert.equal(prompts, 0);
+   assert.ok(!screen().querySelector("#catalog-review-title"));
+-  await submit(button("暫停上架"));
+-  assert.equal(impacts.length, 1);
+-  assert.match(impacts[0], /model-a[\s\S]*版本：3[\s\S]*暫停此模型上架/);
++  await choose(button("暫停上架"));
++  assert.match(screen().querySelector("#catalog-review-title").parentElement.textContent,
++    /model-a[\s\S]*審查版本v3[\s\S]*暫停此模型上架/);
++  assert.equal(impacts.length, 0);
+   assert.equal(prompts, 0);
+   assert.deepEqual(requests.map(r => [r.method, r.url]), [["GET", listPath]]);
+ });
+@@ -493,7 +508,7 @@ test("App isolates confirmation across identity switches, even with identical au
+   const { button, window, screen, requests } = await mountApp(t, ({ url }) => {
+     if (url === listPath) return listResponse(model);
+     if (url === assetPath) return Response.json({ asset_id: "proof-b" });
+-    if (url === reviewPath) return Response.json(model);
++    if (url === reviewPath) return Response.json({ ...model, version: 4 });
+     assert.fail(url);
+   });
+   let prompts = 0;
+@@ -511,7 +526,7 @@ test("App isolates confirmation across identity switches, even with identical au
+   assert.deepEqual(requests.map(r => [r.method, r.url]), [["GET", listPath], ["GET", listPath]]);
+   fresh.click();
+   await until(() => requests.length === 5 && screen().querySelector(".catalog-actions button"));
+-  assert.equal(prompts, 1);
++  assert.equal(prompts, 0);
+   assert.ok(requests.slice(1).every(r => r.headers.get("Authorization") === "synthetic-alternate"));
+   assert.deepEqual(requests.slice(2).map(r => [r.method, r.url]), [
+     ["POST", assetPath], ["POST", reviewPath], ["GET", listPath],
+@@ -561,15 +576,16 @@ test("App 412 restores only the correction reason and binds the next decision to
+       : Response.json(returned);
+   });
+   const prompts = [];
+-  window.prompt = (_, initial) => { prompts.push(initial); return "correct_source"; };
++  window.prompt = (_, initial) => { prompts.push(initial); return null; };
+   const stale = await choose(button("退回補正"));
++  assert.equal(screen().querySelector('input[name="reason_code"]').value, "source_or_description_correction");
++  await editReason(screen, "correct_source");
+   stale.click();
+   const find = text => [...screen().querySelectorAll("button")].find(b => b.textContent === text);
+   await until(() => find("比較差異"));
+   find("比較差異").click();
+   await until(() => find("重新套入仍有效內容"));
+   find("重新套入仍有效內容").click();
+-  // Exiting comparison can briefly remount the old list before useViewState starts its GET.
+   await until(() => screen().querySelector(".catalog-actions button") && screen().textContent.includes("已核准上架"));
+   assert.ok(!screen().querySelector("#catalog-review-title"));
+   const fresh = await choose(button("退回補正"));
+@@ -577,10 +593,10 @@ test("App 412 restores only the correction reason and binds the next decision to
+   assert.match(panel.textContent, /審查版本v4.*來源快照版本v2/);
+   stale.click();
+   assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, listPath + "/" + model.id, listPath]);
+-  assert.equal(prompts.length, 1);
++  assert.equal(panel.querySelector('input[name="reason_code"]').value, "correct_source");
+   fresh.click();
+   await until(() => screen().textContent.includes("已退修"));
+-  assert.deepEqual(prompts, ["source_or_description_correction", "correct_source"]);
++  assert.deepEqual(prompts, []);
+   assert.deepEqual(commands.map(command => command.headers.get("If-Match")), ['"3"', '"4"']);
+   assert.notEqual(commands[0].headers.get("Idempotency-Key"), commands[1].headers.get("Idempotency-Key"));
+   assert.equal(uploads, 2);
+diff --git a/tests/modules/catalog/ux5-service-impact-ui.test.mjs b/tests/modules/catalog/ux5-service-impact-ui.test.mjs
+index 42b292e..f77332a 100644
+--- a/tests/modules/catalog/ux5-service-impact-ui.test.mjs
++++ b/tests/modules/catalog/ux5-service-impact-ui.test.mjs
+@@ -334,7 +334,7 @@ for (const access of ["known", "denied"]) {
+   test(`explicit review with ${access} preview keeps If-Match, one evidence upload and one command`, async t => {
+     const ui = await mount(t, call => {
+       if (call.url.pathname === "/internal/platform/world/assets") return Response.json({ asset_id: "proof" });
+-      if (call.url.pathname === `${list}/${row.id}/reviews`) return Response.json(row);
++      if (call.url.pathname === `${list}/${row.id}/reviews`) return Response.json({ ...row, version: 8 });
+       return access === "known" ? Response.json(value) : problem(403);
+     });
+     const value = known();
+@@ -349,7 +349,7 @@ for (const access of ["known", "denied"]) {
+     confirm.click();
+     confirm.click();
+     await until(() => !ui.panel() && ui.calls.at(-1).url.pathname === list);
+-    assert.equal(prompts, 1);
++    assert.equal(prompts, 0);
+     const queries = ui.calls.filter(c => c.url.pathname.endsWith("/service-impact"));
+     assert.deepEqual(queries.map(c => c.url.searchParams.get("expected_preview_sha256")),
+       access === "known" ? [null, digest] : [null]);
+@@ -360,7 +360,7 @@ for (const access of ["known", "denied"]) {
+     assert.equal(writes[1].headers.get("If-Match"), '"7"');
+     assert.match(writes[1].headers.get("Idempotency-Key"), /^review_portfolio_catalog:[a-f0-9-]+$/);
+     assert.deepEqual(JSON.parse(writes[1].body), {
+-      action: "compliance_approved", reason_code: "check", evidence_ref: "proof",
++      action: "compliance_approved", reason_code: "catalog_review_completed", evidence_ref: "proof",
+     });
+   });
+ }

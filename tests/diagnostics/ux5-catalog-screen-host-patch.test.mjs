@@ -19,6 +19,10 @@ for (const file of ["src", "package.json", "tsconfig.app.json", "vite.config.ts"
 }
 symlinkSync(join(root, "apps/admin/node_modules"), join(dir, "node_modules"), "dir");
 if (process.env.CATALOG_BASELINE !== "1") {
+  for (const file of ["apps/admin/tests/foundation.test.mjs", "tests/modules/catalog/ux5-review-inflight.test.mjs",
+    "tests/modules/catalog/ux5-service-impact-ui.test.mjs"]) {
+    cpSync(join(root, file), join(copy, file));
+  }
   for (const flags of [["--check"], []]) execFileSync("git", ["apply", ...flags, patch], { cwd: copy });
 }
 test("isolated admin typecheck", () => {
