@@ -100,3 +100,21 @@ def test_research_access_does_not_expand_the_original_delivery(members, monkeypa
         send.assert_not_called()
     assert seed.call("member-b", "GET", "/member/feed").body["items"] == []
     assert seed.call("delivery-operator", "GET", "/deliveries").body["items"] == [first]
+
+
+def test_broken_version_link_blocks_signal_before_provider_send(tenant):
+    (seed, _, _, _), _ = tenant
+    store = seed.service("M09", "report_access")
+    channel = seed.service("M09", "channel_send")
+    with patch.object(store, "content_sha256", return_value="0" * 64), patch.object(
+        channel, "send", wraps=channel.send,
+    ) as send:
+        report = publish_research(seed)
+        assert report["stage"] == "published"
+        _denied(seed, report["report_version_id"])
+        send.assert_not_called()
+        assert seed.call("member-a", "GET", "/member/feed").body["items"] == []
+    # Read repair does not trigger a new dispatch.
+    _read(seed, _version(seed, report["report_version_id"]), "member-a")
+    blocked, = seed.call("delivery-operator", "GET", "/deliveries").body["items"]
+    assert blocked["state"] == "suppressed" and not blocked["accepted_at"]
