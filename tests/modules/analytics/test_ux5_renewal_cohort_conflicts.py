@@ -9,11 +9,14 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from modules.analytics.domain import TAIPEI
 from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
-from modules.contracts_entitlements.domain import Entitlement
+from modules.contracts_entitlements.domain import Contract, Entitlement
 from modules.contracts_entitlements.repository import InMemoryRepository as Entitlements
-from modules.crm.domain import Conversion
+from modules.crm.domain import ActorContext, Conversion, new_id
+from modules.crm.ports import FakeEvidencePort
 from modules.crm.repository import InMemoryRepository as CRM
 from modules.crm.source_policy import SourceDecision, SourceGeneration, SourceSignal
+from modules.crm.synthetic_sources import SyntheticSourceInputs
+from modules.crm.ux_sources import SourceCrmService
 
 ACTOR = PERSONAS_BY_KEY["sales-supervisor"].principal()
 TENANT = str(ACTOR.tenant_id)
@@ -39,8 +42,8 @@ def seed(state, row, tenant=TENANT):
         row.generation_id, tenant, "S05", row.rule_number, 1, row.evaluated_at, (key,), 0, 1)
 
 
-def snapshot(*rows, items=(ITEM,), setup=None, cutoff=EXPIRY):
-    contracts, crm = Entitlements(), CRM()
+def snapshot(*rows, items=(ITEM,), setup=None, cutoff=EXPIRY, repository=None):
+    contracts, crm = Entitlements(), repository or CRM()
     contracts.atomic(lambda state: state.entitlements.update({(item.tenant_id, item.id): item for item in items}))
 
     def populate(state):
@@ -164,3 +167,88 @@ def test_approved_renewal_window(at, expected):
     record, = detail["records"]
     assert record["numerator"] == expected
     assert any(ref["id"] == "win" for ref in record["sources"]) == (expected == "1")
+
+
+def generated_batch(*, switch_rule=False, replay=True):
+    item = replace(ITEM, feature_code="STANDARD_ADVISORY")
+    contracts, crm = Entitlements(), CRM()
+    contract = Contract(item.contract_id, TENANT, "app", item.customer_id, "signature", "acceptance",
+                        "package", "number", "TWD", {}, AT, status="effective", effective_at=AT)
+
+    def populate(state):
+        state.entitlements[TENANT, item.id] = item
+        state.contracts[TENANT, contract.id] = contract
+
+    contracts.atomic(populate)
+    world = SimpleNamespace(tenant_id=TENANT, modules={"M02": SimpleNamespace(repository=contracts)})
+    feed = SyntheticSourceInputs(world, AT)
+    original, = feed.signals(TENANT, "S05")
+    if replay:
+        feed.signal_records["replay"] = replace(original, id="replay", occurred_at=AT + TICK if switch_rule else AT)
+    if switch_rule:
+        rule = replace(feed.initial_rule(TENANT, "S05"), number=2, effective_from=AT + TICK)
+        crm.atomic(lambda state: state.source_rules.update({(TENANT, "S05", 2): rule}))
+    service = SourceCrmService(crm, FakeEvidencePort(), source_inputs=feed, clock=lambda: AT + 2 * TICK)
+    service.generate_source(ActorContext(TENANT, str(ACTOR.actor_id), ACTOR.roles), "S05",
+                            {"number": 2 if switch_rule else 1}, expected_version=1,
+                            key="generate-renewal", correlation_id=new_id())
+    state = crm.snapshot()
+    assert len(state.opportunities) == len(state.source_assignments) == 1
+    assert [row.reason for row in state.source_decisions.values()] == (
+        ["assigned", "duplicate_open_opportunity"] if replay else ["assigned"])
+    return item, crm
+
+
+def approve(state, opportunity_id):
+    win = Conversion("win", TENANT, 1, EXPIRY, EXPIRY, ITEM.customer_id, opportunity_id, "service", "application",
+                     "renewal", "transaction", "salesperson", (), (), "approved", decision_at=EXPIRY)
+    state.conversions[TENANT, win.id] = win
+
+
+def reverse_decisions(state):
+    state.source_decisions = dict(reversed(state.source_decisions.items()))
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_generated_replay(approved):
+    def convert(state):
+        if approved:
+            approve(state, next(iter(state.opportunities.values())).id)
+
+    item, single = generated_batch(replay=False)
+    baseline, _ = snapshot(items=(item,), repository=single, setup=convert)
+    item, crm = generated_batch()
+    metric, detail = snapshot(items=(item,), repository=crm, setup=convert)
+    assert (metric, detail) == snapshot(items=(item,), repository=crm, setup=reverse_decisions)
+    assert metric == baseline
+    group, = metric["groups"]
+    assert (group["value"], group["denominator"]) == (str(int(approved)), "1")
+    record, = detail["records"]
+    refs = record["sources"]
+    assert {ref["id"] for ref in refs if ref["resource"] == "source_decision"} == {
+        key for _, key in crm.snapshot().source_decisions}
+    assert sum(ref["resource"] == "approved_renewal" for ref in refs) == int(approved)
+
+
+def test_generated_rule_switch():
+    item, crm = generated_batch(switch_rule=True)
+    metric, detail = snapshot(items=(item,), repository=crm)
+    assert (metric, detail) == snapshot(items=(item,), repository=crm, setup=reverse_decisions)
+    assert metric["gaps"] and metric["denominator"] is None
+    record, = detail["records"]
+    refs = record["sources"]
+    assert sorted(ref["version"] for ref in refs if ref["resource"] == "source_decision") == ["1", "2"]
+    run, = crm.snapshot().source_generations.values()
+    assert [(ref["id"], ref["version"]) for ref in refs if ref["resource"] == "source_generation"] == [
+        (run.id, "2")]
+
+
+def test_expiry_units():
+    other = replace(ITEM, id="second", contract_id="second-contract")
+    assigned = replace(decision("a"), reason="assigned", opportunity_id="opp")
+    metric, detail = snapshot(assigned, decision("b", other), items=(ITEM, other),
+                              setup=lambda state: approve(state, "opp"))
+    group, = metric["groups"]
+    assert (group["numerator"], group["denominator"], detail["total"]) == ("1", "2", 2)
+    assert metric["formula"] == "有效續約件數 ÷ 全部可續約到期件數"
+    assert metric["denominator_label"] == "全部可續約到期件數"
