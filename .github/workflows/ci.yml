@@ -302,19 +302,25 @@ jobs:
             ${{ runner.temp }}/ux5/refund/refund.json
             ${{ runner.temp }}/ux5/refund/refund-world.json
             ${{ runner.temp }}/ux5/refund/refund-*.png
-  ux5-refund-chain:
+  ux5-browser-evidence:
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             channel: chrome
+            suite: refund
           - os: windows-latest
             channel: msedge
+            suite: refund
+          - os: ubuntu-latest
+            channel: chrome
+            suite: diagnostics
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
       UX5_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      UX5_SUITE: ${{ matrix.suite }}
       UX5_CHANNEL: ${{ matrix.channel }}
       PYTHONUTF8: '1'
     steps:
@@ -342,16 +348,21 @@ jobs:
         run: |
           import hashlib, os, pathlib, subprocess, sys
           env = os.environ
-          root = pathlib.Path(env["RUNNER_TEMP"]) / "refund-chain"
+          root = pathlib.Path(env["RUNNER_TEMP"]) / "ux5-browser"
           root.mkdir()
           output = root / "capture"
           suite = pathlib.Path("tests/e2e/ux5_uat")
           sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           channel = env["UX5_CHANNEL"]
-          run = f'ci-{env["GITHUB_RUN_ID"]}-{env["GITHUB_RUN_ATTEMPT"]}-{channel}'
-          args = [output, "--channel", channel, "--product-sha", sha, "--tool-sha", sha, "--run-id", run,
-                  "--case", "S16.2", "--case", "S21.2", "--case", "UX5-UC-16-C-N01",
-                  "--case", "UX5-UC-16-C-E01", "--case", "E2E-05"]
+          suite_name = env["UX5_SUITE"]
+          run = f'ci-{env["GITHUB_RUN_ID"]}-{env["GITHUB_RUN_ATTEMPT"]}-{channel}-{suite_name}'
+          cases = {
+              "refund": ["S16.2", "S21.2", "UX5-UC-16-C-N01", "UX5-UC-16-C-E01", "E2E-05"],
+              "diagnostics": ["S00.2", "S07.1", "S15.1", "S15.2", "S17.3", "S18.3"],
+          }[suite_name]
+          args = [output, "--channel", channel, "--product-sha", sha, "--tool-sha", sha, "--run-id", run]
+          for case in cases:
+              args.extend(["--case", case])
           with (root / "commands.log").open("w", encoding="utf-8") as log:
               print("checkout", sha, "expected", env["UX5_SHA"], run, file=log, flush=True)
               if sha != env["UX5_SHA"]:
@@ -367,19 +378,37 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: ux5-refund-${{ matrix.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ux5-${{ matrix.suite }}-${{ matrix.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 14
           if-no-files-found: error
           path: |
-            ${{ runner.temp }}/refund-chain/commands.log
-            ${{ runner.temp }}/refund-chain/capture/receipt.json
-            ${{ runner.temp }}/refund-chain/capture/settlement.json
-            ${{ runner.temp }}/refund-chain/capture/refund.json
-            ${{ runner.temp }}/refund-chain/capture/refund-world.json
-            ${{ runner.temp }}/refund-chain/capture/effects-recovery.json
-            ${{ runner.temp }}/refund-chain/capture/effects-recovery-world.json
-            ${{ runner.temp }}/refund-chain/capture/refund-*.png
-            ${{ runner.temp }}/refund-chain/capture/work-recovery-*.png
+            ${{ runner.temp }}/ux5-browser/commands.log
+            ${{ runner.temp }}/ux5-browser/capture/receipt.json
+            ${{ runner.temp }}/ux5-browser/capture/settlement.json
+            ${{ runner.temp }}/ux5-browser/capture/refund.json
+            ${{ runner.temp }}/ux5-browser/capture/refund-world.json
+            ${{ runner.temp }}/ux5-browser/capture/effects-recovery.json
+            ${{ runner.temp }}/ux5-browser/capture/effects-recovery-world.json
+            ${{ runner.temp }}/ux5-browser/capture/refund-*.png
+            ${{ runner.temp }}/ux5-browser/capture/work-recovery-*.png
+            ${{ runner.temp }}/ux5-browser/capture/profile.json
+            ${{ runner.temp }}/ux5-browser/capture/profile-world.json
+            ${{ runner.temp }}/ux5-browser/capture/profile-*.png
+            ${{ runner.temp }}/ux5-browser/capture/research.json
+            ${{ runner.temp }}/ux5-browser/capture/research-world.json
+            ${{ runner.temp }}/ux5-browser/capture/research-*.png
+            ${{ runner.temp }}/ux5-browser/capture/reconciliation.json
+            ${{ runner.temp }}/ux5-browser/capture/reconciliation-world.json
+            ${{ runner.temp }}/ux5-browser/capture/reconciliation-*.png
+            ${{ runner.temp }}/ux5-browser/capture/revenue.json
+            ${{ runner.temp }}/ux5-browser/capture/revenue-world.json
+            ${{ runner.temp }}/ux5-browser/capture/revenue-*.png
+            ${{ runner.temp }}/ux5-browser/capture/aml.json
+            ${{ runner.temp }}/ux5-browser/capture/aml-world.json
+            ${{ runner.temp }}/ux5-browser/capture/aml-*.png
+            ${{ runner.temp }}/ux5-browser/capture/compliance.json
+            ${{ runner.temp }}/ux5-browser/capture/compliance-world.json
+            ${{ runner.temp }}/ux5-browser/capture/compliance-*.png
   database-runtime-and-isolation:
     runs-on: ubuntu-latest
     services:

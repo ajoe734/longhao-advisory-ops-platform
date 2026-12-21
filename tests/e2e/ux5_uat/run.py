@@ -679,6 +679,7 @@ class UnknownRefund(FinanceWorld):
         receipt.require(not self.provider.submit_calls, "unexpected prior refund")
         entry, = (row for row in summary["customers"] if row["member"] == "member-a")
         self.payment_id = entry["payment_id"]
+        self.entry = entry
         with TestClient(app) as client:
             seed = Seeder(client, world)
             payment = seed.call("finance-operator", "GET", f"/finance/payments/{self.payment_id}/trace").body
@@ -1449,6 +1450,28 @@ def build_worlds(directory):
     return app, worlds
 
 
+def return_for_correction(seed, refund):
+    """Exercise an independent bad amount after settlement, never re-submit the unknown."""
+    from qa.test_ux_v4_finance import refund_body
+
+    recognition = refund.impact["source"]["recognitions"][0]["recognition_id"]
+    request = refund_body(seed, refund.entry, 1, recognition=recognition, earned=1)
+    base = "/finance/refunds"
+    preview = seed.call("finance-operator", "POST", base + "/preview", request)
+    pending = seed.call("finance-operator", "POST", base, dict(request, preview_sha256=preview.body["preview_sha256"]))
+    path = base + "/" + pending.body["id"]
+    decision = dict(decision="request_changes", reason_code="incorrect_amount")
+    attempts = []
+    for actor, etag, code in (("finance-operator", pending.etag, 403),
+                              ("finance-checker", '"2"', 412), ("finance-checker", pending.etag, 200)):
+        result = seed.call(actor, "POST", path + "/approval", decision, etag=etag, expect=(code,))
+        attempts.append(dict(actor=seed.actor(actor), etag=etag, status=result.status, body=result.body))
+    readback = seed.call("finance-operator", "GET", path + "/impact")
+    return dict(pending=pending.body, decision=decision, attempts=attempts, etag=readback.etag,
+                readback=readback.body["refund"], journal=readback.body["journal"],
+                effects=refund.facts(refund.repository.snapshot()))
+
+
 def settle_refund(refund, binding):
     """After freezing both UI observations, continue in the same in-memory app."""
     from decimal import Decimal
@@ -1488,7 +1511,8 @@ def settle_refund(refund, binding):
                   if e["event_type"] == "finance.refund_confirmed" and e["payload"]["refund_id"] == identifier]
         return dict(binding=binding, callback=callback, samples=samples, missing=missing.status,
                     trace=trace, posted=posted, adjustments=adjustments, rights=rights,
-                    confirmed=events, commission_run=refund.commission_run)
+                    confirmed=events, commission_run=refund.commission_run,
+                    correction=return_for_correction(seed, refund))
 
 
 def serve():

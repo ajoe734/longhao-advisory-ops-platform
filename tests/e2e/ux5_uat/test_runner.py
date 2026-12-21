@@ -384,7 +384,7 @@ def test_refund_chain(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["exit_code"] == 0 and checked["acceptance"] == "NOT_RUN"
     assert {r["case_id"] for r in checked["cases"] if r["result"] == "PASS"} == set(selected)
-    for fault in ("binding", "duplicate", "offset", "empty", "missing"):
+    for fault in ("binding", "duplicate", "offset", "return", "empty", "missing"):
         broken = json.loads(json.dumps(settlement))
         if fault == "binding":
             broken["binding"]["run_id"] = "other"
@@ -392,6 +392,8 @@ def test_refund_chain(tmp_path, monkeypatch):
             broken["samples"][1]["effects"]["outbox"] += 1
         elif fault == "offset":
             broken["adjustments"][0]["replies"][1]["id"] = "other"
+        elif fault == "return":
+            broken["correction"]["attempts"][1]["status"] = 200
         elif fault == "empty":
             broken["samples"] = []
         if fault == "missing":
@@ -400,3 +402,29 @@ def test_refund_chain(tmp_path, monkeypatch):
             write_json(path, broken)
         with pytest.raises(ValueError):
             receipt.report(tmp_path, context, rows, selected, commands)
+
+
+@pytest.mark.parametrize("suite,channel", [("refund", "chrome"), ("refund", "msedge"), ("diagnostics", "chrome")])
+def test_candidate_matrix_missing_runtime(tmp_path, suite, channel):
+    """Run the real workflow step with only Git on PATH. No browser or server may start."""
+    import shutil
+    import yaml
+
+    ci = yaml.load((receipt.ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+    job = ci["jobs"]["ux5-browser-evidence"]
+    step, = [step for step in job["steps"] if step.get("shell") == "python"]
+    assert any(row["suite"] == suite and row["channel"] == channel for row in job["strategy"]["matrix"]["include"])
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    (tmp_path / "git").symlink_to(shutil.which("git"))
+    env = dict(os.environ, PATH=str(tmp_path), RUNNER_TEMP=str(tmp_path), UX5_CHANNEL=channel,
+               UX5_SUITE=suite, UX5_SHA=head, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1")
+    result = subprocess.run([sys.executable, "-c", step["run"]], cwd=receipt.ROOT, env=env, timeout=30)
+    assert result.returncode == 2
+    root = tmp_path / "ux5-browser"
+    report = receipt.decode((root / "capture/receipt.json").read_bytes())
+    expected = receipt.REFUND_CHAIN if suite == "refund" else ("S00.2", "S07.1", "S15.1", "S15.2", "S17.3", "S18.3")
+    assert report["selected"] == list(expected) and report["totals"]["BLOCKED"] == len(expected)
+    assert report["binding"]["product_sha"] == report["binding"]["tool_sha"] == head
+    assert report["binding"]["channel"] == channel
+    assert report["problem"] == ("visible Edge requires Windows" if channel == "msedge" else "Node and npm required")
+    assert "run.py exit 2" in (root / "commands.log").read_text()

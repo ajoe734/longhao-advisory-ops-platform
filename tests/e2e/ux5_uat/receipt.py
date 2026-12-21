@@ -216,8 +216,6 @@ def browser_evidence(folder, context, probe, code):
     require((trace["result"], code) in (("PASS", 0), ("FAIL", 1)), "browser exit mismatch")
     checks = trace["checks"]
     require(isinstance(checks, list) and len(checks) <= len(WIDTHS), "invalid checks")
-    require("skip" not in trace and "skipped" not in trace
-            and all("skip" not in check and "skipped" not in check for check in checks), "skip marker")
     if code == 0:
         require(not context["negative"] and not trace.get("reason") and len(checks) == len(WIDTHS),
                 "incomplete probe")
@@ -230,6 +228,8 @@ def browser_evidence(folder, context, probe, code):
                     and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", check["version"])
                     and check["version"] == checks[0]["version"], "invalid browser observations")
     reason = probe.validate(folder, context, trace, code, evidence)
+    require("skip" not in trace and "skipped" not in trace
+            and all("skip" not in check and "skipped" not in check for check in checks), "skip marker")
     return trace["result"], reason, evidence
 
 
@@ -2598,7 +2598,27 @@ REFUND_CHAIN = ("S16.2", "S21.2", *REFUND_CASES)
 
 
 def refund_chain(selected):
-    return set(REFUND_CHAIN).issubset(selected)
+    return all(key in selected for key in REFUND_CHAIN[:2]) and not set(REFUND_CASES).isdisjoint(selected)
+
+
+def validate_return(data, original, settled):
+    pending = data["pending"]
+    denied, stale, returned = data["attempts"]
+    require(data["decision"] == dict(decision="request_changes", reason_code="incorrect_amount")
+            and pending["id"] != original["id"] and pending["state"] == "approval_pending"
+            and pending["requested_amount"] == dict(amount="1", currency="TWD")
+            and pending["prepared_by"] == FINANCE_OPERATOR and pending["approved_by"] is None
+            and same(pending["version"], 1)
+            and all(pending[k] == original[k] for k in ("tenant_id", "customer_id", "contract_id", "original_payment_id"))
+            and [(a["actor"], a["etag"], a["status"]) for a in data["attempts"]] == [
+                (FINANCE_OPERATOR, '"1"', 403), (FINANCE_CHECKER, '"2"', 412), (FINANCE_CHECKER, '"1"', 200)]
+            and denied["body"]["code"] == "forbidden" and stale["body"]["code"] == "stale_version"
+            and same(stale["body"]["current_version"], 1), "wrong return authority or version")
+    expected = dict(pending, version=2, state="rejected", updated_at=returned["body"]["updated_at"])
+    require(same(returned["body"], expected) and same(data["readback"], expected)
+            and data["etag"] == '"2"' and data["journal"] is None
+            and same(data["effects"], dict(settled, refunds=settled["refunds"] + 1, commands=settled["commands"] + 3)),
+            "return lost original or changed settlement")
 
 
 def validate_settlement(data, context, original):
@@ -2618,6 +2638,7 @@ def validate_settlement(data, context, original):
             and callback["amount"] == amount and callback["provider_refund_ref"] == "synthetic-refund-" + identifier
             and data["confirmed"] == [identifier], "wrong settlement binding or callback")
     first, replay = data["samples"]
+    validate_return(data["correction"], row, replay["effects"])
     impact = first["impact"]
     final = impact["refund"]
     for index, sample in enumerate((first, replay)):
@@ -2690,6 +2711,8 @@ def apply_refund_chain(folder, context, cases):
     require(same(original["after"], recovery["before"]), "mixed refund and recovery effects")
     validate_settlement(decode(raw), context, original)
     for key, scope in zip(REFUND_CASES, ("confirmed_refund", "unknown_investigation", "commission_reversal"), strict=True):
+        if key not in context["selected"]:
+            continue
         by_id[key].update(test_id="run.py::settle_refund", scope="partial_" + scope,
                           entry=screens[0]["entry"].replace(":id", original["after"]["id"]),
                           executed=1, result="PASS", reason="synthetic partial probe only", evidence=evidence)
@@ -2767,6 +2790,8 @@ def arguments(offline=False):
     args = parser.parse_args()
     context, rows = binding(args.product_sha, args.tool_sha, args.run_id, args.channel, args.negative)
     selected = list(rows) if args.all else select(rows, args.case or [SCREEN])
+    if not set(REFUND_CASES).isdisjoint(selected):
+        selected.extend(key for key in REFUND_CHAIN[:2] if key not in selected)
     context["selected"] = selected
     validate_selection(context, selected)
     return args, context, rows, selected
