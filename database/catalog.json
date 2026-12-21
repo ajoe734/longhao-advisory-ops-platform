@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "dialect": "PostgreSQL 16+",
   "tables": [
     {
@@ -3582,7 +3582,7 @@
         {
           "name": "status",
           "sql_type": "text",
-          "description": "狀態：pending / clear / possible_match / confirmed_match / error",
+          "description": "狀態：pending / clear / possible_match / confirmed_match / error / identity_conflict / edd_required",
           "required": true,
           "default": "'pending'",
           "classification": "internal"
@@ -3625,7 +3625,7 @@
           "name": "list_version",
           "sql_type": "text",
           "description": "名單版本",
-          "required": true,
+          "required": false,
           "default": null,
           "classification": "internal"
         },
@@ -3653,18 +3653,74 @@
           "required": false,
           "default": null,
           "classification": "internal"
+        },
+        {
+          "name": "policy_version",
+          "sql_type": "text",
+          "description": "原查核政策版本",
+          "required": false,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "provider_ref",
+          "sql_type": "text",
+          "description": "通路回覆參照",
+          "required": false,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "restricted_identity_asset_id",
+          "sql_type": "uuid",
+          "description": "受限身份原件",
+          "required": false,
+          "default": null,
+          "classification": "restricted_aml",
+          "references": "core.object_asset"
+        },
+        {
+          "name": "expires_at",
+          "sql_type": "timestamptz",
+          "description": "原查核有效期限",
+          "required": false,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "scope",
+          "sql_type": "jsonb",
+          "description": "查核範圍",
+          "required": false,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "reason_code",
+          "sql_type": "text",
+          "description": "查核理由",
+          "required": false,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "manual_required",
+          "sql_type": "boolean",
+          "description": "需人工覆核",
+          "required": true,
+          "default": "false",
+          "classification": "restricted_aml"
         }
       ],
       "checks": [
-        "CHECK (status IN ('pending','clear','possible_match','confirmed_match','error'))"
+        "CHECK (status IN ('pending','clear','possible_match','confirmed_match','error','identity_conflict','edd_required'))",
+        "CHECK (scope IS NULL OR jsonb_typeof(scope)='array')"
       ],
-      "uniques": [
-        [
-          "provider",
-          "provider_request_id"
-        ]
-      ],
-      "immutable": false
+      "uniques": [],
+      "immutable": false,
+      "indexes": [
+        "UNIQUE (tenant_id,provider,provider_request_id) WHERE provider_request_id <> ''"
+      ]
     },
     {
       "name": "aml.case_file",
@@ -3733,7 +3789,7 @@
           "name": "screening_id",
           "sql_type": "uuid",
           "description": "指向 aml.screening，必須同一 tenant。",
-          "required": true,
+          "required": false,
           "default": null,
           "classification": "internal",
           "references": "aml.screening"
@@ -3750,7 +3806,7 @@
         {
           "name": "risk_level",
           "sql_type": "text",
-          "description": "low/medium/high/undetermined",
+          "description": "low/standard/high",
           "required": true,
           "default": null,
           "classification": "internal"
@@ -3778,11 +3834,28 @@
           "required": false,
           "default": null,
           "classification": "internal"
+        },
+        {
+          "name": "legacy_risk_level",
+          "sql_type": "text",
+          "description": "升級前 medium 或 undetermined 原值",
+          "required": false,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "application_id",
+          "sql_type": "uuid",
+          "description": "缺歷史歸屬時保留 NULL 並拒絕處理",
+          "required": false,
+          "default": null,
+          "classification": "internal",
+          "references": "customer.application"
         }
       ],
       "checks": [
         "CHECK (status IN ('open','under_review','escalated','cleared','rejected','closed'))",
-        "CHECK (risk_level IN ('low','medium','high','undetermined'))"
+        "CHECK (risk_level IN ('low','standard','high'))"
       ],
       "uniques": [],
       "immutable": false
@@ -4014,9 +4087,14 @@
       ],
       "checks": [
         "CHECK (decision IN ('approved','pending','denied','expired'))",
-        "CHECK (valid_until > decided_at)"
+        "CHECK (decision='expired' OR valid_until > decided_at)"
       ],
-      "uniques": [],
+      "uniques": [
+        [
+          "application_id",
+          "version"
+        ]
+      ],
       "immutable": true
     },
     {
@@ -11757,6 +11835,1300 @@
         ]
       ],
       "immutable": false
+    },
+    {
+      "name": "aml.case_screening_link",
+      "module": "M04",
+      "purpose": "同案查核歷史",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "租戶內識別碼",
+          "required": true,
+          "default": "gen_random_uuid()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "version",
+          "sql_type": "integer",
+          "description": "資料版本",
+          "required": true,
+          "default": "1",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "created_at",
+          "sql_type": "timestamptz",
+          "description": "建立時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "updated_at",
+          "sql_type": "timestamptz",
+          "description": "最近更新時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "screening_id",
+          "sql_type": "uuid",
+          "description": "關聯篩檢",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (version > 0)"
+      ],
+      "uniques": [
+        [
+          "case_id",
+          "screening_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, screening_id) REFERENCES aml.screening (tenant_id, id)"
+      ]
+    },
+    {
+      "name": "aml.case_evidence_link",
+      "module": "M04",
+      "purpose": "同案受限證據",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "租戶內識別碼",
+          "required": true,
+          "default": "gen_random_uuid()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "version",
+          "sql_type": "integer",
+          "description": "資料版本",
+          "required": true,
+          "default": "1",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "created_at",
+          "sql_type": "timestamptz",
+          "description": "建立時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "updated_at",
+          "sql_type": "timestamptz",
+          "description": "最近更新時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "evidence_asset_id",
+          "sql_type": "uuid",
+          "description": "案件證據原件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "added_by",
+          "sql_type": "uuid",
+          "description": "加入證據者",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (version > 0)"
+      ],
+      "uniques": [
+        [
+          "case_id",
+          "evidence_asset_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, evidence_asset_id) REFERENCES core.object_asset (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, added_by) REFERENCES core.actor (tenant_id, id)"
+      ]
+    },
+    {
+      "name": "aml.declaration_receipt",
+      "module": "M04",
+      "purpose": "申請聲明收件，不能作為核准",
+      "retention": "aml",
+      "immutable": false,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "租戶內識別碼",
+          "required": true,
+          "default": "gen_random_uuid()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "version",
+          "sql_type": "integer",
+          "description": "資料版本",
+          "required": true,
+          "default": "1",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "created_at",
+          "sql_type": "timestamptz",
+          "description": "建立時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "updated_at",
+          "sql_type": "timestamptz",
+          "description": "最近更新時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "application_id",
+          "sql_type": "uuid",
+          "description": "原服務申請",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "customer_id",
+          "sql_type": "uuid",
+          "description": "聲明客戶",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "form_version",
+          "sql_type": "text",
+          "description": "聲明表單版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "declaration_consent_id",
+          "sql_type": "uuid",
+          "description": "聲明同意紀錄",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "restricted_answer_asset_id",
+          "sql_type": "uuid",
+          "description": "受限答案原件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "restricted_document_ids",
+          "sql_type": "jsonb",
+          "description": "受限附件識別碼清單",
+          "required": true,
+          "default": "CAST('[]' AS jsonb)",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "customer_signature_id",
+          "sql_type": "uuid",
+          "description": "原客戶簽署紀錄",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "received_at",
+          "sql_type": "timestamptz",
+          "description": "收件時間",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "state",
+          "sql_type": "text",
+          "description": "聲明收件或補件狀態",
+          "required": true,
+          "default": "'received'",
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (version > 0)",
+        "CHECK (state IN ('received', 'requires_information'))",
+        "CHECK (jsonb_typeof(restricted_document_ids) = 'array')"
+      ],
+      "uniques": [
+        [
+          "application_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, application_id) REFERENCES customer.application (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, customer_id) REFERENCES customer.customer (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, declaration_consent_id) REFERENCES customer.consent (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, restricted_answer_asset_id) REFERENCES core.object_asset (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, customer_signature_id) REFERENCES contract.customer_signature (tenant_id, id)"
+      ]
+    },
+    {
+      "name": "aml.case_read_grant",
+      "module": "M04",
+      "purpose": "內稽限時單案授權",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "租戶內識別碼",
+          "required": true,
+          "default": "gen_random_uuid()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "version",
+          "sql_type": "integer",
+          "description": "資料版本",
+          "required": true,
+          "default": "1",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "created_at",
+          "sql_type": "timestamptz",
+          "description": "建立時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "updated_at",
+          "sql_type": "timestamptz",
+          "description": "最近更新時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "auditor_actor_id",
+          "sql_type": "uuid",
+          "description": "單案獲授權稽核人",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "granted_by",
+          "sql_type": "uuid",
+          "description": "授權人",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "reason_code",
+          "sql_type": "text",
+          "description": "授權事由碼",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "expires_at",
+          "sql_type": "timestamptz",
+          "description": "讀取授權截止時間",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (version > 0)",
+        "CHECK (length(reason_code) BETWEEN 1 AND 80)",
+        "CHECK (expires_at > created_at)"
+      ],
+      "uniques": [],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, auditor_actor_id) REFERENCES core.actor (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, granted_by) REFERENCES core.actor (tenant_id, id)"
+      ]
+    },
+    {
+      "name": "aml.case_payment_referral",
+      "module": "M04",
+      "purpose": "原付款與申請轉介",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "租戶內識別碼",
+          "required": true,
+          "default": "gen_random_uuid()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "created_at",
+          "sql_type": "timestamptz",
+          "description": "建立時間",
+          "required": true,
+          "default": "clock_timestamp()",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "application_id",
+          "sql_type": "uuid",
+          "description": "原服務申請",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "original_payment_id",
+          "sql_type": "uuid",
+          "description": "原付款識別碼",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "policy_version",
+          "sql_type": "text",
+          "description": "轉介政策版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "referred_by",
+          "sql_type": "uuid",
+          "description": "轉介人",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (length(policy_version) BETWEEN 1 AND 80)"
+      ],
+      "uniques": [
+        [
+          "original_payment_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, application_id) REFERENCES customer.application (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, original_payment_id) REFERENCES finance.payment (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, referred_by) REFERENCES core.actor (tenant_id, id)"
+      ]
+    },
+    {
+      "name": "aml.filing_revision",
+      "module": "M04",
+      "purpose": "逐版申報原稿與補正來源",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "revision",
+          "sql_type": "integer",
+          "description": "同案申報版次",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_version",
+          "sql_type": "integer",
+          "description": "完成此動作的案件版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "maker_id",
+          "sql_type": "uuid",
+          "description": "原稿製作者",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "created_at",
+          "sql_type": "timestamptz",
+          "description": "建立時間",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "content_asset_id",
+          "sql_type": "uuid",
+          "description": "逐字原稿物件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "document_sha256",
+          "sql_type": "char(64)",
+          "description": "核決所綁定的原稿摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "evidence_count",
+          "sql_type": "integer",
+          "description": "封存時的證據總數",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "correction_of",
+          "sql_type": "integer",
+          "description": "補正對應的舊版次",
+          "required": false,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "original_receipt_id",
+          "sql_type": "text",
+          "description": "補正所依原回執號",
+          "required": false,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (revision > 0)",
+        "CHECK (case_version > 0)",
+        "CHECK (document_sha256 ~ '^[0-9a-f]{64}$')",
+        "CHECK (evidence_count > 0)",
+        "CHECK ((correction_of IS NULL) = (original_receipt_id IS NULL))",
+        "CHECK (correction_of < revision)"
+      ],
+      "uniques": [
+        [
+          "case_id",
+          "revision",
+          "maker_id",
+          "document_sha256"
+        ],
+        [
+          "case_id",
+          "revision",
+          "evidence_count"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, case_id, revision)",
+        "FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, maker_id) REFERENCES core.actor (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, content_asset_id) REFERENCES core.object_asset (tenant_id, id)",
+        "CONSTRAINT filing_last_evidence FOREIGN KEY (tenant_id, case_id, revision, evidence_count) REFERENCES aml.filing_evidence (tenant_id, case_id, revision, position) DEFERRABLE INITIALLY DEFERRED",
+        "CONSTRAINT filing_correction_source FOREIGN KEY (tenant_id, case_id, correction_of, original_receipt_id) REFERENCES aml.filing_receipt (tenant_id, case_id, revision, receipt_id)"
+      ]
+    },
+    {
+      "name": "aml.filing_evidence",
+      "module": "M04",
+      "purpose": "有序原件版本與摘要",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "revision",
+          "sql_type": "integer",
+          "description": "同案申報版次",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "position",
+          "sql_type": "integer",
+          "description": "自 1 起的順序",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "evidence_count",
+          "sql_type": "integer",
+          "description": "封存時的證據總數",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "previous_position",
+          "sql_type": "integer",
+          "description": "GENERATED ALWAYS AS (NULLIF(position, 1) - 1) STORED",
+          "required": false,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "asset_id",
+          "sql_type": "uuid",
+          "description": "證據原件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "object_version",
+          "sql_type": "text",
+          "description": "原件不可變版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "sha256",
+          "sql_type": "char(64)",
+          "description": "證據原件摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (position BETWEEN 1 AND evidence_count)",
+        "CHECK (btrim(object_version) <> '')",
+        "CHECK (sha256 ~ '^[0-9a-f]{64}$')"
+      ],
+      "uniques": [
+        [
+          "case_id",
+          "revision",
+          "asset_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, case_id, revision, position)",
+        "FOREIGN KEY (tenant_id, case_id, revision, evidence_count) REFERENCES aml.filing_revision (tenant_id, case_id, revision, evidence_count)",
+        "FOREIGN KEY (tenant_id, case_id, revision, previous_position) REFERENCES aml.filing_evidence (tenant_id, case_id, revision, position)",
+        "FOREIGN KEY (tenant_id, case_id, asset_id) REFERENCES aml.case_evidence_link (tenant_id, case_id, evidence_asset_id)",
+        "FOREIGN KEY (tenant_id, asset_id) REFERENCES core.object_asset (tenant_id, id)"
+      ]
+    },
+    {
+      "name": "aml.filing_decision",
+      "module": "M04",
+      "purpose": "異人核定或退回依據",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "revision",
+          "sql_type": "integer",
+          "description": "同案申報版次",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "maker_id",
+          "sql_type": "uuid",
+          "description": "原稿製作者",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "document_sha256",
+          "sql_type": "char(64)",
+          "description": "核決所綁定的原稿摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "reviewer_id",
+          "sql_type": "uuid",
+          "description": "獨立覆核人",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "qualification_asset_id",
+          "sql_type": "uuid",
+          "description": "覆核當時資格證明",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "reason_asset_id",
+          "sql_type": "uuid",
+          "description": "核決或退回理由原件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "decision",
+          "sql_type": "text",
+          "description": "異人核決結果",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "decided_at",
+          "sql_type": "timestamptz",
+          "description": "核決時間",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_version",
+          "sql_type": "integer",
+          "description": "完成此動作的案件版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "decision_sha256",
+          "sql_type": "char(64)",
+          "description": "核決紀錄摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (document_sha256 ~ '^[0-9a-f]{64}$')",
+        "CHECK (reviewer_id <> maker_id)",
+        "CHECK (decision IN ('approve', 'return'))",
+        "CHECK (case_version > 0)",
+        "CHECK (decision_sha256 ~ '^[0-9a-f]{64}$')"
+      ],
+      "uniques": [
+        [
+          "case_id",
+          "revision",
+          "decision",
+          "decision_sha256",
+          "case_version"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, case_id, revision)",
+        "FOREIGN KEY (tenant_id, case_id, revision, maker_id, document_sha256) REFERENCES aml.filing_revision (tenant_id, case_id, revision, maker_id, document_sha256)",
+        "FOREIGN KEY (tenant_id, reviewer_id) REFERENCES core.actor (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, qualification_asset_id) REFERENCES core.object_asset (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, reason_asset_id) REFERENCES core.object_asset (tenant_id, id)"
+      ]
+    },
+    {
+      "name": "aml.filing_intent",
+      "module": "M04",
+      "purpose": "已核定版本的唯一提交意圖",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "submission_id",
+          "sql_type": "uuid",
+          "description": "首次提交識別碼，查回時沿用",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "revision",
+          "sql_type": "integer",
+          "description": "同案申報版次",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "provider",
+          "sql_type": "text",
+          "description": "原申報通路",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "approval_sha256",
+          "sql_type": "char(64)",
+          "description": "提交所依核准摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "decision",
+          "sql_type": "text",
+          "description": "異人核決結果",
+          "required": true,
+          "default": "'approve'",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "submitted_by",
+          "sql_type": "uuid",
+          "description": "提交人",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "submitted_at",
+          "sql_type": "timestamptz",
+          "description": "提交意圖建立時間",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "original_case_version",
+          "sql_type": "integer",
+          "description": "提交前的案件版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_version",
+          "sql_type": "integer",
+          "description": "完成此動作的案件版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "operation",
+          "sql_type": "text",
+          "description": "冪等操作名稱",
+          "required": true,
+          "default": "'command_aml_filing'",
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "key_sha256",
+          "sql_type": "char(64)",
+          "description": "原冪等鍵摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "request_sha256",
+          "sql_type": "char(64)",
+          "description": "原命令內容摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (btrim(provider) <> '')",
+        "CHECK (approval_sha256 ~ '^[0-9a-f]{64}$')",
+        "CHECK (decision = 'approve')",
+        "CHECK (original_case_version > 0)",
+        "CHECK (case_version = original_case_version + 1)",
+        "CHECK (operation = 'command_aml_filing')",
+        "CHECK (key_sha256 ~ '^[0-9a-f]{64}$')",
+        "CHECK (request_sha256 ~ '^[0-9a-f]{64}$')"
+      ],
+      "uniques": [
+        [
+          "case_id",
+          "revision"
+        ],
+        [
+          "submitted_by",
+          "operation",
+          "key_sha256"
+        ],
+        [
+          "submission_id",
+          "case_id",
+          "revision",
+          "provider",
+          "approval_sha256"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, submission_id)",
+        "FOREIGN KEY (tenant_id, submitted_by) REFERENCES core.actor (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, case_id, revision, decision, approval_sha256, original_case_version) REFERENCES aml.filing_decision (tenant_id, case_id, revision, decision, decision_sha256, case_version)"
+      ]
+    },
+    {
+      "name": "aml.filing_receipt",
+      "module": "M04",
+      "purpose": "原提交回執與受限原件",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "submission_id",
+          "sql_type": "uuid",
+          "description": "首次提交識別碼，查回時沿用",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "revision",
+          "sql_type": "integer",
+          "description": "同案申報版次",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "provider",
+          "sql_type": "text",
+          "description": "原申報通路",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "approval_sha256",
+          "sql_type": "char(64)",
+          "description": "提交所依核准摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "receipt_id",
+          "sql_type": "text",
+          "description": "通路回執號",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "outcome",
+          "sql_type": "text",
+          "description": "收件或要求補正",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "received_at",
+          "sql_type": "timestamptz",
+          "description": "收件時間",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_version",
+          "sql_type": "integer",
+          "description": "完成此動作的案件版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "receipt_asset_id",
+          "sql_type": "uuid",
+          "description": "回執原件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (btrim(provider) <> '')",
+        "CHECK (approval_sha256 ~ '^[0-9a-f]{64}$')",
+        "CHECK (btrim(receipt_id) <> '')",
+        "CHECK (outcome IN ('accepted', 'correction_required'))",
+        "CHECK (case_version > 0)"
+      ],
+      "uniques": [
+        [
+          "provider",
+          "receipt_id"
+        ],
+        [
+          "case_id",
+          "revision",
+          "receipt_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, submission_id)",
+        "FOREIGN KEY (tenant_id, receipt_asset_id) REFERENCES core.object_asset (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, submission_id, case_id, revision, provider, approval_sha256) REFERENCES aml.filing_intent (tenant_id, submission_id, case_id, revision, provider, approval_sha256)"
+      ]
+    },
+    {
+      "name": "aml.automation_run",
+      "module": "M04",
+      "purpose": "未核定摘要與輸入依據",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "租戶內識別碼",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "case_id",
+          "sql_type": "uuid",
+          "description": "所屬受限案件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "capability",
+          "sql_type": "text",
+          "description": "限案件摘要用途",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "model_version",
+          "sql_type": "text",
+          "description": "模型版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "prompt_version",
+          "sql_type": "text",
+          "description": "提示版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "ruleset_version",
+          "sql_type": "text",
+          "description": "規則版本",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "source_refs",
+          "sql_type": "jsonb",
+          "description": "產稿時使用的案件證據識別碼清單",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "input_sha256",
+          "sql_type": "char(64)",
+          "description": "證據清單摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "draft_asset_id",
+          "sql_type": "uuid",
+          "description": "未核定草稿原件",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "status",
+          "sql_type": "text",
+          "description": "限未受信任草稿",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "created_at",
+          "sql_type": "timestamptz",
+          "description": "建立時間",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (capability = 'aml_case_summary')",
+        "CHECK (jsonb_typeof(source_refs) = 'array')",
+        "CHECK (input_sha256 ~ '^[0-9a-f]{64}$')",
+        "CHECK (status = 'untrusted_draft')"
+      ],
+      "uniques": [],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, case_id) REFERENCES aml.case_file (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, draft_asset_id) REFERENCES core.object_asset (tenant_id, id)"
+      ]
+    },
+    {
+      "name": "aml.audit_link",
+      "module": "M04",
+      "purpose": "同租戶 M04 稽核順序與摘要",
+      "retention": "aml",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "id",
+          "sql_type": "uuid",
+          "description": "租戶內識別碼",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "position",
+          "sql_type": "bigint",
+          "description": "自 1 起的順序",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        },
+        {
+          "name": "event_hash",
+          "sql_type": "char(64)",
+          "description": "含上一筆摘要的稽核紀錄摘要",
+          "required": true,
+          "default": null,
+          "classification": "restricted_aml"
+        }
+      ],
+      "checks": [
+        "CHECK (position > 0)",
+        "CHECK (event_hash ~ '^[0-9a-f]{64}$')"
+      ],
+      "uniques": [
+        [
+          "position"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, id) REFERENCES core.audit_event (tenant_id, id)"
+      ]
     }
   ]
 }
