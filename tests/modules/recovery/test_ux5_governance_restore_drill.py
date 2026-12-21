@@ -1,6 +1,9 @@
 """UC-21-G governance. Archive checks run offline. Only the hosted job may run PG."""
 from hashlib import sha256
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -98,3 +101,85 @@ def test_unsafe_environment_fails_before_initdb(monkeypatch, key):
     monkeypatch.setattr(governance.fixtures, "binaries", lambda: pytest.fail("PG discovery"))
     with pytest.raises(drill.DrillError, match="unsafe_environment"):
         drill.run_drill(source="governance")
+
+
+@pytest.fixture
+def hosted(monkeypatch):
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        pytest.skip("PostgreSQL drill requires the authorized hosted module job")
+    assert governance.hosted(), "governance drill needs the hosted contracts-and-documentation job"
+    # No inherited libpq connection configuration, even on hosted runners.
+    for key in list(os.environ):
+        if key.startswith("PG"):
+            monkeypatch.delenv(key)
+
+
+def test_hosted_cli_backup_restore_rebuild_and_replay(hosted, tmp_path, capsys):
+    sentinel = tmp_path / "untouched"
+    sentinel.write_bytes(b"synthetic sentinel")
+    run = subprocess.run(
+        [sys.executable, "-B", drill.__file__, "--source", "governance"],
+        cwd=tmp_path, env=dict(os.environ, LONGHAO_TEST_DATABASE_URL="private-value",
+                              LONGHAO_DECISION_SQLITE_PATH=str(sentinel), LONGHAO_SYNTHETIC_PEOPLE_DB=str(sentinel)),
+        text=True, capture_output=True, timeout=180,
+    )
+    assert "private-value" not in run.stdout + run.stderr
+    assert run.returncode == 0, run.stdout
+    report = json.loads(run.stdout)
+    assert report["status"] == "passed" and report["source"] == "governance"
+    assert report["postgres_version"] >= 160000 and "proposal-only" in report["scope"]
+    assert set(report["backup"]["sha256"]) == {"governance.dump", "controls.json"}
+    before = report["before"]
+    assert before == report["restored"] == report["after_replay"]
+    assert before["counts"] == {
+        "tenant": 2, "actor": 6, "governance_revision": 4,
+        "idempotency_record": 4, "audit_event": 4, "outbox": 4,
+    }
+    assert set(before["sha256"]) == set(before["counts"])
+    assert before["versions"] == {"security_incident": 1, "privacy_request": 2, "vendor_engagement": 1}
+    assert report["replayed_receipts"] == 4 and report["source_unchanged"]
+    assert report["cross_tenant_reads"] == {kind: 403 for kind in before["versions"]}
+    assert before["fake_calls"] == {
+        "incident_external": 0, "vendor_external": 0, "incident_lookup": 0, "privacy_lookup": 0, "vendor_lookup": 0,
+    }
+    assert report["backup_ms"] > 0 and report["restore_and_verify_ms"] > 0
+    assert list(tmp_path.iterdir()) == [sentinel] and sentinel.read_bytes() == b"synthetic sentinel"
+    with capsys.disabled():
+        print("OPS-23 hosted governance restore", json.dumps(report, sort_keys=True))
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("missing-db", "missing:governance.dump"), ("corrupt-db", "corrupt:governance.dump"),
+    ("missing-evidence", "missing:controls.json"), ("corrupt-evidence", "corrupt:controls.json"),
+    ("incompatible-version", "incompatible_version"), ("restore-failed", "pg_restore_failed"),
+])
+def test_hosted_rejected_images_leave_source_intact(hosted, fault, reason, monkeypatch, capsys):
+    records, storage, tool = governance._records, governance._Cluster.storage, governance._Cluster.tool
+    snapshots, databases, tools = [], [], []
+
+    def observe(db, cases):
+        assert db.info.dbname == "ops_source"
+        snapshot = records(db, cases)
+        snapshots.append(snapshot)
+        return snapshot
+
+    def application(cluster, database):
+        databases.append(database)
+        return storage(cluster, database)
+
+    def capture(cluster, name, *args, **kwargs):
+        tools.append(name)
+        return tool(cluster, name, *args, **kwargs)
+
+    monkeypatch.setattr(governance, "_records", observe)
+    monkeypatch.setattr(governance._Cluster, "storage", application)
+    monkeypatch.setattr(governance._Cluster, "tool", capture)
+    assert drill.main(["--source", "governance", "--fault", fault]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "failed" and report["reason"] == reason
+    assert len(snapshots) == 2 and snapshots[0] == snapshots[1]
+    assert databases == ["ops_source"]
+    assert tools.count("pg_dump") == 1 and tools.count("pg_restore") == int(fault == "restore-failed")
+    assert tools[-1] == "pg_ctl"
+    with capsys.disabled():
+        print(f"OPS-23 {fault} rejected={reason} source unchanged", snapshots[1]["counts"])
