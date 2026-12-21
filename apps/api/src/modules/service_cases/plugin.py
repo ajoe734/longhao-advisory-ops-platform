@@ -95,7 +95,9 @@ def register(runtime: Any) -> None:
     annual_source = getattr(runtime, "annual_review_source", None)
     if annual_source is None and world is not None and env in {"development", "test"}:
         annual_source = SyntheticAnnualReviewSource(world)
-    finance_costs = SyntheticFinanceCosts(environment=env) if world is not None else None
+    finance_costs = getattr(runtime, "finance_costs", None)
+    if finance_costs is None and world is not None and env in {"development", "test"}:
+        finance_costs = SyntheticFinanceCosts(environment=env)
     qualifications = FakeServiceQualifications()
     if world is not None:
         until = datetime.now(timezone.utc) + timedelta(days=30)
@@ -135,7 +137,7 @@ def register(runtime: Any) -> None:
             channel_bindings=channel_bindings,
             integration_keys=integration_keys,
             service_qualifications=qualifications,
-            finance_costs=finance_costs,
+            finance_costs=service.finance_costs,
         )
         from workers.tasks.service_cases.tasks import LocalMessagingProvider, ResponseDispatchSender, SuppressionJobRunner
 
