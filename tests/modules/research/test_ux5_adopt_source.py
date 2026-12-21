@@ -4,7 +4,10 @@ from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
-from qa.test_ux_v4_research import auth, decision_mock, iso, make_case, platform, review, utc_now, workspace
+from qa.test_ux_v4_research import (
+    PERSONAS_BY_KEY, QualifiedCredential, Seeder, auth, decision_mock, iso, make_case, platform,
+    provision_signer_eligibility, review, utc_now, workspace,
+)
 
 
 def adoption(snapshot):
@@ -180,16 +183,31 @@ def test_adopted_source_still_needs_exact_reviews_and_signing_authority(platform
     formal = approve(formal).json()["versions"][0]
     frozen = freeze(formal)
     assert frozen.status_code == 200, frozen.text
-    for confirmed, status in ((False, 422), (True, 403)):
-        denied = client.post(f"/api/v1/report-versions/{formal['id']}/signature", headers={
-            **auth("analyst-signer"), "If-Match": frozen.headers["etag"], "Idempotency-Key": f"sign-{confirmed}",
+    credential = str(uuid4())
+
+    def sign(confirmed, key):
+        return client.post(f"/api/v1/report-versions/{formal['id']}/signature", headers={
+            **auth("analyst-signer"), "If-Match": frozen.headers["etag"], "Idempotency-Key": key,
         }, json={
             "report_content_sha256": formal["report_content_sha256"],
-            "bundle_manifest_sha256": formal["bundle_manifest_sha256"], "credential_id": str(uuid4()),
+            "bundle_manifest_sha256": formal["bundle_manifest_sha256"], "credential_id": credential,
             "required_review_ids": [row["id"] for row in formal["reviews"]], "signing_intent_confirmed": confirmed,
         })
-        assert denied.status_code == status, denied.text
+
+    denied = sign(True, "missing-qualification")
+    assert denied.status_code == 403 and denied.json()["code"] == "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING"
+    signer = str(PERSONAS_BY_KEY["analyst-signer"].id)
+    world.service("M07", "qualifications").register(
+        world.tenant_id, signer, credential,
+        QualifiedCredential(credential, signer, "analyst_report", utc_now() + timedelta(days=30), f"subject:{signer}"),
+    )
+    provision_signer_eligibility(Seeder(client, world), credential)
+    unconfirmed = sign(False, "missing-intent")
+    assert unconfirmed.status_code == 422, unconfirmed.text
     assert not world.modules["M07"].repository.snapshot().signature_requests
+    accepted = sign(True, "explicit-signing-intent")
+    assert accepted.status_code == 202, accepted.text
+    assert len(world.modules["M07"].repository.snapshot().signature_requests) == 1
     assert not world.modules["M08"].repository.snapshot().publications
 
 
