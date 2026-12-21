@@ -1,0 +1,301 @@
+Base-commit: 593d15abe76e1d1dad681184af57789ed136bd7f
+diff --git a/apps/admin/src/features/crm/OpportunityDetail.tsx b/apps/admin/src/features/crm/OpportunityDetail.tsx
+index 18e76d714f4cf29a1ee6e83e8f7b92eca89646d2..82ba66389a63d7edfb38361c2204416718f76498 100644
+--- a/apps/admin/src/features/crm/OpportunityDetail.tsx
++++ b/apps/admin/src/features/crm/OpportunityDetail.tsx
+@@ -1,3 +1,3 @@
+-import { useState } from "react";
++import { usePendingActions } from "./usePendingActions";
+ import type {
+   Conversion,
+@@ -45,5 +45,7 @@ export function OpportunityDetail({
+   onDecideConversion: (body: ConversionDecision) => Promise<void>;
+ }) {
+-  const [busy, setBusy] = useState<string | null>(null);
++  const { run: withBusy, pending } = usePendingActions(
++    "value" in state && state.value ? JSON.stringify([state.value.tenant_id, state.value.id]) : state.kind,
++  );
+ 
+   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入業務機會…</p></main>;
+@@ -56,13 +58,4 @@ export function OpportunityDetail({
+   const isTerminal = opportunity.state === "converted" || opportunity.state === "lost";
+ 
+-  async function withBusy(key: string, action: () => Promise<void>) {
+-    setBusy(key);
+-    try {
+-      await action();
+-    } finally {
+-      setBusy(null);
+-    }
+-  }
+-
+   return (
+     <main className="m10-stack">
+@@ -133,5 +126,5 @@ export function OpportunityDetail({
+               </select>
+             </label>
+-            <button type="submit" disabled={busy === "activity"}>{busy === "activity" ? "送出中…" : "記錄活動"}</button>
++            <button type="submit" disabled={pending("activity")}>{pending("activity") ? "送出中…" : "記錄活動"}</button>
+           </form>
+         )}
+@@ -174,5 +167,5 @@ export function OpportunityDetail({
+             <label>原因代碼 <input name="reason_code" required maxLength={80} /></label>
+             <label>備註 <textarea name="note" maxLength={2000} /></label>
+-            <button type="submit" disabled={busy === "next_action"}>{busy === "next_action" ? "送出中…" : "指定下一步"}</button>
++            <button type="submit" disabled={pending("next_action")}>{pending("next_action") ? "送出中…" : "指定下一步"}</button>
+           </form>
+         )}
+@@ -216,5 +209,5 @@ export function OpportunityDetail({
+             <label>認領業務 actor id <input name="claimed_salesperson_id" required /></label>
+             <label>原因代碼 <input name="reason_code" required maxLength={80} /></label>
+-            <button type="submit" disabled={busy === "claim"}>{busy === "claim" ? "送出中…" : "提出認領"}</button>
++            <button type="submit" disabled={pending("claim")}>{pending("claim") ? "送出中…" : "提出認領"}</button>
+           </form>
+         )}
+@@ -257,5 +250,5 @@ export function OpportunityDetail({
+               <label>因果證據 asset id <input name="causality_evidence_asset_id" required /></label>
+               <label>原因代碼 <input name="reason_code" required maxLength={80} /></label>
+-              <button type="submit" disabled={busy === "decide"}>{busy === "decide" ? "送出中…" : "送出裁定"}</button>
++              <button type="submit" disabled={pending("decide")}>{pending("decide") ? "送出中…" : "送出裁定"}</button>
+             </form>
+           )}
+diff --git a/apps/admin/src/features/crm/SalesWorkbench.tsx b/apps/admin/src/features/crm/SalesWorkbench.tsx
+index efa171a59645813bf180c8282309209b30ec18b2..82e09a7751a5d87b7065ea5e42d2b5c3cd79eb63 100644
+--- a/apps/admin/src/features/crm/SalesWorkbench.tsx
++++ b/apps/admin/src/features/crm/SalesWorkbench.tsx
+@@ -1,3 +1,3 @@
+-import { useState } from "react";
++import { usePendingActions } from "./usePendingActions";
+ import type { CrmWorkItem, NextActionRequest, Page, ViewState } from "./types";
+ import { isAllowed, newIdempotencyKey } from "./viewState";
+@@ -39,5 +39,5 @@ export function SalesWorkbench({
+   onAssign: (item: CrmWorkItem, body: NextActionRequest) => Promise<void>;
+ }) {
+-  const [pendingId, setPendingId] = useState<string | null>(null);
++  const { run, pending } = usePendingActions(currentActorId);
+ 
+   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入業務今日工作台…</p></main>;
+@@ -49,8 +49,9 @@ export function SalesWorkbench({
+   const page = state.value;
+ 
+-  async function claim(item: CrmWorkItem) {
+-    setPendingId(item.id);
+-    try {
+-      await onAssign(item, {
++  const rowKey = (item: CrmWorkItem) => JSON.stringify([item.tenant_id, item.id]);
++  function claim(item: CrmWorkItem) {
++    if (!currentActorId || !item.opportunity_id || !isAllowed(item.allowed_actions, "set_next_action")) return;
++    return run(rowKey(item), () =>
++      onAssign(item, {
+         // An unassigned item ("認領") is claimed by the current actor, not
+         // sent as an empty string -- owner_id must be a UUID (422 otherwise).
+@@ -59,8 +60,6 @@ export function SalesWorkbench({
+         due_at: item.due_at,
+         reason_code: "claimed_from_workbench",
+-      });
+-    } finally {
+-      setPendingId(null);
+-    }
++      })
++    );
+   }
+ 
+@@ -100,6 +99,7 @@ export function SalesWorkbench({
+                 // rule-generated work item with no linked opportunity
+                 // (opportunity_id is null) has no path to call it through.
+-                const hasOpportunity = item.opportunity_id !== null;
+-                const canAssign = hasOpportunity && isAllowed(item.allowed_actions, "set_next_action");
++                const hasOpportunity = Boolean(item.opportunity_id);
++                const waiting = pending(rowKey(item));
++                const canAssign = Boolean(currentActorId) && hasOpportunity && isAllowed(item.allowed_actions, "set_next_action");
+                 return (
+                   <tr key={item.id}>
+@@ -118,5 +118,5 @@ export function SalesWorkbench({
+                     <td>
+                       <button
+-                        disabled={!canAssign || pendingId === item.id}
++                        disabled={!canAssign || waiting}
+                         title={
+                           !hasOpportunity
+@@ -128,5 +128,5 @@ export function SalesWorkbench({
+                         onClick={() => claim(item)}
+                       >
+-                        {pendingId === item.id ? "處理中…" : item.owner_id ? "更新下一步" : "認領"}
++                        {waiting ? "處理中…" : item.owner_id ? "更新下一步" : "認領"}
+                       </button>
+                     </td>
+diff --git a/apps/admin/src/features/crm/usePendingActions.ts b/apps/admin/src/features/crm/usePendingActions.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8146a0b39417ba85f2e9c979ebc1fba4cde5a31
+--- /dev/null
++++ b/apps/admin/src/features/crm/usePendingActions.ts
+@@ -0,0 +1,29 @@
++import { useLayoutEffect, useMemo, useState } from "react";
++
++// The event handler must reserve synchronously, before React commits disabled.
++export function usePendingActions(scope: string) {
++  const session = useMemo(() => ({ locks: new Map<string, symbol>(), active: false }), [scope]);
++  const { locks } = session;
++  const [snapshot, setSnapshot] = useState(() => ({ locks, keys: new Set<string>() }));
++  useLayoutEffect(() => {
++    session.active = true;
++    return () => { session.active = false; };
++  }, [session]);
++
++  async function run(key: string, action: () => Promise<void>) {
++    if (!session.active || locks.has(key)) return;
++    const token = Symbol();
++    locks.set(key, token);
++    setSnapshot({ locks, keys: new Set(locks.keys()) });
++    try {
++      await action();
++    } finally {
++      if (locks.get(key) === token) {
++        locks.delete(key);
++        if (session.active) setSnapshot({ locks, keys: new Set(locks.keys()) });
++      }
++    }
++  }
++
++  return { run, pending: (key: string) => snapshot.locks === locks && snapshot.keys.has(key) };
++}
+diff --git a/apps/admin/src/screens/operations.tsx b/apps/admin/src/screens/operations.tsx
+index 5cdf4cc8314e3ba6253aa43da75cc66b51eb657c..5d102884c037ca36acf45917b4fba7045feded14 100644
+--- a/apps/admin/src/screens/operations.tsx
++++ b/apps/admin/src/screens/operations.tsx
+@@ -48,8 +48,31 @@ async function loadWorklist(api: FetchM10Api, target: string | null, signal: Abo
+ }
+ 
+-export function WorklistScreen({ fetcher, identity, search }: ScreenProps) {
++function salesScope(identity: DevIdentity | null, target: string | null) {
++  return JSON.stringify([identity?.key, identity?.actor_id, identity?.roles, target]);
++}
++
++// Invalidate continuations at commit, including a GET awaiting its ETag.
++function useSalesSession(api: FetchM10Api) {
++  const session = useMemo(() => ({ active: false }), [api]);
++  useLayoutEffect(() => {
++    session.active = true;
++    return () => { session.active = false; };
++  }, [session]);
++  return session;
++}
++
++export function WorklistScreen(props: ScreenProps) {
++  const target = new URLSearchParams(props.search).get("item");
++  const [generation, setGeneration] = useState(0);
++  return <WorklistSession key={salesScope(props.identity, target) + generation} {...props}
++    target={target} restart={() => setGeneration(value => value + 1)} />;
++}
++
++function WorklistSession({ fetcher, identity, target, restart }: ScreenProps & {
++  target: string | null; restart: () => void;
++}) {
+   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
+-  const [error, setError] = useState<string | null>(null);
+-  const target = new URLSearchParams(search).get("item");
++  const [errors, setErrors] = useState<Record<string, string>>({});
++  const session = useSalesSession(api);
+   const [state, setState] = useState<M10View<M10Page<CrmWorkItem>>>({ kind: "loading" });
+   const [revision, setRevision] = useState(0);
+@@ -64,36 +87,53 @@ export function WorklistScreen({ fetcher, identity, search }: ScreenProps) {
+   }, [api, target, revision]);
+   const assign = async (item: CrmWorkItem, body: NextActionRequest) => {
++    const opportunityId = item.opportunity_id;
++    if (!session.active || !identity?.actor_id || !opportunityId || !item.allowed_actions.includes("set_next_action")) return;
+     try {
+-      const opportunityId = (item as unknown as { opportunity_id: string }).opportunity_id;
+       const current = await api.getOpportunity(opportunityId);
++      if (!session.active) return;
++      if (!current.value.allowed_actions.includes("set_next_action")) throw new Error("目前狀態或角色不允許指派下一步");
++      if (!current.etag) throw new Error("缺少業務機會版本");
+       await api.setNextAction(opportunityId, current.etag, body, idempotencyKey("set_next_action"));
+-      setError(null);
+-      reload();
+-    } catch (failure) { setError(describe(failure)); throw failure; }
++      if (!session.active) return;
++      setErrors(previous => {
++        const next = { ...previous };
++        delete next[item.id];
++        return next;
++      });
++      reload(); // Refresh rows without replacing sibling locks.
++    } catch (failure) {
++      if (session.active) setErrors(previous => ({ ...previous, [item.id]: describe(failure) }));
++    }
+   };
+   const showSource = identity?.roles.some((role) => role === "sales" || role === "sales_supervisor");
+   return <>{showSource && <SourceWorkbench fetcher={fetcher} actorId={identity?.actor_id ?? ""} />}
+-    <ActionError error={error} /><SalesWorkbench state={state} currentActorId={identity?.actor_id ?? ""} onReload={reload} onAssign={assign} /></>;
++    {Object.entries(errors).map(([id, message]) => <ActionError key={id} error={message} />)}
++    {Object.keys(errors).length > 0 && <button onClick={restart}>重載並比較</button>}
++    <SalesWorkbench state={state} currentActorId={identity?.actor_id ?? ""} onReload={restart} onAssign={assign} /></>;
+ }
+ 
+-export function OpportunityScreen({ path, template, fetcher }: ScreenProps) {
++export function OpportunityScreen({ path, template, fetcher, identity }: ScreenProps) {
++  const [generation, setGeneration] = useState(0);
+   const id = routeParam(path, template);
+   if (!id) return <IdLookup label="業務機會 ID" base="/crm/opportunities" hint="也可以從業務機會中心開啟。" />;
+-  return <OpportunityRoute id={id} fetcher={fetcher} />;
++  if (!identity?.actor_id) return <p role="alert">請選擇工作身分</p>;
++  return <OpportunityRoute key={salesScope(identity, id) + generation} id={id} fetcher={fetcher}
++    restart={() => setGeneration(value => value + 1)} />;
+ }
+ 
+-function OpportunityRoute({ id, fetcher }: { id: string; fetcher: typeof fetch }) {
++function OpportunityRoute({ id, fetcher, restart }: { id: string; fetcher: typeof fetch; restart: () => void }) {
+   const path = `/crm/opportunities/${encodeURIComponent(id)}/source-case`;
+   const { result, reload } = useSourceQuery<SourceCase>(fetcher, path);
+   if (result.state === "loading") return <p role="status">載入業務機會中…</p>;
+   if (result.state === "error") {
+-    if (result.error instanceof M10ApiError && result.error.problem.status === 404) return <OpportunityForms id={id} fetcher={fetcher} />;
++    if (result.error instanceof M10ApiError && result.error.problem.status === 404) return <OpportunityForms restart={restart} id={id} fetcher={fetcher} />;
+     return <SourceError error={result.error} reload={reload} />;
+   }
+   return <><SourceCasePanel entry={result.data} fetcher={fetcher} reload={reload} />
+-    <OpportunityForms id={id} fetcher={fetcher} source={result.data} refreshSource={reload} /></>;
++    <OpportunityForms restart={restart} id={id} fetcher={fetcher} source={result.data} refreshSource={reload} /></>;
+ }
+ 
+-function OpportunityForms({ id, fetcher, source, refreshSource }: {
++function OpportunityForms({ id, fetcher, source, refreshSource, restart }: {
++  restart: () => void;
+   id: string; fetcher: typeof fetch; source?: SourceCase; refreshSource?: () => void;
+ }) {
+@@ -106,19 +146,28 @@ function OpportunityForms({ id, fetcher, source, refreshSource }: {
+     { kind: "loading" }, [api, id, source],
+   );
++  const session = useSalesSession(api);
+   async function submit(run: () => Promise<unknown>) {
++    if (!session.active) return;
+     try {
+       await run();
++      if (!session.active) return;
+       setError(null);
+       (refreshSource ?? reload)();
+-    } catch (failure) { setError(describe(failure)); }
++    } catch (failure) {
++      if (session.active) setError(describe(failure));
++    }
+   }
+-  const withEtag = (run: (etag: string) => Promise<unknown>) => submit(async () => {
+-    const etag = source ? etagOf(source.opportunity) : (await api.getOpportunity(id)).etag;
+-    await run(etag);
++  const withEtag = (run: (etag: string) => Promise<unknown>, action?: string) => submit(async () => {
++    const current = source ? { value: source.opportunity, etag: etagOf(source.opportunity) } : await api.getOpportunity(id);
++    if (!session.active) return;
++    if (action && !current.value.allowed_actions.includes(action)) throw new Error("目前狀態或角色不允許指定下一步");
++    if (!current.etag) throw new Error("缺少業務機會版本");
++    await run(current.etag);
+   });
+-  return <><ActionError error={error} /><OpportunityDetail state={state} conversion={source?.conversion ?? null}
+-    closeLabel={source ? "本次商機已結束" : undefined} onReload={refreshSource ?? reload}
++  return <><ActionError error={error} />{error && <button onClick={restart}>重載並比較</button>}
++    <OpportunityDetail state={state} conversion={source?.conversion ?? null}
++    closeLabel={source ? "本次商機已結束" : undefined} onReload={restart}
+     onRecordActivity={(body) => withEtag((etag) => api.recordSalesActivity(id, etag, body, idempotencyKey("record_sales_activity")))}
+-    onSetNextAction={(body) => withEtag((etag) => api.setNextAction(id, etag, body, idempotencyKey("set_next_action")))}
++    onSetNextAction={(body) => withEtag((etag) => api.setNextAction(id, etag, body, idempotencyKey("set_next_action")), "set_next_action")}
+     onClaimConversion={(body) => withEtag((etag) => api.claimConversion(id, etag, body, idempotencyKey("claim_conversion")))}
+     onDecideConversion={async (body) => {
