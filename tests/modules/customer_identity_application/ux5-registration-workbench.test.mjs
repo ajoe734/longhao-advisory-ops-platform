@@ -65,7 +65,7 @@ function login(t, actor = operator, path = "/work", overrides = {}) {
     if (url === work) return Response.json(overrides.work ?? data.work);
     if (url === card) return overrides.card?.() ?? json(data.context);
     if (url === read) return overrides.detail?.(key) ?? json(data.detail);
-    if (url.startsWith(list + "?")) return overrides.page?.(url) ?? Response.json(data.page);
+    if (url === list || url.startsWith(list + "?")) return overrides.page?.(url) ?? Response.json(data.page);
     unexpected.push(url);
     return problem(404);
   };
@@ -113,3 +113,169 @@ for (const actor of Object.keys(records)) {
     assert.deepEqual(ui.writes, []);
   });
 }
+
+const queuePath = "/customers/" + customer + "?registrations";
+const pageWith = (changes, next_cursor = null) => Response.json({
+  ...original.page, next_cursor, items: [{ ...original.page.items[0], ...changes }],
+});
+const newer = { ...original.detail, version: 2, event_version: 2, answers_version: "Q-02", answer_sha256: "b".repeat(64) };
+
+test("global queue restores filter and focus through a fresh GET, selecting the exact customer", async t => {
+  const ui = login(t, operator, "/customers?registrations");
+  await ui.until(() => ui.find("tbody tr button"));
+  ui.change(ui.find("select[name=state]"), "validated");
+  await ui.until(() => ui.reads.length === 2 && ui.find("tbody tr button"));
+  ui.find("tbody tr button").click();
+  await ui.until(() => ui.text().includes(digest));
+  ui.button("返回收件清單").click();
+  await ui.until(() => ui.find("tbody tr button"));
+  assert.equal(ui.find("select[name=state]").value, "validated");
+  assert.equal(ui.window.document.activeElement, ui.find("tbody tr button"));
+  assert.deepEqual(ui.reads.map(r => r.url), [list, list + "?state=validated", card, read, list + "?state=validated"]);
+  assert.deepEqual(ui.writes, []);
+});
+
+test("scoped queue discards changed page and cursor, 503 retries first, 403 erases rows", async t => {
+  const pages = [pageWith({}, "opaque"), problem(409), problem(503), pageWith({}), problem(403)];
+  const ui = login(t, operator, queuePath, { page: () => pages.shift() });
+  await ui.until(() => ui.button("下一頁"));
+  ui.button("下一頁").click();
+  await ui.until(() => ui.find('[data-state="failed"]'));
+  assert.match(ui.text(), /捨棄舊分頁.*ref-503/s);
+  assert.ok(!ui.text().includes(id) && !ui.find('[data-state="empty"]'));
+  ui.button("重新載入").click();
+  await ui.until(() => ui.find("tbody tr button"));
+  ui.button("更新清單").click();
+  await ui.until(() => ui.find('[data-state="denied"]'));
+  assert.ok(!ui.text().includes(id) && !ui.button("開啟收件"));
+  assert.deepEqual(ui.reads.map(r => r.url), [card, scoped, scoped + "&cursor=opaque", scoped, scoped, scoped]);
+  assert.deepEqual(ui.writes, []);
+});
+
+for (const [name, path, overrides, expectedReads] of [
+  ["different customer in 360", link, { card: () => json({ ...original.context,
+    customer: { ...original.context.customer, id: other } }) }, [card]],
+  ["foreign queue row", queuePath, { page: () => pageWith({ customer_id: other }) }, [card, scoped]],
+  ...["id", "customer_id", "tenant_id"].map(field => [
+    "mismatched receipt " + field, link, { detail: () => json({ ...original.detail, [field]: other }) }, [card, read],
+  ]),
+  ["foreign correction", link, { detail: () => {
+    const data = structuredClone(original.recovered);
+    data.open_corrections[0].request.registration_id = other;
+    return json(data);
+  } }, [card, read]],
+]) {
+  test(name + " cannot open evidence or cause a write", async t => {
+    const ui = login(t, operator, path, overrides);
+    await ui.until(() => ui.find('[data-state="denied"]'));
+    assert.ok(!ui.text().includes(digest) && !ui.text().includes(other) && !ui.text().includes(original.body.reason_code));
+    assert.ok(!ui.button("提出更正要求") && !ui.button("開啟收件"));
+    assert.deepEqual(ui.reads.map(r => r.url), expectedReads);
+    assert.deepEqual(ui.writes, []);
+  });
+}
+
+test("duplicate version fails closed before detail, stale deep link needs fresh selection", async t => {
+  const ui = login(t, operator, link + "&version=2", { detail: () => json(newer), page: () => pageWith(newer) });
+  await ui.until(() => ui.find('[data-state="failed"]'));
+  assert.deepEqual(ui.reads.map(r => r.url), [card]);
+  ui.window.location.hash = link;
+  await ui.until(() => ui.find('[data-state="changed"]'));
+  assert.ok(!ui.button("提出更正要求") && !ui.text().includes(newer.answer_sha256));
+  ui.button("查看本戶收件清單").click();
+  await ui.until(() => ui.find("tbody tr button"));
+  ui.find("tbody tr button").click();
+  await ui.until(() => ui.button("提出更正要求"));
+  assert.ok(ui.text().includes(newer.answer_sha256));
+  assert.ok(ui.window.location.hash.endsWith("&version=2"));
+  assert.deepEqual(ui.writes, []);
+});
+
+test("switch during detail load ignores the previous operator's late notification", async t => {
+  const late = Promise.withResolvers();
+  const ui = login(t, operator, link, {
+    detail: key => key === operator ? late.promise : json(records["internal-auditor"].detail),
+  });
+  await ui.until(() => ui.reads.some(r => r.url === read));
+  ui.change(ui.find(".identity select"), "internal-auditor");
+  await ui.until(() => ui.text().includes(digest));
+  late.resolve(json(original.recovered));
+  await delay(40);
+  assert.ok(!ui.text().includes(original.body.reason_code) && !ui.button("提出更正要求"));
+  assert.equal(ui.reads.at(-1).key, "internal-auditor");
+  assert.deepEqual(ui.writes, []);
+});
+
+async function send(ui) {
+  ui.button("提出更正要求").click();
+  await ui.until(() => ui.find("dialog[open]"));
+  ui.find('input[value="answers_version"]').click();
+  ui.change(ui.find('input[name="reason_code"]'), original.body.reason_code);
+  await ui.until(() => ui.text().includes(original.body.reason_code));
+  const button = ui.button("送出更正要求");
+  button.click();
+  button.click();
+}
+
+test("work selection cannot send an old draft on a newer preflight version", async t => {
+  const source = {};
+  const ui = login(t, operator, "/work", source);
+  await ui.open();
+  source.detail = () => json(newer);
+  await send(ui);
+  await ui.until(() => ui.find('[data-state="changed"]'));
+  ui.button("比較差異").click();
+  await ui.until(() => ui.button("核對新版"));
+  assert.ok(ui.text().includes(original.body.reason_code) && ui.text().includes(newer.answer_sha256));
+  ui.button("核對新版").click();
+  await ui.until(() => ui.button("提出更正要求"));
+  assert.equal(ui.find('input[name="reason_code"]').value, "");
+  assert.equal(ui.find('input[value="answers_version"]').checked, false);
+  assert.deepEqual(ui.writes, []);
+});
+
+test("technical failure stays read-only, recovery reads the same receipt and compares versions", async t => {
+  const source = { detail: () => json({ ...original.detail, state: "sync_failed", submission_state: "sync_failed" }) };
+  const ui = login(t, operator, link, source);
+  await ui.until(() => ui.find('[data-state="returned"]'));
+  assert.match(ui.text(), /資訊維運.*請勿要求客戶重送/s);
+  assert.ok(!ui.button("提出更正要求") && !ui.find('input[type="file"]'));
+  source.detail = () => problem(503);
+  ui.button("查來源證據").click();
+  await ui.until(() => ui.find('[data-state="failed"]'));
+  assert.ok(!ui.text().includes(digest) && !ui.button("提出更正要求"));
+  source.detail = () => json(newer);
+  ui.button("重新載入").click();
+  await ui.until(() => ui.find('[data-state="changed"]'));
+  assert.deepEqual(ui.reads.map(r => r.url), [card, read, read, read]);
+  assert.deepEqual(ui.writes, []);
+});
+
+test("lost correction response, restart and provider receipt lookup never resend", async t => {
+  const source = { post: () => { throw new TypeError("lost reply"); } };
+  const ui = login(t, operator, "/work", source);
+  await ui.open();
+  await send(ui);
+  await ui.until(() => ui.find('[data-state="unknown"]'));
+  const [sent] = ui.writes;
+  assert.equal(sent.url, read + "/correction-requests");
+  assert.equal(sent.method, "POST");
+  assert.equal(sent.headers.get("If-Match"), '"1"');
+  assert.ok(sent.headers.get("Idempotency-Key"));
+  assert.deepEqual(JSON.parse(sent.body), original.body);
+  assert.ok(!ui.button("提出更正要求"));
+  source.detail = () => problem(503);
+  ui.button("查詢原筆").click();
+  await ui.until(() => ui.find('[data-state="failed"]'));
+  assert.equal(ui.writes.length, 1);
+  ui.window.close();
+  const fresh = login(t, operator, "/work", { work: original.reopened, detail: () => json(original.recovered) });
+  await fresh.open();
+  const request = original.recovered.open_corrections[0].request;
+  assert.ok(fresh.text().includes(request.id) && fresh.text().includes(request.provider_reference));
+  assert.ok(!fresh.button("提出更正要求"));
+  fresh.button("查詢原筆").click();
+  await fresh.until(() => fresh.reads.length === 4 && fresh.text().includes(request.provider_reference));
+  assert.deepEqual(fresh.reads.map(r => r.url), [work, card, read, read]);
+  assert.deepEqual(fresh.writes, []);
+});

@@ -16,15 +16,15 @@ import { ActionError, IdLookup, describe, type ScreenProps } from "./common";
 // ------------------------------------------------------------------- M01
 const registrationReaders = ["cms_operator", "cms_supervisor", "kyc_reviewer", "suitability_reviewer", "internal_auditor", "platform_admin"];
 
-function canReadRegistrations(identity: ScreenProps["identity"]) {
-  return identity?.roles.some(role => registrationReaders.includes(role));
+type ReceiptScope = { identity: NonNullable<ScreenProps["identity"]>; fetcher: typeof fetch; api: FetchM01Api };
+
+function canReadRegistrations(identity: ScreenProps["identity"]): identity is ReceiptScope["identity"] {
+  return !!identity?.roles.some(role => registrationReaders.includes(role));
 }
 
-function ReceiptQueue({ api, identity, fetcher, customerId }: Pick<ScreenProps, "identity" | "fetcher"> & {
-  api: FetchM01Api; customerId?: string;
-}) {
-  return <RegistrationQueue api={api} identityKey={identity!.key} session={fetcher} customerId={customerId}
-    allowCorrectionFilter={identity!.roles.includes("cms_operator")} onOpen={row => {
+function ReceiptQueue({ api, identity, fetcher, customerId }: ReceiptScope & { customerId?: string }) {
+  return <RegistrationQueue api={api} identityKey={identity.key} session={fetcher} customerId={customerId}
+    allowCorrectionFilter={identity.roles.includes("cms_operator")} onOpen={row => {
       const query = new URLSearchParams({ registration: row.id, version: String(row.version) });
       if (!customerId) query.set("from", "registrations");
       navigate(`/customers/${encodeURIComponent(row.customer_id)}?${query}`);
@@ -87,10 +87,10 @@ export function Customer360Screen({ path, template, fetcher, identity, search }:
   return <><ActionError error={error} /><Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel} /></>;
 }
 
-function RegistrationPanel({ api, customerId, identity, fetcher, search }: Pick<ScreenProps, "identity" | "fetcher" | "search"> & {
-  api: FetchM01Api; customerId: string;
+function RegistrationPanel({ api, customerId, identity, fetcher, search }: ReceiptScope & {
+  customerId: string; search?: string;
 }) {
-  const [manual, setManual] = useState<string | null>(null);
+  const [manual, setManual] = useState({ id: "", attempt: 0 });
   const path = "/customers/" + encodeURIComponent(customerId);
   if (search === "registrations") return <>
     <button type="button" onClick={() => navigate(path)}>返回客戶總覽</button>
@@ -98,7 +98,7 @@ function RegistrationPanel({ api, customerId, identity, fetcher, search }: Pick<
   </>;
   const query = new URLSearchParams(search);
   const pinned = query.has("registration") || query.has("version");
-  const registrationId = pinned ? query.get("registration") : manual;
+  const registrationId = pinned ? query.get("registration") : manual.id;
   const version = query.get("version") ?? "";
   const invalid = pinned && (query.getAll("registration").length !== 1 || query.getAll("version").length !== 1
     || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(registrationId ?? "")
@@ -109,10 +109,12 @@ function RegistrationPanel({ api, customerId, identity, fetcher, search }: Pick<
         <button type="button" onClick={() => navigate("/customers?registrations")}>返回收件清單</button>}
       <button type="button" onClick={() => navigate(path + "?registrations")}>查看本戶收件清單</button>
     </nav>
-    {!pinned && <details><summary>以既有收件 ID 查詢</summary><RegistrationLookup onOpen={setManual} /></details>}
+    {!pinned && <details><summary>以既有收件 ID 查詢</summary>
+      <RegistrationLookup onOpen={id => setManual(last => ({ id, attempt: last.attempt + 1 }))} />
+    </details>}
     {invalid ? <StatePanel kind="failed" title="收件連結缺少有效的收件編號或版本" reference="M01"
       retry={() => navigate(path + "?registrations")} /> : registrationId &&
-      <ReceiptReview key={registrationId} api={api} registrationId={registrationId} expected={pinned ? Number(version) : undefined} />}
+      <ReceiptReview key={pinned ? search : manual.attempt} api={api} registrationId={registrationId} expected={pinned ? Number(version) : undefined} />}
   </>;
 }
 
