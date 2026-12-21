@@ -2,8 +2,9 @@
 import json
 from dataclasses import replace
 from datetime import timedelta
+from uuid import uuid4
 
-from qa.test_ux_v4_research import auth, make_case, platform, review, workspace
+from qa.test_ux_v4_research import auth, decision_mock, iso, make_case, platform, review, utc_now, workspace
 
 
 def adoption(snapshot):
@@ -128,6 +129,68 @@ def test_receipt_reauthorizes_before_returning_text(platform, monkeypatch):
                    client.get(path + "/research-artifacts/" + before.json()["source_artifact"]["id"], headers=auth("analyst"))):
         assert denied.status_code == 404 and before.json()["preview"] not in denied.text
     assert world.modules["M07"].repository.snapshot() == state
+
+
+def test_adopted_source_still_needs_exact_reviews_and_signing_authority(platform):
+    client, world = platform
+    path, case_id, candidate_id, _ = make_case(client, world)
+    decision = decision_mock(world, case_id, candidate_id)
+    initial = workspace(client, path)
+    url = path + "/research-versions/adopt-source"
+    body = adoption(initial)
+    wrong = {**body, "instrument": {**body["instrument"], "instrument_code": "9999"}}
+    assert client.post(url, headers=headers(initial), json=wrong).status_code == 422
+    decision["conflict_pending"] = True
+    assert client.post(url, headers=headers(initial), json=body).status_code == 409
+    decision["conflict_pending"] = False
+    created = client.post(url, headers=headers(initial), json=body)
+    assert created.status_code == 201
+    draft, = created.json()["versions"]
+
+    def approve(version):
+        pro = review(client, path, version, "approve")
+        assert pro.status_code == 201
+        return review(client, path, pro.json()["versions"][0], "approve", actor="compliance-reviewer", kind="compliance")
+
+    def freeze(version):
+        return client.post(f"/api/v1/report-versions/{version['id']}/freeze", headers={
+            **auth("analyst"), "If-Match": f'"{version["version"]}"', "Idempotency-Key": f"freeze-{version['id']}",
+        }, json={
+            "report_content_sha256": version["report_content_sha256"],
+            "bundle_manifest_sha256": version["bundle_manifest_sha256"], "canonicalization": "RFC8785",
+            "required_review_ids": [row["id"] for row in version["reviews"]],
+        })
+
+    checked = approve(draft)
+    blocked = freeze(checked.json()["versions"][0])
+    assert blocked.status_code == 409 and blocked.json()["code"] == "research_publication_scope_pending"
+    now = utc_now()
+    scoped = client.post(path + f"/research-versions/{draft['id']}/publication-scope", headers={
+        **headers(checked), "Idempotency-Key": "adopt-confirm-scope",
+    }, json={
+        "action": "entry", "rationale": "合成依據", "signal_text": body["signal_text"], "template_version": "syn-v1",
+        "audience_policy": {"policy_id": str(uuid4()), "policy_version": "syn-v1",
+                            "service_codes": ["SYNTHETIC_RESEARCH"], "restriction_policy_version": "syn-v1"},
+        "valid_from": iso(now), "valid_until": iso(now + timedelta(days=1)),
+    })
+    assert scoped.status_code == 201, scoped.text
+    formal, original = scoped.json()["versions"]
+    assert formal["artifact"]["id"] == original["artifact"]["id"] == initial.json()["source_artifact"]["id"]
+    assert not formal["reviews"] and formal["bundle_manifest_sha256"] != draft["bundle_manifest_sha256"]
+    formal = approve(formal).json()["versions"][0]
+    frozen = freeze(formal)
+    assert frozen.status_code == 200, frozen.text
+    for confirmed, status in ((False, 422), (True, 403)):
+        denied = client.post(f"/api/v1/report-versions/{formal['id']}/signature", headers={
+            **auth("analyst-signer"), "If-Match": frozen.headers["etag"], "Idempotency-Key": f"sign-{confirmed}",
+        }, json={
+            "report_content_sha256": formal["report_content_sha256"],
+            "bundle_manifest_sha256": formal["bundle_manifest_sha256"], "credential_id": str(uuid4()),
+            "required_review_ids": [row["id"] for row in formal["reviews"]], "signing_intent_confirmed": confirmed,
+        })
+        assert denied.status_code == status, denied.text
+    assert not world.modules["M07"].repository.snapshot().signature_requests
+    assert not world.modules["M08"].repository.snapshot().publications
 
 
 if __name__ == "__main__":
