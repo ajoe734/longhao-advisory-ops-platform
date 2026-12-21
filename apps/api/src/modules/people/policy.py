@@ -141,6 +141,14 @@ class ResearchQueue(Protocol):
     def credential_expiry(self, tenant: str, actor: str, credential_id: str) -> datetime | None: ...
 
 
+@dataclass(frozen=True)
+class SigningCheck:
+    """Internal only. Never serialize the set of staff credentials."""
+    blocking_reason: str | None = None
+    report_revision: int | None = None
+    credentials: dict[str, datetime] = field(default_factory=dict)
+
+
 @dataclass
 class Change:
     id: str
