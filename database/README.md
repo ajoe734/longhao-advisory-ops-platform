@@ -11,6 +11,7 @@
 | [migrations/0003_business_guards.sql](migrations/0003_business_guards.sql) | 接受／權益／簽章／發布／Pool／正式計獎／過帳的跨表完整性 |
 | [migrations/0004_database_roles.sql](migrations/0004_database_roles.sql) | NOLOGIN 模組能力角色及明確 read dependencies |
 | [migrations/0005_aml_cft.sql](migrations/0005_aml_cft.sql) | M04 查核、申請歷史、受限申報與回執、摘要及稽核鏈。已納入 M04/001、002 和 filing-lifecycle 提案，禁止再次套用 |
+| [migrations/0006_compliance.sql](migrations/0006_compliance.sql) | M14 UC-18 素材及制度的命令版本、收據／稽核／事件關聯與模組授權。已有 compliance schema 時停止 |
 | [catalog.json](catalog.json) | 機器可讀的表與逐欄規格 |
 | [data-dictionary.md](data-dictionary.md) | 模組 ownership、用途、PII 分級、保存分類、逐欄資料字典 |
 | [seeds/001_synthetic.sql](seeds/001_synthetic.sql) | 僅開發／測試用合成案例，不含真客戶或真憑證 |
@@ -23,6 +24,9 @@
 使用 PostgreSQL 16 或相容更新版。`pgserver` 為可選本機測試工具；正式 CI 應使用 PostgreSQL 16 service container 驗證目標版。
 
 ```bash
+# 離線檢查結構、約束、授權中繼資料及合成資料。須有 pgserver，無法驗證實際 RLS
+python3 database/tools/verify_database.py --standalone
+
 # 已有 disposable DB（連線 URI 由秘密管理注入，不要寫入 repo）
 python database/tools/verify_database.py --dsn-env LONGHAO_TEST_DATABASE_URL
 
@@ -92,3 +96,9 @@ OpenAPI 是對外契約，資料表是內部持久化模型，以下差異必須
 依 [升級程序](migration-operations.md#7-m04-0005) 檢查版本、缺件與停損點。`python3 database/tools/build_schema.py` 使用 requirements-dev 的 pglast，核對凍結的 0001、0002，只輸出 catalog 和資料字典。0005 內複合主鍵與外鍵見 catalog 的 constraints，部分唯一索引見 indexes。`aml.history_gap` 是依呼叫者權限查詢的檢視表。
 
 新建、0004 升級及跨程序恢復請見 [M04 驗證紀錄](../tests/modules/aml_cft/ux5-aml-migration.md)。DEV-8 的提案測試另開空叢集，只套 0001–0004 和提案。正式驗證器與 DEV-9 恢復測試只套編號 migration。
+
+## M14 法遵命令與查原
+
+新建庫只依序執行 0001–0006。乾淨 0005 庫依[升級程序](migration-operations.md#8-uc-18-0006)執行 0006 一次。請勿載入法遵提案或另補授權。`longhao_m14` 對新 schema 只有 USAGE，對 `compliance.command_revision` 只有 SELECT、INSERT。稽核鏈由平台在同一交易取得前筆摘要，模組沒有整表讀取權。
+
+`python3 database/tools/build_schema.py` 從 0006 讀取欄位、複合鍵、檢查條件及素材分頁索引，更新 catalog 1.2.0 和資料字典。驗證器與法遵測試共用編號清單。一般 server 另確認切到 M14 後 RLS 生效。合成帳號的讀寫隔離、競爭、故障回滾及重啟後查原由 [UC-18 模組測試](../tests/modules/compliance/ux5-compliance-migration.md)驗證。正式保存、附件來源與公司核定仍依[持久化契約](proposals/ux-v5/compliance/persistence-contract.md)接管。

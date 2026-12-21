@@ -1,6 +1,6 @@
 # 資料字典
 
-版本 1.1.0。由 `tools/build_schema.py` 生成，包含 0001–0005，受限缺件見 `aml.history_gap`。
+版本 1.2.0。由 `tools/build_schema.py` 生成，包含 0001–0006，受限缺件見 `aml.history_gap`。
 
 除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。
 
@@ -2899,3 +2899,38 @@
 - `PRIMARY KEY (tenant_id, id)`
 - `FOREIGN KEY (tenant_id, id) REFERENCES core.audit_event (tenant_id, id)`
 - UNIQUE `(tenant_id, position)`。
+
+## compliance.command_revision
+
+**寫入負責：** M14。**用途：** 素材及制度命令的逐版狀態、原回應與提交證據
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 FK: `core.tenant`。 |
+| `aggregate_type` | `text` | 是 | internal | 素材或制度看板 |
+| `aggregate_id` | `uuid` | 是 | internal | 素材識別碼，制度看板使用租戶識別碼 |
+| `version` | `integer` | 是 | internal | 內部聚合版號，制度看板公開版號再加一 |
+| `ordinal` | `bigint` | 是 | internal | 資料庫產生的排序值，素材清單依首版排序，允許跳號（GENERATED ALWAYS AS IDENTITY） |
+| `state` | `jsonb` | 是 | personal | 當版領域狀態與歷史，含操作人及素材證據 |
+| `projection` | `jsonb` | 是 | personal | 僅原回應中額外的投影欄位，不能授予目前權限 |
+| `receipt_id` | `uuid` | 是 | internal | 同租戶原命令收據，含正規化請求指紋 |
+| `audit_id` | `uuid` | 是 | internal | 同租戶成功稽核紀錄 |
+| `event_id` | `uuid` | 是 | internal | 同租戶 outbox 事件識別碼 |
+
+**約束：**
+
+- `CHECK (aggregate_type IN ('compliance_material', 'compliance_policy'))`
+- `CHECK (version > 0)`
+- `CHECK (jsonb_typeof(state) = 'object')`
+- `CHECK (jsonb_typeof(projection) = 'object')`
+- `CHECK (CASE WHEN aggregate_type = 'compliance_policy' THEN aggregate_id = tenant_id AND state @> jsonb_build_object('version', version + 1) ELSE state @> jsonb_build_object('version', version, 'id', aggregate_id, 'tenant_id', tenant_id) END)`
+- `PRIMARY KEY (tenant_id, aggregate_type, aggregate_id, version)`
+- `FOREIGN KEY (tenant_id, receipt_id) REFERENCES core.idempotency_record (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, audit_id) REFERENCES core.audit_event (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, event_id) REFERENCES core.outbox (tenant_id, event_id)`
+- `CREATE INDEX compliance_material_queue ON compliance.command_revision (tenant_id, ordinal) WHERE aggregate_type = 'compliance_material' AND version = 1`
+- UNIQUE `(tenant_id, receipt_id)`。
+- UNIQUE `(tenant_id, audit_id)`。
+- UNIQUE `(tenant_id, event_id)`。

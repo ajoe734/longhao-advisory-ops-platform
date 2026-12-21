@@ -1,4 +1,5 @@
 """UC-18 recovery via the registered module, using synthetic identities and assets only."""
+import json
 import multiprocessing
 import os
 import subprocess
@@ -17,8 +18,9 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+from database.tools.verify_database import COMPLIANCE_SCHEMA_SQL, numbered_migrations
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.contracts import PlatformConfig, ROOT
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.store import command_fingerprint
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID as TENANT
@@ -38,8 +40,7 @@ from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versio
 from tests.modules.compliance.test_ux5_principal_projection import _revoke
 from tests.modules.compliance.test_ux5_receipt_native_http import LOOKUP, UNKNOWN
 
-SCHEMA = [*sorted((ROOT / "database/migrations").glob("*.sql")),
-          ROOT / "database/proposals/ux-v5/compliance/persistence.sql"]
+SCHEMA = numbered_migrations()
 
 
 def test_memory_restart_loses_aggregate_and_original_receipt():
@@ -82,27 +83,21 @@ def engine():
         yield pg, env, root, data
 
 
-def test_offline_proposal(engine):
+def offline_sql(engine, scripts):
     pg, env, _, data = engine
-    checks = """
-    DO $$
-    BEGIN
-        IF NOT EXISTS (SELECT FROM pg_class WHERE oid='compliance.command_revision'::regclass
-                       AND relrowsecurity AND relforcerowsecurity) THEN
-            RAISE EXCEPTION 'missing tenant isolation';
-        END IF;
-        IF (SELECT count(*) FROM pg_constraint WHERE conrelid='compliance.command_revision'::regclass
-            AND contype='f') <> 4 THEN RAISE EXCEPTION 'missing evidence links'; END IF;
-        RAISE NOTICE 'UC-18 proposal installed';
-    END $$;
-    """
-    scripts = [path.read_text() for path in SCHEMA] + [checks]
     script = "\n\n".join("\n".join(line for line in part.splitlines() if line.strip()) for part in scripts)
     run = subprocess.run([pg / "postgres", "--single", "-j", "-D", data, "-c", "log_min_messages=notice",
                           "-c", "shared_memory_type=mmap", "-c", "dynamic_shared_memory_type=mmap", "postgres"],
                          env=env, input=script + "\n\n", text=True, capture_output=True, check=True)
-    assert not any(word in run.stderr for word in ("ERROR:", "FATAL:", "PANIC:")), run.stderr
-    assert "NOTICE:  UC-18 proposal installed" in run.stderr
+    return run.stderr
+
+
+def test_offline_migrations(engine):
+    scripts = [path.read_text() for path in SCHEMA]
+    notices = offline_sql(engine, [*scripts, COMPLIANCE_SCHEMA_SQL,
+                                   "DO $$ BEGIN RAISE NOTICE 'UC-18 migration installed'; END $$;"])
+    assert not any(word in notices for word in ("ERROR:", "FATAL:", "PANIC:")), notices
+    assert "NOTICE:  UC-18 migration installed" in notices
 
 
 APP = "uc18_test"
@@ -193,7 +188,7 @@ def test_configured_outage_and_gates(tmp_path):
 
 
 @pytest.fixture
-def cluster(request, capsys):
+def server(request, capsys):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("multi-connection PostgreSQL requires the authorized hosted workflow")
     pg, env, root, data = request.getfixturevalue("engine")
@@ -201,32 +196,40 @@ def cluster(request, capsys):
     subprocess.run([*ctl, "start", "-l", Path(root) / "log", "-o", f"-h '' -k {root}"], env=env, check=True)
     try:
         with psycopg.connect(host=root, user="postgres", dbname="postgres", autocommit=True) as admin:
-            for path in SCHEMA:
-                admin.execute(path.read_text())
-            admin.execute("""
-                CREATE ROLE uc18_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
-                CREATE ROLE other_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10;
-                GRANT USAGE ON SCHEMA compliance TO longhao_m14;
-                GRANT SELECT, INSERT ON compliance.command_revision TO longhao_m14;
-                CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
-                    SET search_path=pg_catalog AS $$
-                        SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
-                        ORDER BY created_at DESC,id DESC LIMIT 1
-                    $$;
-                CREATE FUNCTION core.synthetic_fault() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN RAISE EXCEPTION 'synthetic fault'; END $$;
-            """)
-            for tenant in (TENANT, OTHER):
-                admin.execute("INSERT INTO core.tenant(id,code) VALUES (%s,%s)", (tenant, str(tenant)))
-                for marker in (MARKETING, REVIEWER, SUPERVISOR, AUDITOR, "colleague", "dual-role"):
-                    actor = Issuer().authenticate(Request("GET", PREFIX, {"authorization": f"Bearer synthetic-{marker}"}))
-                    admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
-                                     VALUES (%s,%s,%s,'human','synthetic')""", (tenant, actor.actor_id, marker))
             with capsys.disabled():
-                print(f"UC-18 {request.node.name} PG {admin.info.server_version} migrations + proposal, {APP}/longhao_m14")
+                print(f"UC-18 {request.node.name} PG {admin.info.server_version} numbered migrations, {APP}/longhao_m14")
             yield root, admin
     finally:
         subprocess.run([*ctl, "-m", "fast", "stop"], env=env, check=True)
+
+
+def install_identities_and_faults(admin):
+    admin.execute("""
+        CREATE ROLE uc18_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
+        CREATE ROLE other_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10;
+        CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
+            SET search_path=pg_catalog AS $$
+                SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
+                ORDER BY created_at DESC,id DESC LIMIT 1
+            $$;
+        CREATE FUNCTION core.synthetic_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'synthetic fault'; END $$;
+    """)
+    for tenant in (TENANT, OTHER):
+        admin.execute("INSERT INTO core.tenant(id,code) VALUES (%s,%s)", (tenant, str(tenant)))
+        for marker in (MARKETING, REVIEWER, SUPERVISOR, AUDITOR, "colleague", "dual-role"):
+            actor = Issuer().authenticate(Request("GET", PREFIX, {"authorization": f"Bearer synthetic-{marker}"}))
+            admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
+                             VALUES (%s,%s,%s,'human','synthetic')""", (tenant, actor.actor_id, marker))
+
+
+@pytest.fixture
+def cluster(server):
+    root, admin = server
+    for path in SCHEMA:
+        admin.execute(path.read_text())
+    install_identities_and_faults(admin)
+    return root, admin
 
 
 def counts(db):
@@ -250,8 +253,13 @@ def _issue(client):
         assert posted.headers["ETag"] == f'"{original["version"]}"'
         assert posted.headers["Idempotency-Replayed"] == "false"
         policy = operation in (PROPOSE, POLICY_DECIDE)
+        # Preserve the actual caller's proof, before the server trims strings.
+        request = posted.request
+        assert request.headers.get("If-Match") == (None if match is None else f'"{match}"')
+        assert request.headers["Idempotency-Key"] == key
         proof = dict(operation=operation, aggregate_id=str(TENANT) if policy else original["id"],
-                     expected_version=(match or 0) - int(policy), idempotency_key=key, payload=body)
+                     expected_version=(match or 0) - int(policy), idempotency_key=key,
+                     payload=json.loads(request.content))
         found = lookup(client, proof, marker)
         assert found["kind"] == "accepted" and found["result"] == {**original, "allowed_actions": []}
         assert found["receipt"]["aggregate_version"] == proof["expected_version"] + 1
@@ -293,6 +301,13 @@ def _issue(client):
     return attempts
 
 
+def original_command(proof):
+    kind = POLICY if proof["operation"] in (PROPOSE, POLICY_DECIDE) else MATERIAL
+    payload = {k: v.strip() if isinstance(v, str) else v for k, v in proof["payload"].items()}
+    return Command("m14." + proof["operation"], kind, UUID(proof["aggregate_id"]), proof["expected_version"],
+                   proof["idempotency_key"], payload)
+
+
 def _recover(client, attempts):
     path = "/materials/" + attempts[0][3]["aggregate_id"]
     current = read(client, path)
@@ -311,7 +326,15 @@ def _recover(client, attempts):
     last = read(client, "/materials", params={"cursor": page["next_cursor"]}).json()
     assert last["next_cursor"] is None and last["items"][0]["id"] == attempts[-1][3]["aggregate_id"]
     for route, marker, match, proof, status, _, original, found in attempts:
-        assert lookup(client, proof, marker) == found
+        recovered = lookup(client, proof, marker)
+        assert recovered == found
+        cmd = original_command(proof)
+        assert recovered["command"] == dict(
+            name=cmd.name, operation=proof["operation"], aggregate_type=cmd.aggregate_type,
+            aggregate_id=proof["aggregate_id"], expected_version=cmd.expected_version,
+            actor_id=str(PERSONAS_BY_KEY[marker].id), tenant_id=str(TENANT), idempotency_key=cmd.idempotency_key,
+            fingerprint_basis="canonical_command_json", command_fingerprint=command_fingerprint(cmd),
+        )
         replay = write(client, route, proof["payload"], marker, version=match, key=proof["idempotency_key"])
         assert replay.status_code == status and replay.json() == original
         assert replay.headers["Idempotency-Replayed"] == "true"
@@ -343,14 +366,17 @@ def test_postgres_cross_process_original_receipts(cluster):
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as writer:
         first, attempts = writer.submit(_process, root, None).result(timeout=120)
         assert counts(db) == (len(attempts),) * 4
-        with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as reader:
-            second, _ = reader.submit(_process, root, attempts).result(timeout=120)
-            assert first != second
+    # The writer has exited before a fresh process looks up each original request.
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as reader:
+        second, _ = reader.submit(_process, root, attempts).result(timeout=120)
+        assert first != second
     assert counts(db) == (len(attempts),) * 4
+    assert db.execute("SELECT count(*) FROM core.audit_event").fetchone() == (len(attempts),)
     rows = db.execute("""
         SELECT v.aggregate_id,v.version,a.action,a.actor_id,o.event_id,o.event_type,o.sequence_no,o.correlation_id,
                r.idempotency_key,r.request_sha256,r.response_status,r.redacted_response,
-               v.xmin=a.xmin AND a.xmin=o.xmin AND o.xmin=r.xmin,a.prior_hash,a.event_hash
+               v.xmin=a.xmin AND a.xmin=o.xmin AND o.xmin=r.xmin,a.prior_hash,a.event_hash,
+               v.state || v.projection
         FROM compliance.command_revision v
         JOIN core.audit_event a ON (a.tenant_id,a.id)=(v.tenant_id,v.audit_id)
         JOIN core.outbox o ON (o.tenant_id,o.event_id)=(v.tenant_id,v.event_id)
@@ -361,18 +387,16 @@ def test_postgres_cross_process_original_receipts(cluster):
           AND r.completed_at IS NOT NULL AND a.outcome='success' ORDER BY v.ordinal
     """, (TENANT,)).fetchall()
     previous = None
-    for saved, (_, marker, _, proof, status, correlation, _, found) in zip(rows, attempts, strict=True):
-        kind = POLICY if proof["operation"] in (PROPOSE, POLICY_DECIDE) else MATERIAL
-        event_type = "compliance.policy_changed" if kind == POLICY else "compliance.material_changed"
-        payload = {k: v.strip() if isinstance(v, str) else v for k, v in proof["payload"].items()}
-        cmd = Command("m14." + proof["operation"], kind, UUID(proof["aggregate_id"]), proof["expected_version"],
-                      proof["idempotency_key"], payload)
+    for saved, (_, marker, _, proof, status, correlation, original, found) in zip(rows, attempts, strict=True):
+        cmd = original_command(proof)
+        event_type = "compliance.policy_changed" if cmd.aggregate_type == POLICY else "compliance.material_changed"
         version = cmd.expected_version + 1
         assert saved[:11] == (cmd.aggregate_id, version, cmd.name, PERSONAS_BY_KEY[marker].id,
                               UUID(found["receipt"]["event_ids"][0]), event_type, version, UUID(correlation),
                               cmd.idempotency_key, command_fingerprint(cmd), status)
         assert set(saved[11]) == {"aggregate_type", "aggregate_id", "version", "event_id", "snapshot_sha256"}
         assert saved[12] and saved[13] == previous
+        assert saved[15] == original
         previous = saved[14]
 
 
