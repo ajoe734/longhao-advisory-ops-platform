@@ -16,14 +16,16 @@ from typing import Any
 from longhao_platform.synthetic_world import SyntheticWorld, world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 from modules.compliance.gate import CUSTOMER_DISPLAY, SERVICE_ACTIVATION, capability_for_service_code
-from modules.decision.research import MEMBER_REVIEW_SCOPE
+from modules.decision.research import MEMBER_REVIEW_SCOPE, MODEL_REVIEW_SCOPE, SHARED_DISTRIBUTION_SCOPE
 from modules.publication.audience import availability, resolve_signed_audience
 from modules.report_signature.domain import ReportVersion, canonical_hash, wire_time
 from modules.research.artifacts import shared_asset
 
-from .domain import ActorContext
+from .domain import ActorContext, DependencyUnavailableError
 from .http import create_fastapi_router
 from .ports import (
+    CommonReportAuthority,
+    CommonReportGrant,
     EntitlementStatus,
     FakeChannelProofPort,
     FakeChannelSendPort,
@@ -65,6 +67,7 @@ class SyntheticReportEligibility:
         if (not signature or (signature.tenant_id, signature.id, signature.report_version_id)
                 != (tenant, report.signature_id, version_id)
                 or signature.content_sha256 != report.report_content_sha256
+                or signature.signed_file_sha256 != report.signed_file_sha256
                 or signature.bundle_sha256 != report.bundle_manifest_sha256
                 or signature.signed_at != report.signed_at or not signature.signed_at <= signature.verified_at <= now
                 or any(r.signature_id == signature.id for (t, _), r in state.revocations.items() if t == tenant)):
@@ -77,35 +80,66 @@ class SyntheticReportEligibility:
                 or manifest["valid_from"] != wire_time(report.valid_from)
                 or manifest["valid_until"] != wire_time(report.valid_until)
                 or manifest.get("decision_scope") != report.decision_scope
+                or manifest["channel_texts"] != report.channel_texts
+                or not report.recommendation_version_ids
+                or manifest["recommendation_version_ids"] != report.recommendation_version_ids
+                or not report.evidence_snapshot_asset_ids
+                or manifest["evidence_snapshot_asset_ids"] != report.evidence_snapshot_asset_ids
                 or manifest["audience_policy"] != policy
                 or policy["required_entitlement_state"] != "active"
-                or not isinstance(policy["service_codes"], list)
+                or not isinstance(policy["service_codes"], list) or not policy["service_codes"]
                 or not all(isinstance(code, str) and code.strip() for code in policy["service_codes"])
                 or policy["audience_policy_sha256"] != canonical_hash(
                     {key: value for key, value in policy.items() if key != "audience_policy_sha256"})):
             return None
         return report
 
-    def _scope(self, report: ReportVersion, customer: str) -> str | None:
+    def _decision_current(self, report: ReportVersion, now: datetime) -> bool:
+        """Check the originating Decision without enumerating its subscribers."""
+        scope = report.decision_scope
+        inbox = self.world.service("M05", "delivery_decisions")
+        case = inbox.repository.read(lambda store: store.cases.get(scope["decision_case_id"]))
+        if (not case or case.id != scope["decision_case_id"] or case.state != "handed_off"
+                or case.conflict_pending or case.source_blocked or case.candidate_id != report.source_candidate_id
+                or (case.source.tenant_id, case.source.kind, case.source.portfolio_ref)
+                != (report.tenant_id, scope["portfolio_kind"], scope["portfolio_ref"])
+                or case.source.reference() != case.event["portfolio"]
+                or (case.event["event_id"], case.event["payload_sha256"], case.event["instrument"])
+                != (scope["event_id"], scope["event_sha256"], scope["instrument"])):
+            return False
+        try:
+            inbox.intake.verify_payload_hash(case.event)
+            inbox.intake.verify_evidence(case.source, case.event)
+            return inbox.intake.check_current_source(case.source, case.event, now) is None
+        except PlatformError:
+            return False
+
+    def _scope(self, report: ReportVersion, customer: str, now: datetime) -> str | None:
         """Only unowned research can be shared. A scoped Decision retains its own authority."""
         tenant = report.tenant_id
         source = self.world.modules["M05"].repository.read(
             lambda state: state.candidates.get((tenant, report.source_candidate_id)))
         if (not source or (source.tenant_id, source.id) != (tenant, report.source_candidate_id)
-                or source.status != "ready"):
+                or source.status != "ready" or source.superseded_by_candidate_id is not None):
             return None
         scope = report.decision_scope
+        origin = report.source_artifact_ref
         if scope is None:
-            if (report.source_artifact_ref["kind"] == "decision_event"
+            if (origin["kind"] not in {"research_candidate", "report"}
+                    or origin["system"] != source.artifact_ref["system"]
+                    or origin["external_id"] != source.artifact_ref["external_id"]
                     or source.customer_distribution_allowed is not True
-                    or source.license_scope_ref != "customer_distribution_licensed"):
+                    or source.license_scope_ref != SHARED_DISTRIBUTION_SCOPE):
                 return None
             kind = "research"
         else:
             kind = scope["portfolio_kind"]
-            licenses = {"model": "decision_model_review", "member": MEMBER_REVIEW_SCOPE}
+            licenses = {"model": MODEL_REVIEW_SCOPE, "member": MEMBER_REVIEW_SCOPE}
             if (kind not in licenses or source.license_scope_ref != licenses[kind]
-                    or report.source_artifact_ref["kind"] != "decision_event"):
+                    or source.external_event_id != scope["decision_case_id"]
+                    or (origin["system"], origin["kind"], origin["external_id"], origin["checksum_sha256"])
+                    != ("pantheon", "decision_event", scope["event_id"], scope["event_sha256"])
+                    or not self._decision_current(report, now)):
                 return None
         for asset_id in [report.report_asset_id, *report.bundle_manifest["evidence_snapshot_asset_ids"]]:
             asset = self.world.assets.get(asset_id)
@@ -120,6 +154,34 @@ class SyntheticReportEligibility:
                 return None
         return kind
 
+    def _common_grant(self, report: ReportVersion, now: datetime) -> CommonReportGrant | None:
+        # The legacy M07 bundle only names the signal audience. A reviewed
+        # model decision or an unowned asset alone never confers wider rights.
+        authority: CommonReportAuthority | None = self.world.service("M07", "common_report_authority")
+        if authority is None:
+            return None
+        try:
+            grant = authority.current(report.tenant_id, report.id)
+        except Exception as exc:
+            raise DependencyUnavailableError("report authority unavailable") from exc
+        if grant is None:
+            return None
+        if (not isinstance(grant, CommonReportGrant)
+                or (grant.tenant_id, grant.report_version_id, grant.signature_id)
+                != (report.tenant_id, report.id, report.signature_id)
+                or grant.classification != "common_research_body" or grant.audience != "active_members"
+                or grant.source_distribution_allowed is not True
+                or not grant.valid_from <= now < grant.valid_until
+                or grant.bundle_manifest_sha256 != report.bundle_manifest_sha256
+                or grant.policy_sha256 != report.audience_policy["audience_policy_sha256"]
+                or grant.content_sha256 != report.report_content_sha256
+                or grant.source_candidate_id != report.source_candidate_id
+                or grant.source_ref_sha256 != canonical_hash(report.source_artifact_ref)
+                or grant.evidence_sha256 != tuple(
+                    self.world.assets[key].sha256 for key in report.evidence_snapshot_asset_ids)):
+            raise DependencyUnavailableError("report authorization mismatch")
+        return grant
+
     def resolve(self, context: ActorContext, report_version_id: str, now: datetime) -> ReportEligibility | None:
         tenant, customer = context.tenant_id, context.customer_id
         if (not customer or tenant != self.world.tenant_id
@@ -133,7 +195,7 @@ class SyntheticReportEligibility:
             lambda state: self._signed_report(state, tenant, report_version_id, now))
         if report is None:
             return None
-        kind = self._scope(report, customer)
+        kind = self._scope(report, customer, now)
         if kind is None:
             return None
         ref = report.decision_scope["portfolio_ref"] if report.decision_scope else ""
@@ -141,10 +203,11 @@ class SyntheticReportEligibility:
         if publication is None:
             return None
 
-        # Model/member Decisions require a current subscription receipt or exclusive
-        # binding in addition to the signed service codes. Neither uses delivery rows.
+        # Member Decisions are always exclusive. A restricted model version
+        # still needs the original subscription and signed service code.
+        grant = None if kind == "member" else self._common_grant(report, now)
         binding = None
-        if report.decision_scope:
+        if report.decision_scope and grant is None:
             try:
                 audience = resolve_signed_audience(self.world, report)
             except PlatformError:
@@ -160,8 +223,12 @@ class SyntheticReportEligibility:
 
         def current(state):
             for (owner, key), right in state.entitlements.items():
-                if (owner != tenant or (right.tenant_id, right.id, right.customer_id) != (tenant, key, customer)
-                        or right.feature_code not in codes):
+                if owner != tenant or (right.tenant_id, right.id, right.customer_id) != (tenant, key, customer):
+                    continue
+                if grant is not None:
+                    if not grant.eligible_feature(right.feature_code):
+                        continue
+                elif right.feature_code not in codes:
                     continue
                 if binding and (right.contract_id, right.id, right.version) != (
                     binding.contract_id, binding.entitlement_id, binding.entitlement_version,
@@ -177,12 +244,18 @@ class SyntheticReportEligibility:
                         != (tenant, right.contract_service_id, contract.id, right.feature_code)
                         or not service.starts_at <= now < service.ends_at
                         or not decision or (decision.tenant_id, decision.id, decision.contract_id)
-                        != (tenant, right.last_decision_id, contract.id) or right.id not in decision.entitlement_ids):
+                        != (tenant, right.last_decision_id, contract.id) or right.id not in decision.entitlement_ids
+                        or decision.decision not in {"grant", "keep"} or decision.decided_at > now):
                     continue
+                deadline = min(service.ends_at, publication.valid_until, report.valid_until)
+                if grant is not None:
+                    deadline = min(deadline, grant.valid_until)
                 capability = capability_for_service_code(right.feature_code)
-                if capability and not all(gate.permits(tenant, capability, permission)
-                                          for permission in (CUSTOMER_DISPLAY, SERVICE_ACTIVATION)):
-                    continue
+                if capability:
+                    approval = gate.verified(tenant, capability)
+                    if not approval or not {CUSTOMER_DISPLAY, SERVICE_ACTIVATION} <= approval.permissions:
+                        continue
+                    deadline = min(deadline, approval.valid_until)
                 return ReportEligibility(
                     tenant_id=tenant, actor_id=context.actor_id, report_version_id=report.id,
                     publication_id=publication.id, signature_id=report.signature_id,
@@ -190,7 +263,7 @@ class SyntheticReportEligibility:
                     scope=kind, owner_customer_id=customer if kind == "member" else None,
                     service_codes=codes, feature_code=right.feature_code, contract_id=contract.id,
                     entitlement=EntitlementStatus(right.id, customer, right.status, decision.id, right.valid_until),
-                    entitlement_version=right.version, valid_until=min(service.ends_at, publication.valid_until, report.valid_until),
+                    entitlement_version=right.version, valid_until=deadline, common_grant=grant,
                 )
             return None
 

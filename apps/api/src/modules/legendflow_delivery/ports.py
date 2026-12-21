@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Protocol
 
+from modules.compliance.gate import capability_for_service_code
+from modules.subscriptions.service import PLANS
+
 from .domain import ActorContext, DependencyUnavailableError, UnauthorizedError, canonical_hash, wire_time
 
 
@@ -18,13 +21,19 @@ class CommonReportGrant:
     content_sha256: str
     policy_sha256: str
     source_candidate_id: str
-    source_artifact_sha256: str
+    source_ref_sha256: str
     evidence_sha256: tuple[str, ...]  # In signed manifest order.
     classification: str
     audience: str
     source_distribution_allowed: bool
     valid_from: datetime
     valid_until: datetime
+
+    @staticmethod
+    def eligible_feature(code: str) -> bool:
+        # M02's standard membership and the company-gated model/dedicated
+        # services (including the legacy member_portfolio alias).
+        return code == PLANS["standard_member"].service_code or capability_for_service_code(code) is not None
 
 
 class CommonReportAuthority(Protocol):
@@ -52,6 +61,7 @@ class ReportEligibility:
     entitlement: EntitlementStatus
     entitlement_version: int
     valid_until: datetime
+    common_grant: CommonReportGrant | None = None
 
 
 class ReportEligibilityPort(Protocol):

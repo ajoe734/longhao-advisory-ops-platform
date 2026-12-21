@@ -45,6 +45,7 @@ from .domain import (
 from .ports import (
     ChannelProofPort,
     ChannelSendPort,
+    CommonReportGrant,
     EntitlementPort,
     IntegrationKeyPort,
     PublicationPort,
@@ -287,8 +288,19 @@ class LegendflowDeliveryService:
                     return None
             elif evidence.scope not in {"research", "model"} or evidence.owner_customer_id is not None:
                 return None
-            if (not isinstance(evidence.service_codes, tuple) or not evidence.feature_code
-                    or evidence.feature_code not in evidence.service_codes
+            grant = evidence.common_grant
+            if grant is None:
+                if evidence.feature_code not in evidence.service_codes:
+                    return None
+            elif (not isinstance(grant, CommonReportGrant) or evidence.scope not in {"research", "model"}
+                    or grant.classification != "common_research_body" or grant.audience != "active_members"
+                    or grant.source_distribution_allowed is not True or not grant.eligible_feature(evidence.feature_code)
+                    or (grant.tenant_id, grant.report_version_id, grant.signature_id)
+                    != (tenant, report_version_id, evidence.signature_id)
+                    or (grant.policy_sha256, grant.content_sha256) != (evidence.policy_sha256, evidence.content_sha256)
+                    or not grant.valid_from <= now < evidence.valid_until <= grant.valid_until):
+                return None
+            if (not isinstance(evidence.service_codes, tuple) or not evidence.service_codes or not evidence.feature_code
                     or right.state != "active" or right.valid_until <= now or evidence.valid_until <= now
                     or not right.entitlement_id or not right.decision_id or evidence.entitlement_version < 1
                     or not evidence.contract_id or not evidence.publication_id or not evidence.signature_id

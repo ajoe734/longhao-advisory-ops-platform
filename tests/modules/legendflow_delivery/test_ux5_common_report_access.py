@@ -23,7 +23,7 @@ class SyntheticCommonAuthority:
             tenant_id=world.tenant_id, report_version_id=version.id, signature_id=version.signature_id,
             bundle_manifest_sha256=version.bundle_manifest_sha256, content_sha256=version.report_content_sha256,
             policy_sha256=version.audience_policy["audience_policy_sha256"],
-            source_candidate_id=version.source_candidate_id, source_artifact_sha256=canonical_hash(version.source_artifact_ref),
+            source_candidate_id=version.source_candidate_id, source_ref_sha256=canonical_hash(version.source_artifact_ref),
             evidence_sha256=tuple(world.assets[key].sha256 for key in version.evidence_snapshot_asset_ids),
             classification="common_research_body", audience="active_members", source_distribution_allowed=True,
             valid_from=version.signed_at, valid_until=utc_now() + timedelta(seconds=90),
