@@ -25,6 +25,7 @@ if str(ROOT / "apps/api/src") not in sys.path:
 
 from longhao_platform.types import PlatformError, Principal, utc_now  # noqa: E402
 from modules.decision.intake import DecisionIntake, PortfolioSource  # noqa: E402
+from modules.decision.member_portfolio import MemberPortfolioBinding  # noqa: E402
 from modules.decision.postgres_repository import (  # noqa: E402
     DecisionPersistenceUnavailable, PostgresDecisionRepository,
 )
@@ -351,13 +352,37 @@ def _quarantine_member(inbox, tenant):
     with pytest.raises(PlatformError) as caught:
         inbox.ingest(tenant, MEMBER_ADAPTER_ACTOR, event, "ingest:member", str(uuid4()))
     assert caught.value.code == "DECISION_MEMBER_BINDING_MISSING"
-    return tenant, event["event_id"], event["payload_sha256"]
+    return event
+
+
+def test_member_binding_recovery_resolves_only_the_original_quarantine(pg):
+    inbox, repository = _inbox(pg.dsn, pg.tenant)
+    event = _quarantine_member(inbox, pg.tenant)
+    key = (pg.tenant, event["event_id"], event["payload_sha256"])
+    pending = repository.snapshot().source_quarantine[key]
+    binding = MemberPortfolioBinding(
+        tenant_id=pg.tenant, member_portfolio_ref="MEMBER-01", member_id=str(uuid4()),
+        customer_id=event["portfolio"]["owner_ref"], approved_agent_ref="TEST-01", approved_agent_version="1",
+        authorization_id=str(uuid4()), authorization_version=2, profile_id=str(uuid4()), profile_version=3,
+        entitlement_id=str(uuid4()), entitlement_version=4, authorization_active=True, entitlement_active=True,
+        effective_from=utc_now() - timedelta(days=2), effective_until=None,
+    )
+    restarted, _ = _inbox(pg.dsn, pg.tenant)
+    restarted.intake._member_lookup = SimpleNamespace(lookup=lambda tenant, ref: binding)
+    accepted, duplicate = restarted.ingest(pg.tenant, MEMBER_ADAPTER_ACTOR, event, "ingest:member", str(uuid4()))
+    assert not duplicate
+    store = repository.snapshot()
+    assert store.cases[accepted["decision_case_id"]].source.member_binding == binding
+    resolved = store.source_quarantine[key]
+    assert resolved["resolved_at"] and {**resolved, "resolved_at": None} == pending
+    assert _counts(pg) == (1, 1, 0, 2, 1)
 
 
 def _receive(dsn, tenant, original):
     inbox, _ = _inbox(dsn, tenant)
     accepted, _ = inbox.ingest(tenant, ADAPTER_ACTOR, original, "ingest:original", str(uuid4()))
-    return os.getpid(), accepted["decision_case_id"], _quarantine_member(inbox, tenant)
+    member = _quarantine_member(inbox, tenant)
+    return os.getpid(), accepted["decision_case_id"], (tenant, member["event_id"], member["payload_sha256"])
 
 
 def _conflict(dsn, tenant, resend):
@@ -479,6 +504,22 @@ def test_transaction_fault_rolls_back_at_commit_and_allows_same_key_retry(pg):
     value, replayed = act()
     assert not replayed and value["version"] == 2 and _counts(pg) == (1, 2, 1, 2, 2)
     assert act() == (value, True) and _counts(pg) == (1, 2, 1, 2, 2)
+
+
+def test_concurrent_first_ingest_has_one_case_and_one_receipt(pg):
+    event = _event(pg.tenant, _model_source(pg.tenant))
+    barrier = Barrier(2)
+
+    def attempt(_):
+        inbox, _repo = _inbox(pg.dsn, pg.tenant)
+        barrier.wait(timeout=10)
+        return inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:parallel", str(uuid4()))
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(attempt, range(2)))
+    assert {row["status"] for row, _ in results} == {"accepted", "duplicate"}
+    assert len({row["decision_case_id"] for row, _ in results}) == 1
+    assert _counts(pg) == (1, 1, 0, 1, 1)
 
 
 def test_concurrent_same_key_and_body_has_one_side_effect_and_replays(pg):
