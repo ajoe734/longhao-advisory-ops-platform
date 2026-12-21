@@ -58,6 +58,35 @@ def mins(start, end):
     return Decimal(str((end - start).total_seconds())) / 60
 
 
+def _prior_renewal_version(state, tenant, win, events):
+    # M10 mutates the conversion in place. A refund increments the approved
+    # version once, leaving decision_at and the converted opportunity intact.
+    opportunity = state.opportunities.get((tenant, win.opportunity_id))
+    if (win.version < 3 or state.conversions.get((tenant, win.id)) is not win
+            or not opportunity or opportunity.tenant_id != tenant or opportunity.id != win.opportunity_id
+            or opportunity.customer_id != win.customer_id or opportunity.kind != "renewal"
+            or opportunity.status != "converted" or opportunity.converted_at != win.decision_at
+            or state.conversion_by_contract_service.get((tenant, win.contract_service_id)) != win.id):
+        return None
+
+    prior = events[win.id, win.version - 1]
+    current = events[win.id, win.version]
+    if len(prior) != 1 or len(current) != 1:
+        return None
+    approval, refund = prior[0], current[0]
+    for event, decision in ((approval, "approved"), (refund, "reversed")):
+        if (event.payload.get("conversion_id") != win.id
+                or event.payload.get("contract_id") != win.contract_service_id
+                or event.payload.get("decision") != decision):
+            return None
+    # _emit reads the clock again after the mutation. Use the business
+    # timestamps for the cutoff, allowing the corresponding emit to lag.
+    if (approval.sequence_no >= refund.sequence_no
+            or not win.created_at <= win.decision_at <= approval.occurred_at <= win.updated_at <= refund.occurred_at):
+        return None
+    return approval.aggregate_version
+
+
 def _renewal_replay(state, tenant, original, row):
     from modules.crm.domain import OPPORTUNITY_OPEN_STATES
 
@@ -437,11 +466,22 @@ class ModuleFacts:
                 continue
             candidates[item.id].append(row)
 
-        approved = defaultdict(list)
+        conversions = defaultdict(list)
+        historical = set()
+        events = defaultdict(list)
         for win in scoped(state.conversions, tenant):
-            if (win.conversion_kind == "renewal" and win.decision_status == "approved"
-                    and win.decision_at and win.decision_at <= period.as_of):
-                approved[win.opportunity_id].append(win)
+            if win.conversion_kind != "renewal" or not win.decision_at or win.decision_at > period.as_of:
+                continue
+            if win.decision_status == "reversed" and period.as_of < win.updated_at:
+                historical.add(win.id)
+            elif win.decision_status != "approved":
+                continue
+            conversions[win.opportunity_id].append(win)
+        if historical:
+            for event in scoped(state.outbox, tenant):
+                if (event.event_type == "crm.conversion_decided" and event.aggregate_type == "conversion"
+                        and event.aggregate_id in historical):
+                    events[event.aggregate_id, event.aggregate_version].append(event)
 
         samples = []
         for item in expiring.values():
@@ -465,11 +505,19 @@ class ModuleFacts:
                 if original and _renewal_replay(state, tenant, original, row):
                     # Keep both references. Only the assignment owns the conversion window.
                     continue
-                wins = [win for win in approved.get(row.opportunity_id, ())
-                        if row.opportunity_id and win.customer_id == item.customer_id
-                        and row.evaluated_at <= win.decision_at]
-                refs.extend(record("M10", "approved_renewal", win, win.decision_at)
-                            for win in sorted(wins, key=lambda w: w.id))
+                wins = []
+                for win in conversions.get(row.opportunity_id, ()):
+                    if (not row.opportunity_id or win.customer_id != item.customer_id
+                            or win.decision_at < row.evaluated_at):
+                        continue
+                    version = win.version
+                    if win.decision_status == "reversed":
+                        version = _prior_renewal_version(state, tenant, win, events)
+                        if version is None:
+                            gaps.add("無法核對截止時的續約核准與沖回證據，無法比較。")
+                            continue
+                    wins.append(Evidence("M10", "approved_renewal", win.id, win.decision_at, str(version)))
+                refs.extend(sorted(wins, key=lambda ref: ref.id))
                 outcomes.add((row.rule_number, row.signal.eligible, row.signal.service_restricted,
                               row.opportunity_id, bool(wins)))
             evidence = tuple(dict.fromkeys(refs))

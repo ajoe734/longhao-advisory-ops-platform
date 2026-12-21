@@ -524,3 +524,19 @@ def test_refund_unverified_history(fault):
     metric, detail = snapshot(items=(item,), repository=crm, setup=corrupt)
     assert metric["gaps"] and metric["gaps"] == detail["gaps"] and metric["groups"][0]["value"] is None
     assert not any(ref["resource"] == "approved_renewal" for ref in detail["records"][0]["sources"])
+
+
+def test_refund_delayed_emit_and_foreign_collision():
+    item, crm, before = refunded_batch(EXPIRY + 3 * TICK)
+
+    def delayed(state):
+        for event in list(state.outbox.values()):
+            if event.event_type == "crm.conversion_decided":
+                event.occurred_at += TICK
+                event.emitted_at += TICK
+                state.outbox["other", event.event_id] = replace(event, tenant_id="other")
+        win = state.conversions[TENANT, "win"]
+        state.conversions["other", win.id] = replace(win, tenant_id="other", decision_status="approved")
+
+    assert snapshot(items=(item,), repository=crm, setup=delayed, cutoff=EXPIRY + 2 * TICK) == before
+    assert snapshot(items=(item,), repository=crm, cutoff=EXPIRY + 3 * TICK)[0]["groups"][0]["numerator"] == "0"
