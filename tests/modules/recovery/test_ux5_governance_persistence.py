@@ -234,3 +234,222 @@ def cluster(request, capsys):
             yield root, admin
     finally:
         subprocess.run([*ctl, "-m", "fast", "stop"], env=env, check=True)
+
+
+def counts(db):
+    return db.execute("""
+        SELECT (SELECT count(*) FROM recovery.governance_revision),
+               (SELECT count(*) FROM core.idempotency_record),
+               (SELECT count(*) FROM core.audit_event WHERE outcome='success'),
+               (SELECT count(*) FROM core.outbox)
+    """).fetchone()
+
+
+def _postgres(config, originals, version, socket):
+    cases = Cases(originals, version)
+    saved = {}
+    with persistent(config, cases, socket) as client:
+        for root, uid, name, module, body in cases.cases:
+            path = f"{root}/{uid}"
+            response = post(client, path, auth(name), body)
+            assert response.status_code == 200, response.text
+            assert response.headers["idempotency-replayed"] == ("true" if version else "false")
+            assert response.json()["version"] == 1
+            cases.versions[uid] = 1
+            view = client.get(path, headers=auth(name))
+            assert view.status_code == 200 and view.json()["version"] == 1
+            saved[uid] = response.json(), view.json(), UUID(response.headers["x-correlation-id"])
+    return saved
+
+
+def test_postgres_restart_and_authority(cluster, proposal_config):
+    socket, db = cluster
+    cases = Cases()
+    first = process(_postgres, proposal_config, cases.originals, 0, socket)
+    assert counts(db) == (3,) * 4
+    replay = process(_postgres, proposal_config, cases.originals, 1, socket)
+    assert counts(db) == (3,) * 4
+    for _, uid, name, module, body in cases.cases:
+        assert replay[uid][:2] == first[uid][:2]
+        assert db.execute("""
+            SELECT g.version, a.action, a.actor_id, a.classification, o.event_type, o.sequence_no, o.correlation_id,
+                   o.payload, r.idempotency_key, g.xmin=a.xmin AND a.xmin=o.xmin AND o.xmin=r.xmin
+            FROM recovery.governance_revision g
+            JOIN core.audit_event a ON (a.tenant_id,a.id)=(g.tenant_id,g.audit_id)
+            JOIN core.outbox o ON (o.tenant_id,o.event_id)=(g.tenant_id,g.event_id)
+            JOIN core.idempotency_record r ON (r.tenant_id,r.id)=(g.tenant_id,g.receipt_id)
+            WHERE g.tenant_id=%s AND g.aggregate_type=%s AND g.aggregate_id=%s
+              AND o.aggregate_id=a.resource_id AND a.resource_id=g.aggregate_id AND o.aggregate_version=g.version
+              AND o.aggregate_type=g.aggregate_type AND a.correlation_id=o.correlation_id
+              AND r.actor_id=a.actor_id AND r.operation=a.action AND o.payload=g.response
+        """, (SYNTHETIC_TENANT_ID, module.AGGREGATE, uid)).fetchall() == [
+            (1, module.COMMAND, PERSONAS_BY_KEY[name].id, "personal" if name == OWNER else "internal",
+             module.EVENT, 1, first[uid][2], {k: v for k, v in first[uid][0].items() if k in ("action", "status")},
+             "original-key", True)
+        ]
+
+    with persistent(proposal_config, cases, socket) as client:
+        for root, uid, name, module, body in cases.cases:
+            path = f"{root}/{uid}"
+
+            def denied():
+                rejection = post(client, path, auth(name), body)
+                assert rejection.status_code == 403 and "version" not in rejection.json()
+                assert "idempotency-replayed" not in rejection.headers
+
+            denied()  # The independent journal still claims v0.
+            cases.versions[uid] = 1
+            assert post(client, path, auth(name), body, version=1).status_code == 409
+            assert post(client, path, auth(name), body, key="stale-key").status_code == 412
+            assert post(client, path, auth(CHECKER), body).status_code == 403
+            cases.grants.remove((PERSONAS_BY_KEY[name].principal(), uid, body["action"]))
+            denied()
+            cases.grant(name, uid, body["action"])
+            db.execute("UPDATE core.actor SET enabled=false WHERE tenant_id=%s AND id=%s",
+                       (SYNTHETIC_TENANT_ID, PERSONAS_BY_KEY[name].id))
+            denied()
+            db.execute("UPDATE core.actor SET enabled=true WHERE tenant_id=%s AND id=%s",
+                       (SYNTHETIC_TENANT_ID, PERSONAS_BY_KEY[name].id))
+        assert counts(db) == (3,) * 4
+        assert db.execute("SELECT count(*) FROM core.audit_event WHERE outcome='denied'").fetchone() == (12,)
+
+        root, uid, name, _, body = cases.cases[1]
+        path = f"{root}/{uid}"
+        cases.grant(name, uid, "refresh")
+        assert post(client, path, auth(name), {"action": "refresh"}).status_code == 409
+        newer = post(client, path, auth(name), {"action": "refresh"}, version=1, key="refresh-key")
+        assert newer.status_code == 200 and newer.json()["version"] == 2
+        cases.versions[uid] = 2
+        historical = post(client, path, auth(name), body)
+        assert historical.headers["idempotency-replayed"] == "true" and historical.json() == first[uid][0]
+        assert client.get(path, headers=auth(name)).json()["version"] == 2
+        assert counts(db) == (4,) * 4
+        original_read = cases.privacy.read
+
+        def revoke_after_read(*args):
+            original = original_read(*args)
+            cases.grants.clear()
+            return original
+
+        cases.privacy.read = revoke_after_read
+        denied()
+        assert counts(db) == (4,) * 4
+
+
+def test_tenant_isolation_and_database_role(cluster, proposal_config):
+    socket, db = cluster
+    cases = Cases()
+    root, uid, name, _, body = cases.cases[1]
+    path = f"{root}/{uid}"
+    for tenant in (SYNTHETIC_TENANT_ID, OTHER):
+        sources = Cases(cases.originals)
+        with persistent(proposal_config, sources, socket, tenant=tenant) as client:
+            assert client.get(path, headers=auth(name)).status_code == 404
+            response = post(client, path, auth(name), body)
+            assert response.status_code == 200 and response.headers["idempotency-replayed"] == "false"
+            sources.versions[uid] = 1
+            assert post(client, path, auth(name), body).headers["idempotency-replayed"] == "true"
+        with psycopg.connect(storage(socket).dsn) as reader:
+            reader.execute("SET LOCAL ROLE longhao_m14")
+            reader.execute("SELECT set_config('app.tenant_id',%s,true)", (str(tenant),))
+            assert reader.execute("""
+                SELECT tenant_id, aggregate_id, state->'origin'->>'tenant_id' FROM recovery.governance_revision
+            """).fetchall() == [(tenant, uid, str(tenant))]
+            assert reader.execute("SELECT tenant_id,actor_id,idempotency_key FROM core.idempotency_record").fetchall() == [
+                (tenant, PERSONAS_BY_KEY[name].id, "original-key")]
+            assert reader.execute("SELECT tenant_id FROM core.outbox").fetchall() == [(tenant,)]
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                reader.execute("UPDATE recovery.governance_revision SET version=2")
+    assert counts(db) == (2,) * 4
+    cases.versions[uid] = 1
+    for role in ("postgres", "other_test"):
+        with persistent(proposal_config, cases, socket, user=role) as client:
+            unavailable(client.get(path, headers=auth(name)))
+            unavailable(post(client, path, auth(name), body))
+    db.execute("ALTER TABLE recovery.governance_revision NO FORCE ROW LEVEL SECURITY")
+    with persistent(proposal_config, cases, socket) as client:
+        unavailable(post(client, path, auth(name), body))
+    assert counts(db) == (2,) * 4
+
+
+def test_competing_connections(cluster, proposal_config):
+    socket, db = cluster
+    cases = Cases()
+    root, uid, name, module, body = cases.cases[1]
+    path = f"{root}/{uid}"
+    cases.grant(name, uid, "refresh")
+
+    class Journal:
+        def __getitem__(self, case):
+            # A synthetic authority observing only committed success evidence.
+            return db.execute("""
+                SELECT count(*) FROM core.audit_event
+                WHERE tenant_id=%s AND resource_id=%s AND action=%s AND outcome='success'
+            """, (SYNTHETIC_TENANT_ID, case, module.COMMAND)).fetchone()[0]
+
+    cases.versions = Journal()
+    with persistent(proposal_config, cases, socket) as left, persistent(proposal_config, cases, socket) as right, \
+            ThreadPoolExecutor(2) as pool:
+
+        def compete(payload, version, keys):
+            start = Barrier(2, timeout=10)
+
+            def submit(client, key):
+                start.wait()
+                return post(client, path, auth(name), payload, key=key, version=version)
+
+            # Keep both real backends in flight until their lock waits are observable.
+            with psycopg.connect(host=socket, user="postgres", dbname="postgres") as blocker:
+                blocker.execute("LOCK TABLE recovery.governance_revision IN ACCESS EXCLUSIVE MODE")
+                writers = [pool.submit(submit, client, key) for client, key in zip((left, right), keys, strict=True)]
+                end = time.monotonic() + 7
+                while db.execute("""SELECT count(DISTINCT pid) FROM pg_stat_activity
+                                    WHERE usename=%s AND wait_event_type='Lock'""", (APP,)).fetchone()[0] < 2:
+                    assert time.monotonic() < end, "did not observe two concurrent writers"
+                    time.sleep(.02)
+            return [writer.result(timeout=20) for writer in writers]
+
+        same = compete(body, 0, ("same-key", "same-key"))
+        assert [r.status_code for r in same] == [200, 200] and same[0].json() == same[1].json()
+        assert {r.headers["idempotency-replayed"] for r in same} == {"true", "false"}
+        assert counts(db) == (1,) * 4
+        different = compete({"action": "refresh"}, 1, ("writer-a", "writer-b"))
+        assert sorted(r.status_code for r in different) == [200, 412]
+        assert counts(db) == (2,) * 4
+        assert db.execute("SELECT sequence_no FROM core.outbox ORDER BY sequence_no").fetchall() == [(1,), (2,)]
+
+
+def test_failure_at_each_write_and_commit(cluster, proposal_config):
+    socket, db = cluster
+    cases = Cases()
+    with persistent(proposal_config, cases, socket) as client:
+        for table in ("core.audit_event", "core.outbox", "core.idempotency_record",
+                      "recovery.governance_revision", "commit"):
+            if table == "commit":
+                db.execute("""CREATE CONSTRAINT TRIGGER fault AFTER INSERT ON recovery.governance_revision
+                              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION core.synthetic_fault()""")
+                target = sql.Identifier("recovery", "governance_revision")
+            else:
+                target = sql.Identifier(*table.split("."))
+                db.execute(sql.SQL("""CREATE TRIGGER fault AFTER INSERT ON {}
+                                      FOR EACH ROW EXECUTE FUNCTION core.synthetic_fault()""").format(target))
+            try:
+                for root, uid, name, _, body in cases.cases:
+                    unavailable(post(client, f"{root}/{uid}", auth(name), body))
+                    assert counts(db) == (0,) * 4
+            finally:
+                db.execute(sql.SQL("DROP TRIGGER fault ON {}").format(target))
+        for root, uid, name, _, body in cases.cases:
+            result = post(client, f"{root}/{uid}", auth(name), body)
+            assert result.status_code == 200 and result.headers["idempotency-replayed"] == "false"
+        assert counts(db) == (3,) * 4
+
+
+def test_unregistered_events_rollback(cluster):
+    socket, db = cluster
+    cases = Cases()
+    with persistent(PlatformConfig(environment="test"), cases, socket) as client:
+        for root, uid, name, _, body in cases.cases:
+            response = post(client, f"{root}/{uid}", auth(name), body)
+            assert response.status_code == 500 and response.json()["code"] == "EVENT_CONTRACT_NOT_REGISTERED"
+            assert counts(db) == (0,) * 4
