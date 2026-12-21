@@ -1,7 +1,7 @@
 Base-commit: 593d15abe76e1d1dad681184af57789ed136bd7f
 
 diff --git a/apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx b/apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx
-index 1d35878d8e9dd14415778b665ed91f8413aa99d5..eec7d45652bb819d7998f6d2fc16f20f9c836b7e 100644
+index 1d35878d8e9dd14415778b665ed91f8413aa99d5..17ef58108f8be3715af0b61063dac176f2a1c5b0 100644
 --- a/apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx
 +++ b/apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx
 @@ -1,5 +1,6 @@
@@ -48,7 +48,7 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..eec7d45652bb819d7998f6d2fc16f20f
 
 -  const allGatesPass = GATE_KEYS.every((key) => key === "payment" ? true : PASSING.has(gates[key]));
 +  const allGatesPass = GATE_KEYS.every(key => key === "payment" || PASSING.has(gates[key]))
-+    && gates.references.kycSubmissionId && gates.references.suitabilityAssessmentId && gates.references.businessClearanceId;
++    && Boolean(gates.references.kycSubmissionId && gates.references.suitabilityAssessmentId && gates.references.businessClearanceId);
    const acceptance = state.kind === "conflict" || state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
 -  const alreadyAccepted = Boolean(applicationStatus?.companyAcceptedAt);
 -  const canDecide = !alreadyAccepted && (acceptance ? isAllowed(acceptance.allowed_actions, "decide_company_acceptance") : true);
@@ -76,7 +76,7 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..eec7d45652bb819d7998f6d2fc16f20f
    };
 
    return (
-@@ -62,12 +83,21 @@ export function AcceptanceWorkbench({
+@@ -62,12 +83,22 @@ export function AcceptanceWorkbench({
        <h1 id="acceptance-title">公司接受工作台</h1>
        {state.kind === "conflict" && <div role="alert"><p>{state.message}</p><button onClick={onReload}>重載版本</button></div>}
        {state.kind === "processing" && <p role="status">決策處理中，收據：{state.receiptId}</p>}
@@ -88,7 +88,8 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..eec7d45652bb819d7998f6d2fc16f20f
 +        <button type="button" onClick={onReload}>重載版本</button></p>}
 +      {hold?.kind === "unknown" && <p role="alert">決策結果未知，勿重送。原版本 {hold.version} · 原操作 {hold.key}
 +        {hold.reference && <> · 參考識別 {hold.reference}</>} <button type="button" onClick={onReload}>查詢原筆</button></p>}
-+      {hold?.kind === "confirmed" && <p role="status">原版本 {hold.version} · 決策收據 {hold.reference}</p>}
++      {hold?.kind === "confirmed" && <p role="status">原版本 {hold.version} · 決策收據 {hold.reference}
++        <button type="button" onClick={onReload}>查詢原筆</button></p>}
        {acceptance && <p role="status">本次公司決策：{acceptance.decision}（{new Date(acceptance.decided_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}）</p>}
        {!acceptance && applicationStatus?.companyAcceptedAt && <section aria-label="公司承接狀態">
          <p role="status"><strong>公司已承接</strong>：{new Date(applicationStatus.companyAcceptedAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}</p>
@@ -99,7 +100,7 @@ index 1d35878d8e9dd14415778b665ed91f8413aa99d5..eec7d45652bb819d7998f6d2fc16f20f
        <table>
          <caption>四項審核狀態（全部通過才可接受；付款不是必要前提，拒絕可在收款後發生）</caption>
          <thead><tr><th scope="col">項目</th><th scope="col">狀態</th></tr></thead>
-@@ -83,16 +113,16 @@ export function AcceptanceWorkbench({
+@@ -83,16 +114,16 @@ export function AcceptanceWorkbench({
          <dt>適合度評估紀錄</dt><dd>{gates.references.suitabilityAssessmentId ?? "尚未建立"}</dd>
          <dt>業務放行紀錄</dt><dd>{gates.references.businessClearanceId ?? "尚未建立"}</dd>
        </dl>
@@ -164,7 +165,7 @@ index 1bb03449780a7f8c400ddcd7f6cb7dc286c2aeb9..84603473c422a6f84976f20395daad91
        replayed: response.headers.get("Idempotency-Replayed") === "true",
      };
 diff --git a/apps/admin/src/screens/onboarding.tsx b/apps/admin/src/screens/onboarding.tsx
-index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..b1c7252ee5577d9adb5fba92c724e24e3a23791d 100644
+index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..fb33450d3e1e033b121891b5e3e3815b46b9c48c 100644
 --- a/apps/admin/src/screens/onboarding.tsx
 +++ b/apps/admin/src/screens/onboarding.tsx
 @@ -1,10 +1,11 @@
@@ -256,7 +257,7 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..b1c7252ee5577d9adb5fba92c724e24e
 +    if (!session.live || !actor || !application || !scope || state.kind !== "empty" || hold || !reasonCode.trim()) return;
 +    const reservation = acquire(scope);
 +    if (!reservation) return;
-+    const original = { actor, version: application.version, decision, key: idempotencyKey("decide_company_acceptance") };
++    const original = { actor, version: application.version, decision, key: reservation.key };
 +    setError(null);
 +    let sent = false;
      try {
@@ -277,7 +278,7 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..b1c7252ee5577d9adb5fba92c724e24e
        if (!value.customer_signature_id) throw new Error("申請尚無客戶簽署紀錄，無法送出公司決策。");
        const body: Record<string, unknown> = {
          decision, reason_code: reasonCode, package_version_id: value.package_version_id,
-@@ -260,25 +311,56 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
+@@ -260,25 +311,57 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
            intended_effective_at: new Date().toISOString(), payment_condition_version: "payment-terms-2026.11",
          });
        }
@@ -294,6 +295,7 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..b1c7252ee5577d9adb5fba92c724e24e
 +      if (typeof receipt?.id === "string" && receipt.id && receipt.application_id === value.id && receipt.tenant_id === value.tenant_id
 +          && Number.isSafeInteger(receipt.version) && receipt.version > 0 && result.etag === '"' + receipt.version + '"'
 +          && receipt.actor_id === actor && receipt.decision === decision && Array.isArray(receipt.allowed_actions)
++          && Array.isArray(receipt.decision_evidence_ids) && receipt.decision_evidence_ids.includes(value.customer_signature_id)
 +          && Number.isFinite(Date.parse(receipt.decided_at))) {
 +        reservation.save({ ...original, kind: "confirmed", reference: receipt.id });
 +        if (session.live) {
@@ -302,18 +304,18 @@ index 6d4a4f74a3160dc80ce54ced79ff945fa75fec55..b1c7252ee5577d9adb5fba92c724e24e
 +        }
 +      }
 +    } catch (failure) {
-+      if (sent && failure instanceof M02ApiError) {
-+        const problem = failure.problem;
++      const denied = acceptanceDenied(failure);
++      const problem = sent && failure instanceof M02ApiError ? failure.problem : null;
++      const rejected = problem && [400, 422, 428].includes(problem.status);
++      if (problem) {
 +        if (problem.status === 412) reservation.save({ ...original, kind: "changed" });
-+        else if (acceptanceDenied(failure) || [400, 422, 428].includes(problem.status)) reservation.save(null);
-+        else reservation.save({ ...original, kind: "unknown", reference: problem.correlation_id });
++        else if (denied || rejected) reservation.save(null);
++        else if (problem.correlation_id) reservation.save({ ...original, kind: "unknown", reference: problem.correlation_id });
 +      }
 +      if (session.live) {
-+        if (acceptanceDenied(failure)) setState({ kind: "denied" });
++        if (denied) setState({ kind: "denied" });
 +        else if (!sent) setState(m01Failed<CompanyAcceptance>(failure));
-+        else if (failure instanceof M02ApiError && [400, 422, 428].includes(failure.problem.status)) {
-+          setError(describe(failure));
-+        }
++        else if (rejected) setError(describe(failure));
 +      }
 +    }
 +    reservation.finish();
@@ -354,11 +356,12 @@ index 8cc64046e5c4c611ca3b9b02769bc4b573899ba1..d0b9654ade5e3a477cce6ce1fc07390a
  }
 diff --git a/apps/admin/src/features/contracts_entitlements/acceptanceCommand.ts b/apps/admin/src/features/contracts_entitlements/acceptanceCommand.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..7db16096cf87def5bed5be80da863d8f0ab53bfa
+index 0000000000000000000000000000000000000000..52624c5ba02ebee1835e4985b026d55c4db7f612
 --- /dev/null
 +++ b/apps/admin/src/features/contracts_entitlements/acceptanceCommand.ts
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,91 @@
 +import { useSyncExternalStore } from "react";
++import { idempotencyKey } from "../../shell/runtime";
 +import type { Application } from "../customer_identity_application/types";
 +import type { CompanyAcceptance } from "./types";
 +
@@ -427,18 +430,19 @@ index 0000000000000000000000000000000000000000..7db16096cf87def5bed5be80da863d8f
 +
 +export function acquire(scope: string) {
 +  if (snapshot(scope) !== null) return null;
++  const key = idempotencyKey("decide_company_acceptance");
 +  active.add(scope);
 +  notify();
 +  let saved: string | null = null;
 +  function save(marker: Marker | null) {
 +    if (sessionStorage.getItem(scope) !== saved) throw new Error("原操作已變更。");
-+    if (marker) sessionStorage.setItem(scope, JSON.stringify(marker));
-+    else sessionStorage.removeItem(scope);
 +    saved = marker ? JSON.stringify(marker) : null;
++    if (saved) sessionStorage.setItem(scope, saved);
++    else sessionStorage.removeItem(scope);
 +    if (sessionStorage.getItem(scope) !== saved) throw new Error("無法保存原操作。");
 +  }
 +  return {
-+    save,
++    key, save,
 +    // Only release the transient GET/POST reservation. An unresolved
 +    // write keeps the marker installed before the POST.
 +    finish() {

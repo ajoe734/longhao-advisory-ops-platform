@@ -29,7 +29,16 @@ before(async () => {
   execFileSync("tar", ["-xf", "-"], { cwd: root, input: archive });
   if (!baseline) {
     assert.ok(readFileSync(patch, "utf8").startsWith("Base-commit: " + base + "\n"));
-    const apply = (...args) => execFileSync("git", ["apply", ...args, patch], { cwd: root });
+    const apply = (...args) => execFileSync("git", ["apply", ...args, patch], {
+      cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CEILING_DIRECTORIES: tmpdir() },
+    });
+    assert.deepEqual(apply("--numstat").trim().split("\n").map(line => line.split("\t")[2]).sort(), [
+      "apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx",
+      "apps/admin/src/features/contracts_entitlements/acceptanceCommand.ts",
+      "apps/admin/src/features/contracts_entitlements/api.ts",
+      "apps/admin/src/screens/onboarding.tsx",
+      "apps/admin/src/screens/subscriptions.tsx",
+    ]);
     apply("--check", "--whitespace=error");
     apply("--whitespace=error");
     assert.deepEqual(readFileSync(join(root, original)), readFileSync(join(repo, original)));
@@ -48,9 +57,11 @@ before(async () => {
           import { flushSync } from "react-dom";
           import { createRoot } from "react-dom/client";
           import { authorizedFetch } from "./shell/runtime";
+          import { App } from "./App";
           import { SubscriptionApplicationScreen } from "./screens/subscriptions";
           const root = createRoot(document.getElementById("root"));
           window.authorize = authorizedFetch;
+          window.renderApp = () => flushSync(() => root.render(<App />));
           window.render = (props, copies) => flushSync(() => root.render(
             Array.from({ length: copies }, (_, key) => <SubscriptionApplicationScreen key={key} {...props} />)
           ));
@@ -69,7 +80,7 @@ if (!baseline) test("DEV-3 unchanged in the patched archive", t => {
   const tap = execFileSync(process.execPath, ["--test", "--test-reporter=tap", original],
     { cwd: root, encoding: "utf8", env });
   assert.match(tap, /# tests 21\n# suites 0\n# pass 21\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0/);
-  t.diagnostic(tap.slice(tap.lastIndexOf("1..21")).trim());
+  t.diagnostic("DEV-3 21/21, skipped 0");
 });
 
 const uuid = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
@@ -113,9 +124,9 @@ async function until(check, description) {
   assert.fail("missing " + description);
 }
 
-function host(t, { get = id => read({ id }), post = () => success(), copies = 1, identity = actor } = {}) {
+function host(t, { get = id => read({ id }), post = () => success(), copies = 1, identity = actor, app = false } = {}) {
   const { window } = new JSDOM('<div id="root"></div>', {
-    url: "https://synthetic.invalid/admin/", runScripts: "outside-only", pretendToBeVisual: true,
+    url: "https://synthetic.invalid/admin/?as=acceptor#/applications/" + a, runScripts: "outside-only", pretendToBeVisual: true,
   });
   const { document } = window;
   const reads = [], posts = [], unexpected = [];
@@ -124,6 +135,10 @@ function host(t, { get = id => read({ id }), post = () => success(), copies = 1,
     const headers = new Headers(init.headers);
     const method = init.method ?? "GET";
     const request = { url, method, headers, body: init.body };
+    if (app && method === "GET" && url === "/internal/platform/dev-identities") return Response.json({ items: [actor] });
+    if (app && method === "GET" && url === "/health/ready") return Response.json({
+      status: "degraded", loaded_modules: 2, modules: ["M01", "M02"].map(module_id => ({ module_id, status: "loaded" })),
+    });
     for (const id of [a, b]) {
       if (url === path(id) + "/company-acceptance" && method === "POST") {
         posts.push(request);
@@ -152,7 +167,8 @@ function host(t, { get = id => read({ id }), post = () => success(), copies = 1,
     fetcher = session;
     window.render({ path: "/applications/" + id, template: "/applications/:id", identity, fetcher }, copies);
   }
-  render(a);
+  if (app) window.renderApp();
+  else render(a);
   const forms = () => [...document.querySelectorAll(".m02-panel form")];
   function restart() {
     window.unmount();
@@ -363,6 +379,7 @@ for (const [name, post, reference] of [
   ["409 idempotency conflict", () => problem(409), uuid(409)],
   ["malformed reply", () => new Response("invalid")],
   ["unrelated receipt", () => success({ application_id: b })],
+  ["mismatched signature", () => success({ decision_evidence_ids: [uuid(66)] })],
   ["another actor's receipt", () => success({ actor_id: uuid(50) })],
   ["unconfirmed response", () => Response.json(receipt, { status: 202, headers: { "X-Correlation-Id": uuid(202) } }), uuid(202)],
 ]) test("unknown " + name + " keeps original operation across reload and GET-only recovery", async t => {
@@ -433,4 +450,74 @@ test("denied recovery read hides all details without forgetting the original ope
   await ui.waitFor(key);
   ui.blocked();
   assert.equal(ui.posts.length, 1);
+});
+
+test("App UI-04 deep link uses the same authorized command for mixed clicks", async t => {
+  const ui = host(t, { app: true, post: () => success({ decision: "reject", contract_id: null }) });
+  await ui.ready();
+  assert.ok(ui.document.querySelector("#main .screen .m02-panel"));
+  ui.reason();
+  for (const action of ["reject", "accept", "request_changes"]) ui.click(action);
+  await until(() => ui.posts.length > 0, "routed command");
+  assert.deepEqual([ui.reads.length, ui.posts.length], [2, 1]);
+  assert.equal(JSON.parse(ui.posts[0].body).decision, "reject");
+  for (const request of [...ui.reads, ...ui.posts]) {
+    assert.equal(request.headers.get("Authorization"), actor.authorization);
+  }
+  await ui.waitFor(receipt.id);
+  ui.blocked();
+});
+
+test("confirmed return for changes can advance only after a fresh authorized version and a new click", async t => {
+  const ui = host(t, {
+    get: (_, n) => read({ version: n < 4 ? 7 : 8 }),
+    post: request => JSON.parse(request.body).decision === "request_changes"
+      ? success({ decision: "request_changes", contract_id: null }) : success({ id: uuid(20) }),
+  });
+  await ui.ready();
+  ui.reason();
+  ui.click("request_changes");
+  await ui.waitFor(receipt.id);
+  ui.blocked();
+  ui.control("查詢原筆");
+  await until(() => ui.reads.length === 3, "lagging GET");
+  await ui.settle();
+  ui.blocked();
+  assert.ok(ui.text().includes(receipt.id));
+  ui.control("查詢原筆");
+  await ui.waitFor("申辦版本 8");
+  assert.equal(ui.posts.length, 1);
+  ui.reason();
+  ui.click("accept");
+  await ui.waitFor(uuid(20));
+  assert.deepEqual(ui.posts.map(row => row.headers.get("If-Match")), ['"7"', '"8"']);
+  assert.notEqual(ui.posts[0].headers.get("Idempotency-Key"), ui.posts[1].headers.get("Idempotency-Key"));
+});
+
+test("failed recovery GET retries the read only and retains the original identifier", async t => {
+  const ui = host(t, { get: (_, n) => n === 3 ? problem(503) : read(), post: () => problem(503) });
+  await ui.ready();
+  ui.reason();
+  ui.click("request_changes");
+  await ui.waitFor("結果未知");
+  const key = ui.posts[0].headers.get("Idempotency-Key");
+  ui.control("查詢原筆");
+  await ui.waitFor("重查申辦");
+  ui.blocked();
+  ui.control("重查申辦");
+  await ui.waitFor(key);
+  ui.blocked();
+  assert.deepEqual([ui.reads.length, ui.posts.length], [4, 1]);
+  assert.ok(!JSON.stringify(ui.window.sessionStorage).includes("CASE_CHECK"));
+  assert.ok(!JSON.stringify(ui.window.sessionStorage).includes(actor.authorization));
+});
+
+test("a tab unable to save the recovery marker never issues a command", async t => {
+  const ui = host(t);
+  await ui.ready();
+  ui.window.Storage.prototype.setItem = () => { throw new Error("synthetic quota"); };
+  ui.reason();
+  ui.click("accept");
+  await ui.waitFor("重查申辦");
+  assert.deepEqual([ui.reads.length, ui.posts.length], [2, 0]);
 });
