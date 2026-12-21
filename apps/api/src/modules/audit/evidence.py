@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import lru_cache
 from itertools import islice
 from typing import Iterator
@@ -40,7 +40,7 @@ def wire_time(value: datetime | None = None) -> str:
     return (value or utc_now()).isoformat().replace("+00:00", "Z")
 
 
-def _observable(row: dict, record: dict, actor: Principal) -> bool:
+def _observable(row: dict, record: dict, actor: Principal, occurred_utc: datetime) -> bool:
     # Preserve the M14 classification boundary even when the principal has
     # several roles. UC-20 approves identified internal evidence only.
     return (
@@ -49,7 +49,7 @@ def _observable(row: dict, record: dict, actor: Principal) -> bool:
         and row["action"] != "restricted"
         and any(row["aggregate_type"] == scoped["aggregate_type"] and row["aggregate_id"] == scoped["aggregate_id"]
                 for scoped in record["scopes"])
-        and record["period_start"] <= row["occurred_at"][:10] < record["period_end"]
+        and record["period_start"] <= occurred_utc.date().isoformat() < record["period_end"]
     )
 
 
@@ -60,8 +60,19 @@ def _components() -> dict:
 
 @lru_cache(maxsize=8)
 def audit_schema(name: str) -> Draft202012Validator:
+    components = _components()
+    if name == "AuditEventPage":
+        # Only the provider's event time may carry an offset. Detach the
+        # shared YAML timestamp alias so audit metadata stays UTC-only.
+        components = deepcopy(components)
+        fields = components["schemas"]["AuditEvent"]["properties"]
+        stamp = fields["occurred_at"]
+        fields["occurred_at"] = {
+            **stamp,
+            "pattern": stamp["pattern"].replace("Z$", r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$"),
+        }
     return Draft202012Validator(
-        {"$ref": f"#/components/schemas/{name}", "components": _components()},
+        {"$ref": f"#/components/schemas/{name}", "components": components},
         format_checker=FormatChecker(),
     )
 
@@ -113,22 +124,28 @@ class M14AuditEvidence:
             if datetime.fromisoformat(batch["as_of"]) != as_of:
                 raise _invalid_page()
             previous = cursor
+            visible = []
             for row in rows:
                 # M14's UUID cursor is exclusive. Check progress before filtering
                 # so even a loop through entirely hidden rows terminates.
                 identifier = row["id"]
                 if str(UUID(identifier)) != identifier or (previous is not None and identifier <= previous):
                     raise _invalid_page()
-                if datetime.fromisoformat(row["occurred_at"]) > as_of or type(row["version"]) is not int:
+                try:
+                    occurred_utc = datetime.fromisoformat(row["occurred_at"]).astimezone(UTC)
+                except (ValueError, OverflowError) as error:
+                    raise _invalid_page() from error
+                if occurred_utc > as_of or type(row["version"]) is not int:
                     raise _invalid_page()
                 previous = identifier
+                if _observable(row, plan, actor, occurred_utc):
+                    visible.append(row)
             if next_cursor is not None and (not rows or next_cursor != previous):
                 raise _invalid_page()
-            for row in rows:
-                if _observable(row, plan, actor):
-                    if not row["action"]:
-                        raise _invalid_page()
-                    yield row
+            for row in visible:
+                if not row["action"]:
+                    raise _invalid_page()
+                yield row
             if next_cursor is None:
                 return
             cursor = next_cursor
