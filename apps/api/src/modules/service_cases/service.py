@@ -7,6 +7,7 @@ import hmac
 import re
 from typing import Any, Callable
 
+from .annual_review import AnnualReview, AnnualReviewSource, ReviewAvailability, ReviewStep, verified_obligation
 from .domain import (
     APPROVAL_MODES,
     ActorContext,
@@ -23,6 +24,7 @@ from .domain import (
     ESCALATION_QUEUES,
     ForbiddenError,
     IdempotencyReceipt,
+    InboxReceipt,
     INTAKE_CHANNELS,
     INTERACTION_DIRECTIONS,
     Job,
@@ -143,6 +145,8 @@ class ServiceCaseService:
         qualifications: ServiceQualificationPort | None = None,
         service_evidence: ServiceEvidencePort | None = None,
         finance_costs: FinanceCostPort | None = None,
+        annual_review_source: AnnualReviewSource | None = None,
+        review_availability: ReviewAvailability | None = None,
         refund_outcomes: RefundOutcomePort | None = None,
         technical_results: TechnicalResultPort | None = None,
         contact_evidence: ContactEvidencePort | None = None,
@@ -155,7 +159,7 @@ class ServiceCaseService:
             getattr(adapter, "is_fake", False)
             for adapter in (
                 repository, object_assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys,
-                qualifications, service_evidence, finance_costs, refund_outcomes, technical_results, contact_evidence,
+                qualifications, service_evidence, annual_review_source, review_availability, finance_costs, refund_outcomes, technical_results, contact_evidence,
             )
         ):
             raise RuntimeError("fake M13 adapters are forbidden in production")
@@ -169,6 +173,9 @@ class ServiceCaseService:
         self.qualifications = qualifications
         self.service_evidence = service_evidence
         self.finance_costs = finance_costs
+        self.annual_review_source = annual_review_source
+        self.review_availability = review_availability
+        self._synthetic = environment in {"development", "test"}
         self.refund_outcomes = refund_outcomes
         self.technical_results = technical_results
         self.contact_evidence = contact_evidence
@@ -239,11 +246,21 @@ class ServiceCaseService:
         if contact_consent and origin != "consented_event_followup":
             raise ValidationError("contact consent is only used for event follow-up", field_name="contact_consent_id")
         involves_contract = origin in {"contract_service", "annual_review"} or service_id or (origin == "professional_request" and contract_id)
-        if involves_contract and (
-            self.service_evidence is None or not customer_id or not contract_id
-            or self.service_evidence.contracted_service(context.tenant_id, customer_id, contract_id, self._clock(), service_id) is None
-        ):
-            raise ConflictError("active service for this customer and contract is required", code="contract_service_unavailable")
+        if involves_contract:
+            service = self.service_evidence.contracted_service(
+                context.tenant_id, customer_id, contract_id, self._clock(), service_id,
+            ) if self.service_evidence and customer_id and contract_id else None
+            if not service:
+                raise ConflictError("active service for this customer and contract is required", code="contract_service_unavailable")
+            if origin == "annual_review":
+                # The public intake has no authoritative obligation/cycle. Keep
+                # UX4's unclassified manual control only in isolated fake setups.
+                if context.principal_type != "staff":
+                    raise ForbiddenError("manual intake requires a staff principal")
+                if (self.annual_review_source is not None or not self._synthetic
+                        or not getattr(self.service_evidence, "is_fake", False)):
+                    raise ConflictError("use the contract obligation intake", code="annual_obligation_required")
+                service_id = service.contract_service_id
         if origin == "consented_event_followup" and (
             self.service_evidence is None or not customer_id or not contact_consent or not original_content_asset_id
             or not self.service_evidence.contact_consent(context.tenant_id, customer_id, contact_consent)
@@ -254,50 +271,73 @@ class ServiceCaseService:
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
-            case_id = new_id()
-            case_number = self._unique_case_number(state, context.tenant_id)
-            first_due = now + timedelta(hours=_FIRST_RESPONSE_HOURS[priority])
-            resolution_due = now + timedelta(hours=_RESOLUTION_HOURS[priority])
-            case = ServiceCase(
-                id=case_id,
-                tenant_id=context.tenant_id,
-                case_number=case_number,
-                version=1,
-                created_at=now,
-                updated_at=now,
-                status="new",
-                customer_id=customer_id,
-                intake_channel=intake_channel,
-                category=category,
-                subject=subject,
-                description=description,
-                priority=priority,
-                sla_policy_version=SLA_POLICY_VERSION,
-                first_response_due_at=first_due,
-                resolution_due_at=resolution_due,
-                contract_id=contract_id,
-                publication_id=publication_id,
-                payment_id=payment_id,
-                original_content_asset_id=original_content_asset_id, service_origin=origin,
-                contact_consent_id=contact_consent, opening_actor_id=context.actor_id, contract_service_id=service_id,
-            )
-            state.cases[(context.tenant_id, case_id)] = case
-            state.case_number_index[(context.tenant_id, case_number)] = case_id
-            sla_event_id = new_id()
-            state.sla_events[(context.tenant_id, sla_event_id)] = SlaEvent(
-                id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="started",
-                occurred_at=now, actor_id=context.actor_id, reason_code="case_opened",
-            )
-            self._emit(
-                state, event_type="support.case_opened", tenant_id=context.tenant_id,
-                aggregate_type="service_case", aggregate_id=case_id, aggregate_version=1,
-                correlation_id=correlation_id, idempotency_key=f"{idempotency_key}:case-opened",
-                payload={"case_id": case_id, "customer_id": customer_id, "category": category, "priority": priority},
-                now=now,
+            if origin == "annual_review":
+                for (tenant, _), existing in state.cases.items():
+                    if (tenant == context.tenant_id and existing.service_origin == origin
+                            and existing.contract_id == contract_id and existing.customer_id == customer_id
+                            and existing.contract_service_id in {None, service_id}):
+                        return self._case_outcome(existing, context, 200, state)
+            case = self._open_case(
+                state, context, now, correlation_id, idempotency_key, customer_id=customer_id,
+                intake_channel=intake_channel, category=category, subject=subject, description=description,
+                priority=priority, contract_id=contract_id, publication_id=publication_id, payment_id=payment_id,
+                original_content_asset_id=original_content_asset_id, origin=origin, contact_consent=contact_consent,
+                service_id=service_id,
             )
             return self._case_outcome(case, context, 201, state)
 
         return self._run_command(context, "create_service_case", idempotency_key, body, correlation_id, mutate)
+
+    def _open_case(
+        self, state: StoreState, context: ActorContext, now: datetime, correlation_id: str, idempotency_key: str,
+        *, customer_id: str | None, intake_channel: str, category: str, subject: str, description: str,
+        priority: str, contract_id: str | None, service_id: str | None, origin: str | None,
+        publication_id: str | None = None, payment_id: str | None = None, original_content_asset_id: str | None = None,
+        contact_consent: str | None = None, annual_review: AnnualReview | None = None,
+    ) -> ServiceCase:
+        case_id = new_id()
+        case_number = self._unique_case_number(state, context.tenant_id)
+        first_due = now + timedelta(hours=_FIRST_RESPONSE_HOURS[priority])
+        resolution_due = now + timedelta(hours=_RESOLUTION_HOURS[priority])
+        case = ServiceCase(
+            id=case_id,
+            tenant_id=context.tenant_id,
+            case_number=case_number,
+            version=1,
+            created_at=now,
+            updated_at=now,
+            status="new",
+            customer_id=customer_id,
+            intake_channel=intake_channel,
+            category=category,
+            subject=subject,
+            description=description,
+            priority=priority,
+            sla_policy_version=SLA_POLICY_VERSION,
+            first_response_due_at=first_due,
+            resolution_due_at=resolution_due,
+            contract_id=contract_id,
+            publication_id=publication_id,
+            payment_id=payment_id,
+            original_content_asset_id=original_content_asset_id, service_origin=origin,
+            contact_consent_id=contact_consent, opening_actor_id=context.actor_id, contract_service_id=service_id,
+            annual_review=annual_review,
+        )
+        state.cases[(context.tenant_id, case_id)] = case
+        state.case_number_index[(context.tenant_id, case_number)] = case_id
+        sla_event_id = new_id()
+        state.sla_events[(context.tenant_id, sla_event_id)] = SlaEvent(
+            id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="started",
+            occurred_at=now, actor_id=context.actor_id, reason_code="case_opened",
+        )
+        self._emit(
+            state, event_type="support.case_opened", tenant_id=context.tenant_id,
+            aggregate_type="service_case", aggregate_id=case_id, aggregate_version=1,
+            correlation_id=correlation_id, idempotency_key=f"{idempotency_key}:case-opened",
+            payload={"case_id": case_id, "customer_id": customer_id, "category": category, "priority": priority},
+            now=now, causation_id=annual_review.event_id if annual_review else None,
+        )
+        return case
 
     def list_service_cases(
         self,

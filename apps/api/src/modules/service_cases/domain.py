@@ -4,8 +4,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
+
+if TYPE_CHECKING:
+    from .annual_review import AnnualReview
 
 
 def utc_now() -> datetime:
@@ -167,6 +170,7 @@ class ServiceCase:
     handoff_credential_ref: str | None = None
     round_id: str | None = None
     prior_assignees: set[str] = field(default_factory=set)
+    annual_review: AnnualReview | None = None
 
     @property
     def work_queue(self) -> str:
