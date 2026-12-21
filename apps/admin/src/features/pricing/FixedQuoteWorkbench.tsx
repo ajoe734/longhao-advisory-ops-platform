@@ -1,7 +1,8 @@
 import { useId, useRef, useState, useSyncExternalStore } from "react";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
-  checkAcceptance, matchesRequest, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote, validHead, validId, validVersion, validWork,
+  checkAcceptance, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
+  validHead, validId, validVersion, validWork,
   type Outcome, type QuoteDocument, type QuoteHead, type QuoteRead, type QuoteRequest, type QuoteResult,
   type QuoteStatus, type QuoteWork,
 } from "./api";
@@ -91,6 +92,11 @@ function accessDenied(error?: QuoteError) {
   return error && [401, 403, 404].includes(error.status);
 }
 
+// Missing router composition fails before dispatch. Transport or persistence failure may follow commit.
+function uncertainWrite(error: QuoteError) {
+  return !error.status || error.status === 408 || (error.status >= 500 && error.code !== "QUOTE_AUTHORITY_UNAVAILABLE");
+}
+
 function message(error: QuoteError) {
   if (error.status === 401 || error.status === 403) return "身分失效或無權操作，請由授權人員核對原件。";
   if (error.status === 404) return "查無報價或此版本不可見，請核對原案件。";
@@ -114,6 +120,7 @@ type Attempt = { command: QuoteRequest; sent: string } & (
 let nextSlot = 0;
 function createSlot() {
   const listeners = new Set<() => void>();
+  const submittedReceipts = new Set<string>();
   let value: { last?: Attempt; readDenial?: QuoteError } = {};
   function update(next: typeof value) {
     value = next;
@@ -122,7 +129,13 @@ function createSlot() {
   return {
     id: ++nextSlot,
     get: () => value,
-    set(last: Attempt) { update({ ...value, last }); },
+    hasReceipt: (id: string) => submittedReceipts.has(id),
+    set(last: Attempt) {
+      if (last.command.receiptId && (last.kind === "result" || (last.kind === "error" && uncertainWrite(last.error)))) {
+        submittedReceipts.add(last.command.receiptId);
+      }
+      update({ ...value, last });
+    },
     setReadDenial(readDenial?: QuoteError) { update({ ...value, readDenial }); },
     subscribe(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); },
   };
@@ -174,7 +187,17 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const { last, readDenial } = snapshot;
   const pending = last?.kind === "pending";
   const busy = loading || pending;
-  const attempt = last && (pending || last.command.version >= (pinned?.version ?? 0)) ? last : undefined;
+  const allowed = work && grants.includes(work.operation) && (human
+    ? work.operation !== "receive_quote_receipt" : work.operation === "receive_quote_receipt");
+  const valid = allowed && validWork(id, work, current);
+  const receiptId = valid && work.operation === "receive_quote_receipt" ? work.evidence_id : undefined;
+  const submitted = receiptId && slot.hasReceipt(receiptId);
+  // Quote.receive may acknowledge a duplicate without advancing the aggregate. Only a different
+  // original for those same terms may proceed, and only while the quote still accepts observations.
+  const nextReceipt = valid && receiptId && !submitted && pinned && last?.kind === "result" && !last.result.replayed
+    && last.result.version === last.command.version && ["awaiting_customer", "accepted", "rejected"].includes(last.result.status)
+    && matchesTerms(last.command, work, pinned);
+  const attempt = last && !nextReceipt && (pending || last.command.version >= (pinned?.version ?? 0)) ? last : undefined;
   const visible = attempt && grants.includes(attempt.command.operation);
   const result = visible && attempt.kind === "result" ? attempt.result : undefined;
   const failure = visible && attempt.kind === "error" ? attempt.error : undefined;
@@ -182,9 +205,6 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const compared = result ?? pinned;
   const mismatch = latest && compared && (latest.version !== compared.version
     || latest.number !== compared.number || latest.digest !== compared.digest);
-  const allowed = work && grants.includes(work.operation) && (human
-    ? work.operation !== "receive_quote_receipt" : work.operation === "receive_quote_receipt");
-  const valid = allowed && validWork(id, work, current);
   const canRecover = failure?.status === 503 && failure.code === "QUOTE_AUTHORITY_UNAVAILABLE"
     && latest && view?.kind === "read" && view.after === attempt && attempt && !mismatch && pinned && valid
     && !readDenial;
@@ -193,9 +213,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     : canRecover ? new QuoteError(0, "QUOTE_ORIGINAL_CHANGED") : failure);
   const denied = readDenial || accessDenied(error) || accessDenied(failure);
   const conflict = error && [409, 412].includes(error.status);
-  // Missing router composition fails before dispatch. Transport or persistence failure may follow commit.
-  const uncertain = failure && (!failure.status || failure.status === 408
-    || (failure.status >= 500 && failure.code !== "QUOTE_AUTHORITY_UNAVAILABLE"));
+  const uncertain = failure && uncertainWrite(failure);
   const unknown = uncertain || (latest ? observation(latest) === "unknown" : result?.status === "unknown");
 
   async function query(load: () => Promise<View>) {
@@ -245,7 +263,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     if (!allowed) return "此身分無權執行這項報價操作。";
     if (!valid) return "缺少有效的固定條件、核決理由或同版原件，請核對權威來源。";
     if (!locate) return "缺少原報價查詢入口，請由授權人員接回。";
-    if ((attempt && !retry) || error || mismatch || unknown) return "請查詢原報價並取得最新授權，原操作不會重送。";
+    if (submitted || (attempt && !retry) || error || mismatch || unknown) return "請查詢原報價並取得最新授權，原操作不會重送。";
     if (view?.kind === "read" && view.archived) return "歷史版本不能執行命令。";
     if (human && current && !latest) return "請先讀取最新報價，核對狀態版與條件版。";
     if (work.operation === "create_quote" && latest) return "已有報價，請重新檢視版本。";
@@ -259,7 +277,8 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
 
   async function submit() {
     if (blocked || !work || busy || reading.current || slot.get() !== snapshot) return;
-    if (retry && (!pinned || !validWork(id, work, pinned) || !matchesRequest(retry, work, pinned))) {
+    if ((retry && (!pinned || !validWork(id, work, pinned) || !matchesRequest(retry, work, pinned)))
+      || (work.operation === "receive_quote_receipt" && work.evidence_id !== receiptId)) {
       setView({ kind: "failed", error: new QuoteError(0, "QUOTE_ORIGINAL_CHANGED") });
       return;
     }
@@ -283,7 +302,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
 
   const canCheck = human && pinned && approved && !attempt && !denied && !conflict && !mismatch && !unknown
     && !(view?.kind === "read" && view.archived);
-  const showWork = valid && approved && !denied && (!attempt || retry) && !error && !mismatch && view?.kind !== "preview"
+  const showWork = valid && approved && !denied && !submitted && (!attempt || retry) && !error && !mismatch && view?.kind !== "preview"
     && !(view?.kind === "read" && view.archived);
   return <section className="workbench" aria-label="固定報價" aria-busy={busy}>
     <header>
@@ -318,7 +337,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     {!busy && unknown && <StatePanel kind="unknown" request={id} owner="原案件承辦人"
       sent={attempt?.sent ?? "未提供"} last={view?.kind === "read" ? view.at : "尚未查詢"} query={locate}
       guidance="回執未知或命令結果待查。請由有讀權人員核對原報價與回執。" />}
-    {!busy && !unknown && (attempt || conflict) && locate &&
+    {!busy && !unknown && (attempt || submitted || conflict) && locate &&
       <button type="button" onClick={locate}>查詢原筆</button>}
     {canCheck && <div className="lookup">
       {grants.includes("preview_quote") && <button type="button" disabled={busy}

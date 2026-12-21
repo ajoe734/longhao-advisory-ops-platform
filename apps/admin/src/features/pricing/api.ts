@@ -175,6 +175,7 @@ export function prepareQuote(id: string, work: QuoteWork, current?: QuoteHead) {
     document: JSON.stringify(publicDocument(work.document)),
     action: work.operation === "decide_quote" ? work.action : undefined,
     reason: work.operation === "decide_quote" ? work.reason : undefined,
+    receiptId: work.operation === "receive_quote_receipt" ? work.evidence_id : undefined,
     key: idempotencyKey(work.operation), body: references(work),
   });
 }
