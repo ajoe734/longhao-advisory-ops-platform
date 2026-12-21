@@ -455,12 +455,7 @@ def _client(host, identity):
     return TestClient(app)
 
 
-def test_routed_two_members_recover_original_without_resend(pg, operator, member_a, member_b):
-    from unittest.mock import Mock
-
-    from modules.legendflow_delivery.ports import SendOutcome
-    from workers.tasks.legendflow_delivery.tasks import LocalEventBus
-
+def _two_member_host(pg):
     first = _host(pg.dsn)
     first.recipients.set(TENANT, PUBLICATION_X, [
         RecipientSnapshot(RECIPIENT_A1, MEMBER_A, ENTITLEMENT_A1, 1, "active_entitlement"),
@@ -469,6 +464,62 @@ def test_routed_two_members_recover_original_without_resend(pg, operator, member
     second_right = replace(first.entitlements.current(TENANT, ENTITLEMENT_A1),
                            customer_id=MEMBER_B, entitlement_id=ENTITLEMENT_B)
     first.entitlements.set(TENANT, second_right)
+    return first
+
+
+@pytest.mark.parametrize("operation", ["reconcile", "webhook"])
+def test_outbox_does_not_collide_when_two_actors_reuse_a_command_key(pg, operator, operation):
+    from conftest import send_receipt
+    from modules.legendflow_delivery.ports import SendOutcome
+    from workers.tasks.legendflow_delivery.tasks import LocalEventBus
+
+    first = _two_member_host(pg)
+    for recipient in (RECIPIENT_A1, RECIPIENT_B):
+        first.channel_send.queue(f"{PUBLICATION_X}:{recipient}:legendflow", SendOutcome("timeout", recipient))
+    assert first.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"
+    assert first.dispatch_worker(environment="test").run_once("initial", TENANT).unknown == 2
+    rows = first.service(environment="test").list_deliveries(operator).data["items"]
+    assert len(rows) == 2
+    for index, row in enumerate(rows):
+        host = _host(pg.dsn)
+        service = host.service(environment="test")
+        ref = row["provider_message_ref"]
+        if operation == "reconcile":
+            actor = replace(operator, actor_id=(OPERATOR, SUPERVISOR)[index])
+            host.channel_send.seed_accepted(f"{PUBLICATION_X}:{ref}:legendflow", ref)
+            result = service.reconcile_delivery(actor, row["id"], {"reason_code": "check"},
+                                                expected_version=row["version"], idempotency_key="shared-key")
+        else:
+            key_id = WEBHOOK_KEY_ID if index == 0 else "synthetic-second-adapter"
+            if index:
+                pg.db.execute("INSERT INTO core.actor (tenant_id,id,subject_ref,actor_type,display_label) "
+                              "VALUES (%s,%s,%s,'service','fixture')",
+                              (TENANT, uuid5(_RECIPIENT_NAMESPACE_ACTOR, key_id), key_id))
+                host.integration_keys.register(IntegrationKey(key_id, TENANT, WEBHOOK_SECRET, "legendflow"))
+            body = {"delivery_id": row["id"], "provider_message_ref": ref, "event_id": str(uuid4()),
+                    "provider_status": "accepted", "provider_occurred_at": wire_time(NOW),
+                    "provider_receipt_asset_id": "71000000-0000-0000-0000-000000000001"}
+            result = send_receipt({"service": service, "clock": host.clock}, body,
+                                  key_id=key_id, idempotency_key="shared-key", nonce=uuid4().hex)
+        assert result.status == 202 and not result.idempotency_replayed
+
+    assert _counts(pg)["core.idempotency_record"] == 2
+    restarted = replace(_host(pg.dsn), publisher=LocalEventBus())
+    assert restarted.outbox_publisher(environment="test").run_once("relay", tenant_id=TENANT).processed == 6
+    events = [e for e in restarted.publisher.envelopes.values() if e["payload"]["state"] == "accepted"]
+    assert {e["payload"]["delivery_id"] for e in events} == {row["id"] for row in rows}
+    assert len({e["idempotency_key"] for e in events}) == 2
+    assert all(bool(e["payload"]["receipt_id"]) == (operation == "webhook") for e in events)
+
+
+def test_routed_two_members_recover_original_without_resend(pg, operator, member_a, member_b):
+    from unittest.mock import Mock
+
+    from modules.legendflow_delivery.ports import SendOutcome
+    from workers.tasks.legendflow_delivery.tasks import LocalEventBus
+
+    first = _two_member_host(pg)
+    second_right = first.entitlements.current(TENANT, ENTITLEMENT_B)
     key = f"{PUBLICATION_X}:{RECIPIENT_B}:legendflow"
     first.channel_send.queue(key, SendOutcome("timeout"))
     assert first.consumer(tenant_id=TENANT, environment="test").consume(_created()).status == "applied"

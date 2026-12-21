@@ -634,16 +634,8 @@ class LegendflowDeliveryService:
             if changed:
                 message.version += 1
                 message.updated_at = now
-                self._emit(
-                    state, event_type="delivery.status_changed", tenant_id=context.tenant_id, aggregate_type="delivery",
-                    aggregate_id=message.id, aggregate_version=message.version, correlation_id=correlation_id,
-                    idempotency_key=f"{idempotency_key}:status-changed", now=now,
-                    payload={
-                        "delivery_id": message.id, "publication_id": message.publication_id, "customer_id": message.customer_id,
-                        "channel": message.channel, "state": message.status, "receipt_id": receipt.id,
-                        "read_at": wire_time(message.read_at) if message.read_at else None,
-                    },
-                )
+                self._emit_status_changed(state, message, correlation_id=correlation_id, causation_id=None,
+                                          now=now, receipt_id=receipt.id)
             status = "accepted" if changed else "quarantined"
             return _Outcome(
                 {"receipt_id": receipt.id, "event_id": event_id, "status": status, "received_at": wire_time(receipt.received_at), "correlation_id": correlation_id},
@@ -726,16 +718,7 @@ class LegendflowDeliveryService:
             message.updated_at = now
             self._audit(state, context, "reconcile_delivery", "delivery", message.id, message.version, correlation_id, "succeeded", None, reason_code)
             if changed:
-                self._emit(
-                    state, event_type="delivery.status_changed", tenant_id=context.tenant_id, aggregate_type="delivery",
-                    aggregate_id=message.id, aggregate_version=message.version, correlation_id=correlation_id,
-                    idempotency_key=f"{idempotency_key}:reconciled", now=now,
-                    payload={
-                        "delivery_id": message.id, "publication_id": message.publication_id, "customer_id": message.customer_id,
-                        "channel": message.channel, "state": message.status, "receipt_id": None,
-                        "read_at": wire_time(message.read_at) if message.read_at else None,
-                    },
-                )
+                self._emit_status_changed(state, message, correlation_id=correlation_id, causation_id=None, now=now)
             return _Outcome(message.to_api(self._delivery_actions(state, message, context)), 202, "delivery", message.id, message.version)
 
         return self._run_command(context, "reconcile_delivery", idempotency_key, request, correlation_id, mutate, default_status=202, area="reconcile")
@@ -1277,14 +1260,19 @@ class LegendflowDeliveryService:
         )
         state.outbox[(tenant_id, event.event_id)] = event
 
-    def _emit_status_changed(self, state: StoreState, message: Delivery, *, correlation_id: str, causation_id: str | None, now: datetime) -> None:
+    def _emit_status_changed(
+        self, state: StoreState, message: Delivery, *, correlation_id: str, causation_id: str | None,
+        now: datetime, receipt_id: str | None = None,
+    ) -> None:
+        # Outbox keys are unique per tenant and producer. An HTTP command
+        # key can be reused by a different actor or integration in that tenant.
         self._emit(
             state, event_type="delivery.status_changed", tenant_id=message.tenant_id, aggregate_type="delivery",
             aggregate_id=message.id, aggregate_version=message.version, correlation_id=correlation_id, causation_id=causation_id,
             idempotency_key=f"status-changed:{message.id}:{message.version}", now=now,
             payload={
                 "delivery_id": message.id, "publication_id": message.publication_id, "customer_id": message.customer_id,
-                "channel": message.channel, "state": message.status, "receipt_id": None,
+                "channel": message.channel, "state": message.status, "receipt_id": receipt_id,
                 "read_at": wire_time(message.read_at) if message.read_at else None,
             },
         )
