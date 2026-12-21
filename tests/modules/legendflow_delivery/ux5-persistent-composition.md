@@ -2,6 +2,98 @@
 
 原卡 [UX5-DELIVERY](../../../project/ux-v5-workpackets/UX5-DELIVERY.md) 的 W02 逐會員狀態、W03 原筆查詢與拒送、W04 撤回與更正。資料表、交易、身分與部署前提見[提案契約](../../../database/proposals/ux-v5/delivery/persistence-contract.md)。本次未改母卡或其候選。
 
+## 2026-12-22 原筆恢復與撤權競爭
+
+本輪 Codex 租約 `codex-20261221T184038Z-f332a758`，同卡唯一 running worker。基準 `74193271ac02e968a9fdd27d3146c83d98e98bd5` 已含 DEV-7。開工分支與遠端同為 `6e68744adcee6b802a566c58ad4db03f19057974`。`origin/dev` 為 `aef7042f57fffab179fadfde22ffa5efb4d0a870`，多出稽核 0007 與定價測試，未同步或改寫歷史。下列為 owner 自驗，未交審。
+
+| 觸發與母卡位置 | 正式路徑及舊版重現 | 修正版及驗證 |
+| --- | --- | --- |
+| W03、W04 逾時後撤回、撤權、到期 | `service.process_job/cancel_queued_deliveries`。6e68744a 上 `unknown_after_stop` 三敗，工作各自被取消、停止或標成過期，沒有查回原通路受理證據 | 1b9b4db6 保留查原鍵的工作。查回同一筆 accepted，原編號不變，沒有 send、後續工作或會員可見內容。尚未送出的撤回工作仍立即取消 |
+| W03 通路拋出逾時、對帳在拒送查核期間先提交 | 6e68744a 上 `send_raises_timeout or reconciliation_wins` 二敗。TimeoutError 中斷 worker，另一例的 accepted 被覆寫成 suppressed 並多一筆 attempt | 1b9b4db6 將送出逾時記為 unknown，立即查詢，重啟後不重送。`mark_sending` 在拒送前也重讀工作及原筆，保留先提交的受理結果。以上兩列合跑 31 過 |
+| W02、W03 已收到 M02 撤權但外部仍回有效 | 1b9b4db6 上 `durable_revocation or feed_rechecks` 四敗。另一連線於派送查核中提交撤權仍送出，重建後仍有 feed 和下載票證，另有外部查核中過期仍可讀。`revoked_supporting` 加驗 feed 一敗 | ee58cd70 的 `_Unit.load` 載入報告授權需要的權益投影。`_entitlement_denial` 可拒絕舊的肯定回覆，最新有效事件加即時權威可恢復讀取。feed 在提交時核期限與所有關聯報告撤銷。合跑 27 過 |
+| W03 HTTP 重驅、通路已收件而提交失敗 | ee58cd70 上 `rebuilt_http_redrive` 及 `worker_crash` 各一敗。重驅成功仍顯示第一次排隊的決策，故障後的授權時間早了 10 秒 | 1f10ee64 的 `PendingSend`、`_Unit.load_jobs/save_jobs` 與提案檢查約束同時保存查核時點及決策。五次失敗後以 HTTP 重驅，權益途中過期回 409、同鍵仍拒絕，新鍵 202 可重播，只增加一次實際送出。另驗 deferred trigger 故障後撤回，再重建只查原鍵，取回原決策與時間。合跑 11 過 |
+
+窄測在上表指定舊版加新案例先執行，各失敗組退出 1。修正後依序執行以下三組，皆退出 0、無略過。外部邊界用合成資料及測試 port。PostgreSQL、正式服務、路由與工作程序皆走實作。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+M=tests/modules/legendflow_delivery
+P=$M/test_ux5_persistent_composition.py
+# 1b9b4db6ead9e117cab7df1fd2c9ef042ac8a899
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short "$P" "$M/test_uat.py" "$M/test_contract_worker_http.py" "$M/test_ux5_partial_recovery.py" -k 'unknown_after_stop or reconciliation_wins or send_raises_timeout or unresolved or withdrawal or worker_crash or interrupted_timeout or unrelated_rejection or restart_refuses or partial_recovery or entitlement_dependency'
+# ee58cd70f7a477056e3101565e08d98cf3ed185b
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short "$P" "$M/test_contract_worker_http.py" "$M/test_uat.py" "$M/test_ux5_partial_recovery.py" -k 'durable_revocation or feed_rechecks or revoked_supporting or contract_termination or provider_round_trips or partial_recovery or uat_m09_00'
+# 1f10ee6428f95ee2b3904e0fcd59b7623bce38bf
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short "$P" "$M/test_ux5_postgres_recovery.py" -k 'rebuilt_http_redrive or worker_crash or after_restart or two_process or webhook_commit or configured_platform or interrupted_timeout or unknown_after_stop'
+```
+
+### 本次完整回歸
+
+實作、提案及測試版 `1f10ee6428f95ee2b3904e0fcd59b7623bce38bf`，後續僅更新本文件及提案契約。Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、隔離 PostgreSQL 16.2。重跑下方「本輪整體回歸」命令及同一份 0007 抽驗腳本，各退出 0。
+
+- M09 206 過，0 敗、0 error、0 略過，191.88 秒。JUnit 分檔為既有 152、組裝 51、跨程序 3。組裝只有空 DSN 一例未連資料庫，PostgreSQL 以 0001–0006 加提案實跑 53 過、0 敗、0 略過，含跨程序恢復、提交故障回滾、並行同鍵、版本競爭、異戶隔離、斷線拒絕及本輪新案例。另套用 0007 後明示掛載、HTTP 原筆恢復通過，未重複計數。
+- S08.1 合成 82 過，0 敗、0 error、0 略過，38.04 秒。兩套各有一則 Starlette TestClient/httpx 棄用警告。沒有啟動產品或瀏覽器服務。沒有修改前端、共用 migration、契約或外部專案。
+- SQL 語法 10 檔、2728 陳述式。契約 14 模組、240 operations、407 schemas、64 events、正例 447、反例 475。公開倉庫定向檢查 2075 檔及 diff 空白檢查通過。未鎖候選，Antigravity 同版獨審、必要 CI、合併、正式 migration、母卡 W02/W03/W04 與 Windows 驗收均待辦。LegendFlow、通路、權益、身分、報告與 broker 仍為 NOT_CONNECTED。
+
+### 平台自動探索仍未通過
+
+在 `1f10ee6428f95ee2b3904e0fcd59b7623bce38bf` 用正式 manifest 及 `PlatformRuntime.discover_modules` 探測，退出 1。13 組中 4 過、9 敗、0 略過，獨立於 pytest 總數。test、development 的純 synthetic 與 production 的缺件拒絕符合預期。test、development 的 configured 查詢都是 200 零筆，直接再次呼叫 register 後有兩份 M09 路由，缺 host、缺 resolver、混用 synthetic 也都被載入。production 即使提供兩件仍為 broken 與 404。下方腳本在同一資料庫先建立一筆。每次重新 bootstrap，沒有呼叫明示掛載或替換註冊函式。
+
+```bash
+PYTHONPATH=tests/modules/legendflow_delivery:.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 - <<'PY'
+from contextlib import contextmanager
+from fastapi.testclient import TestClient
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_world import existing_world
+from modules.legendflow_delivery.composition import M09ContextResolver
+from modules.legendflow_delivery.plugin import register
+import test_ux5_persistent_composition as t
+
+failures = []
+with contextmanager(t.cluster.__wrapped__)() as cluster, contextmanager(t.pg.__wrapped__)(cluster) as pg:
+    first = t._host(pg.dsn)
+    assert first.consumer(tenant_id=t.TENANT, environment="test").consume(t._created()).status == "applied"
+    print("PG", pg.db.info.server_version)
+    for mode in ("test", "development", "production"):
+        for case in ("configured", "no-host", "no-resolver", "mixed", "synthetic"):
+            synthetic = case in {"mixed", "synthetic"}
+            if synthetic and mode == "production":
+                continue
+            config = PlatformConfig(environment=mode, synthetic_providers=synthetic, allow_missing_modules=False)
+            ports = t._HostContract()
+            runtime = PlatformRuntime.bootstrap(config, authenticator=ports, discover_modules=False)
+            if case not in {"no-host", "synthetic"}:
+                runtime.m09_host = t._configured_host(pg, ports)
+            if case not in {"no-resolver", "synthetic"}:
+                runtime.m09_context_resolver = M09ContextResolver(ports, ports)
+            runtime.discover_modules()
+            status, = [m.status for m in runtime.module_statuses if m.module_id == "M09"]
+            def mounts():
+                return sum("M09" in getattr(r, "tags", ()) for r in runtime.routers)
+            ok = case in {"configured", "synthetic"}
+            expected = ("loaded", 1) if ok else ("broken", 0)
+            observed = (status, mounts())
+            if case == "configured":
+                with TestClient(create_app(runtime)) as client:
+                    response = client.get("/api/v1/deliveries", headers={"authorization": "Bearer synthetic-host"})
+                    count = len(response.json()["items"]) if response.status_code == 200 else None
+                try:
+                    register(runtime)
+                except RuntimeError:
+                    pass
+                observed += (existing_world(runtime) is None, response.status_code, count, mounts())
+                expected += (True, 200, 1, 1)
+            print(mode, case, observed, observed == expected)
+            if observed != expected:
+                failures.append((mode, case))
+assert not failures, failures
+PY
+```
+
+依協作規範 §0.7 已請 Supervisor 核對衝突，將 `apps/api/src/modules/legendflow_delivery/plugin.py` 增列原卡。修改邊界為 `register` 在建立記憶體和 fake 前先選擇組裝。configured 交給既有 `register_configured(runtime)`。只有明示 synthetic 的 test 或 development 且未混用 host、resolver 才可選合成服務。接通後須將上述探測納入回歸，透過 discovery 重驗原筆對帳、每次身分核對及拒絕情境，再提交同版獨審及 CI。
+
 ## 來源與重現
 
 Codex 在 `codex/ux5-delivery-dev-8` 的原生租約 `codex-20261221T175144Z-812d2bab` 開工，核對時同卡 running worker 只有一位。基準 `origin/dev` 為 `74193271ac02e968a9fdd27d3146c83d98e98bd5`。DEV-7 [PR 357](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/357) 合併 `c85b65b700a344434b5a56d2d6726e8b5455c49d` 已在基準中。
