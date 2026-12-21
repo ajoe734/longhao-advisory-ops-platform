@@ -13,6 +13,7 @@
 | [migrations/0005_aml_cft.sql](migrations/0005_aml_cft.sql) | M04 查核、申請歷史、受限申報與回執、摘要及稽核鏈。已納入 M04/001、002 和 filing-lifecycle 提案，禁止再次套用 |
 | [migrations/0006_compliance.sql](migrations/0006_compliance.sql) | M14 UC-18 素材及制度的命令版本、收據／稽核／事件關聯與模組授權。已有 compliance schema 時停止 |
 | [migrations/0007_audit.sql](migrations/0007_audit.sql) | M14 UC-20 計畫、抽樣、原件與底稿。已有 internal_audit schema 時停止，禁止重套提案 |
+| [migrations/0009_payables.sql](migrations/0009_payables.sql) | M14 UX5-LEDGER W03/W05 供應商請款原件與逐版證據、maker/checker 授權。0008 由 MATCH-DEV-13 另案保留；已有 finance.payable 時停止 |
 | [catalog.json](catalog.json) | 機器可讀的表與逐欄規格 |
 | [data-dictionary.md](data-dictionary.md) | 模組 ownership、用途、PII 分級、保存分類、逐欄資料字典 |
 | [seeds/001_synthetic.sql](seeds/001_synthetic.sql) | 僅開發／測試用合成案例，不含真客戶或真憑證 |
@@ -111,3 +112,9 @@ OpenAPI 是對外契約，資料表是內部持久化模型，以下差異必須
 產生器從 0007 取得欄位、鍵、約束與索引，納入 catalog 和字典 1.3.0。驗證器離線逐表核對授權、強制 RLS 和唯一的 tenant_isolation 政策。政策須涵蓋全部操作與角色，USING 及 WITH CHECK 均比對當前租戶。另檢查母體、擷取及鎖樣的六個觸發器是否啟用、綁定正確函式且依約在寫入或提交時檢查。
 
 一般 PostgreSQL 另切換 M14 核對八表實際 RLS。跨程序重播與隔離結果見[稽核驗證紀錄](../tests/modules/audit/ux5-audit-migration.md)。[儲存契約](proposals/ux-v5/audit/runtime-storage-contract.md)列出物件、身分、來源、共用稽核鏈及政策的接線責任。
+
+## M14 應付與異人核准
+
+新庫依序執行 0001–0007、0009；0008 由 MATCH-DEV-13 另案保留，順序不影響本節。乾淨 0007 庫依[升級程序](migration-operations.md#10-ux5-ledger-0009)只執行 0009。已有 `finance.payable` 時停止，不得另外載入應付提案或由測試補授權。兩表均強制租戶 RLS；`longhao_m14` 對 `finance.payable` 只有 SELECT、指定欄位 INSERT 與 `updated_at` 欄位 UPDATE，對 `finance.payable_history` 只有 SELECT、INSERT，兩表皆不可 DELETE。
+
+`python3 database/tools/build_schema.py` 從 0009 讀取欄位、複合鍵、CHECK、GENERATED STORED 投影及 `payable_current_revision` 延遲外鍵，納入 catalog 和字典 1.4.0。驗證器離線逐表核對強制 RLS、唯一約束數量、不可變與 CAS 觸發器及模組授權邊界。一般 server 另確認切到 M14 後兩表實際 RLS 生效。合成帳號的讀寫隔離、CAS 競爭、各寫入點故障回滾及重啟後查原由 [UX5-LEDGER 應付遷移驗證](../tests/modules/payables/ux5-payables-migration.md)驗證。正式來源、分攤沖銷、待核、月結控制總額、支付批次與母卡外部驗收仍依[持久化契約](proposals/ux-v5/ledger/payables-contract.md)接管。

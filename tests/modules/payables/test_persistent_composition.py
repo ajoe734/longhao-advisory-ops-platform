@@ -25,8 +25,9 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
+from database.tools.verify_database import numbered_migrations
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.contracts import PlatformConfig, ROOT as PLATFORM_ROOT
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.types import PlatformError
 from modules.payables.composition import compose_payables
@@ -36,8 +37,7 @@ from test_commands import CHECKER, MAKER, TENANT, Source, proposal
 from test_http import OPERATOR, REVIEWER, ROOT as API_ROOT, headers, problem, write
 from tests.modules.audit.verify_population_schema import binaries
 
-SCHEMA = [*sorted((PLATFORM_ROOT / "database/migrations").glob("*.sql")),
-          PLATFORM_ROOT / "database/proposals/ux-v5/ledger/payables.sql"]
+SCHEMA = numbered_migrations()
 OTHER = UUID(int=15307)
 APP = "payables_pc_test"
 

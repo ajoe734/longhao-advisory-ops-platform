@@ -33,7 +33,7 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m py
 PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m pytest -q -p no:cacheprovider tests/modules/payables/test_postgres_proposal.py -k offline --tb=short
 ```
 
-A 為 24 通過、0 失敗、0 略過。B 無診斷。C 為 50 通過、0 略過。A、C 各有既有的 Starlette TestClient 棄用警告。D 為 1 通過、42 未選，使用單使用者離線引擎驗證中央 0001–0005 與 [DEV-4 SQL 提案](../../../database/proposals/ux-v5/ledger/payables.sql) 六版歷程。一般 PG 後端、雙連線及 RLS 由既有 CI 執行，見 [DEV-4 證據界線](payables-postgres-proposal.md)。
+A 為 24 通過、0 失敗、0 略過。B 無診斷。C 為 50 通過、0 略過。A、C 各有既有的 Starlette TestClient 棄用警告。D 當時為 1 通過、42 未選，使用單使用者離線引擎驗證中央 0001–0005 與 DEV-4 SQL 提案（已由 DEV-8 移至正式 [0009](../../../database/migrations/0009_payables.sql)）六版歷程。一般 PG 後端、雙連線及 RLS 由既有 CI 執行，見 [DEV-4 證據界線](payables-postgres-proposal.md) 及[DEV-8 遷移紀錄](ux5-payables-migration.md)。
 
 A 以 Vite 記憶體編譯正式 TSX，React 掛載至 jsdom。測試宿主以標準輸入輸出連接 Python 行程內 TestClient。沿用 test_commands.Case、Source、proposal、test_http.write 和合成 issuer。每案明示 compose_payables，事件只在 TemporaryDirectory 擴充。測試操控來源、登入者及回覆交付時序，實跑 FastAPI、驗身、命令、事件驗證和記憶體交易。checked 逐次比對 GET／POST、強 ETag、狀態、收據、稽核、outbox 與 correlation。無網路服務、真實客戶、銀行或外部 provider。
 

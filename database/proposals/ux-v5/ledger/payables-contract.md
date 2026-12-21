@@ -1,6 +1,6 @@
 # UX5-LEDGER-DEV-3｜M14 供應商請款至異人核准的契約提案
 
-[原卡 UX5-LEDGER](../../../../project/ux-v5-workpackets/UX5-LEDGER.md) 的 W03、W05，對應 UC-15-C 步驟 1、2 與 S15.3。[實測紀錄](../../../../tests/modules/payables/ux5-payables.md)。本提案尚未晉升中央契約或資料庫。
+[原卡 UX5-LEDGER](../../../../project/ux-v5-workpackets/UX5-LEDGER.md) 的 W03、W05，對應 UC-15-C 步驟 1、2 與 S15.3。[實測紀錄](../../../../tests/modules/payables/ux5-payables.md)。本提案尚未晉升中央契約。DEV-8 已將資料表及其授權納入[正式 0009](../../../migrations/0009_payables.sql)，[正式遷移與驗證紀錄](../../../../tests/modules/payables/ux5-payables-migration.md)分列本機和 hosted 結果。
 
 ## 唯一接線位置與權威來源
 
@@ -45,6 +45,6 @@ API steward 需同步 `api/build_contracts.py`、`openapi.yaml`、`operation-cat
 
 ## 持久化與原卡接回
 
-1. Data steward 需另排 migration。現有 `finance.invoice` 屬應收。建議新增 `finance.payable`，複合主鍵 (tenant_id, id)，唯一 (tenant_id, voucher_id)，版本 CAS、同租戶 actor 與來源引用、numeric(20,6) 金額勾稽及 maker/checker 約束。另存不可覆寫的版本證據與送核／核准歷史，對業務表與歷史表啟用 RLS。
-2. 持久化 repository 須讓來源核對與版本鎖、狀態、`core.idempotency_record`、`core.audit_event`、`core.outbox` 在同一交易完成。[0001_domains.sql](../../../migrations/0001_domains.sql) 的收據唯一鍵包含 actor、operation，但 outbox 唯一鍵為 tenant、producer、idempotency_key。記憶體 store 的事件鍵只在原鍵後加序號。PG adapter 須把 actor、operation 與序號納入穩定事件鍵，驗證跨操作同鍵不碰撞，並保留原收據範圍。需實跑正式 migration、非 owner 隔離、雙連線競爭、中途故障、重啟讀回、還原與重送。
+1. DEV-8 已依[升級程序](../../../migration-operations.md)將本節建議的資料表納入編號 migration。[0009](../../../migrations/0009_payables.sql) 從乾淨的 0007 建立 `finance.payable`（複合主鍵 (tenant_id, id)，唯一 (tenant_id, voucher_id)，版本 CAS、同租戶 actor 與來源引用）及 `finance.payable_history`（不可覆寫的版本證據、numeric(20,6) 金額勾稽及 maker/checker 約束、送核／核准歷史），兩表皆啟用 FORCE RLS。已有 `finance.payable` 時中止，不得猜測舊資料歸屬、匯入記憶體資料、另載提案或由測試補權。
+2. 持久化 repository 須讓來源核對與版本鎖、狀態、`core.idempotency_record`、`core.audit_event`、`core.outbox` 在同一交易完成。[0001_domains.sql](../../../migrations/0001_domains.sql) 的收據唯一鍵包含 actor、operation，但 outbox 唯一鍵為 tenant、producer、idempotency_key。記憶體 store 的事件鍵只在原鍵後加序號。PG adapter 須把 actor、operation 與序號納入穩定事件鍵，驗證跨操作同鍵不碰撞，並保留原收據範圍。已依[正式遷移與驗證紀錄](../../../../tests/modules/payables/ux5-payables-migration.md)實跑正式 migration、非 owner 隔離、雙連線競爭、中途故障、重啟讀回、還原與重送。
 3. 合併後 W03 接正式來源、S15.3、分攤與沖銷。W05 接待核、缺成本、應付控制總額與月結。仍需付款批次、異人放行、原指令查詢、銀行結果與未知鎖重送。核准沒有支付、總帳或成本認列效力。母卡與外部驗收保留。
