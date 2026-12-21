@@ -95,8 +95,9 @@ def test_m05_registers_decision_once(pg, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("configured M05 must not construct synthetic dependencies")
 
-    for name in ("InMemoryRepository", "CatalogRepository", "FakeWebhookSignatureVerifier"):
+    for name in ("InMemoryRepository", "FakeWebhookSignatureVerifier"):
         monkeypatch.setattr(plugin, name, forbidden)
+    monkeypatch.setattr("modules.catalog.CatalogRepository", forbidden)
     monkeypatch.setattr("modules.decision.synthetic.register", forbidden)
     plugin.register(runtime)
     _assert_routes(runtime)
@@ -155,14 +156,17 @@ def test_missing_or_untrusted_m05_dependencies_fail_before_mount(pg, field, valu
 @pytest.mark.parametrize("env", ["test", "development"])
 def test_synthetic_is_explicit_and_exclusive(env, monkeypatch):
     monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
-    for enabled in (False, True):
-        config = PlatformConfig(environment=env, synthetic_providers=enabled)
-        runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
-        if enabled:
-            runtime.decision_host = object()
-        with pytest.raises(RuntimeError):
-            plugin.register(runtime)
-        assert not runtime.routers and existing_world(runtime) is None
+    config = PlatformConfig(environment=env, synthetic_providers=False)
+    runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
+    with pytest.raises(RuntimeError):
+        plugin.register(runtime)
+    assert not runtime.routers and existing_world(runtime) is None
+
+    runtime = PlatformRuntime.bootstrap(replace(config, synthetic_providers=True), discover_modules=False)
+    runtime.decision_host = object()
+    with pytest.raises(RuntimeError):
+        plugin.register(runtime)
+    assert not runtime.routers and existing_world(runtime) is None
     del runtime.decision_host
     plugin.register(runtime)
     _assert_routes(runtime)

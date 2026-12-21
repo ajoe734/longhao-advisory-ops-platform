@@ -5,7 +5,7 @@ from threading import Lock
 from typing import Any
 
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
-from modules.catalog import CatalogRepository, PortfolioCatalogService
+from modules.catalog import PortfolioCatalogService
 from modules.catalog.http import create_fastapi_router as create_catalog_router
 
 from .adapter import resolve_pantheon_adapter_context
@@ -83,6 +83,7 @@ def _register(runtime: Any) -> None:
         port is None for port in (host, repository, catalog_repository, links)
     ):
         from longhao_platform.synthetic_world import world_for
+        from modules.catalog import CatalogRepository
 
         world = world_for(runtime)
         if world is None:
