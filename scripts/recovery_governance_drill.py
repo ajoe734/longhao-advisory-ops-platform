@@ -17,7 +17,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from database.tools.verify_database import numbered_migrations
+from database.tools.verify_database import GOVERNANCE_SCHEMA_SQL, numbered_migrations
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
@@ -241,10 +241,10 @@ def _cluster():
 
 
 def _prepare_source(db, cases):
-    # Roles are cluster-wide. The target
-    # must recover every object, grant, policy and row solely from the dump.
+    # Roles are cluster-wide. All target objects, grants, policies and rows must come from the dump.
     for path in numbered_migrations():
         db.execute(path.read_text(encoding="utf-8"))
+    db.execute(GOVERNANCE_SCHEMA_SQL)
     db.execute("""
         CREATE ROLE recovery_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
         CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
@@ -339,6 +339,7 @@ def _exercise(cluster: _Cluster, fault):
             _check_rls(storage)
             restored_cases = _cases(live)
             with cluster.admin("ops_restored") as target, _client(config, restored_cases, storage) as client:
+                target.execute(GOVERNANCE_SCHEMA_SQL)
                 restored = _measure(target, client, restored_cases)
                 _require(restored == before, "restored_state_mismatch")
                 restore_ms = _elapsed_ms(start)
