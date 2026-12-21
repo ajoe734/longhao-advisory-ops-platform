@@ -71,3 +71,96 @@ def test_conflict(at):
     row, = detail["records"]
     assert row["state"] == "diagnostic" and row["denominator"] == "0"
     assert {ref["id"] for ref in row["sources"]} >= {"entry", "run-yes", "run-no"}
+
+
+def test_replay_and_distinct_entitlements_in_same_group():
+    other = replace(ITEM, id="second", contract_id="second-contract")
+    rows = (decision("original"), decision("replay", at=AT.astimezone(TAIPEI),
+                                           service_ends_at=EXPIRY.astimezone(TAIPEI)),
+            decision("another", other))
+    metric, detail = snapshot(*rows, items=(ITEM, other))
+    assert (metric, detail) == snapshot(*reversed(rows), items=(other, ITEM))
+    group, = metric["groups"]
+    assert (group["value"], group["denominator"], group["gaps"]) == ("0", "2", [])
+    assert [row["id"] for row in detail["records"]] == ["entry", "second"]
+    assert {ref["id"] for ref in detail["records"][0]["sources"]} >= {"run-original", "run-replay"}
+
+
+def test_same_run_conflict_preserves_both_decisions_and_blocks_other_groups():
+    other = replace(ITEM, id="second", contract_id="second-contract")
+
+    def shared_run(state):
+        run = state.source_generations[TENANT, "run-a"]
+        state.source_generations[TENANT, run.id] = replace(run, source_event_ids=("a", "b"), excluded_count=2)
+
+    restricted = replace(decision("b", service_restricted=True), generation_id="run-a")
+    metric, detail = snapshot(decision("a"), restricted, decision("c", other),
+                              items=(ITEM, other), setup=shared_run)
+    assert metric["gaps"] and all(group["value"] is None for group in metric["groups"])
+    diagnostic, valid = detail["records"]
+    assert diagnostic["state"] == "diagnostic" and valid["denominator"] == "1"
+    assert sorted(ref["id"] for ref in diagnostic["sources"]) == ["a", "b", "entry", "run-a"]
+
+
+def test_cutoff_and_tenant_isolation():
+    yes = decision("yes", at=EXPIRY)
+    late = decision("late", at=EXPIRY + TICK, eligible=False)
+
+    def foreign(state):
+        seed(state, decision("foreign", eligible=False), tenant="other")
+
+    expected = snapshot(yes)
+    assert snapshot(yes, late, setup=foreign) == expected == snapshot(late, yes)
+    assert snapshot(yes, late, cutoff=EXPIRY + TICK) == snapshot(yes, cutoff=EXPIRY + TICK)
+    assert expected[0]["groups"][0]["denominator"] == "1"
+    assert snapshot(yes, cutoff=EXPIRY - TICK)[1]["total"] == 0
+
+
+@pytest.mark.parametrize("changes", [dict(eligible=False), dict(service_restricted=True)])
+def test_no_eligible_expiry(changes):
+    metric, detail = snapshot(decision("excluded", **changes))
+    assert metric["state"] == "unavailable" and metric["denominator"] == "0"
+    assert metric["groups"] == [] and detail["total"] == 0 and not detail["gaps"]
+
+
+@pytest.mark.parametrize("changes", [
+    dict(current_contract_id="wrong"), dict(customer_id="wrong"), dict(current_entitlement_id="wrong"),
+    dict(service_ends_at=EXPIRY + TICK), dict(condition="wrong"),
+])
+def test_missing_match(changes):
+    metric, detail = snapshot(decision("bad", **changes))
+    assert metric["gaps"] == detail["gaps"] and detail["gaps"]
+    assert metric["denominator"] is None and detail["total"] == 0
+
+
+@pytest.mark.parametrize("field,value", [
+    ("tenant_id", "foreign"), ("source", "S04"), ("id", "wrong"),
+    ("source_event_ids", ()), ("generated_at", AT + TICK),
+])
+def test_bad_generation_cannot_hide_behind_valid_decision(field, value):
+    def corrupt(state):
+        key = TENANT, "run-bad"
+        state.source_generations[key] = replace(state.source_generations[key], **{field: value})
+
+    yes, bad = decision("yes"), decision("bad", eligible=False)
+    metric, detail = snapshot(yes, bad, setup=corrupt)
+    assert (metric, detail) == snapshot(bad, yes, setup=corrupt)
+    assert metric["state"] == "unavailable" and metric["gaps"] == detail["gaps"]
+    assert metric["groups"][0]["value"] is None
+    assert "run-bad" not in {ref["id"] for ref in detail["records"][0]["sources"]}
+
+
+@pytest.mark.parametrize("at,expected", [(AT - TICK, "0"), (EXPIRY, "1"), (EXPIRY + TICK, "0")])
+def test_approved_renewal_window(at, expected):
+    def converted(state):
+        win = Conversion("win", TENANT, 1, at, at, "customer", "opp", "service", "application",
+                         "renewal", "transaction", "salesperson", (), (), "approved", decision_at=at)
+        state.conversions[TENANT, win.id] = win
+
+    row = replace(decision("yes"), opportunity_id="opp", reason="assigned")
+    metric, detail = snapshot(row, setup=converted)
+    group, = metric["groups"]
+    assert (group["value"], group["denominator"]) == (expected, "1")
+    record, = detail["records"]
+    assert record["numerator"] == expected
+    assert any(ref["id"] == "win" for ref in record["sources"]) == (expected == "1")

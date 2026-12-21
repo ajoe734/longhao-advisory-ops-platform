@@ -354,38 +354,68 @@ class ModuleFacts:
     def _renewal(state, tenant, period, entitlements):
         # S05 is the eligibility decision, not the population. Count the
         # expiring M02 entitlement even when no salesperson received a lead.
-        decisions = {row.signal.current_entitlement_id: row
-                     for (owner, _), row in state.source_decisions.items()
-                     if owner == tenant and row.signal.source == "S05" and row.evaluated_at <= period.as_of}
-        approved = {row.opportunity_id: row for row in scoped(state.conversions, tenant)
-                    if row.conversion_kind == "renewal" and row.decision_status == "approved"
-                    and row.decision_at and row.decision_at <= period.as_of}
-        members = {}
+        expiring = {item.id: item for item in entitlements
+                    if period.contains(item.valid_until) and item.created_at <= period.as_of
+                    and item.payment_condition_ref}
+        candidates = defaultdict(list)
         gaps = set()
-        for item in entitlements:
-            at = item.valid_until
-            if not period.contains(at) or item.created_at > period.as_of or not item.payment_condition_ref:
+        for (owner, key), row in state.source_decisions.items():
+            signal = row.signal
+            if owner != tenant or signal.source != "S05" or row.evaluated_at > period.as_of:
                 continue
-            decision = decisions.get(item.id)
-            if (not decision or decision.signal.current_contract_id != item.contract_id
-                    or decision.signal.customer_id != item.customer_id or decision.signal.service_ends_at != at
-                    or decision.signal.condition != "renewable_contract"
-                    or decision.evaluated_at > at or not decision.generation_id):
+            item = expiring.get(signal.current_entitlement_id)
+            if not item or row.evaluated_at > item.valid_until or signal.occurred_at > period.as_of:
+                continue
+            receipt = state.source_signal_receipts.get((tenant, "S05", key))
+            run = state.source_generations.get((tenant, receipt))
+            if (key != signal.id or signal.current_contract_id != item.contract_id
+                    or signal.customer_id != item.customer_id or signal.service_ends_at != item.valid_until
+                    or signal.condition != "renewable_contract" or signal.occurred_at > row.evaluated_at
+                    or not receipt or receipt != row.generation_id or not run or run.id != receipt
+                    or run.tenant_id != tenant or run.source != "S05" or key not in run.source_event_ids
+                    or run.generated_at != row.evaluated_at):
+                gaps.add("到期權益的 S05 判定與契約或來源批次不符，無法比較。")
+                continue
+            candidates[item.id].append(row)
+
+        approved = defaultdict(list)
+        for win in scoped(state.conversions, tenant):
+            if (win.conversion_kind == "renewal" and win.decision_status == "approved"
+                    and win.decision_at and win.decision_at <= period.as_of):
+                approved[win.opportunity_id].append(win)
+
+        samples = []
+        for item in expiring.values():
+            rows = candidates[item.id]
+            if not rows:
                 gaps.add("到期權益缺少相符的 S05 可續約判定。")
                 continue
-            if not decision.signal.eligible or decision.signal.service_restricted:
+            at = item.valid_until
+            refs = [Evidence("M02", "expiring_entitlement", item.id, at, str(item.version))]
+            # A run can contain several signals. Preserve their individual identities
+            # even when the run reference and the cohort outcome are identical.
+            outcomes = set()
+            for row in sorted(rows, key=lambda r: r.signal.id):
+                version = str(row.rule_number)
+                refs.append(Evidence("M10", "source_generation", row.generation_id, row.evaluated_at, version))
+                refs.append(Evidence("M10", "source_decision", row.signal.id, row.evaluated_at, version))
+                wins = [win for win in approved.get(row.opportunity_id, ())
+                        if row.opportunity_id and win.customer_id == item.customer_id
+                        and row.evaluated_at <= win.decision_at]
+                refs.extend(record("M10", "approved_renewal", win, win.decision_at)
+                            for win in sorted(wins, key=lambda w: w.id))
+                outcomes.add((row.rule_number, row.signal.eligible, row.signal.service_restricted,
+                              row.opportunity_id, bool(wins)))
+            evidence = tuple(dict.fromkeys(refs))
+            if len(outcomes) != 1:
+                gaps.add("同一到期權益的 S05 可續約判定衝突，無法比較。")
+                samples.append(Sample(item.id, at, ZERO, ZERO, evidence, "S05 判定衝突", "diagnostic"))
                 continue
-            group = f"{item.feature_code}／{at.astimezone(TAIPEI):%Y-%m}／S05@{decision.rule_number}"
-            refs = [Evidence("M02", "expiring_entitlement", item.id, at, str(item.version)),
-                    Evidence("M10", "source_generation", decision.generation_id,
-                             decision.evaluated_at, str(decision.rule_number))]
-            win = approved.get(decision.opportunity_id)
-            if win and win.customer_id == item.customer_id and decision.evaluated_at <= win.decision_at:
-                refs.append(record("M10", "approved_renewal", win, win.decision_at))
-            key = (item.customer_id, group)
-            if key not in members or len(refs) == 3:
-                members[key] = Sample(item.id, at, Decimal(int(len(refs) == 3)), Decimal(1), tuple(refs), group)
-        return Dataset("m02/m10-expiry-s05-v1", tuple(members.values()), tuple(gaps))
+            (number, eligible, restricted, _, renewed), = outcomes
+            if eligible and not restricted:
+                group = f"{item.feature_code}／{at.astimezone(TAIPEI):%Y-%m}／S05@{number}"
+                samples.append(Sample(item.id, at, Decimal(int(renewed)), Decimal(1), evidence, group))
+        return Dataset("m02/m10-expiry-s05-v2", tuple(samples), tuple(sorted(gaps)))
 
     @staticmethod
     def _service_cost(state, tenant, period):
