@@ -372,3 +372,178 @@ def test_postgres_cross_process_original_receipts(cluster):
         assert set(saved[11]) == {"aggregate_type", "aggregate_id", "version", "event_id", "snapshot_sha256"}
         assert saved[12] and saved[13] == previous
         previous = saved[14]
+
+
+def test_postgres_current_authority_and_isolation(cluster):
+    root, db = cluster
+    with persistent(root) as client:
+        body = draft(client)
+        proof = create_proof(body)
+        key = proof["idempotency_key"]
+        created = write(client, "/materials", body, key=key)
+        assert created.status_code == 201
+        path = "/materials/" + proof["aggregate_id"]
+        row = created.json()["versions"][0]
+        assert lookup(client, proof)["kind"] == "accepted"
+        for marker in ("colleague", "tenant-b"):
+            assert lookup(client, proof, marker) == UNKNOWN
+        assert read(client, path, AUDITOR).json()["allowed_actions"] == []
+        assert lookup(client, proof, AUDITOR, 403)["code"] == "AUTHORIZATION_DENIED"
+        assert read(client, "/materials", "tenant-b").json() == {"items": [], "next_cursor": None}
+        assert read(client, path, "tenant-b").status_code == 404
+        assert read(client, "/materials", "tenant-b", params={"cursor": proof["aggregate_id"]}).status_code == 422
+        assert write(client, path + "/submissions", target(row), "tenant-b", version=1).status_code == 404
+        problem(write(client, path + "/versions", body, "colleague", version=1),
+                403, "COMPLIANCE_MATERIAL_OWNER_REQUIRED")
+        # The same key from another authorized actor is a separate command.
+        colleague = write(client, "/materials", body, "colleague", key=key)
+        assert colleague.status_code == 201 and colleague.json()["id"] != proof["aggregate_id"]
+        assert counts(db) == (2,) * 4
+
+        dual = write(client, "/materials", body, "dual-role").json()
+        dual_path = "/materials/" + dual["id"]
+        revision = dual["versions"][0]
+        assert write(client, dual_path + "/submissions", target(revision), "dual-role", version=1).status_code == 200
+        problem(decision(client, dual_path + "/decisions", revision, 2, "approve", "dual-role"),
+                403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED")
+        assert decision(client, dual_path + "/decisions", revision, 2, "approve").status_code == 200
+        problem(decision(client, dual_path + "/decisions", revision, 3, "withdraw", REVIEWER),
+                403, "AUTHORIZATION_DENIED")
+        assert db.execute("SELECT count(*) FROM core.audit_event WHERE outcome='denied'").fetchone() == (3,)
+        assert counts(db) == (5,) * 4
+
+        def denied():
+            assert lookup(client, proof, status=403)["code"] == "AUTHORIZATION_DENIED"
+            assert write(client, "/materials", body, key=key).status_code == 403
+            for route in (path, "/materials", "/policies"):
+                assert read(client, route).status_code == 403
+
+        db.execute("UPDATE core.actor SET enabled=false WHERE tenant_id=%s AND id=%s", (TENANT, MARKETER.actor_id))
+        denied()
+        db.execute("UPDATE core.actor SET enabled=true WHERE tenant_id=%s AND id=%s", (TENANT, MARKETER.actor_id))
+        assert lookup(client, proof)["kind"] == "accepted"
+        _revoke(client, client.app.state.runtime)
+        denied()
+        assert counts(db) == (5,) * 4
+
+    for tenant, expected in ((TENANT, 5), (OTHER, 0)):
+        with psycopg.connect(config(root).compliance_storage.dsn) as reader:
+            reader.execute("SET LOCAL ROLE longhao_m14")
+            reader.execute("SELECT set_config('app.tenant_id',%s,true)", (str(tenant),))
+            for table in ("compliance.command_revision", "core.idempotency_record", "core.outbox"):
+                statement = sql.SQL("SELECT tenant_id FROM {}").format(sql.Identifier(*table.split(".")))
+                assert reader.execute(statement).fetchall() == [(tenant,)] * expected
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                reader.execute("UPDATE compliance.command_revision SET version=2")
+    for user in ("postgres", "other_test"):
+        with persistent(root, user) as client:
+            unavailable(read(client, path))
+            unavailable(write(client, "/materials", body, key=key))
+    db.execute("ALTER TABLE compliance.command_revision NO FORCE ROW LEVEL SECURITY")
+    with persistent(root) as client:
+        unavailable(read(client, path))
+        unavailable(write(client, "/materials", body, key=key))
+        assert lookup(client, proof, status=503)["code"] == "COMPLIANCE_PERSISTENCE_UNAVAILABLE"
+    assert counts(db) == (5,) * 4
+
+
+def test_postgres_expired_incomplete_and_missing_evidence(cluster):
+    root, db = cluster
+    with persistent(root) as client:
+        body = draft(client)
+        for mutation in ("completed_at=NULL", "expires_at=clock_timestamp()", "redacted_response=NULL", "history"):
+            key = str(uuid4())
+            proof = create_proof(body, key)
+            created = write(client, "/materials", body, key=key)
+            assert created.status_code == 201
+            path = "/materials/" + proof["aggregate_id"]
+            row = created.json()["versions"][0]
+            assert write(client, path + "/submissions", target(row), version=1).status_code == 200
+            assert lookup(client, proof)["kind"] == "accepted"
+            if mutation == "history":
+                # Simulate an incomplete restore in this disposable database only.
+                with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
+                    db.execute("DELETE FROM compliance.command_revision WHERE version=1")
+                with db.transaction():
+                    db.execute("ALTER TABLE compliance.command_revision DISABLE TRIGGER immutable_command_revision")
+                    db.execute("DELETE FROM compliance.command_revision WHERE aggregate_id=%s AND version=1",
+                               (proof["aggregate_id"],))
+                    db.execute("ALTER TABLE compliance.command_revision ENABLE TRIGGER immutable_command_revision")
+            else:
+                db.execute(sql.SQL("UPDATE core.idempotency_record SET {} WHERE idempotency_key=%s").format(
+                    sql.SQL(mutation)), (key,))
+            before = counts(db)
+            assert read(client, path).json()["version"] == 2
+            assert lookup(client, proof) == UNKNOWN
+            unavailable(write(client, "/materials", body, key=key))
+            assert counts(db) == before
+        assert counts(db) == (7, 8, 8, 8)
+
+
+def test_postgres_competing_connections(cluster):
+    root, db = cluster
+    with persistent(root) as left, persistent(root) as right, ThreadPoolExecutor(2) as pool:
+        # Both app instances have the same immutable synthetic input.
+        for client in (left, right):
+            evidence = existing_world(client.app.state.runtime).register_asset("合成場次", content="合成首稿")
+        body = dict(title="合成活動", content_asset_id=evidence.asset_id, purpose="event", audience="prospects",
+                    channel="event", service_scope="existing_services", source_ref="campaign:synthetic-ux18")
+
+        def race(path, payload, version, keys):
+            start = Barrier(2, timeout=15)
+
+            def post(client, key):
+                start.wait()
+                return write(client, path, payload, version=version, key=key)
+
+            with psycopg.connect(host=root, dbname="postgres", user="postgres") as blocker:
+                blocker.execute("LOCK TABLE compliance.command_revision IN ACCESS EXCLUSIVE MODE")
+                futures = [pool.submit(post, client, key) for client, key in zip((left, right), keys, strict=True)]
+                end = time.monotonic() + 8
+                while db.execute("""SELECT count(DISTINCT pid) FROM pg_stat_activity
+                                    WHERE usename=%s AND wait_event_type='Lock'""", (APP,)).fetchone()[0] < 2:
+                    assert time.monotonic() < end, "did not observe two blocked PostgreSQL backends"
+                    time.sleep(.02)
+            return [f.result(timeout=20) for f in futures]
+
+        same = race("/materials", body, None, ("same-key", "same-key"))
+        assert [r.status_code for r in same] == [201, 201] and same[0].json() == same[1].json()
+        assert {r.headers["Idempotency-Replayed"] for r in same} == {"true", "false"}
+        assert counts(db) == (1,) * 4
+        created = same[0].json()
+        path = "/materials/" + created["id"] + "/submissions"
+        payload = target(created["versions"][0])
+        competing = race(path, payload, 1, ("writer-a", "writer-b"))
+        assert sorted(r.status_code for r in competing) == [200, 412]
+        for key, response in zip(("writer-a", "writer-b"), competing, strict=True):
+            proof = dict(operation=SUBMIT, aggregate_id=created["id"], expected_version=1,
+                         idempotency_key=key, payload=payload)
+            assert lookup(left, proof)["kind"] == ("accepted" if response.status_code == 200 else "unknown")
+        assert counts(db) == (2,) * 4
+        assert db.execute("SELECT sequence_no FROM core.outbox ORDER BY sequence_no").fetchall() == [(1,), (2,)]
+
+
+def test_postgres_rollback_at_every_write_and_commit(cluster):
+    root, db = cluster
+    with persistent(root) as client:
+        proof = create_proof(draft(client))
+        body, key = proof["payload"], proof["idempotency_key"]
+        for table in ("core.audit_event", "core.outbox", "core.idempotency_record", "compliance.command_revision",
+                      "commit"):
+            if table == "commit":
+                target_table = sql.Identifier("compliance", "command_revision")
+                db.execute("""CREATE CONSTRAINT TRIGGER fault AFTER INSERT ON compliance.command_revision
+                              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION core.synthetic_fault()""")
+            else:
+                target_table = sql.Identifier(*table.split("."))
+                db.execute(sql.SQL("CREATE TRIGGER fault BEFORE INSERT ON {} FOR EACH ROW "
+                                   "EXECUTE FUNCTION core.synthetic_fault()").format(target_table))
+            unavailable(write(client, "/materials", body, key=key))
+            assert counts(db) == (0,) * 4
+            assert lookup(client, proof) == UNKNOWN
+            assert read(client, "/materials").json()["items"] == []
+            db.execute(sql.SQL("DROP TRIGGER fault ON {}").format(target_table))
+        original = write(client, "/materials", body, key=key)
+        assert original.status_code == 201 and original.headers["Idempotency-Replayed"] == "false"
+        assert lookup(client, proof)["result"] == {**original.json(), "allowed_actions": []}
+        assert counts(db) == (1,) * 4
