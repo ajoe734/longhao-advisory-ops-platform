@@ -463,3 +463,50 @@ def test_install_from_exported_admin_preserves_npm_error(tmp_path, capfd):
         run.prepare(repo, context, commands, env)
     assert commands == {"archive": 0, "install": 42}
     assert "npm error code ENOENT" in capfd.readouterr().err
+
+
+def test_revenue_denied_stream_is_consumed_once():
+    """Model a body that cannot finish until a reader pulls, without a listener."""
+    script = r"""
+import assert from "node:assert/strict";
+import * as probe from "./tests/e2e/ux5_uat/revenue.mjs";
+const metrics = "/api/v1/analytics/metrics";
+const origin = "https://example.invalid";
+globalThis.location = new URL(origin);
+for (const [path, status, drain] of [
+  [metrics + "?mode=module_data", 403, true],
+  [metrics, 200, false],
+  [metrics + "/other", 403, false],
+  ["/api/v1/finance/revenue-runs", 403, false],
+]) {
+  let pulls = 0, requests = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(new TextEncoder().encode('{"sample":1}'));
+      controller.close();
+    },
+  }, {highWaterMark: 0});
+  const original = new Response(stream, {status});
+  Object.defineProperty(original, "url", {value: origin + path});
+  const init = {headers: {Authorization: "synthetic-only"}};
+  globalThis.fetch = async (url, options) => {
+    requests++;
+    assert.equal(url, path);
+    assert.equal(options, init);
+    return original;
+  };
+  probe.observeDeniedMetrics(metrics);
+  const result = await fetch(path, init);
+  assert.equal(result, original);
+  assert.equal(result.bodyUsed, false);
+  assert.equal(pulls, Number(drain), "analytics 403 stream left unread or unrelated body consumed");
+  assert.deepEqual(await result.json(), {sample: 1});
+  assert.equal(requests, 1);
+  assert.equal(pulls, 1);
+}
+"""
+    proc = subprocess.run(["node", "--input-type=module", "--eval", script], cwd=receipt.ROOT,
+                          capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+    assert not proc.stdout and not proc.stderr

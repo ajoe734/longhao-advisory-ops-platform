@@ -149,6 +149,23 @@ async function screenshot(page, check, phase) {
   check.screenshots[phase] = createHash("sha256").update(image).digest("hex");
 }
 
+// useAnalytics rejects 403 before reading the body. Drain a clone so Chromium
+// can finish the response for Playwright's independent response.json() check.
+// This function is serialized into the page immediately before the actor switch.
+export function observeDeniedMetrics(path) {
+  const fetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (...args) => {
+    const response = await fetch(...args);
+    if (response.status === 403 && response.url) {
+      const url = new URL(response.url);
+      if (url.origin === location.origin && url.pathname === path) {
+        await response.clone().arrayBuffer();
+      }
+    }
+    return response;
+  };
+}
+
 async function revenue(page, trace, check, actors) {
   const screen = page.locator(".screen");
   const panel = screen.locator(":scope > section.panel:not(.analytics)");
@@ -235,6 +252,7 @@ async function revenue(page, trace, check, actors) {
       return keys;
     }, row);
   }
+  await page.evaluate(observeDeniedMetrics, metrics);
   await visit("denied", [list, metrics], async () => { await identity.selectOption("sales"); });
   const id = rows.find(row => row.state === "posted").id;
   await visit("denied_detail", [base + "/" + id], async () => {
