@@ -314,3 +314,26 @@ def test_no_qualification_when_people_is_not_configured():
     result = client.get(WORK, params={"report_version_id": str(uuid4())},
                         headers={"Authorization": PERSONAS_BY_KEY[SIGNER].authorization})
     assert result.status_code == 503 and result.json()["code"] == "PEOPLE_POLICY_NOT_CONFIGURED"
+
+
+def test_expiry_during_registry_lookup_clears_the_preview(people, monkeypatch):
+    runtime, seed = people
+    version, content, etag = frozen_report(seed)
+    end = seed.now + timedelta(hours=1)
+    signing_ready(seed, content["credential_id"], training_until=end)
+    at(runtime, seed, end - TICK)
+    assert query(seed, version)["qualified"]
+    registry = seed.service("M07", "qualifications")
+    verify = registry.verify
+
+    def cross_boundary(*args):
+        credential = verify(*args)
+        at(runtime, seed, end)
+        return credential
+
+    monkeypatch.setattr(registry, "verify", cross_boundary)
+    with no_business_change(runtime, seed, version):
+        assert query(seed, version, status=403) == "PEOPLE_TRAINING_EXPIRED_OR_MISSING"
+        assert request_signature(seed, version, content, etag, expected=(403,)).body["code"] == (
+            "PEOPLE_TRAINING_EXPIRED_OR_MISSING"
+        )
