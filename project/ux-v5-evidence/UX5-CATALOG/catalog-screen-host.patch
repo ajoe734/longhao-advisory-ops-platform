@@ -1,0 +1,569 @@
+diff --git a/apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx b/apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx
+index ef3cded..b7f229f 100644
+--- a/apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx
++++ b/apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx
+@@ -70,13 +70,16 @@ function ImpactSummary({ preview }: { preview: Preview }) {
+   }
+ }
+
+-export function CatalogReviewConfirmation({ record, action, isCurrent, onCancel, onConfirm }: {
++export function CatalogReviewConfirmation({ record, action, initialReason, isCurrent, onCancel, onConfirm }: {
+   record: CatalogListRow;
+   action: ReviewAction;
+   isCurrent: () => boolean;
+   onCancel: () => void;
+-  onConfirm: () => void;
++  initialReason?: string;
++  onConfirm: (reason: string) => void;
+ }) {
++  const [reason, setReason] = useState(initialReason ?? (action === "request_changes"
++    ? "source_or_description_correction" : action === "pause" ? "temporary_listing_pause" : "catalog_review_completed"));
+   const title = useRef<HTMLHeadingElement>(null);
+   const request = useRef<AbortController | null>(null);
+   const [preview, setPreview] = useState<Preview>({ status: "idle" });
+@@ -112,7 +115,7 @@ export function CatalogReviewConfirmation({ record, action, isCurrent, onCancel,
+       const result = await record.readServiceImpact(previous, controller.signal);
+       if (controller.signal.aborted || !isCurrent()) return;
+       if (preview.status === "known" && !sameEvidence(preview, result)) throw new Error("Inconsistent service impact");
+-      if (confirm && preview.status === "known") onConfirm();
++      if (confirm && preview.status === "known") onConfirm(reason.trim());
+       else setPreview(result);
+     } catch (error) {
+       if (!controller.signal.aborted && isCurrent()) setPreview({ status: "error", message: impactError(error) });
+@@ -122,10 +125,10 @@ export function CatalogReviewConfirmation({ record, action, isCurrent, onCancel,
+   }
+
+   function confirm() {
+-    if (request.current) return;
++    if (request.current || !reason.trim() || !isCurrent()) return;
+     // Recheck evidence the reviewer actually saw. Preview access is not a review privilege.
+     if (preview.status === "known") void readImpact(true);
+-    else onConfirm();
++    else onConfirm(reason.trim());
+   }
+
+   return <section className="panel worklist-state work-item" aria-labelledby="catalog-review-title">
+@@ -148,11 +151,16 @@ export function CatalogReviewConfirmation({ record, action, isCurrent, onCancel,
+         : <p>服務影響未知，這份清單未提供查詢連線。請重新載入型錄。</p>}</div>
+       <p className="catalog-boundary">本次只審查此型錄版本。預覽不代表核定，也不會變更會員權益。</p>
+     </section>
++    {action === "pause" && <p>暫停命令生效時將暫停此模型上架，金額不適用。</p>}
++    <label>審查原因代碼
++      <input name="reason_code" required disabled={preview.status === "loading"} value={reason}
++        onChange={event => setReason(event.currentTarget.value)} />
++    </label>
+     <footer className="worklist-controls">
+       <button type="button" onClick={onCancel}>取消</button>
+       {record.readServiceImpact && <button type="button" disabled={preview.status === "loading"}
+         onClick={() => void readImpact(false)}>{preview.status === "known" ? "重新查證服務影響" : "查詢服務影響"}</button>}
+-      <button type="button" className="primary" disabled={preview.status === "loading"} onClick={confirm}>確認{reviewLabel(action)}</button>
++      <button type="button" className="primary" disabled={!reason.trim() || preview.status === "loading"} onClick={confirm}>確認{reviewLabel(action)}</button>
+     </footer>
+   </section>;
+ }
+diff --git a/apps/admin/src/features/catalog/CatalogWorkbench.tsx b/apps/admin/src/features/catalog/CatalogWorkbench.tsx
+index 112e6b8..b6dbc22 100644
+--- a/apps/admin/src/features/catalog/CatalogWorkbench.tsx
++++ b/apps/admin/src/features/catalog/CatalogWorkbench.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useRef, useState } from "react";
++import { useLayoutEffect, useRef, useState } from "react";
+ import { CatalogReviewConfirmation } from "./CatalogReviewConfirmation";
+ import { formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, reviewLabel } from "./PortfolioSourceDetails";
+ import { SourceRevisionComparison } from "./SourceRevisionComparison";
+@@ -6,8 +6,13 @@ import type { CatalogListRow, ListingState, PortfolioCatalogRecord, ReviewAction
+
+ type ReviewStatus =
+   | { kind: "pending" }
++  | { kind: "refresh"; version: number }
+   | { kind: "unconfirmed"; version: number; action: ReviewAction };
+
++function needsRefresh(status: ReviewStatus | undefined, version: number) {
++  return status?.kind === "refresh" && status.version === version;
++}
++
+ type ReviewChoice = {
+   records: CatalogListRow[];
+   record: CatalogListRow;
+@@ -15,6 +20,7 @@ type ReviewChoice = {
+   action: ReviewAction;
+   trigger: HTMLButtonElement;
+   sequence: number;
++  initialReason?: string;
+ };
+
+ // Only recognize values in the catalog contract. Eligibility still comes from allowed_actions.
+@@ -44,22 +50,33 @@ function currentReview(state: ViewState<CatalogListRow[]>, choice: ReviewChoice)
+       supportedActions.has(choice.action) && row.allowed_actions.includes(choice.action)) return row;
+ }
+
+-export function CatalogWorkbench({ state, onReview, onReload }: {
++export function CatalogWorkbench({ state, onReview, onReload, takeDraft }: {
+   state: ViewState<CatalogListRow[]>;
+-  onReview: (record: PortfolioCatalogRecord, action: ReviewAction) => void | Promise<void>;
++  takeDraft?: (record: PortfolioCatalogRecord, action: ReviewAction) => string | undefined;
++  onReview: (record: PortfolioCatalogRecord, action: ReviewAction, reason: string,
++    isCurrent: () => boolean) => void | Promise<void | "refresh">;
+   onReload: () => void;
+ }) {
+-  // Claim the row before onReview can open a prompt or React can commit disabled.
++  // Claim the row synchronously, before React commits disabled.
+   const reviews = useRef(new Map<string, ReviewStatus>());
+   const [statuses, setStatuses] = useState<ReadonlyMap<string, ReviewStatus>>(() => new Map());
+   const [picked, setPicked] = useState<{ records: PortfolioCatalogRecord[]; id: string } | null>(null);
+   const [choice, setChoice] = useState<ReviewChoice | null>(null);
+   const sequence = useRef(0);
+-  useEffect(() => {
++  useLayoutEffect(() => {
+     const active = reviews.current;
+-    return () => active.clear();
++    return () => { sequence.current++; active.clear(); };
+   }, []);
+
++  const rows = state.kind === "ready" ? state.value : undefined;
++  useLayoutEffect(() => {
++    for (const [key, status] of reviews.current) {
++      if (status.kind === "refresh") reviews.current.delete(key);
++    }
++    setStatuses(new Map(reviews.current));
++    return () => { sequence.current++; };
++  }, [rows]);
++
+   function dismiss() {
+     // Invalidate the old button synchronously, even before React commits a new view.
+     sequence.current++;
+@@ -74,19 +91,23 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
+     return false;
+   }
+
+-  async function confirm(choice: ReviewChoice) {
++  async function confirm(choice: ReviewChoice, reason: string) {
+     if (sequence.current !== choice.sequence) return;
+     dismiss();
+     const record = currentReview(state, choice);
+     if (!record) return;
+     const key = `${record.tenant_id}:${record.id}`;
+     const active = reviews.current;
+-    if (active.get(key)?.kind === "pending") return;
++    const generation = sequence.current;
++    const isCurrent = () => generation === sequence.current && !!currentReview(state, choice);
++    if (active.get(key)?.kind === "pending" || needsRefresh(active.get(key), record.version)) return;
+     active.set(key, { kind: "pending" });
+     setStatuses(new Map(active));
+     let failure: ReviewStatus | undefined;
+     try {
+-      await onReview(record, choice.action);
++      if (await onReview(record, choice.action, reason, isCurrent) === "refresh") {
++        failure = { kind: "refresh", version: record.version };
++      }
+     } catch {
+       // The screen handles API errors. An unexpected rejection cannot confirm a decision.
+       failure = { kind: "unconfirmed", version: record.version, action: choice.action };
+@@ -106,15 +127,17 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
+     const binding = actions.length ? reviewBinding(record) : undefined;
+
+     return <div className="catalog-actions">
+-      {actions.map(action => <button key={action} type="button" disabled={pending || !binding || !supportedActions.has(action)}
++      {actions.map(action => <button key={action} type="button" disabled={pending || needsRefresh(status, record.version) || !binding || !supportedActions.has(action)}
+         aria-pressed={choice?.record === record && choice.action === action}
+         onClick={event => {
+-          if (!binding || reviews.current.get(key)?.kind === "pending") return;
++          const lock = reviews.current.get(key);
++          if (!binding || lock?.kind === "pending" || needsRefresh(lock, record.version)) return;
+           if (picked && picked.id !== record.id) setPicked(null);
+-          setChoice({ records, record, binding, action, trigger: event.currentTarget, sequence: ++sequence.current });
++          setChoice({ records, record, binding, action, initialReason: takeDraft?.(record, action), trigger: event.currentTarget, sequence: ++sequence.current });
+         }}>{reviewLabel(action)}</button>)}
+       {!binding && actions.length > 0 && <span role="alert">審查版本資料不完整，請重新載入核對。</span>}
+       {pending && actions.length > 0 && <span role="status">審查處理中…</span>}
++      {needsRefresh(status, record.version) && <span role="alert">請重新載入核對原筆審查結果。</span>}
+       {status?.kind === "unconfirmed" && status.version === record.version && actions.includes(status.action) &&
+         <span role="alert">無法確認審查結果，請重新載入核對。</span>}
+     </div>;
+@@ -147,8 +170,8 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
+     <SourceRevisionComparison records={state.value} />
+     {selected && <PortfolioSourceDetails record={selected} onClose={() => setPicked(null)} />}
+     {choice && reviewing && <CatalogReviewConfirmation key={choice.sequence} record={reviewing} action={choice.action}
+-      isCurrent={() => checkSelection(choice)}
+-      onCancel={() => { dismiss(); choice.trigger.focus(); }} onConfirm={() => confirm(choice)} />}
++      initialReason={choice.initialReason} isCurrent={() => checkSelection(choice)}
++      onCancel={() => { dismiss(); choice.trigger.focus(); }} onConfirm={reason => confirm(choice, reason)} />}
+     <div className="catalog-table-scroll"><table className="data">
+       <caption>法人、Pool、Agent、Portfolio、風險／績效及上架狀態</caption>
+       <thead><tr><th scope="col">Portfolio</th><th scope="col">Agent／Pool 法人</th><th scope="col">風險／績效來源時間</th><th scope="col">狀態</th><th scope="col">快照／目前上架版本</th><th scope="col">詳情</th><th scope="col">操作</th></tr></thead>
+diff --git a/apps/admin/src/screens/catalog.tsx b/apps/admin/src/screens/catalog.tsx
+index 71282e2..1adfbdd 100644
+--- a/apps/admin/src/screens/catalog.tsx
++++ b/apps/admin/src/screens/catalog.tsx
+@@ -1,60 +1,91 @@
+-import { StatePanel, confirmImpact } from "../shell/states";
++import { StatePanel } from "../shell/states";
+ import { useMemo, useState } from "react";
+ import { CatalogApiError, CatalogWorkbench, FetchCatalogApi, failedState } from "../features/catalog";
+ import type { PortfolioCatalogRecord, ReviewAction, ViewState } from "../features/catalog";
+ import { attachSyntheticEvidence, idempotencyKey, useViewState } from "../shell/runtime";
+ import { ActionError, describe, type ScreenProps } from "./common";
+
+-export function PortfolioCatalogScreen({ fetcher }: ScreenProps) {
++function samePortfolio(a: PortfolioCatalogRecord, b: PortfolioCatalogRecord) {
++  return a.tenant_id === b.tenant_id && a.id === b.id && a.portfolio_ref === b.portfolio_ref;
++}
++
++export function PortfolioCatalogScreen({ fetcher, identity }: ScreenProps) {
++  return <CatalogSession key={identity?.key} fetcher={fetcher} />;
++}
++
++function CatalogSession({ fetcher }: Pick<ScreenProps, "fetcher">) {
+   const api = useMemo(() => new FetchCatalogApi("/api/v1", fetcher), [fetcher]);
+   const [error, setError] = useState<string | null>(null);
+   const [conflict, setConflict] = useState<{
+     before: PortfolioCatalogRecord; now: PortfolioCatalogRecord; correctionReason?: string;
+   }>();
+-  const [correction, setCorrection] = useState<{ id: string; version: number; reason: string }>();
+-  const [state, reload] = useViewState<ViewState<PortfolioCatalogRecord[]>>(
++  const [draft, setDraft] = useState<{ target: PortfolioCatalogRecord; reason: string }>();
++  const [state, reload, replace] = useViewState<ViewState<PortfolioCatalogRecord[]>>(
+     () => api.list().then((page) => page.items.length ? { kind: "ready" as const, value: page.items } : { kind: "empty" as const, message: "尚未收到可核對的 Pantheon 模型 Portfolio 快照。" })
+       .catch((failure) => failedState<PortfolioCatalogRecord[]>(failure)),
+     { kind: "loading" }, [api],
+   );
+-  const review = async (record: PortfolioCatalogRecord, action: ReviewAction) => {
+-    if (!record.allowed_actions.includes(action)) return;
+-    if (action === "pause" && !confirmImpact({ subject: record.portfolio_ref, version: record.version,
+-      amount: "不適用", effective: "暫停命令生效時", consequence: "暫停此模型上架" })) return;
+-    const restored = correction?.id === record.id && correction.version === record.version ? correction.reason : undefined;
+-    const initial = action === "request_changes" ? restored ?? "source_or_description_correction"
+-      : action === "pause" ? "temporary_listing_pause" : "catalog_review_completed";
+-    const reason = window.prompt("請輸入核對／退修／暫停原因代碼", initial);
+-    if (!reason?.trim()) return;
++
++  function refresh(next?: typeof draft) {
++    setDraft(next);
++    setConflict(undefined);
++    setError(null);
++    replace({ kind: "loading" });
++    reload();
++  }
++
++  function takeDraft(row: PortfolioCatalogRecord, action: ReviewAction) {
++    setDraft(undefined);
++    if (!draft || action !== "request_changes") return;
++    const { target } = draft;
++    if (samePortfolio(target, row) && target.version === row.version &&
++        target.snapshot_version === row.snapshot_version && target.source_snapshot_sha256 === row.source_snapshot_sha256 &&
++        target.description_version === row.description_version && target.risk_disclosure_version === row.risk_disclosure_version &&
++        target.listing_state === row.listing_state && row.allowed_actions.includes(action)) return draft.reason;
++  }
++
++  async function review(record: PortfolioCatalogRecord, action: ReviewAction, reason: string,
++    isCurrent: () => boolean): Promise<void | "refresh"> {
++    if (!isCurrent() || !reason || !record.allowed_actions.includes(action)) return;
++    let submitted = false;
+     try {
+       const evidence = await attachSyntheticEvidence(fetcher, `catalog ${action} ${record.portfolio_ref}`, "research_confidential");
+-      await api.review(record.id, '"' + record.version + '"', action, reason.trim(), evidence, idempotencyKey("review_portfolio_catalog"));
+-      if (correction?.id === record.id) setCorrection(undefined);
+-      setError(null);
+-      reload();
++      if (!isCurrent()) return;
++      if (!evidence?.trim()) throw new Error("缺少審查證據");
++      submitted = true;
++      const { value } = await api.review(record.id, '"' + record.version + '"', action, reason, evidence,
++        idempotencyKey("review_portfolio_catalog"));
++      if (!isCurrent()) return "refresh";
++      if (!samePortfolio(record, value) || !(value.version > record.version)) throw new Error("無法核對審查回應");
++      refresh();
+     } catch (failure) {
++      if (!isCurrent()) return submitted ? "refresh" : undefined;
+       if (failure instanceof CatalogApiError && failure.problem.status === 412) {
+         try {
+           const { value } = await api.get(record.id);
+-          setCorrection(undefined);
+-          const correctionReason = action === "request_changes" && value.id === record.id &&
+-            value.allowed_actions.includes(action) ? reason.trim() : undefined;
++          if (!isCurrent()) return "refresh";
++          if (!samePortfolio(record, value) || !Number.isSafeInteger(value.version) || value.version <= record.version) {
++            throw new Error("無法核對原筆新版");
++          }
++          const correctionReason = action === "request_changes" && value.allowed_actions.includes(action) ? reason : undefined;
+           setConflict({ before: record, now: value, correctionReason });
+-          setError(null);
+         } catch (readError) {
+-          setError(describe(readError));
+-          reload();
++          if (!isCurrent()) return "refresh";
++          replace(failedState(readError));
+         }
+-      } else setError(describe(failure));
++      } else if (failure instanceof CatalogApiError && [401, 403, 404].includes(failure.problem.status)) {
++        replace({ kind: "denied", correlationId: failure.problem.correlation_id });
++      } else {
++        setError((submitted ? "審查結果未確認，請重新載入核對原筆。" : "證據上傳失敗，未送出審查。") + describe(failure));
++        return "refresh";
++      }
+     }
+-  };
++  }
+   if (conflict) return <>
+     <StatePanel kind="changed" viewed={`v${conflict.before.version}`} current={`v${conflict.now.version}`}
+       reapplyValid={conflict.correctionReason ? () => {
+         if (!conflict.correctionReason) return;
+-        setCorrection({ id: conflict.now.id, version: conflict.now.version, reason: conflict.correctionReason });
+-        setConflict(undefined);
+-        reload();
++        refresh({ target: conflict.now, reason: conflict.correctionReason });
+       } : undefined}
+       differences={<dl>
+         {conflict.correctionReason && <><dt>可套回的退修理由（須再次選擇退回補正）</dt><dd>{conflict.correctionReason}</dd></>}
+@@ -62,7 +93,7 @@ export function PortfolioCatalogScreen({ fetcher }: ScreenProps) {
+         <dt>來源摘要</dt><dd>{conflict.before.source_snapshot_sha256} → {conflict.now.source_snapshot_sha256}</dd>
+         <dt>風險等級</dt><dd>{conflict.before.risk_level} → {conflict.now.risk_level}</dd>
+       </dl>} />
+-    <button type="button" className="worklist-reload" onClick={() => { setConflict(undefined); reload(); }}>重新載入並核對新版</button>
++    <button type="button" className="worklist-reload" onClick={() => refresh()}>重新載入並核對新版</button>
+   </>;
+-  return <><ActionError error={error} /><CatalogWorkbench state={state} onReview={review} onReload={reload} /></>;
++  return <><ActionError error={error} /><CatalogWorkbench state={state} onReview={review} takeDraft={takeDraft} onReload={() => refresh()} /></>;
+ }
+diff --git a/apps/admin/tests/foundation.test.mjs b/apps/admin/tests/foundation.test.mjs
+index 45c7bac..7f7adde 100644
+--- a/apps/admin/tests/foundation.test.mjs
++++ b/apps/admin/tests/foundation.test.mjs
+@@ -462,7 +462,6 @@ async function catalogConflict(t, action, allowed) {
+     integrity_codes: [], source_refs: {}, allowed_actions: [action] };
+   const now = { ...before, version: 2, listing_state: "pending_research", allowed_actions: allowed };
+   const commands = [];
+-  const defaults = [];
+   let uploads = 0;
+   await mount(t, ["research_supervisor"], "/catalog", (path, init) => {
+     if (path === "/internal/platform/world/assets") return Response.json({ asset_id: "proof" + ++uploads });
+@@ -473,14 +472,14 @@ async function catalogConflict(t, action, allowed) {
+     return commands.length === 1 ? Response.json({ status: 412, detail: "stale" }, { status: 412 }) : Response.json(now);
+   });
+   injectBuiltCss();
+-  window.prompt = (_, value) => { defaults.push(value); return defaults.length === 1 ? "check_source" : value; };
+   await until(() => find(".catalog-actions button"));
+   find(".catalog-actions button").click();
+   const confirm = action === "request_changes" ? "確認退回補正" : "確認研究核對完成";
+   await until(() => button(confirm));
+   assert.equal(commands.length, 0);
+   assert.equal(uploads, 0);
+-  assert.equal(defaults.length, 0);
++  change('input[name="reason_code"]', "check_source");
++  await delay(0);
+   button(confirm).click();
+   await until(() => button("比較差異"));
+   assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
+@@ -494,25 +493,23 @@ async function catalogConflict(t, action, allowed) {
+   assertSharedControlSized(button("重新載入並核對新版"), "catalog reload button");
+   button("比較差異").click();
+   await until(() => find('[data-state="changed"] dl'));
+-  return { commands, defaults, uploads: () => uploads };
++  return { commands, uploads: () => uploads };
+ }
+
+ test("catalog compares, restores only the reason and requires a fresh explicit review", async t => {
+-  const { commands, defaults, uploads } = await catalogConflict(t, "request_changes", ["research_verified", "request_changes"]);
++  const { commands, uploads } = await catalogConflict(t, "request_changes", ["research_verified", "request_changes"]);
+   assert.ok(button("重新套入仍有效內容"));
+   button("重新套入仍有效內容").click();
+   await until(() => button("研究核對完成") && button("退回補正"));
+   assert.equal(commands.length, 1);
+   assert.equal(uploads(), 1);
+-  assert.equal(defaults.length, 1);
+   button("退回補正").click();
+   await until(() => button("確認退回補正"));
+   assert.equal(commands.length, 1);
+   assert.equal(uploads(), 1);
+-  assert.equal(defaults.length, 1);
++  assert.equal(find('input[name="reason_code"]').value, "check_source");
+   button("確認退回補正").click();
+   await until(() => commands.length === 2);
+-  assert.equal(defaults[1], "check_source");
+   assert.deepEqual(commands[1], { etag: '"2"', action: "request_changes", reason_code: "check_source", evidence_ref: "proof2" });
+ });
+
+diff --git a/tests/modules/catalog/ux5-review-inflight.test.mjs b/tests/modules/catalog/ux5-review-inflight.test.mjs
+index a1c4253..7bc4d1a 100644
+--- a/tests/modules/catalog/ux5-review-inflight.test.mjs
++++ b/tests/modules/catalog/ux5-review-inflight.test.mjs
+@@ -230,7 +230,7 @@ async function mountApp(t, respond) {
+     group: "合成", label: "合成法遵", authorization: "synthetic-reviewer" };
+   const alternate = { ...actor, key: "alternate", actor_id: "alternate", label: "合成法遵乙", authorization: "synthetic-alternate" };
+   const requests = [];
+-  window.prompt = () => "  check_source  ";
++  window.prompt = () => { requests.push({ url: "unexpected prompt" }); return null; };
+   window.fetch = async (url, init) => {
+     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M05", status: "loaded" }] });
+     if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor, alternate] });
+@@ -243,6 +243,13 @@ async function mountApp(t, respond) {
+   return { ...ui, requests, screen: () => window.document.querySelector(".screen") };
+ }
+
++async function editReason(screen, value) {
++  const field = screen().querySelector('input[name="reason_code"]');
++  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, value);
++  field.dispatchEvent(new field.ownerDocument.defaultView.Event("input", { bubbles: true }));
++  await delay(0);
++}
++
+ test("App holds the row across evidence upload and HTTP review, then shows the rejection", async t => {
+   const upload = Promise.withResolvers();
+   const review = Promise.withResolvers();
+@@ -253,7 +260,9 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
+     assert.fail(url);
+   });
+   const approve = button("法遵核准上架");
+-  await submit(approve);
++  const confirm = await choose(approve);
++  await editReason(screen, "  check_source  ");
++  confirm.click();
+   await until(() => requests.some(r => r.url === assetPath));
+   await delay(0);
+   const busyDuringUpload = approve.disabled;
+@@ -279,7 +288,7 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
+   });
+   review.resolve(Response.json({ status: 409, code: "catalog_source_version_stale", detail: "來源已變更",
+     correlation_id: "request-409", retryable: false }, { status: 409 }));
+-  await until(() => screen().querySelector(".action-error") && !approve.disabled);
++  await until(() => screen().querySelector(".action-error") && approve.disabled && !actions().textContent.includes("處理中"));
+   assert.match(screen().textContent, /來源已變更.*request-409/);
+   assert.match(screen().textContent, /待法遵核准/);
+   assert.doesNotMatch(screen().textContent, /已核准|處理中/);
+@@ -313,7 +322,9 @@ test("App can review a second record and reload without unlocking the first or r
+   button("退回補正", 1).click();
+   first.resolve(Response.json({ status: 409, code: "catalog_source_version_stale", detail: "來源已變更",
+     correlation_id: "request-409", retryable: false }, { status: 409 }));
+-  await until(() => screen().querySelector(".action-error") && !button("退回補正", 1).disabled);
++  await until(() => actions(1).textContent.includes("核對原筆"));
++  assert.ok(button("退回補正", 1).disabled);
++  assert.ok(!screen().querySelector(".action-error"));
+   assert.ok(!button("法遵核准上架", 1));
+   assert.doesNotMatch(screen().textContent, /已核准|處理中/);
+   assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, assetPath, secondPath, listPath]);
+@@ -328,14 +339,15 @@ test("App cancellation and failed evidence upload never send a review", async t
+     assert.fail(url);
+   });
+   let prompts = 0;
+-  window.prompt = () => ++prompts === 1 ? null : "check_source";
+-  await submit(button("法遵核准上架"));
++  window.prompt = () => { prompts++; return null; };
++  await choose(button("法遵核准上架"));
++  screen().querySelector("#catalog-review-title").parentElement.querySelector("footer button").click();
+   await delay(0);
+   await until(() => !button("退回補正").disabled);
+   assert.equal(requests.length, 1);
+   await submit(button("退回補正"));
+-  await until(() => screen().querySelector(".action-error") && !button("法遵核准上架").disabled);
+-  assert.equal(prompts, 2);
++  await until(() => screen().querySelector(".action-error") && button("法遵核准上架").disabled && !screen().textContent.includes("處理中"));
++  assert.equal(prompts, 0);
+   assert.deepEqual(requests.map(r => r.url), [listPath, assetPath]);
+   assert.match(screen().textContent, /EVIDENCE_UPLOAD_FAILED_503/);
+   assert.doesNotMatch(screen().textContent, /已核准|已退修|處理中/);
+@@ -456,7 +468,9 @@ test("App manual reload keeps a pending review locked when the same actions retu
+   assert.match(actions().textContent, /處理中/);
+
+   review.reject(new TypeError("synthetic network failure"));
+-  await until(() => screen().querySelector(".action-error") && !actions().querySelector("button:disabled"));
++  await until(() => actions().textContent.includes("核對原筆"));
++  assert.equal(actions().querySelectorAll("button:disabled").length, 3);
++  assert.ok(!screen().querySelector(".action-error"));
+   assert.match(screen().textContent, /待法遵核准/);
+   assert.doesNotMatch(screen().textContent, /已核准|已退修|處理中/);
+   assert.deepEqual(requests.map(r => [r.method, r.url]), [
+@@ -482,9 +496,10 @@ test("App cancels before prompts, attachment or command and preserves the existi
+   assert.equal(impacts.length, 0);
+   assert.equal(prompts, 0);
+   assert.ok(!screen().querySelector("#catalog-review-title"));
+-  await submit(button("暫停上架"));
+-  assert.equal(impacts.length, 1);
+-  assert.match(impacts[0], /model-a[\s\S]*版本：3[\s\S]*暫停此模型上架/);
++  await choose(button("暫停上架"));
++  assert.match(screen().querySelector("#catalog-review-title").parentElement.textContent,
++    /model-a[\s\S]*審查版本v3[\s\S]*暫停此模型上架/);
++  assert.equal(impacts.length, 0);
+   assert.equal(prompts, 0);
+   assert.deepEqual(requests.map(r => [r.method, r.url]), [["GET", listPath]]);
+ });
+@@ -493,7 +508,7 @@ test("App isolates confirmation across identity switches, even with identical au
+   const { button, window, screen, requests } = await mountApp(t, ({ url }) => {
+     if (url === listPath) return listResponse(model);
+     if (url === assetPath) return Response.json({ asset_id: "proof-b" });
+-    if (url === reviewPath) return Response.json(model);
++    if (url === reviewPath) return Response.json({ ...model, version: 4 });
+     assert.fail(url);
+   });
+   let prompts = 0;
+@@ -511,7 +526,7 @@ test("App isolates confirmation across identity switches, even with identical au
+   assert.deepEqual(requests.map(r => [r.method, r.url]), [["GET", listPath], ["GET", listPath]]);
+   fresh.click();
+   await until(() => requests.length === 5 && screen().querySelector(".catalog-actions button"));
+-  assert.equal(prompts, 1);
++  assert.equal(prompts, 0);
+   assert.ok(requests.slice(1).every(r => r.headers.get("Authorization") === "synthetic-alternate"));
+   assert.deepEqual(requests.slice(2).map(r => [r.method, r.url]), [
+     ["POST", assetPath], ["POST", reviewPath], ["GET", listPath],
+@@ -561,15 +576,16 @@ test("App 412 restores only the correction reason and binds the next decision to
+       : Response.json(returned);
+   });
+   const prompts = [];
+-  window.prompt = (_, initial) => { prompts.push(initial); return "correct_source"; };
++  window.prompt = (_, initial) => { prompts.push(initial); return null; };
+   const stale = await choose(button("退回補正"));
++  assert.equal(screen().querySelector('input[name="reason_code"]').value, "source_or_description_correction");
++  await editReason(screen, "correct_source");
+   stale.click();
+   const find = text => [...screen().querySelectorAll("button")].find(b => b.textContent === text);
+   await until(() => find("比較差異"));
+   find("比較差異").click();
+   await until(() => find("重新套入仍有效內容"));
+   find("重新套入仍有效內容").click();
+-  // Exiting comparison can briefly remount the old list before useViewState starts its GET.
+   await until(() => screen().querySelector(".catalog-actions button") && screen().textContent.includes("已核准上架"));
+   assert.ok(!screen().querySelector("#catalog-review-title"));
+   const fresh = await choose(button("退回補正"));
+@@ -577,10 +593,10 @@ test("App 412 restores only the correction reason and binds the next decision to
+   assert.match(panel.textContent, /審查版本v4.*來源快照版本v2/);
+   stale.click();
+   assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, listPath + "/" + model.id, listPath]);
+-  assert.equal(prompts.length, 1);
++  assert.equal(panel.querySelector('input[name="reason_code"]').value, "correct_source");
+   fresh.click();
+   await until(() => screen().textContent.includes("已退修"));
+-  assert.deepEqual(prompts, ["source_or_description_correction", "correct_source"]);
++  assert.deepEqual(prompts, []);
+   assert.deepEqual(commands.map(command => command.headers.get("If-Match")), ['"3"', '"4"']);
+   assert.notEqual(commands[0].headers.get("Idempotency-Key"), commands[1].headers.get("Idempotency-Key"));
+   assert.equal(uploads, 2);
+diff --git a/tests/modules/catalog/ux5-service-impact-ui.test.mjs b/tests/modules/catalog/ux5-service-impact-ui.test.mjs
+index 42b292e..f77332a 100644
+--- a/tests/modules/catalog/ux5-service-impact-ui.test.mjs
++++ b/tests/modules/catalog/ux5-service-impact-ui.test.mjs
+@@ -334,7 +334,7 @@ for (const access of ["known", "denied"]) {
+   test(`explicit review with ${access} preview keeps If-Match, one evidence upload and one command`, async t => {
+     const ui = await mount(t, call => {
+       if (call.url.pathname === "/internal/platform/world/assets") return Response.json({ asset_id: "proof" });
+-      if (call.url.pathname === `${list}/${row.id}/reviews`) return Response.json(row);
++      if (call.url.pathname === `${list}/${row.id}/reviews`) return Response.json({ ...row, version: 8 });
+       return access === "known" ? Response.json(value) : problem(403);
+     });
+     const value = known();
+@@ -349,7 +349,7 @@ for (const access of ["known", "denied"]) {
+     confirm.click();
+     confirm.click();
+     await until(() => !ui.panel() && ui.calls.at(-1).url.pathname === list);
+-    assert.equal(prompts, 1);
++    assert.equal(prompts, 0);
+     const queries = ui.calls.filter(c => c.url.pathname.endsWith("/service-impact"));
+     assert.deepEqual(queries.map(c => c.url.searchParams.get("expected_preview_sha256")),
+       access === "known" ? [null, digest] : [null]);
+@@ -360,7 +360,7 @@ for (const access of ["known", "denied"]) {
+     assert.equal(writes[1].headers.get("If-Match"), '"7"');
+     assert.match(writes[1].headers.get("Idempotency-Key"), /^review_portfolio_catalog:[a-f0-9-]+$/);
+     assert.deepEqual(JSON.parse(writes[1].body), {
+-      action: "compliance_approved", reason_code: "check", evidence_ref: "proof",
++      action: "compliance_approved", reason_code: "catalog_review_completed", evidence_ref: "proof",
+     });
+   });
+ }
