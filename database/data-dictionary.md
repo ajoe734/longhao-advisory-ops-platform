@@ -1,6 +1,6 @@
 # 資料字典
 
-版本 1.2.0。由 `tools/build_schema.py` 生成，包含 0001–0006，受限缺件見 `aml.history_gap`。
+版本 1.3.0。由 `tools/build_schema.py` 生成，包含 0001–0007，受限缺件見 `aml.history_gap`。
 
 除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。
 
@@ -2934,3 +2934,256 @@
 - UNIQUE `(tenant_id, receipt_id)`。
 - UNIQUE `(tenant_id, audit_id)`。
 - UNIQUE `(tenant_id, event_id)`。
+
+## internal_audit.plan
+
+**寫入負責：** M14。**用途：** 稽核計畫、指派及目前命令版本
+
+**保存分類：** `audit`。**歷史保護：** 版本化更新，version 由 DB 遞增；依服務狀態機操作。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 FK: `core.tenant`。 |
+| `id` | `uuid` | 是 | internal | 計畫、樣本或紀錄識別碼 |
+| `version` | `integer` | 是 | internal | 計畫命令版本 預設 `1`。 |
+| `plan_kind` | `text` | 是 | internal | 年度或專案稽核 |
+| `status` | `text` | 是 | internal | 計畫狀態 |
+| `lead_id` | `uuid` | 是 | internal | 主查人員 |
+| `reviewer_id` | `uuid` | 是 | internal | 獨立複查人員 |
+| `period_start` | `date` | 是 | internal | 查核起日（含） |
+| `period_end` | `date` | 是 | internal | 查核迄日（不含） |
+| `scope_sha256` | `char(64)` | 是 | internal | 核定期間及有序範圍摘要 |
+| `created_at` | `timestamptz` | 是 | internal | 建立時間 預設 `clock_timestamp()`。 |
+| `updated_at` | `timestamptz` | 是 | internal | 最後命令時間 預設 `clock_timestamp()`。 |
+
+**約束：**
+
+- `CHECK (version > 0)`
+- `CHECK (plan_kind IN ('annual', 'project'))`
+- `CHECK (status IN ('draft', 'fieldwork', 'evidence_ready', 'reported'))`
+- `CHECK (period_end > period_start)`
+- `CHECK (scope_sha256 ~ '^[a-f0-9]{64}$')`
+- `CHECK (lead_id <> reviewer_id)`
+- `PRIMARY KEY (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, lead_id) REFERENCES core.actor (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, reviewer_id) REFERENCES core.actor (tenant_id, id)`
+
+## internal_audit.scope
+
+**寫入負責：** M14。**用途：** 計畫核定範圍的來源主體
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 |
+| `plan_id` | `uuid` | 是 | internal | 所屬稽核計畫 |
+| `source_type` | `text` | 是 | internal | 來源聚合類型 |
+| `subject_id` | `uuid` | 是 | internal | 來源主體識別碼 |
+
+**約束：**
+
+- `PRIMARY KEY (tenant_id, plan_id, source_type, subject_id)`
+- `FOREIGN KEY (tenant_id, plan_id) REFERENCES internal_audit.plan (tenant_id, id)`
+
+## internal_audit.sample
+
+**寫入負責：** M14。**用途：** 各次擷取的原始證據版本與摘要
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 |
+| `plan_id` | `uuid` | 是 | internal | 所屬稽核計畫 |
+| `id` | `uuid` | 是 | internal | 計畫、樣本或紀錄識別碼 |
+| `source_type` | `text` | 是 | internal | 來源聚合類型 |
+| `subject_id` | `uuid` | 是 | internal | 來源主體識別碼 |
+| `source_event_id` | `uuid` | 是 | internal | 原事件識別碼 |
+| `source_sha256` | `char(64)` | 是 | internal | 原件快照摘要 |
+| `snapshot_asset_id` | `uuid` | 是 | internal | 原件快照物件版本 |
+| `collector_id` | `uuid` | 是 | internal | 擷取人員 |
+| `collected_at` | `timestamptz` | 是 | internal | 擷取時間 |
+| `collection_minutes` | `smallint` | 是 | internal | 擷取工時（分鐘） |
+
+**約束：**
+
+- `CHECK (source_sha256 ~ '^[a-f0-9]{64}$')`
+- `CHECK (collection_minutes BETWEEN 1 AND 1440)`
+- `PRIMARY KEY (tenant_id, plan_id, id)`
+- `FOREIGN KEY (tenant_id, plan_id, source_type, subject_id) REFERENCES internal_audit.scope (tenant_id, plan_id, source_type, subject_id)`
+- `FOREIGN KEY (tenant_id, snapshot_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, collector_id) REFERENCES core.actor (tenant_id, id)`
+- `CREATE UNIQUE INDEX audit_sample_identity ON internal_audit.sample (tenant_id, plan_id, id, source_event_id, source_sha256)`
+- UNIQUE `(tenant_id, plan_id, source_event_id)`。
+
+## internal_audit.record
+
+**寫入負責：** M14。**用途：** 核定、封包、底稿、缺失、改善、獨立複查與報告的逐筆證據
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 |
+| `plan_id` | `uuid` | 是 | internal | 所屬稽核計畫 |
+| `id` | `uuid` | 是 | internal | 計畫、樣本或紀錄識別碼 |
+| `kind` | `text` | 是 | internal | 稽核紀錄類型 |
+| `parent_record_id` | `uuid` | 否 | internal | 同計畫上層紀錄 |
+| `actor_id` | `uuid` | 是 | internal | 執行人員 |
+| `document_asset_id` | `uuid` | 是 | internal | 文件物件版本 |
+| `document_sha256` | `char(64)` | 是 | internal | 文件摘要 |
+| `recorded_at` | `timestamptz` | 是 | internal | 紀錄時間 預設 `clock_timestamp()`。 |
+
+**約束：**
+
+- `CHECK (kind IN ('approval', 'seal', 'workpaper', 'finding', 'remediation', 'review', 'report'))`
+- `CHECK (document_sha256 ~ '^[a-f0-9]{64}$')`
+- `PRIMARY KEY (tenant_id, plan_id, id)`
+- `FOREIGN KEY (tenant_id, plan_id) REFERENCES internal_audit.plan (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, plan_id, parent_record_id) REFERENCES internal_audit.record (tenant_id, plan_id, id)`
+- `FOREIGN KEY (tenant_id, actor_id) REFERENCES core.actor (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, document_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- `CREATE UNIQUE INDEX audit_one_immutable_record_per_plan ON internal_audit.record (tenant_id, plan_id, kind) WHERE kind IN ('approval', 'seal', 'report')`
+- `CREATE INDEX audit_record_parent_idx ON internal_audit.record (tenant_id, plan_id, parent_record_id)`
+
+## internal_audit.population
+
+**寫入負責：** M14。**用途：** 首次擷取時凍結的母體宣告、完整清單及選樣政策
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 |
+| `plan_id` | `uuid` | 是 | internal | 所屬稽核計畫 |
+| `selection_version` | `integer` | 是 | internal | 首次擷取的計畫版本 |
+| `approval_record_id` | `uuid` | 是 | internal | 核定紀錄 |
+| `as_of` | `timestamptz` | 是 | internal | 母體核定時點 |
+| `scope_json` | `text` | 是 | internal | 核定範圍與期間的有序摘要輸入 |
+| `scope_sha256` | `char(64)` | 是 | internal | 核定期間及有序範圍摘要 |
+| `source_version` | `text` | 是 | internal | 母體來源版本 |
+| `complete` | `boolean` | 是 | internal | 來源完整性聲明 |
+| `outcomes` | `text[]` | 是 | internal | 來源結果全集 |
+| `population_count` | `bigint` | 是 | internal | 授權母體筆數 |
+| `denied_count` | `bigint` | 是 | internal | 拒絕筆數 |
+| `failed_count` | `bigint` | 是 | internal | 失敗筆數 |
+| `success_count` | `bigint` | 是 | internal | 成功筆數 |
+| `manifest_asset_id` | `uuid` | 是 | internal | 母體清單物件版本 |
+| `manifest_sha256` | `char(64)` | 是 | internal | 母體清單摘要 |
+| `population_sha256` | `char(64)` | 是 | internal | 母體宣告摘要 |
+| `method` | `text` | 是 | internal | 排名方法 |
+| `seed` | `text` | 是 | internal | 核定選樣種子 |
+| `sample_size` | `smallint` | 是 | internal | 核定樣本數 |
+
+**約束：**
+
+- `CHECK (selection_version > 0)`
+- `CHECK (isfinite(as_of))`
+- `CHECK (scope_sha256 = encode(sha256(convert_to(scope_json, 'UTF8')), 'hex'))`
+- `CHECK (source_version ~ '[^[:space:]]')`
+- `CHECK (complete)`
+- `CHECK (outcomes = ARRAY['denied', 'failed', 'success'])`
+- `CHECK (denied_count >= 0)`
+- `CHECK (failed_count > 0)`
+- `CHECK (success_count > 0)`
+- `CHECK (manifest_sha256 ~ '^[a-f0-9]{64}$')`
+- `CHECK (population_sha256 ~ '^[a-f0-9]{64}$')`
+- `CHECK (method = 'sha256-rank-v1')`
+- `CHECK (seed ~ '[^[:space:]]')`
+- `CHECK (sample_size BETWEEN 1 AND 500 AND sample_size <= population_count)`
+- `CHECK (population_count = denied_count + failed_count + success_count)`
+- `PRIMARY KEY (tenant_id, plan_id, selection_version)`
+- `FOREIGN KEY (tenant_id, plan_id) REFERENCES internal_audit.plan (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, plan_id, approval_record_id) REFERENCES internal_audit.record (tenant_id, plan_id, id)`
+- `FOREIGN KEY (tenant_id, manifest_asset_id) REFERENCES core.object_asset (tenant_id, id)`
+- UNIQUE `(tenant_id, plan_id)`。
+- UNIQUE `(tenant_id, plan_id, selection_version, sample_size)`。
+- UNIQUE `(tenant_id, plan_id, selection_version, population_sha256, sample_size)`。
+
+## internal_audit.selection
+
+**寫入負責：** M14。**用途：** 該版全部選中來源的排名與事件版本
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 |
+| `plan_id` | `uuid` | 是 | internal | 所屬稽核計畫 |
+| `selection_version` | `integer` | 是 | internal | 首次擷取的計畫版本 |
+| `sample_size` | `smallint` | 是 | internal | 核定樣本數 |
+| `selection_rank` | `smallint` | 是 | internal | 選樣排名 |
+| `source_event_id` | `uuid` | 是 | internal | 原事件識別碼 |
+| `event_version` | `bigint` | 是 | internal | 選中事件版本 |
+| `source_sha256` | `char(64)` | 是 | internal | 原件快照摘要 |
+
+**約束：**
+
+- `CHECK (selection_rank BETWEEN 1 AND sample_size)`
+- `CHECK (event_version > 0)`
+- `CHECK (source_sha256 ~ '^[a-f0-9]{64}$')`
+- `PRIMARY KEY (tenant_id, plan_id, selection_version, selection_rank)`
+- `FOREIGN KEY (tenant_id, plan_id, selection_version, sample_size) REFERENCES internal_audit.population (tenant_id, plan_id, selection_version, sample_size)`
+- UNIQUE `(tenant_id, plan_id, selection_version, source_event_id)`。
+- UNIQUE `(tenant_id, plan_id, selection_version, source_event_id, source_sha256)`。
+
+## internal_audit.sample_capture
+
+**寫入負責：** M14。**用途：** 原件與選樣的對應、擷取順序與當時版本
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 |
+| `plan_id` | `uuid` | 是 | internal | 所屬稽核計畫 |
+| `selection_version` | `integer` | 是 | internal | 首次擷取的計畫版本 |
+| `capture_position` | `smallint` | 是 | internal | 擷取順序 |
+| `capture_version` | `integer` | 是 | internal | 取得原件的計畫版本 |
+| `sample_id` | `uuid` | 是 | internal | 同計畫樣本 |
+| `source_event_id` | `uuid` | 是 | internal | 原事件識別碼 |
+| `source_sha256` | `char(64)` | 是 | internal | 原件快照摘要 |
+| `selection_reason` | `text` | 是 | personal | 選樣理由 |
+
+**約束：**
+
+- `CHECK (capture_position BETWEEN 1 AND 500)`
+- `CHECK (selection_reason ~ '[^[:space:]]' AND length(selection_reason) <= 1000)`
+- `CHECK (capture_version >= selection_version AND (capture_position = 1) = (capture_version = selection_version))`
+- `PRIMARY KEY (tenant_id, plan_id, selection_version, capture_position)`
+- `FOREIGN KEY (tenant_id, plan_id, selection_version, source_event_id, source_sha256) REFERENCES internal_audit.selection (tenant_id, plan_id, selection_version, source_event_id, source_sha256)`
+- `FOREIGN KEY (tenant_id, plan_id, sample_id, source_event_id, source_sha256) REFERENCES internal_audit.sample (tenant_id, plan_id, id, source_event_id, source_sha256)`
+- UNIQUE `(tenant_id, plan_id, capture_version)`。
+- UNIQUE `(tenant_id, plan_id, sample_id)`。
+
+## internal_audit.sample_lock
+
+**寫入負責：** M14。**用途：** 封包鎖定版本與同版母體及末件的關聯
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 |
+| `plan_id` | `uuid` | 是 | internal | 所屬稽核計畫 |
+| `lock_version` | `integer` | 是 | internal | 封包鎖定時的計畫版本 |
+| `selection_version` | `integer` | 是 | internal | 首次擷取的計畫版本 |
+| `population_sha256` | `char(64)` | 是 | internal | 母體宣告摘要 |
+| `sample_size` | `smallint` | 是 | internal | 核定樣本數 |
+| `seal_record_id` | `uuid` | 是 | internal | 封包紀錄 |
+| `locked_by` | `uuid` | 是 | internal | 鎖定人員 |
+| `locked_at` | `timestamptz` | 是 | internal | 鎖定時間 |
+| `pack_sha256` | `char(64)` | 是 | internal | 完整封包摘要 |
+
+**約束：**
+
+- `CHECK (isfinite(locked_at))`
+- `CHECK (pack_sha256 ~ '^[a-f0-9]{64}$')`
+- `CHECK (lock_version > selection_version)`
+- `PRIMARY KEY (tenant_id, plan_id, lock_version)`
+- `FOREIGN KEY (tenant_id, plan_id, selection_version, population_sha256, sample_size) REFERENCES internal_audit.population (tenant_id, plan_id, selection_version, population_sha256, sample_size)`
+- `FOREIGN KEY (tenant_id, plan_id, selection_version, sample_size) REFERENCES internal_audit.sample_capture (tenant_id, plan_id, selection_version, capture_position)`
+- `FOREIGN KEY (tenant_id, plan_id, seal_record_id) REFERENCES internal_audit.record (tenant_id, plan_id, id)`
+- `FOREIGN KEY (tenant_id, locked_by) REFERENCES core.actor (tenant_id, id)`
+- UNIQUE `(tenant_id, plan_id, selection_version)`。
