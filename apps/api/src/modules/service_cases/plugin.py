@@ -6,10 +6,9 @@ environment guard rejects fake ports outside local/development/test, so in
 production module discovery reports M13 as broken instead of silently
 serving through synthetic adapters.
 
-With synthetic providers the module also joins the development
-``SyntheticWorld``: its consumer receives the events it subscribes to, its fake
-evidence store learns every registered synthetic asset, and its fakes are
-exposed to the world's cross-module projections.
+Set ``runtime.service_qualifications`` before registration to supply the
+qualification directory. The development ``SyntheticWorld`` exposes that same
+port and seeds a directory only when the host has supplied none.
 """
 from __future__ import annotations
 
@@ -21,7 +20,7 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
-from .domain import ActorContext
+from .domain import ActorContext, DependencyUnavailableError
 from .fulfillment import COMPLAINT, INVESTMENT, QualifiedHandler, ServiceQualificationPort
 from .http import create_fastapi_router
 from .automation import LocalDraftingAssistant
@@ -42,6 +41,21 @@ from .synthetic_costs import SyntheticFinanceCosts
 from .synthetic_fulfillment import FakeServiceQualifications, SyntheticServiceEvidence
 
 MODULE_ID = "M13"
+
+
+class _RegisteredCaseService(ServiceCaseService):
+    """Validate host directory results at the registered service's lookup boundary."""
+
+    def _qualified_handlers(self, tenant_id: str, capability: str) -> tuple[QualifiedHandler, ...]:
+        # A directory can be falsey even when it can answer this lookup.
+        if self.qualifications is None:
+            return ()
+        at = self._clock()
+        try:
+            handlers = self.qualifications.handlers(tenant_id, capability, at)
+        except OSError as exc:
+            raise DependencyUnavailableError("service qualifications are unavailable") from exc
+        return tuple(row for row in handlers if row.capability == capability and row.valid_until > at)
 
 
 def _context_resolver(runtime: Any):
@@ -109,7 +123,7 @@ def register(runtime: Any) -> None:
             qualifications.register(world.tenant_id, QualifiedHandler(
                 str(persona.id), persona.label, capability, f"synthetic-m13-{persona_key}-v1", until,
             ))
-    service = ServiceCaseService(
+    service = _RegisteredCaseService(
         repository, assets, knowledge_base, channel_bindings, suppression,
         LocalDraftingAssistant(), integration_keys, environment=env,
         refund_outcomes=refunds, technical_results=technical, contact_evidence=contacts,
