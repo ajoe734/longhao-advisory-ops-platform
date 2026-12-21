@@ -1,4 +1,4 @@
-"""Recovery endpoints operate on server-resolved originals in the synthetic world."""
+"""Recovery endpoints operate on server-resolved originals."""
 from __future__ import annotations
 
 import re
@@ -56,11 +56,12 @@ def _action_headers(request: Request) -> tuple[int, str]:
     return int(match[1:-1]), key
 
 
-def create_router(runtime, world: SyntheticWorld) -> APIRouter:
+def create_router(runtime, world: SyntheticWorld | None) -> APIRouter:
     services = compose_recovery(runtime, world)
     # Each child already owns its absolute /operations/... prefix.
     router = APIRouter()
-    router.include_router(_provider_router(runtime, services.workbench))
+    if services.workbench is not None:
+        router.include_router(_provider_router(runtime, services.workbench))
     router.include_router(create_security_incident_router(runtime.authenticator, services.incidents))
     router.include_router(create_privacy_router(runtime.authenticator, services.privacy))
     router.include_router(create_vendor_router(runtime.authenticator, services.vendors))
