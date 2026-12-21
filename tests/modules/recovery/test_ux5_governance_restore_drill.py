@@ -49,3 +49,31 @@ def test_rewritten_backup_cannot_replace_this_runs_manifest(tmp_path):
     path.unlink()
     with pytest.raises(drill.DrillError, match="missing_or_invalid_manifest"):
         governance._verified_dump(tmp_path, trusted)
+
+
+def test_http_scenario_with_proposal_catalog_in_memory_only(tmp_path):
+    # Exercise the same routes, actor grants and historical replay offline.
+    # No persistence or backup credit for this check.
+    from longhao_platform.app import PlatformRuntime
+    from modules.recovery.composition import configure_trusted_governance
+
+    config = governance._proposal_config(tmp_path)
+    cases = governance._cases()
+    runtime = PlatformRuntime.bootstrap(config, authenticator=governance.Issuer(), discover_modules=False)
+    configure_trusted_governance(runtime, cases.adapters())
+    with governance.mounted(runtime) as client:
+        initial = governance._submit(client, cases, replay=False)
+        assert [item["version"] for item in initial] == [1, 1, 2, 1]
+        before = governance._views(client, cases)
+        assert governance._submit(client, cases, replay=True) == initial
+        assert governance._views(client, cases) == before
+    assert len(runtime.store.outbox()) == len(runtime.store.audits()) == 4
+    assert not any(governance._effects(cases).values())
+
+
+def test_fake_port_attempts_cannot_be_hidden_by_failed_calls():
+    cases = governance._cases()
+    with pytest.raises(AssertionError):
+        cases.vendor.notify()
+    with pytest.raises(drill.DrillError, match="unexpected_provider_call"):
+        governance._effects(cases)
