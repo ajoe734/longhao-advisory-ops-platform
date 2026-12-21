@@ -35,3 +35,34 @@ python3 -m pytest -q qa/test_ux_v4_crm.py qa/test_ux_v4_service.py --tb=short
 | 未回、改期、完成、成本及重播 | 首次安排已中斷，以上均未在 S06 原案驗到。crm/synthetic_sources.py 的 receive_annual_review_due 只在 copy(service) 上指定來源，service_cases/plugin.py register 從 runtime 取來源，原服務仍缺。需由產品負責人讓原服務可重新查驗同一 M02 義務，確認時段供應及年度操作路由。未改產品、契約、資料庫或共享 QA |
 
 修復後先重跑反例，移除嚴格預期失敗，沿同案接回 [M13 年度操作](test_ux5_annual_review.py) 的送達回執、未回等待期、改期理由與原到期日、完成證據及原鍵重播。核對單一履約、成本與 M14 來源，缺來源保留未知。禁止以額外建案補鏈。獨審及同版 CI 待 candidate lifecycle 收錄。Windows、畫面、PG、真供應商、正式工時成本及母卡合併版驗收均未執行。
+
+## UX5-SERVICE-DEV-16｜S06 原案履約與相容性阻塞
+
+接回 UX5-SERVICE W01、W04、W05 的 UC-14-A、E2E-03。DEV-15 上述結果保留為舊版證據。本輪 `git fetch origin` 後 HEAD 與 origin/dev 同為 `e1736cf22692877a839b35c8475b97bd029b4a34`，`git merge-base --is-ancestor dc51d6c5cf23f2e67da44f906861bef427582611 HEAD` 退出 0。組裝修正 A 為 `2ef16d8d773269403125ef3265f638705a644223`，補全測試 B 為 `0ad612f50a8d781404c5156d250a268f0fa45b5c`。後續文件提交的完整 head 以本卡狀態記錄為準。
+
+根目錄執行以下命令。專測在基線、A、B 各執行一次。其餘回歸於 A 啟動，排除單獨執行的專測，B 僅改該專測。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+file=tests/modules/service_cases/test_ux5_crm_annual_lifecycle.py
+python3 -m pytest -q "$file" --runxfail --tb=short
+python3 -m pytest -q tests/modules/service_cases --ignore="$file" tests/modules/crm/test_ux5_annual_obligation.py qa/test_ux_v4_crm.py qa/test_ux_v4_service.py --tb=short
+```
+
+| 驗收項 | 原始碼與觀測 | 版本、退出碼與限制 |
+| --- | --- | --- |
+| 雙序 S06 原案首次安排 | `service_cases/plugin.py:register` 僅在 development/test 有合成 world 且無明確來源時裝配。`synthetic_annual_review.py:lookup` 每次經 world.service 解析 M10 service.source_inputs.lookup。收件副本已有同一 port，原案後續仍查同一權威，不讀庫、不快取或推導條款。 | 基線專測退出 1，2 passed、2 failed，兩序 MissingAnnualAuthority 503。A 移除 strict xfail 後退出 0，4 passed。B 退出 0，7 passed，無 skip 或 xfail。 |
+| 授權、隔離及缺來源 | `test_registration_preserves_source_boundary` 驗明確來源優先及關閉合成供應者。`test_original_authorization_and_replay` 保留跨租戶、錯誤角色及撤權拒絕。`test_original_schedule` 暫停 M10 inputs 或移除 M02 後排程皆 503，四模組業務快照不變，恢復後原鍵 200。 | B 專測退出 0。未替原服務注入年度來源。 |
+| 未回、改期及完成 | `delivered_invitation` 經草稿、第二人核准、合成派送及簽署回執，accepted 後另驗 delivered。等待期前拒絕，依合成設定一日後 waiting_customer，無履約或成本。保留初始期限、SLA、原時段、改期理由，第三日由顧問在新時段完成，歷程連回單一履約 ID。 | B 專測退出 0。沿用 TestClient、M13Controller 和原服務，合成資格、時段、時鐘與訊息，不驗畫面或實際邀約文案。 |
+| 成本與重播 | 無報價時 unknown，金額及版號為空。沿用測試讀取權限及 SyntheticFinanceCosts 明確登錄該筆 30 分鐘的合成費率與分攤後為 77.51 TWD。先 tick 傳遞原履約，重播排程、未回、改期、履約、成本讀取及 S05/S06，保留一案、一履約、一 fulfilled 事件、一成本快照。M12/M14 不變。 | B 專測退出 0。實際 M14 成本來源未接，未授予正式權限。 |
+| M13、CRM 年度及 QA | 第二條 pytest 退出 1，269 passed、1 failed、7 errors。CRM 年度與 CRM QA 無失敗。各次 pytest 皆有 TestClient httpx 棄用警告，無 skip。 | A，以下兩個舊入口仍阻塞。 |
+| 同版獨審、CI、合併及母卡 | 尚待範圍協調及回歸後交 Codex。無 API、事件、資料表或 migration 變更。 | 未驗 PG、Windows、完整畫面、外部供應商或母卡合併版。 |
+
+### 需 Supervisor 協調的兩個舊入口
+
+依 [年度操作證據](ux5-annual-review.md)，只有未裝義務來源的隔離合成環境保留手動對照。接回來源後 `service_cases/service.py:260–262 create_service_case` 正確拒絕缺義務與週期的手建年度案。最小重現可在上述環境以 `python3 -m pytest -q tests/modules/service_cases/test_ux5_cost_composition.py::test_unregistered_work_stays_unknown_until_explicit_registration qa/test_ux_v4_service.py::test_dual_queue_keeps_contract_and_contact_consent_bound --tb=short` 執行。整組實跑已包含這兩例。
+
+- `tests/modules/service_cases/test_ux5_cost_composition.py:105–108 work` 以 annual_review 手建成本測資，拋出 ConflictError。該檔四例及引用同 fixture 的 test_ux5_cost_http.py 三例均在 setup 中止。建議改用同一契約服務列的 contract_service 成本測資，維持原成本及權限斷言。
+- `qa/test_ux_v4_service.py:92 test_dual_queue_keeps_contract_and_contact_consent_bound` 的 POST /service-cases 實得 409 annual_obligation_required。建議由 QA steward 保留拒絕斷言，改以有效來源建立佇列測資，維持分頁、歸屬及隔離覆蓋。
+
+兩檔均在本卡範圍外。未更動 CRM、共用 QA、上述 fixture 或手動建案防護。需協調上述兩檔後重跑，不能將此檢查點視作可合併候選。
