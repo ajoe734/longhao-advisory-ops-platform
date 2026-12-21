@@ -1,92 +1,100 @@
-# UX5-BONUS-DEV-5 發放批次查詢隔離與核定原件綁定修復補丁
+# UX5-BONUS-DEV-5 發放批次查詢隔離與核定原件綁定
 
-獨立開發卡，不代行 UX5-BONUS 外部驗收，不改原卡候選。接回點為
-[ux5-payout-batch-binding.md](ux5-payout-batch-binding.md)（UX5-BONUS-DEV-4，commit `7fa6fd08`）
-記錄的 10 項案例（7 失敗、3 通過）。基線 origin/dev 完整 head `b70946a130429136c7cf75d9d01f04a08ffb3912`（已含
-DEV-4）。派工時核對 `project/ux-v5-evidence/UX5-BONUS/` 與全庫，未找到既存同目標
-`payout-batch-host.patch`。
+[UX5-BONUS](../../project/ux-v5-workpackets/UX5-BONUS.md) 的 UC-15-D／S15.4 開發補丁。正式 [PayoutPanel.tsx](../../apps/admin/src/features/commissions/PayoutPanel.tsx) 未修改，仍可重現 [DEV-4 的七項缺陷](ux5-payout-batch-binding.md)。本卡只交付[補丁](../../project/ux-v5-evidence/UX5-BONUS/payout-batch-host.patch)、[隔離測試](ux5-payout-batch-host-patch.test.mjs)及本紀錄。
 
-## 補丁摘要
+## 版本與接續
 
-[payout-batch-host.patch](../../project/ux-v5-evidence/UX5-BONUS/payout-batch-host.patch) 只改
-[PayoutPanel.tsx](../../apps/admin/src/features/commissions/PayoutPanel.tsx)（`git apply --numstat`：
-`39 12 apps/admin/src/features/commissions/PayoutPanel.tsx`），不改 `CommissionWorkbench.tsx`、
-`api.ts`、`types.ts`、`viewState.ts` 或任何正式產品、契約、資料庫檔。沒有新增支付操作；呼叫端仍是
-`M12Api.getCommissionPayoutBatch` / `approveCommissionPayoutBatch`，簽章與回傳型別未變。
+| 階段 | 完整提交與核對結果 |
+| --- | --- |
+| DEV-4 | `7fa6fd08f5841e494246d0967aa8a7520f42c883` 已在基準內。原診斷保留。 |
+| Claude2 交付 | 原紀錄初驗基準 `b70946a130429136c7cf75d9d01f04a08ffb3912`。接手時 `claude2/ux5-bonus-dev-5` 的 `d5b5b8f151145f6e45ccfb8bffc6152dd94f582c`，父提交 `0d93cc96779d0b1430e8d750521208b3893d57fe`。 |
+| 本輪分支 | `codex/ux5-bonus-dev-5` 從 `553ea5ce4a74186443235e6d977eb1dcacbd7820` 接入原提交。合併 `1d73893eb5d90defab1491bb922764dbdfbc01e4` 的三檔與原提交逐檔相同，保留作者與歷史。未發現其他同目標補丁或 DEV-5 PR。 |
+| 接手重現 | 原測試退出 0、20/20，但 before 斷言接受舊錯誤。`75996bcd9e642ba5e66fee81193a44dffddcfb83` 換成前後共用的十例後，同一份原補丁退出 1、7 過 3 敗。第 7 例在 B 畫面仍送 A/"3"/reject，第 8 例失權表單仍在，第 10 例處理中按鈕未停用。 |
+| 修正與回歸 | `77871372739d6c42d2553be6333aa68836f0fcc9` 修正確認撤銷、重入及結果歸屬。`56e58d94cc3ca0b962d5f4703776895af8cd7a17` 追加結果與身分隔離測試，28/28。其補丁遇到建立途中改查其他 ID，202 收據會消失，追加第 30 例重現，預期 B、實際無 ID。 |
+| 補丁與測試定版 | `9b6c5931c5262d3de2eb8f8a06206a4c29373077` 補上建立期間的查詢保護，30/30。最終候選含本紀錄，完整 SHA 以 PR head 與同次 handoff 為準。 |
+| 後續 dev | `83027a6b4826dbed5de4aa86513474b6c4ad4454` 只前進分析模組與其測試。管理端、M12、診斷與 OpenAPI 無差異，另取此版副本通過套用及型別檢查。 |
 
-| 接回點（DEV-4 診斷） | 修正位置 | 做法 |
+## 正式入口與變更邊界
+
+- `/commissions` 的 [CommissionsScreen](../../apps/admin/src/screens/operations.tsx) 依 fetcher 建立 `FetchM12Api`。[CommissionWorkbench](../../apps/admin/src/features/commissions/CommissionWorkbench.tsx) 在 API 身分變更時重掛 `WorkbenchSession`，把 `api` 與 `prefillRunId` 傳給 `PayoutPanel`。補丁只改這個子元件，原呼叫端與 props 維持相容。
+- `refresh`、輸入編輯、建立及卸載使先前查詢失效。讀取成功須符合請求 ID、正整數版本和同版強 ETag，晚到的成功及錯誤都不得寫入。切換及重新查詢即撤銷舊確認，重新開表明示 ID 與版本，理由清空。
+- `submitDecision` 核對可用動作、`approval_pending`、當前 ID、版本及查詢序號。同步鎖在產鍵前生效。核定通知保留送出原件與版本，晚到結果不得覆寫新查詢。無法核對的結果提示查原批次，只能手動查詢，不自動重送。原建立命令等待 202 時停用查詢，避免丟失新批次 ID。
+- [FetchM12Api](../../apps/admin/src/features/commissions/api.ts) 保留 `GET /api/v1/commissions/payout-batches/{batch_id}` 及 `POST .../{batch_id}/approval`。核定帶 `If-Match`、`Idempotency-Key` 與 `{decision, reason_code}`。沿用 [OpenAPI](../../api/openapi.yaml)、[PayoutBatch](../../apps/admin/src/features/commissions/types.ts)、[failedState](../../apps/admin/src/features/commissions/viewState.ts)。[CommissionService](../../apps/api/src/modules/commissions/service.py) 以租戶、`commission_approver`、製作人、狀態、版本及控制總額管制核准，`_payout_actions` 提供允許動作。拒絕的 `reversed` 由 [domain.py](../../apps/api/src/modules/commissions/domain.py) 映射為 `failed`。
+- 未修改 API、事件、RBAC 或 migration。`commission.payout_batch` 仍按租戶 UUID、批次 UUID 及整數版本識別。沒有新增支付、匯出或回執命令。
+
+## 同組十例實測
+
+Node v22.23.5、Vite 8.3.8、React 19.3.1、jsdom 26.1.0。測試在暫存副本掛載正式 `CommissionWorkbench` 與其 `PayoutPanel`，僅替換 `FetchM12Api` 的網路端，控制 Promise 順序。記錄實際路徑、版本、JSON、產鍵次數與相異鍵數，不輸出鍵值。A、B 為合成 UUID 尾碼 01、02，起始版本 3、8。`PAYOUT_BASELINE` 只決定是否套用補丁，兩版共用相同的產品斷言。
+
+| DEV-4 情境 | 正式未套用 | 隔離套用後 |
 | --- | --- | --- |
-| 1–3：`refresh` 無條件以回應寫 `batchId`/`batchState`，晚到回應覆寫較新查詢 | `refresh` | 加入單調遞增的 `requestSeqRef` 序號；成功與失敗兩條路徑在寫入前都核對自己的序號仍是最新，不是最新即整批（含 `batchId`）捨棄，不寫入畫面。失敗分支改用 `setBatchState(prev => ...)` 讀當下 `prev.value` 當 `failedState` 的 `previous`，不用呼叫當下已過期的閉包值。 |
-| 4–8：核定表單只存決定與理由，送出用送出當下的 `currentBatch`（即畫面當下顯示的批次），切換查詢後會誤用新批次的 id/version 或誤將已失權批次當作可送出 | `DecisionForm` 型別、`onStartDecision`、`submitDecision` | 開表時把 `currentBatch.id`／`currentBatch.version` 一併存進 `decisionForm.targetId`／`targetVersion`，之後查詢切換不會改動這個綁定；送出一律用這組原件版本組 `If-Match`，不會沿用畫面上新批次的 id/version。送出前另外核對**當下顯示批次**的 `allowed_actions` 是否仍含 `approve_commission_payout_batch`；失權（含換成另一個沒有核定權限的批次）即直接不送出，不消耗命令。第 7 例維持原設計：只要當下顯示批次仍有核定權限，保留的表單即可用原綁定的原件版本送出（不是改為切換即撤銷；若之後要改為撤銷設計，需另外在這份產品決策上新增測項與行為切換，非本補丁默默變更）。 |
-| 9–10：`submitDecision` 每次進入都重新產生 idempotency key 且沒有同步防重入闖關 | `submitDecision` | 新增 `submittingRef`（非 state 的同步旗標），在任何 `await` 之前先檢查並鎖定；第二次同步或處理中的重入呼叫在產生 key、呼叫 API 前就直接返回。`finally` 區塊於成功或失敗後解鎖，允許下一次真正獨立的送出。 |
+| 1 B 先回、A 晚到 | 已顯示 B 又退回 A | 查詢欄及結果保持 B |
+| 2 A 先回、B 未回 | 中途顯示 A，最後才變 B | 中途查詢欄 B、無結果 ID、顯示「載入中…」，最後為 B |
+| 3 B 成功後 A 錯誤 | B 消失，出現 `ui_unexpected_error` | B 保留，無警示 |
+| 4 初查無權 | 無核定入口，0 筆 | 相同 |
+| 5 取消 | 關表、保留 A，0 筆 | 相同 |
+| 6 單次核准 | A/"3"/approve，1 筆，成功關表 | 相同，顯示已核准 |
+| 7 A 選拒絕後查 B | 舊理由 `CHECK_A` 送到 B/"8"/reject | 舊表消失，0 筆、0 鍵。重新開表預設核准、空理由，明示 B 版本 8。輸入 `CHECK_B` 才送 B/"8"/approve 一筆 |
+| 8 查無核定權的 B | 舊表仍送 B/"8"/approve | 無核定入口、無舊表，0 筆、0 鍵 |
+| 9 同一 act 連點 | 2 筆、2 鍵 | A/"3"/approve 1 筆、1 鍵 |
+| 10 處理中另一次點擊 | 2 筆、2 鍵 | 按鈕停用，另派送 submit 事件仍共 1 筆、1 鍵 |
 
-成功、失敗路徑在回應抵達時都改用 `setBatchState(prev => ...)` / `setDecisionForm(prev => ...)`
-依當下即時狀態比對 `targetId`（或 `prev.targetId`/`targetVersion`）後才決定是否寫入，避免用送出當下
-捕捉到、事後已過期的 `currentBatch` 閉包覆寫画面或表單，不悄改其餘診斷判準（canApprove 的計算方式、
-是否顯示「開始核定」按鈕、表單欄位本身的呈現邏輯都未變動）。
+第 7 例明確採用 DEV-4 文件允許的「切換即撤銷、重新確認」分支。另在已套用副本執行未改動的 `ux5-payout-batch-binding.test.mjs`，退出 1、9 過 1 敗。該檔第 7 例直接對已撤銷的表單呼叫 `querySelector` 而發生 TypeError，保留這個不相容結果。接回時需由原交付線同步更新該舊案例。上表的第 7 例另驗撤銷與重新送出的完整契約。
 
-## 套用檢查
+### 額外 20 例
 
-於暫存複本核對（未改動庫內正式檔）：
+| 測試序號及位置 | 補丁版實測 |
+| --- | --- |
+| 11–13、29，`editQuery`／`refresh`／`DecisionForm` | 編輯即撤銷，同批次失權或版本變更也不沿用。重新確認可送新版拒絕。錯 ID、缺 ETag 或版本不合均無核定入口。 |
+| 14–16，`submitDecision`／`failedState` | 403 隱藏內容、412 提示目前版本、422 顯示錯誤。保留 A 版本 3 的核定脈絡，查回版本 5 並重新確認才送新命令。 |
+| 17–22，`matchesBatch`／`DecisionNotice` | 斷線、503、錯批次、錯租戶、舊版本與決定不符都顯示結果未知，保留送出前狀態。手動 GET 原批次讀回已核准，始終 1 筆、1 鍵。 |
+| 23–27，回應順序與解鎖 | A 的成功、拒絕或未知各自標明原件，不污染 B。處理中開始的查詢不能解除同版保護，較新的 A 版本 5 不退回 4。 |
+| 28，`WorkbenchSession` | 更換 API 卸載後，舊查詢及命令回應均未出現在新身分畫面。 |
+| 30，`submitCreate` | 合成 202 仍為組裝中的 B，舊查詢無法取代收據，無核定入口。 |
 
-```text
-$ git apply --numstat project/ux-v5-evidence/UX5-BONUS/payout-batch-host.patch
-39      12      apps/admin/src/features/commissions/PayoutPanel.tsx
-$ git apply --check project/ux-v5-evidence/UX5-BONUS/payout-batch-host.patch
-（無輸出，可乾淨套用）
-```
+## 重跑與退出碼
 
-型別檢查（本機套用補丁後，於 `apps/admin` 執行，驗後已還原庫內正式檔，`git status` 確認無殘留差異）：
-
-```text
-$ npx tsc -b --force
-（無輸出，退出碼 0）
-```
-
-## 舊版反例與補丁版完整結果
-
-命令（庫根目錄，Node `v22.23.5`，使用 `apps/admin` 已安裝相依套件；`node --test` 不含瀏覽器、HTTP
-或伺服器授權，純 jsdom + 正式 PayoutPanel 元件）：
+從庫根執行。兩項未套用檢查各退出 1，均為 3 過 7 敗，第 1、2、3、7、8、9、10 例都是 `ERR_ASSERTION`。補丁版同組退出 0、10/10，全套退出 0、30/30。四次均無跳過、取消或待辦。TAP 的 `intermediate`、`screen`、`generated`、`distinctKeys` 及 `actual` 可重現上表。
 
 ```sh
-node --test tests/diagnostics/ux5-payout-batch-binding.test.mjs
-node --test tests/diagnostics/ux5-payout-batch-host-patch.test.mjs
+testfile=tests/diagnostics/ux5-payout-batch-host-patch.test.mjs
+node --test --test-reporter=tap tests/diagnostics/ux5-payout-batch-binding.test.mjs
+PAYOUT_BASELINE=1 node --test --test-reporter=tap --test-name-pattern='^DEV-4 ' "$testfile"
+node --test --test-reporter=tap --test-name-pattern='^DEV-4 ' "$testfile"
+node --test --test-reporter=tap "$testfile"
 ```
 
-`ux5-payout-batch-binding.test.mjs`（DEV-4 既有診斷，直接掛載庫內未改動的正式 `PayoutPanel.tsx`，
-用於確認本卡派工時基線仍重現相同缺陷分布）：退出碼 1，10 例中 3 通過、7 失敗，與 DEV-4 記錄一致
-（未改動該檔案本身）。
+補丁 SHA-256 為 `bb81a958013c1f11493c3ffdd26e65d47faef2733f293d9302ce1cd335bdec7c`。`git apply --numstat` 僅列 `118 24 apps/admin/src/features/commissions/PayoutPanel.tsx`。兩個基準的來源 blob 都是 `bd0bb4863de6f1a6240a39498dc01556cb5eaafc`，套用後為 `c1ab14b0c57fde4913e9bd0cb27b38709a794650`。套用、反向檢查、TypeScript 7.0.2 與差異空白檢查均退出 0。
 
-`ux5-payout-batch-host-patch.test.mjs`（本卡新增；同一組 vite 建置＋jsdom 掛載手法，於暫存複本分別建置
-`before`＝未套補丁之正式檔、`after`＝套用 `payout-batch-host.patch` 後之正式檔，兩者跑同一組斷言）：
-退出碼 0，20 例全通過（`before` 10 例、`after` 10 例）。
+```sh
+patch="$PWD/project/ux-v5-evidence/UX5-BONUS/payout-batch-host.patch"
+git apply --check --index --whitespace=error "$patch"
+git diff --check origin/dev...HEAD
+(
+  set -eu
+  copy=$(mktemp -d)
+  trap 'rm -rf "$copy"' EXIT
+  git archive 553ea5ce4a74186443235e6d977eb1dcacbd7820 apps/admin | tar -xf - -C "$copy"
+  cp -a "$(realpath apps/admin/node_modules)" "$copy/apps/admin/node_modules"
+  git -C "$copy" apply --check --whitespace=error "$patch"
+  git -C "$copy" apply --whitespace=error "$patch"
+  git -C "$copy" apply --check -R "$patch"
+  cd "$copy/apps/admin"
+  node_modules/.bin/tsc -b --force
+)
+```
 
-| DEV-4 案例 | before 斷言（舊版反例，命中既有缺陷） | after 斷言（補丁版） |
-| --- | --- | --- |
-| 1 先回 B 再回 A | 晚到的 A 覆寫 B：`screen()` 退回 `ready(A)` | 保留 B：`screen()` 維持 `ready(B)` |
-| 2 先回 A 再回 B | 中途畫面直接顯示 A（`ready(A)`），未保持載入中 | 中途畫面維持載入中（`status: "載入中…"`，`id: undefined`），查詢欄已是 B |
-| 3 B 成功後 A 拒絕 Promise | B 的結果被清空，顯示 `失敗：ui_unexpected_error（unknown）` | 晚到的 A 失敗被忽略，畫面維持 `ready(B)` 不變 |
-| 4 初查 A 無允許動作 | 不顯示核定入口，0 筆（原本就通過，補丁後維持通過） | 同左 |
-| 5 開 A 後取消 | 關表並保留 A，0 筆（原本就通過，補丁後維持通過） | 同左 |
-| 6 單次核准 | A / `"3"` / approve 一筆，核准後顯示「批次已核准」（原本就通過，補丁後維持通過） | 同左 |
-| 7 開 A 選拒絕後查 B | 表單保留 reject／CHECK_A，但送出改用當下畫面的 B，送出 `B / "8" / reject` 一筆 | 表單保留 reject／CHECK_A，送出仍綁定開表原件 A，送出 `A / "3" / reject` 一筆 |
-| 8 開 A 後查無核定權限的 B | 「開始核定」按鈕消失，但舊表單仍可送出 `B / "8" / approve` 一筆 | 「開始核定」按鈕消失，送出前核對當下顯示批次（B，`allowed_actions: []`）無核定權限，直接不送出，0 筆 |
-| 9 同一 act 同步點兩次 | 兩次點擊之間無防重入旗標，送出相同內容 2 筆、2 個不同 idempotency key | 同步防重入旗標攔下第二次點擊，僅送出 1 筆、1 個 key |
-| 10 首筆未回應，畫面處理中再點 | 處理中狀態不阻擋重入，分開的第二次點擊再送 1 筆，共 2 筆、2 個 key | 同一旗標在首筆未解決前持續鎖定，第二次點擊被擋下，仍是 1 筆、1 個 key |
+Python 3.12.3、pytest 9.2.0。最初合併兩目錄執行遇同名 `conftest.py`，收集退出 2。按 CI 分開執行後，佣金 36 過、財務 6 過、既有工作台政策比較 1 過，均退出 0。財務測試有 Starlette TestClient 棄用警告。
 
-`check()` 的 TAP 診斷輸出（`screen`／`count`／`distinctKeys`／`actual`）保留在兩份測試檔的執行紀錄中，
-可用上列 `node --test` 命令重新產生；本文件不複製整段 TAP，只摘要斷言結果。
+```sh
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+python3 -m pytest -q -p no:cacheprovider tests/modules/commissions --tb=short
+python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_finance.py --tb=short
+node --test --test-reporter=tap tests/modules/commissions/ux5-policy-comparison.test.mjs
+```
 
-## 未驗項與限制
+## 仍待驗收
 
-- 本補丁與測試止於 `M12Api`（`FetchM12Api` 對應方法）呼叫邊界；未啟動伺服器、瀏覽器或任何服務，未驗
-  [OpenAPI](../../api/openapi.yaml) `approve_commission_payout_batch` 的 `If-Match`／`IdempotencyKey`／
-  `commission_approver` 於真實 HTTP 層的行為，也未驗伺服器端去重、實際發放或回執，與 DEV-4 診斷相同
-  邊界。
-- 未修改 `CommissionWorkbench.tsx` 或其他呼叫端、`api.ts`、`types.ts`、OpenAPI、資料庫或 migration；未
-  新增支付操作。
-- 測型別檢查（`npx tsc -b --force`）於套用補丁後的本機工作樹執行並確認退出碼 0；驗後已還原庫內
-  `PayoutPanel.tsx` 為套用前內容，`git status` 確認無殘留差異，正式檔交回原交付線接回。
-- 本卡不代表 UX5-BONUS 母卡 S15.4／S15.5 完整驗收；母卡仍保留 FOUNDATION、ATTRIBUTION、LEDGER 相依與
-  REQ-M12-011 職責分離、回執等既有驗收項，尚未因本卡完成而視為通過。
-- 待 Antigravity 對本候選獨立審查及 CI 通過後，由具寫入權的 UX5-BONUS 原交付線正常接回並重驗。
+Antigravity 須獨審同一 PR head，CI、合併及後續驗收由既有流程記錄。此處只驗本地元件、合成 fetch 與既有模組回歸。未啟動服務、瀏覽器或資料庫，未驗真實 HTTP 授權、持久去重、實際發放或薪酬回執。
+
+正式接回由 UX5-BONUS 原交付線與 ATTRIBUTION 協調 `PayoutPanel.tsx` 寫入權，在當時基準重驗套用、權限、原件讀回與操作流程。母卡仍保留 FOUNDATION、ATTRIBUTION、LEDGER 相依、政策核定、REQ-M12-011 職責分離與回執、S15.4／S15.5、E2E-03／05、`operational_acceptance_sha` 及 `ux_v5_acceptance_report`。
