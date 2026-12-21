@@ -91,3 +91,16 @@ git diff --check 90a5117d93fd14afa86fa371d5d6d3234b2a0e9e HEAD
 | git diff --check | 通過 | 0 |
 
 四組共 237 通過、0 失敗、0 略過。既有 analytics 與 QA 各一則 Starlette TestClient 使用 httpx 的棄用警告。無契約、migration、前端或 CRM 變更。後續僅提交本證據，完整候選 SHA 由交接紀錄及 PR head 核對。待新候選 Codex 獨審及必要 CI，未執行本機 PG、瀏覽器或外部驗收。保留 UX5-KPI W02 與全部母卡驗收。
+
+## PR #384 分批重播退修定位
+
+Codex 獨審退回 9a3ca162e730a90360d2cc947a44c11512f0a148，與 origin/dev b70946a130429136c7cf75d9d01f04a08ffb3912 共同基底 90a5117d93fd14afa86fa371d5d6d3234b2a0e9e。沿用原分支。Python 3.12.3，在該版加入 test_generated_replay 參數後執行下列命令，退出 1，4 失敗、2 通過、31 未選、0 略過。
+
+```sh
+export PYTHONPATH=apps/api/src
+T=tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py
+check(){ python3 -B -m pytest -q -p no:cacheprovider --tb=short -rs "$@"; }
+check "$T" -k test_generated_replay
+```
+
+SyntheticSourceInputs 只改事件 ID。crm/ux_sources.py 的 generate_source、_pending 依收據生成兩批，_evaluate、_unclosed_target 依同客戶與目標服務排重。_assign 只存一筆 SourceAssignment 和 Opportunity。AnalyticsService.view、records 經 module_facts.py 的 _renewal 強制同批，導致同時、相差 1µs 的兩批都把原商機與空值當衝突，正反序皆 unavailable，同批仍為 0/1 或 1/1。修正限制在跨批時能還原重播當時唯一原商機的情況，保留事件、批次、原核准窗和不明來源的診斷。

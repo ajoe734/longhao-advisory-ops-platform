@@ -174,7 +174,7 @@ def test_approved_renewal_window(at, expected):
     assert any(ref["id"] == "win" for ref in record["sources"]) == (expected == "1")
 
 
-def generated_batch(*, switch_rule=False, replay=True):
+def generated_batch(*, switch_rule=False, replay=True, split_at=None):
     item = replace(ITEM, feature_code="STANDARD_ADVISORY")
     contracts, crm = Entitlements(), CRM()
     contract = Contract(item.contract_id, TENANT, "app", item.customer_id, "signature", "acceptance",
@@ -188,7 +188,7 @@ def generated_batch(*, switch_rule=False, replay=True):
     world = SimpleNamespace(tenant_id=TENANT, modules={"M02": SimpleNamespace(repository=contracts)})
     feed = SyntheticSourceInputs(world, AT)
     original, = feed.signals(TENANT, "S05")
-    if replay:
+    if replay and split_at is None:
         feed.signal_records["replay"] = replace(original, id="replay", occurred_at=AT + TICK if switch_rule else AT)
     if switch_rule:
         rule = replace(feed.initial_rule(TENANT, "S05"), number=2, effective_from=AT + TICK)
@@ -197,6 +197,12 @@ def generated_batch(*, switch_rule=False, replay=True):
     service.generate_source(ActorContext(TENANT, str(ACTOR.actor_id), ACTOR.roles), "S05",
                             {"number": 2 if switch_rule else 1}, expected_version=1,
                             key="generate-renewal", correlation_id=new_id())
+    if split_at is not None:
+        feed.signal_records["replay"] = replace(original, id="replay")
+        second = SourceCrmService(crm, FakeEvidencePort(), source_inputs=feed, clock=lambda: split_at)
+        second.generate_source(ActorContext(TENANT, str(ACTOR.actor_id), ACTOR.roles), "S05",
+                               {"number": 1}, expected_version=1, key="generate-again", correlation_id=new_id())
+        assert len(crm.snapshot().source_generations) == 2
     state = crm.snapshot()
     assert len(state.opportunities) == len(state.source_assignments) == 1
     assert [row.reason for row in state.source_decisions.values()] == (
@@ -215,14 +221,18 @@ def reverse_decisions(state):
 
 
 @pytest.mark.parametrize("approved", [False, True])
-def test_generated_replay(approved):
+@pytest.mark.parametrize("split_at", [None, AT + 2 * TICK, AT + 3 * TICK])
+def test_generated_replay(approved, split_at):
     def convert(state):
         if approved:
-            approve(state, next(iter(state.opportunities.values())).id)
+            opportunity, = state.opportunities.values()
+            approve(state, opportunity.id)
+            opportunity.status = "converted"
+            opportunity.converted_at = opportunity.updated_at = EXPIRY
 
     item, single = generated_batch(replay=False)
     baseline, _ = snapshot(items=(item,), repository=single, setup=convert)
-    item, crm = generated_batch()
+    item, crm = generated_batch(split_at=split_at)
     metric, detail = snapshot(items=(item,), repository=crm, setup=convert)
     assert (metric, detail) == snapshot(items=(item,), repository=crm, setup=reverse_decisions)
     assert metric == baseline
@@ -232,6 +242,8 @@ def test_generated_replay(approved):
     refs = record["sources"]
     assert {ref["id"] for ref in refs if ref["resource"] == "source_decision"} == {
         key for _, key in crm.snapshot().source_decisions}
+    assert {ref["id"] for ref in refs if ref["resource"] == "source_generation"} == {
+        key for _, key in crm.snapshot().source_generations}
     assert sum(ref["resource"] == "approved_renewal" for ref in refs) == int(approved)
 
 
