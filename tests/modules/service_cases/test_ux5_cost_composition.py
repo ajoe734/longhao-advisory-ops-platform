@@ -104,13 +104,13 @@ def work():
     reader = replace(supervisor, scopes=frozenset({"service_cost:read"}))
     case = create_case(
         service, performer, "synthetic-cost-case", customer_id=profile["customer_id"], category="contract",
-        service_origin="annual_review", contract_id=profile["contract_id"],
+        service_origin="contract_service", contract_id=profile["contract_id"],
         contract_service_id=profile["contract_service_id"],
     ).data
     logged = service.record_service_fulfillment(
         performer, case["id"], {
             "occurred_at": wire_time(utc_now()), "minutes_spent": 30, "outcome": "review_completed",
-            "outcome_summary": "合成年度回顧",
+            "outcome_summary": "合成契約服務回顧",
         }, expected_version=case["version"], idempotency_key="synthetic-cost-work",
     ).data
     before = service.repository.snapshot()

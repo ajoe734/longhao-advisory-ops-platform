@@ -46,15 +46,19 @@ def auth(persona, *, other_tenant=False):
 
 
 @pytest.fixture
-def scenario():
+def seeder():
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator())
     with TestClient(create_app(runtime)) as client:
         ready = client.get("/health/ready")
         assert ready.status_code == 200 and ready.json()["loaded_modules"] == 14
         s = Seeder(client, existing_world(runtime))
-        config = seed_configuration(s)
-        profile = onboard_customer(s, config, MEMBER, "合成標準會員甲", "+886900000101")
-        yield s, profile
+        yield s
+
+
+@pytest.fixture
+def scenario(seeder):
+    profile = onboard_customer(seeder, seed_configuration(seeder), MEMBER, "合成標準會員甲", "+886900000101")
+    return seeder, profile
 
 
 @pytest.fixture(scope="module")
@@ -85,11 +89,17 @@ def handoff(s, case, version, queue, evidence, *, target=None, **kwargs):
     }, etag=version, **kwargs)
 
 
-def test_dual_queue_keeps_contract_and_contact_consent_bound(scenario, schemas):
-    s, profile = scenario
+def test_dual_queue_keeps_contract_and_contact_consent_bound(seeder, schemas, monkeypatch):
+    from longhao_platform import synthetic_seed
+    from modules.crm.synthetic_sources import OFFERS
+
+    s = seeder
+    offer = OFFERS["standard"]
+    monkeypatch.setattr(synthetic_seed, "SERVICE_CODE", offer.service_code)
+    profile = onboard_customer(s, seed_configuration(s), MEMBER, "合成標準會員甲", "+886900000101",
+                               annual_fee=offer.amount)
     customer, contract = profile["customer_id"], profile["contract_id"]
     billing = open_case(s, customer, "billing", contract_id=contract)
-    scheduled = open_case(s, customer, "contract", service_origin="annual_review", contract_id=contract)
     contractual = open_case(s, customer, "contract", service_origin="contract_service", contract_id=contract)
     question = open_case(s, customer, "research_question", persona=MEMBER)
     consent_id = _consent(s, customer, "marketing", "synthetic event follow-up consent")
@@ -97,12 +107,22 @@ def test_dual_queue_keeps_contract_and_contact_consent_bound(scenario, schemas):
     event_case = open_case(s, customer, "other", service_origin="consented_event_followup",
                            contact_consent_id=consent_id, original_content_asset_id=source.asset_id)
 
+    # Read both pages at the same time as the S06 delivery.
+    inputs = s.service("M10", "service").source_inputs
+    signal, = inputs.signals(s.world.tenant_id, "S06")
+    assert signal.customer_id == customer and signal.current_contract_id == contract
+    monkeypatch.setattr(s.service("M13", "service"), "_clock", lambda: signal.occurred_at)
+    receipt = inputs.receive_annual_review_due(s.world.tenant_id, signal, signal.occurred_at, str(uuid4()))
+    assert receipt["contract_service_id"] == profile["contract_service_id"]
+    assert receipt["obligation_id"] == signal.obligation.obligation_id
+    assert receipt["cycle_id"] == signal.obligation.cycle_id
+
     page = s.call(AGENT, "GET", "/service-cases?queue=advisory&limit=2").body
     validate(schemas, "ServiceCasePage", page)
     assert page["total_estimate"] == 4
     second = s.call(AGENT, "GET", f"/service-cases?queue=advisory&limit=2&as_of={page['as_of']}&cursor={page['next_cursor']}").body
     assert {row["id"] for row in page["items"] + second["items"]} == {
-        scheduled.body["id"], contractual.body["id"], question.body["id"], event_case.body["id"],
+        receipt["case_id"], contractual.body["id"], question.body["id"], event_case.body["id"],
     }
     assert all(row["work_queue"] == "advisory" for row in page["items"])
     assert question.body["service_origin"] == "professional_request"
