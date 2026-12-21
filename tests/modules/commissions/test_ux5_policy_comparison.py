@@ -74,3 +74,70 @@ def test_failure_and_recovery(m12, comparison, approver):
     state = m12["repository"].snapshot()
     for name in ("runs", "entries", "adjustments", "payout_batches", "payout_lines", "jobs", "outbox"):
         assert not getattr(state, name)
+
+
+def test_empty_mixed_and_duplicate_basis(m12, comparison, monkeypatch):
+    submit, _, _ = comparison
+    port = m12["revenue"]
+    rows = list(port._recognitions.values())
+    from dataclasses import replace
+    for invalid in ([], [rows[0]] * 2, [rows[0], replace(rows[1], currency="USD")]):
+        monkeypatch.setattr(port, "eligible_recognitions", lambda *args, **kwargs: invalid)
+        assert submit().status == 409
+
+
+def test_pending_rate_and_new_policy(m12, comparison, operator):
+    submit, _, _ = comparison
+    draft = create_policy(m12["service"], operator, "pending-rate", base_pool_rate=None)
+    first = submit(compare_policy_id=draft["id"])
+    assert first.status == 201
+    assert "policy:base_pool_rate" in first.body["b"]["unapproved_assumptions"]
+    second = submit("corrected-version")
+    assert second.body["basis_sha256"] == first.body["basis_sha256"]
+    assert second.body["b"]["policy_version"] != first.body["b"]["policy_version"]
+    assert submit(compare_policy_id=draft["id"]).body == first.body
+
+
+def http_sample():
+    """Produce real HTTP fixtures for the workbench DOM test, entirely in process."""
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_world import existing_world
+    from fastapi.testclient import TestClient
+    from conftest import policy_body
+    from pathlib import Path
+    import runpy
+
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=True))
+    diagnostic = Path(__file__).parents[2] / "diagnostics/ux5-bonus-policy-basis.py"
+    with TestClient(create_app(runtime)) as client:
+        probe = runpy.run_path(str(diagnostic))["Probe"](existing_world(runtime))
+        probe.inject("seed")
+        identities = client.get("/internal/platform/dev-identities").json()["items"]
+        auth = next(item["authorization"] for item in identities if item["key"] == "commission-operator")
+
+        def post(path, body):
+            response = client.post("/api/v1/commissions/" + path, json=body,
+                                   headers={"Authorization": auth, "Idempotency-Key": str(uuid4())})
+            assert response.status_code == 201, response.status_code
+            return response.json()
+
+        a, b = [post("policies", policy_body(policy_code="synthetic-comparison", allocation_interpretation=mode))
+                for mode in ("marketing_decay_only", "whole_pool_decay")]
+        body = dict(run_request(a["id"], []), compare_policy_id=b["id"])
+        before = probe.repository.snapshot()
+        original = post("previews", body)
+        probe.inject("reattribute")
+        probe.inject("add-revenue")
+        revised = post("previews", body)
+        assert original["basis_sha256"] != revised["basis_sha256"]
+        after = probe.repository.snapshot()
+        for name in ("runs", "entries", "adjustments", "payout_batches", "payout_lines", "jobs", "outbox"):
+            assert getattr(after, name) == getattr(before, name)
+        return dict(request=body, original=original, revised=revised)
+
+
+if __name__ == "__main__":
+    import json
+    print(json.dumps(http_sample()))
