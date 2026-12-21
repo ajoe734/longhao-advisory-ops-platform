@@ -1,4 +1,5 @@
 """UC-14 synthetic registration. Cost permission is granted in domain context only."""
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
@@ -21,17 +22,19 @@ from modules.service_cases.domain import (
     ConflictError, DependencyUnavailableError, ForbiddenError, NotFoundError, utc_now, wire_time,
 )
 from modules.service_cases.fulfillment import FulfillmentRef
-from modules.service_cases.ports import ActivityCost, AllocationWeight, FinanceCosts, LaborRate
+from modules.service_cases.ports import ActivityCost, AllocationWeight, FinanceCostPort, FinanceCosts, LaborRate
 from tests.modules.service_cases.conftest import OTHER_TENANT, create_case
 
 
 @pytest.mark.parametrize("environment", ["development", "test"])
 def test_register_exposes_the_injected_synthetic_source(environment):
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment=environment), discover_modules=False)
-    plugin.register(runtime)
+    with patch.object(plugin, "SyntheticFinanceCosts", wraps=plugin.SyntheticFinanceCosts) as synthetic:
+        plugin.register(runtime)
+    synthetic.assert_called_once_with(environment=environment)
     world = existing_world(runtime)
     service = world.service("M13", "service")
-    assert service.finance_costs is not None
+    assert isinstance(service.finance_costs, plugin.SyntheticFinanceCosts)
     assert service.finance_costs is world.service("M13", "finance_costs")
     assert service.finance_costs.is_fake is True
     assert all("cost" not in route.path for router in runtime.routers for route in router.routes)
@@ -40,18 +43,26 @@ def test_register_exposes_the_injected_synthetic_source(environment):
 def test_disabled_synthetic_providers_do_not_create_a_source():
     config = PlatformConfig(environment="test", synthetic_providers=False)
     runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
-    with patch.object(plugin, "create_fastapi_router", wraps=plugin.create_fastapi_router) as build_router:
+    with (
+        patch.object(plugin, "create_fastapi_router", wraps=plugin.create_fastapi_router) as build_router,
+        patch.object(plugin, "SyntheticFinanceCosts", wraps=plugin.SyntheticFinanceCosts) as synthetic,
+    ):
         plugin.register(runtime)
+    synthetic.assert_not_called()
     assert build_router.call_args.args[0].finance_costs is None
     assert existing_world(runtime) is None and len(runtime.routers) == 1
 
 
-def test_production_rejects_fake_adapters_before_binding():
+@pytest.mark.parametrize("explicit", [False, True])
+def test_production_rejects_fake_adapters_before_binding(explicit):
     with pytest.raises(PlatformError) as error:
         PlatformConfig(environment="production", synthetic_providers=True)
     assert error.value.code == "SYNTHETIC_PROVIDER_FORBIDDEN"
     config = PlatformConfig(environment="production", synthetic_providers=False, allow_missing_modules=False)
     runtime = PlatformRuntime.bootstrap(config, authenticator=Mock(spec=Authenticator), discover_modules=False)
+    if explicit:
+        # A marker on a test double cannot clear the other M13 adapter guards.
+        runtime.finance_costs = Mock(spec=FinanceCostPort, is_fake=False)
     with pytest.raises(RuntimeError, match="fake M13 adapters are forbidden in production"):
         plugin.register(runtime)
     assert existing_world(runtime) is None and not runtime.routers
@@ -92,6 +103,12 @@ def staff_context(runtime, persona):
 @pytest.fixture
 def work():
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with recorded_work(runtime) as scenario:
+        yield scenario
+
+
+@contextmanager
+def recorded_work(runtime):
     world = existing_world(runtime)
     with TestClient(create_app(runtime)) as client:
         seed = Seeder(client, world)
