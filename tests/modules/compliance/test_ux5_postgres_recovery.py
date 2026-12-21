@@ -17,8 +17,9 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+from database.tools.verify_database import COMPLIANCE_SCHEMA_SQL, numbered_migrations
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.contracts import PlatformConfig, ROOT
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.store import command_fingerprint
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID as TENANT
@@ -38,7 +39,7 @@ from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versio
 from tests.modules.compliance.test_ux5_principal_projection import _revoke
 from tests.modules.compliance.test_ux5_receipt_native_http import LOOKUP, UNKNOWN
 
-SCHEMA = sorted((ROOT / "database/migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
+SCHEMA = numbered_migrations()
 
 
 def test_memory_restart_loses_aggregate_and_original_receipt():
@@ -81,27 +82,21 @@ def engine():
         yield pg, env, root, data
 
 
-def test_offline_migrations(engine):
+def offline_sql(engine, scripts):
     pg, env, _, data = engine
-    checks = """
-    DO $$
-    BEGIN
-        IF NOT EXISTS (SELECT FROM pg_class WHERE oid='compliance.command_revision'::regclass
-                       AND relrowsecurity AND relforcerowsecurity) THEN
-            RAISE EXCEPTION 'missing tenant isolation';
-        END IF;
-        IF (SELECT count(*) FROM pg_constraint WHERE conrelid='compliance.command_revision'::regclass
-            AND contype='f') <> 4 THEN RAISE EXCEPTION 'missing evidence links'; END IF;
-        RAISE NOTICE 'UC-18 migration installed';
-    END $$;
-    """
-    scripts = [path.read_text() for path in SCHEMA] + [checks]
     script = "\n\n".join("\n".join(line for line in part.splitlines() if line.strip()) for part in scripts)
     run = subprocess.run([pg / "postgres", "--single", "-j", "-D", data, "-c", "log_min_messages=notice",
                           "-c", "shared_memory_type=mmap", "-c", "dynamic_shared_memory_type=mmap", "postgres"],
                          env=env, input=script + "\n\n", text=True, capture_output=True, check=True)
-    assert not any(word in run.stderr for word in ("ERROR:", "FATAL:", "PANIC:")), run.stderr
-    assert "NOTICE:  UC-18 migration installed" in run.stderr
+    return run.stderr
+
+
+def test_offline_migrations(engine):
+    scripts = [path.read_text() for path in SCHEMA]
+    notices = offline_sql(engine, [*scripts, COMPLIANCE_SCHEMA_SQL,
+                                   "DO $$ BEGIN RAISE NOTICE 'UC-18 migration installed'; END $$;"])
+    assert not any(word in notices for word in ("ERROR:", "FATAL:", "PANIC:")), notices
+    assert "NOTICE:  UC-18 migration installed" in notices
 
 
 APP = "uc18_test"
@@ -192,7 +187,7 @@ def test_configured_outage_and_gates(tmp_path):
 
 
 @pytest.fixture
-def cluster(request, capsys):
+def server(request, capsys):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("multi-connection PostgreSQL requires the authorized hosted workflow")
     pg, env, root, data = request.getfixturevalue("engine")
@@ -200,30 +195,40 @@ def cluster(request, capsys):
     subprocess.run([*ctl, "start", "-l", Path(root) / "log", "-o", f"-h '' -k {root}"], env=env, check=True)
     try:
         with psycopg.connect(host=root, user="postgres", dbname="postgres", autocommit=True) as admin:
-            for path in SCHEMA:
-                admin.execute(path.read_text())
-            admin.execute("""
-                CREATE ROLE uc18_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
-                CREATE ROLE other_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10;
-                CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
-                    SET search_path=pg_catalog AS $$
-                        SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
-                        ORDER BY created_at DESC,id DESC LIMIT 1
-                    $$;
-                CREATE FUNCTION core.synthetic_fault() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN RAISE EXCEPTION 'synthetic fault'; END $$;
-            """)
-            for tenant in (TENANT, OTHER):
-                admin.execute("INSERT INTO core.tenant(id,code) VALUES (%s,%s)", (tenant, str(tenant)))
-                for marker in (MARKETING, REVIEWER, SUPERVISOR, AUDITOR, "colleague", "dual-role"):
-                    actor = Issuer().authenticate(Request("GET", PREFIX, {"authorization": f"Bearer synthetic-{marker}"}))
-                    admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
-                                     VALUES (%s,%s,%s,'human','synthetic')""", (tenant, actor.actor_id, marker))
             with capsys.disabled():
                 print(f"UC-18 {request.node.name} PG {admin.info.server_version} numbered migrations, {APP}/longhao_m14")
             yield root, admin
     finally:
         subprocess.run([*ctl, "-m", "fast", "stop"], env=env, check=True)
+
+
+def install_identities_and_faults(admin):
+    admin.execute("""
+        CREATE ROLE uc18_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
+        CREATE ROLE other_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10;
+        CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
+            SET search_path=pg_catalog AS $$
+                SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
+                ORDER BY created_at DESC,id DESC LIMIT 1
+            $$;
+        CREATE FUNCTION core.synthetic_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'synthetic fault'; END $$;
+    """)
+    for tenant in (TENANT, OTHER):
+        admin.execute("INSERT INTO core.tenant(id,code) VALUES (%s,%s)", (tenant, str(tenant)))
+        for marker in (MARKETING, REVIEWER, SUPERVISOR, AUDITOR, "colleague", "dual-role"):
+            actor = Issuer().authenticate(Request("GET", PREFIX, {"authorization": f"Bearer synthetic-{marker}"}))
+            admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
+                             VALUES (%s,%s,%s,'human','synthetic')""", (tenant, actor.actor_id, marker))
+
+
+@pytest.fixture
+def cluster(server):
+    root, admin = server
+    for path in SCHEMA:
+        admin.execute(path.read_text())
+    install_identities_and_faults(admin)
+    return root, admin
 
 
 def counts(db):
