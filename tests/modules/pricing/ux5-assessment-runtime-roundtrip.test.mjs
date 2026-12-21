@@ -141,13 +141,15 @@ function problem({ response, body, reply, checks, loads }, status, code, expecte
   assert.equal(body.status, status);
   assert.equal(body.code, code);
   assert.equal(body.correlation_id, response.headers.get("x-correlation-id"));
-  assert.doesNotMatch(JSON.stringify(body), /private-source|result|scope-a|source-6|draft-v3|fixed_fee|internal_simulation/);
+  assert.doesNotMatch(JSON.stringify(body),
+    /private-source|result|scope-a|source-6|draft-v3|fixed_fee|internal_simulation|customer_id|tenant_id|actor_id/);
   assert.deepEqual([checks, loads], expectedReads);
   assert.deepEqual(reply, { kind: status === 503 ? "failed" : "denied" });
 }
 
 function denied(node) {
-  assert.match(node.querySelector('[data-state="denied"]').textContent, /需要授權/);
+  assert.ok(node.querySelector('[data-state="denied"]'), "expected the denied panel");
+  assert.match(node.textContent, /需要授權/);
   assert.doesNotMatch(node.textContent, /TWD|來源未知|載入失敗|source-6|draft-v3|synthetic/);
   assert.equal(node.querySelector("button,dl"), null);
 }
