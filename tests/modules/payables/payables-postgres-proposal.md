@@ -1,8 +1,10 @@
 # UX5-LEDGER-DEV-4｜M14 應付版本證據與隔離交易
 
+> 本文保留 DEV-4 歷史結果。DEV-8 起只套用[編號 migration](../../../database/migrations/0009_payables.sql)，測試不再追加提案或表權限。刪除的提案 SQL 與現行命令見[DEV-8 驗證紀錄](ux5-payables-migration.md)。
+
 [原卡 UX5-LEDGER](../../../project/ux-v5-workpackets/UX5-LEDGER.md) W03、W05 · UC-15-C 步驟 1–2 · [DEV-3 合約](../../../database/proposals/ux-v5/ledger/payables-contract.md) · [DEV-3 驗證](ux5-payables.md)
 
-本次只新增 [SQL 提案](../../../database/proposals/ux-v5/ledger/payables.sql)、[PostgreSQL 測試](test_postgres_proposal.py) 及本紀錄。分支 `codex/ux5-ledger-dev-4`，同步起點 `origin/dev@f057fb8a8a52718c4e8947019f12f8a698b13c82`，已執行 `git fetch origin` 和 `git merge-base --is-ancestor 8d21e252eaef885c203a5396abc2aa7c4114d7c8 origin/dev`，均退出 0。實作與測試 head 為 `c6b6f32d7fae2e9128dd4fdb9bb60827153a7f6a`。含本紀錄的完整候選、PR head、同版 hosted run 和實際 checkout 以本卡 handoff 與 PR 本文為準。基線無應付表，無既有儲存實作可回歸。
+本次只新增當時的法遵提案 SQL（已移至正式 [0009](../../../database/migrations/0009_payables.sql)）、[PostgreSQL 測試](test_postgres_proposal.py) 及本紀錄。分支 `codex/ux5-ledger-dev-4`，同步起點 `origin/dev@f057fb8a8a52718c4e8947019f12f8a698b13c82`，已執行 `git fetch origin` 和 `git merge-base --is-ancestor 8d21e252eaef885c203a5396abc2aa7c4114d7c8 origin/dev`，均退出 0。實作與測試 head 為 `c6b6f32d7fae2e9128dd4fdb9bb60827153a7f6a`。含本紀錄的完整候選、PR head、同版 hosted run 和實際 checkout 以本卡 handoff 與 PR 本文為準。基線無應付表，無既有儲存實作可回歸。
 
 ## 資料責任與逐欄對照
 

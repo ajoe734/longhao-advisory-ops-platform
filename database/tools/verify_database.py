@@ -124,6 +124,90 @@ BEGIN
 END $$;
 """
 
+PAYABLES_SCHEMA_SQL = """
+DO $$
+DECLARE
+    head regclass := 'finance.payable'::regclass; hist regclass := 'finance.payable_history'::regclass;
+    -- regprocedure and pg_get_expr use the same search path for qualification.
+    tenant_filter CONSTANT text := format('(tenant_id = %s)', 'core.current_tenant_id()'::regprocedure);
+BEGIN
+    -- Checking policy existence/expressions alone would miss the policy being
+    -- re-scoped to the wrong role (ALTER POLICY ... TO longhao_m12) or a second
+    -- policy being added alongside it; pin polcmd/polpermissive/polroles and the
+    -- exact policy count on each table too.
+    IF NOT EXISTS (SELECT FROM pg_class WHERE oid=head AND relrowsecurity AND relforcerowsecurity)
+       OR NOT EXISTS (SELECT FROM pg_class WHERE oid=hist AND relrowsecurity AND relforcerowsecurity)
+       OR (SELECT count(*) FROM pg_policy WHERE polrelid=head) <> 1
+       OR (SELECT count(*) FROM pg_policy WHERE polrelid=hist) <> 1
+       OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=head AND polname='tenant_isolation'
+                      AND polcmd='*' AND polpermissive AND polroles=ARRAY['longhao_m14'::regrole]::oid[]
+                      AND pg_get_expr(polqual,polrelid)=tenant_filter AND pg_get_expr(polwithcheck,polrelid)=tenant_filter)
+       OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=hist AND polname='tenant_isolation'
+                      AND polcmd='*' AND polpermissive AND polroles=ARRAY['longhao_m14'::regrole]::oid[]
+                      AND pg_get_expr(polqual,polrelid)=tenant_filter AND pg_get_expr(polwithcheck,polrelid)=tenant_filter) THEN
+        RAISE EXCEPTION 'missing payable tenant isolation';
+    END IF;
+    IF (SELECT count(*) FROM pg_constraint WHERE conrelid=head AND contype='f' AND convalidated) <> 3
+       OR (SELECT count(*) FROM pg_constraint WHERE conrelid=head AND contype='u') <> 1
+       OR (SELECT count(*) FROM pg_constraint WHERE conrelid=hist AND contype='f' AND convalidated) <> 3
+       OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=head AND tgname='fixed_original' AND tgenabled='O'
+                      AND tgfoid='core.guard_fixed_record()'::regprocedure)
+       OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=head AND tgname='guard_row' AND tgenabled='O'
+                      AND tgfoid='core.touch_version()'::regprocedure)
+       OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=hist AND tgname='guard_row' AND tgenabled='O'
+                      AND tgfoid='core.reject_evidence_mutation()'::regprocedure)
+       OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=hist AND tgname='check_revision' AND tgenabled='O'
+                      AND tgfoid='finance.guard_payable_revision()'::regprocedure) THEN
+        RAISE EXCEPTION 'missing payable evidence constraints';
+    END IF;
+    -- has_any_column_privilege alone would miss a single column being revoked (e.g.
+    -- INSERT on "purpose") as long as any other granted column survives; count the
+    -- exact privileged column set on each side instead of merely "at least one".
+    -- has_table_privilege alone would miss a column-only grant (e.g. GRANT SELECT
+    -- (purpose) ... TO <other module>, or GRANT UPDATE (status) ... TO longhao_m14
+    -- on the append-only history) because a column grant does not imply the
+    -- whole-table privilege; has_any_column_privilege must cover both the M14
+    -- column drift (UPDATE/REFERENCES beyond the named columns) and the other
+    -- modules' forbidden access.
+    IF NOT has_table_privilege('longhao_m14',head,'SELECT')
+       OR (SELECT count(*) FROM pg_attribute WHERE attrelid=head AND attnum>0 AND NOT attisdropped
+                  AND has_column_privilege('longhao_m14',head,attname,'INSERT')) <> 6
+       OR NOT (has_column_privilege('longhao_m14',head,'tenant_id','INSERT')
+           AND has_column_privilege('longhao_m14',head,'id','INSERT')
+           AND has_column_privilege('longhao_m14',head,'voucher_id','INSERT')
+           AND has_column_privilege('longhao_m14',head,'supplier_id','INSERT')
+           AND has_column_privilege('longhao_m14',head,'created_by','INSERT')
+           AND has_column_privilege('longhao_m14',head,'purpose','INSERT'))
+       OR (SELECT count(*) FROM pg_attribute WHERE attrelid=head AND attnum>0 AND NOT attisdropped
+                  AND has_column_privilege('longhao_m14',head,attname,'UPDATE')) <> 1
+       OR NOT has_column_privilege('longhao_m14',head,'updated_at','UPDATE')
+       OR has_any_column_privilege('longhao_m14',head,'REFERENCES')
+       OR has_table_privilege('longhao_m14',head,'DELETE,TRUNCATE,REFERENCES,TRIGGER')
+       OR NOT has_table_privilege('longhao_m14',hist,'SELECT')
+       OR (SELECT count(*) FROM pg_attribute WHERE attrelid=hist AND attnum>0 AND NOT attisdropped
+                  AND has_column_privilege('longhao_m14',hist,attname,'INSERT')) <> 9
+       OR NOT (has_column_privilege('longhao_m14',hist,'tenant_id','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'payable_id','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'version','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'status','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'voucher','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'acceptance','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'policy','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'submitted_by','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'approved_by','INSERT'))
+       OR has_any_column_privilege('longhao_m14',hist,'UPDATE')
+       OR has_any_column_privilege('longhao_m14',hist,'REFERENCES')
+       OR has_table_privilege('longhao_m14',hist,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+       OR EXISTS (SELECT FROM pg_roles WHERE rolname ~ '^longhao_m[0-9]{2}$' AND rolname <> 'longhao_m14'
+                  AND (has_table_privilege(oid,head,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                       OR has_any_column_privilege(oid,head,'SELECT,INSERT,UPDATE,REFERENCES')
+                       OR has_table_privilege(oid,hist,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                       OR has_any_column_privilege(oid,hist,'SELECT,INSERT,UPDATE,REFERENCES'))) THEN
+        RAISE EXCEPTION 'unexpected payable module grants';
+    END IF;
+END $$;
+"""
+
 WIRE_SQL="""SELECT jsonb_build_object(
  'event_id',event_id,'event_type',event_type,'schema_version',schema_version,
  'tenant_id',tenant_id,'producer',producer,'aggregate_type',aggregate_type,
@@ -192,6 +276,7 @@ def main():
                 print(f'PASS {file.relative_to(ROOT.parent)} ({passed} assertions)')
             execute(COMPLIANCE_SCHEMA_SQL)
             execute(AUDIT_SCHEMA_SQL)
+            execute(PAYABLES_SCHEMA_SQL)
             wire_out=execute("SELECT encode(convert_to(envelope::text,'UTF8'),'hex') AS wire_hex FROM ("+WIRE_SQL+") q;")
             wire_match=re.search(r'wire_hex = "([0-9a-f]+)"',wire_out)
             if not wire_match:raise RuntimeError('persisted outbox wire row missing')
@@ -220,6 +305,7 @@ def main():
                     print(f'PASS {file.relative_to(ROOT.parent)} ({passed} assertions)')
                 conn.execute(COMPLIANCE_SCHEMA_SQL)
                 conn.execute(AUDIT_SCHEMA_SQL)
+                conn.execute(PAYABLES_SCHEMA_SQL)
                 with conn.transaction():
                     conn.execute("SET LOCAL ROLE longhao_m14")
                     if not conn.execute("SELECT row_security_active('compliance.command_revision')").fetchone()[0]:
@@ -229,14 +315,21 @@ def main():
                         FROM pg_class WHERE relnamespace='internal_audit'::regnamespace AND relkind='r'
                     """).fetchone()[0]:
                         raise RuntimeError('UC-20 RLS inactive for M14')
+                    if not conn.execute("""
+                        SELECT bool_and(row_security_active(oid))
+                        FROM pg_class WHERE oid IN ('finance.payable'::regclass,'finance.payable_history'::regclass)
+                    """).fetchone()[0]:
+                        raise RuntimeError('payables RLS inactive for M14')
                 result['compliance_m14_rls_active']='passed'
                 result['audit_m14_rls_active']='passed'
+                result['payables_m14_rls_active']='passed'
                 stored=conn.execute(WIRE_SQL).fetchone()
                 if not stored:raise RuntimeError('persisted outbox row missing')
                 validate_persisted_event(stored[0],result)
             result['rls_execution']='passed'
         result['compliance_schema_metadata']='passed'
         result['audit_schema_metadata']='passed'
+        result['payables_schema_metadata']='passed'
         result['status']='passed'
         result['assertions_passed']=sum(f['assertions'] for f in result['files'])
         if a.report:

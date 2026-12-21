@@ -109,3 +109,26 @@ ROLLBACK;
 ```
 
 5. 提交前失敗先 ROLLBACK，核清原因後從乾淨 0006 重試。提交後先停寫及保全，優先前向修補。若需還原，依第 3 節在隔離庫比對每個租戶及計畫的版本物件、原收據指紋、事件與稽核，逐筆核對選樣排名、擷取順序、封包及原件摘要和備份後增量。缺件時停止該範圍服務，不以記憶體補寫。不確定提交結果時先查原收據，禁止盲目重送。未引用的預寫物件依[儲存契約](proposals/ux-v5/audit/runtime-storage-contract.md)隔離保全。
+
+## 10. UX5-LEDGER 0009
+
+1. 暫停應付寫入，取得第 2 節的互斥鎖並備份資料庫及被引用的物件版本。驗證 0001–0007 的歷史及 checksum；0008 由 MATCH-DEV-13 另案管理，與本節升級順序無關。新庫依序執行全部編號檔案。已登錄 0009 且 checksum 一致時由 runner 跳過，歷史不全或 checksum 不符時停止。
+2. 乾淨 0007 庫先確認下列查詢首欄存在、次欄為 NULL，再執行一次 [0009](migrations/0009_payables.sql)。缺少 0007 標記、已有 `finance.payable`（含舊版 DEV-4/DEV-6 提案殘留）或重跑都會得到 SQLSTATE 55000。保留原 namespace、收據、稽核、事件及附件，交資料 steward 按租戶核對來源、筆數、版本及唯一鍵。本版沒有自動轉換，不得刪表、改名繞過檢查或從現況補造舊歷史。
+
+```sql
+SELECT to_regclass('internal_audit.sample_lock'), to_regclass('finance.payable');
+```
+
+3. 單一交易建立 `finance.payable`、`finance.payable_history` 兩張空表，無資料回填。外鍵將在 core.tenant、core.actor 取得 SHARE ROW EXCLUSIVE 鎖，延遲外鍵 `payable_current_revision` 另於提交時驗證。先用合成資料量測等鎖、WAL 和複寫延遲。單次等鎖上限 5 秒、單一敘述上限 120 秒。總持鎖時間受維護窗限制，由 runner 逾時取消並回滾。
+4. 放行前比對既有物件版本、稽核及 outbox 與備份一致。確認兩表空白、FORCE RLS 生效，且只有 M14 對 `finance.payable` 有 schema USAGE、SELECT、指定欄位 INSERT 與 `updated_at` 欄位 UPDATE，對 `finance.payable_history` 只有 SELECT、INSERT，其餘模組無任何權限。以受控帳號在正常 PostgreSQL 執行下列查詢，兩列的 RLS 旗標與 `row_security_active` 均須為 true。另以[模組測試](../tests/modules/payables/ux5-payables-migration.md)核對 CAS 競爭、maker/checker 異人、撤權、FORCE RLS 拒絕及各寫入點提交失敗。
+
+```sql
+BEGIN;
+SET LOCAL ROLE longhao_m14;
+SELECT relname, relrowsecurity, relforcerowsecurity, row_security_active(oid)
+FROM pg_class WHERE oid IN ('finance.payable'::regclass,'finance.payable_history'::regclass)
+ORDER BY relname;
+ROLLBACK;
+```
+
+5. 提交前失敗先 ROLLBACK，核清原因後從乾淨 0007 重試。提交後先停寫及保全，優先前向修補。若需還原，依第 3 節在隔離庫比對每個租戶及請款的版本物件、原收據指紋、事件與稽核唯一關聯，逐筆核對 CAS 版本鏈、maker/checker 歸屬和備份後增量。缺件時停止該範圍服務，不以記憶體補寫。不確定提交結果時先查原收據，禁止盲目重送或重播外部副作用。未引用的預寫物件依[持久化契約](proposals/ux-v5/ledger/payables-contract.md)隔離保全。

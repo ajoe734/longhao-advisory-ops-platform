@@ -1,4 +1,4 @@
-"""UX5-LEDGER-DEV-4. Exercise the proposed DDL directly, never an application store."""
+"""UX5-LEDGER-DEV-4/DEV-8. Exercise the canonical 0009 DDL directly, never an application store."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from copy import deepcopy
@@ -17,12 +17,12 @@ from psycopg import errors, sql
 from psycopg.types.json import Jsonb
 import pytest
 
+from database.tools.verify_database import numbered_migrations
 from modules.payables.domain import APPROVE, CREATE, SUBMIT, VERIFY, payable_id
 from test_commands import CHECKER, MAKER, TENANT, case
 from tests.modules.audit.verify_population_schema import binaries
 
-DB = Path(__file__).resolve().parents[3] / "database"
-SCHEMA = [*sorted((DB / "migrations").glob("*.sql")), DB / "proposals/ux-v5/ledger/payables.sql"]
+SCHEMA = numbered_migrations()
 OTHER, SECOND_CHECKER, OTHER_ONLY, DISABLED, SERVICE, WRONG_ROLE = (uuid4() for _ in range(6))
 
 
