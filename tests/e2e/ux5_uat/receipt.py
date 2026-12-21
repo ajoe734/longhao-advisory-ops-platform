@@ -215,6 +215,8 @@ def browser_evidence(folder, context, probe, code):
             "invalid browser platform")
     require((trace["result"], code) in (("PASS", 0), ("FAIL", 1)), "browser exit mismatch")
     checks = trace["checks"]
+    require("skip" not in trace and "skipped" not in trace
+            and all("skip" not in check and "skipped" not in check for check in checks), "skip marker")
     require(isinstance(checks, list) and len(checks) <= len(WIDTHS), "invalid checks")
     if code == 0:
         require(not context["negative"] and not trace.get("reason") and len(checks) == len(WIDTHS),
@@ -2599,6 +2601,100 @@ def refund_chain(selected):
     return set(REFUND_CHAIN).issubset(selected)
 
 
+def validate_settlement(data, context, original):
+    from decimal import Decimal
+
+    before = original["after"]
+    identifier = before["id"]
+    row = original["impact"]["refund"]
+    amount = row["approved_amount"]
+    callback = data["callback"]
+    asset = callback["evidence_asset_id"]
+    seen = {identifier, before["original_payment_id"]}
+    for key in (asset, callback["event_id"], data["commission_run"]):
+        finance_reference(seen, key)
+    require(same(data["binding"], context) and data["missing"] == 404
+            and callback["refund_id"] == identifier and callback["status"] == "confirmed"
+            and callback["amount"] == amount and callback["provider_refund_ref"] == "synthetic-refund-" + identifier
+            and data["confirmed"] == [identifier], "wrong settlement binding or callback")
+    first, replay = data["samples"]
+    impact = first["impact"]
+    final = impact["refund"]
+    for index, sample in enumerate((first, replay)):
+        response = sample["response"]
+        finance_reference(seen, response["receipt_id"])
+        finance_reference(seen, response["correlation_id"])
+        expected = dict(before, commands=before["commands"] + index + 1, version=7, state="accounting_adjusted",
+                        journals=before["journals"] + 1, outbox=before["outbox"] + 1)
+        require(response["event_id"] == callback["event_id"] and response["status"] == ("accepted", "duplicate")[index]
+                and same(sample["effects"], expected) and same(sample["impact"], impact) and sample["etag"] == '"7"',
+                "wrong callback receipt or replay effects")
+    source = impact["source"]
+    journal = impact["journal"]
+    zero = dict(currency="TWD", amount="0")
+    finance_reference(seen, journal["id"])
+    finance_reference(seen, impact["allocation_snapshot_id"])
+    require(type(first["audits"]) is int and first["audits"] > 0 and replay["audits"] == first["audits"] + 2
+            and all(final[k] == row[k] for k in ("id", "tenant_id", "customer_id", "contract_id",
+                                                "original_payment_id", "approved_amount", "approved_by"))
+            and final["state"] == "accounting_adjusted" and same(final["version"], 7)
+            and final["provider_refund_ref"] == callback["provider_refund_ref"]
+            and impact["provider_receipt_asset_id"] == asset and source["payment_id"] == before["original_payment_id"]
+            and source["payment_state"] == "paid" and source["refunded"] == source["earned_reversed"] == amount
+            and journal["source_id"] == identifier and journal["source_type"] == "refund"
+            and journal["lines"] == [dict(account_code="service_revenue", debit=amount, credit=zero),
+                                     dict(account_code="cash_refunded", debit=zero, credit=amount)]
+            and any(r["tenant_id"] == TENANT and r["contract_id"] == row["contract_id"]
+                    and r["customer_id"] == row["customer_id"] and r["state"] == "active"
+                    for r in data["rights"]["items"]), "wrong original, ledger or entitlement")
+    trace, posted = data["trace"], data["posted"]
+    recognition = original["impact"]["source"]["recognitions"][0]["recognition_id"]
+    require(trace["refund_id"] == identifier and trace["allocation_snapshot_id"] == impact["allocation_snapshot_id"]
+            and trace["affected_recognition_ids"] == [recognition] and data["adjustments"]
+            and same(posted, dict(trace, items=posted["items"])), "wrong commission source")
+    adjustments = iter(data["adjustments"])
+    for item, actual in zip(trace["items"], posted["items"], strict=True):
+        entry = item["original_entry_id"]
+        finance_reference(seen, entry)
+        proposed = item["proposed_adjustment"]
+        require(item["original_run_id"] == data["commission_run"] and item["recognition_id"] == recognition
+                and item["refund_earned_reversal"] == amount and item["adjustment"] is None
+                and proposed["currency"] == "TWD" and same(item, dict(actual, adjustment=None)), "wrong award")
+        if proposed["amount"] == "0":
+            require(actual["adjustment"] is None, "unexpected offset")
+            continue
+        pair = next(adjustments, None)
+        result = actual["adjustment"]
+        require(pair and result and re.fullmatch(r"-[0-9]+(?:[.][0-9]+)?", proposed["amount"])
+                and Decimal(proposed["amount"]) < 0 and same(pair["replies"], [result, result])
+                and pair["request"] == dict(original_entry_id=entry, refund_id=identifier,
+                    attributable_recognition_id=recognition, adjustment_amount=proposed,
+                    reason_code="synthetic_verified_reversal", evidence_asset_id=asset)
+                and result["tenant_id"] == TENANT and result["refund_id"] == identifier
+                and result["original_entry_id"] == entry and result["amount"] == proposed
+                and result["original_recipient_id"] == item["original_recipient_id"], "wrong or repeated offset")
+        finance_reference(seen, result["id"])
+    require(list(adjustments) == [], "extra adjustments")
+
+
+def apply_refund_chain(folder, context, cases):
+    by_id = {case["case_id"]: case for case in cases}
+    screens = [by_id[k] for k in REFUND_CHAIN[:2]]
+    if any(screen["result"] != "PASS" for screen in screens):
+        return
+    evidence = {k: v for screen in screens for k, v in screen["evidence"].items()}
+    raw = artifact(folder, "settlement.json")
+    evidence["settlement.json"] = digest(raw)
+    original = decode(artifact(folder, "refund-world.json"))
+    recovery = decode(artifact(folder, "effects-recovery-world.json"))
+    require(same(original["after"], recovery["before"]), "mixed refund and recovery effects")
+    validate_settlement(decode(raw), context, original)
+    for key, scope in zip(REFUND_CASES, ("confirmed_refund", "unknown_investigation", "commission_reversal"), strict=True):
+        by_id[key].update(test_id="run.py::settle_refund/" + scope, scope="partial_" + scope,
+                          entry=screens[0]["entry"].replace(":id", original["after"]["id"]),
+                          executed=1, result="PASS", reason="synthetic partial probe only", evidence=evidence)
+
+
 def report(folder, context, rows, selected, commands, problem=None):
     """Rebuild every row from the trusted catalog and the probe's raw observations."""
     require(selected and select(rows, selected) == selected, "invalid selection")
@@ -2633,6 +2729,8 @@ def report(folder, context, rows, selected, commands, problem=None):
                           executed=int(state in ("PASS", "FAIL")), skipped=0, result=state,
                           reason=reason, evidence=evidence))
 
+    if refund_chain(selected) and not problem:
+        apply_refund_chain(folder, context, cases)
     totals = {state: sum(row["result"] == state for row in cases)
               for state in ("PASS", "FAIL", "BLOCKED", "NOT_RUN")}
     # No registered probe grants a complete screen or acceptance pass.

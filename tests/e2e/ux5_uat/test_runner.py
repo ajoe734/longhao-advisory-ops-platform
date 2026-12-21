@@ -235,7 +235,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     active = receipt.probes(selected)
     assert selected == list(rows) and active == list(receipt.PROBES.values())
     # These probes explicitly reject offline format samples as browser evidence.
-    browser_required = {"S00.2", "S18.3", "S15.2"}
+    browser_required = {"S00.2", "S18.3", "S15.2", *receipt.REFUND_CASES}
     blocked = receipt.report(tmp_path, context, rows, selected, {}, "offline")
     for screen in browser_required:
         assert next(r for r in blocked["cases"] if r["case_id"] == screen)["result"] == "BLOCKED"
