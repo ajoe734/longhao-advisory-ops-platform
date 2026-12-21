@@ -2,11 +2,47 @@
 
 原卡 [UX5-DELIVERY](../../../project/ux-v5-workpackets/UX5-DELIVERY.md) 的 W02 逐會員狀態、W03 原筆查詢與拒送、W04 撤回與更正。資料表、交易、身分與部署前提見[提案契約](../../../database/proposals/ux-v5/delivery/persistence-contract.md)。本次未改母卡或其候選。
 
+## 2026-12-22 修正已送達仍被列為待查的時序問題
+
+[PR 414](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/414) 的初版 `50c8c7d0455933029bb7df108afd5ae54f3aeaab` 在 [CI 50883055233](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50883055233/job/157059413698) 的 QA 271 過、1 敗。該版的資料庫與 UX5 UAT 兩項成功，包含 S08.1 Chrome 合成檢查。該版未交審，亦不沿用其 CI 結論。
+
+### W02、W03 驗收與定位
+
+| 觸發 | 本機重現 | 修正與證據 |
+| --- | --- | --- |
+| 一份 delivered 回執以兩個合法請求送達 | 50c8c7d0 上 [分析 QA](../../../qa/test_ux_v4_analytics.py) 的 `test_live_m09_delivered_receipt_counts_once_and_can_be_traced` 1 敗，退出 1。分子 0、分母 1、待查 1 | [ModuleFacts 的交付查詢](../../../apps/api/src/modules/analytics/module_facts.py) 要求發布、授權、受理完成、送達依序發生。`process_job` 原用進入 worker 的時間當作完成時間，比授權還早。修正 [service.py](../../../apps/api/src/modules/legendflow_delivery/service.py) 後原 QA 1 過，退出 0。分子 1、分母 1、待查 0。回執前的歷史查詢仍是 0，查得到原受眾、權益查核、交付、嘗試與回執。 |
+| 真實時間會在查核和外部呼叫間前進 | 50c8c7d0 加 [新增 PG 案例](test_ux5_persistent_composition.py) `test_attempt_times_follow_authorization_and_the_actual_provider_call`，直接送出、逾時後查原筆、人工對帳共 3 敗，退出 1。資料庫讀回授權 01:02:04 UTC，首次嘗試已在 01:02:03 UTC 完成 | `ea870bf7be7d0a667ba906426b191c78820f714e` 分別在 send、lookup 及 `reconcile_delivery` 的查詢前後取時，受理與狀態事件取結果時點。原授權仍取自送出意圖。重建 repository 後驗證送出耗時 2 秒、查詢 3 秒、受理落在實際完成時間，3 過，退出 0。 |
+
+外部呼叫均留在交易外，未更改 M08、分析模組、任何既有 QA、schema 或 migration。測試以固定時鐘在替身回應時前進，不修改歷史證據。下列指令使用本節實作版，環境、版本及測試資料邊界同下節。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+M=tests/modules/legendflow_delivery
+P=$M/test_ux5_persistent_composition.py
+R=$(mktemp -d)
+run_m09_tests() { python3 -m pytest -q -p no:cacheprovider -rs --tb=short "$@"; }
+run_m09_tests qa/test_ux_v4_analytics.py::test_live_m09_delivered_receipt_counts_once_and_can_be_traced --junitxml="$R/analytics-after.xml"
+run_m09_tests "$P::test_attempt_times_follow_authorization_and_the_actual_provider_call" --junitxml="$R/clock-after.xml"
+run_m09_tests "$M" --junitxml="$R/full-fixed.xml"
+LONGHAO_DECISION_SQLITE_PATH=:memory: run_m09_tests qa/test_ux_v4_analytics.py qa/test_platform_runtime.py qa/test_synthetic_world.py qa/test_ux_v4_delivery.py --junitxml="$R/platform-fixed.xml"
+run_m09_tests tests/e2e/ux5_uat/test_delivery.py --junitxml="$R/e2e-fixed.xml"
+```
+
+**修正版完整結果**　以上五條 pytest 均退出 0，0 敗、0 error、0 略過。窄測兩組已含於回歸總數。除時序窄測外各有一則 Starlette TestClient/httpx 棄用警告。
+
+| 實跑 | 通過 | 秒 | JUnit 分項 |
+| --- | ---: | ---: | --- |
+| M09 完整套件 | 228 | 392.69 | 既有 152、組裝 72、跨程序 4。正式 manifest 探索 13 過。PG 16.2 實跑 **74 過、0 敗、0 略過**，為組裝 70 加跨程序 4。空 DSN 與單獨提供 resolver 的兩例另計於 228。 |
+| 分析、平台及合成交付 QA | 51 | 313.22 | 分析 22、平台 11、合成世界 16、交付 2。包含回執計數、歷史查詢及未知結果重查。 |
+| S08.1 合成回歸 | 82 | 58.25 | `test_delivery.py`，程序內測試。 |
+
+重跑下節 SQL、契約、文件、公開倉庫及空白檢查均退出 0。沿用同一 `origin/dev` 基準，實作版之後只更新本紀錄。正式候選、同版 CI、Antigravity 獨審與合併結果以原卡及 PR 對應的完整 SHA 為準。下節的 225 過與 71 組 PG 為修正時序前的結果。正式 migration、部署設定、母卡與外部驗收限制仍適用。
+
 ## 2026-12-22 受信主機經正式 manifest 載入 M09
 
 **自驗結果**　`plugin.register` 已接上 `composition.register_configured`。正式探索由 4 過、9 敗改為 **13 過、0 敗、0 略過**。明示掛載仍是獨立的對照案例。以下使用平台原有 manifest、`PlatformRuntime.discover_modules`、`create_app` 和程序內 HTTP，沒有替換註冊函式或路由。
 
-Codex 租約 `codex-20261221T192840Z-ce55be59` 為同卡唯一執行中租約。已核對新增的 `plugin.py` 範圍及 DEV-7 合併 `c85b65b700a344434b5a56d2d6726e8b5455c49d`。本機及遠端起點 `4210034225c4475d2fb5e944eed9bda8820d7cfe`，開工時無 PR 或鎖定候選。以 `0ae0b2dc74af66f29aa2c3352ac3c44b3b93ea1f` 合併本次基準 `origin/dev` 的 `63402fca29af476ac43fec33a63c9aa09834abe0`。下列實作與測試版為 `bbbfaf5dd1b1033cc4b31f959ac468f1f02b1757`，之後只更新提案契約及本紀錄。最終候選完整 SHA 由原卡 handoff 與 PR head 核對。
+Codex 租約 `codex-20261221T192840Z-ce55be59` 為同卡唯一執行中租約。已核對新增的 `plugin.py` 範圍及 DEV-7 合併 `c85b65b700a344434b5a56d2d6726e8b5455c49d`。本機及遠端起點 `4210034225c4475d2fb5e944eed9bda8820d7cfe`，開工時無 PR 或鎖定候選。以 `0ae0b2dc74af66f29aa2c3352ac3c44b3b93ea1f` 合併本次基準 `origin/dev` 的 `63402fca29af476ac43fec33a63c9aa09834abe0`。本節實作與測試版為 `bbbfaf5dd1b1033cc4b31f959ac468f1f02b1757`，至初版 PR head `50c8c7d0` 只更新提案契約及本紀錄。後續 CI 修正見首節。
 
 ### 選擇入口與反例
 
