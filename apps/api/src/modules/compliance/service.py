@@ -4,16 +4,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import replace
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Mapping
 from uuid import UUID, uuid5
 
+import yaml
+from jsonschema import Draft202012Validator, FormatChecker
+
 from longhao_platform.bus import HandlerSpec
+from longhao_platform.contracts import ROOT
 from longhao_platform.store import IDEMPOTENCY_PATTERN, command_fingerprint
 from longhao_platform.types import AggregateRecord, Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
 from . import policy
+from .repository import repository_for
 
 MATERIAL = "compliance_material"
 POLICY = "compliance_policy"
@@ -36,6 +42,46 @@ MATERIAL_COMMANDS = {CREATE: MARKETING, REVISE: MARKETING, SUBMIT: MARKETING, DE
 POLICY_COMMANDS = {PROPOSE: REVIEWER, POLICY_DECIDE: SUPERVISOR}
 ALL_COMMANDS = {**MATERIAL_COMMANDS, **POLICY_COMMANDS}
 COMMAND_ACTORS = MARKETING | REVIEW
+
+
+_COMMAND_SCHEMAS = {
+    CREATE: "ComplianceMaterialDraft",
+    REVISE: "ComplianceMaterialDraft",
+    SUBMIT: "ComplianceMaterialTarget",
+    DECIDE: "ComplianceMaterialDecision",
+    USE: "ComplianceMaterialUseRequest",
+    PROPOSE: "CompliancePolicyProposal",
+    POLICY_DECIDE: "CompliancePolicyDecision",
+}
+
+
+def response_status(command_name: str) -> int:
+    return 201 if command_name.removeprefix("m14.") in (CREATE, REVISE, USE, PROPOSE) else 200
+
+
+@lru_cache(maxsize=1)
+def _components() -> dict:
+    return yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))["components"]
+
+
+@lru_cache
+def _validator(schema_name: str) -> Draft202012Validator:
+    return Draft202012Validator(
+        {"$ref": f"#/components/schemas/{schema_name}", "components": _components()},
+        format_checker=FormatChecker(),
+    )
+
+
+def command_payload(name: str, value: object) -> dict:
+    # The receipt fingerprint covers the command after validation and trimming.
+    error = next(_validator(_COMMAND_SCHEMAS[name]).iter_errors(value), None)
+    if error is not None:
+        field = ".".join(map(str, error.absolute_path)) or "$"
+        raise PlatformError(422, "COMPLIANCE_INVALID_REQUEST", f"欄位 {field} 未符合契約。")
+    fields = {key: item.strip() if isinstance(item, str) else item for key, item in value.items()}
+    if any(item == "" for item in fields.values()):
+        raise PlatformError(422, "COMPLIANCE_REQUIRED_TEXT")
+    return fields
 
 
 def _at() -> str:
@@ -310,7 +356,8 @@ def _metrics(uses: list[dict]) -> list[dict]:
 class ComplianceService:
     def __init__(self, runtime, evidence_port, *, register_handlers: bool = True):
         self.runtime = runtime
-        self.store = runtime.store
+        self.repository = repository_for(runtime)
+        self.store = self.repository.store
         self.evidence_port = evidence_port
         if register_handlers:
             material_handlers = {
@@ -318,12 +365,12 @@ class ComplianceService:
                 SUBMIT: self._submit, DECIDE: self._decide, USE: self._use,
             }
             for name, handler in material_handlers.items():
-                runtime.commands.register(HandlerSpec(f"m14.{name}", MATERIAL, "M14", MATERIAL_COMMANDS[name], handler))
+                self.repository.bus.register(HandlerSpec(f"m14.{name}", MATERIAL, "M14", MATERIAL_COMMANDS[name], handler))
             policy_handlers = {PROPOSE: self._propose, POLICY_DECIDE: self._policy_decide}
             for name, handler in policy_handlers.items():
-                runtime.commands.register(HandlerSpec(f"m14.{name}", POLICY, "M14", POLICY_COMMANDS[name], handler))
+                self.repository.bus.register(HandlerSpec(f"m14.{name}", POLICY, "M14", POLICY_COMMANDS[name], handler))
 
-    def _current_principal(self, actor: Principal | None) -> Principal:
+    def _current_principal(self, actor: Principal | None, roles=COMMAND_ACTORS) -> Principal:
         if actor is None or not isinstance(actor, Principal):
             raise PlatformError(401, "AUTHENTICATION_REQUIRED")
         if getattr(self.runtime, "people", None) is not None:
@@ -338,8 +385,37 @@ class ComplianceService:
             )
         if actor.actor_type != "human":
             raise PlatformError(403, "COMPLIANCE_PRINCIPAL_TYPE_DENIED")
-        self.runtime.require_roles(actor, COMMAND_ACTORS)
+        self.runtime.require_roles(actor, roles)
         return actor
+
+    def execute(self, cmd: Command, actor: Principal):
+        """Authorize the current human before the bus can return even a replay."""
+        actor = self._current_principal(actor)
+        if not self.runtime.config.synthetic_providers:
+            raise PlatformError(503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
+        op = cmd.name.removeprefix("m14.")
+        if cmd.name != f"m14.{op}" or op not in ALL_COMMANDS:
+            raise PlatformError(404, "COMMAND_NOT_REGISTERED")
+        self.runtime.require_roles(actor, ALL_COMMANDS[op])
+        if op in POLICY_COMMANDS and cmd.aggregate_id != actor.tenant_id:
+            raise PlatformError(403, "AUTHORIZATION_DENIED")
+        if type(cmd.expected_version) is not int or cmd.expected_version < 0 or (op == CREATE and cmd.expected_version):
+            raise PlatformError(422, "INVALID_EXPECTED_VERSION")
+        cmd = replace(cmd, payload=command_payload(op, cmd.payload))
+        if not isinstance(cmd.idempotency_key, str) or not IDEMPOTENCY_PATTERN.fullmatch(cmd.idempotency_key):
+            raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
+        try:
+            with self.repository.scope(actor, cmd):
+                # Resolve People again after waiting for a competing transaction.
+                if self._current_principal(actor, ALL_COMMANDS[op]) != actor:
+                    raise PlatformError(403, "AUTHORIZATION_DENIED")
+                if op == DECIDE and cmd.payload.get("decision") == "withdraw":
+                    self.runtime.require_roles(actor, SUPERVISOR)
+                return self.repository.bus.execute(cmd, actor)
+        except PlatformError as exc:
+            if exc.status == 403:
+                self.store.record_denial(cmd, actor, exc.code)
+            raise
 
     def lookup_command_receipt(
         self,
@@ -502,7 +578,8 @@ class ComplianceService:
                 and matches_object(agg.state, agg.version)
             )
 
-        result = self.store.receipt(lookup_cmd, actor, aggregate_predicate=can_read_object)
+        with self.repository.scope(actor):
+            result = self.store.receipt(lookup_cmd, actor, aggregate_predicate=can_read_object)
         # Each compliance handler commits exactly one domain event.
         if (
             result is None
@@ -558,28 +635,25 @@ class ComplianceService:
         return {**state, "allowed_actions": actions, "metrics_by_source": _metrics(state["uses"])}
 
     def material(self, actor: Principal, material_id: UUID) -> dict:
-        row = self.store.aggregate(actor.tenant_id, MATERIAL, material_id)
-        if row is None:
-            raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
-        return self.material_view(row.state, actor)
+        actor = self._current_principal(actor, READERS)
+        with self.repository.scope(actor):
+            row = self.store.aggregate(actor.tenant_id, MATERIAL, material_id)
+            if row is None:
+                raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
+            return self.material_view(row.state, actor)
 
     def queue(self, actor: Principal, cursor: UUID | None, limit: int) -> dict:
-        # Successful create receipts form a stable, tenant-scoped insertion index.
-        created = [row.resource_id for row in self.store.audits(actor.tenant_id)
-                   if row.action == f"m14.{CREATE}" and row.outcome == "success"]
-        if cursor is not None and cursor not in created:
-            raise PlatformError(422, "COMPLIANCE_CURSOR_INVALID")
-        start = created.index(cursor) + 1 if cursor is not None else 0
-        selected = created[start:start + limit]
+        actor = self._current_principal(actor, READERS)
+        with self.repository.scope(actor):
+            rows = self.repository.materials(actor.tenant_id, cursor, limit + 1)
         items = []
-        for material_id in selected:
-            state = self.store.aggregate(actor.tenant_id, MATERIAL, material_id).state
+        for state in rows[:limit]:
             latest = state["versions"][-1]
             items.append({
                 "id": state["id"], "title": latest["title"], "latest_revision": latest["revision"],
                 "effective_revision": state["effective_revision"], "state": latest["state"],
             })
-        return {"items": items, "next_cursor": str(selected[-1]) if start + limit < len(created) else None}
+        return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
 
     def _policy(self, actor: Principal) -> dict:
         row = self.store.aggregate(actor.tenant_id, POLICY, actor.tenant_id)
@@ -597,7 +671,9 @@ class ComplianceService:
         return {**state, "service_gates": self.runtime.service_capabilities.status(actor.tenant_id), "allowed_actions": actions}
 
     def policies(self, actor: Principal) -> dict:
-        return self.policy_view(self._policy(actor), actor)
+        actor = self._current_principal(actor, READERS)
+        with self.repository.scope(actor):
+            return self.policy_view(self._policy(actor), actor)
 
     def _material_result(self, state: dict, actor: Principal, row: dict, action: str, use_id=None) -> HandlerResult:
         event = PendingEvent("compliance.material_changed", {

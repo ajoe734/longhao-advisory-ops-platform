@@ -39,6 +39,11 @@ class SyntheticRepository:
         self.bus = runtime.commands
 
     def scope(self, actor, command=None):
+        from .service import CREATE, MATERIAL
+
+        if (command and command.aggregate_type == MATERIAL and command.name != f"m14.{CREATE}"
+                and not self.store.aggregate(actor.tenant_id, MATERIAL, command.aggregate_id)):
+            raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
         return nullcontext()
 
     def materials(self, tenant, cursor, limit):

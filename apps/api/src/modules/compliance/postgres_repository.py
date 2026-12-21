@@ -19,7 +19,7 @@ from longhao_platform.types import (
 )
 
 from .repository import PostgresConfig
-from .service import MATERIAL, POLICY, _digest, response_status
+from .service import CREATE, MATERIAL, POLICY, _digest, response_status
 
 
 def _unavailable():
@@ -244,6 +244,8 @@ class PostgresRepository:
             return prior
         uid, kind = command.aggregate_id, command.aggregate_type
         current = self.aggregate(tenant, kind, uid)
+        if current is None and kind == MATERIAL and command.name != f"m14.{CREATE}":
+            raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
         if (current.version if current else 0) != command.expected_version:
             raise PlatformError(412, "STALE_AGGREGATE_VERSION")
         result = handler(current.state if current else None, command, principal)
