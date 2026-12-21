@@ -272,3 +272,165 @@ def test_rollback_after_audit_and_outbox(pg, timing):
         pg.admin.execute("ALTER TABLE kyc.unavailable RENAME TO m03_state_revision")
         assert _post(client).headers["Idempotency-Replayed"] == "true"
         assert _snapshot(pg.dsn) == committed
+
+
+def test_denied_replays_and_cross_tenant_routes(pg):
+    runtime, ports, authority = _mount(pg.dsn)
+    subject = TENANT, CUSTOMER
+    with TestClient(create_app(runtime)) as client:
+        first = _post(client)
+        assert first.status_code == 200
+        ports.principal = MEMBER_ACTOR
+        chosen = _choose(client)
+        assert chosen.status_code == 200
+        committed = _snapshot(pg.dsn)
+        assert _choose(client, "model-b").status_code == 409
+        ports.linked = None
+        assert _choose(client).status_code == 403
+        ports.linked = str(UUID(int=555))
+        assert _choose(client).status_code == 404
+        ports.linked = CUSTOMER
+        for principal in (MEMBER_ACTOR, replace(REVIEWER, enabled=False), replace(REVIEWER, actor_type="service"),
+                          replace(REVIEWER, actor_type="other"), replace(REVIEWER, roles=frozenset({"sales"}))):
+            ports.principal = principal
+            assert _post(client).status_code == 403
+            assert client.get(STAFF + "?evaluation_version=1").status_code == client.get(METRICS).status_code == 403
+        ports.principal = REVIEWER
+        assert _post(client, body={"action": "request_clarification"}).status_code == 409
+        assert _post(client, key="late-version").status_code == 412
+        ports.available = False
+        assert _post(client).status_code == 404
+        ports.available = True
+        approval = authority.rows[MODEL_SIGNAL_SUBSCRIPTION]
+        authority.rows.clear()
+        assert _post(client).status_code == 403
+        ports.principal = MEMBER_ACTOR
+        assert _choose(client).status_code == client.get(MEMBER).status_code == 403
+        assert runtime.m03_matching.subscription_input(*subject, chosen.json()["handoff_id"]) is None
+        # Allow the same operations for B, with identical customer, actor and idempotency key.
+        authority.rows[MODEL_SIGNAL_SUBSCRIPTION] = replace(approval, tenant_id=UUID(OTHER))
+        ports.principal = replace(REVIEWER, tenant_id=UUID(OTHER))
+        assert client.get(STAFF + "?evaluation_version=1").status_code == 404
+        assert client.get(METRICS).json()["evaluated_members"] == 0
+        ports.version = 2
+        other = _post(client)
+        assert other.headers["Idempotency-Replayed"] == "false" and other.json()["profile_version"] == "2"
+        assert _snapshot(pg.dsn) == committed
+        assert set(_snapshot(pg.dsn, OTHER).matching_workspaces) == {(OTHER, CUSTOMER)}
+        with pytest.raises(PlatformError, match="MATCHING_TENANT_MISMATCH"):
+            runtime.m03_matching.refresh_tracked([subject], tenant_id=OTHER)
+        assert _snapshot(pg.dsn) == committed
+
+
+def test_database_scope_protection_and_host_guards(pg):
+    runtime, ports, _ = _runtime(pg.dsn)
+    host = runtime.m03_host
+    for name, invalid in (("applications", FakeApplicationGateway()), ("customers", FakeCustomerGateway()),
+                          ("matching_inputs", SyntheticMatchingInputs(None, None)), ("matching_inputs", None),
+                          ("bindings", SimpleNamespace(customer_for=lambda _: CUSTOMER)),
+                          ("customers", SimpleNamespace(is_fake=False))):
+        runtime.m03_host = replace(host, **{name: invalid})
+        with pytest.raises(RuntimeError):
+            plugin.register(runtime)
+        assert not runtime.routers and existing_world(runtime) is None
+    runtime.m03_host = host
+    runtime.authenticator = SimpleNamespace(authenticate=ports.authenticate)
+    with pytest.raises(RuntimeError):
+        plugin.register(runtime)
+    for user in ("postgres", "wrong_module"):
+        with pytest.raises(RuntimeError, match="PostgreSQL"):
+            PostgresRepository(make_conninfo(pg.dsn, user=user), ports)
+    store = host.repository.for_tenant(TENANT)
+    with pytest.raises(domain.ValidationError):
+        host.repository.for_tenant(None)
+    envelope = json.loads((ROOT / "events/examples/application.customer_signed.v1.json").read_text())
+    with pytest.raises(PlatformError):
+        M03EventConsumer(store).consume(dict(envelope, tenant_id=OTHER))
+    assert store.read(lambda state: state) == StoreState()
+    assert M03EventConsumer(store).consume(envelope).status == "applied"
+    with psycopg.connect(pg.dsn, autocommit=True) as db:
+        assert db.execute("SELECT count(*) FROM kyc.m03_state_revision").fetchone() == (0,)
+        db.execute("SELECT set_config('app.tenant_id', %s, false)", (TENANT,))
+        assert db.execute("SELECT count(*) FROM kyc.m03_state_revision").fetchone() == (3,)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            db.execute("""INSERT INTO kyc.m03_state_revision
+                          (tenant_id, collection, key_digest, revision, format_version, key_ref, ciphertext)
+                          SELECT %s, collection, key_digest, revision, format_version, key_ref, ciphertext
+                          FROM kyc.m03_state_revision""", (OTHER,))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            db.execute("UPDATE kyc.m03_state_revision SET revision=2")
+    pg.admin.execute("UPDATE kyc.m03_state_revision SET key_ref='wrong-purpose'")
+    with pytest.raises(PlatformError, match="INCONSISTENT"):
+        store.read(lambda state: state)
+
+
+def test_kyc_and_workers_use_same_tenant_store(pg):
+    runtime, ports, _ = _mount(pg.dsn)
+    store = runtime.m03_host.repository.for_tenant(TENANT)
+    envelope = json.loads((ROOT / "events/examples/application.customer_signed.v1.json").read_text())
+    assert M03EventConsumer(store).consume(envelope).status == "applied"
+    assert M03EventConsumer(store).consume(envelope).status == "duplicate"
+    with TestClient(create_app(runtime)) as client:
+        ports.principal = MEMBER_ACTOR
+        form = "m03-kyc-form-v1"
+        created = _post(client, KYC, "start-kyc", 1, {"form_version": form, "customer_signature_id": SIGNATURE})
+        assert created.status_code == 201
+        submission = created.json()["id"]
+        path = f"/api/v1/kyc-submissions/{submission}"
+        upload = _post(client, path + "/document-uploads", "doc-upload", 1, {
+            "document_type": "identity_front", "filename_extension": "pdf", "media_type": "application/pdf",
+            "size_bytes": 1024, "sha256": "a" * 64,
+        })
+        assert upload.status_code == 201
+        doc = upload.json()["asset_id"]
+        assert DocumentScanWorker(store, FakeDocumentScanner()).run_once("scan").processed == 1
+        submitted = _post(client, path + "/submit", "submit-kyc", 2, {
+            "form_version": form, "document_ids": [doc], "declaration_consent_id": SIGNATURE, "answers": [
+                {"question_id": "occupation", "answer_type": "text", "text_value": "合成答案"},
+                {"question_id": "identity_basis", "answer_type": "choice", "choice_codes": ["national_id"]},
+            ],
+        })
+        assert submitted.status_code == 202 and submitted.json()["state"] == "submitted"
+        actor = domain.ActorContext(TENANT, str(REVIEWER.actor_id), REVIEWER.roles)
+        assistant = LocalOcrAssistant()
+        assistant.register(doc, {"occupation": "合成建議"})
+        ocr = OcrAutomationService(store, assistant)
+        run = ocr.extract(actor, submission, doc)
+        review = ocr.record_review(actor, run.id, question_id="occupation", action="confirmed_customer_answer", note="合成")
+        ports.principal = replace(REVIEWER, roles=REVIEWER.roles | {"suitability_authorizer"})
+        decision = {"decision": "approve", "identity_verification_method": "manual_document_review",
+                    "verification_evidence_ids": [doc], "reason_code": "ok", "next_review_due_at": domain.wire_time(UNTIL)}
+        assert _post(client, path + "/decision", "decision-1", 3, decision).status_code == 200
+        assessment = {
+            "kyc_submission_id": submission, "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1", "service_codes": ["annual_advisory"],
+            "answers": [{"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["low"]}],
+            "decision": "not_suitable", "conditions": [], "reason_code": "test", "next_review_due_at": domain.wire_time(UNTIL),
+        }
+        assessments = f"/api/v1/applications/{APP}/suitability-assessments"
+        assessed = _post(client, assessments, "assessment-1", 1, assessment)
+        assert assessed.status_code == 201, assessed.text
+        ports.principal = REVIEWER
+        assert _post(client, assessments, "assessment-1", 1, assessment).status_code == 403
+        assert client.get(assessments).json()["items"] == [assessed.json()]
+        ports.principal = replace(REVIEWER, roles=frozenset({"sales"}))
+        assert _post(client, path + "/decision", "decision-1", 3, decision).status_code == 403
+        ports.principal = REVIEWER
+        refresh = _post(client, f"/api/v1/customers/{CUSTOMER}/due-diligence-refreshes", "refresh-1", 1, {
+            "trigger": "scheduled", "reason_code": "periodic_refresh", "due_at": domain.wire_time(UNTIL), "form_version": form,
+        })
+        assert refresh.status_code == 201
+        assert DueDiligenceWorker(store, FakeExternalVerification()).run_once("verify").processed == 1
+        assert _post(client).status_code == 200
+    bus = LocalEventBus()
+    publisher = OutboxPublisher(store, bus)
+    assert publisher.run_once("publish").processed == len(bus.envelopes) > 0
+    assert publisher.run_once("publish").processed == 0
+    state = _snapshot(pg.dsn)
+    assert all(vars(state).values())
+    assert state.automation_runs[TENANT, run.id] == run and state.automation_reviews[TENANT, review.id] == review
+    assert state.submissions[TENANT, submission].answers["occupation"]["value"] == "合成答案"
+    assert state.documents[TENANT, doc].scan_status == "clean"
+    assert all(case.status == "completed" for case in state.refresh_cases.values())
+    assert all(event.status == "published" for event in state.outbox.values())
+    assert _snapshot(pg.dsn, OTHER) == StoreState()
