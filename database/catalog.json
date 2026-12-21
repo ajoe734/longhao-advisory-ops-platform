@@ -14351,7 +14351,7 @@
         {
           "name": "voucher_version",
           "sql_type": "bigint",
-          "description": "voucher 內的來源版本",
+          "description": "voucher 內的來源版本（GENERATED ALWAYS AS (CAST(voucher ->> 'version' AS bigint)) STORED）",
           "required": true,
           "default": null,
           "classification": "internal"
@@ -14359,7 +14359,7 @@
         {
           "name": "supplier_version",
           "sql_type": "bigint",
-          "description": "voucher 內的供應商版本",
+          "description": "voucher 內的供應商版本（GENERATED ALWAYS AS (CAST(voucher ->> 'supplier_version' AS bigint)) STORED）",
           "required": true,
           "default": null,
           "classification": "internal"
@@ -14367,7 +14367,7 @@
         {
           "name": "acceptance_id",
           "sql_type": "uuid",
-          "description": "acceptance 內的驗收識別碼",
+          "description": "acceptance 內的驗收識別碼（GENERATED ALWAYS AS (CAST(acceptance ->> 'acceptance_id' AS uuid)) STORED）",
           "required": false,
           "default": null,
           "classification": "internal"
@@ -14375,7 +14375,7 @@
         {
           "name": "acceptance_version",
           "sql_type": "bigint",
-          "description": "acceptance 內的驗收版本",
+          "description": "acceptance 內的驗收版本（GENERATED ALWAYS AS (CAST(acceptance ->> 'version' AS bigint)) STORED）",
           "required": false,
           "default": null,
           "classification": "internal"
@@ -14383,7 +14383,7 @@
         {
           "name": "currency",
           "sql_type": "text",
-          "description": "voucher 總額幣別",
+          "description": "voucher 總額幣別（GENERATED ALWAYS AS (voucher #>> '{gross,currency}') STORED）",
           "required": true,
           "default": null,
           "classification": "internal"
@@ -14391,7 +14391,7 @@
         {
           "name": "gross_amount",
           "sql_type": "numeric(20, 6)",
-          "description": "voucher 總額",
+          "description": "voucher 總額（GENERATED ALWAYS AS (CAST(voucher #>> '{gross,amount}' AS numeric)) STORED）",
           "required": true,
           "default": null,
           "classification": "internal"
@@ -14399,7 +14399,7 @@
         {
           "name": "untaxed_amount",
           "sql_type": "numeric(20, 6)",
-          "description": "voucher 未稅額",
+          "description": "voucher 未稅額（GENERATED ALWAYS AS (CAST(voucher ->> 'untaxed_amount' AS numeric)) STORED）",
           "required": true,
           "default": null,
           "classification": "internal"
@@ -14407,7 +14407,7 @@
         {
           "name": "tax_amount",
           "sql_type": "numeric(20, 6)",
-          "description": "voucher 稅額",
+          "description": "voucher 稅額（GENERATED ALWAYS AS (CAST(voucher ->> 'tax_amount' AS numeric)) STORED）",
           "required": true,
           "default": null,
           "classification": "internal"

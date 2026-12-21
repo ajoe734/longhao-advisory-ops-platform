@@ -3,22 +3,43 @@ import os
 import re
 import shlex
 import subprocess
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from uuid import uuid4
 
 import psycopg
 from psycopg import errors
+from psycopg.conninfo import make_conninfo
 import pytest
+from fastapi.testclient import TestClient
 
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.http import create_app
 from database.tools.verify_database import PAYABLES_SCHEMA_SQL, numbered_migrations
-from test_commands import case
-from test_postgres_proposal import OTHER, disposable, head, revisions, seed, session, stage
+from modules.payables.composition import compose_payables
+from modules.payables.domain import payable_id
+from modules.payables.postgres_repository import PostgresConfig
+from test_commands import CHECKER, MAKER, TENANT, Source, proposal
+from test_http import write
+from test_postgres_proposal import OTHER, disposable, head, seed, session
 from tests.modules.audit.verify_population_schema import binaries
 
 SCHEMA = numbered_migrations()
 BASELINE = [path for path in SCHEMA if path.name[:4] <= "0007"]
 MIGRATION, = (path for path in SCHEMA if path.name.startswith("0009_"))
+
+
+class SyntheticChain:
+    """Resolve the previous audit hash through the SECURITY DEFINER function
+    baseline_cluster installs -- longhao_m14 itself only has INSERT on
+    core.audit_event, never SELECT."""
+
+    @staticmethod
+    def lock_prior_hash(db, tenant):
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (str(tenant),))
+        return db.execute("SELECT core.payables_migration_synthetic_prior()").fetchone()[0]
 
 
 def offline_sql(scripts):
@@ -83,6 +104,24 @@ def test_offline_missing_baseline_or_existing_overlay_refused():
     assert "NOTICE:  overlay preserved" in notices
 
 
+def test_schema_metadata_detects_revoked_insert_column_and_tampered_policy():
+    """PAYABLES_SCHEMA_SQL must flag column-level grant drift and policy-expression
+    drift -- not merely "polwithcheck IS NOT NULL" (true even for WITH CHECK (false))
+    or has_any_column_privilege "at least one column" (true even after a single
+    INSERT column is revoked while the rest of the grant survives)."""
+    probes = offline_sql([
+        *(path.read_text() for path in BASELINE), MIGRATION.read_text(),
+        "BEGIN;", "REVOKE INSERT (purpose) ON finance.payable FROM longhao_m14;",
+        PAYABLES_SCHEMA_SQL, "ROLLBACK;",
+        "BEGIN;", "ALTER POLICY tenant_isolation ON finance.payable_history WITH CHECK (false);",
+        PAYABLES_SCHEMA_SQL, "ROLLBACK;",
+    ])
+    errors_found = [line for line in probes.splitlines() if re.search(r"\b(ERROR|FATAL|PANIC):", line)]
+    assert len(errors_found) == 2, probes
+    assert "unexpected payable module grants" in errors_found[0], probes
+    assert "missing payable tenant isolation" in errors_found[1], probes
+
+
 @pytest.fixture
 def baseline_cluster():
     """Normal PG at the clean 0007 baseline only -- 0009 has not run yet."""
@@ -110,13 +149,18 @@ def baseline_cluster():
                 admin.execute("""
                     CREATE ROLE payable_user LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
                     CREATE ROLE unrelated_user LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m12;
+                    CREATE FUNCTION core.payables_migration_synthetic_prior() RETURNS text
+                        LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+                            SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
+                            ORDER BY created_at DESC, id DESC LIMIT 1
+                        $$;
                 """)
             yield root
         finally:
             subprocess.run([*ctl, "-m", "fast", "stop"], env=env, check=True)
 
 
-def test_postgres_upgrade_preserves_evidence_rejects_reinstall_and_wrong_access(baseline_cluster, revisions):
+def test_postgres_upgrade_preserves_evidence_rejects_reinstall_and_wrong_access(tmp_path, baseline_cluster):
     root = baseline_cluster
     with psycopg.connect(host=root, user="postgres", port=5432, dbname="postgres", autocommit=True) as admin:
         assert admin.execute("SELECT to_regclass('finance.payable')").fetchone() == (None,)
@@ -128,28 +172,88 @@ def test_postgres_upgrade_preserves_evidence_rejects_reinstall_and_wrong_access(
         ).fetchall() == actors_before
         assert admin.execute("SELECT count(*) FROM finance.payable").fetchone() == (0,)
 
-    # Commit a real six-revision chain through the ordinary payable_user session, the
-    # same role/connection shape the application repository runs under.
-    stage(root, revisions)
-    last = revisions[-1]
-    uid = last["payable_id"]
-    with session(root) as db:
-        assert db.execute(
-            "SELECT count(*) FROM finance.payable_history WHERE payable_id=%s", (uid,)
-        ).fetchone() == (6,)
+    # Commit a real six-revision chain through compose_payables and the production
+    # PostgresRepository -- the same payable_user/longhao_m14 connection shape the
+    # application runs under -- not hand-written INSERT/CAS statements.
+    config = proposal(tmp_path)
+    runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
+    source = Source()
+    persistence = PostgresConfig(
+        make_conninfo(host=str(root), dbname="postgres", user="payable_user"), SyntheticChain())
+    compose_payables(runtime, source=source, persistence=persistence)
+    uid = payable_id(TENANT, source.voucher.voucher_id)
+    claim = {"voucher_id": str(source.voucher.voucher_id), "voucher_version": 7, "purpose": "合成資料授權"}
+    proof = {"voucher_version": 7, "acceptance_id": str(source.acceptance.acceptance_id), "acceptance_version": 2}
+    case = SimpleNamespace(uid=uid, claim=claim, proof=proof)
+    voucher_1 = source.voucher.model_dump(mode="json")
+    acceptance_1 = source.acceptance.model_dump(mode="json")
+    policy_1 = source.policy.model_dump(mode="json")
 
-    # Re-applying 0009 after real evidence exists must still be refused, and the
-    # evidence already committed must be untouched by the refused attempt.
-    with psycopg.connect(host=root, user="postgres", port=5432, dbname="postgres", autocommit=True) as admin:
-        with pytest.raises(errors.ObjectNotInPrerequisiteState, match="clean 0007"):
-            admin.execute(MIGRATION.read_text())
-        admin.execute("ROLLBACK")
-        assert admin.execute(
-            "SELECT count(*) FROM finance.payable_history WHERE payable_id=%s", (uid,)
-        ).fetchone() == (6,)
+    with TestClient(create_app(runtime)) as client:
+        draft = write(client, case, 0)
+        assert draft.status_code == 201
+        assert write(client, case, 1).status_code == 200
+        assert write(client, case, 2).status_code == 200
+
+        # A correction (resubmitted, then approved) so the chain exercises both an
+        # initial review and a later one, exactly like test_postgres_proposal.py's
+        # own `revisions` fixture.
+        source.voucher = source.voucher.model_copy(update={
+            "version": 8, "supplier_version": 4, "cost_driver": "hours", "allocation_version": 2**32,
+        })
+        source.acceptance = source.acceptance.model_copy(update={"voucher_version": 8, "version": 3})
+        source.policy = source.policy.model_copy(update={"approval_version": "trial-2", "tax_version": "tax-2"})
+        voucher_2 = source.voucher.model_dump(mode="json")
+        acceptance_2 = source.acceptance.model_dump(mode="json")
+        policy_2 = source.policy.model_dump(mode="json")
+        corrected_proof = {**proof, "voucher_version": 8, "acceptance_version": 3}
+
+        assert write(client, case, 1, version=3, body=corrected_proof, key="correct-proof").status_code == 200
+        assert write(client, case, 2, version=4, key="resubmit").status_code == 200
+        assert write(client, case, 3, version=5, key="approve-migration").status_code == 200
+
+        # Every revision keeps its own voucher/acceptance/policy snapshot verbatim,
+        # and the original decimal strings read back as matching numeric(20,6)
+        # projections with the original currency -- not merely a six-row count.
+        with psycopg.connect(host=root, user="postgres", port=5432, dbname="postgres", autocommit=True) as admin:
+            rows = admin.execute("""
+                SELECT version, status, voucher, acceptance, policy, submitted_by, approved_by,
+                       gross_amount, untaxed_amount, tax_amount, currency
+                FROM finance.payable_history WHERE payable_id=%s ORDER BY version
+            """, (uid,)).fetchall()
+        assert [row[0] for row in rows] == [1, 2, 3, 4, 5, 6]
+        assert [row[1] for row in rows] == ["draft", "verified", "submitted", "verified", "submitted", "approved"]
+        assert [row[2] for row in rows] == [voucher_1, voucher_1, voucher_1, voucher_2, voucher_2, voucher_2]
+        assert [row[3] for row in rows] == [None, acceptance_1, acceptance_1, acceptance_2, acceptance_2, acceptance_2]
+        assert [row[4] for row in rows] == [None, None, policy_1, None, policy_2, policy_2]
+        assert [row[5] for row in rows] == [None, None, MAKER.actor_id, None, MAKER.actor_id, MAKER.actor_id]
+        assert [row[6] for row in rows] == [None, None, None, None, None, CHECKER.actor_id]
+        for row in rows:
+            assert (row[7], row[8], row[9], row[10]) == (Decimal("1050"), Decimal("1000"), Decimal("50"), "TWD")
+
+        # Re-applying 0009 after real evidence exists must still be refused, and the
+        # evidence already committed must be byte-for-byte untouched by the refused
+        # attempt -- not merely the same row count.
+        with psycopg.connect(host=root, user="postgres", port=5432, dbname="postgres", autocommit=True) as admin:
+            with pytest.raises(errors.ObjectNotInPrerequisiteState, match="clean 0007"):
+                admin.execute(MIGRATION.read_text())
+            admin.execute("ROLLBACK")
+            after = admin.execute("""
+                SELECT version, status, voucher, acceptance, policy, submitted_by, approved_by,
+                       gross_amount, untaxed_amount, tax_amount, currency
+                FROM finance.payable_history WHERE payable_id=%s ORDER BY version
+            """, (uid,)).fetchall()
+        assert after == rows
+
+        # The original create receipt must still replay identically after the
+        # refused reinstall, and must not need the source a second time.
+        source.offline = True
+        replay = write(client, case, 0)
+        assert replay.json() == draft.json() and replay.headers["idempotency-replayed"] == "true"
 
     # A real, otherwise-valid row whose tenant_id doesn't match this session's
     # app.tenant_id must still fail WITH CHECK -- not merely filtered out of a read.
+    last = {"voucher": voucher_2, "payable_id": str(uid), "created_by": str(MAKER.actor_id), "purpose": claim["purpose"]}
     with session(root, OTHER) as db:
         assert db.execute("SELECT * FROM finance.payable").fetchall() == []
         with pytest.raises(errors.InsufficientPrivilege, match="row-level security"):

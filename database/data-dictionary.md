@@ -3238,14 +3238,14 @@
 | `policy` | `jsonb` | 否 | internal | 送核／核准當版鎖定的試算政策快照，draft／verified 為 null |
 | `submitted_by` | `uuid` | 否 | internal | 送核人，須為原建立人 |
 | `approved_by` | `uuid` | 否 | internal | 核准人，須與建立人及送核人皆異人 |
-| `voucher_version` | `bigint` | 是 | internal | voucher 內的來源版本 |
-| `supplier_version` | `bigint` | 是 | internal | voucher 內的供應商版本 |
-| `acceptance_id` | `uuid` | 否 | internal | acceptance 內的驗收識別碼 |
-| `acceptance_version` | `bigint` | 否 | internal | acceptance 內的驗收版本 |
-| `currency` | `text` | 是 | internal | voucher 總額幣別 |
-| `gross_amount` | `numeric(20, 6)` | 是 | internal | voucher 總額 |
-| `untaxed_amount` | `numeric(20, 6)` | 是 | internal | voucher 未稅額 |
-| `tax_amount` | `numeric(20, 6)` | 是 | internal | voucher 稅額 |
+| `voucher_version` | `bigint` | 是 | internal | voucher 內的來源版本（GENERATED ALWAYS AS (CAST(voucher ->> 'version' AS bigint)) STORED） |
+| `supplier_version` | `bigint` | 是 | internal | voucher 內的供應商版本（GENERATED ALWAYS AS (CAST(voucher ->> 'supplier_version' AS bigint)) STORED） |
+| `acceptance_id` | `uuid` | 否 | internal | acceptance 內的驗收識別碼（GENERATED ALWAYS AS (CAST(acceptance ->> 'acceptance_id' AS uuid)) STORED） |
+| `acceptance_version` | `bigint` | 否 | internal | acceptance 內的驗收版本（GENERATED ALWAYS AS (CAST(acceptance ->> 'version' AS bigint)) STORED） |
+| `currency` | `text` | 是 | internal | voucher 總額幣別（GENERATED ALWAYS AS (voucher #>> '{gross,currency}') STORED） |
+| `gross_amount` | `numeric(20, 6)` | 是 | internal | voucher 總額（GENERATED ALWAYS AS (CAST(voucher #>> '{gross,amount}' AS numeric)) STORED） |
+| `untaxed_amount` | `numeric(20, 6)` | 是 | internal | voucher 未稅額（GENERATED ALWAYS AS (CAST(voucher ->> 'untaxed_amount' AS numeric)) STORED） |
+| `tax_amount` | `numeric(20, 6)` | 是 | internal | voucher 稅額（GENERATED ALWAYS AS (CAST(voucher ->> 'tax_amount' AS numeric)) STORED） |
 
 **約束：**
 

@@ -23,8 +23,8 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
+from database.tools.verify_database import numbered_migrations
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.contracts import ROOT as PLATFORM_ROOT
 from longhao_platform.http import create_app
 from modules.payables.composition import compose_payables
 from modules.payables.domain import payable_id
@@ -33,7 +33,7 @@ from test_commands import CHECKER, MAKER, TENANT, Source, proposal
 from test_http import headers as auth_headers
 from tests.modules.audit.verify_population_schema import binaries
 
-SCHEMA = sorted((PLATFORM_ROOT / "database/migrations").glob("*.sql"))
+SCHEMA = numbered_migrations()
 ROOT_PATH = "/api/v1/finance/payables"
 APP = "payables_recovery_test"
 

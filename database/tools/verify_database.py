@@ -126,14 +126,17 @@ END $$;
 
 PAYABLES_SCHEMA_SQL = """
 DO $$
-DECLARE head regclass := 'finance.payable'::regclass; hist regclass := 'finance.payable_history'::regclass;
+DECLARE
+    head regclass := 'finance.payable'::regclass; hist regclass := 'finance.payable_history'::regclass;
+    -- regprocedure and pg_get_expr use the same search path for qualification.
+    tenant_filter CONSTANT text := format('(tenant_id = %s)', 'core.current_tenant_id()'::regprocedure);
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_class WHERE oid=head AND relrowsecurity AND relforcerowsecurity)
        OR NOT EXISTS (SELECT FROM pg_class WHERE oid=hist AND relrowsecurity AND relforcerowsecurity)
        OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=head AND polname='tenant_isolation'
-                      AND polqual IS NOT NULL AND polwithcheck IS NOT NULL)
+                      AND pg_get_expr(polqual,polrelid)=tenant_filter AND pg_get_expr(polwithcheck,polrelid)=tenant_filter)
        OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=hist AND polname='tenant_isolation'
-                      AND polqual IS NOT NULL AND polwithcheck IS NOT NULL) THEN
+                      AND pg_get_expr(polqual,polrelid)=tenant_filter AND pg_get_expr(polwithcheck,polrelid)=tenant_filter) THEN
         RAISE EXCEPTION 'missing payable tenant isolation';
     END IF;
     IF (SELECT count(*) FROM pg_constraint WHERE conrelid=head AND contype='f' AND convalidated) <> 3
@@ -149,13 +152,34 @@ BEGIN
                       AND tgfoid='finance.guard_payable_revision()'::regprocedure) THEN
         RAISE EXCEPTION 'missing payable evidence constraints';
     END IF;
+    -- has_any_column_privilege alone would miss a single column being revoked (e.g.
+    -- INSERT on "purpose") as long as any other granted column survives; count the
+    -- exact privileged column set on each side instead of merely "at least one".
     IF NOT has_table_privilege('longhao_m14',head,'SELECT')
-       OR NOT has_any_column_privilege('longhao_m14',head,'INSERT')
+       OR (SELECT count(*) FROM pg_attribute WHERE attrelid=head AND attnum>0 AND NOT attisdropped
+                  AND has_column_privilege('longhao_m14',head,attname,'INSERT')) <> 6
+       OR NOT (has_column_privilege('longhao_m14',head,'tenant_id','INSERT')
+           AND has_column_privilege('longhao_m14',head,'id','INSERT')
+           AND has_column_privilege('longhao_m14',head,'voucher_id','INSERT')
+           AND has_column_privilege('longhao_m14',head,'supplier_id','INSERT')
+           AND has_column_privilege('longhao_m14',head,'created_by','INSERT')
+           AND has_column_privilege('longhao_m14',head,'purpose','INSERT'))
+       OR (SELECT count(*) FROM pg_attribute WHERE attrelid=head AND attnum>0 AND NOT attisdropped
+                  AND has_column_privilege('longhao_m14',head,attname,'UPDATE')) <> 1
        OR NOT has_column_privilege('longhao_m14',head,'updated_at','UPDATE')
-       OR has_column_privilege('longhao_m14',head,'purpose','UPDATE')
        OR has_table_privilege('longhao_m14',head,'DELETE,TRUNCATE,REFERENCES,TRIGGER')
        OR NOT has_table_privilege('longhao_m14',hist,'SELECT')
-       OR NOT has_any_column_privilege('longhao_m14',hist,'INSERT')
+       OR (SELECT count(*) FROM pg_attribute WHERE attrelid=hist AND attnum>0 AND NOT attisdropped
+                  AND has_column_privilege('longhao_m14',hist,attname,'INSERT')) <> 9
+       OR NOT (has_column_privilege('longhao_m14',hist,'tenant_id','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'payable_id','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'version','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'status','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'voucher','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'acceptance','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'policy','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'submitted_by','INSERT')
+           AND has_column_privilege('longhao_m14',hist,'approved_by','INSERT'))
        OR has_table_privilege('longhao_m14',hist,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
        OR EXISTS (SELECT FROM pg_roles WHERE rolname ~ '^longhao_m[0-9]{2}$' AND rolname <> 'longhao_m14'
                   AND (has_table_privilege(oid,head,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')

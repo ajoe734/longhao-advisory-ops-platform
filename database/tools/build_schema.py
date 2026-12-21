@@ -723,8 +723,11 @@ def append_m14_tables(tables, migration, purposes, descriptions, *, personal, mu
                 t["checks"].extend(rule for rule in rules if rule.startswith("CHECK "))
                 desc = descriptions[part.colname]
                 identity = "GENERATED ALWAYS AS IDENTITY" in rules
+                generated = next((rule for rule in rules if rule.startswith("GENERATED ALWAYS AS (")), None)
                 if identity:
                     desc += "（GENERATED ALWAYS AS IDENTITY）"
+                elif generated:
+                    desc += f"（{generated}）"
                 col = c(part.colname, RawStream()(part.typeName), desc, identity or "NOT NULL" in rules,
                         default=next((r[8:] for r in rules if r.startswith("DEFAULT ")), None),
                         classification="personal" if part.colname in personal else "internal")

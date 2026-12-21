@@ -17,12 +17,12 @@ from psycopg import errors, sql
 from psycopg.types.json import Jsonb
 import pytest
 
+from database.tools.verify_database import numbered_migrations
 from modules.payables.domain import APPROVE, CREATE, SUBMIT, VERIFY, payable_id
 from test_commands import CHECKER, MAKER, TENANT, case
 from tests.modules.audit.verify_population_schema import binaries
 
-DB = Path(__file__).resolve().parents[3] / "database"
-SCHEMA = sorted((DB / "migrations").glob("*.sql"))
+SCHEMA = numbered_migrations()
 OTHER, SECOND_CHECKER, OTHER_ONLY, DISABLED, SERVICE, WRONG_ROLE = (uuid4() for _ in range(6))
 
 
