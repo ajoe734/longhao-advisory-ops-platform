@@ -85,9 +85,12 @@ const text = (value: string) => typeof value === "string" && !!value && value.tr
 const reference = (value: string) => text(value) && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
 const date = (value: string) => text(value) && /^\d{4}-\d\d-\d\d$/.test(value)
   && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().startsWith(value);
-const instant = (value: string) => text(value) && date(value.slice(0, 10))
-  && /T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(value.slice(10))
-  && value[10] === "T" && Number.isFinite(Date.parse(value));
+// Python emits UTC ISO instants with up to six fractional digits. Keep microseconds when comparing.
+function instant(value: string) {
+  if (!text(value) || !date(value.slice(0, 10))) return "";
+  const time = /^T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.(\d{1,6}))?(?:Z|\+00:00)$/.exec(value.slice(10));
+  return time ? value.slice(0, 19) + (time[1] ?? "").padEnd(6, "0") : "";
+}
 
 export function validDocument(doc: QuoteDocument, id: string, number: number) {
   const price = doc?.fixed_price;
@@ -98,8 +101,7 @@ export function validDocument(doc: QuoteDocument, id: string, number: number) {
     && ["month", "year", "one_time"].includes(doc.billing_interval)
     && ["parallel", "replace", "next_term"].includes(doc.relationship)
     && date(doc.service_start) && date(doc.service_end) && doc.service_start < doc.service_end
-    && instant(doc.valid_from) && instant(doc.valid_until)
-    && doc.valid_from.replace(/(Z|\+00:00)$/, "") < doc.valid_until.replace(/(Z|\+00:00)$/, "");
+    && !!instant(doc.valid_from) && instant(doc.valid_from) < instant(doc.valid_until);
 }
 
 export async function previewQuote(fetcher: typeof fetch, current: QuoteHead): Promise<QuoteDocument> {
@@ -151,32 +153,57 @@ export function validWork(id: string, work: QuoteWork, current?: QuoteHead) {
   }
   return reference(work.evidence_id) && work.digest === current.digest && validDocument(work.document, id, current.number)
     && (work.operation === "receive_quote_receipt" || (work.operation === "decide_quote"
-      && (work.action === "approve" || (["return", "withdraw"].includes(work.action) && text(work.reason ?? "")))));
+      && (work.action === "approve" ? work.reason === undefined || text(work.reason)
+        : ["return", "withdraw"].includes(work.action) && text(work.reason ?? ""))));
+}
+
+function references(work: QuoteWork) {
+  return JSON.stringify(work.operation === "create_quote" ? { opportunity_id: work.opportunity_id, terms_ref: work.terms_ref }
+    : work.operation === "revise_quote" ? { terms_ref: work.terms_ref } : { evidence_id: work.evidence_id });
 }
 
 export function prepareQuote(id: string, work: QuoteWork, current?: QuoteHead) {
   check(validWork(id, work, current));
-  const operation = work.operation;
-  const body = operation === "create_quote" ? { opportunity_id: work.opportunity_id, terms_ref: work.terms_ref }
-    : operation === "revise_quote" ? { terms_ref: work.terms_ref } : { evidence_id: work.evidence_id };
   return Object.freeze({
-    id, operation, etag: current?.etag ?? '"0"', version: current?.version ?? 0, number: work.document.version,
-    digest: "evidence_id" in work ? work.digest : undefined,
-    key: idempotencyKey(operation), body: JSON.stringify(body),
+    id, operation: work.operation, etag: current?.etag ?? '"0"', version: current?.version ?? 0,
+    number: work.document.version, digest: current?.digest,
+    action: work.operation === "decide_quote" ? work.action : undefined,
+    key: idempotencyKey(work.operation), body: references(work),
   });
 }
 export type QuoteRequest = ReturnType<typeof prepareQuote>;
 
+export function matchesRequest(command: QuoteRequest, work: QuoteWork, current: QuoteHead) {
+  return command.id === current.quote_id && command.etag === current.etag && command.digest === current.digest
+    && command.operation === work.operation && command.number === work.document.version
+    && (work.operation !== "decide_quote" || command.action === work.action) && command.body === references(work);
+}
+
+function matchesResult(command: QuoteRequest, result: QuoteResult) {
+  const { operation, version, digest, action } = command;
+  if (operation === "create_quote" || operation === "revise_quote") {
+    return result.version === version + 1 && result.digest !== digest
+      && (result.status === "pending_approval" || result.status === "internal_simulation");
+  }
+  if (result.digest !== digest) return false;
+  // Duplicate evidence can return the same version with the current time-dependent status.
+  if (result.version === version) return true;
+  if (result.version !== version + 1) return false;
+  if (operation === "receive_quote_receipt") {
+    return ["awaiting_customer", "accepted", "rejected", "unknown", "conflict"].includes(result.status);
+  }
+  if (action === "approve") return result.status === "scheduled" || result.status === "awaiting_customer";
+  return result.status === (action === "return" ? "returned" : "withdrawn");
+}
+
 export async function submitQuote(fetcher: typeof fetch, command: QuoteRequest): Promise<QuoteResult> {
-  const { id, operation, key, body, etag, number, version, digest } = command;
+  const { id, operation, key, body, etag, number } = command;
   const { value, headers } = await request(fetcher, id, suffixes[operation], {
     method: "POST", headers: { "Content-Type": "application/json", "If-Match": etag, "Idempotency-Key": key }, body,
   });
   const result = { ...value, etag: headers.get("ETag") };
   const replayed = headers.get("Idempotency-Replayed");
-  // The exact same evidence can be a no-op even under a fresh key.
   check(validHead(result, id) && result.number === number && statuses.includes(result.status)
-    && (result.version === version + 1 || (digest !== undefined && result.version === version))
-    && (digest === undefined || result.digest === digest) && (replayed === "true" || replayed === "false"));
+    && matchesResult(command, result) && (replayed === "true" || replayed === "false"));
   return { ...result, replayed: replayed === "true" };
 }

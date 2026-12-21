@@ -1,7 +1,7 @@
 import { useId, useRef, useState, useSyncExternalStore } from "react";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
-  checkAcceptance, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote, validHead, validId, validVersion, validWork,
+  checkAcceptance, matchesRequest, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote, validHead, validId, validVersion, validWork,
   type Outcome, type QuoteDocument, type QuoteHead, type QuoteRead, type QuoteRequest, type QuoteResult,
   type QuoteStatus, type QuoteWork,
 } from "./api";
@@ -142,7 +142,7 @@ export function FixedQuoteWorkbench(props: FixedQuoteWorkbenchProps) {
 type CaseProps = FixedQuoteWorkbenchProps & { source: QuoteSource; slot: Slot };
 
 type View =
-  | { kind: "read"; read: QuoteRead; archived: boolean; at: string }
+  | { kind: "read"; read: QuoteRead; archived: boolean; at: string; after?: Attempt }
   | { kind: "preview"; doc: QuoteDocument }
   | { kind: "acceptance"; accepted: boolean }
   | { kind: "failed"; error: QuoteError; previous?: string };
@@ -159,6 +159,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const [invalid, setInvalid] = useState(false);
   const field = useId();
   const reading = useRef(false);
+  const highest = useRef(pinned?.version ?? 0);
   const last = useSyncExternalStore(slot.subscribe, slot.get);
   const pending = last?.kind === "pending";
   const busy = loading || pending;
@@ -166,12 +167,18 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   const visible = attempt && grants.includes(attempt.command.operation);
   const result = visible && attempt.kind === "result" ? attempt.result : undefined;
   const failure = visible && attempt.kind === "error" ? attempt.error : undefined;
-  const error = view?.kind === "failed" ? view.error : failure;
-  const denied = error && [401, 403, 404].includes(error.status);
   const latest = view?.kind === "read" && !view.archived ? view.read : undefined;
   const compared = result ?? pinned;
   const mismatch = latest && compared && (latest.version !== compared.version
     || latest.number !== compared.number || latest.digest !== compared.digest);
+  const allowed = work && grants.includes(work.operation) && (human
+    ? work.operation !== "receive_quote_receipt" : work.operation === "receive_quote_receipt");
+  const valid = allowed && validWork(id, work, current);
+  const retry = failure?.status === 503 && failure.code === "QUOTE_AUTHORITY_UNAVAILABLE"
+    && latest && view?.kind === "read" && view.after === attempt && attempt && !mismatch && pinned && valid
+    && matchesRequest(attempt.command, work, pinned) ? attempt.command : undefined;
+  const error = view?.kind === "failed" ? view.error : retry ? undefined : failure;
+  const denied = error && [401, 403, 404].includes(error.status);
   const conflict = error && [409, 412].includes(error.status);
   // Missing router composition fails before dispatch. Transport or persistence failure may follow commit.
   const uncertain = failure && (!failure.status || failure.status === 408
@@ -198,8 +205,12 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
   }
   function read(v?: number) {
     if (!canRead) return;
-    void query(async () => ({ kind: "read", read: await readQuote(fetcher, id, v),
-      archived: v !== undefined, at: new Date().toISOString() }));
+    void query(async () => {
+      const read = await readQuote(fetcher, id, v);
+      if (v === undefined && read.version < highest.current) throw new QuoteError(0, "INVALID_QUOTE_RESPONSE");
+      highest.current = Math.max(highest.current, read.version);
+      return { kind: "read", read, archived: v !== undefined, at: new Date().toISOString(), after: last };
+    });
   }
   function loadHistory() {
     if (!/^[1-9]\d{0,9}$/.test(history) || !validVersion(Number(history))) {
@@ -209,9 +220,6 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     read(Number(history));
   }
 
-  const allowed = work && grants.includes(work.operation) && (human
-    ? work.operation !== "receive_quote_receipt" : work.operation === "receive_quote_receipt");
-  const valid = allowed && validWork(id, work, current);
   const locate = canRead ? () => read() : onLocateOriginal ? () => onLocateOriginal(id) : undefined;
   function blockReason() {
     if (!approved) return "個別報價政策未核定，僅供內部試算。";
@@ -219,7 +227,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     if (!allowed) return "此身分無權執行這項報價操作。";
     if (!valid) return "缺少有效的固定條件、核決理由或同版原件，請核對權威來源。";
     if (!locate) return "缺少原報價查詢入口，請由授權人員接回。";
-    if (attempt || error || mismatch || unknown) return "請查詢原報價並取得最新授權，原操作不會重送。";
+    if ((attempt && !retry) || error || mismatch || unknown) return "請查詢原報價並取得最新授權，原操作不會重送。";
     if (view?.kind === "read" && view.archived) return "歷史版本不能執行命令。";
     if (human && current && !latest) return "請先讀取最新報價，核對狀態版與條件版。";
     if (work.operation === "create_quote" && latest) return "已有報價，請重新檢視版本。";
@@ -233,7 +241,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
 
   async function submit() {
     if (blocked || !work || busy || reading.current || slot.get() !== last) return;
-    const command = prepareQuote(id, work, current);
+    const command = retry ?? prepareQuote(id, work, current);
     const doc = work.document;
     const consequence = work.operation === "receive_quote_receipt" ? "由服務查驗原回執，不代客決定。"
       : "只登錄此版原件，不改原約、不扣款。";
@@ -253,7 +261,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
 
   const canCheck = human && pinned && approved && !attempt && !denied && !conflict && !mismatch && !unknown
     && !(view?.kind === "read" && view.archived);
-  const showWork = valid && approved && !attempt && !error && !mismatch && view?.kind !== "preview"
+  const showWork = valid && approved && (!attempt || retry) && !error && !mismatch && view?.kind !== "preview"
     && !(view?.kind === "read" && view.archived);
   return <section className="workbench" aria-label="固定報價" aria-busy={busy}>
     <header>
@@ -307,6 +315,7 @@ function Case({ fetcher, source, slot, onLocateOriginal, onViewApplication }: Ca
     </section>}
     {showWork && <section className="work-item" aria-label="待核對原件">
       <h3>{label(work)} · 待伺服器查驗</h3>
+      {retry && <p className="notice">前次未執行。已核對同版原件，再次確認將沿用原命令識別碼。</p>}
       {work.operation === "create_quote" && <p>原機會 {work.opportunity_id}</p>}
       <Terms doc={work.document} />
       {work.operation === "decide_quote" && work.reason && <p>原件理由：{work.reason}</p>}
