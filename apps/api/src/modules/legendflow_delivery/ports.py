@@ -29,6 +29,14 @@ class CommonReportGrant:
     valid_from: datetime
     valid_until: datetime
 
+    def covers(self, tenant: str, version: str, signature: str, policy: str, content: str, now: datetime) -> bool:
+        return (
+            (self.tenant_id, self.report_version_id, self.signature_id) == (tenant, version, signature)
+            and (self.policy_sha256, self.content_sha256) == (policy, content)
+            and self.classification == "common_research_body" and self.audience == "active_members"
+            and self.source_distribution_allowed is True and self.valid_from <= now < self.valid_until
+        )
+
     @staticmethod
     def eligible_feature(code: str) -> bool:
         # M02's standard membership and the company-gated model/dedicated

@@ -142,9 +142,10 @@ class SyntheticReportEligibility:
                     != ("pantheon", "decision_event", scope["event_id"], scope["event_sha256"])
                     or not self._decision_current(report, now)):
                 return None
-        for asset_id in [report.report_asset_id, *report.bundle_manifest["evidence_snapshot_asset_ids"]]:
+        assets = self.world.service("M07", "service").assets
+        for asset_id in [report.report_asset_id, *report.evidence_snapshot_asset_ids]:
             asset = self.world.assets.get(asset_id)
-            if (not asset or asset.asset_id != asset_id
+            if (not asset or asset.asset_id != asset_id or assets.sha256_of(tenant, asset_id) != asset.sha256
                     or asset.sha256 != sha256(asset.content.encode()).hexdigest()
                     or (asset_id == report.report_asset_id and asset.sha256 != report.report_content_sha256)):
                 return None
@@ -168,14 +169,9 @@ class SyntheticReportEligibility:
         if grant is None:
             return None
         if (not isinstance(grant, CommonReportGrant)
-                or (grant.tenant_id, grant.report_version_id, grant.signature_id)
-                != (report.tenant_id, report.id, report.signature_id)
-                or grant.classification != "common_research_body" or grant.audience != "active_members"
-                or grant.source_distribution_allowed is not True
-                or not grant.valid_from <= now < grant.valid_until
+                or not grant.covers(report.tenant_id, report.id, report.signature_id,
+                                    report.audience_policy["audience_policy_sha256"], report.report_content_sha256, now)
                 or grant.bundle_manifest_sha256 != report.bundle_manifest_sha256
-                or grant.policy_sha256 != report.audience_policy["audience_policy_sha256"]
-                or grant.content_sha256 != report.report_content_sha256
                 or grant.source_candidate_id != report.source_candidate_id
                 or grant.source_ref_sha256 != canonical_hash(report.source_artifact_ref)
                 or grant.evidence_sha256 != tuple(
@@ -202,16 +198,26 @@ class SyntheticReportEligibility:
                 if (event["producer"], event["tenant_id"], event["aggregate_id"]) != ("M08", tenant, publication_id):
                     return False
                 snapshot = publications.get(tenant, publication_id)
-                if (snapshot.report_version_id, snapshot.signature_id) != (payload["report_version_id"], payload["signature_id"]):
+                if (snapshot.publication_id, snapshot.report_version_id, snapshot.signature_id) != (
+                    publication_id, payload["report_version_id"], payload["signature_id"],
+                ):
                     return False
                 actor = next((actor for actor, owner in world.customer_links.items() if owner == customer), None)
                 if not actor:
                     return False
                 proof = self._resolve(tenant, customer, actor, snapshot.report_version_id, now,
                                       signal=snapshot, entitlement_id=entitlement_id)
-                return bool(proof and proof.entitlement.entitlement_id == entitlement_id
-                            and world.service("M09", "report_access").content_sha256(
-                                tenant, snapshot.report_version_id) == proof.content_sha256)
+                if not proof or proof.entitlement.entitlement_id != entitlement_id:
+                    return False
+                store = world.service("M09", "report_access")
+                if store.content_sha256(tenant, snapshot.report_version_id) != proof.content_sha256:
+                    return False
+                for linked_id in snapshot.report_version_ids:
+                    if linked_id != snapshot.report_version_id:
+                        linked = self._resolve(tenant, customer, actor, linked_id, now)
+                        if not linked or store.content_sha256(tenant, linked_id) != linked.content_sha256:
+                            return False
+                return True
             except (DependencyUnavailableError, LookupError, AttributeError, TypeError, ValueError, OSError, RuntimeError):
                 return False
 
@@ -235,12 +241,13 @@ class SyntheticReportEligibility:
         ref = report.decision_scope["portfolio_ref"] if report.decision_scope else ""
         publication = self.world.service("M08", "service").readable_publication(
             report, kind, ref, now, for_publication=signal.publication_id if signal else None,
+            recipient=(customer, entitlement_id) if signal else None,
         )
         if publication is None:
             return None
         if signal and (signal.recommendation_version_id != publication.recommendation_version_id
                        or signal.signature_id != report.signature_id
-                       or signal.report_version_ids != (report.id,)
+                       or report.id not in signal.report_version_ids
                        or not any(text["channel"] == "legendflow" and signal.recommendation_version_id
                                   in text["recommendation_version_ids"] and text["body"] == signal.approved_text
                                   and text["body_sha256"] == signal.body_sha256 for text in report.channel_texts)):

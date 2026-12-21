@@ -393,7 +393,8 @@ class PublicationService:
     # ---- queries -------------------------------------------------------
 
     def readable_publication(
-        self, report: ReportVersion, kind: str, ref: str, now: datetime, *, for_publication: str | None = None,
+        self, report: ReportVersion, kind: str, ref: str, now: datetime, *,
+        for_publication: str | None = None, recipient: tuple[str, str] | None = None,
     ) -> Publication | None:
         """Recheck the exact M07 version and frozen audience, independent of today's reader."""
         tenant = report.tenant_id
@@ -431,7 +432,7 @@ class PublicationService:
                 version = state.versions.get((tenant, recommendation))
                 snapshot = state.snapshots.get((tenant, row.audience_snapshot_id))
                 if (not version or (version.tenant_id, version.id) != (tenant, recommendation)
-                        or not version.valid_from <= now < version.valid_until
+                        or not version.valid_from <= now < row.valid_until <= version.valid_until
                         or version.source_candidate_id != report.source_candidate_id
                         or report.id not in version.supporting_report_version_ids
                         or not snapshot or (snapshot.tenant_id, snapshot.id, snapshot.publication_id)
@@ -448,6 +449,13 @@ class PublicationService:
                         or audience.policy_sha256 != report.audience_policy["audience_policy_sha256"]
                         or audience.candidates != snapshot.candidates
                         or not canonical_hash(asdict(audience)) == snapshot.snapshot_sha256 == row.audience["snapshot_sha256"]):
+                    return None
+                # A signal needs both the frozen recipient and a current
+                # entitlement. Reading a report only needs the latter.
+                if recipient is not None and not any(
+                    candidate.eligible is True and (candidate.customer_id, candidate.entitlement_id) == recipient
+                    for candidate in audience.candidates
+                ):
                     return None
                 rows.append(row)
             return max(rows, key=lambda row: (row.published_at, row.id), default=None)

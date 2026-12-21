@@ -293,12 +293,10 @@ class LegendflowDeliveryService:
                 if evidence.feature_code not in evidence.service_codes:
                     return None
             elif (not isinstance(grant, CommonReportGrant) or evidence.scope not in {"research", "model"}
-                    or grant.classification != "common_research_body" or grant.audience != "active_members"
-                    or grant.source_distribution_allowed is not True or not grant.eligible_feature(evidence.feature_code)
-                    or (grant.tenant_id, grant.report_version_id, grant.signature_id)
-                    != (tenant, report_version_id, evidence.signature_id)
-                    or (grant.policy_sha256, grant.content_sha256) != (evidence.policy_sha256, evidence.content_sha256)
-                    or not grant.valid_from <= now < evidence.valid_until <= grant.valid_until):
+                    or not grant.eligible_feature(evidence.feature_code)
+                    or not grant.covers(tenant, report_version_id, evidence.signature_id, evidence.policy_sha256,
+                                        evidence.content_sha256, now)
+                    or evidence.valid_until > grant.valid_until):
                 return None
             if (not isinstance(evidence.service_codes, tuple) or not evidence.service_codes or not evidence.feature_code
                     or right.state != "active" or right.valid_until <= now or evidence.valid_until <= now
@@ -981,7 +979,6 @@ class LegendflowDeliveryService:
         if (entitlement.customer_id != prep.customer_id or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
                 or entitlement.valid_until <= now
                 or not self.publications.permits(tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id)):
-
             reason = "entitlement_revoked"
         elif prep.message_status != "unknown" and not self.publications.report_readable(
             tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, now,
