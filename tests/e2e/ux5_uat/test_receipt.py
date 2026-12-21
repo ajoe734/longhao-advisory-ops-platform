@@ -263,6 +263,9 @@ def test_interrupted_revenue_keeps_other_results(tmp_path):
                  failure="timeout", screenshots={"failure": receipt.digest(image)})
     trace = dict(binding=binding, entry=receipt.PROBES["S15.2"].entry, platform="linux",
                  os_version="test", headed=False, checks=[check], result="FAIL")
+    # A later viewport may finish normally even if the first one timed out.
+    trace["checks"].append(dict(width=1440, height=900, locale="zh-TW", timezone="Asia/Taipei",
+                                brand="Google Chrome", version="133.0.1.2", failures=[], result="PASS"))
     write_json(tmp_path / "revenue.json", trace)
     data = receipt.report(tmp_path, binding, rows, selected, commands)
     assert validate(tmp_path, binding, rows, selected, data)["exit_code"] == 2

@@ -220,6 +220,7 @@ def browser_evidence(folder, context, probe, code):
         require(not context["negative"] and not trace.get("reason") and len(checks) == len(WIDTHS),
                 "incomplete probe")
     interrupted = []
+    observed_version = None
     for i, check in enumerate(checks):
         require(check["width"] == WIDTHS[i] and type(check["width"]) is int, "unexpected width")
         # revenue.mjs records the exception before viewport metadata is available.
@@ -238,7 +239,8 @@ def browser_evidence(folder, context, probe, code):
                     and check["timezone"] == "Asia/Taipei"
                     and check["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
                     and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", check["version"])
-                    and check["version"] == checks[0]["version"], "invalid browser observations")
+                    and observed_version in (None, check["version"]), "invalid browser observations")
+            observed_version = check["version"]
     if interrupted:
         finance_world(folder, context, evidence, "revenue")
         return "BLOCKED", ", ".join(interrupted), evidence
