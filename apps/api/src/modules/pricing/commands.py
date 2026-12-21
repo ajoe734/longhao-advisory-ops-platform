@@ -14,7 +14,7 @@ from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import Command, CommandResult, PlatformError, Principal, utc_now
 
 from .quotes import AcceptedQuote, FixedTerms, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview
-from .repository import SQLiteQuoteRepository
+from .repository import QuoteRepository, QuoteTransaction
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +98,7 @@ def _validate(cmd: Command) -> Command:
 
 
 class QuoteCommands:
-    def __init__(self, repository: SQLiteQuoteRepository, authority: QuoteAuthority,
+    def __init__(self, repository: QuoteRepository, authority: QuoteAuthority,
                  *, clock: Callable[[], datetime] = utc_now):
         self._repository = repository
         self._authority = authority
@@ -131,7 +131,8 @@ class QuoteCommands:
             "actor": str(principal.actor_id), "name": cmd.name, "aggregate_type": cmd.aggregate_type,
             "aggregate_id": str(cmd.aggregate_id), "expected_version": cmd.expected_version, "payload": cmd.payload,
         }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        with self._repository._transaction(principal, cmd.aggregate_id, write=True) as tx:
+
+        def apply(tx: QuoteTransaction) -> CommandResult:
             row = tx.load()
             if row is None and cmd.name != "create_quote":
                 raise PlatformError(404, "QUOTE_NOT_FOUND")
@@ -153,6 +154,8 @@ class QuoteCommands:
             except ValueError as exc:
                 raise PlatformError(409, "QUOTE_DECISION_INVALID") from exc
             return tx.save(cmd, fingerprint, quote, maker, status)
+
+        return self._repository.write(principal, cmd.aggregate_id, apply)
 
     def _policy_and_time(self, scope: QuoteScope, terms: FixedTerms) -> tuple[VerifiedPolicy | None, datetime]:
         # Sample the clock after resolving originals so a slow lookup cannot extend validity.
@@ -198,7 +201,7 @@ class QuoteCommands:
         _authorize(principal, operation)
         if not isinstance(quote_id, UUID) or (version is not None and (type(version) is not int or not 1 <= version < 2**31)):
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
-        with self._repository._transaction(principal, quote_id) as tx:
+        with self._repository.read(principal, quote_id) as tx:
             row = tx.load(version)
             if not row:
                 raise PlatformError(404, "QUOTE_NOT_FOUND")

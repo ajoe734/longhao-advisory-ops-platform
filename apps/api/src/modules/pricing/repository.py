@@ -1,19 +1,41 @@
-"""File-backed synthetic pricing adapter. Each unit of work owns its connection."""
+"""Fixed quote persistence port, snapshot codec and synthetic SQLite adapter."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import asdict
 from datetime import date, datetime
 from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterator
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from longhao_platform.types import Command, CommandResult, PlatformError, Principal
 
 from .quotes import FixedTerms, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview
+
+
+class QuoteReader(Protocol):
+    def load(self, version: int | None = None) -> tuple[Quote, UUID] | None: ...
+
+
+class QuoteTransaction(QuoteReader, Protocol):
+    """After live authorization, reserve the tenant key or return its completed result."""
+
+    def replay(self, cmd: Command, fingerprint: str) -> CommandResult | None: ...
+
+    def save(self, cmd: Command, fingerprint: str, quote: Quote, maker: UUID, status: str) -> CommandResult: ...
+
+
+class QuoteRepository(Protocol):
+    def read(self, principal: Principal, quote_id: UUID) -> AbstractContextManager[QuoteReader]: ...
+
+    def write(self, principal: Principal, quote_id: UUID,
+              apply: Callable[[QuoteTransaction], CommandResult]) -> CommandResult:
+        """Run the entire authorized decision again on a retry. Return only after commit."""
+        ...
 
 
 def _json(value) -> str:
@@ -93,8 +115,16 @@ class SQLiteQuoteRepository:
                 );
             """)
 
+    def read(self, principal: Principal, quote_id: UUID) -> AbstractContextManager[QuoteReader]:
+        return self._transaction(principal, quote_id, write=False)
+
+    def write(self, principal: Principal, quote_id: UUID,
+              apply: Callable[[QuoteTransaction], CommandResult]) -> CommandResult:
+        with self._transaction(principal, quote_id, write=True) as tx:
+            return apply(tx)
+
     @contextmanager
-    def _transaction(self, principal: Principal, quote_id: UUID, *, write: bool = False) -> Iterator[_Transaction]:
+    def _transaction(self, principal: Principal, quote_id: UUID, *, write: bool) -> Iterator[_Transaction]:
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.execute("PRAGMA foreign_keys = ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
