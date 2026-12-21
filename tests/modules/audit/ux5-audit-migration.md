@@ -125,3 +125,47 @@ node --test --test-concurrency=2 tests/modules/audit/*.test.mjs
 ```
 
 目前仍需 Supervisor 依協作指南 §0.7 在本卡補列上文八個路徑。35 項寫入範圍缺少三個載入與授權入口以及五份有效文件。未改寫範圍外檔案，亦未刪除仍在使用的提案。無 PR、候選、獨審、CI checkout 或合併 SHA。尚未完成 W01–W04 接回。
+
+## 租戶政策、最小授權與重啟後的原件
+
+本輪接續 `9a920e0fe269c9650e567c7f7c449902ca09ee84`，共用基準 `999f4673c4aa79466354d2403329f5d7c20df850`。fetch 後 dev 到 `74193271ac02e968a9fdd27d3146c83d98e98bd5`，沒有稽核或資料庫差異。0007 的 checksum 未變。下列測試使用 Python 3.12.3、pytest 9.2.0 和單使用者 PostgreSQL 16.2。最後的程式及測試提交為 `06ca968bb1f867d6208edc8d27acaf61404a6623`，其後只補本頁。各命令包含重複案例，數量不相加。
+
+| 觸發情境與依據 | 前後結果與命令 | 驗證邊界 |
+| --- | --- | --- |
+| [AUDIT_SCHEMA_SQL](../../../database/tools/verify_database.py) 原只核對政策名稱和非空條件，無法識別 USING、WITH CHECK、適用角色或額外政策造成的異常 | [test_verifier_detects_tenant_policy_drift](test_ux5_audit_migration.py) 在正式結構改動 sample 的單一條件。僅加反例的 `a0db75d69661dc97e76dc07325495dcf8fcd7918` 跑 M 為 4 敗，exit 1。修正後 `74d627adfc63fbe3144eecb31bd4234a84f14dea` 跑 N 含空庫正例 5 過，exit 0 | 對八表逐一檢查 FORCE、唯一政策、全部命令與角色，以及讀寫均按 core.current_tenant_id() 篩選。比對的是 PostgreSQL 還原的政策運算式，實際跨租戶讀寫另驗。 |
+| 正式授權下 M14 無權改刪歷史，非 M14 不得取用計畫 | 06ca968b 跑 O 為 2 過，exit 0。test_numbered_grants_reject_unauthorized_statements 只載入編號檔，重用 pg_temp.reject 逐案要求 42501。M14 對八表 DELETE、TRUNCATE 和七表 UPDATE 均拒絕，M10、一般稽核及 AML 稽核角色對 plan 的讀寫均拒絕，共 29 項 | 單使用者引擎 SET ROLE 下的語句授權。未補 GRANT，未以 42501 充當 owner 的 23514 不可變觸發器證據，亦不計為一般登入的 RLS 通過。 |
+| 只看 HTTP 內嵌快照無法核對各原件物件 | `e465074836fda8779e92c17428c4f4b7d1b32cb3` 的 [check_archived_originals](test_ux5_audit_migration.py) 以 [PostgresRepository.transaction](../../../apps/api/src/modules/audit/postgres_repository.py) 連結擷取、排名、樣本與物件，依序核對計畫第 3、4 版、事件與物件版本、長度、摘要、原件內容及調閱回應。P 在此版 exit 0 | P 只在空庫驗 SQL、權限及 search_path。兩筆原件與同鍵重播仍待 test_reinstall_refused_with_committed_receipt_and_originals 在授權 runner 執行。 |
+| 舊入口與收據 | D 於 9a920e0f 仍 1 敗，exit 1。E 於 e4650748 為 37 過、1 敗、4 略，exit 1。06ca968b 重跑 E 為 **38 過、1 敗、4 略**，exit 1。唯一失敗仍為 test_offline_constraints 重複建立 internal_audit，稽核三項與法遵一項 hosted 案略過，收據 targeted / observed。 | Q 於 06ca968b 收集 232 項，exit 0，含兩個 DEV-16 鍵及新增重啟案。收集不計通過。 |
+| 其他回歸 | e4650748 重跑 C、F 全部 exit 0。離線資料庫 52 項斷言、outbox、UC-18、UC-20 中繼資料、110 表 1473 欄重建無差異、SQL 11 檔、文件、契約與公開庫檢查通過 | 06ca968b 再驗 pyflakes、git diff --check 及 0001–0006 無變更，exit 0。API、事件、UI 與外部提供者未改，本輪未重跑 K、L 或瀏覽器。 |
+
+```bash
+export PYTHONPATH=.:apps/api/src
+# M
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short tests/modules/audit/test_ux5_audit_migration.py::test_verifier_detects_tenant_policy_drift
+# N
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short tests/modules/audit/test_ux5_audit_migration.py::{test_numbered_install_supports_repository,test_verifier_detects_tenant_policy_drift}
+# O
+python3 -m pytest -q -p no:cacheprovider -rs --tb=short tests/modules/audit/test_ux5_audit_migration.py::{test_numbered_install_supports_repository,test_numbered_grants_reject_unauthorized_statements}
+# P
+PYTHONPATH=.:apps/api/src python3 - <<'PY'
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from database.tools.verify_database import AUDIT_SCHEMA_SQL, numbered_migrations
+from tests.modules.audit.test_ux5_audit_migration import offline, check_archived_originals
+query, = (s for s in check_archived_originals.__code__.co_consts
+          if isinstance(s, str) and "FROM internal_audit.sample_capture" in s)
+query = query.replace("%s", "$1", 1).replace("%s", "$2", 1)
+with TemporaryDirectory() as tmp:
+    run = offline.__wrapped__(Path(tmp))
+    run(*(p.read_text() for p in numbered_migrations()),
+        "SET search_path = pg_catalog, core;", AUDIT_SCHEMA_SQL,
+        "SET ROLE longhao_m14; SET search_path = pg_catalog;",
+        "PREPARE originals(uuid, uuid) AS " + query + ";",
+        "EXECUTE originals(gen_random_uuid(), gen_random_uuid());")
+    print("PASS policy metadata with core on path, M14 archive query on empty 0007")
+PY
+# Q
+python3 -m pytest -q -p no:cacheprovider --collect-only tests/modules/audit/
+```
+
+寫入範圍仍為 35 項。上文「入口衝突與回歸紀錄」列出的八檔須由 Supervisor 依 §0.7 補列，才能同步刪除提案與測試內的額外 GRANT、改用正式編號清單並維持文件連結。無 PR 或候選，Antigravity 獨審、同候選 CI checkout、DEV-16 唯一 hosted 收據、合併 SHA 及 W01–W04 接回仍待驗。
