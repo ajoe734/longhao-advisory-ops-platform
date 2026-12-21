@@ -251,3 +251,134 @@ test("existing draft → verification → submission → independent approval, o
   }
   assert.equal(keys.size, 3);
 });
+
+test("no usable identity, no finance role or invalid case ID never preload evidence", async t => {
+  const ui = await mount(t);
+  for (const identity of [null, { ...ui.maker, enabled: false }, { ...ui.maker, actor_type: "service" },
+    { ...ui.maker, roles: ["platform_admin"] }, { ...ui.maker, tenant_id: "" }]) {
+    await ui.render("maker", ui.id, identity);
+    assert.match(ui.text(), /無權查閱/);
+    assert.equal(ui.main.querySelector("button,input"), null);
+  }
+  await ui.render("maker", "../" + ui.id);
+  assert.match(ui.text(), /有效的應付案件/);
+  assert.equal(ui.calls.length, 0);
+  await ui.render("checker");
+  assert.match(ui.text(), /僅原製單人/);
+  assert.ok(!ui.button(verify));
+  assert.deepEqual(ui.trace(), ["checker GET 200 draft 1 1 1 1 1"]);
+});
+
+test("invalid UUID, unsafe or fractional revisions and cancelled confirmation send nothing", async t => {
+  const ui = await mount(t);
+  await ui.render();
+  for (const change of [{ acceptance_id: "" }, { acceptance_id: "not-an-id" }, { voucher_version: "6" },
+    { acceptance_version: "1.1" }, { voucher_version: "9007199254740993" }, { acceptance_version: 0 }]) {
+    await ui.fill({ ...ui.proof, ...change });
+    await ui.click(verify);
+    const invalid = ui.main.querySelector('[aria-invalid="true"]');
+    assert.ok(document.getElementById(invalid.getAttribute("aria-describedby")));
+    await ui.click(ui.main.querySelector('[data-state="invalid"] button').textContent);
+    assert.equal(document.activeElement, invalid);
+  }
+  assert.equal(ui.confirms.length, 0);
+  window.confirm = () => false;
+  await ui.fill();
+  await ui.click(verify);
+  assert.deepEqual(ui.trace(), ["maker GET 200 draft 1 1 1 1 1"]);
+});
+
+for (const [source, start, action, message, expected] of [
+  ["missing", 1, verify, /查無驗收/, "maker POST/verification 404 draft 1 1 1 1 1"],
+  ["noPolicy", 2, submit, /缺少核決或稅務政策/, "maker POST/submission 409 verified 2 1 2 2 2"],
+  ["offline", 3, approve, /原件來源暫時失聯/, "checker POST/approval 503 submitted 3 1 3 3 3"],
+  ["policy2", 3, approve, /政策已變更/, "checker POST/approval 412 submitted 3 1 3 3 3"],
+  ["acceptance3", 3, approve, /驗收已變更/, "checker POST/approval 412 submitted 3 1 3 3 3"],
+]) {
+  test(source + " blocks the transition without retry or state effects", async t => {
+    const ui = await mount(t, { start });
+    const who = start === 3 ? "checker" : "maker";
+    await ui.render(who);
+    if (start === 1) await ui.fill();
+    await rpc({ source });
+    await ui.click(action);
+    assert.match(ui.text(), message);
+    assert.ok(!ui.button(action));
+    const initial = who + " GET 200 " + expected.split(" ").slice(3).join(" ");
+    assert.deepEqual(ui.trace(), [initial, expected]);
+    await ui.click(query);
+    assert.deepEqual(ui.trace(), [initial, expected, initial]);
+    if (expected.includes("412")) {
+      await ui.click("比較差異");
+      assert.ok(!ui.button(approve));
+      assert.match(ui.text(), /製單人重新核對/);
+    }
+    if (source === "offline") {
+      await rpc({ source: "online" });
+      await ui.click(approve);
+      assert.deepEqual(ui.trace().slice(3), ["checker POST/approval 200 approved 4 1 4 4 4", "checker GET 200 approved 4 1 4 4 4"]);
+    }
+  });
+}
+
+for (const [blocked, message] of [["budget_cleared", /預算未通過/], ["account_verified", /帳戶未核實/]]) {
+  test(blocked + " leaves verification available without a submission override", async t => {
+    const ui = await mount(t, { blocked, start: 2 });
+    await ui.render();
+    assert.match(ui.text(), message);
+    assert.ok(!ui.button(submit));
+    await ui.click("補件重新核對");
+    assert.equal(ui.main.querySelectorAll("input").length, 3);
+    await ui.click("取消補件");
+    assert.deepEqual(ui.trace(), ["maker GET 200 verified 2 1 2 2 2"]);
+  });
+}
+
+test("stale aggregate never switches the If-Match to the competing version", async t => {
+  const ui = await mount(t);
+  await ui.render();
+  await ui.fill();
+  const other = await rpc({ compete: 1 });
+  assert.deepEqual(other.counts, [1, 2, 2, 2]);
+  await ui.click(verify);
+  assert.match(ui.text(), /應付案件已變版/);
+  assert.equal(ui.posts()[0].headers["if-match"], '"1"');
+  await ui.click(query);
+  assert.match(ui.text(), /您看的版本 第 1 版.*目前版本 第 2 版/);
+  assert.ok(!ui.button(submit));
+  await ui.click("比較差異");
+  assert.ok(ui.button(submit));
+  assert.deepEqual(ui.trace(), ["maker GET 200 draft 1 1 1 1 1", "maker POST/verification 412 verified 2 1 2 2 2",
+    "maker GET 200 verified 2 1 2 2 2"]);
+});
+
+test("reverify the revised original explicitly, cancel submission and retain the old review and policies", async t => {
+  const ui = await mount(t, { start: 3 });
+  await ui.render("checker");
+  await rpc({ source: "voucher8" });
+  await ui.click(approve);
+  assert.match(ui.text(), /憑證已變更/);
+  await ui.render();
+  await ui.click("補件重新核對");
+  const newer = { ...ui.proof, voucher_version: 8, acceptance_version: 3 };
+  await ui.fill(newer);
+  await ui.click(verify);
+  assert.deepEqual(JSON.parse(ui.posts()[1].body), newer);
+  assert.match(ui.confirms[1], /v8.*v3.*撤銷既有送核/s);
+  assert.match(ui.text(), /已核對.*v8.*驗收.*v3.*尚未送核/);
+  assert.match(ui.main.querySelector("details").textContent, /第 1 版.*草稿.*第 3 版.*待異人覆核.*v7.*v2.*trial-1.*tax-1/);
+  await rpc({ source: "policy2" });
+  await ui.click(submit);
+  await ui.render("checker");
+  await ui.click(query);
+  await ui.click("比較差異");
+  await ui.click(approve);
+  assert.match(ui.text(), /已核准.*trial-2.*trial-1/);
+  assert.deepEqual(ui.trace(), [
+    "checker GET 200 submitted 3 1 3 3 3", "checker POST/approval 412 submitted 3 1 3 3 3",
+    "maker GET 200 submitted 3 1 3 3 3", "maker POST/verification 200 verified 4 1 4 4 4",
+    "maker GET 200 verified 4 1 4 4 4", "maker POST/submission 200 submitted 5 1 5 5 5",
+    "maker GET 200 submitted 5 1 5 5 5", "checker GET 200 submitted 5 1 5 5 5",
+    "checker POST/approval 200 approved 6 1 6 6 6", "checker GET 200 approved 6 1 6 6 6",
+  ]);
+});
