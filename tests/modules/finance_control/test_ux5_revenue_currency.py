@@ -81,10 +81,10 @@ def _only_denial(before, after, seed, response, operation, actor):
     assert replace(after, audit_events=after.audit_events[:-1]) == before
 
 
-def _approve(seed, run, *, expect=200, etag=None):
+def _review(seed, run, *, decision="approve", expect=200, etag=None):
     return seed.call("finance-checker", "POST", f"{RUNS}/{run.body['id']}/approval", {
-        "decision": "approve", "calculation_manifest_sha256": run.body["calculation_manifest_sha256"],
-        "reason_code": "schedule_reconciled", "review_evidence_id": seed.asset("synthetic review").asset_id,
+        "decision": decision, "calculation_manifest_sha256": run.body["calculation_manifest_sha256"],
+        "reason_code": "schedule_review", "review_evidence_id": seed.asset("synthetic review").asset_id,
     }, etag=etag or run.etag, expect=(expect,))
 
 
@@ -119,7 +119,7 @@ def test_single_currency_posts_only_reviewed_schedules_once(finance, currency):
     seed.call("finance-checker", "POST", RUNS, PERIOD, expect=(403,))
     trial = seed.call("finance-operator", "POST", RUNS, {**PERIOD, "dry_run": True}, expect=(202,))
     assert trial.body["state"] == "calculated"
-    assert _approve(seed, trial, expect=409).body["code"] == "dry_run_cannot_be_approved"
+    assert _review(seed, trial, expect=409).body["code"] == "dry_run_cannot_be_approved"
     headers = {"Idempotency-Key": str(uuid4())}
     run = seed.call("finance-operator", "POST", RUNS, PERIOD, headers=headers, expect=(202,))
     assert run.body["state"] == "review_pending"
@@ -137,15 +137,18 @@ def test_single_currency_posts_only_reviewed_schedules_once(finance, currency):
     late = repo.snapshot()
     assert seed.call("finance-operator", "POST", RUNS, PERIOD, headers=headers, expect=(202,)).body == run.body
     assert repo.snapshot() == late
+    assert seed.call("finance-operator", "POST", RUNS, PERIOD, expect=(202,)).body == run.body
+    reused = repo.snapshot()
+    assert len(reused.revenue_runs) == len(reused.revenue_run_key_index) == 2
     conflict = seed.call("finance-operator", "POST", RUNS, {**PERIOD, "cutoff_at": "2026-02-02T00:00:00Z"},
                          expect=(409,))
     assert conflict.body["code"] == "revenue_run_mixed_currency"
-    _only_denial(late, repo.snapshot(), seed, conflict, "run_revenue_recognition", "finance-operator")
+    _only_denial(reused, repo.snapshot(), seed, conflict, "run_revenue_recognition", "finance-operator")
     path = f"{RUNS}/{run.body['id']}"
     review = seed.call("finance-checker", "GET", path)
     assert review.body["calculation_manifest_sha256"] == run.body["calculation_manifest_sha256"]
-    assert _approve(seed, review, expect=412, etag='"2"').body["code"] == "stale_version"
-    posted = _approve(seed, review)
+    assert _review(seed, review, expect=412, etag='"2"').body["code"] == "stale_version"
+    posted = _review(seed, review)
     assert posted.body["state"] == "posted" and posted.body["version"] == 2
     assert seed.call("finance-checker", "GET", path).body == posted.body
     state = repo.snapshot()
@@ -175,10 +178,10 @@ def test_denied_key_recovers_after_posting_one_period(finance):
     assert denied.body["code"] == "revenue_run_mixed_currency"
     january = seed.call("finance-operator", "POST", RUNS, PERIOD, expect=(202,))
     assert january.body["recognized_untaxed_total"] == money("1000", "TWD")
-    assert _approve(seed, january).body["state"] == "posted"
+    assert _review(seed, january).body["state"] == "posted"
     remaining = seed.call("finance-operator", "POST", RUNS, combined, headers=headers, expect=(202,))
     assert remaining.body["recognized_untaxed_total"] == money("1000", "USD")
-    assert _approve(seed, remaining).body["state"] == "posted"
+    assert _review(seed, remaining).body["state"] == "posted"
     state = repo.snapshot()
     assert len(state.revenue_runs) == len(state.revenue_recognitions) == len(state.journals) == 2
     assert {j.currency for j in state.journals.values()} == {"TWD", "USD"}
@@ -216,9 +219,14 @@ def test_existing_mixed_batch_cannot_be_resubmitted_or_posted(finance, operation
         result = seed.call(actor, "POST", RUNS, PERIOD, expect=(409,))
     else:
         actor = "finance-checker"
-        result = _approve(seed, pending, expect=409)
+        result = _review(seed, pending, expect=409)
     assert result.body["code"] == "revenue_run_mixed_currency"
     _only_denial(before, repo.snapshot(), seed, result, operation, actor)
+    current = seed.call("finance-checker", "GET", f"{RUNS}/{pending.body['id']}")
+    assert current.body["state"] == "review_pending" and current.etag == pending.etag
+    assert _review(seed, current, decision="reject").body["state"] == "failed"
+    state = repo.snapshot()
+    assert not state.journals and not state.revenue_recognitions and state.outbox == before.outbox
 
 
 def _hold_unearned_line(seed, invoice, payment_id):
@@ -246,7 +254,7 @@ def test_refund_holds_filter_before_currency_check_and_block_stale_approval(fina
     pending = seed.call("finance-operator", "POST", RUNS, PERIOD, expect=(202,))
     _hold_unearned_line(seed, twd, payment)
     before = repo.snapshot()
-    stale = _approve(seed, pending, expect=409)
+    stale = _review(seed, pending, expect=409)
     assert stale.body["code"] == "revenue_refund_balance_stale"
     _only_denial(before, repo.snapshot(), seed, stale, "approve_revenue_run", "finance-checker")
 
@@ -263,3 +271,21 @@ def test_refund_holds_filter_before_currency_check_and_block_stale_approval(fina
     assert state.service_schedules[seed.world.tenant_id, included].invoice_id == usd["id"]
     assert state.service_schedules[seed.world.tenant_id, excluded].invoice_id == twd["id"]
     assert not state.revenue_recognitions and not state.journals
+
+
+def test_posting_respects_reserved_future_period(finance):
+    seed, repo = finance
+    invoice, payment = _pay(seed, "USD", JAN, FEB)
+    _hold_unearned_line(seed, invoice, payment)
+    january = seed.call("finance-operator", "POST", RUNS, PERIOD, expect=(202,))
+    assert january.body["deferred_remaining"] == money("0", "USD")
+    assert _review(seed, january).body["state"] == "posted"
+    february = seed.call("finance-operator", "POST", RUNS, {
+        **PERIOD, "period_start": FEB[0], "period_end": FEB[1], "cutoff_at": "2026-03-01T00:00:00Z",
+    }, expect=(202,))
+    assert february.body["entry_count"] == 0 and february.body["exception_count"] == 1
+    assert _review(seed, february, expect=409).body["code"] == "run_has_unresolved_exceptions"
+    state = repo.snapshot()
+    row, = state.revenue_recognitions.values()
+    assert row.run_id == january.body["id"] and row.untaxed_amount == 1000 and row.currency == "USD"
+    assert len(state.journals) == 1
