@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 
+from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import SERVICE_CODE, publish_research
 from longhao_platform.types import utc_now
 from modules.compliance.gate import CAPABILITIES, CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION, SERVICE_ACTIVATION
@@ -27,6 +28,7 @@ class SyntheticCommonAuthority:
     """Fixture for the missing M07 projection, never a replacement eligibility resolver."""
 
     def __init__(self, world, version):
+        self.key = world.tenant_id, version.id
         self.grant = CommonReportGrant(
             tenant_id=world.tenant_id, report_version_id=version.id, signature_id=version.signature_id,
             bundle_manifest_sha256=version.bundle_manifest_sha256, content_sha256=version.report_content_sha256,
@@ -38,7 +40,7 @@ class SyntheticCommonAuthority:
         )
 
     def current(self, tenant_id, report_version_id):
-        return self.grant
+        return self.grant if (tenant_id, report_version_id) == self.key else None
 
 
 @pytest.fixture
@@ -279,3 +281,46 @@ def test_private_portfolio_and_supplement_only_for_current_owner(tenant, monkeyp
     _denied(seed, version.id, "member-b")
     assert seed.call("member-b", "GET", "/member/feed").body["items"] == []
     assert _version(seed, version.id) == version
+
+
+def test_correction_keeps_exact_history_and_requires_its_own_grant(members, monkeypatch):
+    seed, _ = members
+    original = publish_research(seed)
+    version = _version(seed, original["report_version_id"])
+    _install(seed, version, monkeypatch)
+    _read(seed, version, "member-b")
+
+    # A new external source ID on the same instrument. Both versions go
+    # through real M07 reviews, signature callbacks and publication workers.
+    make_ref = synthetic_seed._pantheon_ref
+
+    def revised_ref(external_id, *args, **kwargs):
+        return make_ref(f"{external_id}-revision", *args, **kwargs)
+
+    with patch.object(synthetic_seed, "_pantheon_ref", revised_ref):
+        replacement = publish_research(seed, title="合成更正研究")
+    new_version = _version(seed, replacement["report_version_id"])
+    assert new_version.id != version.id and new_version.signature_id != version.signature_id
+    assert new_version.report_content_sha256 != version.report_content_sha256
+    _denied(seed, new_version.id, "member-b")
+    path = f"/publications/{original['publication_id']}"
+    current = seed.call("analyst", "GET", path)
+    body = {
+        "replacement_publication_id": replacement["publication_id"],
+        "replacement_report_version_id": new_version.id, "reason_code": "synthetic_correction",
+    }
+    with patch.object(seed.world, "tick"):
+        linked = seed.call("analyst-reviewer", "POST", path + "/correction-links", body, etag=current.etag)
+        assert linked.body["state"] == "corrected"
+        _denied(seed, version.id, "member-b")
+    seed.world.tick()
+    _install(seed, new_version, monkeypatch)
+    _read(seed, new_version, "member-b")
+    _denied(seed, version.id)
+    _denied(seed, version.id, "member-b")
+    assert _version(seed, version.id) == version
+    feed = seed.call("member-a", "GET", "/member/feed").body["items"]
+    history, = [row for row in feed if row["publication_id"] == original["publication_id"]]
+    assert history["report_version_ids"] == [version.id] and history["state"] == "corrected"
+    assert history["correction_publication_id"] == replacement["publication_id"]
+    assert seed.call("member-b", "GET", "/member/feed").body["items"] == []
