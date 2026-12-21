@@ -1,16 +1,25 @@
-"""UC-20 numbered migrations only. Offline checks never claim runtime RLS."""
+"""UC-20 migration safety. Runtime authorization needs the hosted cluster."""
 import json
 import os
 import re
 import subprocess
+import sys
+from uuid import UUID
 
+import psycopg
 import pytest
+from psycopg import sql
 
 from database.tools.verify_database import AUDIT_SCHEMA_SQL, ROOT, numbered_migrations
+from modules.audit.postgres_repository import snapshot_id
+from qa.test_ux_v4_audit import REVIEWER, get, post
+from tests.modules.audit import test_ux5_persistence_recovery as recovery
+from tests.modules.audit.test_ux5_population_lock import ORIGINALS, TENANT, Source
 from tests.modules.audit.verify_population_schema import binaries
 
 BASELINE = [path for path in numbered_migrations() if path.name[:4] <= "0006"]
 MIGRATION, = (path for path in numbered_migrations() if path.name.startswith("0007_"))
+cluster = recovery.cluster
 
 
 @pytest.fixture
@@ -121,3 +130,75 @@ def test_verifier_detects_missing_runtime_privilege(offline):
     offline(*(path.read_text() for path in numbered_migrations()))
     offline("REVOKE INSERT ON internal_audit.sample_lock FROM longhao_m14;",
             AUDIT_SCHEMA_SQL, refusal="unexpected UC-20 grants on internal_audit.sample_lock")
+
+
+def check_runtime_access(root, tables):
+    # Use the same unprivileged login as the HTTP repository. Each write reuses
+    # a valid committed row so that a duplicate-key error cannot pass for RLS.
+    with psycopg.connect(host=root, user="audit_test", dbname="postgres") as app:
+        app.execute("SET LOCAL ROLE longhao_m14")
+        for table in tables:
+            name = sql.Identifier("internal_audit", table)
+            read = sql.SQL("SELECT to_jsonb(t) FROM {} t").format(name)
+            app.execute("SELECT set_config('app.tenant_id',%s,true)", (TENANT,))
+            row, = app.execute(read).fetchone()
+            assert app.execute("SELECT row_security_active(%s::regclass)", ("internal_audit." + table,)).fetchone()[0]
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), app.transaction():
+                app.execute(sql.SQL("DELETE FROM {}").format(name))
+            if table != "plan":
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), app.transaction():
+                    app.execute(sql.SQL("UPDATE {} SET plan_id=plan_id").format(name))
+            app.execute("SELECT set_config('app.tenant_id',%s,true)", (str(UUID(int=93)),))
+            assert not app.execute(read).fetchall()
+            with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"), app.transaction():
+                app.execute(sql.SQL("INSERT INTO {0} SELECT * FROM jsonb_populate_record(NULL::{0}, %s)")
+                            .format(name), (json.dumps(row),))
+            app.execute("SET LOCAL app.tenant_id = ''")
+            assert not app.execute(read).fetchall()
+
+
+def test_reinstall_refused_with_committed_receipt_and_originals(cluster):
+    root, db = cluster
+    db.execute(AUDIT_SCHEMA_SQL)
+    saved = json.loads(subprocess.check_output([
+        sys.executable, "-m", recovery.__name__, root, "write",
+    ], text=True))
+    tables = [name for name, in db.execute("""
+        SELECT relname FROM pg_class WHERE relnamespace='internal_audit'::regnamespace AND relkind='r'
+    """)]
+    assert len(tables) == 8
+    check_runtime_access(root, tables)
+
+    def history():
+        relations = [("internal_audit", table) for table in tables]
+        relations += [("core", table) for table in ("object_asset", "idempotency_record", "outbox", "audit_event")]
+        return {key: db.execute(sql.SQL("SELECT to_jsonb(t) FROM {} t ORDER BY 1")
+                                .format(sql.Identifier(*key))).fetchall() for key in relations}
+
+    before = history()
+    with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match="clean 0006"):
+        db.execute(MIGRATION.read_text())
+    db.execute("ROLLBACK")
+    path = "/plans/" + saved["id"]
+    key, receipt = db.execute("""
+        SELECT idempotency_key,redacted_response FROM core.idempotency_record
+        WHERE redacted_response->>'version'='5'
+    """).fetchone()
+    assert receipt["plan_id"] == saved["id"]
+    assert db.execute("SELECT object_version FROM core.object_asset WHERE tenant_id=%s AND id=%s",
+                      (TENANT, snapshot_id(UUID(saved["id"]), 5))).fetchone() == ("1",)
+    source = Source()
+    with recovery.platform(root, source) as restarted:
+        assert recovery.success(get(restarted, path)) == saved
+        replay = post(restarted, path + "/evidence-pack", {"note": "合成封包"}, version=4, key=key)
+        assert recovery.success(replay)["version"] == 5 and replay.headers["Idempotency-Replayed"] == "true"
+        assert replay.json()["evidence_pack"] == saved["evidence_pack"]
+        assert replay.json()["samples"] == saved["samples"]
+        # A later provider revision must not replace either archived original.
+        for row in source.rows:
+            row["after_sha256"] = "b" * 64
+        for sample, original in zip(saved["samples"], reversed(ORIGINALS[::2]), strict=True):
+            evidence = recovery.success(get(restarted, path + "/samples/" + sample["id"] + "/evidence", REVIEWER))
+            assert evidence == {**original, "captured_at": sample["captured_at"],
+                                "source_sha256": sample["source_sha256"]}
+    assert history() == before
