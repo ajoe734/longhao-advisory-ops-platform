@@ -612,6 +612,52 @@ def apply_aml_catalog(tables):
                 t["constraints"].append(render(part))
 
 
+def apply_compliance_catalog(tables):
+    """Read the numbered DDL. UC-18 uses aggregate versions instead of a row id."""
+    from pglast import ast, parse_sql
+    from pglast.stream import RawStream
+
+    descriptions = {
+        "tenant_id": "組織隔離鍵",
+        "aggregate_type": "素材或制度看板",
+        "aggregate_id": "素材識別碼，制度看板使用租戶識別碼",
+        "version": "內部聚合版號，制度看板公開版號再加一",
+        "ordinal": "資料庫產生的排序值，素材清單依首版排序，允許跳號",
+        "state": "當版領域狀態與歷史，含操作人及素材證據",
+        "projection": "僅原回應中額外的投影欄位，不能授予目前權限",
+        "receipt_id": "同租戶原命令收據，含正規化請求指紋",
+        "audit_id": "同租戶成功稽核紀錄",
+        "event_id": "同租戶 outbox 事件識別碼",
+    }
+    statements = [entry.stmt for entry in parse_sql((ROOT/"migrations/0006_compliance.sql").read_text())]
+    table, = (s for s in statements if isinstance(s, ast.CreateStmt))
+    name = f"{table.relation.schemaname}.{table.relation.relname}"
+    t = dict(name=name, module="M14", purpose="素材及制度命令的逐版狀態、原回應與提交證據",
+             retention="audit", immutable=True, columns=[], checks=[], uniques=[], constraints=[],
+             indexes=[RawStream()(s) for s in statements if isinstance(s, ast.IndexStmt)])
+    for part in table.tableElts:
+        if isinstance(part, ast.ColumnDef):
+            rules = [RawStream()(rule) for rule in part.constraints or ()]
+            t["checks"].extend(rule for rule in rules if rule.startswith("CHECK "))
+            desc = descriptions[part.colname]
+            identity = "GENERATED ALWAYS AS IDENTITY" in rules
+            if identity:
+                desc += "（GENERATED ALWAYS AS IDENTITY）"
+            col = c(part.colname, RawStream()(part.typeName), desc, identity or "NOT NULL" in rules,
+                    classification="personal" if part.colname in ("state", "projection") else "internal")
+            for rule in part.constraints or ():
+                if rule.contype.name == "CONSTR_FOREIGN":
+                    col["references"] = f"{rule.pktable.schemaname}.{rule.pktable.relname}"
+            t["columns"].append(col)
+        elif part.contype.name == "CONSTR_UNIQUE":
+            t["uniques"].append([key.sval for key in part.keys[1:]])
+        elif part.contype.name == "CONSTR_CHECK":
+            t["checks"].append(RawStream()(part))
+        else:
+            t["constraints"].append(RawStream()(part))
+    tables.append(t)
+
+
 def generate():
     from copy import deepcopy
     schemas = list(dict.fromkeys(t["name"].split(".")[0] for t in TABLES))
@@ -674,8 +720,9 @@ END $$;
         raise RuntimeError("Frozen 0002_isolation_indexes differs from baseline")
     tables = deepcopy(TABLES)
     apply_aml_catalog(tables)
-    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.1.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
-    md=["# 資料字典\n\n版本 1.1.0。由 `tools/build_schema.py` 生成，包含 0001–0005，受限缺件見 `aml.history_gap`。\n\n"
+    apply_compliance_catalog(tables)
+    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.2.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
+    md=["# 資料字典\n\n版本 1.2.0。由 `tools/build_schema.py` 生成，包含 0001–0006，受限缺件見 `aml.history_gap`。\n\n"
         "除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。\n\n"
         "保存類型是 `core.retention_policy.policy_code` 的分類，不是自動套用的天數。政策未核准／起算事件未發生／legal hold 未解除時禁止刪除。\n\n"]
     for t in tables:

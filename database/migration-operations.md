@@ -59,3 +59,30 @@ HAVING count(*)<>max(version) OR count(*)<>count(DISTINCT version);
 
 5. 每租戶的 M04 新稽核鏈自 0005 第一筆 repository 寫入開始，首筆 prior_hash 為 NULL。依 audit_link.position 核對 core.audit_event 的 id、摘要及前筆摘要，舊獨立摘要原樣保留。M04 無 core.audit_event SELECT。由授權稽核端另行驗證及封存。不得以鏈重建缺失原件。
 6. 失敗先 ROLLBACK，排除鎖或資料衝突後從 0004 重試。提交後不可單獨切回舊寫入程式，它不會寫入新查核欄位與稽核鏈。停寫並優先前向修補。必要時依第 3 節隔離還原，核對意圖、原回執、物件、冪等、audit/outbox 及中斷後增量，逐筆查原提交再切換。禁止因恢復重送。物件預寫後的孤件另對帳，保全期間不清除。
+
+## 8. UC-18 0006
+
+1. 停下 UC-18 寫入，依第 2 節取得互斥鎖。備份資料庫及引用的物件版本，核對 0001–0005 的歷史與 checksum。若已登錄 0006 且 checksum 相符，由 runner 跳過。若歷史不全或 checksum 不符，停止升級。新建空庫依序套用正式編號檔案，乾淨 0005 庫只需執行 [0006](migrations/0006_compliance.sql)。
+2. 升級前確認下方首欄存在、次欄為 NULL。0006 會拒絕缺少 0005 標記或已有 compliance schema 的環境，SQLSTATE 55000。即使只有空 schema、v4 資料表或 DEV-12 提案也停止。保留原 namespace、收據、稽核、事件及附件，交資料 steward 逐租戶盤點來源、筆數、聚合版次和唯一鍵。不得刪表、改名避開檢查、從最新狀態猜測歷史或標記已遷移。本版不提供資料轉換。
+
+```sql
+SELECT to_regclass('aml.audit_link'), to_regnamespace('compliance');
+```
+
+3. 0006 在一個交易建立空的 append-only 版本表與首版排序索引。三個同租戶外鍵會在 core.idempotency_record、core.audit_event、core.outbox 取得 SHARE ROW EXCLUSIVE 鎖，可能阻塞其他模組寫入。預留共用維護窗，先以等量合成資料量測等待、WAL 和複寫延遲。lock_timeout 5 秒限制單次等鎖，statement_timeout 120 秒限制單一敘述。總持鎖時間由 runner 在維護窗截止時取消並回滾。沒有全表歷史回填。
+4. 提交後先核對既有 core 證據與升級前一致，首筆新命令前新表應為空。核對 FORCE RLS、不可變 trigger、M14 的 USAGE 與 SELECT、INSERT 及其他模組無權存取。一般應用帳號不可具備 DDL、BYPASSRLS、稽核整表讀取或修改命令版本的權限。以下檢查由受控 migration principal 執行，最後一項須回傳 true。
+
+```sql
+SELECT relrowsecurity, relforcerowsecurity FROM pg_class
+WHERE oid='compliance.command_revision'::regclass;
+SELECT tgname,tgenabled FROM pg_trigger
+WHERE tgrelid='compliance.command_revision'::regclass AND NOT tgisinternal;
+SELECT grantee,privilege_type FROM information_schema.table_privileges
+WHERE table_schema='compliance' AND table_name='command_revision' AND grantee <> current_user;
+BEGIN;
+SET LOCAL ROLE longhao_m14;
+SELECT row_security_active('compliance.command_revision');
+ROLLBACK;
+```
+
+5. 在隔離庫照[恢復驗證](../tests/modules/compliance/ux5-compliance-migration.md)確認同鍵查原、重播、撤權及跨租戶拒絕。正式接線沿用 DEV-12 repository 及交易內稽核鏈，合成附件只可用於測試。舊版虛擬資料不自動匯入。未提交時先 ROLLBACK，核清原因後從乾淨 0005 重試。提交後停寫並保留所有證據，優先前向修補。需要還原時依第 3 節在隔離庫核對每個租戶及聚合版號、原收據指紋、事件與稽核唯一關聯、備份後增量及附件版本。未確認的命令先查原，禁止切回空白記憶體、自動重送或重播外部副作用。

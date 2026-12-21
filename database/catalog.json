@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1.0",
+  "schema_version": "1.2.0",
   "dialect": "PostgreSQL 16+",
   "tables": [
     {
@@ -13128,6 +13128,123 @@
       "constraints": [
         "PRIMARY KEY (tenant_id, id)",
         "FOREIGN KEY (tenant_id, id) REFERENCES core.audit_event (tenant_id, id)"
+      ]
+    },
+    {
+      "name": "compliance.command_revision",
+      "module": "M14",
+      "purpose": "素材及制度命令的逐版狀態、原回應與提交證據",
+      "retention": "audit",
+      "immutable": true,
+      "columns": [
+        {
+          "name": "tenant_id",
+          "sql_type": "uuid",
+          "description": "組織隔離鍵",
+          "required": true,
+          "default": null,
+          "classification": "internal",
+          "references": "core.tenant"
+        },
+        {
+          "name": "aggregate_type",
+          "sql_type": "text",
+          "description": "素材或制度看板",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "aggregate_id",
+          "sql_type": "uuid",
+          "description": "素材識別碼，制度看板使用租戶識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "version",
+          "sql_type": "integer",
+          "description": "內部聚合版號，制度看板公開版號再加一",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "ordinal",
+          "sql_type": "bigint",
+          "description": "資料庫產生的排序值，素材清單依首版排序，允許跳號（GENERATED ALWAYS AS IDENTITY）",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "state",
+          "sql_type": "jsonb",
+          "description": "當版領域狀態與歷史，含操作人及素材證據",
+          "required": true,
+          "default": null,
+          "classification": "personal"
+        },
+        {
+          "name": "projection",
+          "sql_type": "jsonb",
+          "description": "僅原回應中額外的投影欄位，不能授予目前權限",
+          "required": true,
+          "default": null,
+          "classification": "personal"
+        },
+        {
+          "name": "receipt_id",
+          "sql_type": "uuid",
+          "description": "同租戶原命令收據，含正規化請求指紋",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "audit_id",
+          "sql_type": "uuid",
+          "description": "同租戶成功稽核紀錄",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        },
+        {
+          "name": "event_id",
+          "sql_type": "uuid",
+          "description": "同租戶 outbox 事件識別碼",
+          "required": true,
+          "default": null,
+          "classification": "internal"
+        }
+      ],
+      "checks": [
+        "CHECK (aggregate_type IN ('compliance_material', 'compliance_policy'))",
+        "CHECK (version > 0)",
+        "CHECK (jsonb_typeof(state) = 'object')",
+        "CHECK (jsonb_typeof(projection) = 'object')",
+        "CHECK (CASE WHEN aggregate_type = 'compliance_policy' THEN aggregate_id = tenant_id AND state @> jsonb_build_object('version', version + 1) ELSE state @> jsonb_build_object('version', version, 'id', aggregate_id, 'tenant_id', tenant_id) END)"
+      ],
+      "uniques": [
+        [
+          "receipt_id"
+        ],
+        [
+          "audit_id"
+        ],
+        [
+          "event_id"
+        ]
+      ],
+      "constraints": [
+        "PRIMARY KEY (tenant_id, aggregate_type, aggregate_id, version)",
+        "FOREIGN KEY (tenant_id, receipt_id) REFERENCES core.idempotency_record (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, audit_id) REFERENCES core.audit_event (tenant_id, id)",
+        "FOREIGN KEY (tenant_id, event_id) REFERENCES core.outbox (tenant_id, event_id)"
+      ],
+      "indexes": [
+        "CREATE INDEX compliance_material_queue ON compliance.command_revision (tenant_id, ordinal) WHERE aggregate_type = 'compliance_material' AND version = 1"
       ]
     }
   ]

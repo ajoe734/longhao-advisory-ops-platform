@@ -13,6 +13,41 @@ from pathlib import Path
 from datetime import datetime,timezone
 
 ROOT=Path(__file__).resolve().parents[1]
+
+def numbered_migrations():
+    return sorted((ROOT/'migrations').glob('[0-9][0-9][0-9][0-9]_*.sql'))
+
+# Catalog checks only. The hosted module suite connects as actual application
+# logins to test tenant reads, writes, recovery and competing transactions.
+COMPLIANCE_SCHEMA_SQL = """
+DO $$
+DECLARE ledger regclass := 'compliance.command_revision'::regclass;
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_class WHERE oid=ledger AND relrowsecurity AND relforcerowsecurity)
+       OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=ledger AND polname='tenant_isolation'
+                      AND polqual IS NOT NULL AND polwithcheck IS NOT NULL) THEN
+        RAISE EXCEPTION 'missing UC-18 tenant isolation';
+    END IF;
+    IF (SELECT count(*) FROM pg_constraint WHERE conrelid=ledger AND contype='f' AND convalidated) <> 4
+       OR (SELECT count(*) FROM pg_constraint WHERE conrelid=ledger AND contype='u') <> 3
+       OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=ledger AND tgenabled='O'
+                      AND tgfoid='core.reject_evidence_mutation()'::regprocedure) THEN
+        RAISE EXCEPTION 'missing UC-18 evidence constraints';
+    END IF;
+    IF NOT has_schema_privilege('longhao_m14','compliance','USAGE')
+       OR has_schema_privilege('longhao_m14','compliance','CREATE')
+       OR NOT has_table_privilege('longhao_m14',ledger,'SELECT')
+       OR NOT has_table_privilege('longhao_m14',ledger,'INSERT')
+       OR has_table_privilege('longhao_m14',ledger,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+       OR has_table_privilege('longhao_m14','core.audit_event','SELECT')
+       OR EXISTS (SELECT FROM pg_roles WHERE rolname ~ '^longhao_m[0-9]{2}$' AND rolname <> 'longhao_m14'
+                  AND (has_schema_privilege(oid,'compliance','USAGE,CREATE')
+                       OR has_table_privilege(oid,ledger,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))) THEN
+        RAISE EXCEPTION 'unexpected UC-18 module grants';
+    END IF;
+END $$;
+"""
+
 WIRE_SQL="""SELECT jsonb_build_object(
  'event_id',event_id,'event_type',event_type,'schema_version',schema_version,
  'tenant_id',tenant_id,'producer',producer,'aggregate_type',aggregate_type,
@@ -45,7 +80,7 @@ def main():
     mode.add_argument('--standalone',action='store_true')
     p.add_argument('--report',type=Path,help='Optional machine-readable verification report')
     a=p.parse_args()
-    files=sorted((ROOT/'migrations').glob('*.sql'))+[ROOT/'seeds/001_synthetic.sql',ROOT/'tests/001_invariants.sql']
+    files=numbered_migrations()+[ROOT/'seeds/001_synthetic.sql',ROOT/'tests/001_invariants.sql']
     if not a.standalone:files.extend([ROOT/'tests/002_rls_roles.sql',ROOT/'tests/003_aml_cft.sql'])
     result={'verified_at':datetime.now(timezone.utc).isoformat(),'mode':'standalone' if a.standalone else 'normal-server',
             'files':[],'rls_execution':'not_run_standalone_is_privileged' if a.standalone else 'required',
@@ -79,6 +114,7 @@ def main():
                 if expected and passed!=expected:raise RuntimeError(f'{file.name}: expected {expected} assertions, observed {passed}')
                 result['files'].append({'path':str(file.relative_to(ROOT.parent)),'sha256':hashlib.sha256(text.encode()).hexdigest(),'assertions':passed,'status':'passed'})
                 print(f'PASS {file.relative_to(ROOT.parent)} ({passed} assertions)')
+            execute(COMPLIANCE_SCHEMA_SQL)
             wire_out=execute("SELECT encode(convert_to(envelope::text,'UTF8'),'hex') AS wire_hex FROM ("+WIRE_SQL+") q;")
             wire_match=re.search(r'wire_hex = "([0-9a-f]+)"',wire_out)
             if not wire_match:raise RuntimeError('persisted outbox wire row missing')
@@ -105,10 +141,17 @@ def main():
                     if expected and passed!=expected:raise RuntimeError(f'{file.name}: expected {expected} assertions, observed {passed}')
                     result['files'].append({'path':str(file.relative_to(ROOT.parent)),'sha256':hashlib.sha256(text.encode()).hexdigest(),'assertions':passed,'status':'passed'})
                     print(f'PASS {file.relative_to(ROOT.parent)} ({passed} assertions)')
+                conn.execute(COMPLIANCE_SCHEMA_SQL)
+                with conn.transaction():
+                    conn.execute("SET LOCAL ROLE longhao_m14")
+                    if not conn.execute("SELECT row_security_active('compliance.command_revision')").fetchone()[0]:
+                        raise RuntimeError('UC-18 RLS inactive for M14')
+                result['compliance_m14_rls_active']='passed'
                 stored=conn.execute(WIRE_SQL).fetchone()
                 if not stored:raise RuntimeError('persisted outbox row missing')
                 validate_persisted_event(stored[0],result)
             result['rls_execution']='passed'
+        result['compliance_schema_metadata']='passed'
         result['status']='passed'
         result['assertions_passed']=sum(f['assertions'] for f in result['files'])
         if a.report:
