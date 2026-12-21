@@ -3,9 +3,10 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import RLock
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Protocol, TypeVar
 
 from .domain import (
+    ActorContext,
     Application,
     AuditEvent,
     Consent,
@@ -21,8 +22,27 @@ from .domain import (
 )
 
 
+@dataclass(frozen=True)
+class Scope:
+    tenant_id: str
+    actor_id: str
+
+    @classmethod
+    def of(cls, context: ActorContext) -> Scope:
+        return cls(context.tenant_id, context.actor_id)
+
+
+@dataclass
+class ReceivedEvent(InboxReceipt):
+    aggregate_type: str = ""
+    schema_version: str = "1.0.0"
+
+
 @dataclass
 class StoreState:
+    # Proof metadata needed for new rows, not exposed on the wire.
+    assurance_levels: dict[tuple[str, str], str] = field(default_factory=dict)
+    contact_types: dict[tuple[str, str], str] = field(default_factory=dict)
     customers: dict[tuple[str, str], Customer] = field(default_factory=dict)
     identities: dict[tuple[str, str], ExternalIdentity] = field(default_factory=dict)
     identity_index: dict[tuple[str, str, str], str] = field(default_factory=dict)
@@ -42,6 +62,12 @@ class StoreState:
     jobs: dict[tuple[str, str], Job] = field(default_factory=dict)
     automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
     automation_reviews: dict[tuple[str, str], Any] = field(default_factory=dict)
+
+    def next_sequence(self, tenant_id: str, aggregate_type: str, aggregate_id: str) -> int:
+        return 1 + max((
+            event.sequence_no for (tenant, _), event in self.outbox.items()
+            if tenant == tenant_id and event.aggregate_type == aggregate_type and event.aggregate_id == aggregate_id
+        ), default=0)
 
     def open_corrections(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
         # No resolution command exists yet. Every notification state, including
@@ -67,6 +93,12 @@ class StoreState:
 T = TypeVar("T")
 
 
+class Repository(Protocol):
+    is_fake: bool
+
+    def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope | None) -> T: ...
+
+
 class InMemoryRepository:
     """Copy-on-write transaction adapter used by module and UAT tests.
 
@@ -80,7 +112,7 @@ class InMemoryRepository:
         self._state = StoreState()
         self._lock = RLock()
 
-    def atomic(self, callback: Callable[[StoreState], T]) -> T:
+    def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope | None = None) -> T:
         with self._lock:
             working = deepcopy(self._state)
             result = callback(working)

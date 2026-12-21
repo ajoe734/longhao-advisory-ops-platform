@@ -16,7 +16,7 @@ from modules.customer_identity_application.domain import (
     new_id,
     utc_now,
 )
-from modules.customer_identity_application.repository import InMemoryRepository, StoreState
+from modules.customer_identity_application.repository import ReceivedEvent, Repository, Scope, StoreState
 
 
 _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
@@ -95,12 +95,15 @@ class ConsumeResult:
 
 
 class M01EventConsumer:
-    def __init__(self, repository: InMemoryRepository) -> None:
+    def __init__(self, repository: Repository, *, scope: Scope | None = None) -> None:
         self.repository = repository
+        self.scope = scope
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
         tenant_id = envelope["tenant_id"]
+        if self.scope is not None and tenant_id != self.scope.tenant_id:
+            raise ValidationError("event is outside the subscribed tenant", code="event_scope_mismatch")
         event_id = envelope["event_id"]
         key = (tenant_id, "M01", envelope["producer"], event_id)
 
@@ -150,7 +153,7 @@ class M01EventConsumer:
                 AuditEvent(
                     id=new_id(),
                     tenant_id=tenant_id,
-                    actor_id="00000000-0000-0000-0000-000000000001",
+                    actor_id=self.scope.actor_id if self.scope else "00000000-0000-0000-0000-000000000001",
                     purpose="event_projection",
                     action=f"m01.consume.{envelope['event_type']}",
                     aggregate_type=envelope["aggregate_type"],
@@ -164,7 +167,7 @@ class M01EventConsumer:
             )
             return ConsumeResult("applied", result_code)
 
-        return self.repository.atomic(transaction)
+        return self.repository.atomic(transaction, scope=self.scope)
 
     def _apply(self, state: StoreState, envelope: dict[str, Any]) -> str:
         event_type = envelope["event_type"]
@@ -366,7 +369,9 @@ class M01EventConsumer:
 
     @staticmethod
     def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> InboxReceipt:
-        return InboxReceipt(
+        return ReceivedEvent(
+            aggregate_type=envelope["aggregate_type"],
+            schema_version=envelope["schema_version"],
             tenant_id=envelope["tenant_id"],
             consumer="M01",
             producer=envelope["producer"],

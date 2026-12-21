@@ -39,7 +39,7 @@ from .domain import (
     wire_time,
 )
 from .ports import CustomerSourcePort, EvidencePort, IdentityProviderPort, VerifiedIdentity
-from .repository import InMemoryRepository, StoreState
+from .repository import Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -98,7 +98,7 @@ class CustomerIdentityApplicationService:
 
     def __init__(
         self,
-        repository: InMemoryRepository,
+        repository: Repository,
         identity_provider: IdentityProviderPort,
         evidence: EvidencePort,
         customer_sources: CustomerSourcePort,
@@ -107,10 +107,10 @@ class CustomerIdentityApplicationService:
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
-        if len(hmac_key) < 32:
+        if not isinstance(hmac_key, bytes) or len(hmac_key) < 32:
             raise ValueError("M01 HMAC key must contain at least 32 bytes")
-        if environment == "production" and any(
-            getattr(adapter, "is_fake", False) for adapter in (repository, identity_provider, evidence, customer_sources)
+        if environment not in {"development", "test"} and any(
+            getattr(adapter, "is_fake", None) is not False for adapter in (repository, identity_provider, evidence, customer_sources)
         ):
             raise RuntimeError("fake M01 adapters are forbidden in production")
         self.repository = repository
@@ -298,6 +298,7 @@ class CustomerIdentityApplicationService:
                 created_at=now,
                 updated_at=now,
             )
+            state.assurance_levels[(context.tenant_id, linked.id)] = identity.assurance_level
             state.identities[(context.tenant_id, linked.id)] = linked
             state.identity_index[(context.tenant_id, identity.provider, subject_hmac)] = linked.id
             customer.version += 1
@@ -979,7 +980,7 @@ class CustomerIdentityApplicationService:
             )
             return ServiceResponse({"items": items, "next_cursor": next_cursor, "as_of": snapshot_at})
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def get_legendflow_registration(
         self, context: ActorContext, registration_id: str, *,
@@ -1012,7 +1013,7 @@ class CustomerIdentityApplicationService:
             self._audit(state, context, "get_legendflow_registration", "legendflow_registration", registration.id, registration.version, correlation_id, "succeeded")
             return ServiceResponse(data, etag=self._etag(registration.version))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def request_legendflow_correction(
         self,
@@ -1085,7 +1086,7 @@ class CustomerIdentityApplicationService:
             self._audit(state, context, "get_customer", "customer", customer.id, customer.version, correlation_id, "succeeded")
             return ServiceResponse(customer.to_api(self._customer_actions(customer, context)), etag=self._etag(customer.version))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def list_customers(
         self,
@@ -1130,7 +1131,7 @@ class CustomerIdentityApplicationService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def get_application(self, context: ActorContext, application_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         application_id = require_uuid(application_id, "application_id")
@@ -1143,7 +1144,7 @@ class CustomerIdentityApplicationService:
             return ServiceResponse(app.to_api(self._application_actions(app, context)), etag=self._etag(app.version))
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.atomic(query, scope=Scope.of(context))
         except DomainError as exc:
             self._audit_failure(context, "get_application", correlation_id, exc.code, application_id)
             if isinstance(exc, ForbiddenError):
@@ -1198,7 +1199,7 @@ class CustomerIdentityApplicationService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def list_customer_merges(
         self,
@@ -1242,7 +1243,7 @@ class CustomerIdentityApplicationService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def get_customer_merge(self, context: ActorContext, merge_case_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize_staff(context, {"cms_operator", "cms_supervisor"})
@@ -1254,7 +1255,7 @@ class CustomerIdentityApplicationService:
             self._audit(state, context, "get_customer_merge", "merge_case", case.id, case.version, correlation_id, "succeeded")
             return ServiceResponse(case.to_api(self._merge_actions(case, context)), etag=self._etag(case.version))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def get_customer_360(self, context: ActorContext, customer_id: str, *, correlation_id: str | None = None) -> dict[str, Any]:
         """Internal UI projection preserving degraded-vs-empty source semantics."""
@@ -1282,7 +1283,7 @@ class CustomerIdentityApplicationService:
             )
             return customer.to_api(self._customer_actions(customer, context))
 
-        customer = self.repository.atomic(customer_projection)
+        customer = self.repository.atomic(customer_projection, scope=Scope.of(context))
         customer_id = customer["id"]
         allowed_sources = self._customer_360_sources(context)
         snapshots = [
@@ -1358,7 +1359,7 @@ class CustomerIdentityApplicationService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            outcome, replayed = self.repository.atomic(transaction, scope=Scope.of(context))
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -1382,13 +1383,10 @@ class CustomerIdentityApplicationService:
         now: datetime,
         causation_id: str | None = None,
     ) -> None:
-        sequence = 1 + max(
-            (
-                event.sequence_no for (tenant, _), event in state.outbox.items()
-                if tenant == tenant_id and event.aggregate_type == aggregate_type and event.aggregate_id == aggregate_id
-            ),
-            default=0,
-        )
+        sequence = state.next_sequence(tenant_id, aggregate_type, aggregate_id)
+        # core.outbox uniqueness is producer-wide. Different actors/operations
+        # may legitimately use the same HTTP key on different mutations.
+        event_key = canonical_hash((event_type, aggregate_id, aggregate_version, idempotency_key))
         event = OutboxEvent(
             event_id=new_id(),
             event_type=event_type,
@@ -1399,7 +1397,7 @@ class CustomerIdentityApplicationService:
             sequence_no=sequence,
             correlation_id=correlation_id,
             causation_id=causation_id,
-            idempotency_key=idempotency_key,
+            idempotency_key=event_key,
             classification="customer_confidential",
             payload=payload,
             occurred_at=now,
@@ -1550,13 +1548,13 @@ class CustomerIdentityApplicationService:
     def _hmac(self, value: str) -> str:
         return hmac.new(self._hmac_key, value.strip().casefold().encode("utf-8"), sha256).hexdigest()
 
-    def _contact_hmacs(self, identity: VerifiedIdentity) -> set[str]:
-        values: set[str] = set()
+    def _contact_hmacs(self, identity: VerifiedIdentity) -> dict[str, str]:
+        values: dict[str, str] = {}
         if identity.email:
-            values.add(self._hmac(f"email:{identity.email.strip().casefold()}"))
+            values[self._hmac(f"email:{identity.email.strip().casefold()}")] = "email"
         if identity.phone:
             normalized = re.sub(r"[^0-9+]", "", identity.phone)
-            values.add(self._hmac(f"phone:{normalized}"))
+            values[self._hmac(f"phone:{normalized}")] = "phone"
         return values
 
     def _find_or_create_customer_from_verified_identity(
@@ -1586,6 +1584,7 @@ class CustomerIdentityApplicationService:
                 raise ConflictError("revoked identity requires an authorized correction review", code="identity_revoked")
             return self._stored_customer(state, context.tenant_id, linked.customer_id)
 
+        contacts = self._contact_hmacs(identity)
         customer_id = new_id()
         attribution_id = self._attribution_id(context.tenant_id, marketing_source_ref) if marketing_source_ref else None
         customer = Customer(
@@ -1600,7 +1599,7 @@ class CustomerIdentityApplicationService:
             masked_phone=self._mask_phone(identity.phone),
             original_marketing_attribution_id=attribution_id,
             original_marketing_source_ref=marketing_source_ref,
-            contact_lookup_hmacs=self._contact_hmacs(identity),
+            contact_lookup_hmacs=set(contacts),
             acquisition_touches=[marketing_source_ref] if marketing_source_ref else [],
         )
         state.customers[(context.tenant_id, customer_id)] = customer
@@ -1616,11 +1615,13 @@ class CustomerIdentityApplicationService:
             created_at=now,
             updated_at=now,
         )
+        state.assurance_levels[(context.tenant_id, external_identity.id)] = identity.assurance_level
         state.identities[(context.tenant_id, external_identity.id)] = external_identity
         state.identity_index[(context.tenant_id, identity.provider, subject_hmac)] = external_identity.id
 
         possible_matches: set[str] = set()
-        for contact_hash in customer.contact_lookup_hmacs:
+        for contact_hash, kind in contacts.items():
+            state.contact_types[(context.tenant_id, contact_hash)] = kind
             possible_matches.update(state.contact_index.get((context.tenant_id, contact_hash), set()))
             state.contact_index.setdefault((context.tenant_id, contact_hash), set()).add(customer_id)
         possible_matches.discard(customer_id)
@@ -1873,4 +1874,4 @@ class CustomerIdentityApplicationService:
         def record(state: StoreState) -> None:
             self._audit(state, context, action, "security" if aggregate_id is None else "customer", aggregate_id, None, correlation, "rejected", reason_code)
 
-        self.repository.atomic(record)
+        self.repository.atomic(record, scope=Scope.of(context))
