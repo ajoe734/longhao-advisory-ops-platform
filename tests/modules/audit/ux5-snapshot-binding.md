@@ -52,4 +52,4 @@ B–E 共 356 案通過，失敗、略過與 Node 取消均為 0。E 的 `test_a
 )
 ```
 
-API、事件、權限、來源、抽樣政策與資料結構均未變，無 migration 或新增正式設定。[internal_audit.sample](../../../database/proposals/ux-v4/audit/001_audit_plan.sql) 仍屬提案。可單獨回退本次 Plan.tsx 差異。未啟動服務、瀏覽器或 Docker，未驗 PG、真實來源或外部整合。正式來源完整性宣告與抽樣政策仍待設定。母卡保留 UC-20-A/B/C、S20.1–S20.3 的實機與完整驗收。
+API、事件、權限、來源、抽樣政策與資料結構均未變，無 migration 或新增正式設定。[internal_audit.sample](../../../database/migrations/0007_audit.sql) 後由 DEV-17 納入正式結構。可單獨回退本次 Plan.tsx 差異。未啟動服務、瀏覽器或 Docker，未驗 PG、真實來源或外部整合。正式來源完整性宣告與抽樣政策仍待設定。母卡保留 UC-20-A/B/C、S20.1–S20.3 的實機與完整驗收。

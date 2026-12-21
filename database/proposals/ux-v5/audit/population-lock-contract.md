@@ -1,6 +1,6 @@
 # UX5-AUDIT-DEV-5 母體證明與鎖樣契約提案
 
-接回 [UX5-AUDIT W01、UC-20-A](../../../../project/ux-v5-workpackets/UX5-AUDIT.md) 與 [S20.1](../../../../docs/ux-v5/text/S20_1.txt)。實作僅在平台記憶體交易中保存內部欄位。以下新增的來源讀取、持久化與畫面投影待 M14、資料及 API steward 確認。公司抽樣政策為 **TBD**，正式環境未啟用。測試使用合成身分及獨立宣告的假來源。
+接回 [UX5-AUDIT W01、UC-20-A](../../../../project/ux-v5-workpackets/UX5-AUDIT.md) 與 [S20.1](../../../../docs/ux-v5/text/S20_1.txt)。合成平台使用記憶體交易。持久化宿主使用[稽核交易與恢復契約](runtime-storage-contract.md)及正式編號結構。生產來源與畫面投影仍待 M14 及 API steward 確認。公司抽樣政策為 **TBD**，正式環境未啟用。測試使用合成身分及獨立宣告的假來源。
 
 ## 來源與證明
 
@@ -30,10 +30,10 @@
 1. 服務端在計畫核定時凍結設定。提案方法 `sha256-rank-v1` 以每筆的 `{manifest_sha256, seed, id}` 摘要升序排名，同分按 ID 排序，取前 `size` 筆。參數由服務端注入，不用呼叫者指定的 ID 代替排名。有效容量 1 至 500 沿用 `AuditEvidencePack.sample_ids`，超過母體直接拒絕。合成向量的 `synthetic-risk-1`、2 筆選出 1、6，`synthetic-risk-2`、1 筆選出 3。沒有正式預設種子、樣本數或風險門檻。
 2. 第一筆取樣將 `population`、`sampling` 與原件同時寫入。保存來源宣告、範圍、清單、結果分布、母體摘要、方法及參數、排名選中的來源和 `selection_version`。再次取樣重讀整份母體，僅接受同版的選中項。拒絕以新快照覆寫舊版。
 3. `seal_audit_evidence_pack` 再讀來源並核對全清單、來源版本、方法、參數、命中集合及原件。只有完全相符時寫入 `sample_lock`，包含原選樣依據及 `lock_version = expected_version + 1`。封包摘要涵蓋原封包欄位、依擷取順序的原件摘要與鎖定依據。報告繼續引用封包摘要。多次取樣與鎖定各自遵守原命令版本及冪等語義。
-4. `InMemoryAtomicStore.execute` 只在 handler 與事件驗證完成後一次提交計畫、成功稽核、outbox 與回執。讀取中斷回 503，無法核實、範圍缺口、結果缺口、資料不足、母體變更、選樣未齊回 409。拒絕時保留先前已提交的樣本與版本，沒有該次業務增量。授權拒絕與 M14 調閱日誌依法保留原行為。正式遠端來源需以快照版本或驗證回執在短交易內複核，避免持有資料庫鎖跨網路等待。
+4. 持久化宿主的 `PostgresRepository.execute` 和合成平台的 `InMemoryAtomicStore.execute` 只在 handler 與事件驗證完成後一次提交計畫、成功稽核、outbox 與回執。讀取中斷回 503，無法核實、範圍缺口、結果缺口、資料不足、母體變更、選樣未齊回 409。拒絕時保留先前已提交的樣本與版本，沒有該次業務增量。授權拒絕與 M14 調閱日誌依法保留原行為。正式遠端來源需以快照版本或驗證回執在短交易內複核，避免持有資料庫鎖跨網路等待。
 
 ## 交回母卡與 steward
 
-- 以 [UX v4 internal_audit 提案](../../ux-v4/audit/001_audit_plan.sql) 為參照，建議新增只追加的母體、選樣及鎖定紀錄。母體鍵為 `(tenant_id, plan_id, selection_version)`，存核定時點、範圍與摘要、來源回執、來源版本、各結果數、清單物件引用與校驗碼。選樣列以同鍵加排名為主鍵，另設同版來源 ID 唯一，保存來源版本、摘要、方法與參數。鎖定鍵為 `(tenant_id, plan_id, lock_version)`，外鍵連至選樣版、原樣本及封包紀錄，保留鎖定者、時間與整體摘要。強制租戶 RLS、物件 ACL、法定保留及拒絕更新刪除。資料 steward 尚未分配 migration 或驗證 PG。
+- [0007](../../../migrations/0007_audit.sql) 在同一交易建立稽核計畫、範圍、樣本、紀錄及只追加的母體、選樣、擷取及鎖定紀錄。母體鍵為 `(tenant_id, plan_id, selection_version)`，存核定時點、範圍與摘要、來源回執、來源版本、各結果數、清單物件引用與校驗碼。選樣列以同鍵加排名為主鍵，另設同版來源 ID 唯一，保存事件版本與摘要，方法與參數由同版母體提供。鎖定鍵為 `(tenant_id, plan_id, lock_version)`，外鍵連至選樣版、原樣本及封包紀錄，保留鎖定者、時間與整體摘要。資料表強制租戶 RLS，證據拒絕更新、刪除及截斷。物件 ACL 與法定保留由物件服務另行落實。驗證範圍見[DEV-17](../../../../tests/modules/audit/ux5-audit-migration.md)。
 - 既有 `AuditSamplingRequest`、`AuditReason`、`AuditPlanDetail`、`AuditEvidencePack` 及 `audit.plan_changed.v1` 不增欄位。API steward 待補授權母體預覽、缺口及補件歷史、方法與核定資源、選中原件及鎖樣版查詢，另定補樣理由、新版審核與舊版讀取。禁止讓前端提交完整性旗標。舊 QA 封包正例應在測試裝配處提供已宣告的合成台帳和抽樣設定，並核對成功及失敗來源。
-- 本提案未接入正式 HTTP 組裝、M14 生產來源、外部母體、S20.1 或公司政策。UC-20-B/C、其他畫面、獨立複查與完整合併後驗收仍由 UX5-AUDIT 保留。
+- 正式 HTTP 可明確注入持久化提供者。M14 生產來源、外部母體、S20.1 與公司政策仍待驗收。UC-20-B/C、其他畫面、獨立複查與完整合併後驗收仍由 UX5-AUDIT 保留。

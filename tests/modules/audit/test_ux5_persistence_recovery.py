@@ -13,12 +13,13 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from database.tools.verify_database import numbered_migrations
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from modules.audit.evidence import directory
 from modules.audit.repository import AuditConfig, AuditProviders, ObjectRef
-from tests.modules.audit.verify_population_schema import SCHEMA, binaries
+from tests.modules.audit.verify_population_schema import binaries
 from qa.test_ux_v4_audit import ExtendedSyntheticAuth, OWNER, REVIEWER, get, identity, post
 from tests.modules.audit.test_ux5_population_lock import ORIGINALS, PERIOD, POLICY, Source
 
@@ -105,13 +106,10 @@ def cluster():
         subprocess.run([*ctl, "start", "-l", Path(root) / "log", "-o", f"-h '' -k {root}"], env=env, check=True)
         try:
             with psycopg.connect(host=root, user="postgres", dbname="postgres", autocommit=True) as admin:
-                for path in SCHEMA:
-                    admin.execute(path.read_text())
+                for path in numbered_migrations():
+                    admin.execute(path.read_text(encoding="utf-8"))
                 admin.execute("""
                     CREATE ROLE audit_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
-                    GRANT USAGE ON SCHEMA internal_audit TO longhao_m14;
-                    GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA internal_audit TO longhao_m14;
-                    GRANT UPDATE ON internal_audit.plan TO longhao_m14;
                     CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
                       SET search_path=pg_catalog AS $$
                         SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()

@@ -1,5 +1,22 @@
--- Proposal only. Apply after 0001..0005 as the migration owner, never at API startup.
+-- UC-03. Apply once under the migration runner's lock. 0007 belongs to audit.
 BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
+
+-- The experimental store used the same name. Ownership and history must be
+-- reconciled separately, even when the existing table appears empty or identical.
+DO $$
+BEGIN
+    IF to_regclass('kyc.m03_state_revision') IS NOT NULL THEN
+        RAISE EXCEPTION '0008 refuses existing kyc.m03_state_revision; preserve evidence for reconciliation'
+            USING ERRCODE = '55000';
+    END IF;
+    IF to_regclass('compliance.command_revision') IS NULL THEN
+        RAISE EXCEPTION '0008 requires the numbered baseline through 0006'
+            USING ERRCODE = '55000';
+    END IF;
+END $$;
+
 CREATE TABLE kyc.m03_state_revision (
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),
     collection text NOT NULL CHECK (collection IN (
@@ -24,6 +41,8 @@ ALTER TABLE kyc.m03_state_revision FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON kyc.m03_state_revision
     TO longhao_m03 USING (tenant_id = core.current_tenant_id())
     WITH CHECK (tenant_id = core.current_tenant_id());
+CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON kyc.m03_state_revision
+    FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
 REVOKE ALL ON kyc.m03_state_revision FROM PUBLIC;
 GRANT SELECT, INSERT ON kyc.m03_state_revision TO longhao_m03;
 COMMIT;

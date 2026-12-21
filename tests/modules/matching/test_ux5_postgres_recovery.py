@@ -1,4 +1,4 @@
-"""Hosted disposable PostgreSQL, the M03 proposal and the actual FastAPI routes."""
+"""Hosted disposable PostgreSQL, numbered migrations and the actual FastAPI routes."""
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -17,6 +17,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
 
+from database.tools.verify_database import numbered_migrations
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig, ROOT
 from longhao_platform.http import create_app
@@ -65,9 +66,8 @@ def cluster():
             dsn = make_conninfo(host=root, dbname="postgres", user="postgres")
             with psycopg.connect(dsn, autocommit=True) as db:
                 assert db.info.server_version >= 160000
-                for migration in sorted((ROOT / "database/migrations").glob("*.sql")):
+                for migration in numbered_migrations():
                     db.execute(migration.read_text())
-                db.execute((ROOT / "database/proposals/ux-v5/matching/persistence.sql").read_text())
                 db.execute("CREATE ROLE fixture_m03 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m03")
                 db.execute("CREATE ROLE wrong_module LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10")
                 for tenant in (TENANT, OTHER):
@@ -80,12 +80,15 @@ def cluster():
 @pytest.fixture
 def pg(cluster, capsys, request):
     name = "m03_" + uuid4().hex
+    template = getattr(request, "param", "postgres")
     with psycopg.connect(cluster, dbname="template1", autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE postgres").format(sql.Identifier(name)))
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(name), sql.Identifier(template)))
     with psycopg.connect(cluster, dbname=name, autocommit=True) as db:
         yield SimpleNamespace(admin=db, dsn=make_conninfo(cluster, dbname=name, user="fixture_m03"))
         with capsys.disabled():
-            print(f"\nM03 {request.node.name} PG {db.info.server_version} migrations + proposal / longhao_m03")
+            table, = db.execute("SELECT to_regclass('kyc.m03_state_revision')").fetchone()
+            print(f"\nM03 {request.node.name} PG {db.info.server_version} numbered migrations / longhao_m03 "
+                  f"kyc.m03_state_revision={table}")
 
 
 class FixturePorts:
@@ -163,6 +166,11 @@ def _snapshot(dsn, tenant=TENANT):
     return PostgresRepository(dsn, FixturePorts()).for_tenant(tenant).read(lambda state: state)
 
 
+def _revisions(db):
+    # A replay must not append even a byte-identical copy that _load would hide.
+    return db.execute("SELECT tableoid, xmin, * FROM kyc.m03_state_revision ORDER BY ordinal").fetchall()
+
+
 def _restart(dsn, replay):
     runtime, ports, _ = _mount(dsn)
     with TestClient(create_app(runtime)) as client:
@@ -194,9 +202,11 @@ def test_restart_preserves_exact_receipts_and_historical_handoff(pg):
     with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as first:
         original = first.submit(_restart, pg.dsn, False).result(timeout=60)
     committed = _snapshot(pg.dsn)
+    rows = _revisions(pg.admin)
     with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as second:
         assert second.submit(_restart, pg.dsn, True).result(timeout=60) == original
     assert _snapshot(pg.dsn) == committed
+    assert _revisions(pg.admin) == rows
     assert len(committed.idempotency) == len(committed.submissions) == 1
     assert len(committed.audit_events) == 3 and len(committed.outbox) == 2
     workspace = committed.matching_workspaces[TENANT, CUSTOMER]
@@ -208,6 +218,12 @@ def test_restart_preserves_exact_receipts_and_historical_handoff(pg):
     assert runtime.m03_matching.subscription_input(TENANT, CUSTOMER, handoff_id) is None
     runtime.m03_matching.refresh_tracked(tenant_id=TENANT)
     updated = _snapshot(pg.dsn).matching_workspaces[TENANT, CUSTOMER]
+    after_refresh = _revisions(pg.admin)
+    assert after_refresh[:len(rows)] == rows
+    assert pg.admin.execute("""
+        SELECT revision FROM kyc.m03_state_revision WHERE collection='matching_workspaces' ORDER BY ordinal
+    """).fetchall() == [(1,), (2,), (3,)]
+    assert updated.runs[0] == workspace.runs[0] and updated.receipts == workspace.receipts
     assert [run.decision.profile_valid_until for run in updated.runs] == [UNTIL, UNTIL + timedelta(days=1)]
     assert updated.handoffs == workspace.handoffs and updated.pending_handoff is None
     assert updated.closed_handoffs[handoff_id] == frozenset({"model-a"})
@@ -218,6 +234,7 @@ def test_restart_preserves_exact_receipts_and_historical_handoff(pg):
         ports.principal = MEMBER_ACTOR
         assert _choose(client).json() == original[2]
         assert runtime.m03_matching.subscription_input(TENANT, CUSTOMER, handoff_id) is None
+    assert _revisions(pg.admin) == after_refresh
 
 
 def _compete(dsn, key, barrier):
@@ -245,6 +262,7 @@ def test_first_write_competition(pg, same_key):
     workspace = state.matching_workspaces[TENANT, CUSTOMER]
     assert len(workspace.runs) == len(workspace.receipts) == len(workspace.activity) == 1
     assert len(state.audit_events) == len(state.outbox) == 1
+    assert len(_revisions(pg.admin)) == 3
 
 
 @pytest.mark.parametrize("timing", ["before_insert", "commit"])
@@ -264,6 +282,7 @@ def test_rollback_after_audit_and_outbox(pg, timing):
         failure = _post(client)
         assert failure.status_code == 503 and "synthetic failure" not in failure.text
         assert _snapshot(pg.dsn) == StoreState()
+        assert _revisions(pg.admin) == []
         pg.admin.execute("DROP TRIGGER fault ON kyc.m03_state_revision")
         assert _post(client).headers["Idempotency-Replayed"] == "false"
         committed = _snapshot(pg.dsn)
@@ -359,7 +378,14 @@ def test_database_scope_protection_and_host_guards(pg):
                           FROM kyc.m03_state_revision""", (OTHER,))
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             db.execute("UPDATE kyc.m03_state_revision SET revision=2")
-    pg.admin.execute("UPDATE kyc.m03_state_revision SET key_ref='wrong-purpose'")
+    # Append a bad revision as the fixture DBA. Original evidence stays immutable.
+    assert pg.admin.execute("""
+        INSERT INTO kyc.m03_state_revision
+            (tenant_id, collection, key_digest, revision, format_version, key_ref, ciphertext)
+        SELECT tenant_id, collection, key_digest, revision+1, format_version, 'wrong-purpose', ciphertext
+        FROM kyc.m03_state_revision WHERE collection='signed_applications'
+        RETURNING revision
+    """).fetchall() == [(2,)]
     with pytest.raises(PlatformError, match="INCONSISTENT"):
         store.read(lambda state: state)
 

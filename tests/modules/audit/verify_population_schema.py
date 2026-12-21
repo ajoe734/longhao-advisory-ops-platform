@@ -1,4 +1,4 @@
-"""Execute the proposal only in a fresh synthetic PostgreSQL cluster. No DSN input."""
+"""Exercise numbered migrations in a fresh synthetic PostgreSQL cluster. No DSN input."""
 from __future__ import annotations
 
 import argparse
@@ -10,11 +10,7 @@ import tempfile
 from importlib.util import find_spec
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-DB = ROOT / "database"
-UX4 = DB / "proposals/ux-v4/audit/001_audit_plan.sql"
-PROPOSAL = DB / "proposals/ux-v5/audit/population-lock.sql"
-SCHEMA = [*sorted((DB / "migrations").glob("*.sql")), UX4, PROPOSAL]
+from database.tools.verify_database import numbered_migrations
 
 
 def binaries() -> Path | None:
@@ -35,7 +31,7 @@ def execute(bindir: Path, cases: str, *, standalone: bool) -> None:
     # No inherited libpq settings, configured DB, external host or reusable data.
     env = {key: val for key, val in os.environ.items() if not key.startswith("PG")}
     env["LC_ALL"] = "C"
-    parts = [path.read_text(encoding="utf-8") for path in SCHEMA] + [cases]
+    parts = [path.read_text(encoding="utf-8") for path in numbered_migrations()] + [cases]
     with tempfile.TemporaryDirectory(prefix="ux5-audit-") as tmp:
         data = Path(tmp) / "data"
 

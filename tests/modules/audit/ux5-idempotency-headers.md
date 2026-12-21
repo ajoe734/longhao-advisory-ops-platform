@@ -51,5 +51,5 @@ J、L 使用 `pipefail` 並分別以 `tail -16`、`head -50` 摘錄。D 版另�
 ## 邊界與接回
 
 - H 的 QA 以已建置的靜態檔檢查管理端入口。UX5 的 35 案是無監聽埠的行程內流程和驗收證據檢查，J 使用行程內 DOM。未啟動伺服器、瀏覽器或 Docker。未驗實際反向代理、PG 與外部服務。
-- 僅調整稽核 HTTP、專測及本文件。無 UI、共享 API、事件、RBAC、設定或 migration 變更。[internal_audit.plan.version](../../../database/proposals/ux-v4/audit/001_audit_plan.sql) 仍為資料庫提案。回退可還原本卡的 HTTP 變更，無資料轉換。
+- 僅調整稽核 HTTP、專測及本文件。無 UI、共享 API、事件、RBAC、設定或 migration 變更。[internal_audit.plan.version](../../../database/migrations/0007_audit.sql) 後由 DEV-17 納入正式結構。回退可還原本卡的 HTTP 變更，無資料轉換。
 - 保留母卡完整 UC-20、S20.1–S20.3 的 1440×900 繁中畫面、FOUNDATION 及合併後 `operational_acceptance_sha` 和 `ux_v5_acceptance_report`。本卡交審不提供這些驗收結論。

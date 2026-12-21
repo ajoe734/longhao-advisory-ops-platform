@@ -26,9 +26,9 @@ python3 -m "$M" read "$(jq -r .id /tmp/ux5audit15.json)"
 | 權限與獨立複驗 | [evidence.require_source_access](../../../apps/api/src/modules/audit/evidence.py)、check_access、_review | 同案不同租戶無資料且讀寫 404，未指派者 404、責任人與主查不得複查、來源撤權後原件 404，指定複查可結案。 |
 | 同 SHA 獨審與 CI | Antigravity、GitHub bus | 等候候選回執。不可用舊版通過補登本版。 |
 
-正常 PG 案只在有 PostgreSQL 16+ 的授權 hosted runner 執行，使用本機私有 Unix socket、全新 initdb、正式 migrations 及兩份原 SQL 提案。測試只替代外部物件、身分目錄、M14 來源及稽核鏈介面，未替代交易、抽樣、命令或資料庫。實際正式 migration、目錄、共用稽核鏈、保存政策與物件服務仍待 steward 依 [runtime-storage-contract](../../../database/proposals/ux-v5/audit/runtime-storage-contract.md) 接回。HTTP、事件 schema 與 UTC 期間未改。
+[DEV-17](ux5-audit-migration.md) 後，正常 PG 案在授權 hosted runner 使用 PostgreSQL 16+、私有 Unix socket 及全新 initdb。cluster 只載入 [numbered_migrations](../../../database/tools/verify_database.py) 回傳的正式編號檔。測試建立非特權登入 audit_test，透過 longhao_m14 成員資格使用 [0007](../../../database/migrations/0007_audit.sql) 已授予的權限，無額外資料表授權。測試只替代外部物件、身分目錄、M14 來源及稽核鏈介面，未替代交易、抽樣、命令或資料庫。正式環境的部署、目錄、共用稽核鏈、保存政策與物件服務仍待 steward 依 [runtime-storage-contract](../../../database/proposals/ux-v5/audit/runtime-storage-contract.md) 接回。HTTP、事件 schema 與 UTC 期間未改。
 
-## 本機檢查
+## DEV-15 本機檢查
 
 Python 使用 `PYTHONPATH=.:apps/api/src python3 -m pytest`。測試集合有重疊，不相加。
 

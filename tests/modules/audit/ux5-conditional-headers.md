@@ -40,4 +40,4 @@
 | H | `python3 scripts/validate_contracts.py` | 240 操作、407 schema、64 事件契約，正例 447、負例 475 | 0 |
 | I | `set -o pipefail; PYTHONPATH=.:apps/api/src python3 -m longhao_platform.main --check \| head -50` | 合成模式載入 14 模組，缺少 0、損壞 0 | 0 |
 
-E 的 `test_audit_uat_mapping_and_admin_entry` 執行登錄與 UAT 對照，工作樹沒有 `apps/admin/dist/index.html`，未進入已建置頁面的條件分支。F 僅驗離線資料缺口恢復與鎖樣，G 使用行程內測試。未啟動服務、瀏覽器或 Docker。無 UI、契約、事件、政策或 migration 變更，[internal_audit.plan.version](../../../database/proposals/ux-v4/audit/001_audit_plan.sql) 仍為提案。未驗 PG、真實反向代理或外部系統，S20.1–S20.3 畫面與最終驗收留在母卡。
+E 的 `test_audit_uat_mapping_and_admin_entry` 執行登錄與 UAT 對照，工作樹沒有 `apps/admin/dist/index.html`，未進入已建置頁面的條件分支。F 僅驗離線資料缺口恢復與鎖樣，G 使用行程內測試。未啟動服務、瀏覽器或 Docker。無 UI、契約、事件、政策或 migration 變更，[internal_audit.plan.version](../../../database/migrations/0007_audit.sql) 後由 DEV-17 納入正式結構。未驗 PG、真實反向代理或外部系統，S20.1–S20.3 畫面與最終驗收留在母卡。
