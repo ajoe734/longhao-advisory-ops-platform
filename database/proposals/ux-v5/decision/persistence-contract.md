@@ -1,68 +1,41 @@
-# UC-05 持久化與宿主契約提案
+# UC-05 PostgreSQL 儲存與可信宿主提案
 
-UX5-DECISION-DEV-5 是獨立開發卡，不代行 [母卡 UX5-DECISION](../../../../project/ux-v5-workpackets/UX5-DECISION.md)
-的外部驗收；母卡保留原交付、原候選與全部既有驗收。本卡只新增 PostgreSQL repository 與可信宿主裝配，核對
-DEV-2、DEV-3、DEV-4 後的現行 `service.py`／`repository.py` 欄位，逐案記明於[驗收紀錄](../../../../tests/modules/decision/ux5-persistent-composition.md)。
-只提交[增量 SQL](persistence.sql)，未編 migration 號、未部署、未改共用契約或 `database/proposals/M05/002_decision_inbox.sql`。
+[UX5-DECISION](../../../../project/ux-v5-workpackets/UX5-DECISION.md) 的開發卡 UX5-DECISION-DEV-5。變更限後端裝配、儲存、[SQL 提案](persistence.sql)及[測試證據](../../../../tests/modules/decision/ux5-persistent-composition.md)。沿用 OpenAPI、事件、驗簽與授權規則。未修改共用 migration、正式設定或外部專案。
 
-## 宿主與權威來源
+## 裝配與接回點
 
-[DecisionHost](../../../../apps/api/src/modules/decision/composition.py) 是 `synthetic.py` 既有開發期裝配的正式對應：
-兩者都建構同一個 [DecisionInbox](../../../../apps/api/src/modules/decision/service.py) 並呼叫同一個
-[create_router](../../../../apps/api/src/modules/decision/http.py)，composition.py 不複製命令處理或 HTTP 邊界。
-`DecisionHost` 不讀取任何環境變數或預設目錄 -- 特別是 `synthetic.py` 的 `LONGHAO_DECISION_SQLITE_PATH`／
-`decision_repository_path()`／`DEFAULT_DECISION_DATABASE_PATH`。DSN、tenant、`DecisionIntake` 執行個體、
-研究交接的四個 callable（`find_research`／`handoff`／`eligible_analysts`／`assign`）與 webhook 驗簽器全部由呼叫端
-以建構參數明示提供；缺件、型別不符或委任失敗一律在掛載前 raise，不回退到 SQLite 或記憶體。
+正式宿主提供專屬登入、已驗證的租戶 UUID、經核定且大於零的收據保留期間、已裝配的 `DecisionIntake`、研究服務和驗簽器。連線資料不得由 HTTP 請求提供或寫入日誌。
 
 ```python
-repository = PostgresDecisionRepository(dsn, tenant_id)
+repository = PostgresDecisionRepository(dsn, tenant_id, receipt_retention=receipt_retention)
 host = DecisionHost(
-    repository=repository, intake=intake, find_research=find_research, handoff=handoff,
-    eligible_analysts=eligible_analysts, assign=assign, verifier=verifier, tenant_id=tenant_id,
+    repository=repository, intake=intake, find_research=research.find_research,
+    handoff=research.handoff, eligible_analysts=research.eligible_analysts,
+    assign=research.assign, verifier=verifier, tenant_id=tenant_id,
 )
 runtime.include_router(host.router(runtime))
 ```
 
-- 本模組目前沒有自己的 `plugin.py`／manifest 掛載點；既有開發期裝配由
-  [`pantheon_intake/plugin.py`](../../../../apps/api/src/modules/pantheon_intake/plugin.py) 第 131-133 行
-  無條件呼叫 `modules.decision.synthetic.register(...)` 間接觸發。**正式宿主掛載的精確接回點**就是那一處呼叫：
-  未來任務需在該檔依環境與受信設定二選一（如 M01/M01Host 與 OPS/governance_revision 的既有模式），呼叫
-  `DecisionHost(...).router(runtime)` 取代目前的無條件合成呼叫。`pantheon_intake/plugin.py` 不在本卡
-  `write_scopes`，本卡不觸碰它。
-- `PostgresDecisionRepository` 宣告 `is_fake = False`，`DecisionHost._validate` 以 `type(...) is PostgresDecisionRepository`
-  嚴格核對，拒絕任何子類別、`InMemoryDecisionRepository`、`SQLiteDecisionRepository` 或委任失敗的替身。`verifier`
-  （`WebhookSignaturePort`）同樣以既有 `is_fake` 宣告核對，拒絕 `FakeWebhookSignatureVerifier`。
-- `DecisionIntake` 本身與其內部的 `source_authority`／`member_lookup`／`evidence_exists` 這三個協作者目前沒有
-  `is_fake` 宣告（`source_authority.py`／`member_portfolio.py`／`intake.py` 均不在本卡 `write_scopes`），
-  `DecisionHost` 只能核對呼叫端確實傳入 `DecisionIntake` 的本尊型別，無法由 composition 這層結構性地證明
-  其內部三個協作者不是 `synthetic.py` 的 `SyntheticSourceAuthority`／`SyntheticMemberPortfolioLookup`。這是
-  本卡誠實標示、留給接回正式來源查核（M02／Pantheon 權威介面）任務處理的缺口，不在本卡聲稱已消除。
-- 研究交接四個 callable 直接沿用呼叫端既有實作（例如母卡既有的 M06/M07 介接或未來正式交接服務），
-  composition.py 不新建任何替代版本，只核對它們是 callable。
+[DecisionHost](../../../../apps/api/src/modules/decision/composition.py) 只建構現有 [DecisionInbox](../../../../apps/api/src/modules/decision/service.py) 和 [create_router](../../../../apps/api/src/modules/decision/http.py)。`DecisionHost._validate` 核對 repository 確切型別、租戶及 intake 型別。驗簽器、來源權威、會員 lookup、證據與研究回呼需宣告 `is_fake = False` 並提供所需方法。綁定方法由所屬物件宣告。宿主檢查 intake 實際使用的 `source_authority`、`_member_lookup`、`_evidence_exists`，後兩個為現行內部屬性，未來介面變動須同步核對。信任宣告不能驗證供應商身分，部署者仍須選定已通過契約驗收的實作。
 
-## 資料與交易
+[現有 M05 註冊點](../../../../apps/api/src/modules/pantheon_intake/plugin.py) 的 `register` 在 `world_for(runtime)` 有值時才呼叫 `register_decision`。母卡應於同一層區分明示 synthetic 與正式宿主，正式分支掛載上述 router 一次，缺依賴就拒絕啟動。現有 M05 自身的記憶體 repository、合成驗簽與啟動配置也需由其 owner 處理。本卡未變更該檔，未透過 `discover_modules()` 啟用。正式裝配不讀 `LONGHAO_DECISION_SQLITE_PATH` 或預設 SQLite 目錄，沒有雙寫、雙讀或失敗回落。
 
-依序套用 PostgreSQL 16 [0001–0004](../../../migrations/)、本卡 SQL。隔離測試另載
-[001_synthetic](../../../seeds/001_synthetic.sql)。
+## Schema 與資料責任
 
-| 權威資料 | 寫入與讀回 |
+在一次性 PostgreSQL 16+ 測試庫依序套用 [0001–0005](../../../migrations/) 與本提案。測試另外建立合成租戶、actor 和登入。舊 [M05/002](../../M05/002_decision_inbox.sql) 使用同名表及不同欄位，缺少目前的終態、查詢結果及來源歷史。兩份提案不可疊用。正式部署前由資料 steward 核定版本、既有資料轉換與還原程序，本卡未提供現役資料庫升降版。
+
+| 資料 | PostgreSQL 映射及限制 |
 | --- | --- |
-| 決策案件 | `research.decision_case.state` 保存 `repository.py` 既有 `_case_to_json` 的完整投影（event、changes、conflicts、timeline、source_block／history、owner／candidate／review／assigned 等欄位），`version` 欄位與 `DecisionCase.version` 同步，作為資料庫層 CAS；不是只在應用程式記憶體核對版本。 |
-| 來源隔離 | `research.decision_source_quarantine.state` 保存與記憶體 `source_quarantine` 列完全相同的字典；首次插入、`resolved_at`／查詢欄位更新皆為同一列的 UPDATE,從不刪除。 |
-| 收件與操作冪等 | 不新增模組專屬收據表。收件鍵（tenant、integration_actor_id、idempotency_key）與操作鍵（tenant、actor_id、idempotency_key）都寫入既有 `core.idempotency_record`，以 `operation='decision_ingest'`／`'decision_action'` 區分；收件存事件雜湊於 `request_sha256`、原始 event_id 於 `redacted_response`，操作存命令指紋於 `request_sha256`、完整回應於 `redacted_response`（無 PII 封裝需求，未沿用 M01 的密封欄位）。 |
-| 稽核與事件 | 直接寫入既有 `core.audit_event`（`resource_type='decision_case'`，缺案件 ID 時以稽核自身 ID 回填 `resource_id`，原始 null 留在 `redacted_changes`，`classification` 固定 `internal`）與 `core.outbox`（`producer='M05'`，`idempotency_key` 延用 `decision:{case_id}:{version}:{action}`），不新增模組專屬稽核或 outbox 表。 |
+| 案件與來源 | `research.decision_case` 對租戶與事件設唯一鍵，沿用 [repository.py](../../../../apps/api/src/modules/decision/repository.py) 的 `_case_to_json` 及 `_case_from_json`。JSON 內的租戶、案件、事件、摘要與版本需符合欄位。原事件、會員授權快照、持倉變化、交接、時間軸及 `linked_research` 保留。 |
+| 衝突與撤銷 | 同事件異內容進案件 `conflicts`，包含異版原文、`queried_at`、`query_state`、`query_reason`、`authority_sha256`、來源時間與處置。當前來源限制及前次限制存 `source_block`、`source_history`，保留 `source_expired`、`source_withdrawn`。 |
+| 收件前隔離 | 會員綁定缺漏或無效時，`research.decision_source_quarantine` 以租戶、事件、摘要識別。原因、來源時間、收件時間、關聯 ID 與解除時間一起保存。有效重送更新原列的 `resolved_at`。 |
+| 冪等與重播 | `core.idempotency_record` 以租戶、actor、OpenAPI operationId、呼叫鍵唯一。`ingest_decision_event` 記事件摘要及事件 ID，依現行服務重新檢查隔離與重送結果。`act_on_decision_case` 記命令指紋、200 和案件 ID／版本。完整操作回應存 M05 專屬、只准查詢及新增的 `research.decision_action_response`，以租戶、收據、actor、指紋聯查，核對案件與版號後才重播。 |
+| 稽核與 outbox | `core.audit_event` 對 M05 只開放 INSERT，未成案時以稽核 ID 作資源 ID，保留原事件引用。repository 的 `audit_events` 僅收當次待寫事件，歷史由授權稽核端查閱。`core.outbox` 沿用 M05 的 `decision.case_changed` 與序號，只載入此類決策事件。 |
 
-[`PostgresDecisionRepository.atomic`](../../../../apps/api/src/modules/decision/postgres_repository.py) 每次建立獨立連線，
-檢查非特權登入、`SET LOCAL ROLE longhao_m05`、RLS 與必要權限，交易設定 `app.tenant_id`。寫入交易先以
-`pg_advisory_xact_lock` 鎖定整個 tenant（即使鍵或案件尚不存在也排序），在取得鎖後以 READ COMMITTED 重新讀取整戶
-案件、隔離列與收據快照，執行既有 `DecisionInbox` 傳入的回呼後，一次寫回案件（新增或帶 `version` CAS 的
-UPDATE）、隔離列、新收據、新稽核與新 outbox 事件；任一步驟失敗（含模擬的交易故障）整筆回滾，連線或角色／RLS
-問題一律拒絕並 raise，不回退到 SQLite 或記憶體。同 tenant 交易序列化後，同鍵並行只有一次真正的副作用，第二個
-等待者讀到的是鎖後的新快照，異內容觸發既有 `DECISION_IDEMPOTENCY_CONFLICT`、同版本競爭觸發既有
-`DECISION_VERSION_STALE`，兩者都是既有 `service.py` 邏輯本身已有的規則，持久化層只保證兩個行程看到的是同一份
-真實已提交狀態。
+## 交易與失效
 
-本次不改 API、事件 schema、`DecisionInbox`／`http.create_router`／母卡既有驗收。不變更
-`database/proposals/M05/002_decision_inbox.sql`、`pantheon_intake/plugin.py` 或任何現役 migration／部署設定。
-未覆蓋完整平台啟用、壓測、災備演練或正式 M02／Pantheon 權威串接；同 tenant 交易序列化，未量測正式吞吐量。
+[PostgresDecisionRepository](../../../../apps/api/src/modules/decision/postgres_repository.py) 每次操作使用獨立交易，核對非特權登入與模組角色，執行 `SET LOCAL ROLE longhao_m05` 及交易範圍的 `app.tenant_id`。逐次檢查必要權限、強制 RLS 和租戶存在性。建構失敗拒絕掛載，執行中連線、授權或資料庫錯誤以 `DECISION_PERSISTENCE_UNAVAILABLE` 回傳 503，隱藏驅動診斷。租戶設定由可信宿主控制，RLS 的前提是登入與連線只交給該宿主。
+
+讀取用 REPEATABLE READ READ ONLY，防止不同資料表各自讀到更新前後的狀態。寫入用 READ COMMITTED，先取得租戶範圍的交易 advisory lock，再讀取已提交快照。沿用 `DecisionInbox` 的授權、鍵衝突及版本判斷。案件更新以 tenant、id、舊 version 執行 CAS 並確認影響一列。案件、隔離、收據、回應、稽核及 outbox 在同一交易完成。服務要求保留的來源異常可在提交紀錄後才回 409 或 503。資料庫交易失敗則全部回滾，結果不明時依原鍵查核。
+
+此介面載入整戶快照，寫入按租戶串行，正式容量和鎖等待仍需量測。交易只涵蓋本庫，外部交接或指派不得依賴本地回滾，需在正式掛載前驗證下游冪等及復原。保留期間、過期收據與私有回應的共同清理、合法保留、角色配置及正式 M02／Pantheon 端點均待核定。測試用七天不代表營運政策。
