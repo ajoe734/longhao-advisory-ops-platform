@@ -208,6 +208,74 @@ BEGIN
 END $$;
 """
 
+GOVERNANCE_SCHEMA_SQL = """
+DO $$
+DECLARE
+    ledger CONSTANT regclass := 'recovery.governance_revision'::regclass;
+    writer CONSTANT regrole := 'longhao_m14'::regrole;
+    tenant_filter CONSTANT text := format('(tenant_id = %s)', 'core.current_tenant_id()'::regprocedure);
+    readable CONSTANT text[] := ARRAY['tenant_id','aggregate_type','aggregate_id','version',
+                                      'state','response','receipt_id','event_id'];
+    writable CONSTANT text[] := ARRAY['tenant_id','aggregate_type','aggregate_id','version',
+                                      'state','response','receipt_id','audit_id','event_id'];
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_class WHERE oid=ledger AND relrowsecurity AND relforcerowsecurity)
+       OR (SELECT count(*) FROM pg_policy WHERE polrelid=ledger) <> 1
+       OR NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=ledger AND polname='tenant_isolation'
+                      AND polcmd='*' AND polpermissive AND polroles=ARRAY[writer::oid]
+                      AND pg_get_expr(polqual,polrelid)=tenant_filter
+                      AND pg_get_expr(polwithcheck,polrelid)=tenant_filter) THEN
+        RAISE EXCEPTION 'invalid UC-21 tenant isolation';
+    END IF;
+
+    -- Check the exact key bindings, not just the number of foreign keys.
+    IF EXISTS (
+        SELECT * FROM (VALUES
+            ('PRIMARY KEY (tenant_id, aggregate_type, aggregate_id, version)'),
+            ('UNIQUE (tenant_id, receipt_id)'), ('UNIQUE (tenant_id, audit_id)'), ('UNIQUE (tenant_id, event_id)'),
+            ('FOREIGN KEY (tenant_id) REFERENCES core.tenant(id)'),
+            ('FOREIGN KEY (tenant_id, receipt_id) REFERENCES core.idempotency_record(tenant_id, id)'),
+            ('FOREIGN KEY (tenant_id, audit_id) REFERENCES core.audit_event(tenant_id, id)'),
+            ('FOREIGN KEY (tenant_id, event_id) REFERENCES core.outbox(tenant_id, event_id)')
+        ) AS required(binding)
+        EXCEPT SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=ledger AND convalidated
+    -- BEFORE ROW UPDATE/DELETE = 27, BEFORE STATEMENT TRUNCATE = 34.
+    ) OR (SELECT count(*) FROM pg_trigger WHERE tgrelid=ledger AND tgenabled='O'
+          AND tgfoid='core.reject_evidence_mutation()'::regprocedure AND tgqual IS NULL
+          AND tgattr=''::int2vector AND ((tgname='guard_revision' AND tgtype=27)
+                                   OR (tgname='no_truncate' AND tgtype=34))) <> 2 THEN
+        RAISE EXCEPTION 'invalid UC-21 evidence constraints';
+    END IF;
+
+    -- Reject table-wide grants and compare both effective column sets, including
+    -- the one write-only link and the database-owned timestamp.
+    IF NOT has_schema_privilege(writer,'recovery','USAGE')
+       OR has_schema_privilege(writer,'recovery','CREATE,USAGE WITH GRANT OPTION')
+       OR has_table_privilege(writer,ledger,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+       OR has_any_column_privilege(writer,ledger,'UPDATE,REFERENCES,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION')
+       OR has_any_column_privilege(writer,'core.audit_event','SELECT')
+       OR ARRAY(SELECT attname::text FROM pg_attribute WHERE attrelid=ledger AND attnum>0 AND NOT attisdropped
+                AND has_column_privilege(writer,ledger,attnum,'SELECT') ORDER BY attnum) <> readable
+       OR ARRAY(SELECT attname::text FROM pg_attribute WHERE attrelid=ledger AND attnum>0 AND NOT attisdropped
+                AND has_column_privilege(writer,ledger,attnum,'INSERT') ORDER BY attnum) <> writable
+       -- Also reject direct grants to PUBLIC or logins outside the module role set.
+       OR EXISTS (SELECT FROM (
+                      SELECT nspowner AS owner_id,nspacl AS acl FROM pg_namespace WHERE nspname='recovery'
+                      UNION ALL SELECT relowner,relacl FROM pg_class WHERE oid=ledger
+                      UNION ALL SELECT relowner,attacl FROM pg_class JOIN pg_attribute ON attrelid=oid
+                                WHERE oid=ledger AND attnum>0 AND NOT attisdropped
+                  ) AS grants CROSS JOIN LATERAL aclexplode(acl) AS rights
+                  WHERE grantee<>owner_id AND (grantee<>writer OR is_grantable))
+       OR EXISTS (SELECT FROM pg_roles
+                  WHERE rolname ~ '^longhao_(m[0-9]{2}|tenant_access|audit|aml_audit)$' AND oid <> writer
+                    AND (has_schema_privilege(oid,'recovery','USAGE,CREATE')
+                         OR has_any_column_privilege(oid,ledger,'SELECT,INSERT,UPDATE,REFERENCES')
+                         OR has_table_privilege(oid,ledger,'DELETE,TRUNCATE,TRIGGER'))) THEN
+        RAISE EXCEPTION 'unexpected UC-21 grants';
+    END IF;
+END $$;
+"""
+
 WIRE_SQL="""SELECT jsonb_build_object(
  'event_id',event_id,'event_type',event_type,'schema_version',schema_version,
  'tenant_id',tenant_id,'producer',producer,'aggregate_type',aggregate_type,
@@ -277,6 +345,7 @@ def main():
             execute(COMPLIANCE_SCHEMA_SQL)
             execute(AUDIT_SCHEMA_SQL)
             execute(PAYABLES_SCHEMA_SQL)
+            execute(GOVERNANCE_SCHEMA_SQL)
             wire_out=execute("SELECT encode(convert_to(envelope::text,'UTF8'),'hex') AS wire_hex FROM ("+WIRE_SQL+") q;")
             wire_match=re.search(r'wire_hex = "([0-9a-f]+)"',wire_out)
             if not wire_match:raise RuntimeError('persisted outbox wire row missing')
@@ -306,8 +375,11 @@ def main():
                 conn.execute(COMPLIANCE_SCHEMA_SQL)
                 conn.execute(AUDIT_SCHEMA_SQL)
                 conn.execute(PAYABLES_SCHEMA_SQL)
+                conn.execute(GOVERNANCE_SCHEMA_SQL)
                 with conn.transaction():
                     conn.execute("SET LOCAL ROLE longhao_m14")
+                    if not conn.execute("SELECT row_security_active('recovery.governance_revision')").fetchone()[0]:
+                        raise RuntimeError('UC-21 RLS inactive for M14')
                     if not conn.execute("SELECT row_security_active('compliance.command_revision')").fetchone()[0]:
                         raise RuntimeError('UC-18 RLS inactive for M14')
                     if not conn.execute("""
@@ -323,6 +395,7 @@ def main():
                 result['compliance_m14_rls_active']='passed'
                 result['audit_m14_rls_active']='passed'
                 result['payables_m14_rls_active']='passed'
+                result['governance_m14_rls_active']='passed'
                 stored=conn.execute(WIRE_SQL).fetchone()
                 if not stored:raise RuntimeError('persisted outbox row missing')
                 validate_persisted_event(stored[0],result)
@@ -330,6 +403,7 @@ def main():
         result['compliance_schema_metadata']='passed'
         result['audit_schema_metadata']='passed'
         result['payables_schema_metadata']='passed'
+        result['governance_schema_metadata']='passed'
         result['status']='passed'
         result['assertions_passed']=sum(f['assertions'] for f in result['files'])
         if a.report:

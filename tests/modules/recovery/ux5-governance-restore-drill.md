@@ -1,6 +1,8 @@
 # UX5-OPS-DEV-23｜治理備份、隔離還原與原鍵重播
 
-本卡接回 [UX5-OPS W05](../../../project/ux-v5-workpackets/UX5-OPS.md) 的 UC-21-G、S21.2 演練證據。涵蓋資安事件、個資請求與供應商案件。**合成 PostgreSQL，治理 schema 與事件均為 proposal-only**。演練使用 HTTP TestClient，沒有新增產品畫面、路由或外部操作。母卡與既有候選保留。
+本卡接回 [UX5-OPS W05](../../../project/ux-v5-workpackets/UX5-OPS.md) 的 UC-21-G、S21.2 演練證據。涵蓋資安事件、個資請求與供應商案件。**合成 PostgreSQL，現行 schema 由正式編號 migration 提供，治理事件仍使用暫存目錄**。演練使用 HTTP TestClient，沒有新增產品畫面、路由或外部操作。母卡與既有候選保留。
+
+> 本文的 SHA 與實測數字屬於 DEV-23。現行載入、授權和查原驗證見 [DEV-24](ux5-governance-migration.md)。原演練入口的提案提示仍適用於暫存事件，並無獨立 SQL 安裝入口。
 
 ## 版本與審查
 
@@ -22,7 +24,7 @@
 
 ### H 的還原邊界及預期控制值
 
-既有 hosted job 在私有暫存目錄 initdb，只開 Unix socket。每案只對本輪 ops_source 套用 正式 0001–0006 及 [治理提案](../../../database/proposals/ux-v5/ops/governance-persistence.sql)。postgres 架設合成租戶、角色、測試稽核鏈函式並執行備份還原與控制查詢。應用以 recovery_test 登入後切 longhao_m14。pg_dump 使用 custom 格式。完成後封閉來源新連線，保留唯讀核對連線。ops_restored 從 template0 新建，以 pg_restore 單一交易還原。兩庫共用該次叢集角色，並未演練全域角色備份。結束時停掉臨時叢集並刪除暫存目錄。
+既有 hosted job 在私有暫存目錄 initdb，只開 Unix socket。每案只對本輪 ops_source 套用[編號 migration](../../../database/migrations/)，包含 0010。來源與還原庫都須通過 GOVERNANCE_SCHEMA_SQL，目標只從備份還原。postgres 架設合成租戶、角色、測試稽核鏈函式並執行備份還原與控制查詢。應用以 recovery_test 登入後切 longhao_m14。pg_dump 使用 custom 格式。完成後封閉來源新連線，保留唯讀核對連線。ops_restored 從 template0 新建，以 pg_restore 單一交易還原。兩庫共用該次叢集角色，並未演練全域角色備份。結束時停掉臨時叢集並刪除暫存目錄。
 
 | 項目 | 正向案例預期值，實測以 H 為準 |
 | --- | --- |
@@ -32,7 +34,7 @@
 
 ## 重跑
 
-使用 Python 3.12.3、pytest 9.2.0、psycopg 3.3.9 與本庫 API。A、B 有重疊。B 刻意排除 DEV-22 的單程序 PostgreSQL，保留 hosted 實跑。H 僅供既有授權工作流執行，不在本機模擬 runner 旗標。
+使用 Python 3.12.3、pytest 9.2.0、psycopg 3.3.9 與本庫 API。A、B 有重疊。B 的歷史數字排除單程序 PostgreSQL，以下重跑命令已改為包含現行離線案例。H 僅供既有授權工作流執行，不在本機模擬 runner 旗標。
 
 ```bash
 export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
@@ -42,12 +44,12 @@ python3 -B -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/recover
 python3 -B scripts/recovery_drill.py
 python3 -B scripts/recovery_drill.py --source people
 # B
-python3 -B -m pytest -q -p no:cacheprovider --tb=short -rs -k 'not test_offline_proposal' tests/modules/recovery \
+python3 -B -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/recovery \
   qa/test_ux_v4_recovery.py qa/test_module_integration.py qa/test_synthetic_identities.py \
   qa/test_event_ordering.py qa/test_platform_runtime.py
 # B 的同步後四檔回歸
 python3 -B -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/recovery/test_ux5_{,people_,governance_}restore_drill.py \
-  tests/modules/recovery/test_ux5_governance_persistence.py -k 'not test_offline_proposal'
+  tests/modules/recovery/test_ux5_governance_persistence.py
 # C
 python3 -B scripts/validate_sql.py
 python3 -B scripts/validate_contracts.py
@@ -68,4 +70,4 @@ A 與 B 首次完整回歸均使用上述 `fb3645ae` 程式。H 的結果另依�
 - A 專項 19 過、0 敗、8 略過，退出 0。八項為一個 PG 還原重播及七個 PG 拒絕案例。M10 實跑提案金額 TWD 48000.00、inbox 重複 4、outbox 4，People 命令 11、新增 0。這兩份 SQLite 控制總數不列入治理 PG。
 - B 在 `fb3645ae` 跑 recovery 與五檔 QA，800 過、0 敗、13 略過、1 排除，退出 0。同步後 `587f300b` 四檔回歸 62 過、0 敗、13 略過、1 排除，退出 0。兩組皆略過本卡 8 項與 DEV-22 多連線 5 項，排除 DEV-22 單程序 1 項。Starlette 提示 TestClient 的 httpx 棄用。最終候選重跑見 PR 本文。
 - C 同步前後皆退出 0。共用 SQL 語法從 9 檔 2712 條增到 10 檔 2728 條，契約 14 模組、240 操作、407 schema、64 事件、447 正例、475 反例。文件 224 驗收案例、182 追溯列。公開倉庫及差異檢查通過。
-- 本機未啟動 PG、產品、預覽、瀏覽器或 Compose。沒有更動 migration、共用產生檔、現役設定、CI 或外部專案。正式治理 schema、事件晉升、正式來源、權限與稽核鏈接線、S21.2 畫面、跨模組 inbox、金流與交付核帳、文件與簽章復原、正式 RPO/RTO 與完整 DR 仍留 UX5-OPS。此處只量測合成復原點、備份及還原核對時間。
+- 本機未啟動 PG、產品、預覽、瀏覽器或 Compose。沒有更動 migration、共用產生檔、現役設定、CI 或外部專案。治理資料表已由 DEV-24 接回。事件晉升、正式來源、權限與稽核鏈接線、S21.2 畫面、跨模組 inbox、金流與交付核帳、文件與簽章復原、正式 RPO/RTO 與完整 DR 仍留 UX5-OPS。此處只量測合成復原點、備份及還原核對時間。

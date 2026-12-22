@@ -2,6 +2,8 @@
 
 本卡接回 [UX5-OPS](../../../project/ux-v5-workpackets/UX5-OPS.md) W02 原鍵查原、W04 三類治理、W05 交易恢復。實作範圍為 UC-21-D/E/F 的後端儲存，對應 S21.3 資安及個資、S21.2 供應商。畫面、正式掛載、跨登入、外送與整體復原演練仍由母卡驗收。
 
+> 本文保留 DEV-22 歷史實測。自 [DEV-24](ux5-governance-migration.md) 起，持久化與還原只載入編號清單，無額外授權。治理事件仍使用暫存目錄。下列舊版結果不計入 DEV-24。
+
 ## 版本和責任
 
 - 指定起點 `83027a6b4826dbed5de4aa86513474b6c4ad4454`。在隔離分支 `codex/ux5-ops-dev-22` 核對沒有現存遠端分支、PR、CI 或候選後，以 `git fetch origin` 和 `git merge --ff-only origin/dev` 前進至基準 `1e18ee78fd9fb03200f274a88034561766178d8d`。兩項新增提交只涉及 bonus、ledger。
@@ -14,7 +16,7 @@
 | --- | --- |
 | [composition.py](../../../apps/api/src/modules/recovery/composition.py) | configure_trusted_governance、_Binding、_CaseAccess.allowed、compose_recovery 和三個服務的公開方法。只替換明確配置後的命令與查詢儲存。 |
 | [postgres_repository.py](../../../apps/api/src/modules/recovery/postgres_repository.py) | scope、committed_version、aggregate、execute、_audit、_outbox。核對 [audit](../../../apps/api/src/modules/audit/postgres_repository.py)、[AML](../../../apps/api/src/modules/aml_cft/postgres_repository.py)、[平台命令](../../../apps/api/src/longhao_platform/bus.py)、[指紋](../../../apps/api/src/longhao_platform/store.py) 和 core 正式表。未借用其他模組私有交易。 |
-| [提案 SQL](../../../database/proposals/ux-v5/ops/governance-persistence.sql) 和[契約](../../../database/proposals/ux-v5/ops/governance-persistence-contract.md) | 附加不可變版本、三筆同租戶證據外鍵、FORCE RLS。未改正式 migration 或權限。 |
+| [現行 0010](../../../database/migrations/0010_recovery_governance.sql) 和[契約](../../../database/proposals/ux-v5/ops/governance-persistence-contract.md) | 附加不可變版本、三筆同租戶證據外鍵、FORCE RLS。DEV-22 當時只驗提案，現由 0010 授權。 |
 | [專項測試](test_ux5_governance_persistence.py) 和本文 | DEV-20 的 [issuer、NativeSources](test_ux5_trusted_governance.py) 與 [proposal_config](test_ux5_governance_composition.py) 提供合成身分、原件、授權和事件契約。HTTP TestClient 經現有路由、命令核心、EventCatalog。無監聽產品服務，無複製或套用 DEV-21。 |
 
 ## 觸發、證據與缺口
@@ -27,7 +29,7 @@
 | 兩連線競爭 | test_competing_connections 以兩個獨立 app 實例、barrier 和 PG 鎖等待確認兩個 backend。同鍵初建只應一筆提交與一次重播。不同鍵同版 refresh 須一筆 200、一筆 412，sequence_no 為 1、2。 | C 本機略過，待 H。 |
 | 交易故障與缺事件 | test_failure_at_each_write_and_commit 對三案分別使 audit、outbox、receipt、revision 寫入及延遲提交失敗，驗證無殘留，原鍵仍能首送。另使更新的 outbox INSERT 被略過，原 v1 可重播。test_unregistered_events_rollback 以原有 64 事件目錄要求三案 500 並回滾成功稽核。 | C 的兩項 PG 測試本機略過，待 H。B 已驗既有記憶體缺約路徑。 |
 | 持久化失聯和外部邊界 | test_configured_store_unavailable_never_uses_memory 指向不存在的隔離 socket，十路徑 503、未認證 POST 401、無成功回執或診斷外洩。所有 PG 測試對 runtime.store 的讀取、命令及拒絕紀錄設置失敗探針，監測三類合成來源的額外呼叫。 | C 實跑失聯，未連外。正常 PG 成功後的監測待 H。 |
-| DDL 與角色 | test_offline_proposal 在全新 initdb 用 PostgreSQL 16.2 單程序套用正式 0001–0005 及提案，驗證強制 RLS 旗標和四項外鍵。初次未開 notice，2 過 1 敗，exit 1。啟用 log_min_messages=notice 後重跑專項 1 過，exit 0。 | C 已驗離線 DDL。單程序 postgres 身分無法證明一般角色隔離。 |
+| DDL 與角色 | 舊版離線案例在全新 initdb 用 PostgreSQL 16.2 單程序套用正式 0001–0005 及提案，驗證強制 RLS 旗標和四項外鍵。初次未開 notice，2 過 1 敗，exit 1。啟用 log_min_messages=notice 後重跑專項 1 過，exit 0。 | C 已驗離線 DDL。單程序 postgres 身分無法證明一般角色隔離。 |
 | 獨審及必要 CI | H 須對應完整候選。請核對三個 jobs、五條 PG 案例與該工作流測試結論。 | 交接時待 GitHub bus 與指定 reviewer 紀錄。 |
 
 ## 可重跑命令
@@ -52,10 +54,10 @@ python3 -B scripts/validate_docs.py
 python3 -B scripts/check_public_repository.py
 git diff --check 1e18ee78fd9fb03200f274a88034561766178d8d
 git diff --exit-code dd1223c64b92bc236a6b3b8a88eda42459637860 HEAD -- apps/api/src/modules/recovery \
-  "$T" database/proposals/ux-v5/ops/governance-persistence.sql
+  "$T" database/proposals/ux-v5/ops/
 ```
 
-H 使用既有 [ci.yml](../../../.github/workflows/ci.yml) 的 contracts-and-documentation 模組迴圈。核對 tests/modules/recovery/ 區段的 OPS-22 節點名稱、PG 版本、migration 訊息和 pytest 結果。五項多連線測試各建一次私有 Unix socket 合成庫。postgres 僅做架設、合成資料、故障注入與核對，另作拒絕特權登入反例。應用以 recovery_test 非特權登入後切 longhao_m14。other_test 只屬 longhao_m10。獨立 database-runtime-and-isolation job 只驗正式 migration，不能補算本提案。缺 PG16+ 或節點略過須保留缺口。
+H 使用既有 [ci.yml](../../../.github/workflows/ci.yml) 的 contracts-and-documentation 模組迴圈。核對 tests/modules/recovery/ 區段的 OPS-22 節點名稱、PG 版本、migration 訊息和 pytest 結果。五項多連線測試各建一次私有 Unix socket 合成庫。postgres 僅做架設、合成資料、故障注入與核對，另作拒絕特權登入反例。應用以 recovery_test 非特權登入後切 longhao_m14。other_test 只屬 longhao_m10。DEV-22 當時的 database-runtime-and-isolation job 尚無治理 migration。缺 PG16+ 或節點略過須保留缺口。
 
 ## 本機結果
 

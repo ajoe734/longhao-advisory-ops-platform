@@ -132,3 +132,29 @@ ROLLBACK;
 ```
 
 5. 提交前失敗先 ROLLBACK，核清原因後從乾淨 0007 重試。提交後先停寫及保全，優先前向修補。若需還原，依第 3 節在隔離庫比對每個租戶及請款的版本物件、原收據指紋、事件與稽核唯一關聯，逐筆核對 CAS 版本鏈、maker/checker 歸屬和備份後增量。缺件時停止該範圍服務，不以記憶體補寫。不確定提交結果時先查原收據，禁止盲目重送或重播外部副作用。未引用的預寫物件依[持久化契約](proposals/ux-v5/ledger/payables-contract.md)隔離保全。
+
+## 11. UC-21 0010
+
+1. 停止治理寫入和外送，依第 2 節取得互斥鎖、備份並核對 0001–0009 的完整歷史及 checksum。新庫依序套用編號清單。已登錄且相同的 0010 由 runner 跳過。任何缺版或 checksum 差異都停止。
+2. 下列前兩項都須存在，末項須為 NULL。缺少任一標記、已有空的 recovery 命名空間、舊提案殘留或重跑，[0010](migrations/0010_recovery_governance.sql) 都以 SQLSTATE 55000 拒絕。保留舊物件、授權、回執與資料，交由資料負責人按租戶核對版本鏈與證據，不可刪除或改名繞過檢查。
+
+```sql
+SELECT to_regclass('kyc.m03_state_revision'), to_regclass('finance.payable_history'),
+       to_regnamespace('recovery');
+```
+
+3. 這次變更在一筆交易中新增一張空表，不回填、不更新既有列。外鍵會在 core.tenant、core.idempotency_record、core.audit_event 和 core.outbox 取得 SHARE ROW EXCLUSIVE 鎖。先評估寫入衝突、WAL 與複寫延遲。單次等鎖限 5 秒、單一敘述限 120 秒。維護窗屆滿由 runner 取消並回滾。
+4. 用受控身分逐主鍵逐欄核對原資料與備份，確認新表空白、欄位符合字典、[驗證器](tools/verify_database.py) 的 GOVERNANCE_SCHEMA_SQL 通過。下列查詢應得到全部 true。M14 只有 schema USAGE，讀寫欄位依 [0010](migrations/0010_recovery_governance.sql) 所列，無整表權限。先完成資料庫升級再啟用相容版本的 repository。缺少強制 RLS、錯誤的政策角色或租戶條件均拒絕服務。
+
+```sql
+BEGIN;
+SET LOCAL ROLE longhao_m14;
+SELECT relrowsecurity, relforcerowsecurity, row_security_active(oid),
+       has_column_privilege(oid,'state','SELECT'), has_column_privilege(oid,'audit_id','INSERT'),
+       NOT has_column_privilege(oid,'audit_id','SELECT'), NOT has_column_privilege(oid,'created_at','INSERT'),
+       NOT has_table_privilege(oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+FROM pg_class WHERE oid='recovery.governance_revision'::regclass;
+ROLLBACK;
+```
+
+5. 未提交時先 ROLLBACK，排除原因再從乾淨基準重試。提交後若異常，維持停寫、保全證據並優先前向修補。必要時按第 3 節在隔離庫還原，核對原件、權威版本、歷次回應、原鍵指紋、稽核、事件及備份後增量。未知結果先以原鍵查原，禁止切到空庫、記憶體或重送外部動作。[治理演練](../tests/modules/recovery/ux5-governance-migration.md)只驗合成案例。正式來源、角色備份、政策核准與跨模組對帳仍須分別驗收。

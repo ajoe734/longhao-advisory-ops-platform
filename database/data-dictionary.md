@@ -1,6 +1,6 @@
 # 資料字典
 
-版本 1.4.0。由 `tools/build_schema.py` 生成，包含 0001–0007、0009；0008 由 MATCH-DEV-13 另案保留，尚未在此列入。受限缺件見 `aml.history_gap`。
+版本 1.5.0。由 `tools/build_schema.py` 生成，包含 0001–0007、0009–0010。0008 的 `kyc.m03_state_revision` 已有正式 migration，尚未列入字典。受限缺件見 `aml.history_gap`。
 
 除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。
 
@@ -3266,3 +3266,36 @@
 - `FOREIGN KEY (tenant_id, approved_by) REFERENCES core.actor (tenant_id, id)`
 - `CREATE INDEX ix_payable_submission ON finance.payable_history (tenant_id, submitted_by)`
 - `CREATE INDEX ix_payable_approval ON finance.payable_history (tenant_id, approved_by)`
+
+## recovery.governance_revision
+
+**寫入負責：** M14。**用途：** UC-21 治理案件逐版狀態、原回應與提交證據
+
+**保存分類：** `audit`。**歷史保護：** append-only，UPDATE/DELETE 被拒絕。
+
+| 欄位 | PostgreSQL 型別 | 必填 | 分類 | 說明 |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | 是 | internal | 組織隔離鍵 FK: `core.tenant`。 |
+| `aggregate_type` | `text` | 是 | internal | 資安事件、個資請求或供應商案件 |
+| `aggregate_id` | `uuid` | 是 | internal | 原案件識別碼 |
+| `version` | `integer` | 是 | internal | 成功命令的案件版本，從一開始 |
+| `state` | `jsonb` | 是 | personal | 當版案件完整狀態，含受限原件參照及處理歷史 |
+| `response` | `jsonb` | 是 | internal | 原命令回應，重播仍須重新授權 |
+| `receipt_id` | `uuid` | 是 | internal | 同租戶原鍵及請求指紋所在的命令回執 |
+| `audit_id` | `uuid` | 是 | internal | 同租戶成功稽核紀錄 |
+| `event_id` | `uuid` | 是 | internal | 同租戶 outbox 事件識別碼 |
+| `created_at` | `timestamptz` | 是 | internal | 資料庫記錄的新增時間 預設 `clock_timestamp()`。 |
+
+**約束：**
+
+- `CHECK (aggregate_type IN ('security_incident', 'privacy_request', 'vendor_engagement'))`
+- `CHECK (version > 0)`
+- `CHECK (jsonb_typeof(state) = 'object')`
+- `CHECK (jsonb_typeof(response) = 'object')`
+- `PRIMARY KEY (tenant_id, aggregate_type, aggregate_id, version)`
+- `FOREIGN KEY (tenant_id, receipt_id) REFERENCES core.idempotency_record (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, audit_id) REFERENCES core.audit_event (tenant_id, id)`
+- `FOREIGN KEY (tenant_id, event_id) REFERENCES core.outbox (tenant_id, event_id)`
+- UNIQUE `(tenant_id, receipt_id)`。
+- UNIQUE `(tenant_id, audit_id)`。
+- UNIQUE `(tenant_id, event_id)`。

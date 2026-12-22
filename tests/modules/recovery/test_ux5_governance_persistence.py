@@ -1,6 +1,7 @@
 """UC-21-D/E/F across fresh interpreters, using DEV-20's proposal registry and issuer."""
 import multiprocessing
 import os
+import re
 import subprocess
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -16,7 +17,8 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from longhao_platform.contracts import PlatformConfig, ROOT
+from database.tools.verify_database import numbered_migrations
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.types import Command, PlatformError
 from modules.recovery.composition import configure_trusted_governance
@@ -29,8 +31,7 @@ from test_ux5_governance_composition import (
 from test_ux5_trusted_governance import NativeSources, bootstrap, mounted
 from tests.modules.audit.verify_population_schema import binaries
 
-PROPOSAL = ROOT / "database/proposals/ux-v5/ops/governance-persistence.sql"
-SCHEMA = [*sorted((ROOT / "database/migrations").glob("*.sql")), PROPOSAL]
+SCHEMA = numbered_migrations()
 OTHER = UUID(int=202621)
 APP = "recovery_test"
 
@@ -180,34 +181,34 @@ def engine():
         yield pg, env, root, data
 
 
-def test_offline_proposal(engine):
+def offline_sql(engine, *scripts, errors=()):
+    """Single-user catalog probes only. Keep a separate command boundary per file."""
     pg, env, _, data = engine
-    checks = """
-    DO $$
-    BEGIN
-        IF NOT EXISTS (SELECT FROM pg_class WHERE oid='recovery.governance_revision'::regclass
-                       AND relrowsecurity AND relforcerowsecurity) THEN
-            RAISE EXCEPTION 'missing tenant isolation';
-        END IF;
-        IF (SELECT count(*) FROM pg_constraint WHERE conrelid='recovery.governance_revision'::regclass
-            AND contype='f') <> 4 THEN RAISE EXCEPTION 'missing evidence links'; END IF;
-        RAISE NOTICE 'governance proposal installed';
-    END $$;
-    """
-    scripts = [path.read_text() for path in SCHEMA] + [checks]
     script = "\n\n".join("\n".join(line for line in part.splitlines() if line.strip()) for part in scripts)
     run = subprocess.run([pg / "postgres", "--single", "-j", "-D", data, "-c", "log_min_messages=notice",
                           "-c", "shared_memory_type=mmap",
                           "-c", "dynamic_shared_memory_type=mmap", "postgres"], env=env, input=script + "\n\n",
                          text=True, capture_output=True, check=True)
-    assert not any(word in run.stderr for word in ("ERROR:", "FATAL:", "PANIC:")), run.stderr
-    assert "NOTICE:  governance proposal installed" in run.stderr
+    failures = re.findall(r"\b(?:ERROR|FATAL|PANIC):\s+(.+)", run.stderr)
+    assert failures == list(errors), failures
+    return run.stderr
+
+
+def test_offline_numbered_install(engine):
+    # Same relation and columns selected by the repository after SET LOCAL ROLE.
+    offline_sql(engine, *(path.read_text() for path in SCHEMA), """
+        SET ROLE longhao_m14;
+        SELECT tenant_id,aggregate_type,aggregate_id,version,state,response,receipt_id,event_id
+        FROM recovery.governance_revision;
+    """)
 
 
 @pytest.fixture
 def cluster(request, capsys):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("multi-connection PostgreSQL requires the authorized hosted workflow")
+    assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert os.environ.get("GITHUB_JOB") == "contracts-and-documentation"
     pg, env, root, data = request.getfixturevalue("engine")
     ctl = [pg / "pg_ctl", "-D", data, "-w"]
     subprocess.run([*ctl, "start", "-l", Path(root) / "log", "-o", f"-h '' -k {root}"], env=env, check=True)
@@ -218,8 +219,6 @@ def cluster(request, capsys):
             admin.execute("""
                 CREATE ROLE recovery_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m14;
                 CREATE ROLE other_test LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10;
-                GRANT USAGE ON SCHEMA recovery TO longhao_m14;
-                GRANT SELECT, INSERT ON recovery.governance_revision TO longhao_m14;
                 CREATE FUNCTION core.synthetic_prior() RETURNS text LANGUAGE sql SECURITY DEFINER
                     SET search_path=pg_catalog AS $$
                         SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
@@ -234,7 +233,7 @@ def cluster(request, capsys):
                     admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
                                      VALUES (%s,%s,%s,'human','synthetic')""", (tenant, PERSONAS_BY_KEY[name].id, name))
             with capsys.disabled():
-                print(f"OPS-22 {request.node.name} PG {admin.info.server_version} migrations + proposal applied, "
+                print(f"OPS-22 {request.node.name} PG {admin.info.server_version} through {SCHEMA[-1].name}, "
                       "recovery_test / longhao_m14")
             yield root, admin
     finally:
@@ -265,6 +264,27 @@ def _postgres(config, originals, version, socket):
             assert view.status_code == 200 and view.json()["version"] == 1
             saved[uid] = response.json(), view.json(), UUID(response.headers["x-correlation-id"])
     return saved
+
+
+def _historical_privacy(config, originals, socket):
+    cases = Cases(originals)
+    root, uid, name, _, body = cases.cases[1]
+    cases.versions[uid] = 2
+    path = f"{root}/{uid}"
+    with persistent(config, cases, socket) as client:
+        view = client.get(path, headers=auth(name))
+        assert view.status_code == 200 and view.json()["version"] == 2
+        original = post(client, path, auth(name), body)
+        assert original.status_code == 200 and original.headers["idempotency-replayed"] == "true"
+        assert client.get(path, headers=auth(name)).json() == view.json()
+        return original.json()
+
+
+def evidence(db):
+    # Retain raw JSON text, including receipt expiry at infinity, and all audit outcomes.
+    return {name: db.execute(sql.SQL("SELECT to_jsonb(t)::text FROM {} t ORDER BY 1").format(
+                sql.Identifier(*name.split(".")))).fetchall()
+            for name in ("recovery.governance_revision", "core.idempotency_record", "core.audit_event", "core.outbox")}
 
 
 def test_postgres_restart_and_authority(cluster, proposal_config):
@@ -335,6 +355,10 @@ def test_postgres_restart_and_authority(cluster, proposal_config):
         denied(post(client, path, auth(name), body))
         assert counts(db) == (4,) * 4
 
+    before = evidence(db)
+    assert process(_historical_privacy, proposal_config, cases.originals, socket) == first[uid][0]
+    assert evidence(db) == before
+
 
 def test_tenant_isolation_and_database_role(cluster, proposal_config):
     socket, db = cluster
@@ -366,14 +390,31 @@ def test_tenant_isolation_and_database_role(cluster, proposal_config):
         with persistent(proposal_config, cases, socket, user=role) as client:
             unavailable(client.get(path, headers=auth(name)))
             unavailable(post(client, path, auth(name), body))
-    db.execute("REVOKE SELECT ON recovery.governance_revision FROM longhao_m14")
+    db.execute("REVOKE SELECT (state) ON recovery.governance_revision FROM longhao_m14")
     with persistent(proposal_config, cases, socket) as client:
         unavailable(client.get(path, headers=auth(name)))
-    db.execute("GRANT SELECT ON recovery.governance_revision TO longhao_m14")
-    db.execute("ALTER TABLE recovery.governance_revision NO FORCE ROW LEVEL SECURITY")
-    with persistent(proposal_config, cases, socket) as client:
-        unavailable(post(client, path, auth(name), body))
     assert counts(db) == (2,) * 4
+
+
+@pytest.mark.parametrize("drift", [
+    "ALTER TABLE recovery.governance_revision NO FORCE ROW LEVEL SECURITY",
+    "ALTER POLICY tenant_isolation ON recovery.governance_revision TO PUBLIC",
+    "ALTER POLICY tenant_isolation ON recovery.governance_revision TO longhao_m10",
+    "ALTER POLICY tenant_isolation ON recovery.governance_revision WITH CHECK (true)",
+])
+def test_force_rls_and_tenant_policy_required(cluster, proposal_config, drift):
+    socket, db = cluster
+    cases = Cases()
+    root, uid, name, _, body = cases.cases[1]
+    with persistent(proposal_config, cases, socket) as client:
+        path = f"{root}/{uid}"
+        assert post(client, path, auth(name), body).status_code == 200
+        cases.versions[uid] = 1
+        before = evidence(db)
+        db.execute(drift)
+        unavailable(client.get(path, headers=auth(name)))
+        unavailable(post(client, path, auth(name), body))
+        assert evidence(db) == before
 
 
 def test_competing_connections(cluster, proposal_config):
