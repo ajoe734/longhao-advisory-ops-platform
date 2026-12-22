@@ -126,3 +126,31 @@ class SinglePromptTests(unittest.TestCase):
         os.environ.pop("ORCH_MCP_APPROVAL")
         self.assertEqual(self.hook()["permissionDecision"], "ask")
         self.assertEqual(self.pending()[0]["tool_use_id"], "id-1")
+
+    def test_live_deny_of_one_call_does_not_bind_a_new_call(self):
+        # Call A and call B share a session, tool and input but are distinct
+        # operations (distinct tool_use_id). A's live denial must not be
+        # replayed onto B; B has to be resubmitted for its own review.
+        os.environ["ORCH_SESSION_ID"] = "sid"
+
+        def resolve_deny(config, approval_id, **_):
+            return queue.resolve_approval(config, approval_id, decision="deny", note="Operator denied A.")
+
+        with mock.patch.object(mcp, "wait_for_decision", side_effect=resolve_deny):
+            self.assertEqual(self.prompt(tool_use_id="A"), "deny")
+        self.assertIsNone(self.hook("PermissionRequest", call="B"))
+        self.assertEqual(self.pending(), [])
+
+    def test_pending_live_call_does_not_block_a_new_hook_only_entry(self):
+        # Call A is still pending through the live MCP prompt. Once the
+        # worker falls back to hook-only operation, call B must get its own
+        # queue entry instead of being silently merged into A's.
+        os.environ["ORCH_SESSION_ID"] = "sid"
+        with mock.patch.object(mcp, "wait_for_decision", return_value={"status": "timeout"}):
+            self.assertEqual(self.prompt(tool_use_id="A"), "deny")  # times out, stays pending
+        first_id = self.pending()[0]["approval_id"]
+        os.environ.pop("ORCH_MCP_APPROVAL")
+        self.assertEqual(self.hook(call="B")["permissionDecision"], "ask")
+        pending = self.pending()
+        self.assertEqual(len(pending), 2)
+        self.assertIn(first_id, {item["approval_id"] for item in pending})

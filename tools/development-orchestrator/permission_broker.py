@@ -2206,12 +2206,14 @@ def _matching_approval(
     pending_match = None
     history_match = None
     for item in state.get("pending", []):
+        if item.get("mcp_invocation"):
+            continue  # A live prompt's own pending entry belongs only to its call.
         item_signature = _approval_signature(item.get("session_id"), item.get("tool_name") or "", item.get("tool_input") or {})
         if item_signature == signature:
             pending_match = item
     for item in reversed(state.get("history", [])):
-        if item.get("mcp_invocation") and item.get("decision") == "allow":
-            continue  # A live prompt's result does not grant future calls.
+        if item.get("mcp_invocation"):
+            continue  # A live prompt's result, allow or deny, binds only its own call.
         item_signature = _approval_signature(item.get("session_id"), item.get("tool_name") or "", item.get("tool_input") or {})
         if item_signature == signature:
             history_match = item
