@@ -11,7 +11,7 @@
   - [subscription-persistence-contract.md](../../database/proposals/ux-v5/subscriptions/subscription-persistence-contract.md)（SHA-256：`dd58c4c5313b547efc97b0e306a5d8a2f5629091353b414e5d83d6337f9496fe`）
   - [test_ux5_subscription_persistence.py](test_ux5_subscription_persistence.py)（SHA-256：`85ccd0aff172277cd3f31cf4fd4a4cfb5e807dd738071e53684e79d0c03d9344`）
   - `tests/diagnostics/ux5-subscription-persistence.md`（本檔）
-- **實測環境**：Linux、`Python 3.12.3`、`pytest 9.2.0`、`psycopg 3.3.9`、`pglast v8.9`、`pgserver` 隨附 `PostgreSQL 16.2`（私有 Unix socket 暫存叢集，無 TCP、無 Docker Compose、無產品伺服器、非特權使用者 `subscription_worker`）。
+- **實測環境**：Linux、`Python 3.12.3`、`pytest 9.2.0`、`psycopg 3.3.9`、`pglast v8.9`、`pgserver 0.1.4` 隨附 `PostgreSQL 16.2`（私有 Unix socket 暫存叢集，無 TCP、無 Docker Compose、無產品伺服器、非特權使用者 `subscription_worker`）。
 
 ## 2. CI 覆蓋說明與實跑命令
 
@@ -39,12 +39,13 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEB
 
 | 檢查項目 | 退出碼 | 實跑數（pass / fail / skip） | 備註 |
 |---|---|---|---|
-| `tests/diagnostics/test_ux5_subscription_persistence.py` | 0 | `7 passed / 0 failed / 0 skipped`（9.01s） | 套用正式 `0001..0010` + 本提案；另於獨立庫驗證 `0001..0010` + `pricing/quote-lifecycle.sql` + 本提案並存無衝突 |
+| `tests/diagnostics/test_ux5_subscription_persistence.py` | 0 | `7 passed / 0 failed / 0 skipped`（9.28s） | 套用正式 `0001..0010` + 本提案；另於獨立庫驗證 `0001..0010` + `pricing/quote-lifecycle.sql` + 本提案並存無衝突 |
 | `qa/test_ux_v4_subscriptions.py` + `tests/modules/contracts_entitlements/test_uat.py` | 0 | `30 passed / 0 failed / 0 skipped`（32.41s） | 含既有 FastAPI/Starlette 棄用警告 2 則 |
 | `scripts/validate_contracts.py` | 0 | `passed`（14 modules / 240 ops / 407 schemas / 64 events） | 契約靜態驗證 |
 | `scripts/validate_sql.py` | 0 | `PASS`（14 files / 2819 top-level statements） | 既有正式 SQL 語法檢查 |
-| `scripts/check_public_repository.py` | 0 | `PASS`（2125 files） | 公開倉庫敏感資訊與檔型檢查 |
-| `scripts/validate_docs.py` | 0 | 待本報告落盤後重跑（見 §4） | 補齊本檔前僅報本檔尚未建立之連結錯誤 |
+| `scripts/check_public_repository.py` | 0 | `PASS`（2126 files） | 公開倉庫敏感資訊與檔型檢查 |
+| `scripts/validate_docs.py` | 0 | `PASS`（14 parallel modules / 240 API ops / 224 acceptance cases / 182 trace rows） | 全倉庫連結與追溯檢查通過 |
+| `git diff --check` / `git show --format= --check HEAD` | 0 | `PASS` | 無空白／格式錯誤 |
 
 ## 3. §0.7 逐項驗收對照表
 
@@ -65,6 +66,6 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEB
   1. `test_sql_syntax_rls_grants_and_pricing_proposal_compatibility` 查詢 `pg_class` 補上 `c.relkind = 'r'`，排除索引物件。
   2. `test_same_request_key_same_content_replays_different_content_rejected` 跨客戶重用鍵測試改傳入既有合法 `receipt_1`，使測試真正穿過 trigger 並觸發 `UNIQUE (tenant_id, actor_id, idempotency_key)`（`23505`）。
   3. 針對 PostgreSQL `BEFORE INSERT` 觸發器先於 RLS `WITH CHECK` 執行之特性，於四支 `BEFORE INSERT` 觸發器開頭補上 `NEW.tenant_id IS DISTINCT FROM core.current_tenant_id()` → `RAISE ... ERRCODE = '42501'`，消除跨租戶錯誤碼探測差異並確保 Fail-Closed。
-- **本檔寫入後最終驗證結果**：`validate_docs.py`、`check_public_repository.py`、`git diff --check` 及 `test_ux5_subscription_persistence.py` 須於本報告更新完成後重跑並全數通過（實際退出碼見本次交付回報）。
+- **本檔寫入後最終驗證結果**：`validate_docs.py`（退出碼 0，14 modules / 240 API ops / 224 acceptance cases / 182 trace rows）、`check_public_repository.py`（退出碼 0，2126 files）、`git diff --check` / `git show --format= --check HEAD`（退出碼 0）及 `test_ux5_subscription_persistence.py`（退出碼 0，`7 passed / 0 failed / 0 skipped`，9.28s，`pgserver 0.1.4` / `PostgreSQL 16.2`）皆已全數通過。
 - **環境推送能力檢查**：開工以 `GIT_TERMINAL_PROMPT=0 git push --dry-run origin HEAD:refs/heads/antigravity2/ux5-subscription-dev-5` 與 `gh auth status` 檢查，結果分別為 `fatal: could not read Username for 'https://github.com': terminal prompts disabled` 與 `You are not logged into any GitHub hosts.`。依任務規定保留本地提交並立即回報，不借用他人憑證。
 - **接回方式與待辦**：待分支由具備憑證之流程推送並通過 Claude 獨審與同版 CI 合併後，由 [UX5-SUBSCRIPTION](../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 依本契約與 `UX5-PRICING` 排定 `apps/api/src/modules/subscriptions/` 寫入順序，再實作 `PostgresSubscriptionRepository` 替換四個字典並補齊服務重啟復原測試。
