@@ -31,13 +31,14 @@ from conftest import (
 from modules.report_signature.automation import LocalDraftAssistant, ReportDraftAssistService
 from modules.report_signature.domain import (
     ActorContext, ConflictError, DependencyUnavailableError, DomainError, ForbiddenError, IdempotencyReceipt,
-    StaleVersionError, canonical_hash, utc_now, wire_time,
+    NotFoundError, StaleVersionError, canonical_hash, utc_now, wire_time,
 )
 from modules.report_signature.ports import (
     FakeCandidateLineage, FakeQualificationRegistry, FakeReviewCaseDirectory, QualifiedCredential,
     SignatureSessionHandle,
 )
 from modules.report_signature.postgres_repository import PostgresReportSignatureRepository, _comparable
+from modules.report_signature.repository import InMemoryRepository
 from modules.report_signature.service import ReportSignatureService, _CommandReceipt
 from workers.tasks.report_signature.consumer import M07EventConsumer
 from workers.tasks.report_signature.tasks import LocalEventBus, OutboxPublisher, SignatureExpiryReconciler
@@ -463,7 +464,10 @@ def test_unknown_signature_is_recovered_across_processes_without_a_second_signat
     assert [item.id for item in restarted.reviews.values()] == review_ids
     assert [item.decision for item in restarted.reviews.values()] == ["request_changes", "approve", "approve"]
     stored = restarted.versions[TENANT, version["id"]]
-    assert stored.to_api([]) == version and stored.required_review_ids == review_ids[1:]
+    # Requesting the signature moved the status on; the frozen content did not change.
+    moved = {"state": "signature_pending", "version": 6, "updated_at": original.data["updated_at"]}
+    assert stored.to_api([]) == {**version, "allowed_actions": [], **moved}
+    assert stored.required_review_ids == review_ids[1:]
     request = restarted.signature_requests[TENANT, original.data["id"]]
     assert request.to_api([]) == original.data and request.status == "pending"
 
@@ -493,6 +497,17 @@ def test_unknown_signature_is_recovered_across_processes_without_a_second_signat
     assert (TENANT, revocation.publication_withdrawal_event_id) in final.outbox
     counts = _counts(pg)
     assert (counts["report.signature_request"], counts["report.signature"], counts["report.revocation"], counts["core.outbox"]) == (1, 1, 1, 3)
+
+
+def test_process_local_control_forgets_the_pending_request(pg):
+    desk = _Desk(pg.dsn, repository=InMemoryRepository())
+    version = desk.frozen()
+    session = desk.sign(version).data
+    restarted = _Desk(pg.dsn, repository=InMemoryRepository())
+    with pytest.raises(NotFoundError):
+        restarted.sign(version)
+    with pytest.raises(NotFoundError):
+        restarted.callback(session, version)
 
 
 def test_lost_commit_acknowledgement_replays_the_committed_request(pg, monkeypatch):
