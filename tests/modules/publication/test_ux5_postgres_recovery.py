@@ -729,11 +729,12 @@ def test_commit_failure_rolls_back_business_rows_audit_and_outbox_together(pg):
     assert withdraw().data["state"] == "withdrawn" and withdraw().idempotency_replayed
 
 
-def test_baseline_publication_gate_still_blocks_unsigned_evidence(pg):
+def test_baseline_publication_gate_blocks_revoked_evidence_until_the_event_arrives(pg):
     app = _app(pg.dsn)
     series = create_series(app.service, ANALYST_CONTEXT, "series:gate").data
     _, (event,) = _draft(pg.db, app, series["id"], 1)
     app.consumer.consume(event)
+    valid, (later,) = _draft(pg.db, app, create_series(app.service, ANALYST_CONTEXT, "series:valid", strategy="other").data["id"], 1)
     # M07 revoked it, but the event has not reached M08 yet.
     pg.db.execute(
         "INSERT INTO report.revocation(tenant_id, signature_id, actor_id, reason_code, revoked_at) VALUES (%s, %s, %s, 'x', %s)",
@@ -743,6 +744,15 @@ def test_baseline_publication_gate_still_blocks_unsigned_evidence(pg):
     with pytest.raises(ConflictError) as caught:
         app.worker.run_once("worker")
     assert caught.value.code == "publication_evidence_rejected" and _counts(pg) == before
+    # The refused job keeps its lease. Once the revocation is delivered, a
+    # restarted worker closes it and publishes the other recommendation.
+    restarted = _app(pg.dsn)
+    restarted.clock.advance(31)
+    restarted.consumer.consume(revocation_event(event["aggregate_id"], event["payload"]["signature_id"]))
+    restarted.consumer.consume(later)
+    result = restarted.worker.run_once("restarted")
+    assert (result.processed, result.dead_lettered) == (1, 1)
+    assert list(restarted.repository.snapshot().publications_by_version) == [(TENANT, valid["id"])]
 
 
 # ---- values the schema cannot hold -------------------------------------
