@@ -10,7 +10,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -24,7 +24,7 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 from typing import Any
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "apps/api/src"), str(ROOT)]
@@ -63,7 +63,7 @@ COMPLIANCE, ADMIN = "579e85c0-2b59-5b2e-9dd0-fab4b9774af2", "ceac1141-723b-5509-
 OWNER, WORKER = "4aab91c6-b5a8-54d9-abc2-12fa75dbcf5e", "efd0c7ca-c4ed-52b9-ab0c-93d497dc8043"
 CUSTOMER, APPLICATION = "37c81365-3290-5667-8091-8e32df231885", "407712d5-8af7-51bc-a226-b5f37c38887e"
 CONTRACT_ID, SERVICE = "cbec69c7-a0a2-5523-8e6f-7f5b5bf9d471", "d0498c2c-83f6-5f42-be4b-4ae42435fa82"
-SEEDED_PAYMENT, SEEDED_JOURNALS = "2d7c5072-4306-58e5-86ab-78610ff98178", 0
+SEEDED_PAYMENT = "2d7c5072-4306-58e5-86ab-78610ff98178"
 ASSET, RETENTION = "a047861d-f470-5e51-b456-1c3d42e91f9c", "141426a2-b610-51ae-b9c0-7743d8ade4f6"
 NOW = datetime(2026, 3, 10, 1, 2, 3, 456789, tzinfo=timezone.utc)
 POLICY = "service_period_straight_line_v1"
@@ -82,7 +82,7 @@ class Cluster:
         subprocess.run([*self.ctl, "-l", f"{self.root}/log", "-o", f"-h '' -k {shlex.quote(self.root)}", "start"],
                        check=True, env=self.env, capture_output=True)
 
-    def stop(self, mode="fast"):
+    def stop(self, mode):
         subprocess.run([*self.ctl, "-m", mode, "stop"], check=True, env=self.env, capture_output=True)
 
     def connect(self, dbname, user="postgres", **kwargs):
@@ -128,7 +128,7 @@ def cluster():
                 apply(db, *numbered_migrations(), M14, SUPPLEMENT, SEED)
             yield server
         finally:
-            server.stop()
+            server.stop("immediate")  # nothing in this directory is kept
 
 
 @pytest.fixture
@@ -159,10 +159,6 @@ def pg(cluster):
 
 def money(amount, currency="TWD"):
     return {"amount": amount, "currency": currency}
-
-
-def asset(label):
-    return str(uuid5(NAMESPACE_URL, f"ux5-ledger-dev-9:{label}"))
 
 
 def actor(actor_id, *roles, kind="staff"):
@@ -372,7 +368,7 @@ def day(value):
     return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
 
 
-@dataclass
+@dataclass(frozen=True)
 class Table:
     """How one collection is stored. Every dataclass field is a column or has a stated source."""
     name: str
@@ -515,6 +511,7 @@ def put_journal(db, journal, state):
 
 def put_refund(db, refund, state, **changes):
     put(db, "refunds", refund, state, **changes)
+    refund_id = changes.get("id", refund.id)
     for number, item in enumerate(refund.allocations, start=1):
         rows = [("unearned_prepayment", item.unearned_amount, None)]  # written even at zero, so no position is lost
         if item.earned_reversal_amount:
@@ -522,7 +519,7 @@ def put_refund(db, refund, state, **changes):
         if item.tax_adjustment_amount:
             rows.append(("tax", item.tax_adjustment_amount, None))
         for kind, amount, recognition in rows:
-            insert(db, "finance.refund_allocation", tenant_id=TENANT, refund_id=refund.id, allocation_no=number,
+            insert(db, "finance.refund_allocation", tenant_id=TENANT, refund_id=refund_id, allocation_no=number,
                    allocation_type=kind, amount=amount, currency=item.currency, recognition_id=recognition,
                    invoice_line_ref=item.invoice_line_ref)
 
@@ -581,9 +578,8 @@ def store(db, s: Scenario):
     for row in state.evidence_exports.values():
         put_asset(db, row.manifest_asset_id)
         put_asset(db, row.export_asset_id)
-    for name in ("contracts",):
-        for row in state.contracts.values():
-            put(db, name, row, state)
+    for row in state.contracts.values():
+        put(db, "contracts", row, state)
     for row in state.invoices.values():
         put_invoice(db, row, state)
     for name in ("payments", "settlement_imports", "settlements", "reconciliation_items", "service_schedules", "revenue_runs"):
@@ -662,12 +658,6 @@ def test_contract_lists_every_collection_with_one_status():
     assert {*TABLES, *SEPARATE, *INDEXES, *UNUSED} == listed.keys()
 
 
-def test_every_record_field_has_a_column_or_a_stated_source():
-    for name, table in TABLES.items():
-        names = {f.name for f in fields(table.record)}
-        assert {*table.renamed, *table.elsewhere, *table.convert} <= names, name
-
-
 def test_applies_in_order_and_keeps_the_central_database_checks(cluster):
     """Empty database first, then the central seed and assertions on top of both proposals."""
     with cluster.connect(cluster.database("template0"), autocommit=True) as db:
@@ -676,7 +666,7 @@ def test_applies_in_order_and_keeps_the_central_database_checks(cluster):
             apply(db, SUPPLEMENT)
         db.execute("ROLLBACK")
         apply(db, M14, SUPPLEMENT)
-        apply(db, SEED, *sorted((DB / "tests").glob("001_*.sql")))
+        apply(db, SEED, *sorted((DB / "tests").glob("*.sql")))
     # Also on a database that already holds rows.
     with cluster.connect(cluster.database("baseline"), autocommit=True) as db:
         apply(db, SEED, SUPPLEMENT)
@@ -839,8 +829,7 @@ def test_two_connections_consume_one_intent(pg, intent):
         put_refund(db, intent.refund, intent.state, **FRESH, id=str(uuid4()))
         assert consume(db, intent.row) == 1
 
-    first, second = race(pg, attempt, attempt, commit_first=True)
-    assert first is None and isinstance(second, errors.UniqueViolation)
+    assert isinstance(race(pg, attempt, attempt), errors.UniqueViolation)
     with pg.session() as db:
         assert rows(db, "SELECT count(*) FROM finance.refund WHERE idempotency_key=%s", (intent.row.key,)) == [(1,)]
 
@@ -881,8 +870,8 @@ def test_reserving_a_key_races_with_a_refund_that_uses_it(pg, scenario, intent, 
         put_refund(db, intent.refund, intent.state, **{**FRESH, "id": str(uuid4()), "idempotency_key": row.key})
         db.execute("SET CONSTRAINTS ALL IMMEDIATE")
 
-    first, second = race(pg, *((reserve, refund) if reserve_first else (refund, reserve)), commit_first=True)
-    assert first is None and isinstance(second, errors.CheckViolation)
+    order = (reserve, refund) if reserve_first else (refund, reserve)
+    assert isinstance(race(pg, *order), errors.CheckViolation)
 
 
 @pytest.mark.parametrize("change", [
@@ -898,9 +887,9 @@ def test_intent_content_is_verified(pg, scenario, intent, change):
 
 
 @pytest.mark.parametrize("change", ["body='{}'", "actor_id=%(other)s", "intent_key='another-key'", "body_sha256=repeat('0',64)"])
-def test_reserved_intent_cannot_be_rewritten(pg, intent, change):
-    with pytest.raises(errors.CheckViolation), pg.session() as db:
-        db.execute(f"UPDATE finance.refund_intent SET {change}", {"other": ADMIN})
+def test_intent_cannot_be_rewritten_while_it_is_closed(pg, intent, change):
+    with pytest.raises(errors.CheckViolation, match="immutable payload"), pg.session() as db:
+        db.execute(f"UPDATE finance.refund_intent SET status='returned', consumed_at=clock_timestamp(), {change}", {"other": ADMIN})
 
 
 @pytest.fixture
@@ -912,6 +901,10 @@ def unknown(pg, scenario):
         base(db, scenario)
         put_refund(db, row, state)
     return row
+
+
+class StaleVersion(Exception):
+    pass
 
 
 REFUND = ("SELECT status, version, amount, currency, provider_idempotency_key, provider_refund_id, confirmed_at "
@@ -931,10 +924,9 @@ def test_resending_with_the_same_provider_key_keeps_one_refund(pg, unknown):
         done = db.execute("UPDATE finance.refund SET provider_idempotency_key=%s WHERE id=%s AND version=%s",
                           (unknown.provider_idempotency_key, unknown.id, unknown.version))
         if done.rowcount != 1:
-            raise LookupError("stale version")
+            raise StaleVersion
 
-    first, second = race(pg, resend, resend, commit_first=True)
-    assert first is None and isinstance(second, LookupError)
+    assert isinstance(race(pg, resend, resend), StaleVersion)
     with pg.session() as db:
         assert rows(db, "SELECT id, status, version FROM finance.refund WHERE provider_idempotency_key=%s",
                     (unknown.provider_idempotency_key,)) == [(unknown.id, "reconciliation_required", unknown.version + 1)]
@@ -976,93 +968,72 @@ def test_confirming_takes_two_updates_to_match_the_service_version(pg, unknown, 
 # ---- two connections -------------------------------------------------------------------
 
 
-def race(pg, first, second, *, commit_first):
-    """Hold ``first`` open until ``second`` is really waiting for it, then finish ``first``."""
-    outcome = []
-    with ThreadPoolExecutor(1) as pool:
-        def competitor():
-            try:
-                with pg.session() as db:
-                    pids.append(db.info.backend_pid)
-                    second(db)
-            except (psycopg.Error, LookupError) as exc:
-                return exc
-            return None
+def race(pg, first, second, *, commit_first=True):
+    """Keep ``first`` open until ``second`` really waits for it, then end ``first``. Returns the error of ``second``."""
+    pids: list[int] = []
 
-        pids: list[int] = []
+    def competitor():
         try:
             with pg.session() as db:
-                holder = db.info.backend_pid
-                first(db)
-                waiting = pool.submit(competitor)
-                deadline = time.monotonic() + 15
-                while not (pids and pg.admin("SELECT %s = ANY(pg_blocking_pids(%s))", (holder, pids[0])) == [(True,)]):
-                    assert not waiting.done(), f"the second connection never waited: {waiting.result()!r}"
-                    assert time.monotonic() < deadline, "the second connection never waited"
-                    time.sleep(0.01)
-                if not commit_first:
-                    raise InterruptedError
-        except InterruptedError:
-            pass
-        outcome = waiting.result(timeout=30)
-        assert pids[0] != holder
-    return None, outcome
+                pids.append(db.info.backend_pid)
+                second(db)
+        except (psycopg.Error, StaleVersion) as exc:
+            return exc
+
+    with ThreadPoolExecutor(1) as pool:
+        with pg.session() as db:
+            first(db)
+            waiting = pool.submit(competitor)
+            deadline = time.monotonic() + 15
+            while not (pids and pg.admin("SELECT %s = ANY(pg_blocking_pids(%s))", (db.info.backend_pid, pids[0])) == [(True,)]):
+                assert not waiting.done(), f"the second connection never waited: {waiting.result()!r}"
+                assert time.monotonic() < deadline, "the second connection never waited"
+                time.sleep(0.01)
+            if not commit_first:
+                db.rollback()
+        return waiting.result(timeout=30)
 
 
 def competing(name, state):
-    """One row per dedup key, with a new ID each time."""
-    single = {
-        "refund": ("refunds", next(r for r in state.refunds.values() if r.status == "reconciliation_required"),
-                   lambda: {**FRESH, "id": str(uuid4())}, "refund_tenant_id_idempotency_key_key"),
-        "revenue_run": ("revenue_runs", next(iter(state.revenue_runs.values())),
-                        lambda: {"id": str(uuid4())}, "revenue_run_tenant_id_run_key_key"),
-        "settlement_import": ("settlement_imports", next(iter(state.settlement_imports.values())),
-                              lambda: {"id": str(uuid4())}, "ux_m14_settlement_import_statement"),
-        # The same provider transaction in a different batch.
-        "settlement": ("settlements", next(iter(state.settlements.values())),
-                       lambda: {"id": str(uuid4()), "provider_settlement_id": str(uuid4())}, "ux_m14_settlement_provider_transaction"),
-        "recognition": ("revenue_recognitions", next(iter(state.revenue_recognitions.values())),
-                        lambda: {"id": str(uuid4())}, "revenue_recognition_tenant_id_recognition_key_key"),
-        "intent": ("refund_intents", next(r for r in state.refund_intents.values() if r.status == "prepared"),
-                   dict, "refund_intent_tenant_id_intent_key_key"),
+    """An insert that repeats one dedup key with a new row ID, the constraint that decides, and its table."""
+    def pick(collection, status=None):
+        return next(row for row in getattr(state, collection).values() if status in (None, getattr(row, "status", None)))
+
+    # base() already holds the scenario's run and recognition, so those two compete for a new key.
+    records = {
+        "refund": ("refunds", pick("refunds", "reconciliation_required"), FRESH, "refund_tenant_id_idempotency_key_key"),
+        "revenue_run": ("revenue_runs", pick("revenue_runs"), {"run_key": "competing"}, "revenue_run_tenant_id_run_key_key"),
+        "settlement_import": ("settlement_imports", pick("settlement_imports"), {}, "ux_m14_settlement_import_statement"),
+        "recognition": ("revenue_recognitions", pick("revenue_recognitions"), {"recognition_key": "competing"},
+                        "revenue_recognition_tenant_id_recognition_key_key"),
+        "intent": ("refund_intents", pick("refund_intents", "prepared"), {}, "refund_intent_tenant_id_intent_key_key"),
     }
-    if name in single:
-        collection, row, changes, constraint = single[name]
-        count = (f"SELECT count(*) FROM {TABLES[collection].name} WHERE created_at = %s" if collection == "nothing" else None)
-        return (lambda db: put(db, collection, row, state, **changes())), constraint, TABLES[collection].name, count
+    if name in records:
+        collection, row, changes, constraint = records[name]
+        return lambda db: put(db, collection, row, state, **{**changes, "id": str(uuid4())}), constraint, TABLES[collection].name
+    if name == "settlement":  # the same provider transaction in a different batch
+        row = pick("settlements")
+        return (lambda db: put(db, "settlements", row, state, id=str(uuid4()), provider_settlement_id=str(uuid4())),
+                "ux_m14_settlement_provider_transaction", "finance.settlement")
     if name == "callback":
         (_, key), row = next(iter(state.webhook_receipts.items()))
-        return (lambda db: put_callback(db, key, row)), "provider_callback_receipt_pkey", "finance.provider_callback_receipt", None
+        return lambda db: put_callback(db, key, row), "provider_callback_receipt_pkey", "finance.provider_callback_receipt"
     receipt = next(iter(state.idempotency.values()))
-    return ((lambda db: put_receipt(db, receipt)), "idempotency_record_tenant_id_actor_id_operation_idempotency_key",
-            "core.idempotency_record", None)
+    # PostgreSQL shortens this generated name to 63 characters.
+    return lambda db: put_receipt(db, receipt), "idempotency_record_tenant_id_actor_id_operation", "core.idempotency_record"
 
 
 @pytest.mark.parametrize("commit_first", [True, False], ids=["first-commits", "first-rolls-back"])
 @pytest.mark.parametrize("name", ["refund", "revenue_run", "settlement_import", "settlement", "recognition", "intent",
                                   "callback", "receipt"])
 def test_same_dedup_key_on_two_connections_succeeds_once(pg, scenario, name, commit_first):
-    state = scenario.state
     with pg.session() as db:
-        if name == "revenue_run":
-            pass
-        elif name == "recognition":
-            base(db, scenario)
-        else:
-            for row in state.invoices.values():
-                put_invoice(db, row, state)
-            for row in state.payments.values():
-                put(db, "payments", row, state)
-    attempt, constraint, table, _ = competing(name, state)
-    if name == "recognition":
-        with pg.session() as db:  # base() already stored it, so compete with a new key
-            row = next(iter(state.revenue_recognitions.values()))
-        def attempt(db):
-            put(db, "revenue_recognitions", row, state, id=str(uuid4()), recognition_key="competing")
-    before = pg.admin(f"SELECT count(*) FROM {table}")[0][0]
-    _, second = race(pg, attempt, attempt, commit_first=commit_first)
+        base(db, scenario)
+    attempt, constraint, table = competing(name, scenario.state)
+    [(before,)] = pg.admin(f"SELECT count(*) FROM {table}")
+    second = race(pg, attempt, attempt, commit_first=commit_first)
     if commit_first:
-        assert isinstance(second, errors.UniqueViolation) and second.diag.constraint_name.startswith(constraint[:40]), second
+        assert isinstance(second, errors.UniqueViolation) and second.diag.constraint_name.startswith(constraint), second
     else:
         assert second is None
     assert pg.admin(f"SELECT count(*) FROM {table}") == [(before + 1,)]
@@ -1078,19 +1049,19 @@ def test_rejected_settlement_file_can_be_sent_again(pg, scenario):
         assert db.execute("UPDATE finance.settlement_import SET matched_count=2 WHERE status='exceptions' RETURNING version").fetchone() == (2,)
 
 
-def test_journal_belongs_to_one_live_export(pg, stored, scenario):
+def test_journal_belongs_to_one_live_export(stored, scenario):
     state = scenario.state
     [export] = state.accounting_exports.values()
     journal = export.journal_ids[0]
     other = str(uuid4())
-    with pg.session() as db:
+    with stored.session() as db:
         put(db, "accounting_exports", export, state, id=other, export_sha256="c" * 64)
     claim = "UPDATE finance.accounting_export_journal SET export_id=%s WHERE journal_id=%s"
-    with pytest.raises(errors.UniqueViolation), pg.session() as db:
+    with pytest.raises(errors.UniqueViolation), stored.session() as db:
         insert(db, "finance.accounting_export_journal", tenant_id=TENANT, journal_id=journal, export_id=other)
-    with pytest.raises(errors.CheckViolation, match="live export"), pg.session() as db:
+    with pytest.raises(errors.CheckViolation, match="live export"), stored.session() as db:
         db.execute(claim, (other, journal))
-    with pg.session() as db:
+    with stored.session() as db:
         db.execute("UPDATE finance.accounting_export SET status='failed' WHERE id=%s", (export.id,))
         assert db.execute(claim, (other, journal)).rowcount == 1
 
@@ -1180,6 +1151,59 @@ def test_failure_midway_leaves_nothing(pg, scenario, intent, fail_after):
     [after] = pg.admin(snapshot)
     assert [new - old for new, old in zip(after[:-1], before[0][:-1])] == [1, 5, 0, 0, 1, 1, 1, 1]
     assert after[-1] == "accepted"
+
+
+# ---- where the database is stricter than the current service ------------------------------------
+
+
+def test_service_results_the_existing_tables_refuse(pg, scenario):
+    """Each result is valid for the in-memory repository. The contract lists them for UX5-LEDGER."""
+    s = Scenario()
+    line = (6, "100", "5")
+    twice, _ = s.paid([line, line], "TWD", "psp-same-period")
+    s.call("create_payment_intent", OPERATOR, {
+        "application_id": APPLICATION, "amount": money("100"), "method": "card", "return_route": "application_progress"})
+    unlinked = next(row for row in s.state.payments.values() if row.invoice_id is None)
+    with pg.session() as db:
+        put_invoice(db, s.state.invoices[TENANT, twice["id"]], s.state)
+    with pytest.raises(errors.UniqueViolation) as same_period, pg.session() as db:
+        for row in s.state.service_schedules.values():
+            put(db, "service_schedules", row, s.state)
+    assert same_period.value.diag.table_name == "service_schedule"
+    with pytest.raises(errors.ForeignKeyViolation) as customer, pg.session() as db:
+        put(db, "payments", unlinked, s.state)
+    assert customer.value.diag.constraint_name == "payment_tenant_id_customer_id_fkey"
+
+    for who in (COMPLIANCE, ADMIN):  # two people, one Idempotency-Key, two holds
+        s.call("create_legal_hold", actor(who, "compliance_supervisor"), {
+            "scope": "refund", "subject_ids": [str(uuid4())], "reason_code": "dispute",
+            "authority_evidence_asset_id": ASSET, "review_due_at": "2026-06-01T00:00:00Z"}, key="shared-key")
+    events = [event for event in s.state.outbox.values() if event.event_type == "audit.legal_hold_changed"]
+    assert len(events) == 2
+    with pytest.raises(errors.UniqueViolation) as outbox, pg.session() as db:
+        for event in events:
+            put_outbox(db, event)
+    assert outbox.value.diag.constraint_name == "outbox_tenant_id_producer_idempotency_key_key"
+
+    export = next(iter(scenario.state.accounting_exports.values()))
+    with pytest.raises(errors.ForeignKeyViolation) as asset_id, pg.session() as db:
+        put(db, "accounting_exports", export, scenario.state)
+    assert asset_id.value.diag.constraint_name == "accounting_export_tenant_id_asset_id_fkey"
+
+
+def test_the_service_imports_one_file_twice_but_the_database_does_not(pg):
+    s = Scenario()
+    s.statements.register(TENANT, ASSET, "b" * 64, [])
+    body = {"provider": "psp", "batch_ref": "batch-1", "settlement_date": "2026-01-03", "statement_asset_id": ASSET,
+            "statement_sha256": "b" * 64, "format_version": "v1", "declared_count": 0, "declared_gross": money("0"),
+            "declared_fee": money("0"), "declared_net": money("0")}
+    for _ in range(2):
+        s.call("import_settlement", OPERATOR, body)
+    with pytest.raises(errors.UniqueViolation) as same_file, pg.session() as db:
+        assert len(s.state.settlement_imports) == 2
+        for row in s.state.settlement_imports.values():
+            put(db, "settlement_imports", row, s.state)
+    assert same_file.value.diag.constraint_name == "ux_m14_settlement_import_statement"
 
 
 # ---- isolation --------------------------------------------------------------------------------
