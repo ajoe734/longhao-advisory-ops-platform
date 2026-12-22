@@ -8,8 +8,8 @@
 - **分支與基準**：`claude/ux5-subscription-dev-5`，由前手 `antigravity2/ux5-subscription-dev-5` 的 `faaebb75da7cc783998586b4119edb16a8c5d1ff` 直接接續，保留 `29f1fdb9`、`faaebb75` 兩筆原提交與作者；base `origin/dev` = `04403a03e66f0245b3989ed0c706c8be9bfa3b4d`
 - **唯一新增之 4 個檔案**（未修改 `apps/api/src/modules/subscriptions/`、`PRICING` 檔案、共用畫面、正式 migration 或契約產生檔）：
   - [subscription-persistence.sql](../../database/proposals/ux-v5/subscriptions/subscription-persistence.sql)（SHA-256：`3c284a83c4d64752ddf84d7172061a23db8b4e09f1d6655a0365351564e33b4e`）
-  - [subscription-persistence-contract.md](../../database/proposals/ux-v5/subscriptions/subscription-persistence-contract.md)（SHA-256：`8af7ed946fbb02d3862cc224a020412099b28db149cea6c3c3affcd8bb2f16bc`）
-  - [test_ux5_subscription_persistence.py](test_ux5_subscription_persistence.py)（SHA-256：`fedb5259843e1007ee4099082a9f2c1ef6e4a81d1c547c71a957dc4a78242f53`）
+  - [subscription-persistence-contract.md](../../database/proposals/ux-v5/subscriptions/subscription-persistence-contract.md)（SHA-256：`29291527b66fa6ba71a4fdf7392b1f70621c7977f7ca156ef91ee4af11c4fc03`）
+  - [test_ux5_subscription_persistence.py](test_ux5_subscription_persistence.py)（SHA-256：`d30e3a24bd8eb23bf5e2d99b88f7075b24c901bd1bc91b9f5c2a704b901528e2`）
   - `tests/diagnostics/ux5-subscription-persistence.md`（本檔）
 - **實測環境**：Linux、`Python 3.12.3`、`pytest 9.2.0`、`psycopg 3.3.9`、`pglast v8.9`、`pgserver 0.1.4` 隨附 `PostgreSQL 16.2`（私有 Unix socket 暫存叢集，無 TCP、無 Docker Compose、無產品伺服器、非特權使用者 `subscription_worker`）。
 
@@ -39,8 +39,8 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEB
 
 | 檢查項目 | 退出碼 | 實跑數（pass / fail / skip） | 備註 |
 |---|---|---|---|
-| `tests/diagnostics/test_ux5_subscription_persistence.py` | 0 | `12 passed / 0 failed / 0 skipped`（Claude 實跑，13.10s） | 套用正式 `0001..0010` + 本提案；另於獨立庫驗證 `0001..0010` + `pricing/quote-lifecycle.sql` + 本提案並存無衝突 |
-| `qa/test_ux_v4_subscriptions.py` + `tests/modules/contracts_entitlements/test_uat.py` | 0 | `30 passed / 0 failed / 0 skipped`（Claude 實跑，60.82s） | 含既有 FastAPI/Starlette 棄用警告 2 則 |
+| `tests/diagnostics/test_ux5_subscription_persistence.py` | 0 | `12 passed / 0 failed / 0 skipped`（Claude 實跑，9.86s） | 套用正式 `0001..0010` + 本提案；另於獨立庫驗證 `0001..0010` + `pricing/quote-lifecycle.sql` + 本提案並存無衝突 |
+| `qa/test_ux_v4_subscriptions.py` + `tests/modules/contracts_entitlements/test_uat.py` | 0 | `30 passed / 0 failed / 0 skipped`（Claude 實跑，32.29s） | 含既有 FastAPI/Starlette 棄用警告 2 則 |
 | `scripts/validate_contracts.py` | 0 | `passed`（14 modules / 240 ops / 407 schemas / 64 events） | 契約靜態驗證 |
 | `scripts/validate_sql.py` | 0 | `PASS`（14 files / 2819 top-level statements） | 既有正式 SQL 語法檢查 |
 | `scripts/check_public_repository.py` | 0 | `PASS`（2126 files） | 公開倉庫敏感資訊與檔型檢查 |
@@ -53,7 +53,7 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEB
 |---|---|---|---|---|
 | 結構涵蓋 `records`、`requests`、`handoffs`、`sync` 四類狀態並逐欄對照現行程式 | [service.py](../../apps/api/src/modules/subscriptions/service.py) `Selection` (L55–70)、`__init__` (L107–110)、`create` (L183–228)、`progress` (L286–336)、`sync_active` (L370–395)；[subscription-persistence.sql](../../database/proposals/ux-v5/subscriptions/subscription-persistence.sql) 四表；[契約 §1](../../database/proposals/ux-v5/subscriptions/subscription-persistence-contract.md) | 不適用（新增提案）→ 4 表建立且與既有 `customer.application` / `core.idempotency_record` / `contract.*` 參照對齊，未複製第二份事實 | `test_sql_syntax_rls_grants_and_pricing_proposal_compatibility`、`test_four_states_roundtrip_across_reconnect_and_schema_guards`、`test_production_matching_handoff_persists_and_incomplete_rows_are_rejected`、`test_terms_digest_exposes_application_change_after_binding`；退出碼 0；PG 16.2 / `pass` | `Subscriptions` 服務本身仍使用記憶體字典，替換由 `UX5-SUBSCRIPTION` 接回 |
 | 同一租戶的同一交接並行寫入時只綁定一筆申辦 | `contract.subscription_application` 部分唯一索引 `uq_subscription_application_handoff` + `contract.subscription_handoff` `PRIMARY KEY (tenant_id, handoff_id)` | 不適用 → 2 條獨立連線經 `Barrier(2)` 同時綁定相同 `(tenant_id, handoff_id)` 至不同 `application_id`：恰 1 筆成功提交、1 筆獲 `UniqueViolation (23505)` 回滾；第 3 條獨立連線查得僅 1 筆綁定 | `test_concurrent_same_tenant_handoff_binds_only_one_application`；退出碼 0；PG 16.2 / `pass` | 僅驗證資料庫並行約束；應用層重試與 UX 錯誤呈現待母卡整合 |
-| 相同請求鍵與相同內容讀回原申辦而內容不同時遭拒 | `contract.subscription_request` PK/UNIQUE + `guard_subscription_request_insert()` 核對 `core.idempotency_record` | 不適用 → 重連後同鍵同 `request_sha256` 讀回原 `application_id`；同鍵異內容遭 `UniqueViolation` 拒絕；收據指紋不一致遭 `CheckViolation` 拒絕；同 actor 跨 customer 重用同鍵遭 `UniqueViolation` 拒絕；同交接異鍵可指向同 `application_id`；`UPDATE`/`DELETE` 遭拒（`42501`/`23514`） | `test_same_request_key_same_content_replays_different_content_rejected`；退出碼 0；PG 16.2 / `pass` | 幂等收據保留期限（TBD）待公司政策核定 |
+| 相同請求鍵與相同內容讀回原申辦而內容不同時遭拒 | `contract.subscription_request` PK/UNIQUE + `guard_subscription_request_insert()` 核對 `core.idempotency_record` | 不適用 → 重連後同鍵同 `request_sha256` 讀回原 `application_id`；同鍵異內容遭 `UniqueViolation` 拒絕；收據指紋不一致遭 `CheckViolation` 拒絕；同 actor 跨 customer 重用同鍵遭 `UniqueViolation` 拒絕，以完整鍵讀取則查無請求列；另一客戶以新鍵、新收據指向既有交接的申辦遭 `CheckViolation (23514)` 拒絕；同交接異鍵可指向同 `application_id`；`UPDATE`/`DELETE` 遭拒（`42501`/`23514`） | `test_same_request_key_same_content_replays_different_content_rejected`；退出碼 0；PG 16.2 / `pass` | 幂等收據保留期限（TBD）待公司政策核定 |
 | 結果未知的開通同步在重新連線後保留原鍵且不產生第二筆送出 | `contract.subscription_activation_sync`（`sync_idempotency_key` 唯一不可變、`submission_count IN (0,1)`、`guard_subscription_activation_sync_update()`、欄位級 `UPDATE` 授權） | 不適用 → 以 `SyntheticLegendFlow(mode="unknown")` 寫入 `unknown` 並送出 1 次後重連：讀回原鍵且 `submission_count=1`；重複 `INSERT` 獲 `23505`；修改鍵或 `submission_count` 遭 `42501`/`23514`；`lookup()` 僅遞增 `lookup_count`（`len(submissions)==1`）；補齊回執轉 `acknowledged` 後不可再修改；非生效契約／未啟用權益／回執不符皆遭拒 | `test_unknown_activation_sync_preserves_key_across_reconnect_without_second_submission`、`test_two_workers_reserve_and_submit_activation_only_once`、`test_activation_sync_scope_and_receipt_must_match_the_binding`；退出碼 0；PG 16.2 / `pass` | 使用合成 `SyntheticLegendFlow`；外部真實 LegendFlow 端點與契約測試屬母卡範圍 |
 | 交易失敗時不留下部分綁定 | `contract.subscription_application` 對 `subscription_handoff` 之 `DEFERRABLE INITIALLY DEFERRED` FK + 單交易寫入 | 不適用 → 中途 `subscription_request` 指紋不符拋出 `CheckViolation` 時，`core.idempotency_record` / `subscription_application` / `subscription_handoff` 全數回滾為 0 列；`model_signal` 缺少交接列於 `COMMIT` 觸發 `ForeignKeyViolation (23503)` 且重連後 0 列 | `test_transaction_abort_and_deferred_fk_leave_zero_partial_bindings`、`test_connection_lost_before_commit_leaves_no_binding_and_original_key_can_retry`（提交前終止後端連線，四表 0 列，原鍵可重試）；退出碼 0；PG 16.2 / `pass` | 跨外部服務呼叫（M01/M02/LegendFlow）之分散式交易界線待母卡整合 |
 | 跨租戶讀寫遭資料庫拒絕 | 四表皆啟用 `ENABLE` + `FORCE ROW LEVEL SECURITY`（`tenant_id = core.current_tenant_id()`）；四支 `BEFORE INSERT` 觸發器前置核對 `NEW.tenant_id IS DISTINCT FROM core.current_tenant_id()` 以 `42501` 快速拒絕，避免探測跨租戶資源是否存在 | 不適用 → 初跑時未前置檢查導致跨租戶插入先觸發 `23503`（見 §4）；補齊後，在 `TENANT_B` 與未設 `app.tenant_id` 下：`SELECT` 全數 0 列、`UPDATE` 影響 0 列、宣稱 `TENANT_A` 之 `INSERT` 全數獲 `42501`；偽造 `TENANT_B` 配 `TENANT_A` 之 `application_id` 獲 `23503` | `test_cross_tenant_read_and_write_denied_by_rls`；退出碼 0；PG 16.2 / `pass` | 僅以非特權 `subscription_worker` 驗證；部署端須確保連線池不具 `SUPERUSER`/`BYPASSRLS` |
@@ -82,7 +82,22 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEB
 | 兩項服務只送一項權益，或送出未選擇的組合 | 寫入成功，且送出內容不可再更正 | 插入觸發器核對權益筆數與組合範圍；同上案例 |
 | 綁定後 `customer.application` 條件改變 | 結構沒有欄位可發現，`guard_terms` 的比對會恆為真 | 新增 `terms_sha256`；`test_terms_digest_exposes_application_change_after_binding` |
 
-- **重現方式**：缺鍵、空回執、時間不符、部分權益及非所選組合，以 5 個臨時探針對 `faaebb75` 的 SQL 實跑，全部 `DID NOT RAISE CheckViolation`；補正後 5 個都遭拒。另把本版測試檔指向 `faaebb75` 的 SQL，結果 `11 failed, 1 passed`，其中 10 個失敗來自整數 `listing_version` 遭拒，1 個來自尚無 `terms_sha256` 欄位。
+- **重現方式**：缺鍵、空回執、時間不符、部分權益及非所選組合，以 5 個臨時探針對 `faaebb75` 的 SQL 實跑，全部 `DID NOT RAISE CheckViolation`；補正後 5 個都遭拒。另把 `25df62d1` 的測試檔指向 `faaebb75` 的 SQL，結果 `11 failed, 1 passed`，其中 10 個失敗來自整數 `listing_version` 遭拒，1 個來自尚無 `terms_sha256` 欄位。
 - **新增的兩個並行與中斷案例**：兩個 worker 同時保留送出權，只有一個送出；提交前終止資料庫連線，四表皆無殘留，且原鍵可重試。這兩項補足驗收證據，並非前手 SQL 的缺陷。
 - **契約文件補充**：`sync` 與回執逐欄對照、M01 取回既有草稿時的分支、並行落敗者重讀、保留後未送出即中斷的處置、現行 port 的查詢鍵，以及報價交接漏列的欄位。
 - **審查者注意**：CI 不執行本檔案例，Claude2 須在同一候選 SHA 以 §2 第 1 條命令獨立重跑，確認 12 通過、0 略過。
+
+### 5.1 `25df62d1` 退修處理
+
+審查來源：Claude2 對 `25df62d10bf5660f98ccf899a72492ff738b895b` 的退修。SQL 未修改，SHA-256 與該版相同。
+
+| 觸發情境 | `25df62d1` 的契約敘述 | 修正與驗證 |
+|---|---|---|
+| 同 actor、同鍵、同條件，改以另一客戶執行 | §2.1 步驟 1 寫「摘要相同則直接讀回」。摘要不含 `customer_id`，依此實作會讀到他人申辦（Claude2 於 PG 16.2 實測） | 改以 `(tenant_id, actor_id, customer_id, idempotency_key)` 讀回；有收據但該客戶無請求列時回 `409 idempotency_conflict`，並註明比現行程式嚴格。案例確認另一客戶查得相同摘要的收據，但沒有請求列 |
+| 帶入他人的 `handoff_id` | §2.1 步驟 2 只比對方案與前約，條件不同時回 `match_handoff_already_used`，透露交接已被使用 | 先比對 `subscription_handoff.customer_id`，不符即回 `409 match_handoff_unavailable`。資料庫最後防線另有案例，見下 |
+| `longhao_m02` 直接查發票 | §1.4 稱 `0004_database_roles.sql` 已授予 `finance.invoice`、`finance.invoice_line` 唯讀，與實際不符 | 移出已授權清單，寫明 `matches_payment` 經 M14 repository 讀取；不新增授權。案例確認 `finance.payment` 可讀、兩張發票表不可讀 |
+
+- **新增檢查**：都加在既有兩個案例內，總數仍為 12。授權檢查在 `test_sql_syntax_rls_grants_and_pricing_proposal_compatibility`，其餘在 `test_same_request_key_same_content_replays_different_content_rejected`。
+- **跨客戶請求觸發器**：另一客戶以新鍵、新收據指向既有交接的申辦，得 `23514`，且收據一併回滾。把 SQL 臨時副本中的客戶核對改為 `IF false` 後，此案例以 `DID NOT RAISE CheckViolation` 失敗，證明它確實覆蓋該檢查。
+- **未驗範圍**：兩個 `409` 回覆碼是契約對 repository 的要求，本卡沒有 repository 可跑；由母卡 `UX5-SUBSCRIPTION` 實作時以服務層案例驗證。
+- **提交身分**：`25df62d1` 的 git 作者因共用設定顯示為 Claude2，實際由 Claude 提交，歷史不改寫；本次起以 Claude 身分提交。

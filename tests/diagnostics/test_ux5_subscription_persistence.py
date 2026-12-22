@@ -610,6 +610,15 @@ def test_sql_syntax_rls_grants_and_pricing_proposal_compatibility(pg_env):
             "SELECT has_column_privilege('longhao_m02', 'contract.subscription_activation_sync', 'state', 'UPDATE')"
         ).fetchone()[0]
 
+        # Contract §1.4: M02 reads payments directly, but invoices only through the M14 repository.
+        assert db.execute(
+            """
+            SELECT has_table_privilege('longhao_m02', 'finance.payment', 'SELECT'),
+                   has_table_privilege('longhao_m02', 'finance.invoice', 'SELECT'),
+                   has_table_privilege('longhao_m02', 'finance.invoice_line', 'SELECT')
+            """
+        ).fetchone() == (True, False, False)
+
 
 def test_four_states_roundtrip_across_reconnect_and_schema_guards(pg_env):
     fa = pg_env["a"]
@@ -940,6 +949,41 @@ def test_same_request_key_same_content_replays_different_content_rejected(pg_env
                 """,
                 (tenant, fa["actor_id"], fa["customer_2"], key_1, receipt_1, orig_hash, app_cust2),
             )
+
+    # The receipt digest omits customer_id, so contract §2.1 step 1 must read by the full key:
+    # another customer sees a matching receipt but no request row, hence no application to replay.
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        assert db.execute(
+            """
+            SELECT i.request_sha256, r.application_id
+              FROM core.idempotency_record i
+              LEFT JOIN contract.subscription_request r
+                ON r.tenant_id = i.tenant_id AND r.actor_id = i.actor_id
+               AND r.idempotency_key = i.idempotency_key AND r.customer_id = %s
+             WHERE i.tenant_id = %s AND i.actor_id = %s
+               AND i.operation = 'create_subscription_application' AND i.idempotency_key = %s
+            """,
+            (fa["customer_2"], tenant, fa["actor_id"], key_1),
+        ).fetchone() == (orig_hash, None)
+
+    # Another customer with a new key and receipt cannot attach to the existing handoff's application.
+    key_cust2 = f"idem-key-{uuid4().hex[:12]}"
+    with pytest.raises(CheckViolation, match="customer_id must match customer.application.customer_id"):
+        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            receipt_cust2 = _insert_idempotency(db, tenant, fa["actor_id"], key_cust2, orig_hash)
+            db.execute(
+                """
+                INSERT INTO contract.subscription_request
+                  (tenant_id, actor_id, customer_id, idempotency_key, receipt_id, request_sha256, application_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (tenant, fa["actor_id"], fa["customer_2"], key_cust2, receipt_cust2, orig_hash, app_id),
+            )
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        assert db.execute(
+            "SELECT count(*) FROM core.idempotency_record WHERE tenant_id = %s AND idempotency_key = %s",
+            (tenant, key_cust2),
+        ).fetchone()[0] == 0
 
     # Second idempotency key for same handoff and same terms can resolve to the same application_id (service.py:198).
     with _worker_tx(pg_env["worker_dsn"], tenant) as db:

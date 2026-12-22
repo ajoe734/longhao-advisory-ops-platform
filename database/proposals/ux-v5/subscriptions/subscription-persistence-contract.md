@@ -56,7 +56,9 @@
 
 ### 1.4 `progress` 與 `sync_active` 其餘讀取參照
 
-`progress`（L286–L336）與 `sync_active`（L370–L395）除上述四表外，其餘狀態均讀自既有權威資料表：`contract.package_version`、`contract.customer_signature`、`contract.acceptance_decision`、`contract.company_acceptance`、`contract.contract`、`contract.contract_service`、`contract.entitlement`、`kyc.submission`、`kyc.suitability_assessment`、`aml.business_clearance`、`finance.payment`（以及 `finance.invoice` / `finance.invoice_line` 供 `matches_payment` 核對）。`0004_database_roles.sql` 已授予 `longhao_m02` 上述跨 schema 唯讀權限，本提案未擴大任何跨域寫入權。
+`progress`（L286–L336）與 `sync_active`（L370–L395）除上述四表外，其餘狀態均讀自既有權威資料表：`contract.package_version`、`contract.customer_signature`、`contract.acceptance_decision`、`contract.company_acceptance`、`contract.contract`、`contract.contract_service`、`contract.entitlement`、`kyc.submission`、`kyc.suitability_assessment`、`aml.business_clearance`、`finance.payment`。`longhao_m02` 對這些表已有 `SELECT`：`contract` 為其自有 schema，其餘由 `0004_database_roles.sql` 授予。本提案未擴大任何跨域權限。
+
+`matches_payment`（L397–L416）另需核對 `finance.invoice` 與 `finance.invoice_line`，但 `longhao_m02` 對這兩表**沒有** `SELECT`（`0004` 在 `finance` 只授 `finance.payment`）。現行程式經 M14 repository 讀取付款與發票；接回時須沿用此路徑，不得假設 `longhao_m02` 可直接查詢。本提案不新增這項授權。
 
 ## 2. 交易界線、鎖序、冪等與重連恢復
 
@@ -67,12 +69,18 @@
 單一交易建議順序（`SET LOCAL search_path = pg_catalog`、`SET LOCAL ROLE longhao_m02`、`SELECT set_config('app.tenant_id', $tenant, true)`）：
 
 1. 確認或先寫入 `core.idempotency_record`（`operation = 'create_subscription_application'`，綁定 `tenant_id`、`actor_id`、`idempotency_key`、`request_sha256`）。
-   - 若同鍵已存在：比對 `request_sha256`。相同則直接由 `contract.subscription_request` 讀回原 `application_id`（`replayed = true`）；不同則回傳 `409 idempotency_conflict`，不得修改既有列。
-   - 若 `actor_id` 企圖以同一 `idempotency_key` 跨不同 `customer_id` 寫入，`UNIQUE (tenant_id, actor_id, idempotency_key)` 予以拒絕。
+   - 若同鍵收據已存在：以完整鍵 `(tenant_id, actor_id, customer_id, idempotency_key)` 查 `contract.subscription_request`，`customer_id` 取自本次已認證的客戶。
+     - 有請求列且 `request_sha256` 相同：讀回該列的 `application_id`（`replayed = true`）。
+     - 有請求列但 `request_sha256` 不同：回傳 `409 idempotency_conflict`，不得修改既有列。
+     - 收據存在但該客戶沒有請求列：同樣回傳 `409 idempotency_conflict`，不論摘要是否相同，且不得回傳或提及他人的申辦。
+   - **不得**只憑 `core.idempotency_record` 摘要相同，就以 `receipt_id` 或 `(tenant_id, actor_id, idempotency_key)` 讀回申辦。摘要不含 `customer_id`，而重播沒有 `INSERT`，唯一鍵與觸發器都不會攔截。
+   - 這比現行程式嚴格：現行鍵含 `customer_id`（`service.py:186`），同一 `actor_id` 可對不同客戶使用同一個鍵。`core.idempotency_record` 的唯一鍵 `(tenant_id, actor_id, operation, idempotency_key)` 不含客戶，因此持久化後不同客戶須使用不同的鍵；`UNIQUE (tenant_id, actor_id, idempotency_key)` 在寫入時維持同一規則。
 2. 若本次帶 `handoff_id` 且 `contract.subscription_handoff` 已有 `(tenant_id, handoff_id)`：
-   - 核對既有 `customer.application` 與 `contract.subscription_application` 之 `(plan_id, preceding_contract_id)`。
+   - **先核對客戶**：`subscription_handoff.customer_id` 不等於本次客戶時，立即回傳 `409 match_handoff_unavailable`（與 `_terms` 對非本人交接的回覆相同，`service.py:167–168`），不再比對條件，也不得透露該交接已被使用。現行 `handoffs` 鍵含 `customer_id`，他人的交接本來就查不到。
+   - 客戶相符後，再核對既有 `customer.application` 與 `contract.subscription_application` 之 `(plan_id, preceding_contract_id)`。
    - 一致則依 `service.py:193–199` 寫入新的 `core.idempotency_record` 與 `contract.subscription_request` 並指向同一 `application_id`（`replayed = true`）。
    - 不一致則拒絕（`409 match_handoff_already_used`）。
+   - 若 repository 漏做客戶核對，寫請求列時觸發器仍以 `23514` 拒絕並回滾；這是最後防線，不能取代上述檢查與回覆碼。
 3. 透過 M01 既有命令建立或取回 `customer.application`（與本提案跨表時，須於同一資料庫交易完成，或以 `stable_key` 確保可重入）。`longhao_m02` 對該表只有讀取權，寫入仍由 M01 執行。
    - M01 會取回同客戶、同契約包、同意圖的既有草稿。若該申辦已有 `subscription_application`，比對 `(plan_id, handoff_id, preceding_contract_id)`：一致則略過步驟 4、5，只寫請求列；不一致則回傳 `409 subscription_draft_in_progress`（`service.py:214–217`）。
    - 若尚未綁定，寫入前仍須核對草稿的 `service_selections` 與 `preceding_contract_id` 等於本次條件（`service.py:219–221`），並核對每筆組合與服務選擇的 `offer_version` 相同（`_terms`，`service.py:175–180`）。資料庫只核對筆數。
