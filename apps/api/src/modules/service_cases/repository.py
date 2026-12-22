@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import RLock
-from typing import Callable, TypeVar
+from typing import Callable, Protocol, TypeVar
 
 from .domain import (
     AuditEvent,
@@ -61,11 +61,42 @@ class StoreState:
 T = TypeVar("T")
 
 
+@dataclass(frozen=True)
+class Scope:
+    """Which tenant a durable repository must scope its connection and advisory lock to.
+
+    ``tenant_id`` is normally required; a caller may pass ``None`` only when
+    every concrete deployment path actually supplies a tenant before the
+    repository is a durable one (e.g. a worker's ``tenant_id=None`` default
+    used only against :class:`InMemoryRepository`, which ignores ``scope``
+    entirely). :class:`PostgresRepository` rejects a scope without a tenant.
+    """
+
+    tenant_id: str | None
+
+
+class Repository(Protocol):
+    """Shape required by every M13 service, worker and consumer entrypoint."""
+
+    is_fake: bool
+
+    def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope) -> T:
+        """Idempotent, atomic application. A raised error leaves no partial commit."""
+        ...
+
+    def read(self, callback: Callable[[StoreState], T], *, scope: Scope) -> T:
+        """Read-only; never persists a mutation the callback happens to make."""
+        ...
+
+
 class InMemoryRepository:
     """Copy-on-write transaction adapter used by module and UAT tests.
 
     The callback's state, audit, outbox, inbox and idempotency changes become
     visible together. An exception rolls the complete transaction back.
+    ``scope`` is accepted for interface parity with :class:`Repository` and
+    ignored: the fake always exposes (and persists) the complete, every-tenant
+    working set regardless of ``scope.tenant_id``.
     """
 
     is_fake = True
@@ -74,14 +105,14 @@ class InMemoryRepository:
         self._state = StoreState()
         self._lock = RLock()
 
-    def atomic(self, callback: Callable[[StoreState], T]) -> T:
+    def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope | None = None) -> T:
         with self._lock:
             working = deepcopy(self._state)
             result = callback(working)
             self._state = working
             return deepcopy(result)
 
-    def read(self, callback: Callable[[StoreState], T]) -> T:
+    def read(self, callback: Callable[[StoreState], T], *, scope: Scope | None = None) -> T:
         with self._lock:
             return deepcopy(callback(self._state))
 

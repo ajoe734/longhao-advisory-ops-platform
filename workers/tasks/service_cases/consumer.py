@@ -18,7 +18,7 @@ from modules.service_cases.domain import (
     utc_now,
 )
 from modules.service_cases.ports import RefundOutcomePort, verified_refund
-from modules.service_cases.repository import InMemoryRepository, StoreState
+from modules.service_cases.repository import Repository, Scope, StoreState
 
 
 _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
@@ -45,7 +45,7 @@ class ConsumeResult:
 
 
 class M13EventConsumer:
-    def __init__(self, repository: InMemoryRepository, refund_outcomes: RefundOutcomePort | None = None) -> None:
+    def __init__(self, repository: Repository, refund_outcomes: RefundOutcomePort | None = None) -> None:
         self.repository = repository
         self.refund_outcomes = refund_outcomes
 
@@ -97,7 +97,7 @@ class M13EventConsumer:
             )
             return ConsumeResult("applied", result_code)
 
-        return self.repository.atomic(transaction)
+        return self.repository.atomic(transaction, scope=Scope(tenant_id))
 
     def _apply(self, state: StoreState, envelope: dict[str, Any]) -> str:
         event_type = envelope["event_type"]
