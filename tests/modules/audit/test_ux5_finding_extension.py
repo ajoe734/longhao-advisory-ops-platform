@@ -25,6 +25,8 @@ OTHER_OWNER = PERSONAS_BY_KEY["audit-service-owner"].principal()
 OUTSIDER = Principal(OWNER.actor_id, UUID(int=93), "test-cross", OWNER.roles | REVIEWER.roles)
 TEXT = {"reason": "供應商延後交付", "interim_controls": "每日人工覆核", "residual_risk": "人工覆核仍可能漏件"}
 cluster = recovery.cluster
+RECOVERY = "tests.modules.audit.test_ux5_persistence_recovery"
+MODULE = "tests.modules.audit.test_ux5_finding_extension"  # pytest imports this file without its package
 
 
 def day(offset):
@@ -416,7 +418,7 @@ def test_postgres_extension_history_and_transactions(cluster, clock, capsys):
     def process(module, *args):
         return json.loads(subprocess.check_output([sys.executable, "-m", module, root, *args], text=True))
 
-    saved = process(recovery.__name__, "write")
+    saved = process(RECOVERY, "write")
     path, finding = "/plans/" + saved["id"], saved["findings"][0]
     assert finding["due_on"] == "2099-01-01"
 
@@ -473,10 +475,10 @@ def test_postgres_extension_history_and_transactions(cluster, clock, capsys):
 
     # New interpreters rebuild both reads from PostgreSQL and archived bytes.
     # Their real clock is before 2099, so compare the stored history itself.
-    restored = process(__name__, saved["id"], finding["id"])
+    restored = process(MODULE, saved["id"], finding["id"])
     assert restored["extensions"] == final["extensions"]
     assert (restored["due_on"], restored["effective_due_on"]) == ("2099-01-01", "2099-03-01")
-    assert process(recovery.__name__, "read", saved["id"]) == published
+    assert process(RECOVERY, "read", saved["id"]) == published
 
     with recovery.platform(root, Source()) as client:
         target = f"{path}/findings/{finding['id']}"

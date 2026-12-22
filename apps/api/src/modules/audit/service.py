@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from uuid import UUID, uuid4, uuid5
 
 from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
+from . import finding_extension
 from .evidence import AUDITOR, OWNER, M14AuditEvidence, audit_schema, directory, wire_time
+from .finding_extension import DECIDE_EXTENSION, DECIDED, REQUEST_EXTENSION, REQUESTED
 from .repository import SyntheticPlans
 from .population import CAPACITY, digest, lock_selection, select, selection_complete
 
@@ -22,7 +25,9 @@ FINDING = "create_audit_finding"
 REMEDIATE = "submit_audit_remediation"
 REVIEW = "review_audit_finding"
 REPORT = "issue_audit_report"
-_FINDING_PRIVATE = {"workpaper_id", "created_by", "created_at"}
+# Extensions stay out of both published finding shapes until OpenAPI admits them.
+_FINDING_UNPUBLISHED = {"extensions"}
+_FINDING_PRIVATE = {"workpaper_id", "created_by", "created_at"} | _FINDING_UNPUBLISHED
 _SUMMARY = ("id", "version", "title", "kind", "state", "lead_id", "reviewer_id")
 
 
@@ -87,10 +92,11 @@ class AuditService:
             CREATE: self._create, APPROVE: self._approve, SAMPLE: self._sample, SEAL: self._seal,
             WORKPAPER: self._workpaper, FINDING: self._finding, REMEDIATE: self._remediate,
             REVIEW: self._review, REPORT: self._report,
+            REQUEST_EXTENSION: self._request_extension, DECIDE_EXTENSION: self._decide_extension,
         }
         for name, handler in self.commands.items():
             self.bus.register(HandlerSpec(
-                f"m14.{name}", PLAN, "M14", OWNER if name == REMEDIATE else AUDITOR, handler,
+                f"m14.{name}", PLAN, "M14", OWNER if name in {REMEDIATE, REQUEST_EXTENSION} else AUDITOR, handler,
             ))
 
     def _record(self, actor: Principal, plan_id: UUID) -> dict:
@@ -112,6 +118,13 @@ class AuditService:
                 raise PlatformError(404, "AUDIT_FINDING_NOT_FOUND")
         else:
             _plan_visibility(record, actor)
+
+    def read_finding_extensions(self, actor: Principal, plan_id: UUID, finding_id: UUID) -> dict:
+        record = self._record(actor, plan_id)
+        target = _item(record["findings"], str(finding_id), "AUDIT_FINDING_NOT_FOUND")
+        if not (_owns(target, actor) or _assigned(record, actor)):
+            raise PlatformError(404, "AUDIT_FINDING_NOT_FOUND")
+        return finding_extension.view(record, target)
 
     def workspace(self, actor: Principal, cursor: UUID | None, limit: int) -> dict:
         visible: list[tuple[UUID, dict]] = []
@@ -168,6 +181,8 @@ class AuditService:
             **{key: value for key, value in record.items()
                if key not in {"population", "sampling_policy", "sampling", "sample_lock"}},
             "samples": [{key: value for key, value in sample.items() if key != "snapshot"} for sample in record["samples"]],
+            "findings": [{key: value for key, value in finding.items() if key not in _FINDING_UNPUBLISHED}
+                         for finding in record["findings"]],
             "allowed_actions": actions,
         }
 
@@ -344,6 +359,34 @@ class AuditService:
         row["state"] = "closed" if body["decision"] == "close" else "returned"
         row["reviews"].append({**body, "at": wire_time(), "actor_id": str(actor.actor_id)})
         return self._complete(record, cmd, actor, body["decision"], focus_id=row["id"])
+
+    def _extended(self, record, cmd: Command, actor: Principal, row: dict, change: str) -> HandlerResult:
+        # The published event only says that this finding changed. The audit entry names the command.
+        done = self._complete(record, cmd, actor, "finding", focus_id=row["id"])
+        return replace(done, response={"extension": finding_extension.view(record, row)}, changed_fields=(change,))
+
+    def _request_extension(self, record, cmd: Command, actor: Principal) -> HandlerResult:
+        if not record:
+            raise PlatformError(404, "AUDIT_PLAN_NOT_FOUND")
+        body = finding_extension.request_body(cmd.payload)
+        row = _item(record["findings"], body["finding_id"], "AUDIT_FINDING_NOT_FOUND")
+        if not _owns(row, actor):
+            raise PlatformError(404, "AUDIT_FINDING_NOT_FOUND")
+        if record["state"] not in {"fieldwork", "evidence_ready"}:
+            raise PlatformError(409, "AUDIT_FINDING_STATE_CONFLICT")
+        finding_extension.request(row, body, identifier=_new_id(cmd), actor_id=str(actor.actor_id))
+        return self._extended(record, cmd, actor, row, REQUESTED)
+
+    def _decide_extension(self, record, cmd: Command, actor: Principal) -> HandlerResult:
+        self._reviewer(record, actor)
+        body = finding_extension.decision_body(cmd.payload)
+        row = _item(record["findings"], body["finding_id"], "AUDIT_FINDING_NOT_FOUND")
+        if str(actor.actor_id) == row["owner_id"]:
+            raise PlatformError(403, "AUDIT_INDEPENDENT_REVIEW_REQUIRED")
+        if record["state"] not in {"fieldwork", "evidence_ready"}:
+            raise PlatformError(409, "AUDIT_FINDING_STATE_CONFLICT")
+        finding_extension.decide(row, body, actor_id=str(actor.actor_id))
+        return self._extended(record, cmd, actor, row, DECIDED)
 
     @staticmethod
     def _report_ready(record: dict) -> bool:
