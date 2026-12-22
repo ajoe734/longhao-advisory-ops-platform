@@ -131,6 +131,7 @@ def cluster():
                 db.execute(path.read_text(encoding="utf-8"))
             db.execute("CREATE ROLE fixture_m06 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m06")
             db.execute("CREATE ROLE wrong_module LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10")
+            db.execute("CREATE ROLE too_powerful LOGIN NOSUPERUSER NOBYPASSRLS CREATEDB IN ROLE longhao_m06")
             for tenant in (TENANT, OTHER_TENANT):
                 _seed_tenant(db, tenant)
             template = db.info.dbname
@@ -303,7 +304,8 @@ def test_new_tables_force_rls_with_least_privilege(pg):
 
 
 def test_unavailable_database_role_or_grant_fails_closed_without_a_memory_fallback(pg):
-    for dsn in (make_conninfo(pg.dsn, user="wrong_module"), pg.admin_dsn, "postgresql://secret@127.0.0.1:1/none"):
+    for dsn in (make_conninfo(pg.dsn, user="wrong_module"), make_conninfo(pg.dsn, user="too_powerful"), pg.admin_dsn,
+                "postgresql://secret@127.0.0.1:1/none"):
         with pytest.raises(RuntimeError) as caught:
             _repository(dsn)
         assert "secret" not in str(caught.value) and caught.value.__cause__ is None
