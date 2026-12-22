@@ -38,12 +38,18 @@ class ReviewSourceProvenanceTests(unittest.TestCase):
     def commit(self, message):
         self.git("commit", "-q", "--allow-empty", "-m", message)
 
-    def task(self, reviewer, previous_owners=()):
+    def commit_file(self, path, content, message):
+        (self.root / path).write_text(content)
+        self.git("add", path)
+        self.git("commit", "-q", "-m", message)
+
+    def task(self, reviewer, previous_owners=(), worker_outcomes=None):
         sha = self.git("rev-parse", "HEAD")
         task = dict(id="T", owner="Codex", reviewer=reviewer, status="review",
                     eligible_agents=dict(owner=["Codex"], reviewer=["Placeholder"]),
                     previous_owners=list(previous_owners), candidate_branch="feature",
-                    candidate_sha=sha, candidate_generation="v1")
+                    candidate_sha=sha, candidate_generation="v1",
+                    worker_outcomes=worker_outcomes or {})
         task["candidate_review_handoff"] = {
             k: task[k] for k in ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")
         }
@@ -132,6 +138,58 @@ class ReviewSourceProvenanceTests(unittest.TestCase):
         )
         task = self.task("Claude2")
         self.assertTrue(review_source._source_independent(task, "Claude2", self.root))
+
+    def _claude_persistence_receipt(self):
+        return {"claude-20261222T001947Z-0001": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress",
+            candidate_sha=None,
+            summary="persistence.sql 已寫完並實測，含 synthetic_example 資料表",
+        )}
+
+    def test_verbatim_restoration_worded_differently_is_still_excluded_via_receipt(self):
+        # No "Original work by ... verbatim" phrasing at all (a different
+        # language, no English keyword): the message text alone gives no
+        # signal. The saved file matching Claude's own task receipt is the
+        # independent evidence that this is Claude's restored draft.
+        parent = self.git("rev-parse", "HEAD")
+        self.commit_file(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n",
+            f"wip(T): restore\n\n原樣保存 Claude 於 claude/t 在 {parent} 的原稿 persistence.sql。\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        task = self.task("Claude", worker_outcomes=self._claude_persistence_receipt())
+        self.assertFalse(review_source._source_independent(task, "Claude", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude", root=self.root))
+
+    def test_misattributed_restoration_text_does_not_clear_the_true_author(self):
+        # The message falsely names Codex2 as the original author, but the
+        # saved content still corroborates Claude's own receipt. The false
+        # claim in prose must not clear Claude, who is outside the reviewer
+        # list, for independent review of their own restored work.
+        parent = self.git("rev-parse", "HEAD")
+        self.commit_file(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n",
+            "wip(T): restore\n\n"
+            f"Original work by Codex2 on claude/t at {parent}, archive X. Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        task = self.task("Claude", worker_outcomes=self._claude_persistence_receipt())
+        self.assertFalse(review_source._source_independent(task, "Claude", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude", root=self.root))
+
+    def test_restoration_claim_without_a_committer_trailer_does_not_expand_unknown_reviewer(self):
+        # No LLM-Agent trailer at all: the actual committer of this entry is
+        # unknown. A verbatim-restoration claim naming Claude must not turn
+        # that into "complete, attributed" cover for admitting a completely
+        # unrelated, unlisted reviewer such as Claude2.
+        self.commit(
+            "wip(T): anchor\n\n"
+            f"Original work by Claude on claude/t at {REAL_DRAFT_SHA}, archive X. Restored one file verbatim.\n\n"
+            "Task-ID: T"
+        )
+        task = self.task("Claude2")
+        self.assertIsNone(review_source._source_independent(task, "Claude2", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", root=self.root))
 
 
 if __name__ == "__main__":

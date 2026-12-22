@@ -15,6 +15,37 @@ from control_plane.domain.task_records import task_is_dispatch_eligible_for_agen
 _ORIGINAL_DRAFT_RE = re.compile(r"Original work by\s+(\S+)\s+on\s+\S+\s+at\s+[0-9a-f]{7,40}\b", re.I)
 
 
+def _receipted_authors(task: dict[str, Any], sha: str, root: Path) -> set[str]:
+    """Agents whose own task receipt independently names a file this commit
+    actually touches. This is corroborated by the saved content itself, not
+    by any authorship claim in the restoring commit's own message, so it
+    catches misattribution regardless of how that message happens to phrase
+    or word the claim."""
+    outcomes = task.get("worker_outcomes")
+    if not isinstance(outcomes, dict) or not outcomes:
+        return set()
+    try:
+        changed = subprocess.run(
+            ["git", "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-only", "-r", sha],
+            cwd=root, capture_output=True, text=True, timeout=5, check=True,
+        ).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    basenames = {Path(path).name for path in changed if path}
+    if not basenames:
+        return set()
+    authors = set()
+    for receipt in outcomes.values():
+        if (not isinstance(receipt, dict) or receipt.get("role") != "owner"
+                or receipt.get("candidate_sha") is not None
+                or receipt.get("outcome") not in ("progress", "advanced")):
+            continue
+        summary = str(receipt.get("summary") or "")
+        if summary and any(name in summary for name in basenames):
+            authors.add(str(receipt.get("agent") or ""))
+    return authors
+
+
 def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool | None:
     """None means source attribution is incomplete, so no expanded eligibility."""
     try:
@@ -91,6 +122,14 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
             else:
                 writers.add(original_author)
 
+        if commits:
+            for name in _receipted_authors(task, commits[0], root):
+                resolved = identity(name)
+                if resolved is None:
+                    complete = False
+                else:
+                    writers.add(resolved)
+
         if target in writers:
             return False
         if not sep or len(commits) not in (2, 3):
@@ -111,7 +150,13 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
                 if delta.stdout.strip() or delta.stderr.strip():
                     complete = False
             continue
-        if not writers or None in writers:
+        if not tags:
+            # No actual committer identity on this commit at all: a
+            # restoration claim in the body does not establish who
+            # committed it, so this entry's attribution stays incomplete
+            # even if a draft match or receipt added someone to writers.
+            complete = False
+        elif not writers or None in writers:
             complete = False
         else:
             attributed = True
