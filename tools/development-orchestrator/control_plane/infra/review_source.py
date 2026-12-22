@@ -15,31 +15,70 @@ from control_plane.domain.task_records import task_is_dispatch_eligible_for_agen
 _ORIGINAL_DRAFT_RE = re.compile(r"Original work by\s+(\S+)\s+on\s+\S+\s+at\s+([0-9a-f]{7,40})\b", re.I)
 
 # A receipt that explicitly disclaims implementation (merely reviewed the
-# requirement or a file, with no writing/modification) must not be read as
-# authorship evidence just because it happens to name a touched file.
-_NO_IMPLEMENTATION_RE = re.compile(r"僅查閱|未(?:曾)?(?:實作|修改|變更|撰寫)|not\s+implement|only\s+review", re.I)
+# requirement or a file, with no writing/modification, or only describes a
+# future/not-yet-done next step) must not be read as authorship evidence
+# just because it happens to name a touched file.
+_NO_IMPLEMENTATION_RE = re.compile(
+    r"僅查閱|未(?:曾)?(?:實作|修改|變更|撰寫)|(?:沒|没)有(?:實作|修改|變更|撰寫|寫入)|下一步|"
+    r"not\s+implement|only\s+review",
+    re.I,
+)
+
+# A disclaimer scoped to "other" files ("did not modify other files") says
+# nothing about the file actually in question, so it must not be read as
+# negating the positive implementation evidence that precedes it.
+_OTHER_FILE_DISCLAIMER_RE = re.compile(
+    r"(?:僅|只)?(?:未(?:曾)?|(?:沒|没)有)(?:實作|修改|變更|撰寫|寫入)[^。]{0,6}其他", re.I,
+)
+
+
+def _lacks_implementation_evidence(summary: str) -> bool:
+    narrowed = _OTHER_FILE_DISCLAIMER_RE.sub("", summary)
+    return bool(_NO_IMPLEMENTATION_RE.search(narrowed))
 
 
 def _changed_paths(sha: str, root: Path) -> list[str]:
+    # -z both NUL-separates entries (so a filename containing a space is not
+    # torn into two bogus paths) and disables git's default C-style quoting
+    # of non-ASCII filenames, which would otherwise return an escaped string
+    # that doesn't match the real path at all.
     try:
         result = subprocess.run(
-            ["git", "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-only", "-r", sha],
+            ["git", "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", sha],
             cwd=root, capture_output=True, text=True, timeout=5, check=True,
         )
     except (OSError, subprocess.SubprocessError):
         return []
-    return [path for path in result.stdout.split() if path]
+    return [path for path in result.stdout.split("\0") if path]
 
 
-def _blob_at(sha: str, path: str, root: Path) -> str | None:
+def _blob_at(sha: str, path: str, root: Path) -> bytes | None:
+    # Raw bytes, not decoded text: a binary blob (e.g. a PNG) is not valid
+    # UTF-8, and decoding here would also silently normalize line endings
+    # (via Python's universal-newlines translation), hiding a real
+    # byte-for-byte difference between a restoration and its claimed source.
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "show", f"{sha}:{path}"],
-            cwd=root, capture_output=True, text=True, timeout=5,
+            cwd=root, capture_output=True, timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout if result.returncode == 0 else None
+
+
+def _source_commit_agents(sha: str, root: Path) -> set[str]:
+    """Raw LLM-Agent trailer tag strings on the claimed original-draft commit
+    itself, read independently of how the restoring commit's own message
+    happens to phrase or word its claim about who the original author was."""
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "show", "-s", "--format=%B", sha],
+            cwd=root, capture_output=True, text=True, timeout=5, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {tag.strip() for tag in re.findall(r"^LLM-Agent:[ \t]*(.+?)\s*$", result.stdout, re.I | re.M)}
 
 
 def _commit_exists(sha: str, root: Path) -> bool:
@@ -84,7 +123,19 @@ def _receipted_authors(task: dict[str, Any], sha: str, root: Path) -> set[str]:
     if not changed:
         return set()
     basenames = {Path(path).name for path in changed}
-    contents = {content for path in changed if (content := (_blob_at(sha, path, root) or "").strip())}
+    contents = set()
+    for path in changed:
+        blob = _blob_at(sha, path, root)
+        if blob is None:
+            continue
+        try:
+            text = blob.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            # A binary blob has no textual receipt summary to match against;
+            # it still participates via the basename check above.
+            continue
+        if text:
+            contents.add(text)
     authors = set()
     for receipt in outcomes.values():
         if (not isinstance(receipt, dict) or receipt.get("role") != "owner"
@@ -92,7 +143,7 @@ def _receipted_authors(task: dict[str, Any], sha: str, root: Path) -> set[str]:
                 or receipt.get("outcome") not in ("progress", "advanced")):
             continue
         summary = str(receipt.get("summary") or "")
-        if not summary or _NO_IMPLEMENTATION_RE.search(summary):
+        if not summary or _lacks_implementation_evidence(summary):
             continue
         if any(name in summary for name in basenames) or any(content in summary for content in contents):
             authors.add(str(receipt.get("agent") or ""))
@@ -207,6 +258,31 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
                 continue
             if receipted and original_author not in receipted:
                 writers.add(original_author)
+                complete = False
+                continue
+            if receipted:
+                writers.add(original_author)
+                continue
+            # No task receipt corroborates this claim either way. Cross-check
+            # the claimed original commit's own committer trailer directly:
+            # the restoring commit's prose is not itself trustworthy
+            # provenance for who actually authored that source commit.
+            source_tags = _source_commit_agents(claimed_sha, root)
+            if not source_tags:
+                # The source commit carries no committer identity of its own
+                # at all, so there is nothing to corroborate the claim
+                # against; stay unverified rather than trusting the prose.
+                writers.add(original_author)
+                complete = False
+                continue
+            source_authors = {identity(tag) for tag in source_tags}
+            if original_author not in source_authors:
+                # The prose names one author, but the source commit's own
+                # trailer names someone else. Trust that commit's own
+                # evidence over the restoring message's wording and exclude
+                # both candidates rather than expanding on either claim.
+                writers.add(original_author)
+                writers |= source_authors
                 complete = False
                 continue
             writers.add(original_author)
