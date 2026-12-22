@@ -192,7 +192,14 @@ class Facts(Protocol):
 
 @dataclass(frozen=True)
 class CostStatement:
-    """Period-scoped synthetic provider input, never populated by HTTP parameters."""
+    """Period-scoped cost ledger read through `cost_statement_port.CostStatementPort`.
+
+    Never populated by HTTP parameters. There is no implicit source: a
+    caller must explicitly inject a port, and the only implementation
+    available so far is the dev/test-only `SyntheticWorldCostStatementPort`.
+    An authoritative M14 provider must be injected explicitly through that
+    same port, not assembled from partial data.
+    """
     tenant: str
     start: date
     end: date

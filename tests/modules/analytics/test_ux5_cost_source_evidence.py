@@ -12,8 +12,10 @@ from longhao_platform import http as platform_http
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
+from modules.analytics.cost_statement_port import SyntheticWorldCostStatementPort
 from modules.analytics.domain import TAIPEI, CostStatement, Period
 from modules.analytics.mock_facts import MockFacts
+from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
 from qa.test_ux_v4_analytics import PATH, QUERY, auth, index, read
 
@@ -127,6 +129,15 @@ def test_http_evidence_recovery_permissions_and_tenant_isolation(monkeypatch):
     world = existing_world(runtime)
     facts = LocalCosts(TENANT)
     monkeypatch.setattr(platform_http, "MockFacts", lambda tenant: facts)
+    # The host wiring (http.py) injects no cost_statement_source yet -- that
+    # production wiring is this card's documented, deferred gap. Exercising
+    # the "module_data" mode's cost-statement behaviour through the real
+    # HTTP app therefore requires the same explicit, test-only injection
+    # this card requires everywhere else: construct the live ModuleFacts
+    # with SyntheticWorldCostStatementPort injected, rather than relying on
+    # an implicit default inside ModuleFacts itself (removed by this card).
+    monkeypatch.setattr(platform_http, "ModuleFacts",
+                        lambda world, store: ModuleFacts(world, store, cost_statement_source=SyntheticWorldCostStatementPort(world)))
     client = TestClient(platform_http.create_app(runtime))
     query = {**QUERY, "as_of": AS_OF}
     routes = ("/service-economics", "/metrics", DETAIL)

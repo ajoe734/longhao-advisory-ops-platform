@@ -1,7 +1,10 @@
 """Read-only adapters for the actual module stores bound in SyntheticWorld."""
 from __future__ import annotations
 
-from collections import defaultdict
+import hashlib
+import math
+import threading
+from collections import OrderedDict, defaultdict
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
@@ -10,9 +13,10 @@ from uuid import UUID
 
 from longhao_platform.types import Principal
 
+from .cost_statement_port import CostStatementPort, SyntheticWorldCostStatementPort, matches
 from .domain import (
-    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, CostStatement, Dataset, EconomyInput, Evidence, LedgerRow,
-    Period, Sample, local_date_time,
+    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, CostStatement, Dataset, EconomyInput, Evidence,
+    LedgerRow, Period, Sample, local_date_time,
 )
 
 from .portfolio import decisions, matching
@@ -43,6 +47,52 @@ MISSING = {
     "rule_conversion_rate": "沒有可核對的規則版本與成熟有效候選。",
     "service_cost_per_customer": "尚缺完整成本清冊及可核對的同期有效服務戶。",
 }
+
+POLICY_GAP = "正式成本來源尚未取得核定分攤政策，成本與淨貢獻均維持未知。"
+
+# Sentinel distinguishing "snapshot never read" from "read and resolved to
+# no statement" -- a cached `None` is a legitimate, reusable result.
+_UNSET = object()
+
+# Fixed size, independent of how many snapshots a long-lived `ModuleFacts`
+# ever evicts from `_statement_fingerprints` over its lifetime -- see the
+# `_evicted_fingerprints` Bloom filter on that class for why this has to be
+# a bounded-memory, no-false-negative structure rather than another dict.
+_EVICTED_FILTER_BITS = 1 << 20
+_EVICTED_FILTER_HASHES = 4
+
+# A Bloom filter's bits are only ever set, never cleared, so its
+# false-positive rate is a function of how many keys have been marked into
+# it *since it was last empty* -- unbounded for a process-lifetime instance
+# that keeps marking into the same array forever. Past some cumulative mark
+# count that rate stops being a rare nuisance and starts flagging most
+# snapshots -- including ones this instance never resolved -- as "maybe
+# evicted", permanently withholding cost for them (see README.md for the
+# measured magnitude: >50% past roughly half a million marks, >90% past a
+# million). `_EVICTED_FILTER_RESET_AFTER` is the largest mark count the
+# filter above can hold while keeping that rate at or below
+# `_EVICTED_FILTER_FALSE_POSITIVE_CEILING`, solved from the standard Bloom
+# filter false-positive formula `p = (1 - e^(-k*n/m))^k` for `n`.
+# `_mark_fingerprint_evicted` wholesale-clears the array once marking
+# another eviction into it would exceed this count, keeping the
+# false-positive rate bounded for the instance's entire lifetime instead of
+# climbing toward certainty. Clearing also forgets marks for snapshots
+# evicted long before that reset, narrowly reopening -- only for those --
+# the version-drift hole this filter exists to close (see README.md); the
+# alternative, letting the filter saturate instead, withholds cost from
+# effectively every snapshot instead of a narrow, aged-out set of them.
+_EVICTED_FILTER_FALSE_POSITIVE_CEILING = 0.001
+_EVICTED_FILTER_RESET_AFTER = math.floor(
+    -(_EVICTED_FILTER_BITS / _EVICTED_FILTER_HASHES)
+    * math.log(1 - _EVICTED_FILTER_FALSE_POSITIVE_CEILING ** (1 / _EVICTED_FILTER_HASHES))
+)
+
+
+def _snapshot_filter_bits(snapshot):
+    data = repr(snapshot).encode()
+    for salt in range(_EVICTED_FILTER_HASHES):
+        digest = hashlib.blake2b(bytes([salt]) + data, digest_size=8).digest()
+        yield int.from_bytes(digest, "big") % _EVICTED_FILTER_BITS
 
 
 def scoped(items, tenant):
@@ -202,9 +252,113 @@ def _renewal_replay(state, tenant, original, row):
 
 
 class ModuleFacts:
-    def __init__(self, world: Callable[[], Any], store=None):
+    # http.py's host wiring constructs one ModuleFacts and reuses it across
+    # every request, so the per-snapshot cache below is shared by however
+    # many distinct (tenant, period) queries the process ever sees. Bound it
+    # so an instance that lives for the app's lifetime cannot accumulate an
+    # unbounded number of cached snapshots.
+    _SNAPSHOT_CACHE_LIMIT = 32
+    # `_statement_fingerprints` (below) only has to outlive a snapshot's
+    # heavy `_statement_cache` entry long enough to catch the race that
+    # entry's own eviction reopens -- a still in-flight caller re-reading
+    # the same snapshot after a concurrent, unrelated wave of *other*
+    # snapshots evicted it first. Remembering every fingerprint forever
+    # closes that race completely, but it also means every distinct
+    # (tenant, period) this process-lifetime instance ever sees -- in
+    # production, nearly every request, since `as_of` defaults to "now" --
+    # adds a permanent entry: the same unbounded growth `_SNAPSHOT_CACHE_
+    # LIMIT` exists to prevent, just moved to a second dict. A limit far
+    # larger than the heavy cache's keeps the practical protection intact
+    # (many more *other* snapshots must resolve before a fingerprint ages
+    # out than before its own heavy entry does, since a fingerprint is only
+    # ever touched on a cold resolution, not on a cheap cache hit) while
+    # still capping total memory.
+    _FINGERPRINT_LIMIT = _SNAPSHOT_CACHE_LIMIT * 64
+
+    def __init__(self, world: Callable[[], Any], store=None, cost_statement_source: CostStatementPort | None = None):
         self.store = store
         self.world = world
+        # No production M14 cost-statement provider is wired in yet (see
+        # README.md), and there is no implicit default. A caller that wants
+        # the dev/test-only SyntheticWorldCostStatementPort must construct
+        # and inject it explicitly; an uninjected source keeps cost and net
+        # contribution unknown rather than reaching into SyntheticWorld.
+        self.cost_statement_source = cost_statement_source
+        # One snapshot (tenant, period) sees exactly one cost statement
+        # version across every caller within this instance's lifetime --
+        # metric() and economy() alike. `_statement_lock` serializes the
+        # read-check-insert section below so two callers racing on the same
+        # snapshot cannot each read the port and land on two different
+        # versions; re-reading an already-cached snapshot never calls the
+        # port again. A distinct (tenant, period) snapshot gets its own
+        # entry -- it is not overwritten by a concurrently-resolved,
+        # unrelated snapshot -- bounded by `_SNAPSHOT_CACHE_LIMIT`.
+        self._statement_lock = threading.Lock()
+        self._statement_cache: OrderedDict[tuple[str, Period], CostStatement | None] = OrderedDict()
+        # `_statement_cache` only bounds the heavy `CostStatement` payloads
+        # (a statement's `costs` tuple can be arbitrarily large); evicting
+        # one is purely a performance cost -- an extra port read -- *unless*
+        # that re-read is allowed to silently disagree with the version
+        # already served for that exact snapshot. `_statement_fingerprints`
+        # closes that gap: it remembers only the tiny (version, recorded_at)
+        # pair every snapshot *first* resolved to, independently of
+        # `_statement_cache` eviction. A later re-read (because the heavy
+        # entry was evicted) whose candidate disagrees with the remembered
+        # fingerprint is rejected -- treated as absent -- rather than served
+        # as if it were the same snapshot. Raising `_SNAPSHOT_CACHE_LIMIT`
+        # alone cannot close this: any fixed capacity still has an eviction
+        # boundary a long enough interleaving can reach; only a fingerprint
+        # that outlives the heavy entry's own eviction does. This dict is
+        # its own, separately bounded LRU (`_FINGERPRINT_LIMIT`, above) for
+        # the same reason `_statement_cache` is bounded -- remembering every
+        # fingerprint for the life of this process-lifetime instance would
+        # just be the original unbounded-growth hole moved to a second
+        # dict. A candidate that never successfully resolves (every attempt
+        # raises, mismatches, or fails `matches`) never records a
+        # fingerprint, so a snapshot whose source only later starts
+        # answering can still recover.
+        self._statement_fingerprints: OrderedDict[tuple[str, Period], tuple[str, datetime]] = OrderedDict()
+        # `_statement_fingerprints.get(snapshot)` returning `None` is
+        # ambiguous between "this snapshot was never resolved" and "it was
+        # resolved once, then its fingerprint aged out of the bounded LRU
+        # above" -- and accepting the latter as the former means a snapshot
+        # whose fingerprint was evicted gets treated as a first resolution,
+        # silently accepting whatever the port now answers. That is the same
+        # version-drift hole `_statement_fingerprints` exists to close, just
+        # reopened at *its own* eviction boundary -- raising `_FINGERPRINT_
+        # LIMIT` again would only move that boundary, not remove it, for the
+        # same reason raising `_SNAPSHOT_CACHE_LIMIT` did not fix the
+        # original hole. Closing it exactly would need to remember every
+        # evicted key forever, which is the unbounded growth this class
+        # exists to avoid. A Bloom filter is the standard bounded-memory
+        # answer to "was this key ever seen" without that growth: fixed
+        # size for the life of the instance, no false negatives (a snapshot
+        # this filter marks is never later reported as unmarked). Its false
+        # positives are *not* on their own a rare, stable nuisance -- a
+        # Bloom filter's bits only ever get set, so left unmanaged its
+        # false-positive rate climbs without bound over a process-lifetime
+        # instance's life, eventually flagging nearly every snapshot
+        # (including ones this instance never resolved) as "maybe evicted".
+        # `_mark_fingerprint_evicted` keeps that rate bounded instead, by
+        # wholesale-clearing the filter once marking into it again would
+        # push the count of marks resident in it past
+        # `_EVICTED_FILTER_RESET_AFTER` (`_evicted_fingerprint_count` below
+        # tracks that count); only within that bound are false positives
+        # the rare, one-off conservatism this filter is meant to cost. A
+        # snapshot flagged by it is rejected the same way a version
+        # mismatch is: cost and net contribution stay unknown rather than
+        # being served on an assumption this class cannot verify.
+        self._evicted_fingerprints = bytearray(_EVICTED_FILTER_BITS // 8)
+        self._evicted_fingerprint_count = 0
+        # SyntheticWorldCostStatementPort is the one source this card treats
+        # as carrying a confirmed allocation policy, and only because a
+        # caller chose to inject it explicitly for dev/test use. Any other
+        # injected port is an authoritative source without a wired policy
+        # approval yet -- cost and net contribution must stay unknown until
+        # that governance lands (a later card), not be counted by
+        # assumption, at every read entry point (summary, drill-down and
+        # economics alike), not only economics.
+        self.policy_approved = isinstance(cost_statement_source, SyntheticWorldCostStatementPort)
 
     def _read(self, tenant, module, action):
         world = self.world()
@@ -261,7 +415,9 @@ class ModuleFacts:
         if identifier == "service_cost_per_customer":
             statement = self._statement(tenant, period)
             if statement:
-                return self._read(tenant, "M14", lambda state: self._unit_cost(state, tenant, period, statement))
+                return (self._read(tenant, "M14", lambda state: self._unit_cost(
+                            state, tenant, period, statement, self.policy_approved))
+                        or self._absent("M14"))
             return self._read(tenant, "M13", lambda state: self._service_cost(state, tenant, period)) or self._absent("M13")
         if identifier == "audit_evidence_time" and self.store is not None:
             return self._audit(tenant, str(principal.actor_id), period)
@@ -690,23 +846,106 @@ class ModuleFacts:
                 rows.append(Sample(start.id, start.finished_at, ZERO, ZERO, (ref,), state="pending"))
         return Dataset("m09-original-lookup-v1", tuple(rows))
 
+    def _fingerprint_possibly_evicted(self, snapshot):
+        return all(self._evicted_fingerprints[bit // 8] & (1 << (bit % 8))
+                   for bit in _snapshot_filter_bits(snapshot))
+
+    def _mark_fingerprint_evicted(self, snapshot):
+        # Clear before marking, not after: this keeps the count of marks
+        # resident in the filter always <= `_EVICTED_FILTER_RESET_AFTER`,
+        # the bound `_EVICTED_FILTER_FALSE_POSITIVE_CEILING` was solved
+        # for, rather than letting one more mark briefly push it past that
+        # bound before the next eviction notices. Clearing forgets marks
+        # for every snapshot evicted before this point, not just old ones
+        # -- the narrower version-drift exposure this reset trades for a
+        # bounded false-positive rate (see the constants above).
+        if self._evicted_fingerprint_count >= _EVICTED_FILTER_RESET_AFTER:
+            self._evicted_fingerprints[:] = bytes(len(self._evicted_fingerprints))
+            self._evicted_fingerprint_count = 0
+        for bit in _snapshot_filter_bits(snapshot):
+            self._evicted_fingerprints[bit // 8] |= 1 << (bit % 8)
+        self._evicted_fingerprint_count += 1
+
     def _statement(self, tenant, period):
-        world = self.world()
-        if world is None or world.tenant_id != tenant or "M14" not in world.modules:
+        # The injected port is the single read path: a missing or failing
+        # explicit source never falls back to the synthetic world registry,
+        # and an uninjected source (cost_statement_source is None) never
+        # reads anything. `matches` is the same tenant/period/cutoff/version
+        # gate regardless of which port supplied the candidate. The result
+        # is cached per (tenant, period) snapshot so every caller within
+        # this instance sees the same version and the port is not re-read
+        # for a snapshot already resolved. The whole check-read-insert
+        # section runs under one lock so a concurrent caller resolving the
+        # same snapshot blocks on the first read instead of issuing its own
+        # and risking a different candidate for what must be one snapshot.
+        if self.cost_statement_source is None:
             return None
-        statement = world.modules["M14"].services.get("analytics_cost_statement")
-        if (isinstance(statement, CostStatement) and statement.tenant == tenant
-                and (statement.start, statement.end) == (period.start, period.end)
-                and statement.version and statement.recorded_at <= period.as_of):
-            return statement
-        return None
+        snapshot = (tenant, period)
+        with self._statement_lock:
+            cached = self._statement_cache.get(snapshot, _UNSET)
+            if cached is not _UNSET:
+                self._statement_cache.move_to_end(snapshot)
+                return cached
+            try:
+                candidate = self.cost_statement_source.read(tenant, period)
+                result = candidate if matches(candidate, tenant, period) else None
+            except Exception:
+                result = None
+            if result is not None:
+                fingerprint = (result.version, result.recorded_at)
+                known = self._statement_fingerprints.get(snapshot)
+                if known is None:
+                    if self._fingerprint_possibly_evicted(snapshot):
+                        # No entry, but the Bloom filter says this snapshot
+                        # was very likely resolved before and aged out of
+                        # the bounded LRU below -- never treat that as a
+                        # first resolution, which would silently accept
+                        # whatever the port now answers for it. Reject the
+                        # same way a version mismatch is rejected: cost and
+                        # net contribution stay unknown instead of being
+                        # served on an assumption this instance can no
+                        # longer verify.
+                        result = None
+                    else:
+                        self._statement_fingerprints[snapshot] = fingerprint
+                elif known != fingerprint:
+                    # This snapshot's cache entry was evicted and a re-read
+                    # disagrees with the version/recorded_at already served
+                    # for it -- never silently mix the two within one
+                    # snapshot; keep the original fingerprint on record so a
+                    # later read that lines back up with it can still
+                    # succeed, but this one stays unknown.
+                    result = None
+                # Mark this snapshot most-recently-touched, then bound the
+                # dict the same way `_statement_cache` is bounded below --
+                # a fingerprint only moves here on a cold resolution, never
+                # on a cheap cache hit, so it ages out far slower than the
+                # heavy entry does. Skipped when the Bloom-filter branch
+                # above rejected the read without an entry to refresh.
+                if snapshot in self._statement_fingerprints:
+                    self._statement_fingerprints.move_to_end(snapshot)
+                    while len(self._statement_fingerprints) > self._FINGERPRINT_LIMIT:
+                        evicted, _ = self._statement_fingerprints.popitem(last=False)
+                        self._mark_fingerprint_evicted(evicted)
+            self._statement_cache[snapshot] = result
+            self._statement_cache.move_to_end(snapshot)
+            while len(self._statement_cache) > self._SNAPSHOT_CACHE_LIMIT:
+                self._statement_cache.popitem(last=False)
+            return result
 
     @staticmethod
-    def _unit_cost(state, tenant, period, statement):
+    def _unit_cost(state, tenant, period, statement, policy_approved):
         from .service import CATEGORIES, allocate, period_costs
 
-        costs, gap = period_costs(statement.costs, period)
         version = statement.version
+        # An authoritative statement without a confirmed allocation policy
+        # cannot support per-customer cost at all -- stop before even
+        # checking category completeness, at every caller of this method
+        # (summary and drill-down through metric(), and economics through
+        # _ledger below).
+        if not policy_approved:
+            return Dataset(version, gaps=(POLICY_GAP,))
+        costs, gap = period_costs(statement.costs, period)
         if gap:
             return Dataset(version, gaps=(gap,))
         if ({c.category for c in costs} != set(CATEGORIES)
@@ -750,13 +989,16 @@ class ModuleFacts:
 
     def economy(self, tenant: str, period: Period) -> EconomyInput:
         statement = self._statement(tenant, period)
-        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement))
+        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement, self.policy_approved))
         return result if result is not None else EconomyInput((), (), ("M14 財務來源尚未提供。",), frozenset())
 
     @staticmethod
-    def _ledger(state, tenant, period, statement):
+    def _ledger(state, tenant, period, statement, policy_approved):
         rows = []
-        gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
+        # `_unit_cost` already withholds and reports POLICY_GAP by itself
+        # when `policy_approved` is false, so this reuses the exact same
+        # gate economics relies on -- no separate policy check here.
+        gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement, policy_approved).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
         invoices = {}
         services = {}
         payments = {}
@@ -812,5 +1054,6 @@ class ModuleFacts:
             gaps.append("結算批次仍有差異，入帳淨額及費用等待完整核對。")
         elif any(row.kind == "settled" for row in rows):
             complete.update({"settled", "psp_fee"})
+        close_state = ("synthetic_cost_statement" if policy_approved else "awaiting_policy_approval") if statement else None
         return EconomyInput(tuple(rows), statement.costs if statement and not gaps else (), tuple(gaps),
-                            frozenset(complete), "synthetic_cost_statement" if statement else None)
+                            frozenset(complete), close_state)

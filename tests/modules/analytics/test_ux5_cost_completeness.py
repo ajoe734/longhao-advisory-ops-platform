@@ -9,6 +9,7 @@ from longhao_platform.app import PlatformRuntime
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError
+from modules.analytics.cost_statement_port import SyntheticWorldCostStatementPort
 from modules.analytics.domain import CostStatement, Period
 from modules.analytics.mock_facts import VERSION, MockFacts
 from modules.analytics.module_facts import ModuleFacts
@@ -128,7 +129,8 @@ def test_module_facts_rejects_missing_labor_before_reconciling_service_members()
     costs = tuple(cost for cost in mock.economy(TENANT, PERIOD).costs if cost.category != "labor")
     statement = CostStatement(TENANT, PERIOD.start, PERIOD.end, CUTOFF, "local-m14-v1", frozenset(), costs)
     world.modules["M14"].services["analytics_cost_statement"] = statement
-    service = AnalyticsService(ModuleFacts(lambda: world, runtime.store), mock, clock=lambda: CUTOFF)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=SyntheticWorldCostStatementPort(lambda: world))
+    service = AnalyticsService(facts, mock, clock=lambda: CUTOFF)
     metric, detail, economics = snapshot(service, "module_data", statement.version)
     assert_unavailable(metric, detail, "期間成本來源不完整或相互衝突。")
     assert economics["state"] == "unavailable" and MISSING in economics["gaps"]
