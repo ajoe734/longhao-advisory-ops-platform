@@ -9,6 +9,11 @@ from typing import Any
 from common import ROOT, load_config
 from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent as eligible
 
+# A history-recovery commit re-saves another lane's lost work under a new
+# committer's LLM-Agent trailer. The trailer alone would then misattribute
+# that lane's own original draft to the recovering committer.
+_ORIGINAL_DRAFT_RE = re.compile(r"Original work by\s+(\S+)\s+on\s+\S+\s+at\s+[0-9a-f]{7,40}\b", re.I)
+
 
 def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool | None:
     """None means source attribution is incomplete, so no expanded eligibility."""
@@ -68,6 +73,24 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
         commits = parents.split()
         tags = re.findall(r"^LLM-Agent:[ \t]*(.+?)\s*$", message, re.I | re.M)
         writers = {identity(tag.strip()) for tag in tags}
+
+        # Only a confirmed verbatim restoration is real implementation
+        # evidence of the named lane's authorship; an unresolved name or a
+        # restoration that was not verbatim is contradictory/unknown and must
+        # not expand or shrink eligibility beyond the existing writers above.
+        for paragraph in message.split("\n\n"):
+            draft_match = _ORIGINAL_DRAFT_RE.search(paragraph)
+            if not draft_match:
+                continue
+            if not re.search(r"\bverbatim\b", paragraph, re.I):
+                complete = False
+                continue
+            original_author = identity(draft_match.group(1))
+            if original_author is None:
+                complete = False
+            else:
+                writers.add(original_author)
+
         if target in writers:
             return False
         if not sep or len(commits) not in (2, 3):
