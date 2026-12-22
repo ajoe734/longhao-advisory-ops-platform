@@ -1,7 +1,8 @@
 """Read-only adapters for the actual module stores bound in SyntheticWorld."""
 from __future__ import annotations
 
-from collections import defaultdict
+import threading
+from collections import OrderedDict, defaultdict
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
@@ -44,6 +45,12 @@ MISSING = {
     "rule_conversion_rate": "沒有可核對的規則版本與成熟有效候選。",
     "service_cost_per_customer": "尚缺完整成本清冊及可核對的同期有效服務戶。",
 }
+
+POLICY_GAP = "正式成本來源尚未取得核定分攤政策，成本與淨貢獻均維持未知。"
+
+# Sentinel distinguishing "snapshot never read" from "read and resolved to
+# no statement" -- a cached `None` is a legitimate, reusable result.
+_UNSET = object()
 
 
 def scoped(items, tenant):
@@ -203,6 +210,13 @@ def _renewal_replay(state, tenant, original, row):
 
 
 class ModuleFacts:
+    # http.py's host wiring constructs one ModuleFacts and reuses it across
+    # every request, so the per-snapshot cache below is shared by however
+    # many distinct (tenant, period) queries the process ever sees. Bound it
+    # so an instance that lives for the app's lifetime cannot accumulate an
+    # unbounded number of cached snapshots.
+    _SNAPSHOT_CACHE_LIMIT = 32
+
     def __init__(self, world: Callable[[], Any], store=None, cost_statement_source: CostStatementPort | None = None):
         self.store = store
         self.world = world
@@ -214,11 +228,24 @@ class ModuleFacts:
         self.cost_statement_source = cost_statement_source
         # One snapshot (tenant, period) sees exactly one cost statement
         # version across every caller within this instance's lifetime --
-        # metric() and economy() alike. The port is read at most once per
-        # snapshot; re-reading the same snapshot reuses the cached result
-        # instead of calling the port again or mixing in a newer candidate.
-        self._statement_snapshot: tuple[str, Period] | None = None
-        self._statement_result: CostStatement | None = None
+        # metric() and economy() alike. `_statement_lock` serializes the
+        # read-check-insert section below so two callers racing on the same
+        # snapshot cannot each read the port and land on two different
+        # versions; re-reading an already-cached snapshot never calls the
+        # port again. A distinct (tenant, period) snapshot gets its own
+        # entry -- it is not overwritten by a concurrently-resolved,
+        # unrelated snapshot -- bounded by `_SNAPSHOT_CACHE_LIMIT`.
+        self._statement_lock = threading.Lock()
+        self._statement_cache: OrderedDict[tuple[str, Period], CostStatement | None] = OrderedDict()
+        # SyntheticWorldCostStatementPort is the one source this card treats
+        # as carrying a confirmed allocation policy, and only because a
+        # caller chose to inject it explicitly for dev/test use. Any other
+        # injected port is an authoritative source without a wired policy
+        # approval yet -- cost and net contribution must stay unknown until
+        # that governance lands (a later card), not be counted by
+        # assumption, at every read entry point (summary, drill-down and
+        # economics alike), not only economics.
+        self.policy_approved = isinstance(cost_statement_source, SyntheticWorldCostStatementPort)
 
     def _read(self, tenant, module, action):
         world = self.world()
@@ -275,7 +302,8 @@ class ModuleFacts:
         if identifier == "service_cost_per_customer":
             statement = self._statement(tenant, period)
             if statement:
-                return (self._read(tenant, "M14", lambda state: self._unit_cost(state, tenant, period, statement))
+                return (self._read(tenant, "M14", lambda state: self._unit_cost(
+                            state, tenant, period, statement, self.policy_approved))
                         or self._absent("M14"))
             return self._read(tenant, "M13", lambda state: self._service_cost(state, tenant, period)) or self._absent("M13")
         if identifier == "audit_evidence_time" and self.store is not None:
@@ -713,26 +741,42 @@ class ModuleFacts:
         # gate regardless of which port supplied the candidate. The result
         # is cached per (tenant, period) snapshot so every caller within
         # this instance sees the same version and the port is not re-read
-        # for a snapshot already resolved.
+        # for a snapshot already resolved. The whole check-read-insert
+        # section runs under one lock so a concurrent caller resolving the
+        # same snapshot blocks on the first read instead of issuing its own
+        # and risking a different candidate for what must be one snapshot.
         if self.cost_statement_source is None:
             return None
         snapshot = (tenant, period)
-        if snapshot != self._statement_snapshot:
+        with self._statement_lock:
+            cached = self._statement_cache.get(snapshot, _UNSET)
+            if cached is not _UNSET:
+                self._statement_cache.move_to_end(snapshot)
+                return cached
             try:
                 candidate = self.cost_statement_source.read(tenant, period)
                 result = candidate if matches(candidate, tenant, period) else None
             except Exception:
                 result = None
-            self._statement_snapshot = snapshot
-            self._statement_result = result
-        return self._statement_result
+            self._statement_cache[snapshot] = result
+            self._statement_cache.move_to_end(snapshot)
+            while len(self._statement_cache) > self._SNAPSHOT_CACHE_LIMIT:
+                self._statement_cache.popitem(last=False)
+            return result
 
     @staticmethod
-    def _unit_cost(state, tenant, period, statement):
+    def _unit_cost(state, tenant, period, statement, policy_approved):
         from .service import CATEGORIES, allocate, period_costs
 
-        costs, gap = period_costs(statement.costs, period)
         version = statement.version
+        # An authoritative statement without a confirmed allocation policy
+        # cannot support per-customer cost at all -- stop before even
+        # checking category completeness, at every caller of this method
+        # (summary and drill-down through metric(), and economics through
+        # _ledger below).
+        if not policy_approved:
+            return Dataset(version, gaps=(POLICY_GAP,))
+        costs, gap = period_costs(statement.costs, period)
         if gap:
             return Dataset(version, gaps=(gap,))
         if ({c.category for c in costs} != set(CATEGORIES)
@@ -776,22 +820,16 @@ class ModuleFacts:
 
     def economy(self, tenant: str, period: Period) -> EconomyInput:
         statement = self._statement(tenant, period)
-        # SyntheticWorldCostStatementPort is the only source this card treats
-        # as carrying a confirmed allocation policy, and only because a
-        # caller chose to inject it explicitly for dev/test use. Any other
-        # injected port is an authoritative source without a wired policy
-        # approval yet -- net contribution must stay unknown until that
-        # governance lands (a later card), not be counted by assumption.
-        policy_approved = isinstance(self.cost_statement_source, SyntheticWorldCostStatementPort)
-        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement, policy_approved))
+        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement, self.policy_approved))
         return result if result is not None else EconomyInput((), (), ("M14 財務來源尚未提供。",), frozenset())
 
     @staticmethod
     def _ledger(state, tenant, period, statement, policy_approved):
         rows = []
-        gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
-        if statement and not policy_approved:
-            gaps.append("正式成本來源尚未取得核定分攤政策，淨貢獻維持未知。")
+        # `_unit_cost` already withholds and reports POLICY_GAP by itself
+        # when `policy_approved` is false, so this reuses the exact same
+        # gate economics relies on -- no separate policy check here.
+        gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement, policy_approved).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
         invoices = {}
         services = {}
         payments = {}

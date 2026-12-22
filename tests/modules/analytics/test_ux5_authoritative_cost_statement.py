@@ -33,11 +33,31 @@ review round of this card's candidate (5c1f7149):
 5. `economy()` labelled any injected statement `synthetic_cost_statement`
    unconditionally, so an authoritative (non-test) source with no confirmed
    allocation policy still counted a full net contribution.
+
+Round 3 (reopened on candidate 5954f4f6) adds permanent coverage for three
+further findings:
+
+6. The per-(tenant, period) cache was a single slot: resolving a second,
+   different snapshot evicted the first, so returning to it re-read the
+   port and could serve a different version than already resolved; nothing
+   serialized concurrent callers resolving the *same* unread snapshot
+   either, so two racing reads could each call the port and disagree.
+7. `policy_approved` only gated `economy()`/`_ledger`. `metric()`'s
+   "service_cost_per_customer" branch -- reached by both `view()`'s summary
+   and `records()`'s drill-down -- allocated and exposed per-customer cost
+   from an authoritative source with no confirmed policy as if it were
+   approved, and `improvement_handoff.preview()` could treat that
+   allocation as a valid baseline.
+8. `matches` did not bound `version` length, so a candidate whose version
+   exceeded `AnalyticsSource.version`'s schema `maxLength` (160, the
+   strictest field this value is ever rendered into) could pass the gate
+   and later fail response validation at the drill-down entry point.
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -45,8 +65,10 @@ import pytest
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
-from modules.analytics.cost_statement_port import SyntheticWorldCostStatementPort, matches
+from longhao_platform.types import PlatformError
+from modules.analytics.cost_statement_port import MAX_VERSION_LENGTH, SyntheticWorldCostStatementPort, matches
 from modules.analytics.domain import CostStatement, Period
+from modules.analytics.improvement_handoff import ImprovementHandoff
 from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
 from qa.test_ux_v4_analytics import QUERY, index
@@ -61,7 +83,7 @@ ARGS = QUERY["period_start"], QUERY["period_end"], "module_data", PERIOD.view()[
 CATEGORY_GAP = "期間成本來源不完整或相互衝突。"
 M13_GAP = "尚缺完整成本清冊及可核對的同期有效服務戶。"
 M14_LEDGER_GAP = "尚缺同期間成本及有效服務戶清冊。"
-POLICY_GAP = "正式成本來源尚未取得核定分攤政策，淨貢獻維持未知。"
+POLICY_GAP = "正式成本來源尚未取得核定分攤政策，成本與淨貢獻均維持未知。"
 
 
 def bare_statement(**changes):
@@ -161,7 +183,10 @@ def test_explicit_port_is_read_even_when_the_world_registry_disagrees():
     facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
     metric = metric_for(facts)
     assert metric["source_version"] == "explicit-port-v1"
-    assert metric["gaps"] == [CATEGORY_GAP]
+    # `port` is not `SyntheticWorldCostStatementPort`, so it is an
+    # authoritative source without a confirmed policy: allocation is
+    # withheld (POLICY_GAP), not the unrelated category-completeness gap.
+    assert metric["gaps"] == [POLICY_GAP]
     assert port.calls >= 1
 
 
@@ -183,9 +208,10 @@ def test_source_failure_keeps_cost_unknown_and_never_falls_back_to_world_registr
     lambda: bare_statement(version="   "),
     lambda: replace(bare_statement(), version=123),
     lambda: bare_statement(recorded_at=CUTOFF.replace(tzinfo=None)),
+    lambda: bare_statement(version="v" * (MAX_VERSION_LENGTH + 1)),
     lambda: None,
 ], ids=["wrong-tenant", "wrong-start", "wrong-end", "later-than-as-of", "missing-version",
-        "whitespace-version", "non-string-version", "incomparable-recorded-at", "no-source"])
+        "whitespace-version", "non-string-version", "incomparable-recorded-at", "overlong-version", "no-source"])
 def test_mismatched_or_missing_candidate_keeps_cost_unknown(candidate):
     runtime, world = bootstrap()
     facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=FakePort(candidate()))
@@ -204,10 +230,29 @@ def test_mismatched_or_missing_candidate_keeps_cost_unknown(candidate):
     (lambda: bare_statement(version="   "), False),
     (lambda: replace(bare_statement(), version=123), False),
     (lambda: bare_statement(recorded_at=CUTOFF.replace(tzinfo=None)), False),
+    (lambda: bare_statement(version="v" * MAX_VERSION_LENGTH), True),
+    (lambda: bare_statement(version="v" * (MAX_VERSION_LENGTH + 1)), False),
     (lambda: None, False),
 ])
 def test_matches_is_the_single_tenant_period_cutoff_version_gate(candidate, ok):
     assert matches(candidate(), TENANT, PERIOD) is ok
+
+
+def test_overlong_version_never_reaches_view_records_or_economy_responses():
+    """A version past `MAX_VERSION_LENGTH` must not reach any of the three
+    read entry points -- not even as a `source_version` or `Evidence.version`
+    that would later fail `AnalyticsSource.version`'s schema `maxLength`.
+    """
+    runtime, world = bootstrap()
+    overlong = bare_statement(version="v" * (MAX_VERSION_LENGTH + 1))
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=FakePort(overlong))
+    service = AnalyticsService(facts, facts, clock=lambda: CUTOFF)
+    overview = index(service.view(FINANCE, *ARGS))[METRIC]
+    detail = service.records(FINANCE, METRIC, *ARGS, None, 0, 20)
+    economics = facts.economy(TENANT, PERIOD)
+    assert overview["source_version"] == detail["source_version"] == "m13-fulfillment-v1"
+    assert overview["gaps"] == detail["gaps"] == [M13_GAP]
+    assert economics.gaps == (M14_LEDGER_GAP,)
 
 
 def test_naive_recorded_at_keeps_cost_unknown_across_view_records_and_economy_without_raising():
@@ -237,7 +282,8 @@ def test_one_snapshot_reads_the_port_once_and_never_mixes_a_later_version():
     economics = facts.economy(TENANT, PERIOD)
     again = index(service.view(FINANCE, *ARGS))[METRIC]
     assert overview["source_version"] == detail["source_version"] == again["source_version"] == "port-v1"
-    assert overview["gaps"] == detail["gaps"] == [CATEGORY_GAP]
+    # `port` is not policy-approved, so all three readers withhold allocation.
+    assert overview["gaps"] == detail["gaps"] == [POLICY_GAP]
     assert economics.close_state == "awaiting_policy_approval"
     # Four independent reads of the same snapshot; the port was called once.
     assert port.calls == 1
@@ -266,11 +312,105 @@ def test_summary_and_drilldown_share_the_injected_sources_version_at_one_snapsho
     overview = index(service.view(FINANCE, *ARGS))[METRIC]
     detail = service.records(FINANCE, METRIC, *ARGS, None, 0, 20)
     assert overview["source_version"] == detail["source_version"] == "explicit-port-v1"
-    assert overview["gaps"] == detail["gaps"] == [CATEGORY_GAP]
+    assert overview["gaps"] == detail["gaps"] == [POLICY_GAP]
     # Re-reading the same snapshot is idempotent: no duplicated cost, no new candidate.
     again = index(service.view(FINANCE, *ARGS))[METRIC]
     assert again == overview
     assert port.calls == 1
+
+
+def test_interleaved_snapshots_keep_their_own_cached_version():
+    """Reading a second (tenant, period) snapshot must not evict the first.
+
+    A single-slot cache (fixed by the prior round) kept only the most
+    recently resolved snapshot; returning to an earlier snapshot after
+    visiting a different one re-read the port and could pick up whatever
+    candidate the port now serves instead of the one already resolved for
+    that snapshot.
+    """
+    other_period = Period.parse("2027-02-01", "2027-03-01", None, CUTOFF)
+    a = bare_statement(version="a-v1")
+    b = CostStatement(TENANT, other_period.start, other_period.end, CUTOFF, "b-v1", frozenset(), ())
+    runtime, world = bootstrap()
+    port = AlternatingPort(a, b)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    first_a = facts._statement(TENANT, PERIOD)
+    first_b = facts._statement(TENANT, other_period)
+    second_a = facts._statement(TENANT, PERIOD)
+    second_b = facts._statement(TENANT, other_period)
+    assert first_a is second_a and first_a.version == "a-v1"
+    assert first_b is second_b and first_b.version == "b-v1"
+    assert port.calls == 2
+
+
+def test_concurrent_reads_of_one_snapshot_do_not_race_to_different_versions():
+    """Two threads resolving the same unread snapshot must not each read the
+    port and land on different candidates -- the second must block on the
+    first and reuse its cached result.
+    """
+    v1 = bare_statement(version="race-v1")
+    v2 = bare_statement(version="race-v2")
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingThenAlternatingPort:
+        def __init__(self):
+            self.calls = 0
+
+        def read(self, tenant, period):
+            self.calls += 1
+            if self.calls == 1:
+                started.set()
+                assert release.wait(timeout=5), "the concurrent reader never reached the lock"
+                return v1
+            return v2
+
+    runtime, world = bootstrap()
+    port = BlockingThenAlternatingPort()
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    results = {}
+
+    def first_read():
+        results["first"] = facts._statement(TENANT, PERIOD)
+
+    def second_read():
+        assert started.wait(timeout=5), "the first reader never started"
+        results["second"] = facts._statement(TENANT, PERIOD)
+
+    first_thread = threading.Thread(target=first_read)
+    second_thread = threading.Thread(target=second_read)
+    first_thread.start()
+    second_thread.start()
+    release.set()
+    first_thread.join(timeout=5)
+    second_thread.join(timeout=5)
+    assert not first_thread.is_alive() and not second_thread.is_alive()
+    assert results["first"] is results["second"]
+    assert results["first"].version == "race-v1"
+    assert port.calls == 1
+
+
+def test_old_snapshots_are_evicted_so_the_cache_does_not_grow_without_bound():
+    """`http.py` shares one `ModuleFacts` across every request. Without a
+    bound, every distinct (tenant, period) a long-lived process ever sees
+    (as_of defaults to "now", so most queries are distinct) would stay
+    cached forever.
+    """
+    runtime, world = bootstrap()
+    port = FakePort(None)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    limit = facts._SNAPSHOT_CACHE_LIMIT
+    first_period = Period.parse("2030-01-01", "2030-01-02", None, CUTOFF)
+    facts._statement(TENANT, first_period)
+    assert port.calls == 1
+    for offset in range(1, limit + 5):
+        start = date(2030, 1, 1) + timedelta(days=offset)
+        period = Period.parse(start.isoformat(), (start + timedelta(days=1)).isoformat(), None, CUTOFF)
+        facts._statement(TENANT, period)
+    # `limit + 5` other distinct snapshots were resolved since -- enough to
+    # evict the first one from a bounded cache, forcing a fresh read.
+    facts._statement(TENANT, first_period)
+    assert port.calls == limit + 5 + 1
 
 
 # -- Finding 4: a matching statement with no M14 world binding stays absent, not None --
@@ -303,3 +443,42 @@ def test_economy_treats_the_synthetic_world_adapter_as_the_one_policy_approved_t
     inputs = facts.economy(TENANT, PERIOD)
     assert POLICY_GAP not in inputs.gaps
     assert inputs.close_state == "synthetic_cost_statement"
+
+
+# -- Round 3, finding 2: policy approval gates all three read entry points --
+#
+# The second round only withheld net contribution in economy()/_ledger. An
+# authoritative (non-synthetic) source without a confirmed policy still let
+# metric()'s "service_cost_per_customer" branch (reached by both view()'s
+# summary and records()'s drill-down) allocate and expose per-customer cost
+# as if the policy were approved, and improvement_handoff.preview() could
+# then treat that allocation as a valid baseline.
+
+def test_summary_drilldown_and_economics_all_withhold_allocation_without_confirmed_policy():
+    runtime, world = bootstrap()
+    port = FakePort(bare_statement())
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    service = AnalyticsService(facts, facts, clock=lambda: CUTOFF)
+    overview = index(service.view(FINANCE, *ARGS))[METRIC]
+    detail = service.records(FINANCE, METRIC, *ARGS, None, 0, 20)
+    economics = facts.economy(TENANT, PERIOD)
+    assert overview["state"] == "unavailable" and overview["gaps"] == [POLICY_GAP]
+    assert overview["value"] is overview["numerator"] is overview["denominator"] is None
+    assert overview["groups"] == []
+    assert detail["gaps"] == [POLICY_GAP] and detail["records"] == [] and detail["total"] == 0
+    assert POLICY_GAP in economics.gaps
+    assert economics.close_state == "awaiting_policy_approval"
+    assert economics.costs == ()
+    assert port.calls == 1
+
+
+def test_improvement_preview_does_not_treat_an_unapproved_policy_source_as_a_baseline():
+    runtime, world = bootstrap()
+    port = FakePort(bare_statement())
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    service = AnalyticsService(facts, facts, clock=lambda: CUTOFF)
+    handoff = ImprovementHandoff(service)
+    selection = dict(metric=METRIC, group="guided_member", start=ARGS[0], end=ARGS[1],
+                     as_of=ARGS[3], record_id="guided_member")
+    with pytest.raises(PlatformError, match="IMPROVEMENT_SOURCE_CHANGED"):
+        handoff.preview(FINANCE, selection)

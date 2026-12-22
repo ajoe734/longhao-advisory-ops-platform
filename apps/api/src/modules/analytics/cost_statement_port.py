@@ -25,6 +25,14 @@ from typing import Any, Callable, Protocol
 
 from .domain import CostStatement, Period
 
+# `AnalyticsSource.version` (api/openapi.yaml) is the strictest schema field
+# this version ever flows into -- `records()` stamps it onto every sample's
+# Evidence, and the top-level `source_version` fields allow up to 1000. A
+# version within this bound never fails response validation at any of the
+# three read entry points (summary, drill-down, economics), regardless of
+# which one carried it.
+MAX_VERSION_LENGTH = 160
+
 
 class CostStatementPort(Protocol):
     """Read-only fetch of the period-scoped cost statement for one tenant.
@@ -41,14 +49,16 @@ def matches(statement: CostStatement | None, tenant: str, period: Period) -> boo
     """The canonical completeness/isolation gate, applied to every port's result.
 
     Rejects a non-`CostStatement`, the wrong tenant or period bounds, a
-    blank/whitespace-only or non-string version, and a `recorded_at` later
-    than the query's `as_of`. A `recorded_at` that cannot be compared to
-    `as_of` (for example a naive datetime next to an aware one) is rejected
-    rather than left to raise past this gate.
+    blank/whitespace-only or non-string version, a version longer than the
+    strictest field it is ever rendered into (`MAX_VERSION_LENGTH`), and a
+    `recorded_at` later than the query's `as_of`. A `recorded_at` that
+    cannot be compared to `as_of` (for example a naive datetime next to an
+    aware one) is rejected rather than left to raise past this gate.
     """
     if (not isinstance(statement, CostStatement) or statement.tenant != tenant
             or (statement.start, statement.end) != (period.start, period.end)
-            or not isinstance(statement.version, str) or not statement.version.strip()):
+            or not isinstance(statement.version, str) or not statement.version.strip()
+            or len(statement.version) > MAX_VERSION_LENGTH):
         return False
     try:
         return statement.recorded_at <= period.as_of

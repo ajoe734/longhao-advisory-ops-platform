@@ -10,7 +10,7 @@
 - 分支 `claude/ux5-kpi-dev-24`，base `origin/dev`。開工 `git fetch origin`
   後 HEAD 與 `origin/dev` 同為 `63402fca29af476ac43fec33a63c9aa09834abe0`。
   `git merge-base --is-ancestor 83027a6b4826dbed5de4aa86513474b6c4ad4454 HEAD`
-  退出 0，確認含 `UX5-OPS-DEV-23` 合併。
+  退出 0，確認含 `UX5-KPI-DEV-23` 合併。
 - 本卡新增 `apps/api/src/modules/analytics/cost_statement_port.py`（明確
   `CostStatementPort` 介面、集中的 `matches` 核對關卡、
   `SyntheticWorldCostStatementPort` 預設 adapter），修改
@@ -235,3 +235,51 @@ fixture mode 皆經過，含本卡修改的 `build_fixture()`）。還原修正�
 `http.py:163` 宿主注入、正式 M14 供應端、正式分攤政策核定機制，與母卡的
 完整經營分析驗收仍是本卡明確保留、待後續卡片與母卡處理的缺口，未在本輪
 變更。
+
+## 第三輪（續）：Codex 第二次獨審的三項 finding
+
+Codex 第二次獨審 `codex-20261221T231349Z-c4906a17`（PR #415，候選
+`5954f4f603589094a6bac41eb76fea31e24ba1b5`，base
+`1b59eb74f4571b19930fc34788bfdbc3e1c78ecf`）對本卡提出三項 finding，均落在
+本輪新增／修正的 `module_facts.py`、`cost_statement_port.py` 本體（不涉前
+一節的離線 e2e 夾具）。以下逐項列出舊候選缺陷、重現測試、修正與驗證結果；
+三項均已修正並以永久 pytest 案例重現。
+
+| Finding | 舊候選缺陷 | 重現測試 | 修正 | 驗證結果 |
+| --- | --- | --- | --- | --- |
+| 1 | 舊 `_statement()` 只用單一 `_statement_snapshot`／`_statement_result` 欄位記憶化，造訪第二個不同 `(tenant, period)` 會直接淘汰第一個，之後回到第一個快照會重讀 port 並可能拿到不同版本；且無鎖，兩執行緒同時解析同一個尚未快取的快照可各自呼叫 port、各自落在不同版本／結果，因 `http.py:163` 的 `create_app` 整個行程生命週期只建構一個 `ModuleFacts` 並跨請求重用 | `test_interleaved_snapshots_keep_their_own_cached_version`（第 322 行）、`test_concurrent_reads_of_one_snapshot_do_not_race_to_different_versions`（第 346 行，以 `threading.Event` 強制製造競態）、`test_old_snapshots_are_evicted_so_the_cache_does_not_grow_without_bound`（第 393 行） | `module_facts.py:218` `_SNAPSHOT_CACHE_LIMIT = 32`；`__init__`（:238-239）改為 `self._statement_lock = threading.Lock()` 搭配 `self._statement_cache: OrderedDict[tuple[str, Period], CostStatement \| None]`，不再是單一欄位；`_statement`（:736-765）在 `self._statement_lock` 範圍內做「查快取→讀 port→寫回快取」整段的 check-read-insert，並以 `move_to_end`／`popitem(last=False)` 做 LRU，超過 32 筆即淘汰最舊快照 | 還原舊 `module_facts.py`（新 `cost_statement_port.py` 保留）：`PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m pytest -q tests/modules/analytics/test_ux5_authoritative_cost_statement.py --tb=line`，39 項中 8 敗、31 過，退出 1，此 finding 對應的 3 項全數落在失敗清單中。修正版下同一指令 39 過、0 敗、退出 0，約 98 秒 |
+| 2 | `economy()`／`_ledger` 已用 `policy_approved = isinstance(cost_statement_source, SyntheticWorldCostStatementPort)` 擋淨貢獻，但 `metric()` 的 `service_cost_per_customer` 分支（`view()` 摘要、`records()` 下鑽，以及 `improvement_handoff.preview()` 皆會經此分支）沒有同一道閘，未核定政策的正式來源仍會被分攤並對外吐出真實逐戶成本數字 | `test_summary_drilldown_and_economics_all_withhold_allocation_without_confirmed_policy`（第 457 行，同時檢查 `view()`、`records()`、`economy()` 三個入口皆保留未知）、`test_improvement_preview_does_not_treat_an_unapproved_policy_source_as_a_baseline`（第 475 行，檢查 `ImprovementHandoff.preview()` 對未核定來源改拋 `PlatformError("IMPROVEMENT_SOURCE_CHANGED")` 而非把未核定分攤當基準） | `module_facts.py:248` 的 `self.policy_approved = isinstance(cost_statement_source, SyntheticWorldCostStatementPort)` 改在 `__init__` 算一次並下傳；`_unit_cost(state, tenant, period, statement, policy_approved)`（:768-778）在尚未檢查成本類別完整性前，`not policy_approved` 即直接回 `Dataset(version, gaps=(POLICY_GAP,))`（無樣本）；`_ledger`（:827-832）改呼叫同一個 `ModuleFacts._unit_cost(...)` 取得 gaps，不再自行另外 append，三個入口共用同一道閘、同一句訊息：`POLICY_GAP = "正式成本來源尚未取得核定分攤政策，成本與淨貢獻均維持未知。"`（module_facts.py:49，取代原本只涵蓋淨貢獻的「淨貢獻維持未知」措辭） | 還原舊 `module_facts.py` 同一輪跑出的 8 敗中含 `test_summary_drilldown_and_economics_all_withhold_allocation_without_confirmed_policy`；另有三項第二輪既有測試因改走 `FakePort`／`AlternatingPort`（非 `SyntheticWorldCostStatementPort`）而需把預期缺口文字由 `CATEGORY_GAP`（「期間成本來源不完整或相互衝突。」）更新為 `POLICY_GAP`──`test_explicit_port_is_read_even_when_the_world_registry_disagrees`、`test_one_snapshot_reads_the_port_once_and_never_mixes_a_later_version`、`test_summary_and_drilldown_share_the_injected_sources_version_at_one_snapshot`，三項同樣在舊候選重現時失敗。修正版下與 finding 1 同一次 39 過、0 敗、退出 0 的整套結果中一併通過 |
+| 3 | `cost_statement_port.py::matches` 未限制 `statement.version` 長度，超過 `api/openapi.yaml` `AnalyticsSource.version` 的 `maxLength: 160`（此值被渲染進的所有欄位中最嚴格的一個；下鑽紀錄 `Evidence.version` 走這條，較寬鬆的頂層 `source_version` 欄位可到 1000）的版本可通過核對關卡，之後才在回應 schema 驗證階段才失敗 | `test_mismatched_or_missing_candidate_keeps_cost_unknown` 參數化清單新增 `"v" * (MAX_VERSION_LENGTH + 1)`（"overlong-version" 案例）；`test_matches_is_the_single_tenant_period_cutoff_version_gate` 新增 160 字元（應為 `True`）與 161 字元（應為 `False`）兩組邊界案例；新增 `test_overlong_version_never_reaches_view_records_or_economy_responses`（第 241 行），確認過長版本不會經 `view`／`records`／`economy` 任何一個入口外洩 | `cost_statement_port.py:34` 新增模組層級常數 `MAX_VERSION_LENGTH = 160`；`matches()`（:48-62）在既有核對條件外加上 `len(statement.version) > MAX_VERSION_LENGTH` 即拒絕 | 還原舊 `cost_statement_port.py`（新 `module_facts.py` 保留）：模組直接 `ImportError: cannot import name 'MAX_VERSION_LENGTH'`，確認舊候選不存在此常數／邏輯。另以獨立腳本在真正啟動的 `PlatformRuntime`／`SyntheticWorld` 租戶與期間下，內嵌重建舊 `matches()` 函式本體（與候選 `5954f4f6` 邏輯相同）直接驗證：對 161 字元版本，舊邏輯回傳 `True`（錯誤接受），新 `matches()` 回傳 `False`（已於上述 39 過整套結果中驗證通過） |
+
+三次還原驗證小結：還原舊 `module_facts.py`（新 `cost_statement_port.py`
+保留）執行 `PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+python3 -B -m pytest -q
+tests/modules/analytics/test_ux5_authoritative_cost_statement.py --tb=line`：
+39 項中 8 敗（即上表 finding 1、2 對應的全部 8 項）、31 過，退出 1。還原舊
+`cost_statement_port.py`（新 `module_facts.py` 保留）：模組匯入即失敗
+（`ImportError: cannot import name 'MAX_VERSION_LENGTH'`），對應 finding 3。
+全數還原為修正版後，同一指令 39 過、0 敗、退出 0，約 98 秒。以上還原均透過
+`git show stash@{0}:<path> > <path>` 的內容替換完成，未對 git 歷史做任何
+破壞性改寫。
+
+修正版下另外重跑既有回歸套件確認未受影響：
+`PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B
+-m pytest -q tests/modules/analytics/` 307 過、0 敗、退出 0（379.27 秒，含
+本次新增與更新的 39 項）；`qa/test_ux_v4_analytics.py`（含三鏈
+`test_module_three_chain_postings_reconcile_to_one_cost_statement` 兩個
+參數化案例）22 過、0 敗、退出 0（145.06 秒）；
+`qa/test_ux_v4_uat.py tests/e2e/ux5_uat/test_analytics.py` 55 過、0 敗、
+退出 0（110.62 秒）；離線 e2e `tests/e2e/ux4_uat`（上一節「第三輪」修正的
+`build_fixture()` monkeypatch 涵蓋，確認本輪的鎖與快取變更未影響該夾具）
+42 過（77 subtests）、0 敗、退出 0（159.14 秒）。
+
+**本輪（續）未變動：** 本次修正僅觸及 `module_facts.py`、
+`cost_statement_port.py` 本體與
+`tests/modules/analytics/test_ux5_authoritative_cost_statement.py`；
+`domain.py`、前一節「第三輪」修正的
+`tests/e2e/ux4_uat/windows/run_windows.py` 均未再改動，`README.md` 已同步
+更新敘述（版本長度關卡、快照快取上限與並行序列化、三入口停採分攤）。
+`http.py:163`（`create_app` 內 `ModuleFacts(lambda: existing_world(runtime),
+runtime.store)` 不注入任何 `cost_statement_source`）的正式宿主接線、正式
+M14 供應端，以及正式分攤政策核定機制，三者仍是本卡明確保留、本輪同樣未
+處理、待後續卡片與母卡接線的缺口。
