@@ -12,6 +12,7 @@ from modules.aml_cft.domain import (
     AuditEvent,
     BusinessClearance,
     ConflictError,
+    ForbiddenError,
     InboxReceipt,
     OutboxEvent,
     SYSTEM_ACTOR_ID,
@@ -23,7 +24,7 @@ from modules.aml_cft.domain import (
     utc_now,
     wire_time,
 )
-from modules.aml_cft.repository import InMemoryRepository, StoreState
+from modules.aml_cft.repository import Repository, Scope, StoreState
 
 
 _RISK_RELEVANT_FIELDS = {"identity_evidence", "beneficial_owner", "residency"}
@@ -72,12 +73,17 @@ class AmlEventConsumer:
     risk-relevant customer facts change on an already-approved application.
     """
 
-    def __init__(self, repository: InMemoryRepository) -> None:
+    def __init__(self, repository: Repository, *, tenant_id: str | None = None) -> None:
+        if not repository.is_fake and not tenant_id:
+            raise RuntimeError("M04 subscription tenant required")
+        self.tenant_id = require_uuid(tenant_id, "tenant_id") if tenant_id else None
         self.repository = repository
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
         tenant_id = envelope["tenant_id"]
+        if self.tenant_id and self.tenant_id != tenant_id:
+            raise ForbiddenError("event outside subscription tenant")
         event_id = envelope["event_id"]
         key = (tenant_id, "M04", envelope["producer"], event_id)
 
@@ -119,7 +125,10 @@ class AmlEventConsumer:
             )
             return ConsumeResult("applied", result_code)
 
-        return self.repository.atomic(transaction)
+        return self.repository.atomic(transaction, scope=Scope(
+            tenant_id, "inbox",
+            inbox_header=(envelope["schema_version"], envelope["aggregate_type"], envelope["aggregate_version"]),
+        ))
 
     def _apply(self, state: StoreState, envelope: dict[str, Any]) -> str:
         event_type = envelope["event_type"]

@@ -137,11 +137,22 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: va
   .work-item dl { grid-template-columns: 1fr; }
 }
 
-:focus-visible { outline: var(--focus-width) solid var(--focus-color); outline-offset: 2px; }
+/* `.app-shell :focus-visible` outweighs feature-level `input/button/select:focus-visible`
+   overrides (specificity 0,1,1) so the shared focus ring always wins inside the admin
+   shell without editing domain CSS. The skip link renders as `.app-shell`'s previous
+   sibling (App.tsx), so it needs its own selector to beat domain `a:focus-visible`
+   rules (0,1,1). Repeating `:focus-visible` raises `.app-shell`'s descendant selector to
+   (0,3,0) so it also outweighs domain overrides that add their own class, e.g.
+   `.m10-stack button:focus-visible` (0,2,1). */
+:focus-visible,
+.app-shell :focus-visible,
+.app-shell :focus-visible:focus-visible,
+.skip-link:focus-visible { outline: var(--focus-width) solid var(--focus-color); outline-offset: 2px; }
 
 /* S00.1. Keep the document as scroll owner for deep-link focus restoration. */
 .worklist-controls { flex-wrap: wrap; }
-.workbench :is(button, input, select), .worklist-state button, .work-drawer summary {
+.workbench :is(button, input, select), .worklist-state button, .work-drawer summary,
+.work-actions button, .worklist-reload {
   font: inherit;
   min-height: var(--control-height);
   padding: var(--space-1) var(--space-3);
@@ -151,8 +162,9 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: va
   color: var(--text-primary);
   max-width: 100%;
 }
-.workbench button, .work-drawer summary { cursor: pointer; }
+.workbench button, .work-drawer summary, .work-actions button, .worklist-reload { cursor: pointer; }
 .workbench button[aria-pressed="true"] { color: var(--primary); background: var(--primary-bg); border-color: var(--primary); }
+.worklist-state button.primary { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
 .work-layout, .work-detail { display: grid; align-items: start; gap: var(--space-4); overflow-wrap: anywhere; }
 .work-layout { grid-template-columns: minmax(0, 360px) minmax(0, 1fr); }
 .work-detail { position: sticky; top: var(--space-4); grid-template-columns: minmax(0, 1fr) 280px; }
@@ -161,7 +173,11 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: va
 .work-actions { grid-column: 1 / -1; text-align: right; }
 .work-actions button { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
 .screen, .screen > * { min-width: 0; }
-.screen { overflow-x: auto; grid-template-columns: minmax(0, 1fr); }
+/* V: the focus ring (outline 2px + outline-offset 2px = 4px) must have room inside the
+   scrollport on every side, or a control flush against `.screen`'s edge gets its ring
+   clipped by `overflow-x: auto` even though getComputedStyle still reports the right
+   outline. `--space-1` (4px) exactly covers that reserve on all four sides. */
+.screen { overflow-x: auto; grid-template-columns: minmax(0, 1fr); padding: var(--space-1); }
 @media (max-width: 1359px) {
   .work-detail { grid-template-columns: minmax(0, 1fr); }
   .work-context { display: none; }

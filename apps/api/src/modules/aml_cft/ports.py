@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from threading import RLock
 from typing import Protocol
 
-from .domain import DependencyUnavailableError
+from .domain import DependencyUnavailableError, FilingDocument, FilingIntent, FilingReceipt
 
 
 @dataclass(frozen=True)
@@ -20,12 +21,29 @@ class ScreeningProviderPort(Protocol):
     def start(self, tenant_id: str, request_sha256: str, scope: list[str]) -> ScreeningAcceptance: ...
 
 
+class FilingProviderPort(Protocol):
+    """Only verified evidence of the original submission may yield a receipt.
+
+    Unknown results return None. Transport failures may also raise OSError
+    or DependencyUnavailableError. Lookup must never issue a submission.
+    """
+
+    is_fake: bool
+    name: str
+
+    def submit(self, intent: FilingIntent, document: FilingDocument) -> FilingReceipt | None: ...
+
+    def lookup(self, tenant_id: str, submission_id: str) -> FilingReceipt | None: ...
+
+
 class EvidencePort(Protocol):
     is_fake: bool
 
     def exists(self, tenant_id: str, asset_id: str) -> bool: ...
 
     def restricted_preview(self, tenant_id: str, asset_id: str) -> str | None: ...
+
+    def restricted_sha256(self, tenant_id: str, asset_id: str) -> str | None: ...
 
 
 class ApplicationAccessPort(Protocol):
@@ -78,9 +96,18 @@ class FakeEvidenceStore:
 
     def __init__(self) -> None:
         self._assets: dict[tuple[str, str], str | None] = {}
+        self._digests: dict[tuple[str, str], str] = {}
 
     def add(self, tenant_id: str, asset_id: str, *, restricted_preview: str | None = None) -> None:
         self._assets[(tenant_id, asset_id)] = restricted_preview[:4000] if restricted_preview is not None else None
+        # Synthetic restricted assets supply their full text before preview truncation.
+        if restricted_preview:
+            self._digests[(tenant_id, asset_id)] = sha256(restricted_preview.encode("utf-8")).hexdigest()
+        else:
+            self._digests.pop((tenant_id, asset_id), None)
+
+    def restricted_sha256(self, tenant_id: str, asset_id: str) -> str | None:
+        return self._digests.get((tenant_id, asset_id))
 
     def exists(self, tenant_id: str, asset_id: str) -> bool:
         return (tenant_id, asset_id) in self._assets

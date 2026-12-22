@@ -9,10 +9,10 @@ from fastapi.responses import JSONResponse
 
 from longhao_platform.types import PlatformError, Principal
 
-from .inputs import invalid
+from .inputs import invalid, work_query
 from .service import PeopleService, Result
 
-ETAG = re.compile(r'^"([1-9][0-9]{0,8})"$')
+ETAG = re.compile(rb'"([1-9][0-9]{0,8})"')
 
 
 def people_router(service: PeopleService | None, auth: Callable[..., Principal]) -> APIRouter:
@@ -30,15 +30,24 @@ def people_router(service: PeopleService | None, auth: Callable[..., Principal])
         return JSONResponse(result.body, status_code=status, headers=headers)
 
     async def inputs(request: Request):
-        content = request.headers.get("if-match")
-        match = ETAG.fullmatch(content) if content is not None else None
-        if content is not None and match is None:
-            raise invalid("If-Match 須使用整數版本 ETag")
+        # A receipt replay skips CAS, so require one strong version before dispatch.
+        headers = request.headers.raw
+        versions = [value for name, value in headers if name.lower() == b"if-match"]
+        if not versions:
+            raise PlatformError(428, "PEOPLE_VERSION_REQUIRED", "此操作需要 If-Match。")
+        match = ETAG.fullmatch(versions[0]) if len(versions) == 1 else None
+        if match is None:
+            raise invalid("If-Match 須提供唯一的整數版本 ETag")
+        keys = [value for name, value in headers if name.lower() == b"idempotency-key"]
+        if len(keys) > 1:
+            raise invalid("Idempotency-Key 格式不符")
+        # Keep missing and single keys on the existing service validation path.
+        key = keys[0].decode("latin-1") if keys else ""
         try:
             body = await request.json()
         except ValueError as exc:
             raise invalid("請提供 JSON 命令") from exc
-        return body, int(match[1]) if match else None, request.headers.get("idempotency-key", "")
+        return body, int(match[1]), key
 
     @router.get("/staff", operation_id="list_people_staff")
     def list_staff(principal: Principal = Depends(auth)):
@@ -57,8 +66,10 @@ def people_router(service: PeopleService | None, auth: Callable[..., Principal])
         return response(configured().decide_change(principal, change_id, *await inputs(request)), command=True)
 
     @router.get("/work-items", operation_id="list_people_work_items")
-    def list_work(principal: Principal = Depends(auth)):
-        return response(configured().list_work(principal))
+    def list_work(request: Request, principal: Principal = Depends(auth)):
+        return response(configured().list_work(
+            principal, report_version_id=work_query(request.query_params.multi_items()),
+        ))
 
     @router.post("/work-items/{report_version_id}/actions", operation_id="change_people_work_item")
     async def change_work(report_version_id: str, request: Request, principal: Principal = Depends(auth)):

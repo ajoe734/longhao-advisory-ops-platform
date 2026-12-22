@@ -10,8 +10,11 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal
 
+from . import execution_view
+from .outcomes import ExecutionOutcome, evaluate_execution
 from .ports import (
-    ADVISOR, SUPERVISOR, MemberDecisionReference, MemberEligibilityPort, MemberInputPort, MemberPortfolioBinding, MemberService,
+    ADVISOR, SUPERVISOR, ExecutionEvidencePort, ExecutionPurpose, ExecutionTarget,
+    MemberDecisionReference, MemberEligibilityPort, MemberInputPort, MemberPortfolioBinding, MemberService,
 )
 
 MEMBER = "member"
@@ -50,10 +53,12 @@ def empty_state() -> dict[str, Any]:
 
 
 class MemberPortfolioService:
-    def __init__(self, runtime: Any, eligibility: MemberEligibilityPort, inputs: MemberInputPort) -> None:
+    def __init__(self, runtime: Any, eligibility: MemberEligibilityPort, inputs: MemberInputPort,
+                 *, executions: ExecutionEvidencePort | None = None) -> None:
         self.runtime = runtime
         self.eligibility = eligibility
         self.inputs = inputs
+        self.executions = executions
         for name, role, handler in (
             (SET_AUTHORIZATION, MEMBER, self._set_authorization),
             (BIND_SOURCE, SUPERVISOR, self._bind_source),
@@ -227,7 +232,7 @@ class MemberPortfolioService:
         if member and binding and principal.actor_id == binding.member_id and REPORTING in authorization["scopes"]:
             allowed_actions.append(REPORT_ADOPTION)
         decisions = [] if binding is None else [
-            self._decision_view(row, member, state["adoption_reports"])
+            self._decision_view(ExecutionTarget(binding, row), principal, state["adoption_reports"])
             for row in self._decisions(binding) if not member or self._published_for(row, service.customer_id)
         ]
         return {
@@ -369,16 +374,61 @@ class MemberPortfolioService:
             and row.published_at is not None and row.decision_at <= row.published_at <= datetime.now(timezone.utc)
         )
 
+    def _execution_context(
+        self, principal: Principal, contract_id: UUID, decision_id: UUID,
+    ) -> tuple[ExecutionTarget, int, dict]:
+        service, version, state = self._record(principal, contract_id)
+        binding = self._binding(principal.tenant_id, service, state)
+        if (
+            binding is None or binding.contract_id != contract_id
+            or REPORTING not in self._authorization(state)["scopes"]
+            or self.eligibility.customer_for(binding.tenant_id, binding.member_id) != binding.customer_id
+            or (self._member(principal) and principal.actor_id != binding.member_id)
+            or (self._staff(principal, ADVISOR) and not self._staff(principal, SUPERVISOR)
+                and not self.eligibility.advisor_is_authorized(binding.tenant_id, principal.actor_id))
+        ):
+            raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
+        matches = [row for row in self._decisions(binding) if row.id == decision_id]
+        if len(matches) != 1 or not self._published_for(matches[0], binding.customer_id):
+            raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
+        return ExecutionTarget(binding, matches[0]), version, state
+
+    def execution_outcome(self, principal: Principal, contract_id: UUID, decision_id: UUID,
+                          *, purpose: ExecutionPurpose = "service") -> ExecutionOutcome:
+        """Internal read only. Neither existing workspace scope grants access to a statement."""
+        target, version, state = self._execution_context(principal, contract_id, decision_id)
+        if purpose not in ("service", "internal_business_analysis") or (
+            purpose == "internal_business_analysis" and self._member(principal)
+        ):
+            raise PlatformError(403, "MEMBER_PURPOSE_FORBIDDEN")
+        outcome = evaluate_execution(
+            target, state["adoption_reports"], reader_id=principal.actor_id, purpose=purpose,
+            provider=self.executions, authorized_at=parse_time(self._authorization(state)["recorded_at"]),
+        )
+        if self.executions is not None:
+            current, current_version, _ = self._execution_context(principal, contract_id, decision_id)
+            if (current, current_version) != (target, version):
+                raise PlatformError(409, "MEMBER_WORKSPACE_CHANGED")
+        return outcome
+
+    def execution_outcome_view(self, principal: Principal, contract_id: UUID, decision_id: UUID,
+                               *, purpose: ExecutionPurpose = "service") -> dict:
+        """Minimal JSON-safe projection. Adds no authorization, source lookup
+        or computation of its own; execution_outcome above is the only path."""
+        outcome = self.execution_outcome(principal, contract_id, decision_id, purpose=purpose)
+        return execution_view.project(decision_id, outcome)
+
     @staticmethod
-    def _decision_view(row: MemberDecisionReference, member: bool, reports: list[dict]) -> dict:
-        latest = next((report for report in reversed(reports) if report["decision_id"] == str(row.id)), None)
+    def _decision_view(target: ExecutionTarget, principal: Principal, reports: list[dict]) -> dict:
+        row = target.decision
+        outcome = evaluate_execution(target, reports, reader_id=principal.actor_id)
         return {
             "decision_id": str(row.id), "decided_at": wire_time(row.decision_at),
             "research_kind": row.research_kind,
             "report_version_id": str(row.report_version_id) if row.report_version_id else None,
-            "publication_id": str(row.publication_id) if row.publication_id and (member or row.recipient_customer_id == row.customer_id) else None,
-            "adoption_status": latest["adoption"] if latest else "unknown",
-            "execution_status": "member_reported" if latest and latest["execution_evidence"] is not None else "unknown",
+            "publication_id": str(row.publication_id) if row.publication_id and row.recipient_customer_id == row.customer_id else None,
+            "adoption_status": outcome.adoption_status,
+            "execution_status": outcome.execution_status,
         }
 
     def _report_adoption(self, current: dict | None, command: Command, principal: Principal) -> HandlerResult:

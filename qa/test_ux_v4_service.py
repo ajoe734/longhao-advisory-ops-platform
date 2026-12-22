@@ -1,4 +1,5 @@
 """UC-14 through the published M01/M02/M08/M13 HTTP routes with fake providers."""
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -45,15 +46,25 @@ def auth(persona, *, other_tenant=False):
     return {"Authorization": f"qa-other-tenant {marker}" if other_tenant else marker}
 
 
-@pytest.fixture
-def scenario():
+@contextmanager
+def service_seeder():
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator())
     with TestClient(create_app(runtime)) as client:
         ready = client.get("/health/ready")
         assert ready.status_code == 200 and ready.json()["loaded_modules"] == 14
-        s = Seeder(client, existing_world(runtime))
-        config = seed_configuration(s)
-        profile = onboard_customer(s, config, MEMBER, "合成標準會員甲", "+886900000101")
+        yield Seeder(client, existing_world(runtime))
+
+
+@pytest.fixture
+def seeder():
+    with service_seeder() as s:
+        yield s
+
+
+@pytest.fixture
+def scenario():
+    with service_seeder() as s:
+        profile = onboard_customer(s, seed_configuration(s), MEMBER, "合成標準會員甲", "+886900000101")
         yield s, profile
 
 
@@ -85,11 +96,17 @@ def handoff(s, case, version, queue, evidence, *, target=None, **kwargs):
     }, etag=version, **kwargs)
 
 
-def test_dual_queue_keeps_contract_and_contact_consent_bound(scenario, schemas):
-    s, profile = scenario
+def test_dual_queue_keeps_contract_and_contact_consent_bound(seeder, schemas, monkeypatch):
+    from longhao_platform import synthetic_seed
+    from modules.crm.synthetic_sources import OFFERS
+
+    s = seeder
+    offer = OFFERS["standard"]
+    monkeypatch.setattr(synthetic_seed, "SERVICE_CODE", offer.service_code)
+    profile = onboard_customer(s, seed_configuration(s), MEMBER, "合成標準會員甲", "+886900000101",
+                               annual_fee=offer.amount)
     customer, contract = profile["customer_id"], profile["contract_id"]
     billing = open_case(s, customer, "billing", contract_id=contract)
-    scheduled = open_case(s, customer, "contract", service_origin="annual_review", contract_id=contract)
     contractual = open_case(s, customer, "contract", service_origin="contract_service", contract_id=contract)
     question = open_case(s, customer, "research_question", persona=MEMBER)
     consent_id = _consent(s, customer, "marketing", "synthetic event follow-up consent")
@@ -97,12 +114,22 @@ def test_dual_queue_keeps_contract_and_contact_consent_bound(scenario, schemas):
     event_case = open_case(s, customer, "other", service_origin="consented_event_followup",
                            contact_consent_id=consent_id, original_content_asset_id=source.asset_id)
 
+    # Read both pages at the same time as the S06 delivery.
+    inputs = s.service("M10", "service").source_inputs
+    signal, = inputs.signals(s.world.tenant_id, "S06")
+    assert signal.customer_id == customer and signal.current_contract_id == contract
+    monkeypatch.setattr(s.service("M13", "service"), "_clock", lambda: signal.occurred_at)
+    receipt = inputs.receive_annual_review_due(s.world.tenant_id, signal, signal.occurred_at, str(uuid4()))
+    assert signal.obligation.contract_service_id == profile["contract_service_id"]
+    assert receipt["obligation_id"] == signal.obligation.obligation_id
+    assert receipt["cycle_id"] == signal.obligation.cycle_id
+
     page = s.call(AGENT, "GET", "/service-cases?queue=advisory&limit=2").body
     validate(schemas, "ServiceCasePage", page)
     assert page["total_estimate"] == 4
     second = s.call(AGENT, "GET", f"/service-cases?queue=advisory&limit=2&as_of={page['as_of']}&cursor={page['next_cursor']}").body
     assert {row["id"] for row in page["items"] + second["items"]} == {
-        scheduled.body["id"], contractual.body["id"], question.body["id"], event_case.body["id"],
+        receipt["case_id"], contractual.body["id"], question.body["id"], event_case.body["id"],
     }
     assert all(row["work_queue"] == "advisory" for row in page["items"])
     assert question.body["service_origin"] == "professional_request"
@@ -209,11 +236,35 @@ def test_complaint_opener_cannot_assign_self_or_close_before_independent_review(
     }, etag=pending.etag)
     assert assigned.body["assignee_id"] == s.actor(REVIEWER)
     assert assigned.body["resolution_due_at"] == case.body["resolution_due_at"]
+    route = f"/service-cases/{case_id}"
+    self_report = {
+        "channel": "email", "direction": "outbound", "occurred_at": iso(datetime.now(timezone.utc)),
+        "content_asset_id": evidence, "summary": "尚未聯繫，正在核對",
+    }
+    assert "add_case_interaction" not in detail(s, case_id, REVIEWER).body["allowed_actions"]
+    s.call(REVIEWER, "POST", route + "/interactions", self_report, etag=assigned.etag, expect=(403,))
+    s.call(AGENT, "POST", route + "/interactions", self_report, etag=assigned.etag)
+    current = detail(s, case_id, REVIEWER)
+    assert "resolve_service_case" not in current.body["allowed_actions"]
     resolution = {"resolution_code": "independent_review_done", "resolution_summary": "合成申訴已獨立複查並告知",
                   "customer_notice_evidence_id": evidence}
+    repo = s.world.modules["M13"].repository
+    before = repo.snapshot()
+    s.call(REVIEWER, "POST", route + "/resolution", resolution, etag=current.etag, expect=(409,))
+    after = repo.snapshot()
+    assert (before.cases, before.case_resolutions, before.outbox) == (after.cases, after.case_resolutions, after.outbox)
+    notice = verified_call(s, case_id, current.etag)
+    current = detail(s, case_id, REVIEWER)
+    assert "resolve_service_case" in current.body["allowed_actions"]
+    assert "content_asset_id" not in str(s.call(REVIEWER, "GET", route + "/interactions").body)
+    projected = s.client.get("/api/v1" + route, headers=auth(REVIEWER))
+    assert projected.headers["X-Service-Notice-Id"] == notice
+    for persona in (AGENT, SUPERVISOR, MEMBER, ANALYST):
+        assert "X-Service-Notice-Id" not in s.client.get("/api/v1" + route, headers=auth(persona)).headers
+    resolution["customer_notice_evidence_id"] = notice
     for actor in (AGENT, SUPERVISOR):
-        s.call(actor, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=assigned.etag, expect=(403,))
-    resolved = s.call(REVIEWER, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=assigned.etag)
+        s.call(actor, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=current.etag, expect=(403,))
+    resolved = s.call(REVIEWER, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=current.etag)
     assert resolved.body["state"] == "resolved"
     assert resolved.body["id"] == case_id
     s.call(SUPERVISOR, "POST", f"/service-cases/{case_id}/assignment", {
@@ -321,3 +372,37 @@ def test_cross_channel_replay_and_customer_safe_response_receipt(scenario, schem
     }, etag=current.etag, expect=(409,))
     assert blocked.body["code"] == "approval_mismatch"
     assert not s.world.failures
+
+
+def test_refund_projection_and_resolution_share_one_authority(scenario):
+    s, profile = scenario
+    feed = s.service("M13", "refund_outcomes")
+    assert feed is not None and feed is s.service("M13", "service").refund_outcomes
+    assert feed is s.world.modules["M13"].consumer.refund_outcomes
+
+def verified_call(s, case_id, etag):
+    notice = s.asset("synthetic independent phone notice").asset_id
+    contact = s.call(AGENT, "POST", f"/service-cases/{case_id}/interactions", {
+        "channel": "phone", "direction": "outbound", "occurred_at": iso(datetime.now(timezone.utc)),
+        "content_asset_id": notice, "summary": "已致電告知客戶處置結果",
+        "recording_consent_evidence_id": s.asset("synthetic consent").asset_id,
+    }, etag=etag)
+    s.service("M13", "contact_evidence").attest(s.world.tenant_id, case_id, contact.body["id"], notice, "notified")
+    return notice
+
+
+def specialist_projection():
+    """Build the jsdom input from the actual authorized HTTP routes, without a server."""
+    with contextmanager(scenario.__wrapped__)() as (s, profile):
+        opened = open_case(s, profile["customer_id"], "complaint")
+        case_id = opened.body["id"]
+        assigned = handoff(s, case_id, opened.etag, "compliance", s.asset("synthetic handoff").asset_id,
+                           target=s.actor(REVIEWER))
+        notice = verified_call(s, case_id, assigned.etag)
+        path = f"/api/v1/service-cases/{case_id}"
+        response = s.client.get(path, headers=auth(REVIEWER))
+        return {
+            "case": response.json(), "headers": dict(response.headers), "expected": notice,
+            "interactions": s.client.get(path + "/interactions", headers=auth(REVIEWER)).json(),
+            "responses": s.client.get(path + "/responses", headers=auth(REVIEWER)).json(),
+        }

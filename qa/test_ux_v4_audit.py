@@ -123,7 +123,10 @@ def approve_plan(client, scope, actor, schemas):
     return path, approved
 
 
-def test_plan_sample_to_report_and_independent_recheck(platform, schemas):
+@pytest.mark.parametrize("outcome", ["success", "failed"])
+def test_plan_sample_to_report_and_independent_recheck(platform, schemas, outcome):
+    from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
     client, runtime = platform
     source = source_event(client)
     draft = plan_body(client, source, kind="annual")
@@ -135,23 +138,30 @@ def test_plan_sample_to_report_and_independent_recheck(platform, schemas):
     assert plan["policy_status"] == "TBD" and plan["state"] == "draft"
     denied(get(client, path + "/source-events"), 409, "AUDIT_SCOPE_APPROVAL_REQUIRED")
     denied(post(client, path + "/approval", {"note": "自行核定"}, version=1), 403, "AUDIT_INDEPENDENT_REVIEW_REQUIRED")
-    approved = checked(post(client, path + "/approval", {"note": "核定財會主體及期間"}, REVIEWER, version=1), 200, schemas, "AuditPlanDetail")
-    assert approved["approval"]["scope_sha256"] == plan["scope_sha256"]
-    scoped = checked(get(client, path + "/source-events"), 200, schemas, "AuditScopedSourceList")
-    assert [row["id"] for row in scoped["items"]] == [source["id"]]
-    sample_request = {"source_event_id": source["id"], "selection_reason": "合成事件選樣", "collection_minutes": 32}
-    denied(post(client, path + "/samples", sample_request), 428, "AUDIT_IF_MATCH_REQUIRED")
-    stale = post(client, path + "/samples", sample_request, version=1)
-    denied(stale, 412, "STALE_AGGREGATE_VERSION")
-    sampled = checked(post(client, path + "/samples", sample_request, version=2), 201, schemas, "AuditPlanDetail")
-    sample = sampled["samples"][0]
-    snapshot = checked(get(client, path + f"/samples/{sample['id']}/evidence", REVIEWER), 200, schemas, "AuditSourceSnapshot")
-    assert snapshot["source_sha256"] == sample["source_sha256"]
-    for field in ("id", "aggregate_id", "correlation_id", "evidence_asset_ids", "before_sha256", "after_sha256"):
-        assert snapshot[field] == source[field]
-    denied(post(client, path + "/samples", sample_request, version=3), 409, "AUDIT_SAMPLE_EXISTS")
-    packed = checked(post(client, path + "/evidence-pack", {"note": "證據已可供核准內稽查閱"}, version=3),
-                     200, schemas, "AuditPlanDetail")
+    with synthetic_control_population(client, draft, source, selected_outcome=outcome) as chosen:
+        assert chosen["outcome"] == outcome
+        approved = checked(post(client, path + "/approval", {"note": "核定財會主體及期間"}, REVIEWER, version=1),
+                           200, schemas, "AuditPlanDetail")
+        assert approved["approval"]["scope_sha256"] == plan["scope_sha256"]
+        scoped = checked(get(client, path + "/source-events", limit=1), 200, schemas, "AuditScopedSourceList")
+        assert [row["id"] for row in scoped["items"]] == [source["id"]]
+        assert scoped["next_cursor"] == source["id"]
+        population = checked(get(client, path + "/source-events"), 200, schemas, "AuditScopedSourceList")
+        assert [row["outcome"] for row in population["items"]] == ["success", "failed"]
+        assert population["next_cursor"] is None
+        sample_request = {"source_event_id": chosen["id"], "selection_reason": "合成事件選樣", "collection_minutes": 32}
+        denied(post(client, path + "/samples", sample_request), 428, "AUDIT_IF_MATCH_REQUIRED")
+        stale = post(client, path + "/samples", sample_request, version=1)
+        denied(stale, 412, "STALE_AGGREGATE_VERSION")
+        sampled = checked(post(client, path + "/samples", sample_request, version=2), 201, schemas, "AuditPlanDetail")
+        sample = sampled["samples"][0]
+        snapshot = checked(get(client, path + f"/samples/{sample['id']}/evidence", REVIEWER), 200, schemas, "AuditSourceSnapshot")
+        assert snapshot["source_sha256"] == sample["source_sha256"]
+        for field in ("id", "outcome", "aggregate_id", "correlation_id", "evidence_asset_ids", "before_sha256", "after_sha256"):
+            assert snapshot[field] == chosen[field]
+        denied(post(client, path + "/samples", sample_request, version=3), 409, "AUDIT_SAMPLE_EXISTS")
+        packed = checked(post(client, path + "/evidence-pack", {"note": "證據已可供核准內稽查閱"}, version=3),
+                         200, schemas, "AuditPlanDetail")
     assert packed["evidence_pack"]["collection_minutes"] == 32 and packed["evidence_pack"]["elapsed_seconds"] >= 0
     denied(post(client, path + "/reports", {"note": "尚無底稿"}, version=4), 409, "AUDIT_REPORT_NOT_READY")
     denied(post(client, path + "/samples", sample_request, version=4), 409, "AUDIT_STATE_CONFLICT")
@@ -173,6 +183,7 @@ def test_plan_sample_to_report_and_independent_recheck(platform, schemas):
     assert assignment["assignments"][0]["description"] == finding["description"]
     assert "workpaper_id" not in assignment["assignments"][0]
     assert source["id"] not in json.dumps(assignment)
+    assert chosen["id"] not in json.dumps(assignment)
     assert get(client, "/workspace", OTHER_OWNER).json()["assignments"] == []
     denied(get(client, path, OWNER), 403, "AUTHORIZATION_DENIED")
     edit = {"summary": "合成改善說明", "evidence_text": "已補上文件"}
@@ -202,7 +213,10 @@ def test_plan_sample_to_report_and_independent_recheck(platform, schemas):
     assert report["sample_ids"] == [sample["id"]] and report["finding_ids"] == [finding_id]
     assert report["workpaper_ids"] == [workpaper["id"]]
     assert get(client, path, REVIEWER).json()["report"] == report
-    assert get(client, path + f"/samples/{sample['id']}/evidence").json() == snapshot
+    with synthetic_control_population(client, draft, source, selected_outcome=outcome) as restored:
+        assert restored == chosen
+        reread = checked(get(client, path + f"/samples/{sample['id']}/evidence"), 200, schemas, "AuditSourceSnapshot")
+        assert reread == snapshot
     denied(post(client, path + "/workpapers", paper, version=11), 409, "AUDIT_STATE_CONFLICT")
     events = [row for row in runtime.store.outbox() if row.aggregate_type == "audit_plan"]
     audits = [row for row in runtime.store.audits() if row.resource_type == "audit_plan" and row.outcome == "success"]

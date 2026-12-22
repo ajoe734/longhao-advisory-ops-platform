@@ -100,9 +100,36 @@ export interface LegendFlowRegistration {
   consents: Array<{ purpose: string; document_version: string; granted: boolean }>;
   inconsistency_codes: string[];
   duplicate_review_case_ids: string[];
+  open_corrections?: OpenCorrection[];
+}
+
+export type LegendFlowRegistrationSummary = Pick<LegendFlowRegistration,
+  "id" | "customer_id" | "version" | "event_id" | "event_version" | "answers_version"
+  | "submission_state" | "state" | "occurred_at" | "created_at"
+> & { has_open_correction?: boolean };
+
+export interface RegistrationQuery {
+  state?: LegendFlowRegistrationState;
+  customerId?: string;
+  hasOpenCorrection?: boolean;
+  cursor?: string;
+  limit?: number;
+}
+
+export type RegistrationPage = Omit<Page<LegendFlowRegistrationSummary>, "total_estimate">;
+
+export interface OpenCorrection {
+  request: RegistrationCorrectionRequest;
+  job_id: string | null;
+  original_registration_version: number | null;
 }
 
 export interface RegistrationCorrectionRequest {
+  version: number;
+  updated_at: string;
+  allowed_actions: string[];
+  tenant_id: string;
+  created_at: string;
   id: string;
   registration_id: string;
   customer_id: string;

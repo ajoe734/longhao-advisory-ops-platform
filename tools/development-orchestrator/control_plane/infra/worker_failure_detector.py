@@ -344,6 +344,12 @@ def _detect_json_worker_failure_signal(line: str) -> WorkerFailureSignal | None:
     payload_type = str(payload.get("type") or "").strip().lower()
     if payload_type in {"assistant", "user"}:
         return None
+    if (payload_type == "system" and payload.get("subtype") == "hook_response"
+            and payload.get("hook_event") == "PreToolUse"
+            and payload.get("exit_code") == 0 and payload.get("outcome") == "success"):
+        # Approval reasons can quote arbitrary tool inputs in both stdout
+        # and output. Skip this event before scanning strings or the raw line.
+        return None
     if payload_type in {"item.started", "item.updated", "item.completed"}:
         item = payload.get("item")
         # A worker inspecting another lane's limit must not pause itself.

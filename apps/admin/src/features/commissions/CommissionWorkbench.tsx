@@ -8,6 +8,14 @@ import { PayoutPanel } from "./PayoutPanel";
 
 /** UI-24 `/commissions` — 政策與試算頁 + 月結與差異，依 SA/SD 第10節合併為單一工作台。 */
 export function CommissionWorkbench({ api }: { api: M12Api }) {
+  // API instances are scoped to the authenticated fetcher. Reset all child state
+  // before rendering another identity, including pending command callbacks.
+  const [scope, setScope] = useState({ api, generation: 0 });
+  if (scope.api !== api) setScope({ api, generation: scope.generation + 1 });
+  return <WorkbenchSession key={scope.generation} api={api} />;
+}
+
+function WorkbenchSession({ api }: { api: M12Api }) {
   const [approvedRunId, setApprovedRunId] = useState<string | undefined>(undefined);
   return (
     <div className="m12-stack">

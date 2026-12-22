@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
 from threading import RLock
-from typing import Callable, TypeVar
-from typing import Any
+from typing import Any, Callable, Protocol, TypeVar
 
 from .domain import (
+    ActorContext,
     Application,
     AuditEvent,
     Consent,
@@ -15,35 +17,111 @@ from .domain import (
     IdempotencyReceipt,
     InboxReceipt,
     Job,
+    LegendFlowRegistration,
     MergeCase,
     OutboxEvent,
+    RegistrationCorrectionRequest,
 )
+
+
+@dataclass(frozen=True)
+class Scope:
+    tenant_id: str
+    actor_id: str
+    actor_type: str = "service"
+
+    @classmethod
+    def of(cls, context: ActorContext) -> Scope:
+        return cls(context.tenant_id, context.actor_id, "service" if context.principal_type == "service" else "human")
+
+
+@dataclass
+class CommandReceipt(IdempotencyReceipt):
+    aggregate_version: int | None = None
+
+
+@dataclass
+class ReceivedEvent(InboxReceipt):
+    aggregate_type: str = ""
+    schema_version: str = "1.0.0"
 
 
 @dataclass
 class StoreState:
-    customers: dict[tuple[str, str], Customer] = field(default_factory=dict)
-    identities: dict[tuple[str, str], ExternalIdentity] = field(default_factory=dict)
-    identity_index: dict[tuple[str, str, str], str] = field(default_factory=dict)
-    contact_index: dict[tuple[str, str], set[str]] = field(default_factory=dict)
-    applications: dict[tuple[str, str], Application] = field(default_factory=dict)
-    consents: dict[tuple[str, str], Consent] = field(default_factory=dict)
-    registrations: dict[tuple[str, str, int], Any] = field(default_factory=dict)
-    registration_events: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
-    registration_latest_versions: dict[tuple[str, str], int] = field(default_factory=dict)
-    correction_requests: dict[tuple[str, str], Any] = field(default_factory=dict)
-    merge_cases: dict[tuple[str, str], MergeCase] = field(default_factory=dict)
-    aliases: dict[tuple[str, str], str] = field(default_factory=dict)
+    # Proof metadata needed for new rows, not exposed on the wire.
+    assurance_levels: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
+    contact_types: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
+    customers: MutableMapping[tuple[str, str], Customer] = field(default_factory=dict)
+    identities: MutableMapping[tuple[str, str], ExternalIdentity] = field(default_factory=dict)
+    identity_index: MutableMapping[tuple[str, str, str], str] = field(default_factory=dict)
+    contact_index: MutableMapping[tuple[str, str], set[str]] = field(default_factory=dict)
+    applications: MutableMapping[tuple[str, str], Application] = field(default_factory=dict)
+    consents: MutableMapping[tuple[str, str], Consent] = field(default_factory=dict)
+    registrations: MutableMapping[tuple[str, str, int], LegendFlowRegistration] = field(default_factory=dict)
+    registration_events: MutableMapping[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    registration_latest_versions: MutableMapping[tuple[str, str], int] = field(default_factory=dict)
+    correction_requests: MutableMapping[tuple[str, str], RegistrationCorrectionRequest] = field(default_factory=dict)
+    merge_cases: MutableMapping[tuple[str, str], MergeCase] = field(default_factory=dict)
+    aliases: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
     audit_events: list[AuditEvent] = field(default_factory=list)
-    outbox: dict[tuple[str, str], OutboxEvent] = field(default_factory=dict)
-    inbox: dict[tuple[str, str, str, str], InboxReceipt] = field(default_factory=dict)
-    idempotency: dict[tuple[str, str, str, str], IdempotencyReceipt] = field(default_factory=dict)
-    jobs: dict[tuple[str, str], Job] = field(default_factory=dict)
-    automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
-    automation_reviews: dict[tuple[str, str], Any] = field(default_factory=dict)
+    outbox: MutableMapping[tuple[str, str], OutboxEvent] = field(default_factory=dict)
+    inbox: MutableMapping[tuple[str, str, str, str], InboxReceipt] = field(default_factory=dict)
+    idempotency: MutableMapping[tuple[str, str, str, str], CommandReceipt] = field(default_factory=dict)
+    jobs: MutableMapping[tuple[str, str], Job] = field(default_factory=dict)
+    automation_runs: MutableMapping[tuple[str, str], Any] = field(default_factory=dict)
+    automation_reviews: MutableMapping[tuple[str, str], Any] = field(default_factory=dict)
+
+    def due_events(self, scope: Scope | None, now: datetime, limit: int) -> list[OutboxEvent]:
+        return sorted((
+            event for event in self.outbox.values()
+            if (scope is None or event.tenant_id == scope.tenant_id)
+            and event.status in {"pending", "retry", "leased"}
+            and (event.next_attempt_at is None or event.next_attempt_at <= now)
+            and (event.lease_until is None or event.lease_until <= now)
+        ), key=lambda event: (event.emitted_at, event.sequence_no, event.event_id))[:limit]
+
+    def next_sequence(self, tenant_id: str, aggregate_type: str, aggregate_id: str) -> int:
+        return 1 + max((
+            event.sequence_no for (tenant, _), event in self.outbox.items()
+            if tenant == tenant_id and event.aggregate_type == aggregate_type and event.aggregate_id == aggregate_id
+        ), default=0)
+
+    def open_corrections(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
+        # No resolution command exists yet. Every notification state, including
+        # sent, still represents an open request. Preserve historical duplicates.
+        return sorted(
+            (row for (tenant, _), row in self.correction_requests.items()
+             if tenant == row.tenant_id == registration.tenant_id
+             and row.registration_id == registration.id and row.customer_id == registration.customer_id),
+            key=lambda row: (row.created_at, row.id),
+        )
+
+    def correction_job_id(self, request: RegistrationCorrectionRequest) -> str | None:
+        matches = [
+            job.id for (tenant, _), job in self.jobs.items()
+            if tenant == job.tenant_id == request.tenant_id and job.kind == "legendflow_correction_request"
+            and job.payload.get("correction_request_id") == request.id
+            and job.payload.get("registration_id") == request.registration_id
+            and job.payload.get("customer_id") == request.customer_id
+        ]
+        return matches[0] if len(matches) == 1 else None
 
 
 T = TypeVar("T")
+
+
+class Repository(Protocol):
+    is_fake: bool
+    synthetic_only: bool
+
+    def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope | None) -> T: ...
+
+
+def check_worker(repository: Repository, scope: Scope | None, *ports: Any) -> None:
+    if not repository.is_fake and (scope is None or scope.actor_type != "service"):
+        raise RuntimeError("M01 persistent workers require a tenant and service actor")
+    if not repository.synthetic_only and any(getattr(port, "is_fake", None) is not False for port in ports):
+        raise RuntimeError("M01 configured workers require trusted adapters")
 
 
 class InMemoryRepository:
@@ -54,12 +132,13 @@ class InMemoryRepository:
     """
 
     is_fake = True
+    synthetic_only = True
 
     def __init__(self) -> None:
         self._state = StoreState()
         self._lock = RLock()
 
-    def atomic(self, callback: Callable[[StoreState], T]) -> T:
+    def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope | None = None) -> T:
         with self._lock:
             working = deepcopy(self._state)
             result = callback(working)

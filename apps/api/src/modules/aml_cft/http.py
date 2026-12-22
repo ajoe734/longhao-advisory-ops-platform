@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import inspect
+import re
 from time import perf_counter
 from typing import Any, Callable
 
@@ -24,12 +25,13 @@ _IDEMPOTENT_COMMANDS = {
     "receive_aml_screening",
     "add_aml_case_action",
     "decide_aml_case",
+    "command_aml_filing",
     "refer_third_party_payment",
 }
 
 
 class M04Controller:
-    """Framework-neutral HTTP adapter for all published M04 operationIds."""
+    """Framework-neutral M04 adapter. Only ROUTES publishes operations."""
 
     def __init__(self, service: AmlCftService, telemetry: M04Telemetry | None = None) -> None:
         self.service = service
@@ -82,7 +84,8 @@ class M04Controller:
             )
             self.telemetry.observe_request(operation_id, exc.code, perf_counter() - started)
             if exc.status == 503:
-                self.telemetry.dependency_failure("screening_provider")
+                dependency = "filing_provider" if operation_id == "command_aml_filing" else "screening_provider"
+                self.telemetry.dependency_failure(dependency)
             return result
 
     def _dispatch(
@@ -116,6 +119,13 @@ class M04Controller:
             return self.service.refer_third_party_payment(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_aml_case":
             return self.service.get_aml_case(context, path["aml_case_id"], correlation_id=correlation_id)
+        if operation_id == "get_aml_filing":
+            return self.service.get_aml_filing(context, path["aml_case_id"], correlation_id=correlation_id)
+        if operation_id == "command_aml_filing":
+            return self.service.command_aml_filing(
+                context, path["aml_case_id"], body, expected_version=version,
+                idempotency_key=key, correlation_id=correlation_id,
+            )
         if operation_id == "add_aml_case_action":
             return self.service.add_aml_case_action(context, path["aml_case_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "decide_aml_case":
@@ -128,9 +138,12 @@ class M04Controller:
     def _if_match(value: str | None) -> int | None:
         if value is None:
             return None
-        if len(value) < 3 or not value.startswith('"') or not value.endswith('"') or not value[1:-1].isdigit() or int(value[1:-1]) < 1:
+        if not re.fullmatch(r'"[1-9][0-9]*"', value):
             raise ValidationError("If-Match must be a strong integer ETag", field_name="If-Match")
-        return int(value[1:-1])
+        try:
+            return int(value[1:-1])
+        except ValueError as exc:
+            raise ValidationError("If-Match version is too large", field_name="If-Match") from exc
 
     @staticmethod
     def _limit(value: Any) -> int:
@@ -160,6 +173,8 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/aml/payment-referrals", "refer_third_party_payment"),
     ("GET", "/aml/cases", "list_aml_cases"),
     ("GET", "/aml/cases/{aml_case_id}", "get_aml_case"),
+    ("GET", "/aml/cases/{aml_case_id}/filing", "get_aml_filing"),
+    ("POST", "/aml/cases/{aml_case_id}/filing", "command_aml_filing"),
     ("POST", "/aml/cases/{aml_case_id}/actions", "add_aml_case_action"),
     ("POST", "/aml/cases/{aml_case_id}/decision", "decide_aml_case"),
     ("GET", "/applications/{application_id}/business-clearance", "get_business_clearance"),
@@ -193,9 +208,14 @@ def create_fastapi_router(service: AmlCftService, context_resolver: Callable[[An
                     request_body = await request.json()
                 except Exception:  # FastAPI/Starlette raises different decode errors by version.
                     request_body = {}
+            headers = dict(request.headers)
+            # The shared middleware owns the ID returned to the caller.
+            correlation_id = getattr(request.state, "correlation_id", None)
+            if correlation_id:
+                headers["x-correlation-id"] = correlation_id
             result = controller.handle(
                 operation_id, context, body=request_body, path=dict(request.path_params),
-                query=dict(request.query_params), headers=dict(request.headers),
+                query=dict(request.query_params), headers=headers,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 

@@ -137,18 +137,22 @@ def recover_refund(s, refund_id, payment_id):
 
 
 def seal_audit_sample(client):
+    from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
     source = audit.source_event(client)
-    plan = audit.post(client, "/plans", audit.plan_body(client, source))
-    assert plan.status_code == 201
-    path = "/plans/" + plan.json()["id"]
-    approval = audit.post(client, path + "/approval", {"note": "合成範圍覆核"}, audit.REVIEWER, version=1)
-    assert approval.status_code == 200
-    sample = audit.post(client, path + "/samples", {
-        "source_event_id": source["id"], "selection_reason": "合成控制抽樣", "collection_minutes": 32,
-    }, version=2)
-    assert sample.status_code == 201
-    pack = audit.post(client, path + "/evidence-pack", {"note": "合成證據已封存"}, version=3)
-    assert pack.status_code == 200
+    draft = audit.plan_body(client, source)
+    with synthetic_control_population(client, draft, source) as chosen:
+        plan = audit.post(client, "/plans", draft)
+        assert plan.status_code == 201
+        path = "/plans/" + plan.json()["id"]
+        approval = audit.post(client, path + "/approval", {"note": "合成範圍覆核"}, audit.REVIEWER, version=1)
+        assert approval.status_code == 200
+        sample = audit.post(client, path + "/samples", {
+            "source_event_id": chosen["id"], "selection_reason": "合成控制抽樣", "collection_minutes": 32,
+        }, version=2)
+        assert sample.status_code == 201
+        pack = audit.post(client, path + "/evidence-pack", {"note": "合成證據已封存"}, version=3)
+        assert pack.status_code == 200
     return plan.json()["id"]
 
 

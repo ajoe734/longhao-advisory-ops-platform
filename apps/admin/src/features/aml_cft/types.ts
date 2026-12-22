@@ -121,3 +121,56 @@ export type ViewState<T> =
   | { kind: "processing"; value?: T; receiptId: string }
   | { kind: "error"; problem: ApiProblem }
   | { kind: "ready"; value: T; message?: string };
+
+// DEV-4 /aml/cases/{aml_case_id}/filing. Never project these into AmlCase.
+export type FilingCommand =
+  | { action: "draft"; content: string; restricted_evidence_ids: string[] }
+  | { action: "correct"; content: string; restricted_evidence_ids: string[]; correction_of: number }
+  | { action: "approve" | "return"; revision: number; document_sha256: string; reason: string }
+  | { action: "submit"; revision: number; approval_sha256: string };
+
+interface FilingChannel {
+  tenant_id: string;
+  submission_id: string;
+  provider: string;
+  approval_sha256: string;
+}
+
+export interface FilingSummary {
+  version: number;
+  revision: number;
+  state: "draft" | "returned" | "approved" | "pending" | "accepted" | "correction_required";
+  document_sha256: string;
+  approval_sha256: string | null;
+  submission_id: string | null;
+  receipt: (FilingChannel & { receipt_id: string; outcome: "accepted" | "correction_required" }) | null;
+}
+
+export interface FilingRevision extends FilingSummary {
+  document: {
+    tenant_id: string;
+    case_id: string;
+    revision: number;
+    maker_id: string;
+    created_at: string;
+    content: string;
+    evidence: [string, string][];
+    correction_of: number | null;
+    original_receipt_id: string | null;
+  };
+  decision: {
+    document_sha256: string;
+    reviewer_id: string;
+    decided_at: string;
+    case_version: number;
+    decision: "approve" | "return";
+    reason: string;
+  } | null;
+  intent: (FilingChannel & { submitted_by: string; submitted_at: string }) | null;
+  received_at: string | null;
+}
+
+export interface FilingHistory {
+  version: number;
+  revisions: FilingRevision[];
+}

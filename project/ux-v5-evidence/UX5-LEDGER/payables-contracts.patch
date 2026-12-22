@@ -1,0 +1,2102 @@
+Subject: [PATCH] UX5-LEDGER-DEV-6 M14 synthetic payables contracts for W03/W05
+base-commit: 0d93cc96779d0b1430e8d750521208b3893d57fe
+
+diff --git a/api/adapter-ports.yaml b/api/adapter-ports.yaml
+index f786d947c10c74b1f119f96e02ced7d7958bdbc2..476ab40201c8115f8f00f02518bc851e157c734c 100644
+--- a/api/adapter-ports.yaml
++++ b/api/adapter-ports.yaml
+@@ -185,3 +185,12 @@ ports:
+     handoff_output: [evaluation_version, portfolios, package_version_id, service_selections]
+     readiness: implemented_mock_verified
+     staging_evidence: [catalog_effective_listing, profile_purpose_scope, subscription_receipt, stale_handoff_denial, revoked_display_denies_replay_and_handoff]
++  payable_source:
++    owner: M14
++    operations: [create_payable, verify_payable, submit_payable, approve_payable]
++    implementation: modules.payables.ports.PayableSource.current
++    inbound: [tenant_id, voucher_id, acceptance_id_or_null]
++    outbound: [voucher, acceptance_or_null, trial_policy_or_null]
++    authentication: enabled_human_in_tenant_with_effective_finance_role
++    synthetic_only: true
++    invariant: 僅讀同戶同一快照，來源失聯回 503。查詢與已提交收據的重播不讀來源。
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+index 2b8dc68b84be602ff5c93eec559aa7e872a058b2..a6a97b8632b2977a6f5561ec1e19f2e37e18fea3 100644
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -1224,13 +1224,93 @@ add('AnalyticsEconomics',{**analytic_request,'currency':nullable(string(maxlen=3
+     'consolidated':analytic_flows,'chains':arr(ref('AnalyticsChainEconomics'),0,3),
+     'cost_totals':analytic_costs,'total_cost':nullable(ANALYTIC_AMOUNT),'contribution':nullable(ANALYTIC_AMOUNT),
+     'entries':arr(ref('AnalyticsLedgerEntry'),0,100000),'allocations':arr(ref('AnalyticsAllocation'),0,100000)})
++# UC-15-C: opt-in M14 simulation only. No payout, accounting or production authority.
++payable_event = 'finance.payable_changed'
++payable_root = '/finance/payables'
++payable_item = payable_root + '/{payable_id}'
++payable_scope = '限合成環境同租戶有效人員，不接受查詢參數。'
++payable_codes = [400,401,403,404,409,412,422,428,500,503]
++payable_steps = [
++    ('create_payable', payable_root, 'PayableClaim', 'draft', '依原憑證建立應付草稿',
++     'If-Match 必須為 "0"。同一原件重複建立回 409 與既有 ID。'),
++    ('verify_payable', payable_item+'/verification', 'PayableVerification', 'verified', '核對應付原憑證與驗收',
++     '僅原建立人可核對未核准案件。補件保存前版並撤銷先前送核。'),
++    ('submit_payable', payable_item+'/submission', 'PayableEmpty', 'submitted', '送核已核對的應付',
++     '僅原建立人可送核 verified 案件。重驗原件並鎖定試算政策。'),
++    ('approve_payable', payable_item+'/approval', 'PayableEmpty', 'approved', '異人核准已送核應付',
++     '僅 submitted 可核准。核准人須與建立人及送核人不同，重驗來源及試算政策，不啟動付款。'),
++]
++for oid,path,request,status,summary,guard in payable_steps:
++    op('M14','post',path,oid,request,'Payable'+status.title(),summary,
++       'finance_checker' if oid=='approve_payable' else 'finance_operator',
++       status=201 if oid=='create_payable' else 200,cas=True,event=payable_event,codes=payable_codes,
++       description=payable_scope+guard+' 限單一強 If-Match 與 Idempotency-Key，JSON 至多 4096 bytes，拒絕重複鍵。')
++op('M14','get',payable_item,'get_payable',None,'Payable','讀取應付與歷次核對快照',
++   'finance_operator,finance_checker',codes=[400,401,403,404,422],
++   description=payable_scope+'僅讀已存版本，跨租戶或找不到回 404。')
++
++payable_version = {**POS,'maximum':2**63-1}
++payable_code = {'type':'string','pattern':r'^[A-Za-z0-9._:-]{1,80}$'}
++payable_amount = {'type':'string','pattern':r'^(0|[1-9][0-9]{0,13})(\.[0-9]{1,6})?$'}
++payable_status = enum('draft','verified','submitted','approved')
++simulation_only = {'type':'boolean','const':True}
++add('PayableClaim',{'voucher_id':U,'voucher_version':payable_version,
++    'purpose':{'type':'string','pattern':r'^\s*\S(?:[\s\S]{0,238}\S)?\s*$','description':'去除首尾空白後 1–240 字。'}})
++add('PayableVerification',{'voucher_version':payable_version,'acceptance_id':U,'acceptance_version':payable_version})
++add('PayableEmpty',{})
++add('PayableMoney',{'amount':payable_amount,'currency':{'type':'string','pattern':'^[A-Z]{3}$'}})
++add('PayableVoucher',{
++    'tenant_id':U,'voucher_id':U,'version':payable_version,'supplier_id':U,'supplier_version':payable_version,
++    'gross':{**ref('PayableMoney'),'properties':{'amount':{'not':{'pattern':r'^0(\.0+)?$'}}}},
++    'untaxed_amount':payable_amount,'tax_amount':payable_amount,'tax_code':payable_code,
++    'period_start':D,'period_end':D,'expense_category':payable_code,'cost_center':payable_code,
++    'cost_driver':nullable(payable_code),'allocation_version':nullable(payable_version),
++    'budget_cleared':B,'account_verified':B,
++},d='原件快照，總額為正且等於未稅額加稅額。缺成本動因或分攤版保留 null。')
++add('PayableAcceptance',{'tenant_id':U,'acceptance_id':U,'version':payable_version,'voucher_id':U,
++    'voucher_version':payable_version,'supplier_id':U,'accepted':{'type':'boolean','const':True}})
++add('PayableTrialPolicy',{'tenant_id':U,'approval_version':payable_code,'ceiling':ref('PayableMoney'),
++    'tax_version':payable_code,'tax_code':payable_code,'tax_rate':{'type':'string','pattern':r'^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$'}})
++payable_review = {
++    'status':payable_status,'version':payable_version,'voucher':ref('PayableVoucher'),
++    'acceptance':nullable(ref('PayableAcceptance')),'policy':nullable(ref('PayableTrialPolicy')),'submitted_by':nullable(U),
++}
++add('PayablePreviousReview',{**payable_review,'status':enum('draft','verified','submitted')})
++add('Payable',{**payable_review,'payable_id':U,'created_by':U,'approved_by':nullable(U),
++    'purpose':{'type':'string','minLength':1,'maxLength':240,'pattern':r'^\S(?:[\s\S]*\S)?$'},
++    'previous_reviews':{'type':'array','items':ref('PayablePreviousReview')},
++    'simulation_only':simulation_only,'payment_status':enum('not_initiated')})
++for schema in ('PayablePreviousReview','Payable'):
++    S[schema]['allOf'] = [
++        {'if':{'properties':{'status':{'const':'draft'}}},
++         'then':{'properties':{'acceptance':{'type':'null'}}},
++         'else':{'properties':{'acceptance':{'type':'object'}}}},
++        {'if':{'properties':{'status':enum('submitted','approved')}},
++         'then':{'properties':{'policy':{'type':'object'},'submitted_by':U,
++                               'voucher':{'properties':{'budget_cleared':{'const':True},'account_verified':{'const':True}}}}},
++         'else':{'properties':{'policy':{'type':'null'},'submitted_by':{'type':'null'}}}},
++    ]
++S['Payable']['allOf'].append({'if':{'properties':{'status':{'const':'approved'}}},
++    'then':{'properties':{'approved_by':U}},'else':{'properties':{'approved_by':{'type':'null'}}}})
++for _,_,_,status,_,_ in payable_steps:
++    S['Payable'+status.title()] = {**ref('Payable'),'properties':{'status':{'const':status}}}
++
++# Preserve the positive-version IfMatch contract for all other commands.
++parameters['PayableCreateIfMatch'] = {**parameters['IfMatch'],'schema':{'type':'string','const':'"0"'},
++                                      'description':'建立時只接受強 ETag "0"。'}
++parameters['PayableIfMatch'] = {**parameters['IfMatch'],'schema':{'type':'string','pattern':'^"[1-9][0-9]{0,17}"$'}}
++responses['Error500'] = {'description':'事件契約缺漏或驗證失敗，整筆命令回滾。',
++                         'headers':{'X-Correlation-Id':{'schema':U}},
++                         'content':{'application/problem+json':{'schema':ref('Problem')}}}
+ paths={}
+ for row in OPS:
+  oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
+  params=[{'$ref':'#/components/parameters/CorrelationId'}]
+  for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':METRIC_ID if p=='metric_id' else CRM_SOURCE if p=='source_code' else U})
+  if mutation: params.append({'$ref':'#/components/parameters/IdempotencyKey'})
+- if row['compare_and_set']: params.append({'$ref':'#/components/parameters/IfMatch'})
++ if row['compare_and_set']:
++  match = 'PayableCreateIfMatch' if oid=='create_payable' else 'PayableIfMatch' if row['emits']==payable_event else 'IfMatch'
++  params.append({'$ref':'#/components/parameters/'+match})
+  if row['response'].endswith('Page') and not row['skip_auto_page']:
+   params += [{'$ref':'#/components/parameters/'+p} for p in ['Cursor','Limit','AsOf']]
+   params.append({'in':'query','name':'state','required':False,'schema':string(maxlen=80),'description':'只允許該資源已定義state；不允許任意SQL語法。'})
+@@ -1245,6 +1325,8 @@ for row in OPS:
+  codes=row['codes'] if row['codes'] is not None else list(error_descriptions)
+  success_headers={'X-Correlation-Id':{'schema':U}}
+  if row['etag']: success_headers['ETag']={'schema':{'type':'string','pattern':'^"[1-9][0-9]*"$'}}
++ if row['emits']==payable_event or oid=='get_payable':
++  success_headers['Cache-Control']={'schema':{'type':'string','const':'no-store'}}
+  success_description=row['success_description'] if row['success_description'] is not None else ('成功（202僅表示已持久接收，需讀取資源／事件確認完成）' if row['status']==202 else '成功')
+  d={'operationId':oid,'summary':row['summary'],'tags':[row['module']],'security':security,'parameters':params,
+     'x-module':row['module'],'x-allowed-roles':row['roles'],'x-resource-ownership':('self_or_authorized_staff' if auth=='customer' and row['roles']!=['member'] else 'self' if auth=='customer' else 'tenant_and_scope'),
+@@ -1254,6 +1336,8 @@ for row in OPS:
+  if mutation:
+   d['requestBody']={'required':True,'content':{'application/json':{'schema':ref(row['request'])}}}
+   d['responses'][str(row['status'])]['headers']['Idempotency-Replayed']={'schema':B}
++ if row['emits']==payable_event or oid=='get_payable':
++  d['x-synthetic-only']=True
+  paths.setdefault(row['path'],{})[method]=d
+ for row in OPS:
+  for key in ['request','response']:
+@@ -1344,6 +1428,9 @@ evt('operations.recovery_recorded','M14','','provider_recovery',{
+ },'internal','UC-21 安全恢復查原與責任交接的最小必要索引；不含 provider key、憑證或原始 payload。')
+ evt(compliance_material_event,'M14','','compliance_material',{'compliance_material_id':U,'revision':POS,'revision_sha256':SHA,'action':enum('create','revise','submit','approve','return','withdraw','use'),'use_id':nullable(U)},purpose='UC-18 素材變動與合成使用證據索引；無外部觸達。')
+ evt(compliance_policy_event,'M14','','compliance_policy',{'compliance_policy_id':U,**policy_target,**material_target,'action':enum('propose','approve','return'),'company_status':enum('TBD')},purpose='UC-18 制度演練證據；不授權正式顯示或啟用。')
++evt(payable_event,'M14','M14','payable',{'status':payable_status,'voucher_version':payable_version,
++    'acceptance_version':nullable(payable_version),'simulation_only':simulation_only},
++    purpose='UC-15-C 合成應付待核與月結投影，禁止正式過帳、計獎或出款。')
+ envelope={
+  'event_id':U,'event_type':string(maxlen=160),'schema_version':{'type':'string','pattern':r'^\d+\.\d+\.\d+$'},'tenant_id':U,'producer':string(maxlen=80),'aggregate_type':string(maxlen=80),'aggregate_id':U,'aggregate_version':POS,'sequence_no':POS,'occurred_at':T,'emitted_at':T,'correlation_id':U,'causation_id':nullable(U),'idempotency_key':string(maxlen=160),'classification':enum('internal','customer_confidential','aml_restricted','research_confidential'),'payload_sha256':SHA}
+ # Schema-derived fixture helper: returns type-valid deterministic SYNTHETIC data, not business-valid approvals.
+@@ -1390,6 +1477,12 @@ import hashlib
+ registry=[]
+ for e in EV:
+  fields={**envelope,'event_type':{'const':e['event_type'],'type':'string'},'schema_version':{'const':e['schema_version'],'type':'string'},'producer':{'const':e['producer'],'type':'string'},'aggregate_type':{'const':e['aggregate_type'],'type':'string'},'classification':{'const':e['classification'],'type':'string'},'payload':obj(e['payload_properties'], [k for k in e['payload_properties'] if k not in e['optional_fields']])}
++ if e['event_type']==payable_event:
++  fields['payload'].update({
++      'if':{'properties':{'status':{'const':'draft'}}},
++      'then':{'properties':{'acceptance_version':{'type':'null'}}},
++      'else':{'properties':{'acceptance_version':{'type':'integer'}}},
++  })
+  fn=e['event_type']+'.v1.schema.json'
+  sch={'$schema':'https://json-schema.org/draft/2020-12/schema','$id':'https://schemas.example.invalid/longgood/'+fn,'title':e['event_type'],**obj(fields),'description':e['purpose'] or 'LongGood內部已持久化事實；consumer不得直接相信事件即可越過自身授權與版本檢查。'}
+  (ROOT/'events/schemas'/fn).write_text(json.dumps(sch,ensure_ascii=False,indent=2)+'\n')
+@@ -1405,5 +1498,22 @@ for e in EV:
+  registry.append({k:e[k] for k in ['event_type','schema_version','producer','consumers','aggregate_type','classification','purpose']}|{'schema':'schemas/'+fn,'example':'examples/'+e['event_type']+'.v1.json','ordering_key':'tenant_id:aggregate_type:aggregate_id','delivery_semantics':'at_least_once','dedup_key':'consumer:tenant_id:event_id'})
+ (ROOT/'events/registry.json').write_text(json.dumps(registry,ensure_ascii=False,indent=2)+'\n')
+ fixtures={r['operation_id']:{'module':r['module'],'request':sample(S[r['request']]) if r['request'] else None,'response_status':r['status'],'response':sample(S[r['response']])} for r in OPS}
++# Keep the five synthetic snapshots on one original, including the prior draft at verification.
++draft = fixtures['create_payable']['response']
++voucher = draft['voucher']
++draft['payable_id'] = str(uuid.uuid5(uuid.UUID(voucher['tenant_id']), 'm14.payable:'+voucher['voucher_id']))
++voucher['gross']['amount'] = voucher['untaxed_amount'] = '100.00'
++voucher.update(tax_amount='0.00',budget_cleared=True,account_verified=True)
++acceptance = sample(S['PayableAcceptance'])
++trial = sample(S['PayableTrialPolicy'])
++trial['ceiling'] = voucher['gross']
++trial['tax_rate'] = '0'
++history = [{key:draft[key] for key in payable_review}]
++verified = dict(draft,status='verified',version=2,acceptance=acceptance,previous_reviews=history)
++submitted = dict(verified,status='submitted',version=3,submitted_by=draft['created_by'],policy=trial)
++approved = dict(submitted,status='approved',version=4,approved_by=sample(U,'approved_by'))
++fixtures['verify_payable']['response'] = verified
++fixtures['submit_payable']['response'] = submitted
++fixtures['approve_payable']['response'] = fixtures['get_payable']['response'] = approved
+ (ROOT/'mocks/fixtures.json').write_text(json.dumps(fixtures,ensure_ascii=False,indent=2)+'\n')
+ print('events',len(registry),'fixtures',len(fixtures))
+diff --git a/api/database-projection-map.yaml b/api/database-projection-map.yaml
+index d1b655ca0cb2b96a6405c3a58fe6f4fa08dd018d..cf3adb08acba501a454d5537b3801c6f59ef457a 100644
+--- a/api/database-projection-map.yaml
++++ b/api/database-projection-map.yaml
+@@ -437,7 +437,31 @@ resources:
+       lines: 每個服務的 v25、內控、契約及揭露版本分流
+       service_gates: 正式核定待 TBD，對客顯示及服務啟用皆關閉
+     invariant: 合成核准不作正式公司授權；任何新正式權威須經獨立驗證後另行接入。
++  Payable:
++    owner: M14
++    authority: [InMemoryAtomicStore]
++    proposed_tables: [finance.payable, finance.payable_history]
++    operations: [create_payable, verify_payable, submit_payable, approve_payable, get_payable]
++    mappings:
++      payable_id: tenant UUID 作 namespace，對 m14.payable 加冒號與原憑證 UUID 產生 UUIDv5
++      version: 同租戶 payable 聚合的 CAS 版本
++      voucher: 來源原憑證與供應商的固定版本，缺成本動因與分攤版保留 null
++      acceptance: 核對時同戶、同供應商及同原憑證版本的驗收快照
++      policy: 送核鎖定的試算政策，核准須重驗相同版本及內容
++      previous_reviews: 每次核對前的原版本及證據
++    invariant: 僅供合成演練，核准不啟動付款、入帳或計獎。正式來源與 PG 同交易尚待接線。
+ critical_event_mapping:
++  finance.payable_changed:
++    schema_version: 1.0.0
++    producer: M14
++    aggregate_type: payable
++    aggregate_id: Payable.payable_id
++    payload:
++      status: Payable.status
++      voucher_version: Payable.voucher.version
++      acceptance_version: 草稿為 null，其餘取 Payable.acceptance.version
++      simulation_only: true
++    transaction_rule: 記憶體交易驗證事件後一併提交狀態、收據、financial 稽核與 outbox。
+   report.signature_verified:
+     schema_version: 1.0.0
+     producer: M07
+diff --git a/api/openapi.yaml b/api/openapi.yaml
+index d67cebbd38f394846c6e4c709bc214717f4c9d84..400e8dfbb3732e9285d2279a42360b3866095bc0 100644
+--- a/api/openapi.yaml
++++ b/api/openapi.yaml
+@@ -14922,6 +14922,335 @@ paths:
+           $ref: '#/components/responses/Error429'
+         '503':
+           $ref: '#/components/responses/Error503'
++  /finance/payables:
++    post:
++      operationId: create_payable
++      summary: 依原憑證建立應付草稿
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/PayableCreateIfMatch'
++      x-module: M14
++      x-allowed-roles:
++      - finance_operator
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.create_payable
++      x-idempotency-required: true
++      description: 限合成環境同租戶有效人員，不接受查詢參數。If-Match 必須為 "0"。同一原件重複建立回 409 與既有 ID。 限單一強 If-Match 與 Idempotency-Key，JSON 至多 4096
++        bytes，拒絕重複鍵。
++      responses:
++        '201':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Cache-Control:
++              schema:
++                type: string
++                const: no-store
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/PayableDraft'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '500':
++          $ref: '#/components/responses/Error500'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/PayableClaim'
++      x-synthetic-only: true
++  /finance/payables/{payable_id}/verification:
++    post:
++      operationId: verify_payable
++      summary: 核對應付原憑證與驗收
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: payable_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/PayableIfMatch'
++      x-module: M14
++      x-allowed-roles:
++      - finance_operator
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.verify_payable
++      x-idempotency-required: true
++      description: 限合成環境同租戶有效人員，不接受查詢參數。僅原建立人可核對未核准案件。補件保存前版並撤銷先前送核。 限單一強 If-Match 與 Idempotency-Key，JSON 至多 4096 bytes，拒絕重複鍵。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Cache-Control:
++              schema:
++                type: string
++                const: no-store
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/PayableVerified'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '500':
++          $ref: '#/components/responses/Error500'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/PayableVerification'
++      x-synthetic-only: true
++  /finance/payables/{payable_id}/submission:
++    post:
++      operationId: submit_payable
++      summary: 送核已核對的應付
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: payable_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/PayableIfMatch'
++      x-module: M14
++      x-allowed-roles:
++      - finance_operator
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.submit_payable
++      x-idempotency-required: true
++      description: 限合成環境同租戶有效人員，不接受查詢參數。僅原建立人可送核 verified 案件。重驗原件並鎖定試算政策。 限單一強 If-Match 與 Idempotency-Key，JSON 至多 4096 bytes，拒絕重複鍵。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Cache-Control:
++              schema:
++                type: string
++                const: no-store
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/PayableSubmitted'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '500':
++          $ref: '#/components/responses/Error500'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/PayableEmpty'
++      x-synthetic-only: true
++  /finance/payables/{payable_id}/approval:
++    post:
++      operationId: approve_payable
++      summary: 異人核准已送核應付
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: payable_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/PayableIfMatch'
++      x-module: M14
++      x-allowed-roles:
++      - finance_checker
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.approve_payable
++      x-idempotency-required: true
++      description: 限合成環境同租戶有效人員，不接受查詢參數。僅 submitted 可核准。核准人須與建立人及送核人不同，重驗來源及試算政策，不啟動付款。 限單一強 If-Match 與 Idempotency-Key，JSON
++        至多 4096 bytes，拒絕重複鍵。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Cache-Control:
++              schema:
++                type: string
++                const: no-store
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/PayableApproved'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '500':
++          $ref: '#/components/responses/Error500'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/PayableEmpty'
++      x-synthetic-only: true
++  /finance/payables/{payable_id}:
++    get:
++      operationId: get_payable
++      summary: 讀取應付與歷次核對快照
++      tags:
++      - M14
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: payable_id
++        required: true
++        schema: *id001
++      x-module: M14
++      x-allowed-roles:
++      - finance_operator
++      - finance_checker
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m14.get_payable
++      x-idempotency-required: false
++      description: 限合成環境同租戶有效人員，不接受查詢參數。僅讀已存版本，跨租戶或找不到回 404。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Cache-Control:
++              schema:
++                type: string
++                const: no-store
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/Payable'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '422':
++          $ref: '#/components/responses/Error422'
++      x-synthetic-only: true
+ components:
+   securitySchemes:
+     staffBearer:
+@@ -15038,6 +15367,22 @@ components:
+         type: string
+         minLength: 8
+         maxLength: 128
++    PayableCreateIfMatch:
++      in: header
++      name: If-Match
++      required: true
++      schema:
++        type: string
++        const: '"0"'
++      description: 建立時只接受強 ETag "0"。
++    PayableIfMatch:
++      in: header
++      name: If-Match
++      required: true
++      schema:
++        type: string
++        pattern: ^"[1-9][0-9]{0,17}"$
++      description: 強ETag，例如 "7"；不足回428，過時回412。以操作路徑主aggregate的version做CAS。
+   responses:
+     Error400:
+       description: 輸入語法不正確
+@@ -15137,6 +15482,15 @@ components:
+         application/problem+json:
+           schema:
+             $ref: '#/components/schemas/Problem'
++    Error500:
++      description: 事件契約缺漏或驗證失敗，整筆命令回滾。
++      headers:
++        X-Correlation-Id:
++          schema: *id001
++      content:
++        application/problem+json:
++          schema:
++            $ref: '#/components/schemas/Problem'
+   schemas:
+     Money:
+       type: object
+@@ -30407,3 +30761,332 @@ components:
+       - contribution
+       - entries
+       - allocations
++    PayableClaim:
++      type: object
++      additionalProperties: false
++      properties:
++        voucher_id: *id001
++        voucher_version: &id147
++          type: integer
++          minimum: 1
++          maximum: 9223372036854775807
++        purpose:
++          type: string
++          pattern: ^\s*\S(?:[\s\S]{0,238}\S)?\s*$
++          description: 去除首尾空白後 1–240 字。
++      required:
++      - voucher_id
++      - voucher_version
++      - purpose
++    PayableVerification:
++      type: object
++      additionalProperties: false
++      properties:
++        voucher_version: *id147
++        acceptance_id: *id001
++        acceptance_version: *id147
++      required:
++      - voucher_version
++      - acceptance_id
++      - acceptance_version
++    PayableEmpty:
++      type: object
++      additionalProperties: false
++      properties: {}
++      required: []
++    PayableMoney:
++      type: object
++      additionalProperties: false
++      properties:
++        amount: &id148
++          type: string
++          pattern: ^(0|[1-9][0-9]{0,13})(\.[0-9]{1,6})?$
++        currency:
++          type: string
++          pattern: ^[A-Z]{3}$
++      required:
++      - amount
++      - currency
++    PayableVoucher:
++      type: object
++      additionalProperties: false
++      properties:
++        tenant_id: *id001
++        voucher_id: *id001
++        version: *id147
++        supplier_id: *id001
++        supplier_version: *id147
++        gross:
++          $ref: '#/components/schemas/PayableMoney'
++          properties:
++            amount:
++              not:
++                pattern: ^0(\.0+)?$
++        untaxed_amount: *id148
++        tax_amount: *id148
++        tax_code: &id149
++          type: string
++          pattern: ^[A-Za-z0-9._:-]{1,80}$
++        period_start: *id008
++        period_end: *id008
++        expense_category: *id149
++        cost_center: *id149
++        cost_driver:
++          anyOf:
++          - *id149
++          - type: 'null'
++        allocation_version:
++          anyOf:
++          - *id147
++          - type: 'null'
++        budget_cleared: *id002
++        account_verified: *id002
++      required:
++      - tenant_id
++      - voucher_id
++      - version
++      - supplier_id
++      - supplier_version
++      - gross
++      - untaxed_amount
++      - tax_amount
++      - tax_code
++      - period_start
++      - period_end
++      - expense_category
++      - cost_center
++      - cost_driver
++      - allocation_version
++      - budget_cleared
++      - account_verified
++      description: 原件快照，總額為正且等於未稅額加稅額。缺成本動因或分攤版保留 null。
++    PayableAcceptance:
++      type: object
++      additionalProperties: false
++      properties:
++        tenant_id: *id001
++        acceptance_id: *id001
++        version: *id147
++        voucher_id: *id001
++        voucher_version: *id147
++        supplier_id: *id001
++        accepted:
++          type: boolean
++          const: true
++      required:
++      - tenant_id
++      - acceptance_id
++      - version
++      - voucher_id
++      - voucher_version
++      - supplier_id
++      - accepted
++    PayableTrialPolicy:
++      type: object
++      additionalProperties: false
++      properties:
++        tenant_id: *id001
++        approval_version: *id149
++        ceiling:
++          $ref: '#/components/schemas/PayableMoney'
++        tax_version: *id149
++        tax_code: *id149
++        tax_rate:
++          type: string
++          pattern: ^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$
++      required:
++      - tenant_id
++      - approval_version
++      - ceiling
++      - tax_version
++      - tax_code
++      - tax_rate
++    PayablePreviousReview:
++      type: object
++      additionalProperties: false
++      properties:
++        status:
++          type: string
++          enum:
++          - draft
++          - verified
++          - submitted
++        version: *id147
++        voucher: &id150
++          $ref: '#/components/schemas/PayableVoucher'
++        acceptance: &id151
++          anyOf:
++          - $ref: '#/components/schemas/PayableAcceptance'
++          - type: 'null'
++        policy: &id152
++          anyOf:
++          - $ref: '#/components/schemas/PayableTrialPolicy'
++          - type: 'null'
++        submitted_by: &id153
++          anyOf:
++          - *id001
++          - type: 'null'
++      required:
++      - status
++      - version
++      - voucher
++      - acceptance
++      - policy
++      - submitted_by
++      allOf:
++      - if:
++          properties:
++            status:
++              const: draft
++        then:
++          properties:
++            acceptance:
++              type: 'null'
++        else:
++          properties:
++            acceptance:
++              type: object
++      - if:
++          properties:
++            status:
++              type: string
++              enum:
++              - submitted
++              - approved
++        then:
++          properties:
++            policy:
++              type: object
++            submitted_by: *id001
++            voucher:
++              properties:
++                budget_cleared:
++                  const: true
++                account_verified:
++                  const: true
++        else:
++          properties:
++            policy:
++              type: 'null'
++            submitted_by:
++              type: 'null'
++    Payable:
++      type: object
++      additionalProperties: false
++      properties:
++        status:
++          type: string
++          enum:
++          - draft
++          - verified
++          - submitted
++          - approved
++        version: *id147
++        voucher: *id150
++        acceptance: *id151
++        policy: *id152
++        submitted_by: *id153
++        payable_id: *id001
++        created_by: *id001
++        approved_by:
++          anyOf:
++          - *id001
++          - type: 'null'
++        purpose:
++          type: string
++          minLength: 1
++          maxLength: 240
++          pattern: ^\S(?:[\s\S]*\S)?$
++        previous_reviews:
++          type: array
++          items:
++            $ref: '#/components/schemas/PayablePreviousReview'
++        simulation_only:
++          type: boolean
++          const: true
++        payment_status:
++          type: string
++          enum:
++          - not_initiated
++      required:
++      - status
++      - version
++      - voucher
++      - acceptance
++      - policy
++      - submitted_by
++      - payable_id
++      - created_by
++      - approved_by
++      - purpose
++      - previous_reviews
++      - simulation_only
++      - payment_status
++      allOf:
++      - if:
++          properties:
++            status:
++              const: draft
++        then:
++          properties:
++            acceptance:
++              type: 'null'
++        else:
++          properties:
++            acceptance:
++              type: object
++      - if:
++          properties:
++            status:
++              type: string
++              enum:
++              - submitted
++              - approved
++        then:
++          properties:
++            policy:
++              type: object
++            submitted_by: *id001
++            voucher:
++              properties:
++                budget_cleared:
++                  const: true
++                account_verified:
++                  const: true
++        else:
++          properties:
++            policy:
++              type: 'null'
++            submitted_by:
++              type: 'null'
++      - if:
++          properties:
++            status:
++              const: approved
++        then:
++          properties:
++            approved_by: *id001
++        else:
++          properties:
++            approved_by:
++              type: 'null'
++    PayableDraft:
++      $ref: '#/components/schemas/Payable'
++      properties:
++        status:
++          const: draft
++    PayableVerified:
++      $ref: '#/components/schemas/Payable'
++      properties:
++        status:
++          const: verified
++    PayableSubmitted:
++      $ref: '#/components/schemas/Payable'
++      properties:
++        status:
++          const: submitted
++    PayableApproved:
++      $ref: '#/components/schemas/Payable'
++      properties:
++        status:
++          const: approved
+diff --git a/api/operation-catalog.json b/api/operation-catalog.json
+index 984c979b36536971660e42ec7b7cf60897542043..6d2e5c590801a4626f973f72f803aa29244d5c98 100644
+--- a/api/operation-catalog.json
++++ b/api/operation-catalog.json
+@@ -4139,5 +4139,86 @@
+     "status": 200,
+     "compare_and_set": false,
+     "emits": null
++  },
++  {
++    "module": "M14",
++    "method": "post",
++    "path": "/finance/payables",
++    "operation_id": "create_payable",
++    "request": "PayableClaim",
++    "response": "PayableDraft",
++    "summary": "依原憑證建立應付草稿",
++    "roles": [
++      "finance_operator"
++    ],
++    "auth": "staff",
++    "status": 201,
++    "compare_and_set": true,
++    "emits": "finance.payable_changed"
++  },
++  {
++    "module": "M14",
++    "method": "post",
++    "path": "/finance/payables/{payable_id}/verification",
++    "operation_id": "verify_payable",
++    "request": "PayableVerification",
++    "response": "PayableVerified",
++    "summary": "核對應付原憑證與驗收",
++    "roles": [
++      "finance_operator"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "finance.payable_changed"
++  },
++  {
++    "module": "M14",
++    "method": "post",
++    "path": "/finance/payables/{payable_id}/submission",
++    "operation_id": "submit_payable",
++    "request": "PayableEmpty",
++    "response": "PayableSubmitted",
++    "summary": "送核已核對的應付",
++    "roles": [
++      "finance_operator"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "finance.payable_changed"
++  },
++  {
++    "module": "M14",
++    "method": "post",
++    "path": "/finance/payables/{payable_id}/approval",
++    "operation_id": "approve_payable",
++    "request": "PayableEmpty",
++    "response": "PayableApproved",
++    "summary": "異人核准已送核應付",
++    "roles": [
++      "finance_checker"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "finance.payable_changed"
++  },
++  {
++    "module": "M14",
++    "method": "get",
++    "path": "/finance/payables/{payable_id}",
++    "operation_id": "get_payable",
++    "request": null,
++    "response": "Payable",
++    "summary": "讀取應付與歷次核對快照",
++    "roles": [
++      "finance_operator",
++      "finance_checker"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
+   }
+ ]
+diff --git a/api/schema-index.json b/api/schema-index.json
+index 7aba14ae04b0568ca53e38ebd7071d4b9e907c44..5996ea13d4404d8b08052e68cdf4413c4876c330 100644
+--- a/api/schema-index.json
++++ b/api/schema-index.json
+@@ -1,7 +1,7 @@
+ {
+   "openapi_version": "3.1.0",
+   "contract_version": "1.0.0",
+-  "schema_count": 407,
++  "schema_count": 420,
+   "schemas": [
+     "AccessTicket",
+     "AccountingExport",
+@@ -275,6 +275,19 @@
+     "OpportunityCreate",
+     "OpportunityPage",
+     "PackageCreate",
++    "Payable",
++    "PayableAcceptance",
++    "PayableApproved",
++    "PayableClaim",
++    "PayableDraft",
++    "PayableEmpty",
++    "PayableMoney",
++    "PayablePreviousReview",
++    "PayableSubmitted",
++    "PayableTrialPolicy",
++    "PayableVerification",
++    "PayableVerified",
++    "PayableVoucher",
+     "PaymentCallback",
+     "PaymentIntent",
+     "PaymentIntentCreate",
+diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
+index d863f0403d0bd46853189eb5ce2f29e2bda4d000..32956b5e2b9da9f794fe209c9d05697972508baa 100644
+--- a/config/rbac-matrix.csv
++++ b/config/rbac-matrix.csv
+@@ -239,3 +239,8 @@ M07,download_research_artifact,GET,/review-cases/{review_case_id}/research-artif
+ M07,upload_research_version,POST,/review-cases/{review_case_id}/research-versions,analyst,tenant_and_scope,case assignee + version CAS + immutable artifact
+ M07,review_research_workbench_version,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/review,analyst_reviewer|compliance_reviewer,tenant_and_scope,exact revision + effective review role + maker_checker
+ M07,set_research_publication_scope,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope,analyst,tenant_and_scope,case assignee + current reviewed intake revision + Decision scope + version CAS + idempotency
++M14,create_payable,POST,/finance/payables,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + canonical voucher + expected version 0
++M14,verify_payable,POST,/finance/payables/{payable_id}/verification,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + original maker + not approved + voucher and acceptance versions
++M14,submit_payable,POST,/finance/payables/{payable_id}/submission,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + original maker + verified + current originals and trial policy
++M14,approve_payable,POST,/finance/payables/{payable_id}/approval,finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + submitted + distinct from maker and submitter + unchanged originals and trial policy
++M14,get_payable,GET,/finance/payables/{payable_id},finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored snapshot
+diff --git a/events/examples/finance.payable_changed.v1.json b/events/examples/finance.payable_changed.v1.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..f22ed4c574f4f380b28f841502c3a4dbee056674
+--- /dev/null
++++ b/events/examples/finance.payable_changed.v1.json
+@@ -0,0 +1,24 @@
++{
++  "event_id": "67b8e791-b78d-58f9-8808-75b1381c99f8",
++  "event_type": "finance.payable_changed",
++  "schema_version": "1.0.0",
++  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++  "producer": "M14",
++  "aggregate_type": "payable",
++  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
++  "aggregate_version": 1,
++  "sequence_no": 1,
++  "occurred_at": "2026-11-22T00:00:00Z",
++  "emitted_at": "2026-11-22T00:00:00Z",
++  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
++  "causation_id": null,
++  "idempotency_key": "finance.payable_changed:synthetic-1",
++  "classification": "internal",
++  "payload_sha256": "9335f360442768861fc4dc44379bb0f6f8a145da1ce19aaee3e3ecce39a1a271",
++  "payload": {
++    "status": "draft",
++    "voucher_version": 1,
++    "acceptance_version": null,
++    "simulation_only": true
++  }
++}
+diff --git a/events/registry.json b/events/registry.json
+index 062740db8db57e7eaf1853ae7bc6a254d4025238..7c04b39cc31834025785647cfe4a72f8bc865147 100644
+--- a/events/registry.json
++++ b/events/registry.json
+@@ -1050,5 +1050,21 @@
+     "ordering_key": "tenant_id:aggregate_type:aggregate_id",
+     "delivery_semantics": "at_least_once",
+     "dedup_key": "consumer:tenant_id:event_id"
++  },
++  {
++    "event_type": "finance.payable_changed",
++    "schema_version": "1.0.0",
++    "producer": "M14",
++    "consumers": [
++      "M14"
++    ],
++    "aggregate_type": "payable",
++    "classification": "internal",
++    "purpose": "UC-15-C 合成應付待核與月結投影，禁止正式過帳、計獎或出款。",
++    "schema": "schemas/finance.payable_changed.v1.schema.json",
++    "example": "examples/finance.payable_changed.v1.json",
++    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
++    "delivery_semantics": "at_least_once",
++    "dedup_key": "consumer:tenant_id:event_id"
+   }
+ ]
+diff --git a/events/schemas/finance.payable_changed.v1.schema.json b/events/schemas/finance.payable_changed.v1.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fa820c1027650b1d6564380eb71a291bc745302
+--- /dev/null
++++ b/events/schemas/finance.payable_changed.v1.schema.json
+@@ -0,0 +1,167 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://schemas.example.invalid/longgood/finance.payable_changed.v1.schema.json",
++  "title": "finance.payable_changed",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "event_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "event_type": {
++      "const": "finance.payable_changed",
++      "type": "string"
++    },
++    "schema_version": {
++      "const": "1.0.0",
++      "type": "string"
++    },
++    "tenant_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "producer": {
++      "const": "M14",
++      "type": "string"
++    },
++    "aggregate_type": {
++      "const": "payable",
++      "type": "string"
++    },
++    "aggregate_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "aggregate_version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "sequence_no": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "occurred_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "emitted_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "correlation_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "causation_id": {
++      "anyOf": [
++        {
++          "type": "string",
++          "format": "uuid"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
++    "idempotency_key": {
++      "type": "string",
++      "maxLength": 160
++    },
++    "classification": {
++      "const": "internal",
++      "type": "string"
++    },
++    "payload_sha256": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "payload": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "status": {
++          "type": "string",
++          "enum": [
++            "draft",
++            "verified",
++            "submitted",
++            "approved"
++          ]
++        },
++        "voucher_version": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 9223372036854775807
++        },
++        "acceptance_version": {
++          "anyOf": [
++            {
++              "type": "integer",
++              "minimum": 1,
++              "maximum": 9223372036854775807
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "simulation_only": {
++          "type": "boolean",
++          "const": true
++        }
++      },
++      "required": [
++        "status",
++        "voucher_version",
++        "acceptance_version",
++        "simulation_only"
++      ],
++      "if": {
++        "properties": {
++          "status": {
++            "const": "draft"
++          }
++        }
++      },
++      "then": {
++        "properties": {
++          "acceptance_version": {
++            "type": "null"
++          }
++        }
++      },
++      "else": {
++        "properties": {
++          "acceptance_version": {
++            "type": "integer"
++          }
++        }
++      }
++    }
++  },
++  "required": [
++    "event_id",
++    "event_type",
++    "schema_version",
++    "tenant_id",
++    "producer",
++    "aggregate_type",
++    "aggregate_id",
++    "aggregate_version",
++    "sequence_no",
++    "occurred_at",
++    "emitted_at",
++    "correlation_id",
++    "causation_id",
++    "idempotency_key",
++    "classification",
++    "payload_sha256",
++    "payload"
++  ],
++  "description": "UC-15-C 合成應付待核與月結投影，禁止正式過帳、計獎或出款。"
++}
+diff --git a/mocks/fixtures.json b/mocks/fixtures.json
+index dfeebd8589c531cf256ceaddbc8e102620a74a55..2a2f324343129def66cd1beb95cb552c9d14dd4c 100644
+--- a/mocks/fixtures.json
++++ b/mocks/fixtures.json
+@@ -6701,5 +6701,400 @@
+       "entries": [],
+       "allocations": []
+     }
++  },
++  "create_payable": {
++    "module": "M14",
++    "request": {
++      "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++      "voucher_version": 1,
++      "purpose": "synthetic_purpose"
++    },
++    "response_status": 201,
++    "response": {
++      "status": "draft",
++      "version": 1,
++      "voucher": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++        "version": 1,
++        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++        "supplier_version": 1,
++        "gross": {
++          "amount": "100.00",
++          "currency": "TWD"
++        },
++        "untaxed_amount": "100.00",
++        "tax_amount": "0.00",
++        "tax_code": "synthetic_tax_code",
++        "period_start": "2026-11-22",
++        "period_end": "2026-11-22",
++        "expense_category": "synthetic_expense_category",
++        "cost_center": "synthetic_cost_center",
++        "cost_driver": null,
++        "allocation_version": null,
++        "budget_cleared": true,
++        "account_verified": true
++      },
++      "acceptance": null,
++      "policy": null,
++      "submitted_by": null,
++      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
++      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "approved_by": null,
++      "purpose": "synthetic_purpose",
++      "previous_reviews": [],
++      "simulation_only": true,
++      "payment_status": "not_initiated"
++    }
++  },
++  "verify_payable": {
++    "module": "M14",
++    "request": {
++      "voucher_version": 1,
++      "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
++      "acceptance_version": 1
++    },
++    "response_status": 200,
++    "response": {
++      "status": "verified",
++      "version": 2,
++      "voucher": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++        "version": 1,
++        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++        "supplier_version": 1,
++        "gross": {
++          "amount": "100.00",
++          "currency": "TWD"
++        },
++        "untaxed_amount": "100.00",
++        "tax_amount": "0.00",
++        "tax_code": "synthetic_tax_code",
++        "period_start": "2026-11-22",
++        "period_end": "2026-11-22",
++        "expense_category": "synthetic_expense_category",
++        "cost_center": "synthetic_cost_center",
++        "cost_driver": null,
++        "allocation_version": null,
++        "budget_cleared": true,
++        "account_verified": true
++      },
++      "acceptance": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
++        "version": 1,
++        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++        "voucher_version": 1,
++        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++        "accepted": true
++      },
++      "policy": null,
++      "submitted_by": null,
++      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
++      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "approved_by": null,
++      "purpose": "synthetic_purpose",
++      "previous_reviews": [
++        {
++          "status": "draft",
++          "version": 1,
++          "voucher": {
++            "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++            "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++            "version": 1,
++            "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++            "supplier_version": 1,
++            "gross": {
++              "amount": "100.00",
++              "currency": "TWD"
++            },
++            "untaxed_amount": "100.00",
++            "tax_amount": "0.00",
++            "tax_code": "synthetic_tax_code",
++            "period_start": "2026-11-22",
++            "period_end": "2026-11-22",
++            "expense_category": "synthetic_expense_category",
++            "cost_center": "synthetic_cost_center",
++            "cost_driver": null,
++            "allocation_version": null,
++            "budget_cleared": true,
++            "account_verified": true
++          },
++          "acceptance": null,
++          "policy": null,
++          "submitted_by": null
++        }
++      ],
++      "simulation_only": true,
++      "payment_status": "not_initiated"
++    }
++  },
++  "submit_payable": {
++    "module": "M14",
++    "request": {},
++    "response_status": 200,
++    "response": {
++      "status": "submitted",
++      "version": 3,
++      "voucher": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++        "version": 1,
++        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++        "supplier_version": 1,
++        "gross": {
++          "amount": "100.00",
++          "currency": "TWD"
++        },
++        "untaxed_amount": "100.00",
++        "tax_amount": "0.00",
++        "tax_code": "synthetic_tax_code",
++        "period_start": "2026-11-22",
++        "period_end": "2026-11-22",
++        "expense_category": "synthetic_expense_category",
++        "cost_center": "synthetic_cost_center",
++        "cost_driver": null,
++        "allocation_version": null,
++        "budget_cleared": true,
++        "account_verified": true
++      },
++      "acceptance": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
++        "version": 1,
++        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++        "voucher_version": 1,
++        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++        "accepted": true
++      },
++      "policy": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "approval_version": "synthetic_approval_version",
++        "ceiling": {
++          "amount": "100.00",
++          "currency": "TWD"
++        },
++        "tax_version": "synthetic_tax_version",
++        "tax_code": "synthetic_tax_code",
++        "tax_rate": "0"
++      },
++      "submitted_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
++      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "approved_by": null,
++      "purpose": "synthetic_purpose",
++      "previous_reviews": [
++        {
++          "status": "draft",
++          "version": 1,
++          "voucher": {
++            "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++            "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++            "version": 1,
++            "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++            "supplier_version": 1,
++            "gross": {
++              "amount": "100.00",
++              "currency": "TWD"
++            },
++            "untaxed_amount": "100.00",
++            "tax_amount": "0.00",
++            "tax_code": "synthetic_tax_code",
++            "period_start": "2026-11-22",
++            "period_end": "2026-11-22",
++            "expense_category": "synthetic_expense_category",
++            "cost_center": "synthetic_cost_center",
++            "cost_driver": null,
++            "allocation_version": null,
++            "budget_cleared": true,
++            "account_verified": true
++          },
++          "acceptance": null,
++          "policy": null,
++          "submitted_by": null
++        }
++      ],
++      "simulation_only": true,
++      "payment_status": "not_initiated"
++    }
++  },
++  "approve_payable": {
++    "module": "M14",
++    "request": {},
++    "response_status": 200,
++    "response": {
++      "status": "approved",
++      "version": 4,
++      "voucher": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++        "version": 1,
++        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++        "supplier_version": 1,
++        "gross": {
++          "amount": "100.00",
++          "currency": "TWD"
++        },
++        "untaxed_amount": "100.00",
++        "tax_amount": "0.00",
++        "tax_code": "synthetic_tax_code",
++        "period_start": "2026-11-22",
++        "period_end": "2026-11-22",
++        "expense_category": "synthetic_expense_category",
++        "cost_center": "synthetic_cost_center",
++        "cost_driver": null,
++        "allocation_version": null,
++        "budget_cleared": true,
++        "account_verified": true
++      },
++      "acceptance": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
++        "version": 1,
++        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++        "voucher_version": 1,
++        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++        "accepted": true
++      },
++      "policy": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "approval_version": "synthetic_approval_version",
++        "ceiling": {
++          "amount": "100.00",
++          "currency": "TWD"
++        },
++        "tax_version": "synthetic_tax_version",
++        "tax_code": "synthetic_tax_code",
++        "tax_rate": "0"
++      },
++      "submitted_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
++      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "approved_by": "c7c94505-858c-57df-b71d-be66c3fb4604",
++      "purpose": "synthetic_purpose",
++      "previous_reviews": [
++        {
++          "status": "draft",
++          "version": 1,
++          "voucher": {
++            "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++            "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++            "version": 1,
++            "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++            "supplier_version": 1,
++            "gross": {
++              "amount": "100.00",
++              "currency": "TWD"
++            },
++            "untaxed_amount": "100.00",
++            "tax_amount": "0.00",
++            "tax_code": "synthetic_tax_code",
++            "period_start": "2026-11-22",
++            "period_end": "2026-11-22",
++            "expense_category": "synthetic_expense_category",
++            "cost_center": "synthetic_cost_center",
++            "cost_driver": null,
++            "allocation_version": null,
++            "budget_cleared": true,
++            "account_verified": true
++          },
++          "acceptance": null,
++          "policy": null,
++          "submitted_by": null
++        }
++      ],
++      "simulation_only": true,
++      "payment_status": "not_initiated"
++    }
++  },
++  "get_payable": {
++    "module": "M14",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "status": "approved",
++      "version": 4,
++      "voucher": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++        "version": 1,
++        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++        "supplier_version": 1,
++        "gross": {
++          "amount": "100.00",
++          "currency": "TWD"
++        },
++        "untaxed_amount": "100.00",
++        "tax_amount": "0.00",
++        "tax_code": "synthetic_tax_code",
++        "period_start": "2026-11-22",
++        "period_end": "2026-11-22",
++        "expense_category": "synthetic_expense_category",
++        "cost_center": "synthetic_cost_center",
++        "cost_driver": null,
++        "allocation_version": null,
++        "budget_cleared": true,
++        "account_verified": true
++      },
++      "acceptance": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
++        "version": 1,
++        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++        "voucher_version": 1,
++        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++        "accepted": true
++      },
++      "policy": {
++        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++        "approval_version": "synthetic_approval_version",
++        "ceiling": {
++          "amount": "100.00",
++          "currency": "TWD"
++        },
++        "tax_version": "synthetic_tax_version",
++        "tax_code": "synthetic_tax_code",
++        "tax_rate": "0"
++      },
++      "submitted_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
++      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
++      "approved_by": "c7c94505-858c-57df-b71d-be66c3fb4604",
++      "purpose": "synthetic_purpose",
++      "previous_reviews": [
++        {
++          "status": "draft",
++          "version": 1,
++          "voucher": {
++            "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++            "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
++            "version": 1,
++            "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
++            "supplier_version": 1,
++            "gross": {
++              "amount": "100.00",
++              "currency": "TWD"
++            },
++            "untaxed_amount": "100.00",
++            "tax_amount": "0.00",
++            "tax_code": "synthetic_tax_code",
++            "period_start": "2026-11-22",
++            "period_end": "2026-11-22",
++            "expense_category": "synthetic_expense_category",
++            "cost_center": "synthetic_cost_center",
++            "cost_driver": null,
++            "allocation_version": null,
++            "budget_cleared": true,
++            "account_verified": true
++          },
++          "acceptance": null,
++          "policy": null,
++          "submitted_by": null
++        }
++      ],
++      "simulation_only": true,
++      "payment_status": "not_initiated"
++    }
+   }
+ }
+diff --git a/qa/test-catalog.json b/qa/test-catalog.json
+index 2920e197e97bed907fc66699a28e2cb06db3a503..38f4ded956ca80c623f4470b0b77eb13fd2af5e1 100644
+--- a/qa/test-catalog.json
++++ b/qa/test-catalog.json
+@@ -2,7 +2,7 @@
+   "schema_version": "1.0.0",
+   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
+   "scope": "all_fourteen_modules",
+-  "module_case_count": 186,
++  "module_case_count": 211,
+   "end_to_end_case_count": 14,
+   "tests": [
+     {
+@@ -6242,6 +6242,33 @@
+         "同一申辦的簽署、檢核、承接與付款引用",
+         "原權益前後及 LegendFlow 合成回執"
+       ]
++    },
++    {
++      "id": "UAT-UX5-LEDGER-PAYABLE",
++      "requirement_id": "UC-15-C",
++      "task_id": "UX5-LEDGER",
++      "module": "M14",
++      "title": "應付核對與異人核准合成演練",
++      "given": "同租戶原憑證、驗收與試算政策，兩位不同的有效人員",
++      "when": "建立、核對、送核、異人核准及讀回，另驗自核、撤權、跨戶、改版與重播",
++      "expected": "逐版保存狀態、收據、稽核及事件。拒絕不當寫入，缺契約回滾，不啟動付款。",
++      "operation_ids": [
++        "create_payable",
++        "verify_payable",
++        "submit_payable",
++        "approve_payable",
++        "get_payable"
++      ],
++      "tables": [],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "四版請款與同交易證據",
++        "合成隔離、版本、權限與冪等負例"
++      ]
+     }
+   ]
+ }
+diff --git a/scripts/validate_contracts.py b/scripts/validate_contracts.py
+index 396b92d927b92e751fd4f8d93bf35539f827c72a..ef93b50bd59e0f84747e2e5fb3cc11e78199b0aa 100644
+--- a/scripts/validate_contracts.py
++++ b/scripts/validate_contracts.py
+@@ -70,7 +70,17 @@ def main():
+         parameters = [p.get("$ref", "") for p in operation["parameters"]]
+         if op["method"] != "get":
+             require("#/components/parameters/IdempotencyKey" in parameters, "Mutation missing replay protection")
+-        if op["compare_and_set"]:
++        if op["operation_id"] in {"create_payable", "verify_payable", "submit_payable", "approve_payable"}:
++            create = op["operation_id"] == "create_payable"
++            name = "PayableCreateIfMatch" if create else "PayableIfMatch"
++            require(op["compare_and_set"] and f"#/components/parameters/{name}" in parameters, "Payable missing CAS")
++            header = spec["components"]["parameters"][name]
++            require(header["in"] == "header" and header["name"] == "If-Match" and header["required"],
++                    "Payable CAS must be a required If-Match header")
++            version = Draft202012Validator(header["schema"])
++            require(version.is_valid('"0"') == create and version.is_valid('"1"') != create
++                    and not version.is_valid('W/"1"'), "Payable requires a strong, operation-specific version")
++        elif op["compare_and_set"]:
+             require("#/components/parameters/IfMatch" in parameters, "Mutation missing CAS")
+         fixture = fixtures[op["operation_id"]]
+         for side in ("request", "response"):
+diff --git a/tests/modules/payables/test_commands.py b/tests/modules/payables/test_commands.py
+index 8966be4a6311da4cfc7f1ac19b7907feed69a0df..41d00c2c43bd0a329c23a4e6243e47e9bbacfb19 100644
+--- a/tests/modules/payables/test_commands.py
++++ b/tests/modules/payables/test_commands.py
+@@ -1,5 +1,4 @@
+ """Synthetic read projections, real M14 commands, platform store and event checks."""
+-import json
+ from concurrent.futures import ThreadPoolExecutor
+ from copy import deepcopy
+ from dataclasses import replace
+@@ -10,9 +9,9 @@ from uuid import uuid4
+ import pytest
+
+ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+-from longhao_platform.contracts import EventCatalog, PlatformConfig
++from longhao_platform.contracts import PlatformConfig
+ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+-from longhao_platform.types import Command, PlatformError
++from longhao_platform.types import Command, PendingEvent, PlatformError
+ from modules.payables.composition import compose_payables
+ from modules.payables.domain import AGGREGATE, APPROVE, CREATE, EVENT, SUBMIT, VERIFY, payable_id
+ from modules.payables.ports import Acceptance, Money, Originals, TrialPolicy, Voucher
+@@ -23,39 +22,6 @@ CHECKER = PERSONAS_BY_KEY["finance-checker"].principal()
+ TENANT = MAKER.tenant_id
+
+
+-def proposal(tmp_path, *, reject_approval=False):
+-    """Extend a temporary registry only. Keep the entire official M14 envelope validation."""
+-    config = PlatformConfig(environment="test")
+-    path = config.event_registry_path
+-    rows = json.loads(path.read_text())
+-    for row in rows:
+-        row["schema"] = str(path.parent / row["schema"])
+-    schema = json.loads((path.parent / "schemas/finance.revenue_recognized.v1.schema.json").read_text())
+-    schema.pop("$id")
+-    schema["title"] = "finance.payable_changed"
+-    fields = schema["properties"]
+-    fields["event_type"]["const"] = "finance.payable_changed"
+-    fields["aggregate_type"]["const"] = "payable"
+-    statuses = ["draft", "verified", "submitted"]
+-    if not reject_approval:
+-        statuses.append("approved")
+-    fields["payload"] = {
+-        "type": "object", "additionalProperties": False,
+-        "required": ["status", "voucher_version", "acceptance_version", "simulation_only"],
+-        "properties": {
+-            "status": {"enum": statuses}, "voucher_version": {"type": "integer", "minimum": 1},
+-            "acceptance_version": {"type": ["integer", "null"], "minimum": 1},
+-            "simulation_only": {"const": True},
+-        },
+-    }
+-    (tmp_path / "payable.json").write_text(json.dumps(schema))
+-    rows.append(dict(event_type="finance.payable_changed", producer="M14", aggregate_type="payable",
+-                     schema_version="1.0.0", consumers=["M14"], classification="internal", schema="payable.json"))
+-    registry = tmp_path / "registry.json"
+-    registry.write_text(json.dumps(rows))
+-    return replace(config, event_registry_path=registry)
+-
+-
+ class Source:
+     def __init__(self):
+         self.voucher = Voucher(
+@@ -118,9 +84,9 @@ class Case:
+
+
+ @pytest.fixture
+-def case(tmp_path, monkeypatch):
++def case(monkeypatch):
+     monkeypatch.delenv("LONGHAO_SYNTHETIC_PEOPLE_DB", raising=False)
+-    return Case(proposal(tmp_path))
++    return Case(PlatformConfig(environment="test"))
+
+
+ def test_originals_receipts_and_financial_audit(case):
+@@ -295,15 +261,19 @@ def test_two_checkers_compete(case):
+     assert case.counts() == (1, 4, 4, 4)
+
+
+-def test_catalog_failure_rolls_back_command_and_key(tmp_path, monkeypatch):
+-    monkeypatch.delenv("LONGHAO_SYNTHETIC_PEOPLE_DB", raising=False)
+-    case = Case(proposal(tmp_path, reject_approval=True))
++def corrupt_event(name, payload):
++    # Fault injection at the producer boundary. Keep the actual catalog, validator and store.
++    return PendingEvent(name, {**payload, "simulation_only": False})
++
++
++def test_catalog_failure_rolls_back_command_and_key(case, monkeypatch):
+     case.submit()
+     before = case.snapshot()
+-    with pytest.raises(PlatformError, match="EVENT_SCHEMA_VALIDATION_FAILED"):
+-        case.run(APPROVE)
++    with monkeypatch.context() as fault:
++        fault.setattr("modules.payables.service.PendingEvent", corrupt_event)
++        with pytest.raises(PlatformError, match="EVENT_SCHEMA_VALIDATION_FAILED"):
++            case.run(APPROVE)
+     assert case.snapshot() == before
+-    case.store.catalog = EventCatalog.load(proposal(tmp_path).event_registry_path)
+     assert not case.run(APPROVE).replayed
+     assert case.counts() == (1, 4, 4, 4)
+
+diff --git a/tests/modules/payables/test_http.py b/tests/modules/payables/test_http.py
+index 6d1dde85d52e9d412a91513d4fad4f7ba3ec1718..02b7af4e0dfe36183042ca470bee18c7af2fef06 100644
+--- a/tests/modules/payables/test_http.py
++++ b/tests/modules/payables/test_http.py
+@@ -1,18 +1,23 @@
+ """UC-15-C through the platform FastAPI app. No HTTP server, bank or external traffic."""
++import json
+ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import replace
++from pathlib import Path
+ from threading import Barrier
+ from uuid import UUID, uuid4
+
+ import pytest
++import yaml
+ from fastapi.testclient import TestClient
++from jsonschema import Draft202012Validator, FormatChecker
+
+ from longhao_platform.app import PlatformRuntime
+-from longhao_platform.contracts import EventCatalog, PlatformConfig
++from longhao_platform.contracts import PlatformConfig
+ from longhao_platform.http import create_app
+ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+ from modules.payables.composition import compose_payables
+-from test_commands import CHECKER, MAKER, TENANT, Case, proposal
++from modules.payables.domain import AGGREGATE, APPROVE, CREATE, EVENT, SUBMIT, VERIFY
++from test_commands import CHECKER, MAKER, TENANT, Case, corrupt_event
+
+
+ ROOT = "/api/v1/finance/payables"
+@@ -52,8 +57,8 @@ def local(monkeypatch):
+
+
+ @pytest.fixture
+-def case(tmp_path):
+-    return Case(proposal(tmp_path))
++def case():
++    return Case(PlatformConfig(environment="test"))
+
+
+ @pytest.fixture
+@@ -62,7 +67,36 @@ def client(case):
+         yield http
+
+
+-def test_real_router_and_historical_replay(case, client):
++@pytest.fixture(scope="module")
++def spec():
++    return yaml.safe_load((Path(__file__).resolve().parents[3] / "api/openapi.yaml").read_text())
++
++
++def check_wire(spec, reply, uid, operation_id):
++    request = reply.request
++    path = request.url.path.removeprefix("/api/v1").replace(str(uid), "{payable_id}")
++    operation = spec["paths"][path][request.method.lower()]
++    assert operation["operationId"] == operation_id
++
++    def validate(schema, value):
++        validator = Draft202012Validator({**schema, "components": spec["components"]}, format_checker=FormatChecker())
++        validator.validate(value)
++
++    for parameter in operation["parameters"]:
++        if "$ref" in parameter:
++            header = spec["components"]["parameters"][parameter["$ref"].split("/")[-1]]
++            if header["required"]:
++                validate(header["schema"], request.headers[header["name"]])
++    if request.method == "POST":
++        validate(operation["requestBody"]["content"]["application/json"]["schema"], json.loads(request.content))
++    response = operation["responses"][str(reply.status_code)]
++    validate(response["content"]["application/json"]["schema"], reply.json())
++    for name, header in response["headers"].items():
++        value = reply.headers[name]
++        validate(header["schema"], json.loads(value) if name == "Idempotency-Replayed" else value)
++
++
++def test_real_router_and_historical_replay(case, client, spec):
+     replies = []
+     for step, status in enumerate(("draft", "verified", "submitted", "approved")):
+         result = write(client, case, step)
+@@ -73,8 +107,35 @@ def test_real_router_and_historical_replay(case, client):
+         assert result.json()["status"] == status and result.json()["version"] == step+1
+         assert result.json()["payment_status"] == "not_initiated"
+         assert UUID(result.json()["payable_id"]) == case.uid
+-        assert read(client, case).json() == result.json()
+-        replies.append(result.json())
++        version = step + 1
++        actor = CHECKER if step == 3 else MAKER
++        command = (CREATE, VERIFY, SUBMIT, APPROVE)[step]
++        check_wire(spec, result, case.uid, command.removeprefix("m14."))
++        data = result.json()
++        assert data["simulation_only"] is True
++        assert case.counts() == (1, version, version, version)
++        row = case.store.aggregate(TENANT, AGGREGATE, case.uid)
++        assert row.version == version and data == {**row.state, "payable_id": str(case.uid), "version": version}
++        key = f"original-{step}"
++        receipt = case.store._receipts[TENANT, actor.actor_id, command, key].result
++        audit, event = case.store.audits()[-1], case.store.outbox()[-1]
++        assert receipt.aggregate_id == case.uid and receipt.version == version and not receipt.replayed
++        assert receipt.response == data and receipt.event_ids == (event.event_id,)
++        assert (audit.tenant_id, audit.actor_id, audit.action) == (TENANT, actor.actor_id, command)
++        assert (audit.resource_type, audit.resource_id, audit.correlation_id) == (AGGREGATE, case.uid, event.correlation_id)
++        assert (audit.outcome, audit.classification) == ("success", "financial")
++        assert (event.tenant_id, event.aggregate_type, event.aggregate_id) == (TENANT, AGGREGATE, case.uid)
++        assert (event.aggregate_version, event.sequence_no, event.idempotency_key) == (version, version, key + ":1")
++        assert (event.producer, event.event_type, event.schema_version, event.classification) == (
++            "M14", EVENT, "1.0.0", "internal")
++        assert event.payload == {"status": status, "voucher_version": 7, "acceptance_version": 2 if step else None,
++                                 "simulation_only": True}
++        before = case.snapshot()
++        current = read(client, case)
++        check_wire(spec, current, case.uid, "get_payable")
++        assert current.json() == data and current.headers["etag"] == result.headers["etag"]
++        assert case.snapshot() == before
++        replies.append(data)
+     assert case.counts() == (1, 4, 4, 4)
+     before = case.snapshot()
+     case.source.offline = True
+@@ -224,36 +285,42 @@ def test_http_competition(case, client, step, same_key):
+     assert read(client, case).json()["version"] == step+1
+
+
+-def test_central_registry_fails_closed_and_missing_port_stops(tmp_path):
+-    config = PlatformConfig(environment="test")
+-    case = Case(config)
+-    with TestClient(create_app(case.runtime)) as client:
+-        problem(write(client, case, 0), 500, "EVENT_CONTRACT_NOT_REGISTERED")
++@pytest.mark.parametrize("step", range(4))
++def test_missing_contract_rolls_back_and_releases_key(case, client, step, monkeypatch):
++    for prior in range(step):
++        assert write(client, case, prior).is_success
++    before = case.snapshot()
++    with monkeypatch.context() as fault:
++        fault.delitem(case.store.catalog._definitions, EVENT)
++        problem(write(client, case, step), 500, "EVENT_CONTRACT_NOT_REGISTERED")
++    assert case.snapshot() == before
++    if not step:
+         problem(read(client, case), 404, "PAYABLE_NOT_FOUND")
+-        assert case.counts() == (0, 0, 0, 0)
+-        case.store.catalog = EventCatalog.load(proposal(tmp_path).event_registry_path)
+-        assert write(client, case, 0).headers["idempotency-replayed"] == "false"
+-        assert case.counts() == (1, 1, 1, 1)
+-    runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
++    retry = write(client, case, step)
++    assert retry.is_success and retry.headers["idempotency-replayed"] == "false"
++    assert case.counts() == (1, step+1, step+1, step+1)
++
++
++def test_missing_port_stops(case):
++    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
+     compose_payables(runtime, source=None)
+     with TestClient(create_app(runtime)) as client:
+         problem(write(client, case, 0), 503, "PAYABLE_SOURCE_UNAVAILABLE")
+     assert not runtime.store.outbox() and not runtime.store._receipts
+
+
+-def test_approval_schema_rollback_and_original_key_recovery(tmp_path):
+-    case = Case(proposal(tmp_path, reject_approval=True))
+-    with TestClient(create_app(case.runtime)) as client:
+-        for step in range(3):
+-            assert write(client, case, step).is_success
+-        before = case.snapshot()
++def test_approval_schema_rollback_and_original_key_recovery(case, client, monkeypatch):
++    for step in range(3):
++        assert write(client, case, step).is_success
++    before = case.snapshot()
++    with monkeypatch.context() as fault:
++        fault.setattr("modules.payables.service.PendingEvent", corrupt_event)
+         problem(write(client, case, 3), 500, "EVENT_SCHEMA_VALIDATION_FAILED")
+-        assert case.snapshot() == before
+-        assert read(client, case).json()["status"] == "submitted"
+-        case.store.catalog = EventCatalog.load(proposal(tmp_path).event_registry_path)
+-        approved = write(client, case, 3)
+-        assert approved.headers["idempotency-replayed"] == "false" and approved.json()["status"] == "approved"
+-        assert case.counts() == (1, 4, 4, 4)
++    assert case.snapshot() == before
++    assert read(client, case).json()["status"] == "submitted"
++    approved = write(client, case, 3)
++    assert approved.headers["idempotency-replayed"] == "false" and approved.json()["status"] == "approved"
++    assert case.counts() == (1, 4, 4, 4)
+
+
+ def test_default_bootstrap_has_just_one_m14_and_no_payable_route():
+diff --git a/tests/modules/payables/ux5-payable-workbench.test.mjs b/tests/modules/payables/ux5-payable-workbench.test.mjs
+index b454655df37606179334c2c445c13643ce983eba..56ad19fa39e179d36758524662f22ec395ac5a22 100644
+--- a/tests/modules/payables/ux5-payable-workbench.test.mjs
++++ b/tests/modules/payables/ux5-payable-workbench.test.mjs
+@@ -23,18 +23,17 @@ const [bundle] = await require("vite").build({
+ const compiled = {};
+ Function("require", "exports", bundle.output.find(item => item.type === "chunk").code)(require, compiled);
+
+-// No socket. DEV-3 Case installs compose_payables and the isolated event proposal.
++// No socket. DEV-3 Case installs compose_payables with the generated event catalog.
+ // Check the real store around EVERY request, including fixture setup and competing writes.
+ const bridge = String.raw`
+ import json, sys
+ from dataclasses import replace
+-from pathlib import Path
+-from tempfile import TemporaryDirectory
+ from uuid import uuid4, UUID
+ from fastapi.testclient import TestClient
++from longhao_platform.contracts import PlatformConfig
+ from longhao_platform.http import create_app
+ from modules.payables.domain import CREATE, VERIFY, SUBMIT, APPROVE, payable_id
+-from test_commands import Case, Source, proposal, MAKER, CHECKER, TENANT
++from test_commands import Case, Source, MAKER, CHECKER, TENANT
+ from test_http import ROOT, OPERATOR, REVIEWER, write
+
+ def identity(actor):
+@@ -134,14 +133,13 @@ def handle(msg):
+                    headers={**headers,"Authorization":token}), principals[token], headers.get("idempotency-key"), operation,
+                    UUID(msg["path"].removeprefix(ROOT + "/").split("/")[0]))
+
+-with TemporaryDirectory() as tmp:
+-    config = proposal(Path(tmp))
+-    client = None
+-    try:
+-        for line in sys.stdin:
+-            print(json.dumps(handle(json.loads(line))), flush=True)
+-    finally:
+-        if client: client.__exit__(None, None, None)
++config = PlatformConfig(environment="test")
++client = None
++try:
++    for line in sys.stdin:
++        print(json.dumps(handle(json.loads(line))), flush=True)
++finally:
++    if client: client.__exit__(None, None, None)
+ `;
+ const env = { ...process.env, LONGHAO_DECISION_SQLITE_PATH: ":memory:",
+   PYTHONPATH: ["tests/modules/payables", "apps/api/src", "."].join(delimiter) };

@@ -1,8 +1,10 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
-import { idempotencyKey } from "../../shell/runtime";
+import { StatePanel } from "../../shell/states";
+import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
+import { ClarificationDrawer, historyLabel, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
 
-type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
+export type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
 
 interface MatchingRun {
   evaluation_version: number;
@@ -32,7 +34,7 @@ interface Candidate {
   } | null;
 }
 
-interface MatchingView {
+export interface MatchingView {
   version: number;
   evaluation_version: number | null;
   evaluated_at: string | null;
@@ -49,6 +51,8 @@ interface MatchingView {
 }
 
 interface Metrics {
+  cohort: string;
+  as_of: string;
   evaluated_members: number;
   matched_members: number;
   recommended_portfolios: number;
@@ -57,157 +61,463 @@ interface Metrics {
   acceptance_rate: number | null;
 }
 
-const labels: Record<MatchingState, string> = {
-  eligible: "符合資格", needs_review: "需釐清", no_match: "無匹配", excluded: "已排除",
-};
-const reasons: Record<string, string> = {
-  evaluation_pending: "尚未評估",
-  evaluation_stale: "來源已更新，請重新評估",
-  profile_incomplete: "適合度尚未確認或缺少授權的屬性",
-  profile_expired_or_incomplete: "投資屬性已到期或資料不足",
-  suitability_denied: "適合度未通過，停止推薦",
-  source_unavailable: "型錄或固定方案來源暫不可用",
-  ambiguous_listing: "型錄存在衝突版本",
-  listing_unavailable: "型錄未開放新訂閱",
-  risk_snapshot_unavailable: "風險資料不足或已到期",
-  market_restricted: "市場受限制",
-  risk_outside_profile: "超出有效風險範圍",
-  fixed_offer_unavailable: "固定方案或上架版本待確認",
-  qualification_required: "尚未具備方案資格",
-  service_not_assessed: "適合度尚未涵蓋該服務",
-  meets_versioned_rules: "符合目前規則",
-  eligible_listings: "已有符合資格的既有模型組合",
-  clarification_required: "請釐清缺件，補齊後重新評估",
-  no_eligible_listing: "目前沒有可推薦的組合",
-};
 const intervalLabels: Record<string, string> = { year: "年繳", month: "月繳", one_time: "單次" };
-const riskLabels: Record<string, string> = { low: "低", moderate: "中", high: "高", very_high: "很高" };
-const timestamp = (value: string) => new Date(value).toLocaleString("zh-TW");
 const percentage = (value: number | null) => value === null ? "不可計算" : new Intl.NumberFormat("zh-TW", {
   style: "percent", maximumFractionDigits: 1,
 }).format(value);
 
-async function readResponse<T>(response: Response): Promise<T> {
-  const body = await response.json();
-  if (!response.ok) throw { problem: body };
-  return body as T;
+type Action = "evaluate" | "request_clarification";
+type Attempt = {
+  kind: "unknown" | "changed";
+  scope: string;
+  action: Action;
+  key: string;
+  sent: string;
+  version: number;
+  evaluation: number | null;
+  reference?: string;
+  minimumVersion?: number;
+};
+type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
+  | { kind: "loading" | "sending" | "check" }
+  | { kind: "denied"; reference: string }
+  | { kind: "failed"; reference: string; previous?: { at: string; content: string } }
+  | { kind: "ready"; scope: string; view: MatchingView; runLabels: ReadonlyMap<string, string>; at: string; error?: string }
+);
+
+function runKey(run: MatchingRun) {
+  return JSON.stringify([run.evaluation_version, run.evaluated_at, run.rule_version, run.state]);
 }
 
-export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
+// Keep only labels for unchanged summaries in this authorized customer's history.
+function historyLabels(view: MatchingView, scope: string, previous: Page | null) {
+  const prior = previous?.kind === "ready" && previous.scope === scope ? previous.runLabels : undefined;
+  return new Map(view.history.map(run => {
+    const key = runKey(run);
+    return [key, historyLabel(view, run, prior?.get(key))];
+  }));
+}
+
+// Only App knows which identity it used to construct authorizedFetch.
+// A fresh roster can disqualify that identity, never select a replacement.
+async function requestScope(identity: ScreenProps["identity"], endpoint: string, signal: AbortSignal) {
+  const reviewer = "suitability_reviewer";
+  if (!identity?.key || !identity.actor_id || !identity.roles.includes(reviewer)) return null;
+  const matches = (await fetchDevIdentities(signal))?.filter(row => row.key === identity.key);
+  if (matches?.length !== 1) return null;
+  const [actor] = matches;
+  if (!actor || actor.actor_id !== identity.actor_id || actor.actor_type !== identity.actor_type
+    || !actor.roles.includes(reviewer)) return null;
+  return JSON.stringify(["portfolio-matching:v1", identity.actor_id, endpoint]);
+}
+
+// The v1 command contract fixes POST, the /evaluations suffix and the entire
+// single-field JSON body. Never deserialize arbitrary URLs, headers or responses.
+function readAttempt(scope: string): Attempt | undefined {
+  const raw = sessionStorage.getItem(scope);
+  if (raw === null) return;
+  const row: Attempt = JSON.parse(raw);
+  if (row.scope !== scope || !["unknown", "changed"].includes(row.kind)
+    || !["evaluate", "request_clarification"].includes(row.action)
+    || typeof row.key !== "string" || !/^portfolio-matching:[a-f0-9-]{36}$/.test(row.key)
+    || !Number.isSafeInteger(row.version) || row.version < 1
+    || !(row.evaluation === null || Number.isSafeInteger(row.evaluation) && row.evaluation > 0)
+    || typeof row.sent !== "string" || !Number.isFinite(Date.parse(row.sent))
+    || (row.minimumVersion !== undefined && (!Number.isSafeInteger(row.minimumVersion) || row.minimumVersion < row.version))
+    || (row.reference !== undefined && typeof row.reference !== "string")) throw new Error("MATCHING_RECORD");
+  return row;
+}
+
+function replaceAttempt(scope: string, before?: Attempt, after?: Attempt) {
+  if (JSON.stringify(readAttempt(scope)) !== JSON.stringify(before)) throw new Error("MATCHING_CHANGED");
+  if (after) sessionStorage.setItem(scope, JSON.stringify(after));
+  else sessionStorage.removeItem(scope);
+}
+
+function minimumVersion(attempt: Attempt) {
+  return attempt.minimumVersion ?? attempt.version;
+}
+
+// Only authorized current reads advance the floor. Historical views and
+// replay receipts can legitimately be older than the latest workspace.
+function observeCurrent(scope: string, version: number) {
+  const attempt = readAttempt(scope);
+  if (!attempt || version <= minimumVersion(attempt)) return attempt;
+  const updated = { ...attempt, minimumVersion: version };
+  replaceAttempt(scope, attempt, updated);
+  return updated;
+}
+
+function reference(response: Response) {
+  return response.headers.get("X-Correlation-Id") ?? `HTTP ${response.status}`;
+}
+
+function denied(response: Response) {
+  return [401, 403, 404].includes(response.status);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function nullableString(value: unknown) {
+  return value === null || typeof value === "string";
+}
+
+function evaluationState(value: unknown) {
+  return value === "eligible" || value === "needs_review" || value === "no_match";
+}
+
+function validRun(row: unknown): row is MatchingRun {
+  return isRecord(row) && positiveInteger(row.evaluation_version) && evaluationState(row.state)
+    && typeof row.evaluated_at === "string" && typeof row.rule_version === "string";
+}
+
+function validOffer(offer: unknown): offer is Candidate["offer"] {
+  return offer === null || (isRecord(offer) && typeof offer.offer_version === "string"
+    && typeof offer.service_name === "string" && positiveInteger(offer.term_months)
+    && typeof offer.amount === "string" && typeof offer.currency === "string"
+    && (offer.billing_interval === "month" || offer.billing_interval === "year" || offer.billing_interval === "one_time"));
+}
+
+// Evidence quality (including unknown risk codes and incomplete display text)
+// belongs to resultLabel. Only reject malformed projection fields here.
+function validCandidate(row: unknown): row is Candidate {
+  return isRecord(row) && typeof row.portfolio_ref === "string" && positiveInteger(row.listing_version)
+    && typeof row.name === "string" && typeof row.market === "string" && typeof row.risk_level === "string"
+    && typeof row.risk_as_of === "string" && typeof row.description_version === "string"
+    && typeof row.description === "string" && typeof row.reason === "string"
+    && (row.state === "eligible" || row.state === "needs_review" || row.state === "excluded")
+    && validOffer(row.offer);
+}
+
+function validView(data: unknown): data is MatchingView {
+  return isRecord(data) && positiveInteger(data.version) && evaluationState(data.state)
+    && (data.evaluation_version === null || positiveInteger(data.evaluation_version))
+    && nullableString(data.evaluated_at) && nullableString(data.rule_version) && typeof data.reason === "string"
+    && typeof data.declined === "boolean" && nullableString(data.handoff_id)
+    && nullableString(data.profile_version) && nullableString(data.assessment_ref) && nullableString(data.cohort)
+    && typeof data.stale === "boolean" && typeof data.clarification_requested === "boolean"
+    && Array.isArray(data.candidates) && data.candidates.every(validCandidate)
+    && Array.isArray(data.history) && data.history.every(validRun);
+}
+
+async function readView(response: Response): Promise<MatchingView> {
+  const data: unknown = await response.json();
+  if (response.status !== 200 || !validView(data)) throw new Error("INVALID_MATCHING_VIEW");
+  return data;
+}
+
+function summary(view: MatchingView) {
+  return `評估 ${view.evaluation_version ?? "尚未建立"} · ${view.rule_version ?? "尚無規則版"}`;
+}
+
+export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "fetcher"> & {
+  identity?: ScreenProps["identity"];
+}) {
   const [lookup, setLookup] = useState("");
-  const [customerId, setCustomerId] = useState("");
-  const [requestedRun, setRequestedRun] = useState<number | null>(null);
-  const [view, setView] = useState<MatchingView | null>(null);
-  const [metrics, setMetrics] = useState<Metrics | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [mutating, setMutating] = useState(false);
-  const [refresh, setRefresh] = useState(0);
-  const endpoint = customerId ? `/api/v1/customers/${encodeURIComponent(customerId)}/portfolio-matching` : "";
+  const [page, setPage] = useState<Page | null>(null);
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), [fetcher, identity]);
 
-  useEffect(() => {
-    if (!endpoint) return;
-    const controller = new AbortController();
-    const query = requestedRun === null ? "" : `?evaluation_version=${requestedRun}`;
-    setLoading(true);
-    setError(null);
-    setView(null);
-    fetcher(endpoint + query, { signal: controller.signal }).then(readResponse<MatchingView>)
-      .then((data) => { if (!controller.signal.aborted) setView(data); })
-      .catch((failure) => { if (!controller.signal.aborted) setError(describe(failure)); })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => controller.abort();
-  }, [endpoint, fetcher, refresh, requestedRun]);
-
-  const cohort = view?.cohort;
-  useEffect(() => {
-    setMetrics(null);
-    if (!cohort) return;
-    const controller = new AbortController();
-    fetcher(`/api/v1/portfolio-matching/metrics?cohort=${encodeURIComponent(cohort)}`, { signal: controller.signal })
-      .then(readResponse<Metrics>)
-      .then((data) => { if (!controller.signal.aborted) setMetrics(data); })
-      .catch((failure) => { if (!controller.signal.aborted) setError(describe(failure)); });
-    return () => controller.abort();
-  }, [cohort, fetcher, view?.version]);
-
-  function lookupCustomer(event: FormEvent) {
-    event.preventDefault();
-    setRequestedRun(null);
-    setCustomerId(lookup.trim());
-    setRefresh((value) => value + 1);
+  function begin() {
+    active.current?.abort();
+    active.current = new AbortController();
+    return active.current.signal;
   }
 
-  async function command(action: "evaluate" | "request_clarification") {
-    if (!view || !endpoint || mutating || requestedRun !== null) return;
-    setMutating(true);
-    setError(null);
+  const view = page?.kind === "ready" ? page.view : null;
+  // Metrics and the staff view share the same reviewer authorization. A late
+  // refusal belongs only to the view which started that metrics request.
+  const denyView = useCallback((reference: string) => {
+    setPage(current => current?.kind === "ready" && current.view === view
+      ? { kind: "denied", endpoint: current.endpoint, run: current.run, reference } : current);
+  }, [view]);
+  const requestedRun = page?.run ?? null;
+  const attempt = page?.attempt;
+  const status = attempt?.kind === "changed" && view && view.version > attempt.version
+    && view.version >= minimumVersion(attempt) ? "compare" : attempt?.kind;
+  const clarified = attempt?.action === "request_clarification" && view && view.version > attempt.version
+    && view.evaluation_version === attempt.evaluation && view.clarification_requested;
+  const editable = view && requestedRun === null && !attempt;
+  const needsReview = !!view && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
+  const allowed = {
+    evaluate: editable,
+    request_clarification: editable && needsReview && !view.stale
+      && view.evaluation_version !== null && !view.clarification_requested,
+  };
+
+  async function load(endpoint: string, run: number | null = null) {
+    const signal = begin();
+    const target = { endpoint, run,
+      attempt: page?.endpoint === endpoint && page.run === run && attempt?.kind === "changed" ? attempt : undefined };
+    const previous = page?.endpoint !== endpoint || page.run !== run ? undefined
+      : page.kind === "ready" ? { at: page.at, content: `${summary(page.view)} · 舊結果已過期，不可供新申辦` }
+      : page.kind === "failed" ? page.previous : undefined;
+    setPage({ endpoint, run, kind: "loading" });
     try {
-      const response = await fetcher(endpoint + "/evaluations", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "If-Match": `"${view.version}"`,
-          "Idempotency-Key": idempotencyKey("portfolio-matching") },
-        body: JSON.stringify({ action }),
-      });
-      if (response.status === 401 || response.status === 403) setView(null);
-      setView(await readResponse<MatchingView>(response));
-    } catch (failure) {
-      setError(describe(failure));
-    } finally {
-      setMutating(false);
+      const response = await fetcher(endpoint + (run === null ? "" : `?evaluation_version=${run}`), { signal, cache: "no-store" });
+      if (signal.aborted) return;
+      if (denied(response)) {
+        setPage({ endpoint, run, kind: "denied", reference: reference(response) });
+      } else if (!response.ok) {
+        setPage({ ...target, kind: "failed", reference: reference(response), previous });
+      } else {
+        const data = await readView(response);
+        if (signal.aborted) return;
+        if (run !== null && data.evaluation_version !== run) throw new Error("WRONG_MATCHING_RUN");
+        const scope = await requestScope(identity, endpoint, signal);
+        if (signal.aborted) return;
+        if (!scope) {
+          setPage({ endpoint, run, kind: "denied", reference: "MATCHING_IDENTITY" });
+          return;
+        }
+        setPage({ endpoint, run, scope, attempt: run === null ? observeCurrent(scope, data.version) : undefined,
+          kind: "ready", view: data, runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
+      }
+    } catch {
+      if (!signal.aborted) setPage({ ...target, kind: "failed", reference: "MATCHING_READ", previous });
     }
   }
 
+  function lookupCustomer(event: FormEvent) {
+    event.preventDefault();
+    const id = lookup.trim().toLowerCase();
+    if (id) void load(`/api/v1/customers/${encodeURIComponent(id)}/portfolio-matching`);
+  }
+
+  // Ignore a second click from the same render once begin() replaces its signal.
+  const renderedSignal = active.current?.signal;
+  async function command(action: Action, replay?: Attempt) {
+    if (page?.kind !== "ready" || page.run !== null || renderedSignal?.aborted) return;
+    if (replay ? replay !== attempt || replay.kind !== "unknown" : !allowed[action]) return;
+    const { endpoint, view, scope } = page;
+    const signal = begin();
+    let request: Attempt = replay ?? {
+      scope, kind: "unknown", action, key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
+      version: view.version, evaluation: view.evaluation_version,
+    };
+    const target = { endpoint, run: null };
+    setPage({ ...target, kind: "sending" });
+    try {
+      if (replay) {
+        // Replay can execute a never-received request. Require explicit intent
+        // and a fresh authorized read of the original target before that POST.
+        const current = await fetcher(endpoint, { signal, cache: "no-store" });
+        if (signal.aborted) return;
+        if (denied(current)) {
+          setPage({ ...target, kind: "denied", reference: reference(current) });
+          return;
+        }
+        const latest = await readView(current);
+        if (latest.version < minimumVersion(replay)) throw new Error("MATCHING_STALE");
+        request = { ...replay, minimumVersion: latest.version };
+      }
+      const verified = await requestScope(identity, endpoint, signal);
+      if (signal.aborted) return;
+      if (verified !== scope) {
+        setPage({ ...target, kind: "denied", reference: "MATCHING_IDENTITY" });
+        return;
+      }
+      replaceAttempt(scope, replay, request);
+    } catch {
+      if (!signal.aborted) setPage({ ...target, kind: "failed", reference: "MATCHING_RECOVERY" });
+      return;
+    }
+    try {
+      const response = await fetcher(endpoint + "/evaluations", {
+        method: "POST", signal,
+        headers: { "Content-Type": "application/json", "If-Match": `"${request.version}"`,
+          "Idempotency-Key": request.key },
+        body: JSON.stringify({ action: request.action }),
+      });
+      if (signal.aborted) return;
+      if (response.status === 412) {
+        const changed: Attempt = { ...request, kind: "changed", reference: reference(response) };
+        replaceAttempt(scope, request, changed);
+        setPage({ ...target, kind: "check", attempt: changed });
+        return;
+      }
+      if (denied(response)) {
+        if (!replay) {
+          try { replaceAttempt(scope, request); } catch { /* Keep the view denied even if storage is unavailable. */ }
+        }
+        setPage({ ...target, kind: "denied", reference: reference(response) });
+        return;
+      }
+      if (!replay && [400, 409, 422, 428, 429].includes(response.status)) {
+        const problem = await response.json().catch(() => null);
+        if (signal.aborted) return;
+        replaceAttempt(scope, request);
+        setPage({ ...page, error: problem?.code ? describe({ problem }) : `請核對資料後再操作（${reference(response)}）` });
+        return;
+      }
+      if (response.ok) {
+        const data = await readView(response);
+        if (signal.aborted) return;
+        if (data.version < request.version || (replay && !["true", "false"].includes(
+          response.headers.get("Idempotency-Replayed") ?? ""))) throw new Error("MATCHING_RECEIPT");
+        replaceAttempt(scope, request);
+        // A receipt may be older than the currently displayed evaluation.
+        if (replay) await load(endpoint);
+        else setPage({ ...target, scope, kind: "ready", view: data,
+          runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
+        return;
+      }
+    } catch {
+      if (signal.aborted) return;
+      // A dropped response, including an unreadable 200, cannot prove the write failed.
+    }
+    setPage({ ...target, kind: "check", attempt: request });
+  }
+
+  const refresh = () => { if (page) void load(page.endpoint, page.run); };
+  const checking = page?.kind === "check" || page?.kind === "ready";
+  const subject = page?.kind === "ready" ? decodeURIComponent(page.endpoint.split("/")[4] ?? "") : "";
   return <section className="panel" aria-labelledby="matching-title">
     <h3 id="matching-title">投資屬性與模型組合匹配</h3>
     <form className="lookup" onSubmit={lookupCustomer}>
       <label>客戶 ID<input required type="text" value={lookup}
         onChange={(event) => setLookup(event.target.value)} /></label>
-      <button type="submit" disabled={mutating}>查詢</button>
+      <button type="submit">查詢</button>
     </form>
-    <ActionError error={error} />
-    {loading && <p role="status">載入評估中</p>}
-    {endpoint && <button disabled={loading || mutating} onClick={() => setRefresh((value) => value + 1)}>重新整理</button>}
-    {view && <>
-      <h4>{labels[view.state]}</h4>
-      <p role="status">{reasons[view.reason] ?? view.reason}</p>
-      {view.evaluated_at && <p>評估 {view.evaluation_version} · {timestamp(view.evaluated_at)} · {view.rule_version}</p>}
-      {view.assessment_ref && <p>適合度評估 {view.assessment_ref} · Profile 版本 {view.profile_version}</p>}
-      {requestedRun === null && <div className="actions">
-        <button disabled={mutating} onClick={() => void command("evaluate")}>重新評估</button>
-        <button disabled={mutating || view.stale || (view.state !== "needs_review" && !view.candidates.some((row) => row.state === "needs_review"))
-          || !view.evaluation_version
-          || view.clarification_requested} onClick={() => void command("request_clarification")}>請求釐清</button>
-      </div>}
-      {view.clarification_requested && <p>已登記釐清，補齊來源後可重新評估。</p>}
+    {page?.kind === "loading" && <StatePanel kind="loading" title="載入評估中" />}
+    {page?.kind === "sending" && <p role="status">送出中，請勿重送。</p>}
+    {page?.kind === "denied" && <StatePanel kind="denied" title="無權限或找不到評估" reference={page.reference} />}
+    {page?.kind === "failed" && <StatePanel kind="failed" title="暫時無法評估" reference={page.reference}
+      previous={page.previous} retry={refresh} />}
+    {attempt && status === "unknown" && <StatePanel kind="unknown" request={attempt.key}
+      sent={timestamp(attempt.sent)} owner="適合度授權人員" query={checking && !clarified ? refresh : undefined}
+      last={page.kind === "ready" ? timestamp(page.at) : page.kind === "failed" ? "查詢失敗" : "尚未查詢"}
+      guidance={`${attempt.action === "evaluate" ? "重新評估" : "請求釐清"}送出時為版本 ${attempt.version}，請查詢目前評估。`} />}
+    {attempt && status === "changed" && <p role="alert">
+      匹配版本衝突（412），送出版本 {attempt.version}。請重新載入並核對新版。參考代碼 {attempt.reference}
+    </p>}
+    {checking && (status !== "unknown" || clarified) && <button onClick={refresh}>重新整理</button>}
+    {page?.kind === "ready" && view && <>
+      <ActionError error={page.error ?? null} />
+      {attempt && status === "unknown" && <>
+        <p role="status">原客戶 {subject}。
+          {(view.evaluation_version ?? 0) > (attempt.evaluation ?? 0) && "已查到較新的評估。"}
+          目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。</p>
+        <button disabled={view.version < minimumVersion(attempt)}
+          onClick={() => void command(attempt.action, attempt)}>以原鍵重播</button>
+      </>}
+      {attempt && status === "compare" && <StatePanel kind="changed" viewed={String(attempt.version)}
+        current={`${view.version} · 規則版本 ${view.rule_version ?? "尚未取得"}`}
+        differences={<>
+          <p>版本衝突（412）· {attempt.reference}
+            原評估 {attempt.evaluation ?? "尚未建立"} → 評估 {view.evaluation_version ?? "尚未建立"} · {view.clarification_requested ? "已登記釐清" : "未登記釐清"}</p>
+          <button onClick={() => {
+            try {
+              replaceAttempt(page.scope, attempt);
+            } catch {
+              refresh();
+              return;
+            }
+            setPage({ ...page, attempt: undefined });
+          }}>已核對最新版本</button>
+        </>} />}
+      <h4 aria-live="polite">{requestedRun !== null ? "歷史評估 · 唯讀" : view.stale ? "結果已過期"
+        : view.reason === "source_unavailable" ? `暫時無法評估 · ${reasonText(view.reason)}`
+        : view.evaluation_version === null ? "尚未評估"
+        : view.state === "no_match" ? "目前無可提供的合適組合" : resultLabel(view)}</h4>
+      {(view.stale || requestedRun !== null) && <p>此結果不可供新申辦，請先核對目前評估。</p>}
+      {view.evaluation_version !== null && <p>Profile 版本 {view.profile_version ?? "尚未取得"} · 評估 {view.evaluation_version}</p>}
+      {view.clarification_requested && <p role="status">已登記釐清。</p>}
+      <ClarificationDrawer key={`${page.scope}:${requestedRun}:${view.version}`} view={view} subject={subject}
+        historical={requestedRun !== null} needsReview={needsReview} pending={attempt?.kind}>
+        {requestedRun === null && <>
+          <button type="button" className="worklist-reload" disabled={!allowed.evaluate}
+            onClick={() => void command("evaluate")}>重新評估</button>
+          <button type="button" className="worklist-reload" disabled={!allowed.request_clarification}
+            onClick={() => void command("request_clarification")}>請求釐清</button>
+        </>}
+      </ClarificationDrawer>
       {view.candidates.length > 0 && <table>
-        <caption>模型組合比較</caption>
-        <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態／原因</th><th>固定方案</th></tr></thead>
+        <caption>模型組合比較{(view.stale || requestedRun !== null) && "（當時結果，僅供查閱）"}</caption>
+        <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態</th><th>固定方案</th></tr></thead>
         <tbody>{view.candidates.map((row) => <tr key={row.portfolio_ref}>
-          <td><strong>{row.name}</strong><div>{row.description}</div>
-            <small>上架版 {row.listing_version} · 說明版 {row.description_version}</small></td>
-          <td>{row.market}／{riskLabels[row.risk_level] ?? row.risk_level}<div>{timestamp(row.risk_as_of)}</div></td>
-          <td>{labels[row.state]} · {reasons[row.reason] ?? row.reason}</td>
+          <td><strong>{row.name}</strong><div>{row.description}</div></td>
+          <td>{marketRisk(row)}</td>
+          <td>{resultLabel(view, row)}</td>
           <td>{row.offer ? <>{row.offer.service_name}<div>{row.offer.currency} {row.offer.amount} · {
-            intervalLabels[row.offer.billing_interval]}</div><small>{row.offer.term_months} 個月 · {
-            row.offer.offer_version}</small></> : "—"}</td>
+            intervalLabels[row.offer.billing_interval]}</div><small>{row.offer.term_months} 個月</small></> : "—"}</td>
         </tr>)}</tbody>
       </table>}
       {view.history.length > 0 && <div>
         <h4>歷次評估</h4>
-        <button disabled={mutating || requestedRun === null} onClick={() => setRequestedRun(null)}>回目前版本</button>
+        <button disabled={requestedRun === null} onClick={() => void load(page.endpoint)}>回目前版本</button>
         <ul>{view.history.map((run) => <li key={run.evaluation_version}>
-          <button disabled={mutating || requestedRun === run.evaluation_version}
-            onClick={() => setRequestedRun(run.evaluation_version)}>
-            第 {run.evaluation_version} 次 · {labels[run.state]} · {timestamp(run.evaluated_at)}
+          <button disabled={requestedRun === run.evaluation_version}
+            onClick={() => void load(page.endpoint, run.evaluation_version)}>
+            第 {run.evaluation_version} 次 · {page.runLabels.get(runKey(run))} · {timestamp(run.evaluated_at)}
           </button>
         </li>)}</ul>
       </div>}
-      {metrics && <div>
-        <h4>匹配與訂閱 · {cohort}</h4>
-        <p>合資格匹配率 {percentage(metrics.match_rate)}（{metrics.matched_members}／{metrics.evaluated_members}）</p>
-        <p>推薦接受率 {percentage(metrics.acceptance_rate)}（{metrics.subscribed_portfolios}／{metrics.recommended_portfolios}）</p>
-      </div>}
+      {view.cohort && <MatchingMetrics key={`${page.endpoint}:${requestedRun}:${view.version}:${view.cohort}`}
+        fetcher={fetcher} cohort={view.cohort} onDenied={denyView} />}
     </>}
   </section>;
+}
+
+function validMetrics(data: unknown, cohort: string): data is Metrics {
+  if (!isRecord(data) || Object.keys(data).length !== 8 || data.cohort !== cohort
+    || [...cohort].length > 100 || typeof data.as_of !== "string"
+    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(data.as_of)) return false;
+  // Date.parse may normalize invalid calendar days. Compare through whole seconds.
+  const time = Date.parse(data.as_of);
+  if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 19) !== data.as_of.slice(0, 19)) return false;
+  return [data.evaluated_members, data.matched_members, data.recommended_portfolios, data.subscribed_portfolios]
+    .every(value => value === 0 || positiveInteger(value))
+    && [data.match_rate, data.acceptance_rate].every(value =>
+      value === null || (typeof value === "number" && value >= 0 && value <= 1));
+}
+
+function MatchingMetrics({ fetcher, cohort, onDenied }: {
+  fetcher: typeof fetch; cohort: string; onDenied: (reference: string) => void;
+}) {
+  const [result, setResult] = useState<Metrics | { error: string } | null>(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function loadMetrics() {
+      let code = "MATCHING_METRICS";
+      try {
+        const response = await fetcher(`/api/v1/portfolio-matching/metrics?cohort=${encodeURIComponent(cohort)}`,
+          { signal, cache: "no-store" });
+        if (signal.aborted) return;
+        if (response.status === 401 || response.status === 403) {
+          onDenied(reference(response));
+          return;
+        }
+        if (response.status !== 200) {
+          setResult({ error: reference(response) });
+          return;
+        }
+        code = response.headers.get("X-Correlation-Id") ?? code;
+        const data: unknown = await response.json();
+        if (!signal.aborted) setResult(validMetrics(data, cohort) ? data : { error: code });
+      } catch {
+        if (!signal.aborted) setResult({ error: code });
+      }
+    }
+    setResult(null);
+    void loadMetrics();
+    return () => controller.abort();
+  }, [cohort, fetcher, onDenied, retry]);
+  if (!result) return <p role="status">載入匹配統計中…</p>;
+  if ("error" in result) return <StatePanel kind="failed" title="暫時無法取得匹配統計"
+    reference={result.error} retry={() => setRetry(value => value + 1)} />;
+  const metrics = result;
+  return <div>
+    <h4>匹配與訂閱 · {cohort}</h4>
+    <p>合資格匹配率 {percentage(metrics.match_rate)}（{metrics.matched_members}／{metrics.evaluated_members}）</p>
+    <p>推薦接受率 {percentage(metrics.acceptance_rate)}（{metrics.subscribed_portfolios}／{metrics.recommended_portfolios}）</p>
+  </div>;
 }

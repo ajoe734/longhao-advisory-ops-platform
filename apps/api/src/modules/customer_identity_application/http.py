@@ -7,12 +7,15 @@ import re
 from time import perf_counter
 from typing import Any, Callable
 
-from .domain import ActorContext, DomainError, UnauthorizedError, ValidationError, new_id
+from .domain import ActorContext, DependencyUnavailableError, DomainError, UnauthorizedError, ValidationError, new_id, require_uuid
 from .service import CustomerIdentityApplicationService, ServiceResponse
 from .telemetry import M01Telemetry
 
 
 _IF_MATCH_RE = re.compile(r'^"[1-9][0-9]*"$')
+_REGISTRATION_LIST = "list_legendflow_registrations"
+_REGISTRATION_DETAIL = "get_legendflow_registration"
+_REGISTRATION_QUERY = {"state", "customer_id", "has_open_correction", "cursor", "limit"}
 
 
 @dataclass(frozen=True)
@@ -91,7 +94,8 @@ class M01Controller:
             )
             self.telemetry.observe_request(operation_id, exc.code, perf_counter() - started)
             if exc.status == 503:
-                self.telemetry.dependency_failure("identity_provider")
+                dependency = "registration_source" if operation_id in {_REGISTRATION_LIST, _REGISTRATION_DETAIL} else "identity_provider"
+                self.telemetry.dependency_failure(dependency)
             return result
 
     def _dispatch(
@@ -104,6 +108,8 @@ class M01Controller:
         headers: dict[str, str],
         correlation_id: str,
     ) -> ServiceResponse:
+        if operation_id == _REGISTRATION_LIST:
+            return self._list_registrations(context, query, correlation_id)
         key = headers.get("idempotency-key", "")
         version = self._if_match(headers.get("if-match"))
         if operation_id == "create_customer":
@@ -161,13 +167,63 @@ class M01Controller:
             return ServiceResponse(data, etag=f'"{data["customer"]["version"]}"')
         if operation_id == "receive_legendflow_registration":
             return self.service.receive_legendflow_registration(context, body, idempotency_key=key, correlation_id=correlation_id)
-        if operation_id == "get_legendflow_registration":
-            return self.service.get_legendflow_registration(context, path["registration_id"], correlation_id=correlation_id)
+        if operation_id == _REGISTRATION_DETAIL:
+            registration_id = path["registration_id"]
+            try:
+                result = self.service.get_legendflow_registration(
+                    context, registration_id, correlation_id=correlation_id,
+                    include_open_corrections=headers.get("x-include-open-corrections", "").lower() == "true",
+                )
+            except KeyError as exc:
+                # The in-memory reader indexes the latest immutable version.
+                # Only a dangling pointer for this exact read is a source outage.
+                key = exc.args[0] if exc.args else None
+                if not (isinstance(key, tuple) and len(key) == 3
+                        and key[:2] == (context.tenant_id, require_uuid(registration_id, "registration_id"))):
+                    raise
+                raise DependencyUnavailableError("latest registration version is unavailable") from exc
+            row = result.data
+            if (row["tenant_id"] != context.tenant_id or row["id"] != require_uuid(registration_id, "registration_id")
+                    or row["event_version"] != row["version"]):
+                raise DependencyUnavailableError("latest registration version is unavailable")
+            return result
         if operation_id == "request_legendflow_correction":
             return self.service.request_legendflow_correction(
                 context, path["registration_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
             )
         raise ValidationError("unknown operation_id", code="operation_not_found")
+
+    def _list_registrations(
+        self, context: ActorContext, query: dict[str, Any], correlation_id: str,
+    ) -> ServiceResponse:
+        if query.keys() - _REGISTRATION_QUERY:
+            raise ValidationError("unsupported registration query parameter", field_name="query")
+        for name, value in query.items():
+            if not isinstance(value, str):
+                raise ValidationError("expected a single query string value", field_name=name)
+
+        customer_id = query.get("customer_id")
+        if customer_id is not None and not re.fullmatch(
+            r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", customer_id,
+        ):
+            raise ValidationError("customer_id must be a UUID", field_name="customer_id")
+        correction = query.get("has_open_correction")
+        if correction not in (None, "true", "false"):
+            raise ValidationError("expected true or false", field_name="has_open_correction")
+        limit = query.get("limit", "50")
+        if not re.fullmatch(r"[1-9][0-9]{0,2}", limit):
+            raise ValidationError("expected a positive decimal page size", field_name="limit")
+
+        # M01 owns authorization, state values, page bounds and signed cursor validation.
+        return self.service.list_legendflow_registrations(
+            context,
+            state_filter=query.get("state"),
+            customer_id=customer_id,
+            has_open_correction=None if correction is None else correction == "true",
+            cursor=query.get("cursor"),
+            limit=int(limit),
+            correlation_id=correlation_id,
+        )
 
     @staticmethod
     def _if_match(value: str | None) -> int | None:
@@ -214,7 +270,8 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/customers/{customer_id}/consents", "record_consent"),
     ("GET", "/customers/{customer_id}/360", "get_customer_360"),
     ("POST", "/webhooks/legendflow/registrations", "receive_legendflow_registration"),
-    ("GET", "/legendflow/registrations/{registration_id}", "get_legendflow_registration"),
+    ("GET", "/legendflow/registrations", _REGISTRATION_LIST),
+    ("GET", "/legendflow/registrations/{registration_id}", _REGISTRATION_DETAIL),
     ("POST", "/legendflow/registrations/{registration_id}/correction-requests", "request_legendflow_correction"),
 )
 
@@ -254,14 +311,36 @@ def create_fastapi_router(
                     request_body = await request.json()
                 except Exception:  # FastAPI/Starlette raises different decode errors by version.
                     request_body = {}
+            headers = dict(request.headers)
+            query: dict[str, Any] = dict(request.query_params)
+            platform_id = getattr(request.state, "correlation_id", None)
+            if operation_id == _REGISTRATION_LIST:
+                if platform_id:
+                    headers["x-correlation-id"] = platform_id
+                # A plain dict would silently accept the last occurrence of a filter.
+                for name in _REGISTRATION_QUERY & query.keys():
+                    values = request.query_params.getlist(name)
+                    if len(values) > 1:
+                        query[name] = values
+            elif operation_id == _REGISTRATION_DETAIL and platform_id:
+                # Detail reads have their own M01 audit or refusal reference.
+                # Neither the caller nor the platform supplies that ID.
+                headers.pop("x-correlation-id", None)
             result = controller.handle(
                 operation_id,
                 context,
                 body=request_body,
                 path=dict(request.path_params),
-                query=dict(request.query_params),
-                headers=dict(request.headers),
+                query=query,
+                headers=headers,
             )
+            if operation_id == _REGISTRATION_DETAIL and result.status == 503 and platform_id:
+                # A missing original has no successful read audit. Use the
+                # platform's response reference for the retryable problem.
+                return JSONResponse(
+                    {**result.body, "correlation_id": platform_id, "instance": f"urn:longhao:correlation:{platform_id}"},
+                    status_code=result.status, headers={**result.headers, "X-Correlation-Id": platform_id},
+                )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 
         endpoint.__name__ = operation_id

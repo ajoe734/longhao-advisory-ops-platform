@@ -1,0 +1,483 @@
+{
+  "schema": "longhao.ux5.e2e-assessment.v1",
+  "observed_at": "2026-12-15T01:45:00Z",
+  "timezone": "Asia/Taipei",
+  "repository": "ajoe734/longhao-advisory-ops-platform",
+  "pinned_dev_sha": "3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a",
+  "original_design_pr": 123,
+  "original_design_sha": "e6860703a5c3fa1743d0031928b95c8d03653df6",
+  "design_counts": {
+    "use_cases": 21,
+    "named_subflows": 89,
+    "screen_modes": 60,
+    "cross_department_journeys": 7,
+    "common_states": 11,
+    "exception_recovery_descriptions": 199
+  },
+  "no_product_tests_run_by_this_review": true,
+  "exact_baseline_workflow_run_count": 0,
+  "ci_evidence": [
+    {
+      "pr": 121,
+      "run_id": 49302175173,
+      "head_sha": "836e09a0a73a1905e7514714733ab2ebaa9c1b68",
+      "checked_out_merge_sha": "f392d66316cf261a6fcf047cb1bf22e173f4fc5a",
+      "pytest": {
+        "mock": 8,
+        "e2e_python": 40,
+        "qa": 245,
+        "module": 701,
+        "subtests_reported_separately": 77
+      },
+      "browser": false,
+      "conclusion": "success"
+    },
+    {
+      "pr": 125,
+      "run_id": 49429265317,
+      "head_sha": "e0256f46f6159a575adafa611060b76fcec4d1bd",
+      "checked_out_merge_sha": "ea5d9c32829cc81df0984d192b511d15e92adff5",
+      "pytest": {
+        "mock": 8,
+        "e2e_python": 40,
+        "qa": 270,
+        "module": 701,
+        "subtests_reported_separately": 77
+      },
+      "postgres_version": "16.16",
+      "database_assertions": 64,
+      "browser": false,
+      "conclusion": "success"
+    },
+    {
+      "pr": 128,
+      "run_id": 49437445768,
+      "head_sha": "17236ffc8126ff26856f4ab79222c157e2872c85",
+      "checked_out_merge_sha": "d58b0ef9459579214e1a5b3bd98b629a22b766be",
+      "pytest": {
+        "mock": 8,
+        "e2e_python": 40,
+        "qa": 270,
+        "module": 704,
+        "subtests_reported_separately": 77
+      },
+      "browser": false,
+      "conclusion": "success",
+      "post_baseline_delta": true
+    },
+    {
+      "run_id": 48959342957,
+      "head_sha": "a045f27703a0ea344750c08f084488cff3d3870d",
+      "browser_target_sha": "1199ea2fe4b34999b5f16e5467e0e03d48d0850e",
+      "browser": "Google Chrome 158.0.8127.88",
+      "browser_passed": 3,
+      "scope": "historical UI32 audit only",
+      "conclusion": "success"
+    }
+  ],
+  "critical_gaps": [
+    {
+      "id": "E2E-G01",
+      "owner": "UX5-UAT",
+      "finding": "CI does not run Node UI tests or product-browser journey; only admin build and Python suites.",
+      "paths": [
+        ".github/workflows/ci.yml",
+        "apps/admin/package.json"
+      ],
+      "required": "Add reproducible Node and browser jobs for relevant changes, preserved artifacts and actual exit codes; no silent skip as pass."
+    },
+    {
+      "id": "E2E-G02",
+      "owner": "UX5-UAT",
+      "finding": "Existing browser workflow tests fixed historical audit SHA and only triggers on its own workflow/testpaths.",
+      "paths": [
+        ".github/workflows/ux-v4-audit-browser.yml"
+      ],
+      "required": "Create current-candidate and post-merge target-bound UX5 browser evidence; preserve old audit proof as history."
+    },
+    {
+      "id": "E2E-G03",
+      "owner": "UX5-UAT",
+      "finding": "No verified same-product-SHA result ledger for 89 subflows and 60 screen modes.",
+      "paths": [
+        "project/ux-v5-tasks.json",
+        "docs/ux-v5/coverage.md",
+        "qa/ux4-uat.md"
+      ],
+      "required": "Matrix links each original node/exception/screen to test ID and raw evidence, owner, result, block reason, reviewer."
+    },
+    {
+      "id": "E2E-G04",
+      "owner": "UX5-FOUNDATION",
+      "finding": "test:workbench covers Chrome1280/1440 and limited worklist/statefixture, not WindowsEdge1600/all60modes.",
+      "paths": [
+        "apps/admin/tests/workbench.e2e.mjs"
+      ],
+      "required": "Verify all required widths, keyboard focus/error visibility, 11 states where applicable; use true browser flow for affected business actions."
+    },
+    {
+      "id": "E2E-G05",
+      "owner": "UX5-UAT",
+      "finding": "Windows UAT tool proofs are pinned historical C/M and explicit smoke_only/pending, not transferable fullv5acceptance.",
+      "paths": [
+        "tests/e2e/ux4_uat/windows/README.md",
+        "tools/ux4-f20-focus/README.md"
+      ],
+      "required": "New v5 manifest/version binding, independently reviewed fresh receipts; never edit old hashes or label old screenshots new."
+    },
+    {
+      "id": "E2E-G06",
+      "owner": "UX5-KPI",
+      "finding": "Historic same-world scenario explicitly lacks mature upgrade/renewalcohorts and full costinputs.",
+      "paths": [
+        "qa/ux4-uat.md",
+        "qa/test_ux_v4_uat.py"
+      ],
+      "required": "Mature same-source cohort and approved synthetic costpolicy fixtures with independent ledger reconciliation; missing realpolicy remainsTBD."
+    },
+    {
+      "id": "E2E-G07",
+      "owner": "UX5-OPS",
+      "finding": "Some command recovery is only sameAppmemory; PROFILE lacks authoritative notification receipt and MATCH unchangedview cannot prove no commit.",
+      "paths": [
+        "apps/admin/src/features/matching/MatchingScreen.tsx",
+        "apps/admin/src/features/research/ResearchForms.tsx"
+      ],
+      "pr_refs": [
+        127,
+        128,
+        129
+      ],
+      "required": "Persisted original-command recovery endpoint and browserreload/restart/crossrole tests, respecting currentauthorization."
+    },
+    {
+      "id": "E2E-G08",
+      "owner": "UX5-UAT",
+      "finding": "Mock/inmemory/TestClient and64PGassertions do not prove fullapplication durable DB restart/provider integration.",
+      "paths": [
+        ".github/workflows/ci.yml",
+        "qa/ux4-uat.md"
+      ],
+      "required": "Label persistence/provider mode; run targeted app+durable DB and restart/concurrency scenarios; provider sandbox separately pinned to externalversion."
+    }
+  ],
+  "existing_test_inventory": [
+    {
+      "path": "qa/test_ux_v4_profile.py",
+      "sha": "b872ad17dcf1e3b582fbca23c8dd83ea6ec557d1",
+      "tests": [
+        "test_customer_360_joins_all_required_safe_summary_sections_and_rejects_general_or_cross_customer_reads",
+        "test_customer_360_honors_each_published_purpose_bound_staff_reader",
+        "test_legendflow_registration_replay_distinguishes_all_exception_states_and_returns_correction_without_overwriting_original_answers",
+        "test_verified_legendflow_ingress_creates_one_customer_replays_safely_and_routes_contact_duplicates_to_human_review"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_catalog.py",
+      "sha": "8dd7036d77b0ea8b29601f172539f57bcb40ee30",
+      "tests": [
+        "test_catalog_full_http_review_history_and_pause_flow",
+        "test_catalog_quarantines_unverified_or_unattributed_model_snapshots",
+        "test_active_listing_stop_never_restores_an_older_approval",
+        "test_signed_source_order_and_utc_snapshot_ranges",
+        "test_catalog_feature_registers_its_style_entrypoint"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_matching.py",
+      "sha": "16ad71eb464e46e4945d128d4e17bb0efd444938",
+      "tests": [
+        "test_comparison_is_deterministic_and_member_projection_is_minimal",
+        "test_display_is_rechecked_before_reads_replays_and_handoff",
+        "test_staff_and_member_actions_commit_one_correlated_event_per_receipt",
+        "test_automatic_refresh_rollback_and_competing_retries",
+        "test_handoff_uses_fixed_prices_and_counts_confirmed_subscription_separately",
+        "test_decline_survives_updates_and_authoritative_suitability_denial_blocks_selection"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_subscriptions.py",
+      "sha": "a6db5beafa4ea1ae1c5ac9286144a139fd2cf29c",
+      "tests": [
+        "test_fixed_catalog_and_checkout_use_actual_m01",
+        "test_model_signal_payment_and_receipt",
+        "test_reject_upgrade",
+        "test_disabled_and_other_tenant"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_decision.py",
+      "sha": "db594f0852d08ad9b0266d992298c2d805dc1d64",
+      "tests": [
+        "test_verified_intake_and_dedup",
+        "test_already_accepted_member_replay_preserves_original_receipt_after_entitlement_change",
+        "test_conflicting_hash_quarantines_only_changed_content_and_requires_supervisor",
+        "test_member_binding_missing_and_mismatch_are_isolated_and_recoverable",
+        "test_reject_unverifiable_source_content",
+        "test_inbox_case_controls_member_scope_authorization_and_return_reopen",
+        "test_model_reuses_formal_research_and_member_creates_separate_supplement",
+        "test_failed_review_delivery_retries_original_m05_receipt",
+        "test_supervisor_assigns_member_case_to_eligible_analyst_and_opens_real_m06_conversation",
+        "test_member_binding_version_change_blocks_further_handoff",
+        "test_sqlite_restart_preserves_case_receipts_quarantine_role_history_audit_and_outbox",
+        "test_default_development_sqlite_path_survives_restart_without_environment_override"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_research.py",
+      "sha": "d3226cf11fd1dd3a3cad8a46b92a1fad0521649e",
+      "tests": [
+        "test_frame05_reads_the_actual_decision_handoff",
+        "test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle",
+        "test_frame05_download_edit_compare_and_independent_reviews",
+        "test_asset_and_review_abac_self_review_and_source_isolation",
+        "test_revising_existing_signed_version_keeps_original_signature_and_publication"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_member_research.py",
+      "sha": "20ff2b56b17957374b45ccdb60385e1dd6321781",
+      "tests": [
+        "test_assigned_member_revision_and_tenant",
+        "test_member_rechecks_authority_and_evidence_before_replay",
+        "test_direct_m07_reads_require_member_assignment_and_current_binding",
+        "test_direct_commands_and_owned_history",
+        "test_member_signing_rechecks_before_provider_and_receipt"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_delivery.py",
+      "sha": "eb6cc8382538e081a37a377660fb84d39e02fa5b",
+      "tests": [
+        "test_one_verified_publication_two_independent_deliveries",
+        "test_decision_subscriber_cut_and_exclusive_owner"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_member_portfolio.py",
+      "sha": "f75d7172697194bf002556881e8a4fdfdfbaf98d",
+      "tests": [
+        "test_member_binding_rechecks_owner_agent_authorization_profile_and_entitlement",
+        "test_private_decisions_and_member_execution_evidence_are_distinct",
+        "test_standard_or_unpaid_contract_cannot_open_portfolio",
+        "test_owner_can_discover_and_withdraw_without_service_reads"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_crm.py",
+      "sha": "6cd3f4f124f26c2d859b0a1eec8b7edb16bafa21",
+      "tests": [
+        "test_source_scopes_consent_and_duplicate_fair_assignment",
+        "test_public_api_restart_preserves_source_history_and_rejects_duplicate_replay",
+        "test_rule_simulation_independent_approval_and_historic_cohorts",
+        "test_failed_upgrade_preserves_original_contract_and_entitlement",
+        "test_verified_conversion_uses_the_fixed_offer_and_existing_m10_m12_path",
+        "test_standard_upgrade_renewal_and_annual_review_apply_separate_source_rules",
+        "test_revoked_consent_blocks_outreach_on_existing_assignment"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_service.py",
+      "sha": "bf99db88a2f90d2534451e33fd4882d67ccf74bc",
+      "tests": [
+        "test_dual_queue_keeps_contract_and_contact_consent_bound",
+        "test_qualified_analyst_and_published_standard_member_fulfillment",
+        "test_complaint_opener_cannot_assign_self_or_close_before_independent_review",
+        "test_cross_channel_replay_and_customer_safe_response_receipt"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_finance.py",
+      "sha": "fc1be168c416733e416a0fb5dde8f1b147100104",
+      "tests": [
+        "test_uc15_original_receivable_bank_fees_and_close",
+        "test_uc15_settlement_control_totals_and_reviewed_link",
+        "test_uc16_earned_refund_reaches_original_commission_once",
+        "test_uc16_full_unearned_refund_removes_payment_condition",
+        "test_uc15_16_catalog_contains_new_operations",
+        "test_uc16_refund_draft_has_a_normal_workspace_route"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_aml.py",
+      "sha": "49be95422c222efaf61b58444614feef494d4be7",
+      "tests": [
+        "test_clean_then_match_return_and_clear_through_role_handoff",
+        "test_explicit_screening_exceptions_start_restricted_review",
+        "test_finance_referral_uses_only_confirmed_original_transaction"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_compliance.py",
+      "sha": "9ca4dfb2d050c4f643c05a448ced12be8fc46bca",
+      "tests": [
+        "test_material_lifecycle_and_source_evidence",
+        "test_authorization_tenant_pagination_and_evidence_classification",
+        "test_policy_versions_and_fail_closed_service_gates",
+        "test_without_synthetic_providers_keeps_gate_locked",
+        "test_compliance_admin_entry_and_uat_catalog",
+        "test_company_authority_rejects_unverified_or_stale_receipts",
+        "test_default_synthetic_runtime_denies_actual_new_service_display_and_signup",
+        "test_subscription_entitlement_entry_requires_company_approval",
+        "test_shared_gate_at_candidate_catalog_public_entry",
+        "test_shared_gate_at_candidate_member_requires_explicit_authority",
+        "test_shared_gate_at_candidate_member_read_and_setup_entries"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_people.py",
+      "sha": "2984b63fd845eecf52b1cabced567abbcde58a89",
+      "tests": [
+        "test_staff_lifecycle_maker_checker_access_review_and_evidence_are_traceable",
+        "test_eligibility_expires_between_real_signature_request_and_callback",
+        "test_trade_conflict_recusal_and_reassignment_change_actual_signer",
+        "test_scoped_delegation_cannot_outlive_grant_or_apply_to_other_reports",
+        "test_foreign_tenant_cannot_start_signing_or_submit_verified_callback",
+        "test_people_configuration_remains_closed_without_synthetic_adapters",
+        "test_periodic_review_expiry_cas_and_idempotent_replies",
+        "test_m07_baseline_role_needs_all_three_approved_people_records",
+        "test_people_full_runtime_restart_preserves_approval_work_and_immutable_receipts",
+        "test_demo_signing_provisions_eligibility_through_independent_commands"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_audit.py",
+      "sha": "4d9448ab1866901f21a5bbc4364dbea91833f6b9",
+      "tests": [
+        "test_plan_sample_to_report_and_independent_recheck",
+        "test_source_within_exact_scope_period_and_no_aml_bypass",
+        "test_audit_isolation_and_readiness",
+        "test_audit_without_synthetic_provider_is_unavailable",
+        "test_audit_uat_mapping_and_admin_entry"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_recovery.py",
+      "sha": "60569d2e3c6d7b6ecba8cd2e9a55a147a7530d53",
+      "tests": [
+        "test_unknown_signature_looks_up_single_authorized_original_and_waits_for_verified_callback",
+        "test_signature_receipt_stays_with_original_when_callbacks_share_a_trace",
+        "test_member_research_grant_revoked_during_lookup",
+        "test_member_signature_query_handoff_and_callback",
+        "test_member_signature_rechecks_binding_grants_and_transfer",
+        "test_member_signature_unknown_metric_rechecks_reviewer_grant",
+        "test_delivery_query_uses_original_provider_key_and_never_requeues_or_resends",
+        "test_refund_timeout_queries_same_key_without_resubmitting_and_accounts_once",
+        "test_empty_queues_and_unauthorized_principals",
+        "test_definitive_delivery_rejection_is_failed_even_if_next_lookup_is_unknown",
+        "test_signature_transfer_takes_effect_during_lookup",
+        "test_recovery_rechecks_original_permission_after_transfer"
+      ]
+    },
+    {
+      "path": "qa/test_ux_v4_analytics.py",
+      "sha": "6756238ad8bd46baa8730c47bc71bc660262ae09",
+      "tests": [
+        "test_all_thirteen_have_period_formula_source_version_and_authorized_reference",
+        "test_grouped_cohorts_and_duration_keep_unmatched_or_pending_separate",
+        "test_three_service_chains_conserve_one_replayed_shared_research_cost",
+        "test_metric_access_is_limited_by_actor_and_tenant",
+        "test_uses_real_m14_batches_and_refund_evidence_without_guessing_costs",
+        "test_live_delivery_denominator_and_incomplete_crm_support_are_real",
+        "test_live_m09_delivered_receipt_counts_once_and_can_be_traced",
+        "test_source_identity_and_period_control_three_chain_totals",
+        "test_m10_generation_uses_assigned_cohort_and_maturity_cutoff",
+        "test_audit_pack_must_be_sealed_and_assigned",
+        "test_unknown_repeated_lookup_counts_one_episode",
+        "test_module_three_chain_postings_reconcile_to_one_cost_statement",
+        "test_matching_receipt_and_cutoff",
+        "test_decision_kpis_require_signed_publication",
+        "test_fulfillment_is_evidence_without_inventing_labor_rate",
+        "test_renewal_requires_expiry_and_not_just_assignment",
+        "test_recovery_callback_is_required_for_unknown_duration"
+      ]
+    },
+    {
+      "path": "tests/e2e/ux4_uat/test_bound_receipts.py",
+      "sha": "bcdff043e2f237de601150ae4a4e28c9b3d2902f",
+      "tests": [
+        "test_bound_intake",
+        "test_three_services_same_world"
+      ]
+    },
+    {
+      "path": "tests/e2e/ux4_uat/test_decision_receipts.py",
+      "sha": "6d96d35e2d028132e60962164f514d7703ed6de1",
+      "tests": [
+        "test_decision_to_individual_receipts"
+      ]
+    }
+  ],
+  "evidence_contract": {
+    "identity": [
+      "run_id",
+      "task_id",
+      "use_case",
+      "subflow_id",
+      "scenario_id",
+      "design_node_ids",
+      "screen_mode_ids"
+    ],
+    "versions": [
+      "design_original_sha",
+      "design_export_sha",
+      "base_sha",
+      "candidate_sha",
+      "reviewed_sha",
+      "merge_sha",
+      "tested_product_sha",
+      "test_harness_sha",
+      "fixture_version"
+    ],
+    "environment": [
+      "OS",
+      "browser_name",
+      "browser_version",
+      "viewport",
+      "locale",
+      "timezone",
+      "provider_mode",
+      "persistence_mode",
+      "dependency_versions"
+    ],
+    "trace": [
+      "actor_role",
+      "purpose_scope",
+      "tenant_alias",
+      "customer_alias",
+      "original_entity_ids",
+      "request_key_hash",
+      "expected_version",
+      "before_state",
+      "after_state",
+      "provider_effect_counts",
+      "audit_outbox_counts",
+      "ledger_control_totals"
+    ],
+    "artifacts": [
+      "command",
+      "actual_exit_code",
+      "result",
+      "skip_or_block_reason",
+      "redacted_trace_url",
+      "screenshot_urls",
+      "artifact_sha256",
+      "independent_review_ref"
+    ],
+    "allowed_result": [
+      "PASS",
+      "FAIL",
+      "BLOCKED",
+      "NOT_RUN",
+      "NOT_APPLICABLE_WITH_REASON"
+    ],
+    "rules": [
+      "PASS requires observableassertions andrawproof; screenshotonlyisnotbusinesspass.",
+      "TestClient/DOM/fakeprovider must belabeled andcannotbe promotedtobrowser/providerpass.",
+      "Postmerge acceptance tested_product_sha=recordedoperational_acceptance_sha; keep toolsha separate.",
+      "No PII/secrets/rawAML; syntheticdataonly, privacyreviewbeforeartifactpublication.",
+      "No overwrite of historical receipts; unique run ID perattempt.",
+      "Full UX5acceptance requires noFAIL/NOT_RUN/BLOCKED forinscopeproductcases; externalreadiness tracked separately withproductiongates closed."
+    ]
+  }
+}

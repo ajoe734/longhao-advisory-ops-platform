@@ -4,6 +4,7 @@ export type Instrument = { market: string; instrument_code: string; instrument_t
 export type Artifact = { id: string; filename: string; sha256: string; media_type: string; size_bytes: number };
 export type Revision = {
   id: string; version: number; version_number: number; state: string; created_at: string; author_id: string;
+  adoption?: { risks: string; audience: string; confirmed_at: string; digest: string };
   change_summary: string | null; publication_scope_pending: boolean; report_content_sha256: string;
   bundle_manifest_sha256: string; artifact: Artifact | null;
   decision_scope: {
@@ -17,7 +18,16 @@ export type Revision = {
     disposition: Disposition | null; note: string | null; checklist_result_asset_id: string;
   }>;
 };
+export type Adoption = {
+  source_digest: string; title: string; instrument: Instrument; signal_text: string; risks: string; audience: string;
+  source_confirmed: boolean; recommendation_confirmed: boolean; risks_confirmed: boolean; audience_confirmed: boolean;
+};
 export type Workspace = {
+  adoption_blocker?: string;
+  adoption?: {
+    digest: string; artifact: { version: string; external_id: string }; available_at: string; created_at: string;
+    license: string; attachments: Array<{ id: string; preview: string; ref: { external_id: string; checksum_sha256: string } }>;
+  };
   review_case_id: string; candidate_id: string; assignee_id: string | null;
   source_ref: { system: string; external_id: string; checksum_sha256?: string }; source_artifact: Artifact | null;
   decision: {
@@ -53,7 +63,8 @@ export type PublicationScope = {
 export type Snapshot = { value: Workspace; etag: string };
 
 export class ResearchProblem extends Error {
-  constructor(public readonly status: number, detail: string, public readonly correlationId?: string) { super(detail); }
+  constructor(public readonly status: number, detail: string, public readonly correlationId?: string,
+    public readonly code?: string) { super(detail); }
 }
 
 export class ResearchApi {
@@ -75,6 +86,10 @@ export class ResearchApi {
     return response.blob();
   }
 
+  adopt(body: Adoption, etag: string, key: string) {
+    return this.command("/research-versions/adopt-source", body, etag, key);
+  }
+
   upload(body: Upload, etag: string, key: string) {
     return this.command("/research-versions", body, etag, key);
   }
@@ -87,7 +102,7 @@ export class ResearchApi {
     return this.command(`/research-versions/${encodeURIComponent(id)}/publication-scope`, body, etag, key);
   }
 
-  private async command(path: string, body: Upload | Review | PublicationScope, etag: string, key: string) {
+  private async command(path: string, body: Adoption | Upload | Review | PublicationScope, etag: string, key: string) {
     return this.snapshot(await this.fetcher(this.path + path, {
       method: "POST", headers: { "Content-Type": "application/json", "If-Match": etag, "Idempotency-Key": key },
       body: JSON.stringify(body),
@@ -101,7 +116,10 @@ export class ResearchApi {
 
   private async check(response: Response): Promise<void> {
     if (response.ok) return;
-    const problem = await response.json().catch(() => ({})) as { detail?: string; correlation_id?: string };
-    throw new ResearchProblem(response.status, problem.detail ?? "暫時無法取得研究資料。", problem.correlation_id);
+    const problem = await response.json().catch(() => null) as {
+      detail?: string; correlation_id?: string; code?: string;
+    } | null;
+    throw new ResearchProblem(response.status, problem?.detail ?? "暫時無法取得研究資料。",
+      problem?.correlation_id, problem?.code);
   }
 }

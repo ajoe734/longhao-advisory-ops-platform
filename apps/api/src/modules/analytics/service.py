@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Callable, TypeVar
 
@@ -10,12 +11,14 @@ from longhao_platform.types import PlatformError, Principal
 
 from .domain import (
     BY_ID, CHAINS, DEFINITIONS, ECON_ROLES, EVIDENCE_ROLES, SCENARIOS, ZERO,
-    CostInput, Dataset, Facts, Period, Sample, decimal_wire, utc_now, wire,
+    CostInput, Dataset, Evidence, Facts, LedgerRow, Period, Sample, decimal_wire, utc_now, wire,
 )
 
 VERSION = "ux4-kpi-v2"
 KINDS = ("receivable", "collected", "settled", "psp_fee", "prepaid", "recognized", "refunded", "commission_paid")
 CATEGORIES = ("shared_research", "ai", "data", "labor", "fulfilment")
+SOURCE_EVIDENCE_GAP = "樣本缺少截止前有效來源證據，待核對。"
+LEDGER_EVIDENCE_GAP = "財務紀錄缺少截止前有效來源證據，相關金額不可計算。"
 T = TypeVar("T")
 
 
@@ -31,19 +34,72 @@ def unique(rows: tuple[T, ...], identity: Callable[[T], object]) -> tuple[list[T
     return list(found.values()), conflict
 
 
-def period_costs(inputs, period):
-    # Import row IDs can change on replay. A document revision with different
-    # economics must be reconciled before any of its allocations can be used.
-    scoped = tuple(row for row in inputs if period.contains(row.at))
-    rows, conflict = unique(scoped, lambda row: row.id)
-    documents = {}
+def _source_key(ref: Evidence) -> tuple[str, str, str] | None:
+    if not isinstance(ref, Evidence):
+        return None
+    key = (ref.module, ref.resource, ref.id)
+    return key if all(isinstance(field, str) and field.strip() for field in key) else None
+
+
+def _valid_revision(ref: Evidence, period: Period) -> bool:
+    return (isinstance(ref.version, str) and bool(ref.version.strip())
+            and isinstance(ref.at, datetime) and ref.at.utcoffset() is not None and ref.at <= period.as_of)
+
+
+def _period_ledger(
+    rows: tuple[LedgerRow, ...], period: Period,
+) -> tuple[list[LedgerRow], dict[str, set[str]], bool, bool]:
+    # Business time selects the period. Check every version before collapsing
+    # replays, even when a conflicting row would otherwise hide a late source.
+    by_id = {}
+    conflicting_ids = set()
+    documents = defaultdict(list)
     for row in rows:
-        ref = row.evidence
-        key = (ref.module, ref.resource, ref.id)
+        if not period.contains(row.at):
+            continue
+        key = (row.kind, row.id)
+        if by_id.setdefault(key, row) != row:
+            conflicting_ids.add(key)
+        # A settlement can support both the net payment and its fee.
+        documents[row.kind, _source_key(row.evidence)].append(row)
+
+    ledger = []
+    blocked = defaultdict(set)
+    conflict = missing = False
+    for (_, source), versions in documents.items():
+        first = versions[0]
+        unproven = source is None or any(not _valid_revision(row.evidence, period) for row in versions)
+        # An import can assign a new row ID to the same source document.
+        changed = source is not None and any(replace(row, id=first.id) != first for row in versions[1:])
+        disputed = changed or any((row.kind, row.id) in conflicting_ids for row in versions)
+        if unproven or disputed:
+            missing |= unproven
+            conflict |= disputed
+            for row in versions:
+                blocked[row.kind].update((row.chain,) if row.chain in CHAINS else CHAINS)
+        else:
+            ledger.append(first)
+    return ledger, blocked, conflict, missing
+
+
+def period_costs(inputs: tuple[CostInput, ...], period: Period) -> tuple[list[CostInput], str | None]:
+    """Validate every in-period import before allowing any allocation."""
+    by_id = {}
+    documents = {}
+    conflict = False
+    for row in inputs:
+        if not period.contains(row.at):
+            continue
+        key = _source_key(row.evidence)
+        if key is None or not _valid_revision(row.evidence, period):
+            return [], "成本紀錄缺少截止前有效來源證據，無法分攤。"
+        # A new import ID may replay a document, but cannot change its contents.
         original = documents.setdefault(key, row)
-        if original != replace(row, id=original.id) or ref.at > period.as_of:
+        if by_id.setdefault(row.id, row) != row or original != replace(row, id=original.id):
             conflict = True
-    return list(documents.values()), conflict
+    if conflict:
+        return [], "同一來源識別碼出現不同金額或歸屬，待對帳。"
+    return list(documents.values()), None
 
 
 def allocate(cost: CostInput) -> dict[str, Decimal]:
@@ -80,6 +136,12 @@ def summarize(rows: list[Sample], gaps: tuple[str, ...]) -> dict:
     return {"state": state, "value": decimal_wire(amount / count) if count else None,
             "numerator": decimal_wire(amount) if count else None, "denominator": decimal_wire(count),
             "observations": len(rows), "pending": pending, "gaps": [] if count else ["該期間沒有可用分母。"]}
+
+
+def _valid_sample_evidence(sample: Sample, period: Period) -> bool:
+    return isinstance(sample.evidence, (tuple, list)) and bool(sample.evidence) and all(
+        _source_key(ref) is not None and _valid_revision(ref, period) for ref in sample.evidence
+    )
 
 
 class AnalyticsService:
@@ -128,7 +190,7 @@ class AnalyticsService:
         entries = [{
             "id": row.id, "at": wire(row.at), "numerator": decimal_wire(row.numerator),
             "denominator": decimal_wire(row.denominator), "group": row.group, "state": row.state,
-            "sources": [ref.view(principal.roles) for ref in row.evidence if ref.at <= period.as_of],
+            "sources": [ref.view(principal.roles) for ref in row.evidence],
         } for row in rows[offset:offset + limit]]
         return {**envelope, "metric": metric_id, "source_version": data.version,
                 "records": entries, "gaps": list(gaps), "total": len(rows),
@@ -137,11 +199,15 @@ class AnalyticsService:
     def economics(self, principal: Principal, start, end, mode, as_of) -> dict:
         facts, period, envelope = self._context(principal, ECON_ROLES, start, end, mode, as_of)
         inputs = facts.economy(str(principal.tenant_id), period)
-        ledger, ledger_conflict = unique(tuple(row for row in inputs.ledger if period.contains(row.at)), lambda row: (row.kind, row.id))
-        costs, cost_conflict = period_costs(inputs.costs, period)
+        ledger, blocked, ledger_conflict, evidence_gap = _period_ledger(inputs.ledger, period)
+        costs, cost_gap = period_costs(inputs.costs, period)
         gaps = list(inputs.gaps)
-        if ledger_conflict or cost_conflict:
-            gaps.append("同一來源識別碼出現不同金額或歸屬，待對帳。")
+        if ledger_conflict:
+            gaps.append("同一來源識別碼出現不同財務紀錄，待對帳。")
+        if cost_gap:
+            gaps.append(cost_gap)
+        if evidence_gap:
+            gaps.append(LEDGER_EVIDENCE_GAP)
         currency_set = {row.currency for row in ledger} | {row.currency for row in costs}
         currency = next(iter(currency_set)) if len(currency_set) == 1 else None
         if len(currency_set) > 1:
@@ -151,34 +217,40 @@ class AnalyticsService:
         if any(row.chain not in CHAINS for row in ledger):
             gaps.append("部分財務紀錄缺少服務鏈歸屬。")
         allocations = []
-        if not cost_conflict:
-            for cost in costs:
-                try:
-                    if cost.category not in CATEGORIES:
-                        raise ValueError("invalid category")
-                    allocations.append((cost, allocate(cost)))
-                except ValueError:
-                    gaps.append("成本金額或分攤動因不完整。")
+        for cost in costs:
+            try:
+                if cost.category not in CATEGORIES:
+                    raise ValueError("invalid category")
+                allocations.append((cost, allocate(cost)))
+            except ValueError:
+                gaps.append("成本金額或分攤動因不完整。")
         all_categories = {cost.category for cost, _ in allocations}
         if not set(CATEGORIES) <= all_categories:
             gaps.append("五類必要成本尚未完整歸集。")
-        missing_income = set(CHAINS) - {row.chain for row in ledger if row.kind == "recognized"}
+        income_chains = {row.chain for row in ledger if row.kind == "recognized"}
+        missing_income = set(CHAINS) - income_chains
         if missing_income or "recognized" not in inputs.complete_ledger_kinds:
             gaps.append("三條服務鏈須各有收入認列證據，零收入也需明確記錄。")
         complete = not gaps and currency is not None and "recognized" in inputs.complete_ledger_kinds
-        currency_ok = currency is not None and not ledger_conflict
+        # A chain with no postings cannot supply a zero. Other posted income is
+        # still verifiable unless an in-period document was rejected.
+        available = set(inputs.complete_ledger_kinds).difference(blocked)
+        if not income_chains:
+            available.discard("recognized")
         consolidated = {
             kind: decimal_wire(sum((row.amount for row in ledger if row.kind == kind), ZERO))
-            if currency_ok and kind in inputs.complete_ledger_kinds else None for kind in KINDS
+            if currency is not None and kind in available else None
+            for kind in KINDS
         }
+        blocked["recognized"].update(missing_income)
         chains = []
         for chain in CHAINS:
             own = [row for row in ledger if row.chain == chain]
-            attributable = currency_ok and (not any(row.chain is None for row in ledger) or bool(own))
+            attributable = currency is not None and (not any(row.chain is None for row in ledger) or bool(own))
             flows = {
                 kind: decimal_wire(sum((row.amount for row in own if row.kind == kind), ZERO))
                 if attributable and kind in inputs.complete_ledger_kinds
-                and not (kind == "recognized" and chain in missing_income) and not any(
+                and chain not in blocked.get(kind, ()) and not any(
                     row.chain is None and row.kind == kind for row in ledger
                 ) else None for kind in KINDS
             }
@@ -204,7 +276,7 @@ class AnalyticsService:
                 "cost_totals": cost_totals, "total_cost": decimal_wire(total_cost),
                 "contribution": decimal_wire(contribution),
                 "entries": [{"kind": row.kind, "chain": row.chain, "amount": decimal_wire(row.amount),
-                             "currency": row.currency, "source": row.evidence.view(principal.roles)} for row in ledger] if not ledger_conflict else [],
+                             "currency": row.currency, "source": row.evidence.view(principal.roles)} for row in ledger],
                 "allocations": [{"category": cost.category, "source_cost": decimal_wire(cost.amount), "currency": cost.currency,
                                  "shares": [{"chain": chain, "amount": decimal_wire(amount), "weight": dict(cost.weights)[chain]}
                                             for chain, amount in shares.items()],
@@ -225,11 +297,20 @@ class AnalyticsService:
     @staticmethod
     def _read(facts, principal, definition, period):
         data = facts.metric(str(principal.tenant_id), definition.id, period, principal)
-        rows, conflict = unique(tuple(row for row in data.samples if period.contains(row.at)), lambda row: row.id)
-        gaps = data.gaps
+        scoped = tuple(row for row in data.samples if period.contains(row.at))
+        rows, conflict = unique(scoped, lambda row: row.id)
+        # Check every in-period version before suppressing an incomplete cohort.
+        issues = []
+        if not isinstance(data.version, str) or not data.version.strip():
+            # Records require a string. Keep the version absent without inventing one.
+            data = replace(data, version="")
+            issues.append("資料集缺少來源版本，待核對。")
         if conflict:
-            gaps += ("同一來源識別碼有不同樣本，待核對。",)
-            rows = []
-        if definition.grouped and any(not row.group for row in rows):
-            return data, [], (*gaps, "來源、方案、版本或成熟分層欄位不完整。")
-        return data, rows, gaps
+            issues.append("同一來源識別碼有不同樣本，待核對。")
+        if any(not _valid_sample_evidence(row, period) for row in scoped):
+            issues.append(SOURCE_EVIDENCE_GAP)
+        if definition.grouped and any(not row.group for row in scoped):
+            issues.append("來源、方案、版本或成熟分層欄位不完整。")
+        if issues:
+            return data, [], tuple(dict.fromkeys((*data.gaps, *issues)))
+        return data, rows, data.gaps

@@ -21,6 +21,7 @@ from .domain import (
     Payment,
     ReconciliationItem,
     Refund,
+    RefundIntent,
     RevenueRecognition,
     RevenueRun,
     ServiceSchedule,
@@ -59,6 +60,7 @@ class StoreState:
     revenue_recognitions: dict[tuple[str, str], RevenueRecognition] = field(default_factory=dict)
     recognition_key_index: dict[tuple[str, str], str] = field(default_factory=dict)
     refunds: dict[tuple[str, str], Refund] = field(default_factory=dict)
+    refund_intents: dict[tuple[str, str], RefundIntent] = field(default_factory=dict)
     refund_idempotency_index: dict[tuple[str, str], str] = field(default_factory=dict)
     journals: dict[tuple[str, str], Journal] = field(default_factory=dict)
     journal_number_index: dict[tuple[str, str], str] = field(default_factory=dict)

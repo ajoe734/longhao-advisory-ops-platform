@@ -1,7 +1,8 @@
-"""Recovery endpoints operate on server-resolved originals in the synthetic world."""
+"""Recovery endpoints operate on server-resolved originals."""
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, replace
 from typing import Literal
 from uuid import UUID
 
@@ -9,14 +10,22 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from longhao_platform.app import Authenticator
 from longhao_platform.synthetic_world import SyntheticWorld
-from longhao_platform.types import PlatformError, Request as PlatformRequest
+from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
+from .composition import compose_recovery
+from .privacy_http import create_privacy_router
+from .security_incident_http import create_security_incident_router
 from .service import RecoveryWorkbench
-from .sources import READ_ROLES, RecoverySources
+from .sources import READ_ROLES
+from .vendor_http import create_vendor_router
 
 
-RECOVERY_PATH = "/operations/recovery"
+# The platform middleware excludes this entire namespace from synthetic worker
+# ticks. All four workbenches must be safe even on a denied or replayed POST.
+RECOVERY_PATH = "/operations"
+PROVIDER_RECOVERY_PATH = f"{RECOVERY_PATH}/recovery"
 STATUSES = frozenset({"waiting", "unknown", "failed", "succeeded", "closed"})
 
 
@@ -49,14 +58,40 @@ def _action_headers(request: Request) -> tuple[int, str]:
     return int(match[1:-1]), key
 
 
-def create_router(runtime, world: SyntheticWorld) -> APIRouter:
-    router = APIRouter(prefix=RECOVERY_PATH, tags=["M14"])
-    workbench = getattr(runtime, "_recovery_workbench", None)
-    if workbench is None:
-        workbench = RecoveryWorkbench(runtime, RecoverySources(world))
-        # A second FastAPI app can be composed around the same test runtime.
-        # Reuse its registered command handler and persisted recovery aggregate.
-        setattr(runtime, "_recovery_workbench", workbench)
+@dataclass(frozen=True, slots=True)
+class _GovernanceIssuer:
+    issuer: Authenticator
+
+    def authenticate(self, request: PlatformRequest) -> Principal:
+        if "x-tenant-id" in request.headers:
+            raise PlatformError(400, "UNTRUSTED_TENANT_HEADER")
+        credential = request.headers.get("authorization")
+        if not credential or "," in credential:
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+        try:
+            actor = self.issuer.authenticate(replace(request, headers={"authorization": credential}))
+        except Exception:
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED") from None
+        if type(actor) is not Principal:
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+        return actor
+
+
+def create_router(runtime, world: SyntheticWorld | None) -> APIRouter:
+    services = compose_recovery(runtime, world)
+    # Each child already owns its absolute /operations/... prefix.
+    router = APIRouter()
+    if services.workbench is not None:
+        router.include_router(_provider_router(runtime, services.workbench))
+    issuer = runtime.authenticator if world is not None else _GovernanceIssuer(runtime.authenticator)
+    router.include_router(create_security_incident_router(issuer, services.incidents))
+    router.include_router(create_privacy_router(issuer, services.privacy))
+    router.include_router(create_vendor_router(issuer, services.vendors))
+    return router
+
+
+def _provider_router(runtime, workbench: RecoveryWorkbench) -> APIRouter:
+    router = APIRouter(prefix=PROVIDER_RECOVERY_PATH, tags=["M14"])
 
     def principal(request: Request):
         return runtime.authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))

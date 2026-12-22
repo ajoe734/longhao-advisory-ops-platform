@@ -7,6 +7,7 @@ from longhao_platform.contracts import EventCatalog
 from longhao_platform.types import PlatformError
 from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION, ServiceCapabilityGate
 from modules.kyc_suitability.domain import AuditEvent, OutboxEvent, new_id, utc_now, wire_time
+from modules.kyc_suitability.repository import Repository
 
 from .domain import MatchingInputs
 from .rules import RULE_VERSION, Decision, evaluate
@@ -71,7 +72,7 @@ class Workspace:
 
 class MatchingService:
     def __init__(
-        self, repository, sources: MatchingInputs, *, service_capabilities: ServiceCapabilityGate,
+        self, repository: Repository, sources: MatchingInputs, *, service_capabilities: ServiceCapabilityGate,
         catalog: EventCatalog, clock=utc_now,
     ):
         self.repository = repository
@@ -97,7 +98,7 @@ class MatchingService:
         inputs = self.sources.read(*subject) if member else self._inputs(subject)
         if not inputs.exists:
             return self._pending(member)
-        workspace = self.repository.read(lambda state: state.matching_workspaces.get(subject))
+        workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
         if workspace is None:
             if run_version is not None:
                 raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
@@ -164,7 +165,7 @@ class MatchingService:
             return None
         subject = (tenant_id, customer_id)
         inputs = self.sources.read(*subject)
-        workspace = self.repository.read(lambda state: state.matching_workspaces.get(subject))
+        workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
         if not inputs.exists or workspace is None or workspace.pending_handoff != handoff_id or workspace.declined:
             return None
         handoff = workspace.handoffs[handoff_id]
@@ -172,11 +173,14 @@ class MatchingService:
             return None
         return handoff.to_subscription_input(customer_id)
 
-    def refresh_tracked(self, assessed_subjects=()):
+    def refresh_tracked(self, assessed_subjects=(), *, tenant_id=None):
         """Handle completed assessments, material changes and expiry without operator override."""
-        subjects = self.repository.read(lambda state: set(state.matching_workspaces))
+        store = self.repository.for_tenant(tenant_id)
+        subjects = store.read(lambda state: set(state.matching_workspaces))
         for subject in sorted(subjects | set(assessed_subjects)):
-            current = self.repository.read(lambda state: state.matching_workspaces.get(subject))
+            if tenant_id is not None and subject[0] != tenant_id:
+                raise PlatformError(403, "MATCHING_TENANT_MISMATCH")
+            current = store.read(lambda state: state.matching_workspaces.get(subject))
             inputs = self.sources.read(*subject)
             if current is None and not inputs.exists:
                 continue
@@ -192,12 +196,12 @@ class MatchingService:
                 if self._update(subject[0], workspace, evaluate(observed, now), now):
                     self._record(state, subject, workspace, "worker", _SYSTEM_ACTOR_ID, "refresh", new_id(), now)
 
-            self.repository.atomic(update)
+            store.atomic(update)
 
     def metrics(self, tenant_id, cohort=None):
         now = self.clock()
         cohort = cohort or f"{now:%Y-%m}/{RULE_VERSION}"
-        workspaces = self.repository.read(lambda state: {
+        workspaces = self.repository.for_tenant(tenant_id).read(lambda state: {
             customer: workspace for (tenant, customer), workspace in state.matching_workspaces.items() if tenant == tenant_id
         })
         evaluated, matched, recommended, subscribed = set(), set(), set(), set()
@@ -252,7 +256,7 @@ class MatchingService:
             workspace.receipts[receipt] = (payload, response)
             return response, False
 
-        return self.repository.atomic(run)
+        return self.repository.for_tenant(subject[0]).atomic(run)
 
     def _record(self, state, subject, workspace, mode, actor_id, action, correlation_id, now):
         """Record one accepted command or material automatic re-evaluation in the caller's transaction."""

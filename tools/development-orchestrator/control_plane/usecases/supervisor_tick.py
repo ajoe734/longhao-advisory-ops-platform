@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from typing import Any, Callable
 
@@ -67,7 +68,6 @@ class SupervisorTickPorts:
     prune_unmatched_provider_pauses: Callable[..., bool]
     prune_failure_streaks: Callable[[dict[str, Any], dict[str, Any]], bool]
     refresh_chair_review_state: Callable[..., bool]
-    reconcile_optional_automation: Callable[..., bool]
     ensure_planning_baton_dispatch: Callable[..., bool]
     queue_chair_review: Callable[..., bool]
     break_full_deadlock: Callable[..., bool]
@@ -79,8 +79,41 @@ class SupervisorTickPorts:
     log_runtime_summary: Callable[..., None]
 
 
-def build_tick_plan(focus_mode: str) -> TickPlan:
+# This is the release controller's safety ceiling, not the requested lease duration.
+MAX_INTAKE_LEASE_SECONDS = 300
+
+
+def release_intake_active(state: dict[str, Any], pid: int, heartbeat: str) -> bool:
+    """A lease suppresses new admissions only, and belongs to exactly one running supervisor."""
+    maintenance = state.get("maintenance")
+    lease = maintenance.get("release_intake") if isinstance(maintenance, dict) else None
+    live = state.get("supervisor") or {}
+    if not isinstance(lease, dict) or not isinstance(live, dict):
+        return False
+    if (type(lease.get("pid")) is not int or lease["pid"] != pid or live.get("pid") != pid
+            or not isinstance(lease.get("started_at"), str) or not lease["started_at"]
+            or lease["started_at"] != live.get("started_at")
+            or not isinstance(lease.get("marker"), str) or not lease["marker"].strip()):
+        return False
+    issued, expires, deadline = (lease.get(k) for k in ("issued", "expires", "deadline"))
+    if not all(type(t) is int for t in (issued, expires, deadline)):
+        return False
+    try:
+        stamp = datetime.fromisoformat(heartbeat.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            return False
+        current = stamp.timestamp()
+    except (AttributeError, ValueError, TypeError, OverflowError, OSError):
+        return False
+    return (issued <= current < expires <= deadline
+            and expires - issued <= MAX_INTAKE_LEASE_SECONDS)
+
+
+def build_tick_plan(focus_mode: str, *, draining: bool = False) -> TickPlan:
     mode = "planning" if str(focus_mode).strip().lower() == "planning" else "execution"
+    if draining:
+        # Reconciliation polls existing workers, including suspended approvals.
+        return TickPlan(focus_mode=mode, phases=(TickPhase.RECONCILE, TickPhase.FINALIZE))
     mode_phase = TickPhase.PLANNING if mode == "planning" else TickPhase.EXECUTION
     return TickPlan(
         focus_mode=mode,
@@ -104,6 +137,7 @@ class SupervisorTickRunner:
     ) -> TickResult:
         heartbeat_at = self.ports.utc_now()
         state = self.ports.load_runtime_state(config)
+        draining = release_intake_active(state, self.ports.current_pid(), heartbeat_at)
         reaped_children = self.ports.reap_finished_children()
         changed = self.ports.maintain_disk_guard(config, state)
         disk_guard_record = dict(state.get("disk_guard", {}) or {})
@@ -131,34 +165,29 @@ class SupervisorTickRunner:
         self.ports.notify("WATCHDOG=1")
         self._stamp(state, focus_mode, heartbeat_at)
         provider_report = self.ports.load_provider_report(config)
-        changed = bool(
-            self.ports.expire_provider_pauses(config, state, provider_report)
-        ) or changed
         if self.ports.prune_stale_approvals(config):
             changed = True
 
-        if options.watch:
+        if options.watch and not draining:
             changed = self.ports.run_scan(
                 config,
                 state,
                 replay=options.replay,
-                provider_capabilities=provider_report,
             ) or changed
             state = self.ports.load_runtime_state(config)
             if disk_guard_record:
                 state["disk_guard"] = disk_guard_record
             self._stamp(state, focus_mode, heartbeat_at)
-            changed = bool(
-                self.ports.expire_provider_pauses(config, state, provider_report)
-            ) or changed
+
+        # Apply expiry once to the state that will actually be dispatched.
+        changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
 
         status = self.ports.load_status(config)
-        focus_mode = self.ports.desired_focus_mode(status)
         changed, status = self._reconcile(
-            config, state, status, provider_report, changed
+            config, state, status, provider_report, changed, draining=draining
         )
         focus_mode = self.ports.desired_focus_mode(status)
-        plan = build_tick_plan(focus_mode)
+        plan = build_tick_plan(focus_mode, draining=draining)
         for phase in plan.phases[1:]:
             if phase == TickPhase.PLANNING:
                 changed = self.ports.ensure_planning_baton_dispatch(
@@ -171,9 +200,9 @@ class SupervisorTickRunner:
             elif phase == TickPhase.DELIVERY:
                 changed = self._deliver(config, state, provider_report, changed)
             elif phase == TickPhase.FINALIZE:
-                changed, status = self._finalize(
-                    config, state, status, provider_report, changed
-                )
+                status = self.ports.load_status(config)
+                changed = self._reconcile_queue(config, state, status, provider_report, changed)
+                changed = self.ports.sync_github_bus(config, state) or changed
 
         self.ports.trim_worker_history(
             state, int(config.get("supervisor", {}).get("max_worker_history", 200))
@@ -246,22 +275,13 @@ class SupervisorTickRunner:
         status: dict[str, Any],
         provider_report: dict[str, Any],
         changed: bool,
+        *,
+        draining: bool,
     ) -> tuple[bool, dict[str, Any]]:
         changed = self.ports.poll_workers(config, state, provider_report) or changed
         changed = self.ports.cleanup_inactive_worker_worktrees(config, state) or changed
-        changed = self.ports.reconcile_queue_records(config, state) or changed
-        changed = self.ports.prune_event_queue(config, state) or changed
-        changed = self.ports.prune_completed_dispatch_pauses(
-            state, status, config=config, provider_report=provider_report
-        ) or changed
-        changed = self.ports.prune_unmatched_provider_pauses(
-            config, config, state, provider_report
-        ) or changed
-        changed = self.ports.prune_failure_streaks(state, status) or changed
+        changed = self._reconcile_queue(config, state, status, provider_report, changed)
         changed = self.ports.refresh_chair_review_state(
-            config, state, provider_report
-        ) or changed
-        changed = self.ports.reconcile_optional_automation(
             config, state, provider_report
         ) or changed
         return changed, self.ports.load_status(config)
@@ -277,7 +297,9 @@ class SupervisorTickRunner:
         changed = self.ports.queue_chair_review(
             config, state, status, provider_report
         ) or changed
-        changed = self.ports.break_full_deadlock(config, state, status) or changed
+        changed = self.ports.break_full_deadlock(
+            config, state, status, provider_report=provider_report
+        ) or changed
         changed = self.ports.dispatch_ready_tasks(
             config, state, provider_report
         ) or changed
@@ -293,15 +315,14 @@ class SupervisorTickRunner:
         changed = self.ports.process_queue(config, state, provider_report) or changed
         return self.ports.poll_workers(config, state, provider_report) or changed
 
-    def _finalize(
+    def _reconcile_queue(
         self,
         config: dict[str, Any],
         state: dict[str, Any],
         status: dict[str, Any],
         provider_report: dict[str, Any],
         changed: bool,
-    ) -> tuple[bool, dict[str, Any]]:
-        status = self.ports.load_status(config)
+    ) -> bool:
         changed = self.ports.reconcile_queue_records(config, state) or changed
         changed = self.ports.prune_event_queue(config, state) or changed
         changed = self.ports.prune_completed_dispatch_pauses(
@@ -311,5 +332,4 @@ class SupervisorTickRunner:
             config, config, state, provider_report
         ) or changed
         changed = self.ports.prune_failure_streaks(state, status) or changed
-        changed = self.ports.sync_github_bus(config, state) or changed
-        return changed, status
+        return changed

@@ -45,11 +45,13 @@ from .domain import (
 from .ports import (
     ChannelProofPort,
     ChannelSendPort,
+    CommonReportGrant,
     EntitlementPort,
     IntegrationKeyPort,
     PublicationPort,
     PublicationRecipientPort,
     ReportAccessPort,
+    ReportEligibility,
 )
 from .repository import InMemoryRepository, StoreState
 
@@ -70,6 +72,11 @@ class ServiceResponse:
     status: int = 200
     etag: str | None = None
     idempotency_replayed: bool = False
+
+
+@dataclass(kw_only=True)
+class _ReportAccessAudit(AuditEvent):
+    eligibility: ReportEligibility
 
 
 @dataclass
@@ -147,7 +154,8 @@ class LegendflowDeliveryService:
     ) -> None:
         if len(hmac_key) < 32:
             raise ValueError("M09 HMAC key must contain at least 32 bytes")
-        adapters = (repository, publications, recipients, entitlements, report_access, channel_proof, channel_send, integration_keys)
+        adapters = (repository, publications, publications.report_eligibility, recipients, entitlements,
+                    report_access, channel_proof, channel_send, integration_keys)
         if environment == "production" and any(getattr(adapter, "is_fake", False) for adapter in adapters):
             raise RuntimeError("fake M09 adapters are forbidden in production")
         self.repository = repository
@@ -217,51 +225,99 @@ class LegendflowDeliveryService:
     def request_member_report_access(
         self, context: ActorContext, report_version_id: str, *, correlation_id: str | None = None
     ) -> ServiceResponse:
-        self._require_member(context)
         report_version_id = require_uuid(report_version_id, "report_version_id")
         correlation_id = self._correlation(correlation_id)
-        now = self._clock()
+        action = "request_member_report_access"
 
         def query(state: StoreState) -> ServiceResponse:
-            # ``atomic()`` discards the whole working copy when the callback
-            # raises, so a denial/failure audit row must never be appended on
-            # the same path that then raises; it is written by a dedicated
-            # follow-up transaction in the except block below instead.
-            if (context.tenant_id, report_version_id) in state.revoked_signatures:
-                raise ForbiddenError("report access policy denied the request", code="report_access_signature_revoked")
-            eligible = any(
-                state.publications[(tenant, message.publication_id)].state == "published"
-                and report_version_id in state.publications[(tenant, message.publication_id)].report_version_ids
-                and self._currently_entitled(message, context.tenant_id, now)
-                for (tenant, _), message in state.deliveries.items()
-                if tenant == context.tenant_id
-                and message.customer_id == context.customer_id
-                and message.status not in {"suppressed", "expired"} and message.expires_at > now
-                and (tenant, message.publication_id) in state.publications
-            )
-            if not eligible:
+            self._require_member(context)
+            now = self._clock()
+            evidence = self._report_eligibility(state, context, report_version_id, now)
+            if evidence is None:
                 raise ForbiddenError("report access policy denied the request", code="report_access_not_entitled")
-            grant = self.report_access.sign(context.tenant_id, report_version_id, context.customer_id)
-            audit_access_id = new_id()
-            self._audit(state, context, "request_member_report_access", "delivery", None, None, correlation_id, "succeeded", None, audit_access_id)
-            return ServiceResponse(
-                {
-                    "report_version_id": report_version_id,
-                    "download_url": grant.download_url,
-                    "expires_at": wire_time(now + timedelta(seconds=_REPORT_ACCESS_TTL_SECONDS)),
-                    "content_sha256": grant.content_sha256,
-                    "audit_access_id": audit_access_id,
-                }
+            expires_at = min(now + timedelta(seconds=_REPORT_ACCESS_TTL_SECONDS),
+                             evidence.valid_until, evidence.entitlement.valid_until)
+            if expires_at <= self._clock():
+                raise ForbiddenError("report access policy denied the request", code="report_access_not_entitled")
+            grant = self.report_access.sign(
+                context.tenant_id, report_version_id, evidence.entitlement.customer_id,
+                expected_sha256=evidence.content_sha256, expires_at=expires_at,
             )
+            if grant.content_sha256 != evidence.content_sha256:
+                raise DependencyUnavailableError("report store is not available", code="report_store_unavailable")
+            audit = _ReportAccessAudit(
+                id=new_id(), tenant_id=context.tenant_id, actor_id=context.actor_id, purpose=context.purpose,
+                action=action, aggregate_type="report_version", aggregate_id=report_version_id, aggregate_version=None,
+                correlation_id=correlation_id, result="succeeded", reason_code=None, recorded_at=now, eligibility=evidence,
+            )
+            state.audit_events.append(audit)
+            return ServiceResponse({
+                "report_version_id": report_version_id,
+                "download_url": grant.download_url,
+                "expires_at": wire_time(expires_at),
+                "content_sha256": grant.content_sha256,
+                "audit_access_id": audit.id,
+            })
 
         try:
             return self.repository.atomic(query)
-        except ForbiddenError as exc:
-            self._audit_failure(context, "request_member_report_access", correlation_id, exc.code, result="denied")
+        except (ForbiddenError, DependencyUnavailableError) as exc:
+            # atomic() rolls back on raise. Commit the refusal in its own transaction.
+            result = "denied" if isinstance(exc, ForbiddenError) else "failed"
+            self.repository.atomic(lambda state: self._audit(
+                state, context, action, "report_version", report_version_id, None, correlation_id, result, exc.code,
+            ))
             raise
-        except DependencyUnavailableError as exc:
-            self._audit_failure(context, "request_member_report_access", correlation_id, exc.code)
-            raise
+
+    def _report_eligibility(
+        self, state: StoreState, context: ActorContext, report_version_id: str, now: datetime,
+    ) -> ReportEligibility | None:
+        tenant = context.tenant_id
+        if (tenant, report_version_id) in state.revoked_signatures:
+            return None
+        try:
+            evidence = self.publications.report_eligibility.resolve(context, report_version_id, now)
+            if not isinstance(evidence, ReportEligibility):
+                return None
+            right = evidence.entitlement
+            if ((evidence.tenant_id, evidence.actor_id, right.customer_id, evidence.report_version_id)
+                    != (tenant, context.actor_id, context.customer_id, report_version_id)):
+                return None
+            if evidence.scope == "member":
+                if evidence.owner_customer_id != context.customer_id:
+                    return None
+            elif evidence.scope not in {"research", "model"} or evidence.owner_customer_id is not None:
+                return None
+            grant = evidence.common_grant
+            if grant is None:
+                if evidence.feature_code not in evidence.service_codes:
+                    return None
+            elif (not isinstance(grant, CommonReportGrant) or evidence.scope not in {"research", "model"}
+                    or not grant.eligible_feature(evidence.feature_code)
+                    or not grant.covers(tenant, report_version_id, evidence.signature_id, evidence.policy_sha256,
+                                        evidence.content_sha256, now)
+                    or evidence.valid_until > grant.valid_until):
+                return None
+            if (not isinstance(evidence.service_codes, tuple) or not evidence.service_codes or not evidence.feature_code
+                    or right.state != "active" or right.valid_until <= now or evidence.valid_until <= now
+                    or not right.entitlement_id or not right.decision_id or evidence.entitlement_version < 1
+                    or not evidence.contract_id or not evidence.publication_id or not evidence.signature_id
+                    or not re.fullmatch(r"[0-9a-f]{64}", evidence.policy_sha256)
+                    or not re.fullmatch(r"[0-9a-f]{64}", evidence.content_sha256)):
+                return None
+            # Local revocations can veto a grant, but a projection can never grant access.
+            if (tenant, context.customer_id, evidence.contract_id) in state.terminated_customers:
+                return None
+            publication = state.publications.get((tenant, evidence.publication_id))
+            if publication and (publication.state != "published" or publication.report_version_id != report_version_id
+                                or publication.signature_id != evidence.signature_id):
+                return None
+            if self.report_access.content_sha256(tenant, report_version_id) != evidence.content_sha256:
+                return None
+            return evidence
+        except (DomainError, LookupError, AttributeError, TypeError, ValueError, OSError, RuntimeError):
+            # Missing, malformed and unavailable authority data must disclose nothing.
+            return None
 
     def bind_member_channel(
         self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None
@@ -780,7 +836,10 @@ class LegendflowDeliveryService:
                     )
                     state.deliveries[(tenant_id, message.id)] = message
                     state.delivery_by_idempotency_key[(tenant_id, key)] = message.id
-                    if recipient.eligible and entitled and not blocked:
+                    ready = recipient.eligible and entitled and not blocked and self.publications.report_readable(
+                        tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id, now,
+                    )
+                    if ready:
                         message.status = "queued"
                         job = DispatchJob(id=new_id(), tenant_id=tenant_id, version=1, created_at=now, updated_at=now, message_id=message.id, status="pending")
                         state.jobs[(tenant_id, job.id)] = job
@@ -790,7 +849,8 @@ class LegendflowDeliveryService:
                         message.status = "suppressed"
                         message.suppression_reason = (
                             recipient.eligibility_reason if not recipient.eligible else
-                            "contract_terminated" if blocked else "entitlement_not_active"
+                            "contract_terminated" if blocked else
+                            "entitlement_not_active" if not entitled else "report_not_readable"
                         )
                         attempt = DeliveryAttempt(
                             id=new_id(), tenant_id=tenant_id, message_id=message.id, attempt_no=1,
@@ -915,17 +975,24 @@ class LegendflowDeliveryService:
 
             return self.repository.atomic(unavailable)
 
+        reason = None
         if (entitlement.customer_id != prep.customer_id or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
                 or entitlement.valid_until <= now
                 or not self.publications.permits(tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id)):
+            reason = "entitlement_revoked"
+        elif prep.message_status != "unknown" and not self.publications.report_readable(
+            tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, now,
+        ):
+            reason = "report_not_readable"
 
+        if reason:
             def revoked(state: StoreState) -> JobOutcome:
                 job = state.jobs.get((tenant_id, job_id))
                 message = state.deliveries.get((tenant_id, prep.message_id))
                 if job is None or message is None or job.lease_owner != worker_id or job.status != "leased":
                     raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
                 message.last_entitlement_decision_id = entitlement.decision_id
-                self._suppress(state, message, job, "entitlement_revoked", now, final_job_status="cancelled")
+                self._suppress(state, message, job, reason, now, final_job_status="cancelled")
                 return JobOutcome(job.id, message.id, "suppressed")
 
             return self.repository.atomic(revoked)

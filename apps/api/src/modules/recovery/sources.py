@@ -1,11 +1,12 @@
-"""Read projections and original-request lookup adapters for M07, M09 and M14."""
+"""Read-only UC-21 provider and governance projections."""
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
-from typing import Any
+from typing import Any, Callable, Protocol, TypeVar
+from uuid import UUID
 
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, Principal
@@ -13,16 +14,21 @@ from modules.finance_control.domain import ActorContext as FinanceActor, DomainE
 from modules.legendflow_delivery.domain import (
     CHANNEL_PROVIDER_NAME, ActorContext as DeliveryActor, DomainError as DeliveryError,
 )
+from modules.people.policy import RecoveryAccess, SIGNING_ROLE
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
 from modules.report_signature.service import RecoverySession
 
+from . import privacy_ports as personal, security_incident_ports as incident, vendor_ports as vendor
+
+# Internal command capability, never a directory or login role.
+ORIGINAL_SIGNER = "signature_recovery_owner"
 READ_ROLES = {
-    "signature": frozenset({"analyst_signer", "analyst_reviewer", "compliance_reviewer"}),
+    "signature": frozenset({SIGNING_ROLE, "analyst_reviewer", "compliance_reviewer"}),
     "delivery": frozenset({"delivery_operator"}),
     "refund": frozenset({"finance_operator", "finance_checker"}),
 }
 WRITE_ROLES = {
-    "signature": ("analyst_signer", "compliance_reviewer"),
+    "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_operator",),
     "refund": ("finance_operator", "finance_checker"),
 }
@@ -98,17 +104,31 @@ class RecoverySources:
             raise PlatformError(503, "RECOVERY_SOURCE_UNAVAILABLE", "原業務模組暫時無法查詢。", retryable=True)
         return service
 
-    def read(self, principal: Principal, kind: str, now: datetime, original_id: str | None = None) -> list[Original]:
+    def read(
+        self, principal: Principal, kind: str, now: datetime, original_id: str | None = None,
+        *, access: RecoveryAccess | None = None,
+    ) -> list[Original]:
         tenant = str(principal.tenant_id)
-        if principal.roles.isdisjoint(READ_ROLES[kind]) or tenant != self.world.tenant_id:
+        # Analytics calls read with its existing principal. Only the recovery
+        # workbench resolves additional, purpose-specific original duties.
+        if access is None:
+            access = RecoveryAccess.from_roles(principal.roles)
+        if (not principal.enabled or principal.actor_type != "human"
+                or access.roles.isdisjoint(READ_ROLES[kind]) or tenant != self.world.tenant_id):
             return []
         if kind == "signature":
-            actor = SignatureActor(tenant, str(principal.actor_id), principal.roles, purpose="signature_recovery")
+            actor = SignatureActor(tenant, str(principal.actor_id), access.roles, purpose="signature_recovery")
             try:
                 sessions = self._service(kind).authorize_signature_recovery(actor, original_id)
             except SignatureError as exc:
                 raise PlatformError(exc.status, exc.code, "原業務模組未接受查詢。") from exc
-            return [self._signature(row, now) for row in sessions]
+            # M07 uses the signing grant only for the original signer. A live
+            # grant on another report cannot preserve this original's scope.
+            return [
+                self._signature(row, now) for row in sessions
+                if SIGNING_ROLE not in actor.roles or row.signer_id != actor.actor_id
+                or access.covers_signature(row.report_version_id)
+            ]
 
         def project(state: Any) -> list[Original]:
             rows = getattr(state, STATE_TABLE[kind])
@@ -221,8 +241,13 @@ class RecoverySources:
                 )
 
             if original.kind == "signature":
+                roles = principal.roles
+                if ORIGINAL_SIGNER in roles and original.owner_actor_id == actor:
+                    # Only this M07 recovery operation accepts the original
+                    # signer appointment without a fresh signing review.
+                    roles = frozenset({SIGNING_ROLE})
                 sessions = service.authorize_signature_recovery(
-                    SignatureActor(tenant, actor, principal.roles, purpose="signature_recovery"), original.id,
+                    SignatureActor(tenant, actor, roles, purpose="signature_recovery"), original.id,
                     report_version_id=original.related_id, for_action=True, correlation_id=correlation_id,
                 )
                 if not sessions:
@@ -264,3 +289,88 @@ class RecoverySources:
     def _require_synthetic(adapter: Any) -> None:
         if not getattr(adapter, "is_fake", False):
             raise PlatformError(503, "RECOVERY_ADAPTER_UNAVAILABLE", "合成查詢 adapter 未載入。", retryable=True)
+
+
+@dataclass(frozen=True, slots=True)
+class CaseGrant:
+    """Current duty and last committed aggregate version from the authoritative journal.
+
+    Zero explicitly attests a new case. Missing history must never default to zero.
+    """
+    principal: Principal
+    aggregate: str
+    case_id: UUID
+    action: str
+    committed_version: int
+
+
+class CaseAuthority(Protocol):
+    def resolve(self, tenant_id: UUID, actor_id: UUID, aggregate: str, case_id: UUID,
+                action: str) -> CaseGrant | None:
+        """Resolve current identity, employment and purpose against this exact original."""
+        ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TrustedGovernanceSources:
+    """Server adapters only. No defaults, inferred rights or synthetic world."""
+    authority: CaseAuthority
+    incident_evidence: incident.IncidentEvidence
+    incident_receipts: incident.IncidentReceipts
+    privacy_originals: personal.PrivacyOriginals
+    privacy_receipts: personal.PrivacyReceipts
+    vendor_scopes: vendor.VendorScopes
+    vendor_assessments: vendor.VendorAssessments
+    vendor_receipts: vendor.VendorReceipts
+
+
+_Projection = TypeVar("_Projection")
+
+
+def _read(expected: type[_Projection], reader: Callable[..., _Projection | None],
+          *args: object) -> _Projection | None:
+    try:
+        value = reader(*args)
+    except Exception:
+        # Even PlatformError from a backend may contain privileged details.
+        raise PlatformError(503, "GOVERNANCE_SOURCE_UNAVAILABLE") from None
+    if value is not None and type(value) is not expected:
+        raise PlatformError(503, "GOVERNANCE_SOURCE_INVALID")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class GovernanceProjections:
+    """Check concrete records at the boundary. Domain handlers verify material and identity."""
+    sources: TrustedGovernanceSources
+    test_fixture: bool
+
+    def impact(self, tenant_id: UUID, uid: UUID) -> incident.Impact | None:
+        value = _read(incident.Impact, self.sources.incident_evidence.impact, tenant_id, uid)
+        if value is not None and value.synthetic is True and not self.test_fixture:
+            raise PlatformError(403, "INCIDENT_ACCESS_DENIED")
+        return value
+
+    def evidence(self, tenant_id: UUID, uid: UUID, action: str, version: int) -> incident.Evidence | None:
+        return _read(incident.Evidence, self.sources.incident_evidence.evidence, tenant_id, uid, action, version)
+
+    def read(self, tenant_id: UUID, uid: UUID) -> personal.Original | None:
+        return _read(personal.Original, self.sources.privacy_originals.read, tenant_id, uid)
+
+    def scope(self, tenant_id: UUID, uid: UUID) -> vendor.VendorScope | None:
+        value = _read(vendor.VendorScope, self.sources.vendor_scopes.scope, tenant_id, uid)
+        if value is not None and value.synthetic is True and not self.test_fixture:
+            raise PlatformError(403, "VENDOR_ACCESS_DENIED")
+        return value
+
+    def assessment(self, tenant_id: UUID, uid: UUID, digest: str) -> vendor.Terms | None:
+        return _read(vendor.Terms, self.sources.vendor_assessments.assessment, tenant_id, uid, digest)
+
+
+@dataclass(frozen=True, slots=True)
+class OriginalReceipts:
+    expected: type[incident.Receipt] | type[personal.Receipt] | type[vendor.ExitReceipt]
+    reader: Callable[[UUID, UUID, UUID], incident.Receipt | personal.Receipt | vendor.ExitReceipt | None]
+
+    def lookup(self, tenant_id: UUID, uid: UUID, operation_id: UUID):
+        return _read(self.expected, self.reader, tenant_id, uid, operation_id)

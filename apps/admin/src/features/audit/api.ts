@@ -1,15 +1,18 @@
+import { CommandAttempts, type CommandIntent } from "./CommandAttempts";
+
 export const kinds = { annual: "年度", project: "專案" };
 export const planStates = { draft: "待範圍核定", fieldwork: "取證中", evidence_ready: "證據已封存", reported: "報告已留存" };
 export const findingStates = { open: "待改善", submitted: "待獨立複查", returned: "退回補正", closed: "已結案" };
 export const severities = { low: "低", medium: "中", high: "高", critical: "重大" };
 export const units = { finance: "財會", customer_service: "客服" };
+export const outcomes = { success: "成功", failed: "失敗", denied: "拒絕" };
 export const sources = {
   invoice: "應收", payment: "收款", settlement_import: "結算匯入", reconciliation_item: "對帳項目",
   revenue_run: "收入認列", refund: "退款", accounting_export: "會計匯出", control_exception: "內控例外",
   evidence_export: "證據匯出",
 };
 export type Scope = { aggregate_type: keyof typeof sources; aggregate_id: string };
-export type Source = Scope & { id: string; occurred_at: string; action: string; outcome: string; classification: "internal" };
+export type Source = Scope & { id: string; occurred_at: string; action: string; outcome: keyof typeof outcomes; classification: "internal" };
 export type SourcePage = { items: Source[]; next_cursor: string | null };
 export type Snapshot = Source & {
   actor_id: string | null; correlation_id: string; evidence_asset_ids: string[];
@@ -36,6 +39,7 @@ export type PlanSummary = {
 };
 type Effort = { collection_minutes: number; elapsed_seconds: number };
 export type Plan = PlanSummary & {
+  tenant_id: string;
   objective: string; period_start: string; period_end: string; scopes: Scope[]; scope_sha256: string; created_at: string;
   policy_status: "TBD"; allowed_actions: string[];
   approval: { actor_id: string; at: string; scope_sha256: string; note: string } | null;
@@ -51,14 +55,35 @@ export type Workspace = {
   plans: PlanSummary[]; assignments: Assignment[]; reviewers: DirectoryActor[]; owners: DirectoryActor[]; next_cursor: string | null;
 };
 
+// A source page has no population proof. Recovery reuses the workbench's
+// read-only refresh to fetch the current plan, permissions and eligible sources.
+const samplingProblems: Record<string, string> = {
+  AUDIT_POPULATION_UNVERIFIED: "母體尚未核實。請資料責任人核對來源版本、截止時點與完整性證明。",
+  AUDIT_POPULATION_SCOPE_GAP: "母體未涵蓋全部核定主體。請資料責任人依核定範圍與期間補足來源。",
+  AUDIT_POPULATION_OUTCOME_GAP: "母體缺少成功或失敗紀錄。請資料責任人核對並補足各類結果。",
+  AUDIT_POPULATION_INVALID_PAGE: "無法核對母體來源頁的內容或順序。請資料責任人檢查分頁與資料時點。",
+  AUDIT_SAMPLING_POLICY_REQUIRED: "抽樣政策尚未設定或設定無效。請主辦確認適用的抽樣規則。",
+  AUDIT_POPULATION_INSUFFICIENT: "母體筆數不足以按規則抽樣。請核對來源範圍與抽樣數量。",
+  AUDIT_SOURCE_NOT_SELECTED: "此事件不在抽樣規則選出的名單內。請核對選樣依據。",
+  AUDIT_POPULATION_CHANGED: "母體來源或抽樣依據已變更。請比對來源版本與原選樣紀錄。",
+  AUDIT_SELECTION_INCOMPLETE: "選樣未齊，無法鎖定樣本。請核對規則指定的事件及已保存的樣本。",
+  AUDIT_SAMPLE_CHANGED: "樣本與原始證據不符，無法鎖定樣本。請核對原件與快照。",
+  AUDIT_SAMPLE_REQUIRED: "尚無樣本，無法封存證據包。請先核對選樣紀錄。",
+  AUDIT_EVIDENCE_PACK_CAPACITY: "證據包已達樣本上限。請主辦核對抽樣規則與已選樣本。",
+  AUDIT_SAMPLE_EXISTS: "此證據已選樣。請核對已保存的樣本。",
+  AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE: "找不到核定範圍內的來源事件。請核對主體與期間。",
+};
 const problems: Record<string, string> = {
   AUTHENTICATION_REQUIRED: "請先切換至授權身分。",
   AUTHORIZATION_DENIED: "此作業超出目前身分的權限。",
   STALE_AGGREGATE_VERSION: "資料已更新。請重新載入，核對最新版本後再提交。",
-  AUDIT_SCOPE_APPROVAL_REQUIRED: "請先由指定複查員核定範圍。",
-  AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE: "找不到核准範圍內的來源事件。",
-  AUDIT_SAMPLE_EXISTS: "此證據已選樣。",
-  AUDIT_STATE_CONFLICT: "計畫目前的狀態不允許此作業。",
+  AUDIT_SCOPE_APPROVAL_REQUIRED: "請先由指定複查員核定範圍，再重新載入計畫。",
+  AUDIT_PROVIDER_UNAVAILABLE: "稽核服務暫時無法使用，請稍後重新載入。",
+  AUDIT_EVIDENCE_UNAVAILABLE: "暫時無法取得來源證據，請稍後重新載入。",
+  AUDIT_LEAD_REQUIRED: "只有計畫主辦可執行此作業。請重新載入並核對權限。",
+  AUDIT_STAFF_REQUIRED: "請使用有稽核權限的員工身分重新載入。",
+  AUDIT_PLAN_NOT_FOUND: "找不到計畫或已無權檢視，請重新載入工作區。",
+  AUDIT_STATE_CONFLICT: "計畫目前的狀態不允許此作業。請重新載入並核對最新狀態。",
   AUDIT_FINDING_STATE_CONFLICT: "缺失目前的狀態不允許此作業。",
   AUDIT_INDEPENDENT_REVIEW_REQUIRED: "須由計畫指定的獨立內稽複查。",
   AUDIT_REMEDIATION_HASH_MISMATCH: "補正證據已更新，請重新載入。",
@@ -69,20 +94,83 @@ async function unpack<T>(response: Response): Promise<T> {
   if (response.ok) return response.json() as Promise<T>;
   const body = await response.json().catch(() => ({})) as { code?: string; detail?: string; correlation_id?: string };
   const code = body.code ?? String(response.status);
-  const text = problems[code] ?? (typeof body.detail === "string" && body.detail ? body.detail : code);
+  let text = problems[code] ?? (typeof body.detail === "string" && body.detail ? body.detail : code);
+  if (response.status === 403 && code === "AUDIT_EVIDENCE_UNAVAILABLE") {
+    text = "目前沒有讀取來源證據的權限。請確認授權後再重新載入。";
+  } else if (Object.hasOwn(samplingProblems, code)) {
+    text = `${samplingProblems[code]}確認後請按「重新載入」核對計畫。`;
+  }
   throw new Error(body.correlation_id ? `${text}（${body.correlation_id}）` : text);
 }
 
 export class AuditApi {
+  readonly attempts = new CommandAttempts();
+
   constructor(private readonly fetcher: typeof fetch) {}
 
   get<T>(path: string, signal?: AbortSignal) {
     return this.fetcher(`/api/v1/audit${path}`, { signal }).then(unpack<T>);
   }
 
-  post<T>(path: string, data: object, key: string, version?: number) {
-    const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": key };
-    if (version !== undefined) headers["If-Match"] = `"${version}"`;
-    return this.fetcher(`/api/v1/audit${path}`, { method: "POST", headers, body: JSON.stringify(data) }).then(unpack<T>);
+  async post<T>(path: string, data: Record<string, unknown>, command: CommandIntent, version?: number) {
+    const attempt = this.attempts.begin(path, data, version, command);
+    const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": attempt.key };
+    if (attempt.version !== undefined) headers["If-Match"] = `"${attempt.version}"`;
+    let response: Response | undefined;
+    try {
+      response = await this.fetcher(`/api/v1/audit${path}`, { method: "POST", headers, body: attempt.body });
+      const result = await unpack<T>(response);
+      const replayed = response.headers.get("Idempotency-Replayed");
+      // A retry can commit for the first time only at the original version.
+      // Across versions, only the command store's replay proves the result.
+      const confirmed = replayed === "true" || (replayed === "false" && attempt.version === version);
+      if ((attempt.retry && !confirmed) || ![200, 201].includes(response.status)
+        || !matchesReceipt(path, result, attempt.version, command.tenantId, data)) throw new Error();
+      attempt.finish("success");
+      return result;
+    } catch (failure) {
+      if (response && response.status >= 400 && response.status < 500 && response.status !== 408) {
+        attempt.finish("rejected");
+        throw failure;
+      }
+      attempt.finish("unknown");
+      throw new Error(command.scope === "target" && !response
+        ? "回應遺失" : "送出結果未知。請先按「重新載入」核對原紀錄，避免重複送出。");
+    }
   }
+}
+
+// A successful HTTP status alone does not establish which record was saved.
+function matchesReceipt(path: string, result: unknown, version: number | undefined,
+  tenantId: string | undefined, data: Record<string, unknown>) {
+  const [, , planId, segment, findingId, action] = path.split("/");
+  const expected = (version ?? 0) + 1;
+  if (action === "remediation") {
+    const row = (result as { finding?: Assignment })?.finding;
+    const submission = row?.submissions?.at(-1);
+    return row?.plan_id === planId && row?.id === findingId && row?.version === expected && row.state === "submitted"
+      && submission?.summary === data.summary && submission?.evidence_text === data.evidence_text;
+  }
+  const saved = result as Plan;
+  if (!saved?.id || (planId && saved.id !== planId) || saved.version !== expected
+    || (tenantId && saved.tenant_id !== tenantId) || !Array.isArray(saved.allowed_actions)
+    || !Array.isArray(saved.samples) || !Array.isArray(saved.workpapers)
+    || !Array.isArray(saved.findings) || !Array.isArray(saved.scopes)) return false;
+  if (!segment) return saved.state === "draft" && saved.title === data.title && saved.reviewer_id === data.reviewer_id;
+  if (segment === "approval") return saved.approval?.note === data.note;
+  if (segment === "reports") return saved.state === "reported" && saved.report?.note === data.note;
+  if (segment === "workpapers") {
+    const paper = saved.workpapers.at(-1);
+    return paper?.title === data.title && paper?.procedure === data.procedure && paper?.conclusion === data.conclusion
+      && JSON.stringify(paper?.sample_ids) === JSON.stringify(data.sample_ids);
+  }
+  if (segment === "findings" && !findingId) {
+    const row = saved.findings.at(-1);
+    return row?.owner_id === data.owner_id && row?.workpaper_id === data.workpaper_id && row?.title === data.title;
+  }
+  if (action === "review") {
+    const review = saved.findings.find(row => row.id === findingId)?.reviews.at(-1);
+    return review?.submission_sha256 === data.submission_sha256 && review?.decision === data.decision && review?.note === data.note;
+  }
+  return true;
 }

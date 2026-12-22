@@ -1,6 +1,7 @@
 """Authenticated UC-20 routes alongside the existing /audit APIs."""
 from __future__ import annotations
 
+import json
 import re
 from functools import lru_cache
 from uuid import UUID, uuid5
@@ -10,14 +11,16 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, FormatChecker
 
+from starlette.concurrency import run_in_threadpool
+
 from longhao_platform.contracts import ROOT
-from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
-from .evidence import AUDITOR, OWNER, M14AuditEvidence
+from .repository import AuditConfig, SyntheticPlans
+from .evidence import AUDITOR, OWNER, M14AuditEvidence, directory
 from .service import APPROVE, CREATE, FINDING, PLAN, REMEDIATE, REPORT, REVIEW, SAMPLE, SEAL, WORKPAPER, AuditService
 
 _NAMESPACE = UUID("efd46e1a-84a8-4b73-9bc2-233ee67dad81")
-_ETAG = re.compile(r'^"([1-9][0-9]{0,17})"$')
+_ETAG = re.compile(rb'^"([1-9][0-9]{0,17})"$')
 
 
 @lru_cache(maxsize=1)
@@ -33,9 +36,18 @@ def _validator(name: str) -> Draft202012Validator:
     )
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate JSON member")
+        fields[key] = value
+    return fields
+
+
 async def _request_body(request: Request, name: str) -> dict:
     try:
-        value = await request.json()
+        value = json.loads(await request.body(), object_pairs_hook=_unique_fields)
     except (ValueError, UnicodeError) as error:
         raise PlatformError(400, "AUDIT_INVALID_JSON") from error
     issue = next(_validator(name).iter_errors(value), None)
@@ -61,28 +73,58 @@ async def _request_body(request: Request, name: str) -> dict:
 
 
 def _expected_version(request: Request) -> int:
-    raw = request.headers.get("if-match")
-    if raw is None:
+    values = [value for name, value in request.headers.raw if name.lower() == b"if-match"]
+    if not values:
         raise PlatformError(428, "AUDIT_IF_MATCH_REQUIRED")
-    match = _ETAG.fullmatch(raw)
+    match = _ETAG.fullmatch(values[0]) if len(values) == 1 else None
     if match is None:
         raise PlatformError(422, "AUDIT_ETAG_INVALID")
     return int(match[1])
 
 
+def _idempotency_key(request: Request) -> str:
+    values = [value for name, value in request.headers.raw if name.lower() == b"idempotency-key"]
+    if len(values) > 1:
+        raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
+    # The command store still validates missing and malformed single keys.
+    return values[0].decode("latin-1") if values else ""
+
+
 def register(runtime) -> None:
     router = APIRouter(prefix="/audit", tags=["M14"])
-    world = existing_world(runtime)
-    audit = AuditService(runtime, M14AuditEvidence(world))
+    audit = None
+    if isinstance(runtime.config, AuditConfig):
+        providers = runtime.config.audit_providers
+        from .postgres_repository import PostgresRepository
+
+        audit = AuditService(
+            runtime, M14AuditEvidence(source=providers.source),
+            repository=PostgresRepository(runtime.catalog, providers),
+            staff_directory=providers.directory, sampling_policy=providers.sampling_policy,
+        )
+    elif runtime.config.synthetic_providers:
+        from longhao_platform.synthetic_world import existing_world
+
+        world = existing_world(runtime)
+        if world is not None:
+            audit = AuditService(runtime, M14AuditEvidence(world), repository=SyntheticPlans(runtime),
+                                 staff_directory=directory)
 
     def actor(request: Request, allowed=AUDITOR):
+        # Preserve first-value auth semantics without collapsing command keys or
+        # looking up mixed-case ASGI names through Starlette's lowercase index.
+        headers = {}
+        for name, value in request.headers.items():
+            name = name.lower()
+            if name != "idempotency-key":
+                headers.setdefault(name, value)
         principal = runtime.authenticator.authenticate(PlatformRequest(
-            request.method, request.url.path, dict(request.headers),
+            request.method, request.url.path, headers,
         ))
         runtime.require_roles(principal, allowed)
         if principal.actor_type != "human":
             raise PlatformError(403, "AUDIT_STAFF_REQUIRED")
-        if world is None:
+        if audit is None:
             raise PlatformError(503, "AUDIT_PROVIDER_UNAVAILABLE")
         return principal
 
@@ -96,28 +138,29 @@ def register(runtime) -> None:
     async def mutate(request, name, schema, *, plan_id=None, finding_id=None, status=200):
         owner = name == REMEDIATE
         principal = actor(request, OWNER if owner else AUDITOR)
-        key = request.headers.get("idempotency-key", "")
+        version = 0
+        if name != CREATE:
+            await run_in_threadpool(audit.check_access, principal, plan_id, finding_id, owner=owner)
+            version = _expected_version(request)
+        key = _idempotency_key(request)
         if name == CREATE:
             plan_id = uuid5(_NAMESPACE, f"{principal.tenant_id}:{principal.actor_id}:{key}")
-            version = 0
-        else:
-            audit.check_access(principal, plan_id, finding_id, owner=owner)
-            version = _expected_version(request)
         body = await _request_body(request, schema)
         if finding_id is not None:
             body["finding_id"] = str(finding_id)
         command = Command(f"m14.{name}", PLAN, plan_id, version, key, body, UUID(request.state.correlation_id))
         try:
-            result = runtime.commands.execute(command, principal)
+            result = await run_in_threadpool(audit.bus.execute, command, principal)
         except PlatformError as error:
             if error.status == 403:
-                runtime.store.record_denial(command, principal, error.code)
+                await run_in_threadpool(audit.bus.store.record_denial, command, principal, error.code)
             raise
         return response(dict(result.response), status, result.replayed)
 
     @router.get("/workspace", operation_id="get_audit_workspace")
     def workspace(request: Request, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
-        return audit.workspace(actor(request, AUDITOR | OWNER), cursor, limit)
+        principal = actor(request, AUDITOR | OWNER)
+        return audit.workspace(principal, cursor, limit)
 
     @router.post("/plans", status_code=201, operation_id=CREATE)
     async def create(request: Request):
@@ -125,7 +168,8 @@ def register(runtime) -> None:
 
     @router.get("/plans/{plan_id}", operation_id="get_audit_plan")
     def plan(request: Request, plan_id: UUID):
-        return response(audit.read_plan(actor(request), plan_id))
+        principal = actor(request)
+        return response(audit.read_plan(principal, plan_id))
 
     @router.post("/plans/{plan_id}/approval", operation_id=APPROVE)
     async def approve(request: Request, plan_id: UUID):
@@ -133,7 +177,8 @@ def register(runtime) -> None:
 
     @router.get("/plans/{plan_id}/source-events", operation_id="list_audit_plan_source_events")
     def sources(request: Request, plan_id: UUID, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
-        return audit.list_sources(actor(request), plan_id, str(cursor) if cursor is not None else None,
+        principal = actor(request)
+        return audit.list_sources(principal, plan_id, str(cursor) if cursor is not None else None,
                                   limit, request.state.correlation_id)
 
     @router.post("/plans/{plan_id}/samples", status_code=201, operation_id=SAMPLE)
@@ -142,7 +187,8 @@ def register(runtime) -> None:
 
     @router.get("/plans/{plan_id}/samples/{sample_id}/evidence", operation_id="read_audit_sample_evidence")
     def source_snapshot(request: Request, plan_id: UUID, sample_id: UUID):
-        return audit.read_evidence(actor(request), plan_id, sample_id)
+        principal = actor(request)
+        return audit.read_evidence(principal, plan_id, sample_id, request.state.correlation_id)
 
     @router.post("/plans/{plan_id}/evidence-pack", operation_id=SEAL)
     async def seal(request: Request, plan_id: UUID):

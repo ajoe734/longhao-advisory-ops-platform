@@ -54,7 +54,7 @@ DEFINITIONS = (
     Definition("rule_conversion_rate", "規則整體成功率", "M10 版本化有效候選",
                "成熟批次成功轉換 ÷ 該版成熟有效候選", "成熟有效候選", "ratio", SALES, frozenset({"sales_supervisor"}), True),
     Definition("renewal_rate", "到期 cohort 續約率", "M02 可續約契約／M10 已成立續約",
-               "完成有效續約客戶 ÷ 到期可續約客戶", "到期且可續約客戶", "ratio", SALES, frozenset({"sales_supervisor"}), True),
+               "有效續約件數 ÷ 全部可續約到期件數", "全部可續約到期件數", "ratio", SALES, frozenset({"sales_supervisor"}), True),
     Definition("automatic_reconciliation_rate", "對帳自動匹配率", "M14 結算匯入匹配結果",
                "自動匹配交易 ÷ 需對帳交易", "已處理的待對帳交易", "ratio", FINANCE, FINANCE),
     Definition("refund_completion_time", "退款完成時間", "M14 退款請求／外部確認",

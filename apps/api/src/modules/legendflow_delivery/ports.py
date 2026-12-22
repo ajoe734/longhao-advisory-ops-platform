@@ -4,7 +4,97 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Protocol
 
-from .domain import DependencyUnavailableError, UnauthorizedError
+from modules.compliance.gate import capability_for_service_code
+from modules.subscriptions.service import PLANS
+
+from .domain import ActorContext, DependencyUnavailableError, UnauthorizedError, canonical_hash, wire_time
+
+
+@dataclass(frozen=True, kw_only=True)
+class CommonReportGrant:
+    """M07 attestation for the reviewed body only, separate from signal distribution."""
+
+    tenant_id: str
+    report_version_id: str
+    signature_id: str
+    bundle_manifest_sha256: str
+    content_sha256: str
+    policy_sha256: str
+    source_candidate_id: str
+    source_ref_sha256: str
+    evidence_sha256: tuple[str, ...]  # In signed manifest order.
+    classification: str
+    audience: str
+    source_distribution_allowed: bool
+    valid_from: datetime
+    valid_until: datetime
+
+    def covers(self, tenant: str, version: str, signature: str, policy: str, content: str, now: datetime) -> bool:
+        return (
+            (self.tenant_id, self.report_version_id, self.signature_id) == (tenant, version, signature)
+            and (self.policy_sha256, self.content_sha256) == (policy, content)
+            and self.classification == "common_research_body" and self.audience == "active_members"
+            and self.source_distribution_allowed is True and self.valid_from <= now < self.valid_until
+        )
+
+    @staticmethod
+    def eligible_feature(code: str) -> bool:
+        # M02's standard membership and the company-gated model/dedicated
+        # services (including the legacy member_portfolio alias).
+        return code == PLANS["standard_member"].service_code or capability_for_service_code(code) is not None
+
+
+class CommonReportAuthority(Protocol):
+    """Trusted M07 projection. No attestation means no cross-service access."""
+
+    def current(self, tenant_id: str, report_version_id: str) -> CommonReportGrant | None: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReportEligibility:
+    """Evidence for one signed version and one current member, never a delivery."""
+
+    tenant_id: str
+    actor_id: str
+    report_version_id: str
+    publication_id: str
+    signature_id: str
+    content_sha256: str
+    policy_sha256: str
+    scope: str
+    owner_customer_id: str | None
+    service_codes: tuple[str, ...]
+    feature_code: str
+    contract_id: str
+    entitlement: EntitlementStatus
+    entitlement_version: int
+    valid_until: datetime
+    common_grant: CommonReportGrant | None = None
+
+
+class ReportEligibilityPort(Protocol):
+    """Read through to the signed publication and current rights on every request."""
+
+    is_fake: bool
+
+    def resolve(self, context: ActorContext, report_version_id: str, now: datetime) -> ReportEligibility | None: ...
+
+
+class FakeReportEligibilityPort:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._readers: dict[tuple[str, str, str], Callable[[], ReportEligibility | None]] = {}
+
+    def track(self, tenant_id: str, report_version_id: str, customer_id: str,
+              read: Callable[[], ReportEligibility | None]) -> None:
+        self._readers[tenant_id, report_version_id, customer_id] = read
+
+    def resolve(self, context: ActorContext, report_version_id: str, now: datetime) -> ReportEligibility | None:
+        if not context.customer_id:
+            return None
+        read = self._readers.get((context.tenant_id, report_version_id, context.customer_id))
+        return read() if read else None
 
 
 # ---- M08 publication content (read-only; M08 is the system of record) -----
@@ -26,19 +116,34 @@ class PublicationSnapshot:
 
 class PublicationPort(Protocol):
     is_fake: bool
+    report_eligibility: ReportEligibilityPort
 
     def get(self, tenant_id: str, publication_id: str) -> PublicationSnapshot: ...
 
-
     def permits(self, tenant_id: str, publication_id: str, customer_id: str, entitlement_id: str) -> bool: ...
+
+    def report_readable(self, tenant_id: str, publication_id: str, customer_id: str,
+                        entitlement_id: str, now: datetime) -> bool: ...
 
 
 class FakePublicationPort:
     is_fake = True
 
-    def __init__(self) -> None:
+    def __init__(self, *, report_eligibility: ReportEligibilityPort | None = None) -> None:
+        self.report_eligibility = report_eligibility if report_eligibility is not None else FakeReportEligibilityPort()
         self._snapshots: dict[tuple[str, str], PublicationSnapshot] = {}
         self._guards: dict[tuple[str, str], Callable[[str, str], bool]] = {}
+        self._report_checks: dict[tuple[str, str], Callable[[str, str, datetime], bool]] = {}
+
+    def guard_report(self, tenant_id: str, publication_id: str, check: Callable[[str, str, datetime], bool]) -> None:
+        self._report_checks[tenant_id, publication_id] = check
+
+    def report_readable(self, tenant_id: str, publication_id: str, customer_id: str,
+                        entitlement_id: str, now: datetime) -> bool:
+        # Standalone fake snapshots represent readable links. The synthetic
+        # platform binds a live check to each M08 publication.created event.
+        check = self._report_checks.get((tenant_id, publication_id))
+        return check(customer_id, entitlement_id, now) if check else (tenant_id, publication_id) in self._snapshots
 
     def guard(self, tenant_id: str, publication_id: str, check: Callable[[str, str], bool]) -> None:
         self._guards[tenant_id, publication_id] = check
@@ -126,7 +231,7 @@ class FakeEntitlementPort:
         return status
 
 
-# ---- M07 report signing / revocation (read-only signed evidence) ---------
+# ---- Short-lived access to the verified object (no report signing authority)
 
 @dataclass(frozen=True)
 class ReportAccessGrant:
@@ -137,7 +242,10 @@ class ReportAccessGrant:
 class ReportAccessPort(Protocol):
     is_fake: bool
 
-    def sign(self, tenant_id: str, report_version_id: str, customer_id: str) -> ReportAccessGrant: ...
+    def content_sha256(self, tenant_id: str, report_version_id: str) -> str | None: ...
+
+    def sign(self, tenant_id: str, report_version_id: str, customer_id: str, *,
+             expected_sha256: str, expires_at: datetime) -> ReportAccessGrant: ...
 
 
 class FakeReportAccessPort:
@@ -149,12 +257,16 @@ class FakeReportAccessPort:
     def register(self, tenant_id: str, report_version_id: str, content_sha256: str) -> None:
         self._content[(tenant_id, report_version_id)] = content_sha256
 
-    def sign(self, tenant_id: str, report_version_id: str, customer_id: str) -> ReportAccessGrant:
-        content_sha256 = self._content.get((tenant_id, report_version_id))
-        if content_sha256 is None:
+    def content_sha256(self, tenant_id: str, report_version_id: str) -> str | None:
+        return self._content.get((tenant_id, report_version_id))
+
+    def sign(self, tenant_id: str, report_version_id: str, customer_id: str, *,
+             expected_sha256: str, expires_at: datetime) -> ReportAccessGrant:
+        content_sha256 = self.content_sha256(tenant_id, report_version_id)
+        if content_sha256 is None or content_sha256 != expected_sha256:
             raise DependencyUnavailableError("report store is not available", code="report_store_unavailable")
-        token = f"synthetic-{report_version_id}-{customer_id}"
-        return ReportAccessGrant(f"https://reports.example.invalid/proxy/{token}", content_sha256)
+        token = canonical_hash([tenant_id, report_version_id, customer_id, content_sha256, wire_time(expires_at)])
+        return ReportAccessGrant(f"https://reports.example.invalid/proxy/synthetic-{token}", content_sha256)
 
 
 # ---- member/LINE/SMS/email channel proof and send providers --------------

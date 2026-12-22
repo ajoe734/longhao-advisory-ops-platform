@@ -32,16 +32,27 @@ export function PublicationMonitor({
   if (state.kind === "error") return <main><h1>資料載入失敗</h1><p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p><button onClick={onReload}>重試</button></main>;
   if (state.kind === "processing") return <main><p role="status">背景處理中，收據：{state.receiptId}</p></main>;
   if (state.kind === "empty") return <main><p>{state.message}</p></main>;
-  if (state.value.items.length === 0) {
+  if (state.kind === "ready" && state.value.items.length === 0) {
     return <main><p>目前沒有符合條件的發布紀錄；候選或未簽稿不會出現在此清單。</p></main>;
   }
   const page = state.value;
+  const isReady = state.kind === "ready";
   return (
     <main className="m08-stack">
       {state.kind === "conflict" && (
-        <aside role="alert"><strong>版本衝突</strong><p>{state.message} 伺服器版本：{state.currentVersion}</p><button onClick={onReload}>重載並比較</button></aside>
+        <aside role="alert">
+          <strong>版本衝突</strong>
+          <p>{state.message} 伺服器版本：{state.currentVersion}</p>
+          <button type="button" onClick={onReload}>重載並比較</button>
+        </aside>
       )}
-      {state.kind === "stale" && <aside role="status"><strong>部分資料已過期</strong><p>{state.message}</p></aside>}
+      {state.kind === "stale" && (
+        <aside role="status">
+          <strong>部分資料已過期</strong>
+          <p>{state.message} 請重新載入清單後再撤回或更正。</p>
+          <button type="button" onClick={onReload}>重新載入</button>
+        </aside>
+      )}
       <header className="m08-panel">
         <p className="m08-eyebrow">發布監控</p>
         <h1>由簽章到各通路結果</h1>
@@ -59,12 +70,13 @@ export function PublicationMonitor({
         </thead>
         <tbody>
           {page.items.map((publication) => {
-            const canWithdraw = isAllowed(publication.allowed_actions, "withdraw_publication");
-            const canCorrect = isAllowed(publication.allowed_actions, "link_publication_correction");
+            const canWithdraw = isReady && isAllowed(publication.allowed_actions, "withdraw_publication");
+            const canCorrect = isReady && isAllowed(publication.allowed_actions, "link_publication_correction");
             return (
               <tr key={publication.id}>
                 <td>{publication.id}
                   <details><summary>簽署與受眾快照</summary>
+                    <p>發布版本 {publication.version}</p>
                     <p>報告版本 {publication.report_version_id}</p>
                     <p>簽署 {publication.signature_id}</p>
                     <p>快照 {publication.audience_snapshot_id}</p>
@@ -82,10 +94,12 @@ export function PublicationMonitor({
                 <td>{publication.published_at ? new Date(publication.published_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" }) : "尚未發布"}</td>
                 <td>
                   <button onClick={() => onOpenReportVersion(publication.report_version_id)}>開啟發布報告</button>{" "}
-                  <button disabled={!canWithdraw} title={!canWithdraw ? "目前狀態或角色不允許撤回" : undefined} onClick={() => onWithdraw(publication)}>
+                  <button type="button" disabled={!canWithdraw} title={!canWithdraw ? "目前狀態或角色不允許撤回" : undefined}
+                    onClick={canWithdraw ? () => onWithdraw(publication) : undefined}>
                     撤回
                   </button>{" "}
-                  <button disabled={!canCorrect} title={!canCorrect ? "目前狀態或角色不允許建立更正連結" : undefined} onClick={() => onLinkCorrection(publication)}>
+                  <button type="button" disabled={!canCorrect} title={!canCorrect ? "目前狀態或角色不允許建立更正連結" : undefined}
+                    onClick={canCorrect ? () => onLinkCorrection(publication) : undefined}>
                     建立更正
                   </button>
                 </td>

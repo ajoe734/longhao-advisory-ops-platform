@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import re
 from typing import Any, Callable
 
@@ -21,6 +22,7 @@ from .domain import (
     Assignment,
     AuditEvent,
     ActorContext,
+    ClaimEvidence,
     ConflictError,
     DomainError,
     EmployeeDeparture,
@@ -34,6 +36,7 @@ from .domain import (
     PoolEvaluation,
     PreconditionRequiredError,
     StaleVersionError,
+    UnauthorizedError,
     ValidationError,
     canonical_hash,
     new_id,
@@ -496,6 +499,15 @@ class OwnershipPoolService:
 
         return self._run_command(context, "assign_maintenance_owner", idempotency_key, {"customer_id": customer_id, **body}, correlation_id, mutate)
 
+    def _claim_fields(self, body: dict[str, Any], actor_id: str) -> tuple[str, datetime, str]:
+        fields = {"salesperson_id", "first_contact_due_at", "reason_code"}
+        self._body(body, fields, fields)
+        salesperson_id = require_uuid(body["salesperson_id"], "salesperson_id")
+        if salesperson_id != actor_id:
+            raise ForbiddenError("sales staff can only claim for themselves", code="claim_requires_self")
+        due = self._parse_time(body["first_contact_due_at"], "first_contact_due_at")
+        return salesperson_id, due, self._reason_code(body["reason_code"])
+
     def claim_pool_customer(
         self,
         context: ActorContext,
@@ -505,17 +517,18 @@ class OwnershipPoolService:
         expected_version: int | None,
         idempotency_key: str,
         correlation_id: str | None = None,
+        raw_body: bytes | None = None,
     ) -> ServiceResponse:
         correlation_id = self._correlation(correlation_id)
         try:
             pool_entry_id = require_uuid(pool_entry_id, "pool_entry_id")
             self._authorize_staff(context, {"sales"})
-            self._body(body, {"salesperson_id", "first_contact_due_at", "reason_code"}, {"salesperson_id", "first_contact_due_at", "reason_code"})
-            salesperson_id = require_uuid(body["salesperson_id"], "salesperson_id")
-            if salesperson_id != context.actor_id:
-                raise ForbiddenError("sales staff can only claim for themselves", code="claim_requires_self")
-            first_contact_due_at = self._parse_time(body["first_contact_due_at"], "first_contact_due_at")
-            reason_code = self._reason_code(body["reason_code"])
+            salesperson_id, first_contact_due_at, reason_code = self._claim_fields(body, context.actor_id)
+            # Only the receiving adapter can supply these bytes. Never recreate
+            # them from the parsed payload, even on an idempotent POST replay.
+            evidence = ClaimEvidence(pool_entry_id, expected_version, raw_body)
+            if raw_body is not None and evidence.parsed_body() != body:
+                raise ValidationError("claim bytes do not match the request body")
         except DomainError as exc:
             self._audit_failure(context, "claim_pool_customer", correlation_id, exc.code)
             raise
@@ -564,7 +577,106 @@ class OwnershipPoolService:
             self._emit_assignment_changed(state, context, assignment, correlation_id, now)
             return self._assignment_outcome(assignment, context, 201)
 
-        return self._run_command(context, "claim_pool_customer", idempotency_key, {"pool_entry_id": pool_entry_id, **body}, correlation_id, mutate)
+        return self._run_command(
+            context, "claim_pool_customer", idempotency_key, {"pool_entry_id": pool_entry_id, **body},
+            correlation_id, mutate, claim_evidence=evidence,
+        )
+
+    def lookup_claim_receipt(
+        self,
+        context: ActorContext | None,
+        pool_entry_id: str,
+        *,
+        customer_id: str,
+        idempotency_key: str,
+        expected_version: int,
+        raw_body_sha256: str,
+    ) -> ServiceResponse:
+        """Confirm a committed claim without ever dispatching a command.
+
+        The caller supplies comparison values only. Absence, insufficient proof,
+        another principal's receipt and inaccessible objects look alike.
+        """
+        if context is None:
+            raise UnauthorizedError("an authenticated actor context is required")
+        self._authorize_staff(context, {"sales"})
+        unknown = ServiceResponse({"kind": "unknown"})
+
+        def query(state: StoreState) -> ServiceResponse:
+            self._reject_departed_actor(state, context, self._clock())
+            if not isinstance(idempotency_key, str) or not _KEY_RE.fullmatch(idempotency_key):
+                return unknown
+            receipt = state.claim_receipt(context, idempotency_key)
+            if not receipt or not receipt.completed_at or receipt.error or receipt.response_status != 201:
+                return unknown
+            evidence = receipt.claim_evidence
+            if (
+                evidence is None or evidence.pool_entry_id != pool_entry_id
+                or type(expected_version) is not int or expected_version < 1
+                or type(evidence.expected_version) is not int or evidence.expected_version != expected_version
+                or not isinstance(evidence.raw_body, bytes)
+                or sha256(evidence.raw_body).hexdigest() != raw_body_sha256
+            ):
+                return unknown
+            body = evidence.parsed_body()
+            if body is None:
+                return unknown
+            try:
+                self._claim_fields(body, receipt.actor_id)
+                fingerprint = canonical_hash({"pool_entry_id": evidence.pool_entry_id, **body})
+            except (DomainError, UnicodeError):
+                return unknown
+            if fingerprint != receipt.request_sha256:
+                return unknown
+            assignment = receipt.response_value
+            if (
+                not isinstance(assignment, dict) or assignment.get("customer_id") != customer_id
+                or assignment.get("reason_code") != body["reason_code"]
+                or assignment.get("commission_entitlement_granted") is not False
+            ):
+                return unknown
+            if not self._can_read_claim(state, context, evidence.pool_entry_id, assignment):
+                return unknown
+
+            return ServiceResponse({
+                "kind": "accepted",
+                "status": receipt.response_status,
+                "command": {
+                    "tenant_id": receipt.tenant_id, "actor_id": receipt.actor_id,
+                    "operation": receipt.operation, "key": receipt.key,
+                    "customer_id": assignment["customer_id"], "pool_entry_id": evidence.pool_entry_id,
+                    "version": evidence.expected_version, "ifMatch": self._etag(evidence.expected_version),
+                    "dueAt": body["first_contact_due_at"], "body": evidence.raw_body.decode("utf-8"),
+                },
+                # Historical actions are not a current authorization grant.
+                "assignment": {**assignment, "allowed_actions": []},
+            })
+
+        return self.repository.read(query)
+
+    def _can_read_claim(
+        self, state: StoreState, context: ActorContext, entry_id: str, result: dict[str, Any],
+    ) -> bool:
+        # Current ownership gates access only. It is never evidence of which
+        # command succeeded, even if a later assignment has the same owner.
+        tenant = context.tenant_id
+        entry = state.pool_entries.get((tenant, entry_id))
+        if (
+            not entry or entry.tenant_id != tenant or entry.id != entry_id
+            or entry.state != "claimed" or entry.claimed_by != context.actor_id
+            or result.get("tenant_id") != tenant or result.get("customer_id") != entry.customer_id
+            or result.get("salesperson_id") != context.actor_id or result.get("source_pool_entry_id") != entry.id
+        ):
+            return False
+        current_id = state.current_assignment.get((tenant, entry.customer_id))
+        current = state.assignments.get((tenant, current_id)) if current_id else None
+        return (
+            current is not None and current.tenant_id == tenant and current.customer_id == entry.customer_id
+            and current.id == current_id == result.get("id") and current.source_pool_entry_id == entry.id
+            and current.owner_type == "sales" and current.owner_actor_id == context.actor_id
+            and current.valid_until is None and current.valid_from <= self._clock()
+            and self.restriction.is_restricted(tenant, entry.customer_id) is False
+        )
 
     def release_maintenance_owner(
         self,
@@ -952,6 +1064,8 @@ class OwnershipPoolService:
         request: dict[str, Any],
         correlation_id: str,
         mutate: Callable[[StoreState], _Outcome],
+        *,
+        claim_evidence: ClaimEvidence | None = None,
     ) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             self._audit_failure(context, operation, correlation_id, "validation_failed")
@@ -981,6 +1095,7 @@ class OwnershipPoolService:
                 error=outcome.error,
                 completed_at=self._clock(),
                 aggregate_version=outcome.aggregate_version,
+                claim_evidence=claim_evidence,
             )
             return outcome, False
 

@@ -522,6 +522,30 @@ class RefundAllocation:
 
 
 @dataclass
+class RefundIntent:
+    """Exact, single-use command reserved by a maker's opt-in preview."""
+
+    tenant_id: str
+    actor_id: str
+    payment_id: str
+    key: str
+    body: str
+    status: str = "prepared"
+
+    @staticmethod
+    def serialize(draft: dict[str, Any], preview_sha256: str) -> str:
+        return json.dumps({**draft, "preview_sha256": preview_sha256}, ensure_ascii=False, separators=(",", ":"))
+
+    @property
+    def digest(self) -> str:
+        return sha256(self.body.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def scope(context: ActorContext, payment_id: str) -> str:
+        return canonical_hash(["request_refund", context.tenant_id, context.actor_id, payment_id])
+
+
+@dataclass
 class Refund:
     id: str
     tenant_id: str

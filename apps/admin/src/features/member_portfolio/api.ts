@@ -13,6 +13,17 @@ export class MemberWorkspaceError extends Error {
   }
 }
 
+// The command bus's own receipt -- the only authoritative record of what a
+// mutation actually did. `version` is the aggregate version the command
+// settled at (whether just now, or historically, if this is an idempotent
+// replay of an already-applied command); callers must check it against the
+// current workspace/authorization before describing an outcome as current.
+export interface MutationReceipt {
+  contract_id: string;
+  version: number;
+  adoption_report_id: string | null;
+}
+
 export class MemberPortfolioApi {
   private readonly fetcher: typeof fetch;
 
@@ -22,6 +33,11 @@ export class MemberPortfolioApi {
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     const response = await this.fetcher(`${BASE}${path}`, init);
+    // Authentication failures can arrive without a JSON problem body.
+    if (response.status === 401 || response.status === 403) {
+      const problem = await response.json().catch(() => null);
+      throw new MemberWorkspaceError(response.status, problem?.code ?? "MEMBER_REQUEST_FAILED");
+    }
     const body = await response.json();
     if (!response.ok) throw new MemberWorkspaceError(response.status, body.code ?? "MEMBER_REQUEST_FAILED");
     return body as T;
@@ -49,7 +65,7 @@ export class MemberPortfolioApi {
   }
 
   mutate(contract: string, path: string, version: number, key: string, body: object) {
-    return this.request(`/${encodeURIComponent(contract)}${path}`, {
+    return this.request<MutationReceipt>(`/${encodeURIComponent(contract)}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "If-Match": `"${version}"`, "Idempotency-Key": key },
       body: JSON.stringify(body),

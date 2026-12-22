@@ -1,0 +1,77 @@
+{
+  "status": "local_proposal",
+  "task": "UX5-KPI-DEV-18",
+  "parent": "UX5-KPI",
+  "step": "UC-21-H/04",
+  "entry": "modules.analytics.improvement_handoff.ImprovementHandoff",
+  "transport": {
+    "task": "UX5-KPI-DEV-20",
+    "status": "module_http_only",
+    "auth": "Depends(authenticate) supplies Principal. No query parameters, client identity or port fields.",
+    "body": "application/json object, all input fields required, extra fields forbidden including nested selection",
+    "success": "200 application/json",
+    "errors": {
+      "format": "application/problem+json via PlatformError. FastAPI request parsing failures use its standard 422 JSON detail.",
+      "400": ["UNTRUSTED_TENANT_HEADER"],
+      "401": ["AUTHENTICATION_REQUIRED"],
+      "403": ["ANALYTICS_ACCESS_DENIED", "IMPROVEMENT_SOURCE_DENIED"],
+      "409": ["IMPROVEMENT_SOURCE_CHANGED"],
+      "422": ["IMPROVEMENT_INVALID", "ANALYTICS_PERIOD_INVALID"],
+      "target": "Propagate target PlatformError including authorization, expected version and key conflicts."
+    },
+    "pending": ["central OpenAPI/catalog/RBAC", "UI transport", "authorized durable M10/M13 ports"]
+  },
+  "mode": "module_data",
+  "preview": {
+    "method": "POST",
+    "path": "/api/v1/analytics/improvements/preview",
+    "operationId": "preview_analytics_improvement",
+    "input": ["metric", "group", "record_id", "start", "end", "as_of"],
+    "period": "Asia/Taipei [start,end), canonical UTC as_of from AnalyticsService",
+    "returns": ["selection", "metric_version", "source_version", "rule_versions", "unit", "value", "numerator", "denominator", "evidence", "fingerprint"],
+    "binding": "SHA-256 over server selection, tenant, actor, complete group records and snapshot. Re-read on submit. Never use as authorization.",
+    "evidence": ["module", "resource", "id", "version", "at"]
+  },
+  "submit": {
+    "method": "POST",
+    "path": "/api/v1/analytics/improvements/submit",
+    "operationId": "submit_analytics_improvement",
+    "selection": "same object as preview input",
+    "returns": ["state", "work_id"],
+    "states": {
+      "not_connected": "No configured target. work_id is null.",
+      "unknown": "Uncertain lookup, execution or receipt. work_id is null. Resubmit the identical request and key to look up first.",
+      "confirmed": "Matching receipt. work_id is a nonblank string."
+    },
+    "input": ["selection", "fingerprint", "module", "owner_id", "problem", "measure", "target", "observe_from", "observe_until", "expected_version", "idempotency_key"],
+    "extra_fields": "forbid",
+    "owner_id": "nonzero canonical UUID, target must authorize assignee",
+    "target": "decimal string, 1-18 integral digits, up to 6 fractional digits, ratio 0..1 or nonnegative TWD",
+    "observation": "Taipei dates [observe_from,observe_until), nonempty, after snapshot day and outside baseline",
+    "expected_version": "nonnegative target integer, never inferred",
+    "idempotency_key": "platform IDEMPOTENCY_PATTERN"
+  },
+  "destinations": {
+    "M10": {
+      "metrics": ["rule_conversion_rate", "same_source_upgrade_rate", "renewal_rate"],
+      "rule": "M10 source_generation.version",
+      "command": null,
+      "gap": "Opportunity next actions and source rule changes cannot record cohort improvement evidence and observation."
+    },
+    "M13": {
+      "metrics": ["service_cost_per_customer"],
+      "rule": "AnalyticsService metric_version with M14 statement source_version and cost evidence",
+      "command": null,
+      "gap": "Customer service intake has no improvement assignment contract."
+    }
+  },
+  "port": {
+    "methods": ["lookup(Principal, Command)", "execute(Principal, Command)"],
+    "command": ["request", "source", "digest"],
+    "authority": "Verified runtime Principal only. Target authorizes both operations, isolates tenant and actor, checks owner and version, atomically deduplicates key and digest with work, audit and outbox.",
+    "lookup": "Only definitive absence permits execute. Uncertainty raises TimeoutError. Same key with different digest is a conflict.",
+    "receipt": ["digest", "work_id"],
+    "results": ["not_connected", "unknown", "confirmed"],
+    "errors": "PlatformError for invalid or unauthorized source, stale fingerprint or target rejection. Never retry with a new key automatically."
+  }
+}

@@ -1,0 +1,344 @@
+"""Socket-free checks of the real fixture, capture failure paths and browser assertion."""
+from importlib import import_module
+import json
+import os
+import socket
+import subprocess
+import sys
+from unittest.mock import patch
+
+import pytest
+
+import receipt
+import run
+
+
+def test_workbench_fixture_without_listener(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.chdir(receipt.ROOT)
+    monkeypatch.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
+    monkeypatch.syspath_prepend(str(receipt.ROOT))
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        with TestClient(run.build_fixture()) as client:
+            status = client.get("/health/ready").json()
+            assert (status["status"], status["provider_mode"], status["environment"],
+                    status["loaded_modules"]) == ("ready", "synthetic", "test", 14)
+            identities = client.get("/internal/platform/dev-identities").json()
+            assert identities["tenant_id"] == receipt.TENANT
+            actors = {item["key"]: item for item in identities["items"]}
+            assert "service_agent" in actors["service-agent"]["roles"]
+            assert "platform_admin" in actors["platform-admin"]["roles"]
+
+            def read(path, key):
+                result = client.get(path, headers={"Authorization": actors[key]["authorization"]})
+                result.raise_for_status()
+                return result.json()
+
+            def counters():
+                world = read("/internal/platform/world", "platform-admin")
+                assert world["tenant_id"] == receipt.TENANT
+                return world["relayed_events"], len(read("/internal/platform/outbox", "platform-admin")["items"])
+
+            before = counters()
+            rows = read("/api/v1/work-items", "service-agent")["items"]
+            ids = {row["work_item_id"] for row in rows if row["status"] == "completed"
+                   and row["title"].startswith("合成瀏覽器驗收案件 ")}
+            assert len(ids) == 12 and all(key.startswith("support:") for key in ids)
+            assert before == counters()
+
+
+@pytest.mark.parametrize("negative,code", [(False, 0), (True, 1)])
+def test_browser_count_assertion_only(negative, code):
+    module = (receipt.HERE / "browser.mjs").as_uri()
+    script = f'import {{ assertCompleted }} from "{module}"; assertCompleted(12, {json.dumps(negative)});'
+    proc = subprocess.run(["node", "--input-type=module", "--eval", script], capture_output=True)
+    assert proc.returncode == code
+    if negative:
+        assert b"ERR_ASSERTION" in proc.stderr and b"completed-count" in proc.stderr
+
+
+def test_missing_playwright_is_nonzero_without_launch(tmp_path):
+    admin = tmp_path / "apps/admin"
+    admin.mkdir(parents=True)
+    (admin / "package.json").write_bytes((receipt.ROOT / "apps/admin/package.json").read_bytes())
+    proc = subprocess.run(["node", receipt.HERE / "browser.mjs", "--preflight"],
+                          cwd=tmp_path, capture_output=True, env=run.environment())
+    assert proc.returncode == 2 and b"Playwright" in proc.stderr
+
+
+def test_isolated_environment(monkeypatch):
+    monkeypatch.setenv("LONGHAO_ENV", "production")
+    monkeypatch.setenv("LONGHAO_TEST_DATABASE_URL", "unused")
+    monkeypatch.setenv("NODE_OPTIONS", "unused")
+    env = run.environment()
+    assert env["LONGHAO_ENV"] == "test" and env["LONGHAO_SYNTHETIC_PROVIDERS"] == "true"
+    assert "LONGHAO_TEST_DATABASE_URL" not in env and "NODE_OPTIONS" not in env
+
+
+@pytest.mark.parametrize("screen", list(receipt.PROBES))
+def test_missing_node_is_blocked(tmp_path, monkeypatch, screen):
+    monkeypatch.setattr(run.shutil, "which", lambda _: None)
+    rows = receipt.ledger(receipt.sources())
+    context = dict(product_sha="a" * 40, tool_sha="a" * 40, run_id="fixture", tenant_id=receipt.TENANT,
+                   negative=False, channel="chrome")
+    output = tmp_path / "blocked"
+    assert run.collect(output, context, rows, [screen]) == 2
+    recorded = json.loads((output / "receipt.json").read_bytes())
+    assert recorded["exit_code"] == 2 and recorded["result"] == "BLOCKED"
+    assert recorded["problem"] == "Node and npm required"
+    assert recorded["totals"]["PASS"] == 0
+    assert all(not case["executed"] and not case["evidence"] for case in recorded["cases"])
+    assert [r["case_id"] for r in recorded["cases"] if r["result"] == "BLOCKED"] == [screen]
+    assert recorded["acceptance"] == "NOT_RUN" and list(output.iterdir()) == [output / "receipt.json"]
+    with pytest.raises(FileExistsError):
+        run.collect(output, context, rows, [screen])
+
+
+def test_unmapped_cli_roundtrip(tmp_path):
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    output = tmp_path / "unmapped"
+    options = [output, "--product-sha", head, "--tool-sha", head, "--run-id", "cli-test",
+               "--case", "UC-01-A", "--case", "E2E-01"]
+
+    def invoke(script, *args):
+        return subprocess.run([sys.executable, receipt.HERE / script, *args],
+                              cwd=tmp_path, capture_output=True, text=True)
+
+    run_result = invoke("run.py", *options)
+    assert run_result.returncode == 2 and "BLOCKED" in run_result.stdout, run_result.stderr
+    raw = (output / "receipt.json").read_bytes()
+    result = json.loads(raw)
+    assert result["commands"] == {} and result["totals"]["PASS"] == 0
+    assert result["totals"]["BLOCKED"] == len(result["selected"]) > 2
+    verify_result = invoke("receipt.py", *options, "--receipt-sha256", receipt.digest(raw))
+    assert verify_result.returncode == 2 and "BLOCKED" in verify_result.stdout
+    assert "digest mismatch" in invoke("receipt.py", *options, "--receipt-sha256", "0" * 64).stderr
+
+
+@pytest.mark.parametrize("product,tool", [("short", "a" * 40), ("a" * 40, "0" * 40)])
+def test_binding_requires_full_expected_sha(product, tool):
+    with pytest.raises(ValueError, match="SHA|checkout"):
+        receipt.binding(product, tool, "fixture", "chrome", False)
+
+
+def browser_pair():
+    """Explicit hosted/desktop entry point. Never invoked by offline pytest discovery."""
+    args, _, _, selected = receipt.arguments()
+    receipt.require(not args.negative and selected == [receipt.SCREEN] and len(args.run_id) <= 71,
+                    "supply one S00.1 run prefix of at most 71 characters")
+    args.folder.mkdir(parents=True, exist_ok=False)
+    runs = [("positive", receipt.SCREEN, 0), ("negative", receipt.SCREEN, 1)]
+    # ci.yml supplies UX5_SHA and retains pair/*/{receipt.json,effects-*.json,work-*.png}.
+    # Keep the desktop smoke pair unchanged and give the candidate its own S21.2 receipt.
+    if "UX5_SHA" in os.environ:
+        receipt.require(os.environ["UX5_SHA"] == args.product_sha == args.tool_sha, "wrong hosted candidate")
+        runs.append(("recovery", "S21.2", 0))
+    for name, screen, expected in runs:
+        output = args.folder / name
+        options = [output, "--case", screen, "--product-sha", args.product_sha, "--tool-sha", args.tool_sha,
+                   "--channel", args.channel, "--run-id", f"{args.run_id}-{name}"]
+        if expected:
+            options.append("--negative")
+        code = subprocess.run([sys.executable, receipt.HERE / "run.py", *options]).returncode
+        receipt.require(code == expected, f"{name} runner exited {code}")
+        raw = receipt.artifact(output, "receipt.json")
+        verify = [sys.executable, receipt.HERE / "receipt.py", *options, "--receipt-sha256", receipt.digest(raw)]
+        check = subprocess.run(verify)
+        report = receipt.decode(raw)
+        receipt.require(check.returncode == report["exit_code"] == expected, f"{name} receipt mismatch")
+        probe = next(row for row in report["cases"] if row["case_id"] == screen)
+        receipt.require(probe["executed"] == 1 and probe["skipped"] == 0 and
+                        probe["result"] == ("FAIL" if expected else "PASS"), "missing smoke result")
+        if screen == "S21.2":
+            # The same genuine files must fail with a different run pin, for that reason.
+            verify[verify.index("--run-id") + 1] = args.run_id + "-positive"
+            mixed = subprocess.run(verify, capture_output=True, text=True)
+            receipt.require(mixed.returncode == 2 and "mixed browser run or entry" in mixed.stderr,
+                            "recovery verifier did not reject the mixed run")
+            print("S21.2 verified. Wrong run ID rejected. Coverage remains PARTIAL.")
+        if expected:
+            receipt.require(probe["reason"] == "completed-count", "negative failed for the wrong reason")
+    print("Workbench probe distinguished 12 from 13. UX5 coverage remains PARTIAL.")
+
+
+if __name__ == "__main__":
+    browser_pair()
+
+
+FAILURE_PROBES = ("service", "people", "refund", "reconciliation", "delivery", "recovery", "aml", "research")
+
+
+def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    context, rows = receipt.binding(head, head, "combined", "chrome", False)
+    context["selected"] = list(rows)
+    repo, output = tmp_path / "product", tmp_path / "evidence"
+    repo.mkdir()
+    output.mkdir()
+    observed = []
+    active = receipt.probes(context["selected"])
+    names = {p.command for p in active if p.world}
+    assert {"people", "delivery", "refund", "reconciliation", "recovery"} <= names and "analytics" not in names
+    batches = []
+
+    @contextmanager
+    def fixture(root, env, commands):
+        batch = {p.name.removesuffix("-binding.json") for p in root.glob("*-binding.json")}
+        batches.append(batch)
+        assert not (root / "listener.port").exists()
+        (root / "listener.port").touch()
+        for name in batch:
+            assert receipt.decode((root / f"{name}-binding.json").read_bytes()) == context
+        yield "offline"
+        for name in batch:
+            (root / f"{name}-world.json").write_text(name)
+        commands["fixture"] = 0
+
+    def dispatch(args, **kwargs):
+        probe = active[len(observed)]
+        assert args == ["node", receipt.HERE / probe.script, "offline", output]
+        assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=probe.entry, widths=receipt.WIDTHS)
+        observed.append(probe.command)
+        return subprocess.CompletedProcess(args, int(probe.command in failures))
+
+    monkeypatch.setattr(run, "prepare", lambda *args: None)
+    monkeypatch.setattr(run, "fixture", fixture)
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    failures = {"matching", *FAILURE_PROBES}
+    commands = {}
+    run.capture(repo, output, context, commands)
+    assert batches == [names - {"aml", "research", "profile", "compliance", "revenue"},
+                       {"profile"}, {"aml"}, {"research"}, {"compliance"}, {"revenue"}]
+    assert observed.index("refund") < observed.index("reconciliation") < observed.index("delivery") < observed.index("recovery")
+    assert observed == [p.command for p in active]
+    assert len(set(observed)) == len(active)
+    assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, **dict.fromkeys(failures, 1)}
+    for probe in active:
+        if probe.world:
+            assert (output / f"{probe.evidence_stem}-world.json").read_text() == probe.command
+
+
+def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
+    """Replay HTTP checks in capture order. UI/PNG samples only test the format."""
+    from fastapi.testclient import TestClient
+    from test_receipt import sample, validate, write_json
+    from test_research import unsafe
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    monkeypatch.setattr(sys, "argv", ["run.py", str(tmp_path), "--all", "--product-sha", head,
+                                     "--tool-sha", head, "--run-id", "combined"])
+    _, context, rows, selected = receipt.arguments()
+    active = receipt.probes(selected)
+    assert selected == list(rows) and active == list(receipt.PROBES.values())
+    # These probes explicitly reject offline format samples as browser evidence.
+    browser_required = {"S00.2", "S18.3", "S15.2"}
+    blocked = receipt.report(tmp_path, context, rows, selected, {}, "offline")
+    for screen in browser_required:
+        assert next(r for r in blocked["cases"] if r["case_id"] == screen)["result"] == "BLOCKED"
+    selected = [key for key in selected if key not in browser_required]
+    context["selected"] = selected
+    active = receipt.probes(selected)
+    worlds, traces = {}, {}
+    monkeypatch.chdir(receipt.ROOT)
+    monkeypatch.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
+    monkeypatch.syspath_prepend(str(receipt.ROOT))
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        for batch in run.fixture_groups(selected):
+            directory = tmp_path / batch[0].fixture
+            directory.mkdir()
+            for probe in batch:
+                if probe.world:
+                    write_json(directory / f"{probe.command}-binding.json", context)
+            app, fixtures = run.build_worlds(directory)
+            worlds.update(fixtures)
+            with TestClient(app) as client:
+                actors = {row["key"]: row for row in client.get("/internal/platform/dev-identities").json()["items"]}
+                for probe in batch:
+                    name = probe.command
+                    if name == "browser":
+                        cases = client.get("/api/v1/work-items", headers={
+                            "Authorization": actors["service-agent"]["authorization"],
+                        }).json()["items"]
+                        assert sum(row["status"] == "completed" and row["title"].startswith("合成瀏覽器驗收案件 ")
+                                   for row in cases) == 12
+                        continue
+                    module = import_module(f"test_{name}")
+                    world = fixtures.get(name)
+                    checks = []
+                    for width in receipt.WIDTHS:
+                        if name == "audit":
+                            result = module.exercise(client, world, f"合成抽樣 combined {width}")
+                            check = module.format_check(width, *result)
+                        elif name == "matching":
+                            check = module.exercise(client, world, width)
+                        else:
+                            check = module.exercise(client, actors, world, width)
+                        checks.append(check)
+                    traces[name] = dict(binding=context, entry=probe.entry, platform="linux", os_version="offline",
+                                        headed=False, checks=checks, result="PASS")
+
+    _, _, codes = sample(tmp_path)
+    for path in tmp_path.glob("*.json"):
+        write_json(path, dict(receipt.decode(path.read_bytes()), binding=context))
+    assert worlds["recovery"].refund is worlds["refund"]
+    assert worlds["recovery"].world is worlds["refund"].world
+    assert worlds["recovery"].provider.submit_calls == ["ux4-finance-" + worlds["refund"].identifier]
+    originals = {name: world.evidence(context) for name, world in worlds.items()}
+    for name, trace in traces.items():
+        extra = [originals[name]] if name in originals else []
+        import_module(f"test_{name}").artifacts(tmp_path, trace, *extra)
+    codes.update({p.command: 0 for p in active})
+    report = receipt.report(tmp_path, context, rows, selected, codes)
+    assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == receipt.PROBES.keys() - browser_required
+    assert report["totals"] == dict(PASS=len(active), BLOCKED=len(selected) - len(active),
+                                    FAIL=0, NOT_RUN=len(browser_required))
+    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+    checked = validate(tmp_path, context, rows, selected, report)
+    assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
+    # A real assertion failure must outrank the unmapped rows even with --all.
+    for name in FAILURE_PROBES:
+        probe, = [p for p in active if p.command == name]
+        path = tmp_path / f"{probe.evidence_stem}.json"
+        failed = json.loads(json.dumps(traces[name]))
+        failed["result"] = "FAIL"
+        if name == "research":
+            unsafe(failed["checks"][1])
+        elif name == "reconciliation":
+            from test_reconciliation import wrong_amount
+
+            wrong_amount(failed["checks"][1])
+        else:
+            failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
+        write_json(path, failed)
+        failure = receipt.report(tmp_path, context, rows, selected, {**codes, name: 1})
+        assert failure["totals"] == dict(report["totals"], FAIL=1, PASS=len(active) - 1)
+        failed_row, = (row for row in failure["cases"] if row["result"] == "FAIL")
+        assert failed_row["test_id"] == f"{name}.mjs::{name}" and failed_row["evidence"]
+        assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1
+        write_json(path, traces[name])
+    # Even a self-consistent S21.2 trace must refer to S16.2's original payment.
+    recovery_path = tmp_path / "effects-recovery-world.json"
+    recovery = json.loads(recovery_path.read_bytes())
+    recovery["impact"]["source"]["invoice"]["invoice_number"] = "other"
+    write_json(recovery_path, recovery)
+    with pytest.raises(ValueError, match="different refund and recovery originals"):
+        receipt.report(tmp_path, context, rows, selected, codes)
+    write_json(recovery_path, originals["recovery"])
+    for command in codes:
+        incomplete = dict(codes)
+        del incomplete[command]
+        with pytest.raises(ValueError, match="missing or failed command"):
+            validate(tmp_path, context, rows, selected, dict(report, commands=incomplete))
+    for change in (dict(run_id="other"), dict(product_sha="0" * 40), dict(tool_sha="0" * 40)):
+        write_json(tmp_path / "matching-world.json", dict(originals["matching"], binding=dict(context, **change)))
+        with pytest.raises(ValueError, match="mixed matching world"):
+            validate(tmp_path, context, rows, selected, report)
+    write_json(tmp_path / "matching-world.json", originals["matching"])
+    write_json(tmp_path / "analytics.json", dict(traces["analytics"], binding=dict(context, selected=["S21.4"])))
+    with pytest.raises(ValueError, match="mixed browser run"):
+        receipt.report(tmp_path, context, rows, selected, codes)

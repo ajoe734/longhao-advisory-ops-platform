@@ -1,12 +1,21 @@
 """Read-only UC-20 adapter over the published M14 audit event reader."""
 from __future__ import annotations
 
-from datetime import datetime
+from copy import deepcopy
+from datetime import UTC, datetime
+from functools import lru_cache
+from itertools import islice
+from typing import Iterator
 from uuid import UUID
 
-from longhao_platform.synthetic_identities import PERSONAS, SYNTHETIC_TENANT_ID
+import yaml
+from jsonschema import Draft202012Validator, FormatChecker
+
+from longhao_platform.contracts import ROOT
 from longhao_platform.types import PlatformError, Principal, utc_now
 from modules.finance_control.domain import ActorContext, DomainError
+
+from .population import approved_scope, digest, verify_population
 
 AUDITOR = frozenset({"internal_auditor"})
 OWNER = frozenset({"control_remediation_owner"})
@@ -16,6 +25,8 @@ _SNAPSHOT_FIELDS = (*_SAFE_FIELDS, "actor_id", "correlation_id", "evidence_asset
 
 
 def directory(actor: Principal, *, owners: bool) -> list[dict]:
+    from longhao_platform.synthetic_identities import PERSONAS, SYNTHETIC_TENANT_ID
+
     if actor.tenant_id != SYNTHETIC_TENANT_ID:
         return []
     candidates = OWNER if owners else AUDITOR
@@ -30,7 +41,7 @@ def wire_time(value: datetime | None = None) -> str:
     return (value or utc_now()).isoformat().replace("+00:00", "Z")
 
 
-def _observable(row: dict, record: dict, actor: Principal) -> bool:
+def _observable(row: dict, record: dict, actor: Principal, occurred_utc: datetime) -> bool:
     # Preserve the M14 classification boundary even when the principal has
     # several roles. UC-20 approves identified internal evidence only.
     return (
@@ -39,46 +50,155 @@ def _observable(row: dict, record: dict, actor: Principal) -> bool:
         and row["action"] != "restricted"
         and any(row["aggregate_type"] == scoped["aggregate_type"] and row["aggregate_id"] == scoped["aggregate_id"]
                 for scoped in record["scopes"])
-        and record["period_start"] <= row["occurred_at"][:10] < record["period_end"]
+        and record["period_start"] <= occurred_utc.date().isoformat() < record["period_end"]
     )
 
 
+@lru_cache(maxsize=1)
+def _components() -> dict:
+    return yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))["components"]
+
+
+@lru_cache(maxsize=8)
+def audit_schema(name: str) -> Draft202012Validator:
+    components = _components()
+    if name == "AuditEventPage":
+        # Only the provider's event time may carry an offset. Detach the
+        # shared YAML timestamp alias so audit metadata stays UTC-only.
+        components = deepcopy(components)
+        fields = components["schemas"]["AuditEvent"]["properties"]
+        stamp = fields["occurred_at"]
+        fields["occurred_at"] = {
+            **stamp,
+            "pattern": stamp["pattern"].replace("Z$", r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$"),
+        }
+    return Draft202012Validator(
+        {"$ref": f"#/components/schemas/{name}", "components": components},
+        format_checker=FormatChecker(),
+    )
+
+
+def _invalid_page() -> PlatformError:
+    return PlatformError(409, "AUDIT_POPULATION_INVALID_PAGE")
+
+
+def _context(actor: Principal) -> ActorContext:
+    return ActorContext(str(actor.tenant_id), str(actor.actor_id), actor.roles, purpose="internal_audit")
+
+
 class M14AuditEvidence:
-    def __init__(self, world):
-        self.service = world.service("M14", "service") if world else None
+    def __init__(self, world=None, *, source=None):
+        self.service = world.service("M14", "service") if world else source
 
     def _page(self, actor: Principal, cursor: str | None, limit: int, as_of: datetime, correlation_id: str) -> dict:
         if self.service is None:
             raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True)
-        context = ActorContext(str(actor.tenant_id), str(actor.actor_id), actor.roles, purpose="internal_audit")
         try:
-            return self.service.list_audit_events(
-                context, cursor=cursor, limit=limit, as_of=as_of, correlation_id=correlation_id,
-            ).data
+            result = self.service.list_audit_events(
+                _context(actor), cursor=cursor, limit=limit, as_of=as_of, correlation_id=correlation_id,
+            )
+            # Only a successful list_audit_events receipt authorizes use of its body.
+            status = getattr(result, "status", None)
+            if not isinstance(status, int) or (status != 200 and not 400 <= status < 600):
+                raise _invalid_page()
+            if status != 200:
+                raise PlatformError(
+                    status if status < 500 else 503, "AUDIT_EVIDENCE_UNAVAILABLE",
+                    retryable=status == 429 or status >= 500,
+                )
+            batch = getattr(result, "data", None)
+            if not audit_schema("AuditEventPage").is_valid(batch):
+                raise _invalid_page()
+            return batch
         except DomainError as error:
             raise PlatformError(error.status, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=error.retryable) from error
+        except OSError as error:
+            raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True) from error
+
+    def _rows(self, actor: Principal, plan: dict, cursor: str | None, correlation_id: str) -> Iterator[dict]:
+        approved_scope(plan)
+        as_of = datetime.fromisoformat(plan["approval"]["at"])
+        while True:
+            batch = self._page(actor, cursor, 200, as_of, correlation_id)
+            rows = batch["items"]
+            next_cursor = batch["next_cursor"]
+            if datetime.fromisoformat(batch["as_of"]) != as_of:
+                raise _invalid_page()
+            previous = cursor
+            visible = []
+            for row in rows:
+                # M14's UUID cursor is exclusive. Check progress before filtering
+                # so even a loop through entirely hidden rows terminates.
+                identifier = row["id"]
+                if str(UUID(identifier)) != identifier or (previous is not None and identifier <= previous):
+                    raise _invalid_page()
+                try:
+                    occurred_utc = datetime.fromisoformat(row["occurred_at"]).astimezone(UTC)
+                except (ValueError, OverflowError) as error:
+                    raise _invalid_page() from error
+                if occurred_utc > as_of or type(row["version"]) is not int:
+                    raise _invalid_page()
+                previous = identifier
+                if _observable(row, plan, actor, occurred_utc):
+                    visible.append(row)
+            if next_cursor is not None and (not rows or next_cursor != previous):
+                raise _invalid_page()
+            for row in visible:
+                if not row["action"]:
+                    raise _invalid_page()
+                yield row
+            if next_cursor is None:
+                return
+            cursor = next_cursor
 
     def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str) -> dict:
-        # Freeze at plan approval to exclude any activity after the authorized scope snapshot.
-        as_of = datetime.fromisoformat(plan["approval"]["at"])
-        visible = []
-        while len(visible) <= limit:
-            batch = self._page(actor, cursor, 200, as_of, correlation_id)
-            visible.extend(row for row in batch["items"] if _observable(row, plan, actor))
-            cursor = batch["next_cursor"]
-            if cursor is None:
-                break
+        visible = list(islice(self._rows(actor, plan, cursor, correlation_id), limit + 1))
         # A continuation token references only a row the caller is allowed to see.
         return {
             "items": [{field: row[field] for field in _SAFE_FIELDS} for row in visible[:limit]],
             "next_cursor": visible[limit - 1]["id"] if len(visible) > limit else None,
         }
 
-    def capture(self, actor: Principal, plan: dict, source_id: UUID, correlation_id: str) -> dict:
-        # M14 orders canonical UUID strings and uses an exclusive cursor.
-        cursor = str(UUID(int=source_id.int - 1)) if source_id.int else None
-        as_of = datetime.fromisoformat(plan["approval"]["at"])
-        rows = self._page(actor, cursor, 1, as_of, correlation_id)["items"]
-        if not rows or UUID(rows[0]["id"]) != source_id or not _observable(rows[0], plan, actor):
+    def require_source_access(self, actor: Principal, plan: dict, snapshot: dict, correlation_id: str) -> None:
+        """Recheck visibility of the original event and subject without recapturing its contents."""
+        for row in self._rows(actor, plan, None, correlation_id):
+            if row["id"] < snapshot["id"]:
+                continue
+            if all(row[key] == snapshot[key] for key in ("id", "aggregate_type", "aggregate_id")):
+                return
+            # M14 orders by event UUID. A later event cannot authorize a missing original.
+            break
+        raise PlatformError(404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE")
+
+    def capture(self, actor: Principal, plan: dict, source_id: UUID | None, correlation_id: str) -> tuple[dict | None, dict | None]:
+        """Scan to the terminal page even if the requested original is on page one."""
+        manifest = []
+        covered = set()
+        original = None
+        for row in self._rows(actor, plan, None, correlation_id):
+            snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
+            manifest.append({
+                "id": row["id"], "version": row["version"], "outcome": row["outcome"],
+                "source_sha256": digest(snapshot),
+            })
+            covered.add((row["aggregate_type"], row["aggregate_id"]))
+            if row["id"] == str(source_id):
+                original = deepcopy(snapshot)
+        if source_id is not None and original is None:
             raise PlatformError(404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE")
-        return {field: rows[0][field] for field in _SNAPSHOT_FIELDS}
+
+        # The v4 reader has no authoritative all-outcome declaration. Its originals
+        # remain readable, but a page, total_estimate or local digest cannot attest them.
+        declare = getattr(self.service, "audit_population_manifest", None)
+        if declare is None:
+            return original, None
+        try:
+            proof = declare(
+                _context(actor), scope=deepcopy(approved_scope(plan)),
+                as_of=datetime.fromisoformat(plan["approval"]["at"]), correlation_id=correlation_id,
+            )
+        except DomainError as error:
+            raise PlatformError(error.status, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=error.retryable) from error
+        except OSError as error:
+            raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True) from error
+        return original, verify_population(plan, manifest, covered, proof)

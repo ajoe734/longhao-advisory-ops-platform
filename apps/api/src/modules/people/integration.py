@@ -1,15 +1,20 @@
 """Synthetic staff identity, evidence and M07 read projections."""
 from __future__ import annotations
 
+from datetime import datetime
 from os import environ
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from longhao_platform.synthetic_identities import PERSONAS
 from longhao_platform.synthetic_world import existing_world
-from longhao_platform.types import Request
+from longhao_platform.types import PlatformError, Principal, Request
+from modules.report_signature.domain import ActorContext, DomainError, ForbiddenError, NotFoundError
+from modules.report_signature.ports import QualifiedCredential
 
-from .policy import ResearchWork, StaffIdentity
+from .policy import PURPOSE, ResearchWork, StaffIdentity
 from .repository import SQLitePeopleRepository
 from .service import PeopleService
 
@@ -23,7 +28,17 @@ class PeopleAuthenticator:
         self.people = people
 
     def authenticate(self, request: Request):
-        return self.people.access_principal(self.base.authenticate(request))
+        principal = self.base.authenticate(request)
+        resource = None
+        if request.method == "POST":
+            match = re.fullmatch(r"/api/v1/report-versions/([^/]+)/signature", request.path)
+            if match:
+                try:
+                    # Normalize the same UUID spellings as M07 before receipt lookup.
+                    resource = str(UUID(match[1]))
+                except ValueError:
+                    pass  # Leave malformed identifiers to M07's path validation.
+        return self.people.access_principal(principal, signing_resource=resource)
 
 
 class SyntheticResearchQueue:
@@ -44,16 +59,67 @@ class SyntheticResearchQueue:
                 report = state.reports.get((tenant, version.report_id))
                 if report is None:
                     continue
-                historical = (report.current_version_id != version_id
-                              or (tenant, version.source_candidate_id) in state.superseded_candidates)
-                status = "superseded" if historical else version.status
-                result.append(ResearchWork(
-                    version_id, report.title, tuple(instrument_key(row) for row in report.instrument_refs),
-                    status, version.valid_until,
-                ))
+                result.append(self._work(state, tenant, version_id, version, report))
             return result
 
         return binding.repository.read(read)
+
+    @staticmethod
+    def _work(state, tenant, version_id, version, report) -> ResearchWork:
+        historical = (report.current_version_id != version_id
+                      or (tenant, version.source_candidate_id) in state.superseded_candidates)
+        return ResearchWork(
+            version_id, report.title, tuple(instrument_key(row) for row in report.instrument_refs),
+            "superseded" if historical else version.status, version.valid_until, version.version,
+        )
+
+    def _signing_service(self, tenant: str):
+        world = existing_world(self.runtime)
+        service = world.service("M07", "service") if world and tenant == world.tenant_id else None
+        if service is None or service.report_access is None or service.eligibility is not self.runtime.people:
+            raise signing_unavailable()
+        return service
+
+    def signing_work(self, principal: Principal, resource: str) -> ResearchWork | None:
+        tenant = str(principal.tenant_id)
+        service = self._signing_service(tenant)
+        context = ActorContext(tenant, str(principal.actor_id), principal.roles)
+
+        def read(state):
+            # Same lineage and member signing grant as M07 preflight. A tenant
+            # queue entry alone does not establish access to a private case.
+            service._check_access(state, context, "request_analyst_signature", {"report_version_id": resource})
+            version = state.versions[(tenant, resource)]
+            report = state.reports[(tenant, version.report_id)]
+            return self._work(state, tenant, resource, version, report)
+
+        try:
+            return service.repository.read(read)
+        except (NotFoundError, ForbiddenError):
+            return None
+        except (DomainError, OSError):
+            raise signing_unavailable() from None
+
+    def credential_expiry(self, tenant: str, actor: str, credential_id: str) -> datetime | None:
+        registry = self._signing_service(tenant).qualifications
+        if registry is None:
+            raise signing_unavailable()
+        try:
+            credential = registry.verify(tenant, actor, credential_id)
+        except ForbiddenError:
+            return None
+        except (DomainError, OSError):
+            raise signing_unavailable() from None
+        if (not isinstance(credential, QualifiedCredential) or not isinstance(credential.expires_at, datetime)
+                or credential.expires_at.utcoffset() is None):
+            raise signing_unavailable()
+        if (credential.signer_id, credential.credential_id, credential.scope) != (actor, credential_id, PURPOSE):
+            return None
+        return credential.expires_at
+
+
+def signing_unavailable() -> PlatformError:
+    return PlatformError(503, "PEOPLE_SIGNING_UNAVAILABLE", "簽署資格暫時無法確認，請稍後重查。", retryable=True)
 
 
 def instrument_key(row: dict) -> str:
