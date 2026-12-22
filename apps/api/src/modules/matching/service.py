@@ -6,11 +6,16 @@ from uuid import uuid4
 from longhao_platform.contracts import EventCatalog
 from longhao_platform.types import PlatformError
 from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION, ServiceCapabilityGate
-from modules.kyc_suitability.domain import AuditEvent, OutboxEvent, new_id, utc_now, wire_time
+from modules.kyc_suitability.domain import (
+    ActorContext, AuditEvent, DependencyUnavailableError, ForbiddenError, OutboxEvent, new_id, utc_now, wire_time,
+)
 from modules.kyc_suitability.repository import Repository
 
 from .domain import MatchingInputs
 from .rules import RULE_VERSION, Decision, evaluate
+from .service_impact import (
+    ContractImpactRequest, ContractLinkPort, compare_portfolios, project_contract_impact, valid_version,
+)
 
 _SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-000000000001"
 _OPERATIONS = {
@@ -73,13 +78,14 @@ class Workspace:
 class MatchingService:
     def __init__(
         self, repository: Repository, sources: MatchingInputs, *, service_capabilities: ServiceCapabilityGate,
-        catalog: EventCatalog, clock=utc_now,
+        catalog: EventCatalog, clock=utc_now, contract_links: ContractLinkPort | None = None,
     ):
         self.repository = repository
         self.sources = sources
         self.service_capabilities = service_capabilities
         self.catalog = catalog
         self.clock = clock
+        self.contract_links = contract_links
 
     def _check_display(self, tenant_id, *, required=True):
         allowed = self.service_capabilities.permits(tenant_id, MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
@@ -104,6 +110,51 @@ class MatchingService:
                 raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
             return self._pending(member)
         return self._view(workspace, evaluate(inputs, self.clock()), member=member, run_version=run_version)
+
+    def contract_impact(self, context: ActorContext, customer_id, *, previous_version, current_version):
+        """Compare two committed evaluations and the contracts they reach. Never writes or ends a contract."""
+        # No route guards this read yet, so repeat the staff rule of the matching routes here.
+        if context.principal_type != "staff" or "suitability_reviewer" not in context.roles:
+            raise PlatformError(403, "matching_staff_required", "需要適合度審查人員權限。")
+        if not valid_version(previous_version) or not valid_version(current_version) or previous_version >= current_version:
+            raise PlatformError(422, "matching_invalid_version", "請依先後指定兩個評估版本。")
+        subject = (context.tenant_id, customer_id)
+        self._check_display(subject[0])
+        inputs = self._inputs(subject)
+        workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
+        runs = {} if workspace is None else {run.version: run for run in workspace.runs}
+        if previous_version not in runs or current_version not in runs:
+            raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
+        previous, current = runs[previous_version], runs[current_version]
+
+        request = ContractImpactRequest(context, customer_id, previous_version, current_version)
+        # The provider call stays outside any repository transaction.
+        try:
+            snapshot = self.contract_links.read(request) if self.contract_links is not None else None
+        except ForbiddenError:
+            raise PlatformError(403, "matching_contract_access_denied", "無法讀取客戶契約關聯。") from None
+        except (DependencyUnavailableError, TimeoutError, ConnectionError):
+            snapshot = None
+        # Approval can be withdrawn while the provider answers.
+        self._check_display(subject[0])
+        now = self.clock()
+        return {
+            "customer_id": customer_id,
+            "previous": self._evaluation_basis(previous), "current": self._evaluation_basis(current),
+            "is_latest": current is workspace.runs[-1],
+            "stale": workspace.runs[-1].decision != evaluate(inputs, now),
+            "portfolios": compare_portfolios(previous.decision, current.decision),
+            **project_contract_impact(request, previous.decision, current.decision, snapshot, now),
+        }
+
+    @staticmethod
+    def _evaluation_basis(run):
+        decision = run.decision
+        return {
+            "evaluation_version": run.version, "evaluated_at": wire_time(run.evaluated_at),
+            "state": decision.state, "reason": decision.reason, "rule_version": decision.rule_version,
+            "assessment_ref": decision.assessment_ref, "profile_version": decision.profile_version,
+        }
 
     def staff_command(self, subject, actor_id, key, expected, action, *, correlation_id):
         def act(workspace, live, now):
