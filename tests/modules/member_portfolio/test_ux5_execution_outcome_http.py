@@ -437,6 +437,116 @@ def test_configured_provider_rejects_a_read_racing_with_writes_during_the_final_
     assert followup.status_code == 404
 
 
+def test_unconfigured_source_rejects_a_reauthorization_racing_with_the_final_profile_version_read(case, monkeypatch):
+    """The four tests above pause on `_decisions`, either the first call
+    (building `outcome`) or the second, final call (confirm_fresh's own
+    re-read). Neither covers a write landing while confirm_fresh is still
+    resolving the *other* read it must finish before taking its one
+    authoritative M02 read: the live M01 profile version `_binding` needs
+    to decide whether the portfolio is still bound. An advisor's GET calls
+    `eligibility.profile_version` five times in total (inside `_visible`/
+    `_binding` for each of `execution_outcome`'s two `_execution_context`
+    calls, plus confirm_fresh's own standalone fetch); the fifth is the one
+    whose value is handed to the final M02 read, so pausing there proves a
+    write landing during *that* read is still caught -- not just one landing
+    during `_decisions`."""
+    original = SyntheticMemberEligibility.profile_version
+    entered, release = Event(), Event()
+    calls = {"n": 0}
+
+    def paused(self, tenant_id, customer_id):
+        calls["n"] += 1
+        if calls["n"] == 5:
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused final profile_version read"
+        return original(self, tenant_id, customer_id)
+
+    monkeypatch.setattr(SyntheticMemberEligibility, "profile_version", paused)
+    with TestClient(create_app(case.runtime)) as writer_client:
+        writer = Seeder(writer_client, case.s.world)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(case.s.call, qa.ADVISOR, "GET", case.exec_path, None, expect=(200, 409))
+            assert entered.wait(timeout=5), "the advisor's GET never reached the final paused profile_version read"
+            current = case.s.call(qa.MEMBER, "GET", case.route)
+            qa.consent(writer, case.route, current.etag)  # reauthorize: same scopes, new authorization version
+            release.set()
+            response = reader.result(timeout=5)
+    assert response.status == 409
+    assert response.body["code"] == "MEMBER_WORKSPACE_CHANGED"
+    # Only the reauthorization itself landed; the stale read's own recheck never re-applied it.
+    requeried = case.s.call(qa.MEMBER, "GET", case.exec_path)
+    assert requeried.status == 200
+    assert requeried.body["adoption_status"] == "adopted"
+
+
+def test_unconfigured_source_rejects_a_read_racing_with_revoked_reporting_during_the_final_profile_version_read(case, monkeypatch):
+    """Same final-profile_version-read race as above, but withdrawing
+    `REPORTING` instead of reauthorizing: the in-flight read must come back
+    404, not the self-report snapshot captured before the withdrawal
+    landed."""
+    original = SyntheticMemberEligibility.profile_version
+    entered, release = Event(), Event()
+    calls = {"n": 0}
+
+    def paused(self, tenant_id, customer_id):
+        calls["n"] += 1
+        if calls["n"] == 5:
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused final profile_version read"
+        return original(self, tenant_id, customer_id)
+
+    monkeypatch.setattr(SyntheticMemberEligibility, "profile_version", paused)
+    with TestClient(create_app(case.runtime)) as writer_client:
+        writer = Seeder(writer_client, case.s.world)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(case.s.call, qa.ADVISOR, "GET", case.exec_path, None, expect=(200, 404, 409))
+            assert entered.wait(timeout=5), "the advisor's GET never reached the final paused profile_version read"
+            current = case.s.call(qa.MEMBER, "GET", case.route)
+            qa.consent(writer, case.route, current.etag, scopes=(qa.ANALYSIS,))
+            release.set()
+            response = reader.result(timeout=5)
+    assert response.status == 404
+    assert response.body["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+
+
+def test_configured_provider_rejects_a_full_revocation_racing_with_the_real_m01_repository_lock(case, monkeypatch):
+    """Same final-read race as the two tests above, but (a) through the
+    provider-backed router (`case.client`) so a verified, non-null
+    `net_profit_minor` is actually at stake, and (b) pausing the *real* M01
+    `InMemoryRepository.read` lock (`customer_identity_application/
+    repository.py`) that `eligibility.profile_version` calls into, instead
+    of monkeypatching the port method itself -- proving the fix holds at the
+    actual lock the production adapter depends on, not just at a
+    conveniently-placed Python seam. The member fully withdraws (empty
+    `scopes`) while that lock is held; the in-flight read must come back 404
+    and never the stale, still-verified `net_profit_minor=700`."""
+    m01 = case.s.world.modules["M01"].repository
+    original = m01.read
+    entered, release = Event(), Event()
+    calls = {"n": 0}
+
+    def paused(callback):
+        calls["n"] += 1
+        if calls["n"] == 5:
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused real M01 repository lock"
+        return original(callback)
+
+    monkeypatch.setattr(m01, "read", paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(case.client.get, f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR))
+        assert entered.wait(timeout=5), "the advisor's GET never reached the real M01 repository lock"
+        revoked_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
+        qa.consent(case.s, case.route, revoked_etag, scopes=())
+        release.set()
+        response = reader.result(timeout=5)
+    assert response.status_code == 404
+    assert response.json()["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+    # Reporting stays withdrawn; a fresh read is rejected the same way, never the stale net_profit_minor=700.
+    followup = case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR))
+    assert followup.status_code == 404
+
+
 def test_correction_surfaces_version_and_change_without_any_frontend_recomputation(case):
     corrected_period = replace(case.provider.original.period, closing_before_costs_minor=9700)
     corrected = replace(

@@ -28,6 +28,7 @@ EVENT = "member_portfolio.changed"
 SET_AUTHORIZATION = "set_member_portfolio_authorization"
 BIND_SOURCE = "bind_member_portfolio_source"
 REPORT_ADOPTION = "report_member_portfolio_adoption"
+_NO_PROFILE_VERSION = object()
 
 
 def wire_time(value: datetime) -> str:
@@ -120,10 +121,22 @@ class MemberPortfolioService:
             raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         return service, version, state
 
-    def _binding(self, tenant_id: UUID, service: MemberService, state: Mapping[str, Any]) -> MemberPortfolioBinding | None:
+    def _binding(
+        self, tenant_id: UUID, service: MemberService, state: Mapping[str, Any],
+        *, profile_version: int | None = _NO_PROFILE_VERSION,
+    ) -> MemberPortfolioBinding | None:
         now = datetime.now(timezone.utc)
         authorization = self._authorization(state)
         portfolio = state["portfolio"]
+        # `eligibility.profile_version` is a real, lockable M01 read. Most
+        # callers want it fetched here, at this call's own point in time.
+        # `_execution_context`'s staleness recheck instead fetches it itself
+        # *before* taking its final, authoritative M02 read and passes the
+        # already-resolved value in, so nothing blocks after that last read.
+        live_profile_version = (
+            self.eligibility.profile_version(tenant_id, service.customer_id)
+            if profile_version is _NO_PROFILE_VERSION else profile_version
+        )
         if (
             service.entitlement_id is None or service.entitlement_version is None
             or service.valid_until is None or service.valid_until <= now
@@ -131,7 +144,7 @@ class MemberPortfolioService:
             or portfolio is None or portfolio["authorization_id"] != authorization["analysis_grant_id"]
             or authorization["policy_version"] != POLICY_VERSION
             or portfolio["profile_version"] != authorization["profile_version"]
-            or portfolio["profile_version"] != self.eligibility.profile_version(tenant_id, service.customer_id)
+            or portfolio["profile_version"] != live_profile_version
             or parse_time(portfolio["source_valid_until"]) <= now
         ):
             return None
@@ -390,26 +403,39 @@ class MemberPortfolioService:
             raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         matches = [row for row in self._decisions(binding) if row.id == decision_id]
         if confirm_fresh:
-            # `_decisions` reads a store outside the M02 aggregate and can block
-            # on or race a concurrent command (reauthorization, a withdrawn
-            # scope, a new adoption report). `execution_outcome` treats this
-            # call's `version` as the authoritative "nothing changed since the
-            # first read" anchor for its own staleness compare -- re-resolve it
-            # *after* this read returns instead of trusting the value captured
-            # before it, otherwise a write landing during this very call stays
-            # invisible to that compare. The first (outcome-building) call
-            # needs no such re-sync: a race during its own `_decisions` read is
-            # already caught by that same outer compare, via this confirming
-            # call's ordinary (pre-read) version capture above.
-            service, version, state = self._record(principal, contract_id)
-            binding = self._binding(principal.tenant_id, service, state)
+            # `_decisions` above, and `eligibility.contract`/`profile_version`/
+            # `customer_for`/`advisor_is_authorized` below, all read outside
+            # the M02 aggregate and can block on or race a concurrent command
+            # (reauthorization, a withdrawn scope, a new adoption report).
+            # Resolve every one of them first; only *then* take the
+            # authoritative M02 version/state as this branch's literal last
+            # read, with nothing blocking after it, so a write landing on M02
+            # during any of the earlier blocking reads still shows up in the
+            # version/scopes this call returns. Reusing the M01 profile
+            # version already resolved above means `_binding` below needs no
+            # M01 read of its own after that final M02 read -- avoiding the
+            # previous round's bug (the M02 snapshot taken *before* these
+            # blocking reads, missing a write landing during them) without
+            # reintroducing this round's bug (ending on another M01 read
+            # *after* the snapshot, missing a write landing during that read
+            # instead). The first (outcome-building) call needs no such
+            # re-sync: a race during its own reads is already caught by the
+            # outer staleness compare, via this confirming call's version.
+            service = self.eligibility.contract(principal.tenant_id, contract_id)
+            profile_version = self.eligibility.profile_version(principal.tenant_id, binding.customer_id)
+            if (
+                service is None
+                or self.eligibility.customer_for(binding.tenant_id, binding.member_id) != binding.customer_id
+                or (self._staff(principal, ADVISOR) and not self._staff(principal, SUPERVISOR)
+                    and not self.eligibility.advisor_is_authorized(binding.tenant_id, principal.actor_id))
+            ):
+                raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
+            version, state = self._read(principal.tenant_id, contract_id)
+            binding = self._binding(principal.tenant_id, service, state, profile_version=profile_version)
             if (
                 binding is None or binding.contract_id != contract_id
                 or REPORTING not in self._authorization(state)["scopes"]
-                or self.eligibility.customer_for(binding.tenant_id, binding.member_id) != binding.customer_id
                 or (self._member(principal) and principal.actor_id != binding.member_id)
-                or (self._staff(principal, ADVISOR) and not self._staff(principal, SUPERVISOR)
-                    and not self.eligibility.advisor_is_authorized(binding.tenant_id, principal.actor_id))
             ):
                 raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         if len(matches) != 1 or not self._published_for(matches[0], binding.customer_id):

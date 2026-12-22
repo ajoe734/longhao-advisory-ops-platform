@@ -266,3 +266,83 @@ Round 2 已擴充且本輪沿用的 `apps/api/src/modules/member_portfolio/servi
 `apps/api/src/modules/compliance/entrypoints.py`（本輪未再修改 `entrypoints.py`，只修改 `service.py`）；
 已在本卡 `next` handoff 請 Supervisor 核對平行任務衝突後正式補列，沿用 Round 2 已完成的衝突核對結論
 （`UX5-KPI-DEV-24`、`UX5-OPS-DEV-24`、`DEV-FIX-9A181B129D9D6B75` 均不觸及這兩個檔案）。
+
+## Round 4（Codex 第三輪獨審退修 PR #418，候選 `d6acedc2bae298d81aa073a1770089fb0d614f29`，
+generation `7d509be267684c75a4fae04ba608490e`；base 仍為 `b1da78b6b9685927d9222b9fde21c2630b4f6554`，
+首輪候選 `74b7d664492bcce3b7d4637d17720055250d1816`，Round 2 候選 `74b7d664...`／Round 3 候選 `ac25e073...`）
+
+Round 3 把 `confirm_fresh` 的「重新 `_record`／`_binding`」挪到了 `_decisions` 讀取**之後**，修掉了上一輪的
+反例；但 Codex 第三輪獨審指出 `_record` 本身（`_visible`→`_binding`）與其後緊接著的另一次 `_binding` 呼叫，
+都還會各自再讀一次 `eligibility.profile_version(...)`（真正會等待 M01 `InMemoryRepository.read` 鎖的呼叫，
+`synthetic.py:74-79` → `customer_identity_application/repository.py:148-150`），而這兩次呼叫**所依附的** M02
+`version`/`state` 快照（`_record` 內部 `self._read(...)`）在它們**之前**就已經固定。讀中若有命令在這兩次 M01
+讀取期間落地，其效果一樣不會反映在重查回傳、供外層 `(current, current_version) != (target, version)` 比對
+的那個版本上——問題只是從「卡在 `_decisions`」換成「卡在重查自己最後一次 M01 讀取」，範圍沒有真正縮小。
+
+### 根因與修正邊界
+
+`_execution_context(confirm_fresh=True)` 內，`_decisions` 之後緊接著的區塊需要依序完成三類會阻塞／競速的
+讀取——`eligibility.contract`（重讀 `service`）、`eligibility.profile_version`（M01，`_binding` 判斷是否仍綁定
+所需）、`eligibility.customer_for`／`advisor_is_authorized`（角色與身分核對）——**全部完成後**才能取一次權威
+的 M02 `_read(...)` 當作這次重查最終、不再被任何後續讀取影響的版本快照。`_binding` 新增可選的
+`profile_version` 關鍵字參數：不傳時維持原行為（自行呼叫 `eligibility.profile_version`，其餘七個既有呼叫點
+不變），重查這一處改傳已經解出的值，`_binding` 便不會在這次 M02 快照**之後**再發動 M01 讀取，避免重蹈
+Round 3 的覆轍（只是把「快照前的阻塞讀取」換成「快照後的阻塞讀取」）。沒有改動 `_decisions`／`_authorize_reader`
+／既有 404 條件本身的語意，也沒有重新驗證 `entitlement`／`valid_until` 以外、brief 未點名的欄位（例如
+entitlement 本身在這個重查窗口內被撤銷不在本輪三個反例範圍內，沿用既有 `service` 物件，詳見下方「未驗項」）。
+
+### 逐項修復
+
+| Finding | 根因與修改位置 | 舊版反例 → 新版結果 | 新增測試與證據 |
+| --- | --- | --- | --- |
+| F2（高，連續第三輪退修）最後一次讀後重查仍在重查自己的**最後一次 M01 `profile_version` 讀取**之前固定 version／state | `service.py` 的 `_binding` 新增 `profile_version: int \| None = _NO_PROFILE_VERSION` 關鍵字參數（`_NO_PROFILE_VERSION` 為模組級 sentinel，與合法的 `None` 回傳值區分），未傳時維持原行為。`_execution_context` 的 `confirm_fresh` 區塊重排為：先完成 `eligibility.contract`／`eligibility.profile_version`／`eligibility.customer_for`／`advisor_is_authorized` 這些會阻塞的查核，再取一次 `self._read(...)` 作為此分支最後、也是唯一供外層比對的 M02 版本快照，最後用已解出的 `profile_version` 呼叫 `_binding(..., profile_version=profile_version)`（不再觸發額外 M01 讀取）並核對 `binding`／`contract_id`／`REPORTING` scope／`member_id` | 以三種方式重現「讀中競態在重查自己最後一次 M01 讀取期間落地」：(a) 單元測試監聽 `SyntheticMemberEligibility.profile_version` 的第 5 次呼叫（顧問單次 GET 全程共呼叫 5 次：兩次 `_execution_context` 呼叫各自的 `_visible`→`_binding` 與外層 `_binding` 共 4 次，加上重查自己的 1 次），暫停後由另一 `TestClient` 依目前 ETag 重新授權（同 scopes），放行後讀中競態前的候選回 200 舊 `adopted`，新候選回 409 `MEMBER_WORKSPACE_CHANGED`；(b) 同一暫停點改撤回 `REPORTING`，候選回 404 `MEMBER_WORKSPACE_NOT_FOUND`；(c) 改用真正的 M01 `InMemoryRepository.read`（而非監聽埠方法）在同一次序的第 5 次呼叫暫停，透過 `case.client`（合成 provider、`net_profit_minor=700`）會員全撤權（`scopes=()`），候選回 404 且後續重查同樣 404，從未洩漏撤權前的 `net_profit_minor=700`。三案在候選 `d6acedc2`（修復前）全部重現為 200（即退修文字描述的缺陷），在本輪修復後全部轉為期望結果 | `test_ux5_execution_outcome_http.py` 新增三案：`test_unconfigured_source_rejects_a_reauthorization_racing_with_the_final_profile_version_read`、`test_unconfigured_source_rejects_a_read_racing_with_revoked_reporting_during_the_final_profile_version_read`、`test_configured_provider_rejects_a_full_revocation_racing_with_the_real_m01_repository_lock`（第三案額外以真實 `repository.read` 鎖驗證，不只是監聽埠方法） |
+
+### 修復前後對照（本機重跑）
+
+於候選 `d6acedc2`（修復前，即本次 reopen 的候選）單獨執行上述三個新案：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider \
+  tests/modules/member_portfolio/test_ux5_execution_outcome_http.py \
+  -k "final_profile_version_read or real_m01_repository_lock" --tb=short
+```
+
+修復前（`service.py` 暫時還原為候選 `d6acedc2` 內容）：`3 failed`——
+`test_unconfigured_source_rejects_a_reauthorization_racing_with_the_final_profile_version_read` 得
+`assert 200 == 409`；`test_unconfigured_source_rejects_a_read_racing_with_revoked_reporting_during_the_final_profile_version_read`
+得 `assert 200 == 404`；`test_configured_provider_rejects_a_full_revocation_racing_with_the_real_m01_repository_lock`
+得 `assert 200 == 404`，三者都證明讀中競態確實回傳了讀取開始時的舊快照。還原本輪修復後同一命令
+`3 passed`。
+
+### 可重跑命令與 Round 4 實際結果
+
+沿用上方「可重跑命令」A–E（命令 A 範圍與 Round 3 相同：`tests/modules/member_portfolio/` +
+`qa/test_ux_v4_member_portfolio.py` + `tests/e2e/ux4_uat/test_bound_receipts.py` +
+`qa/test_ux_v4_compliance.py`），於本隔離工作樹根目錄、Round 4 候選（本輪新增修復提交，基準同上）以
+Python 3.12.3、Node（本機安裝版）、TypeScript／Vite（`apps/admin/node_modules` 內版本）重跑：
+
+| 命令 | 通過 | 失敗 | 略過 | 退出碼 | 備註 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| A | 86 | 0 | 0 | 0 | 506 秒；83→86 為本輪新增 F2 三案，其餘不變；既有 Starlette httpx 棄用警告 1 則，未新增 |
+| B | 139 | 0 | 0 | 0 | 本輪未改動任何 TS／面板檔案，次數與 Round 3 相同 |
+| C | 兩個 `tsc --noEmit` 均無輸出；Vite 建置轉換 236 個模組，既有「超過 500 kB」提示未變化 | 0 | 0 | 0 | 單一 chunk 1,079.71 kB，與 Round 3 相同（本輪未改動任何前端檔案） |
+| D | `{"status":"passed","modules":14,"operations":240,"schemas":407,"event_contracts":64,"positive_schema_cases":447,"negative_schema_cases":475}` | 0 | 0 | 0 | operations 數與前三輪相同，本輪未新增或變更任何 OpenAPI operation 或 schema |
+| E | 語法通過（含修改的 `service.py`）；`git diff --check` 另行核對 | 0 | 0 | 0 | 退出碼均 0 |
+
+本輪只修改 `apps/api/src/modules/member_portfolio/service.py`（`_binding` 簽名與 `_execution_context` 的
+`confirm_fresh` 分支）與 `tests/modules/member_portfolio/test_ux5_execution_outcome_http.py`（新增三案），
+以及本文件與 [`execution-outcomes-contract.md`](../../../database/proposals/ux-v5/member/execution-outcomes-contract.md)
+的「存取控制」列。未跑瀏覽器、PG 或 Docker，範圍與前三輪相同。`write_scopes` 仍未正式補列
+`service.py`（沿用 Round 2／3 已完成、本輪未變的衝突核對結論：`UX5-KPI-DEV-24`、`UX5-OPS-DEV-24`、
+`DEV-FIX-9A181B129D9D6B75` 均不觸及該檔案），已在本卡 `next` handoff 再次請 Supervisor 核對後正式補列。
+
+### 未驗項與限制（Round 4）
+
+- 本輪三個新案針對的是 reopen 指出的三個具體競速窗（重授權、撤回 `REPORTING`、全撤權），均落在
+  `_execution_context` 重查分支最後一次可能阻塞的讀取（M01 `profile_version`）期間。重查分支內
+  `eligibility.contract`（M02-world 的契約／權益讀取）本身是否也可能阻塞、以及權益（`entitlement_id`／
+  `valid_until`）在同一讀中窗口被撤銷的競速，不在本輪三個反例範圍內，沿用既有 `service` 物件於
+  `_binding` 比對；若需要涵蓋這個額外窗口，需母卡或後續卡片核定是否要再讀一次 `eligibility.contract`
+  並據此額外拒讀。
+- 真實瀏覽器、PG、外部來源與多裝置時序仍待母卡 UX5-MEMBER 瀏覽器驗收，未在本機或本輪變更。
+- 同 SHA hosted CI 由 bus 記錄，未計入本機通過。
