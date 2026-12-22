@@ -1,6 +1,7 @@
 """Read-only adapters for the actual module stores bound in SyntheticWorld."""
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections import OrderedDict, defaultdict
 from dataclasses import replace
@@ -51,6 +52,20 @@ POLICY_GAP = "正式成本來源尚未取得核定分攤政策，成本與淨貢
 # Sentinel distinguishing "snapshot never read" from "read and resolved to
 # no statement" -- a cached `None` is a legitimate, reusable result.
 _UNSET = object()
+
+# Fixed size, independent of how many snapshots a long-lived `ModuleFacts`
+# ever evicts from `_statement_fingerprints` over its lifetime -- see the
+# `_evicted_fingerprints` Bloom filter on that class for why this has to be
+# a bounded-memory, no-false-negative structure rather than another dict.
+_EVICTED_FILTER_BITS = 1 << 20
+_EVICTED_FILTER_HASHES = 4
+
+
+def _snapshot_filter_bits(snapshot):
+    data = repr(snapshot).encode()
+    for salt in range(_EVICTED_FILTER_HASHES):
+        digest = hashlib.blake2b(bytes([salt]) + data, digest_size=8).digest()
+        yield int.from_bytes(digest, "big") % _EVICTED_FILTER_BITS
 
 
 def scoped(items, tenant):
@@ -276,6 +291,29 @@ class ModuleFacts:
         # fingerprint, so a snapshot whose source only later starts
         # answering can still recover.
         self._statement_fingerprints: OrderedDict[tuple[str, Period], tuple[str, datetime]] = OrderedDict()
+        # `_statement_fingerprints.get(snapshot)` returning `None` is
+        # ambiguous between "this snapshot was never resolved" and "it was
+        # resolved once, then its fingerprint aged out of the bounded LRU
+        # above" -- and accepting the latter as the former means a snapshot
+        # whose fingerprint was evicted gets treated as a first resolution,
+        # silently accepting whatever the port now answers. That is the same
+        # version-drift hole `_statement_fingerprints` exists to close, just
+        # reopened at *its own* eviction boundary -- raising `_FINGERPRINT_
+        # LIMIT` again would only move that boundary, not remove it, for the
+        # same reason raising `_SNAPSHOT_CACHE_LIMIT` did not fix the
+        # original hole. Closing it exactly would need to remember every
+        # evicted key forever, which is the unbounded growth this class
+        # exists to avoid. A Bloom filter is the standard bounded-memory
+        # answer to "was this key ever seen" without that growth: fixed
+        # size for the life of the instance, no false negatives (a snapshot
+        # this filter marks is never later reported as unmarked), only
+        # false positives -- which can only make `_statement` *more*
+        # conservative (reject a handful of genuinely-fresh snapshots as
+        # "maybe evicted" once), never less. A snapshot flagged by it is
+        # rejected the same way a version mismatch is: cost and net
+        # contribution stay unknown rather than being served on an
+        # assumption this class cannot verify.
+        self._evicted_fingerprints = bytearray(_EVICTED_FILTER_BITS // 8)
         # SyntheticWorldCostStatementPort is the one source this card treats
         # as carrying a confirmed allocation policy, and only because a
         # caller chose to inject it explicitly for dev/test use. Any other
@@ -772,6 +810,14 @@ class ModuleFacts:
                 rows.append(Sample(start.id, start.finished_at, ZERO, ZERO, (ref,), state="pending"))
         return Dataset("m09-original-lookup-v1", tuple(rows))
 
+    def _fingerprint_possibly_evicted(self, snapshot):
+        return all(self._evicted_fingerprints[bit // 8] & (1 << (bit % 8))
+                   for bit in _snapshot_filter_bits(snapshot))
+
+    def _mark_fingerprint_evicted(self, snapshot):
+        for bit in _snapshot_filter_bits(snapshot):
+            self._evicted_fingerprints[bit // 8] |= 1 << (bit % 8)
+
     def _statement(self, tenant, period):
         # The injected port is the single read path: a missing or failing
         # explicit source never falls back to the synthetic world registry,
@@ -801,7 +847,19 @@ class ModuleFacts:
                 fingerprint = (result.version, result.recorded_at)
                 known = self._statement_fingerprints.get(snapshot)
                 if known is None:
-                    self._statement_fingerprints[snapshot] = fingerprint
+                    if self._fingerprint_possibly_evicted(snapshot):
+                        # No entry, but the Bloom filter says this snapshot
+                        # was very likely resolved before and aged out of
+                        # the bounded LRU below -- never treat that as a
+                        # first resolution, which would silently accept
+                        # whatever the port now answers for it. Reject the
+                        # same way a version mismatch is rejected: cost and
+                        # net contribution stay unknown instead of being
+                        # served on an assumption this instance can no
+                        # longer verify.
+                        result = None
+                    else:
+                        self._statement_fingerprints[snapshot] = fingerprint
                 elif known != fingerprint:
                     # This snapshot's cache entry was evicted and a re-read
                     # disagrees with the version/recorded_at already served
@@ -810,14 +868,17 @@ class ModuleFacts:
                     # later read that lines back up with it can still
                     # succeed, but this one stays unknown.
                     result = None
-                # Mark this snapshot most-recently-touched regardless of
-                # which branch ran above, then bound the dict the same way
-                # `_statement_cache` is bounded below -- a fingerprint only
-                # moves here on a cold resolution, never on a cheap cache
-                # hit, so it ages out far slower than the heavy entry does.
-                self._statement_fingerprints.move_to_end(snapshot)
-                while len(self._statement_fingerprints) > self._FINGERPRINT_LIMIT:
-                    self._statement_fingerprints.popitem(last=False)
+                # Mark this snapshot most-recently-touched, then bound the
+                # dict the same way `_statement_cache` is bounded below --
+                # a fingerprint only moves here on a cold resolution, never
+                # on a cheap cache hit, so it ages out far slower than the
+                # heavy entry does. Skipped when the Bloom-filter branch
+                # above rejected the read without an entry to refresh.
+                if snapshot in self._statement_fingerprints:
+                    self._statement_fingerprints.move_to_end(snapshot)
+                    while len(self._statement_fingerprints) > self._FINGERPRINT_LIMIT:
+                        evicted, _ = self._statement_fingerprints.popitem(last=False)
+                        self._mark_fingerprint_evicted(evicted)
             self._statement_cache[snapshot] = result
             self._statement_cache.move_to_end(snapshot)
             while len(self._statement_cache) > self._SNAPSHOT_CACHE_LIMIT:

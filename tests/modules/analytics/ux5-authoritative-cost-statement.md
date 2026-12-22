@@ -433,3 +433,83 @@ LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytest qa/test_ux_v4_analytics.
 **本輪未變動：** `domain.py`、`cost_statement_port.py`、
 `tests/e2e/ux4_uat/windows/run_windows.py` 均未再改動；`http.py` 宿主注入、
 正式 M14 供應端與正式政策核定仍是本卡保留缺件，此輪未重新驗證。
+
+## 第六輪：Supervisor reopen 的一項 finding（與第四輪 finding 9 同一觸發行為，在新門檻下重現）
+
+候選 `8addc75f8fc0169fb057743b365e884641b723d3`（PR #415，merge-base
+`1b59eb74f4571b19930fc34788bfdbc3e1c78ecf`）獨審，reviewer 已自行重跑確認
+（`test_ux5_authoritative_cost_statement.py` 49 過、本機 `/tmp/v` venv，退出
+0，101.59 秒）與本檔前段所載一致，但退回一項 finding：第五輪新增的
+`_FINGERPRINT_LIMIT` 有上限 LRU（`_statement_fingerprints`）本身的淘汰邊界，
+以更高門檻（2048 次其他快照冷解析）重新打開第四輪 finding 9 描述的版本漂移，
+不是單純重複計次，而是同一缺陷觸發行為在新機制下的重現。
+
+| Finding | 舊候選缺陷 | 重現 | 修正 | 驗證結果 |
+| --- | --- | --- | --- | --- |
+| 1 | `module_facts.py:802`（候選 `8addc75f`）`known = self._statement_fingerprints.get(snapshot)` 為 `None` 時，無法區分「此快照從未解析過」與「此快照解析過，但指紋已被 `_FINGERPRINT_LIMIT` 的 LRU 淘汰」——兩者都回傳 `None`，程式碼只走「視為首次解析，直接存入新指紋並接受候選」這條路徑。當同一 `(tenant, period)` 快照兩次讀取之間，有超過 `_FINGERPRINT_LIMIT`（2048）個其他相異快照成功解析並寫入指紋（:818-820 的 LRU 淘汰擠掉原快照的指紋），下次重讀時即被當成首次解析，照單全收來源新答案的版本，等同第四輪 finding 9 的版本漂移在更高門檻下原樣重現，違反驗收項「同一快照的摘要與下鑽使用一致來源版本」。第五輪新增測試 `test_fingerprints_are_bounded_so_a_long_lived_instance_cannot_accumulate_them_without_limit` 只斷言 `len(fingerprints) <= limit`，未驗證淘汰後重讀同一快照是否仍拒絕版本漂移，未覆蓋此 finding | Supervisor 附帶的最小重現腳本（呼叫正式 `ModuleFacts._statement`，非 mock；`AlternatingPort(v1, v2)` 建立 `PERIOD` 快照得 `v1`，再以 `FillerPort`（對任意期間一律回傳可通過 `matches` 的候選）交錯 `_FINGERPRINT_LIMIT + 10` 個相異快照淘汰其指紋，重讀同一 `PERIOD` 時 port 已改答 `v2`）：還原本檔 `module_facts.py` 至候選 `8addc75f`（修正前）內容、測試檔維持本輪新增版本，執行 `pytest -k fingerprint_eviction`：2 項皆敗，`test_fingerprint_eviction_rejects_a_drifted_re_read_instead_of_treating_it_as_a_first_resolution` 得 `AssertionError: assert CostStatement(..., version='v2', ...) is None`，與 Supervisor 重現描述的「漂移未被攔截」一致。還原回修正版後同一指令 2 過、0 敗 | `module_facts.py` 新增 `_evicted_fingerprints`：固定大小（`_EVICTED_FILTER_BITS = 1<<20`，與讀取次數無關）的 Bloom filter，`_mark_fingerprint_evicted`／`_fingerprint_possibly_evicted` 以 4 個 `blake2b` 雜湊位元讀寫。`_statement_fingerprints` 淘汰一筆（:popitem(last=False)）時同步把該快照標記進此 filter。`_statement`（:813-846）在 `known is None` 時先查 `_fingerprint_possibly_evicted(snapshot)`：若判定「可能已淘汰」則本次結果改為 `None`（與版本不符時的拒絕路徑相同），不寫入新指紋；只有 filter 未標記時才視為真正首次解析並存入指紋。此設計採 Supervisor 建議方向之一「evicted 快照重讀一律視為未知而非當成首次解析」：Bloom filter 保證無偽陰性（曾標記過的快照不會事後被判定未標記），只有偽陽性（極少數真正全新的快照被誤判，結果是多一次不必要的未知，不是漂移），因此只會更保守，不會重開缺口。刻意的代價：指紋一旦被淘汰，之後永遠視為未知，即使來源其實穩定不變也不再復原（見下方「逐項驗收」新增測試 `test_fingerprint_eviction_permanently_withholds_even_a_stable_sources_re_read`）——精確區分「漂移」與「穩定後重讀」需要保留已淘汰的確切指紋內容而非只有「鍵是否曾出現」，同樣是無界記憶體，故未採用。`README.md` 同步記錄此有界記憶體與跨淘汰正確性之間的根本張力及選定方向 | 還原前以上述重現腳本及 `pytest -k fingerprint_eviction` 確認退修存在（見前欄，2 敗）。還原回修正版後：同一重現腳本印出 `v1 None False`（`second` 為 `None`，`(TENANT, PERIOD) in facts._statement_fingerprints` 為 `False`），與 Supervisor 描述的「漂移未被攔截」相反，確認已攔截；`pytest -k fingerprint_eviction` 2 過、0 敗，退出 0，13.92 秒 |
+
+還原與重現指令（`git stash push --keep-index -- apps/api/src/modules/analytics/module_facts.py`
+暫存本輪 `module_facts.py` 改動、測試檔維持本輪最終版本，確認退修後立即
+`git stash pop` 還原，未對 git 歷史做任何破壞性改寫）：
+
+```sh
+PYTHONPATH=.:apps/api/src:tests/modules/analytics LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -c '
+from datetime import timedelta
+from test_ux5_authoritative_cost_statement import bare_statement, TENANT, PERIOD
+from modules.analytics.module_facts import ModuleFacts
+from modules.analytics.domain import Period, CostStatement
+class AlternatingPort:
+    def __init__(self,*a): self.answers=list(a); self.calls=0
+    def read(self,t,p):
+        r=self.answers[self.calls%len(self.answers)]; self.calls+=1; return r
+class FillerPort:
+    def __init__(self): self.calls=0
+    def read(self,t,p):
+        self.calls+=1; return CostStatement(t,p.start,p.end,p.as_of,"filler-v1",frozenset(),())
+a=bare_statement(version="v1"); b=bare_statement(version="v2")
+port=AlternatingPort(a,b)
+facts=ModuleFacts(lambda:None,None,cost_statement_source=port)
+first=facts._statement(TENANT,PERIOD)
+limit=facts._FINGERPRINT_LIMIT
+filler=FillerPort(); facts.cost_statement_source=filler
+for i in range(limit+10):
+    facts._statement(TENANT, Period(PERIOD.start,PERIOD.end,PERIOD.as_of+timedelta(microseconds=i+1)))
+facts.cost_statement_source=port
+second=facts._statement(TENANT,PERIOD)
+print(first.version, second.version if second else None, (TENANT,PERIOD) in facts._statement_fingerprints)
+'
+PYTHONPATH=.:apps/api/src:tests/modules/analytics LONGHAO_DECISION_SQLITE_PATH=:memory: \
+  python3 -B -m pytest -p no:cacheprovider -q -ra --tb=short \
+  tests/modules/analytics/test_ux5_authoritative_cost_statement.py -k fingerprint_eviction
+```
+
+還原（候選 `8addc75f`）：重現腳本印出 `v1 v2 False`（版本漂移未被攔截，與
+Supervisor finding 描述一致）；回歸測試 2 敗、0 過，退出 1。修正版：重現腳本
+印出 `v1 None False`；回歸測試 2 過、0 敗，退出 0。
+
+## 逐項驗收（第六輪更新）
+
+| 驗收項 | 程式依據 | 新測試 | 結果 |
+| --- | --- | --- | --- |
+| 同一快照的摘要與下鑽使用一致來源版本且重讀不重複成本（涵蓋指紋 LRU 自身的淘汰邊界） | `module_facts.py::ModuleFacts._evicted_fingerprints`（Bloom filter）、`_mark_fingerprint_evicted`、`_fingerprint_possibly_evicted` 與 `_statement` 內 `known is None` 分支的淘汰判定 | `test_fingerprint_eviction_rejects_a_drifted_re_read_instead_of_treating_it_as_a_first_resolution`（新增，重現 Supervisor 最小重現腳本的漂移情境）、`test_fingerprint_eviction_permanently_withholds_even_a_stable_sources_re_read`（新增，記錄並驗證「指紋淘汰後即使來源穩定也不復原」此刻意取捨，與第四輪「快取淘汰但指紋仍在」時可復原的既有測試互補、不衝突） | 通過。指紋被淘汰後的重讀一律視為未知，不論來源新答案是否與淘汰前一致；既有 `test_eviction_boundary_rejects_a_drifted_re_read_instead_of_silently_mixing_versions`、`test_eviction_boundary_still_recovers_when_the_re_read_matches_the_original_fingerprint`、`test_fingerprints_are_bounded_so_a_long_lived_instance_cannot_accumulate_them_without_limit` 三項既有測試不受影響，繼續通過（僅快取淘汰、指紋仍在時的淘汰邊界不在本輪變動範圍） |
+| 新候選完成獨立審查與必要 CI並明列正式供應端及宿主注入尚缺的接線 | 同前五輪：`http.py:163` 仍未注入任何 `cost_statement_source` | 不適用（待 Codex／Claude2 獨立審查與必要 CI；合併與母卡接回另記） | 待辦：新候選交 reviewer 獨立審查，CI 結果由 candidate lifecycle 記錄 |
+
+## 第六輪回歸
+
+```sh
+PYTHONPATH=.:apps/api/src:tests/modules/analytics LONGHAO_DECISION_SQLITE_PATH=:memory: \
+  python3 -m pytest tests/modules/analytics/test_ux5_authoritative_cost_statement.py -q
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: \
+  python3 -m pytest tests/modules/analytics/ -q --tb=short
+LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytest qa/test_ux_v4_analytics.py -q --tb=short
+```
+
+- `tests/modules/analytics/test_ux5_authoritative_cost_statement.py`（本輪
+  新增 2 項、原 49 項擴為 51 項）：51 過、0 敗，退出 0，135.54 秒。
+- `tests/modules/analytics/` 全套（本輪新增 2 項、原 317 項擴為 319 項）：
+  319 過、0 敗，退出 0，324.84 秒。
+- `qa/test_ux_v4_analytics.py`：22 過、0 敗，退出 0，132.15 秒。
+
+**本輪未變動：** `domain.py`、`cost_statement_port.py`、
+`tests/e2e/ux4_uat/windows/run_windows.py` 均未再改動；`http.py` 宿主注入、
+正式 M14 供應端與正式政策核定仍是本卡保留缺件，此輪未重新驗證。

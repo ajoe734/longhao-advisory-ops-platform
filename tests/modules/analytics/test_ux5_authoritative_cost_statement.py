@@ -86,6 +86,24 @@ one further finding:
     bounded LRU (`_FINGERPRINT_LIMIT`), evicted the same way
     `_statement_cache` is, but at a far larger limit so the finding-9
     protection still holds for any snapshot plausibly still in flight.
+
+Round 6 (reopened again on candidate 8addc75f) adds permanent coverage for
+one further finding:
+
+12. Round 5's fix (finding 11) only moved finding 9's version-drift hole to
+    a new, larger boundary: once a snapshot's fingerprint aged out of
+    `_statement_fingerprints`'s own bounded LRU, `.get(snapshot)` returned
+    `None` -- indistinguishable from "never resolved" -- so a re-read was
+    treated as the snapshot's first resolution and whatever the port now
+    answered was accepted without comparison, exactly the drift finding 9
+    closed, just reachable again past `_FINGERPRINT_LIMIT` other cold
+    resolutions instead of `_SNAPSHOT_CACHE_LIMIT`. Raising the limit again
+    would only move the boundary once more, not remove it -- closing it
+    exactly needs every evicted key remembered forever, which is the exact
+    unbounded growth this class exists to avoid. `_evicted_fingerprints`
+    (a fixed-size Bloom filter, `module_facts.py`) is the bounded-memory
+    answer: a snapshot it flags as possibly-evicted is rejected the same
+    way a version mismatch is, never silently treated as fresh.
 """
 from __future__ import annotations
 
@@ -605,6 +623,83 @@ def test_fingerprints_are_bounded_so_a_long_lived_instance_cannot_accumulate_the
         facts._statement(TENANT, period)
     assert len(facts._statement_fingerprints) <= limit
     assert len(facts._statement_cache) <= facts._SNAPSHOT_CACHE_LIMIT
+
+
+# -- Round 6, finding 1: the fingerprint LRU's own eviction boundary must
+# not reopen finding 9/11's version drift --
+#
+# Round 5's bound (above) stopped `_statement_fingerprints` from growing
+# without limit, but reaching that bound is itself an eviction: `.get(
+# snapshot)` then returns `None`, indistinguishable from "never resolved".
+# The old code treated that as a first resolution and accepted whatever the
+# port now answered -- the exact drift finding 9 closed, just reachable
+# again past `_FINGERPRINT_LIMIT` other cold resolutions instead of
+# `_SNAPSHOT_CACHE_LIMIT`.
+
+def test_fingerprint_eviction_rejects_a_drifted_re_read_instead_of_treating_it_as_a_first_resolution():
+    v1 = bare_statement(version="v1")
+    v2 = bare_statement(version="v2")
+    runtime, world = bootstrap()
+    port = AlternatingPort(v1, v2)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    first = facts._statement(TENANT, PERIOD)
+    assert first is not None and first.version == "v1"
+    limit = facts._FINGERPRINT_LIMIT
+    # Enough *other* snapshots, each one resolving successfully (so each
+    # records its own fingerprint), to push PERIOD's fingerprint out of the
+    # bounded LRU -- mirrors the margin `_evict` uses for `_statement_cache`.
+    facts.cost_statement_source = _MatchingPort()
+    for offset in range(limit + 10):
+        other = Period(PERIOD.start, PERIOD.end, PERIOD.as_of + timedelta(microseconds=offset + 1))
+        facts._statement(TENANT, other)
+    assert (TENANT, PERIOD) not in facts._statement_fingerprints
+    # PERIOD's heavy cache entry is long gone too (`_SNAPSHOT_CACHE_LIMIT`
+    # is far smaller than `_FINGERPRINT_LIMIT`), so this re-read calls the
+    # port again. The port now answers "v2" for PERIOD. Before this fix,
+    # with no fingerprint on record, that looked like PERIOD's first ever
+    # resolution and "v2" was accepted outright -- the same snapshot would
+    # have disagreed with its own first answer ("v1"). The fix must reject
+    # it instead, the same way an in-window version mismatch is rejected.
+    facts.cost_statement_source = port
+    second = facts._statement(TENANT, PERIOD)
+    assert second is None
+    # And the snapshot stays unknown through the real read path too, not
+    # just via the private cache method.
+    assert_unknown(facts)
+
+
+def test_fingerprint_eviction_permanently_withholds_even_a_stable_sources_re_read():
+    """Unlike `_statement_cache`-only eviction (round 4, above) -- where the
+    surviving fingerprint lets a genuinely stable source recover -- once the
+    fingerprint itself is evicted there is nothing left to confirm a re-read
+    against. The Bloom filter marking that snapshot never un-marks it, so
+    this instance withholds it for good rather than gamble that a later
+    re-read "happens" to agree with a version it can no longer remember.
+    This is a deliberate choice: reject direction (a) from the round 6
+    finding -- "一律視為未知" -- over any attempt to still distinguish a
+    genuinely-recovering source from a drifted one once the fingerprint is
+    gone, because that distinction needs exactly the unbounded memory this
+    fix exists to avoid.
+    """
+    stable = bare_statement(version="stable-v1")
+    runtime, world = bootstrap()
+    port = FakePort(stable)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    first = facts._statement(TENANT, PERIOD)
+    assert first is not None and first.version == "stable-v1"
+    limit = facts._FINGERPRINT_LIMIT
+    facts.cost_statement_source = _MatchingPort()
+    for offset in range(limit + 10):
+        other = Period(PERIOD.start, PERIOD.end, PERIOD.as_of + timedelta(microseconds=offset + 1))
+        facts._statement(TENANT, other)
+    assert (TENANT, PERIOD) not in facts._statement_fingerprints
+    facts.cost_statement_source = port
+    again = facts._statement(TENANT, PERIOD)
+    assert again is None
+    # Repeating the read changes nothing -- the rejection is cached and the
+    # Bloom filter mark is permanent, not a one-time "first attempt after
+    # eviction" penalty.
+    assert facts._statement(TENANT, PERIOD) is None
 
 
 # -- Finding 4: a matching statement with no M14 world binding stays absent, not None --
