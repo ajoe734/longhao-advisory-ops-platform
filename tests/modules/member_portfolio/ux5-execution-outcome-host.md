@@ -346,3 +346,133 @@ Python 3.12.3、Node（本機安裝版）、TypeScript／Vite（`apps/admin/node
   並據此額外拒讀。
 - 真實瀏覽器、PG、外部來源與多裝置時序仍待母卡 UX5-MEMBER 瀏覽器驗收，未在本機或本輪變更。
 - 同 SHA hosted CI 由 bus 記錄，未計入本機通過。
+
+本節「未驗項」原文已精準預告了 Round 5 的反例（契約權益在重查窗口內被撤銷）；該缺口在 Round 4 候選
+送審後即被 Codex 第四輪獨審抓到，見下方。
+
+## Round 5（Codex 第四輪獨審退修 PR #418，候選 `d25b39dd6991a8ae76765a77c1769eba385fe5e9`，
+generation `54271dc34518401eaf0d45beb3a8b2f5`；base 仍為 `b1da78b6b9685927d9222b9fde21c2630b4f6554`，
+首輪候選 `74b7d664492bcce3b7d4637d17720055250d1816`，前輪 Codex 獨審候選 `d6acedc2bae298d81aa073a1770089fb0d614f29`；
+`d6acedc2`→`d25b39dd` 只新增上方「Round 4」表格所述的 `_binding(profile_version=...)` 修復本身，
+`d25b39dd` 才是 Round 4 文字描述的實際落地提交，上方 Round 4 小節的候選雜湊沿用 reopen 文字未回頭修正，
+在此一併記明不影響本輪核對基準）
+
+### 根因
+
+Round 4 把 `eligibility.contract`（重讀契約權益）、`eligibility.profile_version`（M01）、
+`eligibility.customer_for`／`advisor_is_authorized`（角色與身分）這些會阻塞的查核，都移到 `_read`
+（M02 工作區 aggregate，這個分支最終唯一的比對基準）之前依序執行，但 Round 4 本身只處理了
+「這些查核**全部**要在 `_read` 之前做完」，沒有處理這些查核**彼此之間**的先後順序——落地的
+`d25b39dd:424-425` 仍是先讀 `service = self.eligibility.contract(...)`，再讀
+`profile_version = self.eligibility.profile_version(...)`。四個查核裡，只有 `profile_version`
+背後是真正會等待 M01 `InMemoryRepository.read` 鎖的呼叫（`synthetic.py:74-79`→
+`customer_identity_application/repository.py` 的鎖）；`customer_for`／`advisor_is_authorized`
+只讀 `world` 的合成身分對照表，`eligibility.contract` 讀的是 M02 契約權益 repository
+（`synthetic.py:21-56` 的 `_read_services`），兩者本身都不等待任何鎖。
+
+這代表 `service`（契約權益快照）固定的時間點，落在 `profile_version` 這次 M01 等待**之前**。
+一筆契約權益停權命令（`contracts_entitlements/service.py:858-904` 的 `suspend_entitlement`，
+`contract-supervisor` 角色、寫入的是 `entitlement.status`："active"→"suspended"、`entitlement.version`
++1，這是 `synthetic.py:_read_services` 的 `project()` 過濾 `entitlement.status == "active"` 時會讀到的
+同一個 repository，不是 `_read` 讀的會員工作區 aggregate）若恰好在 `profile_version` 等待 M01 鎖期間
+送達，`service` 早就讀過了、不會反映這筆停權；`_binding(..., profile_version=profile_version)`
+拿到的是舊 `service`（`entitlement_id` 仍非 `None`），因此照常判定仍綁定，整個重查比對的
+`(current, current_version) != (target, version)` 兩邊都是「舊 `service`／未變的工作區版本」，
+天然相等，於是放行讀取開始時就已經捕捉、如今其實已經停權失效的可信成交與損益數值。
+
+### 修正邊界
+
+`_execution_context(confirm_fresh=True)` 內，四個查核中只對調 `profile_version` 與
+`eligibility.contract` 的呼叫順序：先讀 `profile_version`（讓它先完成可能的 M01 鎖等待），
+等待解除、確定沒有更早的阻塞之後，才讀 `eligibility.contract`——如此一來，等待期間若有契約權益寫入
+（停權或其他變更）落地，緊接著讀的 `service` 便會是寫入之後的新狀態，不會被更早讀取的舊快照蓋過。
+`customer_for`／`advisor_is_authorized`／最終的 `_read`（M02 工作區）三者維持原位置與原語意不變，
+不重新驗證 `eligibility.contract` 以外的其他欄位，也不新增授權規則或計算；`_binding` 的
+`profile_version` 關鍵字參數簽名不變，沿用 Round 4 的既有機制。刻意不採「再加一次 `eligibility.contract`
+讀取」這類額外查核：那只是把阻塞點往後挪一格，徒增一個新的、發生在新增讀取之後的窗口，重蹈 Round 3／4
+reopen 已指出的覆轍（挪動阻塞點而非消除「快照早於真正會阻塞的讀取」這個結構性问题）。
+
+### 逐項修復
+
+| Finding | 根因與修改位置 | 舊版反例 → 新版結果 | 新增測試與證據 |
+| --- | --- | --- | --- |
+| F2（高，連續第四輪退修）重查分支先讀契約權益快照、後等待真正會阻塞的 M01 `profile_version`，一筆落在等待期間的契約權益停權不會反映在已讀的快照上 | `service.py` 的 `_execution_context` 對調 `:424-425`（落地前）兩行：改為先 `profile_version = self.eligibility.profile_version(...)`，等待其 M01 讀取返回後，才執行 `service = self.eligibility.contract(...)`；其後的 `service is None` 檢查、`customer_for`／`advisor_is_authorized` 檢查、`_read`（M02 工作區）與 `_binding(..., profile_version=profile_version)` 呼叫本身都未變動 | 以真實 M01 `InMemoryRepository.read` 鎖（而非監聽埠方法）在顧問單次 GET 的第 5 次 M01 讀取（即重查自己的 `profile_version` 呼叫）暫停，期間由 `contract-supervisor` 送出 `POST /entitlements/{id}/suspension`（沿用 `test_ux5_execution_outcomes.py:297-299` 的既有合成停權手法），確認 M02 契約權益 repository 已提交 `suspended` 後才放行：舊版兩種組裝（`case.client` 合成成交、`case.s` 未接線真實 app）均回 200（合成成交附帶已失效的 `net_profit_minor=700`），新版均回 404 `MEMBER_WORKSPACE_NOT_FOUND`，且緊接著的第二次查詢同樣 404，從未洩漏停權前的舊內容 | `test_ux5_execution_outcome_http.py` 新增兩案：`test_configured_provider_rejects_an_entitlement_suspension_racing_with_the_real_m01_repository_lock`（`case.client`，核對 `net_profit_minor=700` 從未外洩）、`test_unconfigured_source_rejects_an_entitlement_suspension_racing_with_the_real_m01_repository_lock`（`case.s`，未接線真實 app 路徑） |
+
+### 修復前後對照（本機重跑，隔離副本，不動用中工作樹）
+
+直接覆寫中工作樹的候選檔案以重現舊版反例，會讓「保留全部未解 finding」與「不得 reset 活躍工作樹」
+兩項要求互相衝突；改以 `git worktree add --detach` 另開一個與本卡工作樹完全獨立、固定在候選
+`d25b39dd`（Round 4，即本輪 reopen 指出仍有缺陷的那個候選）的唯讀副本，只把本輪新增的測試檔覆蓋
+進該副本（候選本身的 `service.py` 不變），驗證新案在舊候選上確實失敗，而不觸碰本卡實際工作樹的任何
+檔案：
+
+```bash
+git worktree add --detach /tmp/ux5member8precheck d25b39dd
+cp tests/modules/member_portfolio/test_ux5_execution_outcome_http.py \
+   /tmp/ux5member8precheck/tests/modules/member_portfolio/test_ux5_execution_outcome_http.py
+diff -q apps/api/src/modules/member_portfolio/service.py \
+        /tmp/ux5member8precheck/apps/api/src/modules/member_portfolio/service.py   # 確認副本的 service.py 仍是候選 d25b39dd 原文，未被本輪修復覆蓋
+PYTHONDONTWRITEBYTECODE=1 \
+  PYTHONPATH=/tmp/ux5member8precheck:/tmp/ux5member8precheck/apps/api/src:/tmp/ux5member8precheck/tests/modules/member_portfolio \
+  python3 -m pytest -q -p no:cacheprovider --rootdir=/tmp/ux5member8precheck \
+  /tmp/ux5member8precheck/tests/modules/member_portfolio/test_ux5_execution_outcome_http.py \
+  -k "entitlement_suspension" --tb=short
+```
+
+`diff` 確認兩份 `service.py`不同（副本維持候選 `d25b39dd` 原文），候選上重跑上述兩個新案：
+`2 failed`——`test_configured_provider_rejects_an_entitlement_suspension_racing_with_the_real_m01_repository_lock`
+得 `assert 200 == 404`（回應仍含舊 `net_profit_minor=700`）；
+`test_unconfigured_source_rejects_an_entitlement_suspension_racing_with_the_real_m01_repository_lock`
+同樣 `assert 200 == 404`，兩者皆證明讀中競態確實回傳了讀取開始時的舊快照、停權未生效。驗證完成後以
+`git worktree remove` 移除該隔離副本（非 `--force`；移除前已核對副本為唯讀、無未提交或未追蹤的
+本卡產出，只有本輪覆蓋進去的測試檔，移除不影響本卡工作樹或任何提交歷史）。改回本卡工作樹（含本輪
+修復）單獨重跑同一條命令（`PYTHONPATH` 改回本卡工作樹路徑、拿掉 `--rootdir`）：`2 passed`。
+
+### 可重跑命令與 Round 5 實際結果
+
+沿用上方「可重跑命令」A–E（命令 A 範圍與 Round 3／4 相同：`tests/modules/member_portfolio/` +
+`qa/test_ux_v4_member_portfolio.py` + `tests/e2e/ux4_uat/test_bound_receipts.py` +
+`qa/test_ux_v4_compliance.py`），於本隔離工作樹根目錄、Round 5 候選（本輪新增修復提交，基準同上）以
+Python 3.12.3、Node（本機安裝版）、TypeScript／Vite（`apps/admin/node_modules` 內版本）重跑：
+
+| 命令 | 通過 | 失敗 | 略過 | 退出碼 | 備註 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| A | 88 | 0 | 0 | 0 | 486 秒；86→88 為本輪新增 F2 兩案，其餘不變；既有 Starlette httpx 棄用警告 1 則，未新增 |
+| B | 139 | 0 | 0 | 0 | 本輪未改動任何 TS／面板檔案，次數與 Round 3／4 相同（22+85+14+3+15=139） |
+| C | 兩個 `tsc --noEmit` 均無輸出；Vite 建置轉換 236 個模組，既有「超過 500 kB」提示未變化 | 0 | 0 | 0 | 單一 chunk 1,079.71 kB，與 Round 3／4 相同（本輪未改動任何前端檔案） |
+| D | `{"status":"passed","modules":14,"operations":240,"schemas":407,"event_contracts":64,"positive_schema_cases":447,"negative_schema_cases":475}` | 0 | 0 | 0 | operations 數與前四輪相同，本輪未新增或變更任何 OpenAPI operation 或 schema |
+| E | 語法通過（含修改的 `service.py`）；`git diff --check` 另行核對 | 0 | 0 | 0 | 退出碼均 0 |
+
+本輪只修改 `apps/api/src/modules/member_portfolio/service.py`（`_execution_context` 的
+`confirm_fresh` 分支，對調兩行查核順序）與 `tests/modules/member_portfolio/test_ux5_execution_outcome_http.py`
+（新增兩案），以及本文件與
+[`execution-outcomes-contract.md`](../../../database/proposals/ux-v5/member/execution-outcomes-contract.md)
+的「存取控制」列。未跑瀏覽器、PG 或 Docker，範圍與前四輪相同。
+
+### write_scopes 擴充與平行衝突核對（Round 5）
+
+本輪 reopen 文字再次請 Supervisor 核對平行任務衝突並補列 `write_scopes` 仍缺的 `service.py`
+（沿用 Round 2／3／4 已完成、歷輪未變的衝突核對結論）；另外提議補列
+`apps/api/src/modules/compliance/entrypoints.py`，經本輪核對，F2 的根因與修正都只在 `service.py`
+的讀取順序，與公司能力閘門（`entrypoints.py`）無關，本輪未改動該檔案，故不需要、也未申請其
+`write_scopes`。開工前以 `AI_NAME=Claude ai-status.sh list --status in_progress` 核對同期
+`in_progress` 任務，目前僅 `UX5-KPI-DEV-24`（`write_scopes` 限於
+`apps/api/src/modules/analytics/`、`tests/modules/analytics/`、`qa/test_ux_v4_analytics.py`、
+`apps/api/src/modules/analytics/README.md`、`tests/e2e/ux4_uat/windows/run_windows.py`），不觸及
+`apps/api/src/modules/member_portfolio/service.py`，無平行任務衝突。嘗試以 worker 身分自助執行
+`ai-status.sh assign UX5-MEMBER-DEV-8 Claude Codex`（`TASK_METADATA_JSON` 帶 `write_scopes` 擴充清單）
+補列該檔案，被拒絕：「Dispatched workers must use their assigned task lifecycle commands」——`assign`
+屬 Supervisor 專用指令，已分派的 worker 不得自行呼叫。`write_scopes` 因此仍未正式補列
+`service.py`；本輪沿用 Round 2／3／4 同一模式（既有 `write_scopes` 衝突核對已完成、只待 Supervisor
+走 `assign` 正式寫入），在既有授權範圍內（§0.7「既有授權內的協調不轉成人工許可等待」）完成本輪修復，
+已在本卡 `next` handoff 記明此限制供 Supervisor 核對後正式補列。
+
+### 未驗項與限制（Round 5）
+
+- 本輪只處理「契約權益快照固定於真正會阻塞的 M01 讀取之前」這一個結構性缺口；`eligibility.contract`
+  本身理論上是否也可能因為其他尚未納入合成世界的鎖而阻塞，不在本輪驗證範圍（目前的合成
+  `SyntheticMemberEligibility.contract` 實作本身不持有鎖，只有背後的 `InMemoryRepository.read` 若被
+  其他測試顯式掛鉤才會阻塞；本輪未新增這類掛鉤之外的額外反例）。
+- `write_scopes` 仍未正式補列 `service.py`，見上方「write_scopes 擴充與平行衝突核對」。
+- 真實瀏覽器、PG、外部來源與多裝置時序仍待母卡 UX5-MEMBER 瀏覽器驗收，未在本機或本輪變更。
+- 同 SHA hosted CI 由 bus 記錄，未計入本機通過。

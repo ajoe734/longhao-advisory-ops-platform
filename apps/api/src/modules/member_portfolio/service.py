@@ -403,26 +403,32 @@ class MemberPortfolioService:
             raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         matches = [row for row in self._decisions(binding) if row.id == decision_id]
         if confirm_fresh:
-            # `_decisions` above, and `eligibility.contract`/`profile_version`/
+            # `_decisions` above, and `profile_version`/`eligibility.contract`/
             # `customer_for`/`advisor_is_authorized` below, all read outside
             # the M02 aggregate and can block on or race a concurrent command
-            # (reauthorization, a withdrawn scope, a new adoption report).
-            # Resolve every one of them first; only *then* take the
-            # authoritative M02 version/state as this branch's literal last
-            # read, with nothing blocking after it, so a write landing on M02
-            # during any of the earlier blocking reads still shows up in the
-            # version/scopes this call returns. Reusing the M01 profile
-            # version already resolved above means `_binding` below needs no
-            # M01 read of its own after that final M02 read -- avoiding the
-            # previous round's bug (the M02 snapshot taken *before* these
-            # blocking reads, missing a write landing during them) without
-            # reintroducing this round's bug (ending on another M01 read
-            # *after* the snapshot, missing a write landing during that read
-            # instead). The first (outcome-building) call needs no such
-            # re-sync: a race during its own reads is already caught by the
-            # outer staleness compare, via this confirming call's version.
-            service = self.eligibility.contract(principal.tenant_id, contract_id)
+            # (reauthorization, a withdrawn scope, a new adoption report, an
+            # entitlement suspension). Resolve every one of them first; only
+            # *then* take the authoritative M02 version/state as this
+            # branch's literal last read, with nothing blocking after it, so
+            # a write landing on M02 during any of the earlier blocking reads
+            # still shows up in the version/scopes this call returns.
+            # `profile_version` is read *before* `eligibility.contract`: it
+            # is the one backed by a real lock (the M01 repository), so an
+            # entitlement write (e.g. a suspension) landing while this call
+            # waits on that lock must still be visible to the `contract()`
+            # read taken right after it, not missed by a `service` snapshot
+            # already taken earlier. Reusing this profile version in
+            # `_binding` below means `_binding` needs no M01 read of its own
+            # after that final M02 read -- avoiding the previous round's bug
+            # (the M02 snapshot taken *before* these blocking reads, missing
+            # a write landing during them) without reintroducing this
+            # round's bug (ending on another M01 read *after* the snapshot,
+            # missing a write landing during that read instead). The first
+            # (outcome-building) call needs no such re-sync: a race during
+            # its own reads is already caught by the outer staleness
+            # compare, via this confirming call's version.
             profile_version = self.eligibility.profile_version(principal.tenant_id, binding.customer_id)
+            service = self.eligibility.contract(principal.tenant_id, contract_id)
             if (
                 service is None
                 or self.eligibility.customer_for(binding.tenant_id, binding.member_id) != binding.customer_id

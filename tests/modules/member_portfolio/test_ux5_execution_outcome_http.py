@@ -547,6 +547,80 @@ def test_configured_provider_rejects_a_full_revocation_racing_with_the_real_m01_
     assert followup.status_code == 404
 
 
+def test_configured_provider_rejects_an_entitlement_suspension_racing_with_the_real_m01_repository_lock(case, monkeypatch):
+    """Round 4 finding F2: a contract-supervisor suspending the member's
+    entitlement (`contracts_entitlements/service.py`'s `suspend_entitlement`,
+    which writes to the M02 *contract entitlement* repository `synthetic.py`'s
+    `_read_services` queries -- a different store than the workspace
+    aggregate `_read` reads) must be caught by the same final-read staleness
+    check as a member-side revocation. Before the fix,
+    `_execution_context(confirm_fresh=True)` read `eligibility.contract`
+    *before* waiting on this real M01 lock inside `profile_version`, so a
+    suspension landing while the lock was held was invisible to the
+    already-captured `service` snapshot; `_binding` then rebuilt a binding
+    from the pre-suspension entitlement and returned the stale,
+    still-verified `net_profit_minor=700` with 200 instead of 404."""
+    m01 = case.s.world.modules["M01"].repository
+    original = m01.read
+    entered, release = Event(), Event()
+    calls = {"n": 0}
+
+    def paused(callback):
+        calls["n"] += 1
+        if calls["n"] == 5:
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused real M01 repository lock"
+        return original(callback)
+
+    monkeypatch.setattr(m01, "read", paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(case.client.get, f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR))
+        assert entered.wait(timeout=5), "the advisor's GET never reached the real M01 repository lock"
+        case.s.call("contract-supervisor", "POST", f"/entitlements/{case.binding.entitlement_id}/suspension", {
+            "reason_code": "synthetic_check", "evidence_ref": case.s.asset("synthetic suspension").asset_id,
+        }, etag=f'"{case.binding.entitlement_version}"')
+        release.set()
+        response = reader.result(timeout=5)
+    assert response.status_code == 404
+    assert response.json()["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+    # The suspension stays in force; a fresh read is rejected the same way, never the stale net_profit_minor=700.
+    followup = case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR))
+    assert followup.status_code == 404
+
+
+def test_unconfigured_source_rejects_an_entitlement_suspension_racing_with_the_real_m01_repository_lock(case, monkeypatch):
+    """Same race as the test above, through the real app's unconfigured
+    route (`case.s`) instead of the provider-backed test router -- the
+    self-report-only path must reject the in-flight read too, not just the
+    verified one."""
+    m01 = case.s.world.modules["M01"].repository
+    original = m01.read
+    entered, release = Event(), Event()
+    calls = {"n": 0}
+
+    def paused(callback):
+        calls["n"] += 1
+        if calls["n"] == 5:
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused real M01 repository lock"
+        return original(callback)
+
+    monkeypatch.setattr(m01, "read", paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(case.s.call, qa.ADVISOR, "GET", case.exec_path, None, expect=(200, 404, 409))
+        assert entered.wait(timeout=5), "the advisor's GET never reached the real M01 repository lock"
+        case.s.call("contract-supervisor", "POST", f"/entitlements/{case.binding.entitlement_id}/suspension", {
+            "reason_code": "synthetic_check", "evidence_ref": case.s.asset("synthetic suspension").asset_id,
+        }, etag=f'"{case.binding.entitlement_version}"')
+        release.set()
+        response = reader.result(timeout=5)
+    assert response.status == 404
+    assert response.body["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+    # The suspension stays in force; a fresh read is rejected the same way, never stale self-reported data.
+    followup = case.s.call(qa.ADVISOR, "GET", case.exec_path, expect=(404,))
+    assert followup.body["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+
+
 def test_correction_surfaces_version_and_change_without_any_frontend_recomputation(case):
     corrected_period = replace(case.provider.original.period, closing_before_costs_minor=9700)
     corrected = replace(
