@@ -26,7 +26,24 @@ for p in ROOT.rglob('*.md'):
   check((p.parent/target).exists(),f'Broken link {p.relative_to(ROOT)} -> {target}')
 ops={o['operation_id'] for o in json.loads((ROOT/'api/operation-catalog.json').read_text())}
 tables={t['name'] for t in json.loads((ROOT/'database/catalog.json').read_text())['tables']}|{'core.tenant'}
-tests=json.loads((ROOT/'qa/test-catalog.json').read_text())['tests']
+catalog=json.loads((ROOT/'qa/test-catalog.json').read_text())
+if not isinstance(catalog, dict) or not isinstance(catalog.get('tests'), list):
+    raise SystemExit('qa/test-catalog.json: tests must be an array')
+tests=catalog['tests']
+counts={'module_integration': 0, 'end_to_end': 0}
+for index, case in enumerate(tests):
+    if not isinstance(case, dict):
+        raise SystemExit(f'qa/test-catalog.json: tests[{index}] must be an object')
+    level=case.get('level')
+    if not isinstance(level, str) or level not in counts:
+        errors.append(f"tests[{index}] {case.get('id')}: unknown or missing level {level!r}")
+    else:
+        counts[level]+=1
+for field, level in [('module_case_count', 'module_integration'), ('end_to_end_case_count', 'end_to_end')]:
+    declared=catalog.get(field)
+    actual=counts[level]
+    check(type(declared) is int and declared==actual,
+          f'qa/test-catalog.json: {field} declared {declared!r}, counted {actual} for {level}')
 check(len({t['id'] for t in tests})==len(tests),'Duplicate UAT IDs')
 used=set()
 for t in tests:
