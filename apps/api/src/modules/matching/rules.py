@@ -3,7 +3,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from .domain import Inputs, Listing, Offer
 
@@ -56,7 +56,9 @@ def _canonical_input(value):
     if isinstance(value, frozenset):
         return sorted(value)
     if isinstance(value, datetime):
-        return value.isoformat()
+        if value.utcoffset() is None:
+            raise TypeError("Matching timestamps must be timezone-aware")
+        return value.astimezone(timezone.utc).isoformat()
     raise TypeError(f"Unsupported matching input type {type(value).__name__}")
 
 
