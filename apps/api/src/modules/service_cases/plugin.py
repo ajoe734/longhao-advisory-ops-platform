@@ -1,10 +1,19 @@
 """``longhao_platform.app.PlatformRuntime.discover_modules()`` registration hook.
 
-Wires this module's InMemory repository and its own fake/synthetic adapters
-(the same composition used by tests/modules/service_cases). The service's own
+Wires this module's repository and its own fake/synthetic adapters (the same
+composition used by tests/modules/service_cases). The service's own
 environment guard rejects fake ports outside local/development/test, so in
 production module discovery reports M13 as broken instead of silently
 serving through synthetic adapters.
+
+Set ``runtime.m13_repository`` to an already-constructed :class:`Repository`
+(for example a shared pool-backed adapter the host manages) or
+``runtime.m13_database_url`` to a PostgreSQL DSN to use
+:class:`~.postgres_repository.PostgresRepository` instead of the in-memory
+fake. Neither flag changes the existing production guard above: supplying
+only the repository and leaving every other M13 adapter as its default fake
+still raises, by design -- this registration hook does not claim M13 is
+otherwise production-ready.
 
 Set ``runtime.service_qualifications`` before registration to supply the
 qualification directory. The development ``SyntheticWorld`` exposes that same
@@ -34,7 +43,7 @@ from .ports import (
     FakeContactEvidence,
     FakeRefundOutcomes,
 )
-from .repository import InMemoryRepository
+from .repository import InMemoryRepository, Repository
 from .service import ServiceCaseService
 from .synthetic_annual_review import SyntheticAnnualReviewSource
 from .synthetic_costs import SyntheticFinanceCosts
@@ -94,9 +103,25 @@ def _context_resolver(runtime: Any):
     return resolve
 
 
+def _resolve_repository(runtime: Any) -> Repository:
+    """Explicit host injection point. Falls back to the in-memory fake, which the
+    service's own production guard then rejects -- this never silently substitutes
+    a durable-looking adapter the host did not actually configure.
+    """
+    configured = getattr(runtime, "m13_repository", None)
+    if configured is not None:
+        return configured
+    dsn = getattr(runtime, "m13_database_url", None)
+    if dsn:
+        from .postgres_repository import PostgresRepository
+
+        return PostgresRepository(dsn)
+    return InMemoryRepository()
+
+
 def register(runtime: Any) -> None:
     env = runtime.config.environment
-    repository = InMemoryRepository()
+    repository = _resolve_repository(runtime)
     assets = FakeObjectAssetStore()
     knowledge_base = FakeKnowledgeBase()
     channel_bindings = FakeChannelBindings()
@@ -158,6 +183,6 @@ def register(runtime: Any) -> None:
 
         sender = ResponseDispatchSender(repository, LocalMessagingProvider())
         suppression_jobs = SuppressionJobRunner(repository, suppression)
-        world.add_worker("M13.response_dispatch", lambda: sender.run_once("dev-world"))
-        world.add_worker("M13.suppression_jobs", lambda: suppression_jobs.run_once("dev-world"))
+        world.add_worker("M13.response_dispatch", lambda: sender.run_once("dev-world", tenant_id=world.tenant_id))
+        world.add_worker("M13.suppression_jobs", lambda: suppression_jobs.run_once("dev-world", tenant_id=world.tenant_id))
     runtime.include_router(router)

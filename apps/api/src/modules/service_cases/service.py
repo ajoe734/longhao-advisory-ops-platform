@@ -57,7 +57,7 @@ from .ports import (
     ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, RefundOutcomePort, SuppressionRequestPort,
     TechnicalResultPort, ContactEvidencePort, FinanceCostPort, verified_refund,
 )
-from .repository import InMemoryRepository, StoreState
+from .repository import Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -134,7 +134,7 @@ class ServiceCaseService:
 
     def __init__(
         self,
-        repository: InMemoryRepository,
+        repository: Repository,
         object_assets: ObjectAssetPort,
         knowledge_base: KnowledgeBasePort,
         channel_bindings: ChannelBindingPort,
@@ -426,7 +426,7 @@ class ServiceCaseService:
             self._audit(state, context, "get_annual_review", "service_case", case.id, case.version, correlation_id, "succeeded")
             return ServiceResponse(case.annual_review.to_api(case), 200, self._etag(case.version))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id))
 
     def update_annual_review(
         self, context: ActorContext, case_id: str, body: dict[str, Any], *, expected_version: int | None,
@@ -557,7 +557,7 @@ class ServiceCaseService:
             self._audit(state, context, "list_service_cases", "service_case", None, None, correlation_id, "succeeded")
             return _Outcome(value, 200, "service_case", None, None)
 
-        outcome = self.repository.atomic(query)
+        outcome = self.repository.atomic(query, scope=Scope(context.tenant_id))
         return ServiceResponse(outcome.value, outcome.status)
 
     def get_service_case(self, context: ActorContext, case_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
@@ -582,7 +582,7 @@ class ServiceCaseService:
                 ]
             return ServiceResponse(value, 200, self._etag(case.version), closure_block=block, notice=notice)
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id))
 
     def list_case_interactions(
         self,
@@ -632,7 +632,7 @@ class ServiceCaseService:
             self._audit(state, context, "list_case_interactions", "service_case", case.id, case.version, correlation_id, "succeeded")
             return _Outcome(value, 200, "service_case", case.id, case.version)
 
-        outcome = self.repository.atomic(query)
+        outcome = self.repository.atomic(query, scope=Scope(context.tenant_id))
         return ServiceResponse(outcome.value, outcome.status)
 
     def list_case_responses(
@@ -750,7 +750,7 @@ class ServiceCaseService:
             self._audit(state, context, "list_case_responses", "service_case", case.id, case.version, correlation_id, "succeeded")
             return _Outcome(value, 200, "service_case", case.id, case.version)
 
-        outcome = self.repository.atomic(query)
+        outcome = self.repository.atomic(query, scope=Scope(context.tenant_id))
         return ServiceResponse(outcome.value, outcome.status)
 
     def _fulfillment_rows(
@@ -783,7 +783,7 @@ class ServiceCaseService:
             if "service_cost:read" not in context.scopes:
                 raise ForbiddenError("service cost permission is required")
             case_id = require_uuid(case_id, "case_id")
-            return self.repository.atomic(query)
+            return self.repository.atomic(query, scope=Scope(context.tenant_id))
         except DomainError as exc:
             self._audit_failure(context, "get_service_costs", correlation_id, exc.code)
             raise
@@ -806,7 +806,7 @@ class ServiceCaseService:
                 [row.to_api() for row in rows[offset:offset + limit]], offset, limit, len(rows), as_of,
             ))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id))
 
     def record_service_fulfillment(
         self, context: ActorContext, case_id: str, body: dict[str, Any], *, expected_version: int | None,
@@ -1349,7 +1349,7 @@ class ServiceCaseService:
             self._audit(state, context, "get_service_response_draft", "response_draft", draft.id, draft.version, correlation_id, "succeeded")
             return _Outcome(draft.to_api(self._draft_actions(draft, context)), 200, "response_draft", draft.id, draft.version)
 
-        outcome = self.repository.atomic(query)
+        outcome = self.repository.atomic(query, scope=Scope(context.tenant_id))
         return ServiceResponse(outcome.value, outcome.status, self._etag(outcome.aggregate_version))
 
     def approve_service_response_draft(
@@ -1554,7 +1554,7 @@ class ServiceCaseService:
             self._audit(state, context, "get_service_response", "service_response", dispatch.id, dispatch.version, correlation_id, "succeeded")
             return _Outcome(dispatch.to_api(self._dispatch_actions(dispatch, context)), 200, "service_response", dispatch.id, dispatch.version)
 
-        outcome = self.repository.atomic(query)
+        outcome = self.repository.atomic(query, scope=Scope(context.tenant_id))
         return ServiceResponse(outcome.value, outcome.status, self._etag(outcome.aggregate_version))
 
     def receive_service_response_receipt(
@@ -1663,7 +1663,7 @@ class ServiceCaseService:
             self._audit(state, context, "receive_service_response_receipt", "service_response_receipt", receipt.id, None, correlation_id, "accepted")
             return self._callback_receipt(receipt.id, event_id, "accepted", now, correlation_id), 202
 
-        value, status = self.repository.atomic(mutate)
+        value, status = self.repository.atomic(mutate, scope=Scope(context.tenant_id))
         return ServiceResponse(value, status)
 
     # ---- run-command / outcome helpers ------------------------------------
@@ -1704,7 +1704,7 @@ class ServiceCaseService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            outcome, replayed = self.repository.atomic(transaction, scope=Scope(context.tenant_id))
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -2225,4 +2225,4 @@ class ServiceCaseService:
         def record(state: StoreState) -> None:
             self._audit(state, context, action, "security" if aggregate_id is None else "service_case", aggregate_id, None, correlation, "rejected", reason_code)
 
-        self.repository.atomic(record)
+        self.repository.atomic(record, scope=Scope(context.tenant_id))
