@@ -34,7 +34,7 @@ async function until(check) {
   assert.fail(String(check));
 }
 
-async function checkHistory(t, selected, expected) {
+async function checkHistory(t, selected, expected, expectedLabels = [expected]) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/?as=reviewer#/suitability/assessments/synthetic-id",
     runScripts: "outside-only", pretendToBeVisual: true,
@@ -71,9 +71,74 @@ async function checkHistory(t, selected, expected) {
   assert.deepEqual(requests, [["GET", path], ["GET", path + "?evaluation_version=4"]]);
   const labels = [...panel().querySelectorAll("li button:disabled")].map(node => node.textContent.split(" · ")[1]);
   assert.deepEqual({ labels, drawer: dialog().querySelector("dl + h3 + p").textContent },
-    { labels: selected.history.filter(row => row.evaluation_version === 4).map(() => expected), drawer: expected });
+    { labels: expectedLabels, drawer: expected });
 }
 
 test("stale no_match keeps its original verdict for UTC and +08:00", async t => {
   await checkHistory(t, { ...stale, history: [{ ...run, evaluated_at: taipei }] }, "無匹配");
 });
+
+for (const [name, detail, summary] of [
+  ["unchanged UTC", utc, utc],
+  ["swapped offset and UTC", taipei, utc],
+  ["previous day with a negative offset", utc, "2026-12-11T21:20:00-05:00"],
+  ["non-hour offset across leap day", "2024-03-01T05:15:00+05:30", "2024-02-29T23:45:00Z"],
+  ["zero fractional seconds", utc, "2026-12-12T02:20:00.000000Z"],
+  ["equivalent fractional widths", "2026-12-12T02:20:00.1234Z", "2026-12-12T10:20:00.123400+08:00"],
+  ["full microseconds", "2026-12-12T02:20:00.123456Z", "2026-12-12T10:20:00.123456+08:00"],
+]) {
+  test(`history recognizes the same instant with ${name}`, async t => {
+    await checkHistory(t, { ...stale, evaluated_at: detail, history: [{ ...run, evaluated_at: summary }] }, "無匹配");
+  });
+}
+
+for (const [name, detail, summary = detail] of [
+  ["a different second", utc, "2026-12-12T10:20:01+08:00"],
+  ["the same wall clock in a different zone", utc, "2026-12-12T02:20:00+08:00"],
+  ["one microsecond within the same millisecond", "2026-12-12T02:20:00.123456Z", "2026-12-12T10:20:00.123457+08:00"],
+  ["one microsecond after a whole second", "2026-12-12T02:20:00.000001Z", utc],
+  ["null detail time", null, utc],
+  ["empty summary time", utc, ""],
+  ["two empty times", ""],
+  ["identical malformed times", "invalid"],
+  ["missing zone", "2026-12-12T02:20:00"],
+  ["impossible calendar date", "2026-02-29T02:20:00Z"],
+  ["24-hour rollover", "2026-12-12T24:00:00Z"],
+  ["invalid zone", "2026-12-12T02:20:00+08:60"],
+  ["excess precision", "2026-12-12T02:20:00.1234567Z"],
+]) {
+  test(`history rejects ${name}`, async t => {
+    await checkHistory(t, { ...stale, evaluated_at: detail, history: [{ ...run, evaluated_at: summary }] }, "依據不足");
+  });
+}
+
+test("two rows for the same version cannot establish the original decision", async t => {
+  await checkHistory(t, { ...stale, history: [run, { ...run, evaluated_at: taipei }] },
+    "依據不足", ["依據不足", "依據不足"]);
+});
+
+test("another evaluation version cannot supply missing evidence", async t => {
+  await checkHistory(t, { ...stale, history: [{ ...run, evaluation_version: 3 }] }, "依據不足", []);
+});
+
+test("the same instant under a different rule cannot supply evidence", async t => {
+  await checkHistory(t, { ...stale, history: [{ ...run, rule_version: "rule-9" }] }, "依據不足");
+});
+
+const eligible = {
+  portfolio_ref: "synthetic-a", listing_version: 17, name: "合成模型", market: "TW", risk_level: "low",
+  risk_as_of: "2026-12-11T02:20:00Z", description_version: "desc-9", description: "合成說明",
+  state: "eligible", reason: "meets_versioned_rules",
+  offer: { offer_version: "fixed-15", service_name: "合成方案", term_months: 12,
+    amount: "100.00", currency: "TWD", billing_interval: "year" },
+};
+
+for (const [name, candidate, expected] of [
+  ["complete", eligible, "符合資格"],
+  ["missing portfolio reference", { ...eligible, portfolio_ref: "" }, "依據不足"],
+]) {
+  test(`equivalent instants still require candidate evidence for eligibility (${name})`, async t => {
+    await checkHistory(t, { ...stale, candidates: [candidate],
+      history: [{ ...run, evaluated_at: taipei, state: "eligible" }] }, expected);
+  });
+}
