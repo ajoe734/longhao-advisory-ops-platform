@@ -1,4 +1,4 @@
-import type { WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceSummary } from "./types";
+import type { ExecutionOutcomeView, WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceSummary } from "./types";
 
 const BASE = "/api/v1/member-portfolio-workspaces";
 
@@ -62,6 +62,15 @@ export class MemberPortfolioApi {
 
   get(contract: string) {
     return this.request<Workspace>(`/${encodeURIComponent(contract)}`);
+  }
+
+  // Service purpose only -- this client has no way to request the
+  // internal_business_analysis projection; the server fixes that server-side.
+  executionOutcome(contract: string, decisionId: string, signal?: AbortSignal) {
+    return this.request<ExecutionOutcomeView>(
+      `/${encodeURIComponent(contract)}/decisions/${encodeURIComponent(decisionId)}/execution-outcome`,
+      signal ? { signal } : undefined,
+    );
   }
 
   mutate(contract: string, path: string, version: number, key: string, body: object) {

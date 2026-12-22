@@ -11,6 +11,7 @@ _DISPLAY = {
     "list_member_portfolio_workspaces": DEDICATED_MEMBER_PORTFOLIO,
     "get_member_portfolio_workspace": DEDICATED_MEMBER_PORTFOLIO,
     "report_member_portfolio_adoption": DEDICATED_MEMBER_PORTFOLIO,
+    "get_member_portfolio_execution_outcome": DEDICATED_MEMBER_PORTFOLIO,
 }
 _MEMBER_AUTHORIZATION = "set_member_portfolio_authorization"
 _MEMBER_BINDING = "bind_member_portfolio_source"
