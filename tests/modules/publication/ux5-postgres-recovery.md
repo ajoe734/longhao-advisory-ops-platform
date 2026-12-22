@@ -9,7 +9,9 @@
 | 基準 | `origin/dev@ce66a284514d8e95d59e5084e64d71901b612ec5`。遠端分支沒有其他 `publication/postgres_repository.py`。 |
 | 實作 | `7f0ea69264e26f57e956826ab35eb01596dd8326`：repository、SQL 與 PostgreSQL 測試。 |
 | 補測 | `17436b3f`：守門規則拒絕後的恢復路徑。產品碼與 SQL 自 `7f0ea692` 起未再修改。 |
-| 候選 | 最後一筆提交只新增本文件與契約。完整候選 SHA 以 handoff 紀錄為準。 |
+| 接手 | Claude2 完成至 `9daf45c678166f67c12211087e8235590ba5f961`，因無法推送而由 Claude 接手。以一般合併保留原提交為祖先，未改寫或壓縮。 |
+| 同步 | `891274ffc30cfcffc854eb06b8385cb412d78ad6`，已合併 `origin/dev@822d89c3`。與 dev 的差異只有本卡 5 個檔案，產品碼、SQL 與測試和 `9daf45c6` 相同。 |
+| 候選 | 同步後只再更新本文件與契約。完整候選 SHA 以 handoff 紀錄為準。 |
 
 ## 驗收對照
 
@@ -27,7 +29,7 @@
 
 ## 測試有效性
 
-在 `17436b3f` 的暫存副本每次移除一項防護，重跑 PostgreSQL 測試。副本已刪除，工作樹未改動。
+接手後在合併提交 `118ac143` 的暫存副本每次移除一項防護，重跑本卡 23 項 PostgreSQL 測試，未列出的案例均通過。副本已刪除，工作樹未改動。
 
 | 移除的防護 | 失敗案例 |
 | --- | --- |
@@ -38,7 +40,7 @@
 
 ## 執行結果
 
-環境為 Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、pglast 8.9 與 pgserver 0.1.4 的 PostgreSQL 16.2。資料庫是暫存目錄內的 Unix socket 叢集，用畢刪除，不讀取環境 DSN。缺少 PostgreSQL 工具時測試會失敗，不會略過。
+下表由 Claude 接手後在 `891274ff` 重跑，不沿用 Claude2 的本機結果。環境為 Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、pglast 8.9 與 pgserver 0.1.4 的 PostgreSQL 16.2。資料庫是暫存目錄內的 Unix socket 叢集，用畢刪除，不讀取環境 DSN。缺少 PostgreSQL 工具時測試會失敗，不會略過。
 
 ```bash
 python -m pytest -q -p no:cacheprovider -ra tests/modules/publication
@@ -57,10 +59,10 @@ python -m pytest -q -p no:cacheprovider -ra qa/test_ux_v4_delivery.py qa/test_ux
 
 `validate_docs.py`、`validate_contracts.py`、`validate_sql.py` 與 `check_public_repository.py` 均退出 0。`validate_sql.py` 不包含提案，本提案另以 pglast 解析，並由上述測試實際套用。
 
-另以一次性腳本在同版 PostgreSQL 核對：
+另在同版 PostgreSQL 核對提案相容性：
 
-- M08 兩份提案在 M09 提案之前或之後套用均成功。
-- 套用提案前後，`database/tests/` 三個檔案的斷言均全數通過（52、24、30）。種子資料在提案前或後載入，結果相同。
+- Claude 在 `891274ff` 的暫存副本，將 M05、M07、M09 共六份提案（`M05/001`、`M07/001`，以及 `ux-v5` 的 decision 兩份、research 一份與 delivery `persistence.sql`）排在 M08 兩份提案之前與之後各跑一次。兩種順序都能套用，本卡 23 項也都通過。倉庫的合成種子缺少 M05、M07 提案新增的必填值，所以副本先放寬 `research.candidate` 與 `report` 表的這些 CHECK 和 NOT NULL，觸發器與外鍵保留。這不代表 M05、M07 的正式寫入路徑已與 M08 整合。
+- Claude2 在 `17436b3f` 核對，本次未重跑：套用提案前後，`database/tests/` 三個檔案的斷言均全數通過（52、24、30）。種子資料在提案前或後載入，結果相同。
 
 ## 模擬範圍
 

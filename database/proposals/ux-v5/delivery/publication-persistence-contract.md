@@ -8,7 +8,7 @@
 2. [M08/001_publication.sql](../../M08/001_publication.sql)，已提供 `hold`、依據資產、候選引用、額外支持報告，以及發布指向受眾快照的延後外鍵。
 3. [publication-persistence.sql](publication-persistence.sql)，只補 `StoreState` 仍無處可存的結構。
 
-同目錄的 M09 `persistence.sql` 與本提案互相獨立，在本提案前或後套用都可以。兩份 M08 SQL 各只能套用一次。正式 migration 編號、存量回填、備份與還原由資料 steward 核定。
+同目錄的 M09 `persistence.sql` 以及 M05、M07 的持久化提案都與本提案互相獨立，在本提案前或後套用都可以。兩份 M08 SQL 各只能套用一次。正式 migration 編號、存量回填、備份與還原由資料 steward 核定。
 
 提案前寫入的列沒有 `service_updated_at` 等必填值。repository 讀到這種列會以 `publication_state_not_persistable` 拒絕該租戶的全部操作，不會代填。因此有存量資料的租戶必須先完成回填，才能切換。
 
