@@ -14,7 +14,12 @@ const UNAVAILABLE_TEXT: Record<string, string> = {
 };
 
 const GAP_TEXT: Record<string, string> = {
-  execution: "缺成交證據", period: "缺期間", valuation: "缺估值", cash_flow: "缺入出金", costs: "缺費用資料",
+  execution: "缺成交證據", period: "缺期間", valuation: "缺估值", cash_flow: "缺入出金",
+  // Covers both "this period's costs are missing" and "this period's costs
+  // are present but the historical cost chain feeding it is not complete" --
+  // the API collapses both into the same `costs` gap with no amount, so the
+  // wording must not claim only the current period's figure is missing.
+  costs: "歷史成本或當期費用資料不完整",
 };
 
 const CORRECTION_TEXT: Record<string, string> = {
@@ -40,9 +45,19 @@ type View =
 // surface under a newer work context.
 export function useExecutionOutcome(api: MemberPortfolioApi, workspace: Workspace | null, onExpired: () => void) {
   const [selection, setSelection] = useState<{ row: DecisionReference; view: View }>();
+  // Once any read proves the workspace snapshot this screen is holding is out
+  // of date -- a 409 mid-read, or a successful read whose own self-report
+  // fields disagree with the decision's summary row rendered from that same
+  // snapshot -- that fact must survive collapsing the panel or switching to a
+  // different decision, not just the one row that happened to expose it.
+  // Only a genuinely new workspace snapshot (the effect below) may clear it;
+  // closing the panel must not quietly forget it and let a later open render
+  // fresh panel data next to a summary already known to be wrong.
+  const [staleWorkspace, setStaleWorkspace] = useState(false);
   const current = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
     setSelection(undefined);
+    setStaleWorkspace(false);
     return () => current.current?.abort();
   }, [api, workspace]);
 
@@ -54,6 +69,10 @@ export function useExecutionOutcome(api: MemberPortfolioApi, workspace: Workspac
   async function read(row: DecisionReference) {
     if (!workspace) return;
     current.current?.abort();
+    if (staleWorkspace) {
+      setSelection({ row, view: { kind: "changed" } });
+      return;
+    }
     const controller = new AbortController();
     current.current = controller;
     const { signal } = controller;
@@ -61,6 +80,11 @@ export function useExecutionOutcome(api: MemberPortfolioApi, workspace: Workspac
     try {
       const outcome = await api.executionOutcome(workspace.contract_id, row.decision_id, signal);
       if (signal.aborted) return;
+      if (outcome.adoption_status !== row.adoption_status || outcome.execution_status !== row.execution_status) {
+        setStaleWorkspace(true);
+        setSelection({ row, view: { kind: "changed" } });
+        return;
+      }
       setSelection({ row, view: { kind: "ready", outcome } });
     } catch (error) {
       if (signal.aborted) return;
@@ -70,6 +94,7 @@ export function useExecutionOutcome(api: MemberPortfolioApi, workspace: Workspac
         return;
       }
       if (error instanceof MemberWorkspaceError && error.status === 409) {
+        setStaleWorkspace(true);
         setSelection({ row, view: { kind: "changed" } });
         return;
       }

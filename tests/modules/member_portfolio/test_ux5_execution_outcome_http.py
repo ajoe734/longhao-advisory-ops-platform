@@ -331,6 +331,112 @@ def test_unconfigured_source_still_rejects_a_read_racing_with_revoked_reporting(
     assert response.body["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
 
 
+def test_unconfigured_source_rejects_a_reauthorization_racing_with_the_final_decisions_read(case, monkeypatch):
+    """The two tests above pause on the *first* `decisions()` read inside
+    `execution_outcome`'s own `_execution_context` call -- the one used to
+    build the outcome. This covers the second, final call instead: the one
+    whose freshly-resolved version and binding `execution_outcome`'s
+    post-read recheck actually compares against. A write that lands only
+    during that final read was invisible to the comparison before this fix,
+    because the version/state it compared was captured *before* the read,
+    not after."""
+    inputs = case.s.service("M02", "member_portfolio_inputs")
+    original = inputs.decisions
+    entered, release = Event(), Event()
+    calls = {"n": 0}
+
+    def paused(tenant_id, member_portfolio_ref):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused final read"
+        return original(tenant_id, member_portfolio_ref)
+
+    monkeypatch.setattr(inputs, "decisions", paused)
+    with TestClient(create_app(case.runtime)) as writer_client:
+        writer = Seeder(writer_client, case.s.world)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(case.s.call, qa.ADVISOR, "GET", case.exec_path, None, expect=(200, 409))
+            assert entered.wait(timeout=5), "the advisor's GET never reached the final paused decisions() read"
+            current = case.s.call(qa.MEMBER, "GET", case.route)
+            qa.consent(writer, case.route, current.etag)  # reauthorize: same scopes, new authorization version
+            release.set()
+            response = reader.result(timeout=5)
+    assert response.status == 409
+    assert response.body["code"] == "MEMBER_WORKSPACE_CHANGED"
+    # Only the reauthorization itself landed; the stale read's own recheck never re-applied it.
+    requeried = case.s.call(qa.MEMBER, "GET", case.exec_path)
+    assert requeried.status == 200
+    assert requeried.body["adoption_status"] == "adopted"
+
+
+def test_unconfigured_source_rejects_a_read_racing_with_revoked_reporting_during_the_final_decisions_read(case, monkeypatch):
+    """Same final-call race as above, but withdrawing `REPORTING` instead of
+    reauthorizing: the in-flight read must come back 404, not the self-report
+    snapshot captured before the withdrawal landed."""
+    inputs = case.s.service("M02", "member_portfolio_inputs")
+    original = inputs.decisions
+    entered, release = Event(), Event()
+    calls = {"n": 0}
+
+    def paused(tenant_id, member_portfolio_ref):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused final read"
+        return original(tenant_id, member_portfolio_ref)
+
+    monkeypatch.setattr(inputs, "decisions", paused)
+    with TestClient(create_app(case.runtime)) as writer_client:
+        writer = Seeder(writer_client, case.s.world)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(case.s.call, qa.ADVISOR, "GET", case.exec_path, None, expect=(200, 404, 409))
+            assert entered.wait(timeout=5), "the advisor's GET never reached the final paused decisions() read"
+            current = case.s.call(qa.MEMBER, "GET", case.route)
+            qa.consent(writer, case.route, current.etag, scopes=(qa.ANALYSIS,))
+            release.set()
+            response = reader.result(timeout=5)
+    assert response.status == 404
+    assert response.body["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+
+
+def test_configured_provider_rejects_a_read_racing_with_writes_during_the_final_decisions_read(case, monkeypatch):
+    """Same race as the two tests above, but through the provider-backed
+    router (`case.client`) instead of the real app's unconfigured route --
+    the post-read recheck must reject a stale `verified_execution` outcome
+    (here net_profit_minor=700) just as readily as a self-report-only one.
+    Two writes land in the same paused window: a report change, then the
+    REPORTING withdrawal that must ultimately win."""
+    inputs = case.s.service("M02", "member_portfolio_inputs")
+    original = inputs.decisions
+    entered, release = Event(), Event()
+    calls = {"n": 0}
+
+    def paused(tenant_id, member_portfolio_ref):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused final read"
+        return original(tenant_id, member_portfolio_ref)
+
+    monkeypatch.setattr(inputs, "decisions", paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(case.client.get, f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR))
+        assert entered.wait(timeout=5), "the advisor's GET never reached the final paused decisions() read"
+        case.s.call(qa.MEMBER, "POST", f"{case.route}/decisions/{case.decision.id}/adoption-reports", {
+            "adoption": "not_adopted",
+        }, etag=case.receipt.etag)
+        revoked_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
+        qa.consent(case.s, case.route, revoked_etag, scopes=(qa.ANALYSIS,))
+        release.set()
+        response = reader.result(timeout=5)
+    assert response.status_code == 404
+    assert response.json()["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+    # Reporting stays withdrawn; a fresh read is rejected the same way, never the stale net_profit_minor=700.
+    followup = case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(qa.ADVISOR))
+    assert followup.status_code == 404
+
+
 def test_correction_surfaces_version_and_change_without_any_frontend_recomputation(case):
     corrected_period = replace(case.provider.original.period, closing_before_costs_minor=9700)
     corrected = replace(

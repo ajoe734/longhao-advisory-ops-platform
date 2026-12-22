@@ -375,7 +375,7 @@ class MemberPortfolioService:
         )
 
     def _execution_context(
-        self, principal: Principal, contract_id: UUID, decision_id: UUID,
+        self, principal: Principal, contract_id: UUID, decision_id: UUID, *, confirm_fresh: bool = False,
     ) -> tuple[ExecutionTarget, int, dict]:
         service, version, state = self._record(principal, contract_id)
         binding = self._binding(principal.tenant_id, service, state)
@@ -389,6 +389,29 @@ class MemberPortfolioService:
         ):
             raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         matches = [row for row in self._decisions(binding) if row.id == decision_id]
+        if confirm_fresh:
+            # `_decisions` reads a store outside the M02 aggregate and can block
+            # on or race a concurrent command (reauthorization, a withdrawn
+            # scope, a new adoption report). `execution_outcome` treats this
+            # call's `version` as the authoritative "nothing changed since the
+            # first read" anchor for its own staleness compare -- re-resolve it
+            # *after* this read returns instead of trusting the value captured
+            # before it, otherwise a write landing during this very call stays
+            # invisible to that compare. The first (outcome-building) call
+            # needs no such re-sync: a race during its own `_decisions` read is
+            # already caught by that same outer compare, via this confirming
+            # call's ordinary (pre-read) version capture above.
+            service, version, state = self._record(principal, contract_id)
+            binding = self._binding(principal.tenant_id, service, state)
+            if (
+                binding is None or binding.contract_id != contract_id
+                or REPORTING not in self._authorization(state)["scopes"]
+                or self.eligibility.customer_for(binding.tenant_id, binding.member_id) != binding.customer_id
+                or (self._member(principal) and principal.actor_id != binding.member_id)
+                or (self._staff(principal, ADVISOR) and not self._staff(principal, SUPERVISOR)
+                    and not self.eligibility.advisor_is_authorized(binding.tenant_id, principal.actor_id))
+            ):
+                raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         if len(matches) != 1 or not self._published_for(matches[0], binding.customer_id):
             raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
         return ExecutionTarget(binding, matches[0]), version, state
@@ -410,8 +433,11 @@ class MemberPortfolioService:
         # built from `state["adoption_reports"]` captured at the first read. Always
         # rechecking -- never only when `self.executions` is configured -- stops a
         # version bump or authorization change that lands mid-read from being returned
-        # as if it were still current.
-        current, current_version, _ = self._execution_context(principal, contract_id, decision_id)
+        # as if it were still current. `confirm_fresh=True` additionally covers a write
+        # landing during this recheck's own `_decisions` read (not just before it).
+        current, current_version, _ = self._execution_context(
+            principal, contract_id, decision_id, confirm_fresh=True,
+        )
         if (current, current_version) != (target, version):
             raise PlatformError(409, "MEMBER_WORKSPACE_CHANGED")
         return outcome

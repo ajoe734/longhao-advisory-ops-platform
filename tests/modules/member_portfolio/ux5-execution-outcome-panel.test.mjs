@@ -180,7 +180,7 @@ test("incomplete period withholds the profit figure but lists the missing facts"
   })));
   await click(open, card(0));
   const text = card(0).textContent;
-  assert.match(text, /缺費用資料/);
+  assert.match(text, /歷史成本或當期費用資料不完整/);
   assert.match(text, /缺資料，不顯示精準總獲利/);
   assert.doesNotMatch(text, /TWD 700\.00/);
 });
@@ -260,6 +260,39 @@ test("requerying after a version change reloads the whole workspace, not just th
   assert.match(card(0).textContent, /未採納・執行狀態未知/);
   assert.ok(button(open, card(0)), "the panel is reset, not left showing the old 'changed' message");
   assert.deepEqual(reads, [outcomePath()], "requerying reloads the workspace, it does not reread this endpoint directly");
+});
+
+test("a successful read whose self-report disagrees with the workspace summary is treated as stale (F3)", async t => {
+  // No 409 here at all -- the GET succeeds, but it answers with self-report
+  // fields that disagree with the decision summary rendered from the same
+  // workspace snapshot (e.g. the member reported after this snapshot was
+  // fetched). Showing that fresh-but-mismatched body next to the old summary
+  // would be exactly the "new and old report side by side" bug; it must be
+  // treated the same as a 409 instead.
+  const reads = await mount(t, () => Response.json(outcome({
+    adoption_status: "not_adopted", execution_status: "unknown",
+  })));
+  await click(open, card(0));
+  assert.match(card(0).textContent, /已採納・會員已回報執行/, "the summary line is untouched until a reload");
+  assert.match(card(0).textContent, /工作區於查詢期間已變更，請重新查詢/, "a mismatched self-report is surfaced as stale, not as fresh data");
+  assert.equal(card(0).querySelector('[aria-label="本人自述"]'), null, "the mismatched response body itself is never rendered");
+  assert.deepEqual(reads, [outcomePath()]);
+});
+
+test("closing and reopening after a staleness signal keeps the warning without a second read (F3)", async t => {
+  // Collapsing the panel must not let a reopen -- of the same decision or any
+  // other -- quietly retry the read and risk showing fresh panel data next to
+  // a summary already known to disagree with it. Only a full workspace
+  // reload (covered above) may clear this, not close/reopen.
+  const reads = await mount(t, () => refused(409));
+  await click(open, card(0));
+  assert.match(card(0).textContent, /工作區於查詢期間已變更，請重新查詢/);
+  assert.deepEqual(reads, [outcomePath()]);
+  await click(close, card(0));
+  assert.equal(button(open, card(0)).textContent, open);
+  await click(open, card(0));
+  assert.match(card(0).textContent, /工作區於查詢期間已變更，請重新查詢/, "the known-stale state survives collapsing the panel");
+  assert.deepEqual(reads, [outcomePath()], "reopening a known-stale workspace must not issue a second read");
 });
 
 for (const status of [403, 404]) {

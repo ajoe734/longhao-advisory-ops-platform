@@ -211,3 +211,58 @@ F1、F2 的根因都在共用檔案（見下方），不在本卡原 `write_scop
 的跨模組 qa 套件做全量重跑（超出本卡 `write_scopes` 擴充的兩個檔案的合理回歸半徑，且單次執行超過
 本輪可用時間），僅以上方「範圍擴充」段落的 `_DISPLAY`／`_execution_context` 用法 grep 核對沒有其他
 模組直接依賴這兩個檔案目前的行為。
+
+## Round 3（Codex 第二輪獨審退修 PR #418，候選 `ac25e073442ffc970fb7c84e620875bcd5b8855f`，
+generation `86c949c9c6c047aca29aa3262c042615`；base 仍為 `b1da78b6b9685927d9222b9fde21c2630b4f6554`，
+首輪候選 `74b7d664492bcce3b7d4637d17720055250d1816`）
+
+Round 2 的 F2 修復只移除了 `if self.executions is not None:` 這層條件，讓讀後重查「無論是否接線都會執行」，
+但重查本身（即 `execution_outcome` 對 `_execution_context` 的第二次呼叫）仍是「先呼叫 `_record` 擷取
+version／state，再呼叫 `_decisions` 讀取決策」的舊順序——`_decisions` 讀的是 M02 aggregate 以外的另一個
+store，可以被阻塞或與並行寫入競速，而這次重查自己擷取的 `version` 是在 `_decisions` **開始前**就已經
+固定的快照。Codex 第二輪獨審指出：首輪的「第一次」`decisions()` 暫停（即 `execution_outcome` 第一次呼叫
+`_execution_context`、用來組出 `outcome` 的那次）已經靠外層 `(current, current_version) != (target, version)`
+比對抓到了（因為重查那次是在寫入之後才啟動、讀到的是新版本，兩次版本天然不同）；但「最後一次」暫停——
+重查本身的 `_decisions` 讀取期間發生寫入——沒有任何後續步驟會再去核對版本，寫入的效果對這次呼叫回傳的
+`version` 完全不可見，於是外層比對看到的是「兩次呼叫版本相同」而放行舊快照。
+
+### 逐項修復
+
+| Finding | 根因與修改位置 | 舊版反例 → 新版結果 | 新增測試與證據 |
+| --- | --- | --- | --- |
+| F2（高，連續第二輪退修）最後一次讀後重查仍在 `_decisions` 讀取**之前**固定 version／state | `service.py` 的 `_execution_context` 新增 `confirm_fresh: bool = False` 旗標；當 `True` 時，在 `_decisions` 讀取**之後**重新執行一次完整的 `_record`／`_binding`／既有 404 檢查，用這次重新讀到的 `version`／`state`／`binding` 取代讀取前的快照再回傳。`execution_outcome` 的第一次呼叫（建構 `outcome`）維持不帶旗標、行為完全不變（其自身若發生競速，已由下面第二次呼叫的版本必然不同而被外層比對抓到，不需要改動）；只有第二次（既有的讀後重查）呼叫改傳 `confirm_fresh=True`。沒有改動 `_decisions`／`_record`／`_binding`／既有 404 條件本身，也沒有新增授權規則 | 舊版：對重查這次的 `_decisions` 讀取加鎖後，於鎖定期間重新授權（REPORTING 不變，只是新版本）仍回 200（舊快照），放行後立刻重查才變 409；撤回 `REPORTING` 仍回 200（舊自述），放行後立刻重查才變 404。新版：兩種情境在同一次（被鎖定的）請求內就分別回 409 `MEMBER_WORKSPACE_CHANGED`／404 `MEMBER_WORKSPACE_NOT_FOUND`，不需要使用者自行重查才發現 | `test_ux5_execution_outcome_http.py` 新增三案，均以計數器（非首輪的一次性 `armed` 旗標）包住 `case.s.service("M02","member_portfolio_inputs").decisions`，只在第 2 次呼叫（即重查呼叫自己的 `_decisions`）阻塞：`test_unconfigured_source_rejects_a_reauthorization_racing_with_the_final_decisions_read`（重授權同範圍 scopes，期望 409）、`test_unconfigured_source_rejects_a_read_racing_with_revoked_reporting_during_the_final_decisions_read`（撤回 `REPORTING`，期望 404）、`test_configured_provider_rejects_a_read_racing_with_writes_during_the_final_decisions_read`（改用 `case.client` 合成 provider 組裝，同一鎖定窗口內先回報變更再撤回 `REPORTING`，期望最終 404 而非舊 `net_profit_minor=700`，且撤權後新查詢同樣 404） |
+| F3（中，連續第二輪退修）直接按「重新查詢」已修，其他入口（先收合再重開、或在從未出現 409 的情況下直接開啟）仍可能讓面板顯示與同卡決策摘要不一致的新舊兩種結果 | `ExecutionOutcomesPanel.tsx` 的 `useExecutionOutcome` 新增工作區層級的 `staleWorkspace` 狀態，跨越單一決策的 `selection`：（1）收到 409，或（2）成功回應的 `adoption_status`／`execution_status` 與呼叫端傳入的 `row`（同卡決策摘要來源）不一致時都設為 `true`；一旦為 `true`，不論收合再重開或切換到別的決策，`read()` 一律直接顯示「已變更」訊息而不再發送新請求，只有 `onWorkspaceChanged`（整個工作區重讀，見 Round 2 的 F3）觸發的新 `workspace` 物件才會透過既有 `useLayoutEffect([api, workspace])` 清除 | 舊版：顧問工作區載入時 `p` 為 `adopted`／`member_reported`，會員之後把自述改成 `not_adopted`／`unknown`，顧問**第一次**開啟實績面板（未曾收到 409）直接顯示新的自述內容，與同卡摘要列的舊 `adopted` 並列；或收到 409 後按「收合實績證據」再按「檢視實績證據」重開，面板當場又發出一筆新請求。新版：第一種情況下面板改顯示「已變更，請重新查詢」而非新自述內容，摘要列與面板都要等整個工作區重讀後才同步；第二種情況收合重開不再觸發新請求，持續顯示「已變更」直到整個工作區重讀 | `ux5-execution-outcome-panel.test.mjs` 新增兩案：`a successful read whose self-report disagrees with the workspace summary is treated as stale (F3)`、`closing and reopening after a staleness signal keeps the warning without a second read (F3)` |
+| F5（中，連續第二輪退修）換期文案已修，`costs` 缺項文案仍只涵蓋「當期費用缺漏」一種情境 | `ExecutionOutcomesPanel.tsx` 的 `GAP_TEXT.costs` 原文「缺費用資料」只對應 `costs_minor` 本身缺漏／為負；但 `outcomes.py:82-84` 的判斷式用 `or` 合併兩種情境——`historical_costs_complete is not True`（歷史成本鏈不完整，當期費用本身可能齊全）與 `costs_minor` 類型或正負不合法——兩者都歸同一個 `costs` gap、同樣不產生金額。改用「歷史成本或當期費用資料不完整」涵蓋兩種情境 | 舊版：`historical_costs_complete=False, costs_minor=100`（當期費用齊全，缺歷史成本）與 `historical_costs_complete=True, costs_minor=None`（當期費用缺漏，歷史成本鏈完整）兩案都顯示「缺費用資料」，對前者失真；新版兩案都顯示「歷史成本或當期費用資料不完整」，不再偏指其中一種 | 既有 `incomplete period withholds the profit figure...` 測試斷言字串同步改為 `/歷史成本或當期費用資料不完整/`；F5 原測試案例本身只涵蓋 `costs_minor` 缺漏這一種組合，兩種組合都會通過更新後的文案斷言（同一中性字串涵蓋兩者，不需要為每個組合各開一案） |
+
+### 證據勘誤（Round 3 修正）
+
+- `database/proposals/ux-v5/member/execution-outcomes-contract.md` 原「正式組裝未接外部來源」列聲稱
+  「正式環境呼叫此路由固定得到 `unavailable: "no_provider"`」不符實際組裝。`contracts_entitlements/plugin.py:86-96`
+  只在 `world_for(runtime)` 非 `None` 時才掛載 `member_portfolio` 路由；`synthetic_world.py:319-325` 的
+  `world_for` 在 `environment=="production"` 或 `synthetic_providers=False` 時回傳 `None`，該路由根本未掛載。
+  本機以 `PlatformConfig(environment="production", synthetic_providers=False, allow_missing_modules=False)`
+  組裝並以 `TestClient` 送出同一路徑，實得 `404 Not Found`（與本文件開頭「首個反例」的 DEV-8 之前基準同一
+  回應）；以 `PlatformConfig(environment="test", synthetic_providers=False)` 同樣得到 404（註冊路由數為 0），
+  改 `synthetic_providers=True` 才註冊 1 條路由（未登入得 401，即路由存在）。已更新該文件對應段落，註明
+  現有組裝限制（只有測試／開發組裝開啟合成來源旗標時路由才存在，存在時因未注入 provider 才回
+  `no_provider`）與母卡接回點，本卡未在 production 啟用合成來源或擴做外部接線。
+
+### 可重跑命令與 Round 3 實際結果
+
+沿用上方「可重跑命令」A–E（命令 A 另加 `qa/test_ux_v4_compliance.py`，與 Round 2 單獨重跑範圍一致），
+於本隔離工作樹根目錄、Round 3 候選（本輪新增修復提交，基準同上）以 Python 3.12.3、Node（本機安裝版）、
+TypeScript／Vite（`apps/admin/node_modules` 內版本）重跑：
+
+| 命令 | 通過 | 失敗 | 略過 | 退出碼 | 備註 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| A | 83 | 0 | 0 | 0 | 427 秒；`tests/modules/member_portfolio/` + `qa/test_ux_v4_member_portfolio.py` + `tests/e2e/ux4_uat/test_bound_receipts.py` + `qa/test_ux_v4_compliance.py` 合併執行；67→70 為本輪新增 F2 三案，70+13（`test_ux_v4_compliance.py`）=83；既有 Starlette httpx 棄用警告 1 則，未新增 |
+| B | 139 | 0 | 0 | 0 | 137→139：面板檔新增 F3 兩案，其餘四檔案次數不變（22+85+14+3+15=139） |
+| C | 兩個 `tsc --noEmit` 均無輸出；Vite 建置轉換 236 個模組，既有「超過 500 kB」提示未變化 | 0 | 0 | 0 | 單一 chunk 1,079.71 kB |
+| D | `{"status":"passed","modules":14,"operations":240,"schemas":407,"event_contracts":64,"positive_schema_cases":447,"negative_schema_cases":475}` | 0 | 0 | 0 | operations 數與前兩輪相同，本輪未新增或變更任何 OpenAPI operation 或 schema |
+| E | 語法通過（含修改的 `service.py`／`ExecutionOutcomesPanel.tsx`）；`git diff --check` 另行核對 | 0 | 0 | 0 | 退出碼均 0 |
+
+本輪未跑瀏覽器、PG 或 Docker，範圍與 Round 2 相同。`write_scopes` 目前仍列 Round 1 的十個檔案，未正式納入
+Round 2 已擴充且本輪沿用的 `apps/api/src/modules/member_portfolio/service.py`、
+`apps/api/src/modules/compliance/entrypoints.py`（本輪未再修改 `entrypoints.py`，只修改 `service.py`）；
+已在本卡 `next` handoff 請 Supervisor 核對平行任務衝突後正式補列，沿用 Round 2 已完成的衝突核對結論
+（`UX5-KPI-DEV-24`、`UX5-OPS-DEV-24`、`DEV-FIX-9A181B129D9D6B75` 均不觸及這兩個檔案）。
