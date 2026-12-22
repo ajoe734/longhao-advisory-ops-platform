@@ -151,6 +151,7 @@ def _state(pg):
 
 
 def _counts(pg):
+    """In TABLES order: records, reviews, responses, receipts, audit, outbox."""
     return tuple(len(rows) for rows in _state(pg).values())
 
 
@@ -239,7 +240,6 @@ def test_rebuilt_host_answers_a_resent_key_with_the_original_receipt(pg):
     sources = _sources()
     writer, receipts, _, _ = _in_new_process(_write_then_read, pg.dsn, sources)
     stored = _state(pg)
-    # records, reviews, responses, receipts, audit, outbox
     assert _counts(pg) == (3, 4, 7, 7, 7, 7)
     sender, again = _in_new_process(_send_again, pg.dsn, sources)
     assert sender != writer
@@ -318,7 +318,7 @@ def test_two_hosts_reviewing_one_version_decide_once(pg, rival):
     winner, loser = responses[won], responses[1 - won]
     assert winner.headers["ETag"] == '"2"' and winner.headers["Idempotency-Replayed"] == "false"
     assert _refusal(loser) == (412, "stale_version") and loser.json()["current_version"] == 2
-    # records, reviews, responses, receipts, audit, outbox: nothing from the loser
+    # One intake and one review; nothing from the loser.
     assert _counts(pg) == (1, 1, 2, 2, 2, 2)
     stored = _state(pg)
     with _client(pg.dsn) as client:
@@ -354,6 +354,7 @@ def test_bad_signatures_write_nothing(pg):
         # The untouched request is good, once.
         assert client.post(INTAKE, content=signed, headers=headers).status_code == 202
         stored = _state(pg)
+        assert _counts(pg) == (1, 0, 1, 1, 1, 1)
         assert _refusal(client.post(INTAKE, content=signed, headers=headers)) == (401, "INTEGRATION_SIGNATURE_INVALID")
     assert _state(pg) == stored
 
