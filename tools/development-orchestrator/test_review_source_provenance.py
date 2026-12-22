@@ -697,5 +697,208 @@ class ReviewSourceProvenanceTests(unittest.TestCase):
         self.assertTrue(review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", root=self.root))
 
 
+    # --- Regression: restoration claim recognized without a trailing comma ---
+
+    def test_restoration_claim_without_an_archive_clause_still_excludes_the_author(self):
+        # "at <S>." (no ", archive X" clause at all) must still be read as a
+        # restoration claim: the comma is not a required part of the claim
+        # syntax, just one way of writing it.
+        draft_sha = self.commit_dangling(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n", "Claude")
+        self.commit_staged(
+            "wip(T): restore\n\n"
+            f"Original work by Claude on claude/t at {draft_sha}. Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        task = self.task("Claude", previous_owners=["Claude"])
+        self.assertFalse(review_source._source_independent(task, "Claude", self.root))
+        self.cfg["agents"]["claude2"]["account"] = "claude-shared"
+        self.cfg["agents"]["claude"]["account"] = "claude-shared"
+        alias = self.task("Claude2")
+        self.assertFalse(review_source._source_independent(alias, "Claude2", self.root))
+
+    def test_unparseable_source_reference_without_a_comma_is_not_expanded(self):
+        # "at unknown." (no comma either) must still be recognized as a
+        # restoration claim and treated as unverifiable, not silently read
+        # as an ordinary commit with no claim at all.
+        self.commit(
+            "wip(T): restore\n\n"
+            "Original work by Claude on claude/t at unknown. Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        task = self.task("Claude2")
+        self.assertIsNone(review_source._source_independent(task, "Claude2", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", root=self.root))
+
+    def test_restoration_claim_split_before_the_verbatim_word_still_excludes_the_author(self):
+        # The comma-and-archive clause is kept, but the author split the
+        # claim across a blank line, putting "Restored ... verbatim." in
+        # its own paragraph. That paragraph break is the author's own
+        # formatting choice, not a second, independent claim; the
+        # corroborating "verbatim" word must still be read as belonging to
+        # the same claim.
+        draft_sha = self.commit_dangling(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n", "Claude")
+        self.commit_staged(
+            "wip(T): restore\n\n"
+            f"Original work by Claude on claude/t at {draft_sha}, archive X.\n\n"
+            "Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        task = self.task("Claude")
+        self.assertIs(review_source._source_independent(task, "Claude", self.root), False)
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude", root=self.root))
+
+    # --- Regression: a batched multi-file comparison erasing a verified file ---
+
+    def test_an_unrelated_files_mismatch_does_not_erase_another_files_verified_attribution(self):
+        # persistence.sql is a byte-for-byte verbatim restoration of
+        # Claude's own dangling draft; README.md, changed in the very same
+        # commit, is not. The README.md edit is a real, unrelated change
+        # and must not erase the independently-verified attribution of
+        # persistence.sql to Claude.
+        (self.root / "README.md").write_text("Draft notes\n")
+        self.git("add", "README.md")
+        draft_sha = self.commit_dangling(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n", "Claude")
+        (self.root / "README.md").write_text("Restored notes\n")
+        self.git("add", "README.md")
+        self.commit_staged(
+            "wip(T): restore\n\n"
+            f"Original work by Claude on claude/t at {draft_sha}, archive X. Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        self.assertEqual(self.git("rev-parse", f"{draft_sha}:persistence.sql"), self.git("rev-parse", "HEAD:persistence.sql"))
+        self.assertNotEqual(self.git("rev-parse", f"{draft_sha}:README.md"), self.git("rev-parse", "HEAD:README.md"))
+        task = self.task("Claude")
+        self.assertIs(review_source._source_independent(task, "Claude", self.root), False)
+        self.cfg["agents"]["claude2"]["account"] = "claude-shared"
+        self.cfg["agents"]["claude"]["account"] = "claude-shared"
+        alias = self.task("Claude2")
+        self.assertIs(review_source._source_independent(alias, "Claude2", self.root), False)
+
+    # --- Regression: receipt content/evidence matching, both directions ---
+
+    def test_receipt_reproducing_content_with_an_embedded_newline_still_counts_as_implementation(self):
+        # The saved file (and the matching receipt) legitimately contain an
+        # embedded newline. Splitting the receipt into single-line clauses
+        # before checking for a literal content match must not tear that
+        # match apart.
+        content = "CREATE TABLE synthetic_example (\nid INTEGER PRIMARY KEY);\n"
+        self.commit_file("persistence.sql", content, "wip(T): routine change\n\nLLM-Agent: Codex\n\nTask-ID: T")
+        receipts = {"claude-1": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+            summary="已撰寫並實測 " + content,
+        )}
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertFalse(review_source._source_independent(task, "Claude", self.root))
+        other = self.task("Claude2", worker_outcomes=receipts)
+        self.assertTrue(review_source._source_independent(other, "Claude2", self.root))
+
+    def test_receipt_with_a_newline_between_the_verb_and_single_line_content_still_counts(self):
+        # The saved file is unchanged (single line); only the *receipt*
+        # inserts a newline between the completed-tense verb phrase and the
+        # content it describes. The literal content match must not depend
+        # on the verb sitting on the very same line as the content.
+        content = "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n"
+        self.commit_file("persistence.sql", content, "wip(T): routine change\n\nLLM-Agent: Codex\n\nTask-ID: T")
+        receipts = {"claude-1": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+            summary="已撰寫並實測\n" + content,
+        )}
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertFalse(review_source._source_independent(task, "Claude", self.root))
+        other = self.task("Claude2", worker_outcomes=receipts)
+        self.assertTrue(review_source._source_independent(other, "Claude2", self.root))
+
+    def test_receipt_using_a_bare_finished_marker_without_the_already_prefix_still_counts(self):
+        # "我寫完了" ("I finished writing it") is completed-tense evidence
+        # via the trailing "了" marker, even with no "已" ("already") prefix
+        # at all.
+        self.commit_file(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n",
+            "wip(T): routine change\n\nLLM-Agent: Codex\n\nTask-ID: T",
+        )
+        receipts = {"claude-1": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+            summary="我寫完了 persistence.sql，含 synthetic_example 資料表。",
+        )}
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertFalse(review_source._source_independent(task, "Claude", self.root))
+
+    def test_receipt_describing_a_completed_review_does_not_count_as_implementation(self):
+        # "已完成 persistence.sql 的查閱" ("already finished reviewing
+        # persistence.sql") literally contains "已完成" but describes
+        # finishing a *review*, not writing the file.
+        self.commit_file("persistence.sql", "SELECT 1;\n", "wip(T): routine change\n\nLLM-Agent: Codex\n\nTask-ID: T")
+        receipts = {"claude-1": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+            summary="已完成 persistence.sql 的查閱，未修改任何檔案。",
+        )}
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertTrue(review_source._source_independent(task, "Claude", self.root))
+        self.assertTrue(review_source.task_is_dispatch_eligible_for_agent(task, "Claude", root=self.root))
+
+    def test_receipt_with_a_comma_joined_next_step_clause_does_not_count(self):
+        # "已閱讀 persistence.sql，下一步實測。": the file-naming clause is
+        # read-only, and a *different*, comma-joined clause about a future
+        # next step must not lend its "實測" wording across the comma to
+        # the file-naming clause.
+        self.commit_file("persistence.sql", "SELECT 1;\n", "wip(T): routine change\n\nLLM-Agent: Codex\n\nTask-ID: T")
+        receipts = {"claude-1": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+            summary="已閱讀 persistence.sql，下一步實測。",
+        )}
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertTrue(review_source._source_independent(task, "Claude", self.root))
+        self.assertTrue(review_source.task_is_dispatch_eligible_for_agent(task, "Claude", root=self.root))
+
+    def test_receipt_about_a_different_named_files_implementation_does_not_count_for_this_file(self):
+        # "已修改 README.md，僅查閱 persistence.sql。": the positive verb is
+        # in a comma-joined clause about a *different* file; it must not
+        # count as evidence for persistence.sql, whose own clause is
+        # explicitly review-only.
+        self.commit_file("persistence.sql", "SELECT 1;\n", "wip(T): routine change\n\nLLM-Agent: Codex\n\nTask-ID: T")
+        receipts = {"claude-1": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+            summary="已修改 README.md，僅查閱 persistence.sql。",
+        )}
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertTrue(review_source._source_independent(task, "Claude", self.root))
+        self.assertTrue(review_source.task_is_dispatch_eligible_for_agent(task, "Claude", root=self.root))
+
+    # --- Regression: contradictory receipts must not expand admission ---
+
+    def test_contradictory_sole_authorship_receipts_do_not_expand_admission(self):
+        # Claude and Codex2 each submit a receipt claiming *sole*
+        # authorship of persistence.sql. The source commit's own trailer
+        # corroborates Claude, so Claude's receipt agrees with it, but
+        # Codex2's receipt does not: a partial intersection between the
+        # receipted set and the source's own trailer is not full agreement
+        # and must not be read as a clean, fully-verified restoration.
+        draft_sha = self.commit_dangling(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n", "Claude")
+        self.commit_staged(
+            "wip(T): restore\n\n"
+            f"Original work by Claude on claude/t at {draft_sha}, archive X. Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        receipts = {
+            "claude-1": dict(
+                agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+                summary="persistence.sql 由我一人獨立撰寫，已寫完並實測，無其他作者。",
+            ),
+            "codex2-1": dict(
+                agent="Codex2", role="owner", command="progress", outcome="progress", candidate_sha=None,
+                summary="persistence.sql 由我一人獨立撰寫，已寫完並實測，無其他作者。",
+            ),
+        }
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertFalse(review_source._source_independent(task, "Claude", self.root))
+        unrelated = self.task("Claude2", worker_outcomes=receipts)
+        self.assertIsNone(review_source._source_independent(unrelated, "Claude2", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(unrelated, "Claude2", root=self.root))
+
+
 if __name__ == "__main__":
     unittest.main()

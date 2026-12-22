@@ -13,42 +13,107 @@ from control_plane.domain.task_records import task_is_dispatch_eligible_for_agen
 # A history-recovery commit re-saves another lane's lost work under a new
 # committer's LLM-Agent trailer. The trailer alone would then misattribute
 # that lane's own original draft to the recovering committer. The source
-# token is deliberately unconstrained (not hex-only): an unparseable token
-# (e.g. a literal "unknown") must still be recognized as a restoration
+# token is deliberately unconstrained (not hex-only, and not required to be
+# followed by a comma): an unparseable or differently-punctuated token
+# (e.g. a literal "unknown.") must still be recognized as a restoration
 # claim, so it is treated as unverifiable rather than silently falling
 # through as an ordinary commit with no claim at all.
-_ORIGINAL_DRAFT_RE = re.compile(r"Original work by\s+(\S+)\s+on\s+\S+\s+at\s+([^\s,]+),", re.I)
+_ORIGINAL_DRAFT_RE = re.compile(r"Original work by\s+(\S+)\s+on\s+\S+\s+at\s+([^\s,.]+)", re.I)
 
-# Authorship is judged by positive implementation evidence in the clause
-# that actually mentions the file or its content, not by scanning the
-# whole receipt for negative keywords. Merely having read, been assigned,
-# taken over inspection of, or planned a future step for a file are all
-# absent from this list on purpose: they describe attention to the file,
-# not having written or changed it. A completed-tense verb is required
-# ("已" / "already") so that a negated verb elsewhere in the same clause
-# (e.g. "未實作或修改", which has no "已" before either verb) cannot match.
-_IMPLEMENTATION_EVIDENCE_RE = re.compile(
-    r"已(?:寫完|完成|撰寫|實作|修改|變更|新增|建立|寫入)|實測|測試通過|驗證通過|"
-    r"\b(?:written|implement(?:ed)?|wrote|finished|completed)\b",
+# A commit message's structured trailer paragraphs, matched the same way
+# ``git interpret-trailers`` would treat a lone "Key: value" line.
+_TRAILER_LINE_RE = re.compile(r"^[A-Za-z][\w-]*:\s*\S")
+
+
+def _message_body(message: str) -> str:
+    """The commit message with its structured trailer paragraphs (LLM-Agent:,
+    Task-ID:, Reviewer:, ...) removed. A restoration claim's own wording and
+    its "verbatim" corroboration may be split across a blank line by the
+    author's own formatting choice; dropping only the trailer paragraphs
+    (rather than keeping the claim scoped to a single ``\n\n``-delimited
+    paragraph) keeps such a split claim readable as one continuous claim."""
+    kept = []
+    for paragraph in message.split("\n\n"):
+        lines = [line for line in paragraph.splitlines() if line.strip()]
+        if lines and all(_TRAILER_LINE_RE.match(line) for line in lines):
+            continue
+        kept.append(paragraph)
+    return "\n\n".join(kept)
+
+
+# A completed-tense write verb is positive implementation evidence. Either
+# an explicit "已" ("already") prefix, or a trailing "了" (perfective aspect
+# marker) right after the verb, counts: "已寫完" and "寫完了" both describe
+# finished work, while a negated verb such as "未實作或修改" (no "已" before
+# either verb, no "了" after either) or "沒有寫入" (no "了" after "寫入")
+# matches neither form and is correctly read as no evidence.
+_IMPLEMENTATION_VERB_RE = re.compile(
+    r"已(?:寫完|撰寫|實作|修改|變更|新增|建立|寫入)|(?:寫完|撰寫|實作|修改|變更|新增|建立|寫入)了|"
+    r"實測|測試通過|驗證通過|\b(?:written|implement(?:ed)?|wrote|finished|completed)\b",
     re.I,
 )
+# Bare "已完成" ("already completed") is ambiguous on its own: "已完成...的
+# 查閱" means the *review* was completed, not the file itself written, so it
+# only counts as evidence when nothing in the same text describes a
+# read/inspection-only action.
+_COMPLETED_GENERIC_RE = re.compile(r"已完成")
+_REVIEW_ONLY_RE = re.compile(r"查閱|閱讀|閱覽|檢查|查看|審閱|校對")
+# A bare "next step" marker, wherever it sits, describes work not yet done.
+_NEXT_STEP_RE = re.compile(r"下一步")
+# A "name.ext"-shaped token, used only to recognize a sub-clause that is
+# explicitly about a *different* file.
+_FILENAME_TOKEN_RE = re.compile(r"[\w一-鿿][\w.一-鿿-]*\.[A-Za-z0-9]{1,6}\b")
+
+
+def _has_implementation_evidence(text: str) -> bool:
+    if _IMPLEMENTATION_VERB_RE.search(text):
+        return True
+    return bool(_COMPLETED_GENERIC_RE.search(text) and not _REVIEW_ONLY_RE.search(text))
+
+
+def _relevant_text(sentence: str, basenames: set[str]) -> str:
+    """A sentence that already mentions this file may still ramble on, in a
+    comma-joined sub-clause, about something clearly unrelated: an explicit
+    future next step, or an explicit mention of a *different* file. Those
+    sub-clauses are dropped before the evidence search; a sub-clause that
+    stays silent about which file it continues describing is read as still
+    talking about the same file the sentence opened with, not discarded."""
+    kept = []
+    for clause in re.split(r"[，,]", sentence):
+        if _NEXT_STEP_RE.search(clause):
+            continue
+        other_files = {m.group(0) for m in _FILENAME_TOKEN_RE.finditer(clause)} - basenames
+        if other_files and not any(name in clause for name in basenames):
+            continue
+        kept.append(clause)
+    return "，".join(kept)
 
 
 def _lacks_implementation_evidence(summary: str, basenames: set[str], contents: set[str]) -> bool:
-    """True unless some clause that actually names the file or matches its
-    saved content also carries positive implementation evidence. A clause
-    about an unrelated file (a generic "other files" disclaimer, or a
-    specific different filename), or a clause about a future next step,
-    never mentions the file/content in question, so it is simply not
-    "relevant" and cannot veto evidence found in another clause of the
-    same multi-sentence receipt."""
+    """True unless the receipt actually carries positive implementation
+    evidence for this file. An exact, byte-for-byte reproduction of the
+    saved content inside the receipt is read against the whole receipt
+    text at once: that reproduction may itself contain an embedded newline
+    (or the receipt may insert one between a verb phrase and the content it
+    describes), and naively splitting the receipt into clauses first would
+    tear that literal match apart. Otherwise, only a sentence that actually
+    names the file can supply evidence for it: a generic "other files"
+    disclaimer, or a specific different filename, in its own sentence never
+    mentions the file/content in question, so it is simply not "relevant"
+    and cannot veto evidence found in another sentence of the same
+    multi-sentence receipt. Within a sentence that is relevant, a
+    comma-joined sub-clause explicitly about a different file or a future
+    next step is trimmed out before checking for evidence, so it cannot
+    lend its own wording to this file either."""
+    if any(content and content in summary for content in contents):
+        return not _has_implementation_evidence(summary)
     relevant = [
-        clause for clause in re.split(r"[。\n]", summary)
-        if any(name in clause for name in basenames) or any(content in clause for content in contents)
+        sentence for sentence in re.split(r"[。\n]", summary)
+        if any(name in sentence for name in basenames)
     ]
     if not relevant:
         return True
-    return not any(_IMPLEMENTATION_EVIDENCE_RE.search(clause) for clause in relevant)
+    return not any(_has_implementation_evidence(_relevant_text(sentence, basenames)) for sentence in relevant)
 
 
 def _changed_paths(sha: str, root: Path) -> list[str]:
@@ -109,21 +174,24 @@ def _commit_exists(sha: str, root: Path) -> bool:
         return False
 
 
-def _verbatim_matches(current_sha: str, source_sha: str, changed_paths: list[str], root: Path) -> bool | None:
-    """True only if every path this commit changed held the exact same bytes
-    at the claimed original-draft commit, corroborating the restoration
-    claim against the actual saved content rather than trusting the claim's
-    own wording. None when that comparison cannot be verified."""
-    if not changed_paths:
-        return None
+def _verbatim_status(current_sha: str, source_sha: str, changed_paths: list[str], root: Path) -> tuple[list[str], list[str], list[str]]:
+    """Per-path byte comparison between this commit and the claimed original
+    draft, so that one changed path's mismatch cannot erase another,
+    independently-verified path's exact match. Returns (matched, mismatched,
+    unresolved) path lists; a file in ``matched`` really does hold the
+    source's exact bytes, which is real evidence regardless of what any
+    other changed path in the same commit shows."""
+    matched, mismatched, unresolved = [], [], []
     for path in changed_paths:
         current = _blob_at(current_sha, path, root)
         source = _blob_at(source_sha, path, root)
         if current is None or source is None:
-            return None
-        if current != source:
-            return False
-    return True
+            unresolved.append(path)
+        elif current == source:
+            matched.append(path)
+        else:
+            mismatched.append(path)
+    return matched, mismatched, unresolved
 
 
 def _receipted_authors(task: dict[str, Any], sha: str, root: Path) -> set[str]:
@@ -248,11 +316,18 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
         # must not expand eligibility beyond the writers already established
         # above, even though it is still safe to add the claimed name for
         # exclusion purposes.
-        for paragraph in message.split("\n\n"):
-            draft_match = _ORIGINAL_DRAFT_RE.search(paragraph)
-            if not draft_match:
-                continue
-            if not re.search(r"\bverbatim\b", paragraph, re.I) or re.search(r"\bnot\s+verbatim\b", paragraph, re.I):
+        body = _message_body(message)
+        draft_matches = list(_ORIGINAL_DRAFT_RE.finditer(body))
+        for claim_index, draft_match in enumerate(draft_matches):
+            # A claim's own "verbatim" corroboration may sit in the next
+            # ``\n\n``-delimited paragraph (the author's formatting choice,
+            # not a second, unrelated claim), so the search window runs to
+            # the next claim (or end of body), not just the current
+            # paragraph.
+            claim_end = (draft_matches[claim_index + 1].start()
+                         if claim_index + 1 < len(draft_matches) else len(body))
+            claim_text = body[draft_match.end():claim_end]
+            if not re.search(r"\bverbatim\b", claim_text, re.I) or re.search(r"\bnot\s+verbatim\b", claim_text, re.I):
                 complete = False
                 continue
             # An unresolved claimed-author name proves nothing by itself,
@@ -267,15 +342,25 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
                     writers.add(original_author)
                 complete = False
                 continue
-            verified = _verbatim_matches(commits[0], claimed_sha, changed_paths, root) if commits else None
-            if verified is False:
+            matched, mismatched, unresolved = _verbatim_status(commits[0], claimed_sha, changed_paths, root)
+            if not matched:
+                # Nothing at all corroborates the claim against real bytes:
+                # either a confirmed mismatch (contradictory), or wholly
+                # unresolved (unknown). A confirmed mismatch disproves the
+                # claimed name outright, so it is not added for exclusion;
+                # an unresolved claim is still safe to exclude on.
                 complete = False
-                continue
-            if verified is None:
-                if original_author is not None:
+                if not mismatched and original_author is not None:
                     writers.add(original_author)
-                complete = False
                 continue
+            # At least one changed path really does hold the claimed
+            # source's exact bytes: real, per-file evidence of that
+            # content's authorship, regardless of whether some other
+            # changed path in the same commit mismatches or cannot be
+            # resolved (which must still keep this commit from being a
+            # clean, fully-verified restoration that expands admission).
+            if mismatched or unresolved:
+                complete = False
             # Independent evidence about who really produced this
             # verbatim-matching content: the claimed source commit's own
             # trailer, read directly rather than trusted via the restoring
@@ -300,10 +385,13 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
             # the restoring message's wording or a receipt's self-reported
             # agent.
             writers |= source_authors
-            if receipted and not (receipted & source_authors):
-                # The receipt's self-reported agent disagrees with the
-                # source's own trailer: contradictory evidence. Exclude
-                # every named candidate, but do not expand on either claim.
+            if receipted and not (receipted <= source_authors):
+                # At least one receipted agent is not corroborated by the
+                # source's own trailer at all: contradictory evidence, even
+                # if some *other* receipted agent does happen to overlap
+                # with it (a partial intersection is not full agreement).
+                # Exclude every named candidate, but do not expand on
+                # conflicting claims.
                 complete = False
                 continue
             if original_author is None or original_author not in source_authors:
