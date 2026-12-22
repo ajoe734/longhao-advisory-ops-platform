@@ -154,8 +154,10 @@ def test_configured_mode_without_a_host_never_mounts(environment):
     ("test", True, object()), ("test", False, object()), ("staging", False, object()),
 ])
 def test_mixed_or_unknown_modes_never_mount(environment, synthetic, host):
+    routers = []
     runtime = SimpleNamespace(
-        config=SimpleNamespace(environment=environment, synthetic_providers=synthetic), m08_host=host, routers=[],
+        config=SimpleNamespace(environment=environment, synthetic_providers=synthetic), m08_host=host,
+        routers=routers, include_router=routers.append,
     )
     with pytest.raises(RuntimeError, match="M08.*host"):
         plugin.register(runtime)
