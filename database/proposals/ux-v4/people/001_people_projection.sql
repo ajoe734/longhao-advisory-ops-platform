@@ -1,10 +1,14 @@
--- Proposal for review. Apply after the core tenant and RLS migrations.
+-- Proposal for review. Apply after migrations 0001-0004 (core tenant, actor, RLS and capability roles).
+BEGIN;
 CREATE SCHEMA IF NOT EXISTS people;
 
+-- json, not jsonb. The service reads the order of payload.changes as the staff
+-- history, and jsonb re-sorts object keys. jsonb also rejects an escaped NUL
+-- that the published text fields accept.
 CREATE TABLE people.projection (
     tenant_id uuid PRIMARY KEY REFERENCES core.tenant(id),
     revision bigint NOT NULL CHECK (revision > 0),
-    payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object')
+    payload json NOT NULL CHECK (json_typeof(payload) = 'object')
 );
 
 -- Immutable command journal serves as maker/checker evidence and outbox.
@@ -18,6 +22,7 @@ CREATE TABLE people.command_event (
     operation text NOT NULL CHECK (operation IN ('request_change', 'decide_change', 'change_work')),
     idempotency_key text NOT NULL CHECK (char_length(idempotency_key) BETWEEN 8 AND 128),
     request_sha256 text NOT NULL CHECK (request_sha256 ~ '^[0-9a-f]{64}$'),
+    -- A change ID, or the M07 report version ID for change_work.
     resource_id uuid NOT NULL,
     event_type text NOT NULL CHECK (event_type IN (
         'people.change_requested', 'people.change_approved', 'people.change_returned',
@@ -25,7 +30,7 @@ CREATE TABLE people.command_event (
     )),
     occurred_at timestamptz NOT NULL,
     response_revision bigint NOT NULL CHECK (response_revision > 0),
-    response jsonb NOT NULL CHECK (jsonb_typeof(response) = 'object'),
+    response json NOT NULL CHECK (json_typeof(response) = 'object'),
     PRIMARY KEY (tenant_id, event_id),
     UNIQUE (tenant_id, projection_revision),
     UNIQUE (tenant_id, actor_id, operation, idempotency_key),
@@ -51,6 +56,9 @@ END;
 $$;
 CREATE TRIGGER people_append_only BEFORE UPDATE OR DELETE ON people.command_event
 FOR EACH ROW EXECUTE FUNCTION people.forbid_history_write();
+-- Row triggers do not fire for TRUNCATE.
+CREATE TRIGGER people_no_truncate BEFORE TRUNCATE ON people.command_event
+FOR EACH STATEMENT EXECUTE FUNCTION people.forbid_history_write();
 
 ALTER TABLE people.projection ENABLE ROW LEVEL SECURITY;
 ALTER TABLE people.projection FORCE ROW LEVEL SECURITY;
@@ -69,3 +77,12 @@ CREATE POLICY tenant_isolation ON people.delivery_receipt
 
 REVOKE ALL ON SCHEMA people FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA people FROM PUBLIC;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA people FROM PUBLIC;
+
+-- The governance role already owns staff credentials and revocations (0004).
+-- No DELETE anywhere, no UPDATE on evidence. The delivery projector is not
+-- implemented, so its role and grants stay with the database steward.
+GRANT USAGE ON SCHEMA people TO longhao_m14;
+GRANT SELECT, INSERT, UPDATE ON people.projection TO longhao_m14;
+GRANT SELECT, INSERT ON people.command_event TO longhao_m14;
+COMMIT;
