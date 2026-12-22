@@ -70,3 +70,20 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -p no:cac
 - `gh auth status` 亦顯示未登入 GitHub host（`You are not logged into any GitHub hosts.`）。
 - 依任務指示不要求他人憑證；本卡完成本機提交後，分支名 `antigravity2/ux5-bonus-dev-6`、最終完整 commit SHA 與推送錯誤將記錄於 `ai-status.json` 的 `UX5-BONUS-DEV-6` 狀態紀錄，交由 Supervisor 安排具推送權限的執行者推送並開啟 PR，再交 `Claude2` 獨審與同版 CI。
 - 尚未涵蓋項目：`commissions/postgres_repository.py` 實作與正式接線（待 `UX5-ATTRIBUTION` 協調後另行續派）、`UX5-BONUS` 母卡 S15.4／S15.5 差異表與畫面證據、真實外部金流／薪酬／M10／M11／M14 整合、hosted CI 同版結果。
+
+## 5. 接續紀錄（Claude，2026-12-23）
+
+- **接續來源**：原作者 Antigravity2 的提交 `a3dd685f7ed3d8fc15e59753e5a19dccb1825e86` 原樣保留於分支 `claude/ux5-bonus-dev-6`。接續時本機 `antigravity2/ux5-bonus-dev-6` 仍指向該 SHA，原作者程序已退出，原工作樹已自 `git worktree list` 移除。第 4 節為原作者當時的推送紀錄。
+- **同步 dev**：以一般合併納入 `origin/dev` = `fb86910af55b843ac3507e2c6fe2b0bcbe64eff4`，合併提交為 `bf799effcbb9bfd713bf9fbb48cf0c58d786a5fb`，無衝突；新增的 3 個提交（#430、#431、#433）沒有同範圍交付，也未變更 `ci.yml`、正式 migration 或 M12 提案。
+- **於 `bf799eff` 重跑**（Python 3.12.3、pytest 9.2.0）：
+
+| 檢查 | 結果 |
+| --- | --- |
+| `tests/diagnostics/test_ux5_commission_persistence.py` | 10 passed / 0 failed / 0 skipped，退出 0 |
+| `tests/modules/commissions` | 36 passed / 0 failed / 0 skipped，退出 0 |
+| `scripts/validate_docs.py`、`validate_sql.py`、`validate_contracts.py`、`check_public_repository.py` | 均退出 0；`validate_sql.py` 不涵蓋 `database/proposals/` |
+| 逐筆提交 `git show --format= --check` 與 `git diff --check origin/dev...HEAD` | 均退出 0 |
+
+- **回執 trigger 與現行流程核對**：`acknowledge_commission_payout_batch` 只在批次為 `approved` 時寫入 `accepted`，寫入後批次即轉為 `paid` 或 `reversed`，故 `guard_payout_line_terms()` 的不可翻轉規則不阻擋既有合法路徑。此項為讀碼核對，尚無 PostgreSQL repository 可實跑。
+- **CI**：仍未選入本檔 10 個案例（見第 3 節）；hosted CI 綠燈不代表這些案例已在 CI 執行。
+- 本卡交付不代表 `UX5-BONUS` 驗收通過。
