@@ -13,6 +13,17 @@
 -- safe under SET LOCAL search_path = pg_catalog.
 BEGIN;
 
+-- Fingerprint of the terms that stay on customer.application. Selection keeps a frozen
+-- copy and guard_terms compares it with the live row; the digest preserves that check
+-- without storing the terms twice.
+CREATE FUNCTION contract.subscription_terms_sha256(
+    p_package_version_id uuid, p_service_selections jsonb, p_preceding_contract_id uuid
+) RETURNS char(64) LANGUAGE sql STABLE AS $$
+    SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+        pg_catalog.jsonb_build_array(p_package_version_id, p_service_selections, p_preceding_contract_id)::text,
+        'UTF8')), 'hex')
+$$;
+
 -- 1. Subscriptions.records delta beyond customer.application.
 CREATE TABLE contract.subscription_application (
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),
@@ -21,6 +32,7 @@ CREATE TABLE contract.subscription_application (
     portfolios jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(portfolios) = 'array'),
     handoff_id uuid,
     evaluation_version integer CHECK (evaluation_version IS NULL OR evaluation_version > 0),
+    terms_sha256 char(64) NOT NULL,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, application_id),
     FOREIGN KEY (tenant_id, application_id) REFERENCES customer.application (tenant_id, id),
@@ -38,6 +50,7 @@ CREATE UNIQUE INDEX uq_subscription_application_handoff
 CREATE FUNCTION contract.guard_subscription_application_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     v_selections jsonb;
+    v_terms_sha256 char(64);
     v_elem jsonb;
     v_field text;
     v_distinct_refs integer;
@@ -47,7 +60,9 @@ BEGIN
         RAISE EXCEPTION 'new row violates row-level security policy for table "%"', TG_TABLE_NAME
             USING ERRCODE = '42501';
     END IF;
-    SELECT a.service_selections INTO v_selections
+    SELECT a.service_selections,
+           contract.subscription_terms_sha256(a.package_version_id, a.service_selections, a.preceding_contract_id)
+      INTO v_selections, v_terms_sha256
       FROM customer.application a
      WHERE a.tenant_id = NEW.tenant_id
        AND a.id = NEW.application_id;
@@ -55,6 +70,8 @@ BEGIN
         RAISE EXCEPTION 'subscription_application requires an existing same-tenant customer.application'
             USING ERRCODE = '23503';
     END IF;
+    -- Always derived here; a caller-supplied value is ignored.
+    NEW.terms_sha256 := v_terms_sha256;
 
     IF pg_catalog.jsonb_typeof(v_selections) <> 'array' THEN
         RAISE EXCEPTION 'customer.application.service_selections must be a JSON array'
@@ -73,13 +90,20 @@ BEGIN
                 RAISE EXCEPTION 'each portfolio entry must be a JSON object'
                     USING ERRCODE = '23514';
             END IF;
-            FOREACH v_field IN ARRAY ARRAY['portfolio_ref', 'listing_version', 'description_version', 'offer_version'] LOOP
-                IF pg_catalog.jsonb_typeof(v_elem -> v_field) <> 'string'
+            -- IS DISTINCT FROM: a missing key yields NULL, which a plain <> would let through.
+            FOREACH v_field IN ARRAY ARRAY['portfolio_ref', 'description_version', 'offer_version'] LOOP
+                IF pg_catalog.jsonb_typeof(v_elem -> v_field) IS DISTINCT FROM 'string'
                    OR pg_catalog.btrim(v_elem ->> v_field) = '' THEN
                     RAISE EXCEPTION 'portfolio entry missing non-empty text field: %', v_field
                         USING ERRCODE = '23514';
                 END IF;
             END LOOP;
+            -- matching.domain.Listing.listing_version is an int.
+            IF pg_catalog.jsonb_typeof(v_elem -> 'listing_version') IS DISTINCT FROM 'number'
+               OR v_elem ->> 'listing_version' !~ '^[1-9][0-9]*$' THEN
+                RAISE EXCEPTION 'portfolio entry listing_version must be a positive integer'
+                    USING ERRCODE = '23514';
+            END IF;
         END LOOP;
 
         SELECT pg_catalog.count(DISTINCT e ->> 'portfolio_ref')::integer INTO v_distinct_refs
@@ -111,6 +135,7 @@ COMMENT ON COLUMN contract.subscription_application.plan_id IS '現行方案代�
 COMMENT ON COLUMN contract.subscription_application.portfolios IS '模型匹配選定組合快照（portfolio_ref/listing_version/description_version/offer_version）；非 model_signal 固定為 []。';
 COMMENT ON COLUMN contract.subscription_application.handoff_id IS '模型匹配交接識別碼；僅 model_signal 必填且於租戶內唯一。';
 COMMENT ON COLUMN contract.subscription_application.evaluation_version IS '模型匹配評估版本；與 handoff_id 同為空或同為正整數。';
+COMMENT ON COLUMN contract.subscription_application.terms_sha256 IS '綁定當下 customer.application 契約包、服務選擇與前約的摘要；由觸發器計算，供簽署與承接前核對條件未變。';
 
 -- 2. Subscriptions.handoffs: one-to-one binding per (tenant_id, handoff_id).
 CREATE TABLE contract.subscription_handoff (
@@ -297,19 +322,18 @@ CREATE TABLE contract.subscription_activation_sync (
     FOREIGN KEY (tenant_id, application_id) REFERENCES contract.subscription_application (tenant_id, application_id),
     CHECK (state <> 'unknown' OR (submission_count = 1 AND first_submitted_at IS NOT NULL)),
     CHECK ((submission_count = 1) = (first_submitted_at IS NOT NULL)),
-    CHECK ((state = 'acknowledged') = (
-        receipt_ref IS NOT NULL
-        AND receipt_received_at IS NOT NULL
-        AND adapter_name IS NOT NULL
-        AND receipt_payload IS NOT NULL
-    )),
-    CHECK (receipt_payload IS NULL OR (
+    CHECK (num_nonnulls(receipt_ref, receipt_received_at, adapter_name, receipt_payload)
+        = CASE state WHEN 'acknowledged' THEN 4 ELSE 0 END),
+    -- COALESCE: a receipt missing any key compares to NULL, which CHECK would accept.
+    CHECK (receipt_payload IS NULL OR COALESCE(
         jsonb_typeof(receipt_payload) = 'object'
         AND receipt_payload ->> 'application_id' = application_id::text
         AND receipt_payload ->> 'receipt_ref' = receipt_ref
         AND receipt_payload ->> 'adapter' = adapter_name
         AND receipt_payload -> 'entitlement_ids' = entitlement_ids
         AND receipt_payload -> 'portfolio_refs' = portfolio_refs
+        AND receipt_payload ->> 'received_at' ~ '(Z|[+-][0-9]{2}:[0-9]{2})$',
+        false
     ))
 );
 CREATE INDEX ix_subscription_activation_sync_unknown
@@ -320,6 +344,10 @@ CREATE FUNCTION contract.guard_subscription_activation_sync_insert() RETURNS tri
 DECLARE
     v_contract_id uuid;
     v_contract_status text;
+    v_plan_id text;
+    v_portfolios jsonb;
+    v_selection_count integer;
+    v_expected_refs jsonb;
     v_elem jsonb;
     v_ent_text text;
     v_ent_id uuid;
@@ -330,6 +358,16 @@ BEGIN
     IF NEW.tenant_id IS DISTINCT FROM core.current_tenant_id() THEN
         RAISE EXCEPTION 'new row violates row-level security policy for table "%"', TG_TABLE_NAME
             USING ERRCODE = '42501';
+    END IF;
+    SELECT s.plan_id, s.portfolios, pg_catalog.jsonb_array_length(a.service_selections)
+      INTO v_plan_id, v_portfolios, v_selection_count
+      FROM contract.subscription_application s
+      JOIN customer.application a ON (a.tenant_id, a.id) = (s.tenant_id, s.application_id)
+     WHERE s.tenant_id = NEW.tenant_id
+       AND s.application_id = NEW.application_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'subscription_activation_sync requires an existing same-tenant subscription_application'
+            USING ERRCODE = '23503';
     END IF;
     SELECT c.id, c.status INTO v_contract_id, v_contract_status
       FROM contract.contract c
@@ -372,6 +410,11 @@ BEGIN
         RAISE EXCEPTION 'entitlement_ids must be distinct'
             USING ERRCODE = '23514';
     END IF;
+    -- Same rule as Subscriptions._active_ids: a partially active set is never sent.
+    IF v_seen_count <> v_selection_count THEN
+        RAISE EXCEPTION 'entitlement_ids must cover every service selection of the application'
+            USING ERRCODE = '23514';
+    END IF;
 
     FOR v_elem IN SELECT e FROM pg_catalog.jsonb_array_elements(NEW.portfolio_refs) AS t(e) LOOP
         IF pg_catalog.jsonb_typeof(v_elem) <> 'string' OR pg_catalog.btrim(v_elem #>> '{}') = '' THEN
@@ -379,7 +422,33 @@ BEGIN
                 USING ERRCODE = '23514';
         END IF;
     END LOOP;
+    -- Same scope as Subscriptions.sync_active: the selected portfolios in code point order,
+    -- one shared model for standard_member, none for dedicated_member.
+    IF v_plan_id = 'standard_member' THEN
+        IF pg_catalog.jsonb_array_length(NEW.portfolio_refs) <> 1 THEN
+            RAISE EXCEPTION 'standard_member sync requires exactly one shared model reference'
+                USING ERRCODE = '23514';
+        END IF;
+    ELSE
+        SELECT COALESCE(pg_catalog.jsonb_agg(e -> 'portfolio_ref' ORDER BY (e ->> 'portfolio_ref') COLLATE pg_catalog."C"), '[]'::jsonb)
+          INTO v_expected_refs
+          FROM pg_catalog.jsonb_array_elements(v_portfolios) AS t(e);
+        IF NEW.portfolio_refs <> v_expected_refs THEN
+            RAISE EXCEPTION 'portfolio_refs must equal the sorted portfolios bound to the application'
+                USING ERRCODE = '23514';
+        END IF;
+    END IF;
 
+    RETURN NEW;
+END $$;
+
+-- A timestamptz cast is not immutable, so this comparison is a trigger, not a CHECK.
+CREATE FUNCTION contract.guard_subscription_activation_sync_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF (NEW.receipt_payload ->> 'received_at')::timestamptz IS DISTINCT FROM NEW.receipt_received_at THEN
+        RAISE EXCEPTION 'receipt_received_at must equal receipt_payload.received_at'
+            USING ERRCODE = '23514';
+    END IF;
     RETURN NEW;
 END $$;
 
@@ -426,6 +495,9 @@ CREATE TRIGGER guard_subscription_activation_sync_bi
 CREATE TRIGGER guard_subscription_activation_sync_bu
     BEFORE UPDATE ON contract.subscription_activation_sync
     FOR EACH ROW EXECUTE FUNCTION contract.guard_subscription_activation_sync_update();
+CREATE TRIGGER guard_subscription_activation_sync_receipt_biu
+    BEFORE INSERT OR UPDATE ON contract.subscription_activation_sync
+    FOR EACH ROW EXECUTE FUNCTION contract.guard_subscription_activation_sync_receipt();
 CREATE TRIGGER guard_subscription_activation_sync_bd
     BEFORE DELETE ON contract.subscription_activation_sync
     FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
@@ -433,7 +505,7 @@ CREATE TRIGGER guard_subscription_activation_sync_bd
 COMMENT ON TABLE contract.subscription_activation_sync IS 'UC-04 LegendFlow 開通同步狀態與不可變回執；unknown 重連後保留原 sync_idempotency_key 且禁止第二次送出。';
 COMMENT ON COLUMN contract.subscription_activation_sync.sync_idempotency_key IS '租戶內唯一且不可變的外送冪等鍵。';
 COMMENT ON COLUMN contract.subscription_activation_sync.submission_count IS '初次建立後不可遞增（0 或 1）；unknown 狀態下固定為 1。';
-COMMENT ON COLUMN contract.subscription_activation_sync.receipt_payload IS '外部回執原件 JSON；須與 application_id、receipt_ref、adapter、entitlement_ids、portfolio_refs 精確一致。';
+COMMENT ON COLUMN contract.subscription_activation_sync.receipt_payload IS '外部回執原件 JSON；須與 application_id、receipt_ref、adapter、entitlement_ids、portfolio_refs、received_at 精確一致，缺鍵即拒絕。';
 
 -- 5. Row-Level Security & least-privilege grants (mirrors decision/persistence.sql & pricing/quote-lifecycle.sql).
 ALTER TABLE contract.subscription_application ENABLE ROW LEVEL SECURITY;
@@ -495,7 +567,11 @@ GRANT EXECUTE ON FUNCTION
     contract.guard_subscription_handoff_insert(),
     contract.guard_subscription_request_insert(),
     contract.guard_subscription_activation_sync_insert(),
-    contract.guard_subscription_activation_sync_update()
+    contract.guard_subscription_activation_sync_update(),
+    contract.guard_subscription_activation_sync_receipt()
     TO longhao_m02;
+
+GRANT EXECUTE ON FUNCTION contract.subscription_terms_sha256(uuid, jsonb, uuid)
+    TO longhao_m02, longhao_audit;
 
 COMMIT;

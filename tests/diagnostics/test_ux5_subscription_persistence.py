@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 from importlib.util import find_spec
 import json
@@ -25,10 +26,19 @@ from uuid import uuid4
 import pglast
 import psycopg
 from psycopg.conninfo import make_conninfo
-from psycopg.errors import CheckViolation, ForeignKeyViolation, InsufficientPrivilege, UniqueViolation
+from psycopg.errors import (
+    AdminShutdown,
+    CheckViolation,
+    ForeignKeyViolation,
+    InsufficientPrivilege,
+    UniqueViolation,
+)
 import pytest
 
-from modules.subscriptions.service import SyntheticLegendFlow
+from modules.matching.domain import Listing, Offer
+from modules.matching.rules import Candidate, Decision
+from modules.matching.service import Handoff, Run
+from modules.subscriptions.service import PLANS, SyntheticLegendFlow
 
 REPO = Path(__file__).resolve().parents[2]
 DB = REPO / "database"
@@ -48,13 +58,13 @@ TABLES = (
 
 MODEL_PORTFOLIO_1 = {
     "portfolio_ref": "pf-synthetic-001",
-    "listing_version": "list-v1",
+    "listing_version": 1,
     "description_version": "desc-v1",
     "offer_version": "offer-v1",
 }
 MODEL_PORTFOLIO_2 = {
     "portfolio_ref": "pf-synthetic-002",
-    "listing_version": "list-v1",
+    "listing_version": 1,
     "description_version": "desc-v1",
     "offer_version": "offer-v1",
 }
@@ -221,6 +231,7 @@ def _make_effective_contract_and_entitlement(
     customer_id=None,
     contract_status: str = "effective",
     entitlement_status: str = "active",
+    services: int = 1,
 ) -> dict:
     tenant_id = fixture["tenant_id"]
     cust_id = customer_id or fixture["customer_1"]
@@ -233,8 +244,6 @@ def _make_effective_contract_and_entitlement(
     decision_id = uuid4()
     acceptance_id = uuid4()
     contract_id = uuid4()
-    service_id = uuid4()
-    entitlement_id = uuid4()
     suffix = str(uuid4())[:8]
 
     db.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant_id),))
@@ -338,46 +347,41 @@ def _make_effective_contract_and_entitlement(
         """,
         (tenant_id, contract_id, app_id, cust_id, sig_id, acceptance_id, f"C-{suffix}", contract_status),
     )
-    db.execute(
-        """
-        INSERT INTO contract.contract_service
-          (tenant_id, id, contract_id, service_code, service_chain_id, starts_at, ends_at,
-           auto_renew, untaxed_contract_amount, tax_profile_ref, features_snapshot)
-        VALUES (%s, %s, %s, 'model_signal_subscription', %s, '2026-11-01T05:00:00Z', '2028-11-01T05:00:00Z',
-                false, '1200.000000', 'SYNTH-TAX', '["signal.read"]'::jsonb)
-        """,
-        (tenant_id, service_id, contract_id, uuid4()),
-    )
-    db.execute(
-        """
-        INSERT INTO contract.entitlement
-          (tenant_id, id, customer_id, contract_service_id, feature_code, status,
-           valid_from, valid_until, payment_condition_ref)
-        VALUES (%s, %s, %s, %s, 'signal.read', %s, '2026-11-01T05:00:00Z', '2028-11-01T05:00:00Z', %s)
-        """,
-        (
-            tenant_id,
-            entitlement_id,
-            cust_id,
-            service_id,
-            entitlement_status,
-            f"pay-{suffix}" if entitlement_status == "active" else None,
-        ),
-    )
+    entitlement_ids = []
+    for index in range(services):
+        service_id, entitlement_id = uuid4(), uuid4()
+        db.execute(
+            """
+            INSERT INTO contract.contract_service
+              (tenant_id, id, contract_id, service_code, service_chain_id, starts_at, ends_at,
+               auto_renew, untaxed_contract_amount, tax_profile_ref, features_snapshot)
+            VALUES (%s, %s, %s, 'model_signal_subscription', %s, '2026-11-01T05:00:00Z', '2028-11-01T05:00:00Z',
+                    false, '1200.000000', 'SYNTH-TAX', '["signal.read"]'::jsonb)
+            """,
+            (tenant_id, service_id, contract_id, uuid4()),
+        )
+        db.execute(
+            """
+            INSERT INTO contract.entitlement
+              (tenant_id, id, customer_id, contract_service_id, feature_code, status,
+               valid_from, valid_until, payment_condition_ref)
+            VALUES (%s, %s, %s, %s, 'signal.read', %s, '2026-11-01T05:00:00Z', '2028-11-01T05:00:00Z', %s)
+            """,
+            (
+                tenant_id,
+                entitlement_id,
+                cust_id,
+                service_id,
+                entitlement_status,
+                f"pay-{suffix}-{index}" if entitlement_status == "active" else None,
+            ),
+        )
+        entitlement_ids.append(entitlement_id)
     return {
         "contract_id": contract_id,
-        "service_id": service_id,
-        "entitlement_id": entitlement_id,
+        "entitlement_id": entitlement_ids[0],
+        "entitlement_ids": entitlement_ids,
     }
-
-
-def _open_worker(dsn: str, tenant_id=None) -> psycopg.Connection:
-    conn = psycopg.connect(dsn, autocommit=False)
-    conn.execute("SET LOCAL search_path = pg_catalog")
-    conn.execute("SET LOCAL ROLE longhao_m02")
-    if tenant_id is not None:
-        conn.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
-    return conn
 
 
 @contextmanager
@@ -449,6 +453,49 @@ def _bind_subscription(
         (tenant_id, actor_id, customer_id, idempotency_key, receipt_id, req_hash, application_id),
     )
     return receipt_id, req_hash
+
+
+def _insert_sync(
+    db: psycopg.Connection, tenant_id, app_id, entitlement_ids, portfolio_refs, *, receipt=None, received_at=None, key=None
+) -> None:
+    db.execute(
+        """
+        INSERT INTO contract.subscription_activation_sync
+          (tenant_id, application_id, sync_idempotency_key, state, entitlement_ids, portfolio_refs,
+           submission_count, first_submitted_at, receipt_ref, receipt_received_at, adapter_name, receipt_payload)
+        VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, 1, '2026-11-01T05:59:00Z', %s, %s, %s, %s::jsonb)
+        """,
+        (
+            tenant_id,
+            app_id,
+            key or f"sync-{uuid4().hex}",
+            "unknown" if receipt is None else "acknowledged",
+            json.dumps([str(item) for item in entitlement_ids]),
+            json.dumps(portfolio_refs),
+            None if receipt is None else f"synthetic-legendflow:{app_id}",
+            None if receipt is None else received_at or "2026-11-01T06:00:00Z",
+            None if receipt is None else "synthetic",
+            None if receipt is None else json.dumps(receipt),
+        ),
+    )
+
+
+def _matching_input(customer_id, package_id, refs: tuple[str, ...]) -> dict:
+    """The production M03 handoff payload, so field names and types cannot drift from it."""
+    now = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    plan = PLANS["model_signal"]
+    candidates = tuple(
+        Candidate(
+            Listing(ref, version, ref, "TW", "medium", now, f"desc-{version}", "synthetic"),
+            "eligible",
+            "eligible",
+            Offer(ref, version, f"offer-{version}", str(package_id), plan.service_code, plan.interval, plan.amount,
+                  "TWD", "tax-2026", now, now, plan.title, 1, frozenset()),
+        )
+        for version, ref in enumerate(refs, start=1)
+    )
+    run = Run(4, Decision("eligible", "eligible", "assessment", "profile", candidates), now)
+    return Handoff(str(uuid4()), run, refs).to_subscription_input(str(customer_id))
 
 
 @pytest.fixture(scope="module")
@@ -1314,3 +1361,238 @@ def test_cross_tenant_read_and_write_denied_by_rls(pg_env):
                 """,
                 (tb, app_b),
             )
+
+
+def test_production_matching_handoff_persists_and_incomplete_rows_are_rejected(pg_env):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    match = _matching_input(fa["customer_1"], fa["package_id"], ("pf-b", "pf-a"))
+    with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+        app_id = _create_application(admin, fa, selections=match["service_selections"])
+        app_bad = _create_application(admin, fa, selections=match["service_selections"][:1])
+
+    def bind(db, application_id, portfolios, handoff_id):
+        _bind_subscription(
+            db,
+            tenant_id=tenant,
+            actor_id=fa["actor_id"],
+            customer_id=fa["customer_1"],
+            application_id=application_id,
+            plan_id="model_signal",
+            portfolios=portfolios,
+            handoff_id=handoff_id,
+            evaluation_version=match["evaluation_version"],
+            idempotency_key=f"match-{uuid4().hex}",
+        )
+
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        bind(db, app_id, match["portfolios"], match["handoff_id"])
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        saved = db.execute(
+            "SELECT portfolios, handoff_id::text, evaluation_version FROM contract.subscription_application WHERE tenant_id = %s AND application_id = %s",
+            (tenant, app_id),
+        ).fetchone()
+        assert saved == (match["portfolios"], match["handoff_id"], match["evaluation_version"])
+
+    good = match["portfolios"][0]
+    bad_rows = [{k: v for k, v in good.items() if k != field} for field in good]
+    bad_rows += [{**good, "offer_version": " "}]
+    bad_rows += [{**good, "listing_version": value} for value in ("1", 0, 1.5, None)]
+    for row in bad_rows:
+        with pytest.raises(CheckViolation):
+            with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+                bind(db, app_bad, [row], uuid4())
+
+
+def test_terms_digest_exposes_application_change_after_binding(pg_env):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    query = """
+        SELECT s.terms_sha256 = contract.subscription_terms_sha256(
+                   a.package_version_id, a.service_selections, a.preceding_contract_id)
+          FROM contract.subscription_application s
+          JOIN customer.application a ON (a.tenant_id, a.id) = (s.tenant_id, s.application_id)
+         WHERE s.tenant_id = %s AND s.application_id = %s
+    """
+    with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+        app_id = _create_application(admin, fa, service_code="RESEARCH_ACCESS", selections=[STANDARD_SELECTION])
+        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            # A supplied digest is ignored; the trigger derives it from the referenced row.
+            db.execute(
+                """
+                INSERT INTO contract.subscription_application (tenant_id, application_id, plan_id, terms_sha256)
+                VALUES (%s, %s, 'standard_member', %s)
+                """,
+                (tenant, app_id, "0" * 64),
+            )
+            assert db.execute(query, (tenant, app_id)).fetchone() == (True,)
+
+        changed = {**STANDARD_SELECTION, "quoted_price": {"amount": "1.00", "currency": "TWD"}}
+        admin.execute(
+            "UPDATE customer.application SET service_selections = %s::jsonb WHERE tenant_id = %s AND id = %s",
+            (json.dumps([changed]), tenant, app_id),
+        )
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        assert db.execute(query, (tenant, app_id)).fetchone() == (False,)
+
+
+def test_activation_sync_scope_and_receipt_must_match_the_binding(pg_env):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    match = _matching_input(fa["customer_1"], fa["package_id"], ("pf-b", "pf-a"))
+    apps = {}
+    with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+        for plan_id, selections in (
+            ("model_signal", match["service_selections"]),
+            ("standard_member", [PLANS["standard_member"].selection()]),
+            ("dedicated_member", [PLANS["dedicated_member"].selection()]),
+        ):
+            app_id = _create_application(
+                admin, fa, service_code=PLANS[plan_id].service_code, selections=selections
+            )
+            contract = _make_effective_contract_and_entitlement(admin, fa, app_id, services=len(selections))
+            apps[plan_id] = (app_id, sorted(str(item) for item in contract["entitlement_ids"]))
+
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        for plan_id, (app_id, _) in apps.items():
+            model = plan_id == "model_signal"
+            _bind_subscription(
+                db,
+                tenant_id=tenant,
+                actor_id=fa["actor_id"],
+                customer_id=fa["customer_1"],
+                application_id=app_id,
+                plan_id=plan_id,
+                portfolios=match["portfolios"] if model else [],
+                handoff_id=match["handoff_id"] if model else None,
+                evaluation_version=match["evaluation_version"] if model else None,
+                idempotency_key=f"scope-{uuid4().hex}",
+            )
+
+    app_id, entitlements = apps["model_signal"]
+    refs = ["pf-a", "pf-b"]
+    receipt = {
+        "application_id": str(app_id),
+        "receipt_ref": f"synthetic-legendflow:{app_id}",
+        "entitlement_ids": entitlements,
+        "portfolio_refs": refs,
+        "received_at": "2026-11-01T06:00:00Z",
+        "adapter": "synthetic",
+    }
+    rejected = [
+        (app_id, entitlements[:1], refs, {}),  # partially active set
+        (app_id, entitlements, ["pf-a"], {}),
+        (app_id, entitlements, ["pf-b", "pf-a"], {}),  # not in the order sync_active sends
+        (app_id, entitlements, ["pf-a", "pf-other"], {}),
+        (*apps["standard_member"], [], {}),
+        (*apps["standard_member"], ["shared-1", "shared-2"], {}),
+        (*apps["dedicated_member"], ["pf-a"], {}),
+        (app_id, entitlements, refs, {"receipt": {}}),
+        (app_id, entitlements, refs, {"receipt": receipt, "received_at": "2026-11-01T06:00:01Z"}),
+        (app_id, entitlements, refs, {"receipt": {**receipt, "received_at": "2026-11-01T06:00:00"}}),
+    ]
+    rejected += [
+        (app_id, entitlements, refs, {"receipt": {k: v for k, v in receipt.items() if k != field}}) for field in receipt
+    ]
+    for target, ids, portfolio_refs, extra in rejected:
+        with pytest.raises(CheckViolation):
+            with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+                _insert_sync(db, tenant, target, ids, portfolio_refs, **extra)
+
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _insert_sync(db, tenant, app_id, entitlements, refs, receipt=receipt)
+        _insert_sync(db, tenant, *apps["standard_member"], [PLANS["standard_member"].shared_model_ref])
+        _insert_sync(db, tenant, *apps["dedicated_member"], [])
+    # An unknown row cannot carry part of a receipt.
+    with pytest.raises(CheckViolation):
+        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            db.execute(
+                "UPDATE contract.subscription_activation_sync SET receipt_ref = 'partial' WHERE tenant_id = %s AND application_id = %s",
+                (tenant, apps["dedicated_member"][0]),
+            )
+
+
+def test_two_workers_reserve_and_submit_activation_only_once(pg_env):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+        app_id = _create_application(admin, fa, selections=[MODEL_SELECTION_1])
+        entitlement_id = str(_make_effective_contract_and_entitlement(admin, fa, app_id)["entitlement_id"])
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _bind_subscription(
+            db,
+            tenant_id=tenant,
+            actor_id=fa["actor_id"],
+            customer_id=fa["customer_1"],
+            application_id=app_id,
+            plan_id="model_signal",
+            portfolios=[MODEL_PORTFOLIO_1],
+            handoff_id=uuid4(),
+            evaluation_version=1,
+            idempotency_key=f"workers-{uuid4().hex}",
+        )
+
+    barrier = Barrier(2)
+    sent = []
+
+    def work(key):
+        try:
+            with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+                barrier.wait(timeout=10)
+                _insert_sync(db, tenant, app_id, [entitlement_id], [MODEL_PORTFOLIO_1["portfolio_ref"]], key=key)
+        except UniqueViolation:
+            return "lookup_only"
+        sent.append(key)  # stands for the external call, made only after the reservation commits
+        return "submitted"
+
+    keys = [f"worker-{uuid4().hex}" for _ in range(2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(work, keys)) == ["lookup_only", "submitted"]
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        saved = db.execute(
+            "SELECT sync_idempotency_key FROM contract.subscription_activation_sync WHERE tenant_id = %s AND application_id = %s",
+            (tenant, app_id),
+        ).fetchall()
+    assert [row[0] for row in saved] == sent
+
+
+def test_connection_lost_before_commit_leaves_no_binding_and_original_key_can_retry(pg_env):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+        app_id = _create_application(admin, fa, selections=[MODEL_SELECTION_1])
+        handoff_id = uuid4()
+        binding = {
+            "tenant_id": tenant,
+            "actor_id": fa["actor_id"],
+            "customer_id": fa["customer_1"],
+            "application_id": app_id,
+            "plan_id": "model_signal",
+            "portfolios": [MODEL_PORTFOLIO_1],
+            "handoff_id": handoff_id,
+            "evaluation_version": 1,
+            "idempotency_key": f"lost-{uuid4().hex}",
+        }
+        with pytest.raises(AdminShutdown):
+            with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+                _bind_subscription(db, **binding)
+                admin.execute("SELECT pg_terminate_backend(%s, 5000)", (db.info.backend_pid,))
+                db.execute("SELECT 1")
+
+    counts = """
+        SELECT (SELECT count(*) FROM contract.subscription_application WHERE application_id = %(app)s),
+               (SELECT count(*) FROM contract.subscription_handoff WHERE handoff_id = %(handoff)s),
+               (SELECT count(*) FROM contract.subscription_request WHERE idempotency_key = %(key)s),
+               (SELECT count(*) FROM core.idempotency_record WHERE idempotency_key = %(key)s)
+    """
+    params = {"app": app_id, "handoff": handoff_id, "key": binding["idempotency_key"]}
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        assert db.execute(counts, params).fetchone() == (0, 0, 0, 0)
+        _bind_subscription(db, **binding)
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        assert db.execute(counts, params).fetchone() == (1, 1, 1, 1)
