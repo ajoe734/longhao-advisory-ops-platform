@@ -10,7 +10,6 @@ from modules.service_cases.domain import (
     AuditEvent,
     ConflictError,
     DependencyUnavailableError,
-    InboxReceipt,
     SlaEvent,
     ValidationError,
     canonical_hash,
@@ -18,7 +17,7 @@ from modules.service_cases.domain import (
     utc_now,
 )
 from modules.service_cases.ports import RefundOutcomePort, verified_refund
-from modules.service_cases.repository import Repository, Scope, StoreState
+from modules.service_cases.repository import Repository, Scope, StoredInboxReceipt, StoreState
 
 
 _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
@@ -200,12 +199,14 @@ class M13EventConsumer:
             raise ValidationError("sequence_no must be positive", field_name="sequence_no")
 
     @staticmethod
-    def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> InboxReceipt:
-        return InboxReceipt(
+    def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> StoredInboxReceipt:
+        return StoredInboxReceipt(
             tenant_id=envelope["tenant_id"], consumer="M13", producer=envelope["producer"],
             event_id=envelope["event_id"], event_type=envelope["event_type"], payload_sha256=envelope["payload_sha256"],
             aggregate_id=envelope["aggregate_id"], sequence_no=envelope["sequence_no"], status=status,
             result_code=code, applied_at=applied_at,
+            aggregate_type=envelope["aggregate_type"], aggregate_version=envelope["aggregate_version"],
+            schema_version=envelope["schema_version"],
         )
 
     @staticmethod

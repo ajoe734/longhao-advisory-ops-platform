@@ -185,7 +185,13 @@ $m13_rls_v1$;
 --    local audit hash-chain helper (core.audit_event grants INSERT only).
 -- =============================================================================
 
+-- The baseline support.case_file predates intake_channel/subject/description
+-- (ServiceCase's required open-case fields); every M13 command already
+-- requires them, so they are NOT NULL once backfilled.
 ALTER TABLE support.case_file
+  ADD COLUMN IF NOT EXISTS intake_channel text,
+  ADD COLUMN IF NOT EXISTS subject text,
+  ADD COLUMN IF NOT EXISTS description text,
   ADD COLUMN IF NOT EXISTS payment_id uuid,
   ADD COLUMN IF NOT EXISTS original_content_asset_id uuid,
   ADD COLUMN IF NOT EXISTS service_origin text,
@@ -197,6 +203,25 @@ ALTER TABLE support.case_file
   ADD COLUMN IF NOT EXISTS round_id uuid,
   ADD COLUMN IF NOT EXISTS prior_assignees jsonb NOT NULL DEFAULT '[]'::jsonb,
   ADD COLUMN IF NOT EXISTS annual_review jsonb;
+DO $m13_dev19_case_file_ck$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_case_file_intake_channel_ck') THEN
+    ALTER TABLE support.case_file ADD CONSTRAINT m13_case_file_intake_channel_ck
+      CHECK (intake_channel IN ('web', 'line', 'email', 'phone', 'onsite')) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_case_file_subject_ck') THEN
+    ALTER TABLE support.case_file ADD CONSTRAINT m13_case_file_subject_ck
+      CHECK (length(subject) BETWEEN 1 AND 200) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_case_file_description_ck') THEN
+    ALTER TABLE support.case_file ADD CONSTRAINT m13_case_file_description_ck
+      CHECK (length(description) BETWEEN 1 AND 12000) NOT VALID;
+  END IF;
+END
+$m13_dev19_case_file_ck$;
+COMMENT ON COLUMN support.case_file.intake_channel IS 'web/line/email/phone/onsite，依 api/openapi.yaml ServiceCaseCreate.intake_channel。';
+COMMENT ON COLUMN support.case_file.subject IS '案件主旨。';
+COMMENT ON COLUMN support.case_file.description IS '案件完整描述。';
 DO $m13_dev19_case_file_fk$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_case_file_payment_fk') THEN
@@ -281,6 +306,10 @@ COMMENT ON COLUMN support.response_draft.draft_text IS '草稿文字內容的本
 ALTER TABLE support.response_dispatch
   ADD COLUMN IF NOT EXISTS round_id uuid;
 COMMENT ON COLUMN support.response_dispatch.round_id IS '送出當下案件所屬的服務回合。';
+
+ALTER TABLE support.response_receipt
+  ADD COLUMN IF NOT EXISTS matched_attempt_id uuid;
+COMMENT ON COLUMN support.response_receipt.matched_attempt_id IS '核對出的對應 support.response_attempt；回條先於或晚於送出嘗試送達時可為 NULL。';
 
 CREATE TABLE IF NOT EXISTS support.fulfillment (
   tenant_id uuid NOT NULL,

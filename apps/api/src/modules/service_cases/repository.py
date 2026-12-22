@@ -27,6 +27,21 @@ from .ports import FinanceCosts
 
 
 @dataclass
+class StoredInboxReceipt(InboxReceipt):
+    """Keep the verified stream and version on the receipt across restarts.
+
+    ``core.inbox`` requires ``aggregate_type``, ``aggregate_version`` and
+    ``schema_version`` NOT NULL; the bare domain ``InboxReceipt`` the
+    in-memory fake stores does not carry them, so a durable repository needs
+    a consumer that supplies this richer shape instead.
+    """
+
+    aggregate_type: str
+    aggregate_version: int
+    schema_version: str
+
+
+@dataclass
 class StoreState:
     cases: dict[tuple[str, str], ServiceCase] = field(default_factory=dict)
     case_number_index: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -52,7 +67,7 @@ class StoreState:
     case_resolutions: dict[tuple[str, str], CaseResolution] = field(default_factory=dict)
     audit_events: list[AuditEvent] = field(default_factory=list)
     outbox: dict[tuple[str, str], OutboxEvent] = field(default_factory=dict)
-    inbox: dict[tuple[str, str, str, str], InboxReceipt] = field(default_factory=dict)
+    inbox: dict[tuple[str, str, str, str], StoredInboxReceipt] = field(default_factory=dict)
     idempotency: dict[tuple[str, str, str, str], IdempotencyReceipt] = field(default_factory=dict)
     jobs: dict[tuple[str, str], Job] = field(default_factory=dict)
     webhook_nonces: dict[tuple[str, str, str], datetime] = field(default_factory=dict)
