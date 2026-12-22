@@ -327,7 +327,7 @@ def test_invalid_storage_config_and_unreachable_postgres_refuse_without_sqlite_o
         with pytest.raises(PlatformError) as refused:
             PlatformRuntime.bootstrap(cfg, authenticator=OtherTenant())
         assert (refused.value.status, refused.value.code) == (500, "PEOPLE_PERSISTENCE_INVALID")
-        shown = "".join(traceback.format_exception_only(refused.value)) + refused.value.detail
+        shown = "".join(traceback.format_exception(refused.value)) + refused.value.detail
         for token in ("secret-user-11", "secret-pass-11", "secret-db-11", "127.0.0.1"):
             assert token not in shown
 
@@ -345,7 +345,7 @@ def test_invalid_storage_config_and_unreachable_postgres_refuse_without_sqlite_o
             503, "PEOPLE_PERSISTENCE_UNAVAILABLE", True,
         )
         assert refused.value.__suppress_context__ or refused.value.__context__ is None
-        shown = "".join(traceback.format_exception_only(refused.value)) + refused.value.detail
+        shown = "".join(traceback.format_exception(refused.value)) + refused.value.detail
         for token in ("secret-user-11", "secret-pass-11", "secret-db-11", "127.0.0.1", "comp_sales", "comp_bypass"):
             assert token not in shown
 
@@ -378,14 +378,29 @@ def test_post_bootstrap_postgres_outage_fails_closed_without_sqlite_or_dsn_leak(
             json=body,
             headers={**_auth(HR), "If-Match": '"1"', "Idempotency-Key": "people-dev11-outage-v1"},
         )
-        for resp in (read, write):
+        # A refused connection makes the driver report the database name.
+        pg.db.execute("GRANT UPDATE ON people.projection TO longhao_m14")
+        assert client.get("/api/v1/people/staff", headers=_auth(HR)).status_code == 200
+        database = pg.db.info.dbname
+        with psycopg.connect(pg.admin, dbname="template1", autocommit=True) as admin:
+            admin.execute(sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS false").format(sql.Identifier(database)))
+        with pytest.raises(psycopg.OperationalError, match=database):
+            psycopg.connect(pg.dsn)
+        offline_read = client.get("/api/v1/people/staff", headers=_auth(HR))
+        offline_write = client.post(
+            f"/api/v1/people/staff/{signer_id}/changes",
+            json=body,
+            headers={**_auth(HR), "If-Match": '"1"', "Idempotency-Key": "people-dev11-outage-v2"},
+        )
+        for resp in (read, write, offline_read, offline_write):
             assert (resp.status_code, resp.json()["code"], resp.json()["retryable"]) == (
                 503, "PEOPLE_PERSISTENCE_UNAVAILABLE", True,
             )
-            for token in ("comp_people", "longhao_m14", "people.projection"):
+            for token in ("comp_people", "longhao_m14", "people.projection", database):
                 assert token not in resp.text
+        assert pg.db.execute("SELECT count(*) FROM people.command_event").fetchone()[0] == 0
 
-    for token in ("comp_people", pg.dsn):
+    for token in ("comp_people", pg.dsn, database):
         assert token not in caplog.text
     assert sentinel.read_bytes() == b"untouched-outage"
 
