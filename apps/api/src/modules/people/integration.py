@@ -1,22 +1,13 @@
 """Synthetic staff identity, evidence and M07 read projections."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
 from os import environ
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 from uuid import UUID
-
-from longhao_platform.synthetic_identities import PERSONAS
-from longhao_platform.synthetic_world import existing_world
-from longhao_platform.types import PlatformError, Principal, Request
-from modules.report_signature.domain import ActorContext, DomainError, ForbiddenError, NotFoundError
-from modules.report_signature.ports import QualifiedCredential
-
-from .policy import PURPOSE, ResearchWork, StaffIdentity
-from .repository import SQLitePeopleRepository
-from .service import PeopleService
 
 if TYPE_CHECKING:
     from longhao_platform.app import Authenticator, PlatformRuntime
@@ -126,6 +117,19 @@ def instrument_key(row: dict) -> str:
     return f"{row['market'].upper()}:{row['instrument_code'].upper()}"
 
 
+def _repository_for(runtime: PlatformRuntime) -> PeopleRepository:
+    if isinstance(runtime.config, PeopleConfig):
+        storage = runtime.config.people_storage
+        if (not isinstance(storage, PeoplePostgresConfig) or not isinstance(storage.dsn, str)
+                or not storage.dsn.strip() or "\x00" in storage.dsn):
+            raise PlatformError(500, "PEOPLE_PERSISTENCE_INVALID", "人員儲存設定無效。")
+        from .postgres_repository import PostgresPeopleRepository
+
+        return PostgresPeopleRepository(storage.dsn)
+    storage = environ.get("LONGHAO_SYNTHETIC_PEOPLE_DB")
+    return SQLitePeopleRepository(Path(storage) if storage else None)
+
+
 def build_people(runtime: PlatformRuntime) -> PeopleService | None:
     if not runtime.config.synthetic_providers or runtime.config.environment == "production":
         return None
@@ -134,11 +138,10 @@ def build_people(runtime: PlatformRuntime) -> PeopleService | None:
         world = existing_world(runtime)
         return world is not None and tenant == world.tenant_id and ref in world.assets
 
-    storage = environ.get("LONGHAO_SYNTHETIC_PEOPLE_DB")
     return PeopleService(
         [StaffIdentity(persona.principal(), persona.label) for persona in PERSONAS if persona.actor_type == "human"],
         SyntheticResearchQueue(runtime), evidence_exists,
-        repository=SQLitePeopleRepository(Path(storage) if storage else None),
+        repository=_repository_for(runtime),
     )
 
 
@@ -169,3 +172,30 @@ def register_shell_source(runtime: PlatformRuntime):
             )
 
     runtime.register_work_item_source(WorkItemSource("people-signing", "/api/v1/people/work-items", project))
+
+
+# longhao_platform.app imports PeopleAuthenticator, build_people and
+# register_shell_source at module load, so keep these imports below them.
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.synthetic_identities import PERSONAS
+from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import PlatformError, Principal, Request
+from modules.report_signature.domain import ActorContext, DomainError, ForbiddenError, NotFoundError
+from modules.report_signature.ports import QualifiedCredential
+
+from .policy import PURPOSE, ResearchWork, StaffIdentity
+from .repository import SQLitePeopleRepository
+from .service import PeopleRepository, PeopleService
+
+
+@dataclass(frozen=True, slots=True)
+class PeoplePostgresConfig:
+    dsn: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PeopleConfig(PlatformConfig):
+    """Trusted host configuration. Storage does not enable synthetic providers."""
+
+    synthetic_providers: bool = False
+    people_storage: PeoplePostgresConfig = field(repr=False)

@@ -6,7 +6,7 @@ from datetime import datetime
 from hashlib import sha256
 import json
 import re
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Protocol, runtime_checkable
 from uuid import uuid4
 
 from longhao_platform.types import PlatformError, Principal
@@ -19,7 +19,7 @@ from .policy import (
     utc_now, wire,
 )
 
-from .repository import Projection, Result, SQLitePeopleRepository
+from .repository import Projection, Result
 
 SELF_REPORTS = {"trade_declaration", "conflict_disclosure"}
 REVIEWER = "research_supervisor"
@@ -27,12 +27,22 @@ SIGNABLE = {"ready_to_sign", "signature_pending"}
 IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 
 
+@runtime_checkable
+class PeopleRepository(Protocol):
+    def read(self, tenant: str) -> Projection: ...
+
+    def command(
+        self, tenant: str, actor: str, operation: str, key: str, digest: str, at: datetime,
+        apply: Callable[[Projection], Result],
+    ) -> Result: ...
+
+
 class PeopleService:
     is_fake = True
 
     def __init__(
         self, identities: list[StaffIdentity], research: ResearchQueue, evidence_exists: Callable[[str, str], bool],
-        *, repository: SQLitePeopleRepository, clock: Callable[[], datetime] = utc_now,
+        *, repository: PeopleRepository, clock: Callable[[], datetime] = utc_now,
         access_policies: Mapping[str, AccessPolicy] = SYNTHETIC_POLICIES,
     ):
         self.identities = {(str(item.principal.tenant_id), str(item.principal.actor_id)): item for item in identities}
@@ -636,7 +646,7 @@ class PeopleService:
         digest = sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         result = self.repository.command(tenant, actor, operation, key, digest, self.clock(), apply)
         if result.replayed:
-            # A matching receipt skips apply after waiting for the SQLite writer.
+            # A matching receipt skips apply after waiting for the tenant writer.
             authorize(self.repository.read(tenant), self.clock())
         return result
 
