@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { instantMicros } from "../analytics/AnalyticsTime";
 import type { MatchingState, MatchingView } from "./MatchingScreen";
 
 export const labels: Record<MatchingState, string> = {
@@ -78,9 +79,10 @@ export function historyLabel(view: MatchingView, run: MatchingView["history"][nu
 function originalRunLabel(view: MatchingView) {
   const matches = view.history.filter(run => run.evaluation_version === view.evaluation_version);
   const [run] = matches;
-  if (!run || matches.length !== 1 || run.evaluated_at !== view.evaluated_at || run.rule_version !== view.rule_version) {
-    return "依據不足";
-  }
+  if (!run || matches.length !== 1 || run.rule_version !== view.rule_version) return "依據不足";
+  // Offset spelling can differ. Compare the full instant and never match two invalid times.
+  const evaluatedAt = view.evaluated_at === null ? null : instantMicros(view.evaluated_at);
+  if (evaluatedAt === null || instantMicros(run.evaluated_at) !== evaluatedAt) return "依據不足";
   if (run.state === "eligible" && !view.candidates.some(row => supportsEligibility(view, row))) return "依據不足";
   return labels[run.state] ?? "依據不足";
 }
