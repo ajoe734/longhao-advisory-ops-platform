@@ -38,12 +38,21 @@ from modules.service_cases.ports import (
 )
 from modules.service_cases.repository import InMemoryRepository
 from modules.service_cases.service import ServiceCaseService
-from tests.modules.service_cases.conftest import AGENT, CUSTOMER_ID, OTHER_TENANT, SUPERVISOR, TENANT, case_body, create_case
+from tests.modules.service_cases.conftest import (
+    AGENT, CUSTOMER_ID, MESSAGING_ADAPTER, OTHER_TENANT, SUPERVISOR, TENANT, case_body, create_case,
+)
 from tests.modules.service_cases.test_ux5_cost_transactions import new_service
 
 DB = Path(__file__).resolve().parents[3] / "database"
 SCHEMA = [*sorted((DB / "migrations").glob("*.sql")), DB / "proposals/ux-v5/service/persistence.sql"]
 SYSTEM_ACTOR = "00000000-0000-0000-0000-000000000001"
+# Fixture evidence asset and channel binding for the response-draft/approval/
+# receipt chain below -- M13 only owns the response_* tables, not core.object_asset
+# or delivery.channel_binding, so this seeds the minimal rows those other
+# modules' real migrations require for the FK-backed columns to resolve.
+FIXTURE_ASSET_ID = "40000000-0000-0000-0000-000000000010"
+FIXTURE_RETENTION_POLICY_ID = "40000000-0000-0000-0000-000000000011"
+FIXTURE_CHANNEL_BINDING_ID = "60000000-0000-0000-0000-000000000010"
 
 
 def test_process_local_control_loses_the_case_and_receipt(m13, agent):
@@ -103,12 +112,32 @@ def _cluster():
 def _seed(db) -> None:
     for tenant in (TENANT, OTHER_TENANT):
         db.execute("INSERT INTO core.tenant (id, code) VALUES (%s, %s)", (tenant, "m13-persistence-" + tenant[-4:]))
-    for actor_id, kind in ((AGENT, "human"), (SUPERVISOR, "human"), (SYSTEM_ACTOR, "service")):
+    for actor_id, kind in ((AGENT, "human"), (SUPERVISOR, "human"), (SYSTEM_ACTOR, "service"), (MESSAGING_ADAPTER, "service")):
         db.execute(
             "INSERT INTO core.actor (tenant_id, id, subject_ref, actor_type, display_label) VALUES (%s,%s,%s,%s,'fixture')",
             (TENANT, actor_id, actor_id, kind),
         )
     db.execute("INSERT INTO customer.customer (tenant_id, id) VALUES (%s, %s)", (TENANT, CUSTOMER_ID))
+    db.execute(
+        "INSERT INTO core.retention_policy (tenant_id, id, policy_code, policy_version, trigger_event) VALUES (%s,%s,'m13-fixture',1,'case_opened')",
+        (TENANT, FIXTURE_RETENTION_POLICY_ID),
+    )
+    db.execute(
+        """
+        INSERT INTO core.object_asset
+            (tenant_id, id, storage_key, object_version, sha256, byte_length, media_type, classification, key_ref, retention_policy_id)
+        VALUES (%s, %s, 'fixture/m13-response', '1', %s, 0, 'text/plain', 'internal', 'fixture-key', %s)
+        """,
+        (TENANT, FIXTURE_ASSET_ID, "0" * 64, FIXTURE_RETENTION_POLICY_ID),
+    )
+    db.execute(
+        """
+        INSERT INTO delivery.channel_binding
+            (tenant_id, id, customer_id, channel, provider, destination_ciphertext, key_ref, destination_hmac, proof_asset_id, verified_at)
+        VALUES (%s, %s, %s, 'email', 'm13-fixture-adapter', %s, 'fixture-key', %s, %s, clock_timestamp())
+        """,
+        (TENANT, FIXTURE_CHANNEL_BINDING_ID, CUSTOMER_ID, b"fixture", "0" * 64, FIXTURE_ASSET_ID),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -176,6 +205,125 @@ def test_new_process_recovers_the_case_and_replays_the_idempotency_receipt(pg):
 
     replay = create_case(restarted, agent, "pg-restart-001")
     assert replay.idempotency_replayed and replay.data == created.data
+
+
+def test_new_process_recovers_the_annual_review_association_and_response_receipt(pg):
+    """Reviewer finding (second round): the idempotency-receipt replay test
+    above never exercises load_annual_review_index or a webhook
+    ResponseReceipt (a distinct row from the idempotency receipt -- see
+    service.py's response_receipts). Writes one case carrying an
+    AnnualReview plus its full draft/approval/dispatch/attempt/receipt
+    chain directly through repository.atomic -- the same production
+    save_*/load_* methods a real command uses -- then proves a fresh
+    process reads their content, version and business keys back from
+    PostgreSQL.
+
+    case.contract_id/contract_service_id are left unset: a real
+    contract.contract/contract_service row is outside this card's
+    write_scope (M13 only owns the response_*/annual_review_* tables), so
+    the annual-review business keys (contract/obligation/cycle id, source
+    version) are verified from the embedded obligation record
+    (AnnualReview.original), not those FK'd case columns.
+    """
+    from datetime import timedelta
+
+    from modules.service_cases.annual_review import AnnualReview
+    from modules.service_cases.domain import (
+        ResponseApproval, ResponseAttempt, ResponseDispatch, ResponseDraft, ResponseReceipt, ServiceCase, canonical_hash,
+    )
+    from modules.service_cases.repository import Scope
+    from tests.modules.service_cases.test_ux5_annual_review import new_fact
+
+    fact = new_fact(tenant=TENANT, customer=CUSTOMER_ID)
+    event_id = str(uuid4())
+    now = utc_now()
+    case_id, draft_id, approval_id, dispatch_id, attempt_id, receipt_id = (str(uuid4()) for _ in range(6))
+    content_sha256 = canonical_hash({"draft": draft_id})
+
+    def build(state):
+        case = ServiceCase(
+            id=case_id, tenant_id=TENANT, case_number=f"pg-annual-{case_id[:8]}", version=1,
+            created_at=now, updated_at=now, status="new", customer_id=CUSTOMER_ID, intake_channel="web",
+            category="contract", subject="契約年度回顧", description="契約年度回顧義務到期", priority="normal",
+            sla_policy_version="m13-fixture-v1", first_response_due_at=now + timedelta(hours=24),
+            resolution_due_at=now + timedelta(hours=72), service_origin="annual_review",
+            annual_review=AnnualReview(fact, event_id),
+        )
+        state.cases[(TENANT, case_id)] = case
+        state.annual_review_cases[(TENANT, fact.contract_id, fact.obligation_id, fact.cycle_id)] = case_id
+
+        # support.response_approval/response_dispatch carry a DB-level trigger
+        # guard (0003_business_guards.sql guard_response_approval /
+        # guard_response_dispatch) that cross-checks the draft's exact
+        # content_sha256, so the draft must be a genuine "drafted" row, not a
+        # bare "queued" placeholder.
+        draft = ResponseDraft(
+            id=draft_id, tenant_id=TENANT, case_id=case_id, version=1, created_at=now, updated_at=now,
+            status="drafted", created_by=AGENT, knowledge_version="kb-v1", model_version="local-rules-no-llm-v1",
+            prompt_version="m13-response-draft-v1", source_refs=[], text="以下為帳務與費用說明。",
+            content_asset_id=FIXTURE_ASSET_ID, content_sha256=content_sha256,
+        )
+        state.response_drafts[(TENANT, draft_id)] = draft
+
+        approval = ResponseApproval(
+            id=approval_id, tenant_id=TENANT, draft_id=draft_id, version=1, created_at=now, updated_at=now,
+            draft_content_sha256=content_sha256, decision="approve", approval_mode="human_reviewed", reviewer_id=SUPERVISOR,
+            template_version="manual", policy_version="policy-v1", evidence_asset_id=FIXTURE_ASSET_ID,
+            approved_at=now, valid_until=now + timedelta(days=365),
+        )
+        state.response_approvals[(TENANT, approval_id)] = approval
+
+        dispatch = ResponseDispatch(
+            id=dispatch_id, tenant_id=TENANT, case_id=case_id, customer_id=CUSTOMER_ID, draft_id=draft_id,
+            version=1, created_at=now, updated_at=now, status="accepted", content_sha256=content_sha256,
+            channel_binding_id=FIXTURE_CHANNEL_BINDING_ID, channel="email", approval_id=approval_id,
+            approval_mode="human_reviewed", idempotency_key="pg-annual-receipt-dispatch-001", requested_by=AGENT,
+            valid_until=now + timedelta(days=365), provider_message_ref="provider-ref-001", accepted_at=now,
+        )
+        state.response_dispatches[(TENANT, dispatch_id)] = dispatch
+
+        attempt = ResponseAttempt(
+            id=attempt_id, tenant_id=TENANT, response_id=dispatch_id, attempt_no=1, provider="service_messaging_adapter",
+            provider_request_id="provider-ref-001", outcome="accepted", started_at=now, finished_at=now,
+        )
+        state.response_attempts[(TENANT, attempt_id)] = attempt
+
+        receipt = ResponseReceipt(
+            id=receipt_id, tenant_id=TENANT, response_id=dispatch_id, provider="email-adapter", event_id=event_id,
+            provider_message_ref="provider-ref-001", provider_status="delivered", provider_occurred_at=now,
+            received_at=now, provider_receipt_asset_id=FIXTURE_ASSET_ID,
+            payload_sha256=canonical_hash({"event_id": event_id, "response_id": dispatch_id}),
+            matched_attempt_id=attempt_id,
+        )
+        state.response_receipts[(TENANT, receipt_id)] = receipt
+
+    first_process = _build_service(pg.dsn)
+    first_process.repository.atomic(build, scope=Scope(TENANT))
+    original_receipt = first_process.repository.read(
+        lambda state: state.response_receipts[(TENANT, receipt_id)], scope=Scope(TENANT),
+    )
+
+    # A brand new PostgresRepository + ServiceCaseService -- the actual
+    # cross-process boundary -- reads back the annual-review association and
+    # the webhook ResponseReceipt, not just the case and idempotency receipt
+    # covered by test_new_process_recovers_the_case_and_replays_the_idempotency_receipt.
+    restarted = _build_service(pg.dsn)
+    agent = _agent()
+    review = restarted.get_annual_review(agent, case_id).data
+    assert review["status"] == "pending" and review["event_id"] == event_id
+    assert (review["contract_id"], review["contract_service_id"], review["obligation_id"], review["cycle_id"], review["source_version"]) == (
+        fact.contract_id, fact.contract_service_id, fact.obligation_id, fact.cycle_id, fact.version,
+    )
+    case = restarted.get_service_case(agent, case_id).data
+    assert case["id"] == case_id and case["version"] == 1
+    assert case["service_origin"] == "annual_review" and case["customer_id"] == CUSTOMER_ID
+
+    reread_receipt = restarted.repository.read(
+        lambda state: state.response_receipts[(TENANT, receipt_id)], scope=Scope(TENANT),
+    )
+    assert reread_receipt == original_receipt
+    assert (reread_receipt.response_id, reread_receipt.event_id, reread_receipt.provider) == (dispatch_id, event_id, "email-adapter")
+    assert reread_receipt.matched_attempt_id == attempt_id and reread_receipt.version == original_receipt.version
 
 
 def test_cross_tenant_read_is_rejected_after_restart(pg):
@@ -303,3 +451,60 @@ def test_cost_snapshot_preserves_exact_decimal_amounts_across_restart(pg):
 def test_unprivileged_role_is_rejected(pg):
     with pytest.raises(RuntimeError, match="PostgreSQL role, schema or connection unavailable"):
         PostgresRepository(pg.unrelated_dsn)
+
+
+def test_audit_outcome_reflects_accepted_results_not_the_literal_succeeded_string(pg, messaging_adapter):
+    """Reviewer finding (second round): save_audit mapped every
+    AuditEvent.result other than the literal "succeeded" string to
+    outcome="denied" -- misfiling consumer.py's benign apply codes (e.g.
+    "acknowledged_no_projection") and service.py's benign non-"succeeded"
+    results as denied in core.audit_event. Proves a benign result still
+    records outcome="success", and an actual rejection ("quarantined")
+    still records outcome="denied"."""
+    from hashlib import sha256
+    import json
+
+    from modules.service_cases.domain import canonical_hash, wire_time
+    from tests.modules.service_cases.conftest import RECEIPT_EVIDENCE, WEBHOOK_PROVIDER, WEBHOOK_SECRET, webhook_signature
+    from workers.tasks.service_cases.consumer import M13EventConsumer
+
+    envelope = {
+        "event_id": str(uuid4()), "event_type": "customer.created",
+        "schema_version": "1.0.0", "tenant_id": TENANT, "producer": "M01", "aggregate_type": "customer",
+        "aggregate_id": CUSTOMER_ID, "aggregate_version": 1, "sequence_no": 1,
+        "occurred_at": "2026-12-22T00:00:00.000000Z", "emitted_at": "2026-12-22T00:00:00.000000Z",
+        "correlation_id": str(uuid4()), "causation_id": None,
+        "idempotency_key": "audit-outcome-ik-1", "classification": "internal",
+        "payload": {"customer_id": CUSTOMER_ID, "marketing_attribution_id": None},
+    }
+    envelope = {**envelope, "payload_sha256": canonical_hash(envelope["payload"])}
+    consumed = M13EventConsumer(PostgresRepository(pg.dsn)).consume(envelope)
+    assert consumed.result_code == "acknowledged_no_projection"
+
+    benign = next(pg.db.execute(
+        "SELECT outcome FROM core.audit_event WHERE tenant_id=%s AND action=%s", (TENANT, "m13.consume.customer.created"),
+    ))
+    assert benign["outcome"] == "success"
+
+    service = _build_service(pg.dsn)
+    service.object_assets.add(TENANT, RECEIPT_EVIDENCE)
+    service.integration_keys.add(TENANT, WEBHOOK_PROVIDER, WEBHOOK_SECRET)
+    body = {
+        "event_id": str(uuid4()), "response_id": str(uuid4()), "provider_message_ref": "no-such-attempt",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(utc_now()), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }
+    raw_body = json.dumps(body, sort_keys=True).encode("utf-8")
+    timestamp = str(int(utc_now().timestamp()))
+    nonce = sha256(b"audit-outcome-quarantine-nonce").hexdigest()
+    signature = webhook_signature(WEBHOOK_SECRET, timestamp, nonce, raw_body)
+    quarantined = service.receive_service_response_receipt(
+        messaging_adapter, body, provider=WEBHOOK_PROVIDER, idempotency_key="audit-outcome-quarantine-001",
+        webhook_timestamp=timestamp, webhook_nonce=nonce, signature=signature, raw_body=raw_body,
+    ).data
+    assert quarantined["status"] == "quarantined"
+
+    denied = next(pg.db.execute(
+        "SELECT outcome FROM core.audit_event WHERE tenant_id=%s AND action=%s AND resource_id=%s",
+        (TENANT, "m13.receive_service_response_receipt", quarantined["receipt_id"]),
+    ))
+    assert denied["outcome"] == "denied"

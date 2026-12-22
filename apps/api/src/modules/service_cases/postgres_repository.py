@@ -55,6 +55,21 @@ def _require(condition: Any) -> None:
         raise DependencyUnavailableError("M13 storage evidence unavailable or inconsistent", code="persistence_unavailable")
 
 
+# AuditEvent.result carries the caller's own outcome code (e.g. "accepted",
+# "duplicate", consumer.py's "refund_link_confirmed:1"), not a literal
+# "succeeded"/"denied" flag, so comparing it to "succeeded" misfiles every
+# benign code as denied. A reason_code is only ever set on an actual
+# rejection (service.py's error-path audits and _audit_failure); "quarantined"
+# is the one rejection result that carries no reason_code.
+_AUDIT_DENIED_RESULTS = frozenset({"rejected", "quarantined"})
+
+
+def _audit_outcome(event: AuditEvent) -> str:
+    if event.reason_code is not None or event.result in _AUDIT_DENIED_RESULTS:
+        return "denied"
+    return "success"
+
+
 def _values(model: type, row: dict[str, Any]) -> dict[str, Any]:
     return {f.name: row[f.name] for f in fields(model) if f.name in row}
 
@@ -594,7 +609,7 @@ class _Unit:
                 id=event.id, tenant_id=event.tenant_id, actor_id=event.actor_id, action=event.action,
                 resource_type="support." + event.aggregate_type,
                 resource_id=event.aggregate_id or event.id, correlation_id=event.correlation_id,
-                outcome="success" if event.result == "succeeded" else "denied", classification="personal",
+                outcome=_audit_outcome(event), classification="personal",
                 occurred_at=event.recorded_at, prior_hash=prior,
             )
             meta = dict(purpose=event.purpose, result=event.result, reason_code=event.reason_code, aggregate_version=event.aggregate_version)
