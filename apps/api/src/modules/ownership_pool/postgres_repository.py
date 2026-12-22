@@ -123,6 +123,17 @@ class _StoredClaimEvidence(ClaimEvidence):
         return self
 
 
+class _CallbackOSError(Exception):
+    """Carries a callback's own OSError past the connection error mapping."""
+
+
+def _call(callback: Callable[[StoreState], T], state: StoreState) -> T:
+    try:
+        return callback(state)
+    except OSError as exc:
+        raise _CallbackOSError from exc
+
+
 def _unavailable() -> DependencyUnavailableError:
     # Driver diagnostics can contain DSNs, SQL arguments and row values.
     return DependencyUnavailableError("M11 persistence is unavailable", code="persistence_unavailable")
@@ -178,13 +189,13 @@ class PostgresRepository:
             unit = _Unit(self, db)
             state = unit.load()
             before = deepcopy(state)
-            result = callback(state)
+            result = _call(callback, state)
             unit.flush(before, state)
         return deepcopy(result)
 
     def read(self, callback: Callable[[StoreState], T]) -> T:
         with self._connection(write=False) as db:
-            return deepcopy(callback(_Unit(self, db).load()))
+            return deepcopy(_call(callback, _Unit(self, db).load()))
 
     def snapshot(self) -> StoreState:
         return self.read(lambda state: state)
@@ -202,6 +213,8 @@ class PostgresRepository:
                 db.execute("SELECT set_config('app.tenant_id', %s, true)", (self.tenant_id,))
                 _require(db.execute("SELECT 1 FROM core.tenant WHERE id=%s", (self.tenant_id,)).fetchone())
                 yield db
+        except _CallbackOSError as failed:
+            raise failed.__cause__
         except (psycopg.Error, OSError):
             raise _unavailable() from None
 

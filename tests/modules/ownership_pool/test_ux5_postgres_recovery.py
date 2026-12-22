@@ -582,12 +582,17 @@ def test_a_lost_connection_or_callback_error_commits_nothing(pg, supervisor, sal
     with pytest.raises(DependencyUnavailableError):
         app.repository.atomic(lose_connection)
 
-    def interrupt(state):
-        state.assignments.clear()
-        raise LookupError("callback failed")
+    # The callback's own error comes out unchanged, as in memory. A port timeout
+    # is an OSError and must not be reported as a database outage.
+    for error in (LookupError("callback failed"), TimeoutError("port timed out")):
+        def interrupt(state):
+            state.assignments.clear()
+            raise error
 
-    with pytest.raises(LookupError):  # the callback's own error, as in memory
-        app.repository.atomic(interrupt)
+        for run in (app.repository.atomic, app.repository.read):
+            with pytest.raises(type(error)) as raised:
+                run(interrupt)
+            assert raised.value is error
     app.repository.read(lambda state: state.assignments.clear())
     assert stored(pg) == before
 
