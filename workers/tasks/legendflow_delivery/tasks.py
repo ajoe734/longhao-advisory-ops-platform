@@ -5,7 +5,7 @@ from datetime import timedelta
 from typing import Any, Protocol
 
 from modules.legendflow_delivery.domain import ConflictError, utc_now
-from modules.legendflow_delivery.repository import InMemoryRepository, StoreState
+from modules.legendflow_delivery.repository import Repository, Scope, StoreState
 from modules.legendflow_delivery.service import LegendflowDeliveryService
 
 
@@ -60,16 +60,16 @@ class OutboxWorkerResult:
 class OutboxPublisher:
     """Publishes committed ``delivery.status_changed`` events to M08/M13."""
 
-    def __init__(self, repository: InMemoryRepository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
+    def __init__(self, repository: Repository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
         self.repository = repository
         self.publisher = publisher
         self.max_attempts = max_attempts
 
-    def run_once(self, worker_id: str, limit: int = 50) -> OutboxWorkerResult:
-        leased = self._lease(worker_id, limit)
+    def run_once(self, worker_id: str, limit: int = 50, *, tenant_id: str | None = None) -> OutboxWorkerResult:
+        leased = self._lease(worker_id, limit, tenant_id=tenant_id)
         processed = retried = dead = 0
         for tenant_id, event_id in leased:
-            event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)])
+            event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)], scope=Scope(tenant_id, area="outbox"))
             try:
                 result = self.publisher.publish(event.envelope())
                 if result != "accepted":
@@ -90,14 +90,15 @@ class OutboxPublisher:
                 retried += int(not is_dead)
         return OutboxWorkerResult(processed, retried, dead)
 
-    def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
+    def _lease(self, worker_id: str, limit: int, *, tenant_id: str | None = None) -> list[tuple[str, str]]:
         now = utc_now()
 
         def lease(state: StoreState) -> list[tuple[str, str]]:
             candidates = sorted(
                 (
                     (key, event) for key, event in state.outbox.items()
-                    if event.status in {"pending", "retry"}
+                    if (tenant_id is None or key[0] == tenant_id)
+                    and event.status in {"pending", "retry", "leased"}
                     and (event.next_attempt_at is None or event.next_attempt_at <= now)
                     and (event.lease_until is None or event.lease_until <= now)
                 ),
@@ -111,7 +112,7 @@ class OutboxPublisher:
                 keys.append(key)
             return keys
 
-        return self.repository.atomic(lease)
+        return self.repository.atomic(lease, scope=Scope(tenant_id, area="outbox"))
 
     def _complete(self, tenant_id: str, event_id: str, worker_id: str) -> None:
         def complete(state: StoreState) -> None:
@@ -123,7 +124,7 @@ class OutboxPublisher:
             event.lease_until = None
             event.last_error_code = None
 
-        self.repository.atomic(complete)
+        self.repository.atomic(complete, scope=Scope(tenant_id, area="outbox"))
 
     def _fail(self, tenant_id: str, event_id: str, worker_id: str, code: str) -> bool:
         now = utc_now()
@@ -143,7 +144,7 @@ class OutboxPublisher:
             event.next_attempt_at = now + timedelta(seconds=min(300, 2 ** event.attempt_count))
             return False
 
-        return self.repository.atomic(fail)
+        return self.repository.atomic(fail, scope=Scope(tenant_id, area="outbox"))
 
 
 @dataclass(frozen=True)
