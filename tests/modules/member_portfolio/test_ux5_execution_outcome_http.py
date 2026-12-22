@@ -20,8 +20,10 @@ HTTP router instead of direct Python calls.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -31,7 +33,9 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from longhao_platform.bus import CommandBus
+from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_seed import Seeder
 from longhao_platform.types import Command, PlatformError, utc_now
 from modules.member_portfolio.http import create_router
 from modules.member_portfolio.ports import (
@@ -231,6 +235,100 @@ def test_incomplete_period_withholds_profit_but_keeps_self_report_separate(case)
     assert body["gaps"] == ["costs"]
     assert body["net_profit_minor"] is None
     assert (body["adoption_status"], body["execution_status"]) == ("adopted", "member_reported")
+
+
+def test_company_capability_gate_applies_to_execution_outcome_like_other_member_reads(case):
+    """A member read of this new route is held to the same UC-18 company
+    approval as `get_member_portfolio_workspace`; it is not a purpose-escalated
+    or withdrawal-only read and gets no carve-out from that gate."""
+    # The synthetic authority behind `scenario`'s `runtime.service_capabilities` is
+    # reached directly (as qa/test_ux_v4_compliance.py:517 does with its own
+    # fixture) because there is no public API to revoke an approval mid-test.
+    authority = case.runtime.service_capabilities._authority
+    assert case.s.call(qa.MEMBER, "GET", case.route).status == 200
+    assert case.s.call(qa.MEMBER, "GET", case.exec_path).status == 200
+    saved = dict(authority.rows)
+    authority.rows.clear()
+    try:
+        denied_detail = case.s.call(qa.MEMBER, "GET", case.route, expect=(403,))
+        assert denied_detail.body["code"] == "COMPANY_CAPABILITY_NOT_APPROVED"
+        denied_outcome = case.s.call(qa.MEMBER, "GET", case.exec_path, expect=(403,))
+        assert denied_outcome.body["code"] == "COMPANY_CAPABILITY_NOT_APPROVED"
+        # Advisor/supervisor service reads and the withdrawal-purpose entry point
+        # are untouched by this customer-display capability, same as before.
+        assert case.s.call(qa.ADVISOR, "GET", case.exec_path).status == 200
+        assert case.s.call(qa.SUPERVISOR, "GET", case.exec_path).status == 200
+        assert case.s.call(qa.MEMBER, "GET", f"{qa.BASE}/withdrawable-authorizations").status == 200
+    finally:
+        authority.rows.update(saved)
+    assert case.s.call(qa.MEMBER, "GET", case.route).status == 200
+    assert case.s.call(qa.MEMBER, "GET", case.exec_path).status == 200
+
+
+def test_unconfigured_source_still_rejects_a_version_change_racing_with_the_read(case, monkeypatch):
+    """`execution_outcome`'s post-read recheck must fire even when no
+    `ExecutionEvidencePort` is configured -- the self-report snapshot built
+    from `state["adoption_reports"]` at the first read is just as capable of
+    going stale as a provider's verified dealing."""
+    inputs = case.s.service("M02", "member_portfolio_inputs")
+    original = inputs.decisions
+    entered, release = Event(), Event()
+    armed = {"on": True}
+
+    def paused(tenant_id, member_portfolio_ref):
+        if armed["on"]:
+            armed["on"] = False
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused read"
+        return original(tenant_id, member_portfolio_ref)
+
+    monkeypatch.setattr(inputs, "decisions", paused)
+    with TestClient(create_app(case.runtime)) as writer_client:
+        writer = Seeder(writer_client, case.s.world)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(case.s.call, qa.ADVISOR, "GET", case.exec_path, None, expect=(200, 409))
+            assert entered.wait(timeout=5), "the advisor's GET never reached the paused decisions() read"
+            current = case.s.call(qa.MEMBER, "GET", case.route)
+            writer.call(qa.MEMBER, "POST", f"{case.route}/decisions/{case.decision.id}/adoption-reports", {
+                "adoption": "not_adopted",
+            }, etag=current.etag)
+            release.set()
+            response = reader.result(timeout=5)
+    assert response.status == 409
+    assert response.body["code"] == "MEMBER_WORKSPACE_CHANGED"
+    # Only the bump itself landed; the stale read's own recheck never re-applied it.
+    assert case.s.call(qa.MEMBER, "GET", case.exec_path).body["adoption_status"] == "not_adopted"
+
+
+def test_unconfigured_source_still_rejects_a_read_racing_with_revoked_reporting(case, monkeypatch):
+    """Withdrawing the reporting scope mid-read must reject the in-flight read
+    (404, the same outcome `_execution_context` already gives a fresh caller)
+    instead of returning the self-report snapshot captured before the
+    withdrawal landed."""
+    inputs = case.s.service("M02", "member_portfolio_inputs")
+    original = inputs.decisions
+    entered, release = Event(), Event()
+    armed = {"on": True}
+
+    def paused(tenant_id, member_portfolio_ref):
+        if armed["on"]:
+            armed["on"] = False
+            entered.set()
+            assert release.wait(timeout=5), "writer thread never released the paused read"
+        return original(tenant_id, member_portfolio_ref)
+
+    monkeypatch.setattr(inputs, "decisions", paused)
+    with TestClient(create_app(case.runtime)) as writer_client:
+        writer = Seeder(writer_client, case.s.world)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(case.s.call, qa.ADVISOR, "GET", case.exec_path, None, expect=(200, 404, 409))
+            assert entered.wait(timeout=5), "the advisor's GET never reached the paused decisions() read"
+            current = case.s.call(qa.MEMBER, "GET", case.route)
+            qa.consent(writer, case.route, current.etag, scopes=(qa.ANALYSIS,))
+            release.set()
+            response = reader.result(timeout=5)
+    assert response.status == 404
+    assert response.body["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
 
 
 def test_correction_surfaces_version_and_change_without_any_frontend_recomputation(case):

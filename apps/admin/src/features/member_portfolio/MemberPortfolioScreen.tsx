@@ -665,6 +665,7 @@ function WorkspaceDetail({ api, fetcher, session, state, contract, onBack }: Ses
       api={api}
       fetcher={fetcher}
       onExpired={() => session.expireLogin()}
+      onWorkspaceChanged={refresh}
       sourceEditor={canBind ? { draft, edit: next => session.setSourceDraft(contract, next) } : undefined}
       stale={locked || uncertain}
       reportingPending={reportingUnverified(state, contract, view.data.version, view.data.authorization?.scopes ?? [])}
@@ -703,8 +704,8 @@ function SourceBindingForm({ data, draft, disabled, edit, submit }: SourceEditor
   </form>;
 }
 
-function WorkspaceContent({ data, api, fetcher, onExpired, sourceEditor, stale, reportingPending, disabled, submit }: {
-  api: MemberPortfolioApi; fetcher: typeof fetch; onExpired: () => void;
+function WorkspaceContent({ data, api, fetcher, onExpired, onWorkspaceChanged, sourceEditor, stale, reportingPending, disabled, submit }: {
+  api: MemberPortfolioApi; fetcher: typeof fetch; onExpired: () => void; onWorkspaceChanged: () => void;
   sourceEditor?: SourceEditor;
   data: Workspace; stale: boolean; reportingPending: boolean; disabled: boolean; submit: (path: string, body: object) => void;
 }) {
@@ -773,7 +774,7 @@ function WorkspaceContent({ data, api, fetcher, onExpired, sourceEditor, stale, 
       {stale && <p>請重新讀取以核對目前決策。</p>}
       {!stale && !data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
       {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row} evidence={evidence}
-        outcomes={outcomes} canViewOutcome={canViewOutcome && !!row.publication_id}
+        outcomes={outcomes} onWorkspaceChanged={onWorkspaceChanged} canViewOutcome={canViewOutcome && !!row.publication_id}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
         disabled={disabled}
         submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)} />)}
@@ -791,9 +792,10 @@ function WorkspaceContent({ data, api, fetcher, onExpired, sourceEditor, stale, 
   </>;
 }
 
-function DecisionCard({ row, evidence, outcomes, canViewOutcome, canReport, disabled, submit }: {
+function DecisionCard({ row, evidence, outcomes, onWorkspaceChanged, canViewOutcome, canReport, disabled, submit }: {
   evidence: ReturnType<typeof useReportEvidence>;
   outcomes: ReturnType<typeof useExecutionOutcome>;
+  onWorkspaceChanged: () => void;
   row: DecisionReference; canViewOutcome: boolean; canReport: boolean; disabled: boolean; submit: (body: object) => void;
 }) {
   const [adoption, setAdoption] = useState<AdoptionStatus>("adopted");
@@ -804,7 +806,7 @@ function DecisionCard({ row, evidence, outcomes, canViewOutcome, canReport, disa
     <p>決策時間 {row.decided_at}</p>
     <ReportEvidencePanel row={row} evidence={evidence} />
     <p>{ADOPTION[row.adoption_status]}・{EXECUTION[row.execution_status]}</p>
-    {canViewOutcome && <ExecutionOutcomesPanel row={row} outcome={outcomes} />}
+    {canViewOutcome && <ExecutionOutcomesPanel row={row} outcome={outcomes} onWorkspaceChanged={onWorkspaceChanged} />}
     {canReport && <form className="lookup" onSubmit={(event) => {
       event.preventDefault();
       submit({

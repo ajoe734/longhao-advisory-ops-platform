@@ -405,10 +405,15 @@ class MemberPortfolioService:
             target, state["adoption_reports"], reader_id=principal.actor_id, purpose=purpose,
             provider=self.executions, authorized_at=parse_time(self._authorization(state)["recorded_at"]),
         )
-        if self.executions is not None:
-            current, current_version, _ = self._execution_context(principal, contract_id, decision_id)
-            if (current, current_version) != (target, version):
-                raise PlatformError(409, "MEMBER_WORKSPACE_CHANGED")
+        # The post-read recheck guards the self-report snapshot above just as much as a
+        # provider's verified dealing: with no provider configured, `outcome` is still
+        # built from `state["adoption_reports"]` captured at the first read. Always
+        # rechecking -- never only when `self.executions` is configured -- stops a
+        # version bump or authorization change that lands mid-read from being returned
+        # as if it were still current.
+        current, current_version, _ = self._execution_context(principal, contract_id, decision_id)
+        if (current, current_version) != (target, version):
+            raise PlatformError(409, "MEMBER_WORKSPACE_CHANGED")
         return outcome
 
     def execution_outcome_view(self, principal: Principal, contract_id: UUID, decision_id: UUID,

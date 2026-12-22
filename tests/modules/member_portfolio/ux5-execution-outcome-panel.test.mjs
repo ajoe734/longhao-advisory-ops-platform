@@ -180,9 +180,42 @@ test("incomplete period withholds the profit figure but lists the missing facts"
   })));
   await click(open, card(0));
   const text = card(0).textContent;
-  assert.match(text, /缺歷史成本/);
+  assert.match(text, /缺費用資料/);
   assert.match(text, /缺資料，不顯示精準總獲利/);
   assert.doesNotMatch(text, /TWD 700\.00/);
+});
+
+test("a corrected period without a computed change gets neutral wording, not a same-period claim", async t => {
+  // Mirrors execution_view.py's `_correction_kind`: the active fills are
+  // unchanged but `period.end` moved, so the backend classifies this as
+  // "valuation_adjusted" even though no numeric delta was computed (F5).
+  await mount(t, () => Response.json(outcome({
+    period_end: "2026-12-11T00:00:00Z", change_minor: null, correction_reason: "valuation_adjusted",
+    version: 2, previous_version: 1,
+  })));
+  await click(open, card(0));
+  const text = card(0).textContent;
+  assert.match(text, /對帳期間或金額已更正/);
+  assert.doesNotMatch(text, /同期間估值已更正/, "must not claim the period is unchanged when it moved");
+});
+
+test("a fully cancelled execution keeps the traceable version and evidence but never a profit figure", async t => {
+  // Mirrors test_ux5_execution_view.py's final, fully-cancelled revision: the
+  // period/method/observed_at facts stay populated, only the money figures
+  // and `verified_execution` are withheld (F4).
+  await mount(t, () => Response.json(outcome({
+    verified_execution: null, gaps: ["execution"], net_profit_minor: null, change_minor: null,
+    version: 3, previous_version: 2, correction_reason: "fill_cancelled", evidence_ref: "c".repeat(64),
+  })));
+  await click(open, card(0));
+  const text = card(0).textContent;
+  assert.match(text, /目前無有效成交，實際執行與報酬未知/);
+  assert.match(text, /已驗證本人對帳單/, "the source kind stays visible even without an active fill");
+  assert.ok(text.includes("（前版 2）"), "the previous version is still traceable");
+  assert.match(text, /本版已撤銷先前成交/);
+  assert.ok(text.includes("c".repeat(64)), "the evidence reference stays traceable");
+  assert.doesNotMatch(text, /TWD \d/);
+  assert.match(text, /已採納/); // the self-report side is untouched
 });
 
 test("a correction surfaces version and change without any client-side recomputation", async t => {
@@ -196,14 +229,37 @@ test("a correction surfaces version and change without any client-side recomputa
   assert.match(text, /TWD -1100\.00/);
 });
 
-test("a version change mid-read is rejected as stale, with an explicit requery action", async t => {
-  const responses = [() => refused(409), () => Response.json(outcome())];
-  const reads = await mount(t, () => responses.shift()());
+test("requerying after a version change reloads the whole workspace, not just the panel (F3)", async t => {
+  // A "重新查詢" click must not just reread this one panel -- the decision's
+  // own adoption/execution summary line (rendered from the surrounding
+  // workspace snapshot) came from the SAME stale read and would otherwise
+  // keep showing the old answer next to a freshly requeried panel. Reloading
+  // the whole workspace is what this screen already remounts on a version
+  // change, which keeps the summary and the panel pointed at the same
+  // decision and version -- it replaces the previous, narrower design where
+  // "重新查詢" only reread this single execution-outcome endpoint.
+  const reads = await mount(t, () => refused(409));
   await click(open, card(0));
+  assert.match(card(0).textContent, /已採納・會員已回報執行/);
   assert.match(card(0).textContent, /工作區於查詢期間已變更，請重新查詢/);
+
+  const beforeRequery = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if ((init.method ?? "GET") === "GET" && url === base + "/" + contract) {
+      const fresh = workspace(contract);
+      return Response.json({
+        ...fresh, version: 9,
+        decisions: fresh.decisions.map((row, i) => i === 0 ? { ...row, adoption_status: "not_adopted", execution_status: "unknown" } : row),
+      });
+    }
+    return beforeRequery(url, init);
+  };
   await click("重新查詢", card(0));
-  assert.match(card(0).textContent, /已驗證本人對帳單/);
-  assert.deepEqual(reads, [outcomePath(), outcomePath()]);
+  assert.ok(card(0), "The decision card is still present after the workspace reload");
+  assert.doesNotMatch(card(0).textContent, /已採納・會員已回報執行/, "the stale summary is gone, not shown next to the fresh panel");
+  assert.match(card(0).textContent, /未採納・執行狀態未知/);
+  assert.ok(button(open, card(0)), "the panel is reset, not left showing the old 'changed' message");
+  assert.deepEqual(reads, [outcomePath()], "requerying reloads the workspace, it does not reread this endpoint directly");
 });
 
 for (const status of [403, 404]) {
@@ -225,11 +281,10 @@ test("without the member_execution_reporting scope there is no query entry at al
 for (const action of ["close and reopen", "switch contract", "switch identity"]) {
   test("late response for the same decision cannot land after " + action, async t => {
     const pending = Promise.withResolvers();
-    const responses = [() => pending.promise, () => refused(403)];
+    const responses = [() => pending.promise, () => Response.json(outcome({ correction_reason: "other" }))];
     const reads = await mount(t, () => responses.shift()());
     await click(open, card(0));
     assert.ok(card(0).querySelector('[aria-busy="true"]'));
-    if (action === "close and reopen") await click(close, card(0));
     if (action === "switch contract") {
       await click("返回契約清單");
       await click(other);
@@ -243,10 +298,20 @@ for (const action of ["close and reopen", "switch contract", "switch identity"])
       await flush();
       await click(contract);
     }
+    if (action === "close and reopen") {
+      // Closing alone already aborts the in-flight read (the `switch *` paths
+      // both tear down the old AbortController by remounting instead), so
+      // merely closing without actually reopening never exercises a second,
+      // live read racing the first one's late resolution. Press "open" again
+      // so a fresh read genuinely settles before the stale first one does.
+      await click(close, card(0));
+      await click(open, card(0));
+      assert.match(card(0).textContent, /本版內容已更正/, "the reopened read settles with its own, independent result");
+    }
     const before = screen().textContent;
-    await act(async () => pending.resolve(Response.json(outcome())));
+    await act(async () => pending.resolve(Response.json(outcome({ correction_reason: "fill_cancelled" }))));
     await flush();
     assert.equal(screen().textContent, before, "The late, now-stale response must never surface under the new context");
-    assert.deepEqual(reads, [outcomePath()]);
+    assert.deepEqual(reads, action === "close and reopen" ? [outcomePath(), outcomePath()] : [outcomePath()]);
   });
 }

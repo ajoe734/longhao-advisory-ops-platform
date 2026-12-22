@@ -14,11 +14,11 @@ const UNAVAILABLE_TEXT: Record<string, string> = {
 };
 
 const GAP_TEXT: Record<string, string> = {
-  execution: "缺成交證據", period: "缺期間", valuation: "缺估值", cash_flow: "缺入出金", costs: "缺歷史成本",
+  execution: "缺成交證據", period: "缺期間", valuation: "缺估值", cash_flow: "缺入出金", costs: "缺費用資料",
 };
 
 const CORRECTION_TEXT: Record<string, string> = {
-  fill_cancelled: "本版已撤銷先前成交", valuation_adjusted: "同期間估值已更正", other: "本版內容已更正",
+  fill_cancelled: "本版已撤銷先前成交", valuation_adjusted: "對帳期間或金額已更正", other: "本版內容已更正",
 };
 
 function money(minor: number, currency: string) {
@@ -84,12 +84,18 @@ export function useExecutionOutcome(api: MemberPortfolioApi, workspace: Workspac
   return { selection, read, close };
 }
 
-export function ExecutionOutcomesPanel({ row, outcome }: {
-  row: DecisionReference; outcome: ReturnType<typeof useExecutionOutcome>;
+export function ExecutionOutcomesPanel({ row, outcome, onWorkspaceChanged }: {
+  row: DecisionReference; outcome: ReturnType<typeof useExecutionOutcome>; onWorkspaceChanged: () => void;
 }) {
   const panelId = useId();
   const view = outcome.selection?.row === row ? outcome.selection.view : undefined;
   const open = () => void outcome.read(row);
+  // A stale "changed" result must not leave the decision's own adoption/execution
+  // summary (rendered from the surrounding workspace snapshot) on screen next to a
+  // freshly requeried panel. Re-reading only this panel can never fix that -- only
+  // reloading the whole workspace, which this screen already remounts on a version
+  // change, keeps the summary and the panel pointed at the same decision and version.
+  const requery = () => onWorkspaceChanged();
   return <>
     <div className="member-actions">
       <button type="button" aria-expanded={!!view} aria-controls={view ? panelId : undefined}
@@ -100,7 +106,7 @@ export function ExecutionOutcomesPanel({ row, outcome }: {
       {view.kind === "loading" && <StatePanel kind="loading" title="正在查閱實績證據" />}
       {view.kind === "denied" && <StatePanel kind="denied" title="沒有權限查閱此實績證據" reference={row.decision_id} />}
       {view.kind === "failed" && <StatePanel kind="failed" title="實績證據讀取失敗" reference={row.decision_id} retry={open} />}
-      {view.kind === "changed" && <p role="alert">工作區於查詢期間已變更，請重新查詢。 <button type="button" onClick={open}>重新查詢</button></p>}
+      {view.kind === "changed" && <p role="alert">工作區於查詢期間已變更，請重新查詢。 <button type="button" onClick={requery}>重新查詢</button></p>}
       {view.kind === "ready" && <OutcomeFields data={view.outcome} />}
     </section>}
   </>;
@@ -121,9 +127,16 @@ function OutcomeFields({ data }: { data: ExecutionOutcomeView }) {
     <section aria-label="可信成交">
       <h5>可信成交</h5>
       {data.unavailable && <p>{UNAVAILABLE_TEXT[data.unavailable] ?? "實際執行與報酬未知"}</p>}
-      {!data.unavailable && data.verified_execution == null && <p>實際執行與報酬未知（無成交證據）</p>}
-      {!data.unavailable && data.verified_execution && <dl className="member-fields">
+      {/* `version == null` means no source has ever connected for this decision at
+          all. A revision can still exist (version/correction/evidence/period/method
+          below) with `verified_execution` left unknown -- e.g. every fill on the
+          current version was cancelled -- and that traceable history must not be
+          collapsed into the same terse "no evidence" message; only the money
+          figures stay withheld, which the fields below already do on their own. */}
+      {!data.unavailable && data.version == null && <p>實際執行與報酬未知（無成交證據）</p>}
+      {!data.unavailable && data.version != null && <dl className="member-fields">
         <div><dt>驗證來源</dt><dd>{data.source_kind === "verified_member_statement" ? "已驗證本人對帳單" : data.source_kind ?? "未提供"}</dd></div>
+        {data.verified_execution == null && <div><dt>目前成交</dt><dd>目前無有效成交，實際執行與報酬未知</dd></div>}
         {data.observed_at && <div><dt>資料時點</dt><dd>{data.observed_at}</dd></div>}
         {data.period_start && data.period_end && <div><dt>對帳期間</dt><dd>{data.period_start} ～ {data.period_end}</dd></div>}
         <div><dt>計算方法</dt><dd>{data.method ?? "未提供"}</dd></div>
