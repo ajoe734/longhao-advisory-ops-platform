@@ -1,0 +1,694 @@
+"""UX5-ATTRIBUTION-DEV-11. Real migrations and the production repository in a disposable
+PostgreSQL 16+ cluster (pgserver, else /usr/lib/postgresql). A missing toolchain is a failure,
+never a skip. No environment DSN is read; every identity, asset and key is synthetic."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import replace
+from datetime import timedelta
+from hashlib import sha256
+import hmac
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+from uuid import uuid4
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+import pytest
+
+from conftest import (
+    HANDOFF_EVIDENCE, HR_EVIDENCE, HR_OPERATOR, NOW, OTHER_TENANT, SALES_A, SALES_B, SERVICE_ACTOR, SUPERVISOR,
+    SUPERVISOR_B, TENANT, FixedClock, contract_effective_envelope, contract_service_ended_envelope,
+    contract_terminated_envelope, seed_policy,
+)
+from modules.ownership_pool.automation import HandoffAutomationService, LocalHandoffAssistant
+from modules.ownership_pool.domain import (
+    AuditEvent, ConflictError, DependencyUnavailableError, Job, NotFoundError, StaleVersionError, ValidationError,
+    canonical_hash, wire_time,
+)
+from modules.ownership_pool.ports import FakeEvidencePort, FakeRestrictionPort
+from modules.ownership_pool.postgres_repository import PostgresRepository
+from modules.ownership_pool.repository import InMemoryRepository
+from modules.ownership_pool.service import OwnershipPoolService
+from workers.tasks.ownership_pool.consumer import M11EventConsumer
+from workers.tasks.ownership_pool.tasks import LocalEventBus, OutboxPublisher, TaskRunner
+
+DB = Path(__file__).resolve().parents[3] / "database"
+SCHEMA = [
+    *sorted((DB / "migrations").glob("*.sql")),
+    DB / "proposals/M11/001_ownership_pool_reason_code_reconciliation.sql",
+    DB / "proposals/ux-v5/attribution/ownership-pool-persistence.sql",
+]
+SYSTEM_ACTOR = "00000000-0000-0000-0000-000000000001"
+OTHER_SALES = "20000000-0000-0000-0000-000000000007"
+OTHER_SUPERVISOR = "20000000-0000-0000-0000-000000000008"
+RETENTION = timedelta(days=3650)
+KEY = "claim_pool_customer:postgres-0001"
+
+
+class FixtureProtection:
+    """Stands in for the host's authenticated encryption. Test use only."""
+
+    is_fake = True
+
+    def __init__(self, secret: bytes = b"fixture-key") -> None:
+        self.secret = secret
+
+    def _stream(self, size: int) -> bytes:
+        return b"".join(sha256(self.secret + bytes([n])).digest() for n in range(size // 32 + 1))[:size]
+
+    def _tag(self, tenant: str, purpose: str, body: bytes) -> bytes:
+        return hmac.digest(self.secret, "\0".join((tenant, purpose)).encode() + body, "sha256")
+
+    def seal(self, tenant: str, purpose: str, plaintext: bytes) -> tuple[str, bytes]:
+        body = bytes(a ^ b for a, b in zip(plaintext, self._stream(len(plaintext))))
+        return "fixture-v1", self._tag(tenant, purpose, body) + body
+
+    def unseal(self, tenant: str, purpose: str, key_ref: str, ciphertext: bytes) -> bytes:
+        tag, body = ciphertext[:32], ciphertext[32:]
+        if key_ref != "fixture-v1" or not hmac.compare_digest(tag, self._tag(tenant, purpose, body)):
+            raise ValueError("cannot authenticate")
+        return bytes(a ^ b for a, b in zip(body, self._stream(len(body))))
+
+
+# ---- disposable cluster ------------------------------------------------------
+
+
+@contextmanager
+def _cluster():
+    with TemporaryDirectory(prefix="m11-") as root:
+        try:
+            import pgserver
+        except ImportError:
+            bins = sorted(
+                (path.parent for path in Path("/usr/lib/postgresql").glob("*/bin/initdb") if int(path.parents[1].name) >= 16),
+                key=lambda path: int(path.parent.name),
+            )
+            if not bins:
+                pytest.fail("NOT RUN: a disposable PostgreSQL 16+ toolchain is required")
+            data, env = Path(root) / "data", {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+            subprocess.run([bins[-1] / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8"], check=True, env=env)
+            ctl = [bins[-1] / "pg_ctl", "-D", data, "-w"]
+            subprocess.run([*ctl, "-o", f"-h '' -k {root}", "-l", Path(root) / "log", "start"], check=True, env=env)
+            try:
+                yield make_conninfo(host=root, user="postgres", dbname="postgres")
+            finally:
+                subprocess.run([*ctl, "-m", "fast", "stop"], check=True, env=env)
+        else:
+            with pgserver.get_server(str(Path(root) / "data"), cleanup_mode="delete") as server:
+                yield server.get_uri()
+
+
+def _seed(db) -> None:
+    staff = (SUPERVISOR, SUPERVISOR_B, SALES_A, SALES_B, HR_OPERATOR, OTHER_SALES, OTHER_SUPERVISOR)
+    policy = str(uuid4())
+    for tenant in (TENANT, OTHER_TENANT):
+        db.execute("INSERT INTO core.tenant (id, code) VALUES (%s, %s)", (tenant, tenant))
+        for actor in (*staff, SERVICE_ACTOR, SYSTEM_ACTOR):
+            db.execute(
+                "INSERT INTO core.actor (tenant_id, id, subject_ref, actor_type, display_label) VALUES (%s,%s,%s,%s,'fixture')",
+                (tenant, actor, actor, "human" if actor in staff else "service"),
+            )
+        db.execute(
+            "INSERT INTO core.retention_policy (tenant_id, id, policy_code, policy_version, trigger_event) "
+            "VALUES (%s,%s,'fixture',1,'fixture')", (tenant, policy),
+        )
+        for asset in (HR_EVIDENCE, HANDOFF_EVIDENCE):
+            db.execute(
+                "INSERT INTO core.object_asset (tenant_id, id, storage_key, object_version, sha256, byte_length, media_type, "
+                "classification, key_ref, retention_policy_id) VALUES (%s,%s,%s,'1',%s,0,'text/plain','internal','fixture',%s)",
+                (tenant, asset, asset, "0" * 64, policy),
+            )
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    with _cluster() as uri:
+        with psycopg.connect(uri, autocommit=True) as db:
+            assert db.info.server_version >= 160000
+            for path in SCHEMA:
+                db.execute(path.read_text(encoding="utf-8"))
+            db.execute("CREATE ROLE fixture_m11 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m11")
+            db.execute("CREATE ROLE wrong_module LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10")
+            db.execute("CREATE ROLE bypasses_rls LOGIN NOSUPERUSER BYPASSRLS IN ROLE longhao_m11")
+            _seed(db)
+            template = db.info.dbname
+        yield uri, template
+
+
+@pytest.fixture
+def pg(cluster):
+    uri, template = cluster
+    name = "m11_" + uuid4().hex
+    with psycopg.connect(uri, dbname="template1", autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(name), sql.Identifier(template)))
+    with psycopg.connect(uri, dbname=name, autocommit=True, row_factory=dict_row) as db:
+        yield SimpleNamespace(db=db, dsn=make_conninfo(uri, user="fixture_m11", dbname=name), clock=FixedClock())
+
+
+# ---- composition -------------------------------------------------------------
+
+
+def open_repository(pg, *, tenant=TENANT, protection=None, retention=RETENTION, dsn=None) -> PostgresRepository:
+    return PostgresRepository(dsn or pg.dsn, tenant, protection or FixtureProtection(), receipt_retention=retention)
+
+
+def compose(pg, repository) -> SimpleNamespace:
+    """A fresh service and consumer. Two calls share nothing but the database."""
+    evidence, restriction = FakeEvidencePort(), FakeRestrictionPort()
+    for asset in (HR_EVIDENCE, HANDOFF_EVIDENCE):
+        evidence.register(TENANT, asset)
+    return SimpleNamespace(
+        repository=repository, restriction=restriction,
+        service=OwnershipPoolService(repository, evidence, restriction, clock=pg.clock),
+        consumer=M11EventConsumer(repository, restriction, clock=pg.clock),
+    )
+
+
+def start(pg, **options) -> SimpleNamespace:
+    return compose(pg, open_repository(pg, **options))
+
+
+def new_customer(pg, tenant=TENANT) -> str:
+    customer = str(uuid4())
+    pg.db.execute("INSERT INTO customer.customer (tenant_id, id) VALUES (%s, %s)", (tenant, customer))
+    return customer
+
+
+def pooled_customer(pg, app):
+    """A first contract without an owner puts the customer in the company pool."""
+    customer = new_customer(pg)
+    app.consumer.consume(contract_effective_envelope(customer, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=365)))
+    pg.clock.advance(minutes=1)
+    return next(entry for entry in app.repository.snapshot().pool_entries.values() if entry.customer_id == customer)
+
+
+def claim_body(actor_id: str, **overrides) -> dict:
+    return {"salesperson_id": actor_id, "first_contact_due_at": "2027-01-02T10:30:00+08:00", "reason_code": "pool_claim", **overrides}
+
+
+def claim(app, actor, entry, *, key=KEY, version=None, raw=None, **overrides):
+    raw = raw or json.dumps(claim_body(actor.actor_id, **overrides)).encode()
+    return app.service.claim_pool_customer(
+        actor, entry.id, json.loads(raw), expected_version=version or entry.version, idempotency_key=key, raw_body=raw,
+    )
+
+
+def lookup(app, actor, entry, raw: bytes, *, key=KEY) -> dict:
+    return app.service.lookup_claim_receipt(
+        actor, entry.id, customer_id=entry.customer_id, idempotency_key=key, expected_version=entry.version,
+        raw_body_sha256=sha256(raw).hexdigest(),
+    ).data
+
+
+STORED = (
+    "ownership.policy_version", "ownership.assignment", "ownership.pool_entry", "ownership.employee_departure",
+    "ownership.pool_evaluation", "ownership.contract_window", "ownership.contract_service_end", "ownership.job",
+    "ownership.outbox_redrive", "ownership.claim_receipt_evidence", "core.outbox", "core.inbox",
+    "core.idempotency_record", "core.audit_event",
+)
+
+
+def stored(pg) -> dict[str, list]:
+    """Every row of every table M11 writes, read by the cluster owner."""
+    return {
+        table: pg.db.execute(
+            sql.SQL("SELECT to_jsonb(t) AS row FROM {} t ORDER BY to_jsonb(t)::text").format(sql.Identifier(*table.split(".")))
+        ).fetchall()
+        for table in STORED
+    }
+
+
+def counts(pg) -> dict[str, int]:
+    return {table: len(rows) for table, rows in stored(pg).items()}
+
+
+def stored_audit(pg) -> list[AuditEvent]:
+    """Rebuild domain audit events the way a longhao_audit reader sees them."""
+    with pg.db.transaction():
+        pg.db.execute("SET LOCAL ROLE longhao_audit")
+        pg.db.execute("SELECT set_config('app.tenant_id', %s, true)", (TENANT,))
+        rows = pg.db.execute("SELECT * FROM core.audit_event ORDER BY created_at, id").fetchall()
+    events = []
+    for row in rows:
+        event = AuditEvent(
+            id=str(row["id"]), tenant_id=str(row["tenant_id"]), actor_id=str(row["actor_id"]), action=row["action"],
+            aggregate_type=row["resource_type"], correlation_id=str(row["correlation_id"]), recorded_at=row["occurred_at"],
+            **row["redacted_changes"],
+        )
+        assert str(row["resource_id"]) == (event.aggregate_id or event.id)
+        assert row["outcome"] == ("denied" if event.reason_code else "success")
+        events.append(event)
+    return events
+
+
+# ---- restart -----------------------------------------------------------------
+
+
+def restart_scenario(pg, app, restart, supervisor, sales_a):
+    entry = None
+
+    def prepare():
+        nonlocal entry
+        seed_policy(app.service, supervisor)
+        entry = pooled_customer(pg, app)
+        return claim(app, sales_a, entry)
+
+    first = prepare()
+    restarted = restart()
+    replay = claim(restarted, sales_a, entry)
+    history = restarted.service.get_ownership_history(sales_a, entry.customer_id)
+    return first, replay, history
+
+
+def test_in_memory_control_loses_everything_on_restart(m11, supervisor, sales_a):
+    """Control: the same steps fail on the process-local repository."""
+    pg = SimpleNamespace(clock=FixedClock(), db=SimpleNamespace(execute=lambda *_: None))
+    app = compose(pg, InMemoryRepository())
+    with pytest.raises(NotFoundError):
+        restart_scenario(pg, app, lambda: compose(pg, InMemoryRepository()), supervisor, sales_a)
+
+
+def test_postgres_restart_replays_the_claim_and_keeps_the_history(pg, supervisor, sales_a):
+    first, replay, history = restart_scenario(pg, start(pg), lambda: start(pg), supervisor, sales_a)
+    assert replay.idempotency_replayed and not first.idempotency_replayed
+    assert (replay.data, replay.status, replay.etag) == (first.data, first.status, first.etag)
+    assert [item["id"] for item in history.data["items"]] == [first.data["id"]]
+
+
+class RestartEveryCommit:
+    """Production repository; after each commit a new one must read back the callback's state."""
+
+    def __init__(self, pg) -> None:
+        self.pg, self.repository, self.audit, self.commits = pg, open_repository(pg), [], 0
+
+    def read(self, callback):
+        return self.repository.read(callback)
+
+    def snapshot(self):
+        return self.repository.snapshot()
+
+    def atomic(self, callback):
+        seen = []
+
+        def capture(state):
+            result = callback(state)
+            seen.append(deepcopy(state))
+            return result
+
+        result = self.repository.atomic(capture)
+        expected, reopened = seen[0], open_repository(self.pg).snapshot()
+        self.audit += expected.audit_events
+        expected.audit_events = []
+        for name in ("policies", "assignments", "pool_entries", "jobs"):
+            rows, loaded = getattr(expected, name), getattr(reopened, name)
+            for key, row in rows.items():
+                # core.touch_version() stamps updated_at with the database clock on every UPDATE.
+                if row != loaded[key]:
+                    assert loaded[key].updated_at != row.updated_at
+                    rows[key] = replace(row, updated_at=loaded[key].updated_at)
+        assert reopened == expected
+        self.commits += 1
+        return result
+
+
+def test_every_commit_reads_back_identically_in_a_new_repository(pg, supervisor, sales_a, hr_operator, ownership_service):
+    repository = RestartEveryCommit(pg)
+    app = compose(pg, repository)
+    assert PostgresRepository.is_fake is False
+    policy_version = seed_policy(app.service, supervisor)
+    app.service.create_company_pool_policy(
+        supervisor, {"lapse_days": 7, "departure_immediate": True}, idempotency_key="policy-create-0001",
+    )
+
+    # Claim, release, reassign, then the salesperson leaves.
+    entry = pooled_customer(pg, app)
+    claimed = claim(app, sales_a, entry)
+    pg.clock.advance(minutes=1)
+    app.service.release_maintenance_owner(
+        supervisor, claimed.data["id"], {"reason_code": "handoff", "note": "合成備註", "evidence_asset_ids": [HANDOFF_EVIDENCE]},
+        expected_version=1, idempotency_key="release-0001",
+    )
+    pg.clock.advance(minutes=1)
+    app.service.assign_maintenance_owner(
+        supervisor, entry.customer_id,
+        {"salesperson_id": SALES_B, "effective_from": wire_time(pg.clock()), "reason_code": "redevelopment"},
+        expected_version=1, idempotency_key="assign-0001",
+    )
+    pg.clock.advance(minutes=1)
+    departure = {
+        "employee_id": SALES_B, "effective_at": wire_time(pg.clock()), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resigned",
+    }
+    app.service.record_employee_departure(hr_operator, departure, idempotency_key="departure-0001")
+
+    # A lapsed customer goes back to the pool; a restricted one is suppressed on release.
+    pg.clock.advance(minutes=1)
+    lapsed, contract, service_id = new_customer(pg), str(uuid4()), str(uuid4())
+    ended = pg.clock()
+    app.service.assign_maintenance_owner(
+        supervisor, lapsed, {"salesperson_id": SALES_A, "effective_from": wire_time(ended), "reason_code": "assignment"},
+        expected_version=1, idempotency_key="assign-0002",
+    )
+    app.consumer.consume(contract_service_ended_envelope(lapsed, contract, service_id, ended_at=ended))
+    app.consumer.consume(contract_effective_envelope(lapsed, contract, starts_at=NOW, ends_at=NOW + timedelta(days=365)))
+    app.consumer.consume(contract_service_ended_envelope(lapsed, contract, service_id, ended_at=ended, sequence_no=2))
+    skipped = contract_terminated_envelope(lapsed, contract, terminated_at=ended, sequence_no=3)
+    assert app.consumer.consume(skipped).status == "retry"
+    app.consumer.consume(contract_terminated_envelope(lapsed, contract, terminated_at=ended, sequence_no=2))
+    assert app.consumer.consume(skipped).status == "applied"
+    pg.clock.advance(days=8)
+    sweep = {"as_of": wire_time(pg.clock()), "policy_version": policy_version, "customer_ids": [lapsed]}
+    for dry_run, key in ((True, "sweep-dry-0001"), (False, "sweep-live-0001")):
+        result = app.service.evaluate_company_pool(ownership_service, {**sweep, "dry_run": dry_run}, idempotency_key=key)
+        assert result.data["eligible_count"] == 1
+    held = new_customer(pg)
+    owned = app.service.assign_maintenance_owner(
+        supervisor, held, {"salesperson_id": SALES_A, "effective_from": wire_time(pg.clock()), "reason_code": "assignment"},
+        expected_version=1, idempotency_key="assign-0003",
+    )
+    app.restriction.restrict(TENANT, held)
+    pg.clock.advance(minutes=1)
+    app.service.release_maintenance_owner(
+        supervisor, owned.data["id"], {"reason_code": "handoff"}, expected_version=1, idempotency_key="release-0002",
+    )
+
+    # Workers: publish, exhaust, redrive; an operational job likewise.
+    bus = LocalEventBus()
+    publisher = OutboxPublisher(repository, bus, max_attempts=1, clock=pg.clock)
+    assert publisher.run_once("worker", 1).processed == 1
+    bus.failure_mode = "timeout"
+    assert publisher.run_once("worker", 1).dead_lettered == 1
+    dead = next(event for event in repository.snapshot().outbox.values() if event.status == "dead_letter")
+    publisher.redrive(TENANT, dead.event_id, "已核對業務結果")
+    job = Job(str(uuid4()), TENANT, "probe", {"n": 1}, max_attempts=1, created_at=pg.clock(), updated_at=pg.clock())
+    repository.atomic(lambda state: state.jobs.__setitem__((TENANT, job.id), job))
+    runner = TaskRunner(repository, clock=pg.clock)
+    runner.lease("worker")
+    runner.fail(TENANT, job.id, "worker", "probe_failed")
+    runner.redrive(TENANT, job.id, "已核對")
+
+    final = open_repository(pg).snapshot()
+    assert {item.entry_reason for item in final.pool_entries.values()} == {
+        "unassigned_web", "manual_release", "employee_departure", "paid_service_lapse",
+    }
+    assert {item.state for item in final.pool_entries.values()} == {"available", "claimed", "suppressed"}
+    assert {item.end_state for item in final.assignments.values()} == {None, "superseded", "released", "departure"}
+    assert len(final.departures) == 1 and len(final.evaluations) == 2 and len(final.service_ends) == 1
+    assert final.outbox[TENANT, dead.event_id].redrive_reason == "已核對業務結果"
+    assert {event.status for event in final.outbox.values()} == {"pending", "published", "retry"}
+    assert repository.commits > 20
+    # Audit is insert-only for M11, so its content is checked as the audit reader.
+    by_id = lambda event: event.id  # noqa: E731
+    assert sorted(stored_audit(pg), key=by_id) == sorted(repository.audit, key=by_id)
+    hashes = {str(row["id"]): row["event_hash"] for row in pg.db.execute("SELECT id, event_hash FROM core.audit_event")}
+    assert hashes == {event.id: canonical_hash(vars(event)) for event in repository.audit}
+
+
+# ---- concurrency -------------------------------------------------------------
+
+
+def race(service_a, service_b, sales_a, sales_b, entry):
+    def attempt(app, actor):
+        try:
+            return claim(app, actor, entry, key=f"race-{actor.actor_id}")
+        except Exception as exc:  # compared below, never swallowed
+            return exc
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(attempt, service_a, sales_a), pool.submit(attempt, service_b, sales_b)]
+        return [future.result(timeout=30) for future in futures]
+
+
+def test_two_connections_claiming_one_customer_commit_exactly_once(pg, supervisor, sales_a, sales_b):
+    app_a, app_b = start(pg), start(pg)
+    seed_policy(app_a.service, supervisor)
+    entry = pooled_customer(pg, app_a)
+    before = counts(pg)
+
+    def hold_until_the_other_waits(tenant_id, customer_id):
+        # Runs inside the winner's transaction, so both transactions really overlap.
+        deadline = time.monotonic() + 8
+        while not pg.db.execute("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted "
+                                "AND database=(SELECT oid FROM pg_database WHERE datname=current_database())").fetchone():
+            assert time.monotonic() < deadline, "the second claim never reached the tenant lock"
+            time.sleep(0.01)
+        return False
+
+    app_a.restriction.is_restricted = app_b.restriction.is_restricted = hold_until_the_other_waits
+    results = race(app_a, app_b, sales_a, sales_b, entry)
+    winner, = [item for item in results if not isinstance(item, Exception)]
+    loser, = [item for item in results if isinstance(item, Exception)]
+
+    # The in-memory repository gives the losing claim the same result.
+    memory = SimpleNamespace(clock=FixedClock(), db=SimpleNamespace(execute=lambda *_: None))
+    control = compose(memory, InMemoryRepository())
+    seed_policy(control.service, supervisor)
+    control_loser, = [
+        item for item in race(control, control, sales_a, sales_b, pooled_customer(memory, control)) if isinstance(item, Exception)
+    ]
+    assert type(loser) is type(control_loser) is StaleVersionError
+    assert (loser.code, loser.current_version) == (control_loser.code, control_loser.current_version)
+
+    after = counts(pg)
+    grown = {table: after[table] - before[table] for table in STORED if after[table] != before[table]}
+    assert grown == {
+        "ownership.assignment": 1, "core.outbox": 1, "core.idempotency_record": 1, "ownership.claim_receipt_evidence": 1,
+        "core.audit_event": 2,  # one success, one rejection
+    }
+    state = open_repository(pg).snapshot()
+    assert state.current_assignment[TENANT, entry.customer_id] == winner.data["id"]
+    assert state.pool_entries[TENANT, entry.id].claimed_by == winner.data["salesperson_id"]
+    with pytest.raises(ConflictError) as late:
+        claim(start(pg), sales_b, entry, key="race-late-0001", version=entry.version + 1)
+    assert late.value.code == "pool_entry_not_available"
+
+
+def test_a_writer_outside_the_tenant_lock_is_caught_by_the_version_check(pg, supervisor, sales_a):
+    app = start(pg)
+    seed_policy(app.service, supervisor)
+    entry = pooled_customer(pg, app)
+    before = counts(pg)
+
+    def edit_behind_the_lock(tenant_id, customer_id):
+        pg.db.execute("UPDATE ownership.pool_entry SET evaluation_snapshot='{}' WHERE id=%s", (entry.id,))
+        return False
+
+    app.restriction.is_restricted = edit_behind_the_lock
+    with pytest.raises(StaleVersionError):
+        claim(app, sales_a, entry)
+    assert counts(pg) == {**before, "core.audit_event": before["core.audit_event"] + 1}
+
+
+# ---- original key and receipt ------------------------------------------------
+
+
+def test_original_key_replays_only_for_its_caller_and_payload(pg, supervisor, sales_a, sales_b):
+    app = start(pg)
+    seed_policy(app.service, supervisor)
+    entry = pooled_customer(pg, app)
+    raw = json.dumps(claim_body(SALES_A), indent=1).encode()
+    first = claim(app, sales_a, entry, raw=raw)
+    committed = stored(pg)
+
+    restarted = start(pg)
+    replay = claim(restarted, sales_a, entry, raw=raw)
+    assert replay.idempotency_replayed and (replay.data, replay.etag) == (first.data, first.etag)
+    accepted = lookup(restarted, sales_a, entry, raw)
+    assert accepted["kind"] == "accepted" and accepted["command"]["body"] == raw.decode()
+    assert accepted["assignment"] == {**first.data, "allowed_actions": []}
+    # Another caller cannot tell this receipt from one that never existed.
+    assert lookup(restarted, sales_b, entry, raw) == lookup(restarted, sales_b, entry, raw, key="never-used-0001") == {"kind": "unknown"}
+    assert stored(pg) == committed
+
+    with pytest.raises(ConflictError) as reused:
+        claim(restarted, sales_a, entry, reason_code="another_reason")
+    assert reused.value.code == "idempotency_conflict"
+    with pytest.raises(StaleVersionError):  # same key, other caller: a new command, not a replay
+        claim(restarted, sales_b, entry)
+    audit = "core.audit_event"
+    assert {**stored(pg), audit: None} == {**committed, audit: None}
+
+    # The exact body exists only as ciphertext.
+    everything = json.dumps(stored(pg), ensure_ascii=False, default=str)
+    assert json.dumps(raw.decode())[1:-1] not in everything and raw.hex() not in everything
+    row = pg.db.execute("SELECT * FROM ownership.claim_receipt_evidence").fetchone()
+    assert b"first_contact_due_at" not in row["body_ciphertext"] and row["key_version"] == "fixture-v1"
+
+
+def test_unreadable_or_expired_original_is_unconfirmable_but_still_replays(pg, supervisor, sales_a):
+    app = start(pg, retention=timedelta(seconds=1))
+    seed_policy(app.service, supervisor)
+    raw = json.dumps(claim_body(SALES_A)).encode()
+    pg.clock.value = pg.db.execute("SELECT clock_timestamp() AS now").fetchone()["now"] - timedelta(days=1)
+    entry = pooled_customer(pg, app)
+    first = claim(app, sales_a, entry, raw=raw)
+    assert lookup(app, sales_a, entry, raw) == {"kind": "unknown"}
+    assert claim(start(pg), sales_a, entry, raw=raw).data == first.data
+
+    app = start(pg)
+    other = pooled_customer(pg, app)
+    second = claim(app, sales_a, other, raw=raw, key="claim-sealed-0001")
+    assert lookup(app, sales_a, other, raw, key="claim-sealed-0001")["kind"] == "accepted"
+    rotated = start(pg, protection=FixtureProtection(b"lost-key"))
+    assert lookup(rotated, sales_a, other, raw, key="claim-sealed-0001") == {"kind": "unknown"}
+    assert claim(rotated, sales_a, other, raw=raw, key="claim-sealed-0001").data == second.data
+
+
+# ---- rollback ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("table", ["core.audit_event", "core.outbox", "core.idempotency_record", "ownership.claim_receipt_evidence"])
+def test_a_failed_write_rolls_back_the_whole_claim(pg, supervisor, sales_a, table):
+    app = start(pg)
+    seed_policy(app.service, supervisor)
+    entry = pooled_customer(pg, app)
+    before = stored(pg)
+    pg.db.execute("CREATE FUNCTION public.fail_write() RETURNS trigger LANGUAGE plpgsql AS "
+                  "$$ BEGIN RAISE EXCEPTION 'secret-row-value' USING ERRCODE='58030'; END $$")
+    pg.db.execute(sql.SQL("CREATE TRIGGER fail_write BEFORE INSERT ON {} FOR EACH ROW EXECUTE FUNCTION public.fail_write()")
+                  .format(sql.Identifier(*table.split("."))))
+    with pytest.raises(DependencyUnavailableError) as failed:
+        claim(app, sales_a, entry)
+    assert failed.value.code == "persistence_unavailable" and "secret" not in str(failed.value)
+    after = stored(pg)
+    audit = "core.audit_event"
+    assert {**after, audit: None} == {**before, audit: None}
+    assert len(after[audit]) - len(before[audit]) == (table != audit)  # only the separate rejection record
+
+    pg.db.execute(sql.SQL("DROP TRIGGER fail_write ON {}").format(sql.Identifier(*table.split("."))))
+    assert not claim(start(pg), sales_a, entry).idempotency_replayed
+
+
+def test_a_lost_connection_or_callback_error_commits_nothing(pg, supervisor, sales_a):
+    app = start(pg)
+    seed_policy(app.service, supervisor)
+    entry = pooled_customer(pg, app)
+    before = stored(pg)
+
+    def lose_connection(state):
+        state.pool_entries[TENANT, entry.id].state = "suppressed"
+        assert pg.db.execute("SELECT count(pg_terminate_backend(pid)) AS n FROM pg_stat_activity "
+                             "WHERE usename='fixture_m11' AND datname=current_database()").fetchone()["n"] == 1
+
+    with pytest.raises(DependencyUnavailableError):
+        app.repository.atomic(lose_connection)
+
+    def interrupt(state):
+        state.assignments.clear()
+        raise LookupError("callback failed")
+
+    with pytest.raises(LookupError):  # the callback's own error, as in memory
+        app.repository.atomic(interrupt)
+    app.repository.read(lambda state: state.assignments.clear())
+    assert stored(pg) == before
+
+
+# ---- isolation and safe failure ----------------------------------------------
+
+
+def test_forced_rls_rejects_cross_tenant_reads_and_writes(pg, supervisor, sales_a, other_tenant_sales, other_tenant_supervisor):
+    app = start(pg)
+    seed_policy(app.service, supervisor)
+    entry = pooled_customer(pg, app)
+    before = stored(pg)
+
+    # The same record written under the other tenant's identity.
+    with pytest.raises(DependencyUnavailableError):
+        app.service.propose_policy_version(other_tenant_supervisor)
+    with pytest.raises(DependencyUnavailableError):
+        claim(app, other_tenant_sales, entry)
+    other = start(pg, tenant=OTHER_TENANT)
+    assert not other.repository.snapshot().pool_entries and not other.repository.snapshot().outbox
+    with pytest.raises(NotFoundError):
+        claim(other, other_tenant_sales, entry)
+    assert {**stored(pg), "core.audit_event": None} == {**before, "core.audit_event": None}
+
+    tables = [table for table in STORED if table != "core.audit_event"]
+    forced = pg.db.execute("SELECT bool_and(relrowsecurity AND relforcerowsecurity) AS ok, count(*) AS n FROM pg_class "
+                           "WHERE oid = ANY(%s::regclass[])", (list(STORED),)).fetchone()
+    assert forced == {"ok": True, "n": len(STORED)}
+    with psycopg.connect(pg.dsn, autocommit=True) as db:
+        db.execute("SET ROLE longhao_m11")
+        for tenant in ("", OTHER_TENANT):  # no tenant setting, then the wrong tenant
+            db.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+            for table in tables:
+                query = sql.SQL("SELECT count(*) FROM {} WHERE tenant_id=%s").format(sql.Identifier(*table.split(".")))
+                assert db.execute(query, (TENANT,)).fetchone() == (0,)
+            assert db.execute("UPDATE ownership.pool_entry SET claimed_at=NULL").rowcount == 0
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                db.execute("INSERT INTO ownership.contract_service_end VALUES (%s,%s,%s,now())", (TENANT, uuid4(), uuid4()))
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            db.execute("SELECT * FROM core.audit_event")
+
+
+def test_missing_tenant_role_or_privilege_fails_without_leaking_the_connection(pg):
+    secret = "do-not-leak"
+    attempts = [
+        dict(tenant=""), dict(tenant=None), dict(tenant=str(uuid4())), dict(dsn=" "),
+        dict(dsn=make_conninfo(pg.dsn, user="wrong_module", password=secret)),
+        dict(dsn=make_conninfo(pg.dsn, user="postgres", password=secret)),
+        dict(dsn=make_conninfo(pg.dsn, user="bypasses_rls", password=secret)),
+        dict(dsn=f"host=/nonexistent-m11 user=fixture_m11 password={secret}"),
+        dict(retention=timedelta()),
+    ]
+    for options in attempts:
+        with pytest.raises(RuntimeError) as refused:
+            open_repository(pg, **options)
+        assert refused.value.__suppress_context__ or refused.value.__context__ is None
+        assert all(word not in str(refused.value) for word in (secret, "fixture_m11", "wrong_module", "/"))
+
+    repository = open_repository(pg)
+    pg.db.execute("REVOKE UPDATE ON ownership.pool_entry FROM longhao_m11")
+    with pytest.raises(DependencyUnavailableError) as revoked:
+        repository.snapshot()
+    assert str(revoked.value) == "M11 persistence is unavailable"
+
+
+# ---- explicit refusals ---------------------------------------------------------
+
+
+def test_automation_records_are_refused_not_dropped(pg, sales_a):
+    repository = open_repository(pg)
+    before = stored(pg)
+    with pytest.raises(DependencyUnavailableError) as refused:
+        HandoffAutomationService(repository, LocalHandoffAssistant()).summarize(
+            sales_a, {"reason_code": "handoff", "valid_from": wire_time(NOW), "valid_until": None}, [],
+        )
+    assert refused.value.code == "automation_storage_unsupported" and not refused.value.retryable
+    assert stored(pg) == before
+
+
+def test_database_only_rules_become_safe_domain_errors(pg, supervisor):
+    app = start(pg)
+    seed_policy(app.service, supervisor)
+
+    def assign(customer, key, version=1):
+        return app.service.assign_maintenance_owner(
+            supervisor, customer, {"salesperson_id": SALES_A, "effective_from": wire_time(NOW), "reason_code": "assignment"},
+            expected_version=version, idempotency_key=key,
+        )
+
+    with pytest.raises(ConflictError) as unknown_customer:
+        assign(str(uuid4()), "assign-unknown-0001")
+    assert unknown_customer.value.code == "ownership_reference_missing"
+    customer = new_customer(pg)
+    assign(customer, "assign-first-0001")
+    with pytest.raises(ValidationError) as empty_interval:
+        assign(customer, "assign-empty-0001")
+    assert empty_interval.value.code == "invalid_interval_order"
+    with pytest.raises(ValidationError) as unstorable:
+        app.service.assign_maintenance_owner(
+            supervisor, new_customer(pg), {"salesperson_id": SALES_A, "effective_from": wire_time(NOW), "reason_code": "nul\x00"},
+            expected_version=1, idempotency_key="assign-nul-0001",
+        )
+    assert str(unstorable.value) == "a value cannot be stored"
+    assert len(open_repository(pg).snapshot().assignments) == 1
