@@ -70,6 +70,22 @@ two further findings:
     top-level version reaches `view()`'s summary -- an overlong evidence
     version could pass the gate and only fail response validation
     downstream.
+
+Round 5 (reopened again on candidate 75021808) adds permanent coverage for
+one further finding:
+
+11. Round 4's fix (finding 9) added `_statement_fingerprints` to survive
+    `_statement_cache` eviction, but as a plain, never-evicted `dict` keyed
+    by (tenant, period). Since `Period.as_of` defaults to "now" when a
+    caller omits it, production traffic resolves a practically unique
+    `Period` per request, so every successfully resolved snapshot left a
+    permanent entry for the life of the shared, process-lifetime
+    `ModuleFacts` instance (`http.py:163`) -- the exact unbounded growth
+    `_SNAPSHOT_CACHE_LIMIT` exists to prevent, just moved to a second dict
+    that bound never covered. `_statement_fingerprints` is now its own
+    bounded LRU (`_FINGERPRINT_LIMIT`), evicted the same way
+    `_statement_cache` is, but at a far larger limit so the finding-9
+    protection still holds for any snapshot plausibly still in flight.
 """
 from __future__ import annotations
 
@@ -548,6 +564,47 @@ def test_eviction_boundary_still_recovers_when_the_re_read_matches_the_original_
     again = facts._statement(TENANT, PERIOD)
     assert again is not None and again.version == "stable-v1"
     assert port.calls == 1 + (limit + 4) + 1
+
+
+# -- Round 5, finding 1: `_statement_fingerprints` must be bounded too --
+#
+# Round 4's fix (finding 9, above) kept `_statement_fingerprints` forever to
+# survive `_statement_cache` eviction -- but "forever" is exactly the
+# unbounded growth `_SNAPSHOT_CACHE_LIMIT` exists to prevent, just moved to
+# a second dict it never bounded. `as_of` defaults to "now", so production
+# traffic resolves a practically unique `Period` per request; every one of
+# those that resolved successfully left a permanent entry on the shared,
+# process-lifetime `ModuleFacts` instance (`http.py:163`).
+
+class _MatchingPort:
+    """Answers every period with a statement matching it exactly -- models a
+    real source that can resolve whatever snapshot it is asked for, unlike
+    `FakePort`/`AlternatingPort` above whose fixed candidate only ever
+    matches the one global `PERIOD`."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def read(self, tenant, period):
+        self.calls += 1
+        return CostStatement(tenant, period.start, period.end, period.as_of, "stable-v1", frozenset(), ())
+
+
+def test_fingerprints_are_bounded_so_a_long_lived_instance_cannot_accumulate_them_without_limit():
+    """`http.py` shares one `ModuleFacts` across every request, and most
+    requests omit `as_of` -- each resolving a distinct `Period`. Before this
+    fix, every one of those left a permanent `_statement_fingerprints`
+    entry; this proves it is bounded like `_statement_cache` is.
+    """
+    runtime, world = bootstrap()
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=_MatchingPort())
+    limit = facts._FINGERPRINT_LIMIT
+    assert limit > facts._SNAPSHOT_CACHE_LIMIT
+    for offset in range(limit + 50):
+        period = Period(PERIOD.start, PERIOD.end, PERIOD.as_of + timedelta(microseconds=offset))
+        facts._statement(TENANT, period)
+    assert len(facts._statement_fingerprints) <= limit
+    assert len(facts._statement_cache) <= facts._SNAPSHOT_CACHE_LIMIT
 
 
 # -- Finding 4: a matching statement with no M14 world binding stays absent, not None --

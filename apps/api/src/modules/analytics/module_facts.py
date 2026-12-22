@@ -216,6 +216,22 @@ class ModuleFacts:
     # so an instance that lives for the app's lifetime cannot accumulate an
     # unbounded number of cached snapshots.
     _SNAPSHOT_CACHE_LIMIT = 32
+    # `_statement_fingerprints` (below) only has to outlive a snapshot's
+    # heavy `_statement_cache` entry long enough to catch the race that
+    # entry's own eviction reopens -- a still in-flight caller re-reading
+    # the same snapshot after a concurrent, unrelated wave of *other*
+    # snapshots evicted it first. Remembering every fingerprint forever
+    # closes that race completely, but it also means every distinct
+    # (tenant, period) this process-lifetime instance ever sees -- in
+    # production, nearly every request, since `as_of` defaults to "now" --
+    # adds a permanent entry: the same unbounded growth `_SNAPSHOT_CACHE_
+    # LIMIT` exists to prevent, just moved to a second dict. A limit far
+    # larger than the heavy cache's keeps the practical protection intact
+    # (many more *other* snapshots must resolve before a fingerprint ages
+    # out than before its own heavy entry does, since a fingerprint is only
+    # ever touched on a cold resolution, not on a cheap cache hit) while
+    # still capping total memory.
+    _FINGERPRINT_LIMIT = _SNAPSHOT_CACHE_LIMIT * 64
 
     def __init__(self, world: Callable[[], Any], store=None, cost_statement_source: CostStatementPort | None = None):
         self.store = store
@@ -243,19 +259,23 @@ class ModuleFacts:
         # that re-read is allowed to silently disagree with the version
         # already served for that exact snapshot. `_statement_fingerprints`
         # closes that gap: it remembers only the tiny (version, recorded_at)
-        # pair every snapshot *first* resolved to, for as long as this
-        # instance lives, regardless of `_statement_cache` eviction. A later
-        # re-read (because the heavy entry was evicted) whose candidate
-        # disagrees with the remembered fingerprint is rejected -- treated
-        # as absent -- rather than served as if it were the same snapshot.
-        # Raising the LRU limit alone cannot close this: any fixed capacity
-        # still has an eviction boundary a long enough interleaving can
-        # reach; only remembering the fingerprint past eviction does. A
-        # candidate that never successfully resolves (every attempt raises,
-        # mismatches, or fails `matches`) never records a fingerprint, so a
-        # snapshot whose source only later starts answering can still
-        # recover.
-        self._statement_fingerprints: dict[tuple[str, Period], tuple[str, datetime]] = {}
+        # pair every snapshot *first* resolved to, independently of
+        # `_statement_cache` eviction. A later re-read (because the heavy
+        # entry was evicted) whose candidate disagrees with the remembered
+        # fingerprint is rejected -- treated as absent -- rather than served
+        # as if it were the same snapshot. Raising `_SNAPSHOT_CACHE_LIMIT`
+        # alone cannot close this: any fixed capacity still has an eviction
+        # boundary a long enough interleaving can reach; only a fingerprint
+        # that outlives the heavy entry's own eviction does. This dict is
+        # its own, separately bounded LRU (`_FINGERPRINT_LIMIT`, above) for
+        # the same reason `_statement_cache` is bounded -- remembering every
+        # fingerprint for the life of this process-lifetime instance would
+        # just be the original unbounded-growth hole moved to a second
+        # dict. A candidate that never successfully resolves (every attempt
+        # raises, mismatches, or fails `matches`) never records a
+        # fingerprint, so a snapshot whose source only later starts
+        # answering can still recover.
+        self._statement_fingerprints: OrderedDict[tuple[str, Period], tuple[str, datetime]] = OrderedDict()
         # SyntheticWorldCostStatementPort is the one source this card treats
         # as carrying a confirmed allocation policy, and only because a
         # caller chose to inject it explicitly for dev/test use. Any other
@@ -790,6 +810,14 @@ class ModuleFacts:
                     # later read that lines back up with it can still
                     # succeed, but this one stays unknown.
                     result = None
+                # Mark this snapshot most-recently-touched regardless of
+                # which branch ran above, then bound the dict the same way
+                # `_statement_cache` is bounded below -- a fingerprint only
+                # moves here on a cold resolution, never on a cheap cache
+                # hit, so it ages out far slower than the heavy entry does.
+                self._statement_fingerprints.move_to_end(snapshot)
+                while len(self._statement_fingerprints) > self._FINGERPRINT_LIMIT:
+                    self._statement_fingerprints.popitem(last=False)
             self._statement_cache[snapshot] = result
             self._statement_cache.move_to_end(snapshot)
             while len(self._statement_cache) > self._SNAPSHOT_CACHE_LIMIT:

@@ -367,3 +367,69 @@ PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q -ra --tb=s
 `period_costs` 處理）。`http.py:163` 正式宿主接線、正式
 M14 供應端與正式分攤政策核定機制，三者仍是本卡明確保留、待後續卡片與
 母卡接線的缺口，本輪未處理。
+
+## 第五輪：Codex 第四次獨審的一項 finding
+
+Codex 第四次獨審（候選 `7502180882f2067783b0534b86008ff0121ba3b8`，PR #415，
+merge-base `1b59eb74f4571b19930fc34788bfdbc3e1c78ecf`）回歸自行重跑確認
+（`test_ux5_authoritative_cost_statement.py` 48 過、`tests/modules/analytics/`
+全套 316 過、`qa/test_ux_v4_analytics.py` 22 過，均 0 敗退出 0，與本檔前段所載
+一致）、CI（50966480493）亦 success。退回一項新 finding——非前三輪已修
+finding 的重現，而是第四輪 finding 9 修正本身（`_statement_fingerprints`）
+引入的新缺口，屬本卡第一次就此觸發條件退修。
+
+| Finding | 舊候選缺陷 | 重現 | 修正 | 驗證結果 |
+| --- | --- | --- | --- | --- |
+| 1 | `module_facts.py:258`（候選 `75021808`）新增的 `self._statement_fingerprints` 是沒有 LRU、沒有任何淘汰的普通 `dict`，只在 `_statement`（:782-791）寫入、從不刪除；key 是 `(tenant, period)`，而 `service.py:290` 的 `_context` 在省略 `as_of` 查詢參數時以 `self.clock()`（請求當下時刻）當 `Period.parse` 的 `as_of`，生產環境每個未明確指定 `as_of` 的分析請求都解析出獨一無二的 `Period`——只要該次讀取成功通過 `matches()`，就在 `_statement_fingerprints` 留下壽命等同 `http.py:163` 單一常駐 `ModuleFacts` 實例的永久 entry。`_SNAPSHOT_CACHE_LIMIT`（:218 註解：「an instance that lives for the app's lifetime cannot accumulate an unbounded number of cached snapshots」）要防止的正是這種情況，但該上限只擋 `_statement_cache`，`_statement_fingerprints` 完全不受其約束，等於把第四輪才剛關起來的無界累積換了一個字典重新打開 | 以 `git show HEAD:apps/api/src/modules/analytics/module_facts.py` 將該檔還原到候選 `75021808`（修正前）內容，執行 Codex 附帶的重現腳本（呼叫正式 `ModuleFacts._statement`，非 mock；以 `FakePort(bare_statement(version="stable-v1"))` 對 `PERIOD.start/end` 固定不變、`as_of` 以微秒遞增的 500 個相異 `Period` 連續讀取）：`_statement_cache` 維持 32（受上限約束)，`_statement_fingerprints` 長到 500（與讀取次數線性成長），退出 0，重現與 Codex 描述一致。還原前另以 `pytest -k fingerprints_are_bounded` 跑本輪新增的永久回歸測試，得 `AttributeError: 'ModuleFacts' object has no attribute '_FINGERPRINT_LIMIT'`（修正前的類別沒有此屬性），確認新測試能偵測此退修前狀態 | `module_facts.py` 新增 `_FINGERPRINT_LIMIT = _SNAPSHOT_CACHE_LIMIT * 64`（:234）、`self._statement_fingerprints` 型別由 `dict` 改為 `OrderedDict`（:278）。`_statement`（:775）在候選通過指紋核對後（無論新寫入或與既有記錄比對，:800-812），一律 `move_to_end(snapshot)` 再 `while len(...) > _FINGERPRINT_LIMIT: popitem(last=False)`（:813-816），與 `_statement_cache` 既有的 LRU 淘汰手法一致，但上限刻意遠大於 `_SNAPSHOT_CACHE_LIMIT`——指紋只在「冷解析」（candidate 通過 `matches` 之後）才移動位置，不像主快取每次命中都更新，故同一業務操作仍可能重讀的快照，其指紋要比主快取項目晚非常多次其他快照的冷解析才會淘汰，不致走回第四輪 finding 9 的「淘汰後重讀版本漂移」回頭路；長期（遠超過 `_FINGERPRINT_LIMIT` 次其他快照冷解析）未再被觸及的快照本就不是同一次業務操作的重讀，淘汰其指紋是正確行為而非回歸。`README.md` 同步更正「不隨淘汰消失」的敘述為「獨立、有上限的 LRU，上限遠大於主快取」 | 還原前以上述重現腳本及 `pytest -k fingerprints_are_bounded` 確認退修存在（見前欄）。還原回修正版後：同一重現腳本改為 `_statement_cache=32`、`_statement_fingerprints=2048`（即 `_FINGERPRINT_LIMIT`，不再隨讀取次數線性成長，以 5000 次讀取覆驗仍為 2048）；`test_ux5_authoritative_cost_statement.py` 新增 `test_fingerprints_are_bounded_so_a_long_lived_instance_cannot_accumulate_them_without_limit`（含 `limit > _SNAPSHOT_CACHE_LIMIT` 的斷言）：49 過、0 敗，退出 0，138.30 秒；`tests/modules/analytics/` 全套：316 過、0 敗，退出 0；`qa/test_ux_v4_analytics.py`：22 過、0 敗，退出 0（指令與秒數見下） |
+
+還原與重現指令（`git show HEAD:apps/api/src/modules/analytics/module_facts.py`
+覆寫該檔內容，測試檔維持本輪最終版本，未對 git 歷史做任何破壞性改寫，還原後
+立即以相同內容覆寫回修正版）：
+
+```sh
+PYTHONPATH=.:apps/api/src:tests/modules/analytics LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -c '
+from datetime import timedelta
+from test_ux5_authoritative_cost_statement import bootstrap, bare_statement, FakePort, TENANT, PERIOD
+from modules.analytics.module_facts import ModuleFacts
+from modules.analytics.domain import Period
+runtime, world = bootstrap()
+facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=FakePort(bare_statement(version="stable-v1")))
+for i in range(500):
+    facts._statement(TENANT, Period(PERIOD.start, PERIOD.end, PERIOD.as_of + timedelta(microseconds=i)))
+print(len(facts._statement_cache), len(facts._statement_fingerprints))'
+PYTHONPATH=.:apps/api/src:tests/modules/analytics LONGHAO_DECISION_SQLITE_PATH=:memory: \
+  python3 -B -m pytest -p no:cacheprovider -q -ra --tb=short \
+  tests/modules/analytics/test_ux5_authoritative_cost_statement.py -k fingerprints_are_bounded
+```
+
+還原（候選 `75021808`）：重現腳本印出 `32 500`；回歸測試
+`AttributeError: 'ModuleFacts' object has no attribute '_FINGERPRINT_LIMIT'`，
+退出 1。修正版：重現腳本印出 `32 2048`（`_FINGERPRINT_LIMIT`，以 5000 次
+讀取覆驗仍為 2048，不再線性成長）；回歸測試 1 過、0 敗，退出 0。
+
+## 逐項驗收（第五輪更新）
+
+| 驗收項 | 程式依據 | 新測試 | 結果 |
+| --- | --- | --- | --- |
+| 同一快照的摘要與下鑽使用一致來源版本且重讀不重複成本（涵蓋快取與指紋雙重淘汰邊界，不得無界累積） | `module_facts.py::ModuleFacts._FINGERPRINT_LIMIT`、`_statement_fingerprints`（`OrderedDict`）與 `_statement` 的 `move_to_end`／`popitem(last=False)` 淘汰 | `test_fingerprints_are_bounded_so_a_long_lived_instance_cannot_accumulate_them_without_limit`（新增）；既有 `test_eviction_boundary_rejects_a_drifted_re_read_instead_of_silently_mixing_versions`、`test_eviction_boundary_still_recovers_when_the_re_read_matches_the_original_fingerprint`（未改動，驗證指紋淘汰上限遠大於主快取時第四輪保護仍成立） | 通過。5000 次相異快照讀取後 `_statement_cache` 維持 32、`_statement_fingerprints` 維持 `_FINGERPRINT_LIMIT`（2048），不隨讀取次數線性成長；既有兩項淘汰邊界版本漂移測試不受影響，繼續通過（見下方「第五輪回歸」實跑 317 過） |
+| 新候選完成獨立審查與必要 CI並明列正式供應端及宿主注入尚缺的接線 | 同前四輪：`http.py:163` 仍未注入任何 `cost_statement_source` | 不適用（待 Codex 獨審與必要 CI；合併與母卡接回另記） | 待辦：新候選交 Codex 獨立審查，CI 結果由 candidate lifecycle 記錄 |
+
+## 第五輪回歸
+
+```sh
+PYTHONPATH=.:apps/api/src:tests/modules/analytics LONGHAO_DECISION_SQLITE_PATH=:memory: \
+  python3 -m pytest tests/modules/analytics/test_ux5_authoritative_cost_statement.py -q
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: \
+  python3 -m pytest tests/modules/analytics/ -q --tb=short
+LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytest qa/test_ux_v4_analytics.py -q --tb=short
+```
+
+- `tests/modules/analytics/test_ux5_authoritative_cost_statement.py`（本輪
+  新增 1 項、原 48 項擴為 49 項）：49 過、0 敗，退出 0，138.30 秒。
+- `tests/modules/analytics/` 全套（本輪新增 1 項、原 316 項擴為 317 項）：
+  317 過、0 敗，退出 0，327.28 秒。
+- `qa/test_ux_v4_analytics.py`：22 過、0 敗，退出 0，122.29 秒。
+
+**本輪未變動：** `domain.py`、`cost_statement_port.py`、
+`tests/e2e/ux4_uat/windows/run_windows.py` 均未再改動；`http.py` 宿主注入、
+正式 M14 供應端與正式政策核定仍是本卡保留缺件，此輪未重新驗證。
