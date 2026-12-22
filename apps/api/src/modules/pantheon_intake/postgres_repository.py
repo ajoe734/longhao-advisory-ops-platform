@@ -576,6 +576,13 @@ class PostgresPantheonRepository:
         redacted = {name: record[name] for name in (
             "purpose", "aggregate_id", "aggregate_version", "result", "reason_code",
         )}
+        actor_id = audit.actor_id
+        if outcome == "denied" and not db.execute(
+            "SELECT 1 FROM core.actor WHERE tenant_id=%s AND id=%s", (audit.tenant_id, actor_id),
+        ).fetchone():
+            # A refused member or unknown caller may have no core.actor row.
+            # Keep the denial and its actor ID instead of failing the request.
+            actor_id, redacted["unregistered_actor_id"] = None, actor_id
         db.execute(
             "INSERT INTO core.audit_event "
             "(tenant_id, id, actor_id, action, resource_type, resource_id, correlation_id, outcome, "
@@ -583,7 +590,7 @@ class PostgresPantheonRepository:
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'internal', %s, %s, %s)",
             (
                 # resource_id is required; list and denied requests have no aggregate.
-                audit.tenant_id, audit.id, audit.actor_id, audit.action, audit.aggregate_type,
+                audit.tenant_id, audit.id, actor_id, audit.action, audit.aggregate_type,
                 audit.aggregate_id or audit.id, audit.correlation_id, outcome, Jsonb(redacted), audit.recorded_at,
                 canonical_hash(record),
             ),
