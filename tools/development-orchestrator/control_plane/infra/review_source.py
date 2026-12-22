@@ -12,28 +12,79 @@ from control_plane.domain.task_records import task_is_dispatch_eligible_for_agen
 # A history-recovery commit re-saves another lane's lost work under a new
 # committer's LLM-Agent trailer. The trailer alone would then misattribute
 # that lane's own original draft to the recovering committer.
-_ORIGINAL_DRAFT_RE = re.compile(r"Original work by\s+(\S+)\s+on\s+\S+\s+at\s+[0-9a-f]{7,40}\b", re.I)
+_ORIGINAL_DRAFT_RE = re.compile(r"Original work by\s+(\S+)\s+on\s+\S+\s+at\s+([0-9a-f]{7,40})\b", re.I)
+
+# A receipt that explicitly disclaims implementation (merely reviewed the
+# requirement or a file, with no writing/modification) must not be read as
+# authorship evidence just because it happens to name a touched file.
+_NO_IMPLEMENTATION_RE = re.compile(r"僅查閱|未(?:曾)?(?:實作|修改|變更|撰寫)|not\s+implement|only\s+review", re.I)
+
+
+def _changed_paths(sha: str, root: Path) -> list[str]:
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-only", "-r", sha],
+            cwd=root, capture_output=True, text=True, timeout=5, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [path for path in result.stdout.split() if path]
+
+
+def _blob_at(sha: str, path: str, root: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "show", f"{sha}:{path}"],
+            cwd=root, capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _commit_exists(sha: str, root: Path) -> bool:
+    try:
+        return subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "-e", f"{sha}^{{commit}}"],
+            cwd=root, capture_output=True, timeout=5,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _verbatim_matches(current_sha: str, source_sha: str, changed_paths: list[str], root: Path) -> bool | None:
+    """True only if every path this commit changed held the exact same bytes
+    at the claimed original-draft commit, corroborating the restoration
+    claim against the actual saved content rather than trusting the claim's
+    own wording. None when that comparison cannot be verified."""
+    if not changed_paths:
+        return None
+    for path in changed_paths:
+        current = _blob_at(current_sha, path, root)
+        source = _blob_at(source_sha, path, root)
+        if current is None or source is None:
+            return None
+        if current != source:
+            return False
+    return True
 
 
 def _receipted_authors(task: dict[str, Any], sha: str, root: Path) -> set[str]:
-    """Agents whose own task receipt independently names a file this commit
-    actually touches. This is corroborated by the saved content itself, not
-    by any authorship claim in the restoring commit's own message, so it
-    catches misattribution regardless of how that message happens to phrase
-    or word the claim."""
+    """Agents whose own task receipt independently corroborates authorship of
+    this commit's actual changes, by filename or by the saved content itself.
+    This is corroborated by what was actually written, not by any claim in
+    the restoring commit's own message, so it catches misattribution
+    regardless of how that message happens to phrase or word the claim. A
+    receipt that explicitly disclaims implementation is never read as
+    authorship evidence just because it names a touched file."""
     outcomes = task.get("worker_outcomes")
     if not isinstance(outcomes, dict) or not outcomes:
         return set()
-    try:
-        changed = subprocess.run(
-            ["git", "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-only", "-r", sha],
-            cwd=root, capture_output=True, text=True, timeout=5, check=True,
-        ).stdout.split()
-    except (OSError, subprocess.SubprocessError):
+    changed = _changed_paths(sha, root)
+    if not changed:
         return set()
-    basenames = {Path(path).name for path in changed if path}
-    if not basenames:
-        return set()
+    basenames = {Path(path).name for path in changed}
+    contents = {content for path in changed if (content := (_blob_at(sha, path, root) or "").strip())}
     authors = set()
     for receipt in outcomes.values():
         if (not isinstance(receipt, dict) or receipt.get("role") != "owner"
@@ -41,7 +92,9 @@ def _receipted_authors(task: dict[str, Any], sha: str, root: Path) -> set[str]:
                 or receipt.get("outcome") not in ("progress", "advanced")):
             continue
         summary = str(receipt.get("summary") or "")
-        if summary and any(name in summary for name in basenames):
+        if not summary or _NO_IMPLEMENTATION_RE.search(summary):
+            continue
+        if any(name in summary for name in basenames) or any(content in summary for content in contents):
             authors.add(str(receipt.get("agent") or ""))
     return authors
 
@@ -105,30 +158,58 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
         tags = re.findall(r"^LLM-Agent:[ \t]*(.+?)\s*$", message, re.I | re.M)
         writers = {identity(tag.strip()) for tag in tags}
 
-        # Only a confirmed verbatim restoration is real implementation
-        # evidence of the named lane's authorship; an unresolved name or a
-        # restoration that was not verbatim is contradictory/unknown and must
-        # not expand or shrink eligibility beyond the existing writers above.
-        for paragraph in message.split("\n\n"):
-            draft_match = _ORIGINAL_DRAFT_RE.search(paragraph)
-            if not draft_match:
-                continue
-            if not re.search(r"\bverbatim\b", paragraph, re.I):
-                complete = False
-                continue
-            original_author = identity(draft_match.group(1))
-            if original_author is None:
-                complete = False
-            else:
-                writers.add(original_author)
-
+        # Receipts are corroborated by what this task's own owner actually
+        # wrote, independent of any claim in the restoring commit's message,
+        # so they are trusted regardless of how that message is worded.
+        changed_paths = _changed_paths(commits[0], root) if commits else []
+        receipted: set[str] = set()
         if commits:
             for name in _receipted_authors(task, commits[0], root):
                 resolved = identity(name)
                 if resolved is None:
                     complete = False
                 else:
-                    writers.add(resolved)
+                    receipted.add(resolved)
+        writers |= receipted
+
+        # Only a confirmed verbatim restoration is real implementation
+        # evidence of the named lane's authorship. An unresolved name, a
+        # restoration that was explicitly not verbatim, a claimed original
+        # commit that cannot be verified to exist, saved content that does
+        # not actually match that commit's bytes, or a claimed author who
+        # conflicts with a corroborated receipt is contradictory/unknown and
+        # must not expand eligibility beyond the writers already established
+        # above, even though it is still safe to add the claimed name for
+        # exclusion purposes.
+        for paragraph in message.split("\n\n"):
+            draft_match = _ORIGINAL_DRAFT_RE.search(paragraph)
+            if not draft_match:
+                continue
+            if not re.search(r"\bverbatim\b", paragraph, re.I) or re.search(r"\bnot\s+verbatim\b", paragraph, re.I):
+                complete = False
+                continue
+            original_author = identity(draft_match.group(1))
+            if original_author is None:
+                complete = False
+                continue
+            claimed_sha = draft_match.group(2)
+            if not _commit_exists(claimed_sha, root):
+                writers.add(original_author)
+                complete = False
+                continue
+            verified = _verbatim_matches(commits[0], claimed_sha, changed_paths, root) if commits else None
+            if verified is False:
+                complete = False
+                continue
+            if verified is None:
+                writers.add(original_author)
+                complete = False
+                continue
+            if receipted and original_author not in receipted:
+                writers.add(original_author)
+                complete = False
+                continue
+            writers.add(original_author)
 
         if target in writers:
             return False

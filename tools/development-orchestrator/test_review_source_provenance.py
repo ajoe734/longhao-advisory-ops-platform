@@ -130,14 +130,146 @@ class ReviewSourceProvenanceTests(unittest.TestCase):
     def test_verbatim_restoration_of_a_third_party_still_attributes_other_reviewer_independent(self):
         # The recovered content is attributed to the named author for
         # exclusion purposes, but a genuinely uninvolved reviewer still
-        # passes, since the recovering lane's writer identity is valid.
-        self.commit(
+        # passes, since the recovering lane's writer identity is valid and
+        # the restoration is independently verifiable: the claimed draft
+        # commit really exists and holds the exact bytes being restored.
+        draft_sha = self.commit_dangling("persistence.sql", "SELECT 1;\n", "Claude")
+        self.commit_staged(
             "wip(T): anchor\n\n"
-            f"Original work by Claude on x at {REAL_DRAFT_SHA}, archive X. Restored nine files verbatim.\n\n"
+            f"Original work by Claude on x at {draft_sha}, archive X. Restored one file verbatim.\n\n"
             "LLM-Agent: codex\n\nTask-ID: T"
         )
         task = self.task("Claude2")
         self.assertTrue(review_source._source_independent(task, "Claude2", self.root))
+        self.assertTrue(review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", root=self.root))
+        excluded = self.task("Claude")
+        self.assertFalse(review_source._source_independent(excluded, "Claude", self.root))
+
+    def test_unverifiable_original_draft_sha_is_not_expanded(self):
+        # The claimed original-draft commit does not exist in this repo at
+        # all (confirmed below), so the "verbatim" claim cannot be
+        # corroborated against real bytes. An unrelated, unlisted reviewer
+        # must not be admitted on the strength of an unverifiable claim alone.
+        exists = subprocess.run(
+            ["git", "cat-file", "-e", f"{REAL_DRAFT_SHA}^{{commit}}"], cwd=self.root, capture_output=True,
+        ).returncode == 0
+        self.assertFalse(exists)
+        self.commit_file(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n",
+            "wip(T): restore\n\n"
+            f"Original work by Claude on claude/t at {REAL_DRAFT_SHA}, archive X. Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        task = self.task("Claude2")
+        self.assertIsNone(review_source._source_independent(task, "Claude2", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", root=self.root))
+
+    def test_explicitly_non_verbatim_restoration_is_not_expanded_even_with_a_real_sha(self):
+        parent = self.git("rev-parse", "HEAD")
+        self.commit_file(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n",
+            "wip(T): restore\n\n"
+            f"Original work by Claude on claude/t at {parent}, archive X. Restored one file, not verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        task = self.task("Claude2")
+        self.assertIsNone(review_source._source_independent(task, "Claude2", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", root=self.root))
+
+    def commit_dangling(self, path, content, agent):
+        # A real, independently existing commit object (not on any branch)
+        # standing in for a lane's lost original work recovered from an
+        # archive outside this repo's reachable history.
+        (self.root / path).write_text(content)
+        self.git("add", path)
+        tree = self.git("write-tree")
+        base = self.git("rev-parse", "HEAD")
+        return self.git("commit-tree", tree, "-p", base, "-m", f"wip(T): anchor\n\nLLM-Agent: {agent}\n\nTask-ID: T")
+
+    def commit_staged(self, message):
+        self.git("commit", "-q", "-m", message)
+
+    def test_misattributed_restoration_is_cross_checked_against_the_true_authors_receipt(self):
+        # The message falsely names Codex2 as the original author of content
+        # that is independently verified (via a content-matching receipt) to
+        # be Claude's own work. The false claim must not clear Claude for
+        # self-review, and the conflicting evidence must not expand access
+        # to an unrelated, unlisted reviewer either.
+        draft_sha = self.commit_dangling(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n", "Claude")
+        self.commit_staged(
+            "wip(T): restore\n\n"
+            f"Original work by Codex2 on claude/t at {draft_sha}, archive X. Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        receipts = {"claude-1": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+            summary="已撰寫並實測 CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);",
+        )}
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertFalse(review_source._source_independent(task, "Claude", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude", root=self.root))
+
+        unrelated = self.task("Claude2", worker_outcomes=receipts)
+        self.assertIsNone(review_source._source_independent(unrelated, "Claude2", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(unrelated, "Claude2", root=self.root))
+
+    def test_restoration_claim_with_mismatched_content_is_not_expanded(self):
+        # The message correctly names Claude and references a real draft
+        # commit, but the file actually committed does not hold that draft's
+        # bytes. The "verbatim" claim is false, so it must not expand access.
+        draft_sha = self.commit_dangling(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n", "Claude")
+        (self.root / "persistence.sql").write_text("SELECT 1;\n")
+        self.git("add", "persistence.sql")
+        self.commit_staged(
+            "wip(T): restore\n\n"
+            f"Original work by Claude on claude/t at {draft_sha}, archive X. Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        task = self.task("Claude2", worker_outcomes=self._claude_persistence_receipt())
+        self.assertIsNone(review_source._source_independent(task, "Claude2", self.root))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", root=self.root))
+
+    def test_verbatim_restoration_with_matching_source_and_receipt_still_excludes_true_author(self):
+        # Control case: correctly-named author, a genuinely existing source
+        # commit, matching saved bytes, and a corroborating receipt. Claude
+        # is still rejected for their own restored work, while an unrelated
+        # reviewer is independently admitted.
+        draft_sha = self.commit_dangling(
+            "persistence.sql", "CREATE TABLE synthetic_example (id INTEGER PRIMARY KEY);\n", "Claude")
+        self.commit_staged(
+            "wip(T): restore\n\n"
+            f"Original work by Claude on claude/t at {draft_sha}, archive X. Restored one file verbatim.\n\n"
+            "LLM-Agent: Codex\n\nTask-ID: T"
+        )
+        task = self.task("Claude", worker_outcomes=self._claude_persistence_receipt())
+        self.assertFalse(review_source._source_independent(task, "Claude", self.root))
+        other = self.task("Claude2", worker_outcomes=self._claude_persistence_receipt())
+        self.assertTrue(review_source._source_independent(other, "Claude2", self.root))
+
+    def test_review_only_receipt_does_not_count_as_implementation_evidence(self):
+        # Claude only looked at persistence.sql (and says so explicitly); an
+        # ordinary Codex commit later touches the same file with no
+        # restoration claim at all. Merely having been assigned or having
+        # reviewed a file is not evidence of authorship.
+        self.commit_file("persistence.sql", "SELECT 1;\n", "wip(T): routine change\n\nLLM-Agent: Codex\n\nTask-ID: T")
+        receipts = {"claude-1": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+            summary="僅查閱 persistence.sql，未實作或修改任何檔案。",
+        )}
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertTrue(review_source._source_independent(task, "Claude", self.root))
+        self.assertTrue(review_source.task_is_dispatch_eligible_for_agent(task, "Claude", root=self.root))
+
+    def test_review_only_mention_without_the_filename_is_also_not_excluded(self):
+        self.commit_file("persistence.sql", "SELECT 1;\n", "wip(T): routine change\n\nLLM-Agent: Codex\n\nTask-ID: T")
+        receipts = {"claude-1": dict(
+            agent="Claude", role="owner", command="progress", outcome="progress", candidate_sha=None,
+            summary="僅查閱需求，未實作或修改任何檔案。",
+        )}
+        task = self.task("Claude", previous_owners=["Claude"], worker_outcomes=receipts)
+        self.assertTrue(review_source._source_independent(task, "Claude", self.root))
 
     def _claude_persistence_receipt(self):
         return {"claude-20261222T001947Z-0001": dict(
