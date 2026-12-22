@@ -237,6 +237,25 @@ class ModuleFacts:
         # unrelated snapshot -- bounded by `_SNAPSHOT_CACHE_LIMIT`.
         self._statement_lock = threading.Lock()
         self._statement_cache: OrderedDict[tuple[str, Period], CostStatement | None] = OrderedDict()
+        # `_statement_cache` only bounds the heavy `CostStatement` payloads
+        # (a statement's `costs` tuple can be arbitrarily large); evicting
+        # one is purely a performance cost -- an extra port read -- *unless*
+        # that re-read is allowed to silently disagree with the version
+        # already served for that exact snapshot. `_statement_fingerprints`
+        # closes that gap: it remembers only the tiny (version, recorded_at)
+        # pair every snapshot *first* resolved to, for as long as this
+        # instance lives, regardless of `_statement_cache` eviction. A later
+        # re-read (because the heavy entry was evicted) whose candidate
+        # disagrees with the remembered fingerprint is rejected -- treated
+        # as absent -- rather than served as if it were the same snapshot.
+        # Raising the LRU limit alone cannot close this: any fixed capacity
+        # still has an eviction boundary a long enough interleaving can
+        # reach; only remembering the fingerprint past eviction does. A
+        # candidate that never successfully resolves (every attempt raises,
+        # mismatches, or fails `matches`) never records a fingerprint, so a
+        # snapshot whose source only later starts answering can still
+        # recover.
+        self._statement_fingerprints: dict[tuple[str, Period], tuple[str, datetime]] = {}
         # SyntheticWorldCostStatementPort is the one source this card treats
         # as carrying a confirmed allocation policy, and only because a
         # caller chose to inject it explicitly for dev/test use. Any other
@@ -758,6 +777,19 @@ class ModuleFacts:
                 result = candidate if matches(candidate, tenant, period) else None
             except Exception:
                 result = None
+            if result is not None:
+                fingerprint = (result.version, result.recorded_at)
+                known = self._statement_fingerprints.get(snapshot)
+                if known is None:
+                    self._statement_fingerprints[snapshot] = fingerprint
+                elif known != fingerprint:
+                    # This snapshot's cache entry was evicted and a re-read
+                    # disagrees with the version/recorded_at already served
+                    # for it -- never silently mix the two within one
+                    # snapshot; keep the original fingerprint on record so a
+                    # later read that lines back up with it can still
+                    # succeed, but this one stays unknown.
+                    result = None
             self._statement_cache[snapshot] = result
             self._statement_cache.move_to_end(snapshot)
             while len(self._statement_cache) > self._SNAPSHOT_CACHE_LIMIT:

@@ -45,6 +45,21 @@ class CostStatementPort(Protocol):
     def read(self, tenant: str, period: Period) -> CostStatement | None: ...
 
 
+def _valid_version(version: Any) -> bool:
+    return isinstance(version, str) and bool(version.strip()) and len(version) <= MAX_VERSION_LENGTH
+
+
+def _overlong_evidence_version(version: Any) -> bool:
+    # A blank, whitespace-only or non-string `CostInput.evidence.version` is
+    # already rejected downstream, per cost line, by
+    # `service.py::period_costs`'s `_valid_revision` -- with its own,
+    # specific gap message. Duplicating that check here would instead reject
+    # the *entire* statement at this single gate, losing that more specific
+    # diagnosis. Length is the one thing `_valid_revision` does not bound, so
+    # this only adds the length check -- anything else is left to it.
+    return isinstance(version, str) and len(version) > MAX_VERSION_LENGTH
+
+
 def matches(statement: CostStatement | None, tenant: str, period: Period) -> bool:
     """The canonical completeness/isolation gate, applied to every port's result.
 
@@ -54,11 +69,20 @@ def matches(statement: CostStatement | None, tenant: str, period: Period) -> boo
     `recorded_at` later than the query's `as_of`. A `recorded_at` that
     cannot be compared to `as_of` (for example a naive datetime next to an
     aware one) is rejected rather than left to raise past this gate.
+
+    Also rejects a statement carrying any cost line whose
+    `CostInput.evidence.version` exceeds `MAX_VERSION_LENGTH` --
+    `_unit_cost` renders each cost line's evidence straight into
+    `records()`'s and `economy()`'s responses, so an overlong one would
+    otherwise clear this gate and only fail response validation downstream.
+    A blank or non-string evidence version is deliberately *not* rejected
+    here -- `service.py::period_costs` already rejects it, per cost line,
+    with a more specific gap than failing the whole statement would give.
     """
     if (not isinstance(statement, CostStatement) or statement.tenant != tenant
             or (statement.start, statement.end) != (period.start, period.end)
-            or not isinstance(statement.version, str) or not statement.version.strip()
-            or len(statement.version) > MAX_VERSION_LENGTH):
+            or not _valid_version(statement.version)
+            or any(_overlong_evidence_version(cost.evidence.version) for cost in statement.costs)):
         return False
     try:
         return statement.recorded_at <= period.as_of

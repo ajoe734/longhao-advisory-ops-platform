@@ -283,3 +283,87 @@ tests/modules/analytics/test_ux5_authoritative_cost_statement.py --tb=line`：
 runtime.store)` 不注入任何 `cost_statement_source`）的正式宿主接線、正式
 M14 供應端，以及正式分攤政策核定機制，三者仍是本卡明確保留、本輪同樣未
 處理、待後續卡片與母卡接線的缺口。
+
+## 第四輪：Codex 第三次獨審的兩項 finding
+
+Codex 第三次獨審 `codex-20261222T013646Z-fc573ea0`（PR #415，候選
+`f8ffb75b78c2cba0136de2a5a537b7b62311bbc8`，merge-base
+`1b59eb74f4571b19930fc34788bfdbc3e1c78ecf`）提出兩項 finding。finding 1
+與第二次獨審（`c4906a17`）finding 1 觸發條件相同（同一 `(tenant, period)`
+快照因快取淘汰而重讀，可能混入不同版本），屬同一缺陷連續第二輪退修；依
+`AI_COLLABORATION_GUIDE.md` §0.7，本輪先以下列最小重現與定位邊界，再由原
+owner 接續修復單元，不逕行重送原封不動的候選。
+
+| Finding | 舊候選缺陷 | 重現測試 | 修正 | 驗證結果 |
+| --- | --- | --- | --- | --- |
+| 1 | `module_facts.py:218` 的 `_SNAPSHOT_CACHE_LIMIT = 32` 讓 `_statement_cache` 這個只記「最近 32 個快照」的 LRU 同時扮演「版本核對依據」：一旦某快照的重量級條目被淘汰，`_statement`（舊版 :757 附近的 `candidate = self.cost_statement_source.read(...)`）重讀 port 時沒有任何既定版本可比對，交錯查詢其他快照足以把它擠出快取，之後重讀可能拿到不同版本而被當成同一快照的結果。只調高上限數字無法根本解決——任何固定容量都有可達到的淘汰邊界，Codex 在兩輪 reopen 都以「交錯 32 個以上其他快照後回頭重讀」的手法重現 | `test_eviction_boundary_rejects_a_drifted_re_read_instead_of_silently_mixing_versions`（新增，以 `AlternatingPort(v1, v2)` 先建立 `PERIOD` 快照得 `v1`，再交錯 `_SNAPSHOT_CACHE_LIMIT + 4` 個不相干的其他快照淘汰它，重讀同一 `PERIOD` 時 port 已改答 `v2`）、`test_eviction_boundary_still_recovers_when_the_re_read_matches_the_original_fingerprint`（新增，確認淘汰本身不會永久封鎖一個答案穩定的來源，只有「與先前已解析版本不符」才會被拒） | `ModuleFacts.__init__`（module_facts.py:258）新增 `self._statement_fingerprints: dict[(tenant, period), (version, recorded_at)]`，與 `_statement_cache` 分離、不隨其 LRU 淘汰。`_statement`（module_facts.py:755，核對與寫入在 :780-791）在候選通過 `matches` 之後，若該快照尚無記錄（`known = self._statement_fingerprints.get(snapshot)` 於 :782 為 `None`）即存入其 (版本, 入帳時間) 作為指紋（:784）；若已有記錄但新候選的指紋不符（:785-791），則本次結果改為 `None`（維持未知），不覆寫原記錄。指紋只在候選「成功解析」（非 `None`）時才寫入，來源持續失敗的快照不會被誤鎖，之後成功時仍可正常建立第一個指紋。`_statement_cache` 的 LRU 上限（32）維持不變，只負責界限住 `CostStatement` 本體（`costs` 清單可任意大）的記憶體，不再是唯一的版本核對依據 | 以 `git show HEAD:<path>` 將 `module_facts.py`、`cost_statement_port.py` 兩檔還原到候選 `f8ffb75b`（修正前）內容、測試檔維持本輪新增版本，執行同一條 `pytest` 指令（見下）：46 項中 5 敗、41 過，退出 1，其中 `test_eviction_boundary_rejects_a_drifted_re_read_instead_of_silently_mixing_versions` 得 `AssertionError: assert 'v2' == 'm13-fulfillment-v1'`（`records()` 的下鑽直接吐出了被淘汰重讀出的 `v2`，而非先前已確立的 `v1` 或維持未知），與 Codex 重現描述的「混版」行為一致。還原回修正版後同一指令 46 過、0 敗、退出 0，100.39 秒（還原前 102.31 秒）|
+| 2 | `cost_statement_port.py:58-62` 的 `matches` 只檢查 `statement.version` 的長度，未檢查每筆 `CostInput.evidence.version`；`module_facts.py::_unit_cost`（:841 的 `members[chain][invoice.customer_id] = Evidence(..., version)` 及 :847 的 `refs = tuple(members[chain].values()) + tuple(c.evidence for c, split in splits if chain in split)`）把每筆成本的 `evidence.version` 原樣吐進 `records()` 的 `sources[*].version` 與 `economy()` 的分攤證據，可能超過 `api/openapi.yaml` `AnalyticsSource.version` 的 `maxLength: 160`，只在回應 schema 驗證階段才失敗 | `test_matches_bounds_the_length_of_a_cost_evidence_version`（新增，160/161 字元邊界）、`test_matches_leaves_a_blank_or_non_string_cost_evidence_version_to_period_costs`（新增，確認空白／全空白／`None`／非字串版本仍通過 `matches`）、`test_overlong_cost_evidence_version_never_reaches_records_or_economy_responses`（新增，確認 `view`／`records`／`economy` 三入口都不會吐出超長的成本證據版本） | `cost_statement_port.py` 新增 `_overlong_evidence_version(version)` 輔助函式（僅 `isinstance`／長度核對，不含空白檢查），`matches` 除原本檢查 `statement.version`（沿用既有 `_valid_version`，含空白檢查）外，新增 `any(_overlong_evidence_version(cost.evidence.version) for cost in statement.costs)` 一併拒絕，但刻意不在此核對逐筆證據版本是否空白或非字串——理由見下方「本輪自我更正」 | 以 `git show HEAD:<path>` 將兩檔還原到候選 `f8ffb75b`（修正前）內容、測試檔維持本輪最終版本，執行同一條 `pytest` 指令（見下）：48 項中 3 敗、45 過，退出 1，161 字元案例 `assert True is False`、端對端案例 `assert 'explicit-port-v1' == 'm13-fulfillment-v1'`，顯示超長證據版本仍被接受並外洩。還原回修正版後同樣全數通過 |
+
+**本輪自我更正（finding 2 的第一版修正曾造成回歸，已在送審前攔截修正）：**
+第一版修正曾讓 `matches` 以與 `statement.version` 相同的 `_valid_version`（含空白、非字串核對）核對每筆 `CostInput.evidence.version`，執行既有完整
+`tests/modules/analytics/` 套件時發現造成 1 項回歸失敗：
+`test_ux5_cost_source_evidence.py::test_http_evidence_recovery_permissions_and_tenant_isolation`
+第 179 行 `assert GAP in economy["gaps"] ...` 得到
+`AssertionError`——該測試在第 159 行刻意把 `LABOR.evidence.version` 改成空字串，
+目的是驗證 `service.py::period_costs`（:95，`_valid_revision` 核對）對單筆成本
+缺少有效來源證據時，回傳**該特定缺口**（`GAP = "成本紀錄缺少截止前有效來源
+證據，無法分攤。"`），而非讓整張清冊直接不可用。第一版修正在 `matches` 這個
+「整張清冊通過或拒絕」的單一關卡就把空白版本的候選整個拒收，`_statement`
+因此回傳 `None`，`_ledger` 改落入 `statement` 不存在時的
+`M14_LEDGER_GAP`（"尚缺同期間成本及有效服務戶清冊。"），蓋掉了
+`period_costs` 原本更精確的診斷，造成既有測試斷言不符。改為新增專一的
+`_overlong_evidence_version`，只在 `matches` 核對長度，空白／非字串一律留給
+`period_costs` 以既有機制處理，重跑同一回歸套件後 1 項回歸消失、其餘不受
+影響（見下方「本輪額外回歸」）。
+
+還原指令與結果（`git show HEAD:apps/api/src/modules/analytics/{cost_statement_port,module_facts}.py`
+覆寫兩檔內容，測試檔維持本輪最終版本，未對 git 歷史做任何破壞性改寫，還原後
+立即以相同內容覆寫回修正版）：
+
+```sh
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1 \
+  python3 -B -m pytest -p no:cacheprovider -q -ra --tb=short \
+  tests/modules/analytics/test_ux5_authoritative_cost_statement.py
+```
+
+測試檔本輪新增 9 項，原 39 項擴為 48 項。還原（舊候選 `f8ffb75b`）：
+48 項中 3 敗、45 過，退出 1，104.41 秒。修正版：48 過、0 敗，退出 0，
+100-105 秒區間（兩次實跑分別為 100.39 秒、104.97 秒）。
+
+## 逐項驗收（第四輪更新）
+
+| 驗收項 | 程式依據 | 新測試 | 結果 |
+| --- | --- | --- | --- |
+| 同一快照的摘要與下鑽使用一致來源版本且重讀不重複成本（涵蓋快取淘汰邊界） | `module_facts.py::ModuleFacts._statement_fingerprints` 與 `_statement` 的指紋核對（不受 `_statement_cache` LRU 淘汰影響） | `test_eviction_boundary_rejects_a_drifted_re_read_instead_of_silently_mixing_versions`、`test_eviction_boundary_still_recovers_when_the_re_read_matches_the_original_fingerprint` | 通過。交錯淘汰後重讀若與先前已解析版本不符，維持未知（回落 `m13-fulfillment-v1`），不會混入新版本；來源穩定時淘汰後仍可正常重讀同一版本 |
+| 租戶及期間及截至時間及版本不符均拒絕採計並保持成本與淨貢獻未知（涵蓋成本憑據版本長度） | `cost_statement_port.py::matches` 的 `_overlong_evidence_version` 核對每筆 `CostInput.evidence.version` 長度，空白／非字串留給 `service.py::period_costs` | `test_matches_bounds_the_length_of_a_cost_evidence_version`、`test_matches_leaves_a_blank_or_non_string_cost_evidence_version_to_period_costs`、`test_overlong_cost_evidence_version_never_reaches_records_or_economy_responses` | 通過。160 字元成本證據版本可採計，161 字元一律拒絕且不經任一入口外洩；空白／全空白／`None`／非字串版本仍通過 `matches`，改由 `period_costs` 以既有精確缺口處理，既有 `test_ux5_cost_source_evidence.py` 整套不受影響 |
+| 新候選完成獨立審查與必要 CI並明列正式供應端及宿主注入尚缺的接線 | 同前三輪：`http.py:163` 仍未注入任何 `cost_statement_source` | 不適用（待 Codex 獨審與必要 CI；合併與母卡接回另記） | 待辦：新候選交 Codex 獨立審查，CI 結果由 candidate lifecycle 記錄 |
+
+## 第四輪額外回歸（修正版）
+
+```sh
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1 \
+  python3 -B -m pytest -p no:cacheprovider -q -ra --tb=short tests/modules/analytics/
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1 \
+  python3 -B -m pytest -p no:cacheprovider -q -ra --tb=short qa/test_ux_v4_analytics.py
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1 \
+  python3 -B -m pytest -p no:cacheprovider -q -ra --tb=short qa/test_ux_v4_uat.py tests/e2e/ux5_uat/test_analytics.py
+PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q -ra --tb=short tests/e2e/ux4_uat
+```
+
+- `tests/modules/analytics/`（含本輪新增與更新的 48 項）316 過、0 敗、
+  退出 0，413.70 秒——包含先前因 finding 2 第一版修正而回歸失敗的
+  `test_ux5_cost_source_evidence.py::test_http_evidence_recovery_permissions_and_tenant_isolation`，
+  確認已隨上述自我更正一併消除，無其餘回歸。
+- `qa/test_ux_v4_analytics.py`（含三鏈測試兩個參數化案例）22 過、0 敗，
+  退出 0，169.87–180.96 秒（兩次實跑）。
+- `qa/test_ux_v4_uat.py tests/e2e/ux5_uat/test_analytics.py` 55 過、0 敗，
+  退出 0，109.67 秒。
+- 離線 e2e `tests/e2e/ux4_uat`（第三輪 `run_windows.py` monkeypatch 涵蓋）
+  42 過（77 subtests）、0 敗，退出 0，252.35–264.72 秒（兩次實跑）。
+
+**本輪未變動：** `domain.py`、`tests/e2e/ux4_uat/windows/run_windows.py`
+均未再改動。`README.md` 已同步更新敘述（快照指紋不隨 LRU 淘汰消失、成本
+憑據版本長度與頂層版本套用同一條規則，空白／非字串憑據版本仍留給
+`period_costs` 處理）。`http.py:163` 正式宿主接線、正式
+M14 供應端與正式分攤政策核定機制，三者仍是本卡明確保留、待後續卡片與
+母卡接線的缺口，本輪未處理。

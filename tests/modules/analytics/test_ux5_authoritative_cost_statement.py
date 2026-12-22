@@ -52,12 +52,31 @@ further findings:
    exceeded `AnalyticsSource.version`'s schema `maxLength` (160, the
    strictest field this value is ever rendered into) could pass the gate
    and later fail response validation at the drill-down entry point.
+
+Round 4 (reopened again on candidate f8ffb75b) adds permanent coverage for
+two further findings:
+
+9. Round 3's fix bounded `_statement_cache` with an LRU so the shared,
+   process-lifetime `ModuleFacts` instance (`http.py:163`) could not
+   accumulate unbounded `CostStatement` payloads -- but eviction itself
+   became a new hole: once a resolved snapshot's entry aged out, re-reading
+   it called the port again with no record of the version already served,
+   so a port whose answer had since changed could silently serve a
+   different version for what callers still treat as the same snapshot.
+   Raising the limit only moves the boundary; it does not remove it.
+10. `matches` bounded the top-level `statement.version` but not any cost
+    line's `CostInput.evidence.version`, which `_unit_cost` renders straight
+    into `records()`'s and `economy()`'s responses the same way the
+    top-level version reaches `view()`'s summary -- an overlong evidence
+    version could pass the gate and only fail response validation
+    downstream.
 """
 from __future__ import annotations
 
 import threading
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -67,7 +86,7 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError
 from modules.analytics.cost_statement_port import MAX_VERSION_LENGTH, SyntheticWorldCostStatementPort, matches
-from modules.analytics.domain import CostStatement, Period
+from modules.analytics.domain import CostInput, CostStatement, Evidence, Period
 from modules.analytics.improvement_handoff import ImprovementHandoff
 from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
@@ -95,6 +114,12 @@ def bare_statement(**changes):
     """
     base = CostStatement(TENANT, PERIOD.start, PERIOD.end, CUTOFF, "explicit-port-v1", frozenset(), ())
     return replace(base, **changes)
+
+
+def cost_input(version):
+    """A minimal `CostInput` whose only interesting field is its evidence version."""
+    evidence = Evidence("M14", "cost_input", "line-1", CUTOFF, version)
+    return CostInput("line-1", CUTOFF, "ai_model", Decimal("1"), "TWD", (("guided_member", 1),), evidence)
 
 
 class FakePort:
@@ -245,6 +270,59 @@ def test_overlong_version_never_reaches_view_records_or_economy_responses():
     """
     runtime, world = bootstrap()
     overlong = bare_statement(version="v" * (MAX_VERSION_LENGTH + 1))
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=FakePort(overlong))
+    service = AnalyticsService(facts, facts, clock=lambda: CUTOFF)
+    overview = index(service.view(FINANCE, *ARGS))[METRIC]
+    detail = service.records(FINANCE, METRIC, *ARGS, None, 0, 20)
+    economics = facts.economy(TENANT, PERIOD)
+    assert overview["source_version"] == detail["source_version"] == "m13-fulfillment-v1"
+    assert overview["gaps"] == detail["gaps"] == [M13_GAP]
+    assert economics.gaps == (M14_LEDGER_GAP,)
+
+
+# -- Round 4, finding 2: `matches` also bounds the *length* of every cost
+# line's evidence version --
+#
+# `_unit_cost` renders each `CostInput.evidence` straight into `records()`'s
+# and `economy()`'s responses the same way the top-level `version` reaches
+# `view()`'s summary. `matches` bounded the former's length but not the
+# latter's, so a cost line with an overlong evidence version could clear the
+# gate and only fail `AnalyticsSource.version`'s schema `maxLength`
+# downstream. Rejecting a *blank or non-string* evidence version at this
+# same gate was tried first and reverted: `service.py::period_costs`'s
+# `_valid_revision` already rejects that, per cost line, with its own
+# specific gap ("成本紀錄缺少截止前有效來源證據，無法分攤。"); rejecting the
+# whole statement at `matches` instead replaced that specific diagnosis with
+# a blanket "no statement at all" result and broke
+# `test_ux5_cost_source_evidence.py::test_http_evidence_recovery_permissions_and_tenant_isolation`,
+# which depends on exactly that specific gap surfacing. Length is the one
+# thing `_valid_revision` does not bound, so only length is added here.
+
+@pytest.mark.parametrize("version, ok", [
+    ("v" * MAX_VERSION_LENGTH, True),
+    ("v" * (MAX_VERSION_LENGTH + 1), False),
+])
+def test_matches_bounds_the_length_of_a_cost_evidence_version(version, ok):
+    statement = replace(bare_statement(), costs=(cost_input(version),))
+    assert matches(statement, TENANT, PERIOD) is ok
+
+
+@pytest.mark.parametrize("version", ["", "   ", None, 123])
+def test_matches_leaves_a_blank_or_non_string_cost_evidence_version_to_period_costs(version):
+    """A blank/whitespace/non-string per-cost evidence version still clears
+    this gate -- `period_costs` rejects it later with its own specific gap,
+    not a blanket "no statement" result (see the module note above).
+    """
+    statement = replace(bare_statement(), costs=(cost_input(version),))
+    assert matches(statement, TENANT, PERIOD) is True
+
+
+def test_overlong_cost_evidence_version_never_reaches_records_or_economy_responses():
+    """An overlong `CostInput.evidence.version` must not reach any read entry
+    point, even though the statement's own top-level version is valid.
+    """
+    runtime, world = bootstrap()
+    overlong = replace(bare_statement(), costs=(cost_input("v" * (MAX_VERSION_LENGTH + 1)),))
     facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=FakePort(overlong))
     service = AnalyticsService(facts, facts, clock=lambda: CUTOFF)
     overview = index(service.view(FINANCE, *ARGS))[METRIC]
@@ -411,6 +489,65 @@ def test_old_snapshots_are_evicted_so_the_cache_does_not_grow_without_bound():
     # evict the first one from a bounded cache, forcing a fresh read.
     facts._statement(TENANT, first_period)
     assert port.calls == limit + 5 + 1
+
+
+# -- Round 4, finding 1: the LRU's eviction boundary must not mix versions --
+#
+# Round 3's bound (above) fixed unbounded growth but opened a new hole:
+# evicting a resolved snapshot's heavy entry, then re-reading it, called the
+# port again with nothing to check the new candidate against -- a port whose
+# answer drifted could silently serve a different version for what callers
+# still treat as the same snapshot. Raising `_SNAPSHOT_CACHE_LIMIT` does not
+# fix this: a long enough interleaving reaches any fixed capacity's boundary.
+
+def _evict(facts, limit, period_days=2030):
+    """Resolve `limit + 4` other snapshots -- enough to evict any one entry
+    from a cache bounded at `limit` (mirrors the margin used above)."""
+    for offset in range(1, limit + 5):
+        start = date(period_days, 1, 1) + timedelta(days=offset)
+        other = Period.parse(start.isoformat(), (start + timedelta(days=1)).isoformat(), None, CUTOFF)
+        facts._statement(TENANT, other)
+
+
+def test_eviction_boundary_rejects_a_drifted_re_read_instead_of_silently_mixing_versions():
+    v1 = bare_statement(version="v1")
+    v2 = bare_statement(version="v2")
+    runtime, world = bootstrap()
+    port = AlternatingPort(v1, v2)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    limit = facts._SNAPSHOT_CACHE_LIMIT
+    service = AnalyticsService(facts, facts, clock=lambda: CUTOFF)
+    overview = index(service.view(FINANCE, *ARGS))[METRIC]
+    assert overview["source_version"] == "v1"
+    # The other snapshots' candidates never match PERIOD's bounds, so they
+    # resolve to None and never record a fingerprint of their own -- only
+    # PERIOD's heavy cache entry is what gets evicted here.
+    _evict(facts, limit)
+    # The evicted snapshot is re-read; the port now answers "v2" for it.
+    # Silently serving "v2" here -- as the pre-fix cache did -- would mean
+    # the same (tenant, period) snapshot disagreed with its own first
+    # answer. The fingerprint recorded on the first read rejects it instead.
+    again = service.records(FINANCE, METRIC, *ARGS, None, 0, 20)
+    assert again["source_version"] == "m13-fulfillment-v1"
+    assert again["gaps"] == [M13_GAP]
+    assert facts._statement(TENANT, PERIOD) is None
+
+
+def test_eviction_boundary_still_recovers_when_the_re_read_matches_the_original_fingerprint():
+    """Eviction alone must not permanently poison a snapshot: a port whose
+    answer is genuinely stable keeps working after its heavy entry ages out.
+    """
+    stable = bare_statement(version="stable-v1")
+    runtime, world = bootstrap()
+    port = FakePort(stable)
+    facts = ModuleFacts(lambda: world, runtime.store, cost_statement_source=port)
+    limit = facts._SNAPSHOT_CACHE_LIMIT
+    first = facts._statement(TENANT, PERIOD)
+    assert first is not None and first.version == "stable-v1"
+    _evict(facts, limit)
+    again = facts._statement(TENANT, PERIOD)
+    assert again is not None and again.version == "stable-v1"
+    assert port.calls == 1 + (limit + 4) + 1
 
 
 # -- Finding 4: a matching statement with no M14 world binding stays absent, not None --
