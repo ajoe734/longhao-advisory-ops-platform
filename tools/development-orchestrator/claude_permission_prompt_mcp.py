@@ -13,7 +13,7 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
-from approval_queue import create_approval, wait_for_decision
+from approval_queue import ApprovalConflict, create_approval, wait_for_decision
 from common import load_config, write_activity_log
 from permission_broker import evaluate_tool_request
 
@@ -111,10 +111,22 @@ def approval_context() -> dict[str, Any]:
 
 
 def handle_tool_call(config: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
-    tool_name = args.get("tool_name") or args.get("toolName")
-    tool_input = args.get("input") or args.get("tool_input") or args.get("toolInput") or {}
-    decision = evaluate_tool_request(str(tool_name or ""), tool_input, config)
+    invocation = os.environ.get("ORCH_MCP_APPROVAL")
     context = approval_context()
+    if not isinstance(args, dict) or (invocation and (
+        invocation == "unavailable" or not context["worker_run_id"]
+        or not isinstance(args.get("input"), dict)
+        or not isinstance(args.get("tool_name"), str) or not args["tool_name"].strip()
+    )):
+        return text_result({"behavior": "deny", "message": "Missing approval prompt context."})
+    tool_name = args.get("tool_name") or args.get("toolName")
+    tool_input = args["input"] if invocation else (args.get("input") or args.get("tool_input") or args.get("toolInput") or {})
+    tool_use_id = args.get("tool_use_id", args.get("toolUseId"))
+    if (tool_use_id is not None and (not isinstance(tool_use_id, str) or not tool_use_id.strip())) or (
+        "toolUseId" in args and args["toolUseId"] != tool_use_id
+    ):
+        return text_result({"behavior": "deny", "message": "Invalid tool use ID."})
+    decision = evaluate_tool_request(str(tool_name or ""), tool_input, config)
 
     timeout = float(
         config.get("providers", {})
@@ -125,7 +137,9 @@ def handle_tool_call(config: dict[str, Any], args: dict[str, Any]) -> dict[str, 
     expires_at = (
         datetime.now(timezone.utc) + timedelta(seconds=timeout)
     ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    if decision["decision"] == "allow":
+    # An explicit ask from the CLI must not be weakened by a second classifier
+    # running in the MCP server's (potentially different) working directory.
+    if decision["decision"] == "allow" and not invocation:
         write_activity_log(
             config,
             {
@@ -153,20 +167,21 @@ def handle_tool_call(config: dict[str, Any], args: dict[str, Any]) -> dict[str, 
         )
         return text_result({"behavior": "deny", "message": decision["reason"]})
 
-    approval = create_approval(
-        config,
-        {
+    try:
+        approval = create_approval(config, {
+            **context,
             "provider": "claude",
-            "task_id": context.get("task_id"),
-            "worker_run_id": context.get("worker_run_id"),
             "session_id": os.environ.get("ORCH_SESSION_ID"),
+            "tool_use_id": tool_use_id,
+            "mcp_invocation": invocation,
             "tool_name": tool_name,
             "tool_input": tool_input,
-            "risk_class": decision["risk_class"],
+            "risk_class": decision["risk_class"] if decision["decision"] == "defer" else "needs_review",
             "suggested_rule": decision.get("suggested_rule"),
             "expires_at": expires_at,
-        },
-    )
+        })
+    except ApprovalConflict as exc:
+        return text_result({"behavior": "deny", "message": str(exc)})
     resolved = wait_for_decision(config, approval["approval_id"], timeout_seconds=timeout)
     if resolved.get("decision") == "allow":
         return text_result({"behavior": "allow", "updatedInput": tool_input})
@@ -225,6 +240,7 @@ def main() -> int:
                                     "properties": {
                                         "tool_name": {"type": "string"},
                                         "input": {"type": "object"},
+                                        "tool_use_id": {"type": "string"},
                                     },
                                     "required": ["tool_name", "input"],
                                 },
