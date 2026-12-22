@@ -513,3 +513,44 @@ LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytest qa/test_ux_v4_analytics.
 **本輪未變動：** `domain.py`、`cost_statement_port.py`、
 `tests/e2e/ux4_uat/windows/run_windows.py` 均未再改動；`http.py` 宿主注入、
 正式 M14 供應端與正式政策核定仍是本卡保留缺件，此輪未重新驗證。
+
+## 第七輪：Claude2 獨審的一項 finding（第六輪自身修正引入的新缺陷）
+
+候選 `dbded66998f2640e810d6cc9abd3e9358c2d0f30`（PR #415，merge-base
+`1b59eb74f4571b19930fc34788bfdbc3e1c78ecf`）獨審，reviewer 已自行重跑確認
+（`test_ux5_authoritative_cost_statement.py` 51 過、`tests/modules/analytics/`
+全套 319 過、`qa/test_ux_v4_analytics.py` 22 過，均 0 敗，與本檔前段所載一致），
+但退回一項新 finding：第六輪自身加入的 `_evicted_fingerprints` Bloom filter
+本身無上限的累積，不是前五輪已計次缺陷的重現，而是第六輪修正自身引入的新
+缺陷。
+
+| Finding | 舊候選缺陷 | 重現 | 修正 | 驗證結果 |
+| --- | --- | --- | --- | --- |
+| 1 | `module_facts.py:56-64`（候選 `dbded669`）的 `_evicted_fingerprints` 是固定大小（2^20 bit、4 雜湊）的 Bloom filter，位元只會被 `_mark_fingerprint_evicted` 設定、從未清除；`_FINGERPRINT_LIMIT=2048` 使長駐 `http.py:163` 的單一 `ModuleFacts` 實例在累積成功解析數超過 2048 後，幾乎每多一次成功解析就多一次淘汰（一次 insert 觸發一次 evict），而 README 已認定「多數請求省略 `as_of` 時以目前時刻為值，幾乎每筆請求都是獨一無二的快照」，故淘汰數與長期請求量近乎線性成長。偽陽性率隨累積淘汰數無界上升，不是第六輪程式註解與 commit message 宣稱的「極少數真正全新的快照、偶發」；累積淘汰約 48 萬次後對「從未被此實例解析過的全新快照」誤判率即過半，約 160 萬次後逼近百分之百，屆時 `_statement` 對幾乎所有快照（不分是否曾經解析過）一律回傳 `None`，範圍遠大於已聲明的「指紋被淘汰的那個快照不再復原」 | reviewer 附帶的最小重現（直接呼叫正式 `_snapshot_filter_bits`，非 mock、非重寫雜湊邏輯，對累積淘汰數 50000～2000000 區間逐一量測對全新快照的偽陽性率）：50000→0.0015、100000→0.0085、200000→0.091、300000→0.2225、481000→0.514、600000→0.661、800000→0.829、1000000→0.921、1300000→0.9785、1600000→0.993、2000000→0.9975。另以 `git stash push --keep-index -- apps/api/src/modules/analytics/module_facts.py` 暫存本輪修正、測試檔維持本輪新增版本，於候選 `dbded669`（修正前）內容下執行 `pytest -k evicted_fingerprint_filter`：收集階段即 `ImportError: cannot import name '_EVICTED_FILTER_FALSE_POSITIVE_CEILING'`（修正前的模組沒有此常數），退出 1；同一重現腳本（以 481000 次 `mark` 模擬累積淘汰）印出 `fp-rate at 481000 marks: 0.514`，與 reviewer 實測一致。`git stash pop` 還原，未對 git 歷史做任何破壞性改寫 | `module_facts.py` 新增 `_EVICTED_FILTER_FALSE_POSITIVE_CEILING = 0.001` 與 `_EVICTED_FILTER_RESET_AFTER`（依標準 Bloom filter 偽陽性率公式 `p = (1 - e^(-kn/m))^k` 對固定上限反解 `n` 所得，約 51329）。`_mark_fingerprint_evicted` 在每次標記前檢查：若自上次清空以來的標記數（新增的 `self._evicted_fingerprint_count`）已達 `_EVICTED_FILTER_RESET_AFTER`，即整體清空 `_evicted_fingerprints` 位元陣列並歸零計數，再標記本次淘汰，使偽陽性率在此實例整個生命週期內都維持在上限之下，不隨累積淘汰次數無界上升。此設計選擇 reviewer 列出的三個方向之一（filter 定期 reset，接受版本漂移窗口在 reset 後短暫重開），理由：reset 只影響淘汰已久、要再經過又一輪上限次數其他快照解析才會被下一次清空波及的快照，而未加管理的飽和會波及當下幾乎所有快照（含全新、從未解析過的），範圍遠大於前者。`README.md` 同步更正第六輪「只會讓系統更保守」「極少數真正全新的快照被誤判」的不準確敘述，改為揭露飽和量級與 reset 後的範圍 | 還原前以上述重現確認退修存在（見前欄，收集階段 `ImportError`，`fp-rate at 481000 marks: 0.514`）。還原回修正版後：同一 `pytest -k evicted_fingerprint_filter` 2 過、0 敗，退出 0，4.65 秒；直接呼叫修正後的 `_mark_fingerprint_evicted`／`_fingerprint_possibly_evicted`（非 mock）以 50000～5000000 次標記覆驗，偽陽性率全數落在 0～0.001 區間、`_evicted_fingerprint_count` 全數 ≤ 51329，不再隨累積淘汰數上升 |
+
+## 逐項驗收（第七輪更新）
+
+| 驗收項 | 程式依據 | 新測試 | 結果 |
+| --- | --- | --- | --- |
+| 同一快照的摘要與下鑽使用一致來源版本且重讀不重複成本（涵蓋 Bloom filter 自身無上限累積導致的飽和） | `module_facts.py::_EVICTED_FILTER_RESET_AFTER`、`_EVICTED_FILTER_FALSE_POSITIVE_CEILING`、`ModuleFacts._evicted_fingerprint_count` 與 `_mark_fingerprint_evicted` 的清空判定 | `test_evicted_fingerprint_filter_stays_bounded_across_many_more_evictions_than_one_reset_cycle`（新增，直接驅動真正的 `_mark_fingerprint_evicted`／`_fingerprint_possibly_evicted` 通過數倍 `_EVICTED_FILTER_RESET_AFTER` 次標記，驗證偽陽性率不隨累積量無界上升）、`test_evicted_fingerprint_filter_reset_forgets_old_marks_not_just_new_ones`（新增，記錄並驗證「清空會連同遺忘淘汰已久的舊標記」此刻意取捨） | 通過。累積淘汰數遠超第六輪候選出現顯著偽陽性所需量級（50 餘萬次）時，偽陽性率仍維持在設定上限（0.1%）附近，不再趨近 100%；既有第六輪兩項測試（僅觸發約 2058 次淘汰，遠低於 reset 門檻）不受影響，繼續通過 |
+| 新候選完成獨立審查與必要 CI並明列正式供應端及宿主注入尚缺的接線 | 同前六輪：`http.py:163` 仍未注入任何 `cost_statement_source` | 不適用（待 reviewer 獨立審查與必要 CI；合併與母卡接回另記） | 待辦：新候選交 reviewer 獨立審查，CI 結果由 candidate lifecycle 記錄 |
+
+## 第七輪回歸
+
+```sh
+PYTHONPATH=.:apps/api/src:tests/modules/analytics LONGHAO_DECISION_SQLITE_PATH=:memory: \
+  python3 -m pytest tests/modules/analytics/test_ux5_authoritative_cost_statement.py -q
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: \
+  python3 -m pytest tests/modules/analytics/ -q --tb=short
+LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytest qa/test_ux_v4_analytics.py -q --tb=short
+```
+
+- `tests/modules/analytics/test_ux5_authoritative_cost_statement.py`（本輪
+  新增 2 項、原 51 項擴為 53 項）：53 過、0 敗，退出 0，113.90 秒。
+- `tests/modules/analytics/` 全套（本輪新增 2 項、原 319 項擴為 321 項）：
+  321 過、0 敗，退出 0，308.28 秒。
+- `qa/test_ux_v4_analytics.py`：22 過、0 敗，退出 0，109.85 秒。
+
+**本輪未變動：** `domain.py`、`cost_statement_port.py`、
+`tests/e2e/ux4_uat/windows/run_windows.py` 均未再改動；`http.py` 宿主注入、
+正式 M14 供應端與正式政策核定仍是本卡保留缺件，此輪未重新驗證。

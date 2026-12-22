@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 from collections import OrderedDict, defaultdict
 from dataclasses import replace
@@ -59,6 +60,32 @@ _UNSET = object()
 # a bounded-memory, no-false-negative structure rather than another dict.
 _EVICTED_FILTER_BITS = 1 << 20
 _EVICTED_FILTER_HASHES = 4
+
+# A Bloom filter's bits are only ever set, never cleared, so its
+# false-positive rate is a function of how many keys have been marked into
+# it *since it was last empty* -- unbounded for a process-lifetime instance
+# that keeps marking into the same array forever. Past some cumulative mark
+# count that rate stops being a rare nuisance and starts flagging most
+# snapshots -- including ones this instance never resolved -- as "maybe
+# evicted", permanently withholding cost for them (see README.md for the
+# measured magnitude: >50% past roughly half a million marks, >90% past a
+# million). `_EVICTED_FILTER_RESET_AFTER` is the largest mark count the
+# filter above can hold while keeping that rate at or below
+# `_EVICTED_FILTER_FALSE_POSITIVE_CEILING`, solved from the standard Bloom
+# filter false-positive formula `p = (1 - e^(-k*n/m))^k` for `n`.
+# `_mark_fingerprint_evicted` wholesale-clears the array once marking
+# another eviction into it would exceed this count, keeping the
+# false-positive rate bounded for the instance's entire lifetime instead of
+# climbing toward certainty. Clearing also forgets marks for snapshots
+# evicted long before that reset, narrowly reopening -- only for those --
+# the version-drift hole this filter exists to close (see README.md); the
+# alternative, letting the filter saturate instead, withholds cost from
+# effectively every snapshot instead of a narrow, aged-out set of them.
+_EVICTED_FILTER_FALSE_POSITIVE_CEILING = 0.001
+_EVICTED_FILTER_RESET_AFTER = math.floor(
+    -(_EVICTED_FILTER_BITS / _EVICTED_FILTER_HASHES)
+    * math.log(1 - _EVICTED_FILTER_FALSE_POSITIVE_CEILING ** (1 / _EVICTED_FILTER_HASHES))
+)
 
 
 def _snapshot_filter_bits(snapshot):
@@ -306,14 +333,23 @@ class ModuleFacts:
         # exists to avoid. A Bloom filter is the standard bounded-memory
         # answer to "was this key ever seen" without that growth: fixed
         # size for the life of the instance, no false negatives (a snapshot
-        # this filter marks is never later reported as unmarked), only
-        # false positives -- which can only make `_statement` *more*
-        # conservative (reject a handful of genuinely-fresh snapshots as
-        # "maybe evicted" once), never less. A snapshot flagged by it is
-        # rejected the same way a version mismatch is: cost and net
-        # contribution stay unknown rather than being served on an
-        # assumption this class cannot verify.
+        # this filter marks is never later reported as unmarked). Its false
+        # positives are *not* on their own a rare, stable nuisance -- a
+        # Bloom filter's bits only ever get set, so left unmanaged its
+        # false-positive rate climbs without bound over a process-lifetime
+        # instance's life, eventually flagging nearly every snapshot
+        # (including ones this instance never resolved) as "maybe evicted".
+        # `_mark_fingerprint_evicted` keeps that rate bounded instead, by
+        # wholesale-clearing the filter once marking into it again would
+        # push the count of marks resident in it past
+        # `_EVICTED_FILTER_RESET_AFTER` (`_evicted_fingerprint_count` below
+        # tracks that count); only within that bound are false positives
+        # the rare, one-off conservatism this filter is meant to cost. A
+        # snapshot flagged by it is rejected the same way a version
+        # mismatch is: cost and net contribution stay unknown rather than
+        # being served on an assumption this class cannot verify.
         self._evicted_fingerprints = bytearray(_EVICTED_FILTER_BITS // 8)
+        self._evicted_fingerprint_count = 0
         # SyntheticWorldCostStatementPort is the one source this card treats
         # as carrying a confirmed allocation policy, and only because a
         # caller chose to inject it explicitly for dev/test use. Any other
@@ -815,8 +851,20 @@ class ModuleFacts:
                    for bit in _snapshot_filter_bits(snapshot))
 
     def _mark_fingerprint_evicted(self, snapshot):
+        # Clear before marking, not after: this keeps the count of marks
+        # resident in the filter always <= `_EVICTED_FILTER_RESET_AFTER`,
+        # the bound `_EVICTED_FILTER_FALSE_POSITIVE_CEILING` was solved
+        # for, rather than letting one more mark briefly push it past that
+        # bound before the next eviction notices. Clearing forgets marks
+        # for every snapshot evicted before this point, not just old ones
+        # -- the narrower version-drift exposure this reset trades for a
+        # bounded false-positive rate (see the constants above).
+        if self._evicted_fingerprint_count >= _EVICTED_FILTER_RESET_AFTER:
+            self._evicted_fingerprints[:] = bytes(len(self._evicted_fingerprints))
+            self._evicted_fingerprint_count = 0
         for bit in _snapshot_filter_bits(snapshot):
             self._evicted_fingerprints[bit // 8] |= 1 << (bit % 8)
+        self._evicted_fingerprint_count += 1
 
     def _statement(self, tenant, period):
         # The injected port is the single read path: a missing or failing

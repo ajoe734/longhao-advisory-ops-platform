@@ -104,6 +104,31 @@ one further finding:
     (a fixed-size Bloom filter, `module_facts.py`) is the bounded-memory
     answer: a snapshot it flags as possibly-evicted is rejected the same
     way a version mismatch is, never silently treated as fresh.
+
+Round 7 (reopened again on candidate dbded669) adds permanent coverage for
+one further finding:
+
+13. Round 6's fix (finding 12) marked `_evicted_fingerprints` unconditionally
+    on every `_statement_fingerprints` eviction, and never cleared it. Its
+    bits only ever get set, so a shared, process-lifetime `ModuleFacts`
+    instance (`http.py:163`) that keeps resolving practically-unique
+    `Period`s (finding 11) accumulates marks, and therefore false
+    positives, without bound over its *entire* lifetime -- not just within
+    one bounded window. Reproduced directly against the round 6 candidate
+    with the real `_snapshot_filter_bits` (no mock, no reimplemented
+    hashing): false-positive rate against a snapshot this instance never
+    resolved crossed 50% at ~481k cumulative evictions and ~92% at 1M --
+    not the "a handful of genuinely-fresh snapshots, rarely" the round 6
+    comments and commit message claimed, but eventually nearly every
+    snapshot this instance is asked about, resolved before or not.
+    `_mark_fingerprint_evicted` now wholesale-clears the filter before
+    marking another eviction into it would push its false-positive rate
+    past a fixed ceiling (`_EVICTED_FILTER_RESET_AFTER`, solved from the
+    standard Bloom filter false-positive formula), keeping that rate
+    bounded for the instance's entire lifetime at the cost of also
+    forgetting marks for snapshots evicted long before the clear --
+    narrowly reopening, only for those, the version-drift hole finding 12
+    closed.
 """
 from __future__ import annotations
 
@@ -122,7 +147,9 @@ from longhao_platform.types import PlatformError
 from modules.analytics.cost_statement_port import MAX_VERSION_LENGTH, SyntheticWorldCostStatementPort, matches
 from modules.analytics.domain import CostInput, CostStatement, Evidence, Period
 from modules.analytics.improvement_handoff import ImprovementHandoff
-from modules.analytics.module_facts import ModuleFacts
+from modules.analytics.module_facts import (
+    ModuleFacts, _EVICTED_FILTER_FALSE_POSITIVE_CEILING, _EVICTED_FILTER_RESET_AFTER,
+)
 from modules.analytics.service import AnalyticsService
 from qa.test_ux_v4_analytics import QUERY, index
 
@@ -700,6 +727,67 @@ def test_fingerprint_eviction_permanently_withholds_even_a_stable_sources_re_rea
     # Bloom filter mark is permanent, not a one-time "first attempt after
     # eviction" penalty.
     assert facts._statement(TENANT, PERIOD) is None
+
+
+# -- Round 7, finding 1: the Bloom filter itself must not saturate over a
+# long-lived instance's lifetime --
+#
+# Round 6's fix (finding 12, above) added `_evicted_fingerprints`, a Bloom
+# filter whose bits are only ever set, never cleared. Nothing capped how
+# many evictions it could absorb, so a shared, process-lifetime `ModuleFacts`
+# instance (`http.py:163`) that keeps resolving practically-unique `Period`s
+# (finding 11) marks it more over the instance's *entire* lifetime, not just
+# within one bounded window. Reproduced directly against the round 6
+# candidate with the real `_snapshot_filter_bits` (no mock, no reimplemented
+# hashing): false-positive rate against a snapshot never resolved by this
+# instance crossed 50% at ~481k cumulative marks and ~92% at 1M. Past that
+# point the filter stops being the rare, one-off conservatism the round 6
+# comments and commit message claimed and starts withholding cost from
+# nearly every snapshot, resolved before or not. `_mark_fingerprint_evicted`
+# now wholesale-clears the filter before marking another eviction into it
+# would push that rate past a fixed ceiling.
+
+def test_evicted_fingerprint_filter_stays_bounded_across_many_more_evictions_than_one_reset_cycle():
+    """Directly drives the real `_mark_fingerprint_evicted` /
+    `_fingerprint_possibly_evicted` methods -- not a reimplementation of
+    their hashing -- through several times `_EVICTED_FILTER_RESET_AFTER`
+    marks, the scale at which the round 6 candidate's unbounded filter
+    reached a false-positive rate approaching certainty. Before this fix,
+    the fresh keys below would mostly read back as "maybe evicted" too.
+    """
+    facts = ModuleFacts(lambda: None)
+    total_marks = _EVICTED_FILTER_RESET_AFTER * 3 + 777
+    for i in range(total_marks):
+        facts._mark_fingerprint_evicted(("evicted-key", i))
+    # The reset keeps the filter's live mark count within the bound its
+    # false-positive ceiling was solved for, no matter how many more marks
+    # this instance's lifetime pushes through it afterwards.
+    assert facts._evicted_fingerprint_count <= _EVICTED_FILTER_RESET_AFTER
+    fresh_hits = sum(
+        1 for j in range(2000) if facts._fingerprint_possibly_evicted(("fresh-key", j))
+    )
+    # The round 6 candidate's false-positive rate here was >50% once
+    # cumulative marks crossed ~481k -- far below `total_marks` above. A
+    # bounded filter keeps this near its configured ceiling instead.
+    assert fresh_hits / 2000 <= _EVICTED_FILTER_FALSE_POSITIVE_CEILING * 10
+
+
+def test_evicted_fingerprint_filter_reset_forgets_old_marks_not_just_new_ones():
+    """The reset that keeps the false-positive rate bounded (above) is a
+    wholesale clear, not a sliding window -- it forgets a snapshot marked
+    evicted long before the reset too. This is the narrower version-drift
+    exposure the fix accepts in exchange (see README.md and finding 13):
+    once enough further evictions accumulate, a fingerprint evicted long
+    ago can look unmarked again, rather than the filter saturating and
+    treating every snapshot (fresh or not) as unmarkable forever.
+    """
+    facts = ModuleFacts(lambda: None)
+    old_key = ("old-evicted-key", 0)
+    facts._mark_fingerprint_evicted(old_key)
+    assert facts._fingerprint_possibly_evicted(old_key)
+    for i in range(_EVICTED_FILTER_RESET_AFTER):
+        facts._mark_fingerprint_evicted(("other-key", i))
+    assert not facts._fingerprint_possibly_evicted(old_key)
 
 
 # -- Finding 4: a matching statement with no M14 world binding stays absent, not None --
