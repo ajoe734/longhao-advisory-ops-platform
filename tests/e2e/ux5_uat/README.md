@@ -998,3 +998,63 @@ python3 -m pytest -q -rs --tb=short -p no:cacheprovider "$U"/{test_compliance,te
 ```
 
 修正版三項檢查均退出 0。JUnit 共 155 過（制度 42、runner 26、收據 48、CI 接線 39），0 敗、0 錯誤、0 略過，Starlette TestClient 提示 httpx 棄用一次。其後僅補本文，完整交審 SHA 由本卡 handoff 與 PR #332 head 對照。本輪未改契約、migration 或公司設定。VM 無開埠或瀏覽器實跑，替身不證明瀏覽器會送出圖示請求或畫面正確。上表三寬截圖、同版獨審、必要 CI、合併與母卡驗收待證，維持 PARTIAL／NOT_RUN。
+
+### UX5-UAT-DEV-21｜CI 以 PostgreSQL 16 實跑各模組儲存案例並拒絕略過
+
+接回原卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md)（保留原交付與外部驗收；本交付**不代表** `UX5-UAT` 整體驗收）。開工基線 `origin/dev` 為 `441ac1e89c5c6bd491bb5473fcada1aebfda6647`。已核實該版 [ci.yml](../../../.github/workflows/ci.yml) 的 `database-runtime-and-isolation`（原第 305–330 行）僅執行 `python database/tools/verify_database.py --dsn-env LONGHAO_TEST_DATABASE_URL`，尚未執行任何模組儲存測試案例。
+
+#### PR #358 重疊邊界
+
+- 開工核實 `UX5-UAT-PREP` 狀態為 `blocked`（分支 `codex2/ux5-uat-prep`，SHA `421aa65540c4be08ed55833350c298583f86804d`，最後更新 `2026-12-21T03:09:09Z`），並未恢復寫入 `.github/workflows/ci.yml`。
+- PR #358 於 `.github/workflows/ci.yml` 第 305 行 `database-runtime-and-isolation:` 之前插入 `ux5-browser-evidence`（107 行，`@@ -304,0 +305,107 @@`）。
+- 本次僅修改 `database-runtime-and-isolation` 工作（diff hunk 自原第 328 行起：`@@ -328 +328 @@`、`@@ -329,0 +330 @@`、`@@ -330,0 +332,229 @@`），第 1–327 行零改動，未觸碰 `contracts-and-documentation`、`ux5-uat` 或任何瀏覽器工作；供 `UX5-UAT-PREP` 日後無衝突同步第 305 行之前的區塊。
+
+#### 一次性 PostgreSQL 測試檔盤點（共 44 檔納入 PG 16、3 檔依設計限環境、5 檔非實連）
+
+1. **接受 `LONGHAO_TEST_DATABASE_URL`（1 檔，未設定時回退自建私有叢集）**
+   - `tests/modules/ownership_pool/test_ux5_postgres_composition.py`
+2. **自行尋找 `/usr/lib/postgresql/*/bin/initdb`（或 `tests/modules/audit/verify_population_schema.py::binaries()`）或透過模組內匯入共用一次性 PG 叢集 fixture（43 檔，依 17 個模組目錄分開執行 pytest）**
+   - `agora_review`（1）：`test_ux5_postgres_recovery.py`
+   - `aml_cft`（3）：`test_ux5_aml_migration.py`、`test_ux5_persistence_recovery.py`、`test_ux5_summary_composition.py`
+   - `audit`（4）：`test_ux5_audit_migration.py`、`test_ux5_finding_extension.py`、`test_ux5_persistence_recovery.py`、`test_ux5_population_schema.py`
+   - `catalog`（4）：`test_ux5_postgres_host.py`、`test_ux5_postgres_recovery.py`、`test_ux5_resume_command.py`、`test_ux5_resume_readiness.py`
+   - `compliance`（4）：`test_ux5_compliance_migration.py`、`test_ux5_postgres_recovery.py`、`test_ux5_usage_review.py`、`test_ux5_usage_review_postgres.py`
+   - `customer_identity_application`（2）：`test_ux5_persistent_composition.py`、`test_ux5_postgres_repository.py`
+   - `decision`（4）：`test_ux5_host_registration.py`、`test_ux5_persistent_composition.py`、`test_ux5_postgres_composition.py`、`test_ux5_postgres_recovery.py`
+   - `legendflow_delivery`（4）：`test_ux5_host_composition.py`、`test_ux5_persistent_composition.py`、`test_ux5_postgres_recovery.py`、`test_ux5_postgres_repository.py`
+   - `matching`（4）：`test_ux5_contract_impact.py`、`test_ux5_contract_impact_http.py`、`test_ux5_matching_migration.py`、`test_ux5_postgres_recovery.py`
+   - `ownership_pool`（1，另 1 檔見上）：`test_ux5_postgres_recovery.py`
+   - `pantheon_intake`（1）：`test_ux5_postgres_recovery.py`
+   - `payables`（4）：`test_payables_migration.py`、`test_persistent_composition.py`、`test_postgres_proposal.py`、`test_postgres_recovery.py`
+   - `people`（2）：`test_ux5_postgres_composition.py`、`test_ux5_postgres_recovery.py`
+   - `pricing`（1）：`test_ux5_quote_persistence.py`
+   - `publication`（2）：`test_ux5_postgres_composition.py`、`test_ux5_postgres_recovery.py`
+   - `report_signature`（1）：`test_ux5_postgres_recovery.py`
+   - `service_cases`（1）：`test_ux5_persistence_recovery.py`
+3. **依設計限定環境而未納入 PG 16 目標清單（3 檔，不得宣稱 PG 16 零略過）**
+   - `tests/modules/recovery/test_ux5_governance_persistence.py`：`cluster` fixture（第 211 行）斷言 `GITHUB_JOB == "contracts-and-documentation"`，涵蓋 6 個多連線測試函式（`test_postgres_restart_and_authority`、`test_tenant_isolation_and_database_role`、`test_force_rls_and_tenant_policy_required`、`test_competing_connections`、`test_failure_at_each_write_and_commit`、`test_unregistered_events_rollback`）。
+   - `tests/modules/recovery/test_ux5_governance_migration.py`：`test_hosted_permissions_immutability_and_repeat_install` 匯入上述 `cluster` fixture。
+   - `tests/modules/recovery/test_ux5_governance_restore_drill.py`：`hosted` fixture 呼叫 [recovery_governance_drill.py](../../../scripts/recovery_governance_drill.py) 的 `hosted()`（第 43–46 行），斷言 `GITHUB_JOB == "contracts-and-documentation"`，涵蓋 2 個 hosted 還原演練函式（`test_hosted_cli_backup_restore_rebuild_and_replay`、`test_hosted_rejected_images_leave_source_intact`）。
+   - 本工作流未偽造 `GITHUB_JOB`；上述 3 檔續由 `contracts-and-documentation` 執行。
+4. **提及 Postgres／psycopg 但不啟用資料庫（5 檔）**
+   - `tests/modules/aml_cft/test_ux5_filing_schema.py`（`pglast` 語法檢查）
+   - `tests/modules/audit/test_ux5_persistence_receipt.py`（離線收據格式測試）
+   - `tests/modules/matching/test_ux5_persistent_composition.py`（組合／序列化離線檢查）
+   - `tests/modules/pricing/test_ux5_pricing_composition.py`（列入 `NON_PG_IMPORTERS`：僅匯入 `SyntheticChain` 並 mock `psycopg.connect`，未啟動或連線 PostgreSQL）
+   - `tests/modules/service_cases/test_m13_uat.py`（記憶體 UAT 測試）
+
+#### §0.7 驗證證據表
+
+環境：本機 Linux VM 無 `/usr/lib/postgresql` 與 `pgserver`；使用 repo `.venv` Python 3.12、pytest 9.2.0、`PYTHONPATH=.:apps/api/src:tests/e2e/ux5_uat`、`LONGHAO_DECISION_SQLITE_PATH=:memory:`。因 harness 將 `HOME` 指向 `.gemini-agy2`，完整離線套件另附加 venv `site-packages` 至 `PYTHONPATH`，確保既有 `test_checkout_and_pair_across_tool_product_and_mixed_commits` 的符號連結 `python3` 可載入依賴。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 開工核實 PG 16 工作未跑模組儲存案例 | `.github/workflows/ci.yml` 原第 305–330 行 `database-runtime-and-isolation` | 基線僅跑 `verify_database.py`，0 筆模組儲存測試 | `origin/dev` `441ac1e89c5c6bd491bb5473fcada1aebfda6647`；`git diff -U0 origin/dev -- .github/workflows/ci.yml \| grep '^@@'` 僅第 328 行起異動 | 無 |
+| 基準版回歸失敗 → 修正版通過（工作內容、保留 PG 18／`verify_database.py`／必要檢查、JUnit 零略過／空檔／缺檔、未登錄檔偵測） | `tests/e2e/ux5_uat/test_ci_integration.py` 新增 `discover_module_postgres_test_files`、`parse_pg16_targets`、`db_shell` 及 7 項測試；`.github/workflows/ci.yml` 新增 `verify-database`、`pin-pg16`、`verify-pg16-version`、`pg16-module-storage` 與 artifact 上傳 | 基準版（僅改測試）：新 PG 16 測試 6 failed、1 passed（`test_database_job_pins_pg16...` 缺 `-e apps/api`；`test_pg16_module_storage_step...` 5 參數缺 `pg16-module-storage`；rc=1）；修正版：7 passed、0 failed、0 skipped（rc=0） | `python3 -m pytest -q -rs --tb=short -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py -k "database_job_pins_pg16 or unregistered_postgres_storage or pg16_module_storage_step"`（rc=0，7 passed，53.76s）；bash/ast 語法檢查 4 步全 OK | 本機 `test_checkout_and_pair...` 在未附加 venv `site-packages` 時因 symlink 遺失 `pyvenv.cfg` 失敗，非本次變更 |
+| 既有 `tests/e2e/ux5_uat` 離線測試全過 | `tests/e2e/ux5_uat/` | 修正後全量 1171 passed、0 failed、0 errors、0 skipped（2 warnings：OpenTelemetry / Starlette 棄用） | `PYTHONPATH=".:apps/api/src:tests/e2e/ux5_uat:$VENV_SP" python3 -m pytest -q -rs --tb=short -p no:cacheprovider tests/e2e/ux5_uat --junitxml=...`（rc=0，660.45s）；JUnit `tests=1171 errors=0 failures=0 skipped=0` | `README.md` 為純文件補記，補記後改跑文件／契約／SQL／公開倉庫檢查 |
+| 倉庫靜態檢查 | `scripts/validate_*.py`、`scripts/check_public_repository.py` | 4 項全通過（rc=0） | `validate_docs.py`、`validate_contracts.py`、`validate_sql.py`、`check_public_repository.py` | 僅靜態檢查，不代表 runtime/PG16 通過 |
+| 同版 CI 在 PostgreSQL 16 實跑 44 檔儲存案例並留下伺服器版本與各檔實跑數 | `.github/workflows/ci.yml` `pin-pg16`、`verify-pg16-version`、`pg16-module-storage`、`pg16-junit/` artifact | 尚未於 hosted runner 執行 | 待本候選推送並由 GitHub Actions `database-runtime-and-isolation` 產生 `version.txt`、`PG16-JUNIT` 逐檔數與 `pg16-junit/` artifact | 本 VM 無 PostgreSQL，實際 PG 16 伺服器版本與 44 檔實跑數為 `pending hosted CI`；若 PG 16 出現真實失敗，保留失敗證據回報所屬卡，不在本卡改產品碼或放寬斷言 |
+
+#### 合併後通知清單
+
+合併後請通知下列模組儲存交付以本版 PostgreSQL 16 CI 結果補驗：`DECISION`、`DELIVERY`、`RESEARCH`、`MEMBER`、`PRICING`。本交付僅補齊 CI PostgreSQL 16 驗證門檻，不代表 `UX5-UAT` 整體或外部驗收完成。
