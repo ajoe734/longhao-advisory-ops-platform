@@ -482,9 +482,14 @@ def test_provider_denial_is_not_disclosed(catalog, http, ready):
     assert_only_denial(service, before, STAFF_COMPLIANCE, "resume_portfolio_catalog")
 
 
-def test_compliance_reviewer_may_resume(http, ready):
+def test_compliance_reviewer_resumes_with_the_digest_they_read_themselves(http, ready):
     record, body = ready
     http[1][0] = STAFF_COMPLIANCE_REVIEWER
+    # The digest in ``body`` was read by the supervisor and is bound to that person.
+    assert_problem(post(http[0], record, body), 412, "stale_version")
+    seen = readiness(http[0], record)
+    assert seen.status_code == 200, seen.text
+    body = {**body, "service_impact_sha256": seen.json()["service_impact"]["preview_sha256"]}
     response = post(http[0], record, body)
     assert response.status_code == 200, response.text
     assert response.json()["reviews"][-1]["role"] == "compliance_reviewer"
