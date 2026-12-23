@@ -4,17 +4,20 @@
 
 ## 版本
 
-- 基準：`e90f23f6779e2350612c4190952bce7114540a62`（origin/dev），也是對照表新的 `code_sha`。
-- 程式、對照表與測試：`e217d8ff4728c89c99a09b171b0519ccc2bf744f`。
+- 修正前的基準：`e90f23f6779e2350612c4190952bce7114540a62`（開工時的 origin/dev）。
+- 對照表的 `code_sha`：`756f85fe8504bfbd969621a65d7b43502b3f8430`（合併 #482 後的 origin/dev）。
+- 程式、對照表與測試：`27bd8633b2e3be42cc0bc028d17d31f86b5c0a71`。
+- 前一候選：`5222a775c418e2cf53586a0f375aa2c4df35df60`，CI 失敗，見「前一候選的 CI」。
 - 候選：上述提交之後只新增本文件。文件無法寫入自己的 SHA，完整候選 SHA 以 PR head 與 handoff 紀錄為準。
 
 ## F2：60 個模式的核對
 
 舊表描述 `ea499d74`。核對方式：
 
-1. 比對 `ea499d74` 到基準的 `apps/admin/src`，並沿 import 找出每個模式受影響的元件。只有 `shell/`、`features/matching/`、`features/audit/` 與 `styles.css` 有變動。
+1. 先比對 `ea499d74` 到 `e90f23f6` 的 `apps/admin/src`，並沿 import 找出每個模式受影響的元件。只有 `shell/`、`features/matching/`、`features/audit/` 與 `styles.css` 有變動。
 2. 重讀受影響的畫面。其餘模式的領域元件沒有變動，沿用舊表已審過的判讀，並以程式確認引用的檔案、元件與按鈕文字仍在，且從入口到得了。
 3. 舊表引用後端事實的列，另查同一區間的後端變動。S02.1、S02.2、S12.4 的 403，S14.3 的缺路由，以及 S06.1 沒有寫入 `current_report_version_id`，都仍成立。
+4. `e90f23f6` 到 `756f85fe` 只有 #482 的型錄畫面與其測試變動，另外重讀 S02.1、S02.2。S02.2 已更新，S02.1 的敘述仍成立。
 
 這是靜態核讀，沒有逐一在瀏覽器操作。結果為已有 1、部分 54、missing 5。改了 15 列：
 
@@ -24,13 +27,13 @@
 | S03.1、S03.2 | 加入受影響契約查詢（#464）。後端組裝沒有提供契約來源，目前只會顯示「契約影響未知」。三個設計動作仍缺 |
 | S20.3 | 移除「沒有展延核定」，加入展延申請與獨立核定（#478） |
 | S12.4、S14.1、S14.2、S19.3 | 補上「我的工作」也能認領、指派或改派（#454） |
-| S02.2、S18.2 | 後端已有恢復訂閱與使用審查，畫面未接線 |
+| S02.2 | 加入「查看恢復條件」與恢復訂閱面板（#482）。正式組裝仍缺權限，會得到 403，因此維持「部分」 |
+| S18.2 | 後端已有使用審查，畫面未接線 |
 | S13.1、S13.2、S13.3、S15.3、S16.3 | 仍為 missing，補上來源位置。S13.1 另註明後端規則已有，但沒有 HTTP 路由 |
 
 需留意：
 
 - 同目錄的 `README.md` 仍寫「部分 55、已有 0」，那是 `ea499d74` 的紀錄，不在本卡範圍，未改。
-- PR #482 會把恢復訂閱接到型錄畫面。它合併後，S02.2 的「畫面未接線」就過時，須由該領域更新該列與 `code_sha`。
 
 ## F3：證據 ID 欄位
 
@@ -59,6 +62,13 @@
 
 基準版通過的案例用來防止退步，不是缺陷重現。引用測試只要求檔案、元件與 route 現在仍存在。按鈕文字由既有的 `qa/test_ux_v5_foundation.py` 依 `code_sha` 核對，避免其他任務改文字就讓本套件失敗。
 
+## 前一候選的 CI
+
+`5222a775` 的 [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51448455654/job/158983533345) 為 1170 過、1 敗。失敗的是 `test_ci_integration.py::test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests`。
+
+- **原因：** `test_ux5_agora_review_host.py`（#484）與 `compliance/test_ux5_subflow_behavior.py`（#485）使用 PostgreSQL，但沒有登記到 `.github/workflows/ci.yml` 的 `TARGETS`。兩檔都來自 dev，本卡沒有改動它們，也沒有改 CI。
+- **現況：** `756f85fe` 仍未登記，合併該版後在本機重跑，同一案仍失敗。`ci.yml` 不在本卡範圍，須由另一張卡修正。修正進 dev 後，本分支再合併一次，才會有通過的同版 CI。
+
 ## 重現命令
 
 在儲存庫根目錄執行，須先 `npm install --prefix apps/admin`，`python` 須已安裝專案相依套件：
@@ -78,16 +88,20 @@ node --test --test-reporter=tap tests/modules/shell/ux5-evidence-focus-ring.test
 
 ## 本機結果
 
+修正版的數字都在 `27bd8633` 的內容上重跑。基準版的數字來自前一候選的核對，沒有重跑。
+
 | 項目 | 結果 |
 |---|---|
 | admin build | 退出 0 |
 | `tests/modules/shell/` 與上列三個 `qa` 檔 | 116 過、0 敗、0 略過 |
 | `ux5-evidence-focus-ring.test.mjs` | 修正版 2 過、0 略過。基準版 1 敗、1 過 |
-| `test_ux5_screen_modes.py` | 修正版 64 過。基準版 2 敗、62 過 |
+| `test_ux5_screen_modes.py` | 修正版 64 過。基準版 2 敗、62 過。S02.2 的新斷言在 `5222a775` 的對照表上失敗 |
 | `ux5-assignment-focus.test.mjs` | 13 過、0 略過 |
 | `workbench-assignment.test.mjs`、`workbench-return-focus.mjs` | 30 過、10 過，都是 0 略過 |
 | `foundation.test.mjs` | 108 過、1 略過（需要 Chrome 的既有案例，只在 CI 執行） |
 | `ux5-vendor-workbench`、`ux5-security-incident-workbench` | 24 過、32 過。`python3` 須指向已裝相依套件的環境 |
+| `ux5-resume-ui.test.mjs`（#482 帶入） | 39 過、0 略過 |
+| `test_ci_integration.py -k database_job_pins` | **1 敗**，見「前一候選的 CI」 |
 | `validate_docs.py`、`check_public_repository.py` | 通過 |
 
 `ux5-evidence-focus-ring.test.mjs` 由 CI 的 `tests/modules/*/ux5-*.test.mjs` 執行，對照表測試由「Module test suites」執行。候選的 CI 結果請看 PR head。
