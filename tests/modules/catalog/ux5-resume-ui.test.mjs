@@ -92,7 +92,7 @@ async function until(check) {
 }
 
 async function backend(t) {
-  const child = spawn("python3", ["-u", "-c", driver], { cwd: root, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn("python3", ["-u", "-W", "ignore::DeprecationWarning", "-c", driver], { cwd: root, stdio: ["pipe", "pipe", "inherit"] });
   t.after(() => child.stdin.end());
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let turn = Promise.resolve();
@@ -481,6 +481,30 @@ test("a pending command stays locked through a list reload", async t => {
   held.resolve();
   await until(() => ui.text().includes("恢復完成"));
   assert.equal(ui.server.posts().length, 1);
+  await assertWritten(ui, 1);
+});
+
+test("leaving the page during a command keeps its key, and both answers describe one resume", async t => {
+  const held = Promise.withResolvers();
+  const ui = await mount(t);
+  await ui.prepare();
+  ui.server.after = (call, response) => call.method === "POST" && ui.server.posts().length === 1
+    ? held.promise.then(() => response) : undefined;
+  await ui.click("確認恢復訂閱");
+  await until(() => ui.server.posts().length === 1);
+  ui.window.location.hash = "#/work";
+  await until(() => !ui.row("model-a"));
+  ui.window.location.hash = "#/catalog";
+  await ui.open("model-a", "查證恢復結果");
+  assertNotResumed(ui);
+  await ui.click("以原鍵重送");
+  await until(() => ui.text().includes("取回原收據"));
+  const shown = ui.panel().innerHTML;
+  held.resolve();
+  await delay(50);
+  assert.equal(ui.panel().innerHTML, shown);
+  const keys = ui.server.posts().map(call => call.headers["idempotency-key"]);
+  assert.deepEqual(keys, [keys[0], keys[0]]);
   await assertWritten(ui, 1);
 });
 

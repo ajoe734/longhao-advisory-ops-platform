@@ -1,21 +1,22 @@
 import { useEffect, useRef, useState } from "react";
+import { CatalogResumePanel, failedResume } from "./CatalogResumePanel";
 import { CatalogReviewConfirmation } from "./CatalogReviewConfirmation";
 import { formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, reviewLabel } from "./PortfolioSourceDetails";
 import { SourceRevisionComparison } from "./SourceRevisionComparison";
-import type { CatalogListRow, ListingState, PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
+import type { CatalogListRow, ListingState, PortfolioCatalogRecord, ResumeAttempt, ResumeOutcome, ReviewAction, ViewState } from "./types";
 
 type ReviewStatus =
   | { kind: "pending" }
   | { kind: "unconfirmed"; version: number; action: ReviewAction };
 
-type ReviewChoice = {
+type Selection = {
   records: CatalogListRow[];
   record: CatalogListRow;
-  binding: string;
-  action: ReviewAction;
+  binding: string | undefined;
   trigger: HTMLButtonElement;
   sequence: number;
 };
+type ReviewChoice = Selection & { action: ReviewAction };
 
 // Only recognize values in the catalog contract. Eligibility still comes from allowed_actions.
 const listingStates = new Set<ListingState>([
@@ -37,11 +38,30 @@ function reviewBinding(row: PortfolioCatalogRecord) {
     row.listing_state, row.published_listing_version, row.allowed_actions]);
 }
 
-function currentReview(state: ViewState<CatalogListRow[]>, choice: ReviewChoice) {
+const rowKey = (row: PortfolioCatalogRecord) => `${row.tenant_id}:${row.id}`;
+
+function currentRow(state: ViewState<CatalogListRow[]>, choice: Selection) {
   if (state.kind !== "ready" || state.value !== choice.records) return;
   const row = state.value.find(item => item.id === choice.record.id && item.tenant_id === choice.record.tenant_id);
-  if (row === choice.record && reviewBinding(row) === choice.binding &&
-      supportedActions.has(choice.action) && row.allowed_actions.includes(choice.action)) return row;
+  if (row === choice.record && reviewBinding(row) === choice.binding) return row;
+}
+
+function currentReview(state: ViewState<CatalogListRow[]>, choice: ReviewChoice) {
+  const row = currentRow(state, choice);
+  if (row && supportedActions.has(choice.action) && row.allowed_actions.includes(choice.action)) return row;
+}
+
+function currentResume(state: ViewState<CatalogListRow[]>, choice: Selection) {
+  const row = currentRow(state, choice);
+  if (row?.resumeClient && (row.listing_state === "paused" || row.resumeClient.resumeAttempts.has(rowKey(row)))) return row;
+}
+
+// An unknown result stays open whatever the list says. A settled one is only news until the list catches up.
+function openAttempt(record: CatalogListRow) {
+  const attempt = record.resumeClient?.resumeAttempts.get(rowKey(record));
+  if (!attempt || attempt.outcome.kind === "unknown") return attempt;
+  const settled = attempt.outcome.kind === "confirmed" ? attempt.outcome.receipt.version : attempt.record.version + 1;
+  return record.version < settled ? attempt : undefined;
 }
 
 export function CatalogWorkbench({ state, onReview, onReload }: {
@@ -54,6 +74,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
   const [statuses, setStatuses] = useState<ReadonlyMap<string, ReviewStatus>>(() => new Map());
   const [picked, setPicked] = useState<{ records: PortfolioCatalogRecord[]; id: string } | null>(null);
   const [choice, setChoice] = useState<ReviewChoice | null>(null);
+  const [resuming, setResuming] = useState<Selection | null>(null);
   const sequence = useRef(0);
   useEffect(() => {
     const active = reviews.current;
@@ -64,11 +85,12 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     // Invalidate the old button synchronously, even before React commits a new view.
     sequence.current++;
     setChoice(null);
+    setResuming(null);
   }
 
-  function checkSelection(choice: ReviewChoice) {
+  function checkSelection(choice: Selection, row: CatalogListRow | undefined) {
     if (sequence.current !== choice.sequence) return false;
-    if (currentReview(state, choice)) return true;
+    if (row) return true;
     // An in-place permission or revision change may precede the next parent render.
     dismiss();
     return false;
@@ -79,7 +101,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     dismiss();
     const record = currentReview(state, choice);
     if (!record) return;
-    const key = `${record.tenant_id}:${record.id}`;
+    const key = rowKey(record);
     const active = reviews.current;
     if (active.get(key)?.kind === "pending") return;
     active.set(key, { kind: "pending" });
@@ -98,8 +120,62 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     }
   }
 
+  // Shares the row lock with reviews. The attempt is stored before it is sent, so any
+  // interruption leaves the original request and key instead of a lost command.
+  async function sendResume(choice: Selection, attempt: ResumeAttempt) {
+    const row = currentResume(state, choice);
+    if (!checkSelection(choice, row) || !row?.resumeClient) return;
+    const attempts = row.resumeClient.resumeAttempts;
+    const key = rowKey(row);
+    const active = reviews.current;
+    if (active.get(key)?.kind === "pending") return;
+    const earlier = attempts.get(key);
+    const resent = earlier?.key === attempt.key;
+    if (earlier?.outcome.kind === "unknown" && !resent) return;
+    active.set(key, { kind: "pending" });
+    attempts.set(key, attempt);
+    setStatuses(new Map(active));
+    let outcome: ResumeOutcome;
+    try {
+      const { value, replayed } = await row.resumeClient.resume(attempt.record, attempt.command, attempt.key);
+      outcome = { kind: "confirmed", receipt: value, replayed };
+    } catch (error) {
+      outcome = failedResume(error, attempt.record.version, resent);
+    }
+    // Another mount may have resent the same request. A receipt is final.
+    const latest = attempts.get(key);
+    if (latest?.key === attempt.key && latest.outcome.kind !== "confirmed") attempts.set(key, { ...attempt, outcome });
+    if (active.delete(key)) setStatuses(new Map(active));
+  }
+
+  function resumeEntry(record: CatalogListRow, records: CatalogListRow[]) {
+    const attempt = openAttempt(record);
+    if (!record.resumeClient || (record.listing_state !== "paused" && !attempt)) return null;
+    const key = rowKey(record);
+    const pending = statuses.get(key)?.kind === "pending";
+    const binding = reviewBinding(record);
+    const { kind } = attempt?.outcome ?? {};
+    const label = !attempt ? "查看恢復條件" : pending ? "查看恢復進度" : kind === "unknown" ? "查證恢復結果"
+      : kind === "refused" ? "查看恢復原因" : "查看恢復收據";
+    return <div className="catalog-resume">
+      {attempt && (pending ? <span role="status">恢復處理中…</span>
+        : kind === "unknown" ? <span role="alert">恢復結果未知，原請求已保留。</span>
+        : kind === "refused" ? <span role="alert">前次請求未完成恢復。</span>
+        : <span role="status">已取得恢復收據，請重新載入核對。</span>)}
+      {!attempt && !binding && <span role="alert">恢復版本資料不完整，請重新載入核對。</span>}
+      <button type="button" disabled={!attempt && (pending || !binding)} aria-pressed={resuming?.record === record}
+        onClick={event => {
+          if (picked && picked.id !== record.id) setPicked(null);
+          setChoice(null);
+          // The list already shows what a settled attempt led to, so start again from the conditions.
+          if (!attempt) record.resumeClient?.resumeAttempts.delete(key);
+          setResuming({ records, record, binding, trigger: event.currentTarget, sequence: ++sequence.current });
+        }}>{label}</button>
+    </div>;
+  }
+
   function reviewActions(record: CatalogListRow, records: CatalogListRow[]) {
-    const key = `${record.tenant_id}:${record.id}`;
+    const key = rowKey(record);
     const status = statuses.get(key);
     const pending = status?.kind === "pending";
     const actions = Array.isArray(record.allowed_actions) ? record.allowed_actions : [];
@@ -111,6 +187,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
         onClick={event => {
           if (!binding || reviews.current.get(key)?.kind === "pending") return;
           if (picked && picked.id !== record.id) setPicked(null);
+          setResuming(null);
           setChoice({ records, record, binding, action, trigger: event.currentTarget, sequence: ++sequence.current });
         }}>{reviewLabel(action)}</button>)}
       {!binding && actions.length > 0 && <span role="alert">審查版本資料不完整，請重新載入核對。</span>}
@@ -125,6 +202,8 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
   if (picked && !selected) setPicked(null);
   const reviewing = choice && currentReview(state, choice);
   if (choice && !reviewing) setChoice(null);
+  const restoring = resuming && currentResume(state, resuming);
+  if (resuming && !restoring) setResuming(null);
 
   if (state.kind === "loading") return <p role="status">載入模型 Portfolio 型錄中…</p>;
   if (state.kind === "empty") return <section className="panel"><h3>尚無可檢視型錄</h3><p>{state.message}</p><button onClick={onReload}>重新載入</button></section>;
@@ -147,8 +226,18 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     <SourceRevisionComparison records={state.value} />
     {selected && <PortfolioSourceDetails record={selected} onClose={() => setPicked(null)} />}
     {choice && reviewing && <CatalogReviewConfirmation key={choice.sequence} record={reviewing} action={choice.action}
-      isCurrent={() => checkSelection(choice)}
+      isCurrent={() => checkSelection(choice, currentReview(state, choice))}
       onCancel={() => { dismiss(); choice.trigger.focus(); }} onConfirm={() => confirm(choice)} />}
+    {resuming && restoring?.resumeClient && <CatalogResumePanel key={resuming.sequence} record={restoring} client={restoring.resumeClient}
+      attempt={restoring.resumeClient.resumeAttempts.get(rowKey(restoring))}
+      pending={statuses.get(rowKey(restoring))?.kind === "pending"}
+      isCurrent={() => checkSelection(resuming, currentResume(state, resuming))}
+      onSend={attempt => void sendResume(resuming, attempt)}
+      onDiscard={() => {
+        restoring.resumeClient?.resumeAttempts.delete(rowKey(restoring));
+        setStatuses(new Map(reviews.current));
+      }}
+      onClose={() => { dismiss(); resuming.trigger.focus(); }} onReload={() => { dismiss(); onReload(); }} />}
     <div className="catalog-table-scroll"><table className="data">
       <caption>法人、Pool、Agent、Portfolio、風險／績效及上架狀態</caption>
       <thead><tr><th scope="col">Portfolio</th><th scope="col">Agent／Pool 法人</th><th scope="col">風險／績效來源時間</th><th scope="col">狀態</th><th scope="col">快照／目前上架版本</th><th scope="col">詳情</th><th scope="col">操作</th></tr></thead>
@@ -165,7 +254,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
             dismiss();
             setPicked(selected?.id === record.id ? null : { records: state.value, id: record.id });
           }}>核對詳情</button></td>
-        <td>{reviewActions(record, state.value)}</td>
+        <td>{reviewActions(record, state.value)}{resumeEntry(record, state.value)}</td>
       </tr>)}</tbody>
     </table></div>
   </section>;
