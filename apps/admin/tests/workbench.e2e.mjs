@@ -159,13 +159,16 @@ try {
 
     const detailPath = await page.evaluate(() => window.location.hash);
     assert.equal(detailPath, "#/support/" + target.slice("support:".length));
+    // The hash changes before React swaps the worklist for the detail view. Wait for the swap,
+    // or a fast Tab still lands in the outgoing worklist.
+    const returnButton = page.getByRole("button", { name: "返回原工作清單", exact: true });
+    await returnButton.waitFor();
     await page.getByRole("link", { name: "跳到主要內容", exact: true }).focus();
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => document.activeElement?.id === "main");
     assert.equal(await page.evaluate(() => window.location.hash), detailPath);
     // The shell's return control sits outside `.workbench`, so it is measured on its own: the
     // painted box must be the shared 36px control with a 6px radius, not the browser default.
-    const returnButton = page.getByRole("button", { name: "返回原工作清單", exact: true });
     await tabTo(returnButton);
     await assertFocusRing(returnButton);
     const returnStyle = await controlBox(returnButton);

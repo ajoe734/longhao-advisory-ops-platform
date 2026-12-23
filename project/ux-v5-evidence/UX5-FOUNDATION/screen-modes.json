@@ -3042,7 +3042,7 @@
    "route": "/support/:id",
    "ui_id": "UI-27",
    "mode": "案件頁「處理與履約」分頁底部的「結案與重開」區塊，以及上方「原案成本」區塊。有本輪通知證據且無待查結果時，結案欄位才會啟用；已結案後改啟用重開。",
-   "entry": "「服務與客服」→ 按案件主旨 → 往下到結案區塊。結案依伺服器允許動作；重開限 service_agent；成本須 service_supervisor 加上 service_cost:read。",
+   "entry": "「服務與客服」→ 按案件主旨 → 往下到結案區塊。結案依伺服器允許動作；重開限 service_agent；成本查詢的路由尚未掛載，任何角色都讀不到；掛載後須 service_supervisor 加上 service_cost:read。",
    "mode_anchor": {
     "file": "apps/admin/src/features/service_cases/CaseDetail.tsx",
     "symbol": "CaseDecision",
@@ -3075,7 +3075,7 @@
      "file": "apps/admin/src/features/service/ServiceCostEvidence.tsx"
     }
    ],
-   "gap": "缺「退回處理」：結案前沒有覆核者指明缺漏並退回承辦的步驟，草稿覆核的退回不等於此動作。「查看成本明細」目前必定失敗：正式組裝的身分解析沒有供應 service_cost:read，service_supervisor 也會得到 403。缺工時異常校正，成本區塊只提示工時可能重複。沒有列出各項未完子任務的檢核表，只顯示單一阻擋原因。未顯示品質回饋與關聯商機成果。",
+   "gap": "缺「退回處理」：結案前沒有覆核者指明缺漏並退回承辦的步驟，草稿覆核的退回不等於此動作。「查看成本明細」目前必定失敗，有兩層缺口：前端呼叫的 GET /service-cases/{id}/costs 沒有註冊成後端路由，現在得到 404，畫面顯示「無法取得原案成本，請重新查詢」；路由掛載後，正式組裝的身分解析仍沒有供應 service_cost:read，service_supervisor 會得到 403。缺工時異常校正，成本區塊只提示工時可能重複。沒有列出各項未完子任務的檢核表，只顯示單一阻擋原因。未顯示品質回饋與關聯商機成果。",
    "states": {
     "loading": {
      "applicable": true,
@@ -4531,7 +4531,7 @@
    "route": "/admin/access",
    "ui_id": "UI-33",
    "mode": "區塊。選本人後把異動類型切到「個人交易申報」或「揭露利益衝突」；同頁下方「研究簽署待辦與沿革」可記錄迴避或改派。",
-   "entry": "左側「人員與權限」，有此導覽的角色（例如簽章分析師）選本人後申報。解除利益衝突由 compliance_reviewer 或 compliance_supervisor 提出，申報人自己不能提。研究主管沒有此導覽，須由「我的工作」的「研究簽署迴避與改派」待辦進入改派。核決需 compliance_supervisor，但側欄沒有入口，只能用直接網址。",
+   "entry": "左側「人員與權限」，有此導覽的角色（例如簽章分析師）選本人後申報。解除利益衝突限 compliance_reviewer 或 compliance_supervisor 提出，一般申報人沒有此權限；具這兩種職務者可替自己提出，但兩者的側欄都沒有「人員與權限」，只能用直接網址。研究主管沒有此導覽，須由「我的工作」的「研究簽署迴避與改派」待辦進入改派。核決需 compliance_supervisor，且不得為提出人或本人，同樣只能用直接網址。",
    "mode_anchor": {
     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
     "symbol": "ChangeFields",
@@ -4564,7 +4564,7 @@
      "file": "apps/admin/src/features/people/api.ts"
     }
    ],
-   "gap": "沒有需申報、待審、需迴避、逾期、核定清單。申報缺交易日期、方向、數量、持有關係與利益類型，也未列規則命中及相關客戶案件。核定只有核准或退回，不能選允許、揭露、限制、迴避或調查範圍。不判斷逾期。新證據只能走解除衝突，不能複核其他處置。人資可在沿革看到申報標的，未遮成必要職務限制。",
+   "gap": "沒有需申報、待審、需迴避、逾期、核定清單。申報缺交易日期、方向、數量、持有關係與利益類型，也未列規則命中及相關客戶案件。核定只有核准或退回，不能選允許、揭露、限制、迴避或調查範圍。不判斷逾期。新證據只能走解除衝突，不能複核其他處置。後端沒有禁止法遵職務者替自己提出解除，只在核決時排除提出人與本人。人資可在沿革看到申報標的，未遮成必要職務限制。",
    "states": {
     "loading": {
      "applicable": true,
