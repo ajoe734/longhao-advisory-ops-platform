@@ -1,15 +1,15 @@
 # UC-05 PostgreSQL 儲存與可信宿主提案
 
-[UX5-DECISION](../../../../project/ux-v5-workpackets/UX5-DECISION.md) 的 [DEV-5 儲存及裝配](../../../../tests/modules/decision/ux5-persistent-composition.md) 與 [DEV-6 註冊驗證](../../../../tests/modules/decision/ux5-host-registration.md) 共用此契約。沿用 OpenAPI、事件、驗簽與授權規則。[SQL 仍為提案](persistence.sql)。未修改共用 migration、正式設定或外部專案。
+[UX5-DECISION](../../../../project/ux-v5-workpackets/UX5-DECISION.md) 的 [DEV-5 儲存及裝配](../../../../tests/modules/decision/ux5-persistent-composition.md) 與 [DEV-6 註冊驗證](../../../../tests/modules/decision/ux5-host-registration.md) 共用此契約。三個正式儲存共同組裝的驗證見 [DEV-8](../../../../tests/modules/decision/ux5-postgres-composition.md)。沿用 OpenAPI、事件、驗簽與授權規則。[SQL 仍為提案](persistence.sql)。未修改共用 migration、正式設定或外部專案。
 
 ## 裝配與接回點
 
-正式宿主提供專屬登入、已驗證的租戶 UUID、經核定且大於零的收據保留期間、已裝配的 `DecisionIntake`、研究服務和驗簽器。連線資料不得由 HTTP 請求提供或寫入日誌。受控啟動端須在探索模組前注入依賴。下例的 `config` 使用 `synthetic_providers=False`，其餘模組的裝配省略。
+正式宿主提供專屬登入、已驗證的租戶 UUID、經核定且大於零的收據保留期間、已裝配的 `DecisionIntake`、研究服務和驗簽器。連線資料不得由 HTTP 請求提供或寫入日誌。受控啟動端須在探索模組前注入依賴。下例的 `config` 使用 `synthetic_providers=False`，`dsn` 可共用，也可讓三個儲存各用一個登入。其餘模組的裝配省略。
 
 ```python
 runtime = PlatformRuntime.bootstrap(config, authenticator=authenticator, discover_modules=False)
-runtime.pantheon_repository = candidate_repository
-runtime.catalog_repository = catalog_repository
+runtime.pantheon_repository = PostgresPantheonRepository(dsn, tenant_id, receipt_retention=receipt_retention)
+runtime.catalog_repository = PostgresCatalogRepository(dsn, tenant_id, receipt_retention=receipt_retention)
 runtime.decision_host = DecisionHost(
     repository=PostgresDecisionRepository(dsn, tenant_id, receipt_retention=receipt_retention),
     intake=intake, find_research=research.find_research,
@@ -27,14 +27,14 @@ runtime.discover_modules()
 | --- | --- |
 | `runtime.authenticator` | 具同步 `authenticate` 及明確的 `is_fake = False`。拒絕內建合成身分來源。員工與會員的身分、狀態、角色及租戶來自認證結果。 |
 | `runtime.decision_host` | 使用現有 `DecisionHost`。收件、候選研究及 catalog 三個 POST 共用其同步驗簽器和綁定租戶。驗簽、來源、會員、研究、證據及時鐘必須符合既有同步呼叫方式。 |
-| `runtime.pantheon_repository`、`runtime.catalog_repository` | 分別提供各自的狀態與交易，均須宣告 `is_fake = False` 並支援同步 `atomic`、`read`。沿用 `PantheonIntakeService` 與 `PortfolioCatalogService`。這兩個正式儲存實作仍由各自 owner 提供。 |
+| `runtime.pantheon_repository`、`runtime.catalog_repository` | 使用已合併的 [PostgresPantheonRepository](../../../../apps/api/src/modules/pantheon_intake/postgres_repository.py)（#425，`04403a03`，[契約](pantheon-intake-persistence-contract.md)）與 [PostgresCatalogRepository](../../../../apps/api/src/modules/catalog/postgres_repository.py)（#433，`29a5d294`，[契約](../catalog/catalog-persistence-contract.md)）。註冊只核對 `is_fake = False` 及同步 `atomic`、`read`，不核對型別與租戶，部署端須傳入與 `DecisionHost` 相同的 `tenant_id`。租戶不符時收件回 403 `tenant_mismatch`，不寫入資料。 |
 | `runtime.catalog_service_links` | 延續 catalog 的選用介面。提供時須為可信同步 `read`。缺少來源不能推定零影響。現有平台身分無服務影響讀取 scope，註冊不會為員工新增權限。 |
 
 只有明示 `development` 或 `test`、`synthetic_providers=True` 且未注入上述宿主與資料埠，才建立合成世界、假驗簽器與 SQLite。正式裝配不讀 `LONGHAO_DECISION_SQLITE_PATH` 或預設 SQLite 目錄，沒有雙寫、雙讀或失敗回落。部署端的真實身分、驗簽、資料與研究服務仍待接線及供應商驗證。
 
 ## Schema 與資料責任
 
-在一次性 PostgreSQL 16+ 測試庫依序套用[全部正式 migrations](../../../migrations/)（DEV-6 基線為 0001–0008）與本提案。測試另外建立合成租戶、actor 和登入。舊 [M05/002](../../M05/002_decision_inbox.sql) 使用同名表及不同欄位，缺少目前的終態、查詢結果及來源歷史。兩份提案不可疊用。正式部署前由資料 steward 核定版本、既有資料轉換與還原程序，本卡未提供現役資料庫升降版。
+在一次性 PostgreSQL 16+ 測試庫依序套用[全部正式 migrations](../../../migrations/)（DEV-6 基線為 0001–0008）與本提案。三個儲存共用一庫時，再依序套用 [M05/001](../../M05/001_pantheon_intake.sql)、[候選提案](pantheon-intake-persistence.sql)、[M05/002 型錄](../../M05/002_portfolio_catalog.sql)及[型錄提案](../catalog/catalog-persistence.sql)。測試另外建立合成租戶、actor 和登入。舊 [M05/002](../../M05/002_decision_inbox.sql) 使用同名表及不同欄位，缺少目前的終態、查詢結果及來源歷史。兩份提案不可疊用。正式部署前由資料 steward 核定版本、既有資料轉換與還原程序，本卡未提供現役資料庫升降版。
 
 | 資料 | PostgreSQL 映射及限制 |
 | --- | --- |
@@ -49,5 +49,7 @@ runtime.discover_modules()
 [PostgresDecisionRepository](../../../../apps/api/src/modules/decision/postgres_repository.py) 每次操作使用獨立交易，核對非特權登入與模組角色，執行 `SET LOCAL ROLE longhao_m05` 及交易範圍的 `app.tenant_id`。逐次檢查必要權限、強制 RLS 和租戶存在性。建構失敗拒絕掛載，執行中連線、授權或資料庫錯誤以 `DECISION_PERSISTENCE_UNAVAILABLE` 回傳 503，隱藏驅動診斷。租戶設定由可信宿主控制，RLS 的前提是登入與連線只交給該宿主。
 
 讀取用 REPEATABLE READ READ ONLY，防止不同資料表各自讀到更新前後的狀態。寫入用 READ COMMITTED，先取得租戶範圍的交易 advisory lock，再讀取已提交快照。沿用 `DecisionInbox` 的授權、鍵衝突及版本判斷。案件更新以 tenant、id、舊 version 執行 CAS 並確認影響一列。案件、隔離、收據、回應、稽核及 outbox 在同一交易完成。服務要求保留的來源異常可在提交紀錄後才回 409 或 503。資料庫交易失敗則全部回滾，結果不明時依原鍵查核。
+
+三個儲存各用自己的連線、交易與租戶鎖，沒有跨儲存的共同交易。其中一個斷線時只有該類請求回 503，另外兩個照常提交。需要跨儲存一致的流程不得假設會一起回滾。三者共用 `core.idempotency_record`、`core.audit_event` 與 `core.outbox`，以操作名稱或 aggregate 類型區分。
 
 此介面載入整戶快照，寫入按租戶串行，正式容量和鎖等待仍需量測。交易只涵蓋本庫，外部交接或指派不得依賴本地回滾，需在正式掛載前驗證下游冪等及復原。保留期間、過期收據與私有回應的共同清理、合法保留、角色配置及正式 M02／Pantheon 端點均待核定。測試用七天不代表營運政策。
