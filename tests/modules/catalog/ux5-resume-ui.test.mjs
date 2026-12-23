@@ -43,6 +43,7 @@ ready = cases._confirm_risk(service, cases._paused_approved(service, model="mode
 cases._confirm_risk(service, cases._paused_approved(service, model="model-b"))
 cases._confirm_risk(service, cases._review(service, cases._ingest(service, model="model-c"), "product_operator", "pause"))
 cases._paused_approved(service, model="model-d")
+cases._ingest(service, model="model-e")
 actors = {
     "supervisor": cases.STAFF_COMPLIANCE, "reviewer": cases.STAFF_COMPLIANCE_REVIEWER,
     "product": cases.STAFF_PRODUCT, "unscoped": replace(cases.STAFF_COMPLIANCE, scopes=frozenset()),
@@ -92,7 +93,7 @@ async function until(check) {
 }
 
 async function backend(t) {
-  const child = spawn("python3", ["-u", "-W", "ignore::DeprecationWarning", "-c", driver], { cwd: root, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn("python3", ["-u", "-W", "ignore", "-c", driver], { cwd: root, stdio: ["pipe", "pipe", "inherit"] });
   t.after(() => child.stdin.end());
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let turn = Promise.resolve();
@@ -484,12 +485,12 @@ test("a pending command stays locked through a list reload", async t => {
   await assertWritten(ui, 1);
 });
 
-test("leaving the page during a command keeps its key, and both answers describe one resume", async t => {
+test("leaving the page during a command keeps its key, and a late failure cannot undo the receipt", async t => {
   const held = Promise.withResolvers();
   const ui = await mount(t);
   await ui.prepare();
   ui.server.after = (call, response) => call.method === "POST" && ui.server.posts().length === 1
-    ? held.promise.then(() => response) : undefined;
+    ? held.promise.then(drop) : undefined;
   await ui.click("確認恢復訂閱");
   await until(() => ui.server.posts().length === 1);
   ui.window.location.hash = "#/work";
@@ -503,6 +504,9 @@ test("leaving the page during a command keeps its key, and both answers describe
   held.resolve();
   await delay(50);
   assert.equal(ui.panel().innerHTML, shown);
+  await ui.click("關閉");
+  await until(() => !ui.panel());
+  assert.ok(ui.entry("model-a", "查看恢復收據"));
   const keys = ui.server.posts().map(call => call.headers["idempotency-key"]);
   assert.deepEqual(keys, [keys[0], keys[0]]);
   await assertWritten(ui, 1);
@@ -628,5 +632,19 @@ test("cancelling returns focus to the entry and sends nothing", async t => {
   assert.equal(ui.document.activeElement, ui.entry("model-a", "查看恢復條件"));
   confirm.click();
   await delay(20);
+  assert.equal(ui.server.posts().length, 0);
+});
+
+test("a review and a resume selection replace each other", async t => {
+  const ui = await mount(t, "product");
+  const review = () => ui.document.querySelector("#catalog-review-title");
+  await ui.open("model-a");
+  await until(() => ui.panel().querySelector("form"));
+  ui.entry("model-e", "產品核對完成").click();
+  await until(review);
+  assert.ok(!ui.panel());
+  await ui.open("model-a");
+  assert.ok(!review());
+  await until(() => ui.panel().querySelector("form"));
   assert.equal(ui.server.posts().length, 0);
 });
