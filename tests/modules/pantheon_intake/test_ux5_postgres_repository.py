@@ -1,9 +1,10 @@
 """Competing writers, privileged logins and shared core tables of the M05 candidate store.
 
 Restart, resend, rollback and outage of the single store stay with test_ux5_postgres_recovery.py.
-LONGHAO_TEST_DATABASE_URL names a disposable server: only databases and roles created here are
-used, then dropped. Without it a private cluster is started. A missing PostgreSQL is a failure,
-never a skip. All identities and content are synthetic.
+LONGHAO_TEST_DATABASE_URL names a disposable server. Databases and logins created here are
+dropped; the shared longhao_* group roles created by the migrations stay. Without it a private
+cluster is started. A missing PostgreSQL is a failure, never a skip. All identities and content
+are synthetic.
 """
 from __future__ import annotations
 
