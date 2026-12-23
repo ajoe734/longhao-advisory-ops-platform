@@ -165,9 +165,9 @@ class PostgresRepository:
         return state, head["version"]
 
     def _write(self, db, tenant: UUID, contract_id: UUID, before: Mapping, after: Mapping, version: int) -> None:
-        histories = ("authorizations", "source_history", "adoption_reports")
-        if (any(after[name][:len(before[name])] != before[name] for name in histories)
-                or sum(len(after[name]) - len(before[name]) for name in histories) != 1):
+        # One command, one history row. The comparison at the end catches rewritten rows.
+        if sum(len(after[name]) - len(before[name])
+               for name in ("authorizations", "source_history", "adoption_reports")) != 1:
             raise PlatformError(500, "INVALID_HANDLER_RESULT")
         key = {"tenant_id": tenant, "contract_id": contract_id}
         grant, portfolio = after["authorizations"][-1], after["portfolio"]
