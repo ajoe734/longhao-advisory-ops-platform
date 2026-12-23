@@ -393,7 +393,11 @@ class LegendflowDeliveryService:
                 if binding.customer_id != context.customer_id:
                     error = ConflictError("destination is already verified for a different member", code="destination_already_bound")
                     return _Outcome({}, error.status, "channel_binding", binding.id, binding.version, error)
-                changed = binding.status != "verified" or binding.service_delivery_enabled != service_delivery_enabled
+                # Every stored change moves the version, so a renewed proof must too.
+                changed = (
+                    binding.status, binding.service_delivery_enabled, binding.verified_at, binding.proof_asset_id,
+                    binding.external_identity_id,
+                ) != ("verified", service_delivery_enabled, proof.verified_at, proof.proof_asset_id, proof.external_identity_id)
                 binding.status = "verified"
                 binding.service_delivery_enabled = service_delivery_enabled
                 binding.verified_at = proof.verified_at
@@ -951,7 +955,9 @@ class LegendflowDeliveryService:
 
         return self.repository.atomic(lease, scope=Scope(tenant_id, area="lease"))
 
-    def process_job(self, worker_id: str, tenant_id: str, job_id: str) -> JobOutcome:
+    def process_job(
+        self, worker_id: str, tenant_id: str, job_id: str, *, lease_until: datetime | None = None,
+    ) -> JobOutcome:
         """Revalidate, call the provider adapter and record one attempt.
 
         A ``timeout``/``unknown`` outcome always queries the provider by the
@@ -961,6 +967,9 @@ class LegendflowDeliveryService:
         first. Only a definitive rejection makes another send eligible.
         Commit the intent before sending. An expired lease with an unresolved
         intent can only look up the original provider key.
+
+        ``lease_until`` names the exact lease the caller was given, so a
+        restarted worker with the same name is still a different holder.
         """
         def prepare(state: StoreState) -> _JobPrep:
             checked_at = self._clock()
@@ -1026,8 +1035,18 @@ class LegendflowDeliveryService:
                 publication=self._publication_snapshot(publication),
             )
 
+        def claim(state: StoreState) -> _JobPrep:
+            # Jobs leased together expire together. While nobody has taken this
+            # one over, restart its lease so a slow earlier job cannot lose it.
+            job = state.jobs[(tenant_id, job_id)]
+            if lease_until is not None and job.lease_until != lease_until:
+                raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
+            if job.status == "leased" and job.lease_owner == worker_id:
+                job.lease_until = self._clock() + timedelta(seconds=30)
+            return prepare(state)
+
         scope = Scope(tenant_id, area="process")
-        prep = self.repository.atomic(prepare, scope=scope)
+        prep = self.repository.atomic(claim, scope=scope)
         if prep.done is not None:
             return prep.done
 
