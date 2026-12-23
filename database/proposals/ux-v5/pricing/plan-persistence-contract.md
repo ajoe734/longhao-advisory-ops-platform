@@ -1,6 +1,6 @@
 # UX5-PRICING-DEV-14 服務方案儲存契約提案
 
-供 [UX5-PRICING](../../../../project/ux-v5-workpackets/UX5-PRICING.md) W01（S13.1、UC-13-A）接回，承接[方案版本契約](plan-version-contract.md)「尚缺的接線」的儲存一列。基準 `441ac1e8`。交付 [plan-versions.sql](plan-versions.sql) 與 [plan_repository.py](../../../../apps/api/src/modules/pricing/plan_repository.py)，[實測紀錄](../../../../tests/modules/pricing/ux5-plan-persistence.md)分開列。資料表、事件與角色仍是提案，正式 migration、事件登錄與 RBAC 都沒有改。目前沒有呼叫端。
+供 [UX5-PRICING](../../../../project/ux-v5-workpackets/UX5-PRICING.md) W01（S13.1、UC-13-A）接回，承接[方案版本契約](plan-version-contract.md)「尚缺的接線」的儲存一列。基準 `origin/dev@16cd38f4`。交付 [plan-versions.sql](plan-versions.sql) 與 [plan_repository.py](../../../../apps/api/src/modules/pricing/plan_repository.py)，[實測紀錄](../../../../tests/modules/pricing/ux5-plan-persistence.md)分開列。資料表、事件與角色仍是提案，正式 migration、事件登錄與 RBAC 都沒有改。目前沒有呼叫端。
 
 ## 資料表
 
