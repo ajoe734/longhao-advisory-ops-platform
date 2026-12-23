@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -13,6 +14,32 @@ from .service import PortfolioCatalogService, ServiceResponse
 
 _Query = dict[str, str] | list[tuple[str, str]]
 _PREVIEW = "preview_service_impact"
+_READINESS = "check_resume_readiness"
+_RESUME = "resume_portfolio_catalog"
+_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{8,128}")
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON member")
+    return fields
+
+
+def _refuse_constant(name: str) -> None:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _json_object(raw: bytes) -> dict[str, Any]:
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_refuse_constant)
+        # A lone surrogate parses but cannot be hashed or stored as UTF-8.
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError) as exc:
+        raise ValidationError("body must be UTF-8 JSON without repeated fields", field_name="body") from exc
+    if not isinstance(value, dict):
+        raise ValidationError("body must be a JSON object", field_name="body")
+    return value
 
 
 @dataclass(frozen=True)
@@ -27,25 +54,25 @@ class CatalogController:
         self.service = service
 
     def handle(
-        self, operation_id: str, context: ActorContext, *, body: dict[str, Any] | None = None,
+        self, operation_id: str, context: ActorContext, *, body: dict[str, Any] | bytes | None = None,
         path: dict[str, str] | None = None, headers: Mapping[str, str] | None = None,
         query: _Query | None = None,
     ) -> ApiResponse:
-        body, path = body or {}, path or {}
+        body, path = body if isinstance(body, bytes) else body or {}, path or {}
         # Starlette Headers.items() preserves each field line, including repeated names.
         values: dict[str, list[str]] = {}
         for name, value in (headers or {}).items():
             values.setdefault(name.lower(), []).append(value)
         correlation_id = values.get("x-correlation-id", [""])[0] or new_id()
         response_headers = {"X-Correlation-Id": correlation_id}
-        if operation_id == _PREVIEW:
+        if operation_id in {_PREVIEW, _READINESS, _RESUME}:
             response_headers["Cache-Control"] = "no-store"
         started = perf_counter()
         try:
             response = self._dispatch(operation_id, context, body, path, values, correlation_id, query or {})
             if response.etag:
                 response_headers["ETag"] = response.etag
-            if operation_id in {"ingest_portfolio_catalog_snapshot", "review_portfolio_catalog"}:
+            if operation_id in {"ingest_portfolio_catalog_snapshot", "review_portfolio_catalog", _RESUME}:
                 response_headers["Idempotency-Replayed"] = str(response.idempotency_replayed).lower()
             return ApiResponse(response.status, response.data, response_headers)
         except DomainError as exc:
@@ -60,7 +87,7 @@ class CatalogController:
             _ = started  # controller deliberately keeps no high-cardinality catalogue metric labels.
 
     def _dispatch(
-        self, operation_id: str, context: ActorContext, body: dict[str, Any], path: dict[str, str],
+        self, operation_id: str, context: ActorContext, body: dict[str, Any] | bytes, path: dict[str, str],
         headers: dict[str, list[str]], correlation_id: str, query: _Query,
     ) -> ServiceResponse:
         key = headers.get("idempotency-key", [""])[0]
@@ -73,26 +100,30 @@ class CatalogController:
         if operation_id == "get_portfolio_catalog_history":
             return self.service.history(context, path["portfolio_id"])
         if operation_id == _PREVIEW:
-            params = dict(query)
-            allowed = {"expected_version", "expected_portfolio_ref", "expected_source_snapshot_sha256", "expected_preview_sha256"}
-            if len(params) != len(query) or params.keys() - allowed:
-                raise ValidationError("unexpected or repeated service impact parameter")
-            version = params.get("expected_version")
-            if not isinstance(version, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", version) or int(version) > 2147483647:
-                raise ValidationError("positive integer expected", field_name="expected_version")
-            model = params.get("expected_portfolio_ref")
-            if not isinstance(model, str) or not model.strip() or len(model) > 256:
-                raise ValidationError("model reference required", field_name="expected_portfolio_ref")
-            for name in ("expected_source_snapshot_sha256", "expected_preview_sha256"):
-                if name == "expected_preview_sha256" and name not in params:
-                    continue
-                digest = params.get(name)
-                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-                    raise ValidationError("lowercase SHA-256 expected", field_name=name)
+            params = self._bound_query(query, optional={"expected_preview_sha256"})
+            if "expected_preview_sha256" in params:
+                self._sha256(params, "expected_preview_sha256")
             return self.service.preview_service_impact(
-                context, path["portfolio_id"], expected_version=int(version), expected_portfolio_ref=model,
+                context, path["portfolio_id"], expected_version=int(params["expected_version"]),
+                expected_portfolio_ref=params["expected_portfolio_ref"],
                 expected_source_snapshot_sha256=params["expected_source_snapshot_sha256"],
                 expected_preview_sha256=params.get("expected_preview_sha256"),
+            )
+        if operation_id == _READINESS:
+            params = self._bound_query(query)
+            return self.service.check_resume_readiness(
+                context, path["portfolio_id"], expected_version=int(params["expected_version"]),
+                expected_portfolio_ref=params["expected_portfolio_ref"],
+                expected_source_snapshot_sha256=params["expected_source_snapshot_sha256"],
+            )
+        if operation_id == _RESUME:
+            command = _json_object(body) if isinstance(body, bytes) else dict(body)
+            model, source_sha256 = self._source_binding(command)
+            del command["expected_portfolio_ref"], command["expected_source_snapshot_sha256"]
+            return self.service.resume(
+                context, path["portfolio_id"], command, expected_version=self._if_match(headers.get("if-match", [])),
+                expected_portfolio_ref=model, expected_source_snapshot_sha256=source_sha256,
+                idempotency_key=self._single_key(headers.get("idempotency-key", [])), correlation_id=correlation_id,
             )
         if operation_id == "review_portfolio_catalog":
             return self.service.review(
@@ -102,6 +133,38 @@ class CatalogController:
         if operation_id == "list_member_portfolio_catalog":
             return self.service.list_public(context)
         raise ValidationError("unknown catalogue operation", code="operation_not_found")
+
+    @classmethod
+    def _bound_query(cls, query: _Query, *, optional: set[str] = frozenset()) -> dict[str, str]:
+        params = dict(query)
+        allowed = {"expected_version", "expected_portfolio_ref", "expected_source_snapshot_sha256"} | optional
+        if len(params) != len(query) or params.keys() - allowed:
+            raise ValidationError("unexpected or repeated service impact parameter")
+        version = params.get("expected_version")
+        if not isinstance(version, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", version) or int(version) > 2147483647:
+            raise ValidationError("positive integer expected", field_name="expected_version")
+        cls._source_binding(params)
+        return params
+
+    @classmethod
+    def _source_binding(cls, values: Mapping[str, Any]) -> tuple[str, str]:
+        model = values.get("expected_portfolio_ref")
+        if not isinstance(model, str) or not model.strip() or len(model) > 256:
+            raise ValidationError("model reference required", field_name="expected_portfolio_ref")
+        return model, cls._sha256(values, "expected_source_snapshot_sha256")
+
+    @staticmethod
+    def _sha256(values: Mapping[str, Any], name: str) -> str:
+        digest = values.get(name)
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValidationError("lowercase SHA-256 expected", field_name=name)
+        return digest
+
+    @staticmethod
+    def _single_key(values: list[str]) -> str:
+        if len(values) != 1 or not _KEY_PATTERN.fullmatch(values[0]):
+            raise ValidationError("exactly one valid Idempotency-Key is required", field_name="Idempotency-Key")
+        return values[0]
 
     @staticmethod
     def _if_match(values: list[str]) -> int | None:
@@ -120,6 +183,8 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/catalog/portfolios", "list_portfolio_catalog"),
     ("GET", "/catalog/portfolios/{portfolio_id}/history", "get_portfolio_catalog_history"),
     ("GET", "/catalog/portfolios/{portfolio_id}/service-impact", _PREVIEW),
+    ("GET", "/catalog/portfolios/{portfolio_id}/resume-readiness", _READINESS),
+    ("POST", "/catalog/portfolios/{portfolio_id}/resumes", _RESUME),
     ("POST", "/catalog/portfolios/{portfolio_id}/reviews", "review_portfolio_catalog"),
     ("GET", "/catalog/portfolios/{portfolio_id}", "get_portfolio_catalog"),
     ("GET", "/member/catalog/portfolios", "list_member_portfolio_catalog"),
@@ -141,15 +206,17 @@ def create_fastapi_router(service: PortfolioCatalogService, context_resolver: Ca
             context = context_resolver(request)
             if inspect.isawaitable(context):
                 context = await context
-            request_body: dict[str, Any] = {}
-            if method not in {"GET", "HEAD"}:
+            request_body: dict[str, Any] | bytes = {}
+            if operation_id == _RESUME:
+                request_body = await request.body()
+            elif method not in {"GET", "HEAD"}:
                 try:
                     request_body = await request.json()
                 except Exception:
                     request_body = {}
             result = controller.handle(
                 operation_id, context, body=request_body, path=dict(request.path_params), headers=request.headers,
-                query=request.query_params.multi_items() if operation_id == _PREVIEW else None,
+                query=request.query_params.multi_items() if operation_id in {_PREVIEW, _READINESS} else None,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
         endpoint.__name__ = operation_id
