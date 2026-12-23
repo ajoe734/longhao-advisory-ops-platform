@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import timedelta
 import json
 import multiprocessing
@@ -28,11 +29,15 @@ from test_ux5_persistent_composition import (
 from test_ux5_postgres_recovery import ANALYST as STAFF, DB, OTHER, TENANT, _cluster
 
 from longhao_platform.http import create_app
+from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal
+from modules.catalog import CatalogRepository
 from modules.catalog.postgres_repository import PostgresCatalogRepository
 from modules.decision.postgres_repository import PostgresDecisionRepository
+from modules.decision.repository import InMemoryDecisionRepository
 from modules.pantheon_intake import plugin
 from modules.pantheon_intake.postgres_repository import PostgresPantheonRepository
+from modules.pantheon_intake.repository import InMemoryRepository
 from qa.test_ux_v4_catalog import catalog_snapshot
 from tests.modules.pantheon_intake.conftest import candidate_body
 
@@ -52,6 +57,8 @@ CLASSES = {
     "decision": PostgresDecisionRepository, "candidate": PostgresPantheonRepository,
     "catalog": PostgresCatalogRepository,
 }
+# Only for the cases that must refuse them.
+MEMORY = {"decision": InMemoryDecisionRepository, "candidate": InMemoryRepository, "catalog": CatalogRepository}
 UNAVAILABLE = {
     "decision": "DECISION_PERSISTENCE_UNAVAILABLE", "candidate": "persistence_unavailable",
     "catalog": "catalog_persistence_unavailable",
@@ -409,3 +416,113 @@ def test_unreachable_store_fails_alone_and_recovers_with_the_same_keys(pg, clust
         response = _command(client, lost, records[lost])
         assert (response.status_code, response.headers["ETag"], response.headers["Idempotency-Replayed"]) == (
             200, '"2"', "false")
+
+
+# ---- registration ----------------------------------------------------------
+
+
+def _install(runtime, name, store):
+    if name == "decision":
+        # The decision store reaches M05 inside its host.
+        runtime.decision_host = replace(runtime.decision_host, repository=store)
+    else:
+        setattr(runtime, {"candidate": "pantheon_repository", "catalog": "catalog_repository"}[name], store)
+
+
+def _without_declaration(name, dsn):
+    """The real store on the real database, minus its trust declaration."""
+    return _store(name, dsn, cls=type("Undeclared", (CLASSES[name],), {"is_fake": None}))
+
+
+@pytest.mark.parametrize("fault", ["missing", "memory", "undeclared"])
+@pytest.mark.parametrize("name", LOGINS)
+def test_one_missing_or_untrusted_store_mounts_nothing(pg, name, fault, tmp_path, monkeypatch):
+    sqlite = tmp_path / "forbidden.sqlite"
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", str(sqlite))
+    seeded, runtime = _state(pg), _host_runtime(pg.dsn)
+    _install(runtime, name, {
+        "missing": lambda: None, "memory": MEMORY[name], "undeclared": lambda: _without_declaration(name, pg.dsn),
+    }[fault]())
+    with pytest.raises(RuntimeError, match="PostgreSQL repository" if name == "decision" else "trusted"):
+        plugin.register(runtime)
+    assert not runtime.routers and existing_world(runtime) is None and not sqlite.exists()
+    with TestClient(create_app(runtime)) as client:
+        for store, body in _bodies().items():
+            assert _receive(client, store, body).status_code == 404
+            assert _read(client, store).status_code == 404
+    assert _state(pg) == seeded
+    # The refusal was about that one store: the same runtime registers once it is back.
+    _install(runtime, name, _store(name, pg.dsn))
+    plugin.register(runtime)
+    assert len(runtime.routers) == 3 and existing_world(runtime) is None
+
+
+@pytest.mark.parametrize("name", ["candidate", "catalog"])
+def test_store_bound_to_another_tenant_serves_and_writes_nothing(pg, name):
+    """Registration compares only the decision store's tenant. These two refuse per request."""
+    seeded, runtime = _state(pg), _host_runtime(pg.dsn)
+    _install(runtime, name, _store(name, pg.dsn, OTHER))
+    plugin.register(runtime)
+    with TestClient(create_app(runtime)) as client:
+        assert _refusal(_receive(client, name, _bodies()[name])) == (403, "tenant_mismatch")
+    assert _state(pg) == seeded
+
+
+# ---- refused callers -------------------------------------------------------
+
+
+def test_refused_callers_change_no_record_in_any_store(pg):
+    bodies = _bodies()
+    with _client(pg.dsn) as client:
+        records = {name: _record_id(_receive(client, name, body)) for name, body in bodies.items()}
+        stored, fresh = _state(pg), _bodies()
+        for name in LOGINS:
+            # Signed with the development secret: neither a new event nor a resend gets in.
+            for body, key in ((fresh[name], "compose-forged"), (bodies[name], "compose-intake")):
+                forged = _post_signed(client, ROUTES[name], body, key=key, secret=plugin.SYNTHETIC_PANTHEON_SECRET)
+                assert _refusal(forged) == (401, "INTEGRATION_SIGNATURE_INVALID")
+            # A staff login is not a signature.
+            assert client.post(ROUTES[name], json=fresh[name], headers={
+                "Authorization": "Bearer analyst", "Idempotency-Key": "compose-forged"}).status_code == 401
+            # The right role, but in another tenant.
+            role = f"{READS[name][1]}@{OTHER}"
+            crossed = [_read(client, name, role=role), _read(client, name, records[name], role=role),
+                       _command(client, name, records[name], role=f"{COMMANDS[name][1]}@{OTHER}")]
+            if name == "decision":  # an empty inbox instead of a refusal, as before
+                assert crossed[0].status_code == 200 and crossed.pop(0).json()["items"] == []
+                assert [_refusal(row) for row in crossed] == [(404, "DECISION_CASE_NOT_FOUND")] * 2
+            else:
+                assert [_refusal(row) for row in crossed] == [(403, "PRINCIPAL_NOT_ALLOWED")] * 3
+        assert _state(pg) == stored
+        # The right tenant, but a role without this permission.
+        for name in LOGINS:
+            refused = [_read(client, name, role="finance"), _read(client, name, records[name], role="finance"),
+                       _command(client, name, records[name], role="finance")]
+            assert [row.status_code for row in refused] == [403] * 3
+        after = _state(pg)
+        assert stored <= after
+        added = [(table, json.loads(row)["outcome"]) for table, row in after - stored]
+        # Candidates and the catalogue record each refusal. Nothing else moved.
+        assert added == [("core.audit_event", "denied")] * 6
+        # The records are still at version 1 and accept the permitted command.
+        for name, record in records.items():
+            assert _command(client, name, record).headers["ETag"] == '"2"'
+
+
+def test_other_tenants_host_on_the_same_database_sees_none_of_the_records(pg):
+    bodies = _bodies()
+    with _client(pg.dsn) as client:
+        records = {name: _record_id(_receive(client, name, body)) for name, body in bodies.items()}
+    stored = _state(pg)
+    with _client(pg.dsn, OTHER) as client:
+        for name, record in records.items():
+            listing = _read(client, name, role=f"{READS[name][1]}@{OTHER}")
+            assert listing.status_code == 200 and listing.json()["items"] == []
+            assert _read(client, name, record, role=f"{READS[name][1]}@{OTHER}").status_code == 404
+            assert _command(client, name, record, role=f"{COMMANDS[name][1]}@{OTHER}").status_code == 404
+        # The same events and keys are that tenant's own records.
+        theirs = {name: _receive(client, name, body) for name, body in bodies.items()}
+        for name, response in theirs.items():
+            assert _record_id(response) != records[name] and response.headers["Idempotency-Replayed"] == "false"
+    after = _state(pg)
+    assert stored < after and {json.loads(row)["tenant_id"] for _, row in after - stored} == {OTHER}
