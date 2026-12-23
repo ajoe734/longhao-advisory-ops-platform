@@ -468,7 +468,8 @@ def test_d_e01_insufficient_evidence_never_releases_and_business_cannot_override
     application = entry["application_id"]
     original = read_case(s, original_id)
 
-    # An outdated clean result and a current one alike leave the decided restriction in force.
+    # Neither an outdated nor a current clean result approves the denied relationship. The neutral
+    # status does drop from denied to pending without a new decision: see gap G3.
     for age in (200, 0):
         report(s, screen(s, entry, policy="policy-review")["id"], "clear", list_version="list-v18",
                screened_at=s.now - timedelta(days=age))
