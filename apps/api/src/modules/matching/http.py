@@ -1,6 +1,7 @@
 """Purpose-bound M03 staff routes and member self-service routes."""
 import json
 import re
+from dataclasses import replace
 from uuid import UUID
 
 from fastapi import APIRouter, Request
@@ -83,6 +84,19 @@ def router_for(service, resolve_context):
         version = request.query_params.get("evaluation_version")
         result = service.get((context.tenant_id, _customer_id(customer_id)), run_version=None if version is None else _positive(version))
         return _response(result)
+
+    @router.get(staff_path + "/contract-impact", operation_id="get_portfolio_matching_contract_impact")
+    def contract_impact(request: Request, customer_id: str):
+        context = resolve_context(request)
+        _staff(context)
+        query = request.query_params
+        if sorted(name for name, _ in query.multi_items()) != ["current_version", "previous_version"]:
+            raise PlatformError(422, "matching_invalid_query", "請各提供一次新舊評估版本，且不要附加其他參數。")
+        # The contract source reauthorizes this purpose. It is fixed here, never taken from the request.
+        return service.contract_impact(
+            replace(context, purpose="suitability_review"), _customer_id(customer_id),
+            previous_version=_positive(query["previous_version"]), current_version=_positive(query["current_version"]),
+        )
 
     @router.post(staff_path + "/evaluations", operation_id="evaluate_portfolio_matching")
     async def evaluate_matching(request: Request, customer_id: str):

@@ -58,9 +58,12 @@ class LocalEventBus:
 
 @dataclass(frozen=True)
 class WorkerResult:
+    """``lease_lost`` events were left to their new owner and are in no other count."""
+
     processed: int
     retried: int
     dead_lettered: int
+    lease_lost: int = 0
 
 
 class OutboxPublisher:
@@ -81,28 +84,34 @@ class OutboxPublisher:
 
     def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
         leased = self._lease(worker_id, limit)
-        processed = retried = dead = 0
+        processed = retried = dead = lost = 0
         for tenant_id, event_id in leased:
             event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)])
+            error_code = self._publish(event)
             try:
-                result = self.publisher.publish(event.envelope())
-                if result != "accepted":
-                    raise RetryableTaskError("publisher_not_accepted")
-                self._complete(tenant_id, event_id, worker_id)
-                processed += 1
-            except UnknownExternalResult:
-                if self.publisher.lookup(event.event_id) == "accepted":
+                if error_code is None:
                     self._complete(tenant_id, event_id, worker_id)
                     processed += 1
+                elif self._fail(tenant_id, event_id, worker_id, error_code):
+                    dead += 1
                 else:
-                    is_dead = self._fail(tenant_id, event_id, worker_id, "publisher_unknown")
-                    dead += int(is_dead)
-                    retried += int(not is_dead)
-            except RetryableTaskError as exc:
-                is_dead = self._fail(tenant_id, event_id, worker_id, exc.code)
-                dead += int(is_dead)
-                retried += int(not is_dead)
-        return WorkerResult(processed, retried, dead)
+                    retried += 1
+            except ConflictError as exc:
+                if exc.code != "worker_lease_lost":
+                    raise
+                # Nothing was written; the rest of the batch is still leased to us.
+                lost += 1
+        return WorkerResult(processed, retried, dead, lost)
+
+    def _publish(self, event: OutboxEvent) -> str | None:
+        """Return ``None`` once accepted, otherwise the code to record for a retry."""
+        try:
+            accepted = self.publisher.publish(event.envelope()) == "accepted"
+            return None if accepted else "publisher_not_accepted"
+        except UnknownExternalResult:
+            return None if self.publisher.lookup(event.event_id) == "accepted" else "publisher_unknown"
+        except RetryableTaskError as exc:
+            return exc.code
 
     def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
         now = self._clock()
