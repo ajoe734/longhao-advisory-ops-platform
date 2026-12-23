@@ -233,25 +233,23 @@ class PortfolioCatalogService:
                 state, context.tenant_id, record_id, expected_version,
                 expected_portfolio_ref, expected_source_snapshot_sha256,
             )
-            pause = next((review for review in reversed(record.reviews) if review.action == "pause"), None)
-            if pause is None or pause.id != normalized["pause_review_id"]:
+            now = self._clock()
+            # DEV-11 judges the source. Service links are not needed to confirm a risk.
+            readiness = self._compute_resume_readiness(
+                self._impact_request(context, record, rows), record, rows, None, now,
+            )
+            conditions = {row["condition"]: row for row in readiness["conditions"]}
+            pause = conditions["pause_release"]["review"]
+            if pause is None or pause["id"] != normalized["pause_review_id"]:
                 raise ConflictError(
                     "pause review reference does not match the active pause",
                     code="catalog_pause_review_mismatch",
                 )
-            usable = self._latest_usable(rows)
-            newer_quarantine = max(
-                (row for row in rows if row.integrity_codes and self._source_order(row) > self._source_order(usable)),
-                key=self._source_order, default=None,
-            )
-            if newer_quarantine is not None or (
-                rows[-1].integrity_codes and rows[-1].received_at >= pause.decided_at
-            ):
+            if conditions["source_recovery"]["status"] == "unmet":
                 raise ConflictError("latest catalog source is quarantined", code="catalog_snapshot_quarantined")
-            if self._source_order(usable) > self._source_order(record):
+            if readiness["action_source"] is not None:
                 raise ConflictError("a newer catalog source revision exists", code="catalog_source_version_stale")
 
-            now = self._clock()
             record.version += 1
             record.updated_at = now
             record.reviews.append(CatalogReview(
@@ -266,7 +264,6 @@ class PortfolioCatalogService:
                 "snapshot_version": record.snapshot_version,
                 "listing_state": record.state,
                 "reason_code": normalized["reason_code"],
-                "pause_review_id": pause.id,
             }, idempotency_key, correlation_id)
             response = self._staff_response(state, record, context)
             state.idempotency[key] = CatalogIdempotencyReceipt(fingerprint, response, 200, f'"{record.version}"')
@@ -834,12 +831,12 @@ class PortfolioCatalogService:
         new_subscriptions = raw_scope["new_subscriptions"]
         existing_services = raw_scope["existing_services"]
         replay_stale_signals = raw_scope["replay_stale_signals"]
-        if new_subscriptions not in {"resume", "keep_paused"}:
+        if not isinstance(new_subscriptions, str) or new_subscriptions not in {"resume", "keep_paused"}:
             raise ValidationError(
                 "resume_scope.new_subscriptions must be resume or keep_paused",
                 field_name="resume_scope.new_subscriptions",
             )
-        if existing_services not in {"resume_verified", "keep_paused"}:
+        if not isinstance(existing_services, str) or existing_services not in {"resume_verified", "keep_paused"}:
             raise ValidationError(
                 "resume_scope.existing_services must be resume_verified or keep_paused",
                 field_name="resume_scope.existing_services",
@@ -941,7 +938,14 @@ class PortfolioCatalogService:
                 "unapproved revision cannot open subscriptions or resume active services",
                 code="catalog_unapproved_scope_forbidden",
             )
+        if restored_state == "approved" and scope["new_subscriptions"] == "keep_paused":
+            # ``approved`` publishes the listing. No stored fact could keep it closed to new subscriptions.
+            raise ConflictError(
+                "an approved listing cannot be restored while new subscriptions stay paused",
+                code="catalog_resume_scope_unsupported",
+            )
         active_ids = {item["id"] for item in service_impact["active_services"]["items"]}
+        application_ids = [item["id"] for item in service_impact["pending_applications"]["items"]]
         resumed_refs = list(parsed["resumed_service_refs"])
         excluded_entries = parsed["excluded_service_refs"]
         excluded_ids = {item["service_ref"] for item in excluded_entries}
@@ -966,13 +970,11 @@ class PortfolioCatalogService:
                 "service_ref": entry["service_ref"],
                 "reason": entry["reason"],
                 "resumable": False,
-                "in_service_impact": entry["service_ref"] in active_ids,
+                "in_service_impact": entry["service_ref"] in active_ids or entry["service_ref"] in application_ids,
             }
             for entry in excluded_entries
         ]
-        deferred_application_refs = [
-            item["id"] for item in service_impact["pending_applications"]["items"]
-        ]
+        deferred_application_refs = [ref for ref in application_ids if ref not in excluded_ids]
         return {
             "resumed_service_refs": resumed_refs,
             "non_resumable_services": non_resumable_services,

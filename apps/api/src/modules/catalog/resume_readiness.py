@@ -207,7 +207,15 @@ def evaluate_resume_command(
     display_rights_decision_ref: str | None,
     now: datetime,
 ) -> dict[str, Any]:
-    """Judge whether a paused listing may resume using DEV-11's readiness output."""
+    """Judge whether a paused listing may resume using DEV-11's readiness output.
+
+    Five conditions can never be satisfied while the source is unchanged, so the
+    command settles them by the caller's references: ``pause_release``,
+    ``source_recovery``, a ``risk_level`` without a new source, ``data_freshness``
+    and ``display_rights``. The resuming compliance role stands for
+    ``compliance_review``. ``product_review`` does not block: who must confirm for
+    product is not approved yet.
+    """
     by_condition = {row["condition"]: row for row in readiness["conditions"]}
     blockers: list[tuple[str, str]] = []
 
