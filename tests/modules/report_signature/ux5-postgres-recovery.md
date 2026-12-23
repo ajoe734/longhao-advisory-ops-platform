@@ -99,3 +99,35 @@ Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、pgserver 暫存 PostgreSQL 16 叢
 - `node --test` 以 canonical root `.venv/bin` 加入 `PATH` 單次全跑，168/168 通過、0 失敗、0 略過（22.13s）。
 - `validate_sql.py` 不含 `database/proposals/`，兩份提案 SQL 已由上述 PG16 測試實際套用驗證。
 - 本機未啟動任何 dev server、browser 或 Docker Compose 服務；同版 hosted CI 由 handoff 後 GitHub bus 紀錄為準。
+
+---
+
+# UX5-RESEARCH-DEV-13 接手複核與修正（Claude）
+
+Antigravity2 因無法推送而交接。以下取代上節作為本候選的驗證結果；上節的 124／165／168 只屬舊提交 `c4aa8cdc`。
+
+- 接手時前任程序已退出，封存的工作樹沒有未提交修改。以 fast-forward 接上 `dc3481569dea80180b3a383f08316f475f51bb73`，再正常合併 `origin/dev@15bf3d69547b0d04b290e814fb66cfdfb431e126`，未改寫前任提交。
+- 本輪程式版本：`db21a95eca5d6b4586cef9e0080f9a26cf53f6e8`。其後只加本節；候選 SHA 以 PR head 與 handoff 為準。
+
+## 複核發現與修正
+
+| 觸發情境 | 修改位置 | `dc348156` 的程式 → 修正版 | 回歸案例 |
+| --- | --- | --- | --- |
+| 供應商已開 session，程序在寫入參考前被終止，之後正版 callback 送達 | `service.py` `receive_analyst_signature` | 原請求被作廢、版本回到 `ready_to_sign`，再送簽回 202，成為 2 筆請求並開出第二個 session → 回可重試的 503，請求與版本不變，再送簽被拒、不呼叫供應商 | `test_callback_after_crash_never_reopens_signing_for_a_second_session` |
+| 供應商呼叫仍在進行時，callback 早到且 worker 同時輪詢 | 同上，及 `request_analyst_signature` 的預約期限 | callback 作廢進行中的請求；預約列一寫入就算到期，會被 worker 轉人工 → worker 不處理，以原鍵重送 callback 後成立一份簽章 | `test_callback_and_worker_during_the_provider_call_do_not_lose_the_signature` |
+| 已轉人工的請求排在前面 | `tasks.py` `SignatureExpiryReconciler` | 佔滿每輪名額，後面的到期請求處理 0 筆 → 處理 1 筆 | `test_parked_requests_do_not_starve_later_expiries` |
+
+三案在接手版為 3 failed，修正後全部通過。缺參考轉人工的稽核原因也改為 `provider_session_unconfirmed`，原本誤記為供應商回報非等待狀態。
+
+## 命令與結果
+
+Python 3.12.3、pgserver 暫存 PostgreSQL 16，在 `db21a95e` 執行。`$PY` 為共用根目錄的 `.venv/bin/python`。
+
+| 命令 | 通過 | 失敗 | 略過 | 退出碼 |
+| --- | ---: | ---: | ---: | ---: |
+| `PYTHONPATH=.:apps/api/src $PY -m pytest -q -ra --tb=short tests/modules/report_signature`（含 PostgreSQL 56 案） | 127 | 0 | 0 | 0 |
+| `PYTHONPATH=.:apps/api/src $PY -m pytest -q -ra --tb=short tests/modules/research tests/e2e/ux5_uat/test_research.py tests/modules/people/test_ux5_signing_qualification.py tests/modules/people/test_ux5_effective_authority.py tests/modules/recovery/test_ux5_people_restore_drill.py` | 165 | 0 | 0 | 0 |
+| `node --test tests/modules/report_signature/ux5-*.test.mjs tests/modules/research/ux5-*.test.mjs` | 168 | 0 | 0 | 0 |
+| `validate_docs.py`、`validate_contracts.py`、`validate_sql.py`、`check_public_repository.py`、`longhao_platform.main --check` | 5 | 0 | 0 | 0 |
+
+未驗項：真實供應商、正式部署與容量。供應商、資格、案件與候選查詢仍是替身。同版 hosted CI 待 handoff 後由 GitHub bus 記錄。
