@@ -948,7 +948,9 @@ def test_uc04_a_e02_gap_g3_no_automatic_due_start_activation_worker_or_waiting_s
     _advance_clock(monkeypatch, harness, start_at + timedelta(seconds=1))
     harness.world.tick()  # Automatic workers only; no manual evaluate_entitlements call
     after = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
-    assert before["entitlement"]["state"] == "eligible" and after["contract_state"] == "effective"
+    assert before["entitlement"]["state"] == "eligible" and after["contract_state"] == "effective", (
+        before["entitlement"]["state"], after["contract_state"]
+    )
 
 
 # =============================================================================
@@ -1264,7 +1266,9 @@ def test_uc04_c_n01_gap_g6_no_backfill_timestamp_or_authorized_safe_retry_when_c
 
     prog = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
     retry_resp = harness.call("contract-operator", "POST", f"{SUB_APPS}/{app_id}/activation-sync/retry", {}, expect=(200, 202, 404))
-    assert "backfilled_at" in prog["legendflow"] and retry_resp.status in (200, 202)
+    assert "backfilled_at" in prog["legendflow"] and retry_resp.status in (200, 202), (
+        sorted(prog["legendflow"]), retry_resp.status
+    )
 
 
 def test_uc04_c_e01_persistent_unknown_blocks_second_activation_and_preserves_original_event(harness):
@@ -1403,7 +1407,10 @@ def test_uc04_c_e02_gap_g8_progress_still_reports_unknown_and_locked_after_contr
     }, etag='"2"')
     harness.world.tick()
     prog = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
-    assert prog["legendflow"]["state"] != "unknown" and prog["entitlement"]["state"] in {"revoked", "closed"}
+    m02_states = [row.status for row in harness.m02_state().entitlements.values() if row.contract_id == contract_id]
+    assert prog["legendflow"]["state"] != "unknown" and prog["entitlement"]["state"] in {"revoked", "closed"}, (
+        prog["legendflow"]["state"], prog["entitlement"]["state"], m02_states
+    )
 
 
 # =============================================================================
