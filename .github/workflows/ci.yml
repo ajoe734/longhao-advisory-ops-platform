@@ -424,6 +424,7 @@ jobs:
 
           TARGETS = [
               "tests/modules/agora_review/test_ux5_postgres_recovery.py",
+              "tests/modules/agora_review/test_ux5_review_postgres_store.py",
               "tests/modules/aml_cft/test_ux5_aml_migration.py",
               "tests/modules/aml_cft/test_ux5_persistence_recovery.py",
               "tests/modules/aml_cft/test_ux5_summary_composition.py",
@@ -468,6 +469,7 @@ jobs:
               "tests/modules/pricing/test_ux5_quote_persistence.py",
               "tests/modules/publication/test_ux5_postgres_composition.py",
               "tests/modules/publication/test_ux5_postgres_recovery.py",
+              "tests/modules/publication/test_ux5_publication_postgres_store.py",
               "tests/modules/report_signature/test_ux5_postgres_recovery.py",
               "tests/modules/service_cases/test_ux5_persistence_recovery.py",
           ]
