@@ -344,7 +344,9 @@ def test_malformed_or_duplicate_json_is_refused(catalog, http, ready, make_raw):
     service, port, _ = catalog
     record, body = ready
     before = service.repository.snapshot()
-    assert_problem(post(http[0], record, make_raw(body)), 422, "validation_failed")
+    problem = assert_problem(post(http[0], record, make_raw(body)), 422, "validation_failed")
+    # Refused as unreadable, not read as an empty object with fields missing.
+    assert problem["field_errors"][0]["field"] == "body"
     assert not port.calls and service.repository.snapshot() == before
 
 
