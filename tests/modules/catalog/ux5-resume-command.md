@@ -13,7 +13,8 @@
 先於 `02917b9297198487ee3594a66a4745513eb0a698` 提交可重現的失敗案例 `test_paused_listing_has_no_resume_command_gap`（僅新增測試檔，產品碼與基準 `15bf3d69` 相同）：
 
 ```bash
-PYTHONPATH=.:apps/api/src /home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python -m pytest -q tests/modules/catalog/test_ux5_resume_command.py
+VENV_PY="${VENV_PY:-.venv/bin/python}"
+PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -q tests/modules/catalog/test_ux5_resume_command.py
 ```
 
 結果（exit 1）：
@@ -43,29 +44,31 @@ tests/modules/catalog/test_ux5_resume_command.py:111: AttributeError
 環境：repo `.venv`（Python 3.12），pgserver PostgreSQL 16.2（既有 PG 案例），全部使用合成資料與 fake provider。
 
 ```bash
+VENV_PY="${VENV_PY:-.venv/bin/python}"
+
 # 基準回歸（15bf3d69）
-PYTHONPATH=.:apps/api/src /home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python -m pytest -q tests/modules/catalog qa/test_ux_v4_catalog.py
+PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -q tests/modules/catalog qa/test_ux_v4_catalog.py
 # -> 168 passed, 2 warnings in 275.21s (exit 0)
 
 # 本子卡失敗重現（02917b92）
-PYTHONPATH=.:apps/api/src /home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python -m pytest -q tests/modules/catalog/test_ux5_resume_command.py
+PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -q tests/modules/catalog/test_ux5_resume_command.py
 # -> 1 failed, 1 warning in 0.84s (exit 1; AttributeError on resume)
 
 # 本子卡專測（實作完成後）
-PYTHONPATH=.:apps/api/src /home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python -m pytest -q tests/modules/catalog/test_ux5_resume_command.py
+PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -q tests/modules/catalog/test_ux5_resume_command.py
 # -> 54 passed, 1 warning in 2.28s (exit 0; 0 skipped)
 # 最終全量回歸（c03dff60）
-PYTHONPATH=.:apps/api/src /home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python -m pytest -q tests/modules/catalog qa/test_ux_v4_catalog.py
+PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -q tests/modules/catalog qa/test_ux_v4_catalog.py
 # -> 222 passed, 2 warnings in 208.09s (0:03:28) (exit 0; 0 failed, 0 skipped; 含 DEV-9 PG 10+27+2 案、DEV-10 PG 10 案與本子卡新增 54 案)
 
 # Repository 驗證腳本（均 exit 0）
-/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python scripts/validate_docs.py
+"$VENV_PY" scripts/validate_docs.py
 # -> PASS documentation: 14 parallel modules, 240 API operations traced, 224 acceptance cases, 182 trace rows
-/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python scripts/validate_contracts.py
+"$VENV_PY" scripts/validate_contracts.py
 # -> {"status": "passed", "modules": 14, "operations": 240, "schemas": 407, "event_contracts": 64, "positive_schema_cases": 447, "negative_schema_cases": 475}
-/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python scripts/validate_sql.py
+"$VENV_PY" scripts/validate_sql.py
 # -> PASS SQL syntax: 14 files, 2819 top-level statements; runtime/RLS not implied
-/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python scripts/check_public_repository.py
+"$VENV_PY" scripts/check_public_repository.py
 # -> PASS targeted public-repository checks: 2191 files; no claim of comprehensive secret/PII scanning
 ```
 
