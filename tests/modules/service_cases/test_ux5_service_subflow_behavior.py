@@ -64,6 +64,14 @@ def refused(s, persona, method, path, body, etag, status, code):
     return answer
 
 
+def finance_denies(s, persona, path, body, etag=None):
+    """M14 leaves no audit entry for a role refusal (gap G13), so only its records are compared."""
+    before = s.world.modules["M14"].repository.snapshot()
+    assert s.call(persona, "POST", path, body, etag=etag, expect=(403,)).body["code"] == "forbidden"
+    after = s.world.modules["M14"].repository.snapshot()
+    assert (after.payments, after.refunds, after.outbox) == (before.payments, before.refunds, before.outbox)
+
+
 def interaction(s, case_id, summary, *, persona=AGENT, channel="web", direction="inbound", at=None, **extra):
     body = {"channel": channel, "direction": direction, "occurred_at": iso(at or current_time()),
             "content_asset_id": s.asset(f"合成往來 {uuid4()}").asset_id, "summary": summary, **extra}
@@ -503,7 +511,7 @@ def test_c_e01_unknown_payment_is_confirmed_on_the_original_transaction():
                 409, "refund_outcome_pending")
         unanswered = payments()
         for persona in (AGENT, MEMBER):
-            s.call(persona, "POST", "/finance/payment-intents", checkout, expect=(403,))
+            finance_denies(s, persona, "/finance/payment-intents", checkout)
         assert payments() == unanswered and [row.status for row in unanswered.values()] == ["pending"]
 
         s.call("payment-adapter", "POST", "/webhooks/payments", {
@@ -586,9 +594,9 @@ def refund_in_doubt(s, profile, case_id):
     provider = s.service("M14", "refund_provider")
     provider.register(key, "timeout")
     # Customer service may ask for the refund but can neither approve nor pay it.
-    s.call(AGENT, "POST", path + "/approval", review, etag=refund.etag, expect=(403,))
+    finance_denies(s, AGENT, path + "/approval", review, refund.etag)
     approved = s.call("finance-checker", "POST", path + "/approval", review, etag=refund.etag)
-    s.call(AGENT, "POST", path + "/execution", execution, etag=approved.etag, expect=(403,))
+    finance_denies(s, AGENT, path + "/execution", execution, approved.etag)
     assert key not in provider.submit_calls
     pending = s.call("refund-service", "POST", path + "/execution", execution, etag=approved.etag)
     checked = s.call("refund-service", "POST", path + "/execution",
