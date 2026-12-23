@@ -1,6 +1,6 @@
 # UX5-PRICING-DEV-13 服務方案版本契約提案
 
-供 [UX5-PRICING](../../../../project/ux-v5-workpackets/UX5-PRICING.md) W01（S13.1、UC-13-A）接回。基準 `262249deab`。目前只有純規則 [plans.py](../../../../apps/api/src/modules/pricing/plans.py)，沒有儲存、路由、畫面，也沒有任何呼叫端。以下的資料表、角色與接線都是提案，待各負責人審定。[實測紀錄](../../../../tests/modules/pricing/ux5-plan-versions.md)分開列。
+供 [UX5-PRICING](../../../../project/ux-v5-workpackets/UX5-PRICING.md) W01（S13.1、UC-13-A）接回。基準 `262249deea`。目前只有純規則 [plans.py](../../../../apps/api/src/modules/pricing/plans.py)，沒有儲存、路由、畫面，也沒有任何呼叫端。以下的資料表、角色與接線都是提案，待各負責人審定。[實測紀錄](../../../../tests/modules/pricing/ux5-plan-versions.md)分開列。
 
 ## 物件與狀態
 
@@ -28,6 +28,9 @@
 - 草案的每位編輯者與送審人都不能核決該版。退回後的修訂沿用這份名單。
 - 暫停以方案為範圍，指向任一已核准版本即可。暫停前已核准的版本全部停售，包含已排程者。恢復則逐版生效。
 - 暫停與恢復不需要容量讀數，來源中斷時仍能停止承接。
+- 新的核決、暫停或恢復，簽署時間不得早於 `Plan.updated_at`，否則以 `decision precedes current state` 拒絕，方案維持原狀。晚到的暫停可能漏掉較新版本，暫停入庫前簽的核准也不能解除該次暫停。已入庫的同一決定可照常重送。
+- 任何寫入都會推進 `updated_at`，包含編輯草案。暫停若因此被拒，方案仍在售。處理端須明確顯示「尚未暫停」，並請有權人依最新狀態重新簽署，不得代改簽署時間。
+- 這項檢查只在 `decide` 寫入時執行。從儲存載入時，`Plan` 只驗證版本次序與證據關係，無法得知每筆決定當時的 `updated_at`。儲存端因此只能保存 `decide` 的結果，不得自行拼接 `controls` 或 `review`。
 
 ## 報價命令如何查核有效方案與容量
 
