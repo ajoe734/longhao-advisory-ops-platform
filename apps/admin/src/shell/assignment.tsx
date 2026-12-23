@@ -273,21 +273,42 @@ export function useAssignments(fetcher: typeof fetch, reload: () => void) {
   return { session, entries };
 }
 
+const panelId = (id: string) => "assignment-panel:" + id;
+const noticeId = (id: string) => "assignment-notice:" + id;
+
+/** The one place that decides where the keyboard goes: this item's section, its row, its notice, then the list. */
+function land(id: string) {
+  if (document.activeElement !== document.body) return;
+  const panel = document.getElementById(panelId(id));
+  if (panel) panel.focus({ preventScroll: true });
+  // Rows and list controls can be off screen, so these scroll into view.
+  else (document.getElementById(id)?.querySelector<HTMLElement>("h3 button") ?? document.getElementById(noticeId(id))
+    ?? document.querySelector<HTMLElement>('.workbench .work-item h3 button, .workbench [data-state="empty"] button')
+    ?? document.querySelector<HTMLElement>('[data-state="failed"] button') ?? document.getElementById("main"))?.focus();
+}
+/** Ref for every control and region here that can disappear while it holds focus. */
+const handsOver = (id: string) => (element: HTMLElement | null) => () => {
+  // React runs this before removing the element. What replaces it is only known once the
+  // commit is complete: the same update can also remove the row or move the notice.
+  if (element?.contains(document.activeElement)) queueMicrotask(() => land(id));
+};
+
 export function AssignmentNotice({ session, entry }: { session: Assignments; entry: Entry }) {
   const id = entry.item.work_item_id;
-  if (!unresolved(entry)) return <div role={entry.phase === "done" ? "status" : "alert"} data-assignment={entry.phase}>
+  const region = { ref: handsOver(id), id: noticeId(id), tabIndex: -1, "data-assignment": entry.phase };
+  if (!unresolved(entry)) return <div {...region} role={entry.phase === "done" ? "status" : "alert"}>
     <p>{entry.item.title}：{entry.text}</p>
-    <button type="button" onClick={() => session.dismiss(id)}>知道了</button>
+    <button type="button" ref={handsOver(id)} onClick={() => session.dismiss(id)}>知道了</button>
   </div>;
   const label = actionLabel[entry.action];
-  if (entry.phase === "sending") return <p role="status" data-assignment="sending">
+  if (entry.phase === "sending") return <p {...region} role="status">
     {entry.item.title}：{label}送出中，對象 {entry.target.name}，請勿重複送出。</p>;
-  return <div role="alert" data-assignment="unknown">
+  return <div {...region} role="alert">
     <p>{entry.item.title}：{label}結果未知，對象 {entry.target.name}，送出 {taipeiTime(entry.sent)}，
       最後查詢 {entry.checked ? taipeiTime(entry.checked) : "尚未查詢"}。請先查詢原筆，確認前不可另送。</p>
     {entry.note && <p>{entry.note}</p>}
-    <button type="button" onClick={() => void session.query(id)}>查詢原筆</button>
-    {entry.unchanged && <button type="button" onClick={() => session.resend(id)}>以原請求重送</button>}
+    <button type="button" ref={handsOver(id)} onClick={() => void session.query(id)}>查詢原筆</button>
+    {entry.unchanged && <button type="button" ref={handsOver(id)} onClick={() => session.resend(id)}>以原請求重送</button>}
   </div>;
 }
 
@@ -303,7 +324,6 @@ export function AssignmentPanel({ item, identity, fetcher, session, entry, revis
   const [original, setOriginal] = useState<Original | "loading" | "failed">("loading");
   const [draft, setDraft] = useState<Draft | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const section = useRef<HTMLElement>(null);
   const actor = identity.actor_id;
   useEffect(() => {
     if (!supported) return;
@@ -316,38 +336,34 @@ export function AssignmentPanel({ item, identity, fetcher, session, entry, revis
 
   if (!item.assignment) return null;
   const busy = unresolved(entry);
-  const close = () => {
-    // The pressed button is about to disappear. Keep keyboard users in this section.
-    section.current?.focus({ preventScroll: true });
-    setDraft(null);
-  };
+  const handOver = handsOver(item.work_item_id);
   let choices = null;
   if (supported && !busy && !draft) {
     if (original === "loading") choices = <p role="status">正在核對原件的承辦人與資格…</p>;
     else if (original === "failed") choices = <p role="alert">無法核對原件，暫不提供接手或轉派。
-      <button type="button" onClick={() => setAttempt(value => value + 1)}>重新核對</button></p>;
+      <button type="button" ref={handOver} onClick={() => setAttempt(value => value + 1)}>重新核對</button></p>;
     else {
       const take = offers.includes("take_over") && original.canTake;
       const transfer = offers.includes("transfer") && original.people.some(row => row.id !== original.holder);
       choices = <>
         <p>原件 v{original.version}・目前承辦人：{original.holder ?? "待指派"}</p>
-        {take && <button type="button" onClick={() => setDraft({ action: "take_over", original })}>接手</button>}
-        {transfer && <button type="button" onClick={() => setDraft({ action: "transfer", original })}>轉派</button>}
+        {take && <button type="button" ref={handOver} onClick={() => setDraft({ action: "take_over", original })}>接手</button>}
+        {transfer && <button type="button" ref={handOver} onClick={() => setDraft({ action: "transfer", original })}>轉派</button>}
         {!take && <p>不可接手：{original.holder ? "此工作已有承辦人。" : offers.includes("take_over") ? "您目前不符合接手條件。" : condition}</p>}
         {!transfer && <p>不可轉派：{offers.includes("transfer") ? "目前沒有合資格的接手人。" : condition}</p>}
       </>;
     }
   }
-  return <section ref={section} tabIndex={-1} aria-label="責任指派">
+  return <section ref={handOver} id={panelId(item.work_item_id)} tabIndex={-1} aria-label="責任指派">
     <h4>接手與轉派</h4>
     {entry && <AssignmentNotice session={session} entry={entry} />}
     {!supported && <p>不提供接手或轉派：{condition}</p>}
     {choices}
     {draft && !busy && supported && <AssignmentForm item={item} draft={draft} identity={identity} command={COMMANDS[operation]!}
-      fetcher={fetcher} cancel={close} submit={(target, body) => {
+      fetcher={fetcher} cancel={() => setDraft(null)} submit={(target, body) => {
         session.submit({ item: { work_item_id: item.work_item_id, title: item.title }, operation, objectId,
           action: draft.action, target, version: draft.original.version, body });
-        close();
+        setDraft(null);
       }} />}
   </section>;
 }
@@ -380,7 +396,7 @@ function AssignmentForm({ item, draft: { action, original }, identity, command, 
     if (!target) return;
     submit(target, JSON.stringify(command.body(target.id, { reason: text("reason"), evidence: text("evidence"), due: text("due") })));
   };
-  return <form onSubmit={send} aria-label={`確認${label}`}>
+  return <form ref={handsOver(item.work_item_id)} onSubmit={send} aria-label={`確認${label}`}>
     <h4 ref={heading} tabIndex={-1}>確認{label}：{item.title}</h4>
     <p>原件 v{original.version}・目前承辦人：{original.holder ?? "待指派"}</p>
     {action === "take_over" && <p>接手人：{identity.label}（{identity.actor_id}）</p>}
