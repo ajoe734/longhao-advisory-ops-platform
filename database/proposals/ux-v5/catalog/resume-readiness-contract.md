@@ -26,7 +26,7 @@
 | 欄位 | 內容 |
 | --- | --- |
 | `paused_source` | 暫停中的紀錄、版本、來源版本與摘要 |
-| `action_source` | 應處理的來源修訂。沒有較新或遭隔離的收件時為 null |
+| `action_source` | 應處理的來源修訂。有比可用來源新的隔離修訂時，指向其中版本最新者。沒有較新修訂或待處理的隔離收件時為 null |
 | `conditions` | 下表十項。每項有 `status`、`reason`、`source`、`review`、`pending_role`、`details` |
 | `open_conditions`、`restriction_retained` | 尚未滿足的項目，以及是否保留限制 |
 | `pending_roles` | 待處理角色，依項目順序，不重複 |
@@ -38,8 +38,8 @@
 | 項目 | 已滿足 | 未滿足 | 未知 |
 | --- | --- | --- | --- |
 | `pause_release` 暫停解除 | 目前不會出現 | 無 | `release_not_recorded`：附暫停原因、時間與審查紀錄，但系統沒有解除限制的紀錄。`pause_evidence_missing`：暫停紀錄缺失 |
-| `current_approval` 最近核准版 | 核准版仍是最新來源 | `newer_source_revision`、`latest_source_quarantined`、`never_approved` | 無 |
-| `source_recovery` 來源恢復 | 暫停後收到可用的新修訂 | `latest_source_quarantined`，附隔離碼 | `no_source_after_pause` |
+| `current_approval` 最近核准版 | 核准版仍是最新來源 | `newer_source_revision`、`latest_source_quarantined`（應處理的修訂遭隔離）、`never_approved` | 無 |
+| `source_recovery` 來源恢復 | 暫停後收到可用的新修訂 | `latest_source_quarantined`，附造成未恢復的隔離修訂與隔離碼 | `no_source_after_pause` |
 | `risk_level` 風險等級 | 暫停後的來源與核准版等級相同 | `risk_level_changed`，附兩個等級 | `latest_source_quarantined`、`no_approved_baseline`、`no_source_after_pause` |
 | `product_review`、`research_review`、`compliance_review` 各角色複核 | 暫停後已複核應處理的修訂 | `no_review_after_pause`、`review_predates_pause`、`latest_source_quarantined`、`revision_changes_requested`、`revision_paused` | 無 |
 | `service_links` 服務關聯 | 關聯證據完整且在有效期內 | 無 | `unavailable`、`expired`、`incomplete`、`unverified` |
@@ -49,8 +49,10 @@
 ### 判讀規則
 
 - 來源新舊沿用 `_source_order`，核准版沿用 `_latest_approval`。收件先後只用來找最後收到的來源，順序取自沿革清單，PostgreSQL 為 `received_no`。
-- 暫停後最後收到的來源遭隔離，一律視為來源未恢復，包括較晚送達的舊版本。此時若已有較新的可用修訂，`action_source` 仍指向該修訂。
-- 暫停前收到的隔離來源，版本比可用來源新時仍列為未解。比可用來源舊的，審查人員當時已經知道，不再重提。
+- 先看有沒有比最新可用來源更新的隔離修訂，有多筆時取版本最新者。只要存在，來源恢復與最近核准版都未滿足，風險等級未知，`action_source` 指向該修訂。暫停前或暫停後收到都一樣。
+- 之後送達的舊版本，不論遭隔離或可用，都不會取代上述修訂。舊版本即使完成複核也不算數。收到更新的可用修訂後才解除。
+- 沒有上述修訂時，再看最後收到的來源。它在暫停後收到且遭隔離，就視為來源未恢復，包括較晚送達的舊版本。此時若已有較新的可用修訂，`action_source` 仍指向該可用修訂。
+- 暫停前收到、且比可用來源舊的隔離來源，審查人員當時已經知道，不再重提。
 - 隔離來源不能證明風險等級，因此回未知，也不顯示它的等級。
 - 風險等級改變後，即使研究已複核仍維持未滿足，待處理角色由研究轉為法遵。會員重評方案屬於 W03。
 - 風險等級「已滿足」只表示等級未變，研究是否確認看 `research_review`。
