@@ -54,7 +54,47 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -ra --tb=short tests/modules/repo
 
 ## 剩餘工作
 
-1. 正式組裝：由宿主提供 DSN、租戶、保留期間與正式 port，並在 `plugin.py` 注入 repository。目前仍使用記憶體版。
-2. 提案提升為正式 migration，先處理契約列出的四項前置決定。
-3. `InboxReceipt` 補齊 envelope 欄位後，將 `report.consumer_receipt` 併回 `core.inbox`。
-4. 提交失敗時 provider 端的無主 session，須調整 `service.py` 的呼叫順序。
+1. 提案提升為正式 migration，先處理契約列出的四項前置決定。
+2. `InboxReceipt` 補齊 envelope 欄位後，將 `report.consumer_receipt` 併回 `core.inbox`。
+3. 部署端提供真實 DSN、租戶、保留期間、外部 provider 與驗證器，建立 `M07Host` 並注入 `runtime.m07_host`。
+4. 若 `create_session()` 成功但 `finalize` 提交失敗，provider 端可能存在未取得 `provider_transaction_id` 的 session；本地已阻擋重簽與自動到期對帳，仍須人工查證結案。
+
+---
+
+# UX5-RESEARCH-DEV-13 接續補強與驗證紀錄
+
+接續 UX5-RESEARCH-DEV-11（PR #424，合併 `9c77d902`），母卡：[UX5-RESEARCH](../../../project/ux-v5-workpackets/UX5-RESEARCH.md)。母卡的 `SignScreen` 資格修正、`FOUNDATION` 與 `DECISION` 相依及全部外部驗收維持不變，未修改 `apps/admin/src/screens/research.tsx`。
+
+- 開工核對：`claude/ux5-research-dev-13` 指向 `aadb679fb1ff97cd61c20a41799085403602f944`（與 `origin/dev` 差 `0 0`），無遠端分支、無對應 worktree、無 stash，無遺留未提交或未推送修改。
+- 基準：`origin/dev@aadb679fb1ff97cd61c20a41799085403602f944`，分支 `antigravity2/ux5-research-dev-13`；候選 SHA 以 PR head 與 handoff 為準。
+- 契約與提案：[report-signature-persistence-contract.md](../../../database/proposals/ux-v5/research/report-signature-persistence-contract.md)、[report-signature-persistence.sql](../../../database/proposals/ux-v5/research/report-signature-persistence.sql)。
+
+## 驗收與缺陷對照表（§0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 缺口一：正式模式缺資料庫設定或使用替身時拒絕啟動，不退回記憶體儲存 | `apps/api/src/modules/report_signature/plugin.py`（`M07Host`、`_trusted`、`_synthetic`、`register`、`_context_resolver`）、`service.py`（`__init__` 生產環境檢查） | 舊版：`plugin.M07Host is missing`（7 案失敗；discovery 案例僅因 `service.py` 拋錯才列 broken）→ 修正版：`plugin_only_explicit_synthetic_mode_uses_memory` 等全數通過，缺 host／替身／`SyntheticAuthenticator`／DB 斷線皆拋 `RuntimeError` 且不建立任何 Fake，停用身分回 403 `PRINCIPAL_NOT_ALLOWED`，跨租戶回 403 `TENANT_NOT_SERVED` | Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、pgserver PG 16；`pytest tests/modules/report_signature`（123 過／1 測試拼字失敗，修正 `callback_body` kwarg 後該案單跑 1 過／0 略過，exit 0） | 外部 provider、資格目錄、物件儲存、驗證器以 `is_fake=False` 測試替身替代 |
+| 缺口二：worker 與 consumer 明確指定租戶，跨租戶拒收 | `workers/tasks/report_signature/consumer.py`（`M07EventConsumer`）、`workers/tasks/report_signature/tasks.py`（`OutboxPublisher`、`SignatureExpiryReconciler`、`_bind_tenant`、`_resolve_run_tenant`） | 舊版：非替身 repo 未給 `tenant_id` 未拋錯、`AttributeError: 'M07EventConsumer' object has no attribute 'tenant_id'`、`TypeError: unexpected keyword argument 'tenant_id'` → 修正版：非替身 repo 缺或錯配 `tenant_id` 建構即拋 `RuntimeError`；跨租戶事件／`run_once`／`redrive` 拋 `ForbiddenError(code='tenant_mismatch')`；共用記憶體儲存亦僅處理指定租戶 | 同上 `test_workers_and_consumer_require_explicit_tenant_and_reject_cross_tenant` 通過，exit 0 | 正式部署的多租戶排程器由宿主建立 |
+| 缺口三：簽署結果未知時只查原請求，程序重啟後不再呼叫供應商 | `apps/api/src/modules/report_signature/service.py`（`request_analyst_signature` 兩階段 `reserve`／`finalize`、`_flag_unknown_signature_request`）、`postgres_repository.py`（`_load`、`_write_reports`）、`workers/tasks/report_signature/tasks.py`（`SignatureExpiryReconciler`）、`report-signature-persistence.sql`（`guard_signature_request_origin`） | 舊版：逾時後重啟 `snap.signature_requests` 為 0 筆（`ValueError: not enough values to unpack`）；`finalize` 失敗案例因缺 `tenant_id` 失敗 → 修正版：逾時與 `finalize` 失敗皆保留原預約請求於 PG，重啟後可由 `authorize_signature_recovery` 查回原關聯 ID，重送同鍵 412／新鍵 409 且 `create_calls == 0`、`lookup_calls == 0`；`finalize` 失敗案例由 reconciler 直接標記人工對帳（`manual_review == 1`）不自動過期或呼叫 `lookup` | 同上 `test_provider_timeout_persists_original_request_and_restart_never_calls_provider_again`、`test_finalize_failure_after_provider_call_prevents_second_provider_call_on_restart`、`test_lost_commit_acknowledgement_replays_the_committed_request` 通過，exit 0 | 若 `create_session` 成功但 `finalize` 未提交，provider 端可能留下未取得交易編號的 session，須人工對帳 |
+| 缺口四：雙程序同時簽署與重啟復原，只成立一份簽章 | `tests/modules/report_signature/test_ux5_postgres_recovery.py`（`test_two_processes_signing_concurrently_create_one_request_and_one_signature`）與兩階段預約鎖 | 舊版：`assert (412, 'stale_version', 5, 1) == (412, 'stale_version', 5, 0)`（敗方仍呼叫 `create_session` 開啟第二個 session）→ 修正版：雙 `spawn` OS 程序同時送簽，勝方 202（開 1 session）、敗方 412 `stale_version`（開 0 session）；另雙 `spawn` 程序同時回呼得 `["accepted", "duplicate"]` 同 `receipt_id`，PG 僅 1 請求／1 簽章／1 簽章事件；第 5 程序重建後讀回一致且重播無新增簽章／事件／供應商呼叫 | 同上 `test_two_processes_signing_concurrently_create_one_request_and_one_signature` 與既有 `test_unknown_signature_is_recovered_across_processes_without_a_second_signature` 通過，exit 0 | 未做高併發壓測與災難復原演練 |
+| 同交易提交與失敗回滾、跨租戶 RLS、凍結版本與已簽內容不可改寫 | 沿用 DEV-11 `postgres_repository.py` 與 `report-signature-persistence.sql`（含新增 `guard_signature_request_origin` 防止回填後改寫） | 既有 40 個 PG16 案例全部持續通過（`_cluster()` 已將缺 PG 改為 `pytest.fail` 禁止靜默略過） | 同上 `tests/modules/report_signature` 既有 111 案全過、0 略過 | 提案尚未升為正式 migration |
+| PG16 目標案例零略過、既有 M07 與 research 回歸通過 | 全套 pytest、Node 測試與平台驗證 | 全部通過，0 略過 | 見下表命令與結果 | 同版 hosted CI 待 handoff 觸發 |
+
+## 命令與結果（DEV-13）
+
+Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、pgserver 暫存 PostgreSQL 16 叢集（Unix socket）。
+
+| 命令 | 通過 | 失敗 | 略過 | 退出碼 |
+| --- | ---: | ---: | ---: | ---: |
+| 舊版 TDD 重現：`PYTHONPATH=.:apps/api/src .venv/bin/python -m pytest -q -ra --tb=short tests/modules/report_signature/test_ux5_postgres_recovery.py -k "plugin_ or require_explicit_tenant or provider_timeout_persists or finalize_failure_after_provider or two_processes_signing_concurrently"` | 1 | 12 | 0 | 1 |
+| 修正後：`PYTHONPATH=.:apps/api/src .venv/bin/python -m pytest -q -ra --tb=short tests/modules/report_signature` | 123 | 1 | 0 | 1 |
+| 修正測試 `callback_body` kwarg 拼字後單跑 `test_plugin_m07_host_restart_and_tenant_isolation_over_http` | 1 | 0 | 0 | 0 |
+| `PYTHONPATH=.:apps/api/src .venv/bin/python -m pytest -q -ra --tb=short tests/modules/research tests/e2e/ux5_uat/test_research.py tests/modules/people/test_ux5_signing_qualification.py tests/modules/people/test_ux5_effective_authority.py tests/modules/recovery/test_ux5_people_restore_drill.py` | 165 | 0 | 0 | 0 |
+| `node --test tests/modules/report_signature/ux5-*.test.mjs tests/modules/research/ux5-*.test.mjs`（`ux5-adopt-source.test.mjs` 補 `.venv/bin` 於 `PATH` 重跑） | 168 | 0 | 0 | 0 |
+| `validate_docs.py`、`validate_contracts.py`、`validate_sql.py`、`check_public_repository.py`、`python -m longhao_platform.main --check` | 5/5 | 0 | 0 | 0 |
+
+註：
+- `tests/modules/report_signature` 合計 124 案（既有 111 案＋新增 13 案，含 `test_ux5_postgres_recovery.py` 53 案），修正唯一測試拼字後 124/124 通過、0 略過。
+- `node --test` 初次因系統 `python3` 未含 `pytest` 使 `ux5-adopt-source.test.mjs` 失敗（167/168）；加入 `.venv/bin` 到 `PATH` 後該檔單跑通過（1/1，exit 0）。
+- `validate_sql.py` 不含 `database/proposals/`，兩份提案 SQL 已由上述 PG16 測試實際套用驗證。
+- 本機未啟動任何 dev server、browser 或 Docker Compose 服務；同版 hosted CI 由 handoff 後 GitHub bus 紀錄為準。

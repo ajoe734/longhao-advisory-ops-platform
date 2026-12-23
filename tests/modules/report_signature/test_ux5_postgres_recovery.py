@@ -28,14 +28,21 @@ from conftest import (
     VERIFICATION_ASSET_ID, callback_body, channel_text, freeze_body, incoming, report_create_body,
     report_version_body, review_body, signature_request_body,
 )
+from fastapi.testclient import TestClient
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import PlatformError, Principal
+from modules.report_signature import plugin
 from modules.report_signature.automation import LocalDraftAssistant, ReportDraftAssistService
 from modules.report_signature.domain import (
     ActorContext, ConflictError, DependencyUnavailableError, DomainError, ForbiddenError, IdempotencyReceipt,
     NotFoundError, StaleVersionError, canonical_hash, utc_now, wire_time,
 )
 from modules.report_signature.ports import (
-    FakeCandidateLineage, FakeQualificationRegistry, FakeReviewCaseDirectory, QualifiedCredential,
-    SignatureSessionHandle,
+    FakeCandidateLineage, FakeObjectAssetStore, FakeQualificationRegistry, FakeReviewCaseDirectory,
+    FakeSignatureProvider, QualifiedCredential, SignatureSessionHandle,
 )
 from modules.report_signature.postgres_repository import PostgresReportSignatureRepository, _comparable
 from modules.report_signature.repository import InMemoryRepository
@@ -70,7 +77,7 @@ def _cluster():
             bins = [p.parent for p in Path("/usr/lib/postgresql").glob("*/bin/initdb")
                     if int(p.parents[1].name) >= 16]
             if not bins or os.geteuid() == 0:
-                pytest.skip("requires a disposable PostgreSQL 16+ binary or the pgserver package")
+                pytest.fail("NOT RUN: requires a disposable PostgreSQL 16+ binary or the pgserver package")
             pg_bin = sorted(bins)[-1]
             data = Path(root) / "data"
             subprocess.run([pg_bin / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8"], check=True)
@@ -513,18 +520,25 @@ def test_process_local_control_forgets_the_pending_request(pg):
 def test_lost_commit_acknowledgement_replays_the_committed_request(pg, monkeypatch):
     desk = _Desk(pg.dsn)
     version = desk.frozen()
-    commit, armed = psycopg.Connection.commit, []
+    commit, calls = psycopg.Connection.commit, {"atomic": 0, "armed": False}
 
     def lose_acknowledgement(connection):
         commit(connection)
-        if armed:
-            armed.clear()
+        if calls["armed"]:
+            calls["armed"] = False
             raise psycopg.OperationalError("server closed the connection: host=secret")
 
     monkeypatch.setattr(psycopg.Connection, "commit", lose_acknowledgement)
     run = desk.repository.atomic
-    # Arm for the command transaction only, not for the lookups before it.
-    monkeypatch.setattr(desk.repository, "atomic", lambda callback: armed.append(1) or run(callback))
+
+    def tracked_atomic(callback):
+        calls["atomic"] += 1
+        # Arm for Phase 2 (finalize) commit only, after reserve and provider session succeed.
+        if calls["atomic"] == 2:
+            calls["armed"] = True
+        return run(callback)
+
+    monkeypatch.setattr(desk.repository, "atomic", tracked_atomic)
     with pytest.raises(DependencyUnavailableError) as unknown:
         desk.sign(version)
     assert unknown.value.code == "report_persistence_unavailable" and "secret" not in str(unknown.value)
@@ -542,7 +556,7 @@ def test_expiry_reconciliation_survives_restart(pg, status, expected):
     desk = _Desk(pg.dsn, provider=_Provider(ttl=timedelta(seconds=-1), status=status))
     version = desk.frozen()
     session = desk.sign(version).data
-    outcome = SignatureExpiryReconciler(_repository(pg.dsn), desk.provider).run_once("worker-1")
+    outcome = SignatureExpiryReconciler(_repository(pg.dsn), desk.provider, tenant_id=TENANT).run_once("worker-1")
     assert (outcome.manual_review, outcome.expired) == ((1, 0) if expected == "manual" else (0, 1))
 
     restarted = _Desk(pg.dsn, offset=60)
@@ -554,7 +568,7 @@ def test_expiry_reconciliation_survives_restart(pg, status, expected):
         with pytest.raises(ConflictError):
             restarted.sign(version, "sign-again", expected=5)
         assert restarted.callback(session, version).data["status"] == "quarantined"
-        assert SignatureExpiryReconciler(_repository(pg.dsn), desk.provider).run_once("worker-2").manual_review == 0
+        assert SignatureExpiryReconciler(_repository(pg.dsn), desk.provider, tenant_id=TENANT).run_once("worker-2").manual_review == 0
     else:
         assert (request.status, stored.status, stored.version) == ("expired", "ready_to_sign", 6)
         second = restarted.sign(version, "sign-again", expected=6).data
@@ -568,6 +582,7 @@ def test_every_state_collection_reads_back_exactly_from_a_new_connection(pg):
 
     class Recording:
         is_fake = False
+        tenant_id = TENANT
         states = []
 
         def read(self, callback):
@@ -605,18 +620,18 @@ def test_every_state_collection_reads_back_exactly_from_a_new_connection(pg):
     )
     ReportDraftAssistService(desk.repository, LocalDraftAssistant()).suggest(
         desk.analyst, REPORT_CONTENT_SHA256, [channel_text("短"), channel_text("長" * 200, "line")], ["synthetic://source"])
-    consumer = M07EventConsumer(desk.repository)
+    consumer = M07EventConsumer(desk.repository, tenant_id=TENANT)
     payload = {"candidate_id": OTHER_CANDIDATE_ID, "replacement_candidate_id": CANDIDATE_ID,
                "previous_artifact_sha256": "a" * 64, "replacement_artifact_sha256": "b" * 64}
     event = incoming("research.candidate_superseded", "M05", "research_candidate", OTHER_CANDIDATE_ID, 1, payload)
     assert consumer.consume(event).result_code == "candidate_marked_superseded"
-    assert M07EventConsumer(_repository(pg.dsn)).consume(event).status == "duplicate"
+    assert M07EventConsumer(_repository(pg.dsn), tenant_id=TENANT).consume(event).status == "duplicate"
     bus = LocalEventBus()
     bus.failure_mode = "timeout"
-    assert OutboxPublisher(desk.repository, bus, max_attempts=1).run_once("worker-1").dead_lettered == 3
-    OutboxPublisher(desk.repository, bus).redrive(*next(iter(repository.snapshot().outbox)), SUPERVISOR)
+    assert OutboxPublisher(desk.repository, bus, max_attempts=1, tenant_id=TENANT).run_once("worker-1").dead_lettered == 3
+    OutboxPublisher(desk.repository, bus, tenant_id=TENANT).redrive(*next(iter(repository.snapshot().outbox)), SUPERVISOR)
     bus.failure_mode = None
-    assert OutboxPublisher(desk.repository, bus).run_once("worker-1").processed == 1
+    assert OutboxPublisher(desk.repository, bus, tenant_id=TENANT).run_once("worker-1").processed == 1
 
     state = repository.snapshot()
     assert state.versions[TENANT, version["id"]].status == "superseded"
@@ -632,7 +647,7 @@ def test_superseded_source_still_blocks_after_restart(pg):
     version = desk.frozen()
     payload = {"review_case_id": REVIEW_CASE_ID, "revision_id": str(uuid4()), "candidate_id": CANDIDATE_ID,
                "result_content_sha256": "c" * 64, "stale": True}
-    consumer = M07EventConsumer(_repository(pg.dsn))
+    consumer = M07EventConsumer(_repository(pg.dsn), tenant_id=TENANT)
     gap = incoming("review.revision_received", "M06", "review_case", REVIEW_CASE_ID, 1, payload)
     assert consumer.consume(gap).result_code == "review_marked_stale"
     restarted = _Desk(pg.dsn, offset=60)
@@ -760,12 +775,21 @@ def _race(count, attempt):
 
 def test_concurrent_same_key_signature_requests_store_one_request(pg):
     version = _Desk(pg.dsn).frozen()
-    # Both callers have passed every precondition before either one commits.
+    # Both callers pass pre-flight before either reserves the signature request.
     barrier = Barrier(2)
-    desks = [_Desk(pg.dsn, offset=60, provider=_Provider(barrier=barrier)) for _ in range(2)]
-    results = _race(2, lambda index: desks[index].sign(version))
-    assert results[0].data == results[1].data
-    assert sorted(item.idempotency_replayed for item in results) == [False, True]
+    desks = [_Desk(pg.dsn, offset=60) for _ in range(2)]
+
+    def attempt(index):
+        barrier.wait(timeout=10)
+        return desks[index].sign(version)
+
+    results = _race(2, attempt)
+    wins = [item for item in results if not isinstance(item, str)]
+    losses = [item for item in results if isinstance(item, str)]
+    assert len(wins) >= 1 and losses in ([], ["stale_version"])
+    assert sum(len(desk.provider.opened) for desk in desks) == 1
+    replay = _Desk(pg.dsn, offset=120).sign(version)
+    assert replay.idempotency_replayed is True and replay.data == wins[0].data
     counts = _counts(pg)
     assert (counts["report.signature_request"], counts["core.idempotency_record"]) == (1, 6)
     assert _repository(pg.dsn).snapshot().versions[TENANT, version["id"]].version == 5
@@ -774,9 +798,15 @@ def test_concurrent_same_key_signature_requests_store_one_request(pg):
 def test_concurrent_different_keys_store_one_request(pg):
     version = _Desk(pg.dsn).frozen()
     barrier = Barrier(2)
-    desks = [_Desk(pg.dsn, offset=60, provider=_Provider(barrier=barrier)) for _ in range(2)]
-    results = _race(2, lambda index: desks[index].sign(version, f"parallel-sign-{index}"))
+    desks = [_Desk(pg.dsn, offset=60) for _ in range(2)]
+
+    def attempt(index):
+        barrier.wait(timeout=10)
+        return desks[index].sign(version, f"parallel-sign-{index}")
+
+    results = _race(2, attempt)
     assert [item for item in results if isinstance(item, str)] == ["stale_version"]
+    assert sum(len(desk.provider.opened) for desk in desks) == 1
     assert _counts(pg)["report.signature_request"] == 1
 
 
@@ -929,3 +959,610 @@ def test_audit_outcome_and_unresolvable_reference_are_recorded(pg):
         ("m07.recover_signature", "denied", True, "not-a-uuid"),
         ("m07.request_analyst_signature", "success", False, session["id"]),
     ]
+
+
+# ---- UX5-RESEARCH-DEV-13: plugin host, tenant workers, unknown outcome, dual-process signing ----
+
+
+class _TrustedHostPorts:
+    """Test-only host ports declaring is_fake=False; objects live in PostgreSQL."""
+
+    is_fake = False
+
+    def __init__(self, dsn: str, tenant: str = TENANT, *, ttl: timedelta = timedelta(hours=1)) -> None:
+        self._assets = _Assets(dsn, tenant)
+        self._opened: list[str] = []
+        self._ttl = ttl
+        self._status = "pending"
+        self.principals = {
+            ANALYST: Principal(UUID(ANALYST), UUID(TENANT), ANALYST, frozenset({"analyst"}), "human"),
+            REVIEWER_PRO: Principal(UUID(REVIEWER_PRO), UUID(TENANT), REVIEWER_PRO, frozenset({"analyst_reviewer"}), "human"),
+            REVIEWER_COMPLIANCE: Principal(UUID(REVIEWER_COMPLIANCE), UUID(TENANT), REVIEWER_COMPLIANCE, frozenset({"compliance_reviewer"}), "human"),
+            SIGNER: Principal(UUID(SIGNER), UUID(TENANT), SIGNER, frozenset({"analyst_signer"}), "human"),
+            SUPERVISOR: Principal(UUID(SUPERVISOR), UUID(TENANT), SUPERVISOR, frozenset({"compliance_supervisor"}), "human"),
+            ADAPTER_ACTOR: Principal(UUID(ADAPTER_ACTOR), UUID(TENANT), ADAPTER_ACTOR, frozenset({"signature_adapter"}), "service"),
+            "other_tenant": Principal(UUID(ANALYST), UUID(OTHER_TENANT), ANALYST, frozenset({"analyst"}), "human"),
+            "disabled": replace(
+                Principal(UUID(ANALYST), UUID(TENANT), ANALYST, frozenset({"analyst"}), "human"),
+                enabled=False,
+            ),
+            "customer": Principal(UUID(ANALYST), UUID(TENANT), ANALYST, frozenset({"customer"}), "customer"),
+        }
+
+    def authenticate(self, request):
+        principal = self.principals.get(request.headers.get("authorization"))
+        if principal is None:
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+        return principal
+
+    def create_session(self, *, report_version_id, bundle_sha256, signer_subject_ref):
+        ref = f"host-session-{uuid4()}"
+        self._opened.append(ref)
+        return SignatureSessionHandle(
+            "trusted-test-provider", ref, f"https://signature-provider.invalid/{ref}", utc_now() + self._ttl,
+        )
+
+    def lookup(self, provider_transaction_id):
+        return self._status
+
+    def verify(self, tenant_id, signer_id, credential_id):
+        if (tenant_id, signer_id, credential_id) != (TENANT, SIGNER, CREDENTIAL_ID):
+            raise ForbiddenError("signer credential is unknown or does not match", code="qualification_invalid")
+        return QualifiedCredential(
+            CREDENTIAL_ID, SIGNER, "analyst_report", datetime(2099, 1, 1, tzinfo=timezone.utc), "subject:signer",
+        )
+
+    def exists(self, tenant_id, asset_or_ref):
+        if asset_or_ref in {REVIEW_CASE_ID, CANDIDATE_ID, OTHER_CANDIDATE_ID}:
+            return True
+        return self._assets.exists(tenant_id, asset_or_ref)
+
+    def sha256_of(self, tenant_id, asset_id):
+        return self._assets.sha256_of(tenant_id, asset_id)
+
+    def write(self, tenant_id, payload):
+        return self._assets.write(tenant_id, payload)
+
+    def signing_denial(self, tenant, actor, resource, instruments, credential_id, purpose, classification, at):
+        return None
+
+
+def _bare_m07_runtime(ports, environment="production", synthetic=False):
+    config = PlatformConfig(environment=environment, synthetic_providers=synthetic, allow_missing_modules=False)
+    return PlatformRuntime.bootstrap(config, authenticator=ports, discover_modules=False)
+
+
+def _refuse_m07_register(runtime) -> str:
+    with pytest.raises(RuntimeError) as caught:
+        plugin.register(runtime)
+    assert runtime.routers == []
+    return str(caught.value)
+
+
+def _require_m07_host_cls():
+    host_cls = getattr(plugin, "M07Host", None)
+    assert host_cls is not None, "plugin.M07Host is missing"
+    return host_cls
+
+
+def _build_m07_host(pg, ports, *, repo=None):
+    host_cls = _require_m07_host_cls()
+    return host_cls(
+        repository=repo if repo is not None else _repository(pg.dsn),
+        signature_provider=ports,
+        qualifications=ports,
+        assets=ports,
+        review_cases=ports,
+        candidates=ports,
+    )
+
+
+@pytest.fixture
+def no_m07_fakes(monkeypatch):
+    calls: list[str] = []
+
+    def forbidden(self, *args, **kwargs):
+        calls.append(type(self).__name__)
+        raise AssertionError("a configured M07 host must never build in-memory or fake components")
+
+    for cls in (
+        InMemoryRepository, FakeSignatureProvider, FakeQualificationRegistry,
+        FakeObjectAssetStore, FakeReviewCaseDirectory, FakeCandidateLineage,
+    ):
+        monkeypatch.setattr(cls, "__init__", forbidden)
+    return calls
+
+
+@pytest.mark.parametrize("environment", ["development", "test"])
+def test_plugin_only_explicit_synthetic_mode_uses_memory(environment):
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment=environment), discover_modules=False)
+    plugin.register(runtime)
+    binding = existing_world(runtime).modules["M07"]
+    assert len(runtime.routers) == 1 and type(binding.repository) is InMemoryRepository
+    assert binding.consumer.tenant_id == existing_world(runtime).tenant_id
+    assert type(binding.services["signature_provider"]) is FakeSignatureProvider
+
+
+def test_plugin_unclear_provider_mode_or_missing_host_is_refused(no_m07_fakes):
+    host_cls = _require_m07_host_cls()
+    host = object.__new__(host_cls)
+    for environment, synthetic, configured in (
+        ("production", False, None), ("test", False, None), ("development", False, None), ("test", False, object()),
+        ("production", True, None), ("staging", True, None), ("staging", False, host), (None, True, None),
+        ("test", None, None), ("test", "true", None), ("test", 1, None), ("test", 0, host),
+        ("test", True, host), ("development", True, object()),
+    ):
+        runtime = SimpleNamespace(
+            config=SimpleNamespace(environment=environment, synthetic_providers=synthetic),
+            m07_host=configured, routers=[],
+        )
+        assert "explicit provider mode" in _refuse_m07_register(runtime)
+
+
+def test_plugin_discovery_reports_unconfigured_production_host_as_broken(no_m07_fakes):
+    class AuthOnly:
+        is_fake = False
+
+        def authenticate(self, request):
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+
+    config = PlatformConfig(environment="production", synthetic_providers=False, allow_missing_modules=False)
+    runtime = PlatformRuntime.bootstrap(config, authenticator=AuthOnly())
+    status, = [row for row in runtime.module_statuses if row.module_id == "M07"]
+    assert (status.status, status.error_code) == ("broken", "MODULE_REGISTRATION_FAILED")
+    assert no_m07_fakes == []
+    response = TestClient(create_app(runtime)).get(f"/api/v1/reports/{uuid4()}")
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("environment", ["production", "test", "development"])
+def test_plugin_m07_host_rejects_any_fake_or_untrusted_component(pg, environment):
+    ports = _TrustedHostPorts(pg.dsn)
+    good = _build_m07_host(pg, ports)
+
+    class Lookalike(PostgresReportSignatureRepository):
+        pass
+
+    lookalike = Lookalike(pg.dsn, TENANT, receipt_retention=timedelta(days=7))
+    invalids = (
+        ("repository", InMemoryRepository()),
+        ("repository", lookalike),
+        ("repository", None),
+        ("signature_provider", FakeSignatureProvider()),
+        ("signature_provider", None),
+        ("signature_provider", SimpleNamespace(is_fake=0, create_session=ports.create_session, lookup=ports.lookup)),
+        ("signature_provider", SimpleNamespace(is_fake=False, create_session=ports.create_session)),
+        ("qualifications", FakeQualificationRegistry()),
+        ("qualifications", None),
+        ("assets", FakeObjectAssetStore()),
+        ("assets", SimpleNamespace(is_fake=False, exists=ports.exists)),
+        ("review_cases", FakeReviewCaseDirectory()),
+        ("review_cases", None),
+        ("candidates", FakeCandidateLineage()),
+        ("candidates", None),
+        ("eligibility", SimpleNamespace(is_fake=True, signing_denial=ports.signing_denial)),
+        ("eligibility", SimpleNamespace(is_fake=False)),
+        ("report_access", "not-callable"),
+        ("report_access", SimpleNamespace(is_fake=True, __call__=lambda *a: None)),
+    )
+    for name, invalid in invalids:
+        runtime = _bare_m07_runtime(ports, environment)
+        runtime.m07_host = replace(good, **{name: invalid})
+        assert _refuse_m07_register(runtime).startswith("M07 host requires")
+
+    # Untrusted authenticator or SyntheticAuthenticator must be refused.
+    runtime = _bare_m07_runtime(ports, environment)
+    runtime.m07_host = good
+    runtime.authenticator = SimpleNamespace(authenticate=ports.authenticate)
+    assert _refuse_m07_register(runtime).startswith("M07 host requires")
+
+    if environment != "production":
+        runtime = PlatformRuntime.bootstrap(
+            PlatformConfig(environment=environment, synthetic_providers=False), discover_modules=False,
+        )
+        runtime.m07_host = good
+        assert _refuse_m07_register(runtime).startswith("M07 host requires")
+
+    # Valid host registers exactly one router.
+    runtime = _bare_m07_runtime(ports, environment)
+    runtime.m07_host = good
+    plugin.register(runtime)
+    assert len(runtime.routers) == 1
+
+
+def test_plugin_m07_host_unavailable_database_fails_startup_without_fallback(pg, no_m07_fakes):
+    ports = _TrustedHostPorts(pg.dsn)
+    db_name = pg.db.info.dbname
+    runtime = _bare_m07_runtime(ports)
+    runtime.m07_host = _build_m07_host(pg, ports)
+    plugin.register(runtime)
+    client = TestClient(create_app(runtime))
+
+    with psycopg.connect(pg.db.info.dsn, dbname="template1", autocommit=True) as admin:
+        admin.execute(sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS false").format(sql.Identifier(db_name)))
+        try:
+            fresh_runtime = _bare_m07_runtime(ports)
+            fresh_runtime.m07_host = runtime.m07_host
+            assert _refuse_m07_register(fresh_runtime) == "M07 host PostgreSQL is unavailable"
+            response = client.post(
+                "/api/v1/reports",
+                json=report_create_body(),
+                headers={"Authorization": ANALYST, "Idempotency-Key": "db-down-0001"},
+            )
+            assert response.status_code == 503
+            assert response.json()["code"] == "report_persistence_unavailable"
+            assert db_name not in response.text
+        finally:
+            admin.execute(sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(sql.Identifier(db_name)))
+
+    recovered = client.post(
+        "/api/v1/reports",
+        json=report_create_body(),
+        headers={"Authorization": ANALYST, "Idempotency-Key": "db-down-0001"},
+    )
+    assert recovered.status_code == 201
+
+
+def test_plugin_m07_host_restart_and_tenant_isolation_over_http(pg):
+    def start():
+        ports = _TrustedHostPorts(pg.dsn)
+        runtime = _bare_m07_runtime(ports, "production")
+        runtime.m07_host = _build_m07_host(pg, ports)
+        plugin.register(runtime)
+        assert existing_world(runtime) is None
+        return SimpleNamespace(ports=ports, client=TestClient(create_app(runtime)))
+
+    def send(app, actor, method, path, body=None, *, key=None, version=None):
+        headers = {"Authorization": actor}
+        if key:
+            headers["Idempotency-Key"] = key
+        if version is not None:
+            headers["If-Match"] = f'"{version}"'
+        return app.client.request(method, "/api/v1" + path, json=body, headers=headers)
+
+    app = start()
+    report = send(app, ANALYST, "POST", "/reports", report_create_body(), key="http-rpt-0001")
+    assert report.status_code == 201, report.text
+    version = send(
+        app, ANALYST, "POST", f"/reports/{report.json()['id']}/versions",
+        {**report_version_body(), "valid_until": wire_time(utc_now() + timedelta(days=30))},
+        key="http-ver-0001", version=1,
+    )
+    assert version.status_code == 201, version.text
+    v = version.json()
+    rev_pro = send(app, REVIEWER_PRO, "POST", f"/report-versions/{v['id']}/reviews", review_body("professional", v), key="http-rev-p01", version=1)
+    rev_cmp = send(app, REVIEWER_COMPLIANCE, "POST", f"/report-versions/{v['id']}/reviews", review_body("compliance", v), key="http-rev-c01", version=2)
+    assert rev_pro.status_code == 201 and rev_cmp.status_code == 201
+    frozen = send(app, ANALYST, "POST", f"/report-versions/{v['id']}/freeze", freeze_body(v, [rev_pro.json()["id"], rev_cmp.json()["id"]]), key="http-frz-0001", version=3)
+    assert frozen.status_code == 200, frozen.text
+    fv = frozen.json()
+    sign_body = signature_request_body(fv, fv["required_review_ids"])
+    first = send(app, SIGNER, "POST", f"/report-versions/{fv['id']}/signature", sign_body, key="http-sgn-0001", version=4)
+    assert first.status_code == 202 and first.headers["Idempotency-Replayed"] == "false", first.text
+    assert len(app.ports._opened) == 1
+
+    # Fresh runtime, fresh repository, fresh provider — share only PostgreSQL.
+    restarted = start()
+    replay = send(restarted, SIGNER, "POST", f"/report-versions/{fv['id']}/signature", sign_body, key="http-sgn-0001", version=4)
+    assert replay.status_code == 202 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == first.json() and replay.headers["ETag"] == first.headers["ETag"]
+    assert restarted.ports._opened == []
+
+    # Cross-tenant, disabled, and customer callers are rejected before touching storage.
+    cross = send(restarted, "other_tenant", "GET", f"/reports/{report.json()['id']}")
+    assert cross.status_code == 403 and cross.json()["code"] == "TENANT_NOT_SERVED"
+    for bad in ("disabled", "customer"):
+        denied = send(restarted, bad, "GET", f"/reports/{report.json()['id']}")
+        assert denied.status_code == 403 and denied.json()["code"] == "PRINCIPAL_NOT_ALLOWED"
+
+    cb = send(restarted, ADAPTER_ACTOR, "POST", "/webhooks/analyst-signatures", {**callback_body(first.json(), fv), "signed_at": wire_time(utc_now())}, key="http-cb-0001")
+    assert cb.status_code == 202 and cb.json()["status"] == "accepted", cb.text
+    assert _counts(pg)["report.signature"] == 1
+
+
+def test_workers_and_consumer_require_explicit_tenant_and_reject_cross_tenant(pg):
+    pg_repo = _repository(pg.dsn, TENANT)
+    bus = LocalEventBus()
+    provider = _Provider()
+
+    # Non-fake repository requires explicit tenant_id.
+    with pytest.raises(RuntimeError):
+        M07EventConsumer(pg_repo)
+    with pytest.raises(RuntimeError):
+        OutboxPublisher(pg_repo, bus)
+    with pytest.raises(RuntimeError):
+        SignatureExpiryReconciler(pg_repo, provider)
+
+    # Mismatched tenant_id against repository.tenant_id is refused at construction.
+    with pytest.raises(RuntimeError):
+        M07EventConsumer(pg_repo, tenant_id=OTHER_TENANT)
+    with pytest.raises(RuntimeError):
+        OutboxPublisher(pg_repo, bus, tenant_id=OTHER_TENANT)
+    with pytest.raises(RuntimeError):
+        SignatureExpiryReconciler(pg_repo, provider, tenant_id=OTHER_TENANT)
+
+    # Cross-tenant event / run_once / redrive are rejected.
+    consumer = M07EventConsumer(pg_repo, tenant_id=TENANT)
+    foreign_event = incoming(
+        "research.candidate_superseded", "M05", "research_candidate", CANDIDATE_ID, 1,
+        {"candidate_id": CANDIDATE_ID, "replacement_candidate_id": OTHER_CANDIDATE_ID,
+         "previous_artifact_sha256": "a" * 64, "replacement_artifact_sha256": "b" * 64},
+    )
+    foreign_event["tenant_id"] = OTHER_TENANT
+    with pytest.raises(ForbiddenError) as denied_event:
+        consumer.consume(foreign_event)
+    assert denied_event.value.code == "tenant_mismatch"
+
+    publisher = OutboxPublisher(pg_repo, bus, tenant_id=TENANT)
+    with pytest.raises(ForbiddenError) as denied_pub:
+        publisher.run_once("worker-x", tenant_id=OTHER_TENANT)
+    assert denied_pub.value.code == "tenant_mismatch"
+    with pytest.raises(ForbiddenError) as denied_redrive:
+        publisher.redrive(OTHER_TENANT, str(uuid4()), SUPERVISOR)
+    assert denied_redrive.value.code == "tenant_mismatch"
+
+    reconciler = SignatureExpiryReconciler(pg_repo, provider, tenant_id=TENANT)
+    with pytest.raises(ForbiddenError) as denied_rec:
+        reconciler.run_once("worker-x", tenant_id=OTHER_TENANT)
+    assert denied_rec.value.code == "tenant_mismatch"
+
+    # On a shared InMemoryRepository containing BOTH tenants, tenant_id isolates scans.
+    mem = InMemoryRepository()
+    desk_a = _Desk(pg.dsn, TENANT, repository=mem, provider=_Provider(ttl=timedelta(seconds=-1)))
+    desk_b = _Desk(pg.dsn, OTHER_TENANT, repository=mem, provider=_Provider(ttl=timedelta(seconds=-1)))
+    va = desk_a.frozen("mem-a")
+    vb = desk_b.frozen("mem-b")
+    sa = desk_a.sign(va, "mem-a-sign").data
+    sb = desk_b.sign(vb, "mem-b-sign").data
+
+    pub_a = OutboxPublisher(mem, bus, tenant_id=TENANT)
+    assert pub_a.run_once("worker-a").processed == 1
+    assert {e.tenant_id for e in mem.snapshot().outbox.values() if e.status == "published"} == {TENANT}
+    assert {e.tenant_id for e in mem.snapshot().outbox.values() if e.status == "pending"} == {OTHER_TENANT}
+
+    rec_a = SignatureExpiryReconciler(mem, _Provider(status="pending"), tenant_id=TENANT)
+    assert rec_a.run_once("worker-a").expired == 1
+    snap = mem.snapshot()
+    assert snap.signature_requests[(TENANT, sa["id"])].status == "expired"
+    assert snap.signature_requests[(OTHER_TENANT, sb["id"])].status == "pending"
+
+
+# ---- Gap 3: unknown outcome never calls provider again after restart ----
+
+
+class _TimeoutCreateProvider:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self.create_calls = 0
+        self.lookup_calls = 0
+
+    def create_session(self, *, report_version_id, bundle_sha256, signer_subject_ref):
+        self.create_calls += 1
+        raise DependencyUnavailableError("signature provider timed out", code="signature_provider_timeout")
+
+    def lookup(self, provider_transaction_id):
+        self.lookup_calls += 1
+        return "verified"
+
+
+def _timeout_process_one(dsn, version, correlation_id):
+    provider = _TimeoutCreateProvider()
+    desk = _Desk(dsn, provider=provider)
+    error_code = None
+    try:
+        desk.sign(version, expected=4, correlation_id=correlation_id)
+    except DependencyUnavailableError as exc:
+        error_code = exc.code
+    return os.getpid(), error_code, provider.create_calls, desk.repository.snapshot()
+
+
+def _timeout_process_two(dsn, version):
+    provider = _TimeoutCreateProvider()
+    desk = _Desk(dsn, offset=60, provider=provider)
+    snap = desk.repository.snapshot()
+    (req,) = snap.signature_requests.values()
+    recovery = desk.service.authorize_signature_recovery(
+        desk.signer, req.id, report_version_id=version["id"], for_action=True,
+    )
+    retry_errors = []
+    for key, expected in (("flow-sign-0001", 4), ("flow-sign-new", 5)):
+        try:
+            desk.sign(version, key=key, expected=expected)
+        except DomainError as exc:
+            retry_errors.append((exc.code, getattr(exc, "current_version", None)))
+    # Backdate expires_at to ensure reconciler runs on it and does NOT call lookup or expire it.
+    repo = _repository(dsn)
+    reconcile = SignatureExpiryReconciler(repo, provider, tenant_id=TENANT).run_once("worker-after-timeout")
+    cb = desk.callback(
+        {
+            "id": req.id,
+            "provider_session_ref": req.provider_transaction_id or "unknown-ref",
+        },
+        version,
+        "timeout-cb-0001",
+    )
+    return (
+        os.getpid(), req, recovery, retry_errors,
+        provider.create_calls, provider.lookup_calls, reconcile, cb.data["status"],
+    )
+
+
+def test_provider_timeout_persists_original_request_and_restart_never_calls_provider_again(pg):
+    version = _Desk(pg.dsn).frozen("timeout")
+    correlation_id = str(uuid4())
+    spawn = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(1, mp_context=spawn, max_tasks_per_child=1) as pool:
+        pid1, err_code, calls1, snap1 = pool.submit(_timeout_process_one, pg.dsn, version, correlation_id).result()
+        pid2, req, recovery, retry_errors, calls2, lookups2, reconcile, cb_status = pool.submit(
+            _timeout_process_two, pg.dsn, version,
+        ).result()
+    assert len({pid1, pid2, os.getpid()}) == 3
+    assert err_code == "signature_provider_timeout" and calls1 == 1
+    assert len(snap1.signature_requests) == 1
+    assert req.status == "pending" and req.provider_transaction_id is None
+    assert req.manual_review_flagged_at is not None
+    (session,) = recovery
+    assert (session.id, session.correlation_id, session.status) == (req.id, correlation_id, "pending")
+    assert session.manual_review_flagged_at is not None
+    assert retry_errors == [("stale_version", 5), ("report_version_not_ready_to_sign", None)]
+    assert calls2 == 0 and lookups2 == 0
+    assert (reconcile.expired, reconcile.manual_review) == (0, 0)
+    assert cb_status == "quarantined"
+    assert _counts(pg)["report.signature"] == 0
+
+
+def _finalize_fail_process_one(dsn, version, correlation_id):
+    desk = _Desk(dsn)
+    orig_atomic = desk.repository.atomic
+    calls = {"n": 0}
+
+    def fail_on_finalize(callback):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise DependencyUnavailableError("commit lost before finalize", code="report_persistence_unavailable")
+        return orig_atomic(callback)
+
+    desk.repository.atomic = fail_on_finalize
+    error_code = None
+    try:
+        desk.sign(version, expected=4, correlation_id=correlation_id)
+    except DependencyUnavailableError as exc:
+        error_code = exc.code
+    return os.getpid(), error_code, len(desk.provider.opened), _repository(dsn).snapshot()
+
+
+def _finalize_fail_process_two(dsn, version):
+    provider = _TimeoutCreateProvider()
+    desk = _Desk(dsn, offset=60, provider=provider)
+    snap = desk.repository.snapshot()
+    (req,) = snap.signature_requests.values()
+    recovery = desk.service.authorize_signature_recovery(
+        desk.signer, req.id, report_version_id=version["id"], for_action=True,
+    )
+    retry_errors = []
+    for key, expected in (("flow-sign-0001", 4), ("flow-sign-new", 5)):
+        try:
+            desk.sign(version, key=key, expected=expected)
+        except DomainError as exc:
+            retry_errors.append(exc.code)
+    reconcile = SignatureExpiryReconciler(_repository(dsn), provider, tenant_id=TENANT).run_once("worker-finalize-fail")
+    return os.getpid(), req, recovery, retry_errors, provider.create_calls, provider.lookup_calls, reconcile
+
+
+def test_finalize_failure_after_provider_call_prevents_second_provider_call_on_restart(pg):
+    version = _Desk(pg.dsn).frozen("finfail")
+    correlation_id = str(uuid4())
+    spawn = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(1, mp_context=spawn, max_tasks_per_child=1) as pool:
+        pid1, err_code, opened1, snap1 = pool.submit(_finalize_fail_process_one, pg.dsn, version, correlation_id).result()
+        pid2, req, recovery, retry_errors, calls2, lookups2, reconcile = pool.submit(
+            _finalize_fail_process_two, pg.dsn, version,
+        ).result()
+    assert len({pid1, pid2, os.getpid()}) == 3
+    assert err_code == "report_persistence_unavailable" and opened1 == 1
+    assert len(snap1.signature_requests) == 1
+    assert req.status == "pending" and req.provider_transaction_id is None
+    (session,) = recovery
+    assert (session.id, session.correlation_id, session.status) == (req.id, correlation_id, "pending")
+    assert retry_errors == ["stale_version", "report_version_not_ready_to_sign"]
+    assert calls2 == 0 and lookups2 == 0
+    assert (reconcile.expired, reconcile.manual_review) == (0, 1)
+    assert _repository(pg.dsn).snapshot().signature_requests[(TENANT, req.id)].manual_review_flagged_at is not None
+
+
+# ---- Gap 4: dual-process concurrent signing & callbacks + restart recovery ----
+
+
+def _dual_sign_worker(dsn, version, key, barrier, queue):
+    desk = _Desk(dsn, offset=60)
+    barrier.wait(timeout=15)
+    try:
+        res = desk.sign(version, key=key, expected=4)
+        queue.put((os.getpid(), "ok", res.status, res.data, res.etag, len(desk.provider.opened)))
+    except DomainError as exc:
+        queue.put((os.getpid(), "err", exc.status, exc.code, getattr(exc, "current_version", None), len(desk.provider.opened)))
+
+
+def _dual_callback_worker(dsn, session, version, key, barrier, queue):
+    desk = _Desk(dsn, offset=120)
+    body = {**callback_body(session, version), "signed_at": wire_time(desk.clock())}
+    barrier.wait(timeout=15)
+    res = desk.service.receive_analyst_signature(desk.adapter, body, idempotency_key=key)
+    queue.put((os.getpid(), res.data["status"], res.data["receipt_id"], key, body))
+
+
+def _verify_after_dual_process(dsn, version, original_session, cb_key, cb_body):
+    provider = _TimeoutCreateProvider()
+    desk = _Desk(dsn, offset=180, provider=provider)
+    snap = desk.repository.snapshot()
+    replay = desk.service.receive_analyst_signature(desk.adapter, cb_body, idempotency_key=cb_key)
+    return os.getpid(), snap, replay.idempotency_replayed, replay.data, provider.create_calls, provider.lookup_calls
+
+
+def test_two_processes_signing_concurrently_create_one_request_and_one_signature(pg):
+    desk0 = _Desk(pg.dsn)
+    version, review_ids = desk0.reviewed("dual")
+    frozen = desk0.freeze(version, review_ids, "dual").data
+    spawn = multiprocessing.get_context("spawn")
+
+    # Phase A: two separate OS processes race to initiate signing on the same version.
+    sign_barrier = spawn.Barrier(2)
+    sign_queue = spawn.Queue()
+    procs = [
+        spawn.Process(target=_dual_sign_worker, args=(pg.dsn, frozen, f"dual-sign-{i}", sign_barrier, sign_queue))
+        for i in range(2)
+    ]
+    for p in procs:
+        p.start()
+    sign_results = [sign_queue.get(timeout=30) for _ in range(2)]
+    for p in procs:
+        p.join(timeout=15)
+        assert p.exitcode == 0
+
+    pids_sign = {r[0] for r in sign_results}
+    assert len(pids_sign) == 2 and os.getpid() not in pids_sign
+    oks = [r for r in sign_results if r[1] == "ok"]
+    errs = [r for r in sign_results if r[1] == "err"]
+    assert len(oks) == 1 and len(errs) == 1
+    _, _, ok_status, original_session, ok_etag, ok_opened = oks[0]
+    _, _, err_status, err_code, err_current, err_opened = errs[0]
+    assert (ok_status, ok_opened) == (202, 1)
+    assert (err_status, err_code, err_current, err_opened) == (412, "stale_version", 5, 0)
+    assert _counts(pg)["report.signature_request"] == 1
+
+    # Phase B: two fresh OS processes race to deliver callbacks for that request.
+    cb_barrier = spawn.Barrier(2)
+    cb_queue = spawn.Queue()
+    cb_procs = [
+        spawn.Process(target=_dual_callback_worker, args=(pg.dsn, original_session, frozen, f"dual-cb-{i}", cb_barrier, cb_queue))
+        for i in range(2)
+    ]
+    for p in cb_procs:
+        p.start()
+    cb_results = [cb_queue.get(timeout=30) for _ in range(2)]
+    for p in cb_procs:
+        p.join(timeout=15)
+        assert p.exitcode == 0
+
+    pids_cb = {r[0] for r in cb_results}
+    assert len(pids_cb) == 2 and not (pids_cb & pids_sign) and os.getpid() not in pids_cb
+    assert sorted(r[1] for r in cb_results) == ["accepted", "duplicate"]
+    assert len({r[2] for r in cb_results}) == 1
+    counts_signed = _counts(pg)
+    assert (counts_signed["report.signature_request"], counts_signed["report.signature"], counts_signed["core.outbox"]) == (1, 1, 2)
+
+    # Phase C: fresh 5th OS process reads back exact state and verifies idempotent replay adds nothing.
+    winner = next(r for r in cb_results if r[1] == "accepted")
+    _, _, winner_receipt_id, winner_key, winner_body = winner
+    with ProcessPoolExecutor(1, mp_context=spawn, max_tasks_per_child=1) as pool:
+        pid5, snap5, replayed, replay_data, calls5, lookups5 = pool.submit(
+            _verify_after_dual_process, pg.dsn, frozen, original_session, winner_key, winner_body,
+        ).result()
+    assert pid5 not in (pids_sign | pids_cb | {os.getpid()})
+    assert [r.id for r in snap5.reviews.values()] == review_ids
+    assert snap5.versions[(TENANT, frozen["id"])].report_content_sha256 == frozen["report_content_sha256"]
+    assert snap5.versions[(TENANT, frozen["id"])].bundle_manifest_sha256 == frozen["bundle_manifest_sha256"]
+    assert replayed is True and replay_data["receipt_id"] == winner_receipt_id
+    assert (calls5, lookups5) == (0, 0)
+    assert _counts(pg) == counts_signed

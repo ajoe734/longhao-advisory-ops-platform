@@ -51,10 +51,34 @@ CREATE TRIGGER fixed_origin BEFORE UPDATE ON report.report
 FOR EACH ROW EXECUTE FUNCTION report.guard_fixed_columns('created_by');
 CREATE TRIGGER fixed_origin BEFORE UPDATE ON report.report_version
 FOR EACH ROW EXECUTE FUNCTION report.guard_fixed_columns('created_by', 'source_artifact_ref', 'research_intake_only');
--- 原簽署請求是結果未知時唯一的查詢依據，只有處理狀態可以前進。
+-- 原簽署請求在呼叫 provider 前先預約（provider_transaction_id 與 redirect_url 為 NULL），
+-- 只允許回填一次供應商回應欄位；一旦寫入供應商參考，只有處理狀態可以前進。
+CREATE FUNCTION report.guard_signature_request_origin() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE mutable_columns text[];
+BEGIN
+  IF (NEW.provider_transaction_id IS NULL) IS DISTINCT FROM (NEW.redirect_url IS NULL) THEN
+    RAISE EXCEPTION 'provider reference and redirect_url must be populated together' USING ERRCODE='23514';
+  END IF;
+  IF OLD.provider_transaction_id IS NULL THEN
+    mutable_columns := ARRAY[
+      'provider','provider_transaction_id','redirect_url','expires_at',
+      'status','last_receipt_id','manual_review_flagged_at','service_updated_at',
+      'version','updated_at'
+    ];
+  ELSE
+    mutable_columns := ARRAY[
+      'status','last_receipt_id','manual_review_flagged_at','service_updated_at',
+      'version','updated_at'
+    ];
+  END IF;
+  IF (to_jsonb(NEW)-mutable_columns) IS DISTINCT FROM (to_jsonb(OLD)-mutable_columns) THEN
+    RAISE EXCEPTION 'immutable payload or calculation identity: %', TG_TABLE_NAME USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION report.guard_signature_request_origin() FROM PUBLIC;
 CREATE TRIGGER fixed_origin BEFORE UPDATE ON report.signature_request
-FOR EACH ROW EXECUTE FUNCTION core.guard_fixed_record(
-  '{status,last_receipt_id,manual_review_flagged_at,service_updated_at}');
+FOR EACH ROW EXECUTE FUNCTION report.guard_signature_request_origin();
 
 CREATE UNIQUE INDEX one_open_signature_request ON report.signature_request (tenant_id, report_version_id)
   WHERE status IN ('pending', 'submitted');

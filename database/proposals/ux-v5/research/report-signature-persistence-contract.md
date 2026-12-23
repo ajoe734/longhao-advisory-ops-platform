@@ -1,6 +1,6 @@
 # M07 報告簽署狀態持久化契約
 
-UX5-RESEARCH-DEV-11，接回 [UX5-RESEARCH](../../../../project/ux-v5-workpackets/UX5-RESEARCH.md) 的 W05（簽署未知查原筆）。[SQL](report-signature-persistence.sql) 是提案，未套用、未編號，也未改 `plugin.py`、畫面、OpenAPI 或事件。驗證結果見 [ux5-postgres-recovery.md](../../../../tests/modules/report_signature/ux5-postgres-recovery.md)。
+UX5-RESEARCH-DEV-11（合併 `9c77d902`）建立儲存層，UX5-RESEARCH-DEV-13 接續補齊 `plugin.py` 正式宿主組裝、worker／consumer 租戶邊界與兩階段簽署請求復原，接回 [UX5-RESEARCH](../../../../project/ux-v5-workpackets/UX5-RESEARCH.md) 的 W05（簽署未知查原筆）。[SQL](report-signature-persistence.sql) 是提案，未套用、未編號，也未改畫面、OpenAPI 或事件。驗證結果見 [ux5-postgres-recovery.md](../../../../tests/modules/report_signature/ux5-postgres-recovery.md)。
 
 ## 建構與套用
 
@@ -58,8 +58,24 @@ PostgresReportSignatureRepository(dsn, tenant_id, receipt_retention=timedelta(..
 既有的凍結、簽章資格、同交易 outbox 與只增不改 trigger 都未修改。本案另加：
 
 - 報告與版本的作者、來源引用及研究收件標記不可改。
-- 原簽署請求只有處理狀態、回條、人工對帳標記可前進，provider 交易編號與期限不可改。
+- 原簽署請求在呼叫 provider 前先預約（`provider_transaction_id` 與 `redirect_url` 皆為 NULL），`report.guard_signature_request_origin()` 僅允許兩欄一起回填一次（並附帶 `provider`、`expires_at`），寫入供應商參考後只有處理狀態、回條、人工對帳標記與 `service_updated_at` 可前進。
 - 每個報告版本最多一筆未結案的簽署請求，每個簽章最多一筆撤銷。
+
+## 正式宿主組裝與 Worker 租戶隔離（DEV-13）
+
+- [plugin.py](../../../../apps/api/src/modules/report_signature/plugin.py) 依 `M03Host` 模式區分兩種模式，其餘組合（含缺少資料庫設定、混用替身或 `SyntheticAuthenticator`）一律拋出 `RuntimeError`，不掛路由且不退回記憶體儲存：
+  - 合成模式：`synthetic_providers is True`、`environment` 為 `test` 或 `development`、`m07_host is None`，並須存在 `SyntheticWorld`。
+  - 正式／受信宿主模式：`synthetic_providers is False`、`environment` 為 `test`／`development`／`production`、`type(runtime.m07_host) is M07Host`。`M07Host.validate()` 檢查 `PostgresReportSignatureRepository`、`is_fake is False` 的所有 port（含可選的 `eligibility` 與 `report_access`）、非 `SyntheticAuthenticator` 的驗證器，並實際執行一次資料庫讀取探測。
+  - HTTP context resolver 拒絕停用身分（403 `PRINCIPAL_NOT_ALLOWED`），且在受信宿主模式拒絕跨租戶呼叫（403 `TENANT_NOT_SERVED`）。
+- [service.py](../../../../apps/api/src/modules/report_signature/service.py) 在 `environment == "production"` 時要求所有必要 adapter（及有提供時的 `eligibility`）的 `is_fake is False`。
+- [consumer.py](../../../../workers/tasks/report_signature/consumer.py) 與 [tasks.py](../../../../workers/tasks/report_signature/tasks.py) 對非替身 repository 強制要求明確的 `tenant_id` 且須與 `repository.tenant_id` 相符；跨租戶事件、`run_once(tenant_id=...)` 與 `redrive(tenant_id, ...)` 一律回 403 `tenant_mismatch`。記憶體儲存上指定 `tenant_id` 時亦只掃描該租戶。
+
+## 兩階段簽署請求與未知結果保護（DEV-13）
+
+- `request_analyst_signature` 先在預檢通過後以第一階段交易（`reserve`）寫入原 `SignatureRequest`（`provider="pending"`、`provider_transaction_id=NULL`、`redirect_url=NULL`）、將版本推進為 `signature_pending` 並寫入唯一一筆 `m07.request_analyst_signature` 稽核與 `report.signature_request_origin`，之後才呼叫 `signature_provider.create_session()`。
+- 第二階段交易（`finalize`）一次性回填供應商參考並寫入冪等收據（`202`）。
+- 若 `create_session()` 逾時或失敗，會 best-effort 標記 `manual_review_flagged_at` 並保留原請求。程序重啟後再以同鍵或新鍵送簽只會被拒絕（412 `stale_version`／409 `report_version_not_ready_to_sign`），不會再次呼叫供應商。
+- 若 `create_session()` 成功但 `finalize` 尚未提交即失敗，原預約列仍留在 PostgreSQL；重啟後查回原請求並阻止再次送簽，`SignatureExpiryReconciler` 看到 `provider_transaction_id` 為空會直接轉人工對帳且不呼叫 `provider.lookup()`。
 
 ## 提升為正式 migration 前要決定的事
 
@@ -70,7 +86,7 @@ PostgresReportSignatureRepository(dsn, tenant_id, receipt_retention=timedelta(..
 
 ## 已知限制
 
-- 服務先向 provider 開啟 session 才寫入請求。若該次提交確實失敗，provider 端會留下一個本地沒有紀錄的 session，重試會再開一個。本地仍只有一筆請求，無主 session 的回呼會被拒絕。要消除須改 `service.py`，不在本卡範圍。
+- 若 `create_session()` 成功但 `finalize` 提交失敗，provider 端會留下本地未收到 `provider_transaction_id` 的 session；但本地已保留預約列並阻擋重簽與自動到期對帳（須人工查證），重啟後不會重複呼叫供應商。
 - 提交確認遺失時，服務另寫一筆 `denied` 稽核，原因是 `report_persistence_unavailable`。它表示結果未知，不代表命令沒有成立，應以原鍵查回。
 - `core.outbox` 的冪等鍵在模組內唯一，不分人員。兩位人員對不同報告用同一個鍵執行會發事件的命令時，後者回 409，須換鍵。
 - 每次呼叫載入整個租戶，有變動的寫入載入兩次，且同租戶寫入排隊。物件儲存、資格與利益衝突查詢在持鎖期間執行。容量未量測。
