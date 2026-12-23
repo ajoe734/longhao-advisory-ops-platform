@@ -3,6 +3,7 @@ import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
 import { ClarificationDrawer, historyLabel, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
+import { ContractImpactPanel } from "./ContractImpactPanel";
 
 export type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
 
@@ -100,7 +101,7 @@ function historyLabels(view: MatchingView, scope: string, previous: Page | null)
 
 // Only App knows which identity it used to construct authorizedFetch.
 // A fresh roster can disqualify that identity, never select a replacement.
-async function requestScope(identity: ScreenProps["identity"], endpoint: string, signal: AbortSignal) {
+export async function requestScope(identity: ScreenProps["identity"], endpoint: string, signal: AbortSignal) {
   const reviewer = "suitability_reviewer";
   if (!identity?.key || !identity.actor_id || !identity.roles.includes(reviewer)) return null;
   const matches = (await fetchDevIdentities(signal))?.filter(row => row.key === identity.key);
@@ -148,19 +149,19 @@ function observeCurrent(scope: string, version: number) {
   return updated;
 }
 
-function reference(response: Response) {
+export function reference(response: Response) {
   return response.headers.get("X-Correlation-Id") ?? `HTTP ${response.status}`;
 }
 
-function denied(response: Response) {
+export function denied(response: Response) {
   return [401, 403, 404].includes(response.status);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function positiveInteger(value: unknown): value is number {
+export function positiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
@@ -438,6 +439,9 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
             onClick={() => void command("request_clarification")}>請求釐清</button>
         </>}
       </ClarificationDrawer>
+      <ContractImpactPanel key={`${page.scope}:${requestedRun}:${view.version}`} fetcher={fetcher} identity={identity}
+        scope={page.scope} endpoint={page.endpoint} subject={subject} view={view}
+        historical={requestedRun !== null} onDenied={denyView} />
       {view.candidates.length > 0 && <table>
         <caption>模型組合比較{(view.stale || requestedRun !== null) && "（當時結果，僅供查閱）"}</caption>
         <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態</th><th>固定方案</th></tr></thead>
