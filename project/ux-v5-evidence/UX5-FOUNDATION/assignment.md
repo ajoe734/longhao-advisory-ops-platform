@@ -51,11 +51,30 @@
 | 兩人同時接手只有一人成功 | 原件版本檢查只讓一筆成立，另一筆得 412，畫面顯示目前承辦人 | 後端用兩條執行緒同時送出，結果為一筆成功、一筆 412，涵蓋客服、公司名單與簽署。研究覆核是依序送出舊版本，得 412。前端 `lost race shows the current holder` |
 | 重送不重複指派，結果不明時先查原筆 | 逾時後只提供「查詢原筆」。原件版本未變才能重送，沿用同一識別碼、版本與內容。原件已變就不再重送 | 後端 `test_repeated_take_over_is_recorded_once`。前端 `unknown result …`、`resending after the original moved …` |
 | 列出每個來源是否支援及依據 | 見上表 | 後端 `test_every_source_states_support_or_a_reason`、`test_sources_without_a_command_offer_nothing` |
-| 既有 foundation 與返回焦點測試通過並附同版 CI | 見下節 | 本機結果見下節，同版 CI 以 PR 的執行結果為準 |
+| 既有 foundation 與返回焦點測試通過並附同版 CI | 沿用既有測試，未修改 | 本機結果見下節，同版 CI 以 PR 的執行結果為準 |
 
 清單載入失敗時，未決的指派仍可查詢原筆。該處按鈕原本落在共用樣式之外，會變成瀏覽器原生灰色按鈕，與原卡缺口 3 同類，已在本卡修正，並由 `unknown result survives …` 核對。修正前該測試失敗，修正後通過。
 
-@@RESULTS@@
+## 執行結果
+
+對照的舊版是 `aadb679f`（origin/dev，未含本卡），新版程式是 `559fd6bf`，已併入該版 dev。後續提交只改本文件。環境是 Node 22.23.5、Python 3.12。
+
+| 命令 | 舊版 | 新版 |
+|---|---|---|
+| `node --test apps/admin/tests/workbench-assignment.test.mjs` | 29 項全部失敗 | 29 通過 |
+| `pytest qa/test_ux_v5_workbench_assignment.py` | 11 失敗、1 通過。通過的是重送測試，原領域命令本來就支援 | 12 通過 |
+| `node --test` 跑 `apps/admin/tests/*.test.mjs`、`workbench-return-focus.mjs`、`recovery-return-focus.mjs`、`research-revision-validation.mjs` | 未跑 | 176 通過、0 略過，含 foundation 與返回焦點 |
+| `pytest qa` | 未跑 | 297 通過 |
+| `pytest tests/modules/<模組>` | 未跑 | people 136、service_cases 306、crm 77、ownership_pool 206、customer_identity_application 155 通過。recovery 739 通過、18 略過。agora_review 109 通過、1 失敗，見下方 |
+| `node --test tests/modules/*/ux5-*.test.mjs` | 未跑全部 | 2,940 通過、1 失敗，見下方 |
+| `validate_docs.py`、`validate_contracts.py`、`check_public_repository.py` | 未跑 | 通過 |
+
+`pytest qa` 執行期間，前端另修了清單載入失敗時的按鈕樣式。Python 程式與測試在那之後沒有變動，兩組 `node --test` 整批都是在該修正之後跑的。
+
+兩項失敗都不是本卡造成的，但沒有計為通過：
+
+- agora_review 的 `test_outbox_lease_retry_dead_letter_and_dispatch_survive_restart`：第一次重試只延後 2 秒，整批並行時機器較慢，超過 2 秒就會失敗。單獨重跑，新版 3 次與舊版 1 次都通過。
+- `tests/modules/analytics/ux5-cost-conservation.test.mjs`：Node 用完本機約 2 GB 的預設堆積而中止，舊版單獨跑也一樣。新版加上 `--max-old-space-size=4096` 後 570 例全部通過。
 
 ## 限制
 
