@@ -330,6 +330,10 @@ def test_late_receipt_after_the_pause_does_not_hide_a_newer_quarantine(catalog):
     # Nor does a later quarantined receipt that is newer than the approval but older than v7.
     ingest(service, 6, verified=False)
     assert_quarantine_decides(readiness(service, record), bad)
+    # Of several newer ones the newest decides, not the first received.
+    newest = ingest(service, 9, verified=False)
+    ingest(service, 3)
+    assert_quarantine_decides(readiness(service, record), newest)
 
 
 def test_usable_but_older_receipt_does_not_replace_a_newer_quarantine(catalog):
