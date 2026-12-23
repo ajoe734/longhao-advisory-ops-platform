@@ -8,6 +8,7 @@
 - `c0dc09f7` 只加入失敗案例，執行 A 為 **42 敗、1 略**。兩個命令皆為 `COMMAND_NOT_REGISTERED`。
 - 同一版直接呼叫 `Transaction.advance` 並帶入 `extension_request`，已有複查的缺失會多存一筆 `kind=review`。因此必須修改 `PostgresRepository`。
 - `ede8d4f3` 為實作版，其後只補文件。
+- 接手時以合併提交 `c37568ad` 納入 `94f16cb3` 的三筆原提交與 `origin/dev` 的 `6abba310`，無衝突，未改寫歷史。實作與測試內容和 `ede8d4f3` 相同。Claude2 與 Claude 均為本候選的提交者，不得擔任審查者。
 
 ## 驗收對照
 
@@ -46,6 +47,7 @@ git diff --check origin/dev...HEAD
 - A：42 過、1 略，exit 0。
 - B 於 `ede8d4f3`：**300 過、0 敗、4 略**，exit 0。四項略過都是需要授權 hosted runner 的一般 PostgreSQL 案，包含本卡新增的一項。
 - C：加入本頁與契約後執行，四項皆 exit 0。
+- 於 `c37568ad` 重跑：A 為 42 過、1 略。B 分兩段執行，`qa` 三檔 29 過，`tests/modules/audit` 271 過、4 略，合計 **300 過、0 敗、4 略**。C 四項通過。各段皆 exit 0，略過項目與前次相同。
 
 ## CI 核對方式
 
