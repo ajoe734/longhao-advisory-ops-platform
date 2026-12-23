@@ -355,7 +355,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   const assignmentNotices = (shown?: WorkItem) => [...assigned.values()]
     .filter(entry => !shown?.assignment || entry.item.work_item_id !== shown.work_item_id)
     .map(entry => <AssignmentNotice key={entry.item.work_item_id} session={assignments} entry={entry} />);
-  if (state.kind === "failed") return <>{assignmentNotices()}<StatePanel kind="failed" reference={state.reference} retry={reload}
+  if (state.kind === "failed") return <>{assigned.size > 0 && <div className="workbench">{assignmentNotices()}</div>}<StatePanel kind="failed" reference={state.reference} retry={reload}
     previous={snapshot && { at: dueAt(snapshot.at), content: <ul>{snapshot.items.filter(matching).map(item =>
       <li key={item.work_item_id}>{item.title}・{item.assignee}・{statusLabel(item.status)}</li>)}</ul> }} /></>;
 

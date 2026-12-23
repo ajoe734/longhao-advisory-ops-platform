@@ -22,6 +22,9 @@ const fill = (name, value) => {
   Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, value);
   field.dispatchEvent(new Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
 };
+// The shared control rule in styles.css. A button it misses falls back to the browser's grey default.
+const styled = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8").match(/^(\.workbench :is\(button[^{]+)\{/m)[1].trim();
+const unstyled = () => [...document.querySelectorAll("#main button")].filter(node => !node.matches(styled)).map(node => node.textContent);
 const problem = (status, code) => Response.json({ status, code, detail: code }, { status });
 
 async function mount(t, respond, keys = ["me"]) {
@@ -135,6 +138,7 @@ for (const operation of Object.keys(required)) {
     await mount(t, respond);
     await takeOver(operation, false);
     assert.match(find("form").textContent, /未完項目.*下一步：核對交接脈絡/s);
+    assert.deepEqual(unstyled(), []);
     assert.equal(state.posts.length, 0, "nothing is sent before confirmation");
     button("確認接手").click();
     button("確認接手")?.click();
@@ -320,6 +324,7 @@ test("unknown result survives leaving, filtering and a failed list, but not anot
   down = true;
   button("更新清單").click();
   await until(() => find('[data-state="failed"]') && button("查詢原筆"));
+  assert.deepEqual(unstyled(), [], "recovery buttons keep the shared control style beside a failed list");
   down = false;
   const identity = find(".identity select");
   identity.value = "other";
