@@ -18,6 +18,50 @@
 5. 事件沿用 compliance.material_changed 或 compliance.policy_changed，sequence_no 等於內部聚合版號。core.outbox 的鍵唯一範圍是租戶與 producer，故採 `compliance:<event_id>` 避免不同本人或操作的相同原鍵碰撞。原鍵只由 core.idempotency_record 管理。redacted_response 僅有類型、物件、內部版本、事件與綁定本人、租戶、操作、鍵、指紋及原回應的摘要。
 6. compliance.command_revision 每個命令附加一版，state 保存含歷史的領域狀態，projection 只保存當時額外的回應欄位。與 core 三筆證據均有唯一同租戶外鍵。禁止更新及刪除。清單按首版 ordinal 分頁，以最新版本顯示狀態。POST /command-receipts:lookup 缺證、過期、未完成或不符時只回 unknown，不能靠物件已升版推定成功。查原成功一律清除 allowed_actions，後續動作重新 GET。失效但仍存在的原鍵不得重新執行。
 
+## 使用比對與偏離案件
+
+DEV-15 的增量，實測見[驗證紀錄](../../../../tests/modules/compliance/ux5-usage-review-postgres.md)。領域規則見[使用比對契約](usage-review-contract.md)，保存方式與事件欄位以本節為準。
+
+比對依據 `usage_matches` 和案件 `usage_deviations` 都是素材狀態的一部分，隨素材命令存入同一筆 `command_revision.state`。兩欄不在公開素材契約內，所以不進 `projection` 與公開回應，回應若帶出這兩欄則拒絕寫入。使用命令的回應另含 `usage_review`，存入 `projection`，供原鍵重送取回原結果。
+
+| 命令結果 | PostgreSQL 模式 |
+| --- | --- |
+| 使用相符、內容未核對 | 已支援，事件為 `compliance.material_changed` 的 `use` |
+| 開立偏離案件、提出止用、查詢止用、複驗結案 | 事件契約公布前回 503 `COMPLIANCE_USAGE_REVIEW_PERSISTENCE_UNAVAILABLE`，零寫入 |
+
+### 待核定的事件契約
+
+`command_revision.event_id` 為 NOT NULL，並以外鍵指向 `core.outbox`，每個命令都要有一筆已登錄的事件。`compliance.material_changed` 的 `action` 沒有偏離或止用，用 `use` 代替會誤報為合格使用。因此需要新增以下事件：
+
+| 項目 | 內容 |
+| --- | --- |
+| 名稱、版本 | `compliance.usage_review_changed`、`1.0.0` |
+| producer、aggregate_type | `M14`、`compliance_material` |
+| classification、consumers | `internal`、無 |
+| ordering_key、delivery_semantics、dedup_key | 同 `compliance.material_changed` |
+
+payload 五欄皆必填，不允許其他欄位：
+
+| 欄位 | 型別 | 說明 |
+| --- | --- | --- |
+| `compliance_material_id` | uuid | 素材 |
+| `case_id` | uuid | 偏離案件 |
+| `target_id` | uuid 或 null | 止用位置，開案與結案為 null |
+| `request_id` | uuid 或 null | 原止用請求，開案與結案為 null |
+| `action` | enum | `deviation_opened`、`takedown_requested`、`takedown_checked`、`deviation_closed` |
+
+事件不含內容原文、原因、附件、人員或通路位置。
+
+- **資料表、授權、RLS**：不需新增。0006 的 `command_revision` 已有 FORCE RLS、同租戶外鍵、禁止更新刪除，以及 longhao_m14 的 SELECT、INSERT。0004 已授權 longhao_m14 寫入 outbox。
+- **接手修改**：`events/registry.json`、對應的 schema 與 example、`api/build_contracts.py` 及其產物。服務依宿主的事件登錄判斷，登錄後即啟用，不必再改服務或 repository。欄位若與上表不同，須同步修改 `usage_review.changed_event`。
+- 事件只供內部索引，**不代表已通知通路**。
+
+### 接線前須處理
+
+- 受信來源目前在交易內讀取，會持有原鍵、政策共用鎖及素材鎖。來源過慢時，其他命令等鎖逾 10 秒會回 503。注入真實來源前，應改為先讀取再開交易。
+- 已掛載的 HTTP 服務仍不可注入 `usage_source`。使用命令的回應含 `usage_review`，超出公開素材契約。
+- `command-receipts:lookup` 對四種偏離命令仍回 `unknown`，可用原鍵重送取得原結果。
+
 ## 遷移與接管
 
 依[升級程序](../../../migration-operations.md)只套用編號 migration。0006 從乾淨的 0005 建立新表。已有 compliance schema 時中止，包含 [v4 提案](../../ux-v4/compliance/001_compliance.sql)、DEV-12 提案及重複套用。不得猜測舊資料歸屬、匯入記憶體資料、另載提案或由測試補權。回退應停用業務寫入並保留所有原鍵和版本，不得切回空白記憶體繼續接單。
