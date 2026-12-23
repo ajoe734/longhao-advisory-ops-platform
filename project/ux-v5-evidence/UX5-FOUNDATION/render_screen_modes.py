@@ -13,7 +13,8 @@ STATES = {
 
 
 def cell(value):
-    return str(value or "—").replace("|", "\\|").replace("\n", " ")
+    # Quoted code and "<ID>" placeholders must survive as text in Markdown.
+    return str(value or "—").replace("<", "&lt;").replace("|", "\\|").replace("\n", " ")
 
 
 def render(data):
@@ -53,12 +54,12 @@ def render(data):
             anchor, entry = row["mode_anchor"], row["entry_anchor"]
             lines.append(f"- 程式位置：`{anchor['file']}` 的 `{anchor['symbol']}`。入口：`{entry['file']}`")
         for other in row["other_routes"]:
-            lines.append(f"- 另見 `{other['route']}`（{other['ui_id'] or '共用外框'}）：{other['note']}")
+            lines.append(f"- 另見 `{other['route']}`（{other['ui_id'] or '共用外框'}）：{cell(other['note'])}")
         lines.append("- 動作：" + "；".join(
-            f"{action['design']} → " + (f"「{action['control']}」" if action["control"] else "missing")
+            f"{action['design']} → " + (f"「{cell(action['control']).strip()}」" if action["control"] else "missing")
             for action in row["actions"]))
         if row["gap"]:
-            lines.append(f"- 缺口：{row['gap']}")
+            lines.append(f"- 缺口：{cell(row['gap'])}")
         lines += ["", "| 狀態 | 適用 | 理由 |", "|---|---|---|"]
         for key, label in STATES.items():
             state = row["states"][key]
