@@ -368,6 +368,13 @@ def _service_case_assignment(row: Mapping[str, object], viewer: Principal) -> Wo
         return WorkAssignment(no_transfer, "assign_service_case", case_id, (TAKE_OVER,))
     if row.get("handoff_queue") not in ({"analyst"} if investment else {"service_supervisor", "compliance"}):
         return WorkAssignment("專責案件須先在原案件交接至對應佇列，才可指派承辦人")
+    if not investment:
+        # M13 always leaves the viewer out of a complaint's eligible handlers, although
+        # its command may accept them. The shell cannot confirm a viewer's own eligibility.
+        return WorkAssignment(
+            "投訴案件未提供接手，原案件的合資格名單不列入查看者本人，無法先核對本人資格；轉派對象須在名單內",
+            "assign_service_case", case_id, (TRANSFER,),
+        )
     # Only the original case carries M13's eligible handlers. The shell reads
     # that case, and shows a button only for a person on the list.
     return WorkAssignment(
@@ -400,14 +407,18 @@ def _signing_assignment(row: Mapping[str, object], viewer: Principal) -> WorkAss
     )
 
 
+_POOL_NO_TRANSFER = "公司名單沒有轉派命令，主管改派請至維護歸屬"
+_POOL_NOT_CLAIMABLE = WorkAssignment("公司名單只有業務本人可認領，暫停聯絡的客戶不可認領；" + _POOL_NO_TRANSFER)
+
+
 def _pool_assignment(entry: Mapping[str, object] | None) -> WorkAssignment:
-    no_transfer = "公司名單沒有轉派命令，主管改派請至維護歸屬"
+    no_transfer = _POOL_NO_TRANSFER
     if entry is None:
         return WorkAssignment("公司名單查無此客戶的可認領項目；" + no_transfer)
     if entry.get("claimed_by"):
         return WorkAssignment("此客戶已有人認領，不可重複接手；" + no_transfer)
     if not _allows(entry, "claim_pool_customer"):
-        return WorkAssignment("公司名單只有業務本人可認領，暫停聯絡的客戶不可認領；" + no_transfer)
+        return _POOL_NOT_CLAIMABLE
     return WorkAssignment(no_transfer, "claim_pool_customer", _text(entry, "id"), (TAKE_OVER,))
 
 
@@ -540,8 +551,12 @@ async def _read_pool_claims(
     client: httpx.AsyncClient, headers: dict[str, str], items: list[WorkItem], principal: Principal,
 ) -> list[WorkItem]:
     customers = {item.work_item_id: item.subject.removeprefix("客戶：") for item in items if item.work_type == "company_pool"}
-    if not customers or principal.roles.isdisjoint({"sales", "sales_supervisor"}):
+    if not customers:
         return items
+    if principal.roles.isdisjoint({"sales", "sales_supervisor"}):
+        # M11 is closed to this viewer, so only the claim rule can be stated.
+        return [replace(item, assignment=_POOL_NOT_CLAIMABLE)
+                if item.work_item_id in customers and item.status != "completed" else item for item in items]
     try:
         entries = await _read_source_pages(client, "/api/v1/ownership/company-pool", headers, _page_items, optional=True)
     except PlatformError:

@@ -183,6 +183,23 @@ for (const [name, overrides, text] of [
   assert.equal(state.posts.length, 0);
 });
 
+test("complaint explains why take over is missing and can still be transferred", async t => {
+  const { state, respond } = module("assign_service_case", { offers: ["transfer"], condition: "投訴案件未提供接手",
+    people: [{ id: "peer", name: "合成同事" }] });
+  await mount(t, respond);
+  await until(() => button("轉派"));
+  assert.equal(button("接手"), undefined);
+  assert.match(panel().textContent, /目前承辦人：待指派.*不可接手：投訴案件未提供接手/s);
+  assert.ok(!seen("您目前不符合接手條件"), "the viewer's own qualification was never checked");
+  button("轉派").click();
+  await until(() => find("form"));
+  fill("target", "peer");
+  fill("reason", "獨立複查");
+  button("確認轉派").click();
+  await until(() => seen("轉派已完成，負責人為 合成同事") && seen("不可接手：此工作已有承辦人"));
+  assert.deepEqual(state.posts.map(row => JSON.parse(row.body)), [{ assignee_id: "peer", reason_code: "獨立複查" }]);
+});
+
 test("unsupported source shows its reason, no button and reads nothing", async t => {
   const reads = [];
   await mount(t, url => {

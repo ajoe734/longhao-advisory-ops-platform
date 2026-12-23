@@ -333,7 +333,7 @@ export function AssignmentPanel({ item, identity, fetcher, session, entry, revis
         <p>原件 v{original.version}・目前承辦人：{original.holder ?? "待指派"}</p>
         {take && <button type="button" onClick={() => setDraft({ action: "take_over", original })}>接手</button>}
         {transfer && <button type="button" onClick={() => setDraft({ action: "transfer", original })}>轉派</button>}
-        {!take && <p>不可接手：{original.holder ? "此工作已有承辦人。" : "您目前不符合接手條件。"}</p>}
+        {!take && <p>不可接手：{original.holder ? "此工作已有承辦人。" : offers.includes("take_over") ? "您目前不符合接手條件。" : condition}</p>}
         {!transfer && <p>不可轉派：{offers.includes("transfer") ? "目前沒有合資格的接手人。" : condition}</p>}
       </>;
     }

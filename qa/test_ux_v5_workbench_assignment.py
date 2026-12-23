@@ -23,6 +23,7 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import Seeder, assign_owner, onboard_customer, publish_research, seed_configuration
 from longhao_platform.synthetic_world import existing_world, latest_event
 from modules.customer_identity_application.ports import VerifiedIdentity
+from modules.service_cases.fulfillment import INVESTMENT, QualifiedHandler
 from qa.test_ux_v4_people import frozen_report, signing_ready
 from qa.test_ux_v4_research import CandidateReady, CandidateSeeder
 
@@ -119,6 +120,13 @@ def open_case(s, category):
     }).body
 
 
+def hand_off(s, case, queue):
+    return s.call("service-agent", "POST", f"/service-cases/{case['id']}/escalations", {
+        "target_queue": queue, "reason_code": "synthetic_route", "due_at": (s.now + timedelta(days=1)).isoformat(),
+        "minimum_necessary_context_asset_id": s.asset("合成交接案情").asset_id,
+    }, etag=f'"{case["version"]}"').body
+
+
 def test_general_case_take_over_has_one_winner(seeder):
     s = seeder
     case = open_case(s, "billing")
@@ -163,7 +171,7 @@ def test_repeated_take_over_is_recorded_once(seeder):
     assert s.call("service-supervisor", "GET", f"/service-cases/{case['id']}").body["version"] == case["version"] + 1
 
 
-def test_specialist_transfer_needs_a_qualified_person_and_keeps_the_previous_one(seeder):
+def test_complaint_transfer_needs_a_qualified_person_and_keeps_the_previous_one(seeder):
     s = seeder
     case = open_case(s, "complaint")
     route = f"/service-cases/{case['id']}"
@@ -174,14 +182,12 @@ def test_specialist_transfer_needs_a_qualified_person_and_keeps_the_previous_one
                     case["version"], "before-handoff")
     assert early.status_code == 409
 
-    pending = s.call("service-agent", "POST", route + "/escalations", {
-        "target_queue": "compliance", "reason_code": "synthetic_route", "due_at": (s.now + timedelta(days=1)).isoformat(),
-        "minimum_necessary_context_asset_id": s.asset("合成交接案情").asset_id,
-    }, etag=f'"{case["version"]}"').body
+    pending = hand_off(s, case, "compliance")
     row, = work(s, "service-supervisor", "support:")
-    assert row["assignment"]["offers"] == ["take_over", "transfer"]
     detail = s.call("service-supervisor", "GET", route).body
-    # The original decides: this supervisor may transfer, but is not on their own list.
+    # M13 leaves the viewer out of a complaint's list, so the shell could never confirm their own take-over.
+    assert detail["assignee_id"] is None and row["assignment"]["offers"] == ["transfer"]
+    assert "投訴案件未提供接手" in row["assignment"]["condition"] and "不列入查看者本人" in row["assignment"]["condition"]
     assert [person["actor_id"] for person in detail["eligible_handlers"]] == [reviewer]
     refused = command(s, "service-supervisor", route + "/assignment", {"assignee_id": agent, "reason_code": "x"},
                       pending["version"], "not-qualified")
@@ -197,6 +203,32 @@ def test_specialist_transfer_needs_a_qualified_person_and_keeps_the_previous_one
     assert again.status_code == 200
     stored = s.world.modules["M13"].repository.snapshot().cases[(s.world.tenant_id, case["id"])]
     assert stored.assignee_id == supervisor and stored.prior_assignees == {reviewer}
+
+
+def test_investment_take_over_follows_the_original_list(seeder):
+    s = seeder
+    case = open_case(s, "research_question")
+    route, supervisor = f"/service-cases/{case['id']}", s.actor("service-supervisor")
+    pending = hand_off(s, case, "analyst")
+    body = {"assignee_id": supervisor, "reason_code": "self_assigned"}
+
+    def listed():
+        row, = work(s, "service-supervisor", "support:")
+        assert row["assignment"]["offers"] == ["take_over", "transfer"]
+        return supervisor in [person["actor_id"] for person in s.call("service-supervisor", "GET", route).body["eligible_handlers"]]
+
+    # The list the shell checks and the command agree, both without and with the qualification.
+    assert not listed()
+    refused = command(s, "service-supervisor", route + "/assignment", body, pending["version"], "unqualified-take-over")
+    assert refused.status_code == 403 and refused.json()["code"] == "case_assignee_not_eligible"
+    s.service("M13", "service_qualifications").register(s.world.tenant_id, QualifiedHandler(
+        supervisor, "合成主管兼具投資資格", INVESTMENT, "synthetic-take-over", s.now + timedelta(days=1),
+    ))
+    assert listed()
+    taken = command(s, "service-supervisor", route + "/assignment", body, pending["version"], "qualified-take-over")
+    assert taken.status_code == 200 and taken.json()["assignee_id"] == supervisor
+    row, = work(s, "service-supervisor", "support:")
+    assert row["assigned_to_other"] is False and row["assignment"]["offers"] == ["transfer"]
 
 
 @pytest.fixture
@@ -231,7 +263,7 @@ def test_pool_claim_race_names_one_owner_and_creates_no_award(pool):
     supervisor, = work(s, "sales-supervisor", "crm:")
     assert supervisor["assignment"]["offers"] == [] and "只有業務本人可認領" in supervisor["assignment"]["condition"]
     marketing, = work(s, "marketing", "crm:")
-    assert marketing["assignment"]["offers"] == []
+    assert marketing["assignment"] == supervisor["assignment"]
 
     def body(actor):
         return {"salesperson_id": s.actor(actor), "first_contact_due_at": "2027-01-02T10:30:00+08:00", "reason_code": "pool_claim"}
