@@ -411,7 +411,9 @@ for (const landed of [true, false]) {
     await until(() => ui.entry("model-a", "查證恢復結果"));
     assert.ok(!ui.entry("model-a", "查看恢復條件"));
     await ui.open("model-a", "查證恢復結果");
-    await ui.click("以原鍵重送");
+    const resend = ui.button("以原鍵重送");
+    resend.click();
+    resend.click();
     await until(() => ui.text().includes("恢復完成"));
     const [, second] = ui.server.posts();
     assert.equal(ui.server.posts().length, 2);
