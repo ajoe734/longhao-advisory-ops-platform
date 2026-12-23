@@ -54,7 +54,7 @@ try {
     assert.ok(identity, `dev-identities must expose ${key}`);
     return identity;
   };
-  for (const width of [1280, 1440]) {
+  for (const width of [1280, 1440, 1600]) {
     const page = await browser.newPage({ locale: "zh-TW", viewport: { width, height: 900 } });
     const screenshot = name => page.screenshot({ path: path.join(evidence, width + "-" + name + ".png"), fullPage: true });
     page.setDefaultTimeout(12000);
@@ -101,7 +101,9 @@ try {
     await page.goto(origin + "/admin/?as=service-agent#/work");
     await page.getByRole("heading", { name: "工作清單載入失敗", exact: true }).waitFor();
     assert.equal(await page.getByText("目前沒有符合條件的工作", { exact: true }).count(), 0);
+    await screenshot("worklist-failed");
     await page.getByRole("button", { name: "重新載入", exact: true }).click();
+    await page.locator('[data-state="failed"]').waitFor({ state: "detached" });
 
     const filter = page.getByRole("combobox", { name: "顯示狀態" });
     await filter.selectOption("completed");
@@ -161,7 +163,17 @@ try {
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => document.activeElement?.id === "main");
     assert.equal(await page.evaluate(() => window.location.hash), detailPath);
-    await page.getByRole("button", { name: "返回原工作清單", exact: true }).click();
+    // The shell's return control sits outside `.workbench`, so it is measured on its own: the
+    // painted box must be the shared 36px control with a 6px radius, not the browser default.
+    const returnButton = page.getByRole("button", { name: "返回原工作清單", exact: true });
+    await tabTo(returnButton);
+    await assertFocusRing(returnButton);
+    const returnStyle = await controlBox(returnButton);
+    assert.equal((await returnButton.boundingBox()).height, 36);
+    assert.equal(returnStyle.borderRadius, "6px");
+    assert.equal(returnStyle.background, "rgb(255, 255, 255)");
+    await screenshot("return-button");
+    await returnButton.click();
     await page.waitForURL(/#\/work$/);
     await page.waitForFunction(({ target, previousScroll }) => (
       document.activeElement?.id === target && Math.abs(window.scrollY - previousScroll) <= 2
