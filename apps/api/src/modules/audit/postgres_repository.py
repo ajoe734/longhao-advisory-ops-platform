@@ -15,6 +15,7 @@ from longhao_platform.store import IDEMPOTENCY_PATTERN, command_fingerprint
 from longhao_platform.types import CommandResult, PlatformError
 
 from .evidence import wire_time
+from .finding_extension import DECIDED, REQUESTED
 from .population import digest
 from .repository import AuditProviders, ObjectRef
 
@@ -129,7 +130,8 @@ class PostgresRepository:
                 raise PlatformError(404, "AUDIT_PLAN_NOT_FOUND")
             outcome = handler(current, command, principal)
             event, = outcome.events
-            action = event.payload["action"]
+            # The published event enum is coarser than the change for extensions.
+            action, = outcome.changed_fields
             tx.advance(outcome.state, principal.actor_id, action, event.payload["focus_id"])
             event_id = tx.outbox(self.catalog, command, producer, event, version)
             tx.audit(command, principal, "success", outcome.changed_fields)
@@ -137,7 +139,7 @@ class PostgresRepository:
                      snapshot_id(pid, version))
             insert(tx.db, "core.idempotency_record", tenant_id=tx.tenant, actor_id=principal.actor_id,
                    operation=command.name, idempotency_key=command.idempotency_key, request_sha256=fingerprint,
-                   response_status=201 if action in {"create", "sample", "workpaper", "finding", "report"} else 200,
+                   response_status=201 if action in {"create", "sample", "workpaper", "finding", "report", REQUESTED} else 200,
                    redacted_response=Jsonb({"plan_id": str(pid), "version": version, "event_id": str(event_id)}),
                    completed_at=wire_time(), expires_at="infinity")
             return CommandResult(pid, version, outcome.response, (event_id,))
@@ -206,6 +208,10 @@ class Transaction:
             raise PlatformError(412, "STALE_AGGREGATE_VERSION")
         if action == "sample":
             self.capture(plan, parent)
+            return
+        if action in {REQUESTED, DECIDED}:
+            # 0007 admits no extension kind. The immutable version snapshot written
+            # by execute keeps the whole history, so nothing is stored as a review.
             return
 
         parent_id = None
