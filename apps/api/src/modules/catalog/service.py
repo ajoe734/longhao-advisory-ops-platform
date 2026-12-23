@@ -275,9 +275,14 @@ class PortfolioCatalogService:
             raise StaleVersionError("catalog source or listing has changed", current_version=request.version)
         record, rows = before
         now = self._clock()
+        usable = self._latest_usable(rows)
+        newer_quarantine = max(
+            (row for row in rows if row.integrity_codes and self._source_order(row) > self._source_order(usable)),
+            key=self._source_order, default=None,
+        )
         # Lineage keeps receipt order; _source_order decides which revision is newer.
         data = project_resume_readiness(
-            record, self._latest_approval(rows), self._latest_usable(rows), rows[-1],
+            record, self._latest_approval(rows), usable, rows[-1], newer_quarantine,
             project_service_impact(request, snapshot, now), source_order=self._source_order,
         )
         return ServiceResponse({**data, "as_of": wire_time(now)})
