@@ -282,15 +282,16 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
     return issue && <span id={`${prefix}${name}-issue`} className="catalog-danger">{issue.message}</span>;
   };
 
-  function sentRequest({ key, record: sent, sent: at, outcome }: ResumeAttempt) {
-    const info = { request: `${key}（${sent.portfolio_ref} v${sent.version}）`, sent: formatTime(at), owner: "目前登入者", last: original.at };
+  function sentRequest(sent: ResumeAttempt) {
+    const { outcome } = sent;
+    const info = { request: `${sent.key}（${sent.record.portfolio_ref} v${sent.record.version}）`, sent: formatTime(sent.sent), owner: "目前登入者", last: original.at };
     if (pending) return <StatePanel kind="pending" {...info} next="等待伺服器回執" />;
     if (outcome.kind === "confirmed") return <Receipt receipt={outcome.receipt} replayed={outcome.replayed} />;
     if (outcome.kind === "refused") return <div role="alert" className="action-error">
       <strong>這筆請求未完成恢復。</strong><p>{outcome.message}</p>
     </div>;
     return <>
-      <StatePanel kind="unknown" {...info} query={() => void findOriginal({ key, record: sent, sent: at, outcome, command: attempt!.command })}
+      <StatePanel kind="unknown" {...info} query={() => void findOriginal(sent)}
         guidance="原請求內容與冪等鍵已保留。請先查詢原筆，需要重送時只能用原鍵，伺服器不會因此產生第二筆恢復。" />
       {outcome.message && <p role="alert">{outcome.message}</p>}
       {original.text && <p role="status">{original.text}</p>}

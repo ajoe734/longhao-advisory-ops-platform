@@ -165,7 +165,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     const [label, notice] = !attempt ? ["查看恢復條件"]
       : pending ? ["查看恢復進度", "恢復處理中…"]
       : attempt.outcome.kind === "unknown" ? ["查證恢復結果", "恢復結果未知，原請求已保留。"]
-      : attempt.outcome.kind === "refused" ? ["查看恢復原因", "前次請求未完成恢復。"]
+      : attempt.outcome.kind === "refused" ? ["查看未完成原因", "前次請求未完成恢復。"]
       : ["查看恢復收據", "已取得恢復收據，請重新載入核對。"];
     return <div>
       {notice && <span role={pending || attempt?.outcome.kind === "confirmed" ? "status" : "alert"}>{notice}</span>}
