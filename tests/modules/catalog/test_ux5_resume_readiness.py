@@ -302,6 +302,62 @@ def test_fenced_receipt_known_before_the_pause_is_not_a_new_problem(catalog):
     assert data["action_source"] is None
 
 
+def assert_quarantine_decides(data, bad):
+    """The newest source is unproven, so nothing older may stand in for it."""
+    result, rows = verdicts(data), by_name(data)
+    for name in ("current_approval", "source_recovery", "product_review", "research_review", "compliance_review"):
+        assert result[name] == ("unmet", "latest_source_quarantined")
+    assert result["risk_level"] == ("unknown", "latest_source_quarantined")
+    assert rows["source_recovery"]["source"]["record_id"] == data["action_source"]["record_id"] == bad["id"]
+    assert data["action_source"]["integrity_codes"] == ["performance_not_verified"]
+
+
+def test_late_receipt_does_not_hide_a_newer_quarantine_known_before_the_pause(catalog):
+    service, _ = catalog
+    live = approve(service, ingest(service, 5))
+    bad = ingest(service, 7, verified=False)
+    assert ingest(service, 4)["integrity_codes"] == ["source_version_stale"]
+    record = review(service, live, "compliance_supervisor", "pause")
+    assert_quarantine_decides(readiness(service, record), bad)
+
+
+def test_late_receipt_after_the_pause_does_not_hide_a_newer_quarantine(catalog):
+    service, _ = catalog
+    record = paused(service, 5)
+    bad = ingest(service, 7, verified=False)
+    ingest(service, 4)
+    assert_quarantine_decides(readiness(service, record), bad)
+    # Nor does a later quarantined receipt that is newer than the approval but older than v7.
+    ingest(service, 6, verified=False)
+    assert_quarantine_decides(readiness(service, record), bad)
+
+
+def test_usable_but_older_receipt_does_not_replace_a_newer_quarantine(catalog):
+    service, _ = catalog
+    record = paused(service, 5)
+    bad = ingest(service, 7, verified=False)
+    older = ingest(service, 6)
+    assert older["integrity_codes"] == []
+    assert_quarantine_decides(readiness(service, record), bad)
+    review(service, review(service, older, *STEPS[0]), *STEPS[1])
+    assert_quarantine_decides(readiness(service, record), bad)
+
+
+def test_newer_usable_revision_ends_the_quarantine(catalog):
+    service, _ = catalog
+    record = paused(service, 5)
+    bad = ingest(service, 7, verified=False)
+    ingest(service, 6)
+    assert_quarantine_decides(readiness(service, record), bad)
+    corrected = ingest(service, 8)
+    data = readiness(service, record)
+    result = verdicts(data)
+    assert result["source_recovery"] == result["risk_level"] == ("satisfied", None)
+    assert result["current_approval"] == ("unmet", "newer_source_revision")
+    assert result["product_review"] == ("unmet", "no_review_after_pause")
+    assert data["action_source"]["record_id"] == corrected["id"]
+
+
 @pytest.mark.parametrize(("change", "reason"), [
     (None, "unavailable"),
     ({"complete": False}, "incomplete"),
@@ -499,4 +555,20 @@ def test_postgresql_store_gives_the_same_answer_without_writing(pg):
     assert result["service_links"] == ("unknown", "unavailable")
     assert data["action_source"]["record_id"] == second["id"]
     assert by_name(data)["pause_release"]["review"] == record["reviews"][-1]
+    assert _rows(pg) == before
+
+
+def test_postgresql_store_keeps_a_newer_quarantine_behind_a_late_receipt(pg):
+    service = PortfolioCatalogService(_repository(pg.dsn))
+    record = _ingest(service, _source(5)).data
+    for version, step in enumerate(PG_STEPS, 1):
+        record = _review(service, record["id"], version, step).data
+    unverified = _source(7)
+    unverified["performance_snapshot"]["verified"] = False
+    bad = _ingest(service, unverified, "ingest-0002").data
+    _ingest(service, _source(6), "ingest-0003")
+    before = _rows(pg)
+
+    reader = PortfolioCatalogService(_repository(pg.dsn))
+    assert_quarantine_decides(readiness(reader, record, replace(STAFF, tenant_id=PG_TENANT)), bad)
     assert _rows(pg) == before
