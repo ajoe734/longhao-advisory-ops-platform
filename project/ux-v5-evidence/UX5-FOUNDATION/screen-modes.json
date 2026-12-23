@@ -1,0 +1,5229 @@
+{
+ "code_sha": "ea499d7437c11edf109f8816de3a17e2659b4567",
+ "design_source": "project/reviews/2026-12-15-ux5/screen-acceptance.json",
+ "screens": [
+  {
+   "screen_id": "S00.1",
+   "name": "我的工作：角色工作清單",
+   "owner_task_id": "UX5-FOUNDATION",
+   "status": "partial",
+   "route": "/work",
+   "ui_id": null,
+   "mode": "整頁模式。/work 直接顯示工作清單；選取一列後，右側顯示該工作的資料與本案上下文，窄版改用「查看本案上下文」收合區。",
+   "entry": "登入後預設頁，或點左側導覽「我的工作」。不限角色，清單內容由後端依角色提供。",
+   "mode_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "symbol": "Workbench",
+    "text": "搜尋工作"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "label: \"我的工作\""
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "開啟工作",
+     "control": "開啟工作",
+     "file": "apps/admin/src/shell/workbench.tsx"
+    },
+    {
+     "design": "接手",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "轉派",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "/work 沒有接手、轉派控制項。他人承辦時只顯示「被他人接手」文字，主按鈕改為「查看權責狀態」。CRM 待辦與公司 Pool 的「認領」、人員頁的「改派」都在各自頁面，不在本模式。開啟、篩選、排序、返回保留、等待外部、結果未知與載入失敗保留舊值已有。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "工作清單向伺服器讀取，未回來前不可閃出無待辦"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "待我處理、逾期等篩選可能零筆，須顯示範圍並可清除篩選"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "清單讀取失敗不可當成無待辦，須保留舊清單並標時點"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "轉派必須選定具資格的接手人，未選時要指出欄位"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "工作依角色可見，開啟、接手、轉派都要權限"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "設計列有「被他人接手」，須顯示目前承辦人且不可覆寫"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "設計列有「等待外部」，須顯示原請求與最後查詢"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "簽署或交付結果待查的工作，須與明確失敗分開顯示"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "退回補件在來源案件內處理，清單只列原因與下一步"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "清單不執行批次恢復，恢復結果由作業與交付原頁呈現"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "撤回或終止屬來源物件，清單只把結束的工作列為近期完成"
+    }
+   }
+  },
+  {
+   "screen_id": "S00.2",
+   "name": "客戶 360：同一客戶的工作上下文",
+   "owner_task_id": "UX5-PROFILE",
+   "status": "partial",
+   "route": "/customers/:id",
+   "ui_id": "UI-02",
+   "mode": "整頁模式。開啟單一客戶後顯示基本資料，下方依角色列出契約與權益、投資 Profile、Portfolio、交付、商機、服務、財務分區；點分區按鈕切換摘要表。",
+   "entry": "左側「客戶與申辦」→ 客戶搜尋 → 清單按「開啟」。cms_operator 可走到此頁，但看不到財務分區（限財務角色與 internal_auditor）；申請佇列的「客戶 360」按鈕也會到此頁。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/customer_identity_application/Customer360.tsx",
+    "symbol": "Customer360",
+    "text": "依權限可查看的服務與案件"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/customer_identity_application/CustomerSearch.tsx",
+    "text": "onOpen(customer.id)}>開啟</button>"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "開啟關聯案件",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "查看契約與權益",
+     "control": "查看實際摘要（",
+     "file": "apps/admin/src/features/customer_identity_application/Customer360.tsx"
+    },
+    {
+     "design": "建立具體需求",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "各分區只有唯讀摘要表，編號都是純文字，不能跳到客服、商機、交付或契約原案。契約分區列契約與申請編號、狀態、生效與終止時間及服務數，沒有前往契約頁的連結。沒有建立具體需求的入口。服務分區只列各案狀態與承辦人，沒有開放案件概覽、下一義務與實際促成。sales、service_agent 看得到客戶清單，但後端 360 讀取不含這兩個角色，開啟後會是無權限。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "客戶主檔與各業務分區都要向伺服器讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "契約、客服、商機等分區都是清單，可能沒有任何紀錄"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "任一來源分區失聯時須標明，不可解讀成零筆契約或款項"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "建立具體需求必須選原問題與來源，缺一不可送出"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "財務、KYC 等分區依角色提供，業務不可看完整支付資料"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "更正客戶白名單資料帶客戶版本，他人先改時須重讀比對"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "LegendFlow 回執在此只列摘要，等待與追蹤在交付原案"
+    },
+    "unknown": {
+     "applicable": false,
+     "reason": "待查交付只作摘要列示，查原筆須進入交付原案"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "360 不受理補件，資料退回由 S01.1 與 S01.2 處理"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "360 是跨來源唯讀彙整，不執行重試或批次恢復"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "主物件是客戶；契約終止只列狀態，終止作業在 S04.3"
+    }
+   }
+  },
+  {
+   "screen_id": "S01.1",
+   "name": "客戶 360：資料核對模式",
+   "owner_task_id": "UX5-PROFILE",
+   "status": "partial",
+   "route": "/customers/:id",
+   "ui_id": "UI-02",
+   "mode": "客戶 360 頁下方的區塊。網址帶 ?registration=<收件ID>&version=<版本> 時顯示指定收件；也可在同頁輸入註冊收件 ID 開啟。?registrations 則顯示本戶收件清單。",
+   "entry": "cms_operator：左側「客戶與申辦」→「網站註冊收件」→「開啟收件」。cms_supervisor、kyc_reviewer、suitability_reviewer、internal_auditor 沒有此導覽項，由「我的工作」的資料核對工作開啟；platform_admin 也可唯讀，同樣沒有此導覽項。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/customer_identity_application/LegendFlowRegistrationReceipt.tsx",
+    "symbol": "LegendFlowRegistrationReceipt",
+    "text": "客戶 360・資料核對模式"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/onboarding.tsx",
+    "text": "網站註冊收件</button>"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-01",
+     "route": "/customers",
+     "note": "?registrations 顯示待核對的網站註冊收件清單，可篩選檢核狀態，按「開啟收件」進入本模式。"
+    },
+    {
+     "ui_id": "UI-07",
+     "route": "/kyc/submissions/:id",
+     "note": "相近但非同一模式：審的是申辦 KYC 送件，有核准／拒絕／要求補件，不顯示原始答案，證明文件清單固定為空。"
+    }
+   ],
+   "actions": [
+    {
+     "design": "完成本次核對",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "提出更正要求",
+     "control": "提出更正要求",
+     "file": "apps/admin/src/features/customer_identity_application/LegendFlowRegistrationReceipt.tsx"
+    },
+    {
+     "design": "轉同步調查",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有「完成本次核對」，無法留下人工核對結論與理由；「核對新版」只是切換檢視版本。沒有「轉同步調查」，同步或文件問題只顯示處理說明，「查來源證據」僅重新讀取收件。收件區塊只有問卷版本、雜湊、附件與授權摘要及檢核代碼，沒有原始答案內容與文件預覽；既有契約要看同頁的契約分區。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "收件、附件與授權摘要由伺服器讀取，讀回前不可核對"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "設計列有「無待核對項目」，收件清單成功且零筆才顯示"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "收件讀取失敗須可重試，不可顯示為沒有待核對資料"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "判定不一致或不接受時，必須指定項目並填寫理由"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "原始答案與證件屬敏感資料，未授權者只見中性狀態"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "設計列有「資料版本已更新」，收到網站新版須重新比對"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "已提出的更正要求仍在等網站通知送出，須顯示原要求"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "更正通知回執不明時須查原要求，不可再通知客戶一次"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "文件不可讀或內容有疑點時，須指明負責人與解除條件"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "單筆收件只有可讀或待查，沒有部分恢復的並列結果"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "註冊收件以新版取代舊版，沒有撤回或終止的終態"
+    }
+   }
+  },
+  {
+   "screen_id": "S01.2",
+   "name": "資料更正要求與重複身分判定抽屜",
+   "owner_task_id": "UX5-PROFILE",
+   "status": "partial",
+   "route": "/customers/:id",
+   "ui_id": "UI-02",
+   "mode": "S01.1 收件區塊上的對話框抽屜，共兩種。按「提出更正要求」開啟更正抽屜；收件有疑似重複案件時，按「開啟合併覆核」開啟身分判定抽屜。",
+   "entry": "先依 S01.1 開啟收件。更正要求限 cms_operator，且收件已提交、來源無異常、沒有未結要求。身分判定限 cms_supervisor，且不可是提案人，通常由「我的工作」開啟收件。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/customer_identity_application/LegendFlowRegistrationReceipt.tsx",
+    "symbol": "CorrectionForm",
+    "text": "資料更正要求・待送出"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/customer_identity_application/LegendFlowRegistrationReceipt.tsx",
+    "text": "提出更正要求"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送出更正要求",
+     "control": "送出更正要求",
+     "file": "apps/admin/src/features/customer_identity_application/LegendFlowRegistrationReceipt.tsx"
+    },
+    {
+     "design": "送出身分判定",
+     "control": "送出身分判定",
+     "file": "apps/admin/src/features/customer_identity_application/MergeReview.tsx"
+    },
+    {
+     "design": "儲存草稿",
+     "control": "關閉並保留草稿",
+     "file": "apps/admin/src/features/customer_identity_application/LegendFlowRegistrationReceipt.tsx"
+    }
+   ],
+   "gap": "三個動作都有控制項，但內容不足。更正只能勾問卷版本、附件、授權三大類，不能指到具體題目。沒有對客通知文案與網站連結預覽，也沒有等待期限。身分判定只有客戶編號，沒有比對證據與契約、款項、權益影響表，畫面也提示證據不足時勿核准。草稿只存於瀏覽器記憶體，重新整理或換身分即消失。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "合併覆核案件由抽屜自行讀取，讀回前不可判定身分"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "抽屜只處理一筆更正要求或一件合併案，不含清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "合併案件讀取或更正要求送出失敗時，須保留理由草稿"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "更正至少勾一項並填原因；身分判定須選結論並填理由"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "更正限客戶作業員，身分判定限非提案人的客戶作業主管"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "客戶回傳新版或合併案已更新時，舊判斷不可直接沿用"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "更正要求送出後要等網站通知，期間不可重複發送"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "設計列有「通知結果待查」，須查原通知回執避免重送"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "更正要求就是退回客戶補正，須列項目、原因與修正方式"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "更正要求與身分判定都是單筆結果，沒有部分恢復情形"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "拒絕合併後案件結束並保留獨立主檔，須明示此結果"
+    }
+   }
+  },
+  {
+   "screen_id": "S02.1",
+   "name": "模型目錄詳情與來源核對",
+   "owner_task_id": "UX5-CATALOG",
+   "status": "partial",
+   "route": "/catalog",
+   "ui_id": "UX4-02",
+   "mode": "型錄頁的詳情區塊。模型清單按「核對詳情」後，在清單上方顯示來源、風險、績效、說明版本與既有審查紀錄。同頁另有「來源版本比較」區塊。",
+   "entry": "左側「投資組合與訂閱」→ 模型清單 →「核對詳情」。需 product_operator、research_supervisor、compliance_reviewer 或 compliance_supervisor。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/catalog/PortfolioSourceDetails.tsx",
+    "symbol": "PortfolioSourceDetails",
+    "text": "選中版本來源與對客揭露詳情"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/catalog/CatalogWorkbench.tsx",
+    "text": "核對詳情"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送出上架審查",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "建立說明新版",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "評估暫停影響",
+     "control": "查詢服務影響",
+     "file": "apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx"
+    }
+   ],
+   "gap": "沒有「送出上架審查」：快照進來就是待產品核對，產品人員只能按「產品核對完成」推進。沒有「建立說明新版」，也不能補資料或撤回草稿。暫停影響沒有獨立入口，按任何一個審查動作都會開啟含「查詢服務影響」的確認面板。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。缺資料與展示權利、費用口徑、已訂閱人數，也沒有分列新訂閱與既有交付狀態。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "模型清單與來源快照由型錄服務讀取，未回前不可判斷"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "尚未收到 Pantheon 模型快照時，型錄清單可能零筆"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "設計列有「資料暫不可得」，績效不可用零報酬代替"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "說明新版與送審須備齊來源、風險、揭露與授權"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "型錄限產品、研究主管與法遵角色，各角色動作不同"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "送審凍結指定快照版本，來源更新後須重新比對"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "Pantheon 快照是已接收的資料，核對時不送出外部請求"
+    },
+    "unknown": {
+     "applicable": false,
+     "reason": "來源缺值歸為失敗或未驗證，本模式沒有待確認的送件"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "設計列有「來源未驗證」，須退回來源人員補正再送審"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "來源重新取得即為新版快照，不需並列部分恢復結果"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "待審說明可撤回草稿，撤回後須標明且舊版照常履行"
+    }
+   }
+  },
+  {
+   "screen_id": "S02.2",
+   "name": "上架審查與服務影響確認",
+   "owner_task_id": "UX5-CATALOG",
+   "status": "partial",
+   "route": "/catalog",
+   "ui_id": "UX4-02",
+   "mode": "型錄頁的確認區塊。在模型列按任一審查動作後，清單上方出現確認面板，可查詢服務影響，確認後再以瀏覽器視窗輸入原因代碼。",
+   "entry": "左側「投資組合與訂閱」→ 模型列的審查按鈕。最終核准限 compliance_reviewer 且狀態為待法遵核准；退回限四種型錄角色；暫停限 product_operator 與兩種法遵角色。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx",
+    "symbol": "CatalogReviewConfirmation",
+    "text": "確認型錄審查版本"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/catalog/CatalogWorkbench.tsx",
+    "text": "reviewLabel(action)}</button>"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "核定此版本",
+     "control": "法遵核准上架",
+     "file": "apps/admin/src/features/catalog/PortfolioSourceDetails.tsx"
+    },
+    {
+     "design": "退回修正",
+     "control": "退回補正",
+     "file": "apps/admin/src/features/catalog/PortfolioSourceDetails.tsx"
+    },
+    {
+     "design": "確認限制範圍",
+     "control": "暫停上架",
+     "file": "apps/admin/src/features/catalog/PortfolioSourceDetails.tsx"
+    }
+   ],
+   "gap": "暫停只有整個型錄上架一種，不能分別決定新訂閱與既有服務，也不能設定生效時間或建立通知子工作。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。即使接通，預覽也只列既有服務與待簽申辦，沒有待發建議；未查詢影響也能直接確認。確認面板沒有變更前後對照，須另用「來源版本比較」。原因只收代碼，沒有逐項退修。沒有目錄外部同步狀態。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "既有服務與待簽申辦的影響預覽需另向伺服器查詢"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "確認對象是單一型錄版本，影響零件仍是有效的查詢結果"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "服務影響查詢失敗時須標示未知，不可當成沒有影響"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "退修或限制必填具體理由，生效時間不可倒填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "設計列有「權限不足」，非審查人只能看審查摘要"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "設計列有「來源改變」，送審後快照更新須重新比對"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "核定後要同步對外目錄，回執回來前須顯示處理中"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "設計列有「同步未知」，須查原目錄同步而非重建核定"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "退回修正讓說明回到草稿，須列未符合項目與負責人"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "核定與限制各為單一決定，沒有部分恢復需並列"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "停止新訂閱是終態處理，須明示生效時間與受影響契約"
+    }
+   }
+  },
+  {
+   "screen_id": "S03.1",
+   "name": "投資屬性與模型匹配結果",
+   "owner_task_id": "UX5-MATCH",
+   "status": "partial",
+   "route": "/suitability/assessments/:id",
+   "ui_id": "UI-08",
+   "mode": "適合度評估頁下方的「投資屬性與模型組合匹配」區塊，只有 suitability_reviewer 會看到。輸入客戶 ID 查詢後，顯示匹配結論、模型比較表與歷次評估。",
+   "entry": "目前沒有導覽入口。suitability_reviewer 看不到「客戶與申辦」，須直接開 #/suitability/assessments/<ID>，或直接開 #/applications/<申辦ID> 再按「查看評估」。進頁後還要手動輸入客戶 ID。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/matching/MatchingScreen.tsx",
+    "symbol": "MatchingScreen",
+    "text": "投資屬性與模型組合匹配"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/onboarding.tsx",
+    "text": "查看評估</button>"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "檢視需釐清事項",
+     "control": "檢視需釐清事項",
+     "file": "apps/admin/src/features/matching/ClarificationDrawer.tsx"
+    },
+    {
+     "design": "重新評估",
+     "control": "重新評估",
+     "file": "apps/admin/src/features/matching/MatchingScreen.tsx"
+    },
+    {
+     "design": "查看可申辦服務",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有「查看可申辦服務」，合資格結果不能接到申辦。導覽沒有入口，匹配區塊也不會帶入該評估的客戶。未顯示風險承受、投資期限、流動需求、偏好排序，以及目前有效服務與受影響申辦。比較表列市場／風險、狀態與固定方案，逐條原因要開 S03.2 抽屜才看得到。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "客戶匹配結果與歷次評估須查詢後才顯示"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "模型比較表與歷次評估可能零筆，須與 No Match 分開"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "設計列有「資料無法取得」，須顯示暫時無法評估"
+    },
+    "invalid": {
+     "applicable": false,
+     "reason": "匹配表全由系統計算，重新評估也不需填寫欄位"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "匹配結果限適合度審查員查看，重新評估也要同一資格"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "重新評估帶匹配版本，Profile 或目錄更新後須先比對"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "匹配由內部規則計算，會員在 LegendFlow 的選擇不在此等待"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "重新評估回應遺失時，現有流程可查目前評估並以原鍵重播"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "請客戶更正由 S03.2 發起，本頁只呈現需釐清結論"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "來源恢復後產生新一次評估，舊評估另存於歷次紀錄"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "No Match 或過期結果都可再重評，不是案件終態"
+    }
+   }
+  },
+  {
+   "screen_id": "S03.2",
+   "name": "適合度釐清與重大變動處理抽屜",
+   "owner_task_id": "UX5-MATCH",
+   "status": "partial",
+   "route": "/suitability/assessments/:id",
+   "ui_id": "UI-08",
+   "mode": "S03.1 區塊上的側邊抽屜。已有評估時才有開啟按鈕；需釐清時按鈕為「檢視需釐清事項」，歷史、過期或其他結果為「檢視評估依據」且多為唯讀。",
+   "entry": "先依 S03.1 查到客戶匹配結果，再按「檢視需釐清事項」。限 suitability_reviewer，同樣沒有導覽入口。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/matching/ClarificationDrawer.tsx",
+    "symbol": "ClarificationDrawer",
+    "text": "適合度釐清與重大變動處理"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/matching/ClarificationDrawer.tsx",
+    "text": "檢視需釐清事項"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "完成釐清並重評",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "請客戶更正",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "確認無可提供方案",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "三個設計動作都沒有。抽屜只列規則、版本與逐項評估依據，頁尾沿用「重新評估」與「請求釐清」；前者不記錄釐清依據與結論，後者只登記旗標。不能填釐清內容、判斷結論、對客說明或既有服務處理。更正案、專業結論與契約影響固定顯示「尚未取得」，也沒有接到 S01.2 更正。",
+   "states": {
+    "loading": {
+     "applicable": false,
+     "reason": "評估依據由母頁 S03.1 讀好後帶入，載入狀態由母頁負責"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "抽屜針對單一評估的疑點，不是可篩選的清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "送出釐清或重評失敗時，須保留已填依據並可重試"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "判斷結論與理由必填，結論為需更正時須指明原答案"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "只有具適合度資格者可下結論，業務不可改規則"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "釐清期間 Profile 或規則可能更新，舊結論不可直接送出"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "設計列有「等待客戶」，須顯示阻塞的網站更正案"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "釐清或重評回應遺失時須查原請求，不可另起新評估"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "原答案矛盾時退回客戶更正，新版回到原評估案"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "釐清結果只有通過、更正或無方案，沒有部分恢復"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "確認無可提供方案會關閉本次推薦，須說明原權益不變"
+    }
+   }
+  },
+  {
+   "screen_id": "S04.1",
+   "name": "申辦案件：條件與狀態總覽",
+   "owner_task_id": "UX5-SUBSCRIPTION",
+   "status": "partial",
+   "route": "/applications/:id",
+   "ui_id": "UI-04",
+   "mode": "申辦詳情頁上方的「訂閱進度」區塊。分列客簽、KYC、適合度、AML 准入、公司承接、契約、收款、權益與 LegendFlow 同步；非訂閱申辦查無進度時不顯示。",
+   "entry": "contract_operator、company_acceptor：左側「客戶與申辦」直達 /applications，再輸入申辦 ID。cms_operator 的同一導覽指向 /customers，須自行開 #/applications，才能在申請佇列按「查看審查」。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/subscriptions/ProgressPanel.tsx",
+    "symbol": "LoadedProgress",
+    "text": "訂閱進度"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "path: \"/applications\""
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "處理阻塞項目",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "檢視契約",
+     "control": "#/contracts/",
+     "file": "apps/admin/src/features/subscriptions/ProgressPanel.tsx"
+    },
+    {
+     "design": "查詢原簽署／開通結果",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "KYC、適合度、AML 准入與公司承接只列狀態，沒有依據、時點與原因。其他項目另有客簽與契約生效時點、收款與權益編號、LegendFlow 回執編號與時間。不能從阻塞項目跳到對應工作。沒有以原 transaction ID 查簽署或開通的動作，「重新查詢」只是重讀本地進度。契約連結只到契約明細，沒有已簽原件與附件，且契約讀取限 contract_operator。cms_operator 才看得到申請佇列，卻沒有連到佇列的導覽或按鈕。除了續約等申辦附的「原契約」連結，不能切換同客戶其他契約。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "條件矩陣彙整多個來源，讀回前不可顯示待簽或未付款"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "頁面針對單一申辦案件，查無案件屬錯誤而非空清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "設計列有「資料載入錯誤」，須保留最後成功時點"
+    },
+    "invalid": {
+     "applicable": false,
+     "reason": "條件矩陣唯讀且自動推進，沒有供員工填寫的欄位"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "申辦進度限契約、承接與客戶作業角色，款項細節另受限"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "客簽與放棄申辦都帶申辦版本，他人更新後須重新核對"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "客戶簽署、收款與 LegendFlow 開通都要等外部回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "設計列有「簽署結果未知」，須查原事件不可要求重簽"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "公司承接可要求補件，申辦須顯示待補項目與負責人"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "前台開通只有單筆回執，沒有多項恢復與停止並列"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "申辦可能放棄或遭拒絕，須明示沒有開通服務權益"
+    }
+   }
+  },
+  {
+   "screen_id": "S04.2",
+   "name": "公司承接／退回／不承接決定抽屜",
+   "owner_task_id": "UX5-SUBSCRIPTION",
+   "status": "partial",
+   "route": "/applications/:id",
+   "ui_id": "UI-04",
+   "mode": "申辦詳情頁「訂閱進度」下方的「公司接受工作台」固定區塊，不是抽屜。非會員身分開啟申辦即嘗試載入，已承接後按鈕停用。",
+   "entry": "開啟 #/applications/<申辦ID>：company_acceptor 可由「客戶與申辦」輸入申辦 ID；兼具 cms_operator 者導覽改指 /customers，須自行開 #/applications。讀取申辦需 cms_operator，送出決定需 company_acceptor，兩者兼具才能完成；現有開發身分沒有這種組合。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx",
+    "symbol": "AcceptanceWorkbench",
+    "text": "公司接受工作台"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/customer_identity_application/ApplicationQueue.tsx",
+    "text": "查看審查"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "確認承接",
+     "control": "接受",
+     "file": "apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx"
+    },
+    {
+     "design": "退回補正",
+     "control": "要求補件",
+     "file": "apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx"
+    },
+    {
+     "design": "不承接",
+     "control": "拒絕（含已收款需觸發退款工作）",
+     "file": "apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx"
+    }
+   ],
+   "gap": "角色斷點：只有 company_acceptor 時，後端不給讀申辦，區塊顯示錯誤而無法決定；只有 cms_operator 時看得到按鈕，但後端會拒絕送出。承接區塊沒有價格、期間、服務負責人與容量、收款金額、對客說明預覽，上方訂閱進度只有成交總額與申辦模型，理由只收代碼，預定生效時間固定為送出當下。沒有「暫無合格容量」狀態。送出前會重讀最新版本再送，不會提示「申辦內容已改變」。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "承接區塊自行讀取申辦與簽署引用，讀回前不可決定"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "決定對象是單一申辦的確切版本，不含清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "申辦或審核條件讀取失敗時，不可放行確認承接"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "承接、補正與不承接都必填具體理由，缺少不可送出"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "設計列有「無權限」，只有授權承接人可決定"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "設計列有「客戶更新條件」，須提示申辦內容已改變"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "承接結論由內部直接保存，退款的外部處理歸財會案件"
+    },
+    "unknown": {
+     "applicable": false,
+     "reason": "承接命令即時回覆結果，設計未列待查的外部回執"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "退回補正交回原資料或契約工作，須列缺口與解除條件"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "承接是單次決定，沒有失敗項目分批恢復的情形"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "不承接會結束本申辦，須明示已收款處理與其他契約不變"
+    }
+   }
+  },
+  {
+   "screen_id": "S04.3",
+   "name": "契約變更、續期與終止影響抽屜",
+   "owner_task_id": "UX5-SUBSCRIPTION",
+   "status": "partial",
+   "route": "/contracts/:id",
+   "ui_id": "UI-05",
+   "mode": "契約明細頁下方的「手動例外操作」表單，不是抽屜。填原因代碼與證據 ID 後可終止該契約；終止後頁首顯示已終止狀態。",
+   "entry": "contract_operator：左側「客戶與申辦」→ /applications → 輸入申辦 ID →「訂閱進度」的契約生效連結。契約讀取與終止都限 contract_operator。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/contracts_entitlements/ContractEntitlementDetail.tsx",
+    "symbol": "ContractEntitlementDetail",
+    "text": "終止契約"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/subscriptions/ProgressPanel.tsx",
+    "text": "#/contracts/"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "確認變更",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "登記終止生效",
+     "control": "終止契約",
+     "file": "apps/admin/src/features/contracts_entitlements/ContractEntitlementDetail.tsx"
+    },
+    {
+     "design": "請客戶確認新版",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "三個設計動作只有終止。另可逐項「暫停」服務權益，但暫停限 contract_supervisor，而契約只給 contract_operator 讀取，單一角色按不到。變更、續約、升級與請客戶確認新版都沒有畫面，契約修訂只有 API 方法。終止生效日固定為送出後 30 天，不能依契約指定。沒有變更前後條件、並行契約清單、受影響待發內容與退款引用，終止與退款狀態也未並列。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "契約明細與所屬服務權益分兩次讀取，讀回前不可終止"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "操作對象是選定的單一契約，並行契約至少含本約"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "契約或權益讀取失敗時，不可推定沒有受影響服務"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "終止須填原因與客戶請求證據，變更須填生效時點"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "終止限契約作業員，業務與客服不可變更契約效力"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "終止命令帶契約版本，他人先修改時須重新載入比對"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "設計列有「等待客戶同意」，新方案未生效前原服務續行"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "設計列有「退款待查」，須查原退款而非恢復服務"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "客戶拒絕新版即保留原方案，不走退回補正流程"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "權益截止、履約與退款各自追蹤，不合併為恢復結果"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "契約終止是終態，須明示生效時間與受影響權益"
+    }
+   }
+  },
+  {
+   "screen_id": "S05.1",
+   "name": "決策收件與事件工作頁",
+   "owner_task_id": "UX5-DECISION",
+   "status": "partial",
+   "route": "/research/candidates/:id",
+   "ui_id": "UI-12",
+   "mode": "該 route 的 :id 為保留字 decision-inbox 時顯示決策事件佇列；選取事件列後，下方展開「事件詳情」。?case= 可直接開啟指定事件。交出後還沒有分析師時，research_supervisor 可再「指派研究覆核」。",
+   "entry": "工作區導覽「研究與決策」。分析師與研究覆核員先到候選佇列，再點「投資決策事件佇列」；只有研究主管角色者直接進佇列。接手須分析師或研究主管，覆核員唯讀。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/decision/DecisionInbox.tsx",
+    "symbol": "DecisionInbox",
+    "text": "投資決策事件佇列"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/research.tsx",
+    "text": "投資決策事件佇列"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-11",
+     "route": "/research/candidates",
+     "note": "候選佇列頁，提供「投資決策事件佇列」連結，本身不是決策收件"
+    }
+   ],
+   "actions": [
+    {
+     "design": "接手並檢視研究",
+     "control": "接手開案",
+     "file": "apps/admin/src/features/decision/view.ts"
+    },
+    {
+     "design": "要求來源補齊",
+     "control": "要求補資料",
+     "file": "apps/admin/src/features/decision/view.ts"
+    },
+    {
+     "design": "查看原案",
+     "control": "開啟研究覆核案件",
+     "file": "apps/admin/src/features/decision/DecisionDetails.tsx"
+    }
+   ],
+   "gap": "接手後停在詳情，須再選「關聯正式研究並交覆核」或「建立補研工作」才有研究案件。要求補資料須先接手，且只有自由文字原因，不能選缺項或設截止。畫面沒有處理期限、分析師工作量，以及附件角色與對外範圍分類。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "進入決策事件佇列與開啟事件詳情，各自要向伺服器讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "依事件類型或關鍵字篩選後，待處理事件可能為零筆"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "設計要求收件失敗須與沒有待辦分開，並提供重載"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "送出接手或補件要填原因，指派與關聯還要選對象"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "僅研究職務可讀，覆核員不能接手，他人案件也受限"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "專屬狀態「事件已更新」，須保留草稿並比較新版"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "接手與關聯研究為平台內同步命令，等來源回覆屬 S05.2"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "接手命令回應遺失時須查原案，現有詳情已有此恢復流程"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "要求來源補齊後原案待資料，須標明缺項與期限"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "收件頁只分流事件，來源恢復與仍隔離項目在 S05.2 並列"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "來源事件可能過期或撤銷，收件列須標示停止派工"
+    }
+   }
+  },
+  {
+   "screen_id": "S05.2",
+   "name": "來源衝突、缺件與修復詳情",
+   "owner_task_id": "UX5-DECISION",
+   "status": "partial",
+   "route": "/research/candidates/:id",
+   "ui_id": "UI-12",
+   "mode": "決策事件詳情內的區塊。事件有異內容重送時展開「異 hash 隔離回執」，來源失效時展開「來源權威阻擋」；佇列下方另有「會員來源隔離回執」，後端只回給 research_supervisor。沒有獨立頁。",
+   "entry": "「研究與決策」→「投資決策事件佇列」→點選標示「異 hash 隔離」的事件。事件詳情須研究職務才能查看；會員來源隔離回執與處置衝突都限 research_supervisor。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/decision/DecisionDetails.tsx",
+    "symbol": "DecisionFacts",
+    "text": "異 hash 隔離回執"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/decision/DecisionInbox.tsx",
+    "text": "異 hash 隔離"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "查詢原事件",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "接受經核驗新版",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "維持隔離",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有「查詢原事件」按鈕，只在收件或執行「核對後保留原始事件」等操作時由後端連帶查詢。處置只能保留原稿，不能接受經核驗新版。隔離為預設結果，沒有可記錄理由與負責人的「維持隔離」。缺項清單不能逐欄勾選，也不顯示交付影響，已簽研究只列關聯連結。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "須讀取原事件、重送版本與來源核驗結果才能對照"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "本模式只處理一筆已知異常事件，不是可為零筆的清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "異稿與來源回執讀取失敗時，不可誤示為衝突已解除"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "補充項目須指向欄位或引用，處置決定須填理由"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "採新版或維持原版只限授權人員，現況僅研究主管可處置"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "處置期間可能又收到異稿，須重選要處理的衝突版本"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "查詢原事件須等 Pantheon 來源回覆，期間不可重複查詢"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "設計明訂連線逾時為待查，不可當成原事件不存在"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "專屬狀態「待來源補齊」，須列缺項、要求時間與責任方"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "多筆異稿或來源阻擋可部分解除，須並列已解除與仍隔離"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "專屬狀態「來源撤銷」，須顯示撤銷版本、原因與影響"
+    }
+   }
+  },
+  {
+   "screen_id": "S06.1",
+   "name": "研究工作頁：原稿檢視與適用性確認",
+   "owner_task_id": "UX5-RESEARCH",
+   "status": "partial",
+   "route": "/reviews/:id",
+   "ui_id": "UI-14",
+   "mode": "開啟覆核案件即顯示「研究工作頁」：左為決策與研究依據，右為報告預覽，下方依權限出現「直接採用原稿」「覆核確切版本」「確認正式發布範圍」。",
+   "entry": "「研究與決策」→「投資決策事件佇列」→選已交研究的事件→「開啟研究覆核案件」；也可由「我的工作」點「查看研究覆核」。限案件指派的分析師、未另指定他人時的 analyst_reviewer，以及 compliance_reviewer。compliance_reviewer 讀不到決策佇列與候選清單，沒有上述入口，只能用直接網址。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/research/ResearchWorkbench.tsx",
+    "symbol": "ResearchWorkbench",
+    "text": "決策與研究依據"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/decision/DecisionDetails.tsx",
+    "text": "開啟研究覆核案件"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-15",
+     "route": "/reports/:id/versions",
+     "note": "凍結版本在此頁操作，只列版次與文案，沒有適用性判斷"
+    }
+   ],
+   "actions": [
+    {
+     "design": "確認內容並前往簽署",
+     "control": "採用此來源版本",
+     "file": "apps/admin/src/features/research/ResearchForms.tsx"
+    },
+    {
+     "design": "下載文件",
+     "control": "下載目前預覽",
+     "file": "apps/admin/src/features/research/ResearchWorkbench.tsx"
+    },
+    {
+     "design": "要求補充／不採用",
+     "control": "送出覆核",
+     "file": "apps/admin/src/features/research/ResearchForms.tsx"
+    }
+   ],
+   "gap": "「採用此來源版本」只建立草稿，不會帶到簽署。「開啟目前報告版本」依賴 M06 的 current_report_version_id，後端未見寫入，實際不會出現，因此本頁沒有連到待簽版本的 S07.1；事件若已關聯既有正式研究，連結開的是那個已簽版本。還須另頁凍結。補充或不採用只有研究覆核員與法遵審查員能送，分析師的「送出修訂請求」只顯示錯誤。未顯示利益衝突與本人資格。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "報告預覽、來源依據與版本清單都須由伺服器讀取"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "以單一研究案件開啟，缺少原稿屬來源不足而非空清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "報告或來源依據讀不到時，不可讓分析師繼續確認內容"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "採用原稿須填風險、受眾並勾選確認，不採用須填理由"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "限指派分析師、研究覆核員與法遵審查員，資格或衝突未解也須阻擋"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "專屬狀態「版本被更新」，須保留意見並讀差異再判斷"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "採用、退修與第二覆核為平台內作業，外部簽署在 S07 才開始"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "採用或覆核回應遺失時須查回原筆，現有表單已有此流程"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "要求補充須列具體問題與對象，並保留上次退修要求"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "本頁沒有部分失敗後的批次恢復，補件回來只須重新判斷"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "分析師可對未發布的研究作出不採用，須留原因與範圍"
+    }
+   }
+  },
+  {
+   "screen_id": "S06.2",
+   "name": "外部編修、上傳新版本及差異模式",
+   "owner_task_id": "UX5-RESEARCH",
+   "status": "partial",
+   "route": "/reviews/:id",
+   "ui_id": "UI-14",
+   "mode": "研究工作頁內的「上傳修訂版本」區塊，伺服器允許上傳時顯示；選定版本後另有「版本比較」。基底過舊時，同區塊顯示「基底版本過舊」與差異。",
+   "entry": "由決策事件的「開啟研究覆核案件」進入研究工作頁後往下捲。只有案件指派的分析師看得到上傳區塊。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/research/ResearchForms.tsx",
+    "symbol": "UploadForm",
+    "text": "上傳修訂版本"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/decision/DecisionDetails.tsx",
+    "text": "開啟研究覆核案件"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "建立新版本",
+     "control": "上傳並建立新版本",
+     "file": "apps/admin/src/features/research/ResearchForms.tsx"
+    },
+    {
+     "design": "返回原稿",
+     "control": "捨棄編修並返回原稿",
+     "file": "apps/admin/src/features/research/ResearchForms.tsx"
+    },
+    {
+     "design": "送回覆核",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "下載直接取檔，不列下載範圍、用途或私密內容提醒。只收 64 KiB 內的 UTF-8 文字檔。沒有逐項回覆退修問題的欄位，也沒有「送回覆核」動作，僅提示可由他人覆核。未顯示安全檢查結果、附件角色與對外範圍、去識別檢查。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "比較基底與最新稿時，須重新讀取版本內容與差異"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "對單一報告建立修訂，沒有可為零筆的主清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "下載、解析或差異讀取失敗時，須保留原稿與修改摘要"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "回傳檔案與修改摘要必填，格式與大小也須符合限制"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "僅指派分析師可上傳，受限附件與會員資料也不可外流"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "專屬狀態「基底版本過舊」，須先比較合併才能另存新稿"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "解析與建立新版由平台同步完成，外部編修不由系統等待"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "上傳回應遺失時須查回原筆草稿，現有「恢復原筆上傳」"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "須逐項回覆原退修問題，私密範圍不符也會退回整理"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "解析失敗只須重傳同一檔案，沒有多項部分恢復要並列"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "捨棄的是未送出的草稿，原報告不會因此撤回或終止"
+    }
+   }
+  },
+  {
+   "screen_id": "S07.1",
+   "name": "簽署前整包預覽與本人確認",
+   "owner_task_id": "UX5-RESEARCH",
+   "status": "partial",
+   "route": "/report-versions/:id/sign",
+   "ui_id": "UI-16",
+   "mode": "整頁即為此模式，標題「簽署確認」。版本狀態為 ready_to_sign、具簽署權且已填資格憑證 ID 時，才出現檢視勾選並可簽署。",
+   "entry": "「人員與權限」→「研究簽署待辦與沿革」→「開啟簽署」；「我的工作」的簽署待辦也可進入。須同時具備分析師與簽署分析師角色。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/report_signature/SignatureConfirmation.tsx",
+    "symbol": "SignatureConfirmation",
+    "text": "所有渠道文案與受眾規則"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
+    "text": "開啟簽署"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "確認並簽署",
+     "control": "確認簽署（簽署後自動發布）",
+     "file": "apps/admin/src/features/report_signature/SignatureConfirmation.tsx"
+    },
+    {
+     "design": "返回研究修改",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "取消",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有「返回研究修改」與「取消」，只有「查看所有報告版本」與查詢原簽署的恢復連結。資格憑證 ID 由簽署人手填，有填前端就顯示「資格有效」，沒有本人再驗證步驟。未分列內部取證、共通研究、會員私密三包，也不能預覽報告全文或逐筆展開決策。缺項只有籠統訊息，不指出負責人。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "須讀取已凍結報告版本、決策範圍與受眾規則"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "針對一份確切報告版本簽署，不會有零筆的簽署清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "整包內容讀取失敗時須停用簽署，只能重載版本"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "資格憑證與本人意思確認缺一不可，未完成不能簽署"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "只限有效資格的簽署本人，停權或資格過期須阻擋"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "專屬狀態「版本已變更」，原確認作廢並須重新預覽"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "本頁只到送出簽署為止，等待簽署服務回執改由 S07.2 顯示"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "簽署送出後回應遺失，不可再簽，須先查詢原筆狀態"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "可返回研究修改，必要覆核不足也須指明缺項與負責人"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "本頁不處理恢復，明確失敗後的重試條件在 S07.2 判定"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "待簽版本可能已撤回或被新版取代，須明示不可再簽"
+    }
+   }
+  },
+  {
+   "screen_id": "S07.2",
+   "name": "簽署結果、發布依賴與待查恢復",
+   "owner_task_id": "UX5-RESEARCH",
+   "status": "partial",
+   "route": "/operations/jobs",
+   "ui_id": "UI-34",
+   "mode": "「系統異常與安全恢復中心」的異常佇列，業務選「分析師簽章」並點選原物件後，顯示原簽署狀態、回執與查詢紀錄。不是簽署後自動出現的結果頁。",
+   "entry": "在簽署頁點「查詢分析師簽章原筆與安全恢復」，再於異常佇列選原簽署。簽署分析師、研究覆核員、法遵審查員可讀；覆核員不能送查詢。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx",
+    "symbol": "Detail",
+    "text": "異常詳情與安全恢復"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx",
+    "text": "原筆與安全恢復"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-16",
+     "route": "/report-versions/:id/sign",
+     "note": "送簽後仍停在此頁，只顯示不可再簽，沒有簽署結果與發布狀態"
+    },
+    {
+     "ui_id": "UI-17",
+     "route": "/publications/:id",
+     "note": "可另看發布狀態，但與簽署結果沒有連結"
+    }
+   ],
+   "actions": [
+    {
+     "design": "查詢原簽署",
+     "control": "查詢原始結果",
+     "file": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx"
+    },
+    {
+     "design": "返回簽署重試",
+     "control": "（開啟業務模組）",
+     "file": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx"
+    },
+    {
+     "design": "檢視發布阻塞",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "前往交付",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "缺少簽署證據、正式報告可讀、建議交付三張並列狀態。簽署後沒有自動進入結果頁，也看不到自動發布進度。「（開啟業務模組）」只是回簽署頁的連結，不因結果未知而停用。沒有檢視發布阻塞與前往交付。SignatureEvidence 元件有匯出但沒有任何畫面掛載，不算實作。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "須讀取原簽署請求、核驗結果與後續發布可讀狀態"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "追蹤單筆簽署的結果，尚無回執屬處理中而非空清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "簽署或發布狀態讀不到時，不可顯示為簽署失敗或成功"
+    },
+    "invalid": {
+     "applicable": false,
+     "reason": "結果頁為唯讀查詢與導向，不要求填寫簽署內容或原因"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "限簽署本人與授權覆核角色查看證據及查詢原請求"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "重試前若報告版本或資格已變動，須先回 S06.1 重驗"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "簽署服務回執與 LegendFlow 發布都須等待外部結果"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "專屬狀態「簽署未知」，查明原請求前禁止再次簽署"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "失敗後走重新確認或事故修復，沒有要求補件的流程"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "發布阻塞修復後，須分列已可讀報告與仍停止的建議"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "簽署請求可能明確失敗或取消，舊請求須保留終態"
+    }
+   }
+  },
+  {
+   "screen_id": "S08.1",
+   "name": "發布詳情與逐會員交付工作台",
+   "owner_task_id": "UX5-DELIVERY",
+   "status": "partial",
+   "route": "/deliveries",
+   "ui_id": "UI-18",
+   "mode": "整頁即為逐會員交付工作台。點「查看原始回執與對帳」後，下方顯示該筆交付詳情與恢復操作；?publication= 或 ?delivery= 可限定範圍。",
+   "entry": "工作區導覽「發布與交付」，或「我的工作」的交付回執項目。交付作業員與客服人員可讀；查原交付限交付作業員。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/legendflow_delivery/DeliveryMonitor.tsx",
+    "symbol": "DeliveryMonitor",
+    "text": "發布詳情與逐會員交付工作台"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "label: \"發布與交付\""
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-17",
+     "route": "/publications/:id",
+     "note": "以 /publications/synthetic-id 開啟時顯示發布清單，含受眾快照與「追蹤逐會員交付」；該按鈕只給 service_agent"
+    },
+    {
+     "ui_id": "UI-34",
+     "route": "/operations/jobs",
+     "note": "交付作業員可查詢訊號投遞原筆"
+    }
+   ],
+   "actions": [
+    {
+     "design": "查原交付",
+     "control": "查詢供應商並對帳",
+     "file": "apps/admin/src/features/legendflow_delivery/RedriveReconciliation.tsx"
+    },
+    {
+     "design": "重試已確認失敗項",
+     "control": "重試已確認失敗項",
+     "file": "apps/admin/src/features/legendflow_delivery/RedriveReconciliation.tsx"
+    },
+    {
+     "design": "發起更正／撤回",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "本頁沒有發起更正或撤回的入口，也沒有連到發布詳情。重試操作由後端只給交付主管，但清單只開放交付作業員與客服，單一角色無法完成重試。缺少對客建議內容預覽、正式報告連結與可讀狀態、依受眾快照的應交付數與排除數及其權益檢查時間；符合與停止人數只在發布清單。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "須讀取發布件與逐會員交付回執，資料量也可能分頁"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "依會員或交付狀態篩選後，可能沒有符合的交付"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "回執更新失敗時須保留上次交付紀錄並標明時點"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "查原交付與重試都要填操作原因，空白或過長不可送"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "逐會員資料按角色可見，查詢與重試也分屬不同權限"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "原交付或死信工作版本已變時，須比較後才能再操作"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "已排隊或已受理的交付，須等 LegendFlow 後續回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "專屬狀態「部分未知」，只能查原筆，不可整批重送"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "停送項目轉回 S09.2 或 S10.1 處理，本頁不收補正資料"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "只重試明確失敗項後，須分列已送達與仍停止的會員"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "交付可能過期或因撤回停止，須標明不可再重送"
+    }
+   }
+  },
+  {
+   "screen_id": "S08.2",
+   "name": "更正／撤回與研究連結查核模式",
+   "owner_task_id": "UX5-DELIVERY",
+   "status": "partial",
+   "route": "/publications/:id",
+   "ui_id": "UI-17",
+   "mode": "帶發布 ID 時顯示「更正工作頁」，可關聯已發布的替代版本。未帶 ID（synthetic-id）時為發布清單，撤回按鈕在清單列。連結查核沒有對應模式。",
+   "entry": "沒有工作區導覽或交付頁連結，須自行輸入網址。「既有功能入口」只給平台管理員，但其角色讀不到發布。由發布清單點「建立更正」進入；須同時有發布讀取角色與 analyst_reviewer。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/publication/CorrectionWorkspace.tsx",
+    "symbol": "CorrectionWorkspace",
+    "text": "更正內容（需為已發布的新版本）"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/research.tsx",
+    "text": "navigate(`/publications/${publication.id}`)"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "停止待送並建立修訂",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "核准撤回",
+     "control": "撤回",
+     "file": "apps/admin/src/features/publication/PublicationMonitor.tsx"
+    },
+    {
+     "design": "查核連結",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有「停止待送並建立修訂」的單一動作：撤回生效後會取消排隊中的交付，但不建立修訂；更正只能關聯已發布的替代版本，不會停止待送，也不能把原報告送回修訂。撤回的原因碼與通知範本寫死，附合成證據，不能填實際原因與範圍，也沒有通知預覽。讀取限 analyst、service_agent、compliance_reviewer；撤回限 analyst_reviewer 或 compliance_supervisor，更正限 analyst_reviewer，單一角色無法操作。沒有連結查核、受影響會員清單與通知回執。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "須讀取原發布、替代版本與受影響的會員範圍"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "針對單一原發布處置，受影響零人仍屬該件的影響範圍"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "原發布或替代版本讀取失敗時，不可核准撤回或更正"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "處置類型、具體原因與替代版本須完整且彼此相符"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "撤回與更正限有權角色，連結查核也只限授權內部人員"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "原發布可能已被他人撤回或更正，須重載後再確認"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "停止待送與更正通知送出後，須等通路逐筆回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "更正通知結果不明時，須沿原通知查詢，不可重發"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "建立修訂會把原報告退回研究，須列原因並重新簽署"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "專屬狀態「通知部分失敗」，須分列已通知與仍未通知者"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "專屬狀態「撤回完成」，須標示時間、影響會員與原版"
+    }
+   }
+  },
+  {
+   "screen_id": "S09.1",
+   "name": "會員專屬組合工作頁",
+   "owner_task_id": "UX5-MEMBER",
+   "status": "partial",
+   "route": "/entitlements",
+   "ui_id": "UI-06",
+   "mode": "具親帶顧問或主管角色時，此 route 改顯示「會員專屬 Portfolio」。先列親帶契約，點契約編號後顯示資料授權、Agent 與資料來源、專屬決策三區。",
+   "entry": "工作區導覽「投資組合與訂閱」，親帶會員顧問或主管會導向此頁，再點契約編號。顧問只看得到指派給自己且來源有效的契約。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/member_portfolio/MemberPortfolioScreen.tsx",
+    "symbol": "WorkspaceContent",
+    "text": "Agent 與資料來源"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "path: \"/entitlements\" };"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "檢視啟用條件",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "請求資料更新",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "檢視／限制資料使用",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "三個主要動作都沒有內部人員可用的控制項。授權變更與撤回按鈕只給會員本人，內部人員只能看授權用途。投資條件只有引用代碼，沒有風險、期限、禁投標的內容；沒有持倉快照、資料缺漏品質與其他模型訂閱。無法向客戶發出具體更新要求，也沒有映射待查狀態。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "須讀取親帶契約清單與選定會員的授權、來源狀態"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "顧問可能沒有負責的親帶契約，會員也可能無專屬服務"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "工作區讀取失敗時，不可把持倉顯示為零或服務停止"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "請求資料更新須指明過期或矛盾的項目，不可空白送出"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "會員持倉與授權屬受限資料，只給負責顧問與主管"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "工作區有版本，授權或來源更新後須重讀才能再操作"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "請求更新後須等客戶由網站提供新的持倉或授權資料"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "專屬狀態「映射待查」，須查原 reference，不可另建"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "請求資料更新屬補正，須列問題、客戶責任與解除條件"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "本頁只顯示限制範圍，恢復條件與執行結果在 S09.2 處理"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "契約終止或授權撤回後，須標明停止新增建議的範圍"
+    }
+   }
+  },
+  {
+   "screen_id": "S09.2",
+   "name": "專屬服務啟用與授權變更抽屜",
+   "owner_task_id": "UX5-MEMBER",
+   "status": "partial",
+   "route": "/entitlements",
+   "ui_id": "UI-06",
+   "mode": "契約工作區「Agent 與資料來源」區塊內的來源關聯表單，主管且契約狀態允許時顯示。不是啟用抽屜，沒有依啟用、變更、限制、終止切換內容。",
+   "entry": "「投資組合與訂閱」→點契約編號→「Agent 與資料來源」。只有親帶會員主管看得到表單，且會員須先授權資料用途。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/member_portfolio/MemberPortfolioScreen.tsx",
+    "symbol": "SourceBindingForm",
+    "text": "儲存來源與 Agent 關聯"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "path: \"/entitlements\" };"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "確認資料並申請參照",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "確認啟用",
+     "control": "儲存來源與 Agent 關聯",
+     "file": "apps/admin/src/features/member_portfolio/MemberPortfolioScreen.tsx"
+    },
+    {
+     "design": "查原建立結果",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "退回資料釐清",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "確認限制",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "只能手填既有的來源快照 ID 與顧問 ID，存檔後契約即成可用，沒有逐項檢核啟用條件的畫面。不能申請外部 reference，也不能查原建立結果；「重送原請求」只針對平台命令。沒有退回客戶釐清。限制只能由會員本人撤回授權，內部人員不能依撤回或終止事件確認限制。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "開啟時須重查契約、授權、適合度與原映射回執"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "處理單一契約的啟用或變更，沒有可為零筆的清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "條件或映射回執讀取失敗時，須停用申請與啟用"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "會員、來源、顧問與授權期間須齊備且歸屬相符"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "啟用與限制須授權主管操作，資料屬他人時立即阻擋"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "契約或授權可能在確認前變更，須比較草稿與新版"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "申請外部 agent reference 後須等待回執，不可重複申請"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "專屬狀態「建立結果未知」，須鎖住再次建立並查原請求"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "身分、授權或持倉矛盾時退回客戶釐清，再回同一啟用案"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "恢復服務須重驗時點，並列已恢復與仍受限的建議範圍"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "可終止服務或處理授權撤回，並分列停止取得與保存範圍"
+    }
+   }
+  },
+  {
+   "screen_id": "S10.1",
+   "name": "研究工作頁：會員適用性模式",
+   "owner_task_id": "UX5-MEMBER",
+   "status": "partial",
+   "route": "/reviews/:id",
+   "ui_id": "UI-14",
+   "mode": "會員專屬決策沿用同一研究工作頁，上方「決策來源」標示「會員專屬」。沒有依會員身分切換的適用性區塊，內容與模型組合案件相同。",
+   "entry": "「研究與決策」→「投資決策事件佇列」→事件類型選「會員專屬」→選事件→「開啟研究覆核案件」。限取得該會員研究授權的指派分析師、研究覆核員與 compliance_reviewer，後者沒有上述入口，只能用直接網址。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/decision/DecisionInbox.tsx",
+    "symbol": "DecisionReviewOrigin",
+    "text": "決策來源"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/decision/DecisionDetails.tsx",
+    "text": "開啟研究覆核案件"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-12",
+     "route": "/research/candidates/:id",
+     "note": "決策事件詳情會列會員歸屬及授權、Profile、權益核對版本"
+    }
+   ],
+   "actions": [
+    {
+     "design": "完成本次檢視並進簽署",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "退回補充分析",
+     "control": "退回修訂",
+     "file": "apps/admin/src/features/research/view.ts"
+    },
+    {
+     "design": "不採用本次決策",
+     "control": "不予確認",
+     "file": "apps/admin/src/features/research/view.ts"
+    }
+   ],
+   "gap": "沒有會員適用性專用區塊：不顯示會員 Profile、持倉快照、適合度結論、新舊資料差異，也不分共通報告與個別補充。後端不提供會員案件「直接採用原稿」，須上傳新版，與設計不符。沒有前往簽署的可用連結。退回與不採用只有研究覆核員與法遵審查員能送，且只作用於報告版本，不會結束該決策。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "須讀取會員快照、決策版本、共通研究與適合度結論"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "只檢視一筆會員決策，缺研究支持屬不足而非空清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "會員快照或適合度讀不到時，不可視為適用而進簽署"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "退回須指出缺少的個別理由，不採用也須填判斷依據"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "專屬狀態「權限／資格不足」，須隱去個別敏感資料"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "專屬狀態「客戶資料已更新」，須比較決策用的新舊資料"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "適用性判斷在平台內完成，簽署與交付等待屬 S07 與 S08"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "覆核結果送出後回應遺失，須查回原筆而非重複判斷"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "退回補充分析須保留問題與原版本，補齊後回同一研究案"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "補研究或更新資料後重新判斷，沒有部分恢復的會員項目"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "不採用只結束本次會員決策，須留理由且不停其他服務"
+    }
+   }
+  },
+  {
+   "screen_id": "S10.2",
+   "name": "專屬交付與執行結果分頁",
+   "owner_task_id": "UX5-MEMBER",
+   "status": "partial",
+   "route": "/entitlements",
+   "ui_id": "UI-06",
+   "mode": "契約工作區內的「專屬決策與採納回報」區塊，不是獨立分頁。每筆決策可展開報告證據；會員同意執行回報且決策已發布時，才出現「檢視實績證據」。",
+   "entry": "「投資組合與訂閱」→點契約編號→往下至「專屬決策與採納回報」。限負責該會員的親帶顧問或主管。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/member_portfolio/MemberPortfolioScreen.tsx",
+    "symbol": "WorkspaceContent",
+    "text": "專屬決策與採納回報"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "path: \"/entitlements\" };"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-18",
+     "route": "/deliveries",
+     "note": "交付回執與查原交付在此頁，但沒有從專屬決策連過去"
+    }
+   ],
+   "actions": [
+    {
+     "design": "查原交付",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "檢視實績證據",
+     "control": "檢視實績證據",
+     "file": "apps/admin/src/features/member_portfolio/ExecutionOutcomesPanel.tsx"
+    },
+    {
+     "design": "提出資料差異",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有受理、送達、已讀的交付回執，也沒有查原交付或通往該筆交付的連結。不能提出重複、撤銷、價格或歸戶等資料差異。看不到 pool 參照與會員實績的分頁對照，也沒有對客建議內容與交付時的權益版本。實績證據已將本人自述與可信成交分列。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "專屬決策、報告證據與實績證據都須向伺服器讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "會員可能尚未收到任何專屬建議，建議清單可為零筆"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "實績來源讀取失敗時，不可把報酬顯示為零或沿用 pool"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "提出資料差異須指明重複、撤銷、價格或歸戶等問題"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "私人建議與成交證據只給授權角色，權限不符不可預覽"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "查證期間成交可能更正，須重讀並保留前一版報表"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "已受理但未送達的專屬建議，須等 LegendFlow 回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "交付結果未知須查原筆，執行與報酬未知也須如實標示"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "提出資料差異會轉來源修復或請客戶更正，再回來重算"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "來源異常恢復後須重算影響期間，並列仍缺資料的期間"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "本分頁只看回執與實績，建議的撤回與更正由 S08.2 處理"
+    }
+   }
+  },
+  {
+   "screen_id": "S11.1",
+   "name": "機會來源清單與篩選說明抽屜",
+   "owner_task_id": "UX5-OPPORTUNITY",
+   "status": "partial",
+   "route": "/crm/worklists",
+   "ui_id": "UI-19",
+   "mode": "頁首「業務機會中心」區塊。先按 S01–S07 來源按鈕，區塊即顯示規則、候選與已處理結果。業務主管另見「名單預覽與排除原因」表；業務只見「指派給我的商機」。沒有抽屜。",
+   "entry": "工作區導覽「業務機會與績效」→ 選來源按鈕。需 sales 或 sales_supervisor；預覽表限 sales_supervisor。marketing 進得了頁面，但看不到本區塊。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/crm/SourceWorkbench.tsx",
+    "symbol": "SourceBoard",
+    "text": "名單預覽與排除原因"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "業務機會與績效"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "預覽可分派名單",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "查看排除原因",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "開啟機會",
+     "control": "開啟 ",
+     "file": "apps/admin/src/features/crm/SourceWorkbench.tsx"
+    }
+   ],
+   "gap": "缺「預覽可分派名單」按鈕與入選／排除／重複彙總數；預覽表是自動顯示。缺排除原因抽屜與依原因群組下鑽，只在「結果」欄列單一原因。缺待派／進行／暫緩／結束視圖，單列也不能展開必要條件、排除條件與命中證據。未顯示續約方式與障礙來源。返回只記住來源，不保留版本篩選與捲動位置。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "切換 S01–S07 來源時，要重新讀取規則與候選名單"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "某來源本次規則可能零候選，要顯示來源與資料時點"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "來源讀取失敗時，候選數不可計算，要能重新載入"
+    },
+    "invalid": {
+     "applicable": false,
+     "reason": "本頁只切換來源與查看名單，沒有必填或跨欄輸入"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "名單含客戶與聯絡依據，限業務及業務主管查閱"
+    },
+    "changed": {
+     "applicable": false,
+     "reason": "本模式只讀名單，送出分派的版本檢查由 S12.1 負責"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "名單評估讀平台內部資料，不等待外部系統回覆"
+    },
+    "unknown": {
+     "applicable": false,
+     "reason": "來源沒更新屬載入失敗，本模式沒有結果不明的送出"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "規則退回在 S11.3 處理，名單列本身沒有補正流程"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "來源恢復後以原批次整批重評，不並列已恢復與停止項"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "結束只是名單的檢視分類，機會終態由 S11.2 呈現"
+    }
+   }
+  },
+  {
+   "screen_id": "S11.2",
+   "name": "機會詳情與聯絡結果",
+   "owner_task_id": "UX5-OPPORTUNITY",
+   "status": "partial",
+   "route": "/crm/opportunities/:id",
+   "ui_id": "UI-20",
+   "mode": "機會詳情頁上方的來源商機區塊，含入選條件、聯絡結果表單與結束商機。僅由來源規則產生的機會才顯示；讀取來源案回 404 時，只剩下方通用表單。",
+   "entry": "「業務機會與績效」→ 名單列的「開啟」連結；或「我的工作」→ 開啟 CRM 待辦。需 sales 或 sales_supervisor；記錄與結束限承辦的 sales。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/crm/SourceCasePanel.tsx",
+    "symbol": "SourceCasePanel",
+    "text": "聯絡結果"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/crm/SourceWorkbench.tsx",
+    "text": "#/crm/opportunities/"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "儲存聯絡結果",
+     "control": "記錄結果",
+     "file": "apps/admin/src/features/crm/SourceCasePanel.tsx"
+    },
+    {
+     "design": "送需求評估",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "提出固定報價",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "結束本次機會",
+     "control": "檢查結束商機",
+     "file": "apps/admin/src/features/crm/SourceCasePanel.tsx"
+    }
+   ],
+   "gap": "缺「送需求評估」：只能在「指定下一步」選「升級適合度重評」留待辦，不會送給具資格人員。缺「提出固定報價」：現有「記錄此固定方案推薦」只記既定方案，S13.2 未掛載。未顯示未結客服問題、適合度與容量。暫緩沒有再接洽日欄位。版本衝突只提示重新載入，不能比較差異或保留草稿。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "進入詳情要先讀來源商機、契約與聯絡限制"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "本頁是單一機會詳情，沒有可能零筆的主清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "來源商機讀取失敗時，不能判斷可否聯絡客戶"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "聯絡結果、下一步與結束原因都是必填欄位"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "只有本案承辦可記錄結果，主管僅能查看與指定下一步"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "設計列有多人同時更新，記錄與結束都帶機會版本"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "等客戶回覆以約定時間追蹤，不是等待外部系統"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "記錄結果的回應遺失時，現有流程以原請求鍵重送或查原筆"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "本頁沒有退回步驟，未解服務問題是轉交 S14 處理"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "聯絡與結束都是單筆操作，沒有部分恢復的項目"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "客戶拒絕或不適合會結束本次機會，原契約仍有效"
+    }
+   }
+  },
+  {
+   "screen_id": "S11.3",
+   "name": "來源規則與逐筆入選證據",
+   "owner_task_id": "UX5-OPPORTUNITY",
+   "status": "partial",
+   "route": "/crm/worklists",
+   "ui_id": "UI-19",
+   "mode": "同一來源區塊內的「來源規則與版本」表。主管可展開「建立下一版草稿」，並在各列模擬、核准或退回；有模擬紀錄時可展開比較結果。",
+   "entry": "工作區導覽「業務機會與績效」→ 選來源 →「來源規則與版本」。sales 只能看版本；草擬、模擬、核准與退回限 sales_supervisor；模擬只能由草擬者執行，核准與退回須由另一位主管執行。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/crm/SourceWorkbench.tsx",
+    "symbol": "RuleTable",
+    "text": "模擬結果／操作"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "業務機會與績效"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "試算這個版本",
+     "control": "模擬",
+     "file": "apps/admin/src/features/crm/SourceWorkbench.tsx"
+    },
+    {
+     "design": "送規則覆核",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "查看歷史結果",
+     "control": "篩選已處理結果的規則版本",
+     "file": "apps/admin/src/features/crm/SourceWorkbench.tsx"
+    }
+   ],
+   "gap": "缺必要條件與排除條件編輯器，草稿只能改生效時間、成熟天數、最低樣本與訊號數，S05 另有續約窗口天數。缺「送規則覆核」及抽樣說明，模擬後直接進入待核准。退回不需填原因，也不列誤判客戶。未顯示資料用途檢查與核定者。版本篩選只列本頁結果，未連到 S12.3 的成熟 cohort。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "切換來源時，要重新讀取該來源的規則版本清單"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "新來源可能尚無任何規則版本，要明示並引導建草稿"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "規則讀取失敗時，不能判斷哪一版正在生效"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "生效時間、成熟天數與最低樣本都是必填且有範圍"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "草擬與核准限業務主管，且不得核准自己草擬的版本"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "模擬與核准都帶規則修訂號，他人先改會衝突"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "試算與覆核都在平台內完成，不等待外部系統"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "規則命令回應遺失時，現有流程以原請求鍵重送或查原筆"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "抽樣不合格或覆核不過時，退回草擬者修訂新版"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "新版取代舊版是版本切換，沒有失敗後部分恢復"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "舊版規則會停用並停止新派案，歷史分母不變"
+    }
+   }
+  },
+  {
+   "screen_id": "S12.1",
+   "name": "分派與聯絡工作台",
+   "owner_task_id": "UX5-ATTRIBUTION",
+   "status": "partial",
+   "route": "/crm/worklists",
+   "ui_id": "UI-19",
+   "mode": "分成兩處：來源區塊的「產生名單並公平分派」按鈕（主管可見），以及頁面下方的 CRM 工作清單表，可認領未指派待辦。",
+   "entry": "工作區導覽「業務機會與績效」→ 選來源 → 產生名單並公平分派。分派限 sales_supervisor；sales 只能認領或更新自己的待辦；marketing 只看得到下方工作清單。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/crm/SourceWorkbench.tsx",
+    "symbol": "SourceBoard",
+    "text": "產生名單並公平分派"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "業務機會與績效"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "預覽分派",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "確認分派",
+     "control": "產生名單並公平分派",
+     "file": "apps/admin/src/features/crm/SourceWorkbench.tsx"
+    },
+    {
+     "design": "申請轉交",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "記錄聯絡結果",
+     "control": "記錄結果",
+     "file": "apps/admin/src/features/crm/SourceCasePanel.tsx"
+    }
+   ],
+   "gap": "缺分派試算：送出前看不到各業務負荷、容量與未派原因，也沒有第二步確認。缺承辦資格與容量資料。缺「申請轉交」及主管核准；/ownership/transfers 只能釋出維護關係，不是轉交機會；「指定下一步」雖可填負責人，來源規則分派的機會不能換人。缺轉交中、無可用承辦、分母更正申請等狀態。記錄聯絡結果須先開機會詳情，沒有直接按鈕。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "進入工作台要讀候選名單、規則與待辦清單"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "某來源可能沒有待派候選，工作清單也可能零筆"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "讀取失敗時分派數未知，必須禁止確認分派"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "申請轉交要填新承辦、具體原因與未完事項"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "確認分派限業務主管，一般業務只能處理自己的案件"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "分派帶規則版本，規則或批次先被更新時要重讀"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "轉交是等主管核准，屬內部流程，沒有外部系統"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "分派回應遺失時不知是否已派出，須用原請求查回"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "設計只有轉交核准與分母覆核，沒有退回補件步驟"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "批次分派整批完成或失敗，不需並列恢復與停止項"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "批次分母凍結後持續保留，機會終止由 S11.2 處理"
+    }
+   }
+  },
+  {
+   "screen_id": "S12.2",
+   "name": "成交歸屬、爭議與獎金連結",
+   "owner_task_id": "UX5-ATTRIBUTION",
+   "status": "partial",
+   "route": "/crm/opportunities/:id",
+   "ui_id": "UI-20",
+   "mode": "機會詳情頁下半部的「提出轉換認領」表單；已有轉換紀錄時，再顯示「轉換歸因裁定（主管）」。上方來源區塊列出維護人、促成人與獎金受領人。",
+   "entry": "「業務機會與績效」→ 名單列「開啟」→ 機會詳情往下。提出認領限承辦的 sales；裁定限 sales_supervisor，且不得為認領人。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/crm/OpportunityDetail.tsx",
+    "symbol": "OpportunityDetail",
+    "text": "提出轉換認領"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/crm/SourceWorkbench.tsx",
+    "text": "#/crm/opportunities/"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "提交歸因",
+     "control": "提出認領",
+     "file": "apps/admin/src/features/crm/OpportunityDetail.tsx"
+    },
+    {
+     "design": "退回補證",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "確認歸屬",
+     "control": "送出裁定",
+     "file": "apps/admin/src/features/crm/OpportunityDetail.tsx"
+    },
+    {
+     "design": "查看獎金明細",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "缺「退回補證」：裁定只有核准、駁回、列爭議，不能指明缺件，也沒有補證中狀態。缺「查看獎金明細」連結，只顯示受領人代碼；/commissions/:id 需另行進入。缺歸因比例、獎金政策與計算基礎、退款沖回及異動歷史。非來源規則產生的機會沒有轉換資料，因此不顯示裁定表單。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "要讀原機會、活動證據與申辦付款進度才能裁定"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "本模式只處理單一交易的歸屬，不是可能零筆的清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "交易或活動證據讀取失敗時，不可提交或確認歸屬"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "歸因要填契約、交易參照、活動證據，比例合計須 100%"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "申請人不得裁定自己的爭議，無權者只見轉交對象"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "裁定帶轉換版本，另有申請或裁定時須重新核對"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "待確認交易須等承接與付款結果，未到齊不可先發獎金"
+    },
+    "unknown": {
+     "applicable": false,
+     "reason": "付款結果未明由財會原案查詢，本頁只顯示尚待確認"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "裁定者可退回補證，須指明缺哪份原始依據"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "退費以沖回或調整更正，不是失敗後的恢復流程"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "歸因可被駁回，已生效交易也可能因撤約而終止"
+    }
+   }
+  },
+  {
+   "screen_id": "S12.3",
+   "name": "來源績效、客戶貢獻與規則品質",
+   "owner_task_id": "UX5-ATTRIBUTION",
+   "status": "partial",
+   "route": "/crm/funnel",
+   "ui_id": "UI-21",
+   "mode": "漏斗分析頁中段的「業務績效與篩選品質」區塊。按 S01–S07 切換來源後，顯示 cohort 表、篩選品質與規則版本比較。",
+   "entry": "工作區導覽「經營分析」。sales_supervisor 與 marketing 可見本區塊；個別業務成績、機會下鑽與版本比較限 sales_supervisor。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/crm/SourcePerformance.tsx",
+    "symbol": "SourcePerformance",
+    "text": "業務績效與篩選品質"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "經營分析"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "下鑽整批名單",
+     "control": " 筆機會",
+     "file": "apps/admin/src/features/crm/SourcePerformance.tsx"
+    },
+    {
+     "design": "比較規則版本",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "提出規則修訂",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "本區塊的 cohort 表缺續約、原價保留、流失、淨收入、成本與客戶貢獻欄，也缺事前預期對實際差異；同頁漏斗只有續約與流失人數。下鑽只列機會代碼，不分成功、拒絕、未聯絡或退費。版本比較是自動清單，標示方案、月份、客群與活動，但不能選版本，也不列客群組成或價格差異。缺「提出規則修訂」：同頁「提出改善」未接承接端，另一連結只回規則頁。本區塊只能切換來源，不能依方案、成熟度或客群篩選；同頁上方經營分析的「指派群組篩選」可選來源、方案與規則，但不影響本區塊。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "切換來源時，要讀取成熟 cohort 與篩選品質"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "來源可能尚無已分派 cohort，成功率須標不可計算"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "績效資料讀取失敗時，不可顯示成零或排名"
+    },
+    "invalid": {
+     "applicable": false,
+     "reason": "篩選以既有選項操作，修訂草案的輸入在 S11.3"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "個別業務成績與客戶貢獻限主管，行銷只看彙總"
+    },
+    "changed": {
+     "applicable": false,
+     "reason": "績效是唯讀快照，本頁不修改凍結批次或規則"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "批次未成熟是觀察期未滿，不是等外部系統回覆"
+    },
+    "unknown": {
+     "applicable": false,
+     "reason": "成本或實績缺漏標為不可計算，沒有未明的外部請求"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "提出規則修訂會在 S11.3 開新草案，本頁沒有退件"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "補資料後保留前次快照，不需並列恢復與停止項"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "成熟批次會持續保留供比較，績效表沒有終止狀態"
+    }
+   }
+  },
+  {
+   "screen_id": "S12.4",
+   "name": "公司名單、服務涵蓋期間與認領",
+   "owner_task_id": "UX5-ATTRIBUTION",
+   "status": "partial",
+   "route": "/ownership/pool",
+   "ui_id": "UI-22",
+   "mode": "公司 Pool 頁的客戶表，可逐列認領；業務主管另見下方「政策預演」。網址帶 customer 參數時，只顯示該名客戶。",
+   "entry": "「我的工作」→ 公司名單待辦 → 開啟工作。限 sales 或 sales_supervisor；認領限 sales，政策預演限 sales_supervisor。工作區導覽沒有直接入口。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/ownership_pool/CompanyPoolWorkbench.tsx",
+    "symbol": "CompanyPoolWorkbench",
+    "text": "公司Pool工作台"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "item.open_path === \"/ownership/pool\""
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-23",
+     "route": "/ownership/transfers",
+     "note": "選取客戶後顯示維護責任時間軸，對應歷史維護人欄位；沒有服務涵蓋期間。工作區導覽無入口，業務角色只能直接輸入網址。"
+    }
+   ],
+   "actions": [
+    {
+     "design": "預覽回收候選",
+     "control": "預演（dry_run）",
+     "file": "apps/admin/src/features/ownership_pool/PolicyPreview.tsx"
+    },
+    {
+     "design": "確認政策內回收",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "認領再開發",
+     "control": "認領",
+     "file": "apps/admin/src/features/ownership_pool/CompanyPoolWorkbench.tsx"
+    },
+    {
+     "design": "查看既有機會",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "缺「確認政策內回收」與「查看既有機會」。「預演（dry_run）」目前必定失敗：後端只接受 ownership_service 服務身分，sales_supervisor 會得到 403。即使接通也只回傳人數，不列每位客戶的 coverage 與回收原因。缺有效自助／模擬回收／待再開發／受限四種視圖，也缺多契約時間軸與 coverage union。認領不填再開發目的，也不建立機會。認領結果查回（claimRecovery.ts）未掛載，衝突時不顯示現任負責人。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "進入頁面要讀公司名單，主管另讀目前回收政策"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "公司名單可能沒有客戶，指定客戶也可能已不在名單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "名單讀取失敗時，不能判斷服務涵蓋或可否認領"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "認領要填首次聯絡期限，預演要填評估時間"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "名單限業務與業務主管，受限原因對一般角色保密"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "設計列有認領衝突與新 coverage，認領須帶名單版本"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "認領與回收都在平台內完成，不等待外部系統"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "認領回應遺失時結果未確認，須重新整理名單核對"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "受限客戶交專責原案處理，本頁沒有退回補件"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "限制解除後逐戶重查，沒有批次部分恢復的結果"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "名單列是目前歸屬狀態，客戶可再回收或重新認領"
+    }
+   }
+  },
+  {
+   "screen_id": "S13.1",
+   "name": "服務方案及容量版本",
+   "owner_task_id": "UX5-PRICING",
+   "status": "missing",
+   "route": null,
+   "ui_id": null,
+   "mode": null,
+   "entry": null,
+   "mode_anchor": null,
+   "entry_anchor": null,
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "建立修訂版",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "送方案核准",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "暫停新承接",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "找過 SCREENS 全部容器及 pricing、subscriptions、crm、catalog 功能目錄，沒有服務方案版本與容量的維護畫面。/applications 的「固定服務方案」只供選購，不能修訂、送核或停新承接。/catalog 管的是投資組合上架，不是服務方案。導覽 frames 標籤不算實作。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "要讀方案版本、核定狀態與目前承接容量"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "新服務線可能尚無方案版本，清單會是零筆"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "設計列有載入失敗，價格與容量不明時禁止新報價"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "固定費用、期間、頻率與容量須完整且彼此相符"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "只有具方案維護權限者能修訂、送核或暫停承接"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "送核與停承接針對特定方案版本，須防止覆寫他人修訂"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "方案核准由內部主管決定，不等待外部系統結果"
+    },
+    "unknown": {
+     "applicable": false,
+     "reason": "方案與容量是平台主檔，沒有外部送出後的未明結果"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "設計只有送核與草稿修改，沒有列退回補正狀態"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "容量恢復後是重新開放承接，沒有部分失敗的批次"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "方案可停新售或版本失效，已簽契約不自動終止"
+    }
+   }
+  },
+  {
+   "screen_id": "S13.2",
+   "name": "內部價值評估與固定報價工作頁",
+   "owner_task_id": "UX5-PRICING",
+   "status": "missing",
+   "route": null,
+   "ui_id": null,
+   "mode": null,
+   "entry": null,
+   "mode_anchor": null,
+   "entry_anchor": null,
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "儲存內部評估",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "送固定報價核准",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "預覽對客報價",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "features/pricing/ValueAssessmentPanel.tsx、FixedQuoteWorkbench.tsx 與 assessmentHost.ts 都存在，但沒有任何可達檔案引用，也未列入 SCREENS。後端評估查詢 API 不算畫面。機會詳情的「記錄此固定方案推薦」只記既定方案，不能比較原價與新價情境，也不能建立報價。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "要讀客戶現行服務、需求、資料用途與內部評估"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "本頁是單一客戶的評估工作頁，沒有主清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "現行服務或成本讀取失敗時，不可推估或送核"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "固定金額、服務、期間及依據必填，並須比較原價情境"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "底價與內部評估屬受限資料，僅核定角色可看"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "客戶需求已變時舊假設失效，須保留快照並重送新版"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "內部評估與送核都在平台內，對客送出由 S13.3 負責"
+    },
+    "unknown": {
+     "applicable": false,
+     "reason": "資料未知是缺可靠實績，不是外部請求結果未明"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "S13.3 核決者退回修訂時，會帶理由回本頁建立新草稿"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "更新需求後產生新版本，沒有部分恢復的項目"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "本頁只處理內部草稿，報價拒絕或過期由 S13.3 呈現"
+    }
+   }
+  },
+  {
+   "screen_id": "S13.3",
+   "name": "報價核准、客戶決定與申辦銜接",
+   "owner_task_id": "UX5-PRICING",
+   "status": "missing",
+   "route": null,
+   "ui_id": null,
+   "mode": null,
+   "entry": null,
+   "mode_anchor": null,
+   "entry_anchor": null,
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "核准此版",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "退回修訂",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "準備送交 LegendFlow",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "查看申辦",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "features/pricing/FixedQuoteWorkbench.tsx 有核准、退回與回執介面，但未從 main.tsx 掛載，也不在 SCREENS。/applications/:id 有既有申辦的進度與公司承接決定（接受、拒絕、要求補件），決定的對象是已簽申辦，不是報價，也沒有報價版本、核准或送交 LegendFlow。機會詳情的「申辦查核」只列承接、收款與開通，沒有報價決定。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "要讀報價版本、核定摘要、回執與申辦進度"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "本頁處理單一報價版本的核決，沒有主清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "報價或回執讀取失敗時，不可核准或送交客戶"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "退回修訂須填具體理由，指明金額、內容或容量"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "核准限具核決權限者，業務不可代客戶勾選接受"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "核准與送交綁定確切版本，條件改變須重新核准"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "送交 LegendFlow 後，要等送達與客戶決定回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "設計列有回執未知，須查原交付而不另建契約"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "核准者可退回修訂，回 S13.2 建新草稿並保留歷史"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "回執未知時恢復同一版本，沒有並列的部分恢復項"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "報價可能被拒絕、撤回或過期，現行服務維持不變"
+    }
+   }
+  },
+  {
+   "screen_id": "S14.1",
+   "name": "履約日程與待安排工作",
+   "owner_task_id": "UX5-SERVICE",
+   "status": "partial",
+   "route": "/support",
+   "ui_id": "UI-26",
+   "mode": "客服案件頁按「顧問服務」後的案件清單，顯示期限、承辦人與下一步；預設開啟「行政客服與申訴」，除非本次工作階段曾選過顧問服務。",
+   "entry": "工作區導覽「服務與客服」→ 按「顧問服務」。需 service_agent、service_supervisor、analyst 或 compliance_reviewer；清單只列該角色可讀的案件。",
+   "mode_anchor": {
+    "file": "apps/admin/src/screens/serviceWorkspace.tsx",
+    "symbol": "ServiceWorkspaceQueueScreen",
+    "text": "顧問服務"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "服務與客服"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "安排服務",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "調整約定時間",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "轉交顧問",
+     "control": "交接原案件",
+     "file": "apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx"
+    },
+    {
+     "design": "開啟原案",
+     "control": "{item.subject}",
+     "file": "apps/admin/src/features/service_cases/ServiceCaseQueue.tsx"
+    }
+   ],
+   "gap": "缺「安排服務」與「調整約定時間」，沒有約定時段、改期原因與通知內容。缺日曆，也缺到期／待安排／待客戶／阻塞視圖。清單不顯示契約義務、剩餘權益、已用次數、準備資料與承辦容量。轉交要先進案件頁，限 service_agent 且案件未結；研究問題只能交分析師，申訴只能交法遵或客服主管。清單來自已受理案件，不是從契約到期義務產生。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "切換顧問服務佇列時，要讀到期義務與承辦容量"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "查詢期間可能沒有到期義務，要明示而非自造關懷案"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "來源同步失敗時，不可把未載入的義務顯示成零工作"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "安排需時段與承辦，改期須填原因且不改原到期日"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "清單含客戶契約，只列該承辦或主管可讀的案件"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "約定時間或承辦可能先被他人調整，改期前須核對版本"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "約定通知送出後，要等通路回執與客戶回覆"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "約定通知送達結果可能不明，不能當作客戶未回覆"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "轉交顧問是交接原案，沒有退回補件的覆核步驟"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "同步恢復後重算原義務，不並列恢復與停止項目"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "客戶可拒絕本次服務，要記為拒絕而非已完成"
+    }
+   }
+  },
+  {
+   "screen_id": "S14.2",
+   "name": "同一案件的服務／客服工作頁",
+   "owner_task_id": "UX5-SERVICE",
+   "status": "partial",
+   "route": "/support/:id",
+   "ui_id": "UI-27",
+   "mode": "案件頁的「處理與履約」分頁（預設），依序為跨通路受理、原案件交接、實際履約、成本、回覆草稿與結案；另有「案件歷程」分頁。",
+   "entry": "「服務與客服」→ 按案件主旨；或「我的工作」→ 開啟客服工作。互動、交接與草稿限 service_agent；指派限 service_supervisor；草稿覆核與排程回覆兩者皆可，但建稿人不能覆核自己的草稿；分析師限可讀的專業案件。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx",
+    "symbol": "CaseWorkbench",
+    "text": "跨通路受理"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/service_cases/ServiceCaseQueue.tsx",
+    "text": "onOpenCase(item.id)"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "儲存處理",
+     "control": "附加於原案件",
+     "file": "apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx"
+    },
+    {
+     "design": "轉交權責人",
+     "control": "交接原案件",
+     "file": "apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx"
+    },
+    {
+     "design": "送專業覆核",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "預覽對客回覆",
+     "control": "建立草稿",
+     "file": "apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx"
+    }
+   ],
+   "gap": "缺「送專業覆核」：研究問題可交接分析師，但不會建立 UC-06／07 覆核並連回原案。預覽只有草稿文字，沒有收件人與可見附件。轉交是整案換佇列，不能開多個子任務或列各自期限。儲存只附加互動，不能改分類、嚴重度、約定下一步與期限。引用研究撤回時沒有專屬阻擋提示。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "要讀原案、跨通路互動、履約與回覆紀錄"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "本頁是單一案件，互動紀錄零筆只需區塊內說明"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "對話載入失敗時，不能確認原問題與先前承諾"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "互動摘要、交接理由、期限與案情證據都是必填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "內部筆記與受限事項依角色揭露，無權者只見中性狀態"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "附加互動與交接都帶案件版本，他人更新後須重讀"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "回覆送出後要等通路回執，其他部門結果也待回"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "設計要求未知結果只能查原筆，回覆送達不明不可重送"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "專業覆核未通過時退回草稿，修正後才可對客回覆"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "各子任務結果分別更新，沒有批次恢復的並列結果"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "案件結案、撤回與無法處理由 S14.3 的結案類型呈現"
+    }
+   }
+  },
+  {
+   "screen_id": "S14.3",
+   "name": "結案、交付證據與成本確認",
+   "owner_task_id": "UX5-SERVICE",
+   "status": "partial",
+   "route": "/support/:id",
+   "ui_id": "UI-27",
+   "mode": "案件頁「處理與履約」分頁底部的「結案與重開」區塊，以及上方「原案成本」區塊。有本輪通知證據且無待查結果時，結案欄位才會啟用；已結案後改啟用重開。",
+   "entry": "「服務與客服」→ 按案件主旨 → 往下到結案區塊。結案依伺服器允許動作；重開限 service_agent；成本查詢的路由尚未掛載，任何角色都讀不到；掛載後須 service_supervisor 加上 service_cost:read。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/service_cases/CaseDetail.tsx",
+    "symbol": "CaseDecision",
+    "text": "結案類型與處置摘要"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/service_cases/ServiceCaseQueue.tsx",
+    "text": "onOpenCase(item.id)"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "確認處置完成",
+     "control": "結案",
+     "file": "apps/admin/src/features/service_cases/CaseDetail.tsx"
+    },
+    {
+     "design": "退回處理",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "重開原案",
+     "control": "重開案件",
+     "file": "apps/admin/src/features/service_cases/CaseDetail.tsx"
+    },
+    {
+     "design": "查看成本明細",
+     "control": "查看成本明細",
+     "file": "apps/admin/src/features/service/ServiceCostEvidence.tsx"
+    }
+   ],
+   "gap": "缺「退回處理」：結案前沒有覆核者指明缺漏並退回承辦的步驟，草稿覆核的退回不等於此動作。「查看成本明細」目前必定失敗，有兩層缺口：前端呼叫的 GET /service-cases/{id}/costs 沒有註冊成後端路由，現在得到 404，畫面顯示「無法取得原案成本，請重新查詢」；路由掛載後，正式組裝的身分解析仍沒有供應 service_cost:read，service_supervisor 會得到 403。缺工時異常校正，成本區塊只提示工時可能重複。沒有列出各項未完子任務的檢核表，只顯示單一阻擋原因。未顯示品質回饋與關聯商機成果。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "要讀原案、通知證據、履約紀錄與成本版本"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "本頁確認單一案件的結案，沒有主清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "案件或成本讀取失敗時，不可結案或顯示零成本"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "結案類型與處置摘要必填，重開須寫明不足原因"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "結案、重開與成本各有限定角色，薪資不得外露"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "結案與重開都帶案件版本，衝突時須比較原案"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "原退款或技術修復仍待結果時，不可直接結案"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "結案回應遺失或回覆送達不明時，須先查原案"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "覆核者可指明缺漏退回處理，工時異常也須退承辦校正"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "重開是延續同一原案，不是批次失敗後的部分恢復"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "案件可因完成、客戶拒絕、撤回或無法處理而結案"
+    }
+   }
+  },
+  {
+   "screen_id": "S15.1",
+   "name": "收款對帳差異工作頁",
+   "owner_task_id": "UX5-LEDGER",
+   "status": "partial",
+   "route": "/finance/reconciliation",
+   "ui_id": "UI-28",
+   "mode": "頁內區塊。「PSP 與銀行差異」表格按「查看來源」後，下方展開差異原始證據。網址帶 ?item= 也會直接展開。頁首另可用原付款 ID 查原付款、發票、清算與認列。覆核表單只在 allowed_actions 含 resolve_reconciliation_item 時出現。",
+   "entry": "工作區導覽「財會與獎金」，限 finance_operator 或 finance_checker。覆核表單只給 finance_checker。",
+   "mode_anchor": {
+    "file": "apps/admin/src/screens/finance.tsx",
+    "symbol": "FinanceReconciliationScreen",
+    "text": "PSP 與銀行差異"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "財會與獎金"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "提交配對",
+     "control": "儲存差異覆核",
+     "file": "apps/admin/src/screens/finance.tsx"
+    },
+    {
+     "design": "查原交易",
+     "control": "查看來源",
+     "file": "apps/admin/src/screens/finance.tsx"
+    },
+    {
+     "design": "建立差異處理",
+     "control": "升級處理",
+     "file": "apps/admin/src/screens/finance.tsx"
+    }
+   ],
+   "gap": "沒有配對金額分攤與未配對餘額，一次只能填一個原付款 ID。佇列未依短溢收、第三人付款、結果未知分類，直接顯示原始代碼。應收、金流、銀行未三欄並排，差額不自動算。缺付款人關係、會計科目與成本中心欄位。差異處理只有「升級處理」選項，不能選類型或分派。結果未知與版本衝突沒有專屬畫面。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "差異佇列與選取列的原始證據都要向伺服器讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "指定區間可能沒有未配對差異，須附上次同步時間"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "銀行結算或金流來源讀不到時，不得把故障當零差異"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "配對金額不得超過應收，差異理由與證據為必填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "配對只給財務覆核員，製單人員只能查看原始來源"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "差異可能已被他人配對，須重載未配對餘額並留草稿"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "金流已通知但銀行結算未入帳時，須等待結算批次"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "收款結果未知時須關閉重新收款，只能查原交易"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "差異由財會分類分派處理，本頁沒有退回補件的動作"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "單筆查明後直接恢復配對，沒有批次並列已恢復與仍停止項"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "差異配對後是已解決，設計沒有撤回或終止收款的終態"
+    }
+   }
+  },
+  {
+   "screen_id": "S15.2",
+   "name": "收入認列、憑證與月結工作頁",
+   "owner_task_id": "UX5-LEDGER",
+   "status": "partial",
+   "route": "/finance/revenue",
+   "ui_id": "UI-30",
+   "mode": "頁內區塊。經營分析區塊下方有「期間收入認列」批次清單，按期間或輸入認列批次 ID 後顯示批次摘要。月結檢核在另一分頁「月結與匯出」。",
+   "entry": "工作區導覽「財會與獎金」進入後，按財會工作台分頁「收入認列」。限 finance_operator 或 finance_checker。",
+   "mode_anchor": {
+    "file": "apps/admin/src/screens/finance.tsx",
+    "symbol": "FinanceRevenueScreen",
+    "text": "期間收入認列"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/finance.tsx",
+    "text": "收入認列"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-31",
+     "route": "/finance/close",
+     "note": "月結就緒表、會計匯出與外部回執，全部唯讀"
+    }
+   ],
+   "actions": [
+    {
+     "design": "提交認列批次",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "執行關帳檢核",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "發起原期更正",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "兩個畫面都只能查詢，三個設計動作都沒有控制項。後端有認列批次核准，但可達畫面沒有呼叫。缺逐契約履約期間表、終止生效日、認列明細、分錄預覽、調整期間與理由。缺政策待核定、關帳後更正與外部入帳未知的處置畫面。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "認列批次、期間關帳與會計匯出清單都須讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "新期間可能還沒有認列批次或會計匯出紀錄"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "帳務資料讀不到時，不可顯示為勾稽無差額"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "調整期間與理由必填，借貸不平須阻擋送出"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "認列送核與覆核須分人，非財會角色不得查看帳務"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "認列政策或批次版本更新後，試算總額須重算"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "分錄匯出後要等外部會計系統的入帳回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "外部入帳未知時須查原批次，不重送相同分錄"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "可退回政策，主管補齊認列規則後再重算批次"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "設計只查原匯出或更正，沒有部分批次恢復的並列結果"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "期間關帳後即鎖定，更正須另建調整鏈引用原分錄"
+    }
+   }
+  },
+  {
+   "screen_id": "S15.3",
+   "name": "支出、應付、預算與資產工作頁",
+   "owner_task_id": "UX5-LEDGER",
+   "status": "missing",
+   "route": null,
+   "ui_id": null,
+   "mode": null,
+   "entry": null,
+   "mode_anchor": null,
+   "entry_anchor": null,
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送核請款",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "核准付款批次",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "查原出款",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "更新資產處置",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "查過 registry.json、SCREENS 與財會工作台分頁，都沒有支出、應付、預算或資產入口。features/payables/PayableWorkbench.tsx 雖存在，但從 main.tsx 不可達，未掛載。/operations/jobs 的異常佇列只含簽章、投遞與退款，也沒有供應商出款。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "請款、應付、預算與資產各視圖都要讀取資料"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "應付到期或付款未知視圖可能沒有任何一筆"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "應付或預算餘額讀不到時，不得判為預算充足"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "未稅、稅額與總額須一致，用途與憑證號碼必填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "付款準備與覆核須分人，收款帳戶須遮罩顯示"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "供應商帳戶或請款版本變更後，須重新核對再出款"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "付款批次交外部出款後，須等銀行處理結果"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "出款未知時停用再次付款，只能查原筆出款"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "憑證或驗收缺漏時退回申請人，保留成本中心"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "出款未知只查單筆原付款，設計沒有批次恢復並列結果"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "已付款或資產已處置後不可重建，只能另案調整"
+    }
+   }
+  },
+  {
+   "screen_id": "S15.4",
+   "name": "獎金結算與追調工作頁",
+   "owner_task_id": "UX5-BONUS",
+   "status": "partial",
+   "route": "/commissions",
+   "ui_id": "UI-24",
+   "mode": "同一長頁的多個區塊。上方輸入已確認退款 ID 後展開原獎金批次與退款調整，下方依序是月結批次、退款調整與發放批次。",
+   "entry": "工作區導覽「財會與獎金」。獎金與薪資角色會直接到 /commissions。財會角色要再按分頁「獎金調整」。建批次與追調限 commission_operator，發放批次限 payroll_operator 建立。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/commissions/RunPanel.tsx",
+    "symbol": "RunPanel",
+    "text": "月結批次（僅核准政策與已結算財務基礎可入正式台帳）"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "path: \"/commissions\""
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-25",
+     "route": "/commissions/:id",
+     "note": "獎金明細清單，標示指定明細的狀態與規則軌跡，唯讀；sales 可用網址查看自己的明細"
+    }
+   ],
+   "actions": [
+    {
+     "design": "送核獎金批次",
+     "control": "建立批次（202 受理，非完成）",
+     "file": "apps/admin/src/features/commissions/RunPanel.tsx"
+    },
+    {
+     "design": "退回歸屬",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "建立追調",
+     "control": "建立原批次調整",
+     "file": "apps/admin/src/screens/finance.tsx"
+    },
+    {
+     "design": "查原發放",
+     "control": "查詢既有批次 id",
+     "file": "apps/admin/src/features/commissions/PayoutPanel.tsx"
+    }
+   ],
+   "gap": "月結批次沒有清單，也不能用 ID 查詢。製單人不能自核，換核決人登入後又載不到該批次，因此核定按鈕實際走不到。缺待歸屬、待追調等分組，缺逐契約歸屬依據、品質扣留與爭議列。不能只退回爭議列的歸屬。查發放只讀內部批次狀態，沒有外部支付識別與發放未知處置。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "獎金批次、原成交歸屬與退款追調資料都須讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "本期可能沒有可試算契約，或退款查無原獎金明細"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "計獎收入或歸屬讀不到時，不可用零元建立批次"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "結算期間、追調金額、理由與原批次引用為必填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "試算、核決與薪資發放分屬不同角色，不得自核"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "批次核定時帶版本，他人先核定就須重新讀取"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "獎金匯出後須等薪酬或支付系統的發放回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "發放未知時查原支付識別，不可再次發放獎金"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "歸屬證據矛盾時只退回爭議列，交歸屬裁定"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "爭議列分批處理屬歸屬裁定，不是失敗後的批次恢復"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "批次遭拒絕或已發放後不可改寫，差額另建追調"
+    }
+   }
+  },
+  {
+   "screen_id": "S15.5",
+   "name": "獎金政策試算與核定模式",
+   "owner_task_id": "UX5-BONUS",
+   "status": "partial",
+   "route": "/commissions",
+   "ui_id": "UI-24",
+   "mode": "同頁上方的「政策版本」與「試算」兩個區塊。填政策 A、政策 B 與期間後執行並排試算，結果表顯示兩版差額。",
+   "entry": "工作區導覽「財會與獎金」。commission_operator 會直接到 /commissions，建立草案與試算也只給此角色。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/commissions/PreviewPanel.tsx",
+    "symbol": "PreviewPanel",
+    "text": "執行 A/B 並排試算"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "path: \"/commissions\""
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "執行A/B試算",
+     "control": "執行 A/B 並排試算",
+     "file": "apps/admin/src/features/commissions/PreviewPanel.tsx"
+    },
+    {
+     "design": "送核政策",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "核定政策",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "退回政策補正",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有送核步驟，草案建立後就直接等核定。「開始核定」與「送出核定」雖在程式內，但政策只能在建立者當次畫面顯示，沒有清單或 ID 查詢。製作人不能自核，換核決人又載不到草案，實際無法核定。拒絕會直接停用政策，不是退回補正。缺有效政策與版本差異清單、品質保留與異議規則、追溯授權及歷次試算。政策 ID 須手動輸入。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "有效政策、草案與同源收入樣本都須從伺服器讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "可能沒有任何政策草案，或期間內沒有收入樣本"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "收入樣本或政策讀取失敗時，不得顯示試算為零"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "費率、衰減模式、期間與生效日缺漏就不能送核"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "試算限獎金試算員，核定限另一位獎金核決人"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "核定時帶政策版本與摘要，草案變更就須重讀"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "政策試算與核定都在內部完成，不等待外部付款系統"
+    },
+    "unknown": {
+     "applicable": false,
+     "reason": "試算不入帳也不付款，回應遺失時用相同條件重算即可"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "缺費率或邊界時退回制度權責人，補正新版再送"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "A、B 試算是純比較，沒有失敗後逐項恢復的批次"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "政策停用或被新版取代後，歷史批次仍用原快照"
+    }
+   }
+  },
+  {
+   "screen_id": "S16.1",
+   "name": "契約終止與退費試算",
+   "owner_task_id": "UX5-REFUND",
+   "status": "partial",
+   "route": "/finance/refunds",
+   "ui_id": "UX4-15",
+   "mode": "退款案件頁的頁內區塊。finance_operator 輸入原付款 ID 後，顯示原付款、履約紀錄與退款試算表單。終止生效在另一條契約路由處理。",
+   "entry": "工作區導覽「財會與獎金」進入後，按分頁「退款案件」，輸入原付款 ID。限 finance_operator。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/finance/RefundDraft.tsx",
+    "symbol": "RefundDraft",
+    "text": "依原發票試算退款"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/finance.tsx",
+    "text": "退款案件"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-05",
+     "route": "/contracts/:id",
+     "note": "契約明細下方的「終止契約」與已終止狀態，限 contract_operator"
+    }
+   ],
+   "actions": [
+    {
+     "design": "查看／確認終止生效",
+     "control": "終止契約",
+     "file": "apps/admin/src/features/contracts_entitlements/ContractEntitlementDetail.tsx"
+    },
+    {
+     "design": "送核退費金額",
+     "control": "送交獨立覆核",
+     "file": "apps/admin/src/features/finance/RefundDraft.tsx"
+    },
+    {
+     "design": "退回釐清",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "查看其他有效服務",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "終止與退費分在兩條路由，沒有契約軸與退款軸並列。終止生效日由程式固定帶 30 天後，權責人不能填。退款類型沒有選單，只填理由代碼。未履約、已認列與稅額由人工分配，不依退費公式自動算。缺退回釐清、條款或生效日爭議的處置。契約頁只列本契約權益，看不到其他有效服務。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "原付款、契約、履約區間與可退餘額都須讀取"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "以指定的單一原契約與原付款試算，查無資料屬找不到本案"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "原付款或契約條款讀不到時，不可推定可退金額"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "退款類型、終止生效日與分配金額必填且不得超退"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "終止須契約權責人，退費試算送核須財務作業員"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "試算後出現新退款或契約變更，須重算可退餘額"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "終止與退費送核都是內部決定，外部出款在 S16.2 等待"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "送核回應遺失時，現有畫面會以原申請查詢再恢復"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "客戶意願或條款矛盾時，退回契約權責人補充"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "終止與退費各自推進，沒有失敗項目需要並列恢復"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "契約終止後為終態，退費爭議不會回滾終止事實"
+    }
+   }
+  },
+  {
+   "screen_id": "S16.2",
+   "name": "退款核准與外部結果",
+   "owner_task_id": "UX5-REFUND",
+   "status": "partial",
+   "route": "/finance/refunds/:id",
+   "ui_id": "UI-29",
+   "mode": "從佇列進入的單案詳情。待獨立覆核時顯示覆核表單，已送出顯示外部處理中，待對帳顯示結果未知。",
+   "entry": "工作區導覽「財會與獎金」進入「退款案件」，在退款工作佇列點案件。佇列限 finance_operator 或 finance_checker，service_agent 可用網址唯讀單案，核准只給非製單的 finance_checker。",
+   "mode_anchor": {
+    "file": "apps/admin/src/screens/finance.tsx",
+    "symbol": "RefundDetails",
+    "text": "送出覆核決定"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/finance.tsx",
+    "text": "退款工作佇列"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UX4-15",
+     "route": "/finance/refunds",
+     "note": "退款工作佇列，列出案件、狀態與申請金額"
+    },
+    {
+     "ui_id": "UI-34",
+     "route": "/operations/jobs",
+     "note": "異常佇列的退款案，可向供應商查詢原始結果或交接"
+    }
+   ],
+   "actions": [
+    {
+     "design": "核准退款",
+     "control": "送出覆核決定",
+     "file": "apps/admin/src/screens/finance.tsx"
+    },
+    {
+     "design": "查原退款",
+     "control": "查詢原始結果",
+     "file": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx"
+    },
+    {
+     "design": "依原案安全重送",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "退回製單",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "詳情頁的「重查進度」只重讀內部狀態。真正查原退款須另到作業與事件頁。沒有依原案安全重送及其查證依據。不能退回製單，畫面只有核准與拒絕。後端雖接受 request_changes，但 approve_refund 會和拒絕一樣設為 rejected，不會回到製單人。「向 PSP 送出已核准退款」只對 refund_service 服務身分開放，員工看不到。缺受款方式驗證、待查額占用與明確失敗後的補正。提交與最後查詢時間固定顯示未提供。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "退款佇列、核定額與原付款扣抵情形都須讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "待核准或結果未知的退款清單可能沒有案件"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "退款紀錄讀不到時，不得顯示為尚未出款"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "核准或拒絕退款時，理由代碼與覆核證據為必填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "製單人不得自核退款，未授權角色不可看受款資料"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "退款版本已變更時，覆核須重讀核定額與累計已退"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "退款送交金流商後，須等待外部退款識別與回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "結果未知時停用重送，待查額持續占用可退餘額"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "試算或受款方式有誤時，退回製單人修正再覆核"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "單案安全重送後只有一個結果，不需並列已恢復項目"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "退款成功、拒絕或結案後，不可對同案再次出款"
+    }
+   }
+  },
+  {
+   "screen_id": "S16.3",
+   "name": "重複收款、拒付與退款後勾稽",
+   "owner_task_id": "UX5-REFUND",
+   "status": "missing",
+   "route": null,
+   "ui_id": null,
+   "mode": null,
+   "entry": null,
+   "mode_anchor": null,
+   "entry_anchor": null,
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "確認處置類型",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "提交拒付證據",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "核對結清",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "在 apps/admin/src 搜尋拒付、chargeback、dispute 與重複收款，沒有可達的對應畫面，三個動作都沒有控制項。對帳頁可能列出 duplicate 差異，但只有通用覆核，不分辨正常收款與多收額。退款詳情有退款調帳與原獎金調整，但屬 S16.2 的唯讀證據。兩者都不能判定處置類型、處理拒付期限或核對結清，因此不算。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "同契約的付款、退款、拒付與結算列都須讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "同一契約可能沒有任何重複收款或拒付紀錄"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "拒付通知或銀行結算讀不到時，不可判為已結清"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "處置類型與退款理由必填，不得把兩份契約當重複"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "拒付證據只由授權人提交，非財會不得決定處置"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "原款退款或契約狀態變動後，處置類型須重新核對"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "拒付證據送出後，須等支付供應商裁定與回覆"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "拒付結果未明時不得當退款成功，須查供應商原件"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "帳務差額轉回原差異案更正，本頁沒有退回補件流程"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "付款、拒付與帳務分軸核對，不是失敗項目的恢復"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "拒付裁定且帳務勾稽後結清，後續差額另走差異案"
+    }
+   }
+  },
+  {
+   "screen_id": "S17.1",
+   "name": "AML例外與命中比對工作頁",
+   "owner_task_id": "UX5-AML",
+   "status": "partial",
+   "route": "/aml/cases/:id",
+   "ui_id": "UI-10",
+   "mode": "受限案件詳情內的「調查來源」區塊，列出篩檢結果、名單與政策版本及第三人付款，下方接調查作業表單。",
+   "entry": "工作區導覽「法遵與 AML」進入受限佇列，點案件編號。aml_officer 與 aml_supervisor 看得到全部受限案件，送出調查作業只給 aml_officer。internal_auditor（同時具 platform_admin 者除外）也會看到受限佇列，但只列取得期限內調閱授權的案件且唯讀；其導覽指向 /compliance，須由「我的工作」或直接網址進入。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/aml_cft/AmlWorkbench.tsx",
+    "symbol": "AmlCaseDetail",
+    "text": "調查來源"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "法遵與 AML"
+   },
+   "other_routes": [
+    {
+     "ui_id": "UI-09",
+     "route": "/aml/cases",
+     "note": "受限案件佇列。AML 角色與 internal_auditor 以外的身分在同一路由只看到中性檢核狀態"
+    }
+   ],
+   "actions": [
+    {
+     "design": "提出排除／升級建議",
+     "control": "移交主管",
+     "file": "apps/admin/src/features/aml_cft/AmlWorkbench.tsx"
+    },
+    {
+     "design": "要求釐清",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "查原檢核",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有客戶核實資料與命中候選的並排比對，也沒有逐欄差異，只顯示結果、名單版本與證據編號。佇列不顯示觸發類型，不能依新命中、付款例外或週期到期分組。只能移交主管，不能提出排除建議與範圍。「要求加強審查」不能指定缺漏項目，也不產生對客通知。沒有向 provider 重查原檢核，「查原案件」只核對操作結果。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "受限佇列、篩檢結果與原付款觸發事件都須讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "受限佇列可能沒有新命中或到期的待判斷案件"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "名單或政策版本讀不到時，不得顯示為無命中"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "提出排除或升級建議時，理由與引用證據為必填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "非 AML 角色不得看到案名、命中縮圖或搜尋片段"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "他人已更新案件或名單改版時，須比對後再建議"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "名單檢核已送 provider 時，須等待篩檢結果回傳"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "provider 中斷時顯示未完成，查原檢核不判低風險"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "缺漏可要求客戶或內部釐清，補證後回原判斷點"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "中斷後只重查同一筆檢核，沒有並列多筆恢復結果"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "命中經核決解除、限制或結案後，不再接受原案建議"
+    }
+   }
+  },
+  {
+   "screen_id": "S17.2",
+   "name": "EDD調查與關係處置",
+   "owner_task_id": "UX5-AML",
+   "status": "partial",
+   "route": "/aml/cases/:id",
+   "ui_id": "UI-10",
+   "mode": "受限案件詳情下方的表單。aml_officer 看到調查動作與「要求加強審查」選項。aml_supervisor 看到退回補正、核定解除與核定限制。兩者都依 allowed_actions 顯示。",
+   "entry": "工作區導覽「法遵與 AML」進入受限佇列，點案件編號後捲到處理表單。處理表單限 aml_officer 或未經手本案的 aml_supervisor；取得調閱授權的 internal_auditor 只能唯讀。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/aml_cft/AmlWorkbench.tsx",
+    "symbol": "AmlCaseDetail",
+    "text": "要求加強審查"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/aml_cft/Screens.tsx",
+    "text": "navigate(`/aml/cases/${id}`)"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送主管核決",
+     "control": "移交主管",
+     "file": "apps/admin/src/features/aml_cft/AmlWorkbench.tsx"
+    },
+    {
+     "design": "退回補證",
+     "control": "退回補正",
+     "file": "apps/admin/src/features/aml_cft/AmlWorkbench.tsx"
+    },
+    {
+     "design": "執行核定處置",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有調查項目清單、缺件與到期日。付款人關係、資金來源與用途沒有專用欄位，只有理由與受限筆記。不能選限制範圍，也不能分開承接、維持、限制與拒絕。核定按鈕直接生效，沒有獨立的執行處置步驟。沒有對客中性通知的模板與預覽。退回時不能逐項指定證據與來源。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "調查紀錄、受限證據與原收付款關係都須讀取"
+    },
+    "empty": {
+     "applicable": false,
+     "reason": "本模式是單一受限案件，沒有調查紀錄時於案內說明即可"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "受限證據讀不到時停用核決，並保留重讀入口"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "調查目的、處置理由、限制範圍與證據引用必填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "調查限 AML 專員，核決限未經手本案的主管"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "調查與核決共用案件版本，他人更新後須先比較"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "補證由客戶經 LegendFlow 提交，承辦須等待新版"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "核決回應遺失時，現有畫面會保留原請求供查證"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "主管可退回補證，指定缺項後重送新建議版本"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "解除限制須新證據與核決，不是系統失敗後的恢復"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "核定拒絕承接或結案後，新事實須另開關聯複核"
+    }
+   }
+  },
+  {
+   "screen_id": "S17.3",
+   "name": "受限申報、留存與後續覆核",
+   "owner_task_id": "UX5-AML",
+   "status": "partial",
+   "route": "/aml/cases/:id",
+   "ui_id": "UI-10",
+   "mode": "受限案件詳情按「受限申報」後，整個詳情換成申報工作區，含申報版本、內容與核決、本案上下文三欄。",
+   "entry": "工作區導覽「法遵與 AML」進入受限佇列，點案件，再按「受限申報」。限真人 aml_officer 或 aml_supervisor。建稿與提交給專員，核准給未經手的主管。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/aml_cft/FilingWorkbench.tsx",
+    "symbol": "FilingWorkbench",
+    "text": "受限申報、留存與後續覆核"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/features/aml_cft/AmlWorkbench.tsx",
+    "text": "受限申報"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送申報核決",
+     "control": "送申報核決",
+     "file": "apps/admin/src/features/aml_cft/FilingWorkbench.tsx"
+    },
+    {
+     "design": "提交核准版本",
+     "control": "提交核准版本",
+     "file": "apps/admin/src/features/aml_cft/FilingWorkbench.tsx"
+    },
+    {
+     "design": "查原申報／回存回執",
+     "control": "查原申報／回存回執",
+     "file": "apps/admin/src/features/aml_cft/FilingWorkbench.tsx"
+    },
+    {
+     "design": "完成受限結案",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有完成受限結案的動作，畫面也註明申報不會自動結案。沒有跨案的待核決、待申報、待回執與補正清單，須逐案開啟。法定時限、適用來源與保存期限只顯示待法遵核定。申報類別沒有獨立欄位。關係處置與後續複核觸發不能在此設定。外部人工申報後，沒有手動上傳回執的欄位。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "申報版本、核決紀錄與外部回執都須依案件讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "案件可能尚未建立申報稿，待回執清單也可能為零"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "申報歷程無法驗證時停用提交，不得視為未申報"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "申報全文、引用附件與核決理由缺漏時不能送出"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "非授權角色不得得知申報案件存在，並記錄存取"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "案件版本變更後，原稿須比較差異並重新核決"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "申報提交後等待通路回執，沒有回執不標成功"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "提交結果未知時查原申報，不可對同案重複申報"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "主管可退回申報稿，通路要求補正也須另立新版"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "補正另建新版並重核，沒有批次申報的部分恢復"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "受限結案後仍保留，新證據只能另開關聯複核"
+    }
+   }
+  },
+  {
+   "screen_id": "S18.1",
+   "name": "素材版本與事前審查",
+   "owner_task_id": "UX5-COMPLIANCE",
+   "status": "partial",
+   "route": "/compliance",
+   "ui_id": "UX4-17",
+   "mode": "預設分頁「廣告與活動素材」。選取清單中的素材後，下方顯示版次內容、前版比較與可用的審查表單。",
+   "entry": "工作區導覽「法遵與 AML」。marketing、compliance_reviewer、compliance_supervisor、internal_auditor 會直接到 /compliance。建稿與送審限 marketing，覆核限非建稿人的 compliance_reviewer 或 compliance_supervisor，internal_auditor 唯讀。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/compliance/Materials.tsx",
+    "symbol": "MaterialDetail",
+    "text": "比較前版 v"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/compliance.tsx",
+    "text": "廣告與活動素材"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送審本版本",
+     "control": "送審 v",
+     "file": "apps/admin/src/features/compliance/Materials.tsx"
+    },
+    {
+     "design": "核准指定範圍",
+     "control": "核准合成使用",
+     "file": "apps/admin/src/features/compliance/Materials.tsx"
+    },
+    {
+     "design": "退回修訂",
+     "control": "退回補正",
+     "file": "apps/admin/src/features/compliance/Materials.tsx"
+    },
+    {
+     "design": "比較版本",
+     "control": "比較前版 v",
+     "file": "apps/admin/src/features/compliance/Materials.tsx"
+    }
+   ],
+   "gap": "沒有有效期間欄位，活動只有「活動／歸因來源識別碼」，因此不能限制何時可用，也沒有已到期狀態。內容只有文字，沒有文件或影音預覽與預覽失敗阻擋。缺宣稱與績效來源、正式研究引用、資料時點、必要揭露及送件備查判斷。退修意見是整版理由，不能逐頁或逐項定位。版本比較只並列前版全文，不標示重要數字與揭露差異。清單不能依狀態篩選。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "素材清單與所選版本內容都須向法遵服務讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "尚未建立素材，或篩選待審狀態時可能為零筆"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "素材內容載入失敗時停用核准，不可只憑標題核准"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "用途、受眾、通路、內容與有效期缺漏不得送審"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "製作者不得自核，未授權角色不可讀取送審素材"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "素材已有新版或新決定時，須比較摘要後再覆核"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "審查由法遵內部決定，本模式不等待外部通路回應"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "送審回應遺失時，現有畫面以原鍵查命令收據"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "法遵退修須指出頁次或宣稱問題，新版再送原審查"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "退修另立新版，沒有失敗素材需並列恢復結果"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "素材到期或撤回後不可新用，須另立新版重審"
+    }
+   }
+  },
+  {
+   "screen_id": "S18.2",
+   "name": "實際使用、活動證據與撤回",
+   "owner_task_id": "UX5-COMPLIANCE",
+   "status": "partial",
+   "route": "/compliance",
+   "ui_id": "UX4-17",
+   "mode": "同一素材詳情的下半部。有可用核准版時顯示使用登錄或撤回表單，並固定列出歷史使用、來源與成本。",
+   "entry": "工作區導覽「法遵與 AML」到 /compliance，在素材清單選取已有核准版的素材。登錄使用限 marketing，撤回限非建稿人的 compliance_supervisor。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/compliance/Materials.tsx",
+    "symbol": "MaterialDetail",
+    "text": "歷史使用、來源與成本（全部版本）"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "path: \"/compliance\""
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "確認實際使用",
+     "control": "記錄 v",
+     "file": "apps/admin/src/features/compliance/Materials.tsx"
+    },
+    {
+     "design": "發起止用",
+     "control": "撤回核准版",
+     "file": "apps/admin/src/features/compliance/Materials.tsx"
+    },
+    {
+     "design": "查原撤回結果",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "使用登錄填使用位置／活動場次識別碼、文字證據、成本、有效機會數與轉換數，沒有 URL 快照、上線時段與實際內容。不能比對實際內容與核准版的差異。活動場次只有識別碼，缺講者資格與必要申報回執。撤回只作用於內部核准版，不能選通路，也不會逐通路撤下。頁面只提示外部撤下狀態未知，沒有查原撤回結果或剩餘曝光。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "核准素材的使用紀錄、成本與撤回結果都須讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "核准素材可能零使用，須與通路讀取故障分開"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "通路使用資料讀不到時，不得視為素材未上線"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "使用位置、快照證據、成本與止用原因皆為必填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "登錄使用限行銷，止用限法遵主管或授權權責人"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "核准版被取代或撤回後，使用登錄須重新核對版次"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "止用命令送到各通路後，須逐一等待撤下結果"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "通路撤回未知時查原動作，不能標示為全部撤下"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "改文偏離時直接止用並回 S18.1 重審，本頁不退件"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "逐通路並列的是撤下結果，不是恢復上架的結果"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "素材撤回後禁止新增使用，但歷史使用與成本仍保留"
+    }
+   }
+  },
+  {
+   "screen_id": "S18.3",
+   "name": "制度、契約及政策改版影響頁",
+   "owner_task_id": "UX5-COMPLIANCE",
+   "status": "partial",
+   "route": "/compliance",
+   "ui_id": "UX4-17",
+   "mode": "分頁「制度版本」。依服務範圍列出四類文件，展開文件後看到歷次版本、影響說明與送審或覆核表單。",
+   "entry": "工作區導覽「法遵與 AML」到 /compliance 後，按「制度版本」。提案限 compliance_reviewer，覆核限非提案人的 compliance_supervisor。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/compliance/Policies.tsx",
+    "symbol": "Policies",
+    "text": "制度版本與公司核定"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/compliance.tsx",
+    "text": "制度版本"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送核生效方案",
+     "control": "建立制度版本並送審",
+     "file": "apps/admin/src/features/compliance/Policies.tsx"
+    },
+    {
+     "design": "核定生效",
+     "control": "合成核准",
+     "file": "apps/admin/src/features/compliance/Policies.tsx"
+    },
+    {
+     "design": "退回影響評估",
+     "control": "退回補正",
+     "file": "apps/admin/src/features/compliance/Policies.tsx"
+    }
+   ],
+   "gap": "以固定文件清單為主，沒有法規或產品變更事件清單，也不能記錄變更來源。影響只有一段文字，每份文件只標一個責任職務，沒有逐項責任人、權限、規則與流程清單。沒有生效日與過渡安排欄位，核准時直接帶入合成生效時間。前置未完成沒有檢核清單或例外核准。退回不能指定負責人逐項修正。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "變更事件、影響清單與制度版本都須讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "可能沒有待適用判斷的法規或產品變更事件"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "制度版本讀不到時，不得顯示生效前置已完成"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "適用理由、影響範圍、生效日與訓練證據為必填"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "提案與核定須分人，只有法遵主管能核定生效"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "制度看板已有新版時，提案須比較摘要再重新套用"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "核定在公司內部完成，外部申報回執只作前置證據"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "提案或覆核回應遺失時，現有畫面以原鍵查收據"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "缺文件或客戶影響時，退回責任人補影響評估"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "前置補足後重驗生效條件，沒有失敗項目的恢復結果"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "判定不適用或舊版被取代後不可改寫，須另立改版"
+    }
+   }
+  },
+  {
+   "screen_id": "S19.1",
+   "name": "人員資格與職務有效性",
+   "owner_task_id": "UX5-PEOPLE",
+   "status": "partial",
+   "route": "/admin/access",
+   "ui_id": "UI-33",
+   "mode": "區塊。以「選擇人員」下拉選人後，顯示任職、有效職務、複核期限與沿革；展開「提出人員異動或申報」並選到職、調職、資格登錄或代理。",
+   "entry": "左側「人員與權限」。提出資格／職務異動需 hr_operator；覆核需 hr_supervisor，且不得為提出人或本人。人資與法遵角色看得到全部人員，其他人員只看得到自己。compliance_supervisor 也可覆核，但沒有此導覽入口。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
+    "symbol": "StaffDetail",
+    "text": "提出人員異動或申報"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "人員與權限"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送核資格／職務",
+     "control": "送出異動",
+     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx"
+    },
+    {
+     "design": "補正資格證明",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "指定合格代理",
+     "control": "代理",
+     "file": "apps/admin/src/features/people/api.ts"
+    }
+   ],
+   "gap": "只有單一人員下拉，沒有到職、異動、資格到期、訓練缺口清單。未列允許專業操作對照，資格起訖只散在沿革，摘要不顯示資格狀態。退回後只能另送一筆新異動，沒有連回原件的補正證明版本。代理表單填被代理人、授權範圍與期限，不列可移轉案件。沒有核驗來源故障狀態。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "選人後要讀取任職、資格登錄與沿革，讀完前不可先顯示有效"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "資格到期與訓練缺口清單依篩選可能沒有任何人員"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "人員名錄或單人資格沿革讀取失敗時，不可當成合格"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "送核資格需填生效時間、有效期限、證據，期限須晚於生效"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "非人資與法遵只能看本人，提出與核驗各有受限角色"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "送核與核驗都帶人員或異動版本，他人先改須比較差異"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "登錄資格要等核驗來源回覆，待核驗期間不啟用專業操作"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "核驗來源故障時登錄狀態不明，須查原筆而非默認合格"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "資格證明被退回具體項目時，須補新的證明版本"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "過期資格重新核驗後，要列出已恢復與仍停用的專業操作"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "離職使任職終止，須顯示生效時間並保留原簽署歷史"
+    }
+   }
+  },
+  {
+   "screen_id": "S19.2",
+   "name": "訓練指派、完成證明與缺口",
+   "owner_task_id": "UX5-PEOPLE",
+   "status": "partial",
+   "route": "/admin/access",
+   "ui_id": "UI-33",
+   "mode": "區塊。選人後在「提出人員異動或申報」把異動類型切到「訓練紀錄」，填課程代碼、有效期限與證據；覆核者在沿革該筆核准或退回。",
+   "entry": "左側「人員與權限」，選人後選異動類型「訓練紀錄」。登錄需 hr_operator；核准或退回需 hr_supervisor 或 compliance_supervisor，且不得為提出人或本人；compliance_supervisor 沒有此導覽入口，只能用直接網址。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
+    "symbol": "ChangeFields",
+    "text": "課程代碼"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "人員與權限"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "核實完成證明",
+     "control": "核准",
+     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx"
+    },
+    {
+     "design": "退回補證",
+     "control": "退回",
+     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx"
+    },
+    {
+     "design": "改排課與代理",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "只能登錄一筆訓練結果再覆核，沒有課程指派。缺必修、制度改版、即將到期、未完成清單，也缺課程適用原因、制度版本、時數、排課、出席與成績欄位。沒有改排課。未完成訓練只在研究簽署待辦顯示阻擋原因，不列受影響職務與最小缺口。退回只有自由文字原因，未區分缺本人、課程或時數。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "課程指派、出席與成績證明須由伺服器載入才能判缺口"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "即將到期或未完成課程清單可能沒有任何指派"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "訓練紀錄讀取失敗時，不可顯示為已完成或無缺口"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "登錄完成需課程代碼、有效期限與證據，缺一不可送出"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "核實完成證明限人資主管或法遵主管，本人不可核自己的課程"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "他人已核實或改排同一課程時，須比較紀錄版本再送"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "出席與成績證明由人資內部核實，不等外部系統回覆"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "核實命令回應遺失時須查原筆，現有人員工作台已有此流程"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "證明缺本人、課程或時數時退回補證，保留已交附件"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "補足到期課程後重驗，須並列已恢復職務與仍有的缺口"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "訓練指派只有待完成、證明不足、到期，沒有撤回或終止"
+    }
+   }
+  },
+  {
+   "screen_id": "S19.3",
+   "name": "利益衝突與個人交易受限審查",
+   "owner_task_id": "UX5-PEOPLE",
+   "status": "partial",
+   "route": "/admin/access",
+   "ui_id": "UI-33",
+   "mode": "區塊。選本人後把異動類型切到「個人交易申報」或「揭露利益衝突」；同頁下方「研究簽署待辦與沿革」可記錄迴避或改派。",
+   "entry": "左側「人員與權限」，有此導覽的角色（例如簽章分析師）選本人後申報。解除利益衝突限 compliance_reviewer 或 compliance_supervisor 提出，一般申報人沒有此權限；具這兩種職務者可替自己提出，但兩者的側欄都沒有「人員與權限」，只能用直接網址。研究主管沒有此導覽，須由「我的工作」的「研究簽署迴避與改派」待辦進入改派。核決需 compliance_supervisor，且不得為提出人或本人，同樣只能用直接網址。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
+    "symbol": "ChangeFields",
+    "text": "申報期間"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "人員與權限"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送審申報",
+     "control": "送出異動",
+     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx"
+    },
+    {
+     "design": "核定處置",
+     "control": "核准",
+     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx"
+    },
+    {
+     "design": "改派相關工作",
+     "control": "改派",
+     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx"
+    },
+    {
+     "design": "提出新證據複核",
+     "control": "解除利益衝突",
+     "file": "apps/admin/src/features/people/api.ts"
+    }
+   ],
+   "gap": "沒有需申報、待審、需迴避、逾期、核定清單。申報缺交易日期、方向、數量、持有關係與利益類型，也未列規則命中及相關客戶案件。核定只有核准或退回，不能選允許、揭露、限制、迴避或調查範圍。不判斷逾期。新證據只能走解除衝突，不能複核其他處置。後端沒有禁止法遵職務者替自己提出解除，只在核決時排除提出人與本人。人資可在沿革看到申報標的，未遮成必要職務限制。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "申報內容、持有標的與研究待辦要分別向伺服器讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "需迴避或逾期申報清單可能為零筆，待辦也可能沒有項目"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "申報或簽署待辦載入失敗時，不可當成沒有利益衝突"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "申報期間、標的與證據必填，交易日期須落在適用期間"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "個人交易細節限授權審查者，一般主管只看職務限制"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "核定處置與改派都帶版本，他人先處理時須重新比較"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "申報由法遵內部審查，改派也在本系統完成，不等外部"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "送審或改派回應遺失時須查原筆，現有待辦已有此流程"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "申報資料矛盾時退回補正，原期限與逾期標記仍保留"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "改派或解除迴避後，須並列可續辦與仍受限的簽署工作"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "處置核定後即定案，新事實須引用原申報另立處置事件"
+    }
+   }
+  },
+  {
+   "screen_id": "S20.1",
+   "name": "年度稽核計畫與抽樣",
+   "owner_task_id": "UX5-AUDIT",
+   "status": "partial",
+   "route": "/audit/evidence",
+   "ui_id": "UI-32",
+   "mode": "分頁「稽核計畫與改善」。按「新增稽核計畫」開建立表單；選取計畫後可核定範圍、選樣及封存證據包。",
+   "entry": "左側「內部稽核」，再按「稽核計畫與改善」分頁。新增需 internal_auditor；核定範圍限計畫指定的獨立複查員，選樣與封存限主辦。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/audit/Workbench.tsx",
+    "symbol": "AuditSession",
+    "text": "新增稽核計畫"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/audit.tsx",
+    "text": "稽核計畫與改善"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送核稽核計畫",
+     "control": "建立計畫並送核定",
+     "file": "apps/admin/src/features/audit/Plan.tsx"
+    },
+    {
+     "design": "鎖定樣本",
+     "control": "封存證據包",
+     "file": "apps/admin/src/features/audit/Plan.tsx"
+    },
+    {
+     "design": "要求補足母體",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "計畫建立即送核，待核定期間不能編修。缺風險、資源、排程、排除理由與前期缺失。介面不顯示母體總數、抽樣方法、規則版本或樣本鎖定資訊。母體不全只在選樣或封存失敗時出現錯誤文字，沒有指派資料責任人的動作。鎖定後不能以新版本補樣。來源主體只有財會類 UUID。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "稽核工作區、計畫詳情與母體來源事件都要分別讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "年度與專案計畫清單，或核定範圍內來源事件可能為零筆"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "母體來源事件讀取失敗時，不可視為範圍內沒有事件"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "目的、期間、範圍主體必填，迄日須晚於起日"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "計畫僅主辦與指定複查員可見，被查單位不能改範圍"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "核定、選樣與鎖定都帶計畫版本，版本更新後須重讀"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "計畫核定與母體皆在內部系統處理，不等外部機構回覆"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "建立計畫或選樣回應遺失時須核對原紀錄，避免重複選樣"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "母體缺結果或期間時，須指明缺口並請資料責任人補足"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "母體補足後重驗完整性即可，沒有部分樣本恢復的情境"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "計畫只走草案、取證、封存，設計未定撤回或終止計畫"
+    }
+   }
+  },
+  {
+   "screen_id": "S20.2",
+   "name": "查核底稿與證據索引",
+   "owner_task_id": "UX5-AUDIT",
+   "status": "partial",
+   "route": "/audit/evidence",
+   "ui_id": "UI-32",
+   "mode": "分頁「稽核計畫與改善」中選取計畫後的詳情區塊，含證據索引、唯讀原始證據、查核底稿與缺失指派。預設分頁「原始稽核證據」另列稽核事件，並可建立證據匯出。",
+   "entry": "左側「內部稽核」，按「稽核計畫與改善」後從計畫清單選一筆已核定計畫。新增底稿與缺失限主辦的 internal_auditor。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/audit/Plan.tsx",
+    "symbol": "PlanDetail",
+    "text": "證據索引與工時"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/audit.tsx",
+    "text": "稽核計畫與改善"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "要求原證據",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "形成查核結論",
+     "control": "新增底稿",
+     "file": "apps/admin/src/features/audit/Plan.tsx"
+    },
+    {
+     "design": "提出缺失",
+     "control": "指派分級缺失",
+     "file": "apps/admin/src/features/audit/Plan.tsx"
+    }
+   ],
+   "gap": "只能查看已鎖樣本的快照中繼資料與雜湊，不能針對缺口要求原證據。沒有控制檢核項、應有與實有證據對照、樣本時間線或管理單位說明。結論為自由文字，沒有證據不足或限制標記。調閱權限不足只顯示錯誤，不能申請限目的調閱。計畫可選的來源未涵蓋研究、簽署與交付。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "計畫詳情與每筆樣本的原始證據都要另向伺服器讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "計畫尚未選樣或尚無底稿時，證據索引會是空清單"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "原證據讀取失敗或與鎖定樣本不符時，不可據以下結論"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "底稿需名稱、程序、結論與至少一筆關聯樣本"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "敏感證據依查核目的授權，無權時不載入樣本內容"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "新增底稿與提出缺失都帶計畫版本，他人先存須重讀"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "樣本證據取自內部原業務系統，不等待外部單位回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "新增底稿或缺失回應遺失時須核對原紀錄，避免重複開立"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "原證據缺漏時，須指出控制與缺口並由原系統補件"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "後補證據不會讓當時控制缺失消失，沒有恢復完成可言"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "底稿形成結論後保存版本，設計未定底稿撤回或作廢"
+    }
+   }
+  },
+  {
+   "screen_id": "S20.3",
+   "name": "缺失改善、獨立複查與報告",
+   "owner_task_id": "UX5-AUDIT",
+   "status": "partial",
+   "route": "/audit/evidence",
+   "ui_id": "UI-32",
+   "mode": "分頁「稽核計畫與改善」。責任人在「我的缺失改善」區塊提交證據；內稽在計畫詳情「缺失與改善」展開該筆複查，並在同頁留存董事會報告。",
+   "entry": "左側「內部稽核」。control_remediation_owner 進頁即為此分頁；internal_auditor 須按「稽核計畫與改善」再選計畫。複查限指定複查員，報告限主辦。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/audit/Workbench.tsx",
+    "symbol": "AuditSession",
+    "text": "我的缺失改善"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/screens/audit.tsx",
+    "text": "稽核計畫與改善"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "提交改善證據",
+     "control": "提交改善證據",
+     "file": "apps/admin/src/features/audit/Workbench.tsx"
+    },
+    {
+     "design": "複查通過並結案",
+     "control": "確認結案",
+     "file": "apps/admin/src/features/audit/Plan.tsx"
+    },
+    {
+     "design": "退回再改善",
+     "control": "退回補正",
+     "file": "apps/admin/src/features/audit/Plan.tsx"
+    },
+    {
+     "design": "提交正式報告",
+     "control": "留存董事會報告",
+     "file": "apps/admin/src/features/audit/Plan.tsx"
+    }
+   ],
+   "gap": "四個動作都有控制項，但報告只留存在系統，沒有正式提交、收件或申報回執。缺根因、控制期間、複查方法與樣本、殘餘風險欄位。沒有展延核定，也不能從已結案缺失開關聯再發案。各筆會標示到期與處理狀態，但清單未依到期、待複查、再發、已結案分類。責任單位只有財會與客服。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "我的缺失改善、原底稿與複查歷程都要由稽核工作區讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "責任人可能沒有指派缺失，計畫也可能尚無缺失"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "改善事項載入失敗時，不可顯示成缺失已全部結案"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "改善說明與證據必填，複查須選結果並寫明依據"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "責任單位只能提交改善，複查結案限指定獨立內稽"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "提交與複查帶版本及證據雜湊，補正更新後須重讀"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "正式報告送董事會或申報後要等收件回執，送出不等於收件"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "改善證據或報告送出後回應遺失，須先核對原回執"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "措施無效時退回再改善，須列未滿足控制且不延原期限"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "缺失以複查通過結案，再發另開關聯案，沒有部分恢復"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "缺失已結案為終態，再發時開關聯缺失，不改原案"
+    }
+   }
+  },
+  {
+   "screen_id": "S21.1",
+   "name": "存取申請、權限定期複核與離職",
+   "owner_task_id": "UX5-PEOPLE",
+   "status": "partial",
+   "route": "/admin/access",
+   "ui_id": "UI-33",
+   "mode": "區塊。選人後把異動類型切到職權申請、撤除職權、職權定期複核或離職；沿革逐筆顯示核決狀態與目前是否生效。",
+   "entry": "左側「人員與權限」。申請、撤除、複核與離職由 hr_operator 提出；核准由 hr_supervisor 或 compliance_supervisor，且不得為提出人或本人；compliance_supervisor 沒有此導覽入口，只能用直接網址。platform_admin 可進入，但人員資料只看得到本人，頁尾另有開發用合成身分的角色表。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
+    "symbol": "AccessFields",
+    "text": "職務、用途、資料分類及資源"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "人員與權限"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "送核權限變更",
+     "control": "送出異動",
+     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx"
+    },
+    {
+     "design": "核定並套用",
+     "control": "核准",
+     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx"
+    },
+    {
+     "design": "立即撤銷／限制",
+     "control": "撤除職權",
+     "file": "apps/admin/src/features/people/api.ts"
+    },
+    {
+     "design": "核對實際權限",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "沒有申請、待核決、到期、離職、定期複核視圖，也沒有角色乘資料範圍的權限矩陣或變更前後差異。撤除職權仍須覆核，不能立即限制，也不列系統與會話範圍。只有沿革顯示目前是否生效，沒有核對實際權限的動作或結果。沒有外部系統撤權回執。離職後不列未交接工作與接手人。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "人員現有職權、申請沿革與目前生效狀態都要從伺服器讀"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "待核決、到期或定期複核視圖可能沒有任何申請"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "職權沿革讀取失敗時，不可標成已撤權或已生效"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "申請需目的、範圍與期限，且期限不可超過政策上限"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "本人不可核自己的權限，申請與核定限不同授權角色"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "核定時若人員版本或授權政策已變，須重看差異再送"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "核准後要等各內外部系統回報開通或撤權的實際結果"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "外部撤權未驗證時須逐系統標未知，不可標全部完成"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "職責衝突或資格不足時退回申請，縮範圍或改合格代理"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "離職撤權不恢復原帳號，未驗證系統另以結果未知呈現"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "離職或撤銷使原授權終止，須列生效時間與影響範圍"
+    }
+   }
+  },
+  {
+   "screen_id": "S21.2",
+   "name": "系統營運：整合事故、供應商與備援",
+   "owner_task_id": "UX5-OPS",
+   "status": "partial",
+   "route": "/operations/jobs",
+   "ui_id": "UI-34",
+   "mode": "工作頁預設為異常佇列，選一筆後顯示「異常詳情與安全恢復」；按「供應商風險與合約」切到供應商單案頁。備份與復原演練沒有分頁。",
+   "entry": "左側「系統與資安」只給 platform_admin，但該角色沒有異常佇列讀取權，只能切到供應商頁。簽章與交付角色由簽署頁、通路交付頁的「原筆與安全恢復」連結進入佇列；財務角色由待查退款單的「前往作業與事件查原單」進入。供應商逐案操作依伺服器授權。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx",
+    "symbol": "Inbox",
+    "text": "系統異常與安全恢復中心"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "系統與資安"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "查原事件",
+     "control": "查詢原始結果",
+     "file": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx"
+    },
+    {
+     "design": "送核安全恢復／供應商方案",
+     "control": "送審供應商方案",
+     "file": "apps/admin/src/features/recovery/VendorGovernanceWorkbench.tsx"
+    },
+    {
+     "design": "執行核准恢復／演練",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "驗證結果並結案",
+     "control": null,
+     "file": null
+    }
+   ],
+   "gap": "完全沒有備份與復原演練分頁，缺備份批次、還原目標、演練結果與差額。整合事故只能查原筆及交接人工核對，不能送核恢復方案、執行核准恢復或驗證結案。未列受影響業務範圍與依賴服務。供應商頁須手動輸入案號 UUID，沒有清單；結案只涵蓋退出查證。後端供應商來源預設未接，啟動程式也沒有設定，單案查詢會被拒。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "異常佇列、原業務物件與供應商原案各自要向伺服器讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "依業務或結果篩選後，異常佇列可能沒有符合案件"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "異常佇列或供應商服務無法連線時，不可顯示為無事故"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "供應商案號、交接原因與演練證據必填，不完整不可送核"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "事故依原業務角色分權，供應商核定須由不同人員辦理"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "查原筆與供應商送審都帶版本，合約範圍改變須重新比較"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "簽章、投遞、退款事故要等供應商回執才能決定恢復動作"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "外部結果未知時只查原操作，不可一律提供重試"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "供應商方案缺責任或退出條款時，須在來源補足再送審"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "核准恢復或重驗演練後，須並列已恢復服務與仍停止項目"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "供應商退出完成後終止取用，須列資料返還與撤權證明"
+    }
+   }
+  },
+  {
+   "screen_id": "S21.3",
+   "name": "資安事件與個資權利受理",
+   "owner_task_id": "UX5-OPS",
+   "status": "partial",
+   "route": "/operations/jobs",
+   "ui_id": "UI-34",
+   "mode": "同頁按「資安事件」或「個資請求」切換工作頁，輸入案號 UUID 查詢單案後，才顯示處理狀態與可用操作。",
+   "entry": "左側「系統與資安」需 platform_admin，再按「資安事件」。「個資請求」限 cms_operator（受理、重查、處置、回覆）、compliance_reviewer（評估送核）、compliance_supervisor（核准）；其中法遵審查員可由簽署頁的恢復連結進入，另兩者沒有導覽，只能用直接網址。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx",
+    "symbol": "modes",
+    "text": "資安事件"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "系統與資安"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "立即依權限圍堵",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "補足身份／範圍驗證",
+     "control": "重查補正資料",
+     "file": "apps/admin/src/features/recovery/PrivacyRequestsWorkbench.tsx"
+    },
+    {
+     "design": "送核處置或回覆",
+     "control": "送核處置或回覆",
+     "file": "apps/admin/src/features/recovery/PrivacyRequestsWorkbench.tsx"
+    },
+    {
+     "design": "查通知／交付結果",
+     "control": "查原操作回執",
+     "file": "apps/admin/src/features/recovery/PrivacyRequestsWorkbench.tsx"
+    }
+   ],
+   "gap": "兩個分頁都沒有待辦清單與期限來源，須手動輸入案號。資安頁的「記錄圍堵證明」只留存證明，不會限制帳號、資料或系統，因此不算立即圍堵。資安頁也不能送核處置，只能核對既有核定。個資補正只能重查來源，不能在本頁向當事人發出補正要求。個資期限尚未提供。後端資安與個資來源預設未接，啟動程式也沒有設定，單案查詢會被拒。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "資安原案、受限調查與個資原案都要依案號分次讀取"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "資安事件與個資請求待辦清單可能都沒有未結案件"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "資安或個資服務讀取失敗時，不可顯示成已完成圍堵"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "圍堵範圍、請求識別與通知操作識別碼須完整才能送出"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "調查與個資內容分別授權，無權者只看中性狀態"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "影響範圍或個資來源版本更新時，原核定須重新比較"
+    },
+    "pending": {
+     "applicable": true,
+     "reason": "通知或安全回覆送出後，要等外部送達回執"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "通知是否送達未知時只查原通知，不可重複暴露附件"
+    },
+    "returned": {
+     "applicable": true,
+     "reason": "身分未驗或回覆退回時，補正後只回原請求覆核點"
+    },
+    "recovered": {
+     "applicable": true,
+     "reason": "圍堵後修復須並列已恢復系統與仍受限的帳號或資料"
+    },
+    "terminal": {
+     "applicable": true,
+     "reason": "個資請求回覆送達後結案，須列已處理與依法保留類別"
+    }
+   }
+  },
+  {
+   "screen_id": "S21.4",
+   "name": "經營分析與可追溯成效",
+   "owner_task_id": "UX5-KPI",
+   "status": "partial",
+   "route": "/crm/funnel",
+   "ui_id": "UI-21",
+   "mode": "頁面主體「經營分析與單位服務經濟」。可填基準期間比較，按來源按鈕展開明細，按「查資料缺口」展開缺口區塊；具財務權限者另見三條服務鏈成本。sales_supervisor 與 marketing 在同頁下方另見「業務績效與篩選品質」的來源 cohort（即 S12.3）與「漏斗看板」。",
+   "entry": "左側「經營分析」。財務、研究主管、研究覆核、適合度審查、業務主管、行銷、交付、客服、稽核與平台管理角色可見；各指標與明細再依角色限制。",
+   "mode_anchor": {
+    "file": "apps/admin/src/features/analytics/AnalyticsWorkbench.tsx",
+    "symbol": "AnalyticsWorkbench",
+    "text": "經營分析與單位服務經濟"
+   },
+   "entry_anchor": {
+    "file": "apps/admin/src/shell/workbench.tsx",
+    "text": "經營分析"
+   },
+   "other_routes": [],
+   "actions": [
+    {
+     "design": "下鑽來源明細",
+     "control": "查看分層來源",
+     "file": "apps/admin/src/features/analytics/AnalyticsComparison.tsx"
+    },
+    {
+     "design": "比較同口徑群組",
+     "control": "比較同口徑群組",
+     "file": "apps/admin/src/features/analytics/AnalyticsWorkbench.tsx"
+    },
+    {
+     "design": "建立改善工作",
+     "control": null,
+     "file": null
+    },
+    {
+     "design": "查資料缺口",
+     "control": "查資料缺口",
+     "file": "apps/admin/src/features/analytics/AnalyticsDataGaps.tsx"
+    }
+   ],
+   "gap": "「提出改善」雖可開啟草稿，但正式畫面沒有傳入承接端，只顯示承接端未接通，無法建立工作。沒有客戶 cohort、服務單位經濟、研究合規成本、營運品質四種可切換的視圖，也沒有趨勢圖。相近內容分散在同頁：指派群組可依來源、方案與規則篩選，來源 cohort 與漏斗只給 sales_supervisor 與 marketing，每戶服務成本與服務鏈成本依財務權限顯示。缺預期貢獻與客戶投資結果可信度。資料缺口只列原因，不能派給資料責任人。",
+   "states": {
+    "loading": {
+     "applicable": true,
+     "reason": "指標摘要、來源明細與服務經濟分三次讀取，須各自標示"
+    },
+    "empty": {
+     "applicable": true,
+     "reason": "所選期間可能沒有來源紀錄或符合條件的指派群組"
+    },
+    "failed": {
+     "applicable": true,
+     "reason": "指標或成本帳讀取失敗時，不可補零或顯示為零獲利"
+    },
+    "invalid": {
+     "applicable": true,
+     "reason": "分析與基準期間須完整，迄日晚於起日且最長 366 天"
+    },
+    "denied": {
+     "applicable": true,
+     "reason": "彙總可見但財務與客戶明細受限，無權時不回傳紀錄"
+    },
+    "changed": {
+     "applicable": true,
+     "reason": "改善工作帶指標與來源版本，快照變更後須重新套用查詢"
+    },
+    "pending": {
+     "applicable": false,
+     "reason": "指標取自內部模組快照，改善工作也交內部模組承接"
+    },
+    "unknown": {
+     "applicable": true,
+     "reason": "改善提案回應遺失時須以原提案查回，確認不存在才新建"
+    },
+    "returned": {
+     "applicable": false,
+     "reason": "資料缺口派給責任人查明，分析結果本身沒有退回重審"
+    },
+    "recovered": {
+     "applicable": false,
+     "reason": "來源補齊後以新快照重算指標，不是把停止項目恢復"
+    },
+    "terminal": {
+     "applicable": false,
+     "reason": "分析為唯讀彙總，改善工作的關閉由承接的業務模組管理"
+    }
+   }
+  }
+ ]
+}
