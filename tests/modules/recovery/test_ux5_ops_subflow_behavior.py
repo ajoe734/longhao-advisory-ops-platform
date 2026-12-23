@@ -28,13 +28,13 @@ from longhao_platform.types import utc_now
 from modules.finance_control.ports import RefundProviderResult
 from modules.legendflow_delivery.domain import ActorContext, ForbiddenError
 from modules.legendflow_delivery.ports import FakeChannelSendPort, SendOutcome
-from modules.recovery.privacy_ports import Receipt as PrivacyReceipt, ScopeItem
-from modules.recovery.security_incident_ports import Evidence, Notice, Receipt as IncidentReceipt
+from modules.recovery.privacy_ports import Receipt as PrivacyReceipt
+from modules.recovery.security_incident_ports import Evidence, Receipt as IncidentReceipt
 from modules.recovery.vendor_ports import ExitReceipt
-from qa.test_ux_v4_recovery import _dispatch_timeout, act, get, platform
+from qa.test_ux_v4_recovery import act, get, platform
 from scripts import recovery_drill as drill
 from test_ux5_governance_composition import (
-    CHECKER, CONTRACT, INCIDENT, OWNER, PRIVACY, REVIEWER, VENDOR, Sources, auth, incident_catalog, local_state,
+    CHECKER, CONTRACT, INCIDENT, OWNER, PRIVACY, REVIEWER, VENDOR, auth, incident_catalog, local_state,
     post, privacy_catalog, proposal_config, sources, vendor_catalog,
 )
 from test_ux5_restore_drill import archive
@@ -66,17 +66,20 @@ class Refund:
         self.provider = world.service("M14", "refund_provider")
         self.key = f"synthetic-refund:{self.uid}"
         self.provider.register(self.key, "timeout")
-        path = f"/finance/refunds/{self.uid}"
-        original = self.seed.call(OPERATOR, "GET", path)
-        approved = self.seed.call(FINANCE_CHECKER, "POST", path + "/approval", {
+        self.path = f"/finance/refunds/{self.uid}"
+        original = self.seed.call(OPERATOR, "GET", self.path)
+        approved = self.seed.call(FINANCE_CHECKER, "POST", self.path + "/approval", {
             "decision": "approve", "reason_code": "synthetic_approval",
         }, etag=original.etag)
         self.amount = approved.body["approved_amount"]
         self.payment = original.body["original_payment_id"]
-        result = self.seed.call("refund-service", "POST", path + "/execution", {
+        self.execute("not_submitted")
+
+    def execute(self, last_status):
+        result = self.seed.call("refund-service", "POST", self.path + "/execution", {
             "approval_record_id": self.uid, "original_payment_id": self.payment,
-            "provider_idempotency_key": self.key, "last_provider_status": "not_submitted",
-        }, etag=approved.etag)
+            "provider_idempotency_key": self.key, "last_provider_status": last_status,
+        }, etag=self.seed.call(OPERATOR, "GET", self.path).etag)
         assert result.body["state"] == "reconciliation_required"
 
     def read(self, who=OPERATOR):
@@ -187,6 +190,8 @@ def test_c_e01_an_unavailable_result_stays_unknown_and_keeps_its_amount_blocked(
     assert current.json()["state"] == "unknown" and current.json()["domain_state"] == "reconciliation_required"
     assert current.json()["allowed_actions"] == ["query_original"]
     held()
+    # Executing the refund again looks the original up. It never submits a second payment.
+    refund.execute("timeout")
     assert refund.provider.submit_calls == [refund.key] and refund.journals() == 0
 
     refund.confirm()
@@ -424,7 +429,8 @@ class Privacy:
 
     def observe(self, operation, status=None, **fields):
         if status:
-            self.source.receipts[operation] = PrivacyReceipt(TENANT, self.uid, operation, status, uuid4(), utc_now(), **fields)
+            self.source.receipts[operation] = PrivacyReceipt(
+                TENANT, self.uid, operation, status, uuid4(), utc_now(), **fields)
         return self.desk.act(OWNER, "lookup", operation_id=str(operation))
 
     def answered(self):
