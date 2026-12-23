@@ -75,7 +75,10 @@ PostgresReportSignatureRepository(dsn, tenant_id, receipt_retention=timedelta(..
 - `request_analyst_signature` 先在預檢通過後以第一階段交易（`reserve`）寫入原 `SignatureRequest`（`provider="pending"`、`provider_transaction_id=NULL`、`redirect_url=NULL`）、將版本推進為 `signature_pending` 並寫入唯一一筆 `m07.request_analyst_signature` 稽核與 `report.signature_request_origin`，之後才呼叫 `signature_provider.create_session()`。
 - 第二階段交易（`finalize`）一次性回填供應商參考並寫入冪等收據（`202`）。
 - 若 `create_session()` 逾時或失敗，會 best-effort 標記 `manual_review_flagged_at` 並保留原請求。程序重啟後再以同鍵或新鍵送簽只會被拒絕（412 `stale_version`／409 `report_version_not_ready_to_sign`），不會再次呼叫供應商。
-- 若 `create_session()` 成功但 `finalize` 尚未提交即失敗，原預約列仍留在 PostgreSQL；重啟後查回原請求並阻止再次送簽，`SignatureExpiryReconciler` 看到 `provider_transaction_id` 為空會直接轉人工對帳且不呼叫 `provider.lookup()`。
+- 若 `create_session()` 成功但 `finalize` 尚未提交即失敗，原預約列仍留在 PostgreSQL；重啟後查回原請求並阻止再次送簽，`SignatureExpiryReconciler` 看到 `provider_transaction_id` 為空會直接轉人工對帳且不呼叫 `provider.lookup()`，稽核原因為 `provider_session_unconfirmed`。
+- 預約列的 `expires_at` 是等候供應商回應的期限（五分鐘），回填時換成供應商的到期時間。期限內 worker 不處理該列，避免把進行中的呼叫誤判為結果未知。
+- 供應商參考尚未寫入時收到 callback，回 503 `signature_session_unconfirmed`（可重試），不寫收據、不變更請求，也不重開簽署。回填後以原鍵重送即可正常結案。已轉人工對帳的請求仍回 202 `quarantined`。
+- 已轉人工對帳的請求不再佔用 worker 每輪的處理名額。
 
 ## 提升為正式 migration 前要決定的事
 
@@ -87,6 +90,8 @@ PostgresReportSignatureRepository(dsn, tenant_id, receipt_retention=timedelta(..
 ## 已知限制
 
 - 若 `create_session()` 成功但 `finalize` 提交失敗，provider 端會留下本地未收到 `provider_transaction_id` 的 session；但本地已保留預約列並阻擋重簽與自動到期對帳（須人工查證），重啟後不會重複呼叫供應商。
+- 供應商明確拒絕開立 session 時也按結果未知處理：port 沒有「確定未開立」的契約，因此保留原請求並轉人工對帳。目前沒有解除人工對帳的命令，該版本須另建新版本才能再送簽。
+- `M07Host.eligibility` 與 `report_access` 可省略。省略 `eligibility` 時只驗憑證資格，不查員工任用與利益衝突；正式宿主應提供。
 - 提交確認遺失時，服務另寫一筆 `denied` 稽核，原因是 `report_persistence_unavailable`。它表示結果未知，不代表命令沒有成立，應以原鍵查回。
 - `core.outbox` 的冪等鍵在模組內唯一，不分人員。兩位人員對不同報告用同一個鍵執行會發事件的命令時，後者回 409，須換鍵。
 - 每次呼叫載入整個租戶，有變動的寫入載入兩次，且同租戶寫入排隊。物件儲存、資格與利益衝突查詢在持鎖期間執行。容量未量測。

@@ -47,6 +47,7 @@ from modules.report_signature.ports import (
 from modules.report_signature.postgres_repository import PostgresReportSignatureRepository, _comparable
 from modules.report_signature.repository import InMemoryRepository
 from modules.report_signature.service import ReportSignatureService, _CommandReceipt
+from workers.tasks.report_signature import tasks as m07_tasks
 from workers.tasks.report_signature.consumer import M07EventConsumer
 from workers.tasks.report_signature.tasks import LocalEventBus, OutboxPublisher, SignatureExpiryReconciler
 
@@ -1566,3 +1567,97 @@ def test_two_processes_signing_concurrently_create_one_request_and_one_signature
     assert replayed is True and replay_data["receipt_id"] == winner_receipt_id
     assert (calls5, lookups5) == (0, 0)
     assert _counts(pg) == counts_signed
+
+
+# ---- Provider reference not stored yet: crash, early callback and worker polling ----
+
+
+class _DyingProvider(_Provider):
+    """The session exists at the provider, but this process dies before it can store the reference."""
+
+    def __init__(self, queue) -> None:
+        super().__init__()
+        self.queue = queue
+
+    def create_session(self, **request):
+        handle = super().create_session(**request)
+        self.queue.put(handle.provider_transaction_id)
+        self.queue.close()
+        self.queue.join_thread()
+        os._exit(9)
+
+
+def _die_after_provider_call(dsn, version, queue):
+    _Desk(dsn, provider=_DyingProvider(queue)).sign(version)
+
+
+def test_callback_after_crash_never_reopens_signing_for_a_second_session(pg):
+    version = _Desk(pg.dsn).frozen("crash")
+    spawn = multiprocessing.get_context("spawn")
+    queue = spawn.Queue()
+    process = spawn.Process(target=_die_after_provider_call, args=(pg.dsn, version, queue))
+    process.start()
+    reference = queue.get(timeout=30)
+    process.join(timeout=15)
+    assert process.exitcode == 9
+
+    restarted = _Desk(pg.dsn, offset=60)
+    (original,) = restarted.repository.snapshot().signature_requests.values()
+    assert (original.status, original.provider_transaction_id, original.manual_review_flagged_at) == ("pending", None, None)
+    before = _counts(pg)
+    session = {"id": original.id, "provider_session_ref": reference}
+    with pytest.raises(DependencyUnavailableError) as unknown:
+        restarted.callback(session, version, "crash-callback")
+    assert (unknown.value.code, unknown.value.retryable) == ("signature_session_unconfirmed", True)
+    with pytest.raises(ConflictError):
+        restarted.sign(version, "sign-after-crash", expected=5)
+    state = restarted.repository.snapshot()
+    assert state.signature_requests == {(TENANT, original.id): original}
+    assert state.versions[TENANT, version["id"]].status == "signature_pending"
+    assert restarted.provider.opened == [] and _counts(pg) == before
+
+    # The abandoned reservation ends in manual reconciliation; the callback cannot close it afterwards.
+    worker = SignatureExpiryReconciler(_repository(pg.dsn), restarted.provider, tenant_id=TENANT)
+    assert worker.run_once("worker-1").manual_review == 1
+    assert pg.db.execute(
+        "SELECT redacted_changes->>'reason_code' FROM core.audit_event "
+        "WHERE action='m07.signature_reconciliation.manual_review_required'").fetchall() == [("provider_session_unconfirmed",)]
+    assert restarted.callback(session, version, "crash-callback").data["status"] == "quarantined"
+    assert _counts(pg)["report.signature"] == 0
+
+
+def test_callback_and_worker_during_the_provider_call_do_not_lose_the_signature(pg, monkeypatch):
+    version = _Desk(pg.dsn).frozen("inflight")
+    observed = {}
+
+    class Inflight(_Provider):
+        def create_session(self, **request):
+            handle = super().create_session(**request)
+            other = _Desk(pg.dsn, offset=30)
+            (reserved,) = other.repository.snapshot().signature_requests.values()
+            monkeypatch.setattr(m07_tasks, "utc_now", other.clock)
+            observed["worker"] = SignatureExpiryReconciler(other.repository, other.provider, tenant_id=TENANT).run_once("worker-1")
+            with pytest.raises(DependencyUnavailableError) as early:
+                other.callback({"id": reserved.id, "provider_session_ref": handle.provider_transaction_id}, version, "early-callback")
+            observed["callback"] = early.value.code
+            return handle
+
+    desk = _Desk(pg.dsn, provider=Inflight())
+    session = desk.sign(version).data
+    assert observed["callback"] == "signature_session_unconfirmed"
+    assert (observed["worker"].manual_review, observed["worker"].expired) == (0, 0)
+    redelivered = _Desk(pg.dsn, offset=60)
+    assert redelivered.callback(session, version, "early-callback").data["status"] == "accepted"
+    counts = _counts(pg)
+    assert (counts["report.signature_request"], counts["report.signature"], len(desk.provider.opened)) == (1, 1, 1)
+
+
+def test_parked_requests_do_not_starve_later_expiries(pg):
+    parked = _Desk(pg.dsn, provider=_TimeoutCreateProvider())
+    with pytest.raises(DependencyUnavailableError):
+        parked.sign(parked.frozen("parked"), "parked-sign")
+    later = _Desk(pg.dsn, offset=60, provider=_Provider(ttl=timedelta(seconds=-1)))
+    session = later.sign(later.frozen("later"), "later-sign").data
+    result = SignatureExpiryReconciler(_repository(pg.dsn), later.provider, tenant_id=TENANT).run_once("worker-1", limit=1)
+    assert (result.expired, result.manual_review) == (1, 0)
+    assert _repository(pg.dsn).snapshot().signature_requests[TENANT, session["id"]].status == "expired"

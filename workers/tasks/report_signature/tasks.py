@@ -254,6 +254,7 @@ class SignatureExpiryReconciler:
                 key for key, request in state.signature_requests.items()
                 if (target_tenant is None or key[0] == target_tenant)
                 and request.status == "pending" and request.expires_at <= now
+                and request.manual_review_flagged_at is None
             ][:limit]
             return candidates
 
@@ -268,7 +269,7 @@ class SignatureExpiryReconciler:
             if not request.provider_transaction_id:
                 # The provider call never returned a session ref (timeout or crash);
                 # never call provider.lookup(None) or auto-expire into a blind re-sign.
-                self._flag_manual_review(tenant_id, request_id, worker_id)
+                self._flag_manual_review(tenant_id, request_id, worker_id, "provider_session_unconfirmed")
                 manual += 1
                 continue
             try:
@@ -280,7 +281,7 @@ class SignatureExpiryReconciler:
                 skipped += 1
                 continue
             if lookup not in {"pending", "not_found"}:
-                self._flag_manual_review(tenant_id, request_id, worker_id)
+                self._flag_manual_review(tenant_id, request_id, worker_id, "provider_reports_non_pending_after_expiry")
                 manual += 1
                 continue
             self._expire(tenant_id, request_id, worker_id)
@@ -305,7 +306,7 @@ class SignatureExpiryReconciler:
 
         self.repository.atomic(transition)
 
-    def _flag_manual_review(self, tenant_id: str, request_id: str, worker_id: str) -> None:
+    def _flag_manual_review(self, tenant_id: str, request_id: str, worker_id: str, reason_code: str) -> None:
         now = utc_now()
 
         def transition(state: StoreState) -> None:
@@ -321,7 +322,7 @@ class SignatureExpiryReconciler:
                     action="m07.signature_reconciliation.manual_review_required",
                     aggregate_type="signature_request", aggregate_id=request.id, aggregate_version=request.version,
                     correlation_id=new_id(), result="requires_manual_reconciliation",
-                    reason_code="provider_reports_non_pending_after_expiry",
+                    reason_code=reason_code,
                 )
             )
 

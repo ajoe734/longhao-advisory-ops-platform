@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Callable
 
@@ -45,6 +45,9 @@ from .ports import (
 from .repository import InMemoryRepository, StoreState
 
 
+# How long a reserved request may wait for its provider session before the expiry
+# worker treats the outcome as unknown.
+_PROVIDER_CALL_WINDOW = timedelta(minutes=5)
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _SHA_RE = re.compile(r"^[a-f0-9]{64}$")
 _INSTRUMENT_TYPES = {"equity", "etf", "fund", "bond", "other_approved"}
@@ -670,7 +673,7 @@ class ReportSignatureService:
                 id=new_id(), tenant_id=context.tenant_id, report_version_id=report_version_id, signer_id=context.actor_id,
                 credential_id=credential_id, bundle_sha256=bundle_manifest_sha256, provider="pending",
                 provider_transaction_id=None, redirect_url=None,  # type: ignore[arg-type]
-                requested_at=now, expires_at=now, created_at=now, updated_at=now,
+                requested_at=now, expires_at=now + _PROVIDER_CALL_WINDOW, created_at=now, updated_at=now,
             )
             state.signature_requests[(context.tenant_id, request.id)] = request
             version.status = "signature_pending"
@@ -814,6 +817,13 @@ class ReportSignatureService:
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": wire_time(now), "correlation_id": correlation_id}
                 self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id, request.version, correlation_id, "rejected", "signature_request_pending_manual_review")
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
+
+            if request.provider_transaction_id is None:
+                # The provider call is still running or its process died, so there is no stored
+                # session to compare with. Reopening here would allow a second session; without
+                # a receipt the provider can redeliver once the outcome is recorded.
+                raise DependencyUnavailableError(
+                    "the signing request has no confirmed provider session yet", code="signature_session_unconfirmed")
 
             def quarantine(reason_code: str) -> _Outcome:
                 self._reopen_for_retry(request, version, now)
