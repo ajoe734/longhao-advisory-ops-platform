@@ -3,8 +3,8 @@
 - 母卡：[UX5-CATALOG](../../../project/ux-v5-workpackets/UX5-CATALOG.md)（原交付、差異表、畫面證據及兩項驗收鍵全部保留）
 - 接回位置：`PortfolioCatalogService.confirm_resume_risk`、`PortfolioCatalogService.resume`（[service.py](../../../apps/api/src/modules/catalog/service.py)）與 `evaluate_resume_command`、`restored_state_for_paused`（[resume_readiness.py](../../../apps/api/src/modules/catalog/resume_readiness.py)）；待 `UX5-FOUNDATION-DEV-2` 釋出 screens 後由母卡接回 S02.1 與 S02.2。
 - 契約提案：[resume-command-contract.md](../../../database/proposals/ux-v5/catalog/resume-command-contract.md)
-- Owner / Reviewer：`Antigravity2` / `Claude2`
-- 分支：`antigravity2/ux5-catalog-dev-12`（基準 `origin/dev@15bf3d69547b0d04b290e814fb66cfdfb431e126`，已確認包含 `15bf3d69`）
+- Owner / Reviewer：`Claude`（自 `Antigravity2` 接手）/ `Claude2`
+- 分支：`claude/ux5-catalog-dev-12`，自 `antigravity2/ux5-catalog-dev-12` 的 `8e844fc791020147203083a9a20a9089ffbbda6a` 快轉續作，原四筆提交未改寫（基準 `origin/dev@15bf3d69547b0d04b290e814fb66cfdfb431e126`，已確認包含 `15bf3d69`）
 
 ## 一、缺口核對與可重現失敗案例
 
@@ -74,10 +74,38 @@ PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -q tests/modules/catalog qa/test_
 
 > 註：開發過程中首次執行 54 案時有 11 案因測試替身 `SyntheticLinks` 每次呼叫都以推進後的 `clock.now` 重算 `observed_at`／`valid_until`，導致 `preview_sha256` 與查詢時不一致而拋出 `StaleVersionError`（證明 `service_impact_sha256` 確實偵測到關聯窗口變動）；將替身改為固定快照窗口後 54 案全通。
 
-## 四、未驗項目與外部限制
+## 四、接手複核（Claude）
+
+第一至三節是原作者在 `c03dff60` 的紀錄。接手後逐檔複核，在 `8e844fc7` 的產品碼上重現四項缺陷，失敗案例提交於 `51649153f1406712746198b3b9c6c7b3395037b2`，修正提交於 `72dd2d4b14e61bcf6b5b5f4cd9e319bafc1d11ad`。
+
+| 缺陷 | 舊版結果 | 修正 | 案例 |
+| --- | --- | --- | --- |
+| `confirm_resume_risk` 對已登錄的 `portfolio.catalog_research_verified` 1.0.0 多送 `pause_review_id`，違反封閉的 payload 結構 | `Additional properties are not allowed` | 移除該欄位，事件符合登錄結構 | `test_confirm_resume_risk_event_matches_the_registered_schema` |
+| 已核准版本選擇 `new_subscriptions="keep_paused"` 仍恢復為 `approved` 並重新對客公開 | 未拒絕 | 以 `catalog_resume_scope_unsupported` 拒絕，維持 `paused` | `test_approved_listing_cannot_be_published_with_new_subscriptions_kept_paused` |
+| `resume_scope` 欄位為陣列或物件時拋出 `TypeError` | 4 案失敗 | 回 `ValidationError` | `test_malformed_resume_scope_is_a_validation_error`（8 案） |
+| 已列入排除名單的待簽申辦同時出現在 `deferred_application_refs`，且標為不在關聯內 | `False is True` | 只列一次，並標為在關聯內 | `test_excluded_pending_application_is_not_also_deferred` |
+
+`confirm_resume_risk` 原本複製了一份 DEV-11 的隔離與新修訂判讀，現改為直接讀 `project_resume_readiness` 的結果，行為不變。
+
+另補原本缺少的驗證：`confirm_resume_risk` 的版本、冪等重送與異內容衝突；兩個命令在稽核、事件、回應各步驟寫入後才失敗的回滾（6 案）；恢復成立時仍未滿足的 DEV-11 條件清單；PostgreSQL 現況。
+
+PostgreSQL 現況以正式 migration、提案 schema 與 `PostgresCatalogRepository` 執行：`confirm_resume_risk` 以 `catalog_state_not_storable` 拒絕，`resume` 以 `catalog_persistence_rejected` 拒絕，六張表的列數都不變。**因此兩個命令目前在 PostgreSQL 上不能成功**，須先套用契約第六節。另以未提交的探測，在拋棄式資料庫放寬 CHECK 並放寬收據讀取條件，確認、恢復與兩者的重送全程可行。探測只供整合參考，不是驗收證據。
+
+| 命令（`PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -q ...`） | 版本 | 結果 |
+| --- | --- | --- |
+| `tests/modules/catalog/test_ux5_resume_command.py` | `51649153`（舊產品碼） | 7 failed, 67 passed, 0 skipped |
+| 同上 | `72dd2d4b` | 74 passed, 0 failed, 0 skipped |
+| `tests/modules/catalog qa/test_ux_v4_catalog.py` | `72dd2d4b` | 242 passed, 0 failed, 0 skipped，exit 0 |
+| 四支驗證腳本（同第三節） | `72dd2d4b` 加契約文件修改 | 全部 exit 0 |
+
+第一節的原始失敗案例未由接手者重跑，只核對 `02917b92` 的 `apps/` 與基準相同，且 `service.py` 沒有這兩個命令。
+
+請獨審與母卡判定：DEV-11 的 `product_review` 在本命令不阻擋恢復，原因與替代做法見契約第三節的十項條件表。來源恢復、新鮮度與展示權利只檢查有引用值，不驗證引用內容。
+
+## 五、未驗項目與外部限制
 
 - **寫入範圍界線**：本子卡未改 `http.py`、OpenAPI、事件登錄、`postgres_repository.py`、SQL migration、`config/rbac-matrix.csv` 或 `apps/admin/` screens/tests；差異需求集中於 [resume-command-contract.md](../../../database/proposals/ux-v5/catalog/resume-command-contract.md)。
 - **模擬範圍**：所有資料、身分、快照與 `ServiceLinkPort` 皆為合成替身；不代表外部 Pantheon 或正式契約模組驗收通過。
-- **PostgreSQL 持久化**：既有 DEV-9/10/11 PostgreSQL 案例沿用現有 schema；新 `action="resume"` 與 `confirm_resume_risk:`／`resume_portfolio_catalog:` 收據前綴待 steward 更新 `database/proposals/M05/002_portfolio_catalog.sql` 與 `postgres_repository.py`。
+- **PostgreSQL 持久化**：目前行為見第四節；新 `action="resume"` 與 `confirm_resume_risk:`／`resume_portfolio_catalog:` 收據前綴待 steward 更新 `database/proposals/M05/002_portfolio_catalog.sql` 與 `postgres_repository.py`。
 - **母卡保留項目**：`UX5-CATALOG` 的差異表、S02.1／S02.2 畫面證據、`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 均保留待母卡整合（並待 `UX5-FOUNDATION-DEV-2` 釋出 screens）。
 - **待審／待 CI**：本候選交 `Claude2` 獨審與同版 hosted CI。

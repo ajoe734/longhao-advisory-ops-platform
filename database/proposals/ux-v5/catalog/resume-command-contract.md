@@ -68,9 +68,27 @@
 | `service_impact_sha256` | 提交當下重算一致的服務影響摘要 |
 | `resume_scope` | `{ new_subscriptions, existing_services, replay_stale_signals: false }` |
 | `resumed_service_refs` | 已核准恢復的有效服務引用（已排序） |
-| `non_resumable_services` | `[{ service_ref, reason, resumable: false, in_service_impact }]` |
-| `deferred_application_refs` | 維持待個別處理的待簽申辦引用 |
+| `non_resumable_services` | `[{ service_ref, reason, resumable: false, in_service_impact }]`。`in_service_impact` 表示該引用在已核對的有效服務或待簽申辦內 |
+| `deferred_application_refs` | 維持待個別處理的待簽申辦引用，不含已列入排除名單者 |
 | `replay_stale_signals` | 固定 `false`（不補發暫停期間過時訊號） |
+
+### DEV-11 十項條件在本命令中的處理
+
+來源不變時，部分條件依 DEV-11 的判讀不可能滿足。下表列出命令如何處理，供獨審與母卡核定。以引用值處理的項目，程式只檢查有值，**不驗證引用內容**。
+
+| 條件 | 命令的處理 |
+| --- | --- |
+| `pause_release` | 須指明現行 `pause_review_id`，由恢復審查本身留下解除紀錄 |
+| `current_approval` | 有較新修訂或隔離即拒絕。從未核准者只能回到暫停前的待審狀態 |
+| `source_recovery` | 未滿足即拒絕。`no_source_after_pause` 須附 `source_recovery_evidence_ref` |
+| `risk_level` | 等級改變或來源遭隔離即拒絕。暫停後沒有新來源時，以研究主管的確認為準 |
+| `research_review` | 必須滿足，且與 `research_review_id` 相同 |
+| `compliance_review` | 由執行恢復的法遵角色承擔，不另要求一筆複核 |
+| `product_review` | **不阻擋**。原稿步驟 4 寫「研究／產品主管」，現行 RBAC 沒有產品主管，本卡也未提供暫停期間的產品複核。若核定須由產品確認，須增加對應的確認動作並在此拒絕 |
+| `service_links` | 必須滿足，並與 `service_impact_sha256` 相同 |
+| `data_freshness`、`display_rights` | 須附政策決定引用。新鮮度另須附尚未到期的截止時間 |
+
+`preview_sha256` 含關聯證據的 `observed_at` 與 `valid_until`。正式關聯來源在同一有效窗內須回傳相同的證據時間，否則每次恢復都會得到 412。
 
 ## 四、錯誤碼總表
 
@@ -84,6 +102,7 @@
 | 409 | `ConflictError` / `catalog_source_version_stale` | `confirm_resume_risk` 遭遇較新可用來源修訂 |
 | 409 | `ConflictError` / `catalog_resume_conditions_unmet` | DEV-11 條件或 `evaluate_resume_command` 未滿足（含 `pause_release`、`current_approval`、`source_recovery`、`risk_level`、`research_review`、`service_links`、`data_freshness`、`display_rights`） |
 | 409 | `ConflictError` / `catalog_unapproved_scope_forbidden` | 未曾核准版本嘗試開放 `new_subscriptions="resume"` 或 `existing_services="resume_verified"` |
+| 409 | `ConflictError` / `catalog_resume_scope_unsupported` | 已核准版本選擇 `new_subscriptions="keep_paused"`。恢復為 `approved` 就會重新對客公開，目前沒有欄位能保存「上架但不收新訂閱」，因此拒絕，不回報做不到的範圍 |
 | 409 | `ConflictError` / `catalog_resume_scope_invalid` | `resumed_service_refs` 含不在已核對有效服務集合內的引用（如他模型、已終止或未知服務） |
 | 409 | `ConflictError` / `catalog_resume_scope_incomplete` | `existing_services="resume_verified"` 但尚有有效服務未列入恢復或排除名單 |
 | 409 | `ConflictError` / `idempotency_payload_mismatch` | 同 `Idempotency-Key` 但請求內容／版本／綁定雜湊不同 |
@@ -112,7 +131,9 @@ Payload 欄位（**不含任何會員 PII**）：
 | M03 適合度 | 依 W03 決定是否重評 | 不得僅因恢復就建立全員工單 |
 | M08 發布／M09 交付 | 僅處理恢復後的新內容 | `replay_stale_signals=false`，不得補發暫停期間過時訊號 |
 
-`confirm_resume_risk` 則沿用既有事件名 `portfolio.catalog_research_verified`，並於 payload 附加 `pause_review_id`（事件 steward 須核對舊消費者是否允許新增欄位或需升版）。
+`non_resumable_services` 中 `in_service_impact=false` 的引用不在已核對的關聯清單內，只是請求人的申報。消費者不得據此終止或變更任何服務。
+
+`confirm_resume_risk` 沿用已登錄的 `portfolio.catalog_research_verified` 1.0.0，payload 與登錄結構完全相同，`listing_state` 為 `paused`，不需升版。
 
 ## 六、後續整合須變更的共用檔
 
@@ -120,8 +141,9 @@ Payload 欄位（**不含任何會員 PII**）：
 | --- | --- |
 | `apps/api/src/modules/catalog/http.py` | 註冊 `confirm_portfolio_catalog_resume_risk` 與 `resume_portfolio_catalog` 路由、`If-Match`／`Idempotency-Key`／`Cache-Control: no-store` 與 `Idempotency-Replayed` 標頭 |
 | `api/build_contracts.py`、`api/openapi.yaml`、`docs/09-api-events.md` | 新增兩支端點契約、回應 schema、`resume` 列舉值與 `portfolio.catalog_resumed` 事件（採明確版本相容策略） |
-| `database/proposals/M05/002_portfolio_catalog.sql` | `catalog.portfolio_listing_review.action` 的 `CHECK` 約束增加 `'resume'`（目前只允許五種既有動作，PostgreSQL 儲存層在尚未更新前會拒收 `'resume'`） |
-| `apps/api/src/modules/catalog/postgres_repository.py` | `_load()` 的 `core.idempotency_record` 查詢條件除 `_INGEST` 與 `_REVIEW_PREFIX` 外，須納入 `confirm_resume_risk:` 與 `resume_portfolio_catalog:` 前綴以還原收據 |
+| `database/proposals/M05/002_portfolio_catalog.sql` | `catalog.portfolio_listing_review.action` 的 `CHECK` 約束增加 `'resume'`（目前只允許五種既有動作。更新前，`resume` 在 PostgreSQL 會以 `catalog_persistence_rejected` 拒絕並全部回滾） |
+| `apps/api/src/modules/catalog/postgres_repository.py` | `_load()` 的 `core.idempotency_record` 查詢條件除 `_INGEST` 與 `_REVIEW_PREFIX` 外，須納入 `confirm_resume_risk:` 與 `resume_portfolio_catalog:` 前綴以還原收據。更新前，`confirm_resume_risk` 在 PostgreSQL 會因收據讀不回而以 `catalog_state_not_storable` 拒絕並全部回滾 |
+| 部分恢復的狀態欄位 | 若要支援「恢復既有服務但不收新訂閱」，須新增可保存的限制欄位，並由對客目錄與訂閱入口讀取 |
 | `apps/api/src/modules/catalog/service.py`（`_allowed_actions`） | 本子卡刻意維持 `paused` 狀態回傳 `allowed_actions: []` 以保持既有測試與未更新前端相容；待前端 S02.1／S02.2 接線時再決定是否開放 |
 | `config/rbac-matrix.csv` 與 `docs/18-decision-register.md` | 正式核定 `catalog:service_impact:read` 發放對象、新鮮度期限 TTL、展示權利依據，以及是否須加入「產品主管」角色或異人雙核限制 |
 | `apps/admin/src/features/catalog/*`（S02.1／S02.2） | 待 `UX5-FOUNDATION-DEV-2` 釋出 screens 後接線，並將 `non_resumable_services` 與恢復條件清楚呈現給審查人 |
