@@ -5,8 +5,10 @@
 ## 版本
 
 - 基準：`d15660944377d3404edb2dbf25505da8796eadf8`（origin/dev，已確認含 `9e32f42a` 與 `4c9b3186`）。
-- 程式與測試：`93f80ed5bc5af05876c13219bb8c2298bd56c3ad`。
-- 候選：上述提交之後只新增本文件的提交。文件無法寫入自己的 SHA，完整候選 SHA 以 PR head 與 handoff 紀錄為準。
+- 程式與 DOM 測試：`93f80ed5bc5af05876c13219bb8c2298bd56c3ad`，之後未再修改。
+- 同步 dev：`a418f5e54de44b2a0153dbfc7564b2f3800d5c4b`，以一般合併帶入 #479、#480，兩者只新增其他模組的測試與說明文件。
+- pytest 檔：`9dc9d9ecf8bd741372e4a75491174fa03286d60e`，下列本機結果都在這個內容上執行。
+- 候選：上述提交之後只修改本文件的提交。文件無法寫入自己的 SHA，完整候選 SHA 以 PR head 與 handoff 紀錄為準。
 
 ## F1 的修正
 
@@ -51,17 +53,24 @@
 
 基準版 13 案為 12 失敗、1 通過。修正版 13 案全數通過，零略過。
 
+[test_ux5_assignment_focus.py](test_ux5_assignment_focus.py) 讓 CI 的「Module test suites」也執行同一組案例。它逐案核對三個操作在接手與轉派後都通過，並要求零失敗、零略過。
+
 ### 重現命令
 
 在儲存庫根目錄執行，須先 `npm install --prefix apps/admin`：
 
 ```bash
 npm run build --prefix apps/admin
+python -m pytest -q -p no:cacheprovider tests/modules/shell/
 node --test --test-reporter=tap tests/modules/shell/ux5-assignment-focus.test.mjs
+node --test --test-reporter=tap apps/admin/tests/workbench-assignment.test.mjs
+node --test --test-reporter=tap apps/admin/tests/workbench-return-focus.mjs
+node --test --test-reporter=tap apps/admin/tests/foundation.test.mjs
+python -m pytest -q -p no:cacheprovider qa/test_ux_v5_foundation.py qa/test_ux_v5_workbench_assignment.py qa/test_ui_registry.py
 
 # 基準版重現，請在乾淨副本執行
 git checkout d15660944377d3404edb2dbf25505da8796eadf8 -- apps/admin/src/shell/assignment.tsx
-node --test --test-reporter=tap tests/modules/shell/ux5-assignment-focus.test.mjs
+python -m pytest -q -p no:cacheprovider tests/modules/shell/
 ```
 
 ### 本機結果（Node 22.23.5，Python 3.12）
@@ -69,6 +78,7 @@ node --test --test-reporter=tap tests/modules/shell/ux5-assignment-focus.test.mj
 | 項目 | 結果 |
 |---|---|
 | `npm run build --prefix apps/admin` | 退出 0 |
+| `pytest tests/modules/shell/` | 修正版 1 過、退出 0。基準版 1 敗、退出 1，內含 12 案敗、1 案過 |
 | `ux5-assignment-focus.test.mjs` | 13 過、0 敗、0 略過 |
 | `workbench-assignment.test.mjs` | 30 過、0 敗、0 略過 |
 | `workbench-return-focus.mjs` | 10 過、0 敗、0 略過 |
@@ -77,30 +87,13 @@ node --test --test-reporter=tap tests/modules/shell/ux5-assignment-focus.test.mj
 
 未驗：真實瀏覽器、螢幕報讀與焦點框像素。本機不可啟動瀏覽器，由原卡在 Windows Chrome、Edge 三種寬度重驗。
 
-## 需要 Supervisor 補的範圍
+## CI
 
-### 1. CI 會因新目錄沒有 pytest 測試而失敗
+`147b23c5` 的 `contracts-and-documentation` 在「Module test suites」中止：`tests/modules/shell/` 當時沒有 pytest 測試，pytest 退出 5。之後的宿主檢查、build、公開儲存庫檢查、工作樹計畫、空白檢查都沒有執行。加入 pytest 檔後不需改 `ci.yml`。
 
-`tests/modules/shell/` 是新目錄。`.github/workflows/ci.yml` 的「Module test suites」會對每個 `tests/modules/*/` 執行 pytest，收集不到測試時退出 5，整個工作失敗。其他模組目錄都有 Python 測試，所以先前沒發生。
+舊 SHA 的結果不沿用。候選的 CI 結果無法寫入候選自己的文件，請看 PR #481 head 的檢查與 handoff 紀錄。
 
-- 重現：`python -m pytest -q -p no:cacheprovider tests/modules/shell/; echo $?`，得到 `no tests ran` 與 5。
-- 建議：在 `write_scopes` 加入 `tests/modules/shell/test_ux5_assignment_focus.py`，內容如下，不需改 `ci.yml`。已在臨時副本實測：修正版 1 過、退出 0。
-
-```python
-"""Run the assignment focus DOM cases in the per-module pytest job too."""
-import re
-import subprocess
-from pathlib import Path
-
-
-def test_assignment_focus_dom_cases():
-    script = Path(__file__).with_name("ux5-assignment-focus.test.mjs")
-    run = subprocess.run(["node", "--test", "--test-reporter=tap", str(script)], capture_output=True, text=True, timeout=300)
-    assert run.returncode == 0, run.stdout + run.stderr
-    assert re.search(r"^# pass [1-9]\d*$", run.stdout, re.M) and re.search(r"^# skipped 0$", run.stdout, re.M), run.stdout
-```
-
-### 2. F2 逐項判讀：對照表資料過時，不是程式缺口
+## F2 逐項判讀：對照表資料過時，不是程式缺口
 
 | 報告所列 | 判讀 | 依據 |
 |---|---|---|
@@ -109,7 +102,7 @@ def test_assignment_focus_dom_cases():
 | `code_sha` 早於 #454 | 對照表過時 | 表格描述 `ea499d74`，在該版本是正確的 |
 | 既有測試不會失敗 | 測試的既定設計，不是缺陷 | `test_mode_rows_quote_code_mounted_at_the_recorded_revision` 刻意只核對表格記錄的版本 |
 
-本卡三個檔案內無法修正，需要的範圍是 `project/ux-v5-evidence/UX5-FOUNDATION/screen-modes.json` 與同目錄的 `screen-modes.md`。
+本卡不修改對照表，留待接回原卡 UX5-FOUNDATION 處理。需要修改的是 `project/ux-v5-evidence/UX5-FOUNDATION/screen-modes.json` 與同目錄的 `screen-modes.md`。
 
 重現：
 
@@ -130,4 +123,4 @@ python3 -c "import json;d=json.load(open('project/ux-v5-evidence/UX5-FOUNDATION/
 
 ## 接回原卡
 
-合併後由原卡以包含本修正的新 dev SHA，重驗 F1、F2 與 Windows Chrome、Edge 三種寬度，再交 Antigravity2 複審。F3 由原卡 reviewer 判斷，本卡未處理。
+合併後由原卡依上節更新對照表，再以包含本修正的新 dev SHA，重驗 F1、F2 與 Windows Chrome、Edge 三種寬度，再交 Antigravity2 複審。F3 由原卡 reviewer 判斷，本卡未處理。
