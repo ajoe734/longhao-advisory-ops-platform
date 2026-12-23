@@ -11,11 +11,12 @@ DEV-12 的 `test_failed_audit_or_outbox_write_rolls_everything_back` 在 COMMIT 
 | 失敗情境 | DEV-12 | 本卡新增 |
 | --- | --- | --- |
 | inbox（`review.event_receipt`）寫入失敗 | 無 | 建立案件、標記過期、延後事件補套用，共三種事件 |
+| 事件的稽核寫入失敗，inbox 須一併回滾 | 無 | 同上三種事件 |
 | 冪等收據寫入失敗 | 無 | `core.idempotency_record` 與 `review.command_response` 各測四個命令 |
-| COMMIT 時資料庫拒絕 | 請求退修、接收結果 | 三種事件，以及派案、開啟對話 |
-| COMMIT 時連線中斷 | 無 | 三種事件與四個命令 |
+| COMMIT 時資料庫拒絕 | 請求退修、接收結果 | 三種事件（inbox 與稽核各測一次），以及派案、開啟對話 |
+| COMMIT 時連線中斷 | 無 | 三種事件（inbox 與稽核各測一次）與四個命令 |
 
-案例在 [test_ux5_review_postgres_store.py](test_ux5_review_postgres_store.py)，共 7 案。每一步都重建 repository 與服務，並依序確認：
+案例在 [test_ux5_review_postgres_store.py](test_ux5_review_postgres_store.py)，共 10 案：事件 6 案、命令 4 案。每一步都重建 repository 與服務，並依序確認：
 
 1. 失敗確實發生在指定的表。計數用的 sequence 不隨交易回滾，驅動層的錯誤類型也須相符。
 2. 重建後讀回的整份狀態與失敗前相同。另以管理連線逐列比對 M06 可寫的全部 13 張表，不經 RLS 與 repository。
@@ -39,7 +40,7 @@ DEV-12 的 `test_failed_audit_or_outbox_write_rolls_everything_back` 在 COMMIT 
 | --- | --- |
 | 重建後讀回案件、候選投影、對話、退修要求與結果，原稿及舊版本不變 | `test_restart_readback_replays_original_receipt_and_etag`、`test_rework_supersede_and_draft_records_survive_restart`、`test_database_refuses_to_rewrite_review_evidence` |
 | 同鍵只寫一次，同鍵異內容遭拒，nonce 重啟後仍阻擋重放 | `test_restart_readback_replays_original_receipt_and_etag`、`test_reused_key_with_other_content_conflicts_after_restart`、`test_webhook_nonce_replay_is_rejected_after_restart` |
-| 案件、稽核、outbox、inbox 與收據同一交易提交，失敗全部回滾 | `test_failed_audit_or_outbox_write_rolls_everything_back`；本卡的 `test_failed_inbox_write_or_commit_leaves_no_trace_of_the_event` 與 `test_failed_receipt_write_or_commit_leaves_no_trace_of_the_command` |
+| 案件、稽核、outbox、inbox 與收據同一交易提交，失敗全部回滾 | `test_failed_audit_or_outbox_write_rolls_everything_back`；本卡的 `test_failed_inbox_or_audit_write_leaves_no_trace_of_the_event` 與 `test_failed_receipt_write_or_commit_leaves_no_trace_of_the_command` |
 | 並行更新同一案件版本只有一筆成功 | `test_parallel_commands_with_different_keys_admit_one_version`：一筆得到 ETag `"2"`，另一筆得到 `stale_version` |
 | 強制 RLS 下無法讀寫其他租戶資料 | `test_cross_tenant_access_is_refused_by_service_repository_and_rls`、`test_new_tables_force_rls_with_least_privilege`、`test_same_flow_in_two_tenants_stays_separate` |
 | PostgreSQL 專測零略過，既有測試通過 | 見「執行結果」 |
@@ -56,21 +57,38 @@ python3 -m pytest -q -ra tests/modules/agora_review
 | 範圍 | 通過 | 失敗 | 略過 |
 | --- | ---: | ---: | ---: |
 | 起點，未加本卡案例 | 110 | 0 | 0 |
-| 加入本卡 7 案 | 117 | 0 | 0 |
+| 加入本卡 10 案 | 120 | 0 | 0 |
 
 缺少 PostgreSQL 工具時，案例會以錯誤結束，不會略過。
 
 ### 測試有效性
 
-在暫存副本把指定資料移到另一筆交易，再分別執行兩個測試檔。未改動的對照組為 7 與 58 案全部通過。
+在暫存副本把指定資料改由另一條連線、另一筆交易提交，再分別執行兩個測試檔。提交順序會影響結果，所以分開測：
 
-| 拆出原交易的資料 | 本卡失敗案例 | DEV-12 失敗案例 |
+- **先提交**：另一筆交易在主交易提交之前就已提交。主交易之後失敗，這些資料會殘留。
+- **後提交**：主交易提交之後才寫入。這筆寫入失敗時，主交易的資料已經成立。
+
+未改動的對照組為 10 與 58 案全部通過。下表是各檔失敗的案數。
+
+| 拆出原交易的資料 | 順序 | 本卡（10 案） | DEV-12（58 案） |
+| --- | --- | --- | --- |
+| inbox | 先提交 | 3：稽核故障的事件案例 | 0 |
+| inbox | 後提交 | 3：inbox 故障的事件案例 | 1：並行首次寫入 |
+| 冪等收據 | 先提交 | 0 | 3：回滾 2 案、上游列缺少 1 案 |
+| 冪等收據 | 後提交 | 4：全部命令案例 | 3：並行 2 案、無法保存的狀態 1 案 |
+| 稽核 | 先提交 | 4：inbox 與命令收據在 COMMIT 失敗或斷線的案例 | 1：回滾（outbox 故障） |
+| 稽核 | 後提交 | 3：稽核故障的事件案例 | 1：回滾（稽核故障） |
+
+六種突變都至少有一個測試檔失敗。冪等收據先提交時，本卡沒有案例失敗，由 DEV-12 的 `test_failed_audit_or_outbox_write_rolls_everything_back` 兩案抓到。
+
+## 退修紀錄
+
+候選 `5723de39ab0b0120e4e19a28693e93244e9e2721` 由 Claude2 獨審退修，產品碼沒有發現缺陷。
+
+| 項目 | 修改 | 舊候選 → 修正後 |
 | --- | --- | --- |
-| inbox | 3（全部事件案例） | 2 |
-| 冪等收據 | 4（全部命令案例） | 2 |
-| 稽核 | 4（全部 COMMIT 案例） | 1 |
-
-DEV-12 在前兩列失敗的是並行首次寫入與無法保存狀態的案例，不是回滾案例。稽核在其他列之後才寫入，所以本卡的寫入失敗案例不會因拆出稽核而失敗，這是預期結果。
+| F1：只測了 inbox 自己失敗，沒測其他列失敗時 inbox 也回滾 | 事件案例增加 `core.audit_event` 故障，寫入拒絕、COMMIT 拒絕與斷線各一案，並依新範圍改名 | inbox 先提交的突變：舊測試檔 7 案全部通過，沒有抓到；修正後 3 案失敗。未突變的產品碼 10 案全部通過 |
+| F2：「測試有效性」沒寫提交順序，部分結果與實際不符 | 改寫上一節，兩種順序都重新執行 | 文件更正，以上表取代舊表 |
 
 ## 正式組裝缺口
 

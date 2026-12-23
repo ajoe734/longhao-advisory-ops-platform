@@ -1,9 +1,9 @@
 """M06 rollback cases that UX5-RESEARCH-DEV-12 left open, on the same disposable PostgreSQL cluster.
 
 DEV-12 injects failures on core.outbox and core.audit_event, during COMMIT, for
-two commands. These cases fail the inbox receipt, the command receipt and the
-remaining COMMITs. Every step uses a new repository and service, reads the raw
-rows as well, then sends the original key again.
+two commands. These cases fail the inbox receipt, the audit row of an event, the
+command receipt and the remaining COMMITs. Every step uses a new repository and
+service, reads the raw rows as well, then sends the original key again.
 """
 from __future__ import annotations
 
@@ -87,13 +87,15 @@ def _state(pg):
     return dev12._repository(pg.dsn).snapshot()
 
 
+# AUDIT fails after the inbox receipt was written, so that receipt has to roll back as well.
+@pytest.mark.parametrize("table", [INBOX, AUDIT])
 @pytest.mark.parametrize("kind", CAUSE)
-def test_failed_inbox_write_or_commit_leaves_no_trace_of_the_event(pg, kind):
+def test_failed_inbox_or_audit_write_leaves_no_trace_of_the_event(pg, table, kind):
     deferred = candidate_validated_envelope(CANDIDATE_B, CASE_B, sequence=3)
     app = dev12._app(pg.dsn)
     receipt = app.consumer._receipt(deferred, "retry", "sequence_gap", None)
     app.repository.atomic(lambda state: state.inbox.update({(TENANT, "M06", "M05", deferred["event_id"]): receipt}))
-    fault = _Fault(pg, INBOX, kind)
+    fault = _Fault(pg, table, kind)
     created = {"review.case_file": 1, "review.candidate_projection": 1, AUDIT: 1}
 
     for envelope, result, added in (
