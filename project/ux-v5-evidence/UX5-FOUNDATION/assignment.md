@@ -16,7 +16,8 @@
 
 | 來源 | 接手 | 轉派 | 依據 |
 |---|---|---|---|
-| M13 客服，投訴與投資專責案件 | 支援 | 支援 | `assign_service_case` 限客服主管。命令核驗資格與獨立性，原件提供 `eligible_handlers`。案件須先交接到對應佇列 |
+| M13 客服，投資專責案件 | 支援，須未指派，且本人在合資格名單內 | 支援 | `assign_service_case` 限客服主管。命令核驗投資資格，原件的 `eligible_handlers` 與命令核驗一致。案件須先交接到分析師佇列 |
+| M13 客服，投訴案件 | 不支援 | 支援 | 同一命令另核驗獨立性。原件的 `eligible_handlers` 一律不列入查看者本人，畫面無法先核對本人資格。案件須先交接到客服主管或法遵佇列 |
 | M13 客服，一般案件 | 支援，須未指派，且本人同時具客服主管與客服人員職權 | 不支援 | 同一命令對一般案件不核驗接手人資格 |
 | M07 研究簽署 | 支援，本人須在合資格名單內 | 支援 | `change_people_work_item` 的 `assign` 限研究主管、限待簽階段，命令核驗資格、訓練與利益衝突，須附理由與證據 |
 | M05 研究候選，有進行中的 M06 覆核 | 支援，須未指派，且本人同時具研究主管與分析師職權 | 不支援 | `assign_review_case` 限研究主管，不核驗接手人資格 |
@@ -36,6 +37,7 @@
 
 | 任務 | 缺口 |
 |---|---|
+| UX5-SERVICE | 投訴案件的合資格名單與命令核驗不一致。`get_service_case` 把查看者當成發起人排除，`assign_service_case` 排除的卻是交接人 `handoff_actor_id`。客服主管看不到自己在名單內，但直接送出命令指派自己會得到 200。須先決定主管能否接手投訴案，再讓兩處一致 |
 | UX5-SERVICE | 一般案件的指派不核驗接手人資格，也沒有合資格名單。客服人員不能自行接手，目前只有主管能指派 |
 | UX5-RESEARCH | 覆核指派不核驗接手人是否為分析師，也沒有合資格名單。分析師不能自行接手 |
 | UX5-OPPORTUNITY | 業務待辦沒有接手與轉派命令 |
@@ -46,7 +48,7 @@
 | 驗收項 | 行為 | 測試 |
 |---|---|---|
 | 只有可認領且未被占用的工作顯示接手，不產生成交或獎金 | 已有承辦人或原件不允許時不顯示。成功後重讀清單並更新負責人 | 後端 `test_general_case_take_over_has_one_winner`、`test_pool_claim_race_names_one_owner_and_creates_no_award`，前後比對 M10 成交與 M12 獎金紀錄不變。前端 `take over uses the module command once` 四種命令 |
-| 只有有權者可轉派，接手人須具資格，送出前顯示對象與未完項目並保留原責任歷史 | 對象只能從原件的合資格名單選。確認表列出目前承辦人、對象、未完項目與歷史保留方式 | 後端 `test_specialist_transfer_needs_a_qualified_person_and_keeps_the_previous_one`、`test_signing_transfer_requires_eligibility_and_keeps_history`。前端 `transfer confirms the target, open work and history` |
+| 只有有權者可轉派，接手人須具資格，送出前顯示對象與未完項目並保留原責任歷史 | 對象只能從原件的合資格名單選。確認表列出目前承辦人、對象、未完項目與歷史保留方式 | 後端 `test_complaint_transfer_needs_a_qualified_person_and_keeps_the_previous_one`、`test_signing_transfer_requires_eligibility_and_keeps_history`。前端 `transfer confirms the target, open work and history` |
 | 無權限或不適用時不顯示按鈕並說明條件，伺服器端同樣拒絕 | 原件讀不到時也不顯示按鈕，只提供重新核對 | 後端測試直接送出命令並得到 403 或 409。前端 `no button when …`、`unsupported source …`、`refusal keeps the original …` |
 | 兩人同時接手只有一人成功 | 原件版本檢查只讓一筆成立，另一筆得 412，畫面顯示目前承辦人 | 後端用兩條執行緒同時送出，結果為一筆成功、一筆 412，涵蓋客服、公司名單與簽署。研究覆核是依序送出舊版本，得 412。前端 `lost race shows the current holder` |
 | 重送不重複指派，結果不明時先查原筆 | 逾時後只提供「查詢原筆」。原件版本未變才能重送，沿用同一識別碼、版本與內容。原件已變就不再重送 | 後端 `test_repeated_take_over_is_recorded_once`。前端 `unknown result …`、`resending after the original moved …` |
@@ -57,7 +59,7 @@
 
 ## 執行結果
 
-對照的舊版是 `aadb679f`（origin/dev，未含本卡），新版程式是 `559fd6bf`，已併入該版 dev。後續提交只改本文件。環境是 Node 22.23.5、Python 3.12。
+對照的舊版是 `aadb679f`（origin/dev，未含本卡），新版程式是 `559fd6bf`，已併入該版 dev。這是第一版候選 `00fc94c6` 的結果，退修後的結果見下一小節。環境是 Node 22.23.5、Python 3.12。
 
 | 命令 | 舊版 | 新版 |
 |---|---|---|
@@ -76,9 +78,32 @@
 - agora_review 的 `test_outbox_lease_retry_dead_letter_and_dispatch_survive_restart`：第一次重試只延後 2 秒，整批並行時機器較慢，超過 2 秒就會失敗。單獨重跑，新版 3 次與舊版 1 次都通過。
 - `tests/modules/analytics/ux5-cost-conservation.test.mjs`：Node 用完本機約 2 GB 的預設堆積而中止，舊版單獨跑也一樣。新版加上 `--max-old-space-size=4096` 後 570 例全部通過。
 
+### 退修：投訴案件的接手
+
+依 Claude2 對 `00fc94c6` 的獨立審查。舊版是 `00fc94c6`，修正版程式是 `4b60c49b`，之後只改本文件。
+
+| 發現 | 修改位置 | 舊版 → 修正版 |
+|---|---|---|
+| 阻擋：投訴案交接後未指派，清單提供接手，畫面卻不顯示按鈕，並說本人不符合條件 | `work_items.py` 的 `_service_case_assignment` 對投訴案只提供轉派並寫明原因。`assignment.tsx` 的 `AssignmentPanel` 在清單未提供接手時改顯示該原因 | 後端 `test_complaint_transfer_needs_a_qualified_person_and_keeps_the_previous_one`、前端 `complaint explains why take over is missing and can still be transferred`：失敗 → 通過 |
+| 同上，投資專責案件須維持接手 | 規則未改 | 新增後端 `test_investment_take_over_follows_the_original_list`：兩版都通過 |
+| 不阻擋：沒有業務角色的人看公司名單項目時，條件誤寫成沒有接手命令 | `work_items.py` 的 `_read_pool_claims` 改用公司名單的認領條件 | 後端 `test_pool_claim_race_names_one_owner_and_creates_no_award`：失敗 → 通過 |
+
+| 命令 | 修正版 |
+|---|---|
+| `pytest qa` | 298 通過，含本卡 13 項 |
+| `node --test --test-concurrency=2` 跑同上的 admin 測試 | 177 通過、0 略過，含本卡 30 項、foundation 與返回焦點 |
+| `pytest tests/modules/<模組>` | service_cases 306、crm 77、ownership_pool 206 通過 |
+| `ux5-registration-workbench.test.mjs` | 24 通過 |
+| `npm run build`，含 `tsc -b` | 通過 |
+| `validate_docs.py`、`validate_contracts.py`、`check_public_repository.py` | 通過 |
+
+其他模組的測試與其餘 `ux5-*.test.mjs` 這次沒有重跑，上表的舊結果不代表修正版。審查第 1 次整批 DOM 測試有 1 項失敗，案例名稱未留下。本次單獨跑一次沒有重現，原因仍不明。
+
 ## 限制
 
+- 投訴案件在工作台只能轉派，不能接手。這是畫面不提供，不是伺服器端禁止：客服主管直接呼叫原命令，仍可把符合核驗的投訴案指派給自己。原因見上方 UX5-SERVICE 缺口。
 - 現有合成身分沒有人同時具備主管與承辦職權，所以一般客服案件與研究覆核的「接手」在現有合成身分下不會出現。測試另建兩個雙職權身分驗證。
+- 投資專責案件的「接手」也一樣：現有的客服主管只有投訴資格，沒有投資資格。後端測試另行登記投資資格，驗證名單、命令與接手結果一致。
 - 前端測試用 jsdom 掛載建置後的 App，HTTP 回應是模擬的。後端測試走正式 ASGI App 與記憶體儲存，沒有驗 PostgreSQL 下的同時送出。
 - 本 VM 不可開瀏覽器，S00.1 新按鈕的實際尺寸、三種寬度版面與 Edge 沒有驗，留給原卡在合併後的版本重跑。
 - 未決的指派只留在目前登入的頁面記憶體。整頁重新整理後提示會消失，但畫面會重讀原件。若原請求已成立，會顯示新的承辦人。若尚未成立，再次送出仍受原件版本檢查。
