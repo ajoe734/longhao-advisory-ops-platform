@@ -431,6 +431,8 @@ def test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage
     contracts_commands = "\n".join(s.get("run", "") for s in CI["jobs"]["contracts-and-documentation"]["steps"])
     assert "for suite in tests/modules/*/; do" in contracts_commands
 
+    # Ubuntu 24.04 is the newest runner whose own archive carries postgresql-16.
+    assert DB_JOB["runs-on"] == "ubuntu-24.04"
     assert DB_JOB["services"]["postgres"]["image"] == "postgres:16"
     assert DB_JOB["env"]["LONGHAO_TEST_DATABASE_URL"].startswith(
         "postgresql://postgres:ci-disposable-only@localhost:5432/"

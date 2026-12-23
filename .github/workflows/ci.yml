@@ -303,7 +303,8 @@ jobs:
             ${{ runner.temp }}/ux5/refund/refund-world.json
             ${{ runner.temp }}/ux5/refund/refund-*.png
   database-runtime-and-isolation:
-    runs-on: ubuntu-latest
+    # ubuntu-latest (26.04) ships PostgreSQL 18 only and has no postgresql-16 package.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
