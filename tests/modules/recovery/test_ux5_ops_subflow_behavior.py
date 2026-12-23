@@ -190,8 +190,8 @@ def test_c_e01_an_unavailable_result_stays_unknown_and_keeps_its_amount_blocked(
     assert current.json()["state"] == "unknown" and current.json()["domain_state"] == "reconciliation_required"
     assert current.json()["allowed_actions"] == ["query_original"]
     held()
-    # Executing the refund again looks the original up. It never submits a second payment.
-    refund.execute("timeout")
+    # A caller's wrong claim that nothing was sent still looks the original up instead of paying again.
+    refund.execute("confirmed_absent")
     assert refund.provider.submit_calls == [refund.key] and refund.journals() == 0
 
     refund.confirm()
