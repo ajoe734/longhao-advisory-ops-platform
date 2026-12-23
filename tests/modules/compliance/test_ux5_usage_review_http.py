@@ -340,7 +340,7 @@ def test_roles_and_tenants_learn_nothing_about_a_review(site):
     same(404, "COMPLIANCE_MATERIAL_NOT_FOUND", viewed(OUTSIDER))
     for name in ROUTES:
         same(404, "COMPLIANCE_MATERIAL_NOT_FOUND", sent(name, OUTSIDER))
-    for actor in ("sales", "customer-care", "nonhuman-reviewer"):
+    for actor in ("sales", "member-a", "nonhuman-reviewer"):
         code = "COMPLIANCE_PRINCIPAL_TYPE_DENIED" if actor == "nonhuman-reviewer" else "AUTHORIZATION_DENIED"
         same(403, code, viewed(actor))
         for name in (TAKEDOWN, RECHECK, CLOSE):
