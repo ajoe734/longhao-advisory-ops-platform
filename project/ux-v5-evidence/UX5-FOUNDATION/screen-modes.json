@@ -94,7 +94,7 @@
    "route": "/customers/:id",
    "ui_id": "UI-02",
    "mode": "整頁模式。開啟單一客戶後顯示基本資料，下方依角色列出契約與權益、投資 Profile、Portfolio、交付、商機、服務、財務分區；點分區按鈕切換摘要表。",
-   "entry": "左側「客戶與申辦」→ 客戶搜尋 → 清單按「開啟」。cms_operator 可完整走通；申請佇列的「客戶 360」按鈕也會到此頁。",
+   "entry": "左側「客戶與申辦」→ 客戶搜尋 → 清單按「開啟」。cms_operator 可走到此頁，但看不到財務分區（限財務角色與 internal_auditor）；申請佇列的「客戶 360」按鈕也會到此頁。",
    "mode_anchor": {
     "file": "apps/admin/src/features/customer_identity_application/Customer360.tsx",
     "symbol": "Customer360",
@@ -122,7 +122,7 @@
      "file": null
     }
    ],
-   "gap": "各分區只有唯讀摘要表，編號都是純文字，不能跳到客服、商機、交付或契約原案。契約分區只列狀態與日期，沒有前往契約頁的連結。沒有建立具體需求的入口。沒有開放案件概覽、下一義務與實際促成。sales、service_agent 看得到客戶清單，但後端 360 讀取不含這兩個角色，開啟後會是無權限。",
+   "gap": "各分區只有唯讀摘要表，編號都是純文字，不能跳到客服、商機、交付或契約原案。契約分區列契約與申請編號、狀態、生效與終止時間及服務數，沒有前往契約頁的連結。沒有建立具體需求的入口。服務分區只列各案狀態與承辦人，沒有開放案件概覽、下一義務與實際促成。sales、service_agent 看得到客戶清單，但後端 360 讀取不含這兩個角色，開啟後會是無權限。",
    "states": {
     "loading": {
      "applicable": true,
@@ -178,7 +178,7 @@
    "route": "/customers/:id",
    "ui_id": "UI-02",
    "mode": "客戶 360 頁下方的區塊。網址帶 ?registration=<收件ID>&version=<版本> 時顯示指定收件；也可在同頁輸入註冊收件 ID 開啟。?registrations 則顯示本戶收件清單。",
-   "entry": "cms_operator：左側「客戶與申辦」→「網站註冊收件」→「開啟收件」。cms_supervisor、kyc_reviewer、suitability_reviewer、internal_auditor 沒有此導覽項，由「我的工作」的資料核對工作開啟。",
+   "entry": "cms_operator：左側「客戶與申辦」→「網站註冊收件」→「開啟收件」。cms_supervisor、kyc_reviewer、suitability_reviewer、internal_auditor 沒有此導覽項，由「我的工作」的資料核對工作開啟；platform_admin 也可唯讀，同樣沒有此導覽項。",
    "mode_anchor": {
     "file": "apps/admin/src/features/customer_identity_application/LegendFlowRegistrationReceipt.tsx",
     "symbol": "LegendFlowRegistrationReceipt",
@@ -217,7 +217,7 @@
      "file": null
     }
    ],
-   "gap": "沒有「完成本次核對」，無法留下人工核對結論與理由；「核對新版」只是切換檢視版本。沒有「轉同步調查」，同步或文件問題只顯示處理說明，「查來源證據」僅重新讀取收件。畫面只有問卷版本、雜湊與附件摘要，沒有原始答案內容、文件預覽及既有契約摘要。",
+   "gap": "沒有「完成本次核對」，無法留下人工核對結論與理由；「核對新版」只是切換檢視版本。沒有「轉同步調查」，同步或文件問題只顯示處理說明，「查來源證據」僅重新讀取收件。收件區塊只有問卷版本、雜湊、附件與授權摘要及檢核代碼，沒有原始答案內容與文件預覽；既有契約要看同頁的契約分區。",
    "states": {
     "loading": {
      "applicable": true,
@@ -385,7 +385,7 @@
      "file": "apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx"
     }
    ],
-   "gap": "沒有「送出上架審查」：快照進來就是待產品核對，產品人員只能按「產品核對完成」推進。沒有「建立說明新版」，也不能補資料或撤回草稿。暫停影響要先按「暫停上架」才查得到。缺資料與展示權利、費用口徑、已訂閱人數，也沒有分列新訂閱與既有交付狀態。",
+   "gap": "沒有「送出上架審查」：快照進來就是待產品核對，產品人員只能按「產品核對完成」推進。沒有「建立說明新版」，也不能補資料或撤回草稿。暫停影響沒有獨立入口，按任何一個審查動作都會開啟含「查詢服務影響」的確認面板。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。缺資料與展示權利、費用口徑、已訂閱人數，也沒有分列新訂閱與既有交付狀態。",
    "states": {
     "loading": {
      "applicable": true,
@@ -469,7 +469,7 @@
      "file": "apps/admin/src/features/catalog/PortfolioSourceDetails.tsx"
     }
    ],
-   "gap": "暫停只有整個型錄上架一種，不能分別決定新訂閱與既有服務，也不能設定生效時間或建立通知子工作。影響預覽只列既有服務與待簽申辦，沒有待發建議；未查詢影響也能直接確認。確認面板沒有變更前後對照，須另用「來源版本比較」。原因只收代碼，沒有逐項退修。沒有目錄外部同步狀態。",
+   "gap": "暫停只有整個型錄上架一種，不能分別決定新訂閱與既有服務，也不能設定生效時間或建立通知子工作。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。即使接通，預覽也只列既有服務與待簽申辦，沒有待發建議；未查詢影響也能直接確認。確認面板沒有變更前後對照，須另用「來源版本比較」。原因只收代碼，沒有逐項退修。沒有目錄外部同步狀態。",
    "states": {
     "loading": {
      "applicable": true,
@@ -553,7 +553,7 @@
      "file": null
     }
    ],
-   "gap": "沒有「查看可申辦服務」，合資格結果不能接到申辦。導覽沒有入口，匹配區塊也不會帶入該評估的客戶。未顯示風險承受、投資期限、流動需求、偏好排序，以及目前有效服務與受影響申辦。比較表只列狀態，逐條原因要開 S03.2 抽屜才看得到。",
+   "gap": "沒有「查看可申辦服務」，合資格結果不能接到申辦。導覽沒有入口，匹配區塊也不會帶入該評估的客戶。未顯示風險承受、投資期限、流動需求、偏好排序，以及目前有效服務與受影響申辦。比較表列市場／風險、狀態與固定方案，逐條原因要開 S03.2 抽屜才看得到。",
    "states": {
     "loading": {
      "applicable": true,
@@ -721,7 +721,7 @@
      "file": null
     }
    ],
-   "gap": "矩陣只列狀態，沒有各項依據、時點與原因，也不能從阻塞項目跳到對應工作。沒有以原 transaction ID 查簽署或開通的動作，「重新查詢」只是重讀本地進度。契約連結只到契約明細，沒有已簽原件與附件，且契約讀取限 contract_operator。cms_operator 才看得到申請佇列，卻沒有連到佇列的導覽或按鈕。不能切換同客戶其他契約。",
+   "gap": "KYC、適合度、AML 准入與公司承接只列狀態，沒有依據、時點與原因。其他項目另有客簽與契約生效時點、收款與權益編號、LegendFlow 回執編號與時間。不能從阻塞項目跳到對應工作。沒有以原 transaction ID 查簽署或開通的動作，「重新查詢」只是重讀本地進度。契約連結只到契約明細，沒有已簽原件與附件，且契約讀取限 contract_operator。cms_operator 才看得到申請佇列，卻沒有連到佇列的導覽或按鈕。除了續約等申辦附的「原契約」連結，不能切換同客戶其他契約。",
    "states": {
     "loading": {
      "applicable": true,
@@ -805,7 +805,7 @@
      "file": "apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx"
     }
    ],
-   "gap": "角色斷點：只有 company_acceptor 時，後端不給讀申辦，區塊顯示錯誤而無法決定；只有 cms_operator 時看得到按鈕，但後端會拒絕送出。畫面沒有價格、期間、服務負責人與容量、收款金額、對客說明預覽，理由只收代碼，預定生效時間固定為送出當下。沒有「暫無合格容量」狀態。送出前會重讀最新版本再送，不會提示「申辦內容已改變」。",
+   "gap": "角色斷點：只有 company_acceptor 時，後端不給讀申辦，區塊顯示錯誤而無法決定；只有 cms_operator 時看得到按鈕，但後端會拒絕送出。承接區塊沒有價格、期間、服務負責人與容量、收款金額、對客說明預覽，上方訂閱進度只有成交總額與申辦模型，理由只收代碼，預定生效時間固定為送出當下。沒有「暫無合格容量」狀態。送出前會重讀最新版本再送，不會提示「申辦內容已改變」。",
    "states": {
     "loading": {
      "applicable": true,
@@ -889,7 +889,7 @@
      "file": null
     }
    ],
-   "gap": "只有終止。變更、續約、升級與請客戶確認新版都沒有畫面，契約修訂只有 API 方法。終止生效日固定為送出後 30 天，不能依契約指定。沒有變更前後條件、並行契約清單、受影響待發內容與退款引用，終止與退款狀態也未並列。",
+   "gap": "三個設計動作只有終止。另可逐項「暫停」服務權益，但暫停限 contract_supervisor，而契約只給 contract_operator 讀取，單一角色按不到。變更、續約、升級與請客戶確認新版都沒有畫面，契約修訂只有 API 方法。終止生效日固定為送出後 30 天，不能依契約指定。沒有變更前後條件、並行契約清單、受影響待發內容與退款引用，終止與退款狀態也未並列。",
    "states": {
     "loading": {
      "applicable": true,
@@ -944,7 +944,7 @@
    "status": "partial",
    "route": "/research/candidates/:id",
    "ui_id": "UI-12",
-   "mode": "該 route 的 :id 為保留字 decision-inbox 時顯示決策事件佇列；選取事件列後，下方展開「事件詳情」。?case= 可直接開啟指定事件。",
+   "mode": "該 route 的 :id 為保留字 decision-inbox 時顯示決策事件佇列；選取事件列後，下方展開「事件詳情」。?case= 可直接開啟指定事件。交出後還沒有分析師時，research_supervisor 可再「指派研究覆核」。",
    "entry": "工作區導覽「研究與決策」。分析師與研究覆核員先到候選佇列，再點「投資決策事件佇列」；只有研究主管角色者直接進佇列。接手須分析師或研究主管，覆核員唯讀。",
    "mode_anchor": {
     "file": "apps/admin/src/features/decision/DecisionInbox.tsx",
@@ -1034,8 +1034,8 @@
    "status": "partial",
    "route": "/research/candidates/:id",
    "ui_id": "UI-12",
-   "mode": "決策事件詳情內的區塊。事件有異內容重送時展開「異 hash 隔離回執」，來源失效時展開「來源權威阻擋」；佇列下方另有「會員來源隔離回執」。沒有獨立頁。",
-   "entry": "「研究與決策」→「投資決策事件佇列」→點選標示「異 hash 隔離」的事件。查看須研究職務；處置衝突限研究主管。",
+   "mode": "決策事件詳情內的區塊。事件有異內容重送時展開「異 hash 隔離回執」，來源失效時展開「來源權威阻擋」；佇列下方另有「會員來源隔離回執」，後端只回給 research_supervisor。沒有獨立頁。",
+   "entry": "「研究與決策」→「投資決策事件佇列」→點選標示「異 hash 隔離」的事件。事件詳情須研究職務才能查看；會員來源隔離回執與處置衝突都限 research_supervisor。",
    "mode_anchor": {
     "file": "apps/admin/src/features/decision/DecisionDetails.tsx",
     "symbol": "DecisionFacts",
@@ -1063,7 +1063,7 @@
      "file": null
     }
    ],
-   "gap": "沒有「查詢原事件」按鈕，只在收件或執行「核對後保留原始事件」等操作時由後端連帶查詢。處置只能保留原稿，不能接受經核驗新版。隔離為預設結果，沒有可記錄理由與負責人的「維持隔離」。缺項清單不能逐欄勾選，也不顯示已簽研究與交付影響。",
+   "gap": "沒有「查詢原事件」按鈕，只在收件或執行「核對後保留原始事件」等操作時由後端連帶查詢。處置只能保留原稿，不能接受經核驗新版。隔離為預設結果，沒有可記錄理由與負責人的「維持隔離」。缺項清單不能逐欄勾選，也不顯示交付影響，已簽研究只列關聯連結。",
    "states": {
     "loading": {
      "applicable": true,
@@ -1119,7 +1119,7 @@
    "route": "/reviews/:id",
    "ui_id": "UI-14",
    "mode": "開啟覆核案件即顯示「研究工作頁」：左為決策與研究依據，右為報告預覽，下方依權限出現「直接採用原稿」「覆核確切版本」「確認正式發布範圍」。",
-   "entry": "「研究與決策」→「投資決策事件佇列」→選已交研究的事件→「開啟研究覆核案件」；也可由「我的工作」點「查看研究覆核」。限案件指派的分析師與研究覆核員。",
+   "entry": "「研究與決策」→「投資決策事件佇列」→選已交研究的事件→「開啟研究覆核案件」；也可由「我的工作」點「查看研究覆核」。限案件指派的分析師、未另指定他人時的 analyst_reviewer，以及 compliance_reviewer。compliance_reviewer 讀不到決策佇列與候選清單，沒有上述入口，只能用直接網址。",
    "mode_anchor": {
     "file": "apps/admin/src/features/research/ResearchWorkbench.tsx",
     "symbol": "ResearchWorkbench",
@@ -1153,7 +1153,7 @@
      "file": "apps/admin/src/features/research/ResearchForms.tsx"
     }
    ],
-   "gap": "「採用此來源版本」只建立草稿，不會帶到簽署。「開啟目前報告版本」依賴 M06 的 current_report_version_id，後端未見寫入，實際不會出現，因此本頁到 S07.1 沒有可用連結；還須另頁凍結。補充或不採用只有覆核員能送，分析師的「送出修訂請求」只顯示錯誤。未顯示利益衝突與本人資格。",
+   "gap": "「採用此來源版本」只建立草稿，不會帶到簽署。「開啟目前報告版本」依賴 M06 的 current_report_version_id，後端未見寫入，實際不會出現，因此本頁沒有連到待簽版本的 S07.1；事件若已關聯既有正式研究，連結開的是那個已簽版本。還須另頁凍結。補充或不採用只有研究覆核員與法遵審查員能送，分析師的「送出修訂請求」只顯示錯誤。未顯示利益衝突與本人資格。",
    "states": {
     "loading": {
      "applicable": true,
@@ -1173,7 +1173,7 @@
     },
     "denied": {
      "applicable": true,
-     "reason": "限指派分析師與指定覆核人，資格或衝突未解也須阻擋"
+     "reason": "限指派分析師、研究覆核員與法遵審查員，資格或衝突未解也須阻擋"
     },
     "changed": {
      "applicable": true,
@@ -1321,7 +1321,7 @@
      "file": null
     }
    ],
-   "gap": "沒有「返回研究修改」與「取消」，只有「查看所有報告版本」。資格憑證 ID 由簽署人手填，有填前端就顯示「資格有效」，沒有本人再驗證步驟。未分列內部取證、共通研究、會員私密三包，也不能預覽報告全文或逐筆展開決策。缺項只有籠統訊息，不指出負責人。",
+   "gap": "沒有「返回研究修改」與「取消」，只有「查看所有報告版本」與查詢原簽署的恢復連結。資格憑證 ID 由簽署人手填，有填前端就顯示「資格有效」，沒有本人再驗證步驟。未分列內部取證、共通研究、會員私密三包，也不能預覽報告全文或逐筆展開決策。缺項只有籠統訊息，不指出負責人。",
    "states": {
     "loading": {
      "applicable": true,
@@ -1491,7 +1491,7 @@
     {
      "ui_id": "UI-17",
      "route": "/publications/:id",
-     "note": "以 /publications/synthetic-id 開啟時顯示發布清單，含受眾快照與「追蹤逐會員交付」"
+     "note": "以 /publications/synthetic-id 開啟時顯示發布清單，含受眾快照與「追蹤逐會員交付」；該按鈕只給 service_agent"
     },
     {
      "ui_id": "UI-34",
@@ -1516,7 +1516,7 @@
      "file": null
     }
    ],
-   "gap": "本頁沒有發起更正或撤回的入口，也沒有連到發布詳情。重試操作由後端只給交付主管，但清單只開放交付作業員與客服，單一角色無法完成重試。缺少對客建議內容預覽、正式報告連結與可讀狀態、應交付數與排除數及其權益檢查時間。",
+   "gap": "本頁沒有發起更正或撤回的入口，也沒有連到發布詳情。重試操作由後端只給交付主管，但清單只開放交付作業員與客服，單一角色無法完成重試。缺少對客建議內容預覽、正式報告連結與可讀狀態、依受眾快照的應交付數與排除數及其權益檢查時間；符合與停止人數只在發布清單。",
    "states": {
     "loading": {
      "applicable": true,
@@ -1572,7 +1572,7 @@
    "route": "/publications/:id",
    "ui_id": "UI-17",
    "mode": "帶發布 ID 時顯示「更正工作頁」，可關聯已發布的替代版本。未帶 ID（synthetic-id）時為發布清單，撤回按鈕在清單列。連結查核沒有對應模式。",
-   "entry": "沒有工作區導覽或交付頁連結，須自行輸入網址。「既有功能入口」只給平台管理員，但其角色讀不到發布。由發布清單點「建立更正」進入；須同時有發布讀取角色與研究覆核員角色。",
+   "entry": "沒有工作區導覽或交付頁連結，須自行輸入網址。「既有功能入口」只給平台管理員，但其角色讀不到發布。由發布清單點「建立更正」進入；須同時有發布讀取角色與 analyst_reviewer。",
    "mode_anchor": {
     "file": "apps/admin/src/features/publication/CorrectionWorkspace.tsx",
     "symbol": "CorrectionWorkspace",
@@ -1600,7 +1600,7 @@
      "file": null
     }
    ],
-   "gap": "只能把已發布的替代版本關聯為更正，不能停止待送或把原報告送回修訂。撤回的原因碼與通知範本寫死，附合成證據，不能填實際原因與範圍，也沒有通知預覽。讀取限分析師、客服、法遵審查員，撤回與更正限研究覆核員等角色，單一角色無法操作。沒有連結查核、受影響會員清單與通知回執。",
+   "gap": "沒有「停止待送並建立修訂」的單一動作：撤回生效後會取消排隊中的交付，但不建立修訂；更正只能關聯已發布的替代版本，不會停止待送，也不能把原報告送回修訂。撤回的原因碼與通知範本寫死，附合成證據，不能填實際原因與範圍，也沒有通知預覽。讀取限 analyst、service_agent、compliance_reviewer；撤回限 analyst_reviewer 或 compliance_supervisor，更正限 analyst_reviewer，單一角色無法操作。沒有連結查核、受影響會員清單與通知回執。",
    "states": {
     "loading": {
      "applicable": true,
@@ -1834,7 +1834,7 @@
    "route": "/reviews/:id",
    "ui_id": "UI-14",
    "mode": "會員專屬決策沿用同一研究工作頁，上方「決策來源」標示「會員專屬」。沒有依會員身分切換的適用性區塊，內容與模型組合案件相同。",
-   "entry": "「研究與決策」→「投資決策事件佇列」→事件類型選「會員專屬」→選事件→「開啟研究覆核案件」。限取得該會員研究授權的指派分析師與覆核員。",
+   "entry": "「研究與決策」→「投資決策事件佇列」→事件類型選「會員專屬」→選事件→「開啟研究覆核案件」。限取得該會員研究授權的指派分析師、研究覆核員與 compliance_reviewer，後者沒有上述入口，只能用直接網址。",
    "mode_anchor": {
     "file": "apps/admin/src/features/decision/DecisionInbox.tsx",
     "symbol": "DecisionReviewOrigin",
@@ -1868,7 +1868,7 @@
      "file": "apps/admin/src/features/research/view.ts"
     }
    ],
-   "gap": "沒有會員適用性專用區塊：不顯示會員 Profile、持倉快照、適合度結論、新舊資料差異，也不分共通報告與個別補充。後端不提供會員案件「直接採用原稿」，須上傳新版，與設計不符。沒有前往簽署的可用連結。退回與不採用只有覆核員能送，且只作用於報告版本，不會結束該決策。",
+   "gap": "沒有會員適用性專用區塊：不顯示會員 Profile、持倉快照、適合度結論、新舊資料差異，也不分共通報告與個別補充。後端不提供會員案件「直接採用原稿」，須上傳新版，與設計不符。沒有前往簽署的可用連結。退回與不採用只有研究覆核員與法遵審查員能送，且只作用於報告版本，不會結束該決策。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2187,7 +2187,7 @@
    "route": "/crm/worklists",
    "ui_id": "UI-19",
    "mode": "同一來源區塊內的「來源規則與版本」表。主管可展開「建立下一版草稿」，並在各列模擬、核准或退回；有模擬紀錄時可展開比較結果。",
-   "entry": "工作區導覽「業務機會與績效」→ 選來源 →「來源規則與版本」。sales 只能看版本；草擬、模擬、核准與退回限 sales_supervisor，且核准者不得為草擬者。",
+   "entry": "工作區導覽「業務機會與績效」→ 選來源 →「來源規則與版本」。sales 只能看版本；草擬、模擬、核准與退回限 sales_supervisor；模擬只能由草擬者執行，核准與退回須由另一位主管執行。",
    "mode_anchor": {
     "file": "apps/admin/src/features/crm/SourceWorkbench.tsx",
     "symbol": "RuleTable",
@@ -2215,7 +2215,7 @@
      "file": "apps/admin/src/features/crm/SourceWorkbench.tsx"
     }
    ],
-   "gap": "缺必要條件與排除條件編輯器，草稿只能改生效時間、成熟天數、最低樣本與訊號數。缺「送規則覆核」及抽樣說明，模擬後直接進入待核准。退回不需填原因，也不列誤判客戶。未顯示資料用途檢查與核定者。版本篩選只列本頁結果，未連到 S12.3 的成熟 cohort。",
+   "gap": "缺必要條件與排除條件編輯器，草稿只能改生效時間、成熟天數、最低樣本與訊號數，S05 另有續約窗口天數。缺「送規則覆核」及抽樣說明，模擬後直接進入待核准。退回不需填原因，也不列誤判客戶。未顯示資料用途檢查與核定者。版本篩選只列本頁結果，未連到 S12.3 的成熟 cohort。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2304,7 +2304,7 @@
      "file": "apps/admin/src/features/crm/SourceCasePanel.tsx"
     }
    ],
-   "gap": "缺分派試算：送出前看不到各業務負荷、容量與未派原因，也沒有第二步確認。缺承辦資格與容量資料。缺「申請轉交」及主管核准；/ownership/transfers 只能釋出維護關係，不是轉交機會。缺轉交中、無可用承辦、分母更正申請等狀態。記錄聯絡結果須先開機會詳情，沒有直接按鈕。",
+   "gap": "缺分派試算：送出前看不到各業務負荷、容量與未派原因，也沒有第二步確認。缺承辦資格與容量資料。缺「申請轉交」及主管核准；/ownership/transfers 只能釋出維護關係，不是轉交機會；「指定下一步」雖可填負責人，來源規則分派的機會不能換人。缺轉交中、無可用承辦、分母更正申請等狀態。記錄聯絡結果須先開機會詳情，沒有直接按鈕。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2477,7 +2477,7 @@
      "file": null
     }
    ],
-   "gap": "缺續約、原價保留、流失、淨收入、成本與客戶貢獻欄，也缺事前預期對實際差異。下鑽只列機會代碼，不分成功、拒絕、未聯絡或退費。版本比較是自動清單，不能選版本，也不列客群與價格差異。缺「提出規則修訂」：同頁「提出改善」未接承接端，另一連結只回規則頁。篩選只有來源，缺方案、成熟度與客群。",
+   "gap": "本區塊的 cohort 表缺續約、原價保留、流失、淨收入、成本與客戶貢獻欄，也缺事前預期對實際差異；同頁漏斗只有續約與流失人數。下鑽只列機會代碼，不分成功、拒絕、未聯絡或退費。版本比較是自動清單，標示方案、月份、客群與活動，但不能選版本，也不列客群組成或價格差異。缺「提出規則修訂」：同頁「提出改善」未接承接端，另一連結只回規則頁。本區塊只能切換來源，不能依方案、成熟度或客群篩選；同頁上方經營分析的「指派群組篩選」可選來源、方案與規則，但不影響本區塊。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2572,7 +2572,7 @@
      "file": null
     }
    ],
-   "gap": "缺「確認政策內回收」與「查看既有機會」。預演只回傳人數，不列每位客戶的 coverage 與回收原因。缺有效自助／模擬回收／待再開發／受限四種視圖，也缺多契約時間軸與 coverage union。認領不填再開發目的，也不建立機會。認領結果查回（claimRecovery.ts）未掛載，衝突時不顯示現任負責人。",
+   "gap": "缺「確認政策內回收」與「查看既有機會」。「預演（dry_run）」目前必定失敗：後端只接受 ownership_service 服務身分，sales_supervisor 會得到 403。即使接通也只回傳人數，不列每位客戶的 coverage 與回收原因。缺有效自助／模擬回收／待再開發／受限四種視圖，也缺多契約時間軸與 coverage union。認領不填再開發目的，也不建立機會。認領結果查回（claimRecovery.ts）未掛載，衝突時不顯示現任負責人。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2808,7 +2808,7 @@
      "file": null
     }
    ],
-   "gap": "features/pricing/FixedQuoteWorkbench.tsx 有核准、退回與回執介面，但未從 main.tsx 掛載，也不在 SCREENS。/applications/:id 只顯示既有申辦進度，沒有報價版本、核准或送交 LegendFlow。機會詳情的「申辦查核」只列承接、收款與開通，沒有報價決定。",
+   "gap": "features/pricing/FixedQuoteWorkbench.tsx 有核准、退回與回執介面，但未從 main.tsx 掛載，也不在 SCREENS。/applications/:id 有既有申辦的進度與公司承接決定（接受、拒絕、要求補件），決定的對象是已簽申辦，不是報價，也沒有報價版本、核准或送交 LegendFlow。機會詳情的「申辦查核」只列承接、收款與開通，沒有報價決定。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2897,7 +2897,7 @@
      "file": "apps/admin/src/features/service_cases/ServiceCaseQueue.tsx"
     }
    ],
-   "gap": "缺「安排服務」與「調整約定時間」，沒有約定時段、改期原因與通知內容。缺日曆，也缺到期／待安排／待客戶／阻塞視圖。清單不顯示契約義務、剩餘權益、已用次數、準備資料與承辦容量。轉交要先進案件頁，且限可交接的案件類別。清單來自已受理案件，不是從契約到期義務產生。",
+   "gap": "缺「安排服務」與「調整約定時間」，沒有約定時段、改期原因與通知內容。缺日曆，也缺到期／待安排／待客戶／阻塞視圖。清單不顯示契約義務、剩餘權益、已用次數、準備資料與承辦容量。轉交要先進案件頁，限 service_agent 且案件未結；研究問題只能交分析師，申訴只能交法遵或客服主管。清單來自已受理案件，不是從契約到期義務產生。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2953,7 +2953,7 @@
    "route": "/support/:id",
    "ui_id": "UI-27",
    "mode": "案件頁的「處理與履約」分頁（預設），依序為跨通路受理、原案件交接、實際履約、成本、回覆草稿與結案；另有「案件歷程」分頁。",
-   "entry": "「服務與客服」→ 按案件主旨；或「我的工作」→ 開啟客服工作。互動、交接與草稿限 service_agent；指派限 service_supervisor；分析師限可讀的專業案件。",
+   "entry": "「服務與客服」→ 按案件主旨；或「我的工作」→ 開啟客服工作。互動、交接與草稿限 service_agent；指派限 service_supervisor；草稿覆核與排程回覆兩者皆可，但建稿人不能覆核自己的草稿；分析師限可讀的專業案件。",
    "mode_anchor": {
     "file": "apps/admin/src/features/service/ServiceFulfillmentWorkbench.tsx",
     "symbol": "CaseWorkbench",
@@ -3042,7 +3042,7 @@
    "route": "/support/:id",
    "ui_id": "UI-27",
    "mode": "案件頁「處理與履約」分頁底部的「結案與重開」區塊，以及上方「原案成本」區塊。有本輪通知證據且無待查結果時，結案欄位才會啟用；已結案後改啟用重開。",
-   "entry": "「服務與客服」→ 按案件主旨 → 往下到結案區塊。結案依伺服器允許動作；重開限 service_agent；成本依伺服器權限。",
+   "entry": "「服務與客服」→ 按案件主旨 → 往下到結案區塊。結案依伺服器允許動作；重開限 service_agent；成本須 service_supervisor 加上 service_cost:read。",
    "mode_anchor": {
     "file": "apps/admin/src/features/service_cases/CaseDetail.tsx",
     "symbol": "CaseDecision",
@@ -3075,7 +3075,7 @@
      "file": "apps/admin/src/features/service/ServiceCostEvidence.tsx"
     }
    ],
-   "gap": "缺「退回處理」：結案前沒有覆核者指明缺漏並退回承辦的步驟，草稿覆核的退回不等於此動作。缺工時異常校正，成本區塊只提示工時可能重複。沒有列出各項未完子任務的檢核表，只顯示單一阻擋原因。未顯示品質回饋與關聯商機成果。",
+   "gap": "缺「退回處理」：結案前沒有覆核者指明缺漏並退回承辦的步驟，草稿覆核的退回不等於此動作。「查看成本明細」目前必定失敗：正式組裝的身分解析沒有供應 service_cost:read，service_supervisor 也會得到 403。缺工時異常校正，成本區塊只提示工時可能重複。沒有列出各項未完子任務的檢核表，只顯示單一阻擋原因。未顯示品質回饋與關聯商機成果。",
    "states": {
     "loading": {
      "applicable": true,
@@ -3130,7 +3130,7 @@
    "status": "partial",
    "route": "/finance/reconciliation",
    "ui_id": "UI-28",
-   "mode": "頁內區塊。「PSP 與銀行差異」表格按「查看來源」後，下方展開差異原始證據。網址帶 ?item= 也會直接展開。覆核表單只在 allowed_actions 含 resolve_reconciliation_item 時出現。",
+   "mode": "頁內區塊。「PSP 與銀行差異」表格按「查看來源」後，下方展開差異原始證據。網址帶 ?item= 也會直接展開。頁首另可用原付款 ID 查原付款、發票、清算與認列。覆核表單只在 allowed_actions 含 resolve_reconciliation_item 時出現。",
    "entry": "工作區導覽「財會與獎金」，限 finance_operator 或 finance_checker。覆核表單只給 finance_checker。",
    "mode_anchor": {
     "file": "apps/admin/src/screens/finance.tsx",
@@ -3401,7 +3401,7 @@
     {
      "ui_id": "UI-25",
      "route": "/commissions/:id",
-     "note": "獎金明細清單，標示指定明細的狀態與規則軌跡，唯讀"
+     "note": "獎金明細清單，標示指定明細的狀態與規則軌跡，唯讀；sales 可用網址查看自己的明細"
     }
    ],
    "actions": [
@@ -3666,7 +3666,7 @@
    "route": "/finance/refunds/:id",
    "ui_id": "UI-29",
    "mode": "從佇列進入的單案詳情。待獨立覆核時顯示覆核表單，已送出顯示外部處理中，待對帳顯示結果未知。",
-   "entry": "工作區導覽「財會與獎金」進入「退款案件」，在退款工作佇列點案件。限 finance_operator 或 finance_checker，核准只給非製單的 finance_checker。",
+   "entry": "工作區導覽「財會與獎金」進入「退款案件」，在退款工作佇列點案件。佇列限 finance_operator 或 finance_checker，service_agent 可用網址唯讀單案，核准只給非製單的 finance_checker。",
    "mode_anchor": {
     "file": "apps/admin/src/screens/finance.tsx",
     "symbol": "RefundDetails",
@@ -3710,7 +3710,7 @@
      "file": null
     }
    ],
-   "gap": "詳情頁的「重查進度」只重讀內部狀態。真正查原退款須另到作業與事件頁。沒有依原案安全重送及其查證依據。不能退回製單，只能核准或拒絕，後端雖支援 request_changes，畫面沒有選項。「向 PSP 送出已核准退款」只對 refund_service 服務身分開放，員工看不到。缺受款方式驗證、待查額占用與明確失敗後的補正。提交與最後查詢時間固定顯示未提供。",
+   "gap": "詳情頁的「重查進度」只重讀內部狀態。真正查原退款須另到作業與事件頁。沒有依原案安全重送及其查證依據。不能退回製單，畫面只有核准與拒絕。後端雖接受 request_changes，但 approve_refund 會和拒絕一樣設為 rejected，不會回到製單人。「向 PSP 送出已核准退款」只對 refund_service 服務身分開放，員工看不到。缺受款方式驗證、待查額占用與明確失敗後的補正。提交與最後查詢時間固定顯示未提供。",
    "states": {
     "loading": {
      "applicable": true,
@@ -3843,7 +3843,7 @@
    "route": "/aml/cases/:id",
    "ui_id": "UI-10",
    "mode": "受限案件詳情內的「調查來源」區塊，列出篩檢結果、名單與政策版本及第三人付款，下方接調查作業表單。",
-   "entry": "工作區導覽「法遵與 AML」進入受限佇列，點案件編號。限 aml_officer 或 aml_supervisor，送出調查作業只給 aml_officer。",
+   "entry": "工作區導覽「法遵與 AML」進入受限佇列，點案件編號。aml_officer 與 aml_supervisor 看得到全部受限案件，送出調查作業只給 aml_officer。internal_auditor（同時具 platform_admin 者除外）也會看到受限佇列，但只列取得期限內調閱授權的案件且唯讀；其導覽指向 /compliance，須由「我的工作」或直接網址進入。",
    "mode_anchor": {
     "file": "apps/admin/src/features/aml_cft/AmlWorkbench.tsx",
     "symbol": "AmlCaseDetail",
@@ -3857,7 +3857,7 @@
     {
      "ui_id": "UI-09",
      "route": "/aml/cases",
-     "note": "受限案件佇列。非 AML 角色在同一路由只看到中性檢核狀態"
+     "note": "受限案件佇列。AML 角色與 internal_auditor 以外的身分在同一路由只看到中性檢核狀態"
     }
    ],
    "actions": [
@@ -3933,7 +3933,7 @@
    "route": "/aml/cases/:id",
    "ui_id": "UI-10",
    "mode": "受限案件詳情下方的表單。aml_officer 看到調查動作與「要求加強審查」選項。aml_supervisor 看到退回補正、核定解除與核定限制。兩者都依 allowed_actions 顯示。",
-   "entry": "工作區導覽「法遵與 AML」進入受限佇列，點案件編號後捲到處理表單。限 aml_officer 或未經手本案的 aml_supervisor。",
+   "entry": "工作區導覽「法遵與 AML」進入受限佇列，點案件編號後捲到處理表單。處理表單限 aml_officer 或未經手本案的 aml_supervisor；取得調閱授權的 internal_auditor 只能唯讀。",
    "mode_anchor": {
     "file": "apps/admin/src/features/aml_cft/AmlWorkbench.tsx",
     "symbol": "AmlCaseDetail",
@@ -4106,7 +4106,7 @@
    "route": "/compliance",
    "ui_id": "UX4-17",
    "mode": "預設分頁「廣告與活動素材」。選取清單中的素材後，下方顯示版次內容、前版比較與可用的審查表單。",
-   "entry": "工作區導覽「法遵與 AML」。marketing、compliance_reviewer、compliance_supervisor 會直接到 /compliance。建稿與送審限 marketing，覆核限 compliance_reviewer。",
+   "entry": "工作區導覽「法遵與 AML」。marketing、compliance_reviewer、compliance_supervisor、internal_auditor 會直接到 /compliance。建稿與送審限 marketing，覆核限非建稿人的 compliance_reviewer 或 compliance_supervisor，internal_auditor 唯讀。",
    "mode_anchor": {
     "file": "apps/admin/src/features/compliance/Materials.tsx",
     "symbol": "MaterialDetail",
@@ -4139,7 +4139,7 @@
      "file": "apps/admin/src/features/compliance/Materials.tsx"
     }
    ],
-   "gap": "沒有有效期間或活動場次欄位，因此不能限制何時可用，也沒有已到期狀態。內容只有文字，沒有文件或影音預覽與預覽失敗阻擋。缺宣稱與績效來源、正式研究引用、資料時點、必要揭露及送件備查判斷。退修意見是整版理由，不能逐頁或逐項定位。版本比較只並列前版全文，不標示重要數字與揭露差異。清單不能依狀態篩選。",
+   "gap": "沒有有效期間欄位，活動只有「活動／歸因來源識別碼」，因此不能限制何時可用，也沒有已到期狀態。內容只有文字，沒有文件或影音預覽與預覽失敗阻擋。缺宣稱與績效來源、正式研究引用、資料時點、必要揭露及送件備查判斷。退修意見是整版理由，不能逐頁或逐項定位。版本比較只並列前版全文，不標示重要數字與揭露差異。清單不能依狀態篩選。",
    "states": {
     "loading": {
      "applicable": true,
@@ -4195,7 +4195,7 @@
    "route": "/compliance",
    "ui_id": "UX4-17",
    "mode": "同一素材詳情的下半部。有可用核准版時顯示使用登錄或撤回表單，並固定列出歷史使用、來源與成本。",
-   "entry": "工作區導覽「法遵與 AML」到 /compliance，在素材清單選取已有核准版的素材。登錄使用限 marketing，撤回限 compliance_supervisor。",
+   "entry": "工作區導覽「法遵與 AML」到 /compliance，在素材清單選取已有核准版的素材。登錄使用限 marketing，撤回限非建稿人的 compliance_supervisor。",
    "mode_anchor": {
     "file": "apps/admin/src/features/compliance/Materials.tsx",
     "symbol": "MaterialDetail",
@@ -4223,7 +4223,7 @@
      "file": null
     }
    ],
-   "gap": "使用登錄只填位置、文字證據、成本與轉換數，沒有 URL 快照、上線時段與實際內容。不能比對實際內容與核准版的差異。缺活動講者資格、場次與必要申報回執。撤回只作用於內部核准版，不能選通路，也不會逐通路撤下。頁面只提示外部撤下狀態未知，沒有查原撤回結果或剩餘曝光。",
+   "gap": "使用登錄填使用位置／活動場次識別碼、文字證據、成本、有效機會數與轉換數，沒有 URL 快照、上線時段與實際內容。不能比對實際內容與核准版的差異。活動場次只有識別碼，缺講者資格與必要申報回執。撤回只作用於內部核准版，不能選通路，也不會逐通路撤下。頁面只提示外部撤下狀態未知，沒有查原撤回結果或剩餘曝光。",
    "states": {
     "loading": {
      "applicable": true,
@@ -4307,7 +4307,7 @@
      "file": "apps/admin/src/features/compliance/Policies.tsx"
     }
    ],
-   "gap": "以固定文件清單為主，沒有法規或產品變更事件清單，也不能記錄變更來源。影響只有一段文字，沒有逐項責任人、權限、規則與流程清單。沒有生效日與過渡安排欄位，核准時直接帶入合成生效時間。前置未完成沒有檢核清單或例外核准。退回不能指定負責人逐項修正。",
+   "gap": "以固定文件清單為主，沒有法規或產品變更事件清單，也不能記錄變更來源。影響只有一段文字，每份文件只標一個責任職務，沒有逐項責任人、權限、規則與流程清單。沒有生效日與過渡安排欄位，核准時直接帶入合成生效時間。前置未完成沒有檢核清單或例外核准。退回不能指定負責人逐項修正。",
    "states": {
     "loading": {
      "applicable": true,
@@ -4363,7 +4363,7 @@
    "route": "/admin/access",
    "ui_id": "UI-33",
    "mode": "區塊。以「選擇人員」下拉選人後，顯示任職、有效職務、複核期限與沿革；展開「提出人員異動或申報」並選到職、調職、資格登錄或代理。",
-   "entry": "左側「人員與權限」。提出資格／職務異動需 hr_operator；覆核需 hr_supervisor，且不得為提出人或本人。其他人員只看得到自己。compliance_supervisor 也可覆核，但沒有此導覽入口。",
+   "entry": "左側「人員與權限」。提出資格／職務異動需 hr_operator；覆核需 hr_supervisor，且不得為提出人或本人。人資與法遵角色看得到全部人員，其他人員只看得到自己。compliance_supervisor 也可覆核，但沒有此導覽入口。",
    "mode_anchor": {
     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
     "symbol": "StaffDetail",
@@ -4391,7 +4391,7 @@
      "file": "apps/admin/src/features/people/api.ts"
     }
    ],
-   "gap": "只有單一人員下拉，沒有到職、異動、資格到期、訓練缺口清單。未列允許專業操作對照，資格起訖只散在沿革，摘要不顯示資格狀態。退回後只能另送一筆新異動，沒有連回原件的補正證明版本。代理表單只填被代理人與授權範圍，不列可移轉案件。沒有核驗來源故障狀態。",
+   "gap": "只有單一人員下拉，沒有到職、異動、資格到期、訓練缺口清單。未列允許專業操作對照，資格起訖只散在沿革，摘要不顯示資格狀態。退回後只能另送一筆新異動，沒有連回原件的補正證明版本。代理表單填被代理人、授權範圍與期限，不列可移轉案件。沒有核驗來源故障狀態。",
    "states": {
     "loading": {
      "applicable": true,
@@ -4447,7 +4447,7 @@
    "route": "/admin/access",
    "ui_id": "UI-33",
    "mode": "區塊。選人後在「提出人員異動或申報」把異動類型切到「訓練紀錄」，填課程代碼、有效期限與證據；覆核者在沿革該筆核准或退回。",
-   "entry": "左側「人員與權限」，選人後選異動類型「訓練紀錄」。登錄需 hr_operator；核准或退回需 hr_supervisor，且不得為提出人或本人。",
+   "entry": "左側「人員與權限」，選人後選異動類型「訓練紀錄」。登錄需 hr_operator；核准或退回需 hr_supervisor 或 compliance_supervisor，且不得為提出人或本人；compliance_supervisor 沒有此導覽入口，只能用直接網址。",
    "mode_anchor": {
     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
     "symbol": "ChangeFields",
@@ -4495,7 +4495,7 @@
     },
     "denied": {
      "applicable": true,
-     "reason": "核實完成證明限人資覆核者，本人不可核自己的課程"
+     "reason": "核實完成證明限人資主管或法遵主管，本人不可核自己的課程"
     },
     "changed": {
      "applicable": true,
@@ -4531,7 +4531,7 @@
    "route": "/admin/access",
    "ui_id": "UI-33",
    "mode": "區塊。選本人後把異動類型切到「個人交易申報」或「揭露利益衝突」；同頁下方「研究簽署待辦與沿革」可記錄迴避或改派。",
-   "entry": "左側「人員與權限」，簽章分析師選本人後申報。研究主管沒有此導覽，須由「我的工作」的「研究簽署迴避與改派」待辦進入改派。核決需 compliance_supervisor，但側欄沒有入口，只能用直接網址。",
+   "entry": "左側「人員與權限」，有此導覽的角色（例如簽章分析師）選本人後申報。解除利益衝突由 compliance_reviewer 或 compliance_supervisor 提出，申報人自己不能提。研究主管沒有此導覽，須由「我的工作」的「研究簽署迴避與改派」待辦進入改派。核決需 compliance_supervisor，但側欄沒有入口，只能用直接網址。",
    "mode_anchor": {
     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
     "symbol": "ChangeFields",
@@ -4703,7 +4703,7 @@
    "status": "partial",
    "route": "/audit/evidence",
    "ui_id": "UI-32",
-   "mode": "分頁「稽核計畫與改善」中選取計畫後的詳情區塊，含證據索引、唯讀原始證據、查核底稿與缺失指派。預設分頁「原始稽核證據」另列稽核事件。",
+   "mode": "分頁「稽核計畫與改善」中選取計畫後的詳情區塊，含證據索引、唯讀原始證據、查核底稿與缺失指派。預設分頁「原始稽核證據」另列稽核事件，並可建立證據匯出。",
    "entry": "左側「內部稽核」，按「稽核計畫與改善」後從計畫清單選一筆已核定計畫。新增底稿與缺失限主辦的 internal_auditor。",
    "mode_anchor": {
     "file": "apps/admin/src/features/audit/Plan.tsx",
@@ -4732,7 +4732,7 @@
      "file": "apps/admin/src/features/audit/Plan.tsx"
     }
    ],
-   "gap": "只能查看已鎖樣本的快照中繼資料與雜湊，不能針對缺口要求原證據。沒有控制檢核項、應有與實有證據對照、樣本時間線或管理單位說明。結論為自由文字，沒有證據不足或限制標記。調閱權限不足只顯示錯誤，不能申請限目的調閱。來源未涵蓋研究、簽署與交付。",
+   "gap": "只能查看已鎖樣本的快照中繼資料與雜湊，不能針對缺口要求原證據。沒有控制檢核項、應有與實有證據對照、樣本時間線或管理單位說明。結論為自由文字，沒有證據不足或限制標記。調閱權限不足只顯示錯誤，不能申請限目的調閱。計畫可選的來源未涵蓋研究、簽署與交付。",
    "states": {
     "loading": {
      "applicable": true,
@@ -4821,7 +4821,7 @@
      "file": "apps/admin/src/features/audit/Plan.tsx"
     }
    ],
-   "gap": "四個動作都有控制項，但報告只留存在系統，沒有正式提交、收件或申報回執。缺根因、控制期間、複查方法與樣本、殘餘風險欄位。沒有展延核定，也不能從已結案缺失開關聯再發案。清單未依到期、待複查、再發、已結案分類。責任單位只有財會與客服。",
+   "gap": "四個動作都有控制項，但報告只留存在系統，沒有正式提交、收件或申報回執。缺根因、控制期間、複查方法與樣本、殘餘風險欄位。沒有展延核定，也不能從已結案缺失開關聯再發案。各筆會標示到期與處理狀態，但清單未依到期、待複查、再發、已結案分類。責任單位只有財會與客服。",
    "states": {
     "loading": {
      "applicable": true,
@@ -4877,7 +4877,7 @@
    "route": "/admin/access",
    "ui_id": "UI-33",
    "mode": "區塊。選人後把異動類型切到職權申請、撤除職權、職權定期複核或離職；沿革逐筆顯示核決狀態與目前是否生效。",
-   "entry": "左側「人員與權限」。申請、撤除、複核與離職由 hr_operator 提出；核准由 hr_supervisor，且不得為提出人或本人。platform_admin 可進入，但只看得到本人。",
+   "entry": "左側「人員與權限」。申請、撤除、複核與離職由 hr_operator 提出；核准由 hr_supervisor 或 compliance_supervisor，且不得為提出人或本人；compliance_supervisor 沒有此導覽入口，只能用直接網址。platform_admin 可進入，但人員資料只看得到本人，頁尾另有開發用合成身分的角色表。",
    "mode_anchor": {
     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
     "symbol": "AccessFields",
@@ -5055,7 +5055,7 @@
    "route": "/operations/jobs",
    "ui_id": "UI-34",
    "mode": "同頁按「資安事件」或「個資請求」切換工作頁，輸入案號 UUID 查詢單案後，才顯示處理狀態與可用操作。",
-   "entry": "左側「系統與資安」需 platform_admin，再按「資安事件」。「個資請求」限 cms_operator、compliance_reviewer、compliance_supervisor；其中法遵審查員可由簽署頁的恢復連結進入，另兩者沒有導覽，只能用直接網址。",
+   "entry": "左側「系統與資安」需 platform_admin，再按「資安事件」。「個資請求」限 cms_operator（受理、重查、處置、回覆）、compliance_reviewer（評估送核）、compliance_supervisor（核准）；其中法遵審查員可由簽署頁的恢復連結進入，另兩者沒有導覽，只能用直接網址。",
    "mode_anchor": {
     "file": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx",
     "symbol": "modes",
@@ -5143,7 +5143,7 @@
    "status": "partial",
    "route": "/crm/funnel",
    "ui_id": "UI-21",
-   "mode": "頁面主體「經營分析與單位服務經濟」。可填基準期間比較，按來源按鈕展開明細，按「查資料缺口」展開缺口區塊；具財務權限者另見三條服務鏈成本。",
+   "mode": "頁面主體「經營分析與單位服務經濟」。可填基準期間比較，按來源按鈕展開明細，按「查資料缺口」展開缺口區塊；具財務權限者另見三條服務鏈成本。sales_supervisor 與 marketing 在同頁下方另見「業務績效與篩選品質」的來源 cohort（即 S12.3）與「漏斗看板」。",
    "entry": "左側「經營分析」。財務、研究主管、研究覆核、適合度審查、業務主管、行銷、交付、客服、稽核與平台管理角色可見；各指標與明細再依角色限制。",
    "mode_anchor": {
     "file": "apps/admin/src/features/analytics/AnalyticsWorkbench.tsx",
@@ -5177,7 +5177,7 @@
      "file": "apps/admin/src/features/analytics/AnalyticsDataGaps.tsx"
     }
    ],
-   "gap": "「提出改善」雖可開啟草稿，但正式畫面沒有傳入承接端，只顯示承接端未接通，無法建立工作。沒有客戶 cohort、服務單位經濟、研究合規成本、營運品質四種視圖，也沒有趨勢圖。缺預期貢獻與客戶投資結果可信度。資料缺口只列原因，不能派給資料責任人。",
+   "gap": "「提出改善」雖可開啟草稿，但正式畫面沒有傳入承接端，只顯示承接端未接通，無法建立工作。沒有客戶 cohort、服務單位經濟、研究合規成本、營運品質四種可切換的視圖，也沒有趨勢圖。相近內容分散在同頁：指派群組可依來源、方案與規則篩選，來源 cohort 與漏斗只給 sales_supervisor 與 marketing，每戶服務成本與服務鏈成本依財務權限顯示。缺預期貢獻與客戶投資結果可信度。資料缺口只列原因，不能派給資料責任人。",
    "states": {
     "loading": {
      "applicable": true,

@@ -35,19 +35,46 @@
 | 模式 | 問題 | 任務 |
 |---|---|---|
 | S00.2 | `sales`、`service_agent` 能開客戶清單，但後端不允許讀 360 | UX5-PROFILE |
+| S02.1、S02.2 | 「查詢服務影響」必得 403：`catalog/service.py:224` 要求 `catalog:service_impact:read`，`pantheon_intake/plugin.py:39` 的身分解析沒有供應 scope | UX5-CATALOG |
 | S03.1、S03.2 | `suitability_reviewer` 沒有導覽入口，只能直接輸入網址 | UX5-MATCH |
 | S04.2 | 讀申辦要 `cms_operator`，送出決定要 `company_acceptor`，沒有單一身分能走完 | UX5-SUBSCRIPTION |
+| S04.3 | 暫停服務權益要 `contract_supervisor`，但契約只給 `contract_operator` 讀，沒有單一身分按得到 | UX5-SUBSCRIPTION |
+| S06.1、S10.1 | `compliance_reviewer` 可覆核研究，但讀不到決策佇列與候選，只能直接輸入網址 | UX5-RESEARCH、UX5-MEMBER |
 | S06.1 | 「開啟目前報告版本」依賴 `current_report_version_id`，後端找不到寫入處 | UX5-RESEARCH |
 | S08.1 | 重試只給 `delivery_supervisor`，但清單只開放 `delivery_operator` 與 `service_agent` | UX5-DELIVERY |
+| S08.2 | 能讀發布的角色都不能撤回或更正，沒有單一身分能走完 | UX5-DELIVERY |
+| S12.4 | 「預演（dry_run）」必得 403：`ownership_pool/service.py:811` 只接受 `ownership_service` 服務身分 | UX5-ATTRIBUTION |
+| S14.3 | 「查看成本明細」必得 403：`service_cases/service.py:783` 要求 `service_cost:read`，`service_cases/plugin.py:74` 的身分解析沒有供應 scope | UX5-SERVICE |
 | S15.4、S15.5 | 核決人無法載入別人建立的批次或政策，核定按鈕走不到 | UX5-BONUS |
+| S16.2 | 後端接受 `request_changes`，但 `approve_refund` 一律設為 `rejected`，不會退回製單 | UX5-REFUND |
+| S17.1 | `internal_auditor` 可讀獲授權的受限案件，但導覽指向 `/compliance` | UX5-AML |
+| S19.1、S19.2、S19.3、S21.1 | `compliance_supervisor` 可覆核人員異動，但沒有「人員與權限」導覽 | UX5-PEOPLE |
+
+## 退修紀錄（`d8464343`）
+
+獨立審查指出對照表敘述與程式不符。這次只改本目錄，樣式、測試、60 個編號、5 個 missing 與 11 種狀態的適用判定都沒有變動。審查各項均以 `code_sha` 版本的程式核對後改正：
+
+| 審查項 | 改正的列 |
+|---|---|
+| (1) 服務影響查詢與開啟方式 | S02.1、S02.2，並列入上表 |
+| (2) 角色遺漏 | S05.2、S06.1、S17.1、S18.1、S19.2、S21.1 |
+| (3) 撤回會取消排隊交付 | S08.2 |
+| (4) 同頁其他區塊 | S12.3、S21.4 |
+| (5) 遺漏欄位與後端行為 | S00.2、S04.1、S11.3、S13.3、S16.2、S18.2 |
+
+其餘各列的角色限制與「沒有／只有／限」敘述也逐列對過前後端程式，另改正 22 列：S01.1、S03.1、S04.2、S04.3、S05.1、S07.1、S08.1、S10.1、S12.1、S12.4、S14.1、S14.2、S14.3、S15.1、S15.4、S17.2、S18.3、S19.1、S19.3、S20.2、S20.3、S21.3。S16.2 也補上讀取角色。複查時新發現 S12.4 與 S14.3 的必拒絕操作、S04.3 的角色斷點，都已列入上表。
+
+必得 403 的三項以讀程式為準，沒有對正式組裝逐一送出請求（行程內探測因執行核准逾時而未執行）。既有測試 `test_ux5_cost_composition.py` 另驗證正式組裝的客服主管沒有 `service_cost:read`。
 
 ## 執行紀錄
 
 | 命令或執行 | 版本 | 結果 |
 |---|---|---|
 | Actions [51245572112](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51245572112)，`workflow_dispatch` | `8f189ac0b6c0666fce905ed34d300c542c3ca05c`，含樣式與瀏覽器案例，尚無對照表 | 三個 job 都成功。Node 3157 通過、0 失敗、0 略過，其中 `Workbench verified 1280, 1440, 1600` |
-| `node --test apps/admin/tests/foundation.test.mjs` | 本機工作樹 | 108 通過、0 失敗、1 略過（瀏覽器案例） |
-| `python -m pytest -q qa/test_ux_v5_foundation.py qa/test_ui_registry.py` | 本機工作樹 | 38 通過、0 失敗 |
-| `scripts/validate_docs.py`、`scripts/check_public_repository.py` | 本機工作樹 | 通過 |
+| 候選 PR CI [51258723879](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51258723879) | `d8464343`，退修前候選 | `ux5-uat`、`contracts-and-documentation`、`database-runtime-and-isolation` 都成功 |
+| `node --test apps/admin/tests/foundation.test.mjs` | 退修後工作樹，先建置 `apps/admin/dist` | 108 通過、0 失敗、1 略過（瀏覽器案例） |
+| `python -m pytest -q qa/test_ux_v5_foundation.py qa/test_ui_registry.py` | 退修後工作樹 | 38 通過、0 失敗 |
+| `python -m pytest -q`：`test_ux5_cost_composition.py`、`test_ux5_service_impact_http.py`、`ownership_pool/test_authorization.py` | 退修後工作樹 | 51 通過、0 失敗 |
+| `scripts/validate_docs.py`、`scripts/check_public_repository.py` | 退修後工作樹 | 通過 |
 
 候選 SHA 的完整 CI 以該 PR 的執行結果為準，沒有用上表代替。
