@@ -506,7 +506,9 @@ test("leaving the page during a command keeps its key, and a late failure cannot
   assert.equal(ui.panel().innerHTML, shown);
   await ui.click("關閉");
   await until(() => !ui.panel());
-  assert.ok(ui.entry("model-a", "查看恢復收據"));
+  // The list read on return already holds v7, so the settled request needs no further notice.
+  assert.match(ui.row("model-a").textContent, /已核准上架/);
+  assert.doesNotMatch(ui.row("model-a").textContent, /恢復/);
   const keys = ui.server.posts().map(call => call.headers["idempotency-key"]);
   assert.deepEqual(keys, [keys[0], keys[0]]);
   await assertWritten(ui, 1);
