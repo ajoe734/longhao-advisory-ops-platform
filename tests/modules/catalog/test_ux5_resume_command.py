@@ -11,12 +11,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from jsonschema import Draft202012Validator
 import pytest
 
 from modules.catalog import CatalogRepository, PortfolioCatalogService
+from modules.catalog.domain import CatalogReview, utc_now
 from modules.catalog.service_impact import ServiceLink, ServiceLinkSnapshot
 from modules.pantheon_intake.domain import (
     ActorContext,
@@ -29,6 +34,8 @@ from modules.pantheon_intake.domain import (
     ValidationError,
 )
 from qa.test_ux_v4_catalog import catalog_snapshot
+import test_ux5_postgres_recovery as pg_cases
+from test_ux5_postgres_recovery import cluster, pg  # noqa: F401 - fixtures
 
 
 TENANT = str(uuid4())
@@ -967,3 +974,168 @@ def test_mid_transaction_failure_rolls_back_confirm_resume_risk_completely(catal
         _confirm_risk(service, paused)
     assert service.repository.snapshot() == before
     assert service.get_staff(STAFF_COMPLIANCE, paused["id"]).data["listing_state"] == "paused"
+
+
+# ------------------------------------ takeover review findings (Claude)
+
+
+def test_confirm_resume_risk_event_matches_the_registered_schema(catalog):
+    """The event name is already registered and its v1 payload is closed."""
+    service, _, _ = catalog
+    confirmed = _confirm_risk(service, _paused_approved(service)).data
+    event = max(_outbox_events(service, confirmed["id"]), key=lambda e: e.sequence_no)
+    schemas = Path(__file__).resolve().parents[3] / "events" / "schemas"
+    schema = json.loads((schemas / f"{event.event_type}.v1.schema.json").read_text(encoding="utf-8"))
+    Draft202012Validator(schema).validate(event.envelope())
+    assert event.payload["listing_state"] == "paused"
+
+
+def test_approved_listing_cannot_be_published_with_new_subscriptions_kept_paused(catalog):
+    """Restoring ``approved`` republishes the listing, so the narrower scope cannot be honoured."""
+    service, _, clock = catalog
+    confirmed, body = _prepare_resumable(service, clock, _paused_approved(service))
+    body["resume_scope"]["new_subscriptions"] = "keep_paused"
+    before = service.repository.snapshot()
+    with pytest.raises(ConflictError) as exc:
+        _call_resume(service, confirmed, body)
+    assert exc.value.code == "catalog_resume_scope_unsupported"
+    assert service.repository.snapshot() == before
+    assert service.list_public(MEMBER).data["items"] == []
+
+
+@pytest.mark.parametrize("field", ["new_subscriptions", "existing_services"])
+@pytest.mark.parametrize("value", [[], {}, None, True])
+def test_malformed_resume_scope_is_a_validation_error(catalog, field, value):
+    service, port, clock = catalog
+    confirmed, body = _prepare_resumable(service, clock, _paused_approved(service))
+    calls = len(port.calls)
+    body["resume_scope"][field] = value
+    with pytest.raises(ValidationError) as exc:
+        _call_resume(service, confirmed, body)
+    assert exc.value.field_name == f"resume_scope.{field}"
+    assert len(port.calls) == calls
+
+
+def test_excluded_pending_application_is_not_also_deferred(catalog):
+    service, _, clock = catalog
+    confirmed, body = _prepare_resumable(service, clock, _paused_approved(service))
+    body["excluded_service_refs"].append({"service_ref": str(PENDING_APP_A), "reason": "member_unsubscribed"})
+    body["excluded_service_refs"].append({"service_ref": str(FOREIGN_SERVICE), "reason": "contract_terminated"})
+    summary = _call_resume(service, confirmed, body).data["resume_summary"]
+    listed = {row["service_ref"]: row["in_service_impact"] for row in summary["non_resumable_services"]}
+    # A reference the verified links do not know stays marked as the caller's claim only.
+    assert listed[str(PENDING_APP_A)] is True and listed[str(FOREIGN_SERVICE)] is False
+    assert summary["deferred_application_refs"] == []
+
+
+def test_conditions_still_open_when_a_resume_is_accepted(catalog):
+    """Pins which DEV-11 conditions the command settles by other evidence; see the contract, section 3."""
+    service, _, clock = catalog
+    confirmed, body = _prepare_resumable(service, clock, _paused_approved(service))
+    readiness = service.check_resume_readiness(
+        STAFF_COMPLIANCE, confirmed["id"], expected_version=confirmed["version"],
+        expected_portfolio_ref=confirmed["portfolio_ref"],
+        expected_source_snapshot_sha256=confirmed["source_snapshot_sha256"],
+    ).data
+    assert {row["condition"]: row["reason"] for row in readiness["conditions"] if row["status"] != "satisfied"} == {
+        "pause_release": "release_not_recorded",
+        "source_recovery": "no_source_after_pause",
+        "risk_level": "no_source_after_pause",
+        "product_review": "review_predates_pause",
+        "compliance_review": "review_predates_pause",
+        "data_freshness": "pending_approval",
+        "display_rights": "pending_approval",
+    }
+    assert _call_resume(service, confirmed, body).data["listing_state"] == "approved"
+
+
+def test_confirm_resume_risk_preconditions_and_idempotency(catalog):
+    service, _, _ = catalog
+    paused = _paused_approved(service)
+    before = service.repository.snapshot()
+    with pytest.raises(StaleVersionError):
+        _confirm_risk(service, paused, expected_version=paused["version"] - 1)
+    with pytest.raises(ValidationError):
+        _confirm_risk(service, paused, expected_version=0)
+    with pytest.raises(ValidationError):
+        _confirm_risk(service, paused, idempotency_key=" ")
+    with pytest.raises(PreconditionRequiredError):
+        service.confirm_resume_risk(
+            STAFF_RESEARCH, paused["id"], {}, expected_version=None, expected_portfolio_ref=paused["portfolio_ref"],
+            expected_source_snapshot_sha256=paused["source_snapshot_sha256"], idempotency_key="confirm-001",
+        )
+    assert service.repository.snapshot() == before
+
+    first = _confirm_risk(service, paused, idempotency_key="confirm-001")
+    committed = service.repository.snapshot()
+    replay = _confirm_risk(service, paused, idempotency_key="confirm-001")
+    assert replay.idempotency_replayed is True and replay.data == first.data
+    with pytest.raises(ConflictError) as exc:
+        _confirm_risk(service, paused, idempotency_key="confirm-001", evidence_ref="synthetic://other")
+    assert exc.value.code == "idempotency_payload_mismatch"
+    assert service.repository.snapshot() == committed
+
+
+@pytest.mark.parametrize("step", ["_append_audit", "_append_event", "_staff_response"])
+@pytest.mark.parametrize("command", ["confirm", "resume"])
+def test_failure_after_any_write_step_leaves_nothing_behind(catalog, monkeypatch, step, command):
+    """Fail after the step has run, so its own writes must be undone too."""
+    service, _, clock = catalog
+    paused = _paused_approved(service)
+    confirmed, body = _prepare_resumable(service, clock, paused) if command == "resume" else (paused, None)
+    before = service.repository.snapshot()
+    real = getattr(service, step)
+
+    def late_failure(*args, **kwargs):
+        real(*args, **kwargs)
+        raise RuntimeError("injected late failure")
+
+    monkeypatch.setattr(service, step, late_failure)
+    with pytest.raises(RuntimeError, match="injected late failure"):
+        _call_resume(service, confirmed, body) if command == "resume" else _confirm_risk(service, paused)
+    assert service.repository.snapshot() == before
+
+
+# ------------------------------------ PostgreSQL storage as it is today
+
+
+def test_current_postgres_storage_refuses_both_commands_without_partial_rows(pg):
+    """No schema change ships here: until the contract's section 6 lands, PostgreSQL must fail closed."""
+    links = SyntheticLinks(SimpleNamespace(now=utc_now()))
+    links.is_fake = False
+    service = PortfolioCatalogService(pg_cases._repository(pg.dsn), environment="production", service_links=links)
+    record = pg_cases._ingest(service, pg_cases._source()).data
+    for version, step in enumerate(pg_cases.STEPS, 1):
+        record = pg_cases._review(service, record["id"], version, step).data
+    assert record["listing_state"] == "paused"
+    research = ActorContext(pg_cases.TENANT, pg_cases.RESEARCH, frozenset({"research_supervisor"}))
+    before = pg_cases._rows(pg)
+    with pytest.raises(ConflictError) as exc:
+        _confirm_risk(service, record, actor=research)
+    assert exc.value.code == "catalog_state_not_storable"
+    assert pg_cases._rows(pg) == before
+
+    # The review row itself is storable, so seed it to reach the resume command.
+    def seed(state):
+        row = state.records[(pg_cases.TENANT, record["id"])]
+        row.version += 1
+        row.updated_at = utc_now()
+        row.reviews.append(CatalogReview(
+            str(uuid4()), pg_cases.RESEARCH, "research_supervisor", "research_verified", "risk_reverified",
+            "synthetic://research-risk-check", row.updated_at,
+        ))
+
+    service.repository.atomic(seed)
+    actor = ActorContext(
+        pg_cases.TENANT, pg_cases.COMPLIANCE, frozenset({"compliance_supervisor"}), scopes=frozenset({SCOPE}),
+    )
+    confirmed = service.get_staff(actor, record["id"]).data
+    body = _resume_body(
+        confirmed, SimpleNamespace(now=utc_now()), service_impact_sha256=_preview_sha(service, confirmed, actor),
+    )
+    before = pg_cases._rows(pg)
+    with pytest.raises(ConflictError) as exc:
+        _call_resume(service, confirmed, body, actor=actor)
+    assert exc.value.code == "catalog_persistence_rejected"
+    assert pg_cases._rows(pg) == before
+    assert service.get_staff(actor, record["id"]).data == confirmed
