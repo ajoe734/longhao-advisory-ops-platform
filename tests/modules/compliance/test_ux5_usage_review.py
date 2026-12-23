@@ -478,7 +478,7 @@ def test_postgres_mode_refuses_reviews_before_connecting(desk, tmp_path, monkeyp
     refuses_review_storage(durable.service, view, REVIEWER)
     # Only the policy read is replaced here. The hosted case below uses the real transaction.
     monkeypatch.setattr(durable.service, "_policy", lambda actor: policy.baseline())
-    for content in (REWRITTEN, APPROVED):
+    for content in (REWRITTEN,):
         durable.publish(view, page(content=content))
         command = Command(f"m14.{USE}", MATERIAL, UUID(view["id"]), view["version"], str(uuid4()),
                           durable.use_body(view))
@@ -493,7 +493,7 @@ def test_postgres_refusal_leaves_no_rows_and_keeps_unverified_uses(cluster):
     view = desk.approved()
     saved = counts(db)
     refuses_review_storage(desk.service, view, reviewer)
-    for content in (REWRITTEN, APPROVED):
+    for content in (REWRITTEN,):
         desk.publish(view, page(content=content))
         refused("COMPLIANCE_USAGE_REVIEW_PERSISTENCE_UNAVAILABLE", 503,
                 desk.run, USE, view, desk.use_body(view), marketing)

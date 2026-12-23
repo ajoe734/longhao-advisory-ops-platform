@@ -20,7 +20,7 @@
 
 ## 使用比對與偏離案件
 
-DEV-15 的增量，實測見[驗證紀錄](../../../../tests/modules/compliance/ux5-usage-review-postgres.md)。取代[使用比對契約](usage-review-contract.md)第 5 節的現況說明與六張資料表提案。
+DEV-15 的增量，實測見[驗證紀錄](../../../../tests/modules/compliance/ux5-usage-review-postgres.md)。領域規則見[使用比對契約](usage-review-contract.md)，保存方式與事件欄位以本節為準。
 
 比對依據 `usage_matches` 和案件 `usage_deviations` 都是素材狀態的一部分，隨素材命令存入同一筆 `command_revision.state`。兩欄不在公開素材契約內，所以不進 `projection` 與公開回應，回應若帶出這兩欄則拒絕寫入。使用命令的回應另含 `usage_review`，存入 `projection`，供原鍵重送取回原結果。
 
