@@ -1,6 +1,6 @@
 # UX5-AUDIT-DEV-19 缺失改善展延的 HTTP 入口
 
-接回 [UX5-AUDIT](../../../project/ux-v5-workpackets/UX5-AUDIT.md) W03 的 UX5-UC-20-C-E02。本卡把 [DEV-18](ux5-finding-extension.md) 已有的兩個命令接到 HTTP，未改服務、儲存、OpenAPI、事件、權限表或畫面。S20.3 畫面接線於本入口合併後另行續派。UX5-AUDIT 的原交付、UX5-FOUNDATION 相依與外部驗收均保留。首次交審，無前輪退修。
+接回 [UX5-AUDIT](../../../project/ux-v5-workpackets/UX5-AUDIT.md) W03 的 UX5-UC-20-C-E02。本卡把 [DEV-18](ux5-finding-extension.md) 已有的兩個命令接到 HTTP，未改服務、儲存、OpenAPI、事件、權限表或畫面。S20.3 畫面接線於本入口合併後另行續派。UX5-AUDIT 的原交付、UX5-FOUNDATION 相依與外部驗收均保留。首個候選 `1c4f28dd` 的 CI 失敗，修復見[候選修復紀錄](#候選修復紀錄)。
 
 ## 開工查證
 
@@ -17,10 +17,11 @@
 - `actor` 拆成 `authenticate` 與 `admit`，讓 `mutate` 在角色遭拒時仍知道申請人。其他路由仍使用 `actor`，結果不變。
 - `response` 的 ETag 改為也能取 `extension.version`。
 
-需要審查者留意兩點：
+需要審查者留意三點：
 
 1. **拒絕紀錄。** 既有 `mutate` 只在匯流排回 403 時呼叫 `record_denial`。角色不符、非責任人與跨租戶在這之前就被擋下，既有命令不留紀錄，也有既有測試固定此行為。本卡驗收要求這三類都留紀錄，因此只對兩個展延命令，在同一處以同一個 `record_denial` 補記。紀錄寫在呼叫者自己的租戶，只含命令、計畫 ID、關聯 ID 與錯誤碼，不含本文。計畫不存在時對外同樣回 404，也會留一筆。既有命令未變，由 `test_existing_commands_keep_their_roles_and_records` 核對。
 2. **讀取路由。** 卡片只點名申請與核定。但 `AuditPlanDetail` 不公開展延，沒有讀取入口，複查者就無法取得 `extension_id` 與申請理由，核定入口無法實際使用。因此一併接上服務已有的 `read_finding_extensions`，沒有新增服務邏輯。讀取遭拒沿用其他 GET 的做法，不寫紀錄。
+3. **未登錄的操作人。** `core.audit_event` 的 `(tenant_id, actor_id)` 有外鍵指向 `core.actor`。通過身分驗證但未登錄於 `core.actor` 的人，拒絕紀錄寫不進去，展延命令會回 503 `AUDIT_PERSISTENCE_UNAVAILABLE`，不回原本的 403 或 404。請求仍被擋下，也沒有任何寫入。這與既有匯流排拒絕及其他模組的 `record_denial` 相同，寫入失敗就往外拋，本卡沒有另設例外。正式環境須先登錄操作人。
 
 ## 供契約維護者整合
 
@@ -91,7 +92,17 @@
 | 跨租戶、非責任人、無權角色遭拒並留紀錄 | `test_access_refusals_leave_a_denial_entry`、`test_denial_belongs_to_the_callers_tenant_and_holds_no_text` | 敗 → 過 |
 | 雙方讀到相同歷程，服務規則與未設定來源的回應 | `test_both_sides_read_the_same_history`、`test_service_rules_reach_the_caller`、`test_unavailable_without_a_provider` | 敗 → 過 |
 | 既有命令不放寬 | `test_existing_commands_keep_their_roles_and_records` | 過 → 過，屬回歸案例 |
-| 上述行為於 PostgreSQL 成立 | `test_postgres_http_extension` | 本機略過，**待 CI 實跑** |
+| 上述行為於 PostgreSQL 成立 | `test_postgres_http_extension` | `1c4f28dd` 於 CI 敗，修正後的案例本機略過，**待新候選 CI 實跑** |
+
+## 候選修復紀錄
+
+| 項目 | 內容 |
+| --- | --- |
+| 失敗候選 | `1c4f28ddee519f6a7cb656a50442783b6e8986f0`，[run 51325056713](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51325056713/job/158557703363) |
+| 失敗行為 | audit 目錄 289 過、1 敗。`test_postgres_http_extension` 的非責任人申請預期 404，實得 503。同一工作的其他測試目錄全過，其後步驟因此略過 |
+| 根因 | 案例前置資料不足。共用 `cluster` 只在 `core.actor` 登錄主查、複查者與責任人。非責任人與外租戶者未登錄，拒絕紀錄違反 `0001_domains.sql` 第 3391 行的外鍵。記憶體儲存沒有外鍵，所以本機未發現 |
+| 重現 | 以 `verify_population_schema.execute(..., standalone=True)` 在本機離線引擎（PostgreSQL 16.2）套用正式 migration，以這兩個身分寫入 `core.audit_event`。登錄前為 SQLSTATE 23503，登錄後寫入成功，4 項皆符。此模式不驗 RLS，也不經 HTTP |
+| 修正 | 只改測試。先確認未登錄者得到 503 且所有資料表不變，再登錄兩人，原有的 404 與留痕斷言不變。`http.py` 與 `35f0cf72` 相同，共用 `cluster` 未改 |
 
 ## 命令與結果
 
@@ -121,9 +132,15 @@ python3 -m longhao_platform.main --check
 | C | `35f0cf72` | **298 過、0 敗、0 略** | 0 |
 | D | `35f0cf72` | 189 過、0 敗、0 略 | 0 |
 | E | `35f0cf72` | 五項皆通過，契約維持 240 操作、407 schema。現有契約檢查沒有要求同步登錄新路由 | 各 0 |
+| A，修復後 | 本頁所在提交的測試檔 | 14 過、0 敗、1 略 | 0 |
+| B，修復後 | 同上 | **285 過、0 敗、5 略** | 0 |
+| `qa/test_ux_v4_audit.py`，修復後 | 同上 | 6 過、0 敗、0 略 | 0 |
+| E，修復後 | 同上 | 五項皆通過 | 各 0 |
+
+修復只動測試與本頁，C 全套與 D 未在本機重跑，由新候選的 CI 執行。
 
 - 五項略過都是需要授權 hosted runner 的 PostgreSQL 案，包含本卡新增的一項。
-- 交審提交只新增本頁，提交後重跑 `validate_docs.py`、`check_public_repository.py` 與 `git show --check HEAD`。
+- 首個候選的末筆提交只新增本頁，提交後重跑 `validate_docs.py`、`check_public_repository.py` 與 `git show --check HEAD`。
 - 未啟動伺服器、瀏覽器或 Docker。未驗畫面、實際代理與外部服務。
 - 測試期間 `origin/dev` 前進三筆至 `9e32f42a`，與本卡三個檔案無重疊，未合併。
 

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
-from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.types import Principal, utc_now
 from modules.audit.evidence import audit_schema
 from qa.test_ux_v4_audit import (
@@ -370,6 +370,15 @@ def test_postgres_http_extension(cluster, capsys):
             denied(post(client, target, value, actor, version=version), status, code)
             assert rows() == before and denials() == [*logged, (action, {code: "changed"})]
 
+        # An audit entry references core.actor. A caller missing there cannot be
+        # recorded, so the refusal itself fails closed and writes nothing.
+        before = rows(), denials()
+        for actor in (OTHER_OWNER, "outside-tenant"):
+            denied(post(client, path, body, actor, version=7), 503, "AUDIT_PERSISTENCE_UNAVAILABLE")
+        assert (rows(), denials()) == before
+        for tenant, actor in ((SYNTHETIC_TENANT_ID, PERSONAS_BY_KEY[OTHER_OWNER].id), (UUID(int=93), UUID(int=92))):
+            db.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
+                          VALUES (%s,%s,'synthetic-refused','human','synthetic')""", (tenant, actor))
         unauthorized(path, body, OTHER_OWNER, 7, 404, "AUDIT_FINDING_NOT_FOUND", REQUEST)
         unauthorized(path, body, "outside-tenant", 7, 404, "AUDIT_PLAN_NOT_FOUND", REQUEST)
         unauthorized(path, body, REVIEWER, 7, 403, "AUTHORIZATION_DENIED", REQUEST)
