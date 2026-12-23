@@ -1,15 +1,22 @@
 import { useEffect, useState } from "react";
-import { type Assignment, type AuditApi, type Plan, type Workspace, findingStates, kinds, planStates } from "./api";
+import { type Assignment, type AuditApi, type FindingExtensions, type Plan, type Workspace, findingStates, kinds, planStates } from "./api";
 import { Action, CommandView, Note, UnknownCommands, field } from "./forms";
+import { FindingExtension } from "./FindingExtension";
 import { FindingHistory, NewPlan, PlanDetail } from "./Plan";
 import "./audit.css";
 
-function AssignmentPanel({ api, row, onSaved }: { api: AuditApi; row: Assignment; onSaved: (historical: boolean) => void }) {
+function AssignmentPanel({ api, row, onSaved, onExtensionSaved }: {
+  api: AuditApi;
+  row: Assignment;
+  onSaved: (historical: boolean) => void;
+  onExtensionSaved: (saved: FindingExtensions, historical: boolean) => void;
+}) {
   const path = `/plans/${row.plan_id}/findings/${row.id}/remediation`;
+  const [extension, setExtension] = useState<FindingExtensions>();
   return <details>
     <summary>{row.title} · {findingStates[row.state]}</summary>
     <UnknownCommands api={api} path={path} />
-    <FindingHistory finding={row} />
+    <FindingHistory finding={row} extension={extension} />
     {(row.state === "open" || row.state === "returned") &&
       <Action scope="target" label={row.state === "returned" ? "重新提送補正" : "提交改善證據"} version={row.version}
         submit={(data, intent) => api.post<{ finding: Assignment }>(path, {
@@ -23,6 +30,8 @@ function AssignmentPanel({ api, row, onSaved }: { api: AuditApi; row: Assignment
         }}>
         <Note name="summary" label="改善說明" /><Note name="evidence" label="合成改善證據" max={4000} />
       </Action>}
+    <FindingExtension api={api} planId={row.plan_id} finding={row} version={row.version} mode="request"
+      extension={extension} onLoaded={setExtension} onSaved={onExtensionSaved} />
   </details>;
 }
 
@@ -113,6 +122,13 @@ function AuditSession({ api }: { api: AuditApi }) {
     setNotice(historical ? "已核對原請求回執。請以最新改善紀錄為準。" : "已提交改善證據，等候指定內稽複查。");
     setTick((n) => n + 1);
   };
+  const savedExtension = (saved: FindingExtensions, historical: boolean, fromPlan: boolean) => {
+    setNotice(historical
+      ? `已核對原請求回執（版本 ${saved.version}）。請以最新展延紀錄為準。`
+      : fromPlan ? "已保存展延核定結果。" : "已提交展延申請，等候指定獨立複查者核定。");
+    setTick((n) => n + 1);
+    if (fromPlan) setDetailTick((n) => n + 1);
+  };
 
   const content = <div className="audit-workspace">
     <section className="panel">
@@ -131,7 +147,8 @@ function AuditSession({ api }: { api: AuditApi }) {
         </ul>}
         {workspace.assignments.length > 0 && <section aria-label="我的缺失改善">
           <h4>我的缺失改善</h4>
-          {workspace.assignments.map((row) => <AssignmentPanel key={`${row.plan_id}:${row.id}`} api={api} row={row} onSaved={savedFinding} />)}
+          {workspace.assignments.map((row) => <AssignmentPanel key={`${row.plan_id}:${row.id}`} api={api} row={row}
+            onSaved={savedFinding} onExtensionSaved={(saved, historical) => savedExtension(saved, historical, false)} />)}
         </section>}
         {!workspace.plans.length && !workspace.assignments.length && <p>尚無指派的計畫或改善事項。</p>}
         {cursor && <button type="button" onClick={() => changePage("")}>回第一頁</button>}
@@ -139,7 +156,8 @@ function AuditSession({ api }: { api: AuditApi }) {
       </>}
     </section>
     {detailError ? <p role="alert">{detailError} <button type="button" onClick={() => select(selected)}>重新載入計畫</button></p> :
-      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan} /> :
+      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan}
+        onExtensionSaved={(saved, historical) => savedExtension(saved, historical, true)} /> :
       selected && workspace && <p role="status">載入計畫中…</p>}
   </div>;
   // select advances detailTick on every selection, page change and reload.

@@ -122,7 +122,10 @@ for (const owner of [false, true]) {
     const details = await mount(t, owner, open);
     checkDeadline(details, "已逾期");
     assert.match(details.textContent, /待改善/);
-    assert.doesNotMatch(details.textContent, /待獨立複查|退回補正|已結案|展延/);
+    assert.doesNotMatch(details.textContent, /待獨立複查|退回補正|已結案/);
+    const deadlineLine = [...details.querySelectorAll("p")].find(node => node.textContent.includes("原改善期限（UTC）"));
+    assert.ok(deadlineLine);
+    assert.doesNotMatch(deadlineLine.textContent, /展延|有效期限/);
   });
   for (const zone of ["Asia/Taipei", "America/Los_Angeles"]) {
     test(entry + " uses UTC through midnight in " + zone, async t => {

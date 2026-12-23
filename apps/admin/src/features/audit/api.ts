@@ -32,6 +32,40 @@ export type Finding = {
     id: string; summary: string; evidence_text: string; actor_id: string; at: string; sha256: string;
   }>; reviews: Array<{ decision: "return" | "close"; submission_sha256: string; note: string; actor_id: string; at: string }>;
 };
+export type ExtensionDeadlines = {
+  due_on: string;
+  effective_due_on: string;
+  original_overdue: boolean;
+  effective_overdue: boolean;
+};
+export type ExtensionDecision = ExtensionDeadlines & {
+  decision: "approve" | "reject";
+  note: string;
+  actor_id: string;
+  at: string;
+  request_sha256: string;
+};
+export type ExtensionEntry = ExtensionDeadlines & {
+  id: string;
+  actor_id: string;
+  at: string;
+  reason: string;
+  interim_controls: string;
+  residual_risk: string;
+  requested_due_on: string;
+  sha256: string;
+  decision: ExtensionDecision | null;
+};
+export type FindingExtensions = ExtensionDeadlines & {
+  plan_id: string;
+  version: number;
+  finding_id: string;
+  state: keyof typeof findingStates;
+  pending_id: string | null;
+  extensions: ExtensionEntry[];
+  policy_status: "TBD";
+};
+export type FindingExtensionReceipt = { extension: FindingExtensions };
 export type Assignment = Finding & { plan_id: string; version: number };
 export type PlanSummary = {
   id: string; version: number; title: string; kind: keyof typeof kinds;
@@ -89,6 +123,15 @@ const problems: Record<string, string> = {
   AUDIT_REMEDIATION_HASH_MISMATCH: "補正證據已更新，請重新載入。",
   AUDIT_REPORT_NOT_READY: "請確認證據已封存、每筆樣本都有底稿、所有缺失均已獨立結案。",
   AUDIT_PERIOD_INVALID: "結束日須晚於起始日。",
+  AUDIT_FINDING_NOT_FOUND: "找不到缺失或已無權檢視，請重新載入工作區。",
+  AUDIT_EXTENSION_PENDING: "此缺失已有待核定的展延申請，請先查詢展延紀錄並等待核定。",
+  AUDIT_EXTENSION_DECIDED: "此展延申請已完成核定，請重新查詢展延紀錄。",
+  AUDIT_EXTENSION_NOT_FOUND: "找不到指定的展延申請，請重新查詢展延紀錄。",
+  AUDIT_EXTENSION_DUE_DATE_INVALID: "申請新期限須晚於目前有效期限且不得早於今日（UTC）。",
+  AUDIT_REQUIRED_TEXT: "必填文字欄位不可僅填空白，請補齊後再送出。",
+  AUDIT_INVALID_REQUEST: "送出內容未符合契約格式，請核對欄位後再試。",
+  IDEMPOTENCY_PAYLOAD_CONFLICT: "同一請求識別鍵已用於不同內容，請核對原始紀錄。",
+  AUDIT_PERSISTENCE_UNAVAILABLE: "稽核儲存服務暫時無法完成寫入，請稍後核對紀錄。",
 };
 async function unpack<T>(response: Response): Promise<T> {
   if (response.ok) return response.json() as Promise<T>;
@@ -143,8 +186,37 @@ export class AuditApi {
 // A successful HTTP status alone does not establish which record was saved.
 function matchesReceipt(path: string, result: unknown, version: number | undefined,
   tenantId: string | undefined, data: Record<string, unknown>) {
-  const [, , planId, segment, findingId, action] = path.split("/");
+  const [, , planId, segment, findingId, action, extensionId, subAction] = path.split("/");
   const expected = (version ?? 0) + 1;
+  if (segment === "findings" && action === "extensions") {
+    const saved = (result as { extension?: FindingExtensions })?.extension;
+    if (!saved || saved.plan_id !== planId || saved.finding_id !== findingId || saved.version !== expected
+      || !Array.isArray(saved.extensions) || saved.policy_status !== "TBD"
+      || typeof saved.original_overdue !== "boolean" || typeof saved.effective_overdue !== "boolean") {
+      return false;
+    }
+    if (!extensionId && !subAction) {
+      const entry = saved.extensions.at(-1);
+      return saved.due_on === entry?.due_on && saved.effective_due_on === entry.effective_due_on
+        && typeof saved.pending_id === "string" && saved.pending_id.length > 0
+        && entry.id === saved.pending_id && entry.decision === null
+        && typeof entry.sha256 === "string" && entry.sha256.length > 0
+        && entry.reason === data.reason && entry.interim_controls === data.interim_controls
+        && entry.residual_risk === data.residual_risk && entry.requested_due_on === data.requested_due_on;
+    }
+    if (extensionId && subAction === "decision") {
+      const entry = saved.extensions.find(row => row.id === extensionId);
+      const decision = entry?.decision;
+      if (saved.pending_id !== null || !entry || !decision || saved.due_on !== entry.due_on || decision.decision !== data.decision
+        || decision.note !== data.note || decision.request_sha256 !== entry.sha256) {
+        return false;
+      }
+      return data.decision === "approve"
+        ? saved.effective_due_on === entry.requested_due_on
+        : saved.effective_due_on === decision.effective_due_on;
+    }
+    return false;
+  }
   if (action === "remediation") {
     const row = (result as { finding?: Assignment })?.finding;
     const submission = row?.submissions?.at(-1);
