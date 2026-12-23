@@ -9,7 +9,7 @@ from uuid import UUID, uuid5
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-from longhao_platform.types import PlatformError, utc_now
+from longhao_platform.types import PendingEvent, PlatformError, utc_now
 
 TAKEDOWN = "request_compliance_usage_takedown"
 RECHECK = "recheck_compliance_usage_takedown"
@@ -24,6 +24,8 @@ PENDING, STOPPED, UNKNOWN = "pending", "stopped", "unknown"
 MATCHES = "usage_matches"
 DEVIATIONS = "usage_deviations"
 STATE_FIELDS = frozenset({MATCHES, DEVIATIONS})
+# Proposed in persistence-contract.md. Emitted only where the event registry publishes it.
+EVENT = "compliance.usage_review_changed"
 SCOPE_FIELDS = ("purpose", "audience", "channel")
 # No approved company rule exists for these yet. They are reported, never inferred.
 POLICY_STATUS = {"filing_type": "TBD", "retention_period": "TBD", "validity_period": "TBD"}
@@ -212,6 +214,15 @@ def open_case(state: dict, row: Mapping, use: dict, comparison: Comparison) -> d
     }
     state.setdefault(DEVIATIONS, []).append(case)
     return case
+
+
+def changed_event(state: Mapping, case: Mapping, action: str, target: Mapping | None = None) -> PendingEvent:
+    """Identifiers only. Content, reasons and attachments stay in the case."""
+    takedown = target["takedown"] if target else None
+    return PendingEvent(EVENT, {
+        "compliance_material_id": state["id"], "case_id": case["id"], "target_id": target["id"] if target else None,
+        "request_id": takedown["request_id"] if takedown else None, "action": action,
+    })
 
 
 def find_case(state: Mapping, payload: Mapping) -> dict:

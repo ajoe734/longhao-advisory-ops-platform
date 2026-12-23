@@ -138,13 +138,10 @@ def denials(db):
     return db.execute("SELECT count(*) FROM core.audit_event WHERE outcome='denied'").fetchone()[0]
 
 
-def _usage(root, registry, material_id, actor=AUDITOR):
-    return durable(root, registry).service.material_usage(actor, UUID(material_id))
-
-
 def _replay(root, registry, steps):
     """A new service has neither the original attachments nor the channel source."""
     desk = durable(root, registry)
+    current = desk.usage({"id": str(steps[-1][0].aggregate_id)})
     replays = []
     for original, actor, _ in steps:
         replays.append(desk.service.execute(original, actor))
@@ -152,7 +149,7 @@ def _replay(root, registry, steps):
             **original.payload, "case_id": str(uuid4())}
         refused("IDEMPOTENCY_PAYLOAD_CONFLICT", 409, desk.service.execute, replace(original, payload=changed), actor)
     assert desk.source.reads == desk.source.lookups == []
-    return replays
+    return current, replays
 
 
 def _matched(root):
@@ -169,10 +166,10 @@ def test_matched_use_is_stored_and_read_back_by_a_new_process(cluster):
     view = result.response
     [use] = view["usage_review"]["uses"]
     assert use["content_status"] == "matched" and use["match"]["observations"][0]["differences"] == []
-    assert fresh(_usage, root, REGISTRY, view["id"]) == view["usage_review"]
 
     before = counts(db)
-    [again] = fresh(_replay, root, REGISTRY, [(original, actor, result)])
+    recovered, [again] = fresh(_replay, root, REGISTRY, [(original, actor, result)])
+    assert recovered == view["usage_review"]
     assert again.replayed and replace(again, replayed=False) == result
     assert counts(db) == before
 
@@ -223,7 +220,8 @@ def _open(root, registry):
 
 def _stop(root, registry, material_id):
     desk = durable(root, registry)
-    view = {"id": material_id, "version": 4, "usage_review": _usage(root, registry, material_id)}
+    recovered = desk.usage({"id": material_id})
+    view = {"id": material_id, "version": recovered["version"], "usage_review": recovered}
     desk.source.results["synthetic-post"] = stopped(executed_by=CHANNEL_OWNER.actor_id)
     desk.source.results["synthetic-mail"] = stopped(outcome="unknown", stopped_at=None)
     steps = []
@@ -232,11 +230,13 @@ def _stop(root, registry, material_id):
             original = command(name, view, payload)
             steps.append((original, EXECUTOR, desk.service.execute(original, EXECUTOR)))
             view = steps[-1][2].response
-    return steps
+    return recovered, steps
 
 
-def _finish(root, registry, view):
+def _finish(root, registry, material_id):
     desk = durable(root, registry)
+    recovered = desk.usage({"id": material_id})
+    view = {"id": material_id, "version": recovered["version"], "usage_review": recovered}
     refused("COMPLIANCE_TAKEDOWN_INCOMPLETE", 409, desk.close, view)
     [target] = [item for item in case(view)["targets"] if item["status"] == "unknown"]
     desk.source.results["synthetic-mail"] = stopped()
@@ -246,7 +246,7 @@ def _finish(root, registry, view):
     view = steps[0][2].response
     close = command(CLOSE, view, {"case_id": case(view)["id"], "reason": "合成複驗結論",
                                   "evidence_asset_id": desk.asset()})
-    return [*steps, (close, REVIEWER, desk.service.execute(close, REVIEWER))]
+    return recovered, [*steps, (close, REVIEWER, desk.service.execute(close, REVIEWER))]
 
 
 def test_review_continues_across_processes_and_replays_original_results(cluster, proposed):
@@ -256,25 +256,27 @@ def test_review_continues_across_processes_and_replays_original_results(cluster,
     opened = steps[0][2].response
     material_id = opened["id"]
     assert opened["uses"] == opened["metrics_by_source"] == [] and opened["version"] == 4
-    assert fresh(_usage, root, proposed, material_id) == opened["usage_review"]
 
-    steps += fresh(_stop, root, proposed, material_id)
+    recovered, stops = fresh(_stop, root, proposed, material_id)
+    assert recovered == opened["usage_review"]
+    steps += stops
     halfway = steps[-1][2].response
     assert {key: len(value) for key, value in case(halfway)["takedown_summary"].items()} == {
         "pending": 0, "stopped": 1, "unknown": 1}
-    assert fresh(_usage, root, proposed, material_id) == halfway["usage_review"]
 
-    steps += fresh(_finish, root, proposed, halfway)
+    recovered, last = fresh(_finish, root, proposed, material_id)
+    assert recovered == halfway["usage_review"]
+    steps += last
     closed = steps[-1][2].response
     assert closed["version"] == 10 and case(closed)["state"] == "closed"
-    assert fresh(_usage, root, proposed, material_id) == closed["usage_review"]
     for key in ("id", "use", "approval", "observations", "readback_reference", "opened_at"):
         assert case(closed)[key] == case(opened)[key]
     assert case(closed)["closure"]["actor_id"] == str(REVIEWER.actor_id)
 
     stored = counts(db)
     assert stored == tuple(count + 10 for count in before)
-    replays = fresh(_replay, root, proposed, steps)
+    recovered, replays = fresh(_replay, root, proposed, steps)
+    assert recovered == closed["usage_review"]
     assert all(item.replayed for item in replays)
     assert [replace(item, replayed=False) for item in replays] == [result for _, _, result in steps]
     assert counts(db) == stored

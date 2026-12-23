@@ -20,6 +20,7 @@ from longhao_platform.types import (
 
 from .repository import PostgresConfig
 from .service import CREATE, MATERIAL, POLICY, _digest, response_status
+from .usage_review import STATE_FIELDS
 
 
 def _unavailable():
@@ -186,7 +187,7 @@ class PostgresRepository:
         if (valid and event and status == response_status(cmd.name)
                 and (kind, uid, version) == (cmd.aggregate_type, cmd.aggregate_id, cmd.expected_version + 1)
                 and not state.keys() & projection.keys()):
-            response = {**state, **projection}
+            response = {**_published(state), **projection}
             if locator == _locator(cmd, actor, fingerprint, version, event, response):
                 return CommandResult(uid, version, response, (event,), True)
         # An incomplete/expired receipt is neither proof nor permission to rerun.
@@ -253,7 +254,8 @@ class PostgresRepository:
                                 f"Expected {command.expected_version}; current version is {current_version}.")
         result = handler(current.state if current else None, command, principal)
         if (not isinstance(result, HandlerResult) or result.classification not in AUDIT_CLASSIFICATIONS
-                or len(result.events) != 1 or not result.state.items() <= result.response.items()):
+                or len(result.events) != 1 or not STATE_FIELDS.isdisjoint(result.response)
+                or not _published(result.state).items() <= result.response.items()):
             raise PlatformError(500, "INVALID_HANDLER_RESULT")
         version = command.expected_version + 1
         projection = {k: v for k, v in result.response.items() if k not in result.state}
@@ -268,6 +270,11 @@ class PostgresRepository:
                 version=version, state=Jsonb(result.state), projection=Jsonb(projection),
                 receipt_id=receipt_id, audit_id=audit_id, event_id=event_id)
         return CommandResult(uid, version, result.response, (event_id,))
+
+
+def _published(state):
+    # Usage reviews are stored with the material but have no published field.
+    return {k: v for k, v in state.items() if k not in STATE_FIELDS}
 
 
 def _locator(cmd, actor, fingerprint, version, event_id, response):
