@@ -76,7 +76,7 @@ python scripts/check_public_repository.py
 
 ## 4. 缺口清單（G1–G9）與 Supervisor 寫入順序協調
 
-以下 9 項均已於 `task-137` 透過 `--runxfail` 實證在規格斷言失敗（`9 failed, 12 deselected`，退出碼 `1`）。交回 Supervisor 協調 `UX5-PRICING` 與 `UX5-REFUND` 之寫入順序後再排修：
+以下 9 項均已於測試實跑版 `82e6a13a2ec17bb7515fb6f73504a74ea0487b40` 透過 `--runxfail` 實證在規格斷言失敗（`9 failed, 12 deselected`，退出碼 `1`）。交回 Supervisor 協調 `UX5-PRICING` 與 `UX5-REFUND` 之寫入順序後再排修：
 
 | 缺口 | 受影響案例 | 觸發輸入 | 實際輸出（實跑觀測） | 規格預期 | 應修檔案／symbol | 寫入順序協調 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ python scripts/check_public_repository.py
 | 已符合案例零略過，缺口 `strict xfail` 另計 | 同上，全文零 `pytest.skip` | 不適用 → `12 passed, 9 xfailed, 0 failed, 0 skipped` | T 退出碼 `0`；G `--runxfail -k gap_g` 退出碼 `1`（`9 failed`） | Hosted CI 與 Claude 獨審待候選交接後收錄 |
 | 對照文件逐案列步驟、測試名、結果、程式位置與重現命令 | 本文 §3–§4 | 不適用 → 13 案與 G1–G9 全數列出 | `python scripts/validate_docs.py`（見提交前檢查） | 絕對路徑已排除 |
 | `ux5_subscription` 與既有 `contracts_entitlements` 皆退出 0 | [test_ux5_subflow_behavior.py](test_ux5_subflow_behavior.py)；既有 `tests/modules/contracts_entitlements/` | 基線 `contracts_entitlements` 42 過；新增 `ux5_subscription` 12 過 9 xfailed | T 退出碼 `0`；R1 退出碼 `0`（42 passed, 0 skipped）；R2 退出碼 `0`（5 passed, 0 skipped） | `tests/modules/contracts_entitlements` 與 `qa/` 須分開執行（各自 `conftest.py`） |
-| 差異僅含兩個指定檔案、同版 CI 與 Claude 獨審 | `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py`、`tests/modules/ux5_subscription/ux5-subflow-behavior.md` | 不適用 → 兩檔新增，無產品／既有測試／`qa/`／CI 修改 | `git diff --name-only origin/dev`；同版 CI 與獨審由 candidate lifecycle 記錄 | 瀏覽器證據、`UX5-FOUNDATION` 前置與母卡 `UX5-SUBSCRIPTION` 最終驗收全部保留 |
+| 差異僅含兩個指定檔案、同版 CI 與 Claude 獨審 | `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py`、`tests/modules/ux5_subscription/ux5-subflow-behavior.md` | 不適用 → 兩檔新增，無產品／既有測試／`qa/`／CI 修改 | `git diff --name-only origin/dev...HEAD`；同版 CI 與獨審由 candidate lifecycle 記錄 | 瀏覽器證據、`UX5-FOUNDATION` 前置與母卡 `UX5-SUBSCRIPTION` 最終驗收全部保留 |
 
 ## 6. 保留給原卡 `UX5-SUBSCRIPTION`
 
