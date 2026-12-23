@@ -32,7 +32,7 @@
 | 缺少必要權限拒絕啟用，斷線回 503 且不回落到記憶體 | DEV-7 `test_role_or_schema_damage_*`、`test_decision_host_*` | 通過 |
 | 候選與決策共用 core 資料表時只處理各自的資料 | 新增 `test_candidate_and_decision_stores_*` | 通過。兩者以相同 actor、相同鍵同時寫入，互不等待，各自只載入自己的事件與收據。重送後三張共用表逐列不變，候選的發布與消費程式不會處理決策事件。 |
 | PostgreSQL 16 案例在同版 CI 實跑且零略過 | 見「CI 選案缺口」 | **尚未滿足**，本機 16.2 已通過 |
-| 既有回歸全數通過 | 見「重跑與結果」 | 見下表 |
+| 既有回歸全數通過 | 見「重跑與結果」 | 通過 |
 
 競爭案例不靠時間巧合。第一個命令寫完所有資料後停在提交前，再由 `pg_locks` 確認第二個命令正在等待，然後才放行。
 
@@ -86,8 +86,8 @@ python3 -m pytest -q -ra tests/modules/catalog
 | 新增 15 案，自建叢集 | 15 | 0 | 0 |
 | 新增 15 案，`LONGHAO_TEST_DATABASE_URL` 指向一次性伺服器，連跑兩次 | 15、15 | 0 | 0 |
 | `pantheon_intake` 全目錄（含新增 15 案） | 110 | 0 | 0 |
-| `decision` 全目錄 | @DECISION@ | 0 | 0 |
-| `catalog` 全目錄 | @CATALOG@ | 0 | 0 |
+| `decision` 全目錄 | 147 | 0 | 0 |
+| `catalog` 全目錄 | 236 | 0 | 0 |
 
 使用外部伺服器時，測試建立的資料庫與登入都會刪除。migrations 建立的 `longhao_*` 群組角色會留在該伺服器，所以只能指向一次性伺服器。
 
