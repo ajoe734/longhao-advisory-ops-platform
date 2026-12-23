@@ -1099,3 +1099,27 @@ python3 -m pytest -q -rs --tb=short -p no:cacheprovider "$U"/{test_compliance,te
 #### 合併後通知清單
 
 合併後請通知下列模組儲存交付以本版 PostgreSQL 16 CI 結果補驗：`DECISION`、`DELIVERY`、`RESEARCH`、`MEMBER`、`PRICING`。本交付僅補齊 CI PostgreSQL 16 驗證門檻，不代表 `UX5-UAT` 整體或外部驗收完成。
+
+### UX5-UAT-DEV-22｜補登 #484、#485 新增的 PostgreSQL 16 儲存測試檔
+
+接回原卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 的 `ux5-uat` 離線檢查（保留原交付與外部驗收；本交付**不代表** `UX5-UAT` 整體驗收）。首次交付，無前輪退修。基準為 `origin/dev` `756f85fe8504bfbd969621a65d7b43502b3f8430`，清單修正版為 `bb0c5004b67cb9d2c4ccef561ad64840b1f1c4d3`，其後只補本節。最終候選 SHA 與同版 CI 見 [PR #494](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/494) head 與交接摘要。
+
+#484、#485 各新增一個儲存測試檔，合併時未登錄於 `pg16-module-storage` 的 `TARGETS`，使 dev 的盤點案例失敗。本卡只補登這兩檔，`TARGETS` 由 53 檔增為 55 檔，上方盤點已同步更新。
+
+| 驗收項 | 基準 `756f85fe` → 修正版 `bb0c5004` | 證據 | 限制 |
+| --- | --- | --- | --- |
+| 盤點案例修正前失敗、修正後通過 | 失敗，`unregistered` 恰為下列兩檔、`stale` 為空 → 通過，兩者皆空 | 下方單案命令 | 無 |
+| 兩檔在 PostgreSQL 16 實跑且零略過 | 未登錄 → `agora_review/test_ux5_agora_review_host.py` 35 筆、`compliance/test_ux5_subflow_behavior.py` 17 筆，0 略過、0 失敗、0 錯誤 | [run 51461233450](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51461233450) 的 `database-runtime-and-isolation`（job 159026825805），artifact `pg16-module-storage-51461233450-1`（保留 14 天） | 筆數為各檔全部案例，不等於資料庫連線案例數 |
+| 全部目標檔 | 53 檔 → 55 檔、1470 筆，0 略過、0 失敗、0 錯誤；服務庫與 initdb 叢集都是 `server_version_num=160016` | 同上 | 無 |
+| `tests/e2e/ux5_uat` 全套 | 盤點案例失敗 → 1171 passed，0 略過 | 同一 run 的 `ux5-uat`（job 159026825482） | 合成與離線案例，不是瀏覽器驗收 |
+| 既有保護未放寬 | `TARGETS` 移除 0 檔、新增 2 檔；`test_ci_integration.py` 與三個必要檢查名稱無差異 | `git diff 756f85fe bb0c5004` 只含 `ci.yml` 與本檔 | 無 |
+
+在 repo 根目錄重現，環境需求同本文件開頭：
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k database_job_pins
+python3 -m pytest -q -rs --tb=short -p no:cacheprovider tests/e2e/ux5_uat
+```
+
+合併後，`UX5-SERVICE-DEV-20` 由 Claude2 在原分支 `claude2/ux5-service-dev-20` 合併 `origin/dev`，再以新 SHA 重驗。
