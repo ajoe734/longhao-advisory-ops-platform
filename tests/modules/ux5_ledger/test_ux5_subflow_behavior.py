@@ -28,9 +28,9 @@ from tests.modules.finance_control.conftest import (
 )
 from tests.modules.payables.test_commands import Case, proposal
 
-MAKER, CHECKER, AUDITOR = "finance-operator", "finance-checker", "internal-auditor"
+MAKER, CHECKER = "finance-operator", "finance-checker"
 PSP, REFUNDS, ERP = "payment-adapter", "refund-service", "accounting-adapter"
-JAN, FEB, MAR = ("2026-01-01", "2026-02-01"), ("2026-02-01", "2026-03-01"), ("2026-03-01", "2026-04-01")
+JAN, FEB = ("2026-01-01", "2026-02-01"), ("2026-02-01", "2026-03-01")
 RUNS, ITEMS, EXPORTS = "/finance/revenue-runs", "/finance/reconciliation-items", "/finance/accounting-exports"
 IMPORTS, INTENTS, CLOSES = "/finance/settlement-imports", "/finance/payment-intents", "/finance/period-closes"
 PAYABLES = "/finance/payables"
@@ -541,6 +541,13 @@ def test_gap_b_n01_january_revenue_is_dated_in_january(desk):
     [journal] = desk.state.journals.values()
     dated = journal.accounting_date.isoformat()
     assert JAN[0] <= dated < JAN[1], dated
+
+
+@gap("G23")
+def test_gap_b_n01_the_batch_and_the_receipt_show_the_same_deferred_balance(desk):
+    deal = desk.paid()
+    shown = desk.posted()["deferred_remaining"], desk.trace(deal)["prepayment_remaining"]
+    assert shown[0] == shown[1], shown
 
 
 @gap("G9")
