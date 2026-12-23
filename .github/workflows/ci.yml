@@ -441,6 +441,7 @@ jobs:
               "tests/modules/compliance/test_ux5_compliance_migration.py",
               "tests/modules/compliance/test_ux5_postgres_recovery.py",
               "tests/modules/compliance/test_ux5_usage_review.py",
+              "tests/modules/compliance/test_ux5_usage_review_http.py",
               "tests/modules/compliance/test_ux5_usage_review_postgres.py",
               "tests/modules/customer_identity_application/test_ux5_persistent_composition.py",
               "tests/modules/customer_identity_application/test_ux5_postgres_repository.py",
