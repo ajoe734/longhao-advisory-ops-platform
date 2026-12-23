@@ -48,7 +48,12 @@ UNAVAILABLE = (503, "PLAN_PERSISTENCE_UNAVAILABLE")
 
 @pytest.fixture(scope="module")
 def cluster(request):
-    """A private Unix socket and temporary data only. A missing toolchain fails, it never skips."""
+    """A private Unix socket and temporary data only, on an authorized hosted runner.
+
+    There, a missing toolchain fails. It never skips.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        pytest.skip("requires hosted disposable PostgreSQL 16+ with two connections")
     pg = binaries()
     if not pg or os.geteuid() == 0:
         pytest.fail("NOT RUN: PostgreSQL 16+ executables and an unprivileged user are required")
