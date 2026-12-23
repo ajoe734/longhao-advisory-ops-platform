@@ -165,6 +165,24 @@ def test_conflicted_compliance_supervisor_cannot_release_their_own_restriction(p
     refused(runtime, seed, version, own, etag, CONFLICT, actor=COMPLIANCE)
 
 
+def test_approved_credential_counts_only_from_its_effective_time(people):
+    """UC-19-A step 2, E01."""
+    runtime, seed = people
+    version, content, etag = frozen_report(seed)
+    start = seed.now + timedelta(minutes=5)
+    valid = iso(start + timedelta(days=5))
+    approved(seed, "training", {"course_code": "analyst_report", "valid_until": valid})
+    approved(seed, "review", {"review_due_at": valid})
+    verified = approved(seed, "qualification", {"credential_id": content["credential_id"], "valid_until": valid},
+                        effective=start).body
+    assert verified["state"] == "approved" and verified["decided_at"] < verified["effective_at"]
+    at(runtime, seed, start - TICK)
+    refused(runtime, seed, version, content, etag, MISSING_CREDENTIAL)
+    at(runtime, seed, start)
+    request_signature(seed, version, content, etag)
+    assert staff(seed).body["history"][-1] == verified
+
+
 @pytest.mark.parametrize("defect", [MISSING_TRAINING, CONFLICT])
 def test_expired_assignee_is_replaced_only_by_a_qualified_unconflicted_person(people, defect):
     """UC-19-A step 3 and 4, E02. UC-19-C step 4, E02."""
