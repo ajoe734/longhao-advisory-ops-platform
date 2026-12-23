@@ -160,3 +160,127 @@ def project_resume_readiness(
         "pending_roles": list(dict.fromkeys(row["pending_role"] for row in remaining if row["pending_role"])),
         "conditions": conditions, "service_impact": service_impact,
     }
+
+
+def _parse_wire_time(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def restored_state_for_paused(record: PortfolioCatalogRecord) -> str | None:
+    """Replay ``record.reviews`` to find the state held before the active pause.
+
+    Post-pause ``research_verified`` confirmations never advance a paused
+    workflow state, so a never-approved revision can never become ``approved``
+    through resume even across multiple pause/confirm/resume cycles.
+    """
+    state = "pending_product"
+    pre_pause_state: str | None = None
+    for review in record.reviews:
+        action = review.action
+        if action == "product_verified" and state == "pending_product":
+            state = "pending_research"
+        elif action == "research_verified" and state == "pending_research":
+            state = "pending_compliance"
+        elif action == "compliance_approved" and state == "pending_compliance":
+            state = "approved"
+        elif action == "pause" and state in {"pending_product", "pending_research", "pending_compliance", "approved"}:
+            pre_pause_state = state
+            state = "paused"
+        elif action == "resume" and state == "paused" and pre_pause_state is not None:
+            state = pre_pause_state
+            pre_pause_state = None
+        elif action == "request_changes":
+            state = "changes_requested"
+            pre_pause_state = None
+    return pre_pause_state if state == "paused" else None
+
+
+def evaluate_resume_command(
+    readiness: dict[str, Any],
+    paused: PortfolioCatalogRecord,
+    *,
+    pause_review_id: str,
+    research_review_id: str | None,
+    source_recovery_evidence_ref: str | None,
+    source_freshness_valid_until: datetime | None,
+    data_freshness_decision_ref: str | None,
+    display_rights_decision_ref: str | None,
+    now: datetime,
+) -> dict[str, Any]:
+    """Judge whether a paused listing may resume using DEV-11's readiness output.
+
+    Five conditions can never be satisfied while the source is unchanged, so the
+    command settles them by the caller's references: ``pause_release``,
+    ``source_recovery``, a ``risk_level`` without a new source, ``data_freshness``
+    and ``display_rights``. The resuming compliance role stands for
+    ``compliance_review``. ``product_review`` does not block: who must confirm for
+    product is not approved yet.
+    """
+    by_condition = {row["condition"]: row for row in readiness["conditions"]}
+    blockers: list[tuple[str, str]] = []
+
+    pause_row = by_condition["pause_release"]
+    if pause_row["reason"] == "pause_evidence_missing" or pause_row["review"] is None:
+        blockers.append(("pause_release", "pause_evidence_missing"))
+    elif pause_row["review"]["id"] != pause_review_id:
+        blockers.append(("pause_release", "pause_review_mismatch"))
+
+    source_row = by_condition["source_recovery"]
+    approval_row = by_condition["current_approval"]
+    if source_row["status"] == "unmet":
+        blockers.append(("source_recovery", source_row["reason"]))
+    if approval_row["reason"] in {"newer_source_revision", "latest_source_quarantined"}:
+        blockers.append(("current_approval", approval_row["reason"]))
+    if readiness["action_source"] is not None:
+        blockers.append(("source_recovery", "newer_source_revision"))
+    if not source_recovery_evidence_ref:
+        blockers.append(("source_recovery", "source_recovery_unverified"))
+
+    risk_row = by_condition["risk_level"]
+    if risk_row["status"] == "unmet" or risk_row["reason"] == "latest_source_quarantined":
+        blockers.append(("risk_level", risk_row["reason"]))
+
+    research_row = by_condition["research_review"]
+    if research_row["status"] != "satisfied":
+        blockers.append(("research_review", research_row["reason"]))
+    elif research_row["review"] is None or research_row["review"]["id"] != research_review_id:
+        blockers.append(("research_review", "research_review_mismatch"))
+    elif research_row["review"]["role"] != "research_supervisor":
+        blockers.append(("research_review", "research_supervisor_required"))
+
+    links_row = by_condition["service_links"]
+    if links_row["status"] != "satisfied":
+        blockers.append(("service_links", links_row["reason"]))
+
+    freshness_details = by_condition["data_freshness"]["details"]
+    if not data_freshness_decision_ref:
+        blockers.append(("data_freshness", "pending_approval"))
+    if source_freshness_valid_until is None:
+        blockers.append(("data_freshness", "source_freshness_window_missing"))
+    else:
+        latest_source_time = max(
+            _parse_wire_time(freshness_details["source_occurred_at"]),
+            _parse_wire_time(freshness_details["risk_as_of"]),
+            _parse_wire_time(freshness_details["performance_as_of"]),
+        )
+        if source_freshness_valid_until <= now:
+            blockers.append(("data_freshness", "source_freshness_expired"))
+        elif source_freshness_valid_until <= latest_source_time:
+            blockers.append(("data_freshness", "source_freshness_window_invalid"))
+
+    if not display_rights_decision_ref:
+        blockers.append(("display_rights", "pending_approval"))
+
+    restored_state = restored_state_for_paused(paused)
+    if restored_state is None:
+        blockers.append(("pause_release", "pause_evidence_missing"))
+    elif approval_row["reason"] == "never_approved" and restored_state == "approved":
+        blockers.append(("current_approval", "never_approved"))
+
+    return {
+        "ok": not blockers,
+        "blockers": blockers,
+        "restored_state": restored_state,
+        "pause_review": pause_row["review"],
+        "research_review": research_row["review"],
+    }
