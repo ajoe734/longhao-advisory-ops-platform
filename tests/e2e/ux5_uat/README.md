@@ -1012,17 +1012,17 @@ python3 -m pytest -q -rs --tb=short -p no:cacheprovider "$U"/{test_compliance,te
 - 本次僅修改 `database-runtime-and-isolation` 工作（`@@ -306 +306,2 @@`、`@@ -328 +329 @@`、`@@ -329,0 +331 @@`、`@@ -330,0 +333,238 @@`），未觸碰 `contracts-and-documentation`、`ux5-uat` 或任何瀏覽器工作。
 - 以 `git merge-tree` 試合併 `421aa655`：`ci.yml` 可自動合併；本 README 因兩邊都在檔尾新增段落而衝突，`UX5-UAT-PREP` 日後同步時兩段都保留即可。
 
-#### 一次性 PostgreSQL 測試檔盤點（共 53 檔納入 PG 16、3 檔依設計限環境、5 檔非實連）
+#### 一次性 PostgreSQL 測試檔盤點（共 55 檔納入 PG 16、3 檔依設計限環境、5 檔非實連）
 
 1. **接受 `LONGHAO_TEST_DATABASE_URL`（2 檔，未設定時回退自建私有叢集）**
    - `tests/modules/ownership_pool/test_ux5_postgres_composition.py`
    - `tests/modules/pantheon_intake/test_ux5_postgres_repository.py`（同步後新增）
-2. **自行尋找 `/usr/lib/postgresql/*/bin/initdb`（或 `tests/modules/audit/verify_population_schema.py::binaries()`）或透過模組內匯入共用一次性 PG 叢集 fixture（51 檔；全部 53 檔依 18 個模組目錄分開執行 pytest）**
-   - `agora_review`（2）：`test_ux5_postgres_recovery.py`、`test_ux5_review_postgres_store.py`（第二次同步後新增）
+2. **自行尋找 `/usr/lib/postgresql/*/bin/initdb`（或 `tests/modules/audit/verify_population_schema.py::binaries()`）或透過模組內匯入共用一次性 PG 叢集 fixture（53 檔；全部 55 檔依 18 個模組目錄分開執行 pytest）**
+   - `agora_review`（3）：`test_ux5_agora_review_host.py`（DEV-22 補登）、`test_ux5_postgres_recovery.py`、`test_ux5_review_postgres_store.py`（第二次同步後新增）
    - `aml_cft`（3）：`test_ux5_aml_migration.py`、`test_ux5_persistence_recovery.py`、`test_ux5_summary_composition.py`
    - `audit`（5）：`test_ux5_audit_migration.py`、`test_ux5_finding_extension.py`、`test_ux5_finding_extension_http.py`（同步後新增）、`test_ux5_persistence_recovery.py`、`test_ux5_population_schema.py`
    - `catalog`（5）：`test_ux5_postgres_host.py`、`test_ux5_postgres_recovery.py`、`test_ux5_resume_command.py`、`test_ux5_resume_http.py`（第三次同步後新增）、`test_ux5_resume_readiness.py`
-   - `compliance`（5）：`test_ux5_compliance_migration.py`、`test_ux5_postgres_recovery.py`、`test_ux5_usage_review.py`、`test_ux5_usage_review_http.py`（第四次同步後新增）、`test_ux5_usage_review_postgres.py`
+   - `compliance`（6）：`test_ux5_compliance_migration.py`、`test_ux5_postgres_recovery.py`、`test_ux5_subflow_behavior.py`（DEV-22 補登）、`test_ux5_usage_review.py`、`test_ux5_usage_review_http.py`（第四次同步後新增）、`test_ux5_usage_review_postgres.py`
    - `customer_identity_application`（2）：`test_ux5_persistent_composition.py`、`test_ux5_postgres_repository.py`
    - `decision`（4）：`test_ux5_host_registration.py`、`test_ux5_persistent_composition.py`、`test_ux5_postgres_composition.py`、`test_ux5_postgres_recovery.py`
    - `legendflow_delivery`（4）：`test_ux5_host_composition.py`、`test_ux5_persistent_composition.py`、`test_ux5_postgres_recovery.py`、`test_ux5_postgres_repository.py`
