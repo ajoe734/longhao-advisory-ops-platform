@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import type { AuditApi, Finding, FindingExtensionReceipt, FindingExtensions } from "./api";
-import { Action, Choice, Input, Note, UnknownCommands, field } from "./forms";
+import { Action, Choice, Input, Note, PlanTenant, UnknownCommands, field } from "./forms";
 
 function matchesExtension(planId: string, finding: Finding, data: FindingExtensions): boolean {
   return Boolean(data && data.plan_id === planId && data.finding_id === finding.id
@@ -49,18 +49,23 @@ function ExtensionHistory({ data }: { data: FindingExtensions }) {
   </ol>;
 }
 
-export function FindingExtension({ api, planId, finding, version, mode, canDecide = false, extension, onLoaded, onSaved }: {
+export function FindingExtension({ api, planId, finding, version, mode, reviewerId, extension, onLoaded, onSaved }: {
   api: AuditApi;
   planId: string;
   finding: Finding;
   version: number;
   mode: "request" | "decide";
-  canDecide?: boolean;
+  reviewerId?: string; // Set only when the reader is the plan's independent reviewer.
   extension?: FindingExtensions;
   onLoaded: (data: FindingExtensions | undefined) => void;
   onSaved: (saved: FindingExtensions, historical: boolean) => void;
 }) {
   const path = `/plans/${planId}/findings/${finding.id}/extensions`;
+  const decisionPath = (id: string) => `${path}/${id}/decision`;
+  const tenantId = useContext(PlanTenant);
+  // A stored command with a lost response no longer looks open in the history.
+  // Keep its form, so that the original request can still be replayed.
+  const [lost, setLost] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
@@ -80,6 +85,8 @@ export function FindingExtension({ api, planId, finding, version, mode, canDecid
         setError("展延紀錄與目前缺失不符，無法顯示。請按「查詢展延紀錄」重新查詢。");
         return;
       }
+      setLost([path, ...data.extensions.map((row) => decisionPath(row.id))]
+        .find((target) => api.attempts.unknown(target, tenantId, false)));
       onLoaded(data);
     } catch (failure) {
       if (!controller.signal.aborted) {
@@ -91,16 +98,22 @@ export function FindingExtension({ api, planId, finding, version, mode, canDecid
     }
   };
 
-  const pendingEntry = extension?.pending_id
-    ? extension.extensions.find((row) => row.id === extension.pending_id && row.decision === null)
-    : undefined;
+  const saved = (result: FindingExtensions | undefined, current: FindingExtensions, reviewed?: string) => {
+    if (!result || !matchesExtension(planId, finding, result)
+      || (reviewed && !result.extensions.some((row) => row.sha256 === reviewed))) {
+      throw new Error("回應與提交的缺失或展延內容不符，請重新查詢展延紀錄。");
+    }
+    const historical = result.version <= current.version;
+    setLost(undefined);
+    if (!historical) onLoaded(result);
+    onSaved(result, historical);
+  };
+
+  const decidable = extension?.extensions.find((row) => row.id === extension.pending_id && row.decision === null)
+    ?? extension?.extensions.find((row) => decisionPath(row.id) === lost);
   const canRequest = Boolean(
-    mode === "request" && extension && (extension.state === "open" || extension.state === "returned")
-    && !extension.pending_id
-    && (!extension.allowed_actions || extension.allowed_actions.includes("request_audit_finding_extension")),
-  );
-  const allowedToDecide = Boolean(
-    canDecide || extension?.allowed_actions?.includes("decide_audit_finding_extension"),
+    mode === "request" && extension && (lost === path
+    || ((extension.state === "open" || extension.state === "returned") && !extension.pending_id)),
   );
 
   return <section aria-label="展延申請與核定">
@@ -112,7 +125,7 @@ export function FindingExtension({ api, planId, finding, version, mode, canDecid
     {error && <p role="alert">{error}</p>}
     {extension && <>
       <p>展延政策狀態：{extension.policy_status}（上限與核決規則待核定）</p>
-      {extension.version !== version && <p role="status">
+      {extension.version < version && <p role="status">
         展延紀錄版本（{extension.version}）與目前計畫版本（{version}）不同，請按「重新查詢展延」核對最新狀態。
       </p>}
       <ExtensionHistory data={extension} />
@@ -123,33 +136,19 @@ export function FindingExtension({ api, planId, finding, version, mode, canDecid
           residual_risk: field(data, "residual_risk"),
           requested_due_on: field(data, "requested_due_on"),
         }, intent, extension.version)}
-        onSaved={({ extension: saved }) => {
-          if (saved?.plan_id !== planId || saved.finding_id !== finding.id) {
-            throw new Error("回應與提交的缺失不符，請重新查詢展延紀錄。");
-          }
-          const historical = saved.version <= extension.version;
-          if (!historical) onLoaded(saved);
-          onSaved(saved, historical);
-        }}>
+        onSaved={(receipt) => saved(receipt.extension, extension)}>
         <Note name="reason" label="展延理由" />
         <Note name="interim_controls" label="暫時控制措施" />
         <Note name="residual_risk" label="殘餘風險" />
         <Input name="requested_due_on" label="申請新期限（UTC）" type="date" />
       </Action>}
-      {mode === "decide" && pendingEntry && extension.state !== "closed" && (allowedToDecide ?
+      {mode === "decide" && decidable && (reviewerId && decidable.actor_id !== reviewerId ?
         <Action scope="target" label="送出展延核定" version={extension.version}
-          submit={(data, intent) => api.post<FindingExtensionReceipt>(`${path}/${pendingEntry.id}/decision`, {
+          submit={(data, intent) => api.post<FindingExtensionReceipt>(decisionPath(decidable.id), {
             decision: field(data, "decision"),
             note: field(data, "note"),
           }, intent, extension.version)}
-          onSaved={({ extension: saved }) => {
-            if (saved?.plan_id !== planId || saved.finding_id !== finding.id) {
-              throw new Error("回應與核定的缺失不符，請重新查詢展延紀錄。");
-            }
-            const historical = saved.version <= extension.version;
-            if (!historical) onLoaded(saved);
-            onSaved(saved, historical);
-          }}>
+          onSaved={(receipt) => saved(receipt.extension, extension, decidable.sha256)}>
           <Choice name="decision" label="核定結果" options={{ approve: "核准展延", reject: "退回展延" }} />
           <Note name="note" label="核定說明" />
         </Action> : <p>目前身分無核定權限，僅供檢視展延歷程。</p>)}

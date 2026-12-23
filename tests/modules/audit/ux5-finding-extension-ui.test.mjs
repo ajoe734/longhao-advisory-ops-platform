@@ -83,7 +83,7 @@ const makePlan = (n, title, overrides = {}) => ({
   scopes: [{ aggregate_type: "invoice", aggregate_id: id(6) }], scope_sha256: hashC,
   approval: { actor_id: id(3), at: time, scope_sha256: hashC, note: "核定" },
   samples: [sample], workpapers: [paper], findings: [planFinding()], evidence_pack: null, report: null,
-  allowed_actions: ["decide_audit_finding_extension"],
+  allowed_actions: [], // The server returns no action name for deciding an extension.
   ...overrides,
 });
 
@@ -387,29 +387,24 @@ test("reviewer rejects extension, keeps original deadline, and owner can submit 
 });
 
 // 4. Permission boundaries & server refusals
-for (const [label, allowed] of [
-  ["lead without decide permission", ["create_audit_finding"]],
-  ["viewer with empty allowed_actions", []],
+for (const [label, plan, entry] of [
+  ["the lead", { state: "evidence_ready", allowed_actions: ["create_audit_workpaper", "create_audit_finding"] }],
+  ["a reviewer who is the responsible person", { reviewer_id: id(5) }],
+  ["a reviewer who made the request", {}, { actor_id: id(3) }],
+  ["a reviewer who is also the lead", { lead_id: id(3) }],
+  ["a reported plan", { state: "reported" }],
+  ["a plan without the workpaper that identifies the lead", { workpapers: [] }],
 ]) {
   test(`plan detail hides decision controls for ${label}`, async t => {
-    const plan = makePlan(1, "甲計畫", { allowed_actions: allowed });
-    const client = await mountReviewer(t, plan);
+    const client = await mountReviewer(t, makePlan(1, "甲計畫", plan));
     await click("查詢展延紀錄");
-    await client.get(extPath()).reply(pendingExt());
+    await client.get(extPath()).reply(pendingExt({ extensions: [makeEntry(entry)] }));
     assert.ok(text().includes(requestBody.reason));
     assert.equal(button("送出展延核定"), undefined);
     assert.equal(button("送出展延申請"), undefined);
-    assert.match(text(), /無核定權限|目前身分無權核定/);
+    assert.match(text(), /無核定權限/);
   });
 }
-
-test("decision allowed_actions in extension GET enables decision form even if plan omits it", async t => {
-  const plan = makePlan(1, "甲計畫", { allowed_actions: [] });
-  const client = await mountReviewer(t, plan);
-  await click("查詢展延紀錄");
-  await client.get(extPath()).reply(pendingExt({ allowed_actions: ["decide_audit_finding_extension"] }));
-  assert.ok(button("送出展延核定"));
-});
 
 for (const [code, status, expectedText] of [
   ["AUTHORIZATION_DENIED", 403, /權限/],
@@ -558,6 +553,68 @@ for (const failure of ["transport", "invalid JSON"]) {
   });
 }
 
+// The command was stored and only its response was lost. A new read then shows
+// the stored result, which must not take away the only way to replay the original.
+test("owner can replay a stored request after the history shows it as pending", async t => {
+  const client = await mountOwner(t);
+  await click("查詢展延紀錄");
+  await client.get(extPath()).reply(emptyExt());
+  fillForm("送出展延申請", requestBody);
+  await click("送出展延申請");
+  const first = client.post(extPath(), 5, requestBody);
+  first.accept();
+  await first.lose("transport");
+  await click("重新載入");
+  await client.read(["/workspace", workspace([], [assignment({ version: 6 })])]);
+  await openDetails('[aria-label="我的缺失改善"] details');
+  await click("查詢展延紀錄");
+  await client.get(extPath()).reply(pendingExt());
+  assert.match(text(), /原版本 5/);
+
+  fillForm("送出展延申請", requestBody);
+  await click("送出展延申請");
+  const retry = client.post(extPath(), 5, requestBody);
+  assert.deepEqual(retry.wire, first.wire);
+  assert.equal(retry.accept(), true);
+  await retry.receipt({ extension: pendingExt() }, { replayed: true });
+  await client.read(["/workspace", workspace([], [assignment({ version: 6 })])]);
+  assert.match(notice(), /原請求回執/);
+  assert.doesNotMatch(text(), /結果未知/);
+  assert.equal(button("送出展延申請"), undefined);
+  assert.equal(client.effects.size, 1);
+});
+
+test("reviewer can replay a stored decision after the history shows it as decided", async t => {
+  const plan = makePlan(1, "甲計畫", { version: 6 });
+  const client = await mountReviewer(t, plan);
+  await click("查詢展延紀錄");
+  await client.get(extPath()).reply(pendingExt());
+  fillForm("送出展延核定", approveBody);
+  await click("送出展延核定");
+  const first = client.post(decidePath(), 6, approveBody);
+  first.accept();
+  await first.lose("transport");
+  const saved = { ...plan, version: 7 };
+  await click("重新載入");
+  await client.read(["/workspace", workspace([saved])], [planPath(), saved]);
+  await openDetails(`#audit-finding-${id(7)}`);
+  await click("查詢展延紀錄");
+  await client.get(extPath()).reply(approvedExt());
+  assert.match(text(), /原版本 6/);
+
+  fillForm("送出展延核定", approveBody);
+  await click("送出展延核定");
+  const retry = client.post(decidePath(), 6, approveBody);
+  assert.deepEqual(retry.wire, first.wire);
+  assert.equal(retry.accept(), true);
+  await retry.receipt({ extension: approvedExt() }, { replayed: true });
+  await client.read(["/workspace", workspace([saved])], [planPath(), saved]);
+  assert.match(notice(), /原請求回執/);
+  assert.doesNotMatch(text(), /結果未知/);
+  assert.equal(button("送出展延核定"), undefined);
+  assert.equal(client.effects.size, 1);
+});
+
 // 7. Strict matchesReceipt validation (MUST NOT fall through to return true)
 for (const [label, receipt] of [
   ["missing extension wrapper", {}],
@@ -570,6 +627,8 @@ for (const [label, receipt] of [
   ["wrong interim_controls", { extension: pendingExt({ extensions: [makeEntry({ interim_controls: "其他控制" })] }) }],
   ["wrong residual_risk", { extension: pendingExt({ extensions: [makeEntry({ residual_risk: "其他風險" })] }) }],
   ["wrong requested_due_on", { extension: pendingExt({ extensions: [makeEntry({ requested_due_on: "2028-04-01" })] }) }],
+  ["changed original deadline", { extension: pendingExt({ due_on: "2028-03-01" }) }],
+  ["deadline moved before approval", { extension: pendingExt({ effective_due_on: requestedDue }) }],
 ]) {
   test(`request receipt rejects ${label} and stays unknown`, async t => {
     const client = await mountOwner(t);
@@ -594,6 +653,7 @@ for (const [label, receipt] of [
   ["wrong note", { extension: approvedExt({ extensions: [makeEntry({ decision: { ...approvedExt().extensions[0].decision, note: "竄改說明" } })] }) }],
   ["wrong request_sha256", { extension: approvedExt({ extensions: [makeEntry({ decision: { ...approvedExt().extensions[0].decision, request_sha256: hashB } })] }) }],
   ["wrong effective_due_on on approve", { extension: approvedExt({ effective_due_on: originalDue }) }],
+  ["changed original deadline", { extension: approvedExt({ due_on: "2028-03-01" }) }],
   ["missing decision", { extension: approvedExt({ extensions: [makeEntry({ decision: null })] }) }],
 ]) {
   test(`decision receipt rejects ${label} and stays unknown`, async t => {
@@ -606,6 +666,28 @@ for (const [label, receipt] of [
     assert.equal(notice(), "");
     assert.match(text(), /結果未知/);
     assert.doesNotMatch(text(), /展延後有效期限/);
+  });
+}
+
+// The receipt is consistent in itself but is not the request the reviewer read.
+for (const [label, entry] of [
+  ["content", { reason: "核定後才出現的理由", sha256: hashB }],
+  ["requested date", { requested_due_on: secondRequestedDue, sha256: hashB }],
+]) {
+  test(`decision receipt for a request with other ${label} is not shown as saved`, async t => {
+    const client = await mountReviewer(t);
+    await click("查詢展延紀錄");
+    await client.get(extPath()).reply(pendingExt());
+    fillForm("送出展延核定", approveBody);
+    await click("送出展延核定");
+    const [row] = approvedExt().extensions;
+    await client.post(decidePath(), 6, approveBody).receipt({ extension: approvedExt({
+      effective_due_on: entry.requested_due_on ?? requestedDue,
+      extensions: [{ ...row, ...entry, decision: { ...row.decision, request_sha256: hashB } }],
+    }) });
+    assert.equal(notice(), "");
+    assert.match(alerts().join(" "), /不符/);
+    assert.doesNotMatch(text(), /展延後有效期限|核定後才出現的理由/);
   });
 }
 

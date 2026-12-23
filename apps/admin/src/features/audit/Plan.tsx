@@ -105,14 +105,14 @@ function SampleEvidence({ api, base, sample }: { api: AuditApi; base: string; sa
   </details>;
 }
 
-function PlanFindingItem({ api, plan, row, ownerLabel, paperLinks, canReview, canDecide, onSavePlan, onExtensionSaved }: {
+function PlanFindingItem({ api, plan, row, ownerLabel, paperLinks, canReview, reviewerId, onSavePlan, onExtensionSaved }: {
   api: AuditApi;
   plan: Plan;
   row: Plan["findings"][number];
   ownerLabel: string;
   paperLinks: ReactNode;
   canReview: boolean;
-  canDecide: boolean;
+  reviewerId?: string;
   onSavePlan: (saved: Plan) => void;
   onExtensionSaved?: (saved: FindingExtensions, historical: boolean) => void;
 }) {
@@ -132,7 +132,7 @@ function PlanFindingItem({ api, plan, row, ownerLabel, paperLinks, canReview, ca
         <Note label="複查依據或補正要求" />
       </Action>}
     <FindingExtension api={api} planId={plan.id} finding={row} version={plan.version} mode="decide"
-      canDecide={canDecide} extension={extension} onLoaded={setExtension}
+      reviewerId={reviewerId} extension={extension} onLoaded={setExtension}
       onSaved={(saved, historical) => { onExtensionSaved?.(saved, historical); }} />
   </details>;
 }
@@ -150,6 +150,11 @@ export function PlanDetail({ api, plan, owners, onSave, onExtensionSaved }: {
   if (session.api !== api) setSession({ api, key: session.key + 1 });
   const base = `/plans/${plan.id}`;
   const can = (action: string) => plan.allowed_actions.includes(action);
+  // allowed_actions does not name the extension decision yet. The server returns
+  // a plan only to its lead or named reviewer, and in these states a lead with a
+  // workpaper always has create_audit_finding. The server still decides.
+  const independentReviewer = ["fieldwork", "evidence_ready"].includes(plan.state) && plan.workpapers.length > 0
+    && plan.reviewer_id !== plan.lead_id && !can("create_audit_finding");
   const post = (segment: string, body: Record<string, unknown>, intent: CommandIntent) =>
     api.post<Plan>(`${base}/${segment}`, body, intent, plan.version);
   const saveMatchingPlan = (saved: Plan) => {
@@ -210,7 +215,7 @@ export function PlanDetail({ api, plan, owners, onSave, onExtensionSaved }: {
       ownerLabel={names([row.owner_id])[row.owner_id] ?? row.owner_id}
       paperLinks={refLinks("paper", [row.workpaper_id], papers)}
       canReview={can("review_audit_finding")}
-      canDecide={can("decide_audit_finding_extension") && (plan.state === "fieldwork" || plan.state === "evidence_ready")}
+      reviewerId={independentReviewer && row.owner_id !== plan.reviewer_id ? plan.reviewer_id : undefined}
       onSavePlan={saveMatchingPlan} onExtensionSaved={onExtensionSaved} />)}
     {can("create_audit_finding") && owners.length > 0 && <Action scope="target" label="指派分級缺失" version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) => {
       const ownerId = field(form, "owner");

@@ -64,7 +64,6 @@ export type FindingExtensions = ExtensionDeadlines & {
   pending_id: string | null;
   extensions: ExtensionEntry[];
   policy_status: "TBD";
-  allowed_actions?: string[];
 };
 export type FindingExtensionReceipt = { extension: FindingExtensions };
 export type Assignment = Finding & { plan_id: string; version: number };
@@ -198,8 +197,9 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
     }
     if (!extensionId && !subAction) {
       const entry = saved.extensions.at(-1);
-      return typeof saved.pending_id === "string" && saved.pending_id.length > 0
-        && entry?.id === saved.pending_id && entry.decision === null
+      return saved.due_on === entry?.due_on && saved.effective_due_on === entry.effective_due_on
+        && typeof saved.pending_id === "string" && saved.pending_id.length > 0
+        && entry.id === saved.pending_id && entry.decision === null
         && typeof entry.sha256 === "string" && entry.sha256.length > 0
         && entry.reason === data.reason && entry.interim_controls === data.interim_controls
         && entry.residual_risk === data.residual_risk && entry.requested_due_on === data.requested_due_on;
@@ -207,7 +207,7 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
     if (extensionId && subAction === "decision") {
       const entry = saved.extensions.find(row => row.id === extensionId);
       const decision = entry?.decision;
-      if (saved.pending_id !== null || !entry || !decision || decision.decision !== data.decision
+      if (saved.pending_id !== null || !entry || !decision || saved.due_on !== entry.due_on || decision.decision !== data.decision
         || decision.note !== data.note || decision.request_sha256 !== entry.sha256) {
         return false;
       }
