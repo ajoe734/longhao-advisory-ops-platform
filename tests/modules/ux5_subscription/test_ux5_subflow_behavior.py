@@ -1,0 +1,1694 @@
+"""UC-04-A to UC-04-D subflow behavior verification through composed HTTP APIs.
+
+Maps to project/ux-v5-workpackets/UX5-SUBSCRIPTION.md section 4 (4 normal cases
+and 9 exception cases). Completely self-contained: does not import from qa/ or
+any other directory's conftest.py. All identities, assets, payments, signatures,
+and external provider callbacks are synthetic.
+
+Known product gaps are isolated in dedicated ``@pytest.mark.xfail(strict=True)``
+tests so they are reported separately and never counted as passed.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+from uuid import UUID, uuid4
+
+ROOT = Path(__file__).resolve().parents[3]
+for _path in (str(ROOT / "apps" / "api" / "src"), str(ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from fastapi.testclient import TestClient
+import pytest
+
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
+from longhao_platform.synthetic_world import SyntheticWorld, existing_world, latest_event
+from modules.compliance.gate import (
+    CAPABILITIES,
+    CUSTOMER_DISPLAY,
+    MODEL_SIGNAL_SUBSCRIPTION,
+    SERVICE_ACTIVATION,
+    VerifiedCompanyApproval,
+)
+from modules.contracts_entitlements.domain import ClearanceStatus, canonical_hash
+from modules.matching.domain import Listing, Offer
+import modules.subscriptions.service as subscriptions_module
+
+
+STD_SERVICE_CODE = "RESEARCH_ACCESS"
+MODEL_SERVICE_CODE = MODEL_SIGNAL_SUBSCRIPTION
+TAX_CODE = "TW-VAT-5"
+TAX_MAPPING_VERSION = "tax-2026"
+RECOGNITION_POLICY_VERSION = "service_period_straight_line_v1"
+
+SUB_PLANS = "/subscriptions/plans"
+SUB_APPS = "/subscriptions/applications"
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _tax_split(total: str) -> tuple[str, str]:
+    total_dec = Decimal(total)
+    untaxed = (total_dec / Decimal("1.05")).quantize(Decimal("0.01"))
+    tax = total_dec - untaxed
+    return format(untaxed, "f"), format(tax, "f")
+
+
+class SyntheticApprovalAuthority:
+    """In-memory CompanyApprovalPort granting synthetic approvals for test runs."""
+
+    def __init__(self, tenant_id: UUID = SYNTHETIC_TENANT_ID) -> None:
+        self.tenant_id = tenant_id
+        self.approvals: dict[tuple[UUID, str], VerifiedCompanyApproval] = {}
+        self._version = 0
+
+    def approve(self, capability: str, *permissions: str) -> None:
+        self._version += 1
+        now = datetime.now(timezone.utc)
+        digest = hashlib.sha256(f"synthetic-approval:{capability}:{self._version}".encode()).hexdigest()
+        self.approvals[(self.tenant_id, capability)] = VerifiedCompanyApproval(
+            id=uuid4(),
+            tenant_id=self.tenant_id,
+            capability=capability,  # type: ignore[arg-type]
+            version=self._version,
+            permissions=frozenset(permissions),  # type: ignore[arg-type]
+            evidence_sha256=digest,
+            effective_from=now - timedelta(days=1),
+            valid_until=now + timedelta(days=365),
+        )
+
+    def current(self, tenant_id: UUID, capability: str) -> VerifiedCompanyApproval | None:
+        return self.approvals.get((tenant_id, capability))
+
+
+@dataclass
+class HttpResult:
+    status: int
+    body: Any
+    etag: str
+    headers: Any
+
+
+class SubscriptionHarness:
+    """Self-contained HTTP + SyntheticWorld driver for UC-04 subflow tests."""
+
+    def __init__(self, client: TestClient, world: SyntheticWorld, authority: SyntheticApprovalAuthority) -> None:
+        self.client = client
+        self.world = world
+        self.authority = authority
+        self.now = datetime.now(timezone.utc)
+        self.std_package_id = ""
+        self.std_package_sha256 = ""
+        self.model_package_id = ""
+        self.model_package_sha256 = ""
+
+    def call(
+        self,
+        persona: str,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        etag: str | None = None,
+        key: str | None = None,
+        headers: dict[str, str] | None = None,
+        expect: tuple[int, ...] = (200, 201, 202),
+    ) -> HttpResult:
+        req_headers: dict[str, str] = {"Authorization": PERSONAS_BY_KEY[persona].authorization}
+        if method != "GET":
+            req_headers["Idempotency-Key"] = key or f"ux5-sub-{uuid4()}"
+        if etag is not None:
+            req_headers["If-Match"] = etag
+        if headers:
+            req_headers.update(headers)
+        resp = self.client.request(
+            method,
+            f"/api/v1{path}",
+            json=body if method != "GET" else None,
+            headers=req_headers,
+        )
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = resp.text
+        assert resp.status_code in expect, (
+            f"{persona} {method} {path} expected {expect}, got {resp.status_code}: "
+            f"{json.dumps(payload, ensure_ascii=False)[:1200]}"
+        )
+        return HttpResult(resp.status_code, payload, resp.headers.get("ETag", ""), resp.headers)
+
+    def asset(self, label: str, **kwargs: Any):
+        return self.world.register_asset(label, **kwargs)
+
+    def actor_id(self, persona: str) -> str:
+        return str(PERSONAS_BY_KEY[persona].id)
+
+    def service(self, module_id: str, name: str):
+        found = self.world.service(module_id, name)
+        assert found is not None, f"{module_id}.{name} not exposed on SyntheticWorld"
+        return found
+
+    def m01_state(self):
+        return self.world.modules["M01"].repository.snapshot()
+
+    def m02_state(self):
+        return self.world.modules["M02"].repository.snapshot()
+
+    def m14_state(self):
+        return self.world.modules["M14"].repository.snapshot()
+
+    def submissions_for(self, application_id: str) -> list[tuple[str, str]]:
+        provider = self.service("M02", "legendflow_subscriptions")
+        return [entry for entry in provider.submissions if entry[1] == application_id]
+
+    def webhook_headers(self, key_id: str, *, epoch: bool = False, signature: str | None = None) -> dict[str, str]:
+        out = {
+            "X-Webhook-Timestamp": str(int(time.time())) if epoch else _iso(datetime.now(timezone.utc)),
+            "X-Webhook-Nonce": uuid4().hex,
+            "X-Integration-Key-Id": key_id,
+        }
+        if signature is not None:
+            out["X-Webhook-Signature"] = signature
+        return out
+
+    def seed_configuration(self) -> None:
+        self.service("M14", "tax_mappings").approve(self.world.tenant_id, TAX_CODE, TAX_MAPPING_VERSION)
+        self.service("M02", "webhook").register_key("m02-signature-provider", self.world.tenant_id)
+        for capability in CAPABILITIES:
+            self.authority.approve(capability, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
+
+        self.std_package_id, self.std_package_sha256 = self._create_approved_package(
+            "ADVISORY-STD", "2026.11", [STD_SERVICE_CODE]
+        )
+        self.model_package_id, self.model_package_sha256 = self._create_approved_package(
+            "MODEL-SIGNAL", "2026.11", [MODEL_SERVICE_CODE]
+        )
+
+    def _create_approved_package(self, code: str, label: str, service_codes: list[str]) -> tuple[str, str]:
+        doc = self.asset(f"contract package {code} {label}", content=f"synthetic terms {code} {label}")
+        documents = [{
+            "asset_id": doc.asset_id,
+            "sha256": doc.sha256,
+            "media_type": "application/pdf",
+            "classification": "internal",
+            "scan_status": "clean",
+        }]
+        pkg = self.call("contract-operator", "POST", "/contract-packages", {
+            "package_code": code,
+            "version_label": label,
+            "service_codes": service_codes,
+            "effective_from": _iso(self.now - timedelta(days=1)),
+            "acceptance_terms_version": f"terms-{label}",
+            "documents": documents,
+        })
+        self.call(
+            "compliance-reviewer",
+            "POST",
+            f"/contract-packages/{pkg.body['id']}/approval",
+            {"decision": "approve", "reason_code": "terms_reviewed"},
+            etag=pkg.etag,
+        )
+        return pkg.body["id"], canonical_hash(documents)
+
+    def consent(self, customer_id: str, purpose: str, label: str) -> str:
+        current = self.call("cms-operator", "GET", f"/customers/{customer_id}")
+        doc = self.asset(f"{label} {customer_id} {uuid4()}", content=f"synthetic {label}", customer_id=customer_id)
+        recorded = self.call("cms-operator", "POST", f"/customers/{customer_id}/consents", {
+            "purpose": purpose,
+            "document_version": f"{purpose}-2026.11",
+            "document_sha256": doc.sha256,
+            "granted": True,
+            "evidence_asset_id": doc.asset_id,
+        }, etag=current.etag)
+        return recorded.body["id"]
+
+    def create_customer(self, member: str, display_name: str, phone: str) -> str:
+        from modules.customer_identity_application.ports import VerifiedIdentity
+
+        proof = self.asset(f"{member} identity proof {uuid4()}")
+        self.service("M01", "identity_provider").register(proof.asset_id, VerifiedIdentity(
+            "legendflow",
+            f"synthetic:{member}",
+            "https://legendflow.example.invalid",
+            "longhao-ops",
+            self.now,
+            self.now + timedelta(days=30),
+            "aal2",
+            display_name,
+            f"{member}@example.invalid",
+            phone,
+        ))
+        customer_id = self.call("cms-operator", "POST", "/customers", {
+            "external_system": "legendflow",
+            "verified_identity_proof_ref": proof.asset_id,
+            "display_name": display_name,
+            "marketing_source_ref": "campaign:synthetic-ux5-sub",
+        }).body["id"]
+        self.world.link_customer(self.actor_id(member), customer_id)
+        return customer_id
+
+    def prepare_matching_handoff(
+        self,
+        member: str,
+        customer_id: str,
+        suitability_assessment_id: str,
+        refs: tuple[str, ...] = ("model-a",),
+        *,
+        amount: str = "1200.00",
+    ) -> tuple[str, tuple[Listing, ...], tuple[Offer, ...]]:
+        assessment = self.call("suitability-reviewer", "GET", f"/suitability-assessments/{suitability_assessment_id}").body
+        listings = tuple(
+            Listing(ref, 1, f"合成模型 {ref}", "TW", "low", self.now, "desc-1", "核准通用說明")
+            for ref in refs
+        )
+        offers = tuple(
+            Offer(
+                portfolio_ref=ref,
+                listing_version=1,
+                offer_version="offer-v1",
+                package_version_id=self.model_package_id,
+                service_code=MODEL_SERVICE_CODE,
+                billing_interval="month",
+                amount=amount,
+                currency="TWD",
+                tax_mapping_version=TAX_MAPPING_VERSION,
+                valid_from=self.now - timedelta(days=1),
+                valid_until=self.now + timedelta(days=60),
+                service_name="模型訊號訂閱",
+                term_months=1,
+                qualifications=frozenset(),
+            )
+            for ref in refs
+        )
+        matching_inputs = self.service("M03", "matching_inputs")
+        matching_inputs.set_catalog(listings, offers)
+        matching_inputs.set_profile_facts(
+            customer_id, assessment["id"], assessment["version"], allowed_risks={"low", "moderate"}, restricted_markets=()
+        )
+        self.world.tick()
+        view = self.call(member, "GET", "/member/portfolio-matching")
+        assert view.body["state"] == "eligible", view.body
+        chosen = self.call(
+            member,
+            "POST",
+            "/member/portfolio-matching/selection",
+            {"action": "select", "portfolio_refs": list(refs)},
+            etag=view.etag,
+        )
+        return chosen.body["handoff_id"], listings, offers
+
+    def start_signature(
+        self,
+        persona: str,
+        customer_id: str,
+        application_id: str,
+        package_id: str,
+        package_sha256: str,
+        *,
+        expect: tuple[int, ...] = (202,),
+    ) -> HttpResult:
+        esign = self.consent(customer_id, "electronic_signing", "electronic signing consent")
+        current = self.call("cms-operator", "GET", f"/applications/{application_id}")
+        return self.call(persona, "POST", f"/applications/{application_id}/customer-signature", {
+            "package_version_id": package_id,
+            "package_sha256": package_sha256,
+            "electronic_signing_consent_id": esign,
+            "return_route": "application_progress",
+        }, etag=current.etag, expect=expect)
+
+    def sign_application(
+        self,
+        member: str,
+        customer_id: str,
+        application_id: str,
+        package_id: str,
+        package_sha256: str,
+    ) -> str:
+        session = self.start_signature(member, customer_id, application_id, package_id, package_sha256).body
+        signed = self.asset(f"signed {application_id} {uuid4()}", content=f"synthetic signed {application_id}", customer_id=customer_id)
+        verification = self.asset(f"sig-verify {application_id} {uuid4()}")
+        self.call("signature-adapter", "POST", "/webhooks/customer-signatures", {
+            "event_id": str(uuid4()),
+            "provider_session_ref": session["provider_session_ref"],
+            "application_id": application_id,
+            "package_version_id": package_id,
+            "document_sha256": package_sha256,
+            "result": "signed",
+            "signed_asset_id": signed.asset_id,
+            "signed_file_sha256": signed.sha256,
+            "provider_signed_at": _iso(self.now),
+            "verification_evidence_asset_id": verification.asset_id,
+        }, headers=self.webhook_headers("m02-signature-provider", signature="valid"))
+        return latest_event(self.world, "application.customer_signed", application_id=application_id)["payload"]["customer_signature_id"]
+
+    def complete_reviews(
+        self,
+        member: str,
+        customer_id: str,
+        application_id: str,
+        signature_id: str,
+        *,
+        service_codes: list[str],
+        aml_result: str = "clear",
+        sync_matching_profile: bool = True,
+    ) -> dict[str, str]:
+        current = self.call("cms-operator", "GET", f"/applications/{application_id}")
+        submission = self.call(member, "POST", f"/applications/{application_id}/kyc-submissions", {
+            "form_version": "m03-kyc-form-v1",
+            "customer_signature_id": signature_id,
+        }, etag=current.etag)
+        kyc_id = submission.body["id"]
+        identity = self.asset(f"{member} id doc {uuid4()}", content=f"synthetic id {member}", customer_id=customer_id, classification="customer_confidential")
+        upload = self.call(member, "POST", f"/kyc-submissions/{kyc_id}/document-uploads", {
+            "document_type": "identity_front",
+            "filename_extension": "png",
+            "media_type": "image/png",
+            "size_bytes": 20480,
+            "sha256": identity.sha256,
+        }, etag=submission.etag)
+        doc_id = upload.body["asset_id"]
+        self.world.tick()
+        decl = self.consent(customer_id, "suitability_declaration", "kyc declaration")
+        submitted = self.call(member, "POST", f"/kyc-submissions/{kyc_id}/submit", {
+            "form_version": "m03-kyc-form-v1",
+            "document_ids": [doc_id],
+            "declaration_consent_id": decl,
+            "answers": [
+                {"question_id": "occupation", "answer_type": "text", "text_value": "工程師"},
+                {"question_id": "identity_basis", "answer_type": "choice", "choice_codes": ["national_id"]},
+            ],
+        }, etag=upload.etag)
+        self.call("kyc-reviewer", "POST", f"/kyc-submissions/{kyc_id}/decision", {
+            "decision": "approve",
+            "identity_verification_method": "manual_document_review",
+            "verification_evidence_ids": [doc_id],
+            "reason_code": "evidence_confirmed",
+            "next_review_due_at": _iso(self.now + timedelta(days=365)),
+        }, etag=submitted.etag)
+        current = self.call("cms-operator", "GET", f"/applications/{application_id}")
+        assessment_resp = self.call("suitability-reviewer", "POST", f"/applications/{application_id}/suitability-assessments", {
+            "kyc_submission_id": kyc_id,
+            "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1",
+            "service_codes": service_codes,
+            "decision": "suitable",
+            "answers": [
+                {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["medium"]},
+                {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "5"},
+            ],
+            "conditions": [],
+            "reason_code": "rule_pass",
+            "next_review_due_at": _iso(self.now + timedelta(days=180)),
+        }, etag=current.etag)
+        assessment_id = assessment_resp.body["id"]
+        if sync_matching_profile:
+            assessment_version = assessment_resp.body["version"]
+            self.service("M03", "matching_inputs").set_profile_facts(
+                customer_id, assessment_id, assessment_version, allowed_risks={"low", "moderate"}, restricted_markets=()
+            )
+
+        aml_consent = self.consent(customer_id, "aml_declaration", "aml declaration")
+        answers = self.asset(f"{member} aml answers {uuid4()}", content=f"synthetic aml {member}", customer_id=customer_id, classification="aml_restricted")
+        self.call(member, "POST", f"/applications/{application_id}/aml-declarations", {
+            "form_version": "aml-decl-v1",
+            "declaration_consent_id": aml_consent,
+            "restricted_answer_asset_id": answers.asset_id,
+            "restricted_document_ids": [identity.asset_id],
+            "customer_signature_id": signature_id,
+        })
+        screening_id = self.call("aml-officer", "POST", "/aml/screenings", {
+            "application_id": application_id,
+            "customer_id": customer_id,
+            "kyc_submission_id": kyc_id,
+            "screening_policy_version": "policy-v1",
+            "scope": ["sanctions", "pep"],
+            "restricted_identity_asset_id": identity.asset_id,
+            "reason_code": "application_intake",
+        }).body["id"]
+        self.world.tick()
+        scr_asset = self.asset(f"screening result {screening_id}", content=f"synthetic {aml_result}", classification="aml_restricted")
+        self.call("aml-adapter", "POST", "/webhooks/aml-screenings", {
+            "event_id": str(uuid4()),
+            "screening_id": screening_id,
+            "provider_ref": "synthetic-watchlist:sanctions",
+            "list_version": "list-2026.11",
+            "screened_at": _iso(self.now),
+            "result": aml_result,
+            "restricted_result_asset_id": scr_asset.asset_id,
+            "result_sha256": scr_asset.sha256,
+        }, headers=self.webhook_headers("integration-adapter-001", epoch=True))
+        clearance_id = latest_event(self.world, "business_clearance.changed", application_id=application_id)["payload"]["clearance_id"]
+        self.world.tick()
+        return {
+            "kyc_submission_id": kyc_id,
+            "suitability_assessment_id": assessment_id,
+            "business_clearance_id": clearance_id,
+            "screening_id": screening_id,
+        }
+
+    def pay_contract(
+        self,
+        customer_id: str,
+        application_id: str,
+        contract_id: str,
+        *,
+        total: str,
+        tick: bool = True,
+    ) -> dict[str, Any]:
+        contract = self.call("contract-operator", "GET", f"/contracts/{contract_id}").body
+        services = contract["services"]
+        per_line_total = format((Decimal(total) / Decimal(len(services))).quantize(Decimal("0.01")), "f")
+        untaxed, tax = _tax_split(per_line_total)
+        invoice = self.call("finance-operator", "POST", "/finance/invoices", {
+            "customer_id": customer_id,
+            "contract_id": contract_id,
+            "invoice_date": self.now.date().isoformat(),
+            "due_date": (self.now + timedelta(days=14)).date().isoformat(),
+            "invoice_type": "service",
+            "lines": [{
+                "contract_service_id": row["contract_service_id"],
+                "service_code": row["service_code"],
+                "service_period_start": row["service_period_start"][:10],
+                "service_period_end": row["service_period_end"][:10],
+                "quantity": 1,
+                "untaxed_service_amount": {"amount": untaxed, "currency": "TWD"},
+                "tax_amount": {"amount": tax, "currency": "TWD"},
+                "tax_code": TAX_CODE,
+                "tax_mapping_version": TAX_MAPPING_VERSION,
+            } for row in services],
+        }).body
+        intent = self.call("finance-operator", "POST", "/finance/payment-intents", {
+            "application_id": application_id,
+            "invoice_id": invoice["id"],
+            "amount": {"amount": total, "currency": "TWD"},
+            "method": "card",
+            "return_route": "application_progress",
+        }).body["id"]
+        receipt = self.asset(f"payment receipt {intent}", content=f"synthetic receipt {intent}")
+        self.call("payment-adapter", "POST", "/webhooks/payments", {
+            "event_id": str(uuid4()),
+            "provider_transaction_ref": f"ptx-{intent[:8]}",
+            "payment_intent_id": intent,
+            "status": "paid",
+            "amount": {"amount": total, "currency": "TWD"},
+            "provider_occurred_at": _iso(self.now),
+            "evidence_asset_id": receipt.asset_id,
+        }, headers=self.webhook_headers("payment-provider-01"))
+        if tick:
+            self.world.tick()
+        payment_ev = latest_event(self.world, "finance.payment_confirmed", application_id=application_id)
+        payment_id = payment_ev["payload"]["payment_id"] if payment_ev else None
+        return {
+            "invoice_id": invoice["id"],
+            "invoice_line_id": invoice["lines"][0]["invoice_line_id"],
+            "payment_intent_id": intent,
+            "payment_id": payment_id,
+            "untaxed": untaxed,
+            "tax": tax,
+            "service_period_start": services[0]["service_period_start"][:10],
+            "service_period_end": services[0]["service_period_end"][:10],
+        }
+
+    def onboard_active_standard(self, member: str, display_name: str, phone: str) -> dict[str, Any]:
+        customer_id = self.create_customer(member, display_name, phone)
+        app = self.call(member, "POST", SUB_APPS, {"plan_id": "standard_member"}).body
+        app_id = app["application_id"]
+        sig_id = self.sign_application(member, customer_id, app_id, self.std_package_id, self.std_package_sha256)
+        gates = self.complete_reviews(
+            member, customer_id, app_id, sig_id,
+            service_codes=[STD_SERVICE_CODE, MODEL_SERVICE_CODE],
+            sync_matching_profile=False,
+        )
+        current = self.call("cms-operator", "GET", f"/applications/{app_id}")
+        accepted = self.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+            "decision": "accept",
+            "package_version_id": self.std_package_id,
+            "customer_signature_id": sig_id,
+            "reason_code": "all_gates_passed",
+            "kyc_submission_id": gates["kyc_submission_id"],
+            "suitability_assessment_id": gates["suitability_assessment_id"],
+            "business_clearance_id": gates["business_clearance_id"],
+            "intended_effective_at": _iso(self.now),
+            "payment_condition_version": "payment-terms-2026.11",
+        }, etag=current.etag).body
+        contract_id = accepted["contract_id"]
+        paid = self.pay_contract(customer_id, app_id, contract_id, total="36000.00")
+        return {
+            "customer_id": customer_id,
+            "application_id": app_id,
+            "signature_id": sig_id,
+            "contract_id": contract_id,
+            **gates,
+            **paid,
+        }
+
+    def start_model_subscription(
+        self,
+        member: str,
+        active: dict[str, Any],
+        refs: tuple[str, ...] = ("model-a",),
+        *,
+        with_preceding: bool = True,
+        idempotency_key: str | None = None,
+    ) -> tuple[dict[str, Any], tuple[Listing, ...], tuple[Offer, ...]]:
+        handoff_id, listings, offers = self.prepare_matching_handoff(
+            member, active["customer_id"], active["suitability_assessment_id"], refs
+        )
+        body: dict[str, Any] = {"plan_id": "model_signal", "handoff_id": handoff_id}
+        if with_preceding:
+            body["preceding_contract_id"] = active["contract_id"]
+        created = self.call(member, "POST", SUB_APPS, body, key=idempotency_key).body
+        return created, listings, offers
+
+    def accept_app(
+        self,
+        app_id: str,
+        package_id: str,
+        sig_id: str,
+        gates: dict[str, str],
+        *,
+        intended_effective_at: datetime | None = None,
+        payment_condition_version: str = "payment-terms-2026.11",
+        key: str | None = None,
+        expect: tuple[int, ...] = (200,),
+    ) -> HttpResult:
+        current = self.call("cms-operator", "GET", f"/applications/{app_id}")
+        return self.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+            "decision": "accept",
+            "package_version_id": package_id,
+            "customer_signature_id": sig_id,
+            "reason_code": "all_gates_passed",
+            "kyc_submission_id": gates["kyc_submission_id"],
+            "suitability_assessment_id": gates["suitability_assessment_id"],
+            "business_clearance_id": gates["business_clearance_id"],
+            "intended_effective_at": _iso(intended_effective_at or self.now),
+            "payment_condition_version": payment_condition_version,
+        }, etag=current.etag, key=key, expect=expect)
+
+
+@pytest.fixture
+def harness(monkeypatch):
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    authority = SyntheticApprovalAuthority()
+    runtime = PlatformRuntime.bootstrap(
+        PlatformConfig(environment="test"),
+        company_approvals=authority,
+    )
+    with TestClient(create_app(runtime)) as client:
+        h = SubscriptionHarness(client, existing_world(runtime), authority)
+        h.seed_configuration()
+        yield h
+
+
+def _advance_clock(monkeypatch, harness: SubscriptionHarness, target: datetime) -> None:
+    m02_service = harness.service("M02", "service")
+    monkeypatch.setattr(m02_service, "_clock", lambda: target)
+    monkeypatch.setattr(subscriptions_module, "utc_now", lambda: target)
+    harness.now = target
+
+
+# =============================================================================
+# UC-04-A: 新申辦成立並於約定日期啟用
+# =============================================================================
+
+
+def test_uc04_a_n01_new_subscription_separates_signing_acceptance_payment_activation_and_sync(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    handoff_id, _, _ = harness.prepare_matching_handoff(
+        "member-a", active["customer_id"], active["suitability_assessment_id"], ("model-a",)
+    )
+    contracts_before = len(harness.m02_state().contracts)
+    entitlements_before = len(harness.m02_state().entitlements)
+
+    # Authorization boundaries before creation
+    harness.call("sales", "POST", SUB_APPS, {"plan_id": "model_signal", "handoff_id": handoff_id}, expect=(403,))
+
+    create_key = f"uc04-a-n01-{uuid4()}"
+    create_body = {"plan_id": "model_signal", "handoff_id": handoff_id, "preceding_contract_id": active["contract_id"]}
+    first = harness.call("member-a", "POST", SUB_APPS, create_body, key=create_key)
+    replay = harness.call("member-a", "POST", SUB_APPS, create_body, key=create_key)
+    assert replay.headers.get("Idempotency-Replayed") == "true"
+    app_id = first.body["application_id"]
+    assert replay.body["application_id"] == app_id
+    created_events = [
+        e for e in harness.m01_state().outbox.values()
+        if e.event_type == "application.created" and e.payload.get("application_id") == app_id
+    ]
+    assert len(created_events) == 1
+
+    # Progress read isolation
+    harness.call("sales", "GET", f"{SUB_APPS}/{app_id}", expect=(403,))
+    other_customer = harness.create_customer("member-b", "合成無權會員乙", "+886900000402")
+    assert other_customer != active["customer_id"]
+    harness.call("member-b", "GET", f"{SUB_APPS}/{app_id}", expect=(404,))
+
+    # Step 1: Customer signature != company acceptance != active service
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    harness.world.tick()
+    signed_progress = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert signed_progress["state"] == "customer_signed"
+    assert signed_progress["application_version"] == 2
+    assert signed_progress["customer_signature"]["state"] == "verified"
+    assert signed_progress["customer_signature"]["id"] == sig_id
+    assert signed_progress["company_acceptance"] == "pending"
+    assert signed_progress["contract_id"] is None
+    assert signed_progress["entitlement"]["active_ids"] == []
+    assert len(harness.m02_state().contracts) == contracts_before
+    assert len(harness.m02_state().entitlements) == entitlements_before
+    assert harness.submissions_for(app_id) == []
+
+    # Step 2: Unauthorized roles cannot accept
+    gates = harness.complete_reviews(
+        "member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE]
+    )
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    accept_body = {
+        "decision": "accept",
+        "package_version_id": harness.model_package_id,
+        "customer_signature_id": sig_id,
+        "reason_code": "all_gates_passed",
+        "kyc_submission_id": gates["kyc_submission_id"],
+        "suitability_assessment_id": gates["suitability_assessment_id"],
+        "business_clearance_id": gates["business_clearance_id"],
+        "intended_effective_at": _iso(harness.now),
+        "payment_condition_version": "payment-terms-2026.11",
+    }
+    for unauthorized in ("sales", "member-a", "contract-operator"):
+        harness.call(unauthorized, "POST", f"/applications/{app_id}/company-acceptance", accept_body, etag=current.etag, expect=(403,))
+    assert len(harness.m02_state().contracts) == contracts_before
+
+    # Authorized acceptance + idempotent replay (M02 checks If-Match CAS before idempotency at service.py:369)
+    accept_key = f"uc04-a-n01-accept-{uuid4()}"
+    accepted = harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", accept_body, etag=current.etag, key=accept_key)
+    stale_replay = harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", accept_body, etag=current.etag, key=accept_key, expect=(412,))
+    assert stale_replay.body["code"] == "stale_version"
+    after_accept = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    accepted_replay = harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", accept_body, etag=after_accept.etag, key=accept_key)
+    assert accepted_replay.headers.get("Idempotency-Replayed") == "true"
+    contract_id = accepted.body["contract_id"]
+    assert accepted_replay.body["contract_id"] == contract_id
+    dup_key = harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", accept_body, etag=after_accept.etag, key=f"uc04-a-n01-dup-{uuid4()}", expect=(409,))
+    assert dup_key.body["code"] == "contract_already_exists"
+    assert len(harness.m02_state().contracts) == contracts_before + 1
+    assert len(harness.m02_state().entitlements) == entitlements_before + 1
+    decided_events = [
+        e for e in harness.m02_state().outbox.values()
+        if e.event_type == "application.company_decided" and e.payload.get("application_id") == app_id
+    ]
+    assert len(decided_events) == 1
+
+    # Step 3: Company acceptance != effective contract != active entitlement (before payment)
+    harness.world.tick()
+    pre_pay = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert pre_pay["company_acceptance"] == "accepted"
+    assert pre_pay["contract_state"] == "accepted"
+    assert pre_pay["payment"]["state"] == "pending"
+    assert pre_pay["entitlement"]["state"] == "locked"
+    assert pre_pay["entitlement"]["active_ids"] == []
+    assert pre_pay["legendflow"]["state"] == "pending"
+    assert harness.submissions_for(app_id) == []
+    ent_before = next(e for e in harness.m02_state().entitlements.values() if e.contract_id == contract_id)
+    ent_ver_before_pay = ent_before.version
+
+    # Steps 4-5: Payment confirmed -> effective contract (v2), active entitlement (version +1), LegendFlow receipt (1 submit)
+    paid = harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
+    final = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert final["contract_state"] == "effective"
+    assert final["payment"] == {"state": "confirmed", "id": paid["payment_id"]}
+    assert final["entitlement"]["state"] == "active"
+    assert len(final["entitlement"]["active_ids"]) == 1
+    assert final["legendflow"]["state"] == "acknowledged"
+    receipt = final["legendflow"]["receipt"]
+    assert receipt["application_id"] == app_id
+    assert receipt["entitlement_ids"] == final["entitlement"]["active_ids"]
+    assert receipt["portfolio_refs"] == ["model-a"]
+    assert len(harness.submissions_for(app_id)) == 1
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_id)].version == 2
+    ent = harness.m02_state().entitlements[(harness.world.tenant_id, final["entitlement"]["active_ids"][0])]
+    assert ent.version == ent_ver_before_pay + 1 and ent.payment_condition_ref == paid["payment_id"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Gap G1: contracts_entitlements/service.py:_compute_target and subscriptions/service.py:_active_ids unconditionally require payment_ref is not None regardless of contract payment policy.",
+)
+def test_uc04_a_n01_gap_g1_contract_policy_payment_not_required_still_hardcodes_payment_gate(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contract_id = harness.accept_app(
+        app_id, harness.model_package_id, sig_id, gates, payment_condition_version="payment-not-required-v1"
+    ).body["contract_id"]
+    harness.call("entitlement-service", "POST", f"/contracts/{contract_id}/entitlement-evaluations", {
+        "cause_event_id": str(uuid4()),
+        "policy_version": "payment-not-required-v1",
+    }, etag='"1"')
+    contract = harness.call("contract-operator", "GET", f"/contracts/{contract_id}").body
+    assert contract["state"] == "effective", contract["state"]
+
+
+def test_uc04_a_e01_missing_or_mismatched_signature_blocks_and_recovers_with_history(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    contracts_before = len(harness.m02_state().contracts)
+
+    # Acceptance with non-existent signature is rejected
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+        "decision": "accept",
+        "package_version_id": harness.model_package_id,
+        "customer_signature_id": str(uuid4()),
+        "reason_code": "missing_sig",
+        "kyc_submission_id": str(uuid4()),
+        "suitability_assessment_id": str(uuid4()),
+        "business_clearance_id": str(uuid4()),
+        "intended_effective_at": _iso(harness.now),
+        "payment_condition_version": "payment-terms-2026.11",
+    }, etag=current.etag, expect=(404,))
+    assert len(harness.m02_state().contracts) == contracts_before
+
+    # Wrong package hash on session creation is rejected with 0 sessions
+    bad_hash_resp = harness.start_signature(
+        "member-a", active["customer_id"], app_id, harness.model_package_id, "0" * 64, expect=(422,)
+    )
+    assert bad_hash_resp.body["code"] == "package_hash_mismatch"
+    assert [s for s in harness.m02_state().sessions.values() if s.application_id == app_id] == []
+
+    # Valid session, callback missing signed_asset_id -> 422, still pending
+    first_session = harness.start_signature(
+        "member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256
+    ).body
+    harness.call("signature-adapter", "POST", "/webhooks/customer-signatures", {
+        "event_id": str(uuid4()),
+        "provider_session_ref": first_session["provider_session_ref"],
+        "application_id": app_id,
+        "package_version_id": harness.model_package_id,
+        "document_sha256": harness.model_package_sha256,
+        "result": "signed",
+    }, headers=harness.webhook_headers("m02-signature-provider", signature="valid"), expect=(422,))
+    assert harness.m02_state().sessions[(harness.world.tenant_id, first_session["id"])].status == "pending"
+
+    # Callback with mismatched document_sha256 -> 422, session marked failed (v2) and retained
+    mismatch = harness.call("signature-adapter", "POST", "/webhooks/customer-signatures", {
+        "event_id": str(uuid4()),
+        "provider_session_ref": first_session["provider_session_ref"],
+        "application_id": app_id,
+        "package_version_id": harness.model_package_id,
+        "document_sha256": "f" * 64,
+        "signed_asset_id": str(uuid4()),
+        "signed_file_sha256": "c" * 64,
+        "provider_signed_at": _iso(harness.now),
+        "verification_evidence_asset_id": str(uuid4()),
+        "result": "signed",
+    }, headers=harness.webhook_headers("m02-signature-provider", signature="valid"), expect=(422,))
+    assert mismatch.body["code"] == "package_hash_mismatch"
+    failed_session = harness.m02_state().sessions[(harness.world.tenant_id, first_session["id"])]
+    assert failed_session.status == "failed" and failed_session.version == 2
+    progress_after_fail = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert progress_after_fail["state"] == "draft"
+    assert progress_after_fail["customer_signature"]["state"] == "pending"
+    assert len(harness.m02_state().contracts) == contracts_before
+
+    # Recovery: second signing session succeeds, retaining the original failed session record
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    harness.world.tick()
+    app_sessions = [s for s in harness.m02_state().sessions.values() if s.application_id == app_id]
+    assert sorted(s.status for s in app_sessions) == ["failed", "verified"]
+    recovered = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert recovered["state"] == "customer_signed"
+    assert recovered["application_version"] == 2
+    assert recovered["customer_signature"]["state"] == "verified"
+    assert recovered["customer_signature"]["id"] == sig_id
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Gap G2: subscriptions/service.py:319-320 collapses failed signature sessions into state='pending' with id=None, and contracts_entitlements/http.py exposes no GET endpoint to query signature sessions.",
+)
+def test_uc04_a_e01_gap_g2_failed_signature_session_not_distinguished_or_queryable(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    session = harness.start_signature(
+        "member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256
+    ).body
+    harness.call("signature-adapter", "POST", "/webhooks/customer-signatures", {
+        "event_id": str(uuid4()),
+        "provider_session_ref": session["provider_session_ref"],
+        "application_id": app_id,
+        "package_version_id": harness.model_package_id,
+        "document_sha256": "f" * 64,
+        "signed_asset_id": str(uuid4()),
+        "signed_file_sha256": "c" * 64,
+        "provider_signed_at": _iso(harness.now),
+        "verification_evidence_asset_id": str(uuid4()),
+        "result": "signed",
+    }, headers=harness.webhook_headers("m02-signature-provider", signature="valid"), expect=(422,))
+    progress = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    query_resp = harness.call("contract-operator", "GET", f"/applications/{app_id}/customer-signature", expect=(200, 404, 405))
+    assert progress["customer_signature"]["state"] != "pending" or query_resp.status == 200
+
+
+def test_uc04_a_e02_future_start_date_holds_eligible_without_early_activation_and_rechecks_gates(harness, monkeypatch):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    start_at = harness.now + timedelta(days=7)
+
+    # First future-start contract: stays eligible before start, activates after start
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contract_id = harness.accept_app(
+        app_id, harness.model_package_id, sig_id, gates, intended_effective_at=start_at
+    ).body["contract_id"]
+    harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
+
+    before_start_ents = [
+        row for row in harness.m02_state().entitlements.values() if row.contract_id == contract_id
+    ]
+    assert [row.status for row in before_start_ents] == ["eligible"]
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_id)].status == "accepted"
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_id)].effective_at is None
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_id)].version == 1
+    assert harness.submissions_for(app_id) == []
+
+    # Second future-start contract: AML revoked before start -> suspended upon due-date re-evaluation
+    active_after_first = {**active, "suitability_assessment_id": gates["suitability_assessment_id"]}
+    created_rev, _, _ = harness.start_model_subscription("member-a", active_after_first, ("model-b",))
+    app_rev = created_rev["application_id"]
+    sig_rev = harness.sign_application("member-a", active["customer_id"], app_rev, harness.model_package_id, harness.model_package_sha256)
+    gates_rev = harness.complete_reviews("member-a", active["customer_id"], app_rev, sig_rev, service_codes=[MODEL_SERVICE_CODE])
+    contract_rev = harness.accept_app(
+        app_rev, harness.model_package_id, sig_rev, gates_rev, intended_effective_at=start_at
+    ).body["contract_id"]
+    harness.pay_contract(active["customer_id"], app_rev, contract_rev, total="1200.00")
+
+    harness.service("M02", "gates").set_clearance(
+        harness.world.tenant_id, app_rev, ClearanceStatus(gates_rev["business_clearance_id"], "denied", 2, None)
+    )
+
+    # Advance clock past intended_effective_at and evaluate both contracts
+    _advance_clock(monkeypatch, harness, start_at + timedelta(seconds=1))
+    harness.call("entitlement-service", "POST", f"/contracts/{contract_id}/entitlement-evaluations", {
+        "cause_event_id": str(uuid4()),
+        "policy_version": "due-start-v1",
+    }, etag='"1"')
+    harness.call("entitlement-service", "POST", f"/contracts/{contract_rev}/entitlement-evaluations", {
+        "cause_event_id": str(uuid4()),
+        "policy_version": "due-start-v1",
+    }, etag='"1"')
+    harness.world.tick()
+
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_id)].status == "effective"
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_id)].version == 2
+    prog_ok = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert prog_ok["entitlement"]["state"] == "active"
+    assert prog_ok["legendflow"]["state"] == "acknowledged"
+
+    rev_ents = [row for row in harness.m02_state().entitlements.values() if row.contract_id == contract_rev]
+    assert [row.status for row in rev_ents] == ["suspended"]
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_rev)].status == "accepted"
+    assert harness.submissions_for(app_id) == [(harness.world.tenant_id, app_id)]
+    assert harness.submissions_for(app_rev) == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Gap G3: subscriptions/service.py:332 maps eligible to 'locked', and workers/tasks/contracts_entitlements/tasks.py has no automatic due-start sweep worker to activate contracts at intended_effective_at.",
+)
+def test_uc04_a_e02_gap_g3_no_automatic_due_start_activation_worker_or_waiting_start_state(harness, monkeypatch):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    start_at = harness.now + timedelta(days=7)
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contract_id = harness.accept_app(
+        app_id, harness.model_package_id, sig_id, gates, intended_effective_at=start_at
+    ).body["contract_id"]
+    harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
+
+    before = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    _advance_clock(monkeypatch, harness, start_at + timedelta(seconds=1))
+    harness.world.tick()  # Automatic workers only; no manual evaluate_entitlements call
+    after = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert before["entitlement"]["state"] == "eligible" and after["contract_state"] == "effective"
+
+
+# =============================================================================
+# UC-04-B: 不承接、補正與已付款處理
+# =============================================================================
+
+
+def test_uc04_b_n01_neutral_aml_block_request_changes_remediation_and_reject_preserves_existing_contract(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    orig_contract_id = active["contract_id"]
+    orig_ent_before = harness.call("contract-operator", "GET", f"/customers/{active['customer_id']}/entitlements").body["items"]
+
+    # Application B hits AML match (non-clear -> pending/neutral restriction)
+    created_b, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_b = created_b["application_id"]
+    sig_b = harness.sign_application("member-a", active["customer_id"], app_b, harness.model_package_id, harness.model_package_sha256)
+    gates_b = harness.complete_reviews(
+        "member-a", active["customer_id"], app_b, sig_b, service_codes=[MODEL_SERVICE_CODE], aml_result="possible_match"
+    )
+    for role in ("contract-operator", "company-acceptor"):
+        prog = harness.call(role, "GET", f"{SUB_APPS}/{app_b}").body
+        assert prog["checks"]["business_clearance"] in {"pending", "failed"}
+        assert "possible_match" not in json.dumps(prog)
+        harness.call(role, "GET", "/aml/cases", expect=(403,))
+
+    # Unauthorized roles cannot decide company acceptance
+    decisions_before = len(harness.m02_state().acceptance_decisions)
+    current_b = harness.call("cms-operator", "GET", f"/applications/{app_b}")
+    for unauthorized in ("sales", "contract-operator"):
+        harness.call(unauthorized, "POST", f"/applications/{app_b}/company-acceptance", {
+            "decision": "request_changes",
+            "package_version_id": harness.model_package_id,
+            "customer_signature_id": sig_b,
+            "reason_code": "unauthorized_attempt",
+        }, etag=current_b.etag, expect=(403,))
+    assert len(harness.m02_state().acceptance_decisions) == decisions_before
+
+    # Authorized request_changes returns the application for remediation
+    req_changes = harness.call("company-acceptor", "POST", f"/applications/{app_b}/company-acceptance", {
+        "decision": "request_changes",
+        "package_version_id": harness.model_package_id,
+        "customer_signature_id": sig_b,
+        "reason_code": "review_clearance_pending",
+    }, etag=current_b.etag)
+    assert req_changes.body["decision"] == "request_changes"
+    harness.world.tick()
+    prog_chg = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_b}").body
+    assert prog_chg["state"] == "review_in_progress"
+    assert prog_chg["company_acceptance"] == "changes_requested"
+    assert prog_chg["contract_id"] is None
+
+    # Remediate clearance -> re-evaluate and accept the same application
+    harness.service("M02", "gates").set_clearance(
+        harness.world.tenant_id, app_b, ClearanceStatus(gates_b["business_clearance_id"], "approved", 2, None)
+    )
+    accepted_b = harness.accept_app(app_b, harness.model_package_id, sig_b, gates_b)
+    assert accepted_b.body["contract_id"] is not None
+    app_b_decisions = [d.decision for d in harness.m02_state().acceptance_decisions.values() if d.application_id == app_b]
+    assert sorted(app_b_decisions) == ["accept", "request_changes"]
+
+    # Application C is rejected -> closed with 0 new contracts, Contract A untouched
+    active_after_b = {**active, "suitability_assessment_id": gates_b["suitability_assessment_id"]}
+    created_c, _, _ = harness.start_model_subscription("member-a", active_after_b, ("model-b",))
+    app_c = created_c["application_id"]
+    sig_c = harness.sign_application("member-a", active["customer_id"], app_c, harness.model_package_id, harness.model_package_sha256)
+    contracts_before_reject = len(harness.m02_state().contracts)
+    current_c = harness.call("cms-operator", "GET", f"/applications/{app_c}")
+    harness.call("company-acceptor", "POST", f"/applications/{app_c}/company-acceptance", {
+        "decision": "reject",
+        "package_version_id": harness.model_package_id,
+        "customer_signature_id": sig_c,
+        "reason_code": "policy_decline",
+    }, etag=current_c.etag)
+    harness.world.tick()
+    prog_c = harness.call("member-a", "GET", f"{SUB_APPS}/{app_c}").body
+    assert prog_c["state"] == "rejected"
+    assert prog_c["company_acceptance"] == "rejected"
+    assert prog_c["entitlement"]["state"] == "closed"
+    assert prog_c["contract_id"] is None
+    assert len(harness.m02_state().contracts) == contracts_before_reject
+    assert harness.m02_state().contracts[(harness.world.tenant_id, orig_contract_id)].status == "effective"
+    ents_after = harness.call("contract-operator", "GET", f"/customers/{active['customer_id']}/entitlements").body["items"]
+    assert [e for e in ents_after if e["contract_id"] == orig_contract_id] == orig_ent_before
+
+
+def test_uc04_b_e01_terms_change_during_remediation_blocks_approving_old_version(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, listings, offers = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contracts_before = len(harness.m02_state().contracts)
+
+    # Supersede suitability assessment before remediation decision (M03 cached app version aligns with M01);
+    # stale reference to the superseded assessment is rejected (412 stale_assessment).
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    new_assessment = harness.call("suitability-reviewer", "POST", f"/applications/{app_id}/suitability-assessments", {
+        "kyc_submission_id": gates["kyc_submission_id"],
+        "questionnaire_version": "m03-suitability-questionnaire-v1",
+        "rule_version": "m03-suitability-rule-v1",
+        "service_codes": [MODEL_SERVICE_CODE],
+        "decision": "suitable",
+        "answers": [
+            {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["medium"]},
+            {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "5"},
+        ],
+        "conditions": [],
+        "reason_code": "reassessed",
+        "next_review_due_at": _iso(harness.now + timedelta(days=180)),
+    }, etag=current.etag).body["id"]
+    assert new_assessment != gates["suitability_assessment_id"]
+    harness.world.tick()
+    stale = harness.accept_app(app_id, harness.model_package_id, sig_id, gates, expect=(412,))
+    assert stale.body["code"] == "stale_assessment"
+    assert len(harness.m02_state().contracts) == contracts_before
+
+    # Put application into remediation via request_changes
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+        "decision": "request_changes",
+        "package_version_id": harness.model_package_id,
+        "customer_signature_id": sig_id,
+        "reason_code": "customer_revision",
+    }, etag=current.etag)
+    harness.world.tick()
+
+    # Offer/price changes while in remediation -> old version cannot be accepted (409)
+    changed_offers = tuple(replace(o, offer_version="offer-v2", amount="1800.00") for o in offers)
+    harness.service("M03", "matching_inputs").set_catalog(listings, changed_offers)
+    latest_gates = {**gates, "suitability_assessment_id": new_assessment}
+    resp = harness.accept_app(app_id, harness.model_package_id, sig_id, latest_gates, expect=(409,))
+    assert resp.body["code"] == "subscription_terms_unavailable"
+    assert len(harness.m02_state().contracts) == contracts_before
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Gap G4: contracts_entitlements/service.py:229 rejects create_customer_signature when app.state != 'draft' (after request_changes puts app into 'review_in_progress'), and M01 has no endpoint to revise service_selections on the same application chain.",
+)
+def test_uc04_b_e01_gap_g4_cannot_revise_and_resign_service_selection_on_same_application_chain(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+        "decision": "request_changes",
+        "package_version_id": harness.model_package_id,
+        "customer_signature_id": sig_id,
+        "reason_code": "revise_terms",
+    }, etag=current.etag)
+    harness.world.tick()
+    resign = harness.start_signature(
+        "member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256,
+        expect=(202, 409),
+    )
+    assert resign.status == 202, resign.body
+
+
+def test_uc04_b_e02_paid_but_rejected_retains_payment_link_queues_refund_review_and_keeps_existing_service(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    orig_contract_id = active["contract_id"]
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    contracts_before = len(harness.m02_state().contracts)
+
+    # Pre-acceptance confirmed payment reference on M02 payment port
+    payment_ref = "pay-ref-pre-accept-001"
+    harness.service("M02", "payments").set_condition(harness.world.tenant_id, app_id, payment_ref)
+
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    rejected = harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+        "decision": "reject",
+        "package_version_id": harness.model_package_id,
+        "customer_signature_id": sig_id,
+        "reason_code": "capacity_or_policy_decline",
+    }, etag=current.etag)
+    assert rejected.body["contract_id"] is None
+    assert len(harness.m02_state().contracts) == contracts_before
+    harness.world.tick()
+
+    refund_jobs = [
+        job for job in harness.m02_state().jobs.values()
+        if job.kind == "refund_review" and job.payload.get("application_id") == app_id
+    ]
+    assert len(refund_jobs) == 1
+
+    prog = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert prog["company_acceptance"] == "rejected"
+    assert prog["entitlement"]["state"] == "closed"
+    assert prog["payment"] == {"state": "confirmed", "id": payment_ref}
+    assert harness.m02_state().contracts[(harness.world.tenant_id, orig_contract_id)].status == "effective"
+
+    # Cash refund completion never flips the rejection decision
+    harness.service("M02", "payments").set_condition(harness.world.tenant_id, app_id, None)
+    prog_after_refund = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert prog_after_refund["state"] == "rejected"
+    assert prog_after_refund["company_acceptance"] == "rejected"
+    assert prog_after_refund["entitlement"]["state"] == "closed"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Gap G5: subscriptions/service.py:402 (matches_payment) returns False when contract is None, so pre-acceptance M14 payments are dropped by project_payment_condition (0 refund_review jobs); finance_control/service.py:1183 also rejects refunds without an invoice/contract.",
+)
+def test_uc04_b_e02_gap_g5_pre_acceptance_m14_payment_not_linked_or_refundable_without_contract(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+
+    # Real M14 pre-acceptance payment (no invoice_id / contract yet)
+    intent = harness.call("finance-operator", "POST", "/finance/payment-intents", {
+        "application_id": app_id,
+        "amount": {"amount": "1200.00", "currency": "TWD"},
+        "method": "card",
+        "return_route": "application_progress",
+    }).body["id"]
+    receipt = harness.asset(f"pre-accept receipt {intent}", content=f"synthetic {intent}")
+    harness.call("payment-adapter", "POST", "/webhooks/payments", {
+        "event_id": str(uuid4()),
+        "provider_transaction_ref": f"ptx-{intent[:8]}",
+        "payment_intent_id": intent,
+        "status": "paid",
+        "amount": {"amount": "1200.00", "currency": "TWD"},
+        "provider_occurred_at": _iso(harness.now),
+        "evidence_asset_id": receipt.asset_id,
+    }, headers=harness.webhook_headers("payment-provider-01"))
+    harness.world.tick()
+
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+        "decision": "reject",
+        "package_version_id": harness.model_package_id,
+        "customer_signature_id": sig_id,
+        "reason_code": "policy_decline",
+    }, etag=current.etag)
+    harness.world.tick()
+
+    refund_jobs = [
+        job for job in harness.m02_state().jobs.values()
+        if job.kind == "refund_review" and job.payload.get("application_id") == app_id
+    ]
+    assert len(refund_jobs) == 1, f"expected 1 refund_review job, got {len(refund_jobs)}"
+
+
+# =============================================================================
+# UC-04-C: 已具權益但網站開通未知或失敗
+# =============================================================================
+
+
+def test_uc04_c_n01_unknown_activation_recovers_original_receipt_without_duplicate_subscription(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contract_id = harness.accept_app(app_id, harness.model_package_id, sig_id, gates).body["contract_id"]
+
+    provider = harness.service("M02", "legendflow_subscriptions")
+    provider.mode = "unknown"
+    harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
+
+    unknown = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert unknown["contract_state"] == "effective"
+    assert unknown["entitlement"]["state"] == "active"
+    assert len(unknown["entitlement"]["active_ids"]) == 1
+    assert unknown["legendflow"] == {"state": "unknown", "receipt": None}
+    assert len(harness.submissions_for(app_id)) == 1
+    ent_id = unknown["entitlement"]["active_ids"][0]
+    valid_until_before = harness.m02_state().entitlements[(harness.world.tenant_id, ent_id)].valid_until
+    payments_before = len(harness.m14_state().payments)
+    contracts_before = len(harness.m02_state().contracts)
+
+    # Second tick while still unknown must NOT resubmit or create duplicates
+    harness.world.tick()
+    assert len(harness.submissions_for(app_id)) == 1
+    assert len(harness.m14_state().payments) == payments_before
+    assert len(harness.m02_state().contracts) == contracts_before
+
+    # External provider finishes original activation -> next tick recovers via lookup()
+    provider.acknowledge(harness.world.tenant_id, app_id, (ent_id,), ("model-a",))
+    harness.world.tick()
+    recovered = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert recovered["legendflow"]["state"] == "acknowledged"
+    assert recovered["legendflow"]["receipt"]["application_id"] == app_id
+    assert recovered["legendflow"]["receipt"]["entitlement_ids"] == [ent_id]
+    assert recovered["legendflow"]["receipt"]["portfolio_refs"] == ["model-a"]
+    assert len(harness.submissions_for(app_id)) == 1
+    assert len(harness.m14_state().payments) == payments_before
+    assert len(harness.m02_state().contracts) == contracts_before
+    assert harness.m02_state().entitlements[(harness.world.tenant_id, ent_id)].valid_until == valid_until_before
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Gap G6: subscriptions/service.py:392 stores receipt without a separate local backfilled_at timestamp, and subscriptions/http.py exposes no authorized safe-retry endpoint for confirmed-unexecuted sync.",
+)
+def test_uc04_c_n01_gap_g6_no_backfill_timestamp_or_authorized_safe_retry_when_confirmed_not_executed(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contract_id = harness.accept_app(app_id, harness.model_package_id, sig_id, gates).body["contract_id"]
+    provider = harness.service("M02", "legendflow_subscriptions")
+    provider.mode = "unknown"
+    harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
+    ent_id = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body["entitlement"]["active_ids"][0]
+    provider.acknowledge(harness.world.tenant_id, app_id, (ent_id,), ("model-a",))
+    harness.world.tick()
+
+    prog = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
+    retry_resp = harness.call("contract-operator", "POST", f"{SUB_APPS}/{app_id}/activation-sync/retry", {}, expect=(200, 202, 404))
+    assert "backfilled_at" in prog["legendflow"] and retry_resp.status in (200, 202)
+
+
+def test_uc04_c_e01_persistent_unknown_blocks_second_activation_and_preserves_original_event(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    handoff_id, _, _ = harness.prepare_matching_handoff(
+        "member-a", active["customer_id"], active["suitability_assessment_id"], ("model-a",)
+    )
+    create_key = f"uc04-c-e01-{uuid4()}"
+    create_body = {"plan_id": "model_signal", "handoff_id": handoff_id, "preceding_contract_id": active["contract_id"]}
+    app_id = harness.call("member-a", "POST", SUB_APPS, create_body, key=create_key).body["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contract_id = harness.accept_app(app_id, harness.model_package_id, sig_id, gates).body["contract_id"]
+
+    provider = harness.service("M02", "legendflow_subscriptions")
+    provider.mode = "unknown"
+    harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
+
+    apps_before = len(harness.m01_state().applications)
+    contracts_before = len(harness.m02_state().contracts)
+    payments_before = len(harness.m14_state().payments)
+    entitlements_before = len(harness.m02_state().entitlements)
+
+    for _ in range(3):
+        harness.world.tick()
+    prog = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert prog["entitlement"]["state"] == "active"
+    assert prog["legendflow"] == {"state": "unknown", "receipt": None}
+    assert len(harness.submissions_for(app_id)) == 1
+
+    # Re-sending same idempotency key or same handoff_id replays original app without new subscription
+    replay_same_key = harness.call("member-a", "POST", SUB_APPS, create_body, key=create_key)
+    replay_new_key = harness.call("member-a", "POST", SUB_APPS, create_body, key=f"uc04-c-e01-retry-{uuid4()}")
+    assert replay_same_key.headers.get("Idempotency-Replayed") == "true"
+    assert replay_new_key.headers.get("Idempotency-Replayed") == "true"
+    assert replay_same_key.body["application_id"] == app_id
+    assert replay_new_key.body["application_id"] == app_id
+    assert len(harness.m01_state().applications) == apps_before
+    assert len(harness.m02_state().contracts) == contracts_before
+    assert len(harness.m14_state().payments) == payments_before
+    assert len(harness.m02_state().entitlements) == entitlements_before
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Gap G7: subscriptions/service.py:334 exposes only {'state': 'unknown', 'receipt': None}, omitting sync event reference, next poll schedule, and incident escalation state.",
+)
+def test_uc04_c_e01_gap_g7_unknown_sync_omits_event_id_next_poll_schedule_and_incident_escalation(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contract_id = harness.accept_app(app_id, harness.model_package_id, sig_id, gates).body["contract_id"]
+    harness.service("M02", "legendflow_subscriptions").mode = "unknown"
+    harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
+    prog = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
+    assert {"event_ref", "next_check_at"} <= set(prog["legendflow"])
+
+
+def test_uc04_c_e02_terminated_contract_before_recovery_blocks_reactivation_and_requires_new_application(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contract_id = harness.accept_app(app_id, harness.model_package_id, sig_id, gates).body["contract_id"]
+
+    provider = harness.service("M02", "legendflow_subscriptions")
+    provider.mode = "unknown"
+    harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
+    ent_id = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body["entitlement"]["active_ids"][0]
+    assert len(harness.submissions_for(app_id)) == 1
+
+    # Terminate the contract before recovery succeeds
+    ev_doc = harness.asset(f"term evidence {contract_id}")
+    term = harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", {
+        "requested_at": _iso(harness.now),
+        "effective_at": _iso(harness.now),
+        "reason_code": "customer_withdrawal",
+        "customer_request_evidence_id": ev_doc.asset_id,
+        "refund_evaluation_required": True,
+    }, etag='"2"')
+    assert term.body["state"] == "terminated" and term.body["version"] == 3
+    harness.world.tick()
+    assert harness.m02_state().entitlements[(harness.world.tenant_id, ent_id)].status == "revoked"
+
+    # Late provider ack arrives -> sync_active re-verifies validity and refuses to acknowledge/revive
+    provider.acknowledge(harness.world.tenant_id, app_id, (ent_id,), ("model-a",))
+    harness.world.tick()
+    assert harness.service("M02", "subscriptions").sync[(harness.world.tenant_id, app_id)]["state"] == "unknown"
+    assert len(harness.submissions_for(app_id)) == 1
+    assert harness.m02_state().entitlements[(harness.world.tenant_id, ent_id)].status == "revoked"
+
+    # Re-evaluating entitlements cannot revive revoked entitlement
+    harness.call("entitlement-service", "POST", f"/contracts/{contract_id}/entitlement-evaluations", {
+        "cause_event_id": str(uuid4()),
+        "policy_version": "recheck-after-term-v1",
+    }, etag='"3"')
+    assert harness.m02_state().entitlements[(harness.world.tenant_id, ent_id)].status == "revoked"
+
+    # Terminated contract cannot be used as preceding_contract_id for a new subscription
+    handoff_new, _, _ = harness.prepare_matching_handoff(
+        "member-a", active["customer_id"], gates["suitability_assessment_id"], ("model-b",)
+    )
+    bad_prev = harness.call(
+        "member-a",
+        "POST",
+        SUB_APPS,
+        {"plan_id": "model_signal", "handoff_id": handoff_new, "preceding_contract_id": contract_id},
+        expect=(404,),
+    )
+    assert bad_prev.body["code"] == "preceding_contract_unavailable"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Gap G8: subscriptions/service.py:332-334 returns entitlement.state='locked' and legendflow.state='unknown' even after the contract is terminated and its entitlement is revoked.",
+)
+def test_uc04_c_e02_gap_g8_progress_still_reports_unknown_and_locked_after_contract_terminated(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    contract_id = harness.accept_app(app_id, harness.model_package_id, sig_id, gates).body["contract_id"]
+    harness.service("M02", "legendflow_subscriptions").mode = "unknown"
+    harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
+    ev_doc = harness.asset(f"term evidence {contract_id}")
+    harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", {
+        "requested_at": _iso(harness.now),
+        "effective_at": _iso(harness.now),
+        "reason_code": "customer_withdrawal",
+        "customer_request_evidence_id": ev_doc.asset_id,
+        "refund_evaluation_required": True,
+    }, etag='"2"')
+    harness.world.tick()
+    prog = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
+    assert prog["legendflow"]["state"] != "unknown" and prog["entitlement"]["state"] in {"revoked", "closed"}
+
+
+# =============================================================================
+# UC-04-D: 增購、續約與指定契約終止
+# =============================================================================
+
+
+def test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_contracts_and_stop_revenue(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    contract_a = active["contract_id"]
+
+    # Parallel monthly model_signal add-on (independent price, invoice, payment, entitlement)
+    created_b, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_b = created_b["application_id"]
+    sig_b = harness.sign_application("member-a", active["customer_id"], app_b, harness.model_package_id, harness.model_package_sha256)
+    gates_b = harness.complete_reviews("member-a", active["customer_id"], app_b, sig_b, service_codes=[MODEL_SERVICE_CODE])
+    contract_b = harness.accept_app(app_b, harness.model_package_id, sig_b, gates_b).body["contract_id"]
+    paid_b = harness.pay_contract(active["customer_id"], app_b, contract_b, total="1200.00")
+
+    ents_parallel = harness.call("contract-operator", "GET", f"/customers/{active['customer_id']}/entitlements").body["items"]
+    by_contract = {row["contract_id"]: row["state"] for row in ents_parallel}
+    assert by_contract[contract_a] == "active"
+    assert by_contract[contract_b] == "active"
+
+    # Renewal amendment on Contract B keeps Contract B's new period non-active (eligible)
+    amend = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/amendments", {
+        "amendment_type": "renewal",
+        "new_package_version_id": harness.model_package_id,
+        "service_selections": [{
+            "service_code": MODEL_SERVICE_CODE,
+            "offer_version": "offer-v1",
+            "quantity": 1,
+            "billing_interval": "month",
+            "quoted_price": {"amount": "1200.00", "currency": "TWD"},
+            "tax_mapping_version": TAX_MAPPING_VERSION,
+        }],
+        "effective_at": _iso(harness.now),
+    }, etag='"2"')
+    assert amend.status == 201 and amend.body["state"] == "draft"
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_b)].version == 3
+
+    # Unauthorized roles cannot terminate Contract B
+    ev_doc = harness.asset(f"term notice {contract_b}")
+    term_body = {
+        "requested_at": _iso(harness.now),
+        "effective_at": _iso(harness.now),
+        "reason_code": "customer_request",
+        "customer_request_evidence_id": ev_doc.asset_id,
+        "refund_evaluation_required": True,
+    }
+    for unauthorized in ("sales", "member-a"):
+        harness.call(unauthorized, "POST", f"/contracts/{contract_b}/termination", term_body, etag='"3"', expect=(403,))
+
+    # Authorized termination of Contract B ONLY + idempotent replay
+    term_key = f"uc04-d-n01-term-{uuid4()}"
+    term = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/termination", term_body, etag='"3"', key=term_key)
+    term_replay = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/termination", term_body, etag='"3"', key=term_key)
+    assert term_replay.headers.get("Idempotency-Replayed") == "true"
+    assert term.body["state"] == "terminated" and term.body["version"] == 4
+    harness.world.tick()
+
+    term_events = [
+        e for e in harness.m02_state().outbox.values()
+        if e.event_type == "contract.terminated" and e.payload.get("contract_id") == contract_b
+    ]
+    assert len(term_events) == 1
+    refund_jobs = [
+        j for j in harness.m02_state().jobs.values()
+        if j.kind == "refund_review" and j.payload.get("contract_id") == contract_b
+    ]
+    assert len(refund_jobs) == 1
+
+    # Contract A remains effective & active; Contract B entitlements are revoked
+    ents_after = harness.call("contract-operator", "GET", f"/customers/{active['customer_id']}/entitlements").body["items"]
+    assert all(row["state"] == "active" for row in ents_after if row["contract_id"] == contract_a)
+    assert all(row["state"] == "revoked" for row in ents_after if row["contract_id"] == contract_b)
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_a)].status == "effective"
+
+    # M14 stops further billing and excludes Contract B's unfulfilled period even with 0 refunds executed
+    assert harness.m14_state().refunds == {}
+    harness.call("finance-operator", "POST", "/finance/invoices", {
+        "customer_id": active["customer_id"],
+        "contract_id": contract_b,
+        "invoice_date": harness.now.date().isoformat(),
+        "due_date": (harness.now + timedelta(days=7)).date().isoformat(),
+        "invoice_type": "service",
+        "lines": [{
+            "contract_service_id": str(uuid4()),
+            "service_code": MODEL_SERVICE_CODE,
+            "service_period_start": paid_b["service_period_start"],
+            "service_period_end": paid_b["service_period_end"],
+            "quantity": 1,
+            "untaxed_service_amount": {"amount": paid_b["untaxed"], "currency": "TWD"},
+            "tax_amount": {"amount": paid_b["tax"], "currency": "TWD"},
+            "tax_code": TAX_CODE,
+            "tax_mapping_version": TAX_MAPPING_VERSION,
+        }],
+    }, expect=(409,))
+    rev_run = harness.call("finance-operator", "POST", "/finance/revenue-runs", {
+        "period_start": harness.now.date().isoformat(),
+        "period_end": (harness.now + timedelta(days=40)).date().isoformat(),
+        "recognition_policy_version": RECOGNITION_POLICY_VERSION,
+        "cutoff_at": _iso(harness.now + timedelta(days=40)),
+        "dry_run": True,
+    }).body
+    assert rev_run["entry_count"] == 1
+    assert rev_run["exception_count"] == 1
+    assert rev_run["recognized_untaxed_total"]["amount"] == active["untaxed"]
+
+
+def test_uc04_d_e01_customer_declines_upgrade_leaves_original_contract_intact(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    contract_a = active["contract_id"]
+    orig_ver = harness.m02_state().contracts[(harness.world.tenant_id, contract_a)].version
+    ents_before = harness.call("contract-operator", "GET", f"/customers/{active['customer_id']}/entitlements").body["items"]
+    contracts_before = len(harness.m02_state().contracts)
+
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    withdrawn = harness.call("member-a", "POST", f"/applications/{app_id}/withdrawal", {
+        "reason_code": "decline_subscription_upgrade",
+    }, etag=f'"{created["application_version"]}"')
+    assert withdrawn.body["state"] == "withdrawn"
+    assert withdrawn.body["version"] == created["application_version"] + 1
+
+    prog = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
+    assert prog["state"] == "withdrawn"
+    assert prog["entitlement"]["state"] == "closed"
+    assert prog["can_withdraw"] is False
+
+    # Re-withdrawal and signing on withdrawn app are refused (M02 sees either stale version 412 or live withdrawn state 409)
+    harness.call("member-a", "POST", f"/applications/{app_id}/withdrawal", {
+        "reason_code": "repeat",
+    }, etag=f'"{prog["application_version"]}"', expect=(409,))
+    harness.start_signature(
+        "member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256,
+        expect=(409, 412),
+    )
+    assert [s for s in harness.m02_state().sessions.values() if s.application_id == app_id] == []
+    assert len(harness.m02_state().contracts) == contracts_before
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_a)].status == "effective"
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_a)].version == orig_ver
+    ents_after = harness.call("contract-operator", "GET", f"/customers/{active['customer_id']}/entitlements").body["items"]
+    assert ents_after == ents_before
+
+
+def test_uc04_d_e02_unknown_refund_preserves_termination_date_and_confirmation_updates_finance_only(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created_b, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_b = created_b["application_id"]
+    sig_b = harness.sign_application("member-a", active["customer_id"], app_b, harness.model_package_id, harness.model_package_sha256)
+    gates_b = harness.complete_reviews("member-a", active["customer_id"], app_b, sig_b, service_codes=[MODEL_SERVICE_CODE])
+    contract_b = harness.accept_app(app_b, harness.model_package_id, sig_b, gates_b).body["contract_id"]
+    paid_b = harness.pay_contract(active["customer_id"], app_b, contract_b, total="1200.00")
+
+    # Terminate Contract B at an explicit timestamp
+    term_time = harness.now
+    ev_doc = harness.asset(f"term evidence {contract_b}")
+    term = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/termination", {
+        "requested_at": _iso(term_time),
+        "effective_at": _iso(term_time),
+        "reason_code": "customer_withdrawal",
+        "customer_request_evidence_id": ev_doc.asset_id,
+        "refund_evaluation_required": True,
+    }, etag='"2"').body
+    recorded_terminated_at = term["terminated_at"]
+    harness.world.tick()
+
+    # Preview -> request -> approve refund linked to original payment
+    req_ev = harness.asset(f"refund req evidence {contract_b}")
+    refund_body = {
+        "customer_id": active["customer_id"],
+        "contract_id": contract_b,
+        "original_payment_id": paid_b["payment_id"],
+        "reason_code": "contract_terminated",
+        "requested_amount": {"amount": "1200.00", "currency": "TWD"},
+        "allocations": [{
+            "invoice_line_ref": paid_b["invoice_line_id"],
+            "recognition_id": None,
+            "unearned_amount": {"amount": paid_b["untaxed"], "currency": "TWD"},
+            "earned_reversal_amount": {"amount": "0.00", "currency": "TWD"},
+            "tax_adjustment_amount": {"amount": paid_b["tax"], "currency": "TWD"},
+        }],
+        "calculation_policy_version": "refund-policy-v1",
+        "customer_request_evidence_id": req_ev.asset_id,
+    }
+    preview = harness.call("finance-operator", "POST", "/finance/refunds/preview", refund_body).body
+    refund_body["preview_sha256"] = preview["preview_sha256"]
+    refund = harness.call("finance-operator", "POST", "/finance/refunds", refund_body)
+    refund_id = refund.body["id"]
+    checker_ev = harness.asset(f"refund approve evidence {refund_id}")
+    approved = harness.call("finance-checker", "POST", f"/finance/refunds/{refund_id}/approval", {
+        "decision": "approve",
+        "reason_code": "termination_verified",
+        "evidence_asset_ids": [checker_ev.asset_id],
+    }, etag=refund.etag)
+
+    # Refund provider times out -> reconciliation_required (1 submit call)
+    provider_key = f"ux5-sub-refund-{uuid4().hex[:12]}"
+    refund_provider = harness.service("M14", "refund_provider")
+    refund_provider.register(provider_key, "timeout")
+    executed = harness.call("refund-service", "POST", f"/finance/refunds/{refund_id}/execution", {
+        "approval_record_id": refund_id,
+        "original_payment_id": paid_b["payment_id"],
+        "provider_idempotency_key": provider_key,
+        "last_provider_status": "not_submitted",
+    }, etag=approved.etag).body
+    assert executed["state"] == "reconciliation_required"
+    assert refund_provider.submit_calls == [provider_key]
+
+    # Dual timeline while refund is unknown
+    contract_mid = harness.call("contract-operator", "GET", f"/contracts/{contract_b}").body
+    assert contract_mid["state"] == "terminated"
+    assert contract_mid["terminated_at"] == recorded_terminated_at
+    rev_mid = harness.call("finance-operator", "POST", "/finance/revenue-runs", {
+        "period_start": harness.now.date().isoformat(),
+        "period_end": (harness.now + timedelta(days=40)).date().isoformat(),
+        "recognition_policy_version": RECOGNITION_POLICY_VERSION,
+        "cutoff_at": _iso(harness.now + timedelta(days=40)),
+        "dry_run": True,
+    }).body
+    assert rev_mid["exception_count"] == 1
+
+    # Confirm original refund 3 days later -> finance updates only, terminated_at unchanged
+    confirm_at = term_time + timedelta(days=3)
+    refund_receipt = harness.asset(f"refund confirmed receipt {refund_id}")
+    harness.call("payment-adapter", "POST", "/webhooks/refunds", {
+        "event_id": str(uuid4()),
+        "refund_id": refund_id,
+        "provider_refund_ref": f"rtx-{refund_id[:8]}",
+        "status": "confirmed",
+        "amount": {"amount": "1200.00", "currency": "TWD"},
+        "provider_occurred_at": _iso(confirm_at),
+        "evidence_asset_id": refund_receipt.asset_id,
+    })
+    harness.world.tick()
+
+    refund_final = harness.call("finance-operator", "GET", f"/finance/refunds/{refund_id}").body
+    assert refund_final["state"] == "accounting_adjusted"
+    assert refund_final["confirmed_at"] == _iso(confirm_at)
+    assert len(harness.m14_state().refunds) == 1
+    assert refund_provider.submit_calls == [provider_key]
+
+    contract_final = harness.call("contract-operator", "GET", f"/contracts/{contract_b}").body
+    assert contract_final["state"] == "terminated"
+    assert contract_final["terminated_at"] == recorded_terminated_at
+    assert all(
+        row.status == "revoked"
+        for row in harness.m02_state().entitlements.values()
+        if row.contract_id == contract_b
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Gap G9: contracts_entitlements/service.py:575 silently rewrites overlapping starts_at = max(effective_at, predecessor.ends_at) and accepts gapped effective_at without blocking or returning discrepancy.",
+)
+def test_uc04_d_e03_gap_g9_overlapping_or_gapped_service_period_silently_rewrites_or_accepts_without_consent(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created_b, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_b = created_b["application_id"]
+    sig_b = harness.sign_application("member-a", active["customer_id"], app_b, harness.model_package_id, harness.model_package_sha256)
+    gates_b = harness.complete_reviews("member-a", active["customer_id"], app_b, sig_b, service_codes=[MODEL_SERVICE_CODE])
+    contract_b = harness.accept_app(app_b, harness.model_package_id, sig_b, gates_b).body["contract_id"]
+    harness.pay_contract(active["customer_id"], app_b, contract_b, total="1200.00")
+
+    predecessor = next(row for row in harness.m02_state().contract_services.values() if row.contract_id == contract_b)
+    selection = {
+        "service_code": MODEL_SERVICE_CODE,
+        "offer_version": "offer-v1",
+        "quantity": 1,
+        "billing_interval": "month",
+        "quoted_price": {"amount": "1200.00", "currency": "TWD"},
+        "tax_mapping_version": TAX_MAPPING_VERSION,
+    }
+    overlap = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/amendments", {
+        "amendment_type": "renewal",
+        "new_package_version_id": harness.model_package_id,
+        "service_selections": [selection],
+        "effective_at": _iso(predecessor.starts_at + timedelta(days=10)),
+    }, etag='"2"', expect=(201, 409, 422))
+    gap = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/amendments", {
+        "amendment_type": "renewal",
+        "new_package_version_id": harness.model_package_id,
+        "service_selections": [selection],
+        "effective_at": _iso(predecessor.ends_at + timedelta(days=10)),
+    }, etag='"3"' if overlap.status == 201 else '"2"', expect=(201, 409, 422))
+    assert overlap.status in (409, 422) and gap.status in (409, 422), (overlap.status, gap.status)
