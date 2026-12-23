@@ -50,6 +50,6 @@ runtime.discover_modules()
 
 讀取用 REPEATABLE READ READ ONLY，防止不同資料表各自讀到更新前後的狀態。寫入用 READ COMMITTED，先取得租戶範圍的交易 advisory lock，再讀取已提交快照。沿用 `DecisionInbox` 的授權、鍵衝突及版本判斷。案件更新以 tenant、id、舊 version 執行 CAS 並確認影響一列。案件、隔離、收據、回應、稽核及 outbox 在同一交易完成。服務要求保留的來源異常可在提交紀錄後才回 409 或 503。資料庫交易失敗則全部回滾，結果不明時依原鍵查核。
 
-三個儲存各用自己的連線、交易與租戶鎖，沒有跨儲存的共同交易。其中一個斷線時只有該類請求回 503，另外兩個照常提交。需要跨儲存一致的流程不得假設會一起回滾。三者共用 `core.idempotency_record`、`core.audit_event` 與 `core.outbox`，以操作名稱或 aggregate 類型區分。
+三個儲存各用自己的連線、交易與租戶鎖，沒有跨儲存的共同交易。其中一個斷線時只有該類請求回 503，另外兩個照常提交。需要跨儲存一致的流程不得假設會一起回滾。三者共用 `core.idempotency_record`、`core.audit_event` 與 `core.outbox`，以操作名稱或 aggregate 類型區分。候選與決策在同庫使用相同 actor 與相同鍵的驗證見 [DEV-9](../../../../tests/modules/pantheon_intake/ux5-candidate-persistence.md)。
 
 此介面載入整戶快照，寫入按租戶串行，正式容量和鎖等待仍需量測。交易只涵蓋本庫，外部交接或指派不得依賴本地回滾，需在正式掛載前驗證下游冪等及復原。保留期間、過期收據與私有回應的共同清理、合法保留、角色配置及正式 M02／Pantheon 端點均待核定。測試用七天不代表營運政策。
