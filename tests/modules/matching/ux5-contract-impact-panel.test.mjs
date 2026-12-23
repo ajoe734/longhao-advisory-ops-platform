@@ -150,8 +150,8 @@ test("affected contracts and unaffected services are separate, with versions and
 
   const facts = Object.fromEntries([...ui.section().querySelectorAll("dt")]
     .map(node => [node.textContent, node.nextElementSibling.textContent]));
-  assert.match(facts["前次評估"], /^評估 2 · 2026\/12\/12.*10:20:00.*rule-2 · profile-2$/);
-  assert.match(facts["本次評估"], /^評估 3 · 2026\/12\/13.*10:20:00.*rule-3 · profile-3$/);
+  assert.match(facts["前次評估"], /^評估 2 · 2026\/12\/12.*10:20:00.*規則版本 rule-2 · Profile 版本 profile-2$/);
+  assert.match(facts["本次評估"], /^評估 3 · 2026\/12\/13.*10:20:00.*規則版本 rule-3 · Profile 版本 profile-3$/);
   assert.match(facts["契約資料時點"], /2026\/12\/13.*10:30:00.*臺北時間/);
   assert.match(facts["契約來源版本與有效期限"], /^9 · 20/);
 

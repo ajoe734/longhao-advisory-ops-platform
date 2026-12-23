@@ -439,7 +439,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
             onClick={() => void command("request_clarification")}>請求釐清</button>
         </>}
       </ClarificationDrawer>
-      <ContractImpactPanel key={`${page.scope}:${requestedRun}:${view.version}`} fetcher={fetcher} identity={identity}
+      <ContractImpactPanel key={`impact:${page.scope}:${requestedRun}:${view.version}`} fetcher={fetcher} identity={identity}
         scope={page.scope} endpoint={page.endpoint} subject={subject} view={view}
         historical={requestedRun !== null} onDenied={denyView} />
       {view.candidates.length > 0 && <table>

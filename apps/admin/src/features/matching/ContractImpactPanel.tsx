@@ -229,7 +229,7 @@ function ImpactDetails({ data, view }: { data: Impact; view: MatchingView }) {
   const names = new Map(view.candidates.map(row => [row.portfolio_ref, row.name]));
   const model = (ref: string) => names.get(ref)?.trim() ? `${names.get(ref)}（${ref}）` : ref;
   const basis = (row: Basis) => <>評估 {row.evaluation_version} · {timestamp(row.evaluated_at)}
-    <div>{row.rule_version} · {row.profile_version ?? "Profile 尚未取得"}</div></>;
+    <div>規則版本 {row.rule_version} · Profile 版本 {row.profile_version ?? "尚未取得"}</div></>;
   const changed = data.portfolios.filter(row => row.changed);
   const known = data.status === "known" ? data : null;
   const source = known?.association_snapshot;
