@@ -455,6 +455,10 @@ class Plan:
             raise ValueError("verified decision required")
         if evidence in self._decisions():
             return self
+        # Signed before the latest write, it cannot have considered that write. A late
+        # suspension would miss a newer version. A late approval would lift a suspension.
+        if evidence.decided_at < self.updated_at:
+            raise ValueError("decision precedes current state")
         # Stopping new business must not depend on a live capacity or price reading.
         if evidence.action in ("suspend", "resume"):
             return self._write(now, controls=(*self.controls, evidence))

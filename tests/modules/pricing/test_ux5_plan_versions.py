@@ -438,6 +438,81 @@ def test_a_version_approved_after_the_suspension_resumes_when_effective():
         decide(plan, "resume", change, suspension_id=stopped.controls[0].evidence_id)
 
 
+def test_a_suspension_signed_before_the_successor_was_approved_is_refused():
+    plan = successor(active(), LIVE + HOUR)
+    at, terms = LIVE + 2 * HOUR, replace(QUOTE_TERMS, offer_version="offer-2")
+    late = decision(plan, "suspend", LIVE, number=1)
+    # Recording it would report a stop while the version in effect keeps selling.
+    with pytest.raises(ValueError, match="precedes current state"):
+        plan.decide(late, expected_version=plan.version, now=at)
+    assert plan.offer(terms, now=at, availability=reading(plan, at))
+    stopped = decide(plan, "suspend", at, number=1)
+    assert (status(stopped, at, 1), status(stopped, at, 2)) == ("superseded", "suspended")
+    blocked(stopped, "suspended", terms=terms, at=at)
+
+
+def test_a_suspension_signed_before_a_scheduled_approval_cannot_miss_that_version():
+    change = LIVE + timedelta(days=2)
+    plan = successor(active(), NOW + 3 * HOUR, live=change)
+    late = decision(plan, "suspend", NOW + 2 * HOUR, number=1)
+    with pytest.raises(ValueError, match="precedes current state"):
+        plan.decide(late, expected_version=plan.version, now=LIVE)
+    stopped = decide(plan, "suspend", LIVE, number=1)
+    assert (status(stopped, LIVE, 1), status(stopped, change, 2)) == ("suspended", "suspended")
+
+
+def test_an_approval_signed_before_the_suspension_was_recorded_cannot_lift_it():
+    change = LIVE + timedelta(days=2)
+    terms = replace(TERMS, offer_version="offer-2", effective_from=change)
+    plan = active()
+    plan = plan.revise(expected_version=plan.version, terms=terms, bases=bases(terms), maker_id="maker-a",
+                       now=NOW + 2 * HOUR)
+    plan = submit(plan, NOW + 2 * HOUR)
+    recorded = NOW + 4 * HOUR
+    stopped = plan.decide(decision(plan, "suspend", NOW + 3 * HOUR, number=1), expected_version=plan.version,
+                          now=recorded)
+    for signed in (NOW + 3 * HOUR + TICK, recorded - TICK):
+        with pytest.raises(ValueError, match="precedes current state"):
+            stopped.decide(decision(stopped, at=signed), expected_version=stopped.version, now=recorded + HOUR)
+    assert status(stopped, change, 2) == "pending_approval"
+    # An approval given once the suspension is on record is still the way back.
+    fresh = stopped.decide(decision(stopped, at=recorded), expected_version=stopped.version, now=recorded + HOUR)
+    assert (status(fresh, change - TICK, 1), status(fresh, change, 2)) == ("suspended", "effective")
+
+
+def test_an_earlier_decision_can_be_resent_after_later_writes():
+    pending = submit(draft())
+    approval = decision(pending)
+    plan = pending.decide(approval, expected_version=2, now=NOW + HOUR)
+    stop = decision(plan, "suspend", LIVE)
+    stopped = plan.decide(stop, expected_version=3, now=LIVE + HOUR)
+    later = successor(stopped, LIVE + 2 * HOUR, live=LIVE + timedelta(days=2))
+    at = LIVE + 3 * HOUR
+    for known in (approval, stop):
+        assert later.decide(known, expected_version=later.version, now=at) is later
+    with pytest.raises(ValueError, match="precedes current state"):
+        later.decide(replace(stop, evidence_id="other"), expected_version=later.version, now=at)
+
+
+def test_history_recorded_after_signing_reloads_and_keeps_its_answers():
+    change = LIVE + timedelta(days=2)
+    plan = active()
+    plan = plan.decide(decision(plan, "suspend", LIVE), expected_version=plan.version, now=LIVE + HOUR)
+    plan = successor(plan, LIVE + 2 * HOUR, live=change)
+    # Earlier decisions predate updated_at. That bounds new writes, not stored ones.
+    loaded = Plan(releases=plan.releases, version=plan.version, updated_at=plan.updated_at, controls=plan.controls)
+    assert loaded == plan
+    assert (status(loaded, change - TICK, 1), status(loaded, change, 2)) == ("suspended", "effective")
+    stop, release = plan.controls[0], plan.release(1)
+    resume = decision(plan, "resume", stop.decided_at - TICK, number=1, suspension_id=stop.evidence_id)
+    with pytest.raises(ValueError, match="invalid control"):
+        replace(plan, controls=(replace(stop, decided_at=release.review.decided_at - TICK),))
+    with pytest.raises(ValueError, match="open suspension"):
+        replace(plan, version=plan.version + 1, controls=(stop, resume))
+    with pytest.raises(ValueError, match="invalid review"):
+        replace(release, review=replace(release.review, decided_at=release.submitted_at - TICK))
+
+
 def test_stale_versions_and_repeated_decisions_are_predictable():
     pending = submit(draft())
     evidence = decision(pending)
