@@ -6,7 +6,7 @@
 
 - **相符使用已可保存。** 正式組裝下，換程序後可讀回相同版本、讀回依據與處理狀態。
 - **偏離案件在正式組裝下仍不能保存。** `0006` 要求每個命令都有 outbox 事件，現有事件契約沒有偏離或止用。開案、止用、查詢、結案維持 503 且零寫入。
-- 只要核定並登錄[持久化契約](../../../database/proposals/ux-v5/compliance/persistence-contract.md)所列的一個事件，現有程式即可保存，不需新增資料表、授權或 RLS。下表標示「預演」的案例，是用暫存事件登錄檔加入該事件後，經正式服務、repository、全部編號 migration 與 longhao_m14 角色實跑，`events/` 未改。
+- 只要核定並登錄[持久化契約](../../../database/proposals/ux-v5/compliance/persistence-contract.md)所列的一個事件，現有程式即可保存，不需新增資料表、授權或 RLS。下表標示「預演」的案例，是用暫存事件登錄檔加入該事件後，經正式服務、repository、全部編號 migration 與 longhao_m14 角色實跑，`events/` 未改。**預演通過不代表正式可用。**
 
 ## 現況與呼叫路徑
 
@@ -32,6 +32,20 @@
 
 雙程序案例先確認兩個後端都在等鎖才放行。四表同交易以 `xmin` 核對。
 
+### 受預演影響的驗收項
+
+目標案例 6 項中，2 項用正式組裝，4 項是預演。以下驗收項是否滿足，由獨審判定。
+
+| 驗收項 | 正式組裝已證明 | 只有預演證據 |
+| --- | --- | --- |
+| 1. 先記錄修正前結果 | 全部 | 無 |
+| 2. 新連線、新程序讀回 | 相符使用 | 偏離案件、逐通路止用、異人複驗 |
+| 3. 同一交易提交，失敗全部回滾 | 相符使用的四表同交易 | 五個命令（含相符使用）在各失敗點的回滾，四種偏離命令的四表同交易 |
+| 4. 原鍵重送與同鍵異文 | 相符使用 | 開案、止用、查詢、結案 |
+| 5. 雙程序競爭與舊版本 | 無 | 開案、止用、查詢、結案 |
+| 6. 缺回執、自行複驗、跨租戶 | 無。偏離命令一律先回 503 | 全部 |
+| 7. PostgreSQL 16 實跑零略過及既有回歸 | 實跑與回歸 | 目標案例中的 4 項 |
+
 ## 實跑結果
 
 Python 3.12.3、pytest 9.2.0、PostgreSQL 16.2（本機 `pgserver` 內附），在工作樹根目錄執行。資料庫為暫存目錄與私有 Unix socket，用後刪除。找不到執行檔時測試失敗，不會略過。
@@ -48,10 +62,13 @@ python3 -m pytest -q -rs -p no:cacheprovider tests/modules/compliance qa/test_ux
 | 重現提交 `44ce75e8`，產品碼同 `15bf3d69`（含 `27dc222a`） | 本卡案例 | 1 | 5 | 0 |
 | `77e8c931` | 本卡案例 | 6 | 0 | 0 |
 | `77e8c931` | 上列第二個指令 | 112 | 1 | 7 |
+| `189387498444fd3cddd13a9e7f1046e7e990384f` | 本卡案例 | 6 | 0 | 0 |
+| `189387498444fd3cddd13a9e7f1046e7e990384f` | 上列第二個指令 | 113 | 0 | 7 |
 
-- 失敗的一項是 DEV-14 的 `test_postgres_mode_refuses_reviews_before_connecting`，它斷言 PostgreSQL 必須拒絕相符使用，與本卡目標相反。`test_postgres_refusal_leaves_no_rows_…` 有相同斷言，只在 hosted 執行，**預期也會失敗**。
-- 兩處都應由 `(REWRITTEN, APPROVED)` 改為 `(REWRITTEN,)`，偏離仍須拒絕的斷言保留。該檔不在本卡 `write_scopes`，已請 Supervisor 擴充，未自行修改。在 repo 外的 `c7b976c1` 副本套用後，該檔與本卡案例合計 28 過、0 敗、1 略過。
-- 略過的 7 項是既有的 hosted 多連線案例，本機未驗。DEV-14 的 hosted 執行使用 PostgreSQL 18.7，因此 PostgreSQL 16 的證據來自本機。
+- `77e8c931` 失敗的一項是 DEV-14 的 `test_postgres_mode_refuses_reviews_before_connecting`，它斷言 PostgreSQL 必須拒絕相符使用，與本卡目標相反。
+- 經 Supervisor 擴充 `write_scopes` 後，該案例與 `test_postgres_refusal_leaves_no_rows_…` 都由 `(REWRITTEN, APPROVED)` 改為 `(REWRITTEN,)`。偏離仍須拒絕且零寫入的斷言未動，相符使用成功寫入由 `test_matched_use_is_stored_…` 覆蓋。
+- `18938749` 之後只改本文，產品碼與測試相同。候選 SHA 以 handoff 與 PR head 為準。
+- 略過的 7 項是既有的 hosted 多連線案例，含上述 `test_postgres_refusal_leaves_no_rows_…`，**本機未驗**，由候選同版 CI 補足，結果記於 handoff。DEV-14 的 hosted 執行使用 PostgreSQL 18.7，因此 PostgreSQL 16 的證據來自本機。
 
 ## 接回原卡仍缺
 
