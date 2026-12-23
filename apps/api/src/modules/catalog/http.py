@@ -26,9 +26,13 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
+def _refuse_constant(name: str) -> None:
+    raise ValueError(f"{name} is not JSON")
+
+
 def _json_object(raw: bytes) -> dict[str, Any]:
     try:
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_refuse_constant)
         # A lone surrogate parses but cannot be hashed or stored as UTF-8.
         json.dumps(value, ensure_ascii=False).encode("utf-8")
     except (ValueError, RecursionError) as exc:
@@ -54,7 +58,7 @@ class CatalogController:
         path: dict[str, str] | None = None, headers: Mapping[str, str] | None = None,
         query: _Query | None = None,
     ) -> ApiResponse:
-        body, path = body or {}, path or {}
+        body, path = body if isinstance(body, bytes) else body or {}, path or {}
         # Starlette Headers.items() preserves each field line, including repeated names.
         values: dict[str, list[str]] = {}
         for name, value in (headers or {}).items():

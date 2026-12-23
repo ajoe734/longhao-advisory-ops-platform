@@ -365,14 +365,15 @@ def test_missing_or_unsupported_fields_are_refused(catalog, http, ready, changes
     assert not port.calls and service.repository.snapshot() == before
 
 
-def test_existing_review_route_still_reads_bad_json_as_an_empty_object(catalog, http):
-    """Guards unchanged behaviour, so this one also passes on the baseline."""
+@pytest.mark.parametrize("raw", [b"{", b"", b"[]", b"0"])
+def test_existing_review_route_still_reads_bad_json_as_an_empty_object(catalog, http, raw):
+    """Guards unchanged behaviour, so these also pass on the baseline."""
     service, _, _ = catalog
     record = _ingest(service)
     http[1][0] = STAFF_PRODUCT
     before = service.repository.snapshot()
     response = http[0].post(
-        url(record["id"], "reviews"), content=b"{", headers={"If-Match": '"1"', "Idempotency-Key": "k"},
+        url(record["id"], "reviews"), content=raw, headers={"If-Match": '"1"', "Idempotency-Key": "k"},
     )
     assert response.status_code == 422 and response.json()["field_errors"][0]["field"] == "action"
     assert service.repository.snapshot() == before
