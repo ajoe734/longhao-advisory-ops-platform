@@ -9,11 +9,13 @@ from typing import Any
 from modules.report_signature.domain import (
     AuditEvent,
     ConflictError,
+    ForbiddenError,
     InboxReceipt,
     NotFoundError,
     ValidationError,
     canonical_hash,
     new_id,
+    require_uuid,
     utc_now,
 )
 from modules.report_signature.repository import InMemoryRepository, StoreState
@@ -54,12 +56,20 @@ class M07EventConsumer:
     frozen hashes recorded in the event must still match the stored version.
     """
 
-    def __init__(self, repository: InMemoryRepository) -> None:
+    def __init__(self, repository: Any, *, tenant_id: str | None = None) -> None:
+        if getattr(repository, "is_fake", True) is not True and tenant_id is None:
+            raise RuntimeError("M07 consumer requires an explicit tenant_id")
+        self.tenant_id = require_uuid(tenant_id, "tenant_id") if tenant_id is not None else None
+        repo_tenant = getattr(repository, "tenant_id", None)
+        if repo_tenant is not None and self.tenant_id is not None and repo_tenant != self.tenant_id:
+            raise RuntimeError("M07 consumer tenant_id does not match repository tenant")
         self.repository = repository
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
         tenant_id = envelope["tenant_id"]
+        if self.tenant_id is not None and tenant_id != self.tenant_id:
+            raise ForbiddenError("event is outside the configured tenant", code="tenant_mismatch")
         event_id = envelope["event_id"]
         key = (tenant_id, "M07", envelope["producer"], event_id)
 

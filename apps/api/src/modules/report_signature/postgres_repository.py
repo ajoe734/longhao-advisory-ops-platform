@@ -284,7 +284,7 @@ class PostgresReportSignatureRepository:
                 version=row["version"], created_at=row["created_at"], updated_at=row["updated_at"],
             )
         for row in self._rows(db, "SELECT * FROM report.signature_request WHERE tenant_id=%s ORDER BY created_at, id"):
-            _require(row["provider_transaction_id"] is not None and row["redirect_url"] is not None)
+            _require((row["provider_transaction_id"] is None) == (row["redirect_url"] is None))
             row["updated_at"] = row.pop("service_updated_at")
             state.signature_requests[tenant, row["id"]] = SignatureRequest(**row)
         for row in self._rows(
@@ -411,11 +411,16 @@ class PostgresReportSignatureRepository:
             columns["service_updated_at"] = columns.pop("updated_at")
             self._insert(db, "report.signature_request", **{**columns, "tenant_id": self.tenant_id})
         for old, item in _changed(before.signature_requests, state.signature_requests):
-            self._update(
-                db, "report.signature_request", item.id, old.version, status=item.status,
-                last_receipt_id=item.last_receipt_id, manual_review_flagged_at=item.manual_review_flagged_at,
-                service_updated_at=item.updated_at,
-            )
+            updates: dict[str, Any] = {
+                "status": item.status, "last_receipt_id": item.last_receipt_id,
+                "manual_review_flagged_at": item.manual_review_flagged_at, "service_updated_at": item.updated_at,
+            }
+            if old.provider_transaction_id is None and item.provider_transaction_id is not None:
+                updates.update(
+                    provider=item.provider, provider_transaction_id=item.provider_transaction_id,
+                    redirect_url=item.redirect_url, expires_at=item.expires_at,
+                )
+            self._update(db, "report.signature_request", item.id, old.version, **updates)
         # report.guard_signature needs the version still awaiting signature,
         # so the evidence goes in before the version moves to signed.
         for item in _new(before.signatures, state.signatures):
