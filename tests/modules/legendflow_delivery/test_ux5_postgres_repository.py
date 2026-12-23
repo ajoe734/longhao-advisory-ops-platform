@@ -366,8 +366,9 @@ def _take_over(pg, host, table, target, lease):  # noqa: F811
     return taken
 
 
-@pytest.mark.parametrize("rival_name", ["rival", "slow"])
-def test_job_taken_over_before_processing_does_not_stop_the_batch(pg, member_a, monkeypatch, rival_name):  # noqa: F811
+@pytest.mark.parametrize("finished", [False, True])
+@pytest.mark.parametrize("rival_name", ["rival", "slow"])  # a restarted worker may keep its name
+def test_job_taken_over_before_processing_does_not_stop_the_batch(pg, member_a, monkeypatch, rival_name, finished):  # noqa: F811
     host = _instance(pg)
     _queue_batch(host, member_a)
     rival, worker, batch = _instance(pg, host), host.dispatch_worker(environment="test"), []
@@ -376,7 +377,7 @@ def test_job_taken_over_before_processing_does_not_stop_the_batch(pg, member_a, 
     def take_over(leased):
         batch.extend(leased)
         taken, = _take_over(pg, host, "delivery.dispatch_job", batch[0].id, lambda: rival_service.lease_jobs(rival_name, TENANT))
-        if rival_name == "slow":  # a restarted worker may keep its name; it finishes the job first
+        if finished:
             assert rival_service.process_job(rival_name, TENANT, taken.id).result == "accepted"
 
     _after_lease(monkeypatch, worker.service, "lease_jobs", take_over)
@@ -384,11 +385,11 @@ def test_job_taken_over_before_processing_does_not_stop_the_batch(pg, member_a, 
     assert (result.leased, result.accepted, result.lease_lost) == (3, 2, 1)
     jobs = _read(host, "staff_list").jobs
     assert [jobs[TENANT, job.id].status for job in batch[1:]] == ["sent", "sent"]
-    if rival_name == "rival":
+    if not finished:
         lost = jobs[TENANT, batch[0].id]
-        assert (lost.status, lost.lease_owner, lost.lease_until) == ("leased", "rival", host.clock() + timedelta(seconds=30))
+        assert (lost.status, lost.lease_owner, lost.lease_until) == ("leased", rival_name, host.clock() + timedelta(seconds=30))
         assert _message_key(host, lost) not in host.channel_send.sent
-        assert rival_service.process_job("rival", TENANT, lost.id).result == "accepted"
+        assert rival_service.process_job(rival_name, TENANT, lost.id).result == "accepted"
     assert sorted(host.channel_send.sent) == sorted(KEYS)
     assert _counts(pg)["delivery.message"] == _counts(pg)["delivery.attempt"] == 3
 
@@ -416,6 +417,20 @@ def test_job_taken_over_during_the_send_keeps_the_new_holders_result(pg, member_
     # The new holder looked the original up; nobody sent it a second time.
     assert host.channel_send.looked_up == [_message_key(host, job)] == host.channel_send.sent[:1]
     assert sorted(host.channel_send.sent) == sorted(KEYS) and len(after.attempts) == 3
+
+
+def test_jobs_cancelled_after_leasing_are_skipped_without_sending(pg, member_a, monkeypatch):  # noqa: F811
+    host = _instance(pg)
+    _queue_batch(host, member_a)
+    worker, consumer = host.dispatch_worker(environment="test"), host.consumer(tenant_id=TENANT, environment="test")
+    withdrawn = _envelope("publication.withdrawn", "publication", PUBLICATION_X, {
+        "publication_id": PUBLICATION_X, "withdrawal_record_id": str(uuid4()), "effective_at": wire_time(NOW),
+        "notify_recipients": True,
+    }, sequence_no=2, event_id=str(uuid4()))
+    _after_lease(monkeypatch, worker.service, "lease_jobs", lambda _: consumer.consume(withdrawn))
+    result = worker.run_once("worker", TENANT)
+    assert (result.leased, result.accepted, result.lease_lost, host.channel_send.sent) == (3, 0, 3, [])
+    assert {job.status for job in _read(host, "staff_list").jobs.values()} == {"cancelled"}
 
 
 def test_slow_first_send_does_not_expire_the_rest_of_the_batch(pg, member_a):  # noqa: F811
@@ -535,7 +550,7 @@ def test_other_errors_still_stop_the_batch(m09, monkeypatch, error):
     seed_publication(m09)
     dispatch(m09)
 
-    def fail(*_):
+    def fail(*_, **__):
         raise error
 
     with monkeypatch.context() as patched:
