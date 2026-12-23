@@ -140,6 +140,8 @@ const text = () => document.body.textContent;
 const notice = () => document.querySelector(".audit-workspace > section > [role=status]")?.textContent ?? "";
 const alerts = () => [...document.querySelectorAll('[role=alert]')].map(el => el.textContent);
 const button = label => [...document.querySelectorAll("button")].find(node => node.textContent.startsWith(label));
+// Compare a boolean: printing a mounted element on failure can hang the runner.
+const absent = label => assert.equal(Boolean(button(label)), false, `Unexpected button: ${label}`);
 async function click(label) {
   const target = button(label);
   assert.ok(target && !target.matches(":disabled"), `Missing or disabled button: ${label}`);
@@ -259,11 +261,11 @@ for (const state of ["open", "returned"]) {
     const row = assignment({ state });
     const client = await mountOwner(t, row);
     assert.equal(button("查詢展延紀錄")?.disabled, false);
-    assert.equal(button("送出展延核定"), undefined);
+    absent("送出展延核定");
     await click("查詢展延紀錄");
     await client.get(extPath()).reply(emptyExt({ state }));
     assert.match(text(), /TBD/);
-    assert.equal(button("送出展延核定"), undefined);
+    absent("送出展延核定");
     assert.doesNotMatch(text(), /展延上限\s*\d+|最多\s*\d+\s*次|最長\s*\d+\s*天/);
 
     fillForm("送出展延申請", requestBody);
@@ -274,8 +276,8 @@ for (const state of ["open", "returned"]) {
     await client.read(["/workspace", workspace([], [{ ...row, version: 6 }])]);
 
     assert.match(notice(), /已提交展延申請/);
-    assert.equal(button("送出展延申請"), undefined); // hidden while pending
-    assert.equal(button("送出展延核定"), undefined); // owner cannot decide
+    absent("送出展延申請"); // hidden while pending
+    absent("送出展延核定"); // owner cannot decide
     assert.ok(text().includes(requestBody.reason));
     assert.ok(text().includes(requestBody.interim_controls));
     assert.ok(text().includes(requestBody.residual_risk));
@@ -290,8 +292,8 @@ for (const state of ["submitted", "closed"]) {
     const client = await mountOwner(t, row);
     await click("查詢展延紀錄");
     await client.get(extPath()).reply(emptyExt({ state }));
-    assert.equal(button("送出展延申請"), undefined);
-    assert.equal(button("送出展延核定"), undefined);
+    absent("送出展延申請");
+    absent("送出展延核定");
   });
 }
 
@@ -306,7 +308,7 @@ test("reviewer approves overdue extension, preserves original overdue fact, and 
   assert.ok(text().includes(requestBody.interim_controls));
   assert.ok(text().includes(requestBody.residual_risk));
   assert.match(text(), /原改善期限（UTC）\s*2028-02-29\s*·\s*已逾期/);
-  assert.equal(button("送出展延申請"), undefined); // reviewer cannot request
+  absent("送出展延申請"); // reviewer cannot request
 
   fillForm("送出展延核定", approveBody);
   await click("送出展延核定");
@@ -323,7 +325,7 @@ test("reviewer approves overdue extension, preserves original overdue fact, and 
   assert.ok(content.includes(reqHash));
   assert.ok(content.includes(id(3)));
   assert.ok(content.includes(decideTime));
-  assert.equal(button("送出展延核定"), undefined);
+  absent("送出展延核定");
 });
 
 test("closed finding with late-approved extension preserves original overdue fact", async t => {
@@ -338,7 +340,7 @@ test("closed finding with late-approved extension preserves original overdue fac
   await client.get(extPath()).reply(approvedExt({ version: 9, state: "closed", original_overdue: true, effective_overdue: false }));
   assert.match(text(), /原改善期限（UTC）\s*2028-02-29\s*·\s*原期限已逾期/);
   assert.match(text(), /展延後有效期限（UTC）\s*2028-03-20/);
-  assert.equal(button("送出展延核定"), undefined);
+  absent("送出展延核定");
 });
 
 // 3. Reviewer reject keeps original deadline and allows a new request
@@ -357,7 +359,7 @@ test("reviewer rejects extension, keeps original deadline, and owner can submit 
   assert.match(text(), /原改善期限（UTC）\s*2028-02-29\s*·\s*已逾期/);
   assert.match(text(), /目前有效期限（UTC）\s*2028-02-29（沿用原期限）/);
   assert.ok(text().includes(rejectBody.note));
-  assert.equal(button("送出展延核定"), undefined);
+  absent("送出展延核定");
 
   // Switch to owner and submit a subsequent extension request at version 7
   const owner = transport(id(4), id(5));
@@ -389,7 +391,7 @@ test("reviewer rejects extension, keeps original deadline, and owner can submit 
 // 4. Permission boundaries & server refusals
 for (const [label, plan, entry] of [
   ["the lead", { state: "evidence_ready", allowed_actions: ["create_audit_workpaper", "create_audit_finding"] }],
-  ["a reviewer who is the responsible person", { reviewer_id: id(5) }],
+  ["a reviewer who is the responsible person", { reviewer_id: id(5) }, { actor_id: id(2) }],
   ["a reviewer who made the request", {}, { actor_id: id(3) }],
   ["a reviewer who is also the lead", { lead_id: id(3) }],
   ["a reported plan", { state: "reported" }],
@@ -400,8 +402,8 @@ for (const [label, plan, entry] of [
     await click("查詢展延紀錄");
     await client.get(extPath()).reply(pendingExt({ extensions: [makeEntry(entry)] }));
     assert.ok(text().includes(requestBody.reason));
-    assert.equal(button("送出展延核定"), undefined);
-    assert.equal(button("送出展延申請"), undefined);
+    absent("送出展延核定");
+    absent("送出展延申請");
     assert.match(text(), /無核定權限/);
   });
 }
@@ -438,7 +440,7 @@ test("reloading extension history on 403 clears previously displayed data", asyn
   await click("重新查詢展延");
   await client.get(extPath()).reply({ code: "AUTHORIZATION_DENIED", correlation_id: id(98) }, 403);
   assert.ok(!text().includes(requestBody.reason));
-  assert.equal(button("送出展延核定"), undefined);
+  absent("送出展延核定");
   assert.ok(alerts().join(" ").includes(id(98)));
 });
 
@@ -580,7 +582,7 @@ test("owner can replay a stored request after the history shows it as pending", 
   await client.read(["/workspace", workspace([], [assignment({ version: 6 })])]);
   assert.match(notice(), /原請求回執/);
   assert.doesNotMatch(text(), /結果未知/);
-  assert.equal(button("送出展延申請"), undefined);
+  absent("送出展延申請");
   assert.equal(client.effects.size, 1);
 });
 
@@ -611,7 +613,7 @@ test("reviewer can replay a stored decision after the history shows it as decide
   await client.read(["/workspace", workspace([saved])], [planPath(), saved]);
   assert.match(notice(), /原請求回執/);
   assert.doesNotMatch(text(), /結果未知/);
-  assert.equal(button("送出展延核定"), undefined);
+  absent("送出展延核定");
   assert.equal(client.effects.size, 1);
 });
 
