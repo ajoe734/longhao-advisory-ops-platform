@@ -854,7 +854,7 @@ class ComplianceService:
 
     def _usage_result(self, state: dict, actor: Principal, field: str, event: PendingEvent) -> HandlerResult:
         # material_changed has no action for a deviation, and "use" would report
-        # a qualified use. The in-process store keeps the audit row alone until then.
+        # a qualified use. The in-process store keeps only the audit row meanwhile.
         response = {**self.material_view(state, actor), "usage_review": self._usage_view(state)}
         return HandlerResult(state, (event,) if self._publishes_deviations else (), response, changed_fields=(field,))
 
