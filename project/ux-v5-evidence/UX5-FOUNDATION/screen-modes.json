@@ -1,5 +1,5 @@
 {
- "code_sha": "e90f23f6779e2350612c4190952bce7114540a62",
+ "code_sha": "756f85fe8504bfbd969621a65d7b43502b3f8430",
  "design_source": "project/reviews/2026-12-15-ux5/screen-acceptance.json",
  "screens": [
   {
@@ -440,7 +440,7 @@
    "status": "partial",
    "route": "/catalog",
    "ui_id": "UX4-02",
-   "mode": "型錄頁的確認區塊。在模型列按任一審查動作後，清單上方出現確認面板，可查詢服務影響，確認後再以瀏覽器視窗輸入原因代碼。",
+   "mode": "型錄頁的確認區塊。在模型列按任一審查動作後，清單上方出現確認面板，可查詢服務影響，確認後再以瀏覽器視窗輸入原因代碼。暫停中的模型列另有「查看恢復條件」，會開啟「恢復訂閱條件與確認」面板。",
    "entry": "左側「投資組合與訂閱」→ 模型列的審查按鈕。最終核准限 compliance_reviewer 且狀態為待法遵核准；退回限四種型錄角色；暫停限 product_operator 與兩種法遵角色。",
    "mode_anchor": {
     "file": "apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx",
@@ -469,7 +469,7 @@
      "file": "apps/admin/src/features/catalog/PortfolioSourceDetails.tsx"
     }
    ],
-   "gap": "暫停只有整個型錄上架一種，不能分別決定新訂閱與既有服務，也不能設定生效時間或建立通知子工作。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。即使接通，預覽也只列既有服務與待簽申辦，沒有待發建議；未查詢影響也能直接確認。確認面板沒有變更前後對照，須另用「來源版本比較」。原因只收代碼，沒有逐項退修。沒有目錄外部同步狀態。暫停後無法在畫面恢復：後端已有恢復條件查詢與恢復命令，但畫面未接線，且同樣缺 catalog:service_impact:read。",
+   "gap": "暫停只有整個型錄上架一種，不能分別決定新訂閱與既有服務，也不能設定生效時間或建立通知子工作。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。即使接通，預覽也只列既有服務與待簽申辦，沒有待發建議；未查詢影響也能直接確認。確認面板沒有變更前後對照，須另用「來源版本比較」。原因只收代碼，沒有逐項退修。沒有目錄外部同步狀態。恢復訂閱已接上條件查詢、確認與結果未知時的原鍵重送（features/catalog/CatalogResumePanel.tsx），但同樣缺 catalog:service_impact:read，正式組裝目前會得到 403，暫停後仍無法完成恢復。",
    "states": {
     "loading": {
      "applicable": true,

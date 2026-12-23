@@ -2,7 +2,7 @@
 
 由 `render_screen_modes.py` 依 [screen-modes.json](screen-modes.json) 產生，請勿直接修改。
 
-程式核讀版本：`e90f23f6779e2350612c4190952bce7114540a62`。共 60 個模式：已有 1、部分 54、missing 5。
+程式核讀版本：`756f85fe8504bfbd969621a65d7b43502b3f8430`。共 60 個模式：已有 1、部分 54、missing 5。
 
 - **已有**：核心目的與每個設計動作都有可到達的控制項。
 - **部分**：有可到達的畫面，但缺動作、狀態或專用模式，缺口列在各模式。
@@ -19,7 +19,7 @@
 | S01.1 | 客戶 360：資料核對模式 | UX5-PROFILE | 部分 | `/customers/:id`（UI-02） | 客戶 360 頁下方的區塊。網址帶 ?registration=&lt;收件ID>&version=&lt;版本> 時顯示指定收件；也可在同頁輸入註冊收件 ID 開啟。?registrations 則顯示本戶收件清單。 | cms_operator：左側「客戶與申辦」→「網站註冊收件」→「開啟收件」。cms_supervisor、kyc_reviewer、suitability_reviewer、internal_auditor 沒有此導覽項，由「我的工作」的資料核對工作開啟；platform_admin 也可唯讀，同樣沒有此導覽項。 |
 | S01.2 | 資料更正要求與重複身分判定抽屜 | UX5-PROFILE | 部分 | `/customers/:id`（UI-02） | S01.1 收件區塊上的對話框抽屜，共兩種。按「提出更正要求」開啟更正抽屜；收件有疑似重複案件時，按「開啟合併覆核」開啟身分判定抽屜。 | 先依 S01.1 開啟收件。更正要求限 cms_operator，且收件已提交、來源無異常、沒有未結要求。身分判定限 cms_supervisor，且不可是提案人，通常由「我的工作」開啟收件。 |
 | S02.1 | 模型目錄詳情與來源核對 | UX5-CATALOG | 部分 | `/catalog`（UX4-02） | 型錄頁的詳情區塊。模型清單按「核對詳情」後，在清單上方顯示來源、風險、績效、說明版本與既有審查紀錄。同頁另有「來源版本比較」區塊。 | 左側「投資組合與訂閱」→ 模型清單 →「核對詳情」。需 product_operator、research_supervisor、compliance_reviewer 或 compliance_supervisor。 |
-| S02.2 | 上架審查與服務影響確認 | UX5-CATALOG | 部分 | `/catalog`（UX4-02） | 型錄頁的確認區塊。在模型列按任一審查動作後，清單上方出現確認面板，可查詢服務影響，確認後再以瀏覽器視窗輸入原因代碼。 | 左側「投資組合與訂閱」→ 模型列的審查按鈕。最終核准限 compliance_reviewer 且狀態為待法遵核准；退回限四種型錄角色；暫停限 product_operator 與兩種法遵角色。 |
+| S02.2 | 上架審查與服務影響確認 | UX5-CATALOG | 部分 | `/catalog`（UX4-02） | 型錄頁的確認區塊。在模型列按任一審查動作後，清單上方出現確認面板，可查詢服務影響，確認後再以瀏覽器視窗輸入原因代碼。暫停中的模型列另有「查看恢復條件」，會開啟「恢復訂閱條件與確認」面板。 | 左側「投資組合與訂閱」→ 模型列的審查按鈕。最終核准限 compliance_reviewer 且狀態為待法遵核准；退回限四種型錄角色；暫停限 product_operator 與兩種法遵角色。 |
 | S03.1 | 投資屬性與模型匹配結果 | UX5-MATCH | 部分 | `/suitability/assessments/:id`（UI-08） | 適合度評估頁下方的「投資屬性與模型組合匹配」區塊，只有 suitability_reviewer 會看到。輸入客戶 ID 查詢後，顯示匹配結論、重評對契約的影響、模型比較表與歷次評估。 | 目前沒有導覽入口。suitability_reviewer 看不到「客戶與申辦」，須直接開 #/suitability/assessments/&lt;ID>，或直接開 #/applications/&lt;申辦ID> 再按「查看評估」。進頁後還要手動輸入客戶 ID。 |
 | S03.2 | 適合度釐清與重大變動處理抽屜 | UX5-MATCH | 部分 | `/suitability/assessments/:id`（UI-08） | S03.1 區塊上的側邊抽屜。已有評估時才有開啟按鈕；需釐清時按鈕為「檢視需釐清事項」，歷史、過期或其他結果為「檢視評估依據」且多為唯讀。抽屜按鈕下方另有「重評對契約與既有服務的影響」區塊，有兩次以上評估時可按「查詢受影響契約」。 | 先依 S03.1 查到客戶匹配結果，再按「檢視需釐清事項」。限 suitability_reviewer，同樣沒有導覽入口。 |
 | S04.1 | 申辦案件：條件與狀態總覽 | UX5-SUBSCRIPTION | 部分 | `/applications/:id`（UI-04） | 申辦詳情頁上方的「訂閱進度」區塊。分列客簽、KYC、適合度、AML 准入、公司承接、契約、收款、權益與 LegendFlow 同步；非訂閱申辦查無進度時不顯示。 | contract_operator、company_acceptor：左側「客戶與申辦」直達 /applications，再輸入申辦 ID。cms_operator 的同一導覽指向 /customers，須自行開 #/applications，才能在申請佇列按「查看審查」。 |
@@ -250,7 +250,7 @@
 
 - 程式位置：`apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx` 的 `CatalogReviewConfirmation`。入口：`apps/admin/src/features/catalog/CatalogWorkbench.tsx`
 - 動作：核定此版本 → 「法遵核准上架」；退回修正 → 「退回補正」；確認限制範圍 → 「暫停上架」
-- 缺口：暫停只有整個型錄上架一種，不能分別決定新訂閱與既有服務，也不能設定生效時間或建立通知子工作。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。即使接通，預覽也只列既有服務與待簽申辦，沒有待發建議；未查詢影響也能直接確認。確認面板沒有變更前後對照，須另用「來源版本比較」。原因只收代碼，沒有逐項退修。沒有目錄外部同步狀態。暫停後無法在畫面恢復：後端已有恢復條件查詢與恢復命令，但畫面未接線，且同樣缺 catalog:service_impact:read。
+- 缺口：暫停只有整個型錄上架一種，不能分別決定新訂閱與既有服務，也不能設定生效時間或建立通知子工作。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。即使接通，預覽也只列既有服務與待簽申辦，沒有待發建議；未查詢影響也能直接確認。確認面板沒有變更前後對照，須另用「來源版本比較」。原因只收代碼，沒有逐項退修。沒有目錄外部同步狀態。恢復訂閱已接上條件查詢、確認與結果未知時的原鍵重送（features/catalog/CatalogResumePanel.tsx），但同樣缺 catalog:service_impact:read，正式組裝目前會得到 403，暫停後仍無法完成恢復。
 
 | 狀態 | 適用 | 理由 |
 |---|---|---|

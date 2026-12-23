@@ -83,16 +83,18 @@ def test_missing_modes_say_so_and_give_the_source_location():
 
 
 def test_rows_changed_since_the_first_table_are_refreshed():
-    # S00.1 by #454, S03.2 by #464, S20.3 by #478. The first table described the code before them.
+    # S00.1 by #454, S02.2 by #482, S03.2 by #464, S20.3 by #478. The first table described the code before them.
     work = BY_ID["S00.1"]
     assert work["status"] == "implemented"
     assert {a["design"]: (a["control"], a["file"]) for a in work["actions"] if a["design"] != "開啟工作"} == {
         action: (action, "apps/admin/src/shell/assignment.tsx") for action in ("接手", "轉派")}
     assert "沒有接手" not in work["gap"]
     for screen_id, component, label in [
+        ("S02.2", "features/catalog/CatalogWorkbench.tsx", "查看恢復條件"),
         ("S03.2", "features/matching/ContractImpactPanel.tsx", "查詢受影響契約"),
         ("S20.3", "features/audit/FindingExtension.tsx", "查詢展延紀錄"),
     ]:
         assert label in (ADMIN / component).read_text(encoding="utf-8")
         assert f"「{label}」" in BY_ID[screen_id]["mode"], screen_id
+    assert "未接線" not in BY_ID["S02.2"]["gap"]
     assert "沒有展延核定" not in BY_ID["S20.3"]["gap"]
