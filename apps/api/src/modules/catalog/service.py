@@ -29,7 +29,8 @@ from .domain import (
     wire_time,
 )
 from .repository import CatalogRepository, CatalogStore
-from .service_impact import ServiceImpactRequest, ServiceLinkPort, project_service_impact
+from .resume_readiness import project_resume_readiness
+from .service_impact import ServiceImpactRequest, ServiceLinkPort, ServiceLinkSnapshot, project_service_impact
 
 
 _STAFF_READ_ROLES = frozenset({"product_operator", "research_supervisor", "compliance_reviewer", "compliance_supervisor"})
@@ -218,46 +219,73 @@ class PortfolioCatalogService:
     ) -> ServiceResponse:
         """Read the selected revision again on both sides of the service-link lookup."""
         operation = "preview_service_impact"
-        self._require_staff(context, operation)
-        # Local port precondition only. Existing catalog roles alone cannot grant
-        # access to service records, and a string is not a set of exact grants.
-        if not isinstance(context.scopes, frozenset) or "catalog:service_impact:read" not in context.scopes:
-            self._deny(context, operation)
+        self._require_service_impact(context, operation)
 
         def current(state: CatalogStore) -> ServiceImpactRequest:
             record = self._record(state, context.tenant_id, record_id)
             if record.state == "quarantined":
                 raise ConflictError("catalog source is quarantined", code="catalog_snapshot_quarantined")
             rows = self._lineage_records(state, record)
-            latest = max((row for row in rows if not row.integrity_codes), key=self._source_order)
-            if (
-                latest.id != record.id
-                or type(expected_version) is not int
-                or record.version != expected_version
-                or record.external_portfolio_id != expected_portfolio_ref
-                or record.source_snapshot_sha256 != expected_source_snapshot_sha256
+            if self._latest_usable(rows).id != record.id or not self._is_selected(
+                record, expected_version, expected_portfolio_ref, expected_source_snapshot_sha256,
             ):
                 raise StaleVersionError("catalog source or listing has changed", current_version=record.version)
-            published = self._published_record(rows)
-            return ServiceImpactRequest(
-                context, record.id, record.external_portfolio_id, record.version, record.snapshot_version,
-                record.source_snapshot_sha256, published.snapshot_version if published else None,
-            )
+            return self._impact_request(context, record, rows)
 
         request = self.repository.read(current)
         # Do not hold the catalog lock across a provider call or reuse an old audience.
-        try:
-            snapshot = self._service_links.read(request) if self._service_links is not None else None
-        except ForbiddenError:
-            self._deny(context, operation)
-        except (DependencyUnavailableError, TimeoutError, ConnectionError):
-            snapshot = None
+        snapshot = self._read_service_links(context, operation, request)
         if self.repository.read(current) != request:
             raise StaleVersionError("published listing has changed", current_version=request.version)
         data = project_service_impact(request, snapshot, self._clock())
         if expected_preview_sha256 is not None and data["preview_sha256"] != expected_preview_sha256:
             raise StaleVersionError("service impact must be checked again", current_version=request.version)
         return ServiceResponse(data)
+
+    def check_resume_readiness(
+        self, context: ActorContext, record_id: str, *, expected_version: int,
+        expected_portfolio_ref: str, expected_source_snapshot_sha256: str,
+    ) -> ServiceResponse:
+        """List what still blocks the paused listing. This never resumes anything."""
+        operation = "check_resume_readiness"
+        self._require_service_impact(context, operation)
+
+        def current(state: CatalogStore) -> tuple[PortfolioCatalogRecord, list[PortfolioCatalogRecord]]:
+            record = self._record(state, context.tenant_id, record_id)
+            if not self._is_selected(record, expected_version, expected_portfolio_ref, expected_source_snapshot_sha256):
+                raise StaleVersionError("catalog source or listing has changed", current_version=record.version)
+            if record.state != "paused":
+                raise ConflictError("portfolio listing is not paused", code="catalog_listing_not_paused")
+            rows = self._lineage_records(state, record)
+            # The latest approval decides whether the model is listed, so its
+            # pause is the one to resolve. A model that was never approved is
+            # held by its newest paused revision.
+            holder = self._latest_approval(rows) or max(
+                (row for row in rows if row.state == "paused"), key=self._source_order,
+            )
+            if holder.id != record.id:
+                raise StaleVersionError("another revision now decides this listing", current_version=record.version)
+            return record, rows
+
+        before = self.repository.read(current)
+        request = self._impact_request(context, *before)
+        snapshot = self._read_service_links(context, operation, request)
+        # A receipt or review on any revision of this model can change the answer.
+        if self.repository.read(current) != before:
+            raise StaleVersionError("catalog source or listing has changed", current_version=request.version)
+        record, rows = before
+        now = self._clock()
+        usable = self._latest_usable(rows)
+        newer_quarantine = max(
+            (row for row in rows if row.integrity_codes and self._source_order(row) > self._source_order(usable)),
+            key=self._source_order, default=None,
+        )
+        # Lineage keeps receipt order; _source_order decides which revision is newer.
+        data = project_resume_readiness(
+            record, self._latest_approval(rows), usable, rows[-1], newer_quarantine,
+            project_service_impact(request, snapshot, now), source_order=self._source_order,
+        )
+        return ServiceResponse({**data, "as_of": wire_time(now)})
 
     def history(self, context: ActorContext, record_id: str) -> ServiceResponse:
         self._require_staff(context, "get_portfolio_catalog_history")
@@ -469,6 +497,19 @@ class PortfolioCatalogService:
         return [state.records[(record.tenant_id, row_id)] for row_id in ids]
 
     @classmethod
+    def _latest_usable(cls, rows: list[PortfolioCatalogRecord]) -> PortfolioCatalogRecord:
+        return max((row for row in rows if not row.integrity_codes), key=cls._source_order)
+
+    @staticmethod
+    def _is_selected(record: PortfolioCatalogRecord, version: int, portfolio_ref: str, source_sha256: str) -> bool:
+        return (
+            type(version) is int
+            and record.version == version
+            and record.external_portfolio_id == portfolio_ref
+            and record.source_snapshot_sha256 == source_sha256
+        )
+
+    @classmethod
     def _latest_approval(cls, rows: list[PortfolioCatalogRecord]) -> PortfolioCatalogRecord | None:
         # A pending revision can be returned independently from the live
         # listing. Once approved, a revision is the supersession boundary
@@ -484,6 +525,25 @@ class PortfolioCatalogService:
     def _published_record(cls, rows: list[PortfolioCatalogRecord]) -> PortfolioCatalogRecord | None:
         latest = cls._latest_approval(rows)
         return latest if latest and latest.state in PUBLIC_CATALOG_STATES else None
+
+    def _impact_request(
+        self, context: ActorContext, record: PortfolioCatalogRecord, rows: list[PortfolioCatalogRecord],
+    ) -> ServiceImpactRequest:
+        published = self._published_record(rows)
+        return ServiceImpactRequest(
+            context, record.id, record.external_portfolio_id, record.version, record.snapshot_version,
+            record.source_snapshot_sha256, published.snapshot_version if published else None,
+        )
+
+    def _read_service_links(
+        self, context: ActorContext, operation: str, request: ServiceImpactRequest,
+    ) -> ServiceLinkSnapshot | None:
+        try:
+            return self._service_links.read(request) if self._service_links is not None else None
+        except ForbiddenError:
+            self._deny(context, operation)
+        except (DependencyUnavailableError, TimeoutError, ConnectionError):
+            return None
 
     def _staff_response(self, state: CatalogStore, record: PortfolioCatalogRecord, context: ActorContext) -> dict[str, Any]:
         published = self._published_record(self._lineage_records(state, record))
@@ -531,6 +591,13 @@ class PortfolioCatalogService:
 
     def _require_staff(self, context: ActorContext, operation: str) -> None:
         if context.principal_type != "staff" or context.roles.isdisjoint(_STAFF_READ_ROLES):
+            self._deny(context, operation)
+
+    def _require_service_impact(self, context: ActorContext, operation: str) -> None:
+        self._require_staff(context, operation)
+        # Local port precondition only. Existing catalog roles alone cannot grant
+        # access to service records, and a string is not a set of exact grants.
+        if not isinstance(context.scopes, frozenset) or "catalog:service_impact:read" not in context.scopes:
             self._deny(context, operation)
 
     def _deny(self, context: ActorContext, operation: str) -> None:
