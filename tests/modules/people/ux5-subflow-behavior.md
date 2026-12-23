@@ -83,7 +83,7 @@ G 編號見下節「缺口」。
 
 ## 缺口
 
-以下行為均以文末腳本在本分支實際重現，沒有寫成略過或預期失敗的測試。G5、G6、G11 與 G14 的「可改派給離職者」建議優先判斷，屬現有流程中的行為問題。其餘多為尚未建立的能力，部分須先有核定政策。本卡不改產品，由 Supervisor 依母卡另行安排。
+以下行為均以文末腳本在本分支實際重現，只有引用程式符號或測試名稱之處為讀碼結果。缺口沒有寫成略過或預期失敗的測試。G5、G6、G11 與 G14 的「可改派給離職者」建議優先判斷，屬現有流程中的行為問題。其餘多為尚未建立的能力，部分須先有核定政策。本卡不改產品，由 Supervisor 依母卡另行安排。
 
 | 編號 | 預期（母卡第 4 節） | 實際 |
 | --- | --- | --- |
@@ -112,7 +112,7 @@ People 沒有這些工作的彙整或交接入口，`service_cases`、`finance_c
 | --- | --- | --- |
 | 服務案件 | 承辦離職後，案件仍為 `assigned` 且承辦人不變，研究主管的 People 待辦為 0 筆。客服主管可用 M13 `assign_service_case` 自行改派，但一般案件不檢查任職，改派回離職者也得 200。只有研究提問、年度回顧與申訴會核對 M13 自己的合格名單 | [UX5-SERVICE](../../../project/ux-v5-workpackets/UX5-SERVICE.md) 的 UC-14-A-E02、UC-14-D-E02 負責資格失效與利益衝突的改派，沒有寫明離職交接，須由 Supervisor 指定 |
 | 客戶維護歸屬 | M11 另有自己的離職登錄 `POST /ownership/departures`，登錄後客戶回公司庫且離職者不可再獲派，既有測試為 [test_m11_uat.py](../ownership_pool/test_m11_uat.py) `uat_m11_002_departure_returns_to_pool_immediately`、[test_authorization.py](../ownership_pool/test_authorization.py) `departed_salesperson_cannot_be_assigned_a_new_customer`。但 People 核准離職不會帶到 M11，只在 People 離職的業務仍可獲派為客戶維護人 | [UX5-ATTRIBUTION](../../../project/ux-v5-workpackets/UX5-ATTRIBUTION.md) W05、UC-12-A 步驟 5 與 E01、UC-12-F |
-| 財會 | 財會改善責任人離職後，本人補證得 403。`finance_control` 的 `_CONTROL_ACTIONS` 只有補證、申請結案、核准、退回與重開，沒有更換責任人 | UX5-LEDGER、UX5-REFUND 都沒有寫明離職交接，目前無明確負責卡，須由 Supervisor 指定 |
+| 財會 | 財會改善責任人離職後，本人補證得 403。`finance_control` 的 `_CONTROL_ACTIONS` 只有補證、申請結案、核准、退回與重開，沒有更換責任人。本卡只查核控制例外這一種財會工作 | UX5-LEDGER、UX5-REFUND、UX5-AUDIT 都沒有寫明離職交接，目前無明確負責卡，須由 Supervisor 指定 |
 
 ### 最小重現
 
@@ -237,6 +237,18 @@ print("G14 finance", denied.status)
 print("G14 customer", bool(assign_owner(s, customer, "sales")))
 ```
 
+## 退修紀錄
+
+候選 `b0e43af7` 經 Claude 獨審退修，只改本檔，測試檔不變。
+
+| 退修項 | 處理 | 證據 |
+| --- | --- | --- |
+| F1 UC-19-C 步驟 2 漏列時點與審查人比對 | 還原母卡步驟，改標「既有，部分缺口」，新增 G13 | 重現腳本 `G13a`、`G13b` |
+| F2 UC-21-B 步驟 3 只涵蓋研究簽署 | 標明涵蓋範圍，新增 G14 並列出負責卡。UC-19-C 步驟 4、E02 與其他改派步驟一併標明 | 重現腳本 `G14` 四行 |
+| 反向變異段的檔案路徑 | 改為 `apps/api/src/modules/people/service.py` | 下節 |
+
+依同一標準重核其他步驟，另補 UC-19-C 步驟 1 與 E01（併入 G3）、步驟 4 的新證據複核（G15），以及 UC-21-A 步驟 1 與 E01 的資格引用（G16）。
+
 ## 驗證結果
 
 測試版本為 `355bd1861921b40798a9d163b272bcd72ea0cf61`，其後只加入本檔。環境為 Python 3.12.3、pytest 9.2.0。完整候選 SHA 見本卡 handoff 與 PR head，同版 CI 與獨立審查結果由該候選另行記錄。
@@ -244,7 +256,7 @@ print("G14 customer", bool(assign_owner(s, customer, "sales")))
 | 命令 | 通過／失敗／略過 | 退出碼 |
 | --- | --- | --- |
 | `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs tests/modules/people qa/test_ux_v4_people.py`，含新增 12 例與 PostgreSQL 案例 | 160／0／0，1099 秒 | 0 |
-| 上節重現腳本，由本檔擷取後執行 | 12 項結果如缺口表 | 0 |
+| 上節重現腳本，由本檔擷取後執行 | G1 至 G16 的結果如缺口表 | 0 |
 | `python scripts/validate_docs.py`、`python scripts/check_public_repository.py` | 通過 | 0 |
 
 另在暫存副本逐次改壞 `apps/api/src/modules/people/service.py` 的一條規則，只跑對應的新增案例，確認案例能攔下錯誤。產品檔未變更。
