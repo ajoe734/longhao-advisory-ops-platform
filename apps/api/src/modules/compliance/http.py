@@ -14,11 +14,14 @@ from longhao_platform.types import Command, PlatformError, Principal, Request as
 from .repository import ComplianceConfig
 from .service import (
     ALL_COMMANDS, COMMAND_ACTORS, CREATE, DECIDE, GATE_READER, MATERIAL, POLICY, POLICY_COMMANDS,
-    POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USE, ComplianceService, command_payload, response_status,
+    POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USAGE_COMMANDS, USE, ComplianceService, command_payload,
+    response_status,
 )
+from .usage_review import CLOSE, RECHECK, TAKEDOWN
 
 _MATERIAL_NAMESPACE = UUID("3243ebd8-dc8b-4f27-a792-0326e2dafcb3")
 _ETAG = re.compile(r'^"([1-9][0-9]{0,17})"$')
+_ROLES = {**ALL_COMMANDS, **USAGE_COMMANDS}
 _LOOKUP_FIELDS = {"operation", "aggregate_id", "expected_version", "idempotency_key", "payload"}
 
 
@@ -76,7 +79,9 @@ def register(runtime) -> None:
     service = None
     if runtime.config.synthetic_providers or isinstance(runtime.config, ComplianceConfig):
         evidence = SyntheticEvidencePort(existing_world(runtime)) if runtime.config.synthetic_providers else None
-        service = ComplianceService(runtime, evidence)
+        # Only the host's composition supplies this source. Without one, uses stay unverified.
+        service = ComplianceService(
+            runtime, evidence, usage_source=getattr(runtime, "compliance_usage_source", None))
 
     def principal(request: Request, roles=READERS, *, actor_type="human"):
         actor = runtime.authenticator.authenticate(
@@ -91,7 +96,7 @@ def register(runtime) -> None:
 
     async def mutate(request, name, *, material_id=None):
         is_policy = name in POLICY_COMMANDS
-        actor = principal(request, ALL_COMMANDS[name])
+        actor = principal(request, _ROLES[name])
         if not runtime.config.synthetic_providers:
             raise PlatformError(503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
         key = request.headers.get("idempotency-key", "")
@@ -108,7 +113,10 @@ def register(runtime) -> None:
         cmd = Command(f"m14.{name}", POLICY if is_policy else MATERIAL, aggregate_id, expected, key,
                       body, UUID(request.state.correlation_id))
         result = await run_in_threadpool(service.execute, cmd, actor)
-        return _response(dict(result.response), response_status(cmd.name), result.replayed)
+        # The published material has no field for a review, so each keeps its own projection.
+        material = dict(result.response)
+        review = material.pop("usage_review", None)
+        return _response(review if name in USAGE_COMMANDS else material, response_status(cmd.name), result.replayed)
 
     @router.post("/command-receipts:lookup", operation_id="lookup_compliance_command_receipt")
     async def lookup_receipt(request: Request):
@@ -126,11 +134,13 @@ def register(runtime) -> None:
             if exc.status != 422:
                 raise
             return {"kind": "unknown"}
-        return await run_in_threadpool(
+        found = await run_in_threadpool(
             service.lookup_command_receipt, actor, operation=operation, aggregate_id=proof["aggregate_id"],
             expected_version=proof["expected_version"], idempotency_key=proof["idempotency_key"],
             payload=payload,
         )
+        found.get("result", {}).pop("usage_review", None)
+        return found
 
     @router.get("/materials", operation_id="list_compliance_materials")
     def list_materials(request: Request, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
@@ -161,6 +171,23 @@ def register(runtime) -> None:
     @router.post("/materials/{material_id}/uses", status_code=201, operation_id=USE)
     async def record_use(request: Request, material_id: UUID):
         return await mutate(request, USE, material_id=material_id)
+
+    @router.get("/materials/{material_id}/usage-review", operation_id="get_compliance_usage_review")
+    def get_usage_review(request: Request, material_id: UUID):
+        actor = principal(request)
+        return _read_response(service.material_usage(actor, material_id), actor)
+
+    @router.post("/materials/{material_id}/usage-review/takedowns", operation_id=TAKEDOWN)
+    async def request_usage_takedown(request: Request, material_id: UUID):
+        return await mutate(request, TAKEDOWN, material_id=material_id)
+
+    @router.post("/materials/{material_id}/usage-review/takedown-checks", operation_id=RECHECK)
+    async def recheck_usage_takedown(request: Request, material_id: UUID):
+        return await mutate(request, RECHECK, material_id=material_id)
+
+    @router.post("/materials/{material_id}/usage-review/closures", operation_id=CLOSE)
+    async def close_usage_deviation(request: Request, material_id: UUID):
+        return await mutate(request, CLOSE, material_id=material_id)
 
     @router.get("/policies", operation_id="get_compliance_policies")
     def get_policies(request: Request):
