@@ -123,6 +123,7 @@ async function backend(t) {
       const call = { url: new URL(path, "https://example.invalid"), method: init.method ?? "GET", body: init.body,
         headers: Object.fromEntries(new Headers(init.headers)), cache: init.cache, signal: init.signal };
       calls.push(call);
+      if (path === list) await server.listHeld;
       const early = await server.before?.(call);
       if (early) return early;
       const result = await exchange({ method: call.method, url: path, headers: call.headers, body: call.body });
@@ -156,6 +157,17 @@ async function mount(t, as = "supervisor") {
     Object.getOwnPropertyDescriptor(window[select ? "HTMLSelectElement" : "HTMLInputElement"].prototype, "value").set.call(field, value);
     field.dispatchEvent(new window.Event(select ? "change" : "input", { bubbles: true }));
   };
+  // A fast answer can end loading between two polls, or before React renders it at all.
+  // Hold the list until loading is on screen, so the row that follows comes from the new read.
+  const refreshed = async act => {
+    const held = Promise.withResolvers();
+    server.listHeld = held.promise;
+    act();
+    await until(() => !row("model-a"));
+    server.listHeld = undefined;
+    held.resolve();
+    await until(() => row("model-a"));
+  };
   const open = async (model = "model-a", label = "查看恢復條件") => {
     await until(() => labelled(row(model), label));
     labelled(row(model), label).click();
@@ -186,15 +198,15 @@ async function mount(t, as = "supervisor") {
       await until(() => button("確認恢復訂閱"));
     },
     async reload() {
-      labelled(document.querySelector(".catalog-header"), "重新載入").click();
-      await until(() => !row("model-a"));
-      await until(() => row("model-a"));
+      const before = server.reads("/portfolios").length;
+      await refreshed(() => labelled(document.querySelector(".catalog-header"), "重新載入").click());
+      assert.equal(server.reads("/portfolios").length, before + 1);
     },
     async identity(key) {
       const select = document.querySelector(".identity select");
       select.value = key;
-      select.dispatchEvent(new window.Event("change", { bubbles: true }));
-      await until(() => server.calls.at(-1).headers.authorization === key && row("model-a"));
+      await refreshed(() => select.dispatchEvent(new window.Event("change", { bubbles: true })));
+      assert.equal(server.calls.at(-1).headers.authorization, key);
     },
   };
   await until(() => row("model-a"));
