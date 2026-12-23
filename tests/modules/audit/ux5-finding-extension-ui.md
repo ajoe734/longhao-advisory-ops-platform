@@ -6,7 +6,7 @@
 
 - 基準：`66d522ca89edc8b5c0649b8a9c4c34b106a91537`（`origin/dev`，含 DEV-19 PR #465）。
 - 初稿：Antigravity2 的 `antigravity2/ux5-audit-dev-20`，提交 `dabc165cf3f9c3d474ee7b0a8759015ad3803c45`。原提交、作者與尾註未改，舊分支保留。
-- 交審分支：Claude 的 `claude/ux5-audit-dev-20`，以合併接回初稿並同步 `origin/dev` 的 `ce2f4448`。接手時原工作樹已被回收。原執行者最後一次收據記載它停在 `dabc165c`，沒有已追蹤的修改。
+- 交審分支：Claude 的 `claude/ux5-audit-dev-20`，以合併接回初稿並同步 `origin/dev` 至 `0e4a77bb`。接手時原工作樹已被回收。原執行者最後一次收據記載它停在 `dabc165c`，沒有已追蹤的修改。
 - 異動檔案（全部位於 `write_scopes`）：
   - `apps/admin/src/features/audit/api.ts`
   - `apps/admin/src/features/audit/FindingDeadline.tsx`
@@ -68,7 +68,15 @@
 | 核定回執對應到內容不同的申請，只要自身一致就會顯示成功 | `saved` 比對核定者讀到的申請雜湊 | `decision receipt for a request with other…` 兩案，舊版敗、本版過 |
 | 送出成功後，工作區尚未重讀完時會短暫提示重新查詢，但展延紀錄其實較新 | 只在展延紀錄較舊時提示 | 無專屬案例，由程式核對 |
 
-核定類案例在舊版都因看不到表單而失敗，因此回執與重試的核定案例不能單獨證明第二至四項。第二、三項另有申請端案例，第四項只有核定端，依據是初稿的 `onSaved` 只比對計畫與缺失 ID。
+核定類案例在舊版都因看不到表單而失敗，不能單獨證明各項修正。因此另在匯出副本逐一拿掉本版的單項檢查，結果如下，其餘案例均通過。
+
+| 拿掉的檢查 | 失敗案例 |
+| --- | --- |
+| 比對核定者讀到的申請雜湊 | `decision receipt for a request with other…` 兩案 |
+| 有未知請求時保留表單 | `…can replay a stored…` 兩案 |
+| 申請人不得自核 | `…a reviewer who made the request` |
+| 責任人不得核定 | `…a reviewer who is the responsible person` |
+| 核定回執的原期限 | `decision receipt rejects changed original deadline…` |
 
 ## 驗收對照
 
@@ -89,7 +97,7 @@
 
 ## 命令與結果
 
-Node 22.23.5。受測程式與測試為同步 `ce2f4448` 後的本分支，其後只補本頁。候選 SHA、PR 與同版 CI 記於 handoff。
+Node 22.23.5。前端測試的受測版本為 `fe150785`，其後只補本頁。admin build 與後端 pytest 在 `8606ddab` 執行，兩版之間只改了一個前端測試檔。候選 SHA、PR 與同版 CI 記於 handoff。
 
 | 命令 | 版本 | 過／敗／略 | 退出碼 |
 | --- | --- | --- | --- |
@@ -99,8 +107,12 @@ Node 22.23.5。受測程式與測試為同步 `ce2f4448` 後的本分支，其�
 | `node --test tests/modules/audit/ux5-finding-deadline.test.mjs` | 本版 | **38／0／0** | 0 |
 | `node --test --test-concurrency=2 tests/modules/audit/*.test.mjs` | 本版 | **249／0／0** | 0 |
 | `npm run build --prefix apps/admin` | 本版 | 通過，有既有的 500 kB 警告 | 0 |
-| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider tests/modules/audit qa/test_ux_v4_audit.py` | 本版 | @@PY@@ | @@PX@@ |
-| `python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py` | 本版 | @@DOC@@ | 各 0 |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider tests/modules/audit qa/test_ux_v4_audit.py` | 本版 | **291／0／5** | 0 |
+| `python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py` | 本版 | 通過 | 各 0 |
+
+後端 5 項略過都是需要授權 hosted runner 的 PostgreSQL 案，包含 `test_postgres_http_extension`，須由同版 CI 實跑。
+
+後端測試共啟動三次。第一次撞到 580 秒上限。第二次中途出現 18 個失敗後，執行程序隨工作階段中斷，沒有留下錯誤內容，**原因未能確認**。當時主機連簡單指令也逾時。第三次完整跑完，沒有失敗，即上表的結果。
 
 未啟動伺服器、瀏覽器或 Docker。
 
