@@ -590,3 +590,268 @@ def test_uc02_a_e02_gap_g05_returned_description_allows_draft_revision_without_r
         f"unchanged source version description revision rejected: "
         f"status={draft_resp.status_code}, code={draft_resp.json().get('code')}"
     )
+
+
+# ------------------------------------------------------------------ UC-02-B
+
+
+def test_uc02_b_n01_risk_change_preview_scopes_only_affected_model_and_approval_switches_published_version(
+    harness: CatalogHarness,
+):
+    a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
+    b_v1_in = harness.ingest(_snapshot("model-b", source_version=1, display_name="保守模型", risk_level="low"))
+    assert a_v1_in.status_code == 202 and b_v1_in.status_code == 202
+    a_v1 = harness.approve_through_http(a_v1_in.json())
+    b_v1 = harness.approve_through_http(b_v1_in.json())
+
+    svc_a, app_a, svc_b = uuid4(), uuid4(), uuid4()
+    harness.links.set_links("model-a", (
+        ServiceLink(TENANT_ID, "model-a", "active_service", svc_a, 1),
+        ServiceLink(TENANT_ID, "model-a", "pending_signature", app_a, 1),
+    ))
+    harness.links.set_links("model-b", (
+        ServiceLink(TENANT_ID, "model-b", "active_service", svc_b, 1),
+    ))
+
+    # Material risk update on model-a keeps v1 published while v2 is pending.
+    a_v2_in = harness.ingest(
+        _snapshot(
+            "model-a", source_version=2, risk_level="high",
+            risk_disclosure_version="risk-disclosure-v2",
+        ),
+    )
+    assert a_v2_in.status_code == 202
+    a_v2 = a_v2_in.json()
+    before_pub = {item["portfolio_ref"]: (item["listing_version"], item["risk_level"]) for item in harness.list_public().json()["items"]}
+    assert before_pub == {"model-a": (1, "moderate"), "model-b": (1, "low")}
+
+    # Service impact preview is read-only and scopes strictly to model-a.
+    snap_before_preview = harness.repository.snapshot()
+    preview_resp = harness.preview_impact(a_v2, actor=RESEARCH)
+    assert preview_resp.status_code == 200, preview_resp.text
+    impact = preview_resp.json()
+    assert impact["status"] == "known"
+    assert impact["active_services"]["items"] == [{"id": str(svc_a), "version": 1}]
+    assert impact["pending_applications"]["items"] == [{"id": str(app_a), "version": 1}]
+    assert impact["pending_decisions"] == [
+        "change_classification",
+        "new_subscription_handling",
+        "existing_service_handling",
+        "pending_application_handling",
+    ]
+    assert harness.repository.snapshot() == snap_before_preview
+
+    # Approving model-a v2 switches only model-a; model-b and v1 history stay intact.
+    b_events_before = [e for e in snap_before_preview.outbox.values() if e.payload.get("portfolio_ref") == "model-b"]
+    a_v2_approved = harness.approve_through_http(a_v2)
+    assert a_v2_approved["listing_state"] == "approved"
+
+    after_pub = {item["portfolio_ref"]: (item["listing_version"], item["risk_level"]) for item in harness.list_public().json()["items"]}
+    assert after_pub == {"model-a": (2, "high"), "model-b": (1, "low")}
+    assert harness.get_staff(b_v1["id"]).json() == b_v1
+    snap_after = harness.repository.snapshot()
+    b_events_after = [e for e in snap_after.outbox.values() if e.payload.get("portfolio_ref") == "model-b"]
+    assert b_events_after == b_events_before
+    a_history = harness.history(a_v2_approved["id"]).json()["items"]
+    assert [(i["snapshot_version"], i["risk_level"], i["published_listing_version"]) for i in a_history] == [
+        (2, "high", 2),
+        (1, "moderate", 2),
+    ]
+    assert a_history[1]["id"] == a_v1["id"]
+
+
+def test_uc02_b_e01_copy_only_rename_updates_listing_without_creating_member_reevaluation(harness: CatalogHarness):
+    a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, display_name="平衡模型", risk_level="moderate"))
+    assert a_v1_in.status_code == 202
+    harness.approve_through_http(a_v1_in.json())
+    harness.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+
+    outbox_before = set(harness.repository.snapshot().outbox.keys())
+    a_v2_in = harness.ingest(
+        _snapshot(
+            "model-a", source_version=2, display_name="平衡模型（更名）", risk_level="moderate",
+            risk_disclosure_version="risk-disclosure-v1", description_version="desc-v2",
+            description_text="僅修正名稱與對客敘述，未調整風險。",
+        ),
+    )
+    assert a_v2_in.status_code == 202
+    a_v2_approved = harness.approve_through_http(a_v2_in.json())
+    assert a_v2_approved["listing_state"] == "approved"
+
+    pub_items = harness.list_public().json()["items"]
+    assert [(i["listing_version"], i["portfolio_name"], i["description_version"]) for i in pub_items] == [
+        (2, "平衡模型（更名）", "desc-v2"),
+    ]
+    history_items = harness.history(a_v2_approved["id"]).json()["items"]
+    assert [(i["snapshot_version"], i["portfolio_name"], i["description_version"]) for i in history_items] == [
+        (2, "平衡模型（更名）", "desc-v2"),
+        (1, "平衡模型", "description-v1"),
+    ]
+
+    snap_after = harness.repository.snapshot()
+    new_events = sorted(
+        (snap_after.outbox[k] for k in snap_after.outbox.keys() - outbox_before),
+        key=lambda e: e.sequence_no,
+    )
+    assert [e.event_type for e in new_events] == [
+        "portfolio.catalog_snapshot_received",
+        "portfolio.catalog_product_verified",
+        "portfolio.catalog_research_verified",
+        "portfolio.catalog_approved",
+    ]
+    assert all("reeval" not in e.event_type and "resign" not in e.event_type for e in new_events)
+
+
+def test_uc02_b_e02_risk_increase_can_be_paused_while_pending_preserving_prior_approved_snapshot(
+    harness: CatalogHarness,
+):
+    a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
+    assert a_v1_in.status_code == 202
+    a_v1 = harness.approve_through_http(a_v1_in.json())
+
+    svc_a = uuid4()
+    harness.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", svc_a, 1),))
+
+    a_v2_in = harness.ingest(
+        _snapshot("model-a", source_version=2, risk_level="very_high", risk_disclosure_version="risk-disclosure-v2"),
+    )
+    assert a_v2_in.status_code == 202
+    v2 = a_v2_in.json()
+    p2 = harness.review(v2["id"], 1, PRODUCT, "product_verified")
+    assert p2.status_code == 200
+    r2 = harness.review(v2["id"], 2, RESEARCH, "research_verified")
+    assert r2.status_code == 200
+    v2_pending = r2.json()
+
+    impact_resp = harness.preview_impact(v2_pending, actor=RESEARCH)
+    assert impact_resp.status_code == 200
+    impact = impact_resp.json()
+    assert impact["active_services"]["items"] == [{"id": str(svc_a), "version": 1}]
+    assert "existing_service_handling" in impact["pending_decisions"]
+
+    # Pause v1 while v2 treatment plan is undecided; no auto-migration occurs.
+    paused = harness.review(
+        a_v1["id"], 4, SUPERVISOR, "pause",
+        reason_code="risk_increase_pending_plan", note="暫停新推薦，待產品主管核定處理方案",
+    )
+    assert paused.status_code == 200
+    v1_paused = paused.json()
+    assert v1_paused["listing_state"] == "paused"
+    assert v1_paused["version"] == 5
+    assert harness.list_public().json()["items"] == []
+    assert harness.get_staff(v2_pending["id"]).json()["listing_state"] == "pending_compliance"
+    history_items = harness.history(v2_pending["id"]).json()["items"]
+    assert [(i["snapshot_version"], i["listing_state"], i["published_listing_version"]) for i in history_items] == [
+        (2, "pending_compliance", None),
+        (1, "paused", None),
+    ]
+    assert [r["action"] for r in history_items[1]["reviews"]] == [
+        "product_verified", "research_verified", "compliance_approved", "pause",
+    ]
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError,
+    reason="G06: approving a material risk change emits no member re-evaluation handoff event",
+)
+def test_uc02_b_n01_gap_g06_material_risk_change_approval_emits_affected_member_reevaluation_handoff(
+    harness: CatalogHarness,
+):
+    a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
+    _ensure(a_v1_in.status_code == 202, f"v1 intake failed: {a_v1_in.status_code}")
+    harness.approve_through_http(a_v1_in.json(), ensure_mode=True)
+    harness.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+
+    a_v2_in = harness.ingest(
+        _snapshot("model-a", source_version=2, risk_level="high", risk_disclosure_version="risk-disclosure-v2"),
+    )
+    _ensure(a_v2_in.status_code == 202, f"v2 intake failed: {a_v2_in.status_code}")
+    v2 = a_v2_in.json()
+    p2 = harness.review(v2["id"], 1, PRODUCT, "product_verified")
+    _ensure(p2.status_code == 200, f"product_verified failed: {p2.status_code}")
+    r2 = harness.review(v2["id"], 2, RESEARCH, "research_verified")
+    _ensure(r2.status_code == 200, f"research_verified failed: {r2.status_code}")
+
+    before_outbox = set(harness.repository.snapshot().outbox.keys())
+    c2 = harness.review(v2["id"], 3, COMPLIANCE, "compliance_approved")
+    _ensure(c2.status_code == 200, f"compliance_approved failed: {c2.status_code}")
+    after_snap = harness.repository.snapshot()
+    new_events = [after_snap.outbox[k] for k in after_snap.outbox.keys() - before_outbox]
+    assert any(
+        "reeval" in e.event_type or "suitability" in e.event_type or "affected_service_refs" in e.payload
+        for e in new_events
+    ), f"material risk change approval only emitted {[(e.event_type, sorted(e.payload)) for e in new_events]}"
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError,
+    reason="G07: routine metric-only snapshot update still enters full pending_product review queue",
+)
+def test_uc02_b_n01_gap_g07_routine_snapshot_update_skips_full_reapproval_workflow(harness: CatalogHarness):
+    a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate", description_version="desc-v1"))
+    _ensure(a_v1_in.status_code == 202, f"v1 intake failed: {a_v1_in.status_code}")
+    harness.approve_through_http(a_v1_in.json(), ensure_mode=True)
+
+    a_v2_in = harness.ingest(
+        _snapshot(
+            "model-a", source_version=2, risk_level="moderate", description_version="desc-v1",
+            source_occurred_at="2026-12-20T09:00:00Z", risk_as_of="2026-12-20T08:00:00Z",
+            perf_as_of="2026-12-20T08:00:00Z", return_bps=380,
+        ),
+    )
+    _ensure(a_v2_in.status_code == 202, f"v2 intake failed: {a_v2_in.status_code}")
+    v2 = a_v2_in.json()
+    assert v2["listing_state"] != "pending_product", (
+        f"routine metric-only snapshot entered full review queue: listing_state={v2['listing_state']}"
+    )
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError,
+    reason="G08: backend catalog response omits change_classification for copy-only revision",
+)
+def test_uc02_b_e01_gap_g08_copy_only_revision_records_backend_change_classification(harness: CatalogHarness):
+    a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, display_name="平衡模型", risk_level="moderate"))
+    _ensure(a_v1_in.status_code == 202, f"v1 intake failed: {a_v1_in.status_code}")
+    harness.approve_through_http(a_v1_in.json(), ensure_mode=True)
+
+    a_v2_in = harness.ingest(
+        _snapshot(
+            "model-a", source_version=2, display_name="平衡模型（更名）", risk_level="moderate",
+            description_version="desc-v2", description_text="僅修正名稱。",
+        ),
+    )
+    _ensure(a_v2_in.status_code == 202, f"v2 intake failed: {a_v2_in.status_code}")
+    approved_v2 = harness.approve_through_http(a_v2_in.json(), ensure_mode=True)
+    assert "change_classification" in approved_v2, (
+        f"backend catalog response omits change_classification: keys={sorted(approved_v2)}"
+    )
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError,
+    reason="G09: risk increase with active services can be approved without any treatment plan decision",
+)
+def test_uc02_b_e02_gap_g09_risk_increase_without_treatment_plan_blocks_approval_and_allows_new_sub_only_pause(
+    harness: CatalogHarness,
+):
+    a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
+    _ensure(a_v1_in.status_code == 202, f"v1 intake failed: {a_v1_in.status_code}")
+    harness.approve_through_http(a_v1_in.json(), ensure_mode=True)
+    harness.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+
+    a_v2_in = harness.ingest(
+        _snapshot("model-a", source_version=2, risk_level="very_high", risk_disclosure_version="risk-disclosure-v2"),
+    )
+    _ensure(a_v2_in.status_code == 202, f"v2 intake failed: {a_v2_in.status_code}")
+    v2 = a_v2_in.json()
+    p2 = harness.review(v2["id"], 1, PRODUCT, "product_verified")
+    _ensure(p2.status_code == 200, f"product_verified failed: {p2.status_code}")
+    r2 = harness.review(v2["id"], 2, RESEARCH, "research_verified")
+    _ensure(r2.status_code == 200, f"research_verified failed: {r2.status_code}")
+
+    resp = harness.review(v2["id"], 3, COMPLIANCE, "compliance_approved")
+    assert resp.status_code in (409, 422), (
+        f"risk increase approved without treatment plan: status={resp.status_code}, "
+        f"state={resp.json().get('listing_state')}"
+    )
