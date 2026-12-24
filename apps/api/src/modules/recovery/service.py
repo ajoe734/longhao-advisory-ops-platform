@@ -28,13 +28,13 @@ class Investigation:
     last_lookup: dict[str, Any] | None = None
     handed_off: bool = False
     observed_ambiguity: bool = False
-    # The case version after each command, and the original's version at the last one.
+    # The case version after each command, and the original's revision at the last one.
     versions: list[int] = field(default_factory=list)
-    source_version: int = 0
+    source_revision: int = 0
 
     def version(self, original: Original) -> int:
-        """Each command and each other update of the original makes a held version stale."""
-        return (self.versions[-1] if self.versions else 0) + original.version - self.source_version
+        """Each command and each other revision of the original makes a held version stale."""
+        return (self.versions[-1] if self.versions else 0) + original.revision - self.source_revision
 
 
 class RecoveryWorkbench:
@@ -206,7 +206,7 @@ class RecoveryWorkbench:
         })
         # The response shows what this lookup changed or found on the original.
         investigation.versions.append(command.payload["version"] + 1)
-        investigation.source_version = original.version
+        investigation.source_revision = original.revision
         response = self._view(original, investigation, role, self._clock())
         event = PendingEvent("operations.recovery_recorded", {
             "original_id": original.id, "kind": original.kind, "action": action, "state": response["state"],

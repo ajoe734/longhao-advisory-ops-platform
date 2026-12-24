@@ -1,6 +1,6 @@
 """UC-21-C gap G4 from the platform's HTTP routes, for all three recovery kinds.
 
-A held version is stale once the original transaction has been updated. All data and
+A held version is stale once the original transaction has a newer result. All data and
 providers are synthetic. ux5-remaining-gap-fix.md records the choice of gap and the result
 before the fix.
 """
@@ -258,16 +258,13 @@ def test_only_one_of_two_readers_of_the_changed_original_can_act(case):
 
 
 @only_refund
-def test_an_unresolved_retry_also_needs_a_reread_and_a_confirmed_refund_ends_it(case):
+def test_an_unresolved_retry_keeps_the_version_and_a_confirmed_refund_ends_it(case):
     held = case.act(case.read())
-    # The same provider key is only looked up again. Its result stays open, but the attempt is new.
+    # The same provider key is only looked up again, and its result is still open.
     case.execute()
     assert case.effects() == case.submitted
-    case.refuse(held, 412, CHANGED, **HANDOFF)
-    reread = case.read()
-    assert reread.json()["state"] == "unknown" and reread.json()["version"] > held.json()["version"]
-    assert reread.json()["last_receipt"] != held.json()["last_receipt"]
-    handed = case.act(reread, **HANDOFF)
+    assert case.read().json()["version"] == held.json()["version"]
+    handed = case.act(held, **HANDOFF)
 
     case.confirm()
     assert case.effects() == (case.submitted[0], 1)
@@ -276,3 +273,17 @@ def test_an_unresolved_retry_also_needs_a_reread_and_a_confirmed_refund_ends_it(
     done = case.read().json()
     assert (done["state"], done["allowed_actions"]) == ("succeeded", [])
     assert done["timeline"] == handed.json()["timeline"]
+
+
+@only_refund
+def test_a_failure_that_an_unresolved_attempt_reopens_is_still_a_change(case, monkeypatch):
+    provider = case.world.service("M14", "refund_provider")
+    held, query = case.act(case.read()), provider.query
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "query", lambda key: (case.fail_in_flight(), query(key))[1])
+        case.execute()
+    assert case.effects() == case.submitted
+    case.refuse(held, 412, CHANGED, **HANDOFF)
+    reread = case.read()
+    assert reread.json()["state"] == "unknown" and reread.json()["last_receipt"]["kind"] == "callback"
+    case.act(reread, **HANDOFF)
