@@ -10,6 +10,7 @@
 - 基底 SHA（`origin/dev`）：`4c109891752d83eaeb8863582cbfb30fe0306e1a`
 - 含 DEV-10 確認：`git merge-base --is-ancestor c3cb2dff8b680fa9101b3ccb78324819f8a9c9e2 HEAD` → `ANCESTOR_OK`
 - `c3cb2dff` 之後的提交檢查：`4c109891` 僅包含 `#510`（`UX5-RESEARCH-DEV-16`，涉及 `apps/admin/src/features/report_signature/**`、`apps/admin/src/screens/research.tsx` 及簽署畫面測試），未觸及 `apps/api/src/modules/decision` 或 `apps/api/src/modules/pantheon_intake`。
+- 完整測試實跑 SHA：`e25cb715deb453bb70d1824387cf6b5eb7803be7`（後續提交僅將本報告中的本機絕對路徑改為可攜寫法，未修改任何產品程式或測試）
 - 因此無任何後續交付修掉 DEV-10 的 G1 至 G11。
 
 ## G1 至 G11 在最新主線 `4c109891` 的重現結果與選題理由
@@ -17,7 +18,7 @@
 全數執行方式：自 [ux5-subflow-behavior.md](ux5-subflow-behavior.md) 末段取出 `test_g1`～`test_g11`，於本機 `.venv` Python 3.12.3 執行：
 
 ```bash
-PY=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
+PY="${VENV_PY:-.venv/bin/python}"
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' tests/modules/decision/ux5-subflow-behavior.md > /tmp/ux5_decision_gaps_dev11.py
 PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 "$PY" -m pytest -q --tb=short -p no:cacheprovider --rootdir=. /tmp/ux5_decision_gaps_dev11.py
 ```
@@ -51,7 +52,7 @@ PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 "$PY" -m pytest -q --tb=shor
 命令：
 
 ```bash
-PY=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
+PY="${VENV_PY:-.venv/bin/python}"
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' tests/modules/decision/ux5-subflow-behavior.md > /tmp/ux5_decision_gaps_dev11.py
 PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 "$PY" -m pytest -q --tb=short -p no:cacheprovider --rootdir=. /tmp/ux5_decision_gaps_dev11.py -k test_g6
 ```
@@ -90,7 +91,7 @@ E    +  where '{"type":"https://example.invalid/problems/decision_evidence_inval
 命令：
 
 ```bash
-PY=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
+PY="${VENV_PY:-.venv/bin/python}"
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' tests/modules/decision/ux5-subflow-behavior.md > /tmp/ux5_decision_gaps_dev11.py
 PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 "$PY" -m pytest -q --tb=short -p no:cacheprovider --rootdir=. /tmp/ux5_decision_gaps_dev11.py -k test_g6
 rc=$?
