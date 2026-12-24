@@ -362,6 +362,7 @@ class AmlCftService:
                 screening.manual_required = screening.state == "error"
             elif screening.state == "clear":
                 blocking_case = self._blocking_case_for(state, context.tenant_id, screening.application_id, screening.customer_id)
+                clearance: BusinessClearance | None = None
                 if blocking_case is not None:
                     # A prior possible/confirmed match (or unreleased rejection)
                     # for this application/customer still stands: a later clean
@@ -372,6 +373,17 @@ class AmlCftService:
                         decision="pending", policy_version=screening.policy_version, decided_by=_SYSTEM_ACTOR_ID,
                         decided_at=now, valid_until=now + _PENDING_VALIDITY, safe_reason_code="case_pending_review", case_id=blocking_case.id,
                     )
+                elif (newer_failed := self._newer_failed_screening_for(state, screening)) is not None:
+                    # A newer screening for this application failed (provider
+                    # error or timeout): an older check's late "clear" must
+                    # never supersede that failure or auto-approve over it.
+                    screening.expires_at = None
+                    if current is None or (current.decision == "approved" and current.decided_at < newer_failed.created_at):
+                        clearance = self._append_clearance(
+                            state, context.tenant_id, screening.application_id, screening.customer_id,
+                            decision="pending", policy_version=screening.policy_version, decided_by=_SYSTEM_ACTOR_ID,
+                            decided_at=now, valid_until=now + _PENDING_VALIDITY, safe_reason_code="manual_required", case_id=None,
+                        )
                 elif screened_at + _CLEAR_VALIDITY <= now:
                     # A "clear" result whose validity window (screened_at + validity)
                     # is already behind wall-clock now (e.g. a late/backfilled
@@ -391,7 +403,8 @@ class AmlCftService:
                         decision="approved", policy_version=screening.policy_version, decided_by=_SYSTEM_ACTOR_ID,
                         decided_at=now, valid_until=screening.expires_at, safe_reason_code="screening_clear", case_id=None,
                     )
-                events.append(("business_clearance.changed", clearance.id, clearance.version, self._clearance_event_payload(clearance)))
+                if clearance is not None:
+                    events.append(("business_clearance.changed", clearance.id, clearance.version, self._clearance_event_payload(clearance)))
             elif screening.state in _EXCEPTION_RESULTS:
                 case = self._open_or_attach_case(state, context, screening, restricted_result_asset_id, now)
                 clearance = self._append_clearance(
@@ -1099,6 +1112,25 @@ class AmlCftService:
             ),
             None,
         )
+
+    @staticmethod
+    def _newer_failed_screening_for(state: StoreState, screening: AmlScreening) -> AmlScreening | None:
+        seen_current = False
+        for (tenant, _), other in state.screenings.items():
+            if tenant != screening.tenant_id:
+                continue
+            if other.id == screening.id:
+                seen_current = True
+                continue
+            if other.application_id != screening.application_id or other.customer_id != screening.customer_id:
+                continue
+            if other.state != "error":
+                continue
+            if other.created_at > screening.created_at or (
+                other.created_at == screening.created_at and seen_current
+            ):
+                return other
+        return None
 
     @staticmethod
     def _active_case(state: StoreState, tenant_id: str, application_id: str, customer_id: str) -> AmlCaseFile | None:
