@@ -20,7 +20,11 @@ from .domain import (
     LegendFlowRegistration,
     MergeCase,
     OutboxEvent,
+    RegistrationCheck,
+    RegistrationConflict,
     RegistrationCorrectionRequest,
+    RegistrationReview,
+    SyncInvestigation,
 )
 
 
@@ -61,6 +65,10 @@ class StoreState:
     registration_events: MutableMapping[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     registration_latest_versions: MutableMapping[tuple[str, str], int] = field(default_factory=dict)
     correction_requests: MutableMapping[tuple[str, str], RegistrationCorrectionRequest] = field(default_factory=dict)
+    registration_reviews: MutableMapping[tuple[str, str], RegistrationReview] = field(default_factory=dict)
+    registration_checks: MutableMapping[tuple[str, str], RegistrationCheck] = field(default_factory=dict)
+    registration_conflicts: MutableMapping[tuple[str, str], RegistrationConflict] = field(default_factory=dict)
+    sync_investigations: MutableMapping[tuple[str, str], SyncInvestigation] = field(default_factory=dict)
     merge_cases: MutableMapping[tuple[str, str], MergeCase] = field(default_factory=dict)
     aliases: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
     audit_events: list[AuditEvent] = field(default_factory=list)
@@ -86,15 +94,34 @@ class StoreState:
             if tenant == tenant_id and event.aggregate_type == aggregate_type and event.aggregate_id == aggregate_id
         ), default=0)
 
-    def open_corrections(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
-        # No resolution command exists yet. Every notification state, including
-        # sent, still represents an open request. Preserve historical duplicates.
+    def corrections(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
         return sorted(
             (row for (tenant, _), row in self.correction_requests.items()
              if tenant == row.tenant_id == registration.tenant_id
              and row.registration_id == registration.id and row.customer_id == registration.customer_id),
             key=lambda row: (row.created_at, row.id),
         )
+
+    def open_corrections(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
+        # Every notification state, including sent, is still open until a
+        # conclusion or a cancelled application resolves it.
+        return [row for row in self.corrections(registration) if row.resolution is None]
+
+    def of_registration(self, rows: MutableMapping[tuple[str, str], Any], registration: LegendFlowRegistration) -> list[Any]:
+        """Appended records of one registration, oldest first."""
+        return sorted(
+            (row for (tenant, _), row in rows.items()
+             if tenant == registration.tenant_id and row.registration_id == registration.id),
+            key=lambda row: row.created_at,
+        )
+
+    def survivor(self, tenant_id: str, customer_id: str) -> str:
+        """The current record of a person. Stored rows keep the customer they were received for."""
+        seen = {customer_id}
+        while (following := self.aliases.get((tenant_id, customer_id))) is not None and following not in seen:
+            seen.add(following)
+            customer_id = following
+        return customer_id
 
     def linked_customers(self, tenant_id: str, customer_id: str) -> set[str]:
         """Every customer record already merged with this one, in either direction, including itself."""
@@ -109,22 +136,26 @@ class StoreState:
         """Customers proposed as a duplicate whose pair has no conclusion yet.
 
         Only the proposed duplicate waits. The known customer must not be stopped
-        by an account that shares a phone number. A request for evidence closes
-        its case, but only a later decision on the same two customers settles them.
+        by an account that shares a phone number.
         """
+        return {case.source_customer_id for case in self.unresolved_merges(tenant_id)}
+
+    def unresolved_merges(self, tenant_id: str) -> list[MergeCase]:
+        """Cases without a conclusion. A request for evidence closes its case, but only a
+        later decision on the same two customers settles them."""
         cases = [case for (tenant, _), case in self.merge_cases.items() if tenant == tenant_id]
         concluded: dict[frozenset[str], datetime] = {}
         for case in cases:
             if case.decided_at is not None and not case.evidence_requested:
                 pair = frozenset((case.source_customer_id, case.target_customer_id))
                 concluded[pair] = max(case.decided_at, concluded.get(pair, case.decided_at))
-        waiting = set()
+        waiting = []
         for case in cases:
             settled = concluded.get(frozenset((case.source_customer_id, case.target_customer_id)))
             if case.status == "proposed" or (
                 case.evidence_requested and (settled is None or settled < case.decided_at)
             ):
-                waiting.add(case.source_customer_id)
+                waiting.append(case)
         return waiting
 
     def correction_job_id(self, request: RegistrationCorrectionRequest) -> str | None:

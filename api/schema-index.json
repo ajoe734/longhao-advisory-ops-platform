@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 407,
+  "schema_count": 418,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -246,6 +246,8 @@
     "LegendFlowRegistrationAttachment",
     "LegendFlowRegistrationConsent",
     "LegendFlowRegistrationIngress",
+    "LegendFlowRegistrationSummary",
+    "LegendFlowRegistrationSummaryPage",
     "MaintenanceAssignment",
     "MaintenanceAssignmentPage",
     "MaintenanceAssignmentRequest",
@@ -269,6 +271,8 @@
     "MemberWithdrawableAuthorizations",
     "MergeCase",
     "MergeCasePage",
+    "MergeImpact",
+    "MergeImpactSide",
     "Money",
     "NextActionRequest",
     "Opportunity",
@@ -342,7 +346,11 @@
     "RefundCreate",
     "RefundExecutionRequest",
     "RefundPage",
+    "RegistrationCorrectionCase",
     "RegistrationCorrectionRequest",
+    "RegistrationReview",
+    "RegistrationReviewRequest",
+    "RegistrationReviewWorkspace",
     "ReportCreate",
     "ReportReviewRequest",
     "ReportVersion",
@@ -408,6 +416,9 @@
     "Suppression",
     "SuppressionRequest",
     "SuspensionRequest",
+    "SyncInvestigation",
+    "SyncInvestigationRequest",
+    "SyncInvestigationResolution",
     "TerminationRequest",
     "UploadTicket"
   ]

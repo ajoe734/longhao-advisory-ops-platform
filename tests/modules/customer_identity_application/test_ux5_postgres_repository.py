@@ -81,6 +81,7 @@ def cluster():
             db.execute((DB / "seeds/001_synthetic.sql").read_text())
             db.execute((DB / "proposals/M01/001_customer_identity_application.sql").read_text())
             db.execute((DB / "proposals/ux-v5/profile/customer-identity-persistence.sql").read_text())
+            db.execute((DB / "proposals/ux-v5/profile/registration-review.sql").read_text())
             db.execute("CREATE ROLE fixture_m01 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m01")
             db.execute("CREATE ROLE wrong_module LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10")
             for tenant in (TENANT, OTHER):

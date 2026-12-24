@@ -37,6 +37,17 @@ resources:
     owner: M01
     authority: [customer.legendflow_correction_request]
     mappings: {registration_id: customer.legendflow_registration.id, customer_id: customer.customer.id}
+    write_rule: state 只描述通知；resolution 為空即未結，由核對結論或撤回申辦結束。
+  RegistrationReview:
+    owner: M01
+    authority: [customer.registration_review]
+    mappings: {reviewed_at: created_at}
+    write_rule: 只追加；結論綁定 registration_version，新版本不沿用。
+  SyncInvestigation:
+    owner: M01
+    authority: [customer.sync_investigation]
+    mappings: {state: status}
+    write_rule: 只保存來源事件與檔案識別，不保存答案；重新檢核結果追加於 customer.registration_check，衝突內容追加於 customer.registration_conflict。
   MergeCase:
     owner: M01
     authority: [customer.merge_case]

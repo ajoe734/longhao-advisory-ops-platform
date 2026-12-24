@@ -15,7 +15,7 @@ from .telemetry import M01Telemetry
 _IF_MATCH_RE = re.compile(r'^"[1-9][0-9]*"$')
 _REGISTRATION_LIST = "list_legendflow_registrations"
 _REGISTRATION_DETAIL = "get_legendflow_registration"
-_REGISTRATION_QUERY = {"state", "customer_id", "has_open_correction", "cursor", "limit"}
+_REGISTRATION_QUERY = {"state", "customer_id", "has_open_correction", "review_state", "cursor", "limit"}
 
 
 @dataclass(frozen=True)
@@ -66,6 +66,9 @@ class M01Controller:
                 "record_consent",
                 "receive_legendflow_registration",
                 "request_legendflow_correction",
+                "complete_registration_review",
+                "request_registration_sync_investigation",
+                "resolve_registration_sync_investigation",
             }:
                 response_headers["Idempotency-Replayed"] = str(response.idempotency_replayed).lower()
             result = ApiResponse(response.status, response.data, response_headers)
@@ -194,6 +197,20 @@ class M01Controller:
             return self.service.request_legendflow_correction(
                 context, path["registration_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
             )
+        if operation_id == "get_registration_review":
+            return self.service.get_registration_review(context, path["registration_id"], correlation_id=correlation_id)
+        if operation_id == "complete_registration_review":
+            return self.service.complete_registration_review(
+                context, path["registration_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
+            )
+        if operation_id == "request_registration_sync_investigation":
+            return self.service.request_registration_sync_investigation(
+                context, path["registration_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
+            )
+        if operation_id == "resolve_registration_sync_investigation":
+            return self.service.resolve_registration_sync_investigation(
+                context, path["investigation_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
+            )
         raise ValidationError("unknown operation_id", code="operation_not_found")
 
     def _list_registrations(
@@ -223,6 +240,7 @@ class M01Controller:
             state_filter=query.get("state"),
             customer_id=customer_id,
             has_open_correction=None if correction is None else correction == "true",
+            review_state=query.get("review_state"),
             cursor=query.get("cursor"),
             limit=int(limit),
             correlation_id=correlation_id,
@@ -276,6 +294,10 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/legendflow/registrations", _REGISTRATION_LIST),
     ("GET", "/legendflow/registrations/{registration_id}", _REGISTRATION_DETAIL),
     ("POST", "/legendflow/registrations/{registration_id}/correction-requests", "request_legendflow_correction"),
+    ("GET", "/legendflow/registrations/{registration_id}/review", "get_registration_review"),
+    ("POST", "/legendflow/registrations/{registration_id}/reviews", "complete_registration_review"),
+    ("POST", "/legendflow/registrations/{registration_id}/sync-investigations", "request_registration_sync_investigation"),
+    ("POST", "/legendflow/sync-investigations/{investigation_id}/resolution", "resolve_registration_sync_investigation"),
 )
 
 

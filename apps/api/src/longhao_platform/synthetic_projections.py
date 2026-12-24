@@ -137,6 +137,34 @@ def project_m01_application_version_to_m02_m03(world: SyntheticWorld, envelope: 
     project_signed_application_to_m03(world, synthetic_envelope)
 
 
+def project_registration_recheck(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """M02 re-reads the KYC condition of applications M01 marked for another check.
+
+    The customer changed the website registration after the KYC decision. Only
+    an application still in progress carries the mark, so a signed contract
+    keeps the gate it was accepted with. The next KYC decision replaces this.
+    """
+    customer_id = envelope["payload"].get("customer_id")
+    gates = world.service("M02", "gates")
+    marked = _read(world, "M01", lambda state: [
+        app for (tenant, _), app in state.applications.items()
+        if tenant == world.tenant_id and app.customer_id in state.linked_customers(tenant, customer_id)
+        and app.kyc_status == "refresh_required" and app.state not in {"accepted", "rejected", "withdrawn"}
+    ]) or []
+    if gates is None or not marked:
+        return
+    from modules.contracts_entitlements.ports import KycStatus
+
+    for app in marked:
+        gates.set_kyc(world.tenant_id, app.id, KycStatus(
+            submission_id=app.kyc_submission_id, decision=app.kyc_status,
+            version=_version_of(world, "M03", "submissions", app.kyc_submission_id),
+        ))
+        project_m01_application_version_to_m02_m03(world, {
+            "event_type": envelope["event_type"], "payload": {"application_id": app.id},
+        })
+
+
 def project_company_decision_to_m03(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     """Accepting a signed application also bumps customer.version in M01
     (prospect/applicant -> active); M03's cached customer version must follow.
@@ -536,7 +564,7 @@ PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], .
     "ownership.assignment_changed": (project_customer_to_m03,),
     "ownership.employee_departed": (project_employee_departure_to_m03,),
     "customer.created": (project_customer_to_m03,),
-    "customer.profile_updated": (project_customer_to_m03,),
+    "customer.profile_updated": (project_customer_to_m03, project_registration_recheck),
 }
 
 

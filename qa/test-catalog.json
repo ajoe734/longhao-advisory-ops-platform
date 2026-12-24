@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 210,
+  "module_case_count": 211,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -5687,6 +5687,38 @@
       ],
       "tables": [
         "customer.customer"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "adapter request/response、actor scope與對應版本／ETag",
+        "append-only source versions與更正請求引用的原答案版本",
+        "audit/correlation id及合成 correction adapter receipt",
+        "Customer 360 各來源摘要與敏感欄位拒絕／遮罩證據；真實 LegendFlow 連線另列 NOT_CONNECTED"
+      ]
+    },
+    {
+      "id": "UAT-M01-015",
+      "requirement_id": "UX5-PROFILE-REVIEW",
+      "module": "M01",
+      "title": "人工核對綁定收件版本、同步調查與更正結案可追溯，改版後舊結論不沿用",
+      "given": "合成 LegendFlow 送來可讀、本地缺檔、源檔損壞、同版異內容及內容更正後的連續版本，客戶另有一份生效契約與一件進行中申辦",
+      "when": "契約營運由我的工作開啟收件核對工作區，完成核對、提出或補充更正、轉同步調查；資訊維運結束調查；網站再送新版本",
+      "expected": "結論只屬於所核對的版本；本地缺檔不向客戶索件，原檔重新通過雜湊與大小檢核才解除；衝突內容保留且不覆蓋原件；新版本使進行中申辦須重新核對，生效契約不受影響；接受新版時才結束更正；無權角色與過期版本被拒且零寫入",
+      "operation_ids": [
+        "list_legendflow_registrations",
+        "get_registration_review",
+        "complete_registration_review",
+        "request_registration_sync_investigation",
+        "resolve_registration_sync_investigation",
+        "request_legendflow_correction"
+      ],
+      "tables": [
+        "customer.customer",
+        "customer.application"
       ],
       "level": "module_integration",
       "status": "NOT_RUN",

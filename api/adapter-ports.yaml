@@ -50,11 +50,11 @@ ports:
     staging_evidence: [customer_signs_first, company_acceptance_separate, no_premature_entitlement]
   legendflow_registration:
     owner: M01
-    operations: [receive_legendflow_registration, request_legendflow_correction]
+    operations: [receive_legendflow_registration, request_legendflow_correction, request_registration_sync_investigation, resolve_registration_sync_investigation]
     inbound: versioned_registration_metadata_and_authorization_evidence
     outbound: correction_request_with_original_version_reference
     authentication: workload_identity_and_webhook_signature
-    staging_evidence: [event_replay, unsubmitted_status, sync_failure, attachment_unreadable, content_mismatch, correction_round_trip]
+    staging_evidence: [event_replay, unsubmitted_status, sync_failure, attachment_unreadable, content_mismatch, correction_round_trip, same_version_conflict, repaired_original_reverified, source_damage_confirmed]
   legendflow_member:
     owner: M09
     operations: [get_member_feed, request_member_report_access, bind_member_channel, set_communication_preference]

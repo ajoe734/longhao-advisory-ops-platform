@@ -204,6 +204,7 @@ class Application:
     payment_status: str = "not_required"
     contract_id: str | None = None
     withdrawal_reason_code: str | None = None
+    withdrawal_note: str | None = None
     withdrawn_at: datetime | None = None
     acquisition_touches: list[str] = field(default_factory=list)
     created_at: datetime = field(default_factory=utc_now)
@@ -231,6 +232,9 @@ class Application:
             "business_clearance": self.business_clearance,
             "payment_status": self.payment_status,
             "contract_id": self.contract_id,
+            "withdrawn_at": wire_time(self.withdrawn_at) if self.withdrawn_at else None,
+            "withdrawal_reason_code": self.withdrawal_reason_code,
+            "withdrawal_note": self.withdrawal_note,
         }
 
 
@@ -276,6 +280,10 @@ class RegistrationAttachment:
     copy of the customer-supplied document.  ``readable`` is the result of the
     isolated-object-store access check performed by the adapter, not a claim
     inferred from a filename.
+
+    ``source_readable`` keeps what the website reported about its own file, so a
+    copy that never arrived here is not mistaken for a file the customer must
+    replace.
     """
 
     asset_id: str
@@ -283,15 +291,25 @@ class RegistrationAttachment:
     sha256: str
     media_type: str
     readable: bool
+    source_readable: bool = True
+    size_bytes: int | None = None
 
     def to_api(self) -> dict[str, Any]:
-        return {
+        data = {
             "asset_id": self.asset_id,
             "attachment_version": self.attachment_version,
             "sha256": self.sha256,
             "media_type": self.media_type,
             "state": "readable" if self.readable else "unreadable",
         }
+        # LegendFlow versions sent before the size was published do not declare one.
+        if self.size_bytes is not None:
+            data["size_bytes"] = self.size_bytes
+        return data
+
+    def declared(self) -> dict[str, Any]:
+        """Only what the website sent. The local check result can change without a new version."""
+        return {**self.to_api(), "state": "readable" if self.source_readable else "unreadable"}
 
 
 @dataclass(frozen=True)
@@ -389,6 +407,15 @@ class RegistrationCorrectionRequest:
     # Independent of the request's own worker-updated version and the
     # questionnaire label, which may be reused by later registrations.
     original_registration_version: int | None = None
+    # A clearer instruction for the same open case. The original stays as it was sent.
+    supplements_request_id: str | None = None
+    # Never part of the notification job.
+    internal_note: str | None = None
+    # ``status`` only describes the notification. The case is open until this is set.
+    resolution: str | None = None
+    resolution_ref: str | None = None
+    resolved_by: str | None = None
+    resolved_at: datetime | None = None
 
     def to_api(self) -> dict[str, Any]:
         return {
@@ -405,9 +432,139 @@ class RegistrationCorrectionRequest:
             "reason_code": self.reason_code,
             "state": self.status,
             "provider_reference": self.provider_reference,
+            "supplements_request_id": self.supplements_request_id,
+            "resolution": self.resolution,
+            "resolved_at": wire_time(self.resolved_at) if self.resolved_at else None,
         }
 
 
+@dataclass(frozen=True)
+class RegistrationReview:
+    """One person's conclusion on one received version. It never moves to a later version."""
+
+    id: str
+    tenant_id: str
+    registration_id: str
+    registration_version: int
+    reviewer_id: str
+    conclusion: str
+    item_codes: list[str]
+    reason_code: str | None
+    ruleset_version: str
+    created_at: datetime
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "registration_id": self.registration_id,
+            "registration_version": self.registration_version,
+            "reviewer_id": self.reviewer_id,
+            "conclusion": self.conclusion,
+            "item_codes": list(self.item_codes),
+            "reason_code": self.reason_code,
+            "ruleset_version": self.ruleset_version,
+            "reviewed_at": wire_time(self.created_at),
+        }
+
+
+@dataclass(frozen=True)
+class RegistrationCheck:
+    """A later automatic check of a received version. The received version itself is not rewritten."""
+
+    id: str
+    tenant_id: str
+    registration_id: str
+    registration_version: int
+    status: str
+    inconsistency_codes: list[str]
+    unreadable_asset_ids: list[str]
+    requested_by: str
+    created_at: datetime
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "registration_version": self.registration_version,
+            "state": self.status,
+            "inconsistency_codes": list(self.inconsistency_codes),
+            "checked_at": wire_time(self.created_at),
+        }
+
+
+@dataclass(frozen=True)
+class RegistrationConflict:
+    """What the website sent under an event or version that already had other content."""
+
+    id: str
+    tenant_id: str
+    registration_id: str
+    kept_version: int
+    event_id: str
+    event_version: int
+    code: str
+    request_sha256: str
+    answers_version: str | None
+    answer_snapshot_asset_id: str | None
+    answer_sha256: str | None
+    created_at: datetime
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "kept_version": self.kept_version,
+            "event_id": self.event_id,
+            "event_version": self.event_version,
+            "code": self.code,
+            "answers_version": self.answers_version,
+            "answer_snapshot_asset_id": self.answer_snapshot_asset_id,
+            "answer_sha256": self.answer_sha256,
+            "received_at": wire_time(self.created_at),
+        }
+
+
+@dataclass
+class SyncInvestigation:
+    """Technical work on one received version. It cites the source event and never carries answers."""
+
+    id: str
+    tenant_id: str
+    registration_id: str
+    registration_version: int
+    source_event_id: str
+    asset_ids: list[str]
+    reason_code: str
+    requested_by: str
+    status: str = "open"
+    resolution_reason: str | None = None
+    resolved_by: str | None = None
+    resolved_at: datetime | None = None
+    version: int = 1
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "tenant_id": self.tenant_id,
+            "version": self.version,
+            "created_at": wire_time(self.created_at),
+            "updated_at": wire_time(self.updated_at),
+            "allowed_actions": allowed_actions,
+            "registration_id": self.registration_id,
+            "registration_version": self.registration_version,
+            "source_event_id": self.source_event_id,
+            "asset_ids": list(self.asset_ids),
+            "reason_code": self.reason_code,
+            "requested_by": self.requested_by,
+            "state": self.status,
+            "resolution_reason": self.resolution_reason,
+            "resolved_by": self.resolved_by,
+            "resolved_at": wire_time(self.resolved_at) if self.resolved_at else None,
+        }
+
+
+# M01 opened this case itself because two accounts share a phone or an email.
+CONTACT_MATCH = "verified_contact_match_requires_review"
 # Stored reason of a review that asked for more evidence. Proposers cannot use this prefix.
 EVIDENCE_REQUESTED = "request_changes:"
 
@@ -425,6 +582,8 @@ class MergeCase:
     status: str = "proposed"
     reviewer_id: str | None = None
     reviewer_evidence_asset_ids: list[str] = field(default_factory=list)
+    # Everyone who submitted evidence for the proposal, not only the first proposer.
+    contributor_ids: list[str] = field(default_factory=list)
     decided_at: datetime | None = None
     executed_at: datetime | None = None
     created_at: datetime = field(default_factory=utc_now)
@@ -435,8 +594,18 @@ class MergeCase:
         """The review ended by asking for identity evidence, so the pair has no conclusion yet."""
         return self.status == "rejected" and self.reason_code.startswith(EVIDENCE_REQUESTED)
 
+    @property
+    def contact_hint_only(self) -> bool:
+        """Nobody has added identity evidence to the case M01 opened for a shared contact."""
+        return self.reason_code == CONTACT_MATCH and not set(self.contributor_ids) - {self.proposer_id}
+
+    @property
+    def api_status(self) -> str:
+        if self.evidence_requested:
+            return "evidence_requested"
+        return "applied" if self.status == "executed" else self.status
+
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
-        status = "applied" if self.status == "executed" else self.status
         return {
             "id": self.id,
             "tenant_id": self.tenant_id,
@@ -446,7 +615,7 @@ class MergeCase:
             "allowed_actions": allowed_actions,
             "source_customer_id": self.source_customer_id,
             "target_customer_id": self.target_customer_id,
-            "status": status,
+            "status": self.api_status,
             "proposer_id": self.proposer_id,
             "reviewer_id": self.reviewer_id,
         }
