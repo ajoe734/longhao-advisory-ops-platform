@@ -152,14 +152,15 @@ T 為[新增測試](test_ux5_recorded_gap_fix.py)，函式名稱省略 `test_`�
 
 ## 驗證結果
 
-產品與測試版本為 `b394b046`，其後只更新本檔。環境為 Python 3.12.3、pytest 9.2.0、Node 22.23.5。候選完整 SHA、獨立審查與同版 CI 由本卡 handoff 與 PR 記錄。
+產品與測試版本為 `bc49a540`，其後只更新本檔。以下各項都在這個版本重新執行。環境為 Python 3.12.3、pytest 9.2.0、Node 22.23.5。候選完整 SHA、獨立審查與同版 CI 由本卡 handoff 與 PR 記錄。
 
 | 命令 | 結果 | 退出碼 |
 | --- | --- | --- |
-| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -ra --tb=short tests/modules/people qa/test_ux_v4_people.py` | 170 過、0 敗、0 略過，1792 秒，含新增 10 例與 PostgreSQL 案例 | 0 |
-| 新增測試搭配 `git archive 2d34b694 apps/api/src/modules` 取出的舊模組 | 4 敗、6 過，4 例都在複核到期後仍有權限處失敗 | 1 |
-| 同方式執行 `qa/test_ux_v4_recovery.py qa/test_ux_v4_shell.py` | 25 過、0 略過 | 0 |
-| `npm run build --prefix apps/admin` 後 `node --test --test-concurrency=2 tests/modules/people/*.test.mjs` | 93 過、0 略過。建置前首次執行因缺少 `apps/admin/dist` 而 5 檔失敗 | 0 |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -ra --tb=short tests/modules/people qa/test_ux_v4_people.py` | 172 過、0 敗、0 略過，2161 秒，含新增 12 例與 PostgreSQL 案例 | 0 |
+| 新增測試搭配 `git archive 2d34b694 apps/api/src/modules` 取出的舊模組 | 6 敗、6 過，6 例都在複核到期後仍有權限處失敗 | 1 |
+| 新增測試搭配退修候選 `36d32ba2` 的舊模組（同方式取出） | 2 敗、10 過，2 例即 F1 | 1 |
+| 以本版模組執行 `qa/test_ux_v4_recovery.py qa/test_ux_v4_shell.py` | 25 過、0 略過 | 0 |
+| `npm run build --prefix apps/admin` 後 `node --test --test-concurrency=2 tests/modules/people/*.test.mjs` | 93 過、0 略過。測試需要先建置 `apps/admin/dist` | 0 |
 | `scripts/validate_docs.py`、`scripts/check_public_repository.py`、`scripts/validate_contracts.py` | 通過 | 0 |
 
 ## 待 Supervisor 處理
