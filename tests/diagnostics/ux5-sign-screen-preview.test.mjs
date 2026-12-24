@@ -84,8 +84,6 @@ const problem = (status, code) => ({
   type: "about:blank", title: code, status, code, detail: "合成拒絕", retryable: status === 503, correlation_id: id(status),
 });
 const confirm = () => [...document.querySelectorAll("button")].find(b => b.textContent.startsWith("確認簽署"));
-// The lookup itself carries no credential. This is the only one on file for the synthetic person.
-let onFile = "";
 const field = label => [...document.querySelectorAll("dt")].find(dt => dt.textContent === label)?.nextElementSibling.textContent;
 
 function snapshot(row) {
@@ -100,7 +98,6 @@ async function mount(t, { first = original, roles = identity.roles, afterClick =
   const reads = [], posts = [];
   const trace = { reads, posts };
   let fault, current = first;
-  onFile = "";
   t.after(async () => {
     t.diagnostic(JSON.stringify({ GET: reads.length, POST: posts.length, ...trace }));
     await act(() => app.unmount());
@@ -124,13 +121,13 @@ async function mount(t, { first = original, roles = identity.roles, afterClick =
         return Response.json(current, { headers: { ETag: read.etag } });
       }
       if (method === "GET" && url === "/api/v1/people/work-items?report_version_id=" + original.id) {
-        // The backend approves only controlCredential, for this person and this version.
-        return Response.json({ items: [], policy: {}, signing_qualification: onFile === controlCredential ? {
+        // The query names no credential. The backend always answers with the one it approved for this person and version.
+        return Response.json({ items: [], policy: {}, signing_qualification: {
           qualified: true, blocking_reason: null, tenant_id: current.tenant_id, actor_id: actor.actor_id,
           report_version_id: current.id, report_revision: current.version, credential_id: controlCredential,
           valid_until: original.valid_until, service_scope: { role: "analyst_signer", purpose: "analyst_report",
             classification: "research_confidential", resource_id: current.id },
-        } : { qualified: false, blocking_reason: "credential_unverified" } });
+        } });
       }
       assert.equal(method, "POST");
       assert.equal(url, resource + "/signature");
@@ -165,7 +162,6 @@ async function enter(value) {
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
   assert.equal(input.value, value);
-  onFile = value;
   const lookup = [...document.querySelectorAll("button")].find(b => /^(重新)?查詢(本人)?簽署資格$/.test(b.textContent));
   if (value && lookup) await act(() => lookup.click());
 }
