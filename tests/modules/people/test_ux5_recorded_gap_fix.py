@@ -114,6 +114,40 @@ def test_lapsed_delegator_review_stops_live_and_pending_delegations(scoped):
     assert active(seed) == [source["id"]] and active(seed, SECOND_PROXY) == [accepted["id"]]
 
 
+@pytest.mark.parametrize("delegator", ["sales", SUBJECT])
+def test_lapsed_review_stops_delegations_from_an_appointed_role(scoped, delegator):
+    service, seed = scoped
+    due = seed.now + timedelta(minutes=10)
+    if delegator == SUBJECT:  # The role may come from an approved transfer instead of the staff directory.
+        approved(seed, "transfer", {"roles": [SALES.role]}, subject=SUBJECT)
+    live = approve(seed, command(seed, delegator=delegator), PROXY)
+    assert active(seed, PROXY) == [live["id"]]  # No review deadline is on record yet, so none is invented.
+    approved(seed, "review", {"review_due_at": iso(due)}, subject=delegator)
+    pending = write(seed, HR, path(seed, SECOND_PROXY), command(seed, delegator=delegator)).json()
+    route = f"/changes/{pending['id']}/decision"
+
+    service.clock = lambda: due - TICK
+    assert active(seed, PROXY) == [live["id"]] and permitted(service, subject=PROXY)
+    service.clock = lambda: due
+    before = snapshot(service, seed)
+    assert active(seed, PROXY) == [] and not permitted(service, subject=PROXY)
+    denied = write(seed, CHECKER, route, DECISION, status=409).json()
+    assert denied["code"] == "PEOPLE_DELEGATOR_UNAUTHORIZED" and "複核" in denied["detail"]
+    # Only what the role lent out stops. The appointment itself is not withdrawn.
+    assert service.access_principal(PERSONAS_BY_KEY[delegator].principal()).roles == {SALES.role}
+    assert snapshot(service, seed) == before
+
+    revision = staff(seed, HR, delegator).body["staff"]["revision"]
+    renewal = write(seed, MAKER, path(seed, delegator), review(seed, due + timedelta(hours=1)), revision=revision).json()
+    renewal_route = f"/changes/{renewal['id']}/decision"
+    assert write(seed, MAKER, renewal_route, DECISION, status=403).json()["code"] == "PEOPLE_MAKER_CHECKER"
+    assert active(seed, PROXY) == [] and not permitted(service, subject=PROXY)
+    write(seed, CHECKER, renewal_route, DECISION, status=200)
+    assert active(seed, PROXY) == [live["id"]] and permitted(service, subject=PROXY)
+    accepted = write(seed, CHECKER, route, DECISION, status=200).json()
+    assert active(seed, SECOND_PROXY) == [accepted["id"]] and permitted(service, subject=SECOND_PROXY)
+
+
 @pytest.mark.parametrize(("kind", "details"), [("revoke", {"role": SALES.role}), ("departure", {})])
 def test_ended_authority_cannot_back_a_pending_delegation(scoped, kind, details):
     service, seed = scoped

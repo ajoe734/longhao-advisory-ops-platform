@@ -450,7 +450,7 @@ class PeopleService:
         details = change.details
         origin = self._role_state(projection, change.tenant, details["delegator_id"], now, delegate=False)
         role = details["role"]
-        if origin.employment != "active":
+        if origin.employment != "active" or origin.review_expired:
             return False
 
         def existed_at_approval(source: Change) -> bool:
