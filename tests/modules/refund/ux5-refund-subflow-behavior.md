@@ -17,8 +17,8 @@
 | 項目 | 值 |
 | --- | --- |
 | 分支 | `claude2/ux5-refund-dev-4` |
-| 基底 | `d845030e91c7663f6fd2b10eaa4c929ee66282e8`，已含 #494（`9f242240`） |
-| 測試實跑版 | `16ea1df93ef223549ff8b7b9e22885bbf8ab87a7` |
+| 已合併的 dev | `b5437d063c807591f95df925000bb54d2dda9246`，已含 #494（`9f242240`）與 #358（`e5e42dcd`） |
+| 測試實跑版 | `56b9b6eae63aee0879d13142f5a5e00809c5b5a7`（前一候選 `33f1b935` 與上列 dev 的正常合併） |
 | 候選 | 實跑版之後只加入本文。候選完整 SHA 見 PR head 與 handoff 的 `CANDIDATE_SHA` |
 | 環境 | Python 3.12.3，倉庫 `.venv`，合成資料，記憶體儲存 |
 
@@ -44,6 +44,23 @@ python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_stor
 | 登錄檢查 | 0 | 1 | 0 | 0 | 0 |
 
 只有 `SpecGap` 會記為缺口。準備步驟出錯，或缺口修好後意外通過，都會讓整套測試失敗。
+
+### 前一候選的 CI 失敗
+
+前一候選 `33f1b935b4458f9d0b41f1e9af6124736ca62ec4` 在 PR #527 的 [run 51568525735](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51568525735)（attempt 1）有三項瀏覽器工作失敗，都停在第 8 步，退出碼 2。原因是候選落後 dev，與本卡的測試及說明無關：
+
+- PR 事件採用合併結果的 `ci.yml`，已含 #358 新增的瀏覽器工作。
+- 該工作簽出的是候選本身。候選基底 `d845030e91c7663f6fd2b10eaa4c929ee66282e8` 早於 #358，沒有配套的 `tests/e2e/ux5_uat` 修正。
+
+對照組是 #358 的合併版 `e5e42dcd915be1b046c60ebfe775e8c6c50dea1e`，[run 51565372574](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51565372574) 六項全部成功，包含同名三項。
+
+| 工作 | 候選的首個失敗 | 寬度 | 對照組 | #358 的對應修正 |
+| --- | --- | --- | --- | --- |
+| Chrome refund（159381167266） | `UX5-UC-16-C-N01`、`UX5-UC-16-C-E01`、`E2E-05` 為 BLOCKED：`no registered browser test`。`S16.2`、`S21.2` 通過 | 未執行到 | 5 PASS（159370559761） | `run.py`、`receipt.py` 新增同輪結算 |
+| Windows Edge refund（159381167395） | `install exited 4294963238`，五案皆 BLOCKED | 未執行到 | 5 PASS（159370560291） | `run.py` 改在 `apps/admin` 內執行 npm |
+| Chrome diagnostics（159381167244） | `S15.2` 在 `posted` 之後逾時，未完成拒讀步驟。接著收據檢查報 `'height'`，六案皆 BLOCKED | 1280、1440、1600 | 6 PASS（159370560274） | `revenue.mjs` 讀完 403 回應 |
+
+處理方式是正常合併 dev。未改 `ci.yml`、`tests/e2e` 或產品程式，也沒有略過案例、放寬斷言或延長逾時。這三項在新候選的結果以 PR #527 的新 CI 為準。
 
 ## 十案對照
 
@@ -150,5 +167,5 @@ DEV 至 DEV-3 只涵蓋退款送核與待核畫面，沒有逐案涵蓋 UC-16。
 - 對帳單內容直接登錄到替身。開戶、簽署與核定沿用 UX5-SUBSCRIPTION 的環境，其寫入點見[該文件 5.1](../ux5_subscription/ux5-subflow-behavior.md)。
 - **跨程序持久化未驗**，屬 UX5-LEDGER。財務資料目前只在記憶體，本文結果不能證明重啟後仍會占用金額或防止重複出款。
 - 退費公式與拒付政策尚未核定，測試金額都是合成值。
-- 未驗 PostgreSQL、瀏覽器畫面 S16.1 至 S16.3、真實金流與銀行回執。
+- 本卡未驗 PostgreSQL、瀏覽器畫面 S16.1 至 S16.3、真實金流與銀行回執。
 - 母卡 UX5-REFUND 的狀態、相依與外部驗收全部保留。
