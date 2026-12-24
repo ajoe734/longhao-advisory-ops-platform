@@ -423,6 +423,7 @@ jobs:
           import xml.etree.ElementTree as ET
 
           TARGETS = [
+              "tests/modules/agora_review/test_ux5_agora_review_host.py",
               "tests/modules/agora_review/test_ux5_postgres_recovery.py",
               "tests/modules/agora_review/test_ux5_review_postgres_store.py",
               "tests/modules/aml_cft/test_ux5_aml_migration.py",
@@ -440,6 +441,7 @@ jobs:
               "tests/modules/catalog/test_ux5_resume_readiness.py",
               "tests/modules/compliance/test_ux5_compliance_migration.py",
               "tests/modules/compliance/test_ux5_postgres_recovery.py",
+              "tests/modules/compliance/test_ux5_subflow_behavior.py",
               "tests/modules/compliance/test_ux5_usage_review.py",
               "tests/modules/compliance/test_ux5_usage_review_http.py",
               "tests/modules/compliance/test_ux5_usage_review_postgres.py",
