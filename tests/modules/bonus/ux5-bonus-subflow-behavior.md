@@ -16,14 +16,15 @@
 ## 版本與提交紀錄
 
 - 分支：`antigravity2/ux5-bonus-dev-7`
-- 工作樹：`/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/worktrees/auto/antigravity2-ux5-bonus-dev-7`
+- 工作樹：隔離工作樹（`.artifacts/worktrees/auto/antigravity2-ux5-bonus-dev-7`）
 - 開工基準：`origin/dev@b5437d06`（已驗證含 `62d4b0df29199c9bc867a5b5dc72876edc11c0fd`）
 - 執行期間 `origin/dev` 前進 2 筆至 `b799d46a`（`cbeb4d58` UX5-REFUND-DEV-4、`b799d46a` UX5-PROFILE-DEV-12），均未修改 M12／M14／M10／M11、共用契約或 `tests/modules/bonus/`，故不另合併。
 - 測試分段提交：
   - Stage 1（UC-15-D E02、E03）：`f4c01cea`
   - Stage 2（UC-15-D N01、E01）：`78acccc2`
   - Stage 3（UC-15-G N01、E01–E03）：`8931bb390e49e785e9c3ce42cbd07a4963896421`
-- 最終候選 SHA（含本說明文件）：提交完成後由 `git rev-parse HEAD` 與 `ai-status.sh progress` 記錄。因本環境無 GitHub 推送憑證，依任務指示只完成本機提交並保持工作樹乾淨，待 Supervisor 安排 `Claude2` 沿同一分支推送並改派獨立審查。
+- 完整測試實跑 SHA：`8931bb390e49e785e9c3ce42cbd07a4963896421`（`test_ux5_bonus_subflow_behavior.py` 之後未再變更；`c07ecaf249b7613a964de058a75746eaa9f09991` 與可攜路徑修正僅更新本說明文件，並已於最新 `HEAD` 重跑靜態與 PG16 登錄檢查）
+- 最終候選 SHA（含本說明文件）：以最新提交 `git rev-parse HEAD` 與 `ai-status` 紀錄為準。因本環境無 GitHub 推送憑證，依任務指示只完成本機提交並保持工作樹乾淨，待 Supervisor 安排 `Claude2` 沿同一分支推送並改派未參與實作與推送的獨立審查。
 
 ## 既有交付與測試盤點（UX5-BONUS-DEV 至 DEV-6）
 
@@ -69,7 +70,7 @@
 單項重現命令：
 
 ```bash
-PY=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
+PY="${VENV_PY:-.venv/bin/python}"
 PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -p no:cacheprovider --runxfail --tb=line \
   tests/modules/bonus/test_ux5_bonus_subflow_behavior.py -k <測試名稱>
 ```
@@ -91,7 +92,7 @@ PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -p no:cacheprovider --runxfail --tb
 
 ## 實跑紀錄與 CI 相容性
 
-Python 3.12.3、pytest 9.2.0。以下各命令皆於前景分段執行（`PY=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python`）。
+Python 3.12.3、pytest 9.2.0。以下各命令皆於前景分段執行（`PY="${VENV_PY:-.venv/bin/python}"`）。
 
 | 命令 | 退出碼 | 實測結果 |
 |---|---|---|
