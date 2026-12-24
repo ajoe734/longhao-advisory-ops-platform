@@ -671,3 +671,431 @@ def test_gap_g4_e02_data_gap_cannot_dispatch_owner_via_improvement_handoff(monke
         headers=auth("finance-operator"),
     )
     required(resp.status_code == 200, (resp.status_code, resp.json().get("code"), metric["gaps"]))
+
+
+# ---------------------------------------------------------------------------
+# N01 Steps 1-3: Full population cohort, itemized economics, drill-down
+# ---------------------------------------------------------------------------
+
+
+def _build_s01_six_outcome_cohort(monkeypatch):
+    """Create a synthetic S01 cohort covering success->refund, declined, unreachable, failed, uncontacted, contacted."""
+    from modules.crm.synthetic_sources import OFFERS
+    from modules.customer_identity_application.ports import VerifiedIdentity
+    from qa.test_ux_v4_crm import onboard_customer, seed_configuration
+
+    t_assign = utc_now() - timedelta(minutes=10)
+    t_mature = t_assign + timedelta(days=8)
+    t_refund = t_mature + timedelta(hours=1)
+    query_clock = t_refund + timedelta(minutes=5)
+
+    runtime, app, client, world, s = _make_runtime_and_seeder(monkeypatch, clock=lambda: query_clock)
+    m10 = world.service("M10", "service")
+    m10.source_inputs = SyntheticSourceInputs(world, t_assign)
+    m10._clock = lambda: t_assign
+
+    config = seed_configuration(s)
+    member = "member-a"
+    display = "合成漏斗會員"
+    proof = s.asset("synthetic identity proof for analytics cohort")
+    s.service("M01", "identity_provider").register(
+        proof.asset_id,
+        VerifiedIdentity(
+            "legendflow",
+            f"synthetic:{member}",
+            "https://legendflow.example.invalid",
+            "longhao-ops",
+            s.now,
+            s.now + timedelta(days=30),
+            "aal2",
+            display,
+            "member-a@example.invalid",
+            None,
+        )
+    )
+    customer = s.call(
+        "cms-operator",
+        "POST",
+        "/customers",
+        {
+            "external_system": "legendflow",
+            "verified_identity_proof_ref": proof.asset_id,
+            "display_name": display,
+        },
+    ).body["id"]
+    first_signal = sorted(
+        (sig for sig in m10.source_inputs.signal_records.values() if sig.source == "S01"),
+        key=lambda sig: sig.id,
+    )[0]
+    m10.source_inputs.signal_records[first_signal.id] = replace(first_signal, customer_id=customer)
+
+    decisions = generate(s, "S01").body["decisions"]
+    assert len(decisions) == 6
+    by_customer = {row["customer_id"]: row for row in decisions}
+    opp_success = by_customer[customer]
+    others = [row for row in decisions if row["customer_id"] != customer]
+    opp_declined, opp_unreachable, opp_app_failed, opp_uncontacted, opp_contacted = others
+
+    # Opp 0: full official onboarding + conversion claim + supervisor approval
+    m10._clock = lambda: utc_now()
+    seller = actor_for(s, opp_success)
+    path0 = case_path(opp_success)
+    opp0_url = path0.removesuffix("/source-case")
+    recommended = s.call(seller, "POST", path0, {"action": "recommend"}, etag=s.call(seller, "GET", path0).etag)
+    activity_at = utc_now()
+    activity = s.call(
+        seller,
+        "POST",
+        f"{opp0_url}/activities",
+        {
+            "activity_type": "meeting",
+            "occurred_at": iso(activity_at),
+            "activity_evidence_asset_id": s.asset("CRM cohort meeting").asset_id,
+            "customer_response_evidence_id": s.asset("CRM cohort reply").asset_id,
+            "needs_summary": "合成研究訂閱需求",
+            "next_action": "客戶自行申辦",
+            "next_action_due_at": iso(activity_at + timedelta(days=1)),
+            "outcome": "proposal_requested",
+        },
+        etag=recommended.etag,
+    )
+    s.now = utc_now()
+    converted = onboard_customer(s, config, member, display, "0900000601", annual_fee=OFFERS["online"].amount)
+    claim = s.call(
+        seller,
+        "POST",
+        f"{opp0_url}/conversion-claims",
+        {
+            "application_id": converted["application_id"],
+            "contract_id": converted["contract_service_id"],
+            "finance_transaction_ref": converted["payment_id"],
+            "sales_activity_ids": [activity.body["id"]],
+            "conversion_type": "new_subscription",
+            "claimed_salesperson_id": s.actor(seller),
+            "reason_code": "synthetic_converted",
+        },
+        etag=activity.etag,
+    )
+    approval = s.call(
+        "sales-supervisor",
+        "POST",
+        f"/crm/conversions/{claim.body['id']}/decision",
+        {
+            "decision": "approve",
+            "reason_code": "verified_fixed_offer",
+            "approved_salesperson_id": s.actor(seller),
+            "causality_evidence_asset_id": s.asset("CRM cohort causality").asset_id,
+        },
+        etag=claim.etag,
+    )
+    assert approval.body["state"] == "approved"
+
+    # Opp 1: declined (close_failed)
+    c1 = s.call(actor_for(s, opp_declined), "GET", case_path(opp_declined))
+    s.call(actor_for(s, opp_declined), "POST", case_path(opp_declined), {"action": "close_failed", "outcome": "declined"}, etag=c1.etag)
+
+    # Opp 2: unreachable (record_outcome)
+    c2 = s.call(actor_for(s, opp_unreachable), "GET", case_path(opp_unreachable))
+    s.call(
+        actor_for(s, opp_unreachable),
+        "POST",
+        case_path(opp_unreachable),
+        {"action": "record_outcome", "outcome": "unreachable", "next_step": "二次聯繫"},
+        etag=c2.etag,
+    )
+
+    # Opp 3: application_failed (close_failed / churn)
+    c3 = s.call(actor_for(s, opp_app_failed), "GET", case_path(opp_app_failed))
+    s.call(
+        actor_for(s, opp_app_failed),
+        "POST",
+        case_path(opp_app_failed),
+        {"action": "close_failed", "outcome": "application_failed"},
+        etag=c3.etag,
+    )
+
+    # Opp 4: untouched (uncontacted)
+    # Opp 5: contacted, no conversion
+    c5 = s.call(actor_for(s, opp_contacted), "GET", case_path(opp_contacted))
+    s.call(
+        actor_for(s, opp_contacted),
+        "POST",
+        case_path(opp_contacted),
+        {"action": "record_outcome", "outcome": "contacted", "next_step": "追蹤評估"},
+        etag=c5.etag,
+    )
+
+    # Reverse the approved conversion via official M10 consumer events after maturity
+    def consume_m10(name: str, aggregate: str, payload: dict, at: datetime) -> None:
+        path = REPO_ROOT / "events" / "examples" / f"{name}.v1.json"
+        envelope = json.loads(path.read_text(encoding="utf-8"))
+        envelope.update(
+            tenant_id=world.tenant_id,
+            event_id=str(uuid4()),
+            aggregate_id=aggregate,
+            correlation_id=str(uuid4()),
+            idempotency_key=str(uuid4()),
+            occurred_at=iso(at),
+            emitted_at=iso(at),
+            payload=payload,
+            payload_sha256=canonical_hash(payload),
+        )
+        assert world.modules["M10"].consumer.consume(envelope).status == "applied"
+
+    m10._clock = lambda: t_refund
+    consume_m10(
+        "contract.service_ended",
+        converted["contract_service_id"],
+        {
+            "contract_service_id": converted["contract_service_id"],
+            "contract_id": converted["contract_id"],
+            "customer_id": customer,
+            "ended_at": iso(t_refund - timedelta(minutes=5)),
+        },
+        t_refund - timedelta(minutes=5),
+    )
+    consume_m10(
+        "finance.refund_confirmed",
+        str(uuid4()),
+        {
+            "refund_id": str(uuid4()),
+            "contract_id": converted["contract_id"],
+            "original_payment_id": converted["payment_id"],
+            "allocation_snapshot_id": str(uuid4()),
+            "confirmed_at": iso(t_refund),
+        },
+        t_refund,
+    )
+
+    assign_day = t_assign.astimezone(TAIPEI).date()
+    period = {
+        "period_start": assign_day.isoformat(),
+        "period_end": (assign_day + timedelta(days=1)).isoformat(),
+        "mode": "module_data",
+    }
+    return {
+        "runtime": runtime,
+        "app": app,
+        "client": client,
+        "world": world,
+        "seeder": s,
+        "decisions": decisions,
+        "opp_ids": {row["opportunity_id"] for row in decisions},
+        "period": period,
+        "t_assign": t_assign,
+        "t_mature": t_mature,
+        "t_refund": t_refund,
+        "query_clock": query_clock,
+    }
+
+
+def test_n01_step1_full_population_keeps_success_refused_uncontacted_unreachable_churn_and_refund_in_denominator(
+    monkeypatch,
+):
+    """UC-21-H N01 step 1: all 6 outcomes remain in the mature cohort denominator after refund reversal."""
+    ctx = _build_s01_six_outcome_cohort(monkeypatch)
+    client, period = ctx["client"], ctx["period"]
+    as_of = iso(ctx["query_clock"])
+
+    overview = read(client, "/metrics", "sales-supervisor", **period, as_of=as_of)
+    metric = index(overview)["rule_conversion_rate"]
+    assert metric["source_version"] == "m10-source-generation-v1"
+    group, = metric["groups"]
+    assert group["key"].startswith("S01／")
+    assert (group["state"], group["observations"], group["pending"], group["denominator"], group["numerator"]) == (
+        "complete",
+        6,
+        0,
+        "6",
+        "0",
+    )
+
+    detail = read(
+        client,
+        "/metrics/rule_conversion_rate/records",
+        "sales-supervisor",
+        **period,
+        as_of=as_of,
+        group=group["key"],
+    )
+    assert detail["period"] == overview["period"]
+    assert detail["source_version"] == metric["source_version"]
+    assert detail["total"] == 6
+    assert {row["id"] for row in detail["records"]} == ctx["opp_ids"]
+    assert all(row["denominator"] == "1" for row in detail["records"])
+    assert all(
+        {ref["resource"] for ref in row["sources"]} >= {"source_generation", "source_assignment"}
+        for row in detail["records"]
+    )
+
+    # Authorization boundaries on step 1 / step 3
+    marketing_overview = read(client, "/metrics", "marketing", **period, as_of=as_of)
+    assert index(marketing_overview)["rule_conversion_rate"]["can_drill"] is False
+    assert (
+        client.get(f"{PATH}/metrics/rule_conversion_rate/records", params={**period, "as_of": as_of}, headers=auth("marketing")).status_code
+        == 403
+    )
+    assert client.get(f"{PATH}/metrics", params=period, headers=auth("member-a")).status_code == 403
+    assert client.get(f"{PATH}/metrics", params=period).status_code == 401
+    assert (
+        client.get(f"{PATH}/metrics", params=period, headers={**auth("sales-supervisor"), "X-Tenant-Id": str(uuid4())}).status_code
+        == 400
+    )
+
+
+@product_gap("G5", "GET /api/v1/analytics/metrics ignores pre-query source/service/rule_version filters")
+def test_gap_g5_n01_step1_metrics_endpoint_ignores_pre_query_source_service_rule_filters(monkeypatch):
+    """UC-21-H N01 step 1: metrics query must honor source/service/rule_version filter parameters."""
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=TAIPEI)
+    query_clock = t0 + timedelta(days=15)
+    _runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch, clock=lambda: query_clock)
+    m10 = world.service("M10", "service")
+    m10.source_inputs = SyntheticSourceInputs(world, t0)
+    m10._clock = lambda: t0
+    generate(s, "S01")
+    generate(s, "S02")
+
+    overview = read(
+        client,
+        "/metrics",
+        "sales-supervisor",
+        period_start="2026-12-01",
+        period_end="2027-01-01",
+        mode="module_data",
+        source="S01",
+        service="online_model",
+        rule_version="S01@1.1",
+    )
+    groups = [g["key"] for g in index(overview)["rule_conversion_rate"]["groups"]]
+    assert len(groups) >= 2
+    required(all(key.startswith("S01") for key in groups), groups)
+
+
+@product_gap("G6", "AnalyticsGroup and records collapse declined/uncontacted/unreachable/churn/refund into one state")
+def test_gap_g6_n01_step1_full_list_does_not_classify_declined_uncontacted_full_price_churn(monkeypatch):
+    """UC-21-H N01 step 1: full population must distinguish success, declined, uncontacted, full-price renewal and churn."""
+    ctx = _build_s01_six_outcome_cohort(monkeypatch)
+    client, period = ctx["client"], ctx["period"]
+    as_of = iso(ctx["query_clock"])
+    group = index(read(client, "/metrics", "sales-supervisor", **period, as_of=as_of))["rule_conversion_rate"]["groups"][0]
+    detail = read(
+        client,
+        "/metrics/rule_conversion_rate/records",
+        "sales-supervisor",
+        **period,
+        as_of=as_of,
+        group=group["key"],
+    )
+    record_keys = sorted(detail["records"][0].keys())
+    group_keys = sorted(group.keys())
+    distinct_states = sorted({(r["numerator"], r["denominator"], r["state"]) for r in detail["records"]})
+    has_outcome_field = any(
+        tok in key
+        for key in (*record_keys, *group_keys)
+        for tok in ("outcome", "category", "declined", "uncontacted", "churn", "refund", "breakdown")
+    )
+    required(has_outcome_field, {"group_keys": group_keys, "record_keys": record_keys, "distinct_states": distinct_states})
+
+
+@product_gap("G7", "ModuleFacts._assigned checks current decision_status instead of historical snapshot before refund")
+def test_gap_g7_n01_step1_assigned_cohort_historical_snapshot_loses_pre_refund_approval(monkeypatch):
+    """UC-21-H N01 step 1: querying before refund reversal must still show the approved conversion."""
+    ctx = _build_s01_six_outcome_cohort(monkeypatch)
+    client, period = ctx["client"], ctx["period"]
+    before_refund = read(client, "/metrics", "sales-supervisor", **period, as_of=iso(ctx["t_mature"]))
+    group, = index(before_refund)["rule_conversion_rate"]["groups"]
+    required(group["numerator"] == "1", (group["numerator"], group["denominator"], group["state"]))
+
+
+def test_n01_step2_and_step3_drill_down_cross_checks_cases_costs_and_isolation(monkeypatch):
+    """UC-21-H N01 steps 2-3: cross-role drill-down separates cases, diagnostic fulfillment, and finance without writes."""
+    runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch)
+    posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+    _seed_three_chain_postings(s, world, posted_at, include_refund=True)
+    m10 = world.service("M10", "service")
+    m10.source_inputs = SyntheticSourceInputs(world, posted_at)
+    m10._clock = lambda: posted_at
+    generate(s, "S01")
+
+    today = utc_now().astimezone(TAIPEI).date()
+    live_q = {
+        "period_start": (today - timedelta(days=2)).isoformat(),
+        "period_end": (today + timedelta(days=2)).isoformat(),
+        "mode": "module_data",
+    }
+
+    def snapshot_stores():
+        return (
+            deepcopy(runtime.store.audits()),
+            deepcopy(runtime.store.outbox()),
+            {key: world.modules[key].repository.read(deepcopy) for key in ("M10", "M13", "M14")},
+        )
+
+    before = snapshot_stores()
+
+    # Finance sees itemized flows & gaps, cannot drill CRM rule records
+    econ = read(client, "/service-economics", "finance-operator", **live_q)
+    assert econ["consolidated"]["receivable"] is not None
+    assert econ["consolidated"]["collected"] == "109200"
+    assert econ["consolidated"]["recognized"] == "104000"
+    assert econ["consolidated"]["refunded"] == "100"
+    assert econ["state"] == "unavailable" and econ["contribution"] is None and econ["gaps"]
+    assert client.get(f"{PATH}/metrics/rule_conversion_rate/records", params=live_q, headers=auth("finance-operator")).status_code == 403
+
+    # Service supervisor sees cost gap without economics access
+    svc_overview = read(client, "/metrics", "service-supervisor", **live_q, as_of=econ["period"]["as_of"])
+    svc_metric = index(svc_overview)["service_cost_per_customer"]
+    assert svc_metric["state"] == "unavailable" and svc_metric["gaps"]
+    assert client.get(f"{PATH}/service-economics", params=live_q, headers=auth("service-supervisor")).status_code == 403
+
+    # Sales supervisor drills into cohort cases matching summary envelope and source version
+    sales_overview = read(client, "/metrics", "sales-supervisor", **live_q, as_of=econ["period"]["as_of"])
+    sales_metric = index(sales_overview)["rule_conversion_rate"]
+    s01_group = sales_metric["groups"][0]
+    drill = read(
+        client,
+        "/metrics/rule_conversion_rate/records",
+        "sales-supervisor",
+        **live_q,
+        as_of=econ["period"]["as_of"],
+        group=s01_group["key"],
+    )
+    assert drill["period"] == sales_overview["period"] == econ["period"]
+    assert drill["metric_version"] == sales_overview["metric_version"] == econ["metric_version"]
+    assert drill["source_version"] == sales_metric["source_version"]
+    assert drill["total"] == 6
+
+    # All reads/drills produce zero writes
+    assert snapshot_stores() == before
+
+
+@product_gap("G8", "AnalyticsEconomics does not separate direct_cost from shared_allocation")
+def test_gap_g8_n01_step2_economics_does_not_separate_direct_cost_from_shared_allocation(monkeypatch):
+    """UC-21-H N01 step 2: economics must separate direct fulfillment costs from shared allocations."""
+    _runtime, _app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
+    econ = read(client, "/service-economics", "finance-operator", **QUERY)
+    top_keys = sorted(econ.keys())
+    chain_keys = sorted(econ["chains"][0].keys())
+    has_split = any(
+        any(tok in key for tok in ("direct_cost", "shared_cost", "shared_allocation", "indirect_cost"))
+        for key in (*top_keys, *chain_keys)
+    )
+    required(has_split, {"top_keys": top_keys, "chain_keys": chain_keys})
+
+
+@product_gap("G9", "ModuleFacts._assigned omits opportunity case link and demand/owner context in drill sources")
+def test_gap_g9_n01_step3_assigned_drill_records_omit_case_link_and_demand_context(monkeypatch):
+    """UC-21-H N01 step 3: assigned cohort drill records must link back to concrete cases and demand context."""
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=TAIPEI)
+    query_clock = t0 + timedelta(days=15)
+    _runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch, clock=lambda: query_clock)
+    m10 = world.service("M10", "service")
+    m10.source_inputs = SyntheticSourceInputs(world, t0)
+    m10._clock = lambda: t0
+    generate(s, "S01")
+
+    period = {"period_start": "2026-12-01", "period_end": "2027-01-01", "mode": "module_data"}
+    drill = read(client, "/metrics/rule_conversion_rate/records", "sales-supervisor", **period)
+    links = [ref.get("link") for row in drill["records"] for ref in row["sources"]]
+    source_resources = sorted({ref["resource"] for row in drill["records"] for ref in row["sources"]})
+    required(any(links), {"links": links, "source_resources": source_resources})
