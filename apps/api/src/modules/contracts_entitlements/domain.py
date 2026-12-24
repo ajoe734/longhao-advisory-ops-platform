@@ -331,10 +331,18 @@ class Contract:
     effective_at: datetime | None = None
     terminated_at: datetime | None = None
     obligations_ended_at: datetime | None = None
+    # A registered termination lands only once termination_effective_at arrives.
+    termination_requested_at: datetime | None = None
+    termination_effective_at: datetime | None = None
+    termination_reason_code: str | None = None
+    termination_refund_evaluation: bool = False
     preceding_contract_id: str | None = None
     service_selections: list[dict[str, Any]] = field(default_factory=list)
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+
+    def termination_due(self, now: datetime) -> bool:
+        return self.termination_effective_at is not None and self.termination_effective_at <= now
 
     def to_api(self, allowed_actions: list[str], *, customer_signed_at: datetime, company_accepted_at: datetime) -> dict[str, Any]:
         starts = min((row["starts_at"] for row in self.terms_snapshot.get("service_windows", [])), default=None)
@@ -356,6 +364,8 @@ class Contract:
             "service_starts_at": starts,
             "service_ends_at": ends,
             "terminated_at": wire_time(self.terminated_at) if self.terminated_at else None,
+            "termination_requested_at": wire_time(self.termination_requested_at) if self.termination_requested_at else None,
+            "termination_effective_at": wire_time(self.termination_effective_at) if self.termination_effective_at else None,
             "service_selections": self.service_selections,
             "preceding_contract_id": self.preceding_contract_id,
         }

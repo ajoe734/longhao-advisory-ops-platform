@@ -56,6 +56,15 @@ class PaymentPort(Protocol):
 
     def condition_ref(self, tenant_id: str, application_id: str) -> str | None: ...
 
+    def period_ref(self, tenant_id: str, contract_service_id: str) -> str | None:
+        """Confirmed payment for one renewed period; the first period uses ``condition_ref``."""
+
+    def received_refs(self, tenant_id: str, application_id: str) -> tuple[str, ...]:
+        """Every confirmed payment that names this application, whether or not it meets a contract condition."""
+
+    def required(self, tenant_id: str, payment_condition_version: str) -> bool:
+        """Whether the approved condition makes payment a precondition. Unknown versions must return True."""
+
 
 class EvidencePort(Protocol):
     is_fake: bool
@@ -76,6 +85,9 @@ class SignatureProviderPort(Protocol):
     is_fake: bool
 
     def create_session(self, tenant_id: str, application_id: str, package_version_id: str) -> SignatureSessionDraft: ...
+
+    def lookup(self, provider_session_ref: str) -> str | None:
+        """Provider's own state for a session: pending, signed, failed or expired. None means no answer."""
 
 
 class WebhookVerifierPort(Protocol):
@@ -190,6 +202,30 @@ class FakePaymentDirectory:
 
     def __init__(self) -> None:
         self._conditions: dict[tuple[str, str], str] = {}
+        self._periods: dict[tuple[str, str], str] = {}
+        self._received: dict[tuple[str, str], tuple[str, ...]] = {}
+        # Synthetic condition versions without a payment precondition. Formal contract policies remain TBD.
+        self.not_required: set[tuple[str, str]] = set()
+
+    def record_received(self, tenant_id: str, application_id: str, payment_id: str) -> None:
+        refs = self._received.get((tenant_id, application_id), ())
+        if payment_id not in refs:
+            self._received[(tenant_id, application_id)] = (*refs, payment_id)
+
+    def received_refs(self, tenant_id: str, application_id: str) -> tuple[str, ...]:
+        return self._received.get((tenant_id, application_id), ())
+
+    def set_period(self, tenant_id: str, contract_service_id: str, payment_id: str) -> None:
+        self._periods[(tenant_id, contract_service_id)] = payment_id
+
+    def period_ref(self, tenant_id: str, contract_service_id: str) -> str | None:
+        return self._periods.get((tenant_id, contract_service_id))
+
+    def clear_periods(self, tenant_id: str, payment_id: str) -> None:
+        self._periods = {key: ref for key, ref in self._periods.items() if key[0] != tenant_id or ref != payment_id}
+
+    def required(self, tenant_id: str, payment_condition_version: str) -> bool:
+        return (tenant_id, payment_condition_version) not in self.not_required
 
     def set_condition(self, tenant_id: str, application_id: str, condition_ref: str) -> None:
         self._conditions[(tenant_id, application_id)] = condition_ref
@@ -203,11 +239,22 @@ class FakeSignatureProvider:
 
     def __init__(self) -> None:
         self.sessions: dict[str, tuple[str, str, str]] = {}
+        self.expires: dict[str, datetime] = {}
+        self.results: dict[str, str | None] = {}
 
     def create_session(self, tenant_id: str, application_id: str, package_version_id: str) -> SignatureSessionDraft:
         ref = f"synthetic-session-{new_id()}"
         self.sessions[ref] = (tenant_id, application_id, package_version_id)
-        return SignatureSessionDraft(ref, f"https://signing.example.invalid/sessions/{ref}", utc_now() + timedelta(hours=1))
+        self.expires[ref] = utc_now() + timedelta(hours=1)
+        return SignatureSessionDraft(ref, f"https://signing.example.invalid/sessions/{ref}", self.expires[ref])
+
+    def lookup(self, provider_session_ref: str) -> str | None:
+        if provider_session_ref in self.results:
+            return self.results[provider_session_ref]
+        expires_at = self.expires.get(provider_session_ref)
+        if expires_at is None:
+            return None
+        return "expired" if expires_at <= utc_now() else "pending"
 
 
 class FakeWebhookVerifier:

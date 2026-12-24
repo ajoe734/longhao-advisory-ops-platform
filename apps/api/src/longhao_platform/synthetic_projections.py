@@ -244,7 +244,13 @@ def project_payment_condition(world: SyntheticWorld, envelope: dict[str, Any]) -
     payload = envelope["payload"]
     payments = world.service("M02", "payments")
     if payments is not None and payload.get("application_id"):
+        payments.record_received(world.tenant_id, payload["application_id"], payload["payment_id"])
         subscriptions = world.service("M02", "subscriptions")
+        renewed = subscriptions.renewed_periods_paid(world.tenant_id, payload["application_id"], payload["payment_id"]) if subscriptions else ()
+        for contract_service_id in renewed:
+            payments.set_period(world.tenant_id, contract_service_id, payload["payment_id"])
+        if renewed:
+            return
         if subscriptions is None or subscriptions.matches_payment(world.tenant_id, payload["application_id"], payload["payment_id"]):
             payments.set_condition(world.tenant_id, payload["application_id"], payload["payment_id"])
 
@@ -287,6 +293,8 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
     if (payment is not None and payment.application_id
             and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id):
         payments.set_condition(world.tenant_id, payment.application_id, None)
+    if payment is not None:
+        payments.clear_periods(world.tenant_id, payment.id)
 
 
 # ------------------------------------------------- research -> publication

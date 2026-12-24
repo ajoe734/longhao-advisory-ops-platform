@@ -75,6 +75,8 @@ def register(runtime: Any) -> None:
     applications = FakeApplicationSource()
     gates = FakeGateDirectory()
     payments = FakePaymentDirectory()
+    if world_for(runtime) is not None:
+        payments.not_required.add((world_for(runtime).tenant_id, "payment-not-required-v1"))
     evidence = FakeEvidenceStore()
     webhook = FakeWebhookVerifier()
     service = ContractsEntitlementsService(
@@ -108,8 +110,10 @@ def register(runtime: Any) -> None:
             member_portfolio_binding=MemberPortfolioBindingReader(member_portfolios.lookup_binding),
             member_portfolio_inputs=member_inputs,
         )
-        from workers.tasks.contracts_entitlements.tasks import DueStartWorker, EntitlementRecheckWorker
+        from workers.tasks.contracts_entitlements.tasks import DueStartWorker, DueTerminationWorker, EntitlementRecheckWorker
 
+        due_termination = DueTerminationWorker(repository, service)
+        world.add_worker("M02.due_termination", due_termination.run_once)
         recheck = EntitlementRecheckWorker(repository, service)
         world.add_worker("M02.entitlement_recheck", lambda: recheck.run_once("dev-world"))
         due_start = DueStartWorker(repository, service)

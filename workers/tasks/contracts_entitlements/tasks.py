@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Protocol
 
+from modules.compliance.gate import SERVICE_ACTIVATION
 from modules.contracts_entitlements.domain import ActorContext, ConflictError, Job, utc_now
 from modules.contracts_entitlements.repository import InMemoryRepository, StoreState
 from modules.contracts_entitlements.service import ContractsEntitlementsService
@@ -248,6 +249,8 @@ class EntitlementRecheckWorker:
                     application_id = job.payload["application_id"]
                     contract_id = self.repository.read(lambda state: state.contract_by_application.get((job.tenant_id, application_id)))
                 if contract_id is None:
+                    if job.kind == "payment_confirmed_recheck":
+                        self.service.review_late_payment(job.tenant_id, application_id)
                     runner.complete(job.tenant_id, job.id, worker_id)
                     processed += 1
                     continue
@@ -292,12 +295,13 @@ class EntitlementRecheckWorker:
 
 
 class DueStartWorker:
-    """Re-evaluates a paid contract once its agreed service start arrives.
+    """Re-evaluates a period once its agreed start arrives and its payment condition is met.
 
     ``evaluate_entitlements`` reads every gate again at that moment, so a
     condition that lapsed while waiting suspends the entitlement instead of
-    activating it. Renewed periods are left out: their own payment condition is
-    not defined yet, and the original payment must not activate them.
+    activating it. A renewed period needs its own payment. Contracts whose
+    approved condition does not ask for payment have no payment event, so their
+    new periods are picked up here as well.
     """
 
     def __init__(self, repository: InMemoryRepository, service: ContractsEntitlementsService) -> None:
@@ -310,10 +314,14 @@ class DueStartWorker:
         def due(state: StoreState) -> dict[tuple[str, str], tuple[Any, Any]]:
             rows = {}
             for (tenant_id, _), entitlement in state.entitlements.items():
+                if entitlement.status not in {"locked", "eligible"}:
+                    continue
                 period = state.contract_services[(tenant_id, entitlement.contract_service_id)]
-                if (entitlement.status == "eligible" and period.predecessor_service_id is None
-                        and period.starts_at <= now < period.ends_at):
-                    contract = state.contracts[(tenant_id, entitlement.contract_id)]
+                contract = state.contracts[(tenant_id, entitlement.contract_id)]
+                started = period.starts_at <= now < period.ends_at
+                paid = self.service.payment_ref(state, contract, period)
+                waiting = entitlement.status == "locked" and paid is not None and paid.startswith("not-required:")
+                if paid is not None and (started or waiting):
                     rows.setdefault((tenant_id, contract.id), (contract, entitlement))
             return rows
 
@@ -321,8 +329,8 @@ class DueStartWorker:
         for (tenant_id, contract_id), (contract, entitlement) in self.repository.read(due).items():
             if processed + retried >= limit:
                 break
-            if self.service.payments.condition_ref(tenant_id, contract.application_id) is None:
-                continue  # The payment confirmation has its own recheck.
+            if not self.service._capabilities_available(tenant_id, (entitlement.feature_code,), SERVICE_ACTIVATION):
+                continue  # Evaluating now would only record another refusal; wait for the company approval.
             try:
                 self.service.evaluate_entitlements(
                     _entitlement_service_identity(tenant_id), contract_id,
@@ -333,4 +341,29 @@ class DueStartWorker:
                 processed += 1
             except Exception:
                 retried += 1  # Still eligible, so the next run picks it up again.
+        return WorkerResult(processed, retried, 0)
+
+
+class DueTerminationWorker:
+    """Ends a contract once its registered termination date arrives, whatever the refund state is."""
+
+    def __init__(self, repository: InMemoryRepository, service: ContractsEntitlementsService) -> None:
+        self.repository = repository
+        self.service = service
+
+    def run_once(self, limit: int = 20) -> WorkerResult:
+        now = self.service._clock()
+        due = self.repository.read(lambda state: [
+            row for row in state.contracts.values() if row.status != "terminated" and row.termination_due(now)
+        ])[:limit]
+        processed = retried = 0
+        for contract in due:
+            try:
+                self.service.complete_due_termination(
+                    _entitlement_service_identity(contract.tenant_id), contract.id,
+                    expected_version=contract.version, idempotency_key=f"worker-due-termination:{contract.id}",
+                )
+                processed += 1
+            except Exception:
+                retried += 1  # Still registered, so the next run picks it up again.
         return WorkerResult(processed, retried, 0)

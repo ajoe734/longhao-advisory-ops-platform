@@ -26,6 +26,7 @@ op('M02','post','/contract-packages','create_contract_package','PackageCreate','
 op('M02','post','/contract-packages/{package_version_id}/approval','approve_contract_package','Decision','ContractPackage','核准可供簽署的固定文件包','compliance_reviewer',cas=True)
 op('M02','get','/contract-packages/{package_version_id}','get_contract_package',None,'ContractPackage','取得指定契約文件與版本','contract_operator','customer')
 op('M02','post','/applications/{application_id}/customer-signature','create_customer_signature','CustomerSignatureRequest','SignatureSession','客戶先簽署申辦／契約文件包','contract_operator','customer',202,True)
+op('M02','get','/applications/{application_id}/customer-signature','get_customer_signature',None,'CustomerSignatureStatus','查詢原簽署事件與結果，不建立新的簽署','contract_operator,company_acceptor','customer',etag=False)
 op('M02','post','/webhooks/customer-signatures','receive_customer_signature','CustomerSignatureCallback','CallbackReceipt','驗證客戶簽署完成回呼','signature_adapter','integration',202)
 op('M02','post','/applications/{application_id}/company-acceptance','decide_company_acceptance','CompanyAcceptanceRequest','CompanyAcceptance','KYC、適合度與 AML clearance 完成後記錄公司承諾','company_acceptor',cas=True)
 op('M02','get','/contracts/{contract_id}','get_contract',None,'Contract','查看契約成立、生效與服務期間','contract_operator','customer')
@@ -239,11 +240,12 @@ add('PackageCreate',{'package_code':string(maxlen=80),'version_label':string(max
 resource('ContractPackage',{'package_code':string(maxlen=80),'version_label':string(maxlen=40),'documents':arr(ref('DocumentRef'),1,20),'state':enum('draft','approved','retired'),'approved_by':nullable(U),'effective_from':T,'acceptance_terms_version':string(maxlen=80)})
 add('CustomerSignatureRequest',{'package_version_id':U,'package_sha256':SHA,'electronic_signing_consent_id':U,'return_route':enum('application_progress','member_contracts')})
 resource('SignatureSession',{'purpose':enum('customer_application','analyst_report'),'subject_id':U,'provider_session_ref':string(maxlen=160),'redirect_url':{'type':'string','format':'uri','pattern':'^https://'},'expires_at':T,'status':enum('pending','verified','failed','expired')})
+add('CustomerSignatureStatus',{'application_id':U,'state':enum('not_started','pending','unknown','verified','failed','expired'),'session':nullable(ref('SignatureSession')),'provider_state':nullable(enum('pending','signed','failed','expired')),'checked_at':T})
 add('CustomerSignatureCallback',{'event_id':U,'provider_session_ref':string(maxlen=160),'application_id':U,'package_version_id':U,'document_sha256':SHA,'signed_asset_id':U,'signed_file_sha256':SHA,'provider_signed_at':T,'verification_evidence_asset_id':U,'result':enum('signed','failed','expired')})
 add('CompanyAcceptanceRequest',{'decision':enum('accept','reject','request_changes'),'kyc_submission_id':U,'suitability_assessment_id':U,'business_clearance_id':U,'package_version_id':U,'customer_signature_id':U,'intended_effective_at':T,'reason_code':string(maxlen=80),'company_signature_evidence_asset_id':nullable(U),'payment_condition_version':string(maxlen=80)},['decision','kyc_submission_id','suitability_assessment_id','business_clearance_id','package_version_id','customer_signature_id','reason_code','payment_condition_version'])
 resource('CompanyAcceptance',{'application_id':U,'decision':enum('accept','reject','request_changes'),'actor_id':U,'decided_at':T,'decision_evidence_ids':arr(U,1,30),'intended_effective_at':nullable(T),'contract_id':nullable(U)})
-resource('Contract',{'customer_id':U,'application_id':U,'package_version_id':U,'state':enum('pending_company_acceptance','accepted','effective','suspended','expired','terminated'),'customer_signed_at':T,'company_accepted_at':nullable(T),'effective_at':nullable(T),'service_starts_at':nullable(T),'service_ends_at':nullable(T),'terminated_at':nullable(T),'service_selections':arr(ref('ServiceSelection'),1,10),'preceding_contract_id':nullable(U)})
-add('AmendmentRequest',{'amendment_type':enum('upgrade','renewal','scope_change'),'new_package_version_id':U,'service_selections':arr(ref('ServiceSelection'),1,10),'effective_at':T,'opportunity_id':nullable(U)},['amendment_type','new_package_version_id','service_selections','effective_at'])
+resource('Contract',{'customer_id':U,'application_id':U,'package_version_id':U,'state':enum('pending_company_acceptance','accepted','effective','suspended','expired','terminated'),'customer_signed_at':T,'company_accepted_at':nullable(T),'effective_at':nullable(T),'service_starts_at':nullable(T),'service_ends_at':nullable(T),'terminated_at':nullable(T),'termination_requested_at':nullable(T),'termination_effective_at':nullable(T),'service_selections':arr(ref('ServiceSelection'),1,10),'preceding_contract_id':nullable(U)})
+add('AmendmentRequest',{'amendment_type':enum('upgrade','renewal','scope_change'),'new_package_version_id':U,'service_selections':arr(ref('ServiceSelection'),1,10),'effective_at':T,'opportunity_id':nullable(U),'customer_consent_evidence_id':U},['amendment_type','new_package_version_id','service_selections','effective_at'])
 add('TerminationRequest',{'requested_at':T,'effective_at':T,'reason_code':string(maxlen=80),'customer_request_evidence_id':U,'refund_evaluation_required':B})
 resource('Entitlement',{'customer_id':U,'contract_id':U,'service_code':string(maxlen=80),'state':enum('locked','eligible','active','suspended','expired','revoked'),'valid_from':T,'valid_until':T,'last_decision_id':U,'restriction_codes':arr(string(maxlen=80),0,20)})
 add('EntitlementEvaluationRequest',{'cause_event_id':U,'policy_version':string(maxlen=80),'evaluation_at':T},['cause_event_id','policy_version'])
@@ -625,9 +627,11 @@ op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePa
 op('M02','get','/subscriptions/plans','list_subscription_plans',None,'SubscriptionPlans','列出固定服務方案、契約包及對客核定狀態','contract_operator,company_acceptor,cms_operator,sales','customer',etag=False)
 op('M02','post','/subscriptions/applications','create_subscription_application','SubscriptionApplicationCreate','SubscriptionProgress','由會員本人依固定方案或匹配交接建立 M01 申辦','member','customer',201,etag=False)
 op('M02','get','/subscriptions/applications/{application_id}','get_subscription_progress',None,'SubscriptionProgress','查客簽、業務檢核、公司承接、生效、收款、權益及合成回執','contract_operator,company_acceptor,cms_operator','customer',etag=False)
+op('M02','post','/subscriptions/applications/{application_id}/activation-sync/retry','retry_subscription_activation','SubscriptionActivationRetry','SubscriptionProgress','來源確認未執行且權益仍有效時，以原開通事件重送一次','contract_operator',status=202,etag=False)
 subscription_plan = enum('model_signal','standard_member','dedicated_member')
 subscription_check = enum('pending','passed','failed')
 add('SubscriptionApplicationCreate',{'plan_id':subscription_plan,'handoff_id':nullable(U),'preceding_contract_id':nullable(U)},['plan_id'])
+add('SubscriptionActivationRetry',{'reason_code':string(maxlen=80)})
 add('SubscriptionPlan',{'plan_id':subscription_plan,'title':nullable(string(maxlen=120)),'service_scope':nullable(string(maxlen=300)),
     'fixed_price':nullable(ref('Money')),'billing_interval':nullable(enum('month','year','one_time')),'capacity':nullable(POS),'package_version_id':nullable(U),
     'shared_model_ref':nullable(string(maxlen=160)),'policy_status':enum('TBD'),'pricing_mode':enum('fixed'),'simulation':B,
@@ -639,15 +643,16 @@ add('SubscriptionProgress',{
     'application_id':U,'state':string(maxlen=80),'application_version':POS,'plan_id':subscription_plan,'policy_status':enum('TBD'),
     'package_version_id':U,'package_sha256':nullable(SHA),'fixed_total':nullable(ref('Money')),'portfolios':arr(ref('SubscriptionSelectedPortfolio'),0,10),
     'shared_model_ref':nullable(string(maxlen=160)),'preceding_contract_id':nullable(U),'handoff_id':nullable(U),'evaluation_version':nullable(POS),
-    'customer_signature':obj({'state':enum('pending','verified'),'id':nullable(U),'at':nullable(T)}),
+    'customer_signature':obj({'state':enum('pending','unknown','verified','failed','expired'),'id':nullable(U),'at':nullable(T)}),
     'checks':obj({'kyc':subscription_check,'suitability':subscription_check,'business_clearance':subscription_check}),
     'company_acceptance':enum('pending','changes_requested','accepted','rejected'),'contract_id':nullable(U),
-    'contract_state':nullable(string(maxlen=80)),'effective_at':nullable(T),
-    'payment':obj({'state':enum('pending','confirmed'),'id':nullable(U)}),
+    'contract_state':nullable(string(maxlen=80)),'effective_at':nullable(T),'termination_effective_at':nullable(T),
+    'payment':obj({'state':enum('pending','received','confirmed','not_required','refund_review','refunded'),'id':nullable(U)}),
+    'refund':nullable(obj({'state':enum('review_pending','approval_pending','approved','submitted','reconciliation_required','confirmed','accounting_adjusted','failed','rejected'),'id':nullable(U),'confirmed_at':nullable(T)})),
     'entitlement':obj({'state':enum('locked','eligible','active','suspended','expired','revoked','closed'),'active_ids':arr(U,0,10)}),
     'legendflow':obj({'state':enum('pending','unknown','acknowledged','stopped'),'receipt':nullable(ref('SubscriptionLegendFlowReceipt')),
         'event_ref':nullable(string(maxlen=128)),'submitted_at':nullable(T),'last_checked_at':nullable(T),'next_check_at':nullable(T),
-        'escalation_required_at':nullable(T),'backfilled_at':nullable(T)},['state','receipt'],
+        'escalation_required_at':nullable(T),'backfilled_at':nullable(T),'retried_at':nullable(T)},['state','receipt'],
         '原開通事件識別、查詢計畫、升級與回補時點只回給內部人員；查詢間隔正式值 TBD。'),
     'can_withdraw':B,
 })

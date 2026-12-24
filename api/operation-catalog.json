@@ -308,6 +308,23 @@
   },
   {
     "module": "M02",
+    "method": "get",
+    "path": "/applications/{application_id}/customer-signature",
+    "operation_id": "get_customer_signature",
+    "request": null,
+    "response": "CustomerSignatureStatus",
+    "summary": "查詢原簽署事件與結果，不建立新的簽署",
+    "roles": [
+      "contract_operator",
+      "company_acceptor"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
     "method": "post",
     "path": "/webhooks/customer-signatures",
     "operation_id": "receive_customer_signature",
@@ -3274,6 +3291,22 @@
     ],
     "auth": "customer",
     "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/subscriptions/applications/{application_id}/activation-sync/retry",
+    "operation_id": "retry_subscription_activation",
+    "request": "SubscriptionActivationRetry",
+    "response": "SubscriptionProgress",
+    "summary": "來源確認未執行且權益仍有效時，以原開通事件重送一次",
+    "roles": [
+      "contract_operator"
+    ],
+    "auth": "staff",
+    "status": 202,
     "compare_and_set": false,
     "emits": null
   },

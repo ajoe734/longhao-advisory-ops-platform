@@ -7,10 +7,10 @@ from uuid import UUID
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from longhao_platform.types import PlatformError, Request as PrincipalRequest
-from modules.contracts_entitlements.domain import DomainError as M02Error
+from modules.contracts_entitlements.domain import ActorContext, DomainError as M02Error
 from modules.customer_identity_application.domain import DomainError as M01Error
 
 from .service import Subscriptions, SyntheticLegendFlow
@@ -21,6 +21,20 @@ class SubscriptionCreate(BaseModel):
     plan_id: Literal["model_signal", "standard_member", "dedicated_member"]
     handoff_id: UUID | None = None
     preceding_contract_id: UUID | None = None
+
+
+class ActivationRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason_code: str = Field(min_length=1, max_length=80)
+
+
+def idempotency_key(request: Request) -> str:
+    key = request.headers.get("Idempotency-Key")
+    if not key:
+        raise PlatformError(428, "idempotency_key_required", "此操作需要重送識別碼。")
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", key):
+        raise PlatformError(422, "invalid_idempotency_key", "重送識別碼格式不正確。")
+    return key
 
 
 def install(runtime, world) -> APIRouter:
@@ -58,11 +72,7 @@ def install(runtime, world) -> APIRouter:
     @router.post("/subscriptions/applications", operation_id="create_subscription_application", status_code=201)
     def create_application(request: Request, body: SubscriptionCreate):
         actor, tenant, customer = authorize(request, member_only=True)
-        key = request.headers.get("Idempotency-Key")
-        if not key:
-            raise PlatformError(428, "idempotency_key_required", "申辦需要重送識別碼。")
-        if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", key):
-            raise PlatformError(422, "invalid_idempotency_key", "重送識別碼格式不正確。")
+        key = idempotency_key(request)
         try:
             application_id, replayed = service.create(
                 tenant, customer, str(actor.actor_id), plan_id=body.plan_id,
@@ -81,5 +91,17 @@ def install(runtime, world) -> APIRouter:
         if customer is None and not actor.roles & {"contract_operator", "company_acceptor", "cms_operator"}:
             raise PlatformError(403, "subscription_access_denied", "此身分無權查看申辦進度。")
         return service.progress(tenant, str(application_id), customer=customer)
+
+    @router.post("/subscriptions/applications/{application_id}/activation-sync/retry",
+                 operation_id="retry_subscription_activation", status_code=202)
+    def retry_activation(request: Request, application_id: UUID, body: ActivationRetry):
+        actor, tenant, customer = authorize(request)
+        if customer is not None or "contract_operator" not in actor.roles:
+            raise PlatformError(403, "subscription_access_denied", "此身分無權恢復網站開通。")
+        context = ActorContext(tenant, str(actor.actor_id), frozenset(actor.roles))
+        replayed = service.retry_activation(
+            context, str(application_id), reason=body.reason_code, key=idempotency_key(request), correlation=request.state.correlation_id)
+        return JSONResponse(service.progress(tenant, str(application_id)), status_code=202,
+                            headers={"Idempotency-Replayed": str(replayed).lower()})
 
     return router

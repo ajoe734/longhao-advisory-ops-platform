@@ -1347,6 +1347,58 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CustomerSignatureRequest'
+    get:
+      operationId: get_customer_signature
+      summary: 查詢原簽署事件與結果，不建立新的簽署
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: application_id
+        required: true
+        schema: *id001
+      x-module: M02
+      x-allowed-roles:
+      - contract_operator
+      - company_acceptor
+      x-resource-ownership: self_or_authorized_staff
+      x-audit-action: m02.get_customer_signature
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerSignatureStatus'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
   /webhooks/customer-signatures:
     post:
       operationId: receive_customer_signature
@@ -11815,6 +11867,66 @@ paths:
           $ref: '#/components/responses/Error429'
         '503':
           $ref: '#/components/responses/Error503'
+  /subscriptions/applications/{application_id}/activation-sync/retry:
+    post:
+      operationId: retry_subscription_activation
+      summary: 來源確認未執行且權益仍有效時，以原開通事件重送一次
+      tags:
+      - M02
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: application_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-module: M02
+      x-allowed-roles:
+      - contract_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m02.retry_subscription_activation
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '202':
+          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProgress'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionActivationRetry'
   /member-portfolio-workspaces/withdrawable-authorizations:
     get:
       operationId: list_member_portfolio_withdrawable_authorizations
@@ -16259,6 +16371,40 @@ components:
       - redirect_url
       - expires_at
       - status
+    CustomerSignatureStatus:
+      type: object
+      additionalProperties: false
+      properties:
+        application_id: *id001
+        state:
+          type: string
+          enum:
+          - not_started
+          - pending
+          - unknown
+          - verified
+          - failed
+          - expired
+        session:
+          anyOf:
+          - $ref: '#/components/schemas/SignatureSession'
+          - type: 'null'
+        provider_state:
+          anyOf:
+          - type: string
+            enum:
+            - pending
+            - signed
+            - failed
+            - expired
+          - type: 'null'
+        checked_at: *id013
+      required:
+      - application_id
+      - state
+      - session
+      - provider_state
+      - checked_at
     CustomerSignatureCallback:
       type: object
       additionalProperties: false
@@ -16449,6 +16595,14 @@ components:
           anyOf:
           - *id013
           - type: 'null'
+        termination_requested_at:
+          anyOf:
+          - *id013
+          - type: 'null'
+        termination_effective_at:
+          anyOf:
+          - *id013
+          - type: 'null'
         service_selections:
           type: array
           items:
@@ -16483,6 +16637,8 @@ components:
       - service_starts_at
       - service_ends_at
       - terminated_at
+      - termination_requested_at
+      - termination_effective_at
       - service_selections
       - preceding_contract_id
     AmendmentRequest:
@@ -16507,6 +16663,7 @@ components:
           anyOf:
           - *id001
           - type: 'null'
+        customer_consent_evidence_id: *id001
       required:
       - amendment_type
       - new_package_version_id
@@ -24267,6 +24424,15 @@ components:
           - type: 'null'
       required:
       - plan_id
+    SubscriptionActivationRetry:
+      type: object
+      additionalProperties: false
+      properties:
+        reason_code:
+          type: string
+          maxLength: 80
+      required:
+      - reason_code
     SubscriptionPlan:
       type: object
       additionalProperties: false
@@ -24451,7 +24617,10 @@ components:
               type: string
               enum:
               - pending
+              - unknown
               - verified
+              - failed
+              - expired
             id:
               anyOf:
               - *id001
@@ -24500,6 +24669,10 @@ components:
           anyOf:
           - *id013
           - type: 'null'
+        termination_effective_at:
+          anyOf:
+          - *id013
+          - type: 'null'
         payment:
           type: object
           additionalProperties: false
@@ -24508,7 +24681,11 @@ components:
               type: string
               enum:
               - pending
+              - received
               - confirmed
+              - not_required
+              - refund_review
+              - refunded
             id:
               anyOf:
               - *id001
@@ -24516,6 +24693,36 @@ components:
           required:
           - state
           - id
+        refund:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              state:
+                type: string
+                enum:
+                - review_pending
+                - approval_pending
+                - approved
+                - submitted
+                - reconciliation_required
+                - confirmed
+                - accounting_adjusted
+                - failed
+                - rejected
+              id:
+                anyOf:
+                - *id001
+                - type: 'null'
+              confirmed_at:
+                anyOf:
+                - *id013
+                - type: 'null'
+            required:
+            - state
+            - id
+            - confirmed_at
+          - type: 'null'
         entitlement:
           type: object
           additionalProperties: false
@@ -24578,6 +24785,10 @@ components:
               anyOf:
               - *id013
               - type: 'null'
+            retried_at:
+              anyOf:
+              - *id013
+              - type: 'null'
           required:
           - state
           - receipt
@@ -24603,7 +24814,9 @@ components:
       - contract_id
       - contract_state
       - effective_at
+      - termination_effective_at
       - payment
+      - refund
       - entitlement
       - legendflow
       - can_withdraw
