@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timedelta
-from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,7 +19,7 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import Principal, utc_now
-from modules.audit.service import APPROVE, FINDING, REPORT, REVIEW, SAMPLE, SEAL, WORKPAPER
+from modules.audit.service import APPROVE, REPORT, SEAL
 from qa.test_ux_v4_audit import (
     LEAD,
     OTHER_OWNER,
@@ -1017,7 +1016,9 @@ def test_negative_idempotent_replay_and_payload_conflict_never_duplicate_records
     replay_and_conflict(f"{finding_path}/remediation", rem_body, {**rem_body, "summary": "改寫"}, OWNER, version=7, status=200, expected=remediated)
 
     sub_sha = remediated["finding"]["submissions"][0]["sha256"]
-    commit(client, runtime, f"{finding_path}/review", {"decision": "close", "submission_sha256": sub_sha, "note": "獨立結案"}, REVIEWER, version=8, expected_version=9)
+    review_body = {"decision": "close", "submission_sha256": sub_sha, "note": "獨立結案"}
+    reviewed, saved_key = commit(client, runtime, f"{finding_path}/review", review_body, REVIEWER, version=8, expected_version=9)
+    replay_and_conflict(f"{finding_path}/review", review_body, {**review_body, "note": "不同複查備註"}, REVIEWER, version=8, status=200, expected=reviewed)
 
     report_body = {"note": "出具報告"}
     reported, saved_key = commit(client, runtime, f"{path}/reports", report_body, LEAD, version=9, status=201, expected_version=10)
