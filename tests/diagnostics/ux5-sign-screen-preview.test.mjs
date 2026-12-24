@@ -120,6 +120,15 @@ async function mount(t, { first = original, roles = identity.roles, afterClick =
         reads.push(read);
         return Response.json(current, { headers: { ETag: read.etag } });
       }
+      if (method === "GET" && url === "/api/v1/people/work-items?report_version_id=" + original.id) {
+        // The query names no credential. The backend always answers with the one it approved for this person and version.
+        return Response.json({ items: [], policy: {}, signing_qualification: {
+          qualified: true, blocking_reason: null, tenant_id: current.tenant_id, actor_id: actor.actor_id,
+          report_version_id: current.id, report_revision: current.version, credential_id: controlCredential,
+          valid_until: original.valid_until, service_scope: { role: "analyst_signer", purpose: "analyst_report",
+            classification: "research_confidential", resource_id: current.id },
+        } });
+      }
       assert.equal(method, "POST");
       assert.equal(url, resource + "/signature");
       const body = JSON.parse(init.body);
@@ -153,6 +162,8 @@ async function enter(value) {
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
   assert.equal(input.value, value);
+  const lookup = [...document.querySelectorAll("button")].find(b => /^(重新)?查詢(本人)?簽署資格$/.test(b.textContent));
+  if (value && lookup) await act(() => lookup.click());
 }
 
 function inspect(trace) {

@@ -3,16 +3,16 @@ import { confirmImpact, StatePanel } from "../shell/states";
 import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
 import { useCandidateDecisions } from "./candidateDecisions";
-import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DecisionInbox, DecisionReviewOrigin } from "../features/decision/DecisionInbox";
 import { INBOX_PATH, inboxLink } from "../features/decision/view";
 import { M05ApiError, CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
 import type { ResearchCandidate, ViewState as M05View } from "../features/pantheon_intake/types";
 import { M06ApiError, FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
 import type { ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
-import { FetchM07Api, ReportWorkbenchView, SignatureConfirmation, failedState as m07Failed } from "../features/report_signature";
+import { FetchM07Api, M07ApiError, ReportWorkbenchView, SignatureConfirmation, SignatureRequestUnknown, failedState as m07Failed, querySigningQualification } from "../features/report_signature";
 import type { ReportVersion, ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
-import type { SigningCredential } from "../features/report_signature/SignatureConfirmation";
+import type { SigningCredential, SigningQualification, Versioned } from "../features/report_signature";
 import { CorrectionWorkspace, FetchM08Api, PublicationMonitor, failedState as m08Failed } from "../features/publication";
 import type { Page as M08Page, Publication, ViewState as M08View } from "../features/publication/types";
 import { DeliveryMonitor, deliveryClient, recoveryKey, RedriveReconciliation, failedState as m09Failed } from "../features/legendflow_delivery";
@@ -310,39 +310,164 @@ export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
 }
 
 export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
-  const id = routeParam(path.replace(/\/sign$/, "/sign"), template);
-  const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
-  const [credentialId, setCredentialId] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M07View<ReportVersion>>(
-    () => id ? api.getReportVersion(id).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m07Failed<ReportVersion>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
-    { kind: "loading" }, [api, id],
-  );
+  const id = routeParam(path, template);
   if (!id) return <IdLookup label="報告版本 ID" base="/report-versions" hint="網址格式為 /report-versions/{id}/sign。" />;
-  const signer: SigningCredential = {
-    signerDisplayName: identity?.label ?? "未登入", credentialId: credentialId || "（請輸入資格憑證 ID）",
-    qualificationStatus: credentialId ? "qualified" : "unknown",
+  // Another version or signer starts over. No credential, qualification or consent carries across.
+  return <SignWorkspace key={JSON.stringify([id, identity?.key, identity?.actor_id])} id={id} fetcher={fetcher} identity={identity} />;
+}
+
+type SignPage = { view: M07View<ReportVersion>; reviewed?: Versioned<ReportVersion> };
+type SigningCheck = SigningQualification | { kind: "none" } | { kind: "loading" };
+
+function SignWorkspace({ id, fetcher, identity }: Pick<ScreenProps, "fetcher" | "identity"> & { id: string }) {
+  const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
+  const actorId = identity?.actor_id;
+  const [credentialId, setCredentialId] = useState("");
+  const [check, setCheck] = useState<SigningCheck>({ kind: "none" });
+  const [pending, setPending] = useState(false);
+  const [unknown, setUnknown] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [{ view, reviewed }, reread, setPage] = useViewState<SignPage>(
+    () => api.getReportVersion(id).then((result) => ({ view: { kind: "ready" as const, value: result.value }, reviewed: result }))
+      .catch((failure) => ({ view: m07Failed<ReportVersion>(failure) })),
+    { view: { kind: "loading" } }, [api, id],
+  );
+  // Replies to a superseded attempt are dropped, and a superseded signature stops before dispatch.
+  const attempt = useRef(0);
+  useLayoutEffect(() => {
+    setCheck({ kind: "none" });
+    setPending(false);
+    return () => { attempt.current++; };
+  }, [api]);
+
+  const drop = (next: SigningCheck = { kind: "none" }) => {
+    attempt.current++;
+    setCheck(next);
+    setCredentialId("");
+    setPending(false);
   };
+  const reload = () => {
+    drop();
+    setUnknown(false);
+    setError(null);
+    reread();
+  };
+
+  const approved = check.kind === "qualified" ? check : null;
+  const deadline = approved && reviewed
+    ? Math.min(Date.parse(approved.validUntil), Date.parse(reviewed.value.valid_until)) : null;
+  const expired: SigningCheck = { kind: "blocked", reason: "簽署資格或報告期限已到，請重新查詢" };
+  useEffect(() => {
+    if (deadline === null || pending) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const wait = () => {
+      const remaining = deadline - Date.now();
+      if (remaining > 0) timer = setTimeout(wait, Math.min(remaining, 2_147_483_647));
+      else drop(expired);
+    };
+    wait();
+    return () => clearTimeout(timer);
+  }, [deadline, pending]);
+
+  const reviewMissing = view.kind === "ready" && !view.value.required_review_ids.length;
+  const signable = view.kind === "ready" && view.value.state === "ready_to_sign" && !reviewMissing &&
+    view.value.allowed_actions.includes("request_analyst_signature");
+  const query = async () => {
+    if (!reviewed || !actorId) return;
+    // Repeating the lookup takes the credential from the new answer, not from the previous one.
+    const entered = approved ? "" : credentialId.trim();
+    drop({ kind: "loading" });
+    setCredentialId(entered);
+    setError(null);
+    const current = attempt.current;
+    const result = await querySigningQualification(fetcher, reviewed, actorId);
+    if (current !== attempt.current) return;
+    if (result.kind === "qualified" && entered && entered.toLowerCase() !== result.credentialId.toLowerCase()) {
+      setCheck({ kind: "blocked", reason: "輸入的憑證未經核定。請清空後重新查詢，以帶入本人核定憑證" });
+      return;
+    }
+    setCheck(result);
+    if (result.kind === "qualified") setCredentialId(result.credentialId);
+  };
+
   const sign = async () => {
+    if (!approved || !reviewed || !actorId || deadline === null) return;
+    if (Date.now() >= deadline) return drop(expired);
+    const { value, etag } = reviewed;
+    const current = ++attempt.current;
+    setPending(true);
+    setError(null);
     try {
-      const current = await api.getReportVersion(id);
-      const value = current.value as unknown as { report_content_sha256: string; bundle_manifest_sha256: string; required_review_ids?: string[] };
-      await api.requestSignature(id, current.etag, {
+      const latest = await api.getReportVersion(id);
+      if (current !== attempt.current) return;
+      if (JSON.stringify([latest.etag, latest.value]) !== JSON.stringify([etag, value])) {
+        drop();
+        setPage({ view: { kind: "conflict", value, currentVersion: latest.value.version, message: "報告內容或版本已變更，請重載並重新檢視後再確認。" } });
+        return;
+      }
+      const again = await querySigningQualification(fetcher, reviewed, actorId);
+      if (current !== attempt.current) return;
+      if (again.kind !== "qualified" || again.credentialId !== approved.credentialId) {
+        drop(again.kind === "blocked" ? again : { kind: "blocked", reason: "核定憑證已變更，請重新查詢並確認" });
+        return;
+      }
+      // Always the package the signer reviewed. A later version is rejected, never substituted.
+      await api.requestSignature(id, etag, {
         report_content_sha256: value.report_content_sha256, bundle_manifest_sha256: value.bundle_manifest_sha256,
-        credential_id: credentialId, required_review_ids: value.required_review_ids ?? [], signing_intent_confirmed: true,
+        credential_id: approved.credentialId, required_review_ids: value.required_review_ids, signing_intent_confirmed: true,
       }, idempotencyKey("request_analyst_signature"));
-      setError(null);
-      reload();
-    } catch (failure) { setError(describe(failure)); }
+      if (current === attempt.current) reload();
+    } catch (failure) {
+      if (current !== attempt.current) return;
+      drop();
+      const failed = m07Failed(failure, value);
+      if (failed.kind === "conflict") return setPage({ view: failed });
+      setError(describe(failure));
+      if (failure instanceof SignatureRequestUnknown) setUnknown(true);
+      else if (!(failure instanceof M07ApiError) || failure.problem.status === 412) {
+        setPage({ view: { kind: "stale", value, message: "請重載並重新檢視後再確認。" } });
+      }
+    }
+  };
+  const recover = async () => {
+    const current = ++attempt.current;
+    setPending(true);
+    setError(null);
+    try {
+      const original = await api.recoverSignatureRequest(id);
+      if (current !== attempt.current) return;
+      if (!original || (original.state !== "waiting" && original.state !== "unknown")) return reload();
+      setError("原筆簽署尚待確認，請稍後再查。");
+    } catch (failure) {
+      if (current !== attempt.current) return;
+      setError(describe(failure));
+    }
+    setPending(false);
+  };
+
+  const signer: SigningCredential = {
+    signerDisplayName: identity?.label ?? "未登入",
+    credentialId: approved?.credentialId ?? (credentialId || "（請輸入資格憑證 ID）"),
+    qualificationStatus: approved ? "qualified" : "unknown",
+    validUntil: approved?.validUntil,
+    blockingReason: unknown ? "簽署結果待查，請先查詢原筆" : check.kind === "loading" ? "正在查詢本人簽署資格，暫不能簽署"
+      : check.kind === "blocked" ? check.reason : reviewMissing ? "缺任一必要覆核，暫不能簽署" : undefined,
   };
   return (
     <>
       <RecoveryLink kind="signature" roles={identity?.roles} />
-      {state.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(state.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
-      <section className="panel"><label>資格憑證 ID<input value={credentialId} onChange={(event) => setCredentialId(event.target.value)} /></label></section>
+      {view.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(view.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
+      <section className="panel">
+        <label>資格憑證 ID<input value={credentialId} disabled={pending || unknown} onChange={(event) => {
+          drop();
+          setCredentialId(event.target.value);
+        }} /></label>
+        {unknown ? <button type="button" disabled={pending} onClick={recover}>查詢原筆簽署</button>
+          : <button type="button" disabled={!signable || !actorId || pending} onClick={query}>
+            {check.kind === "none" ? "查詢本人簽署資格" : "重新查詢簽署資格"}</button>}
+      </section>
       <ActionError error={error} />
-      <SignatureConfirmation state={state} signer={signer} onConfirmSign={sign} onReload={reload} />
+      <SignatureConfirmation state={view} signer={signer} onConfirmSign={sign} onReload={reload} />
     </>
   );
 }
