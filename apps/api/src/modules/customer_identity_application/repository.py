@@ -8,6 +8,7 @@ from threading import RLock
 from typing import Any, Callable, Protocol, TypeVar
 
 from .domain import (
+    CLOSED_APPLICATIONS,
     ActorContext,
     Application,
     AuditEvent,
@@ -114,6 +115,57 @@ class StoreState:
              if tenant == registration.tenant_id and row.registration_id == registration.id),
             key=lambda row: row.created_at,
         )
+
+    def version_accepted(self, registration: LegendFlowRegistration) -> bool:
+        """A person accepted exactly this version. That is final: later doubt becomes a correction request."""
+        return any(row.conclusion == "accepted" and row.registration_version == registration.version
+                   for row in self.of_registration(self.registration_reviews, registration))
+
+    def review_state(self, registration: LegendFlowRegistration, corrections: bool = True) -> str:
+        """Where the latest version stands. Readers who may not see corrections must not infer one from this."""
+        if corrections and any((row.original_registration_version or registration.version) >= registration.version
+                               for row in self.open_corrections(registration)):
+            return "awaiting_correction"
+        if self.version_accepted(registration):
+            return "checked"
+        reviews = self.of_registration(self.registration_reviews, registration)
+        if any(row.registration_version == registration.version for row in reviews):
+            return "not_accepted"
+        return "recheck_required" if any(row.conclusion == "accepted" for row in reviews) else "awaiting_review"
+
+    def latest_registrations(self, tenant_id: str, customers: set[str]) -> list[LegendFlowRegistration]:
+        latest: dict[str, LegendFlowRegistration] = {}
+        for (tenant, registration_id, version), row in self.registrations.items():
+            if tenant == tenant_id and row.customer_id in customers and (
+                registration_id not in latest or version > latest[registration_id].version
+            ):
+                latest[registration_id] = row
+        return list(latest.values())
+
+    def registration_unchecked(self, tenant_id: str, customers: set[str]) -> bool:
+        """The website sent something for this person that nobody has accepted in its latest version.
+
+        An account that never got past registration on the website has sent nothing yet.
+        """
+        return any(
+            self.review_state(latest) != "checked" and any(
+                row.submission_state != "unsubmitted" for (tenant, registration_id, _), row in self.registrations.items()
+                if tenant == tenant_id and registration_id == latest.id
+            )
+            for latest in self.latest_registrations(tenant_id, customers)
+        )
+
+    def kyc_status(self, app: Application) -> str:
+        """The KYC condition a company acceptance may rely on. Readers outside M01 must use this one.
+
+        ``app.kyc_status`` keeps what M03 decided. It does not count while the
+        website data waits for a check, whichever of the two came first.
+        """
+        if app.kyc_status == "approved" and app.state not in CLOSED_APPLICATIONS and self.registration_unchecked(
+            app.tenant_id, self.linked_customers(app.tenant_id, app.customer_id),
+        ):
+            return "refresh_required"
+        return app.kyc_status
 
     def survivor(self, tenant_id: str, customer_id: str) -> str:
         """The current record of a person. Stored rows keep the customer they were received for."""

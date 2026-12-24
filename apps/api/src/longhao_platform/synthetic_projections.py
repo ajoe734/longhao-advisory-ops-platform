@@ -138,26 +138,26 @@ def project_m01_application_version_to_m02_m03(world: SyntheticWorld, envelope: 
 
 
 def project_registration_recheck(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
-    """M02 re-reads the KYC condition of applications M01 marked for another check.
+    """M02 re-reads the KYC condition of applications that follow the website check.
 
-    The customer changed the website registration after the KYC decision. Only
-    an application still in progress carries the mark, so a signed contract
-    keeps the gate it was accepted with. The next KYC decision replaces this.
+    M01 holds an approval back while the latest website data is unchecked and
+    lets it count again afterwards. Only an application still in progress
+    follows, so a signed contract keeps the gate it was accepted with.
     """
     customer_id = envelope["payload"].get("customer_id")
     gates = world.service("M02", "gates")
-    marked = _read(world, "M01", lambda state: [
-        app for (tenant, _), app in state.applications.items()
+    followers = _read(world, "M01", lambda state: [
+        (app, state.kyc_status(app)) for (tenant, _), app in state.applications.items()
         if tenant == world.tenant_id and app.customer_id in state.linked_customers(tenant, customer_id)
-        and app.kyc_status == "refresh_required" and app.state not in {"accepted", "rejected", "withdrawn"}
+        and app.kyc_status in {"approved", "refresh_required"} and app.state not in {"accepted", "rejected", "withdrawn"}
     ]) or []
-    if gates is None or not marked:
+    if gates is None or not followers:
         return
     from modules.contracts_entitlements.ports import KycStatus
 
-    for app in marked:
+    for app, decision in followers:
         gates.set_kyc(world.tenant_id, app.id, KycStatus(
-            submission_id=app.kyc_submission_id, decision=app.kyc_status,
+            submission_id=app.kyc_submission_id, decision=decision,
             version=_version_of(world, "M03", "submissions", app.kyc_submission_id),
         ))
         project_m01_application_version_to_m02_m03(world, {
@@ -207,16 +207,23 @@ def _version_of(world: SyntheticWorld, module_id: str, collection: str, record_i
 
 
 def project_kyc_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
-    """M02 re-reads the current KYC decision for the application before acceptance."""
+    """M02 re-reads the current KYC decision for the application before acceptance.
+
+    An approval recorded while the website data waits for a check does not count yet.
+    """
     payload = envelope["payload"]
     gates = world.service("M02", "gates")
     if gates is None or not payload.get("application_id"):
         return
     from modules.contracts_entitlements.ports import KycStatus
 
+    held = payload["decision"] == "approved" and _read(world, "M01", lambda state: any(
+        state.kyc_status(app) == "refresh_required" for (tenant, app_id), app in state.applications.items()
+        if (tenant, app_id) == (world.tenant_id, payload["application_id"])
+    ))
     gates.set_kyc(world.tenant_id, payload["application_id"], KycStatus(
         submission_id=payload["submission_id"],
-        decision=payload["decision"],
+        decision="refresh_required" if held else payload["decision"],
         version=_version_of(world, "M03", "submissions", payload["submission_id"]),
     ))
 

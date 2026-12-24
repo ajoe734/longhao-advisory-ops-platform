@@ -563,6 +563,8 @@ class SyncInvestigation:
         }
 
 
+# Nothing can be accepted on these any more, so a later change of the website data does not reach them.
+CLOSED_APPLICATIONS = {"accepted", "rejected", "withdrawn"}
 # M01 opened this case itself because two accounts share a phone or an email.
 CONTACT_MATCH = "verified_contact_match_requires_review"
 # Stored reason of a review that asked for more evidence. Proposers cannot use this prefix.

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hmac
@@ -9,6 +11,7 @@ from typing import Any, Callable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from .domain import (
+    CLOSED_APPLICATIONS,
     CONTACT_MATCH,
     EVIDENCE_REQUESTED,
     ActorContext,
@@ -58,14 +61,13 @@ _REGISTRATION_CONSENT_PURPOSES = {"privacy", "electronic_signing", "suitability_
 _REVIEW_STATES = {"awaiting_review", "recheck_required", "awaiting_correction", "not_accepted", "checked"}
 # The automatic checks a reviewer relied on. Change it together with ``_verify``.
 _RULESET = "m01-registration-checks-v1"
-# The local copy is missing. The website may still hold a readable original.
+# The local copy is missing.
 _MISSING_COPY = {"attachment_unreadable", "answer_snapshot_unreadable"}
 _SOURCE_CODES = _MISSING_COPY | {"answer_sha256_mismatch", "attachment_sha256_mismatch", "attachment_size_mismatch"}
 _CONFLICTS = {"registration_event_payload_mismatch", "registration_version_conflict"}
 _REVIEWERS = {"cms_operator", "kyc_reviewer"}
 # platform_admin repairs the transfer from technical metadata and never needs the answers.
 _ANSWER_READERS = {"cms_operator", "cms_supervisor", "kyc_reviewer", "suitability_reviewer", "internal_auditor"}
-_CLOSED_APPLICATIONS = {"accepted", "rejected", "withdrawn"}
 _CUSTOMER_360_SOURCE_ROLES = {
     "contracts": {"cms_operator", "cms_supervisor", "contract_operator", "contract_supervisor", "company_acceptor", "finance_operator", "finance_checker", "internal_auditor"},
     "profile": {"cms_operator", "cms_supervisor", "kyc_reviewer", "suitability_reviewer", "internal_auditor"},
@@ -525,7 +527,9 @@ class CustomerIdentityApplicationService:
                 source.merged_into_customer_id = target.id
                 source.version += 1
                 source.updated_at = now
-                state.aliases[(context.tenant_id, source.id)] = target.id
+                with self._following_check(state, context.tenant_id, sides[0] | sides[1],
+                                           case.id, now, correlation_id, idempotency_key):
+                    state.aliases[(context.tenant_id, source.id)] = target.id
                 case.status = "executed"
                 case.executed_at = now
             else:
@@ -607,7 +611,7 @@ class CustomerIdentityApplicationService:
                     existing.acquisition_touches.append(touch)
                 if touch and touch not in customer.acquisition_touches:
                     customer.acquisition_touches.append(touch)
-                return self._application_outcome(existing, context, 201)
+                return self._application_outcome(state, existing, context, 201)
             app = Application(
                 id=new_id(),
                 tenant_id=context.tenant_id,
@@ -645,7 +649,7 @@ class CustomerIdentityApplicationService:
                 },
                 now=now,
             )
-            return self._application_outcome(app, context, 201)
+            return self._application_outcome(state, app, context, 201)
 
         return self._run_command(context, "create_application", idempotency_key, body, correlation_id, mutate)
 
@@ -693,14 +697,14 @@ class CustomerIdentityApplicationService:
             # A correction only serves the applications in progress. Another one still needs the answers.
             owners = state.linked_customers(context.tenant_id, app.customer_id)
             if not any(
-                row.state not in _CLOSED_APPLICATIONS for (tenant, _), row in state.applications.items()
+                row.state not in CLOSED_APPLICATIONS for (tenant, _), row in state.applications.items()
                 if tenant == context.tenant_id and row.customer_id in owners
             ):
                 self._resolve_corrections(state, [
                     row for (tenant, _), row in state.correction_requests.items()
                     if tenant == context.tenant_id and row.customer_id in owners and row.resolution is None
                 ], "application_withdrawn", app.id, context, now)
-            return self._application_outcome(app, context, 200)
+            return self._application_outcome(state, app, context, 200)
 
         return self._run_command(context, "withdraw_application", idempotency_key, {"application_id": application_id, **body}, correlation_id, mutate)
 
@@ -942,12 +946,16 @@ class CustomerIdentityApplicationService:
             registration.status, registration.inconsistency_codes, unreadable = self._verify(state, registration)
             registration.attachments = [replace(row, readable=row.asset_id not in unreadable) for row in attachments]
             earlier = self._previous_submission(state, registration)
-            state.registrations[(context.tenant_id, registration_id, registration.event_version)] = registration
-            state.registration_latest_versions[latest_key] = registration.event_version
+            owners = state.linked_customers(context.tenant_id, customer.id)
+            replaced = bool(earlier and registration.submission_state == "submitted" and self._content(earlier) != self._content(registration)
+                            and self._relied_on(state, registration, owners))
+            with self._following_check(state, context.tenant_id, owners, self._evidence_ref(state, registration), now,
+                                       correlation_id, idempotency_key, replaced=replaced):
+                state.registrations[(context.tenant_id, registration_id, registration.event_version)] = registration
+                state.registration_latest_versions[latest_key] = registration.event_version
             state.registration_events[event_key] = (registration_id, request_hash)
             self._close_if_verified(state, registration, registration, context, now)
-            if earlier and self._content(earlier) != self._content(registration):
-                self._require_recheck(state, customer, registration, now, correlation_id, idempotency_key)
+            self._hand_over_investigation(state, registration, context, now)
             return _Outcome(self._as_checked(state, registration).to_api(), 202, "legendflow_registration", registration.id, registration.version)
 
         try:
@@ -1035,6 +1043,18 @@ class CustomerIdentityApplicationService:
             outcome = "source_damaged" if "attachment_source_damaged" in codes else "repaired"
             self._close_investigations(state, registration, outcome, "source_version_verified", context, now)
 
+    def _hand_over_investigation(
+        self, state: StoreState, registration: LegendFlowRegistration, context: ActorContext, now: datetime,
+    ) -> None:
+        """Open work on an earlier version ends without a finding, and a remaining problem gets its own.
+
+        A finding only counts for the version whose files were examined.
+        """
+        waiting = [row for row in state.of_registration(state.sync_investigations, registration) if row.status == "open"]
+        self._close_investigations(state, registration, "superseded", "new_version_received", context, now)
+        if waiting and self._in_question(state, registration):
+            self._open_investigation(state, registration, waiting[-1].reason_code, waiting[-1].requested_by, now)
+
     @staticmethod
     def _latest_registration(state: StoreState, tenant_id: str, registration_id: str) -> LegendFlowRegistration:
         version = state.registration_latest_versions.get((tenant_id, registration_id))
@@ -1061,39 +1081,56 @@ class CustomerIdentityApplicationService:
         return (registration.answer_sha256, [(row.asset_id, row.sha256) for row in registration.attachments],
                 [row.to_api() for row in registration.consent_versions])
 
-    def _require_recheck(
-        self, state: StoreState, customer: Customer, registration: LegendFlowRegistration, now: datetime,
-        correlation_id: str, idempotency_key: str,
-    ) -> None:
-        """Changed answers void the KYC result of applications in progress.
+    @contextmanager
+    def _following_check(
+        self, state: StoreState, tenant_id: str, customers: set[str], evidence_ref: str, now: datetime,
+        correlation_id: str, idempotency_key: str, *, replaced: bool = False,
+    ) -> Iterator[None]:
+        """Applications in progress follow the check of the website data that the block may change.
 
-        A signed contract keeps its own gate. Consumers learn about the change
-        from the event, and only when some conclusion relied on the old answers.
+        M01 never writes the M03 decision. Consumers re-read the condition after
+        the event. ``replaced`` answers are also reported when only a conclusion
+        or a signed contract relied on the old ones.
         """
-        if registration.submission_state != "submitted":
-            return
-        owners = state.linked_customers(registration.tenant_id, customer.id)
-        relied = any(row.conclusion == "accepted" for row in state.of_registration(state.registration_reviews, registration))
-        for (tenant, _), app in state.applications.items():
-            if tenant != registration.tenant_id or app.customer_id not in owners or app.kyc_status != "approved":
-                continue
-            relied = True
-            if app.state not in _CLOSED_APPLICATIONS:
-                app.kyc_status = "refresh_required"
+        def followers() -> dict[str, str]:
+            return {app.id: state.kyc_status(app) for (tenant, _), app in state.applications.items()
+                    if tenant == tenant_id and app.customer_id in customers}
+
+        before = followers()
+        yield
+        after = followers()
+        for app_id in sorted(after):
+            if after[app_id] != before[app_id]:
+                app = state.applications[(tenant_id, app_id)]
                 app.version += 1
                 app.updated_at = now
-        if not relied:
+        if after == before and not replaced:
             return
+        customer = self._stored_customer(state, tenant_id, min(customers), resolve_alias=True)
         customer.version += 1
         customer.updated_at = now
         self._emit(
-            state, event_type="customer.profile_updated", tenant_id=registration.tenant_id, aggregate_type="customer",
+            state, event_type="customer.profile_updated", tenant_id=tenant_id, aggregate_type="customer",
             aggregate_id=customer.id, aggregate_version=customer.version, correlation_id=correlation_id,
             idempotency_key=f"{idempotency_key}:website-registration-updated",
             payload={"customer_id": customer.id, "changed_field_codes": ["website_registration"],
-                     "profile_evidence_ref": registration.answer_snapshot_asset_id},
+                     "profile_evidence_ref": evidence_ref},
             now=now,
         )
+
+    @staticmethod
+    def _relied_on(state: StoreState, registration: LegendFlowRegistration, customers: set[str]) -> bool:
+        """Whether a conclusion or a KYC approval used the answers this submission replaces."""
+        return any(row.conclusion == "accepted" for row in state.of_registration(state.registration_reviews, registration)) or any(
+            tenant == registration.tenant_id and app.customer_id in customers and app.kyc_status == "approved"
+            for (tenant, _), app in state.applications.items()
+        )
+
+    @staticmethod
+    def _evidence_ref(state: StoreState, registration: LegendFlowRegistration) -> str:
+        """The latest answers received here, or the receipt itself when none ever arrived."""
+        earlier = CustomerIdentityApplicationService._previous_submission(state, registration)
+        return registration.answer_snapshot_asset_id or (earlier and earlier.answer_snapshot_asset_id) or registration.id
 
     def _keep_conflict(
         self, context: ActorContext, code: str, registration_id: str, event_id: str, body: dict[str, Any],
@@ -1125,29 +1162,16 @@ class CustomerIdentityApplicationService:
                    for row in state.of_registration(state.registration_conflicts, registration))
 
     @staticmethod
-    def _review_state(state: StoreState, registration: LegendFlowRegistration, corrections: bool = True) -> str:
-        """Where the latest version stands. Readers who may not see corrections must not infer one from this."""
-        if corrections and any((row.original_registration_version or registration.version) >= registration.version
-               for row in state.open_corrections(registration)):
-            return "awaiting_correction"
-        reviews = state.of_registration(state.registration_reviews, registration)
-        current = [row for row in reviews if row.registration_version == registration.version]
-        if current:
-            return "checked" if current[-1].conclusion == "accepted" else "not_accepted"
-        return "recheck_required" if any(row.conclusion == "accepted" for row in reviews) else "awaiting_review"
-
-    @staticmethod
     def _source_damage_confirmed(state: StoreState, registration: LegendFlowRegistration) -> bool:
         return any(row.status == "source_damaged" and row.registration_version == registration.version
                    for row in state.of_registration(state.sync_investigations, registration))
 
-    def _awaiting_source(self, state: StoreState, view: LegendFlowRegistration) -> bool:
-        """The website may still hold a readable original, so the customer must not be asked for it."""
-        missing = view.status == "sync_failed" or bool(_MISSING_COPY & set(view.inconsistency_codes))
-        return missing and not self._source_damage_confirmed(state, view)
-
     def _in_question(self, state: StoreState, view: LegendFlowRegistration) -> bool:
-        """The transfer still has to be investigated. After confirmed damage the content is the problem."""
+        """The website may still hold a good original, so the customer must not be asked for it.
+
+        Missing, different and truncated copies are all transfer problems until an
+        investigation confirms that the original itself is damaged.
+        """
         differs = view.status == "sync_failed" or bool(_SOURCE_CODES & set(view.inconsistency_codes))
         return differs and not self._source_damage_confirmed(state, view)
 
@@ -1164,9 +1188,9 @@ class CustomerIdentityApplicationService:
             ("source_check_required", self._in_question(state, view)),
             ("content_unresolved", bool(set(view.inconsistency_codes) - _SOURCE_CODES) or self._source_damage_confirmed(state, view)),
             ("source_conflict_open", self._open_conflict(state, registration)),
-            ("correction_awaiting_new_version", self._review_state(state, registration) == "awaiting_correction"),
+            ("correction_awaiting_new_version", state.review_state(registration) == "awaiting_correction"),
             ("identity_review_pending", view.customer_id in state.unresolved_identities(view.tenant_id)),
-            ("review_already_recorded", self._review_state(state, registration) == "checked"),
+            ("review_already_recorded", state.version_accepted(registration)),
         ]
         return [code for code, blocked in found if blocked]
 
@@ -1257,9 +1281,10 @@ class CustomerIdentityApplicationService:
             view = self._as_checked(state, registration)
             blockers = self._review_blockers(state, registration, view)
             if not accepted:
-                # Doubt can be recorded at any time, but not about a file that has not arrived here.
-                blockers = [code for code in blockers if code == "registration_not_submitted"]
-                blockers += ["source_check_required"] if self._awaiting_source(state, view) else []
+                # Doubt can be recorded at any time, but not about a file that is not the website's own.
+                # A checked version is not taken back. A later doubt becomes a correction request.
+                blockers = [code for code in blockers if code in {"registration_not_submitted", "review_already_recorded"}]
+                blockers += ["source_check_required"] if self._in_question(state, view) else []
                 self._check_items(registration, items, "item_codes")
             if blockers:
                 raise ConflictError("this version cannot be concluded yet", code=blockers[0])
@@ -1268,9 +1293,11 @@ class CustomerIdentityApplicationService:
                 registration_version=registration.version, reviewer_id=context.actor_id, conclusion=body["conclusion"],
                 item_codes=items, reason_code=reason, ruleset_version=_RULESET, created_at=now,
             )
-            state.registration_reviews[(context.tenant_id, review.id)] = review
-            if accepted:
-                self._resolve_corrections(state, state.open_corrections(registration), "resolved", review.id, context, now)
+            with self._following_check(state, context.tenant_id, state.linked_customers(context.tenant_id, view.customer_id),
+                                       self._evidence_ref(state, registration), now, correlation_id, idempotency_key):
+                state.registration_reviews[(context.tenant_id, review.id)] = review
+                if accepted:
+                    self._resolve_corrections(state, state.open_corrections(registration), "resolved", review.id, context, now)
             return _Outcome(review.to_api(), 201, "registration_review", review.id, registration.version)
 
         return self._run_command(context, "complete_registration_review", idempotency_key, {"registration_id": registration_id, **body}, correlation_id, mutate)
@@ -1297,16 +1324,20 @@ class CustomerIdentityApplicationService:
                 raise ConflictError("the source file is confirmed damaged", code="source_damage_confirmed")
             if any(row.status == "open" for row in state.of_registration(state.sync_investigations, registration)):
                 raise ConflictError("a sync investigation is already open", code="investigation_already_open")
-            investigation = SyncInvestigation(
-                id=new_id(), tenant_id=context.tenant_id, registration_id=registration.id,
-                registration_version=registration.version, source_event_id=registration.event_id,
-                asset_ids=self._assets_in_question(view), reason_code=reason, requested_by=context.actor_id,
-                created_at=now, updated_at=now,
-            )
-            state.sync_investigations[(context.tenant_id, investigation.id)] = investigation
-            return self._investigation_outcome(investigation, context, 201)
+            return self._investigation_outcome(self._open_investigation(state, view, reason, context.actor_id, now), context, 201)
 
         return self._run_command(context, "request_registration_sync_investigation", idempotency_key, {"registration_id": registration_id, **body}, correlation_id, mutate)
+
+    def _open_investigation(
+        self, state: StoreState, view: LegendFlowRegistration, reason: str, requested_by: str, now: datetime,
+    ) -> SyncInvestigation:
+        investigation = SyncInvestigation(
+            id=new_id(), tenant_id=view.tenant_id, registration_id=view.id, registration_version=view.version,
+            source_event_id=view.event_id, asset_ids=self._assets_in_question(view), reason_code=reason,
+            requested_by=requested_by, created_at=now, updated_at=now,
+        )
+        state.sync_investigations[(view.tenant_id, investigation.id)] = investigation
+        return investigation
 
     def _assets_in_question(self, view: LegendFlowRegistration) -> list[str]:
         def differs(asset_id: str, digest: str | None, size: int | None = None) -> bool:
@@ -1387,7 +1418,7 @@ class CustomerIdentityApplicationService:
                 "version": registration.version,
                 "state": view.status,
                 "inconsistency_codes": list(self._with_findings(state, view).inconsistency_codes),
-                "review_state": self._review_state(state, registration, corrections=decides),
+                "review_state": state.review_state(registration, corrections=decides),
                 "blockers": blockers,
                 "allowed_actions": self._review_actions(state, registration, view, blockers, context),
                 "versions": [self._as_checked(state, row).to_api() for row in versions],
@@ -1437,12 +1468,12 @@ class CustomerIdentityApplicationService:
     ) -> list[str]:
         actions = []
         # Accepting also needs an empty blocker list. Returning the version only needs its files.
-        if self._staff(context, _REVIEWERS) and view.submission_state == "submitted" and not self._awaiting_source(state, view):
+        if self._staff(context, _REVIEWERS) and view.submission_state == "submitted" and not self._in_question(state, view):
             if "review_already_recorded" not in blockers:
                 actions.append("complete_registration_review")
         if self._staff(context, {"cms_operator"}):
             # With an open request this adds to it, once every earlier notification is confirmed.
-            if view.status != "unsubmitted" and not self._awaiting_source(state, view) and all(
+            if view.status != "unsubmitted" and not self._in_question(state, view) and all(
                 row.status == "sent" for row in state.open_corrections(registration)
             ):
                 actions.append("request_legendflow_correction")
@@ -1525,7 +1556,7 @@ class CustomerIdentityApplicationService:
                     continue
                 pending = bool(store.open_corrections(row)) if operator else None
                 review = {
-                    "review_state": self._review_state(store, row, corrections=operator),
+                    "review_state": store.review_state(row, corrections=operator),
                     "has_source_conflict": self._open_conflict(store, row),
                     "has_open_investigation": any(
                         item.status == "open" for item in store.of_registration(store.sync_investigations, row)
@@ -1623,7 +1654,7 @@ class CustomerIdentityApplicationService:
             view = self._as_checked(state, registration)
             if view.status == "unsubmitted":
                 raise ConflictError("unsubmitted registrations cannot receive a correction request", code="registration_not_submitted")
-            if self._awaiting_source(state, view):
+            if self._in_question(state, view):
                 raise ConflictError("來源原件尚未查明，請先轉同步調查，勿向客戶索取", code="source_check_required")
             self._check_items(registration, requested_fields, "requested_fields")
             # The idempotency lookup has already handled an exact replay.
@@ -1644,7 +1675,9 @@ class CustomerIdentityApplicationService:
                 reason_code=reason, requested_by=context.actor_id, created_at=now, updated_at=now,
                 supplements_request_id=supplements, internal_note=note,
             )
-            state.correction_requests[(context.tenant_id, correction.id)] = correction
+            with self._following_check(state, context.tenant_id, state.linked_customers(context.tenant_id, view.customer_id),
+                                       self._evidence_ref(state, registration), now, correlation_id, idempotency_key):
+                state.correction_requests[(context.tenant_id, correction.id)] = correction
             job = Job(
                 id=new_id(), tenant_id=context.tenant_id, kind="legendflow_correction_request",
                 payload={"correction_request_id": correction.id, "registration_id": registration.id, "customer_id": registration.customer_id,
@@ -1731,7 +1764,7 @@ class CustomerIdentityApplicationService:
             app = self._stored_application(state, context.tenant_id, application_id)
             self._authorize_customer_resource(context, app.customer_id, {"cms_operator"})
             self._audit(state, context, "get_application", "application", app.id, app.version, correlation_id, "succeeded")
-            return ServiceResponse(app.to_api(self._application_actions(app, context)), etag=self._etag(app.version))
+            return ServiceResponse(self._application_view(state, app, context), etag=self._etag(app.version))
 
         try:
             return self.repository.atomic(query, scope=Scope.of(context))
@@ -1782,7 +1815,7 @@ class CustomerIdentityApplicationService:
             self._audit(store, context, "list_applications", "application", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [item.to_api(self._application_actions(item, context)) for item in page],
+                    "items": [self._application_view(store, item, context) for item in page],
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -1941,7 +1974,7 @@ class CustomerIdentityApplicationService:
         # reader list (for example KYC and finance reviewers).  Reusing the
         # ordinary reader would silently turn every one of those legitimate
         # Customer 360 reads into a 403.
-        def customer_projection(state: StoreState) -> tuple[dict[str, Any], set[str], list[dict[str, Any]], str | None, dict[str, Any]]:
+        def customer_projection(state: StoreState) -> tuple[dict[str, Any], set[str], list[dict[str, Any]], bool, dict[str, Any]]:
             customer = self._stored_customer(state, context.tenant_id, customer_id, resolve_alias=True)
             self._audit(
                 state,
@@ -1955,20 +1988,21 @@ class CustomerIdentityApplicationService:
             )
             waiting = state.unresolved_identities(context.tenant_id)
             linked = state.linked_customers(context.tenant_id, customer.id)
-            checked, changed_at = self._checked_registrations(state, context, linked)
-            return customer.to_api(self._customer_actions(customer, context, waiting)), linked, checked, changed_at, {
+            return customer.to_api(self._customer_actions(customer, context, waiting)), linked, self._registration_rows(
+                state, context, linked,
+            ), state.registration_unchecked(context.tenant_id, linked), {
                 "pending": customer.id in waiting,
                 "case_ids": self._duplicate_review_case_ids(state, customer.id, context),
             }
 
-        customer, linked, checked, changed_at, identity_review = self.repository.atomic(customer_projection, scope=Scope.of(context))
+        customer, linked, registrations, unchecked, identity_review = self.repository.atomic(customer_projection, scope=Scope.of(context))
         snapshots = self._customer_sources(context.tenant_id, linked, self._customer_360_sources(context))
         now = wire_time(self._clock())
         sources = []
         for item in snapshots.values():
             rows = item.items if item.status == "available" else None
             if item.source == "profile" and rows is not None:
-                rows = [*checked, *(self._profile_row(row, changed_at, now) for row in rows)]
+                rows = [*registrations, *(self._profile_row(row, unchecked, now) for row in rows)]
             sources.append({
                 "source": item.source,
                 "source_status": item.status,
@@ -1978,37 +2012,28 @@ class CustomerIdentityApplicationService:
             })
         return {"customer": customer, "sources": sources, "identity_review": identity_review}
 
-    def _checked_registrations(self, state: StoreState, context: ActorContext, customers: set[str]) -> tuple[list[dict[str, Any]], str | None]:
-        """The conclusion that applies to each latest website version, and when submitted answers last changed."""
-        rows, changes = [], []
-        latest: dict[str, LegendFlowRegistration] = {}
-        for (tenant, registration_id, version), row in state.registrations.items():
-            if tenant == context.tenant_id and row.customer_id in customers and (
-                registration_id not in latest or version > latest[registration_id].version
-            ):
-                latest[registration_id] = row
-        for registration in latest.values():
+    def _registration_rows(self, state: StoreState, context: ActorContext, customers: set[str]) -> list[dict[str, Any]]:
+        """The conclusion that applies to each latest website version."""
+        rows = []
+        for registration in state.latest_registrations(context.tenant_id, customers):
             reviews = [row for row in state.of_registration(state.registration_reviews, registration)
                        if row.registration_version == registration.version]
             rows.append({
                 "kind": "registration", "registration_id": registration.id, "registration_version": registration.version,
-                "state": self._review_state(state, registration, corrections=self._staff(context, {"cms_operator"})),
+                "state": state.review_state(registration, corrections=self._staff(context, {"cms_operator"})),
                 "form_version": registration.answers_version,
                 "recorded_at": wire_time(reviews[-1].created_at) if reviews else None,
             })
-            earlier = self._previous_submission(state, registration)
-            if earlier and registration.submission_state == "submitted" and self._content(earlier) != self._content(registration):
-                changes.append(wire_time(registration.created_at))
-        return sorted(rows, key=lambda row: row["registration_id"]), max(changes, default=None)
+        return sorted(rows, key=lambda row: row["registration_id"])
 
     @staticmethod
-    def _profile_row(row: dict[str, Any], changed_at: str | None, now: str) -> dict[str, Any]:
-        """M03 owns the result. M01 only marks that the website answers changed after it, or that it is overdue."""
+    def _profile_row(row: dict[str, Any], unchecked: bool, now: str) -> dict[str, Any]:
+        """M03 owns the result. M01 only marks what a new acceptance may not rely on, as in ``StoreState.kyc_status``."""
         concluded = row.get("state") in {"approved", "suitable", "conditional"}
-        recorded_at, due_at = row.get("recorded_at"), row.get("next_review_due_at")
+        due_at = row.get("next_review_due_at")
         return {
             **row,
-            "recheck_required": bool(concluded and changed_at and recorded_at and recorded_at < changed_at),
+            "recheck_required": concluded and unchecked,
             "overdue": bool(concluded and due_at and due_at < now),
         }
 
@@ -2519,7 +2544,7 @@ class CustomerIdentityApplicationService:
         return item
 
     def _registration_actions(self, state: StoreState, view: LegendFlowRegistration, context: ActorContext) -> list[str]:
-        if view.status != "unsubmitted" and self._staff(context, {"cms_operator"}) and not self._awaiting_source(state, view):
+        if view.status != "unsubmitted" and self._staff(context, {"cms_operator"}) and not self._in_question(state, view):
             return ["request_legendflow_correction"]
         return []
 
@@ -2540,8 +2565,11 @@ class CustomerIdentityApplicationService:
         waiting = state.unresolved_identities(context.tenant_id)
         return _Outcome(customer.to_api(self._customer_actions(customer, context, waiting)), status, "customer", customer.id, customer.version)
 
-    def _application_outcome(self, app: Application, context: ActorContext, status: int) -> _Outcome:
-        return _Outcome(app.to_api(self._application_actions(app, context)), status, "application", app.id, app.version)
+    def _application_view(self, state: StoreState, app: Application, context: ActorContext) -> dict[str, Any]:
+        return {**app.to_api(self._application_actions(app, context)), "kyc_status": state.kyc_status(app)}
+
+    def _application_outcome(self, state: StoreState, app: Application, context: ActorContext, status: int) -> _Outcome:
+        return _Outcome(self._application_view(state, app, context), status, "application", app.id, app.version)
 
     def _merge_outcome(self, case: MergeCase, context: ActorContext, status: int) -> _Outcome:
         return _Outcome(case.to_api(self._merge_actions(case, context)), status, "merge_case", case.id, case.version)
