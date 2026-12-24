@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import type { M01Api } from "./api";
+import { reviewLabel } from "./labels";
 import type { LegendFlowRegistrationSummary, RegistrationPage, RegistrationQuery, ViewState } from "./types";
 import { failedState, localTime } from "./viewState";
 
@@ -22,7 +23,7 @@ type Props = {
 };
 
 type Request = {
-  filters: Pick<RegistrationQuery, "state" | "hasOpenCorrection">;
+  filters: Pick<RegistrationQuery, "state" | "hasOpenCorrection" | "reviewState">;
   cursors: string[];
   focus?: string;
   restarted?: boolean;
@@ -88,6 +89,14 @@ function Queue({ api, identityKey, customerId, session, allowCorrectionFilter = 
           {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>
+      <label>人工核對進度
+        <select name="review_state" value={filters.reviewState ?? ""} onChange={event =>
+          first({ ...filters, reviewState: (event.target.value || undefined) as RegistrationQuery["reviewState"] })}>
+          <option value="">全部進度</option>
+          {Object.entries(reviewLabel).filter(([value]) => allowCorrectionFilter || value !== "awaiting_correction")
+            .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </label>
       {allowCorrectionFilter && <label>未結更正要求
         <select name="has_open_correction" value={String(filters.hasOpenCorrection ?? "")} onChange={event =>
           first({ ...filters, hasOpenCorrection: event.target.value === "" ? undefined : event.target.value === "true" })}>
@@ -103,17 +112,19 @@ function Queue({ api, identityKey, customerId, session, allowCorrectionFilter = 
       reference={result.problem.correlation_id} previous={result.problem.status === 503 ? previous : undefined}
       retry={() => setRequest({ filters, cursors, previous })} />}
     {page && (page.items.length === 0
-      ? <StatePanel kind="empty" scope="網站註冊收件" updated={localTime(page.as_of)} clear={() => first({})} />
+      ? <StatePanel kind="empty" scope={filters.reviewState && filters.reviewState !== "checked" ? "目前沒有待核對資料" : "網站註冊收件"} updated={localTime(page.as_of)} clear={() => first({})} />
       : <>
         <p role="status">截至 {localTime(page.as_of)}，本頁 {page.items.length} 筆。自動檢核結果仍需人工核對。</p>
         <div className="m01-table-scroll"><table>
           <thead><tr><th>客戶</th><th>收件／版本</th><th>收件時間</th><th>問卷版本</th>
-            <th>來源檢核狀態</th><th>未結更正要求</th><th>操作</th></tr></thead>
+            <th>來源檢核狀態</th><th>未結更正要求</th><th>人工核對進度</th><th>操作</th></tr></thead>
           <tbody>{page.items.map(row => <tr key={row.id}>
             <td>{row.customer_id}</td><td>{row.id}／第 {row.version} 版</td>
             <td>{localTime(row.created_at)}</td><td>{row.answers_version ?? "未提供"}</td>
             <td>{labels[row.state]}</td>
             <td>{row.has_open_correction === undefined ? "未提供" : row.has_open_correction ? "有" : "無"}</td>
+            <td>{[reviewLabel[row.review_state], row.has_source_conflict && "來源衝突待釐清",
+              row.has_open_investigation && "同步調查中", row.identity_review_pending && "身分待釐清"].filter(Boolean).join("・")}</td>
             <td><button type="button" className="worklist-reload" aria-label={`開啟收件 ${row.id}`}
               autoFocus={row.id === request?.focus} onClick={() => {
                 if (session) returns.set(session, { scope, request: { filters, cursors, focus: row.id } });

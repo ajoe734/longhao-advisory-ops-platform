@@ -1142,12 +1142,23 @@ class CustomerIdentityApplicationService:
         missing = view.status == "sync_failed" or bool(_MISSING_COPY & set(view.inconsistency_codes))
         return missing and not self._source_damage_confirmed(state, view)
 
+    def _in_question(self, state: StoreState, view: LegendFlowRegistration) -> bool:
+        """The transfer still has to be investigated. After confirmed damage the content is the problem."""
+        differs = view.status == "sync_failed" or bool(_SOURCE_CODES & set(view.inconsistency_codes))
+        return differs and not self._source_damage_confirmed(state, view)
+
+    def _with_findings(self, state: StoreState, view: LegendFlowRegistration) -> LegendFlowRegistration:
+        """Readers must see a finished investigation, or they would start another one."""
+        if not self._source_damage_confirmed(state, view):
+            return view
+        return replace(view, inconsistency_codes=[*view.inconsistency_codes, "source_damage_confirmed"])
+
     def _review_blockers(self, state: StoreState, registration: LegendFlowRegistration, view: LegendFlowRegistration) -> list[str]:
         """Why this version cannot be accepted. The reviewer sees the same list the command enforces."""
         found = [
             ("registration_not_submitted", view.submission_state == "unsubmitted"),
-            ("source_check_required", view.status == "sync_failed" or bool(_SOURCE_CODES & set(view.inconsistency_codes))),
-            ("content_unresolved", bool(set(view.inconsistency_codes) - _SOURCE_CODES)),
+            ("source_check_required", self._in_question(state, view)),
+            ("content_unresolved", bool(set(view.inconsistency_codes) - _SOURCE_CODES) or self._source_damage_confirmed(state, view)),
             ("source_conflict_open", self._open_conflict(state, registration)),
             ("correction_awaiting_new_version", self._review_state(state, registration) == "awaiting_correction"),
             ("identity_review_pending", view.customer_id in state.unresolved_identities(view.tenant_id)),
@@ -1371,7 +1382,7 @@ class CustomerIdentityApplicationService:
                 "customer_id": view.customer_id,
                 "version": registration.version,
                 "state": view.status,
-                "inconsistency_codes": list(view.inconsistency_codes),
+                "inconsistency_codes": list(self._with_findings(state, view).inconsistency_codes),
                 "review_state": self._review_state(state, registration, corrections=decides),
                 "blockers": blockers,
                 "allowed_actions": self._review_actions(state, registration, view, blockers, context),
@@ -1430,8 +1441,7 @@ class CustomerIdentityApplicationService:
                 row.status == "sent" for row in state.open_corrections(registration)
             ):
                 actions.append("request_legendflow_correction")
-            in_question = view.status == "sync_failed" or bool(_SOURCE_CODES & set(view.inconsistency_codes))
-            if in_question and not self._source_damage_confirmed(state, registration) and not any(
+            if self._in_question(state, view) and not any(
                 row.status == "open" for row in state.of_registration(state.sync_investigations, registration)
             ):
                 actions.append("request_registration_sync_investigation")
@@ -1563,7 +1573,7 @@ class CustomerIdentityApplicationService:
             operator = self._staff(context, {"cms_operator"})
             requests = state.open_corrections(registration) if operator else []
             view = self._as_checked(state, registration)
-            data = view.to_api(
+            data = self._with_findings(state, view).to_api(
                 self._registration_actions(state, view, context) if not requests else [],
                 self._duplicate_review_case_ids(state, view.customer_id, context),
             )

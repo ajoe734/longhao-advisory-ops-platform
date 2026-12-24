@@ -1,6 +1,6 @@
 export type CustomerStatus = "prospect" | "applicant" | "active" | "inactive" | "blocked" | "merged";
 export type ApplicationState = "draft" | "customer_signed" | "due_diligence_pending" | "review_in_progress" | "accepted" | "rejected" | "withdrawn";
-export type MergeState = "proposed" | "approved" | "rejected" | "applied";
+export type MergeState = "proposed" | "approved" | "rejected" | "applied" | "evidence_requested";
 
 export interface Customer {
   id: string;
@@ -40,7 +40,24 @@ export interface Application {
   business_clearance: "pending" | "approved" | "denied" | "expired";
   payment_status: "not_required" | "pending" | "authorized" | "paid" | "refunded" | "disputed";
   contract_id?: string | null;
+  withdrawn_at?: string | null;
+  withdrawal_reason_code?: string | null;
+  withdrawal_note?: string | null;
 }
+
+/** null means the source could not be read. It is never shown as an empty list. */
+export interface MergeImpactSide {
+  side: "source" | "target";
+  customer_id: string;
+  linked_customer_ids: string[];
+  applications: Array<{ application_id: string; state: string }>;
+  consents: Array<{ consent_id: string; purpose: string; document_version: string; granted: boolean; recorded_at: string }>;
+  contracts: Array<{ contract_id: string; state: string; effective_at: string | null; terminated_at: string | null }> | null;
+  portfolios: Array<{ entitlement_id: string; contract_id: string; service_code: string; state: string; valid_until: string | null }> | null;
+  unsettled_money: boolean | null;
+}
+
+export type MergeBlocker = "merge_impact_unavailable" | "merge_ownership_unresolved" | "merge_retention_blocked";
 
 export interface MergeCase {
   id: string;
@@ -54,6 +71,11 @@ export interface MergeCase {
   status: MergeState;
   proposer_id: string;
   reviewer_id: string | null;
+  reason_code?: string;
+  evidence_asset_ids?: string[];
+  reviewer_evidence_asset_ids?: string[];
+  identity_evidence_required?: boolean;
+  impact?: { blockers: MergeBlocker[]; customers: MergeImpactSide[] } | null;
 }
 
 export interface SourceSlice<T = Record<string, unknown>> {
@@ -67,6 +89,7 @@ export interface SourceSlice<T = Record<string, unknown>> {
 export interface Customer360 {
   customer: Customer;
   sources: SourceSlice[];
+  identity_review?: { pending: boolean; case_ids: string[] };
 }
 
 export type LegendFlowRegistrationState = "unsubmitted" | "sync_failed" | "attachment_unreadable" | "data_inconsistent" | "validated";
@@ -77,6 +100,7 @@ export interface LegendFlowRegistrationAttachment {
   sha256: string;
   media_type: string;
   state: "readable" | "unreadable";
+  size_bytes?: number;
 }
 
 export interface LegendFlowRegistration {
@@ -106,12 +130,21 @@ export interface LegendFlowRegistration {
 export type LegendFlowRegistrationSummary = Pick<LegendFlowRegistration,
   "id" | "customer_id" | "version" | "event_id" | "event_version" | "answers_version"
   | "submission_state" | "state" | "occurred_at" | "created_at"
-> & { has_open_correction?: boolean };
+> & {
+  has_open_correction?: boolean;
+  review_state: ReviewState;
+  has_source_conflict: boolean;
+  has_open_investigation: boolean;
+  identity_review_pending: boolean;
+};
+
+export type ReviewState = "awaiting_review" | "recheck_required" | "awaiting_correction" | "not_accepted" | "checked";
 
 export interface RegistrationQuery {
   state?: LegendFlowRegistrationState;
   customerId?: string;
   hasOpenCorrection?: boolean;
+  reviewState?: ReviewState;
   cursor?: string;
   limit?: number;
 }
@@ -138,6 +171,78 @@ export interface RegistrationCorrectionRequest {
   reason_code: string;
   state: "queued" | "sent" | "retry" | "manual_recovery";
   provider_reference: string | null;
+  supplements_request_id?: string | null;
+  resolution?: "resolved" | "application_withdrawn" | null;
+  resolved_at?: string | null;
+}
+
+export interface QuestionAnswer {
+  question_id: string;
+  answer_type: string;
+  text_value?: string | null;
+  choice_codes?: string[];
+  number_value?: string | null;
+  boolean_value?: boolean | null;
+  date_value?: string | null;
+}
+
+export interface AnswerSheet {
+  registration_version: number;
+  answers_version: string | null;
+  status: "available" | "unstructured" | "unverified" | "restricted";
+  items: QuestionAnswer[];
+}
+
+export interface RegistrationReview {
+  id: string;
+  registration_id: string;
+  registration_version: number;
+  reviewer_id: string;
+  conclusion: "accepted" | "not_accepted";
+  item_codes: string[];
+  reason_code: string | null;
+  ruleset_version: string;
+  reviewed_at: string;
+}
+
+export interface SyncInvestigation {
+  id: string;
+  version: number;
+  created_at: string;
+  allowed_actions: string[];
+  registration_id: string;
+  registration_version: number;
+  source_event_id: string;
+  asset_ids: string[];
+  reason_code: string;
+  requested_by: string;
+  state: "open" | "repaired" | "source_damaged";
+  resolution_reason: string | null;
+  resolved_by: string | null;
+  resolved_at: string | null;
+}
+
+/** Everything one person needs to conclude on one received version. Read on demand and audited. */
+export interface ReviewWorkspace {
+  registration_id: string;
+  tenant_id: string;
+  customer_id: string;
+  version: number;
+  state: LegendFlowRegistrationState;
+  inconsistency_codes: string[];
+  review_state: ReviewState;
+  blockers: string[];
+  allowed_actions: string[];
+  versions: LegendFlowRegistration[];
+  reviews: RegistrationReview[];
+  checks: Array<{ id: string; registration_version: number; state: string; inconsistency_codes: string[]; checked_at: string }>;
+  conflicts: Array<{ id: string; kept_version: number; event_id: string; event_version: number; code: string;
+    answers_version: string | null; answer_snapshot_asset_id: string | null; answer_sha256: string | null; received_at: string }>;
+  investigations: SyncInvestigation[];
+  corrections: Array<RegistrationCorrectionRequest & { original_registration_version: number | null; note: string | null }>;
+  answers: AnswerSheet[];
+  customer_messages: { status: "available" | "unavailable";
+    items: Array<{ case_id: string; state: string; category: string; opened_at: string }> } | null;
 }
 
 export interface Page<T> {
