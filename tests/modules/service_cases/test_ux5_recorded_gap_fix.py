@@ -532,6 +532,78 @@ def test_missing_evidence_refusals_are_audited_with_case_identity(m13, agent):
         )
 
 
+def test_unapproved_knowledge_refusals_are_audited_with_case_identity(m13, agent):
+    """The approval lookup is a business decision, so its refusal is audited and still precedes the case lookup."""
+    service = m13["service"]
+    repo = m13["repository"]
+    controller = M13Controller(service)
+    case_id = create_case(service, agent, "unapproved-source-case").data["id"]
+    unknown = str(uuid4())
+    body = draft_body(approved_source_refs=[unknown])
+    key = "unapproved-source-draft"
+    corr = str(uuid4())
+    refusals = []
+    # The second call retries the first one; the third names a case that does not exist.
+    for cid in (case_id, case_id, str(uuid4())):
+        before = repo.snapshot()
+        resp = controller.handle(
+            "draft_service_response", agent, path={"case_id": cid}, body=body,
+            headers={"X-Correlation-Id": corr, "Idempotency-Key": key, "If-Match": '"1"'},
+        )
+        assert (resp.status, resp.body["code"]) == (422, "source_ref_not_approved"), resp.body
+        assert resp.body["field_errors"][0]["field"] == "approved_source_refs"
+        _assert_single_rejection(
+            before, repo.snapshot(),
+            tenant_id=TENANT, actor_id=agent.actor_id, action="draft_service_response",
+            reason_code="source_ref_not_approved", correlation_id=corr,
+            aggregate_type="service_case", aggregate_id=cid,
+        )
+        refusals.append(resp.body)
+    assert refusals[0] == refusals[1] == refusals[2]
+
+    # A refusal leaves no receipt behind: the same command succeeds once the source is approved, and only once.
+    m13["knowledge_base"].approve(TENANT, body["knowledge_version"], unknown)
+    headers = {"Idempotency-Key": key, "If-Match": '"1"'}
+    first = controller.handle("draft_service_response", agent, path={"case_id": case_id}, body=body, headers=headers)
+    assert first.status == 202, first.body
+    drafted = repo.snapshot()
+    assert len(drafted.response_drafts) == 1
+    replay = controller.handle("draft_service_response", agent, path={"case_id": case_id}, body=body, headers=headers)
+    assert replay.headers["Idempotency-Replayed"] == "true" and replay.body["id"] == first.body["id"]
+    assert repo.snapshot() == drafted
+
+
+def test_receipt_role_refusals_are_audited(m13, agent):
+    """Only the messaging adapter may post receipts; anyone else is refused before the body is trusted."""
+    repo = m13["repository"]
+    controller = M13Controller(m13["service"])
+    response_id = str(uuid4())
+    body = {
+        "event_id": str(uuid4()), "response_id": response_id, "provider_message_ref": "synthetic-ref",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW),
+        "provider_receipt_asset_id": str(uuid4()),
+    }
+    for payload, target in [
+        (body, response_id),
+        ({**body, "response_id": "not-a-uuid"}, None),
+        ({}, None),
+    ]:
+        corr = str(uuid4())
+        before = repo.snapshot()
+        resp = controller.handle(
+            "receive_service_response_receipt", agent, body=payload,
+            headers={"X-Correlation-Id": corr, "Idempotency-Key": "receipt-wrong-role"},
+        )
+        assert (resp.status, resp.body["code"]) == (403, "forbidden"), resp.body
+        assert response_id not in str(resp.body)
+        _assert_single_rejection(
+            before, repo.snapshot(),
+            tenant_id=TENANT, actor_id=agent.actor_id, action="receive_service_response_receipt",
+            reason_code="forbidden", correlation_id=corr,
+            aggregate_type="service_response", aggregate_id=target,
+        )
+
+
 def test_single_unified_rejection_audit_path():
     assert hasattr(ServiceCaseService, "_record_rejection")
     assert not hasattr(ServiceCaseService, "_audit_failure")
