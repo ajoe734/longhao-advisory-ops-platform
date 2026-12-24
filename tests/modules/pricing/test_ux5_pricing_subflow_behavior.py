@@ -9,11 +9,11 @@ Every price, policy, plan, approval and receipt here is synthetic. None is compa
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime
 import json
 import sqlite3
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,7 +31,7 @@ from modules.pricing.repository import SQLiteQuoteRepository
 from qa.test_ux_v4_compliance import CompanyAuthorityFixture
 from qa.test_ux_v4_matching import TwoTenantAuthenticator
 from qa.test_ux_v4_subscriptions import SubscriptionSeeder
-from test_ux5_assessment_authority import FakeAuthority, FakeSource
+from test_ux5_assessment_authority import EVIDENCE, GRANT, REF, SNAPSHOT, FakeAuthority, FakeSource
 from test_ux5_plan_versions import HOUR, LIVE, QUOTE_TERMS, active, blocked, decide, reading
 from test_ux5_quote_commands import Sources
 
@@ -260,3 +260,121 @@ def test_gap_a_e03_a_plan_that_stopped_new_business_takes_no_new_quote(case, sta
         raise BrokenSetup from exc
     response = case.create()
     assert not response.is_success, (state, response.status_code, response.json()["status"])
+
+
+# UC-13-B
+
+
+def grant(case, *, revision="read-7", **evidence):
+    """A live grant and one source snapshot for the same opportunity the quote belongs to."""
+    actor = PERSONAS_BY_KEY[SALES].principal()
+    ref = replace(REF, tenant_id=actor.tenant_id, case_id=UUID(case.opportunity), customer_id=UUID(case.customer))
+    case.host.authority.grant = replace(GRANT, principal=actor, owner_actor_id=actor.actor_id, revision=revision, ref=ref)
+    case.host.source.snapshot = replace(SNAPSHOT, ref=ref, evidence=replace(EVIDENCE, **evidence))
+
+
+def assessment(case, persona=SALES, revision="read-7", method="GET"):
+    return case.send(persona, method, f"/pricing/opportunities/{case.opportunity}/assessment", version=revision)
+
+
+def current_service(host, **changes):
+    """Fixed terms for the service the customer already has, from the contract in effect."""
+    contract = host.world.modules["M02"].repository.snapshot().contracts[(host.world.tenant_id, host.member["contract_id"])]
+    [window], [selection] = contract.terms_snapshot["service_windows"], contract.service_selections
+    start, end = (datetime.fromisoformat(window[name]).date() for name in ("starts_at", "ends_at"))
+    return {"service_code": selection["service_code"], "service_scope": "共用模型訊號與標準會員服務",
+            "package_version_id": contract.package_version_id, "tax_mapping_version": selection["tax_mapping_version"],
+            "amount": selection["quoted_price"]["amount"], "service_start": start, "service_end": end, **changes}
+
+
+def test_b_n01_a_forecast_stays_inside_and_the_customer_sees_only_the_fixed_terms(host, case):
+    grant(case)
+    with untouched(host):
+        result = ok(assessment(case))["result"]
+        # A higher fee with a lower retention is worse here, and the original offer stays on record beside it.
+        assert [result[side]["expected_contribution"] for side in ("original", "proposal")] == ["670.0", "450.0"]
+        assert (result["delta"], result["mode"]) == ("-220.0", "internal_simulation")
+        assert ok(case.create(), 201)["status"] == "pending_approval"
+        assert ok(case.review(reason="續約機率 0.5，成本底線 970"))["status"] == "awaiting_customer"
+        assert ok(case.preview()) == {
+            "quote_id": case.id, "version": 1, "service_code": "synthetic-advisory",
+            "service_scope": "研究說明與風險討論", "fixed_price": {"amount": "1200", "currency": "TWD"},
+            "billing_interval": "year", "relationship": "parallel", "service_start": "2027-01-01",
+            "service_end": "2028-01-01", "start_condition": "契約生效後開始", "withdrawal_condition": "成立前可撤回",
+            "valid_from": LIVE.isoformat(), "valid_until": END.isoformat(),
+        }
+        with case.refuses(403, "QUOTE_ACCESS_DENIED") as answer:
+            answer(case.preview(SALES))
+        with case.refuses(403, "ASSESSMENT_ACCESS_DENIED") as answer:
+            answer(assessment(case, OPS))
+        # Reading the forecast again gives the same figures. Nothing about the quote changed them.
+        assert ok(assessment(case))["result"] == result
+
+
+def test_b_e01_a_restricted_purpose_gives_no_figures_and_approved_terms_can_still_be_quoted(host, case):
+    grant(case, purpose="other")
+    with untouched(host):
+        with case.refuses(404, "ASSESSMENT_NOT_FOUND") as answer:
+            answer(response := assessment(case))
+        assert not tells(response.json(), "result", "score", "contribution", "evidence")
+        assert ok(case.create(), 201)["status"] == "pending_approval"
+        grant(case, revision="read-8")
+        with case.refuses(412, "STALE_ASSESSMENT") as answer:
+            answer(assessment(case))
+        assert ok(assessment(case, revision="read-8"))["result"]["evidence"]["purpose"] == "commercial_assessment"
+
+
+def test_b_e03_without_an_approved_policy_a_quote_is_only_a_trial_until_it_is_confirmed_again(host, case):
+    policy, case.originals.policy = case.originals.policy, None
+    with untouched(host):
+        assert ok(case.create(), 201)["status"] == "internal_simulation"
+        trial = case.read()
+        with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+            answer(case.review())
+        with case.refuses(409, "QUOTE_PREVIEW_UNAVAILABLE") as answer:
+            answer(case.preview())
+        with case.refuses(409, "QUOTE_APPROVAL_REQUIRED") as answer:
+            answer(case.receipt("accepted"))
+        # Approving the policy later does not promote the trial that was made without it.
+        case.originals.policy = policy
+        with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+            answer(case.review())
+        with case.refuses(409, "QUOTE_PREVIEW_UNAVAILABLE") as answer:
+            answer(case.preview())
+        assert not case.accepted()
+        confirmed = ok(case.revise("terms-1"))
+        assert (confirmed["number"], confirmed["status"]) == (2, "pending_approval")
+        assert ok(case.review())["status"] == "awaiting_customer"
+        assert ok(case.preview())["version"] == 2
+        assert case.read(version=1) == trial
+    sales, checker = str(actor_id(SALES)), str(actor_id(CHECKER))
+    assert case.audit() == [("create_quote", sales, 1), ("revise_quote", sales, 2), ("decide_quote", checker, 3)]
+
+
+@gap("G3: a dearer quote for the service already in force passes as an added service")
+def test_gap_b_n01_the_same_service_cannot_be_sold_again_as_an_added_one(host, case):
+    terms = current_service(host, relationship="parallel", amount="48000.00")
+    case.originals.policy = replace(case.originals.policy, service_code=terms["service_code"])
+    case.originals.terms["terms-1"] = replace(QUOTE_TERMS, **terms)
+    response = case.create()
+    assert not response.is_success, (response.status_code, response.json()["status"], terms["service_code"])
+
+
+@gap("G4: an assessment can only be read; its assumptions and choice are never saved")
+def test_gap_b_n01_an_assessment_can_be_saved(case):
+    grant(case)
+    ok(assessment(case))
+    response = assessment(case, method="POST")
+    assert response.is_success, response.status_code
+
+
+@gap("G5: a restricted purpose looks exactly like a case that does not exist")
+def test_gap_b_e01_the_owner_learns_that_the_purpose_is_restricted(case):
+    grant(case, purpose="other")
+    restricted = assessment(case)
+    case.host.authority.grant = None
+    hidden = assessment(case)
+    if hidden.status_code != 404:
+        raise BrokenSetup(hidden.status_code, hidden.text)
+    seen = [(r.status_code, r.json()["code"]) for r in (restricted, hidden)]
+    assert seen[0] != seen[1], seen
