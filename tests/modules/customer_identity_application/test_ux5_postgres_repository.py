@@ -27,7 +27,7 @@ from modules.customer_identity_application.domain import (
     StaleVersionError, ValidationError, canonical_hash,
 )
 from modules.customer_identity_application.ports import (
-    FakeCustomerSources, FakeEvidenceStore, FakeIdentityProvider, VerifiedIdentity,
+    FakeCustomerSources, FakeEvidenceStore, FakeIdentityProvider, SourceSnapshot, VerifiedIdentity,
 )
 from modules.customer_identity_application.postgres_repository import PostgresRepository
 from modules.customer_identity_application.repository import Scope
@@ -410,6 +410,10 @@ def test_applications_touches_withdrawal_consent_and_alias(pg, operator, supervi
     assert saved.document_sha256 == "b"*64
     source = create_customer(a, operator, PROOF_B, "app-other").data["id"]
     [case] = b.list_customer_merges(supervisor).data["items"]
+    for owner in (source, customer):
+        b.customer_sources.set(TENANT, owner, [
+            SourceSnapshot("contracts", "available", None, []), SourceSnapshot("finance", "available", None, []),
+        ])
     b.decide_customer_merge(supervisor, case["id"], {
         "decision": "approve", "reason_code": "fixture", "evidence_asset_ids": [PROOF_A],
     }, expected_version=1, idempotency_key="merge-case")
