@@ -6,7 +6,7 @@
 
 ## 7 項需修改的重跑結果
 
-基準 `origin/dev@b5437d063c807591f95df925000bb54d2dda9246`，已含 `d845030e91c7663f6fd2b10eaa4c929ee66282e8`。7 項全部重現，沒有一項已被修正。
+基準 `origin/dev@b799d46aef3394e50c0016e3355b88009b116f8a`，已含 `d845030e91c7663f6fd2b10eaa4c929ee66282e8`。7 項全部重現，沒有一項已被修正。開工時的 `b5437d063c807591f95df925000bb54d2dda9246` 結果相同。
 
 ```bash
 PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q --runxfail --tb=line \
@@ -30,7 +30,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q --runxfail --
 
 ## 修正前重現
 
-[test_ux5_recorded_gap_fix.py](test_ux5_recorded_gap_fix.py) 經 `create_app` 的 HTTP 路由執行。以下是以基準版 `service.py` 執行目前測試檔的輸出。
+[test_ux5_recorded_gap_fix.py](test_ux5_recorded_gap_fix.py) 經 `create_app` 的 HTTP 路由執行。以下是把目前測試檔放進上述基準的匯出快照後執行的輸出。
 
 ```bash
 PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q -rs tests/modules/matching/test_ux5_recorded_gap_fix.py
@@ -50,7 +50,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q -rs tests/mod
 
 - 修正前，只有待釐清的結果，或含待釐清候選的結果，才能登記。修正後，無匹配也可以登記。
 - 合資格且沒有待釐清候選的結果仍拒絕。過期或尚未評估的結果也仍拒絕。
-- 原判斷 `has_exception` 已取代並移除，程式沒有殘留引用，只剩 DEV-19 缺口表的文字紀錄。`request_clarification` 只有這一個處理位置，沒有新舊兩套路徑。
+- 原判斷 `has_exception` 已取代並移除，模組程式沒有殘留引用。`request_clarification` 只有這一個處理位置，沒有新舊兩套路徑。
 - `rules.py`、`domain.py`、`http.py`、共用契約與資料結構都沒有修改。登記釐清不會改變結論、候選或統計。
 
 ## 驗收對照
@@ -71,24 +71,24 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q -rs tests/mod
 
 ## 實跑結果
 
-Python 3.12.3、pytest 9.2.0，命令同上。模組測試逐檔在前景執行。
+Python 3.12.3、pytest 9.2.0，命令同上。受測版本為 `f769f310`，之後只更新說明文件。模組測試分段執行。
 
 | 對象 | 退出碼 | 結果 |
 |---|---|---|
 | `test_ux5_recorded_gap_fix.py` | 0 | 7 通過、0 略過 |
 | `qa/test_ux_v4_matching.py` | 0 | 8 通過、0 略過 |
-| `test_ux5_matching_subflow_behavior.py` | **1** | 7 通過、17 xfail、1 失敗（G6 的 `XPASS(strict)`） |
+| `test_ux5_matching_subflow_behavior.py` | 0 | 8 通過、17 xfail、0 略過 |
 | `tests/modules/matching` 其餘 12 個 pytest 檔 | 各 0 | 259 通過、12 略過 |
 | `node --test tests/modules/matching/*.test.mjs` | 0 | 165 通過、0 略過 |
 
 12 項略過都是既有的 PostgreSQL 多連線案例，只在 hosted CI 執行：`test_ux5_postgres_recovery.py` 8 項、`test_ux5_matching_migration.py` 4 項。
 
-## 待補範圍
+## DEV-19 測試與說明的更新
 
-**模組全套目前退出 1，在下列範圍核准前不能交審。** G6 已修正，DEV-19 的 strict xfail 因此變成非預期通過。需要修改：
+G6 修正後，DEV-19 的 strict xfail 變成非預期通過。Supervisor 補入範圍後更新兩個檔案：
 
-1. `tests/modules/matching/test_ux5_matching_subflow_behavior.py`：刪除第 431 行的 `@product_gap("G6", ...)`，斷言不變。以 `--runxfail` 單獨執行該案，結果為 1 通過。
-2. `tests/modules/matching/ux5-matching-subflow-behavior.md`：註明 G6 已由本卡修正，並更新剩餘缺口數與執行結果。
+1. [test_ux5_matching_subflow_behavior.py](test_ux5_matching_subflow_behavior.py)：只刪除 G6 的 `@product_gap` 標記，斷言不變。該案現在是一般回歸測試。
+2. [ux5-matching-subflow-behavior.md](ux5-matching-subflow-behavior.md)：註明 G6 已修正，並更新剩餘缺口數與執行結果。
 
 ## 未完成與接回
 
