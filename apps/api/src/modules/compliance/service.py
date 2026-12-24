@@ -940,9 +940,9 @@ class ComplianceService:
             raise PlatformError(409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
         at = _at()
         decision_record = self._decision_evidence(cmd, actor, at)
-        if not policy.distinct_evidence(
-            row["document_evidence"], row["training_evidence"], row["filing_receipt"], decision_record["evidence"],
-        ):
+        # A submission older than the attachment rule may reuse its own attachments; it must stay returnable.
+        attachments = (row["document_evidence"], row["training_evidence"], row["filing_receipt"])
+        if not all(policy.distinct_evidence(item, decision_record["evidence"]) for item in attachments):
             raise PlatformError(409, "COMPLIANCE_REVIEW_EVIDENCE_REUSED")
         row["decision"] = decision_record
         if decision == "approve":

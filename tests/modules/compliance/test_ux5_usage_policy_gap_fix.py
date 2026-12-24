@@ -606,3 +606,81 @@ def test_records_committed_before_the_rule_stay_verifiable_but_no_longer_apply(p
     assert renewed["uses"][:1] == used["uses"]
     assert _cited_revisions(renewed) == {**dict.fromkeys(ALL_DOCUMENTS, 1), first: 2, second: 2}
     assert_verifiable()
+
+
+@pytest.mark.parametrize("duplicate", ["same_asset", "same_content", "receipt_is_document"])
+def test_reused_attachments_submitted_before_the_rule_can_be_returned_and_replaced(
+    platform, schemas, monkeypatch, duplicate,
+):
+    client, runtime = platform
+    doc = "contract"
+    board = _enact_docs(client, runtime, schemas, (doc,))
+    [effective_v1] = versions(board, doc)
+
+    shared = f"合成重複附件 {uuid4()}"
+    legacy = _proposal(client, doc, document_asset_id=asset(client, shared, REVIEWER)["asset_id"])
+    if duplicate == "same_asset":
+        legacy["training_asset_id"] = legacy["document_asset_id"]
+    elif duplicate == "same_content":
+        legacy["training_asset_id"] = asset(client, shared, REVIEWER)["asset_id"]
+        assert legacy["training_asset_id"] != legacy["document_asset_id"]
+    else:
+        legacy["filing_receipt_asset_id"] = legacy["document_asset_id"]
+
+    # Recreate a submission accepted before the rule existed; every later step uses the real rule.
+    propose_version, propose_key = board["version"], str(uuid4())
+    with monkeypatch.context() as patch:
+        patch.setattr(policy, "distinct_evidence", lambda *_: True)
+        submitted = checked(
+            write(client, "/policies/versions", legacy, REVIEWER, version=propose_version, key=propose_key),
+            201, schemas, "CompliancePolicyBoard",
+        )
+    row = versions(submitted, doc)[-1]
+    assert row["state"] == "submitted"
+
+    def rejected(action: str, code: str, **overrides) -> None:
+        body = _decision_body(client, row, doc, action, **overrides)
+        before = _counts(runtime)
+        problem(write(client, "/policies/decisions", body, SUPERVISOR, version=submitted["version"]), 409, code)
+        assert _delta(runtime, before) == (0, 0, 0, 0)
+        current = _board(client, schemas)
+        assert (current["version"], current["lines"]) == (submitted["version"], submitted["lines"])
+
+    # Fresh review evidence cannot make up for reused attachments.
+    rejected("approve", "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
+    # The review evidence itself must still differ from every attachment, by id and by content.
+    same_content = asset(client, shared, SUPERVISOR)["asset_id"]
+    for reused in {legacy["document_asset_id"], legacy["training_asset_id"], legacy["filing_receipt_asset_id"], same_content}:
+        rejected("return", "COMPLIANCE_REVIEW_EVIDENCE_REUSED", evidence_asset_id=reused)
+
+    return_body = _decision_body(client, row, doc, "return", reason="合成附件重複退回補件")
+    return_key = str(uuid4())
+    before = _counts(runtime)
+    returned = checked(
+        write(client, "/policies/decisions", return_body, SUPERVISOR, version=submitted["version"], key=return_key),
+        200, schemas, "CompliancePolicyBoard",
+    )
+    assert _delta(runtime, before) == (1, 1, 1, 0)
+    assert returned["version"] == submitted["version"] + 1
+    returned_row = versions(returned, doc)[-1]
+    assert returned_row == {**row, "state": "returned", "decision": returned_row["decision"]}
+    assert returned_row["decision"]["decision"] == "return"
+    assert returned_row["effective_at"] is None
+    assert versions(returned, doc)[0] == effective_v1
+
+    # A complete replacement is approved without rewriting either earlier version.
+    final = _enact_docs(client, runtime, schemas, (doc,))
+    history = versions(final, doc)
+    assert [item["state"] for item in history] == ["superseded", "returned", "approved"]
+    assert history[0] == {**effective_v1, "state": "superseded"}
+    assert history[1] == returned_row
+    for marker, operation, version, key, body, saved in (
+        (REVIEWER, PROPOSE, propose_version, propose_key, legacy, submitted),
+        (SUPERVISOR, POLICY_DECIDE, submitted["version"], return_key, return_body, returned),
+    ):
+        found = _lookup(client, {
+            "operation": operation, "aggregate_id": str(TENANT), "expected_version": version - 1,
+            "idempotency_key": key, "payload": body,
+        }, marker)
+        assert found["kind"] == "accepted"
+        assert found["result"] == {**saved, "allowed_actions": []}
