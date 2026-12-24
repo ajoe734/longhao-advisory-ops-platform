@@ -31,6 +31,88 @@ Run the hermetic codec, subprocess and decision regressions with:
 python3 -m unittest discover -s tools/development-orchestrator -p 'test_claude_permission_prompt_mcp.py' -v
 ```
 
+## Approval code follows the dispatcher
+
+A Claude worker is judged by two programs: the `permission_broker.py` hook named
+in `.claude/settings.local.json` and the `claude_permission_prompt_mcp.py` bridge
+named in the MCP config. Both come from the release that launched the worker,
+whatever state the canonical checkout is in.
+
+`bind_approval_release` (`provider_permissions.py`) runs for every new or resumed
+Claude process. It takes the directory the running dispatcher was itself loaded
+from, stamps it into the worker as `ORCH_APPROVAL_TOOL_ROOT`, and passes an MCP
+config copy under `.orchestrator/approval-mcp/` that names the same directory.
+The hook command in the settings file reads that variable and names no release.
+
+| Situation | Approval code used | `reason` in the activity log |
+| --- | --- | --- |
+| Synced hook | dispatcher's release, hook and bridge | none |
+| Settings missing, unreadable or without the hook | dispatcher's release; the hook is passed with `--settings` | `hook_not_installed` |
+| Hook still names a fixed directory (not yet synced) | that directory, hook and bridge | `hook_pinned_to_other_version` |
+| Hooks name different or unreadable directories | none, every tool call is denied | `hook_version_undetermined` |
+| The chosen directory cannot load the approval code | none, every tool call is denied | `approval_runtime_unusable` |
+| The MCP config copy cannot be written | none, every tool call is denied | `approval_mcp_config_unwritable` |
+
+If files disappear after launch, the hook exits 2 and Claude Code blocks the call.
+Interactive sessions carry no `ORCH_RUN_ID` and keep using the canonical checkout.
+
+**Why this cannot drift like `current` did.** A sync run from a release copy once
+wrote `.artifacts/releases/current/...` into the settings file. That gave a second
+release pointer a consumer nobody maintained, and it drifted from `active`. Now no
+stored file selects a version: the settings name none, the binding is computed from
+the loaded code at each launch, and `active` remains the only selector. Do not write
+a release path or a pointer into the settings file or the base MCP config.
+
+**A running worker keeps its version.** Its environment and its MCP config copy do
+not change when `active` moves or the dispatcher restarts. `release-lifecycle.py
+prune` keeps such a release and reports it as `in_use_by_worker`.
+
+Warnings are `approval_release_mismatch` entries carrying `approval_tool_root` and
+`dispatcher_tool_root`. The worker record keeps `metadata.approval_tool_root`.
+
+```bash
+grep '"approval_release_mismatch"' <canonical-root>/ai-activity-log.jsonl | tail
+```
+
+### Enabling it (maintainer, once per host)
+
+The first release with this code needs one settings sync. Later releases need only
+the usual activation. Steps 1 and 2 may run in either order: until both are done,
+workers keep the canonical hook and bridge as a pair.
+
+1. Activate the release and restart the dispatcher as described under
+   "Reviewed tooling activation boundary".
+2. Sync the hook from that release. `--check` prints the desired settings without
+   writing. `--apply` also updates the workspace and Gemini settings and merges the
+   allow, ask and deny rules, so read the `--check` output first. It backs up all
+   three files to `.orchestrator/backups/<timestamp>` and prints that path.
+
+   ```bash
+   export ORCH_STATUS_ROOT=<canonical-root>
+   SYNC=<canonical-root>/.artifacts/releases/<orchestrator-release>/tools/development-orchestrator/sync_provider_permissions.py
+   python3 "$SYNC" --check
+   python3 "$SYNC" --apply
+   ```
+
+3. Let a new worker start. Confirm that it adds no `approval_release_mismatch`
+   entry, that its `metadata.approval_tool_root` is the new release, and that one
+   request creates one approval.
+4. Leave any hand-copied approval files in the canonical checkout until no worker
+   launched before step 2 is running. After that no worker uses them, but a rollback
+   to a release without this binding does.
+
+### Rolling back
+
+Activate the previous release and restart the dispatcher. Leave the settings file
+alone: a dispatcher without the binding sets no variable, so its workers take the
+hook and the bridge from the canonical checkout, as before. That checkout must then
+hold approval code that queues each request once (`76c2e102` or later).
+
+Restore the settings file only if the hook command itself is at fault, and only
+when no bound worker is running. Claude Code can reload hooks in a live session,
+which would pair an old hook with a newer bridge. `sync_provider_permissions.py
+--rollback` restores the latest backup and discards rules remembered since then.
+
 ## Reviewed tooling activation boundary
 
 A source fix follows the normal task branch, exact-SHA review, matching CI,
