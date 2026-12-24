@@ -464,6 +464,52 @@ def test_competing_connections(cluster, proposal_config):
         assert db.execute("SELECT sequence_no FROM core.outbox ORDER BY sequence_no").fetchall() == [(1,), (2,)]
 
 
+def test_one_open_vendor_case_per_service_across_connections(cluster, proposal_config):
+    socket, db = cluster
+    cases = Cases()
+    root, first, name, _, _ = cases.cases[2]
+    second, scope = uuid4(), cases.vendor.source
+    scopes = {first: scope, second: replace(scope, engagement_id=second)}
+    terms = {uid: replace(cases.vendor.terms, engagement_id=uid, scope_digest=row.digest, assessment_id=uuid4())
+             for uid, row in scopes.items()}
+    cases.vendor.scope = lambda tenant, uid: scopes[uid]
+    cases.vendor.assessment = lambda tenant, uid, digest: terms[uid]
+    cases.versions[second] = 0
+    cases.grant(name, second, "view", "submit")
+
+    def submit(client, uid):
+        return post(client, f"{root}/{uid}", auth(name), {"action": "submit", "scope_digest": scopes[uid].digest},
+                    key=f"submit:{uid}")
+
+    with persistent(proposal_config, cases, socket) as left, persistent(proposal_config, cases, socket) as right, \
+            ThreadPoolExecutor(2) as pool:
+        # Hold both writers at their first insert or at the service lock before either can commit.
+        with psycopg.connect(host=socket, user="postgres", dbname="postgres") as blocker:
+            blocker.execute("LOCK TABLE core.audit_event IN ACCESS EXCLUSIVE MODE")
+            writers = [pool.submit(submit, client, uid) for client, uid in ((left, first), (right, second))]
+            end = time.monotonic() + 7
+            while db.execute("""SELECT count(DISTINCT pid) FROM pg_stat_activity
+                                WHERE usename=%s AND wait_event_type='Lock'""", (APP,)).fetchone()[0] < 2:
+                assert time.monotonic() < end, "did not observe two concurrent writers"
+                time.sleep(.02)
+        seen = {uid: writer.result(timeout=20) for uid, writer in zip((first, second), writers, strict=True)}
+        kept, refused = sorted(seen, key=lambda uid: seen[uid].status_code)
+        assert seen[kept].status_code == 200, seen[kept].text
+        assert (seen[refused].status_code, seen[refused].json()["code"]) == (409, "VENDOR_SERVICE_ALREADY_ENGAGED")
+        assert counts(db) == (1,) * 4
+
+        cases.versions[kept] = 1
+        view = left.get(f"{root}/{refused}", headers=auth(name)).json()
+        assert (view["status"], view["version"], view["allowed_actions"]) == ("new", 0, [])
+        assert str(kept) in submit(left, refused).json()["detail"]
+        assert submit(right, kept).headers["idempotency-replayed"] == "true"
+
+        scopes[refused] = replace(scopes[refused], service_id=uuid4())
+        terms[refused] = replace(terms[refused], scope_digest=scopes[refused].digest)
+        assert submit(right, refused).status_code == 200
+        assert counts(db) == (2,) * 4
+
+
 def test_failure_at_each_write_and_commit(cluster, proposal_config):
     socket, db = cluster
     cases = Cases()
