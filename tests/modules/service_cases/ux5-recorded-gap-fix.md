@@ -15,8 +15,23 @@
 | `d4a759f1` | 更新兩處舊版 0-audit 斷言 |
 | `6dd3c5ef` → `d4158416` | 未指派專業人員可分辨案件是否存在：重現 → 修正 |
 | `410869b2` → `027fb03a` | 佐證不存在的拒絕沒有稽核：重現 → 修正。另加 PostgreSQL 保留驗證 |
+| `26cffb1a` | 把 PostgreSQL 案例移出專測，改為本文件末段的探針，見「hosted CI 退回」 |
 
-本文件之後的 commit 只改本文件，最後測試的產品碼版本是 `027fb03af1923b24fed7abcc9fc36003aad18a2e`。
+產品碼自 `027fb03af1923b24fed7abcc9fc36003aad18a2e` 起未再變更。最後測試的版本是 `26cffb1a6781cdf7b756500f13ac5dc343fa8234`，其後的 commit 只改本文件。
+
+## hosted CI 退回（候選 `1864250d`）
+
+[run 51591339927](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51591339927) 的 `ux5-uat` 失敗，1 failed / 1181 passed，其餘五個 job 通過：
+
+```text
+FAILED tests/e2e/ux5_uat/test_ci_integration.py::test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests
+AssertionError: unregistered=['tests/modules/service_cases/test_ux5_recorded_gap_fix.py'], stale=[]
+```
+
+- 原因：專測從 `test_ux5_persistence_recovery.py` 匯入 PostgreSQL helper，CI 要求這類測試檔登記在 `.github/workflows/ci.yml` 的 `TARGETS`。產品行為沒有失敗。
+- 處理：`ci.yml` 不在本卡範圍，因此把 `test_rejection_audit_survives_postgres_rollback` 原樣移為末段探針。專測由 10 例變為 9 例，其餘斷言不變。
+- 結果：上述登記檢查在 `26cffb1a` 通過。同檔 46 例在本機有 45 例通過，`test_checkout_and_pair_across_tool_product_and_mixed_commits` 失敗：它以 symlink 呼叫虛擬環境的 `python3`，因此找不到 `pytest`。這是本機限制，該例在上述 hosted run 通過，新候選以 hosted CI 為準。
+- 限制：**這項 PostgreSQL 驗證目前不會在 CI 自動執行**。要恢復自動執行，可把探針併入已登記的 `tests/modules/service_cases/test_ux5_persistence_recovery.py`，需由 Supervisor 補該檔的 `write_scopes`。
 
 ## DEV-20 缺口表 G13 原文與範圍核對
 
@@ -95,7 +110,7 @@ test_missing_evidence_refusals_are_audited_with_case_identity
 1 failed, 1 passed, 8 deselected in 15.85s
 ```
 
-通過的一例是 `test_rejection_audit_survives_postgres_rollback`。它驗證既有修正在 PostgreSQL 上成立，不是缺陷重現。
+通過的一例是 `test_rejection_audit_survives_postgres_rollback`，現為末段探針。它驗證既有修正在 PostgreSQL 上成立，不是缺陷重現。
 
 ## 修正摘要（`apps/api/src/modules/service_cases/service.py`）
 
@@ -113,34 +128,34 @@ test_missing_evidence_refusals_are_audited_with_case_identity
 
 ## 修正後驗證結果（§0.7 對照表）
 
-環境：Python 3.12.3、合成資料與假供應商，PostgreSQL 案例使用 `pgserver` 暫存 PostgreSQL 16。測試皆在 `027fb03a` 前景分段執行。
+環境：Python 3.12.3、合成資料與假供應商，PostgreSQL 案例使用 `pgserver` 暫存 PostgreSQL 16。測試皆在 `26cffb1a` 前景分段執行。
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與結果 | 未驗項與限制 |
 | --- | --- | --- | --- | --- |
 | 引用 G13 原文並列出最新主線重現 | `ux5-service-subflow-behavior.md` G13 列與重現清單 | `0d050832` 6 例皆 `audits 0` | 見上方兩節 | 無 |
 | 修正前從正式入口重現失敗 | `test_ux5_recorded_gap_fix.py` | `66e1fd23` 6 failed、`6dd3c5ef` 2 failed、`410869b2` 1 failed | 見上方重現三節 | 無 |
-| 每次業務拒絕恰有一筆稽核，含操作者、動作、原因碼與案件 | `_record_rejection`、`_check_access`、`_run_command` | 專測 10 passed。DEV-20 G13 探針 M13 5 例由 `audits 0` 變為 `audits 1` | 專測退出 0。探針 5 passed / 1 failed，退出 1，失敗的是 M14 `refund_approval` | 新建案被拒時尚無案件，`aggregate_id` 為空。M14 不在範圍 |
-| 拒絕稽核在業務交易回復後保留 | `_record_rejection` 另開交易 | PostgreSQL 上 403、412、409 各只新增 1 筆 `core.audit_event`，案件、outbox、冪等列數不變 | `test_rejection_audit_survives_postgres_rollback` 通過 | 暫存資料庫，非正式環境 |
+| 每次業務拒絕恰有一筆稽核，含操作者、動作、原因碼與案件 | `_record_rejection`、`_check_access`、`_run_command` | 專測 9 passed。DEV-20 G13 探針 M13 5 例由 `audits 0` 變為 `audits 1` | 專測退出 0。DEV-20 探針於 `027fb03a` 執行，5 passed / 1 failed，退出 1，失敗的是 M14 `refund_approval` | 新建案被拒時尚無案件，`aggregate_id` 為空。M14 不在範圍 |
+| 拒絕稽核在業務交易回復後保留 | `_record_rejection` 另開交易 | PostgreSQL 上 403、412、409 各只新增 1 筆 `core.audit_event`，案件、outbox、冪等列數不變 | 末段探針 1 passed，退出 0 | 暫存資料庫，非正式環境。未納入 CI 自動執行 |
 | 拒絕不改變狀態與版本，不產生對外事件 | `_assert_single_rejection` | 除 `audit_events` 外完整 `StoreState` 相同 | 專測退出 0 | 無 |
 | 越權、過期版本、重送不重複建立 | 專測第 1–4 例，以及 `test_ux5_idempotency_headers.py`、`test_ux5_annual_review.py` | 失敗轉通過 | 專測與 G 段退出 0 | 無 |
 | 拒絕回應不洩漏案件是否存在 | `_stored_case`、`_case_visible_to_staff` | 跨租戶、無權限員工、他人客戶、未指派專業人員的回應內容相同 | 兩個 `do_not_leak_case_existence` 測試通過 | 無 |
 | 舊稽核寫法已刪除 | `_audit_failure` 已移除 | `service.py` 只剩 `_record_rejection` | `grep -rn "_audit_failure" apps/api/src/modules/service_cases` 只剩 `postgres_repository.py:62` 註解 | 該檔不在範圍，註解未改 |
-| 模組全套與 `qa/test_ux_v4_service.py` | 見下表 | 335 passed / 0 failed / 0 skipped，qa 5 passed | 全部退出 0 | 無略過項目 |
-| 差異只含核准範圍，CI 與獨立審查 | `git diff --name-only origin/dev HEAD` | 5 個核准檔案 | `validate_contracts.py`、`check_public_repository.py`、`git diff --check` 退出 0 | hosted CI 與獨立審查於推送後進行 |
+| 模組全套與 `qa/test_ux_v4_service.py` | 見下表 | 334 passed / 0 failed / 0 skipped，qa 5 passed | 全部退出 0 | 無略過項目 |
+| 差異只含核准範圍，CI 與獨立審查 | `git diff --name-only origin/dev HEAD` | 5 個核准檔案 | `validate_contracts.py`、`check_public_repository.py`、`git diff --check` 退出 0 | 前一候選的 CI 失敗已修正，新候選的 hosted CI 與獨立審查於推送後進行 |
 
-### 分段測試明細（`027fb03a`）
+### 分段測試明細（`26cffb1a`）
 
 | 區段 | 檔案 | 通過 | 失敗 | 略過 | 耗時 | 退出碼 |
 | --- | --- | --- | --- | --- | --- | --- |
-| New | `test_ux5_recorded_gap_fix.py` | 10 | 0 | 0 | 17.22s | 0 |
-| A | `test_m13_*.py`（5 檔） | 50 | 0 | 0 | 29.93s | 0 |
-| B | `test_ux5_closure_evidence.py`、`test_ux5_cost_*.py`（4 檔）、`test_ux5_service_costs.py` | 148 | 0 | 0 | 48.61s | 0 |
-| C | `test_ux5_crm_annual_lifecycle.py`、`test_ux5_json_request_contract.py`、`test_ux5_qualification_provider_injection.py`、`test_ux5_storage_codec.py` | 60 | 0 | 0 | 42.28s | 0 |
-| D | `test_ux5_persistence_recovery.py` | 10 | 0 | 0 | 16.96s | 0 |
-| E | `test_ux5_service_subflow_behavior.py` | 19 | 0 | 0 | 161.30s | 0 |
-| G | `test_ux5_idempotency_headers.py`、`test_ux5_annual_review.py` | 38 | 0 | 0 | 18.21s | 0 |
-| **合計** | `tests/modules/service_cases` 20 檔 | **335** | **0** | **0** | — | **0** |
-| F | `qa/test_ux_v4_service.py` | 5 | 0 | 0 | 48.42s | 0 |
+| New | `test_ux5_recorded_gap_fix.py` | 9 | 0 | 0 | 10.41s | 0 |
+| A | `test_m13_*.py`（5 檔） | 50 | 0 | 0 | 48.62s | 0 |
+| B | `test_ux5_closure_evidence.py`、`test_ux5_cost_*.py`（4 檔）、`test_ux5_service_costs.py` | 148 | 0 | 0 | 86.06s | 0 |
+| C | `test_ux5_crm_annual_lifecycle.py`、`test_ux5_json_request_contract.py`、`test_ux5_qualification_provider_injection.py`、`test_ux5_storage_codec.py` | 60 | 0 | 0 | 67.83s | 0 |
+| D | `test_ux5_persistence_recovery.py` | 10 | 0 | 0 | 23.48s | 0 |
+| E | `test_ux5_service_subflow_behavior.py` | 19 | 0 | 0 | 225.91s | 0 |
+| G | `test_ux5_idempotency_headers.py`、`test_ux5_annual_review.py` | 38 | 0 | 0 | 85.55s | 0 |
+| **合計** | `tests/modules/service_cases` 20 檔 | **334** | **0** | **0** | — | **0** |
+| F | `qa/test_ux_v4_service.py` | 5 | 0 | 0 | 92.83s | 0 |
 
 ## 既有測試更新與範圍外保留項
 
@@ -168,3 +183,60 @@ test_missing_evidence_refusals_are_audited_with_case_identity
 
 - 本卡僅完成 M13 業務拒絕稽核路徑（G13 的 M13 部分）與案件存在性洩漏修正；其餘 DEV-20 缺口（G1–G12、G14–G19）、G13 的 M14 部分、S14.1–S14.3 前端畫面、正式供應商、完整 UAT 及 `UX5-FOUNDATION` 相依皆保留給原卡 `UX5-SERVICE`。
 - 後續步驟：由未參與實作與推送者（Codex）獨立審查，並以同一 SHA 的 hosted CI 為準。合併後把剩餘缺口接回 `UX5-SERVICE`。
+
+## PostgreSQL 保留驗證探針
+
+在正式 repository 上確認拒絕只新增一筆 `core.audit_event`，案件、outbox 與冪等列數不變。使用 `pgserver` 暫存資料庫與合成資料。
+
+```bash
+awk '/^```python$/{p=1;next}/^```$/{p=0}p' tests/modules/service_cases/ux5-recorded-gap-fix.md > /tmp/ux5_rejection_audit_pg.py
+PYTHONPATH=.:apps/api/src .venv/bin/python -m pytest -q -rs -p no:cacheprovider --rootdir=. /tmp/ux5_rejection_audit_pg.py
+```
+
+```python
+"""PostgreSQL retention of M13 refusals. Synthetic data only."""
+from uuid import uuid4
+
+from modules.service_cases.http import M13Controller
+from tests.modules.service_cases.conftest import TENANT, case_body, create_case
+from tests.modules.service_cases.test_ux5_persistence_recovery import _agent, _build_service, _supervisor, cluster, pg  # noqa: F401
+
+
+def test_rejection_audit_survives_postgres_rollback(pg):  # noqa: F811
+    """On the production repository the refusal commits exactly one audit row and nothing else."""
+    staff, supervisor = _agent(), _supervisor()
+    case_id = create_case(_build_service(pg.dsn), staff, "pg-rejection-001").data["id"]
+    assign = {"assignee_id": staff.actor_id, "reason_code": "assign"}
+
+    def counts():
+        return tuple(
+            pg.db.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
+            for table in ("support.case_file", "core.outbox", "core.idempotency_record", "core.audit_event")
+        )
+
+    for op, actor, path, body, version, status, code in [
+        ("assign_service_case", staff, {"case_id": case_id}, assign, 1, 403, "forbidden"),
+        ("assign_service_case", supervisor, {"case_id": case_id}, assign, 9, 412, "stale_version"),
+        ("create_service_case", staff, {}, case_body(
+            category="contract", service_origin="contract_service",
+            contract_id=str(uuid4()), contract_service_id=str(uuid4()),
+        ), None, 409, "contract_service_unavailable"),
+    ]:
+        corr = str(uuid4())
+        headers = {"X-Correlation-Id": corr, "Idempotency-Key": "pg-rejected-command"}
+        if version is not None:
+            headers["If-Match"] = f'"{version}"'
+        *business, audits = counts()
+        # A fresh repository per command: nothing is carried over in process memory.
+        resp = M13Controller(_build_service(pg.dsn)).handle(op, actor, path=path, body=body, headers=headers)
+        assert (resp.status, resp.body["code"]) == (status, code), resp.body
+        assert counts() == (*business, audits + 1)
+        row = pg.db.execute("SELECT * FROM core.audit_event WHERE correlation_id=%s", (corr,)).fetchone()
+        assert (str(row["tenant_id"]), str(row["actor_id"])) == (TENANT, actor.actor_id)
+        assert (row["action"], row["resource_type"], row["outcome"]) == (f"m13.{op}", "support.service_case", "denied")
+        assert row["redacted_changes"]["reason_code"] == code
+        # Storage requires a resource id; a refusal that opened no case points at its own audit row.
+        assert str(row["resource_id"]) == (case_id if path else str(row["id"]))
+    final = _build_service(pg.dsn).get_service_case(supervisor, case_id).data
+    assert (final["version"], final["state"]) == (1, "new")
+```
