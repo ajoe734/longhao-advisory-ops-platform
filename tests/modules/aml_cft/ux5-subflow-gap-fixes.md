@@ -7,7 +7,8 @@
 ## 版本
 
 - 分支 `claude2/ux5-aml-dev-13`，基底 `origin/dev@756f85fe8504bfbd969621a65d7b43502b3f8430`。
-- 測試實跑版 `1754a79a432e7943e375129e21140add6edaf7d9`。其後只提交本文件，候選完整 SHA 為 handoff 的 `candidate_sha`。以 `git diff --exit-code 1754a79a432e7943e375129e21140add6edaf7d9 HEAD -- . ':!tests/modules/aml_cft/ux5-subflow-gap-fixes.md'` 可核對其餘內容相同。
+- 修正與舊版對照的實跑版 `1754a79a432e7943e375129e21140add6edaf7d9`。前一候選 `370678c60adee1c461cd26888ba435236ffae098` 只比它多本文件。
+- 目前測試實跑版 `7e0f6346f6af552283075b01cbffdbbe7fc2b194`，即前一候選合併 `origin/dev@9f242240df8eeb9b8d04905d643dabf1c0956235`（#494）。合併只帶入 `.github/workflows/ci.yml` 的 PG16 登錄修正與 `tests/e2e/ux5_uat/README.md`，AML 產品碼與測試不變。其後只提交本文件，候選完整 SHA 為 handoff 的 `candidate_sha`。以 `git diff --exit-code 7e0f6346f6af552283075b01cbffdbbe7fc2b194 HEAD -- . ':!tests/modules/aml_cft/ux5-subflow-gap-fixes.md'` 可核對其餘內容相同。
 - 本 VM，Python 3.12、pytest 9.2.0、Node 22.23.5。全用合成資料與替身通路，未啟動伺服器、瀏覽器或 Compose。
 
 ## 逐案缺口與現況
@@ -70,14 +71,15 @@ python -m pytest -q -p no:cacheprovider --rootdir=. /tmp/ux5_aml_probe.py
 | F | 0 | 108 | 0 | 1 | 略過者為既有案例，本卡未改該檔 |
 | G | 1 | 3 | 7 | 0 | 通過 G3 兩例與 G4。修正前 10 例全失敗 |
 | P | 1 | 1 | 1 | 0 | PG 通過，逾時失敗，見下節 G3 |
-| C | 1 | 76 | 2 | 0 | 見下段 |
+| C | 1 | 77 | 1 | 0 | 見下段。合併 #494 前為 76 通過、2 失敗 |
 
 重做舊版對照時，請匯出到另一個目錄，不要重設工作樹：先 `git archive` 候選，再以 `git archive 756f85fe apps/api apps/admin` 覆蓋這兩個目錄，連結 `apps/admin/node_modules` 後執行 T。
 
-C 的兩個失敗都不涉及本卡檔案，也未在本卡處理：
+T 至 C 的修正後結果，除「R，僅基底既有案例」與 F 外，都在合併後的實跑版重跑過。F 沿用 `1754a79a` 的結果，因為合併沒有改 `apps/admin`。
 
-- PG 登錄清單漏列 `tests/modules/agora_review/test_ux5_agora_review_host.py` 與 `tests/modules/compliance/test_ux5_subflow_behavior.py`。兩檔在基底已存在，修正已另行派工。合併後需同步 dev 重跑 CI。
-- `test_checkout_and_pair_across_tool_product_and_mixed_commits` 在本 VM 以沒有 pytest 的 Python 執行子程序，錯誤為 `ModuleNotFoundError: No module named 'pytest'`。需以 hosted CI 結果為準。
+C 剩下的失敗是 `test_checkout_and_pair_across_tool_product_and_mixed_commits`。它在本 VM 以沒有 pytest 的 Python 執行子程序，錯誤為 `ModuleNotFoundError: No module named 'pytest'`，不涉及本卡檔案。
+
+前一候選的 hosted `ux5-uat`（[job 159085037223](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51478509518/job/159085037223)）為 1170 通過、1 失敗。上述案例在該處通過，唯一失敗是 PG16 登錄清單漏列別卡兩檔。#494 已補登，合併後該案例在本機通過。新候選的 hosted 結果由 PR #500 收錄。
 
 新增案例不啟動 PostgreSQL，不需登錄 pg16。PG 探測因此只留在本文件，未進測試目錄。
 
