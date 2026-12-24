@@ -43,7 +43,8 @@ class ProviderPermissionsTest(unittest.TestCase):
         for entries in hooks.values():
             command = entries[0]["hooks"][0]["command"]
             self.assertIn(expected, command)
-            self.assertTrue(command.startswith("python3 /"))
+            # A relative path would run whatever the worker's directory holds.
+            self.assertIn('case "$b" in /*) python3 "$b" hook', command)
 
     def test_claude_hook_sync_replaces_managed_hooks_and_is_idempotent(self) -> None:
         custom_hook = {
@@ -90,7 +91,8 @@ class ProviderPermissionsTest(unittest.TestCase):
         self.assertEqual(len(entries), 2)
         command = entries[1]["hooks"][0]["command"]
         self.assertIn(str(ROOT), command)
-        self.assertEqual(command.count("permission_broker.py"), 1)
+        self.assertEqual(command.count("hook PreToolUse"), 1)
+        self.assertNotIn("/home/demo/project", command)
 
     def test_toolsearch_is_auto_allowed(self) -> None:
         evaluation = permission_broker.evaluate_tool_request("ToolSearch", {}, {})

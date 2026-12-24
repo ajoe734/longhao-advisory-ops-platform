@@ -224,7 +224,12 @@ from github_bus import (
     latest_workflow_checks,
     sync_github_bus,
 )
-from provider_permissions import provider_capabilities as build_provider_capabilities, write_provider_capabilities
+from provider_permissions import (
+    APPROVAL_TOOL_ROOT_ENV,
+    bind_approval_release,
+    provider_capabilities as build_provider_capabilities,
+    write_provider_capabilities,
+)
 from control_plane.runtime import codex_quota
 from watch_events import queue_delivery_event, run_scan, trim_seen_events
 
@@ -5246,6 +5251,12 @@ def resume_claude_worker(
         command.append("--verbose")
     if runtime.get("include_hook_events", True):
         command.append("--include-hook-events")
+    mcp_config = runtime.get("mcp_config")
+    # A resume is a new process, so it takes the current version as a pair.
+    approval_release = bind_approval_release(
+        config, with_mcp=bool(mcp_config), task_id=worker.get("task_id"), agent_id=worker.get("agent_id"),
+    )
+    command.extend(approval_release["settings_args"])
     allowed_tools = (
         _claude_resume_allowed_tools(approval)
         if runtime.get("resume_use_allowed_tools_from_approval", True)
@@ -5261,9 +5272,8 @@ def resume_claude_worker(
         command.extend(["--permission-mode", runtime.get("auto_permission_mode", "auto")])
     else:
         command.extend(["--permission-mode", runtime.get("permission_mode", "acceptEdits")])
-    mcp_config = runtime.get("mcp_config")
-    if mcp_config:
-        command.extend(["--mcp-config", str(config_path(config, "claude_mcp_config"))])
+    if approval_release["mcp_config"]:
+        command.extend(["--mcp-config", approval_release["mcp_config"]])
     permission_prompt_tool = runtime.get("permission_prompt_tool")
     if permission_prompt_tool:
         command.extend(["--permission-prompt-tool", str(permission_prompt_tool)])
@@ -5280,6 +5290,7 @@ def resume_claude_worker(
             "ORCH_TASK_ID": worker.get("task_id") or "",
             "ORCH_AGENT_ID": worker.get("agent_id") or "",
             "ORCH_SESSION_ID": str(session_id),
+            APPROVAL_TOOL_ROOT_ENV: approval_release["tool_root"],
         }
     )
     metadata = worker.get("metadata") if isinstance(worker.get("metadata"), dict) else {}
@@ -5304,6 +5315,7 @@ def resume_claude_worker(
     worker["last_resumed_session_id"] = str(session_id)
     worker["command"] = command
     worker.setdefault("metadata", {})["shell_command"] = shell_quote(command)
+    worker["metadata"]["approval_tool_root"] = approval_release["tool_root"]
     worker["metadata"]["resume_permission_mode"] = resume_permission_mode if worker.get("last_approval_id") else None
     worker["metadata"]["resume_allowed_tools"] = allowed_tools
     return {

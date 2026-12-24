@@ -26,6 +26,7 @@ from common import (
     run_command,
     runtime_env_overrides,
 )
+from provider_permissions import APPROVAL_TOOL_ROOT_ENV, bind_approval_release
 
 
 def _claude_provider_for_agent(config: dict, agent_id: str) -> tuple[str, dict]:
@@ -138,6 +139,12 @@ class ClaudeCLIAdapter(ClaudeCodeAdapter):
         if runtime.get("include_hook_events", True):
             command.append("--include-hook-events")
 
+        mcp_config = runtime.get("mcp_config")
+        approval = bind_approval_release(
+            self.config, with_mcp=bool(mcp_config), task_id=request.task_id, agent_id=request.agent_id,
+        )
+        command.extend(approval["settings_args"])
+
         model = (cloud["relay_model"] if relay else "") or str(runtime.get("model") or "").strip()
         if model:
             command.extend(["--model", model])
@@ -148,9 +155,8 @@ class ClaudeCLIAdapter(ClaudeCodeAdapter):
         else:
             command.extend(["--permission-mode", runtime.get("permission_mode", "acceptEdits")])
 
-        mcp_config = runtime.get("mcp_config")
-        if mcp_config:
-            command.extend(["--mcp-config", str(config_path(self.config, "claude_mcp_config"))])
+        if approval["mcp_config"]:
+            command.extend(["--mcp-config", approval["mcp_config"]])
 
         permission_prompt_tool = runtime.get("permission_prompt_tool")
         if permission_prompt_tool:
@@ -164,6 +170,7 @@ class ClaudeCLIAdapter(ClaudeCodeAdapter):
                 "ORCH_TASK_ID": request.task_id or "",
                 "ORCH_AGENT_ID": request.agent_id,
                 "ORCH_REASON": request.reason or "",
+                APPROVAL_TOOL_ROOT_ENV: approval["tool_root"],
                 "ORCH_CONTEXT_FILES": "\n".join(request.context_files),
                 "ORCH_TARGET_FILES": "\n".join(request.target_files),
             }
@@ -205,5 +212,6 @@ class ClaudeCLIAdapter(ClaudeCodeAdapter):
                 "shell_command": shell_quote(command),
                 "worker_unit": worker_unit,
                 "execution": "cloud_relay" if relay else "local",
+                "approval_tool_root": approval["tool_root"],
             },
         )
