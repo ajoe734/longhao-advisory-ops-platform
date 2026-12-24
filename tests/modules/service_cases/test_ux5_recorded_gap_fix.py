@@ -459,6 +459,47 @@ def test_unauthorized_and_cross_tenant_refusals_do_not_leak_case_existence(m13, 
         assert responses[0].body["code"] == "resource_not_found"
 
 
+@pytest.mark.parametrize("role", ["analyst", "compliance_reviewer"])
+def test_unassigned_specialist_refusals_do_not_leak_case_existence(m13, agent, supervisor, role):
+    """A specialist who cannot read a case gets the same refusal whether or not it exists."""
+    service = m13["service"]
+    repo = m13["repository"]
+    controller = M13Controller(service)
+    existing = create_case(service, agent, "specialist-oracle-case").data["id"]
+    missing = str(uuid4())
+    specialist = ActorContext(TENANT, str(uuid4()), frozenset({role}), principal_type="staff")
+    fulfillment = {
+        "occurred_at": wire_time(NOW), "minutes_spent": 5, "outcome": "request_addressed", "outcome_summary": "合成",
+    }
+    for op, body, code in [
+        ("resolve_service_case", _resolve_body(), "case_resolution_not_authorized"),
+        ("record_service_fulfillment", fulfillment, "case_fulfillment_not_authorized"),
+    ]:
+        corr = str(uuid4())
+        bodies = []
+        for idx, cid in enumerate((existing, missing)):
+            before = repo.snapshot()
+            resp = controller.handle(
+                op, specialist, path={"case_id": cid}, body=body,
+                headers={"X-Correlation-Id": corr, "Idempotency-Key": f"specialist-{op}-{idx}", "If-Match": '"1"'},
+            )
+            assert (resp.status, resp.body["code"]) == (403, code), (op, idx)
+            _assert_single_rejection(
+                before, repo.snapshot(),
+                tenant_id=TENANT, actor_id=specialist.actor_id, action=op, reason_code=code,
+                correlation_id=corr, aggregate_type="service_case", aggregate_id=cid,
+            )
+            bodies.append(resp.body)
+        assert bodies[0] == bodies[1]
+
+        # Staff who can read every case in the tenant still learn that the id is wrong.
+        resp = controller.handle(
+            op, supervisor, path={"case_id": missing}, body=body,
+            headers={"Idempotency-Key": f"supervisor-{op}", "If-Match": '"1"'},
+        )
+        assert (resp.status, resp.body["code"]) == (404, "resource_not_found")
+
+
 def test_single_unified_rejection_audit_path():
     assert hasattr(ServiceCaseService, "_record_rejection")
     assert not hasattr(ServiceCaseService, "_audit_failure")
