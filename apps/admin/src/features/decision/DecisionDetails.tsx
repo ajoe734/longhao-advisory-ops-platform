@@ -94,16 +94,18 @@ function CaseDetails({ api, id, onChanged, onClose }: DetailsProps) {
     latest.current = next === EMPTY_DRAFT ? "" : JSON.stringify(next);
     store(latest.current);
   };
+  // A query is sent without a draft. There is then nothing to compare or to keep.
+  const compareFrom = (version: number) =>
+    setDraft((current) => current === EMPTY_DRAFT ? current : { ...current, seenVersion: version });
   const opened = useRef(slot);
 
   useEffect(() => {
     title.current?.focus();
     const saved = slot.read();
     const body = saved?.attempt.body;
-    if (body) {
+    if (body && body.action !== "query_source") {
       setDraft({
-        ...EMPTY_DRAFT, action: body.action === "query_source" ? "" : body.action,
-        reason: body.action === "query_source" ? "" : body.reason, target: body.target_payload_sha256 ?? "",
+        ...EMPTY_DRAFT, action: body.action, reason: body.reason, target: body.target_payload_sha256 ?? "",
         report: body.report_version_id ?? "", analyst: body.analyst_id ?? "",
         items: (body.items ?? []).map((item) => ({ ...BLANK_ITEM, ...item })), due: body.due_at?.slice(0, 16) ?? "",
       });
@@ -122,7 +124,7 @@ function CaseDetails({ api, id, onChanged, onClose }: DetailsProps) {
         current.value.version <= pending.attempt.version || !current.etag) return;
     // A new CAS version prevents the old command from executing again.
     // It does not prove who changed the case or that our request succeeded.
-    setDraft((draft) => ({ ...draft, seenVersion: pending.attempt.version }));
+    compareFrom(pending.attempt.version);
     setFailure(pending.error);
     setNotice("已查得更新版本，請核對處理紀錄與目前可用操作。");
     slot.write(null);
@@ -169,7 +171,7 @@ function CaseDetails({ api, id, onChanged, onClose }: DetailsProps) {
         // same "compare and reconfirm" recovery, not a bare retry.
         slot.write(null);
         fail(errorText(error));
-        setDraft((current) => ({ ...current, seenVersion: attempt.version }));
+        compareFrom(attempt.version);
         setNotice("請核對目前版本與操作條件，原草稿已保留。");
         onChanged();
         reload();
@@ -381,7 +383,8 @@ function DecisionActionForm({ snapshot, status, draft, setDraft, pending, send, 
   const versionChanged = draft.seenVersion !== null && draft.seenVersion !== value.version;
   if (!choices.length && !pending && !query) return <p className="decision-unavailable">{unavailable(value)}</p>;
   const canReplay = pending?.checked && value.id === pending.attempt.id && value.version === pending.attempt.version
-    && etag === pending.attempt.etag && !needsSelection && action === pending.attempt.body.action;
+    && etag === pending.attempt.etag
+    && (pending.attempt.body.action === "query_source" || !needsSelection && action === pending.attempt.body.action);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

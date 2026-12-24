@@ -283,6 +283,44 @@ test("S05.2 shows an unanswered query as unknown and asks about the same event o
   assert.equal(document.querySelector('[data-state="unknown"]'), null);
 });
 
+test("asking the source leaves no draft behind, whatever the answer", async (t) => {
+  const waiting = conflict({ query_state: null, query_reason: "DECISION_SOURCE_QUERY_UNKNOWN", authority_sha256: null });
+  const original = detail({ version: 2, conflict_pending: true, next_step: "query_source", conflicts: [waiting], allowed_actions: ["query_source"] });
+  for (const [status, code] of [[409, "DECISION_ACTION_UNAVAILABLE"], [503, "DECISION_PERSISTENCE_UNAVAILABLE"]]) {
+    const state = { detail: original, post: () => refusal(status, code, "未完成") };
+    const api = server(state);
+    const asked = answers(true);
+    const view = await show(t, api, { initialCase: ID });
+    await click("查詢原事件");
+    assert.equal(api.posts().length, 1);
+    assert.match(text(), /未完成/);
+    await click("返回佇列");
+    await click(event.event_id);
+    await view.close();
+    assert.deepEqual(asked, [], "nothing was typed, so nothing is offered to keep");
+  }
+});
+
+test("a source query whose own result is lost can be replayed after the case is read again", async (t) => {
+  const waiting = conflict({ query_state: null, query_reason: "DECISION_SOURCE_QUERY_UNKNOWN", authority_sha256: null });
+  const state = { detail: detail({ version: 2, conflict_pending: true, next_step: "query_source", conflicts: [waiting],
+    allowed_actions: ["query_source", "retain_original"] }), post: () => refusal(503, "DECISION_PERSISTENCE_UNAVAILABLE", "未完成") };
+  const api = server(state);
+  await show(t, api, { initialCase: ID });
+  await click("查詢原事件");
+  assert.equal(button("重送原操作"), undefined, "read the case first");
+  await click("查看原筆目前狀態");
+  state.post = () => {
+    state.detail = detail({ version: 3, conflict_pending: true, next_step: "resolve_conflict", conflicts: [conflict()], allowed_actions: ["retain_original"] });
+    return Response.json(state.detail);
+  };
+  await click("重送原操作");
+  const [lost, replay] = api.posts();
+  assert.deepEqual(replay.body, lost.body);
+  assert.equal(replay.headers["Idempotency-Key"], lost.headers["Idempotency-Key"]);
+  assert.ok(!field("選擇操作").matches(":disabled"));
+});
+
 test("S05.2 ends a withdrawn case with its impact and links, and offers no way to reopen it", async (t) => {
   const block = { reason_code: "DECISION_SOURCE_WITHDRAWN", source_time: "2026-12-12T06:00:00Z", source_version: 7,
     event_version: 1, blocked_at: "2026-12-12T06:01:00Z", resolved_at: null };
