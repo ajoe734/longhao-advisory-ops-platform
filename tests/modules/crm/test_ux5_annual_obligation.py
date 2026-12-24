@@ -17,7 +17,7 @@ NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
 @pytest.fixture
 def feed(tenant_id):
-    inputs = SyntheticSourceInputs(SimpleNamespace(tenant_id=tenant_id), NOW)
+    inputs = SyntheticSourceInputs(SimpleNamespace(tenant_id=tenant_id, modules={}), NOW)
     fact = AnnualObligation(tenant_id, new_id(), new_id(), new_id(), 3, new_id(), new_id(), new_id(),
                             NOW - timedelta(days=340), NOW + timedelta(days=25), NOW - timedelta(days=5))
     event = SourceSignal(new_id(), "S06", fact.customer_id, fact.due_at, "annual_review_due", "synthetic",

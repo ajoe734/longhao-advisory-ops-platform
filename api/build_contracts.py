@@ -120,11 +120,11 @@ op('M10','post','/crm/conversions/{conversion_id}/decision','decide_conversion',
 op('M10','post','/crm/suppressions','create_crm_suppression','SuppressionRequest','Suppression','拒絕行銷、客訴或受限狀態暫停銷售觸達','service_agent,sales_supervisor',status=201)
 op('M10','get','/crm/funnel-metrics','get_funnel_metrics',None,'FunnelMetrics','依來源、服務代碼與 cohort 檢視轉換／留存','sales_supervisor,marketing')
 op('M10','get','/crm/sources/{source_code}','get_crm_source',None,'CrmSourceView','查詢單一來源的版本、預覽及可見商機','sales,sales_supervisor',etag=False)
-op('M10','post','/crm/sources/{source_code}/rules','change_crm_source_rule','CrmSourceRuleCommand','CrmSourceRule','建立草稿、模擬、退回及獨立核准來源版本','sales_supervisor',cas=True)
+op('M10','post','/crm/sources/{source_code}/rules','change_crm_source_rule','CrmSourceRuleCommand','CrmSourceRule','建立與修改草稿、試算、抽樣送覆核、退回及獨立核准來源版本','sales_supervisor',cas=True)
 op('M10','post','/crm/sources/{source_code}/generations','generate_crm_source','CrmSourceGenerate','CrmSourceGeneration','使用來源事件時點有效版本篩選及公平分派','sales_supervisor',status=201,cas=True)
 op('M10','get','/crm/sources/{source_code}/cohorts','get_crm_source_cohorts',None,'CrmSourceCohorts','比較同來源、方案、版本及期間客群的成熟樣本','sales_supervisor,marketing',etag=False)
 op('M10','get','/crm/opportunities/{opportunity_id}/source-case','get_crm_source_case',None,'CrmSourceCase','查詢來源商機、固定方案、原契約及歸因','sales,sales_supervisor')
-op('M10','post','/crm/opportunities/{opportunity_id}/source-case','change_crm_source_case','CrmSourceCaseCommand','CrmSourceCase','記錄固定方案、聯絡結果或結束本次商機','sales',cas=True)
+op('M10','post','/crm/opportunities/{opportunity_id}/source-case','change_crm_source_case','CrmSourceCaseCommand','CrmSourceCase','記錄聯絡結果、送需求評估、提出固定方案、結束本次機會或更正分類','sales,sales_supervisor',cas=True)
 # M11
 op('M11','get','/ownership/company-pool','list_company_pool',None,'PoolEntryPage','查看可重新開發的公司客戶池','sales,sales_supervisor')
 op('M11','post','/customers/{customer_id}/maintenance-assignments','assign_maintenance_owner','MaintenanceAssignmentRequest','MaintenanceAssignment','指定維護責任與有效期間，不直接給獎金','sales_supervisor',status=201,cas=True)
@@ -836,51 +836,96 @@ CRM_COUNT = {'type':'integer','minimum':0}
 CRM_RATE = {'type':'number','minimum':0,'maximum':1}
 CRM_REASON = string(maxlen=80)
 CRM_PERIOD = {'type':'string','pattern':r'^\d{4}-\d{2}$'}
-CRM_CONTACT = enum('contacted','unreachable','interested','deferred','applying')
-CRM_FAILURE = enum('declined','unsuitable','application_failed')
-CRM_CASE_ACTION = enum('recommend','record_outcome','close_failed')
+CRM_CONTACT = enum('contacted','unreachable','interested','deferred','applying','waitlisted')
+CRM_CHANNEL = enum('phone','message','email','meeting')
+CRM_FAILURE = enum('declined','unsuitable','application_failed','no_new_service_need','withdrawn')
+CRM_CLASSIFICATION = enum('service_request','source_corrected')
+CRM_CASE_ACTION = enum('request_assessment','recommend','record_outcome','close_failed','reclassify')
 add('CrmFixedOffer',{'code':string(maxlen=80),'version':string(maxlen=40),'title':string(maxlen=160),
     'amount':S['Money']['properties']['amount'],'currency':S['Money']['properties']['currency'],
     'billing_interval':enum('month','year','one_time'),'terms':string(maxlen=500),'service_code':string(maxlen=80),'status':enum('approved')})
 add('CrmSourceSettings',{'maturity_days':{'type':'integer','minimum':1,'maximum':3650},
     'minimum_sample':{'type':'integer','minimum':1,'maximum':100000},'minimum_signals':{'type':'integer','minimum':0,'maximum':100000},
-    'renewal_window_days':nullable({'type':'integer','minimum':1,'maximum':3650})},
-    ['maturity_days','minimum_sample','minimum_signals'])
+    'renewal_window_days':nullable({'type':'integer','minimum':1,'maximum':3650}),
+    'observation_window_days':nullable({'type':'integer','minimum':1,'maximum':3650}),
+    'contact_cooldown_days':nullable({'type':'integer','minimum':1,'maximum':3650})},
+    ['maturity_days','minimum_sample','minimum_signals'],'觀察窗口與聯絡冷卻期為 null 時表示待公司核定，只可試算，不能核准或分派。')
 add('CrmReasonCount',{'reason':CRM_REASON,'count':CRM_COUNT})
 add('CrmSourceSimulation',{'at':T,'sample':CRM_COUNT,'baseline_number':nullable(POS),
-    'baseline':arr(ref('CrmReasonCount')),'draft':arr(ref('CrmReasonCount'))})
-add('CrmSourceRule',{'number':POS,'revision':POS,'status':enum('draft','simulated','approved','returned'),
+    'baseline':arr(ref('CrmReasonCount')),'draft':arr(ref('CrmReasonCount')),
+    'candidates':arr(obj({'signal_id':U,'customer_id':U,'reason':CRM_REASON}),0,100000)})
+CRM_FINDING = enum('valid','misjudged','data_missing')
+CRM_FIELDS = arr(string(maxlen=80),1,20)
+CRM_RULE_STATUS = enum('draft','simulated','sample_failed','submitted','approved','returned')
+add('CrmSampleReview',{'at':T,'actor_id':U,'note':string(maxlen=500),
+    'rows':arr(obj({'signal_id':U,'customer_id':U,'finding':CRM_FINDING,'reason':nullable(string(maxlen=500))}),1,200)})
+add('CrmDataUse',{'field':string(maxlen=80),'purpose':CRM_REASON,'approved':B,'version':string(maxlen=80),'reason':nullable(string(maxlen=500))})
+add('CrmDemand',{'evidence_id':U,'kind':enum('question','request','dissatisfaction','cancellation'),'summary':string(maxlen=500),'recorded_at':T})
+add('CrmDataItem',{'item':string(maxlen=80),'purpose':string(maxlen=200),'status':enum('valid','missing','expired','unsuitable'),
+    'required':B,'version':nullable(string(maxlen=80))})
+add('CrmCapacity',{'status':enum('available','full','unknown'),'next_available_on':nullable(D)})
+add('CrmRenewal',{'ends_at':T,'mode':enum('manual','automatic'),'payment':enum('none','unknown','failed','settled'),'payment_id':nullable(U)})
+crm_facts={'data_items':arr(ref('CrmDataItem'),0,20),'capacity':nullable(ref('CrmCapacity')),
+    'renewal':nullable(ref('CrmRenewal')),'existing_entitlement_id':nullable(U)}
+add('CrmSourceRule',{'number':POS,'revision':POS,'status':CRM_RULE_STATUS,
     'effective_from':T,'maker_id':nullable(U),'checker_id':nullable(U),'condition':CRM_REASON,
     'consent_purpose':CRM_REASON,'denominator':enum('mature_valid_assigned'),'settings':ref('CrmSourceSettings'),
-    'simulation':nullable(ref('CrmSourceSimulation'))})
+    'simulation':nullable(ref('CrmSourceSimulation')),'undecided_parameters':arr(string(maxlen=80),0,10),'data_fields':CRM_FIELDS,
+    'sample_review':nullable(ref('CrmSampleReview')),'return_reason':nullable(string(maxlen=500)),'first_batch_at':nullable(T)},
+    ['number','revision','status','effective_from','maker_id','checker_id','condition','consent_purpose','denominator','settings',
+     'simulation','undecided_parameters','data_fields','sample_review','return_reason'])
 S['CrmSourceRuleCommand']={'oneOf':[
-    obj({'action':enum('draft'),'number':POS,'settings':ref('CrmSourceSettings'),'effective_from':T}),
-    obj({'action':enum('simulate','approve','return'),'number':POS}),
+    obj({'action':enum('draft','revise'),'number':POS,'settings':ref('CrmSourceSettings'),'effective_from':T,'data_fields':CRM_FIELDS},
+        ['action','number','settings','effective_from']),
+    obj({'action':enum('submit'),'number':POS,'note':string(maxlen=500),
+         'sample':arr(obj({'signal_id':U,'finding':CRM_FINDING,'reason':nullable(string(maxlen=500))},['signal_id','finding']),1,200)}),
+    obj({'action':enum('return'),'number':POS,'reason':string(maxlen=500)}),
+    obj({'action':enum('simulate','approve'),'number':POS}),
 ]}
 add('CrmSourceGenerate',{'number':POS})
 add('CrmSourceCandidate',{'signal_id':U,'customer_id':U,'segment':string(maxlen=160),'source':CRM_SOURCE,
     'condition':CRM_REASON,'consent_purpose':CRM_REASON,'consent_evidence_id':nullable(U),'rule_number':POS,
     'evaluated_at':T,'reason':CRM_REASON,'offer':nullable(ref('CrmFixedOffer')),'opportunity_id':nullable(U),
-    'owner_id':nullable(U),'assigned_at':nullable(T),'mature_at':nullable(T),'outcome':nullable(CRM_REASON)})
+    'owner_id':nullable(U),'assigned_at':nullable(T),'mature_at':nullable(T),'outcome':nullable(CRM_REASON),
+    'opportunity_state':nullable(CRM_REASON),'next_step_due_at':nullable(T),'occurred_at':T,'campaign':string(maxlen=160),
+    'current_service':nullable(string(maxlen=80)),'current_contract_id':nullable(U),'demand':nullable(ref('CrmDemand')),
+    'checks':arr(obj({'code':CRM_REASON,'passed':B,'reason':nullable(CRM_REASON)}),0,40),'waiting':B,'handler':nullable(CRM_REASON),
+    'linked_opportunity_id':nullable(U),**crm_facts,
+    'history':arr(obj({'evaluated_at':T,'rule_number':POS,'reason':CRM_REASON}),0,1000)})
 add('CrmSourceGeneration',{'decisions':arr(ref('CrmSourceCandidate'),0,100000)})
 add('CrmSourceView',{'source':CRM_SOURCE,'as_of':T,'policy_state':enum('TBD'),'configuration':enum('synthetic','configured'),
-    'active_rule':nullable(POS),'rules':arr(ref('CrmSourceRule'),0,100000),
+    'feed_state':enum('ready','unavailable'),'assignable':B,'blockers':arr(CRM_REASON,0,10),
+    'data_uses':arr(ref('CrmDataUse'),0,100),'active_rule':nullable(POS),'rules':arr(ref('CrmSourceRule'),0,100000),
     'preview':arr(ref('CrmSourceCandidate'),0,100000),'decisions':arr(ref('CrmSourceCandidate'),0,100000),
-    'allowed_actions':arr(enum('draft','simulate','approve','return','generate'))})
+    'allowed_actions':arr(enum('draft','revise','simulate','submit','approve','return','generate'))})
 S['CrmSourceCaseCommand']={'oneOf':[
-    obj({'action':enum('recommend')}),
-    obj({'action':enum('record_outcome'),'outcome':CRM_CONTACT,'next_step':string(maxlen=500)}),
-    obj({'action':enum('close_failed'),'outcome':CRM_FAILURE}),
+    obj({'action':enum('recommend','request_assessment')}),
+    obj({'action':enum('record_outcome'),'outcome':CRM_CONTACT,'next_step':string(maxlen=500),'contacted_at':nullable(T),
+         'channel':nullable(CRM_CHANNEL),'need_summary':nullable(string(maxlen=500)),'next_step_due_at':nullable(T)},
+        ['action','outcome','next_step']),
+    obj({'action':enum('close_failed'),'outcome':CRM_FAILURE,'withdrawn_at':nullable(T)},['action','outcome']),
+    obj({'action':enum('reclassify'),'classification':CRM_CLASSIFICATION,'reason':string(maxlen=500)}),
 ]}
 add('CrmSourceCase',{'opportunity':ref('Opportunity'),'source':CRM_SOURCE,'rule_number':POS,'condition':CRM_REASON,
     'segment':string(maxlen=160),'consent_purpose':CRM_REASON,'consent_evidence_id':nullable(U),'outreach_exclusion':nullable(CRM_REASON),
     'assigned_at':T,'mature_at':T,'offer':ref('CrmFixedOffer'),'recommended_at':nullable(T),'current_service':nullable(string(maxlen=80)),
     'current_contract_id':nullable(U),'current_entitlement_id':nullable(U),'original_service_active':nullable(B),
-    'failure_reason':nullable(CRM_FAILURE),'outcome':string(maxlen=80),'next_step':nullable(string(maxlen=500)),
+    'failure_reason':nullable(enum(*CRM_FAILURE['enum'],'misclassified')),'outcome':string(maxlen=80),'next_step':nullable(string(maxlen=500)),
     'maintenance_owner_id':nullable(U),'current_maintenance_owner_id':nullable(U),'facilitator_id':nullable(U),
     'commission_recipient_id':nullable(U),'conversion':nullable(ref('Conversion')),'activities':arr(ref('SalesActivity'),0,100000),
+    'sources':arr(obj({'signal_id':U,'source':CRM_SOURCE,'condition':CRM_REASON,'occurred_at':T,'recorded_at':T,
+        'campaign':string(maxlen=160),'consent_purpose':CRM_REASON,'original':B}),0,1000),
+    'demand':nullable(ref('CrmDemand')),'need_summary':nullable(string(maxlen=500)),'need_confirmed':B,'need_confirmed_at':nullable(T),
+    'contacts':arr(obj({'recorded_at':T,'actor_id':U,'outcome':CRM_CONTACT,'next_step':string(maxlen=500),'contacted_at':nullable(T),
+        'channel':nullable(CRM_CHANNEL),'need_summary':nullable(string(maxlen=500)),'next_step_due_at':nullable(T)}),0,1000),
+    'next_step_due_at':nullable(T),'assessment_requested_at':nullable(T),
+    'assessment_blockers':arr(CRM_REASON,0,10),'offer_blockers':arr(CRM_REASON,0,10),'restricted_since':nullable(T),
+    'service_cases':arr(obj({'id':U,'category':CRM_REASON,'priority':CRM_REASON,'open':B,'resolved_at':nullable(T)}),0,1000),
+    **crm_facts,'date_corrections':arr(obj({'signal_id':U,'before':T,'after':T,'reason':CRM_REASON,'recorded_at':T}),0,100),
+    'withdrawn_at':nullable(T),'reclassified':nullable(obj({'classification':CRM_CLASSIFICATION,'reason':string(maxlen=500),
+        'actor_id':U,'recorded_at':T,'service_case_id':nullable(U)})),
     'conversion_progress':obj({'accepted':B,'paid':B,'active':B}),'allowed_actions':arr(CRM_CASE_ACTION)})
-crm_kpi={'assigned':CRM_COUNT,'sample':CRM_COUNT,'denominator':CRM_COUNT,'immature':CRM_COUNT,'successes':CRM_COUNT,
+crm_kpi={'assigned':CRM_COUNT,'sample':CRM_COUNT,'denominator':CRM_COUNT,'immature':CRM_COUNT,'misclassified':CRM_COUNT,'successes':CRM_COUNT,
     'valid_demand':CRM_COUNT,'minimum_sample':POS,'success_rate':nullable(CRM_RATE),'demand_rate':nullable(CRM_RATE),
     'assigned_from':T,'assigned_through':T,'data_completeness':enum('sufficient','insufficient_sample')}
 crm_group={'offer':string(maxlen=128),'rule_number':POS,'month':CRM_PERIOD,'segment':string(maxlen=160),'campaign':string(maxlen=160)}
@@ -1305,7 +1350,7 @@ evt('delivery.status_changed','M09','M08,M13','delivery',{'delivery_id':U,'publi
 evt('crm.opportunity_changed','M10','M10','opportunity',{'opportunity_id':U,'customer_id':U,'state':enum('open','qualified','proposal','awaiting_customer','converted','lost','suppressed'),'owner_id':U},'customer_confidential')
 evt('crm.source_rule_changed','M10','M10','crm_source_rule',{
     'crm_source_rule_id':U,'source':CRM_SOURCE,'rule_number':POS,'revision':POS,
-    'status':enum('draft','simulated','approved','returned'),'effective_from':T,
+    'status':CRM_RULE_STATUS,'effective_from':T,
 },'internal','版本化來源規則的 maker/checker 生命週期；詳細條件與模擬快照由 M10 受權查詢保存。')
 evt('crm.source_generation_recorded','M10','M10','crm_source_generation',{
     'crm_source_generation_id':U,'source':CRM_SOURCE,'rule_number':POS,'rule_revision':POS,
