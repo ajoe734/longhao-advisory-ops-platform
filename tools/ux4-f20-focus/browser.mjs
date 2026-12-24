@@ -219,7 +219,9 @@ async function act(page, label, id, previous) {
 }
 
 // Verify native overflow. The table has overflow:auto without a vertical cap.
-// A small horizontal offset leaves the row button inside its cell padding.
+// Stop at the first width that overflows. Without any, all six widths are on
+// record and the return is still exercised at the last one. The inspector
+// derives the inner scroll status from these events, so none is claimed here.
 async function dualScroll(page) {
   for (const width of [1440, 800, 480, 390, 360, 320]) {
     await page.setViewportSize({ width, height: 900 });
@@ -234,8 +236,9 @@ async function dualScroll(page) {
   await target.focus();
   await target.evaluate(el => {
     el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-    const list = el.closest(".recovery-scroll");
-    list.scrollLeft = 3;
+    // A small horizontal offset leaves the row button inside its cell padding.
+    // Try it even without overflow. The snapshots must then still read zero.
+    el.closest(".recovery-scroll").scrollLeft = 3;
   });
   await settled(page);
   await snapshot(page, "scroll-open", {}, true);
