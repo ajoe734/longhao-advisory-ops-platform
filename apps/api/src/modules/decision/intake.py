@@ -241,8 +241,10 @@ class DecisionIntake:
             return Verification("digest_mismatch", "DECISION_SOURCE_DIGEST_MISMATCH", answer)
         return Verification("confirmed", "DECISION_SOURCE_CONFIRMED", answer)
 
-    def authorize_research(self, source: PortfolioSource, event: dict, now: datetime,
-                           actor_id: str, assignee_id: str) -> None:
+    def authorize_research(
+        self, source: PortfolioSource, event: dict, now: datetime,
+        actor_id: str, assignee_id: str, *, decision_case_id: str | None = None,
+    ) -> None:
         grants = self._grants(source.member_binding)
         if (source.kind != "member" or not source.member_binding or not source.owner_ref
                 or source.reference() != event["portfolio"] or not event["evidence"]
@@ -250,19 +252,60 @@ class DecisionIntake:
             raise PlatformError(403, "DECISION_RESEARCH_DENIED", "會員研究授權不足。")
         self.verify_payload_hash(event)
         self.verify_current_member(source, event, now)
-        self.verify_evidence(source, event)
+        self.verify_evidence(source, event, decision_case_id=decision_case_id)
 
-    def verify_evidence(self, source: PortfolioSource, event: dict[str, Any]) -> None:
+    def verify_evidence(
+        self,
+        source: PortfolioSource,
+        event: dict[str, Any],
+        *,
+        decision_case_id: str | None = None,
+    ) -> None:
         refs = event["evidence"]
-        if len({ref["asset_id"] for ref in refs}) != len(refs):
-            raise PlatformError(422, "DECISION_EVIDENCE_INVALID", "證據重複、不存在、雜湊不符或超出 Portfolio 範圍。")
+        if not refs:
+            raise PlatformError(
+                422,
+                "DECISION_EVIDENCE_INVALID",
+                _evidence_error_detail(
+                    "決策未提供可核驗的證據（asset_id）", [], source, event,
+                    decision_case_id=decision_case_id,
+                ),
+            )
+        seen: set[str] = set()
+        duplicate_ids: list[str] = []
+        for ref in refs:
+            asset_id = ref["asset_id"]
+            if asset_id in seen:
+                if asset_id not in duplicate_ids:
+                    duplicate_ids.append(asset_id)
+            else:
+                seen.add(asset_id)
+        if duplicate_ids:
+            raise PlatformError(
+                422,
+                "DECISION_EVIDENCE_INVALID",
+                _evidence_error_detail(
+                    "證據重複（asset_id）", duplicate_ids, source, event,
+                    decision_case_id=decision_case_id,
+                ),
+            )
+        invalid_ids: list[str] = []
         for ref in refs:
             try:
                 exists = self._evidence_exists(source, ref)
             except Exception as exc:
                 raise SourceAuthorityUnknown("DECISION_SOURCE_QUERY_UNKNOWN", "證據來源目前無法查核，請稍後重試。") from exc
             if not exists:
-                raise PlatformError(422, "DECISION_EVIDENCE_INVALID", "證據重複、不存在、雜湊不符或超出 Portfolio 範圍。")
+                invalid_ids.append(ref["asset_id"])
+        if invalid_ids:
+            raise PlatformError(
+                422,
+                "DECISION_EVIDENCE_INVALID",
+                _evidence_error_detail(
+                    "證據缺失、雜湊不符或超出 Portfolio 範圍（asset_id）", invalid_ids, source, event,
+                    decision_case_id=decision_case_id,
+                ),
+            )
 
     def validate_new(
         self, source: PortfolioSource, event: dict[str, Any], received_at: datetime,
@@ -284,6 +327,51 @@ class DecisionIntake:
         changes = _holding_changes(event)
         self.verify_evidence(source, event)
         return changes
+
+
+_PROBLEM_DETAIL_MAX_LENGTH = 2000
+
+
+def _evidence_error_detail(
+    reason: str,
+    asset_ids: list[str],
+    source: PortfolioSource,
+    event: dict[str, Any],
+    *,
+    decision_case_id: str | None = None,
+) -> str:
+    ref_parts = [
+        *( [f"decision_case_id={decision_case_id}"] if decision_case_id else [] ),
+        f"event_id={event['event_id']}",
+        f"event_version={event['event_version']}",
+        f"portfolio_ref={source.portfolio_ref}",
+    ]
+    suffix = (
+        f"；來源時間：data_at={event['data_at']}、decided_at={event['decided_at']}"
+        f"；引用決策：{'、'.join(ref_parts)}。"
+    )
+    prefix = f"{reason}："
+    if not asset_ids:
+        detail = f"{prefix}（未提供證據）{suffix}"
+        return detail[:_PROBLEM_DETAIL_MAX_LENGTH]
+    joined = "、".join(asset_ids)
+    detail = f"{prefix}{joined}{suffix}"
+    if len(detail) <= _PROBLEM_DETAIL_MAX_LENGTH:
+        return detail
+    ellipsis = f" ...（共 {len(asset_ids)} 筆）"
+    budget = _PROBLEM_DETAIL_MAX_LENGTH - len(prefix) - len(ellipsis) - len(suffix)
+    kept: list[str] = []
+    used = 0
+    for asset_id in asset_ids:
+        addition = len(asset_id) if not kept else len(asset_id) + 1
+        if used + addition > budget:
+            break
+        kept.append(asset_id)
+        used += addition
+    if kept:
+        head = "、".join(kept)
+        return f"{prefix}{head}{ellipsis}{suffix}"
+    return f"{prefix}{asset_ids[0][:max(budget, 0)]}{ellipsis}{suffix}"[:_PROBLEM_DETAIL_MAX_LENGTH]
 
 
 def _instrument_key(instrument: dict[str, str]) -> tuple[str, str]:

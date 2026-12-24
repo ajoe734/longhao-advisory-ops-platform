@@ -59,6 +59,12 @@ _CUSTOMER_360_SOURCE_ROLES = {
     "services": {"cms_operator", "cms_supervisor", "internal_auditor"},
     "finance": {"finance_operator", "finance_checker", "internal_auditor"},
 }
+# Only these outcomes leave nothing to assign. Any other kind or state, including one added later, stops a merge.
+_SETTLED_STATES = {
+    "contract": {"expired", "terminated"},
+    "payment": {"failed", "refunded"},
+    "refund": {"confirmed", "accounting_adjusted", "closed", "rejected"},
+}
 _CONSENT_PURPOSES = {
     "privacy",
     "electronic_signing",
@@ -452,6 +458,8 @@ class CustomerIdentityApplicationService:
             raise ValidationError("review evidence does not exist", code="evidence_not_found", field_name="evidence_asset_ids")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
+        # M02 and M14 are read before the transaction, so a slow source never holds the M01 tenant lock.
+        ownership = self._merge_ownership(context, merge_case_id) if body["decision"] == "approve" else {}
 
         def mutate(state: StoreState) -> _Outcome:
             case = self._stored_merge(state, context.tenant_id, merge_case_id)
@@ -472,6 +480,12 @@ class CustomerIdentityApplicationService:
                 target = self._stored_customer(state, context.tenant_id, case.target_customer_id)
                 if source.status == "merged":
                     raise ConflictError("source customer has already been merged", code="customer_already_merged")
+                sides = [state.linked_customers(context.tenant_id, customer.id) for customer in (source, target)]
+                # A record linked after the sources were read has not been checked either.
+                if any(ownership.get(member) is None for side in sides for member in side):
+                    raise DependencyUnavailableError("目前無法確認兩邊的契約與款項，請稍後重試", code="merge_impact_unavailable")
+                if all(any(ownership[member] for member in side) for side in sides):
+                    raise ConflictError("兩邊都有未了結的契約或款項，請先由契約與財務人員完成歸屬", code="merge_ownership_unresolved")
                 source.status = "merged"
                 source.merged_into_customer_id = target.id
                 source.version += 1
@@ -486,6 +500,31 @@ class CustomerIdentityApplicationService:
             return self._merge_outcome(case, context, 200)
 
         return self._run_command(context, "decide_customer_merge", idempotency_key, {"merge_case_id": merge_case_id, **body}, correlation_id, mutate)
+
+    def _merge_ownership(self, context: ActorContext, merge_case_id: str) -> dict[str, bool | None]:
+        """Whether each customer behind the case owns an unsettled contract or money. None means unknown."""
+        def members(state: StoreState) -> set[str]:
+            case = state.merge_cases.get((context.tenant_id, merge_case_id))
+            if case is None or case.status != "proposed":
+                return set()
+            return (state.linked_customers(context.tenant_id, case.source_customer_id)
+                    | state.linked_customers(context.tenant_id, case.target_customer_id))
+
+        customers = self.repository.atomic(members, scope=Scope.of(context))
+        return {customer: self._owns_unsettled(context.tenant_id, customer) for customer in customers}
+
+    def _owns_unsettled(self, tenant_id: str, customer_id: str) -> bool | None:
+        try:
+            sources = {item.source: item for item in self.customer_sources.snapshots(tenant_id, customer_id)}
+        except DependencyUnavailableError:
+            return None
+        needed = [sources.get("contracts"), sources.get("finance")]
+        if any(item is None or item.status != "available" or item.items is None for item in needed):
+            return None
+        contracts, finance = (item.items for item in needed)
+        records = [("contract", row.get("state")) for row in contracts]
+        records += [(row.get("kind"), row.get("state")) for row in finance]
+        return any(state not in _SETTLED_STATES.get(kind, set()) for kind, state in records)
 
     def create_application(
         self,

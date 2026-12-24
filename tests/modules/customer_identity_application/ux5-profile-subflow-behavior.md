@@ -4,13 +4,13 @@
 
 **十二個案例都有實際通過的測試，但對照規格仍有 24 項產品缺口（G1 至 G24），沒有一案可視為完整驗收通過。** 建議先處理會產生錯誤結果的缺口：
 
-- **錯誤合併**：兩邊都有生效契約仍可一鍵合併（G23）、不附任何依據也能核准（G20）、申請人可自行核准系統已提示的配對（G17）。
+- **錯誤合併**：兩邊都有生效契約仍可一鍵合併（G23，已修正）、不附任何依據也能核准（G20）、申請人可自行核准系統已提示的配對（G17）。
 - **合併後資料脫節**：被併客戶的生效契約從客戶 360 消失（G24），原網站帳號的新收件仍掛在已停用的客戶（G18）。
 - **誤向客戶索件**：來源同步失敗時仍可送出更正要求（G9），本地缺檔與源檔損壞無法區分（G10）。
 
 本卡只新增測試與本文，未改產品程式、契約或 CI。
 
-**後續更新**：G19 已由 [UX5-PROFILE-DEV-12](ux5-recorded-gap-fix.md) 在 `3554d86a` 修正，目前剩 23 項缺口。本文的執行結果表是 DEV-11 當時的紀錄；現在 T 為 16 通過、23 預期失敗，R 為 180 通過、23 預期失敗，兩者皆退出 0、0 略過。
+**後續更新**：G19 已由 [UX5-PROFILE-DEV-12](ux5-recorded-gap-fix.md) 在 `3554d86a` 修正，G23 已由 [UX5-PROFILE-DEV-13](ux5-followup-gap-fix.md) 在 `89f7238e` 修正，**目前剩 22 項缺口**。本文的執行結果表是 DEV-11 當時的紀錄；現在 T 為 17 通過、22 預期失敗，R 為 219 通過、22 預期失敗，兩者皆退出 0、0 略過。
 
 ## 版本與執行結果
 
@@ -62,9 +62,9 @@ python3 -m pytest -q -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.p
 | UX5-UC-01-C-E02 | 例外 2 | `c_e02_cancelling_one_application_leaves_the_other_contract_effective` | 只取消指定申辦。原契約、權益、另一申辦、客戶與收件歷史逐項不變。重送不重複處理 | G15、G16 |
 | UX5-UC-01-D-N01 | 1、3 至 5 | `d_n01_a_shared_contact_is_only_a_hint_and_different_people_stay_apart`、`d_n01_the_same_person_is_linked_only_after_another_person_reviews` | 共用電話或 email 只產生待覆核案，不自動合併，也不外露對方資料。申請人兼具覆核角色仍不能自核。異人核准後舊編號導向保留客戶 | G17、G18 |
 | UX5-UC-01-D-E01 | 例外 1 | `d_e01_an_unconfirmed_identity_is_never_merged`、`d_e01_new_applications_wait_for_the_identity` | 不存在的證據不受理。要求補證時不合併，補證後另提新案並再次異人覆核。身分待釐清時停止新申辦（DEV-12 修正） | G20、G21 |
-| UX5-UC-01-D-E02 | 例外 2 | `d_e02_a_blocked_merge_leaves_both_customers_and_contracts_as_they_were` | 保存或法律保留政策阻擋時回 409，兩邊客戶、契約與款項不變。判定不同人後，唯一差異是來源客戶恢復 `create_application` | G22、G23、G24 |
+| UX5-UC-01-D-E02 | 例外 2 | `d_e02_a_blocked_merge_leaves_both_customers_and_contracts_as_they_were`、`d_e02_unassigned_contracts_stop_the_merge` | 保存或法律保留政策阻擋時回 409，兩邊客戶、契約與款項不變。兩邊都有未了結的契約或款項時也回 409（DEV-13 修正）。判定不同人後，唯一差異是來源客戶恢復 `create_application` | G22、G24 |
 
-A-E02 的結論競爭以 M03 的 KYC 決定驗證，因為目前沒有網站收件本身的核對結論命令（G1）。D-E02 的阻擋來自保存政策。系統不會自行發現契約或款項矛盾（G23）。
+A-E02 的結論競爭以 M03 的 KYC 決定驗證，因為目前沒有網站收件本身的核對結論命令（G1）。D-E02 第一案的阻擋來自保存政策，第二案由系統查出兩邊都有未了結的契約或款項。
 
 ## 驗收項目與核對方式
 
@@ -89,11 +89,11 @@ A-E02 的結論競爭以 M03 的 KYC 決定驗證，因為目前沒有網站收�
 | UC-21 同步調查子工作 | 仍缺，G6 |
 | 源檔損壞與本地錯誤區別 | 仍缺，G10 |
 | 單筆申辦取消關聯 | 取消本身已符合。與更正要求的關聯仍缺，G15 |
-| 合併影響表與本人驗證 | 仍缺，G20、G22、G23 |
+| 合併影響表與本人驗證 | 仍缺，G20、G22 |
 
 ## 缺口
 
-除已修正的 G19 外，每項都以 strict xfail 重現。測試名稱省去 `test_` 前綴。「共用檔」供排定唯一寫入者：**O** 為 `apps/admin/src/screens/onboarding.tsx`，**C** 為 `api/build_contracts.py` 及其產物，兩者都依建議修法判斷。未註明目錄的檔案位於 `apps/api/src/modules/customer_identity_application/`。
+除已修正的 G19 與 G23 外，每項都以 strict xfail 重現。測試名稱省去 `test_` 前綴。「共用檔」供排定唯一寫入者：**O** 為 `apps/admin/src/screens/onboarding.tsx`，**C** 為 `api/build_contracts.py` 及其產物，兩者都依建議修法判斷。未註明目錄的檔案位於 `apps/api/src/modules/customer_identity_application/`。
 
 | 編號 | 測試 | 實際輸出 | 規格預期 | 涉及位置 | 共用檔 |
 | --- | --- | --- | --- | --- | --- |
@@ -119,7 +119,7 @@ A-E02 的結論競爭以 M03 的 KYC 決定驗證，因為目前沒有網站收�
 | G20 | `d_e01_gap_an_approval_needs_identity_evidence` | 不附覆核依據仍 200 `applied` | 員工判定不能取代本人驗證 | `service.py` `decide_customer_merge`。何者可作本人驗證待法遵核定 | O、C |
 | G21 | `d_e01_gap_the_original_case_waits_for_the_new_evidence` | `request_changes` 後案件為 `rejected` | 標示身分待釐清，新證據交原覆核 | `service.py` `decide_customer_merge` | C |
 | G22 | `d_e02_gap_the_review_shows_the_affected_contracts` | 覆核案只有兩個客戶編號、狀態與人員 | 列出契約、款項、授權與權益影響 | `domain.py` `MergeCase.to_api`；`service.py` `get_customer_merge` | O、C |
-| G23 | `d_e02_gap_unassigned_contracts_stop_the_merge` | 兩邊都有生效契約與款項，仍 200 `applied` | 逐項歸屬未完成前禁止合併 | `service.py` `decide_customer_merge` | 無 |
+| G23 **已修正** | `d_e02_unassigned_contracts_stop_the_merge` | 修正前兩邊都有生效契約與款項仍 200 `applied`，`89f7238e` 起為 409 `merge_ownership_unresolved` | 逐項歸屬未完成前禁止合併 | `service.py` `decide_customer_merge`；`repository.py` `linked_customers` | 無 |
 | G24 | `d_e02_gap_the_merged_contract_stays_visible_on_the_surviving_customer` | 契約仍為 `effective`，但合併後的 360 `contracts` 為 `[]` | 歷史客戶編號與契約關聯保留可查 | `apps/api/src/modules/profile/customer_360.py` 各來源讀取 | 無 |
 
 修正若採用測試未涵蓋的新路由或欄位（例如 G5 另開版本查詢），須同步改寫該案，不能只移除 xfail。

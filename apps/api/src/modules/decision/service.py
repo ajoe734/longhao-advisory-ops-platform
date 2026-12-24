@@ -352,7 +352,7 @@ class DecisionInbox:
                 try:
                     quarantine = self.intake.check_current_source(case.source, case.event, now)
                     if quarantine is None:
-                        self.intake.verify_evidence(case.source, case.event)
+                        self.intake.verify_evidence(case.source, case.event, decision_case_id=case.id)
                 except SourceAuthorityUnknown as exc:
                     if row is not None:
                         self._pending_query(row, now, exc.code)

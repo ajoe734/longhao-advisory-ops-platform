@@ -148,6 +148,10 @@ def test_uat_m01_008_approved_merge_keeps_alias_and_checker_evidence(m01, operat
         "source_customer_id": source["id"], "target_customer_id": target["id"],
         "evidence_asset_ids": [MERGE_EVIDENCE], "reason_code": "verified_duplicate",
     }, idempotency_key="merge-propose-001")
+    for customer in (source, target):
+        m01["sources"].set(TENANT, customer["id"], [
+            SourceSnapshot("contracts", "available", None, []), SourceSnapshot("finance", "available", None, []),
+        ])
     decided = m01["service"].decide_customer_merge(supervisor, proposed.data["id"], {
         "decision": "approve", "reason_code": "evidence_confirmed", "evidence_asset_ids": [REVIEW_EVIDENCE],
     }, expected_version=1, idempotency_key="merge-decide-001")

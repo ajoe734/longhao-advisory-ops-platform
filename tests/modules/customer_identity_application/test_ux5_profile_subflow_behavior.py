@@ -889,11 +889,22 @@ def test_d_e02_gap_the_review_shows_the_affected_contracts(contracted):
     required(all(row["contract_id"] in str(view) for row in (old, new)), sorted(view))
 
 
-@product_gap("G23", "兩邊都有生效契約與款項，仍可一鍵合併")
-def test_d_e02_gap_unassigned_contracts_stop_the_merge(contracted):
+def test_d_e02_unassigned_contracts_stop_the_merge(contracted):
     desk, case, *_ = contracted
-    response = desk.decide(case, "approve")
-    required(response.status_code == 409, (response.status_code, response.json().get("status")))
+
+    def kept():
+        state = desk.repo.snapshot()
+        return state.customers, state.merge_cases, state.aliases, state.applications
+
+    before, history = kept(), desk.repo.snapshot().audit_events
+    with effects(desk, rejected=1):
+        refused(desk.decide(case, "approve"), 409, "merge_ownership_unresolved")
+    # Both customers and the case keep their versions. The refusal is added after the earlier audits.
+    assert kept() == before
+    *earlier, refusal = desk.repo.snapshot().audit_events
+    assert earlier == history
+    assert (refusal.action, refusal.result, refusal.reason_code) == (
+        "m01.decide_customer_merge", "rejected", "merge_ownership_unresolved")
 
 
 @product_gap("G24", "合併後，被併客戶的生效契約從客戶 360 消失")
