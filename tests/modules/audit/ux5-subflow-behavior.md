@@ -13,15 +13,15 @@
 ## 版本、候選 SHA 與實跑結果
 
 - 分支：`antigravity2/ux5-audit-dev-21`
-- 基底：`origin/dev@756f85fe8504bfbd969621a65d7b43502b3f8430`
-- 測試實跑版（`TEST_SHA`）：`5bb4832982497c8971926fbd48c2046ed4e263d5`。其後僅提交本說明文件，最終候選完整 SHA 記於 PR head 與 `ai-status.sh handoff` 的 `candidate_sha`，可用下列命令核對差異僅限本檔：
+- 基底：`origin/dev@274c02c4d09fea657f6d9ec00fad07b272385f8f`（已合併含 PR #494 `9f242240` PG16 測試清單修正）
+- 測試實跑版（`TEST_SHA`）：`54f947511700ca82432221e648afc38b8414f242`（先前同步前測試版為 `5bb4832982497c8971926fbd48c2046ed4e263d5`，本檔於同步後重跑並更新）。其後僅提交本說明文件，最終候選完整 SHA 記於 PR head 與 `ai-status.sh handoff` 的 `candidate_sha`，可用下列命令核對差異僅限本檔：
 
 ```bash
-git diff --exit-code 5bb4832982497c8971926fbd48c2046ed4e263d5 HEAD -- . ':!tests/modules/audit/ux5-subflow-behavior.md'
+git diff --exit-code 54f947511700ca82432221e648afc38b8414f242 HEAD -- . ':!tests/modules/audit/ux5-subflow-behavior.md'
 ```
 
-- 執行環境：本 VM，Python 3.12.3、pytest 9.2.0。本卡案例全數使用記憶體儲存、合成身分（沿用 `qa/test_ux_v4_audit.py` 與 `tests/modules/audit/test_ux5_population_lock.py`）及正式掛載的 `/api/v1/audit` HTTP 路由；未啟動 dev server、瀏覽器或 Docker Compose，亦未新增需登錄 PG16 測試清單的儲存測試。
-- 審查與 CI 狀態：hosted CI 與 Claude 獨立審查目前為 `pending`，由候選流程寫入，本文件不預填結果。若 hosted CI 僅因 PG16 測試清單漏登 `agora_review` 與 `compliance` 兩檔而失敗，待 PR 494 合併後正常同步 `origin/dev` 重驗。
+- 執行環境：本 VM，Python 3.12.3、pytest 9.2.0（使用 repo `.venv` 執行）。本卡案例全數使用記憶體儲存、合成身分（沿用 `qa/test_ux_v4_audit.py` 與 `tests/modules/audit/test_ux5_population_lock.py`）及正式掛載的 `/api/v1/audit` HTTP 路由；未啟動 dev server、瀏覽器或 Docker Compose，亦未新增需登錄 PG16 測試清單的儲存測試。
+- 審查與 CI 狀態：PR #494（`9f242240`）已合併並同步進本分支；hosted CI 與 Claude 獨立審查目前為 `pending`，需於具推送憑證環境推送最終候選並開立 PR 後由候選流程寫入，本文件不預填結果。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
@@ -39,10 +39,10 @@ git show --format= --check HEAD
 
 | 命令 | 退出碼 | 通過 | xfail | 失敗 | 略過 | 說明 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| T | 0 | 12 | 11 | 0 | 0 | 12 例正式行為／負向驗證全過、0 skipped；11 例 G1–G11 為 `strict=True` `xfail`（143.51s，2 warnings） |
-| R | 0 | 297 | 11 | 0 | 5 | 含 T 的 23 例（637.54s，2 warnings）；5 項略過皆為既有需 hosted PG16 runner 的儲存／RLS 測試（列於下） |
-| Q | 0 | 6 | 0 | 0 | 0 | 既有 `qa/test_ux_v4_audit.py` 回歸（26.68s，2 warnings） |
-| C | 0 | — | — | 0 | — | `validate_docs.py`（14 modules, 240 operations, 224 acceptance cases, 182 trace rows）、`check_public_repository.py`（2257 files）與 `git show --format= --check HEAD` 均通過 |
+| T | 0 | 12 | 11 | 0 | 0 | 12 例正式行為／負向驗證全過、0 skipped；11 例 G1–G11 為 `strict=True` `xfail`（518.17s，2 warnings） |
+| R | 0 | 297 | 11 | 0 | 5 | 含 T 的 23 例（1949.15s，2 warnings）；5 項略過皆為既有需 hosted PG16 runner 的儲存／RLS 測試（列於下） |
+| Q | 0 | 6 | 0 | 0 | 0 | 既有 `qa/test_ux_v4_audit.py` 回歸（120.45s，2 warnings） |
+| C | 0 | — | — | 0 | — | `validate_docs.py`（14 modules, 240 operations, 224 acceptance cases, 182 trace rows）、`check_public_repository.py`（2260 files）與 `git show --format= --check HEAD` 均通過 |
 
 R 中既有的 5 項略過（皆非本卡檔案，需授權 hosted PG16 runner）：
 
@@ -82,7 +82,7 @@ R 與 T 的 2 則警告皆來自第三方套件（`fastapi/telemetry/_api.py:10`
 
 | 驗收項 | 原始碼依據與契約／測試位置 | 實跑結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| 九案具名測試或可重現缺口紀錄 | `tests/modules/audit/test_ux5_subflow_behavior.py`（9 案通過 + 11 個 strict xfail 缺口 G1–G11） | 通過（9/9 案例已覆蓋；11 缺口另計） | `T` exit 0；`5bb4832982497c8971926fbd48c2046ed4e263d5`；上表「九案與負向案例逐案對照」 | 缺口 G1–G11 待原卡決定修補，不代表九案產品全數達標 |
+| 九案具名測試或可重現缺口紀錄 | `tests/modules/audit/test_ux5_subflow_behavior.py`（9 案通過 + 11 個 strict xfail 缺口 G1–G11） | 通過（9/9 案例已覆蓋；11 缺口另計） | `T` exit 0；`54f947511700ca82432221e648afc38b8414f242`；上表「九案與負向案例逐案對照」 | 缺口 G1–G11 待原卡決定修補，不代表九案產品全數達標 |
 | 正式 HTTP 入口、核對終態／版本／稽核且不直改儲存 | `apps/api/src/modules/audit/http.py` `register`；`commit()`／`refuse()` 僅讀 `runtime.store` 驗證 audit/outbox/receipt 增量 | 通過 | `T` exit 0；`12 passed, 0 failed` | 使用記憶體儲存與合成身分；未經真實 PG16 HTTP 組裝 |
 | 只含已完成母體不得鎖定且補齊後保留最初缺口與新快照 | `apps/api/src/modules/audit/population.py` `verify_population`、`lock_selection`；`test_uc20_a_e01_*`；G3 | 部分通過（阻擋與補齊鎖樣已過；G3 缺口 strict xfail） | `T` exit 0；`test_uc20_a_e01_*` PASSED、`test_gap_g3_*` XFAIL | 錯誤訊息未列缺項且補齊後未保存最初缺口（G3） |
 | 計畫變更以新版本執行且原完成查核保留 | `apps/api/src/modules/audit/service.py` `_approve`、`_sample`；`test_uc20_a_e02_*`；G4 | 部分通過（原計畫不可改且緊急專案獨立已過；G4 缺口 strict xfail） | `T` exit 0；`test_uc20_a_e02_*` PASSED、`test_gap_g4_*` XFAIL | 尚無計畫變更端點與 `supersedes_plan_id`/`resource_impact`（G4） |
@@ -93,12 +93,12 @@ R 與 T 的 2 則警告皆來自第三方套件（`fastapi/telemetry/_api.py:10`
 | 展延核定保留原期限與逾期事實且再發另立關聯缺失 | `apps/api/src/modules/audit/finding_extension.py` `request`、`decide`、`view`；`test_uc20_c_e02_*`；G9、G11 | 部分通過（展延保留原期限與逾期事實已過；G9/G11 strict xfail） | `T` exit 0；`test_uc20_c_e02_*` PASSED、`test_gap_g9_*` & `test_gap_g11_*` XFAIL | 無再發缺失端點／關聯欄位（G9）；公開回應與報告未帶展延與指標（G11） |
 | 越權、過期版本、同鍵重送負向案例 | `apps/api/src/modules/audit/http.py` `_expected_version`、`_idempotency_key`、`mutate`；三組 `test_negative_*` | 通過 | `T` exit 0；3 個負向測試全數 PASSED | 另含 `review` 重送／衝突斷言；重複 header 等細節引用既有專檔 |
 | 已符合實跑通過零略過、缺口以 strict xfail 另計 | `test_ux5_subflow_behavior.py` | 通過 | `T` exit 0：`12 passed, 11 xfailed, 0 skipped, 0 failed` | 無 |
-| `tests/modules/audit` 全套退出 0 且文件附候選 SHA／命令／對照 | `tests/modules/audit/`、`tests/modules/audit/ux5-subflow-behavior.md` | 通過 | `R` exit 0：`297 passed, 5 skipped, 11 xfailed`；`TEST_SHA=5bb4832982497c8971926fbd48c2046ed4e263d5` | 5 項既有 PG16 略過待 hosted runner 驗證 |
+| `tests/modules/audit` 全套退出 0 且文件附候選 SHA／命令／對照 | `tests/modules/audit/`、`tests/modules/audit/ux5-subflow-behavior.md` | 通過 | `R` exit 0：`297 passed, 5 skipped, 11 xfailed`；`TEST_SHA=54f947511700ca82432221e648afc38b8414f242` | 5 項既有 PG16 略過待 hosted runner 驗證 |
 | 差異僅含兩指定檔且同版 CI 通過並由 Claude 獨審 | `git diff --name-only origin/dev..HEAD` | 檔案範圍已準備；CI／獨審待執行 | `C` exit 0；PR 與 handoff 綁定同一 `CANDIDATE_SHA` | hosted CI 與 Claude 獨立審查目前 `pending` |
 
 ## 產品缺口清單（G1–G11）
 
-以下 11 項皆在 `TEST_SHA`（`5bb4832982497c8971926fbd48c2046ed4e263d5`）以 `@pytest.mark.xfail(strict=True, ...)` 實跑確認為 `XFAIL`。單項重現命令統一為：
+以下 11 項皆在 `TEST_SHA`（`54f947511700ca82432221e648afc38b8414f242`）以 `@pytest.mark.xfail(strict=True, ...)` 實跑確認為 `XFAIL`。單項重現命令統一為：
 
 ```bash
 PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory: \
