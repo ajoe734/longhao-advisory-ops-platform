@@ -6,7 +6,7 @@
 
 ## 7 項需修改的重跑結果
 
-基準 `origin/dev@b5437d066ebed0c10b1d2bb0b8c94bc12a8de3a7`，已含 `d845030e91c7663f6fd2b10eaa4c929ee66282e8`。7 項全部重現，沒有一項已被修正。
+基準 `origin/dev@b5437d063c807591f95df925000bb54d2dda9246`，已含 `d845030e91c7663f6fd2b10eaa4c929ee66282e8`。7 項全部重現，沒有一項已被修正。
 
 ```bash
 PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q --runxfail --tb=line \

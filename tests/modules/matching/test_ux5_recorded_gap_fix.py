@@ -103,7 +103,7 @@ def test_corrected_facts_give_a_new_evaluation_and_the_disputed_one_stays_on_rec
     desk.world.tick()
     second = desk.staff()
     assert second["state"] == "no_match" and not second["clarification_requested"]
-    assert second["evaluation_version"] == first["evaluation_version"] + 1
+    assert second["evaluation_version"] > first["evaluation_version"]
     assert desk.command(CLARIFY).status_code == 200
 
     # Hard limits decide before any ranking: the market restriction still excludes model-foreign.

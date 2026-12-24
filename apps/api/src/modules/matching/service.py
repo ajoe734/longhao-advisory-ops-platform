@@ -159,8 +159,9 @@ class MatchingService:
     def staff_command(self, subject, actor_id, key, expected, action, *, correlation_id):
         def act(workspace, live, now):
             if action == "request_clarification":
-                has_exception = live.state == "needs_review" or any(row.state == "needs_review" for row in live.candidates)
-                if not has_exception or not workspace.runs or workspace.runs[-1].decision != live:
+                # A No Match can rest on a wrong fact. Opening a clarification never changes the conclusion.
+                can_clarify = live.state != "eligible" or any(row.state == "needs_review" for row in live.candidates)
+                if not can_clarify or not workspace.runs or workspace.runs[-1].decision != live:
                     raise PlatformError(409, "matching_clarification_unavailable", "重新整理匹配結果後再送出釐清。")
                 run = workspace.runs[-1]
                 if not any(item[0] == run.version for item in workspace.clarifications):
