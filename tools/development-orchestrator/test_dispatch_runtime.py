@@ -1751,7 +1751,7 @@ class CardPriorityDispatchTests(EvidenceOutputIsolation, unittest.TestCase):
             "providers": providers,
         }
         if helper_claim is not None:
-            config["helper_claim"] = helper_claim
+            dispatcher_cfg["helper_claim"] = helper_claim
         return config, queue_path
 
     def _read_queue_events(self, queue_path: Path) -> list[dict[str, object]]:
@@ -2076,11 +2076,62 @@ class CardPriorityDispatchTests(EvidenceOutputIsolation, unittest.TestCase):
                     "task_statuses": ["backlog", "todo", "in_progress", "review"],
                 },
             )
-            changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            self.assertTrue(supervisor.helper_claim_settings(config)["enabled"])
+            with mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist:
+                changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
             events = self._read_queue_events(queue_path)
 
             self.assertFalse(changed)
             self.assertEqual(events, [])
+            persist.assert_not_called()
+
+        with self.subTest(case="helper_claim_positive_control_when_owner_busy_on_other_task"), tempfile.TemporaryDirectory() as tmpdir:
+            tasks = [
+                {"id": "TASK-P1", "title": "Ready P1 while Codex is busy on another task", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+            ]
+            agents = {
+                "codex": {"id": "codex", "name": "Codex", "display_name": "Codex", "provider": "codex", "adapter": "codex"},
+                "codex2": {"id": "codex2", "name": "Codex2", "display_name": "Codex2", "provider": "codex2", "adapter": "codex"},
+            }
+            state: dict[str, object] = {
+                "queue": {"events": {}},
+                "workers": {
+                    "run-other": {
+                        "run_id": "run-other",
+                        "task_id": "TASK-OTHER",
+                        "agent_id": "codex",
+                        "provider": "codex",
+                        "status": "running",
+                        "request_snapshot": {"reason": "owned_ready_dispatch"},
+                    }
+                },
+                "seen_event_keys": {},
+            }
+            config, queue_path = self._write_temp_board(
+                Path(tmpdir),
+                tasks,
+                agents=agents,
+                ready_dispatcher={"max_tasks_per_agent": 1, "max_dispatches_per_tick": 4},
+                helper_claim={
+                    "enabled": True,
+                    "availability_first": True,
+                    "allow_any_idle_lane": True,
+                    "task_statuses": ["backlog", "todo", "in_progress", "review"],
+                },
+            )
+            self.assertTrue(supervisor.helper_claim_settings(config)["enabled"])
+            with mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist:
+                changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            events = self._read_queue_events(queue_path)
+
+            self.assertTrue(changed)
+            persist.assert_called_once()
+            self.assertEqual(persist.call_args.kwargs["task_id"], "TASK-P1")
+            self.assertEqual(persist.call_args.kwargs["new_owner"], "Codex2")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["task_id"], "TASK-P1")
+            self.assertEqual(events[0]["target_agent"], "codex2")
+            self.assertEqual(events[0]["reason"], "owned_ready_dispatch")
 
     def test_card_priority_does_not_preempt_running_worker_and_preserves_preemption_rules(self) -> None:
         for running_reason in ("owned_ready_dispatch", "owned_in_progress_dispatch"):
