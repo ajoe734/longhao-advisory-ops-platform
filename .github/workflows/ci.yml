@@ -302,6 +302,113 @@ jobs:
             ${{ runner.temp }}/ux5/refund/refund.json
             ${{ runner.temp }}/ux5/refund/refund-world.json
             ${{ runner.temp }}/ux5/refund/refund-*.png
+  ux5-browser-evidence:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            channel: chrome
+            suite: refund
+          - os: windows-latest
+            channel: msedge
+            suite: refund
+          - os: ubuntu-latest
+            channel: chrome
+            suite: diagnostics
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      UX5_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      UX5_SUITE: ${{ matrix.suite }}
+      UX5_CHANNEL: ${{ matrix.channel }}
+      PYTHONUTF8: '1'
+    steps:
+      - name: Require same-repository candidate
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.UX5_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.23.5'
+          package-manager-cache: false
+      - name: Install synthetic API and test dependencies
+        run: python -m pip install -r requirements-dev.txt -e apps/api
+      - name: Install Chrome CJK fonts
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
+      - name: Verify three widths, keyboard navigation and same-run settlement
+        shell: python
+        run: |
+          import hashlib, os, pathlib, subprocess, sys
+          env = os.environ
+          root = pathlib.Path(env["RUNNER_TEMP"]) / "ux5-browser"
+          root.mkdir()
+          output = root / "capture"
+          suite = pathlib.Path("tests/e2e/ux5_uat")
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          channel = env["UX5_CHANNEL"]
+          suite_name = env["UX5_SUITE"]
+          run = f'ci-{env["GITHUB_RUN_ID"]}-{env["GITHUB_RUN_ATTEMPT"]}-{channel}-{suite_name}'
+          cases = {
+              "refund": ["S16.2", "S21.2", "UX5-UC-16-C-N01", "UX5-UC-16-C-E01", "E2E-05"],
+              "diagnostics": ["S00.2", "S07.1", "S15.1", "S15.2", "S17.3", "S18.3"],
+          }[suite_name]
+          args = [output, "--channel", channel, "--product-sha", sha, "--tool-sha", sha, "--run-id", run]
+          for case in cases:
+              args.extend(["--case", case])
+          with (root / "commands.log").open("w", encoding="utf-8") as log:
+              print("checkout", sha, "expected", env["UX5_SHA"], run, file=log, flush=True)
+              if sha != env["UX5_SHA"]:
+                  sys.exit("wrong checkout")
+              for script in ("run.py", "receipt.py"):
+                  if script == "receipt.py":
+                      digest = hashlib.sha256((output / "receipt.json").read_bytes()).hexdigest()
+                      args.extend(["--receipt-sha256", digest])
+                  code = subprocess.call([sys.executable, suite / script, *args], stdout=log, stderr=subprocess.STDOUT)
+                  print(script, "exit", code, file=log, flush=True)
+                  if code:
+                      sys.exit(code)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: ux5-${{ matrix.suite }}-${{ matrix.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/ux5-browser/commands.log
+            ${{ runner.temp }}/ux5-browser/capture/receipt.json
+            ${{ runner.temp }}/ux5-browser/capture/settlement.json
+            ${{ runner.temp }}/ux5-browser/capture/refund.json
+            ${{ runner.temp }}/ux5-browser/capture/refund-world.json
+            ${{ runner.temp }}/ux5-browser/capture/effects-recovery.json
+            ${{ runner.temp }}/ux5-browser/capture/effects-recovery-world.json
+            ${{ runner.temp }}/ux5-browser/capture/refund-*.png
+            ${{ runner.temp }}/ux5-browser/capture/work-recovery-*.png
+            ${{ runner.temp }}/ux5-browser/capture/profile.json
+            ${{ runner.temp }}/ux5-browser/capture/profile-world.json
+            ${{ runner.temp }}/ux5-browser/capture/profile-*.png
+            ${{ runner.temp }}/ux5-browser/capture/research.json
+            ${{ runner.temp }}/ux5-browser/capture/research-world.json
+            ${{ runner.temp }}/ux5-browser/capture/research-*.png
+            ${{ runner.temp }}/ux5-browser/capture/reconciliation.json
+            ${{ runner.temp }}/ux5-browser/capture/reconciliation-world.json
+            ${{ runner.temp }}/ux5-browser/capture/reconciliation-*.png
+            ${{ runner.temp }}/ux5-browser/capture/revenue.json
+            ${{ runner.temp }}/ux5-browser/capture/revenue-world.json
+            ${{ runner.temp }}/ux5-browser/capture/revenue-*.png
+            ${{ runner.temp }}/ux5-browser/capture/aml.json
+            ${{ runner.temp }}/ux5-browser/capture/aml-world.json
+            ${{ runner.temp }}/ux5-browser/capture/aml-*.png
+            ${{ runner.temp }}/ux5-browser/capture/compliance.json
+            ${{ runner.temp }}/ux5-browser/capture/compliance-world.json
+            ${{ runner.temp }}/ux5-browser/capture/compliance-*.png
   database-runtime-and-isolation:
     # ubuntu-latest (26.04) ships PostgreSQL 18 only and has no postgresql-16 package.
     runs-on: ubuntu-24.04

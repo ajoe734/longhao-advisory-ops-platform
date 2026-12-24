@@ -195,6 +195,7 @@ class StaffState:
     credentials: dict[str, datetime] = field(default_factory=dict)
     training: dict[str, datetime] = field(default_factory=dict)
     reviewed_until: datetime | None = None
+    review_expired: bool = False
     grants: dict[str, Change] = field(default_factory=dict)
     delegations: dict[str, Change] = field(default_factory=dict)
     qualification_block: str | None = None
@@ -210,8 +211,9 @@ class StaffState:
 
     @property
     def effective_access(self) -> tuple[Change, ...]:
-        # A scoped permission must never become a global issuer role.
-        if self.employment != "active":
+        # A scoped permission must never become a global issuer role. No temporary
+        # permission outlives an overdue review, whichever role it carries.
+        if self.employment != "active" or self.review_expired:
             return ()
         return tuple(row for row in (*self.grants.values(), *self.delegations.values())
                      if row.details["role"] != SIGNING_ROLE or self.qualification_block is None)

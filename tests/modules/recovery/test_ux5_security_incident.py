@@ -109,11 +109,17 @@ class Case:
         self.uid = self.source.facts.incident_id
         self.owner = Principal(uuid4(), self.tenant, "fixture-maker", frozenset({"compliance_reviewer"}))
         self.checker = Principal(uuid4(), self.tenant, "fixture-checker", frozenset({"compliance_supervisor"}))
+        self.verifier = Principal(uuid4(), self.tenant, "fixture-verifier", frozenset({"compliance_reviewer"}))
         self.grant(self.owner, "view", "investigation", "assess", "contain", "preserve", "verify", "lookup")
         self.grant(self.checker, "approve", "view")
+        self.grant(self.verifier, "view", "verify")
         self.store = InMemoryAtomicStore(catalog)
         self.bus = CommandBus(self.store)
         self.core = SecurityIncidents(self.bus, self.source, self.source, access=self.source)
+
+    def actor(self, action):
+        # Whoever contained the incident cannot verify its repair, even with the grant.
+        return {"approve": self.checker, "verify": self.verifier}.get(action, self.owner)
 
     def grant(self, actor, *actions):
         self.source.grants.update((actor, self.uid, action) for action in actions)
@@ -142,7 +148,7 @@ class Case:
                        f"fixture:{uuid4()}", {"action": action, **fields})
 
     def act(self, action, **fields):
-        actor = self.checker if action == "approve" else self.owner
+        actor = self.actor(action)
         cmd = self.command(action, **fields)
         _, audits, events = self.snapshot()
         result = self.core.execute(cmd, actor)
@@ -172,7 +178,7 @@ class Case:
             assert after == audits
 
     def stage(self, action, outcome, **changes):
-        actor = self.checker if action == "approve" else self.owner
+        actor = self.actor(action)
         version = self.row().version
         proof = Evidence(
             tenant_id=self.tenant, incident_id=self.uid, action=action, expected_version=version,
@@ -402,7 +408,7 @@ def test_reapproval_requires_new_operations_and_new_proofs(case):
     case.source.facts = replace(case.source.facts, revision=3, notices=(notice,))
     case.approve()
     case.stage("verify", "passed", approval_id=old.evidence_id)
-    case.reject(case.command("verify"), case.owner, "INCIDENT_EVIDENCE_INVALID")
+    case.reject(case.command("verify"), case.verifier, "INCIDENT_EVIDENCE_INVALID")
     case.receipt(approval_id=old.evidence_id)
     case.reject(case.command("lookup"), case.owner, "INCIDENT_RECEIPT_INVALID")
 
@@ -626,7 +632,7 @@ def test_revoked_at_evidence_read_rolls_back(case, action):
         case.controls()
     else:
         case.act("assess")
-    actor = case.checker if action == "approve" else case.owner
+    actor = case.actor(action)
     if action == "lookup":
         case.receipt()
     else:
@@ -707,7 +713,7 @@ def test_racing_verifications_commit_once(case, same_key):
     def race(command):
         barrier.wait(timeout=5)
         try:
-            result = case.core.execute(command, case.owner)
+            result = case.core.execute(command, case.verifier)
         except PlatformError as error:
             return error.code
         assert result.event_ids == (case.store.outbox()[-1].event_id,)

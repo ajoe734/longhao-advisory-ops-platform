@@ -439,7 +439,7 @@ class PeopleService:
             if not self._current_scope(change, now) or (reports is not None and details["resource_id"] not in reports):
                 raise PlatformError(409, "PEOPLE_POLICY_CHANGED", "政策或資源範圍已變更，請退回重提。")
         if change.kind == "delegate" and not self._can_delegate(projection, change, now):
-            raise PlatformError(409, "PEOPLE_DELEGATOR_UNAUTHORIZED", "被代理人的職權或有效期限不足。")
+            raise PlatformError(409, "PEOPLE_DELEGATOR_UNAUTHORIZED", "被代理人的職權、定期複核或有效期限不足。")
         if change.kind == "clear_conflict":
             original = projection.changes.get(details["disclosure_id"])
             if not original or original.staff_id != change.staff_id or original.kind not in SELF_REPORTS:
@@ -450,7 +450,7 @@ class PeopleService:
         details = change.details
         origin = self._role_state(projection, change.tenant, details["delegator_id"], now, delegate=False)
         role = details["role"]
-        if origin.employment != "active":
+        if origin.employment != "active" or origin.review_expired:
             return False
 
         def existed_at_approval(source: Change) -> bool:
@@ -522,6 +522,7 @@ class PeopleService:
             elif change.kind == "review":
                 state.reviewed_until = timestamp(payload["review_due_at"], "review_due_at")
 
+        state.review_expired = state.reviewed_until is not None and state.reviewed_until <= now
         state.grants = {key: item for key, item in state.grants.items() if self._current_scope(item, now)}
         state.delegations = {
             key: item for key, item in state.delegations.items()
@@ -575,7 +576,7 @@ class PeopleService:
             return "PEOPLE_TRAINING_EXPIRED_OR_MISSING"
         if state.reviewed_until is None:
             return "PEOPLE_ACCESS_REVIEW_MISSING"
-        if state.reviewed_until <= now:
+        if state.review_expired:
             return "PEOPLE_ACCESS_REVIEW_EXPIRED"
         return None
 

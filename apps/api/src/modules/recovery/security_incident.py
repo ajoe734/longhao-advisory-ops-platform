@@ -112,6 +112,13 @@ def _ready(revisions: list[dict], facts: Impact, actor: Principal) -> None:
         raise PlatformError(409, "INCIDENT_OPERATION_REUSED")
 
 
+def _verifiable(revisions: list[dict], actor: Principal) -> None:
+    # A wider scope adds a revision. It does not release whoever contained an earlier one.
+    contained = {item["actor_id"] for r in revisions for item in r["history"] if item["action"] == "contain"}
+    if str(actor.actor_id) in contained:
+        raise PlatformError(403, "INCIDENT_INDEPENDENT_VERIFICATION_REQUIRED")
+
+
 def _evidence(proof: Evidence | None, facts: Impact, action: str, version: int, actor_id: UUID,
               earliest: str, approval_id: UUID | None = None) -> dict:
     if (not isinstance(proof, Evidence) or proof.synthetic is not True or proof.verified is not True
@@ -279,6 +286,8 @@ class SecurityIncidents:
             if not approval or not self._live(facts, revision, approval):
                 raise PlatformError(409, "INCIDENT_APPROVAL_REQUIRED")
             self._authorize(actor, facts.incident_id, action)
+            if action == "verify":
+                _verifiable(revisions, actor)
         elif approval or _last(revision, action):
             raise PlatformError(409, "INCIDENT_ALREADY_RECORDED")
         elif action == "approve":

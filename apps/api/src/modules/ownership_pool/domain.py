@@ -345,7 +345,7 @@ class ContractWindow:
     overwritten on every event regardless of which ``contract_service_id`` it
     was for). ``effective_end()`` uses the *latest* of those as its signal —
     the most conservative approximation available from this event alone — and
-    callers (``_evaluate_customer``) still only decide "all paid services
+    callers (``_paid_service_coverage``) still only decide "all paid services
     lapsed" after aggregating every known contract for the customer, not from
     any single contract's ``service_ended`` event in isolation.
     """

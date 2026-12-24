@@ -674,9 +674,12 @@ class UnknownRefund(FinanceWorld):
 
         super().__init__(app)
         world = self.world
+        self.product = app
+        self.commission_run = summary["month_close"]["commission_run_id"]
         receipt.require(not self.provider.submit_calls, "unexpected prior refund")
         entry, = (row for row in summary["customers"] if row["member"] == "member-a")
         self.payment_id = entry["payment_id"]
+        self.entry = entry
         with TestClient(app) as client:
             seed = Seeder(client, world)
             payment = seed.call("finance-operator", "GET", f"/finance/payments/{self.payment_id}/trace").body
@@ -1447,6 +1450,71 @@ def build_worlds(directory):
     return app, worlds
 
 
+def return_for_correction(seed, refund):
+    """Exercise an independent bad amount after settlement, never re-submit the unknown."""
+    from qa.test_ux_v4_finance import refund_body
+
+    recognition = refund.impact["source"]["recognitions"][0]["recognition_id"]
+    request = refund_body(seed, refund.entry, 1, recognition=recognition, earned=1)
+    base = "/finance/refunds"
+    preview = seed.call("finance-operator", "POST", base + "/preview", request)
+    pending = seed.call("finance-operator", "POST", base, dict(request, preview_sha256=preview.body["preview_sha256"]))
+    path = base + "/" + pending.body["id"]
+    decision = dict(decision="request_changes", reason_code="incorrect_amount")
+    attempts = []
+    for actor, etag, code in (("finance-operator", pending.etag, 403),
+                              ("finance-checker", '"2"', 412), ("finance-checker", pending.etag, 200)):
+        result = seed.call(actor, "POST", path + "/approval", decision, etag=etag, expect=(code,))
+        attempts.append(dict(actor=seed.actor(actor), etag=etag, status=result.status, body=result.body))
+    readback = seed.call("finance-operator", "GET", path + "/impact")
+    return dict(pending=pending.body, decision=decision, attempts=attempts, etag=readback.etag,
+                readback=readback.body["refund"], journal=readback.body["journal"],
+                effects=refund.facts(refund.repository.snapshot()))
+
+
+def settle_refund(refund, binding):
+    """After freezing both UI observations, continue in the same in-memory app."""
+    from decimal import Decimal
+    from fastapi.testclient import TestClient
+    from longhao_platform.synthetic_seed import Seeder
+    from qa.test_ux_v4_finance import confirmed_callback, send_callback, money
+
+    identifier = refund.identifier
+    path = f"/commissions/refunds/{identifier}/trace"
+    with TestClient(refund.product) as client:
+        seed = Seeder(client, refund.world)
+        missing = seed.call("commission-operator", "GET", path, expect=(404,))
+        callback, asset = confirmed_callback(seed, identifier, 500)
+        samples = []
+        for _ in range(2):
+            response = send_callback(seed, callback)
+            state = refund.repository.snapshot()
+            impact = seed.call("finance-checker", "GET", f"/finance/refunds/{identifier}/impact")
+            samples.append(dict(response=response, effects=refund.facts(state), impact=impact.body,
+                                etag=impact.etag, audits=len(state.audit_events)))
+        trace = seed.call("commission-operator", "GET", path).body
+        adjustments = []
+        for item in trace["items"]:
+            amount = Decimal(item["proposed_adjustment"]["amount"])
+            if not amount:
+                continue
+            request = dict(original_entry_id=item["original_entry_id"], refund_id=identifier,
+                           attributable_recognition_id=item["recognition_id"], adjustment_amount=money(amount),
+                           reason_code="synthetic_verified_reversal", evidence_asset_id=asset)
+            replies = [seed.call("commission-operator", "POST", "/commissions/adjustments", request).body
+                       for _ in range(2)]
+            adjustments.append(dict(request=request, replies=replies))
+        posted = seed.call("finance-checker", "GET", path).body
+        customer = refund.impact["refund"]["customer_id"]
+        rights = seed.call("contract-operator", "GET", f"/customers/{customer}/entitlements").body
+        events = [e["payload"]["refund_id"] for e in refund.world.events
+                  if e["event_type"] == "finance.refund_confirmed" and e["payload"]["refund_id"] == identifier]
+        return dict(binding=binding, callback=callback, samples=samples, missing=missing.status,
+                    trace=trace, posted=posted, adjustments=adjustments, rights=rights,
+                    confirmed=events, commission_run=refund.commission_run,
+                    correction=return_for_correction(seed, refund))
+
+
 def serve():
     import uvicorn
 
@@ -1468,6 +1536,10 @@ def serve():
         for name, world in worlds.items():
             binding = receipt.decode(Path(f"{name}-binding.json").read_bytes())
             Path(f"{name}-world.json").write_text(json.dumps(world.evidence(binding)), encoding="utf-8")
+
+        if "refund" in worlds and "recovery" in worlds and receipt.refund_chain(binding["selected"]):
+            result = settle_refund(worlds["refund"], binding)
+            Path("settlement.json").write_text(json.dumps(result), encoding="utf-8")
 
 
 @contextmanager
@@ -1505,11 +1577,11 @@ def prepare(repo, context, commands, env):
     receipt.require(context["channel"] != "msedge" or sys.platform == "win32", "visible Edge requires Windows")
     receipt.require(shutil.which("node") and shutil.which(npm), "Node and npm required")
 
-    def execute(name, *args):
+    def execute(name, *args, cwd=repo):
         print("Running", name, flush=True)
-        proc = subprocess.run(args, cwd=repo, env=env, timeout=300,
+        proc = subprocess.run(args, cwd=cwd, env=env, timeout=300,
                               stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                              stdout=subprocess.DEVNULL)
         commands[name] = proc.returncode
         receipt.require(proc.returncode == 0, f"{name} exited {proc.returncode}")
 
@@ -1521,9 +1593,11 @@ def prepare(repo, context, commands, env):
         source.extractall(repo)
     receipt.require(receipt.digest((repo / receipt.FIXTURE).read_bytes()) == context["fixture_sha256"],
                     "fixture mismatch")
-    execute("install", npm, "install", "--prefix", "apps/admin", "--ignore-scripts",
-            "--no-package-lock", "--no-audit", "--no-fund")
-    execute("build", npm, "run", "build", "--prefix", "apps/admin")
+    admin = repo / "apps/admin"
+    receipt.require((admin / "package.json").is_file(), "missing archived admin package")
+    execute("install", npm, "install", "--ignore-scripts", "--no-package-lock",
+            "--no-audit", "--no-fund", cwd=admin)
+    execute("build", npm, "run", "build", cwd=admin)
     receipt.require((repo / "apps/admin/dist/index.html").is_file(), "missing admin build")
     for probe in receipt.probes(context["selected"]):
         execute("playwright", "node", receipt.HERE / probe.script, "--preflight")
@@ -1558,6 +1632,8 @@ def capture_fixture(repo, folder, context, commands, env, active):
                 receipt.require(proc.returncode in (0, 1),
                                 f"{probe.script} exited {proc.returncode}, check channel and readiness")
     finally:
+        if "refund" in worlds and (repo / "settlement.json").is_file():
+            shutil.copyfile(repo / "settlement.json", folder / "settlement.json")
         (repo / "listener.port").unlink(missing_ok=True)
         for name in worlds:
             (repo / f"{name}-binding.json").unlink()
