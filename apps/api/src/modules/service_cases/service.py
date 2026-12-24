@@ -1168,9 +1168,6 @@ class ServiceCaseService:
         if not isinstance(refs, list) or not 1 <= len(refs) <= 30:
             raise ValidationError("approved_source_refs must contain 1 to 30 items", field_name="approved_source_refs")
         refs = [require_uuid(value, "approved_source_refs") for value in refs]
-        for ref in refs:
-            if not self.knowledge_base.approved(context.tenant_id, knowledge_version, ref):
-                raise ValidationError("approved_source_refs must reference approved knowledge", code="source_ref_not_approved", field_name="approved_source_refs")
         intent = body["intent"]
         if intent not in {"status", "procedure", "approved_report_explanation", "billing_explanation"}:
             raise ValidationError("intent is not supported", field_name="intent")
@@ -1182,6 +1179,9 @@ class ServiceCaseService:
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
+            for ref in refs:
+                if not self.knowledge_base.approved(context.tenant_id, knowledge_version, ref):
+                    raise ValidationError("approved_source_refs must reference approved knowledge", code="source_ref_not_approved", field_name="approved_source_refs")
             case = self._stored_case(state, context.tenant_id, case_id)
             self._cas(case.version, expected_version)
             draft_id = new_id()
@@ -1633,7 +1633,12 @@ class ServiceCaseService:
         raw_body: bytes = b"",
         correlation_id: str | None = None,
     ) -> ServiceResponse:
-        self._authorize_staff(context, _MESSAGING_ADAPTER)
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "receive_service_response_receipt", correlation_id,
+            lambda: self._authorize_staff(context, _MESSAGING_ADAPTER),
+            aggregate_type="service_response", aggregate_id=self._safe_uuid(body.get("response_id")),
+        )
         self._body(
             body,
             {"event_id", "response_id", "provider_message_ref", "provider_status", "provider_occurred_at", "provider_receipt_asset_id"},
@@ -1668,7 +1673,6 @@ class ServiceCaseService:
         expected_signature = self._webhook_signature(secret, webhook_timestamp, webhook_nonce, raw_body)
         if not hmac.compare_digest(expected_signature, signature or ""):
             raise ForbiddenError("X-Webhook-Signature is invalid", code="webhook_signature_invalid")
-        correlation_id = self._correlation(correlation_id)
         payload_sha256 = canonical_hash({
             "event_id": event_id, "response_id": response_id, "provider_message_ref": provider_message_ref,
             "provider_status": provider_status, "provider_occurred_at": wire_time(provider_occurred_at),
