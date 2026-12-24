@@ -22,7 +22,7 @@ class Http:
         self.case = case
         self.path = f"/api/v1/operations/security-incidents/{case.uid}"
         self.auth = SyntheticAuthenticator()
-        self.auth._principals = {"owner": case.owner, "checker": case.checker}
+        self.auth._principals = {"owner": case.owner, "checker": case.checker, "verifier": case.verifier}
         app = FastAPI()
 
         @app.middleware("http")
@@ -385,7 +385,7 @@ def test_http_journey_preserves_unknown_impact_and_separates_repair_from_deliver
     assert http.read()["deadline"] == "specified"
     for outcome in ("failed", "passed"):
         case.stage("verify", outcome)
-        http.act("verify")
+        http.act("verify", "verifier")
         view = http.read()
         assert view["repair"] == outcome and view["notification"] == "unknown" and not view["complete"]
 
@@ -590,7 +590,7 @@ def test_current_material_and_approval_required_after_success(http, drift):
     case.approve()
     case.grant(case.checker, "notice")
     case.stage("verify", "passed")
-    http.act("verify")
+    http.act("verify", "verifier")
     case.receipt()
     operation = http.operation
     http.act("lookup", operation_id=operation)

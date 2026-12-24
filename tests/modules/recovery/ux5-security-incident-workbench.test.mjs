@@ -15,7 +15,7 @@ const html = read("index.html");
 const script = read(html.match(/src="\/admin\/([^"]+)"/)[1]);
 const css = read(html.match(/href="\/admin\/([^"]+)"/)[1]);
 const prefix = "/api/v1/operations/security-incidents/";
-const identities = ["owner", "checker", "other", "foreign"].map(key => ({
+const identities = ["owner", "checker", "verifier", "other", "foreign"].map(key => ({
   key, actor_id: crypto.randomUUID(), actor_type: "human", label: key, group: "合成",
   roles: key === "checker" ? ["compliance_supervisor"] : ["contract_operator", "delivery_operator"],
   authorization: "synthetic-" + key,
@@ -406,6 +406,7 @@ test("core rejects maker approval even with grant, checker reopens and binds ori
 
 test("failed repair, new verification, unknown, sent and delivered stay distinct through recheck", async t => {
   const u = await open(t, "approved");
+  await u.switchTo("verifier");
   await u.query();
   await u.ready(4);
   await fixture({ stage: ["verify", "failed"] });
@@ -414,6 +415,11 @@ test("failed repair, new verification, unknown, sent and delivered stay distinct
   await u.state("returned");
   await fixture({ stage: ["verify", "passed"] });
   await u.click("記錄修復驗證");
+  await u.ready(6);
+  assert.match(u.text(), /驗證通過.*通知未知/);
+  assert.deepEqual(u.posts().map(r => r.actor), ["verifier", "verifier"]);
+  await u.switchTo("owner");
+  await u.query();
   await u.ready(6);
   assert.match(u.text(), /驗證通過.*通知未知/);
   assert.equal(u.button("查核定通知摘要"), undefined);
@@ -755,10 +761,14 @@ for (const kind of ["general", "investigation", "notice", "send"]) {
 
 test("the investigation timeline distinguishes repair failure from failed notification", async t => {
   const u = await open(t, "approved");
+  await u.switchTo("verifier");
   await u.query();
   await u.ready(4);
   await fixture({ stage: ["verify", "failed"], observe: "failed" });
   await u.click("記錄修復驗證");
+  await u.ready(5);
+  await u.switchTo("owner");
+  await u.query();
   await u.ready(5);
   await lookup(u);
   await u.ready(6);
