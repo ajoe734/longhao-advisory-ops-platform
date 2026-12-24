@@ -15,13 +15,16 @@
 
 ## 版本與執行結果
 
-- 分支 `claude/ux5-ledger-dev-10`，基底 `origin/dev@756f85fe`。
-- 測試實跑版 `7d98e9ec28f33e5c888d68ce66a6ddbd41e001a8`，其後只提交本文。候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`。
-- 環境為本 VM，Python 3.12.3、pytest 9.2.0。全用合成資料與程序內 HTTP，未啟動伺服器、瀏覽器或 Compose，也未連外部金流。
+- 分支 `claude/ux5-ledger-dev-10`（PR #497），已合併 `origin/dev@eb30f0aaf0924cece3ebab07d667b8aa28dcc87e`，其中包含 PR #494（`9f242240`）。
+- 測試實跑版 `e2aa214657b661f9f152c4cbc3a4abac8159a8b3`，2026-12-24 執行，其後只提交本文。候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`。
+- 上一個候選 `9d236bcb04143bb0e1a690ca11a1ef72a141e210` 的 hosted CI 為兩項通過、`ux5-uat` 失敗。原因是 `agora_review` 與 `compliance` 各有一個測試未登錄 PG 16 清單，已由 PR #494 補登。本次合併後，測試檔內容與該候選相同。
+- 環境為本 VM，使用專案 `.venv`，Python 3.12.3、pytest 9.2.0。全用合成資料與程序內 HTTP，未啟動伺服器、瀏覽器或 Compose，也未連外部金流。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
 T=tests/modules/ux5_ledger/test_ux5_subflow_behavior.py
+# PG 16 儲存測試清單的離線檢查
+python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage
 # 本卡案例，以及驗收指定的另外兩套
 python3 -m pytest -q -rs -p no:cacheprovider tests/modules/ux5_ledger
 python3 -m pytest -q -rs -p no:cacheprovider tests/modules/finance_control
@@ -35,15 +38,16 @@ python3 -m pytest -q --runxfail --tb=line -p no:cacheprovider $T
 
 | 命令 | 退出碼 | 通過 | xfail | 失敗 | 略過 |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| `covers_all_storage` | 0 | 1 | 0 | 0 | 0 |
 | `ux5_ledger` | 0 | 11 | 31 | 0 | 0 |
 | `finance_control` | 0 | 53 | 0 | 0 | 0 |
 | `payables` | 0 | 119 | 0 | 0 | 0 |
 | 三套以外的引用案例 | 0 | 9 | 0 | 0 | 0 |
 | 缺口重現（`--runxfail`） | 1 | 11 | 不適用 | 31 | 0 |
 
-通過的 11 例來自 10 個函式，31 個 xfail 來自 27 個函式。每個 xfail 都設 `strict=True` 且只接受 `AssertionError`。前置步驟失敗會丟出其他例外，不會被算成缺口。產品修好後該例會變成失敗，提醒移除標記。
+通過的 11 例來自 10 個函式，31 個 xfail 來自 27 個函式。每個 xfail 都設 `strict=True` 且只接受 `AssertionError`。前置步驟失敗會丟出其他例外，不會被算成缺口。已逐一核對 `--runxfail` 的失敗行：31 個都停在該測試最後一行的缺口斷言，27 個函式也各只有這一個斷言。產品修好後該例會變成失敗，提醒移除標記。
 
-同一候選的 hosted CI 與 Claude2 獨審由候選流程記錄，本文不預填。沒有做「改壞產品碼看測試是否失敗」的檢查。
+同一候選的 hosted CI 與 Antigravity2 獨審由候選流程記錄，本文不預填。沒有做「改壞產品碼看測試是否失敗」的檢查。
 
 ## 十五案對照
 
@@ -60,7 +64,7 @@ python3 -m pytest -q --runxfail --tb=line -p no:cacheprovider $T
 | N01 2 並排契約、金流與銀行明細 | 同上，核對本金、費用、淨額與原檔雜湊；既有 `v4` `uc15_original_receivable_bank_fees_and_close` | 通過 | `service.py:643`、`:655` |
 | N01 3 查原交易並配對 | 既有 `v4` `uc15_settlement_control_totals_and_reviewed_link` | 通過 | `service.py:717` |
 | N01 4 覆核後更新收款事實，不直接開通 | 既有同上，製單者送核得 403；本卡核對只送出一則收款事件 | 通過；缺口 G2 | `service.py:670` |
-| **E01** 已通知但銀行未結算 | `a_e01_a_notified_receipt_waits_for_the_bank_without_charging_again` | 通過：不能再收款，結算到達後接回原應收 | `service.py:268`、`:461` |
+| **E01** 已通知但銀行未結算 | `a_e01_a_notified_receipt_waits_for_the_bank_without_charging_again` | 通過：不能再收款，結算到達後接回原應收。待結算以空的 `settlements` 表示，畫面文字未驗 | `service.py:268`、`:461` |
 | **E02** 短款、溢收、第三人付款 | `a_e02_a_different_amount_is_held_until_the_original_receipt_is_verified`（短款、溢收各一） | 短款與溢收的暫不強配通過；缺口 G3、G4、G5 | `service.py:362`、`:693` |
 
 ### UC-15-B　期間認列與調整
