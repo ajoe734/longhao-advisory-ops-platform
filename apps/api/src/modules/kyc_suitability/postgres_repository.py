@@ -8,7 +8,7 @@ import json
 from typing import Callable, Protocol
 
 from longhao_platform.types import PlatformError
-from modules.matching.domain import Listing, Offer
+from modules.matching.domain import Listing, Offer, Profile
 from modules.matching.rules import Candidate, Decision
 from modules.matching.service import Handoff, Judgement, Run, Workspace
 
@@ -43,7 +43,7 @@ _COLLECTIONS = {
     "suitability_overrides": dict,
 }
 _RECORDS = {cls.__name__: cls for cls in (
-    *_COLLECTIONS.values(), FieldExtractionSuggestion, Run, Decision, Candidate, Listing, Offer, Handoff, Judgement,
+    *_COLLECTIONS.values(), FieldExtractionSuggestion, Run, Decision, Candidate, Listing, Offer, Profile, Handoff, Judgement,
 ) if cls is not dict}
 _ERRORS = {cls.__name__: cls for cls in (
     domain.DomainError, domain.ValidationError, domain.UnauthorizedError, domain.ForbiddenError,
@@ -55,8 +55,11 @@ _ERRORS = {cls.__name__: cls for cls in (
 # Fields added after v1 was released, with the value older revisions stand for. The value itself is
 # never written, so an older revision still re-encodes to its exact original bytes.
 _ADDED = {
-    "SuitabilityAssessment": {"investment_horizon_months": None, "liquidity_need": None, "preferred_risk": None},
-    "Decision": {"profile_updated_at": None},
+    "SuitabilityAssessment": {
+        "investment_horizon_months": None, "liquidity_need": None, "preferred_risk": None, "risk_tolerance": None,
+        "service_decisions": None,
+    },
+    "Decision": {"profile": None},
     "Listing": {"min_horizon_months": None, "liquidity_needs": None},
     "Workspace": {"judgements": []},
 }

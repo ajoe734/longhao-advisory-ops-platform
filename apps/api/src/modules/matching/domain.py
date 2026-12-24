@@ -18,7 +18,11 @@ class Profile:
     horizon_months: int | None = None
     liquidity_need: str | None = None
     preferred_risk: str | None = None
+    risk_tolerance: str | None = None
     updated_at: datetime | None = None
+    assessed_at: datetime | None = None
+    # Services a denial covers. None means it cannot be tied to single services, so it covers all of them.
+    denied_services: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -63,15 +67,27 @@ class Inputs:
     offers: tuple[Offer, ...] | None
 
 
+# What a website correction must ask for to change this evaluation. ``answers_version`` is the whole
+# questionnaire, the only answer field the M01 receipt screen offers today.
+ANSWER_FIELDS = frozenset({
+    "answers_version", "risk_tolerance", "investment_experience_years", "investment_horizon_months", "liquidity_need",
+    "preferred_risk",
+})
+
+
 @dataclass(frozen=True)
 class WebsiteCorrection:
-    """One request asking the customer to correct an answer on the website."""
+    """One request asking the customer to correct something on the website."""
 
     reference: str
     status: str
     requested_fields: tuple[str, ...]
     requested_at: datetime
     last_reply_at: datetime | None
+
+    @property
+    def related(self) -> bool:
+        return not ANSWER_FIELDS.isdisjoint(self.requested_fields)
 
 
 class MatchingInputs(Protocol):

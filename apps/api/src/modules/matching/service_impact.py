@@ -12,6 +12,7 @@ _IN_FORCE = ("pending_company_acceptance", "accepted", "effective", "suspended")
 _ENDED = ("expired", "terminated")
 # These exclusions describe the listing or offer on sale now, not a contract already signed.
 _CURRENT_SALE_TERMS = frozenset({"listing_unavailable", "qualification_required"})
+_OWN_TERMS = _CURRENT_SALE_TERMS | {"service_not_denied"}
 
 
 @dataclass(frozen=True)
@@ -140,8 +141,11 @@ def _conclusion(decision: Decision, ref: str) -> dict[str, str]:
     return {"conclusion": "undetermined", "reason": "portfolio_not_evaluated"}
 
 
-def _contract_conclusion(decision: Decision, ref: str) -> dict[str, str]:
+def _contract_conclusion(decision: Decision, ref: str, services: tuple[str, ...]) -> dict[str, str]:
     result = _conclusion(decision, ref)
+    if result["reason"] == "suitability_denied" and not decision.denies(services):
+        # Another service was denied. That says nothing about what this contract already covers.
+        return {"conclusion": "undetermined", "reason": "service_not_denied"}
     if result["reason"] in _CURRENT_SALE_TERMS:
         return {**result, "conclusion": "undetermined"}
     return result
@@ -149,7 +153,10 @@ def _contract_conclusion(decision: Decision, ref: str) -> dict[str, str]:
 
 def _portfolios(link: ContractLink | UpgradeLink, previous: Decision, current: Decision) -> list[dict[str, Any]]:
     upgrade = isinstance(link, UpgradeLink)
-    conclude = _conclusion if upgrade else _contract_conclusion
+
+    def conclude(decision, ref):
+        return _conclusion(decision, ref) if upgrade else _contract_conclusion(decision, ref, link.service_codes)
+
     rows = []
     for ref in sorted(link.portfolio_refs):
         after = conclude(current, ref)
@@ -158,7 +165,7 @@ def _portfolios(link: ContractLink | UpgradeLink, previous: Decision, current: D
         elif after["conclusion"] == "not_supported":
             follow_up = "upgrade_not_supported" if upgrade else "contract_adjustment_review"
         else:
-            follow_up = "own_terms_review" if after["reason"] in _CURRENT_SALE_TERMS else "awaiting_data"
+            follow_up = "own_terms_review" if after["reason"] in _OWN_TERMS else "awaiting_data"
         rows.append({
             "portfolio_ref": ref, "previous": conclude(previous, ref), "current": after,
             "affected": follow_up is not None, "follow_up": follow_up,

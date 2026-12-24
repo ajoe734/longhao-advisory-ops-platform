@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from longhao_platform.types import PlatformError
 
 from .service import HANDLINGS, JUDGEMENTS
+from .work_items import PATH as WORK_ITEMS_PATH
 
 
 def _staff(context):
@@ -184,6 +185,17 @@ def router_for(service, resolve_context):
             correlation_id=request.state.correlation_id,
         )
         return _response(result, replayed)
+
+    # Read by the shared workbench only, like the M01 source. Not a published operation.
+    @router.get(WORK_ITEMS_PATH, include_in_schema=False)
+    def work_items(request: Request):
+        context = resolve_context(request)
+        if context.principal_type != "staff" or context.roles.isdisjoint(
+                {"cms_operator", "contract_operator", "suitability_reviewer"}):
+            raise PlatformError(403, "matching_work_items_denied", "此身分沒有適合度交接工作。")
+        if request.query_params:
+            raise PlatformError(422, "UNSUPPORTED_WORK_ITEM_QUERY")
+        return service.work_items(context)
 
     @router.get("/portfolio-matching/metrics", operation_id="get_portfolio_matching_metrics")
     def metrics(request: Request):

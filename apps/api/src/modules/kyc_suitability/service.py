@@ -73,6 +73,7 @@ def matching_statements(answers: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "investment_horizon_months": months if months is not None and months >= 0 else None,
         "liquidity_need": single_choice("liquidity_need"),
         "preferred_risk": single_choice("preferred_risk"),
+        "risk_tolerance": single_choice("risk_tolerance"),
     }
 
 
@@ -541,6 +542,9 @@ class KycSuitabilityService:
                 next_review_due_at=next_review_due_at,
                 created_at=now,
                 updated_at=now,
+                service_decisions=None if is_override else {
+                    code: compute_suitability(answers, [code])[0] for code in service_codes
+                },
                 **matching_statements(answers),
             )
             state.assessments[(context.tenant_id, assessment.id)] = assessment

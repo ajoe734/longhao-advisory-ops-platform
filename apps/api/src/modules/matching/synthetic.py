@@ -103,7 +103,8 @@ class SyntheticMatchingInputs:
             qualifications=qualifications, restricted_markets=restricted_markets,
             assessed_services=frozenset(row.service_codes),
             horizon_months=row.investment_horizon_months, liquidity_need=row.liquidity_need,
-            preferred_risk=row.preferred_risk,
+            preferred_risk=row.preferred_risk, risk_tolerance=row.risk_tolerance, assessed_at=row.assessed_at,
+            denied_services=row.denied_services if status == "not_suitable" else None,
             updated_at=max((at for at in (row.assessed_at, getattr(kyc, "reviewed_at", None)) if at), default=None),
         )
 

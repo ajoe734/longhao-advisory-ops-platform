@@ -12,7 +12,7 @@ from modules.kyc_suitability.domain import (
 from modules.kyc_suitability.repository import Repository
 
 from .domain import MatchingInputs
-from .rules import RULE_VERSION, Decision, evaluate
+from .rules import RISK_ORDER, RULE_VERSION, Decision, evaluate
 from .service_impact import (
     ContractImpactRequest, ContractLinkPort, compare_portfolios, contract_in_force, project_contract_impact, valid_version,
 )
@@ -313,12 +313,13 @@ class MatchingService:
             "customer_id": subject[1], "version": workspace.version,
             "evaluation_version": run.version if run else None,
             "stale": current is not None and current.decision != live,
-            "profile_updated_at": self._time(run and run.decision.profile_updated_at),
+            "profile_updated_at": self._time(run and run.decision.profile and run.decision.profile.updated_at),
             "profile_valid_until": self._time(run and run.decision.profile_valid_until),
             "progress": self._progress(workspace, run, live, corrections) if run and latest else None,
             "website_corrections": None if corrections is None else [
                 {"id": row.reference, "status": row.status, "requested_fields": list(row.requested_fields),
-                 "requested_at": wire_time(row.requested_at), "last_reply_at": self._time(row.last_reply_at)}
+                 "requested_at": wire_time(row.requested_at), "last_reply_at": self._time(row.last_reply_at),
+                 "related": row.related}
                 for row in corrections[:20]
             ],
             "judgements": [row.to_api() for row in reversed(workspace.judgements[-100:])],
@@ -338,14 +339,64 @@ class MatchingService:
             return "source_failed"
         if live.state == "eligible" and not any(row.state == "needs_review" for row in live.candidates):
             return None
-        last = next((row.action for row in reversed(workspace.judgements) if row.evaluation_version == run.version
-                     and row.action in {"explain", "request_correction", "confirm_no_match"}), None)
-        if last == "confirm_no_match":
+        last = MatchingService._standing_judgement(workspace, run)
+        related = [row for row in corrections or () if row.related]
+        # A reply counts until an assessment made after it has used the new answers.
+        assessed_at = run.decision.profile and run.decision.profile.assessed_at
+        replied_at = max((row.last_reply_at for row in related if row.last_reply_at
+                          and (assessed_at is None or row.last_reply_at > assessed_at)), default=None)
+        replied = replied_at is not None and (last is None or last.recorded_at < replied_at)
+        if last is not None and last.action == "confirm_no_match" and not replied:
             return "no_match_confirmed"
-        if last == "request_correction" or any(row.last_reply_at is None for row in corrections or ()):
+        if any(row.last_reply_at is None for row in related):
             return "waiting_customer"
+        if replied:
+            return "customer_replied"
+        if last is not None and last.action == "request_correction":
+            # Only M01 can ask the customer. Until it has, nobody is waiting for a reply.
+            return "correction_unverified" if corrections is None else "correction_pending"
         # The explanation is on record, yet the same requirement still blocks. The rule result stands.
-        return "rule_conflict" if last == "explain" else "clarifiable"
+        return "rule_conflict" if last is not None else "clarifiable"
+
+    @staticmethod
+    def _standing_judgement(workspace, run):
+        """The last judgement that still applies. A requested correction outlives a catalog change, not new answers."""
+        same_answers = {row.version for row in workspace.runs
+                        if row.decision.assessment_ref == run.decision.assessment_ref}
+        last = next((row for row in reversed(workspace.judgements) if row.evaluation_version in same_answers
+                     and row.action in {"explain", "request_correction", "confirm_no_match"}), None)
+        if last is None or last.evaluation_version == run.version or last.action == "request_correction":
+            return last
+        return None
+
+    def work_items(self, context: ActorContext):
+        """Cases waiting for the caller's role, for the shared workbench. The case itself stays the only record."""
+        self._check_display(context.tenant_id)
+        workspaces = self.repository.for_tenant(context.tenant_id).read(lambda state: {
+            customer: workspace for (tenant, customer), workspace in state.matching_workspaces.items()
+            if tenant == context.tenant_id and workspace.judgements
+        })
+        items = []
+        for customer, workspace in sorted(workspaces.items()):
+            run = workspace.runs[-1]
+            if "contract_operator" in context.roles:
+                proposals = {row.contract_id: row for row in workspace.judgements if row.action == "propose_service_handling"}
+                items += [{"kind": "service_handling", "customer_id": customer, "contract_id": row.contract_id,
+                           "handling": row.handling, "reason": row.reason, "evaluation_version": row.evaluation_version,
+                           "superseded": row.evaluation_version != run.version} for row in proposals.values()]
+            if context.roles.isdisjoint({"cms_operator", "suitability_reviewer"}):
+                continue
+            corrections = self._website_corrections((context.tenant_id, customer))
+            progress = self._progress(workspace, run, run.decision, corrections)
+            asked = self._standing_judgement(workspace, run)
+            if "cms_operator" in context.roles and progress in {"correction_pending", "correction_unverified"}:
+                items.append({"kind": "correction", "customer_id": customer, "reason": asked.reason,
+                              "evaluation_version": asked.evaluation_version, "verified": corrections is not None,
+                              "other_requests": bool(corrections)})
+            if "suitability_reviewer" in context.roles and progress == "customer_replied":
+                items.append({"kind": "reply", "customer_id": customer, "evaluation_version": run.version,
+                              "assessment_ref": run.decision.assessment_ref})
+        return {"tenant_id": context.tenant_id, "items": items}
 
     def available_services(self, subject):
         """Sales sees what the member may choose and a neutral state. Never a reason or an answer."""
@@ -581,6 +632,20 @@ class MatchingService:
         return True
 
     @staticmethod
+    def _customer_profile(profile):
+        """The customer's own answers next to the approved limits, as this evaluation used them."""
+        if profile is None:
+            return None
+        return {
+            "assessed_at": MatchingService._time(profile.assessed_at), "risk_tolerance": profile.risk_tolerance,
+            "horizon_months": profile.horizon_months, "liquidity_need": profile.liquidity_need,
+            "preferred_risk": profile.preferred_risk,
+            "allowed_risks": sorted(profile.allowed_risks, key=lambda risk: (RISK_ORDER.get(risk, len(RISK_ORDER)), risk)),
+            "restricted_markets": sorted(profile.restricted_markets),
+            "denied_services": None if profile.denied_services is None else sorted(profile.denied_services),
+        }
+
+    @staticmethod
     def _pending(member):
         result = {
             "version": 1, "evaluation_version": None, "evaluated_at": None, "rule_version": None,
@@ -588,7 +653,8 @@ class MatchingService:
             "candidates": [],
         }
         if not member:
-            result.update(assessment_ref=None, profile_version=None, cohort=None, stale=False, clarification_requested=False, history=[])
+            result.update(assessment_ref=None, profile_version=None, customer_profile=None, cohort=None, stale=False,
+                          clarification_requested=False, history=[])
         return result
 
     def _view(self, workspace, live, *, member, run_version=None):
@@ -614,11 +680,12 @@ class MatchingService:
             "state": safe_state if member or run is current else decision.state,
             "reason": reason if member or run is current else decision.reason,
             "declined": workspace.declined, "handoff_id": workspace.pending_handoff if not stale else None,
-            "candidates": [row.to_api() for row in rows],
+            "candidates": [row.to_api(staff=not member) for row in rows],
         }
         if not member:
             result.update(
                 assessment_ref=decision.assessment_ref, profile_version=decision.profile_version,
+                customer_profile=self._customer_profile(decision.profile),
                 cohort=run.cohort, stale=stale, clarification_requested=any(item[0] == run.version for item in workspace.clarifications),
                 history=[
                     {"evaluation_version": old.version, "evaluated_at": wire_time(old.evaluated_at),

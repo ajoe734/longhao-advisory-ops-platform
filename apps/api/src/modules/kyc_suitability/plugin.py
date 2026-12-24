@@ -10,6 +10,7 @@ from modules.matching.domain import MatchingInputs
 from modules.matching.http import router_for
 from modules.matching.service import MatchingService
 from modules.matching.service_impact import ContractLinkPort
+from modules.matching.work_items import MATCHING_SOURCE
 
 from .domain import ActorContext, ValidationError
 from .http import create_fastapi_router
@@ -149,5 +150,6 @@ def register(runtime: Any) -> None:
     kyc_router = create_fastapi_router(service, resolve)
     runtime.include_router(router_for(matching, resolve))
     runtime.include_router(kyc_router)
+    runtime.register_work_item_source(MATCHING_SOURCE)
     # Same service for the scheduler and UC04's server-side handoff recheck.
     runtime.m03_matching = matching

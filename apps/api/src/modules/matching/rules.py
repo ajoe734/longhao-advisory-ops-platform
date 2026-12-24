@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 from datetime import datetime, timedelta, timezone
 
-from .domain import Inputs, Listing, Offer
+from .domain import Inputs, Listing, Offer, Profile
 
 RULE_VERSION = "synthetic-match-v1"
 RISK_ORDER = {"low": 0, "moderate": 1, "high": 2, "very_high": 3}
@@ -19,9 +19,14 @@ class Candidate:
     reason: str
     offer: Offer | None = None
 
-    def to_api(self):
+    def to_api(self, *, staff=False):
         listing = self.listing
-        return {
+        # Kept with the listing as evaluated, so a historical run shows what the model required then.
+        requirements = {
+            "min_horizon_months": listing.min_horizon_months,
+            "liquidity_needs": None if listing.liquidity_needs is None else sorted(listing.liquidity_needs),
+        } if staff else {}
+        return requirements | {
             "portfolio_ref": listing.portfolio_ref, "listing_version": listing.listing_version,
             "name": listing.name, "market": listing.market, "risk_level": listing.risk_level,
             "risk_as_of": listing.risk_as_of.isoformat().replace("+00:00", "Z"),
@@ -46,12 +51,19 @@ class Decision:
     valid_evaluation: bool = False
     source_digest: str = ""
     profile_valid_until: datetime | None = None
-    # Display only. The Profile version already tells two assessments apart.
-    profile_updated_at: datetime | None = field(default=None, compare=False)
+    # The answers and approved limits this run used. The Profile version already tells two assessments apart.
+    profile: Profile | None = field(default=None, compare=False)
 
     @property
     def eligible(self):
         return {row.listing.portfolio_ref: row for row in self.candidates if row.state == "eligible"}
+
+    def denies(self, services) -> bool:
+        """Whether a denied suitability covers any of these services. Unknown services count as covered."""
+        denied = self.profile.denied_services if self.profile is not None else None
+        if denied is None or not services:
+            return True
+        return not {code.strip().lower() for code in denied}.isdisjoint(code.strip().lower() for code in services)
 
 
 def _canonical_input(value):
@@ -65,7 +77,10 @@ def _canonical_input(value):
 
 
 # Added after the first saved evaluations. Left out while empty so their digests stay comparable.
-_OPTIONAL_INPUTS = ("horizon_months", "liquidity_need", "preferred_risk", "min_horizon_months", "liquidity_needs")
+_OPTIONAL_INPUTS = (
+    "horizon_months", "liquidity_need", "preferred_risk", "risk_tolerance", "denied_services", "min_horizon_months",
+    "liquidity_needs",
+)
 
 
 def _stated(row):
@@ -76,6 +91,7 @@ def evaluate(inputs: Inputs, now: datetime) -> Decision:
     payload = asdict(inputs)
     if payload["profile"] is not None:
         payload["profile"].pop("updated_at")
+        payload["profile"].pop("assessed_at")
         payload["profile"] = _stated(payload["profile"])
     for source in ("listings", "offers"):
         if payload[source] is not None:
@@ -87,7 +103,7 @@ def evaluate(inputs: Inputs, now: datetime) -> Decision:
     return replace(
         _evaluate(inputs, now), source_digest=stamp,
         profile_valid_until=inputs.profile.valid_until if inputs.profile is not None else None,
-        profile_updated_at=inputs.profile.updated_at if inputs.profile is not None else None,
+        profile=inputs.profile,
     )
 
 
