@@ -284,7 +284,8 @@ def _issue(client):
         selector = dict(service_scope=SCOPE, document=document)
         proposal = dict(**selector, change_summary="合成條文更新", applicability="新訂閱", system_impact="追蹤舊約",
                         filing_note="合成申報", document_asset_id=asset(client, document, REVIEWER)["asset_id"],
-                        training_asset_id=asset(client, "合成訓練", REVIEWER)["asset_id"], filing_receipt_asset_id=None)
+                        training_asset_id=asset(client, "合成訓練", REVIEWER)["asset_id"],
+                        filing_receipt_asset_id=asset(client, f"合成送件回執 {document} {board['version']}", REVIEWER)["asset_id"])
         board = commit("/policies/versions", PROPOSE, proposal, REVIEWER, board["version"])
         decision_body = {**selector, **target(versions(board, document)[-1]), "decision": "approve",
                          "reason": "核對合成版", "evidence_asset_id": asset(client, "合成決定", SUPERVISOR)["asset_id"]}
@@ -441,7 +442,8 @@ def test_postgres_current_authority_and_isolation(cluster):
         selector = {"service_scope": SCOPE, "document": "contract"}
         proposal = dict(**selector, change_summary="合成條文", applicability="新訂閱", system_impact="保留舊約",
                         filing_note="合成送件", document_asset_id=asset(client, "文件")["asset_id"],
-                        training_asset_id=asset(client, "訓練")["asset_id"], filing_receipt_asset_id=None)
+                        training_asset_id=asset(client, "訓練")["asset_id"],
+                        filing_receipt_asset_id=asset(client, "合成送件回執")["asset_id"])
         board = write(client, "/policies/versions", proposal, "dual-role", version=1)
         assert board.status_code == 201
         proposed = versions(board.json())[-1]

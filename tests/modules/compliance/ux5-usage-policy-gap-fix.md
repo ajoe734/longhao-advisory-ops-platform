@@ -62,50 +62,60 @@ PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH
 - `test_unauthorized_roles_stale_version_and_idempotent_replay`：`line 466`，`assert 200 == 409`
 - `test_effective_references_defense_in_depth_filters_incomplete_rows`：`line 534`，`assert [{'document': 'business_plan_v25', ...}, ... (4 items)] == []`
 
-## 修正後分段測試結果
+## 修正後分段測試結果（最終提交）
 
-全部在前景分段執行（`VENV=.venv/bin/python`，或依本機環境改用 `python3`；`PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:`）：
+全部在最終提交上於前景分段執行（`VENV=.venv/bin/python`，或依本機環境改用主根目錄 `.venv/bin/python`；`PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:`）：
 
 | 區段 | 測試檔／檢查 | 退出碼 | 通過 | 失敗 | 略過 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 新增回歸 | `tests/modules/compliance/test_ux5_usage_policy_gap_fix.py`（移除 PG 測試檔傳遞匯入、補強 `USE` 收據 `result` 斷言與畸形 `filing_receipt` 變體後重跑） | 0 | 5 | 0 | 0 |
-| v4 回歸 | `qa/test_ux_v4_compliance.py`（強化 `policy.distinct_evidence` 後重跑） | 0 | 13 | 0 | 0 |
-| 制度與子流程回歸 | `test_ux5_policy_applicability.py`、`test_ux5_subflow_behavior.py`（強化 `policy.distinct_evidence` 後重跑） | 0 | 19 | 0 | 0 |
+| 新增回歸 | `tests/modules/compliance/test_ux5_usage_policy_gap_fix.py` | 0 | 5 | 0 | 0 |
 | Segment A | `test_ux5_policy_applicability.py`、`test_ux5_command_recovery.py`、`test_ux5_principal_projection.py`、`test_ux5_receipt_native_http.py`、`test_ux5_withdrawal_impact.py`、`test_ux5_compliance_migration.py` | 0 | 21 | 0 | 1 |
 | Segment B | `test_ux5_usage_review.py` | 0 | 22 | 0 | 1 |
 | Segment C | `test_ux5_usage_review_http.py` | 0 | 25 | 0 | 0 |
 | Segment D | `test_ux5_usage_review_postgres.py` | 0 | 6 | 0 | 0 |
 | Segment E | `test_ux5_subflow_behavior.py` | 0 | 17 | 0 | 0 |
-| Segment F | `test_ux5_command_receipts.py`、`test_ux5_postgres_recovery.py` | 1 | 22 | 2 | 5 |
-| CI／倉庫衛生 | `tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` | 0 | 1 | 0 | 0 |
-| 文件與公開檢查 | `scripts/validate_docs.py`、`scripts/check_public_repository.py`、`git diff --check origin/dev...HEAD` | 0 | 3 | 0 | 0 |
-| **`tests/modules/compliance` 合計** | 12 檔（Segment A–F 及新增回歸） | 1（見待補範圍） | **118** | **2** | **7** |
+| Segment F | `test_ux5_command_receipts.py`、`test_ux5_postgres_recovery.py` | 0 | 24 | 0 | 5 |
+| **`tests/modules/compliance` 合計** | **13 檔**（Segment A–F 及新增回歸） | **0** | **120** | **0** | **7** |
+| v4 回歸 | `qa/test_ux_v4_compliance.py` | 0 | 13 | 0 | 0 |
+| CI 儲存覆蓋檢查 | `tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` | 0 | 1 | 0 | 0 |
+| 文件與公開檢查 | `scripts/validate_docs.py`、`scripts/check_public_repository.py`、`git diff --check` | 0 | 3 | 0 | 0 |
 
-補充：`tests/modules/compliance/test_ux5_usage_policy_gap_fix.py` 先前曾匯入 `test_ux5_postgres_recovery.lookup`，導致 `test_ci_integration.py -k covers_all_storage` 失敗（`unregistered=['tests/modules/compliance/test_ux5_usage_policy_gap_fix.py']`）；改用本地 `_lookup` helper 後已轉為通過（1 passed, 45 deselected）。`scripts/validate_docs.py`（14 modules / 240 API operations traced / 224 acceptance cases / 182 trace rows）與 `scripts/check_public_repository.py`（2297 files）皆通過，且四支變更檔已無本機絕對路徑。
+補充：`tests/modules/compliance/test_ux5_usage_policy_gap_fix.py` 先前曾匯入 `test_ux5_postgres_recovery.lookup`，導致 `test_ci_integration.py -k covers_all_storage` 失敗（`unregistered=['tests/modules/compliance/test_ux5_usage_policy_gap_fix.py']`）；改用本地 `_lookup` helper 後已轉為通過。`scripts/validate_docs.py`、`scripts/check_public_repository.py` 與 `git diff --check` 皆通過，且所有變更檔皆無本機絕對路徑。先前各分段曾在不同提交執行，補範圍調整後已於最終提交全數前景分段重跑（上表為最終提交結果；先前的 `12 檔` 為筆誤，實際為 13 個 Python 測試檔）。
 
-### 既有略過項目（7 項，皆為 hosted 多連線 PostgreSQL 案例，本機未驗）
+### 既有略過項目（7 項，皆為 hosted 多連線 PostgreSQL 案例；本機略過不算通過）
 
 1. `tests/modules/compliance/test_ux5_compliance_migration.py:77`
 2. `tests/modules/compliance/test_ux5_usage_review.py:489`
-3. `tests/modules/compliance/test_ux5_postgres_recovery.py:364`（`test_postgres_cross_process_original_receipts`）
-4. `tests/modules/compliance/test_ux5_postgres_recovery.py:403`（`test_postgres_current_authority_and_isolation`）
-5. `tests/modules/compliance/test_ux5_postgres_recovery.py:489`（`test_postgres_expired_incomplete_and_missing_evidence`）
-6. `tests/modules/compliance/test_ux5_postgres_recovery.py:522`（`test_postgres_competing_connections`）
-7. `tests/modules/compliance/test_ux5_postgres_recovery.py:565`（`test_postgres_rollback_at_every_write_and_commit`）
+3. `tests/modules/compliance/test_ux5_postgres_recovery.py:365`（`test_postgres_cross_process_original_receipts`，**受本次前置資料調整影響**，推送後須由同版 CI 的 PostgreSQL 工作確認實跑結果）
+4. `tests/modules/compliance/test_ux5_postgres_recovery.py:404`（`test_postgres_current_authority_and_isolation`，**受本次前置資料調整影響**，推送後須由同版 CI 的 PostgreSQL 工作確認實跑結果）
+5. `tests/modules/compliance/test_ux5_postgres_recovery.py:491`（`test_postgres_expired_incomplete_and_missing_evidence`）
+6. `tests/modules/compliance/test_ux5_postgres_recovery.py:524`（`test_postgres_competing_connections`）
+7. `tests/modules/compliance/test_ux5_postgres_recovery.py:567`（`test_postgres_rollback_at_every_write_and_commit`）
 
 新增案例零略過（5 passed, 0 skipped）。
 
-## 待補範圍（Task Brief 第 5 點）
+## 補範圍測試前置資料調整與全庫 `filing_receipt_asset_id` 盤點
 
-以下兩支既有測試檔**不在目前 `write_scopes` 內**，本輪未修改，因舊測資對「核准」的制度提案傳入 `filing_receipt_asset_id=None` 而觸發新守門 `409 COMPLIANCE_POLICY_PREREQUISITE_MISSING`：
+Supervisor 補入 `write_scopes` 後，自 `adadee5f24af12322e76a1a2e43575d66495cd54` 續行，僅更新兩支既有測試檔中的核准前置資料與因此移位的檢查目標，未放寬產品規則、未加 `skip`/`xfail`、未改 API 契約：
 
 1. `tests/modules/compliance/test_ux5_command_receipts.py`
-   - 失敗案例：`test_multiple_uses_keep_their_own_policy_references_after_replacement`（L529 / L538 / L542）
-   - 建議最小調整（不放寬斷言）：`revise_policy(document, decision)` 中僅對 `"return"` 維持 `filing_receipt_asset_id=None`，`"approve"` 補入互斥的 `filing_receipt_asset_id`（例如 `template["filing_receipt_asset_id"]`）；並將 L567–L571 的 `filing_receipt` 缺失竄改測試目標從 `decisions[-1]` 改為 `"return"` 那筆（`decisions[-2]`），完整保留 `filing_receipt=None` 的收據驗證覆蓋。
+   - 調整函式：`test_multiple_uses_keep_their_own_policy_references_after_replacement`
+   - 理由：先前 `revise_policy(document, decision)` 對 `"approve"` 也傳入 `filing_receipt_asset_id=None`，觸發新守門 `409 COMPLIANCE_POLICY_PREREQUISITE_MISSING`。
+   - 調整內容：`"approve"` 時補入與制度文件（`"合成制度文件"`）、訓練教材（`"合成訓練教材"`）及覆核依據（`f"合成制度核決 {version}"`）互異的合成送件回執 `asset(client, f"合成送件回執 {version}", REVIEWER)["asset_id"]` 並斷言 `filing_receipt is not None`；`"return"` 保留 `filing_receipt_asset_id=None` 並斷言 `filing_receipt is None`。原本對空回執的斷言與刪除 `filing_receipt` 欄位後查得 `unknown`（還原後仍查得 `accepted`）的竄改測試，改指向 `"return"` 那筆決定（`decisions[-2]`）。版本序列 `[1, 1, 3]`、歷史收據比對、重送與零副作用斷言皆未更動。
+   - 未動項目：`test_appended_revision_requires_its_own_evidence_in_both_snapshots`（現位於 L942，只提案並退回，不核准）維持原樣並通過。
 2. `tests/modules/compliance/test_ux5_postgres_recovery.py`
-   - 失敗案例：`test_seven_command_http_sequence_on_synthetic_fixture`（呼叫 `_issue`，L287 / L291）
-   - 同檔受影響的 hosted PG 略過案例：`test_postgres_cross_process_original_receipts`（呼叫 `_issue`）與 `test_postgres_current_authority_and_isolation`（L444）
-   - 建議最小調整（不放寬斷言）：於 `_issue`（L287）與 `test_postgres_current_authority_and_isolation`（L444）補上與 `document`/`training`/`decision` 內容互斥的 `filing_receipt_asset_id`。
+   - 調整位置：`_issue`（L288）與 `test_postgres_current_authority_and_isolation`（L446）。
+   - 理由：兩處皆以 `filing_receipt_asset_id=None` 提案後立即執行 `approve`，觸發新守門 `409 COMPLIANCE_POLICY_PREREQUISITE_MISSING`。
+   - 調整內容：分別補入與文件、訓練、核決依據互異的合成送件回執（`f"合成送件回執 {document} {board['version']}"` 與 `"合成送件回執"`），其餘斷言完全不變。
+
+### 全庫 `filing_receipt_asset_id` 搜尋盤點
+
+以 `git grep -n "filing_receipt_asset_id"` 搜尋整個版本庫，確認**沒有其他範圍外呼叫端以空回執核准制度版本**：
+
+- 契約與 schema：`api/build_contracts.py:954`、`api/openapi.yaml:27760,27773`、`database/proposals/ux-v4/compliance/001_compliance.sql:31,39`（提案欄位允許 nullable，核准生效時由產品規則要求齊備）。
+- 產品程式碼：`apps/api/src/modules/compliance/service.py:164,929`（正規化與互斥檢查）、`apps/admin/src/features/compliance/Policies.tsx:86`（提案表單送件欄位，非核准呼叫）。
+- 靜態 fixture／文件：`mocks/fixtures.json:6135`（僅 `propose_compliance_policy` 提案範例）、`tests/modules/compliance/ux5-subflow-behavior.md:208,216`（文件說明）。
+- 其他測試：`qa/test_ux_v4_compliance.py:274`、`tests/e2e/ux5_uat/receipt.py:2465`、`test_ux5_command_receipts.py:251,635,800`、`test_ux5_command_recovery.py:89`、`test_ux5_policy_applicability.py:25`、`test_ux5_subflow_behavior.py:356`、`ux5-command-recovery.test.mjs:329` 皆已提供獨立回執；`test_ux5_command_receipts.py:942` 只提案並退回不核准；`test_ux5_usage_policy_gap_fix.py:74,240,241,251,271,286` 為本卡新增之正向／負向測試。
 
 ## 驗收對照（§0.7）
 
@@ -117,8 +127,8 @@ PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH
 | 舊核准、舊曝光與原政策可查 | `service.py` `_policy_decide`、`lookup_command_receipt` | 缺回執 v2 不可核准，v1 維持 `approved`，曝光 #1/#2 仍引 v1，原收據可查 | `test_incomplete_revision_preserves_prior_effective_policy_and_exposure_history` 通過 | 無 |
 | 未授權、過期版本與冪等重送 | `service.py` `_policy_decide`、`execute` | 無權角色 403、自核 403（+1 拒絕稽核）、舊版 412、同鍵重送 `replayed=true` 零新增、異文 409 | `test_unauthorized_roles_stale_version_and_idempotent_replay` 通過 | 無 |
 | 移除被取代判斷且無兩套路徑 | `policy.py::is_effective`、`effective_references` | 舊 `row["state"] == "approved"` 已取代 | grep 核對僅剩單一判定路徑 | 無 |
-| 模組全套與 v4 回歸退出 0 | 見分段測試結果 | 新增 5 過 0 略；v4 13 過 0 略；其他 10 檔通過；2 既有檔因舊測資 `filing_receipt_asset_id=None` 核准而失敗 | Segment A–E 與 v4 退出碼 0；Segment F 退出碼 1 | 待補範圍 2 檔與 7 項 hosted PG 略過項 |
-| 差異僅含核准範圍、同版 CI 與獨審 | `policy.py`、`service.py`、`test_ux5_usage_policy_gap_fix.py`、`ux5-usage-policy-gap-fix.md` | 本輪已修正 `covers_all_storage` 失敗並通過文件／公開倉庫／可攜路徑檢查；無推送、未改核准外檔案 | 本機 `test_ci_integration.py -k covers_all_storage`、`validate_docs.py`、`check_public_repository.py`、`git diff --check` 皆退出碼 0 | 待補範圍 2 檔、環境無推送憑證（Task Brief 第 8 點）、遠端 CI 與獨審未執行 |
+| 模組全套與 v4 回歸退出 0 | 見修正後分段測試結果（13 檔 + v4） | 新增 5 過 0 略；`tests/modules/compliance` 全套 120 過 0 敗 7 略；v4 13 過 0 略 | 全數於最終提交前景分段執行，退出碼皆為 0 | 7 項既有 hosted PG 略過（含 2 項受前置資料影響，待推送後同版 CI PG 實跑確認） |
+| 差異僅含核准範圍、同版 CI 與獨審 | `policy.py`、`service.py`、`test_ux5_usage_policy_gap_fix.py`、`ux5-usage-policy-gap-fix.md`、`test_ux5_command_receipts.py`、`test_ux5_postgres_recovery.py` | 僅含核准的 6 個檔案；全庫 `filing_receipt_asset_id` 盤點無範圍外空回執核准呼叫端 | 最終提交上 `test_ci_integration.py -k covers_all_storage`、`validate_docs.py`、`check_public_repository.py`、`git diff --check` 皆退出碼 0 | 本環境無推送憑證（Task Brief 第 8 點）；待 Supervisor 安排 Claude2 推送開 PR 並改派合格獨審，及同版 CI（含 PG）通過 |
 
 ## 保留給母卡 UX5-COMPLIANCE
 
