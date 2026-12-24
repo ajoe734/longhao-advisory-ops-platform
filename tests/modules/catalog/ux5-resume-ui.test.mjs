@@ -656,7 +656,7 @@ test("a review and a resume selection replace each other", async t => {
   const review = () => ui.document.querySelector("#catalog-review-title");
   await ui.open("model-a");
   await until(() => ui.panel().querySelector("form"));
-  ui.entry("model-e", "產品核對完成").click();
+  ui.entry("model-e", "送出上架審查").click();
   await until(review);
   assert.ok(!ui.panel());
   await ui.open("model-a");

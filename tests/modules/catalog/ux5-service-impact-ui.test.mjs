@@ -71,14 +71,14 @@ async function mount(t, respond, listResponse = () => Response.json({ items: [ro
   const panel = () => find('[aria-labelledby="catalog-review-title"]');
   const button = label => [...window.document.querySelectorAll(".screen button")].find(b => b.textContent === label);
   const open = async () => {
-    button("法遵核准上架").click();
+    button("核定此版本").click();
     await until(panel);
     assert.doesNotMatch(panel().textContent, /服務影響需另行評估/);
     assert.ok(button("查詢服務影響"));
     button("查詢服務影響").click();
   };
   window.eval(app);
-  await until(() => button("法遵核准上架"));
+  await until(() => button("核定此版本"));
   return { window, calls, panel, button, open };
 }
 
@@ -200,7 +200,7 @@ test("a repeated digest with changed references cannot confirm the displayed pre
   ui.window.prompt = () => { prompts++; return null; };
   await ui.open();
   await until(() => ui.panel().textContent.includes(service));
-  ui.button("確認法遵核准上架").click();
+  ui.button("確認核定此版本").click();
   await until(() => prompts || ui.panel()?.querySelector("[role=alert]"));
   assert.equal(prompts, 0);
   assertNoEvidence(ui);
@@ -234,7 +234,7 @@ test("recheck removes old evidence immediately and never submits on revocation, 
     pending = Promise.withResolvers();
     await ui.open();
     await until(() => ui.panel().textContent.includes(service));
-    const confirm = ui.button("確認法遵核准上架");
+    const confirm = ui.button("確認核定此版本");
     confirm.click();
     confirm.click();
     await until(() => ui.panel().textContent.includes("查詢服務影響中"));
@@ -279,7 +279,7 @@ test("revoked actions during a read invalidate the entire selection before a lis
   selected.allowed_actions.length = 0;
   pending.resolve(Response.json(known()));
   await until(() => !ui.panel());
-  assert.ok(!ui.button("法遵核准上架"));
+  assert.ok(!ui.button("核定此版本"));
   assert.deepEqual(ui.calls.map(c => c.method), ["GET", "GET"]);
 });
 
@@ -298,7 +298,7 @@ for (const change of ["identity", "revision", "cancel"]) {
     ui.window.prompt = () => { prompts++; return "test"; };
     await ui.open();
     await until(() => ui.panel().textContent.includes(service));
-    ui.button("確認法遵核准上架").click();
+    ui.button("確認核定此版本").click();
     await until(() => reads === 2);
     const old = ui.calls.at(-1);
     if (change === "identity") {
@@ -311,7 +311,7 @@ for (const change of ["identity", "revision", "cancel"]) {
     } else {
       ui.button("取消").click();
     }
-    await until(() => !ui.panel() && ui.button("法遵核准上架") && (change === "cancel" || ui.calls.length === 4));
+    await until(() => !ui.panel() && ui.button("核定此版本") && (change === "cancel" || ui.calls.length === 4));
     assert.ok(old.signal.aborted);
     await ui.open();
     await until(() => ui.panel().textContent.includes("既有服務 0 件"));
@@ -334,7 +334,7 @@ for (const access of ["known", "denied"]) {
   test(`explicit review with ${access} preview keeps If-Match, one evidence upload and one command`, async t => {
     const ui = await mount(t, call => {
       if (call.url.pathname === "/internal/platform/world/assets") return Response.json({ asset_id: "proof" });
-      if (call.url.pathname === `${list}/${row.id}/reviews`) return Response.json(row);
+      if (call.url.pathname === `${list}/${row.id}/reviews`) return Response.json({ ...row, version: 8 });
       return access === "known" ? Response.json(value) : problem(403);
     });
     const value = known();
@@ -345,11 +345,11 @@ for (const access of ["known", "denied"]) {
     if (access === "denied") assertNoEvidence(ui);
     assert.equal(prompts, 0);
     assert.equal(ui.calls.length, 2);
-    const confirm = ui.button("確認法遵核准上架");
+    const confirm = ui.button("確認核定此版本");
     confirm.click();
     confirm.click();
     await until(() => !ui.panel() && ui.calls.at(-1).url.pathname === list);
-    assert.equal(prompts, 1);
+    assert.equal(prompts, 0);
     const queries = ui.calls.filter(c => c.url.pathname.endsWith("/service-impact"));
     assert.deepEqual(queries.map(c => c.url.searchParams.get("expected_preview_sha256")),
       access === "known" ? [null, digest] : [null]);
@@ -360,7 +360,7 @@ for (const access of ["known", "denied"]) {
     assert.equal(writes[1].headers.get("If-Match"), '"7"');
     assert.match(writes[1].headers.get("Idempotency-Key"), /^review_portfolio_catalog:[a-f0-9-]+$/);
     assert.deepEqual(JSON.parse(writes[1].body), {
-      action: "compliance_approved", reason_code: "check", evidence_ref: "proof",
+      action: "compliance_approved", reason_code: "catalog_review_completed", evidence_ref: "proof",
     });
   });
 }

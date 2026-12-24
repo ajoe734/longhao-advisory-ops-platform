@@ -633,7 +633,7 @@ def test_source_rows_are_immutable_and_reviews_append_only(pg):
         "SELECT column_name, udt_name FROM information_schema.columns "
         "WHERE table_schema='catalog' AND table_name='portfolio_snapshot' AND is_identity='NO'").fetchall())
     fixed = sorted(types.keys() - {"listing_state", "version", "updated_at"})
-    assert len(fixed) == 18 and "source_snapshot_text" in fixed
+    assert len(fixed) == 20 and {"source_snapshot_text", "display_rights", "description_revision"} <= set(fixed)
     values = {"uuid": "gen_random_uuid()", "text": "'x'", "bpchar": "repeat('b', 64)", "int4": "7", "jsonb": "'[7]'",
               "timestamptz": "now()"}
     statements = [f"UPDATE catalog.portfolio_snapshot SET {name}={values[types[name]]}" for name in fixed]

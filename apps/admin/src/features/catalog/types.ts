@@ -1,5 +1,10 @@
-export type ListingState = "pending_product" | "pending_research" | "pending_compliance" | "approved" | "changes_requested" | "paused" | "quarantined";
+export type ListingState = "pending_product" | "pending_research" | "pending_compliance" | "approved" | "changes_requested" | "paused" | "quarantined" | "snapshot_retained";
 export type ReviewAction = "product_verified" | "research_verified" | "compliance_approved" | "request_changes" | "pause";
+
+// History also holds entries that are not review decisions.
+export type HistoryAction = ReviewAction | "resume" | "external_sync_accepted" | "external_sync_rejected";
+export type ExistingServices = "keep_active" | "manual_review" | "stop_new_advice";
+export type ChangeClass = "description_correction" | "material_change";
 
 export interface SourceRef {
   system: string;
@@ -13,14 +18,59 @@ export interface CatalogReview {
   id: string;
   actor_id: string;
   role: string;
-  action: ReviewAction;
+  action: HistoryAction;
   reason_code: string;
   evidence_ref: string;
   decided_at: string;
   note: string | null;
+  details?: { pause_scope?: PauseScope; treatment_plan?: TreatmentPlan; [name: string]: unknown };
 }
 
-export interface PortfolioCatalogRecord {
+export interface PauseScope {
+  new_subscriptions: "pause" | "stop";
+  existing_services: ExistingServices;
+  follow_up_owner?: string;
+  contract_basis_ref?: string;
+  notification_plan_ref?: string;
+}
+
+export interface TreatmentPlan {
+  existing_services: ExistingServices;
+  pending_applications: "reassess" | "hold";
+  contract_basis_ref: string;
+  notification_plan_ref: string;
+}
+
+interface RevisionRef {
+  record_id: string;
+  snapshot_version: number;
+  description_revision: number;
+}
+
+// The service leaves a fact out when nobody recorded it. Missing never means "none" or "allowed".
+export interface CatalogFacts {
+  performance_fee_basis?: string;
+  performance_trade_evidence_ref?: string;
+  display_rights?: { evidence_ref: string; source_ref: SourceRef };
+  description_revision?: number;
+  effective_at?: string;
+  change_classification?: ChangeClass | "routine_snapshot";
+  changed_fields?: string[];
+  baseline?: RevisionRef & { risk_level: string };
+  source_change?: RevisionRef & { received_at: string };
+  published_record_id?: string;
+  service_restriction?: {
+    new_subscriptions: "open" | "pause" | "stop";
+    existing_services: ExistingServices;
+    snapshot_version: number;
+    review_id: string | null;
+    follow_up_owner: string | null;
+  };
+  external_sync_status?: "not_connected" | "pending" | "accepted" | "rejected";
+  customer_visible?: boolean;
+}
+
+export interface PortfolioCatalogRecord extends CatalogFacts {
   id: string;
   tenant_id: string;
   version: number;
@@ -56,6 +106,7 @@ export interface PortfolioCatalogRecord {
 
 export const impactDecisions = [
   "change_classification", "new_subscription_handling", "existing_service_handling", "pending_application_handling",
+  "pending_delivery_handling",
 ] as const;
 export type ImpactDecision = typeof impactDecisions[number];
 
@@ -75,12 +126,19 @@ export interface ImpactGroup {
   items: { id: string; version: number }[];
 }
 
+export interface EndedServices {
+  count: number;
+  items: { id: string; version: number; reason: "contract_terminated" | "member_unsubscribed" }[];
+}
+
 export interface KnownImpact extends ImpactSource {
   status: "known";
   reason: null;
   association_snapshot: { source_version: number; observed_at: string; valid_until: string; complete: true };
   active_services: ImpactGroup;
   pending_applications: ImpactGroup;
+  pending_deliveries: ImpactGroup;
+  non_resumable_services: EndedServices;
   preview_sha256: string;
 }
 
@@ -90,6 +148,8 @@ export interface UnknownImpact extends ImpactSource {
   association_snapshot: null;
   active_services: null;
   pending_applications: null;
+  pending_deliveries: null;
+  non_resumable_services: null;
   preview_sha256: null;
 }
 
@@ -140,6 +200,44 @@ export interface ResumeScope {
   new_subscriptions: "resume" | "keep_paused";
   existing_services: "resume_verified" | "keep_paused";
   replay_stale_signals: false;
+}
+
+// What a reviewer fixes with one decision. Fields the action does not use are left out.
+export interface ReviewDraft {
+  reason_code: string;
+  note?: string;
+  change_classification?: ChangeClass;
+  effective_at?: string;
+  treatment_plan?: TreatmentPlan;
+  pause_scope?: PauseScope;
+  service_impact_sha256?: string;
+  resume_scope?: ResumeScope;
+  resumed_service_refs?: string[];
+  excluded_service_refs?: { service_ref: string; reason: ExclusionReason }[];
+}
+
+export interface DescriptionDraft {
+  client_description: { version: string; risk_disclosure_version: string; text: string };
+  reason_code: string;
+}
+
+export interface RiskConfirmation {
+  pause_review_id: string;
+  reason_code: string;
+  note?: string;
+}
+
+export interface SyncCheck extends PortfolioCatalogRecord {
+  sync_check: { result: "accepted" | "rejected" | "unknown"; reason: "no_receipt" | "not_connected" | "unavailable" | "unverified" | null };
+}
+
+// A command whose answer never arrived. Sending again reuses the key, version and body.
+export interface SentCommand {
+  readonly key: string;
+  readonly label: string;
+  readonly record: PortfolioCatalogRecord;
+  readonly sent: string;
+  readonly send: () => Promise<{ value: PortfolioCatalogRecord }>;
 }
 
 // Resume is its own command with its own route. It is not a ReviewAction.

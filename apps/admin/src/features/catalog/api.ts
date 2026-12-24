@@ -1,6 +1,7 @@
 import type {
-  ApiProblem, CatalogListRow, ImpactGroup, Page, PortfolioCatalogRecord, ResumeAttempt, ResumeClient, ResumeCommand,
-  ResumeReadiness, ResumeReceipt, ReviewAction, ServiceImpact,
+  ApiProblem, CatalogListRow, DescriptionDraft, ImpactGroup, Page, PortfolioCatalogRecord, ResumeAttempt, ResumeClient,
+  ResumeCommand, ResumeReadiness, ResumeReceipt, ReviewAction, ReviewDraft, RiskConfirmation, SentCommand, ServiceImpact,
+  SyncCheck,
 } from "./types";
 import { impactDecisions, resumeConditions } from "./types";
 
@@ -46,9 +47,12 @@ function usableImpact(data: ServiceImpact, row: PortfolioCatalogRecord, previous
     /^[a-f0-9]{64}$/.test(data.preview_sha256) && source?.complete === true &&
     Number.isSafeInteger(source.source_version) && source.source_version > 0 &&
     wireTime(source.observed_at) <= now && now < wireTime(source.valid_until) &&
-    validGroup(data.active_services) && validGroup(data.pending_applications) &&
+    validGroup(data.active_services) && validGroup(data.pending_applications) && validGroup(data.pending_deliveries) &&
+    validGroup(data.non_resumable_services) &&
+    data.non_resumable_services.items.every(item => ["contract_terminated", "member_unsubscribed"].includes(item.reason)) &&
     pending.has("existing_service_handling") === (data.active_services.count > 0) &&
-    pending.has("pending_application_handling") === (data.pending_applications.count > 0);
+    pending.has("pending_application_handling") === (data.pending_applications.count > 0) &&
+    pending.has("pending_delivery_handling") === (data.pending_deliveries.count > 0);
 }
 
 // A partial, repeated or mismatched answer cannot prove which conditions remain open.
@@ -90,11 +94,23 @@ function usableReceipt(data: ResumeReceipt, row: PortfolioCatalogRecord, command
 // Sent resumes belong to one signed-in identity, which owns the fetcher. They outlive
 // the screen, so leaving the page cannot drop a request whose result is unknown.
 const sentResumes = new WeakMap<typeof fetch, Map<string, ResumeAttempt>>();
+const sentCommands = new WeakMap<typeof fetch, Map<string, SentCommand>>();
 
 export class CatalogApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
     super(problem.detail);
   }
+}
+
+/**
+ * Whether a refusal proves the command did not take effect. The service looks up the
+ * original receipt before most checks, but refuses access before that lookup, so 401
+ * and 403 say nothing about a request that was already sent once.
+ */
+export function isSettled(error: unknown, resent: boolean): error is CatalogApiError {
+  if (!(error instanceof CatalogApiError) || error.problem.code === "idempotency_payload_mismatch") return false;
+  const { status } = error.problem;
+  return [404, 409, 412, 422, 428].includes(status) || (!resent && [401, 403].includes(status));
 }
 
 export interface Versioned<T> {
@@ -105,10 +121,14 @@ export interface Versioned<T> {
 
 export class FetchCatalogApi implements ResumeClient {
   readonly resumeAttempts: Map<string, ResumeAttempt>;
+  /** Commands with an unknown result, by record. The service replays the original answer for the same key. */
+  readonly unconfirmed: Map<string, SentCommand>;
 
   constructor(private readonly baseUrl = "/api/v1", private readonly fetcher: typeof fetch = fetch) {
     this.resumeAttempts = sentResumes.get(fetcher) ?? new Map();
     sentResumes.set(fetcher, this.resumeAttempts);
+    this.unconfirmed = sentCommands.get(fetcher) ?? new Map();
+    sentCommands.set(fetcher, this.unconfirmed);
   }
 
   async list(): Promise<Page<CatalogListRow>> {
@@ -148,15 +168,35 @@ export class FetchCatalogApi implements ResumeClient {
     return data;
   }
 
-  async review(id: string, etag: string, action: ReviewAction, reasonCode: string, evidenceRef: string, key: string): Promise<Versioned<PortfolioCatalogRecord>> {
-    const response = await this.fetcher(`${this.baseUrl}/catalog/portfolios/${encodeURIComponent(id)}/reviews`, {
+  review(record: PortfolioCatalogRecord, action: ReviewAction, draft: ReviewDraft, evidenceRef: string, key: string) {
+    return this.command<PortfolioCatalogRecord>(record, "reviews", { action, ...draft, evidence_ref: evidenceRef }, key);
+  }
+
+  reviseDescription(record: PortfolioCatalogRecord, draft: DescriptionDraft, evidenceRef: string, key: string) {
+    return this.command<PortfolioCatalogRecord>(record, "description-revisions", { ...draft, evidence_ref: evidenceRef }, key);
+  }
+
+  confirmResumeRisk(record: PortfolioCatalogRecord, body: RiskConfirmation, evidenceRef: string, key: string) {
+    return this.command<PortfolioCatalogRecord>(record, "resume-risk-confirmations", {
+      expected_portfolio_ref: record.portfolio_ref, expected_source_snapshot_sha256: record.source_snapshot_sha256,
+      ...body, evidence_ref: evidenceRef,
+    }, key);
+  }
+
+  /** Looks up the delivery of the original decision. It never sends the approval again. */
+  checkSync(record: PortfolioCatalogRecord, key: string) {
+    return this.command<SyncCheck>(record, "sync-checks", {}, key);
+  }
+
+  private async command<T>(record: PortfolioCatalogRecord, route: string, body: object, key: string): Promise<Versioned<T>> {
+    const response = await this.fetcher(`${this.baseUrl}/catalog/portfolios/${encodeURIComponent(record.id)}/${route}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": key, "If-Match": etag },
-      body: JSON.stringify({ action, reason_code: reasonCode, evidence_ref: evidenceRef }),
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key, "If-Match": `"${record.version}"` },
+      body: JSON.stringify(body),
       credentials: "same-origin",
     });
     return {
-      value: await this.read<PortfolioCatalogRecord>(response),
+      value: await this.read<T>(response),
       etag: response.headers.get("ETag") ?? "",
       replayed: response.headers.get("Idempotency-Replayed") === "true",
     };
@@ -178,19 +218,9 @@ export class FetchCatalogApi implements ResumeClient {
   }
 
   async resume(record: PortfolioCatalogRecord, command: ResumeCommand, key: string): Promise<Versioned<ResumeReceipt>> {
-    const response = await this.fetcher(`${this.baseUrl}/catalog/portfolios/${encodeURIComponent(record.id)}/resumes`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": key, "If-Match": `"${record.version}"` },
-      body: JSON.stringify(command),
-      credentials: "same-origin",
-    });
-    const value = await this.read<ResumeReceipt>(response);
-    if (response.status !== 200 || !usableReceipt(value, record, command)) throw new Error("Unverified resume receipt");
-    return {
-      value,
-      etag: response.headers.get("ETag") ?? "",
-      replayed: response.headers.get("Idempotency-Replayed") === "true",
-    };
+    const result = await this.command<ResumeReceipt>(record, "resumes", command, key);
+    if (!usableReceipt(result.value, record, command)) throw new Error("Unverified resume receipt");
+    return result;
   }
 
   private async read<T>(response: Response): Promise<T> {

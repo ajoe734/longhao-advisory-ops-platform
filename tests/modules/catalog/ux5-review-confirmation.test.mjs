@@ -62,7 +62,7 @@ function mount(t, records = [model()]) {
   render();
   const panel = () => window.document.querySelector('[aria-labelledby="catalog-review-title"]');
   const button = label => [...window.document.querySelectorAll("button")].find(b => b.textContent === label);
-  async function choose(label = "法遵核准上架") {
+  async function choose(label = "核定此版本") {
     button(label).click();
     await delay(0);
     const confirm = button("確認" + label);
@@ -76,7 +76,7 @@ test("a row action only opens review of the selected version, before any onRevie
   const selected = model();
   const ui = mount(t, [{ ...model(), id: "00000000-0000-0000-0000-000000000002",
     portfolio_ref: "model-b", portfolio_name: "合成模型乙", allowed_actions: [] }, selected]);
-  ui.button("法遵核准上架").click();
+  ui.button("核定此版本").click();
   await delay(0);
   assert.equal(ui.calls.length, 0, "selecting the row must not call onReview");
   const panel = ui.panel();
@@ -85,14 +85,14 @@ test("a row action only opens review of the selected version, before any onRevie
     [term.textContent, term.nextElementSibling.textContent])), {
     "模型": "合成模型甲（model-a）", "紀錄 ID": selected.id, "審查版本": "v7", "來源快照版本": "v3",
     "來源快照 SHA-256": selected.source_snapshot_sha256, "說明版本": "copy-21", "風險揭露版本": "risk-12",
-    "目前狀態": "待法遵核准", "預定動作": "法遵核准上架",
+    "目前狀態": "待法遵核准", "預定動作": "核定此版本",
   });
   assert.match(panel.textContent, /服務影響未知，這份清單未提供查詢連線/);
   assert.doesNotMatch(panel.textContent, /服務影響需另行評估|既有服務 0 件|待簽申辦 0 件/);
   assert.equal(ui.button("查詢服務影響"), undefined);
   assert.equal(ui.button("重新查證服務影響"), undefined);
   assert.doesNotMatch(panel.textContent, /合成模型乙|服務影響已核定|已恢復服務/);
-  ui.button("確認法遵核准上架").click();
+  ui.button("確認核定此版本").click();
   assert.equal(ui.calls.length, 1);
   assert.equal(ui.calls[0][0], selected);
   assert.equal(ui.calls[0][1], "compliance_approved");
@@ -103,11 +103,11 @@ test("a row action only opens review of the selected version, before any onRevie
 test("each server action requires a distinct confirmation, including after cancellation", async t => {
   const ui = mount(t);
   for (const [action, label, state] of [
-    ["product_verified", "產品核對完成", "pending_product"],
+    ["product_verified", "送出上架審查", "pending_product"],
     ["research_verified", "研究核對完成", "pending_research"],
-    ["compliance_approved", "法遵核准上架", "pending_compliance"],
-    ["request_changes", "退回補正", "pending_product"],
-    ["pause", "暫停上架", "approved"],
+    ["compliance_approved", "核定此版本", "pending_compliance"],
+    ["request_changes", "退回修正", "pending_product"],
+    ["pause", "評估暫停影響", "approved"],
   ]) {
     const row = { ...model(), listing_state: state, allowed_actions: [action] };
     ui.render({ kind: "ready", value: [row] });
@@ -146,10 +146,10 @@ test("only the latest row and action can be confirmed, even across same-turn swi
   await delay(0);
   assert.equal(ui.window.document.querySelectorAll("#catalog-review-title").length, 1);
   assert.match(ui.panel().textContent, /合成模型乙/);
-  assert.doesNotMatch(ui.panel().textContent, /合成模型甲|法遵核准上架/);
+  assert.doesNotMatch(ui.panel().textContent, /合成模型甲|核定此版本/);
   old.click();
   assert.equal(ui.calls.length, 0);
-  ui.button("確認退回補正").click();
+  ui.button("確認退回修正").click();
   await delay(0);
   assert.deepEqual(ui.calls, [[second, "request_changes"]]);
   const stale = await ui.choose();
@@ -226,7 +226,7 @@ test("in-place revocation and subsequent restoration cannot resurrect the previo
   ui.records[0].allowed_actions.length = 0;
   ui.render();
   assert.ok(!ui.panel());
-  assert.ok(!ui.button("法遵核准上架"));
+  assert.ok(!ui.button("核定此版本"));
   ui.records[0].allowed_actions.push("compliance_approved");
   ui.render();
   assert.ok(!ui.panel());

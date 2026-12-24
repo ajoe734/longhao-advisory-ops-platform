@@ -1,15 +1,16 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
-import { CatalogApiError } from "./api";
+import { CatalogApiError, isSettled } from "./api";
 import { formatTime, listingLabel } from "./PortfolioSourceDetails";
+import { exclusions, ServiceDecisions, serviceDecisions, undecidedServices } from "./ServiceDecisions";
+import { taipeiInstant, useFields, type Issue } from "./useFields";
 import type {
-  ApiProblem, ExclusionReason, PortfolioCatalogRecord, ResumeAttempt, ResumeClient, ResumeCommand, ResumeCondition,
-  ResumeConditionName, ResumeOutcome, ResumeReadiness, ResumeReceipt,
+  ApiProblem, PortfolioCatalogRecord, ResumeAttempt, ResumeClient, ResumeCommand, ResumeCondition,
+  ResumeConditionName, ResumeOutcome, ResumeReadiness, ResumeReceipt, RiskConfirmation,
 } from "./types";
 
 type Reading = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; value: ResumeReadiness };
-type Issue = { name: string; message: string };
 
 const conditionLabels: Record<ResumeConditionName, string> = {
   pause_release: "暫停解除", current_approval: "最近核准版", source_recovery: "來源恢復", risk_level: "風險等級",
@@ -37,9 +38,6 @@ const settledBy: Partial<Record<ResumeConditionName, string>> = {
   pause_release: "由本次恢復決定解除", current_approval: "只能回到暫停前的審查狀態", source_recovery: "須附來源恢復佐證",
   risk_level: "以研究主管的暫停後確認為準", product_review: "提醒核對，不阻擋送出", compliance_review: "由執行恢復的法遵人員承擔",
   data_freshness: "須附核定依據及有效期限", display_rights: "須附核定依據",
-};
-const exclusions: Record<ExclusionReason, string> = {
-  contract_terminated: "契約已終止", member_unsubscribed: "會員已退訂", pending_individual_review: "待個別審查",
 };
 const evidenceFields: [name: string, label: string][] = [
   ["reason_code", "恢復原因代碼"], ["evidence_ref", "恢復核定佐證"], ["source_recovery_evidence_ref", "來源恢復佐證"],
@@ -79,17 +77,33 @@ function problemText(problem: ApiProblem, version: number) {
   }
 }
 
-/**
- * Only a well-formed refusal settles a command. The service looks up the original
- * receipt before most checks, but refuses access before that lookup, so 401 and 403
- * say nothing about a request that was already sent once.
- */
+/** UC-02-C step 4. Records that research reviewed the risk after the pause. The listing stays paused. */
+function RiskReview({ pauseReviewId, onConfirm }: { pauseReviewId: string; onConfirm: (body: RiskConfirmation) => void }) {
+  const fields = useFields({ reason_code: "risk_reviewed_after_pause" });
+  const { value, control, note } = fields;
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    const issues = [["reason_code", "請填寫確認原因"], ["note", "請說明已核對的風險、資料時點與展示權利"]]
+      .filter(([name = ""]) => !value(name)).map(([name = "", message = ""]) => ({ name, message }));
+    fields.setIssues(issues);
+    if (!issues.length) onConfirm({ pause_review_id: pauseReviewId, reason_code: value("reason_code"), note: value("note") });
+  }
+  return <form noValidate onSubmit={submit} aria-label="研究風險確認">
+    <h4>研究主管風險確認</h4>
+    {fields.summary}
+    <p>來源連線恢復不等於風險已釐清。確認後模型仍維持暫停，須由法遵另行決定恢復範圍。</p>
+    <label>確認原因<input type="text" autoComplete="off" maxLength={80} {...control("reason_code")} />{note("reason_code")}</label>
+    <label>核對內容<textarea rows={3} maxLength={4000} {...control("note")} />{note("note")}</label>
+    <button type="submit" className="primary">記錄風險確認</button>
+  </form>;
+}
+
+/** Only a well-formed refusal settles a resume. See ``isSettled``. */
 export function failedResume(error: unknown, version: number, resent: boolean): ResumeOutcome {
   if (!(error instanceof CatalogApiError) || typeof error.problem.code !== "string") return { kind: "unknown" };
-  const { status, code } = error.problem;
+  const { code } = error.problem;
   const message = problemText(error.problem, version);
-  const settled = [404, 409, 412, 422, 428].includes(status) || (!resent && [401, 403].includes(status));
-  return { kind: settled && code !== "idempotency_payload_mismatch" ? "refused" : "unknown", message };
+  return { kind: isSettled(error, resent) && code !== "idempotency_payload_mismatch" ? "refused" : "unknown", message };
 }
 
 // Mirrors which conditions the command never settles by reference. The server still decides.
@@ -140,12 +154,14 @@ function Receipt({ receipt, replayed }: { receipt: ResumeReceipt; replayed: bool
   </>;
 }
 
-export function CatalogResumePanel({ record, client, attempt, pending, isCurrent, onSend, onDiscard, onClose, onReload }: {
+export function CatalogResumePanel({ record, client, attempt, pending, isCurrent, onConfirmRisk, onSend, onDiscard, onClose, onReload }: {
   record: PortfolioCatalogRecord;
   client: ResumeClient;
   attempt?: ResumeAttempt;
   pending: boolean;
   isCurrent: () => boolean;
+  /** Present for a research supervisor only. The service checks the role again. */
+  onConfirmRisk?: (body: RiskConfirmation) => void;
   onSend: (attempt: ResumeAttempt) => void;
   onDiscard: () => void;
   onClose: () => void;
@@ -153,10 +169,9 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
 }) {
   const title = useRef<HTMLHeadingElement>(null);
   const request = useRef<AbortController | null>(null);
-  const prefix = useId();
+  const fields = useFields();
+  const { form, prefix, setIssues, value, control, note } = fields;
   const [reading, setReading] = useState<Reading>({ status: "loading" });
-  const [form, setForm] = useState<Record<string, string>>({});
-  const [issues, setIssues] = useState<Issue[]>([]);
   const [command, setCommand] = useState<ResumeCommand | null>(null);
   const [original, setOriginal] = useState({ at: "尚未查詢", text: "" });
 
@@ -209,24 +224,24 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
   const research = ready?.conditions.find(item => item.condition === "research_review")?.review;
   const open = ready && impact && pause && research && !ready.action_source && !ready.conditions.some(blocks)
     ? { impact, pause, research, approved: !ready.conditions.some(item => item.reason === "never_approved") } : undefined;
+  const unreviewed = ready && pause && !ready.action_source && ready.conditions.some(item =>
+    item.condition === "research_review" && item.status !== "satisfied" && item.pending_role === "research_supervisor") &&
+    !ready.conditions.some(item => item.condition === "source_recovery" && item.status === "unmet") ? pause : undefined;
   const services = open?.approved && form.existing_services === "resume_verified" ? open.impact.active_services.items : [];
 
   function prepare(event: FormEvent) {
     event.preventDefault();
     if (!open || !isCurrent()) return;
-    const value = (name: string) => (form[name] ?? "").trim();
-    // A date-time field has no zone. The label says Taipei, so do not use the browser's zone.
-    const until = Date.parse(value("source_freshness_valid_until") + "+08:00");
+    const until = taipeiInstant(value("source_freshness_valid_until"));
     const found: Issue[] = [];
     if (open.approved && !value("existing_services")) found.push({ name: "existing_services", message: "請選擇既有服務處理" });
-    for (const { id } of services) if (!value("service:" + id)) found.push({ name: "service:" + id, message: `請決定服務 ${id}` });
+    found.push(...undecidedServices(services, value));
     for (const [name, label] of evidenceFields) {
       if (!value(name)) found.push({ name, message: `請填寫${label}` });
       else if (name === "source_freshness_valid_until" && !(until > Date.now())) found.push({ name, message: `${label}須晚於現在` });
     }
     setIssues(found);
     if (found.length) return;
-    const resumed = services.filter(({ id }) => value("service:" + id) === "resume").map(({ id }) => id);
     setCommand({
       expected_portfolio_ref: record.portfolio_ref,
       expected_source_snapshot_sha256: record.source_snapshot_sha256,
@@ -243,9 +258,7 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
         existing_services: open.approved && value("existing_services") === "resume_verified" ? "resume_verified" : "keep_paused",
         replay_stale_signals: false,
       },
-      resumed_service_refs: resumed,
-      excluded_service_refs: services.filter(({ id }) => !resumed.includes(id))
-        .map(({ id }) => ({ service_ref: id, reason: value("service:" + id) as ExclusionReason })),
+      ...serviceDecisions(services, value),
       note: value("note") || null,
     });
     title.current?.focus();
@@ -265,22 +278,6 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
     onSend({ key: idempotencyKey("resume_portfolio_catalog"), record: { ...record }, command,
       sent: new Date().toISOString(), outcome: { kind: "unknown" } });
   }
-
-  function control(name: string) {
-    const issue = issues.find(item => item.name === name);
-    return {
-      id: `${prefix}${name}`, name, value: form[name] ?? "", "aria-invalid": issue ? true : undefined,
-      "aria-describedby": issue && `${prefix}${name}-issue`,
-      onChange: (event: { target: { value: string } }) => {
-        const { value } = event.target;
-        setForm(current => ({ ...current, [name]: value }));
-      },
-    };
-  }
-  const note = (name: string) => {
-    const issue = issues.find(item => item.name === name);
-    return issue && <span id={`${prefix}${name}-issue`} className="catalog-danger">{issue.message}</span>;
-  };
 
   function sentRequest(sent: ResumeAttempt) {
     const { outcome } = sent;
@@ -316,9 +313,10 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
         `須先處理來源快照 v${ready.action_source.snapshot_version}。`}請完成標示「須先處理」的項目後重新查詢。
     </p>}
 
+    {unreviewed && onConfirmRisk && <RiskReview pauseReviewId={unreviewed.id} onConfirm={onConfirmRisk} />}
+
     {open && !command && <form noValidate className="work-items" onSubmit={prepare}>
-      {issues.length > 0 && <StatePanel kind="invalid"
-        issues={issues.map(({ name, message }) => ({ id: prefix + name, message })) as [{ id: string; message: string }]} />}
+      {fields.summary}
       <h4>恢復範圍</h4>
       <p>{open.approved ? "新訂閱將恢復。核准版恢復後即重新對客公開。"
         : "此版本從未核准，只會回到暫停前的審查狀態。新訂閱與既有服務都維持暫停。"}</p>
@@ -328,19 +326,9 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
           <option value="resume_verified">逐件決定恢復</option>
           <option value="keep_paused">全部維持暫停</option>
         </select>{note("existing_services")}</label></div>}
-      {services.length > 0 && <div className="catalog-table-scroll"><table className="data">
-        <caption>既有服務 {services.length} 件。請逐件確認契約是否仍有效</caption>
-        <thead><tr><th scope="col">服務</th><th scope="col">決定</th></tr></thead>
-        <tbody>{services.map(({ id, version }) => <tr key={id}>
-          <th scope="row">{id}（v{version}）</th>
-          <td><select aria-label={`服務 ${id} 的決定`} {...control("service:" + id)}>
-            <option value="">請選擇</option>
-            <option value="resume">契約有效，恢復服務</option>
-            {Object.entries(exclusions).map(([reason, label]) => <option key={reason} value={reason}>不恢復，{label}</option>)}
-          </select>{note("service:" + id)}</td>
-        </tr>)}</tbody>
-      </table></div>}
-      <p>待簽申辦 {open.impact.pending_applications.count} 件，維持個別處理。</p>
+      <ServiceDecisions services={services} fields={fields} />
+      <p>待簽申辦 {open.impact.pending_applications.count} 件，維持個別處理。待交付 {open.impact.pending_deliveries.count} 件，過時訊號不補發。
+        已終止或退訂 {open.impact.non_resumable_services.count} 件，不會重啟。</p>
       <h4>核定依據</h4>
       <div className="worklist-controls">
         {evidenceFields.map(([name, label]) => <label key={name}>{label}

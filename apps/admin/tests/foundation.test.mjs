@@ -465,7 +465,6 @@ async function catalogConflict(t, action, allowed) {
     integrity_codes: [], source_refs: {}, allowed_actions: [action] };
   const now = { ...before, version: 2, listing_state: "pending_research", allowed_actions: allowed };
   const commands = [];
-  const defaults = [];
   let uploads = 0;
   await mount(t, ["research_supervisor"], "/catalog", (path, init) => {
     if (path === "/internal/platform/world/assets") return Response.json({ asset_id: "proof" + ++uploads });
@@ -476,14 +475,14 @@ async function catalogConflict(t, action, allowed) {
     return commands.length === 1 ? Response.json({ status: 412, detail: "stale" }, { status: 412 }) : Response.json(now);
   });
   injectBuiltCss();
-  window.prompt = (_, value) => { defaults.push(value); return defaults.length === 1 ? "check_source" : value; };
   await until(() => find(".catalog-actions button"));
   find(".catalog-actions button").click();
-  const confirm = action === "request_changes" ? "確認退回補正" : "確認研究核對完成";
+  const confirm = action === "request_changes" ? "確認退回修正" : "確認研究核對完成";
   await until(() => button(confirm));
   assert.equal(commands.length, 0);
   assert.equal(uploads, 0);
-  assert.equal(defaults.length, 0);
+  change('input[name="reason_code"]', "check_source");
+  await delay(0);
   button(confirm).click();
   await until(() => button("比較差異"));
   assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
@@ -497,25 +496,23 @@ async function catalogConflict(t, action, allowed) {
   assertSharedControlSized(button("重新載入並核對新版"), "catalog reload button");
   button("比較差異").click();
   await until(() => find('[data-state="changed"] dl'));
-  return { commands, defaults, uploads: () => uploads };
+  return { commands, uploads: () => uploads };
 }
 
 test("catalog compares, restores only the reason and requires a fresh explicit review", async t => {
-  const { commands, defaults, uploads } = await catalogConflict(t, "request_changes", ["research_verified", "request_changes"]);
+  const { commands, uploads } = await catalogConflict(t, "request_changes", ["research_verified", "request_changes"]);
   assert.ok(button("重新套入仍有效內容"));
   button("重新套入仍有效內容").click();
-  await until(() => button("研究核對完成") && button("退回補正"));
+  await until(() => button("研究核對完成") && button("退回修正"));
   assert.equal(commands.length, 1);
   assert.equal(uploads(), 1);
-  assert.equal(defaults.length, 1);
-  button("退回補正").click();
-  await until(() => button("確認退回補正"));
+  button("退回修正").click();
+  await until(() => button("確認退回修正"));
   assert.equal(commands.length, 1);
   assert.equal(uploads(), 1);
-  assert.equal(defaults.length, 1);
-  button("確認退回補正").click();
+  assert.equal(find('input[name="reason_code"]').value, "check_source");
+  button("確認退回修正").click();
   await until(() => commands.length === 2);
-  assert.equal(defaults[1], "check_source");
   assert.deepEqual(commands[1], { etag: '"2"', action: "request_changes", reason_code: "check_source", evidence_ref: "proof2" });
 });
 
