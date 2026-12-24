@@ -1528,7 +1528,7 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
     }
 
     # With no target port at all the answer is not_connected. The host's own wiring is G11a.
-    app.dependency_overrides[improvement_ports] = dict
+    app.dependency_overrides[improvement_ports] = lambda: {}
     unconnected = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
     assert unconnected.status_code == 200
     assert unconnected.json() == {"state": "not_connected", "work_id": None}
