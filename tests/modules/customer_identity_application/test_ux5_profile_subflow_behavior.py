@@ -336,7 +336,8 @@ def test_a_e02_a_review_of_the_old_answers_cannot_be_submitted_or_carried_over(d
     assert desk.read(REVIEWER, path)["answer_sha256"] == old["answer_sha256"]
 
     decide = f"/kyc-submissions/{new['id']}/decision"
-    refused(desk.send(OPERATOR, decide, ruling, version=new["version"]), 403, "forbidden")
+    with effects(desk, "M03", rejected=1):
+        refused(desk.send(OPERATOR, decide, ruling, version=new["version"]), 403, "forbidden")
     key = str(uuid4())
     with effects(desk, "M03", outbox=1, **DONE):
         done = desk.send(REVIEWER, decide, ruling, version=new["version"], key=key)
@@ -375,17 +376,17 @@ def test_a_e02_gap_the_previous_version_can_be_read_for_comparison(desk):
 # ---- UC-01-B ----------------------------------------------------------------
 
 
-def missing(site, content="合成原檔", **changes):
+def missing(**changes):
     """The website holds this file, but the local copy never arrived."""
     ref = str(uuid4())
-    digest = sha256(content.encode()).hexdigest()
+    digest = sha256("合成原檔".encode()).hexdigest()
     return ref, {"attachments": [{"asset_id": ref, "attachment_version": 1, "sha256": digest,
                                   "media_type": "application/pdf", "readable": True, **changes}]}
 
 
 def test_b_n01_a_missing_copy_is_repaired_at_the_source_without_asking_the_customer(desk):
     site = desk.signup()
-    ref, files = missing(site)
+    ref, files = missing()
     event = desk.event(site, **files)
     with effects(desk, registrations=1, **DONE):
         assert desk.deliver(event)["state"] == "attachment_unreadable"
@@ -423,7 +424,7 @@ def test_b_n01_a_missing_copy_is_repaired_at_the_source_without_asking_the_custo
 @product_gap("G6", "沒有轉同步調查的操作，也沒有技術子工作")
 def test_b_n01_gap_a_missing_copy_can_be_sent_to_a_sync_investigation(desk):
     site = desk.signup()
-    desk.deliver(desk.event(site, **missing(site)[1]))
+    desk.deliver(desk.event(site, **missing()[1]))
     offered = {action for actor in (OPERATOR, SUPERVISOR, "platform-admin")
                for action in desk.receipt(site.rid, actor)["allowed_actions"]}
     required(offered - {"request_legendflow_correction"}, offered)
@@ -432,7 +433,7 @@ def test_b_n01_gap_a_missing_copy_can_be_sent_to_a_sync_investigation(desk):
 @product_gap("G7", "原檔修復後，同一版本不會重新驗證")
 def test_b_n01_gap_the_same_version_is_checked_again_after_the_repair(desk):
     site = desk.signup()
-    ref, files = missing(site)
+    ref, files = missing()
     event = desk.event(site, **files)
     desk.deliver(event)
     desk.world.register_asset("合成原檔還原", asset_id=ref, content="合成原檔")
@@ -473,7 +474,7 @@ def test_b_e01_a_silent_source_keeps_the_evidence_and_resumes_after_verification
 @product_gap("G8", "附件沒有大小欄位，恢復後只能驗雜湊與版本")
 def test_b_e01_gap_the_recovered_file_size_is_verified(desk):
     site = desk.signup()
-    _, files = missing(site, size_bytes=9)
+    _, files = missing(size_bytes=9)
     response = desk.send(ADAPTER, INGRESS, desk.event(site, **files))
     required(response.status_code == 202, response.text)
 
@@ -519,7 +520,7 @@ def test_b_e02_a_file_broken_at_the_source_goes_back_to_the_customer_once(desk):
 def test_b_e02_gap_a_missing_copy_is_told_apart_from_a_broken_source(desk):
     def shown(**changes):
         site = desk.signup()
-        desk.deliver(desk.event(site, **missing(site, **changes)[1]))
+        desk.deliver(desk.event(site, **missing(**changes)[1]))
         view, [item] = desk.receipt(site.rid), desk.work(site.rid)
         return (view["state"], view["reason_code"], view["inconsistency_codes"], view["allowed_actions"],
                 [row["state"] for row in view["attachments"]], item["reason"], item["next_step"])
