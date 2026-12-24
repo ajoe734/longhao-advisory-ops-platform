@@ -1,0 +1,387 @@
+"""UC-05 repair, version choice, closure and impact, through the normal routes.
+
+These cases complete tests/modules/decision/test_ux5_subflow_behavior.py. Every case starts at the
+signed ``POST /decision-events``. A test only changes what the synthetic source answers. Stores are
+read to count effects and never written.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+import pytest
+
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_seed import SERVICE_CODE, Seeder, onboard_customer, seed_configuration
+from longhao_platform.types import utc_now
+from modules.pantheon_intake.domain import wire_time
+from qa.test_ux_v4_decision import CASES, action, event_from, identity, platform, post_event  # noqa: F401
+from qa.test_ux_v4_research import publish_decision, upload, workspace
+from tests.modules.decision.test_ux5_subflow_behavior import (
+    ANALYST_ID, SUPERVISOR, assign, authority_of, commit, confirm, effects, fresh_evidence, handed_off, in_queue,
+    notify, opened_for, problem, read, receive, refuse, replay, review_path, shared_report, subscribe,
+)
+
+SUPERVISOR_ID = str(PERSONAS_BY_KEY[SUPERVISOR].id)
+
+
+def status_of(client, case_id, actor=SUPERVISOR):
+    response = client.get(f"{CASES}/{case_id}/source-status", headers=identity(actor))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def later(**offset):
+    return wire_time(utc_now() + timedelta(**offset))
+
+
+def isolate(client, world, event, **change):
+    """The source sends other content under the same event number."""
+    other = {**event, **change}
+    with effects(world, audits=1, events=1, intake_keys=1):
+        problem(post_event(client, other), 409, "DECISION_HASH_CONFLICT")
+    return other
+
+
+def unanswered(*_):
+    raise TimeoutError
+
+
+# ---- UC-05-A: who holds the work, and until when --------------------------------
+
+
+def test_the_queue_names_the_owner_the_next_step_and_only_an_approved_deadline(platform):
+    client, world = platform
+    event = event_from(client, "model")
+    record = read(client, receive(client, world, event)["decision_case_id"])
+
+    def row():
+        (found,) = in_queue(client, event)["items"]
+        return found["owner_actor_id"], found["assigned_analyst_id"], found["next_step"], found["due_at"]
+
+    # BIZ-RES-01 is not approved, so the platform derives no limit of its own.
+    assert row() == (None, None, "take", None) and record.json()["deadline"] is None
+    taken = commit(client, world, record, "take")
+    assert row() == (ANALYST_ID, None, "select_research", None)
+
+    due = later(days=2)
+    refuse(client, world, taken, "set_deadline", 403, "DECISION_SUPERVISOR_REQUIRED", due_at=due)
+    refuse(client, world, taken, "set_deadline", 422, "DECISION_DUE_AT_INVALID", SUPERVISOR, due_at=later(minutes=-1))
+    refuse(client, world, taken, "set_deadline", 422, "DECISION_ACTION_INVALID", SUPERVISOR)
+    refuse(client, world, taken, "supplement", 422, "DECISION_ACTION_INVALID", due_at=due)
+    limited = commit(client, world, taken, "set_deadline", SUPERVISOR, due_at=due, reason="本案核定兩日（合成）")
+    deadline = limited.json()["deadline"]
+    assert (deadline["due_at"], deadline["approved_by"], deadline["reason"]) == (due, SUPERVISOR_ID, "本案核定兩日（合成）")
+    assert limited.json()["state"] == "opened" and row() == (ANALYST_ID, None, "select_research", due)
+
+    handed = commit(client, world, read(client, record.json()["id"]), "supplement", handoff=True)
+    assert row()[2] == "assign_research"
+    assign(client, world, handed)
+    assert row() == (ANALYST_ID, ANALYST_ID, "continue_research", due)
+
+
+def test_stopped_work_leads_the_queue_and_closed_work_ends_it(platform):
+    client, world = platform
+    closed, waiting, stopped = (event_from(client, "model") for _ in range(3))
+    for event in (stopped, closed, waiting):
+        receive(client, world, event)
+    commit(client, world, read(client, in_queue(client, closed)["items"][0]["id"], SUPERVISOR), "decline", SUPERVISOR)
+    isolate(client, world, stopped, rationale="不同內容（合成）")
+    listed = client.get(CASES, params={"portfolio_kind": "model", "limit": 100}, headers=identity()).json()["items"]
+    order = [row["event_id"] for row in listed]
+    assert order.index(stopped["event_id"]) < order.index(waiting["event_id"]) < order.index(closed["event_id"])
+
+
+# ---- UC-05-B: one event, several contents ---------------------------------------
+
+
+def test_each_resend_adds_a_receipt_with_its_own_time_and_no_work(platform):
+    client, world = platform
+    event = event_from(client, "model")
+    accepted = receive(client, world, event)
+    before = read(client, accepted["decision_case_id"]).json()
+    for _ in range(2):
+        with effects(world, intake_keys=1):
+            assert post_event(client, event).json() == {**accepted, "status": "duplicate"}
+    with effects(world):
+        status = status_of(client, before["id"])
+    assert status["receipt_count"] == 3
+    assert [row["kind"] for row in status["receipts"]] == ["original", "duplicate", "duplicate"]
+    times = [row["received_at"] for row in status["receipts"]]
+    assert times == sorted(set(times)) and times[0] == accepted["received_at"]
+    assert read(client, before["id"]).json() == before
+
+
+def test_the_original_event_can_be_queried_without_deciding(platform, monkeypatch):
+    client, world = platform
+    event = event_from(client, "model")
+    accepted, assigned = handed_off(client, world, event)
+    path = review_path(assigned)
+    with monkeypatch.context() as source:
+        source.setattr(authority_of(world), "lookup", unanswered)
+        problem(post_event(client, {**event, "rationale": "待查內容（合成）"}), 503, "DECISION_SOURCE_QUERY_UNKNOWN")
+        record = read(client, accepted["decision_case_id"], SUPERVISOR)
+        assert record.json()["next_step"] == "query_source"
+        # No answer is an answer to record. It is not "does not exist", and it decides nothing.
+        asked = commit(client, world, record, "query_source", SUPERVISOR, key="b-query-unknown")
+        (row,) = asked.json()["conflicts"]
+        assert (row["query_state"], row["query_reason"], row["resolved_at"]) == (None, "DECISION_SOURCE_QUERY_UNKNOWN", None)
+        assert not workspace(client, path).json()["allowed_upload"]
+        refuse(client, world, read(client, assigned.json()["id"]), "query_source", 409, "DECISION_ACTION_UNAVAILABLE")
+
+    confirm(world, event)
+    known = commit(client, world, asked, "query_source", SUPERVISOR)
+    (row,) = known.json()["conflicts"]
+    assert (row["query_state"], row["resolved_at"], known.json()["next_step"]) == ("digest_mismatch", None, "resolve_conflict")
+    assert known.json()["event"] == assigned.json()["event"] and "adopt_version" not in known.json()["allowed_actions"]
+    replay(client, world, record, "query_source", "b-query-unknown", asked, SUPERVISOR)
+    commit(client, world, known, "retain_original", SUPERVISOR)
+    assert workspace(client, path).json()["allowed_upload"]
+
+
+def test_a_confirmed_version_is_adopted_on_the_same_research_and_the_old_one_is_kept(platform):
+    client, world = platform
+    event = event_from(client, "model")
+    accepted, assigned = handed_off(client, world, event)
+    case_id, path = accepted["decision_case_id"], review_path(assigned)
+    drafted = upload(client, path, workspace(client, path), "依第 1 版完成的草稿")
+    assert drafted.status_code == 201, drafted.text
+
+    supplied = {**event, "event_version": 2, "rationale": "來源更正後的理由（合成）",
+                "evidence": [*event["evidence"], fresh_evidence(world, "adopt")]}
+    confirm(world, supplied)
+    isolate(client, world, supplied)
+    record = read(client, case_id, SUPERVISOR)
+    refuse(client, world, record, "adopt_version", 403, "DECISION_SUPERVISOR_REQUIRED")
+    adopted = commit(client, world, record, "adopt_version", SUPERVISOR, key="b-adopt", reason="來源權威已核驗第 2 版")
+    detail = adopted.json()
+    assert (detail["event"]["event_version"], detail["event"]["evidence"]) == (2, supplied["evidence"])
+    assert (detail["id"], detail["review_case_id"], detail["state"]) == (case_id, assigned.json()["review_case_id"], "handed_off")
+    assert detail["received_at"] == accepted["received_at"] < detail["event_received_at"]
+    (row,) = detail["conflicts"]
+    assert (row["resolution"], row["resolved_by"], row["resolution_reason"]) == ("adopted", SUPERVISOR_ID, "來源權威已核驗第 2 版")
+    (old,) = detail["superseded_versions"]
+    assert old["event"] == assigned.json()["event"] and old["received_at"] == accepted["received_at"]
+
+    # The draft written for version 1 cannot be carried on as if it answered version 2.
+    opened = workspace(client, path)
+    assert opened.json()["decision"]["event_sha256"] == detail["event"]["payload_sha256"]
+    (draft,) = opened.json()["versions"]
+    assert draft["id"] == drafted.json()["versions"][0]["id"]
+
+    # Both versions are known content now. Neither opens a second case or a new conflict.
+    for known, received in ((event, accepted["received_at"]), (supplied, detail["event_received_at"])):
+        with effects(world, intake_keys=1):
+            again = post_event(client, known).json()
+        assert (again["status"], again["decision_case_id"], again["received_at"]) == ("duplicate", case_id, received)
+    assert read(client, case_id, SUPERVISOR).json() == detail
+    replay(client, world, record, "adopt_version", "b-adopt", adopted, SUPERVISOR, reason="來源權威已核驗第 2 版")
+
+
+@pytest.mark.parametrize("answer", ["absent", "older"])
+def test_only_a_version_the_source_confirms_and_not_an_older_one_can_be_adopted(platform, answer):
+    client, world = platform
+    event = {**event_from(client, "model"), "event_version": 2}
+    accepted = receive(client, world, event)
+    other = {**event, "event_version": 1 if answer == "older" else 3, "rationale": "未核驗內容（合成）"}
+    if answer == "older":
+        confirm(world, other)
+    isolate(client, world, other)
+    record = read(client, accepted["decision_case_id"], SUPERVISOR)
+    assert record.json()["conflicts"][0]["query_state"] == ("confirmed" if answer == "older" else "not_found")
+    assert "adopt_version" not in record.json()["allowed_actions"]
+    refuse(client, world, record, "adopt_version", 409, "DECISION_ACTION_UNAVAILABLE", SUPERVISOR)
+    kept = commit(client, world, record, "retain_original", SUPERVISOR)
+    assert kept.json()["event"]["event_version"] == 2 and kept.json()["superseded_versions"] == []
+
+
+def test_a_member_case_already_in_research_never_changes_version(platform):
+    client, world = platform
+    event = event_from(client, "member")
+    accepted, _ = handed_off(client, world, event)
+    supplied = {**event, "event_version": 2, "rationale": "會員來源新版（合成）"}
+    confirm(world, supplied)
+    isolate(client, world, supplied)
+    record = read(client, accepted["decision_case_id"], SUPERVISOR)
+    assert record.json()["conflicts"][0]["query_state"] == "confirmed"
+    refuse(client, world, record, "adopt_version", 409, "DECISION_ACTION_UNAVAILABLE", SUPERVISOR)
+    closed = commit(client, world, record, "decline", SUPERVISOR)
+    assert (closed.json()["state"], closed.json()["conflicts"][0]["resolution"]) == ("declined", "declined")
+
+
+# ---- UC-05-C: missing, lapsed and withdrawn sources -----------------------------
+
+
+def test_missing_items_are_named_and_the_supplied_version_returns_to_the_same_case(platform):
+    client, world = platform
+    event = event_from(client, "model")
+    record = read(client, receive(client, world, event)["decision_case_id"])
+    taken = commit(client, world, record, "take")
+    items = [{"field": "risks", "data_period": "2026-11", "note": "風險假設來源"}, {"field": "evidence", "reference": "EVD-SYN-1"}]
+    due = later(days=1)
+    refuse(client, world, taken, "request_evidence", 422, "DECISION_DUE_AT_INVALID", items=items, due_at=later(hours=-1))
+    vague = action(client, taken, "request_evidence", items=[{"note": "請補件"}], due_at=due)
+    problem(vague, 422, "DECISION_SCHEMA_INVALID")
+    asked = commit(client, world, taken, "request_evidence", items=items, due_at=due, reason="補齊後重驗")
+    (request,) = asked.json()["evidence_requests"]
+    assert [(row["field"], row["data_period"], row["reference"]) for row in request["items"]] == [
+        ("risks", "2026-11", None), ("evidence", None, "EVD-SYN-1")]
+    assert (request["due_at"], request["requested_by"], request["resolved_at"]) == (due, ANALYST_ID, None)
+    assert asked.json()["next_step"] == "await_source"
+
+    supplied = {**event, "event_version": 2, "evidence": [*event["evidence"], fresh_evidence(world, "supplied")]}
+    confirm(world, supplied)
+    isolate(client, world, supplied)
+    adopted = commit(client, world, read(client, record.json()["id"], SUPERVISOR), "adopt_version", SUPERVISOR)
+    assert (adopted.json()["state"], adopted.json()["owner_actor_id"]) == ("opened", ANALYST_ID)
+    assert adopted.json()["evidence_requests"][0]["resolved_at"]
+    # The original clocks stay with the original version.
+    assert adopted.json()["superseded_versions"][0]["event"]["data_at"] == event["data_at"]
+    handed = commit(client, world, read(client, record.json()["id"]), "supplement", handoff=True)
+    assert handed.json()["id"] == record.json()["id"]
+
+
+def test_the_status_view_tells_missing_from_unknown_and_records_nothing(platform, monkeypatch):
+    client, world = platform
+    event = event_from(client, "model")
+    case_id = receive(client, world, event)["decision_case_id"]
+    asset_id = event["evidence"][0]["asset_id"]
+    intake = world.service("M05", "delivery_decisions").intake
+    assert status_of(client, case_id)["evidence"][0]["state"] == "available"
+    with effects(world):
+        with monkeypatch.context() as source:
+            source.delitem(world.assets, asset_id)
+            assert status_of(client, case_id)["evidence"][0] == {**event["evidence"][0], "state": "missing"}
+        with monkeypatch.context() as source:
+            source.setattr(intake, "_evidence_exists", unanswered)
+            source.setattr(authority_of(world), "condition", unanswered)
+            unknown = status_of(client, case_id)
+        assert (unknown["evidence"][0]["state"], unknown["source"]["state"]) == ("unknown", "unknown")
+        assert client.get(f"{CASES}/{case_id}/source-status", headers=identity("sales")).status_code == 403
+        assert client.get(f"{CASES}/{case_id}/source-status").status_code == 401
+    member = receive(client, world, event_from(client, "member"))["decision_case_id"]
+    assert client.get(f"{CASES}/{member}/source-status", headers=identity("analyst-2")).status_code == 404
+
+
+@pytest.mark.parametrize("ending", ["expired", "withdrawn"])
+def test_a_source_notice_closes_open_work_once_without_anyone_opening_it(platform, ending):
+    client, world = platform
+    event = event_from(client, "model")
+    case_id = receive(client, world, event)["decision_case_id"]
+    notice = notify(world, event, ending)
+    inbox = world.service("M05", "delivery_decisions")
+    with effects(world, audits=1, events=1):
+        assert inbox.apply_source_notices() == 1
+    with effects(world):
+        assert inbox.apply_source_notices() == 0
+    closed = read(client, case_id).json()
+    assert (closed["state"], closed["next_step"], closed["allowed_actions"]) == (f"source_{ending}", "closed", [])
+    assert closed["source_block"]["source_time"] == wire_time(notice.source_time)
+
+
+def test_a_source_that_does_not_answer_closes_nothing(platform, monkeypatch):
+    client, world = platform
+    case_id = receive(client, world, event_from(client, "model"))["decision_case_id"]
+    monkeypatch.setattr(authority_of(world), "condition", unanswered)
+    with effects(world):
+        assert world.service("M05", "delivery_decisions").apply_source_notices() == 0
+    assert read(client, case_id).json()["state"] == "received"
+
+
+def test_a_withdrawn_source_stops_drafting_signing_and_publication(platform, monkeypatch):
+    client, world = platform
+    event = event_from(client, "model")
+    accepted, assigned = handed_off(client, world, event)
+    path = review_path(assigned)
+    opened = workspace(client, path)
+    with monkeypatch.context() as source:
+        # "Cannot tell" stops the work as well, and says that it can be retried.
+        source.setattr(authority_of(world), "condition", unanswered)
+        with effects(world):
+            unknown = upload(client, path, opened, "來源未回覆時的草稿")
+        assert not unknown.is_success, unknown.text
+    drafted = upload(client, path, opened, "來源有效時的草稿")
+    assert drafted.status_code == 201, drafted.text
+
+    notify(world, event, "withdrawn")
+    with effects(world):
+        assert not upload(client, path, workspace(client, path), "撤銷後補寫的草稿").is_success
+    with pytest.raises(AssertionError):
+        publish_decision(client, world, assigned.json(), SERVICE_CODE)
+    assert world.modules["M08"].repository.snapshot().publications == {}
+    impact = status_of(client, accepted["decision_case_id"])["impact"]
+    assert (impact["state"], impact["signed_reports"], impact["unsigned_reports"]) == ("none", 0, 1)
+
+
+def test_a_withdrawal_after_publication_names_what_customers_received(platform):
+    client, world = platform
+    seeder = Seeder(client, world)
+    customer = onboard_customer(seeder, seed_configuration(seeder), "member-a", "合成會員甲", "+886900008720")
+    event = event_from(client, "model")
+    subscribe(world, seeder, customer, event["portfolio"]["portfolio_ref"])
+    accepted, assigned = handed_off(client, world, event)
+    formal = publish_decision(client, world, assigned.json(), SERVICE_CODE)
+    (publication,) = world.modules["M08"].repository.snapshot().publications.values()
+    notify(world, event, "withdrawn")
+    world.service("M05", "delivery_decisions").apply_source_notices()
+
+    status = status_of(client, accepted["decision_case_id"], "analyst")
+    assert (status["source"]["state"], status["impact"]["state"]) == ("withdrawn", "affected")
+    (sent,) = status["impact"]["publications"]
+    assert (sent["publication_id"], sent["report_version_id"], sent["recipient_count"]) == (publication.id, formal["id"], 1)
+    assert sent["event_sha256"] == assigned.json()["event"]["payload_sha256"]
+    # The record of what was sent is for UC-08 to correct. Closing the case removes none of it.
+    (kept,) = world.modules["M08"].repository.snapshot().publications.values()
+    assert (kept.id, kept.recipient_count, kept.published_at) == (publication.id, 1, publication.published_at)
+
+
+def test_a_declined_case_has_a_clear_end_and_only_a_new_event_starts_again(platform):
+    client, world = platform
+    event = event_from(client, "model")
+    record = read(client, receive(client, world, event)["decision_case_id"])
+    # Nobody ends work they have not taken, and a colleague cannot end it either.
+    refuse(client, world, record, "decline", 409, "DECISION_ACTION_UNAVAILABLE")
+    taken = commit(client, world, record, "take")
+    refuse(client, world, taken, "decline", 403, "DECISION_CASE_OWNER_REQUIRED", "analyst-2")
+    refuse(client, world, taken, "decline", 403, "DECISION_ACCESS_DENIED", "sales")
+    closed = commit(client, world, taken, "decline", key="c-decline", reason="時點已不適用（合成）")
+    detail = closed.json()
+    assert (detail["state"], detail["next_step"], detail["allowed_actions"]) == ("declined", "closed", [])
+    assert (detail["timeline"][-1]["reason"], detail["timeline"][-1]["next_role"]) == ("時點已不適用（合成）", None)
+    for name in ("take", "reopen", "supplement"):
+        refuse(client, world, closed, name, 409, "DECISION_SOURCE_CLOSED", SUPERVISOR)
+    with effects(world, intake_keys=1):
+        assert post_event(client, event).json()["status"] == "duplicate"
+    assert read(client, detail["id"]).json() == detail
+    replay(client, world, taken, "decline", "c-decline", closed, reason="時點已不適用（合成）")
+
+
+# ---- UC-05-D: the same instrument is not enough ---------------------------------
+
+
+def test_a_usable_report_shows_what_it_supports_and_the_link_keeps_it(platform):
+    client, world = platform
+    shared_report(client, world)
+    opened = opened_for(client, world, "model", "analyst")
+    (candidate,) = opened.json()["formal_research"]
+    support = candidate["support"]
+    assert support["direction"] == "long" and opened.json()["event"]["decision_type"] in support["supported_decision_types"]
+    assert support["assumptions"] and support["risks"]
+    assert datetime.fromisoformat(support["as_of"]) < utc_now() < datetime.fromisoformat(support["valid_until"])
+    linked = commit(client, world, opened, "link_research", handoff=True, report_version_id=candidate["report_version_id"])
+    assert linked.json()["linked_research"] == candidate
+
+
+@pytest.mark.parametrize("unfit,reason", [
+    ({"direction": "short"}, "方向與本次決策相反"),
+    ({"assumption_valid_until_offset": timedelta(minutes=-5)}, "重要假設已過期或失效"),
+], ids=["opposite_direction", "expired_assumption"])
+def test_an_excluded_report_is_listed_with_its_reason(platform, unfit, reason):
+    client, world = platform
+    old = shared_report(client, world, **unfit)
+    opened = opened_for(client, world, "model", "analyst")
+    assert opened.json()["formal_research"] == []
+    (row,) = status_of(client, opened.json()["id"], "analyst")["excluded_research"]
+    assert (row["report_version_id"], row["reasons"]) == (old["report_version_id"], [reason])
+    refused = action(client, opened, "link_research", report_version_id=old["report_version_id"])
+    problem(refused, 409, "DECISION_RESEARCH_UNAVAILABLE")
+    assert reason in refused.json()["detail"]
