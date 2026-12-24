@@ -110,7 +110,17 @@ def test_platform_authentication_and_role_precede_key_error():
             auth = [("Authorization", PERSONAS_BY_KEY[persona].authorization)] if persona else []
             response = client.post(CASES, json=case_body(), headers=auth + DUPLICATE)
             assert response.status_code == status and response.json()["code"] == code
-            assert repository.snapshot() == before
+            after = repository.snapshot()
+            if status == 403:
+                event = after.audit_events[-1]
+                assert event.action == "m13.create_service_case"
+                assert event.actor_id == str(PERSONAS_BY_KEY[persona].id)
+                assert event.aggregate_type == "service_case" and event.aggregate_id is None
+                assert event.result == "rejected" and event.reason_code == "forbidden"
+                assert after == replace(before, audit_events=[*before.audit_events, event])
+                before = after
+            else:
+                assert after == before
 
 
 def test_platform_accepts_original_asgi_casing_without_losing_key_fields():
