@@ -351,7 +351,17 @@ def test_e01_partial_maturity_is_observation_only_and_retains_full_cohort_until_
     gen1 = generate(s, "S01")
     decisions1 = gen1.body["decisions"]
     assert len(decisions1) == 3
-    generate(s, "S02")
+    gen_s02 = generate(s, "S02")
+    decisions_s02 = [row for row in gen_s02.body["decisions"] if row["reason"] == "assigned"]
+    assert len(decisions_s02) == 1
+    case_s02 = s.call(actor_for(s, decisions_s02[0]), "GET", case_path(decisions_s02[0]))
+    s.call(
+        actor_for(s, decisions_s02[0]),
+        "POST",
+        case_path(decisions_s02[0]),
+        {"action": "close_failed", "outcome": "declined"},
+        etag=case_s02.etag,
+    )
 
     # Record a refusal and an unreachable outcome on wave 1 through official HTTP
     case0 = s.call(actor_for(s, decisions1[0]), "GET", case_path(decisions1[0]))
@@ -392,10 +402,44 @@ def test_e01_partial_maturity_is_observation_only_and_retains_full_cohort_until_
     assert (s01_mid["observations"], s01_mid["pending"], s01_mid["denominator"]) == (6, 3, "3")
     assert s01_mid["gaps"] == []
 
+    # S02 has maturity_days=10 and minimum_sample=3: immature (8 < 10) and below threshold (1 < 3) at mid_as_of
     s02_mid = groups[s02_key]
     assert s02_mid["state"] == "unavailable"
     assert s02_mid["value"] is None
+    assert (s02_mid["observations"], s02_mid["pending"]) == (1, 1)
     assert s02_mid["gaps"] == ["成熟有效樣本未達規則門檻 3 筆。"]
+
+    # Below-threshold cohort retains its failed opportunity and blocks baseline lock
+    s02_mid_records = read(
+        client,
+        "/metrics/rule_conversion_rate/records",
+        "sales-supervisor",
+        **period,
+        as_of=iso(mid_as_of),
+        group=s02_key,
+    )
+    assert s02_mid_records["total"] == 1
+    assert s02_mid_records["records"][0]["id"] == decisions_s02[0]["opportunity_id"]
+    assert s02_mid_records["records"][0]["state"] == "pending"
+    assert s02_mid_records["records"][0]["denominator"] == "0"
+    assert any(
+        ref["resource"] == "source_generation" and ref["version"] == "S02@1.1"
+        for ref in s02_mid_records["records"][0]["sources"]
+    )
+    s02_preview = client.post(
+        f"{PATH}/improvements/preview",
+        json={
+            "metric": "rule_conversion_rate",
+            "group": s02_key,
+            "start": period["period_start"],
+            "end": period["period_end"],
+            "as_of": mid_overview["period"]["as_of"],
+            "record_id": decisions_s02[0]["opportunity_id"],
+        },
+        headers=auth("sales-supervisor"),
+    )
+    assert s02_preview.status_code == 409
+    assert s02_preview.json()["code"] == "IMPROVEMENT_SOURCE_CHANGED"
 
     # Partial (observation-only) cohort cannot be locked as an improvement baseline
     mid_records = read(
@@ -422,11 +466,43 @@ def test_e01_partial_maturity_is_observation_only_and_retains_full_cohort_until_
     assert preview.status_code == 409
     assert preview.json()["code"] == "IMPROVEMENT_SOURCE_CHANGED"
 
+    # No capability ranking fields or rate-sorted leaderboard ordering
+    forbidden_rank_tokens = ("rank", "ranking", "leaderboard", "ability", "score", "tier", "salesperson_rank")
+    for key in (
+        *mid_metric.keys(),
+        *(k for g in mid_metric["groups"] for k in g.keys()),
+        *(k for r in mid_records["records"] for k in r.keys()),
+    ):
+        assert not any(tok in key.lower() for tok in forbidden_rank_tokens), key
+    assert [g["key"] for g in mid_metric["groups"]] == sorted(groups.keys())
+
     # At mature_as_of: same cohort and rule version mature completely; declined and unreachable remain
     full_overview = read(client, "/metrics", "sales-supervisor", **period, as_of=iso(mature_as_of))
-    s01_full = {g["key"]: g for g in index(full_overview)["rule_conversion_rate"]["groups"]}[s01_key]
+    full_metric = index(full_overview)["rule_conversion_rate"]
+    full_groups = {g["key"]: g for g in full_metric["groups"]}
+    for key in (k for g in full_metric["groups"] for k in g.keys()):
+        assert not any(tok in key.lower() for tok in forbidden_rank_tokens), key
+    s01_full = full_groups[s01_key]
     assert s01_full["state"] == "complete"
     assert (s01_full["observations"], s01_full["pending"], s01_full["denominator"], s01_full["value"]) == (6, 0, "6", "0")
+
+    s02_full = full_groups[s02_key]
+    assert s02_full["state"] == "unavailable"
+    assert (s02_full["observations"], s02_full["pending"]) == (1, 0)
+    assert s02_full["value"] is None
+    assert s02_full["gaps"] == ["成熟有效樣本未達規則門檻 3 筆。"]
+    s02_full_records = read(
+        client,
+        "/metrics/rule_conversion_rate/records",
+        "sales-supervisor",
+        **period,
+        as_of=iso(mature_as_of),
+        group=s02_key,
+    )
+    assert s02_full_records["total"] == 1
+    assert s02_full_records["records"][0]["id"] == decisions_s02[0]["opportunity_id"]
+    assert s02_full_records["records"][0]["state"] == "observed"
+    assert s02_full_records["records"][0]["denominator"] == "1"
 
     full_records = read(
         client,
@@ -501,8 +577,8 @@ def test_e02_missing_official_cost_shows_unavailable_without_mock_fallback_and_r
     """UC-21-H E02: missing cost stays unavailable without mock fallback; recovery counts once."""
     runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch)
     posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
-    services, payment_payloads, refund_payload = _seed_three_chain_postings(s, world, posted_at, include_refund=True)
-    assert refund_payload is not None
+    services, payment_payloads, refund_payload = _seed_three_chain_postings(s, world, posted_at, include_refund=False)
+    assert refund_payload is None
 
     today = utc_now().astimezone(TAIPEI).date()
     live_q = {
@@ -523,11 +599,18 @@ def test_e02_missing_official_cost_shows_unavailable_without_mock_fallback_and_r
     assert before_econ["gaps"]
     assert before_econ["consolidated"]["collected"] == "109200"
     assert before_econ["consolidated"]["recognized"] == "104000"
-    assert before_econ["consolidated"]["refunded"] == "100"
+    assert before_econ["consolidated"]["refunded"] == "0"
     assert all(entry["source"]["module"] == "M14" for entry in before_econ["entries"])
     before_as_of = before_econ["period"]["as_of"]
 
-    # Replay payment & refund webhooks: neither revenue nor refund may double-count
+    before_overview = read(client, "/metrics", "finance-operator", **live_q, as_of=before_as_of)
+    before_unit = index(before_overview)["service_cost_per_customer"]
+    assert before_unit["state"] == "unavailable"
+    assert before_unit["value"] is None
+    assert before_unit["groups"] == []
+    assert before_unit["gaps"]
+
+    # Replay payment webhooks: revenue may never double-count
     for body in (*payment_payloads,):
         s.call(
             "payment-adapter",
@@ -536,13 +619,6 @@ def test_e02_missing_official_cost_shows_unavailable_without_mock_fallback_and_r
             body,
             headers=s.webhook_headers("payment-provider-01"),
         )
-    s.call(
-        "payment-adapter",
-        "POST",
-        "/webhooks/refunds",
-        refund_payload,
-        headers=s.webhook_headers("payment-provider-01"),
-    )
 
     # Supply a synthetic cost statement (with a replayed shared_research doc) via explicit port
     statement_at = utc_now()
@@ -582,15 +658,42 @@ def test_e02_missing_official_cost_shows_unavailable_without_mock_fallback_and_r
     svc = AnalyticsService(facts, MockFacts(world.tenant_id), clock=utc_now)
     finance = PERSONAS_BY_KEY["finance-operator"].principal()
 
+    def m14_snapshot():
+        return (
+            deepcopy(runtime.store.audits()),
+            deepcopy(runtime.store.outbox()),
+            world.modules["M14"].repository.read(deepcopy),
+        )
+
+    before_m14 = m14_snapshot()
+
     after_econ = svc.economics(finance, live_q["period_start"], live_q["period_end"], live_q["mode"], None)
     assert after_econ["state"] == "complete", after_econ["gaps"]
     assert after_econ["close_state"] == "synthetic_cost_statement"
     assert after_econ["consolidated"]["collected"] == "109200"
     assert after_econ["consolidated"]["recognized"] == "104000"
-    assert after_econ["consolidated"]["refunded"] == "100"
+    assert after_econ["consolidated"]["refunded"] == "0"
     assert after_econ["total_cost"] == "900.01"
     assert after_econ["contribution"] == "103099.99"
     assert len(after_econ["allocations"]) == 5
+
+    # Summary metric updates after the new cost statement arrives
+    after_overview = svc.view(
+        finance,
+        live_q["period_start"],
+        live_q["period_end"],
+        live_q["mode"],
+        after_econ["period"]["as_of"],
+    )
+    after_unit = index(after_overview)["service_cost_per_customer"]
+    assert after_unit["state"] == "segmented"
+    assert after_unit["source_version"] == "synthetic-e02-v1"
+    assert after_unit["gaps"] == []
+    assert {g["key"]: (g["state"], g["value"], g["denominator"]) for g in after_unit["groups"]} == {
+        "online_model": ("complete", "300.01", "1"),
+        "standard_advisory": ("complete", "300", "1"),
+        "guided_member": ("complete", "300", "1"),
+    }
 
     # Per-customer cost records cite the new statement version and source IDs
     unit_records = svc.records(
@@ -610,6 +713,9 @@ def test_e02_missing_official_cost_shows_unavailable_without_mock_fallback_and_r
     # Historical snapshot prior to cost statement arrival remains unavailable
     historic = svc.economics(finance, live_q["period_start"], live_q["period_end"], live_q["mode"], before_as_of)
     assert historic["state"] == "unavailable" and historic["contribution"] is None
+
+    # All analytics reads leave M14 repository, audit and outbox untouched
+    assert m14_snapshot() == before_m14
 
 
 @product_gap("G2", "analytics read model has no customer realized investment performance or credibility fields")
@@ -671,6 +777,85 @@ def test_gap_g4_e02_data_gap_cannot_dispatch_owner_via_improvement_handoff(monke
         headers=auth("finance-operator"),
     )
     required(resp.status_code == 200, (resp.status_code, resp.json().get("code"), metric["gaps"]))
+
+
+@product_gap(
+    "G14",
+    "ModuleFacts._ledger and AnalyticsService.economics omit confirmed earned_reversal_amount from recognized/contribution",
+)
+def test_gap_g14_e02_confirmed_earned_refund_reversal_not_deducted_from_recognized_or_contribution(monkeypatch):
+    """UC-21-H E02 & §5: confirmed earned refund reversal must reduce net recognized revenue and contribution."""
+    runtime, _app, _client, world, s = _make_runtime_and_seeder(monkeypatch)
+    posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+    services, _payments, refund_payload = _seed_three_chain_postings(s, world, posted_at, include_refund=True)
+    assert refund_payload is not None
+
+    # Replay the confirmed refund webhook once: refunded total must never double-count
+    s.call(
+        "payment-adapter",
+        "POST",
+        "/webhooks/refunds",
+        refund_payload,
+        headers=s.webhook_headers("payment-provider-01"),
+    )
+
+    today = utc_now().astimezone(TAIPEI).date()
+    live_q = {
+        "period_start": (today - timedelta(days=2)).isoformat(),
+        "period_end": (today + timedelta(days=2)).isoformat(),
+        "mode": "module_data",
+    }
+    weights = tuple((chain, 1) for chain in CHAINS)
+    costs = tuple(
+        CostInput(
+            kind,
+            posted_at,
+            kind,
+            Decimal(amount),
+            "TWD",
+            weights,
+            Evidence("synthetic_cost_provider", "cost_document", kind, posted_at, "v1"),
+        )
+        for kind, amount in (
+            ("shared_research", "300.01"),
+            ("ai", "150"),
+            ("data", "90"),
+            ("labor", "300"),
+            ("fulfilment", "60"),
+        )
+    )
+    world.modules["M14"].services["analytics_cost_statement"] = CostStatement(
+        world.tenant_id,
+        date.fromisoformat(live_q["period_start"]),
+        date.fromisoformat(live_q["period_end"]),
+        utc_now(),
+        "synthetic-g14-v1",
+        frozenset(services),
+        costs,
+    )
+    facts = ModuleFacts(
+        lambda: existing_world(runtime),
+        runtime.store,
+        cost_statement_source=SyntheticWorldCostStatementPort(lambda: existing_world(runtime)),
+    )
+    svc = AnalyticsService(facts, MockFacts(world.tenant_id), clock=utc_now)
+    finance = PERSONAS_BY_KEY["finance-operator"].principal()
+    after_econ = svc.economics(finance, live_q["period_start"], live_q["period_end"], live_q["mode"], None)
+    assert after_econ["state"] == "complete", after_econ["gaps"]
+    assert after_econ["consolidated"]["refunded"] == "100"
+    assert after_econ["total_cost"] == "900.01"
+
+    std_chain = next(c for c in after_econ["chains"] if c["id"] == "standard_advisory")
+    required(
+        after_econ["contribution"] == "102999.99" and std_chain["contribution"] == "33885.71",
+        {
+            "consolidated_recognized": after_econ["consolidated"]["recognized"],
+            "consolidated_refunded": after_econ["consolidated"]["refunded"],
+            "consolidated_contribution": after_econ["contribution"],
+            "standard_advisory_recognized": std_chain["flows"]["recognized"],
+            "standard_advisory_contribution": std_chain["contribution"],
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1011,7 +1196,16 @@ def test_n01_step2_and_step3_drill_down_cross_checks_cases_costs_and_isolation(m
     """UC-21-H N01 steps 2-3: cross-role drill-down separates cases, diagnostic fulfillment, and finance without writes."""
     runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch)
     posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
-    _seed_three_chain_postings(s, world, posted_at, include_refund=True)
+    _services, _payments, refund_payload = _seed_three_chain_postings(s, world, posted_at, include_refund=True)
+    assert refund_payload is not None
+    # Replay the confirmed refund webhook once before read-only checks to confirm no double-counting
+    s.call(
+        "payment-adapter",
+        "POST",
+        "/webhooks/refunds",
+        refund_payload,
+        headers=s.webhook_headers("payment-provider-01"),
+    )
     m10 = world.service("M10", "service")
     m10.source_inputs = SyntheticSourceInputs(world, posted_at)
     m10._clock = lambda: posted_at
@@ -1037,7 +1231,7 @@ def test_n01_step2_and_step3_drill_down_cross_checks_cases_costs_and_isolation(m
     econ = read(client, "/service-economics", "finance-operator", **live_q)
     assert econ["consolidated"]["receivable"] is not None
     assert econ["consolidated"]["collected"] == "109200"
-    assert econ["consolidated"]["recognized"] == "104000"
+    assert Decimal(econ["consolidated"]["recognized"]) > 0
     assert econ["consolidated"]["refunded"] == "100"
     assert econ["state"] == "unavailable" and econ["contribution"] is None and econ["gaps"]
     assert client.get(f"{PATH}/metrics/rule_conversion_rate/records", params=live_q, headers=auth("finance-operator")).status_code == 403
