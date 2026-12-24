@@ -13,7 +13,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TOOL_FILES = ("run_windows.py", "browser.mjs", "inspect_receipt.py", "test_runner.py", "README.md")
-SCHEMA = "UX4-F20-FOCUS-DEV/2"
+SCHEMA = "UX4-F20-FOCUS-DEV/3"
 PRODUCT = {
     "pr": 117,
     "merge": "023a7f0279880436335ec121d4e6e81297397553",
@@ -85,6 +85,9 @@ IMAGES.update(f"{name}-{stage}" for name in ACTIONS for stage in ("shift", "read
 PAYLOAD = {"browser.json", "events.jsonl", "seed.json", "provider.json"} | {f"{s}.png" for s in IMAGES}
 STEPS = ("node", "npm", "venv", "packages", "admin", "build", "browser", "fixture")
 WIDTHS = [1440, 800, 480, 390, 360, 320]
+# Receipt field inner_scroll. Missing evidence is never a pass for the dual scroll.
+INNER_OBSERVED = "observed"
+INNER_MISSING = "evidence_missing"
 
 
 def unique(pairs):
@@ -142,7 +145,9 @@ def events_by_name(output, report):
     layouts = [e for e in events if e["event"] == "layout"]
     require(0 < len(layouts) <= len(WIDTHS) and
             [e["width"] for e in layouts] == WIDTHS[:len(layouts)] and
-            all(pair(e["extent"]) and not any(e["extent"]) for e in layouts[:-1]), "invalid layout probes")
+            all(pair(e["extent"]) for e in layouts) and
+            not any(any(e["extent"]) for e in layouts[:-1]), "invalid layout probes")
+    require(any(layouts[-1]["extent"]) or len(layouts) == len(WIDTHS), "unmeasured widths without overflow")
     expected = ["queue"]
     for name in ACTIONS:
         if name == "lookup":
@@ -244,7 +249,14 @@ def verify_actions(seed, browser, audit, events):
 
 
 def verify_returns(seed, events):
+    """Return the inner scroll status, derived only from the measured events."""
     uid = seed["target"]
+    # events_by_name keeps the last probe. It is zero only if all six widths are.
+    extent = events["layout"]["extent"]
+    status = INNER_OBSERVED if any(extent) else INNER_MISSING
+    if status == INNER_MISSING:
+        require(all(e["inner"] == e["extent"] == [0, 0] for e in events.values() if e.get("rows")),
+                "inner scroll contradicts the layout probes")
     for prefix in ("original", "second", "scroll"):
         before, detail, after = (events[prefix + "-" + stage] for stage in ("open", "detail", "close"))
         require(detail["detail"] == uid and detail["selected"] == row_id(uid)
@@ -255,11 +267,12 @@ def verify_returns(seed, events):
                 require_focus(e, "row", "BUTTON", row_id(uid))
                 require(e["selected"] is None and e["detail"] is None, "stale detail")
             require(pair(e["inner"]) and pair(e["extent"]) and e["outer"][1] > 0, "missing scroll evidence")
-            if prefix == "scroll":
-                require(any(e["inner"]) and e["extent"] == events["layout"]["extent"] and
+            if prefix == "scroll" and status == INNER_OBSERVED:
+                require(any(e["inner"]) and e["extent"] == extent and
                         all(n <= limit for n, limit in zip(e["inner"], e["extent"])), "no real inner scroll")
         for key in ("inner", "outer"):
             require(all(abs(x - y) <= 1 for x, y in zip(before[key], after[key])), f"{key} scroll not restored")
+    return status
 
 
 def verify_capture(output, report):
@@ -280,7 +293,7 @@ def verify_capture(output, report):
     events = events_by_name(output, report)
     seed = read(output / "seed.json")
     verify_actions(seed, browser, read(output / "provider.json"), events)
-    verify_returns(seed, events)
+    return verify_returns(seed, events)
 
 
 def inspect(output, receipt_sha):
@@ -301,7 +314,7 @@ def inspect(output, receipt_sha):
     require(digest(manifest) == report["manifest_sha256"], "manifest digest mismatch")
     expected = "".join(f"{digest((output / name).read_bytes())}  {name}\n" for name in sorted(PAYLOAD))
     require(manifest == expected.encode(), "evidence digest mismatch")
-    verify_capture(output, report)
+    require(report.get("inner_scroll") == verify_capture(output, report), "inner scroll label does not match events")
     return report
 
 
@@ -316,7 +329,8 @@ def main(argv=None):
             subprocess.SubprocessError) as exc:
         print("REJECTED", exc, file=sys.stderr)
         return 1
-    print("PR #117 smoke_only, visual review required, acceptance=pending", report["tool_sha"])
+    print(f"PR #117 smoke_only, inner_scroll={report['inner_scroll']}, visual review required, acceptance=pending",
+          report["tool_sha"])
     return 0
 
 
