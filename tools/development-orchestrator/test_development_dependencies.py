@@ -200,6 +200,15 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
         self.source["status"] = "done"
         self.assertTrue(self.ready())
 
+    def test_reopened_source_resumes_after_reviewer_seat_rotation(self):
+        self.source["acceptance_review_request"] = self.reopened_request()
+        rotated = {**self.source, "status": "blocked", "reviewer": "Replacement"}
+        identity = merged_acceptance_resume_identity(rotated)
+        self.assertIsNotNone(identity)
+        for key in ("candidate_sha", "candidate_generation", "candidate_branch",
+                    "reviewed_sha", "ci_sha", "ci_status", "merge_sha"):
+            self.assertEqual(identity[key], self.source[key])
+
     def test_reopen_that_is_current_incomplete_or_foreign_is_rejected_by_both_callers(self):
         current = self.source["candidate_sha"]
         drifts = [dict(candidate_sha=current, reviewed_sha=current), dict(candidate_generation="gen"),
