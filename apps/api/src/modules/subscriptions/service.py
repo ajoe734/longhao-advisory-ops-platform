@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 from hashlib import sha256
 from threading import RLock
@@ -45,6 +46,8 @@ PLANS = {
              "72000.00", "year", 1, "dedicated_member_portfolio"),
     )
 }
+# Synthetic polling plan for an unknown activation. The formal interval remains TBD.
+RECHECK_INTERVAL = timedelta(minutes=15)
 RESTRICTED_CODES = {plan.capability for plan in PLANS.values() if plan.capability}
 
 
@@ -301,6 +304,7 @@ class Subscriptions:
         current_payment = m02.payments.condition_ref(tenant, application_id)
         active = self._active_ids(record, contract, entitlements, current_payment)
         sync = self.sync.get((tenant, application_id), {})
+        entitlement_state = self._entitlement_state(app, contract, entitlements, active, current_payment)
         plan = PLANS[record.plan_id]
         can_display = customer is None or self._permits(tenant, plan, "customer_display")
         package = self.package(tenant, plan, record.package_version_id) if can_display else None
@@ -329,11 +333,46 @@ class Subscriptions:
             "contract_id": contract.id if contract else None, "contract_state": contract.status if contract else None,
             "effective_at": wire_time(contract.effective_at) if contract and contract.effective_at else None,
             "payment": {"state": "confirmed" if current_payment else "pending", "id": current_payment},
-            "entitlement": {"state": "active" if active else "closed" if app.state in {"withdrawn", "rejected"} else "locked",
-                            "active_ids": list(active)},
-            "legendflow": {"state": sync.get("state", "pending"), "receipt": receipt},
+            "entitlement": {"state": entitlement_state, "active_ids": list(active)},
+            "legendflow": self._activation(application_id, sync, receipt, entitlement_state, staff=customer is None),
             "can_withdraw": customer is not None and app.state not in {"accepted", "withdrawn", "rejected"},
         }
+
+    @staticmethod
+    def _entitlement_state(app, contract, entitlements, active, payment) -> str:
+        now = utc_now()
+        states = {row.status for row in entitlements}
+        if active:
+            return "active"
+        if app.state in {"withdrawn", "rejected"}:
+            return "closed"
+        if contract and contract.status == "terminated":
+            return "revoked"
+        if entitlements and all(row.status in {"revoked", "expired"} or row.valid_until <= now for row in entitlements):
+            return "revoked" if "revoked" in states else "expired"
+        if "suspended" in states:
+            return "suspended"
+        if payment and states == {"eligible"} and all(now < row.valid_from for row in entitlements):
+            return "eligible"
+        return "locked"
+
+    @staticmethod
+    def _activation(application_id: str, sync: dict, receipt: dict | None, entitlement_state: str, *, staff: bool) -> dict:
+        state = sync.get("state", "pending")
+        if state != "acknowledged" and entitlement_state in {"revoked", "expired", "closed"}:
+            # The original request stays on record, but nothing may resume it.
+            state = "stopped"
+        result = {"state": state, "receipt": receipt}
+        if staff:
+            def at(field):
+                return wire_time(sync[field]) if sync.get(field) else None
+            result.update(
+                event_ref=f"legendflow-activation:{application_id}" if sync else None,
+                submitted_at=at("submitted_at"), last_checked_at=at("last_checked_at"),
+                next_check_at=at("next_check_at") if state == "unknown" and entitlement_state == "active" else None,
+                escalation_required_at=at("escalation_required_at"), backfilled_at=at("backfilled_at"),
+            )
+        return result
 
     @staticmethod
     def _check(row, field: str, passed: set[str], *, now=None) -> str:
@@ -383,16 +422,32 @@ class Subscriptions:
                 portfolios = tuple(sorted(row["portfolio_ref"] for row in record.portfolios))
                 if plan.shared_model_ref:
                     portfolios = (plan.shared_model_ref,)
-                receipt = self.legendflow.lookup(tenant, app_id)
-                if receipt is None and previous.get("state") != "unknown":
-                    self.sync[key] = {"state": "unknown"}
-                    receipt = self.legendflow.submit(tenant, app_id, active, portfolios)
+                now = utc_now()
+                try:
+                    receipt = self.legendflow.lookup(tenant, app_id)
+                    checked_at = now
+                except Exception:
+                    if not previous:
+                        continue  # Without an answer, a first submission could repeat an earlier one.
+                    receipt, checked_at = None, previous["last_checked_at"]
+                backfilled_at = now
+                if not previous:
+                    previous = self.sync[key] = {"state": "unknown", "last_checked_at": now, "next_check_at": now + RECHECK_INTERVAL}
+                    if receipt is None:
+                        previous["submitted_at"] = now
+                        receipt = self.legendflow.submit(tenant, app_id, active, portfolios)
+                        backfilled_at = None
+                previous["last_checked_at"] = checked_at
                 if (receipt and receipt["application_id"] == app_id and tuple(receipt["entitlement_ids"]) == active
                         and tuple(receipt["portfolio_refs"]) == portfolios):
-                    self.sync[key] = {"state": "acknowledged", "receipt": receipt}
+                    self.sync[key] = {**previous, "state": "acknowledged", "receipt": receipt, "backfilled_at": backfilled_at}
                     match_inputs = self.world.service("M03", "matching_inputs")
                     if match_inputs and record.handoff_id:
                         match_inputs.set_confirmed_subscription(record.handoff_id, [row["portfolio_ref"] for row in record.portfolios])
+                elif now >= previous["next_check_at"]:
+                    # Only a scheduled check moves the plan; extra polls must not postpone the escalation.
+                    previous.setdefault("escalation_required_at", now)
+                    previous["next_check_at"] = now + RECHECK_INTERVAL
 
     def matches_payment(self, tenant: str, app_id: str, payment_id: str) -> bool:
         record = self.records.get((tenant, app_id))

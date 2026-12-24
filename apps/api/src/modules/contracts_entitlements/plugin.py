@@ -108,8 +108,10 @@ def register(runtime: Any) -> None:
             member_portfolio_binding=MemberPortfolioBindingReader(member_portfolios.lookup_binding),
             member_portfolio_inputs=member_inputs,
         )
-        from workers.tasks.contracts_entitlements.tasks import EntitlementRecheckWorker
+        from workers.tasks.contracts_entitlements.tasks import DueStartWorker, EntitlementRecheckWorker
 
         recheck = EntitlementRecheckWorker(repository, service)
         world.add_worker("M02.entitlement_recheck", lambda: recheck.run_once("dev-world"))
+        due_start = DueStartWorker(repository, service)
+        world.add_worker("M02.due_start", due_start.run_once)
     runtime.include_router(router)

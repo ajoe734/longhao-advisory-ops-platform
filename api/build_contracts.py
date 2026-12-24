@@ -644,8 +644,11 @@ add('SubscriptionProgress',{
     'company_acceptance':enum('pending','changes_requested','accepted','rejected'),'contract_id':nullable(U),
     'contract_state':nullable(string(maxlen=80)),'effective_at':nullable(T),
     'payment':obj({'state':enum('pending','confirmed'),'id':nullable(U)}),
-    'entitlement':obj({'state':enum('locked','active','closed'),'active_ids':arr(U,0,10)}),
-    'legendflow':obj({'state':enum('pending','unknown','acknowledged'),'receipt':nullable(ref('SubscriptionLegendFlowReceipt'))}),
+    'entitlement':obj({'state':enum('locked','eligible','active','suspended','expired','revoked','closed'),'active_ids':arr(U,0,10)}),
+    'legendflow':obj({'state':enum('pending','unknown','acknowledged','stopped'),'receipt':nullable(ref('SubscriptionLegendFlowReceipt')),
+        'event_ref':nullable(string(maxlen=128)),'submitted_at':nullable(T),'last_checked_at':nullable(T),'next_check_at':nullable(T),
+        'escalation_required_at':nullable(T),'backfilled_at':nullable(T)},['state','receipt'],
+        '原開通事件識別、查詢計畫、升級與回補時點只回給內部人員；查詢間隔正式值 TBD。'),
     'can_withdraw':B,
 })
 

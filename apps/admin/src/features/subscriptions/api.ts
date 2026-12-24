@@ -36,7 +36,17 @@ export interface Progress {
   effective_at: string | null;
   payment: { state: string; id: string | null };
   entitlement: { state: string; active_ids: string[] };
-  legendflow: { state: string; receipt: { receipt_ref: string; received_at: string; portfolio_refs: string[] } | null };
+  legendflow: {
+    state: string;
+    receipt: { receipt_ref: string; received_at: string; portfolio_refs: string[] } | null;
+    // Returned to staff only.
+    event_ref?: string | null;
+    submitted_at?: string | null;
+    last_checked_at?: string | null;
+    next_check_at?: string | null;
+    escalation_required_at?: string | null;
+    backfilled_at?: string | null;
+  };
   can_withdraw: boolean;
 }
 

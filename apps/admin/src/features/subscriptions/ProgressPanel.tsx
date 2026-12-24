@@ -1,16 +1,20 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { ActionError, describe } from "../../screens/common";
-import { idempotencyKey } from "../../shell/runtime";
+import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { request, SubscriptionApiError, type Progress } from "./api";
 
 const labels: Record<string, string> = {
   withdrawn: "已放棄", draft: "草稿", pending: "待處理", verified: "已驗證", passed: "通過", failed: "未通過", accepted: "已承接", rejected: "拒絕",
   changes_requested: "待補件", locked: "尚未開通", active: "已開通", closed: "已關閉", unknown: "待查原回執",
-  acknowledged: "已收到合成回執", confirmed: "已確認", effective: "已生效",
+  acknowledged: "已收到合成回執", confirmed: "已確認", effective: "已生效", terminated: "已終止",
+  eligible: "前置條件已完成，等待服務起始", suspended: "已暫停", expired: "服務已到期", revoked: "權益已失效",
+  stopped: "已停止開通",
 };
 
 const label = (state: string) => labels[state] ?? state;
+
+const taipei = (at?: string | null) => at ? taipeiTime(at) : "未提供";
 
 type PanelProps = { id: string; fetcher: typeof fetch; member: boolean };
 type ReadResult = {
@@ -89,6 +93,23 @@ export function ProgressPanel({ id, fetcher, member }: PanelProps) {
   return <LoadedProgress {...source} progress={read.progress} reload={reload} />;
 }
 
+function ActivationNotice({ progress, member }: { progress: Progress; member: boolean }) {
+  const { entitlement, legendflow } = progress;
+  if (legendflow.state === "stopped") return <p role="status">{entitlement.state === "closed"
+    ? "本次申辦已結束，不會送出網站開通。"
+    : "不可恢復：權益已失效。原開通事件已停止恢復，如需服務請建立新申辦。"}</p>;
+  if (legendflow.state !== "unknown") return null;
+  const available = entitlement.state === "active"
+    ? "內部權益有效，網站可用性待確認。不需再次付款或簽署。" : "網站可用性待確認。";
+  if (member || !legendflow.event_ref) return <p role="status">{available}</p>;
+  const plan = legendflow.next_check_at
+    ? `下一次自動查詢 ${taipei(legendflow.next_check_at)}（間隔待核定）。` : "權益目前未啟用，自動查詢暫停。";
+  const escalation = legendflow.escalation_required_at
+    ? `排定查詢後仍無結果（${taipei(legendflow.escalation_required_at)} 起），請資訊維運向來源確認。` : "";
+  return <StatePanel kind="unknown" request={legendflow.event_ref} sent={taipei(legendflow.submitted_at)} owner="資訊維運"
+    last={taipei(legendflow.last_checked_at)} guidance={available + plan + escalation} />;
+}
+
 function LoadedProgress({ id, fetcher, member, progress, reload }: PanelProps & { progress: Progress; reload: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -138,10 +159,12 @@ function LoadedProgress({ id, fetcher, member, progress, reload }: PanelProps & 
       <dt>財會收款</dt><dd>{label(progress.payment.state)} {progress.payment.id}</dd>
       <dt>訊號權益</dt><dd>{label(progress.entitlement.state)} {progress.entitlement.active_ids.join("、")}</dd>
       <dt>LegendFlow 同步</dt><dd>{label(progress.legendflow.state)} {progress.legendflow.receipt?.receipt_ref}
-        {progress.legendflow.receipt && <span> · {progress.legendflow.receipt.received_at}</span>}</dd>
+        {progress.legendflow.receipt && <span> · {progress.legendflow.receipt.received_at}</span>}
+        {progress.legendflow.backfilled_at && <span> · 本地回補 {taipei(progress.legendflow.backfilled_at)}</span>}</dd>
       {progress.shared_model_ref && <><dt>共用模型</dt><dd>{progress.shared_model_ref}</dd></>}
       {progress.preceding_contract_id && <><dt>原契約</dt><dd><a href={"#/contracts/" + progress.preceding_contract_id}>{progress.preceding_contract_id}</a></dd></>}
     </dl>
+    <ActivationNotice progress={progress} member={member} />
     {!!progress.portfolios.length && <ul aria-label="申辦的模型">
       {progress.portfolios.map(row => <li key={row.portfolio_ref}>{row.portfolio_ref} · 上架 v{row.listing_version} · 方案 {row.offer_version}</li>)}
     </ul>}

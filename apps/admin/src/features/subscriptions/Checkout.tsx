@@ -1,10 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { ActionError, describe } from "../../screens/common";
 import { idempotencyKey, navigate } from "../../shell/runtime";
+import { StatePanel } from "../../shell/states";
 import { request, SubscriptionApiError, type MatchingChoice, type Plan, type Progress } from "./api";
 
 const interval = { month: "月", year: "年", one_time: "次" };
 const matchingPath = "/member/portfolio-matching";
+
+const explain = (failure: unknown, lost: string) => failure instanceof SubscriptionApiError ? describe(failure) : lost;
 
 export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: boolean }) {
   const [plans, setPlans] = useState<Plan[] | null>(null);
@@ -12,21 +15,26 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
   const [preceding, setPreceding] = useState("");
   const [matching, setMatching] = useState<{ value: MatchingChoice; etag: string } | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [precedingError, setPrecedingError] = useState<string | null>(null);
   const precedingInput = useRef<HTMLInputElement>(null);
+  const section = useRef<HTMLElement>(null);
+  const errorBox = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState<{ request: string; key: string } | null>(null);
 
   useEffect(() => {
     let active = true;
+    setLoadError(null);
     request<{ items: Plan[] }>(fetcher, "/subscriptions/plans").then(result => {
       if (active) setPlans(result.value.items);
     }).catch(failure => {
-      if (active) setError(describe(failure));
+      if (active) setLoadError(explain(failure, "連線中斷或回應無法讀取"));
     });
     return () => { active = false; };
-  }, [fetcher]);
+  }, [fetcher, attempt]);
 
   useLayoutEffect(() => {
     const input = precedingInput.current;
@@ -36,6 +44,15 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
     input.focus({ preventScroll: true });
     document.getElementById("preceding-contract-error")?.scrollIntoView?.({ block: "center" });
   }, [busy, precedingError]);
+
+  useLayoutEffect(() => {
+    const box = errorBox.current;
+    if (busy || !error || !box) return;
+    // The form can sit below the fold of the plan list. Respect moves outside this section.
+    if (document.activeElement !== document.body && !section.current?.contains(document.activeElement)) return;
+    box.focus({ preventScroll: true });
+    box.scrollIntoView?.({ block: "center" });
+  }, [busy, error]);
 
   const execute = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -47,7 +64,7 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
       if (failure instanceof SubscriptionApiError && failure.field === "preceding_contract_id") {
         setPrecedingError(failure.message);
       } else {
-        setError(describe(failure));
+        setError(explain(failure, "連線中斷或回應無法讀取，結果尚未確認。內容已保留，請稍後再試。"));
       }
     } finally {
       setBusy(false);
@@ -96,11 +113,12 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
     });
   };
 
-  return <section className="panel" aria-labelledby="subscription-catalog">
+  return <section className="panel" aria-labelledby="subscription-catalog" ref={section}>
     <h2 id="subscription-catalog">固定服務方案</h2>
     <p>合成方案 · 正式制度核定 TBD</p>
-    <ActionError error={error} />
-    {!plans && !error && <p role="status">載入固定方案…</p>}
+    {!plans && (loadError
+      ? <StatePanel kind="failed" title="固定服務方案載入失敗" reference={loadError} retry={() => setAttempt(count => count + 1)} />
+      : <p role="status">載入固定方案…</p>)}
     {plans && <div className="data-grid">
       {plans.map(plan => <section className="panel" key={plan.plan_id}>
         <h3>{plan.title ?? "公司核定中"}</h3>
@@ -144,6 +162,7 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
             </p>}
           </>}
         </section>}
+        {error && <div ref={errorBox} tabIndex={-1}><ActionError error={error} /></div>}
         <button type="submit" disabled={choice.plan_id === "model_signal" && (!matching ||
           (!matching.value.handoff_id && selected.length === 0))}>建立申辦</button>
         <button type="button" onClick={() => setChoice(null)}>返回方案</button>

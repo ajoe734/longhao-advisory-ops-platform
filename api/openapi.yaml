@@ -24524,7 +24524,11 @@ components:
               type: string
               enum:
               - locked
+              - eligible
               - active
+              - suspended
+              - expired
+              - revoked
               - closed
             active_ids:
               type: array
@@ -24544,13 +24548,40 @@ components:
               - pending
               - unknown
               - acknowledged
+              - stopped
             receipt:
               anyOf:
               - $ref: '#/components/schemas/SubscriptionLegendFlowReceipt'
               - type: 'null'
+            event_ref:
+              anyOf:
+              - type: string
+                maxLength: 128
+              - type: 'null'
+            submitted_at:
+              anyOf:
+              - *id013
+              - type: 'null'
+            last_checked_at:
+              anyOf:
+              - *id013
+              - type: 'null'
+            next_check_at:
+              anyOf:
+              - *id013
+              - type: 'null'
+            escalation_required_at:
+              anyOf:
+              - *id013
+              - type: 'null'
+            backfilled_at:
+              anyOf:
+              - *id013
+              - type: 'null'
           required:
           - state
           - receipt
+          description: 原開通事件識別、查詢計畫、升級與回補時點只回給內部人員；查詢間隔正式值 TBD。
         can_withdraw: *id002
       required:
       - application_id

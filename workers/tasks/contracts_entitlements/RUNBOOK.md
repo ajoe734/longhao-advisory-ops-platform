@@ -14,6 +14,10 @@
 
 `M02EventConsumer` 只做 inbox 去重、payload hash／schema 檢查與 audit；收到 `kyc.decision_recorded`、`suitability.assessed`、`business_clearance.changed`、`finance.payment_confirmed`、`finance.refund_confirmed` 只會建立一筆 `gate_changed_recheck`／`payment_confirmed_recheck`／`refund_confirmed_recheck` job，不直接改 entitlement 狀態——真正的授權判斷在 `evaluate_entitlements` 執行時，由各自 port 即時重查權威狀態完成（KYC／適合度／AML 任一失效都會把目標狀態降為 `suspended`，不只看付款條件）。`EntitlementRecheckWorker` 以 `TaskRunner.lease(..., kinds={"gate_changed_recheck","payment_confirmed_recheck","refund_confirmed_recheck"})` 只租用自己認得的 job kind，不會把 `refund_review`／`kyc_refresh_pending_review` 等其他 kind 的 job 租走又晾在 `leased`；`refund_confirmed_recheck` 的 job payload 用 `contract_id`（而非 `application_id`）直接定位契約。`kyc.refresh_required` 只建立 `kyc_refresh_pending_review` job 供人工複核，不自動 suspend；`LegendFlow` 或任何下游都不可憑事件自行開通或撤銷權限。
 
+## 服務起始日到期重驗
+
+`DueStartWorker` 找出已付款、權益為 `eligible` 且到達服務起始日的契約，以 `worker-due-start:{entitlement_id}:{version}` 呼叫 `evaluate_entitlements`。KYC、適合度、AML 與公司核定都在當下重查，失效者轉 `suspended` 或維持 `locked`，不會啟用。單筆失敗不影響其他契約，下次執行再試。續約期間不在範圍內：續約的付款條件尚未定案，不得以原付款自動啟用。
+
 ## 合成故障恢復演練
 
 1. 將 `LocalEventBus.failure_mode` 設為 `timeout`，對已 accept 的 application 呼叫 `evaluate_entitlements` 使其產生 `contract.effective`／`entitlement.changed` outbox 項目。
@@ -24,4 +28,4 @@
 
 ## 還原後啟動
 
-還原環境先停 publisher 與 `EntitlementRecheckWorker`，核對 inbox/outbox、contract/entitlement 狀態與各 gate port 快照。只有確認未知結果後才恢復排程；真實 LegendFlow／簽章供應商／KYC／AML／金流連線仍維持 `NOT_CONNECTED`。
+還原環境先停 publisher、`EntitlementRecheckWorker` 與 `DueStartWorker`，核對 inbox/outbox、contract/entitlement 狀態與各 gate port 快照。只有確認未知結果後才恢復排程；真實 LegendFlow／簽章供應商／KYC／AML／金流連線仍維持 `NOT_CONNECTED`。

@@ -289,3 +289,48 @@ class EntitlementRecheckWorker:
             return False
 
         return self.repository.atomic(fail)
+
+
+class DueStartWorker:
+    """Re-evaluates a paid contract once its agreed service start arrives.
+
+    ``evaluate_entitlements`` reads every gate again at that moment, so a
+    condition that lapsed while waiting suspends the entitlement instead of
+    activating it. Renewed periods are left out: their own payment condition is
+    not defined yet, and the original payment must not activate them.
+    """
+
+    def __init__(self, repository: InMemoryRepository, service: ContractsEntitlementsService) -> None:
+        self.repository = repository
+        self.service = service
+
+    def run_once(self, limit: int = 20) -> WorkerResult:
+        now = self.service._clock()
+
+        def due(state: StoreState) -> dict[tuple[str, str], tuple[Any, Any]]:
+            rows = {}
+            for (tenant_id, _), entitlement in state.entitlements.items():
+                period = state.contract_services[(tenant_id, entitlement.contract_service_id)]
+                if (entitlement.status == "eligible" and period.predecessor_service_id is None
+                        and period.starts_at <= now < period.ends_at):
+                    contract = state.contracts[(tenant_id, entitlement.contract_id)]
+                    rows.setdefault((tenant_id, contract.id), (contract, entitlement))
+            return rows
+
+        processed = retried = 0
+        for (tenant_id, contract_id), (contract, entitlement) in self.repository.read(due).items():
+            if processed + retried >= limit:
+                break
+            if self.service.payments.condition_ref(tenant_id, contract.application_id) is None:
+                continue  # The payment confirmation has its own recheck.
+            try:
+                self.service.evaluate_entitlements(
+                    _entitlement_service_identity(tenant_id), contract_id,
+                    {"cause_event_id": entitlement.id, "policy_version": "worker-due-start-v1"},
+                    expected_version=contract.version,
+                    idempotency_key=f"worker-due-start:{entitlement.id}:{entitlement.version}",
+                )
+                processed += 1
+            except Exception:
+                retried += 1  # Still eligible, so the next run picks it up again.
+        return WorkerResult(processed, retried, 0)
