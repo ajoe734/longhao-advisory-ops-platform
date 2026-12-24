@@ -4,10 +4,9 @@ This file is deliberately self-contained: it uses only the in-memory ``CatalogRe
 production ``PortfolioCatalogService`` / ``create_fastapi_router`` and synthetic identities /
 ``ServiceLinkPort`` doubles. It does not import any sibling ``test_ux5_*`` test module.
 
-UX5-CATALOG closed gaps G01-G03 and G05-G14, so those tests are now ordinary passing cases. G04
-stays ``@pytest.mark.xfail(strict=True, raises=AssertionError, reason=...)`` for the reason it states.
-Setup checks use ``_ensure(...)`` (raising ``RuntimeError``) so only the gap assertion can trigger
-``AssertionError``. The original reproduction record is ``ux5-catalog-subflow-behavior.md`` and the
+UX5-CATALOG closed gaps G01-G14, so those tests are now ordinary passing cases. Setup checks use
+``_ensure(...)`` (raising ``RuntimeError``) to keep them apart from the assertion each case is about.
+The original reproduction record is ``ux5-catalog-subflow-behavior.md`` and the
 current one is ``ux5-catalog-acceptance.md``.
 """
 from __future__ import annotations
@@ -63,7 +62,7 @@ MEMBER = ActorContext(
 
 
 def _ensure(condition: bool, message: str) -> None:
-    """Guard setup/preconditions inside xfail gap tests without raising AssertionError."""
+    """Guard setup and preconditions without raising AssertionError."""
     if not condition:
         raise RuntimeError(f"gap test precondition failed: {message}")
 
@@ -199,13 +198,14 @@ class FakeSync:
 class CatalogHarness:
     """Mounted FastAPI router over in-memory CatalogRepository."""
 
-    def __init__(self, *, sync: bool = False) -> None:
+    def __init__(self, *, sync: bool = False, evidence_required: bool | None = None) -> None:
         self.clock = SyntheticClock()
         self.repository = CatalogRepository()
         self.links = FakeServiceLinks(self.clock)
         self.sync = FakeSync(self.clock) if sync else None
         self.service = PortfolioCatalogService(
             self.repository, clock=self.clock, service_links=self.links, external_sync=self.sync,
+            evidence_required=evidence_required,
         )
         self.current_actor: ActorContext = PRODUCT
         app = FastAPI()
@@ -642,20 +642,40 @@ def test_uc02_a_n01_g14_intake_records_display_rights_evidence(harness: CatalogH
     )
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G04: a missing fee basis or trade evidence withholds the return, but the shared UX4 fixture lacks both fields, so intake cannot quarantine yet",
-)
-def test_uc02_a_e01_gap_g04_performance_intake_validates_fee_basis_and_trade_evidence(harness: CatalogHarness):
+def test_uc02_a_e01_g04_missing_performance_evidence_blocks_approval_and_is_never_shown_as_a_result():
+    strict = CatalogHarness(evidence_required=True)
     payload = _snapshot("model-a", source_version=1, verified=True)
     del payload["performance_snapshot"]["fee_basis"], payload["performance_snapshot"]["trade_evidence_ref"]
-    resp = harness.ingest(payload)
-    _ensure(resp.status_code == 202, f"intake failed: {resp.status_code}")
-    record = resp.json()
-    assert record["listing_state"] == "quarantined" and record["integrity_codes"], (
-        f"verified=True without fee basis or trade evidence entered {record['listing_state']} "
-        f"with integrity_codes={record['integrity_codes']}"
-    )
+    current = strict.ingest(payload).json()
+    for actor, action in ((PRODUCT, "product_verified"), (RESEARCH, "research_verified")):
+        current = strict.review(current["id"], current["version"], actor, action).json()
+    seen = strict.get_staff(current["id"], actor=COMPLIANCE).json()
+    assert "compliance_approved" not in seen["allowed_actions"] and "performance_fee_basis" not in seen
+    refused = strict.review(current["id"], 3, COMPLIANCE, "compliance_approved")
+    assert (refused.status_code, refused.json()["code"]) == (409, "catalog_source_evidence_incomplete")
+    for name in ("display_rights", "performance_fee_basis", "performance_trade_evidence_ref"):
+        assert name in refused.json()["detail"]
+    assert strict.get_staff(current["id"]).json()["version"] == 3 and strict.list_public().json()["items"] == []
+
+    # The source supplies the evidence. That is a material change, so it is a new revision to review.
+    complete = _snapshot("model-a", source_version=2)
+    complete["display_rights"] = {
+        "evidence_ref": "synthetic://display-rights/model-a", "source_ref": _source_ref("display_rights", "model-a"),
+    }
+    approved = strict.approve_through_http(strict.ingest(complete).json())
+    assert approved["listing_state"] == "approved"
+    assert strict.list_public().json()["items"][0]["performance_return_bps"] == 375
+    # The problem revision stays as it was received.
+    assert [row["snapshot_version"] for row in strict.history(current["id"]).json()["items"]] == [2, 1]
+    strict.client.close()
+
+
+def test_uc02_a_e01_unsupported_performance_is_withheld_even_where_evidence_is_not_enforced(harness: CatalogHarness):
+    payload = _snapshot("model-a", source_version=1, verified=True)
+    del payload["performance_snapshot"]["fee_basis"]
+    harness.approve_through_http(harness.ingest(payload).json())
+    item, = harness.list_public().json()["items"]
+    assert (item["performance_verified"], item["performance_return_bps"]) == (False, None)
 
 
 def test_uc02_a_e02_g05_returned_description_allows_draft_revision_without_rebuilding_source(harness: CatalogHarness):

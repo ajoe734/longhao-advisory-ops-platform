@@ -61,3 +61,15 @@ def performance_supported(snapshot: dict[str, Any]) -> bool:
     """A return may only be presented as a real result with its fee basis and trade evidence."""
     performance = snapshot["performance_snapshot"]
     return bool(performance.get("verified") and performance.get("fee_basis") and performance.get("trade_evidence_ref"))
+
+
+def missing_evidence(snapshot: dict[str, Any]) -> list[str]:
+    """What the source still owes before anyone may approve it for customers."""
+    performance = snapshot["performance_snapshot"]
+    return [
+        name for name, value in (
+            ("display_rights", snapshot.get("display_rights")),
+            ("performance_fee_basis", performance.get("fee_basis")),
+            ("performance_trade_evidence_ref", performance.get("trade_evidence_ref")),
+        ) if not value
+    ]

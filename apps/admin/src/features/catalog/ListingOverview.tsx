@@ -81,7 +81,7 @@ export function ListingOverview({ record, records, sync, syncing, onCheckSync, i
       <Field label="目前新訂閱／既有交付狀態" kind="唯讀原始">{limit
         ? `新訂閱：${newSubscriptionLabels[limit.new_subscriptions]}；既有服務：${existingServiceLabels[limit.existing_services]}${
           limit.follow_up_owner ? `；後續責任人 ${limit.follow_up_owner}` : ""}`
-        : "尚未上架，兩者都未開放"}</Field>
+        : record.published_listing_version === null ? "未曾上架，兩者都未開放" : "未提供"}</Field>
       {record.change_classification && <Field label="變更分類" kind="系統計算">{changeLabels[record.change_classification]}</Field>}
       <Field label="已訂閱件數" kind="系統計算">{impact.known ? `有效服務 ${impact.known.active_services.count} 件`
         : impact.preview.status === "idle" ? "尚未查詢" : impact.busy ? "查詢中…" : "未知，無法取得已查證的件數"}

@@ -79,7 +79,15 @@ async function choose(action) {
   action.click();
   await delay(0);
   const confirm = action.ownerDocument.querySelector('[aria-labelledby="catalog-review-title"] button.primary');
-  assert.equal(confirm?.textContent, "確認" + action.textContent);
+  assert.equal(confirm?.textContent, action.textContent === "評估暫停影響" ? "確認限制範圍" : "確認" + action.textContent);
+  // A correction has to say what to change.
+  const note = confirm.closest("section").querySelector('textarea[name="note"]');
+  if (action.textContent === "退回修正" && !note.value) {
+    const { HTMLTextAreaElement, Event } = action.ownerDocument.defaultView;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(note, "補上風險說明");
+    note.dispatchEvent(new Event("input", { bubbles: true }));
+    await delay(0);
+  }
   return confirm;
 }
 
@@ -288,7 +296,7 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
   });
   review.resolve(Response.json({ status: 409, code: "catalog_source_version_stale", detail: "來源已變更",
     correlation_id: "request-409", retryable: false }, { status: 409 }));
-  await until(() => screen().querySelector(".action-error") && approve.disabled && !actions().textContent.includes("處理中"));
+  await until(() => screen().querySelector(".action-error") && !approve.disabled && !actions().textContent.includes("處理中"));
   assert.match(screen().textContent, /來源已變更.*request-409/);
   assert.match(screen().textContent, /待法遵核准/);
   assert.doesNotMatch(screen().textContent, /已核准|處理中/);
@@ -484,13 +492,14 @@ test("App manual reload keeps a pending review locked when the same actions retu
 });
 
 test("App cancels before prompts, attachment or command and preserves the existing pause impact check", async t => {
-  const { button, window, screen, requests } = await mountApp(t, () => listResponse(model));
+  const { button, window, screen, requests } = await mountApp(t, ({ url }) => url === listPath ? listResponse(model)
+    : Response.json({ status: 403, code: "forbidden", correlation_id: "impact-403" }, { status: 403 }));
   const impacts = [];
   let prompts = 0;
   window.prompt = () => { prompts++; return "pause"; };
   window.confirm = text => { impacts.push(text); return false; };
   const stale = await choose(button("評估暫停影響"));
-  screen().querySelector('[aria-labelledby="catalog-review-title"] button:not(.primary)').click();
+  screen().querySelector('[aria-labelledby="catalog-review-title"] footer button').click();
   stale.click();
   await delay(0);
   assert.equal(impacts.length, 0);
@@ -498,10 +507,12 @@ test("App cancels before prompts, attachment or command and preserves the existi
   assert.ok(!screen().querySelector("#catalog-review-title"));
   await choose(button("評估暫停影響"));
   assert.match(screen().querySelector("#catalog-review-title").parentElement.textContent,
-    /model-a[\s\S]*審查版本v3[\s\S]*暫停此模型上架/);
+    /model-a[\s\S]*審查版本v3[\s\S]*立即生效/);
   assert.equal(impacts.length, 0);
   assert.equal(prompts, 0);
-  assert.deepEqual(requests.map(r => [r.method, r.url]), [["GET", listPath]]);
+  // Opening the pause reads its impact. Nothing is written until the scope is confirmed.
+  assert.ok(requests.every(r => r.method === "GET"));
+  assert.equal(requests.filter(r => r.url.includes("/service-impact?")).length, 2);
 });
 
 test("App isolates confirmation across identity switches, even with identical authorized rows", async t => {
@@ -601,6 +612,6 @@ test("App 412 restores only the correction reason and binds the next decision to
   assert.notEqual(commands[0].headers.get("Idempotency-Key"), commands[1].headers.get("Idempotency-Key"));
   assert.equal(uploads, 2);
   assert.deepEqual(JSON.parse(commands[1].body), {
-    action: "request_changes", reason_code: "correct_source", evidence_ref: "proof-2",
+    action: "request_changes", reason_code: "correct_source", note: "補上風險說明", evidence_ref: "proof-2",
   });
 });

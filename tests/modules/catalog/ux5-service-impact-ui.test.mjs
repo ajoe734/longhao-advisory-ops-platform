@@ -37,6 +37,7 @@ function known(record = row) {
       observed_at: new Date(Date.now() - 60000).toISOString(), valid_until: new Date(Date.now() + 60000).toISOString() },
     active_services: { count: 1, items: [{ id: service, version: 4 }] },
     pending_applications: { count: 1, items: [{ id: application, version: 2 }] },
+    pending_deliveries: empty, non_resumable_services: empty,
   };
 }
 
@@ -129,7 +130,7 @@ test("unknown explains the evidence gap without counts, only verified empty list
     ["unavailable", "暫時無法取得"], ["expired", "已過期"], ["incomplete", "不完整"], ["unverified", "無法驗證關聯資料"],
   ]) {
     result = { ...noLinks(), status: "unknown", reason, association_snapshot: null, active_services: null,
-      pending_applications: null, preview_sha256: null };
+      pending_applications: null, pending_deliveries: null, non_resumable_services: null, preview_sha256: null };
     if (!ui.panel()) await ui.open();
     else ui.button("查詢服務影響").click();
     await until(() => ui.panel().textContent.includes(label));
@@ -157,7 +158,9 @@ test("other tenant, wrong source, partial or expired evidence never discloses re
     { association_snapshot: { ...source, observed_at: new Date(Date.now() + 30000).toISOString() } },
     { active_services: { count: 0, items: known().active_services.items } },
     { pending_applications: { count: 1, items: [{ id: "not-a-reference", version: 1 }] } },
-    { pending_applications: null }, { status: "unknown", reason: "expired" },
+    { pending_applications: null }, { pending_deliveries: null },
+    { pending_deliveries: { count: 1, items: [{ id: application, version: 1 }] } },
+    { non_resumable_services: { count: 1, items: [{ id: service, version: 1, reason: "unknown" }] } }, { status: "unknown", reason: "expired" },
     { pending_decisions: ["unknown_action"] }, { pending_decisions: [] },
     { association_snapshot: { ...source, observed_at: "2026-02-30T12:00:00.000000Z" } },
   ];
@@ -361,6 +364,8 @@ for (const access of ["known", "denied"]) {
     assert.match(writes[1].headers.get("Idempotency-Key"), /^review_portfolio_catalog:[a-f0-9-]+$/);
     assert.deepEqual(JSON.parse(writes[1].body), {
       action: "compliance_approved", reason_code: "catalog_review_completed", evidence_ref: "proof",
+      // The decision records which affected services the reviewer saw.
+      ...(access === "known" && { service_impact_sha256: digest }),
     });
   });
 }

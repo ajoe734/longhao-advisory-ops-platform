@@ -482,6 +482,7 @@ async function catalogConflict(t, action, allowed) {
   assert.equal(commands.length, 0);
   assert.equal(uploads, 0);
   change('input[name="reason_code"]', "check_source");
+  if (action === "request_changes") change('textarea[name="note"]', "補上風險說明");
   await delay(0);
   button(confirm).click();
   await until(() => button("比較差異"));
@@ -513,7 +514,7 @@ test("catalog compares, restores only the reason and requires a fresh explicit r
   assert.equal(find('input[name="reason_code"]').value, "check_source");
   button("確認退回修正").click();
   await until(() => commands.length === 2);
-  assert.deepEqual(commands[1], { etag: '"2"', action: "request_changes", reason_code: "check_source", evidence_ref: "proof2" });
+  assert.deepEqual(commands[1], { etag: '"2"', action: "request_changes", reason_code: "check_source", note: "補上風險說明", evidence_ref: "proof2" });
 });
 
 test("catalog never reapplies a revoked action", async t => {

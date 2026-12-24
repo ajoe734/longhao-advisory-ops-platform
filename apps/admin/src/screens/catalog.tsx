@@ -21,6 +21,8 @@ export function PortfolioCatalogScreen({ fetcher, identity }: ScreenProps) {
 interface Command {
   label: string;
   operation: string;
+  /** Names the evidence upload. */
+  purpose: string;
   record: PortfolioCatalogRecord;
   isCurrent: () => boolean;
   send: (evidence: string, key: string) => Promise<{ value: PortfolioCatalogRecord }>;
@@ -83,7 +85,7 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
     if (!isCurrent()) return;
     let evidence: string;
     try {
-      evidence = await attachSyntheticEvidence(fetcher, `catalog ${command.operation} ${record.portfolio_ref}`, "research_confidential");
+      evidence = await attachSyntheticEvidence(fetcher, `catalog ${command.purpose} ${record.portfolio_ref}`, "research_confidential");
       if (!evidence?.trim()) throw new Error("缺少審查證據");
     } catch (failure) {
       if (!isCurrent()) return;
@@ -151,7 +153,7 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
 
   const review = (record: PortfolioCatalogRecord, action: ReviewAction, value: ReviewDraft, isCurrent: () => boolean) =>
     record.allowed_actions.includes(action) ? run({
-      label: "審查", operation: "review_portfolio_catalog", record, isCurrent,
+      label: "審查", operation: "review_portfolio_catalog", purpose: action, record, isCurrent,
       send: (evidence, key) => api.review(record, action, value, evidence, key),
       accepts: answer => samePortfolio(record, answer) && answer.version > record.version,
       // S02.1 step 2 hands the frozen revision over to S02.2.
@@ -160,14 +162,14 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
     }) : undefined;
 
   const revise = (record: PortfolioCatalogRecord, value: DescriptionDraft, isCurrent: () => boolean, saved: () => void) => run({
-    label: "說明新版", operation: "revise_portfolio_catalog_description", record, isCurrent, saved, open: "details",
+    label: "說明新版", operation: "revise_portfolio_catalog_description", purpose: "description_revised", record, isCurrent, saved, open: "details",
     send: (evidence, key) => api.reviseDescription(record, value, evidence, key),
     accepts: answer => answer.tenant_id === record.tenant_id && answer.portfolio_ref === record.portfolio_ref &&
       answer.id !== record.id && answer.description_version === value.client_description.version,
   });
 
   const confirmRisk = (record: PortfolioCatalogRecord, body: RiskConfirmation, isCurrent: () => boolean) => run({
-    label: "風險確認", operation: "confirm_resume_risk", record, isCurrent, open: "details",
+    label: "風險確認", operation: "confirm_resume_risk", purpose: "resume_risk_confirmed", record, isCurrent, open: "details",
     send: (evidence, key) => api.confirmResumeRisk(record, body, evidence, key),
     accepts: answer => samePortfolio(record, answer) && answer.version > record.version,
   });

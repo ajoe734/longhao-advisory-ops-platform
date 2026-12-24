@@ -60,7 +60,7 @@ from .listing import (
 )
 from .repository import CatalogRepository, CatalogStore
 from .resume_readiness import evaluate_resume_command, project_resume_readiness
-from .revisions import MATERIAL, ROUTINE
+from .revisions import MATERIAL, ROUTINE, missing_evidence
 from .service_impact import ServiceImpactRequest, ServiceLinkPort, ServiceLinkSnapshot, project_service_impact
 
 
@@ -100,7 +100,7 @@ class PortfolioCatalogService:
     def __init__(
         self, repository: CatalogRepository, *, clock: Callable[[], datetime] = utc_now,
         environment: str = "test", service_links: ServiceLinkPort | None = None,
-        external_sync: CatalogSyncPort | None = None,
+        external_sync: CatalogSyncPort | None = None, evidence_required: bool | None = None,
     ) -> None:
         if environment == "production" and getattr(repository, "is_fake", False):
             raise RuntimeError("fake portfolio catalogue repository is forbidden in production")
@@ -114,6 +114,8 @@ class PortfolioCatalogService:
         self._external_sync = external_sync
         # Production never shows a listing the external catalogue has not accepted.
         self._sync_required = external_sync is not None or environment == "production"
+        # Production never approves a listing without display rights and performance evidence.
+        self._evidence_required = environment == "production" if evidence_required is None else evidence_required
 
     # --------------------------------------------------------------- commands
     def ingest_snapshot(
@@ -258,6 +260,11 @@ class PortfolioCatalogService:
             change = change_of(rows, record)
             details = reopened = None
             if action == "compliance_approved":
+                missing = self._withheld_evidence(record)
+                if missing:
+                    raise ConflictError(
+                        f"the source has not supplied {', '.join(missing)}", code="catalog_source_evidence_incomplete",
+                    )
                 current = latest_approval(rows)
                 if current and source_order(current) > source_order(record):
                     raise ConflictError("a newer Pantheon revision already reached approval", code="catalog_source_version_stale")
@@ -266,6 +273,8 @@ class PortfolioCatalogService:
                     research = next(row.id for row in reversed(record.reviews) if row.action == "research_verified")
                     reopened = reopening_scope(decision, current, research, impact)
                     details["resume"] = reopened
+                elif decision["resume_scope"] is not None:
+                    raise ConflictError("this model has no pause to end", code="catalog_listing_not_paused")
             elif action == "pause":
                 if scheduled_after(rows, record, now) is not None:
                     raise ConflictError(
@@ -1197,6 +1206,8 @@ class PortfolioCatalogService:
         actions = self._allowed_actions(context, record)
         if source_change(rows, record) is not None:
             actions = [action for action in actions if action not in _FORWARD_ACTIONS]
+        if self._withheld_evidence(record):
+            actions = [action for action in actions if action != "compliance_approved"]
         if scheduled_after(rows, record, now) is not None:
             actions = [action for action in actions if action != "pause"]
         return record.to_staff_api(
@@ -1206,6 +1217,9 @@ class PortfolioCatalogService:
                 rows, record, now, sync_required=self._sync_required, sync_connected=self._external_sync is not None,
             ),
         )
+
+    def _withheld_evidence(self, record: PortfolioCatalogRecord) -> list[str]:
+        return missing_evidence(record.snapshot) if self._evidence_required else []
 
     @staticmethod
     def _allowed_actions(context: ActorContext, record: PortfolioCatalogRecord) -> list[str]:

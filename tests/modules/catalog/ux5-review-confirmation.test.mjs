@@ -45,7 +45,11 @@ function model() {
     performance_period_start: "2026-12-01T00:00:00Z", performance_period_end: at, performance_return_bps: 375,
     description_version: "copy-21", risk_disclosure_version: "risk-12", published_listing_version: 2,
     source_snapshot_sha256: "a1".repeat(32), client_description: "合成說明", reviews: [],
-    source_refs: {}, integrity_codes: [], listing_state: "pending_compliance",
+    source_refs: Object.fromEntries(["legal_entity", "pool", "agent", "portfolio", "risk_snapshot", "performance_snapshot"]
+      .map(kind => [kind, { system: "pantheon", external_id: "demo-" + kind, kind }])),
+    performance_fee_basis: "合成淨額", performance_trade_evidence_ref: "synthetic://trades/1",
+    display_rights: { evidence_ref: "synthetic://rights/1", source_ref: { system: "pantheon", external_id: "rights", kind: "display_rights" } },
+    integrity_codes: [], listing_state: "pending_compliance",
     allowed_actions: ["compliance_approved", "request_changes", "pause"],
   };
 }
@@ -65,8 +69,20 @@ function mount(t, records = [model()]) {
   async function choose(label = "核定此版本") {
     button(label).click();
     await delay(0);
-    const confirm = button("確認" + label);
+    const confirm = button(label === "評估暫停影響" ? "確認限制範圍" : "確認" + label);
     assert.ok(confirm && panel()?.contains(confirm));
+    const set = (name, value) => {
+      const field = panel().querySelector(`[name="${name}"]`);
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, value);
+      field.dispatchEvent(new window.Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+    };
+    if (label === "退回修正") set("note", "補上風險說明");
+    if (label === "評估暫停影響") {
+      set("new_subscriptions", "pause");
+      set("existing_services", "keep_active");
+      set("emergency", "yes");
+    }
+    await delay(0);
     return confirm;
   }
   return { window, records, render, calls, panel, button, choose, reloads: () => reloads };
@@ -86,6 +102,7 @@ test("a row action only opens review of the selected version, before any onRevie
     "模型": "合成模型甲（model-a）", "紀錄 ID": selected.id, "審查版本": "v7", "來源快照版本": "v3",
     "來源快照 SHA-256": selected.source_snapshot_sha256, "說明版本": "copy-21", "風險揭露版本": "risk-12",
     "目前狀態": "待法遵核准", "預定動作": "核定此版本",
+    "生效時間": "待核定", "期限": "依核定時限（待核定）",
   });
   assert.match(panel.textContent, /服務影響未知，這份清單未提供查詢連線/);
   assert.doesNotMatch(panel.textContent, /服務影響需另行評估|既有服務 0 件|待簽申辦 0 件/);
@@ -149,6 +166,14 @@ test("only the latest row and action can be confirmed, even across same-turn swi
   assert.doesNotMatch(ui.panel().textContent, /合成模型甲|核定此版本/);
   old.click();
   assert.equal(ui.calls.length, 0);
+  const note = ui.panel().querySelector('textarea[name="note"]');
+  ui.button("確認退回修正").click();
+  await delay(0);
+  assert.equal(ui.calls.length, 0, "a correction needs its own items");
+  assert.match(ui.panel().querySelector('[data-state="invalid"]').textContent, /具體退修項目/);
+  Object.getOwnPropertyDescriptor(ui.window.HTMLTextAreaElement.prototype, "value").set.call(note, "補上風險說明");
+  note.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
+  await delay(0);
   ui.button("確認退回修正").click();
   await delay(0);
   assert.deepEqual(ui.calls, [[second, "request_changes"]]);

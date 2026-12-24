@@ -157,8 +157,21 @@ def _staff(actor, *roles, tenant=TENANT):
     return ActorContext(tenant, actor, frozenset(roles))
 
 
+def with_evidence(snapshot):
+    """Production approves only with display rights and performance evidence on record."""
+    ref = {"system": "pantheon", "external_id": "pantheon-display-rights-001", "kind": "display_rights"}
+    return {
+        **snapshot, "display_rights": {"evidence_ref": "synthetic://display-rights/001", "source_ref": ref},
+        "performance_snapshot": {
+            **snapshot["performance_snapshot"], "fee_basis": "synthetic net of fees",
+            "trade_evidence_ref": "synthetic://trades/001",
+        },
+    }
+
+
 def _source(version=1, *, event=None, at=TAIPEI_TIME, **changes):
-    return {**catalog_snapshot(event or str(uuid4()), source_version=version, **changes), "source_occurred_at": at}
+    snapshot = catalog_snapshot(event or str(uuid4()), source_version=version, **changes)
+    return {**with_evidence(snapshot), "source_occurred_at": at}
 
 
 def _ingest(service, body, key="ingest-0001", *, context=None, correlation_id=None):
