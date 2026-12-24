@@ -9092,6 +9092,23 @@ def refresh_chair_review_state(
     )
 
 
+_CARD_PRIORITY_RANKS: dict[str, int] = {
+    "P0": 0,
+    "P1": 1,
+    "P2": 2,
+    "P3": 3,
+    "P4": 4,
+}
+_DEFAULT_CARD_PRIORITY_RANK = _CARD_PRIORITY_RANKS["P2"]
+
+
+def _task_card_priority_rank(task: dict[str, Any]) -> int:
+    raw = task.get("priority")
+    if not isinstance(raw, str):
+        return _DEFAULT_CARD_PRIORITY_RANK
+    return _CARD_PRIORITY_RANKS.get(raw.strip().upper(), _DEFAULT_CARD_PRIORITY_RANK)
+
+
 def dispatch_ready_tasks(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -9179,7 +9196,7 @@ def dispatch_ready_tasks(
             target_agent = display_name_for(config, agent_id)
             if not target_agent or display_name_is_legacy_alias(target_agent):
                 continue
-            candidates: list[tuple[int, int, dict[str, Any], str]] = []
+            candidates: list[tuple[int, int, int, dict[str, Any], str]] = []
             helper_claim_queued = False
             for index, task in enumerate(tasks):
                 task_id = str(task.get(task_id_field) or "")
@@ -9304,15 +9321,15 @@ def dispatch_ready_tasks(
                 event = build_dispatch_event(task, target_agent, reason, task_map)
                 if event["key"] in pending_event_keys:
                     continue
-                candidates.append((priority, index, task, reason))
+                candidates.append((priority, _task_card_priority_rank(task), index, task, reason))
 
             if helper_claim_queued:
                 continue
 
-            candidates.sort(key=lambda item: (item[0], item[1]))
+            candidates.sort(key=lambda item: (item[0], item[1], item[2]))
             if not candidates:
                 continue
-            _priority, _index, task, reason = candidates[0]
+            _priority, _card_priority, _index, task, reason = candidates[0]
             task_id = str(task.get(task_id_field) or "")
             event = build_dispatch_event(task, target_agent, reason, task_map)
             if queue_delivery_event(config, event):
