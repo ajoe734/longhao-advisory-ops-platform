@@ -71,7 +71,7 @@ Warnings are `approval_release_mismatch` entries carrying `approval_tool_root` a
 `dispatcher_tool_root`. The worker record keeps `metadata.approval_tool_root`.
 
 ```bash
-grep '"approval_release_mismatch"' <canonical-root>/ai-activity-log.jsonl | tail
+grep '"type": "approval_release_mismatch"' <canonical-root>/ai-activity-log.jsonl | tail
 ```
 
 ### Enabling it (maintainer, once per host)
