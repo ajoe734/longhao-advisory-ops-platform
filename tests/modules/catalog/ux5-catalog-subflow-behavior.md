@@ -46,7 +46,7 @@ PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rs -p no:cacheprovider qa/test_ux_
 | `tests/modules/catalog` 第 3 段：`test_ux5_postgres_recovery.py`（DEV-9） | 0 | 27 | 0 | 0 | 0 | PostgreSQL 16.2 |
 | `tests/modules/catalog` 合計 | 0 | 343 | 14 | 0 | 0 | 三段加總 |
 | `qa/test_ux_v4_catalog.py` | 0 | 6 | 0 | 0 | 0 | 82.31s，基線 6 案全過 |
-| `validate_docs.py && check_public_repository.py` | 0 | 2 項檢查 | 0 | 0 | 0 | 文件 240 API／224 驗收／182 trace；公開庫檢查 2274 檔 |
+| `validate_docs.py && check_public_repository.py` | 0 | 2 項檢查 | 0 | 0 | 0 | 文件 240 API／224 驗收／182 trace；公開庫檢查 2318 檔 |
 
 ## 既有 DEV 至 DEV-14 與 QA 測試盤點
 
