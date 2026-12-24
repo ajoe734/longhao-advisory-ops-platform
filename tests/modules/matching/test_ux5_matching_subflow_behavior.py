@@ -428,7 +428,6 @@ def test_b_e02_a_failed_source_is_not_a_no_match_and_recovery_evaluates_again(de
     assert audits[-1].aggregate_version == recovered.json()["version"]
 
 
-@product_gap("G6", "有效的無匹配結果不能開啟釐清")
 def test_b_n01_gap_a_disputed_no_match_can_be_clarified(desk):
     first = no_match(desk)
     response = desk.command({"action": "request_clarification"})

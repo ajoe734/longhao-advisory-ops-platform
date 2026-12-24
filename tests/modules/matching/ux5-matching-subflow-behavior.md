@@ -4,6 +4,8 @@
 
 **結果：九案都有實際測試。其中兩案引用既有測試，七案由本卡新增且全數通過。對照設計另有 18 項產品缺口，其中 7 項需修改、11 項為缺，以 strict xfail 重現，不算通過。**
 
+**後續更新：G6 已由 [UX5-MATCH-DEV-20](ux5-recorded-gap-fix.md) 修正，其測試改為一般通過案例。剩餘 17 項缺口，其中 6 項需修改、11 項為缺。除另行標示 DEV-20 者外，本檔內容是 DEV-19 交審時的紀錄。**
+
 本卡只新增本檔與 [test_ux5_matching_subflow_behavior.py](test_ux5_matching_subflow_behavior.py)，沒有修改產品程式。
 
 ## 版本
@@ -22,7 +24,7 @@
 | UX5-UC-03-A-N01 | 既有 [qa/test_ux_v4_matching.py](../../../qa/test_ux_v4_matching.py)：`comparison_is_deterministic_and_member_projection_is_minimal`、`handoff_uses_fixed_prices_and_counts_confirmed_subscription_separately`、`staff_and_member_actions_commit_one_correlated_event_per_receipt` | 逐一核對五個候選的狀態與理由。會員只看到合資格組合與固定價格，選定後取得交接。每個命令留一筆稽核與一筆事件 | G1 至 G5 |
 | UX5-UC-03-A-E01 | `a_e01_a_pause_during_evaluation_keeps_the_other_model_and_voids_the_old_choice` | 評估讀取目錄後 model-a 才暫停。下一次評估改列不可訂閱，model-b 仍合資格。舊交接申辦回 409，改選 model-b 後才能申辦 | 無 |
 | UX5-UC-03-A-E02 | 既有 `comparison_is_deterministic_and_member_projection_is_minimal`，以及 [test_ux5_validity_snapshot.py](test_ux5_validity_snapshot.py) 的 `missing_profile_stays_absent_when_only_catalog_is_missing_later` | 缺資料時為待釐清且沒有候選，審查人可登記釐清。資料到齊後重新計算，原評估保留。缺 Profile 與缺目錄的理由不同 | 無 |
-| UX5-UC-03-B-N01 | `b_n01_no_match_stays_until_the_facts_change_and_a_correction_is_no_guarantee` | 三個組合各有不同的排除原因，不湊推薦。同樣事實重跑不產生新評估。第一次更正後仍無匹配，第二次才合資格。全程沒有新申辦或契約 | G6、G7、G8、G12 |
+| UX5-UC-03-B-N01 | `b_n01_no_match_stays_until_the_facts_change_and_a_correction_is_no_guarantee` | 三個組合各有不同的排除原因，不湊推薦。同樣事實重跑不產生新評估。第一次更正後仍無匹配，第二次才合資格。全程沒有新申辦或契約 | G7、G8、G12（G6 已由 DEV-20 修正） |
 | UX5-UC-03-B-E01 | `b_e01_nobody_can_force_a_match_and_only_an_approved_change_leads_to_a_new_result` | 六種其他身分都回 403，四種強制內容都回 422，資料零增加。目錄核定新版後才能重評為合資格 | G9 |
 | UX5-UC-03-B-E02 | `b_e02_a_failed_source_is_not_a_no_match_and_recovery_evaluates_again` | 來源失敗為 `needs_review / source_unavailable`，不計入分母。真正無匹配為 `no_match / no_eligible_listing`，計入分母。資料恢復後可重評為合資格 | G10、G11 |
 | UX5-UC-03-C-N01 | `c_n01_a_model_risk_change_only_affects_that_model_and_keeps_the_history` | 風險改版只改變 model-b 的結論。舊評估不變，原服務仍有效。舊交接不能申辦，新申辦引用新評估 | G13 至 G16 |
@@ -83,7 +85,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | G3 | `a_n01_gap_sales_can_read_the_available_services` | 缺 | 匹配與客戶 360 都回 403，基本資料回 200 但沒有可用服務 | A 步驟 5：業務可看合資格服務 | `http.py` `_staff` 與新的業務投影。**C** |
 | G4 | `a_n01_gap_the_reviewer_sees_the_saved_deadline` | 需修改 | 回應 15 個欄位都沒有期限 | 顯示資料期限 | 見上節。**C** |
 | G5 | `a_n01_gap_the_reviewer_sees_when_the_profile_changed` | 需修改 | 同上，沒有更新時點 | 顯示 Profile 來源時點 | 見上節。**C** |
-| G6 | `b_n01_gap_a_disputed_no_match_can_be_clarified` | 需修改 | 409 `matching_clarification_unavailable` | B 步驟 2：無匹配也要能區分誤填與真不合適 | `service.py` `staff_command` 的 `has_exception` |
+| G6 | `b_n01_gap_a_disputed_no_match_can_be_clarified` | **已由 DEV-20 修正** | 修正前 409 `matching_clarification_unavailable`，修正後 200 | B 步驟 2：無匹配也要能區分誤填與真不合適 | `service.py` `staff_command`。畫面按鈕仍停用，見 [DEV-20 說明](ux5-recorded-gap-fix.md#未完成與接回) |
 | G7 | `b_n01_gap_the_reviewer_can_confirm_that_nothing_is_suitable` | 缺 | 422 `matching_invalid_action` | B 步驟 3：確認無方案並保存理由 | `http.py`、`service.py` 新命令與事件。**C** |
 | G8 | `b_n01_gap_the_open_website_correction_is_shown` | 缺 | 更正要求已受理，評估回應沒有該案 | S03.2：顯示哪個更正案阻塞 | `domain.py` `MatchingInputs`、M01 讀取。**C** |
 | G9 | `b_e01_gap_a_rule_review_can_be_proposed_without_changing_the_result` | 缺 | 422 `matching_invalid_action` | B 例外 1：可提規則檢討，不改客戶結論 | 同 G7。**C** |
@@ -122,12 +124,14 @@ Python 3.12.3、pytest 9.2.0。Python 命令都先設 `PYTHONPATH=.:apps/api/src
 | `node --test tests/modules/matching/*.test.mjs` | 0 | 165 通過、0 略過 |
 | `qa/test_ux_v4_matching.py` | 0 | 8 通過、0 略過 |
 
+DEV-20 修正 G6 後，第一列改為 8 通過、17 xfail、0 略過，退出碼仍為 0。其餘各列的重跑結果見 [DEV-20 說明](ux5-recorded-gap-fix.md#實跑結果)。
+
 模組測試在本機逐檔執行，因為單次執行超過十分鐘的前景上限。略過的 12 例是既有的 PostgreSQL 多連線案例，只在 hosted CI 執行，其中沒有本卡的案例。單次完整執行與這 12 例以同版 CI 為準。
 
 ## 未驗證與接回
 
 - 畫面操作只引用既有 Node 測試，本卡沒有新增瀏覽器驗證。
 - 過時訊號不補發屬 UC-08，終止契約不復活屬 UC-04，本卡沒有驗證。後者已有 [test_ux5_subflow_behavior.py](../ux5_subscription/test_ux5_subflow_behavior.py) 的 `uc04_c_e02_terminated_contract_before_recovery_blocks_reactivation_and_requires_new_application`。
-- 缺口表接回 UX5-MATCH：G4、G5、G10 至 G12 屬 W02，G6 至 G9 屬 W03，G13 至 G18 屬 W04。G1 至 G3 屬 UC-03-A 的條件、排序與業務檢視，沒有直接對應的 W 項，請 Supervisor 指定。
+- 缺口表接回 UX5-MATCH：G4、G5、G10 至 G12 屬 W02，G6 至 G9 屬 W03（G6 經 DEV-20 修正後只剩畫面按鈕），G13 至 G18 屬 W04。G1 至 G3 屬 UC-03-A 的條件、排序與業務檢視，沒有直接對應的 W 項，請 Supervisor 指定。
 - G15、G16 會改變契約權益，修正前須與 M02 負責人協調。
 - 母卡的 UX5-FOUNDATION 相依、桌面驗收與兩項驗收紀錄都保留。
