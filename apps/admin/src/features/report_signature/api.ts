@@ -1,4 +1,4 @@
-import type { ApiProblem, AdvisoryReport, Page, ReportVersion, ReviewDecision, SignatureSession, SignatureRevocation } from "./types";
+import type { ApiProblem, AdvisoryReport, Page, ReportVersion, SigningPreview, ReviewDecision, SignatureSession, SignatureRevocation } from "./types";
 import type { Summary } from "../recovery/api";
 import { recoverSignatureRequest, requestSignature } from "./signatureRequestRecovery";
 export { SignatureRequestUnknown } from "./signatureRequestRecovery";
@@ -21,11 +21,21 @@ export interface M07Api {
   getReport(reportId: string): Promise<Versioned<AdvisoryReport>>;
   listReportVersions(reportId: string, params?: { cursor?: string; limit?: number }): Promise<Page<ReportVersion>>;
   getReportVersion(reportVersionId: string): Promise<Versioned<ReportVersion>>;
+  previewSigning(reviewed: Versioned<ReportVersion>, actorId: string, credentialId: string): Promise<Versioned<SigningPreview>>;
   recordReview(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReviewDecision>>;
   freezeReportVersion(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReportVersion>>;
   requestSignature(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureSession>>;
   recoverSignatureRequest(reportVersionId: string, requestId?: string): Promise<Summary | null>;
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureRevocation>>;
+}
+
+function signingEvidence(row: Omit<SigningPreview, "qualification">): string {
+  return JSON.stringify([
+    row.tenant_id, row.actor_id, row.credential_id, row.report_id, row.report_version_id, row.version,
+    row.version_number, row.report_content_sha256, row.bundle_manifest_sha256, row.recommendation_version_ids,
+    row.channels.map(c => [c.channel, c.body_sha256, c.recommendation_version_ids]),
+    row.audience_policy_sha256, row.required_review_ids,
+  ]);
 }
 
 export class FetchM07Api implements M07Api {
@@ -40,6 +50,28 @@ export class FetchM07Api implements M07Api {
     return this.query<Page<ReportVersion>>(`/reports/${encodeURIComponent(reportId)}/versions`, params);
   }
   getReportVersion(reportVersionId: string) { return this.versioned<ReportVersion>(`/report-versions/${encodeURIComponent(reportVersionId)}`); }
+  async previewSigning(reviewed: Versioned<ReportVersion>, actorId: string, credentialId: string): Promise<Versioned<SigningPreview>> {
+    const { etag, value: version } = reviewed;
+    const mismatch = "簽署資料不一致，請重新核對身分與報告版本。";
+    if (!/^"[1-9]\d*"$/.test(etag) || etag !== `"${version.version}"`) throw new Error(mismatch);
+    const snapshot = JSON.stringify(reviewed);
+    const expected = signingEvidence({
+      ...version, report_version_id: version.id, actor_id: actorId, credential_id: credentialId,
+      channels: version.channel_texts, audience_policy_sha256: version.audience_policy.audience_policy_sha256,
+    });
+    const path = `/report-versions/${encodeURIComponent(version.id)}/signing-preview`;
+    const response = await this.fetcher(this.baseUrl + path, {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json", "If-Match": etag },
+      body: JSON.stringify({ credential_id: credentialId }),
+    });
+    const value = await this.read<SigningPreview>(response);
+    if (response.headers.get("ETag") !== etag || JSON.stringify(reviewed) !== snapshot ||
+        !["valid", "invalid", "unknown"].includes(value.qualification) || signingEvidence(value) !== expected) {
+      throw new Error(mismatch);
+    }
+    return { value, etag, replayed: false };
+  }
   recordReview(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<ReviewDecision>("POST", `/report-versions/${encodeURIComponent(reportVersionId)}/reviews`, body, key, etag);
   }

@@ -111,4 +111,13 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
             request, REPORT_ADOPTION, contract_id, AdoptionRequest, decision_id=str(require_uuid(decision_id, "decision_id")),
         )
 
+    @router.get("/{contract_id}/decisions/{decision_id}/execution-outcome", operation_id="get_member_portfolio_execution_outcome")
+    def get_execution_outcome(request: Request, contract_id: str, decision_id: str):
+        # The service purpose is never taken from the request; a screen-level
+        # client has no way to escalate this read to "internal_business_analysis".
+        principal = principal_for(request)
+        return service.execution_outcome_view(
+            principal, require_uuid(contract_id, "contract_id"), require_uuid(decision_id, "decision_id"),
+        )
+
     return router

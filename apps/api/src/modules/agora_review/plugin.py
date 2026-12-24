@@ -1,12 +1,12 @@
 """``longhao_platform.app.PlatformRuntime.discover_modules()`` registration hook.
 
-Wires this module's InMemory repository and its own fake/synthetic adapters
-(the same composition used by tests/modules/agora_review). The service's own
-environment guard rejects fake ports outside local/development/test, so in
-production module discovery reports M06 as broken instead of silently
-serving through synthetic adapters.
+Only the explicit synthetic mode of development and test wires this module's
+InMemory repository and its fake adapters. Every other configuration goes
+through ``composition.register_configured``, which needs a trusted
+``runtime.agora_review_host``; without one module discovery reports M06 as
+broken and none of its routes are served.
 
-With synthetic providers the module also joins the development
+In synthetic mode the module also joins the development
 ``SyntheticWorld``: its consumer receives the events it subscribes to, its fake
 evidence store learns every registered synthetic asset, and its fakes are
 exposed to the world's cross-module projections.
@@ -65,14 +65,26 @@ def _context_resolver(runtime: Any):
 
 
 def register(runtime: Any) -> None:
-    env = runtime.config.environment
+    config = runtime.config
+    if config.synthetic_providers is not True or config.environment not in {"development", "test"}:
+        # The PostgreSQL driver is only needed here.
+        from .composition import register_configured
+
+        register_configured(runtime)
+    elif getattr(runtime, "agora_review_host", None) is not None:
+        raise RuntimeError("M06 synthetic mode does not accept a configured host")
+    else:
+        _register_synthetic(runtime)
+
+
+def _register_synthetic(runtime: Any) -> None:
     repository = InMemoryRepository()
     servant = FakeServant()
     diff = FakeArtifactDiff()
     service = AgoraReviewService(
         repository, servant, diff,
         StaticWebhookSecretStore({_SYNTHETIC_WEBHOOK_KEY_ID: _SYNTHETIC_WEBHOOK_SECRET}),
-        environment=env,
+        environment=runtime.config.environment,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 

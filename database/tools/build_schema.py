@@ -612,6 +612,153 @@ def apply_aml_catalog(tables):
                 t["constraints"].append(render(part))
 
 
+def apply_compliance_catalog(tables):
+    """UC-18 uses aggregate versions instead of a row id."""
+
+    descriptions = {
+        "tenant_id": "組織隔離鍵",
+        "aggregate_type": "素材或制度看板",
+        "aggregate_id": "素材識別碼，制度看板使用租戶識別碼",
+        "version": "內部聚合版號，制度看板公開版號再加一",
+        "ordinal": "資料庫產生的排序值，素材清單依首版排序，允許跳號",
+        "state": "當版領域狀態與歷史，含操作人及素材證據",
+        "projection": "僅原回應中額外的投影欄位，不能授予目前權限",
+        "receipt_id": "同租戶原命令收據，含正規化請求指紋",
+        "audit_id": "同租戶成功稽核紀錄",
+        "event_id": "同租戶 outbox 事件識別碼",
+    }
+    append_m14_tables(tables, "0006_compliance.sql",
+                      {"command_revision": "素材及制度命令的逐版狀態、原回應與提交證據"},
+                      descriptions, personal={"state", "projection"})
+
+
+def apply_payables_catalog(tables):
+    """M14 / UX5-LEDGER W03, W05. Canonical payable id supplied by the application."""
+    from pglast import ast, parse_sql
+    from pglast.stream import RawStream
+
+    purposes = {
+        "payable": "供應商請款原件、CAS 版本與目前狀態",
+        "payable_history": "請款逐版不可變證據，含送核與核准歷史",
+    }
+    descriptions = {
+        "tenant_id": "組織隔離鍵", "id": "請款識別碼，租戶內唯一",
+        "voucher_id": "原憑證識別碼，租戶內唯一", "supplier_id": "供應商識別碼",
+        "created_by": "原建立人", "purpose": "請款用途說明",
+        "simulation_only": "固定 true，無出款效力", "payment_status": "固定 not_initiated，未啟動出款",
+        "version": "請款逐版序號；payable.version 為目前版，history 固定對應各次送出的版本",
+        "created_at": "建立時間", "updated_at": "最近更新時間",
+        "payable_id": "所屬請款", "recorded_at": "本版寫入時間",
+        "status": "版本狀態：draft / verified / submitted / approved",
+        "voucher": "送出當版的完整原憑證快照", "acceptance": "送出當版的驗收快照，draft 為 null",
+        "policy": "送核／核准當版鎖定的試算政策快照，draft／verified 為 null",
+        "submitted_by": "送核人，須為原建立人", "approved_by": "核准人，須與建立人及送核人皆異人",
+        "voucher_version": "voucher 內的來源版本", "supplier_version": "voucher 內的供應商版本",
+        "acceptance_id": "acceptance 內的驗收識別碼", "acceptance_version": "acceptance 內的驗收版本",
+        "currency": "voucher 總額幣別", "gross_amount": "voucher 總額",
+        "untaxed_amount": "voucher 未稅額", "tax_amount": "voucher 稅額",
+    }
+    append_m14_tables(tables, "0009_payables.sql", purposes, descriptions, personal=set(), mutable={"payable"})
+    index = {t["name"]: t for t in tables}
+    for entry in parse_sql((ROOT / "migrations/0009_payables.sql").read_text()):
+        stmt = entry.stmt
+        if isinstance(stmt, ast.AlterTableStmt) and stmt.relation.relname == "payable":
+            index["finance.payable"]["constraints"].extend(
+                RawStream()(cmd.def_) for cmd in stmt.cmds if cmd.def_)
+
+
+def apply_audit_catalog(tables):
+    purposes = {
+        "plan": "稽核計畫、指派及目前命令版本",
+        "scope": "計畫核定範圍的來源主體",
+        "sample": "各次擷取的原始證據版本與摘要",
+        "record": "核定、封包、底稿、缺失、改善、獨立複查與報告的逐筆證據",
+        "population": "首次擷取時凍結的母體宣告、完整清單及選樣政策",
+        "selection": "該版全部選中來源的排名與事件版本",
+        "sample_capture": "原件與選樣的對應、擷取順序與當時版本",
+        "sample_lock": "封包鎖定版本與同版母體及末件的關聯",
+    }
+    descriptions = {
+        "tenant_id": "組織隔離鍵", "id": "計畫、樣本或紀錄識別碼", "version": "計畫命令版本",
+        "plan_id": "所屬稽核計畫", "plan_kind": "年度或專案稽核", "status": "計畫狀態",
+        "lead_id": "主查人員", "reviewer_id": "獨立複查人員", "period_start": "查核起日（含）",
+        "period_end": "查核迄日（不含）", "scope_sha256": "核定期間及有序範圍摘要",
+        "created_at": "建立時間", "updated_at": "最後命令時間", "source_type": "來源聚合類型",
+        "subject_id": "來源主體識別碼", "source_event_id": "原事件識別碼", "source_sha256": "原件快照摘要",
+        "snapshot_asset_id": "原件快照物件版本", "collector_id": "擷取人員", "collected_at": "擷取時間",
+        "collection_minutes": "擷取工時（分鐘）", "kind": "稽核紀錄類型", "parent_record_id": "同計畫上層紀錄",
+        "actor_id": "執行人員", "document_asset_id": "文件物件版本", "document_sha256": "文件摘要",
+        "recorded_at": "紀錄時間", "selection_version": "首次擷取的計畫版本", "approval_record_id": "核定紀錄",
+        "as_of": "母體核定時點", "scope_json": "核定範圍與期間的有序摘要輸入", "source_version": "母體來源版本",
+        "complete": "來源完整性聲明", "outcomes": "來源結果全集", "population_count": "授權母體筆數",
+        "denied_count": "拒絕筆數", "failed_count": "失敗筆數", "success_count": "成功筆數",
+        "manifest_asset_id": "母體清單物件版本", "manifest_sha256": "母體清單摘要", "population_sha256": "母體宣告摘要",
+        "method": "排名方法", "seed": "核定選樣種子", "sample_size": "核定樣本數", "selection_rank": "選樣排名",
+        "event_version": "選中事件版本", "capture_position": "擷取順序", "capture_version": "取得原件的計畫版本",
+        "sample_id": "同計畫樣本", "selection_reason": "選樣理由", "lock_version": "封包鎖定時的計畫版本",
+        "seal_record_id": "封包紀錄", "locked_by": "鎖定人員", "locked_at": "鎖定時間", "pack_sha256": "完整封包摘要",
+    }
+    append_m14_tables(tables, "0007_audit.sql", purposes, descriptions,
+                      personal={"selection_reason"}, mutable={"plan"})
+
+
+def apply_governance_catalog(tables):
+    descriptions = {
+        "tenant_id": "組織隔離鍵", "aggregate_type": "資安事件、個資請求或供應商案件",
+        "aggregate_id": "原案件識別碼", "version": "成功命令的案件版本，從一開始",
+        "state": "當版案件完整狀態，含受限原件參照及處理歷史",
+        "response": "原命令回應，重播仍須重新授權",
+        "receipt_id": "同租戶原鍵及請求指紋所在的命令回執",
+        "audit_id": "同租戶成功稽核紀錄", "event_id": "同租戶 outbox 事件識別碼",
+        "created_at": "資料庫記錄的新增時間",
+    }
+    append_m14_tables(tables, "0010_recovery_governance.sql",
+                      {"governance_revision": "UC-21 治理案件逐版狀態、原回應與提交證據"},
+                      descriptions, personal={"state"})
+
+
+def append_m14_tables(tables, migration, purposes, descriptions, *, personal, mutable=()):
+    """Read the numbered SQL directly so indexes and constraints stay with their table."""
+    from pglast import ast, parse_sql
+    from pglast.stream import RawStream
+
+    statements = [entry.stmt for entry in parse_sql((ROOT / "migrations" / migration).read_text())]
+    for table in statements:
+        if not isinstance(table, ast.CreateStmt):
+            continue
+        schema, name = table.relation.schemaname, table.relation.relname
+        indexes = [RawStream()(s) for s in statements if isinstance(s, ast.IndexStmt)
+                   and (s.relation.schemaname, s.relation.relname) == (schema, name)]
+        t = dict(name=f"{schema}.{name}", module="M14", purpose=purposes[name],
+                 retention="audit", immutable=name not in mutable, columns=[], checks=[], uniques=[],
+                 constraints=[], indexes=indexes)
+        for part in table.tableElts:
+            if isinstance(part, ast.ColumnDef):
+                rules = [RawStream()(rule) for rule in part.constraints or ()]
+                t["checks"].extend(rule for rule in rules if rule.startswith("CHECK "))
+                desc = descriptions[part.colname]
+                identity = "GENERATED ALWAYS AS IDENTITY" in rules
+                generated = next((rule for rule in rules if rule.startswith("GENERATED ALWAYS AS (")), None)
+                if identity:
+                    desc += "（GENERATED ALWAYS AS IDENTITY）"
+                elif generated:
+                    desc += f"（{generated}）"
+                col = c(part.colname, RawStream()(part.typeName), desc, identity or "NOT NULL" in rules,
+                        default=next((r[8:] for r in rules if r.startswith("DEFAULT ")), None),
+                        classification="personal" if part.colname in personal else "internal")
+                for rule in part.constraints or ():
+                    if rule.contype.name == "CONSTR_FOREIGN":
+                        col["references"] = f"{rule.pktable.schemaname}.{rule.pktable.relname}"
+                t["columns"].append(col)
+            elif part.contype.name == "CONSTR_UNIQUE":
+                t["uniques"].append([key.sval for key in part.keys[1:]])
+            elif part.contype.name == "CONSTR_CHECK":
+                t["checks"].append(RawStream()(part))
+            else:
+                t["constraints"].append(RawStream()(part))
+        tables.append(t)
+
+
 def generate():
     from copy import deepcopy
     schemas = list(dict.fromkeys(t["name"].split(".")[0] for t in TABLES))
@@ -674,8 +821,12 @@ END $$;
         raise RuntimeError("Frozen 0002_isolation_indexes differs from baseline")
     tables = deepcopy(TABLES)
     apply_aml_catalog(tables)
-    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.1.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
-    md=["# 資料字典\n\n版本 1.1.0。由 `tools/build_schema.py` 生成，包含 0001–0005，受限缺件見 `aml.history_gap`。\n\n"
+    apply_compliance_catalog(tables)
+    apply_audit_catalog(tables)
+    apply_payables_catalog(tables)
+    apply_governance_catalog(tables)
+    (ROOT/"catalog.json").write_text(json.dumps(dict(schema_version="1.5.0",dialect="PostgreSQL 16+",tables=tables),ensure_ascii=False,indent=2)+"\n")
+    md=["# 資料字典\n\n版本 1.5.0。由 `tools/build_schema.py` 生成，包含 0001–0007、0009–0010。0008 的 `kyc.m03_state_revision` 已有正式 migration，尚未列入字典。受限缺件見 `aml.history_gap`。\n\n"
         "除另列 PRIMARY KEY 外，業務表的 PK 為 `(tenant_id, id)`；跨表 FK 也包含 `tenant_id`。`required=false` 的欄位可為 null；金額需使用 Decimal，API 以十進位字串傳遞。時間儲存 UTC，台灣營運日期轉換在服務層明確執行。\n\n"
         "保存類型是 `core.retention_policy.policy_code` 的分類，不是自動套用的天數。政策未核准／起算事件未發生／legal hold 未解除時禁止刪除。\n\n"]
     for t in tables:

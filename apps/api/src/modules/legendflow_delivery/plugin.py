@@ -1,11 +1,11 @@
-"""``longhao_platform.app.PlatformRuntime.discover_modules()`` registration hook.
+"""M09 discovery for a configured host or an explicit SyntheticWorld.
 
-Wires this module's own fake/synthetic adapters when the platform is running
-with synthetic providers (local/development/test). There is no real
-LINE/SMS/email/entitlement/publication adapter yet, so in production
-``LegendflowDeliveryService``'s own guard raises and module discovery
-correctly reports M09 as broken (``MODULE_REGISTRATION_FAILED``) rather than
-silently serving member data through synthetic channel/entitlement ports.
+``runtime.m09_host`` and ``runtime.m09_context_resolver`` supply PostgreSQL,
+trusted ports and member bindings before discovery (see ``composition``). The
+in-memory repository and fake ports exist only behind explicit synthetic
+providers in test/development. Every other combination, including a host that
+carries any synthetic part, raises before a router is published. There is no
+fallback between the two modes.
 """
 from __future__ import annotations
 
@@ -43,8 +43,8 @@ from .service import LegendflowDeliveryService
 
 MODULE_ID = "M09"
 
-#: placeholder key for the synthetic webhook adapter only; never used once a
-#: real IntegrationKeyPort/secret store is wired in.
+#: public placeholder for the synthetic runtime only; a configured host that
+#: supplies it is refused.
 _SYNTHETIC_HMAC_KEY = b"m09-synthetic-platform-hmac-key-32-bytes-min!!"
 
 
@@ -321,7 +321,41 @@ class SyntheticReportEligibility:
         return modules["M02"].repository.read(current)
 
 
+def _refuse_synthetic_parts(runtime: Any) -> None:
+    """Reject what the required ports' ``is_fake`` checks in ``composition`` cannot see."""
+    from longhao_platform.app import SyntheticAuthenticator
+
+    from .composition import M09Host, require_trusted
+
+    if any(isinstance(getattr(runtime, name, None), SyntheticAuthenticator)
+           for name in ("authenticator", "base_authenticator")):
+        raise RuntimeError("M09 host requires a verified authenticator")
+    host = getattr(runtime, "m09_host", None)
+    if type(host) is not M09Host:
+        return  # register_configured rejects it
+    # HMAC pads short keys with zero bytes, so a zero-padded copy is the same key.
+    if isinstance(host.hmac_key, bytes) and host.hmac_key.rstrip(b"\0") == _SYNTHETIC_HMAC_KEY:
+        raise RuntimeError("M09 host requires its own HMAC key")
+    if host.publisher is not None:
+        require_trusted(host.publisher, "publish", "lookup")
+
+
 def register(runtime: Any) -> None:
+    synthetic = (
+        getattr(runtime.config, "environment", None) in {"test", "development"}
+        and getattr(runtime.config, "synthetic_providers", None) is True
+        and getattr(runtime, "m09_host", None) is None
+        and getattr(runtime, "m09_context_resolver", None) is None
+    )
+    if not synthetic:
+        from . import composition
+
+        _refuse_synthetic_parts(runtime)
+        composition.register_configured(runtime)
+        return
+
+    if any(MODULE_ID in getattr(router, "tags", ()) for router in runtime.routers):
+        raise RuntimeError("M09 router already registered")
     repository = InMemoryRepository()
     world = world_for(runtime)
     eligibility = SyntheticReportEligibility(world) if world else None

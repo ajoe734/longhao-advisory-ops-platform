@@ -1,8 +1,9 @@
 import { useCandidateDecisions } from "../screens/candidateDecisions";
 import { INBOX_PATH } from "../features/decision/view";
 import { ActionBar, StatePanel } from "./states";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { navigate, type DevIdentity } from "./runtime";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AssignmentNotice, AssignmentPanel, useAssignments, type WorkAssignment } from "./assignment";
+import { navigate, taipeiTime as dueAt, type DevIdentity } from "./runtime";
 
 export interface WorkspaceLink {
   key: string;
@@ -34,6 +35,7 @@ export interface WorkItem {
   sent_at?: string | null;
   last_query_at?: string | null;
   safe_recovery: string | null;
+  assignment?: WorkAssignment;
 }
 
 interface WorklistResponse {
@@ -158,13 +160,6 @@ function statusLabel(status: WorkItem["status"]): string {
   }[status];
 }
 
-function dueAt(value: string | null): string {
-  if (!value || !Number.isFinite(Date.parse(value))) return "未設定期限";
-  return new Intl.DateTimeFormat("zh-TW", {
-    dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Taipei",
-  }).format(new Date(value)) + "（臺北）";
-}
-
 async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promise<WorklistResponse> {
   const response = await fetcher("/api/v1/work-items", { headers: { Accept: "application/json" }, signal });
   const body = await response.json().catch(() => null) as (WorklistResponse & { code?: string; correlation_id?: string }) | null;
@@ -175,7 +170,8 @@ async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promis
       item.workspace, item.work_type, item.open_path].every(field => typeof field === "string") ||
     !item.open_path.startsWith("/") || !Object.hasOwn(priority, item.priority) || typeof statusLabel(item.status) !== "string" ||
     [item.review_case_id, item.safe_recovery, item.correlation_reference, item.due_at, item.sent_at, item.last_query_at]
-      .some(value => value != null && typeof value !== "string"))) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
+      .some(value => value != null && typeof value !== "string") ||
+    (item.assignment != null && (typeof item.assignment.condition !== "string" || !Array.isArray(item.assignment.offers))))) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
   return body;
 }
 
@@ -233,8 +229,9 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     trackedRowId.current = null;
     document.querySelector<HTMLElement>('.workbench [data-state="empty"] button')?.focus({ preventScroll: true });
   };
-  const reload = () => setRequest(value => value + 1);
+  const reload = useCallback(() => setRequest(value => value + 1), []);
   const { decisions } = useCandidateDecisions(reload);
+  const { session: assignments, entries: assigned } = useAssignments(fetcher, reload);
 
   useLayoutEffect(() => {
     if (!identity) return;
@@ -354,9 +351,13 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     if (filter === "overdue") return item.status !== "completed" && item.due_at && Date.parse(item.due_at) < Date.now();
     return filter === "all" || item.status === filter;
   };
-  if (state.kind === "failed") return <StatePanel kind="failed" reference={state.reference} retry={reload}
+  // A command stays recoverable when its item is filtered out, gone or the list cannot load.
+  const assignmentNotices = (shown?: WorkItem) => [...assigned.values()]
+    .filter(entry => !shown?.assignment || entry.item.work_item_id !== shown.work_item_id)
+    .map(entry => <AssignmentNotice key={entry.item.work_item_id} session={assignments} entry={entry} />);
+  if (state.kind === "failed") return <>{assigned.size > 0 && <div className="workbench">{assignmentNotices()}</div>}<StatePanel kind="failed" reference={state.reference} retry={reload}
     previous={snapshot && { at: dueAt(snapshot.at), content: <ul>{snapshot.items.filter(matching).map(item =>
-      <li key={item.work_item_id}>{item.title}・{item.assignee}・{statusLabel(item.status)}</li>)}</ul> }} />;
+      <li key={item.work_item_id}>{item.title}・{item.assignee}・{statusLabel(item.status)}</li>)}</ul> }} /></>;
 
   const refreshing = state.refreshing ?? false;
   const visible = state.value.items.filter(matching);
@@ -391,6 +392,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
           }}>{conflict ? "開啟原件比較" : "查詢原件"}</button>
         </p>;
       })}
+      {assignmentNotices(current)}
       {!current ? <StatePanel kind="empty" scope={filters[filter] + (query ? "・" + query : "")}
         updated={updated} clear={() => update("all", "source", "")} /> :
         <div className="work-layout" aria-busy={refreshing} aria-disabled={refreshing}
@@ -418,14 +420,16 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
           </div>
           <WorkDetails key={current.work_item_id} item={current}
             related={current.review_case_id ? openAction(current, current.status === "ready_for_decision") : undefined}
-            open={openAction(current)} summary={state.value.team_summary} />
+            open={openAction(current)} summary={state.value.team_summary}
+            assignment={<AssignmentPanel item={current} identity={identity} fetcher={fetcher} session={assignments}
+              entry={assigned.get(current.work_item_id)} revision={snapshot?.at} />} />
         </div>}
     </section>
   );
 }
 
-function WorkDetails({ item, open, related, summary }: {
-  item: WorkItem; open?: () => void; related?: () => void; summary?: WorklistResponse["team_summary"];
+function WorkDetails({ item, open, related, summary, assignment }: {
+  item: WorkItem; assignment: ReactNode; open?: () => void; related?: () => void; summary?: WorklistResponse["team_summary"];
 }) {
   const other = item.status !== "completed" && item.assigned_to_other;
   const request = {
@@ -451,6 +455,7 @@ function WorkDetails({ item, open, related, summary }: {
       <p>期限：{dueAt(item.due_at)}</p><p>下一步：{item.next_step}</p>
       {item.status === "waiting_external" && <StatePanel kind="pending" {...request} next="等待外部回覆或查詢原筆" />}
       {item.status === "unknown_external_result" && <StatePanel kind="unknown" {...request} guidance={item.safe_recovery ?? "請洽授權人員"} />}
+      {assignment}
     </section>
     <aside className="panel work-context" tabIndex={0}>{context}</aside>
     <details className="work-drawer" onKeyDown={event => {

@@ -6,7 +6,7 @@
 
 - 在指定隔離工作樹 `codex/ux5-audit-dev-8` 執行 `git fetch origin`，起始 HEAD 和 origin/dev 都是 `86b7a03a2329a5d78ea712f8d2390edb2cc645be`。當時沒有同名遠端分支、PR 或候選。七次 `git merge-base --is-ancestor <sha> HEAD` 均退出 0，涵蓋 #139 `012205c`、#152 `04d3207`、#167 `7c449ec`、#172 `81accdd`、#180 `2a82cde`、#198 `8895206`、#202 `1a76a03`。後續 origin/dev 到 `98a64a7676b30d3fe9a7259120842bde938b1b74`，#229 只改復原模組及提案。核對遠端分支、PR、工作流和本卡狀態後保留已推送歷史。
 - 正式入口 `GET /api/v1/audit/plans/{plan_id}/samples/{sample_id}/evidence`。前端 `Plan.tsx::SampleEvidence` 重讀時先清空上次結果。本卡涵蓋 [http.py](../../../apps/api/src/modules/audit/http.py)、[service.py](../../../apps/api/src/modules/audit/service.py)、[evidence.py](../../../apps/api/src/modules/audit/evidence.py)、[專測](test_ux5_snapshot_access.py)、[鎖樣回歸](test_ux5_population_lock.py)、[報告流程](../../../qa/test_ux_v4_audit.py) 與本文件。
-- `read_audit_sample_evidence` 沿用 staffBearer、internal_auditor、tenant_and_scope 及 `AuditSourceSnapshot`，維持計畫摘要投影。僅讀取當次計畫聚合和現有 M14 `list_audit_events`。未新增授權端點、直接查詢他模組資料庫、改 UI、生成契約、事件、政策或 migration。既有 `internal_audit.sample` SQL 仍是提案，這次使用合成身分、記憶體儲存與行程內 TestClient。無正式外部供應商、PG 或瀏覽器驗收。
+- `read_audit_sample_evidence` 沿用 staffBearer、internal_auditor、tenant_and_scope 及 `AuditSourceSnapshot`，維持計畫摘要投影。僅讀取當次計畫聚合和現有 M14 `list_audit_events`。未新增授權端點、直接查詢他模組資料庫、改 UI、生成契約、事件、政策或 migration。當時的 `internal_audit.sample` 提案後納入 [0007](../../../database/migrations/0007_audit.sql)。這次使用合成身分、記憶體儲存與行程內 TestClient。無正式外部供應商、PG 或瀏覽器驗收。
 
 ## 逐項證據
 

@@ -59,7 +59,6 @@ def recording_ports(calls: list[str], *, focus_mode: str) -> SupervisorTickPorts
         prune_unmatched_provider_pauses=record("prune_provider_pauses", False),
         prune_failure_streaks=record("prune_failure_streaks", False),
         refresh_chair_review_state=record("refresh_chair", False),
-        reconcile_optional_automation=record("reconcile_optional", False),
         ensure_planning_baton_dispatch=record("planning_baton", False),
         queue_chair_review=record("queue_chair", False),
         break_full_deadlock=record("break_deadlock", False),
@@ -178,7 +177,7 @@ class ReleaseIntakeTests(unittest.TestCase):
             snapshot = deepcopy(self.state)
             calls, result = self.run_tick(mode)
             self.assertEqual(result.phases, (TickPhase.RECONCILE, TickPhase.FINALIZE))
-            for action in ("scan", "planning_baton", "reconcile_optional", "queue_chair",
+            for action in ("scan", "planning_baton", "queue_chair",
                            "break_deadlock", "dispatch_ready", "process_queue"):
                 self.assertNotIn(action, calls)
             for action in ("poll_workers", "prune_approvals", "expire_pauses", "refresh_chair",
@@ -214,7 +213,7 @@ class ReleaseIntakeTests(unittest.TestCase):
     def test_expiry_is_automatic_even_without_a_controller(self) -> None:
         self.assertNotIn("dispatch_ready", self.run_tick(at=29)[0])
         calls, _ = self.run_tick(at=30)
-        for action in ("scan", "reconcile_optional", "dispatch_ready", "process_queue"):
+        for action in ("scan", "dispatch_ready", "process_queue"):
             self.assertIn(action, calls)
         self.assertIn("planning_baton", self.run_tick("planning", at=31)[0])
 

@@ -6,6 +6,9 @@ import os
 import sys
 import shutil
 import base64
+import hashlib
+import shlex
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +17,9 @@ from control_plane.domain.lane_health import identity_fingerprint, quota_pool_ke
 from common import (
     ROOT,
     SOURCE_ROOT,
+    TOOL_ROOT,
+    atomic_write_text,
+    canonical_workspace_root,
     command_exists,
     config_path,
     load_config,
@@ -22,6 +28,7 @@ from common import (
     runtime_env_overrides,
     to_bool,
     utc_now,
+    write_activity_log,
     write_json,
 )
 from provider_credentials import (
@@ -39,6 +46,14 @@ CLAUDE_LOCAL_SETTINGS_PATH = ROOT / ".claude" / "settings.local.json"
 CLAUDE_LOCAL_EXAMPLE_PATH = ROOT / ".claude" / "settings.local.example.json"
 GEMINI_SETTINGS_PATH = Path.home() / ".gemini" / "settings.json"
 GEMINI_OAUTH_CREDS_PATH = Path.home() / ".gemini" / "oauth_creds.json"
+
+# Stamped into each Claude worker by the dispatcher that launches it, and read
+# by the hook command below. See bind_approval_release.
+APPROVAL_TOOL_ROOT_ENV = "ORCH_APPROVAL_TOOL_ROOT"
+APPROVAL_UNAVAILABLE = "unavailable"
+APPROVAL_MCP_SCRIPT = "claude_permission_prompt_mcp.py"
+APPROVAL_MCP_SERVER = "orchestrator_approval_broker"
+GATING_HOOK_EVENTS = ("PreToolUse", "PermissionRequest")
 
 
 def _workspace_settings() -> dict[str, Any]:
@@ -416,21 +431,42 @@ def _verified_claude_policy(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _verified_claude_hooks() -> dict[str, Any]:
-    # ROOT, not SOURCE_ROOT. SOURCE_ROOT is wherever this code happens to live,
-    # so a sync run from a release copy baked that release's path into the hook
-    # permanently: the live settings still name
-    # .artifacts/releases/current/... from whenever that last happened. The
-    # broker then ran from a snapshot while everything else moved on, and
-    # `current` acquired a consumer purely by accident -- which is why the two
-    # release pointers kept drifting apart with nothing to reconcile them.
+def _hook_command(event: str) -> str:
+    # The settings file is shared by every worker and outlives every release,
+    # so it must never name one. A sync run from a release copy once baked
+    # .artifacts/releases/current/... in here: the broker then ran from a
+    # snapshot, and `current` acquired a consumer by accident, which is why two
+    # release pointers kept drifting apart. Naming the canonical checkout
+    # instead cured that but tied the hook to a checkout that can lag behind.
     #
-    # The canonical checkout always exists, always matches dev, and depends on
-    # no pointer at all. Same distinction as _resolve_status_root in common.py:
-    # "where does this code live" is not "where does this repository live".
-    broker_path = ROOT / "tools" / "development-orchestrator" / "permission_broker.py"
-    command = f"python3 {broker_path} hook"
-    hook = lambda event: [{"hooks": [{"type": "command", "command": f"{command} {event}", "shell": "bash"}]}]
+    # So the command names no version at all. The dispatcher tells each worker
+    # which directory it was itself loaded from; there is no stored selector to
+    # drift, and a running worker keeps the version it started with. Without
+    # that variable the session is a person's, or belongs to a dispatcher that
+    # predates the binding and also takes its MCP from the canonical checkout.
+    script = "permission_broker.py"
+    fallback = shlex.quote(str(ROOT / "tools" / "development-orchestrator" / script))
+    bound = f"${{{APPROVAL_TOOL_ROOT_ENV}:+${APPROVAL_TOOL_ROOT_ENV}/{script}}}"
+    # Only an absolute path runs: the "unavailable" marker must not resolve to
+    # something a worker could have put in its own directory.
+    run = (
+        f'b="{bound}"; [ -n "$b" ] || b={fallback}; c=2; '
+        f'case "$b" in /*) python3 "$b" hook {event}; c=$?;; esac; '
+        '[ "$c" -eq 0 ] && exit 0; '
+    )
+    if event not in GATING_HOOK_EVENTS:
+        # Exit 2 from Stop would keep the worker from ever finishing.
+        return run + "exit 1"
+    # Claude Code blocks a tool call only on exit 2. A broker that dies on a
+    # missing import exits 1, which reads as "no objection".
+    return run + (
+        '[ -n "${ORCH_RUN_ID:-}" ] || exit "$c"; '
+        'echo "Approval broker could not run from $b; tool call denied." >&2; exit 2'
+    )
+
+
+def _verified_claude_hooks() -> dict[str, Any]:
+    hook = lambda event: [{"hooks": [{"type": "command", "command": _hook_command(event), "shell": "bash"}]}]
     return {
         "PreToolUse": hook("PreToolUse"),
         "PermissionRequest": hook("PermissionRequest"),
@@ -450,6 +486,121 @@ def _is_managed_permission_broker_hook(entry: Any) -> bool:
         and "permission_broker.py" in str(hook.get("command", ""))
         for hook in entry.get("hooks", [])
     )
+
+
+def _installed_hook_root(config: dict[str, Any]) -> tuple[Path | None, str | None]:
+    """Which directory will the installed gating hooks run from, and what is off?"""
+    settings_path = canonical_workspace_root(config) / ".claude" / "settings.local.json"
+    try:
+        hooks = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]
+        commands = [
+            [str(hook.get("command", "")) for entry in hooks.get(event) or []
+             if _is_managed_permission_broker_hook(entry) for hook in entry["hooks"]
+             if "permission_broker.py" in str(hook.get("command", ""))]
+            for event in GATING_HOOK_EVENTS
+        ]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        commands = []  # Claude Code ignores a settings file it cannot use.
+    if not any(commands):
+        return TOOL_ROOT, "hook_not_installed"
+    roots: set[Path | None] = set()
+    for command in [item for event_commands in commands for item in event_commands or [""]]:
+        if APPROVAL_TOOL_ROOT_ENV in command:
+            roots.add(TOOL_ROOT)
+            continue
+        try:
+            scripts = [Path(word) for word in shlex.split(command) if Path(word).name == "permission_broker.py"]
+        except ValueError:
+            scripts = []
+        roots.add(scripts[0].parent.resolve() if len(scripts) == 1 and scripts[0].is_absolute() else None)
+    if len(roots) != 1 or None in roots:
+        return None, "hook_version_undetermined"
+    root = roots.pop()
+    return root, None if root == TOOL_ROOT else "hook_pinned_to_other_version"
+
+
+def _approval_runtime_loads(root: Path) -> bool:
+    # --help imports the bridge, the broker and everything they need, so this
+    # cannot fall behind the way a list of file names would.
+    try:
+        return run_command(["python3", str(root / APPROVAL_MCP_SCRIPT), "--help"], timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _bound_mcp_config(config: dict[str, Any], root: Path) -> str | None:
+    """Copy the configured MCP file with the approval bridge taken from `root`.
+
+    The copy is named after its content and never rewritten with anything else,
+    so a later release cannot change what a running worker was started with.
+    """
+    source = config_path(config, "claude_mcp_config")
+    try:
+        payload = json.loads(source.read_text(encoding="utf-8"))
+        server = payload["mcpServers"][APPROVAL_MCP_SERVER]
+        server["args"] = [
+            str(root / APPROVAL_MCP_SCRIPT) if Path(str(arg)).name == APPROVAL_MCP_SCRIPT else arg
+            for arg in server["args"]
+        ]
+    except (OSError, ValueError, KeyError, TypeError):
+        return str(source)  # The launcher already disables prompts for this file.
+    content = json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+    target = source.parent / "approval-mcp" / f"{digest}.json"
+    try:
+        if not target.exists() or target.read_text(encoding="utf-8") != content:
+            atomic_write_text(target, content)
+            shutil.copymode(source, target)
+    except (OSError, ValueError):
+        return None
+    return str(target)
+
+
+def bind_approval_release(
+    config: dict[str, Any],
+    *,
+    with_mcp: bool,
+    task_id: str | None = None,
+    agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Pin one new Claude process to a single version of the approval code.
+
+    TOOL_ROOT is the directory this dispatcher was loaded from, with symlinks
+    resolved at import. Moving `active` does not change it until the dispatcher
+    restarts, so it is the version actually dispatching, not the selected one.
+
+    The hook and the MCP bridge always come from the same directory. Where the
+    installed hook still names a fixed directory, the bridge follows the hook
+    and the difference is reported, because a mixed pair can queue one request
+    twice. Where no single usable version can be established, hooks that deny
+    every tool call are supplied and the bridge is withheld.
+    """
+    root, reason = _installed_hook_root(config)
+    if root is not None and not _approval_runtime_loads(root):
+        root, reason = None, "approval_runtime_unusable"
+    mcp_config = _bound_mcp_config(config, root) if with_mcp and root is not None else None
+    if with_mcp and root is not None and mcp_config is None:
+        root, reason = None, "approval_mcp_config_unwritable"
+    tool_root = str(root) if root is not None else APPROVAL_UNAVAILABLE
+    settings_args: list[str] = []
+    if root is None or reason == "hook_not_installed":
+        settings_args = ["--settings", json.dumps({"hooks": _verified_claude_hooks()})]
+    if reason:
+        warning = {
+            "type": "approval_release_mismatch",
+            "provider": "claude",
+            "task_id": task_id,
+            "agent_id": agent_id,
+            "message": f"Approval code for this worker: {tool_root} ({reason}); dispatcher runs {TOOL_ROOT}",
+            "reason": reason,
+            "approval_tool_root": tool_root,
+            "dispatcher_tool_root": str(TOOL_ROOT),
+        }
+        try:
+            write_activity_log(config, warning)
+        except (OSError, KeyError):
+            sys.stderr.write(json.dumps(warning, ensure_ascii=False) + "\n")
+    return {"tool_root": tool_root, "reason": reason, "settings_args": settings_args, "mcp_config": mcp_config}
 
 
 def desired_workspace_settings(config: dict[str, Any]) -> dict[str, Any]:

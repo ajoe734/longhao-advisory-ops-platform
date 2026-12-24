@@ -1,0 +1,158 @@
+# UX5-PRICING-DEV-15　UC-13 五條子流程逐案行為驗證
+
+接回 [UX5-PRICING 工作包](../../../project/ux-v5-workpackets/UX5-PRICING.md)第 4 節與第 5 節特別驗收。原卡的狀態、候選與外部驗收不變。本卡只新增[測試](test_ux5_pricing_subflow_behavior.py)與本文。
+
+**二十案都有對應，但不能視為全部驗收通過。** 已符合 5 案，需修改 10 案，缺 5 案。產品缺口共 16 項（G1 至 G16）。
+
+建議先處理會產生錯誤結果的四項：
+
+- G2：未核准、超負荷或已暫停的方案仍可報價，客戶接受後也照樣放行。
+- G10：財會可以拿報價編號當契約編號開出應收，系統不檢查契約是否存在。
+- G12：新服務期與原契約重疊或留空窗，報價仍可核准，沒有任何提示。
+- G16：客戶拒絕後，另一位業務可以立刻對同一服務再報價。
+
+G9 是 UC-13-D 的主要斷點：UC-04 申辦無法引用已接受的報價。
+
+## 版本與執行結果
+
+- 基準 `origin/dev@2d34b694c`，含 `5859b66cba19fe01fd56313c9fc6e4ea6b935924` 與 `d3cc6302e7a9326cccc0d6665e9214d3d5bba604`。分支 `claude2/ux5-pricing-dev-15`。
+- 測試實跑版 `2ff1718959642a0a45b863762bd7f6190838c5a9`，2026-12-24 執行，其後只提交本文。候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`。
+- 環境為本 VM，使用專案 `.venv`，Python 3.12.3、pytest 9.2.0。全用合成資料與程序內 HTTP，未啟動伺服器、瀏覽器或 Compose，也未連外部服務。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+T=tests/modules/pricing/test_ux5_pricing_subflow_behavior.py
+python3 -m pytest -q -rs -p no:cacheprovider $T
+python3 -m pytest -q -rs -p no:cacheprovider tests/modules/pricing
+node --test tests/modules/pricing/*.test.mjs
+python3 -m pytest -q -rs -p no:cacheprovider qa/test_ux_v4_subscriptions.py
+# PG 16 儲存測試清單的離線檢查
+python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage
+# 引用的他模組案例
+python3 -m pytest -q -p no:cacheprovider tests/modules/ux5_subscription -k "a_n01 or d_n01 or d_e02 or gap_g9"
+python3 -m pytest -q -p no:cacheprovider tests/modules/crm -k uat_006
+python3 -m pytest -q -p no:cacheprovider tests/modules/finance_control -k uat_m14_006
+# 重現全部缺口並顯示實際輸出。單項重現時改加 -k <測試名稱>
+python3 -m pytest -q --runxfail --tb=line -p no:cacheprovider $T
+```
+
+| 命令 | 退出碼 | 通過 | xfail | 失敗 | 略過 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 本卡新增檔 | 0 | 12 | 22 | 0 | 0 |
+| `tests/modules/pricing` 的 pytest | 0 | 381 | 22 | 0 | 92 |
+| `tests/modules/pricing` 的 Node 測試 | 0 | 85 | 不適用 | 0 | 0 |
+| `qa/test_ux_v4_subscriptions.py` | 0 | 5 | 0 | 0 | 0 |
+| `covers_all_storage` | 0 | 1 | 0 | 0 | 0 |
+| 引用：UC-04 | 0 | 3 | 2 | 0 | 0 |
+| 引用：CRM | 0 | 4 | 0 | 0 | 0 |
+| 引用：M14 退款 | 0 | 2 | 0 | 0 | 0 |
+| 缺口重現（`--runxfail`） | 1 | 12 | 不適用 | 22 | 0 |
+
+略過的 92 例都在既有的兩個 PostgreSQL 測試檔，需要 hosted PostgreSQL 16，由 CI 的 `pg16-module-storage` 執行。本卡新增的案例沒有略過。
+
+通過的 12 例來自 9 個函式，22 個 xfail 來自 20 個函式。每個 xfail 都設 `strict=True` 且只接受 `AssertionError`，前置步驟失敗會丟出 `BrokenSetup`，不會被算成缺口。已逐一核對 `--runxfail` 的失敗行，22 個都停在該測試最後的缺口斷言。
+
+另以一次性的程序內補丁模擬 G2 接線，未提交。結果恰好是 G2 的五例轉為 `XPASS(strict)`，其餘 17 個 xfail 與 12 個通過都不變。其他缺口沒有做這種模擬。
+
+## 二十案對照
+
+- 測試名省略 `test_`。**新**表示本卡新增，其餘為既有測試，已核對斷言，沒有重寫。
+- `plan` 指 [test_ux5_plan_versions.py](test_ux5_plan_versions.py)，`store` 指 [test_ux5_plan_persistence.py](test_ux5_plan_persistence.py)，`value` 指 [test_ux5_value_assessment.py](test_ux5_value_assessment.py)，`authority` 指 [test_ux5_assessment_authority.py](test_ux5_assessment_authority.py)，`assess` 指 [test_ux5_assessment_http.py](test_ux5_assessment_http.py)，`command` 指 [test_ux5_quote_commands.py](test_ux5_quote_commands.py)，`http` 指 [test_ux5_quote_http.py](test_ux5_quote_http.py)，`version` 指 [test_ux5_quote_versions.py](test_ux5_quote_versions.py)。
+- `uc04` 指 [UC-04 逐案測試](../ux5_subscription/test_ux5_subflow_behavior.py)。該卡的缺口寫成「UC-04 的 G1」，與本文編號無關。
+
+### UC-13-A　方案、成本與容量
+
+方案規則與 PostgreSQL 儲存都已完成，但沒有 HTTP 或命令入口。A 的「已符合」只到規則與儲存層。
+
+| 案例 | 測試 | 結果 |
+| --- | --- | --- |
+| `UX5-UC-13-A-N01` | `plan`：`version_keeps_every_required_term_and_maps_to_the_quote_terms`、`approval_binds_the_exact_digest_and_verified_evidence`、`scheduled_then_effective_then_expired_at_exact_boundaries`、`revision_leaves_the_approved_original_for_existing_contracts`；`store`：`the_effective_version_traces_to_its_approval` | **需修改**：規則通過，缺口 G1、G2 |
+| `UX5-UC-13-A-E01` | `plan`：`e01_missing_basis_returns_to_the_same_draft_then_recalculates`、`each_undecided_term_keeps_the_draft_and_is_named`、`unapproved_expired_or_future_basis_is_a_gap` | **已符合**：停在草案並列出缺項，補齊後回原草案 |
+| `UX5-UC-13-A-E02` | `plan`：`e02_price_only_revision_does_not_claim_more_service_or_touch_old_fees` | **已符合**：只改價格時形成新版本，舊費用不變 |
+| `UX5-UC-13-A-E03` | `plan`：`e03_overload_stops_new_business_and_a_new_version_resumes_it`、`suspension_needs_authority_and_reason_and_works_without_a_reading` | **需修改**：規則通過，報價命令沒有套用，缺口 G2 |
+
+### UC-13-B　內部評估
+
+| 案例 | 測試 | 結果 |
+| --- | --- | --- |
+| `UX5-UC-13-B-N01` | **新** `b_n01_a_forecast_stays_inside_and_the_customer_sees_only_the_fixed_terms`；`value`：`higher_fixed_fee_can_reduce_expected_contribution` | **需修改**：比較與對客隔離通過，缺口 G3、G4 |
+| `UX5-UC-13-B-E01` | **新** `b_e01_a_restricted_purpose_gives_no_figures_and_approved_terms_can_still_be_quoted`；`value`：`customer_evidence_never_sets_price_or_becomes_a_score` | **需修改**：不產生分數、可用核定條件報價、合法後取得新快照均通過，缺口 G5 |
+| `UX5-UC-13-B-E02` | `authority`：`forecasts_do_not_establish_customer_returns`；`assess`：`last_decimal_digit_and_explicit_gaps_are_distinct_from_absent_source`、`version_drift_and_limited_purpose_never_expose_previous_reply`；[面板測試](ux5-value-assessment-panel.test.mjs)：`gaps, restricted use, unverified source and absent snapshot stay distinct` | **已符合**：標示來源可信度，不顯示已賺金額，新版本須重讀 |
+| `UX5-UC-13-B-E03` | **新** `b_e03_without_an_approved_policy_a_quote_is_only_a_trial_until_it_is_confirmed_again`；`command`：`policy_approval_needs_revision_and_return_preserves_history` | **已符合**：只能保存試算，不能核准、預覽或收同意，不建應收。政策核定後須產生新版本 |
+
+### UC-13-C　核定、退回與同意
+
+| 案例 | 測試 | 結果 |
+| --- | --- | --- |
+| `UX5-UC-13-C-N01` | **新** `c_n01_delivery_and_reading_are_not_consent_and_each_step_is_recorded_once`；`http`：`full_http_flow_keeps_original_contract_and_subscription_unchanged`、`only_authenticated_roles_and_originals_authorize` | **需修改**：核准、預覽、回執分列與同意通過，缺口 G6 |
+| `UX5-UC-13-C-E01` | `http`：`return_and_revision_preserve_authorized_history`；`command`：`policy_approval_needs_revision_and_return_preserves_history` | **需修改**：退回不能對客、新版本重送、原核定與理由保留均通過，缺口 G7 |
+| `UX5-UC-13-C-E02` | **新** `c_e02_consent_to_an_old_or_expired_version_opens_nothing_until_a_new_consent`（舊版、過期各一）；`command`：`cannot_rebind_used_evidence_to_revision` | **需修改**：拒絕舊同意並等待新同意通過，缺口 G8 |
+| `UX5-UC-13-C-E03` | **新** `c_e03_an_unknown_reply_waits_for_the_original_event_on_the_same_version`；`http`：`unknown_lookup_replay_and_expiry_do_not_confer_consent`；[工作台測試](ux5-fixed-quote-workbench.test.mjs)：`an unresolved receipt followed by read is still unknown, query only the original` | **已符合**：待查期間不建契約，查明後回同一版本 |
+
+### UC-13-D　成交後銜接
+
+| 案例 | 測試 | 結果 |
+| --- | --- | --- |
+| `UX5-UC-13-D-N01` | **新** `d_n01_an_accepted_quote_changes_no_contract_receivable_revenue_or_credit`；`uc04`：`uc04_a_n01_new_subscription_separates_signing_acceptance_payment_activation_and_sync` | **缺**：接受報價不改契約、應收、收入與業績，此點通過。銜接未接線，缺口 G9、G10 |
+| `UX5-UC-13-D-E01` | `uc04`：同上，付款與權益分列；`uc04_a_n01_gap_g1_*` 為既有缺口 | **缺**：報價端看不到缺哪項條件，缺口 G11 |
+| `UX5-UC-13-D-E02` | `uc04`：`uc04_d_e03_gap_g9_*` 為既有缺口，契約端同樣靜默接受 | **需修改**：缺口 G12 |
+| `UX5-UC-13-D-E03` | 只有缺口測試 | **缺**：缺口 G2 |
+
+### UC-13-E　拒絕、過期與撤回
+
+| 案例 | 測試 | 結果 |
+| --- | --- | --- |
+| `UX5-UC-13-E-N01` | **新** `e_n01_a_refused_or_expired_offer_closes_and_the_member_keeps_the_original_service`（拒絕、過期各一）；`version`：`quote_outcomes_leave_active_contract_entitlements_and_original_checkout_intact` | **需修改**：提案結束且原契約與權益有效，此點通過。缺口 G13、G14、G15 |
+| `UX5-UC-13-E-E01` | **新** `e_e01_a_withdrawn_approval_stops_the_offer_and_new_terms_need_a_new_consent`（未送、已送達各一） | **需修改**：人工撤回、新版本重新同意、舊回執不變均通過。容量不足不會自動停止，缺口 G2 |
+| `UX5-UC-13-E-E02` | `uc04`：`uc04_d_n01_*` 驗證終止原契約，`uc04_d_e02_*` 驗證終止日不等退款；[M14 退款](../finance_control/test_m14_uat.py)：`uat_m14_006_*` | **缺**：他模組的終止與退款通過，報價端不提示已有契約，缺口 G11 |
+| `UX5-UC-13-E-E03` | [CRM](../crm/test_crm_uat.py)：`uat_006_*`，只驗證人工或客訴造成的聯絡限制 | **缺**：報價被拒不會形成限制，缺口 G16 |
+
+## 缺口
+
+「實際輸出」取自上述 `--runxfail` 命令。`pricing/`、`subscriptions/`、`crm/`、`finance_control/` 都在 `apps/api/src/modules/` 下。重現時以 `-k` 帶表中的測試名。
+
+| 編號 | 測試（省略 `test_gap_`） | 輸入 | 實際輸出 | 規格預期 | 修正所需檔案 |
+| --- | --- | --- | --- | --- | --- |
+| G1 | `a_n01_a_plan_can_be_drafted_submitted_and_approved` | 查 `/pricing` 下的操作 | 只有報價與評估，沒有方案 | S13.1 可建立、送審、核准與暫停 | 新增方案命令與 HTTP；`pricing/composition.py`；`api/openapi.yaml` |
+| G2 | `a_n01_a_plan_that_was_never_approved_*`、`a_e03_*`、`d_e03_*`、`e_e01_*` | 方案不存在、超負荷或暫停時建立、預覽報價及重查接受 | 建立 `201 pending_approval`，預覽 `200`，重查 `accepted: true` | 未核准不可售。容量不足停止新報價，已接受者顯示風險 | `pricing/commands.py` 的 `QuoteAuthority`、`_apply`、`preview`、`accepted_for_application`；接法見[方案契約](../../../database/proposals/ux-v5/pricing/plan-version-contract.md) |
+| G3 | `b_n01_the_same_service_cannot_be_sold_again_*` | 以現有同一服務、較高價格提出「並行」報價 | `201 pending_approval` | 同服務調價不得當成新增服務 | `pricing/quotes.py` `FixedTerms`；`pricing/commands.py` `QuoteScope` 補原契約服務 |
+| G4 | `b_n01_an_assessment_can_be_saved` | `POST` 評估 | `405` | 保存資料時點、假設與選擇 | `pricing/assessment_http.py`、`pricing/assessment_service.py`，另需儲存 |
+| G5 | `b_e01_the_owner_learns_*` | 承辦讀用途受限的案件 | `404 ASSESSMENT_NOT_FOUND`，與不存在的案件相同 | 顯示用途受限，轉資料治理 | `pricing/assessment_service.py` `_evaluate`。現況是[讀取契約](../../../database/proposals/ux-v5/pricing/assessment-read-contract.md)的遮蔽設計，須由資料治理決定是否揭露 |
+| G6 | `c_n01_an_approved_quote_can_be_sent` | 核准後找送出入口 | 寫入只有建立、修訂、核決、回執 | 營運可送 LegendFlow | `pricing/commands.py`、`pricing/http.py`；`legendflow_delivery/` |
+| G7 | `c_e01_a_revision_explains_*` | 退回後以完全相同的條件重送 | `200 pending_approval`，沒有差異說明 | 修改指定項目並說明差異 | `pricing/commands.py` `_FIELDS`；`pricing/quotes.py` `revise`；`pricing/http.py` |
+| G8 | `c_e02_consent_to_an_old_version_*` | 客戶接受舊版 | `409 QUOTE_DECISION_INVALID`，與過期同一代碼，報價與稽核都沒有紀錄 | 顯示版本不符並交營運澄清 | `pricing/commands.py` `execute`；`pricing/repository.py`、`pricing/postgres_repository.py` |
+| G9 | `d_n01_an_accepted_quote_opens_*` | 會員申辦時附上已接受的報價 | `422 extra_forbidden` | 帶報價與同意進入原申辦 | `subscriptions/http.py` `SubscriptionCreate`；`subscriptions/service.py` `create`、`_terms` |
+| G10 | `d_n01_a_quote_without_a_contract_*` | 財會以報價編號為契約編號開發票 | `201 issued`，1200 元 | 契約成立後才建應收 | `finance_control/service.py` `create_invoice`，查無契約時沒有拒絕 |
+| G11 | `d_e01_*`、`e_e02_*` | 讀已接受報價；撤回已接受報價 | 只有 `accepted: true`；`200 withdrawn`，沒有契約欄位 | 列出契約、承接、付款缺哪項；已有契約時轉變更流程 | `pricing/http.py` `read`、`acceptance`；須先完成 G9 |
+| G12 | `d_e02_*` | 取代報價早於原約迄日 10 天，或晚 10 天 | 兩者皆 `awaiting_customer`，沒有提示 | 列出重疊或空窗與費用影響 | `pricing/commands.py` `QuoteScope`、`_apply`；契約端為 UC-04 的 G9 |
+| G13 | `e_n01_an_expired_quote_reads_*` | 過期後讀報價 | 與過期前完全相同 | 顯示已過期 | `pricing/http.py` `read`；`pricing/commands.py` `get` |
+| G14 | `e_n01_a_refusal_keeps_*` | 客戶拒絕後讀報價 | 沒有客戶原因欄位，`reason` 是核准者的理由 | 分類保存原因，也允許未提供 | `pricing/quotes.py` `VerifiedReceipt`；`pricing/http.py` `read` |
+| G15 | `e_n01_the_original_opportunity_*` | 對 CRM 原機會的報價遭拒 | 機會仍為 `open`，內容不變 | 回寫原批次結果 | `workers/tasks/crm/consumer.py` 與 `crm/service.py`，並登錄 `pricing.quote_changed` |
+| G16 | `e_e03_*` | 遭拒後另一位業務報同一服務 | `201 pending_approval` | 顯示拒絕與聯絡限制，合併重複機會 | `pricing/commands.py` `_apply`；`crm/service.py` `create_opportunity` |
+
+`tells()` 以欄位名稱的關鍵字判斷是否有揭露，正式欄位名由契約負責人決定。G7、G11、G12、G14 修正時若用了其他名稱，須同步調整測試。G9 送出的 `accepted_quote` 也是暫用名稱。
+
+另有一項既有缺口與「未成立不計業績」有關，直接引用：[UC-12 紀錄](../ownership_pool/ux5-attribution-subflow-behavior.md)的 G11，以不存在的契約主張成交仍可獲核准。
+
+## 驗收項目與核對方式
+
+| 驗收 | 核對內容 |
+| --- | --- |
+| 正式入口 | 新增案例先以 `compose_pricing` 組裝，再由 `create_app` 掛載。報價、評估、申辦、CRM 與財會命令都經 HTTP，沒有改寫儲存狀態。方案沒有入口，以 `plans.py` 的正式命令產生 |
+| 終態、版本與稽核 | C-N01 核對六個版本、六筆稽核的動作與人員，以及事件筆數。B-E03 核對三筆稽核與保留的試算版。C-E02、E-E01 核對舊版本內容不變 |
+| 被拒時零寫入 | `refuses` 比對該報價的五張資料表，並核對狀態碼與錯誤碼 |
+| 原契約與權益 | `untouched` 要求原契約為 `effective` 且有 `active` 權益，並比對全部模組快照、訂閱紀錄與事件 |
+| 對客內容 | B-N01 逐欄比對完整預覽，不含續約機率、成本底線或核准理由 |
+| 越權 | C-N01：業務、主管、營運與會員都不能代送同意，跨租戶得 404。B-N01：營運不能讀評估，業務不能讀對客預覽 |
+| 過期版本與重送 | C-N01：舊版本號得 412，同鍵重送回原結果且五張表不變。C-E03：重送同一查詢不新增版本 |
+| 報價、契約、收入分列 | D-N01：接受後契約、應收、收入與歸屬都不變。反例見 G10 與 UC-12 的 G11 |
+
+身分、核決、回執、政策、方案讀數與評估來源都是替身，沿用模組既有的合成資料。報價存於暫存 SQLite，正式 PostgreSQL 行為引用既有兩個儲存測試檔。
+
+## 保留給原卡
+
+- **TBD，待公司核定**：正式金額、授權帶與超額核決者、容量門檻與超負荷標準、報價期限、舊報價撤銷政策、再次聯絡條件。測試中的數值都是合成值。
+- 未驗：超出授權帶時轉送正確核決者。目前查無核決原件一律回 `403 QUOTE_REVIEW_UNVERIFIED`，沒有轉送功能。
+- 未驗：方案單位預期貢獻、報價轉換率等效益指標，S13.1 至 S13.3 桌面畫面，真實 LegendFlow 與金流。
+- UX5-FOUNDATION 與 UX5-SUBSCRIPTION 相依、桌面驗收及兩項驗收紀錄都保留在原卡。
+- 合併後由 Supervisor 安排修正。G9 與 G11 會動到 `subscriptions/`，須與 UX5-SUBSCRIPTION 指定單一寫入者。G10 屬 UX5-LEDGER 的檔案，G15、G16 涉及 CRM。

@@ -1,6 +1,10 @@
 """Exercise ci.yml's actual UX5 commands offline, without starting any listener."""
+import ast
 from importlib import import_module
 import os
+import pathlib
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,6 +24,28 @@ SUITE = "tests/e2e/ux5_uat"
 JOB = CI["jobs"].get("ux5-uat", {})
 STEPS = {step["id"]: step for step in JOB.get("steps", []) if "id" in step}
 BROWSER_STEPS = {p.command: screen for screen, p in receipt.PROBES.items() if p.command in STEPS}
+DB_JOB = CI["jobs"].get("database-runtime-and-isolation", {})
+DB_STEPS = {step["id"]: step for step in DB_JOB.get("steps", []) if "id" in step}
+ENVIRONMENT_RESTRICTED_PG_FILES = {
+    "tests/modules/recovery/test_ux5_governance_persistence.py":
+        "cluster fixture asserts GITHUB_JOB == 'contracts-and-documentation' (L211)",
+    "tests/modules/recovery/test_ux5_governance_migration.py":
+        "imports recovery cluster fixture pinned to GITHUB_JOB == 'contracts-and-documentation'",
+    "tests/modules/recovery/test_ux5_governance_restore_drill.py":
+        "hosted fixture asserts scripts/recovery_governance_drill.py::hosted() (GITHUB_JOB == 'contracts-and-documentation')",
+}
+NON_PG_IMPORTERS = {
+    "tests/modules/pricing/test_ux5_pricing_composition.py":
+        "imports SyntheticChain only and mocks psycopg.connect; does not start or connect to PostgreSQL",
+}
+PG_DIRECT_PATTERNS = (
+    r"\binitdb\b",
+    r"\bpg_ctl\b",
+    r"\bpgserver\b",
+    r"\bLONGHAO_TEST_DATABASE_URL\b",
+    r"\bverify_population_schema\b",
+    r"psycopg\.connect\(",
+)
 
 
 def test_one_candidate_job_without_path_routing():
@@ -307,3 +333,231 @@ esac
     (out / step / "network.json").touch()
     (out / step / "raw-headers.log").touch()
     assert uploads(tmp_path) == expected
+
+
+def discover_module_postgres_test_files(repo_root: pathlib.Path) -> set[str]:
+    """Find every test_*.py under tests/modules that uses or transitively imports PG helpers."""
+    modules_root = repo_root / "tests/modules"
+    all_py = sorted(modules_root.rglob("*.py"))
+    direct_rx = re.compile("|".join(PG_DIRECT_PATTERNS))
+    direct_pg: set[pathlib.Path] = set()
+    all_py_set = set(all_py)
+    edges: dict[pathlib.Path, set[pathlib.Path]] = {p: set() for p in all_py}
+
+    for path in all_py:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if direct_rx.search(text):
+            direct_pg.add(path)
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+                names.extend(f"{node.module}.{alias.name}" for alias in node.names)
+            for name in names:
+                if name.startswith("tests.modules."):
+                    cand = repo_root / pathlib.Path(*name.split(".")).with_suffix(".py")
+                    if cand in all_py_set and cand != path:
+                        edges[path].add(cand)
+                else:
+                    cand = path.parent / f"{name.split('.')[0]}.py"
+                    if cand in all_py_set and cand != path:
+                        edges[path].add(cand)
+
+    pg_related = set(direct_pg)
+    changed = True
+    while changed:
+        changed = False
+        for path in all_py:
+            if path not in pg_related and any(dep in pg_related for dep in edges[path]):
+                pg_related.add(path)
+                changed = True
+
+    return {
+        path.relative_to(repo_root).as_posix()
+        for path in pg_related
+        if path.name.startswith("test_")
+    }
+
+
+def parse_pg16_targets() -> list[str]:
+    """Extract the literal TARGETS list from the pg16-module-storage workflow step."""
+    assert "pg16-module-storage" in DB_STEPS, "missing pg16-module-storage step in database-runtime-and-isolation"
+    script = DB_STEPS["pg16-module-storage"]["run"]
+    match = re.search(r"<<'PY'\n(.*?)\nPY(?:\n|$)", script, re.DOTALL)
+    assert match, "pg16-module-storage step must embed a <<'PY' ... PY script"
+    tree = ast.parse(match.group(1))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "TARGETS" for t in node.targets
+        ):
+            value = ast.literal_eval(node.value)
+            assert isinstance(value, list) and all(isinstance(item, str) for item in value)
+            return value
+    raise AssertionError("TARGETS list not found in pg16-module-storage script")
+
+
+def db_shell(step, root, temp, **env):
+    assert step in DB_STEPS, f"missing step {step!r} in database-runtime-and-isolation"
+    bin_dir = temp / "_bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    py_link = bin_dir / "python"
+    if not py_link.exists():
+        # Use an exec wrapper so virtualenv interpreters keep resolving pyvenv.cfg.
+        py_link.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+        py_link.chmod(0o755)
+    return subprocess.run(
+        ["bash", "-e", "-c", DB_STEPS[step]["run"]],
+        cwd=root,
+        env={
+            **os.environ,
+            "RUNNER_TEMP": str(temp),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            **env,
+        },
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+
+
+def test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests():
+    assert {"contracts-and-documentation", "ux5-uat", "database-runtime-and-isolation"} <= set(CI["jobs"])
+    contracts_commands = "\n".join(s.get("run", "") for s in CI["jobs"]["contracts-and-documentation"]["steps"])
+    assert "for suite in tests/modules/*/; do" in contracts_commands
+
+    # Ubuntu 24.04 is the newest runner whose own archive carries postgresql-16.
+    assert DB_JOB["runs-on"] == "ubuntu-24.04"
+    assert DB_JOB["services"]["postgres"]["image"] == "postgres:16"
+    assert DB_JOB["env"]["LONGHAO_TEST_DATABASE_URL"].startswith(
+        "postgresql://postgres:ci-disposable-only@localhost:5432/"
+    )
+    db_commands = "\n".join(s.get("run", "") for s in DB_JOB["steps"])
+    assert "pip install -r requirements-dev.txt -e apps/api" in db_commands
+
+    order = [step["id"] for step in DB_JOB["steps"] if "id" in step]
+    for required in ("verify-database", "pin-pg16", "verify-pg16-version", "pg16-module-storage"):
+        assert required in order, f"missing step id {required!r} in database-runtime-and-isolation"
+    assert (
+        order.index("verify-database")
+        < order.index("pin-pg16")
+        < order.index("verify-pg16-version")
+        < order.index("pg16-module-storage")
+    )
+    assert "python database/tools/verify_database.py --dsn-env LONGHAO_TEST_DATABASE_URL" in DB_STEPS["verify-database"]["run"]
+
+    pin_run = DB_STEPS["pin-pg16"]["run"]
+    for token in ("id -u", "/usr/lib/postgresql/16/bin", "disabled-postgresql-", "initdb", "pg_ctl", "postgres", "psql", "$GITHUB_PATH"):
+        assert token in pin_run, f"pin-pg16 missing {token!r}"
+
+    verify_run = DB_STEPS["verify-pg16-version"]["run"]
+    for token in ('find_spec("pgserver") is None', "SHOW server_version_num", "160000", "170000", "LONGHAO_TEST_DATABASE_URL", "initdb"):
+        assert token in verify_run, f"verify-pg16-version missing {token!r}"
+
+    storage_run = DB_STEPS["pg16-module-storage"]["run"]
+    for token in ("xml.etree.ElementTree", "executed", "skipped", "failures", "errors", "by_module"):
+        assert token in storage_run, f"pg16-module-storage missing {token!r}"
+
+    targets = parse_pg16_targets()
+    assert len(targets) == len(set(targets)), "duplicate paths in TARGETS"
+    for rel in targets:
+        assert (receipt.ROOT / rel).is_file(), f"target does not exist: {rel}"
+
+    target_set = set(targets)
+    restricted_set = set(ENVIRONMENT_RESTRICTED_PG_FILES)
+    non_pg_set = set(NON_PG_IMPORTERS)
+    assert target_set.isdisjoint(restricted_set)
+    assert target_set.isdisjoint(non_pg_set)
+    assert restricted_set.isdisjoint(non_pg_set)
+
+    discovered = discover_module_postgres_test_files(receipt.ROOT)
+    assert target_set | restricted_set | non_pg_set == discovered, (
+        f"unregistered={sorted(discovered - (target_set | restricted_set | non_pg_set))}, "
+        f"stale={sorted((target_set | restricted_set | non_pg_set) - discovered)}"
+    )
+
+    drill_text = (receipt.ROOT / "scripts/recovery_governance_drill.py").read_text(encoding="utf-8")
+    persistence_text = (receipt.ROOT / "tests/modules/recovery/test_ux5_governance_persistence.py").read_text(encoding="utf-8")
+    assert "contracts-and-documentation" in persistence_text
+    assert "contracts-and-documentation" in drill_text
+    for rel in ENVIRONMENT_RESTRICTED_PG_FILES:
+        text = (receipt.ROOT / rel).read_text(encoding="utf-8")
+        assert (
+            "contracts-and-documentation" in text
+            or "test_ux5_governance_persistence" in text
+            or "recovery_governance_drill" in text
+        ), f"restricted marker missing in {rel}"
+
+    uploads = [s for s in DB_JOB["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert len(uploads) == 1
+    assert uploads[0]["if"] == "always()"
+    assert "${{ runner.temp }}/pg16-junit/" in uploads[0]["with"]["path"]
+
+
+def test_unregistered_postgres_storage_test_file_is_detected(tmp_path):
+    base = tmp_path / "tests/modules/alpha"
+    base.mkdir(parents=True)
+    (base / "test_base_pg.py").write_text("def cluster():\n    return 'initdb'\n", encoding="utf-8")
+    (tmp_path / "tests/modules/beta").mkdir(parents=True)
+    new_direct_initdb = "tests/modules/beta/test_new_initdb.py"
+    new_direct_dsn = "tests/modules/beta/test_new_dsn.py"
+    new_transitive = "tests/modules/alpha/test_new_importer.py"
+    (tmp_path / new_direct_initdb).write_text("CMD = ('initdb', 'pg_ctl')\n", encoding="utf-8")
+    (tmp_path / new_direct_dsn).write_text(
+        "import os, psycopg\nDSN = os.environ['LONGHAO_TEST_DATABASE_URL']\nconn = psycopg.connect(DSN)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / new_transitive).write_text("from test_base_pg import cluster\n", encoding="utf-8")
+
+    known = {"tests/modules/alpha/test_base_pg.py"}
+    discovered = discover_module_postgres_test_files(tmp_path)
+    assert discovered - known == {new_direct_initdb, new_direct_dsn, new_transitive}
+
+
+@pytest.mark.parametrize("outcome", ["pass", "skip", "fail", "empty", "missing"])
+def test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips(tmp_path, outcome):
+    targets = parse_pg16_targets()
+    root = tmp_path / "project"
+    temp = tmp_path / "runner_temp"
+    temp.mkdir()
+
+    skip_fail_target = "tests/modules/pricing/test_ux5_quote_persistence.py"
+    empty_target = "tests/modules/decision/test_ux5_host_registration.py"
+    for rel in targets:
+        if outcome == "missing" and rel == skip_fail_target:
+            continue
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if outcome == "skip" and rel == skip_fail_target:
+            dest.write_text('import pytest\ndef test_stub(): pytest.skip("fixture")\n', encoding="utf-8")
+        elif outcome == "fail" and rel == skip_fail_target:
+            dest.write_text('import pytest\ndef test_stub(): pytest.fail("fixture")\n', encoding="utf-8")
+        elif outcome == "empty" and rel == empty_target:
+            dest.write_text("# intentionally empty\n", encoding="utf-8")
+        else:
+            dest.write_text("def test_stub(): assert True\n", encoding="utf-8")
+
+    result = db_shell("pg16-module-storage", root, temp)
+    output = result.stdout + result.stderr
+    if outcome == "pass":
+        assert result.returncode == 0, output
+        for rel in targets:
+            assert f"PG16-JUNIT file={rel} tests=1 executed=1 skipped=0 failures=0 errors=0" in result.stdout
+        assert f"PG16-TOTAL files={len(targets)} executed={len(targets)} failed=False" in result.stdout
+    elif outcome == "skip":
+        assert result.returncode != 0, output
+        assert f"PG16-JUNIT file={skip_fail_target} tests=1 executed=0 skipped=1 failures=0 errors=0" in result.stdout
+    elif outcome == "fail":
+        assert result.returncode != 0, output
+        assert f"PG16-JUNIT file={skip_fail_target} tests=1 executed=1 skipped=0 failures=1 errors=0" in result.stdout
+    elif outcome == "empty":
+        assert result.returncode != 0, output
+        assert f"PG16-JUNIT file={empty_target} tests=0 executed=0 skipped=0 failures=0 errors=0" in result.stdout
+    elif outcome == "missing":
+        assert result.returncode != 0, output
+        assert "missing target storage test files" in output

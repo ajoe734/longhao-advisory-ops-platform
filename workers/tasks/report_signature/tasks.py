@@ -8,11 +8,34 @@ from modules.report_signature.domain import (
     AuditEvent,
     ConflictError,
     DependencyUnavailableError,
+    ForbiddenError,
     NotFoundError,
     new_id,
+    require_uuid,
     utc_now,
 )
 from modules.report_signature.repository import InMemoryRepository, StoreState
+
+
+def _bind_tenant(component: str, repository: Any, tenant_id: str | None) -> str | None:
+    if getattr(repository, "is_fake", True) is not True and tenant_id is None:
+        raise RuntimeError(f"M07 {component} requires an explicit tenant_id")
+    bound = require_uuid(tenant_id, "tenant_id") if tenant_id is not None else None
+    repo_tenant = getattr(repository, "tenant_id", None)
+    if repo_tenant is not None and bound is not None and repo_tenant != bound:
+        raise RuntimeError(f"M07 {component} tenant_id does not match repository tenant")
+    return bound
+
+
+def _resolve_run_tenant(component: str, repository: Any, bound: str | None, override: str | None) -> str | None:
+    if override is not None:
+        target = require_uuid(override, "tenant_id")
+        if bound is not None and target != bound:
+            raise ForbiddenError("worker tenant does not match configured tenant", code="tenant_mismatch")
+        return target
+    if bound is None and getattr(repository, "is_fake", True) is not True:
+        raise RuntimeError(f"M07 {component} requires an explicit tenant_id")
+    return bound
 
 
 class RetryableTaskError(Exception):
@@ -66,13 +89,22 @@ class WorkerResult:
 class OutboxPublisher:
     """Leases ``report.*`` outbox rows with bounded retry and no duplicate publish."""
 
-    def __init__(self, repository: InMemoryRepository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
+    def __init__(
+        self,
+        repository: Any,
+        publisher: EventPublisherPort,
+        *,
+        max_attempts: int = 5,
+        tenant_id: str | None = None,
+    ) -> None:
+        self.tenant_id = _bind_tenant("outbox publisher", repository, tenant_id)
         self.repository = repository
         self.publisher = publisher
         self.max_attempts = max_attempts
 
-    def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
-        leased = self._lease(worker_id, limit)
+    def run_once(self, worker_id: str, limit: int = 50, *, tenant_id: str | None = None) -> WorkerResult:
+        target_tenant = _resolve_run_tenant("outbox publisher", self.repository, self.tenant_id, tenant_id)
+        leased = self._lease(worker_id, limit, tenant_id=target_tenant)
         processed = retried = dead = 0
         for tenant_id, event_id in leased:
             event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)])
@@ -96,7 +128,7 @@ class OutboxPublisher:
                 retried += int(not is_dead)
         return WorkerResult(processed, retried, dead)
 
-    def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
+    def _lease(self, worker_id: str, limit: int, *, tenant_id: str | None = None) -> list[tuple[str, str]]:
         now = utc_now()
 
         def eligible(event) -> bool:
@@ -111,7 +143,10 @@ class OutboxPublisher:
 
         def lease(state: StoreState) -> list[tuple[str, str]]:
             candidates = sorted(
-                ((key, event) for key, event in state.outbox.items() if eligible(event)),
+                (
+                    (key, event) for key, event in state.outbox.items()
+                    if (tenant_id is None or key[0] == tenant_id) and eligible(event)
+                ),
                 key=lambda item: (item[1].emitted_at, item[1].sequence_no),
             )[:limit]
             keys: list[tuple[str, str]] = []
@@ -131,6 +166,9 @@ class OutboxPublisher:
         publish failures; nothing re-queues a dead-lettered event automatically, so an
         operator must take this action and it is audited like any other state change.
         """
+        tenant_id = require_uuid(tenant_id, "tenant_id")
+        if self.tenant_id is not None and tenant_id != self.tenant_id:
+            raise ForbiddenError("outbox redrive target is outside the configured tenant", code="tenant_mismatch")
         now = utc_now()
 
         def transition(state: StoreState) -> None:
@@ -202,17 +240,21 @@ class SignatureExpiryReconciler:
     instead of being silently re-signed or silently expired.
     """
 
-    def __init__(self, repository: InMemoryRepository, provider) -> None:
+    def __init__(self, repository: Any, provider, *, tenant_id: str | None = None) -> None:
+        self.tenant_id = _bind_tenant("signature expiry reconciler", repository, tenant_id)
         self.repository = repository
         self.provider = provider
 
-    def run_once(self, worker_id: str, limit: int = 50) -> ReconcileResult:
+    def run_once(self, worker_id: str, limit: int = 50, *, tenant_id: str | None = None) -> ReconcileResult:
+        target_tenant = _resolve_run_tenant("signature expiry reconciler", self.repository, self.tenant_id, tenant_id)
         now = utc_now()
 
         def lease(state: StoreState) -> list[tuple[str, str]]:
             candidates = [
                 key for key, request in state.signature_requests.items()
-                if request.status == "pending" and request.expires_at <= now
+                if (target_tenant is None or key[0] == target_tenant)
+                and request.status == "pending" and request.expires_at <= now
+                and request.manual_review_flagged_at is None
             ][:limit]
             return candidates
 
@@ -224,6 +266,12 @@ class SignatureExpiryReconciler:
                 # Already parked for manual reconciliation; re-flagging on every poll
                 # would duplicate the audit trail without the human having acted yet.
                 continue
+            if not request.provider_transaction_id:
+                # The provider call never returned a session ref (timeout or crash);
+                # never call provider.lookup(None) or auto-expire into a blind re-sign.
+                self._flag_manual_review(tenant_id, request_id, worker_id, "provider_session_unconfirmed")
+                manual += 1
+                continue
             try:
                 lookup = self.provider.lookup(request.provider_transaction_id)
             except DependencyUnavailableError:
@@ -233,7 +281,7 @@ class SignatureExpiryReconciler:
                 skipped += 1
                 continue
             if lookup not in {"pending", "not_found"}:
-                self._flag_manual_review(tenant_id, request_id, worker_id)
+                self._flag_manual_review(tenant_id, request_id, worker_id, "provider_reports_non_pending_after_expiry")
                 manual += 1
                 continue
             self._expire(tenant_id, request_id, worker_id)
@@ -258,7 +306,7 @@ class SignatureExpiryReconciler:
 
         self.repository.atomic(transition)
 
-    def _flag_manual_review(self, tenant_id: str, request_id: str, worker_id: str) -> None:
+    def _flag_manual_review(self, tenant_id: str, request_id: str, worker_id: str, reason_code: str) -> None:
         now = utc_now()
 
         def transition(state: StoreState) -> None:
@@ -274,7 +322,7 @@ class SignatureExpiryReconciler:
                     action="m07.signature_reconciliation.manual_review_required",
                     aggregate_type="signature_request", aggregate_id=request.id, aggregate_version=request.version,
                     correlation_id=new_id(), result="requires_manual_reconciliation",
-                    reason_code="provider_reports_non_pending_after_expiry",
+                    reason_code=reason_code,
                 )
             )
 

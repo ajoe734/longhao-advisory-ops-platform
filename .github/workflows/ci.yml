@@ -410,7 +410,8 @@ jobs:
             ${{ runner.temp }}/ux5-browser/capture/compliance-world.json
             ${{ runner.temp }}/ux5-browser/capture/compliance-*.png
   database-runtime-and-isolation:
-    runs-on: ubuntu-latest
+    # ubuntu-latest (26.04) ships PostgreSQL 18 only and has no postgresql-16 package.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -432,6 +433,248 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pip install -r requirements-dev.txt -e apps/api
       - name: Apply migrations, seed and business/RLS/role assertions on normal PostgreSQL
+        id: verify-database
         run: python database/tools/verify_database.py --dsn-env LONGHAO_TEST_DATABASE_URL
+      - name: Pin runner PostgreSQL toolchain to major version 16
+        id: pin-pg16
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          sudo systemctl stop postgresql || true
+          if [ ! -x /usr/lib/postgresql/16/bin/initdb ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends postgresql-16
+            sudo systemctl stop postgresql || true
+          fi
+          for dir in /usr/lib/postgresql/*; do
+            [ -d "$dir" ] || continue
+            ver="$(basename "$dir")"
+            if [ "$ver" != "16" ]; then
+              sudo rm -rf "/tmp/disabled-postgresql-$ver"
+              sudo mv "$dir" "/tmp/disabled-postgresql-$ver"
+            fi
+          done
+          test "$(find /usr/lib/postgresql -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)" = "16"
+          for tool in initdb pg_ctl postgres psql; do
+            test -x "/usr/lib/postgresql/16/bin/$tool"
+          done
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Verify service container and initdb cluster both run PostgreSQL 16
+        id: verify-pg16-version
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          python - <<'PY'
+          import importlib.util
+          import os
+          from pathlib import Path
+          import subprocess
+          from tempfile import TemporaryDirectory
+
+          import psycopg
+
+          assert importlib.util.find_spec("pgserver") is None, "pgserver must not shadow pinned PostgreSQL 16"
+          pg_root = Path("/usr/lib/postgresql")
+          assert sorted(p.name for p in pg_root.iterdir() if p.is_dir()) == ["16"]
+          pg_bin = pg_root / "16/bin"
+
+          with psycopg.connect(os.environ["LONGHAO_TEST_DATABASE_URL"], autocommit=True) as conn:
+              svc_num = int(conn.execute("SHOW server_version_num").fetchone()[0])
+              svc_ver = conn.execute("SELECT version()").fetchone()[0]
+          assert 160000 <= svc_num < 170000, f"expected PG 16 service, got {svc_num}: {svc_ver}"
+
+          env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+          env["LC_ALL"] = "C"
+          with TemporaryDirectory(prefix="pg16-ver-") as root:
+              data = Path(root) / "data"
+              subprocess.run(
+                  [str(pg_bin / "initdb"), "-D", str(data), "-U", "postgres", "-A", "trust", "-E", "UTF8", "--no-locale"],
+                  check=True, env=env,
+              )
+              ctl = [str(pg_bin / "pg_ctl"), "-D", str(data), "-w"]
+              subprocess.run([*ctl, "-o", f"-h '' -k {root}", "-l", str(Path(root) / "server.log"), "start"], check=True, env=env)
+              try:
+                  with psycopg.connect(host=root, user="postgres", dbname="postgres", autocommit=True) as conn:
+                      initdb_num = int(conn.execute("SHOW server_version_num").fetchone()[0])
+                      initdb_ver = conn.execute("SELECT version()").fetchone()[0]
+              finally:
+                  subprocess.run([*ctl, "-m", "fast", "stop"], check=True, env=env)
+          assert 160000 <= initdb_num < 170000, f"expected PG 16 initdb cluster, got {initdb_num}: {initdb_ver}"
+
+          out_dir = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "pg16-junit"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          lines = [
+              f"service server_version_num={svc_num} version={svc_ver}",
+              f"initdb server_version_num={initdb_num} version={initdb_ver}",
+          ]
+          (out_dir / "version.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
+      - name: Run merged module PostgreSQL storage suites on PostgreSQL 16 (zero skips)
+        id: pg16-module-storage
+        run: |
+          set -euo pipefail
+          # Intentionally NOT claimed as zero-skip on PG 16 (pinned by design to
+          # GITHUB_JOB == "contracts-and-documentation", which runs on PostgreSQL 18):
+          #   - tests/modules/recovery/test_ux5_governance_persistence.py
+          #   - tests/modules/recovery/test_ux5_governance_migration.py
+          #   - tests/modules/recovery/test_ux5_governance_restore_drill.py
+          python - <<'PY'
+          import collections
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          TARGETS = [
+              "tests/modules/agora_review/test_ux5_agora_review_host.py",
+              "tests/modules/agora_review/test_ux5_postgres_recovery.py",
+              "tests/modules/agora_review/test_ux5_review_postgres_store.py",
+              "tests/modules/aml_cft/test_ux5_aml_migration.py",
+              "tests/modules/aml_cft/test_ux5_persistence_recovery.py",
+              "tests/modules/aml_cft/test_ux5_summary_composition.py",
+              "tests/modules/audit/test_ux5_audit_migration.py",
+              "tests/modules/audit/test_ux5_finding_extension.py",
+              "tests/modules/audit/test_ux5_finding_extension_http.py",
+              "tests/modules/audit/test_ux5_persistence_recovery.py",
+              "tests/modules/audit/test_ux5_population_schema.py",
+              "tests/modules/catalog/test_ux5_postgres_host.py",
+              "tests/modules/catalog/test_ux5_postgres_recovery.py",
+              "tests/modules/catalog/test_ux5_resume_command.py",
+              "tests/modules/catalog/test_ux5_resume_http.py",
+              "tests/modules/catalog/test_ux5_resume_readiness.py",
+              "tests/modules/compliance/test_ux5_compliance_migration.py",
+              "tests/modules/compliance/test_ux5_postgres_recovery.py",
+              "tests/modules/compliance/test_ux5_subflow_behavior.py",
+              "tests/modules/compliance/test_ux5_usage_review.py",
+              "tests/modules/compliance/test_ux5_usage_review_http.py",
+              "tests/modules/compliance/test_ux5_usage_review_postgres.py",
+              "tests/modules/customer_identity_application/test_ux5_persistent_composition.py",
+              "tests/modules/customer_identity_application/test_ux5_postgres_repository.py",
+              "tests/modules/decision/test_ux5_host_registration.py",
+              "tests/modules/decision/test_ux5_persistent_composition.py",
+              "tests/modules/decision/test_ux5_postgres_composition.py",
+              "tests/modules/decision/test_ux5_postgres_recovery.py",
+              "tests/modules/legendflow_delivery/test_ux5_host_composition.py",
+              "tests/modules/legendflow_delivery/test_ux5_persistent_composition.py",
+              "tests/modules/legendflow_delivery/test_ux5_postgres_recovery.py",
+              "tests/modules/legendflow_delivery/test_ux5_postgres_repository.py",
+              "tests/modules/matching/test_ux5_contract_impact.py",
+              "tests/modules/matching/test_ux5_contract_impact_http.py",
+              "tests/modules/matching/test_ux5_matching_migration.py",
+              "tests/modules/matching/test_ux5_postgres_recovery.py",
+              "tests/modules/member_portfolio/test_ux5_member_postgres_store.py",
+              "tests/modules/ownership_pool/test_ux5_postgres_composition.py",
+              "tests/modules/ownership_pool/test_ux5_postgres_recovery.py",
+              "tests/modules/pantheon_intake/test_ux5_postgres_recovery.py",
+              "tests/modules/pantheon_intake/test_ux5_postgres_repository.py",
+              "tests/modules/payables/test_payables_migration.py",
+              "tests/modules/payables/test_persistent_composition.py",
+              "tests/modules/payables/test_postgres_proposal.py",
+              "tests/modules/payables/test_postgres_recovery.py",
+              "tests/modules/people/test_ux5_postgres_composition.py",
+              "tests/modules/people/test_ux5_postgres_recovery.py",
+              "tests/modules/pricing/test_ux5_plan_persistence.py",
+              "tests/modules/pricing/test_ux5_quote_persistence.py",
+              "tests/modules/publication/test_ux5_postgres_composition.py",
+              "tests/modules/publication/test_ux5_postgres_recovery.py",
+              "tests/modules/publication/test_ux5_publication_host.py",
+              "tests/modules/publication/test_ux5_publication_postgres_store.py",
+              "tests/modules/recovery/test_ux5_ops_subflow_behavior.py",
+              "tests/modules/report_signature/test_ux5_postgres_recovery.py",
+              "tests/modules/service_cases/test_ux5_persistence_recovery.py",
+          ]
+
+          missing = [rel for rel in TARGETS if not Path(rel).is_file()]
+          if missing:
+              print(f"missing target storage test files: {missing}", file=sys.stderr)
+              sys.exit(1)
+
+          by_module = collections.defaultdict(list)
+          for rel in TARGETS:
+              by_module[Path(rel).parts[2]].append(rel)
+
+          out_dir = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "pg16-junit"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          py_env = {**os.environ, "PYTHONPATH": ".:apps/api/src"}
+
+          def match_file(classname: str, module: str, files: list[str]) -> str | None:
+              for rel in files:
+                  stem = Path(rel).stem
+                  for prefix in (f"tests.modules.{module}.{stem}", stem):
+                      if classname == prefix or classname.startswith(prefix + "."):
+                          return rel
+              return None
+
+          failed = False
+          total_executed = 0
+          for module, files in sorted(by_module.items()):
+              print(f"::group::pg16:{module}", flush=True)
+              xml_path = out_dir / f"{module}.xml"
+              proc = subprocess.run(
+                  [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short",
+                   f"--junitxml={xml_path}", *files],
+                  env=py_env,
+              )
+              if proc.returncode != 0:
+                  failed = True
+              if not xml_path.is_file():
+                  print(f"PG16-JUNIT module={module} missing xml={xml_path}", flush=True)
+                  failed = True
+                  print("::endgroup::", flush=True)
+                  continue
+
+              root = ET.parse(xml_path).getroot()
+              suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+              suite_tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+              suite_skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+              suite_failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+              suite_errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+              if suite_tests <= 0 or suite_skipped != 0 or suite_failures != 0 or suite_errors != 0:
+                  failed = True
+
+              per_file = {rel: {"tests": 0, "skipped": 0, "failures": 0, "errors": 0} for rel in files}
+              unmatched = []
+              for tc in root.findall(".//testcase"):
+                  rel = match_file(tc.attrib.get("classname", ""), module, files)
+                  if rel is None:
+                      unmatched.append(tc.attrib)
+                      continue
+                  bucket = per_file[rel]
+                  bucket["tests"] += 1
+                  if tc.find("skipped") is not None:
+                      bucket["skipped"] += 1
+                  if tc.find("failure") is not None:
+                      bucket["failures"] += 1
+                  if tc.find("error") is not None:
+                      bucket["errors"] += 1
+              if unmatched:
+                  print(f"PG16-JUNIT module={module} unmatched={unmatched}", flush=True)
+                  failed = True
+
+              for rel in files:
+                  b = per_file[rel]
+                  t, sk, fl, er = b["tests"], b["skipped"], b["failures"], b["errors"]
+                  ex = t - sk
+                  total_executed += ex
+                  print(f"PG16-JUNIT file={rel} tests={t} executed={ex} skipped={sk} failures={fl} errors={er}", flush=True)
+                  if ex <= 0 or sk != 0 or fl != 0 or er != 0:
+                      failed = True
+              print("::endgroup::", flush=True)
+
+          print(f"PG16-TOTAL files={len(TARGETS)} executed={total_executed} failed={failed}", flush=True)
+          if failed:
+              sys.exit(1)
+          PY
+      - name: Preserve PostgreSQL 16 version proof and JUnit results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pg16-module-storage-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/pg16-junit/

@@ -49,6 +49,8 @@ class M07Controller:
         try:
             response = self._dispatch(operation_id, context, body, path, query, headers, correlation_id)
             response_headers = {"X-Correlation-Id": correlation_id}
+            if operation_id == "preview_signing":
+                response_headers["Cache-Control"] = "no-store"
             if response.etag:
                 response_headers["ETag"] = response.etag
             if operation_id in _IDEMPOTENT_OPERATIONS:
@@ -118,6 +120,8 @@ class M07Controller:
             return self.service.record_report_review(context, path["report_version_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "freeze_report_version":
             return self.service.freeze_report_version(context, path["report_version_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "preview_signing":
+            return self.service.preview_signing(context, path["report_version_id"], body, expected_version=version)
         if operation_id == "request_analyst_signature":
             return self.service.request_analyst_signature(context, path["report_version_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "receive_analyst_signature":
@@ -201,4 +205,7 @@ def create_fastapi_router(
 
     for method, path, operation_id in ROUTES:
         router.add_api_route(path, endpoint_for(operation_id, method), methods=[method], operation_id=operation_id)
+    # Internal proposal, separate from the published OpenAPI operation catalog.
+    router.add_api_route("/report-versions/{report_version_id}/signing-preview",
+                         endpoint_for("preview_signing", "POST"), methods=["POST"], include_in_schema=False)
     return router

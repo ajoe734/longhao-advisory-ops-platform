@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { type Finding, findingStates } from "./api";
+import { type Finding, type FindingExtensions, findingStates } from "./api";
 
 // Share one midnight update across all visible plans and assignments.
 const listeners = new Set<() => void>();
@@ -52,13 +52,26 @@ function reviewStatus({ state, submissions, reviews }: Finding) {
   }
 }
 
-export function FindingDeadline({ finding }: { finding: Finding }) {
+export function FindingDeadline({ finding, extension }: { finding: Finding; extension?: FindingExtensions }) {
   const { due_on, state } = finding;
   const active = state === "open" || state === "submitted" || state === "returned";
+  const hasExtension = Boolean(extension && extension.finding_id === finding.id && extension.due_on === due_on
+    && validDate(extension.effective_due_on));
+  const showExtension = hasExtension && extension && (extension.effective_due_on !== due_on || extension.extensions.length > 0);
+  const extendedDate = showExtension && extension.effective_due_on !== due_on;
   return <>
     原改善期限（UTC）{validDate(due_on) ? <>
       <time dateTime={due_on}>{due_on}</time>
-      {active && <> · <DeadlineStatus due={due_on} /></>}
-    </> : "未知"} · {reviewStatus(finding)}
+      {active && <> · {showExtension && extension.original_overdue ? <strong>已逾期</strong> : <DeadlineStatus due={due_on} />}</>}
+      {state === "closed" && showExtension && extension.original_overdue && <> · <strong>原期限已逾期</strong></>}
+    </> : "未知"}
+    {showExtension && (extendedDate ? <>
+      {" · "}展延後有效期限（UTC）<time dateTime={extension.effective_due_on}>{extension.effective_due_on}</time>
+      {active && <> · {extension.effective_overdue ? <strong>已逾期</strong> : <DeadlineStatus due={extension.effective_due_on} />}</>}
+      {state === "closed" && extension.effective_overdue && <> · <strong>有效期限已逾期</strong></>}
+    </> : <>
+      {" · "}目前有效期限（UTC）<time dateTime={extension.effective_due_on}>{extension.effective_due_on}</time>（沿用原期限）
+    </>)}
+    {" · "}{reviewStatus(finding)}
   </>;
 }

@@ -1,5 +1,5 @@
 import type { Money, RefundAllocation } from "../finance_control/types";
-import type { PaymentTrace, StatementLine } from "./api";
+import type { OriginalRefund, PaymentTrace, StatementLine } from "./api";
 
 export const money = (value: Money | null) => value ? value.amount + " " + value.currency : "—";
 
@@ -46,6 +46,18 @@ export function PaymentDetails({ trace }: { trace: PaymentTrace }) {
       </tr>)}</tbody>
     </table>
     {!trace.recognitions.length && <p>尚無認列紀錄。</p>}
+  </section>;
+}
+
+export function OriginalRefundDetails({ original }: { original: OriginalRefund }) {
+  return <section aria-label="原送核試算">
+    <dl>
+      <dt>原申請金額</dt><dd>{money(original.requested_amount)}</dd>
+      <dt>試算政策版本</dt><dd>{original.calculation_policy_version}</dd>
+      <dt>退款理由代碼</dt><dd>{original.reason_code}</dd>
+      <dt>客戶退款申請證據 ID</dt><dd>{original.customer_request_evidence_id}</dd>
+    </dl>
+    <AllocationTable rows={original.allocations} />
   </section>;
 }
 

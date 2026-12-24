@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Protocol
 
-from modules.customer_identity_application.domain import ConflictError, Job, utc_now
-from modules.customer_identity_application.repository import InMemoryRepository, StoreState
+from modules.customer_identity_application.domain import ConflictError, Job, OutboxEvent, utc_now
+from modules.customer_identity_application.repository import Repository, Scope, StoreState, check_worker
 
 
 class RetryableTaskError(Exception):
@@ -92,12 +92,14 @@ class LegendFlowCorrectionWorker:
     callback must arrive later as a new immutable registration source version.
     """
 
-    def __init__(self, repository: InMemoryRepository, adapter: LegendFlowCorrectionPort) -> None:
+    def __init__(self, repository: Repository, adapter: LegendFlowCorrectionPort, *, scope: Scope | None = None) -> None:
+        check_worker(repository, scope, adapter)
         self.repository = repository
+        self.scope = scope
         self.adapter = adapter
 
     def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
-        leased = self.repository.atomic(lambda state: self._lease(state, worker_id, limit))
+        leased = self.repository.atomic(lambda state: self._lease(state, worker_id, limit, self.scope), scope=self.scope)
         processed = retried = dead = 0
         for job in leased:
             try:
@@ -111,19 +113,21 @@ class LegendFlowCorrectionWorker:
                     raise RetryableTaskError("unconfirmed_correction_receipt")
             except (RetryableTaskError, UnknownExternalResult, OSError) as exc:
                 code = exc.code if isinstance(exc, RetryableTaskError) else "legendflow_correction_unknown"
-                terminal = self.repository.atomic(lambda state: self._fail(state, job, code))
+                terminal = self.repository.atomic(lambda state: self._fail(state, job, code), scope=self.scope)
                 dead += int(terminal)
                 retried += int(not terminal)
             else:
-                self.repository.atomic(lambda state: self._complete(state, job, reference))
+                self.repository.atomic(lambda state: self._complete(state, job, reference), scope=self.scope)
                 processed += 1
         return WorkerResult(processed, retried, dead)
 
     @staticmethod
-    def _lease(state: StoreState, worker_id: str, limit: int) -> list[Job]:
+    def _lease(state: StoreState, worker_id: str, limit: int, scope: Scope | None = None) -> list[Job]:
         now = utc_now()
         leased: list[Job] = []
         for job in state.jobs.values():
+            if scope and job.tenant_id != scope.tenant_id:
+                continue
             if len(leased) >= limit or job.kind != "legendflow_correction_request":
                 continue
             if job.status not in {"pending", "retry", "leased"} or (job.next_attempt_at is not None and job.next_attempt_at > now):
@@ -188,78 +192,74 @@ class WorkerResult:
 
 
 class OutboxPublisher:
-    def __init__(self, repository: InMemoryRepository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
+    def __init__(self, repository: Repository, publisher: EventPublisherPort, *, max_attempts: int = 5, scope: Scope | None = None) -> None:
+        check_worker(repository, scope, publisher)
         self.repository = repository
+        self.scope = scope
         self.publisher = publisher
         self.max_attempts = max_attempts
 
     def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
         leased = self._lease(worker_id, limit)
         processed = retried = dead = 0
-        for tenant_id, event_id in leased:
-            event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)])
+        for event, reconcile in leased:
             try:
-                result = self.publisher.publish(event.envelope())
+                result = self.publisher.lookup(event.event_id) if reconcile else "not_found"
+                if result == "not_found":
+                    try:
+                        result = self.publisher.publish(event.envelope())
+                    except UnknownExternalResult:
+                        result = self.publisher.lookup(event.event_id)
                 if result != "accepted":
-                    raise RetryableTaskError("publisher_not_accepted")
-                self._complete(tenant_id, event_id, worker_id)
-                processed += 1
-            except UnknownExternalResult:
-                if self.publisher.lookup(event.event_id) == "accepted":
-                    self._complete(tenant_id, event_id, worker_id)
-                    processed += 1
-                else:
-                    is_dead = self._fail(tenant_id, event_id, worker_id, "publisher_unknown")
-                    dead += int(is_dead)
-                    retried += int(not is_dead)
-            except RetryableTaskError as exc:
-                is_dead = self._fail(tenant_id, event_id, worker_id, exc.code)
+                    raise RetryableTaskError("publisher_unknown")
+            except (RetryableTaskError, UnknownExternalResult, OSError) as exc:
+                code = exc.code if isinstance(exc, RetryableTaskError) else "publisher_unknown"
+                is_dead = self._fail(event, code)
                 dead += int(is_dead)
                 retried += int(not is_dead)
+            else:
+                self._complete(event)
+                processed += 1
         return WorkerResult(processed, retried, dead)
 
-    def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
+    def _lease(self, worker_id: str, limit: int) -> list[tuple[OutboxEvent, bool]]:
         now = utc_now()
 
-        def lease(state: StoreState) -> list[tuple[str, str]]:
-            candidates = sorted(
-                (
-                    (key, event) for key, event in state.outbox.items()
-                    if event.status in {"pending", "retry"}
-                    and (event.next_attempt_at is None or event.next_attempt_at <= now)
-                    and (event.lease_until is None or event.lease_until <= now)
-                ),
-                key=lambda item: (item[1].emitted_at, item[1].sequence_no),
-            )[:limit]
-            keys: list[tuple[str, str]] = []
-            for key, event in candidates:
+        def lease(state: StoreState) -> list[tuple[OutboxEvent, bool]]:
+            candidates = state.due_events(self.scope, now, limit)
+            claimed = []
+            for event in candidates:
+                claimed.append((event, event.status != "pending"))
                 event.status = "leased"
                 event.lease_owner = worker_id
                 event.lease_until = now + timedelta(seconds=30)
-                keys.append(key)
-            return keys
+            return claimed
 
-        return self.repository.atomic(lease)
+        return self.repository.atomic(lease, scope=self.scope)
 
-    def _complete(self, tenant_id: str, event_id: str, worker_id: str) -> None:
+    @staticmethod
+    def _owned_event(state: StoreState, lease: OutboxEvent) -> OutboxEvent:
+        event = state.outbox[(lease.tenant_id, lease.event_id)]
+        if (event.status != "leased" or event.lease_owner != lease.lease_owner
+                or event.lease_until != lease.lease_until):
+            raise ConflictError("outbox lease was lost", code="worker_lease_lost")
+        return event
+
+    def _complete(self, lease: OutboxEvent) -> None:
         def complete(state: StoreState) -> None:
-            event = state.outbox[(tenant_id, event_id)]
-            if event.lease_owner != worker_id or event.status != "leased":
-                raise ConflictError("outbox lease was lost", code="worker_lease_lost")
+            event = self._owned_event(state, lease)
             event.status = "published"
             event.lease_owner = None
             event.lease_until = None
             event.last_error_code = None
 
-        self.repository.atomic(complete)
+        self.repository.atomic(complete, scope=self.scope)
 
-    def _fail(self, tenant_id: str, event_id: str, worker_id: str, code: str) -> bool:
+    def _fail(self, lease: OutboxEvent, code: str) -> bool:
         now = utc_now()
 
         def fail(state: StoreState) -> bool:
-            event = state.outbox[(tenant_id, event_id)]
-            if event.lease_owner != worker_id or event.status != "leased":
-                raise ConflictError("outbox lease was lost", code="worker_lease_lost")
+            event = self._owned_event(state, lease)
             event.attempt_count += 1
             event.last_error_code = code
             event.lease_owner = None
@@ -271,14 +271,16 @@ class OutboxPublisher:
             event.next_attempt_at = now + timedelta(seconds=min(300, 2 ** event.attempt_count))
             return False
 
-        return self.repository.atomic(fail)
+        return self.repository.atomic(fail, scope=self.scope)
 
 
 class TaskRunner:
     """Lease and run M01 operational jobs with bounded retry and safe redrive."""
 
-    def __init__(self, repository: InMemoryRepository) -> None:
+    def __init__(self, repository: Repository, *, scope: Scope | None = None) -> None:
+        check_worker(repository, scope)
         self.repository = repository
+        self.scope = scope
 
     def lease(self, worker_id: str, limit: int = 20) -> list[Job]:
         now = utc_now()
@@ -286,7 +288,8 @@ class TaskRunner:
         def lease_jobs(state: StoreState) -> list[Job]:
             selected = [
                 job for job in state.jobs.values()
-                if job.kind != "legendflow_correction_request" and job.status in {"pending", "retry"}
+                if (self.scope is None or job.tenant_id == self.scope.tenant_id)
+                and job.kind != "legendflow_correction_request" and job.status in {"pending", "retry"}
                 and (job.next_attempt_at is None or job.next_attempt_at <= now)
                 and (job.lease_until is None or job.lease_until <= now)
             ][:limit]
@@ -297,9 +300,11 @@ class TaskRunner:
                 job.updated_at = now
             return selected
 
-        return self.repository.atomic(lease_jobs)
+        return self.repository.atomic(lease_jobs, scope=self.scope)
 
     def redrive(self, tenant_id: str, job_id: str, reason: str) -> Job:
+        if self.scope and tenant_id != self.scope.tenant_id:
+            raise ConflictError("job is outside the worker tenant")
         if not reason.strip():
             raise ValueError("manual redrive requires a reason")
 
@@ -315,4 +320,4 @@ class TaskRunner:
             job.updated_at = utc_now()
             return job
 
-        return self.repository.atomic(redrive_job)
+        return self.repository.atomic(redrive_job, scope=self.scope)

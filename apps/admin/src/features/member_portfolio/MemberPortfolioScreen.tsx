@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { MemberPortfolioApi, MemberWorkspaceError } from "./api";
+import { ExecutionOutcomesPanel, useExecutionOutcome } from "./ExecutionOutcomesPanel";
 import { ReportEvidencePanel, useReportEvidence } from "./ReportEvidencePanel";
 import type { AdoptionStatus, DecisionReference, Purpose, WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceState, WorkspaceSummary } from "./types";
 import "./styles.css";
@@ -661,8 +662,10 @@ function WorkspaceDetail({ api, fetcher, session, state, contract, onBack }: Ses
     {view.kind === "ready" && !state.deniedByContract[contract] && <WorkspaceContent
       key={view.data.version}
       data={view.data}
+      api={api}
       fetcher={fetcher}
       onExpired={() => session.expireLogin()}
+      onWorkspaceChanged={refresh}
       sourceEditor={canBind ? { draft, edit: next => session.setSourceDraft(contract, next) } : undefined}
       stale={locked || uncertain}
       reportingPending={reportingUnverified(state, contract, view.data.version, view.data.authorization?.scopes ?? [])}
@@ -701,13 +704,15 @@ function SourceBindingForm({ data, draft, disabled, edit, submit }: SourceEditor
   </form>;
 }
 
-function WorkspaceContent({ data, fetcher, onExpired, sourceEditor, stale, reportingPending, disabled, submit }: {
-  fetcher: typeof fetch; onExpired: () => void;
+function WorkspaceContent({ data, api, fetcher, onExpired, onWorkspaceChanged, sourceEditor, stale, reportingPending, disabled, submit }: {
+  api: MemberPortfolioApi; fetcher: typeof fetch; onExpired: () => void; onWorkspaceChanged: () => void;
   sourceEditor?: SourceEditor;
   data: Workspace; stale: boolean; reportingPending: boolean; disabled: boolean; submit: (path: string, body: object) => void;
 }) {
   const [reporting, setReporting] = useState(data.authorization?.scopes.includes(REPORTING) ?? false);
   const evidence = useReportEvidence(fetcher, stale ? null : data, onExpired);
+  const outcomes = useExecutionOutcome(api, stale ? null : data, onExpired);
+  const canViewOutcome = !stale && !reportingPending && (data.authorization?.scopes.includes(REPORTING) ?? false);
   const updateAuthorization = (scopes: Purpose[]) => submit("/authorization", {
     scopes, policy_version: data.policy_version, policy_sha256: data.policy_sha256,
   });
@@ -769,6 +774,7 @@ function WorkspaceContent({ data, fetcher, onExpired, sourceEditor, stale, repor
       {stale && <p>請重新讀取以核對目前決策。</p>}
       {!stale && !data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
       {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row} evidence={evidence}
+        outcomes={outcomes} onWorkspaceChanged={onWorkspaceChanged} canViewOutcome={canViewOutcome && !!row.publication_id}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
         disabled={disabled}
         submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)} />)}
@@ -786,9 +792,11 @@ function WorkspaceContent({ data, fetcher, onExpired, sourceEditor, stale, repor
   </>;
 }
 
-function DecisionCard({ row, evidence, canReport, disabled, submit }: {
+function DecisionCard({ row, evidence, outcomes, onWorkspaceChanged, canViewOutcome, canReport, disabled, submit }: {
   evidence: ReturnType<typeof useReportEvidence>;
-  row: DecisionReference; canReport: boolean; disabled: boolean; submit: (body: object) => void;
+  outcomes: ReturnType<typeof useExecutionOutcome>;
+  onWorkspaceChanged: () => void;
+  row: DecisionReference; canViewOutcome: boolean; canReport: boolean; disabled: boolean; submit: (body: object) => void;
 }) {
   const [adoption, setAdoption] = useState<AdoptionStatus>("adopted");
   const [executedAt, setExecutedAt] = useState("");
@@ -798,6 +806,7 @@ function DecisionCard({ row, evidence, canReport, disabled, submit }: {
     <p>決策時間 {row.decided_at}</p>
     <ReportEvidencePanel row={row} evidence={evidence} />
     <p>{ADOPTION[row.adoption_status]}・{EXECUTION[row.execution_status]}</p>
+    {canViewOutcome && <ExecutionOutcomesPanel row={row} outcome={outcomes} onWorkspaceChanged={onWorkspaceChanged} />}
     {canReport && <form className="lookup" onSubmit={(event) => {
       event.preventDefault();
       submit({

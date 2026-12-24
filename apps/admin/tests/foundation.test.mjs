@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import test from "node:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { JSDOM } from "jsdom";
 import { stateBundle } from "./state-bundle.mjs";
 
@@ -1462,6 +1465,40 @@ for (const outcome of ["success", "conflict", "slow", "switch"]) {
     assert.deepEqual(writes, [["/research-candidates/c1/rejection", "analyst_reviewer", '"1"']]);
   });
 }
+
+// The return button renders in the shell, outside `.workbench` and `.worklist-state`, so none
+// of the scoped control selectors reach it; without its own entry it falls back to the
+// browser's native gray button (about 23px high).
+test("shell return button uses the shared control and focus ring", async t => {
+  const css = builtCss();
+  await mount(t, ["analyst_reviewer"], "/work", url => url === "/work-items"
+    ? Response.json({ items: [researchItem] }) : Response.json({ code: "unavailable" }, { status: 404 }));
+  injectBuiltCss(css);
+  await until(() => find(".work-item"));
+  find(".work-item > button").click();
+  await until(() => find(".return-worklist"));
+  const back = find(".return-worklist");
+  assertSharedControlSized(back, "return button", css);
+  const sheet = document.styleSheets[document.styleSheets.length - 1];
+  assert.equal(winningDeclaration(sheet, back, "background"), "var(--surface)");
+  assert.equal(winningDeclaration(sheet, back, "border"), "1px solid var(--border-strong)");
+  back.focus();
+  assert.ok(back.matches(":focus-visible"));
+  assert.equal(winningOutline(sheet, back), "2px solid #145DAB");
+});
+
+// jsdom has no layout, so real sizes, focus and scrolling are proven by workbench.e2e.mjs in
+// Chrome. It needs a browser and a loopback server: the hosted job runs it at the candidate
+// SHA, a development VM reports it as skipped rather than passed.
+test("workbench browser cases pass in Chrome at 1280, 1440 and 1600", {
+  skip: process.env.GITHUB_ACTIONS ? false : "needs hosted Chrome and a loopback server", timeout: 600_000,
+}, async t => {
+  const script = fileURLToPath(new URL("workbench.e2e.mjs", import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [script], { signal: t.signal });
+  const widths = [...stdout.matchAll(/^Workbench verified (\d+) /gm)].map(match => match[1]);
+  t.diagnostic("Workbench verified " + widths.join(", "));
+  assert.deepEqual(widths, ["1280", "1440", "1600"]);
+});
 
 test("X worklist return redirects focus to the remaining row when the focused one is excluded by a refresh", async t => {
   const other = { ...researchItem, work_item_id: "research:c2", subject: "候選：c2", status: "ready_for_decision" };

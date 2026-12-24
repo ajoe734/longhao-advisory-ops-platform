@@ -1,4 +1,4 @@
-"""Offline UX5-OPS drill. Only this run's synthetic data may be restored."""
+"""Isolated UX5-OPS drill. Only this run's synthetic data may be restored."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -17,6 +17,9 @@ from time import perf_counter
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(root / "apps/api/src"), str(root)]
+    # The PostgreSQL helper shares this module's DrillError and manifest checks.
+    from scripts.recovery_drill import main
+    sys.exit(main(sys.argv[1:]))
 
 from longhao_platform.app import SyntheticAuthenticator
 from longhao_platform.synthetic_identities import PERSONAS, PERSONAS_BY_KEY
@@ -37,7 +40,10 @@ DATABASE = "crm.sqlite3"
 EVIDENCE = "activity.json"
 PEOPLE_DATABASE = "people.sqlite3"
 PEOPLE_EVIDENCE = "governance.json"
-SOURCES = {"m10": (DATABASE, EVIDENCE), "people": (PEOPLE_DATABASE, PEOPLE_EVIDENCE)}
+SOURCES = {
+    "m10": (DATABASE, EVIDENCE), "people": (PEOPLE_DATABASE, PEOPLE_EVIDENCE),
+    "governance": ("governance.dump", "controls.json"),
+}
 FORMAT_VERSION = 1
 FAULTS = ("corrupt-db", "missing-db", "missing-evidence", "corrupt-evidence", "incompatible-version")
 
@@ -345,7 +351,7 @@ def _damage(backup: Path, fault: str, *, dataset: str = "m10") -> None:
             path.write_bytes(b"damaged")
 
 
-def _restore(backup: Path, target: Path, trusted: dict, *, dataset: str = "m10"):
+def _verify_manifest(backup: Path, trusted: dict, dataset: str):
     database, evidence = SOURCES[dataset]
     try:
         manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
@@ -355,6 +361,11 @@ def _restore(backup: Path, target: Path, trusted: dict, *, dataset: str = "m10")
     version = manifest.get("format_version") if isinstance(manifest, dict) else None
     _require(type(version) is int and version == FORMAT_VERSION, "incompatible_version")
     _require(manifest == trusted and set(manifest["sha256"]) == {database, evidence}, "manifest_mismatch")
+
+
+def _restore(backup: Path, target: Path, trusted: dict, *, dataset: str = "m10"):
+    database, evidence = SOURCES[dataset]
+    _verify_manifest(backup, trusted, dataset)
     # M10 decodes pickle. Only open a fresh copy pinned to THIS run, even if
     # a damaged backup supplies a new, internally consistent manifest.
     for name in (database, evidence):
@@ -435,8 +446,12 @@ def _elapsed_ms(start: float) -> float:
 
 def run_drill(fault: str | None = None, *, source: str = "m10") -> dict:
     """No environment-configured database, import directory or external provider."""
-    _require(fault is None or fault in FAULTS, "invalid_fault")
     _require(source in SOURCES, "invalid_source")
+    _require(fault is None or fault in FAULTS or (source == "governance" and fault == "restore-failed"),
+             "invalid_fault")
+    if source == "governance":
+        from scripts.recovery_governance_drill import run_governance
+        return run_governance(fault)
     with TemporaryDirectory(prefix="ux5-backup-") as archive:
         backup = Path(archive)
         with TemporaryDirectory(prefix="ux5-source-") as live:
@@ -480,12 +495,14 @@ def run_drill(fault: str | None = None, *, source: str = "m10") -> dict:
 
 
 def main(args: list[str]) -> int:
-    usage = f"python3 scripts/recovery_drill.py [--source {'|'.join(SOURCES)}] [--fault {'|'.join(FAULTS)}]"
+    usage = (f"python3 scripts/recovery_drill.py [--source {'|'.join(SOURCES)}] [--fault {'|'.join(FAULTS)}]"
+             "\nHosted, proposal-only: --source governance also supports --fault restore-failed")
     if args == ["--help"]:
         print(usage)
         return 0
-    choices = {"--source": SOURCES, "--fault": FAULTS}
     options = dict(zip(args[::2], args[1::2]))
+    faults = (*FAULTS, "restore-failed") if options.get("--source") == "governance" else FAULTS
+    choices = {"--source": SOURCES, "--fault": faults}
     if len(options) * 2 != len(args) or any(value not in choices.get(key, ()) for key, value in options.items()):
         print(usage, file=sys.stderr)
         return 2
@@ -500,7 +517,3 @@ def main(args: list[str]) -> int:
         report.update(status="failed", reason=type(error).__name__)
     print(json.dumps({**report, "elapsed_ms": _elapsed_ms(start)}, sort_keys=True))
     return int(report["status"] != "passed")
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

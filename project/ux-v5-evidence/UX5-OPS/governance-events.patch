@@ -1,0 +1,1289 @@
+UX5-OPS-DEV-21 M14 governance events and recovery regressions
+Base-commit: 06d0491776937cead65fe0070522f4f9b6025ac1
+
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+index 2b8dc68b84be602ff5c93eec559aa7e872a058b2..693974496695a70649ec163bb2861b42ab5ef8b1 100644
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -1342,6 +1342,17 @@ evt('operations.recovery_recorded','M14','','provider_recovery',{
+  'state':enum('waiting','unknown','failed','succeeded','closed'),
+  'responsible_role':nullable(enum('compliance_reviewer','delivery_operator','finance_checker')),'observed_at':T,
+ },'internal','UC-21 安全恢復查原與責任交接的最小必要索引；不含 provider key、憑證或原始 payload。')
++evt('operations.security_incident_changed','M14','','security_incident',{
++ 'action':enum('assess','contain','preserve','approve','verify','lookup'),
++},'internal','UC-21-D 資安事件動作索引，須經授權重查，不含調查證據或通知內容。')
++evt('operations.privacy_request_changed','M14','','privacy_request',{
++ 'action':enum('receive','refresh','assess','approve','process','reply','lookup'),
++ 'status':enum('needs_supplement','ready','review','approved','processing','reply_ready','reply_pending','returned','responded'),
++},'internal','UC-21-E 個資請求進度索引，不含原件、身分證據或回覆內容。')
++evt('operations.vendor_governance_changed','M14','','vendor_engagement',{
++ 'action':enum('submit','approve','begin_exit','check_exit'),
++ 'status':enum('pending','review','approved','exiting','exited'),
++},'internal','UC-21-F 供應商治理進度索引，不含條款、存取權限或退出證明。')
+ evt(compliance_material_event,'M14','','compliance_material',{'compliance_material_id':U,'revision':POS,'revision_sha256':SHA,'action':enum('create','revise','submit','approve','return','withdraw','use'),'use_id':nullable(U)},purpose='UC-18 素材變動與合成使用證據索引；無外部觸達。')
+ evt(compliance_policy_event,'M14','','compliance_policy',{'compliance_policy_id':U,**policy_target,**material_target,'action':enum('propose','approve','return'),'company_status':enum('TBD')},purpose='UC-18 制度演練證據；不授權正式顯示或啟用。')
+ envelope={
+diff --git a/events/examples/operations.privacy_request_changed.v1.json b/events/examples/operations.privacy_request_changed.v1.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..34e814f3fb4166d69ee58ae2ec770af3bc326477
+--- /dev/null
++++ b/events/examples/operations.privacy_request_changed.v1.json
+@@ -0,0 +1,22 @@
++{
++  "event_id": "a92d9412-cef9-56e6-940d-a9bac3c922cf",
++  "event_type": "operations.privacy_request_changed",
++  "schema_version": "1.0.0",
++  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++  "producer": "M14",
++  "aggregate_type": "privacy_request",
++  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
++  "aggregate_version": 1,
++  "sequence_no": 1,
++  "occurred_at": "2026-11-22T00:00:00Z",
++  "emitted_at": "2026-11-22T00:00:00Z",
++  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
++  "causation_id": null,
++  "idempotency_key": "operations.privacy_request_changed:synthetic-1",
++  "classification": "internal",
++  "payload_sha256": "9d2ff3b5787187e0c356cb53c701fe066f6fe988225fecf61f44bf878df9b7c1",
++  "payload": {
++    "action": "receive",
++    "status": "needs_supplement"
++  }
++}
+diff --git a/events/examples/operations.security_incident_changed.v1.json b/events/examples/operations.security_incident_changed.v1.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..df803ca5769b0238026f77428c42a69f9012525f
+--- /dev/null
++++ b/events/examples/operations.security_incident_changed.v1.json
+@@ -0,0 +1,21 @@
++{
++  "event_id": "9cb8d24e-66d2-58d0-89fe-fa4414503fc6",
++  "event_type": "operations.security_incident_changed",
++  "schema_version": "1.0.0",
++  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++  "producer": "M14",
++  "aggregate_type": "security_incident",
++  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
++  "aggregate_version": 1,
++  "sequence_no": 1,
++  "occurred_at": "2026-11-22T00:00:00Z",
++  "emitted_at": "2026-11-22T00:00:00Z",
++  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
++  "causation_id": null,
++  "idempotency_key": "operations.security_incident_changed:synthetic-1",
++  "classification": "internal",
++  "payload_sha256": "9ffee72ac0b701d1a019a1fb28700b1780b8398801425328bf733f25bc050cc0",
++  "payload": {
++    "action": "assess"
++  }
++}
+diff --git a/events/examples/operations.vendor_governance_changed.v1.json b/events/examples/operations.vendor_governance_changed.v1.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..757ac21e5de60c472cc016b5c3332b87bde5f23f
+--- /dev/null
++++ b/events/examples/operations.vendor_governance_changed.v1.json
+@@ -0,0 +1,22 @@
++{
++  "event_id": "8450e284-b432-5d2a-88a2-d4d4d785e18c",
++  "event_type": "operations.vendor_governance_changed",
++  "schema_version": "1.0.0",
++  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++  "producer": "M14",
++  "aggregate_type": "vendor_engagement",
++  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
++  "aggregate_version": 1,
++  "sequence_no": 1,
++  "occurred_at": "2026-11-22T00:00:00Z",
++  "emitted_at": "2026-11-22T00:00:00Z",
++  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
++  "causation_id": null,
++  "idempotency_key": "operations.vendor_governance_changed:synthetic-1",
++  "classification": "internal",
++  "payload_sha256": "fffe33a743bce0842c0b1df444894871ecf6129ff3d2c67143fc3d97c717f63b",
++  "payload": {
++    "action": "submit",
++    "status": "pending"
++  }
++}
+diff --git a/events/registry.json b/events/registry.json
+index 062740db8db57e7eaf1853ae7bc6a254d4025238..c6f1b71e58109ea6111a5a691e30b09c963b0b19 100644
+--- a/events/registry.json
++++ b/events/registry.json
+@@ -1023,6 +1023,48 @@
+     "delivery_semantics": "at_least_once",
+     "dedup_key": "consumer:tenant_id:event_id"
+   },
++  {
++    "event_type": "operations.security_incident_changed",
++    "schema_version": "1.0.0",
++    "producer": "M14",
++    "consumers": [],
++    "aggregate_type": "security_incident",
++    "classification": "internal",
++    "purpose": "UC-21-D 資安事件動作索引，須經授權重查，不含調查證據或通知內容。",
++    "schema": "schemas/operations.security_incident_changed.v1.schema.json",
++    "example": "examples/operations.security_incident_changed.v1.json",
++    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
++    "delivery_semantics": "at_least_once",
++    "dedup_key": "consumer:tenant_id:event_id"
++  },
++  {
++    "event_type": "operations.privacy_request_changed",
++    "schema_version": "1.0.0",
++    "producer": "M14",
++    "consumers": [],
++    "aggregate_type": "privacy_request",
++    "classification": "internal",
++    "purpose": "UC-21-E 個資請求進度索引，不含原件、身分證據或回覆內容。",
++    "schema": "schemas/operations.privacy_request_changed.v1.schema.json",
++    "example": "examples/operations.privacy_request_changed.v1.json",
++    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
++    "delivery_semantics": "at_least_once",
++    "dedup_key": "consumer:tenant_id:event_id"
++  },
++  {
++    "event_type": "operations.vendor_governance_changed",
++    "schema_version": "1.0.0",
++    "producer": "M14",
++    "consumers": [],
++    "aggregate_type": "vendor_engagement",
++    "classification": "internal",
++    "purpose": "UC-21-F 供應商治理進度索引，不含條款、存取權限或退出證明。",
++    "schema": "schemas/operations.vendor_governance_changed.v1.schema.json",
++    "example": "examples/operations.vendor_governance_changed.v1.json",
++    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
++    "delivery_semantics": "at_least_once",
++    "dedup_key": "consumer:tenant_id:event_id"
++  },
+   {
+     "event_type": "compliance.material_changed",
+     "schema_version": "1.0.0",
+diff --git a/events/schemas/operations.privacy_request_changed.v1.schema.json b/events/schemas/operations.privacy_request_changed.v1.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..a51d1894fb67dd3f7e055a2e6fadeb75b98b1da1
+--- /dev/null
++++ b/events/schemas/operations.privacy_request_changed.v1.schema.json
+@@ -0,0 +1,140 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://schemas.example.invalid/longgood/operations.privacy_request_changed.v1.schema.json",
++  "title": "operations.privacy_request_changed",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "event_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "event_type": {
++      "const": "operations.privacy_request_changed",
++      "type": "string"
++    },
++    "schema_version": {
++      "const": "1.0.0",
++      "type": "string"
++    },
++    "tenant_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "producer": {
++      "const": "M14",
++      "type": "string"
++    },
++    "aggregate_type": {
++      "const": "privacy_request",
++      "type": "string"
++    },
++    "aggregate_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "aggregate_version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "sequence_no": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "occurred_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "emitted_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "correlation_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "causation_id": {
++      "anyOf": [
++        {
++          "type": "string",
++          "format": "uuid"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
++    "idempotency_key": {
++      "type": "string",
++      "maxLength": 160
++    },
++    "classification": {
++      "const": "internal",
++      "type": "string"
++    },
++    "payload_sha256": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "payload": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "action": {
++          "type": "string",
++          "enum": [
++            "receive",
++            "refresh",
++            "assess",
++            "approve",
++            "process",
++            "reply",
++            "lookup"
++          ]
++        },
++        "status": {
++          "type": "string",
++          "enum": [
++            "needs_supplement",
++            "ready",
++            "review",
++            "approved",
++            "processing",
++            "reply_ready",
++            "reply_pending",
++            "returned",
++            "responded"
++          ]
++        }
++      },
++      "required": [
++        "action",
++        "status"
++      ]
++    }
++  },
++  "required": [
++    "event_id",
++    "event_type",
++    "schema_version",
++    "tenant_id",
++    "producer",
++    "aggregate_type",
++    "aggregate_id",
++    "aggregate_version",
++    "sequence_no",
++    "occurred_at",
++    "emitted_at",
++    "correlation_id",
++    "causation_id",
++    "idempotency_key",
++    "classification",
++    "payload_sha256",
++    "payload"
++  ],
++  "description": "UC-21-E 個資請求進度索引，不含原件、身分證據或回覆內容。"
++}
+diff --git a/events/schemas/operations.security_incident_changed.v1.schema.json b/events/schemas/operations.security_incident_changed.v1.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ad168576c7adc5bf3fbb6e3068f3757309a4d4e
+--- /dev/null
++++ b/events/schemas/operations.security_incident_changed.v1.schema.json
+@@ -0,0 +1,124 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://schemas.example.invalid/longgood/operations.security_incident_changed.v1.schema.json",
++  "title": "operations.security_incident_changed",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "event_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "event_type": {
++      "const": "operations.security_incident_changed",
++      "type": "string"
++    },
++    "schema_version": {
++      "const": "1.0.0",
++      "type": "string"
++    },
++    "tenant_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "producer": {
++      "const": "M14",
++      "type": "string"
++    },
++    "aggregate_type": {
++      "const": "security_incident",
++      "type": "string"
++    },
++    "aggregate_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "aggregate_version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "sequence_no": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "occurred_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "emitted_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "correlation_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "causation_id": {
++      "anyOf": [
++        {
++          "type": "string",
++          "format": "uuid"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
++    "idempotency_key": {
++      "type": "string",
++      "maxLength": 160
++    },
++    "classification": {
++      "const": "internal",
++      "type": "string"
++    },
++    "payload_sha256": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "payload": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "action": {
++          "type": "string",
++          "enum": [
++            "assess",
++            "contain",
++            "preserve",
++            "approve",
++            "verify",
++            "lookup"
++          ]
++        }
++      },
++      "required": [
++        "action"
++      ]
++    }
++  },
++  "required": [
++    "event_id",
++    "event_type",
++    "schema_version",
++    "tenant_id",
++    "producer",
++    "aggregate_type",
++    "aggregate_id",
++    "aggregate_version",
++    "sequence_no",
++    "occurred_at",
++    "emitted_at",
++    "correlation_id",
++    "causation_id",
++    "idempotency_key",
++    "classification",
++    "payload_sha256",
++    "payload"
++  ],
++  "description": "UC-21-D 資安事件動作索引，須經授權重查，不含調查證據或通知內容。"
++}
+diff --git a/events/schemas/operations.vendor_governance_changed.v1.schema.json b/events/schemas/operations.vendor_governance_changed.v1.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca9dc349e8496ef13cf10822b3f191a6382a61ed
+--- /dev/null
++++ b/events/schemas/operations.vendor_governance_changed.v1.schema.json
+@@ -0,0 +1,133 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://schemas.example.invalid/longgood/operations.vendor_governance_changed.v1.schema.json",
++  "title": "operations.vendor_governance_changed",
++  "type": "object",
++  "additionalProperties": false,
++  "properties": {
++    "event_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "event_type": {
++      "const": "operations.vendor_governance_changed",
++      "type": "string"
++    },
++    "schema_version": {
++      "const": "1.0.0",
++      "type": "string"
++    },
++    "tenant_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "producer": {
++      "const": "M14",
++      "type": "string"
++    },
++    "aggregate_type": {
++      "const": "vendor_engagement",
++      "type": "string"
++    },
++    "aggregate_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "aggregate_version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "sequence_no": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "occurred_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "emitted_at": {
++      "type": "string",
++      "format": "date-time",
++      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
++      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
++    },
++    "correlation_id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "causation_id": {
++      "anyOf": [
++        {
++          "type": "string",
++          "format": "uuid"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
++    "idempotency_key": {
++      "type": "string",
++      "maxLength": 160
++    },
++    "classification": {
++      "const": "internal",
++      "type": "string"
++    },
++    "payload_sha256": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "payload": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "action": {
++          "type": "string",
++          "enum": [
++            "submit",
++            "approve",
++            "begin_exit",
++            "check_exit"
++          ]
++        },
++        "status": {
++          "type": "string",
++          "enum": [
++            "pending",
++            "review",
++            "approved",
++            "exiting",
++            "exited"
++          ]
++        }
++      },
++      "required": [
++        "action",
++        "status"
++      ]
++    }
++  },
++  "required": [
++    "event_id",
++    "event_type",
++    "schema_version",
++    "tenant_id",
++    "producer",
++    "aggregate_type",
++    "aggregate_id",
++    "aggregate_version",
++    "sequence_no",
++    "occurred_at",
++    "emitted_at",
++    "correlation_id",
++    "causation_id",
++    "idempotency_key",
++    "classification",
++    "payload_sha256",
++    "payload"
++  ],
++  "description": "UC-21-F 供應商治理進度索引，不含條款、存取權限或退出證明。"
++}
+diff --git a/tests/modules/recovery/test_ux5_governance_composition.py b/tests/modules/recovery/test_ux5_governance_composition.py
+index 59604ad24e711cdc2b4e951bf76af24590fe3272..1c5245139878fd7859075c1a74c9479d82b6a12b 100644
+--- a/tests/modules/recovery/test_ux5_governance_composition.py
++++ b/tests/modules/recovery/test_ux5_governance_composition.py
+@@ -19,9 +19,9 @@ from modules.recovery.composition import GovernancePorts, configure_governance
+ from modules.recovery.privacy_ports import Receipt as PrivacyReceipt
+ from modules.recovery.security_incident_ports import Evidence, Receipt as IncidentReceipt
+ from modules.recovery.vendor_ports import ExitReceipt
+-from test_ux5_privacy_requests import SyntheticSources, catalog as privacy_catalog
+-from test_ux5_security_incident import Synthetic as IncidentSource, catalog as incident_catalog
+-from test_ux5_vendor_governance import Synthetic as VendorSource, catalog as vendor_catalog
++from test_ux5_privacy_requests import SyntheticSources
++from test_ux5_security_incident import Synthetic as IncidentSource
++from test_ux5_vendor_governance import Synthetic as VendorSource
+
+
+ OPS = "/api/v1/operations"
+@@ -101,23 +101,8 @@ def test_synthetic_configuration_is_closed_without_a_synthetic_world():
+
+
+ @pytest.fixture
+-def proposal_config(tmp_path, incident_catalog, privacy_catalog, vendor_catalog):
+-    """Use the existing proposal schemas via bootstrap's registry input, alongside all real events."""
+-    config = PlatformConfig(environment="test")
+-    path = config.event_registry_path
+-    rows = json.loads(path.read_text())
+-    for row in rows:
+-        row["schema"] = str(path.parent / row["schema"])
+-    for module, catalog in ((security_incident, incident_catalog), (privacy, privacy_catalog),
+-                            (vendor, vendor_catalog)):
+-        definition = catalog.require(module.EVENT, producer="M14", aggregate_type=module.AGGREGATE)
+-        rows.append(dict(event_type=definition.event_type, schema_version=definition.schema_version,
+-                         producer=definition.producer, consumers=definition.consumers,
+-                         aggregate_type=definition.aggregate_type, classification=definition.classification,
+-                         schema=str(definition.schema_path)))
+-    registry = tmp_path / "proposal-registry.json"
+-    registry.write_text(json.dumps(rows))
+-    return replace(config, event_registry_path=registry)
++def official_config():
++    return PlatformConfig(environment="test")
+
+
+ class Sources:
+@@ -177,8 +162,15 @@ def sources():
+     assert not source.incident.external_calls and not source.vendor.external_actions
+
+
+-def test_official_catalog_cannot_commit_unregistered_events(sources):
+-    runtime = sources.bootstrap(PlatformConfig(environment="test"))
++def test_missing_governance_events_roll_back(sources, tmp_path):
++    config = PlatformConfig(environment="test")
++    path = config.event_registry_path
++    missing = {module.EVENT for _, _, _, module, _ in sources.cases}
++    rows = [dict(row, schema=str(path.parent / row["schema"]))
++            for row in json.loads(path.read_text()) if row["event_type"] not in missing]
++    registry = tmp_path / "missing-governance.json"
++    registry.write_text(json.dumps(rows))
++    runtime = sources.bootstrap(replace(config, event_registry_path=registry))
+     with TestClient(create_app(runtime)) as client:
+         for root, uid, name, module, body in sources.cases:
+             response = post(client, f"{root}/{uid}", auth(name), body)
+@@ -187,8 +179,8 @@ def test_official_catalog_cannot_commit_unregistered_events(sources):
+     assert not runtime.store.audits() and not runtime.store.outbox() and not runtime.store._receipts
+
+
+-def test_rebuild_preserves_receipts_but_not_revoked_authority(sources, proposal_config):
+-    runtime = sources.bootstrap(proposal_config)
++def test_rebuild_preserves_receipts_but_not_revoked_authority(sources, official_config):
++    runtime = sources.bootstrap(official_config)
+     store = runtime.store
+     with TestClient(create_app(runtime)) as first:
+         originals = {}
+@@ -227,8 +219,8 @@ def test_rebuild_preserves_receipts_but_not_revoked_authority(sources, proposal_
+     assert [a.outcome for a in store.audits()] == ["success"] * 3 + ["denied"] * 6
+
+
+-def test_two_apps_race_for_version_zero(sources, proposal_config):
+-    runtime = sources.bootstrap(proposal_config)
++def test_two_apps_race_for_version_zero(sources, official_config):
++    runtime = sources.bootstrap(official_config)
+     with TestClient(create_app(runtime)) as first, TestClient(create_app(runtime)) as second, \
+             ThreadPoolExecutor(max_workers=2) as pool:
+         for root, uid, name, module, body in sources.cases:
+@@ -251,8 +243,8 @@ def test_two_apps_race_for_version_zero(sources, proposal_config):
+     dict(incident_evidence=None, privacy_originals=None, vendor_assessments=None),
+     dict(incident_receipts=object(), privacy_receipts=object(), vendor_scopes=object()),
+ ])
+-def test_incomplete_adapters_close_even_the_first_command(sources, proposal_config, missing):
+-    runtime = sources.bootstrap(proposal_config, **missing)
++def test_incomplete_adapters_close_even_the_first_command(sources, official_config, missing):
++    runtime = sources.bootstrap(official_config, **missing)
+     with TestClient(create_app(runtime)) as client:
+         for root, uid, name, _, body in sources.cases:
+             response = post(client, f"{root}/{uid}", auth(name), body)
+@@ -261,12 +253,12 @@ def test_incomplete_adapters_close_even_the_first_command(sources, proposal_conf
+     assert not runtime.store._receipts and not runtime.store.outbox()
+
+
+-def test_authority_outage_does_not_leak_provider_details(sources, proposal_config, monkeypatch):
++def test_authority_outage_does_not_leak_provider_details(sources, official_config, monkeypatch):
+     def unavailable(*args):
+         raise TimeoutError("internal access projection")
+
+     monkeypatch.setattr(sources, "allowed", unavailable)
+-    runtime = sources.bootstrap(proposal_config)
++    runtime = sources.bootstrap(official_config)
+     with TestClient(create_app(runtime), raise_server_exceptions=False) as client:
+         for root, uid, name, _, body in sources.cases:
+             response = post(client, f"{root}/{uid}", auth(name), body)
+@@ -275,8 +267,8 @@ def test_authority_outage_does_not_leak_provider_details(sources, proposal_confi
+     assert not runtime.store._receipts and not runtime.store.outbox()
+
+
+-def test_client_claims_never_replace_server_evidence_and_lost_original_blocks_replay(sources, proposal_config):
+-    runtime = sources.bootstrap(proposal_config)
++def test_client_claims_never_replace_server_evidence_and_lost_original_blocks_replay(sources, official_config):
++    runtime = sources.bootstrap(official_config)
+     with TestClient(create_app(runtime)) as client:
+         path = f"{INCIDENT}/{sources.incident.facts.incident_id}"
+         assert client.get(path + "?unused=1", headers=auth(REVIEWER)).status_code == 422
+@@ -308,8 +300,8 @@ def commit(client, path, name, version, action, **fields):
+     return response.json()
+
+
+-def test_incident_needs_actual_proofs_and_replays_historical_lookup_after_rebuild(sources, proposal_config):
+-    runtime = sources.bootstrap(proposal_config)
++def test_incident_needs_actual_proofs_and_replays_historical_lookup_after_rebuild(sources, official_config):
++    runtime = sources.bootstrap(official_config)
+     source = sources.incident
+     facts = source.facts
+     uid = facts.incident_id
+@@ -355,8 +347,8 @@ def test_incident_needs_actual_proofs_and_replays_historical_lookup_after_rebuil
+     assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 6
+
+
+-def test_privacy_lookup_requires_bound_original_and_limits_service_case(sources, proposal_config):
+-    runtime = sources.bootstrap(proposal_config)
++def test_privacy_lookup_requires_bound_original_and_limits_service_case(sources, official_config):
++    runtime = sources.bootstrap(official_config)
+     source = sources.privacy
+     uid = source.original.request_id
+     path = f"{PRIVACY}/{uid}"
+@@ -384,8 +376,8 @@ def test_privacy_lookup_requires_bound_original_and_limits_service_case(sources,
+     assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 5
+
+
+-def test_vendor_eligibility_and_exit_read_original_obligations_only(sources, proposal_config):
+-    runtime = sources.bootstrap(proposal_config)
++def test_vendor_eligibility_and_exit_read_original_obligations_only(sources, official_config):
++    runtime = sources.bootstrap(official_config)
+     source = sources.vendor
+     uid = source.source.engagement_id
+     path = f"{VENDOR}/{uid}"
+diff --git a/tests/modules/recovery/test_ux5_privacy_http.py b/tests/modules/recovery/test_ux5_privacy_http.py
+index 6585c90273555da68e3abe647096a4c42b872edf..5dd5283c9dd9478ac936dc0088ea616994ac2402 100644
+--- a/tests/modules/recovery/test_ux5_privacy_http.py
++++ b/tests/modules/recovery/test_ux5_privacy_http.py
+@@ -1,6 +1,6 @@
+ """UX5-OPS-DEV-5: the privacy HTTP adapter over the real PrivacyRequests core.
+
+-An isolated FastAPI app, fake ports and a proposal-only EventCatalog. No shared app,
++An isolated FastAPI app, fake ports and the generated EventCatalog. No shared app,
+ route, OpenAPI, RBAC or public event registry is touched.
+ """
+ from copy import deepcopy
+@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
+ from fastapi.testclient import TestClient
+
+ from longhao_platform.app import SyntheticAuthenticator
+-from longhao_platform.contracts import EventCatalog, PlatformConfig
++from longhao_platform.contracts import EventCatalog
+ from longhao_platform.types import PlatformError
+ from modules.recovery.privacy import AGGREGATE
+ from modules.recovery.privacy_http import PRIVACY_PATH, create_privacy_router
+@@ -402,14 +402,13 @@ def test_restricted_investigation_data_never_reaches_service_or_customer(http):
+
+
+ def test_unregistered_event_contract_is_rejected_and_rolled_back(catalog):
+-    official = EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
+-    http = Http(Scenario(official))
++    http = Http(Scenario(EventCatalog([])))
+     key = f"http:{uuid4()}"
+     body = {"action": "receive"}
+     http.reject("owner", body, 500, "EVENT_CONTRACT_NOT_REGISTERED", key=key, version=0)
+     assert http.s.record() is None and not http.s.store.outbox() and not http.s.store.audits()
+     assert http.get("owner").status_code == 404
+-    # Only the isolated store switches to the proposal. No receipt survived the failed transaction.
++    # Restore the generated catalog. No receipt survived the failed transaction.
+     http.s.store.catalog = catalog
+     retry = http.post("owner", body, key=key, version=0)
+     assert retry.status_code == 200 and retry.headers["idempotency-replayed"] == "false"
+diff --git a/tests/modules/recovery/test_ux5_privacy_requests.py b/tests/modules/recovery/test_ux5_privacy_requests.py
+index c41acfb65cb9ee28bdd4070466d3eb0e3a281c80..5ac9bca0adbc358482b3d99cb673ee7554f87802 100644
+--- a/tests/modules/recovery/test_ux5_privacy_requests.py
++++ b/tests/modules/recovery/test_ux5_privacy_requests.py
+@@ -1,5 +1,4 @@
+-"""UC-21-E through the real CommandBus, atomic store and an isolated proposal catalog."""
+-import json
++"""UC-21-E through the real CommandBus, atomic store and the generated event catalog."""
+ from dataclasses import replace
+ from datetime import datetime, timezone
+ from hashlib import sha256
+@@ -8,7 +7,7 @@ from uuid import UUID, uuid4
+ import pytest
+
+ from longhao_platform.bus import CommandBus
+-from longhao_platform.contracts import ROOT, EventCatalog, EventDefinition
++from longhao_platform.contracts import EventCatalog, PlatformConfig
+ from longhao_platform.store import InMemoryAtomicStore
+ from longhao_platform.types import Command, PlatformError, Principal
+ from modules.recovery.privacy import AGGREGATE, COMMAND, EVENT, PrivacyRequests
+@@ -16,25 +15,9 @@ from modules.recovery.privacy_ports import Original, Receipt, ScopeItem
+
+
+ @pytest.fixture
+-def catalog(tmp_path):
+-    # Preserve envelope validation. Only this test catalog knows the proposed event.
+-    schema = json.loads((ROOT / "events/schemas/operations.recovery_recorded.v1.schema.json").read_text())
+-    schema.pop("$id")
+-    schema["title"] = EVENT
+-    fields = schema["properties"]
+-    fields["event_type"]["const"] = EVENT
+-    fields["aggregate_type"]["const"] = AGGREGATE
+-    fields["payload"] = {
+-        "type": "object", "additionalProperties": False, "required": ["action", "status"],
+-        "properties": {
+-            "action": {"enum": ["receive", "refresh", "assess", "approve", "process", "reply", "lookup"]},
+-            "status": {"enum": ["needs_supplement", "ready", "review", "approved", "processing",
+-                                "reply_ready", "reply_pending", "returned", "responded"]},
+-        },
+-    }
+-    path = tmp_path / "proposal.json"
+-    path.write_text(json.dumps(schema))
+-    return EventCatalog([EventDefinition(EVENT, "1.0.0", "M14", (), AGGREGATE, "internal", path)])
++def catalog(_tmp_path=None):
++    # The workbench bridge also calls this fixture with its temporary directory.
++    return EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
+
+
+ class SyntheticSources:
+@@ -492,8 +475,7 @@ def test_maker_cannot_approve_even_with_two_roles(case):
+
+
+ def test_missing_event_contract_aborts_state_audit_outbox_and_receipt(catalog):
+-    canonical = EventCatalog.load(ROOT / "events/registry.json")
+-    case = Scenario(canonical)
++    case = Scenario(EventCatalog([]))
+     command = case.command("receive")
+     case.reject(command, case.owner, 500, "EVENT_CONTRACT_NOT_REGISTERED")
+     assert case.effects() == (None, [], ())
+diff --git a/tests/modules/recovery/test_ux5_security_incident.py b/tests/modules/recovery/test_ux5_security_incident.py
+index 55d6f391146697b2393735210cb0528895a237a2..cb7c99182a3f0070400e2171d22fcfa95348c1e7 100644
+--- a/tests/modules/recovery/test_ux5_security_incident.py
++++ b/tests/modules/recovery/test_ux5_security_incident.py
+@@ -1,5 +1,4 @@
+ """UC-21-D synthetic projections on the real bus, store and schema validator."""
+-import json
+ from concurrent.futures import ThreadPoolExecutor
+ from copy import deepcopy
+ from dataclasses import replace
+@@ -10,7 +9,7 @@ from uuid import uuid4
+ import pytest
+
+ from longhao_platform.bus import CommandBus
+-from longhao_platform.contracts import ROOT, EventCatalog, EventDefinition
++from longhao_platform.contracts import ROOT, EventCatalog, PlatformConfig
+ from longhao_platform.store import InMemoryAtomicStore
+ from longhao_platform.types import Command, PlatformError, Principal, utc_now
+ from modules.recovery.security_incident import AGGREGATE, COMMAND, EVENT, SecurityIncidents
+@@ -48,20 +47,9 @@ def test_scope_change_invalidates_approval(case):
+
+
+ @pytest.fixture
+-def catalog(tmp_path):
+-    schema = json.loads((ROOT / "events/schemas/operations.recovery_recorded.v1.schema.json").read_text())
+-    schema.pop("$id")
+-    schema["title"] = EVENT
+-    fields = schema["properties"]
+-    fields["event_type"]["const"] = EVENT
+-    fields["aggregate_type"]["const"] = AGGREGATE
+-    fields["payload"] = {
+-        "type": "object", "additionalProperties": False, "required": ["action"],
+-        "properties": {"action": {"enum": ["assess", "contain", "preserve", "approve", "verify", "lookup"]}},
+-    }
+-    path = tmp_path / "incident-proposal.json"
+-    path.write_text(json.dumps(schema))
+-    return EventCatalog([EventDefinition(EVENT, "1.0.0", "M14", (), AGGREGATE, "internal", path)])
++def catalog(_tmp_path=None):
++    # The workbench bridge also calls this fixture with its temporary directory.
++    return EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
+
+
+ class Synthetic:
+@@ -736,7 +724,7 @@ def test_event_contract_rollback_and_retry_same_key(case, catalog, missing):
+     case.receipt()
+     cmd = case.command("lookup")
+     if missing:
+-        case.store.catalog = EventCatalog.load(ROOT / "events/registry.json")
++        case.store.catalog = EventCatalog([])
+         error = "EVENT_CONTRACT_NOT_REGISTERED"
+     else:
+         definition = catalog.get(EVENT)
+diff --git a/tests/modules/recovery/test_ux5_security_incident_http.py b/tests/modules/recovery/test_ux5_security_incident_http.py
+index d2a0dcd0c9ef6ebd4fed36446f8ae60b9d727ac4..fe959eaf0b6d9c272c4a03cb1d889b7fc74bfba9 100644
+--- a/tests/modules/recovery/test_ux5_security_incident_http.py
++++ b/tests/modules/recovery/test_ux5_security_incident_http.py
+@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
+ from fastapi.testclient import TestClient
+
+ from longhao_platform.app import SyntheticAuthenticator
+-from longhao_platform.contracts import EventCatalog, PlatformConfig
++from longhao_platform.contracts import EventCatalog
+ from longhao_platform.types import PlatformError
+ from modules.recovery.security_incident import AGGREGATE
+ from modules.recovery.security_incident_http import create_security_incident_router
+@@ -406,12 +406,11 @@ def test_http_journey_preserves_unknown_impact_and_separates_repair_from_deliver
+
+ def test_absent_contract_rolls_back_state_history_audit_outbox_and_key(http, catalog):
+     case = http.case
+-    official = EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
+     for action, body in (("assess", {"digest": case.source.facts.digest}), ("contain", {})):
+         if action == "contain":
+             case.stage(action, "contained")
+         key = f"retry:{uuid4()}"
+-        case.store.catalog = official
++        case.store.catalog = EventCatalog([])
+         http.reject("owner", {"action": action, **body}, 500, "EVENT_CONTRACT_NOT_REGISTERED", key=key)
+         case.store.catalog = catalog
+         reply = http.post("owner", {"action": action, **body}, key=key)
+diff --git a/tests/modules/recovery/test_ux5_trusted_governance.py b/tests/modules/recovery/test_ux5_trusted_governance.py
+index 8e6142e1ed12d57d3c944af6c89e4f7f349399bc..11f162886c731c488d5a73eaf5a7d15bd075245b 100644
+--- a/tests/modules/recovery/test_ux5_trusted_governance.py
++++ b/tests/modules/recovery/test_ux5_trusted_governance.py
+@@ -1,30 +1,35 @@
+ """G20-04 via the shared middleware and the steward's recovery router inclusion."""
++from copy import deepcopy
+ from dataclasses import replace
+-from uuid import uuid4
++from uuid import UUID, uuid4
+
+ import pytest
+ from fastapi.testclient import TestClient
+
+ from longhao_platform.app import PlatformRuntime
+-from longhao_platform.contracts import PlatformConfig
++from longhao_platform.contracts import ROOT, PlatformConfig
+ from longhao_platform.http import create_app
+ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+-from longhao_platform.types import PlatformError
++from longhao_platform.types import Command, PlatformError
+ from modules.recovery.composition import configure_trusted_governance
+ from modules.recovery.sources import CaseGrant, TrustedGovernanceSources
+ from modules.recovery.http import create_router
+ import test_ux5_governance_composition as flows
+ from test_ux5_governance_composition import (
+     OPS, PRIVACY, OWNER, CHECKER, CONTRACT, VENDOR, auth, post, commit,
+-    incident_catalog, privacy_catalog, vendor_catalog, proposal_config, local_state,
++    official_config, local_state,
+ )
+
+
+ class Issuer:
++    foreign_tenant = uuid4()
++
+     def authenticate(self, request):
+         for persona in PERSONAS_BY_KEY.values():
+             if request.headers.get("authorization") == persona.authorization:
+                 return persona.principal()
++            if request.headers.get("authorization") == "other-" + persona.key:
++                return replace(persona.principal(), tenant_id=self.foreign_tenant)
+         raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+
+
+@@ -78,8 +83,8 @@ def native():
+     assert not sources.incident.external_calls and not sources.vendor.external_actions
+
+
+-def test_official_rollback(native):
+-    flows.test_official_catalog_cannot_commit_unregistered_events(native)
++def test_missing_events_roll_back(native, tmp_path):
++    flows.test_missing_governance_events_roll_back(native, tmp_path)
+
+
+ @pytest.mark.parametrize("flow", [
+@@ -88,38 +93,78 @@ def test_official_rollback(native):
+     flows.test_vendor_eligibility_and_exit_read_original_obligations_only,
+     flows.test_client_claims_never_replace_server_evidence_and_lost_original_blocks_replay,
+ ])
+-def test_native_http_regressions(native, proposal_config, flow):
+-    flow(native, proposal_config)
++def test_native_http_regressions(native, official_config, flow):
++    flow(native, official_config)
+
+
+-def test_lost_store_cannot_recreate_original(native, proposal_config):
+-    runtime = native.bootstrap(proposal_config)
++def test_lost_store_cannot_recreate_original(native, official_config):
++    runtime = native.bootstrap(official_config)
++    store = runtime.store
++    assert runtime.config.event_registry_path == ROOT / "events/registry.json"
++    assert store.catalog is runtime.catalog
+     originals = {}
+     with TestClient(create_app(runtime)) as first:
+         for root, uid, name, module, body in native.cases:
+             path = f"{root}/{uid}"
+             response = post(first, path, auth(name), body)
+             assert response.status_code == 200, response.text
++            assert response.headers["idempotency-replayed"] == "false"
+             originals[path] = response.json()
+-            event = runtime.store.outbox()[-1]
+-            audit = runtime.store.audits()[-1]
++            actor = PERSONAS_BY_KEY[name].principal()
++            command = Command(module.COMMAND, module.AGGREGATE, uid, 0, "original-key", body)
++            receipt = store.receipt(command, actor)
++            row = store.aggregate(actor.tenant_id, module.AGGREGATE, uid)
++            audit, event = store.audits()[-1], store.outbox()[-1]
+             assert audit.action == module.COMMAND and audit.outcome == "success"
+-            assert audit.actor_id == PERSONAS_BY_KEY[name].id
+-            assert audit.resource_id == event.aggregate_id == uid
+-            assert event.event_type == module.EVENT and event.aggregate_version == 1
++            assert audit.actor_id == actor.actor_id
++            assert audit.tenant_id == event.tenant_id == row.tenant_id == actor.tenant_id
++            assert audit.resource_type == event.aggregate_type == row.aggregate_type == module.AGGREGATE
++            assert audit.resource_id == event.aggregate_id == row.aggregate_id == receipt.aggregate_id == uid
++            assert audit.correlation_id == event.correlation_id == UUID(response.headers["x-correlation-id"])
++            assert event.event_type == module.EVENT and event.sequence_no == 1
++            assert event.aggregate_version == row.version == receipt.version == originals[path]["version"] == 1
++            assert receipt.event_ids == (event.event_id,)
++            expected = {"action": body["action"]}
++            if root != flows.INCIDENT:
++                expected["status"] = row.state["status"]
++            assert receipt.response == event.payload == expected
++            assert all(originals[path][field] == value for field, value in expected.items())
++            assert len(store._aggregates) == len(store._receipts) == len(originals)
++            assert len(store.audits()) == len(store.outbox()) == len(originals)
++
++    def effects():
++        return deepcopy(store._aggregates), deepcopy(store._receipts), store.outbox()
++
++    committed = effects()
+     with TestClient(create_app(runtime)) as again:
+         for root, uid, name, _, body in native.cases:
+             path = f"{root}/{uid}"
++            audits = store.audits()
+             replay = post(again, path, auth(name), body)
+-            assert replay.headers["idempotency-replayed"] == "true" and replay.json() == originals[path]
+-            assert post(again, path, auth(name), body, version=1).status_code == 409
+-            assert post(again, path, auth(CHECKER), body).status_code == 403
++            assert replay.status_code == 200 and replay.json() == originals[path]
++            assert replay.headers["idempotency-replayed"] == "true"
++            assert store.audits() == audits and effects() == committed
++            conflict = post(again, path, auth(name), body, version=1)
++            assert conflict.status_code == 409 and conflict.json()["code"] == "IDEMPOTENCY_PAYLOAD_CONFLICT"
++            assert store.audits() == audits and effects() == committed
++            stale = post(again, path, auth(name), body, key="stale-writer")
++            assert stale.status_code == 412 and stale.json()["code"] == "STALE_AGGREGATE_VERSION"
++            assert store.audits() == audits and effects() == committed
++
++            foreign = post(again, path, {"Authorization": "other-" + name}, body)
++            assert store.audits()[-1].tenant_id == Issuer.foreign_tenant
++            other = post(again, path, auth(CHECKER), body)
+             native.grants.remove((PERSONAS_BY_KEY[name].principal(), uid, body["action"]))
+-            assert post(again, path, auth(name), body).status_code == 403
++            revoked = post(again, path, auth(name), body)
++            for denial in (foreign, other, revoked):
++                assert denial.status_code == 403 and "version" not in denial.json()
++                assert "idempotency-replayed" not in denial.headers
+             native.grant(name, uid, body["action"])
+-    assert len(runtime.store._receipts) == len(runtime.store.outbox()) == 3
++            assert store.audits()[:len(audits)] == audits
++            assert [a.outcome for a in store.audits()[len(audits):]] == ["denied"] * 3
++            assert effects() == committed
+
+-    restarted = native.bootstrap(proposal_config)
++    restarted = native.bootstrap(official_config)
+     with TestClient(create_app(restarted)) as empty:
+         for root, uid, name, _, body in native.cases:
+             path = f"{root}/{uid}"
+@@ -131,9 +176,9 @@ def test_lost_store_cannot_recreate_original(native, proposal_config):
+     assert [a.outcome for a in restarted.store.audits()] == ["denied"] * 3
+
+
+-def test_return_for_missing_terms_preserves_first_proposal(native, proposal_config):
++def test_return_for_missing_terms_preserves_first_proposal(native, official_config):
+     native.vendor.evaluate(exit=None)
+-    runtime = native.bootstrap(proposal_config)
++    runtime = native.bootstrap(official_config)
+     uid = native.vendor.source.engagement_id
+     path = f"{VENDOR}/{uid}"
+     native.grant(CHECKER, uid, "approve")
+@@ -152,8 +197,8 @@ def test_return_for_missing_terms_preserves_first_proposal(native, proposal_conf
+         assert len(runtime.store._receipts) == len(runtime.store.outbox()) == 3
+
+
+-def test_native_config_requires_separate_issuer_and_cannot_rebind(native, proposal_config):
+-    for config in (proposal_config, replace(proposal_config, synthetic_providers=False)):
++def test_native_config_requires_separate_issuer_and_cannot_rebind(native, official_config):
++    for config in (official_config, replace(official_config, synthetic_providers=False)):
+         runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
+         with pytest.raises(PlatformError, match="GOVERNANCE_RUNTIME_INVALID"):
+             configure_trusted_governance(runtime, native.adapters())
+@@ -163,7 +208,7 @@ def test_native_config_requires_separate_issuer_and_cannot_rebind(native, propos
+     )
+     with pytest.raises(PlatformError, match="GOVERNANCE_RUNTIME_INVALID"):
+         configure_trusted_governance(production, native.adapters())
+-    runtime = bootstrap(proposal_config)
++    runtime = bootstrap(official_config)
+     with pytest.raises(PlatformError, match="GOVERNANCE_PORTS_INVALID"):
+         configure_trusted_governance(runtime, native.ports)
+     configure_trusted_governance(runtime, native.adapters())
+@@ -171,8 +216,8 @@ def test_native_config_requires_separate_issuer_and_cannot_rebind(native, propos
+         configure_trusted_governance(runtime, native.adapters())
+
+
+-def test_no_implicit_rights_when_missing_or_wrong_grant(native, proposal_config, monkeypatch):
+-    runtime = native.bootstrap(proposal_config)
++def test_no_implicit_rights_when_missing_or_wrong_grant(native, official_config, monkeypatch):
++    runtime = native.bootstrap(official_config)
+     root, uid, name, module, body = native.cases[1]
+     path = f"{root}/{uid}"
+     actor = PERSONAS_BY_KEY[name].principal()
+@@ -201,8 +246,8 @@ def test_no_implicit_rights_when_missing_or_wrong_grant(native, proposal_config,
+     assert not runtime.store.outbox() and not runtime.store._receipts
+
+
+-def test_incomplete_native_projections_deny_before_first_command(native, proposal_config):
+-    runtime = native.bootstrap(proposal_config, incident_receipts=None, privacy_originals=None,
++def test_incomplete_native_projections_deny_before_first_command(native, official_config):
++    runtime = native.bootstrap(official_config, incident_receipts=None, privacy_originals=None,
+                                vendor_assessments=None)
+     with TestClient(create_app(runtime)) as client:
+         for root, uid, name, _, body in native.cases:
+@@ -210,8 +255,8 @@ def test_incomplete_native_projections_deny_before_first_command(native, proposa
+     assert not runtime.store.outbox() and not runtime.store._receipts
+
+
+-def test_original_type_tenant_and_synthetic_flags_are_not_coerced(native, proposal_config):
+-    runtime = native.bootstrap(proposal_config)
++def test_original_type_tenant_and_synthetic_flags_are_not_coerced(native, official_config):
++    runtime = native.bootstrap(official_config)
+     with TestClient(create_app(runtime)) as client:
+         for (root, uid, name, _, body), provider, attr in zip(
+             native.cases, (native.incident, native.privacy, native.vendor), ("facts", "original", "source"),
+@@ -230,8 +275,8 @@ def test_original_type_tenant_and_synthetic_flags_are_not_coerced(native, propos
+     assert not runtime.store.outbox() and not runtime.store._receipts
+
+
+-def test_authority_revoked_during_original_read_blocks_replay(native, proposal_config, monkeypatch):
+-    runtime = native.bootstrap(proposal_config)
++def test_authority_revoked_during_original_read_blocks_replay(native, official_config, monkeypatch):
++    runtime = native.bootstrap(official_config)
+     root, uid, name, _, body = native.cases[1]
+     path = f"{root}/{uid}"
+     read = native.privacy.read
+diff --git a/tests/modules/recovery/test_ux5_vendor_governance.py b/tests/modules/recovery/test_ux5_vendor_governance.py
+index 674438ee90d1dd9b57d9858580ed5287aa062759..bae7862ce338ff460d2672d81120b776af295599 100644
+--- a/tests/modules/recovery/test_ux5_vendor_governance.py
++++ b/tests/modules/recovery/test_ux5_vendor_governance.py
+@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
+ import pytest
+
+ from longhao_platform.bus import CommandBus
+-from longhao_platform.contracts import ROOT, EventCatalog, EventDefinition
++from longhao_platform.contracts import EventCatalog, PlatformConfig
+ from longhao_platform.store import InMemoryAtomicStore
+ from longhao_platform.types import Command, PlatformError, Principal, utc_now
+ from modules.recovery.vendor import AGGREGATE, COMMAND, EVENT, VendorGovernance
+@@ -17,23 +17,9 @@ from modules.recovery.vendor_ports import ExitReceipt, Terms, VendorScope
+
+
+ @pytest.fixture
+-def catalog(tmp_path):
+-    schema = json.loads((ROOT / "events/schemas/operations.recovery_recorded.v1.schema.json").read_text())
+-    schema.pop("$id")
+-    schema["title"] = EVENT
+-    fields = schema["properties"]
+-    fields["event_type"]["const"] = EVENT
+-    fields["aggregate_type"]["const"] = AGGREGATE
+-    fields["payload"] = {
+-        "type": "object", "additionalProperties": False, "required": ["action", "status"],
+-        "properties": {
+-            "action": {"enum": ["submit", "approve", "begin_exit", "check_exit"]},
+-            "status": {"enum": ["pending", "review", "approved", "exiting", "exited"]},
+-        },
+-    }
+-    path = tmp_path / "vendor-proposal.json"
+-    path.write_text(json.dumps(schema))
+-    return EventCatalog([EventDefinition(EVENT, "1.0.0", "M14", (), AGGREGATE, "internal", path)])
++def catalog(_tmp_path=None):
++    # The workbench bridge also calls this fixture with its temporary directory.
++    return EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
+
+
+ class Synthetic:
+@@ -598,16 +584,16 @@ def test_receipt_projection_failure_does_not_consume_key(case):
+
+
+ @pytest.mark.parametrize("missing", [True, False])
+-def test_event_failure_leaves_no_business_write_or_receipt(case, missing):
++def test_event_failure_leaves_no_business_write_or_receipt(case, missing, tmp_path):
+     case.act("submit")
+     cmd = case.command("approve", **case.view()["target"])
+-    proposal = case.store.catalog
++    official = case.store.catalog
+     if missing:
+-        case.store.catalog = EventCatalog.load(ROOT / "events/registry.json")
++        case.store.catalog = EventCatalog([])
+         code = "EVENT_CONTRACT_NOT_REGISTERED"
+     else:
+-        definition = proposal.get(EVENT)
+-        invalid = definition.schema_path.with_name("incompatible.json")
++        definition = official.get(EVENT)
++        invalid = tmp_path / "incompatible.json"
+         schema = json.loads(definition.schema_path.read_text())
+         schema["properties"]["payload"]["properties"]["status"] = {"const": "pending"}
+         invalid.write_text(json.dumps(schema))
+@@ -615,7 +601,7 @@ def test_event_failure_leaves_no_business_write_or_receipt(case, missing):
+         code = "EVENT_SCHEMA_VALIDATION_FAILED"
+     case.reject(cmd, case.checker, code)
+     assert case.view()["status"] == "review"
+-    case.store.catalog = proposal
++    case.store.catalog = official
+     result = case.core.execute(cmd, case.checker)
+     assert not result.replayed and case.view()["status"] == "approved"
+     row, audits, events, external = case.snapshot()
+diff --git a/tests/modules/recovery/test_ux5_vendor_http.py b/tests/modules/recovery/test_ux5_vendor_http.py
+index 988c76b7e00e714393ebec9be3ed35e2444cc4f8..6a048dccb51da0e1046e753a17a0665cfb38dac7 100644
+--- a/tests/modules/recovery/test_ux5_vendor_http.py
++++ b/tests/modules/recovery/test_ux5_vendor_http.py
+@@ -1,4 +1,4 @@
+-"""UC-21-F via TestClient, with the DEV-8 core, synthetic ports and test catalog."""
++"""UC-21-F via TestClient, with the DEV-8 core, synthetic ports and the generated catalog."""
+ from concurrent.futures import ThreadPoolExecutor
+ from copy import deepcopy
+ from dataclasses import replace
+@@ -407,11 +407,11 @@ def test_unregistered_event_rolls_back_and_does_not_consume_key(http, initial):
+         http.approve()
+         http.act(BEGIN, "exiting")
+         body, status = CHECK, "exiting"
+-    proposal = case.store.catalog
+-    case.store.catalog = EventCatalog.load(PlatformConfig().event_registry_path)
++    official = case.store.catalog
++    case.store.catalog = EventCatalog([])
+     key = "x" * 128
+     http.reject(body, 500, "EVENT_CONTRACT_NOT_REGISTERED", key=key)
+-    case.store.catalog = proposal
++    case.store.catalog = official
+     http.act(body, status, key=key)
+
+
+diff --git a/tests/modules/recovery/ux5-privacy-workbench.test.mjs b/tests/modules/recovery/ux5-privacy-workbench.test.mjs
+index a810d146e115832a400cb942e28c9bff9e87aff7..071608edc703a5c021d5b7c58a00bde6d5457817 100644
+--- a/tests/modules/recovery/ux5-privacy-workbench.test.mjs
++++ b/tests/modules/recovery/ux5-privacy-workbench.test.mjs
+@@ -97,7 +97,7 @@ from test_ux5_privacy_http import Http, Scenario, catalog
+
+ config = PlatformConfig(environment="test")
+ with TemporaryDirectory() as tmp:
+-    proposed = catalog.__wrapped__(Path(tmp))
++    official = catalog.__wrapped__(Path(tmp))
+     for line in sys.stdin:
+         args = json.loads(line)
+         if "start" in args:
+@@ -106,7 +106,7 @@ with TemporaryDirectory() as tmp:
+                 client = TestClient(create_app(PlatformRuntime.bootstrap(config)))
+                 uid = uuid4()
+             else:
+-                s = Scenario(EventCatalog.load(config.event_registry_path) if kind == "official" else proposed)
++                s = Scenario(EventCatalog([]) if kind == "missing-event" else official)
+                 h = Http(s)
+                 h.auth._principals["token-both"] = s.actor("compliance_reviewer", "compliance_supervisor")
+                 client, uid = h.client, s.uid
+@@ -231,8 +231,8 @@ test("shared App rejects an unknown identity before disclosing a privacy case",
+   assert.ok(!ui.button("受理原案") && !ui.find("#privacy-detail"));
+ });
+
+-test("DEV-5 + official registry rejects receive and rolls back with no success or retry", async t => {
+-  const ui = await scenario(t, "official");
++test("DEV-5 + missing event contract rejects receive and rolls back with no success or retry", async t => {
++  const ui = await scenario(t, "missing-event");
+   ui.type();
+   await ui.click("受理原案");
+   await ui.alert("事件契約尚未登錄");
+diff --git a/tests/modules/recovery/ux5-vendor-workbench.test.mjs b/tests/modules/recovery/ux5-vendor-workbench.test.mjs
+index 2e93c4eab1dee174cc862d81149d99a8b5a37409..26e71beb59c9a7987e5f193ecc10ca4648a1a609 100644
+--- a/tests/modules/recovery/ux5-vendor-workbench.test.mjs
++++ b/tests/modules/recovery/ux5-vendor-workbench.test.mjs
+@@ -116,12 +116,12 @@ from test_ux5_vendor_http import Case, Http, catalog, BEGIN, CHECK
+
+ config = PlatformConfig(environment="test")
+ with TemporaryDirectory() as tmp:
+-    proposed = catalog.__wrapped__(Path(tmp))
++    official = catalog.__wrapped__(Path(tmp))
+     for line in sys.stdin:
+         args = json.loads(line)
+         if "start" in args:
+             mode = args["start"]
+-            case = Case(EventCatalog.load(config.event_registry_path) if mode == "official" else proposed)
++            case = Case(EventCatalog([]) if mode == "missing-event" else official)
+             h = Http(case)
+             client = TestClient(create_app(PlatformRuntime.bootstrap(config, discover_modules=False))) if mode == "shared" else h.client
+             p = case.provider
+@@ -659,8 +659,8 @@ for (const late of ["GET", "eligible", "POST"]) {
+   });
+ }
+
+-test("official event catalog rolls back the command and never enters receipt recovery", async t => {
+-  const ui = await scenario(t, "official");
++test("missing event contract rolls back the command and never enters receipt recovery", async t => {
++  const ui = await scenario(t, "missing-event");
+   await ui.query();
+   await ui.click("送審供應商方案");
+   await ui.alert("事件契約尚未登錄");

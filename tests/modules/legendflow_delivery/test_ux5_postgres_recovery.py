@@ -1,0 +1,241 @@
+"""UX5-DELIVERY-DEV-8: cross-process recovery against real PostgreSQL.
+
+Every scenario below rebuilds the repository, service and every fake
+provider port from scratch inside a freshly spawned OS process (verified by
+comparing ``os.getpid()``), so nothing survives except what actually
+committed to PostgreSQL. ``NOT RUN`` (hard failure) when no disposable
+PostgreSQL 16+ toolchain is available.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ProcessPoolExecutor
+import json
+import multiprocessing
+import os
+from uuid import uuid4
+
+import pytest
+
+from conftest import (
+    ENTITLEMENT_A1, MEMBER_A, MEMBER_B, NOW, OPERATOR, PUBLICATION_X, RECIPIENT_A1, TENANT,
+    WEBHOOK_KEY_ID, WEBHOOK_SECRET, sign_webhook,
+)
+from modules.legendflow_delivery.domain import UnauthorizedError
+from modules.legendflow_delivery.repository import Scope
+from test_ux5_persistent_composition import _created, _host, cluster, pg
+
+WEBHOOK_PATH = "/api/v1/webhooks/message-receipts"
+#: dispatch_publication's own key format (publication_id:recipient_id:channel); predictable
+#: without reading anything back, since there is exactly one recipient/channel in this fixture.
+DISPATCH_KEY = f"{PUBLICATION_X}:{RECIPIENT_A1}:legendflow"
+
+
+def _build_service(dsn, channel_send=None):
+    return _host(dsn, channel_send=channel_send).service(environment="test")
+
+
+def _consume_in_new_process(dsn, event):
+    consumer = _host(dsn).consumer(tenant_id=TENANT, environment="test")
+    result = consumer.consume(event)
+    return os.getpid(), result.status, result.result_code
+
+
+def test_inbox_ordering_after_restart_distinguishes_contract_from_entitlement(pg, member_a):
+    """M02 may use the same UUID for two unrelated aggregate types."""
+    from unittest.mock import Mock
+    from test_contract_worker_http import _envelope
+
+    consumer = _host(pg.dsn).consumer(tenant_id=TENANT, environment="test")
+    assert consumer.consume(_created()).status == "applied"
+    unrelated = _envelope("contract.terminated", "contract", ENTITLEMENT_A1, {
+        "contract_id": ENTITLEMENT_A1, "customer_id": MEMBER_B, "terminated_at": "2026-11-22T00:00:00Z",
+        "refund_evaluation_required": False,
+    }, producer="M02", event_id=str(uuid4()))
+    assert consumer.consume(unrelated).status == "applied"
+    revoked = _envelope("entitlement.changed", "entitlement", ENTITLEMENT_A1, {
+        "entitlement_id": ENTITLEMENT_A1, "customer_id": MEMBER_A, "contract_id": str(uuid4()),
+        "state": "revoked", "decision_id": str(uuid4()), "valid_until": "2027-01-01T00:00:00Z",
+    }, producer="M02", event_id=str(uuid4()))
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        pid, status, result = pool.submit(_consume_in_new_process, pg.dsn, revoked).result()
+    assert pid != os.getpid() and status == "applied"
+    assert consumer.consume(revoked).status == "duplicate"
+    rebuilt = _host(pg.dsn)
+    rebuilt.channel_send.send = Mock(wraps=rebuilt.channel_send.send)
+    tally = rebuilt.dispatch_worker(environment="test").run_once("restart", TENANT)
+    assert (result, tally.suppressed, tally.accepted) == ("entitlement_projection_updated", 1, 0)
+    rebuilt.channel_send.send.assert_not_called()
+    assert rebuilt.service(environment="test").get_member_feed(member_a).data["items"] == []
+
+
+def _dispatch_and_deliver(dsn, webhook_idempotency_key):
+    """Process 1: dispatch, send successfully, then a provider 'delivered' webhook receipt."""
+    service = _build_service(dsn)
+    service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id="c0000000-0000-0000-0000-000000000001")
+    jobs = service.lease_jobs("worker-1", TENANT)
+    outcome = service.process_job("worker-1", TENANT, jobs[0].id)
+    delivery_id = outcome.message_id
+
+    now = NOW
+    body = {
+        "event_id": "e1000000-0000-0000-0000-000000000001", "provider_message_ref": f"synthetic-{DISPATCH_KEY}",
+        "delivery_id": delivery_id, "provider_status": "delivered",
+        "provider_occurred_at": now.isoformat().replace("+00:00", "Z"),
+        "provider_receipt_asset_id": "71000000-0000-0000-0000-000000000001",
+    }
+    raw_body = json.dumps(body, sort_keys=True).encode("utf-8")
+    timestamp = str(int(now.timestamp()))
+    nonce = "n" * 16
+    signature = sign_webhook(WEBHOOK_SECRET, timestamp=timestamp, nonce=nonce, method="POST", path=WEBHOOK_PATH, raw_body=raw_body)
+    service.receive_message_receipt(
+        body, idempotency_key=webhook_idempotency_key, key_id=WEBHOOK_KEY_ID, timestamp=timestamp, nonce=nonce,
+        signature=signature, method="POST", path=WEBHOOK_PATH, raw_body=raw_body, correlation_id="c0000000-0000-0000-0000-000000000002",
+    )
+    return os.getpid(), delivery_id, body, timestamp, nonce, signature
+
+
+def _read_back(dsn):
+    """Process 2: nothing shared with process 1 except the DSN."""
+    from modules.legendflow_delivery.domain import ActorContext
+
+    service = _build_service(dsn)
+    staff = ActorContext(TENANT, OPERATOR, frozenset({"service_agent"}), principal_type="staff")
+    page = service.list_deliveries(staff)
+    state = service.repository.read(lambda state: state, scope=Scope(TENANT, area="staff_list"))
+    (message,) = state.deliveries.values()
+    (attempt,) = state.attempts.values()
+    (receipt,) = state.receipts.values()
+    job = state.jobs[TENANT, state.job_by_message[TENANT, message.id]]
+    assert job.message_id == receipt.message_id == attempt.message_id == message.id
+    assert (job.status, message.status, receipt.receipt_type, attempt.outcome) == ("sent", "delivered", "delivered", "accepted")
+    assert attempt.provider_message_id == message.provider_message_ref == f"synthetic-{DISPATCH_KEY}"
+    assert state.delivery_by_idempotency_key[TENANT, DISPATCH_KEY] == message.id
+    assert state.receipt_index[TENANT, receipt.provider, receipt.provider_event_id] == receipt.id
+    return os.getpid(), page.data
+
+
+def _replay_webhook(dsn, webhook_idempotency_key, body, timestamp, nonce, signature):
+    """Process 3: replays the exact same webhook request process 1 made."""
+    raw_body = json.dumps(body, sort_keys=True).encode("utf-8")
+    service = _build_service(dsn)
+    with pytest.raises(UnauthorizedError, match="nonce"):
+        service.receive_message_receipt(
+            body, idempotency_key=webhook_idempotency_key, key_id=WEBHOOK_KEY_ID, timestamp=timestamp,
+            nonce=nonce, signature=signature, method="POST", path=WEBHOOK_PATH, raw_body=raw_body,
+        )
+    nonce = "r" * 16
+    signature = sign_webhook(WEBHOOK_SECRET, timestamp=timestamp, nonce=nonce, method="POST", path=WEBHOOK_PATH, raw_body=raw_body)
+    response = service.receive_message_receipt(
+        body, idempotency_key=webhook_idempotency_key, key_id=WEBHOOK_KEY_ID, timestamp=timestamp, nonce=nonce,
+        signature=signature, method="POST", path=WEBHOOK_PATH, raw_body=raw_body, correlation_id="c0000000-0000-0000-0000-000000000003",
+    )
+    return os.getpid(), response.idempotency_replayed, response.data
+
+
+def _redispatch(dsn):
+    service = _build_service(dsn)
+    summary = service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id="c0000000-0000-0000-0000-000000000099")
+    assert not service.lease_jobs("restart", TENANT)
+    return os.getpid(), {"created": summary.created, "suppressed": summary.suppressed, "skipped_existing": summary.skipped_existing}
+
+
+def test_two_process_recovery_reads_back_full_delivery_attempt_receipt_and_job_state(pg):
+    key = "webhook-recovery-key-01"
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"), max_tasks_per_child=1) as pool:
+        first_pid, delivery_id, body, timestamp, nonce, signature = pool.submit(_dispatch_and_deliver, pg.dsn, key).result()
+        second_pid, page = pool.submit(_read_back, pg.dsn).result()
+        third_pid, replayed, replay_data = pool.submit(_replay_webhook, pg.dsn, key, body, timestamp, nonce, signature).result()
+
+    assert len({first_pid, second_pid, third_pid, os.getpid()}) == 4, "each step must run in a genuinely separate OS process"
+    assert replayed is True and replay_data["event_id"] == body["event_id"]
+    (item,) = page["items"]
+    assert item["id"] == delivery_id and item["state"] == "delivered" and item["attempt_count"] == 1
+    assert len(item["receipts"]) == 1 and item["receipts"][0]["state"] == "delivered" and item["receipts"][0]["applied"] is True
+
+    rows = pg.db.execute("SELECT status, attempt_count FROM delivery.message WHERE tenant_id=%s", (TENANT,)).fetchall()
+    assert [(r["status"], r["attempt_count"]) for r in rows] == [("delivered", 1)]
+    attempts = pg.db.execute("SELECT count(*) AS n FROM delivery.attempt WHERE tenant_id=%s", (TENANT,)).fetchone()["n"]
+    assert attempts == 1
+    receipts = pg.db.execute("SELECT count(*) AS n FROM delivery.receipt WHERE tenant_id=%s", (TENANT,)).fetchone()["n"]
+    assert receipts == 1
+
+
+def test_redispatch_after_restart_skips_the_already_created_delivery(pg):
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"), max_tasks_per_child=1) as pool:
+        pool.submit(_dispatch_and_deliver, pg.dsn, "webhook-redispatch-key-01").result()
+        second_pid, summary = pool.submit(_redispatch, pg.dsn).result()
+    assert second_pid != os.getpid()
+    assert (summary["created"], summary["suppressed"], summary["skipped_existing"]) == (0, 0, 1)
+    rows = pg.db.execute("SELECT count(*) AS n FROM delivery.message WHERE tenant_id=%s", (TENANT,)).fetchone()["n"]
+    assert rows == 1
+
+
+def _dispatch_with_provider_timeout(dsn):
+    """Process 1: the provider call times out locally; M09 never learns the real outcome."""
+    from modules.legendflow_delivery.ports import FakeChannelSendPort, SendOutcome
+
+    inner = FakeChannelSendPort()
+    inner.queue(DISPATCH_KEY, SendOutcome("timeout"))
+    service = _build_service(dsn, channel_send=inner)
+    service.dispatch_publication(TENANT, PUBLICATION_X, correlation_id="c0000000-0000-0000-0000-000000000001")
+    jobs = service.lease_jobs("worker-1", TENANT)
+    outcome = service.process_job("worker-1", TENANT, jobs[0].id)
+    return os.getpid(), outcome.message_id, outcome.result
+
+
+def _reconcile_unknown_after_restart(dsn, provider_message_id):
+    """Process 2: a fresh provider port is seeded with what the provider actually did --
+    the real send that process 1's local timeout never confirmed. process_job must look
+    this up before ever calling send() again, and must keep the provider's own reference."""
+    from modules.legendflow_delivery.ports import FakeChannelSendPort
+
+    host = _host(dsn)
+    service = host.service(environment="test")
+    message_id, job_id = service.repository.read(
+        lambda s: next((m.id, s.job_by_message[TENANT, m.id]) for (t, _), m in s.deliveries.items() if t == TENANT),
+        scope=Scope(TENANT, area="staff_list"),
+    )
+
+    class _CountingChannelSendPort:
+        is_fake = True
+
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.send_calls = 0
+
+        def send(self, *args, **kwargs):
+            self.send_calls += 1
+            return self._inner.send(*args, **kwargs)
+
+        def lookup(self, *args, **kwargs):
+            return self._inner.lookup(*args, **kwargs)
+
+    inner = FakeChannelSendPort()
+    inner.seed_accepted(DISPATCH_KEY, provider_message_id)
+    counting = _CountingChannelSendPort(inner)
+    service.channel_send = counting
+
+    host.clock.advance(30)
+    jobs = service.lease_jobs("worker-2", TENANT)
+    assert [job.id for job in jobs] == [job_id]
+    outcome = service.process_job("worker-2", TENANT, job_id)
+    message = service.repository.read(lambda s: s.deliveries[TENANT, message_id], scope=Scope(TENANT, area="staff_list"))
+    return os.getpid(), outcome.result, message.provider_message_ref, counting.send_calls
+
+
+def test_unknown_outcome_after_restart_looks_up_the_original_record_before_resending(pg):
+    provider_message_id = "provider-reference-from-real-send-0001"
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"), max_tasks_per_child=1) as pool:
+        first_pid, message_id, first_result = pool.submit(_dispatch_with_provider_timeout, pg.dsn).result()
+        assert first_result == "unknown"
+        second_pid, second_result, provider_ref, send_calls = pool.submit(
+            _reconcile_unknown_after_restart, pg.dsn, provider_message_id,
+        ).result()
+
+    assert first_pid != second_pid
+    assert second_result == "accepted"
+    assert send_calls == 0, "an unknown outcome must be resolved via lookup(), never a blind resend"
+    assert provider_ref == provider_message_id, "the recovered record must keep the provider's own reference, not a freshly fabricated one"
+
+    row = pg.db.execute("SELECT status, attempt_count, provider_message_ref FROM delivery.message WHERE id=%s", (message_id,)).fetchone()
+    assert row == {"status": "accepted", "attempt_count": 2, "provider_message_ref": provider_message_id}

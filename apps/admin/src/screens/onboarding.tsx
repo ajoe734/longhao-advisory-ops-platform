@@ -1,7 +1,7 @@
 import { confirmImpact, StatePanel } from "../shell/states";
 // UI-01..UI-10: customers, applications, contracts, KYC/suitability, AML (M01-M04).
-import { useMemo, useState } from "react";
-import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, failedState as m01Failed } from "../features/customer_identity_application";
+import { useLayoutEffect, useMemo, useState } from "react";
+import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, RegistrationQueue, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { AcceptanceWorkbench, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
 import type { CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
@@ -14,8 +14,37 @@ import { addDays, attachSyntheticEvidence, idempotencyKey, navigate, routeParam,
 import { ActionError, IdLookup, describe, type ScreenProps } from "./common";
 
 // ------------------------------------------------------------------- M01
-export function CustomerSearchScreen({ fetcher }: ScreenProps) {
+const registrationReaders = ["cms_operator", "cms_supervisor", "kyc_reviewer", "suitability_reviewer", "internal_auditor", "platform_admin"];
+
+type ReceiptScope = { identity: NonNullable<ScreenProps["identity"]>; fetcher: typeof fetch; api: FetchM01Api };
+
+function canReadRegistrations(identity: ScreenProps["identity"]): identity is ReceiptScope["identity"] {
+  return !!identity?.roles.some(role => registrationReaders.includes(role));
+}
+
+function ReceiptQueue({ api, identity, fetcher, customerId }: ReceiptScope & { customerId?: string }) {
+  return <RegistrationQueue api={api} identityKey={identity.key} session={fetcher} customerId={customerId}
+    allowCorrectionFilter={identity.roles.includes("cms_operator")} onOpen={row => {
+      const query = new URLSearchParams({ registration: row.id, version: String(row.version) });
+      if (!customerId) query.set("from", "registrations");
+      navigate(`/customers/${encodeURIComponent(row.customer_id)}?${query}`);
+    }} />;
+}
+
+export function CustomerSearchScreen({ fetcher, search, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher]);
+  if (!canReadRegistrations(identity)) return <CustomerDirectory api={api} />;
+  if (search === "registrations") return <>
+    <button type="button" onClick={() => navigate("/customers")}>返回客戶搜尋</button>
+    <ReceiptQueue api={api} identity={identity} fetcher={fetcher} />
+  </>;
+  return <>
+    <button type="button" className="worklist-reload" onClick={() => navigate("/customers?registrations")}>網站註冊收件</button>
+    <CustomerDirectory api={api} />
+  </>;
+}
+
+function CustomerDirectory({ api }: { api: FetchM01Api }) {
   const [filters, setFilters] = useState({ customerNumber: "", name: "", phoneTail: "" });
   const [state] = useViewState<M01View<Customer[]>>(
     () => api.listCustomers({ limit: 50 }).then((page) => {
@@ -31,26 +60,14 @@ export function CustomerSearchScreen({ fetcher }: ScreenProps) {
   return <CustomerSearch state={state} onSearch={setFilters} onOpen={(id) => navigate(`/customers/${id}`)} />;
 }
 
-export function Customer360Screen({ path, template, fetcher }: ScreenProps) {
+export function Customer360Screen({ path, template, fetcher, identity, search }: ScreenProps) {
   const id = routeParam(path, template);
-  const api = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher]);
+  const api = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher, id]);
   const [error, setError] = useState<string | null>(null);
-  const [registrationId, setRegistrationId] = useState<string | null>(null);
-  const [mergeCaseId, setMergeCaseId] = useState<string | null>(null);
   const [state, reload] = useViewState<M01View<Customer360>>(
     () => id ? api.getCustomer360(id).then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m01Failed<Customer360>(failure)) : Promise.resolve({ kind: "empty", message: "請輸入客戶 ID。" }),
     { kind: "loading" }, [api, id],
-  );
-  const [registration, reloadRegistration] = useViewState<M01View<LegendFlowRegistration>>(
-    () => registrationId ? api.getLegendFlowRegistration(registrationId).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m01Failed<LegendFlowRegistration>(failure)) : Promise.resolve({ kind: "empty" as const, message: "輸入 LegendFlow 註冊收件 ID 後可檢視來源版本與例外。" }),
-    { kind: "loading" }, [api, registrationId],
-  );
-  const [merge, reloadMerge] = useViewState<M01View<MergeCase>>(
-    () => mergeCaseId ? api.getMerge(mergeCaseId).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m01Failed<MergeCase>(failure)) : Promise.resolve({ kind: "empty" as const, message: "尚未選擇疑似重複覆核案件。" }),
-    { kind: "loading" }, [api, mergeCaseId],
   );
   if (!id) return <IdLookup label="客戶 ID" base="/customers" hint="也可以從「客戶搜尋與總覽」點選客戶。" />;
   const edit = async () => {
@@ -63,8 +80,68 @@ export function Customer360Screen({ path, template, fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
+  // Customer360View mounts the panel only after the authorized customer GET.
+  const registrationPanel = identity &&
+    <RegistrationPanel api={api} customerId={id.toLowerCase()} identity={identity} fetcher={fetcher} search={search} />;
+  return <><ActionError error={error} /><Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel} /></>;
+}
+
+function RegistrationPanel({ api, customerId, identity, fetcher, search }: ReceiptScope & {
+  customerId: string; search?: string;
+}) {
+  const [manual, setManual] = useState({ id: "", attempt: 0 });
+  const path = "/customers/" + encodeURIComponent(customerId);
+  const query = new URLSearchParams(search);
+  const pinned = query.has("registration") || query.has("version");
+  const canBrowse = canReadRegistrations(identity);
+  // A 360 reader may still submit the original lookup for an API decision.
+  // Never preload a queue or linked receipt for a non-reader.
+  if (!canBrowse && (pinned || search === "registrations")) {
+    return <StatePanel kind="denied" title="無權限查看網站註冊收件" reference="M01" />;
+  }
+  if (search === "registrations") return <>
+    <button type="button" onClick={() => navigate(path)}>返回客戶總覽</button>
+    <ReceiptQueue api={api} identity={identity} fetcher={fetcher} customerId={customerId} />
+  </>;
+  const registrationId = pinned ? query.get("registration") : manual.id;
+  const version = query.get("version") ?? "";
+  const invalid = pinned && (query.getAll("registration").length !== 1 || query.getAll("version").length !== 1
+    || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(registrationId ?? "")
+    || !/^[1-9][0-9]*$/.test(version) || !Number.isSafeInteger(Number(version)));
+  return <>
+    {canBrowse && <nav className="work-actions" aria-label="註冊收件清單">
+      {query.get("from") === "registrations" &&
+        <button type="button" onClick={() => navigate("/customers?registrations")}>返回收件清單</button>}
+      <button type="button" onClick={() => navigate(path + "?registrations")}>查看本戶收件清單</button>
+    </nav>}
+    {!pinned && <RegistrationLookup onOpen={id => setManual(last => ({ id, attempt: last.attempt + 1 }))} />}
+    {invalid ? <StatePanel kind="failed" title="收件連結缺少有效的收件編號或版本" reference="M01"
+      retry={() => navigate(path + "?registrations")} /> : registrationId &&
+      <ReceiptReview key={pinned ? search : manual.attempt} api={api} registrationId={registrationId} expected={pinned ? Number(version) : undefined} />}
+  </>;
+}
+
+function ReceiptReview({ api, registrationId, expected }: { api: FetchM01Api; registrationId: string; expected?: number }) {
+  const [error, setError] = useState<string | null>(null);
+  const [mergeCaseId, setMergeCaseId] = useState<string | null>(null);
+  const [registration, reloadRegistration] = useViewState<M01View<LegendFlowRegistration>>(
+    () => api.getLegendFlowRegistration(registrationId).then((result) => ({ kind: "ready" as const, value: result.value }))
+      .catch((failure) => m01Failed<LegendFlowRegistration>(failure)),
+    { kind: "loading" }, [api, registrationId],
+  );
+  // No original was viewed yet on a stale link. After opening the exact row,
+  // keep the receipt mounted so its existing version diff can retain drafts.
+  const [opened, setOpened] = useState(false);
+  useLayoutEffect(() => {
+    if (registration.kind === "denied") setOpened(false);
+    if (registration.kind === "ready" && registration.value.version === expected) setOpened(true);
+  }, [registration, expected]);
+  const [merge, reloadMerge] = useViewState<M01View<MergeCase>>(
+    () => mergeCaseId ? api.getMerge(mergeCaseId).then((result) => ({ kind: "ready" as const, value: result.value }))
+      .catch((failure) => m01Failed<MergeCase>(failure)) : Promise.resolve({ kind: "empty" as const, message: "尚未選擇疑似重複覆核案件。" }),
+    { kind: "loading" }, [api, mergeCaseId],
+  );
   const requestCorrection = async (requestedFields: string[], reasonCode: string) => {
-    if (!registrationId) return;
     try {
       const current = await api.getLegendFlowRegistration(registrationId);
       await api.requestLegendFlowCorrection(registrationId, current.etag, { requested_fields: requestedFields, reason_code: reasonCode }, idempotencyKey("request_legendflow_correction"));
@@ -82,12 +159,15 @@ export function Customer360Screen({ path, template, fetcher }: ScreenProps) {
       reloadRegistration();
     } catch (failure) { setError(describe(failure)); }
   };
-  const registrationPanel = <>
-    <RegistrationLookup onOpen={(registration) => { setRegistrationId(registration); setMergeCaseId(null); }} />
-    {registrationId && <LegendFlowRegistrationReceipt state={registration} onReload={reloadRegistration} onRequestCorrection={requestCorrection} onOpenMerge={setMergeCaseId} />}
+  if (!opened && expected !== undefined && registration.kind === "ready" && registration.value.version !== expected) {
+    return <StatePanel kind="changed" viewed={String(expected)} current={String(registration.value.version)}
+      differences={<p>收件版本已變更。請從本戶收件清單重新選取原件，舊版結論不會套用。</p>} />;
+  }
+  return <>
+    <ActionError error={error} />
+    <LegendFlowRegistrationReceipt state={registration} onReload={reloadRegistration} onRequestCorrection={requestCorrection} onOpenMerge={setMergeCaseId} />
     {mergeCaseId && <MergeReview state={merge} onReload={reloadMerge} onDecision={decideMerge} />}
   </>;
-  return <><ActionError error={error} /><Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel} /></>;
 }
 
 function RegistrationLookup({ onOpen }: { onOpen: (id: string) => void }) {

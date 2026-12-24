@@ -9,7 +9,7 @@ changing the shell response contract.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Protocol, TypeVar
 from urllib.parse import urlencode, urlsplit
@@ -33,6 +33,22 @@ STAFF_ROLES = frozenset({
 
 
 SUMMARY_ROLES = frozenset({"sales_supervisor", "service_supervisor", "finance_operator", "internal_auditor"})
+
+
+@dataclass(frozen=True, slots=True)
+class WorkAssignment:
+    """Which existing module command, if any, can change who is responsible.
+
+    ``offers`` repeats what the owning module currently allows this viewer to
+    attempt. It is never a grant: the shell re-reads the original object before
+    showing a button and the module command authorizes, versions and records the
+    change. ``condition`` always explains why an action may be missing.
+    """
+
+    condition: str
+    operation: str | None = None
+    object_id: str | None = None
+    offers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +84,7 @@ class WorkItem:
 
     pool_customer_id: str | None = None
     review_case_id: str | None = None
+    assignment: WorkAssignment | None = None
 
     def public_view(self, viewer_id: str | None = None) -> dict[str, object]:
         row = asdict(self)
@@ -76,6 +93,8 @@ class WorkItem:
             row.pop("pool_customer_id")
         if self.review_case_id is None:
             row.pop("review_case_id")
+        if self.assignment is None:
+            row.pop("assignment")
         assigned = row.pop("assigned_actor_id")
         if assigned and viewer_id:
             row["assigned_to_other"] = assigned != viewer_id
@@ -322,6 +341,158 @@ def _delivery_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
         )
 
 
+TAKE_OVER, TRANSFER = "take_over", "transfer"
+
+
+def _allows(row: Mapping[str, object], action: str) -> bool:
+    actions = row.get("allowed_actions")
+    return isinstance(actions, list) and action in actions
+
+
+def _offers(**offered: bool) -> tuple[str, ...]:
+    return tuple(name for name in (TAKE_OVER, TRANSFER) if offered.get(name))
+
+
+def _service_case_assignment(row: Mapping[str, object], viewer: Principal) -> WorkAssignment:
+    if not _allows(row, "assign_service_case"):
+        return WorkAssignment("客服案件只能由客服主管指派，已關閉或已結案的專責案件不可指派")
+    unassigned, case_id = not row.get("assignee_id"), _text(row, "id")
+    investment = row.get("category") == "research_question" or row.get("service_origin") == "annual_review"
+    if not investment and row.get("category") != "complaint":
+        # M13 checks a handler's qualification only for specialist cases.
+        no_transfer = "一般客服案件的指派命令不核驗接手人資格，未提供轉派"
+        if not unassigned:
+            return WorkAssignment("此案件已有承辦人，不可接手；" + no_transfer)
+        if "service_agent" not in viewer.roles:
+            return WorkAssignment("接手人須具客服人員職權；" + no_transfer)
+        return WorkAssignment(no_transfer, "assign_service_case", case_id, (TAKE_OVER,))
+    if row.get("handoff_queue") not in ({"analyst"} if investment else {"service_supervisor", "compliance"}):
+        return WorkAssignment("專責案件須先在原案件交接至對應佇列，才可指派承辦人")
+    if not investment:
+        # M13 always leaves the viewer out of a complaint's eligible handlers, although
+        # its command may accept them. The shell cannot confirm a viewer's own eligibility.
+        return WorkAssignment(
+            "投訴案件未提供接手，原案件的合資格名單不列入查看者本人，無法先核對本人資格；轉派對象須在名單內",
+            "assign_service_case", case_id, (TRANSFER,),
+        )
+    # Only the original case carries M13's eligible handlers. The shell reads
+    # that case, and shows a button only for a person on the list.
+    return WorkAssignment(
+        "接手人須在原案件的合資格名單內", "assign_service_case", case_id,
+        _offers(take_over=unassigned, transfer=True),
+    )
+
+
+def _review_case_assignment(row: Mapping[str, object], viewer: Principal) -> WorkAssignment:
+    no_transfer = "研究覆核的指派命令不核驗接手人資格，未提供轉派"
+    if not _allows(row, "assign_review_case"):
+        return WorkAssignment("研究覆核只能由研究主管指派；" + no_transfer)
+    if row.get("assignee_id"):
+        return WorkAssignment("此覆核已有承辦人，不可接手；" + no_transfer)
+    if "analyst" not in viewer.roles:
+        return WorkAssignment("接手人須具分析師職權；" + no_transfer)
+    return WorkAssignment(no_transfer, "assign_review_case", _text(row, "id"), (TAKE_OVER,))
+
+
+def _signing_assignment(row: Mapping[str, object], viewer: Principal) -> WorkAssignment:
+    if not _allows(row, "assign"):
+        return WorkAssignment("研究簽署只能由研究主管在待簽階段改派")
+    eligible = row.get("eligible_assignees")
+    staff = {person.get("staff_id") for person in eligible if isinstance(person, dict)} if isinstance(eligible, list) else set()
+    if not staff:
+        return WorkAssignment("目前沒有符合資格、訓練與利益衝突條件的接手人")
+    return WorkAssignment(
+        "接手人須在本版合資格名單內，並須附理由與證據", "change_people_work_item", _text(row, "report_version_id"),
+        _offers(take_over=not row.get("assignee_id") and str(viewer.actor_id) in staff, transfer=True),
+    )
+
+
+_POOL_NO_TRANSFER = "公司名單沒有轉派命令，主管改派請至維護歸屬"
+_POOL_NOT_CLAIMABLE = WorkAssignment("公司名單只有業務本人可認領，暫停聯絡的客戶不可認領；" + _POOL_NO_TRANSFER)
+
+
+def _pool_assignment(entry: Mapping[str, object] | None) -> WorkAssignment:
+    no_transfer = _POOL_NO_TRANSFER
+    if entry is None:
+        return WorkAssignment("公司名單查無此客戶的可認領項目；" + no_transfer)
+    if entry.get("claimed_by"):
+        return WorkAssignment("此客戶已有人認領，不可重複接手；" + no_transfer)
+    if not _allows(entry, "claim_pool_customer"):
+        return _POOL_NOT_CLAIMABLE
+    return WorkAssignment(no_transfer, "claim_pool_customer", _text(entry, "id"), (TAKE_OVER,))
+
+
+# Sources whose module publishes a responsibility command for the listed object.
+_ASSIGNMENT_RULES: dict[str, tuple[str, str, Callable[[Mapping[str, object], Principal], WorkAssignment]]] = {
+    "service_cases": ("support", "id", _service_case_assignment),
+    "people-signing": ("people-signing", "report_version_id", _signing_assignment),
+}
+
+# Every other source, with the reason the shell cannot offer either action.
+_UNSUPPORTED_ASSIGNMENTS = {
+    "crm": "業務待辦沒有接手命令；排定下一步不核驗接手人資格，未提供轉派",
+    "finance_reconciliation": "對帳差異只有處理結果命令，沒有接手或轉派命令",
+    "aml": "AML 受限案件依專責授權處理，沒有接手或轉派命令",
+    "research_candidates": "此候選沒有進行中的研究覆核可指派",
+    "deliveries": "交付回執沒有個人承辦欄位，也沒有接手或轉派命令",
+    "legendflow_registrations": "網站註冊收件沒有接手或轉派命令",
+}
+_FINISHED = WorkAssignment("工作已結束，不再接手或轉派")
+
+
+def _assign(source: WorkItemSource, viewer: Principal) -> ProjectRows:
+    """Add the assignment view to a source's own projection."""
+
+    def project(page: Mapping[str, object]) -> Iterable[WorkItem]:
+        items = source.project(page)
+        rule = _ASSIGNMENT_RULES.get(source.name)
+        if rule is None:
+            missing = WorkAssignment(_UNSUPPORTED_ASSIGNMENTS.get(source.name, "此工作來源沒有提供接手或轉派命令"))
+            for item in items:
+                yield replace(item, assignment=_FINISHED if item.status == "completed" else missing)
+            return
+        prefix, key, decide = rule
+        rows = {f"{prefix}:{_text(row, key)}": row for row in _page_items(page)}
+        for item in items:
+            yield replace(item, assignment=_FINISHED if item.status == "completed"
+                          else decide(rows[item.work_item_id], viewer))
+
+    return project
+
+
+def _with_review_assignments(
+    items: Iterable[WorkItem], reviews: Iterable[Mapping[str, object]], viewer: Principal,
+) -> list[WorkItem]:
+    cases = {case.get("id"): case for case in reviews if case.get("tenant_id") == str(viewer.tenant_id)}
+    missing = WorkAssignment(_UNSUPPORTED_ASSIGNMENTS["research_candidates"])
+    return [replace(item, assignment=_FINISHED if item.status == "completed"
+                    else _review_case_assignment(cases[item.review_case_id], viewer)
+                    if item.review_case_id in cases else missing) for item in items]
+
+
+def _with_pool_claims(
+    items: Iterable[WorkItem], customers: Mapping[str, str], entries: Iterable[Mapping[str, object]] | None, tenant_id: str,
+) -> list[WorkItem]:
+    """Show M11's current holder, including before M10 has consumed the claim event."""
+
+    current: dict[object, Mapping[str, object]] = {}
+    for entry in sorted(entries or (), key=lambda row: _text(row, "entered_at", "")):
+        if entry.get("tenant_id") == tenant_id:
+            current[entry.get("customer_id")] = entry
+    result = []
+    for item in items:
+        if item.work_item_id in customers:
+            entry = current.get(customers[item.work_item_id])
+            holder = _optional_text(entry, "claimed_by") if entry else None
+            if holder:
+                item = replace(item, assignee=holder, assigned_actor_id=holder)
+            if item.status != "completed":
+                item = replace(item, assignment=_pool_assignment(entry) if entries is not None
+                               else WorkAssignment("公司名單暫時無法核對，請更新清單後再接手"))
+        result.append(item)
+    return result
+
+
 DEFAULT_SOURCES = {
     "M10": WorkItemSource("crm", "/api/v1/crm/worklists", _crm_items),
     "M13": WorkItemSource("service_cases", "/api/v1/service-cases", _service_case_items),
@@ -376,6 +547,24 @@ async def _read_source_pages(
     )
 
 
+async def _read_pool_claims(
+    client: httpx.AsyncClient, headers: dict[str, str], items: list[WorkItem], principal: Principal,
+) -> list[WorkItem]:
+    customers = {item.work_item_id: item.subject.removeprefix("客戶：") for item in items if item.work_type == "company_pool"}
+    if not customers:
+        return items
+    if principal.roles.isdisjoint({"sales", "sales_supervisor"}):
+        # M11 is closed to this viewer, so only the claim rule can be stated.
+        return [replace(item, assignment=_POOL_NOT_CLAIMABLE)
+                if item.work_item_id in customers and item.status != "completed" else item for item in items]
+    try:
+        entries = await _read_source_pages(client, "/api/v1/ownership/company-pool", headers, _page_items, optional=True)
+    except PlatformError:
+        # The claim is an extra. M11 being unavailable must not hide M10's work.
+        entries = None
+    return _with_pool_claims(items, customers, entries, str(principal.tenant_id))
+
+
 async def list_work_items(
     runtime: RuntimeWithWorkItemSources,
     app: Any,
@@ -401,9 +590,12 @@ async def list_work_items(
                 if any(row.get("tenant_id") == tenant_id and row.get("state") in _REVIEW_LINK_STATES
                        and _optional_text(row, "review_case_id") for row in candidates):
                     reviews = await _read_source_pages(client, "/api/v1/review-cases", headers, _page_items, optional=True)
-                projected = _research_candidate_items({"items": candidates}, reviews)
+                projected = _with_review_assignments(
+                    _research_candidate_items({"items": candidates}, reviews), reviews, principal)
             else:
-                projected = await _read_source_pages(client, source.endpoint, headers, source.project)
+                projected = await _read_source_pages(client, source.endpoint, headers, _assign(source, principal))
+                if source is DEFAULT_SOURCES["M10"]:
+                    projected = await _read_pool_claims(client, headers, projected, principal)
             for item in projected:
                 if item.tenant_id == tenant_id:
                     by_id.setdefault(item.work_item_id, item)

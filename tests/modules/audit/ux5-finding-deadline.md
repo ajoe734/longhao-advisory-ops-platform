@@ -39,7 +39,7 @@
 
 - [UI-32](../../../docs/10-ui-ux.md)、[元件契約](../../../design/component-contracts.md) 及 [tokens](../../../design/tokens.json) 沿用現有畫面與文字狀態，無新樣式或可編輯欄位。[AuditApi](../../../apps/admin/src/features/audit/api.ts) 依登入 fetcher 讀取。計畫入口依序讀取 `/api/v1/audit` 下的 `/events?limit=50`、`/workspace`、`/plans/{plan_id}`，責任人只讀取 `/workspace`。
 - [OpenAPI](../../../api/openapi.yaml) 的 AuditPlanFinding、AuditAssignedFinding 共用 date 型別 due_on、state、submissions 和 reviews。[HTTP actor](../../../apps/api/src/modules/audit/http.py) 與 [AuditService](../../../apps/api/src/modules/audit/service.py) 依租戶、角色及 _assigned、_owns 限定資料，_owner_view 不提供底稿及建立者資料。_finding 以 UTC 當日為下限，_remediate 追加提交，_review 要求獨立人員及最新提交摘要。原期限不隨提交或退回改寫。
-- 計畫仍依 allowed_actions 及 submitted 提供複查，責任人仍限 open、returned 提交。新增缺失原日期欄位、命令、授權、事件、儲存與 [SQL 提案](../../../database/proposals/ux-v4/audit/001_audit_plan.sql) 無變更。無 migration 或新增設定。回退只需還原本卡前端變更。
+- 計畫仍依 allowed_actions 及 submitted 提供複查，責任人仍限 open、returned 提交。新增缺失原日期欄位、命令、授權、事件、儲存與 [稽核表（現見 0007）](../../../database/migrations/0007_audit.sql) 無變更。無 migration 或新增設定。回退只需還原本卡前端變更。
 
 ## 實跑命令與分母
 

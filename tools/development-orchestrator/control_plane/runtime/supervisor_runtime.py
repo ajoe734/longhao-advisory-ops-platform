@@ -80,7 +80,6 @@ from control_plane.infra.review_source import task_is_dispatch_eligible_for_agen
 from control_plane.domain.task_records import (
     _has_dispatchable_backlog,
     _task_branch,
-    _task_is_open,
     build_dispatch_event,
     current_dispatch_event_key,
     dispatch_reason_priority,
@@ -89,7 +88,6 @@ from control_plane.domain.task_records import (
     task_index_from_status,
     task_is_noncanonical_report,
     task_role_for_dispatch_reason,
-    workspace_baseline_cover_task_ids,
 )
 from control_plane.infra.agent_directory import (
     adapter_info_for_agent,
@@ -154,7 +152,6 @@ from control_plane.infra.worktree_maintenance import (
 from control_plane.projections.control_plane_summary import (
     refresh_control_plane_summary,
 )
-from control_plane.policies.optional_automation import OptionalAutomation
 from control_plane.usecases.supervisor_tick import (
     SupervisorTickOptions,
     SupervisorTickPorts,
@@ -197,6 +194,7 @@ from common import (
     command_exists,
     config_path,
     record_rotation_cooldown,
+    select_rotation_model,
     display_name_for,
     ensure_task_brief,
     load_config,
@@ -226,7 +224,12 @@ from github_bus import (
     latest_workflow_checks,
     sync_github_bus,
 )
-from provider_permissions import provider_capabilities as build_provider_capabilities, write_provider_capabilities
+from provider_permissions import (
+    APPROVAL_TOOL_ROOT_ENV,
+    bind_approval_release,
+    provider_capabilities as build_provider_capabilities,
+    write_provider_capabilities,
+)
 from control_plane.runtime import codex_quota
 from watch_events import queue_delivery_event, run_scan, trim_seen_events
 
@@ -293,22 +296,6 @@ class SupervisorShutdown(BaseException):
 CHAIRMAN_JSON_TEMPLATE_PATH = THIS_DIR / "templates" / "chairman-decision-packet.example.json"
 CHAIRMAN_REPORT_TEMPLATE_PATH = THIS_DIR / "templates" / "chairman-review-report-template.md"
 PREMATURE_EXIT_REASON = "Worker exited before the task reached a terminal status."
-WORKSPACE_BASELINE_TASK_ID = "UI-BASELINE-001"
-WORKSPACE_BASELINE_HELPER_KIND = "workspace_baseline_repair"
-WORKSPACE_BASELINE_MARKERS = (
-    "workspace-baseline repair",
-    "workspace baseline repair",
-    "baseline repair task",
-    "shared workspace-baseline blocker",
-    "shared workspace baseline blocker",
-    "@drts/ui-tokens",
-    "@drts/contracts",
-    "module resolution",
-    "strict-ts",
-    "strict ts",
-    "isolated-worktree toolchain",
-    "worktree toolchain",
-)
 TASK_ID_MENTION_PATTERN = re.compile(r"\b[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+\b")
 
 
@@ -2593,6 +2580,10 @@ def _skip_stale_dispatch(
     )
 
 
+def _queue_worker_status(worker: dict[str, Any]) -> str:
+    return "manual_pending" if worker["status"] in {"manual_pending", "waiting_approval", "suspended_approval"} else "started"
+
+
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
     changed = False
     task_map = task_index_from_status(config, load_status(config))
@@ -2626,7 +2617,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             None,
         )
         if active_worker:
-            desired_status = "manual_pending" if active_worker.get("status") in {"manual_pending", "waiting_approval", "suspended_approval"} else "started"
+            desired_status = _queue_worker_status(active_worker)
             if record.get("status") != desired_status or record.get("run_id") != active_worker.get("run_id"):
                 record["status"] = desired_status
                 record["run_id"] = active_worker.get("run_id") or event_id
@@ -2668,7 +2659,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             continue
         request = build_request(config, event)
         next_attempt = int(record.get("attempt_count", 0)) + 1
-        ok, outcome, delivery = start_worker_for_request(
+        ok, outcome, _ = start_worker_for_request(
             config,
             state,
             provider_report,
@@ -2694,12 +2685,9 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             changed = True
             continue
 
-        worker_run_id = outcome or event_id
-        record["attempt_count"] = next_attempt
-        record["last_attempt_at"] = utc_now()
-        record["status"] = "manual_pending" if delivery and delivery.get("manual_confirmation_required") and not delivery.get("auto_delivered") else "started"
-        record["run_id"] = worker_run_id
-        record["processed_at"] = utc_now()
+        now = utc_now()
+        record.update(attempt_count=next_attempt, last_attempt_at=now, processed_at=now,
+                      run_id=outcome, status=_queue_worker_status(state["workers"][outcome]))
         record.pop("error", None)
         record.pop("blocked_reason", None)
         record.pop("next_retry_at", None)
@@ -2909,6 +2897,52 @@ def _agy_stream_productive_event_count(content: str) -> int | None:
     return count
 
 
+# agy prints this plain-text line when its turn has yielded to commands it moved
+# to the background, then stays silent until one of them ends.
+AGY_BACKGROUND_WAIT_PREFIX = "root agent idle; waiting"
+
+
+def _agy_stream_tail_is_retrying(content: str) -> bool:
+    """Whether an agy stream currently ends inside an error/retry loop.
+
+    An `error_message` step or an `ERROR` result enters the loop. It lasts
+    until the stream shows the turn moved on: a new step of any other type, a
+    non-error result, or agy announcing that it is idle waiting for background
+    tasks. A lone `agent_response` does not leave the loop, because the next
+    `error_message` may still invalidate it, and neither does a replayed step.
+    """
+    retrying = False
+    seen_steps: set[tuple[str, str]] = set()
+    for line in content.splitlines():
+        line = line.strip()
+        if line.startswith(AGY_BACKGROUND_WAIT_PREFIX):
+            retrying = False
+            continue
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        event = payload.get("event")
+        detail = payload.get(event) if event in ("step_update", "result") else None
+        if not isinstance(detail, dict):
+            continue
+        if event == "result":
+            status = str(detail.get("status") or "").strip().upper()
+            if status:
+                retrying = status == "ERROR"
+            continue
+        key = (str(detail.get("conversation_id") or ""), str(detail.get("step_index")))
+        step_type = str(detail.get("step_type") or "").strip()
+        if step_type == "error_message":
+            retrying = True
+        elif step_type != "agent_response" and key not in seen_steps:
+            retrying = False
+        seen_steps.add(key)
+    return retrying
+
+
 def update_from_log(config: dict[str, Any], worker: dict[str, Any]) -> None:
     log_path_value = worker.get("log_path")
     if not log_path_value:
@@ -2950,14 +2984,19 @@ def update_from_log(config: dict[str, Any], worker: dict[str, Any]) -> None:
         # log used to falsely mark a stalled worker as recovered.
         previous_count = int(worker.get("_agy_stream_productive_event_count") or 0)
         worker["_agy_stream_productive_event_count"] = productive_count
-        # Bytes actually landing in the log this poll (mtime advanced) with
-        # no productive gain is concrete evidence of retry-loop noise (a
-        # fresh error_message step, say). A log that stayed byte-for-byte
-        # unchanged this poll is not noise -- it is silence, which a quiet
-        # but live child command (no error, no retry) also produces, and
-        # that must remain eligible for CPU-tick-based activity credit.
+        # last_event_at only moves on productive gain, so once any
+        # non-productive line lands this stays true on every later poll, not
+        # just the poll that saw the append. That alone is therefore not
+        # evidence of retry noise: agy's one-line background-wait notice looks
+        # the same while a long test keeps running. Only a stream that ends in
+        # an error/retry loop loses its CPU-tick activity credit, and it stays
+        # lost through the quiet gaps between retries.
         log_bytes_advanced = bool(mtime and (not worker.get("last_event_at") or mtime > worker.get("last_event_at", "")))
-        worker["_agy_retry_noise_detected"] = log_bytes_advanced and not (productive_count > previous_count)
+        worker["_agy_retry_noise_detected"] = (
+            log_bytes_advanced
+            and not (productive_count > previous_count)
+            and _agy_stream_tail_is_retrying(content)
+        )
         if (
             productive_count > previous_count
             and log_bytes_advanced
@@ -3462,6 +3501,12 @@ def is_agent_dispatch_paused(
     provider_info = provider_info_for_agent(config, report, normalized)
     if provider_info.get("auth_ready") is False:
         return True
+    rotation = _antigravity_rotation_for_worker(config, {"agent_id": normalized})
+    if rotation["enabled"]:
+        key = provider_report_key_for_agent(config, normalized)
+        _, _, cooling = select_rotation_model(config, key, rotation)
+        if cooling:
+            return True
     for entry in provider_pause_registry(state).values():
         if not isinstance(entry, dict) or not pause_covers_lane(
                 config, report, entry, normalized, request_metadata=request_metadata):
@@ -3797,40 +3842,15 @@ def worker_assignment_role(config: dict[str, Any], worker: dict[str, Any], task:
     return None
 
 
-def workspace_baseline_repair_task(status: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not isinstance(status, dict):
-        return None
-    candidates: list[dict[str, Any]] = []
-    for task in status.get("tasks", []) or []:
-        if not isinstance(task, dict):
-            continue
-        if not _task_is_open(task):
-            continue
-        task_id = str(task.get("id") or "").strip()
-        helper_kind = str(task.get("helper_kind") or "").strip()
-        if task_id != WORKSPACE_BASELINE_TASK_ID and helper_kind != WORKSPACE_BASELINE_HELPER_KIND:
-            continue
-        candidates.append(task)
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: str(item.get("last_update") or item.get("id") or ""))
-    return candidates[-1]
-
-
 def repeated_failure_records(
     state: dict[str, Any],
     status: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    records = [
+    return [
         dict(record)
         for record in failure_streak_registry(state).values()
         if isinstance(record, dict) and record.get("awaiting_chair")
     ]
-    baseline_task = workspace_baseline_repair_task(status)
-    covered_task_ids = workspace_baseline_cover_task_ids(baseline_task) if baseline_task else set()
-    if not covered_task_ids:
-        return records
-    return [record for record in records if str(record.get("task_id") or "").strip() not in covered_task_ids]
 
 
 def active_provider_pause_records(state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3866,10 +3886,6 @@ def actionable_dispatch_pause_records(
         for item in state.get("dispatch_pauses", []) or []
         if isinstance(item, dict) and str(item.get("task_id") or "").strip()
     ]
-    baseline_task = workspace_baseline_repair_task(status)
-    covered_task_ids = workspace_baseline_cover_task_ids(baseline_task) if baseline_task else set()
-    if covered_task_ids:
-        records = [item for item in records if str(item.get("task_id") or "").strip() not in covered_task_ids]
     records.sort(key=lambda item: str(item.get("paused_at") or ""), reverse=True)
     return records[:limit]
 
@@ -5286,6 +5302,12 @@ def resume_claude_worker(
         command.append("--verbose")
     if runtime.get("include_hook_events", True):
         command.append("--include-hook-events")
+    mcp_config = runtime.get("mcp_config")
+    # A resume is a new process, so it takes the current version as a pair.
+    approval_release = bind_approval_release(
+        config, with_mcp=bool(mcp_config), task_id=worker.get("task_id"), agent_id=worker.get("agent_id"),
+    )
+    command.extend(approval_release["settings_args"])
     allowed_tools = (
         _claude_resume_allowed_tools(approval)
         if runtime.get("resume_use_allowed_tools_from_approval", True)
@@ -5301,9 +5323,8 @@ def resume_claude_worker(
         command.extend(["--permission-mode", runtime.get("auto_permission_mode", "auto")])
     else:
         command.extend(["--permission-mode", runtime.get("permission_mode", "acceptEdits")])
-    mcp_config = runtime.get("mcp_config")
-    if mcp_config:
-        command.extend(["--mcp-config", str(config_path(config, "claude_mcp_config"))])
+    if approval_release["mcp_config"]:
+        command.extend(["--mcp-config", approval_release["mcp_config"]])
     permission_prompt_tool = runtime.get("permission_prompt_tool")
     if permission_prompt_tool:
         command.extend(["--permission-prompt-tool", str(permission_prompt_tool)])
@@ -5320,6 +5341,7 @@ def resume_claude_worker(
             "ORCH_TASK_ID": worker.get("task_id") or "",
             "ORCH_AGENT_ID": worker.get("agent_id") or "",
             "ORCH_SESSION_ID": str(session_id),
+            APPROVAL_TOOL_ROOT_ENV: approval_release["tool_root"],
         }
     )
     metadata = worker.get("metadata") if isinstance(worker.get("metadata"), dict) else {}
@@ -5344,6 +5366,7 @@ def resume_claude_worker(
     worker["last_resumed_session_id"] = str(session_id)
     worker["command"] = command
     worker.setdefault("metadata", {})["shell_command"] = shell_quote(command)
+    worker["metadata"]["approval_tool_root"] = approval_release["tool_root"]
     worker["metadata"]["resume_permission_mode"] = resume_permission_mode if worker.get("last_approval_id") else None
     worker["metadata"]["resume_allowed_tools"] = allowed_tools
     return {
@@ -5910,14 +5933,14 @@ def poll_workers(
             # agy floods /proc CPU accounting with retry-loop noise while a turn is
             # stuck in a repeated error_message cycle (see
             # _agy_stream_productive_event_count). This poll's update_from_log call
-            # found concrete evidence of that noise -- the log actually gained new
-            # bytes (mtime advanced) but produced no productive-count gain -- so a
+            # found concrete evidence of that noise -- the log moved past the last
+            # productive event and now ends in an error/retry loop -- so a
             # bare CPU tick increase must not renew the effective stall clock or the
             # stalled->running recovery below, or an ordinary retry keeps an
             # error-only loop looking alive forever. A quiet-but-live agy worker
-            # whose log received no new bytes at all this poll (no evidence of
-            # retry noise) keeps its CPU-tick activity credit, same as any other
-            # adapter's quiet child-command progress (e.g. a long test run).
+            # outside such a loop (e.g. idle while a background test runs) keeps
+            # its CPU-tick activity credit, same as any other adapter's quiet
+            # child-command progress.
             if previous_process_activity_at is None:
                 worker.pop("last_process_activity_at", None)
             else:
@@ -6974,56 +6997,6 @@ def reassignment_followup_task_records(
     ]
 
 
-def synthesize_reassignment_followup_task_actions(
-    config: dict[str, Any],
-    payload: dict[str, Any],
-    status: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
-    if not isinstance(payload, dict):
-        return []
-    action_index = chair_task_action_index(payload)
-    synthesized: list[dict[str, Any]] = []
-    followup_records = reassignment_followup_task_records(config, payload, status)
-    deferred = chair_reasoned_deferral_task_ids(config, payload, followup_records, status)
-    deferred |= set(stale_mixed_recovery_deferrals(config, payload, status))
-    for item in followup_records:
-        task_id = str(item.get("task_id") or "").strip()
-        action_name = str(item.get("action") or "").strip()
-        if not task_id or not action_name or action_name in action_index.get(task_id, set()):
-            continue
-        if has_explicit_parent_resume(payload, item) or task_id in deferred:
-            continue
-        if action_name == "create_unblock_task":
-            unblock_kind = str(item.get("kind") or "manual_unblock").strip() or "manual_unblock"
-            synthesized.append(
-                {
-                    "task_id": task_id,
-                    "action": "create_unblock_task",
-                    "unblock_kind": unblock_kind,
-                    "reason": (
-                        f"Chairman follow-up from reassignment_triage: {task_id} remains dependency-ready blocked; "
-                        f"materialize the {unblock_kind} unblock path now."
-                    ),
-                }
-            )
-        elif action_name == "resume_parent_task":
-            helper_task_id = str(item.get("helper_task_id") or "").strip()
-            synthesized.append(
-                {
-                    "task_id": task_id,
-                    "action": "resume_parent_task",
-                    "resume_status": "todo",
-                    "reason": (
-                        "Chairman follow-up from reassignment_triage: "
-                        f"{helper_task_id or 'a completed unblock child'} already resolved the blocker for {task_id}; "
-                        "resume the parent."
-                    ),
-                }
-            )
-        action_index.setdefault(task_id, set()).add(action_name)
-    return synthesized
-
-
 def _chair_review_summary_lines(
     config: dict[str, Any],
     approval_state: dict[str, Any],
@@ -7619,13 +7592,6 @@ def normalize_chair_review_payload_for_reason(
         # Approval triage must not mutate provider state, but a noisy chairman
         # response should not block safe approval decisions from being applied.
         normalized["provider_actions"] = []
-    if reason == "reassignment_triage" and config is not None:
-        task_actions = normalized.get("task_actions")
-        if not isinstance(task_actions, list):
-            task_actions = []
-        synthesized = synthesize_reassignment_followup_task_actions(config, normalized, status)
-        if synthesized:
-            normalized["task_actions"] = [*task_actions, *synthesized]
     return normalized
 
 
@@ -8122,219 +8088,6 @@ def unblock_task_acceptance(unblock_kind: str) -> list[str]:
         "Produce task-scoped commit/push/PR evidence for any canonical change",
         "Update the parent task with the concrete unblocked next step",
     ]
-
-
-def chair_requested_workspace_baseline_repair(payload: dict[str, Any]) -> bool:
-    text_parts = [
-        str(payload.get("reason") or ""),
-        *[str(item or "") for item in (payload.get("blocked_by") or [])],
-        *[str(item or "") for item in (payload.get("recommended_focus") or [])],
-    ]
-    text = "\n".join(text_parts).lower()
-    return any(marker in text for marker in WORKSPACE_BASELINE_MARKERS)
-
-
-def create_chair_workspace_baseline_task(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    payload: dict[str, Any],
-    provider_report: dict[str, Any],
-    *,
-    preferred_owner: str | None = None,
-) -> bool:
-    if not chair_requested_workspace_baseline_repair(payload):
-        return False
-
-    status = load_status(config)
-    if workspace_baseline_repair_task(status) is not None:
-        return False
-
-    failure_records = repeated_failure_records(state)
-    covered_task_ids = sorted(
-        {
-            str(record.get("task_id") or "").strip()
-            for record in failure_records
-            if str(record.get("task_id") or "").strip()
-        }
-    )
-    if not covered_task_ids:
-        return False
-
-    owner = chair_unblock_agent(
-        config,
-        state,
-        provider_report,
-        [preferred_owner or "", "Claude", "Codex", "Claude2", "Codex2", "Gemini2", "Gemini", "Copilot"],
-        exclude=set(),
-    )
-    if owner is None:
-        return False
-    reviewer = chair_unblock_agent(
-        config,
-        state,
-        provider_report,
-        ["Codex", "Claude", "Claude2", "Codex2", "Gemini2", "Gemini", "Copilot"],
-        exclude={owner},
-    )
-    if reviewer is None:
-        return False
-
-    metadata = {
-        "task_class": "execution",
-        "helper_kind": WORKSPACE_BASELINE_HELPER_KIND,
-        "auto_generated": True,
-        "mutates_canonical": True,
-        "auto_created_by": "chairman-reassignment-triage",
-        "covers_task_ids": covered_task_ids,
-    }
-    result = run_task_board_command(
-        config,
-        "assign",
-        [WORKSPACE_BASELINE_TASK_ID, owner, reviewer],
-        environ={
-            "AI_NAME": preferred_owner or owner,
-            "TASK_PHASE": "UI Completion Baseline Repair",
-            "TASK_TITLE": "Repair shared UI workspace baseline for isolated worktrees",
-            "TASK_SUMMARY_ZH": (
-                "修復共用 UI workspace baseline，處理 @drts/ui-tokens / @drts/contracts 模組解析、"
-                "packages/ui-web 既有 strict TS 錯誤，以及 isolated worktree 的 tsc/next/.next types 工具鏈缺口。"
-            ),
-            "TASK_ARTIFACTS": ",".join(
-                [
-                    "packages/ui-web/",
-                    "packages/ui-tokens/",
-                    "packages/contracts/",
-                    "apps/platform-admin-web/",
-                    "apps/tenant-console-web/",
-                ]
-            ),
-            "TASK_ACCEPTANCE": ",".join(
-                [
-                    "Fix @drts/ui-tokens and @drts/contracts module resolution for isolated worktrees",
-                    "Clear the pre existing packages/ui-web strict TypeScript failures blocking shared UI apps",
-                    "Restore isolated worktree toolchain readiness for pnpm exec tsc next and generated types",
-                    "Verify one representative platform admin and one tenant console build path no longer fail on the old baseline error",
-                ]
-            ),
-            "TASK_METADATA_JSON": json.dumps(metadata, ensure_ascii=False),
-        },
-    )
-    if not result.ok:
-        write_activity_log(
-            config,
-            {
-                "type": "chair_workspace_baseline_task_create_failed",
-                "task_id": WORKSPACE_BASELINE_TASK_ID,
-                "message": result.error,
-            },
-        )
-        return False
-
-    status = load_status(config)
-    task_map = task_index_from_status(config, status)
-    task = task_map.get(WORKSPACE_BASELINE_TASK_ID)
-    if task is not None:
-        state.setdefault("watcher", {}).setdefault("task_snapshots", {})[
-            WORKSPACE_BASELINE_TASK_ID
-        ] = snapshot_task(task, config.get("schema", {}))
-        dispatch_plan = chair_dispatch_action_reason(config, task, task_map)
-        if dispatch_plan is not None:
-            target_agent, dispatch_reason = dispatch_plan
-            active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
-            active_agent_counts = active_worker_agent_counts(state, active_statuses)
-            pending_agent_counts = outstanding_delivery_agent_counts(config, state)
-            lane_id = normalize_agent_id(target_agent)
-            lane_capacity = max_tasks_per_agent_for_lane(ready_dispatch_settings(config), lane_id)
-            lane_load = active_agent_counts.get(lane_id, 0) + pending_agent_counts.get(lane_id, 0)
-            if lane_load < lane_capacity and not is_agent_dispatch_paused(config, state, target_agent, provider_report=provider_report):
-                _pending_agents, _pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
-                event = build_dispatch_event(task, target_agent, dispatch_reason, task_map)
-                if event["key"] not in pending_event_keys and queue_delivery_event(config, event):
-                    state.setdefault("seen_event_keys", {})[event["key"]] = utc_now()
-
-    write_activity_log(
-        config,
-        {
-            "type": "chair_workspace_baseline_task_created",
-            "task_id": WORKSPACE_BASELINE_TASK_ID,
-            "owner": owner,
-            "reviewer": reviewer,
-            "message": (
-                f"Chairman materialized {WORKSPACE_BASELINE_TASK_ID} and assigned it to {owner} "
-                f"with reviewer {reviewer} after converged reassignment triage."
-            ),
-        },
-    )
-    return True
-
-
-def materialize_workspace_baseline_task_from_last_decision(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    provider_report: dict[str, Any],
-) -> bool:
-    chair_state = state.get("chair_review")
-    if not isinstance(chair_state, dict):
-        return False
-    if str(chair_state.get("last_reason") or "") != "reassignment_triage":
-        return False
-    payload = chair_state.get("last_decision")
-    if not isinstance(payload, dict):
-        return False
-    preferred_owner = str(chair_state.get("last_reviewer") or "").strip() or None
-    return create_chair_workspace_baseline_task(
-        config,
-        state,
-        payload,
-        provider_report,
-        preferred_owner=preferred_owner,
-    )
-
-
-def ensure_workspace_baseline_task_dispatch(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    provider_report: dict[str, Any],
-) -> bool:
-    status = load_status(config)
-    task_map = task_index_from_status(config, status)
-    task = task_map.get(WORKSPACE_BASELINE_TASK_ID)
-    if task is None or not _task_is_open(task):
-        return False
-    dispatch_plan = chair_dispatch_action_reason(config, task, task_map)
-    if dispatch_plan is None:
-        return False
-    target_agent, dispatch_reason = dispatch_plan
-    if is_agent_dispatch_paused(config, state, target_agent, provider_report=provider_report):
-        return False
-    active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
-    active_agent_counts = active_worker_agent_counts(state, active_statuses)
-    pending_agent_counts = outstanding_delivery_agent_counts(config, state)
-    lane_id = normalize_agent_id(target_agent)
-    lane_capacity = max_tasks_per_agent_for_lane(ready_dispatch_settings(config), lane_id)
-    lane_load = active_agent_counts.get(lane_id, 0) + pending_agent_counts.get(lane_id, 0)
-    if lane_load >= lane_capacity:
-        return False
-    _pending_agents, _pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
-    event = build_dispatch_event(task, target_agent, dispatch_reason, task_map)
-    if event["key"] in pending_event_keys:
-        return False
-    if not queue_delivery_event(config, event):
-        return False
-    state.setdefault("seen_event_keys", {})[event["key"]] = utc_now()
-    write_activity_log(
-        config,
-        {
-            "type": "workspace_baseline_dispatch_queued",
-            "task_id": WORKSPACE_BASELINE_TASK_ID,
-            "target_agent": target_agent,
-            "message": (
-                f"Queued dispatch for {WORKSPACE_BASELINE_TASK_ID} to {target_agent} "
-                f"after chairman materialized the shared baseline repair."
-            ),
-        },
-    )
-    return True
 
 
 def escalate_governance_recursion_for_human(
@@ -9300,14 +9053,6 @@ def refresh_chair_review_state(
         changed = apply_chair_provider_actions(config, state, payload) or changed
         changed = apply_chair_reassignment_actions(config, state, payload, provider_report) or changed
         changed = apply_chair_task_actions(config, state, payload, provider_report) or changed
-        if str(active.get("reason") or "") == "reassignment_triage":
-            changed = create_chair_workspace_baseline_task(
-                config,
-                state,
-                payload,
-                provider_report,
-                preferred_owner=str(active.get("agent") or "").strip() or None,
-            ) or changed
         chair_state["last_review_at"] = now
         chair_state["last_reviewer"] = active.get("agent")
         chair_state["last_reason"] = active.get("reason")
@@ -9725,10 +9470,6 @@ def break_full_deadlock(
     })
     return True
 def supervisor_tick_ports() -> SupervisorTickPorts:
-    optional_automation = OptionalAutomation(
-        materialize_workspace_baseline_task=materialize_workspace_baseline_task_from_last_decision,
-        ensure_workspace_baseline_dispatch=ensure_workspace_baseline_task_dispatch,
-    )
     return SupervisorTickPorts(
         utc_now=utc_now,
         current_pid=os.getpid,
@@ -9758,7 +9499,6 @@ def supervisor_tick_ports() -> SupervisorTickPorts:
         prune_unmatched_provider_pauses=prune_unmatched_provider_pauses,
         prune_failure_streaks=prune_failure_streaks,
         refresh_chair_review_state=refresh_chair_review_state,
-        reconcile_optional_automation=optional_automation.reconcile,
         ensure_planning_baton_dispatch=ensure_planning_baton_dispatch,
         queue_chair_review=queue_chair_review,
         break_full_deadlock=break_full_deadlock,

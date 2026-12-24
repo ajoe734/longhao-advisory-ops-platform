@@ -1,7 +1,11 @@
 """Read-only adapters for the actual module stores bound in SyntheticWorld."""
 from __future__ import annotations
 
-from collections import defaultdict
+import hashlib
+import math
+import threading
+from collections import OrderedDict, defaultdict
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Callable
@@ -9,9 +13,10 @@ from uuid import UUID
 
 from longhao_platform.types import Principal
 
+from .cost_statement_port import CostStatementPort, SyntheticWorldCostStatementPort, matches
 from .domain import (
-    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, CostStatement, Dataset, EconomyInput, Evidence, LedgerRow,
-    Period, Sample, local_date_time,
+    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, CostStatement, Dataset, EconomyInput, Evidence,
+    LedgerRow, Period, Sample, local_date_time,
 )
 
 from .portfolio import decisions, matching
@@ -43,6 +48,52 @@ MISSING = {
     "service_cost_per_customer": "尚缺完整成本清冊及可核對的同期有效服務戶。",
 }
 
+POLICY_GAP = "正式成本來源尚未取得核定分攤政策，成本與淨貢獻均維持未知。"
+
+# Sentinel distinguishing "snapshot never read" from "read and resolved to
+# no statement" -- a cached `None` is a legitimate, reusable result.
+_UNSET = object()
+
+# Fixed size, independent of how many snapshots a long-lived `ModuleFacts`
+# ever evicts from `_statement_fingerprints` over its lifetime -- see the
+# `_evicted_fingerprints` Bloom filter on that class for why this has to be
+# a bounded-memory, no-false-negative structure rather than another dict.
+_EVICTED_FILTER_BITS = 1 << 20
+_EVICTED_FILTER_HASHES = 4
+
+# A Bloom filter's bits are only ever set, never cleared, so its
+# false-positive rate is a function of how many keys have been marked into
+# it *since it was last empty* -- unbounded for a process-lifetime instance
+# that keeps marking into the same array forever. Past some cumulative mark
+# count that rate stops being a rare nuisance and starts flagging most
+# snapshots -- including ones this instance never resolved -- as "maybe
+# evicted", permanently withholding cost for them (see README.md for the
+# measured magnitude: >50% past roughly half a million marks, >90% past a
+# million). `_EVICTED_FILTER_RESET_AFTER` is the largest mark count the
+# filter above can hold while keeping that rate at or below
+# `_EVICTED_FILTER_FALSE_POSITIVE_CEILING`, solved from the standard Bloom
+# filter false-positive formula `p = (1 - e^(-k*n/m))^k` for `n`.
+# `_mark_fingerprint_evicted` wholesale-clears the array once marking
+# another eviction into it would exceed this count, keeping the
+# false-positive rate bounded for the instance's entire lifetime instead of
+# climbing toward certainty. Clearing also forgets marks for snapshots
+# evicted long before that reset, narrowly reopening -- only for those --
+# the version-drift hole this filter exists to close (see README.md); the
+# alternative, letting the filter saturate instead, withholds cost from
+# effectively every snapshot instead of a narrow, aged-out set of them.
+_EVICTED_FILTER_FALSE_POSITIVE_CEILING = 0.001
+_EVICTED_FILTER_RESET_AFTER = math.floor(
+    -(_EVICTED_FILTER_BITS / _EVICTED_FILTER_HASHES)
+    * math.log(1 - _EVICTED_FILTER_FALSE_POSITIVE_CEILING ** (1 / _EVICTED_FILTER_HASHES))
+)
+
+
+def _snapshot_filter_bits(snapshot):
+    data = repr(snapshot).encode()
+    for salt in range(_EVICTED_FILTER_HASHES):
+        digest = hashlib.blake2b(bytes([salt]) + data, digest_size=8).digest()
+        yield int.from_bytes(digest, "big") % _EVICTED_FILTER_BITS
+
 
 def scoped(items, tenant):
     return [item for (owner, _), item in items.items() if owner == tenant and item.tenant_id == tenant]
@@ -57,10 +108,257 @@ def mins(start, end):
     return Decimal(str((end - start).total_seconds())) / 60
 
 
+def _expiry_version(state, item, cutoff, events):
+    from modules.contracts_entitlements.domain import wire_time
+
+    # M02 creates locked v1 without an event. Every subsequent transition
+    # increments the version and emits one change in the same transaction.
+    if not events or len(events) != item.version - 1:
+        return None
+    previous = item.created_at
+    version = None
+    activated = False
+    status = "locked"
+    for sequence, event in enumerate(sorted(events, key=lambda e: e.sequence_no), 1):
+        payload = event.payload
+        status = payload.get("state")
+        decision_id = payload.get("decision_id")
+        decision = state.entitlement_decisions.get((item.tenant_id, decision_id))
+        if (event.sequence_no != sequence or event.aggregate_version != sequence + 1
+                or not previous <= event.occurred_at <= item.updated_at
+                or payload.get("entitlement_id") != item.id or payload.get("contract_id") != item.contract_id
+                or payload.get("customer_id") != item.customer_id
+                or status not in {"locked", "eligible", "active", "suspended", "expired", "revoked"}
+                or (status == "active" and not item.valid_from <= event.occurred_at < item.valid_until)
+                or (status == "expired" and event.occurred_at < item.valid_until)
+                # Manual suspension may carry its own restriction end.
+                or (status != "suspended" and payload.get("valid_until") != wire_time(item.valid_until))
+                or not decision or decision.id != decision_id or decision.tenant_id != item.tenant_id
+                or decision.contract_id != item.contract_id or item.id not in decision.entitlement_ids
+                or decision.decided_at != event.occurred_at):
+            return None
+        previous = event.occurred_at
+        if previous <= cutoff:
+            version = event.aggregate_version
+            activated = activated or status == "active"
+    # Only activation sets payment_condition_ref. A later payment cannot
+    # establish membership in an earlier paid cohort.
+    if not activated or previous != item.updated_at or status != item.status:
+        return None
+    return version
+
+
+def _expiring_entitlements(state, tenant, period):
+    expiring = {item.id: item for item in scoped(state.entitlements, tenant)
+                if period.contains(item.valid_until) and item.created_at <= period.as_of
+                and item.payment_condition_ref}
+    historical = {key for key, item in expiring.items() if item.updated_at > period.as_of}
+    events = defaultdict(list)
+    if historical:
+        for (owner, key), event in state.outbox.items():
+            if (owner == tenant and event.tenant_id == tenant and key == event.event_id
+                    and event.event_type == "entitlement.changed" and event.aggregate_type == "entitlement"
+                    and event.aggregate_id in historical):
+                events[event.aggregate_id].append(event)
+    versions = {key: _expiry_version(state, expiring[key], period.as_of, events[key]) for key in historical}
+    return expiring, versions
+
+
+def _prior_renewal_version(state, tenant, win, events):
+    # M10 mutates the conversion in place. A refund increments the approved
+    # version once, leaving decision_at and the converted opportunity intact.
+    opportunity = state.opportunities.get((tenant, win.opportunity_id))
+    if (win.version < 3 or state.conversions.get((tenant, win.id)) is not win
+            or not opportunity or opportunity.tenant_id != tenant or opportunity.id != win.opportunity_id
+            or opportunity.customer_id != win.customer_id or opportunity.kind != "renewal"
+            or opportunity.status != "converted" or opportunity.converted_at != win.decision_at
+            or state.conversion_by_contract_service.get((tenant, win.contract_service_id)) != win.id):
+        return None
+
+    prior = events[win.id, win.version - 1]
+    current = events[win.id, win.version]
+    if len(prior) != 1 or len(current) != 1:
+        return None
+    approval, refund = prior[0], current[0]
+    for event, decision in ((approval, "approved"), (refund, "reversed")):
+        if (event.payload.get("conversion_id") != win.id
+                or event.payload.get("contract_id") != win.contract_service_id
+                or event.payload.get("decision") != decision):
+            return None
+    # _emit reads the clock again after the mutation. Use the business
+    # timestamps for the cutoff, allowing the corresponding emit to lag.
+    if (approval.sequence_no >= refund.sequence_no
+            or not win.created_at <= win.decision_at <= approval.occurred_at <= win.updated_at <= refund.occurred_at):
+        return None
+    return approval.aggregate_version
+
+
+def _renewal_replay(state, tenant, original, row):
+    from modules.crm.domain import OPPORTUNITY_OPEN_STATES
+
+    at = row.evaluated_at
+    signal = original.signal
+    offer = original.offer
+    if (row.reason != "duplicate_open_opportunity" or row.opportunity_id is not None
+            or at < original.evaluated_at or row.rule_number != original.rule_number
+            or not offer or row.offer != offer or offer.code != signal.offer_code or offer.status != "approved"
+            or not signal.eligible or signal.service_restricted or row.signal != replace(signal, id=row.signal.id)):
+        return False
+
+    key = tenant, original.opportunity_id
+    assignment = state.source_assignments.get(key)
+    opportunity = state.opportunities.get(key)
+    if (not assignment or assignment.source != "S05" or assignment.signal != signal
+            or assignment.rule_number != original.rule_number or assignment.offer != offer
+            or assignment.assigned_at != original.evaluated_at
+            or not opportunity or opportunity.id != original.opportunity_id or opportunity.tenant_id != tenant
+            or opportunity.created_at != assignment.assigned_at or opportunity.customer_id != signal.customer_id
+            or opportunity.kind != "renewal" or opportunity.contract_service_id != signal.current_contract_id
+            or opportunity.target_service_code != offer.service_code or opportunity.open_reason_code != signal.condition):
+        return False
+
+    # Within one atomic generation M10 just created this target. Across
+    # receipts the duplicate has no direct link, so reconstruct the open set.
+    if row.generation_id == original.generation_id:
+        return True
+    if opportunity.status == "converted":
+        if not opportunity.converted_at or opportunity.converted_at <= at:
+            return False
+    elif opportunity.status == "lost":
+        if not assignment.failed_at or assignment.failed_at <= at:
+            return False
+    elif (opportunity.status not in OPPORTUNITY_OPEN_STATES
+          or opportunity.converted_at is not None or assignment.failed_at is not None):
+        return False
+
+    for (owner, identifier), other in state.opportunities.items():
+        if (owner != tenant or other.tenant_id != tenant or identifier == original.opportunity_id
+                or other.customer_id != signal.customer_id or other.target_service_code != offer.service_code
+                or other.created_at > at):
+            continue
+        link = state.source_assignments.get((tenant, identifier))
+        if link and link.source == "S06":
+            continue
+        # M10 creates unsuitable upgrades already cancelled.
+        if other.kind == "upgrade" and other.status == "cancelled":
+            continue
+        # Only a demonstrably earlier closure rules out a competing target.
+        if other.status == "converted" and other.converted_at and other.converted_at < at:
+            continue
+        if other.status == "lost" and link and link.failed_at and link.failed_at < at:
+            continue
+        return False
+    return True
+
+
 class ModuleFacts:
-    def __init__(self, world: Callable[[], Any], store=None):
+    # http.py's host wiring constructs one ModuleFacts and reuses it across
+    # every request, so the per-snapshot cache below is shared by however
+    # many distinct (tenant, period) queries the process ever sees. Bound it
+    # so an instance that lives for the app's lifetime cannot accumulate an
+    # unbounded number of cached snapshots.
+    _SNAPSHOT_CACHE_LIMIT = 32
+    # `_statement_fingerprints` (below) only has to outlive a snapshot's
+    # heavy `_statement_cache` entry long enough to catch the race that
+    # entry's own eviction reopens -- a still in-flight caller re-reading
+    # the same snapshot after a concurrent, unrelated wave of *other*
+    # snapshots evicted it first. Remembering every fingerprint forever
+    # closes that race completely, but it also means every distinct
+    # (tenant, period) this process-lifetime instance ever sees -- in
+    # production, nearly every request, since `as_of` defaults to "now" --
+    # adds a permanent entry: the same unbounded growth `_SNAPSHOT_CACHE_
+    # LIMIT` exists to prevent, just moved to a second dict. A limit far
+    # larger than the heavy cache's keeps the practical protection intact
+    # (many more *other* snapshots must resolve before a fingerprint ages
+    # out than before its own heavy entry does, since a fingerprint is only
+    # ever touched on a cold resolution, not on a cheap cache hit) while
+    # still capping total memory.
+    _FINGERPRINT_LIMIT = _SNAPSHOT_CACHE_LIMIT * 64
+
+    def __init__(self, world: Callable[[], Any], store=None, cost_statement_source: CostStatementPort | None = None):
         self.store = store
         self.world = world
+        # No production M14 cost-statement provider is wired in yet (see
+        # README.md), and there is no implicit default. A caller that wants
+        # the dev/test-only SyntheticWorldCostStatementPort must construct
+        # and inject it explicitly; an uninjected source keeps cost and net
+        # contribution unknown rather than reaching into SyntheticWorld.
+        self.cost_statement_source = cost_statement_source
+        # One snapshot (tenant, period) sees exactly one cost statement
+        # version across every caller within this instance's lifetime --
+        # metric() and economy() alike. `_statement_lock` serializes the
+        # read-check-insert section below so two callers racing on the same
+        # snapshot cannot each read the port and land on two different
+        # versions; re-reading an already-cached snapshot never calls the
+        # port again. A distinct (tenant, period) snapshot gets its own
+        # entry -- it is not overwritten by a concurrently-resolved,
+        # unrelated snapshot -- bounded by `_SNAPSHOT_CACHE_LIMIT`.
+        self._statement_lock = threading.Lock()
+        self._statement_cache: OrderedDict[tuple[str, Period], CostStatement | None] = OrderedDict()
+        # `_statement_cache` only bounds the heavy `CostStatement` payloads
+        # (a statement's `costs` tuple can be arbitrarily large); evicting
+        # one is purely a performance cost -- an extra port read -- *unless*
+        # that re-read is allowed to silently disagree with the version
+        # already served for that exact snapshot. `_statement_fingerprints`
+        # closes that gap: it remembers only the tiny (version, recorded_at)
+        # pair every snapshot *first* resolved to, independently of
+        # `_statement_cache` eviction. A later re-read (because the heavy
+        # entry was evicted) whose candidate disagrees with the remembered
+        # fingerprint is rejected -- treated as absent -- rather than served
+        # as if it were the same snapshot. Raising `_SNAPSHOT_CACHE_LIMIT`
+        # alone cannot close this: any fixed capacity still has an eviction
+        # boundary a long enough interleaving can reach; only a fingerprint
+        # that outlives the heavy entry's own eviction does. This dict is
+        # its own, separately bounded LRU (`_FINGERPRINT_LIMIT`, above) for
+        # the same reason `_statement_cache` is bounded -- remembering every
+        # fingerprint for the life of this process-lifetime instance would
+        # just be the original unbounded-growth hole moved to a second
+        # dict. A candidate that never successfully resolves (every attempt
+        # raises, mismatches, or fails `matches`) never records a
+        # fingerprint, so a snapshot whose source only later starts
+        # answering can still recover.
+        self._statement_fingerprints: OrderedDict[tuple[str, Period], tuple[str, datetime]] = OrderedDict()
+        # `_statement_fingerprints.get(snapshot)` returning `None` is
+        # ambiguous between "this snapshot was never resolved" and "it was
+        # resolved once, then its fingerprint aged out of the bounded LRU
+        # above" -- and accepting the latter as the former means a snapshot
+        # whose fingerprint was evicted gets treated as a first resolution,
+        # silently accepting whatever the port now answers. That is the same
+        # version-drift hole `_statement_fingerprints` exists to close, just
+        # reopened at *its own* eviction boundary -- raising `_FINGERPRINT_
+        # LIMIT` again would only move that boundary, not remove it, for the
+        # same reason raising `_SNAPSHOT_CACHE_LIMIT` did not fix the
+        # original hole. Closing it exactly would need to remember every
+        # evicted key forever, which is the unbounded growth this class
+        # exists to avoid. A Bloom filter is the standard bounded-memory
+        # answer to "was this key ever seen" without that growth: fixed
+        # size for the life of the instance, no false negatives (a snapshot
+        # this filter marks is never later reported as unmarked). Its false
+        # positives are *not* on their own a rare, stable nuisance -- a
+        # Bloom filter's bits only ever get set, so left unmanaged its
+        # false-positive rate climbs without bound over a process-lifetime
+        # instance's life, eventually flagging nearly every snapshot
+        # (including ones this instance never resolved) as "maybe evicted".
+        # `_mark_fingerprint_evicted` keeps that rate bounded instead, by
+        # wholesale-clearing the filter once marking into it again would
+        # push the count of marks resident in it past
+        # `_EVICTED_FILTER_RESET_AFTER` (`_evicted_fingerprint_count` below
+        # tracks that count); only within that bound are false positives
+        # the rare, one-off conservatism this filter is meant to cost. A
+        # snapshot flagged by it is rejected the same way a version
+        # mismatch is: cost and net contribution stay unknown rather than
+        # being served on an assumption this class cannot verify.
+        self._evicted_fingerprints = bytearray(_EVICTED_FILTER_BITS // 8)
+        self._evicted_fingerprint_count = 0
+        # SyntheticWorldCostStatementPort is the one source this card treats
+        # as carrying a confirmed allocation policy, and only because a
+        # caller chose to inject it explicitly for dev/test use. Any other
+        # injected port is an authoritative source without a wired policy
+        # approval yet -- cost and net contribution must stay unknown until
+        # that governance lands (a later card), not be counted by
+        # assumption, at every read entry point (summary, drill-down and
+        # economics alike), not only economics.
+        self.policy_approved = isinstance(cost_statement_source, SyntheticWorldCostStatementPort)
 
     def _read(self, tenant, module, action):
         world = self.world()
@@ -107,7 +405,7 @@ class ModuleFacts:
         if identifier == "valid_delivery_rate":
             return self._delivery(tenant, period)
         if identifier == "renewal_rate":
-            entitlements = self._read(tenant, "M02", lambda state: scoped(state.entitlements, tenant))
+            entitlements = self._read(tenant, "M02", lambda state: _expiring_entitlements(state, tenant, period))
             if entitlements is None:
                 return self._absent("M02")
             return self._read(tenant, "M10", lambda state: self._renewal(
@@ -117,7 +415,9 @@ class ModuleFacts:
         if identifier == "service_cost_per_customer":
             statement = self._statement(tenant, period)
             if statement:
-                return self._read(tenant, "M14", lambda state: self._unit_cost(state, tenant, period, statement))
+                return (self._read(tenant, "M14", lambda state: self._unit_cost(
+                            state, tenant, period, statement, self.policy_approved))
+                        or self._absent("M14"))
             return self._read(tenant, "M13", lambda state: self._service_cost(state, tenant, period)) or self._absent("M13")
         if identifier == "audit_evidence_time" and self.store is not None:
             return self._audit(tenant, str(principal.actor_id), period)
@@ -354,38 +654,97 @@ class ModuleFacts:
     def _renewal(state, tenant, period, entitlements):
         # S05 is the eligibility decision, not the population. Count the
         # expiring M02 entitlement even when no salesperson received a lead.
-        decisions = {row.signal.current_entitlement_id: row
-                     for (owner, _), row in state.source_decisions.items()
-                     if owner == tenant and row.signal.source == "S05" and row.evaluated_at <= period.as_of}
-        approved = {row.opportunity_id: row for row in scoped(state.conversions, tenant)
-                    if row.conversion_kind == "renewal" and row.decision_status == "approved"
-                    and row.decision_at and row.decision_at <= period.as_of}
-        members = {}
+        expiring, versions = entitlements
+        candidates = defaultdict(list)
         gaps = set()
-        for item in entitlements:
-            at = item.valid_until
-            if not period.contains(at) or item.created_at > period.as_of or not item.payment_condition_ref:
+        for (owner, key), row in state.source_decisions.items():
+            signal = row.signal
+            if owner != tenant or signal.source != "S05" or row.evaluated_at > period.as_of:
                 continue
-            decision = decisions.get(item.id)
-            if (not decision or decision.signal.current_contract_id != item.contract_id
-                    or decision.signal.customer_id != item.customer_id or decision.signal.service_ends_at != at
-                    or decision.signal.condition != "renewable_contract"
-                    or decision.evaluated_at > at or not decision.generation_id):
+            item = expiring.get(signal.current_entitlement_id)
+            if not item or row.evaluated_at > item.valid_until or signal.occurred_at > period.as_of:
+                continue
+            receipt = state.source_signal_receipts.get((tenant, "S05", key))
+            run = state.source_generations.get((tenant, receipt))
+            if (key != signal.id or signal.current_contract_id != item.contract_id
+                    or signal.customer_id != item.customer_id or signal.service_ends_at != item.valid_until
+                    or signal.condition != "renewable_contract" or signal.occurred_at > row.evaluated_at
+                    or not receipt or receipt != row.generation_id or not run or run.id != receipt
+                    or run.tenant_id != tenant or run.source != "S05" or key not in run.source_event_ids
+                    or run.generated_at != row.evaluated_at):
+                gaps.add("到期權益的 S05 判定與契約或來源批次不符，無法比較。")
+                continue
+            candidates[item.id].append(row)
+
+        conversions = defaultdict(list)
+        historical = set()
+        events = defaultdict(list)
+        for win in scoped(state.conversions, tenant):
+            if win.conversion_kind != "renewal" or not win.decision_at or win.decision_at > period.as_of:
+                continue
+            if win.decision_status == "reversed" and period.as_of < win.updated_at:
+                historical.add(win.id)
+            elif win.decision_status != "approved":
+                continue
+            conversions[win.opportunity_id].append(win)
+        if historical:
+            for event in scoped(state.outbox, tenant):
+                if (event.event_type == "crm.conversion_decided" and event.aggregate_type == "conversion"
+                        and event.aggregate_id in historical):
+                    events[event.aggregate_id, event.aggregate_version].append(event)
+
+        samples = []
+        for item in expiring.values():
+            version = versions.get(item.id, item.version)
+            if version is None:
+                gaps.add("無法核對截止時的 M02 到期權益版本與判定證據，無法比較。")
+            rows = candidates[item.id]
+            if not rows:
                 gaps.add("到期權益缺少相符的 S05 可續約判定。")
                 continue
-            if not decision.signal.eligible or decision.signal.service_restricted:
+            at = item.valid_until
+            refs = []
+            if version is not None:
+                refs.append(Evidence("M02", "expiring_entitlement", item.id, at, str(version)))
+            # A run can contain several signals. Preserve their individual identities
+            # even when the run reference and the cohort outcome are identical.
+            # M10 suppresses a second opportunity for the same customer and
+            # target. That alone does not prove a replay of this entitlement.
+            assigned = [row for row in rows if row.reason == "assigned" and row.opportunity_id]
+            original = assigned[0] if len(assigned) == 1 else None
+            outcomes = set()
+            for row in sorted(rows, key=lambda r: r.signal.id):
+                run = state.source_generations[tenant, row.generation_id]
+                refs.append(Evidence("M10", "source_generation", run.id, run.generated_at, str(run.rule_number)))
+                refs.append(Evidence("M10", "source_decision", row.signal.id, row.evaluated_at, str(row.rule_number)))
+                if original and _renewal_replay(state, tenant, original, row):
+                    # Keep both references. Only the assignment owns the conversion window.
+                    continue
+                wins = []
+                for win in conversions.get(row.opportunity_id, ()):
+                    if (not row.opportunity_id or win.customer_id != item.customer_id
+                            or win.decision_at < row.evaluated_at):
+                        continue
+                    version = win.version
+                    if win.decision_status == "reversed":
+                        version = _prior_renewal_version(state, tenant, win, events)
+                        if version is None:
+                            gaps.add("無法核對截止時的續約核准與沖回證據，無法比較。")
+                            continue
+                    wins.append(Evidence("M10", "approved_renewal", win.id, win.decision_at, str(version)))
+                refs.extend(sorted(wins, key=lambda ref: ref.id))
+                outcomes.add((row.rule_number, row.signal.eligible, row.signal.service_restricted,
+                              row.opportunity_id, bool(wins)))
+            evidence = tuple(dict.fromkeys(refs))
+            if len(outcomes) != 1:
+                gaps.add("同一到期權益的 S05 可續約判定衝突，無法比較。")
+                samples.append(Sample(item.id, at, ZERO, ZERO, evidence, "S05 判定衝突", "diagnostic"))
                 continue
-            group = f"{item.feature_code}／{at.astimezone(TAIPEI):%Y-%m}／S05@{decision.rule_number}"
-            refs = [Evidence("M02", "expiring_entitlement", item.id, at, str(item.version)),
-                    Evidence("M10", "source_generation", decision.generation_id,
-                             decision.evaluated_at, str(decision.rule_number))]
-            win = approved.get(decision.opportunity_id)
-            if win and win.customer_id == item.customer_id and decision.evaluated_at <= win.decision_at:
-                refs.append(record("M10", "approved_renewal", win, win.decision_at))
-            key = (item.customer_id, group)
-            if key not in members or len(refs) == 3:
-                members[key] = Sample(item.id, at, Decimal(int(len(refs) == 3)), Decimal(1), tuple(refs), group)
-        return Dataset("m02/m10-expiry-s05-v1", tuple(members.values()), tuple(gaps))
+            (number, eligible, restricted, _, renewed), = outcomes
+            if eligible and not restricted:
+                group = f"{item.feature_code}／{at.astimezone(TAIPEI):%Y-%m}／S05@{number}"
+                samples.append(Sample(item.id, at, Decimal(int(renewed)), Decimal(1), evidence, group))
+        return Dataset("m02/m10-expiry-s05-v2", tuple(samples), tuple(sorted(gaps)))
 
     @staticmethod
     def _service_cost(state, tenant, period):
@@ -487,23 +846,106 @@ class ModuleFacts:
                 rows.append(Sample(start.id, start.finished_at, ZERO, ZERO, (ref,), state="pending"))
         return Dataset("m09-original-lookup-v1", tuple(rows))
 
+    def _fingerprint_possibly_evicted(self, snapshot):
+        return all(self._evicted_fingerprints[bit // 8] & (1 << (bit % 8))
+                   for bit in _snapshot_filter_bits(snapshot))
+
+    def _mark_fingerprint_evicted(self, snapshot):
+        # Clear before marking, not after: this keeps the count of marks
+        # resident in the filter always <= `_EVICTED_FILTER_RESET_AFTER`,
+        # the bound `_EVICTED_FILTER_FALSE_POSITIVE_CEILING` was solved
+        # for, rather than letting one more mark briefly push it past that
+        # bound before the next eviction notices. Clearing forgets marks
+        # for every snapshot evicted before this point, not just old ones
+        # -- the narrower version-drift exposure this reset trades for a
+        # bounded false-positive rate (see the constants above).
+        if self._evicted_fingerprint_count >= _EVICTED_FILTER_RESET_AFTER:
+            self._evicted_fingerprints[:] = bytes(len(self._evicted_fingerprints))
+            self._evicted_fingerprint_count = 0
+        for bit in _snapshot_filter_bits(snapshot):
+            self._evicted_fingerprints[bit // 8] |= 1 << (bit % 8)
+        self._evicted_fingerprint_count += 1
+
     def _statement(self, tenant, period):
-        world = self.world()
-        if world is None or world.tenant_id != tenant or "M14" not in world.modules:
+        # The injected port is the single read path: a missing or failing
+        # explicit source never falls back to the synthetic world registry,
+        # and an uninjected source (cost_statement_source is None) never
+        # reads anything. `matches` is the same tenant/period/cutoff/version
+        # gate regardless of which port supplied the candidate. The result
+        # is cached per (tenant, period) snapshot so every caller within
+        # this instance sees the same version and the port is not re-read
+        # for a snapshot already resolved. The whole check-read-insert
+        # section runs under one lock so a concurrent caller resolving the
+        # same snapshot blocks on the first read instead of issuing its own
+        # and risking a different candidate for what must be one snapshot.
+        if self.cost_statement_source is None:
             return None
-        statement = world.modules["M14"].services.get("analytics_cost_statement")
-        if (isinstance(statement, CostStatement) and statement.tenant == tenant
-                and (statement.start, statement.end) == (period.start, period.end)
-                and statement.version and statement.recorded_at <= period.as_of):
-            return statement
-        return None
+        snapshot = (tenant, period)
+        with self._statement_lock:
+            cached = self._statement_cache.get(snapshot, _UNSET)
+            if cached is not _UNSET:
+                self._statement_cache.move_to_end(snapshot)
+                return cached
+            try:
+                candidate = self.cost_statement_source.read(tenant, period)
+                result = candidate if matches(candidate, tenant, period) else None
+            except Exception:
+                result = None
+            if result is not None:
+                fingerprint = (result.version, result.recorded_at)
+                known = self._statement_fingerprints.get(snapshot)
+                if known is None:
+                    if self._fingerprint_possibly_evicted(snapshot):
+                        # No entry, but the Bloom filter says this snapshot
+                        # was very likely resolved before and aged out of
+                        # the bounded LRU below -- never treat that as a
+                        # first resolution, which would silently accept
+                        # whatever the port now answers for it. Reject the
+                        # same way a version mismatch is rejected: cost and
+                        # net contribution stay unknown instead of being
+                        # served on an assumption this instance can no
+                        # longer verify.
+                        result = None
+                    else:
+                        self._statement_fingerprints[snapshot] = fingerprint
+                elif known != fingerprint:
+                    # This snapshot's cache entry was evicted and a re-read
+                    # disagrees with the version/recorded_at already served
+                    # for it -- never silently mix the two within one
+                    # snapshot; keep the original fingerprint on record so a
+                    # later read that lines back up with it can still
+                    # succeed, but this one stays unknown.
+                    result = None
+                # Mark this snapshot most-recently-touched, then bound the
+                # dict the same way `_statement_cache` is bounded below --
+                # a fingerprint only moves here on a cold resolution, never
+                # on a cheap cache hit, so it ages out far slower than the
+                # heavy entry does. Skipped when the Bloom-filter branch
+                # above rejected the read without an entry to refresh.
+                if snapshot in self._statement_fingerprints:
+                    self._statement_fingerprints.move_to_end(snapshot)
+                    while len(self._statement_fingerprints) > self._FINGERPRINT_LIMIT:
+                        evicted, _ = self._statement_fingerprints.popitem(last=False)
+                        self._mark_fingerprint_evicted(evicted)
+            self._statement_cache[snapshot] = result
+            self._statement_cache.move_to_end(snapshot)
+            while len(self._statement_cache) > self._SNAPSHOT_CACHE_LIMIT:
+                self._statement_cache.popitem(last=False)
+            return result
 
     @staticmethod
-    def _unit_cost(state, tenant, period, statement):
+    def _unit_cost(state, tenant, period, statement, policy_approved):
         from .service import CATEGORIES, allocate, period_costs
 
-        costs, gap = period_costs(statement.costs, period)
         version = statement.version
+        # An authoritative statement without a confirmed allocation policy
+        # cannot support per-customer cost at all -- stop before even
+        # checking category completeness, at every caller of this method
+        # (summary and drill-down through metric(), and economics through
+        # _ledger below).
+        if not policy_approved:
+            return Dataset(version, gaps=(POLICY_GAP,))
+        costs, gap = period_costs(statement.costs, period)
         if gap:
             return Dataset(version, gaps=(gap,))
         if ({c.category for c in costs} != set(CATEGORIES)
@@ -547,13 +989,16 @@ class ModuleFacts:
 
     def economy(self, tenant: str, period: Period) -> EconomyInput:
         statement = self._statement(tenant, period)
-        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement))
+        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement, self.policy_approved))
         return result if result is not None else EconomyInput((), (), ("M14 財務來源尚未提供。",), frozenset())
 
     @staticmethod
-    def _ledger(state, tenant, period, statement):
+    def _ledger(state, tenant, period, statement, policy_approved):
         rows = []
-        gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
+        # `_unit_cost` already withholds and reports POLICY_GAP by itself
+        # when `policy_approved` is false, so this reuses the exact same
+        # gate economics relies on -- no separate policy check here.
+        gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement, policy_approved).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
         invoices = {}
         services = {}
         payments = {}
@@ -609,5 +1054,6 @@ class ModuleFacts:
             gaps.append("結算批次仍有差異，入帳淨額及費用等待完整核對。")
         elif any(row.kind == "settled" for row in rows):
             complete.update({"settled", "psp_fee"})
+        close_state = ("synthetic_cost_statement" if policy_approved else "awaiting_policy_approval") if statement else None
         return EconomyInput(tuple(rows), statement.costs if statement and not gaps else (), tuple(gaps),
-                            frozenset(complete), "synthetic_cost_statement" if statement else None)
+                            frozenset(complete), close_state)

@@ -1,5 +1,4 @@
 """M04 formal upgrades and recovery, only on fresh synthetic Unix-socket clusters."""
-from functools import partial
 import json
 from time import monotonic
 
@@ -108,11 +107,7 @@ def test_return_replay_and_chain(pg):
 def test_scoped_summary_storage_and_catalog(pg):
     case = _open(pg)
     scope = Scope(T, "automation", case)
-    # Existing assistant calls atomic without a scope. Bind the trusted scope at the test boundary.
-    class Scoped:
-        atomic = staticmethod(partial(pg.service().repository.atomic, scope=scope))
-
-    run = CaseSummaryAutomationService(Scoped(), LocalCaseSummaryAssistant()).summarize(OFFICER, case)
+    run = CaseSummaryAutomationService(pg.service().repository, LocalCaseSummaryAssistant()).summarize(OFFICER, case)
     assert pg.service().repository.read(lambda s: s.automation_runs[T, run.id], scope=scope) == run
     assert not pg.service().repository.read(lambda s: s.automation_runs, scope=Scope(OTHER, "automation", case))
     assert pg.db.execute("SELECT status FROM aml.automation_run").fetchone() == ("untrusted_draft",)

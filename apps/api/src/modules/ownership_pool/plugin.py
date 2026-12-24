@@ -1,10 +1,10 @@
-"""``longhao_platform.app.PlatformRuntime.discover_modules()`` registration hook.
+"""M11 discovery for a configured host or an explicit SyntheticWorld.
 
-Wires this module's InMemory repository and its own fake/synthetic adapters
-(the same composition used by tests/modules/ownership_pool). The service's own
-environment guard rejects fake ports outside local/development/test, so in
-production module discovery reports M11 as broken instead of silently
-serving through synthetic adapters.
+``runtime.m11_host`` supplies one PostgreSQL repository per served tenant plus
+trusted ports. The InMemory repository and fake ports exist only behind
+explicit synthetic providers in development/test. Every other combination,
+including an unavailable database, raises before a router is published; there is
+no fallback between the two modes.
 
 With synthetic providers the module also joins the development
 ``SyntheticWorld``: its consumer receives the events it subscribes to, its fake
@@ -13,73 +13,128 @@ exposed to the world's cross-module projections.
 """
 from __future__ import annotations
 
-from dataclasses import fields
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Mapping
 
 from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
-from .domain import ActorContext
+from .domain import ActorContext, DomainError, ValidationError
 from .http import create_fastapi_router
-from .ports import FakeEvidencePort, FakeRestrictionPort
-from .repository import InMemoryRepository
+from .ports import EvidencePort, RestrictionPort
+from .postgres_repository import PostgresRepository
 from .service import OwnershipPoolService
 
 MODULE_ID = "M11"
 
 
-def _context_resolver(runtime: Any):
-    names = {f.name for f in fields(ActorContext)}
-    world = world_for(runtime)
+def _trusted(port: Any, *methods: str) -> None:
+    if getattr(port, "is_fake", None) is not False or not all(
+        callable(getattr(port, method, None)) for method in methods
+    ):
+        raise RuntimeError("M11 host requires explicitly trusted adapters")
+
+
+@dataclass(frozen=True)
+class M11Host:
+    """Trusted composition; each repository is already bound to its own tenant."""
+
+    repositories: tuple[PostgresRepository, ...]
+    evidence: EvidencePort
+    restriction: RestrictionPort
+
+    def validate(self, runtime: Any) -> None:
+        from longhao_platform.app import SyntheticAuthenticator
+
+        if type(self.repositories) is not tuple or not self.repositories or any(
+            type(repository) is not PostgresRepository or repository.synthetic_only for repository in self.repositories
+        ):
+            raise RuntimeError("M11 host requires PostgreSQL with trusted claim protection")
+        if len({repository.tenant_id for repository in self.repositories}) != len(self.repositories):
+            raise RuntimeError("M11 host requires exactly one repository per tenant")
+        _trusted(getattr(runtime, "authenticator", None), "authenticate")
+        if isinstance(getattr(runtime, "base_authenticator", None), SyntheticAuthenticator):
+            raise RuntimeError("M11 host requires a verified authenticator")
+        _trusted(self.evidence, "exists")
+        _trusted(self.restriction, "is_restricted")
+        for repository in self.repositories:
+            _trusted(repository.protection, "seal", "unseal")
+            try:
+                repository.read(lambda state: None)
+            except DomainError:
+                raise RuntimeError("M11 host PostgreSQL is unavailable") from None
+
+
+class _TenantServices:
+    """Sends each operation to the service bound to the verified caller's tenant."""
+
+    def __init__(self, services: Mapping[str, OwnershipPoolService]) -> None:
+        self._services = services
+
+    def __getattr__(self, operation: str) -> Any:
+        def call(context: ActorContext, *args: Any, **kwargs: Any) -> Any:
+            return getattr(self._services[context.tenant_id], operation)(context, *args, **kwargs)
+
+        return call
+
+
+def _context_resolver(runtime: Any, tenants: frozenset[str] | None = None):
+    """``tenants`` limits a configured host to the tenants it has storage for."""
 
     def resolve(request: Any) -> ActorContext:
         principal: Principal = runtime.authenticator.authenticate(
             PlatformRequest(request.method, request.url.path, dict(request.headers))
         )
-        if principal.actor_type == "service":
-            principal_type = "service"
-        elif principal.actor_type == "customer":
-            principal_type = "customer"
-        else:
-            principal_type = "staff"
-        kwargs: dict[str, Any] = {
-            "tenant_id": str(principal.tenant_id),
-            "actor_id": str(principal.actor_id),
-            "roles": principal.roles,
-            "principal_type": principal_type,
-        }
-        if "customer_id" in names:
-            # A signed-in member acts as the M01 customer its LegendFlow identity is linked to.
-            customer = world.customer_for(str(principal.actor_id)) if world is not None else str(principal.actor_id)
-            kwargs["customer_id"] = customer if principal_type == "customer" else None
-        if "actor_type" in names:
-            kwargs["actor_type"] = principal.actor_type
+        if not principal.enabled or (tenants is not None and str(principal.tenant_id) not in tenants):
+            raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED")
         try:
-            return ActorContext(**kwargs)
-        except Exception as exc:  # the module rejects this principal type (e.g. customers on staff-only modules)
+            return ActorContext(
+                tenant_id=str(principal.tenant_id), actor_id=str(principal.actor_id), roles=principal.roles,
+                principal_type="staff" if principal.actor_type == "human" else principal.actor_type,
+            )
+        except ValidationError as exc:  # M11 has no customer-facing operation
             raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED", "This identity type cannot use this module.") from exc
 
     return resolve
 
 
-def register(runtime: Any) -> None:
-    env = runtime.config.environment
+def _synthetic(runtime: Any) -> OwnershipPoolService:
+    from .ports import FakeEvidencePort, FakeRestrictionPort
+    from .repository import InMemoryRepository
+
+    world = world_for(runtime)
+    if world is None:
+        raise RuntimeError("M11 synthetic world unavailable")
+    from workers.tasks.ownership_pool.consumer import M11EventConsumer
+
     repository = InMemoryRepository()
     evidence = FakeEvidencePort()
     restriction = FakeRestrictionPort()
-    service = OwnershipPoolService(repository, evidence, restriction, environment=env)
-    router = create_fastapi_router(service, _context_resolver(runtime))
+    service = OwnershipPoolService(repository, evidence, restriction, environment=runtime.config.environment)
+    world.bind(
+        MODULE_ID,
+        repository,
+        consumer=M11EventConsumer(repository, restriction),
+        evidence_sink=lambda tenant, asset_id, record: evidence.register(tenant, asset_id),
+        service=service,
+        restriction=restriction,
+    )
+    return service
 
-    world = world_for(runtime)
-    if world is not None:
-        from workers.tasks.ownership_pool.consumer import M11EventConsumer
 
-        world.bind(
-            MODULE_ID,
-            repository,
-            consumer=M11EventConsumer(repository, restriction),
-            evidence_sink=lambda tenant, asset_id, record: evidence.register(tenant, asset_id),
-            service=service,
-            restriction=restriction,
-        )
-    runtime.include_router(router)
+def register(runtime: Any) -> None:
+    env = getattr(runtime.config, "environment", None)
+    synthetic = getattr(runtime.config, "synthetic_providers", None)
+    host = getattr(runtime, "m11_host", None)
+    if synthetic is True and env in {"test", "development"} and host is None:
+        service, tenants = _synthetic(runtime), None
+    elif synthetic is False and env in {"test", "development", "production"} and type(host) is M11Host:
+        host.validate(runtime)
+        services = {
+            repository.tenant_id: OwnershipPoolService(repository, host.evidence, host.restriction, environment=env)
+            for repository in host.repositories
+        }
+        service, tenants = _TenantServices(services), frozenset(services)
+    else:
+        raise RuntimeError("M11 requires an explicit provider mode and matching host configuration")
+    runtime.include_router(create_fastapi_router(service, _context_resolver(runtime, tenants)))

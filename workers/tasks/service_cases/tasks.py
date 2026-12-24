@@ -6,7 +6,7 @@ from typing import Any, Protocol
 
 from modules.service_cases.domain import ConflictError, Job, ResponseAttempt, new_id, utc_now
 from modules.service_cases.ports import SuppressionRequestPort
-from modules.service_cases.repository import InMemoryRepository, StoreState
+from modules.service_cases.repository import Repository, Scope, StoreState
 
 
 class RetryableTaskError(Exception):
@@ -91,44 +91,47 @@ class WorkerResult:
 
 
 class OutboxPublisher:
-    def __init__(self, repository: InMemoryRepository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
+    def __init__(self, repository: Repository, publisher: EventPublisherPort, *, max_attempts: int = 5) -> None:
         self.repository = repository
         self.publisher = publisher
         self.max_attempts = max_attempts
 
-    def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
-        leased = self._lease(worker_id, limit)
+    def run_once(self, worker_id: str, limit: int = 50, *, tenant_id: str | None = None) -> WorkerResult:
+        leased = self._lease(worker_id, limit, tenant_id=tenant_id)
         processed = retried = dead = 0
-        for tenant_id, event_id in leased:
-            event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)])
+        for lease_tenant, event_id in leased:
+            event = self.repository.read(
+                lambda state: state.outbox[(lease_tenant, event_id)], scope=Scope(lease_tenant),
+            )
             try:
                 result = self.publisher.publish(event.envelope())
                 if result != "accepted":
                     raise RetryableTaskError("publisher_not_accepted")
-                self._complete(tenant_id, event_id, worker_id)
+                self._complete(lease_tenant, event_id, worker_id)
                 processed += 1
             except UnknownExternalResult:
                 if self.publisher.lookup(event.event_id) == "accepted":
-                    self._complete(tenant_id, event_id, worker_id)
+                    self._complete(lease_tenant, event_id, worker_id)
                     processed += 1
                 else:
-                    is_dead = self._fail(tenant_id, event_id, worker_id, "publisher_unknown")
+                    is_dead = self._fail(lease_tenant, event_id, worker_id, "publisher_unknown")
                     dead += int(is_dead)
                     retried += int(not is_dead)
             except RetryableTaskError as exc:
-                is_dead = self._fail(tenant_id, event_id, worker_id, exc.code)
+                is_dead = self._fail(lease_tenant, event_id, worker_id, exc.code)
                 dead += int(is_dead)
                 retried += int(not is_dead)
         return WorkerResult(processed, retried, dead)
 
-    def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
+    def _lease(self, worker_id: str, limit: int, *, tenant_id: str | None = None) -> list[tuple[str, str]]:
         now = utc_now()
 
         def lease(state: StoreState) -> list[tuple[str, str]]:
             candidates = sorted(
                 (
                     (key, event) for key, event in state.outbox.items()
-                    if event.status in {"pending", "retry"}
+                    if (tenant_id is None or key[0] == tenant_id)
+                    and event.status in {"pending", "retry"}
                     and (event.next_attempt_at is None or event.next_attempt_at <= now)
                     and (event.lease_until is None or event.lease_until <= now)
                 ),
@@ -142,7 +145,7 @@ class OutboxPublisher:
                 keys.append(key)
             return keys
 
-        return self.repository.atomic(lease)
+        return self.repository.atomic(lease, scope=Scope(tenant_id))
 
     def _complete(self, tenant_id: str, event_id: str, worker_id: str) -> None:
         def complete(state: StoreState) -> None:
@@ -154,7 +157,7 @@ class OutboxPublisher:
             event.lease_until = None
             event.last_error_code = None
 
-        self.repository.atomic(complete)
+        self.repository.atomic(complete, scope=Scope(tenant_id))
 
     def _fail(self, tenant_id: str, event_id: str, worker_id: str, code: str) -> bool:
         now = utc_now()
@@ -174,7 +177,7 @@ class OutboxPublisher:
             event.next_attempt_at = now + timedelta(seconds=min(300, 2 ** event.attempt_count))
             return False
 
-        return self.repository.atomic(fail)
+        return self.repository.atomic(fail, scope=Scope(tenant_id))
 
 
 class ResponseDispatchSender:
@@ -185,49 +188,52 @@ class ResponseDispatchSender:
     released, matching the "query before retry" rule for unknown results.
     """
 
-    def __init__(self, repository: InMemoryRepository, provider: MessagingProviderPort, *, max_attempts: int = 5) -> None:
+    def __init__(self, repository: Repository, provider: MessagingProviderPort, *, max_attempts: int = 5) -> None:
         self.repository = repository
         self.provider = provider
         self.max_attempts = max_attempts
 
-    def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
-        leased = self._lease(worker_id, limit)
+    def run_once(self, worker_id: str, limit: int = 50, *, tenant_id: str | None = None) -> WorkerResult:
+        leased = self._lease(worker_id, limit, tenant_id=tenant_id)
         processed = retried = dead = 0
-        for tenant_id, dispatch_id in leased:
-            dispatch = self.repository.read(lambda state: state.response_dispatches[(tenant_id, dispatch_id)])
+        for lease_tenant, dispatch_id in leased:
+            scope = Scope(lease_tenant)
+            dispatch = self.repository.read(
+                lambda state: state.response_dispatches[(lease_tenant, dispatch_id)], scope=scope,
+            )
             attempt_no = 1 + sum(
-                1 for (tenant, _), attempt in self.repository.snapshot().response_attempts.items()
-                if tenant == tenant_id and attempt.response_id == dispatch_id
+                1 for (tenant, _), attempt in self.repository.read(lambda state: state, scope=scope).response_attempts.items()
+                if tenant == lease_tenant and attempt.response_id == dispatch_id
             )
             if dispatch.status == "unknown":
-                last_unknown_ref = self._latest_unknown_provider_ref(tenant_id, dispatch_id)
+                last_unknown_ref = self._latest_unknown_provider_ref(lease_tenant, dispatch_id)
                 if last_unknown_ref is not None and self.provider.lookup(last_unknown_ref) == "accepted":
-                    self._complete(tenant_id, dispatch_id, worker_id, last_unknown_ref)
+                    self._complete(lease_tenant, dispatch_id, worker_id, last_unknown_ref)
                     processed += 1
                     continue
             started = utc_now()
             try:
                 outcome, provider_request_id = self.provider.send(dispatch_id, dispatch.channel, dispatch.content_sha256)
-                self._record_attempt(tenant_id, dispatch_id, attempt_no, "accepted" if outcome == "accepted" else "rejected", provider_request_id, started)
+                self._record_attempt(lease_tenant, dispatch_id, attempt_no, "accepted" if outcome == "accepted" else "rejected", provider_request_id, started)
                 if outcome != "accepted":
-                    is_dead = self._fail(tenant_id, dispatch_id, worker_id, "provider_rejected", terminal=True)
+                    is_dead = self._fail(lease_tenant, dispatch_id, worker_id, "provider_rejected", terminal=True)
                     dead += int(is_dead)
                     retried += int(not is_dead)
                     continue
-                self._complete(tenant_id, dispatch_id, worker_id, provider_request_id)
+                self._complete(lease_tenant, dispatch_id, worker_id, provider_request_id)
                 processed += 1
             except UnknownExternalResult as exc:
-                self._record_attempt(tenant_id, dispatch_id, attempt_no, "unknown", exc.provider_ref, started)
+                self._record_attempt(lease_tenant, dispatch_id, attempt_no, "unknown", exc.provider_ref, started)
                 if self.provider.lookup(exc.provider_ref) == "accepted":
-                    self._complete(tenant_id, dispatch_id, worker_id, exc.provider_ref)
+                    self._complete(lease_tenant, dispatch_id, worker_id, exc.provider_ref)
                     processed += 1
                 else:
-                    is_dead = self._fail(tenant_id, dispatch_id, worker_id, "provider_unknown", retry_status="unknown")
+                    is_dead = self._fail(lease_tenant, dispatch_id, worker_id, "provider_unknown", retry_status="unknown")
                     dead += int(is_dead)
                     retried += int(not is_dead)
             except RetryableTaskError as exc:
-                self._record_attempt(tenant_id, dispatch_id, attempt_no, "timeout", "", started)
-                is_dead = self._fail(tenant_id, dispatch_id, worker_id, exc.code)
+                self._record_attempt(lease_tenant, dispatch_id, attempt_no, "timeout", "", started)
+                is_dead = self._fail(lease_tenant, dispatch_id, worker_id, exc.code)
                 dead += int(is_dead)
                 retried += int(not is_dead)
         return WorkerResult(processed, retried, dead)
@@ -242,7 +248,7 @@ class ResponseDispatchSender:
             )
             state.response_attempts[(tenant_id, attempt.id)] = attempt
 
-        self.repository.atomic(record)
+        self.repository.atomic(record, scope=Scope(tenant_id))
 
     def _latest_unknown_provider_ref(self, tenant_id: str, dispatch_id: str) -> str | None:
         def read(state: StoreState) -> str | None:
@@ -254,16 +260,17 @@ class ResponseDispatchSender:
                 return None
             return max(unknown_attempts, key=lambda attempt: attempt.attempt_no).provider_request_id
 
-        return self.repository.read(read)
+        return self.repository.read(read, scope=Scope(tenant_id))
 
-    def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
+    def _lease(self, worker_id: str, limit: int, *, tenant_id: str | None = None) -> list[tuple[str, str]]:
         now = utc_now()
 
         def lease(state: StoreState) -> list[tuple[str, str]]:
             candidates = sorted(
                 (
                     (key, dispatch) for key, dispatch in state.response_dispatches.items()
-                    if dispatch.status in {"queued", "unknown"}
+                    if (tenant_id is None or key[0] == tenant_id)
+                    and dispatch.status in {"queued", "unknown"}
                     and (dispatch.next_attempt_at is None or dispatch.next_attempt_at <= now)
                     and (dispatch.lease_until is None or dispatch.lease_until <= now)
                 ),
@@ -276,7 +283,7 @@ class ResponseDispatchSender:
                 keys.append(key)
             return keys
 
-        return self.repository.atomic(lease)
+        return self.repository.atomic(lease, scope=Scope(tenant_id))
 
     def _complete(self, tenant_id: str, dispatch_id: str, worker_id: str, provider_request_id: str) -> None:
         def complete(state: StoreState) -> None:
@@ -292,7 +299,7 @@ class ResponseDispatchSender:
             dispatch.version += 1
             dispatch.updated_at = utc_now()
 
-        self.repository.atomic(complete)
+        self.repository.atomic(complete, scope=Scope(tenant_id))
 
     def _fail(
         self, tenant_id: str, dispatch_id: str, worker_id: str, code: str, *,
@@ -317,7 +324,7 @@ class ResponseDispatchSender:
             dispatch.next_attempt_at = now + timedelta(seconds=min(300, 2 ** dispatch.attempt_count))
             return False
 
-        return self.repository.atomic(fail)
+        return self.repository.atomic(fail, scope=Scope(tenant_id))
 
 
 class SuppressionJobRunner:
@@ -327,13 +334,13 @@ class SuppressionJobRunner:
     the fake adapter records the request for contract-mock verification only.
     """
 
-    def __init__(self, repository: InMemoryRepository, suppression: SuppressionRequestPort, *, max_attempts: int = 5) -> None:
+    def __init__(self, repository: Repository, suppression: SuppressionRequestPort, *, max_attempts: int = 5) -> None:
         self.repository = repository
         self.suppression = suppression
         self.max_attempts = max_attempts
 
-    def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
-        jobs = self._lease(worker_id, limit)
+    def run_once(self, worker_id: str, limit: int = 50, *, tenant_id: str | None = None) -> WorkerResult:
+        jobs = self._lease(worker_id, limit, tenant_id=tenant_id)
         processed = retried = dead = 0
         for job in jobs:
             try:
@@ -346,13 +353,14 @@ class SuppressionJobRunner:
                 retried += int(not is_dead)
         return WorkerResult(processed, retried, dead)
 
-    def _lease(self, worker_id: str, limit: int) -> list[Job]:
+    def _lease(self, worker_id: str, limit: int, *, tenant_id: str | None = None) -> list[Job]:
         now = utc_now()
 
         def lease_jobs(state: StoreState) -> list[Job]:
             selected = [
                 job for job in state.jobs.values()
-                if job.kind == "request_suppression"
+                if (tenant_id is None or job.tenant_id == tenant_id)
+                and job.kind == "request_suppression"
                 and job.status in {"pending", "retry"}
                 and (job.next_attempt_at is None or job.next_attempt_at <= now)
                 and (job.lease_until is None or job.lease_until <= now)
@@ -364,7 +372,7 @@ class SuppressionJobRunner:
                 job.updated_at = now
             return selected
 
-        return self.repository.atomic(lease_jobs)
+        return self.repository.atomic(lease_jobs, scope=Scope(tenant_id))
 
     def _complete(self, tenant_id: str, job_id: str, worker_id: str) -> None:
         def complete(state: StoreState) -> None:
@@ -376,7 +384,7 @@ class SuppressionJobRunner:
             job.lease_until = None
             job.updated_at = utc_now()
 
-        self.repository.atomic(complete)
+        self.repository.atomic(complete, scope=Scope(tenant_id))
 
     def _fail(self, tenant_id: str, job_id: str, worker_id: str, code: str) -> bool:
         now = utc_now()
@@ -397,13 +405,13 @@ class SuppressionJobRunner:
             job.next_attempt_at = now + timedelta(seconds=min(300, 2 ** job.attempt_count))
             return False
 
-        return self.repository.atomic(fail)
+        return self.repository.atomic(fail, scope=Scope(tenant_id))
 
 
 class TaskRunner:
     """Lease and run M13 operational jobs with bounded retry and safe redrive."""
 
-    def __init__(self, repository: InMemoryRepository) -> None:
+    def __init__(self, repository: Repository) -> None:
         self.repository = repository
 
     def redrive(self, tenant_id: str, job_id: str, reason: str) -> Job:
@@ -422,4 +430,4 @@ class TaskRunner:
             job.updated_at = utc_now()
             return job
 
-        return self.repository.atomic(redrive_job)
+        return self.repository.atomic(redrive_job, scope=Scope(tenant_id))

@@ -1,5 +1,8 @@
 import importlib.util
+import json
 import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,12 +15,17 @@ api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
 
 from control_plane.domain.dispatch_policy import (
-    DispatchReason, ReadyDispatchPolicy, dependencies_satisfied, dependency_signature, resolve_dispatch_target,
+    DispatchReason, ReadyDispatchPolicy, acceptance_review_snapshot, dependencies_satisfied, dependency_signature,
+    resolve_dispatch_target,
 )
+from control_plane.domain.unblock_resolution import merged_acceptance_resume_identity
+from control_plane.usecases.task_board_commands import run_task_board_command
+from orchestrator_test_support import DispatchEnvironmentIsolation
 
 
-class DevelopmentDependencyTests(unittest.TestCase):
+class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         sha = "a" * 40
         self.merge = "b" * 40
         identity = dict(owner="Writer", reviewer="Checker", candidate_sha=sha,
@@ -168,3 +176,142 @@ class DevelopmentDependencyTests(unittest.TestCase):
             TaskBoardCommandExecutor._record_worker_outcome(self.state, "progress", ["A", "Waiting"])
         self.assertNotIn("approval", outcomes)
         self.assertFalse(self.ready())
+
+    def reopened_request(self, **drift):
+        old = "e" * 40
+        return {**dict(state="reopened", task_id="A", request_id="historical", reviewer="Checker",
+                       resolved_by="Checker", resolved_at="2026-12-24T03:58:27Z", resolution="Repair source",
+                       candidate_sha=old, reviewed_sha=old, candidate_generation="previous",
+                       merge_sha="f" * 40), **drift}
+
+    def resumable(self):
+        return merged_acceptance_resume_identity({**self.source, "status": "blocked"}) is not None
+
+    def test_superseded_reopen_binds_without_granting_final_acceptance(self):
+        self.source["acceptance_review_request"] = self.reopened_request()
+        self.assertTrue(self.resumable())
+        self.bind()
+        self.assertTrue(self.ready())
+        self.assertEqual(self.source["acceptance_review_request"], self.reopened_request())
+        self.target["status"] = "acceptance"
+        self.assertFalse(self.ready())
+        with self.assertRaisesRegex(SystemExit, "completed upstream"):
+            api.command_record_acceptance(self.state, ["C", "Review Windows proof"])
+        self.source["status"] = "done"
+        self.assertTrue(self.ready())
+
+    def test_reopen_that_is_current_incomplete_or_foreign_is_rejected_by_both_callers(self):
+        current = self.source["candidate_sha"]
+        drifts = [dict(candidate_sha=current, reviewed_sha=current), dict(candidate_generation="gen"),
+                  dict(merge_sha=self.merge), dict(resolved_by="Writer"), dict(reviewer="Former", resolved_by="Former"),
+                  dict(task_id="other"), dict(state="pending"), dict(state="unknown"),
+                  dict(resolved_at="not-a-time"), dict(reviewed_sha="d" * 40), dict(merge_sha="f" * 12)]
+        requests = [self.reopened_request(**drift) for drift in drifts]
+        for key in self.reopened_request():
+            for bad in ("", None):
+                requests.append(self.reopened_request(**{key: bad}))
+            missing = self.reopened_request()
+            del missing[key]
+            requests.append(missing)
+        requests += [{}, [], "reopened"]
+        for request in requests:
+            with self.subTest(request=request), patch.dict(self.source, acceptance_review_request=request):
+                self.assertFalse(self.resumable())
+                with self.assertRaisesRegex(SystemExit, "Unverified development integration"):
+                    self.bind()
+        self.assertNotIn("dependency_tracks", self.target)
+
+    def test_superseded_reopen_does_not_relax_other_evidence(self):
+        self.source["acceptance_review_request"] = self.reopened_request()
+        self.bind()
+        stale = dict(self.source["worker_outcomes"]["approval"], candidate_generation="previous")
+        for key, bad in [("acceptance_evidence", None), ("acceptance_evidence", {"windows": "report"}),
+                         ("acceptance_evidence", {"operational_acceptance_sha": "f" * 40}),
+                         ("worker_outcomes", {}), ("worker_outcomes", {"approval": stale}),
+                         ("ci_sha", "e" * 40), ("ci_status", "queued"), ("pr_url", None),
+                         ("reviewer", "Writer"), ("dispatch_hold_reason", "paused"), ("manual_hold", True)]:
+            with self.subTest(key=key, bad=bad), patch.dict(self.source, {key: bad}):
+                self.assertFalse(self.ready())
+                with self.assertRaisesRegex(SystemExit, "Unverified development integration"):
+                    self.bind()
+
+
+class ReopenedPrerequisiteCommandTests(DispatchEnvironmentIsolation, unittest.TestCase):
+    """Drive the production commands against a temporary board and git repository."""
+
+    def setUp(self):
+        super().setUp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.git("init", "-q", "-b", "dev")
+        self.path = self.root / "ai-status.json"
+        base = dict(owner="Claude2", reviewer="Codex", task_class="implementation", mutates_canonical=True,
+                    phase="test", artifacts=[], acceptance=[], next="Start", last_update="2026-12-24T00:00:00Z",
+                    candidate_lifecycle_version=1)
+        self.path.write_text(json.dumps({"sprint": "test", "objective": "Development dependency", "tasks": [
+            dict(base, id="A", title="Shared interface", status="in_progress", depends_on=[],
+                 required_acceptance=["operational_acceptance_sha", "windows"]),
+            dict(base, id="C", title="Downstream", status="backlog", depends_on=["A"],
+                 required_acceptance=["windows"]),
+        ], "blockers": [], "handoffs": []}))
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              cwd=self.root, check=True, text=True, capture_output=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def command(self, actor, command, *args, **environ):
+        return run_task_board_command({"paths": {"status_file": str(self.path)}}, command, args,
+                                      environ={"AI_NAME": actor, **environ})
+
+    def run_ok(self, *args, **environ):
+        result = self.command(*args, **environ)
+        self.assertTrue(result.ok, result.error)
+
+    def task(self, key):
+        return next(t for t in json.loads(self.path.read_text())["tasks"] if t["id"] == key)
+
+    def deliver(self, number):
+        candidate, merge = self.commit(f"candidate {number}"), self.commit(f"merge {number}")
+        self.run_ok("Claude2", "handoff", "A", "Codex", "Review", CANDIDATE_SHA=candidate,
+                    CANDIDATE_BRANCH=f"feature-{number}", PR_URL=f"https://github.com/org/repo/pull/{number}")
+        self.run_ok("Codex", "approve", "A", "Approved", REVIEWED_SHA=candidate, ORCH_RUN_ID=f"review-{number}",
+                    ORCH_DISPATCH_ROLE="reviewer", ORCH_DISPATCH_TASK_ID="A", ORCH_DISPATCH_AGENT="Codex",
+                    ORCH_DISPATCH_CANDIDATE_SHA=candidate,
+                    ORCH_DISPATCH_CANDIDATE_GENERATION=self.task("A")["candidate_generation"])
+        self.run_ok("Supervisor", "reconcile-candidate", "A", CANDIDATE_HEAD_SHA=candidate,
+                    CANDIDATE_CI_STATUS="success", MERGE_SHA=merge,
+                    CI_RUN_URL=f"https://github.com/org/repo/actions/runs/{number}")
+        self.assertEqual(self.task("A")["status"], "acceptance")
+        return merge
+
+    def track(self, merge):
+        return self.command("Supervisor", "dependency-track", "C", "A", "development", merge, "Use delivered interface")
+
+    def test_redelivery_after_reopen_unlocks_development_only(self):
+        rejected = self.deliver(1)
+        observed = json.dumps(acceptance_review_snapshot(self.task("A")))
+        self.run_ok("Supervisor", "request-acceptance-review", "A", "Interface incomplete", "report.md",
+                    ACCEPTANCE_REVIEW_SNAPSHOT_JSON=observed)
+        self.assertIn("Unverified", self.track(rejected).error)
+        request_id = self.task("A")["acceptance_review_request"]["request_id"]
+        self.run_ok("Codex", "reopen", "A", "Deliver the missing interface",
+                    ACCEPTANCE_REVIEW_REQUEST_ID=request_id, ACCEPTANCE_REVIEW_SNAPSHOT_JSON=observed)
+        merge = self.deliver(2)
+        history = self.task("A")["acceptance_review_request"]
+        self.assertEqual((history["state"], history["merge_sha"]), ("reopened", rejected))
+        self.assertIn("Unverified", self.track(merge).error)
+        self.run_ok("Supervisor", "record-acceptance", "A", "Operational check passed",
+                    ACCEPTANCE_EVIDENCE_JSON=json.dumps({"operational_acceptance_sha": merge}))
+        self.assertIn("Unverified", self.track(rejected).error)
+
+        self.run_ok("Supervisor", "dependency-track", "C", "A", "development", merge, "Use delivered interface")
+        self.assertEqual(self.task("C")["dependency_tracks"]["A"]["receipt"]["merge_sha"], merge)
+        self.assertEqual(self.task("A")["status"], "acceptance")
+        self.assertEqual(self.task("A")["acceptance_review_request"], history)
+        self.run_ok("Claude2", "start", "C", "Implement against the delivered interface")
+        self.assertEqual(self.task("C")["status"], "in_progress")

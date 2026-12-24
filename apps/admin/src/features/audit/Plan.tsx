@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  type AuditApi, type DirectoryActor, type Finding, type Plan, type Sample, type Snapshot,
+  type AuditApi, type DirectoryActor, type Finding, type FindingExtensions, type Plan, type Sample, type Snapshot,
   findingStates, kinds, planStates, severities, sources, units,
 } from "./api";
 import { SourceSelection } from "./SourceSelection";
 import { FindingDeadline } from "./FindingDeadline";
+import { FindingExtension } from "./FindingExtension";
 import type { CommandIntent } from "./CommandAttempts";
 import { Action, Choice, Input, Note, PlanTenant, UnknownCommands, field } from "./forms";
 
@@ -38,10 +39,10 @@ export function NewPlan({ api, reviewers, onSave }: { api: AuditApi; reviewers: 
   </Action>;
 }
 
-export function FindingHistory({ finding }: { finding: Finding }) {
+export function FindingHistory({ finding, extension }: { finding: Finding; extension?: FindingExtensions }) {
   return <>
     <p>{finding.description}</p>
-    <p>{severities[finding.severity]}級 · {units[finding.responsible_unit]} · <FindingDeadline finding={finding} /></p>
+    <p>{severities[finding.severity]}級 · {units[finding.responsible_unit]} · <FindingDeadline finding={finding} extension={extension} /></p>
     {finding.submissions?.map((item) => <div key={item.id}>
       <p>改善提交紀錄 {item.at} · {item.actor_id} · {item.summary}</p>
       <p>{item.evidence_text}</p>
@@ -104,13 +105,56 @@ function SampleEvidence({ api, base, sample }: { api: AuditApi; base: string; sa
   </details>;
 }
 
-export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan: Plan; owners: DirectoryActor[]; onSave: (plan: Plan) => void }) {
+function PlanFindingItem({ api, plan, row, ownerLabel, paperLinks, canReview, reviewerId, onSavePlan, onExtensionSaved }: {
+  api: AuditApi;
+  plan: Plan;
+  row: Plan["findings"][number];
+  ownerLabel: string;
+  paperLinks: ReactNode;
+  canReview: boolean;
+  reviewerId?: string;
+  onSavePlan: (saved: Plan) => void;
+  onExtensionSaved?: (saved: FindingExtensions, historical: boolean) => void;
+}) {
+  const [extension, setExtension] = useState<FindingExtensions>();
+  return <details id={`audit-finding-${row.id}`} tabIndex={-1}>
+    <summary>{row.title} · {severities[row.severity]} · {findingStates[row.state]}</summary>
+    <FindingHistory finding={row} extension={extension} /><p>責任人 {ownerLabel}</p>
+    <p>關聯底稿 {paperLinks}</p>
+    {canReview && row.state === "submitted" &&
+      <Action scope="target" label="提交獨立複查" version={plan.version} onSaved={onSavePlan} submit={(form, intent) => api.post<Plan>(
+        `/plans/${plan.id}/findings/${row.id}/review`, {
+          decision: field(form, "decision"), submission_sha256: row.submissions.at(-1)?.sha256,
+          note: field(form, "note"),
+        }, intent, plan.version,
+      )}>
+        <Choice name="decision" label="複查結果" options={{ return: "退回補正", close: "確認結案" }} />
+        <Note label="複查依據或補正要求" />
+      </Action>}
+    <FindingExtension api={api} planId={plan.id} finding={row} version={plan.version} mode="decide"
+      reviewerId={reviewerId} extension={extension} onLoaded={setExtension}
+      onSaved={(saved, historical) => { onExtensionSaved?.(saved, historical); }} />
+  </details>;
+}
+
+export function PlanDetail({ api, plan, owners, onSave, onExtensionSaved }: {
+  api: AuditApi;
+  plan: Plan;
+  owners: DirectoryActor[];
+  onSave: (plan: Plan) => void;
+  onExtensionSaved?: (saved: FindingExtensions, historical: boolean) => void;
+}) {
   // AuditApi is bound to the signed-in fetcher. Discard the previous reader's
   // cursor, form and evidence before rendering a new identity or plan.
   const [session, setSession] = useState({ api, key: 0 });
   if (session.api !== api) setSession({ api, key: session.key + 1 });
   const base = `/plans/${plan.id}`;
   const can = (action: string) => plan.allowed_actions.includes(action);
+  // allowed_actions does not name the extension decision yet. The server returns
+  // a plan only to its lead or named reviewer, and in these states a lead with a
+  // workpaper always has create_audit_finding. The server still decides.
+  const independentReviewer = ["fieldwork", "evidence_ready"].includes(plan.state) && plan.workpapers.length > 0
+    && plan.reviewer_id !== plan.lead_id && !can("create_audit_finding");
   const post = (segment: string, body: Record<string, unknown>, intent: CommandIntent) =>
     api.post<Plan>(`${base}/${segment}`, body, intent, plan.version);
   const saveMatchingPlan = (saved: Plan) => {
@@ -167,19 +211,12 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
 
     <h4>缺失與改善</h4>
     {!plan.findings.length && <p>尚無缺失。</p>}
-    {plan.findings.map((row) => <details id={`audit-finding-${row.id}`} tabIndex={-1} key={row.id}>
-      <summary>{row.title} · {severities[row.severity]} · {findingStates[row.state]}</summary>
-      <FindingHistory finding={row} /><p>責任人 {names([row.owner_id])[row.owner_id]}</p>
-      <p>關聯底稿 {refLinks("paper", [row.workpaper_id], papers)}</p>
-      {can("review_audit_finding") && row.state === "submitted" &&
-        <Action scope="target" label="提交獨立複查" version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) => post(`findings/${row.id}/review`, {
-          decision: field(form, "decision"), submission_sha256: row.submissions.at(-1)?.sha256,
-          note: field(form, "note"),
-        }, intent)}>
-          <Choice name="decision" label="複查結果" options={{ return: "退回補正", close: "確認結案" }} />
-          <Note label="複查依據或補正要求" />
-        </Action>}
-    </details>)}
+    {plan.findings.map((row) => <PlanFindingItem key={row.id} api={api} plan={plan} row={row}
+      ownerLabel={names([row.owner_id])[row.owner_id] ?? row.owner_id}
+      paperLinks={refLinks("paper", [row.workpaper_id], papers)}
+      canReview={can("review_audit_finding")}
+      reviewerId={independentReviewer && row.owner_id !== plan.reviewer_id ? plan.reviewer_id : undefined}
+      onSavePlan={saveMatchingPlan} onExtensionSaved={onExtensionSaved} />)}
     {can("create_audit_finding") && owners.length > 0 && <Action scope="target" label="指派分級缺失" version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) => {
       const ownerId = field(form, "owner");
       return post("findings", {

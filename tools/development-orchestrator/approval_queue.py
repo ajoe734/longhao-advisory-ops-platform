@@ -154,6 +154,29 @@ def prune_stale_approvals(config: dict[str, Any]) -> list[dict[str, Any]]:
     return pruned
 
 
+class ApprovalConflict(ValueError):
+    """An existing tool use was changed or has already been decided."""
+
+
+def _pending_prompt(state: dict, item: dict) -> dict | None:
+    # Identical command strings are common across different operations. Only
+    # a retransmission in the same CLI process with the same call ID can join.
+    if not item.get("mcp_invocation") or not item.get("tool_use_id"):
+        return None
+    identity = ("mcp_invocation", "worker_run_id", "tool_use_id")
+    context = ("task_id", "provider", "agent_id", "session_id", "risk_class", "tool_name", "tool_input")
+    for old in [*state.get("history", []), *state.get("pending", [])]:
+        if not all(item.get(key) == old.get(key) for key in identity):
+            continue
+        if old.get("status") != "pending" or any(
+            json.dumps(old.get(key), sort_keys=True) != json.dumps(item.get(key), sort_keys=True)
+            for key in context
+        ):
+            raise ApprovalConflict("Tool use already decided or mismatched.")
+        return old
+    return None
+
+
 def create_approval(config: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
     approval = {
         "approval_id": new_runtime_id("apr"),
@@ -170,6 +193,9 @@ def create_approval(config: dict[str, Any], item: dict[str, Any]) -> dict[str, A
     }
     with approval_lock(config):
         state = load_approval_state(config)
+        existing = _pending_prompt(state, approval)
+        if existing is not None:
+            return existing
         state.setdefault("pending", []).append(approval)
         save_approval_state(config, state)
     write_activity_log(
@@ -257,23 +283,26 @@ def resolve_approval(
         index, item = find_pending(state, approval_id)
         if item is None:
             raise KeyError(approval_id)
+        live_prompt = bool(item.get("mcp_invocation"))
         item = {
             **item,
             "status": "resolved",
             "decision": decision,
             "resolved_at": utc_now(),
             "note": note,
-            "remember": remember,
+            "remember": remember and not live_prompt,
             "resume_override_active": bool(
                 decision == "allow"
                 and item.get("provider") == "claude"
+                and not live_prompt
                 and not remember
             ),
             "resume_override_consumed_at": None,
             "resume_override_consumed_reason": None,
         }
-        item = _apply_temporary_resume_rule(config, item, decision)
-        item = _suspend_conflicting_resume_rules(config, item, decision)
+        if not live_prompt:
+            item = _apply_temporary_resume_rule(config, item, decision)
+            item = _suspend_conflicting_resume_rules(config, item, decision)
         state["pending"].pop(index)
         state.setdefault("history", []).append(item)
         save_approval_state(config, state)
