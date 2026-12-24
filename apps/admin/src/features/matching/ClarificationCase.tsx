@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { instantMicros } from "../analytics/AnalyticsTime";
 import { timestamp } from "./ClarificationDrawer";
-import { denied, isRecord, positiveInteger, reference } from "./MatchingScreen";
+import { denied, isRecord, positiveInteger, reference, strings } from "./MatchingScreen";
 import { handlingLabels, judgementLabels, type Handling, type Judgement, type JudgementAction } from "./judgements";
 
 const submitLabels: Record<Exclude<JudgementAction, "propose_service_handling">, string> = {
@@ -11,21 +11,24 @@ const submitLabels: Record<Exclude<JudgementAction, "propose_service_handling">,
 };
 const consequences: Record<keyof typeof submitLabels, string> = {
   explain: "保存說明後規則結果不變。取得新版資料、模型或核定規則後才會重評。",
-  request_correction: "請客戶資料人員在註冊收件建立網站更正案。後台不代填客戶答案。",
+  request_correction: "交給客戶作業員在註冊收件建立網站更正案，理由會列在對方的「我的工作」。後台不代填客戶答案。",
   confirm_no_match: "結束本次推薦，不建立申辦或成交。有新事實才會重評。",
   report_source_failure: "本次評估改列暫時無法評估，並移出有效評估統計。請轉交資料來源負責人調查。",
   propose_rule_review: "只記錄檢討需求，這位客戶的結論不變。",
 };
 const progressLabels = {
   clarifiable: ["可釐清", "請核對具體規則與事實依據，再寫下結論。不修改客戶原答案。"],
-  waiting_customer: ["等待客戶", "等待客戶在網站更正。收到新版資料後會自動重評，不需重新開單。"],
+  correction_pending: ["待建立更正案", "尚未向客戶提出更正。客戶作業員的「我的工作」已列出此案，建立更正案後才開始等待客戶。"],
+  correction_unverified: ["更正案待確認", "目前無法確認是否已向客戶提出更正，請稍後重新載入。"],
+  waiting_customer: ["等待客戶", "等待客戶在網站更正。客戶回覆後會回到本案，不需重新開單。"],
+  customer_replied: ["已回覆待重評", "客戶已在網站回覆，本次評估尚未使用新答案。請核對後建立新的適合度評估，系統會自動重評。"],
   rule_conflict: ["判斷與規則衝突", "專業說明不足以滿足硬性限制，規則結果不變。可提出規則檢討，不能單獨放行這位客戶。"],
   no_match_confirmed: ["已確認無可提供方案", "本次推薦已結束。資料、模型或核定規則變動後才會重評。"],
   source_failed: ["已回報資料傳輸失敗", "目前暫時無法評估，不是無匹配。來源恢復後請重新評估。"],
 } as const;
 
 interface Correction {
-  id: string; status: string; requested_fields: string[]; requested_at: string; last_reply_at: string | null;
+  id: string; status: string; requested_fields: string[]; requested_at: string; last_reply_at: string | null; related: boolean;
 }
 interface SavedJudgement {
   evaluation_version: number; action: JudgementAction; reason: string; recorded_at: string;
@@ -43,7 +46,6 @@ export type CaseState = { kind: "loading" } | { kind: "failed"; reference: strin
 const known = (labels: object, value: unknown) => typeof value === "string" && Object.hasOwn(labels, value);
 const instant = (value: unknown) => typeof value === "string" && instantMicros(value) !== null;
 const optional = (valid: (value: unknown) => boolean, value: unknown) => value === null || valid(value);
-const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === "string");
 
 export function validClarification(data: unknown, subject: string): data is Clarification {
   return isRecord(data) && data.customer_id === subject && positiveInteger(data.version)
@@ -52,7 +54,7 @@ export function validClarification(data: unknown, subject: string): data is Clar
     && optional(value => known(progressLabels, value), data.progress)
     && (data.website_corrections === null || Array.isArray(data.website_corrections) && data.website_corrections.every(row =>
       isRecord(row) && typeof row.id === "string" && typeof row.status === "string" && strings(row.requested_fields)
-      && instant(row.requested_at) && optional(instant, row.last_reply_at)))
+      && instant(row.requested_at) && optional(instant, row.last_reply_at) && typeof row.related === "boolean"))
     && Array.isArray(data.judgements) && data.judgements.every(row => isRecord(row) && positiveInteger(row.evaluation_version)
       && known(judgementLabels, row.action) && typeof row.reason === "string" && instant(row.recorded_at)
       && optional(value => typeof value === "string", row.contract_id)
@@ -103,7 +105,8 @@ export function correctionText(state: CaseState) {
   if (rows === null) return "尚未取得";
   if (rows.length === 0) return "沒有網站更正案";
   return <ul>{rows.map(row => <li key={row.id}>{row.id} · 要求 {timestamp(row.requested_at)} · 項目 {
-    row.requested_fields.join("、") || "尚未取得"} · {row.last_reply_at ? `最後回覆 ${timestamp(row.last_reply_at)}` : "客戶尚未回覆"}</li>)}</ul>;
+    row.requested_fields.join("、") || "尚未取得"} · {row.last_reply_at ? `最後回覆 ${timestamp(row.last_reply_at)}` : "客戶尚未回覆"}{
+    !row.related && " · 與本次評估無關"}</li>)}</ul>;
 }
 
 export function judgementText(state: CaseState) {

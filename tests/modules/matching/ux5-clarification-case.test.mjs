@@ -19,14 +19,14 @@ const customer = "00000000-0000-0000-0000-00000000000a";
 const other = "00000000-0000-0000-0000-00000000000b";
 const path = id => `/api/v1/customers/${id}/portfolio-matching`;
 const candidate = {
-  portfolio_ref: "synthetic-a", listing_version: 17, name: "合成模型甲", market: "TW", risk_level: "high",
+  portfolio_ref: "synthetic-a", listing_version: 17, min_horizon_months: null, liquidity_needs: null, name: "合成模型甲", market: "TW", risk_level: "high",
   risk_as_of: "2026-11-29T04:32:00Z", description_version: "desc-9", description: "合成說明",
   state: "needs_review", reason: "risk_snapshot_unavailable", offer: null,
 };
 const view = {
   version: 11, evaluation_version: 4, evaluated_at: "2026-12-12T02:20:00Z",
   state: "needs_review", reason: "clarification_required", stale: false, clarification_requested: false,
-  rule_version: "rule-8", profile_version: "profile-6", assessment_ref: "00000000-0000-0000-0000-00000000001a",
+  rule_version: "rule-8", profile_version: "profile-6", customer_profile: null, assessment_ref: "00000000-0000-0000-0000-00000000001a",
   cohort: null, declined: false, handoff_id: null, history: [],
   candidates: [candidate, { ...candidate, portfolio_ref: "synthetic-b", listing_version: 23, name: "合成模型乙",
     risk_as_of: "2026-12-10T03:18:00Z", state: "excluded", reason: "market_restricted" }],
@@ -117,7 +117,7 @@ const facts = drawer => Object.fromEntries([...drawer.querySelectorAll("dt")]
 
 test("the drawer shows when the Profile changed, how long it is valid and what waits for the customer", async t => {
   const correction = { id: contract, status: "sent", requested_fields: ["risk_tolerance"],
-    requested_at: "2026-12-11T02:20:00Z", last_reply_at: null };
+    requested_at: "2026-12-11T02:20:00Z", last_reply_at: null, related: true };
   const ui = await mount(t, ({ url }) => Response.json(url.includes("/clarification")
     ? { ...record, progress: "waiting_customer", website_corrections: [correction], judgements: [saved] } : noMatch));
   const drawer = await ui.open();
@@ -126,8 +126,63 @@ test("the drawer shows when the Profile changed, how long it is valid and what w
   assert.match(shown["資料有效期限"], /2027\/6\/10.*10:20:00/);
   assert.match(shown["網站更正案與最後回覆"], new RegExp(`${contract}.*risk_tolerance.*客戶尚未回覆`));
   assert.match(shown["專業判斷結論"], /第 4 次評估 · 可解釋.*合成說明內容/);
-  assert.match(drawer.textContent, /等待客戶 · 等待客戶在網站更正。收到新版資料後會自動重評/);
+  assert.match(drawer.textContent, /等待客戶 · 等待客戶在網站更正。客戶回覆後會回到本案/);
   assert.deepEqual(ui.requests.map(row => row.url), [path(customer), path(customer) + "/clarification"]);
+});
+
+for (const [progress, shown, silent] of [
+  ["correction_pending", /待建立更正案 · 尚未向客戶提出更正。客戶作業員的「我的工作」已列出此案/, /等待客戶在網站更正/],
+  ["correction_unverified", /更正案待確認 · 目前無法確認是否已向客戶提出更正/, /等待客戶在網站更正/],
+  ["customer_replied", /已回覆待重評 · 客戶已在網站回覆，本次評估尚未使用新答案/, /等待客戶在網站更正|尚未回覆/],
+]) {
+  test(`${progress} never reads as waiting for the customer`, async t => {
+    const replied = { id: contract, status: "sent", requested_fields: ["attachments"],
+      requested_at: "2026-12-11T02:20:00Z", last_reply_at: "2026-12-11T05:20:00Z", related: false };
+    const ui = await mount(t, ({ url }) => Response.json(url.includes("/clarification")
+      ? { ...record, progress, website_corrections: progress === "correction_unverified" ? null : [replied] } : noMatch));
+    const drawer = await ui.open();
+    assert.match(drawer.textContent, shown);
+    assert.doesNotMatch(drawer.textContent, silent);
+    if (progress !== "correction_unverified") {
+      assert.match(facts(drawer)["網站更正案與最後回覆"], /attachments.*最後回覆.*與本次評估無關/);
+    }
+  });
+}
+
+test("the page and the drawer put the customer's answer next to the requirement, for the run on screen", async t => {
+  const profile = { assessed_at: "2026-12-10T02:20:00Z", risk_tolerance: "medium", horizon_months: 3, liquidity_need: null,
+    preferred_risk: "low", allowed_risks: ["low", "moderate"], restricted_markets: ["US"], denied_services: null };
+  const run = version => ({ evaluation_version: version, state: "no_match", rule_version: "rule-8", evaluated_at: view.evaluated_at });
+  const now = { ...noMatch, history: [run(4), run(3)], customer_profile: { ...profile, horizon_months: 8 }, candidates: [
+    { ...candidate, state: "excluded", reason: "horizon_too_short", min_horizon_months: 9, liquidity_needs: ["low", "medium"] }] };
+  const old = { ...now, ...run(3), customer_profile: profile, candidates: [{ ...now.candidates[0], min_horizon_months: 12 }] };
+  const ui = await mount(t, ({ url }) => Response.json(url.includes("/clarification")
+    ? { ...record, evaluation_version: url.endsWith("=3") ? 3 : 4 } : url.endsWith("=3") ? old : now));
+  const page = () => facts(ui.panel());
+  assert.equal(page()["客戶答案・投資期限"], "8 個月");
+  assert.equal(page()["客戶答案・風險承受"], "中");
+  assert.equal(page()["客戶答案・流動需求"], "尚未回答", "a missing answer has no default");
+  assert.match(page()["客戶答案・偏好風險"], /低。只用來排序已合資格的組合/);
+  assert.equal(page()["核定可承受風險"], "低、中");
+  assert.match(page()["市場及產品限制"], /US。硬性限制不受偏好影響/);
+  assert.match(ui.panel().querySelector("tbody").textContent, /期限 至少 9 個月流動需求 低、中/);
+  const drawer = await ui.open();
+  assert.match(drawer.querySelector("tbody").textContent, /投資期限：要求 至少 9 個月／客戶 8 個月流動需求：要求 低、中／客戶 尚未回答/);
+  assert.match(facts(drawer)["對客處理說明"], /核定模板待核定（TBD）.*可說明目前無可提供的合適組合.*請勿提供規則代碼/);
+  button(drawer, "關閉").click();
+  await until(() => !ui.dialog());
+
+  button(ui.panel(), /^第 3 次/).click();
+  await until(() => ui.panel().textContent.includes("歷史評估 · 唯讀"));
+  assert.equal(page()["客戶答案・投資期限"], "3 個月");
+  assert.match((await ui.open()).querySelector("tbody").textContent, /要求 至少 12 個月／客戶 3 個月/);
+});
+
+test("a run saved without the answers says so instead of guessing", async t => {
+  const ui = await mount(t, ({ url }) => Response.json(url.includes("/clarification") ? record : { ...noMatch, candidates: [
+    { ...candidate, state: "excluded", reason: "horizon_too_short", min_horizon_months: 12 }] }));
+  assert.match(ui.panel().textContent, /該次評估未保存客戶答案，不能推定風險或期限/);
+  assert.match((await ui.open()).querySelector("tbody").textContent, /要求 至少 12 個月／客戶 該次評估未保存/);
 });
 
 test("a rule conflict offers a rule review and never a way to pass one customer", async t => {
@@ -250,6 +305,7 @@ test("a handling is proposed for one contract and does not change it", async t =
   button(ui.panel(), "查詢受影響契約").click();
   await until(() => ui.panel().querySelector('form[aria-label="既有服務處理建議"]'));
   assert.match(ui.panel().textContent, /未使用模型的契約 1 件，依原契約條件另行判斷/);
+  assert.match(ui.panel().textContent, /契約作業員的「我的工作」會列出此建議與理由.*建議本身不會變更契約/);
   const form = ui.panel().querySelector('form[aria-label="既有服務處理建議"]');
   const [target, handling] = form.querySelectorAll("select");
   ui.fill(target, contract);

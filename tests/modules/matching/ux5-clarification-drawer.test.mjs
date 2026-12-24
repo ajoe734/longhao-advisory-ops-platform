@@ -19,14 +19,14 @@ const customer = "00000000-0000-0000-0000-00000000000a";
 const other = "00000000-0000-0000-0000-00000000000b";
 const path = id => `/api/v1/customers/${id}/portfolio-matching`;
 const candidate = {
-  portfolio_ref: "synthetic-a", listing_version: 17, name: "合成模型甲", market: "TW", risk_level: "high",
+  portfolio_ref: "synthetic-a", listing_version: 17, min_horizon_months: null, liquidity_needs: null, name: "合成模型甲", market: "TW", risk_level: "high",
   risk_as_of: "2026-11-29T04:32:00Z", description_version: "desc-9", description: "合成說明",
   state: "needs_review", reason: "risk_snapshot_unavailable", offer: null,
 };
 const view = {
   version: 11, evaluation_version: 4, evaluated_at: "2026-12-12T02:20:00Z",
   state: "needs_review", reason: "clarification_required", stale: false, clarification_requested: false,
-  rule_version: "rule-8", profile_version: "profile-6", assessment_ref: "00000000-0000-0000-0000-00000000001a",
+  rule_version: "rule-8", profile_version: "profile-6", customer_profile: null, assessment_ref: "00000000-0000-0000-0000-00000000001a",
   cohort: null, declined: false, handoff_id: null, history: [],
   candidates: [candidate, { ...candidate, portfolio_ref: "synthetic-b", listing_version: 23, name: "合成模型乙",
     risk_as_of: "2026-12-10T03:18:00Z", state: "excluded", reason: "market_restricted" }],

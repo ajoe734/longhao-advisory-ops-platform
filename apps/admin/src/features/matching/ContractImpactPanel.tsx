@@ -312,7 +312,7 @@ function HandlingForm({ data, draft, onDraft, onPropose }: {
     </select></label>
     <label>建議理由<textarea required maxLength={1000} value={draft.reason}
       onChange={event => onDraft({ ...draft, reason: event.target.value })} /></label>
-    <p>建議交由契約負責人依契約核定，不會自動變更契約。</p>
+    <p>送出後，契約作業員的「我的工作」會列出此建議與理由，由對方依契約核定。建議本身不會變更契約。</p>
     <button type="submit" disabled={!ready}>提出處理建議</button>
   </form>;
 }

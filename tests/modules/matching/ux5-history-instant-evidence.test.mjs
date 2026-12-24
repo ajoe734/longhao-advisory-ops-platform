@@ -22,7 +22,7 @@ const taipei = "2026-12-12T10:20:00+08:00";
 const run = { evaluation_version: 4, evaluated_at: utc, rule_version: "rule-8", state: "no_match" };
 const stale = {
   ...run, version: 11, state: "needs_review", reason: "evaluation_stale", stale: true,
-  profile_version: "profile-6", assessment_ref: "00000000-0000-0000-0000-00000000001a",
+  profile_version: "profile-6", customer_profile: null, assessment_ref: "00000000-0000-0000-0000-00000000001a",
   clarification_requested: false, declined: false, handoff_id: null, cohort: null, candidates: [], history: [run],
 };
 
@@ -134,7 +134,7 @@ test("the same instant under a different rule cannot supply evidence", async t =
 });
 
 const eligible = {
-  portfolio_ref: "synthetic-a", listing_version: 17, name: "合成模型", market: "TW", risk_level: "low",
+  portfolio_ref: "synthetic-a", listing_version: 17, min_horizon_months: null, liquidity_needs: null, name: "合成模型", market: "TW", risk_level: "low",
   risk_as_of: "2026-12-11T02:20:00Z", description_version: "desc-9", description: "合成說明",
   state: "eligible", reason: "meets_versioned_rules",
   offer: { offer_version: "fixed-15", service_name: "合成方案", term_months: 12,

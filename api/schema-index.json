@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 426,
+  "schema_count": 428,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -310,6 +310,7 @@
     "PortfolioMatchingClarification",
     "PortfolioMatchingConclusion",
     "PortfolioMatchingContractImpact",
+    "PortfolioMatchingCustomerProfile",
     "PortfolioMatchingEndedContract",
     "PortfolioMatchingEvaluationBasis",
     "PortfolioMatchingEvaluationRequest",
@@ -327,6 +328,7 @@
     "PortfolioMatchingReasonCount",
     "PortfolioMatchingRun",
     "PortfolioMatchingSelectionRequest",
+    "PortfolioMatchingStaffCandidate",
     "PortfolioMatchingStaffView",
     "PortfolioMatchingUnknownContractImpact",
     "PortfolioMatchingUpgradeRequest",

@@ -21,7 +21,7 @@ const path = id => `/api/v1/customers/${id}/portfolio-matching`;
 const view = {
   version: 4, evaluation_version: 2, evaluated_at: "2026-12-12T02:20:00Z",
   state: "needs_review", reason: "profile_incomplete", stale: false, clarification_requested: false,
-  rule_version: "rule-1", profile_version: "profile-1", assessment_ref: customer,
+  rule_version: "rule-1", profile_version: "profile-1", customer_profile: null, assessment_ref: customer,
   cohort: null, declined: false, handoff_id: null, candidates: [], history: [],
 };
 const run = { evaluated_at: view.evaluated_at, evaluation_version: 1, rule_version: "history-1", state: "no_match" };
@@ -346,11 +346,11 @@ test("returning through UI-08 keeps an unresolved attempt for the same sign-in",
 
 test("a reviewable candidate supports clarification and a definite rejection stays separate from unknown", async t => {
   const current = { ...view, state: "eligible", reason: "eligible_listings", candidates: [
-    { portfolio_ref: "model-a", listing_version: 2, name: "合成模型甲", market: "TW", risk_level: "low",
+    { portfolio_ref: "model-a", listing_version: 2, min_horizon_months: null, liquidity_needs: null, name: "合成模型甲", market: "TW", risk_level: "low",
       risk_as_of: view.evaluated_at, description_version: "desc-1", description: "合成說明",
       state: "eligible", reason: "meets_versioned_rules", offer: { offer_version: "fixed-v1", service_name: "合成服務",
         term_months: 12, amount: "1500.00", currency: "TWD", billing_interval: "year" } },
-    { portfolio_ref: "model-b", listing_version: 1, name: "合成模型乙", market: "TW", risk_level: "low",
+    { portfolio_ref: "model-b", listing_version: 1, min_horizon_months: null, liquidity_needs: null, name: "合成模型乙", market: "TW", risk_level: "low",
       risk_as_of: view.evaluated_at, description_version: "desc-1", description: "合成說明",
       state: "needs_review", reason: "fixed_offer_unavailable", offer: null },
   ] };

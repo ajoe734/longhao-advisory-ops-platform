@@ -17,6 +17,7 @@ import pytest
 
 from longhao_platform.synthetic_seed import _consent, iso
 from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION
+from modules.kyc_suitability.domain import ActorContext
 from qa.test_ux_v4_matching import MEMBER, METRICS, REVIEWER, auth, catalog, matching_snapshot, staff_path
 from qa.test_ux_v4_profile import _asset, _registration
 from qa.test_ux_v4_subscriptions import APPLICATIONS, model_checkout, platform, prepare_catalog, sign
@@ -108,6 +109,20 @@ class Desk:
         self.assessment = response.json()["id"]
         return response.json()
 
+    def deny(self, *services):
+        """An authorizer denies what the rule allows. No synthetic identity holds both roles, so this calls M03 itself."""
+        context = ActorContext(self.world.tenant_id, str(uuid4()), frozenset({"suitability_reviewer", "suitability_authorizer"}))
+        version = self.seeder.service("M03", "applications").get_signed_application(
+            self.world.tenant_id, self.active["application_id"]).version
+        saved = self.seeder.service("M03", "service").assess_suitability(context, self.active["application_id"], {
+            "kyc_submission_id": self.active["kyc_submission_id"], "service_codes": list(services), "decision": "not_suitable",
+            "questionnaire_version": "m03-suitability-questionnaire-v1", "rule_version": "m03-suitability-rule-v1",
+            "answers": [{"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["medium"]}],
+            "conditions": [], "reason_code": "synthetic_override", "next_review_due_at": iso(self.now + timedelta(days=180)),
+        }, expected_version=version, idempotency_key=str(uuid4()))
+        self.assessment = saved.data["id"]
+        self.world.tick()
+
     def facts(self, *, risks=("low", "moderate"), markets=("US",)):
         """The synthetic Profile source states the risk and market limits for the current assessment."""
         row = self.read(f"/api/v1/suitability-assessments/{self.assessment}")
@@ -128,6 +143,25 @@ class Desk:
              for row in rows]
             for rows, extra in ((current.listings, changes), (current.offers, {}))
         ))
+
+    def register(self, receipt, version, tag):
+        """The website sends one version of the member's registration with new answers."""
+        proof, = [row.asset_id for row in self.world.assets.values() if row.label == "member-a legendflow identity proof"]
+        response = self.send("/api/v1/webhooks/legendflow/registrations", _registration(
+            receipt, version, "submitted", proof_ref=proof, customer_id=self.customer,
+            answer=_asset(self.client, self.customer, f"合成問卷{tag}", f"合成答案{tag}"),
+            attachment=_asset(self.client, self.customer, f"合成附件{tag}", f"合成附件{tag}")), actor="legendflow-adapter")
+        assert response.status_code == 202, response.text
+        return response.json()["version"]
+
+    def ask(self, receipt, version, *fields):
+        """The UC-01 command of the customer data operator. Matching has no second way to ask."""
+        return self.send(f"/api/v1/legendflow/registrations/{receipt}/correction-requests", {
+            "requested_fields": list(fields), "reason_code": "請回網站更正合成項目"}, version=version, actor="cms-operator")
+
+    def work(self, actor):
+        """What the shared workbench shows this person for UC-03."""
+        return [row for row in self.read("/api/v1/work-items", actor)["items"] if row["source"] == "適合度釐清"]
 
     def counts(self, cohort):
         body = self.read(METRICS, cohort=cohort)
@@ -547,34 +581,48 @@ def test_b_n01_an_explanation_cannot_lift_a_requirement(desk):
     refused(desk.select("model-b"), 409, "matching_selection_ineligible")
 
 
-def test_b_n01_the_open_website_correction_is_shown_until_the_customer_replies(desk, monkeypatch):
+def test_b_n01_a_requested_correction_reaches_the_operator_then_the_customer_then_the_reviewer(desk, monkeypatch):
     view = no_match(desk)
-    assert desk.case()["website_corrections"] == []
-    proof, = [row.asset_id for row in desk.world.assets.values() if row.label == "member-a legendflow identity proof"]
+    assert desk.case()["website_corrections"] == [] and desk.work("cms-operator") == []
+    assert recorded(desk, "request_correction", view)["progress"] == "correction_pending"
+    # Nobody has asked the customer yet. The operator who can do so sees the case and the reason.
+    item, = desk.work("cms-operator")
+    assert item["open_path"] == f"/customers/{desk.customer}?registrations"
+    assert "合成專業判斷理由" in item["reason"] and "問卷版本" in item["next_step"]
+    for actor in (REVIEWER, "contract-operator", "sales", "kyc-reviewer"):
+        assert desk.work(actor) == []
+
     receipt = str(uuid4())
-    event = _registration(receipt, 1, "submitted", proof_ref=proof, customer_id=desk.customer,
-                          answer=_asset(desk.client, desk.customer, "合成問卷", "合成原始答案"),
-                          attachment=_asset(desk.client, desk.customer, "合成附件", "合成原始附件"))
-    delivered = desk.send("/api/v1/webhooks/legendflow/registrations", event, actor="legendflow-adapter")
-    assert delivered.status_code == 202, delivered.text
-    asked = desk.send(f"/api/v1/legendflow/registrations/{receipt}/correction-requests", {
-        "requested_fields": ["risk_tolerance"], "reason_code": "請回網站更正合成項目",
-    }, version=delivered.json()["version"], actor="cms-operator")
+    version = desk.register(receipt, 1, "甲")
+    # A request about another matter asks nothing about this evaluation.
+    asked = desk.ask(receipt, version, "attachments")
     assert asked.status_code == 202, asked.text
     case = desk.case()
-    correction, = case["website_corrections"]
-    assert (correction["id"], correction["requested_fields"], correction["last_reply_at"]) == (
-        asked.json()["id"], ["risk_tolerance"], None)
-    assert case["progress"] == "waiting_customer" and "合成原始答案" not in str(case)
-    assert desk.staff()["evaluation_version"] == view["evaluation_version"]
+    assert case["progress"] == "correction_pending" and case["website_corrections"][0]["related"] is False
+    assert "請先查原要求" in desk.work("cms-operator")[0]["next_step"]
 
-    replied = desk.send("/api/v1/webhooks/legendflow/registrations", _registration(
-        receipt, 2, "submitted", proof_ref=proof, customer_id=desk.customer,
-        answer=_asset(desk.client, desk.customer, "合成更正問卷", "合成更正答案"),
-        attachment=_asset(desk.client, desk.customer, "合成更正附件", "合成更正附件")), actor="legendflow-adapter")
-    assert replied.status_code == 202, replied.text
+    receipt = str(uuid4())
+    asked = desk.ask(receipt, desk.register(receipt, 1, "乙"), "answers_version")
+    assert asked.status_code == 202, asked.text
     case = desk.case()
-    assert case["website_corrections"][0]["last_reply_at"] is not None and case["progress"] == "clarifiable"
+    correction = case["website_corrections"][0]
+    assert (correction["id"], correction["related"], correction["last_reply_at"]) == (asked.json()["id"], True, None)
+    assert case["progress"] == "waiting_customer" and "合成答案" not in str(case)
+    assert desk.work("cms-operator") == desk.work(REVIEWER) == []
+
+    # The reply comes back to the same case. It is not used until the reviewer assesses the new answers.
+    desk.register(receipt, 2, "丙")
+    desk.world.tick()
+    case = desk.case()
+    assert case["progress"] == "customer_replied" and case["website_corrections"][0]["last_reply_at"]
+    assert desk.staff()["evaluation_version"] == view["evaluation_version"]
+    item, = desk.work(REVIEWER)
+    assert item["open_path"] == f"/suitability/assessments/{desk.assessment}" and desk.work("cms-operator") == []
+    desk.assess([RESEARCH], risk="low")
+    desk.facts(risks=("low",))
+    desk.world.tick()
+    assert desk.staff()["state"] == "no_match" and desk.case()["progress"] == "clarifiable"
+    assert desk.work(REVIEWER) == desk.work("cms-operator") == []
 
     # An unavailable correction source is unknown, not an empty list.
     def timeout(*subject):
@@ -583,6 +631,65 @@ def test_b_n01_the_open_website_correction_is_shown_until_the_customer_replies(d
     monkeypatch.setattr(desk.inputs, "website_corrections", timeout)
     case = desk.case()
     assert case["website_corrections"] is None and case["profile_valid_until"]
+    assert desk.judge("request_correction").json()["progress"] == "correction_unverified"
+    assert "先到本戶收件確認" in desk.work("cms-operator")[0]["next_step"]
+
+
+def test_b_n01_only_a_related_open_correction_waits_for_the_customer(desk):
+    no_match(desk)
+    receipt = str(uuid4())
+    version = desk.register(receipt, 1, "甲")
+    assert desk.ask(receipt, version, "identity_document").status_code == 202
+    assert desk.case()["progress"] == "clarifiable"
+    receipt = str(uuid4())
+    # The operator may also ask first. No judgement is needed for the case to wait.
+    assert desk.ask(receipt, desk.register(receipt, 1, "乙"), "identity_document", "risk_tolerance").status_code == 202
+    assert desk.case()["progress"] == "waiting_customer"
+
+
+def test_b_n01_a_requested_correction_survives_a_catalog_change_but_not_a_later_judgement(desk):
+    first = no_match(desk)
+    assert desk.judge("request_correction").status_code == 200
+    desk.revise("model-b", description="新版合成說明")
+    desk.world.tick()
+    assert desk.staff()["evaluation_version"] == first["evaluation_version"] + 1
+    assert desk.case()["progress"] == "correction_pending" and len(desk.work("cms-operator")) == 1
+    assert desk.judge("confirm_no_match").json()["progress"] == "no_match_confirmed"
+    assert desk.work("cms-operator") == []
+    desk.revise("model-b", description="再新版合成說明")
+    desk.world.tick()
+    assert desk.case()["progress"] == "clarifiable" and desk.work("cms-operator") == []
+
+
+def test_b_n01_the_reviewer_sees_the_answer_next_to_the_requirement_it_failed(desk):
+    """Three months may be a typing error or the truth. The code alone cannot tell the reviewer which."""
+    desk.offer("model-a", min_horizon_months=12, liquidity_needs=frozenset({"medium", "low"}))
+    desk.facts()
+    desk.assess([RESEARCH], answers=horizon("3", "high", "low"))
+    desk.facts()
+    desk.world.tick()
+    first = desk.staff()
+    assert rows(first) == {"model-a": ("excluded", "horizon_too_short")}
+    requirement = {name: first["candidates"][0][name] for name in ("min_horizon_months", "liquidity_needs")}
+    assert requirement == {"min_horizon_months": 12, "liquidity_needs": ["low", "medium"]}
+    answers = first["customer_profile"]
+    assert {name: answers[name] for name in answers if name != "assessed_at"} == {
+        "risk_tolerance": "medium", "horizon_months": 3, "liquidity_need": "high", "preferred_risk": "low",
+        "allowed_risks": ["low", "moderate"], "restricted_markets": ["US"], "denied_services": None}
+
+    # The customer corrects the answer and the catalog owner changes the requirement. The old run keeps both.
+    desk.revise("model-a", min_horizon_months=6)
+    desk.assess([RESEARCH], answers=horizon("24", "low"))
+    desk.facts(markets=())
+    desk.world.tick()
+    current = desk.staff()
+    assert (current["customer_profile"]["horizon_months"], current["candidates"][0]["min_horizon_months"]) == (24, 6)
+    assert current["customer_profile"]["preferred_risk"] is None and current["customer_profile"]["restricted_markets"] == []
+    old = desk.staff(first["evaluation_version"])
+    assert old["customer_profile"] == answers and old["candidates"] == first["candidates"]
+    # Neither the member's list nor the sales view carries the answers or the requirement.
+    for body in (desk.member(), desk.read(f"/api/v1/customers/{desk.customer}/available-services", "sales")):
+        assert not any(word in str(body) for word in ("horizon", "liquidity", "tolerance", "customer_profile"))
 
 
 def test_b_e01_a_rule_review_can_be_proposed_without_changing_the_result(desk):
@@ -818,6 +925,12 @@ def test_c_n01_a_handling_can_be_proposed_and_changes_no_contract(subscribable, 
     row = desk.case()["judgements"][0]
     assert (row["contract_id"], row["handling"]) == (desk.active["contract_id"], "continue")
     assert desk.services() == active
+    # The contract operator receives the proposal with its reason, and nobody else does.
+    item, = desk.work("contract-operator")
+    assert item["open_path"] == f"/contracts/{desk.active['contract_id']}" and "續行原服務" in item["title"]
+    assert "合成專業判斷理由" in item["reason"] and "較新評估" not in item["reason"]
+    for actor in (REVIEWER, "cms-operator", "sales", "company-acceptor"):
+        assert desk.work(actor) == []
 
     saved = desk.saved()
     refused(desk.judge("propose_service_handling", **{**contract, "contract_id": str(uuid4())}),
@@ -853,19 +966,31 @@ def test_c_n01_a_terminated_contract_cannot_be_continued(subscribable):
 
 
 def test_c_n01_a_denial_for_another_service_leaves_the_running_one_active(desk):
-    assert desk.services() == {(desk.active["contract_id"], RESEARCH): "active"}
+    running = {(desk.active["contract_id"], RESEARCH): "active"}
+    assert desk.services() == running
     desk.assess([HIGH_RISK], "not_suitable", "low")
-    assert set(desk.services().values()) == {"active"}
     desk.recheck()
-    assert set(desk.services().values()) == {"active"}
-    # A denial that does cover the running service still stops it.
+    assert desk.services() == running
+    # Assessed together, the rule still denies only the upgrade.
     desk.assess([RESEARCH, HIGH_RISK], "not_suitable", "low")
+    desk.world.tick()
+    assert desk.services() == running
+    desk.recheck()
+    assert desk.services() == running
+    assert desk.staff()["customer_profile"]["denied_services"] == [HIGH_RISK]
+
+
+@pytest.mark.parametrize("services", [[RESEARCH], [RESEARCH, HIGH_RISK]])
+def test_c_n01_a_denial_that_no_rule_ties_to_a_service_stops_every_service_it_covers(desk, services):
+    """The assessment has one decision and the rule explains none of it, so it counts for all its services."""
+    desk.deny(*services)
     assert set(desk.services().values()) == {"suspended"}
+    assert desk.staff()["customer_profile"]["denied_services"] is None
 
 
 @product_gap("G16", "適合度恢復後，原服務沒有恢復途徑")
 def test_c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again(desk):
-    desk.assess([RESEARCH, HIGH_RISK], "not_suitable", "low")
+    desk.deny(RESEARCH)
     assert set(desk.services().values()) == {"suspended"}
     desk.assess([RESEARCH])
     desk.recheck()
