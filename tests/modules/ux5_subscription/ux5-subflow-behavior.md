@@ -6,7 +6,7 @@
 
 ## 1. 基準核對與既有測試引用（不重寫）
 
-初次在 `origin/dev@e90f23f6779e2350612c4190952bce7114540a62`、接續時再於 `origin/dev@756f85fe8504bfbd969621a65d7b43502b3f8430` 上，以 `git log --grep="UX5-SUBSCRIPTION-DEV"` 與 `git show --stat` 核對先前交付，並確認 **`origin/dev` 尚無等價的 UC-04 逐案行為驗證套件**（`tests/modules/ux5_subscription/` 為新建目錄）。以下既有測試與診斷直接在第 3 節引用，不重寫其斷言：
+初次在 `origin/dev@e90f23f6779e2350612c4190952bce7114540a62`、接續時再於 `origin/dev@756f85fe8504bfbd969621a65d7b43502b3f8430`、送審前於 `origin/dev@9f242240df8eeb9b8d04905d643dabf1c0956235` 上，以 `git log --grep="UX5-SUBSCRIPTION-DEV"` 與 `git show --stat` 核對先前交付，並確認 **`origin/dev` 尚無等價的 UC-04 逐案行為驗證套件**（`tests/modules/ux5_subscription/` 為新建目錄）。以下既有測試與診斷直接在第 3 節引用，不重寫其斷言：
 
 | 來源／提交 | 既有檔案 | 既有覆蓋重點（直接引用） |
 | --- | --- | --- |
@@ -21,8 +21,8 @@
 
 ## 2. 版本、環境與實跑結果
 
-- **分支／基底**：`claude2/ux5-subscription-dev-6`，基底 `origin/dev@756f85fe8504bfbd969621a65d7b43502b3f8430`。Antigravity2 的三筆原提交（`82e6a13a`、`780c3cc8`、`9c596f93`）以一般合併 `52a8003a` 保留原 SHA 接入，未改寫；原本機分支 `antigravity2/ux5-subscription-dev-6` 未更動。`e90f23f6..756f85fe` 只改型錄前端與其測試，未觸及本文引用的程式。
-- **測試實跑版（`TEST_RUN_SHA`）**：`b0a225880f6a410ec8ca7bdc42c62ec414c841a7`。相對原測試版 `82e6a13a` 只替 G3、G6、G8 的斷言加上實測值訊息，判定條件不變。後續提交僅更新本文，最終候選完整 SHA 記於 PR head 與 handoff `CANDIDATE_SHA`。
+- **分支／基底**：`claude2/ux5-subscription-dev-6`，基底 `origin/dev@9f242240df8eeb9b8d04905d643dabf1c0956235`（PR #494），以一般合併 `dc09fbcd` 同步。Antigravity2 的三筆原提交（`82e6a13a`、`780c3cc8`、`9c596f93`）以一般合併 `52a8003a` 保留原 SHA 接入，未改寫；原本機分支 `antigravity2/ux5-subscription-dev-6` 未更動。`e90f23f6..756f85fe` 只改型錄前端與其測試，`756f85fe..9f242240` 只改 `.github/workflows/ci.yml` 與 `tests/e2e/ux5_uat/README.md`，皆未觸及本文引用的程式。
+- **測試實跑版（`TEST_RUN_SHA`）**：`dc09fbcd9cfbf11ddad68c7497511dddd4e67757`（第 2 節各命令均在此版重跑）。測試檔與 `b0a22588` 相同，筆數與前次一致；`b0a22588` 相對原測試版 `82e6a13a` 只替 G3、G6、G8 的斷言加上實測值訊息，判定條件不變。後續提交僅更新本文，最終候選完整 SHA 記於 PR head 與 handoff `CANDIDATE_SHA`。
 - **環境**：Linux、Python `3.12.3`、pytest `9.2.0`。全用合成資料、替身 provider 與記憶體儲存；未啟動產品伺服器、瀏覽器、Playwright 或 Docker Compose。
 - **自包含性**：不匯入 `qa/` 或其他目錄的 `conftest.py`；檔首比照 `contracts_entitlements/conftest.py` 將倉庫根目錄與 `apps/api/src` 放入 `sys.path`，故無須 `PYTHONPATH` 即可直接以 `python -m pytest` 收集與執行；fixture 內設定 `LONGHAO_DECISION_SQLITE_PATH=:memory:`。
 
@@ -40,6 +40,9 @@ PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p no:cacheprovider tests/modules/
 PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1 \
   python -m pytest -q -p no:cacheprovider qa/test_ux_v4_subscriptions.py
 
+# C：共用 CI 的 PG16 儲存測試登錄檢查（須先通過才送審）
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage
+
 # S：靜態文件與公開倉庫檢查
 python scripts/validate_docs.py
 python scripts/check_public_repository.py
@@ -47,12 +50,13 @@ python scripts/check_public_repository.py
 
 | 命令 | 退出碼 | `passed` | `xfailed`（缺口，另計） | `failed` | `skipped` | 備註 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| T（`tests/modules/ux5_subscription`） | 0 | 12 | 9 | 0 | 0 | 399.40s，2 則既有 FastAPI/Starlette 棄用警告 |
-| G（`--runxfail -k gap_g`） | 1 | 0 | 0 | 9 | 0 | 216.27s，G1 至 G9 全於規格斷言失敗，無 fixture／import 錯誤 |
-| R1（`tests/modules/contracts_entitlements`） | 0 | 42 | 0 | 0 | 0 | 12.27s |
-| R2（`qa/test_ux_v4_subscriptions.py`） | 0 | 5 | 0 | 0 | 0 | 169.28s，2 則既有棄用警告 |
+| T（`tests/modules/ux5_subscription`） | 0 | 12 | 9 | 0 | 0 | 429.28s，2 則既有 FastAPI/Starlette 棄用警告 |
+| G（`--runxfail -k gap_g`） | 1 | 0 | 0 | 9 | 0 | 266.12s，G1 至 G9 全於規格斷言失敗，無 fixture／import 錯誤 |
+| R1（`tests/modules/contracts_entitlements`） | 0 | 42 | 0 | 0 | 0 | 28.59s |
+| R2（`qa/test_ux_v4_subscriptions.py`） | 0 | 5 | 0 | 0 | 0 | 208.86s，2 則既有棄用警告 |
+| C（`test_ci_integration.py -k covers_all_storage`） | 0 | 1 | 0 | 0 | 0 | 24.60s，另 45 deselected |
 
-> CI 現況：本候選推送前，以 `dev` 為基底的多個 PR 之 `ux5-uat` 皆只因 `tests/e2e/ux5_uat/test_ci_integration.py::test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests` 失敗，未登錄清單只有 `tests/modules/agora_review/test_ux5_agora_review_host.py` 與 `tests/modules/compliance/test_ux5_subflow_behavior.py`（同因見 #487、#488、#490、#492）。本機以本候選重跑同一檢查，清單相同，**不含本卡檔案**；修正屬共用 CI，不在本卡範圍。同檔 `test_checkout_and_pair_across_tool_product_and_mixed_commits` 在本機另因測試以符號連結取用的 `python3` 脫離 venv、找不到 `pytest` 而失敗，屬本機環境限制，上述 PR 的 hosted 執行並無此失敗。
+> CI 現況：前一候選 `5304d69c` 的 `ux5-uat`（[run 51461305404](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51461305404)）只因 `test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests` 失敗；未登錄的是 `tests/modules/agora_review/test_ux5_agora_review_host.py` 與 `tests/modules/compliance/test_ux5_subflow_behavior.py`，不含本卡檔案。PR #494（`9f242240`）已補登兩檔，同步後 C 為 `1 passed`。本卡未修改 `ci.yml`；新候選的完整 CI 以其 PR 執行結果為準。
 >
 > 注意：`xfailed` 的 9 例代表產品行為缺口，**嚴格不計入通過數**。同一候選的 GitHub CI 與 Claude 獨立審查結果由候選生命週期紀錄，本文不預填。
 
@@ -78,7 +82,7 @@ python scripts/check_public_repository.py
 
 ## 4. 缺口清單（G1–G9）與 Supervisor 寫入順序協調
 
-以下 9 項均已於測試實跑版 `b0a225880f6a410ec8ca7bdc42c62ec414c841a7` 透過 `--runxfail` 實證在規格斷言失敗（`9 failed, 12 deselected`，退出碼 `1`）。交回 Supervisor 協調 `UX5-PRICING` 與 `UX5-REFUND` 之寫入順序後再排修：
+以下 9 項均已於測試實跑版 `dc09fbcd9cfbf11ddad68c7497511dddd4e67757` 透過 `--runxfail` 實證在規格斷言失敗（`9 failed, 12 deselected`，退出碼 `1`）。交回 Supervisor 協調 `UX5-PRICING` 與 `UX5-REFUND` 之寫入順序後再排修：
 
 | 缺口 | 受影響案例 | 觸發輸入 | 實際輸出（實跑觀測） | 規格預期 | 應修檔案／symbol | 寫入順序協調 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -102,9 +106,9 @@ python scripts/check_public_repository.py
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| 13 案皆有具名測試或可重現缺口 | [test_ux5_subflow_behavior.py](test_ux5_subflow_behavior.py)（12 行為測試 + 9 `strict xfail` 缺口測試）；本文 §3–§4 | `origin/dev@756f85fe` 無 UC-04 逐案測試 → 13 案全覆蓋 | T 退出碼 `0`（`12 passed, 9 xfailed, 0 failed, 0 skipped`）；G 退出碼 `1`（`9 failed`）；實跑版 `b0a22588` | G1–G9 為產品缺口，未修產品碼，不得算作通過 |
-| 正式 API／服務入口並核對終態、版本、原件關聯與副作用筆數 | 經 `PlatformRuntime.bootstrap` + `create_app` 的 `/api/v1` 路由與 `world.tick()`；唯讀檢查 M01/M02/M14 repository 快照 | 不適用（新增測試）→ 每案驗證終態、版本遞增、原件／收據引用與 `contracts`/`entitlements`/`acceptance_decisions`/`sessions`/`outbox`/`jobs`/`payments`/`refunds`/`submissions` 筆數 | 同上；實跑版 `b0a22588` | 外部供應商為 synthetic/fake；PG16 跨重啟與交易回滾引用 DEV-5（[test_ux5_subscription_persistence.py](../../diagnostics/test_ux5_subscription_persistence.py)） |
-| 含越權遭拒、同鍵重送不重複建契約或權益、開通未知不另建訂閱 | `test_uc04_a_n01`、`b_n01`、`c_n01`、`c_e01`、`d_n01` | 不適用 → `sales`/`member-b`/`contract-operator`/`member-a` 越權皆 `403`/`404`；同鍵與同 `handoff_id` 重送回 `Idempotency-Replayed: true`；未知期間 `submissions_for(app_id)` 恆為 `1` | T 退出碼 `0`；實跑版 `b0a22588` | `decide_company_acceptance` 需新 `ETag` 才會進冪等重播（見 §4 細節 1） |
+| 13 案皆有具名測試或可重現缺口 | [test_ux5_subflow_behavior.py](test_ux5_subflow_behavior.py)（12 行為測試 + 9 `strict xfail` 缺口測試）；本文 §3–§4 | `origin/dev@9f242240` 無 UC-04 逐案測試 → 13 案全覆蓋 | T 退出碼 `0`（`12 passed, 9 xfailed, 0 failed, 0 skipped`）；G 退出碼 `1`（`9 failed`）；實跑版 `dc09fbcd` | G1–G9 為產品缺口，未修產品碼，不得算作通過 |
+| 正式 API／服務入口並核對終態、版本、原件關聯與副作用筆數 | 經 `PlatformRuntime.bootstrap` + `create_app` 的 `/api/v1` 路由與 `world.tick()`；唯讀檢查 M01/M02/M14 repository 快照 | 不適用（新增測試）→ 每案驗證終態、版本遞增、原件／收據引用與 `contracts`/`entitlements`/`acceptance_decisions`/`sessions`/`outbox`/`jobs`/`payments`/`refunds`/`submissions` 筆數 | 同上；實跑版 `dc09fbcd` | 外部供應商為 synthetic/fake；PG16 跨重啟與交易回滾引用 DEV-5（[test_ux5_subscription_persistence.py](../../diagnostics/test_ux5_subscription_persistence.py)） |
+| 含越權遭拒、同鍵重送不重複建契約或權益、開通未知不另建訂閱 | `test_uc04_a_n01`、`b_n01`、`c_n01`、`c_e01`、`d_n01` | 不適用 → `sales`/`member-b`/`contract-operator`/`member-a` 越權皆 `403`/`404`；同鍵與同 `handoff_id` 重送回 `Idempotency-Replayed: true`；未知期間 `submissions_for(app_id)` 恆為 `1` | T 退出碼 `0`；實跑版 `dc09fbcd` | `decide_company_acceptance` 需新 `ETag` 才會進冪等重播（見 §4 細節 1） |
 | 已符合案例零略過，缺口 `strict xfail` 另計 | 同上，全文零 `pytest.skip` | 不適用 → `12 passed, 9 xfailed, 0 failed, 0 skipped` | T 退出碼 `0`；G `--runxfail -k gap_g` 退出碼 `1`（`9 failed`） | Hosted CI 與 Claude 獨審待候選交接後收錄 |
 | 對照文件逐案列步驟、測試名、結果、程式位置與重現命令 | 本文 §3–§4 | 不適用 → 13 案與 G1–G9 全數列出 | `python scripts/validate_docs.py`（見提交前檢查） | 絕對路徑已排除 |
 | `ux5_subscription` 與既有 `contracts_entitlements` 皆退出 0 | [test_ux5_subflow_behavior.py](test_ux5_subflow_behavior.py)；既有 `tests/modules/contracts_entitlements/` | 基線 `contracts_entitlements` 42 過；新增 `ux5_subscription` 12 過 9 xfailed | T 退出碼 `0`；R1 退出碼 `0`（42 passed, 0 skipped）；R2 退出碼 `0`（5 passed, 0 skipped） | `tests/modules/contracts_entitlements` 與 `qa/` 須分開執行（各自 `conftest.py`） |
