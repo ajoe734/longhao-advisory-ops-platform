@@ -1,4 +1,5 @@
 import { Checkout } from "../features/subscriptions/Checkout";
+import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
 import { ProgressPanel } from "../features/subscriptions/ProgressPanel";
 import { routeParam } from "../shell/runtime";
 import { IdLookup, type ScreenProps } from "./common";
@@ -18,7 +19,10 @@ export function SubscriptionApplicationScreen(props: ScreenProps) {
   const id = routeParam(props.path, props.template);
   const member = props.identity?.actor_type === "customer";
   return <>
-    {id && <ProgressPanel key={id + ":" + props.identity?.actor_id} id={id} fetcher={props.fetcher} member={member} />}
-    {!member && <AcceptanceScreen key={id + ":" + props.identity?.actor_id} {...props} />}
+    {id && <ProgressPanel key={id + ":" + props.identity?.actor_id} id={id} fetcher={props.fetcher} member={member}
+      canRecover={!member && !!props.identity?.roles.includes("contract_operator")} />}
+    {!member && <CaseDrawer open="處理公司承接決定" title="公司承接／退回／不承接決定">
+      <AcceptanceScreen key={JSON.stringify(["acceptance", id, props.identity?.key, props.identity?.actor_id])} {...props} />
+    </CaseDrawer>}
   </>;
 }

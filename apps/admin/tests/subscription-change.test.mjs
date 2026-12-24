@@ -1,0 +1,331 @@
+// S04.1 lookups and recovery, the S04.2 decision drawer and the S04.3 change drawer, through the real screens.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import test, { before } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const admin = new URL("../", import.meta.url);
+const require = createRequire(new URL("package.json", admin));
+const { JSDOM } = require("jsdom");
+const { build } = require("vite");
+const fixture = fileURLToPath(new URL("src/subscription-change-fixture.jsx", admin));
+let code;
+before(async () => {
+  const [bundle] = await build({
+    root: fileURLToPath(admin), configFile: false, logLevel: "error",
+    define: { "process.env.NODE_ENV": JSON.stringify("production") },
+    plugins: [{
+      name: "subscription-change-fixture",
+      resolveId(id) { if (id === fixture) return id; },
+      load(id) {
+        if (id === fixture) return `
+          import React from "react";
+          import { flushSync } from "react-dom";
+          import { createRoot } from "react-dom/client";
+          import { SubscriptionApplicationScreen } from "./screens/subscriptions";
+          import { ContractScreen } from "./screens/onboarding";
+          const root = createRoot(document.getElementById("root"));
+          window.render = (name, props) => flushSync(() =>
+            root.render(React.createElement({ SubscriptionApplicationScreen, ContractScreen }[name], props)));
+          window.unmount = () => root.unmount();
+        `;
+      },
+    }],
+    build: { write: false, lib: { entry: fixture, formats: ["iife"], name: "SubscriptionChange" } },
+  });
+  code = bundle.output.find(item => item.type === "chunk").code;
+});
+
+const uuid = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+const at = "2026-12-21T06:00:00Z";
+const appId = uuid(1), contractId = uuid(12);
+const staff = { actor_type: "human", actor_id: uuid(3), key: "staff", label: "合成人員", group: "合成", authorization: "synthetic",
+  roles: ["cms_operator", "company_acceptor", "contract_operator"] };
+const problem = (status, code, detail = "合成錯誤說明") =>
+  Response.json({ status, code, detail, correlation_id: uuid(status), retryable: false }, { status });
+
+async function until(predicate, what) {
+  for (let i = 0; i < 150; i++) {
+    if (predicate()) return;
+    await delay(10);
+  }
+  assert.fail("missing " + what);
+}
+
+function mount(t, screen, path, template, routes, identity = staff) {
+  const { window } = new JSDOM('<div id="root"></div>', {
+    url: "https://synthetic.invalid/admin/#" + path, runScripts: "outside-only", pretendToBeVisual: true,
+  });
+  const { document } = window;
+  // jsdom has no modal dialog. Focus trapping and the 1440x900 layout need a real browser.
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  const confirms = [];
+  window.confirm = message => { confirms.push(message); return true; };
+  const posts = [], unexpected = [];
+  const fetcher = async (url, init = {}) => {
+    const method = init.method ?? "GET";
+    const reply = routes[method + " " + url];
+    if (method === "POST") {
+      const headers = new Headers(init.headers);
+      posts.push({ url, body: JSON.parse(init.body), key: headers.get("Idempotency-Key"), etag: headers.get("If-Match") });
+    }
+    if (!reply) { unexpected.push(method + " " + url); return problem(404, "not_found"); }
+    return reply(posts.length);
+  };
+  window.eval(code);
+  t.after(() => { window.unmount(); window.close(); assert.deepEqual(unexpected, []); });
+  window.render(screen, { path, template, identity, fetcher });
+  const text = () => document.body.textContent;
+  const button = label => [...document.querySelectorAll("button")].find(row => row.textContent === label);
+  const field = label => [...document.querySelectorAll("label")].find(row => row.textContent.trim().startsWith(label)).querySelector("input");
+  const type = (label, value) => {
+    const input = field(label);
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, value);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  };
+  return { window, document, text, button, field, type, posts, confirms, waitFor: value => until(() => text().includes(value), value) };
+}
+
+// ------------------------------------------------------------- S04.1 / S04.2
+const progress = {
+  application_id: appId, application_version: 7, state: "review_in_progress", plan_id: "standard_member", policy_status: "TBD",
+  package_version_id: uuid(6), package_sha256: null, fixed_total: null, portfolios: [], shared_model_ref: null,
+  preceding_contract_id: null, handoff_id: null, evaluation_version: null,
+  customer_signature: { state: "verified", at, id: uuid(7) }, checks: { kyc: "passed", suitability: "passed", business_clearance: "passed" },
+  company_acceptance: "pending", contract_id: null, contract_state: null, effective_at: null, termination_effective_at: null,
+  payment: { state: "pending", id: null }, refund: null, entitlement: { state: "locked", active_ids: [] },
+  legendflow: { state: "pending", receipt: null }, can_withdraw: false,
+};
+const application = {
+  id: appId, tenant_id: uuid(4), version: 7, created_at: at, updated_at: at, allowed_actions: [], customer_id: uuid(5),
+  package_version_id: uuid(6), state: "review_in_progress", customer_signed_at: at, customer_signature_id: uuid(7),
+  company_accepted_at: null, contract_id: null, kyc_status: "approved", kyc_submission_id: uuid(8), suitability_status: "suitable",
+  suitability_assessment_id: uuid(9), business_clearance: "approved", business_clearance_id: uuid(10), payment_status: "pending",
+};
+const progressUrl = "/api/v1/subscriptions/applications/" + appId;
+const appUrl = "/api/v1/applications/" + appId;
+
+function openCase(t, { value = {}, routes = {}, identity = staff } = {}) {
+  return mount(t, "SubscriptionApplicationScreen", "/applications/" + appId, "/applications/:id", {
+    ["GET " + progressUrl]: () => Response.json({ ...progress, ...value }),
+    ["GET " + appUrl]: () => Response.json(application, { headers: { ETag: '"7"' } }),
+    ["GET " + appUrl + "/suitability-assessments"]: () => problem(403, "forbidden"),
+    ...routes,
+  }, identity);
+}
+const matrix = (ui, name) => [...ui.document.querySelectorAll(".case-matrix tbody tr")]
+  .find(row => row.querySelector("th").textContent === name);
+
+test("each condition shows its own state, owner and next step, and only real blockers are marked", async t => {
+  const ui = openCase(t, { value: { checks: { ...progress.checks, business_clearance: "pending" } } });
+  await until(() => ui.document.querySelector(".case-matrix"), "matrix");
+  const rows = [...ui.document.querySelectorAll(".case-matrix tbody tr")];
+  assert.deepEqual(rows.map(row => row.querySelector("th").textContent),
+    ["客簽", "KYC", "適合度", "AML 業務准入", "公司承接", "契約生效", "財會收款", "訊號權益", "LegendFlow 同步"]);
+  assert.deepEqual(rows.filter(row => row.dataset.blocking === "true").map(row => row.querySelector("th").textContent),
+    ["AML 業務准入", "公司承接"]);
+  assert.match(matrix(ui, "AML 業務准入").textContent, /待處理.*授權審查人員中性查核中/);
+});
+
+test("an unknown signature is looked up at its source and never re-signed from here", async t => {
+  const ui = openCase(t, {
+    value: { state: "draft", customer_signature: { state: "unknown", at: null, id: null } },
+    routes: { ["GET " + appUrl + "/customer-signature"]: () => Response.json({
+      application_id: appId, state: "unknown", provider_state: null, checked_at: "2026-12-21T07:00:00Z",
+      session: { provider_session_ref: "synthetic-session-1", created_at: at, expires_at: at } }) },
+  });
+  await until(() => ui.button("查詢原簽署"), "lookup");
+  assert.match(matrix(ui, "客簽").textContent, /簽署結果待查.*查明前不可重新簽署/);
+  ui.button("查詢原簽署").click();
+  await ui.waitFor("原簽署事件 synthetic-session-1");
+  assert.match(ui.text(), /最後查詢 2026年12月21日.*結果查明前不可要求客戶重新簽署/);
+  assert.equal(ui.button("建立契約客簽"), undefined);
+  assert.deepEqual(ui.posts, []);
+});
+
+const active = {
+  state: "accepted", company_acceptance: "accepted", contract_id: contractId, contract_state: "effective", effective_at: at,
+  payment: { state: "confirmed", id: uuid(20) }, entitlement: { state: "active", active_ids: [uuid(21)] },
+};
+test("recovery is offered to contract operators and a refusal keeps the same request key", async t => {
+  const legendflow = { state: "unknown", receipt: null, event_ref: "legendflow-activation:1", submitted_at: at, last_checked_at: at,
+    next_check_at: at, escalation_required_at: null, backfilled_at: null };
+  const url = progressUrl + "/activation-sync/retry";
+  const ui = openCase(t, { value: { ...active, legendflow }, routes: {
+    ["POST " + url]: () => problem(409, "activation_result_unknown", "來源尚未確認原開通未執行，請等待查明後再恢復。") } });
+  await until(() => ui.button("恢復原開通事件"), "recovery");
+  for (const attempt of [1, 2]) {
+    ui.button("恢復原開通事件").click();
+    await until(() => ui.posts.length === attempt && /來源尚未確認原開通未執行/.test(ui.text())
+      && !ui.button("恢復原開通事件").disabled, "refusal " + attempt);
+  }
+  assert.equal(new Set(ui.posts.map(row => row.key)).size, 1);
+
+  const reader = openCase(t, { value: { ...active, legendflow }, identity: { ...staff, roles: ["cms_operator"] } });
+  await until(() => reader.document.querySelector(".case-matrix"), "matrix");
+  assert.equal(reader.button("恢復原開通事件"), undefined);
+});
+
+test("a declined paid case and a terminated contract each show the money separately", async t => {
+  const declined = openCase(t, { value: { state: "rejected", company_acceptance: "rejected",
+    payment: { state: "refund_review", id: uuid(20) }, entitlement: { state: "closed", active_ids: [] }, legendflow: { state: "stopped", receipt: null } } });
+  await declined.waitFor("不承接／款項處理中");
+  assert.match(matrix(declined, "財會收款").textContent, new RegExp("款項處理中原款項 " + uuid(20) + ".*沿原筆款項處理退回，不另建應收"));
+
+  const ended = openCase(t, { value: { ...active, contract_state: "terminated", termination_effective_at: at,
+    refund: { state: "reconciliation_required", id: uuid(30), confirmed_at: null }, entitlement: { state: "revoked", active_ids: [] },
+    legendflow: { state: "stopped", receipt: null } } });
+  await until(() => ended.document.querySelector('[aria-label="終止與退款時間線"]'), "timeline");
+  const timeline = ended.document.querySelector('[aria-label="終止與退款時間線"]').textContent;
+  assert.match(timeline, /權益截止2026年12月21日.*終止已生效.*退款狀態結果待查/);
+});
+
+const receipt = decision => Response.json({
+  id: uuid(11), tenant_id: uuid(4), application_id: appId, actor_id: staff.actor_id, version: 1, decision, allowed_actions: [],
+  decided_at: at, created_at: at, updated_at: at, decision_evidence_ids: [uuid(7)], intended_effective_at: null, contract_id: null,
+}, { headers: { ETag: '"1"' } });
+
+test("the decision drawer keeps the draft when closed and sends one decision with the agreed start", async t => {
+  const ui = openCase(t, { routes: { ["POST " + appUrl + "/company-acceptance"]: () => receipt("accept") } });
+  await until(() => ui.button("接受"), "workbench");
+  const dialog = ui.document.querySelector("dialog");
+  assert.equal(dialog.open, false);
+  ui.button("處理公司承接決定").click();
+  assert.equal(dialog.open, true);
+  ui.type("理由代碼", "CASE_CHECK");
+  ui.type("約定服務起始", "2027-01-01T09:00");
+  ui.button("關閉").click();
+  ui.button("處理公司承接決定").click();
+  assert.equal(ui.field("理由代碼").value, "CASE_CHECK");
+  ui.button("接受").click();
+  ui.button("接受").click();
+  ui.button("要求補件").click();
+  await ui.waitFor("本次公司決策：accept");
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.posts[0].etag, '"7"');
+  assert.equal(ui.posts[0].body.intended_effective_at, "2027-01-01T01:00:00.000Z");
+});
+
+for (const [name, reply, message] of [
+  ["a changed case", () => problem(412, "stale_version"), /申辦內容已改變（原版本 7）/],
+  ["a lost response", () => { throw new TypeError("synthetic disconnect"); }, /決策結果未知，勿重送。原版本 7/],
+]) test(name + " keeps the draft and blocks another decision", async t => {
+  const ui = openCase(t, { routes: { ["POST " + appUrl + "/company-acceptance"]: reply } });
+  await until(() => ui.button("接受"), "workbench");
+  ui.type("理由代碼", "CASE_CHECK");
+  ui.button("要求補件").click();
+  await until(() => message.test(ui.text()), String(message));
+  assert.equal(ui.field("理由代碼").value, "CASE_CHECK");
+  assert.ok(ui.button("接受").disabled && ui.button("要求補件").disabled);
+  assert.equal(ui.posts.length, 1);
+});
+
+test("without the acceptor role the drawer has no decision controls", async t => {
+  const ui = openCase(t, { identity: { ...staff, roles: ["contract_operator", "cms_operator"] } });
+  await ui.waitFor("無權限處理此公司接受決策");
+  assert.equal(ui.button("接受"), undefined);
+});
+
+// -------------------------------------------------------------------- S04.3
+const end = "2099-01-20T01:02:03.123456Z";
+const contract = {
+  id: contractId, tenant_id: uuid(4), version: 2, created_at: at, updated_at: at, customer_id: uuid(5), application_id: appId,
+  allowed_actions: ["create_contract_amendment", "terminate_contract"], package_version_id: uuid(6), state: "effective",
+  customer_signed_at: at, company_accepted_at: at, effective_at: at, service_starts_at: at, service_ends_at: end, terminated_at: null,
+  termination_requested_at: null, termination_effective_at: null, preceding_contract_id: null,
+  service_selections: [{ service_code: "RESEARCH_ACCESS", offer_version: "offer-1", quantity: 1, billing_interval: "year",
+    quoted_price: { currency: "TWD", amount: "36000.00" }, tax_mapping_version: "tax-2026" }],
+  services: [{ contract_service_id: uuid(13), service_code: "RESEARCH_ACCESS", service_period_start: at, service_period_end: end,
+    untaxed_service_amount: { amount: "36000.00", currency: "TWD" }, status: "active" }],
+};
+const entitlement = (id, contract_id, service_code, state = "active") => ({
+  id, contract_id, service_code, state, version: 1, tenant_id: uuid(4), customer_id: uuid(5), created_at: at, updated_at: at,
+  allowed_actions: [], valid_from: at, valid_until: end, last_decision_id: uuid(14), restriction_codes: [],
+});
+const contractUrl = "/api/v1/contracts/" + contractId;
+
+function openContract(t, { value = {}, routes = {}, refund = null } = {}) {
+  const row = { ...contract, ...value };
+  return mount(t, "ContractScreen", "/contracts/" + contractId, "/contracts/:id", {
+    ["GET " + contractUrl]: () => Response.json(row, { headers: { ETag: `"${row.version}"` } }),
+    ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => Response.json({ next_cursor: null, as_of: at, items: [
+      entitlement(uuid(31), contractId, "RESEARCH_ACCESS", row.state === "terminated" ? "revoked" : "active"),
+      entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")] }),
+    ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, refund }),
+    ...routes,
+  });
+}
+const drawer = ui => ui.document.querySelector("dialog")?.textContent ?? "";
+
+test("a renewal is blocked on overlap, gap or a new price without consent, and continues the current period exactly", async t => {
+  const ui = openContract(t, { routes: { ["POST " + contractUrl + "/amendments"]: () => Response.json({ id: uuid(50) }, { status: 201 }) } });
+  await until(() => drawer(ui).includes("MODEL_SIGNAL"), "parallel contract");
+  assert.match(drawer(ui), new RegExp("變更後仍保留的其他契約權益MODEL_SIGNAL・契約 " + uuid(40)));
+  ui.type("新期間起始", "2099-01-10T09:02");
+  await until(() => /與目前期間重疊 10\.0 天，會重複收費/.test(drawer(ui)), "overlap");
+  assert.ok(ui.button("確認變更").disabled);
+  ui.type("新期間起始", "2099-01-30T09:02");
+  await until(() => /與目前期間相隔 10\.0 天沒有服務/.test(drawer(ui)), "gap");
+  assert.ok(ui.button("確認變更").disabled);
+
+  ui.button("接續目前期間").click();
+  await until(() => !ui.button("確認變更").disabled, "valid renewal");
+  ui.type("固定費用", "40000.00");
+  await until(() => /等待客戶同意：新價尚未生效，原有效服務繼續/.test(drawer(ui)), "consent");
+  assert.ok(ui.button("確認變更").disabled);
+  ui.type("客戶同意證據 ID", uuid(60));
+  await until(() => !ui.button("確認變更").disabled, "consented renewal");
+  ui.button("確認變更").click();
+  await until(() => ui.posts.length === 1, "amendment");
+  assert.equal(ui.posts[0].etag, '"2"');
+  assert.deepEqual(ui.posts[0].body, {
+    amendment_type: "renewal", new_package_version_id: uuid(6), effective_at: end, customer_consent_evidence_id: uuid(60),
+    service_selections: [{ ...contract.service_selections[0], quoted_price: { currency: "TWD", amount: "40000.00" } }],
+  });
+});
+
+test("the server's date refusal is shown as not saved", async t => {
+  const ui = openContract(t, { routes: { ["POST " + contractUrl + "/amendments"]: () => problem(409, "service_period_overlap") } });
+  await until(() => ui.button("接續目前期間"), "renewal form");
+  ui.button("接續目前期間").click();
+  await until(() => !ui.button("確認變更").disabled, "valid renewal");
+  ui.button("確認變更").click();
+  await until(() => /新期間與目前期間重疊，會重複收費，未儲存/.test(drawer(ui)), "refusal");
+});
+
+test("a termination sends the operator's own dates and names what is not affected", async t => {
+  const ui = openContract(t, { routes: { ["POST " + contractUrl + "/termination"]: () => Response.json(contract) } });
+  await until(() => ui.document.querySelectorAll('input[type="radio"]').length === 3, "relations");
+  ui.document.querySelectorAll('input[type="radio"]')[1].click();
+  await until(() => ui.button("登記終止生效"), "termination form");
+  assert.ok(ui.button("登記終止生效").disabled);
+  ui.type("客戶請求收到時間", "2026-12-20T10:00");
+  ui.type("契約核定終止生效時間", "2027-01-31T00:00");
+  ui.type("原因代碼", "customer_request");
+  await delay(20);
+  assert.ok(ui.button("登記終止生效").disabled);
+  ui.type("終止通知證據 ID", uuid(61));
+  await until(() => !ui.button("登記終止生效").disabled, "complete form");
+  ui.button("登記終止生效").click();
+  await until(() => ui.posts.length === 1, "termination");
+  assert.deepEqual(ui.posts[0].body, { requested_at: "2026-12-20T02:00:00.000Z", effective_at: "2027-01-30T16:00:00.000Z",
+    reason_code: "customer_request", customer_request_evidence_id: uuid(61), refund_evaluation_required: true });
+  assert.match(ui.confirms[0], /其他契約不受影響/);
+});
+
+test("registered, ended and not yet started contracts are told apart", async t => {
+  const registered = openContract(t, { value: { termination_effective_at: end, allowed_actions: [] } });
+  await registered.waitFor("已登記終止，服務至");
+  assert.ok(registered.button("確認變更").disabled);
+
+  const ended = openContract(t, { refund: { state: "reconciliation_required", id: uuid(30), confirmed_at: null },
+    value: { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] } });
+  await until(() => /權益截止.*終止已生效退款狀態退款待查，不影響終止日期/.test(drawer(ended)), "two timelines");
+  assert.match(drawer(ended), /MODEL_SIGNAL/);
+
+  const renewed = openContract(t, { value: { services: [...contract.services, { ...contract.services[0], contract_service_id: uuid(15),
+    service_period_start: end, service_period_end: "2100-01-20T01:02:03.123456Z", status: "locked" }] } });
+  await renewed.waitFor("續約尚未開始：RESEARCH_ACCESS");
+});

@@ -35,6 +35,8 @@ export interface Progress {
   contract_state: string | null;
   effective_at: string | null;
   payment: { state: string; id: string | null };
+  termination_effective_at?: string | null;
+  refund?: { state: string; id: string | null; confirmed_at: string | null } | null;
   entitlement: { state: string; active_ids: string[] };
   legendflow: {
     state: string;
@@ -46,8 +48,17 @@ export interface Progress {
     next_check_at?: string | null;
     escalation_required_at?: string | null;
     backfilled_at?: string | null;
+    retried_at?: string | null;
   };
   can_withdraw: boolean;
+}
+
+export interface SignatureLookup {
+  application_id: string;
+  state: string;
+  session: { provider_session_ref: string; created_at: string; expires_at: string } | null;
+  provider_state: string | null;
+  checked_at: string;
 }
 
 export interface MatchingChoice {

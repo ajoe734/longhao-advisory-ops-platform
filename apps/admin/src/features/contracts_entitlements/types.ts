@@ -85,6 +85,10 @@ export interface Contract {
   service_starts_at: string | null;
   service_ends_at: string | null;
   terminated_at: string | null;
+  termination_requested_at?: string | null;
+  termination_effective_at?: string | null;
+  services?: Array<{ contract_service_id: string; service_code: string; service_period_start: string;
+    service_period_end: string; untaxed_service_amount: { amount: string; currency: string }; status: EntitlementState }>;
   service_selections: ServiceSelection[];
   preceding_contract_id: string | null;
 }
