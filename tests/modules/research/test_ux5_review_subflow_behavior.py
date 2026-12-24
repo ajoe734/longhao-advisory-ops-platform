@@ -1116,3 +1116,163 @@ def test_uc06_d_e01_gap_g11_assignment_rejects_conflicted_staff_and_exposes_pend
         assigned.status_code in (403, 409, 422) or assigned.json().get("state") == "awaiting_qualified_analyst",
         f"conflicted analyst assignment accepted: status={assigned.status_code} state={assigned.json().get('state')}",
     )
+
+
+# ---------------------------------------------------------------------------
+# UC-06-B: 下載、外部工具編修、上傳及差異確認（補缺項與缺口）
+# ---------------------------------------------------------------------------
+
+
+def test_uc06_b_e01_control_char_and_oversized_upload_blocked_then_recovered(platform):
+    client, world = platform
+    path, _case_id, _cand_id, _ = make_case(client, world)
+    initial = workspace(client, path)
+    first = upload(client, path, initial, "原稿\n配置 5%\n風險中性。", key="uc06-b-e01-v1")
+    assert first.status_code == 201, first.text
+    v1 = first.json()["versions"][0]
+    before_versions = dict(world.modules["M07"].repository.snapshot().versions)
+    before_audits = audit_tuples(world, "M07")
+
+    # Control character in upload body is rejected.
+    ctrl = upload(client, path, first, "修訂\x00內文", base=v1["id"], key="uc06-b-e01-ctrl")
+    assert ctrl.status_code == 422 and ctrl.json()["code"] == "RESEARCH_FILE_INVALID"
+
+    # Payload exceeding 64 KiB is rejected.
+    oversized = upload(client, path, first, "a" * 65_537, base=v1["id"], key="uc06-b-e01-big")
+    assert oversized.status_code == 422
+    assert oversized.json()["code"] in {"RESEARCH_INPUT_INVALID", "RESEARCH_FILE_INVALID"}
+
+    # No new version or succeeded mutation audit was recorded, and v1 stays readable & downloadable.
+    assert world.modules["M07"].repository.snapshot().versions == before_versions
+    assert audit_tuples(world, "M07") == before_audits
+    dl_v1 = client.get(f"{path}/research-artifacts/{v1['artifact']['id']}", headers=auth("analyst"))
+    assert dl_v1.status_code == 200
+    assert hashlib.sha256(dl_v1.content).hexdigest() == v1["report_content_sha256"]
+
+    # Clean recovery creates v2 with diff, audit entry, and idempotent replay.
+    clean_key = "uc06-b-e01-clean"
+    clean = upload(client, path, first, "修訂稿\n配置 7%\n風險中性，補齊來源。", base=v1["id"], key=clean_key)
+    assert clean.status_code == 201, clean.text
+    v2 = clean.json()["versions"][0]
+    assert v2["version_number"] == 2 and v2["reviews"] == []
+    assert clean.json()["comparison"]["before_sha256"] == v1["report_content_sha256"]
+    assert clean.json()["comparison"]["after_sha256"] == v2["report_content_sha256"]
+    assert ("m07.create_report_version", v2["id"], 1, "succeeded") in audit_tuples(world, "M07")
+
+    replay = upload(client, path, first, "修訂稿\n配置 7%\n風險中性，補齊來源。", base=v1["id"], key=clean_key)
+    assert replay.status_code == 201 and replay.headers["idempotency-replayed"] == "true"
+    assert len(world.modules["M07"].repository.snapshot().versions) == 2
+
+
+def test_uc06_b_e02_stale_base_conflict_compare_then_merge_creates_fresh_unreviewed_version(platform):
+    client, world = platform
+    path, _case_id, _cand_id, _ = make_case(client, world)
+    initial = workspace(client, path)
+    first = upload(client, path, initial, "原稿\n配置 5%\n", key="uc06-b-e02-v1")
+    assert first.status_code == 201, first.text
+    v1 = first.json()["versions"][0]
+
+    dl_v1 = client.get(f"{path}/research-artifacts/{v1['artifact']['id']}", headers=auth("analyst"))
+    assert dl_v1.status_code == 200
+
+    # Concurrent update creates v2 and gets a professional approval.
+    second = upload(client, path, first, "他人更新稿\n配置 6%\n", base=v1["id"], key="uc06-b-e02-v2")
+    assert second.status_code == 201, second.text
+    v2 = second.json()["versions"][0]
+    pro_v2 = review(client, path, v2, "approve", key="uc06-b-e02-v2-pro")
+    assert pro_v2.status_code == 201, pro_v2.text
+    v2_reviewed = pro_v2.json()["versions"][0]
+
+    # Stale uploads cannot overwrite v2 or carry over its review.
+    stale_etag = upload(client, path, first, "過時基底稿（舊 ETag）", base=v1["id"], key="uc06-b-e02-stale1")
+    assert stale_etag.status_code == 412 and stale_etag.json()["code"] == "RESEARCH_VERSION_STALE"
+    stale_base = upload(client, path, pro_v2, "過時基底稿（新 ETag）", base=v1["id"], key="uc06-b-e02-stale2")
+    assert stale_base.status_code == 409 and stale_base.json()["code"] == "RESEARCH_BASE_MISMATCH"
+    assert len(world.modules["M07"].repository.snapshot().versions) == 2
+
+    # Compare v1 against latest v2 before uploading merged v3.
+    compared = workspace(client, path, version_id=v2_reviewed["id"], compare_from_asset_id=v1["artifact"]["id"])
+    assert compared.status_code == 200, compared.text
+    assert compared.json()["comparison"]["before_sha256"] == v1["report_content_sha256"]
+    assert compared.json()["comparison"]["after_sha256"] == v2_reviewed["report_content_sha256"]
+
+    merged = upload(client, path, pro_v2, "合併新版\n配置 6%\n補入原編修風險說明。", base=v2_reviewed["id"], key="uc06-b-e02-v3")
+    assert merged.status_code == 201, merged.text
+    versions = merged.json()["versions"]
+    assert [row["version_number"] for row in versions] == [3, 2, 1]
+    assert versions[0]["reviews"] == [] and versions[0]["state"] == "draft"
+    assert len(versions[1]["reviews"]) == 1 and versions[1]["id"] == v2_reviewed["id"]
+    assert ("m07.create_report_version", versions[0]["id"], 1, "succeeded") in audit_tuples(world, "M07")
+
+
+@product_gap("G2", "下載原稿未寫入稽核紀錄且工作區未揭露可下載範圍分類")
+def test_uc06_b_n01_gap_g2_download_records_audit_and_exposes_downloadable_scope(platform):
+    client, world = platform
+    path, _case_id, _cand_id, _ = make_case(client, world)
+    ws = workspace(client, path).json()
+    source_id = ws["source_artifact"]["id"]
+    m06_before = len(audit_tuples(world, "M06"))
+    m07_before = len(audit_tuples(world, "M07"))
+
+    downloaded = client.get(f"{path}/research-artifacts/{source_id}", headers=auth("analyst"))
+    assert downloaded.status_code == 200, downloaded.text
+
+    m06_after = len(audit_tuples(world, "M06"))
+    m07_after = len(audit_tuples(world, "M07"))
+    scope_exposed = bool(ws.get("downloadable_scope") or ws.get("download_scope"))
+    audit_recorded = m06_after > m06_before or m07_after > m07_before
+    require_spec(
+        audit_recorded and scope_exposed,
+        (
+            f"download audit_recorded={audit_recorded} "
+            f"(m06 {m06_before}->{m06_after}, m07 {m07_before}->{m07_after}) "
+            f"scope_exposed={scope_exposed} keys={sorted(ws.keys())}"
+        ),
+    )
+
+
+@product_gap("G3", "僅變更對客訊號方向或風險文字時差異比較仍顯示零變更")
+def test_uc06_b_n01_gap_g3_comparison_surfaces_signal_and_direction_risk_changes(platform):
+    client, world = platform
+    path, _case_id, _cand_id, _ = make_case(client, world)
+    content = "研究內文固定不變。\n維持基本假設。\n"
+    first = upload(client, path, workspace(client, path), content, key="uc06-b-g3-v1")
+    assert first.status_code == 201, first.text
+    v1 = first.json()["versions"][0]
+
+    changed_signal = client.post(
+        f"{path}/research-versions",
+        headers={
+            **auth("analyst"),
+            "If-Match": first.headers["etag"],
+            "Idempotency-Key": "uc06-b-g3-v2",
+        },
+        json={
+            "filename": "signal-only.md",
+            "content": content,
+            "base_version_id": v1["id"],
+            "change_summary": "調整對客方向與風險描述",
+            "signal_text": "由增持調整為減持：下修目標價與毛利率風險",
+        },
+    )
+    assert changed_signal.status_code == 201, changed_signal.text
+    comparison = changed_signal.json()["comparison"]
+    has_signal_diff = bool(
+        comparison["change_count"] > 0 or comparison.get("signal_changed") or comparison.get("signal_diff")
+    )
+    require_spec(
+        has_signal_diff,
+        f"signal-only revision comparison={comparison}",
+    )
+
+
+@product_gap("G4", "共用研究庫上傳未偵測或攔截未去識別之客戶個資")
+def test_uc06_b_e01_gap_g4_shared_upload_blocks_unredacted_customer_pii(platform):
+    client, world = platform
+    path, _case_id, _cand_id, _ = make_case(client, world)
+    pii_draft = "合成研究稿件含未去識別個資：客戶身分證 A123456789，手機 0912-345-678，信箱 member@synthetic.invalid。"
+    uploaded = upload(client, path, workspace(client, path), pii_draft, key="uc06-b-g4-pii")
+    require_spec(
+        uploaded.status_code == 422,
+        f"shared upload with synthetic PII accepted: status={uploaded.status_code}",
+    )
