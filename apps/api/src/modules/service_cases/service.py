@@ -6,6 +6,7 @@ from hashlib import sha256
 import hmac
 import re
 from typing import Any, Callable
+from uuid import UUID
 
 from .annual_review import AnnualReview, AnnualReviewSource, ReviewAvailability, ReviewStep, verified_obligation
 from .domain import (
@@ -195,7 +196,8 @@ class ServiceCaseService:
         idempotency_key: str,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
-        self._authorize_case_create(context)
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(context, "create_service_case", correlation_id, lambda: self._authorize_case_create(context))
         self._body(
             body,
             {"customer_id", "intake_channel", "category", "subject", "description", "original_content_asset_id",
@@ -218,19 +220,17 @@ class ServiceCaseService:
         if not isinstance(description, str) or not 1 <= len(description) <= 12000:
             raise ValidationError("description must be 1 to 12000 characters", field_name="description")
 
-        customer_id = body.get("customer_id")
+        raw_customer_id = body.get("customer_id")
         if context.principal_type == "customer":
-            if customer_id is not None and require_uuid(customer_id, "customer_id") != context.customer_id:
-                raise ForbiddenError("customer cannot open a case for another customer", code="customer_mismatch")
+            requested_customer_id = require_uuid(raw_customer_id, "customer_id") if raw_customer_id is not None else None
             customer_id = context.customer_id
-        elif customer_id is not None:
-            customer_id = require_uuid(customer_id, "customer_id")
+        else:
+            requested_customer_id = None
+            customer_id = require_uuid(raw_customer_id, "customer_id") if raw_customer_id is not None else None
 
         original_content_asset_id = body.get("original_content_asset_id")
         if original_content_asset_id is not None:
             original_content_asset_id = require_uuid(original_content_asset_id, "original_content_asset_id")
-            if not self.object_assets.exists(context.tenant_id, original_content_asset_id):
-                raise ValidationError("original_content_asset_id does not exist", code="evidence_not_found", field_name="original_content_asset_id")
         contract_id = require_uuid(body["contract_id"], "contract_id") if body.get("contract_id") else None
         publication_id = require_uuid(body["publication_id"], "publication_id") if body.get("publication_id") else None
         payment_id = require_uuid(body["payment_id"], "payment_id") if body.get("payment_id") else None
@@ -241,52 +241,57 @@ class ServiceCaseService:
             not isinstance(origin, str) or origin not in ADVISORY_ORIGINS or category not in {"contract", "research_question", "other"}
         ):
             raise ValidationError("service_origin is incompatible with the category", field_name="service_origin")
-        if origin and context.principal_type == "customer" and (origin != "professional_request" or category != "research_question"):
-            raise ForbiddenError("customer may only open their own professional request")
         if contact_consent and origin != "consented_event_followup":
             raise ValidationError("contact consent is only used for event follow-up", field_name="contact_consent_id")
         involves_contract = origin in {"contract_service", "annual_review"} or service_id or (origin == "professional_request" and contract_id)
-        if involves_contract:
-            service = self.service_evidence.contracted_service(
-                context.tenant_id, customer_id, contract_id, self._clock(), service_id,
-            ) if self.service_evidence and customer_id and contract_id else None
-            if not service:
-                raise ConflictError("active service for this customer and contract is required", code="contract_service_unavailable")
-            if origin == "annual_review":
-                # The public intake has no authoritative obligation/cycle. Keep
-                # UX4's unclassified manual control only in isolated fake setups.
-                if context.principal_type != "staff":
-                    raise ForbiddenError("manual intake requires a staff principal")
-                if (self.annual_review_source is not None or not self._synthetic
-                        or not getattr(self.service_evidence, "is_fake", False)):
-                    raise ConflictError("use the contract obligation intake", code="annual_obligation_required")
-                service_id = service.contract_service_id
-        if origin == "consented_event_followup" and (
-            self.service_evidence is None or not customer_id or not contact_consent or not original_content_asset_id
-            or not self.service_evidence.contact_consent(context.tenant_id, customer_id, contact_consent)
-        ):
-            raise ConflictError("verified current contact consent and event evidence are required", code="service_contact_consent_required")
-
-        correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
+        def authorize(_state: StoreState) -> None:
+            if context.principal_type == "customer" and requested_customer_id is not None and requested_customer_id != context.customer_id:
+                raise ForbiddenError("customer cannot open a case for another customer", code="customer_mismatch")
+            if origin and context.principal_type == "customer" and (origin != "professional_request" or category != "research_question"):
+                raise ForbiddenError("customer may only open their own professional request")
+            if involves_contract and origin == "annual_review" and context.principal_type != "staff":
+                raise ForbiddenError("manual intake requires a staff principal")
+
         def mutate(state: StoreState) -> _Outcome:
+            if original_content_asset_id is not None and not self.object_assets.exists(context.tenant_id, original_content_asset_id):
+                raise ValidationError("original_content_asset_id does not exist", code="evidence_not_found", field_name="original_content_asset_id")
+            effective_service_id = service_id
+            if involves_contract:
+                service = self.service_evidence.contracted_service(
+                    context.tenant_id, customer_id, contract_id, self._clock(), service_id,
+                ) if self.service_evidence and customer_id and contract_id else None
+                if not service:
+                    raise ConflictError("active service for this customer and contract is required", code="contract_service_unavailable")
+                if origin == "annual_review":
+                    # The public intake has no authoritative obligation/cycle. Keep
+                    # UX4's unclassified manual control only in isolated fake setups.
+                    if (self.annual_review_source is not None or not self._synthetic
+                            or not getattr(self.service_evidence, "is_fake", False)):
+                        raise ConflictError("use the contract obligation intake", code="annual_obligation_required")
+                    effective_service_id = service.contract_service_id
+            if origin == "consented_event_followup" and (
+                self.service_evidence is None or not customer_id or not contact_consent or not original_content_asset_id
+                or not self.service_evidence.contact_consent(context.tenant_id, customer_id, contact_consent)
+            ):
+                raise ConflictError("verified current contact consent and event evidence are required", code="service_contact_consent_required")
             if origin == "annual_review":
                 for (tenant, _), existing in state.cases.items():
                     if (tenant == context.tenant_id and existing.service_origin == origin
                             and existing.contract_id == contract_id and existing.customer_id == customer_id
-                            and existing.contract_service_id in {None, service_id}):
+                            and existing.contract_service_id in {None, effective_service_id}):
                         return self._case_outcome(existing, context, 200, state)
             case = self._open_case(
                 state, context, now, correlation_id, idempotency_key, customer_id=customer_id,
                 intake_channel=intake_channel, category=category, subject=subject, description=description,
                 priority=priority, contract_id=contract_id, publication_id=publication_id, payment_id=payment_id,
                 original_content_asset_id=original_content_asset_id, origin=origin, contact_consent=contact_consent,
-                service_id=service_id,
+                service_id=effective_service_id,
             )
             return self._case_outcome(case, context, 201, state)
 
-        return self._run_command(context, "create_service_case", idempotency_key, body, correlation_id, mutate)
+        return self._run_command(context, "create_service_case", idempotency_key, body, correlation_id, mutate, authorize=authorize)
 
     def _open_case(
         self, state: StoreState, context: ActorContext, now: datetime, correlation_id: str, idempotency_key: str,
@@ -344,8 +349,8 @@ class ServiceCaseService:
         idempotency_key: str, correlation_id: str | None = None,
     ) -> ServiceResponse:
         """Internal M02 event, also accepted when relayed unchanged by M10."""
-        if context.principal_type != "service" or "annual_review:ingest" not in context.scopes:
-            raise ForbiddenError("annual review ingestion requires a scoped service principal")
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(context, "receive_annual_review_due", correlation_id, lambda: self._authorize_annual_review_ingest(context))
         names = {"event_id", "contract_id", "obligation_id", "cycle_id", "due_at"}
         self._body(body, names, names)
         event_id = require_uuid(body["event_id"], "event_id")
@@ -357,7 +362,7 @@ class ServiceCaseService:
         if type(expected_version) is not int or expected_version < 1:
             raise ValidationError("invalid annual obligation version")
         request = {**body, "source_version": expected_version}
-        correlation_id = self._correlation(correlation_id)
+        target: list[tuple[str, str | None]] = [("service_case", None)]
 
         def mutate(state: StoreState) -> _Outcome:
             now = self._clock()
@@ -365,6 +370,8 @@ class ServiceCaseService:
             seen = state.inbox.get(inbox_key)
             digest = canonical_hash(request)
             case_id = state.annual_review_cases.get(key)
+            if case_id is not None:
+                target[0] = ("service_case", case_id)
             result_code = "existing" if case_id else "opened"
             if seen:
                 if seen.payload_sha256 != digest or not case_id:
@@ -397,6 +404,7 @@ class ServiceCaseService:
                         origin="annual_review", annual_review=AnnualReview(fact, event_id),
                     )
                     state.annual_review_cases[key] = opened.id
+                    target[0] = ("service_case", opened.id)
                 state.inbox[inbox_key] = InboxReceipt(
                     context.tenant_id, "M13", "M02", event_id, "contract.annual_review_due", digest,
                     fact.obligation_id, fact.version, "applied", result_code, now,
@@ -410,7 +418,10 @@ class ServiceCaseService:
                      "version": case.version}
             return _Outcome(value, 200 if case_id else 201, "service_case", case.id, case.version)
 
-        return self._run_command(context, "receive_annual_review_due", idempotency_key, request, correlation_id, mutate)
+        return self._run_command(
+            context, "receive_annual_review_due", idempotency_key, request, correlation_id, mutate,
+            rejection_target=lambda: target[0],
+        )
 
     def get_annual_review(
         self, context: ActorContext, case_id: str, *, correlation_id: str | None = None,
@@ -433,8 +444,13 @@ class ServiceCaseService:
         idempotency_key: str, correlation_id: str | None = None,
     ) -> ServiceResponse:
         """Record a slot or a verified unanswered invitation, never a completion."""
-        self._authorize_case_staff_principal(context)
-        self._authorize_staff(context, _SERVICE_STAFF)
+        correlation_id = self._correlation(correlation_id)
+
+        def check_access() -> None:
+            self._authorize_case_staff_principal(context)
+            self._authorize_staff(context, _SERVICE_STAFF)
+
+        self._check_access(context, "update_annual_review", correlation_id, check_access, aggregate_id=self._safe_uuid(case_id))
         case_id = require_uuid(case_id, "case_id")
         self._body(body, {"action", "appointment_at", "reason", "notice_id"}, {"action"})
         action = body["action"]
@@ -451,7 +467,6 @@ class ServiceCaseService:
             raise PreconditionRequiredError("If-Match is required")
         if type(expected_version) is not int or expected_version < 1:
             raise ValidationError("invalid case version")
-        correlation_id = self._correlation(correlation_id)
 
         def mutate(state: StoreState) -> _Outcome:
             case = self._stored_case(state, context.tenant_id, case_id)
@@ -490,7 +505,7 @@ class ServiceCaseService:
             return _Outcome(review.to_api(case), 200, "service_case", case.id, case.version)
 
         request = {"case_id": case_id, "version": expected_version, **body}
-        return self._run_command(context, "update_annual_review", idempotency_key, request, correlation_id, mutate)
+        return self._run_command(context, "update_annual_review", idempotency_key, request, correlation_id, mutate, aggregate_id=case_id)
 
     def _verify_current_review(self, review: AnnualReview, now: datetime) -> None:
         fact = verified_obligation(self.annual_review_source, self.service_evidence, review.original.key, now)
@@ -785,7 +800,7 @@ class ServiceCaseService:
             case_id = require_uuid(case_id, "case_id")
             return self.repository.atomic(query, scope=Scope(context.tenant_id))
         except DomainError as exc:
-            self._audit_failure(context, "get_service_costs", correlation_id, exc.code)
+            self._record_rejection(context, "get_service_costs", correlation_id, exc.code, aggregate_id=None)
             raise
 
     def list_service_fulfillments(
@@ -812,7 +827,12 @@ class ServiceCaseService:
         self, context: ActorContext, case_id: str, body: dict[str, Any], *, expected_version: int | None,
         idempotency_key: str, correlation_id: str | None = None,
     ) -> ServiceResponse:
-        self._authorize_case_staff_principal(context)
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "record_service_fulfillment", correlation_id,
+            lambda: self._authorize_case_staff_principal(context),
+            aggregate_id=self._safe_uuid(case_id),
+        )
         case_id = require_uuid(case_id, "case_id")
         required = {"occurred_at", "minutes_spent", "outcome", "outcome_summary"}
         self._body(body, required | {"publication_id", "contract_service_id"}, required)
@@ -831,11 +851,10 @@ class ServiceCaseService:
             raise ValidationError("actual work cannot be recorded in the future", field_name="occurred_at")
         publication_id = require_uuid(body["publication_id"], "publication_id") if body.get("publication_id") else None
         service_id = require_uuid(body["contract_service_id"], "contract_service_id") if body.get("contract_service_id") else None
-        correlation_id = self._correlation(correlation_id)
 
         def authorize(state: StoreState) -> None:
-            case = self._stored_case(state, context.tenant_id, case_id)
-            if not self._can_record_fulfillment(context, case):
+            case = self._case_visible_to_staff(state, context, case_id)
+            if case is None or not self._can_record_fulfillment(context, case):
                 raise ForbiddenError("actor cannot record advisory work for this case", code="case_fulfillment_not_authorized")
 
         def mutate(state: StoreState) -> _Outcome:
@@ -892,7 +911,7 @@ class ServiceCaseService:
             return _Outcome(record.to_api(), 201, "service_fulfillment", record.id, record.version)
 
         return self._run_command(context, "record_service_fulfillment", idempotency_key,
-                                 {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize)
+                                 {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize, aggregate_id=case_id)
 
     @staticmethod
     def _review_ready(case: ServiceCase) -> bool:
@@ -919,6 +938,12 @@ class ServiceCaseService:
         idempotency_key: str,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "add_case_interaction", correlation_id,
+            lambda: self._authorize_case_actor_principal(context, _SERVICE_AGENT),
+            aggregate_id=self._safe_uuid(case_id),
+        )
         case_id = require_uuid(case_id, "case_id")
         self._body(
             body,
@@ -932,8 +957,6 @@ class ServiceCaseService:
         direction = body["direction"]
         if direction not in INTERACTION_DIRECTIONS:
             raise ValidationError("direction is not supported", field_name="direction")
-        if context.principal_type == "customer" and direction != "inbound":
-            raise ForbiddenError("a customer may only record inbound interactions", code="customer_direction_forbidden")
         external_message_id = body.get("external_message_id")
         if external_message_id is not None and (
             context.principal_type != "staff" or direction != "inbound"
@@ -960,8 +983,11 @@ class ServiceCaseService:
             consent_ref = require_uuid(consent_ref, "recording_consent_evidence_id")
             if not self.object_assets.exists(context.tenant_id, consent_ref):
                 raise ValidationError("recording_consent_evidence_id does not exist", code="evidence_not_found", field_name="recording_consent_evidence_id")
-        correlation_id = self._correlation(correlation_id)
         now = self._clock()
+
+        def authorize(_state: StoreState) -> None:
+            if context.principal_type == "customer" and direction != "inbound":
+                raise ForbiddenError("a customer may only record inbound interactions", code="customer_direction_forbidden")
 
         def mutate(state: StoreState) -> _Outcome:
             case = self._stored_case(state, context.tenant_id, case_id)
@@ -989,7 +1015,10 @@ class ServiceCaseService:
                 interaction.to_api(self._interaction_actions(context)), 201, "case_interaction", interaction.id, interaction.version,
             )
 
-        return self._run_command(context, "add_case_interaction", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(
+            context, "add_case_interaction", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate,
+            authorize=authorize, aggregate_id=case_id,
+        )
 
     def assign_service_case(
         self,
@@ -1001,8 +1030,13 @@ class ServiceCaseService:
         idempotency_key: str,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "assign_service_case", correlation_id,
+            lambda: self._authorize_staff(context, _SERVICE_SUPERVISOR),
+            aggregate_id=self._safe_uuid(case_id),
+        )
         case_id = require_uuid(case_id, "case_id")
-        self._authorize_staff(context, _SERVICE_SUPERVISOR)
         self._body(body, {"assignee_id", "reason_code", "effective_at"}, {"assignee_id", "reason_code"})
         assignee_id = require_uuid(body["assignee_id"], "assignee_id")
         reason_code = body["reason_code"]
@@ -1010,7 +1044,6 @@ class ServiceCaseService:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         if body.get("effective_at") is not None:
             self._parse_time(body["effective_at"], "effective_at")
-        correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
@@ -1030,7 +1063,7 @@ class ServiceCaseService:
             case.updated_at = now
             return self._case_outcome(case, context, 200, state)
 
-        return self._run_command(context, "assign_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "assign_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, aggregate_id=case_id)
 
     def escalate_service_case(
         self,
@@ -1042,8 +1075,13 @@ class ServiceCaseService:
         idempotency_key: str,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "escalate_service_case", correlation_id,
+            lambda: self._authorize_staff(context, _SERVICE_AGENT),
+            aggregate_id=self._safe_uuid(case_id),
+        )
         case_id = require_uuid(case_id, "case_id")
-        self._authorize_staff(context, _SERVICE_AGENT)
         self._body(body, {"target_queue", "reason_code", "due_at", "minimum_necessary_context_asset_id", "target_actor_id"},
                    {"target_queue", "reason_code", "due_at", "minimum_necessary_context_asset_id"})
         target_actor_id = require_uuid(body["target_actor_id"], "target_actor_id") if body.get("target_actor_id") else None
@@ -1057,7 +1095,6 @@ class ServiceCaseService:
         context_asset_id = require_uuid(body["minimum_necessary_context_asset_id"], "minimum_necessary_context_asset_id")
         if not self.object_assets.exists(context.tenant_id, context_asset_id):
             raise ValidationError("minimum_necessary_context_asset_id does not exist", code="evidence_not_found", field_name="minimum_necessary_context_asset_id")
-        correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
@@ -1103,7 +1140,7 @@ class ServiceCaseService:
             )
             return self._case_outcome(case, context, 200, state)
 
-        return self._run_command(context, "escalate_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "escalate_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, aggregate_id=case_id)
 
     def draft_service_response(
         self,
@@ -1115,8 +1152,13 @@ class ServiceCaseService:
         idempotency_key: str,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "draft_service_response", correlation_id,
+            lambda: self._authorize_staff(context, _SERVICE_AGENT),
+            aggregate_id=self._safe_uuid(case_id),
+        )
         case_id = require_uuid(case_id, "case_id")
-        self._authorize_staff(context, _SERVICE_AGENT)
         self._body(body, {"knowledge_version", "approved_source_refs", "intent", "requested_tone", "model_policy_version"},
                    {"knowledge_version", "approved_source_refs", "intent", "requested_tone", "model_policy_version"})
         knowledge_version = body["knowledge_version"]
@@ -1137,7 +1179,6 @@ class ServiceCaseService:
         model_policy_version = body["model_policy_version"]
         if not isinstance(model_policy_version, str) or not 1 <= len(model_policy_version) <= 80:
             raise ValidationError("model_policy_version must be 1 to 80 characters", field_name="model_policy_version")
-        correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
@@ -1184,7 +1225,7 @@ class ServiceCaseService:
             state.response_drafts[(context.tenant_id, draft_id)] = draft
             return _Outcome(draft.to_api(self._draft_actions(draft, context)), 202, "response_draft", draft.id, draft.version)
 
-        return self._run_command(context, "draft_service_response", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "draft_service_response", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, aggregate_id=case_id)
 
     def resolve_service_case(
         self,
@@ -1196,8 +1237,13 @@ class ServiceCaseService:
         idempotency_key: str,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "resolve_service_case", correlation_id,
+            lambda: self._authorize_case_staff_principal(context),
+            aggregate_id=self._safe_uuid(case_id),
+        )
         case_id = require_uuid(case_id, "case_id")
-        self._authorize_case_staff_principal(context)
         self._body(body, {"resolution_code", "resolution_summary", "customer_notice_evidence_id", "linked_refund_id", "follow_up_due_at"},
                    {"resolution_code", "resolution_summary", "customer_notice_evidence_id"})
         resolution_code = body["resolution_code"]
@@ -1208,12 +1254,11 @@ class ServiceCaseService:
         notice_evidence_id = require_uuid(body["customer_notice_evidence_id"], "customer_notice_evidence_id")
         linked_refund_id = require_uuid(body["linked_refund_id"], "linked_refund_id") if body.get("linked_refund_id") else None
         follow_up_due_at = self._parse_time(body["follow_up_due_at"], "follow_up_due_at") if body.get("follow_up_due_at") else None
-        correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
         def authorize(state: StoreState) -> None:
-            case = self._stored_case(state, context.tenant_id, case_id)
-            if not self._can_resolve_case(context, case):
+            case = self._case_visible_to_staff(state, context, case_id)
+            if case is None or not self._can_resolve_case(context, case):
                 raise ForbiddenError("case requires its assigned specialist or authorized service agent", code="case_resolution_not_authorized")
             if expected_version is None:
                 raise PreconditionRequiredError("If-Match is required")
@@ -1282,7 +1327,7 @@ class ServiceCaseService:
             )
             return self._case_outcome(case, context, 200, state)
 
-        return self._run_command(context, "resolve_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize)
+        return self._run_command(context, "resolve_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize, aggregate_id=case_id)
 
     def reopen_service_case(
         self,
@@ -1294,6 +1339,12 @@ class ServiceCaseService:
         idempotency_key: str,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "reopen_service_case", correlation_id,
+            lambda: self._authorize_case_actor_principal(context, _SERVICE_AGENT),
+            aggregate_id=self._safe_uuid(case_id),
+        )
         case_id = require_uuid(case_id, "case_id")
         self._body(body, {"reason_code", "note", "evidence_asset_ids"}, {"reason_code"})
         reason_code = body["reason_code"]
@@ -1306,7 +1357,6 @@ class ServiceCaseService:
         if not isinstance(evidence_ids, list) or len(evidence_ids) > 30:
             raise ValidationError("evidence_asset_ids must contain at most 30 items", field_name="evidence_asset_ids")
         evidence_ids = [require_uuid(value, "evidence_asset_ids") for value in evidence_ids]
-        correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
         def authorize(state: StoreState) -> None:
@@ -1335,7 +1385,7 @@ class ServiceCaseService:
             case.round_id = sla_event_id
             return self._case_outcome(case, context, 200, state)
 
-        return self._run_command(context, "reopen_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize)
+        return self._run_command(context, "reopen_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize, aggregate_id=case_id)
 
     # ---- response draft / dispatch commands ------------------------------
 
@@ -1362,8 +1412,13 @@ class ServiceCaseService:
         idempotency_key: str,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "approve_service_response_draft", correlation_id,
+            lambda: self._authorize_staff(context, _APPROVERS),
+            aggregate_type="response_draft", aggregate_id=self._safe_uuid(draft_id),
+        )
         draft_id = require_uuid(draft_id, "draft_id")
-        self._authorize_staff(context, _APPROVERS)
         self._body(
             body,
             {"draft_content_sha256", "decision", "approval_mode", "template_version", "policy_version", "reason_code", "publication_reference_ids", "valid_until"},
@@ -1392,13 +1447,14 @@ class ServiceCaseService:
             raise ValidationError("publication_reference_ids must contain at most 20 items", field_name="publication_reference_ids")
         references = [require_uuid(value, "publication_reference_ids") for value in references]
         valid_until = self._parse_time(body["valid_until"], "valid_until")
-        correlation_id = self._correlation(correlation_id)
         now = self._clock()
         if valid_until <= now:
             raise ValidationError("valid_until must be in the future", field_name="valid_until")
+        target: list[tuple[str, str | None]] = [("response_draft", draft_id)]
 
         def mutate(state: StoreState) -> _Outcome:
             draft = self._stored_draft(state, context.tenant_id, draft_id)
+            target[0] = ("service_case", draft.case_id)
             self._cas(draft.version, expected_version)
             if decision == "approve" and draft.status != "drafted":
                 raise ConflictError("only a drafted response can be approved for sending", code="draft_not_ready")
@@ -1439,7 +1495,10 @@ class ServiceCaseService:
             draft.updated_at = now
             return _Outcome(approval.to_api([]), 201, "response_approval", approval.id, approval.version)
 
-        return self._run_command(context, "approve_service_response_draft", idempotency_key, {"draft_id": draft_id, **body}, correlation_id, mutate)
+        return self._run_command(
+            context, "approve_service_response_draft", idempotency_key, {"draft_id": draft_id, **body}, correlation_id, mutate,
+            rejection_target=lambda: target[0],
+        )
 
     def send_service_response(
         self,
@@ -1451,8 +1510,13 @@ class ServiceCaseService:
         idempotency_key: str,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
+        correlation_id = self._correlation(correlation_id)
+        self._check_access(
+            context, "send_service_response", correlation_id,
+            lambda: self._authorize_staff(context, _RESPONSE_SENDERS),
+            aggregate_id=self._safe_uuid(case_id),
+        )
         case_id = require_uuid(case_id, "case_id")
-        self._authorize_staff(context, _RESPONSE_SENDERS)
         self._body(
             body,
             {"draft_id", "draft_content_sha256", "channel_binding_id", "channel", "approval_mode", "approval_id",
@@ -1480,7 +1544,6 @@ class ServiceCaseService:
             raise ValidationError("publication_reference_ids must contain at most 20 items", field_name="publication_reference_ids")
         references = [require_uuid(value, "publication_reference_ids") for value in references]
         valid_until = self._parse_time(body["valid_until"], "valid_until")
-        correlation_id = self._correlation(correlation_id)
         now = self._clock()
         if valid_until <= now:
             raise ValidationError("valid_until must be in the future", field_name="valid_until")
@@ -1542,7 +1605,7 @@ class ServiceCaseService:
             )
             return _Outcome(dispatch.to_api(self._dispatch_actions(dispatch, context)), 202, "service_response", dispatch.id, dispatch.version)
 
-        return self._run_command(context, "send_service_response", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "send_service_response", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, aggregate_id=case_id)
 
     def get_service_response(self, context: ActorContext, response_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         response_id = require_uuid(response_id, "response_id")
@@ -1676,7 +1739,11 @@ class ServiceCaseService:
         request: dict[str, Any],
         correlation_id: str,
         mutate: Callable[[StoreState], _Outcome],
-        *, authorize: Callable[[StoreState], None] | None = None,
+        *,
+        authorize: Callable[[StoreState], None] | None = None,
+        aggregate_type: str = "service_case",
+        aggregate_id: str | None = None,
+        rejection_target: Callable[[], tuple[str, str | None]] | None = None,
     ) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
@@ -1706,7 +1773,11 @@ class ServiceCaseService:
         try:
             outcome, replayed = self.repository.atomic(transaction, scope=Scope(context.tenant_id))
         except DomainError as exc:
-            self._audit_failure(context, operation, correlation_id, exc.code)
+            target_type, target_id = rejection_target() if rejection_target is not None else (aggregate_type, aggregate_id)
+            self._record_rejection(
+                context, operation, correlation_id, exc.code,
+                aggregate_type=target_type, aggregate_id=target_id,
+            )
             raise
         if outcome.error:
             raise outcome.error
@@ -1760,6 +1831,15 @@ class ServiceCaseService:
         if self._authorized(context, _SERVICE_AGENT):
             return
         raise ForbiddenError("actor cannot create service cases")
+
+    def _authorize_case_actor_principal(self, context: ActorContext, staff_roles: set[str]) -> None:
+        if context.principal_type == "customer" or self._authorized(context, staff_roles):
+            return
+        raise ForbiddenError("actor cannot access this case")
+
+    def _authorize_annual_review_ingest(self, context: ActorContext) -> None:
+        if context.principal_type != "service" or "annual_review:ingest" not in context.scopes:
+            raise ForbiddenError("annual review ingestion requires a scoped service principal")
 
     def _authorize_case_actor(self, context: ActorContext, case: ServiceCase, staff_roles: set[str]) -> None:
         if context.principal_type == "customer":
@@ -1862,6 +1942,17 @@ class ServiceCaseService:
         return context.principal_type == "staff" and (
             self._authorized(context, _SERVICE_STAFF) or self._is_assigned_specialist(context, case)
         )
+
+    def _case_visible_to_staff(self, state: StoreState, context: ActorContext, case_id: str) -> ServiceCase | None:
+        """Only service staff, who read every case, may learn that an id is missing.
+
+        Specialists get None for a missing case and for one they cannot read,
+        so the caller's refusal is the same for both.
+        """
+        if self._authorized(context, _SERVICE_STAFF):
+            return self._stored_case(state, context.tenant_id, case_id)
+        case = state.cases.get((context.tenant_id, case_id))
+        return case if case and self._can_read_case_as_staff(context, case) else None
 
     def _can_resolve_case(self, context: ActorContext, case: ServiceCase) -> bool:
         if context.principal_type != "staff":
@@ -2095,10 +2186,19 @@ class ServiceCaseService:
                 return candidate
 
     @staticmethod
+    def _safe_uuid(value: str | None) -> str | None:
+        if not value:
+            return None
+        try:
+            return str(UUID(str(value)))
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+    @staticmethod
     def _stored_case(state: StoreState, tenant_id: str, case_id: str) -> ServiceCase:
         case = state.cases.get((tenant_id, case_id))
         if not case:
-            raise NotFoundError("service case was not found")
+            raise NotFoundError("resource was not found")
         return case
 
     @staticmethod
@@ -2219,10 +2319,41 @@ class ServiceCaseService:
             )
         )
 
-    def _audit_failure(self, context: ActorContext, action: str, correlation_id: str | None, reason_code: str, aggregate_id: str | None = None) -> None:
+    def _check_access(
+        self,
+        context: ActorContext,
+        operation: str,
+        correlation_id: str,
+        check: Callable[[], None],
+        *,
+        aggregate_type: str = "service_case",
+        aggregate_id: str | None = None,
+    ) -> None:
+        try:
+            check()
+        except DomainError as exc:
+            self._record_rejection(
+                context, operation, correlation_id, exc.code,
+                aggregate_type=aggregate_type, aggregate_id=aggregate_id,
+            )
+            raise
+
+    def _record_rejection(
+        self,
+        context: ActorContext,
+        action: str,
+        correlation_id: str | None,
+        reason_code: str,
+        *,
+        aggregate_type: str = "service_case",
+        aggregate_id: str | None = None,
+    ) -> None:
         correlation = self._correlation(correlation_id)
 
         def record(state: StoreState) -> None:
-            self._audit(state, context, action, "security" if aggregate_id is None else "service_case", aggregate_id, None, correlation, "rejected", reason_code)
+            self._audit(
+                state, context, action, aggregate_type, aggregate_id,
+                None, correlation, "rejected", reason_code,
+            )
 
         self.repository.atomic(record, scope=Scope(context.tenant_id))
