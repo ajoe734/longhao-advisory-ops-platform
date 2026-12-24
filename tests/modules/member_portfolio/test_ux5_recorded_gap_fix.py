@@ -5,6 +5,7 @@ of G5 among the seven recorded gaps and the results before and after are in ux5-
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 from time import sleep
 from types import SimpleNamespace
@@ -132,6 +133,15 @@ def test_an_expired_source_is_withheld_when_the_service_is_suspended(expired):
     ok(p.post("contract-supervisor", f"/entitlements/{entitlement['id']}/suspension", {
         "reason_code": "synthetic_check", "evidence_ref": p.seeder.asset("synthetic suspension").asset_id,
     }, version=entitlement["version"]))
+    view = p.view()
+    assert (view["status"], *evidence(view)) == ("service_inactive", None, [])
+
+
+def test_an_expired_source_is_withheld_when_the_service_period_ended_too(expired, monkeypatch):
+    """The entitlement read a moment ago has itself run out: that is not merely an expired source."""
+    p, read = expired.p, SyntheticMemberEligibility.contract
+    monkeypatch.setattr(SyntheticMemberEligibility, "contract",
+                        lambda self, *args: replace(read(self, *args), valid_until=utc_now()))
     view = p.view()
     assert (view["status"], *evidence(view)) == ("service_inactive", None, [])
 
