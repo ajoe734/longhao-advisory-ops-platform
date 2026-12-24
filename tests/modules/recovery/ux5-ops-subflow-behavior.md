@@ -8,12 +8,13 @@
 - G18：用較早的備份還原後，備份之後已送出的交付會再送一次。
 - G6：執行圍堵的人可以自己驗證修復，事件隨即顯示完成。
 
-本卡只新增測試與本文，未改產品程式、契約或 CI。開工時 `tests/modules/recovery` 沒有同等的十五案對照。既有測試驗的是元件邊界，本卡沿用其設施，不重寫。
+本卡新增測試與本文，並把測試檔登錄到 PostgreSQL 16 的 CI 清單，未改產品程式或契約。開工時 `tests/modules/recovery` 沒有同等的十五案對照。既有測試驗的是元件邊界，本卡沿用其設施，不重寫。
 
 ## 版本與執行結果
 
-- 分支 `claude2/ux5-ops-dev-25`，基底 `origin/dev@e90f23f6`，已含 `e473ef72d41cdaac74a100a8aac4aa52005e5c7e`。
-- 測試實跑版 `6582283a299782c6d4df8e10c5ac581cb006a377`，其後只提交本文。候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`。
+- 分支 `claude2/ux5-ops-dev-25`，已正常合併 `origin/dev@274c02c4d09fea657f6d9ec00fad07b272385f8f`，含 `e473ef72d41cdaac74a100a8aac4aa52005e5c7e` 與 PR #494 的 `9f242240df8eeb9b8d04905d643dabf1c0956235`。
+- 測試實跑版 `ca809e942bc9bb0c875bbb10c04117af43b0fa72`，其後只提交本文。候選完整 SHA 記於 [PR #496](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/496) head 與 handoff 的 `candidate_sha`。
+- 前一候選 `3fda665292e311d3f0183fa38ba6114b0cbe7517` 的 `ux5-uat` 失敗，原因見下方「CI 登錄」。其結果不沿用。
 - 環境為本 VM，Python 3.12.3、pytest 9.2.0、`pgserver` 內附的 PostgreSQL 16.2。全用合成資料。資料庫只在臨時目錄以 Unix socket 開啟，用完刪除。未啟動產品伺服器、瀏覽器或 Compose。
 
 ```bash
@@ -24,6 +25,8 @@ python3 -m pytest -q -rs -p no:cacheprovider tests/modules/recovery/test_ux5_ops
 python3 -m pytest -q -rs -p no:cacheprovider tests/modules/recovery
 # Q：既有 v4 恢復案例
 python3 -m pytest -q -rs -p no:cacheprovider qa/test_ux_v4_recovery.py
+# P：PostgreSQL 16 清單盤點
+python3 -m pytest -q -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py::test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests
 # G：缺口重現，由本文末段取出，不屬於版本庫測試
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' tests/modules/recovery/ux5-ops-subflow-behavior.md > /tmp/ux5_ops_gaps.py
 PYTHONPATH=$PYTHONPATH:tests/modules/recovery python3 -m pytest -q --tb=short -p no:cacheprovider --rootdir=. /tmp/ux5_ops_gaps.py
@@ -31,15 +34,30 @@ PYTHONPATH=$PYTHONPATH:tests/modules/recovery python3 -m pytest -q --tb=short -p
 
 | 命令 | 退出碼 | 通過 | 失敗 | 略過 | 說明 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| 基底 R | 0 | 739 | 0 | 18 | 未加本卡案例 |
+| 基底 R | 0 | 739 | 0 | 18 | 未加本卡案例，在原基底 `e90f23f6` 執行。合併的 `274c02c4` 未改 `tests/modules/recovery`、`apps/api`、`scripts` 或 `qa` |
 | T | 0 | 16 | 0 | 0 | 十五個函式，G-E02 分已接受與逾時兩例 |
 | R | 0 | 755 | 0 | 18 | 含 T 的 16 例，略過項與基底相同 |
-| Q | 0 | 16 | 0 | 0 | 在前一提交 `7cf9f985` 執行，其後只改 C-E01 一處測試 |
+| Q | 0 | 16 | 0 | 0 | 無 |
+| P | 0 | 1 | 0 | 0 | 補登前退出 1，見下節 |
 | G | 1 | 0 | 18 | 0 | G1 至 G18，全部在規格斷言處失敗 |
 
 略過的 18 項是既有的 hosted 限定 PostgreSQL 案例，**本機未驗**。本卡新增案例沒有 `skip` 或 `xfail`。
 
-另在測試行程內替換產品函式，做了 13 種破壞，對應案例全部轉為失敗：未知退款未查原筆就重送、略過版本比對、略過異人核准、範圍未明仍可核准、通知未達仍算完成、更正不需新版本、略過本人驗證、副本未確認就可回覆、退出只列最後一版、條款不足仍可核准、停止付款當作退出證明、略過備份雜湊、未知交付直接重送。C-N01 與 G-N01 沒有做破壞測試。產品檔案沒有修改。
+補登前的版本 `6582283a` 另在測試行程內替換產品函式，做了 13 種破壞，對應案例全部轉為失敗：未知退款未查原筆就重送、略過版本比對、略過異人核准、範圍未明仍可核准、通知未達仍算完成、更正不需新版本、略過本人驗證、副本未確認就可回覆、退出只列最後一版、條款不足仍可核准、停止付款當作退出證明、略過備份雜湊、未知交付直接重送。C-N01 與 G-N01 沒有做破壞測試。產品檔案沒有修改。
+
+### CI 登錄
+
+G-E02 會啟動 PostgreSQL，因此本卡測試檔必須列入 `pg16-module-storage` 的 `TARGETS`。[ci.yml](../../../.github/workflows/ci.yml) 只新增這一行，55 檔變 56 檔。[UX5 UAT 說明](../../e2e/ux5_uat/README.md) 的盤點同步更新。
+
+| 檢查 | 補登前 | 補登後 `ca809e94` |
+| --- | --- | --- |
+| P（本機） | 合併 dev 後失敗，`unregistered` 只列本卡測試檔，`stale` 為空 | 通過 |
+| hosted `database-runtime-and-isolation` | 未執行本卡檔案 | 本卡檔案 16 例全過，含 G-E02 的已接受與逾時兩例，0 略過。全部 56 檔共 1486 例，0 失敗、0 略過 |
+| hosted `ux5-uat` 的離線套件 | 前一候選 1 失敗、1170 通過。未登錄三檔，除本卡外的兩檔已由 PR #494 補登 | 1171 通過 |
+
+hosted 結果來自 [run 51498082327](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51498082327)，服務庫與 initdb 叢集都是 PostgreSQL 16.16。JUnit 在 artifact `pg16-module-storage-51498082327-1`，保留 14 天。這是實跑版的結果，最終候選的 CI 另由候選流程記錄。
+
+本機 `tests/e2e/ux5_uat` 全套為 1167 通過、4 失敗，都因子行程找不到 pytest。把虛擬環境加入 PATH 後，其中 3 例通過。剩下的 `test_checkout_and_pair_across_tool_product_and_mixed_commits` 以符號連結呼叫 `python3`，本機虛擬環境無法支援，該例在上述 hosted 工作通過。
 
 ## 十五案對照
 
