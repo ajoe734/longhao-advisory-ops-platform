@@ -9,7 +9,11 @@ observation periods are explicitly synthetic.
 
 A ``product_gap`` test states what UC-21-H requires and fails today. Only
 ``SpecGap`` counts as a recorded gap, so broken fixtures or unexpected passes
-fail the suite. Existing assertions already proven in qa/test_ux_v4_analytics.py
+fail the suite. Each one holds a single requirement and checks values, not just
+names. Where UC-21-H fixes no field name, the test uses a provisional one that
+ux5-analytics-subflow-behavior.md lists; rename it here once the contract is
+approved. Gaps with no request contract to call are recorded only in that file.
+Existing assertions already proven in qa/test_ux_v4_analytics.py
 and tests/modules/analytics/ are cited in ux5-analytics-subflow-behavior.md
 rather than duplicated here.
 """
@@ -21,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -39,8 +44,10 @@ from modules.analytics.service import AnalyticsService
 from modules.crm.synthetic_sources import SyntheticSourceInputs
 from modules.finance_control.domain import canonical_hash
 from modules.subscriptions.service import PLANS
-from qa.test_ux_v4_analytics import PATH, QUERY, auth, index, read
+from qa.test_ux_v4_analytics import PATH, QUERY, auth, index, live_period, read, response_contract
 from qa.test_ux_v4_crm import actor_for, case_path, generate
+from tests.modules.service_cases.test_ux5_crm_annual_lifecycle import diagnostic  # noqa: F401
+from tests.modules.service_cases.test_ux5_service_subflow_behavior import annual  # noqa: F401
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -328,6 +335,44 @@ def _seed_three_chain_postings(s: Seeder, world, posted_at: datetime, *, include
     return services, payment_payloads, refund_payload
 
 
+def _service_with_synthetic_costs(runtime, world, services, period: dict, posted_at: datetime, version: str):
+    """AnalyticsService reading one complete synthetic cost statement (900.01 TWD) through the explicit port."""
+    weights = tuple((chain, 1) for chain in CHAINS)
+    costs = tuple(
+        CostInput(
+            kind,
+            posted_at,
+            kind,
+            Decimal(amount),
+            "TWD",
+            weights,
+            Evidence("synthetic_cost_provider", "cost_document", kind, posted_at, "v1"),
+        )
+        for kind, amount in (
+            ("shared_research", "300.01"),
+            ("ai", "150"),
+            ("data", "90"),
+            ("labor", "300"),
+            ("fulfilment", "60"),
+        )
+    )
+    world.modules["M14"].services["analytics_cost_statement"] = CostStatement(
+        world.tenant_id,
+        date.fromisoformat(period["period_start"]),
+        date.fromisoformat(period["period_end"]),
+        utc_now(),
+        version,
+        frozenset(services),
+        costs,
+    )
+    facts = ModuleFacts(
+        lambda: existing_world(runtime),
+        runtime.store,
+        cost_statement_source=SyntheticWorldCostStatementPort(lambda: existing_world(runtime)),
+    )
+    return AnalyticsService(facts, MockFacts(world.tenant_id), clock=utc_now)
+
+
 # ---------------------------------------------------------------------------
 # E01: Immature denominator / insufficient sample
 # ---------------------------------------------------------------------------
@@ -522,9 +567,8 @@ def test_e01_partial_maturity_is_observation_only_and_retains_full_cohort_until_
     )
 
 
-@product_gap("G1", "ModuleFacts._renewal never sets Sample.minimum_sample from S05 rule settings")
-def test_gap_g1_e01_renewal_rate_ignores_s05_minimum_sample_threshold(monkeypatch):
-    """UC-21-H E01: renewal_rate must withhold ratio when sample < S05 minimum_sample (3)."""
+def _one_expired_entitlement(monkeypatch):
+    """One synthetic standard entitlement judged renewable by S05 that expired without a renewal."""
     from longhao_platform import synthetic_seed
     from modules.crm.synthetic_sources import OFFERS
     from qa.test_ux_v4_crm import onboard_customer, seed_configuration
@@ -550,16 +594,20 @@ def test_gap_g1_e01_renewal_rate_ignores_s05_minimum_sample_threshold(monkeypatc
         "AnalyticsService",
         lambda live, mock: AnalyticsService(live, mock, clock=lambda: after_expiry),
     )
-    app = platform_http.create_app(_runtime)
     day = ends.astimezone(TAIPEI).date()
-    overview = read(
-        TestClient(app),
-        "/metrics",
-        "sales-supervisor",
-        period_start=day.isoformat(),
-        period_end=(day + timedelta(days=1)).isoformat(),
-        mode="module_data",
-    )
+    period = {
+        "period_start": day.isoformat(),
+        "period_end": (day + timedelta(days=1)).isoformat(),
+        "mode": "module_data",
+    }
+    return TestClient(platform_http.create_app(_runtime)), period, entitlement["id"]
+
+
+@product_gap("G1", "ModuleFacts._renewal never sets Sample.minimum_sample from S05 rule settings")
+def test_gap_g1_e01_renewal_rate_ignores_s05_minimum_sample_threshold(monkeypatch):
+    """UC-21-H E01: renewal_rate must withhold ratio when sample < S05 minimum_sample (3)."""
+    client, period, _entitlement_id = _one_expired_entitlement(monkeypatch)
+    overview = read(client, "/metrics", "sales-supervisor", **period)
     metric = index(overview)["renewal_rate"]
     group, = metric["groups"]
     required(
@@ -718,65 +766,70 @@ def test_e02_missing_official_cost_shows_unavailable_without_mock_fallback_and_r
     assert m14_snapshot() == before_m14
 
 
-@product_gap("G2", "analytics read model has no customer realized investment performance or credibility fields")
-def test_gap_g2_e02_customer_realized_performance_and_credibility_absent_from_analytics(monkeypatch):
-    """UC-21-H E02: analytics must expose customer realized result credibility separate from pool performance."""
+@product_gap("G2", "service-economics never states that customer realized results are unknown")
+def test_gap_g2_e02_unknown_customer_results_are_stated_and_never_filled_from_pool_performance(monkeypatch):
+    """UC-21-H step 2 & E02: with no authorized customer result, say so and never show pool performance instead."""
+    from qa.test_ux_v4_catalog import catalog_snapshot, ingest
+
     _runtime, _app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
-    overview = read(client, "/metrics", "sales-supervisor", **QUERY)
-    econ = read(client, "/service-economics", "finance-operator", **QUERY)
-    metric_ids = sorted(row["id"] for row in overview["metrics"])
-    econ_keys = sorted(econ.keys())
-    has_customer_result = any(
-        any(tok in name for tok in ("realized_return", "customer_performance", "investment_result", "credibility"))
-        for name in (*metric_ids, *econ_keys)
+    # A verified model pool return exists, so substituting it is possible and must not happen.
+    pool = ingest(client, catalog_snapshot(str(uuid4()), source_version=1), uuid4().hex)
+    assert pool.status_code == 202, pool.text
+
+    econ = read(client, "/service-economics", "finance-operator", **live_period())
+    # Provisional contract: customer_results = {state, value, gaps, sources}
+    result = econ.get("customer_results")
+    required(
+        isinstance(result, dict)
+        and result.get("state") == "unavailable"
+        and result.get("value", "absent") is None
+        and bool(result.get("gaps"))
+        and all(isinstance(gap, str) and gap.strip() for gap in result["gaps"])
+        and result.get("sources") == [],
+        {"customer_results": result, "econ_keys": sorted(econ)},
     )
-    required(has_customer_result, {"metric_ids": metric_ids, "econ_keys": econ_keys})
 
 
-@product_gap("G3", "AnalyticsEconomics has no forecast/expected contribution fields separate from realized figures")
-def test_gap_g3_e02_expected_forecast_and_realized_contribution_not_separated(monkeypatch):
-    """UC-21-H step 2 & E02: expected/forecast contribution must be distinct from realized revenue/contribution."""
-    _runtime, _app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
-    econ = read(client, "/service-economics", "finance-operator", **QUERY)
-    top_keys = sorted(econ.keys())
-    chain_keys = sorted(econ["chains"][0].keys())
-    has_forecast = any(
-        any(tok in key for tok in ("expected", "forecast", "projected", "predicted"))
-        for key in (*top_keys, *chain_keys)
-    )
-    required(has_forecast, {"top_keys": top_keys, "chain_keys": chain_keys})
-
-
-@product_gap("G4", "ImprovementHandoff blocks unavailable data gaps and does not allow M14 owner dispatch")
-def test_gap_g4_e02_data_gap_cannot_dispatch_owner_via_improvement_handoff(monkeypatch):
-    """UC-21-H E02: missing cost data gap must allow dispatching a data owner to supply authoritative source."""
-    _runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch)
+@product_gap("G3", "service-economics has no forecast section separate from realized figures")
+def test_gap_g3_n01_step2_forecast_is_separate_and_never_changes_realized_contribution(monkeypatch):
+    """UC-21-H step 2 & section 5: a forecast has its own state and source and leaves realized figures alone."""
+    runtime, _app, _client, world, s = _make_runtime_and_seeder(monkeypatch)
     posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
-    _seed_three_chain_postings(s, world, posted_at, include_refund=False)
+    services, _payments, _refund = _seed_three_chain_postings(s, world, posted_at)
+    period = live_period()
+    svc = _service_with_synthetic_costs(runtime, world, services, period, posted_at, "synthetic-g3-v1")
+    finance = PERSONAS_BY_KEY["finance-operator"].principal()
+    econ = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
+    assert econ["state"] == "complete", econ["gaps"]
 
-    today = utc_now().astimezone(TAIPEI).date()
-    live_q = {
-        "period_start": (today - timedelta(days=2)).isoformat(),
-        "period_end": (today + timedelta(days=2)).isoformat(),
-        "mode": "module_data",
+    realized = {
+        "recognized": econ["consolidated"]["recognized"],
+        "contribution": econ["contribution"],
+        "chains": {chain["id"]: chain["contribution"] for chain in econ["chains"]},
     }
-    overview = read(client, "/metrics", "finance-operator", **live_q)
-    metric = index(overview)["service_cost_per_customer"]
-    assert metric["state"] == "unavailable" and metric["gaps"]
-
-    resp = client.post(
-        f"{PATH}/improvements/preview",
-        json={
-            "metric": "service_cost_per_customer",
-            "group": "standard_advisory",
-            "start": live_q["period_start"],
-            "end": live_q["period_end"],
-            "as_of": overview["period"]["as_of"],
-            "record_id": "standard_advisory",
+    # Provisional contract: forecast = {state, expected_contribution, gaps, sources}
+    forecast = econ.get("forecast")
+    stated = False
+    if isinstance(forecast, dict) and forecast.get("state") == "unavailable":
+        stated = forecast.get("expected_contribution", "absent") is None and bool(forecast.get("gaps"))
+    elif isinstance(forecast, dict) and forecast.get("state") == "complete":
+        posted = {(entry["source"]["resource"], entry["source"]["id"]) for entry in econ["entries"]}
+        refs = [(ref.get("resource"), ref.get("id")) for ref in forecast.get("sources") or ()]
+        stated = (
+            isinstance(forecast.get("expected_contribution"), str)
+            and bool(refs)
+            and all(all(ref) for ref in refs)
+            and posted.isdisjoint(refs)
+        )
+    required(
+        stated
+        and realized == {
+            "recognized": "104000",
+            "contribution": "103099.99",
+            "chains": {"online_model": "842.85", "standard_advisory": "33985.71", "guided_member": "68271.43"},
         },
-        headers=auth("finance-operator"),
+        {"forecast": forecast, "realized": realized, "econ_keys": sorted(econ)},
     )
-    required(resp.status_code == 200, (resp.status_code, resp.json().get("code"), metric["gaps"]))
 
 
 @product_gap(
@@ -805,40 +858,7 @@ def test_gap_g14_e02_confirmed_earned_refund_reversal_not_deducted_from_recogniz
         "period_end": (today + timedelta(days=2)).isoformat(),
         "mode": "module_data",
     }
-    weights = tuple((chain, 1) for chain in CHAINS)
-    costs = tuple(
-        CostInput(
-            kind,
-            posted_at,
-            kind,
-            Decimal(amount),
-            "TWD",
-            weights,
-            Evidence("synthetic_cost_provider", "cost_document", kind, posted_at, "v1"),
-        )
-        for kind, amount in (
-            ("shared_research", "300.01"),
-            ("ai", "150"),
-            ("data", "90"),
-            ("labor", "300"),
-            ("fulfilment", "60"),
-        )
-    )
-    world.modules["M14"].services["analytics_cost_statement"] = CostStatement(
-        world.tenant_id,
-        date.fromisoformat(live_q["period_start"]),
-        date.fromisoformat(live_q["period_end"]),
-        utc_now(),
-        "synthetic-g14-v1",
-        frozenset(services),
-        costs,
-    )
-    facts = ModuleFacts(
-        lambda: existing_world(runtime),
-        runtime.store,
-        cost_statement_source=SyntheticWorldCostStatementPort(lambda: existing_world(runtime)),
-    )
-    svc = AnalyticsService(facts, MockFacts(world.tenant_id), clock=utc_now)
+    svc = _service_with_synthetic_costs(runtime, world, services, live_q, posted_at, "synthetic-g14-v1")
     finance = PERSONAS_BY_KEY["finance-operator"].principal()
     after_econ = svc.economics(finance, live_q["period_start"], live_q["period_end"], live_q["mode"], None)
     assert after_econ["state"] == "complete", after_econ["gaps"]
@@ -1066,6 +1086,14 @@ def _build_s01_six_outcome_cohort(monkeypatch):
         "seeder": s,
         "decisions": decisions,
         "opp_ids": {row["opportunity_id"] for row in decisions},
+        "outcomes": {
+            opp_success["opportunity_id"]: "refunded",
+            opp_declined["opportunity_id"]: "declined",
+            opp_unreachable["opportunity_id"]: "unreachable",
+            opp_app_failed["opportunity_id"]: "application_failed",
+            opp_uncontacted["opportunity_id"]: "uncontacted",
+            opp_contacted["opportunity_id"]: "contacted",
+        },
         "period": period,
         "t_assign": t_assign,
         "t_mature": t_mature,
@@ -1128,58 +1156,103 @@ def test_n01_step1_full_population_keeps_success_refused_uncontacted_unreachable
     )
 
 
-@product_gap("G5", "GET /api/v1/analytics/metrics ignores pre-query source/service/rule_version filters")
-def test_gap_g5_n01_step1_metrics_endpoint_ignores_pre_query_source_service_rule_filters(monkeypatch):
-    """UC-21-H N01 step 1: metrics query must honor source/service/rule_version filter parameters."""
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("source", marks=product_gap("G5a", "GET /analytics/metrics ignores a source filter")),
+        pytest.param("service", marks=product_gap("G5b", "GET /analytics/metrics ignores a service filter")),
+        pytest.param("rule_version", marks=product_gap("G5c", "GET /analytics/metrics ignores a rule_version filter")),
+    ],
+)
+def test_gap_g5_n01_step1_metrics_query_filters_before_reading(monkeypatch, name):
+    """UC-21-H N01 step 1: each filter returns exactly its own groups, with their figures unchanged."""
     t0 = datetime(2026, 12, 10, 9, 0, tzinfo=TAIPEI)
-    query_clock = t0 + timedelta(days=15)
-    _runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch, clock=lambda: query_clock)
+    t1 = t0 + timedelta(days=2)
+    _runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch, clock=lambda: t0 + timedelta(days=15))
     m10 = world.service("M10", "service")
     m10.source_inputs = SyntheticSourceInputs(world, t0)
     m10._clock = lambda: t0
-    generate(s, "S01")
-    generate(s, "S02")
+    for source in ("S01", "S02", "S07"):  # S01 and S02 sell the online service, S07 the standard one
+        generate(s, source)
 
-    overview = read(
-        client,
-        "/metrics",
+    # A second approved S01 rule version assigns one later lead in the same month.
+    rules = "/crm/sources/S01/rules"
+    draft = s.call(
         "sales-supervisor",
-        period_start="2026-12-01",
-        period_end="2027-01-01",
-        mode="module_data",
-        source="S01",
-        service="online_model",
-        rule_version="S01@1.1",
+        "POST",
+        rules,
+        {
+            "action": "draft",
+            "number": 2,
+            "settings": {"maturity_days": 7, "minimum_sample": 1, "minimum_signals": 1},
+            "effective_from": iso(t0 + timedelta(days=1)),
+        },
+        etag='"1"',
     )
-    groups = [g["key"] for g in index(overview)["rule_conversion_rate"]["groups"]]
-    assert len(groups) >= 2
-    required(all(key.startswith("S01") for key in groups), groups)
+    simulated = s.call("sales-supervisor", "POST", rules, {"action": "simulate", "number": 2}, etag=draft.etag)
+    s.call("sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, etag=simulated.etag)
+    first = next(sig for sig in m10.source_inputs.signal_records.values() if sig.source == "S01")
+    later = replace(first, id=str(uuid4()), customer_id=str(uuid4()), occurred_at=t1, consent_evidence_id=str(uuid4()))
+    m10.source_inputs.signal_records[later.id] = later
+    m10._clock = lambda: t1
+    assert [row["rule_number"] for row in generate(s, "S01").body["decisions"]] == [2]
+
+    period = {"period_start": "2026-12-01", "period_end": "2027-01-01", "mode": "module_data"}
+
+    def groups(**filters):
+        return index(read(client, "/metrics", "sales-supervisor", **period, **filters))["rule_conversion_rate"]["groups"]
+
+    # The unfiltered query proves that every filter has something to keep and something to drop.
+    everything = groups()
+    assert [group["key"].split("／")[:3] for group in everything] == [
+        ["S01", "online@offer-2026.11", "1"],
+        ["S01", "online@offer-2026.11", "2"],
+        ["S02", "online@offer-2026.11", "1"],
+        ["S07", "standard@ux4-crm-synthetic-v1", "1"],
+    ]
+    row, = read(
+        client, "/metrics/rule_conversion_rate/records", "sales-supervisor", **period, group=everything[1]["key"],
+    )["records"]
+    second_rule, = {ref["version"] for ref in row["sources"] if ref["resource"] == "source_generation"}
+
+    # Provisional parameter names. The service value is the published service chain id.
+    value, expected = {
+        "source": ("S01", everything[:2]),
+        "service": ("standard_advisory", everything[3:]),
+        "rule_version": (second_rule, everything[1:2]),
+    }[name]
+    kept = groups(**{name: value})
+    required(kept == expected, {"filter": {name: value}, "kept": [group["key"] for group in kept]})
 
 
-@product_gap("G6", "AnalyticsGroup and records collapse declined/uncontacted/unreachable/churn/refund into one state")
-def test_gap_g6_n01_step1_full_list_does_not_classify_declined_uncontacted_full_price_churn(monkeypatch):
-    """UC-21-H N01 step 1: full population must distinguish success, declined, uncontacted, full-price renewal and churn."""
+@product_gap("G6a", "assigned cohort records carry no outcome, so six different endings look the same")
+def test_gap_g6_n01_step1_each_assigned_record_states_its_own_outcome(monkeypatch):
+    """UC-21-H N01 step 1: refund, refusal, no answer, failed application, no contact and contact stay apart."""
     ctx = _build_s01_six_outcome_cohort(monkeypatch)
     client, period = ctx["client"], ctx["period"]
-    as_of = iso(ctx["query_clock"])
-    group = index(read(client, "/metrics", "sales-supervisor", **period, as_of=as_of))["rule_conversion_rate"]["groups"][0]
     detail = read(
-        client,
-        "/metrics/rule_conversion_rate/records",
-        "sales-supervisor",
-        **period,
-        as_of=as_of,
-        group=group["key"],
+        client, "/metrics/rule_conversion_rate/records", "sales-supervisor", **period, as_of=iso(ctx["query_clock"]),
     )
-    record_keys = sorted(detail["records"][0].keys())
-    group_keys = sorted(group.keys())
-    distinct_states = sorted({(r["numerator"], r["denominator"], r["state"]) for r in detail["records"]})
-    has_outcome_field = any(
-        tok in key
-        for key in (*record_keys, *group_keys)
-        for tok in ("outcome", "category", "declined", "uncontacted", "churn", "refund", "breakdown")
+    # Provisional field and labels; naming the outcome must not move a record out of the denominator.
+    shown = {row["id"]: (row.get("outcome"), row["numerator"], row["denominator"]) for row in detail["records"]}
+    required(
+        shown == {key: (label, "0", "1") for key, label in ctx["outcomes"].items()},
+        {"shown": sorted(shown.values(), key=str), "record_keys": sorted(detail["records"][0])},
     )
-    required(has_outcome_field, {"group_keys": group_keys, "record_keys": record_keys, "distinct_states": distinct_states})
+
+
+@product_gap("G6b", "renewal records do not say that an expired service was lost")
+def test_gap_g6_n01_step1_expired_service_without_renewal_is_stated_as_lost(monkeypatch):
+    """UC-21-H N01 step 1: an expiry with no renewal is listed as lost and stays in the denominator."""
+    client, period, entitlement_id = _one_expired_entitlement(monkeypatch)
+    row, = read(client, "/metrics/renewal_rate/records", "sales-supervisor", **period)["records"]
+    assert row["id"] == entitlement_id
+    # Provisional field and label, as in G6a.
+    required(
+        (row.get("outcome"), row["numerator"], row["denominator"]) == ("lost", "0", "1"),
+        {"outcome": row.get("outcome"), "numerator": row["numerator"], "denominator": row["denominator"],
+         "record_keys": sorted(row)},
+    )
 
 
 @product_gap("G7", "ModuleFacts._assigned checks current decision_status instead of historical snapshot before refund")
@@ -1263,36 +1336,86 @@ def test_n01_step2_and_step3_drill_down_cross_checks_cases_costs_and_isolation(m
     assert snapshot_stores() == before
 
 
-@product_gap("G8", "AnalyticsEconomics does not separate direct_cost from shared_allocation")
-def test_gap_g8_n01_step2_economics_does_not_separate_direct_cost_from_shared_allocation(monkeypatch):
-    """UC-21-H N01 step 2: economics must separate direct fulfillment costs from shared allocations."""
+@product_gap("G8", "service-economics does not split total cost into direct and shared cost")
+def test_gap_g8_n01_step2_direct_and_shared_cost_add_up_to_total_cost(monkeypatch):
+    """UC-21-H N01 step 2: direct and shared cost are listed apart and always add up to total cost."""
     _runtime, _app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
     econ = read(client, "/service-economics", "finance-operator", **QUERY)
-    top_keys = sorted(econ.keys())
-    chain_keys = sorted(econ["chains"][0].keys())
-    has_split = any(
-        any(tok in key for tok in ("direct_cost", "shared_cost", "shared_allocation", "indirect_cost"))
-        for key in (*top_keys, *chain_keys)
+    missing = read(client, "/service-economics", "finance-operator", **live_period())
+    assert econ["state"] == "complete" and missing["state"] == "unavailable"
+
+    # Provisional names. Only what UC-21-H itself names is classified here: shared research is shared
+    # and fulfilment is direct. How AI, data and labor split is an open policy question.
+    names = ("direct_cost", "shared_cost")
+    rows = [(econ, econ["cost_totals"]), *((chain, chain["costs"]) for chain in econ["chains"])]
+    split = [tuple(row.get(name) for name in names) for row, _ in rows]
+    balanced = all(isinstance(value, str) for pair in split for value in pair) and all(
+        Decimal(direct) + Decimal(shared) == Decimal(row["total_cost"])
+        and Decimal(direct) >= Decimal(costs["fulfilment"])
+        and Decimal(shared) >= Decimal(costs["shared_research"])
+        for (row, costs), (direct, shared) in zip(rows, split, strict=True)
+    ) and all(
+        sum(Decimal(pair[i]) for pair in split[1:]) == Decimal(split[0][i]) for i in range(2)
     )
-    required(has_split, {"top_keys": top_keys, "chain_keys": chain_keys})
+    unknown = all(row.get(name, "absent") is None for row in (missing, *missing["chains"]) for name in names)
+    required(balanced and unknown, {"split": split, "unknown_when_cost_missing": unknown, "econ_keys": sorted(econ)})
 
 
-@product_gap("G9", "ModuleFacts._assigned omits opportunity case link and demand/owner context in drill sources")
-def test_gap_g9_n01_step3_assigned_drill_records_omit_case_link_and_demand_context(monkeypatch):
-    """UC-21-H N01 step 3: assigned cohort drill records must link back to concrete cases and demand context."""
+def _assigned_drill(monkeypatch):
+    """S01 and S07 assignments with their M10 decisions, so owners and demand differ between records."""
     t0 = datetime(2026, 12, 10, 9, 0, tzinfo=TAIPEI)
-    query_clock = t0 + timedelta(days=15)
-    _runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch, clock=lambda: query_clock)
+    _runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch, clock=lambda: t0 + timedelta(days=15))
     m10 = world.service("M10", "service")
     m10.source_inputs = SyntheticSourceInputs(world, t0)
     m10._clock = lambda: t0
-    generate(s, "S01")
+    decisions = {
+        row["opportunity_id"]: row
+        for source in ("S01", "S07")
+        for row in generate(s, source).body["decisions"]
+        if row["reason"] == "assigned"
+    }
+    drill = read(
+        client,
+        "/metrics/rule_conversion_rate/records",
+        "sales-supervisor",
+        period_start="2026-12-01",
+        period_end="2027-01-01",
+        mode="module_data",
+    )
+    assert {row["id"] for row in drill["records"]} == set(decisions) and len(decisions) == 8
+    return drill["records"], decisions
 
-    period = {"period_start": "2026-12-01", "period_end": "2027-01-01", "mode": "module_data"}
-    drill = read(client, "/metrics/rule_conversion_rate/records", "sales-supervisor", **period)
-    links = [ref.get("link") for row in drill["records"] for ref in row["sources"]]
-    source_resources = sorted({ref["resource"] for row in drill["records"] for ref in row["sources"]})
-    required(any(links), {"links": links, "source_resources": source_resources})
+
+@product_gap("G9a", "ModuleFacts._assigned gives its evidence no case link")
+def test_gap_g9_n01_step3_each_assigned_record_links_to_its_own_case(monkeypatch):
+    """UC-21-H N01 step 3: every assigned record opens its own opportunity."""
+    records, _decisions = _assigned_drill(monkeypatch)
+    links = {row["id"]: [ref["link"] for ref in row["sources"] if ref["link"]] for row in records}
+    # The route already used by the legacy opportunity records in ModuleFacts._crm.
+    required(
+        all(f"/crm/opportunities/{key}" in found for key, found in links.items()),
+        {"records": len(links), "links": sorted(link for found in links.values() for link in found)},
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param(("owner_id",), id="assignment",
+                     marks=product_gap("G9b", "assigned records do not say who the lead was assigned to")),
+        pytest.param(("signal_id", "condition", "segment"), id="demand",
+                     marks=product_gap("G9c", "assigned records do not say which demand signal they came from")),
+    ],
+)
+def test_gap_g9_n01_step3_assigned_records_carry_the_facts_to_check_first(monkeypatch, fields):
+    """UC-21-H N01 step 3: assignment and demand are checked before anyone judges sales ability."""
+    records, decisions = _assigned_drill(monkeypatch)
+    expected = {key: tuple(row[name] for name in fields) for key, row in decisions.items()}
+    assert len(set(expected.values())) > 1
+    # Provisional contract: record["context"], holding M10's own decision values under M10's names.
+    shown = {row["id"]: tuple((row.get("context") or {}).get(name) for name in fields) for row in records}
+    required(shown == expected, {"fields": fields, "shown": sorted(set(shown.values()), key=str),
+                                 "record_keys": sorted(records[0])})
 
 
 # ---------------------------------------------------------------------------
@@ -1401,7 +1524,8 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
         "idempotency_key": "ux5-kpi-step4-001",
     }
 
-    # Default host wiring has no registered port
+    # With no target port at all the answer is not_connected. The host's own wiring is G11a.
+    app.dependency_overrides[improvement_ports] = dict
     unconnected = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
     assert unconnected.status_code == 200
     assert unconnected.json() == {"state": "not_connected", "work_id": None}
@@ -1489,58 +1613,170 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
         app.dependency_overrides.clear()
 
 
-@product_gap("G10", "ImprovementHandoff restricts targets to M10/M13 and excludes research and finance metrics")
-def test_gap_g10_n01_step4_improvement_handoff_rejects_research_and_finance_targets(monkeypatch):
-    """UC-21-H N01 step 4: improvement handoff must cover UC-06/08 research and UC-15 reconciliation targets."""
-    _runtime, _app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
-    overview = read(client, "/metrics", "research-supervisor", **QUERY)
-    as_of = overview["period"]["as_of"]
-    results = {}
-    for actor, metric_id in (
-        ("research-supervisor", "research_basis_completeness"),
-        ("finance-operator", "automatic_reconciliation_rate"),
-    ):
-        resp = client.post(
-            f"{PATH}/improvements/preview",
-            json={
-                "metric": metric_id,
-                "group": "default",
-                "start": QUERY["period_start"],
-                "end": QUERY["period_end"],
-                "as_of": as_of,
-                "record_id": "row-1",
-            },
-            headers=auth(actor),
-        )
-        results[metric_id] = (resp.status_code, resp.json().get("code"))
-    required(all(status == 200 for status, _ in results.values()), results)
+def _reconciled_settlement(monkeypatch):
+    """A real settlement import: one line matches a confirmed payment and one does not."""
+    from modules.finance_control.ports import SettlementLine
 
-
-@product_gap("G11", "default host wires no improvement_ports and central openapi.yaml lacks improvement routes")
-def test_gap_g11_n01_step4_default_host_has_no_wired_improvement_ports_and_unregistered_openapi(monkeypatch):
-    """UC-21-H N01 step 4: default host must connect target adapters and register improvement paths in OpenAPI."""
-    _runtime, _app, client, _world, _s, _m10, selection, _clock = _setup_mature_s01_cohort(monkeypatch)
-    snap = client.post(f"{PATH}/improvements/preview", json=selection, headers=auth("sales-supervisor")).json()
-    submit = client.post(
-        f"{PATH}/improvements/submit",
-        json={
-            "selection": selection,
-            "fingerprint": snap["fingerprint"],
-            "module": "M10",
-            "owner_id": str(uuid4()),
-            "problem": "缺省未接線檢查",
-            "measure": "檢視目標模組接線",
-            "target": "0.5",
-            "observe_from": "2027-01-01",
-            "observe_until": "2027-02-01",
-            "expected_version": 1,
-            "idempotency_key": "ux5-kpi-g11-001",
+    _runtime, app, client, world, s = _make_runtime_and_seeder(monkeypatch)
+    posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+    _services, payments, _refund = _seed_three_chain_postings(s, world, posted_at)
+    lines = [
+        SettlementLine(payments[0]["provider_transaction_ref"], Decimal("1200"), Decimal("24"), Decimal("1176"), "TWD", "line-1"),
+        SettlementLine("synthetic-unmatched", Decimal("100"), Decimal("2"), Decimal("98"), "TWD", "line-2"),
+    ]
+    statement = s.asset("合成結算對帳單")
+    s.service("M14", "statements").register(world.tenant_id, statement.asset_id, statement.sha256, lines)
+    s.call(
+        "finance-operator",
+        "POST",
+        "/finance/settlement-imports",
+        {
+            "provider": "synthetic_payment_provider",
+            "batch_ref": "synthetic-kpi-g10",
+            "settlement_date": posted_at.date().isoformat(),
+            "statement_asset_id": statement.asset_id,
+            "statement_sha256": statement.sha256,
+            "declared_gross": {"amount": "1300.00", "currency": "TWD"},
+            "declared_fee": {"amount": "26.00", "currency": "TWD"},
+            "declared_net": {"amount": "1274.00", "currency": "TWD"},
+            "declared_count": 2,
+            "format_version": "settlement-csv-v1",
         },
-        headers=auth("sales-supervisor"),
-    ).json()
-    openapi_text = (REPO_ROOT / "api" / "openapi.yaml").read_text(encoding="utf-8")
-    in_openapi = "/analytics/improvements/submit" in openapi_text
-    required(submit["state"] == "confirmed" and in_openapi, (submit["state"], submit["work_id"], in_openapi))
+    )
+    return app, client, ("0.5", "1", "2")
+
+
+def _published_research(monkeypatch):
+    """One decision whose signed research was really published."""
+    from qa.test_ux_v4_research import decision_handoff, publish_decision
+
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    _runtime, app, client, world, _s = _make_runtime_and_seeder(monkeypatch)
+    publish_decision(client, world, decision_handoff(client), "SYNTHETIC_RESEARCH")
+    return app, client, ("1", "1", "1")
+
+
+@pytest.mark.parametrize(
+    "prepare, actor, metric_id, module",
+    [
+        pytest.param(_published_research, "research-supervisor", "research_basis_completeness", "M06", id="research",
+                     marks=product_gap("G10a", "ImprovementHandoff cannot hand research improvements to their owner")),
+        pytest.param(_reconciled_settlement, "finance-operator", "automatic_reconciliation_rate", "M14", id="reconciliation",
+                     marks=product_gap("G10b", "ImprovementHandoff cannot hand reconciliation improvements to their owner")),
+    ],
+)
+def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypatch, prepare, actor, metric_id, module):
+    """UC-21-H N01 step 4: a complete research or reconciliation figure can be handed over once, as shown."""
+    from modules.analytics.http import improvement_ports
+
+    app, client, figures = prepare(monkeypatch)
+    period = live_period()
+    overview = read(client, "/metrics", actor, **period)
+    metric = index(overview)[metric_id]
+    as_of = overview["period"]["as_of"]
+    row = read(client, f"/metrics/{metric_id}/records", actor, **period, as_of=as_of)["records"][0]
+    assert (metric["state"], metric["groups"], metric["can_drill"]) == ("complete", [], True)
+    assert (metric["value"], metric["numerator"], metric["denominator"]) == figures
+
+    # Neither metric has groups, so the selection names the whole metric with a null group (provisional).
+    selection = {
+        "metric": metric_id,
+        "group": None,
+        "start": period["period_start"],
+        "end": period["period_end"],
+        "as_of": as_of,
+        "record_id": row["id"],
+    }
+    preview = client.post(f"{PATH}/improvements/preview", json=selection, headers=auth(actor))
+    snap = preview.json()
+    required(
+        preview.status_code == 200
+        and (snap["value"], snap["numerator"], snap["denominator"]) == figures
+        and snap["source_version"] == metric["source_version"]
+        and [ref["id"] for ref in snap["evidence"]] == [ref["id"] for ref in row["sources"]],
+        {"step": "preview", "status": preview.status_code, "code": snap.get("code")},
+    )
+
+    owner = PERSONAS_BY_KEY[actor].principal()
+    port = _SyntheticImprovementPort(owner, str(owner.actor_id), expected_version=1)
+    app.dependency_overrides[improvement_ports] = lambda: {module: port}
+    payload = {
+        "selection": selection,
+        "fingerprint": snap["fingerprint"],
+        "module": module,
+        "owner_id": str(owner.actor_id),
+        "problem": "合成改善問題",
+        "measure": "合成改善措施",
+        "target": "1",
+        "observe_from": period["period_end"],
+        "observe_until": (date.fromisoformat(period["period_end"]) + timedelta(days=30)).isoformat(),
+        "expected_version": 1,
+        "idempotency_key": f"ux5-kpi-g10-{module}",
+    }
+    answers = [client.post(f"{PATH}/improvements/submit", json=payload, headers=auth(actor)) for _ in range(2)]
+    required(
+        all(answer.status_code == 200 and answer.json()["state"] == "confirmed" for answer in answers)
+        and port.calls == ["lookup", "execute", "lookup"],
+        {"step": "submit", "answers": [(answer.status_code, answer.json()) for answer in answers], "calls": port.calls},
+    )
+
+
+@product_gap("G11a", "the default host wires no improvement_ports, so M10 never receives the work")
+def test_gap_g11_n01_step4_default_host_delivers_the_improvement_once(monkeypatch):
+    """UC-21-H N01 step 4: the host as shipped reaches M10, and a replay returns the same work."""
+    _runtime, _app, client, _world, s, _m10, selection, _clock = _setup_mature_s01_cohort(monkeypatch)
+    snap = client.post(f"{PATH}/improvements/preview", json=selection, headers=auth("sales-supervisor")).json()
+    rule, = (row for row in s.call("sales-supervisor", "GET", "/crm/sources/S01").body["rules"] if row["number"] == 1)
+    payload = {
+        "selection": selection,
+        "fingerprint": snap["fingerprint"],
+        "module": "M10",
+        # An existing supervisor: CommandPort must refuse an assignee the target tenant does not know.
+        "owner_id": str(PERSONAS_BY_KEY["sales-supervisor"].principal().actor_id),
+        "problem": "預設宿主接線檢查",
+        "measure": "檢視目標模組接線",
+        "target": "0.5",
+        "observe_from": "2027-01-01",
+        "observe_until": "2027-02-01",
+        "expected_version": rule["revision"],
+        "idempotency_key": "ux5-kpi-g11-001",
+    }
+    first, replay = (
+        client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor")) for _ in range(2)
+    )
+    answer = first.json()
+    required(
+        first.status_code == 200
+        and answer.get("state") == "confirmed"
+        and bool(answer.get("work_id"))
+        and replay.json() == answer,
+        {"status": first.status_code, "answer": answer, "replay": replay.json()},
+    )
+
+
+@product_gap("G11b", "api/openapi.yaml does not publish the improvement routes the app serves")
+def test_gap_g11_n01_step4_improvement_routes_are_published_in_openapi(monkeypatch):
+    """UC-21-H N01 step 4: each served improvement route has a published operation, body and response."""
+    _runtime, app, _client, _world, _s = _make_runtime_and_seeder(monkeypatch)
+    served = {
+        path.removeprefix("/api/v1"): item["post"]["operationId"]
+        for path, item in app.openapi()["paths"].items()
+        if path.startswith(f"{PATH}/improvements/") and "post" in item
+    }
+    assert {"/analytics/improvements/preview", "/analytics/improvements/submit"} <= set(served)
+    published = response_contract().schema["paths"]
+
+    def described(path, operation_id):
+        operation = published.get(path, {}).get("post", {})
+        answer = operation.get("responses", {}).get("200", {})
+        return (
+            operation.get("operationId") == operation_id
+            and bool(operation.get("requestBody"))
+            and bool(answer.get("content", {}).get("application/json", {}).get("schema"))
+        )
+
+    unpublished = sorted(path for path, operation_id in served.items() if not described(path, operation_id))
+    required(not unpublished, {"unpublished": unpublished})
 
 
 def test_n01_step5_post_maturity_two_period_like_for_like_comparison_at_shared_as_of(monkeypatch):
@@ -1593,30 +1829,110 @@ def test_n01_step5_post_maturity_two_period_like_for_like_comparison_at_shared_a
     assert econ_p1["period"]["as_of"] == econ_p2["period"]["as_of"]
 
 
-@product_gap("G12", "analytics DEFINITIONS lack complaint, first-contact resolution/reopen, and obligation quality metrics")
-def test_gap_g12_n01_step5_complaint_and_service_quality_metrics_absent(monkeypatch):
-    """UC-21-H N01 step 5 & W06: post-maturity comparison must include complaint and service quality metrics."""
-    _runtime, _app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
-    overview = read(client, "/metrics", "service-supervisor", **QUERY)
-    metric_ids = sorted(row["id"] for row in overview["metrics"])
-    has_quality = any(
-        any(tok in name for tok in ("complaint", "reopen", "first_contact", "obligation", "retention"))
-        for name in metric_ids
-    )
-    required(has_quality, {"metric_count": len(metric_ids), "metric_ids": metric_ids})
+@pytest.fixture(scope="module")
+def service_quality():
+    """Three M13 cases: an open complaint, one resolved at first contact, one resolved and then reopened."""
+    from qa.test_ux_v4_crm import onboard_customer, seed_configuration
+    from qa.test_ux_v4_service import open_case, service_seeder
+    from tests.modules.service_cases.test_ux5_service_subflow_behavior import detail, phone_notice, resolve
+
+    with service_seeder() as s:
+        deal = onboard_customer(s, seed_configuration(s), "member-a", "合成品質會員", "0900000701")
+
+        def opened(category):
+            return open_case(s, deal["customer_id"], category, contract_id=deal["contract_id"]).body["id"]
+
+        complaint, solved, reopened = opened("complaint"), opened("contract"), opened("contract")
+        for case_id in (solved, reopened):
+            resolve(s, case_id, phone_notice(s, case_id))
+        again = s.call(
+            "member-a", "POST", f"/service-cases/{reopened}/reopen", {"reason_code": "same_problem"},
+            etag=detail(s, reopened).etag,
+        )
+        assert again.body["state"] == "reopened"
+        assert not s.world.failures
+        yield SimpleNamespace(client=s.client, complaint=complaint, solved=solved, reopened=reopened)
 
 
-@product_gap("G13", "no backend improvement observation comparison endpoint and economics policy_state is hardcoded TBD")
-def test_gap_g13_n01_step5_no_improvement_observation_comparison_or_approved_policy_state(monkeypatch):
-    """UC-21-H N01 step 5: post-observation net contribution comparison requires approved policy_state and route."""
-    _runtime, app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
-    analytics_routes = sorted(
-        path for path in app.openapi()["paths"] if path.startswith("/api/v1/analytics")
-    )
-    econ = read(client, "/service-economics", "finance-operator", **QUERY)
-    has_compare_route = any("compare" in path or "observation" in path for path in analytics_routes)
-    policy_approved = econ["policy_state"] != "TBD"
+# Provisional metric names and denominators; docs section 4.1 lists what still needs approval.
+QUALITY = {
+    "complaint_rate": lambda cases: {cases.complaint: "1", cases.solved: "0", cases.reopened: "0"},
+    "first_contact_resolution_rate": lambda cases: {cases.solved: "1", cases.reopened: "0"},
+}
+
+
+def _by_case(records) -> dict[str, str]:
+    """Numerator of each counted record, keyed by the one versioned M13 case it cites."""
+    counted = {}
+    for row in records:
+        cases = {ref["id"] for ref in row["sources"]
+                 if ref["module"] == "M13" and ref["resource"] == "service_case" and ref["version"]}
+        key = cases.pop() if len(cases) == 1 and row["denominator"] == "1" else f"uncounted:{row['id']}"
+        counted[key] = row["numerator"]
+    return counted
+
+
+@pytest.mark.parametrize(
+    "metric_id",
+    [
+        pytest.param("complaint_rate", marks=product_gap("G12a", "analytics has no complaint metric")),
+        pytest.param("first_contact_resolution_rate",
+                     marks=product_gap("G12b", "analytics has no first-contact resolution or reopen metric")),
+    ],
+)
+def test_gap_g12_n01_step5_service_quality_counts_every_case_from_m13(service_quality, metric_id):
+    """UC-21-H N01 step 5 & W06: quality is counted from M13 cases, and bad outcomes stay in the denominator."""
+    overview = read(service_quality.client, "/metrics", "service-supervisor", **live_period())
+    metrics = index(overview)
+    expected = QUALITY[metric_id](service_quality)
+    shown, counted = None, None
+    if metric_id in metrics:
+        metric = metrics[metric_id]
+        shown = (metric["state"], metric["numerator"], metric["denominator"])
+        counted = _by_case(read(
+            service_quality.client, f"/metrics/{metric_id}/records", "service-supervisor",
+            **live_period(), as_of=overview["period"]["as_of"],
+        )["records"])
     required(
-        has_compare_route and policy_approved,
-        {"analytics_routes": analytics_routes, "policy_state": econ["policy_state"]},
+        shown == ("complete", "1", str(len(expected))) and counted == expected,
+        {"metric": metric_id, "shown": shown, "counted": counted, "metric_ids": sorted(metrics)},
+    )
+
+
+@product_gap("G12c", "analytics has no obligation completion metric")
+def test_gap_g12_n01_step5_obligation_counts_before_and_after_it_is_fulfilled(annual):  # noqa: F811
+    """UC-21-H N01 step 5 & W06: an owed annual review is in the denominator before it is done, and done only once held."""
+    from tests.modules.service_cases.test_ux5_annual_review import completion
+    from tests.modules.service_cases.test_ux5_service_subflow_behavior import ANALYST, detail
+
+    s, case_id = annual.s, annual.case_id
+    slot = annual.now + timedelta(days=1)
+    annual.book("scheduled", slot)
+    annual.move_to(slot)
+    done = s.call(
+        ANALYST, "POST", f"/service-cases/{case_id}/fulfillments", completion(slot), etag=detail(s, case_id).etag,
+    ).body
+
+    runtime = s.client.app.state.runtime
+    facts = ModuleFacts(lambda: existing_world(runtime), runtime.store)
+    svc = AnalyticsService(facts, facts, clock=lambda: slot + timedelta(hours=1))
+    supervisor = PERSONAS_BY_KEY["service-supervisor"].principal()
+    first = annual.now.astimezone(TAIPEI).date() - timedelta(days=60)
+    args = first.isoformat(), (first + timedelta(days=90)).isoformat(), "module_data"
+
+    # Provisional metric name and denominator, as above.
+    metric_id = "obligation_completion_rate"
+
+    def at(moment):
+        metric = index(svc.view(supervisor, *args, iso(moment))).get(metric_id)
+        if metric is None:
+            return None
+        records = svc.records(supervisor, metric_id, *args, iso(moment), None, 0, 100)["records"]
+        cited = {ref["id"] for row in records for ref in row["sources"] if ref["module"] == "M13" and ref["version"]}
+        return metric["numerator"], metric["denominator"], case_id in cited, done["id"] in cited
+
+    shown = {"owed": at(slot - timedelta(hours=1)), "held": at(slot + timedelta(hours=1))}
+    required(
+        shown == {"owed": ("0", "1", True, False), "held": ("1", "1", True, True)},
+        {"metric": metric_id, "shown": shown},
     )
