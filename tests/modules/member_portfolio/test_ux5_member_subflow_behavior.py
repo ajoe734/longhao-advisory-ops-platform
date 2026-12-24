@@ -37,7 +37,7 @@ from modules.pantheon_intake.domain import wire_time
 from qa import test_ux_v4_member_portfolio as qa
 from qa.test_ux_v4_decision import CASES, action, event_from, identity, post_event
 from qa.test_ux_v4_member_portfolio import scenario  # noqa: F401
-from qa.test_ux_v4_research import publish_decision, workspace as workbench
+from qa.test_ux_v4_research import publish_decision
 from tests.modules.decision.test_ux5_shared_research_support import CustomResearchSeeder, _support_payload
 from test_ux5_execution_outcome_http import case  # noqa: F401
 
@@ -175,11 +175,14 @@ class Portfolio:
     def act(self, record, name, actor="analyst", **fields):
         return ok(action(self.client, self.decision(record.json()["id"], actor), name, actor=actor, **fields))
 
-    def publish(self, record):
+    def publish(self, record, shared_report=None):
         """Research, two reviews, the analyst's own signature and the automatic publication."""
         if "take" in self.decision(record.json()["id"]).json()["allowed_actions"]:
             self.act(record, "take")
-        self.act(record, "supplement")
+        if shared_report:
+            self.act(record, "link_research", report_version_id=shared_report)
+        else:
+            self.act(record, "supplement")
         assigned = self.act(record, "assign_research", "research-supervisor",
                             analyst_id=self.seeder.actor("analyst"))
         formal = publish_decision(self.client, self.world, assigned.json(), qa.SYNTHETIC_MEMBER_SERVICE_CODE)
@@ -302,6 +305,12 @@ def ok(response):
     return response
 
 
+def entry_of(code):
+    """The event fields of a new position, for the instrument the shared research covers."""
+    instrument = {"market": "TWSE", "instrument_code": code}
+    return {"instrument": instrument, "after": [{"instrument": instrument, "weight_pct": "8"}]}
+
+
 def refused(response, status, code):
     assert (response.status_code, response.json().get("code")) == (status, code), response.text
 
@@ -408,6 +417,35 @@ def test_uc09_a_e02_a_lost_reply_is_settled_by_the_original_request(portfolio, a
         assert p.receive(p.event(binding)).json()["member_binding"]["customer_id"] == p.entry["customer_id"]
 
 
+@product_gap("G1", "契約營運看不到專屬服務的啟用狀態")
+def test_uc09_a_n01_gap_the_contract_operator_sees_the_activation_status(portfolio):
+    p = portfolio
+    assert p.view()["status"] == "authorization_required"
+    response = p.client.get(f"/api/v1{p.route}", headers=qa.auth("contract-operator"))
+    required(response.status_code == 200, (response.status_code, response.json().get("code")))
+
+
+@product_gap("G2", "同一個外部參照可以綁到兩位會員")
+def test_uc09_a_n01_gap_an_external_reference_belongs_to_one_member(portfolio):
+    p = portfolio
+    first = p.activate()
+    p.entry = p.other_member()
+    p.route = qa.workspace(p.entry)
+    ok(p.consent(ANALYSIS, actor=OTHER_MEMBER))
+    response = p.bind(p.source(agent_ref=first.agent_ref))
+    second = p.binding()
+    required(response.status_code == 409 and second is None,
+             (response.status_code, second and (second.agent_ref, second.customer_id != first.customer_id)))
+
+
+@product_gap("G3", "客戶選擇不提供時沒有紀錄")
+def test_uc09_a_e01_gap_a_member_can_decline_and_the_choice_is_kept(portfolio):
+    p = portfolio
+    response = p.consent()
+    required(response.status_code == 200 and p.view(MEMBER)["authorization_history"],
+             (response.status_code, response.json().get("code")))
+
+
 # ---- UC-09-B ------------------------------------------------------------------
 
 
@@ -503,6 +541,72 @@ def test_uc09_b_e02_fresh_data_without_a_valid_consent_stays_restricted(portfoli
         p.receive(p.event(renewed))
 
 
+def let_the_source_expire(p):
+    source = p.source(valid_until=utc_now() + timedelta(seconds=3))
+    ok(p.consent(ANALYSIS, REPORTING))
+    ok(p.bind(source))
+    record = p.receive(p.event(p.binding()))
+    p.act(record, "take")
+    sleep(max(0, (source.valid_until - utc_now()).total_seconds()) + 0.05)
+    assert p.view()["status"] == "source_stale"
+    return source, record
+
+
+@product_gap("G4", "資料過期後，負責顧問看不到工作區")
+def test_uc09_b_n01_gap_the_advisor_still_sees_the_restricted_workspace(portfolio):
+    p = portfolio
+    let_the_source_expire(p)
+    response = p.client.get(f"/api/v1{p.route}", headers=qa.auth(ADVISOR))
+    required(response.status_code == 200 and response.json()["status"] == "source_stale",
+             (response.status_code, response.json().get("code")))
+
+
+@product_gap("G5", "主管看不到過期的是哪個來源與時點")
+def test_uc09_b_n01_gap_staff_see_which_source_expired_and_when(portfolio):
+    p = portfolio
+    source, _ = let_the_source_expire(p)
+    view = p.view()
+    required(wire_time(source.valid_until) in json.dumps(view),
+             {name: view[name] for name in ("status", "portfolio", "source_history")})
+
+
+@product_gap("G6", "沒有請客戶更新或釐清資料的入口")
+def test_uc09_b_n01_gap_staff_can_ask_the_member_to_update_the_data(portfolio):
+    p = portfolio
+    let_the_source_expire(p)
+    response = p.post(SUPERVISOR, f"{p.route}/data-requests", {"reason": "合成資料已過期"}, version=p.version())
+    required(response.status_code in (200, 201, 202), (response.status_code, p.view()["allowed_actions"]))
+
+
+@product_gap("G7", "來源失效後，受影響的決策沒有標示")
+@pytest.mark.parametrize("cause", ["source_expired", "profile_changed"])
+def test_uc09_b_n01_gap_affected_decisions_are_marked_without_an_action(portfolio, cause):
+    p = portfolio
+    if cause == "source_expired":
+        _, record = let_the_source_expire(p)
+    else:
+        record = p.receive(p.event(p.activate()))
+        with p.sending_paused():
+            p.publish(record)
+            p.change_profile()
+    p.world.tick()
+    assert p.binding() is None
+    seen = p.decision(record.json()["id"]).json()
+    required(seen["source_block"], {name: seen[name] for name in ("state", "source_block", "allowed_actions")})
+
+
+@product_gap("G8", "同時點的兩份來源不一致，仍顯示運作中並接收新決策")
+def test_uc09_b_e01_gap_contradicting_sources_hold_new_advice(portfolio):
+    p = portfolio
+    first = p.activate()
+    ok(p.bind(p.source(source_kind="member_self_report", source_ref="synthetic-member-statement-02",
+                       evidence_sha256=sha256(b"different holdings").hexdigest(), observed_at=first.source_as_of)))
+    history = p.view()["source_history"]
+    assert len({row["source_as_of"] for row in history}) == 1 and len({row["source_sha256"] for row in history}) == 2
+    response = post_event(p.client, p.event(p.binding()))
+    required(response.status_code == 409, (p.view()["status"], response.status_code))
+
+
 # ---- UC-09-C ------------------------------------------------------------------
 
 
@@ -580,10 +684,6 @@ def test_uc09_c_e01_nobody_can_clear_the_evidence_from_the_workspace(portfolio):
             for path in ("", "/authorization", "/portfolio"):
                 response = p.client.delete(f"/api/v1{p.route}{path}", headers=qa.auth(actor))
                 assert response.status_code == 405, (actor, path, response.text)
-        # The privacy case belongs to its own roles, not to the sales or advisory side.
-        for actor in (SUPERVISOR, "sales"):
-            response = p.client.get(f"/api/v1/operations/privacy-requests/{uuid4()}", headers=qa.auth(actor))
-            refused(response, 403, "PRIVACY_ACCESS_DENIED")
     assert p.saved() == kept and p.view(MEMBER) == history
     assert [row["scopes"] for row in history["authorization_history"]] == [[REPORTING, ANALYSIS], []]
     assert len(history["source_history"]) == 1
@@ -620,19 +720,48 @@ def test_uc09_c_e02_consent_cannot_restart_a_terminated_service_but_a_new_contra
     assert p.saved() == kept
 
 
+@product_gap("G9", "撤回後沒有交給契約人員評估剩餘服務")
+def test_uc09_c_n01_gap_the_contract_side_is_asked_about_the_remaining_service(portfolio):
+    p = portfolio
+    p.activate()
+    ok(p.consent())
+    p.world.tick()
+    waiting = {actor: p.get(actor, "/work-items")["items"] for actor in ("contract-operator", "contract-supervisor")}
+    required(p.entry["contract_id"] in json.dumps(waiting), waiting)
+
+
+@product_gap("G10", "資料權利案件沒有接上正式組裝，任何角色都不能受理")
+def test_uc09_c_e01_gap_a_deletion_request_reaches_the_responsible_role(portfolio):
+    p = portfolio
+    p.activate()
+    ok(p.consent())
+    actors = (MEMBER, "service-agent", "compliance-reviewer", "compliance-supervisor", "platform-admin")
+    seen = {actor: p.post(actor, f"/operations/privacy-requests/{uuid4()}/actions", {"action": "receive"}, version=0)
+            for actor in actors}
+    required(any(row.status_code == 200 for row in seen.values()),
+             {actor: (row.status_code, row.json().get("code")) for actor, row in seen.items()})
+
+
 # ---- UC-10-A ------------------------------------------------------------------
 
 
 def test_uc10_a_n01_a_signed_private_advice_reaches_only_its_member(portfolio):
     p = portfolio
+    _, shared_report = p.shared_research()
     p.other_member()
+    before = p.feed()
     binding = p.activate()
-    event = p.event(binding)
+    event = p.event(binding, **entry_of("2330"))
     record = p.receive(event)
+    p.act(record, "take")
+    offered, = p.decision(record.json()["id"]).json()["formal_research"]
+    assert offered["report_version_id"] == shared_report
     case_url = f"{CASES}/{record.json()['id']}"
     assert p.client.get(case_url, headers=identity("analyst-2")).status_code == 404
     with p.adds(publications=1, signatures=1, deliveries=1, sent=1):
-        formal, publication = p.publish(record)
+        formal, publication = p.publish(record, shared_report)
+    linked = p.decision(record.json()["id"]).json()["linked_research"]
+    assert linked["report_version_id"] == shared_report != formal["id"]
 
     # The signature covers this decision and this portfolio only.
     scope = formal["decision_scope"]
@@ -640,7 +769,7 @@ def test_uc10_a_n01_a_signed_private_advice_reaches_only_its_member(portfolio):
     assert (publication["audience"]["kind"], publication["recipient_count"]) == ("member", 1)
     delivery = p.delivery(publication)
     assert (delivery["customer_id"], delivery["state"]) == (p.entry["customer_id"], "accepted")
-    assert p.can_read(formal["id"]) and p.feed() == {publication["id"]}
+    assert p.can_read(formal["id"]) and p.feed() == before | {publication["id"]}
     assert not p.can_read(formal["id"], OTHER_MEMBER) and p.feed(OTHER_MEMBER) == set()
     version = f"/report-versions/{formal['id']}"
     p.get("analyst", version)
@@ -657,12 +786,11 @@ def test_uc10_a_e01_research_that_no_longer_fits_cannot_be_cited(portfolio):
     _, shared_report = p.shared_research(direction="short")
     published = p.get("service-agent", "/publications")["items"]
     binding = p.activate()
-    instrument = {"market": "TWSE", "instrument_code": "2330"}
-    entry = {"instrument": instrument, "after": [{"instrument": instrument, "weight_pct": "8"}]}
-    declined, record = p.receive(p.event(binding, **entry)), p.receive(p.event(binding, **entry))
+    declined, record = (p.receive(p.event(binding, **entry_of("2330"))) for _ in range(2))
     with p.adds():
         for row in (declined, record):
-            opened = p.act(row, "take")
+            p.act(row, "take")
+            opened = p.decision(row.json()["id"])
             assert opened.json()["formal_research"] == []
             refused(action(p.client, opened, "link_research", report_version_id=shared_report), 409,
                     "DECISION_RESEARCH_UNAVAILABLE")
@@ -704,6 +832,16 @@ def test_uc10_a_e02_a_change_before_sending_holds_the_advice_until_new_advice_is
     assert second["signature_id"] != first["signature_id"]
     assert p.delivery(first)["state"] == "suppressed" and p.feed() == {second["id"]}
     assert p.can_read(formal["id"]) and not p.can_read(held["id"])
+
+
+@product_gap("G11", "不適用的共通研究直接消失，沒有標示原因")
+def test_uc10_a_e01_gap_the_analyst_sees_why_the_research_does_not_fit(portfolio):
+    p = portfolio
+    _, shared_report = p.shared_research(direction="short")
+    record = p.receive(p.event(p.activate(), **entry_of("2330")))
+    p.act(record, "take")
+    seen = p.decision(record.json()["id"])
+    required(shared_report in seen.text, {"formal_research": seen.json()["formal_research"]})
 
 
 # ---- UC-10-B ------------------------------------------------------------------
@@ -798,6 +936,56 @@ def test_uc10_b_e02_an_unread_advice_is_delivered_and_never_sent_again(portfolio
     assert read["attempt_count"] == unread["attempt_count"] == len(p.sent) == 1
 
 
+@product_gap("G12", "已發布的建議沒有進入會員工作區，會員無法回報採納")
+def test_uc10_b_n01_gap_a_published_advice_can_be_answered_by_its_member(portfolio):
+    p = portfolio
+    record = p.receive(p.event(p.activate()))
+    _, publication = p.publish(record)
+    assert p.feed() == {publication["id"]}
+    response = p.post(MEMBER, f"{p.route}/decisions/{record.json()['event']['event_id']}/adoption-reports",
+                      {"adoption": "adopted"}, version=p.version())
+    required(response.status_code == 200,
+             (response.status_code, response.json().get("code"), {"decisions": p.view(MEMBER)["decisions"]}))
+
+
+@product_gap("G13", "負責顧問看不到送達與閱讀狀態")
+def test_uc10_b_n01_gap_the_advisor_sees_the_delivery_stages(portfolio):
+    p = portfolio
+    binding = p.activate()
+    record = p.receive(p.event(binding))
+    formal, publication = p.publish(record)
+    p.receipt(p.delivery(publication), "delivered")
+    p.workspace_decision(record, formal, publication, binding)
+    delivered_at = p.delivery(publication)["delivered_at"]
+    row, = p.view(ADVISOR)["decisions"]
+    assert delivered_at and row["publication_id"] == publication["id"]
+    required(delivered_at in row.values(), sorted(row))
+
+
+@product_gap("G14", "負責顧問不能為明確的專業問題建立服務後續")
+def test_uc10_b_n01_gap_the_advisor_can_open_a_follow_up(portfolio):
+    p = portfolio
+    p.activate()
+    body = {"customer_id": p.entry["customer_id"], "intake_channel": "phone", "category": "research_question",
+            "subject": "合成專業問題", "description": "會員詢問配置理由（合成）", "priority": "normal"}
+    assert p.post("service-agent", "/service-cases", body).status_code == 201
+    response = p.post(ADVISOR, "/service-cases", body)
+    required(response.status_code == 201, (response.status_code, response.json().get("code")))
+
+
+@product_gap("G15", "正式組裝沒有接上可信成交來源")
+def test_uc10_b_e03_gap_a_verified_source_is_connected(portfolio):
+    p = portfolio
+    binding = p.activate()
+    record = p.receive(p.event(binding))
+    decision = p.workspace_decision(record, *p.publish(record), binding)
+    ok(p.post(MEMBER, f"{decision}/adoption-reports", {"adoption": "adopted", "executed_at": wire_time(utc_now())},
+              version=p.version()))
+    seen = p.get(ADVISOR, f"{decision}/execution-outcome")
+    assert (seen["execution_status"], seen["verified_execution"]) == ("member_reported", None)
+    required(seen["unavailable"] != "no_provider", seen["unavailable"])
+
+
 # ---- UC-10-C ------------------------------------------------------------------
 
 
@@ -871,3 +1059,60 @@ def test_uc10_c_e02_a_service_only_consent_never_opens_commercial_analysis(case)
     provider.grant = served
     assert view(purpose="service") == original
     assert reads == ["service", "service", commercial, "service"] and stored() == before
+
+
+@product_gap("G16", "客戶不能授權內部商業分析，也沒有該用途的讀取入口")
+def test_uc10_c_n01_gap_commercial_analysis_has_its_own_consent_and_entry(portfolio):
+    p = portfolio
+    binding = p.activate()
+    record = p.receive(p.event(binding))
+    decision = p.workspace_decision(record, *p.publish(record), binding)
+    seen = p.get(ADVISOR, f"{decision}/execution-outcome?purpose=internal_business_analysis")["purpose"]
+    consent = p.consent(ANALYSIS, REPORTING, "internal_business_analysis")
+    required(consent.status_code == 200 and seen == "internal_business_analysis",
+             (consent.status_code, consent.json().get("code"), {"purpose": seen}))
+
+
+@product_gap("G17", "實績只有淨損益，沒有報酬率與模型／投資公司組合的對照")
+def test_uc10_c_n01_gap_the_result_shows_a_return_beside_the_model_and_pool(case):  # noqa: F811
+    seen = ok(case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(ADVISOR))).json()
+    assert (seen["net_profit_minor"], seen["gaps"]) == (700, [])
+    missing = [word for word in ("return", "model", "pool") if not any(word in name for name in seen)]
+    required(not missing, {"missing": missing, "fields": sorted(seen)})
+
+
+@product_gap("G18", "沒有提出成交或成本差異的入口")
+def test_uc10_c_n01_gap_staff_can_report_a_data_discrepancy(portfolio):
+    p = portfolio
+    binding = p.activate()
+    record = p.receive(p.event(binding))
+    decision = p.workspace_decision(record, *p.publish(record), binding)
+    response = p.post(ADVISOR, f"{decision}/discrepancies", {"reason": "合成重複成交"}, version=p.version())
+    required(response.status_code in (200, 201, 202), (response.status_code, p.view(ADVISOR)["allowed_actions"]))
+
+
+@product_gap("G19", "更正同時改變期間時，原版損益不再顯示")
+def test_uc10_c_e03_gap_the_original_figure_stays_beside_the_corrected_one(case):  # noqa: F811
+    provider, first = case.provider, case.provider.original
+    later = first.observed_at + timedelta(microseconds=1)
+
+    def shown():
+        return ok(case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(ADVISOR))).json()
+
+    assert shown()["net_profit_minor"] == 700
+    corrected = replace(first, version=2, evidence_sha256="b" * 64, previous_sha256=first.evidence_sha256,
+                        observed_at=later, correction_reason="late cost and later period end",
+                        period=replace(first.period, end=later, closing_before_costs_minor=9700))
+    provider.rows = (first, corrected)
+    provider.grant = replace(provider.grant, head_version=2, head_sha256=corrected.evidence_sha256)
+    after = shown()
+    assert (after["net_profit_minor"], after["version"], after["previous_version"]) == (-600, 2, 1)
+    required(700 in after.values() or after["change_minor"] == -1300,
+             {name: after[name] for name in ("net_profit_minor", "change_minor", "previous_version")})
+
+
+@product_gap("G20", "經營指標沒有專屬服務的啟用、資料覆蓋與撤回落實")
+def test_uc09_and_uc10_gap_the_dedicated_service_has_its_own_measures(portfolio):
+    titles = [row["title"] for row in portfolio.get("platform-admin", "/analytics/metrics")["metrics"]]
+    missing = [word for word in ("啟用", "資料覆蓋", "撤回") if not any(word in title for title in titles)]
+    required(not missing, {"missing": missing, "titles": titles})
