@@ -12,7 +12,7 @@
 | contain | 無 | 影響待查時亦可記錄核實的限定圍堵證據。沒有停帳、改權限或系統操作 |
 | preserve | 無 | 獨立記錄保全證明，不刪除、釋放或改寫原件 |
 | approve | digest | 範圍已明、兩項控制齊備、修復與通報方案完整。核定人須與本版製單人不同，且符合當前有效的原核定證明 |
-| verify | 無 | 讀取綁本版核定 ID 的修復驗證，保留每次 passed 或 failed。只以最新驗證判定修復軸 |
+| verify | 無 | 讀取綁本版核定 ID 的修復驗證，保留每次 passed 或 failed。只以最新驗證判定修復軸。驗證人不得在本案任一來源版本執行過 contain，換版不解除此限制，違反時回 403 `INCIDENT_INDEPENDENT_VERIFICATION_REQUIRED`，只新增一筆拒絕稽核。這是合成治理規則，不是已核定的正式職權。評估、保全及核定人能否驗證尚待核定，目前只看逐案授權 |
 | lookup | operation_id | 對已核准的單筆原通知查回執，保留查詢時間與原觀察。沒有發送或重送能力 |
 
 - `IncidentAccess.allowed` 必須依現行任職、原生職責、租戶、原案、用途及動作明示授權。緊急處置的範圍、核准、時效及事後稽核由權威來源負責。缺 port、停用、非人員、無角色或缺逐案授權均拒絕。既有 [RecoveryAccess](../../../../apps/api/src/modules/people/policy.py) 和原筆恢復職務無此授權。測試中使用的角色不構成新 RBAC 對應。
