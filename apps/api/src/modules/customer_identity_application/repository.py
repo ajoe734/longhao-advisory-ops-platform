@@ -96,6 +96,28 @@ class StoreState:
             key=lambda row: (row.created_at, row.id),
         )
 
+    def unresolved_identities(self, tenant_id: str) -> set[str]:
+        """Customers proposed as a duplicate whose pair has no conclusion yet.
+
+        Only the proposed duplicate waits. The known customer must not be stopped
+        by an account that shares a phone number. A request for evidence closes
+        its case, but only a later decision on the same two customers settles them.
+        """
+        cases = [case for (tenant, _), case in self.merge_cases.items() if tenant == tenant_id]
+        concluded: dict[frozenset[str], datetime] = {}
+        for case in cases:
+            if case.decided_at is not None and not case.evidence_requested:
+                pair = frozenset((case.source_customer_id, case.target_customer_id))
+                concluded[pair] = max(case.decided_at, concluded.get(pair, case.decided_at))
+        waiting = set()
+        for case in cases:
+            settled = concluded.get(frozenset((case.source_customer_id, case.target_customer_id)))
+            if case.status == "proposed" or (
+                case.evidence_requested and (settled is None or settled < case.decided_at)
+            ):
+                waiting.add(case.source_customer_id)
+        return waiting
+
     def correction_job_id(self, request: RegistrationCorrectionRequest) -> str | None:
         matches = [
             job.id for (tenant, _), job in self.jobs.items()
