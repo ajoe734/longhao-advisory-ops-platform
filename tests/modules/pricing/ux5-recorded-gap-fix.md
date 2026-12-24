@@ -2,7 +2,7 @@
 
 修正 [DEV-15 缺口表](ux5-pricing-subflow-behavior.md)的 G2：未核准、超負荷或暫停的方案仍可報價，客戶接受後也照樣放行。成果接回 [UX5-PRICING](../../../project/ux-v5-workpackets/UX5-PRICING.md) 的 W01、W04、W05，原卡狀態、相依與正式驗收不變。
 
-**目前不能交審。** 新案例 38 個全部通過，但三個既有測試檔不在本卡範圍，未更新前全套為紅燈。所需修改見[待補範圍](#待補範圍)。
+新案例 38 個全部通過，`tests/modules/pricing` 全套退出 0。92 個既有 PostgreSQL 案例在本機略過，須以候選版本的 hosted PG16 結果為準。
 
 ## 選擇理由
 
@@ -26,9 +26,11 @@
 - 客戶的接受回執照樣保存。`blocked` 表示客戶已同意，但公司目前不能承接。接受仍不等於契約生效。
 - 每次建立、修訂與核准都把方案版本摘要、方案狀態版與讀數編號存入該版報價狀態。兩個儲存庫共用同一份編碼，PostgreSQL 不需改表。舊資料沒有這個欄位也能讀取，報價摘要不變。
 - 方案核准不等於個別報價授權。沒有現行公司政策時仍只能試算。
-- `commands.py` 的核准、預覽與接受重查原本只查政策，三處都改為同時查方案。沒有留下繞過關卡的舊路徑。
+- `commands.py` 的核准、預覽與接受重查原本只查政策，三處都改為同時查方案。搜尋 `apps/api/src`，`customer_preview`、`accepted_for_application`、`revise` 與 `decide` 只經 `QuoteCommands` 呼叫，沒有繞過關卡的舊路徑。
 
 ## 重現與結果
+
+`python3` 須有 pytest 與 fastapi。Node 測試也會呼叫它，本機要先把 `.venv/bin` 放進 `PATH`。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
@@ -45,8 +47,13 @@ python3 -m pytest -q --runxfail --tb=line -p no:cacheprovider tests/modules/pric
 | `7f4cc7eb`，產品碼同基準 | 新案例 | 1 | 31 失敗、4 通過 |
 | `e727f2eb` 乾淨匯出 | 新案例 | 0 | 38 通過、0 略過 |
 | `e727f2eb` 乾淨匯出 | 全套 pytest | 1 | 317 通過、54 失敗、67 錯誤、3 xfail、92 略過 |
-| `e727f2eb` 加待補修改 | 全套 pytest | 0 | 425 通過、17 xfail、92 略過 |
-| `e727f2eb` 加待補修改 | Node | 0 | 85 通過 |
+| `5e306120` | 新案例 | 0 | 38 通過、0 略過 |
+| `5e306120` | 全套 pytest | 0 | 425 通過、17 xfail、92 略過 |
+| `5e306120` | Node | 0 | 85 通過、0 略過 |
+| `5e306120` | `tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py` | 0 | 18 通過 |
+| `5e306120` 的測試搭配 `7f4cc7eb` 的產品碼 | 缺口與組裝兩檔 | 1 | 6 失敗、36 通過、17 xfail |
+
+`5e306120` 已合併 `origin/dev@cbeb4d58`，其後只改本文件。最後一列的 6 個失敗是 G2 的 5 例與缺少 `plan` 介面的 1 例，換回修正後的產品碼全部通過。
 
 修正前，容量已滿的方案仍可建立報價：
 
@@ -68,170 +75,15 @@ E        +        where json = <Response [201 Created]>.json
 
 略過的 92 例都在既有的 `test_ux5_quote_persistence.py` 與 `test_ux5_plan_persistence.py`，需 hosted PostgreSQL 16，本 VM 未執行。新案例的 PostgreSQL 部分用替身連線跑正式轉接層，不驗證 SQL、RLS 或資料表限制，這些仍以 CI 的 `pg16-module-storage` 為準。
 
-## 待補範圍
+## 既有測試的調整
 
-請 Supervisor 將下列檔案加入 `write_scopes`。斷言都沒有放寬，G2 的四個 strict xfail 標記因修正後通過而須移除。
+`e727f2eb` 使三個既有測試檔失敗，Supervisor 已補入範圍，於 `a21bf3df` 更新。斷言都沒有放寬，其他缺口的 xfail 未動。
 
 | 檔案 | 修改 |
 | --- | --- |
-| `tests/modules/pricing/test_ux5_quote_commands.py` | 共用替身 `Sources` 補 `plan`，回傳同租戶的合成核准方案 |
-| `tests/modules/pricing/test_ux5_pricing_subflow_behavior.py` | 移除四個 G2 標記，合成方案改用報價所屬租戶 |
-| `tests/modules/pricing/test_ux5_pricing_composition.py` | 缺少介面的案例加入 `plan` |
-
-<details><summary>已驗證的修改全文</summary>
-
-```diff
-diff --git a/tests/modules/pricing/test_ux5_pricing_composition.py b/tests/modules/pricing/test_ux5_pricing_composition.py
-index aafde412..4a9329e9 100644
---- a/tests/modules/pricing/test_ux5_pricing_composition.py
-+++ b/tests/modules/pricing/test_ux5_pricing_composition.py
-@@ -69,7 +69,7 @@ def create(client, cmd=CREATE_CASE):
-     ("quote_repository", "read", "QUOTE_PERSISTENCE_UNAVAILABLE"),
-     ("quote_repository", "write", "QUOTE_PERSISTENCE_UNAVAILABLE"),
-     *(("quote_authority", name, "QUOTE_AUTHORITY_UNAVAILABLE")
--      for name in ("scope", "fixed_terms", "current_policy", "verified_review", "verified_receipt")),
-+      for name in ("scope", "fixed_terms", "current_policy", "plan", "verified_review", "verified_receipt")),
-     ("assessment_authority", "current", "ASSESSMENT_AUTHORITY_UNAVAILABLE"),
-     ("assessment_source", "load", "ASSESSMENT_AUTHORITY_UNAVAILABLE"),
- ])
-diff --git a/tests/modules/pricing/test_ux5_pricing_subflow_behavior.py b/tests/modules/pricing/test_ux5_pricing_subflow_behavior.py
-index 7c6ddd52..52139a4f 100644
---- a/tests/modules/pricing/test_ux5_pricing_subflow_behavior.py
-+++ b/tests/modules/pricing/test_ux5_pricing_subflow_behavior.py
-@@ -33,7 +33,9 @@ from qa.test_ux_v4_compliance import CompanyAuthorityFixture
- from qa.test_ux_v4_matching import TwoTenantAuthenticator
- from qa.test_ux_v4_subscriptions import SubscriptionSeeder
- from test_ux5_assessment_authority import EVIDENCE, GRANT, REF, SNAPSHOT, FakeAuthority, FakeSource
--from test_ux5_plan_versions import HOUR, LIVE, QUOTE_TERMS, TERMS as PLAN_TERMS, active, blocked, decide, reading
-+from test_ux5_plan_versions import (
-+    HOUR, KINDS, LIVE, NOW, QUOTE_TERMS, TERMS as PLAN_TERMS, Plan, basis, blocked, decide, reading, submit,
-+)
- from test_ux5_quote_commands import Sources
- 
- 
-@@ -61,8 +63,16 @@ def actor_id(persona):
-     return PERSONAS_BY_KEY[persona].principal().actor_id
- 
- 
-+def active(host, terms=PLAN_TERMS):
-+    """An approved plan of the quote's own tenant."""
-+    tenant = host.world.tenant_id
-+    return decide(submit(Plan.draft(
-+        tenant_id=tenant, plan_id="plan-a", terms=terms, maker_id="maker-a", now=NOW,
-+        bases=tuple(basis(terms, kind, tenant_id=tenant) for kind in KINDS))))
-+
-+
- class Originals(Sources):
--    """The server-side originals. plan() is offered for a later wiring; nothing calls it today."""
-+    """The server-side originals, including the plan every sale step must pass."""
- 
-     def __init__(self):
-         super().__init__()
-@@ -192,7 +202,7 @@ def case(host):
-         tenant_id=host.world.tenant_id, service_code=QUOTE_TERMS.service_code,
-         offer_version=QUOTE_TERMS.offer_version, version=1, evidence_id="synthetic-policy",
-         effective_from=LIVE - HOUR, valid_until=END + HOUR)
--    host.originals.service_plan = active()
-+    host.originals.service_plan = active(host)
-     return Case(host, host.originals, host.member["customer_id"], host.member["contract_id"])
- 
- 
-@@ -238,14 +248,12 @@ def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host):
-     assert [path for _, path in operations if not path.startswith((QUOTES, "/pricing/opportunities"))]
- 
- 
--@gap("G2: quote commands never ask for an approved plan")
- def test_gap_a_n01_a_plan_that_was_never_approved_cannot_be_quoted(case):
-     case.originals.service_plan = None
-     response = case.create()
-     assert not response.is_success, (response.status_code, response.json()["status"])
- 
- 
--@gap("G2: quote commands never read capacity or a suspension")
- @pytest.mark.parametrize("state", ["capacity_insufficient", "suspended"])
- def test_gap_a_e03_a_plan_that_stopped_new_business_takes_no_new_quote(case, state):
-     before = Case(case.host, case.originals, case.customer, case.contract)
-@@ -296,7 +304,7 @@ def quote_member_service(case, **changes):
-     terms = current_service(case.host, **changes)
-     case.originals.policy = replace(case.originals.policy, service_code=terms["service_code"])
-     case.originals.terms["terms-1"] = quoted = replace(QUOTE_TERMS, **terms)
--    plan = case.originals.service_plan = active(replace(PLAN_TERMS, **{
-+    plan = case.originals.service_plan = active(case.host, replace(PLAN_TERMS, **{
-         name: getattr(quoted, name) for name in ("service_code", "service_scope", "package_version_id",
-                                                  "tax_mapping_version", "amount", "relationship")}))
-     try:
-@@ -564,7 +572,6 @@ def test_gap_d_e02_a_start_date_that_conflicts_with_the_contract_is_shown(host,
-         str(end), days, approved.json()["status"])
- 
- 
--@gap("G2: an accepted quote ignores capacity that was lost afterwards")
- def test_gap_d_e03_lost_capacity_is_shown_on_an_accepted_quote(case):
-     ok(case.approved().receipt("accepted"))
-     if not case.accepted():
-@@ -654,7 +661,6 @@ def test_gap_e_n01_the_original_opportunity_records_the_refusal(host, case):
-     assert after != before, after["state"]
- 
- 
--@gap("G2: losing capacity does not stop an approved quote that was not sent")
- def test_gap_e_e01_lost_capacity_stops_an_unsent_quote(case):
-     ok(case.approved().preview())
-     case.originals.service_plan = decide(case.originals.service_plan, "suspend", LIVE)
-diff --git a/tests/modules/pricing/test_ux5_quote_commands.py b/tests/modules/pricing/test_ux5_quote_commands.py
-index 423ef443..3f122ee5 100644
---- a/tests/modules/pricing/test_ux5_quote_commands.py
-+++ b/tests/modules/pricing/test_ux5_quote_commands.py
-@@ -13,9 +13,11 @@ import pytest
- 
- from longhao_platform.types import Command, PlatformError, Principal
- from modules.pricing.commands import QuoteCommands, QuoteScope
-+from modules.pricing.plans import VerifiedAvailability
- from modules.pricing.quotes import FixedTerms, VerifiedPolicy, VerifiedReceipt, VerifiedReview
- from modules.pricing.repository import SQLiteQuoteRepository
- from qa.test_ux_v4_subscriptions import platform as subscription_platform
-+from test_ux5_plan_versions import KINDS, TERMS as PLAN_TERMS, Plan, basis, decide
- 
- 
- START = datetime(2026, 12, 18, tzinfo=UTC)
-@@ -44,6 +46,21 @@ ACCEPT = command("receive_quote_receipt", 2, evidence_id="accept")
- REVISE = command("revise_quote", 3, terms_ref="terms-2")
- 
- 
-+HOUR = timedelta(hours=1)
-+PLAN = replace(PLAN_TERMS, effective_from=START, valid_until=END + timedelta(days=90), **{
-+    name: getattr(TERMS, name) for name in ("service_code", "service_scope", "offer_version", "package_version_id",
-+                                            "tax_mapping_version", "amount", "relationship")})
-+
-+
-+def plan_for(tenant):
-+    """An approved synthetic plan for TERMS, with room for new business."""
-+    bases = tuple(basis(PLAN, kind, tenant_id=tenant, effective_from=START - 3 * HOUR,
-+                        valid_until=PLAN.valid_until + HOUR) for kind in KINDS)
-+    plan = Plan.draft(tenant_id=tenant, plan_id="plan-a", terms=PLAN, bases=bases, maker_id="maker",
-+                      now=START - 2 * HOUR)
-+    return decide(plan.submit(expected_version=1, actor_id="maker", now=START - 2 * HOUR), at=START - HOUR)
-+
-+
- class Sources:
-     """Only upstream lookups are synthetic. Never derive evidence from a requested digest."""
-     def __init__(self):
-@@ -68,6 +85,14 @@ class Sources:
-     def current_policy(self, scope, terms):
-         return self.policy
- 
-+    def plan(self, scope, terms):
-+        plan = plan_for(scope.tenant_id)
-+        version = plan.releases[0].snapshot
-+        return plan, VerifiedAvailability(
-+            tenant_id=version.tenant_id, plan_id=version.plan_id, version_digest=version.digest,
-+            evidence_id="reading", basis_ids=tuple(b.evidence_id for b in version.bases), committed=0,
-+            overloaded=False, observed_at=self.now, valid_until=self.now + HOUR)
-+
-     def verified_review(self, principal, snapshot, evidence_id):
-         return self.reviews.get(evidence_id)
- 
-```
-
-</details>
+| `test_ux5_quote_commands.py` | 共用替身 `Sources` 補 `plan`，回傳同租戶的合成核准方案。PostgreSQL 案例也用這個替身 |
+| `test_ux5_pricing_subflow_behavior.py` | 移除 G2 的四個 strict xfail 標記，共 5 例。合成方案改用報價所屬租戶，因為別的租戶的方案會被拒絕 |
+| `test_ux5_pricing_composition.py` | 缺少介面的案例加入 `plan` |
 
 ## 接回原卡
 
