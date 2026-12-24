@@ -227,6 +227,36 @@ def _current_basis(doc: dict[str, Any], signed_at: datetime, now: datetime) -> b
     )
 
 
+def _support_view(doc: dict[str, Any]) -> dict[str, Any]:
+    """What the analyst compares with the decision, copied from the signed support evidence."""
+    return {
+        "direction": doc["direction"], "supported_decision_types": doc["supported_decision_types"],
+        "as_of": doc["as_of"], "valid_until": doc["valid_until"],
+        "assumptions": [{key: row[key] for key in ("id", "statement", "valid_until")} for row in doc["assumptions"]],
+        "risks": [{key: row[key] for key in ("code", "summary")} for row in doc["risks"]],
+    }
+
+
+def _support_gaps(doc: dict[str, Any] | None, direction: str | None, decision_type: str, now: datetime) -> list[str]:
+    if doc is None:
+        return ["缺少可核驗的支持範圍證據"]
+    gaps = []
+    if doc.get("direction") != direction:
+        gaps.append("方向與本次決策相反")
+    elif decision_type not in (_non_empty_str_list(doc.get("supported_decision_types")) or []):
+        gaps.append("未支持本次決策類型")
+    if not _active_window(doc, now):
+        gaps.append("報告依據已逾適用時間")
+    assumptions = doc.get("assumptions")
+    if not isinstance(assumptions, list) or not assumptions or not all(
+        isinstance(row, dict) and row.get("status") == "active" and _active_window(row, now) for row in assumptions
+    ):
+        gaps.append("重要假設已過期或失效")
+    if not doc.get("risks"):
+        gaps.append("未揭露風險")
+    return gaps
+
+
 def _supports_audience(
     doc: dict[str, Any], case: DecisionCase, version: ReportVersion,
     source: ResearchCandidate, publication: Publication,
@@ -566,8 +596,84 @@ class SyntheticResearch:
                 "report_content_sha256": version.report_content_sha256,
                 "signed_at": wire_time(version.signed_at),
                 "published_at": wire_time(active_publication.published_at),
+                "support": _support_view(doc),
             })
         return sorted(eligible, key=lambda row: (row["published_at"], row["report_version_id"]), reverse=True)[:50]
+
+    def explain_exclusions(self, case: DecisionCase, now: datetime) -> list[dict[str, Any]]:
+        """Signed shared reports on the same instrument that ``find_shared`` leaves out, and why.
+
+        The same instrument alone never makes a report usable, so each one names its gap."""
+        tenant = case.source.tenant_id
+        if tenant != self.world.tenant_id:
+            return []
+        usable = {row["report_version_id"] for row in self.find_shared(case, now)}
+        target = case.event["instrument"]
+
+        def read_m07(state: ReportState) -> list[tuple[ReportVersion, AdvisoryReport, bool]]:
+            replaced = {row.supersedes_version_id for (t, _), row in state.versions.items() if t == tenant}
+            revoked = {row.signature_id for (t, _), row in state.revocations.items() if t == tenant}
+            rows = []
+            for (owner, _), version in state.versions.items():
+                report = state.reports.get((tenant, version.report_id))
+                scope = version.decision_scope
+                if (
+                    owner != tenant or version.status not in {"signed", "superseded", "withdrawn"} or version.id in usable
+                    or version.research_intake_only is not False or report is None
+                    # Member research is never disclosed as a candidate, not even as an excluded one.
+                    or scope is not None and scope.get("portfolio_kind") != "model"
+                    or not any(_instrument_matches(ref, target) for ref in report.instrument_refs)
+                ):
+                    continue
+                current = version.status == "signed" and version.id not in replaced and version.signature_id not in revoked
+                rows.append((version, report, current))
+            return rows
+
+        found = self._read_repo("M07", read_m07)
+        published = self._read_repo("M08", lambda state: {
+            row.report_version_id for (t, _), row in state.publications.items() if t == tenant and row.state == "published"
+        })
+        excluded = []
+        for version, report, current in found:
+            reasons = []
+            if not current:
+                reasons.append("報告已撤回或由新版取代")
+            elif version.id not in published:
+                reasons.append("報告未在發布中")
+            if not version.valid_from <= now < version.valid_until:
+                reasons.append("報告已逾有效期間")
+            reasons.extend(_support_gaps(
+                _extract_support_scope(self._shared_evidence(version), target), _case_direction(case),
+                case.event["decision_type"], now,
+            ))
+            excluded.append({
+                "report_id": report.id, "report_version_id": version.id, "title": report.title,
+                "version_number": version.version_number, "reasons": reasons or ["適用受眾、簽章或證據核驗未通過"],
+            })
+        return sorted(excluded, key=lambda row: (row["title"], row["version_number"]))[:50]
+
+    def delivery_impact(self, case: DecisionCase) -> dict[str, Any]:
+        """Reports signed for this decision, and the publications customers received from them."""
+        tenant = case.source.tenant_id
+        versions = self._read_repo("M07", lambda state: {
+            row.id: (row.signature_id is not None, (row.decision_scope or {}).get("event_sha256"))
+            for (t, _), row in state.versions.items()
+            if t == tenant and row.source_candidate_id == case.candidate_id and case.candidate_id is not None
+            and (row.signature_id is not None or row.status not in {"superseded", "withdrawn"})
+        })
+        publications = self._read_repo("M08", lambda state: sorted((
+            {
+                "publication_id": row.id, "report_version_id": row.report_version_id, "state": row.state,
+                "recipient_count": row.recipient_count, "event_sha256": versions[row.report_version_id][1],
+                "published_at": wire_time(row.published_at) if row.published_at else None,
+            }
+            for (t, _), row in state.publications.items() if t == tenant and row.report_version_id in versions
+        ), key=lambda row: (row["published_at"] or "", row["publication_id"])))
+        signed = sum(is_signed for is_signed, _ in versions.values())
+        return {
+            "state": "affected" if any(row["published_at"] for row in publications) else "none",
+            "signed_reports": signed, "unsigned_reports": len(versions) - signed, "publications": publications,
+        }
 
     def handoff(self, case: DecisionCase, correlation_id: str) -> tuple[str, str]:
         tenant = case.source.tenant_id
@@ -614,6 +720,10 @@ class SyntheticResearch:
             )
             result = validation_result.data
         except DomainError as exc:
+            if exc.code in {"event_payload_conflict", "idempotency_conflict"}:
+                # An interrupted handoff already opened the candidate on a version since replaced.
+                raise PlatformError(409, "DECISION_HANDOFF_VERSION_CONFLICT",
+                                    "先前中斷的交接已以被取代的版本建立候選。請不採用本案，並由來源建立新事件。") from exc
             raise PlatformError(503, "DECISION_RESEARCH_PENDING", "候選交接未確認，請重試同一筆操作。", retryable=True) from exc
         self.world.relay()
         review_id = result.get("review_case_id")

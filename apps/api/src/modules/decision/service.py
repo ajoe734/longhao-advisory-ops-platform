@@ -17,14 +17,24 @@ READ_ROLES = frozenset({"analyst", "analyst_reviewer", "research_supervisor"})
 WRITE_ROLES = frozenset({"analyst", "research_supervisor"})
 STAGES = {
     "take": "opened", "request_evidence": "needs_evidence", "return_to_source": "returned",
-    "reopen": "opened", "link_research": "handed_off", "supplement": "handed_off",
+    "reopen": "opened", "link_research": "handed_off", "supplement": "handed_off", "decline": "declined",
 }
 HANDOFF_ACTIONS = frozenset({"link_research", "supplement"})
 SOURCE_CHECKS = frozenset({"take", "reopen", "retain_original", "assign_research", *HANDOFF_ACTIONS})
+SUPERVISOR_ACTIONS = frozenset({"retain_original", "adopt_version", "assign_research", "set_deadline"})
+CONFLICT_ACTIONS = frozenset({"retain_original", "adopt_version"})
+# Each action accepts only its own fields. The first set is mandatory.
+ACTION_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "link_research": (frozenset({"report_version_id"}), frozenset()),
+    "assign_research": (frozenset({"analyst_id"}), frozenset()),
+    "set_deadline": (frozenset({"due_at"}), frozenset()),
+    "request_evidence": (frozenset(), frozenset({"items", "due_at"})),
+}
 TERMINAL_STATES = {
     "DECISION_SOURCE_EXPIRED": "source_expired", "DECISION_MEMBER_BINDING_EXPIRED": "source_expired",
     "DECISION_SOURCE_WITHDRAWN": "source_withdrawn", "DECISION_MEMBER_BINDING_INACTIVE": "source_withdrawn",
 }
+CLOSED_STATES = frozenset({*TERMINAL_STATES.values(), "declined"})
 _LINKED_RESEARCH_FIELDS = (
     "report_id", "report_version_id", "publication_id", "title",
     "version_number", "report_content_sha256", "signed_at", "published_at",
@@ -49,6 +59,8 @@ def _conflict_view(row: dict[str, Any], original: dict[str, Any]) -> dict[str, A
         if event["portfolio"] == original["portfolio"] and "rationale" in fields:
             rationale = event["rationale"]
     return {
+        # Decisions recorded before a choice existed could only keep the original.
+        "resolution": row.get("resolution") or ("retained" if row.get("resolved_at") else None),
         **{key: row.get(key) for key in (
             "payload_sha256", "event_version", "received_at", "resolved_at", "resolution_reason",
             "resolved_by", "query_state", "query_reason", "source_time", "queried_at", "authority_sha256",
@@ -80,6 +92,13 @@ class DecisionCase:
     # differently-hashed resend of the same event_id.
     source_block: dict[str, Any] | None = None
     source_history: list[dict[str, Any]] = field(default_factory=list)
+    # What was asked of the source, and the versions an authorised person replaced.
+    evidence_requests: list[dict[str, Any]] = field(default_factory=list)
+    superseded_versions: list[dict[str, Any]] = field(default_factory=list)
+    # When the platform first received the content now in ``event``. None: ``received_at``.
+    event_received_at: datetime | None = None
+    # BIZ-RES-01 is pending, so no limit is derived. Only a supervisor sets one, per case.
+    deadline: dict[str, Any] | None = None
 
     @property
     def source_blocked(self) -> bool:
@@ -87,7 +106,7 @@ class DecisionCase:
 
     @property
     def terminal(self) -> bool:
-        return self.state in TERMINAL_STATES.values()
+        return self.state in CLOSED_STATES
 
     def __post_init__(self) -> None:
         # Older cases retained their dispatch stage even after a confirmed loss.
@@ -98,8 +117,28 @@ class DecisionCase:
     def conflict_pending(self) -> bool:
         return any(row["resolved_at"] is None for row in self.conflicts.values())
 
+    @property
+    def next_step(self) -> str:
+        """The one thing that moves this case on, for whoever reads the queue."""
+        if self.terminal:
+            return "closed"
+        pending = [row for row in self.conflicts.values() if row["resolved_at"] is None]
+        if self.source_blocked or any(row.get("query_state") is None for row in pending):
+            return "query_source"
+        if pending:
+            return "resolve_conflict"
+        if self.state == "handed_off":
+            return "continue_research" if self.assigned_analyst_id else "assign_research"
+        return {"received": "take", "opened": "select_research"}.get(self.state, "await_source")
+
+    def superseded(self, digest: str) -> dict[str, Any] | None:
+        return next((row for row in self.superseded_versions if row["event"]["payload_sha256"] == digest), None)
+
     def summary(self) -> dict[str, Any]:
         return {
+            "event_version": self.event["event_version"], "data_at": self.event["data_at"],
+            "owner_actor_id": self.owner_actor_id, "assigned_analyst_id": self.assigned_analyst_id,
+            "due_at": self.deadline["due_at"] if self.deadline else None, "next_step": self.next_step,
             "source_block": _block_view(self.source_block),
             "id": self.id, "event_id": self.event["event_id"], "portfolio": self.source.reference(),
             "instrument": self.event["instrument"], "state": self.state,
@@ -128,6 +167,8 @@ class DecisionInbox:
         eligible_analysts: Callable[[DecisionCase], list[dict[str, str]]],
         assign: Callable[[DecisionCase, Principal, str, str, str], None],
         *, clock: Callable[[], datetime] = utc_now, repository: Any | None = None,
+        explain_exclusions: Callable[[DecisionCase, datetime], list[dict[str, Any]]] | None = None,
+        find_impact: Callable[[DecisionCase], dict[str, Any]] | None = None,
     ) -> None:
         self.intake = intake
         self._find_research = find_research
@@ -135,6 +176,8 @@ class DecisionInbox:
         self._eligible_analysts = eligible_analysts
         self._assign = assign
         self._clock = clock
+        self._explain_exclusions = explain_exclusions
+        self._find_impact = find_impact
         self.repository = repository or InMemoryDecisionRepository()
 
     def ingest(
@@ -150,13 +193,14 @@ class DecisionInbox:
             quarantine_key = (tenant, event_id, digest)
             self.intake.verify_payload_hash(event)
             case = store.events.get((tenant, event_id))
+            replaced = case.superseded(digest) if case is not None else None
             if case is not None:
                 source = case.source
                 if actor != source.integration_actor_id:
                     raise PlatformError(403, "DECISION_SOURCE_SCOPE", "整合身分與原始事件來源不符。")
-                if case.event["payload_sha256"] != digest:
+                if case.event["payload_sha256"] != digest and replaced is None:
                     entry = case.conflicts.get(digest)
-                    store.ingest_keys.setdefault(request_key, (event_id, digest))
+                    store.ingest_keys.setdefault(request_key, (event_id, digest, wire_time(now)))
                     if entry is None or entry["resolved_at"] is None:
                         # Replays of decided variants cannot revise the historical decision.
                         if entry is None:
@@ -174,17 +218,22 @@ class DecisionInbox:
             else:
                 try:
                     source = self.intake.verify_source(tenant, actor, event, now)
-                except MemberSourceQuarantined as exc:
+                except PlatformError as exc:
+                    # Any other refusal says nothing about who has to correct the source.
+                    if not isinstance(exc, MemberSourceQuarantined) and exc.code != "DECISION_SOURCE_SCOPE":
+                        raise
+                    source_time = getattr(exc, "source_time", None)
                     if quarantine_key not in store.source_quarantine:
                         store.source_quarantine[quarantine_key] = {
                             "event_id": event_id, "payload_sha256": digest, "reason_code": exc.code,
                             "received_at": wire_time(now), "resolved_at": None, "correlation_id": correlation_id,
                             # The authority's own timestamp for the condition (e.g. an
                             # EXPIRED binding's effective_until), distinct from received_at.
-                            "source_time": wire_time(exc.source_time) if exc.source_time else None,
+                            "source_time": wire_time(source_time) if source_time else None,
+                            "portfolio_kind": event["portfolio"]["kind"], "event_version": event["event_version"],
                         }
                         self._record_quarantine(store, tenant, event_id, actor, exc.code, now, correlation_id)
-                    store.ingest_keys.setdefault(request_key, (event_id, digest))
+                    store.ingest_keys.setdefault(request_key, (event_id, digest, wire_time(now)))
                     return None, False, (exc.status, exc.code, exc.detail, exc.retryable)
             if previous and previous[1] != digest:
                 raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他內容。")
@@ -194,13 +243,14 @@ class DecisionInbox:
                 case = DecisionCase(str(uuid4()), source, deepcopy(event), changes, now, now)
                 self._record_change(store, case, "receive", actor, "pantheon_adapter", "analyst", None, now, correlation_id)
                 store.cases[case.id] = store.events[(tenant, event_id)] = case
-            store.ingest_keys[request_key] = (event_id, digest)
+            store.ingest_keys.setdefault(request_key, (event_id, digest, wire_time(now)))
             quarantine_row = store.source_quarantine.get(quarantine_key)
             if quarantine_row is not None and quarantine_row["resolved_at"] is None:
                 store.source_quarantine[quarantine_key]["resolved_at"] = wire_time(now)
             return {
                 "decision_case_id": case.id, "event_id": event_id, "payload_sha256": digest,
-                "status": "duplicate" if duplicate else "accepted", "received_at": wire_time(case.received_at),
+                "status": "duplicate" if duplicate else "accepted",
+                "received_at": replaced["received_at"] if replaced else wire_time(case.event_received_at or case.received_at),
             }, duplicate, None
 
         value, duplicate, error = self.repository.atomic(transaction)
@@ -251,11 +301,17 @@ class DecisionInbox:
                 and (review_id is None or case.review_case_id == review_id)
                 and self._matches_search(case, search.casefold())
             ]
+            # Work that is stopped comes first, then what a person can act on, newest decision first.
+            matches.sort(key=lambda case: datetime.fromisoformat(case.event["decided_at"]), reverse=True)
+            matches.sort(key=lambda case: 3 if case.terminal else 0 if case.conflict_pending or case.source_blocked
+                         else 2 if case.next_step == "continue_research" else 1)
             source_quarantine = [
-                {**row, "source_time": row.get("source_time")}
+                # Rows kept before the kind was recorded could only be member sources.
+                {**row, "source_time": row.get("source_time"), "event_version": row.get("event_version"),
+                 "portfolio_kind": row.get("portfolio_kind", "member")}
                 for (tenant, event_id, _), row in reversed(store.source_quarantine.items())
                 if tenant == str(principal.tenant_id) and "research_supervisor" in principal.roles
-                and kind != "model" and review_id is None and search.casefold() in event_id
+                and kind in (None, row.get("portfolio_kind", "member")) and review_id is None and search.casefold() in event_id
             ]
             counts = {
                 "pending": sum(case.state in {"received", "opened"} and not case.conflict_pending and not case.source_blocked for case in matches),
@@ -301,11 +357,10 @@ class DecisionInbox:
         report_version_id = body.get("report_version_id")
         analyst_id = body.get("analyst_id")
         target_payload_sha256 = body.get("target_payload_sha256")
-        if (
-            not reason or (action == "link_research") != (report_version_id is not None)
-            or (action == "assign_research") != (analyst_id is not None)
-        ):
-            raise PlatformError(422, "DECISION_ACTION_INVALID", "請填寫操作原因及該操作要求的研究版本或分析師。")
+        needed, optional = ACTION_FIELDS.get(action, (frozenset(), frozenset()))
+        given = {name for name in ("report_version_id", "analyst_id", "items", "due_at") if body.get(name) is not None}
+        if not reason or not needed <= given <= needed | optional:
+            raise PlatformError(422, "DECISION_ACTION_INVALID", "請填寫操作原因及該操作要求的研究版本、分析師、補充項目或期限。")
 
         def transaction(store: DecisionStore) -> tuple[dict[str, Any] | None, bool, tuple[int, str, str, bool] | None]:
             case = self._stored_case(store, principal, case_id)
@@ -316,8 +371,8 @@ class DecisionInbox:
                 return self._backfill_legacy_view(deepcopy(prior[1])), True, None
             if case.version != expected_version:
                 raise PlatformError(412, "DECISION_VERSION_STALE", "案件已更新，請重新載入。")
-            if action in {"retain_original", "assign_research"} and role != "research_supervisor":
-                raise PlatformError(403, "DECISION_SUPERVISOR_REQUIRED", "需由研究主管處理隔離或指派研究。")
+            if action in SUPERVISOR_ACTIONS and role != "research_supervisor":
+                raise PlatformError(403, "DECISION_SUPERVISOR_REQUIRED", "需由研究主管處理隔離、核定時限或指派研究。")
             if case.owner_actor_id not in (None, actor) and role != "research_supervisor":
                 raise PlatformError(403, "DECISION_CASE_OWNER_REQUIRED", "請由案件負責人或研究主管接續。")
             now = self._clock()
@@ -329,12 +384,15 @@ class DecisionInbox:
                     if condition and condition.code in TERMINAL_STATES:
                         self._block_source(store, case, condition, actor, role, now, correlation_id)
                         return None, False, (409, condition.code, condition.detail, False)
-                raise PlatformError(409, "DECISION_SOURCE_CLOSED", "原事件已失效，請由來源建立新事件。")
+                raise PlatformError(409, "DECISION_SOURCE_CLOSED", "原事件已失效或不採用，請由來源建立新事件。")
+            due_at = datetime.fromisoformat(body["due_at"]) if body.get("due_at") else None
+            if due_at is not None and due_at <= now:
+                raise PlatformError(422, "DECISION_DUE_AT_INVALID", "期限必須晚於目前時間。")
             if action not in self._actions(case, principal):
                 raise PlatformError(409, "DECISION_ACTION_UNAVAILABLE", "案件目前狀態無法執行此操作。")
 
             row = None
-            if action == "retain_original":
+            if action in CONFLICT_ACTIONS:
                 pending = [sha for sha, row in case.conflicts.items() if row["resolved_at"] is None]
                 if not pending:
                     raise PlatformError(409, "DECISION_ACTION_UNAVAILABLE", "案件目前狀態無法執行此操作。")
@@ -347,6 +405,14 @@ class DecisionInbox:
                 else:
                     return None, False, (409, "DECISION_CONFLICT_TARGET_UNAVAILABLE", "指定的衝突版本不存在或已處理。", False)
                 row = case.conflicts[target]
+            if action == "query_source":
+                return self._query_original(store, case, principal, reason, role, now, correlation_id, receipt_key, fingerprint)
+            if action == "adopt_version":
+                refusal = self._adopt(case, row, reason, actor, now)
+                if refusal is not None:
+                    if row["queried_at"] == wire_time(now):
+                        self._record_query(store, case, row, actor, role, now, correlation_id)
+                    return None, False, refusal
             checked = action in SOURCE_CHECKS
             if checked:
                 try:
@@ -370,27 +436,47 @@ class DecisionInbox:
                 research = self._find_research(case, now) or []
                 match = next((row for row in research if row.get("report_version_id") == report_version_id), None)
                 if match is None or any(match.get(field) in (None, "") for field in _LINKED_RESEARCH_FIELDS):
+                    why = next((row["reasons"] for row in (self._explain_exclusions(case, now) if self._explain_exclusions else [])
+                                if row["report_version_id"] == report_version_id), [])
                     raise PlatformError(
                         409, "DECISION_RESEARCH_UNAVAILABLE",
-                        "指定研究已失效、撤回、未正式發布或不符本次決策支持範圍。請重新核對或建立補研工作。",
+                        "指定研究已失效、撤回、未正式發布或不符本次決策支持範圍。請重新核對或建立補研工作。"
+                        + (f"原因：{'、'.join(why)}。" if why else ""),
                     )
-                match = {field: match[field] for field in _LINKED_RESEARCH_FIELDS}
+                match = {field: match[field] for field in (*_LINKED_RESEARCH_FIELDS, "support") if field in match}
             if action in HANDOFF_ACTIONS:
                 case.candidate_id, case.review_case_id = self._handoff(case, correlation_id)
                 case.linked_research = match
             if action in {"take", "reopen"}:
                 case.owner_actor_id = actor
-            if row is not None:
+            if action == "retain_original":
                 error = self._query(case, row, now)
                 if error:
                     self._record_query(store, case, row, actor, role, now, correlation_id)
                     return None, False, (error.status, error.code, error.detail, error.retryable)
-                row.update(resolved_at=wire_time(now), resolution_reason=reason, resolved_by=actor)
+                self._settle(row, "retained", reason, actor, now)
             elif action == "assign_research":
                 self._assign(case, principal, analyst_id, key, correlation_id)
                 case.assigned_analyst_id = analyst_id
-            else:
+            elif action == "set_deadline":
+                case.deadline = {"due_at": wire_time(due_at), "approved_by": actor,
+                                 "approved_at": wire_time(now), "reason": reason}
+            elif action in STAGES:
                 case.state = STAGES[action]
+            if action == "request_evidence":
+                case.evidence_requests.append({
+                    "items": [{name: item.get(name) for name in ("field", "data_period", "reference", "note")}
+                              for item in body.get("items") or []],
+                    "due_at": wire_time(due_at) if due_at else None, "reason": reason,
+                    "requested_at": wire_time(now), "requested_by": actor, "resolved_at": None,
+                })
+            elif action in {"reopen", "adopt_version", "decline"}:
+                for request in case.evidence_requests:
+                    request["resolved_at"] = request["resolved_at"] or wire_time(now)
+            if action == "decline":
+                for entry in case.conflicts.values():
+                    if entry["resolved_at"] is None:
+                        self._settle(entry, "declined", reason, actor, now)
             if checked and case.source_block is not None and case.source_block["resolved_at"] is None:
                 # Only clear the block once the requested action has itself fully
                 # validated and is about to succeed -- a failed instruction (e.g.
@@ -399,7 +485,8 @@ class DecisionInbox:
                 case.source_block["resolved_at"] = wire_time(now)
             case.version += 1
             case.updated_at = now
-            next_role = "pantheon_adapter" if action in {"request_evidence", "return_to_source"} else "analyst"
+            next_role = None if case.terminal else (
+                "pantheon_adapter" if action in {"request_evidence", "return_to_source"} else "analyst")
             self._record_change(store, case, action, actor, role, next_role, reason, now, correlation_id, conflict=row)
             # Read dependencies before the handoff or on the next GET, so a read failure
             # cannot turn a committed staff action into an ambiguous HTTP response.
@@ -414,10 +501,170 @@ class DecisionInbox:
         assert value is not None
         return value, replayed
 
+    @staticmethod
+    def _settle(row: dict[str, Any], resolution: str, reason: str, actor: str, now: datetime) -> None:
+        row.update(resolved_at=wire_time(now), resolution=resolution, resolution_reason=reason, resolved_by=actor)
+
+    def _query_original(
+        self, store: DecisionStore, case: DecisionCase, principal: Principal, reason: str, role: str, now: datetime,
+        correlation_id: str, receipt_key: tuple[str, str, str], fingerprint: str,
+    ) -> tuple[dict[str, Any], bool, None]:
+        """Ask the source about this same event. The answer is recorded, nothing is decided.
+
+        "Still unknown" is an answer of this command too. It stays on the case as pending."""
+        pending = [row for row in case.conflicts.values() if row["resolved_at"] is None]
+        for row in pending:
+            self._query(case, row, now)
+        try:
+            condition = self.intake.check_current_source(case.source, case.event, now)
+        except SourceAuthorityUnknown as exc:
+            condition = exc
+        if condition is not None:
+            self._set_block(case, condition, now)
+        elif case.source_blocked:
+            case.source_block["resolved_at"] = wire_time(now)
+        case.version += 1
+        case.updated_at = now
+        actor = str(principal.actor_id)
+        self._record_change(store, case, "query_source", actor, role, None if case.terminal else role, reason, now,
+                            correlation_id, conflict=pending[0] if len(pending) == 1 else None)
+        value = self._view(case, principal)
+        store.receipts[receipt_key] = (fingerprint, value)
+        return value, False, None
+
+    def _adopt(
+        self, case: DecisionCase, row: dict[str, Any], reason: str, actor: str, now: datetime,
+    ) -> tuple[int, str, str, bool] | None:
+        """Continue the same case on a version the source confirms. The replaced one is kept whole."""
+        event = row.get("event")
+        if event and event["event_version"] < case.event["event_version"]:
+            return 409, "DECISION_VERSION_OLDER", "此版本早於目前採用的來源版本，不能取代。", False
+        if case.source.kind == "member" and case.candidate_id:
+            # The member research package is bound to the digest that was handed over.
+            return 409, "DECISION_MEMBER_VERSION_HANDED_OFF", "會員案件已交研究，不能換版。請不採用本案，並由來源建立新事件。", False
+        error = self._query(case, row, now)
+        if error:
+            return error.status, error.code, error.detail, error.retryable
+        if row["query_state"] != "confirmed":
+            return 409, "DECISION_VERSION_UNVERIFIED", "來源權威未確認此版本，請續查原事件或維持原版。", False
+        source = self.intake.verify_source(case.source.tenant_id, case.source.integration_actor_id, event, now)
+        condition = self.intake.check_current_source(source, event, now)
+        if condition is not None:
+            return 409, condition.code, condition.detail, False
+        changes = self.intake.validate_new(source, event, now)
+        case.superseded_versions.append({
+            "event": case.event, "changes": case.changes,
+            "received_at": wire_time(case.event_received_at or case.received_at),
+            "replaced_at": wire_time(now), "replaced_by": actor, "reason": reason,
+            "linked_research": case.linked_research,
+        })
+        case.source, case.event, case.changes = source, deepcopy(event), changes
+        case.event_received_at = datetime.fromisoformat(row["received_at"])
+        self._settle(row, "adopted", reason, actor, now)
+        if case.source_blocked:
+            case.source_block["resolved_at"] = wire_time(now)
+        if case.linked_research and not any(
+            found["report_version_id"] == case.linked_research["report_version_id"]
+            for found in self._find_research(case, now) or []
+        ):
+            # The quoted report supported the replaced version only.
+            case.linked_research = None
+        if case.state != "handed_off":
+            case.state = "opened" if case.owner_actor_id else "received"
+        return None
+
+    def apply_source_notices(self) -> int:
+        """Record dated expiry or withdrawal notices on open cases, so no one has to open them first.
+
+        Only an explicit notice closes a case here. A missing registration or a failed lookup
+        stays with the command that needs the source."""
+        now = self._clock()
+        found = []
+        for case in self.repository.read(lambda store: [row for row in store.cases.values() if not row.terminal]):
+            try:
+                condition = self.intake.source_notice(case.source, case.event, now)
+            except SourceAuthorityUnknown:
+                continue
+            if condition is not None:
+                found.append((case.id, case.event["payload_sha256"], condition))
+
+        def close(store: DecisionStore) -> int:
+            closed = 0
+            for case_id, digest, condition in found:
+                case = store.cases[case_id]
+                if case.terminal or case.event["payload_sha256"] != digest:
+                    continue
+                self._block_source(store, case, condition, case.source.integration_actor_id, "pantheon_adapter",
+                                   now, str(uuid4()))
+                closed += 1
+            return closed
+
+        return self.repository.atomic(close) if found else 0
+
+    def source_status(self, principal: Principal, case_id: str) -> dict[str, Any]:
+        """What the source, evidence, reports and publications say now. Reading records nothing."""
+        self._require_role(principal, READ_ROLES)
+
+        def read(store: DecisionStore) -> tuple[DecisionCase, list[tuple[str, str]]]:
+            case = self._stored_case(store, principal, case_id)
+            return case, sorted(
+                (row[2], row[1]) for (tenant, _, _), row in store.ingest_keys.items()
+                if tenant == case.source.tenant_id and row[0] == case.event["event_id"]
+            )
+
+        case, received = self.repository.read(read)
+        now = self._clock()
+        state, reason, source_time, source_version = "current", None, None, None
+        try:
+            condition = self.intake.check_current_source(case.source, case.event, now)
+        except SourceAuthorityUnknown as exc:
+            state, reason = "unknown", exc.code
+        else:
+            if condition is not None:
+                state = {"source_expired": "expired", "source_withdrawn": "withdrawn"}.get(
+                    TERMINAL_STATES.get(condition.code, ""), "changed")
+                reason, source_version = condition.code, condition.source_version
+                source_time = wire_time(condition.source_time) if condition.source_time else None
+        excluded: list[dict[str, Any]] = []
+        if self._explain_exclusions and case.state == "opened" and not case.conflict_pending:
+            excluded = self._explain_exclusions(case, now)
+        impact = {"state": "unknown", "unsigned_reports": None, "signed_reports": None, "publications": []}
+        if self._find_impact:
+            try:
+                impact = self._find_impact(case)
+            except PlatformError:
+                pass  # Shown as not yet checked. It is never read as "no customer received it".
+        seen: set[str] = set()
+        receipts = []
+        for received_at, digest in received:
+            conflict = case.conflicts.get(digest)
+            settled = conflict and conflict.get("resolution") == "adopted" and received_at > conflict["resolved_at"]
+            kind = "duplicate" if digest in seen and not conflict or settled else "conflict" if conflict else "original"
+            seen.add(digest)
+            receipts.append({"received_at": received_at, "payload_sha256": digest, "kind": kind})
+        return {
+            "decision_case_id": case.id, "case_version": case.version, "checked_at": wire_time(now),
+            "source": {"state": state, "reason_code": reason, "source_time": source_time, "source_version": source_version},
+            "evidence": self.intake.evidence_states(case.source, case.event),
+            "receipt_count": len(receipts), "receipts": receipts[-50:],
+            "impact": impact, "excluded_research": excluded,
+        }
+
     def _block_source(
         self, store: DecisionStore, case: DecisionCase, error: MemberSourceQuarantined | SourceAuthorityUnknown,
         actor: str, role: str, now: datetime, correlation_id: str,
     ) -> None:
+        if not self._set_block(case, error, now):
+            return
+        case.version += 1
+        case.updated_at = now
+        self._record_change(store, case, "quarantine", actor, role, None if case.terminal else "research_supervisor",
+                            error.code, now, correlation_id)
+
+    @staticmethod
+    def _set_block(
+        case: DecisionCase, error: MemberSourceQuarantined | SourceAuthorityUnknown, now: datetime,
+    ) -> bool:
         condition = error if isinstance(error, MemberSourceQuarantined) else None
         block = {
             "reason_code": error.code, "event_version": case.event["event_version"],
@@ -430,14 +677,11 @@ class DecisionInbox:
                 # Preserve the authority timestamp even if a later registry read
                 # only reports absence, with no dated notice.
                 if not block["source_time"] or case.source_block.get("source_time") == block["source_time"]:
-                    return
+                    return False
             case.source_history.append(case.source_block)
         case.source_block = block
         case.state = TERMINAL_STATES.get(error.code, case.state)
-        case.version += 1
-        case.updated_at = now
-        self._record_change(store, case, "quarantine", actor, role, None if case.terminal else "research_supervisor",
-                            error.code, now, correlation_id)
+        return True
 
     @staticmethod
     def _backfill_legacy_view(value: dict[str, Any]) -> dict[str, Any]:
@@ -447,6 +691,9 @@ class DecisionInbox:
         value["source_block"] = _block_view(value.get("source_block"))
         value["source_history"] = [_block_view(entry) for entry in value.get("source_history", [])]
         value["conflicts"] = [_conflict_view(row, value["event"]) for row in value.get("conflicts", [])]
+        for name, default in (("next_step", None), ("deadline", None), ("evidence_requests", []),
+                              ("superseded_versions", []), ("event_received_at", value["received_at"])):
+            value.setdefault(name, default)
         return value
 
     def _stored_case(self, store: DecisionStore, principal: Principal, case_id: str) -> DecisionCase:
@@ -519,6 +766,9 @@ class DecisionInbox:
             "member_binding": case.source.member_binding.versions() if case.source.member_binding else None,
             "source_block": _block_view(case.source_block),
             "source_history": [_block_view(entry) for entry in case.source_history],
+            "next_step": case.next_step, "deadline": case.deadline, "evidence_requests": case.evidence_requests,
+            "superseded_versions": case.superseded_versions,
+            "event_received_at": wire_time(case.event_received_at or case.received_at),
         })
 
     @staticmethod
@@ -532,13 +782,26 @@ class DecisionInbox:
         if case.terminal or principal.roles.isdisjoint(WRITE_ROLES):
             return []
         if case.conflict_pending:
-            return ["retain_original"] if supervisor else []
+            if not supervisor:
+                return []
+            adoptable = any(
+                row["resolved_at"] is None and row.get("query_state") == "confirmed"
+                and row["event_version"] >= case.event["event_version"] for row in case.conflicts.values()
+            ) and not (case.source.kind == "member" and case.candidate_id)
+            return ["query_source", "retain_original", *(["adopt_version"] if adoptable else []), "decline", "set_deadline"]
         if case.owner_actor_id not in (None, str(principal.actor_id)) and not supervisor:
             return []
-        return list({
+        actions = {
             "received": ("take",),
             "opened": ("link_research", "supplement", "request_evidence", "return_to_source"),
             "needs_evidence": ("reopen", "return_to_source"),
             "returned": ("reopen",),
             "handed_off": ("assign_research",) if supervisor and case.assigned_analyst_id is None else (),
-        }[case.state])
+        }[case.state]
+        return [
+            *actions,
+            *(("query_source",) if case.source_blocked or case.state in {"needs_evidence", "returned", "handed_off"} else ()),
+            # Whoever answers for the case may end it. Nobody ends a case they have not taken.
+            *(("decline",) if supervisor or case.owner_actor_id and case.state != "handed_off" else ()),
+            *(("set_deadline",) if supervisor else ()),
+        ]

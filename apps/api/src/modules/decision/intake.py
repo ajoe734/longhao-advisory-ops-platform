@@ -161,10 +161,10 @@ class DecisionIntake:
         if current.member_binding != source.member_binding:
             raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
 
-    def check_current_source(
+    def source_notice(
         self, source: PortfolioSource, event: dict[str, Any], now: datetime,
     ) -> MemberSourceQuarantined | None:
-        """An empty active-binding response cannot identify the cause of loss."""
+        """The source's own dated expiry or withdrawal of exactly this event version."""
         key = EventKey(source.tenant_id, **source.reference(), event_id=event["event_id"],
                        event_version=event["event_version"])
         try:
@@ -183,6 +183,15 @@ class DecisionIntake:
                 "決策來源已過期。" if expired else "決策來源已撤銷。",
                 source_time=notice.source_time, source_version=notice.version,
             )
+        return None
+
+    def check_current_source(
+        self, source: PortfolioSource, event: dict[str, Any], now: datetime,
+    ) -> MemberSourceQuarantined | None:
+        """An empty active-binding response cannot identify the cause of loss."""
+        notice = self.source_notice(source, event, now)
+        if notice is not None:
+            return notice
         if source.kind == "model":
             current = self._sources.get((source.tenant_id, source.portfolio_ref))
             if current != source:
@@ -306,6 +315,17 @@ class DecisionIntake:
                     decision_case_id=decision_case_id,
                 ),
             )
+
+    def evidence_states(self, source: PortfolioSource, event: dict[str, Any]) -> list[dict[str, str]]:
+        """Each attachment as it can be read now, for display. ``verify_evidence`` decides."""
+        states = []
+        for ref in event["evidence"]:
+            try:
+                state = "available" if self._evidence_exists(source, ref) else "missing"
+            except Exception:
+                state = "unknown"
+            states.append({**ref, "state": state})
+        return states
 
     def validate_new(
         self, source: PortfolioSource, event: dict[str, Any], received_at: datetime,

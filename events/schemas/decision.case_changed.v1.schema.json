@@ -100,7 +100,11 @@
             "retain_original",
             "link_research",
             "supplement",
-            "assign_research"
+            "assign_research",
+            "query_source",
+            "adopt_version",
+            "decline",
+            "set_deadline"
           ]
         },
         "state": {
@@ -111,6 +115,7 @@
             "needs_evidence",
             "returned",
             "handed_off",
+            "declined",
             "source_expired",
             "source_withdrawn"
           ]
