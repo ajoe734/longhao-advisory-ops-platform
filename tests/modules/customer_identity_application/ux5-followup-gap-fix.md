@@ -64,7 +64,7 @@ E   AttributeError: 'StoreState' object has no attribute 'linked_customers'
 
 通過的 10 案是修正後也必須維持的行為：已了結的紀錄不阻擋合併，其他判定不依賴外部來源。
 
-上述輸出來自 `a259956d`。之後新增一案核對監測標籤，新測試檔現為 37 案。
+上述輸出來自 `a259956d`。之後新增兩案，分別核對監測標籤與正式組裝，新測試檔現為 38 案。
 
 ## 修正內容
 
@@ -91,23 +91,32 @@ E   AttributeError: 'StoreState' object has no attribute 'linked_customers'
 - **視為已了結**：契約 `expired`、`terminated`；款項 `failed`、`refunded`；退款 `confirmed`、`accounting_adjusted`、`closed`、`rejected`。其他狀態一律阻擋，包括日後新增的狀態。
 - **已知限制**：讀取來源後到提交前，M02 或 M14 新增的紀錄不會被發現。要完全排除須跨模組鎖定，不在本卡範圍。
 
+## 正式組裝
+
+| 組裝方式 | 契約與款項來源 | 結果 |
+| --- | --- | --- |
+| `create_app` 加合成資料（開發與測試的預設） | `plugin.py` 接上 `SyntheticCustomer360Sources`，直接讀 M02 與 M14 | **已接上**。一般合併 200；拿掉 M02 或 M14 任一個就回 503，接回後成功 |
+| 正式主機 `M01Host` | 由主機注入，缺少或使用替身就拒絕啟動 | **repo 內還沒有正式實作**，產品程式也還沒有組出這個主機 |
+
+- 第一列由 `the_mounted_application_reads_contracts_and_money_itself` 驗證，沒有替換任何來源。不需修改 `app.py` 或其他領域模組。
+- 第二列是既有狀況，客戶 360 也受影響。正式環境接上 M01 時，注入的來源必須回報 `contracts` 與 `finance`，否則核准合併一律回 503，不會誤放行。
+
 ## 驗證
 
-環境為本 VM，Python 3.12.3，合成資料，未啟動伺服器或瀏覽器。產品程式版本為 `89f7238e`。前置變數同上，命令為 `python -m pytest -q -rsx -p no:cacheprovider` 加路徑。
+環境為本 VM，Python 3.12.3，合成資料，未啟動伺服器或瀏覽器。前置變數同上，命令為 `python -m pytest -q -rsx -p no:cacheprovider` 加路徑。
 
-| 範圍 | 退出碼 | 通過 | 預期失敗 | 失敗 | 略過 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 新測試檔，修正前（36 案） | 1 | 10 | 0 | 26 | 0 |
-| 新測試檔，修正後（36 案） | 0 | 36 | 0 | 0 | 0 |
-| `test_ux5_profile_subflow_behavior.py` 與 `qa/test_ux_v4_profile.py` | **1** | 29 | 22 | **1** | 0 |
-| 模組其餘測試 | **1** | 162 | 0 | **2** | 0 |
-| 副本：模組全套，含[待補範圍](#待補範圍)的修改（新測試 37 案） | 0 | 201 | 22 | 0 | 17 |
-| 副本：`qa/test_ux_v4_profile.py` | 0 | 13 | 0 | 0 | 0 |
+| 版本 | 範圍 | 退出碼 | 通過 | 預期失敗 | 失敗 | 略過 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `a259956d` | 新測試檔，修正前（36 案） | 1 | 10 | 0 | 26 | 0 |
+| `89f7238e` | 新測試檔，修正後（36 案） | 0 | 36 | 0 | 0 | 0 |
+| `f1b3828a` | `tests/modules/customer_identity_application` 全套，含新測試 38 案 | 0 | 219 | 22 | 0 | 0 |
+| `f1b3828a` | `qa/test_ux_v4_profile.py` | 0 | 13 | 0 | 0 | 0 |
 
-- **目前分支的模組全套退出 1**，三項失敗都需修改範圍外的檔案，見下節。
-- 副本是工作樹外的獨立目錄，產品程式與本分支相同。略過的 17 項是既有 DOM 案例，因為副本沒有前端相依套件。同樣的案例在本分支執行時沒有略過。
-- **破壞測試**：在副本逐一改壞七處判斷，全部被新測試偵測：不查款項、不查先前併入的客戶、讀不到視為沒有、逾時視為沒有、略過查核期間的新關聯、只有一邊有也阻擋、未知狀態視為已了結。
-- **PostgreSQL**：既有測試使用一次性資料庫，已實際走過 503，並在副本走過成功合併。409 只在記憶體儲存驗證。
+- `f1b3828a` 已含 `origin/dev@e00cba93`，其後只提交說明文件。
+- **沒有略過項目**。17 個 DOM 案例與 PostgreSQL 案例都已實跑。DOM 案例使用本 VM 主工作樹已安裝的前端套件。環境缺少前端套件或 PostgreSQL 時，這兩類案例才會略過。
+- 22 項預期失敗是文末的剩餘缺口，不計入通過。
+- **破壞測試**：在工作樹外的副本以 `89f7238e` 的產品程式逐一改壞七處判斷，全部被新測試偵測：不查款項、不查先前併入的客戶、讀不到視為沒有、逾時視為沒有、略過查核期間的新關聯、只有一邊有也阻擋、未知狀態視為已了結。
+- **PostgreSQL**：既有測試使用一次性資料庫，已走過成功合併。409 只在記憶體儲存驗證。
 
 | 驗收 | 對應案例（省略 `test_`） |
 | --- | --- |
@@ -115,19 +124,20 @@ E   AttributeError: 'StoreState' object has no attribute 'linked_customers'
 | 原資料與舊編號仍可查 | `the_same_case_is_merged_after_one_side_is_settled` |
 | 未授權角色與過期版本 | `contracts_and_money_on_both_sides_stop_the_merge` |
 | 同命令重送 | 上列兩案、`an_unknown_impact_is_not_an_empty_one` |
+| 來源未回報時不合併 | `an_unknown_impact_is_not_an_empty_one` 的六種情形、`the_mounted_application_reads_contracts_and_money_itself` |
 
 ## 待補範圍
 
-下列檔案不在核准範圍，本分支沒有修改。修改內容已在副本驗證通過：
+已全部補上，沒有未處理的檔案。Supervisor 於 2026-12-24 將下列既有檔納入核准範圍：
 
-| 路徑（`tests/modules/customer_identity_application/`） | 失敗原因 | 需要的修改 |
-| --- | --- | --- |
-| `test_ux5_profile_subflow_behavior.py` | G23 已修正，strict xfail 轉為通過 | 移除該案的 `product_gap`，改名為 `test_d_e02_unassigned_contracts_stop_the_merge`，直接核對 409、錯誤碼與一筆拒絕稽核 |
-| `test_uat.py` 的 `test_uat_m01_008` | 來源替身沒有回報任何契約或款項來源，現在視為無法確認而回 503 | 核准前設定兩邊的契約與款項來源皆可用且為空，原斷言不變 |
-| `test_ux5_postgres_repository.py` 的 `test_applications_touches_withdrawal_consent_and_alias` | 同上 | 同上，並匯入 `SourceSnapshot` |
-| `ux5-profile-subflow-behavior.md` | G23 仍列為未修正 | 標為已修正，並更新剩餘項數 |
+| 路徑（`tests/modules/customer_identity_application/`） | 修改 |
+| --- | --- |
+| `test_ux5_profile_subflow_behavior.py` | 只移除 G23 的預期失敗並改名為 `test_d_e02_unassigned_contracts_stop_the_merge`。核對 409、兩筆主檔與案件及版本不變、既有稽核不變且只多一筆拒絕。其他缺口不動 |
+| `test_uat.py` 的 `test_uat_m01_008` | 核准前，來源替身明確回報兩邊的契約與款項為空。原斷言不變 |
+| `test_ux5_postgres_repository.py` 的 `test_applications_touches_withdrawal_consent_and_alias` | 同上 |
+| `ux5-profile-subflow-behavior.md` | G23 標為已修正，剩餘 22 項 |
 
-不把空回報當成「沒有契約」，因為那會讓未接妥的來源直接放行合併。
+來源沒有回報不等於沒有契約，否則未接妥的來源會直接放行合併。
 
 ## 接回 UX5-PROFILE 的剩餘缺口
 
