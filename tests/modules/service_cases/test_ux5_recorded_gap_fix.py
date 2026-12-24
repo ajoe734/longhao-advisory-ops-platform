@@ -37,6 +37,7 @@ from tests.modules.service_cases.conftest import (
     draft_body,
 )
 from tests.modules.service_cases.test_ux5_annual_review import Obligations, event as review_event, new_fact, register as register_review
+from tests.modules.service_cases.test_ux5_persistence_recovery import _agent, _build_service, _supervisor, cluster, pg  # noqa: F401
 from tests.modules.service_cases.test_ux5_service_costs import Contracts
 from tests.modules.service_cases.test_ux5_service_subflow_behavior import follow_up
 
@@ -498,6 +499,77 @@ def test_unassigned_specialist_refusals_do_not_leak_case_existence(m13, agent, s
             headers={"Idempotency-Key": f"supervisor-{op}", "If-Match": '"1"'},
         )
         assert (resp.status, resp.body["code"]) == (404, "resource_not_found")
+
+
+def test_missing_evidence_refusals_are_audited_with_case_identity(m13, agent):
+    """An unknown evidence id is refused after a lookup, so it is audited like the other refusals."""
+    service = m13["service"]
+    repo = m13["repository"]
+    controller = M13Controller(service)
+    case_id = create_case(service, agent, "missing-evidence-case").data["id"]
+    unknown = str(uuid4())
+    for idx, (op, body, field) in enumerate([
+        ("add_case_interaction", {**_interaction_body(), "content_asset_id": unknown}, "content_asset_id"),
+        ("add_case_interaction", {**_interaction_body(), "channel": "phone", "recording_consent_evidence_id": unknown},
+         "recording_consent_evidence_id"),
+        ("escalate_service_case", {
+            "target_queue": "finance", "reason_code": "x", "due_at": wire_time(NOW),
+            "minimum_necessary_context_asset_id": unknown,
+        }, "minimum_necessary_context_asset_id"),
+        ("resolve_service_case", {**_resolve_body(), "customer_notice_evidence_id": unknown}, "customer_notice_evidence_id"),
+    ]):
+        corr = str(uuid4())
+        before = repo.snapshot()
+        resp = controller.handle(
+            op, agent, path={"case_id": case_id}, body=body,
+            headers={"X-Correlation-Id": corr, "Idempotency-Key": f"missing-evidence-{idx}", "If-Match": '"1"'},
+        )
+        assert (resp.status, resp.body["code"]) == (422, "evidence_not_found"), (op, resp.body)
+        assert resp.body["field_errors"][0]["field"] == field
+        _assert_single_rejection(
+            before, repo.snapshot(),
+            tenant_id=TENANT, actor_id=agent.actor_id, action=op, reason_code="evidence_not_found",
+            correlation_id=corr, aggregate_type="service_case", aggregate_id=case_id,
+        )
+
+
+def test_rejection_audit_survives_postgres_rollback(pg):  # noqa: F811
+    """On the production repository the refusal commits exactly one audit row and nothing else."""
+    staff, supervisor = _agent(), _supervisor()
+    case_id = create_case(_build_service(pg.dsn), staff, "pg-rejection-001").data["id"]
+    assign = {"assignee_id": staff.actor_id, "reason_code": "assign"}
+
+    def counts():
+        return tuple(
+            pg.db.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
+            for table in ("support.case_file", "core.outbox", "core.idempotency_record", "core.audit_event")
+        )
+
+    for op, actor, path, body, version, status, code in [
+        ("assign_service_case", staff, {"case_id": case_id}, assign, 1, 403, "forbidden"),
+        ("assign_service_case", supervisor, {"case_id": case_id}, assign, 9, 412, "stale_version"),
+        ("create_service_case", staff, {}, case_body(
+            category="contract", service_origin="contract_service",
+            contract_id=str(uuid4()), contract_service_id=str(uuid4()),
+        ), None, 409, "contract_service_unavailable"),
+    ]:
+        corr = str(uuid4())
+        headers = {"X-Correlation-Id": corr, "Idempotency-Key": "pg-rejected-command"}
+        if version is not None:
+            headers["If-Match"] = f'"{version}"'
+        *business, audits = counts()
+        # A fresh repository per command: nothing is carried over in process memory.
+        resp = M13Controller(_build_service(pg.dsn)).handle(op, actor, path=path, body=body, headers=headers)
+        assert (resp.status, resp.body["code"]) == (status, code), resp.body
+        assert counts() == (*business, audits + 1)
+        row = pg.db.execute("SELECT * FROM core.audit_event WHERE correlation_id=%s", (corr,)).fetchone()
+        assert (str(row["tenant_id"]), str(row["actor_id"])) == (TENANT, actor.actor_id)
+        assert (row["action"], row["resource_type"], row["outcome"]) == (f"m13.{op}", "support.service_case", "denied")
+        assert row["redacted_changes"]["reason_code"] == code
+        # Storage requires a resource id; a refusal that opened no case points at its own audit row.
+        assert str(row["resource_id"]) == (case_id if path else str(row["id"]))
+    final = _build_service(pg.dsn).get_service_case(supervisor, case_id).data
+    assert (final["version"], final["state"]) == (1, "new")
 
 
 def test_single_unified_rejection_audit_path():
