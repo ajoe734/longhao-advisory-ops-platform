@@ -219,15 +219,34 @@ def browser_evidence(folder, context, probe, code):
     if code == 0:
         require(not context["negative"] and not trace.get("reason") and len(checks) == len(WIDTHS),
                 "incomplete probe")
+    interrupted = []
+    observed_version = None
     for i, check in enumerate(checks):
         require(check["width"] == WIDTHS[i] and type(check["width"]) is int, "unexpected width")
+        # revenue.mjs records the exception before viewport metadata is available.
+        if code == 1 and probe.command == "revenue" and "failure" in check:
+            failure = check["failure"]
+            width = check["width"]
+            require(check["result"] == "FAIL" and failure in ("timeout", "interaction")
+                    and isinstance(check["steps"], list), "invalid revenue interruption")
+            image = f"revenue-failure-{width}.png"
+            evidence[image] = screenshot(folder, image, width)
+            require(check["screenshots"]["failure"] == evidence[image], "wrong interruption screenshot")
+            interrupted.append(f'{width} {failure} after {len(check["steps"])} steps')
+            continue
         if code == 0 or trace.get("reason") == "completed-count" or "failures" in check:
             require(check["height"] == 900 and check["locale"] == "zh-TW"
                     and check["timezone"] == "Asia/Taipei"
                     and check["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
                     and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", check["version"])
-                    and check["version"] == checks[0]["version"], "invalid browser observations")
+                    and observed_version in (None, check["version"]), "invalid browser observations")
+            observed_version = check["version"]
+    if interrupted:
+        finance_world(folder, context, evidence, "revenue")
+        return "BLOCKED", ", ".join(interrupted), evidence
     reason = probe.validate(folder, context, trace, code, evidence)
+    require("skip" not in trace and "skipped" not in trace
+            and all("skip" not in check and "skipped" not in check for check in checks), "skip marker")
     return trace["result"], reason, evidence
 
 
@@ -2591,6 +2610,138 @@ PROBES = {
 }
 
 
+REFUND_CASES = ("UX5-UC-16-C-N01", "UX5-UC-16-C-E01", "E2E-05")
+REFUND_CHAIN = ("S16.2", "S21.2", *REFUND_CASES)
+
+
+def refund_chain(selected):
+    return all(key in selected for key in REFUND_CHAIN[:2]) and not set(REFUND_CASES).isdisjoint(selected)
+
+
+def validate_return(data, original, settled):
+    pending = data["pending"]
+    denied, stale, returned = data["attempts"]
+    require(data["decision"] == dict(decision="request_changes", reason_code="incorrect_amount")
+            and pending["id"] != original["id"] and pending["state"] == "approval_pending"
+            and pending["requested_amount"] == dict(amount="1", currency="TWD")
+            and pending["prepared_by"] == FINANCE_OPERATOR and pending["approved_by"] is None
+            and same(pending["version"], 1)
+            and all(pending[k] == original[k] for k in ("tenant_id", "customer_id", "contract_id", "original_payment_id"))
+            and [(a["actor"], a["etag"], a["status"]) for a in data["attempts"]] == [
+                (FINANCE_OPERATOR, '"1"', 403), (FINANCE_CHECKER, '"2"', 412), (FINANCE_CHECKER, '"1"', 200)]
+            and denied["body"]["code"] == "forbidden" and stale["body"]["code"] == "stale_version"
+            and same(stale["body"]["current_version"], 1), "wrong return authority or version")
+    expected = dict(pending, version=2, state="rejected", updated_at=returned["body"]["updated_at"])
+    require(same(returned["body"], expected) and same(data["readback"], expected)
+            and data["etag"] == '"2"' and data["journal"] is None
+            and same(data["effects"], dict(settled, refunds=settled["refunds"] + 1, commands=settled["commands"] + 3)),
+            "return lost original or changed settlement")
+
+
+def validate_settlement(data, context, original):
+    from decimal import Decimal
+
+    require(set(data) == {"binding", "callback", "samples", "missing", "trace", "posted", "adjustments",
+                          "rights", "confirmed", "commission_run", "correction"}, "invalid settlement fields")
+    before = original["after"]
+    identifier = before["id"]
+    row = original["impact"]["refund"]
+    amount = row["approved_amount"]
+    callback = data["callback"]
+    asset = callback["evidence_asset_id"]
+    seen = {identifier, before["original_payment_id"]}
+    for key in (asset, callback["event_id"], data["commission_run"]):
+        finance_reference(seen, key)
+    require(same(data["binding"], context) and data["missing"] == 404
+            and callback["refund_id"] == identifier and callback["status"] == "confirmed"
+            and callback["amount"] == amount and callback["provider_refund_ref"] == "synthetic-refund-" + identifier
+            and data["confirmed"] == [identifier], "wrong settlement binding or callback")
+    first, replay = data["samples"]
+    validate_return(data["correction"], row, replay["effects"])
+    impact = first["impact"]
+    final = impact["refund"]
+    for index, sample in enumerate((first, replay)):
+        require(set(sample) == {"response", "effects", "impact", "etag", "audits"}, "invalid callback sample")
+        response = sample["response"]
+        finance_reference(seen, response["receipt_id"])
+        finance_reference(seen, response["correlation_id"])
+        expected = dict(before, commands=before["commands"] + index + 1, version=7, state="accounting_adjusted",
+                        journals=before["journals"] + 1, outbox=before["outbox"] + 1)
+        require(response["event_id"] == callback["event_id"] and response["status"] == ("accepted", "duplicate")[index]
+                and same(sample["effects"], expected) and same(sample["impact"], impact) and sample["etag"] == '"7"',
+                "wrong callback receipt or replay effects")
+    source = impact["source"]
+    journal = impact["journal"]
+    zero = dict(currency="TWD", amount="0")
+    finance_reference(seen, journal["id"])
+    finance_reference(seen, impact["allocation_snapshot_id"])
+    require(type(first["audits"]) is int and first["audits"] > 0 and replay["audits"] == first["audits"] + 2
+            and all(final[k] == row[k] for k in ("id", "tenant_id", "customer_id", "contract_id",
+                                                "original_payment_id", "approved_amount", "approved_by"))
+            and final["state"] == "accounting_adjusted" and same(final["version"], 7)
+            and final["provider_refund_ref"] == callback["provider_refund_ref"]
+            and impact["provider_receipt_asset_id"] == asset and source["payment_id"] == before["original_payment_id"]
+            and source["payment_state"] == "paid" and source["refunded"] == source["earned_reversed"] == amount
+            and journal["source_id"] == identifier and journal["source_type"] == "refund"
+            and journal["lines"] == [dict(account_code="service_revenue", debit=amount, credit=zero),
+                                     dict(account_code="cash_refunded", debit=zero, credit=amount)]
+            and any(r["tenant_id"] == TENANT and r["contract_id"] == row["contract_id"]
+                    and r["customer_id"] == row["customer_id"] and r["state"] == "active"
+                    for r in data["rights"]["items"]), "wrong original, ledger or entitlement")
+    trace, posted = data["trace"], data["posted"]
+    recognition = original["impact"]["source"]["recognitions"][0]["recognition_id"]
+    require(trace["refund_id"] == identifier and trace["allocation_snapshot_id"] == impact["allocation_snapshot_id"]
+            and trace["affected_recognition_ids"] == [recognition] and data["adjustments"]
+            and same(posted, dict(trace, items=posted["items"])), "wrong commission source")
+    adjustments = iter(data["adjustments"])
+    for item, actual in zip(trace["items"], posted["items"], strict=True):
+        entry = item["original_entry_id"]
+        finance_reference(seen, entry)
+        proposed = item["proposed_adjustment"]
+        require(item["original_run_id"] == data["commission_run"] and item["recognition_id"] == recognition
+                and item["refund_earned_reversal"] == amount and item["adjustment"] is None
+                and proposed["currency"] == "TWD" and same(item, dict(actual, adjustment=None)), "wrong award")
+        if proposed["amount"] == "0":
+            require(actual["adjustment"] is None, "unexpected offset")
+            continue
+        pair = next(adjustments, None)
+        result = actual["adjustment"]
+        require(pair and result and re.fullmatch(r"-[0-9]+(?:[.][0-9]+)?", proposed["amount"])
+                and Decimal(proposed["amount"]) < 0 and same(pair["replies"], [result, result])
+                and pair["request"] == dict(original_entry_id=entry, refund_id=identifier,
+                    attributable_recognition_id=recognition, adjustment_amount=proposed,
+                    reason_code="synthetic_verified_reversal", evidence_asset_id=asset)
+                and result["tenant_id"] == TENANT and result["refund_id"] == identifier
+                and result["original_entry_id"] == entry and result["amount"] == proposed
+                and result["original_recipient_id"] == item["original_recipient_id"], "wrong or repeated offset")
+        finance_reference(seen, result["id"])
+    require(list(adjustments) == [], "extra adjustments")
+
+
+def apply_refund_chain(folder, context, cases, problem):
+    by_id = {case["case_id"]: case for case in cases}
+    screens = [by_id[k] for k in REFUND_CHAIN[:2]]
+    selected = [by_id[k] for k in REFUND_CASES if k in context["selected"]]
+    for case in selected:
+        case.update(test_id="run.py::settle_refund", scope="partial_refund_chain",
+                    entry=screens[0]["entry"], reason=problem or "requires both refund and recovery probes")
+    if any(screen["result"] != "PASS" for screen in screens):
+        return
+    evidence = {k: v for screen in screens for k, v in screen["evidence"].items()}
+    raw = artifact(folder, "settlement.json")
+    evidence["settlement.json"] = digest(raw)
+    original = decode(artifact(folder, "refund-world.json"))
+    recovery = decode(artifact(folder, "effects-recovery-world.json"))
+    require(same(original["after"], recovery["before"]), "mixed refund and recovery effects")
+    validate_settlement(decode(raw), context, original)
+    for key, scope in zip(REFUND_CASES, ("confirmed_refund", "unknown_investigation", "commission_reversal"), strict=True):
+        if key not in context["selected"]:
+            continue
+        by_id[key].update(scope="partial_" + scope,
+                          entry=screens[0]["entry"].replace(":id", original["after"]["id"]),
+                          executed=1, result="PASS", reason="synthetic partial probe only", evidence=evidence)
+
+
 def report(folder, context, rows, selected, commands, problem=None):
     """Rebuild every row from the trusted catalog and the probe's raw observations."""
     require(selected and select(rows, selected) == selected, "invalid selection")
@@ -2625,6 +2776,8 @@ def report(folder, context, rows, selected, commands, problem=None):
                           executed=int(state in ("PASS", "FAIL")), skipped=0, result=state,
                           reason=reason, evidence=evidence))
 
+    if refund_chain(selected):
+        apply_refund_chain(folder, context, cases, problem)
     totals = {state: sum(row["result"] == state for row in cases)
               for state in ("PASS", "FAIL", "BLOCKED", "NOT_RUN")}
     # No registered probe grants a complete screen or acceptance pass.
@@ -2661,6 +2814,8 @@ def arguments(offline=False):
     args = parser.parse_args()
     context, rows = binding(args.product_sha, args.tool_sha, args.run_id, args.channel, args.negative)
     selected = list(rows) if args.all else select(rows, args.case or [SCREEN])
+    if not set(REFUND_CASES).isdisjoint(selected):
+        selected.extend(key for key in REFUND_CHAIN[:2] if key not in selected)
     context["selected"] = selected
     validate_selection(context, selected)
     return args, context, rows, selected

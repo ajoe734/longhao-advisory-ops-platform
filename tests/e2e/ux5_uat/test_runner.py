@@ -289,13 +289,17 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     assert worlds["recovery"].world is worlds["refund"].world
     assert worlds["recovery"].provider.submit_calls == ["ux4-finance-" + worlds["refund"].identifier]
     originals = {name: world.evidence(context) for name, world in worlds.items()}
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        write_json(tmp_path / "settlement.json", run.settle_refund(worlds["refund"], context))
     for name, trace in traces.items():
         extra = [originals[name]] if name in originals else []
         import_module(f"test_{name}").artifacts(tmp_path, trace, *extra)
     codes.update({p.command: 0 for p in active})
     report = receipt.report(tmp_path, context, rows, selected, codes)
-    assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == receipt.PROBES.keys() - browser_required
-    assert report["totals"] == dict(PASS=len(active), BLOCKED=len(selected) - len(active),
+    passed = (receipt.PROBES.keys() - browser_required) | set(receipt.REFUND_CASES)
+    assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == passed
+    assert report["totals"] == dict(PASS=len(passed), BLOCKED=len(selected) - len(passed),
                                     FAIL=0, NOT_RUN=len(browser_required))
     assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
     checked = validate(tmp_path, context, rows, selected, report)
@@ -316,7 +320,9 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
             failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
         write_json(path, failed)
         failure = receipt.report(tmp_path, context, rows, selected, {**codes, name: 1})
-        assert failure["totals"] == dict(report["totals"], FAIL=1, PASS=len(active) - 1)
+        lost = len(receipt.REFUND_CASES) if name in ("refund", "recovery") else 0
+        assert failure["totals"] == dict(report["totals"], FAIL=1, PASS=len(passed) - 1 - lost,
+                                         BLOCKED=report["totals"]["BLOCKED"] + lost)
         failed_row, = (row for row in failure["cases"] if row["result"] == "FAIL")
         assert failed_row["test_id"] == f"{name}.mjs::{name}" and failed_row["evidence"]
         assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1
@@ -342,3 +348,165 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     write_json(tmp_path / "analytics.json", dict(traces["analytics"], binding=dict(context, selected=["S21.4"])))
     with pytest.raises(ValueError, match="mixed browser run"):
         receipt.report(tmp_path, context, rows, selected, codes)
+
+
+def test_refund_chain(tmp_path, monkeypatch):
+    """Real in-process requests. Browser metadata and PNGs are offline format samples."""
+    from fastapi.testclient import TestClient
+    from test_receipt import write_json, validate
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    context, rows = receipt.binding(head, head, "refund-chain", "chrome", False)
+    selected = context["selected"] = list(receipt.REFUND_CHAIN)
+    commands = dict.fromkeys((*receipt.SETUP, "refund", "recovery"), 0)
+    monkeypatch.chdir(receipt.ROOT)
+    monkeypatch.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
+    monkeypatch.syspath_prepend(str(receipt.ROOT))
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        for probe in receipt.probes(selected):
+            write_json(tmp_path / f"{probe.command}-binding.json", context)
+        app, worlds = run.build_worlds(tmp_path)
+        with TestClient(app) as client:
+            actors = {row["key"]: row for row in client.get("/internal/platform/dev-identities").json()["items"]}
+            for probe in receipt.probes(selected):
+                module = import_module("test_" + probe.command)
+                world = worlds[probe.command]
+                checks = [module.exercise(client, actors, world, width) for width in receipt.WIDTHS]
+                trace = dict(binding=context, entry=probe.entry, platform="linux", os_version="offline",
+                             headed=False, checks=checks, result="PASS")
+                module.artifacts(tmp_path, trace, world.evidence(context))
+        settlement = run.settle_refund(worlds["refund"], context)
+    path = tmp_path / "settlement.json"
+    assert "Bearer " not in json.dumps(settlement)
+    write_json(path, settlement)
+    report = receipt.report(tmp_path, context, rows, selected, commands)
+    checked = validate(tmp_path, context, rows, selected, report)
+    assert checked["exit_code"] == 0 and checked["acceptance"] == "NOT_RUN"
+    assert {r["case_id"] for r in checked["cases"] if r["result"] == "PASS"} == set(selected)
+    for fault in ("binding", "duplicate", "offset", "return", "skip", "empty", "missing"):
+        broken = json.loads(json.dumps(settlement))
+        if fault == "binding":
+            broken["binding"]["run_id"] = "other"
+        elif fault == "duplicate":
+            broken["samples"][1]["effects"]["outbox"] += 1
+        elif fault == "offset":
+            broken["adjustments"][0]["replies"][1]["id"] = "other"
+        elif fault == "skip":
+            broken["samples"][0]["skipped"] = 1
+        elif fault == "return":
+            broken["correction"]["attempts"][1]["status"] = 200
+        elif fault == "empty":
+            broken["samples"] = []
+        if fault == "missing":
+            path.unlink()
+        else:
+            write_json(path, broken)
+        with pytest.raises(ValueError):
+            receipt.report(tmp_path, context, rows, selected, commands)
+
+
+@pytest.mark.parametrize("suite,channel", [("refund", "chrome"), ("refund", "msedge"), ("diagnostics", "chrome")])
+def test_candidate_matrix_missing_runtime(tmp_path, suite, channel):
+    """Run the real workflow step with only Git on PATH. No browser or server may start."""
+    import shutil
+    import yaml
+
+    ci = yaml.load((receipt.ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+    job = ci["jobs"]["ux5-browser-evidence"]
+    step, = [step for step in job["steps"] if step.get("shell") == "python"]
+    assert any(row["suite"] == suite and row["channel"] == channel for row in job["strategy"]["matrix"]["include"])
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    (tmp_path / "git").symlink_to(shutil.which("git"))
+    env = dict(os.environ, PATH=str(tmp_path), RUNNER_TEMP=str(tmp_path), UX5_CHANNEL=channel,
+               UX5_SUITE=suite, UX5_SHA=head, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1")
+    result = subprocess.run([sys.executable, "-c", step["run"]], cwd=receipt.ROOT, env=env, timeout=30)
+    assert result.returncode == 2
+    root = tmp_path / "ux5-browser"
+    report = receipt.decode((root / "capture/receipt.json").read_bytes())
+    expected = receipt.REFUND_CHAIN if suite == "refund" else ("S00.2", "S07.1", "S15.1", "S15.2", "S17.3", "S18.3")
+    assert report["selected"] == list(expected) and report["totals"]["BLOCKED"] == len(expected)
+    assert report["binding"]["product_sha"] == report["binding"]["tool_sha"] == head
+    assert report["binding"]["channel"] == channel
+    assert report["problem"] == ("visible Edge requires Windows" if channel == "msedge" else "Node and npm required")
+    assert "run.py exit 2" in (root / "commands.log").read_text()
+
+@pytest.mark.parametrize("case", receipt.REFUND_CASES)
+def test_business_case_cli_dependencies(case, monkeypatch, tmp_path):
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    monkeypatch.setattr(sys, "argv", ["run.py", str(tmp_path), "--case", case, "--product-sha", head,
+                                     "--tool-sha", head, "--run-id", "individual"])
+    _, context, rows, selected = receipt.arguments()
+    assert selected == [case, "S16.2", "S21.2"]
+    report = receipt.report(tmp_path, context, rows, selected, {}, "missing browser")
+    assert report["exit_code"] == 2
+    cases = {row["case_id"]: row for row in report["cases"]}
+    assert cases[case]["test_id"] == "run.py::settle_refund"
+    assert cases[case]["reason"] == "missing browser" and cases[case]["result"] == "BLOCKED"
+    assert all(cases[k]["result"] == "NOT_RUN" for k in receipt.REFUND_CASES if k != case)
+
+
+def test_install_from_exported_admin_preserves_npm_error(tmp_path, capfd):
+    """Real git archive and process boundary, no package downloads or listeners."""
+    repo = tmp_path / "export with spaces"
+    repo.mkdir()
+    npm = tmp_path / "npm"
+    npm.write_text('#!/bin/sh\n[ -f package.json ] && [ "$1" = install ] || exit 9\n'
+                   'echo "npm error code ENOENT" >&2\nexit 42\n')
+    npm.chmod(0o755)
+    env = run.environment()
+    env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+    context = dict(channel="chrome", product_sha=receipt.git("rev-parse", "HEAD").decode().strip(),
+                   fixture_sha256=receipt.digest((receipt.ROOT / receipt.FIXTURE).read_bytes()))
+    commands = {}
+    with pytest.raises(ValueError, match="install exited 42"):
+        run.prepare(repo, context, commands, env)
+    assert commands == {"archive": 0, "install": 42}
+    assert "npm error code ENOENT" in capfd.readouterr().err
+
+
+def test_revenue_denied_stream_is_consumed_once():
+    """Model a body that cannot finish until a reader pulls, without a listener."""
+    script = r"""
+import assert from "node:assert/strict";
+import * as probe from "./tests/e2e/ux5_uat/revenue.mjs";
+const metrics = "/api/v1/analytics/metrics";
+const origin = "https://example.invalid";
+globalThis.location = new URL(origin);
+for (const [path, status, drain] of [
+  [metrics + "?mode=module_data", 403, true],
+  [metrics, 200, false],
+  [metrics + "/other", 403, false],
+  ["/api/v1/finance/revenue-runs", 403, false],
+]) {
+  let pulls = 0, requests = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(new TextEncoder().encode('{"sample":1}'));
+      controller.close();
+    },
+  }, {highWaterMark: 0});
+  const original = new Response(stream, {status});
+  Object.defineProperty(original, "url", {value: origin + path});
+  const init = {headers: {Authorization: "synthetic-only"}};
+  globalThis.fetch = async (url, options) => {
+    requests++;
+    assert.equal(url, path);
+    assert.equal(options, init);
+    return original;
+  };
+  probe.observeDeniedMetrics(metrics);
+  const result = await fetch(path, init);
+  assert.equal(result, original);
+  assert.equal(result.bodyUsed, false);
+  assert.equal(pulls, Number(drain), "analytics 403 stream left unread or unrelated body consumed");
+  assert.deepEqual(await result.json(), {sample: 1});
+  assert.equal(requests, 1);
+  assert.equal(pulls, 1);
+}
+"""
+    proc = subprocess.run(["node", "--input-type=module", "--eval", script], cwd=receipt.ROOT,
+                          capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+    assert not proc.stdout and not proc.stderr
