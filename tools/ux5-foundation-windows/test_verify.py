@@ -153,6 +153,10 @@ class VerifyTest(unittest.TestCase):
         self.chrome["cases"][0]["checks"][0]["pass"] = False
         self.rejects("did not pass")
 
+    def test_check_that_contradicts_its_own_record_fails(self):
+        self.chrome["cases"][0]["checks"][0]["actual"] = {"actual": 1, "expected": 0}
+        self.rejects("records a different result than expected")
+
     def test_missing_check_fails(self):
         for case, (checks, _shots) in verify.CASES.items():
             with self.subTest(case=case):

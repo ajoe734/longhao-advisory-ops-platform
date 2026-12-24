@@ -154,7 +154,8 @@ class Case {
     this.row = { id, width, status: "fail", checks: [], screenshots: [], observations: {} };
     this.errors = [];
   }
-  check(name, pass, actual = null) { this.row.checks.push({ name, pass: Boolean(pass), actual }); }
+  // Copied at once, so later steps cannot change what the receipt says was seen here.
+  check(name, pass, actual = null) { this.row.checks.push({ name, pass: Boolean(pass), actual: structuredClone(actual) }); }
   equal(name, actual, expected) {
     this.check(name, JSON.stringify(actual) === JSON.stringify(expected), { actual, expected });
   }

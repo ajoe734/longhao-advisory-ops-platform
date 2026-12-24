@@ -159,6 +159,9 @@ def check_case(row: dict, folder: Path) -> list[str]:
     for check in recorded:
         if check.get("pass") is not True:
             problems.append(f"{where}: check {check.get('name')} did not pass: {json.dumps(check.get('actual'), ensure_ascii=False)}")
+        seen = check.get("actual")
+        if isinstance(seen, dict) and set(seen) == {"actual", "expected"} and seen["actual"] != seen["expected"]:
+            problems.append(f"{where}: check {check.get('name')} records a different result than expected")
     for name in sorted({*ALWAYS, *checks} - {check.get("name") for check in recorded}):
         problems.append(f"{where}: check {name} is missing")
     pictures = row.get("screenshots") or []
