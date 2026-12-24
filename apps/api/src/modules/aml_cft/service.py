@@ -1245,14 +1245,14 @@ class AmlCftService:
         return case
 
     def _case_actions(self, case: AmlCaseFile, context: ActorContext) -> list[str]:
-        # Filing has its own lifecycle and outlives the relationship decision.
-        # Investigation and decision end with it.
+        # The relationship decision ends investigation, not the filing: it has its
+        # own lifecycle. On an open case the two actions below also cover filing.
         resolved = case.state in _CASE_RESOLVED
         actions: list[str] = []
         if self._staff(context, {"aml_officer"}):
-            actions.extend(["command_aml_filing"] if resolved else ["command_aml_filing", "add_aml_case_action"])
+            actions.append("command_aml_filing" if resolved else "add_aml_case_action")
         if self._staff(context, {"aml_supervisor"}) and context.actor_id not in case.maker_actor_ids:
-            actions.extend(["command_aml_filing"] if resolved else ["command_aml_filing", "decide_aml_case"])
+            actions.append("command_aml_filing" if resolved else "decide_aml_case")
         return sorted(set(actions))
 
     def _audit(
