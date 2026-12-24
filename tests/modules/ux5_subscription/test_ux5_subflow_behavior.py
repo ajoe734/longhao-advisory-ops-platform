@@ -3,10 +3,13 @@
 Maps to project/ux-v5-workpackets/UX5-SUBSCRIPTION.md section 4 (4 normal cases
 and 9 exception cases). Completely self-contained: does not import from qa/ or
 any other directory's conftest.py. All identities, assets, payments, signatures,
-and external provider callbacks are synthetic.
+and external provider callbacks are synthetic. State written directly into fakes
+(rather than through HTTP) is listed per case in ux5-subflow-behavior.md section 5.1.
 
 Known product gaps are isolated in dedicated ``@pytest.mark.xfail(strict=True)``
-tests so they are reported separately and never counted as passed.
+tests so they are reported separately and never counted as passed. Only
+``SpecGap`` is an expected failure there: a broken precondition or an unexpected
+HTTP status fails the run instead of hiding behind the xfail.
 """
 from __future__ import annotations
 
@@ -41,7 +44,7 @@ from modules.compliance.gate import (
     SERVICE_ACTIVATION,
     VerifiedCompanyApproval,
 )
-from modules.contracts_entitlements.domain import ClearanceStatus, canonical_hash
+from modules.contracts_entitlements.domain import canonical_hash
 from modules.matching.domain import Listing, Offer
 import modules.subscriptions.service as subscriptions_module
 
@@ -54,6 +57,18 @@ RECOGNITION_POLICY_VERSION = "service_period_straight_line_v1"
 
 SUB_PLANS = "/subscriptions/plans"
 SUB_APPS = "/subscriptions/applications"
+
+
+ANY_STATUS = tuple(range(200, 600))
+
+
+class SpecGap(AssertionError):
+    """The specified behavior is missing; the only failure an xfail here accepts."""
+
+
+def _require_spec(satisfied: bool, observed: Any) -> None:
+    if not satisfied:
+        raise SpecGap(f"observed: {observed}")
 
 
 def _iso(value: datetime) -> str:
@@ -429,27 +444,7 @@ class SubscriptionHarness:
             "restricted_document_ids": [identity.asset_id],
             "customer_signature_id": signature_id,
         })
-        screening_id = self.call("aml-officer", "POST", "/aml/screenings", {
-            "application_id": application_id,
-            "customer_id": customer_id,
-            "kyc_submission_id": kyc_id,
-            "screening_policy_version": "policy-v1",
-            "scope": ["sanctions", "pep"],
-            "restricted_identity_asset_id": identity.asset_id,
-            "reason_code": "application_intake",
-        }).body["id"]
-        self.world.tick()
-        scr_asset = self.asset(f"screening result {screening_id}", content=f"synthetic {aml_result}", classification="aml_restricted")
-        self.call("aml-adapter", "POST", "/webhooks/aml-screenings", {
-            "event_id": str(uuid4()),
-            "screening_id": screening_id,
-            "provider_ref": "synthetic-watchlist:sanctions",
-            "list_version": "list-2026.11",
-            "screened_at": _iso(self.now),
-            "result": aml_result,
-            "restricted_result_asset_id": scr_asset.asset_id,
-            "result_sha256": scr_asset.sha256,
-        }, headers=self.webhook_headers("integration-adapter-001", epoch=True))
+        screening_id = self.screen_aml(customer_id, application_id, kyc_id, identity.asset_id, aml_result)
         clearance_id = latest_event(self.world, "business_clearance.changed", application_id=application_id)["payload"]["clearance_id"]
         self.world.tick()
         return {
@@ -457,7 +452,62 @@ class SubscriptionHarness:
             "suitability_assessment_id": assessment_id,
             "business_clearance_id": clearance_id,
             "screening_id": screening_id,
+            "identity_asset_id": identity.asset_id,
         }
+
+    def screen_aml(
+        self,
+        customer_id: str,
+        application_id: str,
+        kyc_submission_id: str,
+        identity_asset_id: str,
+        result: str,
+        *,
+        reason_code: str = "application_intake",
+    ) -> str:
+        screening_id = self.call("aml-officer", "POST", "/aml/screenings", {
+            "application_id": application_id,
+            "customer_id": customer_id,
+            "kyc_submission_id": kyc_submission_id,
+            "screening_policy_version": "policy-v1",
+            "scope": ["sanctions", "pep"],
+            "restricted_identity_asset_id": identity_asset_id,
+            "reason_code": reason_code,
+        }).body["id"]
+        self.world.tick()
+        scr_asset = self.asset(f"screening result {screening_id}", content=f"synthetic {result}", classification="aml_restricted")
+        self.call("aml-adapter", "POST", "/webhooks/aml-screenings", {
+            "event_id": str(uuid4()),
+            "screening_id": screening_id,
+            "provider_ref": "synthetic-watchlist:sanctions",
+            "list_version": "list-2026.11",
+            "screened_at": _iso(self.now),
+            "result": result,
+            "restricted_result_asset_id": scr_asset.asset_id,
+            "result_sha256": scr_asset.sha256,
+        }, headers=self.webhook_headers("integration-adapter-001", epoch=True))
+        return screening_id
+
+    def resolve_aml_case(self, application_id: str, decision: str) -> str:
+        """Officer investigates, supervisor decides; returns the resulting clearance id."""
+        cases = self.call("aml-officer", "GET", f"/aml/cases?reference={application_id}").body["items"]
+        assert len(cases) == 1, cases
+        path = f"/aml/cases/{cases[0]['id']}"
+        note = self.asset(f"aml note {application_id} {uuid4()}", content="synthetic investigation", classification="aml_restricted")
+        opened = self.call("aml-officer", "GET", path)
+        investigated = self.call("aml-officer", "POST", f"{path}/actions", {
+            "action": "record_investigation",
+            "reason_code": "synthetic_investigation",
+            "restricted_note_asset_id": note.asset_id,
+        }, etag=opened.etag)
+        self.call("aml-supervisor", "POST", f"{path}/decision", {
+            "decision": decision,
+            "risk_level": "standard",
+            "reason_code": f"synthetic_{decision}",
+            "restricted_evidence_ids": [note.asset_id],
+        }, etag=investigated.etag)
+        self.world.tick()
+        return latest_event(self.world, "business_clearance.changed", application_id=application_id)["payload"]["clearance_id"]
 
     def pay_contract(
         self,
@@ -743,6 +793,7 @@ def test_uc04_a_n01_new_subscription_separates_signing_acceptance_payment_activa
 
 @pytest.mark.xfail(
     strict=True,
+    raises=SpecGap,
     reason="Gap G1: contracts_entitlements/service.py:_compute_target and subscriptions/service.py:_active_ids unconditionally require payment_ref is not None regardless of contract payment policy.",
 )
 def test_uc04_a_n01_gap_g1_contract_policy_payment_not_required_still_hardcodes_payment_gate(harness):
@@ -759,7 +810,7 @@ def test_uc04_a_n01_gap_g1_contract_policy_payment_not_required_still_hardcodes_
         "policy_version": "payment-not-required-v1",
     }, etag='"1"')
     contract = harness.call("contract-operator", "GET", f"/contracts/{contract_id}").body
-    assert contract["state"] == "effective", contract["state"]
+    _require_spec(contract["state"] == "effective", contract["state"])
 
 
 def test_uc04_a_e01_missing_or_mismatched_signature_blocks_and_recovers_with_history(harness):
@@ -839,6 +890,7 @@ def test_uc04_a_e01_missing_or_mismatched_signature_blocks_and_recovers_with_his
 
 @pytest.mark.xfail(
     strict=True,
+    raises=SpecGap,
     reason="Gap G2: subscriptions/service.py:319-320 collapses failed signature sessions into state='pending' with id=None, and contracts_entitlements/http.py exposes no GET endpoint to query signature sessions.",
 )
 def test_uc04_a_e01_gap_g2_failed_signature_session_not_distinguished_or_queryable(harness):
@@ -861,8 +913,11 @@ def test_uc04_a_e01_gap_g2_failed_signature_session_not_distinguished_or_queryab
         "result": "signed",
     }, headers=harness.webhook_headers("m02-signature-provider", signature="valid"), expect=(422,))
     progress = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
-    query_resp = harness.call("contract-operator", "GET", f"/applications/{app_id}/customer-signature", expect=(200, 404, 405))
-    assert progress["customer_signature"]["state"] != "pending" or query_resp.status == 200
+    query_resp = harness.call("contract-operator", "GET", f"/applications/{app_id}/customer-signature", expect=ANY_STATUS)
+    _require_spec(
+        progress["customer_signature"]["state"] != "pending" or query_resp.status == 200,
+        (progress["customer_signature"], query_resp.status),
+    )
 
 
 def test_uc04_a_e02_future_start_date_holds_eligible_without_early_activation_and_rechecks_gates(harness, monkeypatch):
@@ -888,7 +943,7 @@ def test_uc04_a_e02_future_start_date_holds_eligible_without_early_activation_an
     assert harness.m02_state().contracts[(harness.world.tenant_id, contract_id)].version == 1
     assert harness.submissions_for(app_id) == []
 
-    # Second future-start contract: AML revoked before start -> suspended upon due-date re-evaluation
+    # Second future-start contract: AML denied before start (M04 rescreening + case decision) -> never activates
     active_after_first = {**active, "suitability_assessment_id": gates["suitability_assessment_id"]}
     created_rev, _, _ = harness.start_model_subscription("member-a", active_after_first, ("model-b",))
     app_rev = created_rev["application_id"]
@@ -899,9 +954,14 @@ def test_uc04_a_e02_future_start_date_holds_eligible_without_early_activation_an
     ).body["contract_id"]
     harness.pay_contract(active["customer_id"], app_rev, contract_rev, total="1200.00")
 
-    harness.service("M02", "gates").set_clearance(
-        harness.world.tenant_id, app_rev, ClearanceStatus(gates_rev["business_clearance_id"], "denied", 2, None)
+    harness.screen_aml(
+        active["customer_id"], app_rev, gates_rev["kyc_submission_id"], gates_rev["identity_asset_id"],
+        "possible_match", reason_code="periodic_rescreening",
     )
+    denied_id = harness.resolve_aml_case(app_rev, "deny")
+    denied = harness.service("M02", "service").clearance.current(harness.world.tenant_id, app_rev)
+    assert denied.clearance_id == denied_id != gates_rev["business_clearance_id"]
+    assert denied.decision == "denied"
 
     # Advance clock past intended_effective_at and evaluate both contracts
     _advance_clock(monkeypatch, harness, start_at + timedelta(seconds=1))
@@ -930,6 +990,7 @@ def test_uc04_a_e02_future_start_date_holds_eligible_without_early_activation_an
 
 @pytest.mark.xfail(
     strict=True,
+    raises=SpecGap,
     reason="Gap G3: subscriptions/service.py:332 maps eligible to 'locked', and workers/tasks/contracts_entitlements/tasks.py has no automatic due-start sweep worker to activate contracts at intended_effective_at.",
 )
 def test_uc04_a_e02_gap_g3_no_automatic_due_start_activation_worker_or_waiting_start_state(harness, monkeypatch):
@@ -948,8 +1009,9 @@ def test_uc04_a_e02_gap_g3_no_automatic_due_start_activation_worker_or_waiting_s
     _advance_clock(monkeypatch, harness, start_at + timedelta(seconds=1))
     harness.world.tick()  # Automatic workers only; no manual evaluate_entitlements call
     after = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
-    assert before["entitlement"]["state"] == "eligible" and after["contract_state"] == "effective", (
-        before["entitlement"]["state"], after["contract_state"]
+    _require_spec(
+        before["entitlement"]["state"] == "eligible" and after["contract_state"] == "effective",
+        (before["entitlement"]["state"], after["contract_state"]),
     )
 
 
@@ -1002,11 +1064,16 @@ def test_uc04_b_n01_neutral_aml_block_request_changes_remediation_and_reject_pre
     assert prog_chg["company_acceptance"] == "changes_requested"
     assert prog_chg["contract_id"] is None
 
-    # Remediate clearance -> re-evaluate and accept the same application
-    harness.service("M02", "gates").set_clearance(
-        harness.world.tenant_id, app_b, ClearanceStatus(gates_b["business_clearance_id"], "approved", 2, None)
+    # Remediate clearance through the M04 case decision -> re-evaluate and accept the same application
+    still_blocked = harness.accept_app(app_b, harness.model_package_id, sig_b, gates_b, expect=(422,))
+    assert still_blocked.body["code"] == "gate_not_satisfied"
+    cleared_id = harness.resolve_aml_case(app_b, "approve")
+    assert cleared_id != gates_b["business_clearance_id"]
+    superseded = harness.accept_app(app_b, harness.model_package_id, sig_b, gates_b, expect=(412,))
+    assert superseded.body["code"] == "stale_assessment"
+    accepted_b = harness.accept_app(
+        app_b, harness.model_package_id, sig_b, {**gates_b, "business_clearance_id": cleared_id}
     )
-    accepted_b = harness.accept_app(app_b, harness.model_package_id, sig_b, gates_b)
     assert accepted_b.body["contract_id"] is not None
     app_b_decisions = [d.decision for d in harness.m02_state().acceptance_decisions.values() if d.application_id == app_b]
     assert sorted(app_b_decisions) == ["accept", "request_changes"]
@@ -1088,6 +1155,7 @@ def test_uc04_b_e01_terms_change_during_remediation_blocks_approving_old_version
 
 @pytest.mark.xfail(
     strict=True,
+    raises=SpecGap,
     reason="Gap G4: contracts_entitlements/service.py:229 rejects create_customer_signature when app.state != 'draft' (after request_changes puts app into 'review_in_progress'), and M01 has no endpoint to revise service_selections on the same application chain.",
 )
 def test_uc04_b_e01_gap_g4_cannot_revise_and_resign_service_selection_on_same_application_chain(harness):
@@ -1105,12 +1173,12 @@ def test_uc04_b_e01_gap_g4_cannot_revise_and_resign_service_selection_on_same_ap
     harness.world.tick()
     resign = harness.start_signature(
         "member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256,
-        expect=(202, 409),
+        expect=ANY_STATUS,
     )
-    assert resign.status == 202, resign.body
+    _require_spec(resign.status == 202, (resign.status, resign.body))
 
 
-def test_uc04_b_e02_paid_but_rejected_retains_payment_link_queues_refund_review_and_keeps_existing_service(harness):
+def test_uc04_b_e02_reject_with_injected_payment_condition_queues_one_refund_review_and_keeps_existing_service(harness):
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     orig_contract_id = active["contract_id"]
     created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
@@ -1118,8 +1186,10 @@ def test_uc04_b_e02_paid_but_rejected_retains_payment_link_queues_refund_review_
     sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
     contracts_before = len(harness.m02_state().contracts)
 
-    # Pre-acceptance confirmed payment reference on M02 payment port
-    payment_ref = "pay-ref-pre-accept-001"
+    # Injected straight into the fake M02 payment port; no such M14 payment exists. The composed path
+    # never gets here: matches_payment() is False while contract is None (Gap G5). This test therefore
+    # covers only M02's reaction to an existing condition, not the link to the original payment.
+    payment_ref = "injected-condition-without-m14-payment"
     harness.service("M02", "payments").set_condition(harness.world.tenant_id, app_id, payment_ref)
 
     current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
@@ -1142,19 +1212,12 @@ def test_uc04_b_e02_paid_but_rejected_retains_payment_link_queues_refund_review_
     prog = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
     assert prog["company_acceptance"] == "rejected"
     assert prog["entitlement"]["state"] == "closed"
-    assert prog["payment"] == {"state": "confirmed", "id": payment_ref}
     assert harness.m02_state().contracts[(harness.world.tenant_id, orig_contract_id)].status == "effective"
-
-    # Cash refund completion never flips the rejection decision
-    harness.service("M02", "payments").set_condition(harness.world.tenant_id, app_id, None)
-    prog_after_refund = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
-    assert prog_after_refund["state"] == "rejected"
-    assert prog_after_refund["company_acceptance"] == "rejected"
-    assert prog_after_refund["entitlement"]["state"] == "closed"
 
 
 @pytest.mark.xfail(
     strict=True,
+    raises=SpecGap,
     reason="Gap G5: subscriptions/service.py:402 (matches_payment) returns False when contract is None, so pre-acceptance M14 payments are dropped by project_payment_condition (0 refund_review jobs); finance_control/service.py:1183 also rejects refunds without an invoice/contract.",
 )
 def test_uc04_b_e02_gap_g5_pre_acceptance_m14_payment_not_linked_or_refundable_without_contract(harness):
@@ -1195,7 +1258,7 @@ def test_uc04_b_e02_gap_g5_pre_acceptance_m14_payment_not_linked_or_refundable_w
         job for job in harness.m02_state().jobs.values()
         if job.kind == "refund_review" and job.payload.get("application_id") == app_id
     ]
-    assert len(refund_jobs) == 1, f"expected 1 refund_review job, got {len(refund_jobs)}"
+    _require_spec(len(refund_jobs) == 1, f"{len(refund_jobs)} refund_review jobs")
 
 
 # =============================================================================
@@ -1219,7 +1282,8 @@ def test_uc04_c_n01_unknown_activation_recovers_original_receipt_without_duplica
     assert unknown["contract_state"] == "effective"
     assert unknown["entitlement"]["state"] == "active"
     assert len(unknown["entitlement"]["active_ids"]) == 1
-    assert unknown["legendflow"] == {"state": "unknown", "receipt": None}
+    assert (unknown["legendflow"]["state"], unknown["legendflow"]["receipt"]) == ("unknown", None)
+    assert provider.lookup(harness.world.tenant_id, app_id) is None
     assert len(harness.submissions_for(app_id)) == 1
     ent_id = unknown["entitlement"]["active_ids"][0]
     valid_until_before = harness.m02_state().entitlements[(harness.world.tenant_id, ent_id)].valid_until
@@ -1246,28 +1310,82 @@ def test_uc04_c_n01_unknown_activation_recovers_original_receipt_without_duplica
     assert harness.m02_state().entitlements[(harness.world.tenant_id, ent_id)].valid_until == valid_until_before
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Gap G6: subscriptions/service.py:392 stores receipt without a separate local backfilled_at timestamp, and subscriptions/http.py exposes no authorized safe-retry endpoint for confirmed-unexecuted sync.",
-)
-def test_uc04_c_n01_gap_g6_no_backfill_timestamp_or_authorized_safe_retry_when_confirmed_not_executed(harness):
+def _unknown_activation(harness: SubscriptionHarness) -> tuple[str, str, str]:
+    """Paid, effective subscription whose only LegendFlow submission returned no result."""
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
     app_id = created["application_id"]
     sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
     gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
     contract_id = harness.accept_app(app_id, harness.model_package_id, sig_id, gates).body["contract_id"]
-    provider = harness.service("M02", "legendflow_subscriptions")
-    provider.mode = "unknown"
+    harness.service("M02", "legendflow_subscriptions").mode = "unknown"
     harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
-    ent_id = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body["entitlement"]["active_ids"][0]
-    provider.acknowledge(harness.world.tenant_id, app_id, (ent_id,), ("model-a",))
-    harness.world.tick()
-
     prog = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
-    retry_resp = harness.call("contract-operator", "POST", f"{SUB_APPS}/{app_id}/activation-sync/retry", {}, expect=(200, 202, 404))
-    assert "backfilled_at" in prog["legendflow"] and retry_resp.status in (200, 202), (
-        sorted(prog["legendflow"]), retry_resp.status
+    assert (prog["legendflow"]["state"], prog["legendflow"]["receipt"]) == ("unknown", None)
+    assert prog["contract_state"] == "effective" and prog["entitlement"]["state"] == "active"
+    return app_id, contract_id, prog["entitlement"]["active_ids"][0]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=SpecGap,
+    reason="Gap G6a: subscriptions/service.py:392 stores the recovered receipt without a local backfilled_at timestamp.",
+)
+def test_uc04_c_n01_gap_g6a_recovered_receipt_has_no_local_backfill_timestamp(harness):
+    app_id, _, ent_id = _unknown_activation(harness)
+    harness.service("M02", "legendflow_subscriptions").acknowledge(
+        harness.world.tenant_id, app_id, (ent_id,), ("model-a",)
+    )
+    harness.world.tick()
+    legendflow = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body["legendflow"]
+    assert legendflow["state"] == "acknowledged"
+    assert legendflow["receipt"]["received_at"]
+    _require_spec(bool(legendflow.get("backfilled_at")), sorted(legendflow))
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=SpecGap,
+    reason="Gap G6b: subscriptions/http.py exposes no authorized command to retry the original activation while it is unexecuted and the contract and entitlement are still valid.",
+)
+def test_uc04_c_n01_gap_g6b_no_authorized_retry_for_unexecuted_activation_with_valid_entitlement(harness, monkeypatch):
+    app_id, contract_id, ent_id = _unknown_activation(harness)
+    provider = harness.service("M02", "legendflow_subscriptions")
+    # The fake has no "confirmed not executed" reply: lookup() is None only means no receipt was found.
+    assert provider.lookup(harness.world.tenant_id, app_id) is None
+    assert harness.submissions_for(app_id) == [(harness.world.tenant_id, app_id)]
+    contracts_before = len(harness.m02_state().contracts)
+    payments_before = len(harness.m14_state().payments)
+
+    # The fake ignores a repeated key, so simulate the provider executing the original command when it is resent.
+    original_submit = provider.submit
+    resent: list[tuple[Any, ...]] = []
+
+    def execute_when_resent(*args):
+        resent.append(args)
+        original_submit(*args)
+        provider.acknowledge(*args)
+        return provider.lookup(*args[:2])
+
+    monkeypatch.setattr(provider, "submit", execute_when_resent)
+    harness.world.tick()
+    assert resent == []  # Workers must not resend by themselves while the result is unknown
+
+    retry = harness.call(
+        "contract-operator", "POST", f"{SUB_APPS}/{app_id}/activation-sync/retry", {}, expect=ANY_STATUS
+    )
+    harness.world.tick()
+    prog = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
+    # Whatever the retry does, it must not create a second activation, contract or payment.
+    assert harness.submissions_for(app_id) == [(harness.world.tenant_id, app_id)]
+    assert len(harness.m02_state().contracts) == contracts_before
+    assert len(harness.m14_state().payments) == payments_before
+    assert prog["contract_id"] == contract_id and prog["entitlement"]["active_ids"] == [ent_id]
+    _require_spec(
+        retry.status in (200, 202)
+        and resent == [(harness.world.tenant_id, app_id, (ent_id,), ("model-a",))]
+        and prog["legendflow"]["state"] == "acknowledged",
+        (retry.status, len(resent), prog["legendflow"]["state"]),
     )
 
 
@@ -1296,7 +1414,7 @@ def test_uc04_c_e01_persistent_unknown_blocks_second_activation_and_preserves_or
         harness.world.tick()
     prog = harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body
     assert prog["entitlement"]["state"] == "active"
-    assert prog["legendflow"] == {"state": "unknown", "receipt": None}
+    assert (prog["legendflow"]["state"], prog["legendflow"]["receipt"]) == ("unknown", None)
     assert len(harness.submissions_for(app_id)) == 1
 
     # Re-sending same idempotency key or same handoff_id replays original app without new subscription
@@ -1314,6 +1432,7 @@ def test_uc04_c_e01_persistent_unknown_blocks_second_activation_and_preserves_or
 
 @pytest.mark.xfail(
     strict=True,
+    raises=SpecGap,
     reason="Gap G7: subscriptions/service.py:334 exposes only {'state': 'unknown', 'receipt': None}, omitting sync event reference, next poll schedule, and incident escalation state.",
 )
 def test_uc04_c_e01_gap_g7_unknown_sync_omits_event_id_next_poll_schedule_and_incident_escalation(harness):
@@ -1326,7 +1445,8 @@ def test_uc04_c_e01_gap_g7_unknown_sync_omits_event_id_next_poll_schedule_and_in
     harness.service("M02", "legendflow_subscriptions").mode = "unknown"
     harness.pay_contract(active["customer_id"], app_id, contract_id, total="1200.00")
     prog = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
-    assert {"event_ref", "next_check_at"} <= set(prog["legendflow"])
+    assert prog["legendflow"]["state"] == "unknown"
+    _require_spec({"event_ref", "next_check_at"} <= set(prog["legendflow"]), prog["legendflow"])
 
 
 def test_uc04_c_e02_terminated_contract_before_recovery_blocks_reactivation_and_requires_new_application(harness):
@@ -1383,9 +1503,22 @@ def test_uc04_c_e02_terminated_contract_before_recovery_blocks_reactivation_and_
     )
     assert bad_prev.body["code"] == "preceding_contract_unavailable"
 
+    # The same selection without a preceding contract opens a separate application; the old contract stays terminated
+    contracts_before = len(harness.m02_state().contracts)
+    fresh = harness.call("member-a", "POST", SUB_APPS, {"plan_id": "model_signal", "handoff_id": handoff_new}, expect=(201,)).body
+    assert fresh["application_id"] != app_id
+    assert fresh["state"] == "draft" and fresh["preceding_contract_id"] is None
+    assert fresh["contract_id"] is None and fresh["customer_signature"]["state"] == "pending"
+    harness.world.tick()
+    assert len(harness.m02_state().contracts) == contracts_before
+    assert harness.m02_state().contracts[(harness.world.tenant_id, contract_id)].status == "terminated"
+    assert harness.submissions_for(fresh["application_id"]) == []
+    assert len(harness.submissions_for(app_id)) == 1
+
 
 @pytest.mark.xfail(
     strict=True,
+    raises=SpecGap,
     reason="Gap G8: subscriptions/service.py:332-334 returns entitlement.state='locked' and legendflow.state='unknown' even after the contract is terminated and its entitlement is revoked.",
 )
 def test_uc04_c_e02_gap_g8_progress_still_reports_unknown_and_locked_after_contract_terminated(harness):
@@ -1408,8 +1541,10 @@ def test_uc04_c_e02_gap_g8_progress_still_reports_unknown_and_locked_after_contr
     harness.world.tick()
     prog = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
     m02_states = [row.status for row in harness.m02_state().entitlements.values() if row.contract_id == contract_id]
-    assert prog["legendflow"]["state"] != "unknown" and prog["entitlement"]["state"] in {"revoked", "closed"}, (
-        prog["legendflow"]["state"], prog["entitlement"]["state"], m02_states
+    assert m02_states == ["revoked"]
+    _require_spec(
+        prog["legendflow"]["state"] != "unknown" and prog["entitlement"]["state"] in {"revoked", "closed"},
+        (prog["legendflow"]["state"], prog["entitlement"]["state"], m02_states),
     )
 
 
@@ -1435,7 +1570,8 @@ def test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_cont
     assert by_contract[contract_a] == "active"
     assert by_contract[contract_b] == "active"
 
-    # Renewal amendment on Contract B keeps Contract B's new period non-active (eligible)
+    # Renewal amendment on Contract B adds a locked period that starts when the current one ends
+    current_period = next(row for row in harness.m02_state().contract_services.values() if row.contract_id == contract_b)
     amend = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/amendments", {
         "amendment_type": "renewal",
         "new_package_version_id": harness.model_package_id,
@@ -1451,6 +1587,18 @@ def test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_cont
     }, etag='"2"')
     assert amend.status == 201 and amend.body["state"] == "draft"
     assert harness.m02_state().contracts[(harness.world.tenant_id, contract_b)].version == 3
+    renewed = next(
+        row for row in harness.m02_state().contract_services.values() if row.predecessor_service_id == current_period.id
+    )
+    assert renewed.starts_at == current_period.ends_at
+    period_states = {
+        row.contract_service_id: (row.status, row.valid_from)
+        for row in harness.m02_state().entitlements.values() if row.contract_id == contract_b
+    }
+    assert period_states == {
+        current_period.id: ("active", current_period.starts_at),
+        renewed.id: ("locked", current_period.ends_at),
+    }
 
     # Unauthorized roles cannot terminate Contract B
     ev_doc = harness.asset(f"term notice {contract_b}")
@@ -1666,6 +1814,7 @@ def test_uc04_d_e02_unknown_refund_preserves_termination_date_and_confirmation_u
 
 @pytest.mark.xfail(
     strict=True,
+    raises=SpecGap,
     reason="Gap G9: contracts_entitlements/service.py:575 silently rewrites overlapping starts_at = max(effective_at, predecessor.ends_at) and accepts gapped effective_at without blocking or returning discrepancy.",
 )
 def test_uc04_d_e03_gap_g9_overlapping_or_gapped_service_period_silently_rewrites_or_accepts_without_consent(harness):
@@ -1691,11 +1840,13 @@ def test_uc04_d_e03_gap_g9_overlapping_or_gapped_service_period_silently_rewrite
         "new_package_version_id": harness.model_package_id,
         "service_selections": [selection],
         "effective_at": _iso(predecessor.starts_at + timedelta(days=10)),
-    }, etag='"2"', expect=(201, 409, 422))
+    }, etag='"2"', expect=ANY_STATUS)
     gap = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/amendments", {
         "amendment_type": "renewal",
         "new_package_version_id": harness.model_package_id,
         "service_selections": [selection],
         "effective_at": _iso(predecessor.ends_at + timedelta(days=10)),
-    }, etag='"3"' if overlap.status == 201 else '"2"', expect=(201, 409, 422))
-    assert overlap.status in (409, 422) and gap.status in (409, 422), (overlap.status, gap.status)
+    }, etag='"3"' if overlap.status == 201 else '"2"', expect=ANY_STATUS)
+    _require_spec(
+        overlap.status in (409, 422) and gap.status in (409, 422), (overlap.status, gap.status)
+    )
