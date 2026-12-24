@@ -1099,3 +1099,330 @@ def test_gap_g9_n01_step3_assigned_drill_records_omit_case_link_and_demand_conte
     links = [ref.get("link") for row in drill["records"] for ref in row["sources"]]
     source_resources = sorted({ref["resource"] for row in drill["records"] for ref in row["sources"]})
     required(any(links), {"links": links, "source_resources": source_resources})
+
+
+# ---------------------------------------------------------------------------
+# N01 Steps 4-5: Delegated improvement handoff & post-maturity comparison
+# ---------------------------------------------------------------------------
+
+
+class _SyntheticImprovementPort:
+    """In-memory synthetic CommandPort enforcing authorization, version, and idempotency."""
+
+    def __init__(self, expected_actor, owner_id: str, expected_version: int = 3):
+        self.expected_actor = expected_actor
+        self.owner_id = owner_id
+        self.expected_version = expected_version
+        self.calls: list[str] = []
+        self.writes: dict[str, object] = {}
+
+    def lookup(self, principal, command):
+        from longhao_platform.types import PlatformError
+
+        self.calls.append("lookup")
+        if principal != self.expected_actor or command.request.owner_id != self.owner_id:
+            raise PlatformError(403, "TARGET_DENIED")
+        receipt = self.writes.get(command.request.idempotency_key)
+        if receipt and receipt.digest != command.digest:
+            raise PlatformError(409, "KEY_REUSED")
+        return receipt
+
+    def execute(self, principal, command):
+        from longhao_platform.types import PlatformError
+        from modules.analytics.improvement_handoff import Receipt
+
+        self.calls.append("execute")
+        if principal != self.expected_actor:
+            raise PlatformError(403, "TARGET_DENIED")
+        if command.request.expected_version != self.expected_version:
+            raise PlatformError(409, "VERSION_CONFLICT")
+        key = command.request.idempotency_key
+        assert key not in self.writes
+        receipt = Receipt(digest=command.digest, work_id="m10-improvement-1")
+        self.writes[key] = receipt
+        return receipt
+
+
+def _setup_mature_s01_cohort(monkeypatch):
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=TAIPEI)
+    query_clock = t0 + timedelta(days=15)
+    runtime, app, client, world, s = _make_runtime_and_seeder(monkeypatch, clock=lambda: query_clock)
+    m10 = world.service("M10", "service")
+    m10.source_inputs = SyntheticSourceInputs(world, t0)
+    m10._clock = lambda: t0
+    generate(s, "S01")
+    period = {"period_start": "2026-12-01", "period_end": "2027-01-01", "mode": "module_data"}
+    as_of = iso(query_clock)
+    overview = read(client, "/metrics", "sales-supervisor", **period, as_of=as_of)
+    group = index(overview)["rule_conversion_rate"]["groups"][0]
+    drill = read(
+        client,
+        "/metrics/rule_conversion_rate/records",
+        "sales-supervisor",
+        **period,
+        as_of=as_of,
+        group=group["key"],
+    )
+    selection = {
+        "metric": "rule_conversion_rate",
+        "group": group["key"],
+        "start": period["period_start"],
+        "end": period["period_end"],
+        "as_of": overview["period"]["as_of"],
+        "record_id": drill["records"][0]["id"],
+    }
+    return runtime, app, client, world, s, m10, selection, query_clock
+
+
+def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_and_rejects_unauthorized_or_stale(
+    monkeypatch,
+):
+    """UC-21-H N01 step 4: real ModuleFacts cohort delegates idempotently and rejects denied or stale commands."""
+    from modules.analytics.http import improvement_ports
+
+    _runtime, app, client, world, s, m10, selection, query_clock = _setup_mature_s01_cohort(monkeypatch)
+    preview_resp = client.post(
+        f"{PATH}/improvements/preview",
+        json=selection,
+        headers=auth("sales-supervisor"),
+    )
+    assert preview_resp.status_code == 200, preview_resp.text
+    snap = preview_resp.json()
+    assert snap["source_version"] == "m10-source-generation-v1"
+    assert snap["rule_versions"] == ["S01@1.1"]
+    assert snap["evidence"] and all("link" not in ref for ref in snap["evidence"])
+
+    owner_id = str(uuid4())
+    payload = {
+        "selection": selection,
+        "fingerprint": snap["fingerprint"],
+        "module": "M10",
+        "owner_id": owner_id,
+        "problem": "規則轉換率待檢視",
+        "measure": "檢視來源分派規則與觀察期",
+        "target": "0.5",
+        "observe_from": "2027-01-01",
+        "observe_until": "2027-02-01",
+        "expected_version": 3,
+        "idempotency_key": "ux5-kpi-step4-001",
+    }
+
+    # Default host wiring has no registered port
+    unconnected = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
+    assert unconnected.status_code == 200
+    assert unconnected.json() == {"state": "not_connected", "work_id": None}
+
+    # Connected synthetic target port: delegates once and deduplicates identical replay
+    port = _SyntheticImprovementPort(PERSONAS_BY_KEY["sales-supervisor"].principal(), owner_id, expected_version=3)
+    app.dependency_overrides[improvement_ports] = lambda: {"M10": port}
+    try:
+        first = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
+        assert first.status_code == 200, first.text
+        assert first.json() == {"state": "confirmed", "work_id": "m10-improvement-1"}
+
+        replay = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
+        assert replay.status_code == 200, replay.text
+        assert replay.json() == first.json()
+        assert port.calls == ["lookup", "execute", "lookup"]
+        assert len(port.writes) == 1
+
+        # Negative 1: unauthorized roles denied before touching target port
+        calls_before = list(port.calls)
+        for denied_actor in ("marketing", "finance-operator"):
+            assert (
+                client.post(f"{PATH}/improvements/preview", json=selection, headers=auth(denied_actor)).status_code
+                == 403
+            )
+            denied = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth(denied_actor))
+            assert denied.status_code == 403 and denied.json()["code"] == "IMPROVEMENT_SOURCE_DENIED"
+        assert port.calls == calls_before
+
+        # Negative 2: stale expected_version rejected by target without write
+        stale_ver = client.post(
+            f"{PATH}/improvements/submit",
+            json={**payload, "expected_version": 99, "idempotency_key": "ux5-kpi-step4-002"},
+            headers=auth("sales-supervisor"),
+        )
+        assert stale_ver.status_code == 409 and stale_ver.json()["code"] == "VERSION_CONFLICT"
+        assert len(port.writes) == 1
+
+        # Negative 3: stale ETag on M10 rule update rejected with 412
+        draft = s.call(
+            "sales-supervisor",
+            "POST",
+            "/crm/sources/S01/rules",
+            {
+                "action": "draft",
+                "number": 2,
+                "settings": {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": 1},
+                "effective_from": iso(query_clock + timedelta(days=1)),
+            },
+            etag='"1"',
+        )
+        s.call(
+            "sales-supervisor",
+            "POST",
+            "/crm/sources/S01/rules",
+            {"action": "simulate", "number": 2},
+            etag='"999"',
+            expect=(412,),
+        )
+        assert draft.body["status"] == "draft"
+
+        # Negative 4: source cohort changes after preview -> stale fingerprint rejected before target port
+        extra_feed = SyntheticSourceInputs(world, datetime(2026, 12, 10, 9, 5, tzinfo=TAIPEI))
+        base_sig = next(sig for sig in extra_feed.signal_records.values() if sig.source == "S01")
+        new_sig = replace(
+            base_sig,
+            id=str(uuid4()),
+            customer_id=str(uuid4()),
+            occurred_at=datetime(2026, 12, 10, 9, 5, tzinfo=TAIPEI),
+            consent_evidence_id=str(uuid4()),
+        )
+        m10.source_inputs.signal_records[new_sig.id] = new_sig
+        m10._clock = lambda: datetime(2026, 12, 10, 9, 5, tzinfo=TAIPEI)
+        generate(s, "S01")
+
+        calls_before_stale = list(port.calls)
+        stale_fp = client.post(
+            f"{PATH}/improvements/submit",
+            json={**payload, "idempotency_key": "ux5-kpi-step4-003"},
+            headers=auth("sales-supervisor"),
+        )
+        assert stale_fp.status_code == 409 and stale_fp.json()["code"] == "IMPROVEMENT_SOURCE_CHANGED"
+        assert port.calls == calls_before_stale
+    finally:
+        app.dependency_overrides.clear()
+
+
+@product_gap("G10", "ImprovementHandoff restricts targets to M10/M13 and excludes research and finance metrics")
+def test_gap_g10_n01_step4_improvement_handoff_rejects_research_and_finance_targets(monkeypatch):
+    """UC-21-H N01 step 4: improvement handoff must cover UC-06/08 research and UC-15 reconciliation targets."""
+    _runtime, _app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
+    overview = read(client, "/metrics", "research-supervisor", **QUERY)
+    as_of = overview["period"]["as_of"]
+    results = {}
+    for actor, metric_id in (
+        ("research-supervisor", "research_basis_completeness"),
+        ("finance-operator", "automatic_reconciliation_rate"),
+    ):
+        resp = client.post(
+            f"{PATH}/improvements/preview",
+            json={
+                "metric": metric_id,
+                "group": "default",
+                "start": QUERY["period_start"],
+                "end": QUERY["period_end"],
+                "as_of": as_of,
+                "record_id": "row-1",
+            },
+            headers=auth(actor),
+        )
+        results[metric_id] = (resp.status_code, resp.json().get("code"))
+    required(all(status == 200 for status, _ in results.values()), results)
+
+
+@product_gap("G11", "default host wires no improvement_ports and central openapi.yaml lacks improvement routes")
+def test_gap_g11_n01_step4_default_host_has_no_wired_improvement_ports_and_unregistered_openapi(monkeypatch):
+    """UC-21-H N01 step 4: default host must connect target adapters and register improvement paths in OpenAPI."""
+    _runtime, _app, client, _world, _s, _m10, selection, _clock = _setup_mature_s01_cohort(monkeypatch)
+    snap = client.post(f"{PATH}/improvements/preview", json=selection, headers=auth("sales-supervisor")).json()
+    submit = client.post(
+        f"{PATH}/improvements/submit",
+        json={
+            "selection": selection,
+            "fingerprint": snap["fingerprint"],
+            "module": "M10",
+            "owner_id": str(uuid4()),
+            "problem": "缺省未接線檢查",
+            "measure": "檢視目標模組接線",
+            "target": "0.5",
+            "observe_from": "2027-01-01",
+            "observe_until": "2027-02-01",
+            "expected_version": 1,
+            "idempotency_key": "ux5-kpi-g11-001",
+        },
+        headers=auth("sales-supervisor"),
+    ).json()
+    openapi_text = (REPO_ROOT / "api" / "openapi.yaml").read_text(encoding="utf-8")
+    in_openapi = "/analytics/improvements/submit" in openapi_text
+    required(submit["state"] == "confirmed" and in_openapi, (submit["state"], submit["work_id"], in_openapi))
+
+
+def test_n01_step5_post_maturity_two_period_like_for_like_comparison_at_shared_as_of(monkeypatch):
+    """UC-21-H N01 step 5: baseline and post-improvement periods compare at one shared as_of without bleed."""
+    p1_at = datetime(2026, 11, 10, 9, 0, tzinfo=TAIPEI)
+    p2_at = datetime(2026, 12, 10, 9, 0, tzinfo=TAIPEI)
+    shared_clock = datetime(2027, 1, 5, 0, 0, tzinfo=TAIPEI)
+
+    _runtime, _app, client, world, s = _make_runtime_and_seeder(monkeypatch, clock=lambda: shared_clock)
+    m10 = world.service("M10", "service")
+    full_feed, wave1, wave2, other = _split_s01_inputs(world, p1_at, p2_at)
+    m10.source_inputs = full_feed
+
+    # P1 (November baseline): 3 assigned leads
+    full_feed.signal_records = {**other, **wave1}
+    m10._clock = lambda: p1_at
+    generate(s, "S01")
+
+    p1 = {"period_start": "2026-11-01", "period_end": "2026-12-01", "mode": "module_data"}
+    p2 = {"period_start": "2026-12-01", "period_end": "2027-01-01", "mode": "module_data"}
+    shared_as_of = iso(shared_clock)
+
+    baseline_before_p2 = read(client, "/metrics", "sales-supervisor", **p1, as_of=shared_as_of)
+
+    # P2 (December post-improvement): 3 new leads in separate period
+    full_feed.signal_records = {**other, **wave1, **wave2}
+    m10._clock = lambda: p2_at
+    generate(s, "S01")
+
+    baseline_after_p2 = read(client, "/metrics", "sales-supervisor", **p1, as_of=shared_as_of)
+    followup_p2 = read(client, "/metrics", "sales-supervisor", **p2, as_of=shared_as_of)
+
+    assert baseline_after_p2 == baseline_before_p2
+    assert baseline_after_p2["period"]["as_of"] == followup_p2["period"]["as_of"]
+    assert baseline_after_p2["period"]["timezone"] == followup_p2["period"]["timezone"] == "Asia/Taipei"
+    assert baseline_after_p2["metric_version"] == followup_p2["metric_version"]
+
+    m1 = index(baseline_after_p2)["rule_conversion_rate"]
+    m2 = index(followup_p2)["rule_conversion_rate"]
+    assert m1["source_version"] == m2["source_version"] == "m10-source-generation-v1"
+    assert (m1["groups"][0]["denominator"], m1["groups"][0]["pending"]) == ("3", 0)
+    assert (m2["groups"][0]["denominator"], m2["groups"][0]["pending"]) == ("3", 0)
+    assert m1["groups"][0]["key"] != m2["groups"][0]["key"]
+
+    # Separate periods keep synthetic mock economics isolated without cross-period bleed
+    econ_p1 = read(client, "/service-economics", "finance-operator", period_start="2026-11-01", period_end="2026-12-01", mode="mock_reconciliation", as_of=shared_as_of)
+    econ_p2 = read(client, "/service-economics", "finance-operator", period_start="2026-12-01", period_end="2027-01-01", mode="mock_reconciliation", as_of=shared_as_of)
+    assert econ_p1["state"] == "unavailable" and econ_p1["consolidated"]["recognized"] is None
+    assert econ_p2["state"] == "complete" and econ_p2["consolidated"]["recognized"] == "5800"
+    assert econ_p1["period"]["as_of"] == econ_p2["period"]["as_of"]
+
+
+@product_gap("G12", "analytics DEFINITIONS lack complaint, first-contact resolution/reopen, and obligation quality metrics")
+def test_gap_g12_n01_step5_complaint_and_service_quality_metrics_absent(monkeypatch):
+    """UC-21-H N01 step 5 & W06: post-maturity comparison must include complaint and service quality metrics."""
+    _runtime, _app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
+    overview = read(client, "/metrics", "service-supervisor", **QUERY)
+    metric_ids = sorted(row["id"] for row in overview["metrics"])
+    has_quality = any(
+        any(tok in name for tok in ("complaint", "reopen", "first_contact", "obligation", "retention"))
+        for name in metric_ids
+    )
+    required(has_quality, {"metric_count": len(metric_ids), "metric_ids": metric_ids})
+
+
+@product_gap("G13", "no backend improvement observation comparison endpoint and economics policy_state is hardcoded TBD")
+def test_gap_g13_n01_step5_no_improvement_observation_comparison_or_approved_policy_state(monkeypatch):
+    """UC-21-H N01 step 5: post-observation net contribution comparison requires approved policy_state and route."""
+    _runtime, app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
+    analytics_routes = sorted(
+        path for path in app.openapi()["paths"] if path.startswith("/api/v1/analytics")
+    )
+    econ = read(client, "/service-economics", "finance-operator", **QUERY)
+    has_compare_route = any("compare" in path or "observation" in path for path in analytics_routes)
+    policy_approved = econ["policy_state"] != "TBD"
+    required(
+        has_compare_route and policy_approved,
+        {"analytics_routes": analytics_routes, "policy_state": econ["policy_state"]},
+    )
