@@ -12,11 +12,14 @@
 
 ## 版本與執行結果
 
-- 分支 `claude2/ux5-service-dev-20`，基底 `origin/dev@e90f23f6779e2350612c4190952bce7114540a62`，已含 `ce66a284`。基底內沒有 UC-14 逐案測試。
-- 測試實跑版 `51a09bdf6fd21a208cdcbf29cdde957d58098f80`。其後只提交本文件，候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`。可用 `git diff --exit-code 51a09bdf6fd21a208cdcbf29cdde957d58098f80 HEAD -- . ':!tests/modules/service_cases/ux5-service-subflow-behavior.md'` 核對其餘內容相同。
+- 分支 `claude2/ux5-service-dev-20`，已用一般 merge 併入 `origin/dev@9f242240df8eeb9b8d04905d643dabf1c0956235`，含 `ce66a284` 與 #494 的 CI 登錄修正。`origin/dev` 內沒有 UC-14 逐案測試。
+- 測試實跑版 `b7908715bf1cbb4e781e2fdbb573ac1669768165`（上述 merge commit）。其後只提交本文件，候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`。可用 `git diff --exit-code b7908715bf1cbb4e781e2fdbb573ac1669768165 HEAD -- . ':!tests/modules/service_cases/ux5-service-subflow-behavior.md'` 核對其餘內容相同。
+- 前一候選 `c2a3f2528b4e48b5c85ff8f1ae08fe8779806537` 的 `ux5-uat` 失敗，原因是 `ci.yml` 漏登 `agora_review/test_ux5_agora_review_host.py` 與 `compliance/test_ux5_subflow_behavior.py`，與本卡檔案無關。#494 已補登。本次同步沒有動到後端、契約、權限表，本卡測試檔也未修改。
 - 環境為本 VM，Python 3.12.3、pytest 9.2.0。全用合成資料、替身通路與記憶體儲存，未啟動伺服器、瀏覽器或 Compose，也未連外部服務或真實金流。
 
 ```bash
+# C：PG16 儲存測試登錄檢查
+PYTHONPATH=.:apps/api/src python -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage
 # T：本卡新增案例
 PYTHONPATH=.:apps/api/src python -m pytest tests/modules/service_cases/test_ux5_service_subflow_behavior.py -q -rs --tb=short
 # R：模組全套（含 T）
@@ -28,9 +31,15 @@ PYTHONPATH=.:apps/api/src python -m pytest -q -s --tb=line -p no:cacheprovider -
 
 | 命令 | 退出碼 | 通過 | 失敗 | 略過 | 說明 |
 | --- | --- | --- | --- | --- | --- |
+| C | 0 | 1 | 0 | 0 | 另有 45 例未選取。前一候選在此失敗 |
 | T | 0 | 19 | 0 | 0 | 十九個測試函式 |
 | R | 0 | 325 | 0 | 0 | 含 T 的 19 例。加入本卡前同目錄為 306 例全過 |
 | G | 1 | 0 | 24 | 0 | 十八項缺口的 24 例全部失敗，失敗處均為末行的規格斷言 |
+
+另跑 C 所在檔案的全部 46 例，本機為 44 過、2 失敗，兩例都不涉及本卡檔案，以 hosted `ux5-uat` 為準：
+
+- `test_checkout_and_pair_across_tool_product_and_mixed_commits`：單獨重跑仍失敗，訊息為 `No module named 'pytest'`。該測試以 symlink 執行 `python3`，本機 venv 因此找不到套件。
+- `test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips[pass]`：單獨重跑通過。首次失敗的訊息未保留，原因未確認。
 
 新增案例沒有 `skip`、`xfail`。同目錄的 node 畫面測試未受影響，本卡未執行。hosted CI 與 Antigravity2 獨審結果由候選流程記錄，本文件不預填。
 
@@ -90,7 +99,7 @@ GET /api/v1/service-cases/{已存在的案件}/costs
 404 {"detail": "Not Found"}
 ```
 
-客服、財務、平台管理與會員身分在前一基底 `e4597d3e` 實測也相同，兩基底間未改 M13。這是路由不存在，不是案件不存在：M13 的 404 會帶 `resource_not_found`。
+客服、財務、平台管理與會員身分在較早的基底 `e4597d3e` 實測也相同，其後到實跑版未改 M13。這是路由不存在，不是案件不存在：M13 的 404 會帶 `resource_not_found`。
 
 | 登錄項目 | 現況 |
 | --- | --- |
