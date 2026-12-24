@@ -1022,3 +1022,365 @@ def test_uc15_d_e03_gap_g4_partial_payout_rejection_blocks_rebatching_failed_ent
         retry_batch.status_code == 202,
         f"status={retry_batch.status_code}, code={retry_batch.json().get('code')}",
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: UC-15-D N01 & E01
+# ---------------------------------------------------------------------------
+
+
+def test_uc15_d_n01_full_http_settlement_chain_excludes_claim_only_enforces_sod_and_hides_from_customer(env: BonusPlatform):
+    # Customer A: paid, effective, approved M10 conversion and M11 owner.
+    cust_a = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    # Customer B: accepted + assigned owner (unpaid) must NOT produce any recognition yet.
+    cust_b = seed.onboard_customer(
+        env.demo, env.config, "member-b", "合成客戶乙", "+886900000102", stop_after="accepted"
+    )
+    seed.assign_owner(env.demo, cust_b["customer_id"], "sales")
+    period_start, period_end, _rev_1, cutoff_1 = env.recognize_month()
+    recs_before_b_pay = [
+        r for r in env.m14_snapshot().revenue_recognitions.values()
+        if r.contract_id == cust_b["contract_id"]
+    ]
+    assert recs_before_b_pay == []
+
+    # Complete payment and recognition for Customer B WITHOUT any approved M10 conversion.
+    env.pay_accepted_customer(cust_b)
+    period_start, period_end, _rev_2, cutoff_2 = env.recognize_month()
+    recs_by_contract = {
+        r.contract_id: r.id for r in env.m14_snapshot().revenue_recognitions.values()
+    }
+    rec_a = recs_by_contract[cust_a["contract_id"]]
+    rec_b = recs_by_contract[cust_b["contract_id"]]
+
+    # Preview creates no persistent run, entry or outbox event.
+    preview = env.raw(
+        "POST",
+        "/commissions/previews",
+        authorization=auth("commission-operator"),
+        body={
+            "policy_id": env.business["commission_policy_id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_2,
+            "recognition_ids": [rec_a, rec_b],
+        },
+    )
+    assert preview.status_code == 201
+    assert preview.json()["live_payable"] is False
+    assert len(env.m12_snapshot().runs) == 0
+    assert len(env.m12_snapshot().entries) == 0
+    assert len(env.m12_snapshot().outbox) == 0
+
+    lines_by_rec = {line["recognition_id"]: line for line in preview.json()["lines"]}
+    assert lines_by_rec[rec_a]["salesperson_id"] == env.demo.actor("sales")
+    assert Decimal(lines_by_rec[rec_a]["sales_award"]["amount"]) > 0
+    # Ownership assignment alone never awards sales commission (year-1 organic goes to marketing pool, conserving base_pool).
+    assert lines_by_rec[rec_b]["salesperson_id"] is None
+    assert lines_by_rec[rec_b]["sales_award"]["amount"] == "0"
+    assert (
+        Decimal(lines_by_rec[rec_b]["marketing_award"]["amount"])
+        + Decimal(lines_by_rec[rec_b]["sales_award"]["amount"])
+        + Decimal(lines_by_rec[rec_b]["company_retained"]["amount"])
+        == Decimal(lines_by_rec[rec_b]["base_pool"]["amount"])
+    )
+
+    # Create live run + idempotent replay (does not duplicate run or calculation job).
+    run_body = {
+        "policy_id": env.business["commission_policy_id"],
+        "period_start": period_start,
+        "period_end": period_end,
+        "revenue_cutoff_at": cutoff_2,
+        "recognition_ids": [rec_a, rec_b],
+    }
+    run_key = f"n01-run-{uuid4()}"
+    run_resp = env.raw(
+        "POST", "/commissions/runs", authorization=auth("commission-operator"),
+        body=run_body, idempotency_key=run_key,
+    )
+    assert run_resp.status_code == 202
+    assert run_resp.headers["Idempotency-Replayed"] == "false"
+    run_id = run_resp.json()["id"]
+    run_replay = env.raw(
+        "POST", "/commissions/runs", authorization=auth("commission-operator"),
+        body=run_body, idempotency_key=run_key,
+    )
+    assert run_replay.status_code == 202
+    assert run_replay.headers["Idempotency-Replayed"] == "true"
+    assert run_replay.json()["id"] == run_id
+    assert len(env.m12_snapshot().jobs) == 1
+
+    env.world.tick()
+    calculated = env.raw(
+        "GET", f"/commissions/runs/{run_id}", authorization=auth("commission-approver")
+    )
+    assert calculated.status_code == 200
+    assert calculated.json()["state"] == "calculated"
+    assert calculated.json()["entry_count"] == 6
+    run_etag = calculated.headers["ETag"]
+
+    # Negative checks: maker self-approve, unauthorized staff, customer access, stale version.
+    self_approve = env.raw(
+        "POST",
+        f"/commissions/runs/{run_id}/approval",
+        authorization=COMMISSION_MAKER_CHECKER_AUTH,
+        body={"decision": "approve", "reason_code": "self_approve"},
+        if_match=run_etag,
+    )
+    assert self_approve.status_code == 403
+    assert self_approve.json()["code"] == "segregation_conflict"
+
+    sales_denied = env.raw(
+        "POST",
+        f"/commissions/runs/{run_id}/approval",
+        authorization=auth("sales"),
+        body={"decision": "approve", "reason_code": "sales_override"},
+        if_match=run_etag,
+    )
+    assert sales_denied.status_code == 403
+
+    for customer_path in ("/commissions/entries", f"/commissions/runs/{run_id}"):
+        cust_denied = env.raw("GET", customer_path, authorization=auth("member-a"))
+        assert cust_denied.status_code == 403
+        assert cust_denied.json()["code"] == "PRINCIPAL_NOT_ALLOWED"
+
+    stale = env.raw(
+        "POST",
+        f"/commissions/runs/{run_id}/approval",
+        authorization=auth("commission-approver"),
+        body={"decision": "approve", "reason_code": "stale_approve"},
+        if_match='"99"',
+    )
+    assert stale.status_code == 412
+    assert stale.json()["code"] == "stale_version"
+    assert stale.json()["current_version"] == 1
+
+    # Distinct approver approves run, creates audit + outbox, then settles payout batch.
+    approved = env.raw(
+        "POST",
+        f"/commissions/runs/{run_id}/approval",
+        authorization=auth("commission-approver"),
+        body={"decision": "approve", "reason_code": "reviewed"},
+        if_match=run_etag,
+    )
+    assert approved.status_code == 200
+    assert approved.json()["state"] == "approved"
+    assert approved.json()["version"] == 2
+    snap = env.m12_snapshot()
+    assert any(
+        ev.action == "m12.approve_commission_run"
+        and ev.aggregate_id == run_id
+        and ev.aggregate_version == 2
+        and ev.result == "succeeded"
+        for ev in snap.audit_events
+    )
+    outbox_types = {ev.event_type for ev in snap.outbox.values()}
+    assert {"commission.run_calculated", "commission.run_approved"} <= outbox_types
+
+    payable_ids = sorted(
+        e["id"]
+        for e in env.entries_for_run(run_id)
+        if e["recipient_type"] in {"marketing", "sales"} and Decimal(e["amount"]["amount"]) > 0
+    )
+    batch, batch_etag = env.create_payout_batch([run_id], period_start)
+    approved_batch, _ = env.approve_payout_batch(batch["id"], batch_etag)
+    ack_resp, _, _ = env.acknowledge_payout_batch(
+        approved_batch,
+        status="accepted",
+        accepted_entry_ids=payable_ids,
+        rejected_entry_ids=[],
+    )
+    assert ack_resp.status_code == 202
+    assert ack_resp.json()["state"] == "acknowledged"
+    assert ack_resp.json()["version"] == 3
+
+
+def test_uc15_d_e01_undisputed_row_settles_independently_while_disputed_conversion_gets_zero_sales_award(env: BonusPlatform):
+    cust_a = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    cust_b = env.onboard_paid_with_disputed_conversion("member-b", "合成客戶乙", "+886900000102")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    recs_by_contract = {
+        r.contract_id: r.id for r in env.m14_snapshot().revenue_recognitions.values()
+    }
+    rec_a = recs_by_contract[cust_a["contract_id"]]
+    rec_b = recs_by_contract[cust_b["contract_id"]]
+
+    preview = env.raw(
+        "POST",
+        "/commissions/previews",
+        authorization=auth("commission-operator"),
+        body={
+            "policy_id": env.business["commission_policy_id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+            "recognition_ids": [rec_a, rec_b],
+        },
+    )
+    assert preview.status_code == 201
+    lines = {line["recognition_id"]: line for line in preview.json()["lines"]}
+    assert lines[rec_a]["salesperson_id"] == env.demo.actor("sales")
+    assert Decimal(lines[rec_a]["sales_award"]["amount"]) > 0
+    assert lines[rec_b]["salesperson_id"] is None
+    assert lines[rec_b]["sales_award"]["amount"] == "0"
+
+    # Scoped live run containing only undisputed Customer A settles cleanly.
+    run_a, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"],
+        period_start,
+        period_end,
+        cutoff_iso,
+        recognition_ids=[rec_a],
+    )
+    assert run_a["state"] == "approved"
+    assert run_a["version"] == 2
+    entries_a = env.entries_for_run(run_a["id"])
+    assert {e["calculation"]["recognition_id"] for e in entries_a} == {rec_a}
+
+
+@product_gap(
+    "G5",
+    "preview lines, CommissionEntry and CommissionRun do not expose quality condition / quality hold fields or gates",
+)
+def test_uc15_d_n01_gap_g5_no_quality_hold_condition_gate_on_preview_or_run(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    preview = env.raw(
+        "POST",
+        "/commissions/previews",
+        authorization=auth("commission-operator"),
+        body={
+            "policy_id": env.business["commission_policy_id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+        },
+    )
+    assert preview.status_code == 201
+    line = preview.json()["lines"][0]
+    run, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"], period_start, period_end, cutoff_iso
+    )
+    entry = env.entries_for_run(run["id"])[0]
+    has_quality_field = any(
+        "quality" in key or "hold" in key
+        for container in (line, run, entry)
+        for key in container
+    )
+    require_spec(
+        has_quality_field,
+        f"line_keys={sorted(line.keys())}; run_keys={sorted(run.keys())}; entry_keys={sorted(entry.keys())}",
+    )
+
+
+@product_gap(
+    "G6",
+    "disputed M10 conversion is not projected as disputed into M12 and does not block run approval",
+)
+def test_uc15_d_e01_gap_g6_disputed_attribution_row_is_not_blocked_from_run_approval(env: BonusPlatform):
+    cust_b = env.onboard_paid_with_disputed_conversion("member-b", "合成客戶乙", "+886900000102")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    rec_b = next(
+        r.id for r in env.m14_snapshot().revenue_recognitions.values()
+        if r.contract_id == cust_b["contract_id"]
+    )
+    created = env.raw(
+        "POST",
+        "/commissions/runs",
+        authorization=auth("commission-operator"),
+        body={
+            "policy_id": env.business["commission_policy_id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+            "recognition_ids": [rec_b],
+        },
+    )
+    assert created.status_code == 202
+    run_id = created.json()["id"]
+    env.world.tick()
+    calculated = env.raw(
+        "GET", f"/commissions/runs/{run_id}", authorization=auth("commission-approver")
+    )
+    assert calculated.status_code == 200
+    assert calculated.json()["state"] == "calculated"
+    approval = env.raw(
+        "POST",
+        f"/commissions/runs/{run_id}/approval",
+        authorization=auth("commission-approver"),
+        body={"decision": "approve", "reason_code": "disputed_row_test"},
+        if_match=calculated.headers["ETag"],
+    )
+    require_spec(
+        calculated.json()["exception_count"] > 0 and approval.status_code in {409, 422},
+        f"exception_count={calculated.json()['exception_count']}, approval_status={approval.status_code} ({approval.json().get('state')})",
+    )
+
+
+@product_gap(
+    "G7",
+    "resolving a disputed M10 conversion emits crm.conversion_decided but M12 does not project it or recalculate that single row",
+)
+def test_uc15_d_e01_gap_g7_resolving_disputed_conversion_does_not_recalculate_only_disputed_row(env: BonusPlatform):
+    cust_a = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    cust_b = env.onboard_paid_with_disputed_conversion("member-b", "合成客戶乙", "+886900000102")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    recs_by_contract = {
+        r.contract_id: r.id for r in env.m14_snapshot().revenue_recognitions.values()
+    }
+    rec_a = recs_by_contract[cust_a["contract_id"]]
+    rec_b = recs_by_contract[cust_b["contract_id"]]
+
+    # Settle undisputed Customer A first.
+    run_a, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"], period_start, period_end, cutoff_iso,
+        recognition_ids=[rec_a],
+    )
+    assert run_a["state"] == "approved"
+
+    # Adjudicate Customer B's disputed conversion as approved via formal M10 route.
+    adjudication_ev = env.demo.asset(f"adjudication {cust_b['conversion_id']}")
+    resolved = env.demo.call(
+        "sales-supervisor",
+        "POST",
+        f"/crm/conversions/{cust_b['conversion_id']}/decision",
+        {
+            "decision": "approve",
+            "reason_code": "dispute_resolved_in_favor_of_sales",
+            "approved_salesperson_id": env.demo.actor("sales"),
+            "qualifying_activity_ids": [cust_b["sales_activity_id"]],
+            "causality_evidence_asset_id": adjudication_ev.asset_id,
+        },
+        etag=cust_b["conversion_etag"],
+    )
+    assert resolved.body["state"] == "approved"
+    assert resolved.body["version"] == 3
+    env.world.tick()
+
+    inbox_codes = [
+        receipt.result_code
+        for receipt in env.m12_snapshot().inbox.values()
+        if receipt.event_type == "crm.conversion_decided"
+    ]
+    assert "conversion_projection_noted:approved" in inbox_codes
+
+    # Re-preview Customer B after adjudication: M12 still lacks the approved conversion projection.
+    re_preview = env.raw(
+        "POST",
+        "/commissions/previews",
+        authorization=auth("commission-operator"),
+        body={
+            "policy_id": env.business["commission_policy_id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+            "recognition_ids": [rec_b],
+        },
+    )
+    assert re_preview.status_code == 201
+    line_b = re_preview.json()["lines"][0]
+    require_spec(
+        line_b["salesperson_id"] == env.demo.actor("sales")
+        and Decimal(line_b["sales_award"]["amount"]) > 0,
+        f"salesperson_id={line_b['salesperson_id']!r}, sales_award={line_b['sales_award']['amount']!r} after crm.conversion_decided=approved",
+    )
