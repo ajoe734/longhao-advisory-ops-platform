@@ -9,7 +9,7 @@ Every price, policy, plan, approval and receipt here is synthetic. None is compa
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -378,3 +378,111 @@ def test_gap_b_e01_the_owner_learns_that_the_purpose_is_restricted(case):
         raise BrokenSetup(hidden.status_code, hidden.text)
     seen = [(r.status_code, r.json()["code"]) for r in (restricted, hidden)]
     assert seen[0] != seen[1], seen
+
+
+# UC-13-C
+
+
+def test_c_n01_delivery_and_reading_are_not_consent_and_each_step_is_recorded_once(host, case):
+    with untouched(host):
+        case.approved()
+        for outcome in ("sent", "delivered", "read"):
+            assert ok(case.receipt(outcome))["status"] == "awaiting_customer"
+            assert not case.accepted()
+        # Nobody can accept for the customer: not staff, not the member's own login, not another tenant.
+        for persona in (SALES, CHECKER, OPS, "member-a"):
+            with case.refuses(403, "QUOTE_ACCESS_DENIED") as answer:
+                answer(case.receipt("accepted", persona))
+        with case.refuses(404, "QUOTE_NOT_FOUND") as answer:
+            answer(case.receipt("accepted", prefix="qa-other-tenant "))
+        with case.refuses(412, "STALE_AGGREGATE_VERSION") as answer:
+            answer(case.receipt("accepted", version=2))
+        consent, key, before = str(uuid4()), str(uuid4()), case.version
+        first = ok(case.receipt("accepted", evidence=consent, key=key))
+        assert (first["status"], first["version"], case.accepted()) == ("accepted", before + 1, True)
+        stored = case.stored()
+        again = case.receipt("accepted", evidence=consent, key=key, version=before)
+        assert again.headers["idempotency-replayed"] == "true" and again.json() == first
+        assert case.stored() == stored
+    assert case.read()["receipts"] == ["sent", "delivered", "read", "accepted"]
+    sales, checker, adapter = (str(actor_id(persona)) for persona in (SALES, CHECKER, ADAPTER))
+    assert case.audit() == [("create_quote", sales, 1), ("decide_quote", checker, 2),
+                            *(("receive_quote_receipt", adapter, version) for version in (3, 4, 5, 6))]
+    head, history, commands, audit, outbox = case.stored()
+    assert (len(head), len(history), len(commands), len(audit), len(outbox)) == (1, 6, 6, 6, 6)
+
+
+@pytest.mark.parametrize("why", ["replaced", "expired"])
+def test_c_e02_consent_to_an_old_or_expired_version_opens_nothing_until_a_new_consent(host, case, why):
+    with untouched(host):
+        case.approved()
+        first = {"quote_digest": case.digest, "approval_id": case.approval}
+        if why == "replaced":
+            ok(case.revise())
+            ok(case.review())
+        else:
+            case.originals.now = END
+        number = case.read()["number"]
+        with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+            answer(case.receipt("accepted", **first))
+        assert not case.accepted()
+        old = case.read()
+        if why == "expired":
+            later = END + timedelta(days=5)
+            case.originals.policy = replace(case.originals.policy, version=2, valid_until=later)
+            case.originals.terms["terms-2"] = replace(QUOTE_TERMS, amount="1350.00", valid_from=END, valid_until=later)
+            assert ok(case.revise())["number"] == number + 1
+            ok(case.review())
+            assert not case.accepted()
+            assert case.read(version=2) == old
+        # Only a new consent to the current version continues.
+        assert ok(case.receipt("accepted"))["status"] == "accepted"
+        assert case.accepted() and case.read()["number"] == 2
+
+
+def test_c_e03_an_unknown_reply_waits_for_the_original_event_on_the_same_version(host, case):
+    with untouched(host):
+        case.approved()
+        lookup = str(uuid4())
+        assert ok(case.receipt("unknown", evidence=lookup))["status"] == "unknown"
+        # A delivery notice does not settle it, and repeating the same lookup adds no event.
+        assert ok(case.receipt("delivered"))["status"] == "unknown"
+        history, version = len(case.stored()[1]), case.version
+        assert ok(case.receipt("unknown", evidence=lookup))["version"] == version
+        assert len(case.stored()[1]) == history and not case.accepted()
+        assert ok(case.receipt("accepted"))["status"] == "accepted"
+        assert case.accepted() and case.read()["number"] == 1
+    assert case.read()["receipts"] == ["unknown", "delivered", "accepted"]
+
+
+@gap("G6: an approved quote has no command that hands it to LegendFlow")
+def test_gap_c_n01_an_approved_quote_can_be_sent(host, case):
+    case.approved()
+    ok(case.preview())
+    writes = {path.removeprefix(QUOTES + "/{quote_id}") for method, path in pricing_operations(host)
+              if method == "POST" and path.startswith(QUOTES)}
+    if "/receipts" not in writes:
+        raise BrokenSetup(writes)
+    assert writes - {"", "/revisions", "/decisions", "/receipts"}, sorted(writes)
+
+
+@gap("G7: a returned quote goes back for review unchanged and unexplained")
+def test_gap_c_e01_a_revision_explains_what_was_changed(case):
+    ok(case.create(), 201)
+    ok(case.review("return", "金額與現約不符"))
+    response = case.revise("terms-1")
+    assert not response.is_success or tells(case.read(), "change", "diff", "explanation"), (
+        response.status_code, response.json()["status"], case.read())
+
+
+@gap("G8: a refused consent leaves operations nothing to follow up")
+def test_gap_c_e02_consent_to_an_old_version_is_left_for_clarification(case):
+    case.approved()
+    first = {"quote_digest": case.digest, "approval_id": case.approval}
+    ok(case.revise())
+    ok(case.review())
+    before = case.read(), case.audit()
+    refused = case.receipt("accepted", **first)
+    if refused.status_code != 409:
+        raise BrokenSetup(refused.status_code, refused.text)
+    assert (case.read(), case.audit()) != before, refused.json()["code"]
