@@ -603,7 +603,7 @@ def test_uc09_b_e01_gap_contradicting_sources_hold_new_advice(portfolio):
                        evidence_sha256=sha256(b"different holdings").hexdigest(), observed_at=first.source_as_of)))
     history = p.view()["source_history"]
     assert len({row["source_as_of"] for row in history}) == 1 and len({row["source_sha256"] for row in history}) == 2
-    response = post_event(p.client, p.event(p.binding()))
+    response = post_event(p.client, p.event(first))
     required(response.status_code == 409, (p.view()["status"], response.status_code))
 
 
