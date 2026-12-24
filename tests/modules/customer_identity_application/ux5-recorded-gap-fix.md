@@ -2,7 +2,7 @@
 
 接回 [UX5-PROFILE 工作包](../../../project/ux-v5-workpackets/UX5-PROFILE.md)第 4 節 UC-01-D-E01。缺口編號沿用 [DEV-11 缺口表](ux5-profile-subflow-behavior.md#缺口)。
 
-**G19 已修正，但模組全套尚未退出 0。** DEV-11 的測試檔仍把 G19 標為預期失敗，且有一個測試前置會建立現在已被禁止的申辦。該檔不在本卡範圍，須由 Supervisor 補範圍後才能交審，見[待補範圍](#待補範圍)。
+**G19 已修正，模組全套與 `qa/test_ux_v4_profile.py` 都退出 0，新增案例零略過。** Supervisor 已補入 DEV-11 的測試檔與說明，對應修改見[補入範圍的修改](#補入範圍的修改)。請審查人優先看其中 `contracted` 前置的變更理由。
 
 ## 選定項目
 
@@ -56,20 +56,27 @@ E   AttributeError: 'StoreState' object has no attribute 'unresolved_identities'
 
 ## 驗證
 
-環境為本 VM，Python 3.12.3，合成資料。產品程式與新測試的實跑版為 `3554d86a`，其後只改本文。
+環境為本 VM，Python 3.12.3，合成資料，未啟動伺服器或瀏覽器。產品程式與新測試自 `3554d86a` 起未再變更，DEV-11 測試檔的修改在 `713b93eb`。表中「合併後」為 `1fbf60e23befd772b8e531298ff18a8ea6894aa8`，已含 `origin/dev@b5437d06`，其後只改說明文件。
 
-| 命令（`python -m pytest -q -p no:cacheprovider` 加下列路徑） | 退出碼 | 結果 |
-| --- | ---: | --- |
-| `tests/modules/customer_identity_application/test_ux5_recorded_gap_fix.py`，修正前 | 1 | 9 失敗 |
-| 同上，修正後 | 0 | 9 通過，0 略過 |
-| `tests/modules/customer_identity_application`，修正前且不含新測試 | 0 | 170 通過，24 預期失敗，0 略過 |
-| 同上，修正後 | **1** | 178 通過，21 預期失敗，**1 失敗、3 錯誤**，0 略過。原因見待補範圍 |
-| `qa/test_ux_v4_profile.py qa/test_ux_v4_subscriptions.py` | 0 | 18 通過，0 略過 |
-| `qa` 其餘檔案 | 未記錄 | 285 案全部通過，0 略過。退出碼被管線遮蔽，由 CI 重跑確認 |
-| `tests/modules/matching tests/modules/aml_cft/test_ux5_subflow_behavior.py` | 未記錄 | 271 通過，12 略過。略過為既有的 matching PostgreSQL 案例，由 hosted job 執行 |
-| `tests/modules/ux5_subscription` | 未記錄 | 12 通過，10 既有預期失敗 |
+前置環境：`PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:`。
 
-其他模組測試與瀏覽器未在本機執行，留給 CI。
+| 命令（`python -m pytest -q -rsx -p no:cacheprovider` 加下列路徑） | 版本 | 退出碼 | 通過 | 預期失敗 | 失敗 | 略過 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `tests/modules/customer_identity_application/test_ux5_recorded_gap_fix.py` | 修正前 | 1 | 0 | 0 | 9 | 0 |
+| 同上 | 合併後 | 0 | 9 | 0 | 0 | 0 |
+| `tests/modules/customer_identity_application`，不含新測試 | 修正前 | 0 | 170 | 24 | 0 | 0 |
+| 同上，含新測試 | 合併後 | **0** | **180** | **23** | 0 | 0 |
+| `qa/test_ux_v4_profile.py` | 合併後 | **0** | **13** | 0 | 0 | 0 |
+| `qa` 全部 30 檔，逐檔執行 | `713b93eb` | 0 | 303 | 0 | 0 | 0 |
+| `tests/modules/ownership_pool` | 合併後 | 0 | 244 | 0 | 0 | 0 |
+| `tests/modules/ux5_subscription` | 合併後 | 0 | 12 | 10 | 0 | 0 |
+| `tests/modules/aml_cft/test_ux5_subflow_behavior.py` | 合併後 | 0 | 12 | 0 | 0 | 0 |
+| `tests/modules/legendflow_delivery/test_ux5_report_eligibility.py` | 合併後 | 0 | 40 | 0 | 0 | 0 |
+| `tests/modules/matching/test_ux5_matching_subflow_behavior.py` | 合併後 | 0 | 7 | 18 | 0 | 0 |
+
+- 23 項預期失敗就是 DEV-11 其餘的 23 項缺口，不計入通過。`ux5_subscription` 與 `matching` 的預期失敗屬其他卡的既有缺口。
+- **略過**：兩項必要套件都沒有略過，既有略過也是零。CI 沒有 jsdom 的工作會略過 M01 既有的 17 個 DOM 案例，與本卡無關。
+- **沒有完成**：`tests/modules/matching` 全套在合併後超過本機 400 秒上限，未取得結果，其他模組與瀏覽器測試也未在本機執行，都由 CI 核對。
 
 - **PostgreSQL**：以既有 DEV-10 的一次性資料庫 fixture 執行臨時探針，通過。每次停止只增加一筆稽核，申辦維持零筆。補證後仍停止，判定不同人後只建立一筆，重送不增加。探針未提交，避免新增須登錄 `ci.yml` 的檔案。
 - **破壞測試**：執行期替換產品判斷，四種都被新測試偵測：補證後即放行、連同既有客戶停止、結論後仍不放行、操作清單仍提供申辦。
@@ -81,15 +88,29 @@ E   AttributeError: 'StoreState' object has no attribute 'unresolved_identities'
 | 未授權角色、過期版本、同命令重送 | `members_and_other_roles_cannot_go_around_the_hold`、`asking_for_evidence_does_not_answer_the_question`、`an_earlier_application_is_kept_but_cannot_absorb_a_new_one` |
 | 兩種儲存一致 | `postgres_rows_give_the_same_answer`，只模擬資料庫回傳列，另有上述 PostgreSQL 探針 |
 
-## 待補範圍
+## 補入範圍的修改
 
-需要補入 `tests/modules/customer_identity_application/test_ux5_profile_subflow_behavior.py`，修改三處，不放寬斷言：
+`test_ux5_profile_subflow_behavior.py` 只改三處，其他斷言與 23 項預期失敗不變：
 
-1. `d_e01_gap_new_applications_wait_for_the_identity`：移除 G19 的預期失敗標示並改名，改為直接核對 `409 identity_review_pending`。
-2. `contracted` 前置：原本讓兩個同電話的客戶各自完成簽約，第二人現在會被正確阻擋，造成三案錯誤。改為兩人各用自己的電話完成簽約，再提出疑似重複案。
-3. `d_e02_a_blocked_merge_leaves_both_customers_and_contracts_as_they_were`：判定不同人後，明確核對唯一差異是來源客戶恢復 `create_application`，其餘仍須完全相同。
+1. **G19 案例**：移除預期失敗標示，改名為 `d_e01_new_applications_wait_for_the_identity`，直接核對 `409 identity_review_pending`，且只多一筆拒絕稽核。
+2. **`contracted` 前置**：兩人改用各自的電話完成簽約，再由承辦提出疑似重複案。
+3. **`d_e02_a_blocked_merge_leaves_both_customers_and_contracts_as_they_were`**：判定不同人後，核對來源客戶的操作只多出 `create_application`，兩邊其餘客戶資料、契約與款項完全相同。
 
-已在範圍外的暫存副本套用這三處並執行：16 通過，23 預期失敗，0 失敗。建議同時補入 `ux5-profile-subflow-behavior.md`，把 G19 標為已修正。
+**為何改 `contracted` 前置**：原前置讓兩個同電話的客戶先後簽約。第二人一註冊就成為待釐清帳號，這筆申辦正是 G19 要停止的行為，所以前置會在第二次申辦得到 409，三案都到不了要驗證的步驟。這三案要驗證的是「兩邊都已有生效契約時的合併覆核」，不是同電話如何產生案件。新前置仍建立兩份生效契約與款項，以及一筆待覆核案。
+
+- 前置會先確認兩人簽約後沒有任何合併案，證明沒有繞過停止規則。
+- 改變的只有案件來源：由系統提示改為承辦提案。系統依同電話或同 email 提示的路徑，仍由 `d_n01_a_shared_contact_is_only_a_hint_and_different_people_stay_apart` 驗證。
+- G22 與 G23 仍以原斷言重現缺口。
+
+把修改後的測試檔放到未修正的 `origin/dev@b5437d06` 產品程式，退出碼為 1，第 1、3 項都失敗，表示新斷言會偵測 G19 復發：
+
+```text
+$ python -m pytest -q --tb=line -p no:cacheprovider \
+    tests/modules/customer_identity_application/test_ux5_profile_subflow_behavior.py -k "d_e01_new or d_e02"
+E   KeyError: 'code'            # 回應是 201 的申辦內容，不是 409 錯誤
+E   AssertionError: assert ('create_application' not in ['create_application', ...])
+2 failed, 34 deselected, 3 xfailed
+```
 
 ## 接回 UX5-PROFILE 的剩餘缺口
 
