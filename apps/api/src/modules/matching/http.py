@@ -1,5 +1,7 @@
 """Purpose-bound M03 staff routes and member self-service routes."""
+import json
 import re
+from dataclasses import replace
 from uuid import UUID
 
 from fastapi import APIRouter, Request
@@ -34,22 +36,33 @@ def _positive(value):
     return int(value)
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = {}
+    for name, value in pairs:
+        if name in fields:
+            raise ValueError("duplicate JSON member")
+        fields[name] = value
+    return fields
+
+
 async def _command(request):
-    key = request.headers.get("Idempotency-Key", "")
-    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", key):
+    keys = [value for name, value in request.headers.raw if name.lower() == b"idempotency-key"]
+    if len(keys) != 1 or not re.fullmatch(rb"[A-Za-z0-9._:-]{8,128}", keys[0]):
         raise PlatformError(422, "matching_invalid_idempotency_key", "重試鍵格式錯誤。")
-    etag = request.headers.get("If-Match")
-    if not etag:
+    key = keys[0].decode("ascii")
+    etags = request.headers.getlist("If-Match")
+    if not etags or etags == [""]:
         raise PlatformError(428, "matching_version_required", "請提供畫面載入時的版本。")
-    if not re.fullmatch(r'"[1-9][0-9]{0,17}"', etag):
+    if len(etags) != 1 or not re.fullmatch(r'"[1-9][0-9]{0,17}"', etags[0]):
         raise PlatformError(422, "matching_invalid_version", "版本格式錯誤。")
+    expected = int(etags[0][1:-1])
     try:
-        payload = await request.json()
+        payload = json.loads(await request.body(), object_pairs_hook=_unique_fields)
     except ValueError as exc:
         raise PlatformError(422, "matching_invalid_payload", "請提供 JSON 物件。") from exc
     if not isinstance(payload, dict):
         raise PlatformError(422, "matching_invalid_payload", "請提供 JSON 物件。")
-    return key, int(etag[1:-1]), payload
+    return key, expected, payload
 
 
 def _response(result, replayed=None):
@@ -71,6 +84,19 @@ def router_for(service, resolve_context):
         version = request.query_params.get("evaluation_version")
         result = service.get((context.tenant_id, _customer_id(customer_id)), run_version=None if version is None else _positive(version))
         return _response(result)
+
+    @router.get(staff_path + "/contract-impact", operation_id="get_portfolio_matching_contract_impact")
+    def contract_impact(request: Request, customer_id: str):
+        context = resolve_context(request)
+        _staff(context)
+        query = request.query_params
+        if sorted(name for name, _ in query.multi_items()) != ["current_version", "previous_version"]:
+            raise PlatformError(422, "matching_invalid_query", "請各提供一次新舊評估版本，且不要附加其他參數。")
+        # The contract source reauthorizes this purpose. It is fixed here, never taken from the request.
+        return service.contract_impact(
+            replace(context, purpose="suitability_review"), _customer_id(customer_id),
+            previous_version=_positive(query["previous_version"]), current_version=_positive(query["current_version"]),
+        )
 
     @router.post(staff_path + "/evaluations", operation_id="evaluate_portfolio_matching")
     async def evaluate_matching(request: Request, customer_id: str):

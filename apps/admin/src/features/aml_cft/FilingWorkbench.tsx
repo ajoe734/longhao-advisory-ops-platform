@@ -1,0 +1,361 @@
+import { useLayoutEffect, useRef, useState } from "react";
+import { idempotencyKey, type DevIdentity } from "../../shell/runtime";
+import { confirmImpact, StatePanel } from "../../shell/states";
+import { EvidenceSelection, canCite, evidenceCandidates } from "./EvidenceSelection";
+import { filingId, M04ApiError, validSummary, type FetchM04Api, type Versioned } from "./api";
+import type { AmlCaseInvestigation, FilingCommand, FilingHistory, FilingRevision, FilingSummary } from "./types";
+
+const labels = {
+  draft: "待核決", returned: "核決退回", approved: "已核准，待申報",
+  pending: "等待外部結果", accepted: "已取得收件回執", correction_required: "通路要求補正",
+};
+
+export function filingReader(identity: DevIdentity | null) {
+  return identity?.actor_type === "human" && filingId(identity.actor_id) && identity.authorization?.trim()
+    && Array.isArray(identity.roles) && (identity.roles.includes("aml_officer") || identity.roles.includes("aml_supervisor"))
+    ? identity : null;
+}
+
+type Request = {
+  key: string; version: number; body: FilingCommand; sent: string; actor: string;
+  revision: number; document?: string; submission?: string; confirmedPending?: boolean;
+};
+
+// Owned by Screens' identity-scoped case memory. Only unresolved commands
+// survive navigation. No history, authorizations or form drafts are cached.
+export type FilingMemory = {
+  subject?: string;
+  pending?: Request;
+  conflict?: Request;
+};
+
+type Props = {
+  item: AmlCaseInvestigation;
+  api: FetchM04Api;
+  identity: DevIdentity;
+  memory: FilingMemory;
+  noteVersion: (version: number) => void;
+  refresh: () => void;
+  leave: () => void;
+};
+
+type Read = { kind: "loading" | "denied" | "failed" | "changed" | "unknown" }
+  | { kind: "ready"; history: FilingHistory };
+
+// DEV-4 has no allowed_actions in the filing body. Require the dedicated
+// authorized GET, the authenticated staff role AND current case scope. After
+// the relationship decision only command_aml_filing remains. Whoever
+// investigated the case cannot review its filing, even with both roles.
+function authority({ item, identity }: Props, history: FilingHistory) {
+  const filing = item.allowed_actions.includes("command_aml_filing");
+  const officer = identity.roles.includes("aml_officer") && (filing || item.allowed_actions.includes("add_aml_case_action"));
+  const reviewer = identity.roles.includes("aml_supervisor") && (filing || item.allowed_actions.includes("decide_aml_case"))
+    && item.actions.every(row => row.actor_id !== identity.actor_id || row.action.startsWith("decision_"))
+    && (item.assignee_id === null || (filingId(item.assignee_id) && item.assignee_id !== identity.actor_id))
+    && history.revisions.every(row => row.document.maker_id !== identity.actor_id);
+  return { officer, reviewer };
+}
+
+function allowed(props: Props, history: FilingHistory, body: FilingCommand) {
+  const { officer, reviewer } = authority(props, history);
+  const current = history.revisions.at(-1);
+  const item = props.item;
+  switch (body.action) {
+    case "draft":
+    case "correct":
+      return officer && !!body.content.trim() && body.restricted_evidence_ids.every(filingId)
+        && canCite(item, body.restricted_evidence_ids)
+        && (body.action === "correct" ? !!current?.receipt && body.correction_of === current.revision : !current?.intent);
+    case "return":
+    case "approve":
+      return reviewer && !!body.reason.trim() && current?.state === "draft" && current.version === item.version
+        && body.revision === current.revision && body.document_sha256 === current.document_sha256;
+    case "submit":
+      return officer && current?.state === "approved" && current.version === item.version
+        && current.decision?.case_version === item.version && current.revision === body.revision
+        && current.approval_sha256 === body.approval_sha256;
+  }
+}
+
+function canRecover(props: Props, history: FilingHistory, request: Request) {
+  const { officer, reviewer } = authority(props, history);
+  const { body, actor } = request;
+  if (actor !== props.identity.actor_id) return false;
+  if (body.action === "submit") {
+    // Never let a lookup become a first submission. GET alone cannot prove
+    // which key committed the intent. The service resolves that original key.
+    const row = history.revisions[body.revision - 1];
+    return officer && row?.intent?.submitted_by === actor && row.document_sha256 === request.document
+      && row.approval_sha256 === body.approval_sha256 && row.decision?.case_version === request.version
+      && (!request.submission || row.submission_id === request.submission);
+  }
+  if (body.action === "draft" || body.action === "correct") {
+    return officer && canCite(props.item, body.restricted_evidence_ids);
+  }
+  return reviewer;
+}
+
+function matches(props: Props, history: FilingHistory, request: Request, response: Versioned<FilingSummary>, lookup: boolean) {
+  const { value, replayed } = response;
+  const { body, version, revision } = request;
+  if (!validSummary(value, props.item.tenant_id) || value.revision !== revision || value.version <= version) return false;
+  if (body.action === "submit") {
+    const original = history.revisions[revision - 1];
+    return value.approval_sha256 === body.approval_sha256 && value.document_sha256 === request.document
+      && !!value.submission_id && (!lookup || (replayed && original?.submission_id === value.submission_id
+        && (!value.receipt || original.intent?.provider === value.receipt.provider)
+        && (!original.receipt || original.receipt.receipt_id === value.receipt?.receipt_id
+          && original.state === value.state)));
+  }
+  if (value.version !== version + 1) return false;
+  if (body.action === "draft" || body.action === "correct") return value.state === "draft";
+  return value.document_sha256 === body.document_sha256 && value.state === (body.action === "approve" ? "approved" : "returned");
+}
+
+export function FilingWorkbench(props: Props) {
+  const { item, identity, api, memory, refresh, leave, noteVersion } = props;
+  const [read, setRead] = useState<Read>({ kind: "loading" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const active = useRef(false);
+  const sending = useRef(false);
+  const subject = JSON.stringify([item.tenant_id, item.id, item.customer_id, item.application_id, identity.actor_id]);
+  useLayoutEffect(() => {
+    let live = true;
+    active.current = true;
+    if (!filingId(item.id) || !filingId(item.tenant_id) || (memory.subject && memory.subject !== subject)) {
+      setRead({ kind: "denied" });
+    } else {
+      memory.subject = subject;
+      api.getFiling(item).then(({ value }) => {
+        if (!live) return;
+        noteVersion(value.version);
+        setRead(value.version === item.version ? { kind: "ready", history: value } : { kind: "changed" });
+      }).catch(failure => {
+        if (!live) return;
+        const status = failure instanceof M04ApiError ? failure.problem.status : 0;
+        if (status === 412) noteVersion(failure.problem.current_version);
+        setRead({ kind: [401, 403, 404].includes(status) ? "denied" : status === 412 ? "changed" : "failed" });
+      });
+    }
+    return () => { live = false; active.current = false; };
+  }, [api, item, memory, noteVersion, subject]);
+
+  async function send(body: FilingCommand, original?: Request) {
+    if (!active.current || read.kind !== "ready" || sending.current || memory.conflict) return;
+    const history = read.history;
+    if (original ? memory.pending !== original || !canRecover(props, history, original)
+      : memory.pending || !allowed(props, history, body)) return;
+    const current = history.revisions.at(-1);
+    const revision = "revision" in body ? body.revision : history.revisions.length + 1;
+    const consequence = {
+      draft: "保留原稿，將新稿送主管核決。", correct: "保留原申報與回執，補正稿須重新核決。",
+      approve: "核准本版全文與附件，供授權人員提交。", return: "保留本版與理由，退回專責補正。",
+      submit: "依核准版本提交。未取得回執前，請只查詢原申報。",
+    };
+    if (!original && !confirmImpact({
+      subject: "受限案件 " + item.id, version: "案件 " + item.version + "・稿版 " + revision,
+      amount: "不適用", effective: "依核定流程", consequence: consequence[body.action],
+    })) return;
+    const request: Request = original ?? {
+      key: idempotencyKey("aml_filing"), version: item.version, actor: identity.actor_id,
+      body, revision, document: current?.document_sha256, sent: new Date().toISOString(),
+    };
+    // Reserve before dispatch: unmount or a lost response must not free a key.
+    request.confirmedPending = false;
+    memory.pending = request;
+    sending.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const response = await api.commandFiling(item.id, `"${request.version}"`, request.body, request.key);
+      if (!active.current) return;
+      if (!matches(props, history, request, response, !!original)) throw new Error("Unverified filing response");
+      noteVersion(response.value.version);
+      if (response.value.state === "pending" && response.value.submission_id) {
+        request.submission = response.value.submission_id;
+        request.confirmedPending = true;
+      } else delete memory.pending;
+      refresh();
+    } catch (failure) {
+      if (!active.current) return;
+      const problem = failure instanceof M04ApiError ? failure.problem : undefined;
+      const status = problem?.status;
+      if (status === 412 && typeof problem?.current_version === "number") noteVersion(problem.current_version);
+      if (status === 401 || status === 403 || status === 404) {
+        if (!original) delete memory.pending;
+        setRead({ kind: "denied" });
+      } else if (status === 412 && !original) {
+        delete memory.pending;
+        memory.conflict = request;
+        setRead({ kind: "changed" });
+      } else if (!original && status && [400, 422, 428].includes(status)) {
+        delete memory.pending;
+        setError("申報未受理，請核對全文、理由及引用證據。");
+      } else if (!original && status === 409 && body.action !== "submit") {
+        delete memory.pending;
+        setError("申報版本或證據不符，請重新讀取並核對補正內容。");
+      } else {
+        setRead({ kind: "unknown" });
+      }
+    } finally {
+      sending.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
+  const { pending, conflict } = memory;
+  return <section className="m04-filing m04-stack" aria-labelledby="m04-filing-title">
+    <div className="m04-buttons">
+      <button onClick={leave} disabled={busy}>返回案件明細</button>
+      <button onClick={refresh} disabled={busy || read.kind === "loading"}>重讀申報紀錄</button>
+    </div>
+    <h1 id="m04-filing-title">受限申報、留存與後續覆核</h1>
+    {read.kind === "loading" && <StatePanel kind="loading" title="讀取受限申報" />}
+    {read.kind === "denied" && <StatePanel kind="denied" title="申報功能目前不可用" reference="無權限或未提供服務" />}
+    {read.kind === "failed" && <StatePanel kind="failed" title="無法驗證申報紀錄" reference="請重讀原案" retry={refresh} />}
+    {read.kind === "changed" && <p role="alert">案件版本已變更，請重讀申報紀錄並比較差異。{conflict && `原案件版本 ${conflict.version}。`}</p>}
+    {read.kind === "unknown" && pending && <StatePanel kind="unknown" request={`稿版 ${pending.revision}`} sent={pending.sent}
+      owner="原操作人" last="尚待確認" guidance="請先重讀申報紀錄，再核對原請求。" query={refresh} />}
+    {busy && <p role="status">處理中，請勿重複操作。</p>}
+    {error && <p role="alert">{error}</p>}
+    {read.kind === "ready" && <FilingDetail {...props} history={read.history} busy={busy} send={send} />}
+  </section>;
+}
+
+type DetailProps = Props & {
+  history: FilingHistory;
+  busy: boolean;
+  send: (body: FilingCommand, original?: Request) => Promise<void>;
+};
+
+function FilingDetail(props: DetailProps) {
+  const { item, history, memory, busy, send } = props;
+  const rows = history.revisions;
+  const latest = rows.at(-1);
+  const [selected, select] = useState(rows.length);
+  const row = rows[selected - 1];
+  const [content, setContent] = useState("");
+  const [ids, setIds] = useState<string[]>([]);
+  const [reason, setReason] = useState("");
+  const [compared, setCompared] = useState(false);
+  const { officer, reviewer } = authority(props, history);
+  const { pending, conflict } = memory;
+  const recovering = pending && canRecover(props, history, pending);
+  const needsComparison = conflict && !compared;
+  const current = selected === rows.length;
+  const available = !pending && !needsComparison && current;
+  const draft: FilingCommand = latest?.receipt
+    ? { action: "correct", correction_of: latest.revision, content, restricted_evidence_ids: ids }
+    : { action: "draft", content, restricted_evidence_ids: ids };
+  const decision = row && { revision: row.revision, document_sha256: row.document_sha256, reason };
+  const submit: FilingCommand | undefined = row?.approval_sha256
+    ? { action: "submit", revision: row.revision, approval_sha256: row.approval_sha256 } : undefined;
+  const editable = available && officer && (!latest?.intent || latest.receipt);
+  const stale = row && (row.state === "approved" || row.state === "draft") && row.version !== item.version;
+  // An intent ID from an earlier 202 still binds future lookups. It cannot
+  // authenticate the receipt when the lookup response itself was lost.
+  const confirmedPending = pending?.confirmedPending && rows[pending.revision - 1]?.state === "pending";
+  const hiddenReceipt = pending?.body.action === "submit" && !confirmedPending;
+  return <>
+    {pending && !busy && <StatePanel kind={confirmedPending ? "pending" : "unknown"}
+      request={pending.submission ?? `稿版 ${pending.revision}・案件版本 ${pending.version}`}
+      owner="原操作人" sent={pending.sent} last="本次讀取僅核對已存紀錄"
+      next="請查原申報" guidance="待核對原鍵，歷程不能證明這次請求已完成。" />}
+    {pending && !busy && (recovering
+      ? <div className="m04-buttons"><button onClick={() => void send(pending.body, pending)}>
+        {pending.body.action === "submit" ? "查原申報／回存回執" : "核對原請求"}
+      </button></div>
+      : <p role="alert">無法核對原意圖或操作權限，請由原操作人查明。禁止另送。</p>)}
+    {needsComparison && <StatePanel kind="changed" viewed={String(conflict.version)} current={String(item.version)}
+      differences={<>
+        <p>原操作稿版 {conflict.revision}，目前稿版 {latest?.revision ?? "無"}。原全文摘要 {conflict.document ?? "無"}。</p>
+        {officer && "content" in conflict.body && <details><summary>原輸入內容（僅供比對）</summary>
+          <p className="m04-evidence-preview">{conflict.body.content}</p></details>}
+        {item.version > conflict.version
+          ? <button onClick={() => { delete memory.conflict; setCompared(true); }}>確認差異並使用新版</button>
+          : <p>尚未取得新版，請稍後重讀。</p>}
+      </>} />}
+    <div className="m04-filing-layout">
+      <section className="panel m04-stack" aria-label="申報版本">
+        <h3>申報版本</h3>
+        {!rows.length && <p>尚未建稿</p>}
+        {rows.slice().reverse().map(rev => <button key={rev.revision} aria-pressed={selected === rev.revision}
+          disabled={busy} onClick={() => select(rev.revision)}>
+          第 {rev.revision} 版・{hiddenReceipt && pending.revision === rev.revision ? "原請求待查" : labels[rev.state]}
+        </button>)}
+      </section>
+      <section className="panel m04-stack" aria-label="申報內容與核決">
+        {row && <Revision row={row} awaiting={!!hiddenReceipt && pending.revision === row.revision} />}
+        {!current && <p>歷史版本僅供核對。請選擇最新稿版辦理。</p>}
+        {available && stale && <p role="alert">案件已異動，須重建稿件並重新核決。</p>}
+        {available && !officer && !reviewer && <p>目前無可確認的申報操作權限，僅供調閱。</p>}
+        {available && reviewer && !stale && row?.state === "draft" && decision && <>
+          <label>核決理由或退回缺項
+            <textarea required autoComplete="off" spellCheck={false} value={reason} disabled={busy}
+              onChange={event => setReason(event.target.value)} />
+          </label>
+          <div className="m04-buttons">
+            <button disabled={busy || !reason.trim()} onClick={() => void send({ action: "return", ...decision })}>退回申報稿</button>
+            <button className="primary" disabled={busy || !reason.trim()} onClick={() => void send({ action: "approve", ...decision })}>核准此版本</button>
+          </div>
+        </>}
+        {available && submit && allowed(props, history, submit) && <div className="m04-buttons">
+          <button className="primary" disabled={busy} onClick={() => void send(submit)}>提交核准版本</button>
+        </div>}
+        {available && row?.state === "pending" && <p>請由持有原請求的提交人查詢。此處只能重讀已存紀錄。</p>}
+        {editable && <details open={!latest || latest.state === "returned" || latest.state === "correction_required" || stale}>
+          <summary>{latest?.receipt ? "製作補正版本" : "建立新稿"}</summary>
+          <div className="m04-stack">
+            <label>申報全文（依據、類別與事實時間線）
+              <textarea rows={5} required autoComplete="off" spellCheck={false} value={content} disabled={busy}
+                onChange={event => setContent(event.target.value)} />
+            </label>
+            <EvidenceSelection mode="multiple" legend="本稿引用受限附件" disabled={busy}
+              candidates={evidenceCandidates(item).filter(candidate => filingId(candidate.asset_id))}
+              selected={ids} onChange={setIds} />
+            <p>請填妥全文並依序選取附件。新稿須重新核決，原稿與回執保留。</p>
+            <div className="m04-buttons">
+              <button disabled={busy} onClick={() => { setContent(""); setIds([]); }}>取消建稿</button>
+              <button className={latest?.state === "approved" && !stale ? "" : "primary"}
+                disabled={busy || !allowed(props, history, draft)} onClick={() => void send(draft)}>送申報核決</button>
+            </div>
+          </div>
+        </details>}
+      </section>
+      <aside className="panel m04-stack" aria-label="本案上下文">
+        <h3>本案上下文</h3>
+        <p>案件 {item.id}・版本 {item.version}</p>
+        <p>資料時點 {item.updated_at}</p>
+        <p>法定時限、適用來源及保存政策待法遵核定。</p>
+        <p>下次覆核 {item.next_review_due_at ?? "未排定"}</p>
+        <p>限授權人員調閱。申報不會自動結案或解除限制。</p>
+      </aside>
+    </div>
+  </>;
+}
+
+function Revision({ row, awaiting }: { row: FilingRevision; awaiting: boolean }) {
+  const { document: doc, decision, intent, receipt } = row;
+  return <>
+    <h3>第 {row.revision} 版・{awaiting ? "原請求待查" : labels[row.state]}</h3>
+    <p>建稿人 {doc.maker_id}・{doc.created_at}</p>
+    {doc.correction_of && <p>補正第 {doc.correction_of} 版・原回執 {doc.original_receipt_id}</p>}
+    <p className="m04-evidence-preview">{doc.content}</p>
+    <p>全文摘要（SHA-256） {row.document_sha256}</p>
+    <details>
+      <summary>原始附件及摘要（{doc.evidence.length}）</summary>
+      <ol>{doc.evidence.map(([id, hash]) => <li key={id}>{id}・{hash}</li>)}</ol>
+    </details>
+    {decision && <>
+      <p>核決人 {decision.reviewer_id}・案件版本 {decision.case_version}・{decision.decided_at}</p>
+      {decision.decision === "return"
+        ? <StatePanel kind="returned" issue={decision.reason} owner="AML 專責" method="補足事實並另建新稿"
+          release="新稿重新核准" reviewPoint="主管核決" />
+        : <><p className="m04-evidence-preview">核准理由 {decision.reason}</p><p>核准摘要 {row.approval_sha256}</p></>}
+    </>}
+    {intent && <p>提交識別 {intent.submission_id}・{intent.provider}・提交人 {intent.submitted_by}・{intent.submitted_at}</p>}
+    {receipt && !awaiting && <p>原申報回執 {receipt.receipt_id}・回存 {row.received_at}</p>}
+    {!awaiting && row.state === "correction_required" && <p>補正項目與期限請核對通路通知，另建補正稿送核。</p>}
+  </>;
+}

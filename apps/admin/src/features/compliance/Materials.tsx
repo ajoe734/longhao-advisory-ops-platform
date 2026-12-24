@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import {
-  audiences, channels, ComplianceApi, denied, documents, purposes, services, states, target,
+  audiences, channels, ComplianceApi, denied, documents, purposes, retainsMaterialRevision, services, states, target,
   type Material, type Queue, type Use, type Variant,
 } from "./api";
 import { StatePanel } from "../../shell/states";
-import { ActionForm, Asset, Choices, DecisionRecord, Notes, Text, sameEvidence, useCommands, value, type Commands } from "./forms";
+import { ActionForm, Asset, Choices, DecisionRecord, Notes, Text, forgetAttempts, leaveMaterial, sameEvidence, useCommands, value, type Commands } from "./forms";
 
 const money = (cents: number) => `NT$ ${(cents / 100).toLocaleString("zh-TW", { minimumFractionDigits: 2 })}`;
 const externalNotice = "外部通路撤下狀態未知。尚無撤下回執，請逐一核實各使用位置。";
@@ -64,6 +64,8 @@ function Draft({ commands }: { commands: Commands<Material> }) {
   const row = material?.versions.at(-1);
   const label = material ? "建立補正版" : "建立素材草稿";
   return <ActionForm commands={commands} label={label} complete="已保存草稿。"
+    draft={row && { action: "revise_compliance_material", row }}
+    operation={material ? "revise_compliance_material" : "create_compliance_material"}
     subject={material ? `素材 ${material.id} 補正` : "新增素材"} describe={describe}
     path={material ? `/materials/${material.id}/versions` : "/materials"}
     reapply={{ fields: ["title", "source_ref", "content"], allowed: next =>
@@ -76,9 +78,10 @@ function Draft({ commands }: { commands: Commands<Material> }) {
         title, content_asset_id: asset.asset_id, purpose: value(data, "purpose"), audience: value(data, "audience"),
         channel: value(data, "channel"), service_scope: value(data, "service_scope"), source_ref: value(data, "source_ref"),
       };
-      return { body, matches: next => {
+      return { body, verifyResult: (next, actor) => {
         const saved = next.versions[row?.revision ?? 0];
         return !!saved && saved.revision === (row?.revision ?? 0) + 1 && saved.created_by === next.created_by
+          && saved === next.versions.at(-1) && saved.state === "draft" && (!actor || saved.created_by === actor)
           && saved.title === title && saved.content === content && sameEvidence(saved.content_evidence, asset)
           && saved.purpose === body.purpose && saved.audience === body.audience && saved.channel === body.channel
           && saved.service_scope === body.service_scope && saved.source_ref === body.source_ref;
@@ -105,7 +108,7 @@ function MaterialDetail({ commands, material, canCreate }: {
   function decision(row: Variant, withdraw: boolean) {
     const label = withdraw ? "撤回核准版" : "提交覆核決定";
     const action = withdraw ? "withdraw_compliance_material" : "decide_compliance_material";
-    return <ActionForm commands={commands} label={label} path={base + "/decisions"}
+    return <ActionForm commands={commands} label={label} draft={{ action, row }} path={base + "/decisions"} operation="decide_compliance_material"
       complete={withdraw ? `v${row.revision} 內部核准已撤回，已阻擋此版新增使用。` : "已保存法遵決定。"}
       subject={`素材 ${material.id} v${row.revision} ${withdraw ? "撤回內部核准" : "覆核"}`}
       describe={withdraw ? describeWithdrawal : describe}
@@ -115,13 +118,16 @@ function MaterialDetail({ commands, material, canCreate }: {
         const evidence = await api.evidence(`素材 v${row.revision} 覆核`, value(data, "evidence"));
         const body = { ...target(row), decision: withdraw ? "withdraw" : value(data, "decision"),
           reason: value(data, "reason"), evidence_asset_id: evidence.asset_id };
-        return { body, matches: next => {
+        return { body, verifyResult: (next, actor) => {
           const saved = next.versions[row.revision - 1];
-          return !!saved && sameRevision(saved, row)
-            && (!withdraw || (saved.state === "withdrawn" && next.effective_revision !== row.revision))
-            && saved.decisions.slice(row.decisions.length).some(record =>
-              !!record.actor_id && record.actor_id !== saved.created_by && record.decision === body.decision
-              && record.reason === body.reason && sameEvidence(record.evidence, evidence));
+          const record = saved?.decisions.at(-1);
+          return !!saved && retainsMaterialRevision(saved, row)
+            && (withdraw ? saved.state === "withdrawn" && next.effective_revision === null
+              : body.decision === "approve" ? saved.state === "approved" && next.effective_revision === row.revision
+                : saved.state === "returned")
+            && saved.decisions.length === row.decisions.length + 1 && !!record?.actor_id
+            && (!actor || record.actor_id === actor) && record.actor_id !== saved.created_by
+            && record.decision === body.decision && record.reason === body.reason && sameEvidence(record.evidence, evidence);
         } };
     }}>
       {withdraw ? <WithdrawalImpact material={material} row={row} /> :
@@ -151,15 +157,20 @@ function MaterialDetail({ commands, material, canCreate }: {
     })}
     {allowed("revise_compliance_material") && <details><summary>另立新版本</summary><Draft commands={commands} /></details>}
     {allowed("submit_compliance_material") && <ActionForm commands={commands} label={`送審 v${latest.revision}`}
+      operation="submit_compliance_material"
       subject={`素材 ${material.id} 送審`} describe={describe} path={base + "/submissions"} complete="已送交法遵。"
-      prepare={async () => ({ body: target(latest), matches: next => {
+      prepare={async () => ({ body: target(latest), verifyResult: (next, actor) => {
         const saved = next.versions[latest.revision - 1];
-        return !!saved && sameRevision(saved, latest) && !latest.submitted_at && !!saved.submitted_at;
+        return !!saved && saved === next.versions.at(-1) && retainsMaterialRevision(saved, latest)
+          && (!actor || (saved.created_by === actor && next.created_by === actor))
+          && saved.state === "submitted" && !latest.submitted_at && !!saved.submitted_at;
       } })} />}
     {allowed("decide_compliance_material") && decision(latest, false)}
     {effective && allowed("withdraw_compliance_material") && decision(effective, true)}
     {effective && allowed("record_compliance_material_use") &&
       <ActionForm commands={commands} label={`記錄 v${effective.revision} 合成使用`} complete="已保存使用回執。"
+        draft={{ action: "record_compliance_material_use", row: effective }}
+        operation="record_compliance_material_use"
         subject={`素材 ${material.id} v${effective.revision} 使用`} describe={describe} path={base + "/uses"}
         reapply={{ fields: ["placement", "cost", "opportunities", "conversions"], allowed: next =>
           next.allowed_actions.includes("record_compliance_material_use") && sameRevision(active(next), effective) }}
@@ -169,11 +180,15 @@ function MaterialDetail({ commands, material, canCreate }: {
           const body = { ...target(effective), purpose: effective.purpose, audience: effective.audience, channel: effective.channel,
             placement_ref: placement, evidence_asset_id: evidence.asset_id, cost_twd_cents: Number(value(data, "cost")),
             opportunities: Number(value(data, "opportunities")), conversions: Number(value(data, "conversions")) };
-          return { body, matches: next => next.uses.slice(material.uses.length).some(use =>
-            !!use.actor_id && use.mode === "synthetic" && use.revision === body.revision && use.revision_sha256 === body.revision_sha256 && use.purpose === body.purpose
-            && use.audience === body.audience && use.channel === body.channel && use.source_ref === effective.source_ref
-            && use.placement_ref === placement && sameEvidence(use.evidence, evidence) && use.cost_twd_cents === body.cost_twd_cents
-            && use.opportunities === body.opportunities && use.conversions === body.conversions) };
+          return { body, verifyResult: (next, actor) => {
+            const use = next.uses.at(-1);
+            return next.uses.length === material.uses.length + 1 && retainsMaterialRevision(active(next), effective)
+              && !!use?.actor_id && (!actor || use.actor_id === actor) && use.mode === "synthetic"
+              && sameRevision(use, effective) && use.purpose === body.purpose
+              && use.audience === body.audience && use.channel === body.channel && use.source_ref === effective.source_ref
+              && use.placement_ref === placement && sameEvidence(use.evidence, evidence) && use.cost_twd_cents === body.cost_twd_cents
+              && use.opportunities === body.opportunities && use.conversions === body.conversions;
+          } };
       }}>
         <p>{purposes[effective.purpose]}／{audiences[effective.audience]}／{channels[effective.channel]} · {effective.source_ref}</p>
         <Text name="placement" label="使用位置／活動場次識別碼" />
@@ -212,12 +227,12 @@ function Selected({ api, id, canCreate, refresh, restrict }: {
   return <>{panel}{current && <MaterialDetail key={current.version} commands={commands} material={current} canCreate={canCreate} />}</>;
 }
 
-function CreateMaterial({ api, selected, restrict, saved }: {
-  api: ComplianceApi; selected?: string; restrict: () => void; saved: (material: Material) => void;
+function CreateMaterial({ api, restrict, saved }: {
+  api: ComplianceApi; restrict: () => void; saved: (material: Material) => void;
 }) {
   const [create, setCreate] = useState(false);
   const draft = useCommands<Material>(api, "/materials", {
-    createLookup: selected ? `/materials/${selected}` : undefined, onDenied: restrict,
+    onDenied: restrict,
     onSaved: next => { setCreate(false); saved(next); },
   });
   return <>
@@ -227,32 +242,72 @@ function CreateMaterial({ api, selected, restrict, saved }: {
   </>;
 }
 
+// The list can display new status codes and older responses that omit null fields.
+type Summary = Queue["items"][number];
+type QueueView = {
+  items: Array<Pick<Summary, "id" | "title" | "latest_revision"> & {
+    state: string; effective_revision?: Summary["effective_revision"];
+  }>;
+  next_cursor?: Queue["next_cursor"];
+};
+const knownState = (state: string): state is Summary["state"] => Object.hasOwn(states, state);
+const objectRow = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const nonBlank = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+const revision = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+function validQueue(value: unknown): value is QueueView {
+  if (!objectRow(value) || !Array.isArray(value.items)) return false;
+  // Lone surrogates would throw in encodeURIComponent on the next page.
+  const cursor = value.next_cursor;
+  if (cursor != null && (!nonBlank(cursor) || /[\uD800-\uDFFF]/u.test(cursor))) return false;
+  return value.items.every((row: unknown) => objectRow(row)
+    && nonBlank(row.id) && /^[a-zA-Z0-9_-]+$/.test(row.id) && nonBlank(row.title)
+    && revision(row.latest_revision) && (row.effective_revision == null || revision(row.effective_revision))
+    && nonBlank(row.state) && !Object.hasOwn(Object.prototype, row.state));
+}
+
 export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: boolean }) {
-  const [queue, setQueue] = useState<Queue>();
+  const [queue, setQueue] = useState<QueueView>();
+  const nextCursor = queue?.next_cursor;
   const [selected, setSelected] = useState<string>();
   const [cursor, setCursor] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const [reloadId, setReloadId] = useState(0);
   const [error, setError] = useState("");
   const [restricted, setRestricted] = useState(false);
-  const restrict = () => { setRestricted(true); setQueue(undefined); };
+  const restrict = () => { setRestricted(true); setQueue(undefined); setSelected(undefined); };
   const refresh = () => setTick(n => n + 1);
 
   useEffect(() => {
     if (restricted) return;
     const abort = new AbortController();
     const suffix = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-    api.get<Queue>(`/materials${suffix}`, abort.signal).then(next => {
-      if (!abort.signal.aborted) { setQueue(next); setError(""); }
+    api.get<unknown>(`/materials${suffix}`, abort.signal).then(next => {
+      if (abort.signal.aborted) return;
+      if (!validQueue(next)) throw new Error();
+      setQueue(next);
+      setError("");
     }).catch((failure: unknown) => {
       if (abort.signal.aborted) return;
-      if (denied(failure)) restrict();
-      else setError("無法取得素材清單，請重新載入。");
+      if (denied(failure)) {
+        if (failure.status !== 404) forgetAttempts(api);
+        restrict();
+      } else {
+        setQueue(undefined);
+        setError("無法取得素材清單，請重新載入。");
+      }
     });
     return () => abort.abort();
   }, [api, cursor, tick, restricted]);
 
+  const select = (id: string) => {
+    if (selected && selected !== id && !leaveMaterial(api, selected)) return false;
+    setSelected(id);
+    return true;
+  };
   const reload = () => {
+    if (selected && !leaveMaterial(api, selected)) return;
     setQueue(undefined); setRestricted(false); setError(""); setReloadId(n => n + 1); refresh();
   };
   if (restricted) return <>
@@ -263,16 +318,19 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
     <section className="panel">
       <h3>素材與使用證據</h3>
       <button type="button" onClick={reload}>重新載入</button>
-      {canCreate && queue && <CreateMaterial api={api} selected={selected} restrict={restrict}
-        saved={next => { setSelected(next.id); refresh(); setReloadId(n => n + 1); }} />}
+      {canCreate && queue && <CreateMaterial api={api} restrict={restrict}
+        saved={next => { if (select(next.id)) setReloadId(n => n + 1); refresh(); }} />}
       {error ? <p role="alert">{error}</p> : !queue ? <p role="status">載入素材中…</p> :
         queue.items.length === 0 ? <p>尚無素材。</p> : <ul>
-          {queue.items.map((row) => <li key={row.id}><button type="button" aria-pressed={selected === row.id} onClick={() => {
-            setSelected(row.id);
-          }}>{row.title} · v{row.latest_revision} · {materialState(row.state)}{row.effective_revision && ` · 可用 v${row.effective_revision}`}</button></li>)}
+          {queue.items.map((row) => <li key={row.id}>
+            <button type="button" aria-pressed={selected === row.id} onClick={() => select(row.id)}>
+              {row.title} · v{row.latest_revision} · {knownState(row.state) ? materialState(row.state) : "未知狀態"}
+              {row.effective_revision && ` · 可用 v${row.effective_revision}`}
+            </button>
+          </li>)}
         </ul>}
       {cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(null); }}>回第一頁</button>}
-      {queue?.next_cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(queue.next_cursor); }}>下一頁</button>}
+      {nextCursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(nextCursor); }}>下一頁</button>}
     </section>
     {selected && <Selected key={`${selected}:${reloadId}`} api={api} id={selected}
       canCreate={canCreate} refresh={refresh} restrict={restrict} />}

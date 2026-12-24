@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar
 
 from .domain import (
     AuditEvent,
@@ -41,6 +41,20 @@ class StoreState:
 T = TypeVar("T")
 
 
+class TenantStore(Protocol):
+    """Bound by a verified request or by the worker scheduler before dispatch."""
+
+    def atomic(self, callback: Callable[[StoreState], T]) -> T: ...
+
+    def read(self, callback: Callable[[StoreState], T]) -> T: ...
+
+
+class Repository(Protocol):
+    is_fake: bool
+
+    def for_tenant(self, tenant_id: str | None) -> TenantStore: ...
+
+
 class InMemoryRepository:
     """Copy-on-write transaction adapter used by module and UAT tests.
 
@@ -53,6 +67,10 @@ class InMemoryRepository:
     def __init__(self) -> None:
         self._state = StoreState()
         self._lock = RLock()
+
+    def for_tenant(self, tenant_id: str | None) -> InMemoryRepository:
+        # Only SyntheticWorld scans its entire fixture in refresh_tracked().
+        return self
 
     def atomic(self, callback: Callable[[StoreState], T]) -> T:
         with self._lock:

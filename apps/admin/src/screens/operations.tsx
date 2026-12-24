@@ -2,7 +2,7 @@ import { StatePanel } from "../shell/states";
 import { canReadCompanyPool } from "../shell/workbench";
 import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
 import { PeopleWorkbench } from "../features/people/PeopleWorkbench";
@@ -13,10 +13,11 @@ import { SourceCasePanel } from "../features/crm/SourceCasePanel";
 import { useSourceQuery, type SourceCase } from "../features/crm/sourceApi";
 import { M10ApiError } from "../features/crm/api";
 import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
-import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
+import { CompanyPoolWorkbench, FetchM11Api, M11ApiError, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
 import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commissions";
-import { AppealRefundPanel, CaseDetail, FetchM13Api, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
+import { getCaseWithClosure } from "../features/service_cases/CaseDetail";
+import { AppealRefundPanel, CaseDetail, FetchM13Api, M13ApiError, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
 import type { CaseResponseTimelineItem, Page as M13Page, ResponseDraft, ServiceCase, ServiceResponse, ViewState as M13View } from "../features/service_cases/types";
 import { AuditEvidenceWorkbench, CloseReadinessList, FetchM14Api, FinanceWorkbench, RefundApproval, RefundList, RevenueRunList, failedState as m14Failed } from "../features/finance_control";
 import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, Refund, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
@@ -225,36 +226,52 @@ function CompanyPoolPolicy({ api }: { api: FetchM11Api }) {
   return <PolicyPreview policyState={policy} state={preview} onPreview={runPreview} />;
 }
 
-export function OwnershipTransfersScreen({ fetcher }: ScreenProps) {
-  const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher]);
-  const [customerId, setCustomerId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+export function OwnershipTransfersScreen({ fetcher, identity }: ScreenProps) {
+  const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher, identity?.key, identity?.actor_id]);
+  const [selection, setSelection] = useState<{ api: FetchM11Api; customerId: string } | null>(null);
+  const currentSelection = useRef<typeof selection>(null);
+  const customerId = selection?.api === api ? selection.customerId : null;
+  useLayoutEffect(() => {
+    setSelection(null);
+    return () => { currentSelection.current = null; };
+  }, [api]);
   const poolPagination = useCursorPagination();
   const [pool, reloadPool] = useViewState<M11View<M11Page<PoolEntry>>>(
     () => api.listCompanyPool({ limit: 50, cursor: poolPagination.cursor, asOf: poolPagination.asOf })
       .then((value) => ({ kind: "ready" as const, value })).catch((failure) => m11Failed<M11Page<PoolEntry>>(failure)),
     { kind: "loading" }, [api, poolPagination.cursor, poolPagination.asOf],
   );
-  const [state, reload] = useViewState<M11View<MaintenanceAssignment[]>>(
+  const [state, reload, setHistory] = useViewState<M11View<MaintenanceAssignment[]> | null>(
     () => customerId ? api.getOwnershipHistory(customerId).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
       : { kind: "empty" as const, message: "此客戶沒有維護歸屬紀錄。" }).catch((failure) => m11Failed<MaintenanceAssignment[]>(failure))
-      : Promise.resolve({ kind: "empty", message: "選擇公司 Pool 客戶或輸入客戶 ID，以檢視維護歸屬與交接。" }),
-    { kind: "loading" }, [api, customerId],
+      : Promise.resolve(null),
+    { kind: "loading" }, [api, selection],
   );
   const selectCustomer = (id: string) => {
     if (!id) return;
-    setError(null);
-    if (id === customerId) reload();
-    else setCustomerId(id);
+    if (id === currentSelection.current?.customerId) return reload();
+    // A new object invalidates in-flight releases immediately, even for A → B → A.
+    currentSelection.current = { api, customerId: id };
+    setSelection(currentSelection.current);
+    setHistory({ kind: "loading" });
   };
   const release = async (assignmentId: string, etag: string) => {
+    const stale = { kind: "stale" } as const;
+    if (!customerId || selection !== currentSelection.current) return stale;
     try {
       await api.releaseMaintenanceOwner(assignmentId, etag, { reason_code: "handoff" }, idempotencyKey("release_maintenance_owner"));
-      setError(null);
-      poolPagination.reset();
-      reloadPool();
-      reload();
-    } catch (failure) { setError(describe(failure)); }
+    } catch (failure) {
+      if (selection === currentSelection.current) throw failure;
+      // Keep the version constraint without carrying error details into a later selection.
+      if (failure instanceof M11ApiError && failure.problem.status === 412) {
+        return { kind: "conflict" as const, currentVersion: failure.problem.current_version ?? undefined };
+      }
+      return stale;
+    }
+    if (selection !== currentSelection.current) return stale;
+    poolPagination.reset();
+    reloadPool();
+    reload();
   };
   const page = (pool.kind === "ready" || pool.kind === "stale" || pool.kind === "conflict") ? pool.value : null;
   const nextCursor = page?.next_cursor;
@@ -281,8 +298,9 @@ export function OwnershipTransfersScreen({ fetcher }: ScreenProps) {
           <button type="submit">查詢</button>
         </form>
       </section>
-      <ActionError error={error} />
-      <MaintenanceTimeline state={state} onRelease={release} onReload={reload} />
+      {customerId && state
+        ? <MaintenanceTimeline state={state} onRelease={release} onReload={reload} />
+        : <p>選擇公司 Pool 客戶或輸入客戶 ID，以檢視維護歸屬與交接。</p>}
     </>
   );
 }
@@ -316,30 +334,46 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   const [error, setError] = useState<string | null>(null);
   const interactionPagination = useCursorPagination();
   const responsePagination = useCursorPagination();
-  const [state, reload] = useViewState<M13View<CaseDetailModel>>(
+  const actionInFlight = useRef(false);
+  const [state, reload, setState] = useViewState<M13View<CaseDetailModel>>(
     () => id ? Promise.all([
-      api.getCase(id),
+      getCaseWithClosure(fetcher, id),
       api.listCaseInteractions(id, { limit: 50, cursor: interactionPagination.cursor, asOf: interactionPagination.asOf }),
       api.listCaseResponses(id, { limit: 50, cursor: responsePagination.cursor, asOf: responsePagination.asOf }),
     ])
-      .then(([current, interactions, responses]) => ({ kind: "ready" as const, value: { case: current.value, interactions, responses } }))
+      .then(([current, interactions, responses]) => ({ kind: "ready" as const, value: { case: current.value, closure: current.closure, interactions, responses } }))
       .catch((failure) => m13Failed<CaseDetailModel>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id, interactionPagination.cursor, interactionPagination.asOf, responsePagination.cursor, responsePagination.asOf],
   );
   if (!id) return <IdLookup label="客服案件 ID" base="/support" />;
-  const act = async (run: (etag: string) => Promise<unknown>) => {
-    try {
-      const current = await api.getCase(id);
-      await run(current.etag);
-      setError(null);
-      interactionPagination.reset();
-      responsePagination.reset();
-      reload();
-    } catch (failure) { setError(describe(failure)); }
+  const refreshCase = () => {
+    setError(null);
+    interactionPagination.reset();
+    responsePagination.reset();
+    reload();
   };
-  const escalate = () => act(async (etag) => api.escalateCase(id, etag, { target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1), minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`) }, idempotencyKey("escalate_service_case")));
-  const resolve = () => act(async (etag) => api.resolveCase(id, etag, { resolution_code: "answered", resolution_summary: "已回覆客戶並確認處理完畢。", customer_notice_evidence_id: await attachSyntheticEvidence(fetcher, `resolution notice ${id}`) }, idempotencyKey("resolve_service_case")));
-  const draft = () => act((etag) => api.draftResponse(id, etag, { knowledge_version: "kb-2026.11", approved_source_refs: [], intent: "status", requested_tone: "professional", model_policy_version: "local-drafting-v1" }, idempotencyKey("draft_service_response")));
+  const act = async (operation: string, run: (etag: string, key: string) => Promise<unknown>) => {
+    if (state.kind !== "ready" || state.value.case.id !== id || actionInFlight.current) return;
+    actionInFlight.current = true;
+    try {
+      await run(etagOf(state.value.case), idempotencyKey(operation));
+      refreshCase();
+    } catch (failure) {
+      if (failure instanceof M13ApiError && failure.problem.status === 412) {
+        setState(m13Failed<CaseDetailModel>(failure, state.value));
+      } else setError(describe(failure));
+    } finally {
+      actionInFlight.current = false;
+    }
+  };
+  const escalate = () => act("escalate_service_case", async (etag, key) => api.escalateCase(id, etag, {
+    target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1),
+    minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`),
+  }, key));
+  const draft = () => act("draft_service_response", (etag, key) => api.draftResponse(id, etag, {
+    knowledge_version: "kb-2026.11", approved_source_refs: [], intent: "status", requested_tone: "professional",
+    model_policy_version: "local-drafting-v1",
+  }, key));
   const panel: M13View<AppealRefundModel> = state.kind === "ready" ? {
     kind: "ready", value: {
       case: state.value.case,
@@ -349,9 +383,9 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   } : { kind: "loading" };
   return <><ActionError error={error} /><CaseDetail
     state={state}
-    onReload={reload}
+    fetcher={fetcher}
+    onReload={refreshCase}
     onEscalate={escalate}
-    onResolve={resolve}
     onDraftResponse={draft}
     interactionPageNumber={interactionPagination.pageNumber}
     responsePageNumber={responsePagination.pageNumber}

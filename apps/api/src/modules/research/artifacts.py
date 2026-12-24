@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from difflib import SequenceMatcher
+from hashlib import sha256
 from pathlib import PurePosixPath
 from uuid import uuid4
 
@@ -53,7 +54,8 @@ def evidence(world: SyntheticWorld, name: str, body: dict, customer_id: str | No
 def shared_asset(asset: AssetRecord | None, expected_hash: str) -> AssetRecord | None:
     if asset is None or asset.customer_id is not None or asset.classification not in {"internal", "research_confidential"}:
         return None
-    if asset.sha256 != expected_hash or len(asset.content.encode("utf-8")) > MAX_BYTES:
+    raw = asset.content.encode("utf-8")
+    if asset.sha256 != expected_hash or len(raw) > MAX_BYTES or sha256(raw).hexdigest() != expected_hash:
         return None
     return asset
 

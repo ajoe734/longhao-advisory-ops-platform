@@ -672,9 +672,15 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             (3, 839, "note", False),
         ):
             with self.subTest(slots=slots, second=second, change=change):
+                # One more worker than the cap: the acceptance wait plus a full lane.
+                self.config["supervisor"]["max_worker_history"] = slots
                 self.check_full_lane_tick(slots, second, change, preempt)
 
-    def check_full_lane_tick(self, slots, second, change, preempt):
+    def test_full_lane_redispatch_at_default_history_limit(self):
+        # 200 independent waits and a developer must survive the same tick.
+        self.check_full_lane_tick(1, 662, None, False, extra_waits=199)
+
+    def check_full_lane_tick(self, slots, second, change, preempt, *, extra_waits=0):
         config = self.config
         config["ready_dispatcher"]["max_tasks_per_agent"] = slots
         config["branch_strategy"]["worker_worktrees"]["enabled"] = False
@@ -700,7 +706,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             load_provider_report=lambda _: {"providers": {}}, run_scan=runtime.run_scan,
             poll_workers=runtime.poll_workers, reconcile_queue_records=runtime.reconcile_queue_records,
             prune_event_queue=runtime.prune_event_queue, dispatch_ready_tasks=runtime.dispatch_ready_tasks,
-            process_queue=runtime.process_queue,
+            process_queue=runtime.process_queue, trim_worker_history=runtime.trim_worker_history,
         )
         runner = runtime.SupervisorTickRunner(ports)
         options = runtime.SupervisorTickOptions(watch=True, manage_pid_file=False)
@@ -719,6 +725,15 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 runtime_repo.save_runtime_state(config, state)
 
             elapsed = 361
+            if extra_waits:
+                state = runtime_repo.load_runtime_state(config)
+                for i in range(extra_waits):
+                    other = dict(acceptance_task(), id=f"OTHER-{i}")
+                    worker = dict(run_id=other["id"], task_id=other["id"], agent_id="codex2")
+                    state["workers"][worker["run_id"]] = worker
+                    self.assertTrue(runtime.consume_progress_outcome(
+                        config, worker, {"outcome": "progress"}, now=Clock.now(), state=state, task=other))
+                runtime_repo.save_runtime_state(config, state)
             deliver = adapter.return_value.deliver
             deliver.side_effect = lambda request: DeliveryResult(
                 True, "codex", "codex", "codex2", True, False,
@@ -727,6 +742,10 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             self.assertEqual([call.args[0].task_id for call in deliver.call_args_list], [d["id"] for d in dev])
             stop.assert_not_called()
             deliver.reset_mock()
+            saved = runtime_repo.load_runtime_state(config)
+            self.assertEqual(len(saved["workers"]), slots + 1 + extra_waits)
+            self.assertEqual(runtime.parse_runtime_timestamp(saved["workers"]["360"]["redispatch_after"]),
+                             start + timedelta(seconds=840))
 
             elapsed = second
             if change == "evidence":
@@ -839,6 +858,18 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
         self.assertEqual({key for key, value in workers.items() if "redispatch_after" in value},
                          {"peer", "other", "a-second"})
 
+        # A late event must not reorder tied completions during trimming.
+        workers["z-first"]["last_event_at"] = (now + timedelta(seconds=1)).isoformat()
+        workers["expired"] = {"status": "failed", "last_event_at": now.isoformat()}
+        runtime.trim_worker_history(state, 1)
+        self.assertIn("z-first", state["workers"])
+        self.assertNotIn("expired", state["workers"])
+        runtime_repo.save_runtime_state(self.config, state)
+        restored = runtime_repo.load_runtime_state(self.config)["workers"]
+        self.assertEqual(set(restored), {"peer", "other", "a-second"})
+        self.assertTrue(runtime.redispatch_is_deferred(
+            restored, task["id"], "Codex2", now=now, current_fingerprint=lambda: worker["progress_fingerprint"]))
+
     def test_redispatch_committed_advance_or_block_retires_progress_before_reload(self):
         self.git(self.root, "init", "-b", "dev")
         self.git(self.root, "commit", "--allow-empty", "-m", "candidate")
@@ -854,6 +885,8 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 state["workers"]["old"] = old
                 self.assertTrue(runtime.consume_progress_outcome(
                     self.config, old, {"outcome": "progress"}, now=now, state=state))
+                runtime.trim_worker_history(state, 1)
+                self.assertEqual(set(state["workers"]), {"dev", "old"})
                 if command == "system-block":
                     path = self.root / "result.json"
                     path.write_text(json.dumps({"outcome": "blocked", "summary": "Need input", "blocker": "Need input",
@@ -869,10 +902,12 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                     expected_completion_statuses=set(), now=now + timedelta(seconds=1)))
                 live = runtime.load_status(self.config)["tasks"][0]
                 self.assertEqual(live["worker_outcomes"]["dev"]["command"], command)
-                runtime_repo.save_runtime_state(self.config, state)
-                self.assertFalse(runtime_repo.load_runtime_state(self.config)["workers"])
                 self.assertNotIn("redispatch_after", old)
                 self.assertEqual(new["terminal_outcome"], outcome)
+                runtime.trim_worker_history(state, 1)
+                self.assertEqual(list(state["workers"]), ["dev"])
+                runtime_repo.save_runtime_state(self.config, state)
+                self.assertFalse(runtime_repo.load_runtime_state(self.config)["workers"])
 
     def test_redispatch_legacy_snapshots_choose_latest_before_pruning(self):
         old = {"task_id": "T", "agent_id": "Codex2", "run_id": "z-old", "status": "completed",
@@ -919,6 +954,41 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             self.assertEqual(state["workers"], {"old": old, "active": active})
             self.assertFalse(runtime.redispatch_is_deferred(state["workers"], "T", "Codex2", now=clock.now()))
 
+    def test_history_limit_counts_only_inactive_attempts_without_a_live_wait(self):
+        now = datetime(2099, 1, 1, 0, 2, tzinfo=timezone.utc)
+        active = {status: {"status": status, "last_event_at": "2098-12-31T23:59:59Z"}
+                  for status in worker_lifecycle.ACTIVE_WORKER_STATUSES}
+        state = {"workers": dict(active)}
+        for run_id, offset in (("expired", -1), ("due", 0), ("live", 1)):
+            worker = dict(run_id=run_id, task_id=run_id, agent_id="codex2")
+            state["workers"][run_id] = worker
+            self.assertTrue(runtime.consume_progress_outcome(
+                self.config, worker, {"outcome": "progress"}, state=state,
+                now=now - timedelta(seconds=120) + timedelta(microseconds=offset)))
+        with mock.patch.object(worker_lifecycle, "datetime") as clock:
+            clock.now.return_value = now
+            runtime.trim_worker_history(state, 1)
+            self.assertEqual(set(state["workers"]), set(active) | {"due", "live"})
+            runtime.trim_worker_history(state, 0)
+            self.assertEqual(set(state["workers"]), set(active) | {"live"})
+            clock.now.return_value += timedelta(microseconds=1)
+            runtime.trim_worker_history(state, 0)
+            self.assertEqual(state["workers"], active)
+
+    def test_history_limit_retires_old_timer_before_evicting_newer_completion(self):
+        # A late event on the older attempt must not make it the latest completion.
+        old = dict(task_id="T", agent_id="Codex2", status="completed", terminal_outcome="progress",
+                   completed_at="2099-01-01T00:00:00Z", last_event_at="2099-01-01T00:00:02Z",
+                   redispatch_after="2099-01-01T01:00:00Z")
+        new = dict(task_id="T", agent_id="codex2", status="completed", terminal_outcome="advanced",
+                   completed_at="2099-01-01T00:00:01Z", last_event_at="2099-01-01T00:00:01Z")
+        state = {"workers": {"old": old, "new": new}}
+        runtime.trim_worker_history(state, 1)
+        self.assertEqual(list(state["workers"]), ["old"])
+        self.assertNotIn("redispatch_after", old)
+        runtime_repo.save_runtime_state(self.config, state)
+        self.assertFalse(runtime_repo.load_runtime_state(self.config)["workers"])
+
     def test_redispatch_subsecond_completion_survives_history_limit_and_queue_rebuild(self):
         state = {"workers": {}, "queue": {"events": {"event": {"status": "started"}}}}
         Path(self.config["paths"]["event_queue"]).write_text(json.dumps({"event_id": "event"}) + "\n")
@@ -931,7 +1001,11 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
         runtime.reconcile_queue_records(self.config, state)
         runtime_repo.save_runtime_state(self.config, state)
         restored = runtime_repo.load_runtime_state(self.config)
+        # The live wait does not consume the one available history entry.
         runtime.trim_worker_history(state, 1)
+        self.assertEqual(list(state["workers"]), ["first", "second"])
+        self.assertNotIn("redispatch_after", state["workers"]["first"])
+        runtime.trim_worker_history(state, 0)
         self.assertEqual(list(state["workers"]), ["second"])
         for snapshot in (state, restored):
             processed = snapshot["queue"]["events"]["event"]["processed_at"]

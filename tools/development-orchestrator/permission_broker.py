@@ -2206,10 +2206,14 @@ def _matching_approval(
     pending_match = None
     history_match = None
     for item in state.get("pending", []):
+        if item.get("mcp_invocation"):
+            continue  # A live prompt's own pending entry belongs only to its call.
         item_signature = _approval_signature(item.get("session_id"), item.get("tool_name") or "", item.get("tool_input") or {})
         if item_signature == signature:
             pending_match = item
     for item in reversed(state.get("history", [])):
+        if item.get("mcp_invocation"):
+            continue  # A live prompt's result, allow or deny, binds only its own call.
         item_signature = _approval_signature(item.get("session_id"), item.get("tool_name") or "", item.get("tool_input") or {})
         if item_signature == signature:
             history_match = item
@@ -2322,6 +2326,14 @@ def hook_mode(config: dict[str, Any], event_name: str, payload: dict[str, Any]) 
         effective_decision = decision["decision"]
         effective_reason = decision["reason"]
         matched_approval_id = None
+        prompt_owner = os.environ.get("ORCH_MCP_APPROVAL")
+        if prompt_owner:
+            # Neither the hook nor a previous command may grant the new prompt.
+            active_override = None
+            if history_match and history_match.get("decision") == "allow":
+                history_match = None
+            if prompt_owner == "unavailable" and decision["decision"] == "defer":
+                decision = {**decision, "decision": "deny", "reason": "Approval prompt unavailable."}
 
         if event_name == "PermissionRequest":
             if active_override:
@@ -2435,7 +2447,9 @@ def hook_mode(config: dict[str, Any], event_name: str, payload: dict[str, Any]) 
             emit_hook_response(_decision_response(event_name, decision["decision"], decision["reason"]))
             return 0
 
-        if pending_match is None:
+        # PreToolUse still enforces policy and emits ask. Only the synchronous
+        # prompt will queue and wait, even when Claude omits the tool use ID.
+        if not prompt_owner and pending_match is None:
             create_approval(
                 config,
                 {

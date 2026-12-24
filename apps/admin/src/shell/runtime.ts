@@ -66,6 +66,13 @@ export function addDays(days: number): string {
   return new Date(Date.now() + days * 86_400_000).toISOString();
 }
 
+export function taipeiTime(value: string | null): string {
+  if (!value || !Number.isFinite(Date.parse(value))) return "未設定期限";
+  return new Intl.DateTimeFormat("zh-TW", {
+    dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Taipei",
+  }).format(new Date(value)) + "（臺北）";
+}
+
 /**
  * Runs ``load`` and keeps its result as a view state. ``load`` must resolve to a
  * module view state (ready/empty/...) and map its own failures with the

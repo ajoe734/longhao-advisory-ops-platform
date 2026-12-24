@@ -1013,11 +1013,15 @@ op('M14','post','/operations/recovery/{original_id}/actions','act_on_provider_re
     description='只以已保存的原物件與 provider 識別查原結果，或記錄業務角色交接。簽章及退款正式結果依原業務驗證回呼。')
 # UX4-DECISION local Pantheon bridge, separate from existing candidate input.
 DECISION_KIND = enum('model','member')
-DECISION_STATE = enum('received','opened','needs_evidence','returned','handed_off')
+DECISION_STATE = enum('received','opened','needs_evidence','returned','handed_off','source_expired','source_withdrawn')
 S['DecisionActionCode'] = enum('take','request_evidence','return_to_source','reopen','retain_original','link_research','supplement','assign_research')
 S['DecisionDirection'] = enum('entry','increase','decrease','exit','rebalance')
 DECISION_ROLE = enum('pantheon_adapter','analyst','research_supervisor')
 DECISION_CODE = {'type':'string','pattern':r'^[A-Za-z0-9._:-]{1,100}$'}
+# Source notices are distinct from an inconclusive active-binding lookup.
+DECISION_SOURCE_REASON = enum('DECISION_MEMBER_BINDING_MISSING','DECISION_MEMBER_BINDING_MISMATCH',
+    'DECISION_MEMBER_BINDING_INACTIVE','DECISION_MEMBER_BINDING_EXPIRED','DECISION_SOURCE_WITHDRAWN',
+    'DECISION_SOURCE_EXPIRED','DECISION_SOURCE_QUERY_UNKNOWN','DECISION_SOURCE_RESPONSE_INVALID','DECISION_MEMBER_BINDING_CHANGED')
 add('DecisionPortfolioRef',{'kind':DECISION_KIND,'portfolio_ref':DECISION_CODE,'agent_ref':DECISION_CODE,
     'owner_ref':DECISION_CODE,'pool_ref':nullable(DECISION_CODE),'agent_ref_version':DECISION_CODE},
     ['kind','portfolio_ref','agent_ref','owner_ref','pool_ref'])
@@ -1036,20 +1040,30 @@ add('DecisionIntakeReceipt',{'decision_case_id':U,'event_id':U,'payload_sha256':
     'status':enum('accepted','duplicate'),'received_at':T})
 add('DecisionFormalResearch',{'report_id':U,'report_version_id':U,'publication_id':U,'title':string(maxlen=300),
     'version_number':POS,'report_content_sha256':SHA,'signed_at':T,'published_at':T})
-add('DecisionConflict',{'payload_sha256':SHA,'event_version':POS,'received_at':T,'resolved_at':nullable(T)})
+add('DecisionConflict',{'payload_sha256':SHA,'event_version':POS,'received_at':T,'resolved_at':nullable(T),
+    'resolution_reason':nullable(string(maxlen=1000)),'resolved_by':nullable(U),
+    'query_state':nullable(enum('not_found','confirmed','identity_mismatch','evidence_invalid','content_invalid','digest_mismatch')),
+    'query_reason':nullable(DECISION_CODE),'authority_sha256':nullable(SHA),
+    'changed_fields':nullable(arr(DECISION_CODE,0,20)),'conflicting_rationale':nullable(string(maxlen=2000)),
+    'source_time':nullable(T),'queried_at':nullable(T)},
+    d='逐筆保存權威摘要、來源時間、查詢結果與處置人。查詢未知時 query_state 為 null，query_reason 記錄阻擋原因。')
 add('DecisionTimelineEntry',{'action':enum('receive','quarantine','take','request_evidence','return_to_source',
     'reopen','retain_original','link_research','supplement','assign_research'),'actor_id':U,'actor_role':DECISION_ROLE,
     'next_role':nullable(DECISION_ROLE),'reason':nullable(string(maxlen=1000)),'recorded_at':T,'correlation_id':U})
 add('DecisionInboxAction',{'action':ref('DecisionActionCode'),'reason':{'type':'string','minLength':1,'maxLength':1000},
-    'report_version_id':U,'analyst_id':U},['action','reason'])
-add('DecisionCaseSummary',{'id':U,'event_id':U,'portfolio':ref('DecisionPortfolioRef'),
+    'report_version_id':U,'analyst_id':U,'target_payload_sha256':nullable(SHA)},['action','reason'],
+    d='target_payload_sha256 於 retain_original 指定要處置的衝突版本；僅一筆待處理衝突時可省略。')
+add('DecisionCaseSummary',{'source_block':nullable(ref('DecisionSourceBlock')),'id':U,'event_id':U,'portfolio':ref('DecisionPortfolioRef'),
     'instrument':ref('DecisionInstrument'),'state':DECISION_STATE,'decided_at':T,'received_at':T,
     'review_case_id':nullable(U),'conflict_pending':B,'decision_type':ref('DecisionDirection'),
     'primary_change':ref('DecisionHoldingChange'),'linked_report_version_id':nullable(U)})
 add('DecisionMemberBinding',{'member_id':U,'customer_id':U,'approved_agent_ref':DECISION_CODE,'approved_agent_version':DECISION_CODE,
     'authorization_id':U,'authorization_version':POS,'profile_id':U,'profile_version':POS,'entitlement_id':U,'entitlement_version':POS})
-add('DecisionSourceQuarantine',{'event_id':U,'payload_sha256':SHA,'reason_code':enum('DECISION_MEMBER_BINDING_MISSING',
-    'DECISION_MEMBER_BINDING_MISMATCH','DECISION_MEMBER_BINDING_INACTIVE'),'received_at':T,'resolved_at':nullable(T),'correlation_id':U})
+add('DecisionSourceQuarantine',{'event_id':U,'payload_sha256':SHA,'reason_code':DECISION_SOURCE_REASON,
+    'received_at':T,'resolved_at':nullable(T),'correlation_id':U,'source_time':nullable(T)})
+add('DecisionSourceBlock',{'reason_code':DECISION_SOURCE_REASON,'event_version':nullable(POS),
+    'source_version':nullable(POS),'source_time':nullable(T),'blocked_at':T,'resolved_at':nullable(T)},
+    d='既有案件在接案後才被來源權威判定過期或撤銷時的終態證據，獨立於新事件入件的 source_quarantine。')
 add('DecisionInboxPage',{'items':arr(ref('DecisionCaseSummary'),0,200),'next_after_id':nullable(U),
     'source_quarantine':arr(ref('DecisionSourceQuarantine'),0,50),'counts':obj({state:{'type':'integer','minimum':0} for state in ('pending','needs_evidence','returned','quarantined')})})
 resource('DecisionCase',{'state':DECISION_STATE,'event':ref('DecisionEventInput'),'received_at':T,
@@ -1057,7 +1071,8 @@ resource('DecisionCase',{'state':DECISION_STATE,'event':ref('DecisionEventInput'
     'candidate_id':nullable(U),'review_case_id':nullable(U),'linked_research':nullable(ref('DecisionFormalResearch')),
     'assigned_analyst_id':nullable(U),'eligible_analysts':arr(obj({'actor_id':U,'label':string(maxlen=100)}),0,50),
     'formal_research':arr(ref('DecisionFormalResearch'),0,50),'conflicts':{'type':'array','items':ref('DecisionConflict')},
-    'member_binding':nullable(ref('DecisionMemberBinding')),'conflict_pending':B,'timeline':{'type':'array','items':ref('DecisionTimelineEntry')}})
+    'member_binding':nullable(ref('DecisionMemberBinding')),'conflict_pending':B,'timeline':{'type':'array','items':ref('DecisionTimelineEntry')},
+    'source_block':nullable(ref('DecisionSourceBlock')),'source_history':{'type':'array','items':ref('DecisionSourceBlock')}})
 S['DecisionCase']['properties']['allowed_actions'] = arr(ref('DecisionActionCode'),0,8)
 
 op('M05','post','/decision-events','ingest_decision_event','DecisionEventInput','DecisionIntakeReceipt','驗證並接收 Pantheon 模型或會員專屬決策','pantheon_adapter','integration',202,etag=False)
@@ -1273,7 +1288,7 @@ evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'res
 evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
 evt('research.candidate_received','M05','M05','research_candidate',{'candidate_id':U,'external_event_id':U,'artifact_content_sha256':SHA,'origin':enum('persona_autonomous','analyst_initiated')},'research_confidential')
 evt('research.candidate_validated','M05','M06','research_candidate',{'candidate_id':U,'review_case_id':U,'artifact_content_sha256':SHA,'validation_result':enum('accepted','quarantined','rejected')},'research_confidential')
-evt('decision.case_changed','M05','','decision_case',{'decision_case_id':U,'action':enum('receive','quarantine','take','request_evidence','return_to_source','reopen','retain_original','link_research','supplement','assign_research'),'state':enum('received','opened','needs_evidence','returned','handed_off'),'actor_role':enum('pantheon_adapter','analyst','research_supervisor'),'conflict_pending':B},'research_confidential','M05 Decision Inbox 的原子案例、角色歷程與 outbox 事實；不含會員或持倉資料。')
+evt('decision.case_changed','M05','','decision_case',{'decision_case_id':U,'action':enum('receive','quarantine','take','request_evidence','return_to_source','reopen','retain_original','link_research','supplement','assign_research'),'state':DECISION_STATE,'actor_role':enum('pantheon_adapter','analyst','research_supervisor'),'conflict_pending':B},'research_confidential','M05 Decision Inbox 的原子案例、角色歷程與 outbox 事實；不含會員或持倉資料。')
 evt('portfolio.catalog_snapshot_received','M05','M05','portfolio_catalog',{'portfolio_catalog_id':U,'portfolio_ref':string(maxlen=256),'snapshot_version':POS,'integrity_codes':arr(string(maxlen=100),0,30)},'research_confidential','Pantheon模型組合來源快照已保存；不代表對客上架。')
 evt('portfolio.catalog_quarantined','M05','M05','portfolio_catalog',{'portfolio_catalog_id':U,'portfolio_ref':string(maxlen=256),'snapshot_version':POS,'integrity_codes':arr(string(maxlen=100),1,30)},'research_confidential','來源或績效驗證失敗的型錄快照隔離，禁止對客交付。')
 for event_name in ('portfolio.catalog_product_verified','portfolio.catalog_research_verified','portfolio.catalog_approved','portfolio.catalog_changes_requested','portfolio.catalog_paused'):

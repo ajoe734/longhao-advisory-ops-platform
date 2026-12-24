@@ -1,4 +1,11 @@
 """Verify shell projections and the source contracts consumed by the built App."""
+import importlib.util
+import json
+import posixpath
+import re
+import subprocess
+from functools import cache
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -720,3 +727,119 @@ def test_research_initial_quarantine_has_no_review(research_platform):
     row = research_work(client, "analyst", candidate["id"])
     assert row["status"] == "waiting_person" and "review_case_id" not in row
     assert "assigned_to_other" not in row and not world.failures
+
+
+# UX5-FOUNDATION W01/W02: the 60 design modes against real routes, and the 11 shared states.
+ROOT = Path(__file__).resolve().parents[1]
+ADMIN = "apps/admin/src/"
+MODE_TABLE = ROOT / "project/ux-v5-evidence/UX5-FOUNDATION"
+SHARED_STATES = {
+    "loading": "初次載入", "empty": "真正空清單", "failed": "載入失敗", "invalid": "必填／跨欄錯誤",
+    "denied": "權限不足", "changed": "他人已修改", "pending": "外部處理中", "unknown": "結果未知",
+    "returned": "退回補正", "recovered": "恢復完成", "terminal": "不採用／撤回／終止",
+}
+
+
+def load_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def screen_modes():
+    return load_json(MODE_TABLE / "screen-modes.json")
+
+
+def design_screens():
+    return load_json(ROOT / "project/reviews/2026-12-15-ux5/screen-acceptance.json")["screens"]
+
+
+def test_every_design_mode_has_one_row_with_its_owner_and_actions():
+    design, rows = design_screens(), screen_modes()["screens"]
+    assert len(design) == 60
+    assert [row["screen_id"] for row in rows] == [screen["screen_id"] for screen in design]
+    for row, screen in zip(rows, design):
+        assert (row["name"], row["owner_task_id"]) == (screen["name"], screen["owner_task_id"])
+        assert [a["design"] for a in row["actions"]] == [a["label"] for a in screen["actions"]], row["screen_id"]
+
+
+def test_mode_rows_name_a_mounted_route_or_say_missing():
+    registry = {row["id"]: row["path"] for row in load_json(ROOT / ADMIN / "registry.json")}
+    index = (ROOT / ADMIN / "screens/index.ts").read_text(encoding="utf-8")
+    mounted = set(re.findall(r'^\s+"([^"]+)": \w+,$', index, re.M))
+
+    def routed(entry):
+        # "/work" is the shell home. Every other route needs a registry entry with a container.
+        if entry["ui_id"] is None:
+            return entry["route"] == "/work"
+        return entry["ui_id"] in mounted and registry[entry["ui_id"]] == entry["route"]
+
+    for row in screen_modes()["screens"]:
+        name, controls = row["screen_id"], [action["control"] for action in row["actions"]]
+        located = [row[key] for key in ("route", "mode", "entry", "mode_anchor", "entry_anchor")]
+        if row["status"] == "missing":
+            assert not any(located) and row["ui_id"] is None and not any(controls) and row["gap"], name
+            continue
+        assert all(located) and routed(row) and all(map(routed, row["other_routes"])), name
+        # A complete row has a control for every design action, a partial one says what is absent.
+        assert all(controls) if row["status"] == "implemented" else row["status"] == "partial" and row["gap"], name
+
+
+def test_every_mode_decides_all_eleven_shared_states_with_a_reason():
+    source = (ROOT / ADMIN / "shell/states.tsx").read_text(encoding="utf-8")
+    assert set(re.findall(r'^\s+\| \(?\{ kind: "(\w+)"', source, re.M)) == set(SHARED_STATES)
+    for row, screen in zip(screen_modes()["screens"], design_screens()):
+        assert [state["state"] for state in screen["common_state_applicability"]] == list(SHARED_STATES.values())
+        assert list(row["states"]) == list(SHARED_STATES), row["screen_id"]
+        assert all(type(state["applicable"]) is bool for state in row["states"].values()), row["screen_id"]
+        reasons = [state["reason"].strip() for state in row["states"].values()]
+        assert all(len(reason) >= 8 for reason in reasons) and len(set(reasons)) == 11, row["screen_id"]
+
+
+def test_mode_rows_quote_code_mounted_at_the_recorded_revision():
+    # The table describes one revision. Reading that revision keeps later label or file changes
+    # in the domain screens from failing here. A refreshed table records its own code_sha.
+    data = screen_modes()
+
+    @cache
+    def source(path):
+        shown = subprocess.run(["git", "show", f"{data['code_sha']}:{path}"], cwd=ROOT, capture_output=True)
+        return shown.stdout.decode("utf-8") if shown.returncode == 0 else None
+
+    if source(ADMIN + "main.tsx") is None:
+        pytest.skip("recorded revision is not in this checkout")
+
+    @cache
+    def reachable(start):
+        seen, queue = set(), [start]
+        while queue:
+            path = queue.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            for target in re.findall(r'(?:from|import)\s*\(?\s*["\'](\.[^"\']+)["\']', source(path)):
+                base = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+                queue += [base + end for end in (".tsx", ".ts", "/index.ts") if source(base + end) is not None][:1]
+        return seen
+
+    index = source(ADMIN + "screens/index.ts")
+    containers = dict(re.findall(r'^\s+"([^"]+)": (\w+),$', index, re.M))
+    modules = {name.strip(): f"{ADMIN}screens/{module}.tsx" for names, module in
+               re.findall(r'import \{([^}]+)\} from "\./(\w+)"', index) for name in names.split(",")}
+    app = reachable(ADMIN + "main.tsx")
+    for row in data["screens"]:
+        if row["status"] == "missing":
+            continue
+        name, anchor, entry = row["screen_id"], row["mode_anchor"], row["entry_anchor"]
+        screen = ADMIN + "shell/workbench.tsx" if row["ui_id"] is None else modules[containers[row["ui_id"]]]
+        assert anchor["file"] in reachable(screen), name
+        assert re.search(rf"\b(?:function|const|class)\s+{re.escape(anchor['symbol'])}\b", source(anchor["file"])), name
+        quotes = [(anchor["file"], anchor["text"]), (entry["file"], entry["text"])]
+        quotes += [(action["file"], action["control"]) for action in row["actions"] if action["control"]]
+        for path, text in quotes:
+            assert path in app and text in source(path), (name, path, text)
+
+
+def test_published_mode_table_matches_its_source():
+    spec = importlib.util.spec_from_file_location("render_screen_modes", MODE_TABLE / "render_screen_modes.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert (MODE_TABLE / "screen-modes.md").read_text(encoding="utf-8") == module.render(screen_modes())

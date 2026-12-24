@@ -1,0 +1,222 @@
+import { idempotencyKey } from "../../shell/runtime";
+import type { Money } from "../subscriptions/api";
+
+export interface QuoteHead {
+  quote_id: string;
+  version: number;
+  etag: string;
+  number: number;
+  digest: string;
+}
+
+const outcomes = ["sent", "delivered", "read", "unknown", "accepted", "rejected"] as const;
+export type Outcome = typeof outcomes[number];
+export interface QuoteRead extends QuoteHead {
+  review: "approve" | "return" | null;
+  reason: string | null;
+  withdrawn: boolean;
+  receipts: Outcome[];
+}
+
+export interface QuoteDocument {
+  quote_id: string;
+  version: number; // terms number, never the aggregate version
+  service_code: string;
+  service_scope: string;
+  fixed_price: Money;
+  billing_interval: "month" | "year" | "one_time";
+  relationship: "parallel" | "replace" | "next_term";
+  service_start: string;
+  service_end: string;
+  start_condition: string;
+  withdrawal_condition: string;
+  valid_from: string;
+  valid_until: string;
+}
+
+export class QuoteError extends Error {
+  constructor(readonly status: number, readonly code: string, readonly reference = "未提供") {
+    super(code);
+  }
+}
+
+export const validId = (id: string) => typeof id === "string" &&
+  /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
+
+export const validVersion = (v: number) => Number.isInteger(v) && v > 0 && v < 2 ** 31;
+
+export function validHead(head: QuoteHead, id: string) {
+  return head?.quote_id === id && validVersion(head.version) && head.etag === `"${head.version}"`
+    && validVersion(head.number) && head.number <= head.version
+    && typeof head.digest === "string" && /^[a-f0-9]{64}$/.test(head.digest);
+}
+
+function check(condition: unknown): asserts condition {
+  if (!condition) throw new QuoteError(0, "INVALID_QUOTE_RESPONSE");
+}
+
+async function request(fetcher: typeof fetch, id: string, suffix: string, init: RequestInit = {}) {
+  check(validId(id));
+  const response = await fetcher("/api/v1/pricing/quotes/" + id + suffix, {
+    method: "GET", cache: "no-store", redirect: "error", credentials: "same-origin", ...init,
+  });
+  const value = await response.json().catch(() => null);
+  if (!response.ok) {
+    const ref = response.headers.get("X-Correlation-Id") ?? value?.correlation_id;
+    throw new QuoteError(response.status, value?.code, validId(ref) ? ref : undefined);
+  }
+  check(value?.quote_id === id && response.status === (init.method === "POST" && !suffix ? 201 : 200));
+  return { value, headers: response.headers };
+}
+
+export async function readQuote(fetcher: typeof fetch, id: string, version?: number): Promise<QuoteRead> {
+  check(version === undefined || validVersion(version));
+  const { value, headers } = await request(fetcher, id, version === undefined ? "" : "?version=" + version);
+  const head = { ...value, etag: headers.get("ETag") };
+  check(validHead(head, id) && (version === undefined || head.version === version)
+    && [null, "approve", "return"].includes(value.review) && typeof value.withdrawn === "boolean"
+    && (value.reason === null || typeof value.reason === "string")
+    && Array.isArray(value.receipts) && value.receipts.every((r: Outcome) => outcomes.includes(r))
+    && (!value.receipts.length || value.review === "approve"));
+  return head;
+}
+
+const text = (value: string) => typeof value === "string" && !!value && value.trim() === value;
+const reference = (value: string) => text(value) && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
+const date = (value: string) => text(value) && /^\d{4}-\d\d-\d\d$/.test(value)
+  && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().startsWith(value);
+// Python emits UTC ISO instants with up to six fractional digits. Keep microseconds when comparing.
+function instant(value: string) {
+  if (!text(value) || !date(value.slice(0, 10))) return "";
+  const time = /^T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.(\d{1,6}))?(?:Z|\+00:00)$/.exec(value.slice(10));
+  return time ? value.slice(0, 19) + (time[1] ?? "").padEnd(6, "0") : "";
+}
+
+export function validDocument(doc: QuoteDocument, id: string, number: number) {
+  const price = doc?.fixed_price;
+  return doc?.quote_id === id && validVersion(number) && doc.version === number
+    && text(doc.service_code) && text(doc.service_scope) && text(doc.start_condition) && text(doc.withdrawal_condition)
+    && text(price?.amount) && /^(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$/.test(price.amount)
+    && text(price.currency) && /^[A-Z]{3}$/.test(price.currency)
+    && ["month", "year", "one_time"].includes(doc.billing_interval)
+    && ["parallel", "replace", "next_term"].includes(doc.relationship)
+    && date(doc.service_start) && date(doc.service_end) && doc.service_start < doc.service_end
+    && !!instant(doc.valid_from) && instant(doc.valid_from) < instant(doc.valid_until);
+}
+
+// Keep a fixed field order for comparisons and exclude internal fields from the preview.
+function publicDocument(value: QuoteDocument): QuoteDocument {
+  const { quote_id, version, service_code, service_scope, billing_interval, relationship, service_start,
+    service_end, start_condition, withdrawal_condition, valid_from, valid_until } = value;
+  const { amount, currency } = value.fixed_price;
+  return { quote_id, version, service_code, service_scope, fixed_price: { amount, currency }, billing_interval,
+    relationship, service_start, service_end, start_condition, withdrawal_condition, valid_from, valid_until };
+}
+
+export async function previewQuote(fetcher: typeof fetch, current: QuoteHead): Promise<QuoteDocument> {
+  const { quote_id, number } = current;
+  check(validHead(current, quote_id));
+  const { value } = await request(fetcher, quote_id, "/preview");
+  check(validDocument(value, quote_id, number));
+  return publicDocument(value);
+}
+
+export async function checkAcceptance(fetcher: typeof fetch, current: QuoteHead): Promise<boolean> {
+  const { quote_id, version, etag } = current;
+  check(validHead(current, quote_id));
+  const { value, headers } = await request(fetcher, quote_id, "/acceptance", { headers: { "If-Match": etag } });
+  check(value.version === version && headers.get("ETag") === etag && typeof value.accepted === "boolean");
+  return value.accepted;
+}
+
+// Host-provided originals. None of the document, actor, action or outcome is writable in the HTTP body.
+export type QuoteWork = { document: QuoteDocument } & (
+  | { operation: "create_quote"; opportunity_id: string; terms_ref: string }
+  | { operation: "revise_quote"; terms_ref: string }
+  | { operation: "decide_quote"; digest: string; evidence_id: string; action: "approve" | "return" | "withdraw"; reason?: string }
+  | { operation: "receive_quote_receipt"; digest: string; evidence_id: string }
+);
+
+const suffixes = { create_quote: "", revise_quote: "/revisions", decide_quote: "/decisions", receive_quote_receipt: "/receipts" };
+const statuses = ["pending_approval", "scheduled", "awaiting_customer", "internal_simulation", "policy_unavailable",
+  "returned", "withdrawn", "expired", "conflict", "accepted", "rejected", "unknown"] as const;
+export type QuoteStatus = typeof statuses[number];
+export interface QuoteResult extends QuoteHead {
+  status: QuoteStatus;
+  replayed: boolean;
+}
+
+export function validWork(id: string, work: QuoteWork, current?: QuoteHead) {
+  if (!validId(id)) return false;
+  if (work.operation === "create_quote") {
+    return !current && reference(work.opportunity_id) && reference(work.terms_ref) && validDocument(work.document, id, 1);
+  }
+  if (!current || !validHead(current, id)) return false;
+  if (work.operation === "revise_quote") {
+    return reference(work.terms_ref) && validDocument(work.document, id, current.number + 1);
+  }
+  return reference(work.evidence_id) && work.digest === current.digest && validDocument(work.document, id, current.number)
+    && (work.operation === "receive_quote_receipt" || (work.operation === "decide_quote"
+      && (work.action === "approve" ? work.reason === undefined || text(work.reason)
+        : ["return", "withdraw"].includes(work.action) && text(work.reason ?? ""))));
+}
+
+function references(work: QuoteWork) {
+  return JSON.stringify(work.operation === "create_quote" ? { opportunity_id: work.opportunity_id, terms_ref: work.terms_ref }
+    : work.operation === "revise_quote" ? { terms_ref: work.terms_ref } : { evidence_id: work.evidence_id });
+}
+
+export function prepareQuote(id: string, work: QuoteWork, current?: QuoteHead) {
+  check(validWork(id, work, current));
+  return Object.freeze({
+    id, operation: work.operation, etag: current?.etag ?? '"0"', version: current?.version ?? 0,
+    number: work.document.version, digest: current?.digest,
+    // Local comparison only. Retain no references to mutable host objects, including fixed_price.
+    document: JSON.stringify(publicDocument(work.document)),
+    action: work.operation === "decide_quote" ? work.action : undefined,
+    reason: work.operation === "decide_quote" ? work.reason : undefined,
+    receiptId: work.operation === "receive_quote_receipt" ? work.evidence_id : undefined,
+    key: idempotencyKey(work.operation), body: references(work),
+  });
+}
+export type QuoteRequest = ReturnType<typeof prepareQuote>;
+
+export function matchesTerms(command: QuoteRequest, work: QuoteWork, current: QuoteHead) {
+  return command.id === current.quote_id && command.etag === current.etag && command.digest === current.digest
+    && command.operation === work.operation && command.number === work.document.version
+    && command.document === JSON.stringify(publicDocument(work.document));
+}
+
+export function matchesRequest(command: QuoteRequest, work: QuoteWork, current: QuoteHead) {
+  return matchesTerms(command, work, current) && command.body === references(work)
+    && (work.operation !== "decide_quote" || (command.action === work.action && command.reason === work.reason));
+}
+
+function matchesResult(command: QuoteRequest, result: QuoteResult) {
+  const { operation, version, digest, action } = command;
+  if (operation === "create_quote" || operation === "revise_quote") {
+    return result.version === version + 1 && result.digest !== digest
+      && (result.status === "pending_approval" || result.status === "internal_simulation");
+  }
+  if (result.digest !== digest) return false;
+  // Duplicate evidence can return the same version with the current time-dependent status.
+  if (result.version === version) return true;
+  if (result.version !== version + 1) return false;
+  if (operation === "receive_quote_receipt") {
+    return ["awaiting_customer", "accepted", "rejected", "unknown", "conflict"].includes(result.status);
+  }
+  if (action === "approve") return result.status === "scheduled" || result.status === "awaiting_customer";
+  return result.status === (action === "return" ? "returned" : "withdrawn");
+}
+
+export async function submitQuote(fetcher: typeof fetch, command: QuoteRequest): Promise<QuoteResult> {
+  const { id, operation, key, body, etag, number } = command;
+  const { value, headers } = await request(fetcher, id, suffixes[operation], {
+    method: "POST", headers: { "Content-Type": "application/json", "If-Match": etag, "Idempotency-Key": key }, body,
+  });
+  const result = { ...value, etag: headers.get("ETag") };
+  const replayed = headers.get("Idempotency-Replayed");
+  check(validHead(result, id) && result.number === number && statuses.includes(result.status)
+    && matchesResult(command, result) && (replayed === "true" || replayed === "false"));
+  return { ...result, replayed: replayed === "true" };
+}

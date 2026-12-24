@@ -1,8 +1,9 @@
 import { useCandidateDecisions } from "../screens/candidateDecisions";
 import { INBOX_PATH } from "../features/decision/view";
 import { ActionBar, StatePanel } from "./states";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { navigate, type DevIdentity } from "./runtime";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AssignmentNotice, AssignmentPanel, useAssignments, type WorkAssignment } from "./assignment";
+import { navigate, taipeiTime as dueAt, type DevIdentity } from "./runtime";
 
 export interface WorkspaceLink {
   key: string;
@@ -34,6 +35,7 @@ export interface WorkItem {
   sent_at?: string | null;
   last_query_at?: string | null;
   safe_recovery: string | null;
+  assignment?: WorkAssignment;
 }
 
 interface WorklistResponse {
@@ -158,13 +160,6 @@ function statusLabel(status: WorkItem["status"]): string {
   }[status];
 }
 
-function dueAt(value: string | null): string {
-  if (!value || !Number.isFinite(Date.parse(value))) return "未設定期限";
-  return new Intl.DateTimeFormat("zh-TW", {
-    dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Taipei",
-  }).format(new Date(value)) + "（臺北）";
-}
-
 async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promise<WorklistResponse> {
   const response = await fetcher("/api/v1/work-items", { headers: { Accept: "application/json" }, signal });
   const body = await response.json().catch(() => null) as (WorklistResponse & { code?: string; correlation_id?: string }) | null;
@@ -175,7 +170,8 @@ async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promis
       item.workspace, item.work_type, item.open_path].every(field => typeof field === "string") ||
     !item.open_path.startsWith("/") || !Object.hasOwn(priority, item.priority) || typeof statusLabel(item.status) !== "string" ||
     [item.review_case_id, item.safe_recovery, item.correlation_reference, item.due_at, item.sent_at, item.last_query_at]
-      .some(value => value != null && typeof value !== "string"))) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
+      .some(value => value != null && typeof value !== "string") ||
+    (item.assignment != null && (typeof item.assignment.condition !== "string" || !Array.isArray(item.assignment.offers))))) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
   return body;
 }
 
@@ -213,13 +209,29 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   const [snapshot, setSnapshot] = useState<{ at: string; items: WorkItem[] }>();
   const [request, setRequest] = useState(0);
   const restoreConsumed = useRef(false);
-  // Tracks the work-item row the current return/refresh cycle intends to keep focused.
-  // Seeded from the saved return context; updated to whatever row the user focuses next,
-  // and cleared once focus moves outside the list (search, nav, …) so a later disappearance
-  // never steals focus back from somewhere the user chose deliberately.
-  const trackedRowId = useRef<string | null>(initialContext.focusId);
-  const reload = () => setRequest(value => value + 1);
+  // The work-item row that really holds focus: set only when focus actually enters a row
+  // (including the one the restore effect below focuses), never from a saved id alone, so a
+  // cancelled return leaves nothing to redirect later. Cleared once focus moves outside the
+  // list (search, nav, …) so a later disappearance never steals focus back from somewhere the
+  // user chose deliberately.
+  const trackedRowId = useRef<string | null>(null);
+  // Only called when a row that really had focus is gone, or once for an uncancelled return.
+  const focusNearestRow = () => {
+    // Stay where the user is reading: take the row that moved into the lost row's place,
+    // not the top of a long list that may be thousands of pixels off screen.
+    const rows = [...document.querySelectorAll<HTMLElement>(".workbench .work-item")];
+    const row = rows.find(item => item.getBoundingClientRect().top >= 0) ?? rows[rows.length - 1];
+    if (row) {
+      trackedRowId.current = row.id;
+      row.focus({ preventScroll: true });
+      return;
+    }
+    trackedRowId.current = null;
+    document.querySelector<HTMLElement>('.workbench [data-state="empty"] button')?.focus({ preventScroll: true });
+  };
+  const reload = useCallback(() => setRequest(value => value + 1), []);
   const { decisions } = useCandidateDecisions(reload);
+  const { session: assignments, entries: assigned } = useAssignments(fetcher, reload);
 
   useLayoutEffect(() => {
     if (!identity) return;
@@ -249,13 +261,15 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     if (!initialContext.focusId || restoreConsumed.current) return;
     if (state.kind === "ready") {
       restoreConsumed.current = true;
+      // The saved row may be gone (filtered out, or resolved away while the user was reading
+      // elsewhere) even though the rest of a long list kept its order and the old scroll
+      // coordinate is still a meaningful reading position. Restore it regardless — the browser
+      // clamps to what a shorter page can actually scroll to — and hand focus to whatever row
+      // occupies that position when the exact row is missing.
+      window.scrollTo({ top: initialContext.scrollY, behavior: "auto" });
       const row = document.getElementById(initialContext.focusId);
-      // Only snap the scroll position back when the saved row still exists; a list that no
-      // longer has it shows different content, so the old coordinates are not meaningful.
-      if (row) {
-        row.focus({ preventScroll: true });
-        window.scrollTo({ top: initialContext.scrollY, behavior: "auto" });
-      }
+      if (row) row.focus({ preventScroll: true });
+      else focusNearestRow();
       return;
     }
 
@@ -291,22 +305,15 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   // resolved after the user navigated back excluded it. The browser then drops focus to
   // <body>. Hand it to the first visible row, or the empty state's control if none remain,
   // without touching focus the user has already moved elsewhere or the scroll position.
+  // trackedRowId only ever holds a row that genuinely had focus (never an unconfirmed saved
+  // id), so a cancelled return — which never focused anything — leaves nothing here to chase,
+  // no matter how many background refreshes land afterwards.
   useLayoutEffect(() => {
     if (state.kind !== "ready" || state.refreshing) return;
     if (document.activeElement !== document.body) return;
     const lost = trackedRowId.current;
     if (!lost || document.getElementById(lost)) return;
-    // Stay where the user is reading: take the row that moved into the lost row's place,
-    // not the top of a long list that may be thousands of pixels off screen.
-    const rows = [...document.querySelectorAll<HTMLElement>(".workbench .work-item")];
-    const row = rows.find(item => item.getBoundingClientRect().top >= 0) ?? rows[rows.length - 1];
-    if (row) {
-      trackedRowId.current = row.id;
-      row.focus({ preventScroll: true });
-      return;
-    }
-    trackedRowId.current = null;
-    document.querySelector<HTMLElement>('.workbench [data-state="empty"] button')?.focus({ preventScroll: true });
+    focusNearestRow();
   });
 
   const update = (next: Filter, order: Sort, text: string) => {
@@ -344,9 +351,13 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     if (filter === "overdue") return item.status !== "completed" && item.due_at && Date.parse(item.due_at) < Date.now();
     return filter === "all" || item.status === filter;
   };
-  if (state.kind === "failed") return <StatePanel kind="failed" reference={state.reference} retry={reload}
+  // A command stays recoverable when its item is filtered out, gone or the list cannot load.
+  const assignmentNotices = (shown?: WorkItem) => [...assigned.values()]
+    .filter(entry => !shown?.assignment || entry.item.work_item_id !== shown.work_item_id)
+    .map(entry => <AssignmentNotice key={entry.item.work_item_id} session={assignments} entry={entry} />);
+  if (state.kind === "failed") return <>{assigned.size > 0 && <div className="workbench">{assignmentNotices()}</div>}<StatePanel kind="failed" reference={state.reference} retry={reload}
     previous={snapshot && { at: dueAt(snapshot.at), content: <ul>{snapshot.items.filter(matching).map(item =>
-      <li key={item.work_item_id}>{item.title}・{item.assignee}・{statusLabel(item.status)}</li>)}</ul> }} />;
+      <li key={item.work_item_id}>{item.title}・{item.assignee}・{statusLabel(item.status)}</li>)}</ul> }} /></>;
 
   const refreshing = state.refreshing ?? false;
   const visible = state.value.items.filter(matching);
@@ -381,6 +392,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
           }}>{conflict ? "開啟原件比較" : "查詢原件"}</button>
         </p>;
       })}
+      {assignmentNotices(current)}
       {!current ? <StatePanel kind="empty" scope={filters[filter] + (query ? "・" + query : "")}
         updated={updated} clear={() => update("all", "source", "")} /> :
         <div className="work-layout" aria-busy={refreshing} aria-disabled={refreshing}
@@ -408,14 +420,16 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
           </div>
           <WorkDetails key={current.work_item_id} item={current}
             related={current.review_case_id ? openAction(current, current.status === "ready_for_decision") : undefined}
-            open={openAction(current)} summary={state.value.team_summary} />
+            open={openAction(current)} summary={state.value.team_summary}
+            assignment={<AssignmentPanel item={current} identity={identity} fetcher={fetcher} session={assignments}
+              entry={assigned.get(current.work_item_id)} revision={snapshot?.at} />} />
         </div>}
     </section>
   );
 }
 
-function WorkDetails({ item, open, related, summary }: {
-  item: WorkItem; open?: () => void; related?: () => void; summary?: WorklistResponse["team_summary"];
+function WorkDetails({ item, open, related, summary, assignment }: {
+  item: WorkItem; assignment: ReactNode; open?: () => void; related?: () => void; summary?: WorklistResponse["team_summary"];
 }) {
   const other = item.status !== "completed" && item.assigned_to_other;
   const request = {
@@ -441,6 +455,7 @@ function WorkDetails({ item, open, related, summary }: {
       <p>期限：{dueAt(item.due_at)}</p><p>下一步：{item.next_step}</p>
       {item.status === "waiting_external" && <StatePanel kind="pending" {...request} next="等待外部回覆或查詢原筆" />}
       {item.status === "unknown_external_result" && <StatePanel kind="unknown" {...request} guidance={item.safe_recovery ?? "請洽授權人員"} />}
+      {assignment}
     </section>
     <aside className="panel work-context" tabIndex={0}>{context}</aside>
     <details className="work-drawer" onKeyDown={event => {

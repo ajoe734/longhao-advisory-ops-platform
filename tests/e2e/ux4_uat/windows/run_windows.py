@@ -98,10 +98,29 @@ def build_fixture(mode):
     import runpy
     from unittest.mock import patch
 
+    from modules.analytics.cost_statement_port import SyntheticWorldCostStatementPort
+    from modules.analytics.module_facts import ModuleFacts
+
     require(mode in ("smoke", "replay", "manual"), "unknown fixture mode")
     script = "apps/admin/tests/serve-workbench.py"
     records = {} if mode == "manual" else None
-    with ExitStack() as setup, patch.object(sys, "argv", [script, "0"]), patch("uvicorn.run") as listen:
+    original_init = ModuleFacts.__init__
+
+    def inject_synthetic_cost_source(self, world, store=None, cost_statement_source=None):
+        # The production M14 provider and its host wiring (http.py's
+        # uninjected ModuleFacts construction) are a documented, deferred
+        # gap -- not something this offline fixture may restore. Stand in
+        # only for that missing host injection with the dev/test-only
+        # synthetic port, bound to this same world callable, so the
+        # scenario this fixture seeds (world.modules['M14'].services[...])
+        # stays reachable through the same explicit-injection contract
+        # every other caller uses.
+        if cost_statement_source is None:
+            cost_statement_source = SyntheticWorldCostStatementPort(world)
+        original_init(self, world, store, cost_statement_source=cost_statement_source)
+
+    with ExitStack() as setup, patch.object(sys, "argv", [script, "0"]), patch("uvicorn.run") as listen, \
+         patch.object(ModuleFacts, "__init__", inject_synthetic_cost_source):
         if records is not None:
             from manual_scenarios import manual_workbench
             setup.enter_context(manual_workbench(records))

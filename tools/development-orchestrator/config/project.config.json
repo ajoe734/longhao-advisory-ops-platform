@@ -23,7 +23,6 @@
     "stall_after_seconds": 300,
     "max_worker_history": 200,
     "tick_failure_limit": 10,
-    "auto_refresh_provider_capabilities": false,
     "provider_capabilities_refresh_interval_seconds": 900,
     "worker_units": {
       "profiles": {
@@ -49,11 +48,6 @@
       "max_heavy_workers": 1,
       "dispatch_memory_high_bytes": 2684354560,
       "dispatch_pressure_avg10": 60.0
-    },
-    "optional_automation": {
-      "governance_automation": {
-        "enabled": true
-      }
     },
     "worker_workspace_cleanup": {
       "enabled": true,

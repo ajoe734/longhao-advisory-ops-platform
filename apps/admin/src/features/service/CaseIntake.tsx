@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { idempotencyKey, navigate } from "../../shell/runtime";
+import { M13ApiError } from "../service_cases/api";
 import type { CaseCategory, IntakeChannel } from "../service_cases/types";
 import type { ServiceOrigin, ServiceWorkspaceApi } from "./api";
 
@@ -11,23 +12,79 @@ export const SERVICE_ORIGINS: Record<ServiceOrigin, string> = {
   contract_service: "契約約定服務", annual_review: "年度回顧", professional_request: "會員專業需求", consented_event_followup: "已同意的活動後聯絡",
 };
 
+type IntakeCommand = {
+  key: string;
+  body: Readonly<Record<string, string | null>>;
+  origin: ServiceOrigin | "";
+  category: CaseCategory;
+};
+
+type Pending = { phase: "sending" | "unknown"; command: IntakeCommand };
+type Session = {
+  id: number;
+  pending?: Pending;
+  listeners: Set<(created: boolean) => void>;
+};
+
+// Queue loads can unmount the form without ending the authenticated API session.
+const sessions = new WeakMap<ServiceWorkspaceApi, Session>();
+let nextSession = 0;
+
 export function CaseIntake({ api }: { api: ServiceWorkspaceApi }) {
-  const [category, setCategory] = useState<CaseCategory>("billing");
-  const [origin, setOrigin] = useState<ServiceOrigin | "">("");
-  const [busy, setBusy] = useState(false);
+  let session = sessions.get(api);
+  if (!session) {
+    session = { id: ++nextSession, listeners: new Set() };
+    sessions.set(api, session);
+  }
+  return <IntakeForm key={session.id} api={api} session={session} />;
+}
+
+function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Session }) {
+  const [pending, setPending] = useState(session.pending);
+  const [revision, setRevision] = useState(0);
+  const original = pending?.command;
+  const [category, setCategory] = useState<CaseCategory>(original?.category ?? "billing");
+  const [origin, setOrigin] = useState<ServiceOrigin | "">(original?.origin ?? "");
   const [error, setError] = useState("");
+  const locked = !!pending;
+  const busy = pending?.phase === "sending";
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    function receive(created: boolean) {
+      if (!active.current) return;
+      setPending(session.pending);
+      setError("");
+      if (created) {
+        // A previous mount completed. Never offer its submitted values as a new case.
+        setRevision(value => value + 1);
+        setCategory("billing");
+        setOrigin("");
+      }
+    }
+    session.listeners.add(receive);
+    receive(false);
+    return () => {
+      active.current = false;
+      session.listeners.delete(receive);
+    };
+  }, [session]);
+  function update(next: Pending | undefined, created = false) {
+    session.pending = next;
+    session.listeners.forEach(receive => receive(created));
+  }
   const advisory = !!origin;
   const contractRequired = origin === "contract_service" || origin === "annual_review";
   return <details className="panel">
     <summary>受理新案件</summary>
-    <form className="ux-service-form" onSubmit={async (event) => {
+    <form key={revision} className="ux-service-form" onSubmit={async (event) => {
       event.preventDefault();
+      if (!active.current || busy || session.pending !== pending) return;
       const values = new FormData(event.currentTarget);
       const value = (key: string) => String(values.get(key) ?? "").trim();
-      setBusy(true);
-      setError("");
-      try {
-        const opened = await api.cases.createCase({
+      const command = original ?? {
+        key: idempotencyKey("create_service_case"), origin, category,
+        body: Object.freeze({
           intake_channel: value("channel"), customer_id: value("customer") || null,
           category: advisory ? (origin === "professional_request" ? "research_question" : "contract") : category,
           service_origin: origin || null, subject: value("subject"), description: value("description"), priority: value("priority"),
@@ -35,34 +92,54 @@ export function CaseIntake({ api }: { api: ServiceWorkspaceApi }) {
           ...(origin === "consented_event_followup" ? {
             contact_consent_id: value("consent"), original_content_asset_id: value("source"),
           } : {}),
-        }, idempotencyKey("create_service_case"));
-        navigate(`/support/${opened.value.id}`);
+        }),
+      };
+      update({ phase: "sending", command });
+      let id: string;
+      try {
+        const opened = await api.cases.createCase(command.body, command.key);
+        id = opened.value?.id;
+        if (typeof id !== "string" || !id.trim()) throw new Error("Missing case ID");
       } catch (failure) {
-        setError(failure instanceof Error ? failure.message : "受理失敗。");
-      } finally {
-        setBusy(false);
+        const status = failure instanceof M13ApiError ? failure.problem?.status : undefined;
+        // A rejected recovery cannot resolve a previously lost response.
+        const refused = status && [400, 401, 403, 404, 409, 412, 422, 428, 429].includes(status);
+        if (!original && refused) {
+          update(undefined);
+          if (active.current) setError(status === 429 ? "已達速率限制（429），請稍後再送出。" : `受理遭拒（${status}），請核對資料與權限後再送出。`);
+        } else {
+          update({ phase: "unknown", command });
+          if (active.current && refused) setError(`重送遭拒（${status}），原受理結果仍未確認。請洽主管核對原案，勿另建同案。`);
+        }
+        return;
       }
+      // Keep the submitting form locked through navigation. Other mounts reset.
+      const shouldNavigate = active.current;
+      active.current = false;
+      update(undefined, true);
+      if (shouldNavigate) navigate(`/support/${encodeURIComponent(id)}`);
     }}>
-      <label>來源<select value={origin} onChange={(event) => setOrigin(event.target.value as ServiceOrigin | "")}>
+      <label>來源<select disabled={locked} value={origin} onChange={(event) => setOrigin(event.target.value as ServiceOrigin | "")}>
         <option value="">行政客服</option>
         {Object.entries(SERVICE_ORIGINS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
-      {!advisory && <label>客服分類<select value={category} onChange={(event) => setCategory(event.target.value as CaseCategory)}>
+      {!advisory && <label>客服分類<select disabled={locked} value={category} onChange={(event) => setCategory(event.target.value as CaseCategory)}>
         {Object.entries(SUPPORT_CATEGORIES).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>}
-      <label>通路<select name="channel">
+      <label>通路<select name="channel" disabled={locked} defaultValue={original?.body.intake_channel ?? undefined}>
         {Object.entries(CHANNELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
-      <label>優先層級<select name="priority"><option value="normal">一般</option><option value="high">高</option><option value="urgent">緊急</option></select></label>
-      <label>已驗證客戶 ID<input name="customer" required={contractRequired || origin === "consented_event_followup"} /></label>
-      {(contractRequired || origin === "professional_request") && <label>契約 ID<input name="contract" required={contractRequired} /></label>}
+      <label>優先層級<select name="priority" disabled={locked} defaultValue={original?.body.priority ?? undefined}><option value="normal">一般</option><option value="high">高</option><option value="urgent">緊急</option></select></label>
+      <label>已驗證客戶 ID<input name="customer" disabled={locked} defaultValue={original?.body.customer_id ?? undefined} required={contractRequired || origin === "consented_event_followup"} /></label>
+      {(contractRequired || origin === "professional_request") && <label>契約 ID<input name="contract" disabled={locked} defaultValue={original?.body.contract_id ?? undefined} required={contractRequired} /></label>}
       {origin === "consented_event_followup" && <>
-        <label>聯絡同意記錄 ID<input name="consent" required /></label>
-        <label>活動來源證據 ID<input name="source" required /></label>
+        <label>聯絡同意記錄 ID<input name="consent" disabled={locked} defaultValue={original?.body.contact_consent_id ?? undefined} required /></label>
+        <label>活動來源證據 ID<input name="source" disabled={locked} defaultValue={original?.body.original_content_asset_id ?? undefined} required /></label>
       </>}
-      <label>案件主旨<input name="subject" maxLength={200} required /></label>
-      <label>問題摘要<textarea name="description" maxLength={12000} required /></label>
-      <button type="submit" disabled={busy}>建立案件</button>
+      <label>案件主旨<input name="subject" disabled={locked} defaultValue={original?.body.subject ?? undefined} maxLength={200} required /></label>
+      <label>問題摘要<textarea name="description" disabled={locked} defaultValue={original?.body.description ?? undefined} maxLength={12000} required /></label>
+      <button type="submit" disabled={busy}>{busy ? "受理中…" : original ? "重送原請求" : "建立案件"}</button>
+      {original && !busy && !error && <p role="alert">受理結果尚未確認。請重送原請求以確認結果，勿另建同案。</p>}
       {error && <p role="alert">{error}</p>}
     </form>
   </details>;

@@ -6,6 +6,7 @@ from threading import RLock
 from typing import Any, Callable, TypeVar
 
 from .domain import (
+    ActorContext,
     Assignment,
     AuditEvent,
     ContractWindow,
@@ -47,6 +48,14 @@ class StoreState:
     # written by OwnershipPoolService itself.
     automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
     automation_reviews: dict[tuple[str, str], Any] = field(default_factory=dict)
+
+    def claim_receipt(self, context: ActorContext, key: str) -> IdempotencyReceipt | None:
+        """Read only the authenticated caller's original claim in this snapshot."""
+        scope = (context.tenant_id, context.actor_id, "claim_pool_customer", key)
+        receipt = self.idempotency.get(scope)
+        if receipt and (receipt.tenant_id, receipt.actor_id, receipt.operation, receipt.key) == scope:
+            return receipt
+        return None
 
 
 T = TypeVar("T")

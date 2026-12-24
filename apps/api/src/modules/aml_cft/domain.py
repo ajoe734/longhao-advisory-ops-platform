@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -236,6 +236,77 @@ def case_changed_payload(case: AmlCaseFile) -> dict[str, Any]:
     if case.screening_ids:
         payload["screening_id"] = case.screening_ids[-1]
     return payload
+
+
+@dataclass(frozen=True)
+class FilingDocument:
+    tenant_id: str
+    case_id: str
+    revision: int
+    maker_id: str
+    created_at: datetime
+    content: str = field(repr=False)
+    evidence: tuple[tuple[str, str], ...] = field(repr=False)  # ordered (asset_id, SHA-256)
+    correction_of: int | None = None
+    original_receipt_id: str | None = field(default=None, repr=False)
+
+    @property
+    def digest(self) -> str:
+        return canonical_hash({**asdict(self), "created_at": wire_time(self.created_at)})
+
+
+@dataclass(frozen=True)
+class FilingDecision:
+    document_sha256: str
+    reviewer_id: str
+    decided_at: datetime
+    case_version: int
+    decision: str
+    reason: str = field(repr=False)
+
+    @property
+    def digest(self) -> str:
+        return canonical_hash({**asdict(self), "decided_at": wire_time(self.decided_at)})
+
+
+@dataclass(frozen=True)
+class FilingIntent:
+    tenant_id: str
+    submission_id: str
+    provider: str
+    approval_sha256: str
+    submitted_by: str
+    submitted_at: datetime
+
+
+@dataclass(frozen=True)
+class FilingReceipt:
+    tenant_id: str
+    submission_id: str
+    provider: str
+    approval_sha256: str
+    receipt_id: str = field(repr=False)
+    outcome: str
+
+
+@dataclass(frozen=True)
+class FilingRevision:
+    document: FilingDocument
+    case_version: int
+    decision: FilingDecision | None = None
+    intent: FilingIntent | None = None
+    receipt: FilingReceipt | None = None
+    received_at: datetime | None = None
+
+    @property
+    def state(self) -> str:
+        if self.receipt:
+            return self.receipt.outcome
+        if self.intent:
+            return "pending"
+        if self.decision:
+            return "approved" if self.decision.decision == "approve" else "returned"
+        return "draft"
 
 
 @dataclass

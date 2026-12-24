@@ -19,7 +19,6 @@ from .domain import (
     DomainError,
     ExternalIdentity,
     ForbiddenError,
-    IdempotencyReceipt,
     Job,
     LegendFlowRegistration,
     MergeCase,
@@ -39,7 +38,7 @@ from .domain import (
     wire_time,
 )
 from .ports import CustomerSourcePort, EvidencePort, IdentityProviderPort, VerifiedIdentity
-from .repository import InMemoryRepository, StoreState
+from .repository import CommandReceipt, Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -47,6 +46,7 @@ _SHA_RE = re.compile(r"^[a-f0-9]{64}$")
 _PROVIDERS = {"legendflow", "line", "email", "phone"}
 _INTENTS = {"new", "renewal", "upgrade", "reactivation"}
 _REGISTRATION_SUBMISSION_STATES = {"unsubmitted", "submitted", "sync_failed"}
+_REGISTRATION_STATES = {"unsubmitted", "sync_failed", "attachment_unreadable", "data_inconsistent", "validated"}
 _REGISTRATION_ATTACHMENT_MEDIA_TYPES = {"application/pdf", "application/json", "text/plain", "image/jpeg", "image/png"}
 _REGISTRATION_CONSENT_PURPOSES = {"privacy", "electronic_signing", "suitability_declaration"}
 _CUSTOMER_360_SOURCE_ROLES = {
@@ -97,7 +97,7 @@ class CustomerIdentityApplicationService:
 
     def __init__(
         self,
-        repository: InMemoryRepository,
+        repository: Repository,
         identity_provider: IdentityProviderPort,
         evidence: EvidencePort,
         customer_sources: CustomerSourcePort,
@@ -106,12 +106,16 @@ class CustomerIdentityApplicationService:
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
-        if len(hmac_key) < 32:
+        if not isinstance(hmac_key, bytes) or len(hmac_key) < 32:
             raise ValueError("M01 HMAC key must contain at least 32 bytes")
-        if environment == "production" and any(
-            getattr(adapter, "is_fake", False) for adapter in (repository, identity_provider, evidence, customer_sources)
-        ):
-            raise RuntimeError("fake M01 adapters are forbidden in production")
+        if environment not in {"development", "test"} or not repository.synthetic_only:
+            from .postgres_repository import PostgresRepository
+
+            if type(repository) is not PostgresRepository or any(
+                getattr(adapter, "is_fake", None) is not False
+                for adapter in (repository, repository.protection, identity_provider, evidence, customer_sources)
+            ):
+                raise RuntimeError("fake M01 adapters are forbidden in production")
         self.repository = repository
         self.identity_provider = identity_provider
         self.evidence = evidence
@@ -297,6 +301,7 @@ class CustomerIdentityApplicationService:
                 created_at=now,
                 updated_at=now,
             )
+            state.assurance_levels[(context.tenant_id, linked.id)] = identity.assurance_level
             state.identities[(context.tenant_id, linked.id)] = linked
             state.identity_index[(context.tenant_id, identity.provider, subject_hmac)] = linked.id
             customer.version += 1
@@ -885,6 +890,101 @@ class CustomerIdentityApplicationService:
 
         return self._run_command(context, "receive_legendflow_registration", idempotency_key, body, correlation_id, mutate)
 
+    def list_legendflow_registrations(
+        self,
+        context: ActorContext,
+        *,
+        state_filter: str | None = None,
+        customer_id: str | None = None,
+        has_open_correction: bool | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+        correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """List latest source receipts. No source state implies a human review.
+
+        A continuation must see the same ordered versions and visible correction
+        flags as page one. On conflict discard the earlier pages and start over.
+        """
+        self._authorize_registration_reader(context)
+        operator = self._staff(context, {"cms_operator"})
+        if has_open_correction is not None and not operator:
+            raise ForbiddenError("only registration operators can filter on corrections")
+        if has_open_correction is not None and not isinstance(has_open_correction, bool):
+            raise ValidationError("expected a boolean", field_name="has_open_correction")
+        if state_filter is not None and (not isinstance(state_filter, str) or state_filter not in _REGISTRATION_STATES):
+            raise ValidationError("state filter is not supported", field_name="state")
+        if customer_id is not None:
+            customer_id = require_uuid(customer_id, "customer_id")
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValidationError("limit must be between 1 and 200", field_name="limit")
+        correlation_id = self._correlation(correlation_id)
+
+        scope = (
+            context.tenant_id, context.actor_id, context.purpose, operator,
+            state_filter, customer_id, has_open_correction, "created_at,id",
+        )
+
+        def sign(part: str, value: Any) -> str:
+            return self._hmac(f"m01.registration-list.v1:{part}:" + canonical_hash((scope, value)))
+
+        offset = 0
+        as_of = None
+        expected_snapshot = None
+        if cursor is not None:
+            if not isinstance(cursor, str) or len(cursor) > 1024 or not cursor.isascii():
+                raise ValidationError("invalid registration cursor", field_name="cursor")
+            position, _, signature = cursor.rpartition("~")
+            if not hmac.compare_digest(signature, sign("cursor", position)):
+                raise ValidationError("invalid registration cursor", field_name="cursor")
+            as_of, start, expected_snapshot = position.split("~")
+            offset = int(start)
+
+        def query(store: StoreState) -> ServiceResponse:
+            snapshot_at = as_of or wire_time(self._clock())
+            rows: list[tuple[LegendFlowRegistration, bool | None]] = []
+            for (tenant, registration_id), version in store.registration_latest_versions.items():
+                if tenant != context.tenant_id:
+                    continue
+                row = store.registrations.get((tenant, registration_id, version))
+                if (
+                    row is None or row.tenant_id != tenant or row.id != registration_id
+                    or row.event_version != version or row.version != version
+                ):
+                    raise DependencyUnavailableError("latest registration version is unavailable")
+                if state_filter is not None and row.status != state_filter:
+                    continue
+                if customer_id is not None and row.customer_id != customer_id:
+                    continue
+                pending = bool(store.open_corrections(row)) if operator else None
+                if has_open_correction is None or pending == has_open_correction:
+                    rows.append((row, pending))
+
+            rows.sort(key=lambda pair: (pair[0].created_at, pair[0].id))
+            end = offset + limit
+            next_cursor = None
+            if expected_snapshot is not None or end < len(rows):
+                # Receipts are append-only. An open correction can change the
+                # operator's view even when the receipt version hasn't changed.
+                versions = [(row.id, row.version, pending) for row, pending in rows]
+                snapshot = sign("snapshot", versions)
+                if expected_snapshot is not None and not hmac.compare_digest(snapshot, expected_snapshot):
+                    raise ConflictError(
+                        "registration list changed, restart from the first page", code="registration_list_changed",
+                    )
+                if end < len(rows):
+                    position = f"{snapshot_at}~{end}~{snapshot}"
+                    next_cursor = f"{position}~{sign('cursor', position)}"
+
+            items = [self._registration_summary(row, pending) for row, pending in rows[offset:end]]
+            self._audit(
+                store, context, "list_legendflow_registrations", "legendflow_registration",
+                None, None, correlation_id, "succeeded",
+            )
+            return ServiceResponse({"items": items, "next_cursor": next_cursor, "as_of": snapshot_at})
+
+        return self.repository.atomic(query, scope=Scope.of(context))
+
     def get_legendflow_registration(
         self, context: ActorContext, registration_id: str, *,
         correlation_id: str | None = None, include_open_corrections: bool = False,
@@ -916,7 +1016,7 @@ class CustomerIdentityApplicationService:
             self._audit(state, context, "get_legendflow_registration", "legendflow_registration", registration.id, registration.version, correlation_id, "succeeded")
             return ServiceResponse(data, etag=self._etag(registration.version))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def request_legendflow_correction(
         self,
@@ -989,7 +1089,7 @@ class CustomerIdentityApplicationService:
             self._audit(state, context, "get_customer", "customer", customer.id, customer.version, correlation_id, "succeeded")
             return ServiceResponse(customer.to_api(self._customer_actions(customer, context)), etag=self._etag(customer.version))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def list_customers(
         self,
@@ -1034,7 +1134,7 @@ class CustomerIdentityApplicationService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def get_application(self, context: ActorContext, application_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         application_id = require_uuid(application_id, "application_id")
@@ -1047,7 +1147,7 @@ class CustomerIdentityApplicationService:
             return ServiceResponse(app.to_api(self._application_actions(app, context)), etag=self._etag(app.version))
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.atomic(query, scope=Scope.of(context))
         except DomainError as exc:
             self._audit_failure(context, "get_application", correlation_id, exc.code, application_id)
             if isinstance(exc, ForbiddenError):
@@ -1102,7 +1202,7 @@ class CustomerIdentityApplicationService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def list_customer_merges(
         self,
@@ -1146,7 +1246,7 @@ class CustomerIdentityApplicationService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def get_customer_merge(self, context: ActorContext, merge_case_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize_staff(context, {"cms_operator", "cms_supervisor"})
@@ -1158,7 +1258,7 @@ class CustomerIdentityApplicationService:
             self._audit(state, context, "get_customer_merge", "merge_case", case.id, case.version, correlation_id, "succeeded")
             return ServiceResponse(case.to_api(self._merge_actions(case, context)), etag=self._etag(case.version))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope.of(context))
 
     def get_customer_360(self, context: ActorContext, customer_id: str, *, correlation_id: str | None = None) -> dict[str, Any]:
         """Internal UI projection preserving degraded-vs-empty source semantics."""
@@ -1186,7 +1286,7 @@ class CustomerIdentityApplicationService:
             )
             return customer.to_api(self._customer_actions(customer, context))
 
-        customer = self.repository.atomic(customer_projection)
+        customer = self.repository.atomic(customer_projection, scope=Scope.of(context))
         customer_id = customer["id"]
         allowed_sources = self._customer_360_sources(context)
         snapshots = [
@@ -1233,7 +1333,7 @@ class CustomerIdentityApplicationService:
                     receipt.response_status,
                     "replay",
                     None,
-                    None,
+                    receipt.aggregate_version,
                     receipt.error,
                 ), True
             outcome = mutate(state)
@@ -1248,7 +1348,8 @@ class CustomerIdentityApplicationService:
                 outcome.error.code if outcome.error else "succeeded",
                 outcome.error.code if outcome.error else None,
             )
-            state.idempotency[receipt_key] = IdempotencyReceipt(
+            state.idempotency[receipt_key] = CommandReceipt(
+                aggregate_version=outcome.aggregate_version,
                 tenant_id=context.tenant_id,
                 actor_id=context.actor_id,
                 operation=operation,
@@ -1262,7 +1363,11 @@ class CustomerIdentityApplicationService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            outcome, replayed = self.repository.atomic(transaction, scope=Scope.of(context))
+        except DependencyUnavailableError:
+            # A failed persistence transaction must not commit a separate
+            # rejection audit (and a second database call may fail as well).
+            raise
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -1286,13 +1391,10 @@ class CustomerIdentityApplicationService:
         now: datetime,
         causation_id: str | None = None,
     ) -> None:
-        sequence = 1 + max(
-            (
-                event.sequence_no for (tenant, _), event in state.outbox.items()
-                if tenant == tenant_id and event.aggregate_type == aggregate_type and event.aggregate_id == aggregate_id
-            ),
-            default=0,
-        )
+        sequence = state.next_sequence(tenant_id, aggregate_type, aggregate_id)
+        # core.outbox uniqueness is producer-wide. Different actors/operations
+        # may legitimately use the same HTTP key on different mutations.
+        event_key = canonical_hash((event_type, aggregate_id, aggregate_version, idempotency_key))
         event = OutboxEvent(
             event_id=new_id(),
             event_type=event_type,
@@ -1303,7 +1405,7 @@ class CustomerIdentityApplicationService:
             sequence_no=sequence,
             correlation_id=correlation_id,
             causation_id=causation_id,
-            idempotency_key=idempotency_key,
+            idempotency_key=event_key,
             classification="customer_confidential",
             payload=payload,
             occurred_at=now,
@@ -1454,13 +1556,13 @@ class CustomerIdentityApplicationService:
     def _hmac(self, value: str) -> str:
         return hmac.new(self._hmac_key, value.strip().casefold().encode("utf-8"), sha256).hexdigest()
 
-    def _contact_hmacs(self, identity: VerifiedIdentity) -> set[str]:
-        values: set[str] = set()
+    def _contact_hmacs(self, identity: VerifiedIdentity) -> dict[str, str]:
+        values: dict[str, str] = {}
         if identity.email:
-            values.add(self._hmac(f"email:{identity.email.strip().casefold()}"))
+            values[self._hmac(f"email:{identity.email.strip().casefold()}")] = "email"
         if identity.phone:
             normalized = re.sub(r"[^0-9+]", "", identity.phone)
-            values.add(self._hmac(f"phone:{normalized}"))
+            values[self._hmac(f"phone:{normalized}")] = "phone"
         return values
 
     def _find_or_create_customer_from_verified_identity(
@@ -1490,6 +1592,7 @@ class CustomerIdentityApplicationService:
                 raise ConflictError("revoked identity requires an authorized correction review", code="identity_revoked")
             return self._stored_customer(state, context.tenant_id, linked.customer_id)
 
+        contacts = self._contact_hmacs(identity)
         customer_id = new_id()
         attribution_id = self._attribution_id(context.tenant_id, marketing_source_ref) if marketing_source_ref else None
         customer = Customer(
@@ -1504,7 +1607,7 @@ class CustomerIdentityApplicationService:
             masked_phone=self._mask_phone(identity.phone),
             original_marketing_attribution_id=attribution_id,
             original_marketing_source_ref=marketing_source_ref,
-            contact_lookup_hmacs=self._contact_hmacs(identity),
+            contact_lookup_hmacs=set(contacts),
             acquisition_touches=[marketing_source_ref] if marketing_source_ref else [],
         )
         state.customers[(context.tenant_id, customer_id)] = customer
@@ -1520,11 +1623,13 @@ class CustomerIdentityApplicationService:
             created_at=now,
             updated_at=now,
         )
+        state.assurance_levels[(context.tenant_id, external_identity.id)] = identity.assurance_level
         state.identities[(context.tenant_id, external_identity.id)] = external_identity
         state.identity_index[(context.tenant_id, identity.provider, subject_hmac)] = external_identity.id
 
         possible_matches: set[str] = set()
-        for contact_hash in customer.contact_lookup_hmacs:
+        for contact_hash, kind in contacts.items():
+            state.contact_types[(context.tenant_id, contact_hash)] = kind
             possible_matches.update(state.contact_index.get((context.tenant_id, contact_hash), set()))
             state.contact_index.setdefault((context.tenant_id, contact_hash), set()).add(customer_id)
         possible_matches.discard(customer_id)
@@ -1693,6 +1798,18 @@ class CustomerIdentityApplicationService:
             return ["decide_customer_merge"]
         return []
 
+    @staticmethod
+    def _registration_summary(row: LegendFlowRegistration, has_open_correction: bool | None) -> dict[str, Any]:
+        item = {
+            "id": row.id, "customer_id": row.customer_id, "version": row.version,
+            "event_id": row.event_id, "event_version": row.event_version, "answers_version": row.answers_version,
+            "submission_state": row.submission_state, "state": row.status,
+            "occurred_at": wire_time(row.occurred_at), "created_at": wire_time(row.created_at),
+        }
+        if has_open_correction is not None:
+            item["has_open_correction"] = has_open_correction
+        return item
+
     def _registration_actions(self, registration: LegendFlowRegistration, context: ActorContext) -> list[str]:
         if registration.status != "unsubmitted" and self._staff(context, {"cms_operator"}):
             return ["request_legendflow_correction"]
@@ -1765,4 +1882,4 @@ class CustomerIdentityApplicationService:
         def record(state: StoreState) -> None:
             self._audit(state, context, action, "security" if aggregate_id is None else "customer", aggregate_id, None, correlation, "rejected", reason_code)
 
-        self.repository.atomic(record)
+        self.repository.atomic(record, scope=Scope.of(context))

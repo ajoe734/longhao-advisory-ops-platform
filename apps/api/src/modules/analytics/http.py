@@ -1,13 +1,19 @@
-"""Frame 21 is read-only. Tenant and roles always come from PlatformRuntime."""
+"""Frame 21 analytics reads and delegated improvement handoff."""
 from __future__ import annotations
 
 from collections.abc import Callable
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
-from longhao_platform.types import Principal
+from longhao_platform.types import PlatformError, Principal
 
+from .improvement_handoff import CommandPort, ImprovementHandoff, Result, Snapshot
 from .service import AnalyticsService
+
+
+def improvement_ports() -> dict[str, CommandPort]:
+    """Only server wiring may supply authorized target adapters."""
+    return {}
 
 
 def analytics_router(service: AnalyticsService, authenticate: Callable[..., Principal]) -> APIRouter:
@@ -30,5 +36,22 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
     def economics(period_start: str | None = None, period_end: str | None = None, mode: str = "module_data", as_of: str | None = None,
                   principal: Principal = Depends(authenticate)):
         return service.economics(principal, period_start, period_end, mode, as_of)
+
+    def improvement_principal(request: Request, principal: Principal = Depends(authenticate)) -> Principal:
+        if request.query_params:
+            raise PlatformError(422, "IMPROVEMENT_INVALID", "改善請求只接受 JSON 本文。")
+        return principal
+
+    @router.post("/improvements/preview", operation_id="preview_analytics_improvement")
+    def preview(selection: dict, principal: Principal = Depends(improvement_principal)) -> Snapshot:
+        return ImprovementHandoff(service).preview(principal, selection)
+
+    @router.post("/improvements/submit", operation_id="submit_analytics_improvement")
+    def submit(
+        payload: dict,
+        principal: Principal = Depends(improvement_principal),
+        ports: dict[str, CommandPort] = Depends(improvement_ports),
+    ) -> Result:
+        return ImprovementHandoff(service, ports).submit(principal, payload)
 
     return router

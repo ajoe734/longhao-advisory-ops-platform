@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 406,
+  "schema_count": 407,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -192,6 +192,7 @@
     "DecisionMemberBinding",
     "DecisionPortfolioRef",
     "DecisionSignatureScope",
+    "DecisionSourceBlock",
     "DecisionSourceQuarantine",
     "DecisionTimelineEntry",
     "Delivery",

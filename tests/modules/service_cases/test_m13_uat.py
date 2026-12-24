@@ -7,7 +7,7 @@ import pytest
 
 from modules.service_cases.domain import ConflictError, ForbiddenError, ValidationError, canonical_hash, wire_time
 from workers.tasks.service_cases.consumer import M13EventConsumer
-from workers.tasks.service_cases.tasks import SuppressionJobRunner
+from workers.tasks.service_cases.tasks import LocalMessagingProvider, ResponseDispatchSender, SuppressionJobRunner
 
 from tests.modules.service_cases.conftest import (
     AGENT_TWO,
@@ -27,6 +27,7 @@ from tests.modules.service_cases.conftest import (
     create_case,
     customer_context,
     draft_body,
+    log_outbound_notice,
     receive_receipt,
 )
 
@@ -101,17 +102,30 @@ def test_uat_m13_004_draft_requires_approval_before_send_and_tracks_real_status(
         "template_version": "manual", "publication_reference_ids": [], "valid_until": "2027-01-01T00:00:00Z",
     }, expected_version=case_latest["version"], idempotency_key="uat004-send-0001").data
     assert sent["state"] == "queued" and sent["sent_at"] is None and sent["delivered_at"] is None
+    # A receipt only confirms this platform's own worker-recorded send
+    # attempt (ResponseDispatchSender) -- it is not a separate way to move a
+    # dispatch the worker has never actually sent.
+    provider = LocalMessagingProvider()
+    sender = ResponseDispatchSender(m13["repository"], provider, max_attempts=1)
+    worker_result = sender.run_once("uat004-worker-1")
+    assert worker_result.processed == 1
+    worker_sent = service.get_service_response(agent, sent["id"]).data
+    assert worker_sent["state"] == "accepted"
+    attempt = next(
+        a for (tenant, _), a in m13["repository"].snapshot().response_attempts.items()
+        if tenant == TENANT and a.response_id == sent["id"]
+    )
     accepted_event_id = str(uuid4())
     accepted = receive_receipt(m13, messaging_adapter, {
-        "event_id": accepted_event_id, "response_id": sent["id"], "provider_message_ref": "ref-001",
-        "provider_status": "accepted", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+        "event_id": accepted_event_id, "response_id": sent["id"], "provider_message_ref": attempt.provider_request_id,
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="uat004-receipt-0001").data
     assert accepted["status"] == "accepted"
     mid_state = service.get_service_response(agent, sent["id"]).data
-    assert mid_state["state"] == "accepted" and mid_state["sent_at"] is None
+    assert mid_state["state"] == "delivered" and mid_state["sent_at"] is None
     duplicate = receive_receipt(m13, messaging_adapter, {
-        "event_id": accepted_event_id, "response_id": sent["id"], "provider_message_ref": "ref-001",
-        "provider_status": "accepted", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+        "event_id": accepted_event_id, "response_id": sent["id"], "provider_message_ref": attempt.provider_request_id,
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="uat004-receipt-dup-0001").data
     assert duplicate["status"] == "duplicate"
     unknown = receive_receipt(m13, messaging_adapter, {
@@ -218,10 +232,11 @@ def test_uat_m13_010_resolution_requires_evidence_and_keeps_delivery_status_sepa
     case = create_case(service, agent, "uat010-create-0001").data
     with pytest.raises(ValidationError):
         service.resolve_service_case(agent, case["id"], {"resolution_code": "fixed"}, expected_version=case["version"], idempotency_key="uat010-resolve-missing-0001")
+    version = log_outbound_notice(m13, agent, case["id"], case["version"], "uat010")
     resolved = service.resolve_service_case(agent, case["id"], {
         "resolution_code": "billing_corrected", "resolution_summary": "已更正帳單金額並通知客戶",
         "customer_notice_evidence_id": NOTICE_EVIDENCE,
-    }, expected_version=case["version"], idempotency_key="uat010-resolve-0001").data
+    }, expected_version=version, idempotency_key="uat010-resolve-0001").data
     assert resolved["state"] == "resolved"
     snapshot = m13["repository"].snapshot()
     resolution = next(r for (tenant, _), r in snapshot.case_resolutions.items() if tenant == TENANT and r.case_id == case["id"])
@@ -231,10 +246,11 @@ def test_uat_m13_010_resolution_requires_evidence_and_keeps_delivery_status_sepa
 def test_uat_m13_011_reopen_preserves_original_resolution_history(m13, agent):
     service = m13["service"]
     case = create_case(service, agent, "uat011-create-0001").data
+    version = log_outbound_notice(m13, agent, case["id"], case["version"], "uat011")
     resolved = service.resolve_service_case(agent, case["id"], {
         "resolution_code": "closed_duplicate", "resolution_summary": "確認為重複案件",
         "customer_notice_evidence_id": NOTICE_EVIDENCE,
-    }, expected_version=case["version"], idempotency_key="uat011-resolve-0001").data
+    }, expected_version=version, idempotency_key="uat011-resolve-0001").data
     before_due = (resolved["first_response_due_at"], resolved["resolution_due_at"])
     reopened = service.reopen_service_case(agent, case["id"], {
         "reason_code": "customer_reported_unresolved", "evidence_asset_ids": [REOPEN_EVIDENCE],
@@ -255,10 +271,11 @@ def test_uat_m13_012_case_owner_change_does_not_move_maintenance_ownership(m13, 
     }, expected_version=case["version"], idempotency_key="uat012-assign-0001").data
     assert assigned["assignee_id"] == AGENT_TWO
     assert assigned["maintenance_owner_id"] is None
+    version = log_outbound_notice(m13, agent, case["id"], assigned["version"], "uat012")
     resolved = service.resolve_service_case(agent, case["id"], {
         "resolution_code": "self_service_renewal", "resolution_summary": "客戶自助完成續約",
         "customer_notice_evidence_id": NOTICE_EVIDENCE,
-    }, expected_version=assigned["version"], idempotency_key="uat012-resolve-0001").data
+    }, expected_version=version, idempotency_key="uat012-resolve-0001").data
     assert resolved["maintenance_owner_id"] is None
     salesperson_id = str(uuid4())
     payload = {

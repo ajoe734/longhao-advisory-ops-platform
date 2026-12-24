@@ -15,13 +15,13 @@ from modules.legendflow_delivery.domain import (
     ConflictError,
     DependencyUnavailableError,
     EntitlementProjection,
-    InboxReceipt,
     ValidationError,
     canonical_hash,
     new_id,
+    require_uuid,
     utc_now,
 )
-from modules.legendflow_delivery.repository import InMemoryRepository, StoreState
+from modules.legendflow_delivery.repository import Repository, Scope, StoredInboxReceipt, StoreState
 from modules.legendflow_delivery.service import LegendflowDeliveryService
 
 
@@ -71,47 +71,44 @@ class ConsumeResult:
 class M09EventConsumer:
     """Inbox-deduplicated consumer for the nine events M09 subscribes to.
 
-    ``publication.created`` is the only event that triggers a cross-module
-    business dispatch (``service.dispatch_publication``); it runs outside the
-    inbox-write transaction so a provider/port outage leaves the event
-    un-acknowledged for safe redelivery instead of silently losing the fan-out.
-    Every other event's dedup check, projection update, inbox receipt and
-    audit row commit together in a single repository transaction so a crash
-    (or a concurrent redelivery) can never apply the projection without also
-    recording the inbox receipt, or vice versa.
+    Resolve publication inputs outside storage. Recheck deduplication under
+    the write lock and commit fan-out, projections, inbox and audit together.
     """
 
-    def __init__(self, repository: InMemoryRepository, service: LegendflowDeliveryService) -> None:
+    def __init__(self, repository: Repository, service: LegendflowDeliveryService, *, tenant_id: str | None = None) -> None:
+        if service.repository is not repository:
+            raise ValueError("M09 consumer and service must share a repository")
+        if tenant_id is None and repository.is_fake is not True:
+            raise RuntimeError("M09 requires a trusted subscription tenant")
+        self.tenant_id = require_uuid(tenant_id, "tenant_id") if tenant_id is not None else None
         self.repository = repository
         self.service = service
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
         tenant_id = envelope["tenant_id"]
+        if self.tenant_id is not None and tenant_id != self.tenant_id:
+            raise ValidationError("event is outside the subscribed tenant", code="event_scope_mismatch")
         event_id = envelope["event_id"]
         event_type = envelope["event_type"]
         key = (tenant_id, "M09", envelope["producer"], event_id)
+        scope = Scope(tenant_id, area="consumer")
 
+        dispatch = None
         if event_type == "publication.created":
-            decision, info = self.repository.read(lambda state: self._decide(state, envelope, key))
+            decision, info = self.repository.read(lambda state: self._decide(state, envelope, key), scope=scope)
             if decision == "duplicate":
                 return ConsumeResult("duplicate", info or "")
-            if decision == "sequence_gap":
-                self.repository.atomic(lambda state: state.inbox.__setitem__(key, self._receipt(envelope, "retry", "sequence_gap", None)))
-                return ConsumeResult("retry", "sequence_gap")
-            if decision == "stale":
-                self.repository.atomic(lambda state: self._finalize(state, envelope, key, "stale_sequence_ignored"))
-                return ConsumeResult("applied", "stale_sequence_ignored")
-            try:
-                summary = self.service.dispatch_publication(
-                    tenant_id, envelope["payload"]["publication_id"],
-                    correlation_id=envelope["correlation_id"], causation_id=event_id,
-                )
-            except DependencyUnavailableError:
-                return ConsumeResult("retry", "publication_dependency_unavailable")
-            result_code = f"dispatched:created={summary.created},suppressed={summary.suppressed},skipped={summary.skipped_existing}"
-            self.repository.atomic(lambda state: self._finalize(state, envelope, key, result_code))
-            return ConsumeResult("applied", result_code)
+            if decision == "proceed":
+                payload = envelope["payload"]
+                try:
+                    dispatch = self.service.prepare_dispatch(
+                        tenant_id, payload["publication_id"], correlation_id=envelope["correlation_id"],
+                        causation_id=event_id, report_version_id=payload["report_version_id"],
+                        signature_id=payload["signature_id"],
+                    )
+                except DependencyUnavailableError:
+                    return ConsumeResult("retry", "publication_dependency_unavailable")
 
         def transaction(state: StoreState) -> ConsumeResult:
             decision, info = self._decide(state, envelope, key)
@@ -123,16 +120,28 @@ class M09EventConsumer:
             if decision == "stale":
                 self._finalize(state, envelope, key, "stale_sequence_ignored")
                 return ConsumeResult("applied", "stale_sequence_ignored")
-            result_code = self._apply(state, envelope)
+            if event_type == "publication.created":
+                if dispatch is None:  # concurrent gap resolution, fetch ports on redelivery
+                    return ConsumeResult("retry", "publication_dependency_unavailable")
+                summary = dispatch(state)
+                result_code = f"dispatched:created={summary.created},suppressed={summary.suppressed},skipped={summary.skipped_existing}"
+            else:
+                result_code = self._apply(state, envelope)
             self._finalize(state, envelope, key, result_code)
             return ConsumeResult("applied", result_code)
 
-        return self.repository.atomic(transaction)
+        return self.repository.atomic(transaction, scope=scope)
 
     def _decide(self, state: StoreState, envelope: dict[str, Any], key: tuple[str, str, str, str]) -> tuple[str, str | None]:
         existing = state.inbox.get(key)
         if existing:
-            if existing.payload_sha256 != envelope["payload_sha256"]:
+            if (existing.payload_sha256 != envelope["payload_sha256"]
+                    or existing.aggregate_type != envelope["aggregate_type"]
+                    or existing.aggregate_id != envelope["aggregate_id"]
+                    or existing.event_type != envelope["event_type"]
+                    or existing.schema_version != envelope["schema_version"]
+                    or existing.sequence_no != envelope["sequence_no"]
+                    or existing.aggregate_version != envelope["aggregate_version"]):
                 raise ConflictError("event_id was replayed with a different payload", code="inbox_payload_mismatch")
             if existing.status != "retry":
                 return "duplicate", existing.result_code
@@ -142,6 +151,7 @@ class M09EventConsumer:
                 receipt.sequence_no for receipt in state.inbox.values()
                 if receipt.tenant_id == tenant_id
                 and receipt.producer == envelope["producer"]
+                and receipt.aggregate_type == envelope["aggregate_type"]
                 and receipt.aggregate_id == envelope["aggregate_id"]
                 and receipt.status == "applied"
             ),
@@ -270,9 +280,11 @@ class M09EventConsumer:
             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
 
     @staticmethod
-    def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> InboxReceipt:
-        return InboxReceipt(
+    def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> StoredInboxReceipt:
+        return StoredInboxReceipt(
             tenant_id=envelope["tenant_id"], consumer="M09", producer=envelope["producer"], event_id=envelope["event_id"],
+            aggregate_type=envelope["aggregate_type"], aggregate_version=envelope["aggregate_version"],
+            schema_version=envelope["schema_version"],
             event_type=envelope["event_type"], payload_sha256=envelope["payload_sha256"], aggregate_id=envelope["aggregate_id"],
             sequence_no=envelope["sequence_no"], status=status, result_code=code, applied_at=applied_at,
         )

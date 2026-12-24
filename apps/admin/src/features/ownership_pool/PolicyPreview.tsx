@@ -1,24 +1,65 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { CompanyPoolPolicyVersion, PoolEvaluationResult, ViewState } from "./types";
+
+function taipeiTimestamp(value: string): string | null {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.0{1,3})?)?$/.exec(value);
+  if (!match || value.startsWith("0000-")) return null;
+  const wallTime = `${match[1]}:${match[2] ?? "00"}`;
+  // Round-trip the calendar fields in UTC to reject rollover without using the browser zone.
+  const check = new Date(wallTime + "Z");
+  if (!Number.isFinite(check.getTime()) || check.toISOString() !== wallTime + ".000Z") return null;
+  return wallTime + "+08:00";
+}
 
 export function PolicyPreview({ policyState, state, onPreview }: {
   policyState: ViewState<CompanyPoolPolicyVersion>;
   state: ViewState<PoolEvaluationResult>;
-  onPreview: (policyVersion: string, asOf: string) => void;
+  onPreview: (policyVersion: string, asOf: string) => void | Promise<void>;
 }) {
   const [asOf, setAsOf] = useState("");
+  const [pending, setPending] = useState<{ policyVersion: string; timestamp: string } | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const inFlight = useRef(false);
+  useEffect(() => () => { inFlight.current = false; }, []);
+
   const policy = policyState.kind === "ready" || policyState.kind === "stale" || policyState.kind === "conflict" ? policyState.value : null;
-  const submit = (event: React.FormEvent) => { event.preventDefault(); if (policy) onPreview(policy.policy_version, asOf); };
+  const timestamp = taipeiTimestamp(asOf);
+  const submitted = policy && pending;
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    // A second submit can arrive before React commits the disabled controls.
+    if (inFlight.current || !policy || !timestamp) return;
+    inFlight.current = true;
+    const request = { policyVersion: policy.policy_version, timestamp };
+    setPending(request);
+    setUnconfirmed(false);
+    try {
+      const completion = onPreview(request.policyVersion, request.timestamp);
+      if (completion && typeof completion.then === "function") await completion;
+    } catch {
+      if (inFlight.current) setUnconfirmed(true);
+    } finally {
+      if (inFlight.current) {
+        inFlight.current = false;
+        setPending(null);
+      }
+    }
+  };
   return <section className="m11-panel" aria-labelledby="policy-preview-title">
     <h1 id="policy-preview-title">政策預演</h1>
     <PolicyState state={policyState} />
     <p id="policy-preview-help">依目前已核准的政策讀取服務中斷規則；預演不會實際回收客戶。</p>
-    <form onSubmit={submit} aria-describedby="policy-preview-help">
-      <label>政策版本<input value={policy?.policy_version ?? ""} readOnly aria-readonly="true" /></label>
-      <label>評估時間<input type="datetime-local" value={asOf} onChange={event => setAsOf(event.target.value)} required /></label>
-      <button type="submit" disabled={!policy || !asOf}>預演（dry_run）</button>
+    <form onSubmit={submit} aria-describedby="policy-preview-help" aria-busy={!!pending}>
+      <label>政策版本<input value={submitted?.policyVersion ?? policy?.policy_version ?? ""} readOnly aria-readonly="true" /></label>
+      <label>評估時間（台北時間 UTC+08:00）
+        <input type="datetime-local" step="1" value={asOf} disabled={!!pending}
+          onChange={event => { if (!inFlight.current) setAsOf(event.target.value); }} required />
+      </label>
+      <button type="submit" disabled={!!pending || !policy || !timestamp}>預演（dry_run）</button>
     </form>
-    <Result state={state} />
+    {pending ? <p role="status">政策預演中…{submitted && `送出版本 ${submitted.policyVersion}，評估時間 ${submitted.timestamp}`}</p>
+      : unconfirmed ? <p role="alert">無法確認預演結果，請核對政策版本與評估時間後再試。</p>
+      : <Result state={state} policyVersion={policy?.policy_version} />}
   </section>;
 }
 
@@ -36,17 +77,22 @@ function PolicyState({ state }: { state: ViewState<CompanyPoolPolicyVersion> }) 
   </dl>;
 }
 
-function Result({ state }: { state: ViewState<PoolEvaluationResult> }) {
+function Result({ state, policyVersion }: { state: ViewState<PoolEvaluationResult>; policyVersion: string | undefined }) {
   if (state.kind === "loading") return <p role="status">評估中…</p>;
   if (state.kind === "denied") return <p role="alert">沒有權限執行政策預演。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
   if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）{state.problem.code === "policy_not_approved" && "：政策尚未核准，無法正式執行，只能預演。"}</p>;
   if (state.kind === "empty") return <p>{state.message}</p>;
   if (state.kind === "processing") return <p role="status">處理中，收據：{state.receiptId}</p>;
   const result = state.value;
+  if (!policyVersion) return <p role="status">目前無法讀取政策，已隱藏預演結果。</p>;
+  if (result.policy_version !== policyVersion) {
+    return <p role="status">預演結果與目前政策版本不符，請核對版本後重新預演。</p>;
+  }
   return <>
     {state.kind === "stale" && <div role="status" className="m11-banner-stale"><p>{state.message}</p></div>}
     {state.kind === "conflict" && <div role="alert"><p>{state.message}</p></div>}
     <dl>
+      <dt>預演政策版本</dt><dd>{result.policy_version}</dd>
       <dt>規則狀態</dt><dd>{result.rule_status === "approved" ? "已核准" : "待核定（僅供預演）"}</dd>
       <dt>評估人數</dt><dd>{result.evaluated_count}</dd>
       <dt>符合候選</dt><dd>{result.eligible_count}</dd>

@@ -449,6 +449,32 @@ class InboxReceipt:
     applied_at: datetime | None
 
 
+@dataclass(frozen=True)
+class ClaimEvidence:
+    """Original inputs, independent of the canonical POST replay fingerprint."""
+
+    pool_entry_id: str
+    expected_version: int | None
+    raw_body: bytes | None = field(repr=False)
+
+    def parsed_body(self) -> dict[str, Any] | None:
+        """Only an unambiguous UTF-8 object can identify the executed command."""
+        if not isinstance(self.raw_body, bytes):
+            return None
+
+        def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("duplicate field")
+            return result
+
+        try:
+            value = json.loads(self.raw_body.decode("utf-8"), object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError):
+            return None
+        return value if isinstance(value, dict) else None
+
+
 @dataclass
 class IdempotencyReceipt:
     tenant_id: str
@@ -461,6 +487,7 @@ class IdempotencyReceipt:
     error: DomainError | None
     completed_at: datetime
     aggregate_version: int | None = None
+    claim_evidence: ClaimEvidence | None = None
 
 
 @dataclass

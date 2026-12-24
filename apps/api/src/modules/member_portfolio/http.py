@@ -13,7 +13,7 @@ from longhao_platform.types import Command, PlatformError, Request as PlatformRe
 
 from .service import AGGREGATE, BIND_SOURCE, REPORT_ADOPTION, SET_AUTHORIZATION, MemberPortfolioService
 
-VERSION_TAG = re.compile(r'"([1-9][0-9]{0,14})"')
+VERSION_TAG = re.compile(rb'"([1-9][0-9]{0,14})"')
 PURPOSES = Literal["member_portfolio_analysis", "member_execution_reporting"]
 
 
@@ -53,10 +53,10 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
     async def command_for(request: Request, operation: str, contract_id: str, schema: type[CommandBody], **context):
         principal = principal_for(request)
         contract = require_uuid(contract_id, "contract_id")
-        tag = request.headers.get("If-Match")
-        if tag is None:
+        tags = [value for name, value in request.headers.raw if name.lower() == b"if-match"]
+        if not tags:
             raise PlatformError(428, "PRECONDITION_REQUIRED")
-        match = VERSION_TAG.fullmatch(tag)
+        match = VERSION_TAG.fullmatch(tags[0]) if len(tags) == 1 else None
         if match is None:
             raise PlatformError(422, "ETAG_INVALID")
         try:
@@ -109,6 +109,15 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
     async def report_adoption(request: Request, contract_id: str, decision_id: str):
         return await command_for(
             request, REPORT_ADOPTION, contract_id, AdoptionRequest, decision_id=str(require_uuid(decision_id, "decision_id")),
+        )
+
+    @router.get("/{contract_id}/decisions/{decision_id}/execution-outcome", operation_id="get_member_portfolio_execution_outcome")
+    def get_execution_outcome(request: Request, contract_id: str, decision_id: str):
+        # The service purpose is never taken from the request; a screen-level
+        # client has no way to escalate this read to "internal_business_analysis".
+        principal = principal_for(request)
+        return service.execution_outcome_view(
+            principal, require_uuid(contract_id, "contract_id"), require_uuid(decision_id, "decision_id"),
         )
 
     return router

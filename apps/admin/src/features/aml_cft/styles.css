@@ -19,3 +19,61 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .m04-timeline { display: grid; gap: .75rem; padding-inline-start: 1.75rem; }
 .m04-timeline small { overflow-wrap: anywhere; }
 .m04-evidence-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.m04-evidence-selection {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3);
+}
+.m04-evidence-selection .m04-evidence-candidate {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-1) var(--space-2);
+}
+.m04-evidence-candidate small { grid-column: 2; overflow-wrap: anywhere; }
+.m04-evidence-selection-empty {
+  border: 2px dashed var(--danger);
+  background: var(--danger-bg);
+  padding: var(--space-2) var(--space-3);
+}
+
+.m04-filing, .m04-filing .m04-stack {
+  min-width: 0;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.m04-filing :is(p, h3, .panel) { margin: 0; }
+.m04-filing .m04-buttons { gap: var(--space-2); }
+.m04-filing-layout {
+  display: grid;
+  align-items: start;
+  gap: var(--space-4);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 3fr) minmax(0, 1fr);
+}
+.m04-filing :is(button, textarea) {
+  min-height: var(--control-height);
+  max-width: 100%;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: var(--space-1) var(--space-3);
+}
+.m04-filing :is(button, summary) { cursor: pointer; }
+.m04-filing button[aria-pressed="true"] { color: var(--primary); background: var(--primary-bg); border-color: var(--primary); }
+.m04-filing button.primary { color: var(--on-primary); background: var(--primary); border-color: var(--primary); }
+.m04-filing button:disabled { cursor: not-allowed; color: var(--text-secondary); background: var(--neutral-bg); border-color: var(--border); }
+.m04-filing textarea { width: 100%; display: block; margin-top: var(--space-1); }
+.m04-filing summary { color: var(--primary); padding-block: var(--space-2); }
+.m04-filing .m04-evidence-preview { background: var(--bg); padding: var(--space-3); }
+@media (max-width: 1280px) {
+  .m04-filing-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); }
+  .m04-filing aside { grid-column: 1 / -1; }
+}
+@media (max-width: 768px) {
+  .m04-filing-layout { grid-template-columns: minmax(0, 1fr); }
+}

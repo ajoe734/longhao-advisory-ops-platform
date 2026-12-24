@@ -18,3 +18,12 @@ PYTHONPATH=apps/api/src:. python -m pytest -q qa/test_ux_v4_people.py
 | --- | --- | --- |
 | F1 基線簽署角色可略過資格、訓練與定期複核 | 要求已核准且仍有效的三項紀錄，核對指定憑證、用途、資料分類與資源；實際送簽及驗證回呼均重查 | `test_m07_baseline_role_needs_all_three_approved_people_records`、`test_eligibility_expires_between_real_signature_request_and_callback`、租戶拒絕測試 |
 | F2 人員異動、稽核與冪等只存在記憶體 | 租戶投影、不可改命令證據／outbox、冪等回執同一 SQLite 交易提交；另附正式 PostgreSQL/RLS 提案 | `test_people_full_runtime_restart_preserves_approval_work_and_immutable_receipts` |
+
+## 儲存組裝界線（UX5-PEOPLE-DEV-11）
+
+本節記錄接回 [UX5-PEOPLE](../../../../../project/ux-v5-workpackets/UX5-PEOPLE.md) 的正式宿主儲存選擇規則；儲存契約、交易鎖定與待核定保留政策仍以 DEV-10 的[人員儲存契約](../../../../../database/proposals/ux-v5/people/people-persistence-contract.md)為準。
+
+- 透過 `PlatformRuntime.bootstrap(PeopleConfig(..., people_storage=PeoplePostgresConfig(dsn)))` 注入可信宿主設定後，`build_people` 只建立 `PostgresPeopleRepository`（`service.py` 透過 `PeopleRepository` 介面共用）。`PeoplePostgresConfig.dsn` 與 `PeopleConfig.people_storage` 均設 `repr=False`，避免連線字串出現在 `repr` 或日誌。
+- 一旦注入 `PeopleConfig`，`build_people` 不會讀取 `LONGHAO_SYNTHETIC_PEOPLE_DB`，不建立或讀寫 SQLite 檔案，也不做雙讀、雙寫或失敗後退回 SQLite。設定型別錯誤、空值、純空白或含 NUL 字元時直接回 `500 PEOPLE_PERSISTENCE_INVALID`；PostgreSQL 連線、角色、RLS 或結構檢查失敗時由 repository 回 `503 PEOPLE_PERSISTENCE_UNAVAILABLE`（`retryable=True`，不附驅動訊息）。
+- `PeopleConfig.synthetic_providers` 預設為 `False`。`environment == "production"` 或未啟用 `synthetic_providers` 時，`build_people` 維持回傳 `None`（HTTP `503 PEOPLE_POLICY_NOT_CONFIGURED`），不開啟 PostgreSQL 或 SQLite。正式 IdP、證據登錄、研究投影、正式 migration 與公司授權制度仍待核定與接線。
+- 未設定 `PeopleConfig` 的一般 `PlatformConfig`（且 `synthetic_providers=True`、非 production）僅保留 `SQLitePeopleRepository`（及 `LONGHAO_SYNTHETIC_PEOPLE_DB`）供既有合成測試與 `scripts/recovery_drill.py` 使用，不另加轉接層。

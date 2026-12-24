@@ -16,6 +16,29 @@ def test_real_selection():
     assert "UX5-OPS" in rows["E2E-07"]["owners"]
 
 
+@pytest.mark.parametrize("screen,owner,command,unmapped", [
+    ("S21.2", "UX5-OPS", "recovery", ["UC-21-C", "UC-21-F", "UC-21-G", "S21.3", "E2E-07"]),
+    ("S15.1", "UX5-LEDGER", "reconciliation", ["UC-15-A", "S15.3", "E2E-03"]),
+    ("S15.2", "UX5-LEDGER", "revenue", ["UC-15-B", "UC-15-F", "S15.3", "E2E-03"]),
+    ("S16.2", "UX5-REFUND", "refund", ["UC-16-C", "S16.1", "S16.3", "E2E-05", "E2E-07"]),
+    ("S00.2", "UX5-PROFILE", "profile", ["UC-01-A", "S01.1", "S01.2"]),
+    ("S18.3", "UX5-COMPLIANCE", "compliance", ["UC-18-C", "S18.1", "S18.2"]),
+    ("S17.3", "UX5-AML", "aml", ["UC-17-A", "S17.1", "S17.2"]),
+    ("S07.1", "UX5-RESEARCH", "research", ["UC-07-A", "UC-07-B", "UC-07-C", "UC-07-D", "S07.2", "E2E-02"]),
+])
+def test_probe_requires_same_revision_and_never_selects_the_flow(screen, owner, command, unmapped):
+    rows = receipt.ledger(receipt.sources())
+    selected = receipt.select(rows, [screen])
+    context = dict(product_sha="a" * 40, tool_sha="b" * 40, negative=False, selected=selected)
+    with pytest.raises(ValueError, match="same revision"):
+        receipt.validate_selection(context, selected)
+    assert rows[screen]["owner"] == owner
+    assert selected == [screen]
+    probe, = receipt.probes(selected)
+    assert probe.test_id == f"{command}.mjs::{command}" and probe.world
+    assert not receipt.probes(receipt.select(rows, unmapped))
+
+
 @pytest.mark.parametrize("requested", [
     [], ["UC-01-A", "UX5-UC-01-A-N01"], ["UX5-UC-01-A-E99"], ["S00.1", "S00.1"], ["E2E-08"],
 ])
@@ -39,7 +62,7 @@ def test_ledger_drift():
         receipt.decode('{"result":"FAIL","result":"PASS"}')
 
 
-def png(width):
+def png(width, shade=0):
     """Generate a blank PNG in memory for file integrity tests, never retained as UAT evidence."""
     import struct
     import zlib
@@ -48,7 +71,7 @@ def png(width):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
     header = struct.pack(">IIBBBBB", width, 900, 8, 0, 0, 0, 0)
-    pixels = zlib.compress(bytes((1 + width) * 900))
+    pixels = zlib.compress((b"\0" + bytes([shade]) * width) * 900)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
 
 
@@ -68,9 +91,9 @@ def sample(folder, *, negative=False, channel="chrome"):
     edge = channel == "msedge"
     ids = [f"support:{UUID(int=i)}" for i in range(12)]
     snapshot = dict(ids=ids, relayed_events=18, outbox=3)
-    trace = dict(binding=binding, entry=receipt.ENTRY, platform="win32" if edge else "linux",
+    trace = dict(binding=binding, entry=receipt.PROBES["S00.1"].entry, platform="win32" if edge else "linux",
                  os_version="test", headed=edge, checks=[], result="PASS")
-    commands = dict.fromkeys(receipt.COMMANDS, 0)
+    commands = dict.fromkeys((*receipt.SETUP, "browser"), 0)
     for width in receipt.WIDTHS:
         image = png(width)
         (folder / f"work-{width}.png").write_bytes(image)
@@ -183,6 +206,41 @@ def test_reject_invalid_observation_before_credit(tmp_path, fault):
 
 def test_all_unmapped_block_even_if_probe_passes(tmp_path):
     binding, rows, commands = sample(tmp_path)
-    report = receipt.report(tmp_path, binding, rows, list(rows), commands)
-    assert report["totals"] == {"PASS": 1, "FAIL": 0, "BLOCKED": 354, "NOT_RUN": 0}
+    unmapped = rows.keys() - receipt.PROBES.keys()
+    selected = [receipt.SCREEN, *sorted(unmapped)]
+    report = receipt.report(tmp_path, binding, rows, selected, commands)
+    assert report["totals"] == {"PASS": 1, "FAIL": 0, "BLOCKED": len(unmapped),
+                                "NOT_RUN": len(receipt.PROBES) - 1}
     assert report["exit_code"] == 2 and report["result"] == "BLOCKED"
+
+
+def test_registry_and_negative_mode(monkeypatch):
+    import sys
+
+    rows = receipt.ledger(receipt.sources())
+    assert rows["S02.1"]["owner"] == "UX5-CATALOG"
+    assert rows["S03.1"]["owner"] == "UX5-MATCH"
+    assert rows["S08.1"]["owner"] == "UX5-DELIVERY"
+    assert rows["S09.1"]["owner"] == "UX5-MEMBER"
+    assert rows["S14.2"]["owner"] == "UX5-SERVICE"
+    assert rows["S19.1"]["owner"] == "UX5-PEOPLE"
+    assert rows["S20.1"]["owner"] == "UX5-AUDIT"
+    assert rows["S21.4"]["owner"] == "UX5-KPI"
+    active = receipt.probes(list(rows))
+    assert len({p.command for p in active}) == len(active) == len(receipt.PROBES)
+    for key, probe in receipt.PROBES.items():
+        assert probe.test_id == f"{probe.command}.mjs::{probe.command if key != receipt.SCREEN else 'workbench'}"
+        assert (receipt.HERE / probe.script).is_file()
+    assert receipt.probes(["S19.1"])[0].test_id == "people.mjs::people"
+    assert receipt.probes(["S08.1"])[0].test_id == "delivery.mjs::delivery"
+    unmapped = ["S08.2", "UC-08-A", "UC-08-B", "UC-08-C", "UC-08-D", "E2E-02", "E2E-07",
+                "S19.2", "S19.3", "UC-19-A", "S14.1", "S14.3", "UC-14-A", "S02.2", "UC-02-A", "S09.2", "UC-09-A", "S03.2", "UC-03-A",
+                "UX5-UC-20-A-N01", "S20.2", "UC-21-H"]
+    assert receipt.probes(receipt.select(rows, unmapped)) == []
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    args = ["run.py", "unused", "--product-sha", head, "--tool-sha", head, "--run-id", "negative"]
+    for key in receipt.PROBES.keys() - {receipt.SCREEN}:
+        for extra in ([], ["--case", "S00.1"]):
+            monkeypatch.setattr(sys, "argv", [*args, "--negative", "--case", key, *extra])
+            with pytest.raises(ValueError, match="negative requires S00.1 alone"):
+                receipt.arguments()

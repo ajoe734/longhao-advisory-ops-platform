@@ -1,0 +1,721 @@
+"""UX5-MEMBER-DEV-9: MemberPortfolioService over PostgreSQL, in a disposable Unix socket cluster.
+
+Formal migrations, the ux-v4 proposal and this card's SQL are applied as shipped. Identities,
+eligibility, sources, decisions and the audit chain port are synthetic. No environment DSN is read.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import multiprocessing
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Barrier
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import psycopg
+from fastapi.testclient import TestClient
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+import pytest
+
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.bus import CommandBus
+from longhao_platform.contracts import EventCatalog, PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.store import InMemoryAtomicStore, _sha256
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID as TENANT
+from longhao_platform.types import Command, HandlerResult, PlatformError
+from modules.member_portfolio.http import create_router
+from modules.member_portfolio.ports import MemberDecisionReference, MemberService, MemberSourceSnapshot
+from modules.member_portfolio.postgres_repository import PostgresConfig, PostgresRepository
+from modules.member_portfolio.service import (
+    AGGREGATE, ANALYSIS, BIND_SOURCE, POLICY_SHA256, POLICY_VERSION, REPORT_ADOPTION, REPORTING,
+    SET_AUTHORIZATION, MemberPortfolioService, portfolio_ref,
+)
+from modules.member_portfolio.synthetic import SyntheticMemberInputs
+from qa.test_ux_v4_member_portfolio import ApprovedMemberPortfolioAuthority
+
+DB = Path(__file__).resolve().parents[3] / "database"
+CATALOG = EventCatalog.load(DB.parent / "events/registry.json")
+VALID_UNTIL = datetime.now(timezone.utc) + timedelta(days=1)
+UNAVAILABLE = "MEMBER_PORTFOLIO_PERSISTENCE_UNAVAILABLE"
+OTHER = UUID("10000000-0000-0000-0000-000000000002")
+CONTRACT = UUID("70000000-0000-0000-0000-000000000001")
+SECOND = UUID("70000000-0000-0000-0000-000000000002")
+CUSTOMERS = {"member-a": UUID("71000000-0000-0000-0000-000000000001"),
+             "member-b": UUID("71000000-0000-0000-0000-000000000002")}
+CONTRACTS = {CONTRACT: CUSTOMERS["member-a"], SECOND: CUSTOMERS["member-b"]}
+MEMBER, MEMBER_B, SUPERVISOR, ADVISOR = (
+    PERSONAS_BY_KEY[key].principal()
+    for key in ("member-a", "member-b", "member-portfolio-supervisor", "member-portfolio-advisor")
+)
+TABLES = ("contract.member_portfolio_workspace", "contract.member_portfolio_authorization",
+          "contract.member_portfolio_source_revision", "contract.member_portfolio_adoption_report",
+          "core.audit_event", "core.outbox", "core.idempotency_record")
+HISTORIES = TABLES[1:4]
+
+
+# -- synthetic ports and composition -------------------------------------------
+
+
+class Eligibility:
+    """Fixed M01/M02 facts. Everything the store must remember is absent from here."""
+
+    def contracts(self, tenant_id):
+        return tuple(self.contract(tenant_id, uid) for uid in CONTRACTS)
+
+    def contract(self, tenant_id, contract_id):
+        if contract_id not in CONTRACTS:
+            return None
+        return MemberService(contract_id, CONTRACTS[contract_id], UUID(int=contract_id.int + 9), 1,
+                             datetime.now(timezone.utc) + timedelta(days=30))
+
+    def owned_contract_ids(self, tenant_id, customer_id):
+        return tuple(uid for uid, owner in CONTRACTS.items() if owner == customer_id)
+
+    def profile_version(self, tenant_id, customer_id):
+        return 3
+
+    def customer_for(self, tenant_id, member_id):
+        return {MEMBER.actor_id: CUSTOMERS["member-a"], MEMBER_B.actor_id: CUSTOMERS["member-b"]}.get(member_id)
+
+    def advisor_is_authorized(self, tenant_id, actor_id):
+        return actor_id == ADVISOR.actor_id
+
+
+class SyntheticChain:
+    """Test double: M02 cannot SELECT core.audit_event, so the platform owns the chain head."""
+
+    @staticmethod
+    def lock_prior_hash(db, tenant):
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (str(tenant),))
+        return db.execute("SELECT core.member_fixture_prior() AS prior").fetchone()["prior"]
+
+
+def source(number, *, tenant=TENANT, customer="member-a"):
+    at = datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(hours=number)
+    return MemberSourceSnapshot(
+        UUID(int=number, version=4), tenant, CUSTOMERS[customer], 3, "synthetic-agent", f"synthetic-holdings-{number}",
+        "authorized_member_snapshot", at, at, VALID_UNTIL,
+        sha256(str(number).encode()).hexdigest(), "synthetic-conditions",
+    )
+
+
+def compose(store, inputs=None):
+    """The wiring a formal host would use: one store behind both the service and its bus."""
+    inputs = inputs or SyntheticMemberInputs()
+    return MemberPortfolioService(SimpleNamespace(store=store, commands=CommandBus(store)), Eligibility(), inputs)
+
+
+def repository(dsn):
+    return PostgresRepository(CATALOG, PostgresConfig(dsn, SyntheticChain()))
+
+
+def restart(dsn, inputs=None):
+    return compose(repository(dsn), inputs)
+
+
+def grant(version, scopes=(ANALYSIS, REPORTING), key=None, contract=CONTRACT):
+    return Command(SET_AUTHORIZATION, AGGREGATE, contract, version, key or f"grant-{uuid4()}", {
+        "scopes": list(scopes), "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256})
+
+
+def bind(service, version, row, key=None, contract=CONTRACT):
+    service.inputs.register_source(row)
+    return Command(BIND_SOURCE, AGGREGATE, contract, version, key or f"bind-{uuid4()}", {
+        "source_snapshot_id": str(row.id), "advisor_id": str(ADVISOR.actor_id)})
+
+
+def adopt(version, decision, key=None, **fields):
+    return Command(REPORT_ADOPTION, AGGREGATE, CONTRACT, version, key or f"adopt-{uuid4()}", {
+        "decision_id": str(decision.id), "adoption": "adopted", "executed_at": None, **fields})
+
+
+def publish(service):
+    row = service.lookup_binding(TENANT, portfolio_ref(TENANT, CONTRACT))
+    at = datetime.now(timezone.utc)
+    decision = MemberDecisionReference(
+        uuid4(), TENANT, row.member_portfolio_ref, row.customer_id, row.agent_ref, row.authorization_id,
+        row.profile_version, row.source_snapshot_id, at, "shared", uuid4(), uuid4(), at, row.customer_id)
+    service.inputs.register_decision(decision)
+    return decision
+
+
+def refused(status, code, call, *args, **kwargs):
+    with pytest.raises(PlatformError) as error:
+        call(*args, **kwargs)
+    assert (error.value.status, error.value.code) == (status, code)
+    return error.value
+
+
+# -- disposable cluster --------------------------------------------------------
+
+
+@contextmanager
+def _cluster():
+    # Same isolated modes as M01 test_ux5_postgres_repository, but a missing server is a failure.
+    with TemporaryDirectory(prefix="m02mp-") as root:
+        try:
+            import pgserver
+        except ImportError:
+            bins = [p.parent for p in Path("/usr/lib/postgresql").glob("*/bin/initdb")
+                    if int(p.parents[1].name) >= 16]
+            if not bins or os.geteuid() == 0:
+                pytest.fail("NOT RUN: requires an unprivileged user and PostgreSQL 16+ or pgserver")
+            pg = max(bins, key=lambda path: int(path.parent.name))
+            data = Path(root) / "data"
+            subprocess.run([pg / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8"], check=True)
+            ctl = [pg / "pg_ctl", "-D", data, "-w"]
+            subprocess.run([*ctl, "-o", f"-h '' -k {root}", "-l", str(data / "log"), "start"], check=True)
+            try:
+                yield make_conninfo(host=root, user="postgres", dbname="postgres")
+            finally:
+                subprocess.run([*ctl, "-m", "fast", "stop"], check=True)
+        else:
+            with pgserver.get_server(str(Path(root) / "data"), cleanup_mode="delete") as server:
+                yield server.get_uri()
+
+
+def _seed(db, tenant):
+    """Owner rows from M01/M02 that the four tables reference."""
+    def add(table, **values):
+        db.execute(sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
+            sql.Identifier(*table.split(".")), sql.SQL(",").join(map(sql.Identifier, values)),
+            sql.SQL(",").join(sql.Placeholder() for _ in values)), tuple(values.values()))
+
+    asset, package, policy = uuid4(), uuid4(), uuid4()
+    now = datetime.now(timezone.utc)
+    add("core.tenant", id=tenant, code=str(tenant))
+    for actor in (MEMBER, MEMBER_B, SUPERVISOR, ADVISOR):
+        add("core.actor", tenant_id=tenant, id=actor.actor_id, subject_ref=actor.subject, actor_type="human",
+            display_label="synthetic")
+    add("core.retention_policy", tenant_id=tenant, id=policy, policy_code="synthetic", policy_version=1,
+        trigger_event="fixture")
+    add("core.object_asset", tenant_id=tenant, id=asset, storage_key="fixture", object_version="1", sha256="a" * 64,
+        byte_length=1, media_type="text/plain", classification="personal", key_ref="fixture",
+        retention_policy_id=policy)
+    add("contract.package_version", tenant_id=tenant, id=package, package_code="synthetic", package_version=1,
+        asset_id=asset, package_sha256="a" * 64, effective_from=now, proposed_by=SUPERVISOR.actor_id,
+        acceptance_conditions="{}", approval_status="draft")
+    for contract, customer in CONTRACTS.items():
+        application, signature = uuid4(), uuid4()
+        add("customer.customer", tenant_id=tenant, id=customer, status="active")
+        add("customer.application", tenant_id=tenant, id=application, customer_id=customer, service_code="fixture",
+            package_version_id=package, service_selections='["fixture"]')
+        add("contract.customer_signature", tenant_id=tenant, id=signature, application_id=application,
+            package_version_id=package, customer_id=customer, content_sha256="a" * 64, signed_file_sha256="a" * 64,
+            signed_asset_id=asset, provider="fixture", provider_transaction_id=str(contract), assurance_level="aal2",
+            customer_signed_at=now, evidence_asset_id=asset)
+        add("contract.contract", tenant_id=tenant, id=contract, application_id=application, customer_id=customer,
+            customer_signature_id=signature, contract_number=str(contract), currency="TWD", terms_snapshot="{}")
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    with _cluster() as uri:
+        with psycopg.connect(uri, autocommit=True) as db:
+            assert db.info.server_version >= 160000
+            for path in (*sorted((DB / "migrations").glob("*.sql")),
+                         DB / "proposals/ux-v4/member_portfolio/001_member_portfolio.sql",
+                         DB / "proposals/ux-v5/member/portfolio-persistence.sql"):
+                db.execute(path.read_text())
+            for login, role in (("fixture_m02", "longhao_m02"), ("wrong_module", "longhao_m10")):
+                db.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE {}").format(
+                    sql.Identifier(login), sql.Identifier(role)))
+            db.execute("CREATE ROLE rls_bypass LOGIN NOSUPERUSER BYPASSRLS IN ROLE longhao_m02")
+            db.execute("""
+                CREATE FUNCTION core.member_fixture_prior() RETURNS text
+                LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+                    SELECT event_hash FROM core.audit_event WHERE tenant_id=core.current_tenant_id()
+                    ORDER BY created_at DESC LIMIT 1 $$
+            """)
+            for tenant in (TENANT, OTHER):
+                _seed(db, tenant)
+            template = db.info.dbname
+        yield uri, template
+
+
+@pytest.fixture
+def pg(cluster):
+    uri, template = cluster
+    name = "m02_" + uuid4().hex
+    with psycopg.connect(uri, dbname="template1", autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(name), sql.Identifier(template)))
+    with psycopg.connect(uri, dbname=name, autocommit=True, row_factory=dict_row) as db:
+        yield SimpleNamespace(db=db, dsn=make_conninfo(uri, user="fixture_m02", dbname=name))
+
+
+def counts(pg, tenant=TENANT):
+    return tuple(pg.db.execute(sql.SQL("SELECT count(*) AS n FROM {} WHERE tenant_id=%s").format(
+        sql.Identifier(*table.split("."))), (tenant,)).fetchone()["n"] for table in TABLES)
+
+
+def race(*calls):
+    barrier = Barrier(len(calls))
+
+    def run(call):
+        barrier.wait(timeout=10)
+        try:
+            return call()
+        except PlatformError as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        return list(pool.map(run, calls))
+
+
+# -- acceptance ----------------------------------------------------------------
+
+
+def test_replacing_the_in_memory_store_loses_the_workspace():
+    first = compose(InMemoryAtomicStore(CATALOG))
+    first.execute(MEMBER, grant(0))
+    first.execute(SUPERVISOR, bind(first, 1, source(1)))
+    assert first.lookup_binding(TENANT, portfolio_ref(TENANT, CONTRACT)) is not None
+    again = compose(InMemoryAtomicStore(CATALOG), first.inputs)
+    lost = again.detail(MEMBER, CONTRACT)
+    assert (lost["version"], lost["authorization_history"], lost["source_history"]) == (1, [], [])
+    assert again.lookup_binding(TENANT, portfolio_ref(TENANT, CONTRACT)) is None
+
+
+def _write_history(dsn):
+    """Runs in its own process: nothing but PostgreSQL survives it."""
+    service = restart(dsn)
+    service.execute(MEMBER, grant(0, (ANALYSIS,)))
+    service.execute(SUPERVISOR, bind(service, 1, source(1)))
+    service.execute(MEMBER, grant(2))
+    service.execute(SUPERVISOR, bind(service, 3, source(2)))
+
+
+def test_another_process_reads_back_every_history_and_the_current_source(pg):
+    writer = multiprocessing.get_context("spawn").Process(target=_write_history, args=(pg.dsn,))
+    writer.start()
+    writer.join(60)
+    if writer.is_alive():
+        writer.terminate()
+        writer.join()
+    assert writer.exitcode == 0
+
+    service = restart(pg.dsn)
+    detail = service.detail(MEMBER, CONTRACT)
+    assert (detail["version"], detail["status"]) == (5, "active")
+    first, second = detail["authorization_history"]
+    assert (first["version"], first["scopes"], second["version"], second["scopes"]) == (
+        1, [ANALYSIS], 2, [ANALYSIS, REPORTING])
+    assert first["analysis_grant_id"] == second["analysis_grant_id"] and first["id"] != second["id"]
+    assert [row["source_snapshot_id"] for row in detail["source_history"]] == [str(source(n).id) for n in (1, 2)]
+    assert detail["portfolio"] == detail["source_history"][-1]
+    assert service.lookup_binding(TENANT, portfolio_ref(TENANT, CONTRACT)).source_snapshot_id == source(2).id
+
+    decision = publish(service)
+    service.execute(MEMBER, adopt(4, decision, executed_at=decision.published_at.isoformat()))
+    service.execute(MEMBER, adopt(5, decision, adoption="not_adopted"))
+    before = service.detail(MEMBER, CONTRACT)
+    evidence, plain = before["adoption_reports"]
+    assert evidence["execution_evidence"]["source"] == "member_self_report" and plain["execution_evidence"] is None
+    assert evidence["authorization_id"] == second["id"] and evidence["authorization_version"] == 2
+    after = restart(pg.dsn, service.inputs).detail(MEMBER, CONTRACT)
+    assert after["adoption_reports"] == before["adoption_reports"] and after["decisions"] == before["decisions"]
+    assert {**after, "entitlement_valid_until": None} == {**before, "entitlement_valid_until": None}
+    assert counts(pg) == (1, 2, 2, 2, 6, 6, 6)
+
+
+def _masked(value):
+    """Random ids and clocks differ between two runs. Everything else must not."""
+    if isinstance(value, dict):
+        return {key: "*" if key in {"id", "analysis_grant_id", "authorization_id", "recorded_at", "bound_at",
+                                    "adoption_report_id", "source_valid_until", "executed_at"} and item is not None
+                else _masked(item) for key, item in value.items()}
+    return [_masked(item) for item in value] if isinstance(value, (list, tuple)) else value
+
+
+def test_versions_errors_events_and_fingerprints_match_the_in_memory_store(pg):
+    memory = InMemoryAtomicStore(CATALOG)
+    outcomes = []
+    for store in (memory, repository(pg.dsn)):
+        service, seen = compose(store), []
+        bus = service.runtime.commands
+
+        def run(actor, command, through=service.execute):
+            try:
+                result = through(actor, command)
+                seen.append((result.version, _masked(result.response), len(result.event_ids), result.replayed))
+            except PlatformError as exc:
+                seen.append((exc.status, exc.code, exc.detail))
+
+        def direct(actor, command):
+            return bus.execute(command, actor)
+
+        original = grant(0, (ANALYSIS,), "parity-key-1")
+        run(MEMBER, original)
+        run(MEMBER, original)
+        run(MEMBER, grant(0, key="parity-key-1"))
+        run(MEMBER, grant(0, key="parity-key-2"))
+        run(MEMBER, grant(-1, key="parity-key-3"))
+        run(MEMBER, grant(1, key="short"))
+        run(MEMBER, replace(original, idempotency_key="parity-key-4", expected_version=1,
+                            payload={**original.payload, "noise": 1.5}))
+        run(MEMBER, replace(original, idempotency_key="parity-key-5", expected_version=1,
+                            payload={**original.payload, "policy_version": "old"}))
+        run(SUPERVISOR, bind(service, 1, source(1), "parity-key-1"))
+        run(SUPERVISOR, bind(service, 2, source(2), "parity-key-6"))
+        run(SUPERVISOR, bind(service, 3, source(1), "parity-key-7"))
+        run(MEMBER, grant(3, key="parity-key-8"))
+        decision = publish(service)
+        run(MEMBER, replace(adopt(4, decision, "parity-key-9"), payload={"decision_id": "missing", "adoption": "adopted"}))
+        run(SUPERVISOR, grant(4, key="parity-key-10"), direct)
+        run(replace(MEMBER, enabled=False), grant(4, key="parity-key-11"), direct)
+        run(MEMBER, replace(grant(4, key="parity-key-12"), aggregate_type="other"), direct)
+        run(MEMBER, grant(4, (), "parity-key-13"))
+        run(MEMBER, grant(5, (), "parity-key-14"))
+        aggregate = store.aggregate(TENANT, AGGREGATE, CONTRACT)
+        outcomes.append((seen, aggregate.version, _masked(aggregate.state)))
+    assert outcomes[0] == outcomes[1]
+    codes = [row[1] for row in outcomes[0][0] if isinstance(row[1], str)]
+    assert codes == [
+        "IDEMPOTENCY_PAYLOAD_CONFLICT", "STALE_AGGREGATE_VERSION", "INVALID_EXPECTED_VERSION",
+        "IDEMPOTENCY_KEY_REQUIRED", "NON_CANONICAL_NUMBER", "MEMBER_POLICY_STALE", "MEMBER_SOURCE_OUT_OF_ORDER",
+        "MEMBER_DECISION_NOT_FOUND", "AUTHORIZATION_DENIED", "ACTOR_DISABLED", "COMMAND_AGGREGATE_MISMATCH",
+        "AUTHORIZATION_NOT_FOUND"]
+
+    names = ("event_type", "schema_version", "producer", "aggregate_type", "aggregate_id", "aggregate_version",
+             "sequence_no", "classification", "payload_sha256", "payload", "status", "causation_id")
+    events = pg.db.execute("SELECT * FROM core.outbox ORDER BY sequence_no").fetchall()
+    assert [{name: row[name] for name in names} for row in events] == [
+        {name: getattr(row, name) for name in names} for row in memory.outbox()]
+    assert [row["sequence_no"] for row in events] == [1, 2, 3, 4, 5]
+    names = ("actor_id", "action", "resource_type", "resource_id", "outcome", "classification", "redacted_changes")
+    audits = pg.db.execute("SELECT * FROM core.audit_event ORDER BY created_at").fetchall()
+    assert [{name: row[name] for name in names} for row in audits] == [
+        {name: getattr(row, name) for name in names} for row in memory.audits()]
+    # The stored chain is verifiable from the stored rows alone, with store.py's own material.
+    prior = None
+    for row in audits:
+        material = {name: str(row[name]) for name in ("tenant_id", "actor_id", "action", "resource_type",
+                                                      "resource_id", "correlation_id", "outcome", "classification")}
+        occurred = row["occurred_at"].astimezone(timezone.utc).isoformat()
+        assert row["prior_hash"] == prior and row["event_hash"] == _sha256({
+            **material, "event_id": str(row["id"]), "redacted_changes": row["redacted_changes"],
+            "occurred_at": occurred, "prior_hash": prior})
+        prior = row["event_hash"]
+    saved = pg.db.execute("SELECT idempotency_key, request_sha256 FROM core.idempotency_record").fetchall()
+    assert {(row["idempotency_key"], row["request_sha256"]) for row in saved} == {
+        (key[3], row.fingerprint) for key, row in memory._receipts.items()}
+
+
+@pytest.mark.parametrize("table", [*TABLES, "commit"])
+def test_any_failed_write_leaves_nothing_and_the_same_key_still_works(pg, table):
+    service = restart(pg.dsn)
+    service.execute(MEMBER, grant(0))
+    service.execute(SUPERVISOR, bind(service, 1, source(1)))
+    decision = publish(service)
+    command = {
+        TABLES[1]: lambda: (MEMBER, grant(2)),
+        TABLES[2]: lambda: (SUPERVISOR, bind(service, 2, source(2))),
+    }.get(table, lambda: (MEMBER, adopt(2, decision)))()
+    before, state = counts(pg), service.runtime.store.aggregate(TENANT, AGGREGATE, CONTRACT)
+    # The sequence is not transactional: it proves the injected failure really ran.
+    pg.db.execute("CREATE SEQUENCE core.fixture_hits")
+    pg.db.execute("""CREATE FUNCTION core.fixture_fail() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+                     BEGIN PERFORM nextval('core.fixture_hits'); RAISE EXCEPTION 'fixture'; END $$""")
+    target = sql.Identifier(*("core.outbox" if table == "commit" else table).split("."))
+    pg.db.execute(sql.SQL(
+        "CREATE CONSTRAINT TRIGGER fixture_fail AFTER INSERT ON {} DEFERRABLE INITIALLY DEFERRED "
+        "FOR EACH ROW EXECUTE FUNCTION core.fixture_fail()" if table == "commit" else
+        "CREATE TRIGGER fixture_fail AFTER INSERT OR UPDATE ON {} FOR EACH ROW EXECUTE FUNCTION core.fixture_fail()"
+    ).format(target))
+    refused(503, UNAVAILABLE, service.execute, *command)
+    assert pg.db.execute("SELECT is_called FROM core.fixture_hits").fetchone()["is_called"]
+    pg.db.execute(sql.SQL("DROP TRIGGER fixture_fail ON {}").format(target))
+    assert counts(pg) == before
+    assert restart(pg.dsn).runtime.store.aggregate(TENANT, AGGREGATE, CONTRACT) == state
+    result = service.execute(*command)
+    assert (result.version, result.replayed) == (3, False)
+
+
+def test_first_command_failure_does_not_leave_an_empty_workspace(pg):
+    pg.db.execute("ALTER TABLE core.audit_event ADD CONSTRAINT fixture_failure CHECK (false) NOT VALID")
+    refused(503, UNAVAILABLE, restart(pg.dsn).execute, MEMBER, grant(0))
+    assert counts(pg) == (0,) * 7
+
+
+def test_state_the_tables_cannot_hold_is_refused_before_commit(pg):
+    store = repository(pg.dsn)
+    service = compose(store)
+    service.execute(MEMBER, grant(0))
+    before = counts(pg)
+
+    def altered(change):
+        def handler(current, command, principal):
+            outcome = service._set_authorization(current, command, principal)
+            change(outcome.state)
+            return outcome
+        return handler
+
+    changes = (
+        lambda state: state["authorizations"][-1].update(new_field="lost at restart"),
+        lambda state: state["authorizations"][0].update(scopes=[]),
+        lambda state: state["authorizations"].pop(0),
+        lambda state: state["authorizations"].pop(),
+        lambda state: state.pop("adoption_reports"),
+    )
+    for change in changes:
+        refused(500, "INVALID_HANDLER_RESULT", store.execute, grant(1), MEMBER, producer="M02", handler=altered(change))
+    refused(500, "INVALID_HANDLER_RESULT", store.execute, grant(1), MEMBER, producer="M02", handler=lambda *_: None)
+    refused(500, "INVALID_AUDIT_CLASSIFICATION", store.execute, grant(1), MEMBER, producer="M02",
+            handler=lambda *_: HandlerResult({}, (), classification="unknown"))
+    refused(500, "MEMBER_PORTFOLIO_COMMAND_UNSUPPORTED", store.execute, grant(1), MEMBER, producer="M05",
+            handler=service._set_authorization)
+    assert counts(pg) == before
+
+
+def test_replay_after_restart_returns_the_original_and_adds_nothing(pg):
+    first = restart(pg.dsn)
+    original = grant(0, key="replay-key-1")
+    result = first.execute(MEMBER, original)
+    first.execute(SUPERVISOR, bind(first, 1, source(1)))
+    before = counts(pg)
+    # A new correlation id is a retry of the same request, not a different one.
+    replay = restart(pg.dsn).execute(MEMBER, replace(original, correlation_id=uuid4()))
+    assert replay.replayed and not result.replayed
+    assert (replay.aggregate_id, replay.version, replay.response, replay.event_ids) == (
+        result.aggregate_id, result.version, result.response, result.event_ids)
+    refused(409, "IDEMPOTENCY_PAYLOAD_CONFLICT", restart(pg.dsn).execute, MEMBER, grant(0, (ANALYSIS,), "replay-key-1"))
+    refused(412, "STALE_AGGREGATE_VERSION", restart(pg.dsn).execute, MEMBER, grant(0, key="replay-key-2"))
+    assert counts(pg) == before
+    # The key belongs to one actor and operation: another member may use the same text.
+    other = restart(pg.dsn).execute(MEMBER_B, grant(0, key="replay-key-1", contract=SECOND))
+    assert not other.replayed and other.aggregate_id == SECOND
+
+
+def test_receipt_lookup_matches_the_in_memory_store(pg):
+    for store in (InMemoryAtomicStore(CATALOG), repository(pg.dsn)):
+        service = compose(store)
+        original = grant(0, key="receipt-key")
+        result = service.execute(MEMBER, original)
+        service.execute(SUPERVISOR, bind(service, 1, source(1)))
+        seen = []
+        found = store.receipt(original, MEMBER, aggregate_predicate=lambda row: seen.append(row) or True)
+        assert found == replace(result, replayed=True) and seen[0].version == 2
+        assert store.receipt(original, MEMBER) == found
+        assert store.receipt(original, MEMBER, aggregate_predicate=lambda row: False) is None
+        for command, actor in (
+            (grant(0, (ANALYSIS,), "receipt-key"), MEMBER), (replace(original, idempotency_key="unknown-key"), MEMBER),
+            (replace(original, idempotency_key="x"), MEMBER), (replace(original, expected_version=-1), MEMBER),
+            (replace(original, expected_version=True), MEMBER), (replace(original, payload={"x": 1.5}), MEMBER),
+            (replace(original, aggregate_id=SECOND), MEMBER), (replace(original, aggregate_type="other"), MEMBER),
+            (original, MEMBER_B), (original, replace(MEMBER, tenant_id=OTHER)), (original, replace(MEMBER, enabled=False)),
+        ):
+            assert store.receipt(command, actor) is None
+
+
+@pytest.mark.parametrize("version", [0, 1])
+def test_two_connections_at_the_same_version_have_one_winner(pg, version):
+    a, b = restart(pg.dsn), restart(pg.dsn)
+    if version:
+        a.execute(MEMBER, grant(0))
+    before = counts(pg)
+    results = race(lambda: a.execute(MEMBER, grant(version, (ANALYSIS,))),
+                   lambda: b.execute(MEMBER, grant(version, (ANALYSIS, REPORTING))))
+    [loser] = [row for row in results if isinstance(row, PlatformError)]
+    [winner] = [row for row in results if not isinstance(row, PlatformError)]
+    assert (loser.status, loser.code, winner.version) == (412, "STALE_AGGREGATE_VERSION", version + 1)
+    assert tuple(new - old for new, old in zip(counts(pg), before)) == (1 - version, 1, 0, 0, 1, 1, 1)
+    assert restart(pg.dsn).runtime.store.aggregate(TENANT, AGGREGATE, CONTRACT).version == version + 1
+
+
+def test_two_connections_with_the_same_key_run_the_handler_once(pg):
+    command = grant(0)
+    results = race(*(lambda: restart(pg.dsn).execute(MEMBER, command) for _ in range(2)))
+    assert sorted(row.replayed for row in results) == [False, True]
+    assert results[0].event_ids == results[1].event_ids and results[0].response == results[1].response
+    assert counts(pg) == (1, 1, 0, 0, 1, 1, 1)
+
+
+def test_withdrawal_survives_restart_and_history_cannot_be_changed(pg):
+    service = restart(pg.dsn)
+    ref = portfolio_ref(TENANT, CONTRACT)
+    service.execute(MEMBER, grant(0))
+    service.execute(SUPERVISOR, bind(service, 1, source(1)))
+    decision = publish(service)
+    service.execute(MEMBER, adopt(2, decision))
+    assert service.lookup_binding(TENANT, ref) is not None
+    kept = service.runtime.store.aggregate(TENANT, AGGREGATE, CONTRACT).state
+    service.execute(MEMBER, grant(3, ()))
+
+    again = restart(pg.dsn, service.inputs)
+    assert again.lookup_binding(TENANT, ref) is None
+    assert again.withdrawable_authorizations(MEMBER, None, 10)["items"] == []
+    detail = again.detail(MEMBER, CONTRACT)
+    assert detail["status"] == "authorization_required" and detail["authorization"]["scopes"] == []
+    assert detail["authorization_history"][:1] == kept["authorizations"]
+    assert detail["source_history"] == kept["source_history"]
+    assert detail["adoption_reports"] == kept["adoption_reports"]
+    refused(409, "MEMBER_REPORTING_NOT_AUTHORIZED", again.execute, MEMBER, adopt(4, decision))
+    head = pg.db.execute("SELECT * FROM contract.member_portfolio_workspace").fetchone()
+    assert head["current_analysis_grant_id"] is None and head["version"] == 4
+
+    before = counts(pg)
+    with psycopg.connect(pg.dsn, autocommit=True) as module:
+        module.execute("SET ROLE longhao_m02")
+        module.execute("SELECT set_config('app.tenant_id', %s, false)", (str(TENANT),))
+        for db, error in ((module, psycopg.errors.InsufficientPrivilege), (pg.db, psycopg.errors.CheckViolation)):
+            for table in HISTORIES:
+                name = sql.Identifier(*table.split("."))
+                with pytest.raises(error):
+                    db.execute(sql.SQL("UPDATE {} SET workspace_version=99").format(name))
+                with pytest.raises(error):
+                    db.execute(sql.SQL("DELETE FROM {}").format(name))
+            with pytest.raises(error):
+                db.execute("DELETE FROM contract.member_portfolio_workspace")
+        for column in ("version=9", "customer_id=gen_random_uuid()", "created_at=now()"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                module.execute("UPDATE contract.member_portfolio_workspace SET " + column)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            module.execute("UPDATE contract.member_portfolio_workspace SET member_portfolio_ref=gen_random_uuid()")
+    assert counts(pg) == before
+
+
+def test_missing_history_is_refused_instead_of_served_as_current(pg):
+    service = restart(pg.dsn)
+    service.execute(MEMBER, grant(0))
+    service.execute(SUPERVISOR, bind(service, 1, source(1)))
+    service.execute(SUPERVISOR, bind(service, 2, source(2)))
+    pg.db.execute("ALTER TABLE contract.member_portfolio_source_revision DISABLE TRIGGER guard_row")
+    pg.db.execute("DELETE FROM contract.member_portfolio_source_revision WHERE workspace_version=2")
+    error = refused(503, UNAVAILABLE, service.lookup_binding, TENANT, portfolio_ref(TENANT, CONTRACT))
+    assert not error.retryable
+
+
+def test_other_tenants_and_modules_can_neither_read_nor_write(pg):
+    service = restart(pg.dsn)
+    command = grant(0, key="tenant-key")
+    service.execute(MEMBER, command)
+    service.execute(SUPERVISOR, bind(service, 1, source(1)))
+    foreign = replace(MEMBER, tenant_id=OTHER)
+    assert service.runtime.store.aggregate(OTHER, AGGREGATE, CONTRACT) is None
+    assert service.lookup_binding(OTHER, portfolio_ref(TENANT, CONTRACT)) is None
+    assert service.detail(foreign, CONTRACT)["authorization_history"] == []
+    # The same contract id, actor and key in another tenant are independent rows.
+    mine = counts(pg)
+    assert not service.execute(foreign, command).replayed
+    assert counts(pg) == mine and counts(pg, OTHER) == (1, 1, 0, 0, 1, 1, 1)
+
+    with psycopg.connect(pg.dsn, autocommit=True) as db:
+        flags = db.execute("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname=session_user").fetchone()
+        assert flags == (False, False)
+        db.execute("SET ROLE longhao_m02")
+        for table in TABLES[:4]:
+            assert db.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(*table.split(".")))).fetchall() == []
+        db.execute("SELECT set_config('app.tenant_id', %s, false)", (str(OTHER),))
+        assert db.execute("SELECT DISTINCT tenant_id FROM contract.member_portfolio_authorization").fetchall() == [(OTHER,)]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            db.execute("""INSERT INTO contract.member_portfolio_workspace (tenant_id,contract_id,customer_id)
+                          VALUES (%s,%s,%s)""", (TENANT, SECOND, CUSTOMERS["member-b"]))
+        assert db.execute("UPDATE contract.member_portfolio_workspace SET profile_version=9 WHERE tenant_id=%s",
+                          (TENANT,)).rowcount == 0
+    with psycopg.connect(make_conninfo(pg.dsn, user="wrong_module"), autocommit=True) as db:
+        db.execute("SELECT set_config('app.tenant_id', %s, false)", (str(TENANT),))
+        for table in TABLES[:4]:
+            name = sql.Identifier(*table.split("."))
+            for statement in ("SELECT * FROM {}", "INSERT INTO {} DEFAULT VALUES", "DELETE FROM {}"):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    db.execute(sql.SQL(statement).format(name))
+
+    before = counts(pg)
+    for login in ("postgres", "wrong_module", "rls_bypass", "missing_login"):
+        denied = restart(make_conninfo(pg.dsn, user=login))
+        refused(503, UNAVAILABLE, denied.lookup_binding, TENANT, portfolio_ref(TENANT, CONTRACT))
+        refused(503, UNAVAILABLE, denied.runtime.commands.execute, grant(2), MEMBER)
+    pg.db.execute("ALTER TABLE contract.member_portfolio_authorization NO FORCE ROW LEVEL SECURITY")
+    refused(503, UNAVAILABLE, service.runtime.commands.execute, grant(2), MEMBER)
+    assert counts(pg) == before
+
+
+def test_denials_are_kept_without_other_writes_even_for_unregistered_actors(pg):
+    bus = restart(pg.dsn).runtime.commands
+    refused(403, "AUTHORIZATION_DENIED", bus.execute, grant(0), SUPERVISOR)
+    unknown = replace(SUPERVISOR, actor_id=uuid4())
+    refused(403, "AUTHORIZATION_DENIED", bus.execute, grant(0), unknown)
+    assert counts(pg) == (0, 0, 0, 0, 2, 0, 0)
+    rows = pg.db.execute("SELECT actor_id,outcome,redacted_changes FROM core.audit_event ORDER BY created_at").fetchall()
+    assert rows == [
+        {"actor_id": SUPERVISOR.actor_id, "outcome": "denied", "redacted_changes": {"AUTHORIZATION_DENIED": "changed"}},
+        {"actor_id": None, "outcome": "denied",
+         "redacted_changes": {"AUTHORIZATION_DENIED": "changed", "ACTOR_NOT_REGISTERED": "changed"}},
+    ]
+
+
+def test_existing_http_routes_keep_status_etag_and_replay_header(pg):
+    def client():
+        approvals = ApprovedMemberPortfolioAuthority()
+        approvals.approve_member_portfolio()
+        runtime = PlatformRuntime.bootstrap(
+            PlatformConfig(environment="test"), discover_modules=False, company_approvals=approvals)
+        runtime.include_router(create_router(runtime, restart(pg.dsn)))
+        return TestClient(create_app(runtime))
+
+    route = f"/api/v1/member-portfolio-workspaces/{CONTRACT}"
+    body = {"scopes": [ANALYSIS], "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256}
+
+    def send(http, key, tag, payload=body):
+        return http.post(route + "/authorization", json=payload, headers={
+            "Authorization": PERSONAS_BY_KEY["member-a"].authorization, "Idempotency-Key": key, "If-Match": tag})
+
+    with client() as http:
+        created = send(http, "http-key-1", '"1"')
+        assert (created.status_code, created.headers["ETag"], created.headers["Idempotency-Replayed"]) == (
+            200, '"2"', "false")
+    with client() as http:
+        replay = send(http, "http-key-1", '"1"')
+        assert (replay.status_code, replay.json(), replay.headers["ETag"]) == (200, created.json(), '"2"')
+        assert replay.headers["Idempotency-Replayed"] == "true"
+        assert send(http, "http-key-1", '"1"', {**body, "scopes": [ANALYSIS, REPORTING]}).status_code == 409
+        assert send(http, "http-key-2", '"1"').status_code == 412
+        read = http.get(route, headers={"Authorization": PERSONAS_BY_KEY["member-a"].authorization})
+        assert (read.status_code, read.headers["ETag"], len(read.json()["authorization_history"])) == (200, '"2"', 1)
+    assert counts(pg) == (1, 1, 0, 0, 1, 1, 1)
+
+
+def test_reader_never_mixes_two_commits(pg, monkeypatch):
+    service = restart(pg.dsn)
+    service.execute(MEMBER, grant(0))
+    fired = []
+
+    def commit_between_reads(db, *args):
+        head = execute(db, *args)
+        if "FROM contract.member_portfolio_workspace" in str(args[0]) and not fired:
+            fired.append(True)
+            restart(pg.dsn).execute(MEMBER, grant(1))
+        return head
+
+    execute = psycopg.Connection.execute
+    monkeypatch.setattr(psycopg.Connection, "execute", commit_between_reads)
+    record = service.runtime.store.aggregate(TENANT, AGGREGATE, CONTRACT)
+    assert fired and (record.version, len(record.state["authorizations"])) == (1, 1)
+    assert service.runtime.store.aggregate(TENANT, AGGREGATE, CONTRACT).version == 2
+
+
+def test_ux_v4_version_trigger_could_not_update_a_workspace(pg):
+    """Smallest reproduction of why the ux-v5 SQL replaces guard_row on the workspace."""
+    restart(pg.dsn).execute(MEMBER, grant(0))
+    change = "UPDATE contract.member_portfolio_workspace SET profile_version=1"
+    pg.db.execute("DROP TRIGGER guard_row ON contract.member_portfolio_workspace")
+    pg.db.execute("""CREATE TRIGGER guard_row BEFORE UPDATE ON contract.member_portfolio_workspace
+                     FOR EACH ROW EXECUTE FUNCTION core.touch_version()""")
+    with pytest.raises(psycopg.errors.UndefinedColumn, match='"id"'):
+        pg.db.execute(change)
+
+
+def test_configuration_is_explicit_and_never_printed():
+    assert "secret" not in repr(PostgresConfig("password=secret", SyntheticChain()))
+    for config in (None, PostgresConfig(" ", SyntheticChain()), PostgresConfig("dbname=x", None)):
+        refused(500, "MEMBER_PORTFOLIO_PERSISTENCE_INVALID", PostgresRepository, CATALOG, config)

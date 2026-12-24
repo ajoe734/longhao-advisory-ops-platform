@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import test from "node:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { JSDOM } from "jsdom";
 import { stateBundle } from "./state-bundle.mjs";
 
@@ -456,6 +459,8 @@ test("legacy reconciliation route, same-row refresh and switching rows preserve 
 
 async function catalogConflict(t, action, allowed) {
   const before = { id: "model1", portfolio_ref: "p1", portfolio_name: "合成模型", version: 1,
+    tenant_id: "00000000-0000-0000-0000-000000000010", snapshot_version: 3, source_snapshot_sha256: "a".repeat(64),
+    description_version: "copy-1", risk_disclosure_version: "risk-1", published_listing_version: null,
     listing_state: action === "request_changes" ? "pending_product" : "pending_research",
     integrity_codes: [], source_refs: {}, allowed_actions: [action] };
   const now = { ...before, version: 2, listing_state: "pending_research", allowed_actions: allowed };
@@ -474,6 +479,12 @@ async function catalogConflict(t, action, allowed) {
   window.prompt = (_, value) => { defaults.push(value); return defaults.length === 1 ? "check_source" : value; };
   await until(() => find(".catalog-actions button"));
   find(".catalog-actions button").click();
+  const confirm = action === "request_changes" ? "確認退回補正" : "確認研究核對完成";
+  await until(() => button(confirm));
+  assert.equal(commands.length, 0);
+  assert.equal(uploads, 0);
+  assert.equal(defaults.length, 0);
+  button(confirm).click();
   await until(() => button("比較差異"));
   assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
   // T: catalog/research screens render this panel outside `.workbench`, so the shared sizing
@@ -493,11 +504,16 @@ test("catalog compares, restores only the reason and requires a fresh explicit r
   const { commands, defaults, uploads } = await catalogConflict(t, "request_changes", ["research_verified", "request_changes"]);
   assert.ok(button("重新套入仍有效內容"));
   button("重新套入仍有效內容").click();
-  await until(() => button("退回補正"));
+  await until(() => button("研究核對完成") && button("退回補正"));
   assert.equal(commands.length, 1);
   assert.equal(uploads(), 1);
   assert.equal(defaults.length, 1);
   button("退回補正").click();
+  await until(() => button("確認退回補正"));
+  assert.equal(commands.length, 1);
+  assert.equal(uploads(), 1);
+  assert.equal(defaults.length, 1);
+  button("確認退回補正").click();
   await until(() => commands.length === 2);
   assert.equal(defaults[1], "check_source");
   assert.deepEqual(commands[1], { etag: '"2"', action: "request_changes", reason_code: "check_source", evidence_ref: "proof2" });
@@ -1450,6 +1466,40 @@ for (const outcome of ["success", "conflict", "slow", "switch"]) {
   });
 }
 
+// The return button renders in the shell, outside `.workbench` and `.worklist-state`, so none
+// of the scoped control selectors reach it; without its own entry it falls back to the
+// browser's native gray button (about 23px high).
+test("shell return button uses the shared control and focus ring", async t => {
+  const css = builtCss();
+  await mount(t, ["analyst_reviewer"], "/work", url => url === "/work-items"
+    ? Response.json({ items: [researchItem] }) : Response.json({ code: "unavailable" }, { status: 404 }));
+  injectBuiltCss(css);
+  await until(() => find(".work-item"));
+  find(".work-item > button").click();
+  await until(() => find(".return-worklist"));
+  const back = find(".return-worklist");
+  assertSharedControlSized(back, "return button", css);
+  const sheet = document.styleSheets[document.styleSheets.length - 1];
+  assert.equal(winningDeclaration(sheet, back, "background"), "var(--surface)");
+  assert.equal(winningDeclaration(sheet, back, "border"), "1px solid var(--border-strong)");
+  back.focus();
+  assert.ok(back.matches(":focus-visible"));
+  assert.equal(winningOutline(sheet, back), "2px solid #145DAB");
+});
+
+// jsdom has no layout, so real sizes, focus and scrolling are proven by workbench.e2e.mjs in
+// Chrome. It needs a browser and a loopback server: the hosted job runs it at the candidate
+// SHA, a development VM reports it as skipped rather than passed.
+test("workbench browser cases pass in Chrome at 1280, 1440 and 1600", {
+  skip: process.env.GITHUB_ACTIONS ? false : "needs hosted Chrome and a loopback server", timeout: 600_000,
+}, async t => {
+  const script = fileURLToPath(new URL("workbench.e2e.mjs", import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [script], { signal: t.signal });
+  const widths = [...stdout.matchAll(/^Workbench verified (\d+) /gm)].map(match => match[1]);
+  t.diagnostic("Workbench verified " + widths.join(", "));
+  assert.deepEqual(widths, ["1280", "1440", "1600"]);
+});
+
 test("X worklist return redirects focus to the remaining row when the focused one is excluded by a refresh", async t => {
   const other = { ...researchItem, work_item_id: "research:c2", subject: "候選：c2", status: "ready_for_decision" };
   const post = Promise.withResolvers();
@@ -1493,8 +1543,11 @@ test("X worklist return focuses the first visible row when the saved row no long
   let excluded = false;
   await mount(t, ["analyst_reviewer"], "/work", url => {
     if (url === "/work-items") {
+      // c1 stays in the response even once excluded — someone else moved it off this filter
+      // (status changed, not removed), so the row must disappear via the client-side
+      // `matching()` filter rather than the server simply omitting it.
       const c1 = { ...researchItem, status: excluded ? "waiting_person" : "ready_for_decision" };
-      return Response.json({ items: excluded ? [other] : [c1, other] });
+      return Response.json({ items: [c1, other] });
     }
     return Response.json({ code: "unavailable" }, { status: 404 });
   });
@@ -1509,6 +1562,101 @@ test("X worklist return focuses the first visible row when the saved row no long
   await until(() => document.activeElement?.id === "research:c2");
   assert.equal(find('[data-state="empty"]'), null);
 });
+
+test("worklist refresh never chases a row nobody actually focused after an explicit cancel", async t => {
+  const other = { ...researchItem, work_item_id: "research:c2", subject: "候選：c2", status: "ready_for_decision" };
+  const post = Promise.withResolvers();
+  const secondRead = Promise.withResolvers();
+  const writes = [], reads = [];
+  let row = received;
+  await mount(t, ["analyst-reviewer"], "/work", async (url, init) => {
+    if (url === "/work-items") {
+      reads.push(reads.length + 1);
+      if (reads.length === 2) await secondRead.promise;
+      const items = row === rejected ? [other]
+        : [{ ...researchItem, reason: row.state, status: "ready_for_decision" }, other];
+      return Response.json({ items });
+    }
+    if (init.method === "POST") {
+      writes.push([url, init.headers.get("If-Match")]);
+      await post.promise;
+      row = rejected;
+    }
+    return Response.json(row);
+  }, ["analyst_reviewer"]);
+  await until(() => find(".work-item"));
+  change(".worklist-controls select", "ready_for_decision");
+  find(".work-item > button").click();
+  await until(() => button("拒絕"));
+  window.confirm = () => true;
+  button("拒絕").click();
+  await until(() => document.body.textContent.includes("拒絕送出中"));
+  button("返回原工作清單").click();
+  await until(() => reads.length === 2);
+  // Nobody has focused anything yet: c1 (the saved return target) is still present, so the
+  // restore effect has no reason to redirect. A PageDown here means the user is scrolling the
+  // page on their own, before the restore ever lands.
+  document.body.dispatchEvent(new window.KeyboardEvent("keydown", { key: "PageDown", bubbles: true }));
+  secondRead.resolve();
+  await delay(30);
+  assert.equal(document.activeElement, document.body);
+  post.resolve();
+  await until(() => find("#research\\:c1") === null);
+  await delay(30);
+  // c1 disappearing on this later, unrelated refresh must not steal focus to c2 for a target
+  // the user never actually focused.
+  assert.equal(document.activeElement, document.body);
+  assert.ok(find("#research\\:c2"));
+  assert.deepEqual(writes, [["/research-candidates/c1/rejection", '"1"']]);
+});
+
+for (const trigger of ["Tab", "wheel"]) {
+  test("a row genuinely focused via Tab still redirects once a later refresh removes it, trigger=" + trigger, async t => {
+    const other = { ...researchItem, work_item_id: "research:c2", subject: "候選：c2", status: "ready_for_decision" };
+    const post = Promise.withResolvers();
+    const thirdRead = Promise.withResolvers();
+    const writes = [], reads = [];
+    let row = received;
+    await mount(t, ["analyst-reviewer"], "/work", async (url, init) => {
+      if (url === "/work-items") {
+        reads.push(reads.length + 1);
+        if (reads.length === 3) await thirdRead.promise;
+        const items = row === rejected ? [other]
+          : [{ ...researchItem, reason: row.state, status: "ready_for_decision" }, other];
+        return Response.json({ items });
+      }
+      if (init.method === "POST") {
+        writes.push([url, init.headers.get("If-Match")]);
+        await post.promise;
+        row = rejected;
+      }
+      return Response.json(row);
+    }, ["analyst_reviewer"]);
+    await until(() => find(".work-item"));
+    change(".worklist-controls select", "ready_for_decision");
+    find(".work-item > button").click();
+    await until(() => button("拒絕"));
+    window.confirm = () => true;
+    button("拒絕").click();
+    await until(() => document.body.textContent.includes("拒絕送出中"));
+    button("返回原工作清單").click();
+    // Ordinary return: the restore effect genuinely focuses c1 (no cancel yet).
+    await until(() => document.activeElement?.id === "research:c1");
+    post.resolve();
+    await until(() => reads.length === 3 && find('.work-layout[aria-busy="true"]'));
+    // Dispatch the cancel-shaped input first (a real Tab keypress, or a wheel scroll), then let
+    // focus actually land back on the same row's button — simulating where Tab really lands,
+    // or a deliberate wheel scroll followed by the user still choosing to focus this row.
+    if (trigger === "Tab") document.activeElement.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    else document.activeElement.dispatchEvent(new window.WheelEvent("wheel", { deltaY: 40, bubbles: true }));
+    find("#research\\:c1 h3 button").focus();
+    assert.equal(document.activeElement, find("#research\\:c1 h3 button"));
+    thirdRead.resolve();
+    await until(() => document.activeElement?.id === "research:c2");
+    assert.equal(find("#research\\:c1"), null);
+    assert.deepEqual(writes, [["/research-candidates/c1/rejection", '"1"']]);
+  });
+}
 
 for (const timing of ["committed", "late", "queue", "denied", "failed"]) {
   test("R lost rejection response " + timing, async t => {

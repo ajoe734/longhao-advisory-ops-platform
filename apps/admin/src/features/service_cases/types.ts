@@ -32,6 +32,53 @@ export interface ServiceCase {
   linked_refund_id: string | null;
 }
 
+export type ServiceCostGap =
+  | "no_fulfillment" | "incomplete_finance_evidence" | "missing_approved_rate"
+  | "incomplete_allocation" | "zero_denominator" | "ambiguous_work_time";
+
+export interface ServiceCostItem {
+  fulfillment_id: string;
+  version: number;
+  contract_id: string;
+  contract_service_id: string;
+  entitlement_id: string;
+  performed_by: string;
+  occurred_at: string;
+  recorded_at: string;
+  minutes_spent: number;
+  rate: {
+    source_id: string;
+    version: number;
+    valid_from: string;
+    valid_until: string;
+    per_minute: string;
+  } | null;
+  labor: string | null;
+  allocations: {
+    activity_id: string;
+    source_id: string;
+    version: number;
+    policy_version: string;
+    share_labor: boolean;
+    amount: string | null;
+    weight: number;
+    denominator: number;
+    share: string | null;
+    basis_sha256: string;
+  }[];
+}
+
+/** Monetary values are decimal strings. An unavailable source raises M13ApiError. */
+export type ServiceCosts = {
+  case_id: string;
+  customer_id: string | null;
+  method: "weighted_largest_remainder_v1";
+  items: ServiceCostItem[];
+} & (
+  | { status: "actual"; total: string; gaps: []; revision: string; finance_version: number; currency: string }
+  | { status: "unknown"; total: null; gaps: ServiceCostGap[]; revision: string | null; finance_version: number | null; currency: string | null }
+);
+
 export interface CaseInteraction {
   id: string;
   tenant_id: string;

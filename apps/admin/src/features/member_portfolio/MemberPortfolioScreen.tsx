@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { idempotencyKey } from "../../shell/runtime";
+import { StatePanel } from "../../shell/states";
 import { MemberPortfolioApi, MemberWorkspaceError } from "./api";
+import { ExecutionOutcomesPanel, useExecutionOutcome } from "./ExecutionOutcomesPanel";
+import { ReportEvidencePanel, useReportEvidence } from "./ReportEvidencePanel";
 import type { AdoptionStatus, DecisionReference, Purpose, WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceState, WorkspaceSummary } from "./types";
 import "./styles.css";
 
@@ -32,36 +35,374 @@ const ERROR_TEXT: Record<string, string> = {
 
 type View<T> = { kind: "loading" } | { kind: "ready"; data: T } | { kind: "failed"; error: unknown };
 
-function useMemberResource<T>(load: () => Promise<T>) {
+// `onLoaded`, when given, runs for every successful read (not just the first)
+// -- callers use it to feed this read's own version into the shared,
+// contract-keyed "observed version" floor (see ContractSession.recordVersion
+// below), so a DIFFERENT, later read that regresses behind it -- even one
+// that looks fresh enough by any other measure -- can be told apart from one
+// that is genuinely caught up.
+function useMemberResource<T>(session: ContractSession, load: () => Promise<T>, onLoaded?: (data: T) => void) {
   const [view, setView] = useState<View<T>>({ kind: "loading" });
+  const [readEpoch, setReadEpoch] = useState(session.snapshot().authEpoch);
   const [reload, setReload] = useState(0);
   useEffect(() => {
     let active = true;
+    const epoch = session.snapshot().authEpoch;
+    setReadEpoch(epoch);
     setView({ kind: "loading" });
     load().then(
-      (data) => { if (active) setView({ kind: "ready", data }); },
-      (error: unknown) => { if (active) setView({ kind: "failed", error }); },
+      (data) => { if (active && epoch === session.snapshot().authEpoch) { setView({ kind: "ready", data }); onLoaded?.(data); } },
+      (error: unknown) => {
+        if (!active || epoch !== session.snapshot().authEpoch) return;
+        if (error instanceof MemberWorkspaceError && error.status === 401) session.expireLogin();
+        setView({ kind: "failed", error });
+      },
     );
     return () => { active = false; };
-  }, [load, reload]);
-  return [view, () => setReload((value) => value + 1)] as const;
+  }, [load, reload, session]);
+  const visible: View<T> = readEpoch === session.snapshot().authEpoch
+    ? view : { kind: "failed", error: new MemberWorkspaceError(401, "AUTHENTICATION_REQUIRED") };
+  return [visible, () => setReload((value) => value + 1)] as const;
 }
 
 function loadError(error: unknown) {
-  if (error instanceof MemberWorkspaceError && (error.status === 403 || error.status === 404)) {
+  if (error instanceof MemberWorkspaceError && [401, 403, 404].includes(error.status)) {
     return "無法檢視此工作區。請確認使用身分及契約。";
   }
   return "讀取失敗，請重試。";
+}
+
+const UNKNOWN_RESULT_TEXT = "尚無法確認儲存結果。可重送原請求查明結果；重讀資料僅更新顯示，絕不會自行解除待查。";
+
+type Mutation = { path: string; body: object; version: number; key: string };
+type Outcome =
+  | { kind: "ok"; version: number }
+  | { kind: "conflict"; status: number; message: string }
+  // A failed access check invalidates the view without settling the command.
+  | { kind: "unknown"; readDenied: boolean; unauthenticated?: boolean };
+
+// A command's own definitive rejection (never applied) can be told apart from a
+// lost/ambiguous outcome; 429 (throttled) and 408 (transport timeout) may each
+// have been applied before or after the ambiguous signal reached the client,
+// so -- like a network failure -- neither may ever be treated as proof the
+// command did not take effect.
+//
+// There is deliberately no GET-based inference of "did this command's effect
+// land" anywhere in this module. The workspace's aggregate version, and even
+// a sub-resource's own version/count, are shared with unrelated concurrent
+// commands (another session's grant, bind, or report) and can advance, or
+// produce a value identical to what THIS command submitted, with no relation
+// to this command at all -- there is no reread, however many sub-resource
+// fields it compares, that can tell those apart from this command's own
+// effect. Only resending the *exact* same request (same contract/path,
+// If-Match version, Idempotency-Key and body) and reading its receipt is
+// authoritative: the command bus either replays this exact command's own
+// past success (whatever version it actually settled at), rejects it with a
+// definitive conflict, or -- if it never reached the server at all -- applies
+// it for real, for the first time, right now. A plain reread must only ever
+// refresh what is shown; it must never resolve a pending command.
+async function send(api: MemberPortfolioApi, contract: string, command: Mutation, retry: boolean): Promise<Outcome> {
+  try {
+    const receipt = await api.mutate(contract, command.path, command.version, command.key, command.body);
+    return { kind: "ok", version: receipt.version };
+  } catch (error) {
+    // Ownership (withdrawal) or workspace access (all other commands)
+    // is checked before the command bus can look up the original receipt.
+    // A refusal of this attempt says nothing about a prior lost response.
+    if (retry && error instanceof MemberWorkspaceError && [401, 403].includes(error.status)) {
+      return { kind: "unknown", readDenied: true, unauthenticated: error.status === 401 };
+    }
+    const ambiguousNotFound = error instanceof MemberWorkspaceError
+      && error.status === 404 && error.code === "MEMBER_WORKSPACE_NOT_FOUND";
+    if (
+      error instanceof MemberWorkspaceError && error.status < 500 && error.status !== 429 && error.status !== 408
+      && !ambiguousNotFound
+    ) {
+      return {
+        kind: "conflict", status: error.status,
+        message: error.status === 412 ? "工作區已更新。請確認最新版本後再送出。" : ERROR_TEXT[error.code] ?? "無法儲存，請核對輸入與使用身分。",
+      };
+    }
+    return { kind: "unknown", readDenied: ambiguousNotFound };
+  }
+}
+
+// A withdrawal is specifically an /authorization command that sets scopes to
+// empty -- never any other command kind, and never an /authorization command
+// that grants or changes (non-empty) scopes.
+function isWithdrawal(command: Mutation): boolean {
+  const scopes = (command.body as { scopes?: Purpose[] }).scopes;
+  return command.path === "/authorization" && Array.isArray(scopes) && scopes.length === 0;
+}
+
+// A member may still withdraw while an unrelated report is unresolved.
+// Keep separate keys and receipts even when both responses were lost.
+type Slot = "withdrawal" | "action";
+const SLOT_SEPARATOR = "::";
+
+function slotOf(command: Mutation): Slot {
+  return isWithdrawal(command) ? "withdrawal" : "action";
+}
+
+function slotKey(contractId: string, slot: Slot): string {
+  return `${contractId}${SLOT_SEPARATOR}${slot}`;
+}
+
+function contractOfSlotKey(key: string): string {
+  return key.slice(0, key.indexOf(SLOT_SEPARATOR));
+}
+
+type Settlement = { command: Mutation; outcome: Extract<Outcome, { kind: "ok" } | { kind: "conflict" }> };
+
+type SourceDraft = { version: number; source: string; advisor: string };
+type SourceEditor = { draft?: SourceDraft; edit: (next: SourceDraft) => void };
+type Verification = { attemptedFloor: number; current?: Pick<Workspace, "version" | "authorization"> };
+type SessionState = {
+  sourceDraftByContract: Record<string, SourceDraft>;
+  pendingBySlot: Record<string, Mutation>;
+  busyBySlot: Record<string, boolean>;
+  settlementBySlot: Record<string, Settlement>;
+  staleByContract: Record<string, number>;
+  observedByContract: Record<string, number>;
+  verificationByContract: Record<string, Verification>;
+  deniedByContract: Record<string, boolean>;
+  authEpoch: number;
+  listRevision: number;
+  ownershipEpoch: number;
+};
+
+function requiredVersion(state: SessionState, id: string) {
+  return Math.max((state.staleByContract[id] ?? -1) + 1, state.observedByContract[id] ?? 0);
+}
+
+// A lost withdrawal can already have stopped use of the input snapshot.
+// A newer read can display current data but cannot settle the command.
+function withdrawalUnverified(state: SessionState, id: string, version: number) {
+  const command = state.pendingBySlot[slotKey(id, "withdrawal")];
+  return !!command && version <= command.version;
+}
+
+// Non-empty changes keep the analysis scope. A lost change to reporting
+// must not make the previous consent look current on an input-version read.
+function reportingUnverified(state: SessionState, id: string, version: number, scopes: Purpose[]) {
+  const command = state.pendingBySlot[slotKey(id, "action")];
+  if (command?.path !== "/authorization" || version > command.version) return false;
+  const requested = (command.body as { scopes: Purpose[] }).scopes;
+  return requested.includes(REPORTING) !== scopes.includes(REPORTING);
+}
+
+// Only a successful command gated on workspace access can justify an
+// automatic detail read after denial. Withdrawal only checks ownership.
+function canAutoRead(state: SessionState, id: string, command?: Mutation) {
+  return !state.deniedByContract[id] || (command !== undefined && !isWithdrawal(command));
+}
+
+// A fetcher belongs to one login. Publish each transition as a single snapshot
+// so a remount never sees an unlocked slot before its receipt or version floor.
+class ContractSession {
+  private state: SessionState = {
+    sourceDraftByContract: {},
+    pendingBySlot: {}, busyBySlot: {}, settlementBySlot: {}, staleByContract: {},
+    observedByContract: {}, verificationByContract: {}, deniedByContract: {},
+    authEpoch: 0, listRevision: 0, ownershipEpoch: 0,
+  };
+  private listeners = new Set<() => void>();
+  private generations: Record<string, number> = {};
+
+  snapshot = () => this.state;
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  private patch(change: Partial<SessionState>) {
+    this.state = { ...this.state, ...change };
+    this.listeners.forEach(listener => listener());
+  }
+
+  recordVersion(id: string, version: number) {
+    const observed = this.state.observedByContract;
+    if (version > (observed[id] ?? 0)) this.patch({ observedByContract: { ...observed, [id]: version } });
+  }
+
+  setSourceDraft(id: string, draft?: SourceDraft) {
+    const sourceDraftByContract = { ...this.state.sourceDraftByContract };
+    if (draft) sourceDraftByContract[id] = draft;
+    else delete sourceDraftByContract[id];
+    this.patch({ sourceDraftByContract });
+  }
+
+  // A previous visit or a read started before the receipt cannot establish
+  // current authorization, even at the same aggregate version.
+  private invalidateChecks(ids: string[], deny = false) {
+    const verification = { ...this.state.verificationByContract };
+    const denied = { ...this.state.deniedByContract };
+    for (const id of ids) {
+      this.generations[id] = (this.generations[id] ?? 0) + 1;
+      delete verification[id];
+      if (deny) denied[id] = true;
+    }
+    this.patch({ verificationByContract: verification, deniedByContract: denied });
+  }
+
+  beginVisit() {
+    this.invalidateChecks(Object.keys(this.generations));
+  }
+
+  expireLogin() {
+    this.invalidateChecks(Object.keys(this.generations), true);
+    this.patch({ authEpoch: this.state.authEpoch + 1, sourceDraftByContract: {} });
+  }
+
+  async run(api: MemberPortfolioApi, id: string, command: Mutation) {
+    const key = slotKey(id, slotOf(command));
+    const previous = this.state;
+    if (previous.busyBySlot[key] || (previous.pendingBySlot[key] && previous.pendingBySlot[key] !== command)) return;
+    const settlements = { ...previous.settlementBySlot };
+    delete settlements[key];
+    this.patch({
+      busyBySlot: { ...previous.busyBySlot, [key]: true },
+      pendingBySlot: { ...previous.pendingBySlot, [key]: command },
+      settlementBySlot: settlements,
+    });
+    const outcome = await send(api, id, command, !!previous.pendingBySlot[key]);
+    const expired = outcome.kind === "unknown" ? outcome.unauthenticated
+      : outcome.kind === "conflict" && outcome.status === 401;
+    if (expired) this.expireLogin();
+    if ((outcome.kind === "unknown" && outcome.readDenied)
+        || (outcome.kind === "conflict" && [401, 403].includes(outcome.status))) {
+      this.invalidateChecks([id], true);
+    }
+    if (outcome.kind === "ok" && isWithdrawal(command)) this.invalidateChecks([id]);
+    const state = this.state;
+    const busyBySlot = { ...state.busyBySlot };
+    delete busyBySlot[key];
+    if (outcome.kind === "unknown") {
+      // A refused replay can mean ownership changed or only company
+      // approval lapsed. Drop pre-refusal reads and confirmations, then
+      // let the independent self list establish withdrawal access again.
+      const refused = !expired && outcome.readDenied;
+      this.patch({
+        busyBySlot,
+        listRevision: state.listRevision + Number(refused),
+        ownershipEpoch: state.ownershipEpoch + Number(refused),
+      });
+      return outcome;
+    }
+    const pendingBySlot = { ...state.pendingBySlot };
+    delete pendingBySlot[key];
+    // Retire the draft with its bind receipt, even if the form has unmounted.
+    const sourceDraftByContract = { ...state.sourceDraftByContract };
+    if (outcome.kind === "ok" && command.path === "/portfolio") delete sourceDraftByContract[id];
+    const stale = outcome.kind === "ok" || outcome.status === 412;
+    this.patch({
+      busyBySlot, pendingBySlot, sourceDraftByContract,
+      settlementBySlot: { ...state.settlementBySlot, [key]: { command, outcome } },
+      staleByContract: stale ? { ...state.staleByContract, [id]: Math.max(state.staleByContract[id] ?? -1, command.version) } : state.staleByContract,
+      observedByContract: outcome.kind === "ok"
+        ? { ...state.observedByContract, [id]: Math.max(state.observedByContract[id] ?? 0, outcome.version) }
+        : state.observedByContract,
+      listRevision: state.listRevision + (expired ? 0 : 1),
+    });
+    return outcome;
+  }
+
+  // Explicit detail reads can repair an automatic check that failed at the
+  // same floor. Only auto checks are suppressed after an attempt.
+  async read(api: MemberPortfolioApi, id: string, autoFloor?: number) {
+    const generation = (this.generations[id] ?? 0) + 1;
+    this.generations[id] = generation;
+    try {
+      const data = await api.get(id);
+      // Discard superseded responses at the boundary used by the view too.
+      // An ordinary stale read can support a locked comparison, but cannot
+      // establish access again after a denial.
+      if (generation !== this.generations[id]) throw new Error("Superseded workspace read");
+      if (data.contract_id !== id) throw new Error("Unexpected workspace contract");
+      if (data.version < requiredVersion(this.state, id)) {
+        if (this.state.deniedByContract[id]) throw new Error("Workspace access unverified");
+        this.noteAttempt(id, autoFloor ?? requiredVersion(this.state, id));
+      } else {
+        this.recordVersion(id, data.version);
+        const current = { version: data.version, authorization: data.authorization };
+        this.patch({
+          deniedByContract: { ...this.state.deniedByContract, [id]: false },
+          verificationByContract: { ...this.state.verificationByContract, [id]: { attemptedFloor: data.version, current } },
+        });
+      }
+      return data;
+    } catch (error) {
+      if (generation === this.generations[id]) {
+        if (error instanceof MemberWorkspaceError && error.status === 401) this.expireLogin();
+        else if (error instanceof MemberWorkspaceError && [403, 404].includes(error.status)) this.invalidateChecks([id], true);
+        else this.noteAttempt(id, autoFloor ?? requiredVersion(this.state, id));
+      }
+      throw error;
+    }
+  }
+
+  private noteAttempt(id: string, attemptedFloor: number) {
+    const checks = this.state.verificationByContract;
+    this.patch({ verificationByContract: { ...checks, [id]: { attemptedFloor } } });
+  }
+}
+
+const sessionByFetcher = new WeakMap<typeof fetch, ContractSession>();
+
+function sessionFor(fetcher: typeof fetch): ContractSession {
+  let session = sessionByFetcher.get(fetcher);
+  if (!session) {
+    session = new ContractSession();
+    sessionByFetcher.set(fetcher, session);
+  }
+  return session;
 }
 
 export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: typeof fetch; showWithdrawal: boolean }) {
   const api = useMemo(() => new MemberPortfolioApi(fetcher), [fetcher]);
   const [contract, setContract] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string>();
-  const read = useMemo(() => () => api.list(cursor), [api, cursor]);
-  const [page, refreshPage] = useMemberResource(read);
   const focusedContract = useRef<string | null>(null);
   const table = useRef<HTMLTableElement>(null);
+
+  // Keyed by contract_id so an unresolved command, or a known-rejected version
+  // floor, survives navigating away and back -- WorkspaceDetail and
+  // WithdrawalPanel both unmount on in-screen navigation, and the whole screen
+  // unmounts on in-app navigation -- and is shared by both entry points, since
+  // they can both mutate the very same authorization for the same contract.
+  const session = useMemo(() => sessionFor(fetcher), [fetcher]);
+  const state = useSyncExternalStore(session.subscribe, session.snapshot);
+  const { settlementBySlot, listRevision } = state;
+  useEffect(() => session.beginVisit(), [session]);
+  const read = useMemo(() => async () => {
+    const revision = session.snapshot().listRevision;
+    return { ...await api.list(cursor), revision };
+  }, [api, cursor, session]);
+  const [page, refreshPage] = useMemberResource(session, read, (data) => {
+    data.items.forEach(item => session.recordVersion(item.contract_id, item.version));
+  });
+  const seenRevision = useRef(listRevision);
+  useEffect(() => {
+    if (seenRevision.current === listRevision) return;
+    seenRevision.current = listRevision;
+    if (!contract) refreshPage();
+  }, [listRevision, contract, refreshPage]);
+
+  const currentPage = page.kind === "ready" && page.data.revision === listRevision ? page.data : undefined;
+  const startedChecks = useRef<Record<string, number>>({});
+  useEffect(() => {
+    if (!showWithdrawal || contract || !currentPage) return;
+    for (const row of currentPage.items) {
+      const id = row.contract_id;
+      const settlement = settlementBySlot[slotKey(id, "withdrawal")];
+      if (settlement?.outcome.kind !== "ok" || !canAutoRead(state, id)) continue;
+      const floor = requiredVersion(state, id);
+      if ((state.verificationByContract[id]?.attemptedFloor ?? -1) >= floor) continue;
+      if (startedChecks.current[id] === floor) continue;
+      startedChecks.current[id] = floor;
+      void session.read(api, id, floor).catch(() => { /* The session records failed attempts. */ });
+    }
+  }, [api, showWithdrawal, contract, currentPage, session, settlementBySlot, state]);
 
   useEffect(() => {
     if (!contract && page.kind === "ready" && focusedContract.current) {
@@ -74,9 +415,12 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
   return <section className="member-workspace" id="ux4-12" aria-labelledby="member-workspace-heading">
     <h1 id="member-workspace-heading">會員專屬 Portfolio</h1>
     {contract
-      ? <WorkspaceDetail key={contract} api={api} contract={contract} onBack={() => { setContract(null); refreshPage(); }} />
+      ? <WorkspaceDetail key={contract}
+          api={api} fetcher={fetcher} contract={contract} session={session} state={state}
+          onBack={() => { setContract(null); refreshPage(); }} />
       : <>
-        {showWithdrawal && <WithdrawalPanel api={api} onWithdrawn={refreshPage} />}
+        <CommandResults api={api} session={session} state={state} visibleRows={currentPage?.items} />
+        {showWithdrawal && <WithdrawalPanel key={state.ownershipEpoch} api={api} session={session} state={state} />}
         {page.kind === "loading" && <p role="status">載入親帶契約…</p>}
         {page.kind === "failed" && <p role="alert">{loadError(page.error)} <button onClick={refreshPage}>重試</button></p>}
         {page.kind === "ready" && <>
@@ -87,7 +431,11 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
                 <td><button data-contract={row.contract_id} onClick={() => {
                   focusedContract.current = row.contract_id; setContract(row.contract_id);
                 }}>{row.contract_id}</button></td>
-                <td>{STATE[row.status]}</td>
+                <td>{state.deniedByContract[row.contract_id] ? "讀取權限待確認"
+                  : withdrawalUnverified(state, row.contract_id, row.version) ? "撤回後的授權狀態待核對"
+                  : row.version < requiredVersion(state, row.contract_id)
+                    ? <>狀態已過時。<button onClick={refreshPage}>重新讀取最新版本</button></>
+                    : STATE[row.status]}</td>
               </tr>)}</tbody>
             </table>
           </div>}
@@ -100,139 +448,284 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
   </section>;
 }
 
-function WithdrawalPanel({ api, onWithdrawn }: { api: MemberPortfolioApi; onWithdrawn: () => void }) {
-  type Withdrawal = { row: WithdrawableAuthorization; page: WithdrawalPage; key: string };
-  const [cursor, setCursor] = useState<string>();
-  const [withdrawal, setWithdrawal] = useState<Withdrawal>();
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{ error: boolean; text: string }>();
-  const load = useMemo(() => () => api.listWithdrawable(cursor), [api, cursor]);
-  const [view, refresh] = useMemberResource(load);
+type SessionProps = { api: MemberPortfolioApi; session: ContractSession; state: SessionState };
 
-  async function submit(attempt: Withdrawal) {
-    setBusy(true);
-    setMessage(undefined);
-    try {
-      await api.withdraw(attempt.row, attempt.page, attempt.key);
-      setWithdrawal(undefined);
-      setMessage({ error: false, text: "已撤回資料授權。" });
-      refresh();
-      onWithdrawn();
-    } catch (error) {
-      if (error instanceof MemberWorkspaceError && [403, 404, 409, 412].includes(error.status)) {
-        setWithdrawal(undefined);
-        setMessage({ error: true, text: "無法依原版本撤回，請核對重新載入的授權。" });
-        refresh();
-      } else {
-        setMessage({ error: true, text: "尚無法確認撤回結果，可重送原請求。" });
-      }
-    } finally {
-      setBusy(false);
-    }
+function WithdrawalPanel({ api, session, state }: SessionProps) {
+  const { listRevision } = state;
+  type Selected = { row: WithdrawableAuthorization; key: string; policy: Pick<WithdrawalPage, "policy_version" | "policy_sha256"> };
+  const [cursor, setCursor] = useState<string>();
+  const [selected, setSelected] = useState<Selected>();
+  const load = useMemo(() => () => api.listWithdrawable(cursor), [api, cursor, listRevision]);
+  const [view, refresh] = useMemberResource(session, load, (data) => {
+    data.items.forEach((row) => session.recordVersion(row.contract_id, row.version));
+    // Only the confirmation belongs to this page. Pending commands survive
+    // a removed row and remain independently accessible in CommandResults.
+    setSelected(selection => selection && data.items.some(row =>
+      row.contract_id === selection.row.contract_id && row.version === selection.row.version
+    ) ? selection : undefined);
+  });
+
+  useEffect(() => setSelected(undefined), [state.authEpoch]);
+
+  // A definitive outcome from any entry also retires the original confirmation.
+  useEffect(() => {
+    if (!selected) return;
+    const id = selected.row.contract_id;
+    const key = slotKey(id, "withdrawal");
+    const pending = state.pendingBySlot[key];
+    if ((pending && pending.key !== selected.key) || state.settlementBySlot[key]?.command.key === selected.key
+        || selected.row.version < requiredVersion(state, id)) setSelected(undefined);
+  }, [selected, state]);
+
+  function withdrawCommand(row: WithdrawableAuthorization, key: string, policy: Pick<WithdrawalPage, "policy_version" | "policy_sha256">): Mutation {
+    return {
+      path: "/authorization", version: row.version, key,
+      body: { scopes: [], policy_version: policy.policy_version, policy_sha256: policy.policy_sha256 },
+    };
   }
 
   return <section className="member-workspace" aria-labelledby="member-withdrawal-heading">
     <h2 id="member-withdrawal-heading">撤回本人資料授權</h2>
-    {message && <p role={message.error ? "alert" : "status"}>{message.text}</p>}
     {view.kind === "loading" && <p role="status">載入可撤回授權…</p>}
     {view.kind === "failed" && <p role="alert">無法讀取授權。 <button onClick={refresh}>重試</button></p>}
     {view.kind === "ready" && <>
-      {view.data.items.length === 0 ? <p>目前沒有可撤回的資料授權。</p> : <ul>
-        {view.data.items.map((row) => <li key={row.contract_id}>
-          <p>契約 {row.contract_id} · 授權第 {row.authorization_version} 版 · {
-            row.scopes.map((scope) => scope === ANALYSIS ? "專屬投組分析" : "會員執行回報").join("、")
-          }</p>
-          {withdrawal?.row.contract_id === row.contract_id ? <div className="member-actions">
-            <button disabled={busy} onClick={() => void submit(withdrawal)}>確認撤回資料授權</button>
-            <button disabled={busy} onClick={() => setWithdrawal(undefined)}>取消</button>
-          </div> : <button disabled={busy || !!withdrawal} onClick={() => setWithdrawal({
-            row, page: view.data, key: idempotencyKey("member_authorization_withdrawal"),
-          })}>撤回這筆授權</button>}
-        </li>)}
+      {/* Empty pages carry no contract version. Detail can show a newer
+          grant, but only this independent list can offer withdrawal. */}
+      {view.data.items.length === 0 ? <p>
+        本頁清單未列出可撤回的資料授權。 <button onClick={refresh}>重新讀取本人授權</button>
+      </p> : <ul>
+        {view.data.items.map((row) => {
+          const key = slotKey(row.contract_id, "withdrawal");
+          const pending = state.pendingBySlot[key];
+          const busy = !!state.busyBySlot[key];
+          const locked = row.version < requiredVersion(state, row.contract_id);
+          return <li key={row.contract_id}>
+            {withdrawalUnverified(state, row.contract_id, row.version) || locked
+              ? <p>契約 {row.contract_id} · 授權現況待核對</p>
+              : reportingUnverified(state, row.contract_id, row.version, row.scopes)
+              ? <p>契約 {row.contract_id} · 專屬投組分析、會員執行回報待核對</p>
+              : <p>契約 {row.contract_id} · 授權第 {row.authorization_version} 版 · {
+              row.scopes.map((scope) => scope === ANALYSIS ? "專屬投組分析" : "會員執行回報").join("、")
+            }</p>}
+            {(() => {
+              const activeSelection = selected?.row.contract_id === row.contract_id && selected.row.version === row.version
+                && state.settlementBySlot[key]?.command.key !== selected.key ? selected : undefined;
+              const showSelected = !!activeSelection && (!pending || pending.key === activeSelection.key) && !locked;
+              if (busy) return <p role="status">送出中，請稍候…</p>;
+              if (showSelected && activeSelection) return <div className="member-actions">
+                {pending && <p role="alert">尚無法確認撤回結果，可重送原請求。</p>}
+                <button onClick={() => void session.run(api, row.contract_id, pending ?? withdrawCommand(activeSelection.row, activeSelection.key, activeSelection.policy))}>確認撤回資料授權</button>
+                <button onClick={() => setSelected(undefined)}>取消</button>
+              </div>;
+              if (pending) return <div className="member-actions">
+                <p role="alert">尚無法確認撤回結果，可重送原請求。</p>
+                <button onClick={() => void session.run(api, row.contract_id, pending)}>確認撤回資料授權</button>
+              </div>;
+              if (locked) return <div className="member-actions">
+                <button disabled>撤回這筆授權</button>
+                <button onClick={refresh}>重新讀取</button>
+              </div>;
+              return <div className="member-actions">
+                <button disabled={!!selected} onClick={() => setSelected({
+                  row, key: idempotencyKey("member_authorization_withdrawal"), policy: view.data,
+                })}>撤回這筆授權</button>
+              </div>;
+            })()}
+          </li>;
+        })}
       </ul>}
       <div className="member-actions">
-        {cursor && <button disabled={busy || !!withdrawal} onClick={() => setCursor(undefined)}>回授權第一頁</button>}
-        {view.data.next_cursor && <button disabled={busy || !!withdrawal}
+        {cursor && <button disabled={!!selected} onClick={() => setCursor(undefined)}>回授權第一頁</button>}
+        {view.data.next_cursor && <button disabled={!!selected}
           onClick={() => setCursor(view.data.next_cursor ?? undefined)}>下一頁授權</button>}
       </div>
     </>}
   </section>;
 }
 
-type Mutation = { path: string; body: object; version: number; key: string };
+function operation(command: Mutation) {
+  if (isWithdrawal(command)) return "撤回資料授權";
+  if (command.path === "/authorization") return "確認授權用途";
+  return command.path === "/portfolio" ? "關聯來源" : "本人回報";
+}
 
-function WorkspaceDetail({ api, contract, onBack }: { api: MemberPortfolioApi; contract: string; onBack: () => void }) {
-  const read = useMemo(() => () => api.get(contract), [api, contract]);
-  const [view, refresh] = useMemberResource(read);
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ kind: "error" | "ok"; text: string }>();
-  const [retry, setRetry] = useState<Mutation>();
+// A receipt proves a historical change. Only a read at the current floor
+// can also tell the member whether that authorization is still withdrawn.
+function withdrawalMessage(state: SessionState, contractId: string, settlement: Settlement, visible: boolean) {
+  if (settlement.outcome.kind === "conflict") {
+    return { error: true, text: "無法依原版本撤回，請核對重新載入的授權。" + settlement.outcome.message };
+  }
+  const settledVersion = settlement.outcome.version;
+  const requiredFloor = requiredVersion(state, contractId);
+  const current = visible ? state.verificationByContract[contractId]?.current : undefined;
+  const pending = state.pendingBySlot[slotKey(contractId, "action")];
+  // A grant may already have committed. A snapshot at its input version
+  // still describes the previous authorization, even after a failed reread.
+  const pendingGrant = pending?.path === "/authorization" && pending.version >= (current?.version ?? 0);
+  if (!current || current.version < requiredFloor || pendingGrant) {
+    return {
+      error: true,
+      text: `本次撤回命令本身確實已於版本 ${settledVersion} 生效，但目前無法核對現行授權是否仍維持此結果，現況待查，請重新整理後再確認。`,
+    };
+  }
+  const stillWithdrawn = !current.authorization || current.authorization.scopes.length === 0;
+  return stillWithdrawn
+    ? { error: false, text: `已撤回資料授權（本次命令已於版本 ${settledVersion} 生效）。` }
+    : {
+      error: true,
+      text: `本次撤回命令本身確實已於版本 ${settledVersion} 生效，但契約目前已有新的授權（版本 ${current.authorization?.version ?? "未知"}）`
+        + "，資料授權目前仍為有效，並非目前已撤回。請至工作區詳情頁確認現行授權。",
+    };
+}
+
+function CommandResults({ api, session, state, contract, execute, visibleRows, canBind }: SessionProps & {
+  visibleRows?: WorkspaceSummary[];
+  canBind?: boolean;
+  contract?: string; execute?: (command: Mutation) => void;
+}) {
+  const matches = (key: string) => !contract || contractOfSlotKey(key) === contract;
+  const pending = Object.entries(state.pendingBySlot).filter(([key]) => matches(key));
+  const settled = Object.entries(state.settlementBySlot).filter(([key]) => matches(key));
+  if (!pending.length && !settled.length) return null;
+  return <section aria-labelledby="member-unresolved-heading">
+    <h2 id="member-unresolved-heading">命令結果</h2>
+    <ul>
+      {pending.map(([key, command]) => {
+        const id = contractOfSlotKey(key);
+        const label = `契約 ${id} · ${operation(command)} · 版本 ${command.version}`;
+        return <li key={key}>
+          {state.busyBySlot[key] ? <p role="status">{label} · 送出中，請稍候…</p> : <>
+            <p role="alert">{label} · {!contract && isWithdrawal(command) ? "尚無法確認撤回結果，可重送原請求。" : UNKNOWN_RESULT_TEXT}</p>
+            {command.path === "/portfolio" && !canBind
+              ? <p>{contract ? "請重讀資料以核對來源綁定權限。" : "請先開啟契約並核對來源綁定權限。"}</p>
+              : <button aria-label={`重送原請求 · ${label}`} onClick={() => execute ? execute(command) : void session.run(api, id, command)}>重送原請求</button>}
+          </>}
+        </li>;
+      })}
+      {settled.map(([key, settlement]) => {
+        const id = contractOfSlotKey(key);
+        const { command, outcome } = settlement;
+        const message = !contract && isWithdrawal(command)
+          ? withdrawalMessage(state, id, settlement, !!visibleRows?.some(row => row.contract_id === id))
+          : outcome.kind === "ok"
+            ? { error: false, text: `已儲存。本次命令本身已於版本 ${outcome.version} 生效。` }
+            : { error: true, text: outcome.message };
+        return <li key={key}>
+          <p role={message.error ? "alert" : "status"}>
+            契約 {id} · {operation(command)} · 原版本 {command.version} · {message.text}
+          </p>
+        </li>;
+      })}
+    </ul>
+  </section>;
+}
+
+function WorkspaceDetail({ api, fetcher, session, state, contract, onBack }: SessionProps & {
+  fetcher: typeof fetch; contract: string; onBack: () => void;
+}) {
+  const read = useMemo(() => () => session.read(api, contract), [api, contract, session]);
+  const [view, refresh] = useMemberResource(session, read);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
-
+  const keys = [slotKey(contract, "action"), slotKey(contract, "withdrawal")];
+  const busy = keys.some(key => state.busyBySlot[key]);
+  const pending = keys.some(key => state.pendingBySlot[key]);
+  const locked = view.kind === "ready" && view.data.version < requiredVersion(state, contract);
+  const uncertain = view.kind === "ready" && withdrawalUnverified(state, contract, view.data.version);
+  const canBind = view.kind === "ready" && !state.deniedByContract[contract] && !locked && !uncertain
+    && view.data.allowed_actions.includes("bind_member_portfolio_source");
+  const draft = canBind ? state.sourceDraftByContract[contract] : undefined;
   const execute = async (command: Mutation) => {
-    setBusy(true);
-    setResult(undefined);
-    try {
-      await api.mutate(contract, command.path, command.version, command.key, command.body);
-      setRetry(undefined);
-      setResult({ kind: "ok", text: "已儲存。" });
-      refresh();
-    } catch (error) {
-      if (error instanceof MemberWorkspaceError && error.status < 500) {
-        setRetry(undefined);
-        setResult({
-          kind: "error", text: error.status === 412 ? "工作區已更新。請確認最新版本後再送出。"
-            : ERROR_TEXT[error.code] ?? "無法儲存，請核對輸入與使用身分。",
-        });
-        if (error.status === 412 || error.status === 403 || error.status === 404) refresh();
-      } else {
-        setRetry(command);
-        setResult({ kind: "error", text: "尚無法確認儲存結果。可沿用原請求重試，或重讀資料。" });
-      }
-    } finally {
-      setBusy(false);
-    }
+    const outcome = await session.run(api, contract, command);
+    if (!outcome || outcome.kind === "unknown") return;
+    if (outcome.kind === "conflict" && ![412, 403, 404].includes(outcome.status)) return;
+    if (canAutoRead(session.snapshot(), contract, outcome.kind === "ok" ? command : undefined)) refresh();
   };
 
   return <div className="member-workspace">
     <button onClick={onBack} className="member-back" disabled={busy}>返回契約清單</button>
-    <h2 tabIndex={-1} ref={heading}>契約 {contract}</h2>
-    {result && <p role={result.kind === "error" ? "alert" : "status"}>{result.text}</p>}
-    {retry && <div className="member-actions">
-      <button disabled={busy} onClick={() => void execute(retry)}>重送原請求</button>
-      <button disabled={busy} onClick={() => { setRetry(undefined); setResult(undefined); refresh(); }}>重讀資料</button>
+    {draft && !pending && <div className="member-actions">
+      <span role="status">返回清單或切換工作區會保留本次登入的來源草稿。</span>
+      <button onClick={() => session.setSourceDraft(contract)}>捨棄來源草稿</button>
     </div>}
+    <h2 tabIndex={-1} ref={heading}>契約 {contract}</h2>
+    <CommandResults api={api} session={session} state={state} contract={contract} execute={execute} canBind={canBind} />
+    {pending && <button onClick={refresh}>重讀資料</button>}
+    {uncertain && <p role="alert">撤回後的授權、來源與決策待核對。</p>}
+    {locked && <p role="alert">工作區已更新。請重新讀取最新版本後再送出。 <button onClick={refresh}>重新讀取最新版本</button></p>}
+    {state.deniedByContract[contract] && <p role="alert">
+      無法檢視此工作區。{view.kind === "failed" && view.error instanceof MemberWorkspaceError && view.error.status === 401
+        ? "請重新登入後再試。" : "請確認使用身分及契約。"}{!pending && <button onClick={refresh}>重試</button>}
+    </p>}
     {view.kind === "loading" && <p role="status">載入工作區…</p>}
-    {view.kind === "failed" && <p role="alert">{loadError(view.error)} <button onClick={refresh}>重試</button></p>}
-    {view.kind === "ready" && <WorkspaceContent
+    {view.kind === "failed" && !state.deniedByContract[contract] && <p role="alert">{loadError(view.error)} <button onClick={refresh}>重試</button></p>}
+    {view.kind === "ready" && !state.deniedByContract[contract] && <WorkspaceContent
       key={view.data.version}
       data={view.data}
-      disabled={busy || !!retry}
-      submit={(path, body) => void execute({ path, body, version: view.data.version, key: idempotencyKey("member_workspace") })}
+      api={api}
+      fetcher={fetcher}
+      onExpired={() => session.expireLogin()}
+      onWorkspaceChanged={refresh}
+      sourceEditor={canBind ? { draft, edit: next => session.setSourceDraft(contract, next) } : undefined}
+      stale={locked || uncertain}
+      reportingPending={reportingUnverified(state, contract, view.data.version, view.data.authorization?.scopes ?? [])}
+      disabled={pending || locked}
+      submit={(path, body) => void execute({
+        path, body, version: view.data.version, key: idempotencyKey("member_workspace"),
+      })}
     />}
   </div>;
 }
 
-function WorkspaceContent({ data, disabled, submit }: {
-  data: Workspace; disabled: boolean; submit: (path: string, body: object) => void;
+function SourceBindingForm({ data, draft, disabled, edit, submit }: SourceEditor & {
+  data: Workspace; disabled: boolean; submit: (body: object) => void;
+}) {
+  if (draft && draft.version !== data.version) {
+    return <StatePanel kind="changed" viewed={String(draft.version)} current={String(data.version)}
+      differences={<dl className="member-fields">
+        <div><dt>草稿來源快照 ID</dt><dd>{draft.source || "未填寫"}</dd></div>
+        <div><dt>目前來源快照 ID</dt><dd>{data.portfolio?.source_snapshot_id ?? "未關聯"}</dd></div>
+        <div><dt>草稿顧問 ID</dt><dd>{draft.advisor || "未填寫"}</dd></div>
+        <div><dt>目前顧問 ID</dt><dd>{data.portfolio?.advisor_id ?? "未指派"}</dd></div>
+      </dl>}
+      reapplyValid={disabled ? undefined : () => edit({ ...draft, version: data.version })}
+    />;
+  }
+  const { version } = data;
+  const { source, advisor } = draft ?? { source: "", advisor: data.portfolio?.advisor_id ?? "" };
+  const canSubmit = !disabled && !!source.trim() && !!advisor.trim();
+  return <form className="lookup" onSubmit={event => {
+    event.preventDefault();
+    if (canSubmit) submit({ source_snapshot_id: source.trim(), advisor_id: advisor.trim() });
+  }}>
+    <label>已驗證來源快照 ID<input value={source} onChange={event => edit({ version, source: event.target.value, advisor })} required disabled={disabled} /></label>
+    <label>指派顧問 ID<input value={advisor} onChange={event => edit({ version, source, advisor: event.target.value })} required disabled={disabled} /></label>
+    <button type="submit" disabled={!canSubmit}>儲存來源與 Agent 關聯</button>
+  </form>;
+}
+
+function WorkspaceContent({ data, api, fetcher, onExpired, onWorkspaceChanged, sourceEditor, stale, reportingPending, disabled, submit }: {
+  api: MemberPortfolioApi; fetcher: typeof fetch; onExpired: () => void; onWorkspaceChanged: () => void;
+  sourceEditor?: SourceEditor;
+  data: Workspace; stale: boolean; reportingPending: boolean; disabled: boolean; submit: (path: string, body: object) => void;
 }) {
   const [reporting, setReporting] = useState(data.authorization?.scopes.includes(REPORTING) ?? false);
-  const [source, setSource] = useState("");
-  const [advisor, setAdvisor] = useState(data.portfolio?.advisor_id ?? "");
+  const evidence = useReportEvidence(fetcher, stale ? null : data, onExpired);
+  const outcomes = useExecutionOutcome(api, stale ? null : data, onExpired);
+  const canViewOutcome = !stale && !reportingPending && (data.authorization?.scopes.includes(REPORTING) ?? false);
   const updateAuthorization = (scopes: Purpose[]) => submit("/authorization", {
     scopes, policy_version: data.policy_version, policy_sha256: data.policy_sha256,
   });
 
   return <>
-    <p role="status">{STATE[data.status]}・工作區版本 {data.version}</p>
+    <p role="status">{stale ? "資料已過時，僅供比對" : STATE[data.status]}・工作區版本 {data.version}</p>
     {data.entitlement_valid_until && <p>親帶權益效期 <time>{data.entitlement_valid_until}</time></p>}
     <section className="panel member-workspace">
       <h3>資料授權</h3>
       <p>{data.policy_text} 正式政策待核定（{data.policy_status}）。</p>
       <dl className="member-fields">
-        <div><dt>授權用途</dt><dd>{data.authorization?.scopes.includes(ANALYSIS) ? "專屬投組分析" : "尚無有效用途授權"}
-          {data.authorization?.scopes.includes(REPORTING) ? "、會員執行回報" : ""}</dd></div>
+        <div><dt>{stale ? "歷史授權用途" : "授權用途"}</dt><dd>{data.authorization?.scopes.includes(ANALYSIS) ? "專屬投組分析" : "尚無有效用途授權"}
+          {reportingPending ? "、會員執行回報待核對" : data.authorization?.scopes.includes(REPORTING) ? "、會員執行回報" : ""}</dd></div>
         <div><dt>政策版次</dt><dd>{data.policy_version}</dd></div>
         {data.authorization && <>
           <div><dt>授權版本</dt><dd>{data.authorization.version}</dd></div>
@@ -241,7 +734,7 @@ function WorkspaceContent({ data, disabled, submit }: {
         </>}
       </dl>
       {data.allowed_actions.includes("set_member_portfolio_authorization") && <div className="member-workspace">
-        <label><input type="checkbox" disabled={disabled} checked={reporting} onChange={(event) => setReporting(event.target.checked)} />
+        <label><input type="checkbox" disabled={disabled} checked={!reportingPending && reporting} onChange={(event) => setReporting(event.target.checked)} />
           同時允許本人回報採納與執行狀態</label>
         <div className="member-actions">
           {data.entitlement_id && <button disabled={disabled} onClick={() => updateAuthorization(reporting ? [ANALYSIS, REPORTING] : [ANALYSIS])}>確認授權用途</button>}
@@ -257,7 +750,7 @@ function WorkspaceContent({ data, disabled, submit }: {
     </section>
     <section className="panel member-workspace">
       <h3>Agent 與資料來源</h3>
-      {data.portfolio ? <dl className="member-fields">
+      {stale ? <p>請重新讀取以核對目前來源。</p> : data.portfolio ? <dl className="member-fields">
         <div><dt>Member Portfolio reference</dt><dd>{data.portfolio.member_portfolio_ref}</dd></div>
         <div><dt>Pantheon Agent reference</dt><dd>{data.portfolio.agent_ref}</dd></div>
         <div><dt>會員持倉來源</dt><dd>{data.portfolio.source_kind === "member_self_report" ? "會員自行提供" : "會員授權來源"}・{data.portfolio.source_ref}</dd></div>
@@ -273,19 +766,15 @@ function WorkspaceContent({ data, disabled, submit }: {
           {row.bound_at}・{row.source_ref}・{row.agent_ref}・Profile {row.profile_version}
         </li>)}</ul>
       </details>}
-      {data.allowed_actions.includes("bind_member_portfolio_source") && <form className="lookup" onSubmit={(event) => {
-        event.preventDefault();
-        submit("/portfolio", { source_snapshot_id: source.trim(), advisor_id: advisor.trim() });
-      }}>
-        <label>已驗證來源快照 ID<input value={source} onChange={(event) => setSource(event.target.value)} required disabled={disabled} /></label>
-        <label>指派顧問 ID<input value={advisor} onChange={(event) => setAdvisor(event.target.value)} required disabled={disabled} /></label>
-        <button type="submit" disabled={disabled || !source.trim() || !advisor.trim()}>儲存來源與 Agent 關聯</button>
-      </form>}
+      {sourceEditor && <SourceBindingForm {...sourceEditor} data={data} disabled={disabled}
+        submit={body => submit("/portfolio", body)} />}
     </section>
     <section className="panel member-workspace">
       <h3>專屬決策與採納回報</h3>
-      {!data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
-      {data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row}
+      {stale && <p>請重新讀取以核對目前決策。</p>}
+      {!stale && !data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
+      {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row} evidence={evidence}
+        outcomes={outcomes} onWorkspaceChanged={onWorkspaceChanged} canViewOutcome={canViewOutcome && !!row.publication_id}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
         disabled={disabled}
         submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)} />)}
@@ -303,8 +792,11 @@ function WorkspaceContent({ data, disabled, submit }: {
   </>;
 }
 
-function DecisionCard({ row, canReport, disabled, submit }: {
-  row: DecisionReference; canReport: boolean; disabled: boolean; submit: (body: object) => void;
+function DecisionCard({ row, evidence, outcomes, onWorkspaceChanged, canViewOutcome, canReport, disabled, submit }: {
+  evidence: ReturnType<typeof useReportEvidence>;
+  outcomes: ReturnType<typeof useExecutionOutcome>;
+  onWorkspaceChanged: () => void;
+  row: DecisionReference; canViewOutcome: boolean; canReport: boolean; disabled: boolean; submit: (body: object) => void;
 }) {
   const [adoption, setAdoption] = useState<AdoptionStatus>("adopted");
   const [executedAt, setExecutedAt] = useState("");
@@ -312,9 +804,9 @@ function DecisionCard({ row, canReport, disabled, submit }: {
   return <article className="member-decision">
     <h4>決策 {row.decision_id}</h4>
     <p>決策時間 {row.decided_at}</p>
-    <p>{row.research_kind === "shared" ? "共用研究" : row.research_kind === "supplemental" ? "個別補充分析" : "待研究關聯"}
-      {row.report_version_id && `・報告版本 ${row.report_version_id}`}</p>
+    <ReportEvidencePanel row={row} evidence={evidence} />
     <p>{ADOPTION[row.adoption_status]}・{EXECUTION[row.execution_status]}</p>
+    {canViewOutcome && <ExecutionOutcomesPanel row={row} outcome={outcomes} onWorkspaceChanged={onWorkspaceChanged} />}
     {canReport && <form className="lookup" onSubmit={(event) => {
       event.preventDefault();
       submit({

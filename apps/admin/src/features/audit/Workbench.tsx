@@ -1,23 +1,37 @@
 import { useEffect, useState } from "react";
-import { type Assignment, type AuditApi, type Plan, type Workspace, findingStates, kinds, planStates } from "./api";
-import { Action, Note, field } from "./forms";
+import { type Assignment, type AuditApi, type FindingExtensions, type Plan, type Workspace, findingStates, kinds, planStates } from "./api";
+import { Action, CommandView, Note, UnknownCommands, field } from "./forms";
+import { FindingExtension } from "./FindingExtension";
 import { FindingHistory, NewPlan, PlanDetail } from "./Plan";
 import "./audit.css";
 
-function AssignmentPanel({ api, row, onSaved }: { api: AuditApi; row: Assignment; onSaved: () => void }) {
+function AssignmentPanel({ api, row, onSaved, onExtensionSaved }: {
+  api: AuditApi;
+  row: Assignment;
+  onSaved: (historical: boolean) => void;
+  onExtensionSaved: (saved: FindingExtensions, historical: boolean) => void;
+}) {
+  const path = `/plans/${row.plan_id}/findings/${row.id}/remediation`;
+  const [extension, setExtension] = useState<FindingExtensions>();
   return <details>
     <summary>{row.title} · {findingStates[row.state]}</summary>
-    <FindingHistory finding={row} />
+    <UnknownCommands api={api} path={path} />
+    <FindingHistory finding={row} extension={extension} />
     {(row.state === "open" || row.state === "returned") &&
-      <Action label={row.state === "returned" ? "重新提送補正" : "提交改善證據"} version={row.version}
-        submit={async (data, key) => {
-          await api.post(`/plans/${row.plan_id}/findings/${row.id}/remediation`, {
-            summary: field(data, "summary"), evidence_text: field(data, "evidence"),
-          }, key, row.version);
-          onSaved();
+      <Action scope="target" label={row.state === "returned" ? "重新提送補正" : "提交改善證據"} version={row.version}
+        submit={(data, intent) => api.post<{ finding: Assignment }>(path, {
+          summary: field(data, "summary"), evidence_text: field(data, "evidence"),
+        }, intent, row.version)}
+        onSaved={({ finding }) => {
+          if (finding?.plan_id !== row.plan_id || finding.id !== row.id) {
+            throw new Error("回應與提交的缺失不符，請重新載入工作區核對。");
+          }
+          onSaved(finding.version <= row.version);
         }}>
         <Note name="summary" label="改善說明" /><Note name="evidence" label="合成改善證據" max={4000} />
       </Action>}
+    <FindingExtension api={api} planId={row.plan_id} finding={row} version={row.version} mode="request"
+      extension={extension} onLoaded={setExtension} onSaved={onExtensionSaved} />
   </details>;
 }
 
@@ -90,36 +104,51 @@ function AuditSession({ api }: { api: AuditApi }) {
     select(selected);
   };
   const savedPlan = (saved: Plan) => {
-    setSelected(saved.id);
-    setPlan(saved);
+    // Replaying an earlier command can return a valid but historical receipt.
+    const historical = plan?.id === saved.id && saved.version <= plan.version;
+    if (!historical) setPlan(saved);
     setDetailError("");
-    setCreating(false);
-    setNotice(`已保存 ${saved.title} · ${planStates[saved.state]}`);
+    setNotice(historical ? `已核對原請求回執（版本 ${saved.version}）。請以最新計畫為準。`
+      : `已保存 ${saved.title} · ${planStates[saved.state]}`);
     setTick((n) => n + 1);
     setDetailTick((n) => n + 1);
   };
-  const savedFinding = () => {
-    setNotice("已提交改善證據，等候指定內稽複查。");
+  const createdPlan = (saved: Plan) => {
+    setSelected(saved.id);
+    setCreating(false);
+    savedPlan(saved);
+  };
+  const savedFinding = (historical: boolean) => {
+    setNotice(historical ? "已核對原請求回執。請以最新改善紀錄為準。" : "已提交改善證據，等候指定內稽複查。");
     setTick((n) => n + 1);
   };
+  const savedExtension = (saved: FindingExtensions, historical: boolean, fromPlan: boolean) => {
+    setNotice(historical
+      ? `已核對原請求回執（版本 ${saved.version}）。請以最新展延紀錄為準。`
+      : fromPlan ? "已保存展延核定結果。" : "已提交展延申請，等候指定獨立複查者核定。");
+    setTick((n) => n + 1);
+    if (fromPlan) setDetailTick((n) => n + 1);
+  };
 
-  return <div className="audit-workspace">
+  const content = <div className="audit-workspace">
     <section className="panel">
       <h3>年度／專案稽核</h3>
       {!workspaceError && <button type="button" onClick={refresh}>重新載入</button>}
       {notice && <p role="status">{notice}</p>}
       {workspaceError ? <p role="alert">{workspaceError} <button type="button" onClick={() => changePage(cursor)}>重新載入工作區</button></p> :
         !workspace ? <p role="status">載入稽核工作區中…</p> : <>
+        {workspace.reviewers.length > 0 && <UnknownCommands api={api} path="/plans" />}
         {workspace.reviewers.length > 0 &&
           <button type="button" onClick={() => setCreating((show) => !show)}>{creating ? "關閉新增計畫" : "新增稽核計畫"}</button>}
-        {creating && workspace.reviewers.length > 0 && <NewPlan api={api} reviewers={workspace.reviewers} onSave={savedPlan} />}
+        {creating && workspace.reviewers.length > 0 && <NewPlan api={api} reviewers={workspace.reviewers} onSave={createdPlan} />}
         {workspace.plans.length > 0 && <ul>
           {workspace.plans.map((row) => <li key={row.id}><button type="button" aria-pressed={row.id === selected} onClick={() => select(row.id)}>
             {row.title} · {kinds[row.kind]} · {planStates[row.state]}</button></li>)}
         </ul>}
         {workspace.assignments.length > 0 && <section aria-label="我的缺失改善">
           <h4>我的缺失改善</h4>
-          {workspace.assignments.map((row) => <AssignmentPanel key={row.id} api={api} row={row} onSaved={savedFinding} />)}
+          {workspace.assignments.map((row) => <AssignmentPanel key={`${row.plan_id}:${row.id}`} api={api} row={row}
+            onSaved={savedFinding} onExtensionSaved={(saved, historical) => savedExtension(saved, historical, false)} />)}
         </section>}
         {!workspace.plans.length && !workspace.assignments.length && <p>尚無指派的計畫或改善事項。</p>}
         {cursor && <button type="button" onClick={() => changePage("")}>回第一頁</button>}
@@ -127,7 +156,11 @@ function AuditSession({ api }: { api: AuditApi }) {
       </>}
     </section>
     {detailError ? <p role="alert">{detailError} <button type="button" onClick={() => select(selected)}>重新載入計畫</button></p> :
-      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan} /> :
+      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan}
+        onExtensionSaved={(saved, historical) => savedExtension(saved, historical, true)} /> :
       selected && workspace && <p role="status">載入計畫中…</p>}
   </div>;
+  // select advances detailTick on every selection, page change and reload.
+  // Opening or closing the creation form also changes the active work.
+  return <CommandView.Provider value={`${detailTick}:${creating}`}>{content}</CommandView.Provider>;
 }

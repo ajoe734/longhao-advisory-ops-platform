@@ -32,6 +32,27 @@ def test_workbench_survives_extra_seeds(desktop):
     s.call("member-a", "GET", "/work-items", expect=(403,))
 
 
+def test_workbench_seeds_resolve_by_citing_a_real_outbound_contact(desktop):
+    """Each synthetic closure must reference its own independently attested call."""
+    s, _ = desktop
+    work = s.call("service-agent", "GET", "/work-items").body["items"]
+    seeded = [row for row in work if "合成瀏覽器驗收案件 " in str(row)]
+    assert len(seeded) == 12
+    case_id = seeded[0]["work_item_id"].split(":", 1)[1]
+    case = s.call("service-agent", "GET", f"/service-cases/{case_id}").body
+    assert case["state"] == "resolved"
+    interactions = s.call("service-agent", "GET", f"/service-cases/{case_id}/interactions").body["items"]
+    outbound = [row for row in interactions if row["direction"] == "outbound"]
+    assert len(outbound) == 1 and outbound[0]["channel"] == "phone"
+    assert s.service("M13", "contact_evidence").result(
+        s.world.tenant_id, case_id, outbound[0]["id"], outbound[0]["content_asset_id"],
+    ) == "notified"
+    records = s.world.modules["M13"].repository.snapshot().case_resolutions.values()
+    notices = {row.case_id: row.customer_notice_evidence_id for row in records}
+    assert notices[case_id] == outbound[0]["content_asset_id"]
+    assert len({notices[row["work_item_id"].split(":", 1)[1]] for row in seeded}) == 12
+
+
 def test_revocation_after_lookup(desktop):
     s, plan = desktop
     check_revocation(s, plan)

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Callable
 
+from . import filing
 from .domain import (
     ActorContext,
     AmlCaseAction,
@@ -15,7 +17,9 @@ from .domain import (
     AuditEvent,
     BusinessClearance,
     ConflictError,
+    DependencyUnavailableError,
     DomainError,
+    FilingRevision,
     ForbiddenError,
     IdempotencyReceipt,
     Job,
@@ -33,8 +37,8 @@ from .domain import (
     utc_now,
     wire_time,
 )
-from .ports import ApplicationAccessPort, EvidencePort, OriginalPaymentPort, ScreeningProviderPort
-from .repository import InMemoryRepository, StoreState
+from .ports import ApplicationAccessPort, EvidencePort, FilingProviderPort, OriginalPaymentPort, ScreeningProviderPort
+from .repository import Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -57,8 +61,8 @@ _DECISION_VALUES = {"approve", "deny", "request_information"}
 _RISK_VALUES = {"low", "standard", "high"}
 _CASE_RESOLVED = {"cleared", "rejected", "closed"}
 # A "clear" screening result must never auto-approve while any case for the
-# same application/customer is still unresolved or was previously rejected;
-# only a case that was itself cleared may be superseded by a fresh clear.
+# same application/customer is still unresolved or was rejected without a
+# later supervisor release (see _blocking_case_for).
 _CASE_BLOCKS_AUTO_CLEAR = {"open", "under_review", "escalated", "rejected", "closed"}
 
 # Deterministic synthetic system actor used for automated screening/outcome
@@ -94,6 +98,7 @@ class _Outcome:
     # primary aggregate (e.g. a business_clearance.changed event emitted from a
     # screening or case command carries the clearance's own version).
     events: tuple[tuple[str, str, int, dict[str, Any]], ...] = ()
+    audit_action: str | None = None
 
 
 class AmlCftService:
@@ -107,24 +112,34 @@ class AmlCftService:
 
     def __init__(
         self,
-        repository: InMemoryRepository,
+        repository: Repository,
         screening_provider: ScreeningProviderPort,
         evidence: EvidencePort,
         application_access: ApplicationAccessPort,
         *,
         original_payments: OriginalPaymentPort | None = None,
+        filing_provider: FilingProviderPort | None = None,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
-        if environment == "production" and any(
-            getattr(adapter, "is_fake", False) for adapter in (repository, screening_provider, evidence, application_access, original_payments)
+        if environment not in {"test", "development"} and any(
+            adapter is not None and getattr(adapter, "is_fake", True)
+            for adapter in (repository, screening_provider, evidence, application_access, original_payments, filing_provider)
         ):
             raise RuntimeError("fake M04 adapters are forbidden in production")
+        if environment == "production":
+            from .postgres_repository import PostgresRepository
+
+            if not isinstance(repository, PostgresRepository) or repository.uses_test_archive:
+                raise RuntimeError("production M04 requires persistent restricted storage")
+        if filing_provider is not None and (environment == "production" or not filing_provider.is_fake):
+            raise RuntimeError("M04 filing channel pending policy and provider approval")
         self.repository = repository
         self.screening_provider = screening_provider
         self.evidence = evidence
         self.application_access = application_access
         self.original_payments = original_payments
+        self.filing_provider = filing_provider
         self._clock = clock
 
     # ---- commands ---------------------------------------------------------
@@ -340,11 +355,16 @@ class AmlCftService:
             screening.updated_at = now
 
             events: list[tuple[str, str, int, dict[str, Any]]] = []
-            if screening.state == "clear":
+            current = self._latest_clearance(state, context.tenant_id, screening.application_id)
+            if current is not None and current.decision == "denied" and screening.state in {"clear", "error"}:
+                # Only a new supervisor decision may change a denied relationship.
+                # Keep the check itself, without superseding that decision.
+                screening.manual_required = screening.state == "error"
+            elif screening.state == "clear":
                 blocking_case = self._blocking_case_for(state, context.tenant_id, screening.application_id, screening.customer_id)
                 if blocking_case is not None:
-                    # A prior possible/confirmed match (or rejection) for this
-                    # application/customer is still unresolved: a later clean
+                    # A prior possible/confirmed match (or unreleased rejection)
+                    # for this application/customer still stands: a later clean
                     # screening must never silently re-approve over it.
                     screening.expires_at = None
                     clearance = self._append_clearance(
@@ -462,6 +482,110 @@ class AmlCftService:
             return _Outcome(case.to_api(self._case_actions(case, context)), 200, "aml_case", case.id, case.version, events=tuple(events))
 
         return self._run_command(context, "add_aml_case_action", idempotency_key, {"aml_case_id": aml_case_id, **body}, correlation_id, mutate)
+
+    def command_aml_filing(
+        self, context: ActorContext, aml_case_id: str, body: dict[str, Any], *,
+        expected_version: int | None, idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Internal S17.3 command. Replaying the original submit is the only recovery path."""
+        operation = "command_aml_filing"
+        correlation_id = self._correlation(correlation_id)
+        self._authorize_staff(context, _AML_ROLES, action=operation, correlation_id=correlation_id)
+        body = deepcopy(body)
+        action = filing.action_for(body)
+        roles = {"aml_supervisor"} if action in {"approve", "return"} else {"aml_officer"}
+        self._authorize_staff(context, roles, action=operation, correlation_id=correlation_id)
+        context = replace(context, actor_id=require_uuid(context.actor_id, "actor_id"))
+        case_id = require_uuid(aml_case_id, "aml_case_id")
+        if expected_version is not None and type(expected_version) is not int:
+            raise ValidationError("invalid expected version")
+        if not isinstance(idempotency_key, str) or not _KEY_RE.fullmatch(idempotency_key):
+            raise ValidationError("invalid Idempotency-Key")
+        # Scope the key across all filing actions. Only an opaque value reaches the case event.
+        key = canonical_hash([operation, context.tenant_id, context.actor_id, idempotency_key])
+        request = {"case_id": case_id, "expected_version": expected_version, "body": body}
+        scope = (context.tenant_id, case_id)
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, *scope)
+            self._cas(case.version, expected_version)
+            revision = filing.advance(
+                state.filings.setdefault(scope, []), case, context.actor_id, body,
+                self._clock(), self.evidence, self.filing_provider,
+            )
+            return self._filing_outcome(case, revision, f"{action}_aml_filing")
+
+        # Commit the immutable intent, audit, outbox and command receipt before any remote call.
+        result = self._run_command(context, operation, key, request, correlation_id, mutate, filing_case_id=case_id)
+        if action != "submit":
+            return replace(result, etag=self._etag(result.data["version"]))
+
+        # Never resolve a historical replay against a newer correction.
+        index = result.data["revision"] - 1
+        original = self.repository.read(
+            lambda state: state.filings[scope][index], scope=Scope(context.tenant_id, "filing", case_id),
+        )
+        if original.receipt:
+            return ServiceResponse(filing.summary(original), 200, self._etag(original.case_version), True)
+        receipt = filing.contact_provider(self.filing_provider, original, lookup_only=result.idempotency_replayed)
+        if receipt is None:
+            return replace(result, etag=self._etag(result.data["version"]))
+
+        def record(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, *scope)
+            history = state.filings[scope]
+            if history[-1] != original:
+                raise ConflictError("filing intent changed", code="filing_intent_changed")
+            receipt_key = (context.tenant_id, receipt.provider, receipt.receipt_id)
+            if receipt_key in state.filing_receipts:
+                raise ConflictError("receipt already recorded", code="duplicate_filing_receipt")
+            state.filing_receipts[receipt_key] = receipt.submission_id
+            history[index] = replace(original, case_version=case.version + 1, receipt=receipt, received_at=self._clock())
+            return self._filing_outcome(case, history[index], "record_aml_filing_receipt")
+
+        # Race-safe even when lookup and the original response arrive simultaneously.
+        record_key = canonical_hash(["record_aml_filing_receipt", context.tenant_id, receipt.submission_id])
+        confirmed = self._run_command(
+            context, "record_aml_filing_receipt", record_key, asdict(receipt), correlation_id, record,
+            filing_case_id=case_id,
+        )
+        return replace(
+            confirmed, etag=self._etag(confirmed.data["version"]),
+            idempotency_replayed=result.idempotency_replayed or confirmed.idempotency_replayed,
+        )
+
+    def _filing_outcome(self, case: AmlCaseFile, row: FilingRevision, action: str) -> _Outcome:
+        case.version = row.case_version
+        case.updated_at = self._clock()
+        return _Outcome(
+            filing.summary(row), 202 if row.state == "pending" else 200, "aml_case", case.id, case.version,
+            events=(("aml.case_changed", case.id, case.version, case_changed_payload(case)),),
+            audit_action=action,
+        )
+
+    def get_aml_filing(
+        self, context: ActorContext, aml_case_id: str, *, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Dedicated restricted read. Do not expand generic case, audit-grant or clearance views."""
+        operation = "get_aml_filing"
+        correlation_id = self._correlation(correlation_id)
+        self._authorize_staff(context, _AML_ROLES, action=operation, correlation_id=correlation_id)
+        case_id = require_uuid(aml_case_id, "aml_case_id")
+
+        def query(state: StoreState) -> ServiceResponse:
+            case = self._stored_case(state, context.tenant_id, case_id)
+            history = state.filings.get((context.tenant_id, case_id), [])
+            self._audit(state, context, operation, "aml_case", case_id, case.version, correlation_id, "succeeded")
+            return ServiceResponse(
+                {"version": case.version, "revisions": [filing.detail(row) for row in history]},
+                etag=self._etag(case.version),
+            )
+
+        try:
+            return self.repository.atomic(query, scope=Scope(context.tenant_id, "filing", case_id))
+        except DomainError as exc:
+            self._audit_failure(context, operation, correlation_id, exc.code)
+            raise
 
     def decide_aml_case(
         self,
@@ -632,7 +756,7 @@ class AmlCftService:
                 "allowed_actions": ["refer_third_party_payment"] if self._staff(context, _FINANCE_ROLES) else [],
             })
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, "clearance"))
 
     def _case_detail(self, state: StoreState, case: AmlCaseFile, context: ActorContext) -> dict[str, Any]:
         screenings = [state.screenings[(case.tenant_id, ref)] for ref in case.screening_ids]
@@ -726,7 +850,7 @@ class AmlCftService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, "cases"))
 
     def get_aml_case(self, context: ActorContext, aml_case_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         aml_case_id = require_uuid(aml_case_id, "aml_case_id")
@@ -743,7 +867,10 @@ class AmlCftService:
             return ServiceResponse(self._case_detail(state, case, context), etag=self._etag(case.version))
 
         try:
-            return self.repository.atomic(query)
+            if not self._staff(context, _AML_ROLES) and not self._is_scoped_auditor(context):
+                raise ForbiddenError("actor cannot read this AML case")
+            auditor = None if self._staff(context, _AML_ROLES) else context.actor_id
+            return self.repository.atomic(query, scope=Scope(context.tenant_id, "cases", aml_case_id, auditor_id=auditor))
         except DomainError as exc:
             self._audit_failure(context, "get_aml_case", correlation_id, exc.code, aml_case_id)
             raise
@@ -768,7 +895,7 @@ class AmlCftService:
                 return ServiceResponse(self._nullable_clearance_payload(synthetic, now))
             return ServiceResponse(clearance.to_api([], as_of=now), etag=self._etag(clearance.version))
 
-        return self.repository.atomic(query)
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, "clearance"))
 
     # ---- internal administrative capability (not yet a public route) -----
 
@@ -804,7 +931,7 @@ class AmlCftService:
             state.read_grants[(context.tenant_id, grant.id)] = grant
             return grant
 
-        return self.repository.atomic(save)
+        return self.repository.atomic(save, scope=Scope(context.tenant_id, "cases", case_id))
 
     def apply_legal_hold(self, context: ActorContext, case_id: str, *, reason_code: str) -> AmlCaseFile:
         """Fail-closed internal retention capability pending shared core.legal_hold API."""
@@ -820,7 +947,7 @@ class AmlCftService:
             case.updated_at = self._clock()
             return case
 
-        return self.repository.atomic(apply)
+        return self.repository.atomic(apply, scope=Scope(context.tenant_id, "cases", case_id))
 
     # ---- command transaction helpers --------------------------------------
 
@@ -832,6 +959,7 @@ class AmlCftService:
         request: dict[str, Any],
         correlation_id: str,
         mutate: Callable[[StoreState], _Outcome],
+        *, filing_case_id: str | None = None,
     ) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
@@ -846,7 +974,7 @@ class AmlCftService:
                 return _Outcome(receipt.response_value, receipt.response_status, "replay", None, None, receipt.error), True
             outcome = mutate(state)
             self._audit(
-                state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
+                state, context, outcome.audit_action or operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
                 correlation_id, outcome.error.code if outcome.error else "succeeded", outcome.error.code if outcome.error else None,
             )
             if not outcome.error:
@@ -864,7 +992,13 @@ class AmlCftService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            area = {
+                "submit_aml_declaration": "declarations",
+                "start_aml_screening": "start",
+            }.get(operation, "domain")
+            scope = Scope(context.tenant_id, "filing" if filing_case_id else area,
+                          filing_case_id, (context.actor_id, operation, key))
+            outcome, replayed = self.repository.atomic(transaction, scope=scope)
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -943,6 +1077,17 @@ class AmlCftService:
 
     @staticmethod
     def _blocking_case_for(state: StoreState, tenant_id: str, application_id: str, customer_id: str) -> AmlCaseFile | None:
+        # Read the append-only decisions in order: a supervisor release (an
+        # approval bound to a case) covers every denial made before it. A
+        # rejected case without that evidence keeps blocking.
+        denied: set[str | None] = set()
+        released: set[str | None] = set()
+        for ref in state.clearance_by_application.get((tenant_id, application_id), []):
+            clearance = state.clearances[(tenant_id, ref)]
+            if clearance.decision == "denied":
+                denied.add(clearance.case_id)
+            elif clearance.decision == "approved" and clearance.case_id is not None:
+                released |= denied
         return next(
             (
                 case for (tenant, _), case in state.cases.items()
@@ -950,6 +1095,7 @@ class AmlCftService:
                 and case.application_id == application_id
                 and case.customer_id == customer_id
                 and case.state in _CASE_BLOCKS_AUTO_CLEAR
+                and case.id not in released
             ),
             None,
         )
@@ -1099,13 +1245,14 @@ class AmlCftService:
         return case
 
     def _case_actions(self, case: AmlCaseFile, context: ActorContext) -> list[str]:
-        if case.state in _CASE_RESOLVED:
-            return []
+        # The relationship decision ends investigation, not the filing: it has its
+        # own lifecycle. On an open case the two actions below also cover filing.
+        resolved = case.state in _CASE_RESOLVED
         actions: list[str] = []
         if self._staff(context, {"aml_officer"}):
-            actions.append("add_aml_case_action")
+            actions.append("command_aml_filing" if resolved else "add_aml_case_action")
         if self._staff(context, {"aml_supervisor"}) and context.actor_id not in case.maker_actor_ids:
-            actions.append("decide_aml_case")
+            actions.append("command_aml_filing" if resolved else "decide_aml_case")
         return sorted(set(actions))
 
     def _audit(
@@ -1127,4 +1274,4 @@ class AmlCftService:
         def record(state: StoreState) -> None:
             self._audit(state, context, action, "security" if aggregate_id is None else "aml_case", aggregate_id, None, correlation, "rejected", reason_code)
 
-        self.repository.atomic(record)
+        self.repository.atomic(record, scope=Scope(context.tenant_id, "audit"))

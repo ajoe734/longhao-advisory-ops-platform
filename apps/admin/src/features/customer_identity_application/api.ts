@@ -1,4 +1,4 @@
-import type { ApiProblem, Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page, RegistrationCorrectionRequest } from "./types";
+import type { ApiProblem, Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page, RegistrationCorrectionRequest, RegistrationPage, RegistrationQuery } from "./types";
 
 export class M01ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -38,6 +38,19 @@ function sameSubject(a: Reviewed, b: Reviewed) {
 
 function denied(status?: number) {
   return status === 401 || status === 403 || status === 404;
+}
+
+function scopeChanged() {
+  return new M01ApiError({ status: 403, code: "scope_changed", detail: "無法讀取此資料。",
+    correlation_id: "M01", retryable: false });
+}
+
+function checkRegistrationVersion(row: Pick<LegendFlowRegistration, "version" | "event_version">, etag?: string) {
+  if (!Number.isSafeInteger(row.version) || row.version < 1 || row.event_version !== row.version
+      || (etag !== undefined && etag !== '"' + row.version + '"')) {
+    throw new M01ApiError({ status: 503, code: "registration_version_unavailable",
+      detail: "無法核對收件版本。", correlation_id: "M01", retryable: true });
+  }
 }
 
 export class Review {
@@ -169,6 +182,7 @@ export interface M01Api {
   listCustomers(params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<Customer>>;
   getCustomer(customerId: string): Promise<Versioned<Customer>>;
   getCustomer360(customerId: string): Promise<Versioned<Customer360>>;
+  listLegendFlowRegistrations(params?: RegistrationQuery): Promise<RegistrationPage>;
   getLegendFlowRegistration(registrationId: string): Promise<Versioned<LegendFlowRegistration>>;
   requestLegendFlowCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<CorrectionResult>;
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Customer>>;
@@ -207,13 +221,14 @@ export class FetchM01Api implements M01Api {
       const row = result.value;
       const customer = this.customer;
       if (!customer || row.tenant_id !== customer.tenant_id || row.id !== id.toLowerCase()
+          || (operation === "request_legendflow_correction") !== ("customer_id" in row)
           || ("customer_id" in row ? row.customer_id !== customer.id
             || row.open_corrections?.some(item => !belongsToReceipt(row, item.request))
             : !this.receipt?.duplicate_review_case_ids.includes(row.id)
               || ![row.source_customer_id, row.target_customer_id].includes(customer.id))) {
-        throw new M01ApiError({ status: 403, code: "scope_changed", detail: "無法讀取此資料。",
-          correlation_id: "M01", retryable: false });
+        throw scopeChanged();
       }
+      if ("customer_id" in row) checkRegistrationVersion(row, result.etag);
       review.observe(row, result.etag, operation);
       byRow.set(row, review);
       return result;
@@ -233,9 +248,24 @@ export class FetchM01Api implements M01Api {
   }
   getCustomer(customerId: string) { return this.versioned<Customer>(`/customers/${encodeURIComponent(customerId)}`); }
   async getCustomer360(customerId: string) {
+    this.customer = undefined;
+    this.receipt = undefined;
     const result = await this.versioned<Customer360>(`/customers/${encodeURIComponent(customerId)}/360`);
+    if (!result.value.customer.tenant_id || result.value.customer.id !== customerId.toLowerCase()) throw scopeChanged();
     this.customer = result.value.customer;
     return result;
+  }
+  // Stateless page reads. Propagate conflicts so callers can clear displayed
+  // pages before restarting, and never turn a failed read into an empty page.
+  async listLegendFlowRegistrations({ state, customerId, hasOpenCorrection, cursor, limit }: RegistrationQuery = {}) {
+    const page = await this.query<RegistrationPage>("/legendflow/registrations", {
+      state, customerId, has_open_correction: hasOpenCorrection, cursor, limit,
+    });
+    for (const row of page.items) {
+      if (customerId && row.customer_id !== customerId.toLowerCase()) throw scopeChanged();
+      checkRegistrationVersion(row);
+    }
+    return page;
   }
   async getLegendFlowRegistration(registrationId: string) {
     const path = `/legendflow/registrations/${encodeURIComponent(registrationId.toLowerCase())}`;

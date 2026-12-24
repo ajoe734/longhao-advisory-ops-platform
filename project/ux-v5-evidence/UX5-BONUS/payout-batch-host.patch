@@ -1,0 +1,221 @@
+diff --git a/apps/admin/src/features/commissions/PayoutPanel.tsx b/apps/admin/src/features/commissions/PayoutPanel.tsx
+index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..c1ab14b0c57fde4913e9bd0cb27b38709a794650 100644
+--- a/apps/admin/src/features/commissions/PayoutPanel.tsx
++++ b/apps/admin/src/features/commissions/PayoutPanel.tsx
+@@ -1,5 +1,5 @@
+-import React, { FormEvent, useEffect, useState } from "react";
+-import type { M12Api } from "./api";
++import React, { FormEvent, useEffect, useRef, useState } from "react";
++import { M12ApiError, type M12Api, type Versioned } from "./api";
+ import { failedState, isAllowed, newIdempotencyKey } from "./viewState";
+ import type { PayoutBatch, ViewState } from "./types";
+
+@@ -9,15 +9,60 @@ interface CreateForm {
+   payrollMappingVersion: string;
+ }
+
++interface DecisionForm {
++  decision: "approve" | "reject";
++  reasonCode: string;
++  targetId: string;
++  targetVersion: number;
++  querySeq: number;
++}
++
++interface DecisionNotice {
++  id: string;
++  version: number;
++  pending: boolean;
++  message: string;
++}
++
++function matchesBatch({ value, etag }: Versioned<PayoutBatch>, id: string) {
++  return value.id === id && Number.isSafeInteger(value.version) && value.version > 0 &&
++    etag === `"${value.version}"`;
++}
++
+ const emptyCreate: CreateForm = { approvedRunIds: "", payoutPeriod: "", payrollMappingVersion: "" };
+
+ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?: string }) {
+   const [form, setForm] = useState<CreateForm>(emptyCreate);
+   const [batchId, setBatchId] = useState("");
+   const [batchState, setBatchState] = useState<ViewState<PayoutBatch>>({ kind: "empty", message: "尚未建立發放批次。試算結果不可付款；只有已核准批次能入批次。" });
+-  const [decisionForm, setDecisionForm] = useState<{ decision: "approve" | "reject"; reasonCode: string } | null>(null);
++  const [decisionForm, setDecisionForm] = useState<DecisionForm | null>(null);
++  const [notice, setNotice] = useState<DecisionNotice | null>(null);
++  const [creating, setCreating] = useState(false);
++  const requestSeqRef = useRef(0);
++  const submittingRef = useRef<"create" | "decision" | null>(null);
+
+   const currentBatch = "value" in batchState ? batchState.value : undefined;
++  const canApprove = batchState.kind === "ready" && currentBatch?.id === batchId &&
++    currentBatch.state === "approval_pending" && !notice?.pending &&
++    !(notice?.id === currentBatch.id && notice.version === currentBatch.version) &&
++    isAllowed(currentBatch.allowed_actions, "approve_commission_payout_batch");
++
++  useEffect(() => () => {
++    requestSeqRef.current++;
++    submittingRef.current = null;
++  }, []);
++
++  function revokeDecision() {
++    setDecisionForm(null);
++    return ++requestSeqRef.current;
++  }
++
++  function editQuery(id: string) {
++    if (submittingRef.current === "create") return;
++    revokeDecision();
++    setBatchId(id);
++    setBatchState({ kind: "empty", message: "請查詢批次後再核定。" });
++  }
+
+   useEffect(() => {
+     if (prefillRunId) setForm(f => ({ ...f, approvedRunIds: prefillRunId }));
+@@ -25,6 +70,11 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+
+   async function submitCreate(event: FormEvent) {
+     event.preventDefault();
++    // There is no batch ID to look up until the create response arrives.
++    if (submittingRef.current) return;
++    submittingRef.current = "create";
++    setCreating(true);
++    const seq = revokeDecision();
+     setBatchState({ kind: "loading" });
+     try {
+       const runIds = form.approvedRunIds.split(",").map(v => v.trim()).filter(Boolean);
+@@ -32,39 +82,71 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+         { approved_run_ids: runIds, payout_period: form.payoutPeriod, payroll_mapping_version: form.payrollMappingVersion },
+         newIdempotencyKey(),
+       );
++      if (seq !== requestSeqRef.current) return;
+       setBatchId(result.value.id);
+       setBatchState({ kind: "processing", value: result.value, receiptId: result.value.id });
+     } catch (error) {
+-      setBatchState(failedState(error, currentBatch));
++      if (seq === requestSeqRef.current) setBatchState(failedState<PayoutBatch>(error));
++    } finally {
++      if (submittingRef.current === "create") setCreating(false);
++      submittingRef.current = null;
+     }
+   }
+
+-  async function refresh(id: string) {
++  async function refresh(input: string) {
++    if (submittingRef.current === "create") return;
++    const id = input.trim().toLowerCase();
++    const seq = revokeDecision();
++    setBatchId(id);
+     setBatchState({ kind: "loading" });
+     try {
+       const result = await api.getCommissionPayoutBatch(id);
+-      setBatchId(id);
++      if (seq !== requestSeqRef.current) return;
++      if (!matchesBatch(result, id)) throw new Error("Inconsistent payout batch");
++      // A read started while the command was pending cannot confirm its outcome.
++      if (notice?.id === id && !notice.pending) setNotice(null);
+       setBatchState({ kind: "ready", value: result.value });
+     } catch (error) {
+-      setBatchState(failedState(error, currentBatch));
++      if (seq !== requestSeqRef.current) return;
++      setBatchState(failedState<PayoutBatch>(error));
+     }
+   }
+
+   async function submitDecision(event: FormEvent) {
+     event.preventDefault();
+-    if (!currentBatch || !decisionForm) return;
+-    setBatchState({ kind: "processing", value: currentBatch, receiptId: currentBatch.id });
++    if (!decisionForm || submittingRef.current || !currentBatch || !canApprove) return;
++    const { targetId, targetVersion, decision, reasonCode, querySeq } = decisionForm;
++    if (querySeq !== requestSeqRef.current || targetId !== currentBatch.id ||
++        targetVersion !== currentBatch.version) return;
++    submittingRef.current = "decision";
++    const target = { id: targetId, version: targetVersion };
++    setNotice({ ...target, pending: true, message: "核定處理中。" });
+     try {
+       const result = await api.approveCommissionPayoutBatch(
+-        currentBatch.id,
+-        `"${currentBatch.version}"`,
+-        { decision: decisionForm.decision, reason_code: decisionForm.reasonCode },
++        targetId,
++        `"${targetVersion}"`,
++        { decision, reason_code: reasonCode },
+         newIdempotencyKey(),
+       );
+-      setBatchState({ kind: "ready", value: result.value, message: decisionForm.decision === "approve" ? "批次已核准，待匯出薪酬介接。" : "批次已拒絕。" });
+-      setDecisionForm(null);
++      if (!submittingRef.current) return;
++      if (!matchesBatch(result, targetId) || result.value.tenant_id !== currentBatch.tenant_id ||
++          result.value.version <= targetVersion || result.value.state !== (decision === "approve" ? "approved" : "failed")) {
++        throw new Error("Inconsistent payout decision");
++      }
++      setNotice({ ...target, pending: false, message: decision === "approve" ? "批次已核准。" : "批次已拒絕。" });
++      if (querySeq === requestSeqRef.current) setBatchState({ kind: "ready", value: result.value });
+     } catch (error) {
+-      setBatchState(failedState(error, currentBatch));
++      if (!submittingRef.current) return;
++      const status = error instanceof M12ApiError ? error.problem.status : 0;
++      const rejected = status >= 400 && status < 500 && status !== 408;
++      setNotice({ ...target, pending: false, message: rejected
++        ? "核定失敗，請重新查詢原批次。" : "核定結果未知，請查詢原批次，勿重送。" });
++      if (querySeq !== requestSeqRef.current) return;
++      setBatchState(rejected ? failedState(error, currentBatch) :
++        { kind: "stale", value: currentBatch, message: "下方為送出前的批次資料。" });
++    } finally {
++      if (querySeq === requestSeqRef.current) setDecisionForm(null);
++      submittingRef.current = null;
+     }
+   }
+
+@@ -75,22 +157,33 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+         <label>已核准 run_id（逗號分隔）<input required value={form.approvedRunIds} onChange={e => setForm({ ...form, approvedRunIds: e.target.value })} /></label>
+         <label>發放期間（YYYY-MM）<input required placeholder="2026-11" value={form.payoutPeriod} onChange={e => setForm({ ...form, payoutPeriod: e.target.value })} /></label>
+         <label>薪酬對映版本<input required value={form.payrollMappingVersion} onChange={e => setForm({ ...form, payrollMappingVersion: e.target.value })} /></label>
+-        <button type="submit">建立批次（202 受理）</button>
++        <button type="submit" disabled={creating || notice?.pending}>建立批次（202 受理）</button>
+       </form>
+-      <label className="m12-inline-query">查詢既有批次 id<input value={batchId} onChange={e => setBatchId(e.target.value)} /><button type="button" onClick={() => batchId && refresh(batchId)}>查詢</button></label>
++      <label className="m12-inline-query">查詢既有批次 id
++        <input disabled={creating} value={batchId} onChange={e => editQuery(e.target.value)} />
++        <button type="button" disabled={creating || !batchId.trim()} onClick={() => refresh(batchId)}>查詢</button>
++      </label>
++      {notice && <aside aria-label="核定結果" aria-live="polite">
++        批次 {notice.id}（送出版本 {notice.version}）
++        <span role={notice.pending ? "status" : undefined}>{notice.message}</span>
++        {!notice.pending && <button type="button" disabled={creating} onClick={() => refresh(notice.id)}>查詢原批次</button>}
++      </aside>}
+       <PayoutResult
+         state={batchState}
+         onRefresh={refresh}
+-        canApprove={!!currentBatch && isAllowed(currentBatch.allowed_actions, "approve_commission_payout_batch")}
+-        onStartDecision={() => setDecisionForm({ decision: "approve", reasonCode: "" })}
++        canApprove={canApprove && !decisionForm}
++        onStartDecision={() => currentBatch && canApprove && setDecisionForm({
++          decision: "approve", reasonCode: "", targetId: currentBatch.id,
++          targetVersion: currentBatch.version, querySeq: requestSeqRef.current,
++        })}
+       />
+       {decisionForm && currentBatch && (
+         <form onSubmit={submitDecision} className="m12-form-grid" aria-label="核定發放批次">
+-          <h3>核定（製作人不可自核）</h3>
+-          <label>決定<select value={decisionForm.decision} onChange={e => setDecisionForm({ ...decisionForm, decision: e.target.value as "approve" | "reject" })}><option value="approve">核准</option><option value="reject">拒絕</option></select></label>
+-          <label>理由代碼<input required value={decisionForm.reasonCode} onChange={e => setDecisionForm({ ...decisionForm, reasonCode: e.target.value })} /></label>
+-          <button type="submit">送出</button>
+-          <button type="button" onClick={() => setDecisionForm(null)}>取消</button>
++          <h3>核定批次 {decisionForm.targetId}（版本 {decisionForm.targetVersion}，製作人不可自核）</h3>
++          <label>決定<select disabled={!canApprove} value={decisionForm.decision} onChange={e => setDecisionForm({ ...decisionForm, decision: e.target.value as "approve" | "reject" })}><option value="approve">核准</option><option value="reject">拒絕</option></select></label>
++          <label>理由代碼<input disabled={!canApprove} required value={decisionForm.reasonCode} onChange={e => setDecisionForm({ ...decisionForm, reasonCode: e.target.value })} /></label>
++          <button type="submit" disabled={!canApprove}>送出</button>
++          <button type="button" disabled={notice?.pending} onClick={revokeDecision}>取消</button>
+         </form>
+       )}
+     </section>
+@@ -119,6 +212,7 @@ function PayoutResult({ state, onRefresh, canApprove, onStartDecision }: {
+     {state.kind === "conflict" && <p role="alert">版本衝突（目前版本 {state.currentVersion}），請重新讀取。</p>}
+     <dl className="m12-dl">
+       <div><dt>id</dt><dd>{batch.id}</dd></div>
++      <div><dt>version</dt><dd>{batch.version}</dd></div>
+       <div><dt>state</dt><dd>{batch.state}</dd></div>
+       <div><dt>total</dt><dd>{batch.total.amount} {batch.total.currency}</dd></div>
+       <div><dt>line_count</dt><dd>{batch.line_count}</dd></div>

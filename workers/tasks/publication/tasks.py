@@ -4,9 +4,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Protocol
 
-from modules.publication.domain import ActorContext, ConflictError, ForbiddenError, NotFoundError, new_id, utc_now
+from modules.publication.domain import ActorContext, ConflictError, ForbiddenError, NotFoundError, OutboxEvent, new_id, utc_now
 from modules.publication.repository import InMemoryRepository, StoreState
 from modules.publication.service import PublicationService, PublishOutcome
+
+
+_LEASE_LOST = "worker_lease_lost"
 
 
 class RetryableTaskError(Exception):
@@ -55,6 +58,13 @@ class WorkerResult:
     processed: int
     retried: int
     dead_lettered: int
+    # Items another worker took over. They are left untouched; that worker reports their outcome.
+    lease_lost: int = 0
+
+
+def _require_lease(item: Any, worker_id: str, kind: str) -> None:
+    if item.lease_owner != worker_id or item.status != "leased":
+        raise ConflictError(f"{kind} lease was lost", code=_LEASE_LOST)
 
 
 class OutboxPublisher:
@@ -75,28 +85,38 @@ class OutboxPublisher:
 
     def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
         leased = self._lease(worker_id, limit)
-        processed = retried = dead = 0
+        processed = retried = dead = lost = 0
         for tenant_id, event_id in leased:
-            event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)])
             try:
-                result = self.publisher.publish(event.envelope())
-                if result != "accepted":
-                    raise RetryableTaskError("publisher_not_accepted")
-                self._complete(tenant_id, event_id, worker_id)
-                processed += 1
-            except UnknownExternalResult:
-                if self.publisher.lookup(event.event_id) == "accepted":
-                    self._complete(tenant_id, event_id, worker_id)
-                    processed += 1
-                else:
-                    is_dead = self._fail(tenant_id, event_id, worker_id, "publisher_unknown")
-                    dead += int(is_dead)
-                    retried += int(not is_dead)
-            except RetryableTaskError as exc:
-                is_dead = self._fail(tenant_id, event_id, worker_id, exc.code)
-                dead += int(is_dead)
-                retried += int(not is_dead)
-        return WorkerResult(processed, retried, dead)
+                result = self._deliver(tenant_id, event_id, worker_id)
+            except ConflictError as exc:
+                if exc.code != _LEASE_LOST:
+                    raise
+                lost += 1
+                continue
+            processed += int(result == "published")
+            retried += int(result == "retry")
+            dead += int(result == "dead_letter")
+        return WorkerResult(processed, retried, dead, lost)
+
+    def _deliver(self, tenant_id: str, event_id: str, worker_id: str) -> str:
+        def held(state: StoreState) -> OutboxEvent:
+            event = state.outbox[(tenant_id, event_id)]
+            _require_lease(event, worker_id, "outbox")
+            return event
+
+        # Checked before sending, so an event another worker took over is not sent twice.
+        event = self.repository.read(held)
+        try:
+            if self.publisher.publish(event.envelope()) != "accepted":
+                raise RetryableTaskError("publisher_not_accepted")
+        except UnknownExternalResult:
+            if self.publisher.lookup(event.event_id) != "accepted":
+                return self._fail(tenant_id, event_id, worker_id, "publisher_unknown")
+        except RetryableTaskError as exc:
+            return self._fail(tenant_id, event_id, worker_id, exc.code)
+        self._complete(tenant_id, event_id, worker_id)
+        return "published"
 
     def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
         now = self.clock()
@@ -128,8 +148,7 @@ class OutboxPublisher:
     def _complete(self, tenant_id: str, event_id: str, worker_id: str) -> None:
         def complete(state: StoreState) -> None:
             event = state.outbox[(tenant_id, event_id)]
-            if event.lease_owner != worker_id or event.status != "leased":
-                raise ConflictError("outbox lease was lost", code="worker_lease_lost")
+            _require_lease(event, worker_id, "outbox")
             event.status = "published"
             event.lease_owner = None
             event.lease_until = None
@@ -137,23 +156,22 @@ class OutboxPublisher:
 
         self.repository.atomic(complete)
 
-    def _fail(self, tenant_id: str, event_id: str, worker_id: str, code: str) -> bool:
+    def _fail(self, tenant_id: str, event_id: str, worker_id: str, code: str) -> str:
         now = self.clock()
 
-        def fail(state: StoreState) -> bool:
+        def fail(state: StoreState) -> str:
             event = state.outbox[(tenant_id, event_id)]
-            if event.lease_owner != worker_id or event.status != "leased":
-                raise ConflictError("outbox lease was lost", code="worker_lease_lost")
+            _require_lease(event, worker_id, "outbox")
             event.attempt_count += 1
             event.last_error_code = code
             event.lease_owner = None
             event.lease_until = None
             if event.attempt_count >= self.max_attempts:
                 event.status = "dead_letter"
-                return True
+                return event.status
             event.status = "retry"
             event.next_attempt_at = now + timedelta(seconds=min(300, 2 ** event.attempt_count))
-            return False
+            return event.status
 
         return self.repository.atomic(fail)
 
@@ -200,16 +218,25 @@ class PublicationWorker:
 
     def run_once(self, worker_id: str, limit: int = 20) -> WorkerResult:
         leased = self.lease(worker_id, limit)
-        published = retried = dead = 0
+        published = retried = dead = lost = 0
         for tenant_id, job_id in leased:
-            outcome = self.service.process_publish_job(job_id, tenant_id, worker_id)
+            try:
+                # The service refuses a job another worker holds, but not one
+                # that worker already finished or rescheduled.
+                self.repository.read(lambda state: _require_lease(state.jobs[(tenant_id, job_id)], worker_id, "publish job"))
+                outcome = self.service.process_publish_job(job_id, tenant_id, worker_id)
+            except ConflictError as exc:
+                if exc.code != _LEASE_LOST:
+                    raise
+                lost += 1
+                continue
             if outcome.status == "published":
                 published += 1
             elif outcome.status == "retry":
                 retried += 1
             elif outcome.status in {"dead_letter"}:
                 dead += 1
-        return WorkerResult(published, retried, dead)
+        return WorkerResult(published, retried, dead, lost)
 
     def redrive(self, tenant_id: str, job_id: str, actor: ActorContext, reason: str) -> PublishOutcome:
         if not reason.strip():

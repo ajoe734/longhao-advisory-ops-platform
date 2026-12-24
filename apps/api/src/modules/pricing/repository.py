@@ -1,0 +1,227 @@
+"""Fixed quote persistence port, snapshot codec and synthetic SQLite adapter."""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, closing, contextmanager
+from dataclasses import asdict
+from datetime import date, datetime
+from hashlib import sha256
+import json
+from pathlib import Path
+import sqlite3
+from typing import Protocol
+from uuid import UUID, uuid4
+
+from longhao_platform.types import Command, CommandResult, PlatformError, Principal
+
+from .quotes import FixedTerms, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview
+
+
+class QuoteReader(Protocol):
+    def load(self, version: int | None = None) -> tuple[Quote, UUID] | None: ...
+
+
+class QuoteTransaction(QuoteReader, Protocol):
+    """After live authorization, reserve the tenant key or return its completed result."""
+
+    def replay(self, cmd: Command, fingerprint: str) -> CommandResult | None: ...
+
+    def save(self, cmd: Command, fingerprint: str, quote: Quote, maker: UUID, status: str) -> CommandResult: ...
+
+
+class QuoteRepository(Protocol):
+    def read(self, principal: Principal, quote_id: UUID) -> AbstractContextManager[QuoteReader]: ...
+
+    def write(self, principal: Principal, quote_id: UUID,
+              apply: Callable[[QuoteTransaction], CommandResult]) -> CommandResult:
+        """Run the entire authorized decision again on a retry. Return only after commit."""
+        ...
+
+
+def _json(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      default=lambda instant: instant.isoformat())
+
+
+def _restore(document: str) -> Quote:
+    state = json.loads(document)
+    snapshot = state.pop("snapshot")
+    terms = snapshot.pop("terms")
+    for name in ("service_start", "service_end"):
+        terms[name] = date.fromisoformat(terms[name])
+    for name in ("valid_from", "valid_until"):
+        terms[name] = datetime.fromisoformat(terms[name])
+    policy = snapshot.pop("policy")
+    if policy is not None:
+        for name in ("effective_from", "valid_until"):
+            policy[name] = datetime.fromisoformat(policy[name])
+        policy = VerifiedPolicy(**policy)
+    snapshot["created_at"] = datetime.fromisoformat(snapshot["created_at"])
+    state["updated_at"] = datetime.fromisoformat(state["updated_at"])
+    for name in ("review", "withdrawal"):
+        if (review := state[name]) is not None:
+            review["decided_at"] = datetime.fromisoformat(review["decided_at"])
+            state[name] = VerifiedReview(**review)
+    for receipt in state["receipts"]:
+        receipt["occurred_at"] = datetime.fromisoformat(receipt["occurred_at"])
+    state["receipts"] = tuple(VerifiedReceipt(**r) for r in state["receipts"])
+    return Quote(snapshot=QuoteVersion(**snapshot, policy=policy, terms=FixedTerms(**terms)), **state)
+
+
+class SQLiteQuoteRepository:
+    """Local SQLite only. Keep the write lock from authorized load through the final receipt."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        with closing(sqlite3.connect(path, timeout=10)) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS quote_head (
+                    tenant TEXT NOT NULL, quote_id TEXT NOT NULL, version INTEGER NOT NULL,
+                    PRIMARY KEY (tenant, quote_id)
+                );
+                CREATE TABLE IF NOT EXISTS quote_history (
+                    tenant TEXT NOT NULL, quote_id TEXT NOT NULL, version INTEGER NOT NULL,
+                    maker TEXT NOT NULL, digest TEXT NOT NULL, operation TEXT NOT NULL, evidence_id TEXT,
+                    state TEXT NOT NULL CHECK (json_valid(state)),
+                    PRIMARY KEY (tenant, quote_id, version),
+                    FOREIGN KEY (tenant, quote_id) REFERENCES quote_head
+                );
+                CREATE INDEX IF NOT EXISTS quote_evidence
+                    ON quote_history (tenant, operation, evidence_id) WHERE evidence_id IS NOT NULL;
+                CREATE TRIGGER IF NOT EXISTS quote_history_no_update BEFORE UPDATE ON quote_history
+                    BEGIN SELECT RAISE(ABORT, 'immutable quote history'); END;
+                CREATE TRIGGER IF NOT EXISTS quote_history_no_delete BEFORE DELETE ON quote_history
+                    BEGIN SELECT RAISE(ABORT, 'immutable quote history'); END;
+                CREATE TABLE IF NOT EXISTS quote_command (
+                    tenant TEXT NOT NULL, command_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    quote_id TEXT NOT NULL, version INTEGER NOT NULL, event_id TEXT,
+                    response TEXT NOT NULL CHECK (json_valid(response)),
+                    PRIMARY KEY (tenant, command_key),
+                    FOREIGN KEY (tenant, quote_id, version) REFERENCES quote_history
+                );
+                CREATE TABLE IF NOT EXISTS quote_audit (
+                    sequence INTEGER PRIMARY KEY, tenant TEXT NOT NULL, quote_id TEXT NOT NULL,
+                    version INTEGER NOT NULL, record TEXT NOT NULL CHECK (json_valid(record)),
+                    event_hash TEXT NOT NULL, UNIQUE (tenant, quote_id, version),
+                    FOREIGN KEY (tenant, quote_id, version) REFERENCES quote_history
+                );
+                CREATE TABLE IF NOT EXISTS quote_outbox (
+                    tenant TEXT NOT NULL, event_id TEXT NOT NULL, quote_id TEXT NOT NULL,
+                    version INTEGER NOT NULL, event_type TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                    correlation_id TEXT NOT NULL, causation_id TEXT, occurred_at TEXT NOT NULL,
+                    payload TEXT NOT NULL CHECK (json_valid(payload)), payload_sha256 TEXT NOT NULL,
+                    PRIMARY KEY (tenant, event_id), UNIQUE (tenant, quote_id, version),
+                    FOREIGN KEY (tenant, quote_id, version) REFERENCES quote_history
+                );
+            """)
+
+    def read(self, principal: Principal, quote_id: UUID) -> AbstractContextManager[QuoteReader]:
+        return self._transaction(principal, quote_id, write=False)
+
+    def write(self, principal: Principal, quote_id: UUID,
+              apply: Callable[[QuoteTransaction], CommandResult]) -> CommandResult:
+        with self._transaction(principal, quote_id, write=True) as tx:
+            return apply(tx)
+
+    @contextmanager
+    def _transaction(self, principal: Principal, quote_id: UUID, *, write: bool) -> Iterator[_Transaction]:
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield _Transaction(db, principal, quote_id)
+
+
+class _Transaction:
+    def __init__(self, db: sqlite3.Connection, principal: Principal, quote_id: UUID):
+        self.db = db
+        self.actor = str(principal.actor_id)
+        self.tenant = str(principal.tenant_id)
+        self.key = (self.tenant, str(quote_id))
+
+    def load(self, version: int | None = None) -> tuple[Quote, UUID] | None:
+        row = self.db.execute(
+            "SELECT h.state, h.maker FROM quote_head q JOIN quote_history h USING (tenant, quote_id) "
+            "WHERE q.tenant=? AND q.quote_id=? AND h.version=coalesce(?, q.version)",
+            (*self.key, version),
+        ).fetchone()
+        return (_restore(row[0]), UUID(row[1])) if row else None
+
+    def replay(self, cmd: Command, fingerprint: str) -> CommandResult | None:
+        row = self.db.execute(
+            "SELECT fingerprint, version, response, event_id FROM quote_command WHERE tenant=? AND command_key=?",
+            (self.tenant, cmd.idempotency_key),
+        ).fetchone()
+        if not row:
+            return None
+        if row[0] != fingerprint:
+            raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+        return CommandResult(cmd.aggregate_id, row[1], json.loads(row[2]), (UUID(row[3]),) if row[3] else (), True)
+
+    def save(self, cmd: Command, fingerprint: str, quote: Quote, maker: UUID, status: str) -> CommandResult:
+        response = {"number": quote.snapshot.number, "digest": quote.snapshot.digest, "status": status}
+        event_ids = ()
+        # Exact duplicate evidence under a fresh key: remember the result without a second business event.
+        if quote.version != cmd.expected_version:
+            self._advance(cmd, quote, maker)
+            event_id = uuid4()
+            self._record(cmd, quote, event_id, response)
+            event_ids = (event_id,)
+        self.db.execute(
+            "INSERT INTO quote_command (tenant, command_key, fingerprint, quote_id, version, event_id, response) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (self.tenant, cmd.idempotency_key, fingerprint, self.key[1], quote.version,
+             str(event_ids[0]) if event_ids else None, _json(response)),
+        )
+        return CommandResult(cmd.aggregate_id, quote.version, response, event_ids)
+
+    def _advance(self, cmd: Command, quote: Quote, maker: UUID) -> None:
+        evidence_id = cmd.payload.get("evidence_id")
+        digest = quote.snapshot.digest
+        # Same-snapshot contradictions must reach Quote.receive and be kept. Never rebind
+        # an upstream original to a different version, recipient or aggregate.
+        if evidence_id and self.db.execute(
+            "SELECT 1 FROM quote_history WHERE tenant=? AND operation=? AND evidence_id=? AND digest<>?",
+            (self.tenant, cmd.name, evidence_id, digest),
+        ).fetchone():
+            raise PlatformError(409, "QUOTE_EVIDENCE_REUSED")
+        if cmd.expected_version == 0:
+            changed = self.db.execute(
+                "INSERT INTO quote_head (tenant, quote_id, version) VALUES (?,?,?) ON CONFLICT DO NOTHING",
+                (*self.key, quote.version),
+            )
+        else:
+            changed = self.db.execute(
+                "UPDATE quote_head SET version=? WHERE tenant=? AND quote_id=? AND version=?",
+                (quote.version, *self.key, cmd.expected_version),
+            )
+        if changed.rowcount != 1:
+            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        self.db.execute(
+            "INSERT INTO quote_history (tenant, quote_id, version, maker, digest, operation, evidence_id, state) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (*self.key, quote.version, str(maker), digest, cmd.name, evidence_id, _json(asdict(quote))),
+        )
+
+    def _record(self, cmd: Command, quote: Quote, event_id: UUID, response: dict) -> None:
+        previous = self.db.execute(
+            "SELECT event_hash FROM quote_audit WHERE tenant=? ORDER BY sequence DESC LIMIT 1", (self.tenant,),
+        ).fetchone()
+        audit = _json({
+            "tenant_id": self.tenant, "event_id": str(uuid4()), "actor_id": self.actor, "action": cmd.name,
+            "resource_type": cmd.aggregate_type, "resource_id": self.key[1], "version": quote.version,
+            "correlation_id": str(cmd.correlation_id), "outcome": "success", "classification": "personal",
+            "redacted_changes": {"quote": "changed"}, "occurred_at": quote.updated_at,
+            "prior_hash": previous[0] if previous else None,
+        })
+        self.db.execute(
+            "INSERT INTO quote_audit (tenant, quote_id, version, record, event_hash) VALUES (?,?,?,?,?)",
+            (*self.key, quote.version, audit, sha256(audit.encode()).hexdigest()),
+        )
+        payload = _json(response)
+        self.db.execute(
+            "INSERT INTO quote_outbox (tenant, event_id, quote_id, version, event_type, correlation_id, "
+            "causation_id, occurred_at, payload, payload_sha256) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (self.tenant, str(event_id), self.key[1], quote.version, "pricing.quote_changed",
+             str(cmd.correlation_id), str(cmd.causation_id) if cmd.causation_id else None,
+             quote.updated_at.isoformat(), payload, sha256(payload.encode()).hexdigest()),
+        )

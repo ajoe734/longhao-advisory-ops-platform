@@ -9,14 +9,15 @@ from typing import Any
 from modules.service_cases.domain import (
     AuditEvent,
     ConflictError,
-    InboxReceipt,
+    DependencyUnavailableError,
     SlaEvent,
     ValidationError,
     canonical_hash,
     new_id,
     utc_now,
 )
-from modules.service_cases.repository import InMemoryRepository, StoreState
+from modules.service_cases.ports import RefundOutcomePort, verified_refund
+from modules.service_cases.repository import Repository, Scope, StoredInboxReceipt, StoreState
 
 
 _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
@@ -43,8 +44,9 @@ class ConsumeResult:
 
 
 class M13EventConsumer:
-    def __init__(self, repository: InMemoryRepository) -> None:
+    def __init__(self, repository: Repository, refund_outcomes: RefundOutcomePort | None = None) -> None:
         self.repository = repository
+        self.refund_outcomes = refund_outcomes
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
@@ -78,6 +80,9 @@ class M13EventConsumer:
                 return ConsumeResult("applied", "stale_sequence_ignored")
 
             result_code = self._apply(state, envelope)
+            if result_code == "refund_verification_pending":
+                state.inbox[key] = self._receipt(envelope, "retry", result_code, None)
+                return ConsumeResult("retry", result_code)
             applied_at = utc_now()
             state.inbox[key] = self._receipt(envelope, "applied", result_code, applied_at)
             state.audit_events.append(
@@ -91,7 +96,7 @@ class M13EventConsumer:
             )
             return ConsumeResult("applied", result_code)
 
-        return self.repository.atomic(transaction)
+        return self.repository.atomic(transaction, scope=Scope(tenant_id))
 
     def _apply(self, state: StoreState, envelope: dict[str, Any]) -> str:
         event_type = envelope["event_type"]
@@ -146,14 +151,28 @@ class M13EventConsumer:
             return f"maintenance_owner_projected:{changed}"
 
         if event_type == "finance.refund_confirmed":
-            changed = 0
+            refund_id = payload["refund_id"]
+            if not refund_id or envelope["aggregate_id"] != refund_id:
+                raise ValidationError("refund event identity mismatch", code="event_schema_invalid")
+            pending = False
             for (tenant, _), case in state.cases.items():
-                if tenant == tenant_id and case.contract_id == payload["contract_id"]:
-                    case.linked_refund_id = payload["refund_id"]
-                    case.version += 1
-                    case.updated_at = utc_now()
-                    changed += 1
-            return f"refund_link_confirmed:{changed}"
+                if (tenant != tenant_id or case.contract_id != payload["contract_id"]
+                        or case.payment_id != payload["original_payment_id"]
+                        or case.linked_refund_id is not None or case.status in {"resolved", "closed"}):
+                    continue
+                try:
+                    status = verified_refund(self.refund_outcomes, case, refund_id)
+                except (ConflictError, DependencyUnavailableError):
+                    pending = True
+                    continue
+                if status == "rejected":
+                    pending = True
+                    continue
+                case.linked_refund_id = refund_id
+                case.version += 1
+                case.updated_at = utc_now()
+                return "refund_link_confirmed:1"
+            return "refund_verification_pending" if pending else "refund_link_confirmed:0"
 
         raise ValidationError("event type is not consumed by M13", code="unsupported_event_type")
 
@@ -180,12 +199,14 @@ class M13EventConsumer:
             raise ValidationError("sequence_no must be positive", field_name="sequence_no")
 
     @staticmethod
-    def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> InboxReceipt:
-        return InboxReceipt(
+    def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> StoredInboxReceipt:
+        return StoredInboxReceipt(
             tenant_id=envelope["tenant_id"], consumer="M13", producer=envelope["producer"],
             event_id=envelope["event_id"], event_type=envelope["event_type"], payload_sha256=envelope["payload_sha256"],
             aggregate_id=envelope["aggregate_id"], sequence_no=envelope["sequence_no"], status=status,
             result_code=code, applied_at=applied_at,
+            aggregate_type=envelope["aggregate_type"], aggregate_version=envelope["aggregate_version"],
+            schema_version=envelope["schema_version"],
         )
 
     @staticmethod

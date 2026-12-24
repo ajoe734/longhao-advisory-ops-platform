@@ -7,7 +7,7 @@ from decimal import Decimal
 from longhao_platform.types import Principal
 
 from .domain import CHAINS, TAIPEI, ZERO, CostInput, Dataset, EconomyInput, Evidence, LedgerRow, Period, Sample
-from .service import KINDS, allocate, period_costs
+from .service import CATEGORIES, KINDS, allocate, period_costs
 
 VERSION = "mock-three-service-chains-2026-12-v1"
 START = datetime(2026, 12, 2, 9, tzinfo=TAIPEI)
@@ -94,9 +94,11 @@ class MockFacts:
         ledger = self.economy(tenant, period)
         if not period.contains(START):
             return Dataset(VERSION)
-        costs, conflict = period_costs(ledger.costs, period)
-        if conflict:
-            return Dataset(VERSION, gaps=("合成成本來源內容衝突。",))
+        costs, gap = period_costs(ledger.costs, period)
+        if gap:
+            return Dataset(VERSION, gaps=(gap,))
+        if not set(CATEGORIES) <= {cost.category for cost in costs}:
+            return Dataset(VERSION, gaps=("五類必要成本尚未完整歸集。",))
         splits = [(item, allocate(item)) for item in costs]
         rows = []
         for chain in CHAINS:

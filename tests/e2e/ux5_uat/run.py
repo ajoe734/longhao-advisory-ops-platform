@@ -1,5 +1,6 @@
-"""Run the UX5 Workbench probe only in an authorized browser environment."""
+"""Run registered UX5 probes only in an authorized browser environment."""
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from uuid import UUID
 
 import receipt
 
@@ -36,10 +38,1419 @@ def build_fixture():
     return app
 
 
+def seeded_workbench(*, matching=False, member=False, delivery=False, finance=False):
+    """Compose the selected QA inputs before the single workbench bootstrap."""
+    from contextlib import ExitStack
+    from functools import partial
+    from unittest.mock import patch
+    from longhao_platform import synthetic_seed as seed
+    from longhao_platform.app import PlatformRuntime
+    from modules.compliance.gate import (
+        CUSTOMER_DISPLAY, DEDICATED_MEMBER_PORTFOLIO, MODEL_SIGNAL_SUBSCRIPTION, SERVICE_ACTIVATION,
+    )
+    from qa.test_ux_v4_compliance import CompanyAuthorityFixture
+
+    authority = CompanyAuthorityFixture()
+    if matching:
+        authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
+    if member:
+        authority.approve(DEDICATED_MEMBER_PORTFOLIO, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
+    bootstrap = partial(PlatformRuntime.bootstrap, company_approvals=authority)
+    if finance:
+        from qa.test_ux_v4_finance import TwoTenantAuthenticator
+
+        bootstrap = partial(bootstrap, authenticator=TwoTenantAuthenticator())
+    seed_app, onboard = seed.seed_app, seed.onboard_customer
+    summary = {}
+
+    def remember(app, runtime):
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers,
+                        "synthetic workbench required")
+        if delivery:
+            # serve-workbench forces every send to time out. Use the existing
+            # synthetic channel for this seed only, as in UX4 manual_workbench.
+            from longhao_platform.synthetic_world import existing_world
+            from modules.legendflow_delivery.ports import FakeChannelSendPort
+
+            channel = existing_world(runtime).service("M09", "channel_send")
+            receipt.require(isinstance(channel, FakeChannelSendPort), "fake delivery channel required")
+            with patch.object(channel, "send", FakeChannelSendPort.send.__get__(channel)):
+                summary.update(seed_app(app, runtime))
+        else:
+            summary.update(seed_app(app, runtime))
+        return summary
+
+    def onboard_dedicated(seeder, config, actor, name, phone, **options):
+        # Keep member-a's normal package. Finish member-b's seed through the
+        # real onboarding workflow instead of stopping this synthetic case at KYC.
+        if actor == "member-a" and matching:
+            # An extra completed assessment tracks the same synthetic catalog.
+            # Load it before either initial evaluation, then change only A's Profile.
+            from datetime import UTC, datetime
+            from qa.test_ux_v4_matching import catalog
+
+            risk_at = summary["matching_risk_at"] = datetime.now(UTC)
+            seeder.service("M03", "matching_inputs").set_catalog(*catalog({"configuration": config}, risk_at))
+        if actor != "member-b":
+            return onboard(seeder, config, actor, name, phone, **options)
+        from modules.member_portfolio.synthetic import SYNTHETIC_MEMBER_SERVICE_CODE
+        from qa.test_ux_v4_uat import DedicatedSeeder
+
+        receipt.require(options == {"stop_after": "kyc"}, "unexpected member-b seed")
+        demo = DedicatedSeeder(seeder.client, seeder.world)
+        with patch.object(seed, "SERVICE_CODE", SYNTHETIC_MEMBER_SERVICE_CODE):
+            return onboard(demo, seed.seed_configuration(demo), actor, name, phone)
+
+    with ExitStack() as setup:
+        setup.enter_context(patch.object(PlatformRuntime, "bootstrap", bootstrap))
+        setup.enter_context(patch.object(seed, "seed_app", remember))
+        if member:
+            setup.enter_context(patch.object(seed, "onboard_customer", onboard_dedicated))
+        app = build_fixture()
+    return app, summary
+
+
+class MatchingWorld:
+    """Supply only the synthetic company port and M03 inputs to the normal workbench."""
+
+    def __init__(self, seeded=None):
+        from longhao_platform.synthetic_world import existing_world
+
+        self.app, self.summary = seeded or seeded_workbench(matching=True)
+        self.world = existing_world(self.app.state.runtime)
+        self.customer = self.summary["customers"][0]
+
+    def prepare(self, directory):
+        from datetime import UTC, datetime
+        from fastapi.testclient import TestClient
+        from qa.test_ux_v4_matching import catalog, read_assessment, ready_profile
+
+        with TestClient(self.app) as client:
+            assessment = read_assessment(client, self.customer)
+            receipt.require(assessment["customer_id"] == self.customer["customer_id"]
+                            and assessment["tenant_id"] == self.world.tenant_id == receipt.TENANT, "mixed subject")
+            ready_profile(client, self.world, self.customer, markets={"US"})
+        self.assessment = {key: assessment[key] for key in receipt.ASSESSMENT_FIELDS}
+        self.profile_ready_at = datetime.now(UTC)
+        self.risk_at = self.summary.get("matching_risk_at")
+        if self.risk_at is None:
+            self.risk_at = datetime.now(UTC)
+            inputs = self.world.service("M03", "matching_inputs")
+            inputs.set_catalog(*catalog(self.summary, self.risk_at))
+        self.before = self.snapshot()["counts"]
+        self.relay_start = self.world.status()["relayed_events"]
+        (directory / "matching-subject.json").write_text(json.dumps(self.assessment), encoding="utf-8")
+
+    def snapshot(self):
+        from qa.test_ux_v4_matching import matching_snapshot
+
+        workspace, audits, events = matching_snapshot(self.world, self.customer)
+        counts = dict(version=workspace.version, runs=len(workspace.runs), activity=len(workspace.activity),
+                      receipts=len(workspace.receipts), audits=len(audits), outbox=len(events),
+                      handoffs=len(workspace.handoffs), clarifications=len(workspace.clarifications))
+        # Keys, Authorization headers and unrelated customer records never leave the fixture.
+        commands = [dict(actor_id=actor, mode=mode, key_sha256=receipt.digest(key.encode()),
+                         action=list(payload), view=view)
+                    for (actor, mode, key), (payload, view) in workspace.receipts.items()]
+        return dict(counts=counts, commands=commands,
+                    audits=[dict(correlation=a.correlation_id, actor_id=a.actor_id, action=a.action,
+                                 version=a.aggregate_version, reason=a.reason_code, result=a.result)
+                            for a in audits if a.purpose == "suitability_review"],
+                    events=[dict(correlation=e.correlation_id, sequence=e.sequence_no, version=e.aggregate_version,
+                                 type=e.event_type, payload=e.payload)
+                            for e in events if e.payload["purpose"] == "suitability_review"])
+
+    def evidence(self, binding):
+        return dict(binding=binding, assessment=self.assessment, risk_at=self.risk_at.isoformat().replace("+00:00", "Z"),
+                    profile_ready_at=self.profile_ready_at.isoformat().replace("+00:00", "Z"),
+                    before=self.before, relay_start=self.relay_start, relay=self.relay(), **self.snapshot())
+
+    def relay(self):
+        # The shared tick can also advance a timed-out synthetic M09 delivery.
+        # Preserve only event metadata, with absolute positions in the global counter.
+        total = self.world.status()["relayed_events"]
+        events = list(self.world.events)
+        receipt.require(len(events) == total, "truncated synthetic relay")
+        return [dict(type=e["event_type"], aggregate=e["aggregate_type"], correlation=e["correlation_id"])
+                for e in events[self.relay_start:]]
+
+
+class AuditWorld:
+    """Extend only the upstream synthetic M14 reader, never the audit commands or HTTP responses."""
+
+    def __init__(self, app, directory):
+        from fastapi.testclient import TestClient
+        from modules.audit.service import APPROVE
+        from qa.test_ux_v4_audit import plan_body, source_event
+
+        self.runtime = app.state.runtime
+        config = self.runtime.config
+        receipt.require(config.environment == "test" and config.synthetic_providers, "test world required")
+        with TestClient(app) as client:
+            success = source_event(client)
+            draft = plan_body(client, success, kind="annual")
+        self.scope = {k: draft[k] for k in ("period_start", "period_end", "scopes")}
+        # As in synthetic_control_population, reserve terminal UUIDs after M14's UUIDv4s.
+        # Both additional events already exist at approval. Only their availability changes.
+        self.rows = [success, *(
+            dict(success, id=str(UUID(int=2**128 - offset)), outcome=result, action=f"m14.synthetic_{result}")
+            for offset, result in ((2, "failed"), (1, "denied"))
+        )]
+        self.directory = directory
+        self.proofs = []
+        audit = self.runtime.commands._handlers[f"m14.{APPROVE}"].handler.__self__
+        self.reader = audit.evidence.service
+        audit.evidence.service = self
+        audit.sampling_policy = dict(receipt.AUDIT_POLICY)
+        (directory / "audit-scope.json").write_text(json.dumps(self.scope), encoding="utf-8")
+
+    def available(self):
+        return self.rows if (self.directory / "audit-complete").is_file() else self.rows[:2]
+
+    def list_audit_events(self, context, *, cursor, limit, as_of, correlation_id):
+        result = self.reader.list_audit_events(context, cursor=cursor, limit=limit,
+                                               as_of=as_of, correlation_id=correlation_id)
+        if result.status != 200 or result.data["next_cursor"] is not None:
+            return result
+        extra = [row for row in self.available()[1:] if not cursor or row["id"] > cursor]
+        rows = result.data["items"] + extra
+        return replace(result, data={**result.data, "items": rows[:limit], "total_estimate": None,
+                                     "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None})
+
+    def audit_population_manifest(self, context, *, scope, as_of, correlation_id):
+        from modules.audit.population import digest
+
+        receipt.require(context.tenant_id == receipt.TENANT and context.purpose == "internal_audit"
+                        and scope == self.scope, "unexpected audit scope")
+        # The declaration comes from the frozen upstream ledger, independently of page results.
+        rows = self.available()
+        manifest = [dict(id=r["id"], outcome=r["outcome"], version=r["version"],
+                         source_sha256=digest({k: r[k] for k in receipt.SNAPSHOT_FIELDS})) for r in rows]
+        proof = dict(tenant_id=context.tenant_id, scope_sha256=digest(self.scope), complete=True,
+                     as_of=as_of.isoformat().replace("+00:00", "Z"), count=len(rows),
+                     source_version=f"synthetic-controls-v{len(rows) - 1}", manifest_sha256=digest(manifest),
+                     outcomes=["denied", "failed", "success"])
+        self.proofs.append(proof)
+        return proof
+
+    def evidence(self, binding):
+        """Read the committed locks from the same memory store. Public plan views omit them."""
+        from modules.audit.service import CREATE, PLAN
+
+        tenant = UUID(receipt.TENANT)
+        plans = {}
+        for event in self.runtime.store.audits(tenant):
+            if event.action == f"m14.{CREATE}" and event.outcome == "success":
+                state = self.runtime.store.aggregate(tenant, PLAN, event.resource_id).state
+                if state["scopes"] == self.scope["scopes"]:
+                    plans[state["id"]] = {k: state.get(k) for k in (
+                        "title", "version", "state", "tenant_id", "lead_id", "reviewer_id", "approval",
+                        "population", "sample_lock", "evidence_pack", "samples",
+                    )}
+        originals = [{k: row[k] for k in (*receipt.SNAPSHOT_FIELDS, "version")} for row in self.rows]
+        return dict(binding=binding, scope=self.scope, originals=originals, proofs=self.proofs, plans=plans)
+
+
+class MemberWorld:
+    """UC-09 setup through M02 commands, then read only committed originals."""
+
+    def __init__(self, app, summary):
+        from fastapi.testclient import TestClient
+        from longhao_platform.synthetic_seed import Seeder
+        from longhao_platform.synthetic_world import existing_world
+        from qa import test_ux_v4_member_portfolio as qa
+
+        self.runtime = app.state.runtime
+        world = existing_world(self.runtime)
+        entry, = (row for row in summary["customers"] if row["member"] == "member-b")
+        self.contract_id = UUID(entry["contract_id"])
+        self.tenant = UUID(world.tenant_id)
+        route = qa.workspace(entry)
+        with TestClient(app) as client:
+            s = Seeder(client, world)
+            customer = world.customer_for(s.actor("member-b"))
+            receipt.require(world.tenant_id == receipt.TENANT and entry["stage"] == "effective"
+                            and customer == entry["customer_id"] != world.customer_for(s.actor("member-a")),
+                            "mixed member subject")
+            contract = s.call("contract-operator", "GET", "/contracts/" + entry["contract_id"]).body
+            self.contract = {k: contract[k] for k in ("tenant_id", "id", "customer_id", "state", "version")}
+            self.contract["services"] = [row["service_code"] for row in contract["services"]]
+            entitlement, = s.call("contract-operator", "GET", f"/customers/{customer}/entitlements").body["items"]
+            self.entitlement = {k: entitlement[k] for k in (
+                "tenant_id", "id", "customer_id", "contract_id", "state", "version", "service_code",
+                "valid_from", "valid_until",
+            )}
+            initial = s.call("member-b", "GET", route)
+            receipt.require(initial.etag == '"1"' and initial.body["status"] == "authorization_required"
+                            and initial.body["entitlement_id"] == entitlement["id"], "invalid dedicated contract")
+            consent = s.call("member-b", "POST", route + "/authorization", {
+                "scopes": [qa.ANALYSIS], "policy_version": initial.body["policy_version"],
+                "policy_sha256": initial.body["policy_sha256"],
+            }, etag=initial.etag)
+            source = qa.source_for(s, entry)
+            bound = qa.bind(s, route, consent.etag, source)
+            receipt.require((consent.etag, bound.etag) == ('"2"', '"3"'), "wrong member setup versions")
+            self.source_id = str(source.id)
+            self.reader = s.service("M02", "member_portfolio_binding")
+        self.before = self.snapshot()
+
+    def snapshot(self):
+        from dataclasses import asdict
+        from datetime import datetime
+        from modules.member_portfolio.service import AGGREGATE, wire_time
+
+        store = self.runtime.store
+        record = store.aggregate(self.tenant, AGGREGATE, self.contract_id)
+        ref = UUID(record.state["portfolio"]["member_portfolio_ref"])
+        current = self.reader.lookup_binding(self.tenant, ref)
+        receipt.require(current is not None, "member binding missing")
+        authority = {k: wire_time(v) if isinstance(v, datetime) else str(v) if isinstance(v, UUID) else v
+                     for k, v in asdict(current).items()}
+        # Only the member workspace. Other selected probes can commit unrelated commands.
+        audits = [dict(action=a.action, actor=str(a.actor_id), outcome=a.outcome, correlation=str(a.correlation_id))
+                  for a in store.audits(self.tenant) if a.resource_type == AGGREGATE]
+        events = [dict(id=str(e.event_id), type=e.event_type, version=e.aggregate_version, payload=e.payload,
+                       correlation=str(e.correlation_id)) for e in store.outbox(self.tenant)
+                  if e.aggregate_type == AGGREGATE]
+        commands = [dict(action=action, actor=str(actor), version=r.result.version, response=r.result.response,
+                         events=list(map(str, r.result.event_ids)))
+                    for (tenant, actor, action, _), r in store._receipts.items()
+                    if tenant == self.tenant and r.result.aggregate_id == self.contract_id]
+        return dict(version=record.version, state=record.state, authority=authority,
+                    commands=commands, audits=audits, events=events)
+
+    def evidence(self, binding):
+        return dict(binding=binding, contract=self.contract, entitlement=self.entitlement, source_id=self.source_id,
+                    before=self.before, after=self.snapshot())
+
+
+class CatalogWorld:
+    """Keep the repository used by M05 registration. Only signed intake creates records."""
+
+    def __init__(self, app, repository):
+        from fastapi.testclient import TestClient
+        from qa.test_ux_v4_catalog import catalog_snapshot, ingest
+        from uuid import uuid4
+
+        config = app.state.runtime.config
+        receipt.require(config.environment == "test" and config.synthetic_providers and repository.is_fake,
+                        "synthetic catalog required")
+        self.repository = repository
+        with TestClient(app) as client:
+            # Different model, source, disclosure and client versions expose stale selections.
+            for version, name in ((4, "合成平衡模型"), (7, "合成成長模型")):
+                source = catalog_snapshot(str(uuid4()), source_version=version, label=name)
+                for kind, entity in source.items():
+                    if isinstance(entity, dict) and "source_ref" in entity:
+                        entity["source_ref"].update(external_id=f"synthetic-{kind}-{version}",
+                                                    version=f"ref-v{version}")
+                for kind in ("portfolio", "agent", "pool"):
+                    source[kind]["external_id"] = f"synthetic-{kind}-{version}"
+                if version == 7:
+                    source["portfolio"]["strategy_category"] = "growth"
+                    source["risk_snapshot"]["risk_level"] = "high"
+                source["client_description"].update(version=f"description-v{10 + version}",
+                                                    risk_disclosure_version=f"risk-v{20 + version}",
+                                                    text=f"{name}。會員自行決定是否採納。")
+                result = ingest(client, source, uuid4().hex)
+                receipt.require(result.status_code == 202 and result.json()["listing_state"] == "pending_product",
+                                "catalog intake failed")
+        self.before = repository.snapshot()
+
+    @staticmethod
+    def facts(store):
+        return dict(records=len(store.records), reviews=sum(len(r.reviews) for r in store.records.values()),
+                    commands=[key[2] for key in store.idempotency],
+                    events=[event.event_type for event in store.outbox.values()],
+                    audits=[a.action for a in store.audit_events if a.result != "denied"])
+
+    def evidence(self, binding):
+        after = self.repository.snapshot()
+        audits = after.audit_events[len(self.before.audit_events):]
+        # Compare every index, command receipt, immutable snapshot and outbox entry.
+        # Keep keys and credentials private. Only RBAC denials may extend the audit log.
+        unchanged = replace(after, audit_events=after.audit_events[:len(self.before.audit_events)]) == self.before
+        originals = []
+        for command in self.before.idempotency.values():
+            record = self.before.records[receipt.TENANT, command.response["id"]]
+            originals.append(dict(source=json.loads(json.dumps(record.snapshot, default=str)),
+                                  status=command.status, etag=command.etag, body=command.response))
+        return dict(binding=binding, originals=originals, before=self.facts(self.before), after=self.facts(after),
+                    unchanged=unchanged, audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action,
+                                                      result=a.result, reason=a.reason_code, record=a.aggregate_id,
+                                                      at=a.recorded_at.isoformat()) for a in audits])
+
+
+async def observe_http(app, scope, receive, send, actor, observations, *, service=False, denied_reads=None,
+                       anonymous_startup=None):
+    """Bind browser JSON to the actual ASGI exchange without keeping authorization headers."""
+    from datetime import UTC, datetime
+    from starlette.datastructures import Headers
+
+    query = scope["query_string"].decode("ascii")
+    record = dict(actor=actor[0], actor_id=actor[1], method=scope["method"],
+                  path=scope["path"] + ("?" + query if query else ""))
+    body = bytearray()
+
+    async def observe(message):
+        if message["type"] == "http.response.start":
+            headers = Headers(raw=message["headers"])
+            record.update(status=message["status"], correlation=headers["x-correlation-id"], etag=headers.get("etag"))
+            if service:
+                record["block"] = headers.get("x-service-closure-block")
+        if message["type"] == "http.response.body":
+            body.extend(message["body"])
+            if not message.get("more_body"):
+                record["body"] = receipt.decode(bytes(body))
+                if denied_reads is not None and record["status"] == 403:
+                    # HTTP observations only. A refused GET need not create a command-bus audit.
+                    denied_reads.append(dict(operation=scope["route"].operation_id, actor=record["actor_id"],
+                                             correlation=record["correlation"], code=record["body"]["code"]))
+                # Readiness can win the App's identity race on navigation or reload.
+                # Only an unauthenticated refusal on the original path is startup noise.
+                startup = (record["path"] == anonymous_startup and "authorization" not in Headers(scope=scope)
+                           and record["status"] == 401 and record["etag"] is None
+                           and record["body"].get("code") == "AUTHENTICATION_REQUIRED"
+                           and set(record["body"]) == {"type", "title", "status", "code", "detail",
+                                                       "correlation_id", "retryable"})
+                if not startup:
+                    checksum = receipt.service_digest(record) if service else receipt.canonical(record)
+                    observations.append(dict(at=datetime.now(UTC).isoformat(), correlation=record["correlation"],
+                                             sha256=checksum))
+        await send(message)
+
+    await app(scope, receive, observe)
+
+
+class ResearchWorld:
+    """A fresh App with one unsigned preview. Never run the workbench publication seed."""
+
+    def __init__(self, directory):
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.http import create_app
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+        from modules.report_signature.ports import FakeQualificationRegistry, FakeSignatureProvider
+        from uuid import uuid4
+
+        runtime = PlatformRuntime.bootstrap()
+        self.app = create_app(runtime)
+        self.state = self.app.state
+        world = existing_world(runtime)
+        self.signer = PERSONAS_BY_KEY["analyst-signer"]
+        self.provider = world.service("M07", "signature_provider")
+        self.registry = world.service("M07", "qualifications")
+        self.store = runtime.store
+        self.reports = world.modules["M07"].repository
+        self.publications = world.modules["M08"].repository
+        self.people = runtime.people.repository
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and world.tenant_id == receipt.TENANT and self.reports.is_fake and self.publications.is_fake
+                        and self.people._private_directory is not None
+                        and type(self.provider) is FakeSignatureProvider and type(self.registry) is FakeQualificationRegistry,
+                        "isolated synthetic research fixture required")
+        self.seed_staff(world, PERSONAS_BY_KEY)
+        self.identifier = self.seed_preview(world, str(PERSONAS_BY_KEY["analyst"].id))
+        self.credential = str(uuid4())
+        self.path = "/api/v1/report-versions/" + self.identifier
+        self.http = []
+        self.writes = 0
+        self.before = self.reports.snapshot()
+        self.publication_before = self.publications.snapshot()
+        self.counts = self.facts(self.before, self.publication_before)
+        (directory / "research-subject.json").write_text(json.dumps(dict(
+            id=self.identifier, credential=self.credential, version=self.counts["version"],
+            version_number=self.counts["version_number"])), encoding="utf-8")
+
+    def seed_staff(self, world, personas):
+        """People strips the role without current records. Supply a different credential, never a decision."""
+        from dataclasses import asdict
+        from datetime import timedelta
+        from modules.people.policy import Change, utc_now, wire
+        from modules.people.repository import Projection, _encode
+        from uuid import uuid4
+
+        now, actor = utc_now(), str(self.signer.id)
+        until = wire(now + timedelta(days=1))
+        projection = Projection(revisions={actor: 7})
+        for order, (kind, details) in enumerate((
+            ("qualification", dict(credential_id=str(uuid4()), valid_until=until)),
+            ("training", dict(course_code="analyst_report", valid_until=until)),
+            ("review", dict(review_due_at=until)),
+        ), 1):
+            key = str(uuid4())
+            projection.changes[key] = Change(
+                id=key, tenant=world.tenant_id, staff_id=actor, maker_id=str(personas["hr-operator"].id),
+                checker_id=str(personas["hr-supervisor"].id), kind=kind, details=details, reason="合成角色投影",
+                evidence_id=world.register_asset("S07.1 " + kind).asset_id, proposed_at=now, effective_at=now,
+                state="approved", revision=2, decided_at=now, approval_order=order)
+        with self.people._connect() as db, db:
+            db.execute("INSERT INTO staff_work_projection(tenant, payload) VALUES (?, ?)",
+                       (world.tenant_id, json.dumps(asdict(projection), default=_encode)))
+
+    def seed_preview(self, world, author):
+        """Supply stored shared lineage for authorize_report, without invoking a business command."""
+        from datetime import timedelta
+        from modules.agora_review.domain import ReviewCase
+        from modules.pantheon_intake.domain import ResearchCandidate
+        from modules.report_signature.domain import AdvisoryReport, ReportVersion, canonical_hash, new_id, utc_now, wire_time
+
+        tenant, now = world.tenant_id, utc_now()
+        candidate, case, report, identifier, recommendation = (new_id() for _ in range(5))
+        source = dict(system="pantheon", kind="research_candidate", external_id=candidate, version="1")
+        asset = world.register_asset("S07.1 synthetic report", content="合成研究，僅供簽署前預覽")
+        evidence = world.register_asset("S07.1 synthetic source")
+        origin = ResearchCandidate(
+            id=candidate, tenant_id=tenant, producer="pantheon", external_candidate_id=candidate, external_version=1,
+            external_event_id=new_id(), origin="analyst_requested", ticket_ref=dict(source, kind="ticket"),
+            artifact_ref=source, content_sha256=asset.sha256, snapshot_asset_id=evidence.asset_id,
+            source_occurred_at=now, source_available_at=now, received_at=now, license_scope_ref="research_only",
+            data_scope="research_only", raw_evidence_refs=(), review_case_id=case)
+        review = ReviewCase(case, tenant, candidate, source, asset.sha256, current_report_version_id=identifier)
+        world.modules["M05"].repository.atomic(lambda s: s.candidates.update({(tenant, candidate): origin}))
+        world.modules["M06"].repository.atomic(lambda s: s.cases.update({(tenant, case): review}))
+        world.service("M07", "review_cases").add(tenant, case)
+        document = AdvisoryReport(report, tenant, case, "合成研究", [], "initial", "S07-TEST", author,
+                                  current_version_id=identifier)
+        text = "合成研究摘要，僅供測試"
+        channel = dict(channel="legendflow", locale="zh-TW", body=text, body_sha256=receipt.digest(text.encode()),
+                       template_version="preview-1", recommendation_version_ids=[recommendation])
+        policy = dict(policy_id=new_id(), policy_version="preview-1", service_codes=["PREVIEW"],
+                      required_entitlement_state="active", restriction_policy_version="preview-1")
+        policy["audience_policy_sha256"] = canonical_hash(policy)
+        until = now + timedelta(days=1)
+        bundle = dict(report_asset_id=asset.asset_id, report_content_sha256=asset.sha256, channel_texts=[channel],
+                      audience_policy=policy, recommendation_version_ids=[recommendation],
+                      evidence_snapshot_asset_ids=[evidence.asset_id])
+        manifest = dict(bundle, valid_from=wire_time(now), valid_until=wire_time(until))
+        manifest_id, checksum = world.service("M07", "service").assets.write(tenant, manifest)
+        version = ReportVersion(
+            id=identifier, tenant_id=tenant, report_id=report, version_number=3, version=4,
+            source_candidate_id=candidate, source_artifact_ref=source, created_by=author,
+            status="ready_to_sign", frozen_at=now, valid_from=now, valid_until=until,
+            bundle_manifest_asset_id=manifest_id, bundle_manifest=manifest, bundle_manifest_sha256=checksum,
+            required_review_ids=[new_id(), new_id()], **bundle)
+
+        def load(state):
+            state.reports[tenant, report] = document
+            state.versions[tenant, identifier] = version
+
+        self.reports.atomic(load)
+        return identifier
+
+    def facts(self, reports, publications):
+        row = reports.versions[receipt.TENANT, self.identifier]
+        staff = self.people.read(receipt.TENANT)
+        with self.people._connect() as db:
+            commands, = db.execute("SELECT COUNT(*) FROM people_command").fetchone()
+        return dict(id=row.id, version=row.version, version_number=row.version_number, state=row.status,
+                    original_sha256=receipt.canonical(row.to_api([])), credentials=len(self.registry._credentials),
+                    people_commands=commands, known_to_staff=any(c.details.get("credential_id") == self.credential
+                                                                 for c in staff.changes.values()),
+                    reviews=len(reports.reviews), requests=len(reports.signature_requests),
+                    signatures=len(reports.signatures), sessions=len(self.provider._sessions),
+                    verified_reports=len(publications.verified_reports), publications=len(publications.publications),
+                    jobs=len(publications.jobs), report_commands=len(reports.idempotency),
+                    publication_commands=len(publications.idempotency), platform_commands=len(self.store._receipts),
+                    report_outbox=len(reports.outbox), publication_outbox=len(publications.outbox),
+                    platform_outbox=len(self.store.outbox()))
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+        from starlette.responses import Response
+
+        if scope["type"] == "http":
+            if scope["method"] != "GET":
+                self.writes += 1
+                return await Response(status_code=405)(scope, receive, send)
+            if scope["path"].startswith("/api/"):
+                if scope["path"] != self.path or scope["query_string"]:
+                    self.http.append(dict(unexpected=True))
+                    return await Response(status_code=404)(scope, receive, send)
+                actor = (self.signer.key, str(self.signer.id)) if (
+                    Headers(scope=scope).get("authorization") == self.signer.authorization) else (None, None)
+                return await observe_http(self.app, scope, receive, send, actor, self.http)
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        reports, publications = self.reports.snapshot(), self.publications.snapshot()
+        original = self.before.versions[receipt.TENANT, self.identifier]
+        return dict(binding=binding, credential=self.credential, original=original.to_api([]),
+                    evidence_snapshot_asset_ids=original.evidence_snapshot_asset_ids,
+                    before=self.counts, after=self.facts(reports, publications), writes=self.writes, http=self.http,
+                    unchanged=replace(reports, audit_events=[]) == self.before and publications == self.publication_before,
+                    audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,
+                                 subject=a.aggregate_id, version=a.aggregate_version) for a in reports.audit_events])
+
+
+class FinanceWorld:
+    """Observe M14 in the shared workbench, after all synthetic setup commands."""
+
+    def __init__(self, app):
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+        from modules.finance_control.ports import FakeRefundProvider
+
+        self.app, self.state = app, app.state
+        runtime = self.state.runtime
+        self.world = existing_world(runtime)
+        self.provider = self.world.service("M14", "refund_provider")
+        service = self.world.service("M14", "service")
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and self.world.tenant_id == receipt.TENANT and type(self.provider) is FakeRefundProvider
+                        and service.refund_provider is self.provider, "isolated synthetic refund provider required")
+        self.repository = service.repository
+        self.actors = {p.authorization: (p.key, str(p.id)) for p in
+                       (PERSONAS_BY_KEY["finance-operator"], PERSONAS_BY_KEY["sales"])}
+        self.before = self.end = None
+        self.http = []
+        self.denied_reads = []
+        self.writes = 0
+
+    @staticmethod
+    def check_access(client, runtime, path, attempts):
+        """Capture resolved principals from the real authenticator, without storing credentials."""
+        from unittest.mock import patch
+
+        authenticate = runtime.authenticator.authenticate
+        denials = []
+
+        def observe(request):
+            principal = authenticate(request)
+            record.update(actor=str(principal.actor_id), tenant=str(principal.tenant_id), roles=sorted(principal.roles))
+            return principal
+
+        with patch.object(runtime.authenticator, "authenticate", observe):
+            for key, suffix in attempts:
+                record = {}
+                response = client.get(path + suffix, headers={"Authorization": "Bearer synthetic-" + key})
+                record.update(path=response.request.url.path, method=response.request.method,
+                              status=response.status_code, body=response.json(), etag=response.headers.get("etag"),
+                              correlation=response.headers["x-correlation-id"])
+                denials.append(record)
+        return denials
+
+    def begin(self):
+        self.before = self.repository.snapshot()
+        self.counts = self.facts(self.before)
+
+    def audit(self, event):
+        return dict(actor=event.actor_id, tenant=event.tenant_id, action=event.action,
+                    result=event.outcome, subject=event.aggregate_id)
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+
+        if scope["type"] == "http":
+            if scope["path"].startswith(self.prefix):
+                if self.before is None:
+                    self.begin()
+                actor = self.actors.get(Headers(scope=scope).get("authorization"), (None, None))
+                if scope["method"] == "GET":
+                    return await observe_http(self.app, scope, receive, send, actor, self.http,
+                                              denied_reads=self.denied_reads, anonymous_startup=self.startup)
+            if self.before is not None and scope["method"] != "GET":
+                self.writes += 1
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        if self.before is None:
+            return dict(binding=binding, http=[])
+        after = self.end or self.repository.snapshot()
+        offset = len(self.before.audit_events)
+        return dict(binding=binding, denials=self.denials, http=self.http, **self.originals,
+                    before=self.counts, after=self.facts(after), writes=self.writes,
+                    unchanged=replace(after, audit_events=after.audit_events[:offset]) == self.before,
+                    audits=[self.audit(event) for event in after.audit_events[offset:]])
+
+
+class UnknownRefund(FinanceWorld):
+    """Create one timed-out M14 refund. Observe the original, never execute from the UI."""
+
+    def __init__(self, app, summary):
+        from fastapi.testclient import TestClient
+        from longhao_platform.synthetic_seed import Seeder
+        from qa.test_ux_v4_finance import approve_and_send, refund_body
+
+        super().__init__(app)
+        world = self.world
+        receipt.require(not self.provider.submit_calls, "unexpected prior refund")
+        entry, = (row for row in summary["customers"] if row["member"] == "member-a")
+        self.payment_id = entry["payment_id"]
+        with TestClient(app) as client:
+            seed = Seeder(client, world)
+            payment = seed.call("finance-operator", "GET", f"/finance/payments/{self.payment_id}/trace").body
+            body = refund_body(seed, entry, 500, recognition=payment["recognitions"][0]["recognition_id"], earned=500)
+            path, self.identifier, self.key = approve_and_send(seed, body)
+            original = seed.call("finance-operator", "GET", path + "/impact")
+            self.impact = original.body
+            row = self.repository.snapshot().refunds[receipt.TENANT, self.identifier]
+            receipt.require(row.status == "reconciliation_required" and row.original_payment_id == self.payment_id
+                            and row.provider_idempotency_key == self.key and self.provider.submit_calls == [self.key]
+                            and original.etag == f'"{row.version}"' and self.impact["refund"] == row.to_api([])
+                            and self.impact["source"] == payment, "wrong original refund or submission")
+        self.originals = dict(impact=self.impact)
+
+    def facts(self, state):
+        row = state.refunds[receipt.TENANT, self.identifier]
+        calls = self.provider.submit_calls
+        return dict(id=row.id, original_payment_id=row.original_payment_id, state=row.status, version=row.version,
+                    key_sha256=receipt.digest(row.provider_idempotency_key.encode()),
+                    submit_calls=calls.count(self.key), total_submit_calls=len(calls), commands=len(state.idempotency),
+                    refunds=len(state.refunds), journals=len(state.journals), outbox=len(state.outbox))
+
+
+class RefundWorld(UnknownRefund):
+    prefix = "/api/v1/finance/refunds"
+
+    def __init__(self, app, summary, directory):
+        from fastapi.testclient import TestClient
+
+        super().__init__(app, summary)
+        with TestClient(app) as client:
+            self.denials = self.check_access(client, self.state.runtime, self.prefix + "/" + self.identifier, (
+                ("sales", "/impact"), ("other-finance", ""), ("other-finance", "/impact"),
+            ))
+        subject = dict(id=self.identifier, original_payment_id=self.payment_id, version=self.impact["refund"]["version"])
+        (directory / "refund-subject.json").write_text(json.dumps(subject), encoding="utf-8")
+        self.startup = f"{self.prefix}/{self.identifier}/impact"
+
+
+class RecoveryWorld(FinanceWorld):
+    """Observe the registered recovery router and its actual M07/M09/M14 sources."""
+
+    prefix = startup = "/api/v1/operations/recovery"
+
+    def __init__(self, app, refund):
+        super().__init__(app)
+        runtime = self.state.runtime
+        receipt.require(runtime._recovery_workbench.sources.world is self.world is refund.world,
+                        "recovery must use the seeded workbench")
+        self.store = runtime.store
+        self.refund = refund
+        self.identifier = refund.identifier
+        self.denials = []  # Both refusals are measured during the interaction.
+        self.originals = dict(refund.originals, denied_reads=self.denied_reads)
+
+    def begin(self):
+        from unittest.mock import Mock
+        from modules.report_signature.domain import wire_time
+
+        # Last read-only probe on the shared workbench. Count even a provider
+        # invocation that creates no domain row (including an attempted retry).
+        self.calls = {}
+        for module, port, methods in (
+            ("M07", "signature_provider", ("create_session", "lookup")),
+            ("M09", "channel_send", ("send", "lookup")),
+            ("M14", "refund_provider", ("query",)),
+        ):
+            adapter = self.world.service(module, port)
+            receipt.require(adapter.is_fake and getattr(self.world.service(module, "service"), port) is adapter,
+                            "expected shared synthetic provider")
+            for method in methods:
+                # S15.1 may already be observing refund queries. Preserve its counter.
+                counter = getattr(adapter, method)
+                if not isinstance(counter, Mock):
+                    counter = Mock(wraps=counter)
+                    setattr(adapter, method, counter)
+                self.calls[f"{module}_{method}"] = counter
+        super().begin()
+        self.snapshots, self.initial = self.effects()
+        state = self.before
+        self.originals.update(
+            provider=state.payments[receipt.TENANT, self.refund.payment_id].provider,
+            attempts=[dict(id=a.id, correlation=a.correlation_id, outcome=a.outcome, at=wire_time(a.occurred_at))
+                      for a in state.audit_events if a.tenant_id == receipt.TENANT
+                      and a.aggregate_id == self.identifier and a.action == "m14.execute_refund"],
+        )
+
+    def facts(self, state):
+        return self.refund.facts(state)
+
+    def effects(self):
+        from modules.recovery.service import RECOVERY_AGGREGATE, RECOVERY_COMMAND
+
+        store = self.store
+        signing, delivery = (self.world.modules[m].repository.snapshot() for m in ("M07", "M09"))
+        effects = dict(
+            calls={key: counter.call_count for key, counter in self.calls.items()},
+            signature_requests=len(signing.signature_requests), signatures=len(signing.signatures),
+            deliveries=len(delivery.deliveries), delivery_attempts=len(delivery.attempts),
+            platform_commands=len(store._receipts), platform_outbox=len(store.outbox()),
+            platform_audits=len(store.audits()),
+            recovery_commands=sum(key[2] == RECOVERY_COMMAND for key in store._receipts),
+            recovery_events=sum(e.event_type == "operations.recovery_recorded" for e in store.outbox()),
+            recovery_cases=sum(key[1] == RECOVERY_AGGREGATE for key in store._aggregates),
+        )
+        return (signing, delivery), effects
+
+    def evidence(self, binding):
+        result = super().evidence(binding)
+        if self.before is not None:
+            states, final = self.effects()
+            result.update(effects_before=self.initial, effects_after=final,
+                          unchanged=result["unchanged"] and states == self.snapshots)
+        return result
+
+
+class ReconciliationWorld(FinanceWorld):
+    """Use the unmatched settlement already imported by synthetic_seed.finance_operations."""
+
+    prefix = "/api/v1/finance/reconciliation-items"
+    startup = prefix + "?limit=30"
+
+    def __init__(self, app, summary, refund):
+        from fastapi.testclient import TestClient
+        from unittest.mock import Mock
+
+        super().__init__(app)
+        self.refund = refund
+        self.store = self.state.runtime.store
+        self.import_id = summary["finance"]["settlement_import_id"]
+        state = self.repository.snapshot()
+        item, = state.reconciliation_items.values()
+        self.identifier = item.id
+        batch = state.settlement_imports[receipt.TENANT, self.import_id]
+        asset = self.world.assets[batch.statement_asset_id]
+        receipt.require(batch.statement_sha256 == asset.sha256 == receipt.digest(asset.content.encode())
+                        and batch.exception_count == 1 and batch.status == "exceptions",
+                        "missing synthetic settlement or attachment")
+        with TestClient(app) as client:
+            self.denials = self.check_access(client, self.state.runtime, self.prefix,
+                                             [("other-finance", f"/{item.id}/source")])
+        # The fake records submissions only. Observe actual lookups as well.
+        self.provider.query = Mock(wraps=self.provider.query)
+        source = dict(item=item.to_api([]), statement_line=item.source_line,
+                      original_payment=None, resolution_evidence_asset_id=item.resolution_evidence_asset_id)
+        self.originals = dict(source=source,
+                              batch=dict(id=batch.id, asset=asset.asset_id, sha256=asset.sha256,
+                                         ref=batch.batch_ref, date=batch.settlement_date.isoformat()),
+                              denied_reads=self.denied_reads)
+
+    def begin(self):
+        super().begin()
+        # In --all the refund probe precedes this one. The identical snapshot
+        # closes its audit interval before the first reconciliation read.
+        if self.refund:
+            self.refund.end = self.before
+
+    def audit(self, event):
+        return dict(super().audit(event), id=event.id, at=event.occurred_at.isoformat())
+
+    def facts(self, state):
+        return dict(commands=len(state.idempotency), payments=len(state.payments), refunds=len(state.refunds),
+                    journals=len(state.journals), imports=len(state.settlement_imports),
+                    items=len(state.reconciliation_items), outbox=len(state.outbox),
+                    platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()),
+                    platform_audits=len(self.store.audits()), submit_calls=len(self.provider.submit_calls),
+                    query_calls=self.provider.query.call_count)
+
+
+class DeliveryWorld:
+    """Seed one acknowledged callback before observation. Only observe App GETs thereafter."""
+
+    def __init__(self, app, summary):
+        from fastapi.testclient import TestClient
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_seed import Seeder
+        from longhao_platform.synthetic_world import existing_world
+        from manual_scenarios import delivered_receipt
+        from modules.legendflow_delivery.domain import wire_time
+
+        self.app = app
+        self.state = app.state
+        runtime = self.state.runtime
+        world = existing_world(runtime)
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and world.tenant_id == receipt.TENANT, "synthetic delivery fixture required")
+        self.store = runtime.store
+        self.repositories = {m: world.modules[m].repository for m in ("M08", "M09")}
+        self.actors = {p.authorization: (p.key, str(p.id)) for p in
+                       (PERSONAS_BY_KEY["service-agent"], PERSONAS_BY_KEY["sales"])}
+        research, = summary["research"]
+        with TestClient(app) as client:
+            seed = Seeder(client, world)
+            accepted, = seed.call("service-agent", "GET", "/deliveries").body["items"]
+            receipt.require(accepted["state"] == "accepted" and accepted["provider_message_ref"]
+                            and accepted["publication_id"] == research["publication_id"]
+                            and accepted["customer_id"] == summary["customers"][0]["customer_id"],
+                            "unexpected delivery subject")
+            callback = delivered_receipt(seed, accepted)
+
+        # Independently pin the signed channel, audience member and applied
+        # receipt. No bearer, signing key or webhook headers leave this setup.
+        tenant = world.tenant_id
+        m08, m09 = (repo.snapshot() for repo in self.repositories.values())
+        pub = m08.publications[tenant, research["publication_id"]]
+        report = world.modules["M07"].repository.read(lambda state: state.versions[tenant, research["report_version_id"]])
+        channel, = (c for c in report.channel_texts if c["channel"] == "legendflow")
+        row = m09.deliveries[tenant, accepted["id"]]
+        recipient = m08.recipients[tenant, row.recipient_id]
+        event = m09.receipts[tenant, callback["receipt"]]
+        receipt.require(pub.report_version_id == report.id and pub.signature_id == report.signature_id
+                        and pub.recommendation_version_ids == channel["recommendation_version_ids"]
+                        and row.rendered_sha256 == channel["body_sha256"] == receipt.digest(channel["body"].encode())
+                        and recipient.publication_id == row.publication_id == pub.id
+                        and recipient.snapshot_id == pub.audience_snapshot_id and recipient.customer_id == row.customer_id
+                        and recipient.entitlement_id == row.entitlement_id
+                        and recipient.entitlement_version == row.checked_entitlement_version
+                        and event.message_id == row.id and event.provider_event_id == callback["receipt_event"],
+                        "mixed signed publication, recipient or receipt")
+        self.publication = pub.to_api([])
+        self.delivery = dict(row.to_api([]), entitlement_id=row.entitlement_id,
+                             entitlement_version=row.checked_entitlement_version,
+                             replaces_delivery_id=row.replaces_delivery_id,
+                             receipts=[dict(id=event.id, event_id=event.provider_event_id, state=event.receipt_type,
+                                            asset_id=event.provider_receipt_asset_id, sha256=event.payload_sha256,
+                                            occurred_at=wire_time(event.provider_occurred_at),
+                                            received_at=wire_time(event.received_at), applied=event.applied)])
+        self.before = None
+        self.http = []
+        self.writes = 0
+
+    def snapshot(self):
+        states = {m: repo.snapshot() for m, repo in self.repositories.items()}
+        counts = {m: dict(commands=len(state.idempotency), outbox=len(state.outbox)) for m, state in states.items()}
+        counts["platform"] = dict(commands=len(self.store._receipts), outbox=len(self.store.outbox()))
+        return states, counts
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+
+        if scope["type"] == "http":
+            if scope["path"].startswith(("/api/v1/publications", "/api/v1/deliveries")):
+                # Earlier --all probes may legitimately write. Subsequent probes only read.
+                if self.before is None:
+                    self.before, self.counts = self.snapshot()
+                if scope["method"] == "GET":
+                    actor = self.actors.get(Headers(scope=scope).get("authorization"), (None, None))
+                    return await observe_http(self.app, scope, receive, send, actor, self.http)
+            if self.before is not None and scope["method"] != "GET":
+                self.writes += 1
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        if self.before is None:
+            return dict(binding=binding, http=[])
+        after, counts = self.snapshot()
+        audits = {}
+        unchanged = True
+        for module, state in after.items():
+            before = self.before[module]
+            offset = len(before.audit_events)
+            unchanged &= replace(state, audit_events=state.audit_events[:offset]) == before
+            audits[module] = [dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,
+                                   subject=a.aggregate_id, version=a.aggregate_version)
+                              for a in state.audit_events[offset:]]
+        return dict(binding=binding, publication=self.publication, delivery=self.delivery, http=self.http,
+                    audits=audits, unchanged=unchanged, before=self.counts, after=counts, writes=self.writes)
+
+
+class PeopleWorld:
+    """Read the existing synthetic signer projection. No extra People setup commands."""
+
+    def __init__(self, app):
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+
+        self.app = app
+        self.state = app.state
+        runtime = self.state.runtime
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and existing_world(runtime).tenant_id == receipt.TENANT, "synthetic People fixture required")
+        self.store = runtime.store
+        self.repository = runtime.people.repository
+        self.actors = {p.authorization: (p.key, str(p.id)) for p in
+                       (PERSONAS_BY_KEY["hr-supervisor"], PERSONAS_BY_KEY["member-a"])}
+        projection = self.repository.read(receipt.TENANT)
+        self.history = [change.project() for change in projection.changes.values()]
+        self.directory = sorted(actor for tenant, actor in runtime.people.identities if tenant == receipt.TENANT)
+        self.before = None
+        self.http = []
+        self.denied_reads = []
+        self.writes = 0
+
+    def snapshot(self):
+        # The SQLite command ledger is independent of the platform command bus.
+        with self.repository._connect() as db:
+            commands, = db.execute("SELECT COUNT(*) FROM people_command").fetchone()
+            projection = db.execute("SELECT tenant, payload FROM staff_work_projection ORDER BY tenant").fetchall()
+        return dict(people_commands=commands, projection=receipt.canonical(projection),
+                    platform_commands=len(self.store._receipts), outbox=len(self.store.outbox()))
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        # In --all the preceding probes legitimately issue commands. Start at
+        # the first People GET, after fixture preparation and those interactions.
+        if scope["path"].startswith("/api/v1/people/"):
+            if self.before is None:
+                self.before = self.snapshot()
+                self.audit_start = len(self.store.audits())
+            actor = self.actors.get(Headers(scope=scope).get("authorization"), (None, None))
+            if scope["method"] == "GET":
+                return await observe_http(self.app, scope, receive, send, actor, self.http,
+                                          denied_reads=self.denied_reads)
+        if self.before is not None and scope["method"] != "GET":
+            self.writes += 1
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        if self.before is None:
+            return dict(binding=binding, http=[])
+        audits = self.store.audits()[self.audit_start:]
+        return dict(binding=binding, directory=self.directory, history=self.history, http=self.http,
+                    before=self.before, after=self.snapshot(), writes=self.writes, denied_reads=self.denied_reads,
+                    audits=[dict(tenant=str(a.tenant_id), actor=str(a.actor_id), action=a.action,
+                                 outcome=a.outcome, correlation=str(a.correlation_id)) for a in audits])
+
+
+class ServiceWorld:
+    """Observe the real M13 HTTP boundary without replacing requests or responses."""
+
+    def __init__(self, app, summary):
+        from datetime import UTC, datetime
+        from fastapi.testclient import TestClient
+        from longhao_platform.synthetic_seed import Seeder, iso
+        from longhao_platform.synthetic_world import existing_world
+        from qa import test_ux_v4_service as qa
+
+        self.app = app
+        self.state = app.state
+        runtime = app.state.runtime
+        world = existing_world(runtime)
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and world.tenant_id == receipt.TENANT, "synthetic service fixture required")
+        customer, = (item for item in summary["customers"] if item["member"] == qa.MEMBER)
+        answered, = (item for item in summary["service_cases"] if item["stage"] == "responded")
+        with TestClient(app) as client:
+            seed = Seeder(client, world)
+            self.repository = seed.service("M13", "service").repository
+            opened = qa.open_case(seed, customer["customer_id"], "billing", contract_id=customer["contract_id"])
+            case_id = opened.body["id"]
+            note = seed.call(qa.AGENT, "POST", f"/service-cases/{case_id}/interactions", {
+                "channel": "web", "direction": "internal", "occurred_at": iso(datetime.now(UTC)),
+                "content_asset_id": seed.asset("Synthetic service note").asset_id, "summary": "核對合成契約期間",
+            }, etag=opened.etag)
+            self.cases = [qa.detail(seed, key).body for key in (case_id, answered["case_id"])]
+            self.source = dict(customer=customer["customer_id"], contract=customer["contract_id"],
+                               note=note.body["id"], draft=answered["draft_id"], response=answered["response_id"])
+            self.actors = {qa.auth(key)["Authorization"]: (key, seed.actor(key)) for key in (qa.AGENT, "sales")}
+        self.fixture = self.facts(self.repository.snapshot())
+        self.before = None
+        self.http = []
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+
+        if scope["type"] != "http" or not scope["path"].startswith("/api/v1/service-cases"):
+            return await self.app(scope, receive, send)
+        actor = self.actors.get(Headers(scope=scope).get("authorization"))
+        # Readiness and identity load independently. An anonymous startup request
+        # cannot supply evidence for either of the two authenticated roles.
+        if not actor:
+            return await self.app(scope, receive, send)
+        # In --all, S00.1's work-items projection also audits M13 list reads.
+        # Start the service interval with the first direct App request.
+        if self.before is None:
+            self.before = self.repository.snapshot()
+        await observe_http(self.app, scope, receive, send, actor, self.http, service=True)
+
+    @staticmethod
+    def facts(state):
+        from collections import Counter
+
+        return dict(commands=Counter(key[2] for key in state.idempotency), cases=len(state.cases),
+                    interactions=len(state.interactions), resolutions=len(state.case_resolutions),
+                    dispatches=len(state.response_dispatches), attempts=len(state.response_attempts),
+                    outbox=len(state.outbox))
+
+    def evidence(self, binding):
+        after = self.repository.snapshot()
+        if self.before is None:
+            return dict(binding=binding, fixture=self.fixture, http=[])
+        offset = len(self.before.audit_events)
+        unchanged = replace(after, audit_events=after.audit_events[:offset]) == self.before
+        return dict(binding=binding, cases=self.cases, source=self.source, http=self.http, fixture=self.fixture,
+                    before=self.facts(self.before), after=self.facts(after), unchanged=unchanged,
+                    audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,
+                                 case=a.aggregate_id, version=a.aggregate_version)
+                            for a in after.audit_events[offset:]])
+
+
+class ReadOnlyWorld:
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+        from starlette.responses import Response
+
+        if scope["type"] == "http":
+            if scope["method"] != "GET":
+                self.writes += 1
+                return await Response(status_code=405)(scope, receive, send)
+            if scope["path"].startswith("/api/"):
+                auth = Headers(scope=scope).get("authorization")
+                actor = next(((p.key, str(p.id)) for p in self.actors if auth == p.authorization), (None, None))
+                return await self.observe(scope, receive, send, actor)
+        await self.app(scope, receive, send)
+
+    async def observe(self, scope, receive, send, actor):
+        await observe_http(self.app, scope, receive, send, actor, self.http)
+
+    def evidence(self, binding):
+        after = self.repository.snapshot()
+        count = len(self.before.audit_events)
+        return dict(binding=binding, id=self.identifier, history=self.history, http=self.http, writes=self.writes,
+                    before=self.counts, after=self.facts(after),
+                    unchanged=replace(after, audit_events=after.audit_events[:count]) == self.before,
+                    audits=[dict(correlation=a.correlation_id, actor=a.actor_id, action=a.action, tenant=a.tenant_id,
+                                 subject=a.aggregate_id, version=a.aggregate_version, result=a.result)
+                            for a in after.audit_events[count:]])
+
+
+class RevenueWorld(ReadOnlyWorld):
+    """Isolate UI-30 so every API request, including the embedded analytics, is observed."""
+
+    def __init__(self, directory):
+        from datetime import UTC, datetime, timedelta
+        from fastapi.testclient import TestClient
+        from longhao_platform import synthetic_seed as seed
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.http import create_app
+        from longhao_platform.store import InMemoryAtomicStore
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+        from modules.commissions.repository import InMemoryRepository as CommissionRepository
+        from modules.finance_control.domain import wire_time
+        from modules.finance_control.repository import InMemoryRepository as FinanceRepository
+        from qa.test_ux_v4_finance import TwoTenantAuthenticator
+
+        binding = receipt.decode((directory / "revenue-binding.json").read_bytes())
+        runtime = PlatformRuntime.bootstrap(authenticator=TwoTenantAuthenticator())
+        self.app = create_app(runtime)
+        self.store = runtime.store
+        world = existing_world(runtime)
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and isinstance(self.store, InMemoryAtomicStore) and world.tenant_id == receipt.TENANT,
+                        "isolated synthetic revenue app required")
+        self.repository = world.service("M14", "service").repository
+        self.commissions = world.modules["M12"].repository
+        receipt.require(isinstance(self.repository, FinanceRepository)
+                        and isinstance(self.commissions, CommissionRepository), "memory ledgers required")
+        self.actors = [PERSONAS_BY_KEY[k] for k in ("finance-operator", "sales")]
+        self.http, self.writes = [], 0
+        with TestClient(self.app) as client:
+            demo = seed.Seeder(client, world)
+            seed.onboard_customer(demo, seed.seed_configuration(demo), "member-a", "合成客戶甲", "+886900000101")
+            start, end = seed._month(demo.now)
+            previous, _ = seed._month(demo.now.replace(day=1) - timedelta(days=1))
+            cutoff = seed.iso(datetime.now(UTC))
+            # A distinct, unposted control makes a stale selection observable in either list order.
+            demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
+                period_start=previous, period_end=start, dry_run=True, cutoff_at=cutoff,
+                recognition_policy_version="synthetic-" + receipt.canonical(binding)))
+            pending = demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
+                period_start=start, period_end=end, dry_run=False, cutoff_at=cutoff,
+                recognition_policy_version="service_period_straight_line_v1"))
+            identifier = pending.body["id"]
+            demo.call("finance-checker", "POST", f"/finance/revenue-runs/{identifier}/approval", dict(
+                decision="approve", calculation_manifest_sha256=pending.body["calculation_manifest_sha256"],
+                reason_code="schedule_reconciled", review_evidence_id=demo.asset("synthetic review").asset_id),
+                etag=pending.etag)
+            world.tick()
+            self.denials = FinanceWorld.check_access(client, runtime, "/api/v1/finance/revenue-runs",
+                                                     [("other-finance", "/" + identifier)])
+        self.before = self.repository.snapshot()
+        self.prior = self.commissions.snapshot()
+        self.counts = self.facts(self.before, self.prior)
+        posted = self.before.revenue_runs[receipt.TENANT, identifier]
+        recognition, = self.before.revenue_recognitions.values()
+        journal = self.before.journals[receipt.TENANT, posted.journal_ids[0]]
+        receipt.require(not world.failures and posted.included_schedule_ids == [recognition.schedule_id]
+                        and journal.status == "posted" and journal.source_type == "revenue"
+                        and journal.source_id == posted.id == recognition.run_id
+                        and posted.approved_by == journal.approved_by == recognition.confirmed_by == receipt.FINANCE_CHECKER
+                        and posted.prepared_by == journal.prepared_by == receipt.FINANCE_OPERATOR
+                        and posted.currency == journal.currency == recognition.currency == "TWD"
+                        and posted.recognition_policy_version == recognition.policy_version
+                        and posted.recognized_untaxed_total == recognition.untaxed_amount, "unlinked revenue posting")
+        self.originals = dict(
+            rows=[row.to_api([]) for _, row in sorted(self.before.revenue_runs.items())],
+            cutoff=wire_time(posted.cutoff_at), schedule=recognition.schedule_id,
+            recognition=recognition.id, journal=journal.id,
+            lines=[[line.account_code, str(line.debit), str(line.credit)] for line in journal.lines])
+
+    def facts(self, state, commissions):
+        return dict(runs=len(state.revenue_runs), recognitions=len(state.revenue_recognitions),
+                    journals=len(state.journals), payments=len(state.payments), refunds=len(state.refunds),
+                    commands=len(state.idempotency), outbox=len(state.outbox),
+                    payables=len(commissions.entries), adjustments=len(commissions.adjustments),
+                    payout_batches=len(commissions.payout_batches), payout_lines=len(commissions.payout_lines),
+                    platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()),
+                    platform_audits=len(self.store.audits()))
+
+    def evidence(self, binding):
+        after, commissions = self.repository.snapshot(), self.commissions.snapshot()
+        offset = len(self.before.audit_events)
+        return dict(binding=binding, http=self.http, writes=self.writes, denials=self.denials, **self.originals,
+                    before=self.counts, after=self.facts(after, commissions),
+                    unchanged=replace(after, audit_events=after.audit_events[:offset]) == self.before
+                    and commissions == self.prior,
+                    audits=[dict(id=a.id, at=a.occurred_at.isoformat(), actor=a.actor_id, tenant=a.tenant_id,
+                                 action=a.action, subject=a.aggregate_id, result=a.outcome)
+                            for a in after.audit_events[offset:]])
+
+
+class AmlWorld(ReadOnlyWorld):
+    """Use the native M04 composition and start observation only after drafting."""
+
+    def __init__(self, directory):
+        from longhao_platform.http import create_app
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from modules.aml_cft import filing
+        from modules.aml_cft.synthetic_filing import SyntheticFilingProvider
+
+        # The native-entry helpers import their local pytest conftest by name.
+        original_path = sys.path.copy()
+        previous = sys.modules.pop("conftest", None)
+        sys.path.insert(0, str(Path("tests/modules/aml_cft").resolve()))
+        try:
+            from test_ux5_filing_composition import _actors, _bootstrap_m04, _open_case
+        finally:
+            sys.path[:] = original_path
+            sys.modules.pop("conftest", None)
+            if previous is not None:
+                sys.modules["conftest"] = previous
+
+        composed = _bootstrap_m04()
+        self.repository = composed.repository
+        self.provider = composed.filing_provider
+        self.store = composed.runtime.store
+        self.actors = [PERSONAS_BY_KEY[key] for key in ("aml-officer", "sales")]
+        receipt.require(composed.tenant_id == receipt.TENANT and type(self.provider) is SyntheticFilingProvider
+                        and composed.runtime.config.environment == "test", "synthetic AML fixture required")
+        actors = _actors(composed.tenant_id)
+        actors["officer"] = replace(actors["officer"], actor_id=str(self.actors[0].id))
+        self.identifier, asset, _ = _open_case(composed, actors)
+        for i in (1, 2):
+            composed.service.command_aml_filing(
+                actors["officer"], self.identifier,
+                dict(action="draft", content=f"合成受限申報紀錄 {i}", restricted_evidence_ids=[asset]),
+                expected_version=i, idempotency_key=f"uat-draft-{i}")
+        self.app = create_app(composed.runtime)
+        self.before = self.repository.snapshot()
+        self.counts = self.facts(self.before)
+        key = (receipt.TENANT, self.identifier)
+        self.history = dict(version=self.before.cases[key].version,
+                            revisions=[filing.detail(row) for row in self.before.filings[key]])
+        self.http = []
+        self.writes = 0
+        subject = dict(id=self.identifier, history=self.history, images=receipt.AML_IMAGES,
+                       steps=list(receipt.aml_steps(self.identifier, self.history["revisions"])))
+        (directory / "aml-subject.json").write_text(json.dumps(subject), encoding="utf-8")
+
+    def facts(self, state):
+        return dict(outbox=len(state.outbox), commands=len(state.idempotency), receipts=len(state.filing_receipts),
+                    platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()),
+                    submissions=len(self.provider.submissions), lookups=len(self.provider.lookups))
+
+
+
+class ProfileWorld(ReadOnlyWorld):
+    """Use the M01 plugin, including the native principal resolver and HTTP router."""
+
+    def __init__(self, directory):
+        from datetime import UTC, datetime, timedelta
+        from uuid import uuid4
+
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.http import create_app
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+        from modules.customer_identity_application.domain import ActorContext
+        from modules.customer_identity_application.ports import VerifiedIdentity
+
+        runtime = PlatformRuntime.bootstrap()
+        self.app = create_app(runtime)
+        world = existing_world(runtime)
+        self.store = runtime.store
+        self.repository = world.modules["M01"].repository
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and world.tenant_id == receipt.TENANT and self.repository.is_fake, "synthetic M01 required")
+        self.actors = [PERSONAS_BY_KEY[key] for key in ("cms-operator", "finance-operator")]
+        adapter = ActorContext(world.tenant_id, str(uuid4()), frozenset({"legendflow_adapter"}), principal_type="service")
+        service = world.service("M01", "service")
+        now = datetime.now(UTC)
+
+        def receive(identifier, proof, version, **fields):
+            result = service.receive_legendflow_registration(adapter, dict(
+                event_id=str(uuid4()), registration_id=identifier, event_version=version,
+                verified_identity_proof_ref=proof, occurred_at=datetime.now(UTC).isoformat(),
+                submission_state="submitted" if fields else "unsubmitted", **fields), idempotency_key=str(uuid4()))
+            receipt.require(result.status == 202, "M01 registration failed")
+            return result.data
+
+        def customer(label):
+            proof = world.register_asset(label).asset_id
+            world.service("M01", "identity_provider").register(proof, VerifiedIdentity(
+                "legendflow", proof, "https://legendflow.example.invalid", "longhao-ops",
+                now, now + timedelta(hours=1), "aal2", label, None, None))
+            return proof, receive(str(uuid4()), proof, 1)
+
+        _, other = customer("合成核對乙")
+        proof, first = customer("合成核對甲")
+        self.identifier = first["id"]
+        answers = world.register_asset("profile answers", customer_id=first["customer_id"])
+        pdf = world.register_asset("profile attachment", customer_id=first["customer_id"])
+        latest = receive(self.identifier, proof, 2, answers_version="Q-2", answer_snapshot_asset_id=answers.asset_id,
+                         answer_sha256=answers.sha256, attachments=[dict(asset_id=pdf.asset_id, attachment_version=3,
+                         media_type="application/pdf", readable=True, sha256=pdf.sha256)])
+        self.history = dict(first=first, latest=latest, other=other["customer_id"])
+        self.before = self.repository.snapshot()
+        self.counts = self.facts(self.before)
+        self.http = []
+        self.writes = 0
+        (directory / "profile-subject.json").write_text(
+            json.dumps(dict(self.history, steps=list(receipt.profile_steps(self.history)))), encoding="utf-8")
+
+    async def observe(self, scope, receive, send, actor):
+        # Platform middleware replaces M01's correlation header. Bind the
+        # independently generated M01 audit ID to this exact serial exchange.
+        offset = self.repository.read(lambda state: len(state.audit_events))
+        await super().observe(scope, receive, send, actor)
+        self.http[-1]["audit_ids"] = self.repository.read(
+            lambda state: [event.correlation_id for event in state.audit_events[offset:]])
+
+    def facts(self, state):
+        return dict(customers=len(state.customers), registrations=len(state.registrations),
+                    commands=len(state.idempotency), outbox=len(state.outbox),
+                    platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()))
+
+
+class ComplianceWorld(ReadOnlyWorld):
+    """A single proposal on an empty test runtime, before the read-only interval."""
+
+    def __init__(self, directory):
+        from copy import deepcopy
+        from fastapi.testclient import TestClient
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.http import create_app
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+        from qa.test_ux_v4_compliance import REVIEWER, asset, read, write
+
+        binding = receipt.decode((directory / "compliance-binding.json").read_bytes())
+        runtime = PlatformRuntime.bootstrap()
+        self.app = create_app(runtime)
+        self.store = runtime.store
+        self.world = existing_world(runtime)
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and self.world.tenant_id == receipt.TENANT == binding["tenant_id"], "synthetic M14 required")
+        self.actors = [PERSONAS_BY_KEY[key] for key in (REVIEWER, "sales")]
+        with TestClient(self.app) as client:
+            board = read(client, "/policies", REVIEWER)
+            receipt.require(board.status_code == 200 and board.json()["version"] == 1, "expected empty policy board")
+            fields = receipt.proposal(binding)
+            for key, suffix in receipt.POLICY_ASSETS.items():
+                fields[key] = asset(client, fields["change_summary"] + suffix, REVIEWER)["asset_id"]
+            result = write(client, "/policies/versions", fields, REVIEWER, version=1)
+            receipt.require(result.status_code == 201, "synthetic proposal failed")
+            self.board = result.json()
+        self.binding = binding
+        self.unexpected_reads = 0
+        self.before = deepcopy(self.snapshot())
+        self.http = []
+        self.writes = 0
+
+    async def observe(self, scope, receive, send, actor):
+        from starlette.responses import Response
+
+        # The App mounts Materials first, including after the identity switch.
+        # Reject any other API call before it reaches a module.
+        index = len(self.http) % len(receipt.POLICY_READS)
+        path = "/api/v1/compliance/" + receipt.POLICY_READS[index]
+        expected = self.actors[index // 2]
+        if scope["path"] != path or scope["query_string"] or actor != (expected.key, str(expected.id)):
+            self.unexpected_reads += 1
+            return await Response(status_code=403)(scope, receive, send)
+        await super().observe(scope, receive, send, actor)
+
+    def snapshot(self):
+        return dict(commands=self.store._receipts, aggregates=self.store._aggregates,
+                    outbox=self.store.outbox(), audits=self.store.audits(), assets=self.world.assets)
+
+    def evidence(self, binding):
+        after = self.snapshot()
+        receipt.require(receipt.same(binding, self.binding), "changed compliance binding")
+        return dict(binding=binding, board=self.board, writes=self.writes, http=self.http,
+                    unexpected_reads=self.unexpected_reads,
+                    before={key: len(value) for key, value in self.before.items()},
+                    after={key: len(value) for key, value in after.items()}, unchanged=self.before == after)
+
+
+def build_worlds(directory):
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    names = {probe.command for probe in receipt.PROBES.values()
+             if probe.world and (directory / f"{probe.command}-binding.json").is_file()}
+    for name, factory in (("research", ResearchWorld), ("aml", AmlWorld), ("profile", ProfileWorld),
+                          ("compliance", ComplianceWorld), ("revenue", RevenueWorld)):
+        if name in names:
+            receipt.require(names == {name}, f"{name} requires an isolated fixture")
+            isolated = factory(directory)
+            return isolated, {name: isolated}
+    with ExitStack() as setup:
+        if "catalog" in names:
+            from modules import catalog
+
+            repository = catalog.CatalogRepository()
+            setup.enter_context(patch.object(catalog, "CatalogRepository", lambda: repository))
+        finance = names & {"refund", "reconciliation"}
+        if finance or names & {"matching", "member", "service", "delivery", "recovery"}:
+            app, summary = seeded_workbench(matching="matching" in names, member="member" in names,
+                                           delivery="delivery" in names, finance=bool(finance))
+        else:
+            app = build_fixture()
+    worlds = {}
+    if "delivery" in names:
+        worlds["delivery"] = DeliveryWorld(app, summary)
+    if "catalog" in names:
+        worlds["catalog"] = CatalogWorld(app, repository)
+    if "member" in names:
+        worlds["member"] = MemberWorld(app, summary)
+    if "audit" in names:
+        worlds["audit"] = AuditWorld(app, directory)
+    if "service" in names:
+        worlds["service"] = ServiceWorld(app, summary)
+    if "refund" in names:
+        worlds["refund"] = RefundWorld(app, summary, directory)
+    if "recovery" in names:
+        refund = worlds.get("refund") or UnknownRefund(app, summary)
+        worlds["recovery"] = RecoveryWorld(app, refund)
+    if "reconciliation" in names:
+        worlds["reconciliation"] = ReconciliationWorld(app, summary, worlds.get("refund"))
+    if "matching" in names:
+        # Finish setup commands first. Writes advance the synthetic refresh worker.
+        matching = MatchingWorld((app, summary))
+        matching.prepare(directory)
+        worlds["matching"] = matching
+    if "people" in names:
+        worlds["people"] = PeopleWorld(app)
+    # Wrap only after all setup commands have finished in the shared workbench.
+    for name in ("service", "people", "refund", "reconciliation", "delivery", "recovery"):
+        if name in worlds:
+            worlds[name].app = app
+            app = worlds[name]
+    receipt.require(worlds.keys() == names, "missing probe fixture")
+    return app, worlds
+
+
 def serve():
     import uvicorn
 
-    app = build_fixture()
+    app, worlds = build_worlds(Path.cwd())
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if sys.platform == "win32":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -54,6 +1465,9 @@ def serve():
         Path("listener.tmp").write_text(str(sock.getsockname()[1]), encoding="ascii")
         Path("listener.tmp").replace("listener.port")
         server.run(sockets=[sock])
+        for name, world in worlds.items():
+            binding = receipt.decode(Path(f"{name}-binding.json").read_bytes())
+            Path(f"{name}-world.json").write_text(json.dumps(world.evidence(binding)), encoding="utf-8")
 
 
 @contextmanager
@@ -90,7 +1504,6 @@ def prepare(repo, context, commands, env):
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
     receipt.require(context["channel"] != "msedge" or sys.platform == "win32", "visible Edge requires Windows")
     receipt.require(shutil.which("node") and shutil.which(npm), "Node and npm required")
-    browser = receipt.HERE / "browser.mjs"
 
     def execute(name, *args):
         print("Running", name, flush=True)
@@ -112,27 +1525,55 @@ def prepare(repo, context, commands, env):
             "--no-package-lock", "--no-audit", "--no-fund")
     execute("build", npm, "run", "build", "--prefix", "apps/admin")
     receipt.require((repo / "apps/admin/dist/index.html").is_file(), "missing admin build")
-    execute("playwright", "node", browser, "--preflight")
+    for probe in receipt.probes(context["selected"]):
+        execute("playwright", "node", receipt.HERE / probe.script, "--preflight")
 
 
 def capture(repo, folder, context, commands):
     env = environment()
     prepare(repo, context, commands, env)
-    with fixture(repo, env, commands) as origin:
-        payload = dict(binding=context, entry=receipt.ENTRY, widths=receipt.WIDTHS)
-        proc = subprocess.run(["node", receipt.HERE / "browser.mjs", origin, folder], cwd=repo,
-                              env=env, timeout=300, input=json.dumps(payload).encode())
-        commands["browser"] = proc.returncode
-        receipt.require(proc.returncode in (0, 1),
-                        f"browser exited {proc.returncode}, check channel and readiness")
+    for active in fixture_groups(context["selected"]):
+        capture_fixture(repo, folder, context, commands, env, active)
+
+
+def fixture_groups(selected):
+    """Keep registry order, separating probes that must never run the common seed."""
+    from itertools import groupby
+
+    for _, group in groupby(receipt.probes(selected), key=lambda probe: probe.fixture):
+        yield list(group)
+
+
+def capture_fixture(repo, folder, context, commands, env, active):
+    worlds = {probe.command: probe.evidence_stem for probe in active if probe.world}
+    for name in worlds:
+        (repo / f"{name}-binding.json").write_text(json.dumps(context), encoding="utf-8")
+    try:
+        with fixture(repo, env, commands) as origin:
+            for probe in active:
+                payload = dict(binding=context, entry=probe.entry, widths=receipt.WIDTHS)
+                proc = subprocess.run(["node", receipt.HERE / probe.script, origin, folder], cwd=repo,
+                                      env=env, timeout=300, input=json.dumps(payload).encode())
+                commands[probe.command] = proc.returncode
+                receipt.require(proc.returncode in (0, 1),
+                                f"{probe.script} exited {proc.returncode}, check channel and readiness")
+    finally:
+        (repo / "listener.port").unlink(missing_ok=True)
+        for name in worlds:
+            (repo / f"{name}-binding.json").unlink()
+            path = repo / f"{name}-world.json"
+            if path.is_file():
+                shutil.copyfile(path, folder / f"{worlds[name]}-world.json")
 
 
 def collect(folder, context, rows, selected):
+    context = {"selected": selected, **context}
+    receipt.validate_selection(context, selected)
     folder = folder.resolve()
     folder.mkdir(parents=True, exist_ok=False)
     commands = {}
     try:
-        if receipt.SCREEN in selected:
+        if receipt.probes(selected):
             with tempfile.TemporaryDirectory(prefix="ux5-") as tmp:
                 repo = Path(tmp) / "product"
                 repo.mkdir()

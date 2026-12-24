@@ -1,0 +1,233 @@
+"""UC-13 fixed quote command boundary. Only references cross the request boundary."""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime
+from hashlib import sha256
+import json
+from typing import Protocol
+from uuid import UUID
+
+from longhao_platform.store import IDEMPOTENCY_PATTERN
+from longhao_platform.types import Command, CommandResult, PlatformError, Principal, utc_now
+
+from .quotes import AcceptedQuote, FixedTerms, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview
+from .repository import QuoteRepository, QuoteTransaction
+
+
+@dataclass(frozen=True, slots=True)
+class QuoteScope:
+    tenant_id: str
+    opportunity_id: str
+    customer_id: str
+    preceding_contract_id: str
+    owner_actor_id: UUID
+
+
+class QuoteAuthority(Protocol):
+    """Server-only reads. Fail closed if an original or live permission cannot be verified."""
+
+    def scope(self, principal: Principal, operation: str, quote_id: UUID,
+              opportunity_id: str) -> QuoteScope | None:
+        """Check current assignment, purpose, operation grant and customer/contract relationship."""
+        ...
+
+    def fixed_terms(self, scope: QuoteScope, terms_ref: str) -> FixedTerms | None:
+        """Resolve an immutable, reviewed customer document for this opportunity."""
+        ...
+
+    def current_policy(self, scope: QuoteScope, terms: FixedTerms) -> VerifiedPolicy | None:
+        """Return the applicable company policy, or None for an unapproved offer."""
+        ...
+
+    def verified_review(self, principal: Principal, snapshot: QuoteVersion,
+                        evidence_id: str) -> VerifiedReview | None:
+        """Verify the human original, effective authority, price band and capacity for this snapshot."""
+        ...
+
+    def verified_receipt(self, principal: Principal, snapshot: QuoteVersion, approval: VerifiedReview,
+                         evidence_id: str) -> VerifiedReceipt | None:
+        """Verify provider provenance, recipient, delivery document, outcome and time."""
+        ...
+
+
+_FIELDS = {
+    "create_quote": {"opportunity_id", "terms_ref"},
+    "revise_quote": {"terms_ref"},
+    "decide_quote": {"evidence_id"},
+    "receive_quote_receipt": {"evidence_id"},
+}
+_ROLES = {
+    "create_quote": {"sales"},
+    "revise_quote": {"sales"},
+    "decide_quote": {"sales_supervisor"},
+    "receive_quote_receipt": {"legendflow_adapter"},
+    "read_quote": {"sales", "sales_supervisor"},
+    "preview_quote": {"contract_operator"},
+    "check_accepted_quote": {"contract_operator"},
+}
+
+
+def _authorize(actor: Principal, operation: str) -> None:
+    kind = "service" if operation == "receive_quote_receipt" else "human"
+    if (not isinstance(actor, Principal) or actor.enabled is not True or actor.actor_type != kind
+            or not isinstance(actor.tenant_id, UUID) or not isinstance(actor.actor_id, UUID)
+            or actor.roles.isdisjoint(_ROLES[operation])):
+        raise PlatformError(403, "QUOTE_ACCESS_DENIED")
+
+
+def _validate(cmd: Command) -> Command:
+    if type(cmd.name) is not str or cmd.name not in _FIELDS:
+        raise PlatformError(404, "COMMAND_NOT_REGISTERED")
+    if (cmd.aggregate_type != "fixed_quote" or not isinstance(cmd.aggregate_id, UUID)
+            or not isinstance(cmd.correlation_id, UUID)
+            or (cmd.causation_id is not None and not isinstance(cmd.causation_id, UUID))
+            or type(cmd.expected_version) is not int or not 0 <= cmd.expected_version < 2**31
+            or not isinstance(cmd.payload, Mapping)):
+        raise PlatformError(422, "INVALID_QUOTE_COMMAND")
+    if type(cmd.idempotency_key) is not str or not IDEMPOTENCY_PATTERN.fullmatch(cmd.idempotency_key):
+        raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
+    payload = dict(cmd.payload)
+    if payload.keys() != _FIELDS[cmd.name] or any(
+        type(value) is not str or not value or value.strip() != value for value in payload.values()
+    ):
+        raise PlatformError(422, "INVALID_QUOTE_REFERENCES")
+    return replace(cmd, payload=payload)
+
+
+class QuoteCommands:
+    def __init__(self, repository: QuoteRepository, authority: QuoteAuthority,
+                 *, clock: Callable[[], datetime] = utc_now):
+        self._repository = repository
+        self._authority = authority
+        self._clock = clock
+
+    def _scope(self, actor: Principal, operation: str, quote_id: UUID, opportunity_id: str,
+               snapshot: QuoteVersion | None) -> QuoteScope:
+        binding = self._authority.scope(actor, operation, quote_id, opportunity_id)
+        if (type(binding) is not QuoteScope or binding.tenant_id != str(actor.tenant_id)
+                or binding.opportunity_id != opportunity_id):
+            raise PlatformError(404, "QUOTE_NOT_FOUND")
+        if snapshot and (snapshot.quote_id != str(quote_id) or snapshot.tenant_id != binding.tenant_id
+                         or snapshot.opportunity_id != binding.opportunity_id
+                         or snapshot.customer_id != binding.customer_id
+                         or snapshot.preceding_contract_id != binding.preceding_contract_id):
+            raise PlatformError(404, "QUOTE_NOT_FOUND")
+        own_only = operation in ("create_quote", "revise_quote") or (
+            operation == "read_quote" and "sales_supervisor" not in actor.roles
+        )
+        if own_only and actor.actor_id != binding.owner_actor_id:
+            raise PlatformError(403, "QUOTE_ACCESS_DENIED")
+        return binding
+
+    def execute(self, command: Command, principal: Principal) -> CommandResult:
+        cmd = _validate(command)
+        _authorize(principal, cmd.name)
+        # Tenant + key is unique across pricing commands. Bind the actor and operation
+        # as well as the original version and references, never the tracing metadata.
+        fingerprint = sha256(json.dumps({
+            "actor": str(principal.actor_id), "name": cmd.name, "aggregate_type": cmd.aggregate_type,
+            "aggregate_id": str(cmd.aggregate_id), "expected_version": cmd.expected_version, "payload": cmd.payload,
+        }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        def apply(tx: QuoteTransaction) -> CommandResult:
+            row = tx.load()
+            if row is None and cmd.name != "create_quote":
+                raise PlatformError(404, "QUOTE_NOT_FOUND")
+            current, maker = row if row else (None, principal.actor_id)
+            snapshot = current.snapshot if current else None
+            opportunity = snapshot.opportunity_id if snapshot else cmd.payload["opportunity_id"]
+            scope = self._scope(principal, cmd.name, cmd.aggregate_id, opportunity, snapshot)
+            if replay := tx.replay(cmd, fingerprint):
+                return replay
+            if (cmd.expected_version != (current.version if current else 0)
+                    or (current and cmd.name == "create_quote")):
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+            if cmd.name == "decide_quote" and principal.actor_id == maker:
+                raise PlatformError(403, "QUOTE_MAKER_CANNOT_REVIEW")
+            if cmd.name == "revise_quote":
+                maker = principal.actor_id
+            try:
+                quote, status = self._apply(cmd, principal, scope, current)
+            except ValueError as exc:
+                raise PlatformError(409, "QUOTE_DECISION_INVALID") from exc
+            return tx.save(cmd, fingerprint, quote, maker, status)
+
+        return self._repository.write(principal, cmd.aggregate_id, apply)
+
+    def _policy_and_time(self, scope: QuoteScope, terms: FixedTerms) -> tuple[VerifiedPolicy | None, datetime]:
+        # Sample the clock after resolving originals so a slow lookup cannot extend validity.
+        return self._authority.current_policy(scope, terms), self._clock()
+
+    def _apply(self, cmd: Command, actor: Principal, scope: QuoteScope, current: Quote | None) -> tuple[Quote, str]:
+        if current is None or cmd.name == "revise_quote":
+            terms = self._authority.fixed_terms(scope, cmd.payload["terms_ref"])
+            if type(terms) is not FixedTerms:
+                raise PlatformError(422, "QUOTE_TERMS_UNAVAILABLE")
+            policy, now = self._policy_and_time(scope, terms)
+            if current is None:
+                snapshot = QuoteVersion(
+                    tenant_id=str(actor.tenant_id), quote_id=str(cmd.aggregate_id), opportunity_id=scope.opportunity_id,
+                    customer_id=scope.customer_id, preceding_contract_id=scope.preceding_contract_id, number=1,
+                    terms=terms, policy=policy, created_at=now,
+                )
+                quote = Quote(snapshot=snapshot, version=1, updated_at=now)
+            else:
+                quote = current.revise(terms=terms, policy=policy, now=now, expected_version=cmd.expected_version)
+        elif cmd.name == "decide_quote":
+            ref = cmd.payload["evidence_id"]
+            review = self._authority.verified_review(actor, current.snapshot, ref)
+            if (type(review) is not VerifiedReview or review.actor_id != str(actor.actor_id)
+                    or review.evidence_id != ref):
+                raise PlatformError(403, "QUOTE_REVIEW_UNVERIFIED")
+            policy, now = self._policy_and_time(scope, current.snapshot.terms)
+            quote = current.decide(review, policy=policy, now=now, expected_version=cmd.expected_version)
+        else:
+            if not current.review:
+                raise PlatformError(409, "QUOTE_APPROVAL_REQUIRED")
+            ref = cmd.payload["evidence_id"]
+            receipt = self._authority.verified_receipt(actor, current.snapshot, current.review, ref)
+            if type(receipt) is not VerifiedReceipt or receipt.evidence_id != ref:
+                raise PlatformError(403, "QUOTE_RECEIPT_UNVERIFIED")
+            policy, now = self._policy_and_time(scope, current.snapshot.terms)
+            quote = current.receive(receipt, policy=policy, now=now, expected_version=cmd.expected_version)
+        return quote, quote.status(now=now, policy=policy)
+
+    @contextmanager
+    def _read(self, principal: Principal, quote_id: UUID, operation: str,
+              version: int | None = None) -> Iterator[tuple[Quote, QuoteScope]]:
+        _authorize(principal, operation)
+        if not isinstance(quote_id, UUID) or (version is not None and (type(version) is not int or not 1 <= version < 2**31)):
+            raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
+        with self._repository.read(principal, quote_id) as tx:
+            row = tx.load(version)
+            if not row:
+                raise PlatformError(404, "QUOTE_NOT_FOUND")
+            quote = row[0]
+            scope = self._scope(principal, operation, quote_id, quote.snapshot.opportunity_id, quote.snapshot)
+            yield quote, scope
+
+    def get(self, principal: Principal, quote_id: UUID, *, version: int | None = None) -> Quote:
+        """Internal history by aggregate version. Never use an archived result as consent."""
+        with self._read(principal, quote_id, "read_quote", version) as (quote, _):
+            return quote
+
+    def preview(self, principal: Principal, quote_id: UUID) -> dict:
+        with self._read(principal, quote_id, "preview_quote") as (quote, scope):
+            policy, now = self._policy_and_time(scope, quote.snapshot.terms)
+            try:
+                return quote.customer_preview(now=now, policy=policy)
+            except ValueError as exc:
+                raise PlatformError(409, "QUOTE_PREVIEW_UNAVAILABLE") from exc
+
+    def accepted_for_application(self, principal: Principal, quote_id: UUID,
+                                 *, expected_version: int) -> AcceptedQuote | None:
+        """Current evidence only. UC-04 must recheck in its eventual consumption transaction."""
+        with self._read(principal, quote_id, "check_accepted_quote") as (quote, scope):
+            policy, now = self._policy_and_time(scope, quote.snapshot.terms)
+            try:
+                return quote.accepted_for_application(expected_version=expected_version, now=now, policy=policy)
+            except ValueError as exc:
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION") from exc

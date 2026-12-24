@@ -3,7 +3,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from .domain import Inputs, Listing, Offer
 
@@ -45,6 +45,7 @@ class Decision:
     rule_version: str = RULE_VERSION
     valid_evaluation: bool = False
     source_digest: str = ""
+    profile_valid_until: datetime | None = None
 
     @property
     def eligible(self):
@@ -55,7 +56,9 @@ def _canonical_input(value):
     if isinstance(value, frozenset):
         return sorted(value)
     if isinstance(value, datetime):
-        return value.isoformat()
+        if value.utcoffset() is None:
+            raise TypeError("Matching timestamps must be timezone-aware")
+        return value.astimezone(timezone.utc).isoformat()
     raise TypeError(f"Unsupported matching input type {type(value).__name__}")
 
 
@@ -68,20 +71,26 @@ def evaluate(inputs: Inputs, now: datetime) -> Decision:
             )
     canonical = json.dumps(payload, default=_canonical_input, sort_keys=True)
     stamp = sha256(canonical.encode()).hexdigest()
-    return replace(_evaluate(inputs, now), source_digest=stamp)
+    return replace(
+        _evaluate(inputs, now), source_digest=stamp,
+        profile_valid_until=inputs.profile.valid_until if inputs.profile is not None else None,
+    )
 
 
 def _evaluate(inputs: Inputs, now: datetime) -> Decision:
     profile = inputs.profile
     assessment_ref = profile.reference if profile else None
     version = profile.version if profile else None
-    if profile and profile.state in {"not_suitable", "kyc_denied"}:
-        valid_denial = profile.state == "not_suitable" and profile.valid_until is not None and profile.valid_until > now
-        return Decision("no_match", "suitability_denied", assessment_ref, version, (), valid_evaluation=valid_denial)
-    if profile is None or profile.state != "suitable":
+    if profile and profile.state == "kyc_denied":
+        return Decision("no_match", "suitability_denied", assessment_ref, version, ())
+    if profile is None or profile.state not in {"suitable", "not_suitable"}:
         return Decision("needs_review", "profile_incomplete", assessment_ref, version, ())
-    if profile.valid_until is None or profile.valid_until <= now or not profile.allowed_risks:
+    if profile.valid_until is None or profile.valid_until <= now or (
+        profile.state == "suitable" and not profile.allowed_risks
+    ):
         return Decision("needs_review", "profile_expired_or_incomplete", assessment_ref, version, ())
+    if profile.state == "not_suitable":
+        return Decision("no_match", "suitability_denied", assessment_ref, version, (), valid_evaluation=True)
     if inputs.listings is None or inputs.offers is None:
         return Decision("needs_review", "source_unavailable", assessment_ref, version, ())
     if any(count != 1 for count in Counter(row.portfolio_ref for row in inputs.listings).values()):

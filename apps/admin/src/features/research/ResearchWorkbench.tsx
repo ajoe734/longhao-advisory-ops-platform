@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ResearchApi, ResearchProblem } from "./api";
 import type { Artifact, Revision, Snapshot, Workspace } from "./api";
-import { PublicationScopeForm, ReviewForm, UploadForm } from "./ResearchForms";
+import { AdoptSourceForm, PublicationScopeForm, ReviewForm, UploadForm } from "./ResearchForms";
 import { dispositionLabels, errorText, reviewLabels, stateLabels, time, useWorkspace } from "./view";
 import "./styles.css";
 
@@ -9,6 +9,7 @@ type UploadBase = Snapshot & { downloadedVersion?: string | null; editing?: bool
 
 export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; caseId: string }) {
   const api = useMemo(() => new ResearchApi(fetcher, caseId), [fetcher, caseId]);
+  const [adopting, setAdopting] = useState(false);
   const [version, setVersion] = useState("");
   const [base, setBase] = useState("");
   const [tick, setTick] = useState(0);
@@ -110,9 +111,19 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
         </section>}
       </>;
     })()}
-    {canKeepDraft && uploadBase && <div hidden={!current}
+    {workspace?.adoption_blocker && <section className="panel">
+      <p role="alert">{workspace.adoption_blocker}</p>
+      <p><a href={`#/research/candidates/${encodeURIComponent(workspace.candidate_id)}`}>返回候選核對來源與補件</a></p>
+      <button type="button" onClick={() => reload("")}>重新核對來源</button>
+    </section>}
+    {snapshot && workspace?.adoption && !workspace.report && !uploadBase?.editing &&
+      <AdoptSourceForm key={workspace.adoption.digest} api={api} source={workspace.adoption}
+        decision={workspace.decision} etag={snapshot.etag} onLock={setAdopting}
+        onChanged={(message) => { setAdopting(false); setUploadBase(null); reload(message); }} />}
+    {canKeepDraft && uploadBase && <div hidden={!current || adopting}
       onChangeCapture={() => { if (!uploadBase.editing) setUploadBase({ ...uploadBase, editing: true }); }}>
       <UploadForm api={api} workspace={uploadBase.value} etag={uploadBase.etag} baseId={uploadBase.downloadedVersion}
+        discard={workspace?.adoption && uploadBase.editing ? () => { setUploadBase(null); reload(""); } : undefined}
         comparison={{ current, reload: (assetId) => reload("", assetId),
           accept: (next) => setUploadBase({ ...next, editing: true }) }}
         onChanged={(message) => { setUploadBase(null); reload(message); }} />
@@ -152,6 +163,11 @@ function VersionEvidence({ version }: { version: Revision }) {
     <details>
       <summary>訊號、版次與覆核證據</summary>
       <dl className="research-facts">
+        {version.adoption && <>
+          <dt>原稿確認</dt><dd>{time(version.adoption.confirmed_at)} · <code>{version.adoption.digest}</code></dd>
+          <dt>主要風險</dt><dd>{version.adoption.risks}</dd>
+          <dt>適用受眾</dt><dd>{version.adoption.audience}</dd>
+        </>}
         <dt>文件 SHA-256</dt><dd><code>{version.report_content_sha256}</code></dd>
         <dt>審查包 SHA-256</dt><dd><code>{version.bundle_manifest_sha256}</code></dd>
         {version.decision_scope && <>
