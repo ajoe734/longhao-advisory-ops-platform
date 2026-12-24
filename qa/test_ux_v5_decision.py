@@ -7,6 +7,7 @@ read to count effects and never written.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from uuid import uuid4
 
 import pytest
 
@@ -15,7 +16,7 @@ from longhao_platform.synthetic_seed import SERVICE_CODE, Seeder, onboard_custom
 from longhao_platform.types import utc_now
 from modules.pantheon_intake.domain import wire_time
 from qa.test_ux_v4_decision import CASES, action, event_from, identity, platform, post_event  # noqa: F401
-from qa.test_ux_v4_research import publish_decision, upload, workspace
+from qa.test_ux_v4_research import publish_decision, review, upload, workspace
 from tests.modules.decision.test_ux5_subflow_behavior import (
     ANALYST_ID, SUPERVISOR, assign, authority_of, commit, confirm, effects, fresh_evidence, handed_off, in_queue,
     notify, opened_for, problem, read, receive, refuse, replay, review_path, shared_report, subscribe,
@@ -40,6 +41,30 @@ def isolate(client, world, event, **change):
     with effects(world, audits=1, events=1, intake_keys=1):
         problem(post_event(client, other), 409, "DECISION_HASH_CONFLICT")
     return other
+
+
+def reviewed(client, path, content, **options):
+    """One draft with both reviews approved, so only its publication scope is still open."""
+    uploaded = upload(client, path, workspace(client, path), content, **options)
+    assert uploaded.status_code == 201, uploaded.text
+    draft = uploaded.json()["versions"][0]
+    first = review(client, path, draft, "approve").json()["versions"]
+    draft = next(row for row in first if row["id"] == draft["id"])
+    second = review(client, path, draft, "approve", actor="compliance-reviewer", kind="compliance")
+    assert second.status_code == 201, second.text
+    return draft["id"], second.headers["etag"]
+
+
+def set_scope(client, path, draft):
+    now = utc_now()
+    version_id, etag = draft
+    return client.post(f"{path}/research-versions/{version_id}/publication-scope", json={
+        "action": "entry", "rationale": "依已覆核研究建立（合成）", "signal_text": "【2330】合成對客訊號，請依適用受眾規則閱覽。",
+        "template_version": "ux4-formal-signal-v1",
+        "audience_policy": {"policy_id": str(uuid4()), "policy_version": "audience-ux4-v1", "service_codes": [SERVICE_CODE],
+                            "restriction_policy_version": "restriction-ux4-v1"},
+        "valid_from": wire_time(now), "valid_until": wire_time(now + timedelta(days=30)),
+    }, headers={**identity(), "If-Match": etag, "Idempotency-Key": f"scope:{uuid4()}"})
 
 
 def unanswered(*_):
@@ -143,8 +168,7 @@ def test_a_confirmed_version_is_adopted_on_the_same_research_and_the_old_one_is_
     event = event_from(client, "model")
     accepted, assigned = handed_off(client, world, event)
     case_id, path = accepted["decision_case_id"], review_path(assigned)
-    drafted = upload(client, path, workspace(client, path), "依第 1 版完成的草稿")
-    assert drafted.status_code == 201, drafted.text
+    old_draft = reviewed(client, path, "依第 1 版完成並覆核的草稿")
 
     supplied = {**event, "event_version": 2, "rationale": "來源更正後的理由（合成）",
                 "evidence": [*event["evidence"], fresh_evidence(world, "adopt")]}
@@ -152,7 +176,7 @@ def test_a_confirmed_version_is_adopted_on_the_same_research_and_the_old_one_is_
     isolate(client, world, supplied)
     record = read(client, case_id, SUPERVISOR)
     refuse(client, world, record, "adopt_version", 403, "DECISION_SUPERVISOR_REQUIRED")
-    adopted = commit(client, world, record, "adopt_version", SUPERVISOR, key="b-adopt", reason="來源權威已核驗第 2 版")
+    adopted = commit(client, world, record, "adopt_version", SUPERVISOR, key="b-adopt-version", reason="來源權威已核驗第 2 版")
     detail = adopted.json()
     assert (detail["event"]["event_version"], detail["event"]["evidence"]) == (2, supplied["evidence"])
     assert (detail["id"], detail["review_case_id"], detail["state"]) == (case_id, assigned.json()["review_case_id"], "handed_off")
@@ -162,11 +186,17 @@ def test_a_confirmed_version_is_adopted_on_the_same_research_and_the_old_one_is_
     (old,) = detail["superseded_versions"]
     assert old["event"] == assigned.json()["event"] and old["received_at"] == accepted["received_at"]
 
-    # The draft written for version 1 cannot be carried on as if it answered version 2.
+    # Work reviewed for version 1 stays readable, but cannot be signed as if it answered version 2.
     opened = workspace(client, path)
     assert opened.json()["decision"]["event_sha256"] == detail["event"]["payload_sha256"]
-    (draft,) = opened.json()["versions"]
-    assert draft["id"] == drafted.json()["versions"][0]["id"]
+    assert [row["id"] for row in opened.json()["versions"]] == [old_draft[0]]
+    with effects(world):
+        stale = set_scope(client, path, old_draft)
+    problem(stale, 409, "decision_version_changed")
+    renewed = set_scope(client, path, reviewed(client, path, "依第 2 版重新完成並覆核的草稿", base=old_draft[0]))
+    assert renewed.status_code == 201, renewed.text
+    formal = next(row for row in renewed.json()["versions"] if row["decision_scope"])
+    assert formal["decision_scope"]["event_sha256"] == detail["event"]["payload_sha256"]
 
     # Both versions are known content now. Neither opens a second case or a new conflict.
     for known, received in ((event, accepted["received_at"]), (supplied, detail["event_received_at"])):
@@ -174,7 +204,7 @@ def test_a_confirmed_version_is_adopted_on_the_same_research_and_the_old_one_is_
             again = post_event(client, known).json()
         assert (again["status"], again["decision_case_id"], again["received_at"]) == ("duplicate", case_id, received)
     assert read(client, case_id, SUPERVISOR).json() == detail
-    replay(client, world, record, "adopt_version", "b-adopt", adopted, SUPERVISOR, reason="來源權威已核驗第 2 版")
+    replay(client, world, record, "adopt_version", "b-adopt-version", adopted, SUPERVISOR, reason="來源權威已核驗第 2 版")
 
 
 @pytest.mark.parametrize("answer", ["absent", "older"])
@@ -303,8 +333,9 @@ def test_a_withdrawn_source_stops_drafting_signing_and_publication(platform, mon
     assert drafted.status_code == 201, drafted.text
 
     notify(world, event, "withdrawn")
-    with effects(world):
-        assert not upload(client, path, workspace(client, path), "撤銷後補寫的草稿").is_success
+    reports = len(world.modules["M07"].repository.snapshot().versions)
+    assert not upload(client, path, workspace(client, path), "撤銷後補寫的草稿").is_success
+    assert len(world.modules["M07"].repository.snapshot().versions) == reports
     with pytest.raises(AssertionError):
         publish_decision(client, world, assigned.json(), SERVICE_CODE)
     assert world.modules["M08"].repository.snapshot().publications == {}

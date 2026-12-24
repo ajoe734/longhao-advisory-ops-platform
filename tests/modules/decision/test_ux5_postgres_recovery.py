@@ -31,7 +31,7 @@ from modules.decision.postgres_repository import (  # noqa: E402
 )
 from modules.decision.repository import SQLiteDecisionRepository  # noqa: E402
 from modules.decision.service import DecisionInbox  # noqa: E402
-from modules.decision.source_authority import SourceCondition  # noqa: E402
+from modules.decision.source_authority import AuthorityEvent, SourceCondition  # noqa: E402
 from modules.pantheon_intake.domain import canonical_hash, wire_time  # noqa: E402
 
 DB = ROOT / "database"
@@ -447,6 +447,50 @@ def test_source_withdrawal_keeps_prior_block_and_original_event(pg):
     assert case["source_block"]["source_version"] == 7 and case["source_block"]["source_time"] == wire_time(withdrawn_at)
     assert [row["reason_code"] for row in case["source_history"]] == ["DECISION_SOURCE_QUERY_UNKNOWN"]
     assert len(repo.snapshot().outbox) == 3 and not repo.snapshot().receipts
+
+
+def test_an_adopted_version_deadline_and_requests_survive_a_restart(pg):
+    inbox, _ = _inbox(pg.dsn, pg.tenant)
+    source = _model_source(pg.tenant)
+    event = _event(pg.tenant, source)
+    accepted, _ = inbox.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:adopt-1", str(uuid4()))
+    case_id = accepted["decision_case_id"]
+    analyst = Principal(UUID(ANALYST), UUID(pg.tenant), "analyst", frozenset({"analyst"}))
+    supervisor = Principal(UUID(ANALYST), UUID(pg.tenant), "supervisor", frozenset({"research_supervisor"}))
+    due = wire_time(utc_now() + timedelta(days=1))
+
+    def act(principal, version, action, **fields):
+        return inbox.act(principal, case_id, {"action": action, "reason": "合成處置", **fields}, version,
+                         f"adopt:{version}", str(uuid4()))[0]
+
+    act(analyst, 1, "take")
+    act(analyst, 2, "request_evidence", items=[{"field": "risks", "data_period": "2026-11"}], due_at=due)
+    act(supervisor, 3, "set_deadline", due_at=due)
+    supplied = {**event, "event_version": 2, "rationale": "來源更正後的理由（合成）"}
+    supplied["payload_sha256"] = canonical_hash({key: value for key, value in supplied.items() if key != "payload_sha256"})
+    answered = utc_now()
+
+    class Authority(_NullAuthority):
+        def lookup(self, key):
+            return AuthorityEvent(key, supplied["payload_sha256"], answered)
+
+    inbox.intake.source_authority = Authority()
+    with pytest.raises(PlatformError) as caught:
+        inbox.ingest(pg.tenant, ADAPTER_ACTOR, supplied, "ingest:adopt-2", str(uuid4()))
+    assert caught.value.code == "DECISION_HASH_CONFLICT"
+    adopted = act(supervisor, 5, "adopt_version")
+
+    restarted, repository = _inbox(pg.dsn, pg.tenant)
+    case = restarted.get_case(supervisor, case_id)
+    assert case == adopted and case["event"] == supplied and case["version"] == 6
+    assert [row["event"] for row in case["superseded_versions"]] == [event]
+    assert case["deadline"]["due_at"] == due and case["evidence_requests"][0]["resolved_at"]
+    assert case["received_at"] == accepted["received_at"] < case["event_received_at"]
+    # The indexed digest follows the adopted event, and each receipt kept its own time.
+    assert pg.db.execute("SELECT payload_sha256 FROM research.decision_case WHERE id=%s", (case_id,)).fetchone() == (
+        supplied["payload_sha256"],)
+    times = [row[2] for row in repository.snapshot().ingest_keys.values()]
+    assert len(times) == 2 and all(times)
 
 
 def _counts(pg):
