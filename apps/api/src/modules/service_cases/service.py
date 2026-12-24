@@ -853,8 +853,8 @@ class ServiceCaseService:
         service_id = require_uuid(body["contract_service_id"], "contract_service_id") if body.get("contract_service_id") else None
 
         def authorize(state: StoreState) -> None:
-            case = self._stored_case(state, context.tenant_id, case_id)
-            if not self._can_record_fulfillment(context, case):
+            case = self._case_visible_to_staff(state, context, case_id)
+            if case is None or not self._can_record_fulfillment(context, case):
                 raise ForbiddenError("actor cannot record advisory work for this case", code="case_fulfillment_not_authorized")
 
         def mutate(state: StoreState) -> _Outcome:
@@ -1257,8 +1257,8 @@ class ServiceCaseService:
         now = self._clock()
 
         def authorize(state: StoreState) -> None:
-            case = self._stored_case(state, context.tenant_id, case_id)
-            if not self._can_resolve_case(context, case):
+            case = self._case_visible_to_staff(state, context, case_id)
+            if case is None or not self._can_resolve_case(context, case):
                 raise ForbiddenError("case requires its assigned specialist or authorized service agent", code="case_resolution_not_authorized")
             if expected_version is None:
                 raise PreconditionRequiredError("If-Match is required")
@@ -1942,6 +1942,17 @@ class ServiceCaseService:
         return context.principal_type == "staff" and (
             self._authorized(context, _SERVICE_STAFF) or self._is_assigned_specialist(context, case)
         )
+
+    def _case_visible_to_staff(self, state: StoreState, context: ActorContext, case_id: str) -> ServiceCase | None:
+        """Only service staff, who read every case, may learn that an id is missing.
+
+        Specialists get None for a missing case and for one they cannot read,
+        so the caller's refusal is the same for both.
+        """
+        if self._authorized(context, _SERVICE_STAFF):
+            return self._stored_case(state, context.tenant_id, case_id)
+        case = state.cases.get((context.tenant_id, case_id))
+        return case if case and self._can_read_case_as_staff(context, case) else None
 
     def _can_resolve_case(self, context: ActorContext, case: ServiceCase) -> bool:
         if context.principal_type != "staff":
