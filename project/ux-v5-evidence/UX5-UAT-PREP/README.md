@@ -85,3 +85,24 @@ python3 "$U/receipt.py" capture --channel chrome --product-sha "$H" --tool-sha "
   --case S15.2 --case S17.3 --case S18.3 \
   --receipt-sha256 9817c4e9fdfdcb31e37942fade8ee39d928d713304c3623d950d70517ed6e9e2
 ```
+
+## S07.1 消除與六項 hosted 工作全過｜29313a10
+
+退修前候選 `421aa65540c4be08ed55833350c298583f86804d`（run 50718204384，失敗）。`29313a10bd8521e6b748272d90b3eee7e5fd3569` 以一般合併帶入 dev `2c7d5bda`，其中 `4c109891`（#510，UX5-RESEARCH-DEV-16）修正 SignScreen。上文「UX5-RESEARCH W03 仍需修」與「整體 CI 仍失敗」指當時版本，由本節取代。[run 51544359364](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51544359364) 六項工作均成功，各 commands.log 的 checkout 與 expected 同為 29313a10。
+
+| Finding／驗收項 | 原始碼依據 | 舊版 → 本版結果 | job、收據 SHA256 | 未驗項 |
+|---|---|---|---|---|
+| S07.1，W03 | apps/admin/src/screens/research.tsx 的 SignScreen 改由 querySigningQualification 核定，不再以憑證 ID 非空為合格。421aa655 至 29313a10 的 research.mjs 與 receipt.py 無差異，斷言未放寬 | 三寬 unverified 資格、啟用、原因皆 FAIL → 三寬皆顯示「資格未確認」、簽署停用、原因「目前簽署者資格未確認，暫不能簽署」，各 1 GET、0 寫入、0 外連 | diagnostics 159300735778，`bec0c9fd68ffb7384d7a0f4c00bdcd47a09bea77e964448eb50d43b91bd647e0` | 未探測合格者簽署、發布與簽署未知恢復 |
+| S15.2，W02、W03 | revenue.mjs 的 observeDeniedMetrics 與 visit | c61281eb 已過 → 本版三寬各 8 GET，含 denied_detail，0 寫入、0 外連，world 24 筆 HTTP、9 筆稽核、unchanged=true | 同上，6 PASS、0 FAIL、0 BLOCKED、349 NOT_RUN | 僅合成 UI-30 局部讀取 |
+| Chrome 同輪退款，W01、W02 | run.py 的 settle_refund、return_for_correction，receipt.py 的 validate_settlement | 5 PASS、350 NOT_RUN。Chrome 159.0.8154.58 三寬 | 159300735534，`afebeddfb40c0d12dea1996d4166aedaa4a77d37f992574b648663d5521f9ca7` | 結算、追調與退回為 API 步驟，未操作 S16.3 |
+| Windows Edge，W05 | 同上，win32、headed=true | 5 PASS、350 NOT_RUN。Edge 159.0.4402.55 三寬，S16.2 各 4 GET、S21.2 各 12 GET，均 0 寫入、0 外連。Tab、Enter、Shift+Tab 記於 steps。settlement.json 回調為 accepted、duplicate，兩次皆 journals 2、outbox 3、submit_calls 1，追調 2 筆，退回 403、412、200 | 159300735941，`e61bdc516c083ca61e1b7fd45bb244df92146ea4994ac29b4b6817ee41e78800` | Edge 僅跑退款組，diagnostics 未在 Edge 執行 |
+| 正反例與離線回歸，W03、W04 | ci.yml 的 ux5-uat | pytest 1182 過、2 警告。Node/DOM 3418 過、0 失敗、0 略過。S00.1 正例 PASS、退出 0，反例 completed-count FAIL、退出 1 | 159300735868 | 無 |
+| 既有回歸 | ci.yml 的 contracts-and-documentation、database-runtime-and-isolation | 兩項成功 | 159300735905、159300736181 | 無 |
+
+三份矩陣收據下載後，以 29313a10 的 receipt.py 與各 job 相同的 case、run-id 及上表 SHA256 在本機重驗，均退出 0。人工目視抽看 Edge 的 refund-lookup 1280、1600 與 work-recovery-return 1440，以及 Chrome 的 research-unverified 1280、revenue-denied 1280，中文字形、鍵盤焦點、停用原因及拒讀文字可見，其餘圖片僅核雜湊與尺寸。VM 未啟動服務或瀏覽器。
+
+```bash
+gh run download 51544359364 -R ajoe734/longhao-advisory-ops-platform -p 'ux5-*' -D "$OUT"
+```
+
+本節所在提交只改本紀錄。它的 CI、獨審 SHA、merge SHA、合併後 `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 待候選流程記錄，不以 29313a10 的結果代填。349／350 列 NOT_RUN 仍屬各領域與 UX5-UAT，本卡不宣告產品通過。
