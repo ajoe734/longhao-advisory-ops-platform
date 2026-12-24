@@ -12,38 +12,49 @@
 
 ## 版本與執行結果
 
-- 分支 `claude/ux5-decision-dev-10`，基底 `origin/dev@7e06ced1`，已含 `1a0bc9fbe879792302c66c3881303249fb5f3f9f`。
-- 測試實跑版 `b5fe9dd3a0f1610d634b83e7051810b7274a9430`，其後只提交本文。候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`，因為文件無法寫入自己的 commit。
-- 環境為本 VM，Python 3.12.3、pytest 9.2.0、`pgserver` 內附的 PostgreSQL 16.2。全用合成資料，未啟動伺服器、瀏覽器或 Compose。
+- 分支 `claude/ux5-decision-dev-10`，PR #492。上一個候選 `dcc83f75ca1037bc6d7803ad7f16412f9778f549` 的基底是 `origin/dev@7e06ced1`。
+- 本次實跑版 `70eedfc1cd703720dee2166b2352ebe22325e826`，是上一個候選與 `origin/dev@9f242240df8eeb9b8d04905d643dabf1c0956235` 的一般合併，已含 `1a0bc9fbe879792302c66c3881303249fb5f3f9f`。兩個指定檔案在合併前後內容相同，其後只提交本文。
+- 候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`，因為文件無法寫入自己的 commit。相對 `dev` 的差異只有本文與測試檔。
+- 環境為本 VM，版本庫 `.venv` 的 Python 3.12.3、pytest 9.2.0，以及 `pgserver` 內附的 PostgreSQL 16.2。全用合成資料，未啟動伺服器、瀏覽器或 Compose。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+PY=<版本庫根目錄>/.venv/bin/python
+# S：儲存測試清單檢查
+$PY -m pytest -q -rs -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage
 # T：本卡新增案例
-python3 -m pytest -q -rs -p no:cacheprovider tests/modules/decision/test_ux5_subflow_behavior.py
-# R1、R2：兩個模組全套，R1 含 T
-python3 -m pytest -q -rs -p no:cacheprovider tests/modules/decision
-python3 -m pytest -q -rs -p no:cacheprovider tests/modules/pantheon_intake
+$PY -m pytest -q -rs -p no:cacheprovider tests/modules/decision/test_ux5_subflow_behavior.py
+# R1、R2：兩個模組全套，R1 含 T。本次 R1 依下表逐段執行，合起來就是整個目錄
+$PY -m pytest -q -rs -p no:cacheprovider tests/modules/decision
+$PY -m pytest -q -rs -p no:cacheprovider tests/modules/pantheon_intake
 # Q：本文引用的既有 v4 案例
-python3 -m pytest -q -rs -p no:cacheprovider qa/test_ux_v4_decision.py
+$PY -m pytest -q -rs -p no:cacheprovider qa/test_ux_v4_decision.py
 # G：缺口重現，由本文末段取出，不屬於版本庫測試
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' tests/modules/decision/ux5-subflow-behavior.md > /tmp/ux5_decision_gaps.py
-python3 -m pytest -q --tb=short -p no:cacheprovider --rootdir=. /tmp/ux5_decision_gaps.py
+$PY -m pytest -q --tb=short -p no:cacheprovider --rootdir=. /tmp/ux5_decision_gaps.py
 ```
 
 | 命令 | 退出碼 | 通過 | 失敗 | 略過 | 說明 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| 基底 R1＋R2 | 0 | 257 | 0 | 0 | 未加本卡案例，兩個目錄同一次執行 |
+| S | 0 | 1 | 0 | 0 | 另有 45 例未選取 |
 | T | 0 | 13 | 0 | 0 | 九個函式，其中三個含參數化案例 |
-| R1 | 0 | 160 | 0 | 0 | 含 T 的 13 例與本機 PostgreSQL 案例 |
+| R1a | 0 | 37 | 0 | 0 | `test_ux5_source_recovery.py`、`test_ux5_source_authority.py`、`test_ux5_snapshot_consistency.py` |
+| R1b1 | 0 | 43 | 0 | 0 | `test_ux5_shared_research_support.py` |
+| R1b2 | 0 | 23 | 0 | 0 | `test_ux5_host_registration.py` |
+| R1b3 | 0 | 6 | 0 | 0 | `test_ux5_persistent_composition.py` |
+| R1c | 0 | 38 | 0 | 0 | `test_ux5_postgres_recovery.py`、`test_ux5_postgres_composition.py`，含本機 PostgreSQL 案例 |
+| **R1 合計** | 各段皆 0 | **160** | 0 | 0 | T 加上述五段，與整個目錄的收集數 160 相符 |
 | R2 | 0 | 110 | 0 | 0 | 含本機 PostgreSQL 案例 |
 | Q | 0 | 21 | 0 | 0 | 既有回歸 |
 | G | 1 | 0 | 11 | 0 | G1 至 G11 各一例，全部在規格斷言處失敗 |
 
-本卡新增案例沒有 `skip` 或 `xfail`。
+R1 分段是因為單次命令有 10 分鐘上限。R1b 的三個檔案原本合跑，當時機器另有其他測試在跑，逾時中止（退出碼 143，中止前 63 例通過、沒有失敗），該次不計入，改為逐檔重跑。S 與 T 以外的命令另加 `-W ignore`，只隱藏套件棄用警告。前次工作階段留下的 R1 沒有退出碼，也未引用。
 
-同一候選的 hosted CI 與 Claude2 獨審由候選流程記錄，本文不預填。
+本卡新增案例沒有 `skip` 或 `xfail`。G 的 11 例失敗是尚未補上的產品缺口，不計入通過數。
 
-另在執行期替換產品函式，做了 13 種破壞，對應的案例都會失敗：略過來源撤銷通知、證據核對、方向、假設時效、職務權限、會員歸屬或投資公司核對，把查詢逾時當成查無，衝突不阻擋，重複建立研究，結案後可續做，重播回傳非原收據，以及會員端交付不查決策來源。產品檔案沒有修改，破壞程式未納入版本庫。
+上一個候選的 hosted CI 是 `contracts-and-documentation`、`database-runtime-and-isolation` 通過，`ux5-uat` 失敗。失敗的只有 `covers_all_storage` 一例，原因是當時 `dev` 有 agora_review 與 compliance 兩個測試檔未登錄，與本卡檔案無關。#494 已補登並含於本次基底，即上表的 S。新候選的 hosted CI 與 Antigravity2 獨審由候選流程記錄，本文不預填。
+
+上一個候選另在執行期替換產品函式，做了 13 種破壞，對應的案例都會失敗：略過來源撤銷通知、證據核對、方向、假設時效、職務權限、會員歸屬或投資公司核對，把查詢逾時當成查無，衝突不阻擋，重複建立研究，結案後可續做，重播回傳非原收據，以及會員端交付不查決策來源。產品檔案沒有修改，破壞程式未納入版本庫。測試檔自該次之後沒有變更，本次未重做。
 
 ## 八案對照
 
