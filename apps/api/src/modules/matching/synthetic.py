@@ -165,4 +165,3 @@ class SyntheticContractLinks:
             return ()
         shared = PLANS[record.plan_id].shared_model_ref
         return tuple(sorted(row["portfolio_ref"] for row in record.portfolios)) or ((shared,) if shared else ())
-

@@ -104,4 +104,19 @@ Python 3.12.3、Node 22.23.5。Python 命令都設 `PYTHONPATH=.:apps/api/src`�
 - **兩項失敗都在 `test_ci_integration.py`。** `test_checkout_and_pair_across_tool_product_and_mixed_commits` 的內層腳本改用系統 `python3`，本機沒有安裝 pytest。`test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips` 逾時，兩次執行失敗在不同參數（先是 `[pass]`，單獨重跑時是 `[empty]`），各參數都至少通過過一次。沒有在基準版上重現成功，結果以同版 hosted CI 為準。
 - **12 項略過** 是既有的 PostgreSQL 多連線案例，只在 hosted 執行。
 
-@@MERGED@@
+合併 `origin/dev@6ab5e3f1` 之後重跑。主線差異只有客服模組與型錄測試，匹配檔案與起點相同。重跑期間只刪除了 `synthetic.py` 檔尾的一個空行：
+
+| 命令對象 | 退出碼 | 結果 |
+|---|---|---|
+| UC-03 行為測試檔、`qa/test_ux_v5_matching.py` | 0 | 37 通過、2 xfail、0 略過 |
+| DEV-21 回歸、儲存編碼、契約影響兩檔、`tests/e2e/ux5_uat/test_matching.py` | 0 | 249 通過、0 xfail、0 略過 |
+| `node --test tests/modules/matching/*.test.mjs` | 0 | 175 通過、0 略過 |
+| `npx tsc -b`（`apps/admin`） | 0 | 通過 |
+| `scripts/validate_contracts.py` | 0 | 244 操作、426 schema、64 事件 |
+| `scripts/check_contract_generator_parity.py`、`validate_docs.py`、`check_public_repository.py`、`git diff --check` | 各 0 | 通過 |
+
+## 未驗與接回
+
+- 1440×900 瀏覽器畫面、PostgreSQL 多連線案例，以及上述兩項 CI 整合測試，以同版 hosted CI 與 Windows 驗收環境為準。
+- G16 交 M02（UX5-SUBSCRIPTION），G17 交通知範圍的負責人，「重新評估」的啟用條件須與 UX5-UAT 同步調整。
+- `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 須在合併後以 merge SHA 重跑再提交，目前沒有。
