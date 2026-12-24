@@ -1,11 +1,15 @@
 import React from "react";
 import type { ReportVersion, ViewState } from "./types";
 import { isAllowed } from "./viewState";
+import { taipeiTime } from "../../shell/runtime";
 
 export interface SigningCredential {
   signerDisplayName: string;
   credentialId: string;
   qualificationStatus: "qualified" | "unknown";
+  /** Why the qualification is not confirmed, when the server or query said so. */
+  blockingReason?: string;
+  validUntil?: string;
 }
 
 // Snapshot the JSON contract by value, including nested channel, audience and
@@ -71,7 +75,7 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
   } else if (!isAllowed(version.allowed_actions, "request_analyst_signature")) {
     blockedReason = "目前角色或資格不允許簽署";
   } else if (signer.qualificationStatus !== "qualified") {
-    blockedReason = "目前簽署者資格未確認，暫不能簽署";
+    blockedReason = signer.blockingReason ?? "目前簽署者資格未確認，暫不能簽署";
   }
   const showReview = !blockedReason;
   const reviewAction = reinspection ? "重新檢視" : "檢視";
@@ -120,6 +124,10 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
       </>}
       <dt>簽署者</dt><dd>{signer.signerDisplayName}</dd>
       <dt>有效資格</dt><dd>{signer.credentialId}（{signer.qualificationStatus === "qualified" ? "資格有效" : "資格未確認"}）</dd>
+      {signer.qualificationStatus === "qualified" && signer.validUntil && <>
+        <dt>資格期限</dt><dd>{taipeiTime(signer.validUntil)}</dd>
+        <dt>資格範圍</dt><dd>分析師簽署研究報告，僅限此報告版本</dd>
+      </>}
     </dl>
     <section aria-labelledby="sign-channels-title">
       <h2 id="sign-channels-title">所有渠道文案與受眾規則</h2>

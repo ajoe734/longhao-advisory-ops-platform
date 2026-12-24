@@ -7,4 +7,5 @@ export * from "./viewState";
 export { ReportWorkbench as ReportWorkbenchView } from "./ReportWorkbench";
 export * from "./SignatureConfirmation";
 export * from "./SignatureEvidence";
+export * from "./signingQualification";
 import "./styles.css";
