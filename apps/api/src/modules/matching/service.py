@@ -236,7 +236,7 @@ class MatchingService:
         try:
             inputs = self._read_source(subject)
         except PlatformError as exc:
-            if exc.status == 503:
+            if exc.code == "matching_source_unavailable":
                 return None
             raise
         workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
@@ -274,9 +274,10 @@ class MatchingService:
 
                 store.atomic(update)
             except PlatformError as exc:
-                if exc.status != 503:
+                if exc.code != "matching_source_unavailable":
                     raise
-                unavailable = exc
+                if unavailable is None:
+                    unavailable = exc
         if unavailable is not None:
             raise unavailable
 
