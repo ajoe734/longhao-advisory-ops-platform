@@ -56,10 +56,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      # npm 10 on Windows treats "install --prefix <dir>" as a global install and
+      # looks for package.json in the working directory. Node 24 ships npm 11.
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22.23.5"
+          node-version: "24.24.0"
           package-manager-cache: false
 
       - name: Collect F20 evidence in headed Edge
