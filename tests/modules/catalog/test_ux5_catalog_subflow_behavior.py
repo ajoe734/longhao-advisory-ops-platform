@@ -1345,7 +1345,7 @@ def test_uc02_c_n01_gap_g11_confirm_resume_risk_has_registered_http_route():
     strict=True, raises=AssertionError,
     reason="G12: approving newer v2 republishes a paused model without resume scope or exclusions",
 )
-def test_uc02_c_e01_gap_g12_newer_approval_does_not_republish_paused_model_without_resume_scope(
+def test_uc02_c_e01_gap_g12_newer_approval_after_pause_requires_recorded_resume_scope_before_publication(
     harness: CatalogHarness,
 ):
     a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
@@ -1372,7 +1372,7 @@ def test_uc02_c_e01_gap_g12_newer_approval_does_not_republish_paused_model_witho
     r2 = harness.review(v2["id"], 2, RESEARCH, "research_verified")
     _ensure(r2.status_code == 200, f"research_verified failed: {r2.status_code}")
 
-    # A fix may refuse this approval or accept it while the model stays closed.
+    # A fix may refuse this approval, keep the model closed, or publish v2 with a recorded scope.
     c2 = harness.review(v2["id"], 3, COMPLIANCE, "compliance_approved")
     _ensure(c2.status_code in (200, 409), f"compliance_approved unexpected: {c2.status_code}: {c2.text}")
     v1_state = harness.get_staff(a_v1["id"]).json()["listing_state"]
@@ -1380,11 +1380,12 @@ def test_uc02_c_e01_gap_g12_newer_approval_does_not_republish_paused_model_witho
     public = harness.list_public()
     _ensure(public.status_code == 200, f"public list failed: {public.status_code}")
     public_versions = [row["listing_version"] for row in public.json()["items"]]
-    resumed_events = [
-        e for e in harness.repository.snapshot().outbox.values() if e.event_type == "portfolio.catalog_resumed"
-    ]
-    assert public_versions == [] or resumed_events, (
-        f"paused model republished without a scoped resume: v1={v1_state}, public_versions={public_versions}, "
+    events = list(harness.repository.snapshot().outbox.values())
+    resumed_events = [e for e in events if e.event_type == "portfolio.catalog_resumed"]
+    scoped_events = [e for e in events if {"resume_scope", "non_resumable_services"} <= e.payload.keys()]
+    assert public_versions == [] or scoped_events, (
+        f"paused model republished without a recorded resume scope: v1={v1_state}, "
+        f"public_versions={public_versions}, scoped_events={len(scoped_events)}, "
         f"catalog_resumed_events={len(resumed_events)}, resume_summary_present={'resume_summary' in c2.json()}"
     )
 
