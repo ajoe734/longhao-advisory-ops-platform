@@ -56,7 +56,7 @@ py -3.12 -B tools/ux4-f20-focus/inspect_receipt.py $out --sha256 $receiptSha
 $LASTEXITCODE
 ```
 
-`receipt.json` 記錄工具提交、產品版本、Windows、Python、Node、npm、時間與各步驟退出碼。其摘要保護 `manifest.sha256` 的摘要，清單涵蓋下列全部原件。核驗器離線重算清單、檢查完整檔名集合與 PNG 尺寸及區塊 CRC，並重新核對事件和 API 結果。缺件、多件、竄改、未執行或失敗均回傳非零。摘要本身無法證明操作者身分或畫面品質。
+`receipt.json` 記錄工具提交、產品版本、Windows、Python、Node、npm、時間、各步驟退出碼與內表捲動狀態 `inner_scroll`。其摘要保護 `manifest.sha256` 的摘要，清單涵蓋下列全部原件。核驗器離線重算清單、檢查完整檔名集合與 PNG 尺寸及區塊 CRC，並重新核對事件和 API 結果。缺件、多件、竄改、未執行或失敗均回傳非零。摘要本身無法證明操作者身分或畫面品質。
 
 | 原件 | 應逐項確認的內容 |
 | --- | --- |
@@ -68,7 +68,18 @@ $LASTEXITCODE
 
 先套 delivery 與 unknown，核對全部列 ID。`vanish` 對 recoverable 再查一次，讓正在等候還原的列真正退出未知篩選，驗證詳情仍開啟且焦點落在可見標題。`move` 使用另一列，在刷新卸載清單時再以鍵盤移至搜尋欄，刷新後不得搶回。最後以同一筆未做前置操作的後段 target 各查原、交接一次，分別關閉返回。交接理由為 `provider_confirmation_required`，負責角色為 `delivery_operator`。兩次都應維持未知、焦點可見、查原觀察一致，時間線恰為查原及交接兩筆。
 
-主流程固定 1440×900。另以原列重開、關閉檢查雙容器，依序量測寬 1440、800、480、390、360、320 的原生溢位，採第一個可捲動寬度，高 900。M 的 `.recovery-scroll` 沒有垂直高度上限，故接受實際水平或垂直位移。記錄開啟前、關閉前與返回後內外座標和可捲範圍，頁面垂直與內表位移都須非零，返回位置允差 1 CSS px。不注入 CSS。若各寬度皆無溢位，保留失敗原件與 `layout` 事件，雙捲動仍缺證。窄畫面也不能補作 1440×900 下的溢位證據。
+主流程固定 1440×900。另以原列重開、關閉檢查雙容器，依序量測寬 1440、800、480、390、360、320 的原生溢位，採第一個可捲動寬度，高 900。M 的 `.recovery-scroll` 沒有垂直高度上限，故接受實際水平或垂直位移。記錄開啟前、關閉前與返回後內外座標和可捲範圍，頁面垂直位移須非零，返回位置允差 1 CSS px。不注入 CSS。窄畫面也不能補作 1440×900 下的溢位證據。
+
+### 內表捲動狀態 `inner_scroll`
+
+核驗器從 `events.jsonl` 推導狀態，收證時寫入收據，核驗時重新推導並比對。收據缺少此欄或與事件不符即退出非零。收證與核驗的主控台都印出同一個值。
+
+| 狀態 | 條件 | 意義 |
+| --- | --- | --- |
+| `observed` | 量到有溢位的寬度，並在該寬度停止量測 | 內表位移須非零且不超過可捲範圍，返回誤差不超過 1 CSS px，否則拒絕 |
+| `evidence_missing` | 六個寬度依序全數量測，`extent` 都是 `[0, 0]` | 內表沒有可捲動的情境，**內表捲動缺證** |
+
+**`evidence_missing` 不等於通過。** 此時核驗器退出 0，只代表其餘機器檢查成立。雙容器捲動的驗收仍未滿足，須由 `UX4-UAT` 補證。少測寬度、順序錯誤，或任何有列的畫面出現非零內表座標或可捲範圍，都會拒絕。頁面垂直位移與返回位置、可見焦點、原列、篩選及四次操作的檢查，在兩種狀態下相同。未完成核驗的執行在主控台顯示 `not_verified`，收據不含此欄。
 
 ## 本卡驗證與接回位置
 
@@ -83,3 +94,18 @@ $LASTEXITCODE
 | 同版審查、CI、外部驗收 | 工具候選完整 SHA、命令、退出碼和執行版本列在本卡 PR 本文。Antigravity 依該 SHA 獨審，CI 及合併由既有流程登錄。沒有 API、事件、授權或 migration 變更。 |
 
 工具合併後由 Supervisor 將工具提交、以上兩條 Windows 命令與核驗方法接回 `UX4-UAT-F20-FOCUS` 的 F20 外部驗收。原排程取得 M 的 Windows 原件並經獨立覆核前，`operational_acceptance_sha` 與 `ux_v4_acceptance_report` 保持缺件。任何離線結果、工具 CI 或煙霧檢查均不代填。
+
+## 內表捲動缺證的修正（`DEV-FIX-F4222930C2D7A30C`）
+
+原卡為 `UX4-UAT-F20-FOCUS-DEV-2`。其代管 Windows 收證 [run 51621009475](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51621009475) 以工具 `56ffbf8e36704c5a142ce68ea2858ad102896ce7` 執行，六個寬度的 `extent` 都是 `[0, 0]`，停在 `verify: no real inner scroll`。原件的收據 SHA-256 為 `30a7cbe1dfccd28e4f90aefaf2de86f68f47f89023f74cb871d435cb4e71c45e`。
+
+以下在 Linux 唯讀重播該 run 的原始事件，只供診斷。
+
+| 核對函式 | 修正前 | 修正後 |
+| --- | --- | --- |
+| `events_by_name` | 通過 | 通過，六個寬度齊全 |
+| `verify_actions` | 通過 | 通過 |
+| `verify_returns` | 拒絕，`no real inner scroll` | 其餘返回檢查通過，回傳 `evidence_missing` |
+| `inspect_receipt.py` 核驗整份收據 | 退出 1，`not a completed Windows capture` | 退出 1，`not a completed Windows capture` |
+
+該 run 仍是失敗收證，不得改列為通過。合併後由 Supervisor 將新的工具合併 SHA 接回 `UX4-UAT-F20-FOCUS-DEV-2` 的原分支與 PR #547，重新執行代管 Windows 收證。收據格式改為 `UX4-F20-FOCUS-DEV/3`，舊收據須以產生它的工具提交核驗。本卡不登錄任何原卡驗收。

@@ -277,9 +277,9 @@ def collect(output, authorized):
             report["blobs"] = export_product(product)
             capture(product, output, report)
         report["stage"] = "verify"
-        inspector.verify_capture(output, report)
+        inner_scroll = inspector.verify_capture(output, report)
         require(tool_revision() == report["tool_sha"], "tool changed")
-        report.update(stage="closed", outcome="smoke_only", windows_executed=True)
+        report.update(stage="closed", outcome="smoke_only", windows_executed=True, inner_scroll=inner_scroll)
         code = 0
     except (Exception, KeyboardInterrupt) as exc:
         code = 130 if isinstance(exc, KeyboardInterrupt) else 1
@@ -292,7 +292,8 @@ def collect(output, authorized):
         print("Stopped at", report["stage"], reason, file=sys.stderr)
     finally:
         checksum = seal(output, report)
-        print(report["outcome"], output, "acceptance=pending")
+        print(report["outcome"], output, f"inner_scroll={report.get('inner_scroll', 'not_verified')}",
+              "acceptance=pending")
         print("Independent receipt SHA-256", checksum)
     return code
 
