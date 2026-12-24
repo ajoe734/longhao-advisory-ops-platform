@@ -13,17 +13,34 @@
 - 分支：`antigravity2/ux5-catalog-dev-15`
 - 工作樹：`/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/worktrees/auto/antigravity2-ux5-catalog-dev-15`
 - 基底 `origin/dev`：`63ac300aa2c0387ed3f526e508eccb0a99c2d361`（已確認包含 `756f85fe8504bfbd969621a65d7b43502b3f8430`，`git merge-base --is-ancestor` 退出 0）
-- 測試實跑 SHA：待分段測試完成後填入
-- 候選 HEAD SHA：以最終提交與回報為準（本環境無 GitHub 推送憑證，不執行推送）
-- 執行環境：repo `.venv/bin/python`（Python 3.12、pytest 9.2.0），合成資料、記憶體儲存與 fake `ServiceLinkPort`；未啟動產品伺服器、瀏覽器或 Compose
+- 測試實跑 SHA：`dbbb28f9790329755aa0fd7d12abe57d2d9b7df8`（後續提交僅更新本文件，未變更測試或任何程式；另已於最終 `HEAD` 重跑新檔、PG16 登錄檢查與靜態檢查）
+- 候選 HEAD SHA：以最終提交與 `ai-status`／回報為準（本 VM 無 GitHub 推送憑證，不執行推送；請 Supervisor 安排具推送權限者接續同一分支，若由 Claude2 推送則獨審須改派未參與實作之合格者）
+- 執行環境：canonical repo `.venv/bin/python`（Python 3.12.3、pytest 9.2.0）；新增測試使用合成資料、記憶體 `CatalogRepository` 與 fake `ServiceLinkPort`；既有 `tests/modules/catalog` 內 PG 測試使用本機臨時 `pgserver` PostgreSQL 16.2；未啟動產品伺服器、瀏覽器或 Compose
+
+```bash
+PY="/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python"
+# 新檔（已符合案例與 G01–G13 strict xfail）
+PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rsx -p no:cacheprovider tests/modules/catalog/test_ux5_catalog_subflow_behavior.py
+# 缺口重現（確認 G01–G13 皆停在 AssertionError）
+PYTHONPATH=.:apps/api/src "$PY" -m pytest -v --tb=short --runxfail -p no:cacheprovider tests/modules/catalog/test_ux5_catalog_subflow_behavior.py -k gap
+# PG16 登錄檢查
+PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rs -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py -k database_job_pins
+# 模組全套（含本機 pgserver PostgreSQL 16.2 案例）
+PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rsx -p no:cacheprovider tests/modules/catalog
+# 基線 QA v4
+PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rs -p no:cacheprovider qa/test_ux_v4_catalog.py
+# 文件與公開儲存庫靜態檢查
+"$PY" scripts/validate_docs.py && "$PY" scripts/check_public_repository.py
+```
 
 | 命令 | 退出碼 | 通過 | strict xfail（缺口） | 失敗 | 略過 | 說明 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| 新檔（`test_ux5_catalog_subflow_behavior.py`） | 待實跑 | - | - | - | - | 預期已符合通過、G01–G13 strict xfail |
-| 缺口重現（`--runxfail -k gap`） | 待實跑 | - | - | - | - | 預期全部停在缺口 `AssertionError` |
-| PG16 登錄檢查（`database_job_pins`） | 待實跑 | - | - | - | - | 確認新檔無需登錄 PG16 清單 |
-| `tests/modules/catalog` 全套 | 待實跑 | - | - | - | - | 含既有模組與 PG 案例 |
-| `qa/test_ux_v4_catalog.py` | 待實跑 | - | - | - | - | 基線 6 案 |
+| 新檔（`test_ux5_catalog_subflow_behavior.py`） | 0 | 10 | 13 | 0 | 0 | 12.15s，2 warnings（FastAPI／Starlette 既有 deprecation）；零略過 |
+| 缺口重現（`--runxfail -k gap`） | 1 | 0 | 0 | 13 | 0 | 7.84s，10 deselected；G01–G13 全數停在缺口 `AssertionError`（0 `RuntimeError`） |
+| PG16 登錄檢查（`database_job_pins`） | 0 | 1 | 0 | 0 | 0 | 16.44s，45 deselected；確認新檔無需登錄 PG16 清單 |
+| `tests/modules/catalog` 全套 | 0 | 343 | 13 | 0 | 0 | 594.16s（0:09:54），含 DEV-10（10 host cases）與 DEV-9（40 cases，PG 16.2）及本卡 10 passed／13 xfailed |
+| `qa/test_ux_v4_catalog.py` | 0 | 6 | 0 | 0 | 0 | 73.50s（0:01:13），基線 6 案全過、零略過 |
+| `validate_docs.py && check_public_repository.py` | 0 | 2 項檢查 | 0 | 0 | 0 | 文件 240 API／224 驗收／182 trace；公開庫檢查 2274 檔 |
 
 ## 既有 DEV 至 DEV-14 與 QA 測試盤點
 
@@ -69,23 +86,45 @@
 
 ## 缺口表（G01–G13）
 
-所有缺口皆以 `@pytest.mark.xfail(strict=True, raises=AssertionError, reason=...)` 標示；前置步驟使用 `_ensure(...)` 拋出 `RuntimeError`，確保只有最後的缺口斷言觸發 `AssertionError`。
+所有缺口皆以 `@pytest.mark.xfail(strict=True, raises=AssertionError, reason=...)` 標示；前置步驟使用 `_ensure(...)` 拋出 `RuntimeError`，確保只有最後的缺口斷言觸發 `AssertionError`。重現命令：
 
-| 編號 | 所屬案例 | 分類 | 測試名稱 | 實際輸出（待實跑填入） | 規格預期 | 程式位置 |
+```bash
+PYTHONPATH=.:apps/api/src "$PY" -m pytest -v --tb=short --runxfail -p no:cacheprovider tests/modules/catalog/test_ux5_catalog_subflow_behavior.py -k gap
+# 單案重現：改用 -k <測試名稱>
+```
+
+| 編號 | 所屬案例 | 分類 | 測試名稱 | 實際輸出（`--runxfail` 實測，`dbbb28f9`） | 規格預期 | 程式位置 |
 | --- | --- | --- | --- | --- | --- | --- |
-| G01 | UX5-UC-02-A-N01（亦影響 B-N01） | 需修改 | `uc02_a_n01_gap_g01_newer_source_snapshot_during_review_invalidates_stale_decision` | 待實跑填入 | 審查期間有較新來源快照時舊決定失效（409／412）且保留原理由 | `apps/api/src/modules/catalog/service.py` `review`（僅在 `compliance_approved` 檢查已核准版） |
-| G02 | UX5-UC-02-A-N01 | 缺 | `uc02_a_n01_gap_g02_approval_and_external_sync_are_separated_from_customer_visibility` | 待實跑填入 | 核定與對外目錄同步結果分開；待同步不顯示為客戶可見 | `apps/api/src/modules/catalog/domain.py` `PortfolioCatalogRecord.to_staff_api`、`service.py` `list_public` |
-| G03 | UX5-UC-02-A-N01 | 缺 | `uc02_a_n01_gap_g03_approval_and_intake_support_effective_at_and_display_rights` | 待實跑填入 | 支援核定生效時間 `effective_at` 與展示權利證據欄位 | `apps/api/src/modules/catalog/service.py` `review`（不允許額外欄位）與 `_normalise_snapshot` |
-| G04 | UX5-UC-02-A-E01 | 缺 | `uc02_a_e01_gap_g04_performance_intake_validates_fee_basis_and_trade_evidence` | 待實跑填入 | 績效來源須驗證費用口徑與交易證據，否則標記未驗證並隔離 | `apps/api/src/modules/catalog/service.py` `_integrity_codes`（僅檢查 `verified` 布林值） |
-| G05 | UX5-UC-02-A-E02 | 缺 | `uc02_a_e02_gap_g05_returned_description_allows_draft_revision_without_rebuilding_source` | 待實跑填入 | 來源未變時只打開說明草稿修訂，不重建來源快照版本 | `apps/api/src/modules/catalog/service.py` `ingest_snapshot`（同 `snapshot_version` 回 409 `catalog_source_version_replayed`） |
-| G06 | UX5-UC-02-B-N01 | 缺 | `uc02_b_n01_gap_g06_material_risk_change_approval_emits_affected_member_reevaluation_handoff` | 待實跑填入 | 重大風險變更核准後發出受影響會員重評交接事件（對接 UC-03） | `apps/api/src/modules/catalog/service.py` `review`（`portfolio.catalog_approved` 未區分風險變更或帶受影響對象） |
-| G07 | UX5-UC-02-B-N01 | 缺 | `uc02_b_n01_gap_g07_routine_snapshot_update_skips_full_reapproval_workflow` | 待實跑填入 | 一般每日持倉／指標快照更新只留存快照，不重走完整上架審核 | `apps/api/src/modules/catalog/service.py` `ingest_snapshot`（所有有效快照皆進入 `pending_product`） |
-| G08 | UX5-UC-02-B-E01 | 缺 | `uc02_b_e01_gap_g08_copy_only_revision_records_backend_change_classification` | 待實跑填入 | 後端記錄並回傳 `change_classification`（說明修正／風險變更） | `apps/api/src/modules/catalog/domain.py` `to_staff_api`、`service.py` `review` |
-| G09 | UX5-UC-02-B-E02 | 需修改／缺 | `uc02_b_e02_gap_g09_risk_increase_without_treatment_plan_blocks_approval_and_allows_new_sub_only_pause` | 待實跑填入 | 風險升高且受影響處理方案未決前阻擋核准上架，並可僅暫停新推薦 | `apps/api/src/modules/catalog/service.py` `_transition`、`review` |
-| G10 | UX5-UC-02-C-N01 | 缺 | `uc02_c_n01_gap_g10_pause_separates_new_sub_and_existing_service_scope_and_projects_pending_deliveries` | 待實跑填入 | 暫停可分離新訂閱與既有服務範圍，影響預覽含待交付項目 | `apps/api/src/modules/catalog/service.py` `review`、`service_impact.py` `project_service_impact` |
-| G11 | UX5-UC-02-C-N01 | 缺 | `uc02_c_n01_gap_g11_confirm_resume_risk_has_registered_http_route` | 待實跑填入 | `confirm_resume_risk` 具備正式 HTTP 路由 | `apps/api/src/modules/catalog/http.py` `ROUTES` |
-| G12 | UX5-UC-02-C-E01 | 缺 | `uc02_c_e01_gap_g12_recovered_newer_snapshot_supports_scoped_resume_workflow` | 待實跑填入 | 來源恢復且產生較新快照後，可銜接具範圍控制與排除名單的恢復流程 | `apps/api/src/modules/catalog/service.py` `resume`、`_select_paused_holder`、`review` |
-| G13 | UX5-UC-02-C-E02 | 缺 | `uc02_c_e02_gap_g13_service_impact_projects_terminated_or_unsubscribed_as_non_resumable` | 待實跑填入 | `service-impact` 可投影契約終止／退訂為 `non_resumable_services` 而非整包 `unknown` | `apps/api/src/modules/catalog/service_impact.py` `_invalid_reason`、`project_service_impact` |
+| G01 | UX5-UC-02-A-N01（亦影響 B-N01） | 需修改 | `uc02_a_n01_gap_g01_newer_source_snapshot_during_review_invalidates_stale_decision` | `AssertionError: stale v1 approved despite newer v2: status=200, state=approved` | 審查期間有較新來源快照時舊決定失效（409／412）且保留原理由 | `apps/api/src/modules/catalog/service.py` `review`（僅在 `compliance_approved` 檢查已核准版） |
+| G02 | UX5-UC-02-A-N01 | 缺 | `uc02_a_n01_gap_g02_approval_and_external_sync_are_separated_from_customer_visibility` | `AssertionError: approved record lacks sync state and is immediately customer-visible (public_count=1, keys=[...])`（無 `external_sync_status`） | 核定與對外目錄同步結果分開；待同步不顯示為客戶可見 | `apps/api/src/modules/catalog/domain.py` `PortfolioCatalogRecord.to_staff_api`、`service.py` `list_public` |
+| G03 | UX5-UC-02-A-N01 | 缺 | `uc02_a_n01_gap_g03_approval_and_intake_support_effective_at_and_display_rights` | `AssertionError: effective_at rejected: status=422, code=validation_failed, detail='review body contains unsupported fields'` | 支援核定生效時間 `effective_at` 與展示權利證據欄位 | `apps/api/src/modules/catalog/service.py` `review`（不允許額外欄位）與 `_normalise_snapshot` |
+| G04 | UX5-UC-02-A-E01 | 缺 | `uc02_a_e01_gap_g04_performance_intake_validates_fee_basis_and_trade_evidence` | `AssertionError: verified=True without fee basis or trade evidence entered pending_product with integrity_codes=[]` | 績效來源須驗證費用口徑與交易證據，否則標記未驗證並隔離 | `apps/api/src/modules/catalog/service.py` `_integrity_codes`（僅檢查 `verified` 布林值） |
+| G05 | UX5-UC-02-A-E02 | 缺 | `uc02_a_e02_gap_g05_returned_description_allows_draft_revision_without_rebuilding_source` | `AssertionError: unchanged source version description revision rejected: status=409, code=catalog_source_version_replayed` | 來源未變時只打開說明草稿修訂，不重建來源快照版本 | `apps/api/src/modules/catalog/service.py` `ingest_snapshot`（同 `snapshot_version` 回 409 `catalog_source_version_replayed`） |
+| G06 | UX5-UC-02-B-N01 | 缺 | `uc02_b_n01_gap_g06_material_risk_change_approval_emits_affected_member_reevaluation_handoff` | `AssertionError: material risk change approval only emitted [('portfolio.catalog_approved', ['listing_state', 'portfolio_catalog_id', 'portfolio_ref', 'reason_code', 'snapshot_version'])]` | 重大風險變更核准後發出受影響會員重評交接事件（對接 UC-03） | `apps/api/src/modules/catalog/service.py` `review`（`portfolio.catalog_approved` 未區分風險變更或帶受影響對象） |
+| G07 | UX5-UC-02-B-N01 | 缺 | `uc02_b_n01_gap_g07_routine_snapshot_update_skips_full_reapproval_workflow` | `AssertionError: routine metric-only snapshot entered full review queue: listing_state=pending_product` | 一般每日持倉／指標快照更新只留存快照，不重走完整上架審核 | `apps/api/src/modules/catalog/service.py` `ingest_snapshot`（所有有效快照皆進入 `pending_product`） |
+| G08 | UX5-UC-02-B-E01 | 缺 | `uc02_b_e01_gap_g08_copy_only_revision_records_backend_change_classification` | `AssertionError: backend catalog response omits change_classification` | 後端記錄並回傳 `change_classification`（說明修正／風險變更） | `apps/api/src/modules/catalog/domain.py` `to_staff_api`、`service.py` `review` |
+| G09 | UX5-UC-02-B-E02 | 需修改／缺 | `uc02_b_e02_gap_g09_risk_increase_without_treatment_plan_blocks_approval_and_allows_new_sub_only_pause` | `AssertionError: risk increase approved without treatment plan: status=200, state=approved` | 風險升高且受影響處理方案未決前阻擋核准上架，並可僅暫停新推薦 | `apps/api/src/modules/catalog/service.py` `_transition`、`review` |
+| G10 | UX5-UC-02-C-N01 | 缺 | `uc02_c_n01_gap_g10_pause_separates_new_sub_and_existing_service_scope_and_projects_pending_deliveries` | `AssertionError: pause rejected scope (status=422, code=validation_failed, detail='review body contains unsupported fields') and service-impact omitted pending_deliveries` | 暫停可分離新訂閱與既有服務範圍，影響預覽含待交付項目 | `apps/api/src/modules/catalog/service.py` `review`、`service_impact.py` `project_service_impact` |
+| G11 | UX5-UC-02-C-N01 | 缺 | `uc02_c_n01_gap_g11_confirm_resume_risk_has_registered_http_route` | `AssertionError: confirm_resume_risk has no HTTP route in ROUTES; registered operations=['ingest_portfolio_catalog_snapshot', 'list_portfolio_catalog', 'get_portfolio_catalog_history', 'preview_service_impact', 'check_resume_readiness', 'resume_portfolio_catalog', 'review_portfolio_catalog', 'get_portfolio_catalog', 'list_member_portfolio_catalog']` | `confirm_resume_risk` 具備正式 HTTP 路由 | `apps/api/src/modules/catalog/http.py` `ROUTES` |
+| G12 | UX5-UC-02-C-E01 | 缺 | `uc02_c_e01_gap_g12_recovered_newer_snapshot_supports_scoped_resume_workflow` | `AssertionError: scoped resume blocked after newer recovered snapshot v2 arrived: status=409, code=catalog_resume_conditions_unmet, detail=paused listing does not satisfy resume conditions (current_approval:newer_source_revision, source_recovery:newer_source_revision, research_review:no_review_after_pause)` | 來源恢復且產生較新快照後，可銜接具範圍控制與排除名單的恢復流程 | `apps/api/src/modules/catalog/service.py` `resume`、`_select_paused_holder`、`review` |
+| G13 | UX5-UC-02-C-E02 | 缺 | `uc02_c_e02_gap_g13_service_impact_projects_terminated_or_unsubscribed_as_non_resumable` | `AssertionError: service-impact turned whole projection unknown instead of projecting non_resumable_services: status=unknown, reason=unverified` | `service-impact` 可投影契約終止／退訂為 `non_resumable_services` 而非整包 `unknown` | `apps/api/src/modules/catalog/service_impact.py` `_invalid_reason`、`project_service_impact` |
+
+## 交付與驗收對照（AI_COLLABORATION_GUIDE §0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 九案各對應實際測試識別碼或可重現缺口 | 本文「九案對照表」與「缺口表（G01–G13）」 | 全數建立對應（9 項正常／例外行為測試 + 13 項 strict xfail 缺口） | `dbbb28f9`；新檔 rc=0（10 passed／13 xfailed）；`--runxfail -k gap` rc=1（13 failed，皆 `AssertionError`） | 缺口修正留待 `UX5-CATALOG` 後續排程 |
+| 既有測試已涵蓋案例直接引用且不重複撰寫 | 本文「既有 DEV 至 DEV-14 與 QA 測試盤點」及九案對照表 | 直接引用 `qa/test_ux_v4_catalog.py`、`qa/test_ux_v5_foundation.py`、`test_ux5_*.py` 與 `ux5-*.test.mjs` | 模組全套 rc=0（343 passed／13 xfailed）；QA v4 rc=0（6 passed） | JS/DOM 測試未於本卡重跑，由既有 CI `ux5-uat` 覆蓋 |
+| 從正式 HTTP／服務入口操作並核對終態、版本與稽核 | `test_ux5_catalog_subflow_behavior.py` `CatalogHarness` 經 `create_fastapi_router` 掛載路由（唯 `confirm_resume_risk` 暫無路由，列 G11） | 全數不直接改寫儲存狀態；核對 `version`、ETag、`audit_events`、`outbox`、`history` | `dbbb28f9`；新檔 rc=0（10 passed／13 xfailed） | 記憶體儲存與 fake `ServiceLinkPort`；PG 路徑由既有 DEV-9／10 覆蓋 |
+| 核定與對外同步結果分開且待同步不顯示為客戶可見 | `domain.py` `to_staff_api`、`service.py` `list_public`；G02 | G02 重現為 `AssertionError`（無 `external_sync_status` 且核准即對客可見） | `--runxfail -k gap_g02` rc=1（`AssertionError`） | 屬產品缺口（G02），尚未實作對外同步狀態 |
+| 審查期間來源快照更新時舊決定失效且保留原理由 | `service.py` `review`；G01（已補原理由保留斷言） | G01 重現為 `AssertionError`（`status=200, state=approved`） | `--runxfail -k gap_g01` rc=1（`AssertionError`） | 屬產品缺口（G01），尚未攔截較新未核准快照 |
+| 單純文案修正不產生會員重評，重大風險變更只連到受影響會員 | `uc02_b_e01_copy_only_rename_updates_listing_without_creating_member_reevaluation`、`uc02_b_n01_...`；G06、G08 | 純更名已通過且無重評事件；重大風險變更預覽限縮模型 A，重評交接事件缺（G06） | `dbbb28f9`；新檔 rc=0（已符合過、G06／G08 xfail） | 重評交接事件與後端分類待補（G06、G08） |
+| 暫停模型 A 不影響 B，恢復不重啟已終止契約且不補發過時訊號 | `uc02_c_n01_...`、`uc02_c_e01_...`、`uc02_c_e02_...`；G10–G13 | 模型隔離、條件式恢復、排除終止／退訂與禁重播過時訊號均通過；G10–G13 標示 strict xfail | `dbbb28f9`；新檔 rc=0；`--runxfail -k gap` rc=1 | `confirm_resume_risk` 缺 HTTP 路由（G11）、較新恢復版阻擋（G12）、投影缺項（G10／G13） |
+| 負向案例（越權、過期版本、同鍵重送不重複建資料） | `test_negative_unauthorized_stale_version_and_idempotent_replay_across_catalog_lifecycle` | 403（僅留拒絕稽核）、428、412、同鍵重送回放與異內容 409 全數通過 | `dbbb28f9`；包含於新檔 10 passed | 僅針對目錄模組合成角色與記憶體儲存 |
+| 已符合實跑通過零略過，缺口以限定 `AssertionError` 的 strict xfail 另計 | `test_ux5_catalog_subflow_behavior.py` `_ensure(...)` + `@pytest.mark.xfail(strict=True, raises=AssertionError)` | 10 passed、13 strict xfailed、0 skipped、0 failed | `dbbb28f9`；新檔 rc=0；`--runxfail -k gap` 13 案全為 `AssertionError` | 無 |
+| `tests/modules/catalog` 全套與 `qa/test_ux_v4_catalog.py` 退出 0 | 既有與新增目錄套件 | 全數退出 0、零略過、零失敗 | `dbbb28f9`；模組 343 passed／13 xfailed（594.16s）；QA v4 6 passed（73.50s） | 含本機臨時 `pgserver` PG 16.2；hosted CI 待推送後執行 |
+| 說明文件列候選 SHA、命令、九案對照表並區分已符合／需修改／缺 | 本文件 `tests/modules/catalog/ux5-catalog-subflow-behavior.md` | 已填實測 SHA、命令、結果與 G01–G13 實測輸出 | `validate_docs.py && check_public_repository.py` rc=0 | 最終提交 SHA 見回報與 `ai-status` |
+| 差異僅含兩個指定檔案且同版 CI 通過並由未參與實作者獨立審查 | `git diff --name-only 63ac300a..HEAD` | 本機差異僅含本文件與 `test_ux5_catalog_subflow_behavior.py` | `database_job_pins` rc=0（1 passed）；靜態檢查 rc=0 | 本 VM 無 GitHub 推送憑證；推送、同版 hosted CI 與獨立審查待 Supervisor 接續安排 |
 
 ## 保留給原卡 `UX5-CATALOG`
 
