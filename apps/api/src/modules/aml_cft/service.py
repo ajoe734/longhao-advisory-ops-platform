@@ -61,8 +61,8 @@ _DECISION_VALUES = {"approve", "deny", "request_information"}
 _RISK_VALUES = {"low", "standard", "high"}
 _CASE_RESOLVED = {"cleared", "rejected", "closed"}
 # A "clear" screening result must never auto-approve while any case for the
-# same application/customer is still unresolved or was previously rejected;
-# only a case that was itself cleared may be superseded by a fresh clear.
+# same application/customer is still unresolved or was rejected without a
+# later supervisor release (see _blocking_case_for).
 _CASE_BLOCKS_AUTO_CLEAR = {"open", "under_review", "escalated", "rejected", "closed"}
 
 # Deterministic synthetic system actor used for automated screening/outcome
@@ -355,11 +355,16 @@ class AmlCftService:
             screening.updated_at = now
 
             events: list[tuple[str, str, int, dict[str, Any]]] = []
-            if screening.state == "clear":
+            current = self._latest_clearance(state, context.tenant_id, screening.application_id)
+            if current is not None and current.decision == "denied" and screening.state in {"clear", "error"}:
+                # Only a new supervisor decision may change a denied relationship.
+                # Keep the check itself, without superseding that decision.
+                screening.manual_required = screening.state == "error"
+            elif screening.state == "clear":
                 blocking_case = self._blocking_case_for(state, context.tenant_id, screening.application_id, screening.customer_id)
                 if blocking_case is not None:
-                    # A prior possible/confirmed match (or rejection) for this
-                    # application/customer is still unresolved: a later clean
+                    # A prior possible/confirmed match (or unreleased rejection)
+                    # for this application/customer still stands: a later clean
                     # screening must never silently re-approve over it.
                     screening.expires_at = None
                     clearance = self._append_clearance(
@@ -1072,6 +1077,17 @@ class AmlCftService:
 
     @staticmethod
     def _blocking_case_for(state: StoreState, tenant_id: str, application_id: str, customer_id: str) -> AmlCaseFile | None:
+        # Read the append-only decisions in order: a supervisor release (an
+        # approval bound to a case) covers every denial made before it. A
+        # rejected case without that evidence keeps blocking.
+        denied: set[str | None] = set()
+        released: set[str | None] = set()
+        for ref in state.clearance_by_application.get((tenant_id, application_id), []):
+            clearance = state.clearances[(tenant_id, ref)]
+            if clearance.decision == "denied":
+                denied.add(clearance.case_id)
+            elif clearance.decision == "approved" and clearance.case_id is not None:
+                released |= denied
         return next(
             (
                 case for (tenant, _), case in state.cases.items()
@@ -1079,6 +1095,7 @@ class AmlCftService:
                 and case.application_id == application_id
                 and case.customer_id == customer_id
                 and case.state in _CASE_BLOCKS_AUTO_CLEAR
+                and case.id not in released
             ),
             None,
         )
@@ -1228,13 +1245,14 @@ class AmlCftService:
         return case
 
     def _case_actions(self, case: AmlCaseFile, context: ActorContext) -> list[str]:
-        if case.state in _CASE_RESOLVED:
-            return []
+        # The relationship decision ends investigation, not the filing: it has its
+        # own lifecycle. On an open case the two actions below also cover filing.
+        resolved = case.state in _CASE_RESOLVED
         actions: list[str] = []
         if self._staff(context, {"aml_officer"}):
-            actions.append("add_aml_case_action")
+            actions.append("command_aml_filing" if resolved else "add_aml_case_action")
         if self._staff(context, {"aml_supervisor"}) and context.actor_id not in case.maker_actor_ids:
-            actions.append("decide_aml_case")
+            actions.append("command_aml_filing" if resolved else "decide_aml_case")
         return sorted(set(actions))
 
     def _audit(
