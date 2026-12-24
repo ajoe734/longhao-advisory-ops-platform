@@ -84,7 +84,7 @@ ports:
     staging_evidence: [persona_autonomous, analyst_initiated, checksum_conflict, duplicate, stale_version, evidence_license]
   pantheon_portfolio_catalog:
     owner: M05
-    operations: [ingest_portfolio_catalog_snapshot, list_portfolio_catalog, get_portfolio_catalog_history]
+    operations: [ingest_portfolio_catalog_snapshot, list_portfolio_catalog, get_portfolio_catalog_history, check_portfolio_catalog_sync]
     input_schema: PortfolioCatalogIntake
     output_schema: PortfolioCatalogRecord
     upstream_native_endpoint: not_yet_verified
