@@ -299,6 +299,58 @@ def test_refresh_tracked_isolates_failing_subject_and_raises_retryable_503(scena
     assert matching_snapshot(world, healthy) == after_healthy
 
 
+def test_refresh_tracked_reports_the_first_of_several_failures_and_still_tries_everyone(scenario, monkeypatch):
+    client, world, summary = scenario
+    customers = summary["customers"][:2]
+    customers = [customers[0], _approve_and_assess_second(client, world, customers[1])]
+    for customer in customers:
+        ready_profile(client, world, customer)
+    first, last = sorted(customers, key=lambda row: row["customer_id"])
+    inputs = world.service("M03", "matching_inputs")
+    matching = world.service("M03", "matching")
+    listings, offers = catalog(summary, datetime.now(timezone.utc))
+    inputs.set_catalog(listings[:2], offers[:2])
+    world.tick()
+
+    # The first customer fails inside the transaction, while its pending handoff is being closed.
+    subject = (world.tenant_id, first["customer_id"])
+    chosen, _ = matching.member_command(
+        subject, "00000000-0000-0000-0000-00000000000a", "first-selects",
+        matching.get(subject, member=True)["version"], "select", ["model-a"],
+        correlation_id="00000000-0000-0000-0000-00000000000b",
+    )
+    before = [matching_snapshot(world, customer) for customer in (first, last)]
+    inputs.set_catalog((replace(listings[0], state="paused"), listings[1]), offers[:2])
+    real_read, reads = inputs.read, []
+
+    def read(tenant_id, customer_id):
+        reads.append(customer_id)
+        if customer_id == last["customer_id"]:
+            raise ConnectionError("synthetic read outage")
+        return real_read(tenant_id, customer_id)
+
+    def subscribed(tenant_id, handoff_id):
+        assert handoff_id == chosen["handoff_id"]
+        raise DependencyUnavailableError("synthetic confirmation outage")
+
+    monkeypatch.setattr(inputs, "read", read)
+    monkeypatch.setattr(inputs, "subscribed_portfolios", subscribed)
+    with pytest.raises(PlatformError) as exc_info:
+        matching.refresh_tracked(tenant_id=world.tenant_id)
+    assert (exc_info.value.status, exc_info.value.code) == (503, "matching_source_unavailable")
+    assert exc_info.value.detail.startswith("訂閱確認來源")  # The later read failure does not replace it.
+    assert reads == [first["customer_id"], first["customer_id"], last["customer_id"]]
+    assert [matching_snapshot(world, customer) for customer in (first, last)] == before
+
+    monkeypatch.undo()
+    matching.refresh_tracked(tenant_id=world.tenant_id)
+    for customer, (workspace, audits, events) in zip((first, last), before, strict=True):
+        after = matching_snapshot(world, customer)
+        assert after[0].runs[:-1] == workspace.runs
+        assert after[0].runs[-1].decision.eligible.keys() == {"model-a"}
+        assert (len(after[1]), len(after[2])) == (len(audits) + 1, len(events) + 1)
+
+
 def test_authorization_stale_version_and_no_match_protection_hold_across_source_outage(desk, monkeypatch):
     first = no_match(desk)
     saved_before = desk.saved()
