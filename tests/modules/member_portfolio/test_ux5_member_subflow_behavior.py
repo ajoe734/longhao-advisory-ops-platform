@@ -577,7 +577,6 @@ def test_uc09_b_n01_gap_the_advisor_still_sees_the_restricted_workspace(portfoli
              (response.status_code, response.json().get("code")))
 
 
-@product_gap("G5", "主管看不到過期的是哪個來源與時點")
 def test_uc09_b_n01_gap_staff_see_which_source_expired_and_when(portfolio):
     p = portfolio
     source, _ = let_the_source_expire(p)
