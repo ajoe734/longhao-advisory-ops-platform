@@ -1391,7 +1391,8 @@ class CustomerIdentityApplicationService:
                 "blockers": blockers,
                 "allowed_actions": self._review_actions(state, registration, view, blockers, context),
                 "versions": [self._as_checked(state, row).to_api() for row in versions],
-                "reviews": [row.to_api() for row in state.of_registration(state.registration_reviews, registration)],
+                # A conclusion quotes the answers, so it follows the same access.
+                "reviews": [row.to_api() for row in state.of_registration(state.registration_reviews, registration)] if reads_answers else [],
                 "checks": [row.to_api() for row in state.of_registration(state.registration_checks, registration)],
                 "conflicts": [row.to_api() for row in state.of_registration(state.registration_conflicts, registration)],
                 "investigations": [row.to_api(self._investigation_actions(row, context))
@@ -1980,12 +1981,13 @@ class CustomerIdentityApplicationService:
     def _checked_registrations(self, state: StoreState, context: ActorContext, customers: set[str]) -> tuple[list[dict[str, Any]], str | None]:
         """The conclusion that applies to each latest website version, and when submitted answers last changed."""
         rows, changes = [], []
-        for (tenant, registration_id) in list(state.registration_latest_versions):
-            if tenant != context.tenant_id:
-                continue
-            registration = self._latest_registration(state, tenant, registration_id)
-            if registration.customer_id not in customers:
-                continue
+        latest: dict[str, LegendFlowRegistration] = {}
+        for (tenant, registration_id, version), row in state.registrations.items():
+            if tenant == context.tenant_id and row.customer_id in customers and (
+                registration_id not in latest or version > latest[registration_id].version
+            ):
+                latest[registration_id] = row
+        for registration in latest.values():
             reviews = [row for row in state.of_registration(state.registration_reviews, registration)
                        if row.registration_version == registration.version]
             rows.append({

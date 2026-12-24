@@ -117,6 +117,7 @@ class StoreState:
 
     def survivor(self, tenant_id: str, customer_id: str) -> str:
         """The current record of a person. Stored rows keep the customer they were received for."""
+        len(self.aliases)  # Loads them once. A list resolves a customer for every row.
         seen = {customer_id}
         while (following := self.aliases.get((tenant_id, customer_id))) is not None and following not in seen:
             seen.add(following)

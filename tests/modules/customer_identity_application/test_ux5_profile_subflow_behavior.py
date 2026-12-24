@@ -606,10 +606,13 @@ def test_b_n01_technical_staff_never_receive_the_answers(desk, monkeypatch):
     person = replace(issuer._principals[marker], roles=frozenset({"platform_admin"}))
     monkeypatch.setattr(issuer, "_principals", {**issuer._principals, marker: person})
     site = desk.questionnaire(desk.signup(), horizon="三年")
-    desk.deliver(desk.event(site, **missing()[1]))
+    desk.deliver(desk.event(site))
+    assert desk.conclude(site.rid, 1, "not_accepted", item_codes=["horizon"], reason_code="答三年但說明五年").status_code == 201
+    desk.deliver(desk.event(site, 2, **missing()[1]))
     view = desk.review(site.rid, ADMIN)
-    assert [(row["status"], row["items"]) for row in view["answers"]] == [("restricted", [])]
-    assert "三年" not in str(view) and view["corrections"] == []
+    assert {(row["status"], len(row["items"])) for row in view["answers"]} == {("restricted", 0)}
+    assert "三年" not in str(view) and view["corrections"] == view["reviews"] == []
+    assert len(desk.review(site.rid)["reviews"]) == 1
 
 
 def test_b_n01_the_same_version_is_checked_again_after_the_repair(desk):

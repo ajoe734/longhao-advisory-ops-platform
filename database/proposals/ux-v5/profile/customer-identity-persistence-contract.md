@@ -27,7 +27,7 @@ runtime.discover_modules()
 
 ## 資料與交易
 
-依序套用 PostgreSQL 16 [0001–0005](../../../migrations/)、[M01 001](../../M01/001_customer_identity_application.sql)、本卡 SQL。隔離測試在 0005 後另載 [001_synthetic](../../../seeds/001_synthetic.sql)。正式資料應由 steward 完成前案欄位及證據回填、權限審查與驗證。新表與新增 ordinal 只套用一次。現有合併證據和來源歷史若缺位置，按既有建立時間及識別碼穩定排序，原始次序須另核對。無法解封的歷史客戶資料會拒絕讀取，啟用前要確認 PII 與 key reference 已回填。既有記憶體內容沒有可用的持久化來源，需經授權的原始事件或備份重建。
+依序套用 PostgreSQL 16 [0001–0005](../../../migrations/)、[M01 001](../../M01/001_customer_identity_application.sql)、本卡 SQL，再套用 UX5-PROFILE 的 [registration-review.sql](registration-review.sql)（核對結論、重新檢核、來源衝突、同步調查與更正結案欄位）。`evidence` 另須提供 `content_size` 與 `answers`。隔離測試在 0005 後另載 [001_synthetic](../../../seeds/001_synthetic.sql)。正式資料應由 steward 完成前案欄位及證據回填、權限審查與驗證。新表與新增 ordinal 只套用一次。現有合併證據和來源歷史若缺位置，按既有建立時間及識別碼穩定排序，原始次序須另核對。無法解封的歷史客戶資料會拒絕讀取，啟用前要確認 PII 與 key reference 已回填。既有記憶體內容沒有可用的持久化來源，需經授權的原始事件或備份重建。
 
 | 權威資料 | 寫入與讀回 |
 | --- | --- |

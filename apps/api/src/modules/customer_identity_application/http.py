@@ -15,6 +15,10 @@ from .telemetry import M01Telemetry
 _IF_MATCH_RE = re.compile(r'^"[1-9][0-9]*"$')
 _REGISTRATION_LIST = "list_legendflow_registrations"
 _REGISTRATION_DETAIL = "get_legendflow_registration"
+_REGISTRATION_OPERATIONS = {
+    _REGISTRATION_LIST, _REGISTRATION_DETAIL, "get_registration_review", "complete_registration_review",
+    "request_registration_sync_investigation", "resolve_registration_sync_investigation",
+}
 _REGISTRATION_QUERY = {"state", "customer_id", "has_open_correction", "review_state", "cursor", "limit"}
 
 
@@ -100,7 +104,7 @@ class M01Controller:
                 if exc.code == "merge_impact_unavailable":
                     dependency = "customer_sources"
                 else:
-                    dependency = "registration_source" if operation_id in {_REGISTRATION_LIST, _REGISTRATION_DETAIL} else "identity_provider"
+                    dependency = "registration_source" if operation_id in _REGISTRATION_OPERATIONS else "identity_provider"
                 self.telemetry.dependency_failure(dependency)
             return result
 
