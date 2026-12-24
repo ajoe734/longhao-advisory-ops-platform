@@ -360,7 +360,7 @@ class OwnershipPoolService:
                     item for (tenant, _), item in store.pool_entries.items()
                     if tenant == context.tenant_id
                     and item.created_at <= snapshot_at
-                    and (not state_filter or self._pool_entry_live_state(context, item) == state_filter)
+                    and (not state_filter or self._pool_entry_live_state(store, context, item) == state_filter)
                     and (not cursor or item.id > cursor)
                 ),
                 key=lambda item: item.id,
@@ -369,7 +369,7 @@ class OwnershipPoolService:
             self._audit(store, context, "list_company_pool", "pool_entry", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [self._pool_entry_api(item, context) for item in page],
+                    "items": [self._pool_entry_api(store, item, context) for item in page],
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -538,13 +538,14 @@ class OwnershipPoolService:
             self._reject_departed_actor(state, context, now)
             entry = self._stored_pool_entry(state, context.tenant_id, pool_entry_id)
             self._cas(entry.version, expected_version)
-            # Re-check live compliance restriction at claim time, not just at
-            # the point the entry was opened: a customer can become restricted
-            # after already sitting in the pool as "available". Reuses the
-            # same not-available code/message vocabulary as a genuinely
-            # claimed entry so the rejection never distinguishes "someone else
-            # already claimed it" from "compliance restricted" to the caller.
-            if entry.state != "available" or self.restriction.is_restricted(context.tenant_id, entry.customer_id):
+            # Re-check live availability at claim time, not just at the point
+            # the entry was opened: a customer can become restricted, or start
+            # a new paid service, after already sitting in the pool as
+            # "available". Reuses the same not-available code/message
+            # vocabulary as a genuinely claimed entry so the rejection never
+            # distinguishes "someone else already claimed it" from
+            # "compliance restricted" to the caller.
+            if self._pool_entry_live_state(state, context, entry) != "available":
                 raise ConflictError("pool entry is not available (suppressed)", code="pool_entry_not_available")
             predecessor = state.assignments[(context.tenant_id, entry.assignment_id)]
             self._close_interval(predecessor, now, "superseded", now)
@@ -719,7 +720,7 @@ class OwnershipPoolService:
                 evaluation_snapshot={"reason_code": reason_code, "note": note, "evidence_asset_ids": evidence_asset_ids},
                 correlation_id=correlation_id,
             )
-            return self._pool_entry_outcome(entry, context, 201)
+            return self._pool_entry_outcome(state, entry, context, 201)
 
         return self._run_command(context, "release_maintenance_owner", idempotency_key, {"assignment_id": assignment_id, **body}, correlation_id, mutate)
 
@@ -887,13 +888,24 @@ class OwnershipPoolService:
 
     # ---- lapse evaluation ---------------------------------------------------
 
+    @staticmethod
+    def _paid_service_coverage(state: StoreState, tenant_id: str, customer_id: str, at: datetime) -> tuple[datetime | None, bool]:
+        """Latest end across every known paid service (None if none is known), and
+        whether any service is still in force at ``at``."""
+        ends_at = max(
+            (
+                window.effective_end() for (tenant, _), window in state.contracts.items()
+                if tenant == tenant_id and window.customer_id == customer_id
+            ),
+            default=None,
+        )
+        return ends_at, ends_at is not None and ends_at > at
+
     def _evaluate_customer(self, state: StoreState, tenant_id: str, customer_id: str, as_of: datetime, policy: PolicyVersion) -> dict[str, Any]:
-        windows = [window for (tenant, _), window in state.contracts.items() if tenant == tenant_id and window.customer_id == customer_id]
-        if not windows:
+        ends_at, active = self._paid_service_coverage(state, tenant_id, customer_id, as_of)
+        if ends_at is None:
             return {"customer_id": customer_id, "outcome": "not_applicable", "reason": "no_known_paid_service"}
-        ends = [window.effective_end() for window in windows]
-        all_lapsed = all(end <= as_of for end in ends)
-        lapse_started_at = max(ends) if all_lapsed else None
+        lapse_started_at = None if active else ends_at
         # Compliance hold is checked before — and independently of — the lapse
         # window so a restricted customer is never classified by lapse timing
         # alone (REQ-M11-009): otherwise a customer restricted while their paid
@@ -901,12 +913,12 @@ class OwnershipPoolService:
         if self.restriction.is_restricted(tenant_id, customer_id):
             result: dict[str, Any] = {
                 "customer_id": customer_id, "outcome": "blocked", "reason": "compliance_hold",
-                "all_paid_services_lapsed": all_lapsed,
+                "all_paid_services_lapsed": not active,
             }
             if lapse_started_at is not None:
                 result["lapse_started_at"] = wire_time(lapse_started_at)
             return result
-        if not all_lapsed:
+        if active:
             return {"customer_id": customer_id, "outcome": "ineligible", "reason": "active_paid_service_present", "all_paid_services_lapsed": False}
         if as_of - lapse_started_at < timedelta(days=policy.lapse_days):
             return {
@@ -1022,13 +1034,21 @@ class OwnershipPoolService:
         if self._employee_departed(state, context.tenant_id, context.actor_id, now):
             raise ForbiddenError("actor has departed and may not perform ownership operations", code="actor_departed")
 
-    def _pool_entry_live_state(self, context: ActorContext, entry: PoolEntry) -> str:
-        if entry.state == "available" and self.restriction.is_restricted(context.tenant_id, entry.customer_id):
+    def _pool_entry_live_state(self, state: StoreState, context: ActorContext, entry: PoolEntry) -> str:
+        if entry.state != "available":
+            return entry.state
+        if self.restriction.is_restricted(context.tenant_id, entry.customer_id):
             return "suppressed"
+        # Only a lapse entry rests on every paid service having ended. A departure,
+        # a manual release or a self-service customer may still have one in force.
+        if entry.entry_reason == "paid_service_lapse":
+            _, active = self._paid_service_coverage(state, context.tenant_id, entry.customer_id, self._clock())
+            if active:
+                return "suppressed"
         return entry.state
 
-    def _pool_entry_api(self, entry: PoolEntry, context: ActorContext) -> dict[str, Any]:
-        live_state = self._pool_entry_live_state(context, entry)
+    def _pool_entry_api(self, state: StoreState, entry: PoolEntry, context: ActorContext) -> dict[str, Any]:
+        live_state = self._pool_entry_live_state(state, context, entry)
         data = entry.to_api(self._pool_entry_actions(entry, context, live_state=live_state))
         data["state"] = live_state
         return data
@@ -1288,8 +1308,8 @@ class OwnershipPoolService:
     def _assignment_outcome(self, assignment: Assignment, context: ActorContext, status: int) -> _Outcome:
         return _Outcome(assignment.to_api(self._assignment_actions(assignment, context)), status, "maintenance_assignment", assignment.id, assignment.version)
 
-    def _pool_entry_outcome(self, entry: PoolEntry, context: ActorContext, status: int) -> _Outcome:
-        return _Outcome(self._pool_entry_api(entry, context), status, "pool_entry", entry.id, entry.version)
+    def _pool_entry_outcome(self, state: StoreState, entry: PoolEntry, context: ActorContext, status: int) -> _Outcome:
+        return _Outcome(self._pool_entry_api(state, entry, context), status, "pool_entry", entry.id, entry.version)
 
     def _policy_outcome(self, policy: PolicyVersion, context: ActorContext, status: int) -> _Outcome:
         return _Outcome(self._policy_api(policy, context), status, "company_pool_policy", policy.id, policy.version)
