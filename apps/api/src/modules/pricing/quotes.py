@@ -172,6 +172,20 @@ class VerifiedReceipt:
             raise ValueError("invalid receipt outcome")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlanEvidence:
+    """The approved plan version and capacity reading that allowed the latest sale step."""
+
+    plan_digest: str
+    plan_version: int
+    reading_id: str
+
+    def __post_init__(self) -> None:
+        _labels(self.plan_digest, self.reading_id)
+        if type(self.plan_version) is not int or self.plan_version < 1:
+            raise ValueError("invalid plan evidence")
+
+
 @dataclass(frozen=True, slots=True)
 class AcceptedQuote:
     """Evidence for UC-04 to recheck against the current quote, never a contract."""
@@ -191,6 +205,7 @@ class Quote:
     review: VerifiedReview | None = None
     withdrawal: VerifiedReview | None = None
     receipts: tuple[VerifiedReceipt, ...] = ()
+    plan: PlanEvidence | None = None  # None only for rows stored before the plan was checked
 
     def __post_init__(self) -> None:
         q = self.snapshot
@@ -198,7 +213,7 @@ class Quote:
             raise ValueError("invalid quote state")
         _normalize_times(self, "updated_at")
         created, updated = q.created_at, self.updated_at
-        if updated < created or type(self.receipts) is not tuple:
+        if updated < created or type(self.receipts) is not tuple or type(self.plan) not in (PlanEvidence, type(None)):
             raise ValueError("invalid quote history")
         if self.review is not None:
             r = self.review

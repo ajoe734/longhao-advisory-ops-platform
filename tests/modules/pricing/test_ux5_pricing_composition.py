@@ -69,7 +69,7 @@ def create(client, cmd=CREATE_CASE):
     ("quote_repository", "read", "QUOTE_PERSISTENCE_UNAVAILABLE"),
     ("quote_repository", "write", "QUOTE_PERSISTENCE_UNAVAILABLE"),
     *(("quote_authority", name, "QUOTE_AUTHORITY_UNAVAILABLE")
-      for name in ("scope", "fixed_terms", "current_policy", "verified_review", "verified_receipt")),
+      for name in ("scope", "fixed_terms", "current_policy", "plan", "verified_review", "verified_receipt")),
     ("assessment_authority", "current", "ASSESSMENT_AUTHORITY_UNAVAILABLE"),
     ("assessment_source", "load", "ASSESSMENT_AUTHORITY_UNAVAILABLE"),
 ])
