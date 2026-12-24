@@ -10,6 +10,8 @@
 
 本卡只新增測試與本文，未改產品程式、契約或 CI。
 
+**後續更新**：G19 已由 [UX5-PROFILE-DEV-12](ux5-recorded-gap-fix.md) 在 `3554d86a` 修正，目前剩 23 項缺口。本文的執行結果表是 DEV-11 當時的紀錄；現在 T 為 16 通過、23 預期失敗，R 為 180 通過、23 預期失敗，兩者皆退出 0、0 略過。
+
 ## 版本與執行結果
 
 - 分支 `claude/ux5-profile-dev-11`，基底 `origin/dev@9f242240df8eeb9b8d04905d643dabf1c0956235`。
@@ -59,8 +61,8 @@ python3 -m pytest -q -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.p
 | UX5-UC-01-C-E01 | 例外 1 | `c_e01_a_message_does_not_change_the_answers_or_close_the_request` | 客戶留言不改收件，也不結束要求。客服不能代送新版或代提更正 | G13、G14 |
 | UX5-UC-01-C-E02 | 例外 2 | `c_e02_cancelling_one_application_leaves_the_other_contract_effective` | 只取消指定申辦。原契約、權益、另一申辦、客戶與收件歷史逐項不變。重送不重複處理 | G15、G16 |
 | UX5-UC-01-D-N01 | 1、3 至 5 | `d_n01_a_shared_contact_is_only_a_hint_and_different_people_stay_apart`、`d_n01_the_same_person_is_linked_only_after_another_person_reviews` | 共用電話或 email 只產生待覆核案，不自動合併，也不外露對方資料。申請人兼具覆核角色仍不能自核。異人核准後舊編號導向保留客戶 | G17、G18 |
-| UX5-UC-01-D-E01 | 例外 1 | `d_e01_an_unconfirmed_identity_is_never_merged` | 不存在的證據不受理。要求補證時不合併，補證後另提新案並再次異人覆核 | G19、G20、G21 |
-| UX5-UC-01-D-E02 | 例外 2 | `d_e02_a_blocked_merge_leaves_both_customers_and_contracts_as_they_were` | 保存或法律保留政策阻擋時回 409，兩邊客戶、契約與款項不變。拒絕後也不變 | G22、G23、G24 |
+| UX5-UC-01-D-E01 | 例外 1 | `d_e01_an_unconfirmed_identity_is_never_merged`、`d_e01_new_applications_wait_for_the_identity` | 不存在的證據不受理。要求補證時不合併，補證後另提新案並再次異人覆核。身分待釐清時停止新申辦（DEV-12 修正） | G20、G21 |
+| UX5-UC-01-D-E02 | 例外 2 | `d_e02_a_blocked_merge_leaves_both_customers_and_contracts_as_they_were` | 保存或法律保留政策阻擋時回 409，兩邊客戶、契約與款項不變。判定不同人後，唯一差異是來源客戶恢復 `create_application` | G22、G23、G24 |
 
 A-E02 的結論競爭以 M03 的 KYC 決定驗證，因為目前沒有網站收件本身的核對結論命令（G1）。D-E02 的阻擋來自保存政策。系統不會自行發現契約或款項矛盾（G23）。
 
@@ -91,7 +93,7 @@ A-E02 的結論競爭以 M03 的 KYC 決定驗證，因為目前沒有網站收�
 
 ## 缺口
 
-每項都以 strict xfail 重現。測試名稱省去 `test_` 前綴。「共用檔」供排定唯一寫入者：**O** 為 `apps/admin/src/screens/onboarding.tsx`，**C** 為 `api/build_contracts.py` 及其產物，兩者都依建議修法判斷。未註明目錄的檔案位於 `apps/api/src/modules/customer_identity_application/`。
+除已修正的 G19 外，每項都以 strict xfail 重現。測試名稱省去 `test_` 前綴。「共用檔」供排定唯一寫入者：**O** 為 `apps/admin/src/screens/onboarding.tsx`，**C** 為 `api/build_contracts.py` 及其產物，兩者都依建議修法判斷。未註明目錄的檔案位於 `apps/api/src/modules/customer_identity_application/`。
 
 | 編號 | 測試 | 實際輸出 | 規格預期 | 涉及位置 | 共用檔 |
 | --- | --- | --- | --- | --- | --- |
@@ -113,7 +115,7 @@ A-E02 的結論競爭以 M03 的 KYC 決定驗證，因為目前沒有網站收�
 | G16 | `c_e02_gap_the_cancellation_reason_can_be_read_back` | 申辦讀取沒有取消原因欄位 | 記錄並可查取消原因與對客回覆 | `domain.py` `Application.to_api` | C |
 | G17 | `d_n01_gap_the_proposer_of_a_suspected_pair_cannot_approve_it` | 提案沿用系統建立的案件，提案人仍是 adapter，補充的證據被捨棄。同一人隨後核准成功，200 `applied` | 合併申請人不能自行覆核 | `service.py` `propose_customer_merge` 的既有案分支 | 無 |
 | G18 | `d_n01_gap_later_submissions_reach_the_surviving_customer` | 新收件的 `customer_id` 仍是已停用的客戶 | 同一人只有一致主檔 | `service.py` `_registration_customer`、`_find_or_create_customer_from_verified_identity` | 無 |
-| G19 | `d_e01_gap_new_applications_wait_for_the_identity` | 201 `draft` | 身分待釐清時停止新承接 | `service.py` `create_application` | 無 |
+| G19 **已修正** | `d_e01_new_applications_wait_for_the_identity` | 修正前 201 `draft`，`3554d86a` 起為 409 `identity_review_pending` | 身分待釐清時停止新承接 | `service.py` `create_application`；`repository.py` `unresolved_identities` | 無 |
 | G20 | `d_e01_gap_an_approval_needs_identity_evidence` | 不附覆核依據仍 200 `applied` | 員工判定不能取代本人驗證 | `service.py` `decide_customer_merge`。何者可作本人驗證待法遵核定 | O、C |
 | G21 | `d_e01_gap_the_original_case_waits_for_the_new_evidence` | `request_changes` 後案件為 `rejected` | 標示身分待釐清，新證據交原覆核 | `service.py` `decide_customer_merge` | C |
 | G22 | `d_e02_gap_the_review_shows_the_affected_contracts` | 覆核案只有兩個客戶編號、狀態與人員 | 列出契約、款項、授權與權益影響 | `domain.py` `MergeCase.to_api`；`service.py` `get_customer_merge` | O、C |

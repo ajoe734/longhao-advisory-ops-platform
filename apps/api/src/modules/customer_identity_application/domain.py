@@ -408,6 +408,10 @@ class RegistrationCorrectionRequest:
         }
 
 
+# Stored reason of a review that asked for more evidence. Proposers cannot use this prefix.
+EVIDENCE_REQUESTED = "request_changes:"
+
+
 @dataclass
 class MergeCase:
     id: str
@@ -425,6 +429,11 @@ class MergeCase:
     executed_at: datetime | None = None
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+
+    @property
+    def evidence_requested(self) -> bool:
+        """The review ended by asking for identity evidence, so the pair has no conclusion yet."""
+        return self.status == "rejected" and self.reason_code.startswith(EVIDENCE_REQUESTED)
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         status = "applied" if self.status == "executed" else self.status

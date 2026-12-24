@@ -9,6 +9,7 @@ from typing import Any, Callable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from .domain import (
+    EVIDENCE_REQUESTED,
     ActorContext,
     Application,
     AuditEvent,
@@ -171,7 +172,7 @@ class CustomerIdentityApplicationService:
                 correlation_id=correlation_id,
                 idempotency_key=idempotency_key,
             )
-            return self._customer_outcome(customer, context, 201)
+            return self._customer_outcome(state, customer, context, 201)
 
         return self._run_command(context, "create_customer", idempotency_key, body, correlation_id, mutate)
 
@@ -233,7 +234,7 @@ class CustomerIdentityApplicationService:
                     },
                     now=now,
                 )
-            return self._customer_outcome(customer, context, 200)
+            return self._customer_outcome(state, customer, context, 200)
 
         return self._run_command(context, "update_customer", idempotency_key, {"customer_id": customer_id, **body}, correlation_id, mutate)
 
@@ -396,6 +397,8 @@ class CustomerIdentityApplicationService:
         reason = str(body["reason_code"])
         if not reason or len(reason) > 80:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
+        if reason.startswith(EVIDENCE_REQUESTED):
+            raise ValidationError("reason_code is reserved for merge reviews", field_name="reason_code")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
@@ -479,7 +482,7 @@ class CustomerIdentityApplicationService:
             else:
                 case.status = "rejected"
                 if body["decision"] == "request_changes":
-                    case.reason_code = f"request_changes:{body['reason_code']}"[:80]
+                    case.reason_code = f"{EVIDENCE_REQUESTED}{body['reason_code']}"[:80]
             return self._merge_outcome(case, context, 200)
 
         return self._run_command(context, "decide_customer_merge", idempotency_key, {"merge_case_id": merge_case_id, **body}, correlation_id, mutate)
@@ -512,6 +515,8 @@ class CustomerIdentityApplicationService:
             customer = self._stored_customer(state, context.tenant_id, customer_id)
             if customer.status == "merged":
                 raise ConflictError("applications must use the surviving customer", code="customer_merged")
+            if customer.id in state.unresolved_identities(context.tenant_id):
+                raise ConflictError("身分待釐清，完成覆核前停止新承接", code="identity_review_pending")
             existing = next(
                 (
                     app for (tenant, _), app in state.applications.items()
@@ -1087,7 +1092,8 @@ class CustomerIdentityApplicationService:
         def query(state: StoreState) -> ServiceResponse:
             customer = self._stored_customer(state, context.tenant_id, customer_id, resolve_alias=True)
             self._audit(state, context, "get_customer", "customer", customer.id, customer.version, correlation_id, "succeeded")
-            return ServiceResponse(customer.to_api(self._customer_actions(customer, context)), etag=self._etag(customer.version))
+            waiting = state.unresolved_identities(context.tenant_id)
+            return ServiceResponse(customer.to_api(self._customer_actions(customer, context, waiting)), etag=self._etag(customer.version))
 
         return self.repository.atomic(query, scope=Scope.of(context))
 
@@ -1123,11 +1129,12 @@ class CustomerIdentityApplicationService:
                 key=lambda item: item.id,
             )
             page = rows[:limit]
+            waiting = store.unresolved_identities(context.tenant_id)
             next_cursor = page[-1].id if len(rows) > limit else None
             self._audit(store, context, "list_customers", "customer", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [item.to_api(self._customer_actions(item, context)) for item in page],
+                    "items": [item.to_api(self._customer_actions(item, context, waiting)) for item in page],
                     "next_cursor": next_cursor,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -1284,7 +1291,7 @@ class CustomerIdentityApplicationService:
                 correlation_id,
                 "succeeded",
             )
-            return customer.to_api(self._customer_actions(customer, context))
+            return customer.to_api(self._customer_actions(customer, context, state.unresolved_identities(context.tenant_id)))
 
         customer = self.repository.atomic(customer_projection, scope=Scope.of(context))
         customer_id = customer["id"]
@@ -1778,7 +1785,7 @@ class CustomerIdentityApplicationService:
             for (tenant, _), case in state.merge_cases.items()
         )
 
-    def _customer_actions(self, customer: Customer, context: ActorContext) -> list[str]:
+    def _customer_actions(self, customer: Customer, context: ActorContext, waiting: set[str]) -> list[str]:
         if customer.status == "merged":
             return []
         actions: list[str] = []
@@ -1788,6 +1795,8 @@ class CustomerIdentityApplicationService:
             actions.extend(["update_customer", "link_external_identity", "create_application", "propose_customer_merge"])
         if self._staff(context, {"service_agent"}):
             actions.append("update_customer")
+        if customer.id in waiting:
+            actions = [action for action in actions if action != "create_application"]
         return sorted(set(actions))
 
     def _application_actions(self, app: Application, context: ActorContext) -> list[str]:
@@ -1831,8 +1840,9 @@ class CustomerIdentityApplicationService:
             and registration.customer_id in {case.source_customer_id, case.target_customer_id}
         )
 
-    def _customer_outcome(self, customer: Customer, context: ActorContext, status: int) -> _Outcome:
-        return _Outcome(customer.to_api(self._customer_actions(customer, context)), status, "customer", customer.id, customer.version)
+    def _customer_outcome(self, state: StoreState, customer: Customer, context: ActorContext, status: int) -> _Outcome:
+        waiting = state.unresolved_identities(context.tenant_id)
+        return _Outcome(customer.to_api(self._customer_actions(customer, context, waiting)), status, "customer", customer.id, customer.version)
 
     def _application_outcome(self, app: Application, context: ActorContext, status: int) -> _Outcome:
         return _Outcome(app.to_api(self._application_actions(app, context)), status, "application", app.id, app.version)

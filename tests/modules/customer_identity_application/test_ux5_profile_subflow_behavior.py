@@ -812,14 +812,13 @@ def test_d_e01_an_unconfirmed_identity_is_never_merged(desk):
     assert desk.customer(new.customer)["id"] == old.customer
 
 
-@product_gap("G19", "身分待釐清時仍可建立新申辦")
-def test_d_e01_gap_new_applications_wait_for_the_identity(desk):
+def test_d_e01_new_applications_wait_for_the_identity(desk):
     phone = f"+{next(desk.phones)}"
     desk.arrive(phone=phone)
     new = desk.arrive(phone=phone)
     assert suspected(desk, new)
-    response = desk.apply(new.customer, "new")
-    required(response.status_code == 409, (response.status_code, response.json().get("state")))
+    with effects(desk, rejected=1):
+        refused(desk.apply(new.customer, "new"), 409, "identity_review_pending")
 
 
 @product_gap("G20", "沒有任何本人驗證依據也能核准合併")
@@ -843,12 +842,14 @@ def test_d_e01_gap_the_original_case_waits_for_the_new_evidence(desk):
 
 @pytest.fixture
 def contracted():
-    """Two customers with the same phone, each with an effective contract and a payment."""
+    """Two customers with an effective contract and a payment each, later proposed as one person.
+
+    A shared phone would stop the second application, so the question is raised after both contracts.
+    """
     desk = Desk()
-    phone = f"+{next(desk.phones)}"
-    old, new = (desk.onboard(member, phone) for member in ("member-a", "member-b"))
-    [case] = desk.read(SUPERVISOR, "/customer-merges")["items"]
-    assert {case["source_customer_id"], case["target_customer_id"]} == {old["customer_id"], new["customer_id"]}
+    old, new = (desk.onboard(member) for member in ("member-a", "member-b"))
+    assert desk.read(SUPERVISOR, "/customer-merges")["items"] == []
+    case = desk.merge(new["customer_id"], old["customer_id"])
     return desk, case["id"], old, new
 
 
@@ -874,7 +875,11 @@ def test_d_e02_a_blocked_merge_leaves_both_customers_and_contracts_as_they_were(
     policy.clear()
     with effects(desk, **DONE):
         assert desk.decide(case, "reject").json()["status"] == "rejected"
-    assert both() == before
+    # Different people: the only change is that the proposed duplicate may apply again.
+    after = both()
+    offered, resumed = before[1][0].pop("allowed_actions"), after[1][0].pop("allowed_actions")
+    assert "create_application" not in offered and resumed == sorted([*offered, "create_application"])
+    assert after == before
 
 
 @product_gap("G22", "覆核案沒有契約、款項、授權與權益影響表")
