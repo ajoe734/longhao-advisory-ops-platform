@@ -150,10 +150,11 @@ def test_a_refused_dispute_writes_nothing(desk):
     assert desk.saved() == saved
 
 
-def test_an_outdated_no_match_is_evaluated_again_before_it_can_be_disputed(desk):
+@pytest.mark.parametrize("risk, state", [("low", "eligible"), ("high", "no_match")])
+def test_an_outdated_no_match_is_evaluated_again_before_it_can_be_disputed(desk, risk, state):
     first = no_match(desk)
     _, audits, _ = desk.saved()
-    desk.revise("model-b", risk_level="low")
+    desk.revise("model-b", risk_level=risk)
     assert desk.staff()["stale"]
     refused(desk.command(CLARIFY), 409, "matching_clarification_unavailable")
     # The synthetic world runs its workers after a request, so only the refresh is on record.
@@ -161,11 +162,16 @@ def test_an_outdated_no_match_is_evaluated_again_before_it_can_be_disputed(desk)
     assert not workspace.clarifications and [row.reason_code for row in after[len(audits):]] == ["refresh"]
 
     current = desk.staff()
-    assert current["state"] == "eligible" and current["evaluation_version"] == first["evaluation_version"] + 1
-    assert {state for state, _ in rows(current).values()} == {"eligible", "excluded"}
-    # A model is available now, and nothing in this result waits for a reviewer.
+    assert current["state"] == state and current["evaluation_version"] == first["evaluation_version"] + 1
+    assert "needs_review" not in {row_state for row_state, _ in rows(current).values()}
     saved = desk.saved()
-    refused(desk.command(CLARIFY), 409, "matching_clarification_unavailable")
-    assert desk.saved() == saved
+    if state == "eligible":
+        # A model is available now, and nothing in this result waits for a reviewer.
+        refused(desk.command(CLARIFY), 409, "matching_clarification_unavailable")
+        assert desk.saved() == saved
+    else:
+        # Still no match, but the clarification belongs to the new evaluation and not to the outdated one.
+        assert desk.command(CLARIFY).status_code == 200
+        assert [run for run, _, _ in desk.saved()[0].clarifications] == [current["evaluation_version"]]
     assert_unchanged(desk, first)
     assert not desk.staff(first["evaluation_version"])["clarification_requested"]
