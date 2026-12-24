@@ -4,8 +4,8 @@ Every case enters through ``POST /decision-events`` and moves on through the sta
 test writes a draft or a decision state into a store. Stores are only read, to count effects.
 The registry, member lookup, evidence and source authority are the synthetic adapters: a test
 changes what the *source* answers, never the platform record of it.
-Product gaps found while writing these cases are not asserted as correct here. They are
-listed with a runnable reproduction in ux5-subflow-behavior.md.
+The gaps first found here are recorded in ux5-subflow-behavior.md. What closed them, and what is
+still open, is in ux5-decision.md.
 """
 from __future__ import annotations
 

@@ -332,9 +332,13 @@ def test_a_withdrawn_source_stops_drafting_signing_and_publication(platform, mon
     drafted = upload(client, path, opened, "來源有效時的草稿")
     assert drafted.status_code == 201, drafted.text
 
+    current = workspace(client, path)
+    assert current.json()["allowed_upload"]
     notify(world, event, "withdrawn")
+    assert not workspace(client, path).json()["allowed_upload"]
     reports = len(world.modules["M07"].repository.snapshot().versions)
-    assert not upload(client, path, workspace(client, path), "撤銷後補寫的草稿").is_success
+    late = upload(client, path, current, "撤銷後補寫的草稿", base=drafted.json()["versions"][0]["id"])
+    assert late.status_code in {404, 409}, late.text
     assert len(world.modules["M07"].repository.snapshot().versions) == reports
     with pytest.raises(AssertionError):
         publish_decision(client, world, assigned.json(), SERVICE_CODE)

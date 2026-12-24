@@ -54,15 +54,14 @@ class DecisionResearchPort:
 
     def get_case_for_review(self, tenant_id: str, review_case_id: str, *, member_access=None) -> dict | None:
         case = self._case(tenant_id, review_case_id)
-        if case is None:
-            return None
+        if case is None or case.state != "handed_off":
+            return None  # Closed work leaves research. Its history stays on the decision case.
         now = self._inbox._clock()
         if case.source.kind == "member":
             if not member_access:
                 raise PlatformError(404, "RESEARCH_SOURCE_NOT_FOUND", "會員研究需要專屬授權。")
             actor, assignee = member_access
-            if (case.state != "handed_off" or case.conflict_pending
-                    or not assignee or case.assigned_analyst_id != assignee):
+            if case.conflict_pending or not assignee or case.assigned_analyst_id != assignee:
                 return None
             self._inbox.intake.authorize_research(case.source, case.event, now, actor, assignee, decision_case_id=case.id)
         elif member_access:
