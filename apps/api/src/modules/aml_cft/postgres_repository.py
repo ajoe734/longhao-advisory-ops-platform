@@ -483,6 +483,7 @@ class _Unit:
             SELECT s.*, k.application_id FROM aml.screening s JOIN kyc.submission k
               ON (s.tenant_id,s.submission_id,s.customer_id)=(k.tenant_id,k.id,k.customer_id)
               WHERE s.tenant_id=%s
+              ORDER BY s.created_at, s.id
         """):
             sid = row["id"]
             context = contexts.get(sid)
