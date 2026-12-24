@@ -168,9 +168,17 @@ def test_revisions_saved_before_the_new_fields_still_load_and_keep_their_bytes()
                       frozenset(), frozenset(), frozenset({"RESEARCH_ACCESS"}))
     workspace = Workspace(runs=[Run(1, evaluate(Inputs(True, profile, listings, offers), now), now)])
     old = _encode(key, workspace)
-    assert not any(name.encode() in old for names in _ADDED.values() for name in names)
+    # Drop what the new code adds, which gives the exact bytes the earlier code wrote.
+    raw = json.loads(old)
+    del raw["tuple"][1]["Workspace"]["runs"][0]["Run"]["decision"]["Decision"]["profile"]
+    old = json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode()
+    assert not any(f'"{name}"'.encode() in old for names in _ADDED.values() for name in names)
     restored = _unpack(json.loads(old))
     assert restored == (key, workspace) and _encode(*restored) == old
+    assert restored[1].runs[0].decision.profile is None
+    # A new revision keeps the exact Profile. Equality ignores it, so compare it directly.
+    restored = _unpack(json.loads(_encode(key, workspace)))
+    assert restored[1].runs[0].decision.profile == profile
 
     workspace.judgements.append(Judgement(1, "explain", "合成理由", CUSTOMER, now))
     raw = _encode(key, workspace)

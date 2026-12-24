@@ -4,7 +4,7 @@ import { instantMicros } from "../analytics/AnalyticsTime";
 import {
   ClarificationCase, correctionText, judgementText, timeText, useClarification, type JudgementDraft,
 } from "./ClarificationCase";
-import { CustomerProfileFacts, factsBehind } from "./CustomerProfileFacts";
+import { CustomerProfileFacts, RequirementFacts } from "./CustomerProfileFacts";
 import type { Judgement } from "./judgements";
 import type { MatchingState, MatchingView } from "./MatchingScreen";
 
@@ -195,20 +195,19 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
               <div>上架版 {row.listing_version ?? "尚未取得"} · 說明版 {row.description_version?.trim() || "尚未取得"}</div>
               {row.offer && <div>方案版 {row.offer.offer_version?.trim() || "尚未取得"}</div>}</th>
             <td>{marketRisk(row)}<div>{timestamp(row.risk_as_of)}</div></td>
-            <td>{factsBehind(row, view.customer_profile).map(([name, requirement, answer]) => <div key={name}>
-              {name}：要求 {requirement}／客戶 {answer}</div>)}</td>
+            <td><RequirementFacts row={row} state={record} /></td>
             <td>{resultLabel(view, row, true)}</td>
           </tr>)}</tbody>
         </table>}
         <h3>客戶答案與核定限制</h3>
-        <CustomerProfileFacts profile={view.customer_profile} />
+        <CustomerProfileFacts state={record} />
         <h3>釐清與既有服務</h3>
         <dl>
           <div><dt>釐清登記</dt><dd>{view.clarification_requested ? "已登記釐清" : "未登記釐清"}</dd></div>
           <div><dt>網站更正案與最後回覆</dt><dd>{correctionText(record)}</dd></div>
           <div><dt>專業判斷結論</dt><dd>{judgementText(record)}</dd></div>
           <div><dt>契約與既有服務影響</dt><dd>請關閉抽屜，在「重評對契約與既有服務的影響」查詢並提出處理建議。</dd></div>
-          <div><dt>對客處理說明</dt><dd>核定模板待核定（TBD），目前不會自動通知客戶。{view.state === "no_match"
+          <div><dt>對客處理說明</dt><dd>核定模板待核定（TBD），目前不會自動通知客戶。{!readOnly && view.state === "no_match"
             && "可說明目前無可提供的合適組合。"}請勿提供規則代碼、內部判斷或 AML 資訊。</dd></div>
           <div><dt>重新評估條件</dt><dd>客戶資料、模型目錄或核定規則有新版。重新評估週期待核定。</dd></div>
         </dl>

@@ -315,6 +315,13 @@ class MatchingService:
             "stale": current is not None and current.decision != live,
             "profile_updated_at": self._time(run and run.decision.profile and run.decision.profile.updated_at),
             "profile_valid_until": self._time(run and run.decision.profile_valid_until),
+            "customer_profile": self._customer_profile(run and run.decision.profile),
+            # Kept with each listing as evaluated, so a historical run shows what the model required then.
+            "requirements": [
+                {"portfolio_ref": row.listing.portfolio_ref, "min_horizon_months": row.listing.min_horizon_months,
+                 "liquidity_needs": None if row.listing.liquidity_needs is None else sorted(row.listing.liquidity_needs)}
+                for row in (run.decision.candidates if run else ())
+            ],
             "progress": self._progress(workspace, run, live, corrections) if run and latest else None,
             "website_corrections": None if corrections is None else [
                 {"id": row.reference, "status": row.status, "requested_fields": list(row.requested_fields),
@@ -653,8 +660,7 @@ class MatchingService:
             "candidates": [],
         }
         if not member:
-            result.update(assessment_ref=None, profile_version=None, customer_profile=None, cohort=None, stale=False,
-                          clarification_requested=False, history=[])
+            result.update(assessment_ref=None, profile_version=None, cohort=None, stale=False, clarification_requested=False, history=[])
         return result
 
     def _view(self, workspace, live, *, member, run_version=None):
@@ -680,12 +686,11 @@ class MatchingService:
             "state": safe_state if member or run is current else decision.state,
             "reason": reason if member or run is current else decision.reason,
             "declined": workspace.declined, "handoff_id": workspace.pending_handoff if not stale else None,
-            "candidates": [row.to_api(staff=not member) for row in rows],
+            "candidates": [row.to_api() for row in rows],
         }
         if not member:
             result.update(
                 assessment_ref=decision.assessment_ref, profile_version=decision.profile_version,
-                customer_profile=self._customer_profile(decision.profile),
                 cohort=run.cohort, stale=stale, clarification_requested=any(item[0] == run.version for item in workspace.clarifications),
                 history=[
                     {"evaluation_version": old.version, "evaluated_at": wire_time(old.evaluated_at),

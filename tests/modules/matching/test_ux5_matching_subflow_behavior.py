@@ -670,9 +670,10 @@ def test_b_n01_the_reviewer_sees_the_answer_next_to_the_requirement_it_failed(de
     desk.world.tick()
     first = desk.staff()
     assert rows(first) == {"model-a": ("excluded", "horizon_too_short")}
-    requirement = {name: first["candidates"][0][name] for name in ("min_horizon_months", "liquidity_needs")}
-    assert requirement == {"min_horizon_months": 12, "liquidity_needs": ["low", "medium"]}
-    answers = first["customer_profile"]
+    before = desk.case()
+    assert before["requirements"] == [
+        {"portfolio_ref": "model-a", "min_horizon_months": 12, "liquidity_needs": ["low", "medium"]}]
+    answers = before["customer_profile"]
     assert {name: answers[name] for name in answers if name != "assessed_at"} == {
         "risk_tolerance": "medium", "horizon_months": 3, "liquidity_need": "high", "preferred_risk": "low",
         "allowed_risks": ["low", "moderate"], "restricted_markets": ["US"], "denied_services": None}
@@ -682,11 +683,11 @@ def test_b_n01_the_reviewer_sees_the_answer_next_to_the_requirement_it_failed(de
     desk.assess([RESEARCH], answers=horizon("24", "low"))
     desk.facts(markets=())
     desk.world.tick()
-    current = desk.staff()
-    assert (current["customer_profile"]["horizon_months"], current["candidates"][0]["min_horizon_months"]) == (24, 6)
+    current = desk.case()
+    assert (current["customer_profile"]["horizon_months"], current["requirements"][0]["min_horizon_months"]) == (24, 6)
     assert current["customer_profile"]["preferred_risk"] is None and current["customer_profile"]["restricted_markets"] == []
-    old = desk.staff(first["evaluation_version"])
-    assert old["customer_profile"] == answers and old["candidates"] == first["candidates"]
+    old = desk.case(first["evaluation_version"])
+    assert old["customer_profile"] == answers and old["requirements"] == before["requirements"]
     # Neither the member's list nor the sales view carries the answers or the requirement.
     for body in (desk.member(), desk.read(f"/api/v1/customers/{desk.customer}/available-services", "sales")):
         assert not any(word in str(body) for word in ("horizon", "liquidity", "tolerance", "customer_profile"))
@@ -977,7 +978,7 @@ def test_c_n01_a_denial_for_another_service_leaves_the_running_one_active(desk):
     assert desk.services() == running
     desk.recheck()
     assert desk.services() == running
-    assert desk.staff()["customer_profile"]["denied_services"] == [HIGH_RISK]
+    assert desk.case()["customer_profile"]["denied_services"] == [HIGH_RISK]
 
 
 @pytest.mark.parametrize("services", [[RESEARCH], [RESEARCH, HIGH_RISK]])
@@ -985,7 +986,7 @@ def test_c_n01_a_denial_that_no_rule_ties_to_a_service_stops_every_service_it_co
     """The assessment has one decision and the rule explains none of it, so it counts for all its services."""
     desk.deny(*services)
     assert set(desk.services().values()) == {"suspended"}
-    assert desk.staff()["customer_profile"]["denied_services"] is None
+    assert desk.case()["customer_profile"]["denied_services"] is None
 
 
 @product_gap("G16", "適合度恢復後，原服務沒有恢復途徑")

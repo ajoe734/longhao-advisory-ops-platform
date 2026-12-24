@@ -6,7 +6,7 @@
 
 **後續更新：G6 已由 [UX5-MATCH-DEV-20](ux5-recorded-gap-fix.md) 修正，G10 已由 [UX5-MATCH-DEV-21](ux5-reevaluation-gap-fix.md) 修正，兩者的測試都改為一般通過案例。當時剩餘 16 項。除另行標示 DEV-20 或 DEV-21 者外，本檔內容是 DEV-19 交審時的紀錄。**
 
-**母卡更新：[UX5-MATCH](ux5-match-acceptance.md) 再補上 14 項，只剩 G16 與 G17。目前狀態以該檔為準，下方缺口表保留當時的重現結果。**
+**母卡更新：[UX5-MATCH](ux5-match-acceptance.md) 再補上 14 項，G16 與 G17 仍缺，G13 至 G15 另有正式來源的限制。目前狀態以該檔為準，下方缺口表保留當時的重現結果。**
 
 本卡只新增本檔與 [test_ux5_matching_subflow_behavior.py](test_ux5_matching_subflow_behavior.py)，沒有修改產品程式。
 

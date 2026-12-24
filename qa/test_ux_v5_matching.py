@@ -15,6 +15,9 @@ from qa.test_ux_v4_matching import (
 )
 
 
+WORK = "/api/v1/portfolio-matching/work-items"
+
+
 def judge(client, path, view, body, *, persona=REVIEWER, prefix="", key=None):
     return client.post(path + "/clarification", json=body, headers=auth(persona, prefix) | {
         "If-Match": view.headers["ETag"], "Idempotency-Key": key or str(uuid4())})
@@ -44,7 +47,8 @@ def evaluated(scenario):
 def test_every_new_response_follows_the_published_contract(evaluated, schema):
     client, world, customer, path, first, second = evaluated
     case = client.get(path + "/clarification", headers=auth(REVIEWER))
-    validated(case, schema, "PortfolioMatchingClarification")
+    record = validated(case, schema, "PortfolioMatchingClarification")
+    assert record["customer_profile"]["risk_tolerance"] and len(record["requirements"]) == 2
     assert case.headers["ETag"] == second.headers["ETag"] and case.headers["Cache-Control"] == "no-store"
     versions = {"previous_version": first.json()["evaluation_version"], "current_version": second.json()["evaluation_version"]}
     impact = client.get(path + "/contract-impact", headers=auth(REVIEWER), params=versions)
@@ -87,6 +91,13 @@ def test_the_published_request_and_the_route_refuse_the_same_bodies(evaluated, s
 
 def test_another_tenant_and_a_withdrawn_approval_read_and_write_nothing(evaluated, authority):
     client, world, customer, path, first, second = evaluated
+    asked = judge(client, path, second, {"action": "request_correction", "reason": "合成更正理由"})
+    item, = client.get(WORK, headers=auth("cms-operator")).json()["items"]
+    assert (item["kind"], item["customer_id"], item["reason"]) == ("correction", customer["customer_id"], "合成更正理由")
+    for persona in ("sales", "kyc-reviewer", "member-a"):
+        assert client.get(WORK, headers=auth(persona)).status_code == 403
+    second = client.get(path, headers=auth(REVIEWER))
+    assert second.headers["ETag"] == asked.headers["ETag"]
     services = f"/api/v1/customers/{customer['customer_id']}/available-services"
     body = {"action": "confirm_no_match", "reason": "合成確認"}
     first_try = judge(client, path, second, body, key="confirm-once")
@@ -99,14 +110,17 @@ def test_another_tenant_and_a_withdrawn_approval_read_and_write_nothing(evaluate
             client.get(path + "/clarification", headers=auth(REVIEWER, prefix)),
             judge(client, path, second, body, prefix=prefix, key="confirm-once"),
             client.get(services, headers=auth("sales", prefix)),
+            client.get(WORK, headers=auth("cms-operator", prefix)),
         ]
 
     approval = authority.rows[MODEL_SIGNAL_SUBSCRIPTION]
     authority.rows[MODEL_SIGNAL_SUBSCRIPTION] = replace(approval, tenant_id=OTHER_TENANT)
-    assert [row.status_code for row in attempts("qa-other-tenant ")] == [404] * 3
-    assert [row.json()["code"] for row in attempts()] == ["COMPANY_CAPABILITY_NOT_APPROVED"] * 3
+    *refused, work = attempts("qa-other-tenant ")
+    assert [row.status_code for row in refused] == [404] * 3
+    assert work.status_code == 200 and work.json() == {"tenant_id": str(OTHER_TENANT), "items": []}
+    assert [row.json()["code"] for row in attempts()] == ["COMPANY_CAPABILITY_NOT_APPROVED"] * 4
     authority.rows[MODEL_SIGNAL_SUBSCRIPTION] = approval
-    assert [row.status_code for row in attempts("qa-disabled ")] == [403] * 3
+    assert [row.status_code for row in attempts("qa-disabled ")] == [403] * 4
     assert world.modules["M03"].repository.snapshot().matching_workspaces == before
     replay = judge(client, path, second, body, key="confirm-once")
     assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == first_try.json()

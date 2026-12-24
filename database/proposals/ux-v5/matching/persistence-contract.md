@@ -41,7 +41,7 @@ runtime.m03_host = M03Host(
 | automation_runs、automation_reviews、suitability_overrides | OCR 建議、覆核及例外決策證據 |
 | matching_workspaces | 依租戶與客戶保存完整 Run/Decision、來源摘要及期限、候選及方案、釐清、活動、會員選擇、開放與關閉交接、原操作與回應 |
 
-**UX5-MATCH 新增的欄位。** `Workspace.judgements`、`Decision.profile_updated_at`、`Listing.min_horizon_months`、`Listing.liquidity_needs`，以及 `SuitabilityAssessment` 的投資期限、流動需求與偏好風險。欄位為預設值時不寫入，舊修訂因此可照常讀取，重新編碼後的位元組也相同，不需要 migration 或回填。寫入新欄位後，舊版程式會拒絕讀取該筆修訂。需要回復時請採前向修補，不要退回舊程式。
+**UX5-MATCH 新增的欄位。** `Workspace.judgements`、`Decision.profile`（該次評估使用的完整 Profile）、`Listing.min_horizon_months`、`Listing.liquidity_needs`，以及 `SuitabilityAssessment` 的投資期限、流動需求、偏好風險、風險承受與逐項服務結論。欄位為預設值時不寫入，舊修訂因此可照常讀取，重新編碼後的位元組也相同，不需要 migration 或回填。寫入新欄位後，舊版程式會拒絕讀取該筆修訂。需要回復時請採前向修補，不要退回舊程式。
 
 保護介面 `seal(tenant, purpose, plaintext) -> (key_ref, ciphertext)` 及 `unseal(tenant, purpose, key_ref, ciphertext) -> plaintext` 必須由宿主以已驗證加密實作，綁定 tenant 與 `m03:v1:{collection}:{key_digest}:{revision}`。保護動作不另存業務事實。測試只模擬介面與用途核對，沒有驗證 KMS。禁止將 DSN、原答、收據或解封內容寫入日誌。
 

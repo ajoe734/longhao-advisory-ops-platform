@@ -19,14 +19,9 @@ class Candidate:
     reason: str
     offer: Offer | None = None
 
-    def to_api(self, *, staff=False):
+    def to_api(self):
         listing = self.listing
-        # Kept with the listing as evaluated, so a historical run shows what the model required then.
-        requirements = {
-            "min_horizon_months": listing.min_horizon_months,
-            "liquidity_needs": None if listing.liquidity_needs is None else sorted(listing.liquidity_needs),
-        } if staff else {}
-        return requirements | {
+        return {
             "portfolio_ref": listing.portfolio_ref, "listing_version": listing.listing_version,
             "name": listing.name, "market": listing.market, "risk_level": listing.risk_level,
             "risk_as_of": listing.risk_as_of.isoformat().replace("+00:00", "Z"),

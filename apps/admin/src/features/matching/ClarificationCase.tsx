@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { instantMicros } from "../analytics/AnalyticsTime";
 import { timestamp } from "./ClarificationDrawer";
-import { denied, isRecord, positiveInteger, reference, strings } from "./MatchingScreen";
+import { denied, isRecord, nullableString, positiveInteger, reference, strings } from "./MatchingScreen";
 import { handlingLabels, judgementLabels, type Handling, type Judgement, type JudgementAction } from "./judgements";
 
 const submitLabels: Record<Exclude<JudgementAction, "propose_service_handling">, string> = {
@@ -34,9 +34,16 @@ interface SavedJudgement {
   evaluation_version: number; action: JudgementAction; reason: string; recorded_at: string;
   contract_id: string | null; handling: Handling | null;
 }
+// The customer's own answers next to the approved limits, as one evaluation used them.
+export interface CustomerProfile {
+  assessed_at: string | null; risk_tolerance: string | null; horizon_months: number | null; liquidity_need: string | null;
+  preferred_risk: string | null; allowed_risks: string[]; restricted_markets: string[]; denied_services: string[] | null;
+}
+export interface Requirement { portfolio_ref: string; min_horizon_months: number | null; liquidity_needs: string[] | null }
 export interface Clarification {
   version: number; evaluation_version: number | null; stale: boolean;
   profile_updated_at: string | null; profile_valid_until: string | null;
+  customer_profile: CustomerProfile | null; requirements: Requirement[];
   progress: keyof typeof progressLabels | null; website_corrections: Correction[] | null;
   judgements: SavedJudgement[]; allowed_actions: JudgementAction[];
 }
@@ -47,10 +54,21 @@ const known = (labels: object, value: unknown) => typeof value === "string" && O
 const instant = (value: unknown) => typeof value === "string" && instantMicros(value) !== null;
 const optional = (valid: (value: unknown) => boolean, value: unknown) => value === null || valid(value);
 
+const months = (value: unknown) => value === 0 || positiveInteger(value);
+
+function validProfile(row: unknown) {
+  return isRecord(row) && optional(instant, row.assessed_at) && optional(months, row.horizon_months)
+    && [row.risk_tolerance, row.liquidity_need, row.preferred_risk].every(nullableString)
+    && strings(row.allowed_risks) && strings(row.restricted_markets) && optional(strings, row.denied_services);
+}
+
 export function validClarification(data: unknown, subject: string): data is Clarification {
   return isRecord(data) && data.customer_id === subject && positiveInteger(data.version)
     && optional(positiveInteger, data.evaluation_version) && typeof data.stale === "boolean"
     && optional(instant, data.profile_updated_at) && optional(instant, data.profile_valid_until)
+    && optional(validProfile, data.customer_profile)
+    && Array.isArray(data.requirements) && data.requirements.every(row => isRecord(row) && typeof row.portfolio_ref === "string"
+      && optional(months, row.min_horizon_months) && optional(strings, row.liquidity_needs))
     && optional(value => known(progressLabels, value), data.progress)
     && (data.website_corrections === null || Array.isArray(data.website_corrections) && data.website_corrections.every(row =>
       isRecord(row) && typeof row.id === "string" && typeof row.status === "string" && strings(row.requested_fields)
@@ -62,7 +80,7 @@ export function validClarification(data: unknown, subject: string): data is Clar
     && Array.isArray(data.allowed_actions) && data.allowed_actions.every(value => known(judgementLabels, value));
 }
 
-// Read once per opened drawer. The evaluation itself never depends on this result.
+// Read once per evaluation on the page and once per opened drawer. The evaluation itself never depends on this result.
 export function useClarification({ open, fetcher, endpoint, subject, run, onDenied }: {
   open: boolean; fetcher: typeof fetch; endpoint: string; subject: string; run: number | null;
   onDenied: (reference: string) => void;

@@ -20,7 +20,7 @@ const path = id => `/api/v1/customers/${id}/portfolio-matching`;
 const view = {
   version: 4, evaluation_version: 2, evaluated_at: "2026-12-12T02:20:00Z",
   state: "needs_review", reason: "profile_incomplete", stale: false, clarification_requested: false,
-  rule_version: "rule-1", profile_version: "profile-1", customer_profile: null, assessment_ref: customer,
+  rule_version: "rule-1", profile_version: "profile-1", assessment_ref: customer,
   cohort: null, declined: false, handoff_id: null, candidates: [], history: [],
 };
 const run = { evaluated_at: view.evaluated_at, evaluation_version: 1, rule_version: "history-1", state: "no_match" };
@@ -44,6 +44,8 @@ async function mount(t, respond) {
     actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
   const requests = [];
   window.fetch = async (url, init) => {
+    // The page's own read of answers and requirements is covered by ux5-clarification-case.test.mjs.
+    if (url.includes("/clarification") && !init.method && !window.document.querySelector("dialog[open]")) return new Promise(() => {});
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       actor, { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
@@ -70,7 +72,7 @@ async function mount(t, respond) {
 }
 
 const candidate = {
-  portfolio_ref: "synthetic", listing_version: 1, min_horizon_months: null, liquidity_needs: null, name: "合成模型", market: "", risk_level: "future",
+  portfolio_ref: "synthetic", listing_version: 1, name: "合成模型", market: "", risk_level: "future",
   risk_as_of: view.evaluated_at, description_version: "", description: "",
   state: "eligible", reason: "", offer: null,
 };
@@ -85,10 +87,6 @@ for (const [name, patch] of [
   ["invalid history version", { history: [{ ...run, evaluation_version: "1" }] }],
   ["invalid history state", { history: [{ ...run, state: "excluded" }] }],
   ["invalid profile version", { profile_version: {} }],
-  ["missing customer profile", { customer_profile: undefined }],
-  ["incomplete customer profile", { customer_profile: { horizon_months: 3 } }],
-  ["invalid model horizon", { candidates: [{ ...candidate, min_horizon_months: "12" }] }],
-  ["invalid model liquidity", { candidates: [{ ...candidate, liquidity_needs: "low" }] }],
 ]) {
   test(name + " fails safely and retries only the customer GET", async t => {
     let current = { ...valid, ...patch };

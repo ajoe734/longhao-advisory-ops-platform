@@ -33,7 +33,7 @@ HTTP 200，原樣回傳 `MatchingService.contract_impact` 的結果，路由不�
 | `ended_contracts` | `{items, count}`。每列為 `id`、`version`、`status`、`portfolio_refs` |
 | `upgrade_requests` | `{items, count}`。每列為 `id`、`version`、`preceding_contract_id`、`portfolios` |
 
-契約與升級中的 `portfolios` 每列為 `portfolio_ref`、`previous`、`current`、`affected`、`follow_up`，新舊兩側只有 `conclusion` 與 `reason`。`conclusion` 為 `supported`、`not_supported` 或 `undetermined`。`follow_up` 為 null、`contract_adjustment_review`、`upgrade_not_supported`、`own_terms_review` 或 `awaiting_data`。各值的判定規則見 DEV-16 文件。
+契約與升級中的 `portfolios` 每列為 `portfolio_ref`、`previous`、`current`、`affected`、`follow_up`，新舊兩側只有 `conclusion` 與 `reason`。`conclusion` 為 `supported`、`not_supported` 或 `undetermined`。`follow_up` 為 null、`contract_adjustment_review`、`upgrade_not_supported`、`own_terms_review` 或 `awaiting_data`。各值的判定規則見 DEV-16 文件。適合度不合適但規則只否決其他服務時，原契約為 `undetermined / service_not_denied`，後續為 `own_terms_review`。
 
 **使用端必須先看 `status`。** `unknown` 時五個清單都是 null，評估對照 `portfolios` 仍然有效。畫面應顯示未知，不得把 null 當成零件或「無影響」。只有 `known` 且 `count` 為 0 才代表沒有受影響契約。
 

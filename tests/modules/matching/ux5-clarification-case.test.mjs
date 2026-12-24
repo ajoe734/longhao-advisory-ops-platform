@@ -19,14 +19,14 @@ const customer = "00000000-0000-0000-0000-00000000000a";
 const other = "00000000-0000-0000-0000-00000000000b";
 const path = id => `/api/v1/customers/${id}/portfolio-matching`;
 const candidate = {
-  portfolio_ref: "synthetic-a", listing_version: 17, min_horizon_months: null, liquidity_needs: null, name: "合成模型甲", market: "TW", risk_level: "high",
+  portfolio_ref: "synthetic-a", listing_version: 17, name: "合成模型甲", market: "TW", risk_level: "high",
   risk_as_of: "2026-11-29T04:32:00Z", description_version: "desc-9", description: "合成說明",
   state: "needs_review", reason: "risk_snapshot_unavailable", offer: null,
 };
 const view = {
   version: 11, evaluation_version: 4, evaluated_at: "2026-12-12T02:20:00Z",
   state: "needs_review", reason: "clarification_required", stale: false, clarification_requested: false,
-  rule_version: "rule-8", profile_version: "profile-6", customer_profile: null, assessment_ref: "00000000-0000-0000-0000-00000000001a",
+  rule_version: "rule-8", profile_version: "profile-6", assessment_ref: "00000000-0000-0000-0000-00000000001a",
   cohort: null, declined: false, handoff_id: null, history: [],
   candidates: [candidate, { ...candidate, portfolio_ref: "synthetic-b", listing_version: 23, name: "合成模型乙",
     risk_as_of: "2026-12-10T03:18:00Z", state: "excluded", reason: "market_restricted" }],
@@ -39,6 +39,8 @@ const noMatch = { ...view, state: "no_match", reason: "no_eligible_listing",
 const record = {
   customer_id: customer, version: 11, evaluation_version: 4, stale: false,
   profile_updated_at: "2026-12-10T02:20:00Z", profile_valid_until: "2027-06-10T02:20:00Z",
+  customer_profile: null, requirements: ["synthetic-a", "synthetic-b"].map(portfolio_ref =>
+    ({ portfolio_ref, min_horizon_months: null, liquidity_needs: null })),
   progress: "clarifiable", website_corrections: [], judgements: [],
   allowed_actions: ["confirm_no_match", "explain", "propose_rule_review", "propose_service_handling",
     "report_source_failure", "request_correction"],
@@ -127,7 +129,8 @@ test("the drawer shows when the Profile changed, how long it is valid and what w
   assert.match(shown["網站更正案與最後回覆"], new RegExp(`${contract}.*risk_tolerance.*客戶尚未回覆`));
   assert.match(shown["專業判斷結論"], /第 4 次評估 · 可解釋.*合成說明內容/);
   assert.match(drawer.textContent, /等待客戶 · 等待客戶在網站更正。客戶回覆後會回到本案/);
-  assert.deepEqual(ui.requests.map(row => row.url), [path(customer), path(customer) + "/clarification"]);
+  // Once for the page and once, afresh, for the opened drawer.
+  assert.deepEqual(ui.requests.map(row => row.url), ["", "/clarification", "/clarification"].map(end => path(customer) + end));
 });
 
 for (const [progress, shown, silent] of [
@@ -153,36 +156,57 @@ test("the page and the drawer put the customer's answer next to the requirement,
   const profile = { assessed_at: "2026-12-10T02:20:00Z", risk_tolerance: "medium", horizon_months: 3, liquidity_need: null,
     preferred_risk: "low", allowed_risks: ["low", "moderate"], restricted_markets: ["US"], denied_services: null };
   const run = version => ({ evaluation_version: version, state: "no_match", rule_version: "rule-8", evaluated_at: view.evaluated_at });
-  const now = { ...noMatch, history: [run(4), run(3)], customer_profile: { ...profile, horizon_months: 8 }, candidates: [
-    { ...candidate, state: "excluded", reason: "horizon_too_short", min_horizon_months: 9, liquidity_needs: ["low", "medium"] }] };
-  const old = { ...now, ...run(3), customer_profile: profile, candidates: [{ ...now.candidates[0], min_horizon_months: 12 }] };
-  const ui = await mount(t, ({ url }) => Response.json(url.includes("/clarification")
-    ? { ...record, evaluation_version: url.endsWith("=3") ? 3 : 4 } : url.endsWith("=3") ? old : now));
-  const page = () => facts(ui.panel());
-  assert.equal(page()["客戶答案・投資期限"], "8 個月");
-  assert.equal(page()["客戶答案・風險承受"], "中");
-  assert.equal(page()["客戶答案・流動需求"], "尚未回答", "a missing answer has no default");
-  assert.match(page()["客戶答案・偏好風險"], /低。只用來排序已合資格的組合/);
-  assert.equal(page()["核定可承受風險"], "低、中");
-  assert.match(page()["市場及產品限制"], /US。硬性限制不受偏好影響/);
-  assert.match(ui.panel().querySelector("tbody").textContent, /期限 至少 9 個月流動需求 低、中/);
+  const now = { ...noMatch, history: [run(4), run(3)],
+    candidates: [{ ...candidate, state: "excluded", reason: "horizon_too_short" }] };
+  const needs = months => [{ portfolio_ref: "synthetic-a", min_horizon_months: months, liquidity_needs: ["low", "medium"] }];
+  const ui = await mount(t, ({ url }) => {
+    const old = url.endsWith("=3");
+    if (!url.includes("/clarification")) return Response.json(old ? { ...now, ...run(3) } : now);
+    return Response.json({ ...record, evaluation_version: old ? 3 : 4, requirements: needs(old ? 12 : 9),
+      customer_profile: { ...profile, horizon_months: old ? 3 : 8 } });
+  });
+  const section = () => ui.panel().querySelector('[aria-labelledby="evaluation-facts-title"]');
+  await until(() => section().querySelector("dl"));
+  assert.equal(facts(section())["客戶答案・投資期限"], "8 個月");
+  assert.equal(facts(section())["客戶答案・風險承受"], "中");
+  assert.equal(facts(section())["客戶答案・流動需求"], "尚未回答", "a missing answer has no default");
+  assert.match(facts(section())["客戶答案・偏好風險"], /低。只用來排序已合資格的組合/);
+  assert.equal(facts(section())["核定可承受風險"], "低、中");
+  assert.match(facts(section())["市場限制"], /US。硬性限制不受偏好影響/);
+  const paired = /投資期限：要求 至少 9 個月／客戶 8 個月流動需求：要求 低、中／客戶 尚未回答/;
+  assert.match(section().querySelector("li").textContent, paired);
   const drawer = await ui.open();
-  assert.match(drawer.querySelector("tbody").textContent, /投資期限：要求 至少 9 個月／客戶 8 個月流動需求：要求 低、中／客戶 尚未回答/);
+  await until(() => paired.test(drawer.querySelector("tbody").textContent));
   assert.match(facts(drawer)["對客處理說明"], /核定模板待核定（TBD）.*可說明目前無可提供的合適組合.*請勿提供規則代碼/);
   button(drawer, "關閉").click();
   await until(() => !ui.dialog());
 
   button(ui.panel(), /^第 3 次/).click();
-  await until(() => ui.panel().textContent.includes("歷史評估 · 唯讀"));
-  assert.equal(page()["客戶答案・投資期限"], "3 個月");
-  assert.match((await ui.open()).querySelector("tbody").textContent, /要求 至少 12 個月／客戶 3 個月/);
+  const original = /投資期限：要求 至少 12 個月／客戶 3 個月/;
+  await until(() => original.test(section()?.textContent));
+  const old = await ui.open();
+  await until(() => original.test(old.querySelector("tbody").textContent));
 });
 
-test("a run saved without the answers says so instead of guessing", async t => {
-  const ui = await mount(t, ({ url }) => Response.json(url.includes("/clarification") ? record : { ...noMatch, candidates: [
-    { ...candidate, state: "excluded", reason: "horizon_too_short", min_horizon_months: 12 }] }));
-  assert.match(ui.panel().textContent, /該次評估未保存客戶答案，不能推定風險或期限/);
-  assert.match((await ui.open()).querySelector("tbody").textContent, /要求 至少 12 個月／客戶 該次評估未保存/);
+test("a run saved without the answers says so, and a newer or failed record is never shown as this run", async t => {
+  let answer = { ...record, requirements: [{ portfolio_ref: "synthetic-a", min_horizon_months: 12, liquidity_needs: null }] };
+  const ui = await mount(t, ({ url }) => url.includes("/clarification") && !answer ? new Response(null, { status: 503 })
+    : Response.json(url.includes("/clarification") ? answer : noMatch));
+  const shown = text => until(() => text.test(ui.panel().textContent));
+  await shown(/該次評估未保存客戶答案，不能推定風險或期限/);
+  assert.match(ui.panel().textContent, /要求 至少 12 個月／客戶 該次評估未保存/);
+  answer = { ...answer, evaluation_version: 5 };
+  button(ui.panel(), "重新整理").click();
+  await shown(/匹配資料已更新，請重新整理後再核對/);
+  assert.doesNotMatch(ui.panel().textContent, /至少 12 個月/);
+  answer = null;
+  button(ui.panel(), "重新整理").click();
+  await shown(/暫時無法取得客戶答案與模型要求.*503/);
+  assert.match(ui.panel().textContent, /profile-6.*合成模型甲/);
+  answer = { ...record, customer_profile: { horizon_months: 3 } };
+  button(ui.panel(), "重新載入").click();
+  await until(() => ui.requests.length === 7);
+  await shown(/暫時無法取得客戶答案與模型要求/);
 });
 
 test("a rule conflict offers a rule review and never a way to pass one customer", async t => {

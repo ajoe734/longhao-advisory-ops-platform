@@ -20,7 +20,7 @@ const path = id => `/api/v1/customers/${id}/portfolio-matching`;
 const view = {
   version: 4, evaluation_version: 2, evaluated_at: "2026-12-12T02:20:00Z",
   state: "needs_review", reason: "profile_incomplete", stale: false, clarification_requested: false,
-  rule_version: "rule-1", profile_version: "profile-1", customer_profile: null, assessment_ref: customer,
+  rule_version: "rule-1", profile_version: "profile-1", assessment_ref: customer,
   cohort: "2026-12/rule-1", declined: false, handoff_id: null, candidates: [], history: [],
 };
 const problem = status => new Response(null, { status, headers: { "X-Correlation-Id": "request-" + status } });
@@ -43,6 +43,8 @@ async function mount(t, respond) {
     actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
   const requests = [];
   window.fetch = async (url, init) => {
+    // The page's own read of answers and requirements is covered by ux5-clarification-case.test.mjs.
+    if (url.includes("/clarification") && !init.method && !window.document.querySelector("dialog[open]")) return new Promise(() => {});
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       actor, { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },

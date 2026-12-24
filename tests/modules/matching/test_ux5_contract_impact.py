@@ -197,6 +197,25 @@ def test_denial_applies_to_every_contract_in_force(matching, state):
         assert row["portfolios"][0]["current"] == {"conclusion": "not_supported", "reason": "suitability_denied"}
 
 
+@pytest.mark.parametrize("services, denied, expected", [
+    (("RESEARCH_ACCESS",), {"leveraged_fx"}, ("undetermined", "service_not_denied", "own_terms_review")),
+    (("RESEARCH_ACCESS", " Leveraged_FX "), {"leveraged_fx"}, ("not_supported", "suitability_denied", "contract_adjustment_review")),
+    # Nothing ties the denial to a service, or nothing says what the contract covers. Neither may clear a contract.
+    (("RESEARCH_ACCESS",), None, ("not_supported", "suitability_denied", "contract_adjustment_review")),
+    ((), {"leveraged_fx"}, ("not_supported", "suitability_denied", "contract_adjustment_review")),
+])
+def test_a_denied_upgrade_service_leaves_the_original_contract_on_its_own_terms(matching, services, denied, expected):
+    matching.links.contracts = (replace(contract(CONTRACT_A, "model-a"), service_codes=services),)
+    matching.links.upgrades = (upgrade("model-b"),)
+    matching.sources.correct(state="not_suitable", denied_services=None if denied is None else frozenset(denied))
+    evaluate(matching.service)
+    data = impact(matching.service)
+    original = only_portfolio(data, "affected_contracts")
+    assert (original["current"]["conclusion"], original["current"]["reason"], original["follow_up"]) == expected
+    # The same denial still refuses the upgrade.
+    assert only_portfolio(data, "upgrade_requests")["follow_up"] == "upgrade_not_supported"
+
+
 def test_failed_upgrade_leaves_the_original_contract_on_its_own_conclusion(matching):
     matching.links.contracts = (contract(CONTRACT_A, "model-a"),)
     matching.links.upgrades = (upgrade("model-b"),)

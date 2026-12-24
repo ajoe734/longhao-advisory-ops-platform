@@ -3,8 +3,8 @@ import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
 import { ClarificationDrawer, historyLabel, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
-import { CustomerProfileFacts, requirementText } from "./CustomerProfileFacts";
 import { validClarification } from "./ClarificationCase";
+import { EvaluationFacts } from "./CustomerProfileFacts";
 import { ContractImpactPanel, type HandlingDraft } from "./ContractImpactPanel";
 import { handlingLabels, judgementLabels, type Judgement, type JudgementAction } from "./judgements";
 
@@ -28,8 +28,6 @@ interface Candidate {
   description: string;
   state: MatchingState;
   reason: string;
-  min_horizon_months: number | null;
-  liquidity_needs: string[] | null;
   offer: {
     offer_version: string;
     service_name: string;
@@ -40,18 +38,6 @@ interface Candidate {
   } | null;
 }
 
-// The customer's own answers next to the approved limits, as one evaluation used them.
-export interface CustomerProfile {
-  assessed_at: string | null;
-  risk_tolerance: string | null;
-  horizon_months: number | null;
-  liquidity_need: string | null;
-  preferred_risk: string | null;
-  allowed_risks: string[];
-  restricted_markets: string[];
-  denied_services: string[] | null;
-}
-
 export interface MatchingView {
   version: number;
   evaluation_version: number | null;
@@ -59,7 +45,6 @@ export interface MatchingView {
   rule_version: string | null;
   profile_version: string | null;
   assessment_ref: string | null;
-  customer_profile: CustomerProfile | null;
   cohort: string | null;
   state: MatchingState;
   reason: string;
@@ -212,7 +197,7 @@ export function strings(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(item => typeof item === "string");
 }
 
-function nullableString(value: unknown) {
+export function nullableString(value: unknown) {
   return value === null || typeof value === "string";
 }
 
@@ -239,17 +224,8 @@ function validCandidate(row: unknown): row is Candidate {
     && typeof row.name === "string" && typeof row.market === "string" && typeof row.risk_level === "string"
     && typeof row.risk_as_of === "string" && typeof row.description_version === "string"
     && typeof row.description === "string" && typeof row.reason === "string"
-    && (row.min_horizon_months === null || row.min_horizon_months === 0 || positiveInteger(row.min_horizon_months))
-    && (row.liquidity_needs === null || strings(row.liquidity_needs))
     && (row.state === "eligible" || row.state === "needs_review" || row.state === "excluded")
     && validOffer(row.offer);
-}
-
-function validProfile(row: unknown): row is CustomerProfile {
-  return isRecord(row) && [row.assessed_at, row.risk_tolerance, row.liquidity_need, row.preferred_risk].every(nullableString)
-    && (row.horizon_months === null || row.horizon_months === 0 || positiveInteger(row.horizon_months))
-    && strings(row.allowed_risks) && strings(row.restricted_markets)
-    && (row.denied_services === null || strings(row.denied_services));
 }
 
 function validView(data: unknown): data is MatchingView {
@@ -258,7 +234,6 @@ function validView(data: unknown): data is MatchingView {
     && nullableString(data.evaluated_at) && nullableString(data.rule_version) && typeof data.reason === "string"
     && typeof data.declined === "boolean" && nullableString(data.handoff_id)
     && nullableString(data.profile_version) && nullableString(data.assessment_ref) && nullableString(data.cohort)
-    && (data.customer_profile === null || validProfile(data.customer_profile))
     && typeof data.stale === "boolean" && typeof data.clarification_requested === "boolean"
     && Array.isArray(data.candidates) && data.candidates.every(validCandidate)
     && Array.isArray(data.history) && data.history.every(validRun);
@@ -511,10 +486,9 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
       {(view.stale || requestedRun !== null) && <p>此結果不可供新申辦，請先核對目前評估。</p>}
       {view.evaluation_version !== null && <p>Profile 版本 {view.profile_version ?? "尚未取得"} · 評估 {view.evaluation_version}</p>}
       {view.clarification_requested && <p role="status">已登記釐清。</p>}
-      {view.evaluation_version !== null && <section aria-labelledby="customer-profile-title">
-        <h4 id="customer-profile-title">該次評估使用的客戶答案與核定限制</h4>
-        <CustomerProfileFacts profile={view.customer_profile} />
-      </section>}
+      {view.evaluation_version !== null && <EvaluationFacts key={`facts:${page.scope}:${requestedRun}:${view.version}`}
+        view={view} subject={subject} historical={requestedRun !== null} fetcher={fetcher} endpoint={page.endpoint}
+        onDenied={denyView} />}
       <ClarificationDrawer key={`${page.scope}:${requestedRun}:${view.version}`} view={view} subject={subject}
         historical={requestedRun !== null} needsReview={needsReview} pending={attempt?.kind}
         fetcher={fetcher} endpoint={page.endpoint} onDenied={denyView}
@@ -537,12 +511,11 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
       {eligibleOnly && <p>僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。</p>}
       {view.candidates.length > 0 && <table>
         <caption>模型組合比較{(view.stale || requestedRun !== null) && "（當時結果，僅供查閱）"}</caption>
-        <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>期限與流動要求</th><th>狀態與原因</th><th>固定方案</th></tr></thead>
+        <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態</th><th>固定方案</th></tr></thead>
         <tbody>{(eligibleOnly ? eligible : view.candidates).map((row) => <tr key={row.portfolio_ref}>
-          <td><strong>{row.name}</strong><div>{row.description}</div><small>上架版 {row.listing_version}</small></td>
+          <td><strong>{row.name}</strong><div>{row.description}</div></td>
           <td>{marketRisk(row)}</td>
-          <td>{requirementText(row)}</td>
-          <td>{resultLabel(view, row, true)}</td>
+          <td>{resultLabel(view, row)}</td>
           <td>{row.offer ? <>{row.offer.service_name}<div>{row.offer.currency} {row.offer.amount} · {
             intervalLabels[row.offer.billing_interval]}</div><small>{row.offer.term_months} 個月</small></> : "—"}</td>
         </tr>)}</tbody>

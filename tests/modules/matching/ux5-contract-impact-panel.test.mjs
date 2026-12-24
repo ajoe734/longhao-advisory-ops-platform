@@ -27,13 +27,13 @@ const run = (evaluation_version, state) => ({ evaluation_version, state, rule_ve
   evaluated_at: `2026-12-1${evaluation_version}T02:20:00.000000Z` });
 const history = [run(3, "needs_review"), run(2, "needs_review"), run(1, "no_match")];
 const candidate = {
-  portfolio_ref: "model-a", listing_version: 1, min_horizon_months: null, liquidity_needs: null, name: "合成模型甲", market: "TW", risk_level: "low",
+  portfolio_ref: "model-a", listing_version: 1, name: "合成模型甲", market: "TW", risk_level: "low",
   risk_as_of: "2026-12-13T02:00:00Z", description_version: "desc-1", description: "合成說明",
   state: "needs_review", reason: "fixed_offer_unavailable", offer: null,
 };
 const view = {
   ...history[0], version: 4, reason: "profile_incomplete", stale: false, clarification_requested: false,
-  profile_version: "profile-3", customer_profile: null, assessment_ref: customer, cohort: null, declined: false, handoff_id: null,
+  profile_version: "profile-3", assessment_ref: customer, cohort: null, declined: false, handoff_id: null,
   candidates: [candidate], history,
 };
 
@@ -96,6 +96,8 @@ async function mount(t, respondImpact, respondView = () => Response.json(view)) 
   const roster = [actor, { ...actor, key: "second", actor_id: "second", authorization: "synthetic-second" }];
   const requests = [];
   window.fetch = async (url, init) => {
+    // The page's own read of answers and requirements is covered by ux5-clarification-case.test.mjs.
+    if (url.includes("/clarification") && !init.method && !window.document.querySelector("dialog[open]")) return new Promise(() => {});
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: roster });
     const request = { url, method: init.method ?? "GET", headers: init.headers, signal: init.signal };
