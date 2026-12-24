@@ -967,8 +967,6 @@ class ServiceCaseService:
         fingerprint = canonical_hash({"case_id": case_id, **body})
         occurred_at = self._parse_time(body["occurred_at"], "occurred_at")
         content_asset_id = require_uuid(body["content_asset_id"], "content_asset_id")
-        if not self.object_assets.exists(context.tenant_id, content_asset_id):
-            raise ValidationError("content_asset_id does not exist", code="evidence_not_found", field_name="content_asset_id")
         summary = body["summary"]
         if not isinstance(summary, str) or not 1 <= len(summary) <= 4000:
             raise ValidationError("summary must be 1 to 4000 characters", field_name="summary")
@@ -981,8 +979,6 @@ class ServiceCaseService:
             raise ValidationError("recording_consent_evidence_id is required for phone or onsite interactions", field_name="recording_consent_evidence_id")
         if consent_ref is not None:
             consent_ref = require_uuid(consent_ref, "recording_consent_evidence_id")
-            if not self.object_assets.exists(context.tenant_id, consent_ref):
-                raise ValidationError("recording_consent_evidence_id does not exist", code="evidence_not_found", field_name="recording_consent_evidence_id")
         now = self._clock()
 
         def authorize(_state: StoreState) -> None:
@@ -990,6 +986,10 @@ class ServiceCaseService:
                 raise ForbiddenError("a customer may only record inbound interactions", code="customer_direction_forbidden")
 
         def mutate(state: StoreState) -> _Outcome:
+            if not self.object_assets.exists(context.tenant_id, content_asset_id):
+                raise ValidationError("content_asset_id does not exist", code="evidence_not_found", field_name="content_asset_id")
+            if consent_ref is not None and not self.object_assets.exists(context.tenant_id, consent_ref):
+                raise ValidationError("recording_consent_evidence_id does not exist", code="evidence_not_found", field_name="recording_consent_evidence_id")
             case = self._stored_case(state, context.tenant_id, case_id)
             self._authorize_case_actor(context, case, _SERVICE_AGENT)
             if message_key and (previous := state.inbound_messages.get(message_key)):
@@ -1093,11 +1093,11 @@ class ServiceCaseService:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         due_at = self._parse_time(body["due_at"], "due_at")
         context_asset_id = require_uuid(body["minimum_necessary_context_asset_id"], "minimum_necessary_context_asset_id")
-        if not self.object_assets.exists(context.tenant_id, context_asset_id):
-            raise ValidationError("minimum_necessary_context_asset_id does not exist", code="evidence_not_found", field_name="minimum_necessary_context_asset_id")
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
+            if not self.object_assets.exists(context.tenant_id, context_asset_id):
+                raise ValidationError("minimum_necessary_context_asset_id does not exist", code="evidence_not_found", field_name="minimum_necessary_context_asset_id")
             case = self._stored_case(state, context.tenant_id, case_id)
             self._cas(case.version, expected_version)
             if case.status in {"resolved", "closed"}:
