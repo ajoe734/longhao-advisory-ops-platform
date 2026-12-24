@@ -446,6 +446,22 @@ def test_uc09_a_e01_gap_a_member_can_decline_and_the_choice_is_kept(portfolio):
              (response.status_code, response.json().get("code")))
 
 
+@product_gap("G21", "沒有外部參照的建立申請、映射待查與原請求查詢")
+def test_uc09_a_e02_gap_an_external_reference_request_can_be_traced(portfolio):
+    p = portfolio
+    ok(p.consent(ANALYSIS))
+    before = p.view()
+    assert (before["status"], before["member_portfolio_ref"]) == ("source_required", None)
+    path = f"{p.route}/reference-requests"
+    applied = p.post(SUPERVISOR, path, {"advisor_id": p.seeder.actor(ADVISOR)}, version=before["version"])
+    original = p.client.get(f"/api/v1{path}", headers=qa.auth(SUPERVISOR))
+    after = p.view()
+    required(applied.status_code in (200, 201, 202) and original.status_code == 200
+             and after["status"] != before["status"],
+             {"apply": applied.status_code, "query": original.status_code, "status": after["status"],
+              "allowed_actions": after["allowed_actions"]})
+
+
 # ---- UC-09-B ------------------------------------------------------------------
 
 
@@ -605,6 +621,19 @@ def test_uc09_b_e01_gap_contradicting_sources_hold_new_advice(portfolio):
     assert len({row["source_as_of"] for row in history}) == 1 and len({row["source_sha256"] for row in history}) == 2
     response = post_event(p.client, p.event(first))
     required(response.status_code == 409, (p.view()["status"], response.status_code))
+
+
+@product_gap("G22", "授權失效時，看不出客戶資料已經更新")
+def test_uc09_b_e02_gap_staff_see_fresh_data_that_may_not_be_used(portfolio):
+    p = portfolio
+    p.activate()
+    p.change_profile()
+    fresh = p.source(observed_at=utc_now())
+    refused(p.bind(fresh), 409, "MEMBER_AUTHORIZATION_REQUIRED")
+    view = p.view()
+    assert view["status"] == "authorization_required"
+    required(wire_time(fresh.observed_at) in json.dumps(view),
+             {name: view[name] for name in ("status", "portfolio", "source_history")})
 
 
 # ---- UC-09-C ------------------------------------------------------------------
@@ -834,6 +863,18 @@ def test_uc10_a_e02_a_change_before_sending_holds_the_advice_until_new_advice_is
     assert p.can_read(formal["id"]) and not p.can_read(held["id"])
 
 
+@product_gap("G23", "分析師看不到決策依據的會員資料快照")
+def test_uc10_a_n01_gap_the_analyst_sees_the_member_snapshot_behind_the_decision(portfolio):
+    p = portfolio
+    binding = p.activate()
+    record = p.receive(p.event(binding))
+    p.act(record, "take")
+    seen = p.decision(record.json()["id"])
+    assert seen.json()["member_binding"]["profile_version"] == binding.profile_version
+    p.get("analyst", p.route, status=403)
+    required(str(binding.source_snapshot_id) in seen.text, sorted(seen.json()["member_binding"]))
+
+
 @product_gap("G11", "不適用的共通研究直接消失，沒有標示原因")
 def test_uc10_a_e01_gap_the_analyst_sees_why_the_research_does_not_fit(portfolio):
     p = portfolio
@@ -905,6 +946,10 @@ def test_uc10_b_e01_advice_addressed_to_someone_else_is_blocked_until_it_is_corr
     wrong["portfolio"]["owner_ref"] = other["customer_id"]
     with p.adds():
         refused(post_event(p.client, wrong), 409, "DECISION_MEMBER_BINDING_MISMATCH")
+    # The research supervisor sees it as an open exception.
+    queue = p.client.get(CASES, headers=identity("research-supervisor")).json()["source_quarantine"]
+    assert [(row["reason_code"], row["resolved_at"]) for row in queue if row["event_id"] == wrong["event_id"]] == [
+        ("DECISION_MEMBER_BINDING_MISMATCH", None)]
     # The corrected address makes one case, one message and one reader. The link is not opened to others.
     with p.adds(cases=1, publications=1, signatures=1, deliveries=1, sent=1):
         formal, publication = p.publish(p.receive(event))
