@@ -49,7 +49,7 @@
 ## 修正前最小重現（`b799d46a`，已單獨提交於 `8574564843d8234888cdb5fd0535aac9b995f839`）
 
 ```bash
-VENV=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
+VENV=.venv/bin/python  # 或依本機環境改用 python3
 PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory: \
   "$VENV" -m pytest -q --tb=short -p no:cacheprovider tests/modules/compliance/test_ux5_usage_policy_gap_fix.py
 ```
@@ -64,19 +64,24 @@ PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH
 
 ## 修正後分段測試結果
 
-全部在前景分段執行（`VENV=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python`，`PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:`）：
+全部在前景分段執行（`VENV=.venv/bin/python`，或依本機環境改用 `python3`；`PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:`）：
 
-| 區段 | 測試檔 | 退出碼 | 通過 | 失敗 | 略過 |
+| 區段 | 測試檔／檢查 | 退出碼 | 通過 | 失敗 | 略過 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 新增回歸 | `tests/modules/compliance/test_ux5_usage_policy_gap_fix.py` | 0 | 5 | 0 | 0 |
-| v4 回歸 | `qa/test_ux_v4_compliance.py` | 0 | 13 | 0 | 0 |
+| 新增回歸 | `tests/modules/compliance/test_ux5_usage_policy_gap_fix.py`（移除 PG 測試檔傳遞匯入、補強 `USE` 收據 `result` 斷言與畸形 `filing_receipt` 變體後重跑） | 0 | 5 | 0 | 0 |
+| v4 回歸 | `qa/test_ux_v4_compliance.py`（強化 `policy.distinct_evidence` 後重跑） | 0 | 13 | 0 | 0 |
+| 制度與子流程回歸 | `test_ux5_policy_applicability.py`、`test_ux5_subflow_behavior.py`（強化 `policy.distinct_evidence` 後重跑） | 0 | 19 | 0 | 0 |
 | Segment A | `test_ux5_policy_applicability.py`、`test_ux5_command_recovery.py`、`test_ux5_principal_projection.py`、`test_ux5_receipt_native_http.py`、`test_ux5_withdrawal_impact.py`、`test_ux5_compliance_migration.py` | 0 | 21 | 0 | 1 |
 | Segment B | `test_ux5_usage_review.py` | 0 | 22 | 0 | 1 |
 | Segment C | `test_ux5_usage_review_http.py` | 0 | 25 | 0 | 0 |
 | Segment D | `test_ux5_usage_review_postgres.py` | 0 | 6 | 0 | 0 |
 | Segment E | `test_ux5_subflow_behavior.py` | 0 | 17 | 0 | 0 |
 | Segment F | `test_ux5_command_receipts.py`、`test_ux5_postgres_recovery.py` | 1 | 22 | 2 | 5 |
-| **`tests/modules/compliance` 合計** | 12 檔 | 1（見待補範圍） | **118** | **2** | **7** |
+| CI／倉庫衛生 | `tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` | 0 | 1 | 0 | 0 |
+| 文件與公開檢查 | `scripts/validate_docs.py`、`scripts/check_public_repository.py`、`git diff --check origin/dev...HEAD` | 0 | 3 | 0 | 0 |
+| **`tests/modules/compliance` 合計** | 12 檔（Segment A–F 及新增回歸） | 1（見待補範圍） | **118** | **2** | **7** |
+
+補充：`tests/modules/compliance/test_ux5_usage_policy_gap_fix.py` 先前曾匯入 `test_ux5_postgres_recovery.lookup`，導致 `test_ci_integration.py -k covers_all_storage` 失敗（`unregistered=['tests/modules/compliance/test_ux5_usage_policy_gap_fix.py']`）；改用本地 `_lookup` helper 後已轉為通過（1 passed, 45 deselected）。`scripts/validate_docs.py`（14 modules / 240 API operations traced / 224 acceptance cases / 182 trace rows）與 `scripts/check_public_repository.py`（2297 files）皆通過，且四支變更檔已無 `/home/` 本機絕對路徑。
 
 ### 既有略過項目（7 項，皆為 hosted 多連線 PostgreSQL 案例，本機未驗）
 
@@ -113,7 +118,7 @@ PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH
 | 未授權、過期版本與冪等重送 | `service.py` `_policy_decide`、`execute` | 無權角色 403、自核 403（+1 拒絕稽核）、舊版 412、同鍵重送 `replayed=true` 零新增、異文 409 | `test_unauthorized_roles_stale_version_and_idempotent_replay` 通過 | 無 |
 | 移除被取代判斷且無兩套路徑 | `policy.py::is_effective`、`effective_references` | 舊 `row["state"] == "approved"` 已取代 | grep 核對僅剩單一判定路徑 | 無 |
 | 模組全套與 v4 回歸退出 0 | 見分段測試結果 | 新增 5 過 0 略；v4 13 過 0 略；其他 10 檔通過；2 既有檔因舊測資 `filing_receipt_asset_id=None` 核准而失敗 | Segment A–E 與 v4 退出碼 0；Segment F 退出碼 1 | 待補範圍 2 檔與 7 項 hosted PG 略過項 |
-| 差異僅含核准範圍、同版 CI 與獨審 | `policy.py`、`service.py`、`test_ux5_usage_policy_gap_fix.py`、`ux5-usage-policy-gap-fix.md` | 本輪無推送、未改核准外檔案 | 本機分支待補範圍、推送、CI 與獨審 | 環境無推送憑證（Task Brief 第 8 點） |
+| 差異僅含核准範圍、同版 CI 與獨審 | `policy.py`、`service.py`、`test_ux5_usage_policy_gap_fix.py`、`ux5-usage-policy-gap-fix.md` | 本輪已修正 `covers_all_storage` 失敗並通過文件／公開倉庫／可攜路徑檢查；無推送、未改核准外檔案 | 本機 `test_ci_integration.py -k covers_all_storage`、`validate_docs.py`、`check_public_repository.py`、`git diff --check` 皆退出碼 0 | 待補範圍 2 檔、環境無推送憑證（Task Brief 第 8 點）、遠端 CI 與獨審未執行 |
 
 ## 保留給母卡 UX5-COMPLIANCE
 

@@ -1,6 +1,7 @@
 """UC-18 governance sources and the production-safe gate for new services."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 SERVICES = {
@@ -50,8 +51,15 @@ def baseline() -> dict[str, Any]:
     }
 
 
-def distinct_evidence(*items: dict[str, Any] | None) -> bool:
+def distinct_evidence(*items: Mapping[str, Any] | None) -> bool:
     present = [item for item in items if item is not None]
+    if any(
+        not isinstance(item, Mapping)
+        or not isinstance(item.get("asset_id"), str) or not item["asset_id"]
+        or not isinstance(item.get("sha256"), str) or not item["sha256"]
+        for item in present
+    ):
+        return False
     return (
         len({item["asset_id"] for item in present}) == len(present)
         and len({item["sha256"] for item in present}) == len(present)

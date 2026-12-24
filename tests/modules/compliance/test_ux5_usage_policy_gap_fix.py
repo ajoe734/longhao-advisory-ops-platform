@@ -31,9 +31,19 @@ from qa.test_ux_v4_compliance import (
     write,
 )
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
-from tests.modules.compliance.test_ux5_postgres_recovery import lookup
 
 ALL_DOCUMENTS = tuple(policy.DOCUMENTS)
+
+
+def _lookup(client, proof: dict, marker: str = MARKETING, status: int = 200) -> dict:
+    response = client.post(
+        "/api/v1/compliance/command-receipts:lookup",
+        json=proof,
+        headers={"Authorization": f"Bearer synthetic-{marker}"},
+    )
+    assert response.status_code == status, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    return response.json()
 
 
 def _counts(runtime) -> tuple[int, int, int, int]:
@@ -375,23 +385,19 @@ def test_incomplete_revision_preserves_prior_effective_policy_and_exposure_histo
     assert [u["id"] for u in usage_review["uses"]] == [u["id"] for u in mat_final["uses"]]
 
     # Historical command receipts for earlier PROPOSE, POLICY_DECIDE (return) and USE remain verifiable.
-    assert lookup(client, {
+    found_use1 = _lookup(client, {
         "operation": USE, "aggregate_id": mat["id"], "expected_version": mat["version"],
         "idempotency_key": use1_key, "payload": use1_body,
-    }, MARKETING) == {
-        **lookup(client, {
-            "operation": USE, "aggregate_id": mat["id"], "expected_version": mat["version"],
-            "idempotency_key": use1_key, "payload": use1_body,
-        }, MARKETING),
-        "kind": "accepted",
-    }
-    found_propose = lookup(client, {
+    }, MARKETING)
+    assert found_use1["kind"] == "accepted"
+    assert found_use1["result"] == {**mat_after_u1, "allowed_actions": []}
+    found_propose = _lookup(client, {
         "operation": PROPOSE, "aggregate_id": str(TENANT), "expected_version": board_v1["version"] - 1,
         "idempotency_key": v2_key, "payload": v2_body,
     }, REVIEWER)
     assert found_propose["kind"] == "accepted"
     assert found_propose["result"] == {**board_after_v2, "allowed_actions": []}
-    found_return = lookup(client, {
+    found_return = _lookup(client, {
         "operation": POLICY_DECIDE, "aggregate_id": str(TENANT), "expected_version": board_after_v2["version"] - 1,
         "idempotency_key": ret_key, "payload": ret_body,
     }, SUPERVISOR)
@@ -526,6 +532,8 @@ def test_effective_references_defense_in_depth_filters_incomplete_rows():
     invalid_variants = [
         {**base_row, "effective_at": None},
         {**base_row, "filing_receipt": None},
+        {**base_row, "filing_receipt": {}},
+        {**base_row, "filing_receipt": {"asset_id": "", "sha256": "3" * 64, "label": "empty"}},
         {**base_row, "training_evidence": ev(4, "1")},  # sha256 collision with document
         {**base_row, "filing_receipt": ev(1, "1")},  # asset_id & sha256 collision with document
     ]
