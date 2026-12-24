@@ -1257,12 +1257,15 @@ def test_gap_g6_n01_step1_expired_service_without_renewal_is_stated_as_lost(monk
 
 @product_gap("G7", "ModuleFacts._assigned checks current decision_status instead of historical snapshot before refund")
 def test_gap_g7_n01_step1_assigned_cohort_historical_snapshot_loses_pre_refund_approval(monkeypatch):
-    """UC-21-H N01 step 1: querying before refund reversal must still show the approved conversion."""
+    """UC-21-H N01 step 1: the approved conversion shows before the refund reversal and not after it."""
     ctx = _build_s01_six_outcome_cohort(monkeypatch)
     client, period = ctx["client"], ctx["period"]
-    before_refund = read(client, "/metrics", "sales-supervisor", **period, as_of=iso(ctx["t_mature"]))
-    group, = index(before_refund)["rule_conversion_rate"]["groups"]
-    required(group["numerator"] == "1", (group["numerator"], group["denominator"], group["state"]))
+    shown = {}
+    for moment, as_of in (("before_refund", ctx["t_mature"]), ("after_refund", ctx["query_clock"])):
+        overview = read(client, "/metrics", "sales-supervisor", **period, as_of=iso(as_of))
+        group, = index(overview)["rule_conversion_rate"]["groups"]
+        shown[moment] = (group["numerator"], group["denominator"], group["state"])
+    required(shown == {"before_refund": ("1", "6", "complete"), "after_refund": ("0", "6", "complete")}, shown)
 
 
 def test_n01_step2_and_step3_drill_down_cross_checks_cases_costs_and_isolation(monkeypatch):
