@@ -1078,14 +1078,16 @@ class AmlCftService:
     @staticmethod
     def _blocking_case_for(state: StoreState, tenant_id: str, application_id: str, customer_id: str) -> AmlCaseFile | None:
         # Read the append-only decisions in order: a supervisor release (an
-        # approval bound to a case) covers every denial made before it.
-        standing_denials: set[str | None] = set()
+        # approval bound to a case) covers every denial made before it. A
+        # rejected case without that evidence keeps blocking.
+        denied: set[str | None] = set()
+        released: set[str | None] = set()
         for ref in state.clearance_by_application.get((tenant_id, application_id), []):
             clearance = state.clearances[(tenant_id, ref)]
             if clearance.decision == "denied":
-                standing_denials.add(clearance.case_id)
+                denied.add(clearance.case_id)
             elif clearance.decision == "approved" and clearance.case_id is not None:
-                standing_denials.clear()
+                released |= denied
         return next(
             (
                 case for (tenant, _), case in state.cases.items()
@@ -1093,7 +1095,7 @@ class AmlCftService:
                 and case.application_id == application_id
                 and case.customer_id == customer_id
                 and case.state in _CASE_BLOCKS_AUTO_CLEAR
-                and (case.state != "rejected" or case.id in standing_denials)
+                and case.id not in released
             ),
             None,
         )

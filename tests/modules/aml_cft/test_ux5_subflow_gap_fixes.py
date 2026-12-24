@@ -1,4 +1,4 @@
-"""UC-17 gaps repaired by UX5-AML-DEV-13. Every case failed on 756f85fe before the repair.
+"""UC-17 gaps repaired by UX5-AML-DEV-13. Unless marked as a guard, every case failed on 756f85fe.
 
 Uses the same HTTP scenario and helpers as test_ux5_subflow_behavior.py. The gaps that
 need shared files or an approved policy are listed in ux5-subflow-gap-fixes.md instead.
@@ -88,6 +88,18 @@ def test_g4_released_restriction_no_longer_blocks_a_clean_recheck(scenario):
     report(s, screen(s, entry, policy="policy-v3")["id"], "clear", list_version="list-v22")
     assert check_status(s, "sales", application) == "denied"
     assert not s.world.failures
+
+
+def test_g4_rejected_case_without_a_recorded_denial_keeps_blocking(scenario):
+    """Guard, not a repaired gap: this also held before the repair."""
+    s, config = scenario
+    entry, _original_id = denied_payment_case(s, config)
+    repository, state = s.world.modules["M04"].repository, state_of(s)
+    state.clearances.clear()
+    state.clearance_by_application.clear()
+    repository.replace_for_test(state)
+    report(s, screen(s, entry, policy="policy-v3")["id"], "clear", list_version="list-v18")
+    assert check_status(s, "sales", entry["application_id"]) == "pending"
 
 
 # ---- G9: UC-17-B step 4 to UC-17-C, UC-17-C-E02 -------------------------------
