@@ -17,8 +17,8 @@ class Website(Desk):
         super().__init__()
         self.sites = {}
 
-    def submit(self, name, version=1, shares=None, lose_file=False, **answers):
-        """The customer submits the questionnaire. A lost file is one the local store never received."""
+    def submit(self, name, version=1, shares=None, lose_file=False, differs=None, **answers):
+        """The customer submits the questionnaire. A lost file never arrived, and a differing one arrived changed."""
         site = self.sites.get(name)
         if site is None:
             phone = f"+{next(self.phones)}"
@@ -29,7 +29,16 @@ class Website(Desk):
         changes = {}
         if lose_file:
             site.lost, changes = missing()
-        return {**self.deliver(self.event(site, version, **changes)), "customer": site.customer, "rid": site.rid}
+        site.sent = self.event(site, version, **changes)
+        if differs == "answers":
+            site.sent["answer_sha256"] = "c" * 64
+        elif differs:
+            site.sent["attachments"][0].update({"sha256": "c" * 64} if differs == "file" else {"size_bytes": 1})
+        return {**self.deliver(site.sent), "customer": site.customer, "rid": site.rid}
+
+    def resend(self, name):
+        """The website repeats its last event, as after a repaired transfer."""
+        return self.deliver(self.sites[name].sent)
 
     def restore(self, name):
         self.world.register_asset("合成原檔還原", asset_id=self.sites[name].lost, content="合成原檔")

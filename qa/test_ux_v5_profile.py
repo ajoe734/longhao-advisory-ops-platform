@@ -132,11 +132,17 @@ def test_a_conflicting_event_and_an_unclear_identity_both_hold_the_conclusion(de
     assert desk.review(known.rid)["review_state"] == "awaiting_review"
 
 
-def test_contradictions_that_only_the_customer_can_fix_never_reach_technical_staff(desk):
-    """A hash mismatch can be either, so both ways stay open. A clean file is never a technical case."""
+def test_a_content_question_and_a_transfer_problem_never_share_a_way_out(desk):
+    """The customer is only asked about readable originals. Technical staff only get unverified ones."""
     site = desk.signup()
     desk.deliver(contradictory(desk, site))
-    assert {"request_legendflow_correction", "request_registration_sync_investigation"} <= set(desk.review(site.rid)["allowed_actions"])
-    clean = desk.signup()
-    desk.deliver(desk.event(clean))
-    refused(desk.investigate(clean.rid, 1), 409, "source_verified")
+    assert desk.review(site.rid)["allowed_actions"] == ["complete_registration_review", "request_legendflow_correction"]
+    refused(desk.investigate(site.rid, 1), 409, "source_verified")
+    unverified = desk.signup()
+    desk.deliver(desk.event(unverified, answer_sha256="e" * 64))
+    assert desk.review(unverified.rid)["allowed_actions"] == ["request_registration_sync_investigation"]
+    refused(desk.correct(unverified.rid, 1), 409, "source_check_required")
+    opened = desk.investigate(unverified.rid, 1).json()
+    desk.deliver(desk.event(unverified, 2, answer_sha256="f" * 64))
+    old, new = valid("RegistrationReviewWorkspace", desk.review(unverified.rid))["investigations"]
+    assert (old["id"], old["state"], new["state"], new["registration_version"]) == (opened["id"], "superseded", "open", 2)

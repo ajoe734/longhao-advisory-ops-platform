@@ -36,7 +36,7 @@ export function RegistrationReviewPanel({ api, receipt, started, onStart, onChan
   started: boolean;
   onStart: () => void;
   onChanged: () => void;
-  onQuestion: (fields: string[], reason: string) => void;
+  onQuestion?: (fields: string[], reason: string) => void;
 }) {
   const [state, setState] = useState<ViewState<ReviewWorkspace> | null>(null);
   const latest = useRef(0);
@@ -67,7 +67,7 @@ export function RegistrationReviewPanel({ api, receipt, started, onStart, onChan
 
 function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
   api: M01Api; receipt: LegendFlowRegistration; work: ReviewWorkspace; reload: () => void;
-  onQuestion: (fields: string[], reason: string) => void;
+  onQuestion?: (fields: string[], reason: string) => void;
 }) {
   const drafts = useContext(Drafts);
   const key = draftKey(receipt);
@@ -114,7 +114,7 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
       subject: `客戶 ${work.customer_id}・收件 ${work.registration_id}`, version: work.version, amount: "不適用",
       effective: "送出後立即生效",
       consequence: returned ? `本版不接受 ${fields.join("、")}。原始資料不變，更正要求仍須另外送出。`
-        : `完成第 ${work.version} 版核對${waiting.length ? `，並結束 ${waiting.length} 筆更正要求` : ""}。不代表已簽約、付款或開通。`,
+        : `完成第 ${work.version} 版核對${waiting.length ? `，並結束 ${waiting.length} 筆更正要求` : ""}。進行中的申辦恢復適用既有 KYC 決定。不代表已簽約、付款或開通。`,
     })) return;
     const body = { conclusion, ...(returned ? { item_codes: fields } : {}), ...(reason.trim() ? { reason_code: reason.trim() } : {}) };
     void review.run(body, async key => {
@@ -151,10 +151,11 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
         <AttemptState attempt={transfer.attempt} title="同步調查" query={reload} />
         <Actions rows={[
           ["完成本次核對", accepts, () => conclude("accepted"), blockerLabel[work.blockers[0] ?? ""] ?? "目前角色不能作核對結論"],
-          ["記錄本版不接受", decides, () => conclude("not_accepted"), work.review_state === "checked" ? blockerLabel.review_already_recorded!
-            : "限有權審查人，且原件已到齊"],
-          ["帶入更正要求", corrects && !waiting.length, () => onQuestion(fields, reason.trim()),
-            waiting.length ? "已有未結要求，請在下方補充原要求" : "須先確認是內容問題，並具契約營運權限"],
+          ["記錄本版不接受", decides, () => conclude("not_accepted"), work.blockers.includes("review_already_recorded")
+            ? "本版已完成核對，不能撤回。事後發現疑點請提出更正要求" : "限有權審查人，且原件已通過校驗"],
+          ["帶入更正要求", corrects && !waiting.length && !!onQuestion, () => onQuestion?.(fields, reason.trim()),
+            waiting.length ? "已有未結要求，請在下方補充原要求" : corrects ? "收件狀態已變更，請重新讀取"
+              : work.blockers.includes("source_check_required") ? blockerLabel.source_check_required! : "須先確認是內容問題，並具契約營運權限"],
           ["轉同步調查", investigates, investigate,
             work.investigations.some(row => row.state === "open") ? "已轉同步調查，等待技術修復" : "僅限網站有提交證據但本地無法驗證的收件"],
         ]} />
@@ -263,7 +264,8 @@ function Context({ receipt, work }: { receipt: LegendFlowRegistration; work: Rev
 
 function Investigations({ api, rows, reload }: { api: M01Api; rows: SyncInvestigation[]; reload: () => void }) {
   if (!rows.length) return null;
-  const outcome = { open: "等待技術修復", repaired: "原檔已重新通過檢核", source_damaged: "已確認源檔損壞，轉內容更正" };
+  const outcome = { open: "等待技術修復", repaired: "原檔已重新通過檢核", source_damaged: "已確認源檔損壞，轉內容更正",
+    superseded: "網站已有新版，本次調查未作結論" };
   return <section aria-label="同步調查"><h4>同步調查</h4>
     {rows.map(row => <article key={row.id} className="m01-callout">
       <p><strong>{outcome[row.state]}</strong>・調查 {row.id}・第 {row.registration_version} 版</p>

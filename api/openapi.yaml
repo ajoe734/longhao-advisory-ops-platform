@@ -16839,6 +16839,7 @@ components:
           - open
           - repaired
           - source_damaged
+          - superseded
         resolution_reason:
           anyOf:
           - type: string

@@ -264,7 +264,7 @@ S['RegistrationReviewRequest']['allOf']=[{'if':{'properties':{'conclusion':{'con
 add('RegistrationReview',{'id':U,'registration_id':U,'registration_version':POS,'reviewer_id':U,'conclusion':enum('accepted','not_accepted'),'item_codes':arr(string(maxlen=80),0,20),'reason_code':nullable(string(maxlen=80)),'ruleset_version':string(maxlen=80),'reviewed_at':T})
 add('SyncInvestigationRequest',{'reason_code':string(maxlen=80)})
 add('SyncInvestigationResolution',{'outcome':enum('repaired','source_damaged'),'reason_code':string(maxlen=80)})
-resource('SyncInvestigation',{'registration_id':U,'registration_version':POS,'source_event_id':U,'asset_ids':arr(U,0,31),'reason_code':string(maxlen=80),'requested_by':U,'state':enum('open','repaired','source_damaged'),'resolution_reason':nullable(string(maxlen=80)),'resolved_by':nullable(U),'resolved_at':nullable(T)})
+resource('SyncInvestigation',{'registration_id':U,'registration_version':POS,'source_event_id':U,'asset_ids':arr(U,0,31),'reason_code':string(maxlen=80),'requested_by':U,'state':enum('open','repaired','source_damaged','superseded'),'resolution_reason':nullable(string(maxlen=80)),'resolved_by':nullable(U),'resolved_at':nullable(T)})
 add('RegistrationReviewWorkspace',{'registration_id':U,'tenant_id':U,'customer_id':U,'version':POS,'state':RECEIPT_STATE,'inconsistency_codes':INCONSISTENCIES,'review_state':REVIEW_STATE,
  'blockers':arr(enum('registration_not_submitted','source_check_required','content_unresolved','source_conflict_open','correction_awaiting_new_version','identity_review_pending','review_already_recorded'),0,7),
  'allowed_actions':arr(string(maxlen=100),0,40),

@@ -63,7 +63,7 @@ function SourceDetail({ source, retry, customer, roles }: { source: SourceSlice;
   const fields = Array.from(new Set(items.flatMap((item) => Object.keys(item)))).filter((field) => Object.hasOwn(fieldLabel, field));
   return <table className="m01-data-table"><caption>{sourceLabel[source.source] ?? source.source}安全摘要</caption><thead><tr>{fields.map((field) => <th key={field}>{fieldLabel[field] ?? field}</th>)}<th>關聯案件</th></tr></thead>
     <tbody>{items.map((item, index) => <tr key={String(item.entitlement_id ?? item.refund_id ?? item.contract_id ?? item.case_id ?? item.delivery_id ?? index)}>{fields.map((field) => <td key={field}>{valueFor(source.source, field, item[field])}
-      {field === "state" && item.recheck_required === true && <strong>・網站資料已改版，須重新核對</strong>}
+      {field === "state" && item.recheck_required === true && <strong>・網站最新資料尚未核對，不可用於新承接</strong>}
       {field === "state" && item.overdue === true && <strong>・已逾覆核日，資料過期</strong>}</td>)}<td><Original row={item} customer={customer} roles={roles} /></td></tr>)}</tbody>
   </table>;
 }
@@ -118,7 +118,7 @@ export function Customer360({
       <p>原始來源 {customer.original_marketing_attribution_id ?? "未提供"}・維護人 {customer.maintenance_owner_id ?? "未提供"}</p>
       {customer.status === "blocked" ? <p role="status">限制處理中，請聯繫專責單位。</p> : <p>客戶狀態 {customer.status}</p>}
       {website.map(item => <p key={String(item.registration_id)}>網站資料第 {String(item.registration_version)} 版・{valueFor("profile", "state", item.state)}</p>)}
-      {stale.length > 0 && <p role="status"><strong>資料過期</strong>・{stale.length} 項投資資料結論已逾覆核日或早於網站新版。新承接前須重新評估，請由原流程更新，勿手填。</p>}
+      {stale.length > 0 && <p role="status"><strong>資料過期</strong>・{stale.length} 項投資資料結論已逾覆核日，或網站最新資料尚未核對。完成前不可用於新承接，請由原流程更新，勿手填。</p>}
       {effective.length > 1 && <p role="status">多契約並行・有效契約 {effective.length} 份，請分別核對期間及權益。</p>}
       {isAllowed(customer.allowed_actions, "update_customer") && <button onClick={onEdit}>更正白名單資料</button>}
       <div className="m01-needs"><span>建立具體需求</span>{allowed.length ? allowed.map(need => <button key={need.path} type="button"

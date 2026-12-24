@@ -50,13 +50,15 @@ function confirmsCorrection(row: Receipt, sent: Submission) {
 }
 
 function sourceIssue(row: Receipt) {
-  if (row.state === "sync_failed") return "同步待查";
-  // The website itself reported the file as broken, or an investigation confirmed it.
+  // The same rule as the server: until an investigation confirms damage, a file that is
+  // missing or different here is a transfer problem. A file the website reports as broken is not.
   const codes = row.inconsistency_codes;
-  if (codes.includes("source_damage_confirmed") || (codes.length > 0 && codes.every(code => code === "attachment_source_damaged"))) return null;
-  if (row.state === "attachment_unreadable" || row.attachments.some(item => item.state === "unreadable")) return "文件不可讀";
-  if (row.inconsistency_codes.some(code => code.endsWith("_sha256_mismatch"))) return "文件校驗不符";
-  return null;
+  if (codes.includes("source_damage_confirmed")) return null;
+  if (row.state === "sync_failed") return "同步待查";
+  if (codes.some(code => code === "attachment_unreadable" || code === "answer_snapshot_unreadable")) return "文件不可讀";
+  if (codes.some(code => code.endsWith("_mismatch"))) return "文件校驗不符";
+  if (codes.includes("attachment_source_damaged")) return null;
+  return row.state === "attachment_unreadable" || row.attachments.some(item => item.state === "unreadable") ? "文件不可讀" : null;
 }
 
 function evidence(row: Receipt) {
@@ -190,7 +192,8 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   state: ViewState<Receipt>;
   onReload: () => void;
   onRequestCorrection: RequestCorrection;
-  renderReview?: (receipt: Receipt, question: (fields: string[], reason: string) => void) => ReactNode;
+  /** Without a question handler this receipt has no correction drawer to open. */
+  renderReview?: (receipt: Receipt, question?: (fields: string[], reason: string) => void) => ReactNode;
   onOpenMerge: (mergeCaseId: string | null) => void;
 }) {
   const { review, outcome, previous, accept } = useReview(state);
@@ -313,6 +316,6 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
       {editable ? <CorrectionForm key={draftKey(receipt)} receipt={receipt} marked={marked} send={send} /> :
         !issue && <p>目前角色或收件狀態不能建立更正要求。</p>}
     </>}
-    {!previous && outcome?.kind === "idle" && renderReview?.(receipt, (fields, reason) => setMarked({ fields, reason }))}
+    {!previous && outcome?.kind === "idle" && renderReview?.(receipt, editable ? (fields, reason) => setMarked({ fields, reason }) : undefined)}
   </section>;
 }

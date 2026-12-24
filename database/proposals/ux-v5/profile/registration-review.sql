@@ -19,7 +19,8 @@ ALTER TABLE customer.correction_request
     ADD CHECK (supplements_request_id <> id),
     ADD CHECK (num_nonnulls(resolution, resolution_ref, resolved_by, resolved_at) IN (0, 4));
 
--- One person's conclusion on one received version. A later version needs its own.
+-- One person's conclusion on one received version. A later version needs its own. An accepted
+-- version is final, so m01_accepted_version never meets a second acceptance from the service.
 CREATE TABLE customer.registration_review (
     tenant_id uuid NOT NULL,
     id uuid NOT NULL,
@@ -75,7 +76,8 @@ CREATE TABLE customer.registration_conflict (
     FOREIGN KEY (tenant_id, registration_id, kept_version) REFERENCES customer.registration_version(tenant_id, id, event_version)
 );
 
--- Technical work for the transfer owner. It holds identities of files, never answers.
+-- Technical work for the transfer owner. It holds identities of files, never answers. A finding
+-- belongs to registration_version. A newer version ends open work as 'superseded'.
 CREATE TABLE customer.sync_investigation (
     tenant_id uuid NOT NULL,
     id uuid NOT NULL,
@@ -88,7 +90,7 @@ CREATE TABLE customer.sync_investigation (
     asset_ids jsonb NOT NULL CHECK (jsonb_typeof(asset_ids) = 'array'),
     reason_code text NOT NULL CHECK (length(reason_code) BETWEEN 1 AND 80),
     requested_by uuid NOT NULL,
-    status text NOT NULL CHECK (status IN ('open','repaired','source_damaged')),
+    status text NOT NULL CHECK (status IN ('open','repaired','source_damaged','superseded')),
     resolution_reason text CHECK (length(resolution_reason) BETWEEN 1 AND 80),
     resolved_by uuid,
     resolved_at timestamptz,

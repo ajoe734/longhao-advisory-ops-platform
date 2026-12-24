@@ -216,7 +216,7 @@ export interface SyncInvestigation {
   asset_ids: string[];
   reason_code: string;
   requested_by: string;
-  state: "open" | "repaired" | "source_damaged";
+  state: "open" | "repaired" | "source_damaged" | "superseded";
   resolution_reason: string | null;
   resolved_by: string | null;
   resolved_at: string | null;

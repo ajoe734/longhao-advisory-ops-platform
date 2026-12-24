@@ -111,6 +111,9 @@ test("UC-01-A: My Work leads to the original answers, one conclusion and no more
   assert.equal(ui.writes.length, 0);
   await ui.press("完成本次核對");
   await ui.seen("已完成核對・固定核對第 1 版");
+  // A checked version is final on the screen as it is on the server.
+  assert.ok(ui.button("完成本次核對").disabled && ui.button("記錄本版不接受").disabled && !ui.find(opinion));
+  assert.match(ui.text(), /本版已完成核對，不能撤回。事後發現疑點請提出更正要求/);
   assert.deepEqual(ui.writes.map(sent => [sent.url, sent.headers["if-match"], sent.body]),
     [[`/api/v1/legendflow/registrations/${row.rid}/reviews`, '"1"', { conclusion: "accepted" }]]);
   await ui.seen("網站資料第 1 版・已完成核對");
@@ -192,6 +195,69 @@ test("UC-01-B: a file that never arrived goes to technical staff, not back to th
   assert.ok(!again.button("完成本次核對").disabled);
   assert.match(again.text(), /系統重新檢核・通過/);
   assert.equal(await website("rows", ["correction_requests"]), asked);
+});
+
+for (const [differs, reason] of [["answers", "問卷內容與網站雜湊不符"], ["file", "附件內容與網站雜湊不符"], ["size", "附件大小與網站不符"]]) {
+  test(`UC-01-B: a copy that differs (${differs}) is investigated first, and only confirmed damage reaches the customer`, async t => {
+    const name = "differs-" + differs;
+    const row = await website("submit", [name], { differs, horizon: "三年" });
+    const asked = await website("rows", ["correction_requests"]);
+    const ui = await review(t, "cms-operator", row);
+    // One instruction, and every button agrees with it.
+    assert.match(ui.text(), /文件校驗不符・來源待查[^]*請勿要求客戶重送/);
+    assert.ok(ui.text().includes(reason) && ui.text().includes("來源原件尚未查明，請先轉同步調查"));
+    assert.ok(!ui.button("提出更正要求") && ui.button("帶入更正要求").disabled);
+    assert.ok(ui.button("完成本次核對").disabled && ui.button("記錄本版不接受").disabled);
+    await ui.press("轉同步調查");
+    await ui.seen("等待技術修復");
+    assert.ok(ui.button("帶入更正要求").disabled);
+
+    const technical = await review(t, "platform-admin", row);
+    await technical.change('input[name="investigation_reason"]', "網站原件與宣告內容不同");
+    await technical.press("確認源檔損壞");
+    await technical.seen("已確認源檔損壞，轉內容更正");
+    assert.equal(await website("rows", ["correction_requests"]), asked);
+
+    const again = await review(t, "cms-operator", row);
+    assert.ok(!again.text().includes("請勿要求客戶重送") && again.button("提出更正要求"));
+    await again.press("帶入更正要求");
+    await again.until(() => again.find("dialog[open]"), "correction drawer");
+    await again.check('dialog[open] input[value="answers_version"]');
+    await again.change('dialog[open] input[name="reason_code"]', "原檔損壞，請回網站重新提交");
+    await again.press("送出更正要求");
+    await again.seen("網站通知已送出");
+    assert.equal(await website("rows", ["correction_requests"]), asked + 1);
+  });
+}
+
+test("UC-01-B: a new version that is still incomplete keeps a way out", async t => {
+  const row = await website("submit", ["renewed"], { lose_file: true, horizon: "三年" });
+  const ui = await review(t, "cms-operator", row);
+  await ui.press("轉同步調查");
+  await ui.seen("等待技術修復");
+  await website("submit", ["renewed", 2], { lose_file: true, horizon: "三年" });
+  const technical = await review(t, "platform-admin", { ...row, version: 2 });
+  assert.match(technical.text(), /網站已有新版，本次調查未作結論・調查 \S+・第 1 版/);
+  assert.match(technical.text(), /等待技術修復・調查 \S+・第 2 版/);
+  assert.equal(technical.document.querySelectorAll('input[name="investigation_reason"]').length, 1);
+  await technical.change('input[name="investigation_reason"]', "網站原檔無法開啟");
+  await technical.press("確認源檔損壞");
+  await technical.seen("已確認源檔損壞，轉內容更正");
+  const again = await review(t, "cms-operator", { ...row, version: 2 });
+  assert.ok(!again.button("帶入更正要求").disabled && again.button("提出更正要求"));
+});
+
+test("the review never offers a drawer the opened receipt does not have", async t => {
+  const row = await website("submit", ["outdated"], { lose_file: true, horizon: "三年" });
+  const ui = await login(t, "cms-operator", link(row));
+  await ui.seen("文件不可讀・來源待查");
+  // The original arrives between opening the receipt and starting the review.
+  await website("restore", ["outdated"]);
+  await website("resend", ["outdated"]);
+  await ui.press("開始核對");
+  await ui.seen("版本與核對紀錄");
+  assert.ok(ui.button("帶入更正要求").disabled);
+  assert.match(ui.text(), /收件狀態已變更，請重新讀取/);
 });
 
 test("UC-01-C: marked questions become one request, which is supplemented and closed by the accepted version", async t => {
@@ -294,6 +360,7 @@ test("S00.2: one person's contract, outdated conclusions and related cases by ro
   const ui = await login(t, "cms-operator", path);
   await ui.seen("網站資料第 2 版・待人工核對");
   await ui.seen("資料過期・2 項投資資料結論");
+  await ui.seen("網站最新資料尚未核對。完成前不可用於新承接");
   assert.match(ui.text(), /建立具體需求須由客服或業務角色依客戶原問題建立/);
   await ui.until(() => ui.text().includes(member.contract_id), "contract row");
   assert.match(ui.text(), /須由有權角色開啟/);
