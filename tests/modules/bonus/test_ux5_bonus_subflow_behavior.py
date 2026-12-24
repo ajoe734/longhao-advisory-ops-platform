@@ -1,0 +1,1024 @@
+"""UC-15-D and UC-15-G subflow behavior verification through formal HTTP entrypoints.
+
+Business state changes strictly go through assembled FastAPI HTTP routes or
+``world.tick()``. Repository snapshots are read-only observations and are never
+mutated. All identities, revenue recognitions, conversions, policies, rates,
+decay modes and provider callbacks use synthetic trial values (試算值／合成測試參數)
+and do not represent company-approved production parameters.
+
+Product gaps are marked ``@product_gap`` (strict xfail raising ``SpecGap``, a
+subclass of ``AssertionError``) so setup failures always fail loudly instead of
+being masked as expected failures.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+import sys
+from typing import Any
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[3]
+for _entry in (str(ROOT / "apps" / "api" / "src"), str(ROOT)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+from fastapi.testclient import TestClient
+import pytest
+
+from longhao_platform import synthetic_seed as seed
+from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_world import existing_world
+
+
+# Synthetic dual-role bearer tokens used only to exercise HTTP maker/checker
+# segregation-of-duties checks with the exact same actor_id as the maker.
+COMMISSION_MAKER_CHECKER_AUTH = "Bearer synthetic-commission-maker-checker"
+PAYROLL_MAKER_CHECKER_AUTH = "Bearer synthetic-payroll-maker-checker"
+
+# Synthetic trial policy values (試算值，非公司正式核定參數).
+TRIAL_RATE = "0.10"
+TRIAL_RATE_V2 = "0.15"
+TRIAL_MARKETING_YEAR_1 = "1.0"
+TRIAL_MARKETING_YEAR_2 = "0.5"
+TRIAL_MARKETING_YEAR_3_AUTO = "0.25"
+TRIAL_ASSISTED_MARKETING_SHARE = "0.3"
+TRIAL_ASSISTED_SALES_SHARE = "0.7"
+
+
+class SpecGap(AssertionError):
+    """Product behavior does not yet match the UC-15-D / UC-15-G specification."""
+
+
+def product_gap(gap_id: str, reason: str):
+    return pytest.mark.xfail(strict=True, raises=SpecGap, reason=f"{gap_id}: {reason}")
+
+
+def require_spec(condition: bool, actual: str) -> None:
+    if not condition:
+        raise SpecGap(actual)
+
+
+def money(amount: Any, currency: str = "TWD") -> dict[str, str]:
+    return {"amount": str(amount), "currency": currency}
+
+
+def auth(persona: str) -> str:
+    return PERSONAS_BY_KEY[persona].authorization
+
+
+class DualRoleSyntheticAuthenticator(SyntheticAuthenticator):
+    """Extend fixed synthetic personas with two dual-role SoD test tokens."""
+
+    def authenticate(self, request):
+        header = request.headers.get("authorization")
+        if header == COMMISSION_MAKER_CHECKER_AUTH:
+            base = super().authenticate(
+                replace(request, headers={"authorization": auth("commission-operator")})
+            )
+            return replace(base, roles=frozenset({"commission_operator", "commission_approver"}))
+        if header == PAYROLL_MAKER_CHECKER_AUTH:
+            base = super().authenticate(
+                replace(request, headers={"authorization": auth("payroll-operator")})
+            )
+            return replace(base, roles=frozenset({"payroll_operator", "commission_approver"}))
+        return super().authenticate(request)
+
+
+class BonusPlatform:
+    """In-process assembled FastAPI platform helper for UC-15-D and UC-15-G."""
+
+    def __init__(self, client: TestClient, runtime: PlatformRuntime) -> None:
+        self.client = client
+        self.runtime = runtime
+        self.world = existing_world(runtime)
+        assert self.world is not None
+        self.tenant_id = self.world.tenant_id
+        self.demo = seed.Seeder(client, self.world)
+        self.config: dict[str, Any] = {}
+        self.business: dict[str, Any] = {}
+
+    def seed_base(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        self.config = seed.seed_configuration(self.demo)
+        self.business = seed.seed_business_configuration(self.demo)
+        return self.config, self.business
+
+    def onboard_paid(
+        self,
+        member: str,
+        display_name: str,
+        phone: str,
+        *,
+        salesperson: str | None = "sales",
+        assign_maintenance: bool = True,
+    ) -> dict[str, Any]:
+        customer = seed.onboard_customer(
+            self.demo, self.config, member, display_name, phone, salesperson=salesperson
+        )
+        if assign_maintenance and salesperson:
+            customer["maintenance_assignment_id"] = seed.assign_owner(
+                self.demo, customer["customer_id"], salesperson
+            )
+        return customer
+
+    def pay_accepted_customer(self, customer: dict[str, Any], annual_fee: str = "36000.00") -> dict[str, Any]:
+        """Complete invoice, payment intent and payment confirmation for an accepted customer."""
+        contract_id = customer["contract_id"]
+        application_id = customer["application_id"]
+        contract = self.demo.call("contract-operator", "GET", f"/contracts/{contract_id}").body
+        service_row = contract["services"][0]
+        untaxed = f"{float(annual_fee) / 1.05:.2f}"
+        tax = f"{float(annual_fee) - float(untaxed):.2f}"
+        invoice_body = self.demo.call("finance-operator", "POST", "/finance/invoices", {
+            "customer_id": customer["customer_id"],
+            "contract_id": contract_id,
+            "invoice_date": self.demo.now.date().isoformat(),
+            "due_date": (self.demo.now + timedelta(days=14)).date().isoformat(),
+            "invoice_type": "service",
+            "lines": [{
+                "contract_service_id": service_row["contract_service_id"],
+                "service_code": service_row["service_code"],
+                "service_period_start": service_row["service_period_start"][:10],
+                "service_period_end": service_row["service_period_end"][:10],
+                "quantity": 1,
+                "untaxed_service_amount": money(untaxed),
+                "tax_amount": money(tax),
+                "tax_code": seed.TAX_CODE,
+                "tax_mapping_version": seed.TAX_MAPPING_VERSION,
+            }],
+        }).body
+        invoice_id = invoice_body["id"]
+        invoice_line_id = invoice_body["lines"][0]["invoice_line_id"]
+        intent_id = self.demo.call("finance-operator", "POST", "/finance/payment-intents", {
+            "application_id": application_id,
+            "invoice_id": invoice_id,
+            "amount": money(annual_fee),
+            "method": "card",
+            "return_route": "application_progress",
+        }).body["id"]
+        receipt = self.demo.asset(f"payment receipt {intent_id}", content=f"synthetic receipt {intent_id}")
+        self.demo.call("payment-adapter", "POST", "/webhooks/payments", {
+            "event_id": str(uuid4()),
+            "provider_transaction_ref": f"ptx-{intent_id[:8]}",
+            "payment_intent_id": intent_id,
+            "status": "paid",
+            "amount": money(annual_fee),
+            "provider_occurred_at": seed.iso(self.demo.now),
+            "evidence_asset_id": receipt.asset_id,
+        }, headers=self.demo.webhook_headers("payment-provider-01"))
+        self.world.tick()
+        payment_id = seed.latest_event(
+            self.world, "finance.payment_confirmed", application_id=application_id
+        )["payload"]["payment_id"]
+        customer.update(
+            invoice_id=invoice_id,
+            invoice_line_id=invoice_line_id,
+            payment_intent_id=intent_id,
+            payment_id=payment_id,
+            contract_service_id=service_row["contract_service_id"],
+            stage="effective",
+        )
+        return customer
+
+    def onboard_paid_with_disputed_conversion(
+        self, member: str, display_name: str, phone: str
+    ) -> dict[str, Any]:
+        """Onboard a paid customer whose M10 conversion claim is marked disputed.
+
+        Follow-up activity is recorded BEFORE payment so M10 temporal causality
+        passes when the supervisor later adjudicates the dispute as approved.
+        """
+        customer = seed.onboard_customer(
+            self.demo, self.config, member, display_name, phone, stop_after="accepted"
+        )
+        customer.update(seed._follow_up(self.demo, customer["customer_id"], "sales"))
+        self.pay_accepted_customer(customer)
+        opportunity = self.demo.call("sales", "GET", f"/crm/opportunities/{customer['opportunity_id']}")
+        claim = self.demo.call("sales", "POST", f"/crm/opportunities/{customer['opportunity_id']}/conversion-claims", {
+            "application_id": customer["application_id"],
+            "contract_id": customer["contract_service_id"],
+            "finance_transaction_ref": customer["payment_id"],
+            "sales_activity_ids": [customer["sales_activity_id"]],
+            "conversion_type": "new_subscription",
+            "claimed_salesperson_id": self.demo.actor("sales"),
+            "reason_code": "disputed_claim_setup",
+        }, etag=opportunity.etag)
+        dispute_evidence = self.demo.asset(f"dispute evidence {claim.body['id']}")
+        disputed = self.demo.call("sales-supervisor", "POST", f"/crm/conversions/{claim.body['id']}/decision", {
+            "decision": "dispute",
+            "reason_code": "pending_attribution_review",
+            "causality_evidence_asset_id": dispute_evidence.asset_id,
+        }, etag=claim.etag)
+        assert disputed.body["state"] == "disputed"
+        assert disputed.body["version"] == 2
+        self.world.tick()
+        customer.update(
+            conversion_id=claim.body["id"],
+            conversion_state=disputed.body["state"],
+            conversion_etag=disputed.etag,
+        )
+        return customer
+
+    def recognize_month(self) -> tuple[str, str, str, str]:
+        period_start, period_end = seed._month(self.demo.now)
+        cutoff_iso = seed.iso(datetime.now(timezone.utc) + timedelta(seconds=5))
+        revenue_run = self.demo.call("finance-operator", "POST", "/finance/revenue-runs", {
+            "period_start": period_start,
+            "period_end": period_end,
+            "recognition_policy_version": "service_period_straight_line_v1",
+            "cutoff_at": cutoff_iso,
+            "dry_run": False,
+        })
+        review = self.demo.asset(f"revenue review {revenue_run.body['id']}")
+        self.demo.call("finance-checker", "POST", f"/finance/revenue-runs/{revenue_run.body['id']}/approval", {
+            "decision": "approve",
+            "calculation_manifest_sha256": revenue_run.body["calculation_manifest_sha256"],
+            "reason_code": "schedule_reconciled",
+            "review_evidence_id": review.asset_id,
+        }, etag=revenue_run.etag)
+        self.world.tick()
+        return period_start, period_end, revenue_run.body["id"], cutoff_iso
+
+    def raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        authorization: str,
+        body: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        if_match: str | None = None,
+        headers: dict[str, str] | None = None,
+    ):
+        sent = {"Authorization": authorization}
+        if idempotency_key is not None:
+            sent["Idempotency-Key"] = idempotency_key
+        elif method != "GET":
+            sent["Idempotency-Key"] = f"test-{uuid4()}"
+        if if_match is not None:
+            sent["If-Match"] = if_match
+        if headers:
+            sent.update(headers)
+        return self.client.request(
+            method,
+            f"/api/v1{path}",
+            json=body if method != "GET" else None,
+            headers=sent,
+        )
+
+    def policy_body(self, **overrides: Any) -> dict[str, Any]:
+        # All numeric rates and mode selections below are synthetic trial values.
+        year_start = self.demo.now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        body: dict[str, Any] = {
+            "policy_code": f"trial-{uuid4().hex[:8]}",
+            "effective_from": seed.iso(year_start),
+            "base_pool_rate": TRIAL_RATE,
+            "marketing_year_1": TRIAL_MARKETING_YEAR_1,
+            "marketing_year_2": TRIAL_MARKETING_YEAR_2,
+            "marketing_year_3_auto": TRIAL_MARKETING_YEAR_3_AUTO,
+            "assisted_marketing_share": TRIAL_ASSISTED_MARKETING_SHARE,
+            "assisted_sales_share": TRIAL_ASSISTED_SALES_SHARE,
+            "allocation_interpretation": "marketing_decay_only",
+            "age_anchor": "first_paid_effective_start",
+            "service_lineage_rule": "sticky_assisted_share",
+            "year3_assisted_marketing_rule": "zero_unless_continuous_auto",
+            "pool_policy_version": self.business["pool_policy_version"],
+            "recognition_policy_version": "service_period_straight_line_v1",
+            "rounding_mode": "ROUND_HALF_UP",
+            "rounding_scale": 2,
+        }
+        body.update(overrides)
+        return body
+
+    def create_policy(self, **overrides: Any) -> tuple[dict[str, Any], str]:
+        response = self.raw(
+            "POST",
+            "/commissions/policies",
+            authorization=auth("commission-operator"),
+            body=self.policy_body(**overrides),
+        )
+        assert response.status_code == 201, response.text
+        return response.json(), response.headers["ETag"]
+
+    def approve_policy(
+        self,
+        policy: dict[str, Any],
+        etag: str,
+        *,
+        approved_base_pool_rate: str = TRIAL_RATE,
+        effective_from: str | None = None,
+        reason_code: str = "trial_finance_approved",
+    ) -> tuple[dict[str, Any], str]:
+        evidence = self.demo.asset(f"policy approval {policy['id']}")
+        response = self.raw(
+            "POST",
+            f"/commissions/policies/{policy['id']}/approval",
+            authorization=auth("commission-approver"),
+            body={
+                "decision": "approve",
+                "policy_sha256": policy["policy_sha256"],
+                "approved_base_pool_rate": approved_base_pool_rate,
+                "parameter_decision_evidence_asset_id": evidence.asset_id,
+                "effective_from": effective_from or policy["effective_from"],
+                "reason_code": reason_code,
+            },
+            if_match=etag,
+        )
+        assert response.status_code == 200, response.text
+        return response.json(), response.headers["ETag"]
+
+    def create_and_approve_run(
+        self,
+        policy_id: str,
+        period_start: str,
+        period_end: str,
+        cutoff_iso: str,
+        *,
+        recognition_ids: list[str] | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        payload: dict[str, Any] = {
+            "policy_id": policy_id,
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+        }
+        if recognition_ids is not None:
+            payload["recognition_ids"] = recognition_ids
+        created = self.raw(
+            "POST", "/commissions/runs", authorization=auth("commission-operator"), body=payload
+        )
+        assert created.status_code == 202, created.text
+        run_id = created.json()["id"]
+        self.world.tick()
+        calculated = self.raw(
+            "GET", f"/commissions/runs/{run_id}", authorization=auth("commission-approver")
+        )
+        assert calculated.status_code == 200, calculated.text
+        assert calculated.json()["state"] == "calculated"
+        approved = self.raw(
+            "POST",
+            f"/commissions/runs/{run_id}/approval",
+            authorization=auth("commission-approver"),
+            body={"decision": "approve", "reason_code": "independent_review"},
+            if_match=calculated.headers["ETag"],
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["state"] == "approved"
+        return approved.json(), approved.headers["ETag"]
+
+    def create_payout_batch(self, run_ids: list[str], period_start: str) -> tuple[dict[str, Any], str]:
+        created = self.raw(
+            "POST",
+            "/commissions/payout-batches",
+            authorization=auth("payroll-operator"),
+            body={
+                "approved_run_ids": run_ids,
+                "payout_period": period_start[:7],
+                "payroll_mapping_version": "payroll-v1",
+            },
+        )
+        assert created.status_code == 202, created.text
+        batch_id = created.json()["id"]
+        self.world.tick()
+        fetched = self.raw(
+            "GET", f"/commissions/payout-batches/{batch_id}", authorization=auth("commission-approver")
+        )
+        assert fetched.status_code == 200, fetched.text
+        assert fetched.json()["state"] == "approval_pending"
+        return fetched.json(), fetched.headers["ETag"]
+
+    def approve_payout_batch(self, batch_id: str, etag: str) -> tuple[dict[str, Any], str]:
+        approved = self.raw(
+            "POST",
+            f"/commissions/payout-batches/{batch_id}/approval",
+            authorization=auth("commission-approver"),
+            body={"decision": "approve", "reason_code": "control_total_checked"},
+            if_match=etag,
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["state"] == "approved"
+        return approved.json(), approved.headers["ETag"]
+
+    def acknowledge_payout_batch(
+        self,
+        batch: dict[str, Any],
+        *,
+        status: str,
+        accepted_entry_ids: list[str],
+        rejected_entry_ids: list[str],
+        event_id: str | None = None,
+        external_batch_ref: str = "synthetic-payroll-ref",
+        evidence_id: str | None = None,
+        idempotency_key: str | None = None,
+    ):
+        receipt_id = evidence_id or self.demo.asset(f"payroll ack {batch['id']}").asset_id
+        body = {
+            "event_id": event_id or str(uuid4()),
+            "external_batch_ref": external_batch_ref,
+            "control_sha256": batch["control_sha256"],
+            "status": status,
+            "accepted_entry_ids": accepted_entry_ids,
+            "rejected_entry_ids": rejected_entry_ids,
+            "acknowledgement_evidence_id": receipt_id,
+        }
+        return self.raw(
+            "POST",
+            f"/commissions/payout-batches/{batch['id']}/acknowledgement",
+            authorization=auth("payroll-adapter"),
+            body=body,
+            idempotency_key=idempotency_key,
+        ), receipt_id, body
+
+    def entries_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        response = self.raw(
+            "GET", "/commissions/entries?limit=200", authorization=auth("commission-approver")
+        )
+        assert response.status_code == 200, response.text
+        return [item for item in response.json()["items"] if item["run_id"] == run_id]
+
+    def confirm_earned_refund(
+        self, customer: dict[str, Any], recognition_id: str, amount: int
+    ) -> tuple[str, str, dict[str, Any], dict[str, str]]:
+        """Execute and confirm a synthetic earned refund via formal M14 routes and webhook."""
+        req_evidence = self.demo.asset(f"refund request {uuid4()}")
+        body = {
+            "customer_id": customer["customer_id"],
+            "contract_id": customer["contract_id"],
+            "original_payment_id": customer["payment_id"],
+            "reason_code": "synthetic_late_refund",
+            "requested_amount": money(amount),
+            "calculation_policy_version": "synthetic-trial-refund-v1",
+            "customer_request_evidence_id": req_evidence.asset_id,
+            "allocations": [{
+                "invoice_line_ref": customer["invoice_line_id"],
+                "recognition_id": recognition_id,
+                "unearned_amount": money(0),
+                "earned_reversal_amount": money(amount),
+                "tax_adjustment_amount": money(0),
+            }],
+        }
+        preview = self.demo.call("finance-operator", "POST", "/finance/refunds/preview", body).body
+        refund = self.demo.call(
+            "finance-operator",
+            "POST",
+            "/finance/refunds",
+            {**body, "preview_sha256": preview["preview_sha256"]},
+        )
+        refund_id = refund.body["id"]
+        path = f"/finance/refunds/{refund_id}"
+        approval_ev = self.demo.asset(f"refund approval {refund_id}")
+        approved = self.demo.call("finance-checker", "POST", f"{path}/approval", {
+            "decision": "approve",
+            "reason_code": "synthetic_verified",
+            "evidence_asset_ids": [approval_ev.asset_id],
+        }, etag=refund.etag)
+        provider_key = f"trial-refund-{refund_id}"
+        self.demo.service("M14", "refund_provider").register(provider_key, "timeout")
+        executed = self.demo.call("refund-service", "POST", f"{path}/execution", {
+            "approval_record_id": refund_id,
+            "original_payment_id": customer["payment_id"],
+            "provider_idempotency_key": provider_key,
+            "last_provider_status": "not_submitted",
+        }, etag=approved.etag, expect=(202,))
+        assert executed.body["state"] == "reconciliation_required"
+        receipt_id = self.demo.asset(f"refund receipt {refund_id}").asset_id
+        callback_body = {
+            "event_id": str(uuid4()),
+            "refund_id": refund_id,
+            "provider_refund_ref": f"synthetic-ref-{refund_id}",
+            "status": "confirmed",
+            "amount": money(amount),
+            "provider_occurred_at": seed.iso(self.demo.now),
+            "evidence_asset_id": receipt_id,
+        }
+        callback_headers = self.demo.webhook_headers("payment-provider-01")
+        result = self.demo.call(
+            "payment-adapter", "POST", "/webhooks/refunds", callback_body, headers=callback_headers
+        ).body
+        assert result["status"] == "accepted"
+        self.world.tick()
+        return refund_id, receipt_id, callback_body, callback_headers
+
+    def m12_snapshot(self):
+        return self.world.modules["M12"].repository.snapshot()
+
+    def m14_snapshot(self):
+        return self.world.modules["M14"].repository.snapshot()
+
+
+@pytest.fixture
+def env():
+    runtime = PlatformRuntime.bootstrap(
+        PlatformConfig(environment="test", synthetic_providers=True),
+        authenticator=DualRoleSyntheticAuthenticator(),
+    )
+    with TestClient(create_app(runtime)) as client:
+        platform = BonusPlatform(client, runtime)
+        platform.seed_base()
+        yield platform
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: UC-15-D E02 & E03
+# ---------------------------------------------------------------------------
+
+
+def test_uc15_d_e02_unknown_payout_keeps_unpaid_payable_blocks_second_payout_and_settles_on_receipt(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    run, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"], period_start, period_end, cutoff_iso
+    )
+    entries = env.entries_for_run(run["id"])
+    payable_ids = sorted(e["id"] for e in entries if e["recipient_type"] in {"marketing", "sales"})
+    assert len(payable_ids) == 2
+
+    batch, batch_etag = env.create_payout_batch([run["id"]], period_start)
+    assert batch["version"] == 1
+    assert batch["state"] == "approval_pending"
+    audits_before = len(env.m12_snapshot().audit_events)
+
+    # Maker self-approval rejected with 403 segregation_conflict.
+    self_approve = env.raw(
+        "POST",
+        f"/commissions/payout-batches/{batch['id']}/approval",
+        authorization=PAYROLL_MAKER_CHECKER_AUTH,
+        body={"decision": "approve", "reason_code": "self_check"},
+        if_match=batch_etag,
+    )
+    assert self_approve.status_code == 403
+    assert self_approve.json()["code"] == "segregation_conflict"
+
+    # Unauthorized role rejected with 403.
+    wrong_role = env.raw(
+        "POST",
+        f"/commissions/payout-batches/{batch['id']}/approval",
+        authorization=auth("finance-operator"),
+        body={"decision": "approve", "reason_code": "wrong_role"},
+        if_match=batch_etag,
+    )
+    assert wrong_role.status_code == 403
+
+    # Stale version rejected with 412.
+    stale = env.raw(
+        "POST",
+        f"/commissions/payout-batches/{batch['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={"decision": "approve", "reason_code": "stale_try"},
+        if_match='"99"',
+    )
+    assert stale.status_code == 412
+    assert stale.json()["code"] == "stale_version"
+    assert stale.json()["current_version"] == 1
+
+    # Distinct approver succeeds; replay with same Idempotency-Key does not duplicate.
+    approve_key = f"batch-approve-{uuid4()}"
+    approved = env.raw(
+        "POST",
+        f"/commissions/payout-batches/{batch['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={"decision": "approve", "reason_code": "control_total_checked"},
+        if_match=batch_etag,
+        idempotency_key=approve_key,
+    )
+    assert approved.status_code == 200
+    assert approved.headers["Idempotency-Replayed"] == "false"
+    assert approved.json()["state"] == "approved"
+    assert approved.json()["version"] == 2
+    assert approved.json()["export_asset_id"] is None
+
+    audits_after_approve = env.m12_snapshot().audit_events
+    assert len(audits_after_approve) > audits_before
+    assert any(
+        ev.action == "m12.approve_commission_payout_batch"
+        and ev.aggregate_id == batch["id"]
+        and ev.aggregate_version == 2
+        and ev.result == "succeeded"
+        for ev in audits_after_approve
+    )
+    assert any(
+        ev.action == "m12.approve_commission_payout_batch"
+        and ev.result == "rejected"
+        and ev.reason_code == "segregation_conflict"
+        for ev in audits_after_approve
+    )
+
+    replayed = env.raw(
+        "POST",
+        f"/commissions/payout-batches/{batch['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={"decision": "approve", "reason_code": "control_total_checked"},
+        if_match=batch_etag,
+        idempotency_key=approve_key,
+    )
+    assert replayed.status_code == 200
+    assert replayed.headers["Idempotency-Replayed"] == "true"
+    assert replayed.json()["version"] == 2
+    assert len(env.m12_snapshot().audit_events) == len(audits_after_approve)
+
+    # While payout receipt is unknown: remains unpaid payable and blocks second payout batch.
+    snap = env.m12_snapshot()
+    stored_batch = snap.payout_batches[(env.tenant_id, batch["id"])]
+    assert stored_batch.paid_at is None
+    assert all(line.accepted is None for line in snap.payout_lines.values() if line.batch_id == batch["id"])
+    assert all(e["state"] == "approved" for e in env.entries_for_run(run["id"]) if e["id"] in payable_ids)
+
+    second_batch = env.raw(
+        "POST",
+        "/commissions/payout-batches",
+        authorization=auth("payroll-operator"),
+        body={
+            "approved_run_ids": [run["id"]],
+            "payout_period": period_start[:7],
+            "payroll_mapping_version": "payroll-v1",
+        },
+    )
+    assert second_batch.status_code == 409
+    assert second_batch.json()["code"] == "entry_already_batched"
+    assert len(env.m12_snapshot().payout_batches) == 1
+
+    # Querying the original payout batch is read-only and returns the exact same batch.
+    queried = env.raw(
+        "GET", f"/commissions/payout-batches/{batch['id']}", authorization=auth("payroll-operator")
+    )
+    assert queried.status_code == 200
+    assert queried.json()["id"] == batch["id"]
+    assert queried.json()["version"] == 2
+    assert queried.json()["state"] == "approved"
+    assert queried.json()["control_sha256"] == approved.json()["control_sha256"]
+
+    # Delayed receipt confirms payment; duplicate webhook event_id with new Idempotency-Key deduplicates.
+    ack_event_id = str(uuid4())
+    ack_resp, ack_evidence_id, ack_body = env.acknowledge_payout_batch(
+        approved.json(),
+        status="accepted",
+        accepted_entry_ids=payable_ids,
+        rejected_entry_ids=[],
+        event_id=ack_event_id,
+        idempotency_key=f"ack-first-{uuid4()}",
+    )
+    assert ack_resp.status_code == 202
+    assert ack_resp.json()["state"] == "acknowledged"
+    assert ack_resp.json()["version"] == 3
+    assert ack_resp.json()["export_asset_id"] == ack_evidence_id
+
+    snap_paid = env.m12_snapshot()
+    paid_batch = snap_paid.payout_batches[(env.tenant_id, batch["id"])]
+    assert paid_batch.paid_at is not None
+    assert paid_batch.ack_event_ids == (ack_event_id,)
+    assert all(line.accepted is True for line in snap_paid.payout_lines.values() if line.batch_id == batch["id"])
+    assert all(e["state"] == "exported" for e in env.entries_for_run(run["id"]) if e["id"] in payable_ids)
+
+    dup_ack = env.raw(
+        "POST",
+        f"/commissions/payout-batches/{batch['id']}/acknowledgement",
+        authorization=auth("payroll-adapter"),
+        body=ack_body,
+        idempotency_key=f"ack-replay-{uuid4()}",
+    )
+    assert dup_ack.status_code == 202
+    assert dup_ack.json()["version"] == 3
+    assert env.m12_snapshot().payout_batches[(env.tenant_id, batch["id"])].ack_event_ids == (ack_event_id,)
+
+
+def test_uc15_d_e02_late_refund_after_paid_batch_creates_linked_adjustment_once_and_preserves_batch(env: BonusPlatform):
+    customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    run, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"], period_start, period_end, cutoff_iso
+    )
+    payable_entries = [e for e in env.entries_for_run(run["id"]) if e["recipient_type"] in {"marketing", "sales"}]
+    batch, batch_etag = env.create_payout_batch([run["id"]], period_start)
+    approved_batch, _ = env.approve_payout_batch(batch["id"], batch_etag)
+    ack_resp, _, _ = env.acknowledge_payout_batch(
+        approved_batch,
+        status="accepted",
+        accepted_entry_ids=[e["id"] for e in payable_entries],
+        rejected_entry_ids=[],
+    )
+    assert ack_resp.status_code == 202
+
+    before = env.m12_snapshot()
+    recognition_id = next(iter(env.m14_snapshot().revenue_recognitions.values())).id
+
+    # Late earned refund of 500 TWD under trial policy 10% (30/70): marketing -15, sales -35.
+    refund_id, receipt_id, callback_body, callback_headers = env.confirm_earned_refund(
+        customer, recognition_id, 500
+    )
+    trace_resp = env.raw(
+        "GET", f"/commissions/refunds/{refund_id}/trace", authorization=auth("commission-operator")
+    )
+    assert trace_resp.status_code == 200
+    trace = trace_resp.json()
+    assert len(trace["items"]) == 2
+
+    expected_offsets = {"marketing": "-15", "sales": "-35"}
+    by_entry_type = {e["id"]: e["recipient_type"] for e in payable_entries}
+    created_ids: dict[str, str] = {}
+    for item in trace["items"]:
+        rtype = by_entry_type[item["original_entry_id"]]
+        assert item["original_run_id"] == run["id"]
+        assert item["proposed_adjustment"] == money(expected_offsets[rtype])
+        adj_body = {
+            "original_entry_id": item["original_entry_id"],
+            "refund_id": refund_id,
+            "attributable_recognition_id": item["recognition_id"],
+            "adjustment_amount": item["proposed_adjustment"],
+            "reason_code": "late_refund_clawback",
+            "evidence_asset_id": receipt_id,
+        }
+        adj_key = f"late-adj-{uuid4()}"
+        first = env.raw(
+            "POST", "/commissions/adjustments", authorization=auth("commission-operator"),
+            body=adj_body, idempotency_key=adj_key,
+        )
+        assert first.status_code == 201
+        assert first.headers["Idempotency-Replayed"] == "false"
+        assert first.json()["payroll_offset_allowed"] is False
+        assert first.json()["original_recipient_id"] == item["original_recipient_id"]
+        created_ids[item["original_entry_id"]] = first.json()["id"]
+
+        # Same Idempotency-Key replays cached response.
+        same_key = env.raw(
+            "POST", "/commissions/adjustments", authorization=auth("commission-operator"),
+            body=adj_body, idempotency_key=adj_key,
+        )
+        assert same_key.status_code == 201
+        assert same_key.headers["Idempotency-Replayed"] == "true"
+        assert same_key.json()["id"] == first.json()["id"]
+
+        # Different Idempotency-Key still deduplicates by (original_entry_id, refund_id).
+        diff_key = env.raw(
+            "POST", "/commissions/adjustments", authorization=auth("commission-operator"),
+            body=adj_body, idempotency_key=f"late-adj-retry-{uuid4()}",
+        )
+        assert diff_key.status_code == 201
+        assert diff_key.json()["id"] == first.json()["id"]
+
+    # Replaying refund webhook returns duplicate and creates no extra adjustment.
+    dup_cb = env.demo.call(
+        "payment-adapter", "POST", "/webhooks/refunds", callback_body, headers=callback_headers
+    ).body
+    assert dup_cb["status"] == "duplicate"
+    env.world.tick()
+
+    after = env.m12_snapshot()
+    assert len(after.adjustments) == 2
+    for adj in after.adjustments.values():
+        assert adj.prepared_by != adj.approved_by
+        assert adj.recovery_method == "manual_review"
+    assert sorted(
+        ev.payload["adjustment_id"]
+        for ev in after.outbox.values()
+        if ev.event_type == "commission.adjustment_recorded"
+    ) == sorted(created_ids.values())
+    # Historical run, entries, payout batch and lines are completely untouched.
+    assert after.runs == before.runs
+    assert after.entries == before.entries
+    assert after.payout_batches == before.payout_batches
+    assert after.payout_lines == before.payout_lines
+
+
+def test_uc15_d_e03_missing_policy_rate_or_decay_mode_only_previews_and_full_payout_rejection_rebatches(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+
+    missing_rate, _ = env.create_policy(base_pool_rate=None)
+    missing_mode, mode_etag = env.create_policy(allocation_interpretation="unresolved")
+
+    for policy, expected_flag in (
+        (missing_rate, "base_pool_rate:unresolved_simulated_as_zero"),
+        (missing_mode, "allocation_interpretation:unresolved"),
+    ):
+        preview = env.raw(
+            "POST",
+            "/commissions/previews",
+            authorization=auth("commission-operator"),
+            body={
+                "policy_id": policy["id"],
+                "period_start": period_start,
+                "period_end": period_end,
+                "revenue_cutoff_at": cutoff_iso,
+            },
+        )
+        assert preview.status_code == 201
+        assert preview.json()["live_payable"] is False
+        assert expected_flag in preview.json()["unapproved_assumptions"]
+
+        live_attempt = env.raw(
+            "POST",
+            "/commissions/runs",
+            authorization=auth("commission-operator"),
+            body={
+                "policy_id": policy["id"],
+                "period_start": period_start,
+                "period_end": period_end,
+                "revenue_cutoff_at": cutoff_iso,
+            },
+        )
+        assert live_attempt.status_code == 422
+        assert live_attempt.json()["code"] == "policy_not_approved"
+
+    assert len(env.m12_snapshot().runs) == 0
+
+    # Approving a policy whose decay mode is unresolved is rejected with 409.
+    ev = env.demo.asset("unresolved mode approval attempt")
+    approve_unresolved = env.raw(
+        "POST",
+        f"/commissions/policies/{missing_mode['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={
+            "decision": "approve",
+            "policy_sha256": missing_mode["policy_sha256"],
+            "approved_base_pool_rate": TRIAL_RATE,
+            "parameter_decision_evidence_asset_id": ev.asset_id,
+            "effective_from": missing_mode["effective_from"],
+            "reason_code": "invalid_unresolved_mode",
+        },
+        if_match=mode_etag,
+    )
+    assert approve_unresolved.status_code == 409
+    assert approve_unresolved.json()["code"] == "policy_unresolved_rules"
+
+    # Once a complete policy is approved, run succeeds; full payout rejection allows re-batching.
+    complete_draft, complete_etag = env.create_policy()
+    approved_policy, _ = env.approve_policy(complete_draft, complete_etag)
+    run, _ = env.create_and_approve_run(approved_policy["id"], period_start, period_end, cutoff_iso)
+    payable_ids = sorted(
+        e["id"] for e in env.entries_for_run(run["id"]) if e["recipient_type"] in {"marketing", "sales"}
+    )
+
+    batch1, batch1_etag = env.create_payout_batch([run["id"]], period_start)
+    approved_batch1, _ = env.approve_payout_batch(batch1["id"], batch1_etag)
+    rej_resp, _, _ = env.acknowledge_payout_batch(
+        approved_batch1,
+        status="rejected",
+        accepted_entry_ids=[],
+        rejected_entry_ids=payable_ids,
+    )
+    assert rej_resp.status_code == 202
+    assert rej_resp.json()["state"] == "failed"
+
+    snap_rej = env.m12_snapshot()
+    assert snap_rej.payout_batches[(env.tenant_id, batch1["id"])].paid_at is None
+    assert all(line.accepted is False for line in snap_rej.payout_lines.values() if line.batch_id == batch1["id"])
+    assert all(e["state"] == "approved" for e in env.entries_for_run(run["id"]) if e["id"] in payable_ids)
+
+    batch2, batch2_etag = env.create_payout_batch([run["id"]], period_start)
+    assert batch2["id"] != batch1["id"]
+    approved_batch2, _ = env.approve_payout_batch(batch2["id"], batch2_etag)
+    ack2, _, _ = env.acknowledge_payout_batch(
+        approved_batch2,
+        status="accepted",
+        accepted_entry_ids=payable_ids,
+        rejected_entry_ids=[],
+    )
+    assert ack2.status_code == 202
+    assert ack2.json()["state"] == "acknowledged"
+    assert env.m12_snapshot().payout_batches[(env.tenant_id, batch1["id"])].status == "reversed"
+
+
+@product_gap(
+    "G1",
+    "acknowledge_commission_payout_batch rejects status='unknown' and M12 exposes no external payout lookup route or unknown state",
+)
+def test_uc15_d_e02_gap_g1_unknown_payout_has_no_explicit_unknown_state_or_original_lookup_command(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    run, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"], period_start, period_end, cutoff_iso
+    )
+    batch, batch_etag = env.create_payout_batch([run["id"]], period_start)
+    approved_batch, _ = env.approve_payout_batch(batch["id"], batch_etag)
+    resp, _, _ = env.acknowledge_payout_batch(
+        approved_batch,
+        status="unknown",
+        accepted_entry_ids=[],
+        rejected_entry_ids=[],
+    )
+    from modules.commissions.http import ROUTES
+
+    has_lookup_route = any("lookup" in op or "reconcil" in op or "status" in path for _, path, op in ROUTES)
+    require_spec(
+        resp.status_code in {200, 202} and has_lookup_route,
+        f"ack(status='unknown')={resp.status_code} ({resp.json().get('detail')}); has_lookup_route={has_lookup_route}",
+    )
+
+
+@product_gap(
+    "G2",
+    "CommissionAdjustment and get_refund_commission_trace omit original_payout_batch_id",
+)
+def test_uc15_d_e02_gap_g2_adjustment_and_refund_trace_omit_original_payout_batch_reference(env: BonusPlatform):
+    customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    run, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"], period_start, period_end, cutoff_iso
+    )
+    payable_entries = [e for e in env.entries_for_run(run["id"]) if e["recipient_type"] in {"marketing", "sales"}]
+    batch, batch_etag = env.create_payout_batch([run["id"]], period_start)
+    approved_batch, _ = env.approve_payout_batch(batch["id"], batch_etag)
+    ack_resp, _, _ = env.acknowledge_payout_batch(
+        approved_batch,
+        status="accepted",
+        accepted_entry_ids=[e["id"] for e in payable_entries],
+        rejected_entry_ids=[],
+    )
+    assert ack_resp.status_code == 202
+    recognition_id = next(iter(env.m14_snapshot().revenue_recognitions.values())).id
+    refund_id, receipt_id, _, _ = env.confirm_earned_refund(customer, recognition_id, 500)
+    trace = env.raw(
+        "GET", f"/commissions/refunds/{refund_id}/trace", authorization=auth("commission-operator")
+    )
+    assert trace.status_code == 200
+    item = trace.json()["items"][0]
+    adj = env.raw(
+        "POST",
+        "/commissions/adjustments",
+        authorization=auth("commission-operator"),
+        body={
+            "original_entry_id": item["original_entry_id"],
+            "refund_id": refund_id,
+            "attributable_recognition_id": item["recognition_id"],
+            "adjustment_amount": item["proposed_adjustment"],
+            "reason_code": "batch_ref_check",
+            "evidence_asset_id": receipt_id,
+        },
+    )
+    assert adj.status_code == 201
+    trace_has_batch = any("batch" in key for key in item)
+    adj_has_batch = any("batch" in key for key in adj.json())
+    require_spec(
+        trace_has_batch and adj_has_batch,
+        f"trace_item_keys={sorted(item.keys())}; adjustment_keys={sorted(adj.json().keys())}",
+    )
+
+
+@product_gap(
+    "G3",
+    "partial payout acknowledgement transitions the whole batch to paid and reports rejected entry as exported",
+)
+def test_uc15_d_e03_gap_g3_partial_payout_rejection_marks_rejected_entry_as_exported(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    run, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"], period_start, period_end, cutoff_iso
+    )
+    payable = [e for e in env.entries_for_run(run["id"]) if e["recipient_type"] in {"marketing", "sales"}]
+    accepted_entry, rejected_entry = payable[0], payable[1]
+    batch, batch_etag = env.create_payout_batch([run["id"]], period_start)
+    approved_batch, _ = env.approve_payout_batch(batch["id"], batch_etag)
+    ack_resp, _, _ = env.acknowledge_payout_batch(
+        approved_batch,
+        status="partial",
+        accepted_entry_ids=[accepted_entry["id"]],
+        rejected_entry_ids=[rejected_entry["id"]],
+    )
+    assert ack_resp.status_code == 202
+    entries_after = {e["id"]: e for e in env.entries_for_run(run["id"])}
+    require_spec(
+        entries_after[rejected_entry["id"]]["state"] != "exported",
+        f"rejected_entry_state={entries_after[rejected_entry['id']]['state']!r} despite accepted=False",
+    )
+
+
+@product_gap(
+    "G4",
+    "after partial payout rejection, rejected entry stays blocked by entry_already_batched and cannot be re-batched",
+)
+def test_uc15_d_e03_gap_g4_partial_payout_rejection_blocks_rebatching_failed_entry_without_repaying_accepted(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    run, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"], period_start, period_end, cutoff_iso
+    )
+    payable = [e for e in env.entries_for_run(run["id"]) if e["recipient_type"] in {"marketing", "sales"}]
+    accepted_entry, rejected_entry = payable[0], payable[1]
+    batch, batch_etag = env.create_payout_batch([run["id"]], period_start)
+    approved_batch, _ = env.approve_payout_batch(batch["id"], batch_etag)
+    ack_resp, _, _ = env.acknowledge_payout_batch(
+        approved_batch,
+        status="partial",
+        accepted_entry_ids=[accepted_entry["id"]],
+        rejected_entry_ids=[rejected_entry["id"]],
+    )
+    assert ack_resp.status_code == 202
+    retry_batch = env.raw(
+        "POST",
+        "/commissions/payout-batches",
+        authorization=auth("payroll-operator"),
+        body={
+            "approved_run_ids": [run["id"]],
+            "payout_period": period_start[:7],
+            "payroll_mapping_version": "payroll-v1",
+        },
+    )
+    require_spec(
+        retry_batch.status_code == 202,
+        f"status={retry_batch.status_code}, code={retry_batch.json().get('code')}",
+    )
