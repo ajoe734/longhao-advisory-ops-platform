@@ -564,3 +564,107 @@ def test_gap_d_e03_lost_capacity_is_shown_on_an_accepted_quote(case):
     case.originals.service_plan = decide(case.originals.service_plan, "suspend", LIVE)
     body = ok(case.send(OPS, "GET", f"{QUOTES}/{case.id}/acceptance", version=case.version))
     assert not body["accepted"] or tells(body, "capacity", "risk", "blocked"), body
+
+
+# UC-13-E
+
+
+@pytest.mark.parametrize("ending", ["rejected", "expired"])
+def test_e_n01_a_refused_or_expired_offer_closes_and_the_member_keeps_the_original_service(host, case, ending):
+    with untouched(host):
+        case.approved()
+        if ending == "rejected":
+            assert ok(case.receipt("rejected"))["status"] == "rejected"
+        else:
+            case.originals.now = END
+            with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+                answer(case.receipt("accepted"))
+        with case.refuses(409, "QUOTE_PREVIEW_UNAVAILABLE") as answer:
+            answer(case.preview())
+        with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+            answer(case.review("withdraw", "已結束的提案不能再撤回"))
+        assert not case.accepted()
+        if ending == "rejected":
+            # A later acceptance cannot overturn the refusal. Both answers stay for someone to settle.
+            assert ok(case.receipt("accepted"))["status"] == "conflict"
+            assert not case.accepted() and case.read()["receipts"] == ["rejected", "accepted"]
+
+
+@pytest.mark.parametrize("sent", [False, True], ids=["unsent", "delivered"])
+def test_e_e01_a_withdrawn_approval_stops_the_offer_and_new_terms_need_a_new_consent(host, case, sent):
+    with untouched(host):
+        case.approved()
+        if sent:
+            ok(case.receipt("delivered"))
+        withdrawn = ok(case.review("withdraw", "承接容量不足"))
+        assert withdrawn["status"] == "withdrawn"
+        old = case.read()
+        assert old["withdrawn"] and old["receipts"] == (["delivered"] if sent else [])
+        with case.refuses(409, "QUOTE_PREVIEW_UNAVAILABLE") as answer:
+            answer(case.preview())
+        with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+            answer(case.receipt("accepted"))
+        replacement = ok(case.revise())
+        assert (replacement["number"], replacement["status"]) == (2, "pending_approval")
+        ok(case.review())
+        assert ok(case.preview())["fixed_price"]["amount"] == "1350.00" and not case.accepted()
+        ok(case.receipt("accepted"))
+        assert case.accepted()
+        assert case.read(version=withdrawn["version"]) == old
+
+
+@gap("G13: reading an expired quote gives the same reply as before it expired")
+def test_gap_e_n01_an_expired_quote_reads_as_expired(case):
+    before = case.approved().read()
+    case.originals.now = END
+    if case.preview().status_code != 409:
+        raise BrokenSetup(before)
+    assert case.read() != before, before
+
+
+@gap("G14: the customer's reason for refusing has nowhere to go")
+def test_gap_e_n01_a_refusal_keeps_the_customers_reason_or_says_none_was_given(case):
+    ok(case.approved().receipt("rejected"))
+    body = case.read()
+    if body["receipts"] != ["rejected"]:
+        raise BrokenSetup(body)
+    assert tells(body, "customer_reason", "refusal", "rejection", "decline"), sorted(body)
+
+
+@gap("G15: the original opportunity never learns the outcome of its quote")
+def test_gap_e_n01_the_original_opportunity_records_the_refusal(host, case):
+    due = (host.demo.now + timedelta(days=5)).isoformat()
+    created = ok(case.send(SALES, "POST", "/crm/opportunities", {
+        "customer_id": case.customer, "type": "upgrade", "service_code": QUOTE_TERMS.service_code,
+        "reason_code": "customer_request", "owner_id": str(actor_id(SALES)), "due_at": due}), 201)
+    case.assign(SALES, created["id"])
+    path = f"/crm/opportunities/{created['id']}"
+    before = ok(case.send(SALES, "GET", path))
+    ok(case.approved().receipt("rejected"))
+    host.world.tick()
+    after = ok(case.send(SALES, "GET", path))
+    assert after != before, after["state"]
+
+
+@gap("G2: losing capacity does not stop an approved quote that was not sent")
+def test_gap_e_e01_lost_capacity_stops_an_unsent_quote(case):
+    ok(case.approved().preview())
+    case.originals.service_plan = decide(case.originals.service_plan, "suspend", LIVE)
+    response = case.preview()
+    assert not response.is_success, response.status_code
+
+
+@gap("G11: withdrawing an accepted quote says nothing about a contract that may exist")
+def test_gap_e_e02_withdrawing_an_accepted_quote_checks_for_a_contract(case):
+    ok(case.approved().receipt("accepted"))
+    response = case.review("withdraw", "客戶要求取消")
+    assert tells(case.read(), "contract"), (response.status_code, response.json()["status"], sorted(case.read()))
+
+
+@gap("G16: another salesperson can quote the same service straight after a refusal")
+def test_gap_e_e03_a_refused_customer_is_not_quoted_again_by_someone_else(case):
+    ok(case.approved().receipt("rejected"))
+    other = Case(case.host, case.originals, case.customer, case.contract)
+    other.assign(OTHER_SALES, str(uuid4()))
+    response = other.create(OTHER_SALES)
+    assert not response.is_success, (response.status_code, response.json()["status"])
