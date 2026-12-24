@@ -33,7 +33,9 @@ from qa.test_ux_v4_compliance import CompanyAuthorityFixture
 from qa.test_ux_v4_matching import TwoTenantAuthenticator
 from qa.test_ux_v4_subscriptions import SubscriptionSeeder
 from test_ux5_assessment_authority import EVIDENCE, GRANT, REF, SNAPSHOT, FakeAuthority, FakeSource
-from test_ux5_plan_versions import HOUR, LIVE, QUOTE_TERMS, TERMS as PLAN_TERMS, active, blocked, decide, reading
+from test_ux5_plan_versions import (
+    HOUR, KINDS, LIVE, NOW, QUOTE_TERMS, TERMS as PLAN_TERMS, Plan, basis, blocked, decide, reading, submit,
+)
 from test_ux5_quote_commands import Sources
 
 
@@ -61,8 +63,16 @@ def actor_id(persona):
     return PERSONAS_BY_KEY[persona].principal().actor_id
 
 
+def active(host, terms=PLAN_TERMS):
+    """An approved plan of the quote's own tenant."""
+    tenant = host.world.tenant_id
+    return decide(submit(Plan.draft(
+        tenant_id=tenant, plan_id="plan-a", terms=terms, maker_id="maker-a", now=NOW,
+        bases=tuple(basis(terms, kind, tenant_id=tenant) for kind in KINDS))))
+
+
 class Originals(Sources):
-    """The server-side originals. plan() is offered for a later wiring; nothing calls it today."""
+    """The server-side originals, including the plan every sale step must pass."""
 
     def __init__(self):
         super().__init__()
@@ -192,7 +202,7 @@ def case(host):
         tenant_id=host.world.tenant_id, service_code=QUOTE_TERMS.service_code,
         offer_version=QUOTE_TERMS.offer_version, version=1, evidence_id="synthetic-policy",
         effective_from=LIVE - HOUR, valid_until=END + HOUR)
-    host.originals.service_plan = active()
+    host.originals.service_plan = active(host)
     return Case(host, host.originals, host.member["customer_id"], host.member["contract_id"])
 
 
@@ -238,14 +248,12 @@ def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host):
     assert [path for _, path in operations if not path.startswith((QUOTES, "/pricing/opportunities"))]
 
 
-@gap("G2: quote commands never ask for an approved plan")
 def test_gap_a_n01_a_plan_that_was_never_approved_cannot_be_quoted(case):
     case.originals.service_plan = None
     response = case.create()
     assert not response.is_success, (response.status_code, response.json()["status"])
 
 
-@gap("G2: quote commands never read capacity or a suspension")
 @pytest.mark.parametrize("state", ["capacity_insufficient", "suspended"])
 def test_gap_a_e03_a_plan_that_stopped_new_business_takes_no_new_quote(case, state):
     before = Case(case.host, case.originals, case.customer, case.contract)
@@ -296,7 +304,7 @@ def quote_member_service(case, **changes):
     terms = current_service(case.host, **changes)
     case.originals.policy = replace(case.originals.policy, service_code=terms["service_code"])
     case.originals.terms["terms-1"] = quoted = replace(QUOTE_TERMS, **terms)
-    plan = case.originals.service_plan = active(replace(PLAN_TERMS, **{
+    plan = case.originals.service_plan = active(case.host, replace(PLAN_TERMS, **{
         name: getattr(quoted, name) for name in ("service_code", "service_scope", "package_version_id",
                                                  "tax_mapping_version", "amount", "relationship")}))
     try:
@@ -564,7 +572,6 @@ def test_gap_d_e02_a_start_date_that_conflicts_with_the_contract_is_shown(host, 
         str(end), days, approved.json()["status"])
 
 
-@gap("G2: an accepted quote ignores capacity that was lost afterwards")
 def test_gap_d_e03_lost_capacity_is_shown_on_an_accepted_quote(case):
     ok(case.approved().receipt("accepted"))
     if not case.accepted():
@@ -654,7 +661,6 @@ def test_gap_e_n01_the_original_opportunity_records_the_refusal(host, case):
     assert after != before, after["state"]
 
 
-@gap("G2: losing capacity does not stop an approved quote that was not sent")
 def test_gap_e_e01_lost_capacity_stops_an_unsent_quote(case):
     ok(case.approved().preview())
     case.originals.service_plan = decide(case.originals.service_plan, "suspend", LIVE)

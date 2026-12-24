@@ -13,9 +13,11 @@ import pytest
 
 from longhao_platform.types import Command, PlatformError, Principal
 from modules.pricing.commands import QuoteCommands, QuoteScope
+from modules.pricing.plans import VerifiedAvailability
 from modules.pricing.quotes import FixedTerms, VerifiedPolicy, VerifiedReceipt, VerifiedReview
 from modules.pricing.repository import SQLiteQuoteRepository
 from qa.test_ux_v4_subscriptions import platform as subscription_platform
+from test_ux5_plan_versions import KINDS, TERMS as PLAN_TERMS, Plan, basis, decide
 
 
 START = datetime(2026, 12, 18, tzinfo=UTC)
@@ -44,6 +46,21 @@ ACCEPT = command("receive_quote_receipt", 2, evidence_id="accept")
 REVISE = command("revise_quote", 3, terms_ref="terms-2")
 
 
+HOUR = timedelta(hours=1)
+PLAN = replace(PLAN_TERMS, effective_from=START, valid_until=END + timedelta(days=90), **{
+    name: getattr(TERMS, name) for name in ("service_code", "service_scope", "offer_version", "package_version_id",
+                                            "tax_mapping_version", "amount", "relationship")})
+
+
+def plan_for(tenant):
+    """An approved synthetic plan for TERMS, with room for new business."""
+    bases = tuple(basis(PLAN, kind, tenant_id=tenant, effective_from=START - 3 * HOUR,
+                        valid_until=PLAN.valid_until + HOUR) for kind in KINDS)
+    plan = Plan.draft(tenant_id=tenant, plan_id="plan-a", terms=PLAN, bases=bases, maker_id="maker",
+                      now=START - 2 * HOUR)
+    return decide(plan.submit(expected_version=1, actor_id="maker", now=START - 2 * HOUR), at=START - HOUR)
+
+
 class Sources:
     """Only upstream lookups are synthetic. Never derive evidence from a requested digest."""
     def __init__(self):
@@ -67,6 +84,14 @@ class Sources:
 
     def current_policy(self, scope, terms):
         return self.policy
+
+    def plan(self, scope, terms):
+        plan = plan_for(scope.tenant_id)
+        version = plan.releases[0].snapshot
+        return plan, VerifiedAvailability(
+            tenant_id=version.tenant_id, plan_id=version.plan_id, version_digest=version.digest,
+            evidence_id="reading", basis_ids=tuple(b.evidence_id for b in version.bases), committed=0,
+            overloaded=False, observed_at=self.now, valid_until=self.now + HOUR)
 
     def verified_review(self, principal, snapshot, evidence_id):
         return self.reviews.get(evidence_id)
