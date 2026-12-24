@@ -1,12 +1,12 @@
 # UX5-OPS-DEV-26　修正 G6：圍堵者不得驗證自己的修復
 
-**狀態：產品修正完成，尚不能交審。** 新增 4 例通過，但 3 個既有測試檔仍讓同一人圍堵又驗證，須補進寫入範圍才能更新，見「待補範圍」。
+**狀態：開發完成，交 Antigravity2 獨立審查。** 本機新增案例、`tests/modules/recovery` 全套與 Node 工作頁測試均退出 0。同版 CI 以 PR 為準。
 
 接回 [UX5-OPS 工作包](../../../project/ux-v5-workpackets/UX5-OPS.md) W04、UC-21-D 步驟 4，案例 UX5-UC-21-D-N01。缺口來自 [UX5-OPS-DEV-25](ux5-ops-subflow-behavior.md)。原卡 UX5-OPS 的狀態、候選與外部驗收不變。
 
 ## 選擇
 
-基底 `origin/dev@c3cb2dff8b680fa9101b3ccb78324819f8a9c9e2`，含 `63ac300aa2c0387ed3f526e508eccb0a99c2d361`。DEV-25 的重現程式在此版本仍是 18 例全部失敗，G1 至 G18 都還在。
+基底 `origin/dev@c3cb2dff8b680fa9101b3ccb78324819f8a9c9e2`，含 `63ac300aa2c0387ed3f526e508eccb0a99c2d361`。DEV-25 的重現程式在此版本仍是 18 例全部失敗，G1 至 G18 都還在。之後合併的 `origin/dev@42c45f80` 未改動 `apps/api/src/modules/recovery` 與 `tests/modules/recovery`。
 
 | 依序評估 | 結論 | 理由 |
 | --- | --- | --- |
@@ -46,37 +46,57 @@ E   assert (200, None) == (403, 'INCIDE...ION_REQUIRED')
 
 ## 修正後結果
 
-同一命令在 `85571eb6` 退出 0：4 通過、0 失敗、0 略過。環境為本 VM、Python 3.12.3、pytest 9.2.0，全用合成資料。
+執行版本是 `ec2a2e030ab76a13f72ae880a6ee611187e0252b`，已合併 `origin/dev@42c45f8030f8e4f1485c67185f4b7bd93b6bbb54`，其後的提交只改本文。環境為本 VM、Python 3.12.3、pytest 9.2.0、Node 22.23.5，全用合成資料。`python3` 須指向專案的 `.venv`。
+
+```bash
+export PATH=<專案根目錄>/.venv/bin:$PATH
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+P=tests/modules/recovery/test_ux5
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider ${P}_recorded_gap_fix.py
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider ${P}_{security,privacy,vendor,command}*.py
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider ${P}_governance_*.py \
+  ${P}_{trusted_governance,recorded_gap_fix,ops_subflow_behavior,people_restore_drill,restore_drill}.py
+npm run build --prefix apps/admin
+node --test --test-reporter=tap tests/modules/recovery/ux5-security-incident-workbench.test.mjs
+```
+
+| 執行 | 退出碼 | 通過 | 失敗 | 略過 |
+| --- | ---: | ---: | ---: | ---: |
+| 新增案例 | 0 | 4 | 0 | 0 |
+| 全套第一段，11 個檔案 | 0 | 646 | 0 | 0 |
+| 全套第二段，9 個檔案，含新增案例 | 0 | 113 | 0 | 18 |
+| **全套合計，20 個檔案** | **0** | **759** | **0** | **18** |
+| Node 工作頁測試 | 0 | 32 | 0 | 0 |
 
 | 驗收 | 案例（省去 `test_`） | 核對內容 |
 | --- | --- | --- |
 | 原案例通過 | `the_person_who_contained_an_incident_cannot_verify_its_repair`，結果通過與失敗各一 | 圍堵者 403，修復維持未驗證、事件未完成。另一人驗證後才完成 |
-| 版本、稽核、副作用 | 上列案例與 `Incident.act`、`Incident.refuse` | 成功命令恰好加一版、一筆稽核、一則事件。被拒命令不改狀態、事件、收據與回執查詢次數，403 另留一筆拒絕稽核 |
+| 版本、稽核、副作用 | 上列案例與 `Incident.act`、`Incident.refuse` | 成功命令恰好加一版、一筆稽核、一則事件。被拒命令不改版本、狀態、事件、收據與回執查詢次數，403 另留一筆拒絕稽核 |
 | 換版不解除限制 | `a_new_scope_does_not_release_anyone_who_contained_the_incident` | 兩版的圍堵者都被拒，第三人可驗證 |
 | 未授權、過期版本、重送 | `verification_needs_authority_the_current_version_and_runs_once` | 未授權者 403。舊版本 412。同人同鍵重送取回原收據，不增加任何紀錄。他人用同鍵得不到該收據 |
 
 DEV-25 文末的 `test_g6_…` 仍會失敗，但原因已不同：它的輔助函式要求圍堵者的 `verify` 先回 200，現在得到 403。修正前則是 `complete` 為 `true`。本卡案例直接斷言 403，取代該段重現。
 
-## 待補範圍
+## 既有測試與契約的更新
 
-在 `0e9223aa` 完整執行 `tests/modules/recovery`：**退出 1，727 通過、32 失敗、18 略過**。32 例全部由上述新代碼造成，因為共用的 `Case` 以 `owner` 同時圍堵與驗證，等於把 G6 寫成預期行為。失敗只出現在下表兩個 Python 檔，沒有其他檔案。
+既有測試的共用 `Case` 原以 `owner` 同時圍堵與驗證，等於把 G6 寫成預期行為。修正後、更新前（`0e9223aa`）全套有 32 例失敗。原工作樹的 `pending-scope-tests.patch` 已遺失，以下依先前記錄重建。只更換操作者，未放寬斷言、刪案例或新增略過。`owner` 仍保有 `verify` 授權，拒絕來自職責分離，不是缺授權。
 
-| 需加入寫入範圍的檔案 | 目前失敗 | 需要的更新 |
-| --- | ---: | --- |
-| `tests/modules/recovery/test_ux5_security_incident.py` | 28 | `Case` 增加獨立的驗證者並授予 `view`、`verify`，`act`、`stage` 的 `verify` 改用此人。併發、證據不符與撤權案例同步改人 |
-| `tests/modules/recovery/test_ux5_security_incident_http.py` | 4 | `Http` 登錄驗證者身分，兩處 `http.act("verify")` 改由此人送出 |
-| `tests/modules/recovery/ux5-security-incident-workbench.test.mjs` | 32（共 33） | 重用同一個 `Case`，建立資料時就中斷，後續案例連帶失敗。加入驗證者身分，兩個按「記錄修復驗證」的案例改由此人操作，再切回 `owner` 查回執 |
-
-更新內容已在暫存副本（`0e9223aa` 的完整匯出，不在本分支）試跑，只換操作者，未刪改或放寬任何斷言，另加一個斷言確認兩次驗證都由驗證者送出：
-
-| 試跑 | 結果 |
+| 檔案 | 更新 |
 | --- | --- |
-| `tests/modules/recovery` 全套 | 759 通過、0 失敗、18 略過 |
-| `ux5-security-incident-workbench.test.mjs`，先執行 `npm run build --prefix apps/admin` | 退出 0，32 通過、0 失敗、0 略過 |
+| [test_ux5_security_incident.py](test_ux5_security_incident.py) | `Case` 增加 `verifier`，授予 `view`、`verify`。驗證、併發、證據不符與撤權案例改由此人送出 |
+| [test_ux5_security_incident_http.py](test_ux5_security_incident_http.py) | 登錄 `verifier` 身分，兩處驗證改由此人送出 |
+| [ux5-security-incident-workbench.test.mjs](ux5-security-incident-workbench.test.mjs) | 兩個按「記錄修復驗證」的案例切換到 `verifier`，再切回 `owner` 查回執。另加一個斷言，確認兩次驗證都由 `verifier` 送出 |
+| [security-incident-contract.md](../../../database/proposals/ux-v5/ops/security-incident-contract.md) | `verify` 列寫明分離規則、拒絕代碼與稽核。註明是合成治理規則，不是已核定的正式職權 |
 
-全套試跑的同一命令另含 `tests/diagnostics/test_ux5_governance_events_patch.py`，它需要 git 歷史，在副本失敗，使該命令退出 1。該檔改在本分支工作樹單獨執行，退出 0、1 通過。
+模組內搜尋 `verify` 的結果：命令只由 `_record` 處理，HTTP 只檢查欄位並轉送，bus 入口仍封閉。沒有其他允許同一人圍堵又驗證的判斷需要移除。
 
-**以上是試跑，不是本候選的驗收結果。** 範圍補齊後，須在本分支套用、重跑全套並退出 0 才能交審。
+### Node 33 與 32 的差異
+
+沒有漏跑或移除案例。測試檔在修正前後都是 32 例。33 是失敗時才出現的計數：
+
+- 以更新前的測試（`8f775327` 的匯出副本）重跑，退出 1，33 項中 1 通過、32 失敗。第 1 至 32 項是案例，其中第 1 項不需後端資料，因此通過。
+- 第 33 項的名稱是測試檔路徑，`failureType` 為 `hookFailed`，位置在第 173 行的 `test.after`。Python 子程序因 `INCIDENT_INDEPENDENT_VERIFICATION_REQUIRED` 中斷並退出 1，收尾斷言 `1 !== 0` 失敗，Node 才把檔案本身列為一項。根因是測試前置資料讓圍堵者驗證，不是產品錯誤。
+- 更新後退出 0，Node 不再列出檔案項目，只剩 32 例。兩次的名稱逐項比對，只差這個檔案路徑。
 
 ## 既有略過與剩餘缺口
 
