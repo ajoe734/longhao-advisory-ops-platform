@@ -32,7 +32,8 @@ const integrity: Record<string, string> = {
   model_member_funds_mixed: "模型資金與會員資產混用", performance_not_verified: "績效未驗證",
   performance_period_invalid: "績效期間無效", performance_time_before_risk_snapshot: "績效時間早於風險快照",
   metric_time_after_source_snapshot: "指標時間晚於來源快照", source_version_stale: "來源版本過舊",
-  source_occurred_at_stale: "來源事件時間過舊",
+  source_occurred_at_stale: "來源事件時間過舊", missing_display_rights: "展示權利依據缺漏",
+  missing_performance_fee_basis: "績效費用口徑缺漏", missing_performance_trade_evidence_ref: "績效交易證據缺漏",
 };
 
 export function listingLabel(record: PortfolioCatalogRecord) {

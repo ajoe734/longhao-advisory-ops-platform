@@ -1,4 +1,4 @@
-import { changeLabels, existingServiceLabels, performanceSupported } from "./modelStatus";
+import { changeLabels, existingServiceLabels } from "./modelStatus";
 import { ServiceDecisions, serviceDecisions, undecidedServices } from "./ServiceDecisions";
 import { affectedCount } from "./serviceImpact";
 import type {
@@ -113,7 +113,6 @@ export function ReviewDecisionFields({ record, baseline, action, fields, impact 
         </select>{note("change_classification")}</label>
       : <p>這是新模型，沒有前一核准版可判定變更。</p>)}
     {action === "compliance_approved" && <>
-      {!performanceSupported(record) && <p>績效缺少費用口徑或交易證據。核定後會員端只顯示未驗證，不提供報酬數值。</p>}
       <label>生效時間（台北時間，留空為核定當下）
         <input type="datetime-local" {...control("effective_at")} />{note("effective_at")}</label>
       {isMaterial(record) && (impact && affectedCount(impact)

@@ -74,15 +74,15 @@ test("UC-02-A-E01 a return without its fee basis or trade evidence cannot be sub
   assert.match(text(ui.state("source-unverified")), /來源未驗證.*展示權利依據、績效費用口徑、績效交易證據.*禁止送審/);
   assert.match(text(ui.details()), /未驗證，禁止以實績宣稱/);
   assert.match(text(ui.details()), /未提供依據，不推定已授權/);
-  assert.ok(ui.button("送出上架審查", ui.details()).disabled && ui.button("送出上架審查", ui.row("model-a")).disabled);
-  assert.match(text(ui.details()), /須先補齊來源、風險、揭露與授權/);
+  assert.match(text(ui.details()), /展示權利依據缺漏.*績效費用口徑缺漏.*績效交易證據缺漏/);
+  assert.match(text(ui.row("model-a")), /來源／績效隔離/);
+  assert.ok(ui.button("送出上架審查", ui.details()).disabled && !ui.button("送出上架審查", ui.row("model-a")));
 
-  // The source sends the evidence as a new revision. The old one stays and says it was replaced.
+  // The source sends the evidence as a new revision. The incomplete one stays as it was received.
   await ui.server.run('source("model-a", 2)');
   await ui.reload();
   await ui.open("model-a", 1);
-  assert.match(text(ui.state("source-changed")), /送審後來源已變更.*v2/);
-  assert.ok(ui.button("送出上架審查", ui.details()).disabled);
+  assert.ok(ui.state("source-unverified") && ui.button("送出上架審查", ui.details()).disabled);
   await ui.open("model-a", 2);
   assert.ok(!ui.state("source-unverified") && !ui.button("送出上架審查", ui.details()).disabled);
   assert.equal(ui.server.posts().length, 0);

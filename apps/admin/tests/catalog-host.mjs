@@ -37,7 +37,7 @@ class RealClock:
         return self.now
 
 cases.SyntheticClock = RealClock
-h = cases.CatalogHarness(sync=True, evidence_required=True)
+h = cases.CatalogHarness(sync=True)
 actors = {
     "product": cases.PRODUCT, "research": cases.RESEARCH, "compliance": cases.COMPLIANCE, "supervisor": cases.SUPERVISOR,
     "unscoped": cases.SUPERVISOR_NO_SCOPE, "outsider": replace(cases.PRODUCT, roles=frozenset({"sales"})),
@@ -45,12 +45,8 @@ actors = {
 
 def source(model="model-a", version=1, evidence=True, **changes):
     body = cases._snapshot(model, source_version=version, **changes)
-    if evidence:
-        body["display_rights"] = {
-            "evidence_ref": "synthetic://display-rights/" + model, "source_ref": cases._source_ref("display_rights", model),
-        }
-    else:
-        del body["performance_snapshot"]["fee_basis"], body["performance_snapshot"]["trade_evidence_ref"]
+    if not evidence:
+        del body["display_rights"], body["performance_snapshot"]["fee_basis"], body["performance_snapshot"]["trade_evidence_ref"]
     response = h.ingest(body)
     assert response.status_code == 202, response.text
     return response.json()
