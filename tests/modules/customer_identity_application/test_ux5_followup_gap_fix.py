@@ -152,6 +152,24 @@ def test_an_earlier_merge_does_not_hide_a_contract():
     held(desk, desk.merge(empty, other)["id"])
 
 
+def test_the_mounted_application_reads_contracts_and_money_itself():
+    """No source is replaced here. ``create_app`` alone decides whether an ordinary merge can finish."""
+    desk = Desk()
+    old, new, case = pair(desk)
+    for customer in (old, new):
+        view = {row["source"]: row for row in desk.read("internal-auditor", f"/customers/{customer}/360")["sources"]}
+        assert [(view[name]["source_status"], view[name]["items"]) for name in ("contracts", "finance")] == [
+            ("available", [])] * 2
+    merged(desk, case)
+    # The answer comes from M02 and M14: without either module the next merge is held.
+    for module in ("M02", "M14"):
+        _, _, case = pair(desk)
+        binding = desk.world.modules.pop(module)
+        held(desk, case, UNKNOWN, 503)
+        desk.world.modules[module] = binding
+        merged(desk, case)
+
+
 @pytest.fixture
 def sources(desk, monkeypatch):
     """Replaces what M02 and M14 report. Unset customers own nothing."""
