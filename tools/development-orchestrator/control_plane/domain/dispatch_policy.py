@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Mapping
 
@@ -79,6 +79,14 @@ def _task(value: TaskRecord | Mapping[str, Any]) -> TaskRecord:
     return value if isinstance(value, TaskRecord) else TaskRecord.from_mapping(value)
 
 
+def parse_timestamp(value: Any) -> datetime | None:
+    try:
+        result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result
+
+
 def acceptance_review_snapshot(task: Mapping[str, Any]) -> dict[str, str] | None:
     """Only a frozen, same-SHA reviewed/green/merged source can be requested."""
     if task.get("status") != "acceptance" or task.get("mutates_canonical") is False:
@@ -118,6 +126,33 @@ def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | No
     return request
 
 
+def review_allows_current_merge(task: Mapping[str, Any]) -> bool:
+    """A reopened source stays rejected; only a later independent merge clears it.
+
+    Shared by development receipts and merged-acceptance resume. Callers still
+    verify the current candidate's review, CI and merge themselves.
+    """
+    request = task.get("acceptance_review_request")
+    if request is None:
+        return True
+    if not isinstance(request, Mapping):
+        return False
+    if request.get("state") == "declined":
+        return True
+    return (
+        request.get("state") == "reopened"
+        and request.get("task_id") == task.get("id")
+        and request.get("reviewer") == request.get("resolved_by") == task.get("reviewer")
+        and parse_timestamp(request.get("resolved_at")) is not None
+        and all(isinstance(request.get(k), str) and request[k].strip()
+                for k in ("request_id", "resolution", "candidate_generation"))
+        and all(isinstance(request.get(k), str) and re.fullmatch("[0-9a-f]{40}", request[k])
+                for k in ("candidate_sha", "merge_sha"))
+        and request["candidate_sha"] == request.get("reviewed_sha")
+        and all(request[k] != task.get(k) for k in ("candidate_sha", "candidate_generation", "merge_sha"))
+    )
+
+
 def task_index(tasks: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...]) -> dict[str, TaskRecord]:
     """Create the shared read model used by dispatch and summary projections."""
     records = (_task(task) for task in tasks)
@@ -149,8 +184,7 @@ def development_receipt(task: Mapping[str, Any]) -> dict[str, str] | None:
         return None
     if task["owner"].strip().casefold() == task["reviewer"].strip().casefold():
         return None
-    request = task.get("acceptance_review_request")
-    if request is not None and (not isinstance(request, Mapping) or request.get("state") != "declined"):
+    if not review_allows_current_merge(task):
         return None
     handoff = {k: task.get(k) for k in ("owner", "reviewer", "candidate_sha",
                                         "candidate_generation", "candidate_branch")}
