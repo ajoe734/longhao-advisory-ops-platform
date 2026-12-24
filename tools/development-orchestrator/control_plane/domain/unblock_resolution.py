@@ -1,19 +1,9 @@
 """Decide whether a completed helper still covers a parent's open blocker."""
 from __future__ import annotations
 
-import re
-from datetime import datetime, timezone
 from typing import Any
 
-from .dispatch_policy import acceptance_review_snapshot
-
-
-def _timestamp(value: Any) -> datetime | None:
-    try:
-        result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (ValueError, TypeError):
-        return None
-    return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result
+from .dispatch_policy import acceptance_review_snapshot, parse_timestamp, review_allows_current_merge
 
 
 def parent_resume_blocker(
@@ -33,13 +23,13 @@ def parent_resume_blocker(
         return f"helper keeps parent {disposition}"
     # Legacy last_update is mutable even after completion (note/progress).
     # Without a resolution clock, the helper cannot prove it covers a blocker.
-    completed_at = _timestamp(helper.get("resolved_parent_at"))
+    completed_at = parse_timestamp(helper.get("resolved_parent_at"))
     if completed_at is None:
         return "helper has no verifiable parent resolution time"
     for blocker in status.get("blockers", []) or []:
         if not isinstance(blocker, dict) or blocker.get("task_id") != parent.get("id") or blocker.get("status") != "open":
             continue
-        blocked_at = _timestamp(blocker.get("created_at"))
+        blocked_at = parse_timestamp(blocker.get("created_at"))
         if blocked_at is not None and (completed_at is None or blocked_at > completed_at):
             return "parent has an open blocker newer than the completed helper"
     return None
@@ -49,29 +39,6 @@ def parent_resume_blocker(
 # and merged task that was blocked before its acceptance phase. Distinct from
 # chair_policy.CANDIDATE_CI_RECOVERED: nothing is re-reviewed or re-merged.
 MERGED_RUNTIME_ACCEPTANCE_READY = "merged_runtime_acceptance_ready"
-
-
-def _review_allows_merged_resume(task: dict[str, Any]) -> bool:
-    """A reopened source stays rejected. A later independent merge can resume."""
-    request = task.get("acceptance_review_request")
-    if request is None:
-        return True
-    if not isinstance(request, dict):
-        return False
-    if request.get("state") == "declined":
-        return True
-    return (
-        request.get("state") == "reopened"
-        and request.get("task_id") == task.get("id")
-        and request.get("reviewer") == request.get("resolved_by") == task.get("reviewer")
-        and _timestamp(request.get("resolved_at")) is not None
-        and all(isinstance(request.get(k), str) and request[k].strip()
-                for k in ("request_id", "resolution", "candidate_generation"))
-        and all(isinstance(request.get(k), str) and re.fullmatch("[0-9a-f]{40}", request[k])
-                for k in ("candidate_sha", "merge_sha"))
-        and request["candidate_sha"] == request.get("reviewed_sha")
-        and all(request[k] != task.get(k) for k in ("candidate_sha", "candidate_generation", "merge_sha"))
-    )
 
 
 def merged_acceptance_resume_identity(task: dict[str, Any]) -> dict[str, Any] | None:
@@ -84,7 +51,7 @@ def merged_acceptance_resume_identity(task: dict[str, Any]) -> dict[str, Any] | 
     if task.get("status") != "blocked":
         return None
     snapshot = acceptance_review_snapshot({**task, "status": "acceptance"})
-    if (snapshot is None or not _review_allows_merged_resume(task)
+    if (snapshot is None or not review_allows_current_merge(task)
             or task.get("external_gate") or task.get("dispatch_hold_reason") or task.get("non_dispatchable")):
         return None
     required = task.get("required_acceptance")
