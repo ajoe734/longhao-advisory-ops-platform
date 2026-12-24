@@ -53,7 +53,7 @@ G 編號見下節「缺口」。
 | --- | --- | --- |
 | 1 申報交易或利益，可申報無交易並確認適用範圍 | 既有＋新增，部分缺口 | V4 `trade_conflict_recusal_and_reassignment_change_actual_signer`，**新** `corrected_declaration_keeps_the_returned_original_and_its_restriction`（交易案例的補正為無交易）。無交易申報沒有適用範圍的確認：G3 |
 | 2 審查人比對標的、時點與相關研究 | 既有，部分缺口 | 同標的即限制簽署：V4 同上，SQ `conflict_recusal_and_reassignment_never_lend_a_signature`。時點沒有比對，審查人也看不到命中的研究：G13 |
-| 3 核定並限制簽署 | 既有＋新增，部分缺口 | 限制與異人解除：SQ 同上。涉利人不得自行核定或解除：**新** `corrected_declaration_keeps_the_returned_original_and_its_restriction`、`conflicted_compliance_supervisor_cannot_release_their_own_restriction`。處置種類：G4。解除順序：G5 |
+| 3 核定並限制簽署 | 既有＋新增，部分缺口 | 限制與異人解除：SQ 同上。涉利人不得自行核定或解除：**新** `corrected_declaration_keeps_the_returned_original_and_its_restriction`、`conflicted_compliance_supervisor_cannot_release_their_own_restriction`。處置種類：G4。解除順序：G5 已由 UX5-PEOPLE-DEV-14 修正（[test_ux5_remaining_gap_fix.py](test_ux5_remaining_gap_fix.py)、[ux5-remaining-gap-fix.md](ux5-remaining-gap-fix.md)） |
 | 4 研究／服務主管改派合格且無衝突者，新證據另作複核 | 既有，部分缺口 | 研究簽署的改派：V4 同上，PG `restart_judges_expiry_reassignment_recusal_conflict_and_departure_now`（不得改回迴避人）。服務任務：G14。簽署後才出現的衝突沒有複核：G15 |
 | E01 退回補正，保留原時間與決定 | 新增，部分缺口 | **新** `corrected_declaration_keeps_the_returned_original_and_its_restriction`，補正漏列原標的也不解除原限制。補正與原件的關聯、逾期標示、與來源比對矛盾：G3 |
 | E02 無合格替代人 | 新增，部分缺口 | **新** `expired_assignee_is_replaced_only_by_a_qualified_unconflicted_person`，研究簽署待辦保留且可選人為空。主管看不到承辦人受阻的原因：G6。服務任務的受阻顯示：G14 |
@@ -66,7 +66,7 @@ G 編號見下節「缺口」。
 | 2 本人不得自核 | 既有 | SA `exact_grant_independent_decision_receipts_and_expiry`（提出人）、`approval_cannot_start_at_expiry_or_by_the_beneficiary`（受益人） |
 | 2 角色互斥檢查 | 缺口 | G7 |
 | 3 申請、核准、生效與到期分開 | 既有＋新增 | SA `exact_grant_independent_decision_receipts_and_expiry`。先核准、後生效、再到期：**新** `requested_approved_effective_and_expired_access_are_distinct` |
-| 4 定期複核與撤回多餘權限 | 既有＋新增，部分缺口 | 逾期即停：V4 `periodic_review_expiry_cas_and_idempotent_replies`。複核退回、縮減後重新核准：**新** `returned_periodic_review_expires_until_access_is_narrowed`。單筆撤回：G8。非簽署職權不受複核期限約束：G9 |
+| 4 定期複核與撤回多餘權限 | 既有＋新增，部分缺口 | 逾期即停：V4 `periodic_review_expiry_cas_and_idempotent_replies`。複核退回、縮減後重新核准：**新** `returned_periodic_review_expires_until_access_is_narrowed`。單筆撤回：G8。非簽署職權複核到期停止：G9 已由 UX5-PEOPLE-DEV-13（`42c45f80`）修正（[test_ux5_recorded_gap_fix.py](test_ux5_recorded_gap_fix.py)、[ux5-recorded-gap-fix.md](ux5-recorded-gap-fix.md)） |
 | 跨租戶 | 既有 | SA `exact_grant_independent_decision_receipts_and_expiry`（核准），PC `cross_tenant_denied_and_revocation_persists_across_restart`（讀取、申請、核准） |
 | E01 範圍過大或資格未有效 | 既有＋新增，部分缺口 | 範圍過大：SA `unconfigured_or_mixed_scope_is_closed_without_writes`，**新** `returned_periodic_review_expires_until_access_is_narrowed`。核准時不列資格缺口：G16 |
 | E02 外部套用不一致 | 不在本卡 | 外部系統未連接，留在 UX5-PEOPLE 與 S21.2 |
@@ -83,7 +83,7 @@ G 編號見下節「缺口」。
 
 ## 缺口
 
-以下行為均以文末腳本在本分支實際重現，只有引用程式符號或測試名稱之處為讀碼結果。缺口沒有寫成略過或預期失敗的測試。G5、G6、G11 與 G14 的「可改派給離職者」建議優先判斷，屬現有流程中的行為問題。其餘多為尚未建立的能力，部分須先有核定政策。本卡不改產品，由 Supervisor 依母卡另行安排。
+以下行為均以文末腳本實際重現（DEV-12 初始結果見當時版本，後續修正已就地標示於表格），只有引用程式符號或測試名稱之處為讀碼結果。缺口沒有寫成略過或預期失敗的測試。**G5**（UX5-PEOPLE-DEV-14）與 **G9**（UX5-PEOPLE-DEV-13，`42c45f80`）已於主線修正；剩餘優先判斷的現有流程問題為 G6、G11 與 G14 的「可改派給離職者」。其餘多為尚未建立的能力，部分須先有核定政策。本檔原卡 DEV-12 不改產品，後續修正由獨立 DEV 卡執行並接回母卡。
 
 | 編號 | 預期（母卡第 4 節） | 實際 |
 | --- | --- | --- |
@@ -91,11 +91,11 @@ G 編號見下節「缺口」。
 | G2 | 退回時指出缺少姓名、時數或期間 | `training` 只接受 `course_code`、`valid_until`，帶入時數或完成日得 422。缺項只能寫在退回理由。時數標準待核定 |
 | G3 | 補正連回原申報，標示逾期及與來源的矛盾，無交易時確認適用範圍 | 申報只收月份與標的，沒有來源資料可比對。指定原件或確認範圍的欄位都得 422，兩份申報只能靠人員與時間推斷。申報 2020-01 期間得 201，沒有逾期標示。申報期限待核定 |
 | G4 | 核定揭露、限制、迴避或調查 | 決定只有核准與退回，其他值得 422 |
-| G5 | 申報先補正、核定，再決定是否解除限制 | 原申報仍為 `requested` 時，核准 `clear_conflict` 就會解除限制，原申報停在待核。`_validate_approval` 只核對同一人與申報種類，未核對原申報狀態 |
+| G5 | 申報先補正、核定，再決定是否解除限制 | **已由 UX5-PEOPLE-DEV-14 修正**。`_validate_approval` 與 `_signing_denial` 皆改由 `_disclosure_resolved` 檢查原申報核定或退回後之同類（交易申報含同期間）核准補正；未核定或未補正核定前核准 `clear_conflict` 回傳 `409 PEOPLE_DISCLOSURE_NOT_RESOLVED` 且維持 `PEOPLE_INSTRUMENT_CONFLICT`（詳見 [ux5-remaining-gap-fix.md](ux5-remaining-gap-fix.md) 與 [test_ux5_remaining_gap_fix.py](test_ux5_remaining_gap_fix.py)） |
 | G6 | 主管看到待辦因衝突或離職受阻 | 承辦人看到 `PEOPLE_INSTRUMENT_CONFLICT`，主管看到的 `signing_block` 是主管自己的 `PEOPLE_ROLE_OUT_OF_SCOPE`，沒有承辦人的受阻原因 |
 | G7 | 檢查職責衝突 | 同一人可核准為 `analyst`、`analyst_reviewer`、`analyst_signer`，沒有衝突提示。互斥表待核定 |
 | G8 | 只撤回多餘的一筆權限 | `revoke` 只收 `role`，會撤掉該角色全部授權，保留的範圍須重新申請與核准 |
-| G9 | 定期複核到期後，權限須重新確認 | 複核期限只約束簽署職務，其他限時授權在複核逾期後仍有效至本身期限 |
+| G9 | 定期複核到期後，權限須重新確認 | **已由 UX5-PEOPLE-DEV-13（`42c45f80`）修正**。`StaffState.review_expired`、`effective_access` 與 `_can_delegate` 在複核到期後同步停止所有限時授權與代理，重現腳本輸出 `G9 False`（詳見 [ux5-recorded-gap-fix.md](ux5-recorded-gap-fix.md) 與 [test_ux5_recorded_gap_fix.py](test_ux5_recorded_gap_fix.py)） |
 | G10 | 支援停職，並列出需撤系統與未完成交接 | `suspension` 得 422，`departure` 不接受系統清單，也沒有依人員彙整的未完工作 |
 | G11 | 離職者未完工作可以交接 | 送簽後離職且 provider 一直沒有回呼時，簽署會話過期後待辦仍為 `signature_pending`，改派得 409 `PEOPLE_WORK_CLOSED`。有回呼時會退回可簽並可交接，已由新增測試涵蓋。此項跨 M07 |
 | G12 | 資格與任職變化通知權限及相關模組 | 核准離職後，平台 outbox 新增 0 筆。各模組須在操作當下查詢，沒有主動通知 |
@@ -164,8 +164,12 @@ signing_ready(s, content["credential_id"])
 change_work(s, SUPERVISOR, version, 1, "assign", SIGNER)
 row = propose(s, "conflict_disclosure", {"instruments": ["TWSE:2330"]}, maker=SIGNER)
 print("G6", work(s, SIGNER, version)["signing_block"], work(s, SUPERVISOR, version)["signing_block"])
+premature = decide(s, propose(s, "clear_conflict", {"disclosure_id": row.body["id"]}, maker="compliance-reviewer"),
+                   reviewer="compliance-supervisor", expect=(409,))
+print("G5", next(x["state"] for x in staff(s).body["history"] if x["id"] == row.body["id"]),
+      premature.status, premature.body["code"], work(s, SIGNER, version)["signing_block"])
+decide(s, row, reviewer="compliance-supervisor")
 approved(s, "clear_conflict", {"disclosure_id": row.body["id"]}, maker="compliance-reviewer", reviewer="compliance-supervisor")
-print("G5", next(x["state"] for x in staff(s).body["history"] if x["id"] == row.body["id"]), work(s, SIGNER, version)["signing_block"])
 request_signature(s, version, content, etag)
 before = len(r.store.outbox(UUID(s.world.tenant_id)))
 approved(s, "departure", {})
@@ -198,6 +202,7 @@ for reviewer in ("compliance-supervisor", "compliance-reviewer"):
     report = s.call(reviewer, "GET", f"/report-versions/{version}", expect=(200, 403))
     seen = next(x for x in staff(s, reviewer).body["history"] if x["id"] == row.body["id"])
     print("G13b", reviewer, items.body["code"], report.status, seen["details"])
+decide(s, row, reviewer="compliance-supervisor")
 approved(s, "clear_conflict", {"disclosure_id": row.body["id"]}, maker="compliance-reviewer", reviewer="compliance-supervisor")
 request = request_signature(s, version, content, etag)
 s.call("signature-adapter", "POST", "/webhooks/analyst-signatures", callback_body(s, SIGNER, version, request, content),

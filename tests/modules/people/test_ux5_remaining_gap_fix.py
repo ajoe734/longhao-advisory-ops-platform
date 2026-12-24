@@ -151,7 +151,7 @@ def test_returned_disclosure_requires_subsequent_approved_correction_before_clea
     change_work(seed, SUPERVISOR, version, 1, "assign", SIGNER)
 
     # Freeze both clocks on one tick so ordering cannot rely on timestamps alone.
-    at(runtime, seed, seed.now)
+    at(runtime, seed, runtime.people.clock())
 
     # Earlier approved declaration of the same kind/period must not satisfy a later return.
     approved(seed, kind, _declaration_payload(kind, ["TWSE:2317"]), maker=SIGNER, reviewer=COMPLIANCE)
@@ -179,11 +179,13 @@ def test_returned_disclosure_requires_subsequent_approved_correction_before_clea
         other_period = propose(seed, kind, _declaration_payload(kind, [], period="2026-10"), maker=SIGNER)
         decide(seed, other_period, reviewer=COMPLIANCE)
         other_kind = propose(seed, "conflict_disclosure", {"instruments": ["TWSE:2454"]}, maker=SIGNER)
-        decide(seed, other_kind, reviewer=COMPLIANCE)
-        before = snapshot(runtime.people, seed)
-        with no_business_change(runtime, seed, version):
-            assert decide(seed, clearance, reviewer=COMPLIANCE, expect=(409,)).body["code"] == NOT_RESOLVED
-        assert snapshot(runtime.people, seed) == before
+    else:
+        other_kind = propose(seed, "trade_declaration", _declaration_payload("trade_declaration", [], period="2026-11"), maker=SIGNER)
+    decide(seed, other_kind, reviewer=COMPLIANCE)
+    before = snapshot(runtime.people, seed)
+    with no_business_change(runtime, seed, version):
+        assert decide(seed, clearance, reviewer=COMPLIANCE, expect=(409,)).body["code"] == NOT_RESOLVED
+    assert snapshot(runtime.people, seed) == before
 
     # A correction submitted AFTER return that is still requested or returned does NOT satisfy original.
     first_correction = propose(seed, kind, _declaration_payload(kind, [] if kind == "trade_declaration" else ["TWSE:2317"]), maker=SIGNER)

@@ -566,13 +566,9 @@ class PeopleService:
             and (original.kind != "trade_declaration"
                  or candidate.details.get("period") == original.details.get("period"))
             and (
-                candidate.proposed_at > original.decided_at
-                or (
-                    candidate.proposed_at == original.decided_at
-                    and candidate.proposed_revision > 0
-                    and original.decided_revision > 0
-                    and candidate.proposed_revision > original.decided_revision
-                )
+                candidate.proposed_revision > original.decided_revision
+                if candidate.proposed_revision > 0 and original.decided_revision > 0
+                else candidate.proposed_at > original.decided_at
             )
             for candidate in events
         )
