@@ -3,7 +3,7 @@
 Synthetic identities, evidence and providers only. Runs against the real HTTP routes
 and service entrypoints; repository snapshots are read-only assertions.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -244,6 +244,104 @@ def test_same_timestamp_fixed_clock_ordering_blocks_older_clear_and_allows_retry
     assert snap.screenings[(tenant, b)].manual_required is True
     assert snap.screenings[(tenant, c)].state == "clear"
     assert snap.screenings[(tenant, c)].expires_at is not None
+
+
+def test_latest_newer_failure_wins_over_earlier_failure_and_intermediate_approval():
+    tenant = "10000000-0000-0000-0000-000000000001"
+    app_id = "30000000-0000-0000-0000-000000000011"
+    cust_id = "40000000-0000-0000-0000-000000000011"
+    sub_id = "50000000-0000-0000-0000-000000000011"
+    ev_1 = "60000000-0000-0000-0000-000000000011"
+    ev_2 = "60000000-0000-0000-0000-000000000012"
+    base = datetime(2026, 12, 24, 8, 0, 0, tzinfo=timezone.utc)
+    current_time = [base]
+
+    repo = InMemoryRepository()
+    evidence = FakeEvidenceStore()
+    evidence.add(tenant, ev_1)
+    evidence.add(tenant, ev_2)
+    access = FakeApplicationAccess()
+    access.register(tenant, app_id, cust_id)
+    service = AmlCftService(repo, FakeScreeningProvider(), evidence, access, clock=lambda: current_time[0])
+
+    officer = ActorContext(tenant, "20000000-0000-0000-0000-000000000001", frozenset({"aml_officer"}), principal_type="staff")
+    acceptor = ActorContext(tenant, "20000000-0000-0000-0000-000000000004", frozenset({"company_acceptor"}), principal_type="staff")
+    adapter = ActorContext(tenant, "20000000-0000-0000-0000-000000000006", frozenset({"aml_adapter"}), principal_type="service")
+
+    def start(policy, key):
+        return service.start_aml_screening(
+            officer,
+            {
+                "application_id": app_id, "customer_id": cust_id, "kyc_submission_id": sub_id,
+                "screening_policy_version": policy, "scope": ["sanctions"],
+                "restricted_identity_asset_id": ev_1, "reason_code": "periodic_review",
+            },
+            idempotency_key=key,
+        ).data["id"]
+
+    def cb(screening_id, result, list_version, key):
+        return service.receive_aml_screening(
+            adapter,
+            {
+                "event_id": str(uuid4()), "screening_id": screening_id, "provider_ref": "synthetic-watchlist",
+                "list_version": list_version, "screened_at": iso(current_time[0]), "result": result,
+                "restricted_result_asset_id": ev_2, "result_sha256": "a" * 64,
+            },
+            idempotency_key=key,
+            webhook_timestamp=str(int(current_time[0].timestamp())),
+            webhook_nonce=uuid4().hex,
+            integration_key_id="synthetic-aml-adapter",
+        )
+
+    # t0: start A; t1: B1 fails; t2: C clears; t3: B2 fails.
+    a = start("policy-v1", "mf-start-a")
+    current_time[0] = base + timedelta(minutes=1)
+    b1 = start("policy-v2", "mf-start-b1")
+    cb(b1, "error", "list-v18", "mf-cb-b1")
+    current_time[0] = base + timedelta(minutes=2)
+    c = start("policy-v3", "mf-start-c")
+    cb(c, "clear", "list-v19", "mf-cb-c")
+    current_time[0] = base + timedelta(minutes=3)
+    b2 = start("policy-v4", "mf-start-b2")
+    cb(b2, "error", "list-v20", "mf-cb-b2")
+
+    pending_before = service.get_business_clearance(acceptor, app_id).data
+    assert pending_before["decision"] == "pending"
+    snap_before = repo.snapshot()
+    events_before = [
+        ev for ev in snap_before.outbox.values()
+        if ev.event_type == "business_clearance.changed" and ev.payload["application_id"] == app_id
+    ]
+    assert service._newer_failed_screening_for(snap_before, snap_before.screenings[(tenant, a)]).id == b2
+
+    # t4: late clear for A must not override B2 (or B1).
+    current_time[0] = base + timedelta(minutes=4)
+    cb(a, "clear", "list-v17", "mf-cb-a")
+    after_stale = service.get_business_clearance(acceptor, app_id).data
+    assert after_stale["decision"] == "pending"
+    assert (after_stale["id"], after_stale["version"]) == (pending_before["id"], pending_before["version"])
+
+    snap_after = repo.snapshot()
+    events_after = [
+        ev for ev in snap_after.outbox.values()
+        if ev.event_type == "business_clearance.changed" and ev.payload["application_id"] == app_id
+    ]
+    assert len(events_after) == len(events_before)
+    assert snap_after.screenings[(tenant, a)].state == "clear"
+    assert snap_after.screenings[(tenant, a)].expires_at is None
+    assert snap_after.screenings[(tenant, b1)].state == "error"
+    assert snap_after.screenings[(tenant, b1)].manual_required is True
+    assert snap_after.screenings[(tenant, b2)].state == "error"
+    assert snap_after.screenings[(tenant, b2)].manual_required is True
+
+    # t5: fresh retry D after B2 recovers cleanly.
+    current_time[0] = base + timedelta(minutes=5)
+    d = start("policy-v5", "mf-start-d")
+    cb(d, "clear", "list-v21", "mf-cb-d")
+    approved = service.get_business_clearance(acceptor, app_id).data
+    assert approved["decision"] == "approved"
+    assert approved["version"] == pending_before["version"] + 1
+    assert approved["policy_version"] == "policy-v5"
 
 
 def test_negative_paths_unauthorized_stale_version_and_idempotent_replay(scenario):

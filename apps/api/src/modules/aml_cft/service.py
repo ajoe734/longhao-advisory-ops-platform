@@ -1116,6 +1116,7 @@ class AmlCftService:
     @staticmethod
     def _newer_failed_screening_for(state: StoreState, screening: AmlScreening) -> AmlScreening | None:
         seen_current = False
+        latest: AmlScreening | None = None
         for (tenant, _), other in state.screenings.items():
             if tenant != screening.tenant_id:
                 continue
@@ -1129,8 +1130,9 @@ class AmlCftService:
             if other.created_at > screening.created_at or (
                 other.created_at == screening.created_at and seen_current
             ):
-                return other
-        return None
+                if latest is None or other.created_at >= latest.created_at:
+                    latest = other
+        return latest
 
     @staticmethod
     def _active_case(state: StoreState, tenant_id: str, application_id: str, customer_id: str) -> AmlCaseFile | None:
