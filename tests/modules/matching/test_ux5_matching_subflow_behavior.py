@@ -472,7 +472,6 @@ def test_b_e01_gap_a_rule_review_can_be_proposed_without_changing_the_result(des
     recorded(desk, {"action": "propose_rule_review"}, no_match(desk))
 
 
-@product_gap("G10", "資料來源逾時時回未處理的 500，不是契約中的 503")
 def test_b_e02_gap_a_source_timeout_is_reported_as_unavailable(desk, monkeypatch):
     desk.offer("model-a")
     desk.facts()
