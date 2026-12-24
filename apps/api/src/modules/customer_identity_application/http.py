@@ -94,7 +94,10 @@ class M01Controller:
             )
             self.telemetry.observe_request(operation_id, exc.code, perf_counter() - started)
             if exc.status == 503:
-                dependency = "registration_source" if operation_id in {_REGISTRATION_LIST, _REGISTRATION_DETAIL} else "identity_provider"
+                if exc.code == "merge_impact_unavailable":
+                    dependency = "customer_sources"
+                else:
+                    dependency = "registration_source" if operation_id in {_REGISTRATION_LIST, _REGISTRATION_DETAIL} else "identity_provider"
                 self.telemetry.dependency_failure(dependency)
             return result
 

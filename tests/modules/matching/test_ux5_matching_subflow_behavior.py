@@ -428,7 +428,6 @@ def test_b_e02_a_failed_source_is_not_a_no_match_and_recovery_evaluates_again(de
     assert audits[-1].aggregate_version == recovered.json()["version"]
 
 
-@product_gap("G6", "有效的無匹配結果不能開啟釐清")
 def test_b_n01_gap_a_disputed_no_match_can_be_clarified(desk):
     first = no_match(desk)
     response = desk.command({"action": "request_clarification"})
@@ -473,7 +472,6 @@ def test_b_e01_gap_a_rule_review_can_be_proposed_without_changing_the_result(des
     recorded(desk, {"action": "propose_rule_review"}, no_match(desk))
 
 
-@product_gap("G10", "資料來源逾時時回未處理的 500，不是契約中的 503")
 def test_b_e02_gap_a_source_timeout_is_reported_as_unavailable(desk, monkeypatch):
     desk.offer("model-a")
     desk.facts()

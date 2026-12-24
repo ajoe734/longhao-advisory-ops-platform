@@ -23,6 +23,7 @@ _OPERATIONS = {
     "member": ("m03.choose_member_portfolio_matching", "member_choice"),
     "worker": ("m03.refresh_portfolio_matching", "matching_refresh"),
 }
+_SOURCE_UNAVAILABLE_ERRORS = (DependencyUnavailableError, TimeoutError, ConnectionError)
 
 
 @dataclass(frozen=True)
@@ -93,15 +94,31 @@ class MatchingService:
             raise PlatformError(403, "COMPANY_CAPABILITY_NOT_APPROVED", "目前無法展示模型組合。")
         return allowed
 
+    def _read_source(self, subject):
+        try:
+            return self.sources.read(*subject)
+        except _SOURCE_UNAVAILABLE_ERRORS:
+            raise PlatformError(
+                503, "matching_source_unavailable", "匹配資料來源暫時無法讀取，請稍後重試。", retryable=True,
+            ) from None
+
+    def _read_subscribed(self, tenant_id, handoff_id):
+        try:
+            return self.sources.subscribed_portfolios(tenant_id, handoff_id)
+        except _SOURCE_UNAVAILABLE_ERRORS:
+            raise PlatformError(
+                503, "matching_source_unavailable", "訂閱確認來源暫時無法讀取，請稍後重試。", retryable=True,
+            ) from None
+
     def _inputs(self, subject):
-        inputs = self.sources.read(*subject)
+        inputs = self._read_source(subject)
         if not inputs.exists:
             raise PlatformError(404, "matching_subject_not_found", "找不到客戶。")
         return inputs
 
     def get(self, subject, *, member=False, run_version=None):
         self._check_display(subject[0])
-        inputs = self.sources.read(*subject) if member else self._inputs(subject)
+        inputs = self._read_source(subject) if member else self._inputs(subject)
         if not inputs.exists:
             return self._pending(member)
         workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
@@ -133,7 +150,7 @@ class MatchingService:
             snapshot = self.contract_links.read(request) if self.contract_links is not None else None
         except ForbiddenError:
             raise PlatformError(403, "matching_contract_access_denied", "無法讀取客戶契約關聯。") from None
-        except (DependencyUnavailableError, TimeoutError, ConnectionError):
+        except _SOURCE_UNAVAILABLE_ERRORS:
             snapshot = None
         # Approval can be withdrawn while the provider answers.
         self._check_display(subject[0])
@@ -159,8 +176,9 @@ class MatchingService:
     def staff_command(self, subject, actor_id, key, expected, action, *, correlation_id):
         def act(workspace, live, now):
             if action == "request_clarification":
-                has_exception = live.state == "needs_review" or any(row.state == "needs_review" for row in live.candidates)
-                if not has_exception or not workspace.runs or workspace.runs[-1].decision != live:
+                # A No Match can rest on a wrong fact. Opening a clarification never changes the conclusion.
+                can_clarify = live.state != "eligible" or any(row.state == "needs_review" for row in live.candidates)
+                if not can_clarify or not workspace.runs or workspace.runs[-1].decision != live:
                     raise PlatformError(409, "matching_clarification_unavailable", "重新整理匹配結果後再送出釐清。")
                 run = workspace.runs[-1]
                 if not any(item[0] == run.version for item in workspace.clarifications):
@@ -177,7 +195,7 @@ class MatchingService:
         def act(workspace, live, now):
             if not workspace.runs:
                 raise PlatformError(409, "matching_not_started", "尚無可處理的匹配結果。")
-            if workspace.pending_handoff and self.sources.subscribed_portfolios(subject[0], workspace.pending_handoff):
+            if workspace.pending_handoff and self._read_subscribed(subject[0], workspace.pending_handoff):
                 raise PlatformError(409, "matching_already_subscribed", "訂閱已成立，請使用既有契約流程。")
             if action == "decline":
                 if not workspace.declined:
@@ -215,7 +233,12 @@ class MatchingService:
         if not handoff_id or not self._check_display(tenant_id, required=False):
             return None
         subject = (tenant_id, customer_id)
-        inputs = self.sources.read(*subject)
+        try:
+            inputs = self._read_source(subject)
+        except PlatformError as exc:
+            if exc.code == "matching_source_unavailable":
+                return None
+            raise
         workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
         if not inputs.exists or workspace is None or workspace.pending_handoff != handoff_id or workspace.declined:
             return None
@@ -228,26 +251,35 @@ class MatchingService:
         """Handle completed assessments, material changes and expiry without operator override."""
         store = self.repository.for_tenant(tenant_id)
         subjects = store.read(lambda state: set(state.matching_workspaces))
+        unavailable = None
         for subject in sorted(subjects | set(assessed_subjects)):
             if tenant_id is not None and subject[0] != tenant_id:
                 raise PlatformError(403, "MATCHING_TENANT_MISMATCH")
-            current = store.read(lambda state: state.matching_workspaces.get(subject))
-            inputs = self.sources.read(*subject)
-            if current is None and not inputs.exists:
-                continue
-            now = self.clock()
-            live = evaluate(inputs, now)
-            if current and current.runs and current.runs[-1].decision == live:
-                continue
-
-            def update(state):
-                observed = self.sources.read(*subject)
+            try:
+                current = store.read(lambda state: state.matching_workspaces.get(subject))
+                inputs = self._read_source(subject)
+                if current is None and not inputs.exists:
+                    continue
                 now = self.clock()
-                workspace = state.matching_workspaces.setdefault(subject, Workspace())
-                if self._update(subject[0], workspace, evaluate(observed, now), now):
-                    self._record(state, subject, workspace, "worker", _SYSTEM_ACTOR_ID, "refresh", new_id(), now)
+                live = evaluate(inputs, now)
+                if current and current.runs and current.runs[-1].decision == live:
+                    continue
 
-            store.atomic(update)
+                def update(state):
+                    observed = self._read_source(subject)
+                    now = self.clock()
+                    workspace = state.matching_workspaces.setdefault(subject, Workspace())
+                    if self._update(subject[0], workspace, evaluate(observed, now), now):
+                        self._record(state, subject, workspace, "worker", _SYSTEM_ACTOR_ID, "refresh", new_id(), now)
+
+                store.atomic(update)
+            except PlatformError as exc:
+                if exc.code != "matching_source_unavailable":
+                    raise
+                if unavailable is None:
+                    unavailable = exc
+        if unavailable is not None:
+            raise unavailable
 
     def metrics(self, tenant_id, cohort=None):
         now = self.clock()
@@ -269,7 +301,7 @@ class MatchingService:
                     continue
                 confirmed = workspace.closed_handoffs.get(handoff.id)
                 if confirmed is None and workspace.pending_handoff == handoff.id:
-                    confirmed = self.sources.subscribed_portfolios(tenant_id, handoff.id)
+                    confirmed = self._read_subscribed(tenant_id, handoff.id)
                 subscribed.update((customer, ref) for ref in (confirmed or frozenset()) & set(handoff.portfolio_refs))
         accepted = len(subscribed & recommended)
         return {
@@ -343,7 +375,7 @@ class MatchingService:
     def _close_handoff(self, tenant_id, workspace):
         handoff_id = workspace.pending_handoff
         if handoff_id is not None:
-            workspace.closed_handoffs[handoff_id] = self.sources.subscribed_portfolios(tenant_id, handoff_id)
+            workspace.closed_handoffs[handoff_id] = self._read_subscribed(tenant_id, handoff_id)
             workspace.pending_handoff = None
 
     def _update(self, tenant_id, workspace, decision, now) -> bool:

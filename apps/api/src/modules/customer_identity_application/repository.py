@@ -96,6 +96,15 @@ class StoreState:
             key=lambda row: (row.created_at, row.id),
         )
 
+    def linked_customers(self, tenant_id: str, customer_id: str) -> set[str]:
+        """Every customer record already merged with this one, in either direction, including itself."""
+        links = [(alias, survivor) for (tenant, alias), survivor in self.aliases.items() if tenant == tenant_id]
+        linked, size = {customer_id}, 0
+        while len(linked) > size:
+            size = len(linked)
+            linked.update(member for link in links if linked.intersection(link) for member in link)
+        return linked
+
     def unresolved_identities(self, tenant_id: str) -> set[str]:
         """Customers proposed as a duplicate whose pair has no conclusion yet.
 

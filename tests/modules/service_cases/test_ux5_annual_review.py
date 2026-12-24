@@ -287,10 +287,18 @@ def test_authority_timeout_recovery_and_receipt_with_revoked_scope(source, monke
     assert first.status == 201
     before = service.repository.snapshot()
     monkeypatch.setattr(service.annual_review_source, "lookup", unavailable)
-    assert submit(replace(caller, scopes=frozenset())).status == 403
+    denied = submit(replace(caller, scopes=frozenset()))
+    assert denied.status == 403 and denied.body["code"] == "forbidden"
+    after_denied = service.repository.snapshot()
+    rejected = after_denied.audit_events[-1]
+    assert rejected.action == "m13.receive_annual_review_due"
+    assert rejected.actor_id == caller.actor_id
+    assert rejected.aggregate_type == "service_case" and rejected.aggregate_id is None
+    assert rejected.result == "rejected" and rejected.reason_code == "forbidden"
+    assert after_denied == replace(before, audit_events=[*before.audit_events, rejected])
     replay = submit(caller)
     assert replay.body == first.body and replay.headers["Idempotency-Replayed"] == "true"
-    assert service.repository.snapshot() == before
+    assert service.repository.snapshot() == after_denied
 
 
 class Availability:
