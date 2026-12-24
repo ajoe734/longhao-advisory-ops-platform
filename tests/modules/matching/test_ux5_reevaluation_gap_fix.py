@@ -243,16 +243,18 @@ def test_refresh_tracked_isolates_failing_subject_and_raises_retryable_503(scena
     second = _approve_and_assess_second(client, world, second)
     ready_profile(client, world, first)
     ready_profile(client, world, second)
+    # Fail on the customer processed first in sorted(subjects) order so isolation is tested deterministically.
+    failing, healthy = sorted((first, second), key=lambda row: row["customer_id"])
     inputs = world.service("M03", "matching_inputs")
     matching = world.service("M03", "matching")
     listings, offers = catalog(summary, datetime.now(timezone.utc))
     inputs.set_catalog(listings[:2], offers[:2])
     world.tick()
 
-    before_0 = matching_snapshot(world, first)
-    before_1 = matching_snapshot(world, second)
-    assert before_0[0].runs[-1].decision.state == "eligible"
-    assert before_1[0].runs[-1].decision.state == "eligible"
+    before_failing = matching_snapshot(world, failing)
+    before_healthy = matching_snapshot(world, healthy)
+    assert before_failing[0].runs[-1].decision.state == "eligible"
+    assert before_healthy[0].runs[-1].decision.state == "eligible"
 
     # Pause model-b so both customers have a pending refresh.
     inputs.set_catalog((replace(listings[0], state="paused"), listings[1]), offers[:2])
@@ -260,12 +262,12 @@ def test_refresh_tracked_isolates_failing_subject_and_raises_retryable_503(scena
     marker = "synthetic worker timeout"
 
     def read_with_single_outage(tenant_id, customer_id):
-        if customer_id == first["customer_id"]:
+        if customer_id == failing["customer_id"]:
             raise TimeoutError(marker)
         return real_read(tenant_id, customer_id)
 
     monkeypatch.setattr(inputs, "read", read_with_single_outage)
-    subjects = ((world.tenant_id, first["customer_id"]), (world.tenant_id, second["customer_id"]))
+    subjects = ((world.tenant_id, failing["customer_id"]), (world.tenant_id, healthy["customer_id"]))
     with pytest.raises(PlatformError) as exc_info:
         matching.refresh_tracked(subjects, tenant_id=world.tenant_id)
     assert (exc_info.value.status, exc_info.value.code, exc_info.value.retryable) == (
@@ -274,27 +276,27 @@ def test_refresh_tracked_isolates_failing_subject_and_raises_retryable_503(scena
     assert marker not in exc_info.value.detail
 
     # Failing customer stays completely untouched (never becomes no_match). Unaffected customer refreshes.
-    assert matching_snapshot(world, first) == before_0
-    after_1 = matching_snapshot(world, second)
-    assert len(after_1[0].runs) == len(before_1[0].runs) + 1
-    assert after_1[0].runs[-1].decision.eligible.keys() == {"model-a"}
-    assert len(after_1[1]) == len(before_1[1]) + 1
-    assert len(after_1[2]) == len(before_1[2]) + 1
+    assert matching_snapshot(world, failing) == before_failing
+    after_healthy = matching_snapshot(world, healthy)
+    assert len(after_healthy[0].runs) == len(before_healthy[0].runs) + 1
+    assert after_healthy[0].runs[-1].decision.eligible.keys() == {"model-a"}
+    assert len(after_healthy[1]) == len(before_healthy[1]) + 1
+    assert len(after_healthy[2]) == len(before_healthy[2]) + 1
 
-    # After recovery, customer 0 refreshes once and preserves its historical run; another pass is a no-op.
+    # After recovery, failing customer refreshes once and preserves its historical runs; another pass is a no-op.
     monkeypatch.undo()
     matching.refresh_tracked(subjects, tenant_id=world.tenant_id)
-    after_0 = matching_snapshot(world, first)
-    assert len(after_0[0].runs) == len(before_0[0].runs) + 1
-    assert after_0[0].runs[:-1] == before_0[0].runs
-    assert after_0[0].runs[-1].decision.eligible.keys() == {"model-a"}
-    assert len(after_0[1]) == len(before_0[1]) + 1
-    assert len(after_0[2]) == len(before_0[2]) + 1
-    assert matching_snapshot(world, second) == after_1
+    after_failing = matching_snapshot(world, failing)
+    assert len(after_failing[0].runs) == len(before_failing[0].runs) + 1
+    assert after_failing[0].runs[:-1] == before_failing[0].runs
+    assert after_failing[0].runs[-1].decision.eligible.keys() == {"model-a"}
+    assert len(after_failing[1]) == len(before_failing[1]) + 1
+    assert len(after_failing[2]) == len(before_failing[2]) + 1
+    assert matching_snapshot(world, healthy) == after_healthy
 
     matching.refresh_tracked(subjects, tenant_id=world.tenant_id)
-    assert matching_snapshot(world, first) == after_0
-    assert matching_snapshot(world, second) == after_1
+    assert matching_snapshot(world, failing) == after_failing
+    assert matching_snapshot(world, healthy) == after_healthy
 
 
 def test_authorization_stale_version_and_no_match_protection_hold_across_source_outage(desk, monkeypatch):
