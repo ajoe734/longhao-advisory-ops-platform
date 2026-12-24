@@ -1692,3 +1692,105 @@ class ActiveWorkerDetectionTests(unittest.TestCase):
         agents, task_agents = dispatch_runtime.active_worker_indexes(state, active_statuses)
         self.assertEqual(agents, {"gemini2"})
         self.assertEqual(task_agents, {("T1", "gemini2"), ("T2", "gemini2")})
+
+
+class CardPriorityDispatchTests(EvidenceOutputIsolation, unittest.TestCase):
+    def _write_temp_board(
+        self,
+        tmp: Path,
+        tasks: list[dict[str, object]],
+        *,
+        agents: dict[str, dict[str, object]] | None = None,
+        ready_dispatcher: dict[str, object] | None = None,
+        helper_claim: dict[str, object] | None = None,
+    ) -> tuple[dict[str, object], Path]:
+        status_path = tmp / "ai-status.json"
+        queue_path = tmp / "event-queue.jsonl"
+        activity_path = tmp / "ai-activity-log.jsonl"
+        briefs_dir = tmp / "task-briefs"
+        status_path.write_text(
+            json.dumps({"tasks": tasks}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        configured_agents = agents or {
+            "codex": {
+                "id": "codex",
+                "name": "Codex",
+                "display_name": "Codex",
+                "provider": "codex",
+                "adapter": "codex",
+            }
+        }
+        providers = {
+            str(agent.get("provider") or agent_id): {"delivery_mode": str(agent.get("adapter") or "codex")}
+            for agent_id, agent in configured_agents.items()
+        }
+        dispatcher_cfg: dict[str, object] = {
+            "max_tasks_per_agent": 1,
+            "max_dispatches_per_tick": 4,
+        }
+        if ready_dispatcher:
+            dispatcher_cfg.update(ready_dispatcher)
+        config: dict[str, object] = {
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "status_field": "status",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+                "handoffs_path": "handoffs",
+            },
+            "paths": {
+                "status_file": str(status_path),
+                "event_queue": str(queue_path),
+                "activity_log": str(activity_path),
+                "task_briefs_dir": str(briefs_dir),
+            },
+            "ready_dispatcher": dispatcher_cfg,
+            "agents": configured_agents,
+            "providers": providers,
+        }
+        if helper_claim is not None:
+            config["helper_claim"] = helper_claim
+        return config, queue_path
+
+    def _read_queue_events(self, queue_path: Path) -> list[dict[str, object]]:
+        if not queue_path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in queue_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_dispatch_ready_tasks_prefers_p1_todo_over_earlier_unmarked_todo(self) -> None:
+        tasks = [
+            {
+                "id": "TASK-UNMARKED",
+                "title": "Earlier unmarked todo",
+                "status": "todo",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "depends_on": [],
+            },
+            {
+                "id": "TASK-P1",
+                "title": "Later P1 todo",
+                "status": "todo",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "depends_on": [],
+                "priority": "P1",
+            },
+        ]
+        state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+            changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            events = self._read_queue_events(queue_path)
+
+        self.assertTrue(changed)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["task_id"], "TASK-P1")
+        self.assertEqual(events[0]["reason"], "owned_ready_dispatch")
