@@ -250,6 +250,10 @@ class SuitabilityAssessment:
     next_review_due_at: datetime | None = None
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    # The statements portfolio matching compares. Other answers stay as a digest.
+    investment_horizon_months: int | None = None
+    liquidity_need: str | None = None
+    preferred_risk: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in _SUITABILITY_STATES:

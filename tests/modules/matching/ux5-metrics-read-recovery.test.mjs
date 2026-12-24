@@ -71,7 +71,8 @@ const metricsPath = `/api/v1/portfolio-matching/metrics?cohort=${encodeURICompon
 const metrics = {
   cohort: view.cohort, as_of: "2026-12-12T02:21:00.123456Z",
   evaluated_members: 4, matched_members: 3, recommended_portfolios: 5, subscribed_portfolios: 2,
-  match_rate: 0.75, acceptance_rate: 0.4,
+  match_rate: 0.75, acceptance_rate: 0.4, no_match_reasons: [{ reason: "risk_outside_profile", members: 1 }],
+  due_reassessments: 2, completed_reassessments: 1, overdue_reassessments: 1, reassessment_rate: 0.5,
 };
 
 function workspace(t, nextMetrics) {

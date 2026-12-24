@@ -3,7 +3,9 @@ import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
 import { ClarificationDrawer, historyLabel, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
-import { ContractImpactPanel } from "./ContractImpactPanel";
+import { validClarification } from "./ClarificationCase";
+import { ContractImpactPanel, type HandlingDraft } from "./ContractImpactPanel";
+import { handlingLabels, judgementLabels, type Judgement, type JudgementAction } from "./judgements";
 
 export type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
 
@@ -60,6 +62,11 @@ interface Metrics {
   subscribed_portfolios: number;
   match_rate: number | null;
   acceptance_rate: number | null;
+  no_match_reasons: { reason: string; members: number }[];
+  due_reassessments: number;
+  completed_reassessments: number;
+  overdue_reassessments: number;
+  reassessment_rate: number | null;
 }
 
 const intervalLabels: Record<string, string> = { year: "年繳", month: "月繳", one_time: "單次" };
@@ -67,7 +74,11 @@ const percentage = (value: number | null) => value === null ? "不可計算" : n
   style: "percent", maximumFractionDigits: 1,
 }).format(value);
 
-type Action = "evaluate" | "request_clarification";
+const noDrafts = {
+  judgement: { action: "", reason: "" }, handling: { contract_id: "", handling: "", reason: "" } as HandlingDraft,
+};
+const actionLabels = { evaluate: "重新評估", request_clarification: "請求釐清", ...judgementLabels };
+type Action = keyof typeof actionLabels;
 type Attempt = {
   kind: "unknown" | "changed";
   scope: string;
@@ -78,6 +89,8 @@ type Attempt = {
   evaluation: number | null;
   reference?: string;
   minimumVersion?: number;
+  // Only for a professional judgement. The replay must send the exact original body.
+  judgement?: Judgement;
 };
 type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
   | { kind: "loading" | "sending" | "check" }
@@ -112,14 +125,28 @@ export async function requestScope(identity: ScreenProps["identity"], endpoint: 
   return JSON.stringify(["portfolio-matching:v1", identity.actor_id, endpoint]);
 }
 
-// The v1 command contract fixes POST, the /evaluations suffix and the entire
-// single-field JSON body. Never deserialize arbitrary URLs, headers or responses.
+const isJudgement = (action: string): action is JudgementAction => Object.hasOwn(judgementLabels, action);
+
+function validJudgement(row: Attempt) {
+  if (!isJudgement(row.action)) return row.judgement === undefined;
+  const judgement: unknown = row.judgement;
+  if (!isRecord(judgement) || judgement.action !== row.action || typeof judgement.reason !== "string"
+    || !judgement.reason.trim() || [...judgement.reason].length > 1000) return false;
+  const names = Object.keys(judgement).sort().join();
+  return row.action !== "propose_service_handling" ? names === "action,reason"
+    : names === "action,contract_id,handling,reason" && typeof judgement.contract_id === "string"
+      && /^[0-9a-f-]{36}$/.test(judgement.contract_id) && typeof judgement.handling === "string"
+      && Object.hasOwn(handlingLabels, judgement.handling);
+}
+
+// The v1 command contract fixes POST, the suffix of each action and the entire
+// JSON body. Never deserialize arbitrary URLs, headers or responses.
 function readAttempt(scope: string): Attempt | undefined {
   const raw = sessionStorage.getItem(scope);
   if (raw === null) return;
   const row: Attempt = JSON.parse(raw);
   if (row.scope !== scope || !["unknown", "changed"].includes(row.kind)
-    || !["evaluate", "request_clarification"].includes(row.action)
+    || !Object.hasOwn(actionLabels, row.action) || !validJudgement(row)
     || typeof row.key !== "string" || !/^portfolio-matching:[a-f0-9-]{36}$/.test(row.key)
     || !Number.isSafeInteger(row.version) || row.version < 1
     || !(row.evaluation === null || Number.isSafeInteger(row.evaluation) && row.evaluation > 0)
@@ -222,6 +249,10 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
 }) {
   const [lookup, setLookup] = useState("");
   const [page, setPage] = useState<Page | null>(null);
+  // Unsent text survives closing the drawer and a failed command, never a change of customer.
+  const [drafts, setDrafts] = useState(noDrafts);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [eligibleOnly, setEligibleOnly] = useState(false);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), [fetcher, identity]);
 
@@ -245,15 +276,20 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
   const clarified = attempt?.action === "request_clarification" && view && view.version > attempt.version
     && view.evaluation_version === attempt.evaluation && view.clarification_requested;
   const editable = view && requestedRun === null && !attempt;
+  const eligible = view && !view.stale && requestedRun === null ? view.candidates.filter(row => row.state === "eligible") : [];
   const needsReview = !!view && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
   const allowed = {
     evaluate: editable,
-    request_clarification: editable && needsReview && !view.stale
+    // The customer can dispute a No Match too. The clarification itself changes no conclusion.
+    request_clarification: editable && (needsReview || view.state === "no_match") && !view.stale
       && view.evaluation_version !== null && !view.clarification_requested,
   };
 
-  async function load(endpoint: string, run: number | null = null) {
+  async function load(endpoint: string, run: number | null = null, saved: string | null = null) {
     const signal = begin();
+    setNotice(saved);
+    setEligibleOnly(false);
+    if (page?.endpoint !== endpoint) setDrafts(noDrafts);
     const target = { endpoint, run,
       attempt: page?.endpoint === endpoint && page.run === run && attempt?.kind === "changed" ? attempt : undefined };
     const previous = page?.endpoint !== endpoint || page.run !== run ? undefined
@@ -293,14 +329,16 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
 
   // Ignore a second click from the same render once begin() replaces its signal.
   const renderedSignal = active.current?.signal;
-  async function command(action: Action, replay?: Attempt) {
+  async function command(action: Action, replay?: Attempt, judgement?: Judgement) {
     if (page?.kind !== "ready" || page.run !== null || renderedSignal?.aborted) return;
-    if (replay ? replay !== attempt || replay.kind !== "unknown" : !allowed[action]) return;
+    if (replay ? replay !== attempt || replay.kind !== "unknown"
+      : isJudgement(action) ? !editable || !judgement : !allowed[action]) return;
+    setNotice(null);
     const { endpoint, view, scope } = page;
     const signal = begin();
     let request: Attempt = replay ?? {
       scope, kind: "unknown", action, key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
-      version: view.version, evaluation: view.evaluation_version,
+      version: view.version, evaluation: view.evaluation_version, ...(judgement && { judgement }),
     };
     const target = { endpoint, run: null };
     setPage({ ...target, kind: "sending" });
@@ -330,11 +368,11 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
       return;
     }
     try {
-      const response = await fetcher(endpoint + "/evaluations", {
+      const response = await fetcher(endpoint + (request.judgement ? "/clarification" : "/evaluations"), {
         method: "POST", signal,
         headers: { "Content-Type": "application/json", "If-Match": `"${request.version}"`,
           "Idempotency-Key": request.key },
-        body: JSON.stringify({ action: request.action }),
+        body: JSON.stringify(request.judgement ?? { action: request.action }),
       });
       if (signal.aborted) return;
       if (response.status === 412) {
@@ -355,6 +393,18 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         if (signal.aborted) return;
         replaceAttempt(scope, request);
         setPage({ ...page, error: problem?.code ? describe({ problem }) : `請核對資料後再操作（${reference(response)}）` });
+        return;
+      }
+      if (response.ok && request.judgement) {
+        const data: unknown = await response.json();
+        if (signal.aborted) return;
+        const customer = decodeURIComponent(endpoint.split("/")[4] ?? "");
+        if (response.status !== 200 || !validClarification(data, customer) || data.version < request.version
+          || !["true", "false"].includes(response.headers.get("Idempotency-Replayed") ?? "")) throw new Error("MATCHING_RECEIPT");
+        replaceAttempt(scope, request);
+        const kind = request.action === "propose_service_handling" ? "handling" : "judgement";
+        setDrafts(current => ({ ...current, [kind]: noDrafts[kind] }));
+        await load(endpoint, null, `已保存：${actionLabels[request.action]}。規則結果與契約不變。`);
         return;
       }
       if (response.ok) {
@@ -394,13 +444,14 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
     {attempt && status === "unknown" && <StatePanel kind="unknown" request={attempt.key}
       sent={timestamp(attempt.sent)} owner="適合度授權人員" query={checking && !clarified ? refresh : undefined}
       last={page.kind === "ready" ? timestamp(page.at) : page.kind === "failed" ? "查詢失敗" : "尚未查詢"}
-      guidance={`${attempt.action === "evaluate" ? "重新評估" : "請求釐清"}送出時為版本 ${attempt.version}，請查詢目前評估。`} />}
+      guidance={`${actionLabels[attempt.action]}送出時為版本 ${attempt.version}，請查詢目前評估。`} />}
     {attempt && status === "changed" && <p role="alert">
       匹配版本衝突（412），送出版本 {attempt.version}。請重新載入並核對新版。參考代碼 {attempt.reference}
     </p>}
     {checking && (status !== "unknown" || clarified) && <button onClick={refresh}>重新整理</button>}
     {page?.kind === "ready" && view && <>
       <ActionError error={page.error ?? null} />
+      {notice && <p role="status">{notice}</p>}
       {attempt && status === "unknown" && <>
         <p role="status">原客戶 {subject}。
           {(view.evaluation_version ?? 0) > (attempt.evaluation ?? 0) && "已查到較新的評估。"}
@@ -431,7 +482,10 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
       {view.evaluation_version !== null && <p>Profile 版本 {view.profile_version ?? "尚未取得"} · 評估 {view.evaluation_version}</p>}
       {view.clarification_requested && <p role="status">已登記釐清。</p>}
       <ClarificationDrawer key={`${page.scope}:${requestedRun}:${view.version}`} view={view} subject={subject}
-        historical={requestedRun !== null} needsReview={needsReview} pending={attempt?.kind}>
+        historical={requestedRun !== null} needsReview={needsReview} pending={attempt?.kind}
+        fetcher={fetcher} endpoint={page.endpoint} onDenied={denyView}
+        draft={drafts.judgement} onDraft={judgement => setDrafts(current => ({ ...current, judgement }))}
+        onJudge={editable ? judgement => void command(judgement.action, undefined, judgement) : undefined}>
         {requestedRun === null && <>
           <button type="button" className="worklist-reload" disabled={!allowed.evaluate}
             onClick={() => void command("evaluate")}>重新評估</button>
@@ -441,11 +495,16 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
       </ClarificationDrawer>
       <ContractImpactPanel key={`impact:${page.scope}:${requestedRun}:${view.version}`} fetcher={fetcher} identity={identity}
         scope={page.scope} endpoint={page.endpoint} subject={subject} view={view}
-        historical={requestedRun !== null} onDenied={denyView} />
+        historical={requestedRun !== null} onDenied={denyView}
+        draft={drafts.handling} onDraft={handling => setDrafts(current => ({ ...current, handling }))}
+        onPropose={editable ? judgement => void command(judgement.action, undefined, judgement) : undefined} />
+      {eligible.length > 0 && <button type="button" className="worklist-reload" aria-pressed={eligibleOnly}
+        onClick={() => setEligibleOnly(value => !value)}>{eligibleOnly ? "顯示全部組合" : "查看可申辦服務"}</button>}
+      {eligibleOnly && <p>僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。</p>}
       {view.candidates.length > 0 && <table>
         <caption>模型組合比較{(view.stale || requestedRun !== null) && "（當時結果，僅供查閱）"}</caption>
         <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態</th><th>固定方案</th></tr></thead>
-        <tbody>{view.candidates.map((row) => <tr key={row.portfolio_ref}>
+        <tbody>{(eligibleOnly ? eligible : view.candidates).map((row) => <tr key={row.portfolio_ref}>
           <td><strong>{row.name}</strong><div>{row.description}</div></td>
           <td>{marketRisk(row)}</td>
           <td>{resultLabel(view, row)}</td>
@@ -470,15 +529,18 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
 }
 
 function validMetrics(data: unknown, cohort: string): data is Metrics {
-  if (!isRecord(data) || Object.keys(data).length !== 8 || data.cohort !== cohort
+  if (!isRecord(data) || Object.keys(data).length !== 13 || data.cohort !== cohort
     || [...cohort].length > 100 || typeof data.as_of !== "string"
     || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(data.as_of)) return false;
   // Date.parse may normalize invalid calendar days. Compare through whole seconds.
   const time = Date.parse(data.as_of);
   if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 19) !== data.as_of.slice(0, 19)) return false;
-  return [data.evaluated_members, data.matched_members, data.recommended_portfolios, data.subscribed_portfolios]
+  if (!Array.isArray(data.no_match_reasons) || !data.no_match_reasons.every(row =>
+    isRecord(row) && typeof row.reason === "string" && positiveInteger(row.members))) return false;
+  return [data.evaluated_members, data.matched_members, data.recommended_portfolios, data.subscribed_portfolios,
+    data.due_reassessments, data.completed_reassessments, data.overdue_reassessments]
     .every(value => value === 0 || positiveInteger(value))
-    && [data.match_rate, data.acceptance_rate].every(value =>
+    && [data.match_rate, data.acceptance_rate, data.reassessment_rate].every(value =>
       value === null || (typeof value === "number" && value >= 0 && value <= 1));
 }
 
@@ -523,5 +585,9 @@ function MatchingMetrics({ fetcher, cohort, onDenied }: {
     <h4>匹配與訂閱 · {cohort}</h4>
     <p>合資格匹配率 {percentage(metrics.match_rate)}（{metrics.matched_members}／{metrics.evaluated_members}）</p>
     <p>推薦接受率 {percentage(metrics.acceptance_rate)}（{metrics.subscribed_portfolios}／{metrics.recommended_portfolios}）</p>
+    <p>到期重評完成率 {percentage(metrics.reassessment_rate)}（{metrics.completed_reassessments}／{metrics.due_reassessments}）
+      · 逾期未重評 {metrics.overdue_reassessments}</p>
+    {metrics.no_match_reasons.length > 0 && <p>無匹配原因 {metrics.no_match_reasons.map(row =>
+      `${reasonText(row.reason)} ${row.members} 人`).join("、")}</p>}
   </div>;
 }

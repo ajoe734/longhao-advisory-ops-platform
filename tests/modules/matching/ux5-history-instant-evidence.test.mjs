@@ -26,6 +26,12 @@ const stale = {
   clarification_requested: false, declined: false, handoff_id: null, cohort: null, candidates: [], history: [run],
 };
 
+// The drawer also reads its own clarification record. These cases cover the evaluation,
+// so answer with an empty record of the same version and leave that read out of the request list.
+const emptyRecord = (url, version) => Response.json({ customer_id: url.split("/")[4], version, evaluation_version: null,
+  stale: false, profile_updated_at: null, profile_valid_until: null, progress: null, website_corrections: null,
+  judgements: [], allowed_actions: [] });
+
 async function until(check) {
   for (let i = 0; i < 200; i++) {
     if (check()) return;
@@ -49,6 +55,7 @@ async function checkHistory(t, selected, expected, expectedLabels = [expected]) 
   window.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor] });
+    if (url.includes("/clarification")) return emptyRecord(url, stale.version);
     requests.push([init.method ?? "GET", url]);
     return Response.json(url === path ? stale : selected);
   };
@@ -66,6 +73,7 @@ async function checkHistory(t, selected, expected, expectedLabels = [expected]) 
   button(/^檢視評估依據$/).click();
   const dialog = () => document.querySelector("dialog[open]");
   await until(dialog);
+  await until(() => !dialog().querySelector('[data-state="loading"]'));
   assert.match(dialog().textContent, /歷史評估 · 唯讀.*當時結果不可供新申辦/);
   assert.deepEqual([...dialog().querySelectorAll("button")].map(node => node.textContent), ["關閉"]);
   assert.deepEqual(requests, [["GET", path], ["GET", path + "?evaluation_version=4"]]);

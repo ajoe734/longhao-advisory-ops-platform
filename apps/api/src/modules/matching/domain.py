@@ -14,6 +14,11 @@ class Profile:
     qualifications: frozenset[str]
     restricted_markets: frozenset[str]
     assessed_services: frozenset[str]
+    # Customer statements kept by M03. None means the customer has not answered.
+    horizon_months: int | None = None
+    liquidity_need: str | None = None
+    preferred_risk: str | None = None
+    updated_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -27,6 +32,9 @@ class Listing:
     description_version: str
     description: str
     state: str = "approved"
+    # Product requirements stated by the catalog owner. None means the listing states none.
+    min_horizon_months: int | None = None
+    liquidity_needs: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -55,7 +63,22 @@ class Inputs:
     offers: tuple[Offer, ...] | None
 
 
+@dataclass(frozen=True)
+class WebsiteCorrection:
+    """One request asking the customer to correct an answer on the website."""
+
+    reference: str
+    status: str
+    requested_fields: tuple[str, ...]
+    requested_at: datetime
+    last_reply_at: datetime | None
+
+
 class MatchingInputs(Protocol):
+    """Optional: ``website_corrections(tenant_id, customer_id)`` returns the correction requests,
+    newest first. Without it the correction status is reported as unknown.
+    """
+
     def read(self, tenant_id: str, customer_id: str) -> Inputs: ...
 
     def subscribed_portfolios(self, tenant_id: str, handoff_id: str) -> frozenset[str]: ...

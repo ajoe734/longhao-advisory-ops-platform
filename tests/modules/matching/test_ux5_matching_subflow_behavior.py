@@ -60,6 +60,14 @@ class Desk:
     def staff(self, run=None):
         return self.read(self.path, **({} if run is None else {"evaluation_version": run}))
 
+    def case(self, run=None):
+        """S03.2: Profile times, website corrections and recorded judgements."""
+        return self.read(self.path + "/clarification", **({} if run is None else {"evaluation_version": run}))
+
+    def judge(self, action, reason="合成專業判斷理由", *, version=None, actor=REVIEWER, key=None, **extra):
+        return self.send(self.path + "/clarification", {"action": action, "reason": reason, **extra},
+                         version=version or self.staff()["version"], actor=actor, key=key)
+
     def member(self):
         return self.read(MEMBER, "member-a")
 
@@ -106,10 +114,10 @@ class Desk:
         self.inputs.set_profile_facts(self.customer, row["id"], row["version"],
                                       allowed_risks=risks, restricted_markets=markets)
 
-    def offer(self, *refs):
+    def offer(self, *refs, **requirements):
         """Publish these models of the shared synthetic catalog, sold under the approved research package."""
         listings, offers = catalog({"configuration": self.configuration}, self.now)
-        self.inputs.set_catalog([row for row in listings if row.portfolio_ref in refs],
+        self.inputs.set_catalog([replace(row, **requirements) for row in listings if row.portfolio_ref in refs],
                                 [row for row in offers if row.portfolio_ref in refs])
 
     def revise(self, ref, **changes):
@@ -234,46 +242,71 @@ def test_a_e01_a_pause_during_evaluation_keeps_the_other_model_and_voids_the_old
     assert created.json()["evaluation_version"] == current["evaluation_version"]
 
 
-@product_gap("G1", "投資期限與流動需求沒有參與判斷")
-def test_a_n01_gap_a_short_horizon_changes_the_conclusion(desk):
-    desk.offer("model-a", "model-b")
+def horizon(months=None, liquidity=None, preferred=None):
+    return [{"question_id": name, "answer_type": kind, field: value} for name, kind, field, value in (
+        ("investment_horizon_months", "number", "number_value", months),
+        ("liquidity_need", "choice", "choice_codes", liquidity and [liquidity]),
+        ("preferred_risk", "choice", "choice_codes", preferred and [preferred]),
+    ) if value]
+
+
+def test_a_n01_a_short_horizon_or_unmet_liquidity_changes_the_conclusion(desk):
+    """The catalog owner states the requirement. The customer states the horizon. No threshold is assumed."""
+    desk.offer("model-a", min_horizon_months=6, liquidity_needs=frozenset({"low", "medium"}))
     desk.facts()
     desk.world.tick()
-    before = desk.staff()
-    assert before["state"] == "eligible"
-    desk.assess([RESEARCH], answers=[
-        {"question_id": "investment_horizon_months", "answer_type": "number", "number_value": "3"},
-        {"question_id": "liquidity_need", "answer_type": "choice", "choice_codes": ["high"]},
-    ])
+    unanswered = desk.staff()
+    assert rows(unanswered) == {"model-a": ("needs_review", "horizon_not_provided")}
+    assert desk.member()["candidates"] == []
+    for answers, expected in (
+        (horizon("12", None), ("needs_review", "liquidity_not_provided")),
+        (horizon("5.9", "low"), ("excluded", "horizon_too_short")),
+        (horizon("12", "high"), ("excluded", "liquidity_mismatch")),
+        (horizon("6", "low"), ("eligible", "meets_versioned_rules")),
+    ):
+        desk.assess([RESEARCH], answers=answers)
+        desk.facts()
+        desk.world.tick()
+        assert rows(desk.staff()) == {"model-a": expected}
+    assert_unchanged(desk, unanswered)
+
+
+def test_a_n01_eligible_models_follow_the_stated_preference_but_never_skip_a_requirement(desk):
+    desk.offer("model-a", "model-b", "model-foreign")
     desk.facts()
     desk.world.tick()
-    after = desk.staff()
-    assert after["assessment_ref"] == desk.assessment
-    required(rows(after) != rows(before), rows(after))
-
-
-@product_gap("G2", "合資格組合沒有依客戶偏好排序")
-def test_a_n01_gap_eligible_models_follow_the_stated_preference(desk):
-    desk.offer("model-a", "model-b")
-    desk.assess([RESEARCH], answers=[
-        {"question_id": "preferred_risk", "answer_type": "choice", "choice_codes": ["moderate"]}])
+    assert [row["portfolio_ref"] for row in desk.member()["candidates"]] == ["model-a", "model-b"]
+    desk.assess([RESEARCH], answers=horizon(preferred="moderate"))
     desk.facts()
     desk.world.tick()
-    order = [row["portfolio_ref"] for row in desk.member()["candidates"]]
-    assert sorted(order) == ["model-a", "model-b"]
-    required(order == ["model-b", "model-a"], order)
+    assert [row["portfolio_ref"] for row in desk.member()["candidates"]] == ["model-b", "model-a"]
+    # Preferring a risk outside the limits brings nothing back.
+    desk.facts(risks=("low",))
+    desk.world.tick()
+    assert [row["portfolio_ref"] for row in desk.member()["candidates"]] == ["model-a"]
+    assert rows(desk.staff())["model-b"] == ("excluded", "risk_outside_profile")
 
 
-@product_gap("G3", "業務看不到客戶可用服務與中性限制")
-def test_a_n01_gap_sales_can_read_the_available_services(desk):
-    desk.offer("model-a", "model-b")
+def test_a_n01_sales_reads_the_available_services_without_any_reason(desk):
+    url = f"/api/v1/customers/{desk.customer}/available-services"
+    desk.offer("model-a", "model-b", "model-foreign")
     desk.facts()
     desk.world.tick()
     assert desk.staff()["state"] == "eligible"
-    urls = (desk.path, f"/api/v1/customers/{desk.customer}/360", f"/api/v1/customers/{desk.customer}")
-    seen = {url.rsplit("/", 1)[-1]: desk.client.get(url, headers=auth("sales")) for url in urls}
-    required(any(row.status_code == 200 and "model-a" in row.text for row in seen.values()),
-             {name: row.status_code for name, row in seen.items()})
+    body = desk.read(url, "sales")
+    assert body["state"] == "available" and body["selected_portfolio_refs"] == []
+    assert [row["portfolio_ref"] for row in body["services"]] == ["model-a", "model-b"]
+    assert not any(word in str(body) for word in ("model-foreign", "restricted", "risk", "reason", desk.assessment))
+    chosen = desk.select("model-a")
+    assert chosen.status_code == 200 and desk.read(url, "sales")["selected_portfolio_refs"] == ["model-a"]
+    desk.facts(risks=())
+    desk.world.tick()
+    assert desk.read(url, "sales")["state"] == "pending" and desk.read(url, "sales")["services"] == []
+    for actor in ("member-a", REVIEWER, "cms-operator"):
+        refused(desk.client.get(url, headers=auth(actor)), 403, "matching_sales_required")
+    refused(desk.client.get(url.replace(desk.customer, str(uuid4())), headers=auth("sales")), 404, "matching_subject_not_found")
+    # Reading the services gives sales no other view and no command.
+    refused(desk.client.get(desk.path + "/clarification", headers=auth("sales")), 403, "matching_staff_required")
 
 
 def instants(value):
@@ -289,29 +322,35 @@ def instants(value):
     return {found} if found.tzinfo else set()
 
 
-@product_gap("G4", "已保存的資料有效期限沒有提供給審查人")
-def test_a_n01_gap_the_reviewer_sees_the_saved_deadline(desk):
+def test_a_n01_the_reviewer_sees_the_saved_deadline(desk):
     desk.offer("model-a")
     desk.facts()
     desk.world.tick()
     workspace, _, _ = desk.saved()
     deadline = workspace.runs[-1].decision.profile_valid_until
     assert deadline is not None
-    view = desk.staff()
-    required(deadline in instants(view), sorted(view))
+    assert deadline in instants(desk.case()["profile_valid_until"])
 
 
-@product_gap("G5", "Profile 更新時點沒有提供給審查人")
-def test_a_n01_gap_the_reviewer_sees_when_the_profile_changed(desk):
+def test_a_n01_the_reviewer_sees_when_the_profile_changed(desk):
     row = desk.assess([RESEARCH])
     desk.offer("model-a")
     desk.facts()
     desk.world.tick()
     kyc = desk.read(f"/api/v1/kyc-submissions/{desk.active['kyc_submission_id']}", "kyc-reviewer")
-    changed = instants([row["assessed_at"], kyc["reviewed_at"], kyc["submitted_at"]])
-    assert changed
-    view = desk.staff()
-    required(changed & instants(view), sorted(view))
+    first = desk.case()
+    assert instants(first["profile_updated_at"]) == {max(instants([row["assessed_at"], kyc["reviewed_at"]]))}
+    # An earlier evaluation keeps the times of the Profile it used.
+    desk.assess([RESEARCH], days=90)
+    desk.facts()
+    desk.world.tick()
+    latest = desk.case()
+    assert latest["profile_updated_at"] > first["profile_updated_at"]
+    assert latest["profile_valid_until"] < first["profile_valid_until"]
+    old = desk.case(first["evaluation_version"])
+    assert [old[name] for name in ("profile_updated_at", "profile_valid_until")] == [
+        first[name] for name in ("profile_updated_at", "profile_valid_until")]
+    assert old["allowed_actions"] == [] and old["progress"] is None
 
 
 # ---- UC-03-B ----------------------------------------------------------------
@@ -435,22 +474,81 @@ def test_b_n01_gap_a_disputed_no_match_can_be_clarified(desk):
     required(response.status_code == 200, response.json().get("code"))
 
 
-def recorded(desk, body, view):
-    """The command is accepted, its reason can be read again, and the rule result is untouched."""
-    response = desk.command({**body, "reason": "合成專業判斷理由"})
+def recorded(desk, action, view, **extra):
+    """The judgement is accepted once and can be read again. The rule result and the business are untouched."""
+    before, (_, audits, events) = desk.business(), desk.saved()
+    version = desk.staff()["version"]
+    response = desk.judge(action, version=version, key=f"judge-{action}", **extra)
+    assert response.status_code == 200, response.text
     current = desk.staff()
-    assert (current["state"], rows(current)) == (view["state"], rows(view))
-    required(response.status_code == 200 and "合成專業判斷理由" in str(current), response.json().get("code"))
+    assert (current["evaluation_version"], rows(current)) == (view["evaluation_version"], rows(view))
+    assert_unchanged_run(desk, view)
+    row = desk.case()["judgements"][0]
+    assert (row["action"], row["reason"], row["actor_id"]) == (action, "合成專業判斷理由", desk.seeder.actor(REVIEWER))
+    _, audits_after, events_after = saved = desk.saved()
+    audit, = audits_after[len(audits):]
+    event, = events_after[len(events):]
+    assert (audit.reason_code, audit.aggregate_version) == (action, version + 1) == (action, current["version"])
+    assert event.payload["action"] == action and "合成專業判斷理由" not in str(event.payload)
+    replay = desk.judge(action, version=version, key=f"judge-{action}", **extra)
+    assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == response.json()
+    assert desk.saved() == saved and desk.business() == before
+    refused(desk.judge(action, version=version, key="another-key", **extra), 412, "matching_version_conflict")
+    return response.json()
 
 
-@product_gap("G7", "不能保存與讀回專業判斷結論")
-def test_b_n01_gap_the_reviewer_can_confirm_that_nothing_is_suitable(desk):
-    recorded(desk, {"action": "confirm_no_match"}, no_match(desk))
+def assert_unchanged_run(desk, view):
+    """The stored run itself, which a later judgement must never rewrite."""
+    run = desk.saved()[0].runs[view["evaluation_version"] - 1]
+    assert (run.decision.state, run.decision.reason) == (view["state"], view["reason"])
 
 
-@product_gap("G8", "評估看不到客戶在網站的更正案")
-def test_b_n01_gap_the_open_website_correction_is_shown(desk):
+def test_b_n01_the_reviewer_can_confirm_that_nothing_is_suitable(desk):
     view = no_match(desk)
+    assert desk.case()["progress"] == "clarifiable"
+    assert recorded(desk, "confirm_no_match", view)["progress"] == "no_match_confirmed"
+    assert desk.staff()["state"] == "no_match" and desk.member()["candidates"] == []
+    # New facts start again. The confirmation stays with the evaluation it judged.
+    desk.facts()
+    desk.world.tick()
+    case = desk.case()
+    assert desk.staff()["state"] == "eligible" and case["progress"] is None
+    assert [row["evaluation_version"] for row in case["judgements"]] == [view["evaluation_version"]]
+
+
+def test_b_n01_a_judgement_is_refused_when_it_does_not_fit_or_is_not_authorized(desk):
+    desk.offer("model-a")
+    desk.facts()
+    desk.world.tick()
+    assert desk.staff()["state"] == "eligible" and "confirm_no_match" not in desk.case()["allowed_actions"]
+    saved = desk.saved()
+    for action in ("confirm_no_match", "report_source_failure", "explain", "request_correction"):
+        refused(desk.judge(action), 409, "matching_judgement_unavailable")
+    no_match(desk)
+    saved = desk.saved()
+    for actor in ("sales", "sales-supervisor", "product-operator", "cms-operator", "suitability-authorizer", "member-a"):
+        refused(desk.judge("confirm_no_match", actor=actor), 403, "matching_staff_required")
+    for reason in ("", "   ", "長" * 1001, None, 7):
+        refused(desk.judge("confirm_no_match", reason), 422, "matching_invalid_judgement")
+    refused(desk.judge("confirm_no_match", state="eligible"), 422, "matching_invalid_judgement")
+    for action in ("approve", "force_eligible", "evaluate", None, ["explain"]):
+        refused(desk.judge(action), 422, "matching_invalid_action")
+    desk.facts()
+    refused(desk.judge("confirm_no_match"), 409, "matching_clarification_unavailable")
+    assert desk.saved() == saved
+
+
+def test_b_n01_an_explanation_cannot_lift_a_requirement(desk):
+    view = no_match(desk)
+    assert recorded(desk, "explain", view)["progress"] == "rule_conflict"
+    evaluated = desk.command({"action": "evaluate"})
+    assert evaluated.json()["state"] == "no_match" and evaluated.json()["evaluation_version"] == view["evaluation_version"]
+    refused(desk.select("model-b"), 409, "matching_selection_ineligible")
+
+
+def test_b_n01_the_open_website_correction_is_shown_until_the_customer_replies(desk, monkeypatch):
+    view = no_match(desk)
+    assert desk.case()["website_corrections"] == []
     proof, = [row.asset_id for row in desk.world.assets.values() if row.label == "member-a legendflow identity proof"]
     receipt = str(uuid4())
     event = _registration(receipt, 1, "submitted", proof_ref=proof, customer_id=desk.customer,
@@ -462,14 +560,34 @@ def test_b_n01_gap_the_open_website_correction_is_shown(desk):
         "requested_fields": ["risk_tolerance"], "reason_code": "請回網站更正合成項目",
     }, version=delivered.json()["version"], actor="cms-operator")
     assert asked.status_code == 202, asked.text
-    current = desk.staff()
-    assert current["evaluation_version"] == view["evaluation_version"]
-    required(asked.json()["id"] in str(current), sorted(current))
+    case = desk.case()
+    correction, = case["website_corrections"]
+    assert (correction["id"], correction["requested_fields"], correction["last_reply_at"]) == (
+        asked.json()["id"], ["risk_tolerance"], None)
+    assert case["progress"] == "waiting_customer" and "合成原始答案" not in str(case)
+    assert desk.staff()["evaluation_version"] == view["evaluation_version"]
+
+    replied = desk.send("/api/v1/webhooks/legendflow/registrations", _registration(
+        receipt, 2, "submitted", proof_ref=proof, customer_id=desk.customer,
+        answer=_asset(desk.client, desk.customer, "合成更正問卷", "合成更正答案"),
+        attachment=_asset(desk.client, desk.customer, "合成更正附件", "合成更正附件")), actor="legendflow-adapter")
+    assert replied.status_code == 202, replied.text
+    case = desk.case()
+    assert case["website_corrections"][0]["last_reply_at"] is not None and case["progress"] == "clarifiable"
+
+    # An unavailable correction source is unknown, not an empty list.
+    def timeout(*subject):
+        raise TimeoutError("synthetic")
+
+    monkeypatch.setattr(desk.inputs, "website_corrections", timeout)
+    case = desk.case()
+    assert case["website_corrections"] is None and case["profile_valid_until"]
 
 
-@product_gap("G9", "沒有提出產品或規則檢討需求的入口")
-def test_b_e01_gap_a_rule_review_can_be_proposed_without_changing_the_result(desk):
-    recorded(desk, {"action": "propose_rule_review"}, no_match(desk))
+def test_b_e01_a_rule_review_can_be_proposed_without_changing_the_result(desk):
+    view = no_match(desk)
+    assert recorded(desk, "propose_rule_review", view)["progress"] == "clarifiable"
+    refused(desk.select("model-b"), 409, "matching_selection_ineligible")
 
 
 def test_b_e02_gap_a_source_timeout_is_reported_as_unavailable(desk, monkeypatch):
@@ -486,26 +604,43 @@ def test_b_e02_gap_a_source_timeout_is_reported_as_unavailable(desk, monkeypatch
     required(response.status_code == 503, response.status_code)
 
 
-@product_gap("G11", "確認為同步失敗後，原無匹配仍留在有效評估分母")
-def test_b_e02_gap_a_no_match_caused_by_a_failed_sync_leaves_the_denominator(desk):
+def test_b_e02_a_no_match_caused_by_a_failed_sync_leaves_the_denominator(desk):
     desk.facts()
     desk.inputs.set_catalog((), ())  # A failed sync first looked like an empty catalog.
     desk.world.tick()
     wrong = desk.staff()
     assert wrong["state"] == "no_match" and desk.counts(wrong["cohort"]) == (0, 1)
-    desk.inputs.set_catalog(None, None)
+    assert recorded(desk, "report_source_failure", wrong)["progress"] == "source_failed"
+    shown, member = desk.staff(), desk.member()
+    assert (shown["state"], shown["reason"]) == ("needs_review", "source_unavailable")
+    assert (member["state"], member["candidates"]) == ("needs_review", [])
+    assert desk.counts(wrong["cohort"]) == (0, 0)
+    assert desk.case()["allowed_actions"] == []
+    # The background worker sees the same data and must not bring the No Match back.
     desk.world.tick()
-    assert desk.staff()["reason"] == "source_unavailable"
-    counts = desk.counts(wrong["cohort"])
-    required(counts == (0, 0), counts)
+    assert desk.staff() == shown
+
+    # The source confirms that the catalog really is empty. Only an explicit evaluation counts again.
+    confirmed = desk.command({"action": "evaluate"})
+    assert confirmed.json()["state"] == "no_match"
+    assert confirmed.json()["evaluation_version"] == wrong["evaluation_version"] + 1
+    assert desk.counts(wrong["cohort"]) == (0, 1)
+    assert_unchanged_run(desk, wrong)
+    desk.offer("model-a")
+    desk.world.tick()
+    assert desk.staff()["state"] == "eligible" and desk.counts(wrong["cohort"]) == (1, 1)
 
 
-@product_gap("G12", "統計沒有無匹配原因分布")
-def test_b_n01_gap_the_statistics_explain_why_nothing_matched(desk):
+def test_b_n01_the_statistics_explain_why_nothing_matched(desk):
     view = no_match(desk)
     body = desk.read(METRICS, cohort=view["cohort"])
     assert body["evaluated_members"] == 1 and body["matched_members"] == 0
-    required(any(reason in str(body) for _, reason in [(None, view["reason"]), *rows(view).values()]), sorted(body))
+    assert body["no_match_reasons"] == [
+        {"reason": reason, "members": 1} for reason in sorted({reason for _, reason in rows(view).values()})]
+    desk.facts()
+    desk.world.tick()
+    assert desk.staff()["state"] == "eligible"
+    assert desk.read(METRICS, cohort=view["cohort"])["no_match_reasons"] == []
 
 
 # ---- UC-03-C ----------------------------------------------------------------
@@ -636,33 +771,93 @@ def test_c_e02_an_unsuitable_upgrade_is_refused_and_the_original_service_continu
     assert repeated.status_code == 200 and repeated.json()["evaluation_version"] == current["evaluation_version"]
 
 
-@product_gap("G13", "正式組裝沒有契約關聯來源，影響一律未知")
-def test_c_n01_gap_the_contract_source_is_connected(subscribable):
-    desk = subscribable
+def reevaluated(desk):
+    """The risk of model-b changes, so the second evaluation differs from the first."""
     old = desk.staff()
     desk.revise("model-b", risk_level="high")
     desk.world.tick()
-    impact = desk.read(desk.path + "/contract-impact", previous_version=old["evaluation_version"],
-                       current_version=desk.staff()["evaluation_version"])
-    assert [row["portfolio_ref"] for row in impact["portfolios"] if row["changed"]] == ["model-b"]
-    required(impact["reason"] != "unavailable", (impact["status"], impact["reason"]))
+    return old, desk.staff()
 
 
-@product_gap("G14", "不能保存續行、限縮或契約調整的建議")
-def test_c_n01_gap_a_handling_can_be_proposed_for_an_affected_service(subscribable):
+def impact(desk, old, new, **options):
+    return desk.client.get(desk.path + "/contract-impact", headers=auth(options.get("actor", REVIEWER)), params={
+        "previous_version": old["evaluation_version"], "current_version": new["evaluation_version"]})
+
+
+def test_c_n01_the_contract_source_is_connected(subscribable):
     desk = subscribable
-    desk.revise("model-b", risk_level="high")
-    desk.world.tick()
-    recorded(desk, {"action": "propose_service_handling", "contract_id": desk.active["contract_id"],
-                    "handling": "continue"}, desk.staff())
+    old, new = reevaluated(desk)
+    body = impact(desk, old, new).json()
+    assert [row["portfolio_ref"] for row in body["portfolios"] if row["changed"]] == ["model-b"]
+    assert (body["status"], body["reason"]) == ("known", None)
+    # The original contract sells research only. No model result says anything about it.
+    contract, = body["other_contracts"]["items"]
+    assert (contract["id"], contract["status"], contract["service_codes"], contract["follow_up"]) == (
+        desk.active["contract_id"], "effective", [RESEARCH], "own_terms_review")
+    assert all(body[name]["count"] == 0 for name in (
+        "affected_contracts", "unaffected_contracts", "ended_contracts", "upgrade_requests"))
 
 
-@product_gap("G15", "只評估另一項高風險服務，也會暫停原有服務")
-def test_c_n01_gap_a_denial_for_another_service_leaves_the_running_one_active(desk):
+def test_c_n01_an_open_upgrade_is_reported_apart_from_the_original_contract(platform):
+    upgrade = model_checkout(platform, ["model-b"])
+    desk = Desk(platform)
+    body = impact(desk, *reevaluated(desk)).json()
+    requested, = body["upgrade_requests"]["items"]
+    assert (requested["id"], requested["preceding_contract_id"]) == (upgrade["application_id"], desk.active["contract_id"])
+    assert requested["portfolios"][0]["follow_up"] == "upgrade_not_supported"
+    assert [row["id"] for row in body["other_contracts"]["items"]] == [desk.active["contract_id"]]
+
+
+def test_c_n01_a_handling_can_be_proposed_and_changes_no_contract(subscribable, monkeypatch):
+    desk = subscribable
+    contract = {"contract_id": desk.active["contract_id"], "handling": "continue"}
+    refused(desk.judge("propose_service_handling", **contract), 409, "matching_judgement_unavailable")
+    _, view = reevaluated(desk)
+    active = desk.services()
+    recorded(desk, "propose_service_handling", view, **contract)
+    row = desk.case()["judgements"][0]
+    assert (row["contract_id"], row["handling"]) == (desk.active["contract_id"], "continue")
+    assert desk.services() == active
+
+    saved = desk.saved()
+    refused(desk.judge("propose_service_handling", **{**contract, "contract_id": str(uuid4())}),
+            409, "matching_contract_not_in_force")
+    for bad in ({"handling": "sell"}, {"handling": None}, {"contract_id": "x"}, {"contract_id": None}):
+        refused(desk.judge("propose_service_handling", **{**contract, **bad}), 422, "matching_invalid_judgement")
+
+    def timeout(request):
+        raise TimeoutError("synthetic")
+
+    version = view["version"]
+    monkeypatch.setattr(desk.matching.contract_links, "read", timeout)
+    refused(desk.judge("propose_service_handling", **contract), 503, "matching_contract_unverified")
+    # The first command already succeeded. Its receipt does not need the contract source.
+    replay = desk.judge("propose_service_handling", version=version, key="judge-propose_service_handling", **contract)
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert desk.saved() == saved
+
+
+def test_c_n01_a_terminated_contract_cannot_be_continued(subscribable):
+    desk = subscribable
+    reevaluated(desk)
+    url = f"/api/v1/contracts/{desk.active['contract_id']}"
+    contract = desk.read(url, "contract-operator")
+    ended = desk.send(url + "/termination", {"reason_code": "synthetic_termination", "effective_at": iso(desk.now)},
+                      version=contract["version"], actor="contract-operator")
+    assert ended.status_code == 200, ended.text
+    refused(desk.judge("propose_service_handling", contract_id=desk.active["contract_id"], handling="continue"),
+            409, "matching_contract_not_in_force")
+
+
+def test_c_n01_a_denial_for_another_service_leaves_the_running_one_active(desk):
     assert desk.services() == {(desk.active["contract_id"], RESEARCH): "active"}
     desk.assess([HIGH_RISK], "not_suitable", "low")
-    services = desk.services()
-    required(set(services.values()) == {"active"}, services)
+    assert set(desk.services().values()) == {"active"}
+    desk.recheck()
+    assert set(desk.services().values()) == {"active"}
+    # A denial that does cover the running service still stops it.
+    desk.assess([RESEARCH, HIGH_RISK], "not_suitable", "low")
+    assert set(desk.services().values()) == {"suspended"}
 
 
 @product_gap("G16", "適合度恢復後，原服務沒有恢復途徑")
@@ -687,16 +882,37 @@ def test_c_e01_gap_the_member_is_told_when_the_profile_is_overdue(subscribable):
     required(set(kinds) - {RECORDED}, dict(kinds))
 
 
-@product_gap("G18", "統計看不出到期應重評與逾期件數")
-def test_c_e01_gap_the_statistics_show_an_overdue_reassessment(subscribable):
+def test_c_e01_the_statistics_show_an_overdue_reassessment(subscribable):
     desk = subscribable
     cohort = desk.staff()["cohort"]
+    names = ("due_reassessments", "completed_reassessments", "overdue_reassessments", "reassessment_rate")
 
     def figures():
-        return {name: value for name, value in desk.read(METRICS, cohort=cohort).items() if name != "as_of"}
+        body = desk.read(METRICS, cohort=cohort)
+        return tuple(body[name] for name in names)
 
-    before = figures()
-    desk.matching.clock = lambda: desk.now + timedelta(days=200)
+    assert figures() == (0, 0, 0, None)
+    due = desk.saved()[0].runs[-1].decision.profile_valid_until
+    desk.matching.clock = lambda: due + timedelta(days=1)
     desk.world.tick()
     assert desk.staff()["reason"] == "profile_expired_or_incomplete"
-    required(figures() != before, figures())
+    # An expired Profile is not a new valid conclusion.
+    assert figures() == (1, 0, 1, 0)
+    desk.assess([RESEARCH, MODEL_SIGNAL_SUBSCRIPTION], days=300)
+    desk.facts()
+    desk.world.tick()
+    assert desk.staff()["state"] != "no_match"
+
+
+def test_c_e01_a_reassessment_before_the_deadline_counts_as_completed(subscribable):
+    desk = subscribable
+    cohort = desk.staff()["cohort"]
+    due = desk.saved()[0].runs[-1].decision.profile_valid_until
+    desk.assess([RESEARCH, MODEL_SIGNAL_SUBSCRIPTION], days=300)
+    desk.facts()
+    desk.world.tick()
+    assert desk.staff()["state"] == "eligible"
+    desk.matching.clock = lambda: due
+    body = desk.read(METRICS, cohort=cohort)
+    assert (body["due_reassessments"], body["completed_reassessments"], body["overdue_reassessments"],
+            body["reassessment_rate"]) == (1, 1, 0, 1)

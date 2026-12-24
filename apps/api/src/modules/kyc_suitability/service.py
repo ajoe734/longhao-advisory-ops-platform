@@ -60,6 +60,23 @@ _HIGH_RISK_SERVICE_CODES = frozenset({"leveraged_fx", "derivatives_advisory"})
 MODULE_ID = "M03"
 
 
+def matching_statements(answers: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The customer's own horizon, liquidity need and preference. Unanswered or unusable stays None."""
+    def single_choice(question_id: str) -> str | None:
+        answer = answers.get(question_id) or {}
+        codes = answer.get("choice_codes") or []
+        return codes[0] if answer.get("answer_type") == "choice" and len(codes) == 1 else None
+
+    horizon = answers.get("investment_horizon_months") or {}
+    # Whole months only. Rounding up could make a short horizon pass.
+    months = int(Decimal(horizon["number_value"])) if horizon.get("answer_type") == "number" else None
+    return {
+        "investment_horizon_months": months if months is not None and months >= 0 else None,
+        "liquidity_need": single_choice("liquidity_need"),
+        "preferred_risk": single_choice("preferred_risk"),
+    }
+
+
 def compute_suitability(answers: dict[str, dict[str, Any]], service_codes: list[str]) -> tuple[str, list[str], str]:
     """Pure, deterministic rule evaluation. Never an LLM output; same inputs -> same result."""
     risk_tolerance = "low"
@@ -525,6 +542,7 @@ class KycSuitabilityService:
                 next_review_due_at=next_review_due_at,
                 created_at=now,
                 updated_at=now,
+                **matching_statements(answers),
             )
             state.assessments[(context.tenant_id, assessment.id)] = assessment
             if is_override:

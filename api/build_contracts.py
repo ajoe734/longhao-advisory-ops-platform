@@ -736,6 +736,11 @@ op('M03','post','/customers/{customer_id}/portfolio-matching/evaluations','evalu
 op('M03','get','/member/portfolio-matching','get_member_portfolio_matching',None,'PortfolioMatchingMemberView','本人讀取目前可比較的模型組合與核定固定方案','member','customer')
 op('M03','post','/member/portfolio-matching/selection','choose_member_portfolio_matching','PortfolioMatchingSelectionRequest','PortfolioMatchingMemberView','本人選擇、放棄或重新開啟一次匹配交接','member','customer',cas=True,event=matching_event)
 op('M03','get','/portfolio-matching/metrics','get_portfolio_matching_metrics',None,'PortfolioMatchingMetrics','讀取同期間及規則版本的匹配與推薦接受率','suitability_reviewer',etag=False,extra_params=[{'in':'query','name':'cohort','required':False,'schema':{'type':'string','pattern':r'^[0-9]{4}-(?:0[1-9]|1[0-2])/[a-z0-9-]{1,80}$'}}])
+evaluation_version_param={'in':'query','name':'evaluation_version','required':False,'schema':{'type':'integer','minimum':1}}
+op('M03','get','/customers/{customer_id}/portfolio-matching/clarification','get_portfolio_matching_clarification',None,'PortfolioMatchingClarification','讀取釐清抽屜的資料時點、網站更正案與專業判斷','suitability_reviewer',extra_params=[evaluation_version_param])
+op('M03','post','/customers/{customer_id}/portfolio-matching/clarification','record_portfolio_matching_judgement','PortfolioMatchingJudgementRequest','PortfolioMatchingClarification','保存附理由的專業判斷或處理建議，不改規則結果與契約','suitability_reviewer',cas=True,event=matching_event)
+op('M03','get','/customers/{customer_id}/portfolio-matching/contract-impact','get_portfolio_matching_contract_impact',None,'PortfolioMatchingContractImpact','比較兩次評估並列出受影響契約與升級申辦','suitability_reviewer',etag=False,extra_params=[{'in':'query','name':name,'required':True,'schema':{'type':'integer','minimum':1}} for name in ('previous_version','current_version')])
+op('M03','get','/customers/{customer_id}/available-services','get_customer_available_services',None,'CustomerAvailableServices','業務唯讀客戶可申辦的既有組合與中性狀態','sales',etag=False)
 # UC03 matching schemas
 matching_states=enum('eligible','needs_review','no_match')
 matching_rates=nullable({'type':'number','minimum':0,'maximum':1})
@@ -750,7 +755,38 @@ add('PortfolioMatchingEvaluationRequest',{'action':enum('evaluate','request_clar
 matching_selection_refs=arr({'type':'string','minLength':1,'maxLength':256},0,10)|{'uniqueItems':True}
 add('PortfolioMatchingSelectionRequest',{'action':enum('decline','select','resume'),'portfolio_refs':matching_selection_refs})
 S['PortfolioMatchingSelectionRequest']['allOf']=[{'if':{'properties':{'action':{'const':'select'}}},'then':{'properties':{'portfolio_refs':{'minItems':1}}},'else':{'properties':{'portfolio_refs':{'maxItems':0}}}}]
-add('PortfolioMatchingMetrics',{'cohort':string(maxlen=100),'as_of':T,'evaluated_members':matching_count,'matched_members':matching_count,'recommended_portfolios':matching_count,'subscribed_portfolios':matching_count,'match_rate':matching_rates,'acceptance_rate':matching_rates})
+add('PortfolioMatchingReasonCount',{'reason':string(maxlen=80),'members':POS})
+add('PortfolioMatchingMetrics',{'cohort':string(maxlen=100),'as_of':T,'evaluated_members':matching_count,'matched_members':matching_count,'recommended_portfolios':matching_count,'subscribed_portfolios':matching_count,'match_rate':matching_rates,'acceptance_rate':matching_rates,'no_match_reasons':arr(ref('PortfolioMatchingReasonCount'),0,100),'due_reassessments':matching_count,'completed_reassessments':matching_count,'overdue_reassessments':matching_count,'reassessment_rate':matching_rates})
+# S03.2 clarification. Judgements never change a rule result or a contract.
+matching_judgements=enum('explain','request_correction','confirm_no_match','report_source_failure','propose_rule_review','propose_service_handling')
+matching_handlings=enum('continue','restrict_new_advice','contract_adjustment')
+add('PortfolioMatchingJudgement',{'evaluation_version':POS,'action':matching_judgements,'reason':string(maxlen=1000),'actor_id':U,'recorded_at':T,'contract_id':nullable(U),'handling':nullable(matching_handlings)})
+add('PortfolioMatchingWebsiteCorrection',{'id':U,'status':string(maxlen=80),'requested_fields':arr(string(maxlen=120),0,100),'requested_at':T,'last_reply_at':nullable(T)})
+add('PortfolioMatchingClarification',{'customer_id':U,'version':POS,'evaluation_version':nullable(POS),'stale':B,'profile_updated_at':nullable(T),'profile_valid_until':nullable(T),'progress':nullable(enum('clarifiable','waiting_customer','rule_conflict','no_match_confirmed','source_failed')),'website_corrections':nullable(arr(ref('PortfolioMatchingWebsiteCorrection'),0,20)),'judgements':arr(ref('PortfolioMatchingJudgement'),0,100),'allowed_actions':arr(matching_judgements,0,6)})
+add('PortfolioMatchingJudgementRequest',{'action':matching_judgements,'reason':{'type':'string','minLength':1,'maxLength':1000},'contract_id':U,'handling':matching_handlings},['action','reason'])
+S['PortfolioMatchingJudgementRequest']['allOf']=[{'if':{'properties':{'action':{'const':'propose_service_handling'}}},'then':{'required':['contract_id','handling']},'else':{'properties':{'contract_id':False,'handling':False}}}]
+# UC-03-C contract impact. An unknown answer has no lists, so it cannot read as no impact.
+matching_conclusion={'conclusion':enum('supported','not_supported','undetermined'),'reason':string(maxlen=80)}
+matching_contract={'id':U,'version':POS}
+matching_in_force=enum('pending_company_acceptance','accepted','effective','suspended')
+add('PortfolioMatchingEvaluationBasis',{'evaluation_version':POS,'evaluated_at':T,'state':matching_states,'reason':string(maxlen=80),'rule_version':string(maxlen=80),'assessment_ref':nullable(U),'profile_version':nullable(string(maxlen=160))})
+add('PortfolioMatchingConclusion',matching_conclusion)
+add('PortfolioMatchingModelSide',{**matching_conclusion,'listing_version':nullable(POS),'risk_level':nullable(string(maxlen=80))})
+add('PortfolioMatchingModelChange',{'portfolio_ref':string(maxlen=256),'previous':ref('PortfolioMatchingModelSide'),'current':ref('PortfolioMatchingModelSide'),'changed':B})
+add('PortfolioMatchingLinkedModel',{'portfolio_ref':string(maxlen=256),'previous':ref('PortfolioMatchingConclusion'),'current':ref('PortfolioMatchingConclusion'),'affected':B,'follow_up':nullable(enum('contract_adjustment_review','upgrade_not_supported','own_terms_review','awaiting_data'))})
+add('PortfolioMatchingLinkedContract',{**matching_contract,'status':matching_in_force,'portfolios':arr(ref('PortfolioMatchingLinkedModel'),1)})
+add('PortfolioMatchingOtherContract',{**matching_contract,'status':matching_in_force,'service_codes':arr(string(maxlen=80),1),'follow_up':enum('own_terms_review')})
+add('PortfolioMatchingEndedContract',{**matching_contract,'status':enum('expired','terminated'),'portfolio_refs':arr(string(maxlen=256),0)})
+add('PortfolioMatchingUpgradeRequest',{**matching_contract,'preceding_contract_id':U,'portfolios':arr(ref('PortfolioMatchingLinkedModel'),1)})
+matching_impact={'customer_id':U,'previous':ref('PortfolioMatchingEvaluationBasis'),'current':ref('PortfolioMatchingEvaluationBasis'),'is_latest':B,'stale':B,'portfolios':arr(ref('PortfolioMatchingModelChange'),0,5000)}
+matching_lists={'affected_contracts':'LinkedContract','unaffected_contracts':'LinkedContract','other_contracts':'OtherContract','ended_contracts':'EndedContract','upgrade_requests':'UpgradeRequest'}
+add('PortfolioMatchingKnownContractImpact',{**matching_impact,'status':{'const':'known'},'reason':{'type':'null'},'association_snapshot':obj({'source_version':POS,'observed_at':T,'valid_until':T,'complete':{'const':True}}),
+ **{name:obj({'items':arr(ref('PortfolioMatching'+item)),'count':matching_count}) for name,item in matching_lists.items()}})
+add('PortfolioMatchingUnknownContractImpact',{**matching_impact,'status':{'const':'unknown'},'reason':enum('unavailable','incomplete','expired','unverified'),**{name:{'type':'null'} for name in ('association_snapshot',*matching_lists)}})
+S['PortfolioMatchingContractImpact']={'oneOf':[ref('PortfolioMatchingKnownContractImpact'),ref('PortfolioMatchingUnknownContractImpact')]}
+# Sales reads the member's own choices. No reason, risk or Profile field belongs here.
+add('CustomerAvailableService',{'portfolio_ref':string(maxlen=256),'listing_version':POS,'name':string(maxlen=240),'description':string(maxlen=12000),'offer':ref('PortfolioMatchingOffer')})
+add('CustomerAvailableServices',{'customer_id':U,'evaluated_at':nullable(T),'state':enum('available','none','pending'),'declined':B,'services':arr(ref('CustomerAvailableService'),0,5000),'selected_portfolio_refs':arr(string(maxlen=256),0,10)})
 # UX4-PEOPLE. Dates and scope are carried from each approval; policy remains TBD.
 PEOPLE_ROLE = enum('analyst','analyst_signer','analyst_reviewer','delivery_operator','sales')
 PEOPLE_SYMBOL = {'type':'string','pattern':r'^[A-Z0-9_]{1,16}:[A-Z0-9._-]{1,40}$'}
@@ -1280,7 +1316,7 @@ evt('entitlement.changed','M02','M08,M09,M10','entitlement',{'entitlement_id':U,
 evt('kyc.decision_recorded','M03','M01,M02,M04','kyc_submission',{'submission_id':U,'application_id':U,'decision':enum('approved','rejected','incomplete'),'next_review_due_at':nullable(T)},'customer_confidential')
 evt('suitability.assessed','M03','M01,M02','suitability_assessment',{'assessment_id':U,'application_id':U,'state':enum('suitable','conditional','not_suitable'),'rule_version':string(maxlen=80)},'customer_confidential')
 evt(matching_event,'M03','','portfolio_matching',{
- 'action':enum('evaluate','request_clarification','select','decline','resume','refresh'),
+ 'action':enum('evaluate','request_clarification','select','decline','resume','refresh',*matching_judgements['enum']),
  'actor_id':U,'purpose':enum('suitability_review','member_choice','matching_refresh'),
  'evaluation_version':POS,'rule_version':string(maxlen=80),
 },'customer_confidential','UC-03 匹配操作與自動重評紀錄。不得據此取得交接資料或啟用訂閱。')

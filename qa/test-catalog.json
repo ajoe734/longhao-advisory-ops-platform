@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 210,
+  "module_case_count": 212,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6014,6 +6014,53 @@
       "evidence_refs": [],
       "required_evidence": [
         "合成 TestClient、OpenAPI 回應驗證與負向權限查核"
+      ]
+    },
+    {
+      "id": "UAT-M03-016",
+      "requirement_id": "UX5-MATCH",
+      "module": "M03",
+      "title": "釐清無匹配並保存專業判斷",
+      "given": "有效評估為無匹配，另有網站更正案",
+      "when": "審查人讀取依據並保存結論，再由新事實觸發重評",
+      "expected": "規則結果與歷史不變，判斷附理由可重讀，傳輸失敗移出統計，越權與過期版本遭拒",
+      "operation_ids": [
+        "get_portfolio_matching_clarification",
+        "record_portfolio_matching_judgement"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成 TestClient、OpenAPI 回應驗證與負向權限查核",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-M03-017",
+      "requirement_id": "UX5-MATCH",
+      "module": "M03",
+      "title": "重評後比較契約影響並提出處理建議",
+      "given": "客戶已有生效契約且模型風險改版",
+      "when": "審查人比較兩次評估並提出處理建議，業務查詢可申辦服務",
+      "expected": "只列受影響契約，建議不改契約與權益，業務看不到排除原因",
+      "operation_ids": [
+        "get_portfolio_matching_contract_impact",
+        "record_portfolio_matching_judgement",
+        "get_customer_available_services"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成 TestClient、OpenAPI 回應驗證與負向權限查核",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
       ]
     },
     {

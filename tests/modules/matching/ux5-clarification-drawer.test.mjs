@@ -32,6 +32,12 @@ const view = {
     risk_as_of: "2026-12-10T03:18:00Z", state: "excluded", reason: "market_restricted" }],
 };
 
+// The drawer also reads its own clarification record. These cases cover the evaluation,
+// so answer with an empty record of the same version and leave that read out of the request list.
+const emptyRecord = (url, version) => Response.json({ customer_id: url.split("/")[4], version, evaluation_version: null,
+  stale: false, profile_updated_at: null, profile_valid_until: null, progress: null, website_corrections: null,
+  judgements: [], allowed_actions: [] });
+
 async function until(check) {
   for (let i = 0; i < 200; i++) {
     if (check()) return;
@@ -59,15 +65,19 @@ async function mount(t, respond = () => Response.json(view)) {
   const actor = { key: "reviewer", roles: ["suitability_reviewer"], label: "合成人員", actor_type: "human",
     actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
   const requests = [];
+  let version = null;
   window.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       actor, { ...actor, key: "second", actor_id: "second", authorization: "synthetic-second" },
       { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
     ] });
+    if (url.includes("/clarification")) return emptyRecord(url, version);
     const request = { url, method: init.method ?? "GET", headers: init.headers, body: init.body, signal: init.signal };
     requests.push(request);
-    return respond(request);
+    const response = await respond(request);
+    if (response.ok) version = (await response.clone().json().catch(() => null))?.version ?? version;
+    return response;
   };
   window.eval(script);
   const panel = () => document.querySelector('[aria-labelledby="matching-title"]');
@@ -85,6 +95,7 @@ async function mount(t, respond = () => Response.json(view)) {
     trigger.focus();
     trigger.click();
     await until(dialog);
+    await until(() => !dialog().querySelector('[data-state="loading"]'));
     return dialog();
   };
   lookup();
@@ -161,9 +172,10 @@ test("one evidence detail per candidate with actual versions and times, no guess
   assert.equal(facts["評估版本"], "4");
   assert.equal(facts["規則版本"], view.rule_version);
   assert.match(facts["評估時點"], /2026\/12\/12.*10:20:00.*臺北時間/);
-  for (const name of ["網站更正案與最後回覆", "專業判斷結論", "契約與既有服務影響", "資料有效期限", "Profile 更新時點"]) {
+  for (const name of ["網站更正案與最後回覆", "資料有效期限", "Profile 更新時點"]) {
     assert.equal(facts[name], "尚未取得");
   }
+  assert.equal(facts["專業判斷結論"], "尚無紀錄");
   const rows = [...drawer.querySelectorAll("tbody tr")].map(row => row.textContent);
   assert.equal(rows.length, 3);
   assert.match(rows[0], /合成模型丙.*fixed-15.*符合資格.*符合該次評估規則/);
@@ -205,7 +217,7 @@ test("only a valid no_match is conclusive, 503 drops the drawer and missing sour
   assert.match(ui.panel().textContent, /目前無可提供的合適組合/);
   const denied = await ui.open();
   assert.match(denied.textContent, /無匹配.*適合度未通過/);
-  assert.ok(button(denied, "請求釐清").disabled);
+  assert.ok(!button(denied, "請求釐清").disabled, "a disputed No Match can be clarified");
   await dismiss(ui);
   current = null;
   button(ui.panel(), "重新整理").click();

@@ -14,15 +14,22 @@ from modules.kyc_suitability.repository import Repository
 from .domain import MatchingInputs
 from .rules import RULE_VERSION, Decision, evaluate
 from .service_impact import (
-    ContractImpactRequest, ContractLinkPort, compare_portfolios, project_contract_impact, valid_version,
+    ContractImpactRequest, ContractLinkPort, compare_portfolios, contract_in_force, project_contract_impact, valid_version,
 )
 
 _SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-000000000001"
 _OPERATIONS = {
     "staff": ("m03.evaluate_portfolio_matching", "suitability_review"),
+    "judgement": ("m03.record_portfolio_matching_judgement", "suitability_review"),
     "member": ("m03.choose_member_portfolio_matching", "member_choice"),
     "worker": ("m03.refresh_portfolio_matching", "matching_refresh"),
 }
+# What a reviewer may record in S03.2. None of them changes a rule result.
+JUDGEMENTS = frozenset({
+    "explain", "request_correction", "confirm_no_match", "report_source_failure", "propose_rule_review",
+    "propose_service_handling",
+})
+HANDLINGS = frozenset({"continue", "restrict_new_advice", "contract_adjustment"})
 _SOURCE_UNAVAILABLE_ERRORS = (DependencyUnavailableError, TimeoutError, ConnectionError)
 
 
@@ -63,6 +70,24 @@ class Handoff:
         }
 
 
+@dataclass(frozen=True)
+class Judgement:
+    evaluation_version: int
+    action: str
+    reason: str
+    actor_id: str
+    recorded_at: datetime
+    contract_id: str | None = None
+    handling: str | None = None
+
+    def to_api(self):
+        return {
+            "evaluation_version": self.evaluation_version, "action": self.action, "reason": self.reason,
+            "actor_id": self.actor_id, "recorded_at": wire_time(self.recorded_at),
+            "contract_id": self.contract_id, "handling": self.handling,
+        }
+
+
 @dataclass
 class Workspace:
     version: int = 1
@@ -74,6 +99,19 @@ class Workspace:
     clarifications: list[tuple[int, str, datetime]] = field(default_factory=list)
     receipts: dict[tuple[str, str, str], tuple[tuple, dict]] = field(default_factory=dict)
     activity: list[tuple[int, str, str, datetime]] = field(default_factory=list)
+    judgements: list[Judgement] = field(default_factory=list)
+
+    def source_failed(self, run: Run) -> bool:
+        """A reviewer established that this result came from missing data, so it is not a valid evaluation."""
+        return any(row.evaluation_version == run.version and row.action == "report_source_failure"
+                   for row in self.judgements)
+
+    def conclusion(self, run: Run) -> Decision:
+        """The saved decision, unless its evidence was withdrawn. The original stays in ``run``."""
+        if not self.source_failed(run):
+            return run.decision
+        return Decision("needs_review", "source_unavailable", run.decision.assessment_ref, run.decision.profile_version, (),
+                        rule_version=run.decision.rule_version)
 
 
 class MatchingService:
@@ -143,30 +181,33 @@ class MatchingService:
         if previous_version not in runs or current_version not in runs:
             raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
         previous, current = runs[previous_version], runs[current_version]
+        before, after = workspace.conclusion(previous), workspace.conclusion(current)
 
         request = ContractImpactRequest(context, customer_id, previous_version, current_version)
-        # The provider call stays outside any repository transaction.
-        try:
-            snapshot = self.contract_links.read(request) if self.contract_links is not None else None
-        except ForbiddenError:
-            raise PlatformError(403, "matching_contract_access_denied", "無法讀取客戶契約關聯。") from None
-        except _SOURCE_UNAVAILABLE_ERRORS:
-            snapshot = None
+        snapshot = self._read_contracts(request)
         # Approval can be withdrawn while the provider answers.
         self._check_display(subject[0])
         now = self.clock()
         return {
             "customer_id": customer_id,
-            "previous": self._evaluation_basis(previous), "current": self._evaluation_basis(current),
+            "previous": self._evaluation_basis(previous, before), "current": self._evaluation_basis(current, after),
             "is_latest": current is workspace.runs[-1],
             "stale": workspace.runs[-1].decision != evaluate(inputs, now),
-            "portfolios": compare_portfolios(previous.decision, current.decision),
-            **project_contract_impact(request, previous.decision, current.decision, snapshot, now),
+            "portfolios": compare_portfolios(before, after),
+            **project_contract_impact(request, before, after, snapshot, now),
         }
 
+    def _read_contracts(self, request):
+        """The provider call stays outside any repository transaction."""
+        try:
+            return self.contract_links.read(request) if self.contract_links is not None else None
+        except ForbiddenError:
+            raise PlatformError(403, "matching_contract_access_denied", "無法讀取客戶契約關聯。") from None
+        except _SOURCE_UNAVAILABLE_ERRORS:
+            return None
+
     @staticmethod
-    def _evaluation_basis(run):
-        decision = run.decision
+    def _evaluation_basis(run, decision):
         return {
             "evaluation_version": run.version, "evaluated_at": wire_time(run.evaluated_at),
             "state": decision.state, "reason": decision.reason, "rule_version": decision.rule_version,
@@ -185,9 +226,143 @@ class MatchingService:
                     workspace.version += 1
                     workspace.clarifications.append((run.version, actor_id, now))
                 return
-            self._update(subject[0], workspace, live, now)
+            # The same data can turn out to be right after all. Then the withdrawn result needs a new one.
+            self._update(subject[0], workspace, live, now, renew=bool(workspace.runs) and workspace.source_failed(workspace.runs[-1]))
 
         return self._command(subject, actor_id, key, expected, "staff", (action,), act, correlation_id)
+
+    def clarification(self, subject, *, run_version=None):
+        """S03.2: what the reviewer needs to judge one evaluation. Never evaluates or writes."""
+        self._check_display(subject[0])
+        inputs = self._inputs(subject)
+        workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
+        if workspace is None or not workspace.runs:
+            if run_version is not None:
+                raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
+            workspace = Workspace()
+        return self._clarification_view(subject, workspace, evaluate(inputs, self.clock()), run_version)
+
+    def record_judgement(self, context: ActorContext, customer_id, key, expected, action, reason, *,
+                         contract_id=None, handling=None, correlation_id):
+        subject = (context.tenant_id, customer_id)
+        payload = (action, reason, contract_id, handling)
+        proven = None
+        if action == "propose_service_handling":
+            self._check_display(subject[0])
+            workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
+            # A replay returns its receipt even while the contract source is down.
+            if workspace is None or (context.actor_id, "judgement", key) not in workspace.receipts:
+                proven = self._contract_basis(context, customer_id, workspace, contract_id)
+
+        def act(workspace, live, now):
+            if not workspace.runs or workspace.runs[-1].decision != live:
+                raise PlatformError(409, "matching_clarification_unavailable", "重新整理匹配結果後再送出釐清。")
+            run = workspace.runs[-1]
+            if action not in self._allowed_judgements(workspace, live):
+                raise PlatformError(409, "matching_judgement_unavailable", "目前的評估結果不適用此項判斷。")
+            if action == "propose_service_handling" and proven != run.version:
+                raise PlatformError(409, "matching_clarification_unavailable", "重新整理匹配結果後再送出釐清。")
+            workspace.version += 1
+            workspace.judgements.append(Judgement(run.version, action, reason, context.actor_id, now, contract_id, handling))
+
+        return self._command(subject, context.actor_id, key, expected, "judgement", payload, act, correlation_id)
+
+    def _contract_basis(self, context, customer_id, workspace, contract_id):
+        """Prove the contract is this customer's and still in force. Return the evaluation it was read for."""
+        version = workspace.runs[-1].version if workspace is not None and workspace.runs else 0
+        if version < 2:
+            raise PlatformError(409, "matching_judgement_unavailable", "重評後才能提出既有服務的處理建議。")
+        request = ContractImpactRequest(context, customer_id, version - 1, version)
+        in_force = contract_in_force(request, self._read_contracts(request), contract_id, self.clock())
+        if in_force is None:
+            raise PlatformError(503, "matching_contract_unverified", "暫時無法核對客戶契約，請稍後重試。", retryable=True)
+        if not in_force:
+            raise PlatformError(409, "matching_contract_not_in_force", "找不到這位客戶仍有效的契約。")
+        return version
+
+    @staticmethod
+    def _allowed_judgements(workspace, live):
+        """What fits the latest evaluation. A stale result must be evaluated again first."""
+        if not workspace.runs or workspace.runs[-1].decision != live or workspace.source_failed(workspace.runs[-1]):
+            return []
+        allowed = {"propose_rule_review"}
+        if live.state != "eligible" or any(row.state == "needs_review" for row in live.candidates):
+            allowed |= {"explain", "request_correction"}
+        if live.state == "no_match":
+            allowed |= {"confirm_no_match", "report_source_failure"}
+        if len(workspace.runs) > 1:
+            allowed.add("propose_service_handling")
+        return sorted(allowed)
+
+    def _website_corrections(self, subject):
+        """None means unknown. An outage here must not hide the rest of the case."""
+        read = getattr(self.sources, "website_corrections", None)
+        try:
+            return None if read is None else read(*subject)
+        except _SOURCE_UNAVAILABLE_ERRORS:
+            return None
+
+    def _clarification_view(self, subject, workspace, live, run_version=None):
+        current = workspace.runs[-1] if workspace.runs else None
+        run = current if run_version is None else next((row for row in workspace.runs if row.version == run_version), None)
+        if run_version is not None and run is None:
+            raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
+        corrections = self._website_corrections(subject)
+        latest = run is current
+        return {
+            "customer_id": subject[1], "version": workspace.version,
+            "evaluation_version": run.version if run else None,
+            "stale": current is not None and current.decision != live,
+            "profile_updated_at": self._time(run and run.decision.profile_updated_at),
+            "profile_valid_until": self._time(run and run.decision.profile_valid_until),
+            "progress": self._progress(workspace, run, live, corrections) if run and latest else None,
+            "website_corrections": None if corrections is None else [
+                {"id": row.reference, "status": row.status, "requested_fields": list(row.requested_fields),
+                 "requested_at": wire_time(row.requested_at), "last_reply_at": self._time(row.last_reply_at)}
+                for row in corrections[:20]
+            ],
+            "judgements": [row.to_api() for row in reversed(workspace.judgements[-100:])],
+            "allowed_actions": self._allowed_judgements(workspace, live) if latest else [],
+        }
+
+    @staticmethod
+    def _time(value):
+        return wire_time(value) if value else None
+
+    @staticmethod
+    def _progress(workspace, run, live, corrections):
+        """Where the latest evaluation stands in S03.2. New facts start again from the new result."""
+        if run.decision != live:
+            return None
+        if workspace.source_failed(run):
+            return "source_failed"
+        if live.state == "eligible" and not any(row.state == "needs_review" for row in live.candidates):
+            return None
+        last = next((row.action for row in reversed(workspace.judgements) if row.evaluation_version == run.version
+                     and row.action in {"explain", "request_correction", "confirm_no_match"}), None)
+        if last == "confirm_no_match":
+            return "no_match_confirmed"
+        if last == "request_correction" or any(row.last_reply_at is None for row in corrections or ()):
+            return "waiting_customer"
+        # The explanation is on record, yet the same requirement still blocks. The rule result stands.
+        return "rule_conflict" if last == "explain" else "clarifiable"
+
+    def available_services(self, subject):
+        """Sales sees what the member may choose and a neutral state. Never a reason or an answer."""
+        self._check_display(subject[0])
+        inputs = self._inputs(subject)
+        workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
+        view = self._pending(True) if workspace is None else self._view(workspace, evaluate(inputs, self.clock()), member=True)
+        handoff = workspace.handoffs[view["handoff_id"]] if view["handoff_id"] else None
+        return {
+            "customer_id": subject[1], "evaluated_at": view["evaluated_at"], "declined": view["declined"],
+            "state": {"eligible": "available", "no_match": "none"}.get(view["state"], "pending"),
+            "services": [
+                {name: row[name] for name in ("portfolio_ref", "listing_version", "name", "description", "offer")}
+                for row in view["candidates"]
+            ],
+            "selected_portfolio_refs": list(handoff.portfolio_refs) if handoff else [],
+        }
 
     def member_command(self, subject, actor_id, key, expected, action, refs, *, correlation_id):
         refs = tuple(sorted(refs))
@@ -288,10 +463,25 @@ class MatchingService:
             customer: workspace for (tenant, customer), workspace in state.matching_workspaces.items() if tenant == tenant_id
         })
         evaluated, matched, recommended, subscribed = set(), set(), set(), set()
+        unmatched: dict[str, set] = {}
+        due, reassessed, overdue = set(), set(), set()
         for customer, workspace in workspaces.items():
-            for run in workspace.runs:
-                if run.cohort != cohort or not run.decision.valid_evaluation:
+            valid = [run for run in workspace.runs if run.decision.valid_evaluation and not workspace.source_failed(run)]
+            counted = [run for run in valid if run.cohort == cohort]
+            if counted and counted[-1].decision.state == "no_match":
+                decision = counted[-1].decision
+                for reason in {row.reason for row in decision.candidates} or {decision.reason}:
+                    unmatched.setdefault(reason, set()).add(customer)
+            for deadline in {run.decision.profile_valid_until for run in counted}:
+                if deadline is None or deadline > now:
                     continue
+                renewed = [run for run in valid if (run.decision.profile_valid_until or deadline) > deadline]
+                due.add((customer, deadline))
+                if any(run.evaluated_at <= deadline for run in renewed):
+                    reassessed.add((customer, deadline))
+                elif not renewed:
+                    overdue.add((customer, deadline))
+            for run in counted:
                 evaluated.add(customer)
                 if run.decision.eligible:
                     matched.add(customer)
@@ -310,6 +500,9 @@ class MatchingService:
             "recommended_portfolios": len(recommended), "subscribed_portfolios": accepted,
             "match_rate": len(matched) / len(evaluated) if evaluated else None,
             "acceptance_rate": accepted / len(recommended) if recommended else None,
+            "no_match_reasons": [{"reason": reason, "members": len(members)} for reason, members in sorted(unmatched.items())],
+            "due_reassessments": len(due), "completed_reassessments": len(reassessed), "overdue_reassessments": len(overdue),
+            "reassessment_rate": len(reassessed) / len(due) if due else None,
         }
 
     def _command(self, subject, actor_id, key, expected, mode, payload, act, correlation_id):
@@ -333,7 +526,8 @@ class MatchingService:
             live = evaluate(inputs, now)
             act(workspace, live, now)
             self._record(state, subject, workspace, mode, actor_id, payload[0], correlation_id, now)
-            response = self._view(workspace, live, member=mode == "member")
+            response = (self._clarification_view(subject, workspace, live) if mode == "judgement"
+                        else self._view(workspace, live, member=mode == "member"))
             if not display:
                 response = self._exit_view(response)
             workspace.receipts[receipt] = (payload, response)
@@ -378,8 +572,8 @@ class MatchingService:
             workspace.closed_handoffs[handoff_id] = self._read_subscribed(tenant_id, handoff_id)
             workspace.pending_handoff = None
 
-    def _update(self, tenant_id, workspace, decision, now) -> bool:
-        if workspace.runs and workspace.runs[-1].decision == decision:
+    def _update(self, tenant_id, workspace, decision, now, *, renew=False) -> bool:
+        if workspace.runs and workspace.runs[-1].decision == decision and not renew:
             return False
         workspace.version += 1
         workspace.runs.append(Run(len(workspace.runs) + 1, decision, now))
@@ -406,8 +600,9 @@ class MatchingService:
             raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
         stale = current.decision != live
         decision = run.decision
-        safe_state = "needs_review" if stale else decision.state
-        reason = "evaluation_stale" if stale else decision.reason
+        shown = workspace.conclusion(current) if run is current else decision
+        safe_state = "needs_review" if stale else shown.state
+        reason = "evaluation_stale" if stale else shown.reason
         rows = decision.candidates
         if member:
             rows = () if stale or workspace.declined else tuple(decision.eligible.values())
