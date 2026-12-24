@@ -294,16 +294,16 @@ def test_latest_newer_failure_wins_over_earlier_failure_and_intermediate_approva
         )
 
     # t0: start A; t1: B1 fails; t2: C clears; t3: B2 fails.
-    a = start("policy-v1", "mf-start-a")
+    a = start("policy-v1", "multi-start-a")
     current_time[0] = base + timedelta(minutes=1)
-    b1 = start("policy-v2", "mf-start-b1")
-    cb(b1, "error", "list-v18", "mf-cb-b1")
+    b1 = start("policy-v2", "multi-start-b1")
+    cb(b1, "error", "list-v18", "multi-cb-b1")
     current_time[0] = base + timedelta(minutes=2)
-    c = start("policy-v3", "mf-start-c")
-    cb(c, "clear", "list-v19", "mf-cb-c")
+    c = start("policy-v3", "multi-start-c")
+    cb(c, "clear", "list-v19", "multi-cb-c")
     current_time[0] = base + timedelta(minutes=3)
-    b2 = start("policy-v4", "mf-start-b2")
-    cb(b2, "error", "list-v20", "mf-cb-b2")
+    b2 = start("policy-v4", "multi-start-b2")
+    cb(b2, "error", "list-v20", "multi-cb-b2")
 
     pending_before = service.get_business_clearance(acceptor, app_id).data
     assert pending_before["decision"] == "pending"
@@ -316,7 +316,7 @@ def test_latest_newer_failure_wins_over_earlier_failure_and_intermediate_approva
 
     # t4: late clear for A must not override B2 (or B1).
     current_time[0] = base + timedelta(minutes=4)
-    cb(a, "clear", "list-v17", "mf-cb-a")
+    cb(a, "clear", "list-v17", "multi-cb-a")
     after_stale = service.get_business_clearance(acceptor, app_id).data
     assert after_stale["decision"] == "pending"
     assert (after_stale["id"], after_stale["version"]) == (pending_before["id"], pending_before["version"])
@@ -336,8 +336,8 @@ def test_latest_newer_failure_wins_over_earlier_failure_and_intermediate_approva
 
     # t5: fresh retry D after B2 recovers cleanly.
     current_time[0] = base + timedelta(minutes=5)
-    d = start("policy-v5", "mf-start-d")
-    cb(d, "clear", "list-v21", "mf-cb-d")
+    d = start("policy-v5", "multi-start-d")
+    cb(d, "clear", "list-v21", "multi-cb-d")
     approved = service.get_business_clearance(acceptor, app_id).data
     assert approved["decision"] == "approved"
     assert approved["version"] == pending_before["version"] + 1
