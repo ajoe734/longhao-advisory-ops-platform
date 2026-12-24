@@ -110,9 +110,14 @@ def test_stale_clear_never_overrides_newer_screening_error_and_retry_approves(sc
     assert clearances(s, application) == history_before
     assert clearance_events(s, application) == events_before
     new_audits = after_stale.audit_events[audits_before:]
-    assert len(new_audits) == 1
-    assert (new_audits[0].action, new_audits[0].aggregate_id, new_audits[0].aggregate_version, new_audits[0].result) == (
-        "m04.receive_aml_screening", screening_a, stored_a.version, "succeeded",
+    assert [ev.action for ev in new_audits] == [
+        "m04.receive_aml_screening",
+        "m04.get_business_clearance",
+        "m04.list_aml_check_statuses",
+    ]
+    receive_audit = new_audits[0]
+    assert (receive_audit.aggregate_id, receive_audit.aggregate_version, receive_audit.result) == (
+        screening_a, stored_a.version, "succeeded",
     )
 
     # Control: a fresh screening C issued after the failure clears normally.
@@ -329,23 +334,30 @@ def test_negative_paths_unauthorized_stale_version_and_idempotent_replay(scenari
     assert stale.body["code"] == "stale_version" and stale.body["current_version"] == 2
 
     # Stale clearance version (412) rejected on company acceptance after retry C approves.
-    pending_clearance = s.call("company-acceptor", "GET", f"/applications/{application}/business-clearance").body
+    fresh_entry = onboard_customer(s, config, "member-b", "合成負向乙", "+886900000102", stop_after="screening")
+    fresh_app = fresh_entry["application_id"]
+    fresh_b = screen(s, fresh_entry, policy="policy-v2")["id"]
+    assert report(s, fresh_b, "error", list_version="list-v18")[0] == "accepted"
+    assert report(s, fresh_entry["screening_id"], "clear", list_version="list-v17")[0] == "accepted"
+    pending_clearance = s.call("company-acceptor", "GET", f"/applications/{fresh_app}/business-clearance").body
     assert pending_clearance["decision"] == "pending"
-    screening_c = screen(s, entry, policy="policy-v3")["id"]
-    assert report(s, screening_c, "clear", list_version="list-v19")[0] == "accepted"
-    app_state = s.call("cms-operator", "GET", f"/applications/{application}")
-    stale_accept = s.call("company-acceptor", "POST", f"/applications/{application}/company-acceptance", {
+    fresh_c = screen(s, fresh_entry, policy="policy-v3")["id"]
+    assert report(s, fresh_c, "clear", list_version="list-v19")[0] == "accepted"
+    contracts_before = len(s.world.modules["M02"].repository.snapshot().contract_by_application)
+    app_state = s.call("cms-operator", "GET", f"/applications/{fresh_app}")
+    stale_accept = s.call("company-acceptor", "POST", f"/applications/{fresh_app}/company-acceptance", {
         "decision": "accept",
         "package_version_id": config["package_id"],
-        "customer_signature_id": entry["signature_id"],
+        "customer_signature_id": fresh_entry["signature_id"],
         "reason_code": "all_gates_passed",
-        "kyc_submission_id": entry["kyc_submission_id"],
-        "suitability_assessment_id": entry["suitability_assessment_id"],
+        "kyc_submission_id": fresh_entry["kyc_submission_id"],
+        "suitability_assessment_id": fresh_entry["suitability_assessment_id"],
         "business_clearance_id": pending_clearance["id"],
         "intended_effective_at": iso(s.now),
         "payment_condition_version": "payment-terms-2026.11",
     }, etag=app_state.etag, expect=(412,))
     assert stale_accept.body["code"] == "stale_assessment"
+    assert len(s.world.modules["M02"].repository.snapshot().contract_by_application) == contracts_before
 
 
 def test_business_roles_receive_only_neutral_status_and_no_restricted_or_filing_leakage(scenario):
