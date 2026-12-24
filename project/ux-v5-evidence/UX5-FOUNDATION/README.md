@@ -7,14 +7,14 @@
 | 驗收項 | 修改位置 | 修前 → 修後 | 未驗項與限制 |
 |---|---|---|---|
 | 缺口 3：返回按鈕高 36px、圓角 6px、共用焦點框 | `apps/admin/src/styles.css` 把 `.return-worklist` 加入既有共用控制項規則，沒有新增色彩或尺寸，也沒有改 `workbench.tsx` | `foundation.test.mjs` 的 `shell return button uses the shared control and focus ring`：基準 CSS 失敗（最小高度預期 `36px`，實得空值），修正版通過。瀏覽器案例另量實際高度、圓角、底色與 Tab 焦點框 | 焦點框在修前已由全站規則涵蓋，會失敗的是高度與圓角斷言 |
-| 缺口 2：60 個模式的 route、mode、入口 | [screen-modes.md](screen-modes.md)，資料在 [screen-modes.json](screen-modes.json) | 原本沒有對照表。現為部分 55、missing 5、已有 0 | 靜態核讀，沒有逐一操作 |
+| 缺口 2：60 個模式的 route、mode、入口 | [screen-modes.md](screen-modes.md)，資料在 [screen-modes.json](screen-modes.json) | 原本沒有對照表。現為已有 1（S00.1）、部分 54、missing 5 | 靜態核讀，沒有逐一操作 |
 | 缺口 2：11 種狀態適用表 | 同上，660 格都有判定與理由 | 原本沒有 | 「適用」是設計上的需要，不代表已掛載 |
 | 缺口 4：1600 寬度的清單故障恢復與原列消失後返回 | `workbench.e2e.mjs` 的寬度迴圈加入 1600，整組情境在三種寬度各跑一次 | 原本只跑 1280、1440。現在三種寬度都通過 | 只驗 Chrome，Edge 沿原卡另列 |
 | 1280、1440 不刪減、不放寬並通過同版 CI | 既有斷言全部保留，只增加返回按鈕量測、錯誤面板消失與兩張截圖 | `workbench.e2e.mjs` 原本不在 CI。現在由 `foundation.test.mjs` 在 GitHub Actions 啟動，跟候選同一個 checkout | 截圖不在既有 artifact 路徑內，CI 只留 TAP 紀錄。開發 VM 不可開瀏覽器，本機顯示略過 |
 
 ## 判定方式
 
-- **已有**：每個設計動作都有可到達的控制項，且核心目的能完成。目前沒有模式達到。S01.2、S02.2、S04.2、S05.1、S06.1、S15.1、S18.1、S18.3、S19.3、S20.3 的動作都有對應控制項，但內容或角色仍有缺口，所以列為部分。
+- **已有**：每個設計動作都有可到達的控制項，且核心目的能完成。目前只有 S00.1 達到。S01.2、S02.2、S04.2、S05.1、S06.1、S15.1、S18.1、S18.3、S19.3、S20.3 的動作都有對應控制項，但內容或角色仍有缺口，所以列為部分。
 - **missing**：S13.1、S13.2、S13.3、S15.3、S16.3。其中 `features/pricing` 與 `features/payables` 的元件存在，但沒有掛到任何 route。
 - 判定以 `screen-modes.json` 的 `code_sha` 為準。領域畫面更新後，由該領域任務更新該列與 `code_sha`，再執行 `render_screen_modes.py`。
 
