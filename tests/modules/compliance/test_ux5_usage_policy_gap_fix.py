@@ -541,3 +541,68 @@ def test_effective_references_defense_in_depth_filters_incomplete_rows():
         board = make_board(variant)
         assert policy.effective_references(board, SCOPE) == []
         assert policy.simulated_ready(board, SCOPE) is False
+
+
+def test_records_committed_before_the_rule_stay_verifiable_but_no_longer_apply(platform, schemas, monkeypatch):
+    client, runtime = platform
+    first, second, *complete_docs = ALL_DOCUMENTS
+    commands = []
+
+    def commit(operation, path, body, marker, status):
+        version = _board(client, schemas)["version"]
+        key = str(uuid4())
+        board = checked(write(client, path, body, marker, version=version, key=key), status, schemas, "CompliancePolicyBoard")
+        commands.append((marker, board, {
+            "operation": operation, "aggregate_id": str(TENANT), "expected_version": version - 1,
+            "idempotency_key": key, "payload": body,
+        }))
+        return board
+
+    # Recreate records accepted before the prerequisite rule existed.
+    with monkeypatch.context() as patch:
+        patch.setattr(policy, "distinct_evidence", lambda *_: True, raising=False)
+        patch.setattr(policy, "prerequisites_complete", lambda _: True, raising=False)
+        no_receipt = _proposal(client, first, filing=False)
+        board = commit(PROPOSE, "/policies/versions", no_receipt, REVIEWER, 201)
+        commit(POLICY_DECIDE, "/policies/decisions",
+               _decision_body(client, versions(board, first)[-1], first, "approve"), SUPERVISOR, 200)
+        reused = _proposal(client, second)
+        reused["training_asset_id"] = reused["document_asset_id"]
+        board = commit(PROPOSE, "/policies/versions", reused, REVIEWER, 201)
+        commit(POLICY_DECIDE, "/policies/decisions",
+               _decision_body(client, versions(board, second)[-1], second, "approve",
+                              evidence_asset_id=reused["document_asset_id"]), SUPERVISOR, 200)
+        _enact_docs(client, runtime, schemas, complete_docs)
+        mat, mat_row = _approved_material(client, schemas)
+        path = f"/materials/{mat['id']}"
+        used = checked(write(client, f"{path}/uses", use(client, mat_row), MARKETING, version=mat["version"]),
+                       201, schemas, "ComplianceMaterial")
+
+    def assert_verifiable():
+        before = _counts(runtime)
+        found = [_lookup(client, proof, marker) for marker, _, proof in commands]
+        assert [item["kind"] for item in found] == ["accepted"] * 4
+        assert [item["result"] for item in found] == [{**saved, "allowed_actions": []} for _, saved, _ in commands]
+        assert _delta(runtime, before) == (0, 0, 0, 0)
+
+    assert_verifiable()
+    old_rows = {doc: versions(_board(client, schemas), doc)[0] for doc in (first, second)}
+    assert all(row["state"] == "approved" for row in old_rows.values())
+    assert _cited_revisions(used) == dict.fromkeys(ALL_DOCUMENTS, 1)
+
+    # The incomplete approvals no longer support a new use; the recorded one is unchanged.
+    before = _counts(runtime)
+    problem(write(client, f"{path}/uses", use(client, mat_row), MARKETING, version=used["version"]),
+            409, "COMPLIANCE_POLICY_REVIEW_REQUIRED")
+    assert _delta(runtime, before) == (0, 0, 0, 0)
+    assert read(client, path, MARKETING).json()["uses"] == used["uses"]
+
+    # Complete replacements restore use without rewriting the earlier versions or receipts.
+    board = _enact_docs(client, runtime, schemas, (first, second))
+    for doc, row in old_rows.items():
+        assert versions(board, doc)[0] == {**row, "state": "superseded"}
+    renewed = checked(write(client, f"{path}/uses", use(client, mat_row), MARKETING, version=used["version"]),
+                      201, schemas, "ComplianceMaterial")
+    assert renewed["uses"][:1] == used["uses"]
+    assert _cited_revisions(renewed) == {**dict.fromkeys(ALL_DOCUMENTS, 1), first: 2, second: 2}
+    assert_verifiable()

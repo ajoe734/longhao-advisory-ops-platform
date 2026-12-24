@@ -191,10 +191,6 @@ def _matches_frozen_revision(
             return False
         if any(present[key] != value for key, value in fields.items()):
             return False
-        if is_policy and not policy.distinct_evidence(
-            fields["document_evidence"], fields["training_evidence"], fields["filing_receipt"],
-        ):
-            return False
         if not is_policy:
             # Material hashes include the content digest, not the asset ID or label.
             content = original["content"]
@@ -225,15 +221,6 @@ def _matches_decision(
             return False
         entry = original.get("decision")
         current = present.get("decision")
-        if not isinstance(entry, Mapping) or not _matches_asset(entry.get("evidence"), body.get("evidence_asset_id")):
-            return False
-        if decision == "approve" and not policy.prerequisites_complete(original):
-            return False
-        if not policy.distinct_evidence(
-            original.get("document_evidence"), original.get("training_evidence"),
-            original.get("filing_receipt"), entry.get("evidence"),
-        ):
-            return False
     else:
         # A withdrawal appends to the approval. The last historical decision
         # must still occupy its original slot, even if it is no longer last.
