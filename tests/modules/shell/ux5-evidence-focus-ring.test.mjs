@@ -1,4 +1,4 @@
-// S00.1: the 證據 ID field needs room for its focus ring before 建立合成證據.
+// S00.1: 證據 ID, 接手 and 查詢原筆 each need room for their focus ring before the button that follows.
 // Builds and mounts the real App with its built stylesheet. Only HTTP is simulated.
 // jsdom has no layout, so this proves structure and style rules, never painted pixels.
 import assert from "node:assert/strict";
@@ -41,8 +41,31 @@ function px(value) {
   return parseFloat(length);
 }
 
-/** Opens the 轉派 form of a research signing item, the only one that asks for evidence. */
-async function openForm(t) {
+const style = node => window.getComputedStyle(node);
+const fill = (name, value) => {
+  const field = find(`form [name="${name}"]`);
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, value);
+  field.dispatchEvent(new Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+};
+/** Two inline controls with nothing between them, so only margins separate them. */
+function clear(first, second, ...inside) {
+  assert.equal(first.nextSibling, second);
+  assert.equal(style(first.parentElement).display, "block");
+  const gap = [first, ...inside].reduce((sum, node) => sum + px(style(node).marginRight), px(style(second).marginLeft));
+  const reach = ring.width_px + ring.offset_px;
+  assert.equal(reach, 4);
+  assert.ok(gap >= reach, `${gap}px before ${second.textContent} cannot hold a ${reach}px focus ring`);
+}
+/** The new spacing reaches no other button of the page. */
+function onlyMoved(...expected) {
+  const moved = [...document.querySelectorAll("button")].filter(node => px(style(node).marginLeft) > 0);
+  assert.deepEqual(moved.map(node => node.textContent), expected.map(node => node.textContent));
+}
+
+/** Opens a research signing item, the only one that asks for evidence. Its commands never get an answer. */
+async function openItem(t, { offers = ["transfer"], people = ["peer"] } = {}) {
+  const posts = [];
+  const list = { shown: true };
   const dom = new JSDOM(html, { url: "https://example.invalid/admin/?as=me#/work", pretendToBeVisual: true });
   t.after(() => dom.window.close());
   for (const key of ["window", "document", "location", "Event", "MutationObserver", "Node", "HTMLElement",
@@ -54,36 +77,38 @@ async function openForm(t) {
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       { key: "me", actor_id: "me", roles: ["research_supervisor"], label: "合成主管", authorization: "me" }] });
     if (url === "/internal/platform/world/assets") return Response.json({ asset_id: "synthetic-evidence" });
-    assert.ok(!init.method || init.method === "GET", "this test never sends an assignment");
-    if (url === "/api/v1/work-items") return Response.json({ items: [{
+    if (init.method === "POST") {
+      assert.equal(url, "/api/v1/people/work-items/r1/actions");
+      posts.push([init.headers.get("If-Match"), init.headers.get("Idempotency-Key"), init.body]);
+      throw new TypeError("network");
+    }
+    if (url === "/api/v1/work-items") return Response.json({ items: !list.shown ? [] : [{
       title: "合成報告", source: "合成來源", reason: "合成原因", subject: "合成對象", work_type: "合成", workspace: "合成工作區",
       next_step: "查看迴避與改派", status: "in_progress", priority: "normal", due_at: null, open_path: "/admin/access",
       work_item_id: "w1", assignee: "待指派",
-      assignment: { condition: "合成條件", operation: "change_people_work_item", object_id: "r1", offers: ["transfer"] } }] });
+      assignment: { condition: "合成條件", operation: "change_people_work_item", object_id: "r1", offers } }] });
     if (url === "/api/v1/people/work-items") return Response.json({ items: [{
       report_version_id: "r1", revision: 1, assignee_id: null, state: "ready_to_sign", expires_at: "2027-01-02T00:00:00Z",
-      allowed_actions: ["assign"], history: [], eligible_assignees: [{ staff_id: "peer", name: "合成同事" }] }] });
+      allowed_actions: ["assign"], history: [], eligible_assignees: people.map(id => ({ staff_id: id, name: "合成" + id })) }] });
     return Response.json({ status: 404, code: "not_found" }, { status: 404 });
   };
   await import(pathToFileURL(built(/src="\/admin\/([^"]+\.js)"/)) + "?case=" + encodeURIComponent(t.name));
   await until(() => button("轉派"));
+  return { posts, list };
+}
+
+async function openForm(t) {
+  const { posts, list } = await openItem(t);
   button("轉派").click();
   await until(() => find('form [name="evidence"]') && button("建立合成證據"));
-  return { field: find('form [name="evidence"]'), create: button("建立合成證據") };
+  return { field: find('form [name="evidence"]'), create: button("建立合成證據"), posts, list };
 }
 
 test("證據 ID keeps its whole focus ring clear of 建立合成證據", async t => {
   const { field, create } = await openForm(t);
-  // Both sit on one inline line with nothing between them, so only margins separate them.
   const label = field.closest("label");
   assert.equal(label.lastElementChild, field);
-  assert.equal(label.nextSibling, create);
-  const style = node => window.getComputedStyle(node);
-  assert.equal(style(label.parentElement).display, "block");
-  const gap = px(style(field).marginRight) + px(style(label).marginRight) + px(style(create).marginLeft);
-  const reach = ring.width_px + ring.offset_px;
-  assert.equal(reach, 4);
-  assert.ok(gap >= reach, `${gap}px between the field and the button cannot hold a ${reach}px focus ring`);
+  clear(label, create, field);
 });
 
 test("the shared ring, control size and evidence action are unchanged", async t => {
@@ -97,9 +122,42 @@ test("the shared ring, control size and evidence action are unchanged", async t 
     assert.equal(px(window.getComputedStyle(node).minHeight), 36);
     assert.equal(px(window.getComputedStyle(node).borderRadius), 6);
   }
-  // The new spacing reaches no other button of the page.
-  const moved = [...document.querySelectorAll("button")].filter(node => px(window.getComputedStyle(node).marginLeft) > 0);
-  assert.deepEqual(moved.filter(node => node !== create).map(node => node.textContent), []);
+  onlyMoved(create);
   create.click();
   await until(() => field.value === "synthetic-evidence");
+});
+
+test("接手 keeps its whole focus ring clear of 轉派", async t => {
+  await openItem(t, { offers: ["take_over", "transfer"], people: ["me", "peer"] });
+  clear(button("接手"), button("轉派"));
+  onlyMoved(button("轉派"));
+});
+
+test("查詢原筆 keeps its whole focus ring clear of 以原請求重送, beside the item and above the list", async t => {
+  const { field, create, posts, list } = await openForm(t);
+  create.click();
+  await until(() => field.value === "synthetic-evidence");
+  fill("target", "peer");
+  fill("reason", "工作量調整");
+  button("確認轉派").click();
+  await until(() => button("查詢原筆"));
+  onlyMoved();
+  button("查詢原筆").click();
+  await until(() => button("以原請求重送"));
+  assert.ok(button("查詢原筆").closest('[aria-label="責任指派"]'));
+  clear(button("查詢原筆"), button("以原請求重送"));
+  onlyMoved(button("以原請求重送"));
+  // The spacing must not change what the button does.
+  button("以原請求重送").click();
+  await until(() => posts.length === 2 && button("查詢原筆") && !button("以原請求重送"));
+  assert.deepEqual(posts[0], posts[1]);
+  button("查詢原筆").click();
+  await until(() => button("以原請求重送"));
+
+  // The same notice moves above the list once its item is no longer there.
+  list.shown = false;
+  button("更新清單").click();
+  await until(() => !find('[aria-label="責任指派"]') && button("以原請求重送"));
+  clear(button("查詢原筆"), button("以原請求重送"));
+  onlyMoved(button("以原請求重送"));
 });
