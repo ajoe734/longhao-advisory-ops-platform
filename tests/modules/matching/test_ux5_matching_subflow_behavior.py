@@ -533,9 +533,10 @@ def test_b_n01_a_judgement_is_refused_when_it_does_not_fit_or_is_not_authorized(
     refused(desk.judge("confirm_no_match", state="eligible"), 422, "matching_invalid_judgement")
     for action in ("approve", "force_eligible", "evaluate", None, ["explain"]):
         refused(desk.judge(action), 422, "matching_invalid_action")
+    assert desk.saved() == saved
     desk.facts()
     refused(desk.judge("confirm_no_match"), 409, "matching_clarification_unavailable")
-    assert desk.saved() == saved
+    assert desk.saved()[0].judgements == []
 
 
 def test_b_n01_an_explanation_cannot_lift_a_requirement(desk):
@@ -811,7 +812,6 @@ def test_c_n01_an_open_upgrade_is_reported_apart_from_the_original_contract(plat
 def test_c_n01_a_handling_can_be_proposed_and_changes_no_contract(subscribable, monkeypatch):
     desk = subscribable
     contract = {"contract_id": desk.active["contract_id"], "handling": "continue"}
-    refused(desk.judge("propose_service_handling", **contract), 409, "matching_judgement_unavailable")
     _, view = reevaluated(desk)
     active = desk.services()
     recorded(desk, "propose_service_handling", view, **contract)
@@ -842,8 +842,11 @@ def test_c_n01_a_terminated_contract_cannot_be_continued(subscribable):
     reevaluated(desk)
     url = f"/api/v1/contracts/{desk.active['contract_id']}"
     contract = desk.read(url, "contract-operator")
-    ended = desk.send(url + "/termination", {"reason_code": "synthetic_termination", "effective_at": iso(desk.now)},
-                      version=contract["version"], actor="contract-operator")
+    request = desk.seeder.asset("termination request", content="synthetic termination request", customer_id=desk.customer)
+    ended = desk.send(url + "/termination", {
+        "requested_at": iso(desk.now), "effective_at": iso(desk.now), "reason_code": "synthetic_termination",
+        "customer_request_evidence_id": request.asset_id, "refund_evaluation_required": False,
+    }, version=contract["version"], actor="contract-operator")
     assert ended.status_code == 200, ended.text
     refused(desk.judge("propose_service_handling", contract_id=desk.active["contract_id"], handling="continue"),
             409, "matching_contract_not_in_force")

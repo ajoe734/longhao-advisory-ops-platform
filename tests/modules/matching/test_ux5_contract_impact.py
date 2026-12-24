@@ -27,7 +27,7 @@ NOW = datetime(2026, 12, 23, 1, 0, 0, 123456, tzinfo=timezone.utc)
 TENANT, OTHER, CUSTOMER, PACKAGE = (str(UUID(int=i)) for i in (601, 602, 603, 604))
 STAFF = ActorContext(TENANT, str(UUID(int=605)), frozenset({"suitability_reviewer"}), purpose="suitability_review")
 CONTRACT_A, CONTRACT_B, UPGRADE = UUID(int=701), UUID(int=702), UUID(int=703)
-LISTS = ("affected_contracts", "unaffected_contracts", "ended_contracts", "upgrade_requests")
+LISTS = ("affected_contracts", "unaffected_contracts", "other_contracts", "ended_contracts", "upgrade_requests")
 
 
 class Sources:
@@ -247,6 +247,24 @@ def test_recovered_conclusion_never_revives_an_ended_contract(matching, ended):
     row, = recovered["unaffected_contracts"]["items"]
     assert (row["id"], row["status"]) == (str(CONTRACT_B), "suspended")
     assert row["portfolios"][0]["previous"]["conclusion"] == "not_supported"
+
+
+def test_contract_without_a_model_is_neither_affected_nor_cleared(matching):
+    research = replace(contract(CONTRACT_A), service_codes=("RESEARCH_ACCESS",))
+    matching.links.contracts = (research, contract(CONTRACT_B, "model-b"))
+    matching.sources.correct(state="not_suitable")
+    evaluate(matching.service)
+    data = impact(matching.service)
+    assert data["other_contracts"]["items"] == [{
+        "id": str(CONTRACT_A), "version": 3, "status": "effective", "service_codes": ["RESEARCH_ACCESS"],
+        "follow_up": "own_terms_review"}]
+    assert ids(data, "affected_contracts") == [str(CONTRACT_B)] and ids(data, "unaffected_contracts") == []
+    matching.links.contracts = (replace(research, status="terminated"),)
+    ended, = impact(matching.service)["ended_contracts"]["items"]
+    assert (ended["id"], ended["portfolio_refs"]) == (str(CONTRACT_A), [])
+    for bad in (("",), ["RESEARCH_ACCESS"], ("A", "A"), ()):
+        matching.links.contracts = (replace(research, service_codes=bad),)
+        assert_unknown(impact(matching.service), "unverified")
 
 
 def test_unconnected_source_is_unknown_but_the_comparison_remains(matching):

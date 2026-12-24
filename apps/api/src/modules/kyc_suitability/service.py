@@ -64,12 +64,11 @@ def matching_statements(answers: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """The customer's own horizon, liquidity need and preference. Unanswered or unusable stays None."""
     def single_choice(question_id: str) -> str | None:
         answer = answers.get(question_id) or {}
-        codes = answer.get("choice_codes") or []
-        return codes[0] if answer.get("answer_type") == "choice" and len(codes) == 1 else None
+        return answer["value"][0] if answer.get("answer_type") == "choice" else None
 
     horizon = answers.get("investment_horizon_months") or {}
     # Whole months only. Rounding up could make a short horizon pass.
-    months = int(Decimal(horizon["number_value"])) if horizon.get("answer_type") == "number" else None
+    months = int(Decimal(horizon["value"])) if horizon.get("answer_type") == "number" else None
     return {
         "investment_horizon_months": months if months is not None and months >= 0 else None,
         "liquidity_need": single_choice("liquidity_need"),

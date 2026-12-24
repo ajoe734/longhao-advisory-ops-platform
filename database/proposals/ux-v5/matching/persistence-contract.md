@@ -16,12 +16,14 @@ runtime.m03_host = M03Host(
     customers=customers,
     matching_inputs=matching_inputs,
     bindings=bindings,
+    contract_links=contract_links,  # 選填，見下方說明
 )
 ```
 
 - 非合成模式須明確設定 `synthetic_providers=False`。受信宿主提供明示 `is_fake=False` 的驗證器與各項 port。宣告由宿主負責，不能從請求指定。驗證器決定 tenant、actor、角色、身分類別及啟用狀態。會員必須再由 `bindings.customer_for(principal)` 解出該租戶本人客戶。未綁定即拒絕，不能用 actor UUID 推定。
 - `applications.get_signed_application` 提供已簽資料、客戶、簽署參照及申辦版本。`customers.get_customer_version` 是 refresh 命令的版本依據。consumer 的 signed projection 只保留事件已提供的欄位，不能取代這兩個來源。
 - `matching_inputs.read(tenant_id, customer_id)` 傳回已核對的 Profile、Listing、Offer。`subscribed_portfolios(tenant_id, handoff_id)` 提供下游確認集合。原路由及 `runtime.m03_matching.subscription_input` 共用同一服務。公司展示權限仍由 `ServiceCapabilityGate` 逐次判斷。既有 `synthetic-match-v1` 與 KYC 策略仍待正式核定，不得據此開啟 production。
+- `contract_links` 選填，實作 [ContractLinkPort](../../../../apps/api/src/modules/matching/service_impact.py) 並明示 `is_fake=False`。未提供時，契約影響一律回 `unknown / unavailable`，也不能提出既有服務處理建議。`matching_inputs` 可另外提供 `website_corrections(tenant_id, customer_id)`，未提供時更正案顯示為未知。
 - 注入缺漏、模式混用、無法連線、角色或 schema 不符均拒絕組裝。discovery 會將註冊失敗的 M03 記為 broken，readiness 失敗。僅 development/test 明示 `synthetic_providers=True` 且無 `m03_host` 時使用 SyntheticWorld。失敗不會改走合成資料。
 - 排程器以可信租戶建立 `store = runtime.m03_host.repository.for_tenant(tenant_id)`，傳給既有 M03EventConsumer、DocumentScanWorker、DueDiligenceWorker、OutboxPublisher 或 OcrAutomationService。綁定來源是排程／訂閱設定，不採信事件內容。匹配排程使用 `runtime.m03_matching.refresh_tracked(subjects, tenant_id=tenant_id)`，subjects 為同戶的 (tenant, customer) 集合，可從同一 store 的 assessments 取出。正式排程、OCR、掃描、外部驗證與發布端由宿主提供，本卡沒有啟用。
 
@@ -38,6 +40,8 @@ runtime.m03_host = M03Host(
 | idempotency、audit_events、outbox | 命令指紋與回應、稽核、事件內容及發布租約 |
 | automation_runs、automation_reviews、suitability_overrides | OCR 建議、覆核及例外決策證據 |
 | matching_workspaces | 依租戶與客戶保存完整 Run/Decision、來源摘要及期限、候選及方案、釐清、活動、會員選擇、開放與關閉交接、原操作與回應 |
+
+**UX5-MATCH 新增的欄位。** `Workspace.judgements`、`Decision.profile_updated_at`、`Listing.min_horizon_months`、`Listing.liquidity_needs`，以及 `SuitabilityAssessment` 的投資期限、流動需求與偏好風險。欄位為預設值時不寫入，舊修訂因此可照常讀取，重新編碼後的位元組也相同，不需要 migration 或回填。寫入新欄位後，舊版程式會拒絕讀取該筆修訂。需要回復時請採前向修補，不要退回舊程式。
 
 保護介面 `seal(tenant, purpose, plaintext) -> (key_ref, ciphertext)` 及 `unseal(tenant, purpose, key_ref, ciphertext) -> plaintext` 必須由宿主以已驗證加密實作，綁定 tenant 與 `m03:v1:{collection}:{key_digest}:{revision}`。保護動作不另存業務事實。測試只模擬介面與用途核對，沒有驗證 KMS。禁止將 DSN、原答、收據或解封內容寫入日誌。
 
