@@ -74,9 +74,12 @@ CASES = {
         ("eleven-states", *(f"state-text:{kind}" for kind in STATES),
          *(f"state-action:{kind}" for kind in ("empty", "failed", "denied", "pending", "unknown", "terminal")),
          "loading-is-busy", "invalid-moves-focus-to-the-field", "reapply-needs-comparison-first",
-         "comparison-offers-reapply", "unavailable-action-states-its-condition",
-         "dangerous-action-runs-only-after-confirmation", "dangerous-action-lists-its-impact"),
+         "comparison-offers-reapply", "unavailable-action-states-its-condition"),
         ("states-top", "states-changed", "states-bottom")),
+    "dangerous-action": (
+        ("dangerous-action-lists-its-impact", "refusing-changes-nothing", "confirming-sends-one-command",
+         "finished-action-is-no-longer-offered"),
+        ("before", "after")),
     "role-worklist": (
         ("every-row-states-source-reason-owner-due-next-step", "one-primary-action", "empty-states-scope-and-time",
          "clear-restores-the-list", "failure-is-not-an-empty-list", "failure-recovers", "unknown-result-names-the-original",

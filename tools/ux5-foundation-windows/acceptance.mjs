@@ -576,12 +576,6 @@ async function sharedStates(test) {
   fixture ??= import(pathToFileURL(path.join(admin, "tests", "state-bundle.mjs"))).then(module => module.stateBundle());
   const { css, script } = await fixture;
   const page = await test.open(null);
-  const messages = [];
-  let accept = false;
-  page.on("dialog", dialog => {
-    messages.push(dialog.message());
-    return accept ? dialog.accept() : dialog.dismiss();
-  });
   await page.setContent('<html lang="zh-Hant"><body><div id="root"></div></body></html>');
   await page.addStyleTag({ content: css });
   await page.addScriptTag({ content: script });
@@ -618,18 +612,45 @@ async function sharedStates(test) {
   const bars = page.locator(".work-actions");
   test.equal("unavailable-action-states-its-condition",
     [await bars.first().getByRole("button").count(), oneLine(await bars.first().innerText())], [0, "具備覆核權限後可送出"]);
-  const withdraw = bars.getByRole("button", { name: "撤回" });
-  await page.evaluate(() => { delete document.body.dataset.action; });
-  await test.tabTo(withdraw);
-  await page.keyboard.press("Enter");
-  const refused = await page.locator("body").getAttribute("data-action");
-  accept = true;
-  await page.keyboard.press("Enter");
-  test.equal("dangerous-action-runs-only-after-confirmation",
-    [refused, await page.locator("body").getAttribute("data-action")], [null, "withdraw"]);
-  test.check("dangerous-action-lists-its-impact", messages.length === 2
-    && ["影響對象：", "版本：", "金額：", "有效日：", "後果："].every(text => messages[0].includes(text)), messages);
   await test.shot("states-bottom");
+}
+
+/** A real dangerous action with its real command. The target's state fixture cannot show this, see README.md. */
+async function dangerousAction(test) {
+  const server = await startServer(test.key, scenarioServer, "review", target);
+  try {
+    const { authorization } = server.identity("analyst-reviewer");
+    const read = async url => (await fetch(server.origin + "/api/v1/research-candidates" + url, { headers: { Authorization: authorization } })).json();
+    const before = (await read("")).items[0];
+    const page = await test.open(null);
+    const messages = [], posts = [];
+    let accept = false;
+    page.on("dialog", dialog => {
+      messages.push(dialog.message());
+      return accept ? dialog.accept() : dialog.dismiss();
+    });
+    page.on("request", request => { if (request.method() === "POST") posts.push(new URL(request.url()).pathname); });
+    await page.goto(`${server.origin}/admin/?as=analyst-reviewer#/research/candidates/${before.id}`);
+    const reject = page.getByRole("button", { name: "拒絕", exact: true });
+    await reject.waitFor();
+    await test.shot("before");
+    await test.tabTo(reject);
+    await page.keyboard.press("Enter");
+    await delay(500);
+    test.check("dangerous-action-lists-its-impact", messages.length === 1
+      && [`影響對象：研究候選 ${before.id}`, `版本：${before.version}`, "金額：", "有效日：", "後果："].every(text => messages[0].includes(text)), messages);
+    test.equal("refusing-changes-nothing", [posts, await read("/" + before.id), await reject.count()], [[], before, 1]);
+    accept = true;
+    await test.tabTo(reject);
+    await page.keyboard.press("Enter");
+    await page.locator('[data-state="terminal"]').waitFor();
+    test.equal("confirming-sends-one-command", [messages.length, posts, (await read("/" + before.id)).state],
+      [2, [`/api/v1/research-candidates/${before.id}/rejection`], "rejected"]);
+    test.equal("finished-action-is-no-longer-offered", await reject.count(), 0);
+    await test.shot("after");
+  } finally {
+    await server.stop();
+  }
 }
 
 async function roleWorklist(test) {
@@ -840,6 +861,7 @@ const CASES = {
   "legacy-links": legacyLinks,
   "design-tokens": designTokens,
   "shared-states": sharedStates,
+  "dangerous-action": dangerousAction,
   "role-worklist": roleWorklist,
   "layout": layout,
   "focus-ring": focusRing,
