@@ -59,17 +59,24 @@ DEV-25 文末的 `test_g6_…` 仍會失敗，但原因已不同：它的輔助�
 
 ## 待補範圍
 
-在 `85571eb6` 執行事故、治理與子流程相關測試檔（`test_ux5_security_incident*.py`、`test_ux5_governance_*.py`、`test_ux5_trusted_governance.py`、`test_ux5_ops_subflow_behavior.py`、`tests/diagnostics/test_ux5_governance_events_patch.py`）：退出 1，306 通過、32 失敗、18 略過。32 例全部是上述新代碼造成，因為共用的 `Case` 以 `owner` 同時圍堵與驗證，等於把 G6 寫成預期行為。
+在 `0e9223aa` 完整執行 `tests/modules/recovery`：**退出 1，727 通過、32 失敗、18 略過**。32 例全部由上述新代碼造成，因為共用的 `Case` 以 `owner` 同時圍堵與驗證，等於把 G6 寫成預期行為。失敗只出現在下表兩個 Python 檔，沒有其他檔案。
 
-| 需加入寫入範圍的檔案 | 失敗 | 需要的更新 |
+| 需加入寫入範圍的檔案 | 目前失敗 | 需要的更新 |
 | --- | ---: | --- |
-| `tests/modules/recovery/test_ux5_security_incident.py` | 28 | `Case` 增加獨立的驗證者並授予 `view`、`verify`，`act`、`stage` 的 `verify` 改用此人。直接以 `owner` 送出驗證的併發、證據不符與撤權案例同步改人 |
+| `tests/modules/recovery/test_ux5_security_incident.py` | 28 | `Case` 增加獨立的驗證者並授予 `view`、`verify`，`act`、`stage` 的 `verify` 改用此人。併發、證據不符與撤權案例同步改人 |
 | `tests/modules/recovery/test_ux5_security_incident_http.py` | 4 | `Http` 登錄驗證者身分，兩處 `http.act("verify")` 改由此人送出 |
-| `tests/modules/recovery/ux5-security-incident-workbench.test.mjs` | 未執行 | 重用同一個 `Case`。兩個在畫面按「記錄修復驗證」的案例需改用驗證者身分。由讀碼判斷，尚無執行結果。CI 會收錄此檔 |
+| `tests/modules/recovery/ux5-security-incident-workbench.test.mjs` | 32（共 33） | 重用同一個 `Case`，建立資料時就中斷，後續案例連帶失敗。加入驗證者身分，兩個按「記錄修復驗證」的案例改由此人操作，再切回 `owner` 查回執 |
 
-斷言的產品行為不需放寬，只換操作者。以上更新尚未實作或驗證。
+更新內容已在暫存副本（`0e9223aa` 的完整匯出，不在本分支）試跑，只換操作者，未刪改或放寬任何斷言，另加一個斷言確認兩次驗證都由驗證者送出：
 
-`tests/modules/recovery` 全套尚未完整跑完，前次在 VM 高負載下逾時，因此不列為通過。範圍補齊後須重跑並退出 0 才能交審。
+| 試跑 | 結果 |
+| --- | --- |
+| `tests/modules/recovery` 全套 | 759 通過、0 失敗、18 略過 |
+| `ux5-security-incident-workbench.test.mjs`，先執行 `npm run build --prefix apps/admin` | 退出 0，32 通過、0 失敗、0 略過 |
+
+全套試跑的同一命令另含 `tests/diagnostics/test_ux5_governance_events_patch.py`，它需要 git 歷史，在副本失敗，使該命令退出 1。該檔改在本分支工作樹單獨執行，退出 0、1 通過。
+
+**以上是試跑，不是本候選的驗收結果。** 範圍補齊後，須在本分支套用、重跑全套並退出 0 才能交審。
 
 ## 既有略過與剩餘缺口
 
