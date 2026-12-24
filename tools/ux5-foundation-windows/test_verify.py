@@ -36,13 +36,12 @@ class VerifyTest(unittest.TestCase):
         folder.mkdir()
         rows = []
         for width in verify.WIDTHS:
-            viewport = png(width, verify.HEIGHT)
-            for case, (checks, shots) in verify.CASES.items():
-                pictures = []
-                for shot in shots:
-                    file = f"{width}-{case}-{shot}.png"
-                    (folder / file).write_bytes(viewport)
-                    pictures.append({"name": shot, "kind": "viewport", "file": file, "sha256": hashlib.sha256(viewport).hexdigest()})
+            viewport, file = png(width, verify.HEIGHT), f"{width}.png"
+            (folder / file).write_bytes(viewport)
+            digest = hashlib.sha256(viewport).hexdigest()
+            for case in verify.CASES:
+                checks, shots = verify.required(case, width)
+                pictures = [{"name": shot, "kind": "viewport", "file": file, "sha256": digest} for shot in shots]
                 rows.append({"id": case, "width": width, "status": "pass", "screenshots": pictures,
                              "checks": [{"name": name, "pass": True, "actual": None} for name in (*checks, *verify.ALWAYS)]})
         return {
@@ -164,6 +163,11 @@ class VerifyTest(unittest.TestCase):
                 self.rejects(f"{case}: check {checks[0]} is missing")
                 row["checks"] = kept
 
+    def test_missing_layout_check_for_one_width_fails(self):
+        row = next(row for row in self.chrome["cases"] if row["id"] == "layout" and row["width"] == 1600)
+        row["checks"] = [check for check in row["checks"] if check["name"] != "main-area-is-wider-than-at-1440"]
+        self.rejects("1600 layout: check main-area-is-wider-than-at-1440 is missing")
+
     def test_unknown_or_repeated_case_fails(self):
         self.chrome["cases"].append(dict(self.chrome["cases"][0]))
         self.rejects("appears 2 times")
@@ -210,6 +214,7 @@ class AgreementTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"TARGET_SHA: (\S+)", text), [verify.PRODUCT_SHA])
         self.assertIn("runs-on: windows-latest", text)
+        self.assertEqual(re.findall(r"channel: \[(.+)\]", text), [", ".join(verify.BRANDS)])
 
     def test_script_runs_the_same_cases_and_widths(self):
         text = (HERE / "acceptance.mjs").read_text(encoding="utf-8")

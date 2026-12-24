@@ -14,7 +14,7 @@ from pathlib import Path
 
 PRODUCT_SHA = "1dd5415b00526a5533b094454afdfc3aae2bd35b"
 BRANDS = {"chrome": "Google Chrome", "msedge": "Microsoft Edge"}
-WIDTHS = (1280,)
+WIDTHS = (1280, 1440, 1600)
 HEIGHT = 900
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"\d+\.\d+\.\d+\.\d+")
@@ -28,13 +28,28 @@ COMMAND = (
 )
 COMMAND_SHOTS = ("panel", "form", "result", "ring-dismiss", "dismissed")
 
-# case id -> (required checks, required screenshots)
+VIEW_ONLY = (("no-assignment-button", "condition-is-stated", "action-bar"), ("panel",))
+STATES = ("empty", "failed", "denied", "pending", "unknown", "returned", "recovered", "terminal", "loading")
+RING_STOPS = ("service-agent", "sales", "sales-supervisor")
+
+# case id -> (required checks, required screenshots). Every case is required at every width.
 CASES = {
     "take-general": (COMMAND, COMMAND_SHOTS),
+    "take-pool": (COMMAND + ("control:due",), COMMAND_SHOTS),
+    "take-review": (COMMAND, COMMAND_SHOTS),
+    "take-long-list": (COMMAND, COMMAND_SHOTS),
+    "transfer-complaint": (
+        COMMAND + ("control:transfer-target", "control:reason", "taken-by-other-is-stated", "taken-by-other-action"),
+        COMMAND_SHOTS),
     "transfer-signing": (
         COMMAND + ("control:transfer-target", "control:reason", "control:evidence-id", "detector:evidence-id",
                    "control:create-evidence"),
         COMMAND_SHOTS + ("evidence-id", "ring-evidence-id", "covered-evidence-id")),
+    "race-general": (COMMAND + ("conflict-names-current-holder",), COMMAND_SHOTS),
+    "race-pool": (COMMAND + ("conflict-names-current-holder",), COMMAND_SHOTS),
+    "lost-applied": (
+        COMMAND + ("result-is-unknown", "no-second-command-while-unknown", "control:query", "focus-after-query"),
+        COMMAND_SHOTS + ("unknown",)),
     "lost-unsent": (
         COMMAND + ("result-is-unknown", "no-second-command-while-unknown", "query-does-not-resend",
                    "control:query-beside-resend", "detector:query-beside-resend", "control:resend-beside-query",
@@ -46,7 +61,47 @@ CASES = {
                    "control:transfer-beside-take-over"),
         COMMAND_SHOTS + ("pair", "ring-take-over-beside-transfer", "covered-take-over-beside-transfer",
                          "ring-transfer-beside-take-over")),
+    "view-service-agent": VIEW_ONLY,
+    "view-service-supervisor": VIEW_ONLY,
+    "view-sales-supervisor": VIEW_ONLY,
+    "view-marketing": VIEW_ONLY,
+    "navigation": (("every-identity-sees-design-entries-in-order", "thirteen-entries-with-screen-numbers",
+                    "sixty-screens-once-each"), ("navigation",)),
+    "legacy-links": (("every-registered-route-is-listed", "every-listed-route-opens-its-screen",
+                      "old-routes-light-up-their-new-entry"), ("legacy-menu", "deep-link")),
+    "design-tokens": (("design-tokens-resolve-in-the-page", "body-type"), ("tokens",)),
+    "shared-states": (
+        ("eleven-states", *(f"state-text:{kind}" for kind in STATES),
+         *(f"state-action:{kind}" for kind in ("empty", "failed", "denied", "pending", "unknown", "terminal")),
+         "loading-is-busy", "invalid-moves-focus-to-the-field", "reapply-needs-comparison-first",
+         "comparison-offers-reapply", "unavailable-action-states-its-condition",
+         "dangerous-action-runs-only-after-confirmation", "dangerous-action-lists-its-impact"),
+        ("states-top", "states-changed", "states-bottom")),
+    "role-worklist": (
+        ("every-row-states-source-reason-owner-due-next-step", "one-primary-action", "empty-states-scope-and-time",
+         "clear-restores-the-list", "failure-is-not-an-empty-list", "failure-recovers", "unknown-result-names-the-original",
+         "unknown-result-action", "waiting-external-forbids-resending", "waiting-external-action"),
+        ("worklist", "empty", "failed", "unknown", "waiting-external")),
+    "layout": (("viewport", "no-overflow:page"), ("layout",)),
+    "focus-ring": (tuple(f"shared-ring:{key}" for key in RING_STOPS), tuple(f"{key}-first-stop" for key in RING_STOPS)),
+    "return-suite": (("suite-passes", "suite-screenshots"), (
+        "states", "worklist-failed", "return-button", "restored-workbench", "workbench-Shift-Tab", "workbench-PageDown",
+        "original-delivery", "long-list-return-focus", "return-refresh-never-focused-cancel",
+        "return-refresh-genuinely-focused-survives-tab", "return-complete-then-return",
+        "return-waiting-person-without-command", "return-waiting-person-before-return")),
 }
+# The right column behaves differently at each width.
+LAYOUT = {
+    1280: (("right-column-becomes-a-drawer", "drawer-opens-by-keyboard", "drawer-closes-with-escape"), ("drawer",)),
+    1440: (("three-columns",), ()),
+    1600: (("three-columns", "main-area-is-wider-than-at-1440"), ()),
+}
+
+
+def required(case: str, width: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    checks, shots = CASES[case]
+    more_checks, more_shots = LAYOUT[width] if case == "layout" else ((), ())
+    return checks + more_checks, shots + more_shots
 
 
 def png_size(data: bytes) -> tuple[int, int] | None:
@@ -94,7 +149,7 @@ def check_run(receipt: dict, channel: str, tool_sha: str, run_id: str, attempt: 
 def check_case(row: dict, folder: Path) -> list[str]:
     where = f"{row['width']} {row['id']}"
     problems = []
-    checks, shots = CASES[row["id"]]
+    checks, shots = required(row["id"], row["width"])
     if row.get("status") != "pass":
         problems.append(f"{where}: status {row.get('status')!r}")
     recorded = row.get("checks") or []

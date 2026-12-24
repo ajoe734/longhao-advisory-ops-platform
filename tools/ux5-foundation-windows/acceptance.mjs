@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { release, tmpdir, version as osVersion } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 
@@ -19,7 +20,7 @@ const BRANDS = { chrome: "Google Chrome", msedge: "Microsoft Edge" };
 if (!BRANDS[options.channel]) throw new Error("--channel must be chrome or msedge");
 for (const name of ["target", "out", "tool-sha", "run-id", "attempt"]) if (!options[name]) throw new Error("missing --" + name);
 
-const WIDTHS = [1280];
+const WIDTHS = [1280, 1440, 1600];
 const HEIGHT = 900;
 const WORKERS = 3;
 const RING = "2px solid rgb(20, 93, 171) offset 2px";
@@ -222,16 +223,20 @@ class Case {
 let decoder;
 /** Percentage of the 2px ring that is really painted: left, right, top, bottom. Needs device scale 2. */
 async function paintedRing(test, locator, name) {
-  const box = await locator.boundingBox();
+  const { png, painted } = await measureRing(test, await locator.boundingBox());
+  if (!painted) throw new Error(name + " is outside the viewport");
+  await test.keep(name, "clip", png);
+  return painted;
+}
+async function measureRing(test, box) {
   const margin = 7;
   const clip = { x: Math.floor(box.x - margin), y: Math.floor(box.y - margin),
     width: Math.ceil(box.width + 2 * margin + 1), height: Math.ceil(box.height + 2 * margin + 1) };
   if (clip.x < 0 || clip.y < 0 || clip.x + clip.width > test.width || clip.y + clip.height > HEIGHT) {
-    throw new Error(`${name} is outside the viewport: ${JSON.stringify(clip)}`);
+    return {};
   }
   const png = await test.page.screenshot({ clip });
-  await test.keep(name, "clip", png);
-  return decoder.evaluate(async ({ data, left, top, width, height }) => {
+  const painted = await decoder.evaluate(async ({ data, left, top, width, height }) => {
     const image = new Image();
     image.src = "data:image/png;base64," + data;
     await image.decode();
@@ -255,6 +260,7 @@ async function paintedRing(test, locator, name) {
     return [side(height, (t, o) => [left - o, top + t]), side(height, (t, o) => [left + width + o, top + t]),
       side(width, (t, o) => [left + t, top - o]), side(width, (t, o) => [left + t, top + height + o])];
   }, { data: png.toString("base64"), left: box.x - clip.x, top: box.y - clip.y, width: box.width, height: box.height });
+  return { png, painted };
 }
 
 // S00.1 take-over and transfer. mode: ok | race | lost-applied | lost-unsent
@@ -286,6 +292,8 @@ async function assignment(test, { scenario, as, action, mode = "ok", rival, winn
     test.row.observations.panel = oneLine(await panel.innerText());
     await test.overflow("panel", '[aria-label="責任指派"]');
     await test.shot("panel");
+
+    const itemId = await page.locator(".work-item").first().getAttribute("id");
 
     const start = panel.getByRole("button", { name: action, exact: true });
     if (scenario === "investment") {
@@ -380,7 +388,7 @@ async function assignment(test, { scenario, as, action, mode = "ok", rival, winn
     // One command, or the same command twice when the user resent it.
     test.check("commands", posts.length === (mode === "lost-unsent" ? 2 : 1)
       && new Set(posts.map(post => JSON.stringify(post))).size === 1, posts.length);
-    const card = page.locator(".work-item").first();
+    const card = page.locator(`[id="${itemId}"]`);
     test.equal("list-shows-holder", await card.locator("dl div", { hasText: "負責人" }).locator("dd").innerText(), expectedHolder);
     if (scenario === "complaint") {
       test.check("taken-by-other-is-stated", (await page.locator(".work-context").textContent()).includes("被他人接手"));
@@ -398,6 +406,25 @@ async function assignment(test, { scenario, as, action, mode = "ok", rival, winn
     await page.keyboard.press("Tab");
     test.check("next-tab-stays-in-workbench",
       await page.evaluate(() => Boolean(document.activeElement.closest(".workbench"))), await test.focus());
+  } finally {
+    await server.stop();
+  }
+}
+
+/** No permission or not applicable: no button, and the condition is written out. */
+async function viewOnly(test, { scenario, as, opens }) {
+  const server = await startServer(test.key, scenarioServer, scenario, target);
+  try {
+    const page = await test.open(`${server.origin}/admin/?as=${as}#/work`);
+    const panel = page.getByRole("region", { name: "責任指派" });
+    await panel.waitFor();
+    test.equal("no-assignment-button", await panel.getByRole("button", { name: /^(接手|轉派)$/ }).count(), 0);
+    const text = oneLine(await panel.innerText());
+    test.check("condition-is-stated", /不可|不提供/.test(text), text);
+    const bar = page.locator(".work-actions");
+    const seen = { buttons: await bar.getByRole("button").allInnerTexts(), text: oneLine(await bar.innerText()) };
+    test.check("action-bar", opens ? seen.buttons.length === 1 : !seen.buttons.length && seen.text.includes("須具備"), seen);
+    await test.shot("panel");
   } finally {
     await server.stop();
   }
@@ -422,12 +449,404 @@ async function rivalWins(server, scenario, rival, winner) {
   return holder;
 }
 
+// docs/ux-v5/text/Index.txt section 2 at 440793a2: the 13 navigation entries and their screens.
+const range = (group, last) => Array.from({ length: last }, (_, index) => `S${group}.${index + 1}`);
+const DESIGN_NAVIGATION = [
+  ["我的工作", ["S00.1"]],
+  ["客戶與申辦", ["S00.2", ...range("01", 2), ...range("03", 2), ...range("04", 3)]],
+  ["投資組合與訂閱", [...range("02", 2), ...range("09", 2), ...range("10", 2)]],
+  ["研究與決策", [...range("05", 2), ...range("06", 2), ...range("07", 2)]],
+  ["發布與交付", range("08", 2)],
+  ["業務機會與績效", [...range("11", 3), ...range("12", 4), ...range("13", 3)]],
+  ["服務與客服", range("14", 3)],
+  ["財會與獎金", [...range("15", 5), ...range("16", 3)]],
+  ["法遵與 AML", [...range("17", 3), ...range("18", 3)]],
+  ["人員與權限", [...range("19", 3), "S21.1"]],
+  ["內部稽核", range("20", 3)],
+  ["系統與資安", ["S21.2", "S21.3"]],
+  ["經營分析", ["S21.4"]],
+];
+
+let workbenchServer;
+const shell = () => workbenchServer ??= startServer("workbench", path.join(admin, "tests", "serve-workbench.py"));
+
+async function navigation(test) {
+  const server = await shell();
+  const page = await test.open(`${server.origin}/admin/?as=platform-admin#/work`);
+  const picker = page.getByLabel("目前身分（開發環境）");
+  await page.locator(".workspace-nav a").first().waitFor();
+  const wrong = [];
+  const seen = new Map();
+  for (const person of server.people) {
+    await picker.selectOption(person.key);
+    await page.waitForFunction(key => document.querySelector(".identity select").value === key, person.key);
+    const entries = await page.locator(".workspace-nav a, .workspace-nav .workspace-unavailable").evaluateAll(links => links.map(link =>
+      [link.textContent.trim(), (link.getAttribute("data-frames") ?? "").split(" ").filter(Boolean)]));
+    const order = entries.map(([label]) => DESIGN_NAVIGATION.findIndex(row => row[0] === label));
+    if (order.includes(-1) || order.some((position, index) => index && position <= order[index - 1])) wrong.push([person.key, entries]);
+    for (const [label, frames] of entries) seen.set(label, frames);
+  }
+  test.check("every-identity-sees-design-entries-in-order", server.people.length > 30 && !wrong.length, { identities: server.people.length, wrong });
+  test.equal("thirteen-entries-with-screen-numbers",
+    DESIGN_NAVIGATION.map(([label]) => [label, seen.get(label) ?? null]), DESIGN_NAVIGATION);
+  test.equal("sixty-screens-once-each", new Set([...seen.values()].flat()).size, 60);
+  await picker.selectOption("platform-admin");
+  await test.shot("navigation");
+}
+
+async function legacyLinks(test) {
+  const server = await shell();
+  const page = await test.open(`${server.origin}/admin/?as=platform-admin#/work`);
+  const summary = page.locator(".legacy-nav > summary");
+  await test.tabTo(summary);
+  await page.keyboard.press("Enter");
+  const links = await page.locator(".legacy-nav a").evaluateAll(rows => rows.map(row => [row.getAttribute("href"), row.textContent.trim()]));
+  await test.shot("legacy-menu");
+  const registry = JSON.parse(await readFile(path.join(admin, "src", "registry.json"), "utf8"));
+  const aml = server.identity("platform-admin").roles.some(role => role.startsWith("aml_"));
+  test.equal("every-registered-route-is-listed", links.map(([href]) => href).sort(),
+    registry.filter(row => aml || row.moduleId !== "M04").map(row => "#" + row.path.replace(":id", "synthetic-id")).sort());
+  const broken = [];
+  for (const [href, title] of links) {
+    await page.evaluate(hash => { window.location.hash = hash; }, href);
+    const opened = await page.waitForFunction(text => document.querySelector(".page-heading h2")?.textContent === text, title)
+      .then(() => true, () => false);
+    if (!opened || await page.getByText("畫面不存在", { exact: true }).count()) broken.push([href, title]);
+  }
+  test.check("every-listed-route-opens-its-screen", links.length > 30 && !broken.length, { opened: links.length, broken });
+  const homes = [
+    ["cms-operator", "/customers/synthetic-id", "客戶與申辦"], ["research-supervisor", "/catalog", "投資組合與訂閱"],
+    ["analyst-reviewer", "/reviews", "研究與決策"], ["delivery-operator", "/publications/synthetic-id", "發布與交付"],
+    ["sales", "/ownership/pool", "業務機會與績效"], ["service-agent", "/support/synthetic-id", "服務與客服"],
+    ["finance-operator", "/finance/revenue", "財會與獎金"], ["aml-officer", "/aml/cases/synthetic-id", "法遵與 AML"],
+    ["platform-admin", "/admin/access", "人員與權限"], ["internal-auditor", "/audit/evidence", "內部稽核"],
+    ["platform-admin", "/operations/jobs", "系統與資安"], ["sales-supervisor", "/crm/funnel", "經營分析"],
+  ];
+  const placed = [];
+  for (const [key, route, label] of homes) {
+    await page.goto("about:blank");
+    await page.goto(`${server.origin}/admin/?as=${key}#${route}`);
+    const current = page.locator(".workspace-nav a[aria-current]");
+    await current.first().waitFor().catch(() => {});
+    placed.push([route, label, await current.allInnerTexts()]);
+  }
+  test.check("old-routes-light-up-their-new-entry",
+    placed.every(([, label, current]) => current.length === 1 && current[0].trim() === label), placed);
+  await test.shot("deep-link");
+}
+
+async function designTokens(test) {
+  const server = await shell();
+  const page = await test.open(`${server.origin}/admin/?as=service-agent#/work`);
+  await page.locator(".workspace-nav a").first().waitFor();
+  const design = JSON.parse(await readFile(path.join(target, "docs", "ux-v5", "source", "ds", "longhao", "tokens.json"), "utf8"));
+  const tokens = [
+    ...design.color.tokens.map(row => ["backgroundColor", row.name, row.value.light]),
+    ...[design.spacing, design.radius, design.layout].flatMap(group => group.tokens.map(row => ["width", row.name, row.value])),
+    ...design.shadow.tokens.map(row => ["boxShadow", row.name, row.value]),
+  ];
+  // Resolve both sides in the browser, so notation such as #FFF against #FFFFFF does not matter.
+  const different = await page.evaluate(rows => {
+    const probe = document.body.appendChild(document.createElement("div"));
+    probe.style.position = "absolute";
+    const resolve = (property, value) => {
+      probe.style[property] = "";
+      probe.style[property] = value;
+      return getComputedStyle(probe)[property];
+    };
+    const found = rows.map(([property, name, value]) => [name, resolve(property, `var(--${name})`), resolve(property, value)])
+      .filter(([, actual, expected]) => actual !== expected);
+    probe.remove();
+    return found;
+  }, tokens);
+  test.check("design-tokens-resolve-in-the-page", tokens.length >= 30 && !different.length, { tokens: tokens.length, different });
+  const root = await page.evaluate(() => {
+    const style = getComputedStyle(document.documentElement);
+    return { font: style.fontFamily, size: style.fontSize, line: style.lineHeight, topbar: document.querySelector(".topbar").getBoundingClientRect().height };
+  });
+  const body = design.type.groups[0].styles.find(row => row.name === "body");
+  test.equal("body-type", [root.font.replaceAll('"', ""), root.size, root.line],
+    [design.type.families.sans.replaceAll('"', ""), body.fontSize, body.lineHeight]);
+  test.row.observations.topbarHeight = { measured: root.topbar, designToken: "64px", note: "design token is applied as a minimum height" };
+  await test.shot("tokens");
+}
+
+let fixture;
+async function sharedStates(test) {
+  fixture ??= import(pathToFileURL(path.join(admin, "tests", "state-bundle.mjs"))).then(module => module.stateBundle());
+  const { css, script } = await fixture;
+  const page = await test.open(null);
+  const messages = [];
+  let accept = false;
+  page.on("dialog", dialog => {
+    messages.push(dialog.message());
+    return accept ? dialog.accept() : dialog.dismiss();
+  });
+  await page.setContent('<html lang="zh-Hant"><body><div id="root"></div></body></html>');
+  await page.addStyleTag({ content: css });
+  await page.addScriptTag({ content: script });
+  await page.locator('[data-state="terminal"]').waitFor();
+  test.equal("eleven-states", await page.locator("[data-state]").evaluateAll(rows => rows.map(row => row.dataset.state)),
+    ["loading", "empty", "failed", "invalid", "denied", "changed", "pending", "unknown", "returned", "recovered", "terminal"]);
+  await test.shot("states-top");
+  const expected = {
+    loading: [/載入中/], empty: [/範圍：.*資料更新/, "clear"], failed: [/參考代碼：.*舊資料・最後成功載入/, "retry"],
+    denied: [/需要授權角色/, "transfer"], pending: [/原請求.*送出.*負責.*下一次查詢.*勿重送/, "query"],
+    unknown: [/結果未知.*尚未確定.*不可重送/, "query"], returned: [/問題：.*負責：.*修正方式：.*解除條件：.*僅回到原覆核點/],
+    recovered: [/已恢復：.*仍停止：.*原失敗.*恢復/], terminal: [/已撤回.*有效時間.*影響.*引用/, "new"],
+  };
+  for (const [kind, [pattern, action]] of Object.entries(expected)) {
+    const state = page.locator(`[data-state="${kind}"]`);
+    const text = oneLine(await state.innerText());
+    test.check("state-text:" + kind, pattern.test(text), text);
+    if (!action) continue;
+    await test.tabTo(state.getByRole("button"));
+    await page.keyboard.press("Enter");
+    test.equal("state-action:" + kind, await page.locator("body").getAttribute("data-action"), action);
+  }
+  test.equal("loading-is-busy", await page.locator('[data-state="loading"]').getAttribute("aria-busy"), "true");
+  await test.tabTo(page.locator('[data-state="invalid"] button'));
+  await page.keyboard.press("Enter");
+  test.equal("invalid-moves-focus-to-the-field", await page.evaluate(() => document.activeElement.id), "reason");
+  const changed = page.locator('[data-state="changed"]');
+  test.equal("reapply-needs-comparison-first", await changed.getByRole("button").allInnerTexts(), ["比較差異"]);
+  await test.tabTo(changed.getByRole("button", { name: "比較差異" }));
+  await page.keyboard.press("Enter");
+  test.equal("comparison-offers-reapply", await changed.getByRole("button").allInnerTexts(), ["比較差異", "重新套入仍有效內容"]);
+  await test.shot("states-changed");
+
+  const bars = page.locator(".work-actions");
+  test.equal("unavailable-action-states-its-condition",
+    [await bars.first().getByRole("button").count(), oneLine(await bars.first().innerText())], [0, "具備覆核權限後可送出"]);
+  const withdraw = bars.getByRole("button", { name: "撤回" });
+  await page.evaluate(() => { delete document.body.dataset.action; });
+  await test.tabTo(withdraw);
+  await page.keyboard.press("Enter");
+  const refused = await page.locator("body").getAttribute("data-action");
+  accept = true;
+  await page.keyboard.press("Enter");
+  test.equal("dangerous-action-runs-only-after-confirmation",
+    [refused, await page.locator("body").getAttribute("data-action")], [null, "withdraw"]);
+  test.check("dangerous-action-lists-its-impact", messages.length === 2
+    && ["影響對象：", "版本：", "金額：", "有效日：", "後果："].every(text => messages[0].includes(text)), messages);
+  await test.shot("states-bottom");
+}
+
+async function roleWorklist(test) {
+  const server = await shell();
+  const page = await test.open(`${server.origin}/admin/?as=service-agent#/work`);
+  const filter = page.getByRole("combobox", { name: "顯示狀態" });
+  const search = page.getByRole("searchbox", { name: "搜尋工作" });
+  const cards = page.getByRole("article");
+  await filter.selectOption("completed");
+  await cards.first().waitFor();
+  const rows = await cards.evaluateAll(items => items.map(item => Object.fromEntries(
+    [...item.querySelectorAll("dl div")].map(row => [row.querySelector("dt").textContent, row.querySelector("dd").textContent.trim()]))));
+  const columns = ["來源", "對象", "原因", "負責人", "期限", "下一步"];
+  test.check("every-row-states-source-reason-owner-due-next-step", rows.length >= 12
+    && rows.every(row => columns.every(name => row[name])), { rows: rows.length, first: rows[0] });
+  test.equal("one-primary-action", await page.locator(".work-actions button").allInnerTexts(), ["開啟工作"]);
+  await test.shot("worklist");
+
+  await search.fill("沒有這筆合成工作");
+  const empty = page.locator('[data-state="empty"]');
+  await empty.waitFor();
+  test.check("empty-states-scope-and-time", /範圍：.*無待辦.*資料更新/.test(oneLine(await empty.innerText())), oneLine(await empty.innerText()));
+  await test.shot("empty");
+  await test.tabTo(empty.getByRole("button", { name: "清除篩選" }));
+  await page.keyboard.press("Enter");
+  await cards.first().waitFor();
+  test.equal("clear-restores-the-list", [await filter.inputValue(), await search.inputValue()], ["all", ""]);
+
+  // Synthetic fault: the next read of the real endpoint fails once.
+  await page.route("**/api/v1/work-items", route => route.fulfill({
+    status: 503, json: { code: "SYNTHETIC_WORKBENCH_FAULT", correlation_id: "windows-acceptance" } }), { times: 1 });
+  await test.tabTo(page.getByRole("button", { name: "更新清單" }));
+  await page.keyboard.press("Enter");
+  const failed = page.locator('[data-state="failed"]');
+  await failed.waitFor();
+  const text = oneLine(await failed.innerText());
+  test.check("failure-is-not-an-empty-list", text.includes("工作清單載入失敗") && text.includes("windows-acceptance")
+    && text.includes("舊資料・最後成功載入") && !await empty.count(), text.slice(0, 300));
+  await test.shot("failed");
+  await test.tabTo(failed.getByRole("button", { name: "重新載入" }));
+  await page.keyboard.press("Enter");
+  await failed.waitFor({ state: "detached" });
+  await cards.first().waitFor();
+  test.check("failure-recovers", await cards.count() >= 12, await cards.count());
+
+  await page.goto("about:blank");
+  await page.goto(`${server.origin}/admin/?as=delivery-operator#/work`);
+  await filter.selectOption("unknown_external_result");
+  const unknown = page.locator('.work-detail [data-state="unknown"]');
+  await unknown.waitFor();
+  test.check("unknown-result-names-the-original", /原請求.*查|查.*原/.test(oneLine(await unknown.innerText())), oneLine(await unknown.innerText()));
+  test.equal("unknown-result-action", await page.locator(".work-actions button").allInnerTexts(), ["查看原筆"]);
+  await test.shot("unknown");
+
+  // The seed has no delivery that is still queued, so only the status of the real response is changed here.
+  await page.route("**/api/v1/work-items", async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    for (const item of body.items) if (item.status === "unknown_external_result") item.status = "waiting_external";
+    return route.fulfill({ response, json: body });
+  });
+  await page.reload();
+  await filter.selectOption("waiting_external");
+  const waiting = page.locator('.work-detail [data-state="pending"]');
+  await waiting.waitFor();
+  test.check("waiting-external-forbids-resending", /外部處理中.*原請求.*勿重送/.test(oneLine(await waiting.innerText())), oneLine(await waiting.innerText()));
+  test.equal("waiting-external-action", await page.locator(".work-actions button").allInnerTexts(), ["查看原筆"]);
+  await test.shot("waiting-external");
+  await page.unroute("**/api/v1/work-items");
+}
+
+async function layout(test) {
+  const server = await shell();
+  const page = await test.open(`${server.origin}/admin/?as=service-agent#/work`);
+  await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("completed");
+  await page.getByRole("article").first().waitFor();
+  const measure = () => page.evaluate(() => {
+    const box = selector => {
+      const element = document.querySelector(selector);
+      if (!element || !element.checkVisibility()) return null;
+      const { x, width } = element.getBoundingClientRect();
+      return { x: Math.round(x), width: Math.round(width) };
+    };
+    return { viewport: innerWidth, main: box("#main"), list: box(".work-items"), detail: box(".work-detail > section"),
+      context: box(".work-context"), drawer: box(".work-drawer") };
+  });
+  const seen = await measure();
+  test.row.observations.layout = seen;
+  test.equal("viewport", seen.viewport, test.width);
+  await test.overflow("page");
+  await test.shot("layout");
+  const after = (left, right) => Boolean(left && right && right.x >= left.x + left.width);
+  if (test.width === 1280) {
+    test.check("right-column-becomes-a-drawer", after(seen.list, seen.detail) && !seen.context && seen.drawer, seen);
+    await test.tabTo(page.locator(".work-drawer summary"));
+    await page.keyboard.press("Enter");
+    const drawer = page.locator(".work-drawer aside");
+    await drawer.waitFor();
+    test.check("drawer-opens-by-keyboard", (await drawer.innerText()).includes("本案上下文"));
+    await test.shot("drawer");
+    await page.keyboard.press("Escape");
+    test.check("drawer-closes-with-escape", await drawer.isHidden());
+    return;
+  }
+  test.check("three-columns", after(seen.list, seen.detail) && after(seen.detail, seen.context) && !seen.drawer, seen);
+  if (test.width === 1600) {
+    await page.setViewportSize({ width: 1440, height: HEIGHT });
+    const narrower = await measure();
+    test.check("main-area-is-wider-than-at-1440", seen.main.width > narrower.main.width && seen.detail.width > narrower.detail.width,
+      { at1600: seen, at1440: narrower });
+  }
+}
+
+/** Walk the page with Tab: every stop must show the shared ring, uncovered and unclipped. */
+async function focusRing(test) {
+  const server = await shell();
+  const page = await test.open(null, 2);
+  for (const [key, route] of [["service-agent", "/work"], ["sales", "/crm/worklists"], ["sales-supervisor", "/crm/worklists"]]) {
+    await page.goto("about:blank");
+    await page.goto(`${server.origin}/admin/?as=${key}#${route}`);
+    await page.locator(".workspace-nav a").first().waitFor();
+    await page.waitForLoadState("networkidle");
+    await delay(500);
+    const wrong = [];
+    let stops = 0, measured = 0, inMain = 0;
+    while (stops < 70) {
+      await page.keyboard.press("Tab");
+      const stop = await page.evaluate(() => {
+        const element = document.activeElement;
+        if (!element || element === document.body) return null;
+        const style = getComputedStyle(element);
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return { label: `${element.tagName} ${(element.innerText || element.getAttribute("aria-label") || element.name || "").trim().slice(0, 30)}`,
+          skip: element.className === "skip-link", main: Boolean(element.closest("#main")), box: { x, y, width, height },
+          ring: `${style.outlineWidth} ${style.outlineStyle} ${style.outlineColor} offset ${style.outlineOffset}` };
+      });
+      if (!stop) break;
+      stops++;
+      if (stop.main) inMain++;
+      if (stop.skip) await test.shot(key + "-skip-link");
+      if (stop.main && inMain === 1) await test.shot(key + "-first-stop");
+      const { painted } = stop.main || stop.skip ? await measureRing(test, stop.box) : {};
+      if (painted) measured++;
+      if (stop.ring !== RING || painted?.some(side => side < 95)) wrong.push({ ...stop, painted });
+    }
+    test.check("shared-ring:" + key, stops >= 10 && inMain >= 3 && measured >= 3 && !wrong.length, { stops, inMain, measured, wrong });
+  }
+}
+
+const SUITE_SHOTS = ["states", "worklist-failed", "return-button", "restored-workbench", "workbench-Shift+Tab", "workbench-PageDown",
+  "original-delivery", "long-list-return-focus", "return-refresh-never-focused-cancel", "return-refresh-genuinely-focused-survives-tab",
+  "return-complete-then-return", "return-waiting-person-without-command", "return-waiting-person-before-return"];
+/** The target's own workbench.e2e.mjs, assertions untouched. Only its browser and its width list are replaced. */
+async function returnSuite(test) {
+  const tests = path.join(admin, "tests");
+  let source = await readFile(path.join(tests, "workbench.e2e.mjs"), "utf8");
+  for (const [from, to] of [
+    ['{ headless: true, channel: "chrome" }', JSON.stringify(LAUNCH)],
+    ["for (const width of [1280, 1440, 1600]) {", `for (const width of [${test.width}]) {`],
+  ]) {
+    if (source.split(from).length !== 2) throw new Error("workbench.e2e.mjs changed, cannot replace: " + from);
+    source = source.replace(from, () => to);
+  }
+  test.row.observations.suite = { source: "apps/admin/tests/workbench.e2e.mjs", launch: LAUNCH, width: test.width };
+  const copy = path.join(tests, `ux5-foundation-windows-${test.width}.e2e.mjs`);
+  const folder = path.join(scratch, test.key);
+  await mkdir(folder);
+  await writeFile(copy, source, "utf8");
+  try {
+    const child = spawn(process.execPath, [copy], { cwd: admin, windowsHide: true, env: { ...serverEnv,
+      LONGHAO_ACCEPTANCE_EVIDENCE: folder, LONGHAO_ACCEPTANCE_PYTHON: options.python, LONGHAO_WORKBENCH_TEST_PORT: String(nextPort++) } });
+    let output = "";
+    child.stdout.on("data", data => { output += data; });
+    child.stderr.on("data", data => { output += data; });
+    const code = await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
+    await writeFile(path.join(out, "logs", test.key + ".log"), output, "utf8");
+    test.check("suite-passes", code === 0 && output.includes("Workbench verified " + test.width), { code, output: output.slice(-1500) });
+    const missing = [];
+    for (const name of SUITE_SHOTS) {
+      const png = await readFile(path.join(folder, `${test.width}-${name}.png`)).catch(() => null);
+      if (png) await test.keep(name.replace("+", "-"), "page", png);
+      else missing.push(name);
+    }
+    test.equal("suite-screenshots", missing, []);
+  } finally {
+    await rm(copy, { force: true });
+  }
+}
+
 const CASES = {
   "take-general": test => assignment(test, { scenario: "general", as: "qa-service-lead", action: "接手" }),
+  "take-pool": test => assignment(test, { scenario: "pool", as: "sales", action: "接手" }),
+  "take-review": test => assignment(test, { scenario: "review", as: "qa-research-lead", action: "接手" }),
+  "take-long-list": test => assignment(test, { scenario: "many", as: "qa-service-lead", action: "接手" }),
+  "transfer-complaint": test => assignment(test, { scenario: "complaint", as: "service-supervisor", action: "轉派" }),
   "transfer-signing": test => assignment(test, { scenario: "signing", as: "research-supervisor", action: "轉派" }),
+  "race-general": test => assignment(test, { scenario: "general", as: "qa-service-lead", action: "接手", mode: "race",
+    rival: "service-supervisor", winner: "service-agent" }),
+  "race-pool": test => assignment(test, { scenario: "pool", as: "sales", action: "接手", mode: "race", rival: "sales-2", winner: "sales-2" }),
+  "lost-applied": test => assignment(test, { scenario: "general", as: "qa-service-lead", action: "接手", mode: "lost-applied" }),
   "lost-unsent": test => assignment(test, { scenario: "general", as: "qa-service-lead", action: "接手", mode: "lost-unsent" }),
   "pair-investment": test => assignment(test, { scenario: "investment", as: "service-supervisor", action: "接手" }),
+  "view-service-agent": test => viewOnly(test, { scenario: "general", as: "service-agent", opens: true }),
+  "view-service-supervisor": test => viewOnly(test, { scenario: "general", as: "service-supervisor", opens: true }),
+  "view-sales-supervisor": test => viewOnly(test, { scenario: "pool", as: "sales-supervisor", opens: true }),
+  "view-marketing": test => viewOnly(test, { scenario: "pool", as: "marketing", opens: false }),
+  "navigation": navigation,
+  "legacy-links": legacyLinks,
+  "design-tokens": designTokens,
+  "shared-states": sharedStates,
+  "role-worklist": roleWorklist,
+  "layout": layout,
+  "focus-ring": focusRing,
+  "return-suite": returnSuite,
 };
+// Its races are timed against real rendering, so nothing else runs beside it.
+const ALONE = ["return-suite"];
 
 async function runCase(browser, id, width) {
   const test = new Case(browser, id, width);
@@ -477,15 +896,18 @@ try {
   decoder = await browser.newPage();
   const probe = await startServer("browser-identity", scenarioServer, "general", target);
   try { receipt.browser = await browserIdentity(browser, probe.origin + "/admin/"); } finally { await probe.stop(); }
-  const queue = WIDTHS.flatMap(width => Object.keys(CASES).map(id => [id, width]));
+  const every = WIDTHS.flatMap(width => Object.keys(CASES).map(id => [id, width]));
+  const queue = every.filter(([id]) => !ALONE.includes(id));
   await Promise.all(Array.from({ length: WORKERS }, async () => {
     for (let next; (next = queue.shift());) receipt.cases.push(await runCase(browser, ...next));
   }));
+  for (const next of every.filter(([id]) => ALONE.includes(id))) receipt.cases.push(await runCase(browser, ...next));
 } catch (error) {
   receipt.fatal = String(error?.stack ?? error).slice(0, 2000);
   console.error(receipt.fatal);
 } finally {
   await browser?.close().catch(() => {});
+  await workbenchServer?.then(server => server.stop(), () => {});
   await rm(scratch, { recursive: true, force: true }).catch(() => {});
 }
 receipt.finished_at = new Date().toISOString();
