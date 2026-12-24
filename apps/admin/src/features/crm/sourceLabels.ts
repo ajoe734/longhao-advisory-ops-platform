@@ -1,20 +1,97 @@
+import type { Candidate, Rule, Source } from "./sourceApi";
+
 export const labels: Record<string, string> = {
-  valid_lead: "新客有效留資", event_contact_opt_in: "活動後明確同意聯絡", online_upgrade_signal: "線上升級訊號",
-  standard_upgrade_signal: "標準升級訊號", renewable_contract: "有效契約可續約", annual_review_due: "契約年度回顧到期",
+  valid_lead: "新客有效留資", event_contact_opt_in: "活動後明確同意聯絡", online_upgrade_signal: "線上會員提出互動需求",
+  standard_upgrade_signal: "標準會員提出深度互動需求", renewable_contract: "有效契約可續約", annual_review_due: "契約年度回顧到期",
   customer_service_request: "客戶主動詢問方案", marketing: "行銷聯絡", event_followup: "活動後聯絡",
   renewal_contact: "續約聯絡", service_review: "履約回顧聯絡", requested_contact: "客戶要求聯絡",
   eligible: "符合條件", assigned: "已分派", source_condition_missing: "來源條件不符",
   contact_consent_required: "缺少有效聯絡同意", contact_consent_revoked: "聯絡同意已撤回",
-  outreach_suppressed: "暫停銷售聯絡", service_restricted: "目前限制服務推薦", not_suitable: "需重評適合度",
+  outreach_suppressed: "客戶要求停止聯絡", service_restricted: "原服務問題未解", not_suitable: "適合度評估不通過",
   threshold_not_met: "未達合成篩選門檻", prior_service_mismatch: "原服務類別不符", prior_service_inactive: "原服務未有效",
   outside_renewal_window: "尚未進入續約窗口或已到期", offer_unavailable: "方案目前無法推薦",
-  duplicate_open_opportunity: "已有未結商機，抑制重複",
-  converted: "成交", contacted: "成功聯絡", unreachable: "未接通", interested: "有意願", deferred: "暫緩", applying: "申請中",
-  declined: "客戶拒絕", unsuitable: "不適合", application_failed: "申辦失敗",
-  draft: "草稿", simulated: "待核准", approved: "已核准", returned: "已退回",
+  duplicate_open_opportunity: "已有未結商機，來源已接回原案",
+  demand_confirmation_required: "需求待確認，沒有具體提問或要求", data_required: "等待客戶補充必要資料",
+  need_reconfirmation_required: "原問題已處理，待客戶確認仍有需求", need_confirmation_required: "尚未確認客戶需求",
+  contract_dates_conflict: "到期日與正式契約不一致", automatic_renewal: "正常自動續訂，不派業務",
+  payment_result_unknown: "原付款結果待查，不可再次收款", payment_obstacle: "原付款未成立，先排除付款障礙",
+  already_entitled: "原方案已包含此服務", capacity_insufficient: "服務容量已滿，可候補", capacity_unknown: "無法確認服務容量",
+  contact_cooldown: "聯絡冷卻期內", annual_reference_mismatch: "引用的年度回顧不符", capacity_available: "目前有服務容量，不需候補",
+  annual_review_received: "已交服務案處理年度回顧", annual_review_pending: "年度回顧交接待確認",
+  converted: "成交", contacted: "已接觸", unreachable: "未接通", interested: "有需求", deferred: "暫緩", applying: "申請中",
+  waitlisted: "候補容量", declined: "客戶拒絕", unsuitable: "不適合", application_failed: "申辦失敗",
+  no_new_service_need: "沒有新增服務需求", withdrawn: "客戶撤回要求", misclassified: "分類已更正",
+  service_request: "屬於服務問題，轉服務案", source_corrected: "來源資料已更正",
+  draft: "草稿", simulated: "已試算，待抽樣", sample_failed: "抽樣不合格", submitted: "待核定", approved: "已核准", returned: "已退回",
   month: "月", year: "年", one_time: "一次",
+  policy_parameters_pending: "政策參數待公司核定，只可試算", data_use_not_approved: "有資料欄位未核准用於此目的",
+  rule_not_approved: "規則尚未核定，只可試算", simulation_required: "請先試算這個版本", sample_review_required: "請先完成抽樣並送覆核",
+  required_field_missing: "缺少此來源必要的資料欄位", rule_under_review: "此版本覆核中，不能修改",
+  maker_checker_violation: "提出人不能覆核自己的版本", rule_effective_time_passed: "生效時間已過，請修訂後重新送審",
+  already_recommended: "固定報價已提出", assessment_already_requested: "已送需求評估", opportunity_terminal: "此機會已結束",
+  conversion_pending: "請先完成待覆核的成交歸屬", active_rule_changed: "生效規則已更換，請重新載入",
+  no_assignee: "目前沒有可承接的業務", dependency_unavailable: "來源暫時無法使用，資料沒有變更",
+  phone: "電話", message: "訊息", email: "電子郵件", meeting: "會談",
+  valid: "有效", missing: "尚未提供", expired: "已過期", misjudged: "誤判", data_missing: "資料缺漏",
+  question: "客戶提問", request: "客戶要求", dissatisfaction: "客戶表示不滿", cancellation: "客戶要求取消",
+  suitability_assessment: "投資屬性評估", target_service_assessment: "目標服務再評估", portfolio_holdings: "會員持倉",
+  maturity_days: "成熟期（天）", minimum_sample: "最低樣本", minimum_signals: "最低互動次數", renewal_window_days: "續約窗口（天）",
+  observation_window_days: "需求觀察窗口（天）", contact_cooldown_days: "聯絡冷卻期（天）",
+  contact_basis: "聯絡依據", lead_request: "留資內容", event_attendance: "活動出席", service_entitlement: "現行服務權益",
+  service_demand: "客戶提問或要求", suitability_result: "適合度結果", contract_term: "契約期間", annual_obligation: "年度回顧義務",
+  customer_request: "客戶要求", portfolio_profit: "投資獲利",
 };
+
+export const checkLabels: Record<string, string> = {
+  source_condition: "來源事件符合", annual_reference: "引用的年度回顧相符", contact_basis: "有本次用途的聯絡依據",
+  contact_limits: "沒有停止聯絡或未結申訴", suitability: "沒有適合度限制", prior_service: "原服務類別相符",
+  prior_service_active: "原服務有效", demand: "有具體提問或要求", signal_count: "互動次數達門檻",
+  contract_dates: "到期日與契約一致", renewal_window: "在續約窗口內", renewal_payment: "沒有待查或未成立的付款",
+  renewal_mode: "需要人工續約", offer: "固定方案已核准", existing_entitlement: "原方案未包含此服務",
+  customer_data: "必要資料有效", capacity: "有服務容量", contact_cooldown: "不在聯絡冷卻期", duplicate: "沒有同目的未結機會",
+};
+/** Conditions that stop a candidate even when every requirement is met. */
+export const EXCLUSIONS = new Set(["contact_limits", "existing_entitlement", "capacity", "contact_cooldown", "duplicate", "renewal_payment", "renewal_mode"]);
+
+const COMMON = ["source_condition", "contact_basis", "contact_limits", "suitability", "signal_count", "offer", "duplicate"];
+const UPGRADE = ["prior_service", "prior_service_active", "demand", "existing_entitlement", "customer_data", "capacity", "contact_cooldown"];
+export const SOURCE_CHECKS: Record<Source, string[]> = {
+  S01: [...COMMON, "existing_entitlement", "contact_cooldown"], S02: [...COMMON, "existing_entitlement", "contact_cooldown"],
+  S03: [...COMMON, ...UPGRADE], S04: [...COMMON, ...UPGRADE],
+  S05: [...COMMON, "prior_service_active", "contract_dates", "renewal_window", "renewal_payment", "renewal_mode"],
+  S06: [], S07: [...COMMON, "existing_entitlement"],
+};
+
+const handlers: Record<string, string> = {
+  service: "客服", marketing: "行銷營運", sales: "業務承辦", customer: "客戶於 LegendFlow 補充", suitability: "適合度覆核",
+  contract_operations: "契約營運", finance: "財會", service_supervisor: "服務主管", sales_supervisor: "業務主管",
+};
+export const handler = (value: string | null) => value === null ? "不需處理" : handlers[value] ?? value;
+export const serviceNames: Record<string, string> = { online: "線上研究訂閱", standard: "標準顧問方案", guided: "親帶顧問方案" };
+export const paymentLabels: Record<string, string> = { none: "沒有續約付款", unknown: "原付款結果待查", failed: "原付款未成立", settled: "已收款" };
 
 export const label = (value: string) => labels[value] ?? value;
 export const time = (value: string) => new Date(value).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+export const day = (value: string) => new Date(value).toLocaleDateString("zh-TW", { timeZone: "Asia/Taipei" });
 export const percent = (value: number | null) => value === null ? "不可計算" : value.toLocaleString("zh-TW", { style: "percent", maximumFractionDigits: 1 });
+export const short = (value: string | null) => value ? value.slice(0, 8) : "—";
+/** datetime-local value typed as Taipei time. */
+export const fromTaipei = (value: string) => new Date(`${value}:00+08:00`).toISOString();
+
+export const VIEWS = { ready: "待派", active: "進行", paused: "暫緩", ended: "結束", excluded: "已排除" } as const;
+export type View = keyof typeof VIEWS;
+
+export function viewOf(row: Candidate): View {
+  if (row.opportunity_id) {
+    if (row.opportunity_state === "converted" || row.opportunity_state === "lost") return "ended";
+    return row.outcome === "deferred" || row.outcome === "waitlisted" ? "paused" : "active";
+  }
+  if (row.reason === "eligible") return "ready";
+  return row.waiting ? "paused" : "excluded";
+}
+
+export function ruleState(rule: Rule, active: number | null, asOf: string): string {
+  if (rule.status !== "approved") return label(rule.status);
+  if (rule.number === active) return "生效中";
+  return Date.parse(rule.effective_from) > Date.parse(asOf) ? "已核准，待生效" : "已停用";
+}

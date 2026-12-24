@@ -84,14 +84,16 @@ export function OpportunityScreen({ path, template, fetcher }: ScreenProps) {
 
 function OpportunityRoute({ id, fetcher }: { id: string; fetcher: typeof fetch }) {
   const path = `/crm/opportunities/${encodeURIComponent(id)}/source-case`;
-  const { result, reload } = useSourceQuery<SourceCase>(fetcher, path);
+  const { result, reload, replace } = useSourceQuery<SourceCase>(fetcher, path);
   if (result.state === "loading") return <p role="status">載入業務機會中…</p>;
   if (result.state === "error") {
     if (result.error instanceof M10ApiError && result.error.problem.status === 404) return <OpportunityForms id={id} fetcher={fetcher} />;
-    return <SourceError error={result.error} reload={reload} />;
+    if (!result.previous) return <SourceError error={result.error} reload={reload} />;
   }
-  return <><SourceCasePanel entry={result.data} fetcher={fetcher} reload={reload} />
-    <OpportunityForms id={id} fetcher={fetcher} source={result.data} refreshSource={reload} /></>;
+  const entry = result.state === "ready" ? result.data : result.previous!;
+  return <>{result.state === "error" && <SourceError error={result.error} reload={reload} />}
+    <SourceCasePanel key={id} entry={entry} fetcher={fetcher} replace={replace} />
+    <OpportunityForms id={id} fetcher={fetcher} source={entry} refreshSource={reload} /></>;
 }
 
 function OpportunityForms({ id, fetcher, source, refreshSource }: {

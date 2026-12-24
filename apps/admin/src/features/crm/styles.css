@@ -118,3 +118,91 @@
   margin: 0;
   overflow-wrap: anywhere;
 }
+
+.m10-notice {
+  border-inline-start: var(--space-1) solid var(--warning);
+  background: var(--warning-bg);
+  padding: var(--space-3);
+}
+
+.m10-refused {
+  color: var(--danger);
+}
+
+.m10-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.m10-panel textarea {
+  min-height: 4.5rem;
+}
+
+.m10-parameter {
+  display: contents;
+}
+
+.m10-checks, .m10-reasons, .m10-rule-list {
+  list-style: none;
+  padding: 0;
+}
+
+.m10-rule-list button {
+  width: 100%;
+  text-align: start;
+}
+
+.m10-rule-list [aria-pressed="true"] {
+  font-weight: 700;
+}
+
+.m10-rule-layout, .m10-case-layout {
+  display: grid;
+  grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+
+.m10-case-layout {
+  grid-template-columns: minmax(16rem, 20rem) minmax(0, 1fr);
+}
+
+.m10-drawer {
+  margin: 0 0 0 auto;
+  width: min(100%, 44rem);
+  max-width: 100%;
+  height: 100%;
+  max-height: 100%;
+  border: 0;
+  padding: var(--space-4);
+  color: var(--text-primary);
+  background: var(--surface);
+  box-shadow: var(--shadow-overlay);
+  overflow-wrap: anywhere;
+}
+
+.m10-drawer:not([open]) {
+  display: none;
+}
+
+.m10-drawer > header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  background: var(--surface);
+}
+
+/* The drawer renders outside .app-shell, where the shared focus ring does not reach. */
+.m10-drawer :focus-visible {
+  outline: var(--focus-width) solid var(--focus-color);
+  outline-offset: 2px;
+}
+
+@media (max-width: 68.75rem) {
+  .m10-rule-layout, .m10-case-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,11 +1,14 @@
-import { useRef, useState, type FormEvent } from "react";
-import { M10ApiError } from "./api";
+import { useState } from "react";
+import { StatePanel } from "../../shell/states";
+import { ScreeningDrawer } from "./ScreeningDrawer";
 import {
-  commandKey, SOURCE_NAMES, SOURCES, sourceRequest, useSourceQuery,
-  type Candidate, type Rule, type RuleCommand, type Source, type SourceView,
+  SOURCE_NAMES, SOURCES, useSourceCommand, useSourceQuery, type Candidate, type Rule, type RuleCommand, type Source, type SourceView,
 } from "./sourceApi";
-import { label, time } from "./sourceLabels";
+import { handler, label, serviceNames, short, time, viewOf, VIEWS, type View } from "./sourceLabels";
+import { SourceRules } from "./SourceRules";
+import { CommandStatus, SourceError } from "./SourceStatus";
 
+export { SourceError } from "./SourceStatus";
 const STORAGE_KEY = "longhao.crm.source";
 
 export function useSourceSelection() {
@@ -20,6 +23,21 @@ export function useSourceSelection() {
   return { source, select };
 }
 
+type Filter = { view: View | "all"; version: number | null };
+
+/** Opening a case and coming back keeps the list the user was reading. */
+function useFilter(source: Source) {
+  const slot = `${STORAGE_KEY}.${source}`;
+  const [filter, setFilter] = useState<Filter>(() => {
+    const stored = JSON.parse(window.sessionStorage.getItem(slot) ?? "null") as Filter | null;
+    return stored ?? { view: "all", version: null };
+  });
+  return [filter, (next: Filter) => {
+    window.sessionStorage.setItem(slot, JSON.stringify(next));
+    setFilter(next);
+  }] as const;
+}
+
 export function SourceTabs({ source, select }: { source: Source; select: (value: Source) => void }) {
   return <nav className="m10-source-tabs" aria-label="業務來源">
     {SOURCES.map((value) => <button key={value} type="button" aria-pressed={value === source}
@@ -27,157 +45,119 @@ export function SourceTabs({ source, select }: { source: Source; select: (value:
   </nav>;
 }
 
-export function SourceError({ error, reload }: { error: unknown; reload: () => void }) {
-  const problem = error instanceof M10ApiError ? error.problem : null;
-  return <div role="alert">
-    <p>{problem?.status === 403 ? "此資源超出你的授權範圍。"
-      : problem?.status === 412 ? `資料已更新，目前版本 ${problem.current_version ?? "未知"}。請重新載入並核對後再送出。`
-      : problem ? `${label(problem.code)}（${problem.correlation_id}）`
-      : "目前無法確認結果。可重新載入查原筆，或重送相同操作。"}</p>
-    <button type="button" onClick={reload}>重新載入</button>
-  </div>;
-}
-
-function Candidates({ title, rows }: { title: string; rows: Candidate[] }) {
-  return <section className="m10-panel">
-    <h3>{title}</h3>
-    {rows.length === 0 ? <p>此來源目前沒有符合查詢條件的資料。</p> : <div className="m10-table-scroll"><table>
-      <thead><tr><th scope="col">客戶</th><th scope="col">客群</th><th scope="col">規則</th><th scope="col">方案</th>
-        <th scope="col">同意證據</th><th scope="col">分派／成熟</th><th scope="col">結果</th><th scope="col">商機</th></tr></thead>
-      <tbody>{rows.map((row) => <tr key={row.signal_id}>
-        <td>{row.customer_id.slice(0, 8)}</td><td>{row.segment}</td><td>v{row.rule_number}</td>
-        <td>{row.offer?.title ?? "—"}</td><td>{row.consent_evidence_id ? row.consent_evidence_id.slice(0, 8) : "未提供"}</td>
-        <td>{row.owner_id?.slice(0, 8) ?? "—"}{row.assigned_at && <><br />{time(row.assigned_at)}</>}
-          {row.mature_at && <><br />成熟 {time(row.mature_at)}</>}</td>
-        <td>{label(row.outcome ?? row.reason)}</td><td>{row.opportunity_id
-          ? <a href={`#/crm/opportunities/${row.opportunity_id}`}>開啟 {row.opportunity_id.slice(0, 8)}</a> : "—"}</td>
-      </tr>)}</tbody>
-    </table></div>}
-  </section>;
-}
-
-function RuleTable({ config, actorId, busy, send }: {
-  config: SourceView; actorId: string; busy: boolean; send: (rule: Rule, action: "simulate" | "approve" | "return") => void;
-}) {
-  const canManage = config.allowed_actions.includes("draft");
+function Candidates({ rows, explain }: { rows: Candidate[]; explain: (id: string) => void }) {
   return <div className="m10-table-scroll"><table>
-    <thead><tr><th scope="col">版本</th><th scope="col">生效時間</th><th scope="col">狀態</th>
-      <th scope="col">條件／聯絡目的</th><th scope="col">合成參數</th><th scope="col">模擬結果／操作</th></tr></thead>
-    <tbody>{[...config.rules].reverse().map((rule) => <tr key={rule.number}>
-      <td>v{rule.number}</td><td>{time(rule.effective_from)}</td>
-      <td>{rule.number === config.active_rule ? "生效中" : label(rule.status)}</td>
-      <td>{label(rule.condition)}／{label(rule.consent_purpose)}</td>
-      <td>成熟 {rule.settings.maturity_days} 天、至少 {rule.settings.minimum_sample} 筆、訊號 {rule.settings.minimum_signals}
-        {rule.settings.renewal_window_days && `、續約 ${rule.settings.renewal_window_days} 天內`}</td>
-      <td>
-        {rule.simulation && <details>
-          <summary>{rule.simulation.sample} 筆・{time(rule.simulation.at)}</summary>
-          <p>基準{rule.simulation.baseline_number ? ` v${rule.simulation.baseline_number}` : ""}　
-            {rule.simulation.baseline.map((row) => `${label(row.reason)} ${row.count}`).join("、") || "無資料"}</p>
-          <p>草稿　{rule.simulation.draft.map((row) => `${label(row.reason)} ${row.count}`).join("、") || "無資料"}</p>
-        </details>}
-        {canManage && (rule.status === "draft" || rule.status === "simulated") && (rule.maker_id === actorId
-          ? <button type="button" disabled={busy} onClick={() => send(rule, "simulate")}>模擬</button>
-          : <>
-            <button type="button" disabled={busy || !rule.simulation?.sample} onClick={() => send(rule, "approve")}>核准生效排程</button>
-            <button type="button" disabled={busy} onClick={() => send(rule, "return")}>退回</button>
-          </>)}
-      </td>
-    </tr>)}</tbody>
+    <thead><tr><th scope="col">客戶與現行服務</th><th scope="col">來源事件</th><th scope="col">目標與入選原因</th>
+      <th scope="col">聯絡依據</th><th scope="col">規則</th><th scope="col">結果與負責</th><th scope="col">現有商機</th><th scope="col">說明</th></tr></thead>
+    <tbody>{rows.map((row) => {
+      const target = row.opportunity_id ?? row.linked_opportunity_id;
+      return <tr key={row.signal_id}>
+        <td>{short(row.customer_id)}<br />{row.current_service ? serviceNames[row.current_service] ?? row.current_service : "尚無服務"}</td>
+        <td>{row.campaign}<br />{time(row.occurred_at)}</td>
+        <td>{row.offer?.title ?? "—"}<br />{row.demand?.summary ?? label(row.condition)}</td>
+        <td>{row.consent_evidence_id ? label(row.consent_purpose) : "沒有依據"}</td>
+        <td>v{row.rule_number}</td>
+        <td>{label(row.outcome ?? row.reason)}
+          {row.next_step_due_at && <><br />再接洽 {time(row.next_step_due_at)}</>}
+          {row.handler && !row.opportunity_id && <><br />負責：{handler(row.handler)}</>}</td>
+        <td>{target ? <a href={`#/crm/opportunities/${target}`}>開啟 {short(target)}</a> : "—"}</td>
+        <td><button type="button" onClick={() => explain(row.signal_id)}>篩選說明</button></td>
+      </tr>;
+    })}</tbody>
   </table></div>;
 }
 
 function SourceBoard({ fetcher, source, actorId }: { fetcher: typeof fetch; source: Source; actorId: string }) {
   const path = `/crm/sources/${source}`;
   const { result, reload } = useSourceQuery<SourceView>(fetcher, path);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>(null);
+  const command = useSourceCommand<Rule | { decisions: Candidate[] }>(fetcher, path);
+  const [filter, setFilter] = useFilter(source);
   const [receipt, setReceipt] = useState("");
-  const [versionFilter, setVersionFilter] = useState<number | null>(null);
-  const pending = useRef<{ request: string; key: string } | null>(null);
+  const [previewed, setPreviewed] = useState(false);
+  const [drawer, setDrawer] = useState<{ selected: string | null } | null>(null);
+  const [sentVersion, setSentVersion] = useState<number | null>(null);
 
-  async function submit(endpoint: "rules" | "generations", version: number, body: RuleCommand | { number: number }, message: string) {
-    setBusy(true);
-    setError(null);
+  function finish(response: Rule | { decisions: Candidate[] } | null) {
+    if (!response) return;
+    if ("decisions" in response) {
+      setReceipt(`已處理 ${response.decisions.length} 筆，分派 ${response.decisions.filter((row) => row.opportunity_id).length} 筆。`);
+      setPreviewed(false);
+    } else setReceipt(`v${response.number}：${label(response.status)}。`);
+    reload();
+  }
+  const submit = async (endpoint: "rules" | "generations", version: number, body: RuleCommand | { number: number }, title: string) => {
     setReceipt("");
-    const url = `${path}/${endpoint}`;
-    const key = commandKey("crm-source", pending, [url, body]);
-    try {
-      const response = await sourceRequest<Rule | { decisions: Candidate[] }>(fetcher, url, undefined, { version, body, key });
-      const recorded = "decisions" in response
-        ? `已處理 ${response.decisions.length} 筆，分派 ${response.decisions.filter((row) => row.opportunity_id).length} 筆。`
-        : `v${response.number} ${message}`;
-      pending.current = null;
-      setReceipt(recorded);
-      reload();
-    } catch (failure) {
-      setError(failure);
-    } finally { setBusy(false); }
-  }
+    setSentVersion(version);
+    const response = await command.run(`${path}/${endpoint}`, version, body, title);
+    finish(response);
+    return response !== null;
+  };
 
-  if (result.state === "loading") return <p role="status">載入來源資料中…</p>;
-  if (result.state === "error") return <SourceError error={result.error} reload={reload} />;
-  const config = result.data;
-  const latest = config.rules.at(-1);
+  if (result.state === "loading") return <StatePanel kind="loading" title={`${source} ${SOURCE_NAMES[source]}`} />;
+  const config = result.state === "ready" ? result.data : result.previous;
+  if (!config) return <SourceError error={result.state === "error" ? result.error : null} reload={reload} />;
+
+  const canManage = config.allowed_actions.includes("generate");
   const active = config.rules.find((rule) => rule.number === config.active_rule);
-  const canManage = config.allowed_actions.includes("draft");
-
-  function draft(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    void submit("rules", latest?.revision ?? 1, {
-      action: "draft", number: (latest?.number ?? 0) + 1,
-      effective_from: new Date(String(form.get("effective_from")) + "+08:00").toISOString(),
-      settings: {
-        maturity_days: Number(form.get("maturity_days")), minimum_sample: Number(form.get("minimum_sample")),
-        minimum_signals: Number(form.get("minimum_signals")),
-        ...(source === "S05" ? { renewal_window_days: Number(form.get("renewal_window_days")) } : {}),
-      },
-    }, "草稿已建立。");
-  }
+  // A waiting event is in both lists. The fresh preview replaces its earlier result.
+  const rows = [...new Map([...config.decisions, ...(canManage ? config.preview : [])].map((row) => [row.signal_id, row])).values()];
+  const inVersion = rows.filter((row) => filter.version === null || row.rule_number === filter.version);
+  const counted = (view: View) => inVersion.filter((row) => viewOf(row) === view).length;
+  const shown = inVersion.filter((row) => filter.view === "all" || viewOf(row) === filter.view);
+  const views = (Object.keys(VIEWS) as View[]).filter((view) => canManage || (view !== "ready" && view !== "excluded"));
+  const available = config.feed_state !== "unavailable";
+  const ready = rows.filter((row) => viewOf(row) === "ready").length;
+  const duplicated = config.preview?.filter((row) => row.reason === "duplicate_open_opportunity").length ?? 0;
 
   return <>
-    {error !== null && <SourceError error={error} reload={reload} />}
+    {result.state === "error" && <SourceError error={result.error} reload={reload} />}
+    <CommandStatus command={command} version={sentVersion} onReload={() => { command.clear(); reload(); }}
+      onQuery={() => void command.query().then(finish)} />
     {receipt && <p role="status">{receipt}</p>}
-    <section className="m10-panel">
-      <h3>來源規則與版本</h3>
-      <p>正式政策 {config.policy_state}・{config.configuration === "synthetic" ? "目前使用合成設定" : "已接設定"}・{time(config.as_of)}（台北）</p>
-      {latest ? <RuleTable config={config} actorId={actorId} busy={busy}
-        send={(rule, action) => void submit("rules", rule.revision, { action, number: rule.number },
-          { simulate: "模擬已記錄。", approve: "已核准並排程。", return: "已退回。" }[action])} />
-        : <p>此來源尚無規則版本。</p>}
-      {canManage && (!latest || latest.status === "approved" || latest.status === "returned") && <details>
-        <summary>建立下一版草稿</summary>
-        <form onSubmit={draft} className="m10-source-form">
-          <label>生效時間（台北）<input required name="effective_from" type="datetime-local" step="60" /></label>
-          <label>成熟天數<input required name="maturity_days" type="number" min={1} max={3650} defaultValue={active?.settings.maturity_days} /></label>
-          <label>最低樣本<input required name="minimum_sample" type="number" min={1} max={100000} defaultValue={active?.settings.minimum_sample} /></label>
-          <label>最低訊號數<input required name="minimum_signals" type="number" min={0} max={100000} defaultValue={active?.settings.minimum_signals} /></label>
-          {source === "S05" && <label>續約窗口天數<input required name="renewal_window_days" type="number" min={1} max={3650}
-            defaultValue={active?.settings.renewal_window_days ?? undefined} /></label>}
-          <button type="submit" disabled={busy}>儲存草稿</button>
-        </form>
-      </details>}
+    <section className="m10-panel" aria-label="機會來源清單">
+      <h3>{source} {SOURCE_NAMES[source]}</h3>
+      <p>{config.configuration === "synthetic" ? "合成資料" : "已接設定"}・資料時點 {time(config.as_of)}（台北）・
+        生效規則 {active ? `v${active.number}` : "尚未核定"}・已分派 {rows.filter((row) => row.opportunity_id).length} 筆</p>
+      {canManage && !available && <StatePanel kind="failed" title="來源尚未更新，候選數不可計算" reference={source} retry={reload} />}
+      {canManage && !config.assignable && <p role="status" className="m10-notice">
+        僅可檢視試算名單，不會分派：{config.blockers.map(label).join("、")}。請交規則負責人完成核定。</p>}
+      {canManage && <div className="m10-actions">
+        <button type="button" disabled={!config.assignable || !available || result.state === "error"}
+          onClick={() => { setPreviewed(true); setFilter({ ...filter, view: "ready" }); }}>預覽可分派名單</button>
+        <button type="button" onClick={() => setDrawer({ selected: null })}>查看排除原因</button>
+      </div>}
+      {previewed && active && <section className="m10-notice" aria-label="分派預覽">
+        <p>可分派 {ready} 筆、排除或暫緩 {config.preview.length - ready} 筆，其中 {duplicated} 筆接回原案。</p>
+        <button type="button" disabled={command.busy || !config.preview.length}
+          onClick={() => void submit("generations", active.revision, { number: active.number }, "產生名單並分派")}>產生名單並公平分派</button>
+        <button type="button" onClick={() => setPreviewed(false)}>取消</button>
+      </section>}
+      <div className="m10-source-tabs" role="group" aria-label="工作視圖">
+        <button type="button" aria-pressed={filter.view === "all"} onClick={() => setFilter({ ...filter, view: "all" })}>全部 {inVersion.length}</button>
+        {views.map((view) => <button key={view} type="button" aria-pressed={filter.view === view}
+          onClick={() => setFilter({ ...filter, view })}>{VIEWS[view]} {available || view !== "ready" ? counted(view) : "不可計算"}</button>)}
+      </div>
+      <label>規則版本 <select value={filter.version ?? ""} onChange={(event) =>
+        setFilter({ ...filter, version: event.target.value ? Number(event.target.value) : null })}>
+        <option value="">全部版本</option>{config.rules.map((rule) => <option key={rule.number} value={rule.number}>v{rule.number}</option>)}
+      </select></label>
+      {shown.length > 0 ? <Candidates rows={shown} explain={(selected) => setDrawer({ selected })} />
+        : available && <section role="status"><p>{rows.length ? "目前視圖沒有符合的機會。" : canManage ? "本次規則沒有符合者。" : "目前沒有指派給你的機會。"}
+          資料時點 {time(config.as_of)}。{canManage && "可查看排除原因，不能繞過條件補名單。"}</p>
+          {rows.length > 0 && <button type="button" onClick={() => setFilter({ view: "all", version: null })}>清除篩選</button>}</section>}
     </section>
-    {config.allowed_actions.includes("generate") && <>
-      <Candidates title="名單預覽與排除原因" rows={config.preview} />
-      <button type="button" disabled={busy || !active || !config.preview.length}
-        onClick={() => active && void submit("generations", active.revision, { number: active.number }, "")}>
-        產生名單並公平分派
-      </button>
-    </>}
-    <label>篩選已處理結果的規則版本 <select value={versionFilter ?? ""} onChange={(event) =>
-      setVersionFilter(event.target.value ? Number(event.target.value) : null)}>
-      <option value="">全部版本</option>{config.rules.map((rule) => <option key={rule.number} value={rule.number}>v{rule.number}</option>)}
-    </select></label>
-    <Candidates title={canManage ? "已處理候選與商機" : "指派給我的商機"}
-      rows={config.decisions.filter((row) => versionFilter === null || row.rule_number === versionFilter)} />
+    {config.rules.length > 0 || canManage
+      ? <SourceRules config={config} source={source} actorId={actorId} busy={command.busy || result.state === "error"}
+        send={(rule, body, title) => submit("rules", rule?.revision ?? 1, body, title)}
+        showHistory={(version) => setFilter({ view: "all", version })} />
+      : <p>此來源尚無規則版本。</p>}
+    {drawer && <ScreeningDrawer config={config} rows={rows} selected={drawer.selected} onClose={() => setDrawer(null)} />}
   </>;
 }
 
 export function SourceWorkbench({ fetcher, actorId }: { fetcher: typeof fetch; actorId: string }) {
   const { source, select } = useSourceSelection();
-  return <section className="m10-stack" aria-label="原型 06 業務機會中心">
+  return <section className="m10-stack" aria-label="業務機會中心">
     <h2>業務機會中心</h2>
     <SourceTabs source={source} select={select} />
     <SourceBoard key={source} fetcher={fetcher} source={source} actorId={actorId} />
