@@ -100,7 +100,7 @@ class PortfolioCatalogService:
     def __init__(
         self, repository: CatalogRepository, *, clock: Callable[[], datetime] = utc_now,
         environment: str = "test", service_links: ServiceLinkPort | None = None,
-        external_sync: CatalogSyncPort | None = None, evidence_required: bool | None = None,
+        external_sync: CatalogSyncPort | None = None,
     ) -> None:
         if environment == "production" and getattr(repository, "is_fake", False):
             raise RuntimeError("fake portfolio catalogue repository is forbidden in production")
@@ -114,8 +114,6 @@ class PortfolioCatalogService:
         self._external_sync = external_sync
         # Production never shows a listing the external catalogue has not accepted.
         self._sync_required = external_sync is not None or environment == "production"
-        # Production never approves a listing without display rights and performance evidence.
-        self._evidence_required = environment == "production" if evidence_required is None else evidence_required
 
     # --------------------------------------------------------------- commands
     def ingest_snapshot(
@@ -256,15 +254,16 @@ class PortfolioCatalogService:
                     "the source changed after this revision entered review; compare the newer revision first",
                     code="catalog_source_changed",
                 )
+            missing = missing_evidence(record.snapshot) if action in _FORWARD_ACTIONS else []
+            if missing:
+                # Intake quarantines these. This also stops a revision stored before that rule.
+                raise ConflictError(
+                    f"the source has not supplied {', '.join(missing)}", code="catalog_source_evidence_incomplete",
+                )
             now = self._clock()
             change = change_of(rows, record)
             details = reopened = None
             if action == "compliance_approved":
-                missing = self._withheld_evidence(record)
-                if missing:
-                    raise ConflictError(
-                        f"the source has not supplied {', '.join(missing)}", code="catalog_source_evidence_incomplete",
-                    )
                 current = latest_approval(rows)
                 if current and source_order(current) > source_order(record):
                     raise ConflictError("a newer Pantheon revision already reached approval", code="catalog_source_version_stale")
@@ -918,6 +917,7 @@ class PortfolioCatalogService:
         performance = snapshot["performance_snapshot"]
         if performance.get("verified") is not True:
             codes.append("performance_not_verified")
+        codes.extend(f"missing_{name}" for name in missing_evidence(snapshot))
         pool = snapshot["pool"]
         if pool.get("capital_owner") != "pantheon_investment_company" or pool.get("member_assets_included") is not False:
             codes.append("model_member_funds_mixed")
@@ -1204,10 +1204,8 @@ class PortfolioCatalogService:
         rows, now = self._lineage_records(state, record), self._clock()
         published = published_record(rows, now)
         actions = self._allowed_actions(context, record)
-        if source_change(rows, record) is not None:
+        if source_change(rows, record) is not None or missing_evidence(record.snapshot):
             actions = [action for action in actions if action not in _FORWARD_ACTIONS]
-        if self._withheld_evidence(record):
-            actions = [action for action in actions if action != "compliance_approved"]
         if scheduled_after(rows, record, now) is not None:
             actions = [action for action in actions if action != "pause"]
         return record.to_staff_api(
@@ -1217,9 +1215,6 @@ class PortfolioCatalogService:
                 rows, record, now, sync_required=self._sync_required, sync_connected=self._external_sync is not None,
             ),
         )
-
-    def _withheld_evidence(self, record: PortfolioCatalogRecord) -> list[str]:
-        return missing_evidence(record.snapshot) if self._evidence_required else []
 
     @staticmethod
     def _allowed_actions(context: ActorContext, record: PortfolioCatalogRecord) -> list[str]:

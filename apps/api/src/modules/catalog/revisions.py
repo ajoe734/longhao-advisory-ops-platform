@@ -64,7 +64,7 @@ def performance_supported(snapshot: dict[str, Any]) -> bool:
 
 
 def missing_evidence(snapshot: dict[str, Any]) -> list[str]:
-    """What the source still owes before anyone may approve it for customers."""
+    """What the source still owes before the revision may enter review."""
     performance = snapshot["performance_snapshot"]
     return [
         name for name, value in (

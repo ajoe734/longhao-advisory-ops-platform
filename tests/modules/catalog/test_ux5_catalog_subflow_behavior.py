@@ -140,6 +140,10 @@ def _snapshot(
             "risk_disclosure_version": risk_disclosure_version,
             "text": description_text,
         },
+        "display_rights": {
+            "evidence_ref": f"synthetic://display-rights/{portfolio_ref}",
+            "source_ref": _source_ref("display_rights", portfolio_ref),
+        },
     }
 
 
@@ -198,14 +202,13 @@ class FakeSync:
 class CatalogHarness:
     """Mounted FastAPI router over in-memory CatalogRepository."""
 
-    def __init__(self, *, sync: bool = False, evidence_required: bool | None = None) -> None:
+    def __init__(self, *, sync: bool = False) -> None:
         self.clock = SyntheticClock()
         self.repository = CatalogRepository()
         self.links = FakeServiceLinks(self.clock)
         self.sync = FakeSync(self.clock) if sync else None
         self.service = PortfolioCatalogService(
             self.repository, clock=self.clock, service_links=self.links, external_sync=self.sync,
-            evidence_required=evidence_required,
         )
         self.current_actor: ActorContext = PRODUCT
         app = FastAPI()
@@ -632,48 +635,70 @@ def test_uc02_a_n01_g03_approval_records_effective_at(harness: CatalogHarness):
 
 def test_uc02_a_n01_g14_intake_records_display_rights_evidence(harness: CatalogHarness):
     payload = _snapshot("model-a", source_version=1)
-    payload["display_rights"] = {
-        "evidence_ref": "synthetic://display-rights/model-a-v1",
-        "source_ref": _source_ref("display_rights", "model-a"),
-    }
     resp = harness.ingest(payload)
     assert resp.status_code == 202 and "display_rights" in resp.json(), (
         f"display_rights not recorded: status={resp.status_code}, body={resp.json()}"
     )
+    assert resp.json()["display_rights"] == payload["display_rights"]
 
 
-def test_uc02_a_e01_g04_missing_performance_evidence_blocks_approval_and_is_never_shown_as_a_result():
-    strict = CatalogHarness(evidence_required=True)
+def test_uc02_a_n01_g14_missing_display_rights_cannot_enter_review(harness: CatalogHarness):
+    payload = _snapshot("model-a", source_version=1)
+    del payload["display_rights"]
+    record = harness.ingest(payload).json()
+    assert (record["listing_state"], record["integrity_codes"]) == ("quarantined", ["missing_display_rights"])
+    assert record["allowed_actions"] == [] and "display_rights" not in record
+    refused = harness.review(record["id"], 1, PRODUCT, "product_verified")
+    assert (refused.status_code, refused.json()["code"]) == (409, "catalog_snapshot_quarantined")
+
+
+def test_uc02_a_e01_g04_performance_intake_validates_fee_basis_and_trade_evidence(harness: CatalogHarness):
     payload = _snapshot("model-a", source_version=1, verified=True)
     del payload["performance_snapshot"]["fee_basis"], payload["performance_snapshot"]["trade_evidence_ref"]
-    current = strict.ingest(payload).json()
-    for actor, action in ((PRODUCT, "product_verified"), (RESEARCH, "research_verified")):
-        current = strict.review(current["id"], current["version"], actor, action).json()
-    seen = strict.get_staff(current["id"], actor=COMPLIANCE).json()
-    assert "compliance_approved" not in seen["allowed_actions"] and "performance_fee_basis" not in seen
-    refused = strict.review(current["id"], 3, COMPLIANCE, "compliance_approved")
-    assert (refused.status_code, refused.json()["code"]) == (409, "catalog_source_evidence_incomplete")
-    for name in ("display_rights", "performance_fee_basis", "performance_trade_evidence_ref"):
-        assert name in refused.json()["detail"]
-    assert strict.get_staff(current["id"]).json()["version"] == 3 and strict.list_public().json()["items"] == []
+    resp = harness.ingest(payload)
+    _ensure(resp.status_code == 202, f"intake failed: {resp.status_code}")
+    record = resp.json()
+    assert record["listing_state"] == "quarantined" and record["integrity_codes"], (
+        f"verified=True without fee basis or trade evidence entered {record['listing_state']} "
+        f"with integrity_codes={record['integrity_codes']}"
+    )
+    assert record["integrity_codes"] == ["missing_performance_fee_basis", "missing_performance_trade_evidence_ref"]
+    assert harness.review(record["id"], 1, PRODUCT, "product_verified").status_code == 409
 
-    # The source supplies the evidence. That is a material change, so it is a new revision to review.
-    complete = _snapshot("model-a", source_version=2)
-    complete["display_rights"] = {
-        "evidence_ref": "synthetic://display-rights/model-a", "source_ref": _source_ref("display_rights", "model-a"),
-    }
-    approved = strict.approve_through_http(strict.ingest(complete).json())
+    # The source supplies the evidence as a new revision. The problem revision stays as received.
+    approved = harness.approve_through_http(harness.ingest(_snapshot("model-a", source_version=2)).json())
     assert approved["listing_state"] == "approved"
-    assert strict.list_public().json()["items"][0]["performance_return_bps"] == 375
-    # The problem revision stays as it was received.
-    assert [row["snapshot_version"] for row in strict.history(current["id"]).json()["items"]] == [2, 1]
-    strict.client.close()
+    assert harness.list_public().json()["items"][0]["performance_return_bps"] == 375
+    assert [(row["snapshot_version"], row["listing_state"]) for row in harness.history(record["id"]).json()["items"]] == [
+        (2, "approved"), (1, "quarantined"),
+    ]
 
 
-def test_uc02_a_e01_unsupported_performance_is_withheld_even_where_evidence_is_not_enforced(harness: CatalogHarness):
-    payload = _snapshot("model-a", source_version=1, verified=True)
-    del payload["performance_snapshot"]["fee_basis"]
-    harness.approve_through_http(harness.ingest(payload).json())
+def _forget_evidence(harness: CatalogHarness, record_id: str) -> None:
+    """Turn a stored revision into one received before evidence was required."""
+    def edit(state):
+        snapshot = state.records[(TENANT_ID, record_id)].snapshot
+        del snapshot["display_rights"], snapshot["performance_snapshot"]["fee_basis"]
+    harness.repository.atomic(edit)
+
+
+def test_uc02_a_e01_g04_revision_stored_before_the_rule_cannot_move_forward(harness: CatalogHarness):
+    current = harness.ingest(_snapshot("model-a", source_version=1)).json()
+    _forget_evidence(harness, current["id"])
+    before = harness.repository.snapshot()
+    seen = harness.get_staff(current["id"]).json()
+    assert "product_verified" not in seen["allowed_actions"] and "request_changes" in seen["allowed_actions"]
+    refused = harness.review(current["id"], 1, PRODUCT, "product_verified")
+    assert (refused.status_code, refused.json()["code"]) == (409, "catalog_source_evidence_incomplete")
+    assert "display_rights, performance_fee_basis" in refused.json()["detail"]
+    assert harness.repository.snapshot() == before
+    # Returning it stays possible, so the case is not stuck.
+    assert harness.review(current["id"], 1, PRODUCT, "request_changes").status_code == 200
+
+
+def test_uc02_a_e01_unsupported_performance_of_an_older_listing_is_withheld_from_members(harness: CatalogHarness):
+    listed = harness.approve_through_http(harness.ingest(_snapshot("model-a", source_version=1)).json())
+    _forget_evidence(harness, listed["id"])
     item, = harness.list_public().json()["items"]
     assert (item["performance_verified"], item["performance_return_bps"]) == (False, None)
 
