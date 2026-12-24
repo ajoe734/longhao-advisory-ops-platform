@@ -1260,5 +1260,3 @@ def test_d_e02_the_merged_contract_stays_visible_on_the_surviving_customer():
     rows = {row["source"]: row for row in desk.read("internal-auditor", f"/customers/{surviving}/360")["sources"]}
     assert (rows["contracts"]["source_status"], rows["contracts"]["items"]) == ("degraded", None)
     desk.world.modules["M02"] = binding
-
-

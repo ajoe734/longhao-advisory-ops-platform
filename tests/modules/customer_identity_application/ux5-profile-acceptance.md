@@ -61,6 +61,33 @@
 - **資料表**：[registration-review.sql](../../../database/proposals/ux-v5/profile/registration-review.sql) 新增四張表與欄位，只提案、未編 migration 號。結論、重新檢核與衝突只能追加。
 - **M02 承接條件**：合成環境的投影會把 M01 的 `refresh_required` 帶入 M02，因此公司承接被擋。已簽約的申辦不受影響。
 
+## 驗證
+
+測試版本 `1a448f0af4bddbeb32f112d428f0711e09ee6423`，已含 `origin/dev@f4c04e1e`。其後只修改本文與一個測試檔的檔尾空行。候選完整 SHA 以 PR head 與 handoff 為準。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+python -m pytest -q -p no:cacheprovider tests/modules/customer_identity_application
+python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py
+node --test apps/admin/tests/profile-review.test.mjs
+```
+
+| 範圍 | 通過 | 失敗 | 略過 | 預期失敗 |
+| --- | ---: | ---: | ---: | ---: |
+| M01 模組全套，含 PostgreSQL 14 案 | 250 | 0 | 0 | 0 |
+| `qa` 全套，含本卡新增 4 案 | 307 | 0 | 0 | 0 |
+| Node：M01 與 `apps/admin/tests` 的 DOM 案例，含本卡新增 10 案 | 233 | 0 | 1 | 0 |
+| `tests/e2e/ux5_uat`，含 S00.2 離線比對 | 1181 | 1 | 0 | 0 |
+| `tests/e2e/ux4_uat` | 42 | 0 | 0 | 0 |
+| `tests/diagnostics` | 122 | 0 | 0 | 0 |
+| matching、kyc、contracts、service_cases、recovery、crm、aml、subscription、member_portfolio、delivery、shell | 2215 | 0 | 30 | 51 |
+| compliance | 114 | 1 | 7 | 0 |
+
+- **`ux5_uat` 的 1 個失敗**：該案另開的程序使用系統 `python3`，本機沒有安裝 pytest。由同版 CI 執行。
+- **compliance 的 1 個失敗**：`test_two_processes_on_one_case_have_a_single_winner` 等不到兩個互鎖的 PostgreSQL 連線。未含本卡變更的 `origin/dev@6ab5e3f1` 在本機同樣失敗。
+- 略過的是須在 hosted 環境執行的 PostgreSQL 或 Chrome 案例；預期失敗屬其他任務的既有缺口。
+- `npm run build`、契約、文件、SQL 與公開倉庫檢查都通過。
+
 ## 採用的假設
 
 以下規格未定，採較保守的做法，請審查：
