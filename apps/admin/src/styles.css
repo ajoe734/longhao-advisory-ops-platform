@@ -169,6 +169,10 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: va
 .work-layout { grid-template-columns: minmax(0, 360px) minmax(0, 1fr); }
 .work-detail { position: sticky; top: var(--space-4); grid-template-columns: minmax(0, 1fr) 280px; }
 .work-detail .panel { margin: 0; min-width: 0; }
+/* JSX drops the line breaks between these controls, so the second would cover the first one's 4px focus ring.
+   The ids are the 責任指派 section and its notice, which can also sit above the list. */
+.work-detail label + button,
+:is([id^="assignment-panel:"], [id^="assignment-notice:"]) > button + button { margin-left: var(--space-2); }
 .work-drawer { display: none; }
 .work-actions { grid-column: 1 / -1; text-align: right; }
 .work-actions button { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }

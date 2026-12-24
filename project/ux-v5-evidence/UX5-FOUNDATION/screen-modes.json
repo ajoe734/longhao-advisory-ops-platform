@@ -1,15 +1,15 @@
 {
- "code_sha": "ea499d7437c11edf109f8816de3a17e2659b4567",
+ "code_sha": "9f242240df8eeb9b8d04905d643dabf1c0956235",
  "design_source": "project/reviews/2026-12-15-ux5/screen-acceptance.json",
  "screens": [
   {
    "screen_id": "S00.1",
    "name": "我的工作：角色工作清單",
    "owner_task_id": "UX5-FOUNDATION",
-   "status": "partial",
+   "status": "implemented",
    "route": "/work",
    "ui_id": null,
-   "mode": "整頁模式。/work 直接顯示工作清單；選取一列後，右側顯示該工作的資料與本案上下文，窄版改用「查看本案上下文」收合區。",
+   "mode": "整頁模式。/work 直接顯示工作清單；選取一列後，右側顯示該工作的資料、「責任指派」區塊與本案上下文，窄版改用「查看本案上下文」收合區。",
    "entry": "登入後預設頁，或點左側導覽「我的工作」。不限角色，清單內容由後端依角色提供。",
    "mode_anchor": {
     "file": "apps/admin/src/shell/workbench.tsx",
@@ -29,16 +29,16 @@
     },
     {
      "design": "接手",
-     "control": null,
-     "file": null
+     "control": "接手",
+     "file": "apps/admin/src/shell/assignment.tsx"
     },
     {
      "design": "轉派",
-     "control": null,
-     "file": null
+     "control": "轉派",
+     "file": "apps/admin/src/shell/assignment.tsx"
     }
    ],
-   "gap": "/work 沒有接手、轉派控制項。他人承辦時只顯示「被他人接手」文字，主按鈕改為「查看權責狀態」。CRM 待辦與公司 Pool 的「認領」、人員頁的「改派」都在各自頁面，不在本模式。開啟、篩選、排序、返回保留、等待外部、結果未知與載入失敗保留舊值已有。",
+   "gap": "三個設計動作都有控制項。接手與轉派在右側「責任指派」區塊，先重讀原件，再依原領域的權限與合資格名單顯示按鈕。沒有這類命令的來源（一般業務待辦、對帳差異、AML 案件、交付回執、註冊收件）不顯示按鈕，改顯示原因；一般客服案件、研究覆核與公司名單只能接手，投訴案件只能轉派，見 assignment.md。他人承辦時顯示「被他人接手」，主按鈕改為「查看權責狀態」。",
    "states": {
     "loading": {
      "applicable": true,
@@ -440,7 +440,7 @@
    "status": "partial",
    "route": "/catalog",
    "ui_id": "UX4-02",
-   "mode": "型錄頁的確認區塊。在模型列按任一審查動作後，清單上方出現確認面板，可查詢服務影響，確認後再以瀏覽器視窗輸入原因代碼。",
+   "mode": "型錄頁的確認區塊。在模型列按任一審查動作後，清單上方出現確認面板，可查詢服務影響，確認後再以瀏覽器視窗輸入原因代碼。暫停中的模型列另有「查看恢復條件」，會開啟「恢復訂閱條件與確認」面板。",
    "entry": "左側「投資組合與訂閱」→ 模型列的審查按鈕。最終核准限 compliance_reviewer 且狀態為待法遵核准；退回限四種型錄角色；暫停限 product_operator 與兩種法遵角色。",
    "mode_anchor": {
     "file": "apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx",
@@ -469,7 +469,7 @@
      "file": "apps/admin/src/features/catalog/PortfolioSourceDetails.tsx"
     }
    ],
-   "gap": "暫停只有整個型錄上架一種，不能分別決定新訂閱與既有服務，也不能設定生效時間或建立通知子工作。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。即使接通，預覽也只列既有服務與待簽申辦，沒有待發建議；未查詢影響也能直接確認。確認面板沒有變更前後對照，須另用「來源版本比較」。原因只收代碼，沒有逐項退修。沒有目錄外部同步狀態。",
+   "gap": "暫停只有整個型錄上架一種，不能分別決定新訂閱與既有服務，也不能設定生效時間或建立通知子工作。「查詢服務影響」目前必定失敗：後端要求 catalog:service_impact:read，正式組裝的身分解析沒有供應任何 scope，四種型錄角色都會得到 403。即使接通，預覽也只列既有服務與待簽申辦，沒有待發建議；未查詢影響也能直接確認。確認面板沒有變更前後對照，須另用「來源版本比較」。原因只收代碼，沒有逐項退修。沒有目錄外部同步狀態。恢復訂閱已接上條件查詢、確認與結果未知時的原鍵重送（features/catalog/CatalogResumePanel.tsx），但同樣缺 catalog:service_impact:read，正式組裝目前會得到 403，暫停後仍無法完成恢復。",
    "states": {
     "loading": {
      "applicable": true,
@@ -524,7 +524,7 @@
    "status": "partial",
    "route": "/suitability/assessments/:id",
    "ui_id": "UI-08",
-   "mode": "適合度評估頁下方的「投資屬性與模型組合匹配」區塊，只有 suitability_reviewer 會看到。輸入客戶 ID 查詢後，顯示匹配結論、模型比較表與歷次評估。",
+   "mode": "適合度評估頁下方的「投資屬性與模型組合匹配」區塊，只有 suitability_reviewer 會看到。輸入客戶 ID 查詢後，顯示匹配結論、重評對契約的影響、模型比較表與歷次評估。",
    "entry": "目前沒有導覽入口。suitability_reviewer 看不到「客戶與申辦」，須直接開 #/suitability/assessments/<ID>，或直接開 #/applications/<申辦ID> 再按「查看評估」。進頁後還要手動輸入客戶 ID。",
    "mode_anchor": {
     "file": "apps/admin/src/features/matching/MatchingScreen.tsx",
@@ -553,7 +553,7 @@
      "file": null
     }
    ],
-   "gap": "沒有「查看可申辦服務」，合資格結果不能接到申辦。導覽沒有入口，匹配區塊也不會帶入該評估的客戶。未顯示風險承受、投資期限、流動需求、偏好排序，以及目前有效服務與受影響申辦。比較表列市場／風險、狀態與固定方案，逐條原因要開 S03.2 抽屜才看得到。",
+   "gap": "沒有「查看可申辦服務」，合資格結果不能接到申辦。導覽沒有入口，匹配區塊也不會帶入該評估的客戶。未顯示風險承受、投資期限、流動需求、偏好排序，也沒有目前有效服務清單。受影響契約、不受影響服務與升級申辦可在「重評對契約與既有服務的影響」查詢，但限制見 S03.2。比較表列市場／風險、狀態與固定方案，逐條原因要開 S03.2 抽屜才看得到。",
    "states": {
     "loading": {
      "applicable": true,
@@ -608,7 +608,7 @@
    "status": "partial",
    "route": "/suitability/assessments/:id",
    "ui_id": "UI-08",
-   "mode": "S03.1 區塊上的側邊抽屜。已有評估時才有開啟按鈕；需釐清時按鈕為「檢視需釐清事項」，歷史、過期或其他結果為「檢視評估依據」且多為唯讀。",
+   "mode": "S03.1 區塊上的側邊抽屜。已有評估時才有開啟按鈕；需釐清時按鈕為「檢視需釐清事項」，歷史、過期或其他結果為「檢視評估依據」且多為唯讀。抽屜按鈕下方另有「重評對契約與既有服務的影響」區塊，有兩次以上評估時可按「查詢受影響契約」。",
    "entry": "先依 S03.1 查到客戶匹配結果，再按「檢視需釐清事項」。限 suitability_reviewer，同樣沒有導覽入口。",
    "mode_anchor": {
     "file": "apps/admin/src/features/matching/ClarificationDrawer.tsx",
@@ -637,7 +637,7 @@
      "file": null
     }
    ],
-   "gap": "三個設計動作都沒有。抽屜只列規則、版本與逐項評估依據，頁尾沿用「重新評估」與「請求釐清」；前者不記錄釐清依據與結論，後者只登記旗標。不能填釐清內容、判斷結論、對客說明或既有服務處理。更正案、專業結論與契約影響固定顯示「尚未取得」，也沒有接到 S01.2 更正。",
+   "gap": "三個設計動作都沒有。抽屜只列規則、版本與逐項評估依據，頁尾沿用「重新評估」與「請求釐清」；前者不記錄釐清依據與結論，後者只登記旗標。不能填釐清內容、判斷結論、對客說明或既有服務處理。抽屜內的更正案、專業結論與契約影響固定顯示「尚未取得」，也沒有接到 S01.2 更正。抽屜外的契約影響區塊只供查詢，不能逐項決定處理方式；後端組裝沒有提供契約關聯來源，目前只會顯示「契約影響未知」與模型條件變動。",
    "states": {
     "loading": {
      "applicable": false,
@@ -2548,6 +2548,11 @@
      "ui_id": "UI-23",
      "route": "/ownership/transfers",
      "note": "選取客戶後顯示維護責任時間軸，對應歷史維護人欄位；沒有服務涵蓋期間。工作區導覽無入口，業務角色只能直接輸入網址。"
+    },
+    {
+     "ui_id": null,
+     "route": "/work",
+     "note": "業務本人可在公司名單待辦按「接手」直接認領，並填首次聯絡期限；版本衝突時會顯示目前承辦人。"
     }
    ],
    "actions": [
@@ -2649,7 +2654,7 @@
      "file": null
     }
    ],
-   "gap": "找過 SCREENS 全部容器及 pricing、subscriptions、crm、catalog 功能目錄，沒有服務方案版本與容量的維護畫面。/applications 的「固定服務方案」只供選購，不能修訂、送核或停新承接。/catalog 管的是投資組合上架，不是服務方案。導覽 frames 標籤不算實作。",
+   "gap": "來源位置：screens/index.ts 的 SCREENS 與 registry.json。全部容器及 pricing、subscriptions、crm、catalog 功能目錄都沒有服務方案版本與容量的維護畫面。後端已有版本、核准、暫停與容量規則及儲存（apps/api/src/modules/pricing/plans.py、apps/api/src/modules/pricing/plan_repository.py），但沒有 HTTP 路由，不算畫面。/applications 的「固定服務方案」只供選購，不能修訂、送核或停新承接。/catalog 管的是投資組合上架，不是服務方案。導覽 frames 標籤不算實作。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2726,7 +2731,7 @@
      "file": null
     }
    ],
-   "gap": "features/pricing/ValueAssessmentPanel.tsx、FixedQuoteWorkbench.tsx 與 assessmentHost.ts 都存在，但沒有任何可達檔案引用，也未列入 SCREENS。後端評估查詢 API 不算畫面。機會詳情的「記錄此固定方案推薦」只記既定方案，不能比較原價與新價情境，也不能建立報價。",
+   "gap": "來源位置：features/pricing/ValueAssessmentPanel.tsx、features/pricing/FixedQuoteWorkbench.tsx 與 features/pricing/assessmentHost.ts 都存在，但沒有任何可達檔案引用，也未列入 screens/index.ts 的 SCREENS。後端評估查詢 API 不算畫面。機會詳情的「記錄此固定方案推薦」只記既定方案，不能比較原價與新價情境，也不能建立報價。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2808,7 +2813,7 @@
      "file": null
     }
    ],
-   "gap": "features/pricing/FixedQuoteWorkbench.tsx 有核准、退回與回執介面，但未從 main.tsx 掛載，也不在 SCREENS。/applications/:id 有既有申辦的進度與公司承接決定（接受、拒絕、要求補件），決定的對象是已簽申辦，不是報價，也沒有報價版本、核准或送交 LegendFlow。機會詳情的「申辦查核」只列承接、收款與開通，沒有報價決定。",
+   "gap": "來源位置：features/pricing/FixedQuoteWorkbench.tsx 有核准、退回與回執介面，但未從 main.tsx 掛載，也不在 screens/index.ts 的 SCREENS。/applications/:id 有既有申辦的進度與公司承接決定（接受、拒絕、要求補件），決定的對象是已簽申辦，不是報價，也沒有報價版本、核准或送交 LegendFlow。機會詳情的「申辦查核」只列承接、收款與開通，沒有報價決定。",
    "states": {
     "loading": {
      "applicable": true,
@@ -2874,7 +2879,13 @@
     "file": "apps/admin/src/shell/workbench.tsx",
     "text": "服務與客服"
    },
-   "other_routes": [],
+   "other_routes": [
+    {
+     "ui_id": null,
+     "route": "/work",
+     "note": "專責案件交接至對應佇列後，客服主管可在案件待辦按「轉派」指定合資格承辦人；投資專責案件本人合資格時也可「接手」。"
+    }
+   ],
    "actions": [
     {
      "design": "安排服務",
@@ -2963,7 +2974,13 @@
     "file": "apps/admin/src/features/service_cases/ServiceCaseQueue.tsx",
     "text": "onOpenCase(item.id)"
    },
-   "other_routes": [],
+   "other_routes": [
+    {
+     "ui_id": null,
+     "route": "/work",
+     "note": "客服主管也可在此指派承辦人，條件同 S14.1；一般案件只能由兼具客服人員職權的主管接手。"
+    }
+   ],
    "actions": [
     {
      "design": "儲存處理",
@@ -3331,7 +3348,7 @@
      "file": null
     }
    ],
-   "gap": "查過 registry.json、SCREENS 與財會工作台分頁，都沒有支出、應付、預算或資產入口。features/payables/PayableWorkbench.tsx 雖存在，但從 main.tsx 不可達，未掛載。/operations/jobs 的異常佇列只含簽章、投遞與退款，也沒有供應商出款。",
+   "gap": "來源位置：registry.json、screens/index.ts 的 SCREENS 與 screens/finance.tsx 的財會工作台分頁，都沒有支出、應付、預算或資產入口。features/payables/PayableWorkbench.tsx 雖存在，但從 main.tsx 不可達，未掛載。/operations/jobs 的異常佇列只含簽章、投遞與退款，也沒有供應商出款。",
    "states": {
     "loading": {
      "applicable": true,
@@ -3787,7 +3804,7 @@
      "file": null
     }
    ],
-   "gap": "在 apps/admin/src 搜尋拒付、chargeback、dispute 與重複收款，沒有可達的對應畫面，三個動作都沒有控制項。對帳頁可能列出 duplicate 差異，但只有通用覆核，不分辨正常收款與多收額。退款詳情有退款調帳與原獎金調整，但屬 S16.2 的唯讀證據。兩者都不能判定處置類型、處理拒付期限或核對結清，因此不算。",
+   "gap": "來源位置：screens/finance.tsx 的對帳頁與退款詳情。在 apps/admin/src 搜尋拒付、chargeback、dispute 與重複收款，沒有可達的對應畫面，三個動作都沒有控制項。對帳頁可能列出 duplicate 差異，但只有通用覆核，不分辨正常收款與多收額。退款詳情有退款調帳與原獎金調整，但屬 S16.2 的唯讀證據。兩者都不能判定處置類型、處理拒付期限或核對結清，因此不算。",
    "states": {
     "loading": {
      "applicable": true,
@@ -4223,7 +4240,7 @@
      "file": null
     }
    ],
-   "gap": "使用登錄填使用位置／活動場次識別碼、文字證據、成本、有效機會數與轉換數，沒有 URL 快照、上線時段與實際內容。不能比對實際內容與核准版的差異。活動場次只有識別碼，缺講者資格與必要申報回執。撤回只作用於內部核准版，不能選通路，也不會逐通路撤下。頁面只提示外部撤下狀態未知，沒有查原撤回結果或剩餘曝光。",
+   "gap": "使用登錄填使用位置／活動場次識別碼、文字證據、成本、有效機會數與轉換數，沒有 URL 快照、上線時段與實際內容。不能比對實際內容與核准版的差異。活動場次只有識別碼，缺講者資格與必要申報回執。撤回只作用於內部核准版，不能選通路，也不會逐通路撤下。頁面只提示外部撤下狀態未知，沒有查原撤回結果或剩餘曝光。後端已有使用審查的查詢、逐通路止用、複查與異人結案路由（apps/api/src/modules/compliance/http.py），畫面未接線。",
    "states": {
     "loading": {
      "applicable": true,
@@ -4531,7 +4548,7 @@
    "route": "/admin/access",
    "ui_id": "UI-33",
    "mode": "區塊。選本人後把異動類型切到「個人交易申報」或「揭露利益衝突」；同頁下方「研究簽署待辦與沿革」可記錄迴避或改派。",
-   "entry": "左側「人員與權限」，有此導覽的角色（例如簽章分析師）選本人後申報。解除利益衝突限 compliance_reviewer 或 compliance_supervisor 提出，一般申報人沒有此權限；具這兩種職務者可替自己提出，但兩者的側欄都沒有「人員與權限」，只能用直接網址。研究主管沒有此導覽，須由「我的工作」的「研究簽署迴避與改派」待辦進入改派。核決需 compliance_supervisor，且不得為提出人或本人，同樣只能用直接網址。",
+   "entry": "左側「人員與權限」，有此導覽的角色（例如簽章分析師）選本人後申報。解除利益衝突限 compliance_reviewer 或 compliance_supervisor 提出，一般申報人沒有此權限；具這兩種職務者可替自己提出，但兩者的側欄都沒有「人員與權限」，只能用直接網址。研究主管沒有此導覽，須由「我的工作」的「研究簽署迴避與改派」待辦進入改派，或在該待辦直接按「轉派」。核決需 compliance_supervisor，且不得為提出人或本人，同樣只能用直接網址。",
    "mode_anchor": {
     "file": "apps/admin/src/features/people/PeopleWorkbench.tsx",
     "symbol": "ChangeFields",
@@ -4541,7 +4558,13 @@
     "file": "apps/admin/src/shell/workbench.tsx",
     "text": "人員與權限"
    },
-   "other_routes": [],
+   "other_routes": [
+    {
+     "ui_id": null,
+     "route": "/work",
+     "note": "研究主管可在「研究簽署迴避與改派」待辦按「轉派」，直接改派待簽報告，須填理由與證據。"
+    }
+   ],
    "actions": [
     {
      "design": "送審申報",
@@ -4787,8 +4810,8 @@
    "status": "partial",
    "route": "/audit/evidence",
    "ui_id": "UI-32",
-   "mode": "分頁「稽核計畫與改善」。責任人在「我的缺失改善」區塊提交證據；內稽在計畫詳情「缺失與改善」展開該筆複查，並在同頁留存董事會報告。",
-   "entry": "左側「內部稽核」。control_remediation_owner 進頁即為此分頁；internal_auditor 須按「稽核計畫與改善」再選計畫。複查限指定複查員，報告限主辦。",
+   "mode": "分頁「稽核計畫與改善」。責任人在「我的缺失改善」區塊提交證據；內稽在計畫詳情「缺失與改善」展開該筆複查，並在同頁留存董事會報告。兩處展開缺失後都可按「查詢展延紀錄」：責任人送出展延申請，獨立複查員核准或退回。",
+   "entry": "左側「內部稽核」。control_remediation_owner 進頁即為此分頁；internal_auditor 須按「稽核計畫與改善」再選計畫。複查與展延核定限指定複查員，報告限主辦。",
    "mode_anchor": {
     "file": "apps/admin/src/features/audit/Workbench.tsx",
     "symbol": "AuditSession",
@@ -4821,7 +4844,7 @@
      "file": "apps/admin/src/features/audit/Plan.tsx"
     }
    ],
-   "gap": "四個動作都有控制項，但報告只留存在系統，沒有正式提交、收件或申報回執。缺根因、控制期間、複查方法與樣本、殘餘風險欄位。沒有展延核定，也不能從已結案缺失開關聯再發案。各筆會標示到期與處理狀態，但清單未依到期、待複查、再發、已結案分類。責任單位只有財會與客服。",
+   "gap": "四個動作都有控制項，但報告只留存在系統，沒有正式提交、收件或申報回執。缺根因、控制期間、複查方法與樣本欄位，殘餘風險只在展延申請填寫。展延的上限與核決規則仍待核定。不能從已結案缺失開關聯再發案。各筆會標示到期與處理狀態，但清單未依到期、待複查、再發、已結案分類。責任單位只有財會與客服。",
    "states": {
     "loading": {
      "applicable": true,
