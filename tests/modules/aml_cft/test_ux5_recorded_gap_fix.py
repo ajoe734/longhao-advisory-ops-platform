@@ -82,6 +82,7 @@ def test_stale_clear_never_overrides_newer_screening_error_and_retry_approves(sc
     assert check_status(s, "sales", application) == "pending"
 
     before = state_of(s)
+    screening_a_before = before.screenings[(tenant, screening_a)]
     screening_b_before = before.screenings[(tenant, screening_b)]
     assert screening_b_before.state == "error" and screening_b_before.manual_required is True
     history_before = clearances(s, application)
@@ -101,7 +102,9 @@ def test_stale_clear_never_overrides_newer_screening_error_and_retry_approves(sc
 
     after_stale = state_of(s)
     stored_a = after_stale.screenings[(tenant, screening_a)]
-    assert (stored_a.state, stored_a.version, stored_a.expires_at, stored_a.manual_required) == ("clear", 2, None, False)
+    assert (stored_a.state, stored_a.version, stored_a.expires_at, stored_a.manual_required) == (
+        "clear", screening_a_before.version + 1, None, False,
+    )
     assert stored_a.result_asset_id == asset_a.asset_id
     assert after_stale.screenings[(tenant, screening_b)] == screening_b_before
     assert clearances(s, application) == history_before
@@ -109,7 +112,7 @@ def test_stale_clear_never_overrides_newer_screening_error_and_retry_approves(sc
     new_audits = after_stale.audit_events[audits_before:]
     assert len(new_audits) == 1
     assert (new_audits[0].action, new_audits[0].aggregate_id, new_audits[0].aggregate_version, new_audits[0].result) == (
-        "m04.receive_aml_screening", screening_a, 2, "succeeded",
+        "m04.receive_aml_screening", screening_a, stored_a.version, "succeeded",
     )
 
     # Control: a fresh screening C issued after the failure clears normally.
@@ -307,7 +310,7 @@ def test_negative_paths_unauthorized_stale_version_and_idempotent_replay(scenari
 
     dup_status, _dup_asset = report(s, screening_a, "clear", list_version="list-v17")
     assert dup_status == "duplicate"
-    assert state_of(s).screenings[(tenant, screening_a)].version == 2
+    assert state_of(s).screenings[(tenant, screening_a)].version == after_cb1.screenings[(tenant, screening_a)].version
     assert len(state_of(s).clearances) == len(after_cb1.clearances)
     assert len(state_of(s).outbox) == len(after_cb1.outbox)
 
