@@ -1,4 +1,4 @@
-import { type ReactNode, useContext, useId, useRef, useState } from "react";
+import { type ReactNode, useContext, useEffect, useId, useRef, useState } from "react";
 import { Drafts, useDraft } from "../../shell/drafts";
 import { confirmImpact, StatePanel } from "../../shell/states";
 import type { M01Api } from "./api";
@@ -7,7 +7,7 @@ import type { Application, LegendFlowRegistration, ReviewWorkspace, SyncInvestig
 import { type Attempt, useCommand } from "./useCommand";
 import { failedState, isAllowed, localTime } from "./viewState";
 
-type Opinion = { fields: string[]; reason: string; conclusion?: "accepted" | "not_accepted" };
+type Opinion = { fields: string[]; reason: string };
 
 function draftKey(row: LegendFlowRegistration, version = row.version) {
   return JSON.stringify(["review", row.tenant_id, row.customer_id, row.id, version]);
@@ -29,9 +29,12 @@ function AttemptState({ attempt, title, query }: { attempt: Attempt; title: stri
 }
 
 /** S01.1. The original answers are only read when a reviewer starts, and that read has its own audit. */
-export function RegistrationReviewPanel({ api, receipt, onChanged, onQuestion }: {
+export function RegistrationReviewPanel({ api, receipt, started, onStart, onChanged, onQuestion }: {
   api: M01Api;
   receipt: LegendFlowRegistration;
+  /** The page keeps this, because every reload of the receipt mounts the panel again. */
+  started: boolean;
+  onStart: () => void;
   onChanged: () => void;
   onQuestion: (fields: string[], reason: string) => void;
 }) {
@@ -46,9 +49,10 @@ export function RegistrationReviewPanel({ api, receipt, onChanged, onQuestion }:
     );
   };
   const title = useId();
-  const reload = () => { load(); onChanged(); };
-  if (!state) return <p className="work-actions">
-    <button type="button" onClick={load}>開始核對</button>
+  const resume = useRef(started);
+  useEffect(() => { if (resume.current) load(); }, []);
+  if (!state) return resume.current ? null : <p className="work-actions">
+    <button type="button" onClick={() => { onStart(); load(); }}>開始核對</button>
   </p>;
   return <section className="m01-review" aria-labelledby={title}>
     <h3 id={title}>核對工作區</h3>
@@ -56,8 +60,8 @@ export function RegistrationReviewPanel({ api, receipt, onChanged, onQuestion }:
     {state.kind === "denied" && <StatePanel kind="denied" title="無權限核對此收件，請洽契約營運" reference={state.correlationId ?? "契約營運"} />}
     {state.kind === "error" && <StatePanel kind="failed" title="核對資料載入失敗" reference={state.problem.correlation_id} retry={load} />}
     {state.kind === "ready" && (state.value.version === receipt.version
-      ? <Workspace key={draftKey(receipt)} api={api} receipt={receipt} work={state.value} reload={reload} onQuestion={onQuestion} />
-      : <StatePanel kind="failed" title="網站已有新版，本次結果尚未送出" reference="stale_version" retry={reload} />)}
+      ? <Workspace key={draftKey(receipt)} api={api} receipt={receipt} work={state.value} reload={onChanged} onQuestion={onQuestion} />
+      : <StatePanel kind="failed" title="網站已有新版，本次結果尚未送出" reference="stale_version" retry={onChanged} />)}
   </section>;
 }
 
@@ -69,10 +73,10 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
   const key = draftKey(receipt);
   const [edit, setEdit] = useDraft(key + ":edit");
   const draft = edit || drafts?.get(key);
-  const { fields, reason, conclusion } = opinion(draft);
+  const { fields, reason } = opinion(draft);
   const save = (next: Partial<Opinion>) => {
     drafts?.delete(key);
-    setEdit(JSON.stringify({ fields, reason, conclusion, ...next }));
+    setEdit(JSON.stringify({ fields, reason, ...next }));
   };
   // A reload unmounts this form. Move the opinion to the stored draft first, so
   // it survives without a question and stays tied to the version it was written on.
@@ -88,7 +92,7 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
   const review = useCommand("complete_registration_review", () => done.current ? reread() : reload());
   const transfer = useCommand("request_registration_sync_investigation", reload);
   const [attempted, setAttempted] = useState(false);
-  const conclusionId = useId();
+  const fieldsId = useId();
   const reasonId = useId();
   const etag = `"${work.version}"`;
   const decides = isAllowed(work.allowed_actions, "complete_registration_review");
@@ -96,17 +100,17 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
   const investigates = isAllowed(work.allowed_actions, "request_registration_sync_investigation");
   const waiting = work.corrections.filter(row => !row.resolution);
   const accepts = decides && work.blockers.length === 0;
-  const returned = conclusion === "not_accepted";
-  const issue = !conclusion ? { id: conclusionId, message: "請選擇核對結論。" }
-    : returned && !fields.length ? { id: conclusionId, message: "不接受時請在原始答案或附件勾選至少一個項目。" }
-    : returned && !reason.trim() ? { id: reasonId, message: "不接受時請填寫理由。" } : null;
+  const issue = !fields.length ? "不接受時請在原始答案或附件勾選至少一個項目。"
+    : !reason.trim() ? "不接受時請填寫理由。" : null;
   const earlier = work.versions.filter(row => row.version < work.version).map(row => row.version).reverse()
     .find(version => drafts?.has(draftKey(receipt, version)));
   const old = earlier === undefined ? null : opinion(drafts?.get(draftKey(receipt, earlier)));
 
-  const finish = () => {
-    setAttempted(true);
-    if (issue || !conclusion || !confirmImpact({
+  const conclude = (conclusion: "accepted" | "not_accepted") => {
+    const returned = conclusion === "not_accepted";
+    setAttempted(returned);
+    if (returned && issue) return document.getElementById(fields.length ? reasonId : fieldsId)?.focus();
+    if (!confirmImpact({
       subject: `客戶 ${work.customer_id}・收件 ${work.registration_id}`, version: work.version, amount: "不適用",
       effective: "送出後立即生效",
       consequence: returned ? `本版不接受 ${fields.join("、")}。原始資料不變，更正要求仍須另外送出。`
@@ -135,21 +139,20 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
         <Answers work={work} fields={fields} toggle={decides || corrects ? toggle : undefined} />
         <Files work={work} fields={fields} toggle={decides || corrects ? toggle : undefined} />
         {work.conflicts.length > 0 && <Conflicts work={work} />}
-        {decides && <fieldset className="m01-opinion"><legend>審查結果與理由（可編輯判斷）</legend>
+        {decides && <fieldset id={fieldsId} tabIndex={-1} className="m01-opinion"><legend>審查意見與理由（可編輯判斷）</legend>
           {old && <p>第 {earlier} 版未送出的意見（僅供參考）　{old.fields.join("、")}　{old.reason}</p>}
-          <label><input id={conclusionId} type="radio" name="conclusion" checked={conclusion === "accepted"} disabled={!accepts}
-            onChange={() => save({ conclusion: "accepted" })} />本版可用，完成核對</label>
-          <label><input type="radio" name="conclusion" checked={returned} onChange={() => save({ conclusion: "not_accepted" })} />
-            本版不接受，已勾選 {fields.length} 項</label>
-          <label>理由<input id={reasonId} name="review_reason" maxLength={80} value={reason}
-            aria-describedby={attempted && issue ? conclusionId + "-error" : undefined}
+          <p>已勾選疑點 {fields.length ? fields.join("、") : "無"}。自動檢核結果不代表人工結論。</p>
+          <label>理由（不接受時必填）<input id={reasonId} name="review_reason" maxLength={80} value={reason}
+            aria-describedby={attempted && issue ? fieldsId + "-error" : undefined}
             onChange={event => save({ reason: event.target.value })} /></label>
-          {attempted && issue && <p id={conclusionId + "-error"} role="alert">{issue.message}</p>}
+          {attempted && issue && <p id={fieldsId + "-error"} role="alert">{issue}</p>}
         </fieldset>}
         <AttemptState attempt={review.attempt} title="核對結論" query={reload} />
         <AttemptState attempt={transfer.attempt} title="同步調查" query={reload} />
         <Actions rows={[
-          ["完成本次核對", decides, finish, decides ? "" : blockerLabel[work.blockers[0]!] ?? "目前角色不能作核對結論"],
+          ["完成本次核對", accepts, () => conclude("accepted"), blockerLabel[work.blockers[0] ?? ""] ?? "目前角色不能作核對結論"],
+          ["記錄本版不接受", decides, () => conclude("not_accepted"), work.review_state === "checked" ? blockerLabel.review_already_recorded!
+            : "限有權審查人，且原件已到齊"],
           ["帶入更正要求", corrects && !waiting.length, () => onQuestion(fields, reason.trim()),
             waiting.length ? "已有未結要求，請在下方補充原要求" : "須先確認是內容問題，並具契約營運權限"],
           ["轉同步調查", investigates, investigate,

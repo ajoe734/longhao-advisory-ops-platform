@@ -365,6 +365,19 @@ def test_a_e01_the_conflict_is_kept_until_a_verifiable_version_arrives(desk):
     assert desk.conclude(site.rid, 2).status_code == 201
 
 
+def test_a_e01_a_reused_command_key_does_not_hide_the_conflict(desk):
+    site, key = desk.signup(), str(uuid4())
+    event = desk.event(site)
+    desk.deliver(event, key=key)
+    with effects(desk, registration_conflicts=1, rejected=1):
+        refused(desk.send(ADAPTER, INGRESS, {**event, "answer_sha256": "b" * 64}, key=key), 409, "idempotency_conflict")
+    assert desk.review(site.rid)["blockers"] == ["source_conflict_open"]
+    # A key reused for a different event is a sender error. Nothing about this receipt is in doubt.
+    other = desk.signup()
+    with effects(desk, rejected=1):
+        refused(desk.send(ADAPTER, INGRESS, desk.event(other), key=key), 409, "idempotency_conflict")
+
+
 def test_a_e02_a_request_prepared_on_the_old_version_is_void(desk):
     site = desk.signup()
     desk.deliver(desk.event(site, answer_sha256="a" * 64))

@@ -1,0 +1,62 @@
+"""In-process transport for profile-review.test.mjs. No listener or external service.
+
+The React App sends its real requests to the composed application. The named
+actions only stand in for LegendFlow, the object store and the member's website.
+"""
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/modules/customer_identity_application"))
+
+from test_ux5_profile_subflow_behavior import Desk, _asset, missing  # noqa: E402
+
+
+class Website(Desk):
+    def __init__(self):
+        super().__init__()
+        self.sites = {}
+
+    def submit(self, name, version=1, shares=None, lose_file=False, **answers):
+        """The customer submits the questionnaire. A lost file is one the local store never received."""
+        site = self.sites.get(name)
+        if site is None:
+            phone = f"+{next(self.phones)}"
+            site = self.arrive(phone=self.sites[shares].phone) if shares else self.signup(phone=phone)
+            site.phone, self.sites[name] = phone, site
+            version = 2 if shares else version
+        self.questionnaire(site, **answers)
+        changes = {}
+        if lose_file:
+            site.lost, changes = missing()
+        return {**self.deliver(self.event(site, version, **changes)), "customer": site.customer, "rid": site.rid}
+
+    def restore(self, name):
+        self.world.register_asset("合成原檔還原", asset_id=self.sites[name].lost, content="合成原檔")
+        return {}
+
+    def evidence(self, name):
+        """What the website would hand over after the customer completed the identity check."""
+        return _asset(self.client, self.sites[name].customer, "合成本人驗證", f"合成本人驗證 {name}")
+
+    def member(self):
+        member = self.onboard("member-a")
+        self.sites["member"] = site = self.signup(subject="synthetic:member-a")
+        assert site.customer == member["customer_id"]
+        return member
+
+    def application(self, name):
+        return self.apply(self.sites[name].customer).json()
+
+    def rows(self, name):
+        return len(getattr(self.repo.snapshot(), name))
+
+
+desk = Website()
+for line in sys.stdin:
+    request = json.loads(line)
+    if "act" in request:
+        print(json.dumps({"body": getattr(desk, request["act"])(*request["args"], **request["named"])}), flush=True)
+        continue
+    response = desk.client.request(request["method"], request["path"], headers=request["headers"], content=request.get("body"))
+    print(json.dumps({"status": response.status_code, "body": response.json(), "etag": response.headers.get("ETag")}), flush=True)

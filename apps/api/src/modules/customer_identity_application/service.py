@@ -953,7 +953,8 @@ class CustomerIdentityApplicationService:
         try:
             return self._run_command(context, "receive_legendflow_registration", idempotency_key, body, correlation_id, mutate)
         except ConflictError as exc:
-            if exc.code in _CONFLICTS:
+            # A sender that reuses the key with the event is stopped earlier, for the same reason.
+            if exc.code in _CONFLICTS | {"idempotency_conflict"}:
                 self._keep_conflict(context, exc.code, registration_id, event_id, body, answer_values, request_hash, now)
             raise
 
@@ -1101,13 +1102,16 @@ class CustomerIdentityApplicationService:
         """Keep what was refused, once, so the source can say which content is right."""
         def keep(state: StoreState) -> None:
             known = state.registration_events.get((context.tenant_id, event_id))
+            if code not in _CONFLICTS and (known is None or known[1] == request_hash):
+                return  # The key was reused for something else. This event itself has no conflict.
             registration = self._latest_registration(state, context.tenant_id, known[0] if known else registration_id)
             rows = state.of_registration(state.registration_conflicts, registration)
             if any((row.event_id, row.request_sha256) == (event_id, request_hash) for row in rows):
                 return
             conflict = RegistrationConflict(
                 id=new_id(), tenant_id=context.tenant_id, registration_id=registration.id, kept_version=registration.version,
-                event_id=event_id, event_version=body["event_version"], code=code, request_sha256=request_hash,
+                event_id=event_id, event_version=body["event_version"],
+                code=code if code in _CONFLICTS else "registration_event_payload_mismatch", request_sha256=request_hash,
                 answers_version=answers[0], answer_snapshot_asset_id=answers[1], answer_sha256=answers[2], created_at=now,
             )
             state.registration_conflicts[(context.tenant_id, conflict.id)] = conflict

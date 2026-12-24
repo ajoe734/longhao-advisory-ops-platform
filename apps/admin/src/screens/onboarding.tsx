@@ -64,7 +64,7 @@ export function Customer360Screen({ path, template, fetcher, identity, search }:
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher, id]);
   const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M01View<Customer360>>(
+  const [state, reload, setState] = useViewState<M01View<Customer360>>(
     () => id ? api.getCustomer360(id).then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m01Failed<Customer360>(failure)) : Promise.resolve({ kind: "empty", message: "請輸入客戶 ID。" }),
     { kind: "loading" }, [api, id],
@@ -80,9 +80,12 @@ export function Customer360Screen({ path, template, fetcher, identity, search }:
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
+  // Update the summary around a review without unmounting the review itself.
+  const refresh = () => api.getCustomer360(id).then(result => setState({ kind: "ready", value: result.value }),
+    (failure) => setState(m01Failed<Customer360>(failure)));
   // Customer360View mounts the panel only after the authorized customer GET.
   const registrationPanel = identity &&
-    <RegistrationPanel api={api} customerId={id.toLowerCase()} identity={identity} fetcher={fetcher} search={search} />;
+    <RegistrationPanel api={api} customerId={id.toLowerCase()} identity={identity} fetcher={fetcher} search={search} onReviewed={refresh} />;
   const cases = state.kind === "ready" ? state.value.identity_review?.case_ids ?? [] : [];
   const identityPanel = state.kind === "ready" && identity && cases.length > 0 &&
     <IdentityCases api={api} customer={state.value.customer} cases={cases} identity={identity} onReload={reload} />;
@@ -130,8 +133,8 @@ function useMergeCase(api: FetchM01Api, caseId: string | null, identity: Receipt
   return { error, drawer: caseId && <MergeReview state={merge} onReload={reloadMerge} onDecision={decide} onPropose={propose} /> };
 }
 
-function RegistrationPanel({ api, customerId, identity, fetcher, search }: ReceiptScope & {
-  customerId: string; search?: string;
+function RegistrationPanel({ api, customerId, identity, fetcher, search, onReviewed }: ReceiptScope & {
+  customerId: string; search?: string; onReviewed: () => Promise<void>;
 }) {
   const [manual, setManual] = useState({ id: "", attempt: 0 });
   const path = "/customers/" + encodeURIComponent(customerId);
@@ -161,13 +164,15 @@ function RegistrationPanel({ api, customerId, identity, fetcher, search }: Recei
     {!pinned && <RegistrationLookup onOpen={id => setManual(last => ({ id, attempt: last.attempt + 1 }))} />}
     {invalid ? <StatePanel kind="failed" title="收件連結缺少有效的收件編號或版本" reference="M01"
       retry={() => navigate(path + "?registrations")} /> : registrationId &&
-      <ReceiptReview key={pinned ? search : manual.attempt} api={api} identity={identity} registrationId={registrationId} expected={pinned ? Number(version) : undefined} />}
+      <ReceiptReview key={pinned ? search : manual.attempt} api={api} identity={identity} registrationId={registrationId} expected={pinned ? Number(version) : undefined}
+        onReviewed={onReviewed} />}
   </>;
 }
 
-function ReceiptReview({ api, identity, registrationId, expected }: {
-  api: FetchM01Api; identity: ReceiptScope["identity"]; registrationId: string; expected?: number;
+function ReceiptReview({ api, identity, registrationId, expected, onReviewed }: {
+  api: FetchM01Api; identity: ReceiptScope["identity"]; registrationId: string; expected?: number; onReviewed: () => Promise<void>;
 }) {
+  const [reviewing, setReviewing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mergeCaseId, setMergeCaseId] = useState<string | null>(null);
   const [registration, reloadRegistration] = useViewState<M01View<LegendFlowRegistration>>(
@@ -179,7 +184,10 @@ function ReceiptReview({ api, identity, registrationId, expected }: {
   // keep the receipt mounted so its existing version diff can retain drafts.
   const [opened, setOpened] = useState(false);
   useLayoutEffect(() => {
-    if (registration.kind === "denied") setOpened(false);
+    if (registration.kind === "denied") {
+      setOpened(false);
+      setReviewing(false);
+    }
     if (registration.kind === "ready" && registration.value.version === expected) setOpened(true);
   }, [registration, expected]);
   const merge = useMergeCase(api, mergeCaseId, identity, reloadRegistration);
@@ -199,7 +207,8 @@ function ReceiptReview({ api, identity, registrationId, expected }: {
     <ActionError error={error ?? merge.error} />
     <LegendFlowRegistrationReceipt state={registration} onReload={reloadRegistration} onRequestCorrection={requestCorrection} onOpenMerge={setMergeCaseId}
       renderReview={canReadRegistrations(identity) ? (receipt, question) => <RegistrationReviewPanel key={receipt.id} api={api} receipt={receipt}
-        onChanged={reloadRegistration} onQuestion={question} /> : undefined} />
+        started={reviewing} onStart={() => setReviewing(true)} onQuestion={question}
+        onChanged={() => { void onReviewed().then(reloadRegistration); }} /> : undefined} />
     {merge.drawer}
   </>;
 }
