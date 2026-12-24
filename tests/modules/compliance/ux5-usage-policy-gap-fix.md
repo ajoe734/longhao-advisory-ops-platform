@@ -81,7 +81,7 @@ PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH
 | 文件與公開檢查 | `scripts/validate_docs.py`、`scripts/check_public_repository.py`、`git diff --check origin/dev...HEAD` | 0 | 3 | 0 | 0 |
 | **`tests/modules/compliance` 合計** | 12 檔（Segment A–F 及新增回歸） | 1（見待補範圍） | **118** | **2** | **7** |
 
-補充：`tests/modules/compliance/test_ux5_usage_policy_gap_fix.py` 先前曾匯入 `test_ux5_postgres_recovery.lookup`，導致 `test_ci_integration.py -k covers_all_storage` 失敗（`unregistered=['tests/modules/compliance/test_ux5_usage_policy_gap_fix.py']`）；改用本地 `_lookup` helper 後已轉為通過（1 passed, 45 deselected）。`scripts/validate_docs.py`（14 modules / 240 API operations traced / 224 acceptance cases / 182 trace rows）與 `scripts/check_public_repository.py`（2297 files）皆通過，且四支變更檔已無 `/home/` 本機絕對路徑。
+補充：`tests/modules/compliance/test_ux5_usage_policy_gap_fix.py` 先前曾匯入 `test_ux5_postgres_recovery.lookup`，導致 `test_ci_integration.py -k covers_all_storage` 失敗（`unregistered=['tests/modules/compliance/test_ux5_usage_policy_gap_fix.py']`）；改用本地 `_lookup` helper 後已轉為通過（1 passed, 45 deselected）。`scripts/validate_docs.py`（14 modules / 240 API operations traced / 224 acceptance cases / 182 trace rows）與 `scripts/check_public_repository.py`（2297 files）皆通過，且四支變更檔已無本機絕對路徑。
 
 ### 既有略過項目（7 項，皆為 hosted 多連線 PostgreSQL 案例，本機未驗）
 
