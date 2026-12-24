@@ -115,6 +115,8 @@ jobs:
             echo "collect: ${{ steps.collect.outcome }}"
             cat "$RUNNER_TEMP/f20/evidence/failure.txt" "$RUNNER_TEMP/inspect.txt" 2>/dev/null || true
           } | tee "$RUNNER_TEMP/f20/failure.txt" >> "$GITHUB_STEP_SUMMARY"
+          # The collector discards npm output. npm keeps its own debug logs.
+          cp -r "$LOCALAPPDATA/npm-cache/_logs" "$RUNNER_TEMP/f20/npm-logs" || true
 
       - name: Upload the original evidence
         if: always()
