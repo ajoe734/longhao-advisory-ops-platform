@@ -476,6 +476,7 @@ jobs:
               "tests/modules/publication/test_ux5_postgres_recovery.py",
               "tests/modules/publication/test_ux5_publication_host.py",
               "tests/modules/publication/test_ux5_publication_postgres_store.py",
+              "tests/modules/recovery/test_ux5_ops_subflow_behavior.py",
               "tests/modules/report_signature/test_ux5_postgres_recovery.py",
               "tests/modules/service_cases/test_ux5_persistence_recovery.py",
           ]
