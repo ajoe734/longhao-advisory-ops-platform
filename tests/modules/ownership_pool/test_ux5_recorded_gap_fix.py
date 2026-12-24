@@ -58,10 +58,9 @@ def owners(desk, customer):
     return [row.owner_actor_id for row in ownership(desk, customer)[0] if row.valid_until is None]
 
 
-def attempts(desk, entry):
-    """Audited results of the claim command."""
-    return [(row.result, row.reason_code) for row in desk.state("M11").audit_events
-            if row.action == "m11.claim_pool_customer" and row.aggregate_id in (None, entry["id"])]
+def attempts(desk):
+    """Every audited result of the claim command, in order."""
+    return [(row.result, row.reason_code) for row in desk.state("M11").audit_events if row.action == "m11.claim_pool_customer"]
 
 
 def listed(desk, customer, entry):
@@ -75,7 +74,7 @@ def test_a_resumed_service_refuses_the_outdated_claim(desk):
     desk.refused("sales-2", path, desk.pool_claim("sales-2"), etag, *UNAVAILABLE)
 
     assert ownership(desk, customer) == kept and owners(desk, customer) == [None]
-    assert attempts(desk, entry) == [("rejected", "pool_entry_not_available")]
+    assert attempts(desk) == [("rejected", "pool_entry_not_available")]
     released, = desk.history(customer)
     assert (released["salesperson_id"], released["state"]) == (desk.actor("sales"), "released")
     # The list agrees with the refusal, at the version the claim was refused with.
@@ -89,7 +88,7 @@ def test_a_refused_command_can_be_resent_and_later_claims_once(desk):
     kept, key, body = desk.books(), str(uuid4()), desk.pool_claim("sales-2")
     for _ in range(2):  # A refusal keeps no receipt, so the original key is checked again.
         response = desk.send("sales-2", path, body, etag, key)
-        assert (response.status_code, response.json()["code"]) == UNAVAILABLE
+        assert (response.status_code, response.json().get("code")) == UNAVAILABLE
     desk.refused("marketing", path, body, etag, 403, "forbidden")
     desk.refused("sales", path, body, etag, 403, "claim_requires_self")
     desk.refused("sales-2", path, body, None, 428, "precondition_required")
@@ -104,7 +103,8 @@ def test_a_refused_command_can_be_resent_and_later_claims_once(desk):
     assert (first.status_code, first.headers["Idempotency-Replayed"]) == (201, "false")
     desk.refused("sales", path, desk.pool_claim("sales"), etag, 412, "stale_version")
     assert owners(desk, customer) == [desk.actor("sales-2")]
-    assert attempts(desk, entry).count(("succeeded", None)) == 1
+    refusals = ["pool_entry_not_available"] * 2 + ["forbidden", "claim_requires_self", "stale_version"]
+    assert attempts(desk) == [("rejected", code) for code in refusals] + [("succeeded", None), ("rejected", "stale_version")]
 
 
 def test_a_service_after_the_claim_changes_neither_owner_nor_receipt(desk):
@@ -124,7 +124,7 @@ def test_a_service_after_the_claim_changes_neither_owner_nor_receipt(desk):
 
 
 def test_a_supervisor_can_still_correct_the_owner_of_a_resumed_customer(desk):
-    customer, entry, path, etag = lapsed(desk)
+    customer, _entry, path, etag = lapsed(desk)
     resume(desk, customer)
     contracts = ownership(desk, customer)[1]
     company = next(row for row in ownership(desk, customer)[0] if row.valid_until is None)
@@ -137,7 +137,7 @@ def test_a_supervisor_can_still_correct_the_owner_of_a_resumed_customer(desk):
 
 
 def test_two_claims_on_an_outdated_entry_both_fail(desk):
-    customer, entry, path, etag = lapsed(desk)
+    customer, _entry, path, etag = lapsed(desk)
     resume(desk, customer)
     kept, barrier = desk.books(), Barrier(2)
 
@@ -147,8 +147,8 @@ def test_two_claims_on_an_outdated_entry_both_fail(desk):
 
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(attempt, SALES))
-    assert [(row.status_code, row.json()["code"]) for row in results] == [UNAVAILABLE] * 2
-    assert desk.books() == kept and attempts(desk, entry) == [("rejected", "pool_entry_not_available")] * 2
+    assert [(row.status_code, row.json().get("code")) for row in results] == [UNAVAILABLE] * 2
+    assert desk.books() == kept and attempts(desk) == [("rejected", "pool_entry_not_available")] * 2
 
 
 def test_an_unapproved_policy_opens_nothing_to_claim(desk):
