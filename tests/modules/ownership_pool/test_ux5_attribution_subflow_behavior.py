@@ -102,9 +102,10 @@ class Desk(Seeder):
         """A refusal leaves no business record, receipt or event behind."""
         kept = self.books()
         response = self.send(actor, path, body, etag)
-        assert (response.status_code, response.json()["code"]) == (status, code), response.text
+        problem = response.json()
+        assert (response.status_code, problem.get("code")) == (status, code), response.text
         assert self.books() == kept
-        return response.json()
+        return problem
 
     # ------------------------------------------------------------ people and policy
     def customer(self, member="member-a", name="合成客戶甲"):
@@ -317,8 +318,8 @@ def test_a_n01_one_batch_is_frozen_and_handover_changes_only_the_maintenance_own
     second = desk.assign(customer, other, first.etag, previous_assignment_id=first.body["id"],
                          handoff_evidence_asset_id=desk.asset("合成交接").asset_id)
     released, active = desk.history(customer)
-    assert (released["id"], released["state"], released["valid_until"]) == (
-        first.body["id"], "superseded", second.body["valid_from"])
+    assert (released["id"], released["salesperson_id"], released["state"], released["valid_until"]) == (
+        first.body["id"], desk.actor(seller), "superseded", second.body["valid_from"])
     assert (active["id"], active["state"], active["salesperson_id"]) == (second.body["id"], "active", desk.actor(other))
 
     case = desk.read(seller, path)
@@ -658,6 +659,7 @@ def enact(desk, clock, number, etag, **fields):
 def test_e_e01_versions_are_compared_only_when_nothing_else_changed(desk, clock, monkeypatch):
     desk.generate()
     approved = enact(desk, clock, 2, '"1"')
+    desk.generate()  # The simulated lead still belongs to version 1.
     with monkeypatch.context() as patch:
         patch.setitem(OFFERS, "online", replace(OFFERS["online"], version="offer-next", amount="9000.00"))
         desk.leads(6, clock.now, campaign="新活動")
