@@ -107,6 +107,9 @@ class _StoredVendors(VendorGovernance):
     view = _query(VendorGovernance.view)
     eligible = _query(VendorGovernance.eligible)
 
+    def _engaged(self, scope):
+        return self.bus.store.open_vendor_case(scope)
+
 
 @dataclass(frozen=True, slots=True)
 class _Access:

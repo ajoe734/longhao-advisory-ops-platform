@@ -189,6 +189,28 @@ class VendorGovernance:
         if (str(scope.vendor_id), str(scope.service_id)) != (original["vendor_id"], original["service_id"]):
             raise PlatformError(404, "VENDOR_NOT_FOUND")
 
+    def _engaged(self, scope: VendorScope) -> UUID | None:
+        """Another open case for this vendor and service. A command reads this under the store's lock."""
+        store = self.bus.store
+        cases = {event.aggregate_id for event in store.outbox(scope.tenant_id) if event.aggregate_type == AGGREGATE}
+        for uid in cases - {scope.engagement_id}:
+            state = store.aggregate(scope.tenant_id, AGGREGATE, uid).state
+            original = state["revisions"][0]["scope"]
+            if state["status"] != "exited" and (original["vendor_id"], original["service_id"]) == (
+                    str(scope.vendor_id), str(scope.service_id)):
+                return uid
+        return None
+
+    def _require_single_case(self, actor: Principal, scope: VendorScope) -> None:
+        # Vendor and service never change within a case, so only its first submission needs this.
+        uid = self._engaged(scope)
+        if uid is None:
+            return
+        detail = "同一供應商與服務已有未退出的案件，請在原案續約、變更範圍或退出。"
+        if self.access.allowed(actor, uid, "view") is True:
+            detail += f"原案號 {uid}"
+        raise PlatformError(409, "VENDOR_SERVICE_ALREADY_ENGAGED", detail)
+
     def _terms(self, scope: VendorScope) -> dict | None:
         terms = self.assessments.assessment(scope.tenant_id, scope.engagement_id, scope.digest)
         return _assessment(scope, terms)
@@ -255,6 +277,8 @@ class VendorGovernance:
             _validate_scope(scope)
             if command.payload["scope_digest"] != scope.digest:
                 raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
+            if not state["revisions"]:
+                self._require_single_case(actor, scope)
             _submit(state, scope, self._terms(scope), actor_id)
         elif action == "approve":
             if not self._current(state["revisions"][-1], scope):
@@ -289,6 +313,8 @@ class VendorGovernance:
             if action == "submit":
                 # Do not fetch a new assessment on behalf of a read-only actor.
                 self._authorize(actor, scope.engagement_id, action)
+                if not state:
+                    self._require_single_case(actor, scope)
                 _validate_submission(state["revisions"] if state else [], scope.material(), self._terms(scope))
             elif action == "approve":
                 target = state["revisions"][-1]["target"]

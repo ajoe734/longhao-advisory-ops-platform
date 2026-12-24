@@ -151,6 +151,25 @@ class PostgresRepository:
         """, key).fetchone()
         return AggregateRecord(*key, *row) if row else None
 
+    def open_vendor_case(self, scope: vendor.VendorScope) -> UUID | None:
+        session = self._current(scope.tenant_id)
+        service = str(scope.vendor_id), str(scope.service_id)
+        if session.command is not None:
+            # Two new cases share no case lock. Take this one after the receipt and
+            # case locks, so the later writer reads what the earlier one committed.
+            session.db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                               (json.dumps(["recovery", str(scope.tenant_id), "vendor_service", *service]),))
+        row = session.db.execute("""
+            SELECT aggregate_id FROM (
+                SELECT DISTINCT ON (aggregate_id) aggregate_id, state FROM recovery.governance_revision
+                WHERE tenant_id=%s AND aggregate_type=%s AND aggregate_id<>%s ORDER BY aggregate_id, version DESC
+            ) latest
+            WHERE state->>'status' <> 'exited' AND state#>>'{revisions,0,scope,vendor_id}' = %s
+              AND state#>>'{revisions,0,scope,service_id}' = %s
+            LIMIT 1
+        """, (scope.tenant_id, vendor.AGGREGATE, scope.engagement_id, *service)).fetchone()
+        return row[0] if row else None
+
     def record_denial(self, command: Command, principal: Principal, code: str) -> None:
         # A denial must survive rollback of the failed command.
         with self._connection(principal.tenant_id, write=True) as db:
