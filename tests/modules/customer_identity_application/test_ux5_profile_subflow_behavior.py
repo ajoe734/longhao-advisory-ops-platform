@@ -3,11 +3,11 @@
 Every state change is a request to the composed application. The store is only read, to count
 what each request wrote. LegendFlow, the identity provider and the object store are synthetic.
 
-A ``product_gap`` case states what the design requires and is expected to fail today. It only
-counts as that gap when ``required`` reports it. Any other error, or an unexpected pass, fails
-the suite. The gaps are explained in ux5-profile-subflow-behavior.md.
+The gaps DEV-11 recorded as expected failures are ordinary cases now, each with the refusals and
+the recovery that belong to it. The numbers G1 to G24 are explained in ux5-profile-subflow-behavior.md.
 """
 from contextlib import contextmanager
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -21,31 +21,21 @@ from longhao_platform.app import PlatformRuntime
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_seed import Seeder, _consent, onboard_customer, seed_configuration
 from longhao_platform.synthetic_world import existing_world
+from modules.customer_identity_application.domain import ActorContext
 from modules.customer_identity_application.ports import VerifiedIdentity
 from qa.test_ux_v4_profile import _asset, _create_linked_customer, _registration, auth
 
 
 ADAPTER, OPERATOR, SUPERVISOR, REVIEWER = "legendflow-adapter", "cms-operator", "cms-supervisor", "kyc-reviewer"
+ADMIN = "platform-admin"
 INGRESS = "/webhooks/legendflow/registrations"
 OPEN = {"X-Include-Open-Corrections": "true"}
 ROWS = {
     "M01": ("customers", "identities", "applications", "registrations", "correction_requests", "merge_cases",
-            "aliases", "jobs", "outbox", "idempotency"),
+            "aliases", "jobs", "outbox", "idempotency", "registration_reviews", "registration_checks",
+            "registration_conflicts", "sync_investigations"),
     "M03": ("submissions", "documents", "assessments", "outbox", "idempotency"),
 }
-
-
-class GapObserved(Exception):
-    """The product does not yet do what the design requires."""
-
-
-def product_gap(number, reason):
-    return pytest.mark.xfail(strict=True, raises=GapObserved, reason=f"{number} {reason}")
-
-
-def required(met, actual):
-    if not met:
-        raise GapObserved(actual)
 
 
 class Desk:
@@ -83,6 +73,28 @@ class Desk:
         """Every kept version of one receipt, exactly as stored."""
         rows = self.repo.snapshot().registrations
         return {version: row for (_, registration, version), row in rows.items() if registration == rid}
+
+    def review(self, rid, actor=OPERATOR):
+        return self.read(actor, f"/legendflow/registrations/{rid}/review")
+
+    def conclude(self, rid, version, conclusion="accepted", *, actor=OPERATOR, key=None, **body):
+        return self.send(actor, f"/legendflow/registrations/{rid}/reviews", {"conclusion": conclusion, **body},
+                         version=version, key=key)
+
+    def investigate(self, rid, version, *, actor=OPERATOR, key=None):
+        return self.send(actor, f"/legendflow/registrations/{rid}/sync-investigations",
+                         {"reason_code": "local_copy_missing"}, version=version, key=key)
+
+    def settle(self, investigation, outcome, *, actor=ADMIN, version=1, key=None):
+        return self.send(actor, f"/legendflow/sync-investigations/{investigation}/resolution",
+                         {"outcome": outcome, "reason_code": "synthetic_repair"}, version=version, key=key)
+
+    def questionnaire(self, site, **answers):
+        """An original in the published question format, so single questions can be read and questioned."""
+        site.answer = _asset(self.client, site.customer, "合成問卷", json.dumps({"answers": [
+            {"question_id": name, "answer_type": "text", "text_value": value} for name, value in answers.items()
+        ]}, ensure_ascii=False))
+        return site
 
     def work(self, rid, actor=OPERATOR):
         return [row for row in self.read(actor, "/work-items")["items"] if rid in row["open_path"]]
@@ -159,9 +171,9 @@ class Desk:
     def customer(self, customer):
         return self.read(OPERATOR, f"/customers/{customer}")
 
-    def correct(self, rid, version, *, actor=OPERATOR, fields=("answers_version",), reason="請回網站更正合成項目", key=None):
+    def correct(self, rid, version, *, actor=OPERATOR, fields=("answers_version",), reason="請回網站更正合成項目", key=None, **extra):
         return self.send(actor, f"/legendflow/registrations/{rid}/correction-requests",
-                         {"requested_fields": list(fields), "reason_code": reason}, version=version, key=key)
+                         {"requested_fields": list(fields), "reason_code": reason, **extra}, version=version, key=key)
 
 
 @pytest.fixture(scope="module")
@@ -236,21 +248,70 @@ def test_a_n01_one_complete_submission_becomes_one_checked_receipt(desk):
     assert linked["contracts"] == linked["portfolios"] == linked["finance"] == []
 
 
-@product_gap("G1", "沒有完成本次核對的操作")
-def test_a_n01_gap_a_reviewer_can_complete_the_required_check(desk):
-    site = desk.signup()
+def test_a_n01_a_person_concludes_on_the_version_they_read(desk):
+    site = desk.questionnaire(desk.signup(), horizon="三年", occupation="教師")
     desk.deliver(desk.event(site))
-    readers = (OPERATOR, SUPERVISOR, REVIEWER, "suitability-reviewer")
-    offered = {action for actor in readers for action in desk.receipt(site.rid, actor)["allowed_actions"]}
-    required(offered - {"request_legendflow_correction"}, offered)
+    # The list and the receipt never claim a human conclusion before there is one.
+    assert desk.sources(site.customer)["profile"][0]["state"] == "awaiting_review"
+    with effects(desk, accepted=1):
+        view = desk.review(site.rid, REVIEWER)
+    assert (view["review_state"], view["blockers"]) == ("awaiting_review", [])
+    assert "complete_registration_review" in view["allowed_actions"]
+    [sheet] = view["answers"]
+    assert [(row["question_id"], row["text_value"]) for row in sheet["items"]] == [("horizon", "三年"), ("occupation", "教師")]
+
+    for actor in (SUPERVISOR, "suitability-reviewer", ADMIN, "sales", "member-a", ADAPTER):
+        with effects(desk):
+            refused(desk.conclude(site.rid, 1, actor=actor), 403, "forbidden")
+    with effects(desk):
+        refused(desk.conclude(site.rid, 1, "not_accepted"), 422, "validation_failed")
+    with effects(desk, rejected=1):
+        refused(desk.conclude(site.rid, 9), 412, "stale_version")
+    with effects(desk, rejected=1):
+        refused(desk.conclude(site.rid, None), 428, "precondition_required")
+
+    # Accepting signs, collects and activates nothing. It adds the conclusion and no customer row.
+    key = str(uuid4())
+    with effects(desk, registration_reviews=1, **DONE):
+        done = desk.conclude(site.rid, 1, actor=REVIEWER, key=key)
+    body = done.json()
+    assert (done.status_code, body["conclusion"], body["registration_version"]) == (201, "accepted", 1), done.text
+    assert body["reviewer_id"] and body["ruleset_version"] == "m01-registration-checks-v1"
+    with effects(desk):
+        assert desk.conclude(site.rid, 1, actor=REVIEWER, key=key).json() == body
+    with effects(desk, rejected=1):
+        refused(desk.conclude(site.rid, 1), 409, "review_already_recorded")
+    linked = desk.sources(site.customer)
+    assert linked["contracts"] == linked["portfolios"] == linked["finance"] == []
 
 
-@product_gap("G2", "核對後沒有綁定收件版本的有效 Profile 結論")
-def test_a_n01_gap_the_customer_profile_cites_the_checked_version(desk):
+def test_a_n01_a_returned_version_names_the_questions_and_can_be_accepted_later(desk):
+    site = desk.questionnaire(desk.signup(), horizon="三年")
+    desk.deliver(desk.event(site))
+    with effects(desk, rejected=1):
+        refused(desk.conclude(site.rid, 1, "not_accepted", item_codes=["no_such_question"], reason_code="矛盾"),
+                422, "item_not_in_original")
+    with effects(desk, registration_reviews=1, **DONE):
+        assert desk.conclude(site.rid, 1, "not_accepted", item_codes=["horizon"], reason_code="期限與說明矛盾").status_code == 201
+    [item] = desk.work(site.rid)
+    assert "本版不接受" in item["reason"] and desk.review(site.rid)["review_state"] == "not_accepted"
+    with effects(desk, registration_reviews=1, **DONE):
+        assert desk.conclude(site.rid, 1).status_code == 201
+    assert [row["conclusion"] for row in desk.review(site.rid)["reviews"]] == ["not_accepted", "accepted"]
+
+
+def test_a_n01_the_customer_profile_cites_the_checked_version(desk):
     site = desk.signup()
     desk.deliver(desk.event(site))
-    profile = desk.sources(site.customer)["profile"]
-    required(site.rid in str(profile), profile)
+    assert desk.conclude(site.rid, 1).status_code == 201
+    [row] = desk.sources(site.customer)["profile"]
+    assert (row["kind"], row["registration_id"], row["registration_version"], row["state"], row["form_version"]) == (
+        "registration", site.rid, 1, "checked", "questionnaire-v1")
+    assert row["recorded_at"]
+    # Finished work leaves My Work, and the queue still finds it as completed.
+    assert desk.work(site.rid) == desk.work(site.rid, REVIEWER) == []
+    listed = desk.read(OPERATOR, f"/legendflow/registrations?customer_id={site.customer}&review_state=checked")
+    assert [item["id"] for item in listed["items"]] == [site.rid]
 
 
 def test_a_e01_conflicting_content_never_replaces_the_original(desk):
@@ -265,8 +326,9 @@ def test_a_e01_conflicting_content_never_replaces_the_original(desk):
         ({**event, **changed}, "registration_event_payload_mismatch"),
         ({**event, **changed, "event_id": str(uuid4())}, "registration_version_conflict"),
     ):
-        for _ in range(2):
-            with effects(desk, rejected=1):
+        for attempt in range(2):
+            # What was refused is kept once, next to the receipt it could not replace.
+            with effects(desk, rejected=1, **({} if attempt else {"registration_conflicts": 1})):
                 refused(desk.send(ADAPTER, INGRESS, conflict), 409, code)
             assert desk.repo.snapshot().audit_events[-1].reason_code == code
     assert desk.stored(site.rid) == kept and desk.receipt(site.rid) == shown
@@ -278,18 +340,29 @@ def test_a_e01_conflicting_content_never_replaces_the_original(desk):
     assert desk.stored(site.rid)[1] == kept[1]
 
 
-@product_gap("G3", "衝突內容沒有保留，也沒有待釐清工作")
-def test_a_e01_gap_the_conflict_is_kept_for_clarification(desk):
+def test_a_e01_the_conflict_is_kept_until_a_verifiable_version_arrives(desk):
     site = desk.signup()
     event = desk.event(site)
     desk.deliver(event)
+    kept, conflict = desk.stored(site.rid), {**event, "answer_sha256": "b" * 64}
+    with effects(desk, registration_conflicts=1, rejected=1):
+        refused(desk.send(ADAPTER, INGRESS, conflict), 409, "registration_event_payload_mismatch")
+    with effects(desk, rejected=1):  # The same refused content is kept once.
+        refused(desk.send(ADAPTER, INGRESS, conflict), 409, "registration_event_payload_mismatch")
+    for actor in (OPERATOR, ADMIN):
+        [item] = desk.work(site.rid, actor)
+        assert (item["status"], item["reason"]) == ("blocked", "來源同版內容衝突")
+    [held] = desk.review(site.rid)["conflicts"]
+    assert (held["answer_sha256"], held["event_id"], held["kept_version"]) == ("b" * 64, event["event_id"], 1)
+    assert desk.stored(site.rid) == kept
+    # Nobody can accept either content while the source has not said which one is right.
+    with effects(desk, rejected=1):
+        refused(desk.conclude(site.rid, 1), 409, "source_conflict_open")
 
-    def visible():
-        return desk.receipt(site.rid), desk.work(site.rid), desk.work(site.rid, "platform-admin")
-
-    before = visible()
-    refused(desk.send(ADAPTER, INGRESS, {**event, "answer_sha256": "b" * 64}), 409, "registration_event_payload_mismatch")
-    required(visible() != before, before[1])
+    desk.deliver(desk.event(site, 2))
+    view = desk.review(site.rid)
+    assert view["blockers"] == [] and view["conflicts"] == [held]
+    assert desk.conclude(site.rid, 2).status_code == 201
 
 
 def test_a_e02_a_request_prepared_on_the_old_version_is_void(desk):
@@ -348,29 +421,76 @@ def test_a_e02_a_review_of_the_old_answers_cannot_be_submitted_or_carried_over(d
     assert states == {old["id"]: "submitted", new["id"]: "approved"}
 
 
-@product_gap("G4", "網站資料改版後，原核准結論沒有待重審標記")
-def test_a_e02_gap_an_approved_conclusion_is_flagged_when_the_answers_change(desk):
+def test_a_e02_an_earlier_conclusion_is_flagged_when_the_answers_change(desk):
     member = desk.onboard("member-b")
     site = desk.signup(subject="synthetic:member-b")
     assert site.customer == member["customer_id"]
     desk.deliver(desk.event(site))
-    before = desk.sources(site.customer)["profile"]
-    assert {row["state"] for row in before} == {"approved", "suitable"}
+    assert desk.conclude(site.rid, 1).status_code == 201
+
+    def profile():
+        return {row["kind"]: (row["state"], row.get("recheck_required")) for row in desk.sources(site.customer)["profile"]}
+
+    contract = desk.read("contract-operator", f"/contracts/{member['contract_id']}")
+    assert profile() == {"registration": ("checked", None), "kyc": ("approved", False), "suitability": ("suitable", False)}
+    # The same content in a new version changes nothing a conclusion relied on.
+    changed = _asset(desk.client, site.customer, "合成新版問卷", "合成新版答案")
+    with effects(desk, registrations=1, outbox=1, **DONE):
+        desk.deliver(desk.event(site, 2, answer_snapshot_asset_id=changed["asset_id"], answer_sha256=changed["sha256"]))
+    assert profile() == {"registration": ("recheck_required", None), "kyc": ("approved", True), "suitability": ("suitable", True)}
+    [item] = desk.work(site.rid)
+    assert "新版須重新核對" in item["reason"]
+    # M03 still owns its result, and the contract that was accepted on it stays in force.
+    assert desk.read("contract-operator", f"/contracts/{member['contract_id']}") == contract
+    assert desk.read(OPERATOR, f"/applications/{member['application_id']}")["kyc_status"] == "approved"
+    assert desk.conclude(site.rid, 2).status_code == 201
+    assert profile()["registration"] == ("checked", None)
+
+
+def test_a_e02_an_application_in_progress_cannot_be_accepted_on_the_old_answers():
+    desk = Desk()
+    member = desk.onboard("member-b", stop_after="screening")
+    path = f"/applications/{member['application_id']}"
+
+    def accept(view):
+        """Everything except the AML clearance, which M02 checks after KYC and suitability."""
+        body = {
+            "decision": "accept", "reason_code": "gates_confirmed", "package_version_id": view["package_version_id"],
+            "customer_signature_id": view["customer_signature_id"], "kyc_submission_id": member["kyc_submission_id"],
+            "suitability_assessment_id": member["suitability_assessment_id"], "business_clearance_id": str(uuid4()),
+            "intended_effective_at": datetime.now(timezone.utc).isoformat(), "payment_condition_version": "payment-terms-2026.11",
+        }
+        sent = desk.send("company-acceptor", path + "/company-acceptance", body, version=view["version"])
+        return refused(sent, 422, "gate_not_satisfied")["detail"]
+
+    before = desk.read(OPERATOR, path)
+    assert before["kyc_status"] == "approved" and "clearance" in accept(before)
+    site = desk.signup(subject="synthetic:member-b")
+    desk.deliver(desk.event(site))
+    assert desk.read(OPERATOR, path) == before  # The first submission replaces no earlier answers.
     changed = _asset(desk.client, site.customer, "合成新版問卷", "合成新版答案")
     desk.deliver(desk.event(site, 2, answer_snapshot_asset_id=changed["asset_id"], answer_sha256=changed["sha256"]))
-    after = desk.sources(site.customer)["profile"]
-    required(after != before, after)
+    marked = desk.read(OPERATOR, path)
+    assert (marked["kyc_status"], marked["version"]) == ("refresh_required", before["version"] + 1)
+    # The company cannot accept it until M03 decides again.
+    assert "KYC" in accept(marked) and desk.read(OPERATOR, path) == marked
+    [event] = [row for row in desk.repo.snapshot().outbox.values() if row.event_type == "customer.profile_updated"]
+    assert event.payload == {"customer_id": site.customer, "changed_field_codes": ["website_registration"],
+                             "profile_evidence_ref": changed["asset_id"]}
 
 
-@product_gap("G5", "新版到達後，舊版收件無法讀回比較")
-def test_a_e02_gap_the_previous_version_can_be_read_for_comparison(desk):
-    site = desk.signup()
+def test_a_e02_the_previous_version_can_be_read_for_comparison(desk):
+    site = desk.questionnaire(desk.signup(), horizon="三年")
     first = desk.deliver(desk.event(site))
-    changed = _asset(desk.client, site.customer, "合成新版問卷", "合成新版答案")
-    desk.deliver(desk.event(site, 2, answer_snapshot_asset_id=changed["asset_id"], answer_sha256=changed["sha256"]))
-    page = desk.read(OPERATOR, f"/legendflow/registrations?customer_id={site.customer}")
-    view = desk.receipt(site.rid)
-    required(first["answer_sha256"] in str((page, view)), view["version"])
+    desk.questionnaire(site, horizon="五年")
+    desk.deliver(desk.event(site, 2))
+    view = desk.review(site.rid)
+    assert [(row["version"], row["answers_version"]) for row in view["versions"]] == [(1, "questionnaire-v1"), (2, "questionnaire-v2")]
+    assert view["versions"][0]["answer_sha256"] == first["answer_sha256"] != view["versions"][1]["answer_sha256"]
+    assert [(row["registration_version"], row["items"][0]["text_value"]) for row in view["answers"]] == [(2, "五年"), (1, "三年")]
+    with effects(desk):
+        for actor in ("sales", "finance-operator", "member-a", ADAPTER):
+            assert desk.client.get(f"/api/v1/legendflow/registrations/{site.rid}/review", headers=auth(actor)).status_code == 403
 
 
 # ---- UC-01-B ----------------------------------------------------------------
@@ -421,25 +541,81 @@ def test_b_n01_a_missing_copy_is_repaired_at_the_source_without_asking_the_custo
     assert desk.receipt(site.rid)["open_corrections"] == []
 
 
-@product_gap("G6", "沒有轉同步調查的操作，也沒有技術子工作")
-def test_b_n01_gap_a_missing_copy_can_be_sent_to_a_sync_investigation(desk):
-    site = desk.signup()
-    desk.deliver(desk.event(site, **missing()[1]))
-    offered = {action for actor in (OPERATOR, SUPERVISOR, "platform-admin")
-               for action in desk.receipt(site.rid, actor)["allowed_actions"]}
-    required(offered - {"request_legendflow_correction"}, offered)
-
-
-@product_gap("G7", "原檔修復後，同一版本不會重新驗證")
-def test_b_n01_gap_the_same_version_is_checked_again_after_the_repair(desk):
+def test_b_n01_a_missing_copy_is_investigated_without_asking_the_customer(desk):
     site = desk.signup()
     ref, files = missing()
     event = desk.event(site, **files)
     desk.deliver(event)
+    assert "request_registration_sync_investigation" in desk.review(site.rid)["allowed_actions"]
+    # The customer already submitted this file, so nobody may ask for it again.
+    with effects(desk, rejected=2):
+        refused(desk.correct(site.rid, 1, fields=["attachments"]), 409, "source_check_required")
+        refused(desk.conclude(site.rid, 1, "not_accepted", item_codes=["attachments"], reason_code="無法閱讀"), 409, "source_check_required")
+    for actor in (REVIEWER, SUPERVISOR, "service-agent", "member-a"):
+        with effects(desk):
+            refused(desk.investigate(site.rid, 1, actor=actor), 403, "forbidden")
+
+    key = str(uuid4())
+    with effects(desk, sync_investigations=1, **DONE):
+        opened = desk.investigate(site.rid, 1, key=key).json()
+    assert (opened["state"], opened["source_event_id"], opened["asset_ids"]) == ("open", event["event_id"], [ref])
+    with effects(desk):
+        assert desk.investigate(site.rid, 1, key=key).json() == opened
+    with effects(desk, rejected=1):
+        refused(desk.investigate(site.rid, 1), 409, "investigation_already_open")
+    [item] = desk.work(site.rid, ADMIN)
+    assert item["status"] == "blocked" and "已轉同步調查" in item["reason"]
+
+    # Technical staff work from identities. A claim of repair without the original is refused.
+    with effects(desk):
+        refused(desk.settle(opened["id"], "repaired", actor=OPERATOR), 403, "forbidden")
+    with effects(desk, rejected=1):
+        refused(desk.settle(opened["id"], "repaired"), 409, "source_still_unverified")
+    desk.world.register_asset("合成錯誤還原", asset_id=ref, content="不是原檔")
+    with effects(desk, rejected=1):
+        refused(desk.settle(opened["id"], "repaired"), 409, "source_still_unverified")
     desk.world.register_asset("合成原檔還原", asset_id=ref, content="合成原檔")
+    with effects(desk, registration_checks=1, **DONE):
+        closed = desk.settle(opened["id"], "repaired").json()
+    assert (closed["state"], closed["version"]) == ("repaired", 2)
+    with effects(desk, rejected=1):
+        refused(desk.settle(opened["id"], "repaired", version=2), 409, "investigation_closed")
+    # Back at the same version and the same reviewer, with the first result still on record.
+    view = desk.review(site.rid)
+    assert (view["version"], view["state"], view["blockers"]) == (1, "validated", [])
+    assert desk.stored(site.rid)[1].status == "attachment_unreadable" and view["corrections"] == []
+    assert desk.conclude(site.rid, 1).status_code == 201
+
+
+def test_b_n01_technical_staff_never_receive_the_answers(desk, monkeypatch):
+    """A standalone platform_admin. The synthetic persona also audits, which does include the answers."""
+    issuer, marker = desk.runtime.base_authenticator, auth(ADMIN)["Authorization"]
+    person = replace(issuer._principals[marker], roles=frozenset({"platform_admin"}))
+    monkeypatch.setattr(issuer, "_principals", {**issuer._principals, marker: person})
+    site = desk.questionnaire(desk.signup(), horizon="三年")
+    desk.deliver(desk.event(site, **missing()[1]))
+    view = desk.review(site.rid, ADMIN)
+    assert [(row["status"], row["items"]) for row in view["answers"]] == [("restricted", [])]
+    assert "三年" not in str(view) and view["corrections"] == []
+
+
+def test_b_n01_the_same_version_is_checked_again_after_the_repair(desk):
+    site = desk.signup()
+    ref, files = missing()
+    event = desk.event(site, **files)
     desk.deliver(event)
-    state = desk.receipt(site.rid)["state"]
-    required(state == "validated", state)
+    opened = desk.investigate(site.rid, 1).json()
+    with effects(desk, **DONE):  # Nothing changed yet, so no new check is recorded.
+        assert desk.deliver(event)["state"] == "attachment_unreadable"
+    desk.world.register_asset("合成原檔還原", asset_id=ref, content="合成原檔")
+    # The website repeats its original event. The unchanged version passes and the technical work ends.
+    with effects(desk, registration_checks=1, **DONE):
+        assert desk.deliver(event)["state"] == "validated"
+    [row] = desk.review(site.rid)["investigations"]
+    assert (row["id"], row["state"]) == (opened["id"], "repaired")
+    assert desk.receipt(site.rid)["state"] == "validated" and len(desk.stored(site.rid)) == 1
+    with effects(desk, rejected=1):
+        refused(desk.investigate(site.rid, 1), 409, "source_verified")
 
 
 def test_b_e01_a_silent_source_keeps_the_evidence_and_resumes_after_verification(desk):
@@ -471,20 +647,37 @@ def test_b_e01_a_silent_source_keeps_the_evidence_and_resumes_after_verification
     assert desk.stored(site.rid)[1] == first and desk.receipt(site.rid)["open_corrections"] == []
 
 
-@product_gap("G8", "附件沒有大小欄位，恢復後只能驗雜湊與版本")
-def test_b_e01_gap_the_recovered_file_size_is_verified(desk):
+def test_b_e01_the_recovered_file_size_is_verified(desk):
     site = desk.signup()
-    _, files = missing(size_bytes=9)
-    response = desk.send(ADAPTER, INGRESS, desk.event(site, **files))
-    required(response.status_code == 202, response.text)
+    ref, files = missing(size_bytes=99)
+    with effects(desk):
+        bad = desk.event(site, **missing(size_bytes=0)[1])
+        refused(desk.send(ADAPTER, INGRESS, bad), 422, "validation_failed")
+    event = desk.event(site, **files)
+    assert desk.deliver(event)["attachments"][0]["size_bytes"] == 99
+    desk.world.register_asset("合成截斷還原", asset_id=ref, content="合成原檔")
+    assert desk.deliver(event)["inconsistency_codes"] == ["attachment_size_mismatch"]
+    size = len("合成原檔".encode())
+    done = desk.deliver(desk.event(site, 2, attachments=[{**files["attachments"][0], "size_bytes": size}]))
+    assert done["state"] == "validated"
 
 
-@product_gap("G9", "來源同步失敗時，伺服器仍接受向客戶要求更正")
-def test_b_e01_gap_the_customer_is_not_asked_while_the_source_is_unknown(desk):
+def test_b_e01_the_customer_is_not_asked_while_the_source_is_unknown(desk):
     site = desk.signup()
     desk.deliver(desk.event(site, 1, "sync_failed"))
-    response = desk.correct(site.rid, 1)
-    required(response.status_code == 409, (response.status_code, response.json().get("state")))
+    with effects(desk, rejected=1):
+        refused(desk.correct(site.rid, 1), 409, "source_check_required")
+    assert desk.receipt(site.rid)["allowed_actions"] == []
+    opened = desk.investigate(site.rid, 1).json()
+    # Without a submission there is no file to report as damaged and nothing to verify.
+    for outcome, code in (("repaired", "source_still_unverified"), ("source_damaged", "source_damage_not_applicable")):
+        with effects(desk, rejected=1):
+            refused(desk.settle(opened["id"], outcome), 409, code)
+    # The verified next version ends the technical work by itself.
+    with effects(desk, registrations=1, **DONE):
+        assert desk.deliver(desk.event(site, 2))["state"] == "validated"
+    [row] = desk.review(site.rid)["investigations"]
+    assert (row["state"], row["registration_version"]) == ("repaired", 1)
 
 
 def test_b_e02_a_file_broken_at_the_source_goes_back_to_the_customer_once(desk):
@@ -516,17 +709,25 @@ def test_b_e02_a_file_broken_at_the_source_goes_back_to_the_customer_once(desk):
     assert (old.status, old.attachments[0].asset_id) == ("attachment_unreadable", site.file["asset_id"])
 
 
-@product_gap("G10", "本地缺檔與源檔損壞的狀態完全相同，無法分流")
-def test_b_e02_gap_a_missing_copy_is_told_apart_from_a_broken_source(desk):
-    def shown(**changes):
-        site = desk.signup()
-        desk.deliver(desk.event(site, **missing(**changes)[1]))
-        view, [item] = desk.receipt(site.rid), desk.work(site.rid)
-        return (view["state"], view["reason_code"], view["inconsistency_codes"], view["allowed_actions"],
-                [row["state"] for row in view["attachments"]], item["reason"], item["next_step"])
+def test_b_e02_a_missing_copy_is_told_apart_from_a_broken_source(desk):
+    local, source = desk.signup(), desk.signup()
+    desk.deliver(desk.event(local, **missing()[1]))
+    desk.deliver(desk.event(source, **missing(readable=False)[1]))
+    assert desk.receipt(local.rid)["inconsistency_codes"] == ["attachment_unreadable"]
+    assert desk.receipt(source.rid)["inconsistency_codes"] == ["attachment_source_damaged"]
+    assert desk.receipt(local.rid)["allowed_actions"] == []
+    assert desk.receipt(source.rid)["allowed_actions"] == ["request_legendflow_correction"]
+    with effects(desk, rejected=1):
+        refused(desk.investigate(source.rid, 1), 409, "source_verified")
 
-    local, source = shown(), shown(readable=False)
-    required(local != source, local)
+    # When the investigation finds the original itself is broken, exactly this version may be corrected.
+    opened = desk.investigate(local.rid, 1).json()
+    with effects(desk, **DONE):
+        assert desk.settle(opened["id"], "source_damaged").json()["state"] == "source_damaged"
+    with effects(desk, correction_requests=1, jobs=1, notices=1, **DONE):
+        assert desk.correct(local.rid, 1, fields=["attachments"], reason="附件損壞，請重新提交這一份").status_code == 202
+    with effects(desk, rejected=1):
+        refused(desk.investigate(local.rid, 1), 409, "source_damage_confirmed")
 
 
 # ---- UC-01-C ----------------------------------------------------------------
@@ -563,22 +764,36 @@ def test_c_n01_one_request_covers_the_case_until_a_corrected_version_is_verified
     assert entry["original_registration_version"] == 1 and entry["request"]["id"] == asked.json()["id"]
 
 
-@product_gap("G11", "新版已釐清仍不能結案，舊要求一直阻擋後續操作")
-def test_c_n01_gap_a_resolved_request_can_be_closed(desk):
+def test_c_n01_accepting_the_corrected_version_closes_the_request(desk):
     site = desk.signup()
     desk.deliver(contradictory(desk, site))
-    assert desk.correct(site.rid, 1).status_code == 202
+    asked = desk.correct(site.rid, 1, note="內部：核對日期欄位").json()
+    # The internal note stays here, and the version that raised the doubt cannot be accepted.
+    [notice] = [row for key, row in desk.notices.items() if key == asked["id"]]
+    assert "內部" not in str(notice) and desk.review(site.rid)["corrections"][0]["note"] == "內部：核對日期欄位"
+    assert "correction_awaiting_new_version" in desk.review(site.rid, REVIEWER)["blockers"]
     desk.deliver(desk.event(site, 2))
-    view = desk.receipt(site.rid)
-    required(not view["open_corrections"] or view["allowed_actions"], (view["state"], view["allowed_actions"]))
+    with effects(desk, registration_reviews=1, **DONE):  # Explaining why it is still not accepted keeps the request.
+        assert desk.conclude(site.rid, 2, "not_accepted", item_codes=["answers_version"], reason_code="日期仍不符").status_code == 201
+    assert len(desk.receipt(site.rid)["open_corrections"]) == 1
+    with effects(desk, registration_reviews=1, **DONE):
+        done = desk.conclude(site.rid, 2).json()
+    [row] = desk.review(site.rid)["corrections"]
+    assert (row["id"], row["resolution"], row["state"]) == (asked["id"], "resolved", "sent") and row["resolved_at"]
+    saved = desk.repo.snapshot().correction_requests[desk.tenant, asked["id"]]
+    assert (saved.resolution_ref, saved.resolved_by) == (done["id"], done["reviewer_id"])
+    receipt = desk.receipt(site.rid)
+    assert (receipt["open_corrections"], receipt["allowed_actions"]) == ([], ["request_legendflow_correction"])
 
 
-@product_gap("G12", "伺服器不核對更正欄位是否存在於原始答案")
-def test_c_n01_gap_only_an_item_of_the_original_answers_can_be_selected(desk):
-    site = desk.signup()
-    desk.deliver(contradictory(desk, site))
-    response = desk.correct(site.rid, 1, fields=["no_such_question"])
-    required(response.status_code == 422, (response.status_code, response.json().get("requested_fields")))
+def test_c_n01_only_an_item_of_the_original_answers_can_be_selected(desk):
+    site = desk.questionnaire(desk.signup(), horizon="三年", horizon_note="五年")
+    desk.deliver(desk.event(site))
+    with effects(desk, rejected=2):
+        for item in ("no_such_question", "consents"):  # No consent was sent with this version.
+            refused(desk.correct(site.rid, 1, fields=[item]), 422, "item_not_in_original")
+    with effects(desk, correction_requests=1, jobs=1, notices=1, **DONE):
+        assert desk.correct(site.rid, 1, fields=["horizon", site.file["asset_id"]]).status_code == 202
 
 
 def message(desk, site):
@@ -612,25 +827,57 @@ def test_c_e01_a_message_does_not_change_the_answers_or_close_the_request(desk):
     assert desk.read("service-supervisor", f"/service-cases/{case['id']}")["id"] == case["id"]
 
 
-@product_gap("G13", "收件與工作項目看不到客戶已回覆訊息")
-def test_c_e01_gap_the_reply_is_shown_with_the_original_request(desk):
+def test_c_e01_the_reply_is_shown_next_to_the_original_request(desk):
     site = desk.signup()
     desk.deliver(contradictory(desk, site))
+    assert desk.review(site.rid)["customer_messages"] is None  # Nothing was asked, so nothing is a reply.
     assert desk.correct(site.rid, 1).status_code == 202
-    before = desk.receipt(site.rid), desk.work(site.rid)
-    message(desk, site)
-    after = desk.receipt(site.rid), desk.work(site.rid)
-    required(after != before, after[1])
+    assert desk.review(site.rid)["customer_messages"] == {"status": "available", "items": []}
+    case = message(desk, site)
+    view = desk.review(site.rid)
+    assert [row["case_id"] for row in view["customer_messages"]["items"]] == [case["id"]]
+    # Only that it exists is shown. The text stays in the service case, and the contradiction remains.
+    assert "日期應該沒有錯" not in str(view) and view["state"] == "data_inconsistent"
+    assert desk.review(site.rid, REVIEWER)["customer_messages"] is None
+    binding = desk.world.modules.pop("M13")
+    assert desk.review(site.rid)["customer_messages"] == {"status": "unavailable", "items": []}
+    desk.world.modules["M13"] = binding
 
 
-@product_gap("G14", "原更正要求不能補充說明")
-def test_c_e01_gap_the_original_request_can_be_supplemented(desk):
+def test_c_e01_the_original_request_can_be_supplemented(desk):
     site = desk.signup()
     desk.deliver(contradictory(desk, site))
-    assert desk.correct(site.rid, 1).status_code == 202
+    asked = desk.correct(site.rid, 1).json()
     message(desk, site)
-    response = desk.correct(site.rid, 1, reason="請改問卷第三題的日期，不是文件日期")
-    required(response.status_code == 202, response.json().get("code"))
+    reason, key = "請改問卷第三題的日期，不是文件日期", str(uuid4())
+    with effects(desk, rejected=1):
+        refused(desk.correct(site.rid, 1, supplements_request_id=str(uuid4())), 409, "correction_not_open")
+    with effects(desk):
+        refused(desk.correct(site.rid, 1, actor="service-agent", supplements_request_id=asked["id"]), 403, "forbidden")
+    with effects(desk, correction_requests=1, jobs=1, notices=1, **DONE):
+        more = desk.correct(site.rid, 1, reason=reason, supplements_request_id=asked["id"], key=key).json()
+    with effects(desk):
+        assert desk.correct(site.rid, 1, reason=reason, supplements_request_id=asked["id"], key=key).json() == more
+    assert more["supplements_request_id"] == asked["id"] and desk.notices[more["id"]]["supplements_request_id"] == asked["id"]
+    first, second = desk.review(site.rid)["corrections"]
+    assert (first["reason_code"], second["reason_code"]) == (asked["reason_code"], reason)
+    # One corrected version, once accepted, closes the whole case.
+    desk.deliver(desk.event(site, 2))
+    assert desk.conclude(site.rid, 2).status_code == 201
+    assert [row["resolution"] for row in desk.review(site.rid)["corrections"]] == ["resolved"] * 2
+
+
+def test_c_e01_an_unconfirmed_notification_is_not_followed_by_another(desk):
+    site = desk.signup()
+    desk.deliver(contradictory(desk, site))
+    adapter = desk.world.service("M01", "correction_adapter")
+    adapter.failure_mode = "unknown"
+    asked = desk.correct(site.rid, 1).json()
+    adapter.failure_mode = None
+    assert desk.receipt(site.rid)["open_corrections"][0]["request"]["state"] == "retry"
+    assert "request_legendflow_correction" not in desk.review(site.rid)["allowed_actions"]
+    with effects(desk, rejected=1):
+        refused(desk.correct(site.rid, 1, supplements_request_id=asked["id"]), 409, "correction_notice_unconfirmed")
 
 
 def cancelling(desk):
@@ -670,22 +917,48 @@ def test_c_e02_cancelling_one_application_leaves_the_other_contract_effective(de
     assert others() == before
 
 
-@product_gap("G15", "取消申辦後，該次申辦的更正追蹤沒有停止")
-def test_c_e02_gap_cancelling_stops_the_correction_follow_up(desk):
-    _, site, second = cancelling(desk)
-    done = desk.send(OPERATOR, f"/applications/{second['id']}/withdrawal", {"reason_code": "customer_cancelled"}, version=1)
-    assert done.status_code == 200, done.text
-    still_open = desk.receipt(site.rid)["open_corrections"]
-    required(not still_open, [row["request"]["state"] for row in still_open])
+def test_c_e02_cancelling_stops_the_correction_follow_up():
+    desk = Desk()
+    member, site, second = cancelling(desk)
+    third = desk.apply(site.customer, "upgrade").json()
+    path = "/applications/{}/withdrawal"
+    # Another application in progress still needs the corrected answers.
+    assert desk.send(OPERATOR, path.format(third["id"]), {"reason_code": "customer_cancelled"}, version=1).status_code == 200
+    [entry] = desk.receipt(site.rid)["open_corrections"]
+    with effects(desk, **DONE):
+        assert desk.send(OPERATOR, path.format(second["id"]), {"reason_code": "customer_cancelled"}, version=1).status_code == 200
+    assert desk.receipt(site.rid)["open_corrections"] == []
+    [row] = desk.review(site.rid)["corrections"]
+    assert (row["id"], row["resolution"]) == (entry["request"]["id"], "application_withdrawn")
+    assert desk.repo.snapshot().correction_requests[desk.tenant, row["id"]].resolution_ref == second["id"]
+    assert desk.read("contract-operator", f"/contracts/{member['contract_id']}")["state"] == "effective"
 
 
-@product_gap("G16", "取消原因已保存，但申辦讀取不回傳")
-def test_c_e02_gap_the_cancellation_reason_can_be_read_back(desk):
+def test_c_e02_a_request_that_was_not_sent_yet_is_not_sent_after_the_cancellation():
+    desk = Desk()
+    site = desk.signup()
+    desk.deliver(contradictory(desk, site))
+    application = desk.apply(site.customer, "new").json()
+    service, repo = desk.world.service("M01", "service"), desk.repo
+    context = ActorContext(desk.tenant, str(uuid4()), frozenset({"cms_operator"}))
+    # Straight to the service, so the background worker has not run between the two commands.
+    service.request_legendflow_correction(context, site.rid, {"requested_fields": ["answers_version"], "reason_code": "合成"},
+                                          expected_version=1, idempotency_key=str(uuid4()))
+    service.withdraw_application(context, application["id"], {"reason_code": "customer_cancelled"},
+                                 expected_version=1, idempotency_key=str(uuid4()))
+    desk.world.tick()
+    [job] = [row for row in repo.snapshot().jobs.values() if row.kind == "legendflow_correction_request"]
+    assert (job.status, job.last_error_code, job.attempt_count) == ("completed", "correction_closed", 0)
+    assert desk.notices == {}
+
+
+def test_c_e02_the_cancellation_reason_and_reply_can_be_read_back(desk):
     second = desk.apply(desk.signup().customer).json()
-    done = desk.send(OPERATOR, f"/applications/{second['id']}/withdrawal", {"reason_code": "customer_cancelled"}, version=1)
-    assert done.status_code == 200, done.text
+    assert (second["withdrawn_at"], second["withdrawal_reason_code"], second["withdrawal_note"]) == (None, None, None)
+    body = {"reason_code": "customer_cancelled", "note": "已依您的要求取消本次申辦，其他契約不受影響。"}
+    assert desk.send(OPERATOR, f"/applications/{second['id']}/withdrawal", body, version=1).status_code == 200
     view = desk.read(OPERATOR, f"/applications/{second['id']}")
-    required("customer_cancelled" in str(view), sorted(view))
+    assert (view["withdrawal_reason_code"], view["withdrawal_note"]) == (body["reason_code"], body["note"]) and view["withdrawn_at"]
 
 
 # ---- UC-01-D ----------------------------------------------------------------
@@ -764,26 +1037,44 @@ def test_d_n01_the_same_person_is_linked_only_after_another_person_reviews(desk,
     assert state.customers[desk.tenant, new.customer].merged_into_customer_id == old.customer
 
 
-@product_gap("G17", "對系統已提示的配對，申請人補的證據被捨棄，且可自行核准")
-def test_d_n01_gap_the_proposer_of_a_suspected_pair_cannot_approve_it(desk, dual_role):
+def test_d_n01_the_person_who_added_evidence_cannot_approve_the_pair(desk, dual_role):
     phone = f"+{next(desk.phones)}"
     old, new = desk.arrive(phone=phone), desk.arrive(phone=phone)
-    case = desk.merge(new.customer, old.customer)
-    assert case["id"] == suspected(desk, new)
-    response = desk.decide(case["id"], "approve", actor=OPERATOR)
-    required(response.status_code == 403, (response.status_code, response.json().get("status")))
+    evidence = _asset(desk.client, new.customer, "合成本人驗證", f"合成證據 {uuid4()}")["asset_id"]
+    with effects(desk, **DONE):
+        case = desk.merge(new.customer, old.customer, evidence=evidence)
+    assert (case["id"], case["version"]) == (suspected(desk, new), 2)
+    view = desk.read(OPERATOR, f"/customer-merges/{case['id']}")
+    assert evidence in view["evidence_asset_ids"] and len(view["evidence_asset_ids"]) == 2
+    assert view["allowed_actions"] == [] and view["identity_evidence_required"] is False
+    with effects(desk, rejected=1):
+        refused(desk.decide(case["id"], "approve", actor=OPERATOR, version=2), 403, "maker_checker_violation")
+    with effects(desk, aliases=1, **DONE):
+        assert desk.decide(case["id"], "approve", version=2, evidence=False).json()["status"] == "applied"
 
 
-@product_gap("G18", "關聯後，原網站帳號的新收件仍掛在已停用的客戶")
-def test_d_n01_gap_later_submissions_reach_the_surviving_customer(desk):
+def test_d_n01_later_submissions_reach_the_surviving_customer(desk):
     old, new = desk.signup(), desk.signup()
     desk.deliver(desk.event(new))
+    kept = desk.stored(new.rid)[1]
     case = desk.merge(new.customer, old.customer)
     assert desk.decide(case["id"], "approve").status_code == 200
-    event = desk.event(new, 2)
+    # The website may still name the customer ID it was given before the merge.
+    with effects(desk, registrations=1, **DONE):
+        assert desk.deliver(desk.event(new, 2))["customer_id"] == old.customer
+    event = desk.event(new, 3)
     del event["customer_id"]
-    saved = desk.deliver(event)
-    required(saved["customer_id"] == old.customer, {"saved": saved["customer_id"], "surviving": old.customer})
+    assert desk.deliver(event)["customer_id"] == old.customer
+    fresh = {**desk.event(new), "registration_id": str(uuid4())}
+    assert desk.deliver(fresh)["customer_id"] == old.customer
+    stranger = desk.event(new, 4, customer_id=desk.signup().customer)
+    with effects(desk, rejected=1):
+        refused(desk.send(ADAPTER, INGRESS, stranger),
+                409, "registration_identity_customer_mismatch")
+    # One person has one queue. The first original still names the customer it arrived for.
+    page = desk.read(OPERATOR, f"/legendflow/registrations?customer_id={old.customer}")
+    assert {row["id"] for row in page["items"]} == {new.rid, fresh["registration_id"]}
+    assert desk.stored(new.rid)[1] == kept and kept.customer_id == new.customer
 
 
 def test_d_e01_an_unconfirmed_identity_is_never_merged(desk):
@@ -821,23 +1112,39 @@ def test_d_e01_new_applications_wait_for_the_identity(desk):
         refused(desk.apply(new.customer, "new"), 409, "identity_review_pending")
 
 
-@product_gap("G20", "沒有任何本人驗證依據也能核准合併")
-def test_d_e01_gap_an_approval_needs_identity_evidence(desk):
+def test_d_e01_an_approval_needs_identity_evidence(desk):
     phone = f"+{next(desk.phones)}"
     desk.arrive(phone=phone)
-    case = suspected(desk, desk.arrive(phone=phone))
-    response = desk.decide(case, "approve", evidence=False)
-    required(response.status_code in {409, 422}, (response.status_code, response.json().get("status")))
+    new = desk.arrive(phone=phone)
+    case = suspected(desk, new)
+    assert desk.read(SUPERVISOR, f"/customer-merges/{case}")["identity_evidence_required"] is True
+    with effects(desk, rejected=1):
+        refused(desk.decide(case, "approve", evidence=False), 422, "identity_evidence_required")
+    assert desk.customer(new.customer)["status"] == "prospect"
+    with effects(desk, aliases=1, **DONE):
+        assert desk.decide(case, "approve").json()["status"] == "applied"
 
 
-@product_gap("G21", "要求補證會直接結束原案，沒有待釐清狀態")
-def test_d_e01_gap_the_original_case_waits_for_the_new_evidence(desk):
+def test_d_e01_the_identity_waits_for_the_new_evidence(desk):
     phone = f"+{next(desk.phones)}"
-    desk.arrive(phone=phone)
-    case = suspected(desk, desk.arrive(phone=phone))
-    done = desk.decide(case, "request_changes")
-    assert done.status_code == 200, done.text
-    required(done.json()["status"] != "rejected", done.json()["status"])
+    old, new = desk.arrive(phone=phone), desk.arrive(phone=phone)
+    case = suspected(desk, new)
+    assert desk.decide(case, "request_changes").json()["status"] == "evidence_requested"
+    # Still visible where the reviewer left it, still without a conclusion, and still blocking.
+    assert suspected(desk, new) == case
+    page = desk.read(OPERATOR, f"/customers/{new.customer}/360")
+    assert page["identity_review"] == {"pending": True, "case_ids": [case]}
+    assert desk.read(REVIEWER, f"/customers/{new.customer}/360")["identity_review"] == {"pending": True, "case_ids": []}
+    assert desk.read(OPERATOR, f"/customers/{old.customer}/360")["identity_review"] == {"pending": False, "case_ids": [case]}
+    desk.deliver(desk.event(new, 2))
+    with effects(desk, rejected=2):
+        refused(desk.conclude(new.rid, 2), 409, "identity_review_pending")
+        refused(desk.apply(new.customer, "new"), 409, "identity_review_pending")
+    again = desk.merge(new.customer, old.customer)
+    assert suspected(desk, new) == again["id"]
+    assert desk.decide(again["id"], "reject").status_code == 200
+    assert desk.read(OPERATOR, f"/customers/{new.customer}/360")["identity_review"] == {"pending": False, "case_ids": []}
+    assert desk.conclude(new.rid, 2).status_code == 201
 
 
 @pytest.fixture
@@ -870,7 +1177,9 @@ def test_d_e02_a_blocked_merge_leaves_both_customers_and_contracts_as_they_were(
     for _ in range(2):
         with effects(desk, rejected=1):
             refused(desk.decide(case, "approve"), 409, "merge_retention_blocked")
-    assert desk.read(SUPERVISOR, f"/customer-merges/{case}") == view and both() == before
+    held = desk.read(SUPERVISOR, f"/customer-merges/{case}")
+    assert held.pop("impact")["blockers"] == [*view.pop("impact")["blockers"], "merge_retention_blocked"]
+    assert held == view and both() == before
 
     policy.clear()
     with effects(desk, **DONE):
@@ -882,11 +1191,24 @@ def test_d_e02_a_blocked_merge_leaves_both_customers_and_contracts_as_they_were(
     assert after == before
 
 
-@product_gap("G22", "覆核案沒有契約、款項、授權與權益影響表")
-def test_d_e02_gap_the_review_shows_the_affected_contracts(contracted):
+def test_d_e02_the_review_shows_what_the_merge_affects(contracted):
     desk, case, old, new = contracted
-    view = desk.read(SUPERVISOR, f"/customer-merges/{case}")
-    required(all(row["contract_id"] in str(view) for row in (old, new)), sorted(view))
+    impact = desk.read(SUPERVISOR, f"/customer-merges/{case}")["impact"]
+    assert impact["blockers"] == ["merge_ownership_unresolved"]
+    for side, row in zip(impact["customers"], (new, old), strict=True):
+        assert side["customer_id"] == row["customer_id"]
+        assert [(item["contract_id"], item["state"]) for item in side["contracts"]] == [(row["contract_id"], "effective")]
+        assert side["portfolios"] and side["consents"] and side["applications"]
+        # The reviewer may not read M14. Only whether something is unsettled is shown.
+        assert side["unsettled_money"] is True and not any(key in str(side) for key in ("amount", "payment_id", "currency"))
+    binding = desk.world.modules.pop("M14")
+    impact = desk.read(SUPERVISOR, f"/customer-merges/{case}")["impact"]
+    assert impact["blockers"] == ["merge_impact_unavailable"] and impact["customers"][0]["unsettled_money"] is None
+    desk.world.modules["M14"] = binding
+    policy = desk.world.service("M01", "service").evidence.blocked_merges
+    policy.add((desk.tenant, new["customer_id"], old["customer_id"]))
+    assert "merge_retention_blocked" in desk.read(SUPERVISOR, f"/customer-merges/{case}")["impact"]["blockers"]
+    policy.clear()
 
 
 def test_d_e02_unassigned_contracts_stop_the_merge(contracted):
@@ -907,12 +1229,20 @@ def test_d_e02_unassigned_contracts_stop_the_merge(contracted):
         "m01.decide_customer_merge", "rejected", "merge_ownership_unresolved")
 
 
-@product_gap("G24", "合併後，被併客戶的生效契約從客戶 360 消失")
-def test_d_e02_gap_the_merged_contract_stays_visible_on_the_surviving_customer():
+def test_d_e02_the_merged_contract_stays_visible_on_the_surviving_customer():
     desk = Desk()
     member, surviving = desk.onboard("member-a"), desk.signup().customer
+    before = desk.sources(member["customer_id"])
     case = desk.merge(member["customer_id"], surviving)
     assert desk.decide(case["id"], "approve").status_code == 200
-    contracts = desk.sources(member["customer_id"])["contracts"]
-    assert desk.read("contract-operator", f"/contracts/{member['contract_id']}")["state"] == "effective"
-    required(member["contract_id"] in str(contracts), contracts)
+    # Either ID leads to the same person with everything that was signed and paid before.
+    for customer in (member["customer_id"], surviving):
+        assert {name: before[name] for name in before} == desk.sources(customer)
+    assert desk.read("contract-operator", f"/contracts/{member['contract_id']}")["customer_id"] == member["customer_id"]
+    # A source that fails for one of the records is not shown as a shorter list.
+    binding = desk.world.modules.pop("M02")
+    rows = {row["source"]: row for row in desk.read("internal-auditor", f"/customers/{surviving}/360")["sources"]}
+    assert (rows["contracts"]["source_status"], rows["contracts"]["items"]) == ("degraded", None)
+    desk.world.modules["M02"] = binding
+
+

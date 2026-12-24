@@ -84,7 +84,8 @@ def mount_work_items(router: APIRouter, controller: M01Controller, resolve: Call
                     raise PlatformError(503, "REGISTRATION_SNAPSHOT_CHANGED", retryable=True)
                 for row in body["items"]:
                     items.append({key: row[key] for key in (
-                        "id", "customer_id", "version", "state", "has_open_correction",
+                        "id", "customer_id", "version", "state", "has_open_correction", "review_state",
+                        "has_source_conflict", "has_open_investigation", "identity_review_pending",
                     ) if key in row})
                 cursor = body["next_cursor"]
                 if cursor is None:
