@@ -53,6 +53,8 @@ class Original:
     started_at: datetime
     updated_at: datetime
     last_receipt: dict[str, str] | None
+    # Only grows, and does so whenever a decision made on an earlier read is stale.
+    revision: int
     prior_anomaly: bool = False
     owner_actor_id: str | None = None
 
@@ -160,7 +162,7 @@ class RecoverySources:
             "signature", row.id, row.version, row.report_version_id, safe_ref(row.provider),
             safe_ref(row.provider_transaction_id), _fingerprint(row.provider_transaction_id),
             row.correlation_id, row.status, status, row.requested_at, row.updated_at,
-            row.last_receipt, bool(row.manual_review_flagged_at), row.signer_id,
+            row.last_receipt, row.version, bool(row.manual_review_flagged_at), row.signer_id,
         )
 
     @staticmethod
@@ -189,7 +191,7 @@ class RecoverySources:
             safe_ref(row.provider_message_ref), _fingerprint(row.provider_idempotency_key), event.correlation_id if event else None,
             row.status, status if status in {"succeeded", "failed", "unknown"} else "closed",
             min((attempt.started_at for attempt in unknown), default=last.started_at if last else row.created_at),
-            row.accepted_at or row.updated_at, receipt, bool(unknown),
+            row.accepted_at or row.updated_at, receipt, row.version, bool(unknown),
         )
 
     @staticmethod
@@ -199,11 +201,11 @@ class RecoverySources:
         ]
         executions = [item for item in audit if item.action == "m14.execute_refund"]
         origin = next(iter(executions), None) or next((item for item in audit if item.action == "m14.request_refund"), None)
-        callback_ids = {
-            lookup.split(":", 1)[1] for (tenant, lookup), item in state.webhook_receipts.items()
+        callbacks = {
+            lookup.split(":", 1)[1]: item["status"] for (tenant, lookup), item in state.webhook_receipts.items()
             if tenant == row.tenant_id and lookup.startswith("refund:") and item.get("refund_id") == row.id
         }
-        receipt = _latest_callback(state, row.tenant_id, "receive_refund_webhook", callback_ids)
+        receipt = _latest_callback(state, row.tenant_id, "receive_refund_webhook", set(callbacks))
         if receipt is None and executions:
             last = executions[-1]
             receipt = _receipt("attempt", last.id, last.outcome, last.occurred_at)
@@ -212,10 +214,18 @@ class RecoverySources:
             "confirmed": "succeeded", "accounting_adjusted": "succeeded", "closed": "succeeded",
             "failed": "failed", "rejected": "closed",
         }.get(row.status, "unknown")
+        # An unresolved attempt also changes the row's version, but it is no result.
+        # It counts only when it reopens one.
+        results = list(callbacks.values()).count("accepted") + sum(
+            item.tenant_id == row.tenant_id and item.operation == "execute_refund" and not item.error
+            and item.response_value["id"] == row.id and item.response_value["state"] != "reconciliation_required"
+            for item in state.idempotency.values()
+        )
         return Original(
             "refund", row.id, row.version, row.original_payment_id, safe_ref(payment.provider) if payment else None,
             safe_ref(row.provider_refund_ref), _fingerprint(row.provider_idempotency_key), origin.correlation_id if origin else None,
             row.status, status, origin.occurred_at if executions else row.updated_at, row.confirmed_at or row.updated_at, receipt,
+            2 * results + (status == "unknown"),
         )
 
     def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:

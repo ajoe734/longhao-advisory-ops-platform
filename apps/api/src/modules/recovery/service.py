@@ -1,11 +1,12 @@
 """Investigation history without authority to execute the underlying transactions."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from uuid import UUID, uuid4
 
 from longhao_platform.bus import HandlerSpec
@@ -27,6 +28,13 @@ class Investigation:
     last_lookup: dict[str, Any] | None = None
     handed_off: bool = False
     observed_ambiguity: bool = False
+    # The case version after each command, and the original's revision at the last one.
+    versions: list[int] = field(default_factory=list)
+    source_revision: int = 0
+
+    def version(self, original: Original) -> int:
+        """Each command and each other revision of the original makes a held version stale."""
+        return (self.versions[-1] if self.versions else 0) + original.revision - self.source_revision
 
 
 class RecoveryWorkbench:
@@ -71,16 +79,17 @@ class RecoveryWorkbench:
             raise PlatformError(403, "RECOVERY_ACTION_DENIED", "此身分只可讀取原業務結果。")
         return original, role
 
-    def _investigation(self, principal: Principal, original: Original) -> tuple[Investigation, int]:
+    def _investigation(self, principal: Principal, original: Original) -> Investigation:
         row = self.runtime.store.aggregate(principal.tenant_id, RECOVERY_AGGREGATE, UUID(original.id))
-        if row is None:
-            return Investigation(), 0
-        if row.state.get("kind") != original.kind:
+        return self._restore(row.state if row is not None else None, original)
+
+    @staticmethod
+    def _restore(state: Mapping[str, Any] | None, original: Original) -> Investigation:
+        if state is None:
+            return Investigation()
+        if state["kind"] != original.kind:
             raise PlatformError(409, "RECOVERY_ORIGINAL_KIND_CONFLICT", "原物件已被不同業務類型使用。")
-        return Investigation(
-            timeline=list(row.state.get("timeline", [])), last_lookup=row.state.get("last_lookup"),
-            handed_off=bool(row.state.get("handed_off")), observed_ambiguity=bool(row.state.get("observed_ambiguity")),
-        ), row.version
+        return Investigation(**{key: value for key, value in state.items() if key != "kind"})
 
     def list(
         self, principal: Principal, kind: str | None, status: str | None, q: str, after: str | None, limit: int,
@@ -90,11 +99,11 @@ class RecoveryWorkbench:
         rows = []
         for source_kind in (kind,) if kind else READ_ROLES:
             for source in self.sources.read(principal, source_kind, now, access=access):
-                info, version = self._investigation(principal, source)
+                info = self._investigation(principal, source)
                 if source.state in {"succeeded", "closed"} and not source.prior_anomaly and not info.timeline:
                     continue
                 role = self._action_role(source, principal, access)
-                summary = self._view(source, info, role, now, version=version, detail=False)
+                summary = self._view(source, info, role, now, detail=False)
                 if (status and status != summary["state"]) or q and not any(
                     q in (value or "").casefold()
                     for value in (source.id, source.related_id, source.correlation_id, source.reference, source.provider)
@@ -117,8 +126,7 @@ class RecoveryWorkbench:
     def get(self, principal: Principal, kind: str, original_id: str) -> dict[str, Any]:
         now = self._clock()
         original, role = self._original(principal, kind, original_id, now)
-        info, version = self._investigation(principal, original)
-        return self._view(original, info, role, now, version=version)
+        return self._view(original, self._investigation(principal, original), role, now)
 
     def act(
         self, principal: Principal, kind: str, original_id: str, action: str, reason: str | None,
@@ -133,13 +141,17 @@ class RecoveryWorkbench:
         if expected_version < 1:
             raise PlatformError(422, "RECOVERY_PRECONDITION_INVALID", "操作版號不正確。")
         command = Command(
-            RECOVERY_COMMAND, RECOVERY_AGGREGATE, UUID(original_id), expected_version - 1, request_key,
-            {"kind": kind, "action": action, "reason": reason}, UUID(correlation_id),
+            RECOVERY_COMMAND, RECOVERY_AGGREGATE, UUID(original_id), 0, request_key,
+            {"kind": kind, "action": action, "reason": reason, "version": expected_version}, UUID(correlation_id),
         )
         try:
             # The store can return a receipt or version conflict before invoking
             # the handler. Recheck the actor's current scope even on those paths.
-            _, role = self._action_target(principal, kind, original_id, self._clock())
+            original, role = self._action_target(principal, kind, original_id, self._clock())
+            # The number of commands the caller had seen. Later ones cannot change
+            # it, so a retry still matches its receipt.
+            seen = bisect_right(self._investigation(principal, original).versions, expected_version)
+            command = replace(command, expected_version=seen)
             command_actor = principal
             if role == SIGNING_ROLE and role not in principal.roles:
                 command_actor = replace(principal, roles=frozenset({ORIGINAL_SIGNER}))
@@ -161,14 +173,11 @@ class RecoveryWorkbench:
         kind, action, reason = command.payload["kind"], command.payload["action"], command.payload.get("reason")
         now = self._clock()
         original, role = self._action_target(principal, kind, str(command.aggregate_id), now)
-        if state is not None and state.get("kind") != original.kind:
-            raise PlatformError(409, "RECOVERY_ORIGINAL_KIND_CONFLICT", "原物件已被不同業務類型使用。")
-        investigation = Investigation(
-            timeline=list((state or {}).get("timeline", [])), last_lookup=(state or {}).get("last_lookup"),
-            handed_off=bool((state or {}).get("handed_off")), observed_ambiguity=bool((state or {}).get("observed_ambiguity")),
-        )
+        investigation = self._restore(state, original)
         if action not in self._actions(original, investigation, role):
             raise PlatformError(409, "RECOVERY_ACTION_UNAVAILABLE", "請先查詢原筆，或重新載入已完成案件。")
+        if command.payload["version"] != investigation.version(original):
+            raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
 
         correlation_id = str(command.correlation_id)
         if action == "query_original":
@@ -195,17 +204,17 @@ class RecoveryWorkbench:
             "reason": reason, "at": wire_time(now), "correlation_id": correlation_id,
             "observation": investigation.last_lookup["state"] if action == "query_original" else None,
         })
-        record = {
-            "kind": original.kind, "timeline": investigation.timeline, "last_lookup": investigation.last_lookup,
-            "handed_off": investigation.handed_off, "observed_ambiguity": investigation.observed_ambiguity,
-        }
-        response = self._view(original, investigation, role, self._clock(), version=command.expected_version + 1)
+        # The response shows what this lookup changed or found on the original.
+        investigation.versions.append(command.payload["version"] + 1)
+        investigation.source_revision = original.revision
+        response = self._view(original, investigation, role, self._clock())
         event = PendingEvent("operations.recovery_recorded", {
             "original_id": original.id, "kind": original.kind, "action": action, "state": response["state"],
             "responsible_role": response["responsible_role"], "observed_at": wire_time(now),
         })
         return HandlerResult(
-            state=record, events=(event,), response=response, classification="internal",
+            state={"kind": original.kind, **asdict(investigation)}, events=(event,), response=response,
+            classification="internal",
             changed_fields=("last_lookup" if action == "query_original" else "responsible_role",),
         )
 
@@ -233,7 +242,7 @@ class RecoveryWorkbench:
         return actions
 
     def _view(
-        self, original: Original, info: Investigation, role: str | None, now: datetime, *, version: int, detail: bool = True,
+        self, original: Original, info: Investigation, role: str | None, now: datetime, *, detail: bool = True,
     ) -> dict[str, Any]:
         state = original.state
         if state == "waiting" and info.observed_ambiguity:
@@ -242,7 +251,7 @@ class RecoveryWorkbench:
         stop = original.updated_at if terminal else now
         value = {
             "id": original.id, "kind": original.kind, "related_id": original.related_id, "state": state,
-            "domain_state": original.domain_state, "version": version + 1,
+            "domain_state": original.domain_state, "version": info.version(original),
             "provider": original.provider, "provider_ref": original.reference,
             "lookup_key_sha256": original.key_fingerprint, "correlation_id": original.correlation_id,
             "started_at": wire_time(original.started_at), "wait_seconds": max(0, int((stop - original.started_at).total_seconds())),
