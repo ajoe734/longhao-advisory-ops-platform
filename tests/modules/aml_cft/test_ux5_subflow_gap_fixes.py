@@ -7,6 +7,7 @@ from datetime import timedelta
 import json
 from pathlib import Path
 import subprocess
+from uuid import uuid4
 
 import pytest
 
@@ -92,7 +93,7 @@ def test_g4_released_restriction_no_longer_blocks_a_clean_recheck(scenario):
 # ---- G9: UC-17-B step 4 to UC-17-C, UC-17-C-E02 -------------------------------
 
 
-# Renders the real App on the server's own responses and returns the command it sends.
+# Renders the real App on the server's own responses. Returns the command it sends, or null without a form.
 APP = r"""
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -106,17 +107,21 @@ const [bundle] = await require("vite").build({
   build: { write: false, sourcemap: false, lib: { entry: "src/main.tsx", formats: ["iife"], name: "Admin" } },
 });
 const { window } = new JSDOM('<div id="root"></div>', {
-  url: "https://example.invalid/admin/?as=officer#/aml/cases/" + input.item.id,
+  url: "https://example.invalid/admin/?as=reader#/aml/cases/" + input.item.id,
   runScripts: "outside-only", pretendToBeVisual: true,
 });
-const officer = { key: "officer", actor_id: input.actor, actor_type: "human", roles: ["aml_officer"],
-  label: "合成專責", group: "合成", authorization: "officer" };
+const reader = { key: "reader", actor_id: input.actor, actor_type: "human", roles: input.roles,
+  label: "合成人員", group: "合成", authorization: "reader" };
 const path = "/api/v1/aml/cases/" + input.item.id;
 const etag = { headers: { ETag: '"' + input.item.version + '"' } };
 let sent;
 window.fetch = async (url, init = {}) => {
-  if (url === "/health/ready") return Response.json({ status: "ready", modules: [] });
-  if (url === "/internal/platform/dev-identities") return Response.json({ items: [officer] });
+  if (url === "/health/ready") return Response.json({
+    status: "degraded", environment: "test", provider_mode: "synthetic", module_count: 14,
+    loaded_modules: 1, missing_module_count: 13, broken_module_count: 0, release_gate_passed: false,
+    modules: [{ module_id: "M04", slug: "aml_cft", title: "AML/CFT", status: "loaded", error_code: null }],
+  });
+  if (url === "/internal/platform/dev-identities") return Response.json({ items: [reader] });
   if (init.method === "POST") {
     sent = { path: url, body: JSON.parse(init.body), etag: new Headers(init.headers).get("If-Match") };
     return new Response(null, { status: 503 });
@@ -142,17 +147,31 @@ assert.equal(button("送出調查作業"), undefined);
 assert.equal(button("核定解除"), undefined);
 button("受限申報").click();
 await until(() => find(".m04-filing-layout"));
-assert.ok(find(".m04-filing textarea"), "no correction form: " + find(".m04-filing").textContent);
 const field = find(".m04-filing textarea");
+if (!field) {
+  console.log("null");
+  process.exit(0);
+}
 Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(field, "合成補正全文");
 field.dispatchEvent(new window.Event("input", { bubbles: true }));
-find(".m04-filing input[type=checkbox]").click();
-await until(() => !button("送申報核決").disabled);
-button("送申報核決").click();
+find(".m04-filing input[type=checkbox]")?.click();
+const send = button("送申報核決") ?? button("核准此版本");
+await until(() => !send.disabled);
+send.click();
 await until(() => sent);
 console.log(JSON.stringify(sent));
 process.exit(0);
 """
+
+
+def filing_page(s, case_id, persona, *roles):
+    path = f"/aml/cases/{case_id}"
+    item, filing = s.call(persona, "GET", path).body, s.call(persona, "GET", f"{path}/filing").body
+    data = json.dumps({"item": item, "filing": filing, "actor": s.actor(persona), "roles": roles})
+    page = subprocess.run(["node", "--input-type=module"], cwd=ADMIN, text=True, capture_output=True, timeout=120,
+                          input=f"const input = {data};\n{APP}")
+    assert page.returncode == 0, page.stderr[-3000:]
+    return json.loads(page.stdout.splitlines()[-1])
 
 
 @pytest.mark.parametrize("outcome", ["approve", "deny"])
@@ -180,13 +199,8 @@ def test_g9_filing_stays_operable_after_the_relationship_decision(scenario, outc
     current = s.call("aml-officer", "GET", path)
     assert current.body["allowed_actions"] == ["command_aml_filing"]
     assert read_case(s, case_id).body["allowed_actions"] == ["command_aml_filing"]
-    filing = s.call("aml-officer", "GET", f"{path}/filing")
-    page = subprocess.run(
-        ["node", "--input-type=module"], cwd=ADMIN, text=True, capture_output=True, timeout=120,
-        input=f"const input = {json.dumps({'item': current.body, 'filing': filing.body, 'actor': s.actor('aml-officer')})};\n{APP}",
-    )
-    assert page.returncode == 0, page.stderr[-3000:]
-    sent = json.loads(page.stdout.splitlines()[-1])
+    sent = filing_page(s, case_id, "aml-officer", "aml_officer")
+    assert sent, "no correction form"
     assert sent["path"] == f"/api/v1{path}/filing" and sent["etag"] == current.etag
     corrected = s.call("aml-officer", "POST", f"{path}/filing", sent["body"], etag=sent["etag"])
     assert (corrected.body["state"], corrected.body["revision"]) == ("draft", 2)
@@ -209,3 +223,23 @@ def test_g9_filing_action_is_listed_only_for_those_who_may_use_it(scenario):
     assert actions(maker, "aml_officer") == actions(supervisor, "aml_supervisor") == ["command_aml_filing"]
     assert actions(maker, "aml_supervisor") == []  # The case maker cannot review the filing either.
     assert actions(supervisor, "internal_auditor") == []
+
+
+def test_g9_only_an_independent_supervisor_reviews_after_the_decision(scenario):
+    s, config = scenario
+    entry, case_id = denied_payment_case(s, config)
+    path, tenant = f"/aml/cases/{case_id}", s.world.tenant_id
+    current = read_case(s, case_id)
+    # Another officer drafts, so only the investigation disqualifies the investigator.
+    s.service("M04", "service").command_aml_filing(
+        ActorContext(tenant, str(uuid4()), frozenset({"aml_officer"})), case_id,
+        {"action": "draft", "content": "合成申報全文", "restricted_evidence_ids": current.body["restricted_evidence_ids"][:1]},
+        expected_version=current.body["version"], idempotency_key="g9-other-draft",
+    )
+    assert filing_page(s, case_id, "aml-officer", "aml_supervisor") is None
+    sent = filing_page(s, case_id, "aml-supervisor", "aml_supervisor")
+    assert sent and sent["body"]["action"] == "approve"
+    approved = s.call("aml-supervisor", "POST", f"{path}/filing", sent["body"], etag=sent["etag"])
+    assert approved.body["state"] == "approved"
+    assert check_status(s, "sales", entry["application_id"]) == "denied"
+    assert not s.world.failures
