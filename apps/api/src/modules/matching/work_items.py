@@ -30,7 +30,9 @@ def _reply(row: Mapping[str, Any]) -> dict[str, Any]:
         "work_item_id": f"matching-reply:{customer}", "work_type": "適合度重評", "title": "客戶已在網站回覆更正",
         "subject": f"客戶 {customer}", "reason": f"第 {row['evaluation_version']} 次評估尚未使用新答案",
         "assignee": "適合度授權人員", "next_step": "核對新版答案並建立適合度評估，系統會自動重評",
-        "open_path": f"/suitability/assessments/{row['assessment_ref']}",
+        # A customer without any assessment has no assessment page yet.
+        "open_path": f"/suitability/assessments/{row['assessment_ref']}" if row["assessment_ref"]
+        else f"/customers/{customer}?registrations",
     }
 
 

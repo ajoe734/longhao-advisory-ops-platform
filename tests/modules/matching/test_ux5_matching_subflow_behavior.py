@@ -18,6 +18,7 @@ import pytest
 from longhao_platform.synthetic_seed import _consent, iso
 from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION
 from modules.kyc_suitability.domain import ActorContext
+from modules.matching.work_items import MATCHING_SOURCE
 from qa.test_ux_v4_matching import MEMBER, METRICS, REVIEWER, auth, catalog, matching_snapshot, staff_path
 from qa.test_ux_v4_profile import _asset, _registration
 from qa.test_ux_v4_subscriptions import APPLICATIONS, model_checkout, platform, prepare_catalog, sign
@@ -633,6 +634,13 @@ def test_b_n01_a_requested_correction_reaches_the_operator_then_the_customer_the
     assert case["website_corrections"] is None and case["profile_valid_until"]
     assert desk.judge("request_correction").json()["progress"] == "correction_unverified"
     assert "先到本戶收件確認" in desk.work("cms-operator")[0]["next_step"]
+
+
+def test_the_reply_opens_the_receipts_when_there_is_no_assessment_page():
+    row = {"kind": "reply", "customer_id": "c-1", "evaluation_version": 1}
+    paths = [item.open_path for item in MATCHING_SOURCE.project(
+        {"tenant_id": "t-1", "items": [row | {"assessment_ref": "a-1"}, row | {"assessment_ref": None}]})]
+    assert paths == ["/suitability/assessments/a-1", "/customers/c-1?registrations"]
 
 
 def test_b_n01_only_a_related_open_correction_waits_for_the_customer(desk):
