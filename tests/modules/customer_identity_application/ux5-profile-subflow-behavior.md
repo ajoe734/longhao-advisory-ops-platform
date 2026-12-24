@@ -12,8 +12,8 @@
 
 ## 版本與執行結果
 
-- 分支 `claude/ux5-profile-dev-11`，基底 `origin/dev@@@BASE@@`。
-- 測試實跑版 `@@SHA@@`，其後只提交本文。候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`。
+- 分支 `claude/ux5-profile-dev-11`，基底 `origin/dev@9f242240df8eeb9b8d04905d643dabf1c0956235`。
+- 測試實跑版 `f87531cc97b974a57c2ec0b4122bb1b226bdd736`，其後只提交本文。候選完整 SHA 記於 PR head 與 handoff 的 `candidate_sha`。
 - 環境為本 VM，Python 3.12.3、pytest 9.2.0。使用合成資料與記憶體儲存，未連 PostgreSQL，未啟動伺服器、瀏覽器或 Compose。
 
 ```bash
@@ -30,13 +30,14 @@ python3 -m pytest -q -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.p
 | T | 0 | 15 | 24 | 0 | 0 |
 | R | 0 | 170 | 24 | 0 | 0 |
 | G | 1 | 0 | 不適用 | 24 | 0 |
-@@PROW@@
+| P | 0 | 1 | 0 | 0 | 0 |
 
+- P 確認本卡新檔不需登錄 PostgreSQL 清單。基底已含 PR #494，先前未登錄的兩個檔案不再造成失敗。
 - T 的 15 項通過來自 14 個函式，其中共用聯絡資料的案例分電話與 email 各跑一次。**24 項 xfail 是缺口，不計入通過。**
 - G 取消 xfail 標記，讓每項缺口印出實際輸出，因此預期全部失敗。重現單一缺口時，把 `-k gap` 換成下方缺口表的測試名稱。
 - xfail 只接受 `GapObserved`。前置步驟出錯，或缺口已被修好，都會使測試失敗，不會被當成缺口。
 
-另在執行期替換產品程式做了 14 種破壞，已符合的案例全部能偵測，產品檔案沒有修改：
+另在 `c96e3efebf642dc0484b00b224882d6cbab54f3a` 以執行期替換產品程式做了 14 種破壞，已符合的案例全部能偵測，產品檔案沒有修改：
 
 - 收件：略過同事件異內容檢查、略過同版異內容檢查、略過版本缺號檢查、略過附件雜湊檢查、缺檔視為可讀、取消入口身分限制。
 - 版本與重送：略過版本比對、允許核准舊版 KYC、停用冪等收據、允許重複更正要求。
