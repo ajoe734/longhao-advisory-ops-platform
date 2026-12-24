@@ -536,16 +536,17 @@ def test_uc06_c_e02_gap_g7_reject_is_terminal_and_blocks_further_edits_or_approv
     assert rejected.status_code == 201, rejected.text
 
     ws = workspace(client, path).json()
+    reviewer_ws = workspace(client, path, actor="analyst-reviewer").json()
     case = client.get(path, headers=auth("analyst")).json()
     v1_after = ws["versions"][0]
     require_spec(
         v1_after["state"] == "rejected"
         and case["state"] == "rejected"
         and ws["allowed_upload"] is False
-        and ws["allowed_reviews"] == [],
+        and reviewer_ws["allowed_reviews"] == [],
         (
             f"version.state={v1_after['state']} case.state={case['state']} "
-            f"allowed_upload={ws['allowed_upload']} allowed_reviews={ws['allowed_reviews']}"
+            f"allowed_upload={ws['allowed_upload']} reviewer_allowed_reviews={reviewer_ws['allowed_reviews']}"
         ),
     )
 
@@ -574,4 +575,544 @@ def test_uc06_c_e02_gap_g8_analyst_not_adopt_closes_case_and_stops_decision(plat
     require_spec(
         not_adopt.status_code in (200, 201) or decision_after["state"] != "handed_off",
         f"not_adopt.status={not_adopt.status_code} decision.state={decision_after['state']}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# UC-06-A-E01: 現有依據不能支持本次方向，退回補充且舊確認不沿用
+# ---------------------------------------------------------------------------
+
+
+def test_uc06_a_e01_insufficient_evidence_return_voids_prior_approval_until_fresh_version(platform):
+    client, world = platform
+    path, case_id, candidate_id, _ = make_case(client, world)
+    decision_mock(world, case_id, candidate_id)
+    before = workspace(client, path)
+    assert before.status_code == 200 and before.json()["report"] is None
+
+    adopted = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adopt_body(before))
+    assert adopted.status_code == 201, adopted.text
+    v1 = adopted.json()["versions"][0]
+    assert v1["state"] == "draft"
+
+    # Compliance approves first, then professional reviewer returns for insufficient evidence.
+    comp = review(client, path, v1, "approve", actor="compliance-reviewer", kind="compliance", key="uc06-a-e01-comp-v1")
+    assert comp.status_code == 201, comp.text
+    v1_comp = comp.json()["versions"][0]
+
+    returned = review(client, path, v1_comp, "request_evidence", ready=False, key="uc06-a-e01-return-v1")
+    assert returned.status_code == 201, returned.text
+    v1_ret = returned.json()["versions"][0]
+    assert v1_ret["state"] == "changes_requested"
+    assert workspace(client, path, actor="analyst").json()["allowed_publication_scope"] is False
+
+    scope_blocked = client.post(
+        f"{path}/research-versions/{v1_ret['id']}/publication-scope",
+        headers={
+            **auth("analyst"),
+            "If-Match": returned.headers["etag"],
+            "Idempotency-Key": "uc06-a-e01-scope-blocked",
+        },
+        json=scope_payload("不應沿用舊確認的對客訊號"),
+    )
+    assert scope_blocked.status_code == 409 and scope_blocked.json()["code"] == "RESEARCH_SUBSTANTIVE_REVIEW_REQUIRED"
+    assert freeze_version(client, v1_ret, key="uc06-a-e01-freeze-blocked").status_code == 409
+
+    # New evidence version does not inherit v1's prior approval.
+    v2_resp = upload(
+        client,
+        path,
+        returned,
+        "補齊新證據之修訂版：支持本次建議方向。",
+        base=v1_ret["id"],
+        key="uc06-a-e01-v2",
+    )
+    assert v2_resp.status_code == 201, v2_resp.text
+    v2 = v2_resp.json()["versions"][0]
+    assert v2["reviews"] == [] and v2["state"] == "draft"
+    assert review(client, path, v1_ret, "approve").status_code == 412
+
+    reviewed_v2 = approve_both_reviews(client, path, v2, key_prefix="uc06-a-e01-v2")
+    assert workspace(client, path, actor="analyst").json()["allowed_publication_scope"] is True
+    scoped = client.post(
+        f"{path}/research-versions/{v2['id']}/publication-scope",
+        headers={
+            **auth("analyst"),
+            "If-Match": reviewed_v2.headers["etag"],
+            "Idempotency-Key": "uc06-a-e01-scope-v2",
+        },
+        json=scope_payload("【2330】補齊證據後確認對客範圍。"),
+    )
+    assert scoped.status_code == 201, scoped.text
+    assert any(
+        action == "m07.record_report_review" and result == "succeeded"
+        for action, _agg_id, _ver, result in audit_tuples(world, "M07")
+    )
+
+
+@product_gap("G1", "尚未採用原稿前缺少非 Servant 的退回來源入口")
+def test_uc06_a_e01_gap_g1_analyst_can_return_unadopted_source_to_source_from_s061(platform):
+    client, world = platform
+    path, case_id, candidate_id, _ = make_case(client, world)
+    decision_mock(world, case_id, candidate_id)
+    before = workspace(client, path)
+    assert before.status_code == 200 and before.json()["report"] is None
+
+    return_source = client.post(
+        f"{path}/return-to-source",
+        headers={
+            **auth("analyst"),
+            "If-Match": before.headers["etag"],
+            "Idempotency-Key": "uc06-a-e01-g1-return",
+        },
+        json={"reason": "現有依據不足以支持本次方向"},
+    )
+    rev_without_conv = client.post(
+        f"{path}/revision-requests",
+        headers={
+            **auth("analyst"),
+            "If-Match": before.headers["etag"],
+            "Idempotency-Key": "uc06-a-e01-g1-rev",
+        },
+        json={"instructions": "請補齊依據", "required_evidence_refs": [], "requested_output": "additional_evidence"},
+    )
+    require_spec(
+        return_source.status_code in (200, 201, 202) or rev_without_conv.status_code in (200, 201, 202),
+        f"return_to_source.status={return_source.status_code} revision_without_conv.status={rev_without_conv.status_code}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# UC-06-D: 審查中出現重大新資訊或資格改變
+# ---------------------------------------------------------------------------
+
+
+def test_uc06_d_n01_superseded_source_and_reassignment_and_people_conflict_block_stale_confirmation(platform):
+    client, world = platform
+
+    # Part A: Superseded source marks M06 stale and M07 superseded; old draft can no longer be edited or reviewed.
+    path_a, case_a, _cand_a, _ = make_case(client, world, instrument="2330")
+    before_a = workspace(client, path_a)
+    adopted_a = client.post(f"{path_a}/research-versions/adopt-source", headers=adopt_headers(before_a), json=adopt_body(before_a))
+    assert adopted_a.status_code == 201, adopted_a.text
+    v1_a = adopted_a.json()["versions"][0]
+    pro_a = review(client, path_a, v1_a, "approve", key="uc06-d-n01-a-pro")
+    assert pro_a.status_code == 201, pro_a.text
+    v1_a_reviewed = pro_a.json()["versions"][0]
+
+    supersede_candidate_via_webhook(client, world, instrument="2330")
+
+    case_after = client.get(path_a, headers=auth("analyst"))
+    assert case_after.status_code == 200
+    assert case_after.json()["state"] == "stale"
+    assert case_after.json()["source_version_stale"] is True
+    assert any(action == "m06.consume.research.candidate_superseded" for action, *_ in audit_tuples(world, "M06"))
+    assert any(action == "m07.consume.research.candidate_superseded" for action, *_ in audit_tuples(world, "M07"))
+
+    ws_a = workspace(client, path_a)
+    assert ws_a.status_code == 200
+    assert ws_a.json()["source_needs_attention"] is True
+    assert ws_a.json()["allowed_upload"] is False
+    assert ws_a.json()["allowed_reviews"] == []
+    assert ws_a.json()["allowed_publication_scope"] is False
+
+    blocked_upload = upload(client, path_a, ws_a, "過期來源後的修訂", base=v1_a_reviewed["id"], key="uc06-d-n01-a-up")
+    assert blocked_upload.status_code == 409 and blocked_upload.json()["code"] == "RESEARCH_SOURCE_CHANGED"
+    blocked_review = review(
+        client,
+        path_a,
+        v1_a_reviewed,
+        "approve",
+        actor="compliance-reviewer",
+        kind="compliance",
+        key="uc06-d-n01-a-comp",
+    )
+    assert blocked_review.status_code == 409 and blocked_review.json()["code"] == "RESEARCH_REVIEW_UNAVAILABLE"
+
+    # Part B: Supervisor reassignment hands off the same case & history cleanly with negative guards.
+    path_b, case_b, _cand_b, _ = make_case(client, world, instrument="2317")
+    before_b = workspace(client, path_b)
+    body_b = {**adopt_body(before_b), "instrument": {"market": "TWSE", "instrument_code": "2317", "instrument_type": "equity"}}
+    adopted_b = client.post(
+        f"{path_b}/research-versions/adopt-source",
+        headers={**adopt_headers(before_b), "Idempotency-Key": "adopt-source-2317"},
+        json=body_b,
+    )
+    assert adopted_b.status_code == 201, adopted_b.text
+    v1_b = adopted_b.json()["versions"][0]
+    ret_b = review(client, path_b, v1_b, "request_evidence", ready=False, key="uc06-d-n01-b-ret")
+    assert ret_b.status_code == 201, ret_b.text
+
+    case_b_get = client.get(path_b, headers=auth("analyst"))
+    assert case_b_get.status_code == 200, case_b_get.text
+    assign_body = {"assignee_id": str(PERSONAS_BY_KEY["analyst-2"].id), "reason_code": "qualification_reassignment"}
+    assert client.post(
+        f"{path_b}/assignment",
+        headers={**auth("analyst"), "If-Match": case_b_get.headers["etag"], "Idempotency-Key": "reassign-unauth"},
+        json=assign_body,
+    ).status_code == 403
+    assert client.post(
+        f"{path_b}/assignment",
+        headers={**auth("research-supervisor"), "If-Match": '"1"', "Idempotency-Key": "reassign-stale"},
+        json=assign_body,
+    ).status_code == 412
+
+    assign_key = "uc06-d-n01-b-reassign"
+    reassigned = client.post(
+        f"{path_b}/assignment",
+        headers={**auth("research-supervisor"), "If-Match": case_b_get.headers["etag"], "Idempotency-Key": assign_key},
+        json=assign_body,
+    )
+    assert reassigned.status_code == 200, reassigned.text
+    assert reassigned.json()["version"] == case_b_get.json()["version"] + 1
+    assert ("m06.assign_review_case", case_b, reassigned.json()["version"], "succeeded") in audit_tuples(world, "M06")
+
+    assign_audits_before = [row for row in audit_tuples(world, "M06") if row[0] == "m06.assign_review_case"]
+    assign_replay = client.post(
+        f"{path_b}/assignment",
+        headers={**auth("research-supervisor"), "If-Match": case_b_get.headers["etag"], "Idempotency-Key": assign_key},
+        json=assign_body,
+    )
+    assert assign_replay.status_code == 200 and assign_replay.headers["idempotency-replayed"] == "true"
+    assert [row for row in audit_tuples(world, "M06") if row[0] == "m06.assign_review_case"] == assign_audits_before
+
+    assert workspace(client, path_b, actor="analyst").status_code == 404
+    assert upload(client, path_b, ret_b, "原分析師不得續寫", base=v1_b["id"], actor="analyst").status_code == 404
+
+    ws_b2 = workspace(client, path_b, actor="analyst-2")
+    assert ws_b2.status_code == 200
+    assert ws_b2.json()["review_case_id"] == case_b
+    assert ws_b2.json()["report"]["id"] == adopted_b.json()["report"]["id"]
+    assert ws_b2.json()["versions"][0]["reviews"][0]["disposition"] == "request_evidence"
+    v2_b = upload(
+        client,
+        path_b,
+        ws_b2,
+        "接手分析師重新確認並上傳新版。",
+        base=v1_b["id"],
+        actor="analyst-2",
+        instrument="2317",
+        key="uc06-d-n01-b-v2",
+    )
+    assert v2_b.status_code == 201, v2_b.text
+    assert v2_b.json()["versions"][0]["author_id"] == str(PERSONAS_BY_KEY["analyst-2"].id)
+
+    # Part C: People conflict disclosure mid-review immediately flips signing-preview invalid and blocks signature.
+    decision = decision_handoff(client)
+    instrument = decision["event"]["instrument"]["instrument_code"]
+    path_c = f"{API}/review-cases/{decision['review_case_id']}"
+    v1_c = upload(client, path_c, workspace(client, path_c), "決策研究初稿。", instrument=instrument).json()["versions"][0]
+    rev1_c = approve_both_reviews(client, path_c, v1_c, key_prefix="uc06-d-n01-c-v1")
+    scoped_c = client.post(
+        f"{path_c}/research-versions/{v1_c['id']}/publication-scope",
+        headers={
+            **auth("analyst"),
+            "If-Match": rev1_c.headers["etag"],
+            "Idempotency-Key": "uc06-d-n01-c-scope",
+        },
+        json=scope_payload(f"【{instrument}】衝突檢查測試訊號。"),
+    )
+    assert scoped_c.status_code == 201, scoped_c.text
+    formal_c = scoped_c.json()["versions"][0]
+    rev2_c = approve_both_reviews(client, path_c, formal_c, key_prefix="uc06-d-n01-c-formal")
+    formal_c = rev2_c.json()["versions"][0]
+    frozen_c = freeze_version(client, formal_c, key="uc06-d-n01-c-freeze")
+    assert frozen_c.status_code == 200, frozen_c.text
+
+    signer_id = str(PERSONAS_BY_KEY["analyst-signer"].id)
+    credential_id = str(uuid4())
+    world.service("M07", "qualifications").register(
+        world.tenant_id,
+        signer_id,
+        credential_id,
+        QualifiedCredential(credential_id, signer_id, "analyst_report", utc_now() + timedelta(days=30), f"subject:{signer_id}"),
+    )
+    provision_signer_eligibility(Seeder(client, world), credential_id)
+
+    preview_ok = client.post(
+        f"{API}/report-versions/{formal_c['id']}/signing-preview",
+        headers={**auth("analyst-signer"), "If-Match": frozen_c.headers["etag"]},
+        json={"credential_id": credential_id},
+    )
+    assert preview_ok.status_code == 200 and preview_ok.json()["qualification"] == "valid"
+
+    propose_people_conflict(client, world, persona="analyst-signer", instrument=f"TWSE:{instrument}")
+
+    preview_blocked = client.post(
+        f"{API}/report-versions/{formal_c['id']}/signing-preview",
+        headers={**auth("analyst-signer"), "If-Match": frozen_c.headers["etag"]},
+        json={"credential_id": credential_id},
+    )
+    assert preview_blocked.status_code == 200 and preview_blocked.json()["qualification"] == "invalid"
+
+    sign_blocked = client.post(
+        f"{API}/report-versions/{formal_c['id']}/signature",
+        headers={
+            **auth("analyst-signer"),
+            "If-Match": frozen_c.headers["etag"],
+            "Idempotency-Key": "uc06-d-n01-c-sign-blocked",
+        },
+        json={
+            "report_content_sha256": formal_c["report_content_sha256"],
+            "bundle_manifest_sha256": formal_c["bundle_manifest_sha256"],
+            "credential_id": credential_id,
+            "required_review_ids": [row["id"] for row in formal_c["reviews"]],
+            "signing_intent_confirmed": True,
+        },
+    )
+    assert sign_blocked.status_code == 403 and sign_blocked.json()["code"] == "PEOPLE_INSTRUMENT_CONFLICT"
+    assert not world.modules["M07"].repository.snapshot().signature_requests
+    assert not world.modules["M08"].repository.snapshot().publications
+
+
+def test_uc06_d_e01_no_qualified_signer_blocks_signing_until_recovery_without_backdating(platform):
+    client, world = platform
+    decision = decision_handoff(client)
+    instrument = decision["event"]["instrument"]["instrument_code"]
+    path = f"{API}/review-cases/{decision['review_case_id']}"
+
+    v1 = upload(client, path, workspace(client, path), "待合格簽署人確認之研究。", instrument=instrument).json()["versions"][0]
+    rev1 = approve_both_reviews(client, path, v1, key_prefix="uc06-d-e01-v1")
+    scoped = client.post(
+        f"{path}/research-versions/{v1['id']}/publication-scope",
+        headers={
+            **auth("analyst"),
+            "If-Match": rev1.headers["etag"],
+            "Idempotency-Key": "uc06-d-e01-scope",
+        },
+        json=scope_payload(f"【{instrument}】合格簽署恢復測試訊號。"),
+    )
+    assert scoped.status_code == 201, scoped.text
+    formal = scoped.json()["versions"][0]
+    rev2 = approve_both_reviews(client, path, formal, key_prefix="uc06-d-e01-formal")
+    formal = rev2.json()["versions"][0]
+    frozen = freeze_version(client, formal, key="uc06-d-e01-freeze")
+    assert frozen.status_code == 200, frozen.text
+    frozen_at = frozen.json()["frozen_at"]
+
+    signer_id = str(PERSONAS_BY_KEY["analyst-signer"].id)
+    credential_id = str(uuid4())
+    world.service("M07", "qualifications").register(
+        world.tenant_id,
+        signer_id,
+        credential_id,
+        QualifiedCredential(credential_id, signer_id, "analyst_report", utc_now() + timedelta(days=30), f"subject:{signer_id}"),
+    )
+    # Without People eligibility approvals, People strips analyst_signer so preview is forbidden
+    # and signature creation is denied with PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING.
+    preview_missing = client.post(
+        f"{API}/report-versions/{formal['id']}/signing-preview",
+        headers={**auth("analyst-signer"), "If-Match": frozen.headers["etag"]},
+        json={"credential_id": credential_id},
+    )
+    assert preview_missing.status_code == 403 and preview_missing.json()["code"] == "forbidden", preview_missing.text
+
+    sign_body = {
+        "report_content_sha256": formal["report_content_sha256"],
+        "bundle_manifest_sha256": formal["bundle_manifest_sha256"],
+        "credential_id": credential_id,
+        "required_review_ids": [row["id"] for row in formal["reviews"]],
+        "signing_intent_confirmed": True,
+    }
+    denied = client.post(
+        f"{API}/report-versions/{formal['id']}/signature",
+        headers={
+            **auth("analyst-signer"),
+            "If-Match": frozen.headers["etag"],
+            "Idempotency-Key": "uc06-d-e01-sign-denied",
+        },
+        json=sign_body,
+    )
+    assert denied.status_code == 403 and denied.json()["code"] == "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING"
+    assert not world.modules["M07"].repository.snapshot().signature_requests
+    assert not world.modules["M08"].repository.snapshot().publications
+
+    # Recover via formal People maker/checker eligibility approvals on the same report version.
+    seeder = Seeder(client, world)
+    provision_signer_eligibility(seeder, credential_id)
+    preview_ok = client.post(
+        f"{API}/report-versions/{formal['id']}/signing-preview",
+        headers={**auth("analyst-signer"), "If-Match": frozen.headers["etag"]},
+        json={"credential_id": credential_id},
+    )
+    assert preview_ok.status_code == 200 and preview_ok.json()["qualification"] == "valid"
+
+    session_1 = client.post(
+        f"{API}/report-versions/{formal['id']}/signature",
+        headers={
+            **auth("analyst-signer"),
+            "If-Match": frozen.headers["etag"],
+            "Idempotency-Key": "uc06-d-e01-sign-1",
+        },
+        json=sign_body,
+    )
+    assert session_1.status_code == 202, session_1.text
+
+    # Backdated callback (signed_at before frozen_at) is quarantined and reopens ready_to_sign.
+    signed_asset = world.register_asset("uc06-d-e01 signed", classification="research_confidential", asset_id=str(uuid4()))
+    verification = world.register_asset("uc06-d-e01 verify", classification="research_confidential", asset_id=str(uuid4()))
+    from datetime import datetime
+
+    backdated_time = iso(datetime.fromisoformat(frozen_at.replace("Z", "+00:00")) - timedelta(minutes=5))
+    cb_headers = {
+        **auth("signature-adapter"),
+        **seeder.webhook_headers("m07-signature-provider", signature="valid"),
+    }
+    bad_cb = client.post(
+        f"{API}/webhooks/analyst-signatures",
+        headers={**cb_headers, "Idempotency-Key": "uc06-d-e01-cb-backdated"},
+        json={
+            "event_id": str(uuid4()),
+            "signature_request_id": session_1.json()["id"],
+            "provider_session_ref": session_1.json()["provider_session_ref"],
+            "report_version_id": formal["id"],
+            "report_content_sha256": formal["report_content_sha256"],
+            "bundle_manifest_sha256": formal["bundle_manifest_sha256"],
+            "verification_result": "verified",
+            "signed_asset_id": signed_asset.asset_id,
+            "signed_file_sha256": signed_asset.sha256,
+            "signer_subject_ref": f"subject:{signer_id}",
+            "signed_at": backdated_time,
+            "verification_evidence_asset_id": verification.asset_id,
+        },
+    )
+    assert bad_cb.status_code == 202 and bad_cb.json()["status"] == "quarantined"
+    assert any(
+        row.reason_code == "signed_at_out_of_window"
+        for row in world.modules["M07"].repository.snapshot().audit_events
+    )
+    assert not world.modules["M07"].repository.snapshot().signatures
+    assert not world.modules["M08"].repository.snapshot().publications
+
+    # Re-read fresh ETag, open a new signature session, and verify with a non-backdated timestamp.
+    refreshed = client.get(f"{API}/report-versions/{formal['id']}", headers=auth("analyst-signer"))
+    assert refreshed.status_code == 200 and refreshed.json()["state"] == "ready_to_sign"
+    session_2 = client.post(
+        f"{API}/report-versions/{formal['id']}/signature",
+        headers={
+            **auth("analyst-signer"),
+            "If-Match": refreshed.headers["etag"],
+            "Idempotency-Key": "uc06-d-e01-sign-2",
+        },
+        json=sign_body,
+    )
+    assert session_2.status_code == 202, session_2.text
+    good_cb = client.post(
+        f"{API}/webhooks/analyst-signatures",
+        headers={**cb_headers, "Idempotency-Key": "uc06-d-e01-cb-valid"},
+        json={
+            "event_id": str(uuid4()),
+            "signature_request_id": session_2.json()["id"],
+            "provider_session_ref": session_2.json()["provider_session_ref"],
+            "report_version_id": formal["id"],
+            "report_content_sha256": formal["report_content_sha256"],
+            "bundle_manifest_sha256": formal["bundle_manifest_sha256"],
+            "verification_result": "verified",
+            "signed_asset_id": signed_asset.asset_id,
+            "signed_file_sha256": signed_asset.sha256,
+            "signer_subject_ref": f"subject:{signer_id}",
+            "signed_at": iso(utc_now()),
+            "verification_evidence_asset_id": verification.asset_id,
+        },
+    )
+    assert good_cb.status_code == 202 and good_cb.json()["status"] == "accepted"
+    world.tick()
+    assert len(world.modules["M08"].repository.snapshot().publications) == 1
+    stored_version = world.modules["M07"].repository.snapshot().versions[world.tenant_id, formal["id"]]
+    assert stored_version.signed_at is not None and stored_version.signed_at >= stored_version.frozen_at
+
+
+@product_gap("G9", "來源被新版取代後工作區未列變更明細或提供同案重綁恢復動作")
+def test_uc06_d_n01_gap_g9_superseded_source_lists_changes_and_recovers_on_same_case(platform):
+    client, world = platform
+    path, _case_id, _cand_id, _ = make_case(client, world, instrument="2330")
+    before = workspace(client, path)
+    adopted = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adopt_body(before))
+    assert adopted.status_code == 201, adopted.text
+    supersede_candidate_via_webhook(client, world, instrument="2330")
+
+    ws = workspace(client, path).json()
+    has_replacement_info = bool(ws.get("source_changes") or ws.get("replacement_candidate_id"))
+    require_spec(
+        has_replacement_info,
+        f"stale workbench keys={sorted(ws.keys())} source_needs_attention={ws['source_needs_attention']} without replacement/diff details",
+    )
+
+
+@product_gap("G10", "研究工作區未顯示本人資格/衝突阻擋，且改派接手後未清除前手確認狀態")
+def test_uc06_d_n01_gap_g10_workbench_surfaces_qualification_conflict_and_clears_prior_confirmation_on_takeover(platform):
+    client, world = platform
+    path, case_id, _cand_id, _ = make_case(client, world, instrument="2330")
+    before = workspace(client, path)
+    adopted = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adopt_body(before))
+    assert adopted.status_code == 201, adopted.text
+    v1 = adopted.json()["versions"][0]
+    approve_both_reviews(client, path, v1, key_prefix="uc06-d-g10")
+
+    # Sub-check 1: reassign to conflicted analyst-signer; workbench should surface qualification/conflict state.
+    propose_people_conflict(client, world, persona="analyst-signer", instrument="TWSE:2330")
+    case_get = client.get(path, headers=auth("analyst"))
+    assert case_get.status_code == 200, case_get.text
+    reassigned_signer = client.post(
+        f"{path}/assignment",
+        headers={
+            **auth("research-supervisor"),
+            "If-Match": case_get.headers["etag"],
+            "Idempotency-Key": "uc06-d-g10-assign-signer",
+        },
+        json={"assignee_id": str(PERSONAS_BY_KEY["analyst-signer"].id), "reason_code": "conflict_probe"},
+    )
+    assert reassigned_signer.status_code == 200, reassigned_signer.text
+    signer_ws = workspace(client, path, actor="analyst-signer").json()
+
+    # Sub-check 2: reassign to analyst-2; prior confirmation should not immediately unlock publication scope.
+    case_get2 = client.get(path, headers=auth("analyst-signer"))
+    assert case_get2.status_code == 200, case_get2.text
+    reassigned_2 = client.post(
+        f"{path}/assignment",
+        headers={
+            **auth("research-supervisor"),
+            "If-Match": case_get2.headers["etag"],
+            "Idempotency-Key": "uc06-d-g10-assign-2",
+        },
+        json={"assignee_id": str(PERSONAS_BY_KEY["analyst-2"].id), "reason_code": "takeover_probe"},
+    )
+    assert reassigned_2.status_code == 200, reassigned_2.text
+    ws_2 = workspace(client, path, actor="analyst-2").json()
+
+    conflict_surfaced = bool(
+        signer_ws.get("source_needs_attention") is True or signer_ws.get("qualification_status") == "invalid"
+    )
+    takeover_requires_reconfirm = ws_2.get("allowed_publication_scope") is False
+    require_spec(
+        conflict_surfaced and takeover_requires_reconfirm,
+        (
+            f"conflict_surfaced={conflict_surfaced} "
+            f"(signer source_needs_attention={signer_ws.get('source_needs_attention')}, "
+            f"qualification_status={signer_ws.get('qualification_status')}) "
+            f"takeover_allowed_publication_scope={ws_2.get('allowed_publication_scope')}"
+        ),
+    )
+
+
+@product_gap("G11", "指派研究案未檢查分析師利益衝突或資格，且缺少待合格人員阻塞狀態")
+def test_uc06_d_e01_gap_g11_assignment_rejects_conflicted_staff_and_exposes_pending_qualified_state(platform):
+    client, world = platform
+    path, _case_id, _cand_id, _ = make_case(client, world, instrument="2330")
+    propose_people_conflict(client, world, persona="analyst-signer", instrument="TWSE:2330")
+    case_get = client.get(path, headers=auth("analyst"))
+    assert case_get.status_code == 200, case_get.text
+
+    assigned = client.post(
+        f"{path}/assignment",
+        headers={
+            **auth("research-supervisor"),
+            "If-Match": case_get.headers["etag"],
+            "Idempotency-Key": "uc06-d-g11-assign",
+        },
+        json={"assignee_id": str(PERSONAS_BY_KEY["analyst-signer"].id), "reason_code": "test_conflict_guard"},
+    )
+    require_spec(
+        assigned.status_code in (403, 409, 422) or assigned.json().get("state") == "awaiting_qualified_analyst",
+        f"conflicted analyst assignment accepted: status={assigned.status_code} state={assigned.json().get('state')}",
     )
