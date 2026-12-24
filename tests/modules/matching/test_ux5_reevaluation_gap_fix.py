@@ -167,10 +167,12 @@ def test_subscription_confirmation_source_failures_return_retryable_503_without_
     eval_resp = client.post(desk.path + "/evaluations", headers=eval_headers, json={"action": "evaluate"})
     _assert_problem_503(eval_resp, schema, marker)
 
-    # Atomic rollback: no version bump, no new run, pending handoff still open, no audit/outbox/receipt.
+    # Atomic rollback: no version bump, no new run, pending handoff still stored, no audit/outbox/receipt.
     assert desk.saved() == saved_before
     assert desk.business() == business_before
-    assert desk.member()["handoff_id"] == handoff_id
+    assert desk.saved()[0].pending_handoff == handoff_id
+    stale_member = desk.member()
+    assert stale_member["reason"] == "evaluation_stale" and stale_member["handoff_id"] is None
 
     # After recovery, metrics and the retried command with the same key both succeed cleanly.
     monkeypatch.undo()
