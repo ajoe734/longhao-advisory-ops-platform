@@ -1,0 +1,262 @@
+"""UC-13-A to E through compose_pricing and the mounted HTTP routes, beside a real synthetic world.
+
+Cases already proven elsewhere are cited in ux5-pricing-subflow-behavior.md, not repeated.
+Tests marked ``gap`` assert the specified result and fail today for that reason only: a
+broken setup raises something other than AssertionError, and a fixed product turns the
+strict xfail into a failure so the marker has to be removed.
+Every price, policy, plan, approval and receipt here is synthetic. None is company policy.
+"""
+from contextlib import closing, contextmanager
+from copy import deepcopy
+from dataclasses import replace
+from datetime import timedelta
+import json
+import sqlite3
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from longhao_platform import synthetic_seed
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_world import existing_world
+from modules.pricing.commands import QuoteScope
+from modules.pricing.composition import compose_pricing
+from modules.pricing.quotes import VerifiedPolicy, VerifiedReceipt, VerifiedReview
+from modules.pricing.repository import SQLiteQuoteRepository
+from qa.test_ux_v4_compliance import CompanyAuthorityFixture
+from qa.test_ux_v4_matching import TwoTenantAuthenticator
+from qa.test_ux_v4_subscriptions import SubscriptionSeeder
+from test_ux5_assessment_authority import FakeAuthority, FakeSource
+from test_ux5_plan_versions import HOUR, LIVE, QUOTE_TERMS, active, blocked, decide, reading
+from test_ux5_quote_commands import Sources
+
+
+SALES, OTHER_SALES, CHECKER = "sales", "sales-2", "sales-supervisor"
+OPS, ADAPTER = "contract-operator", "legendflow-adapter"
+QUOTES = "/pricing/quotes"
+END = QUOTE_TERMS.valid_until
+
+
+def gap(reason):
+    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
+
+
+class BrokenSetup(Exception):
+    """Keeps a failing precondition from being counted as a reproduced gap."""
+
+
+def ok(response, status=None):
+    if not response.is_success or (status and response.status_code != status):
+        raise BrokenSetup(response.status_code, response.text)
+    return response.json()
+
+
+def actor_id(persona):
+    return PERSONAS_BY_KEY[persona].principal().actor_id
+
+
+class Originals(Sources):
+    """The server-side originals. plan() is offered for a later wiring; nothing calls it today."""
+
+    def __init__(self):
+        super().__init__()
+        self.now = LIVE
+        self.terms = {"terms-1": QUOTE_TERMS, "terms-2": replace(QUOTE_TERMS, amount="1350.00")}
+        self.service_plan, self.availability = None, {}
+
+    def plan(self, scope, terms):
+        return self.service_plan, self.service_plan and reading(self.service_plan, self.now, **self.availability)
+
+
+class Case:
+    """One quote on its own opportunity. Each write goes through HTTP and remembers the reply."""
+
+    def __init__(self, host, originals, customer, contract):
+        self.host, self.originals = host, originals
+        self.id, self.version, self.digest, self.approval = str(uuid4()), 0, None, None
+        self.customer, self.contract = customer, contract
+        self.assign(SALES, str(uuid4()))
+
+    def assign(self, owner, opportunity):
+        self.opportunity = opportunity
+        self.originals.binding = QuoteScope(self.host.world.tenant_id, opportunity, self.customer, self.contract,
+                                            actor_id(owner))
+
+    def send(self, persona, method, path, body=None, *, version=None, key=None, prefix=""):
+        headers = {"Authorization": prefix + PERSONAS_BY_KEY[persona].authorization}
+        if method != "GET":
+            headers["Idempotency-Key"] = key or str(uuid4())
+        if version is not None:
+            headers["If-Match"] = f'"{version}"'
+        return self.host.client.request(method, "/api/v1" + path, json=body, headers=headers)
+
+    def write(self, persona, suffix, body, **options):
+        response = self.send(persona, "POST", f"{QUOTES}/{self.id}{suffix}", body,
+                             **{"version": self.version, **options})
+        if response.is_success and response.headers["idempotency-replayed"] == "false":
+            self.version, self.digest = response.json()["version"], response.json()["digest"]
+        return response
+
+    def create(self, persona=SALES, terms="terms-1", **options):
+        return self.write(persona, "", {"opportunity_id": self.opportunity, "terms_ref": terms}, **options)
+
+    def revise(self, terms="terms-2", **options):
+        return self.write(SALES, "/revisions", {"terms_ref": terms}, **options)
+
+    def review(self, action="approve", reason=None, persona=CHECKER, **options):
+        evidence = str(uuid4())
+        self.originals.reviews[evidence] = VerifiedReview(
+            quote_digest=self.digest, evidence_id=evidence, actor_id=str(actor_id(CHECKER)),
+            authority_ref="synthetic-band", action=action, decided_at=self.originals.now, reason=reason)
+        if action == "approve":
+            self.approval = evidence
+        return self.write(persona, "/decisions", {"evidence_id": evidence}, **options)
+
+    def receipt(self, outcome, persona=ADAPTER, evidence=None, version=None, key=None, prefix="", **changes):
+        evidence = evidence or str(uuid4())
+        self.originals.receipts.setdefault(evidence, VerifiedReceipt(**{
+            "tenant_id": self.host.world.tenant_id, "customer_id": self.customer, "quote_digest": self.digest,
+            "approval_id": self.approval, "evidence_id": evidence, "outcome": outcome,
+            "occurred_at": self.originals.now, **changes}))
+        return self.write(persona, "/receipts", {"evidence_id": evidence}, key=key, prefix=prefix,
+                          version=self.version if version is None else version)
+
+    def read(self, version=None):
+        return ok(self.send(SALES, "GET", f"{QUOTES}/{self.id}" + (f"?version={version}" if version else "")))
+
+    def preview(self, persona=OPS):
+        return self.send(persona, "GET", f"{QUOTES}/{self.id}/preview")
+
+    def accepted(self):
+        return ok(self.send(OPS, "GET", f"{QUOTES}/{self.id}/acceptance", version=self.version))["accepted"]
+
+    def stored(self):
+        with closing(sqlite3.connect(self.host.path)) as db:
+            return tuple(db.execute(f"SELECT * FROM quote_{table} WHERE quote_id=? ORDER BY rowid", (self.id,)).fetchall()
+                         for table in ("head", "history", "command", "audit", "outbox"))
+
+    def audit(self):
+        with closing(sqlite3.connect(self.host.path)) as db:
+            rows = [json.loads(row[0]) for row in db.execute(
+                "SELECT record FROM quote_audit WHERE quote_id=? ORDER BY sequence", (self.id,))]
+        return [(row["action"], row["actor_id"], row["version"]) for row in rows]
+
+    @contextmanager
+    def refuses(self, status, code):
+        """No table of this quote may change, whichever layer refused."""
+        before, answers = self.stored(), []
+        yield answers.append
+        assert self.stored() == before
+        for response in answers:
+            assert (response.status_code, response.json().get("code")) == (status, code), response.text
+
+    def approved(self, **terms):
+        """A quote the customer may answer now. Setup only: failures are never a reproduced gap."""
+        if terms:
+            self.originals.terms["terms-1"] = replace(QUOTE_TERMS, **terms)
+        ok(self.create(), 201)
+        ok(self.review())
+        return self
+
+
+@pytest.fixture(scope="module")
+def host(tmp_path_factory):
+    """One world with an effective contract. compose_pricing runs before the app is created."""
+    path = tmp_path_factory.mktemp("pricing") / "quotes.sqlite3"
+    originals, authority, source = Originals(), FakeAuthority(), FakeSource()
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator(),
+                                        company_approvals=CompanyAuthorityFixture())
+    compose_pricing(runtime, quote_authority=originals, quote_repository=SQLiteQuoteRepository(path),
+                    assessment_authority=authority, assessment_source=source, clock=lambda: originals.now)
+    with TestClient(create_app(runtime)) as client:
+        demo = SubscriptionSeeder(client, existing_world(runtime))
+        member = synthetic_seed.onboard_customer(demo, synthetic_seed.seed_configuration(demo), "member-a",
+                                                 "合成原契約會員", "+886900008613")
+        yield SimpleNamespace(path=path, originals=originals, authority=authority, source=source, client=client,
+                              demo=demo, world=demo.world, member=member)
+
+
+@pytest.fixture
+def case(host):
+    vars(host.originals).update(vars(Originals()))
+    vars(host.authority).update(vars(FakeAuthority()))
+    vars(host.source).update(vars(FakeSource()))
+    host.originals.policy = VerifiedPolicy(
+        tenant_id=host.world.tenant_id, service_code=QUOTE_TERMS.service_code,
+        offer_version=QUOTE_TERMS.offer_version, version=1, evidence_id="synthetic-policy",
+        effective_from=LIVE - HOUR, valid_until=END + HOUR)
+    host.originals.service_plan = active()
+    return Case(host, host.originals, host.member["customer_id"], host.member["contract_id"])
+
+
+def business(host):
+    """Everything a quote must not touch: contracts, entitlements, finance, CRM, credit and events."""
+    subscriptions = host.world.service("M02", "subscriptions")
+    return ({name: module.repository.snapshot() for name, module in host.world.modules.items()
+             if hasattr(module.repository, "snapshot")},
+            deepcopy((subscriptions.requests, subscriptions.records, host.world.events, host.world.failures)))
+
+
+@contextmanager
+def untouched(host):
+    before = business(host)
+    contract = before[0]["M02"].contracts[(host.world.tenant_id, host.member["contract_id"])]
+    if contract.status != "effective" or not any(row.contract_id == contract.id and row.status == "active"
+                                                  for row in before[0]["M02"].entitlements.values()):
+        raise BrokenSetup(contract.status)
+    yield
+    host.world.tick()
+    assert business(host) == before
+
+
+def pricing_operations(host):
+    return sorted((method.upper(), path.removeprefix("/api/v1"))
+                  for path, item in host.client.app.openapi()["paths"].items() if "/pricing/" in path
+                  for method in item)
+
+
+def tells(body, *words):
+    """Whether a reply has any field about the subject. The real field name is for the contract owner."""
+    return any(word in name for name in body for word in words)
+
+
+# UC-13-A
+
+
+@gap("G1: S13.1 has no command or read entry; the plan rules have no caller")
+def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host):
+    operations = pricing_operations(host)
+    if ("POST", QUOTES + "/{quote_id}") not in operations:
+        raise BrokenSetup(operations)
+    assert [path for _, path in operations if not path.startswith((QUOTES, "/pricing/opportunities"))]
+
+
+@gap("G2: quote commands never ask for an approved plan")
+def test_gap_a_n01_a_plan_that_was_never_approved_cannot_be_quoted(case):
+    case.originals.service_plan = None
+    response = case.create()
+    assert not response.is_success, (response.status_code, response.json()["status"])
+
+
+@gap("G2: quote commands never read capacity or a suspension")
+@pytest.mark.parametrize("state", ["capacity_insufficient", "suspended"])
+def test_gap_a_e03_a_plan_that_stopped_new_business_takes_no_new_quote(case, state):
+    before = Case(case.host, case.originals, case.customer, case.contract)
+    ok(before.create(), 201)
+    case.assign(SALES, case.opportunity)
+    plan = case.originals.service_plan
+    if state == "suspended":
+        plan = case.originals.service_plan = decide(plan, "suspend", LIVE)
+    else:
+        case.originals.availability = {"overloaded": True}
+    try:
+        blocked(plan, state, availability=case.originals.plan(None, None)[1])
+    except AssertionError as exc:
+        raise BrokenSetup from exc
+    response = case.create()
+    assert not response.is_success, (state, response.status_code, response.json()["status"])
