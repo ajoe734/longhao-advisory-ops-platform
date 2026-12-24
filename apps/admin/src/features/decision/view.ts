@@ -1,19 +1,54 @@
 import { useEffect, useState } from "react";
 import { DecisionProblem } from "./api";
-import type { CaseState, DecisionCase, Direction, InboxAction, Portfolio } from "./api";
+import type {
+  CaseState, DecisionCase, Direction, EvidenceField, InboxAction, NextStep, Portfolio, SourceStatus,
+} from "./api";
 
 // The legacy M05 detail route reserves this subpath for the Inbox. Candidate IDs are UUIDs.
 export const INBOX_PATH = "/research/candidates/decision-inbox";
 export const inboxLink = (id?: string) => `#${INBOX_PATH}${id ? `?case=${encodeURIComponent(id)}` : ""}`;
 
 export const actionLabels: Record<InboxAction, string> = {
-  take: "接手開案", request_evidence: "要求補資料", return_to_source: "退回來源",
-  reopen: "重新驗證並接案", retain_original: "核對後保留原始事件",
+  take: "接手並檢視研究", request_evidence: "要求來源補齊", return_to_source: "退回來源",
+  reopen: "重新驗證並接案", retain_original: "維持原版",
   assign_research: "指派研究覆核",
   link_research: "關聯正式研究並交覆核", supplement: "建立補研工作",
+  query_source: "查詢原事件", adopt_version: "接受經核驗新版", decline: "不採用並結案",
+  set_deadline: "核定本案處理期限",
 };
+export const nextStepLabels: Record<NextStep, string> = {
+  take: "分析師接手並檢視研究", select_research: "比對可用研究，引用或補研", await_source: "等待來源補齊",
+  query_source: "查詢原事件", resolve_conflict: "研究主管處置來源衝突", assign_research: "研究主管指派分析師",
+  continue_research: "分析師檢視研究", closed: "已結案，不再派工",
+};
+export const evidenceFieldLabels: Record<EvidenceField, string> = {
+  evidence: "來源附件", rationale: "決策理由", assumptions: "關鍵假設", risks: "風險說明",
+  data_at: "資料時點", decided_at: "決策時點", executed_at: "模型執行時點", research_at: "來源研究時點",
+  before: "變動前持倉", after: "變動後持倉", portfolio: "來源身分",
+};
+export const sourceReasonLabels: Record<string, string> = {
+  DECISION_SOURCE_SCOPE: "來源尚未上架或投資公司不符",
+  DECISION_MEMBER_BINDING_MISSING: "查無權威會員投組",
+  DECISION_MEMBER_BINDING_MISMATCH: "會員／Agent 歸屬不符",
+  DECISION_MEMBER_BINDING_INACTIVE: "授權或權益已失效",
+  DECISION_MEMBER_BINDING_EXPIRED: "會員來源已過期",
+  DECISION_MEMBER_BINDING_CHANGED: "會員授權、Profile 或權益版本已變更",
+  DECISION_SOURCE_EXPIRED: "決策來源已過期",
+  DECISION_SOURCE_WITHDRAWN: "決策來源已撤銷",
+  DECISION_SOURCE_QUERY_UNKNOWN: "來源查詢未完成，結果未知",
+  DECISION_SOURCE_RESPONSE_INVALID: "來源回執無法核對，結果未知",
+};
+/** The source did not answer. This is never the same as "does not exist". */
+export const isUnanswered = (code: string | undefined) =>
+  code === "DECISION_SOURCE_QUERY_UNKNOWN" || code === "DECISION_SOURCE_RESPONSE_INVALID";
+export const sourceStateLabels: Record<SourceStatus["source"]["state"], string> = {
+  current: "來源有效", expired: "來源已過期", withdrawn: "來源已撤銷", changed: "來源綁定已變更", unknown: "查詢未完成，結果未知",
+};
+// BIZ-RES-01 is pending. No limit is derived until the research supervisor sets one.
+export const dueText = (due: string | null | undefined) => due ? timeText(due) : "依核定時限（待核定）";
 export const stateLabels: Record<CaseState, string> = {
   received: "待接案", opened: "待選研究", needs_evidence: "待補證據", returned: "已退回來源", handed_off: "已交研究",
+  declined: "不採用，已結案", source_expired: "來源已過期", source_withdrawn: "來源已撤銷",
 };
 export const directionLabels: Record<Direction, string> = {
   entry: "新增", increase: "增持", decrease: "減持", exit: "退出", rebalance: "配置變動",
@@ -26,20 +61,24 @@ export const timeText = (value: string | null) => value ? new Intl.DateTimeForma
   timeZone: "Asia/Taipei", dateStyle: "medium", timeStyle: "medium",
 }).format(new Date(value)) : "未提供";
 
-type Result<T> = { kind: "loading" } | { kind: "ready"; value: T } | { kind: "error"; error: unknown };
+export type Result<T> = { kind: "loading" } | { kind: "ready"; value: T; at: string } | { kind: "error"; error: unknown };
 
 export function useDecisionQuery<T>(load: (signal: AbortSignal) => Promise<T>): Result<T> {
   const [current, setCurrent] = useState<{ load: typeof load; result: Result<T> } | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     load(controller.signal).then(
-      (value) => { if (!controller.signal.aborted) setCurrent({ load, result: { kind: "ready", value } }); },
+      (value) => { if (!controller.signal.aborted) setCurrent({ load, result: { kind: "ready", value, at: new Date().toISOString() } }); },
       (error: unknown) => { if (!controller.signal.aborted) setCurrent({ load, result: { kind: "error", error } }); },
     );
     return () => controller.abort();
   }, [load]);
   return current?.load === load ? current.result : { kind: "loading" };
 }
+
+export const isDenied = (error: unknown) => error instanceof DecisionProblem && [401, 403].includes(error.status);
+export const errorReference = (error: unknown) => error instanceof DecisionProblem
+  ? error.problem.correlation_id ?? error.problem.code : "連線中斷，沒有伺服器回執";
 
 export function errorText(error: unknown): string {
   if (error instanceof DecisionProblem) {
