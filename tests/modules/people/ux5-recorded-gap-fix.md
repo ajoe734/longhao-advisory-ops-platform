@@ -73,3 +73,58 @@ GET /staff/{id} effective_access still lists the grant: True
 has_scoped_grant: True
 POST delegation decision: 200 approved
 ```
+
+修正版 `b394b046` 的輸出，退出 0：
+
+```text
+GET /staff/{id} effective_access still lists the grant: False
+has_scoped_grant: False
+POST delegation decision: 409 PEOPLE_DELEGATOR_UNAUTHORIZED
+```
+
+## 修正
+
+- `PeopleService._role_state` 只在一處判斷複核是否到期，存入 `StaffState.review_expired`。`_qualification_denial` 改讀這個結果，刪除原本只供簽署職務使用的時間比較。
+- `StaffState.effective_access` 在複核到期後回傳空集合。人員明細的「目前生效」、`has_scoped_grant` 與 `_can_delegate` 都由它取得結果，因此本人授權、由其授出的代理，以及新代理的核准同時停止。
+- 代理核准的拒絕碼仍為 `PEOPLE_DELEGATOR_UNAUTHORIZED`，說明文字補上「定期複核」。
+- 到期不寫入任何資料。獨立核准新的複核後，原授權只在自己的期限內恢復。
+
+共用契約、前端、`registry.json` 與 `ci.yml` 都沒有變更。
+
+### 保留的界線
+
+- 沒有複核紀錄的人員，非簽署限時授權仍依自身期限有效。是否一律先複核，須等待公司核定。簽署職務維持必須先有複核。
+- 複核到期不收回任職核定的一般職務（例如 `analyst`）。既有測試 V4 `periodic_review_expiry_cas_and_idempotent_replies` 與 EA `existing_identity_loses_only_the_affected_role_at_expiry` 已固定此行為，是否擴大屬權限矩陣的決定。
+- `has_scoped_grant` 只回傳是否有權，目前沒有其他模組的正式路由呼叫它。HTTP 的拒絕原因由代理核准與 M07 送簽兩個入口驗證。
+
+## 驗收對照
+
+T 為[新增測試](test_ux5_recorded_gap_fix.py)，函式名稱省略 `test_`。
+
+| 驗收項 | 證據 |
+| --- | --- |
+| 缺口清單、選定項目與理由 | 上節表格 |
+| 修正前以正式入口重現 | 最小重現的基準版輸出，以及下節舊版對照 4 例失敗 |
+| 修正後通過，核對版本、稽核與副作用次數 | T `lapsed_review_stops_a_live_grant_until_an_independent_renewal`：到期前後的投影、命令紀錄與人員版本不變。重新複核後恰好新增申請與核准各一筆，版本由 5 到 7，重開儲存後結果相同 |
+| 複核到期影響代理 | T `lapsed_delegator_review_stops_live_and_pending_delegations`、`grant_approved_after_the_lapse_waits_for_the_review` |
+| 資格過期、撤權、離職後遭拒並回覆原因 | T `signing_after_authority_ends_is_refused_with_a_reason`（送簽 403，M07 版本、簽署請求、outbox 等不變）、`ended_authority_cannot_back_a_pending_delegation`（代理核准 409，投影與命令紀錄不變） |
+| 未授權角色、過期版本、同命令重送 | T `lapsed_review_…`：本人申請 403、提出人自核 403、人資核准 403、申請與核准的舊版本 412。申請與核准重送都只留一筆，重送舊的授權核准不會恢復權限 |
+| strict xfail | DEV-12 沒有此標記，不適用 |
+
+送簽四例與撤權、離職的代理核准兩例在基準版即通過，用來確認修正沒有改變既有拒絕，不作為 G9 的重現。
+
+## 驗證結果
+
+產品與測試版本為 `b394b046`，其後只更新本檔。環境為 Python 3.12.3、pytest 9.2.0、Node 22.23.5。候選完整 SHA、獨立審查與同版 CI 由本卡 handoff 與 PR 記錄。
+
+| 命令 | 結果 | 退出碼 |
+| --- | --- | --- |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -ra --tb=short tests/modules/people qa/test_ux_v4_people.py` | 170 過、0 敗、0 略過，1792 秒，含新增 10 例與 PostgreSQL 案例 | 0 |
+| 新增測試搭配 `git archive 2d34b694 apps/api/src/modules` 取出的舊模組 | 4 敗、6 過，4 例都在複核到期後仍有權限處失敗 | 1 |
+| 同方式執行 `qa/test_ux_v4_recovery.py qa/test_ux_v4_shell.py` | 25 過、0 略過 | 0 |
+| `npm run build --prefix apps/admin` 後 `node --test --test-concurrency=2 tests/modules/people/*.test.mjs` | 93 過、0 略過。建置前首次執行因缺少 `apps/admin/dist` 而 5 檔失敗 | 0 |
+| `scripts/validate_docs.py`、`scripts/check_public_repository.py`、`scripts/validate_contracts.py` | 通過 | 0 |
+
+## 待 Supervisor 處理
+
+`tests/modules/people/ux5-subflow-behavior.md` 不在本卡寫入範圍，內容未更動。其中 UC-21-A 步驟 4 與 G9 列仍寫「非簽署職權不受複核期限約束」，重現程式的 G9 在修正後會印出 `False`。該檔記錄的是 DEV-12 當時版本，若要標示 G9 已由本卡修正，請補上此路徑的寫入範圍。DEV-12 的測試不需修改，全套已通過。
