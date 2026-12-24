@@ -11,13 +11,14 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from modules.customer_identity_application.domain import DependencyUnavailableError
+from modules.customer_identity_application.domain import ActorContext, DependencyUnavailableError
+from modules.customer_identity_application.http import M01Controller
 from modules.customer_identity_application.ports import FakeCustomerSources, SourceSnapshot
 from modules.customer_identity_application.postgres_repository import _Rows
 from modules.customer_identity_application.repository import StoreState
 from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
 from test_ux5_profile_subflow_behavior import (
-    DONE, OPERATOR, REVIEWER, SUPERVISOR, Desk, _asset, effects,
+    DONE, OPERATOR, REVIEWER, SUPERVISOR, Desk, _asset, auth, effects,
 )
 
 
@@ -217,6 +218,18 @@ def test_an_unknown_impact_is_not_an_empty_one(desk, sources, monkeypatch, answe
     monkeypatch.setattr(sources, "snapshots", outage)
     with effects(desk):
         assert review(desk, case, key=key).json() == first
+
+
+def test_the_outage_is_not_reported_as_an_identity_provider_failure(desk, sources, monkeypatch):
+    _, _, case = pair(desk)
+    monkeypatch.setattr(sources, "snapshots", outage)
+    actor = desk.runtime.base_authenticator._principals[auth(SUPERVISOR)["Authorization"]]
+    controller = M01Controller(desk.world.service("M01", "service"))
+    context = ActorContext(desk.tenant, str(actor.actor_id), actor.roles, principal_type="staff")
+    result = controller.handle("decide_customer_merge", context, body=APPROVE, path={"merge_case_id": case},
+                               headers={"Idempotency-Key": str(uuid4()), "If-Match": '"1"'})
+    assert (result.status, result.body["code"]) == (503, UNKNOWN)
+    assert controller.telemetry.snapshot().dependency_failures == {"customer_sources": 1}
 
 
 @pytest.mark.parametrize("decision", ["reject", "request_changes"])
