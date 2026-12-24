@@ -2892,6 +2892,52 @@ def _agy_stream_productive_event_count(content: str) -> int | None:
     return count
 
 
+# agy prints this plain-text line when its turn has yielded to commands it moved
+# to the background, then stays silent until one of them ends.
+AGY_BACKGROUND_WAIT_PREFIX = "root agent idle; waiting"
+
+
+def _agy_stream_tail_is_retrying(content: str) -> bool:
+    """Whether an agy stream currently ends inside an error/retry loop.
+
+    An `error_message` step or an `ERROR` result enters the loop. It lasts
+    until the stream shows the turn moved on: a new step of any other type, a
+    non-error result, or agy announcing that it is idle waiting for background
+    tasks. A lone `agent_response` does not leave the loop, because the next
+    `error_message` may still invalidate it, and neither does a replayed step.
+    """
+    retrying = False
+    seen_steps: set[tuple[str, str]] = set()
+    for line in content.splitlines():
+        line = line.strip()
+        if line.startswith(AGY_BACKGROUND_WAIT_PREFIX):
+            retrying = False
+            continue
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        event = payload.get("event")
+        detail = payload.get(event) if event in ("step_update", "result") else None
+        if not isinstance(detail, dict):
+            continue
+        if event == "result":
+            status = str(detail.get("status") or "").strip().upper()
+            if status:
+                retrying = status == "ERROR"
+            continue
+        key = (str(detail.get("conversation_id") or ""), str(detail.get("step_index")))
+        step_type = str(detail.get("step_type") or "").strip()
+        if step_type == "error_message":
+            retrying = True
+        elif step_type != "agent_response" and key not in seen_steps:
+            retrying = False
+        seen_steps.add(key)
+    return retrying
+
+
 def update_from_log(config: dict[str, Any], worker: dict[str, Any]) -> None:
     log_path_value = worker.get("log_path")
     if not log_path_value:
@@ -2933,14 +2979,19 @@ def update_from_log(config: dict[str, Any], worker: dict[str, Any]) -> None:
         # log used to falsely mark a stalled worker as recovered.
         previous_count = int(worker.get("_agy_stream_productive_event_count") or 0)
         worker["_agy_stream_productive_event_count"] = productive_count
-        # Bytes actually landing in the log this poll (mtime advanced) with
-        # no productive gain is concrete evidence of retry-loop noise (a
-        # fresh error_message step, say). A log that stayed byte-for-byte
-        # unchanged this poll is not noise -- it is silence, which a quiet
-        # but live child command (no error, no retry) also produces, and
-        # that must remain eligible for CPU-tick-based activity credit.
+        # last_event_at only moves on productive gain, so once any
+        # non-productive line lands this stays true on every later poll, not
+        # just the poll that saw the append. That alone is therefore not
+        # evidence of retry noise: agy's one-line background-wait notice looks
+        # the same while a long test keeps running. Only a stream that ends in
+        # an error/retry loop loses its CPU-tick activity credit, and it stays
+        # lost through the quiet gaps between retries.
         log_bytes_advanced = bool(mtime and (not worker.get("last_event_at") or mtime > worker.get("last_event_at", "")))
-        worker["_agy_retry_noise_detected"] = log_bytes_advanced and not (productive_count > previous_count)
+        worker["_agy_retry_noise_detected"] = (
+            log_bytes_advanced
+            and not (productive_count > previous_count)
+            and _agy_stream_tail_is_retrying(content)
+        )
         if (
             productive_count > previous_count
             and log_bytes_advanced
@@ -5870,14 +5921,14 @@ def poll_workers(
             # agy floods /proc CPU accounting with retry-loop noise while a turn is
             # stuck in a repeated error_message cycle (see
             # _agy_stream_productive_event_count). This poll's update_from_log call
-            # found concrete evidence of that noise -- the log actually gained new
-            # bytes (mtime advanced) but produced no productive-count gain -- so a
+            # found concrete evidence of that noise -- the log moved past the last
+            # productive event and now ends in an error/retry loop -- so a
             # bare CPU tick increase must not renew the effective stall clock or the
             # stalled->running recovery below, or an ordinary retry keeps an
             # error-only loop looking alive forever. A quiet-but-live agy worker
-            # whose log received no new bytes at all this poll (no evidence of
-            # retry noise) keeps its CPU-tick activity credit, same as any other
-            # adapter's quiet child-command progress (e.g. a long test run).
+            # outside such a loop (e.g. idle while a background test runs) keeps
+            # its CPU-tick activity credit, same as any other adapter's quiet
+            # child-command progress.
             if previous_process_activity_at is None:
                 worker.pop("last_process_activity_at", None)
             else:
