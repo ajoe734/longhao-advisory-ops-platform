@@ -1,13 +1,15 @@
-# UX5-COMPLIANCE-DEV-18｜UC-18-C-E02（G10）缺口選擇與重現紀錄
+# UX5-COMPLIANCE-DEV-18｜UC-18-C-E02（G10）缺口選擇、重現與修正證據
 
 接回母卡 **UX5-COMPLIANCE**（UC-18-C、W04、S18.3）。母卡的 `UX5-FOUNDATION` 相依、S18.1 至 S18.3 畫面與全部正式驗收保留不變。本卡僅在核准的 `compliance` 後端範圍內修正單一缺口，不代行外部操作、不自訂正式申報期限／保存年限／核決層級。
 
-## 基底與環境
+## 版本與環境
 
 - 分支：`antigravity2/ux5-compliance-dev-18`
 - 基底：`origin/dev@b799d46a`（`git merge-base --is-ancestor 7e06ced144f7e64f8ac0e3f53c77b1c8f0d53b0a HEAD` 通過）
+- 修正前重現提交：`8574564843d8234888cdb5fd0535aac9b995f839`
 - Python：`.venv/bin/python`（Python 3.12.3、pytest），`PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:`
 - 新測試不直接連 PostgreSQL，全部採用 `create_app` / `TestClient` 與合成 provider。
+- **推送限制**：本環境無 GitHub 推送憑證，依 Task Brief 第 8 點未執行 `git push`。
 
 ## DEV-17 既有缺口在最新主線（`b799d46a`）的逐項重現結果
 
@@ -31,13 +33,20 @@
 
 - **選定**：**UC-18-C-E02（G10：前置未完成仍可生效／同一附件充當文件、訓練與回執）**。
 - **與既有契約及前端的相容限制**：`api/openapi.yaml` 的 `CompliancePolicyVersion.state` 沒有 `pending_effective`；且 `apps/admin/src/features/compliance/api.ts`（`consistentPolicyStates`）強制 `decision == "approve"` 必同時滿足 `effective_at == decision.at` 與 `state == approved | superseded`，`Policies.tsx` 亦強制 `approved.length <= 1`。本卡禁止修改 `api/openapi.yaml` 與 `apps/admin`，因此後端採最小且契約完全相容的做法：
-  1. `PROPOSE` 仍允許 `filing_receipt_asset_id=None`（保持 `submitted`、`effective_at=None`），但若 `document`、`training`、選填 `filing_receipt` 之間重複使用相同 `asset_id` 或 `sha256`，直接拒絕 `422 COMPLIANCE_POLICY_EVIDENCE_REUSED`。
-  2. `POLICY_DECIDE` 仍允許 `return`（退回補正，`effective_at=None`）；但 `approve` 若缺少 `filing_receipt` 或提案前置附件不互斥，直接拒絕 `409 COMPLIANCE_POLICY_PREREQUISITE_MISSING`，維持 `submitted` 且不覆寫原有效版本。
+  1. `PROPOSE` 仍允許 `filing_receipt_asset_id=None`（保持 `submitted`、`effective_at=None`），但若 `document`、`training`、選填 `filing_receipt` 之間重複使用相同 `asset_id` 或 `sha256`，拒絕 `422 COMPLIANCE_POLICY_EVIDENCE_REUSED`。
+  2. `POLICY_DECIDE` 仍允許 `return`（退回補正，`effective_at=None`）；`approve` 若缺少 `filing_receipt` 或提案前置附件不互斥，拒絕 `409 COMPLIANCE_POLICY_PREREQUISITE_MISSING`，維持 `submitted` 且不覆寫原有效版本。`_independent` 檢查維持在前，自核一律先回 `403 COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED` 並留拒絕稽核。
   3. `POLICY_DECIDE`（`approve` 與 `return`）的覆核依據不得與提案的 `document`、`training`、`filing_receipt` 重複 `asset_id` 或 `sha256`，否則拒絕 `409 COMPLIANCE_REVIEW_EVIDENCE_REUSED`。
-  4. `policy.effective_references` 統一改經 `policy.is_effective(row)`（檢查 `state == "approved"`、`effective_at is not None` 及 `prerequisites_complete(row)`），避免模組內出現兩套判定。
-  5. 既有獨立 `pending_effective` 狀態（核定與生效分離）與 UC-19 真實訓練完成來源整合，留待母卡 `UX5-COMPLIANCE` 搭配契約與前端一起推進。
+  4. `policy.py` 新增 `distinct_evidence`、`prerequisites_complete`、`is_effective`，並以 `is_effective(row)` 取代 `effective_references` 中原本的 `row["state"] == "approved"`。
+  5. `service.py` 的 `_matches_frozen_revision`（`is_policy=True`）與 `_matches_decision`（`POLICY_DECIDE`）同步驗證前置完整性與證據互斥，收據查詢與命令寫入採同一規則。
 
-## 修正前最小重現（`b799d46a`，未修改產品程式）
+### 單一路徑核對（無殘留舊判斷）
+
+以 `grep -rn 'state.*==.*"approved"\|effective_references\|simulated_ready\|prerequisites_complete\|is_effective\|distinct_evidence' apps/api/src/modules/compliance/` 核對：
+
+- 制度生效判定僅存在於 `policy.py::is_effective`（由 `effective_references` 與 `simulated_ready` 呼叫）。
+- `service.py` 兩處 `state == "approved"` 分別為素材使用比對（`_matches_use`）與取代舊制度版本（`_policy_decide` 的 `previous["state"] = "superseded"`），非制度生效判定。
+
+## 修正前最小重現（`b799d46a`，已單獨提交於 `8574564843d8234888cdb5fd0535aac9b995f839`）
 
 ```bash
 VENV=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
@@ -47,8 +56,67 @@ PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH
 
 退出碼：`1`（`5 failed, 2 warnings in 27.60s`）
 
-- `test_missing_filing_receipt_blocks_approval_and_activation_until_supplemented`: `line 157`, `assert 200 == 409`（缺 `filing_receipt` 核准仍回 200 並標示 `approved`、`effective_at` 非空）
-- `test_reused_policy_or_decision_evidence_is_rejected_with_zero_writes`: `line 246`, `assert 201 == 422`（提案重複使用 `document_asset_id` 作為 `training_asset_id` 仍回 201）
-- `test_incomplete_revision_preserves_prior_effective_policy_and_exposure_history`: `line 318`, `assert 200 == 409`（缺 `filing_receipt` 的 v2 核准仍回 200）
-- `test_unauthorized_roles_stale_version_and_idempotent_replay`: `line 466`, `assert 200 == 409`（缺 `filing_receipt` 核准仍回 200）
-- `test_effective_references_defense_in_depth_filters_incomplete_rows`: `line 534`, `assert [{'document': 'business_plan_v25', ...}, ... (4 items)] == []`（`effective_references` 未檢查 `effective_at` 與前置附件完整性）
+- `test_missing_filing_receipt_blocks_approval_and_activation_until_supplemented`：`line 157`，`assert 200 == 409`
+- `test_reused_policy_or_decision_evidence_is_rejected_with_zero_writes`：`line 246`，`assert 201 == 422`
+- `test_incomplete_revision_preserves_prior_effective_policy_and_exposure_history`：`line 318`，`assert 200 == 409`
+- `test_unauthorized_roles_stale_version_and_idempotent_replay`：`line 466`，`assert 200 == 409`
+- `test_effective_references_defense_in_depth_filters_incomplete_rows`：`line 534`，`assert [{'document': 'business_plan_v25', ...}, ... (4 items)] == []`
+
+## 修正後分段測試結果
+
+全部在前景分段執行（`VENV=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python`，`PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:`）：
+
+| 區段 | 測試檔 | 退出碼 | 通過 | 失敗 | 略過 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 新增回歸 | `tests/modules/compliance/test_ux5_usage_policy_gap_fix.py` | 0 | 5 | 0 | 0 |
+| v4 回歸 | `qa/test_ux_v4_compliance.py` | 0 | 13 | 0 | 0 |
+| Segment A | `test_ux5_policy_applicability.py`、`test_ux5_command_recovery.py`、`test_ux5_principal_projection.py`、`test_ux5_receipt_native_http.py`、`test_ux5_withdrawal_impact.py`、`test_ux5_compliance_migration.py` | 0 | 21 | 0 | 1 |
+| Segment B | `test_ux5_usage_review.py` | 0 | 22 | 0 | 1 |
+| Segment C | `test_ux5_usage_review_http.py` | 0 | 25 | 0 | 0 |
+| Segment D | `test_ux5_usage_review_postgres.py` | 0 | 6 | 0 | 0 |
+| Segment E | `test_ux5_subflow_behavior.py` | 0 | 17 | 0 | 0 |
+| Segment F | `test_ux5_command_receipts.py`、`test_ux5_postgres_recovery.py` | 1 | 22 | 2 | 5 |
+| **`tests/modules/compliance` 合計** | 12 檔 | 1（見待補範圍） | **118** | **2** | **7** |
+
+### 既有略過項目（7 項，皆為 hosted 多連線 PostgreSQL 案例，本機未驗）
+
+1. `tests/modules/compliance/test_ux5_compliance_migration.py:77`
+2. `tests/modules/compliance/test_ux5_usage_review.py:489`
+3. `tests/modules/compliance/test_ux5_postgres_recovery.py:364`（`test_postgres_cross_process_original_receipts`）
+4. `tests/modules/compliance/test_ux5_postgres_recovery.py:403`（`test_postgres_current_authority_and_isolation`）
+5. `tests/modules/compliance/test_ux5_postgres_recovery.py:489`（`test_postgres_expired_incomplete_and_missing_evidence`）
+6. `tests/modules/compliance/test_ux5_postgres_recovery.py:522`（`test_postgres_competing_connections`）
+7. `tests/modules/compliance/test_ux5_postgres_recovery.py:565`（`test_postgres_rollback_at_every_write_and_commit`）
+
+新增案例零略過（5 passed, 0 skipped）。
+
+## 待補範圍（Task Brief 第 5 點）
+
+以下兩支既有測試檔**不在目前 `write_scopes` 內**，本輪未修改，因舊測資對「核准」的制度提案傳入 `filing_receipt_asset_id=None` 而觸發新守門 `409 COMPLIANCE_POLICY_PREREQUISITE_MISSING`：
+
+1. `tests/modules/compliance/test_ux5_command_receipts.py`
+   - 失敗案例：`test_multiple_uses_keep_their_own_policy_references_after_replacement`（L529 / L538 / L542）
+   - 建議最小調整（不放寬斷言）：`revise_policy(document, decision)` 中僅對 `"return"` 維持 `filing_receipt_asset_id=None`，`"approve"` 補入互斥的 `filing_receipt_asset_id`（例如 `template["filing_receipt_asset_id"]`）；並將 L567–L571 的 `filing_receipt` 缺失竄改測試目標從 `decisions[-1]` 改為 `"return"` 那筆（`decisions[-2]`），完整保留 `filing_receipt=None` 的收據驗證覆蓋。
+2. `tests/modules/compliance/test_ux5_postgres_recovery.py`
+   - 失敗案例：`test_seven_command_http_sequence_on_synthetic_fixture`（呼叫 `_issue`，L287 / L291）
+   - 同檔受影響的 hosted PG 略過案例：`test_postgres_cross_process_original_receipts`（呼叫 `_issue`）與 `test_postgres_current_authority_and_isolation`（L444）
+   - 建議最小調整（不放寬斷言）：於 `_issue`（L287）與 `test_postgres_current_authority_and_isolation`（L444）補上與 `document`/`training`/`decision` 內容互斥的 `filing_receipt_asset_id`。
+
+## 驗收對照（§0.7）
+
+| 驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼與證據 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 逐項重現結果與選定理由 | 本文第 2–3 節 | `b799d46a` 重現 G1–G11 全數 11 敗 → 選定優先序 2 的 G10 | DEV-17 重現腳本退出碼 1（11 failed） | 外部契約／畫面項目保留原卡 |
+| 修正前正式入口重現 | `test_ux5_usage_policy_gap_fix.py`（`85745648`） | 5 敗（`200 == 409`、`201 == 422`）→ 5 過 | `pytest` 退出碼 1 → 退出碼 0 | 無 |
+| 終態、版本、稽核與副作用 | `policy.py`、`service.py` `_propose`/`_policy_decide` | 缺回執可核准 → `409` 零寫入；補齊後版本 +1、稽核/收據/事件各 +1 | `test_missing_filing_receipt_blocks_approval_and_activation_until_supplemented` 通過 | 無 |
+| 舊核准、舊曝光與原政策可查 | `service.py` `_policy_decide`、`lookup_command_receipt` | 缺回執 v2 不可核准，v1 維持 `approved`，曝光 #1/#2 仍引 v1，原收據可查 | `test_incomplete_revision_preserves_prior_effective_policy_and_exposure_history` 通過 | 無 |
+| 未授權、過期版本與冪等重送 | `service.py` `_policy_decide`、`execute` | 無權角色 403、自核 403（+1 拒絕稽核）、舊版 412、同鍵重送 `replayed=true` 零新增、異文 409 | `test_unauthorized_roles_stale_version_and_idempotent_replay` 通過 | 無 |
+| 移除被取代判斷且無兩套路徑 | `policy.py::is_effective`、`effective_references` | 舊 `row["state"] == "approved"` 已取代 | grep 核對僅剩單一判定路徑 | 無 |
+| 模組全套與 v4 回歸退出 0 | 見分段測試結果 | 新增 5 過 0 略；v4 13 過 0 略；其他 10 檔通過；2 既有檔因舊測資 `filing_receipt_asset_id=None` 核准而失敗 | Segment A–E 與 v4 退出碼 0；Segment F 退出碼 1 | 待補範圍 2 檔與 7 項 hosted PG 略過項 |
+| 差異僅含核准範圍、同版 CI 與獨審 | `policy.py`、`service.py`、`test_ux5_usage_policy_gap_fix.py`、`ux5-usage-policy-gap-fix.md` | 本輪無推送、未改核准外檔案 | 本機分支待補範圍、推送、CI 與獨審 | 環境無推送憑證（Task Brief 第 8 點） |
+
+## 保留給母卡 UX5-COMPLIANCE
+
+- 獨立 `pending_effective` 狀態（允許核定與生效日分離），需搭配 `api/openapi.yaml` 與 `apps/admin/src/features/compliance/`（`api.ts`、`Policies.tsx`）。
+- UC-19 真實訓練完成來源整合與 UC-18 申報期限／保存年限／核決層級的公司核定。
+- G1–G9、G11 既有缺口、`UX5-FOUNDATION` 相依、S18.1–S18.3 畫面與瀏覽器驗證、真實外部回執及最終驗收。
