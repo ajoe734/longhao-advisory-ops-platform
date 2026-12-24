@@ -1384,3 +1384,515 @@ def test_uc15_d_e01_gap_g7_resolving_disputed_conversion_does_not_recalculate_on
         and Decimal(line_b["sales_award"]["amount"]) > 0,
         f"salesperson_id={line_b['salesperson_id']!r}, sales_award={line_b['sales_award']['amount']!r} after crm.conversion_decided=approved",
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: UC-15-G N01 & E01–E03
+# ---------------------------------------------------------------------------
+
+
+def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_snapshot(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+
+    # Create two synthetic trial policy drafts (A: marketing_decay_only, B: whole_pool_decay).
+    create_key_a = f"policy-a-{uuid4()}"
+    body_a = env.policy_body(policy_code="trial-ab-a", allocation_interpretation="marketing_decay_only")
+    resp_a = env.raw(
+        "POST", "/commissions/policies", authorization=auth("commission-operator"),
+        body=body_a, idempotency_key=create_key_a,
+    )
+    assert resp_a.status_code == 201
+    assert resp_a.headers["Idempotency-Replayed"] == "false"
+    policy_a, etag_a = resp_a.json(), resp_a.headers["ETag"]
+
+    resp_a_replay = env.raw(
+        "POST", "/commissions/policies", authorization=auth("commission-operator"),
+        body=body_a, idempotency_key=create_key_a,
+    )
+    assert resp_a_replay.status_code == 201
+    assert resp_a_replay.headers["Idempotency-Replayed"] == "true"
+    assert resp_a_replay.json()["id"] == policy_a["id"]
+
+    policy_b, etag_b = env.create_policy(
+        policy_code="trial-ab-b", allocation_interpretation="whole_pool_decay"
+    )
+
+    # Side-by-side A/B comparison binds one shared basis snapshot and never creates runs/entries.
+    compare = env.raw(
+        "POST",
+        "/commissions/previews",
+        authorization=auth("commission-operator"),
+        body={
+            "policy_id": policy_a["id"],
+            "compare_policy_id": policy_b["id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+            "recognition_ids": [],
+        },
+    )
+    assert compare.status_code == 201
+    comp = compare.json()
+    assert comp["live_payable"] is False
+    assert comp["a"]["basis_sha256"] == comp["b"]["basis_sha256"] == comp["basis_sha256"]
+    for side in (comp["a"], comp["b"]):
+        for line in side["lines"]:
+            assert (
+                Decimal(line["marketing_award"]["amount"])
+                + Decimal(line["sales_award"]["amount"])
+                + Decimal(line["company_retained"]["amount"])
+                == Decimal(line["base_pool"]["amount"])
+            )
+    assert len(env.m12_snapshot().runs) == 0
+    assert len(env.m12_snapshot().entries) == 0
+
+    # Policy approval negatives: maker self-approval, unauthorized role, stale ETag, hash mismatch.
+    ev = env.demo.asset("policy n01 approval evidence")
+    approval_body = {
+        "decision": "approve",
+        "policy_sha256": policy_a["policy_sha256"],
+        "approved_base_pool_rate": TRIAL_RATE,
+        "parameter_decision_evidence_asset_id": ev.asset_id,
+        "effective_from": policy_a["effective_from"],
+        "reason_code": "trial_policy_approved",
+    }
+    self_approve = env.raw(
+        "POST", f"/commissions/policies/{policy_a['id']}/approval",
+        authorization=COMMISSION_MAKER_CHECKER_AUTH, body=approval_body, if_match=etag_a,
+    )
+    assert self_approve.status_code == 403
+    assert self_approve.json()["code"] == "maker_checker_violation"
+
+    wrong_role = env.raw(
+        "POST", f"/commissions/policies/{policy_a['id']}/approval",
+        authorization=auth("finance-operator"), body=approval_body, if_match=etag_a,
+    )
+    assert wrong_role.status_code == 403
+
+    stale = env.raw(
+        "POST", f"/commissions/policies/{policy_a['id']}/approval",
+        authorization=auth("commission-approver"), body=approval_body, if_match='"99"',
+    )
+    assert stale.status_code == 412
+    assert stale.json()["code"] == "stale_version"
+    assert stale.json()["current_version"] == 1
+
+    bad_hash = env.raw(
+        "POST", f"/commissions/policies/{policy_a['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={**approval_body, "policy_sha256": "0" * 64},
+        if_match=etag_a,
+    )
+    assert bad_hash.status_code == 409
+    assert bad_hash.json()["code"] == "policy_content_mismatch"
+
+    # Distinct approver approves Policy A and rejects Policy B (retired).
+    approved_a = env.raw(
+        "POST", f"/commissions/policies/{policy_a['id']}/approval",
+        authorization=auth("commission-approver"), body=approval_body, if_match=etag_a,
+    )
+    assert approved_a.status_code == 200
+    assert approved_a.json()["state"] == "approved"
+    assert approved_a.json()["version"] == 2
+    assert approved_a.json()["unresolved_parameters"] == []
+
+    ev_b = env.demo.asset("policy b rejected")
+    rejected_b = env.raw(
+        "POST", f"/commissions/policies/{policy_b['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={
+            "decision": "reject",
+            "policy_sha256": policy_b["policy_sha256"],
+            "approved_base_pool_rate": TRIAL_RATE,
+            "parameter_decision_evidence_asset_id": ev_b.asset_id,
+            "effective_from": policy_b["effective_from"],
+            "reason_code": "decay_mode_not_selected",
+        },
+        if_match=etag_b,
+    )
+    assert rejected_b.status_code == 200
+    assert rejected_b.json()["state"] == "retired"
+    assert rejected_b.json()["version"] == 2
+
+    # Retired Policy B cannot start a live run; approved Policy A binds snapshot and still requires batch SoD.
+    retired_run = env.raw(
+        "POST", "/commissions/runs", authorization=auth("commission-operator"),
+        body={
+            "policy_id": policy_b["id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+        },
+    )
+    assert retired_run.status_code == 422
+    assert retired_run.json()["code"] == "policy_not_approved"
+
+    created_run = env.raw(
+        "POST", "/commissions/runs", authorization=auth("commission-operator"),
+        body={
+            "policy_id": policy_a["id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+        },
+    )
+    assert created_run.status_code == 202
+    run_id = created_run.json()["id"]
+    env.world.tick()
+    stored_run = env.m12_snapshot().runs[(env.tenant_id, run_id)]
+    assert stored_run.policy_id == policy_a["id"]
+    assert stored_run.policy_sha256 == approved_a.json()["policy_sha256"]
+    assert any(
+        ev.action == "m12.approve_commission_policy"
+        and ev.aggregate_id == policy_a["id"]
+        and ev.aggregate_version == 2
+        and ev.result == "succeeded"
+        for ev in env.m12_snapshot().audit_events
+    )
+
+
+def test_uc15_g_e01_unresolved_rate_or_decay_mode_blocks_formal_run_while_preserving_ab_comparison(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+
+    draft_no_rate, _ = env.create_policy(policy_code="trial-no-rate", base_pool_rate=None)
+    draft_no_mode, no_mode_etag = env.create_policy(
+        policy_code="trial-no-mode", allocation_interpretation="unresolved"
+    )
+
+    compare_key = f"ab-unresolved-{uuid4()}"
+    compare_body = {
+        "policy_id": draft_no_rate["id"],
+        "compare_policy_id": draft_no_mode["id"],
+        "period_start": period_start,
+        "period_end": period_end,
+        "revenue_cutoff_at": cutoff_iso,
+        "recognition_ids": [],
+    }
+    compare = env.raw(
+        "POST", "/commissions/previews", authorization=auth("commission-operator"),
+        body=compare_body, idempotency_key=compare_key,
+    )
+    assert compare.status_code == 201
+    assert compare.json()["live_payable"] is False
+    assert "policy:base_pool_rate" in compare.json()["a"]["unapproved_assumptions"]
+    assert "policy:allocation_interpretation" in compare.json()["b"]["unapproved_assumptions"]
+
+    ev = env.demo.asset("cannot approve unresolved mode")
+    approve_no_mode = env.raw(
+        "POST", f"/commissions/policies/{draft_no_mode['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={
+            "decision": "approve",
+            "policy_sha256": draft_no_mode["policy_sha256"],
+            "approved_base_pool_rate": TRIAL_RATE,
+            "parameter_decision_evidence_asset_id": ev.asset_id,
+            "effective_from": draft_no_mode["effective_from"],
+            "reason_code": "unresolved_mode_blocked",
+        },
+        if_match=no_mode_etag,
+    )
+    assert approve_no_mode.status_code == 409
+    assert approve_no_mode.json()["code"] == "policy_unresolved_rules"
+
+    for draft in (draft_no_rate, draft_no_mode):
+        blocked = env.raw(
+            "POST", "/commissions/runs", authorization=auth("commission-operator"),
+            body={
+                "policy_id": draft["id"],
+                "period_start": period_start,
+                "period_end": period_end,
+                "revenue_cutoff_at": cutoff_iso,
+            },
+        )
+        assert blocked.status_code == 422
+        assert blocked.json()["code"] == "policy_not_approved"
+    assert len(env.m12_snapshot().runs) == 0
+    assert len(env.m12_snapshot().jobs) == 0
+
+    # After approving a complete policy draft, formal runs unlock while prior A/B comparison stays intact.
+    draft_complete, complete_etag = env.create_policy(policy_code="trial-complete")
+    approved_complete, _ = env.approve_policy(draft_complete, complete_etag)
+    unlocked = env.raw(
+        "POST", "/commissions/runs", authorization=auth("commission-operator"),
+        body={
+            "policy_id": approved_complete["id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+        },
+    )
+    assert unlocked.status_code == 202
+
+    replay = env.raw(
+        "POST", "/commissions/previews", authorization=auth("commission-operator"),
+        body=compare_body, idempotency_key=compare_key,
+    )
+    assert replay.status_code == 201
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == compare.json()
+
+
+def test_uc15_g_e03_new_policy_version_preserves_old_run_policy_snapshot_and_paid_amounts(env: BonusPlatform):
+    customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+
+    shared_code = f"trial-versioned-{uuid4().hex[:6]}"
+    v1_draft, v1_etag = env.create_policy(
+        policy_code=shared_code,
+        base_pool_rate=TRIAL_RATE,
+        allocation_interpretation="marketing_decay_only",
+    )
+    v1_policy, _ = env.approve_policy(v1_draft, v1_etag, approved_base_pool_rate=TRIAL_RATE)
+
+    run1, _ = env.create_and_approve_run(v1_policy["id"], period_start, period_end, cutoff_iso)
+    payable = [e for e in env.entries_for_run(run1["id"]) if e["recipient_type"] in {"marketing", "sales"}]
+    batch1, batch1_etag = env.create_payout_batch([run1["id"]], period_start)
+    approved_batch1, _ = env.approve_payout_batch(batch1["id"], batch1_etag)
+    ack1, _, _ = env.acknowledge_payout_batch(
+        approved_batch1,
+        status="accepted",
+        accepted_entry_ids=[e["id"] for e in payable],
+        rejected_entry_ids=[],
+    )
+    assert ack1.status_code == 202
+
+    before = env.m12_snapshot()
+    stored_v1_before = before.policies[(env.tenant_id, v1_policy["id"])]
+    stored_run1_before = before.runs[(env.tenant_id, run1["id"])]
+    stored_batch1_before = before.payout_batches[(env.tenant_id, batch1["id"])]
+
+    # Create and approve Policy v2 with higher trial rate (15%) and future effective date.
+    next_year_start = seed.iso(
+        env.demo.now.replace(year=env.demo.now.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    )
+    v2_draft, v2_etag = env.create_policy(
+        policy_code=shared_code,
+        base_pool_rate=TRIAL_RATE_V2,
+        allocation_interpretation="whole_pool_decay",
+        effective_from=next_year_start,
+    )
+    v2_policy, _ = env.approve_policy(
+        v2_draft, v2_etag, approved_base_pool_rate=TRIAL_RATE_V2, effective_from=next_year_start
+    )
+    assert env.m12_snapshot().policies[(env.tenant_id, v2_policy["id"])].policy_version == 2
+
+    # Old Policy v1, Run 1 snapshot, entries and paid batch are completely unchanged.
+    after = env.m12_snapshot()
+    assert after.policies[(env.tenant_id, v1_policy["id"])] == stored_v1_before
+    assert after.runs[(env.tenant_id, run1["id"])] == stored_run1_before
+    assert after.payout_batches[(env.tenant_id, batch1["id"])] == stored_batch1_before
+    assert after.entries == before.entries
+    assert after.payout_lines == before.payout_lines
+
+    # A/B comparison highlights cost delta between v1 and v2 without touching Run 1.
+    compare = env.raw(
+        "POST",
+        "/commissions/previews",
+        authorization=auth("commission-operator"),
+        body={
+            "policy_id": v1_policy["id"],
+            "compare_policy_id": v2_policy["id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+            "recognition_ids": [],
+        },
+    )
+    assert compare.status_code == 201
+    assert Decimal(compare.json()["delta"]["amount"]) > 0
+
+    # Late refund on Run 1's recognition still reverses using Policy v1 (10%: -15 / -35), NOT v2 (15%).
+    recognition_id = next(iter(env.m14_snapshot().revenue_recognitions.values())).id
+    refund_id, _, _, _ = env.confirm_earned_refund(customer, recognition_id, 500)
+    trace = env.raw(
+        "GET", f"/commissions/refunds/{refund_id}/trace", authorization=auth("commission-operator")
+    )
+    assert trace.status_code == 200
+    by_id = {e["id"]: e["recipient_type"] for e in payable}
+    for item in trace.json()["items"]:
+        expected = "-15" if by_id[item["original_entry_id"]] == "marketing" else "-35"
+        assert item["proposed_adjustment"] == money(expected)
+
+
+@product_gap(
+    "G8",
+    "approve_commission_policy permits approving policies with age_anchor='unresolved' and year3_assisted_marketing_rule='unresolved'",
+)
+def test_uc15_g_n01_gap_g8_policy_approval_allows_unresolved_age_anchor_and_year3_rule(env: BonusPlatform):
+    draft, etag = env.create_policy(
+        policy_code="trial-unresolved-cohort",
+        age_anchor="unresolved",
+        year3_assisted_marketing_rule="unresolved",
+    )
+    ev = env.demo.asset("approve with unresolved cohort rules")
+    resp = env.raw(
+        "POST",
+        f"/commissions/policies/{draft['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={
+            "decision": "approve",
+            "policy_sha256": draft["policy_sha256"],
+            "approved_base_pool_rate": TRIAL_RATE,
+            "parameter_decision_evidence_asset_id": ev.asset_id,
+            "effective_from": draft["effective_from"],
+            "reason_code": "incomplete_policy_test",
+        },
+        if_match=etag,
+    )
+    require_spec(
+        resp.status_code in {409, 422},
+        f"status={resp.status_code}, state={resp.json().get('state')!r}, unresolved_parameters={resp.json().get('unresolved_parameters')}",
+    )
+
+
+@product_gap(
+    "G9",
+    "approve_commission_policy rejects decision='request_changes' (reject retires permanently) and exposes no GET /commissions/policies/{id}",
+)
+def test_uc15_g_e01_gap_g9_policy_return_for_revision_not_supported(env: BonusPlatform):
+    draft, etag = env.create_policy(policy_code="trial-return-revision", base_pool_rate=None)
+    ev = env.demo.asset("return policy for revision")
+    resp = env.raw(
+        "POST",
+        f"/commissions/policies/{draft['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={
+            "decision": "request_changes",
+            "policy_sha256": draft["policy_sha256"],
+            "approved_base_pool_rate": TRIAL_RATE,
+            "parameter_decision_evidence_asset_id": ev.asset_id,
+            "effective_from": draft["effective_from"],
+            "reason_code": "missing_rate_return",
+        },
+        if_match=etag,
+    )
+    require_spec(
+        resp.status_code == 200,
+        f"status={resp.status_code}, detail={resp.json().get('detail')!r}",
+    )
+
+
+@product_gap(
+    "G10",
+    "create_commission_run allows settling the exact same recognition_id twice across two runs with a slightly different revenue_cutoff_at",
+)
+def test_uc15_g_e02_gap_g10_same_recognition_can_be_settled_twice_across_runs(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    recognition_id = next(iter(env.m14_snapshot().revenue_recognitions.values())).id
+
+    run1, _ = env.create_and_approve_run(
+        env.business["commission_policy_id"],
+        period_start,
+        period_end,
+        cutoff_iso,
+        recognition_ids=[recognition_id],
+    )
+    assert run1["state"] == "approved"
+
+    later_cutoff = seed.iso(datetime.fromisoformat(cutoff_iso.replace("Z", "+00:00")) + timedelta(seconds=1))
+    run2_resp = env.raw(
+        "POST",
+        "/commissions/runs",
+        authorization=auth("commission-operator"),
+        body={
+            "policy_id": env.business["commission_policy_id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": later_cutoff,
+            "recognition_ids": [recognition_id],
+        },
+    )
+    if run2_resp.status_code == 202:
+        env.world.tick()
+    entries_for_rec = [
+        e for e in env.m12_snapshot().entries.values() if e.recognition_id == recognition_id
+    ]
+    require_spec(
+        run2_resp.status_code in {409, 422} and len(entries_for_rec) == 3,
+        f"run2_status={run2_resp.status_code}, entries_for_same_recognition={len(entries_for_rec)} (expected 3)",
+    )
+
+
+@product_gap(
+    "G11",
+    "create_commission_run does not enforce policy effective_from against the run period or cutoff",
+)
+def test_uc15_g_e03_gap_g11_new_policy_effective_from_not_enforced_against_run_period(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+
+    next_year_start = seed.iso(
+        env.demo.now.replace(year=env.demo.now.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    )
+    future_draft, future_etag = env.create_policy(
+        policy_code="trial-future-policy",
+        base_pool_rate=TRIAL_RATE_V2,
+        effective_from=next_year_start,
+    )
+    future_policy, _ = env.approve_policy(
+        future_draft, future_etag, approved_base_pool_rate=TRIAL_RATE_V2, effective_from=next_year_start
+    )
+    run_resp = env.raw(
+        "POST",
+        "/commissions/runs",
+        authorization=auth("commission-operator"),
+        body={
+            "policy_id": future_policy["id"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "revenue_cutoff_at": cutoff_iso,
+        },
+    )
+    require_spec(
+        run_resp.status_code in {409, 422},
+        f"status={run_resp.status_code} accepted future policy effective_from={next_year_start} for period={period_start}..{period_end}",
+    )
+
+
+@product_gap(
+    "G12",
+    "approve_commission_policy allows retroactive effective_from overlapping already-paid runs without authorization guard or batch diff",
+)
+def test_uc15_g_e03_gap_g12_retroactive_policy_approval_overlapping_settled_period_is_not_guarded(env: BonusPlatform):
+    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    shared_code = f"trial-retro-{uuid4().hex[:6]}"
+    v1_draft, v1_etag = env.create_policy(policy_code=shared_code, base_pool_rate=TRIAL_RATE)
+    v1_policy, _ = env.approve_policy(v1_draft, v1_etag, approved_base_pool_rate=TRIAL_RATE)
+    run1, _ = env.create_and_approve_run(v1_policy["id"], period_start, period_end, cutoff_iso)
+    payable = [e["id"] for e in env.entries_for_run(run1["id"]) if e["recipient_type"] in {"marketing", "sales"}]
+    batch1, batch1_etag = env.create_payout_batch([run1["id"]], period_start)
+    approved_batch1, _ = env.approve_payout_batch(batch1["id"], batch1_etag)
+    ack1, _, _ = env.acknowledge_payout_batch(
+        approved_batch1, status="accepted", accepted_entry_ids=payable, rejected_entry_ids=[]
+    )
+    assert ack1.status_code == 202
+
+    prior_year_start = seed.iso(
+        env.demo.now.replace(year=env.demo.now.year - 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    )
+    v2_draft, v2_etag = env.create_policy(
+        policy_code=shared_code, base_pool_rate=TRIAL_RATE_V2, effective_from=prior_year_start
+    )
+    ev = env.demo.asset("retroactive policy approval without guard")
+    resp = env.raw(
+        "POST",
+        f"/commissions/policies/{v2_draft['id']}/approval",
+        authorization=auth("commission-approver"),
+        body={
+            "decision": "approve",
+            "policy_sha256": v2_draft["policy_sha256"],
+            "approved_base_pool_rate": TRIAL_RATE_V2,
+            "parameter_decision_evidence_asset_id": ev.asset_id,
+            "effective_from": prior_year_start,
+            "reason_code": "retroactive_change_no_auth",
+        },
+        if_match=v2_etag,
+    )
+    require_spec(
+        resp.status_code in {409, 422},
+        f"status={resp.status_code}, state={resp.json().get('state')!r}, effective_from={resp.json().get('effective_from')!r}",
+    )
