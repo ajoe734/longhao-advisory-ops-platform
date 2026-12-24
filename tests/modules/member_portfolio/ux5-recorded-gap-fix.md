@@ -71,28 +71,32 @@ PYTHONPATH=.:apps/api/src python -m pytest -p no:cacheprovider -q \
 
 ## 實跑結果
 
-Python 3.12.3、pytest 9.2.0，前景分段執行。修正提交為 `adc99ad1`，再以 `d358a5d3` 併入 `origin/dev@3d445536`。併入內容沒有改動本模組，但改了決策收件，因此重跑使用決策收件的兩個檔案。
+Python 3.12.3、pytest 9.2.0、Node 22.23.5，全部在前景執行。版本為 `ddeff716`，已併入 `origin/dev@a858c51b`，之後只修改說明檔。Python 命令都先設 `PYTHONPATH=.:apps/api/src`，並加 `-p no:cacheprovider -q -rs`。
 
-| 對象 | 版本 | 結果 |
+| 對象 | 退出碼 | 結果 |
 |---|---|---|
-| `test_ux5_recorded_gap_fix.py` | `d358a5d3` | 7 通過、0 略過 |
-| `test_ux5_member_subflow_behavior.py` | `d358a5d3` | 18 通過、23 xfail、**1 失敗**，退出碼 1 |
-| 模組其餘 6 個 pytest 檔 | `adc99ad1` | 92 通過、0 略過 |
-| `qa/test_ux_v4_member_portfolio.py`、`qa/test_ux_v4_member_research.py` | `adc99ad1` | 10 通過、0 略過 |
-| 模組 4 個 Node 測試檔 | `adc99ad1` | 136 通過、0 略過 |
-| `git diff --check`、`python3 -B scripts/check_public_repository.py` | `adc99ad1` | 退出碼 0 |
+| `test_ux5_recorded_gap_fix.py`（本卡新增） | 0 | 7 通過、0 略過 |
+| `test_ux5_member_subflow_behavior.py`，依案例順序分四段 | 各 0 | 19 通過、23 xfail、0 略過。G5 為一般通過 |
+| `test_ux5_authorization_recovery.py` | 0 | 11 通過、0 略過 |
+| `test_ux5_execution_outcome_http.py` | 0 | 17 通過、0 略過 |
+| `test_ux5_execution_outcomes.py` | 0 | 12 通過、0 略過 |
+| `test_ux5_execution_view.py` | 0 | 23 通過、0 略過 |
+| `test_ux5_http_preconditions.py` | 0 | 3 通過、0 略過 |
+| `test_ux5_member_postgres_store.py` | 0 | 26 通過、0 略過 |
+| **模組 Python 合計** | 0 | **118 通過、23 xfail、0 略過** |
+| `qa/test_ux_v4_member_portfolio.py`、`qa/test_ux_v4_member_research.py` | 0 | 10 通過、0 略過 |
+| `node --test tests/modules/member_portfolio/ux5-*.test.mjs` | 0 | 136 通過、0 略過 |
+| `git diff --check`、`python3 -B scripts/check_public_repository.py` | 0 | 通過 |
 
-唯一的失敗是 `uc09_b_n01_gap_staff_see_which_source_expired_and_when` 的 `XPASS(strict)`：G5 已修好，原斷言通過，但 xfail 標記還在。
+模組沒有既有略過項目。剩餘 23 例 xfail 對應 22 項缺口：G1 至 G4、G6 至 G23，其中 G7 有兩例。標記限定 `SpecGap` 且為 strict，因此其他錯誤或意外通過都會使測試失敗。
 
-## 待補範圍
+主機負載高時，單檔也會超過十分鐘的前景上限。逾時的執行沒有測試失敗，都已改為較小的分段重跑到結束，上表只列完整結果。
 
-以下兩個檔案不在 `write_scopes`，補齊前不送審：
-
-- `tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py`：只刪除第 580 行的 `@product_gap("G5", ...)`，斷言不變。暫存副本刪除後，該例與三個相鄰案例都通過。
-- `tests/modules/member_portfolio/ux5-member-subflow-behavior.md`：把 G5 標為已由本卡修正，並更新缺口與 xfail 的數量。
+移除標記前，`d358a5d3` 的 G5 案例是 `XPASS(strict)`，退出碼 1。[test_ux5_member_subflow_behavior.py](test_ux5_member_subflow_behavior.py) 的差異只有刪除 `@product_gap("G5", ...)` 一行，斷言與其他標記不變。
 
 ## 未驗證與接回
 
-- 單次完整執行、同版 CI 與獨立審查都還沒有結果。本卡沒有瀏覽器驗證。
+- 單次完整執行以同版 CI 為準，結果與獨立審查記在 PR 與 handoff。本卡沒有瀏覽器驗證。
+- 重跑期間 dev 前進到 `6ab5e3f1`，改了匹配與客服模組，沒有改本模組，因此不再併入。與該版合併後的結果沒有在本機驗證，以 PR 的 CI 為準。
 - 撤回後重新授權並綁定新來源時，主管看得到的 `source_history` 包含撤回前綁定的來源。`e00cba93` 在 `active` 狀態已是如此，修正後 `source_stale` 狀態也相同。是否只給目前授權下的歷史，請在母卡決定。
 - G2、G4、G7、G19、G22、G23 與其餘 16 項缺口接回 UX5-MEMBER。母卡的相依、畫面與正式驗收都保留。
