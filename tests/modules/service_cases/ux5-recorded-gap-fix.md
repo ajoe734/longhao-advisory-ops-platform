@@ -4,15 +4,19 @@
 
 ## 基準與提交資訊
 
-- 分支：`antigravity2/ux5-service-dev-21`
-- 工作樹：`.artifacts/worktrees/auto/antigravity2-ux5-service-dev-21`
-- 開工基準 SHA：`0d05083221ad4597baebe8fded78601e0ca85200`（已驗證包含 `23e45969dfe79910f17790839f462ca072582858`，`git merge-base --is-ancestor` 退出 0）。期間 `origin/dev` 前進至 `b5437d063c807591f95df925000bb54d2dda9246`（無關 PR #524 `UX5-ATTRIBUTION-DEV-14`），依分支策略保留原基準。
-- Commit 1（最小重現測試，修改前 6/6 失敗）：`66e1fd2339cbf36fba0fbb7002e8cd9ddac036a4`
-- Commit 2（M13 產品修正）：`afcbfc4770c8d89a4d0d649d1c7cf8657c0c2635`
-- Commit 3（初版 G13 證據文件與範圍回報）：`962bb7c0a86cf03ad400e9331df3316fe4a7ca3a`
-- Commit 4（更新兩處舊版 0-audit 斷言）：`d4a759f17ad5329f42e4ac6440185869cd8b8f73`
-- Commit 5：本文件（完整候選 SHA 以 `git rev-parse HEAD` 為準）。
-- **環境與推送說明**：本地實作、兩處舊版 0-audit 斷言更新與全套分段測試皆已全綠通過（退出碼 0）。本環境無 GitHub 推送憑證，依派工第 7 點僅在本卡分支建立本地提交並保持工作樹乾淨，未嘗試推送或 `handoff`；待 Supervisor 安排 Claude2 沿同一分支 `antigravity2/ux5-service-dev-21` 推送，並交由未參與實作與推送之合格者獨立審查。
+- 候選分支：`claude2/ux5-service-dev-21`，以 merge commit `c7d294cd` 併入原分支 `antigravity2/ux5-service-dev-21`，原 commit SHA 全數保留。
+- 開工基準：`0d05083221ad4597baebe8fded78601e0ca85200`（含 `23e45969dfe79910f17790839f462ca072582858`）。候選已含 `origin/dev` 的 `b799d46a`。
+
+| Commit | 內容 |
+| --- | --- |
+| `66e1fd23` | G13 最小重現測試，修正前 6/6 失敗 |
+| `afcbfc47` | M13 產品修正 |
+| `962bb7c0`、`03fa26ba` | 證據文件前兩版 |
+| `d4a759f1` | 更新兩處舊版 0-audit 斷言 |
+| `6dd3c5ef` → `d4158416` | 未指派專業人員可分辨案件是否存在：重現 → 修正 |
+| `410869b2` → `027fb03a` | 佐證不存在的拒絕沒有稽核：重現 → 修正。另加 PostgreSQL 保留驗證 |
+
+本文件之後的 commit 只改本文件，最後測試的產品碼版本是 `027fb03af1923b24fed7abcc9fc36003aad18a2e`。
 
 ## DEV-20 缺口表 G13 原文與範圍核對
 
@@ -75,6 +79,24 @@ test_single_unified_rejection_audit_path
   -> AssertionError: assert False (hasattr(ServiceCaseService, '_record_rejection'))
 ```
 
+### 3. 交接後審核補充的兩項重現
+
+`6dd3c5ef`（產品碼仍為 `afcbfc47`）：未指派的 `analyst` 與 `compliance_reviewer` 呼叫結案與記錄履約，案件存在時回 403，不存在時回 404，兩個參數案例都失敗。
+
+`410869b2`（產品碼為 `d4158416`）：
+
+```bash
+PYTHONPATH=.:apps/api/src .venv/bin/python -m pytest tests/modules/service_cases/test_ux5_recorded_gap_fix.py -q -rs --tb=short -p no:cacheprovider -k "missing_evidence or postgres"
+```
+
+```text
+test_missing_evidence_refusals_are_audited_with_case_identity
+  -> assert len(added) == 1  /  AssertionError: assert 0 == 1
+1 failed, 1 passed, 8 deselected in 15.85s
+```
+
+通過的一例是 `test_rejection_audit_survives_postgres_rollback`。它驗證既有修正在 PostgreSQL 上成立，不是缺陷重現。
+
 ## 修正摘要（`apps/api/src/modules/service_cases/service.py`）
 
 1. **刪除舊路徑 `_audit_failure` 並統一為 `_record_rejection`**：移除原本寫入 `aggregate_type="security"` 且漏傳 `aggregate_id` 的 `_audit_failure`，改以單一 `_record_rejection(..., aggregate_type="service_case", aggregate_id=...)` 與 `_check_access(...)` 處理所有拒絕稽核。`service.py` 內無任何 `_audit_failure` 殘留；`postgres_repository.py:62` 僅剩一行歷史註解文字提及 `_audit_failure`（無程式呼叫，且該檔不在核准 `write_scopes` 內，未修改）。
@@ -86,37 +108,39 @@ test_single_unified_rejection_audit_path
    - `get_service_costs`：改呼叫 `_record_rejection(..., aggregate_id=None)`（保留既有 `test_ux5_cost_http.py:95` 與 `test_ux5_service_costs.py:328` 對 `aggregate_id is None` 的斷言）。
 3. **保留既有前置驗證順序與 Webhook 行為**：`Idempotency-Key` 格式／重複檢查仍維持於 `_run_command` 的交易前抛出 422（不寫稽核雜訊）；`receive_service_response_receipt` 未更動（既有 webhook 測試明確要求 422/403/409 快照不變）。
 4. **消除客戶端 404 存在性洩漏**：`_stored_case` 原先回傳 `"service case was not found"`，而 `_authorize_case_actor` 回傳 `"resource was not found"`，使非本人客戶可區分案件是否存在。統一 `_stored_case` 為 `NotFoundError("resource was not found")`，與跨租戶與無權限拒絕行為一致。
+5. **消除未指派專業人員的存在性洩漏**：`resolve_service_case` 與 `record_service_fulfillment` 改經 `_case_visible_to_staff` 取得案件。看不到該案的專業人員，不論案件是否存在都得到相同的 403。可讀取全部案件的客服人員仍會收到 404。
+6. **佐證不存在的拒絕納入稽核**：`add_case_interaction`（`content_asset_id`、`recording_consent_evidence_id`）與 `escalate_service_case`（`minimum_necessary_context_asset_id`）的 `evidence_not_found` 移入 `mutate`，與建案、結案、重開一致。狀態碼、原因碼與欄位不變，仍先於案件查詢與版本檢查。
 
 ## 修正後驗證結果（§0.7 對照表）
 
-環境：Python 3.12.3、pytest 9.2.0、`.venv/bin/python`、合成資料與假供應商；`test_ux5_persistence_recovery.py` 使用 `pgserver` 暫存 PostgreSQL 16。全部指令均加上 `PYTHONPATH=.:apps/api/src`。
+環境：Python 3.12.3、合成資料與假供應商，PostgreSQL 案例使用 `pgserver` 暫存 PostgreSQL 16。測試皆在 `027fb03a` 前景分段執行。
 
-| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與結果 | 未驗項與限制 |
 | --- | --- | --- | --- | --- |
-| 引用 G13 原文並列出最新主線重現結果 | `ux5-service-subflow-behavior.md:168,404-434` | `0d050832` 重現 6/6 失敗（均 `audits 0`） | 見本文「DEV-20 缺口表 G13 原文與範圍核對」與「修正前重現命令與輸出」 | 無 |
-| 修正前從正式 HTTP／服務入口重現失敗並留命令與輸出 | `test_ux5_recorded_gap_fix.py`（Commit 1 `66e1fd23`） | DEV-20 探針 6 failed (`audits 0`)；`test_ux5_recorded_gap_fix.py` 6 failed（退出 1） | `task-69`（探針，退出 1，76.36s）、`task-129`（專測，退出 1，25.49s）及客戶端 Oracle 單例（退出 1，2.73s） | 無 |
-| 修正後同一案例通過，每次業務拒絕恰有一筆稽核（操作者、動作、原因碼、可辨識案件） | `service.py` `_record_rejection`、`_check_access`、`_run_command` 及 12 個 command | `6 failed` → `6 passed, 0 failed, 0 skipped`；DEV-20 探針 M13 `5 passed`（均 `audits 1`） | `test_ux5_recorded_gap_fix.py`（`d4a759f1`）退出 0（22.99s）；前輪 `afcbfc47` DEV-20 G13 探針退出 1（M13 5 pass / M14 `refund_approval` 1 fail，77.39s） | M14 `refund_approval` 屬範圍外 `finance_control/service.py` |
-| 業務拒絕不改變案件狀態與版本且不產生對外事件 | `service.py` `_run_command`、`test_ux5_recorded_gap_fix.py` `_assert_single_rejection` | 通過：比對排除 `audit_events` 後之完整 `StoreState`、`status`、`version`、`outbox` 皆完全相同 | 同上 `test_ux5_recorded_gap_fix.py` 退出 0（22.99s）；PG16 `test_ux5_persistence_recovery.py` 10 passed（47.09s，退出 0） | 僅測合成租戶與本機 `pgserver`，未連正式 DB |
-| 包含越權遭拒、過期版本遭拒及同命令重送不重複建立資料的負向案例 | `test_ux5_recorded_gap_fix.py`、`test_ux5_idempotency_headers.py`、`test_ux5_annual_review.py` | 3 項負向專測全數從失敗轉通過；2 處舊版 0-audit 斷言已更新並驗證拒絕稽核與重送無副作用 | `test_ux5_recorded_gap_fix.py` 6 passed（22.99s，退出 0）；Segment G 38 passed（45.82s，退出 0） | 無 |
-| 跨租戶或無權限的拒絕回應不洩漏案件是否存在 | `service.py` `_stored_case` 統一訊息；`test_unauthorized_and_cross_tenant_refusals_do_not_leak_case_existence` | 發現並消除 `"service case was not found"` vs `"resource was not found"` 差異；跨租戶 404 與受害租戶 0 筆稽核通過 | 同上 `test_ux5_recorded_gap_fix.py` 退出 0（22.99s） | 無 |
-| 被取代的稽核寫法已刪除且模組內無新舊兩套路徑 | `service.py` 移除 `_audit_failure` | `hasattr(ServiceCaseService, '_audit_failure')` 為 `False`；`_record_rejection` 為唯一拒絕稽核路徑 | `grep -rn "_audit_failure" apps/api/src/modules/service_cases/` 僅剩 `postgres_repository.py:62` 一行歷史註解 | `postgres_repository.py` 不在 `write_scopes`，註解未改 |
-| `tests/modules/service_cases` 全套與 `qa/test_ux_v4_service.py` 退出 0，新增案例零略過 | 分段前景執行（見下表，皆於 `d4a759f1` 執行） | 新增 6/0/0；`tests/modules/service_cases` 20 檔合計 **331 passed / 0 failed / 0 skipped**（全數退出 0）；`qa/test_ux_v4_service.py` **5 passed / 0 failed / 0 skipped**（退出 0） | 全數區段退出 0；既有略過項目：無 | 無 |
-| 差異只含核准範圍且同版 CI 通過並由未參與實作與推送者獨立審查 | `git diff --name-only origin/dev...HEAD` | 僅含 5 個核准檔案：`service.py`、`test_ux5_recorded_gap_fix.py`、`test_ux5_idempotency_headers.py`、`test_ux5_annual_review.py`、`ux5-recorded-gap-fix.md`；`validate_contracts.py`、`check_public_repository.py`、`git diff --check` 退出 0 | `validate_contracts.py` 退出 0（14 modules, 240 ops, 407 schemas, 64 events, 447 positive / 475 negative）；`check_public_repository.py` 退出 0（2291 files） | 本環境無推送憑證；尚未推送、未跑 hosted CI、未獨審 |
+| 引用 G13 原文並列出最新主線重現 | `ux5-service-subflow-behavior.md` G13 列與重現清單 | `0d050832` 6 例皆 `audits 0` | 見上方兩節 | 無 |
+| 修正前從正式入口重現失敗 | `test_ux5_recorded_gap_fix.py` | `66e1fd23` 6 failed、`6dd3c5ef` 2 failed、`410869b2` 1 failed | 見上方重現三節 | 無 |
+| 每次業務拒絕恰有一筆稽核，含操作者、動作、原因碼與案件 | `_record_rejection`、`_check_access`、`_run_command` | 專測 10 passed。DEV-20 G13 探針 M13 5 例由 `audits 0` 變為 `audits 1` | 專測退出 0。探針 5 passed / 1 failed，退出 1，失敗的是 M14 `refund_approval` | 新建案被拒時尚無案件，`aggregate_id` 為空。M14 不在範圍 |
+| 拒絕稽核在業務交易回復後保留 | `_record_rejection` 另開交易 | PostgreSQL 上 403、412、409 各只新增 1 筆 `core.audit_event`，案件、outbox、冪等列數不變 | `test_rejection_audit_survives_postgres_rollback` 通過 | 暫存資料庫，非正式環境 |
+| 拒絕不改變狀態與版本，不產生對外事件 | `_assert_single_rejection` | 除 `audit_events` 外完整 `StoreState` 相同 | 專測退出 0 | 無 |
+| 越權、過期版本、重送不重複建立 | 專測第 1–4 例，以及 `test_ux5_idempotency_headers.py`、`test_ux5_annual_review.py` | 失敗轉通過 | 專測與 G 段退出 0 | 無 |
+| 拒絕回應不洩漏案件是否存在 | `_stored_case`、`_case_visible_to_staff` | 跨租戶、無權限員工、他人客戶、未指派專業人員的回應內容相同 | 兩個 `do_not_leak_case_existence` 測試通過 | 無 |
+| 舊稽核寫法已刪除 | `_audit_failure` 已移除 | `service.py` 只剩 `_record_rejection` | `grep -rn "_audit_failure" apps/api/src/modules/service_cases` 只剩 `postgres_repository.py:62` 註解 | 該檔不在範圍，註解未改 |
+| 模組全套與 `qa/test_ux_v4_service.py` | 見下表 | 335 passed / 0 failed / 0 skipped，qa 5 passed | 全部退出 0 | 無略過項目 |
+| 差異只含核准範圍，CI 與獨立審查 | `git diff --name-only origin/dev HEAD` | 5 個核准檔案 | `validate_contracts.py`、`check_public_repository.py`、`git diff --check` 退出 0 | hosted CI 與獨立審查於推送後進行 |
 
-### 分段測試明細（於 `d4a759f1` 執行，全部 0 skipped，既有略過項目：無）
+### 分段測試明細（`027fb03a`）
 
 | 區段 | 檔案 | 通過 | 失敗 | 略過 | 耗時 | 退出碼 |
 | --- | --- | --- | --- | --- | --- | --- |
-| New | `test_ux5_recorded_gap_fix.py` | 6 | 0 | 0 | 22.99s | 0 |
-| A | `test_m13_case_timeline.py`, `test_m13_contract_worker_http.py`, `test_m13_security_automation.py`, `test_m13_uat.py`, `test_m13_ui_contract.py` | 50 | 0 | 0 | 75.98s | 0 |
-| B | `test_ux5_closure_evidence.py`, `test_ux5_cost_composition.py`, `test_ux5_cost_http.py`, `test_ux5_cost_provider_injection.py`, `test_ux5_cost_transactions.py`, `test_ux5_service_costs.py` | 148 | 0 | 0 | 165.70s | 0 |
-| C | `test_ux5_crm_annual_lifecycle.py`, `test_ux5_json_request_contract.py`, `test_ux5_qualification_provider_injection.py`, `test_ux5_storage_codec.py` | 60 | 0 | 0 | 164.08s | 0 |
-| D | `test_ux5_persistence_recovery.py`（暫存 PG16 `pgserver`） | 10 | 0 | 0 | 47.09s | 0 |
-| E | `test_ux5_service_subflow_behavior.py` | 19 | 0 | 0 | 350.48s | 0 |
-| G | `test_ux5_idempotency_headers.py`, `test_ux5_annual_review.py` | 38 | 0 | 0 | 45.82s | 0 |
-| **合計** | `tests/modules/service_cases` 全套（20 檔） | **331** | **0** | **0** | — | **0** |
-| F | `qa/test_ux_v4_service.py` | 5 | 0 | 0 | 90.29s | 0 |
-| G13 Probe（前輪 `afcbfc47`） | DEV-20 文件內嵌 `test_g13`（M13 5 例 + M14 1 例） | 5 | 1 | 0 | 77.39s | 1 |
+| New | `test_ux5_recorded_gap_fix.py` | 10 | 0 | 0 | 17.22s | 0 |
+| A | `test_m13_*.py`（5 檔） | 50 | 0 | 0 | 29.93s | 0 |
+| B | `test_ux5_closure_evidence.py`、`test_ux5_cost_*.py`（4 檔）、`test_ux5_service_costs.py` | 148 | 0 | 0 | 48.61s | 0 |
+| C | `test_ux5_crm_annual_lifecycle.py`、`test_ux5_json_request_contract.py`、`test_ux5_qualification_provider_injection.py`、`test_ux5_storage_codec.py` | 60 | 0 | 0 | 42.28s | 0 |
+| D | `test_ux5_persistence_recovery.py` | 10 | 0 | 0 | 16.96s | 0 |
+| E | `test_ux5_service_subflow_behavior.py` | 19 | 0 | 0 | 161.30s | 0 |
+| G | `test_ux5_idempotency_headers.py`、`test_ux5_annual_review.py` | 38 | 0 | 0 | 18.21s | 0 |
+| **合計** | `tests/modules/service_cases` 20 檔 | **335** | **0** | **0** | — | **0** |
+| F | `qa/test_ux_v4_service.py` | 5 | 0 | 0 | 48.42s | 0 |
 
 ## 既有測試更新與範圍外保留項
 
@@ -135,7 +159,12 @@ test_single_unified_rejection_audit_path
 1. **`apps/api/src/modules/finance_control/service.py`（`_authorize` — G13 `refund_approval`）**
    - 屬 M14 財會模組，依派工第 4 點明確禁止跨領域修改，仍維持 `audits 0`，應交回 `UX5-REFUND` / M14 處理。
 
+2. **沒有業務拒絕稽核的入口**
+   - 格式與必填檢查（欄位、`Idempotency-Key`、部分命令的 `If-Match`）在交易前回 4xx，不寫稽核。
+   - 供應商回條 `receive_service_response_receipt` 的簽章與佐證拒絕維持原行為，既有測試要求拒絕後快照不變。
+   - 除 `get_service_costs` 外，讀取入口遭拒仍不寫稽核。G13 只列命令，本卡未擴大。
+
 ## 保留給原卡 `UX5-SERVICE` 與後續接手
 
-- 本卡僅完成 M13 業務拒絕稽核路徑（G13 的 M13 部分）與客戶端 404 存在性洩漏修正；其餘 DEV-20 缺口（G1–G12、G14–G19）、G13 的 M14 部分、S14.1–S14.3 前端畫面、正式供應商、完整 UAT 及 `UX5-FOUNDATION` 相依皆保留給原卡 `UX5-SERVICE`。
-- 後續步驟：本分支與全套測試已在本地就緒 → 由 Supervisor 安排 Claude2 推送 `antigravity2/ux5-service-dev-21` → 由未參與實作與推送者進行獨立審查與同版 CI。
+- 本卡僅完成 M13 業務拒絕稽核路徑（G13 的 M13 部分）與案件存在性洩漏修正；其餘 DEV-20 缺口（G1–G12、G14–G19）、G13 的 M14 部分、S14.1–S14.3 前端畫面、正式供應商、完整 UAT 及 `UX5-FOUNDATION` 相依皆保留給原卡 `UX5-SERVICE`。
+- 後續步驟：由未參與實作與推送者（Codex）獨立審查，並以同一 SHA 的 hosted CI 為準。合併後把剩餘缺口接回 `UX5-SERVICE`。
