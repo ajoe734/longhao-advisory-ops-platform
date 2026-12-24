@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 from longhao_platform.types import Command, CommandResult, PlatformError, Principal
 
-from .quotes import FixedTerms, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview
+from .quotes import FixedTerms, PlanEvidence, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview
 
 
 class QuoteReader(Protocol):
@@ -65,6 +65,8 @@ def _restore(document: str) -> Quote:
     for receipt in state["receipts"]:
         receipt["occurred_at"] = datetime.fromisoformat(receipt["occurred_at"])
     state["receipts"] = tuple(VerifiedReceipt(**r) for r in state["receipts"])
+    if (plan := state.get("plan")) is not None:
+        state["plan"] = PlanEvidence(**plan)
     return Quote(snapshot=QuoteVersion(**snapshot, policy=policy, terms=FixedTerms(**terms)), **state)
 
 

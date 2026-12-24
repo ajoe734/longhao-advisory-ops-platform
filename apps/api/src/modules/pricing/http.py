@@ -166,7 +166,14 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
         if request.query_params:
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
         uid, version = _quote_id(quote_id), _expected(request)
-        accepted = service.accepted_for_application(actor, uid, expected_version=version)
-        return _response({"quote_id": str(uid), "version": version, "accepted": accepted is not None})
+        body = {"quote_id": str(uid), "version": version}
+        try:
+            accepted = service.accepted_for_application(actor, uid, expected_version=version)
+        except PlatformError as exc:
+            if exc.code != "QUOTE_PLAN_BLOCKED":
+                raise
+            # The customer did accept this version. Say why it cannot go on, not that consent is missing.
+            return _response({**body, "accepted": False, "blocked": exc.detail})
+        return _response({**body, "accepted": accepted is not None})
 
     return router

@@ -118,7 +118,7 @@ def test_a_plan_that_cannot_take_new_business_opens_no_quote(host, sale, state):
         for _ in range(2):  # Sending the same command again must not slip through either.
             with refuses(sale, *reply) as answer:
                 answer(sale.create(key=key))
-        assert sale.stored() == ((), (), (), (), ())
+        assert not any(sale.stored())
         # A refusal consumes nothing: the same command succeeds once the plan is available.
         sale.originals.service_plan, sale.originals.availability = plan_for(host.world.tenant_id), {}
         first = sale.create(key=key)
@@ -293,6 +293,17 @@ def test_an_expired_quote_is_still_refused_as_expired(sale):
     with sale.refuses(409, "QUOTE_DECISION_INVALID") as answer:
         answer(sale.receipt("accepted"))
     assert not sale.accepted()
+
+
+@pytest.mark.parametrize("answer", [None, (), (True, None)], ids=["nothing", "empty", "not-a-plan"])
+def test_a_malformed_plan_answer_never_passes_as_approval(sale, monkeypatch, answer):
+    ok(sale.create(), 201)
+    with monkeypatch.context() as patch:
+        patch.setattr(Originals, "plan", lambda *_: answer)
+        for write in (sale.revise, sale.review):
+            with refuses(sale, *UNAVAILABLE, "source_unavailable") as check:
+                check(write())
+    assert ok(sale.review())["status"] == "awaiting_customer"
 
 
 def test_a_host_without_a_plan_source_is_not_composed(tmp_path, monkeypatch):

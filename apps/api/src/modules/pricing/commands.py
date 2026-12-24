@@ -13,7 +13,10 @@ from uuid import UUID
 from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import Command, CommandResult, PlatformError, Principal, utc_now
 
-from .quotes import AcceptedQuote, FixedTerms, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview
+from .plans import Plan, PlanBlocked, VerifiedAvailability
+from .quotes import (
+    AcceptedQuote, FixedTerms, PlanEvidence, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview,
+)
 from .repository import QuoteRepository, QuoteTransaction
 
 
@@ -40,6 +43,10 @@ class QuoteAuthority(Protocol):
 
     def current_policy(self, scope: QuoteScope, terms: FixedTerms) -> VerifiedPolicy | None:
         """Return the applicable company policy, or None for an unapproved offer."""
+        ...
+
+    def plan(self, scope: QuoteScope, terms: FixedTerms) -> tuple[Plan | None, VerifiedAvailability | None]:
+        """Resolve the tenant's plan by service and offer version, with a current capacity reading."""
         ...
 
     def verified_review(self, principal: Principal, snapshot: QuoteVersion,
@@ -151,6 +158,8 @@ class QuoteCommands:
                 maker = principal.actor_id
             try:
                 quote, status = self._apply(cmd, principal, scope, current)
+            except PlanBlocked as exc:
+                raise PlatformError(409, "QUOTE_PLAN_BLOCKED", str(exc)) from exc
             except ValueError as exc:
                 raise PlatformError(409, "QUOTE_DECISION_INVALID") from exc
             return tx.save(cmd, fingerprint, quote, maker, status)
@@ -161,11 +170,37 @@ class QuoteCommands:
         # Sample the clock after resolving originals so a slow lookup cannot extend validity.
         return self._authority.current_policy(scope, terms), self._clock()
 
+    def _gate(self, scope: QuoteScope, terms: FixedTerms, now: datetime,
+              source: tuple[Plan | None, VerifiedAvailability | None]) -> PlanEvidence:
+        """Every step that sells must pass: drafting, approving, previewing and handing over to UC-04.
+
+        Returns, withdrawals, receipts and history do not sell. They keep working while a plan is stopped.
+        """
+        try:
+            if type(source) is not tuple:
+                raise ValueError("plan source unavailable")
+            plan, availability = source
+            if plan is None:
+                raise PlanBlocked("not_found")
+            if type(plan) is not Plan:
+                raise ValueError("verified plan required")
+            if plan.releases[0].snapshot.tenant_id != scope.tenant_id:
+                raise PlanBlocked("not_found")
+            offer = plan.offer(terms, now=now, availability=availability)
+        except ValueError as exc:
+            if isinstance(exc, PlanBlocked) and exc.code != "source_unavailable":
+                raise
+            raise PlatformError(503, "QUOTE_AUTHORITY_UNAVAILABLE", "source_unavailable", retryable=True) from exc
+        # offer.fee_matches never authorizes a price. That needs VerifiedPolicy and a review of this snapshot.
+        return PlanEvidence(plan_digest=offer.release.snapshot.digest, plan_version=offer.plan_version,
+                            reading_id=offer.availability.evidence_id)
+
     def _apply(self, cmd: Command, actor: Principal, scope: QuoteScope, current: Quote | None) -> tuple[Quote, str]:
         if current is None or cmd.name == "revise_quote":
             terms = self._authority.fixed_terms(scope, cmd.payload["terms_ref"])
             if type(terms) is not FixedTerms:
                 raise PlatformError(422, "QUOTE_TERMS_UNAVAILABLE")
+            plan = self._authority.plan(scope, terms)
             policy, now = self._policy_and_time(scope, terms)
             if current is None:
                 snapshot = QuoteVersion(
@@ -176,14 +211,20 @@ class QuoteCommands:
                 quote = Quote(snapshot=snapshot, version=1, updated_at=now)
             else:
                 quote = current.revise(terms=terms, policy=policy, now=now, expected_version=cmd.expected_version)
+            quote = replace(quote, plan=self._gate(scope, terms, now, plan))
         elif cmd.name == "decide_quote":
             ref = cmd.payload["evidence_id"]
             review = self._authority.verified_review(actor, current.snapshot, ref)
             if (type(review) is not VerifiedReview or review.actor_id != str(actor.actor_id)
                     or review.evidence_id != ref):
                 raise PlatformError(403, "QUOTE_REVIEW_UNVERIFIED")
-            policy, now = self._policy_and_time(scope, current.snapshot.terms)
+            terms = current.snapshot.terms
+            approving = review.action == "approve"
+            plan = self._authority.plan(scope, terms) if approving else None
+            policy, now = self._policy_and_time(scope, terms)
             quote = current.decide(review, policy=policy, now=now, expected_version=cmd.expected_version)
+            if approving:
+                quote = replace(quote, plan=self._gate(scope, terms, now, plan))
         else:
             if not current.review:
                 raise PlatformError(409, "QUOTE_APPROVAL_REQUIRED")
@@ -216,18 +257,34 @@ class QuoteCommands:
 
     def preview(self, principal: Principal, quote_id: UUID) -> dict:
         with self._read(principal, quote_id, "preview_quote") as (quote, scope):
-            policy, now = self._policy_and_time(scope, quote.snapshot.terms)
+            terms = quote.snapshot.terms
+            plan = self._authority.plan(scope, terms)
+            policy, now = self._policy_and_time(scope, terms)
             try:
-                return quote.customer_preview(now=now, policy=policy)
+                document = quote.customer_preview(now=now, policy=policy)
+                self._gate(scope, terms, now, plan)
+                return document
+            except PlanBlocked as exc:
+                raise PlatformError(409, "QUOTE_PREVIEW_UNAVAILABLE", str(exc)) from exc
             except ValueError as exc:
                 raise PlatformError(409, "QUOTE_PREVIEW_UNAVAILABLE") from exc
 
     def accepted_for_application(self, principal: Principal, quote_id: UUID,
                                  *, expected_version: int) -> AcceptedQuote | None:
-        """Current evidence only. UC-04 must recheck in its eventual consumption transaction."""
+        """Current evidence only. UC-04 must recheck in its eventual consumption transaction.
+
+        QUOTE_PLAN_BLOCKED means the customer accepted, but the plan cannot take the business now.
+        """
         with self._read(principal, quote_id, "check_accepted_quote") as (quote, scope):
-            policy, now = self._policy_and_time(scope, quote.snapshot.terms)
+            terms = quote.snapshot.terms
+            plan = self._authority.plan(scope, terms)
+            policy, now = self._policy_and_time(scope, terms)
             try:
-                return quote.accepted_for_application(expected_version=expected_version, now=now, policy=policy)
+                accepted = quote.accepted_for_application(expected_version=expected_version, now=now, policy=policy)
+                if accepted:
+                    self._gate(scope, terms, now, plan)
+                return accepted
+            except PlanBlocked as exc:
+                raise PlatformError(409, "QUOTE_PLAN_BLOCKED", str(exc)) from exc
             except ValueError as exc:
                 raise PlatformError(412, "STALE_AGGREGATE_VERSION") from exc
