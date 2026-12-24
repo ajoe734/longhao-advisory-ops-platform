@@ -11,14 +11,14 @@
 ## 版本與執行環境
 
 - 分支：`antigravity2/ux5-catalog-dev-15`
-- 工作樹：`/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/worktrees/auto/antigravity2-ux5-catalog-dev-15`
+- 工作樹：隔離工作樹（`.artifacts/worktrees/auto/antigravity2-ux5-catalog-dev-15`）
 - 基底 `origin/dev`：`63ac300aa2c0387ed3f526e508eccb0a99c2d361`（已確認包含 `756f85fe8504bfbd969621a65d7b43502b3f8430`，`git merge-base --is-ancestor` 退出 0）
 - 測試實跑 SHA：`dbbb28f9790329755aa0fd7d12abe57d2d9b7df8`（後續提交僅更新本文件，未變更測試或任何程式；另已於最終 `HEAD` 重跑新檔、PG16 登錄檢查與靜態檢查）
 - 候選 HEAD SHA：以最終提交與 `ai-status`／回報為準（本 VM 無 GitHub 推送憑證，不執行推送；請 Supervisor 安排具推送權限者接續同一分支，若由 Claude2 推送則獨審須改派未參與實作之合格者）
 - 執行環境：canonical repo `.venv/bin/python`（Python 3.12.3、pytest 9.2.0）；新增測試使用合成資料、記憶體 `CatalogRepository` 與 fake `ServiceLinkPort`；既有 `tests/modules/catalog` 內 PG 測試使用本機臨時 `pgserver` PostgreSQL 16.2；未啟動產品伺服器、瀏覽器或 Compose
 
 ```bash
-PY="/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python"
+PY="${VENV_PY:-.venv/bin/python}"
 # 新檔（已符合案例與 G01–G13 strict xfail）
 PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rsx -p no:cacheprovider tests/modules/catalog/test_ux5_catalog_subflow_behavior.py
 # 缺口重現（確認 G01–G13 皆停在 AssertionError）
