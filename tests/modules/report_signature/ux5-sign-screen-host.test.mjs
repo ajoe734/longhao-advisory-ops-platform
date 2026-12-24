@@ -22,6 +22,9 @@ const tree = await mkdtemp(join(tmpdir(), "sign-host-"));
 after(() => rm(tree, { recursive: true, force: true }));
 const root = join(tree, "apps/admin");
 await cp(fileURLToPath(new URL("src", admin)), join(root, "src"), { recursive: true });
+// The live screen no longer matches this patch. Keep the pair on the source it was written for.
+await cp(fileURLToPath(new URL("../../../project/ux-v5-evidence/UX5-RESEARCH/sign-screen-host.before.tsx", import.meta.url)),
+  join(root, "src/screens/research.tsx"));
 await symlink(fileURLToPath(new URL("node_modules", admin)), join(root, "node_modules"), "dir");
 const patch = fileURLToPath(new URL("../../../project/ux-v5-evidence/UX5-RESEARCH/sign-screen-host.patch", import.meta.url));
 

@@ -369,7 +369,8 @@ function SignWorkspace({ id, fetcher, identity }: Pick<ScreenProps, "fetcher" | 
     return () => clearTimeout(timer);
   }, [deadline, pending]);
 
-  const signable = view.kind === "ready" && view.value.state === "ready_to_sign" &&
+  const reviewMissing = view.kind === "ready" && !view.value.required_review_ids.length;
+  const signable = view.kind === "ready" && view.value.state === "ready_to_sign" && !reviewMissing &&
     view.value.allowed_actions.includes("request_analyst_signature");
   const query = async () => {
     if (!reviewed || !actorId) return;
@@ -450,7 +451,7 @@ function SignWorkspace({ id, fetcher, identity }: Pick<ScreenProps, "fetcher" | 
     qualificationStatus: approved ? "qualified" : "unknown",
     validUntil: approved?.validUntil,
     blockingReason: unknown ? "簽署結果待查，請先查詢原筆" : check.kind === "loading" ? "正在查詢本人簽署資格，暫不能簽署"
-      : check.kind === "blocked" ? check.reason : undefined,
+      : check.kind === "blocked" ? check.reason : reviewMissing ? "缺任一必要覆核，暫不能簽署" : undefined,
   };
   return (
     <>

@@ -141,7 +141,8 @@ async function mount(t, options = {}) {
       throw new Error(unexpected);
     }
     calls.push({ kind, url, body: init.body && JSON.parse(init.body), etag: headers.get("If-Match"),
-      key: headers.get("Idempotency-Key"), auth: headers.get("Authorization"), cache: init.cache, signal: init.signal });
+      key: headers.get("Idempotency-Key"), correlation: headers.get("X-Correlation-Id"),
+      auth: headers.get("Authorization"), cache: init.cache, signal: init.signal });
     return server[kind](server.row, url);
   });
   await server.render();
@@ -430,9 +431,13 @@ test("a lost reply keeps the original request and only queries it", async t => {
   assert.equal(credential().disabled, true);
   const storage = window.sessionStorage;
   assert.equal(storage.length, 1);
+  const raw = storage.getItem(storage.key(0));
+  const { etag, key, body, correlation } = JSON.parse(raw);
+  const post = server.calls.find(call => call.kind === "sign");
+  assert.deepEqual([etag, key, JSON.parse(body), correlation], [post.etag, post.key, post.body, post.correlation]);
   await click(button("查詢原筆簽署"));
   assert.match(document.querySelector('[role="alert"]').textContent, /簽署結果待查/);
-  const { correlation } = JSON.parse(storage.getItem(storage.key(0)));
+  assert.equal(storage.getItem(storage.key(0)), raw);
   const detail = { kind: "signature", id: id(61), version: 2, related_id: original.id, correlation_id: correlation,
     state: "waiting", domain_state: "pending", timeline: [], allowed_actions: [] };
   server.recovery = (_, url) => url.includes("?kind=signature&q=") ? Response.json({ items: [detail], next_after: null }) : reply(detail);
@@ -518,9 +523,91 @@ test("a late lookup for an edited entry is ignored", async t => {
   assert.equal(credential().value, typed);
 });
 
+test("typing the same credential again reuses neither consent nor a late answer", async t => {
+  const server = await ready(t);
+  await enter(typed);
+  await enter(approved);
+  blocked(/資格未確認/);
+  const late = Promise.withResolvers();
+  const works = server.qualify;
+  server.qualify = () => late.promise;
+  await click(lookup());
+  await enter("");
+  await enter(approved);
+  await act(() => late.resolve(answer(qualified(original))));
+  blocked(/資格未確認/);
+  server.qualify = works;
+  await click(lookup());
+  await consent();
+  assert.equal(server.count("sign"), 0);
+});
+
+for (const phase of ["load", "lookup", "read", "qualify", "sign"]) {
+  test("switching away and back ignores the late " + phase, async t => {
+    const late = Promise.withResolvers();
+    const pending = () => late.promise;
+    const server = phase === "load" ? await mount(t, { read: pending }) : await ready(t);
+    if (phase === "load") server.read = row => reply(row);
+    else {
+      const kind = phase === "lookup" ? "qualify" : phase;
+      const works = server[kind];
+      server[kind] = pending;
+      await click(phase === "lookup" ? lookup() : confirm());
+      server[kind] = works;
+    }
+    const sent = server.count("sign");
+    assert.equal(sent, phase === "sign" ? 1 : 0);
+    server.row = { ...original, id: id(42) };
+    await server.render();
+    server.row = original;
+    await server.render();
+    await click(lookup());
+    await consent();
+    await act(() => late.resolve({
+      load: () => reply({ ...original, ...changes.report_content_sha256, version: 5 }),
+      lookup: () => refusal(503, "PEOPLE_SIGNING_UNAVAILABLE"),
+      read: () => reply(original),
+      qualify: () => answer(qualified(original)),
+      sign: () => refusal(412, "version_conflict", { current_version: 5 }),
+    }[phase]()));
+    assert.equal(field("內容雜湊"), original.report_content_sha256);
+    assert.equal(confirm().disabled, false);
+    assert.equal(document.querySelector('[role="alert"]'), null);
+    assert.equal(server.count("sign"), sent);
+  });
+}
+
+for (const phase of ["lookup", "confirmation"]) {
+  test("closing the screen during a " + phase + " discards the answer", async t => {
+    const server = phase === "lookup" ? await mount(t) : await ready(t);
+    const late = Promise.withResolvers();
+    server.qualify = () => late.promise;
+    await click(phase === "lookup" ? lookup() : confirm());
+    const { length } = server.calls;
+    await server.unmount();
+    await act(() => late.resolve(answer(qualified(original))));
+    assert.equal(confirm(), undefined);
+    assert.equal(server.calls.length, length);
+    assert.equal(server.count("sign"), 0);
+  });
+}
+
+test("an answer that arrives after the report deadline does not qualify", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse("2026-12-24T00:00:00Z") });
+  const late = Promise.withResolvers();
+  const server = await mount(t, { row: { ...original, valid_until: "2026-12-24T00:00:01Z" }, qualify: () => late.promise });
+  await click(lookup());
+  await act(() => t.mock.timers.tick(1_000));
+  await act(() => late.resolve(answer(qualified(server.row))));
+  blocked(/期限已到/);
+  await click(confirm());
+  assert.equal(server.count("sign"), 0);
+});
+
 for (const [name, options, message] of [
   ["read permission only", { row: { ...original, allowed_actions: [] } }, /不允許簽署/],
   ["an unfrozen version", { row: { ...original, state: "in_review" } }, /覆核或凍結/],
+  ["no required reviews", { row: { ...original, required_review_ids: [] } }, /缺任一必要覆核/],
 ]) {
   test("no lookup with " + name, async t => {
     const server = await mount(t, options);
