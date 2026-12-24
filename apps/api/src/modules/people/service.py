@@ -192,10 +192,11 @@ class PeopleService:
                 raise invalid("即時聲明不可指定為未來生效")
             if kind == "delegate" and details["delegator_id"] == staff_id:
                 raise invalid("代理人及被代理人須不同")
+            next_revision = summary["revision"] + 1
             resource = Change(str(uuid4()), tenant, staff_id, actor, kind, effective, details, reason, evidence, now,
-                              policy_version=policy.version)
+                              policy_version=policy.version, proposed_revision=next_revision)
             projection.changes[resource.id] = resource
-            projection.revisions[staff_id] = summary["revision"] + 1
+            projection.revisions[staff_id] = next_revision
             return Result(resource.project(), resource.revision)
 
         return self._command(tenant, actor, "request_change", key, {"staff": staff_id, **body}, apply, authorize)
@@ -245,6 +246,7 @@ class PeopleService:
             change.decision_reason = reason
             change.revision += 1
             projection.revisions[change.staff_id] += 1
+            change.decided_revision = projection.revisions[change.staff_id]
             return Result(change.project(), change.revision)
 
         return self._command(tenant, actor, "decide_change", key, {"change": change_id, **body}, apply, authorize)
@@ -442,8 +444,14 @@ class PeopleService:
             raise PlatformError(409, "PEOPLE_DELEGATOR_UNAUTHORIZED", "被代理人的職權、定期複核或有效期限不足。")
         if change.kind == "clear_conflict":
             original = projection.changes.get(details["disclosure_id"])
-            if not original or original.staff_id != change.staff_id or original.kind not in SELF_REPORTS:
+            if (not original or original.tenant != change.tenant
+                    or original.staff_id != change.staff_id or original.kind not in SELF_REPORTS):
                 raise PlatformError(404, "PEOPLE_DISCLOSURE_NOT_FOUND", "找不到同一人的原始申報。")
+            if not self._disclosure_resolved(self._staff_changes(projection, change.staff_id), original, now):
+                raise PlatformError(
+                    409, "PEOPLE_DISCLOSURE_NOT_RESOLVED",
+                    "原申報尚未核定或完成補正核定，不得解除利益衝突限制。",
+                )
 
     def _can_delegate(self, projection: Projection, change: Change, now: datetime) -> bool:
         """Both approval and use require the original, still-live direct authority."""
@@ -543,6 +551,32 @@ class PeopleService:
             return "PEOPLE_ROLE_OUT_OF_SCOPE"
         return state.qualification_block
 
+    def _disclosure_resolved(self, events: list[Change], original: Change, now: datetime) -> bool:
+        """A disclosure may be cleared only after approval, or after a subsequent approved correction."""
+        if original.state == "approved":
+            return original.decided_at is not None and self._effective_at(original) <= now
+        if original.state != "returned" or original.decided_at is None:
+            return False
+        return any(
+            candidate.tenant == original.tenant
+            and candidate.kind == original.kind
+            and candidate.state == "approved"
+            and candidate.decided_at is not None
+            and self._effective_at(candidate) <= now
+            and (original.kind != "trade_declaration"
+                 or candidate.details.get("period") == original.details.get("period"))
+            and (
+                candidate.proposed_at > original.decided_at
+                or (
+                    candidate.proposed_at == original.decided_at
+                    and candidate.proposed_revision > 0
+                    and original.decided_revision > 0
+                    and candidate.proposed_revision > original.decided_revision
+                )
+            )
+            for candidate in events
+        )
+
     def _signing_denial(
         self, projection: Projection, tenant, actor, resource, instruments, credential_id, purpose, classification, now,
         *, check_assignment=True, authority: StaffState | None = None,
@@ -554,10 +588,17 @@ class PeopleService:
         if blocked:
             return blocked
         events = self._staff_changes(projection, actor)
-        cleared = {change.details["disclosure_id"] for change in events if change.kind == "clear_conflict"
-                   and change.state == "approved" and self._effective_at(change) <= now}
-        if any(change.kind in SELF_REPORTS and change.id not in cleared and change.effective_at <= now
-               and set(instruments) & set(change.details["instruments"]) for change in events):
+        by_id = {change.id: change for change in events if change.tenant == tenant and change.kind in SELF_REPORTS}
+        cleared = {
+            disclosure_id
+            for change in events
+            if change.tenant == tenant and change.kind == "clear_conflict"
+            and change.state == "approved" and self._effective_at(change) <= now
+            and (disclosure_id := change.details["disclosure_id"]) in by_id
+            and self._disclosure_resolved(events, by_id[disclosure_id], now)
+        }
+        if any(change.id not in cleared and change.effective_at <= now
+               and set(instruments) & set(change.details["instruments"]) for change in by_id.values()):
             return "PEOPLE_INSTRUMENT_CONFLICT"
         work = projection.work.get(resource)
         if work and actor in work.recusals:

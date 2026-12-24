@@ -168,6 +168,8 @@ class Change:
     decision_reason: str | None = None
     # Tenant projection only. Older snapshots have no ordering within a tick.
     approval_order: int = 0
+    proposed_revision: int = 0
+    decided_revision: int = 0
     # Historical SQLite projections were written exclusively under v1.
     policy_version: str = POLICY_VERSION
 
