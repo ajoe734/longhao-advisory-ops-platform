@@ -133,6 +133,16 @@ class Desk:
         rows = self.read(f"/api/v1/customers/{self.customer}/entitlements", "member-a")["items"]
         return {(row["contract_id"], row["service_code"]): row["state"] for row in rows}
 
+    def recheck(self):
+        """The entitlement service checks the original contract against its current conditions."""
+        url = f"/api/v1/contracts/{self.active['contract_id']}"
+        contract = self.read(url, "contract-operator")
+        assert contract["state"] == "effective"
+        response = self.send(url + "/entitlement-evaluations", {
+            "cause_event_id": str(uuid4()), "policy_version": "synthetic-recheck-v1",
+        }, version=contract["version"], actor="entitlement-service")
+        assert response.status_code == 202, response.text
+
     def business(self):
         """What a new sale, or a stopped contract or service, would change."""
         contracts = self.world.modules["M02"].repository.read(lambda state: {
@@ -617,6 +627,7 @@ def test_c_e02_an_unsuitable_upgrade_is_refused_and_the_original_service_continu
     assert current["assessment_ref"] == denied["id"] and current["candidates"] == []
     refused(desk.select("model-b"), 409, "matching_selection_ineligible")
     # The original answers, contract and service are judged on their own.
+    desk.recheck()
     assert desk.read(f"/api/v1/suitability-assessments/{original['id']}") == original
     assert desk.business() == before and desk.services() == active
     assert active == {(desk.active["contract_id"], RESEARCH): "active"}
@@ -661,12 +672,7 @@ def test_c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again(desk):
     desk.assess([RESEARCH, HIGH_RISK], "not_suitable", "low")
     assert set(desk.services().values()) == {"suspended"}
     desk.assess([RESEARCH])
-    contract = desk.read(f"/api/v1/contracts/{desk.active['contract_id']}", "contract-operator")
-    assert contract["state"] == "effective"
-    checked = desk.send(f"/api/v1/contracts/{contract['id']}/entitlement-evaluations", {
-        "cause_event_id": str(uuid4()), "policy_version": "synthetic-recovery-v1",
-    }, version=contract["version"], actor="entitlement-service")
-    assert checked.status_code == 202, checked.text
+    desk.recheck()
     services = desk.services()
     required(set(services.values()) == {"active"}, services)
 
