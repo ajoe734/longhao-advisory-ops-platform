@@ -26,13 +26,14 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
 from modules.pricing.commands import QuoteScope
 from modules.pricing.composition import compose_pricing
+from modules.pricing.plans import _months_after
 from modules.pricing.quotes import VerifiedPolicy, VerifiedReceipt, VerifiedReview
 from modules.pricing.repository import SQLiteQuoteRepository
 from qa.test_ux_v4_compliance import CompanyAuthorityFixture
 from qa.test_ux_v4_matching import TwoTenantAuthenticator
 from qa.test_ux_v4_subscriptions import SubscriptionSeeder
 from test_ux5_assessment_authority import EVIDENCE, GRANT, REF, SNAPSHOT, FakeAuthority, FakeSource
-from test_ux5_plan_versions import HOUR, LIVE, QUOTE_TERMS, active, blocked, decide, reading
+from test_ux5_plan_versions import HOUR, LIVE, QUOTE_TERMS, TERMS as PLAN_TERMS, active, blocked, decide, reading
 from test_ux5_quote_commands import Sources
 
 
@@ -137,8 +138,9 @@ class Case:
 
     def stored(self):
         with closing(sqlite3.connect(self.host.path)) as db:
-            return tuple(db.execute(f"SELECT * FROM quote_{table} WHERE quote_id=? ORDER BY rowid", (self.id,)).fetchall()
-                         for table in ("head", "history", "command", "audit", "outbox"))
+            return tuple(db.execute(f"SELECT * FROM quote_{name} WHERE quote_id=? ORDER BY rowid",
+                                    (self.id,)).fetchall()
+                         for name in ("head", "history", "command", "audit", "outbox"))
 
     def audit(self):
         with closing(sqlite3.connect(self.host.path)) as db:
@@ -269,7 +271,8 @@ def grant(case, *, revision="read-7", **evidence):
     """A live grant and one source snapshot for the same opportunity the quote belongs to."""
     actor = PERSONAS_BY_KEY[SALES].principal()
     ref = replace(REF, tenant_id=actor.tenant_id, case_id=UUID(case.opportunity), customer_id=UUID(case.customer))
-    case.host.authority.grant = replace(GRANT, principal=actor, owner_actor_id=actor.actor_id, revision=revision, ref=ref)
+    case.host.authority.grant = replace(GRANT, principal=actor, owner_actor_id=actor.actor_id, revision=revision,
+                                        ref=ref)
     case.host.source.snapshot = replace(SNAPSHOT, ref=ref, evidence=replace(EVIDENCE, **evidence))
 
 
@@ -279,12 +282,27 @@ def assessment(case, persona=SALES, revision="read-7", method="GET"):
 
 def current_service(host, **changes):
     """Fixed terms for the service the customer already has, from the contract in effect."""
-    contract = host.world.modules["M02"].repository.snapshot().contracts[(host.world.tenant_id, host.member["contract_id"])]
+    contracts = host.world.modules["M02"].repository.snapshot().contracts
+    contract = contracts[(host.world.tenant_id, host.member["contract_id"])]
     [window], [selection] = contract.terms_snapshot["service_windows"], contract.service_selections
     start, end = (datetime.fromisoformat(window[name]).date() for name in ("starts_at", "ends_at"))
     return {"service_code": selection["service_code"], "service_scope": "共用模型訊號與標準會員服務",
             "package_version_id": contract.package_version_id, "tax_mapping_version": selection["tax_mapping_version"],
             "amount": selection["quoted_price"]["amount"], "service_start": start, "service_end": end, **changes}
+
+
+def quote_member_service(case, **changes):
+    """Policy, plan and terms approved for the member's own service. Only the rule under test can refuse."""
+    terms = current_service(case.host, **changes)
+    case.originals.policy = replace(case.originals.policy, service_code=terms["service_code"])
+    case.originals.terms["terms-1"] = quoted = replace(QUOTE_TERMS, **terms)
+    plan = case.originals.service_plan = active(replace(PLAN_TERMS, **{
+        name: getattr(quoted, name) for name in ("service_code", "service_scope", "package_version_id",
+                                                 "tax_mapping_version", "amount", "relationship")}))
+    try:
+        plan.offer(quoted, now=LIVE, availability=reading(plan))
+    except ValueError as exc:
+        raise BrokenSetup(exc) from exc
 
 
 def test_b_n01_a_forecast_stays_inside_and_the_customer_sees_only_the_fixed_terms(host, case):
@@ -352,12 +370,10 @@ def test_b_e03_without_an_approved_policy_a_quote_is_only_a_trial_until_it_is_co
 
 
 @gap("G3: a dearer quote for the service already in force passes as an added service")
-def test_gap_b_n01_the_same_service_cannot_be_sold_again_as_an_added_one(host, case):
-    terms = current_service(host, relationship="parallel", amount="48000.00")
-    case.originals.policy = replace(case.originals.policy, service_code=terms["service_code"])
-    case.originals.terms["terms-1"] = replace(QUOTE_TERMS, **terms)
+def test_gap_b_n01_the_same_service_cannot_be_sold_again_as_an_added_one(case):
+    quote_member_service(case, relationship="parallel", amount="48000.00")
     response = case.create()
-    assert not response.is_success, (response.status_code, response.json()["status"], terms["service_code"])
+    assert not response.is_success, (response.status_code, response.json()["status"])
 
 
 @gap("G4: an assessment can only be read; its assumptions and choice are never saved")
@@ -491,14 +507,6 @@ def test_gap_c_e02_consent_to_an_old_version_is_left_for_clarification(case):
 # UC-13-D
 
 
-def quote_member_service(case, **changes):
-    """Approved policy and terms for the member's own service, so only the handoff can be missing."""
-    terms = current_service(case.host, **changes)
-    case.originals.policy = replace(case.originals.policy, service_code=terms["service_code"])
-    case.originals.terms["terms-1"] = replace(QUOTE_TERMS, **terms)
-    return terms
-
-
 def test_d_n01_an_accepted_quote_changes_no_contract_receivable_revenue_or_credit(host, case):
     with untouched(host):
         case.approved()
@@ -548,8 +556,8 @@ def test_gap_d_e01_an_accepted_quote_lists_the_open_conditions(case):
 @pytest.mark.parametrize("days", [-10, 10], ids=["overlap", "break"])
 def test_gap_d_e02_a_start_date_that_conflicts_with_the_contract_is_shown(host, case, days):
     end = current_service(host)["service_end"]
-    quote_member_service(case, relationship="replace", service_start=end + timedelta(days=days),
-                         service_end=end + timedelta(days=days + 365))
+    start = end + timedelta(days=days)
+    quote_member_service(case, relationship="replace", service_start=start, service_end=_months_after(start, 12))
     created = case.create()
     approved = case.review() if created.is_success else created
     assert not approved.is_success or tells(case.read(), "overlap", "break", "conflict", "impact"), (
