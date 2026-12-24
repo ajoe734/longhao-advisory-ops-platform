@@ -1,17 +1,29 @@
 # UX5-MEMBER-DEV-10｜UC-09 與 UC-10 六條子流程逐案行為驗證
 
-接回 [UX5-MEMBER](../../../project/ux-v5-workpackets/UX5-MEMBER.md) 第 4 節。規格另據 [S09_1.txt](../../../docs/ux-v5/text/S09_1.txt)、[S09_2.txt](../../../docs/ux-v5/text/S09_2.txt)、[S10_1.txt](../../../docs/ux-v5/text/S10_1.txt) 與 [S10_2.txt](../../../docs/ux-v5/text/S10_2.txt)。首輪交審，沒有既有退修。母卡、原候選與外部驗收都沒有變動。
+接回 [UX5-MEMBER](../../../project/ux-v5-workpackets/UX5-MEMBER.md) 第 4 節。規格另據 [S09_1.txt](../../../docs/ux-v5/text/S09_1.txt)、[S09_2.txt](../../../docs/ux-v5/text/S09_2.txt)、[S10_1.txt](../../../docs/ux-v5/text/S10_1.txt) 與 [S10_2.txt](../../../docs/ux-v5/text/S10_2.txt)。第二輪交審，退修項目見「退修處理」。母卡、原候選與外部驗收都沒有變動。
 
-**結果：二十案都有實際測試，17 案由本卡新增，3 案引用既有測試，這些測試全數通過。對照設計，6 案已符合，14 案仍有產品缺口。缺口共 20 項，其中 5 項需修改、15 項為缺，以 strict xfail 重現，不算通過。**
+**結果：二十案都有實際測試，17 案由本卡新增，3 案引用既有測試，這些測試全數通過。對照設計，2 案已符合，18 案仍有產品缺口。缺口共 23 項，其中 7 項需修改、16 項為缺，以 strict xfail 重現，不算通過。**
+
+判定標準：設計要求的行為或畫面資訊只要有一項不存在，該案就列為缺或需修改，即使其餘行為已經通過測試。
 
 本卡只新增本檔與 [test_ux5_member_subflow_behavior.py](test_ux5_member_subflow_behavior.py)，沒有修改產品程式、契約產生檔、`registry.json` 或 `ci.yml`。
 
 ## 版本
 
 - 分支 `claude2/ux5-member-dev-10`，基準 `origin/dev@0d05083221ad4597baebe8fded78601e0ca85200`，已含 `7331a9172a4889f2afbeb2a98c6e69bc5f372ba5`。
-- 測試檔最終內容在 `f97c2d80afebbdae8d79ef59b4daefcb805f8d74`。之後只新增本檔，因此下方結果都適用於候選。
+- 測試檔最終內容在 `41c72f178c336ed06df8fc42daa5b4b26213de0a`。之後只修改本檔，因此下方結果都適用於候選。
 - 最終候選 SHA 記在 handoff 與 PR。請以 `git rev-parse HEAD`、遠端分支與 PR head 三方核對。
-- 交審前 dev 前進到 `cbeb4d58`，只動到業務歸屬模組與退款測試，所以不併入。
+- 交審前 dev 前進到 `b799d46a`，沒有改動會員專屬組合或決策模組，所以不併入。另以 HEAD 與該版合併後的內容分兩段重跑本卡測試檔，同樣是 18 通過、24 xfail。
+
+## 退修處理
+
+候選 `cba7d38939880ac2f9640c83531b7daffc7fbfa0` 由 Antigravity2 退修。
+
+| 項目 | 舊版 | 修正 | 重現結果 |
+|---|---|---|---|
+| F1：09-A-E02 | 標為已符合，漏列外部參照的申請與查詢 | 新增 G21，改列缺，並掛到 09-A-N01 步驟 3。原測試保留，範圍限本系統請求 | 申請 404、查詢 404，狀態停在 `source_required` |
+| F2：10-B-E02 | 標為已符合，沒有對應 G13 | 改列缺並關聯 G13，註明測試只驗到 M09 交付層 | 沿用 G13 的測試，顧問的決策資料沒有送達或閱讀時間 |
+| 同一標準複查其餘 4 個「已符合」 | 09-B-E02、10-A-N01 也缺少設計要求的顯示 | 新增 G22、G23，兩案改列需修改。09-C-E02 維持。10-B-E01 補上隔離清單的斷言後維持 | 見缺口表 |
 
 ## 二十案對照
 
@@ -19,21 +31,21 @@
 
 | 案例 | 判定 | 測試 | 已驗行為 | 缺口 |
 |---|---|---|---|---|
-| UX5-UC-09-A-N01 | 需修改、缺 | `uc09_a_n01_one_reference_receives_decisions_and_an_analyst_still_has_to_act` | 授權與綁定各留一筆稽核與事件，只產生一個參照。參照屬於本人、本契約與指定顧問。新決策只開案，不自動簽署或發送 | G1、G2 |
+| UX5-UC-09-A-N01 | 需修改、缺 | `uc09_a_n01_one_reference_receives_decisions_and_an_analyst_still_has_to_act` | 授權與綁定各留一筆稽核與事件，只產生一個參照。參照屬於本人、本契約與指定顧問。新決策只開案，不自動簽署或發送 | G1、G2、G21（步驟 3） |
 | UX5-UC-09-A-E01 | 缺 | `uc09_a_e01_without_consent_nothing_starts_and_the_same_contract_continues_after_it` | 未授權時綁定與決策都被拒，資料零增加。主管與其他會員不能代為授權。補齊後同一契約續行 | G3 |
-| UX5-UC-09-A-E02 | 已符合 | `uc09_a_e02_a_lost_reply_is_settled_by_the_original_request`（已建立、未送達兩種） | 回應遺失後，以原請求取得結果。換鍵重試、同鍵改內容或換角色都不會產生第二個參照 | 無 |
+| UX5-UC-09-A-E02 | 缺 | `uc09_a_e02_a_lost_reply_is_settled_by_the_original_request`（已建立、未送達兩種） | 只驗本系統的綁定請求：回應遺失後，以原請求取得結果。換鍵重試、同鍵改內容或換角色都不會產生第二個參照 | G21 |
 | UX5-UC-09-B-N01 | 需修改、缺 | `uc09_b_n01_stale_data_stops_only_the_private_advice_and_nothing_old_returns` | 過期後只停專屬建議，會員仍看到原快照與時點。獨立契約與共用研究照常。更新後只收新決策，舊決策不補發 | G4 至 G7 |
 | UX5-UC-09-B-E01 | 缺 | `uc09_b_e01_both_sources_stay_on_record_and_no_older_or_pool_source_replaces_them` | 兩份來源與時點都保留。較舊資料、投資公司 pool 與他人資料都不能取代 | G8 |
-| UX5-UC-09-B-E02 | 已符合 | `uc09_b_e02_fresh_data_without_a_valid_consent_stays_restricted` | 新資料不能取代授權，新授權也不能省略資料確認。兩者齊備才恢復 | 無 |
+| UX5-UC-09-B-E02 | 需修改 | `uc09_b_e02_fresh_data_without_a_valid_consent_stays_restricted` | 新資料不能取代授權，新授權也不能省略資料確認。兩者齊備才恢復 | G22 |
 | UX5-UC-09-C-N01 | 缺 | `uc09_c_n01_withdrawal_stops_every_private_use_and_nothing_else` | 撤回後停止綁定、顧問檢視、新舊決策、待發訊息與私人報告。獨立契約、共用報告與歷史證據不變。重新授權不回溯 | G9 |
 | UX5-UC-09-C-E01 | 缺 | `uc09_c_e01_nobody_can_clear_the_evidence_from_the_workspace` | 五種角色都不能從工作區刪除授權與來源歷史。逐類保留的判斷另見既有 [test_ux5_privacy_requests.py](../recovery/test_ux5_privacy_requests.py) 的 `delete_conflicts_and_safe_case_projection` | G10 |
 | UX5-UC-09-C-E02 | 已符合 | `uc09_c_e02_consent_cannot_restart_a_terminated_service_but_a_new_contract_can` | 契約終止後不能重新授權或綁定。新契約使用新的工作區、授權與參照，舊參照仍無效 | 無 |
-| UX5-UC-10-A-N01 | 已符合 | `uc10_a_n01_a_signed_private_advice_reaches_only_its_member` | 引用適用的共通研究，簽署綁定該決策與投組，只發給本人一次。其他會員與未指派的分析師讀不到。下一筆決策要重新簽署 | 無 |
+| UX5-UC-10-A-N01 | 需修改 | `uc10_a_n01_a_signed_private_advice_reaches_only_its_member` | 引用適用的共通研究，簽署綁定該決策與投組，只發給本人一次。其他會員與未指派的分析師讀不到。下一筆決策要重新簽署 | G23 |
 | UX5-UC-10-A-E01 | 缺 | `uc10_a_e01_research_that_no_longer_fits_cannot_be_cited` | 方向不符的研究不能引用。可不採用決策，或以新研究重新簽署，時間不倒填 | G11 |
 | UX5-UC-10-A-E02 | 需修改 | `uc10_a_e02_a_change_before_sending_holds_the_advice_until_new_advice_is_signed` | 送出前客戶資料改變，待發建議停止。原簽署紀錄不變，只有重新簽署的新建議會送出 | G7 |
 | UX5-UC-10-B-N01 | 缺 | `uc10_b_n01_delivery_reading_adoption_and_execution_are_separate_facts` | 結果未知時查原訊息，不重送。已接受、送達、閱讀、採納與成交各自呈現。未採納不產生待辦 | G12 至 G14 |
-| UX5-UC-10-B-E01 | 已符合 | `uc10_b_e01_advice_addressed_to_someone_else_is_blocked_until_it_is_corrected` | 錯戶事件被擋且不建案。更正後只有本人可讀，他人讀取遭拒並留稽核 | 無 |
-| UX5-UC-10-B-E02 | 已符合 | `uc10_b_e02_an_unread_advice_is_delivered_and_never_sent_again` | 送達未讀不是失敗，也不重送。閱讀回執不改變原送達時間 | 無 |
+| UX5-UC-10-B-E01 | 已符合 | `uc10_b_e01_advice_addressed_to_someone_else_is_blocked_until_it_is_corrected` | 錯戶事件被擋且不建案，並列入研究主管的隔離清單。更正後只有本人可讀，他人讀取遭拒並留稽核 | 無 |
+| UX5-UC-10-B-E02 | 缺 | `uc10_b_e02_an_unread_advice_is_delivered_and_never_sent_again` | 只驗 M09 交付層，由交付作業員查詢：送達未讀不是失敗，也不重送。閱讀回執不改變原送達時間。S10.2 的顧問畫面看不到這些狀態 | G13 |
 | UX5-UC-10-B-E03 | 缺 | 既有 [test_ux5_execution_outcome_http.py](test_ux5_execution_outcome_http.py) 的 `unconfigured_provider_stays_unknown_and_never_mutates_or_produces_profit`，以及 [test_ux5_execution_outcomes.py](test_ux5_execution_outcomes.py) 的 `no_statement_or_unverified_source_never_promotes_self_report` | 本人表示已下單時只列自述。沒有證據時，成交與損益都是未知 | G15 |
 | UX5-UC-10-C-N01 | 缺 | 既有 `verified_execution_is_distinct_from_self_report_and_hides_internal_identifiers`、`access_control_matches_existing_binding_reporting_and_publication_checks`（HTTP 檔）與 `business_requires_separate_reader_permission_and_never_reuses_reporting`（outcomes 檔） | 資料完整時依期間、入出金與成本計算損益，並附來源參照。商業用途需要另一份許可 | G15 至 G18 |
 | UX5-UC-10-C-E01 | 缺 | `uc10_c_e01_missing_costs_withhold_the_total_until_the_source_completes_them` | 缺成本或入出金時列出缺項，不給總損益。來源補正後以同一方法計算 | G15 |
@@ -91,14 +103,17 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | G18 | `uc10_c_n01_gap_staff_can_report_a_data_discrepancy` | 缺 | 404，顧問沒有可用操作 | S10.2：提出資料差異 | 同 G6。**C** |
 | G19 | `uc10_c_e03_gap_the_original_figure_stays_beside_the_corrected_one` | 需修改 | 損益 -600，差額為空，沒有原版 700 | 10-C 例外 3：展示原版與修正版 | `execution_view.py` `project` 只給差額，期間改變時差額也不計算 |
 | G20 | `uc09_and_uc10_gap_the_dedicated_service_has_its_own_measures` | 缺 | 13 項指標都沒有啟用時間、資料覆蓋率與撤回落實時間 | 六條子流程的效益／品質 | `analytics/domain.py` `DEFINITIONS`。先定義資料來源與分母。**C** |
+| G21 | `uc09_a_e02_gap_an_external_reference_request_can_be_traced` | 缺 | 申請與查詢都是 404，狀態仍為 `source_required`，可用操作只有 `bind_member_portfolio_source` | 09-A 步驟 3 與例外 2：送出一筆參照建立請求，結果未知時顯示映射待查，並查原請求 | `ports.py` 沒有外部參照的申請與查詢介面，`agent_ref` 只能由快照帶入。`service.py` `_summary` 沒有映射待查狀態，`http.py` 沒有命令與查詢。**C** |
+| G22 | `uc09_b_e02_gap_staff_see_fresh_data_that_may_not_be_used` | 需修改 | `authorization_required`，`portfolio` 為空，`source_history` 為空 | 09-B 例外 2：顯示資料新鮮但使用權限不足 | `ports.py` `MemberInputPort` 只能以快照編號查詢，`service.py` `detail` 因此無法顯示新資料的時點。只給來源與時點，不給持倉 |
+| G23 | `uc10_a_n01_gap_the_analyst_sees_the_member_snapshot_behind_the_decision` | 需修改 | `member_binding` 只有授權、Profile 與權益的識別及版本，沒有快照。分析師讀會員工作區得 403 | 10-A 步驟 1 與 S10.1：核對資料快照 | `decision/member_portfolio.py` `versions` 沒有輸出已保存的 `source_snapshot_id`，也沒有快照時點。**C** |
 
-G6、G18 的路由是本卡暫定，G17、G20 以欄位或名稱的字詞判斷。若產品採用其他名稱，要同步改寫該案，不能只移除 xfail。
+G6、G18、G21 的路由是本卡暫定，G17、G20 以欄位或名稱的字詞判斷。若產品採用其他名稱，要同步改寫該案，不能只移除 xfail。G21 目前沒有外部介面可模擬，所以只驗申請、狀態與查詢是否存在。實作後須另加外部已建立但回執遺失的案例，並核對不會產生第二個參照。
 
 ## 測試有效性
 
-- **缺口停在正確位置。** 只有專用的 `SpecGap`（`AssertionError` 子類）算缺口，前置步驟失敗會使測試失敗。以 `--runxfail` 執行，21 例都停在 `SpecGap`（G7 有兩例）。
-- **缺口可由修復轉為通過。** 以記憶體內替換模擬 G1 至 G5、G8、G19 的修復，七項都轉為通過。其餘 13 項沒有模擬。模擬不代表修復方案已核定。
-- **通過案例能抓到錯誤。** 以相同方式注入 25 種錯誤行為，24 種至少使一案失敗，包含忽略過期、撤回無效、接受舊決策、重送再次執行、錯戶放行、自述當成交、送達當已讀與服務許可用於商業分析。
+- **缺口停在正確位置。** 只有專用的 `SpecGap`（`AssertionError` 子類）算缺口，前置步驟失敗會使測試失敗。以 `--runxfail` 執行，24 例都停在 `SpecGap`（G7 有兩例）。
+- **缺口可由修復轉為通過。** 以記憶體內替換模擬 G1 至 G5、G8、G19、G21 至 G23 的修復，十項都轉為通過。其餘 13 項沒有模擬。模擬不代表修復方案已核定。
+- **通過案例能抓到錯誤。** 以相同方式注入 26 種錯誤行為，25 種至少使一案失敗，包含忽略過期、撤回無效、接受舊決策、重送再次執行、錯戶放行、自述當成交、送達當已讀、錯戶事件不留隔離紀錄與服務許可用於商業分析。
 - **沒有抓到的一種**只移除共通研究的方向比對。報告類型與建議動作仍會排除該研究，所以結果不變。整段支持判斷移除時，10-A-E01 會失敗。
 
 替換程式只存在於執行環境，沒有提交。
@@ -109,7 +124,8 @@ Python 3.12.3、pytest 9.2.0。命令都先設 `PYTHONPATH=.:apps/api/src`，並
 
 | 命令對象 | 退出碼 | 結果 |
 |---|---|---|
-| `tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py` | 0 | 18 通過、21 xfail、0 略過 |
+| `tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py` | 0 | 18 通過、24 xfail、0 略過 |
+| 同上，加 `--runxfail -k gap` | 1（預期） | 24 例全部停在 `SpecGap` |
 | `tests/modules/member_portfolio` 的其餘 6 個 pytest 檔 | 各 0 | 92 通過、0 略過 |
 | `qa/test_ux_v4_member_portfolio.py` 與 `qa/test_ux_v4_member_research.py` | 0 | 10 通過、0 略過 |
 | `tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` | 0 | 1 通過，未登錄清單沒有本卡檔案 |
@@ -119,8 +135,8 @@ Python 3.12.3、pytest 9.2.0。命令都先設 `PYTHONPATH=.:apps/api/src`，並
 ## 未驗證與接回
 
 - 本卡沒有瀏覽器驗證，也沒有重跑既有 Node 測試。畫面操作留在母卡。
-- 外部參照的建立目前由合成快照直接帶入，沒有獨立的申請與回執。09-A-E02 驗的是本系統請求的回應遺失，外部端遺失回執為未驗。
+- 外部參照目前由合成快照直接帶入（G21），所以外部端回執遺失與回補映射都未驗。
 - 未讀提醒的核定政策、資料更新門檻與計費規則都未定，本卡沒有自訂數值。
 - `execution-outcome` 路由沒有列在 `api/openapi.yaml`，修正 G16 時一併處理。
-- 缺口表接回 UX5-MEMBER：G1 至 G3 屬 W01，G4 至 G10 屬 W02，G11 屬 W03，G12 至 G15、G17 至 G19 屬 W04，G16、G20 屬 W05。
+- 缺口表接回 UX5-MEMBER：G1 至 G3、G21 屬 W01，G4 至 G10、G22 屬 W02，G11、G23 屬 W03，G12 至 G15、G17 至 G19 屬 W04，G16、G20 屬 W05。
 - 母卡對 UX5-FOUNDATION、UX5-RESEARCH 的相依與正式驗收都保留。
