@@ -88,6 +88,30 @@ class ReleaseLifecycleTests(unittest.TestCase):
             self.assertTrue(entry["eligible"])
             self.assertEqual(entry["cleanup_action"], "git_worktree_remove")
 
+    def test_release_a_running_worker_is_bound_to_is_not_prunable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            release = root / "releases" / "orchestrator-old"
+            for path in (release, root / "releases" / "orchestrator-new"):
+                path.mkdir(parents=True)
+            os.utime(release, (1, 1))
+
+            def reason() -> str:
+                result = self.run_script(root, "--keep", "1", "prune")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return next(item["reason"] for item in json.loads(result.stdout)["releases"]
+                            if item["release"] == "orchestrator-old")
+
+            worker = subprocess.Popen(
+                ["sleep", "60"],
+                env={**os.environ, "ORCH_APPROVAL_TOOL_ROOT": str(release / "tools" / "development-orchestrator")})
+            try:
+                self.assertEqual(reason(), "in_use_by_worker")
+            finally:
+                worker.kill()
+                worker.wait()
+            self.assertNotEqual(reason(), "in_use_by_worker")
+
     def _repo_with_release(self, tmpdir: str, name: str, *, on_integration_branch: bool = True,
                            tests_pass: bool = True) -> tuple[Path, Path]:
         """A real repo whose release worktree is on, or off, the integration branch."""

@@ -2,17 +2,31 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-cd "$ROOT_DIR"
+# A release copy owns no .orchestrator/, so resolve the checkout that does, the
+# same way run-supervisor.sh does.
+GIT_COMMON_DIR="$(git -C "$ROOT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [[ -n "${ORCH_STATUS_ROOT:-}" ]]; then
+  STATUS_ROOT="$ORCH_STATUS_ROOT"
+elif [[ "$GIT_COMMON_DIR" == */.git ]]; then
+  STATUS_ROOT="${GIT_COMMON_DIR%/.git}"
+else
+  STATUS_ROOT="$ROOT_DIR"
+fi
+export ORCH_STATUS_ROOT="$STATUS_ROOT"
+cd "$STATUS_ROOT"
 
-cat > "$ROOT_DIR/.orchestrator/claude-approval-broker.mcp.json" <<EOF
+# The bridge path is a template. bind_approval_release (provider_permissions.py)
+# replaces it, per worker, with the release the dispatcher is running, so this
+# must not name a release.
+cat > "$STATUS_ROOT/.orchestrator/claude-approval-broker.mcp.json" <<EOF
 {
   "mcpServers": {
     "orchestrator_approval_broker": {
       "command": "python3",
       "args": [
-        "$ROOT_DIR/tools/development-orchestrator/claude_permission_prompt_mcp.py",
+        "$STATUS_ROOT/tools/development-orchestrator/claude_permission_prompt_mcp.py",
         "--config",
-        "$ROOT_DIR/.orchestrator/config.json"
+        "$STATUS_ROOT/.orchestrator/config.json"
       ],
       "env": {
         "PYTHONUNBUFFERED": "1"
@@ -27,7 +41,7 @@ bash "$ROOT_DIR/tools/development-orchestrator/bin/ai-status.sh" sync >/dev/null
 FIRST_PROMPT="$(bash "$ROOT_DIR/tools/development-orchestrator/bin/ai-status.sh" prompt)"
 
 cat <<EOF
-LLM CLI setup applied for: $ROOT_DIR
+LLM CLI setup applied for: $STATUS_ROOT
 
 Next steps:
 1. Start supervisor

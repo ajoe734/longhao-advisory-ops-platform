@@ -56,6 +56,29 @@ def registered_worktree_paths(repo_root: Path) -> set[Path]:
     }
 
 
+def releases_in_use(releases_dir: Path) -> set[str]:
+    """Releases a running worker took its approval hook and MCP bridge from.
+
+    The dispatcher stamps that directory into each Claude worker (see
+    provider_permissions.bind_approval_release). A worker can outlive several
+    activations, and removing its release would deny every later tool call.
+    """
+    prefix = b"ORCH_APPROVAL_TOOL_ROOT="
+    root = releases_dir.resolve()
+    names = set()
+    for environ in Path("/proc").glob("[0-9]*/environ"):
+        try:
+            entries = environ.read_bytes().split(b"\0")
+        except OSError:
+            continue  # Exited, or another user's process.
+        for entry in entries:
+            if entry.startswith(prefix):
+                tool_root = Path(os.fsdecode(entry[len(prefix):]))
+                if root in tool_root.parents:
+                    names.add(tool_root.relative_to(root).parts[0])
+    return names
+
+
 def protected_names(manifest: dict, releases_dir: Path, keep: int) -> set[str]:
     names = {name for name in [manifest.get("active"), *manifest.get("previous", [])] if name}
     # Preserve every pointed-to release, not just the one named in the mutable
@@ -205,6 +228,7 @@ def _audit(args: argparse.Namespace, payload: dict) -> None:
 def prune(args: argparse.Namespace) -> int:
     manifest = load_manifest(args.manifest)
     protected = protected_names(manifest, args.releases_dir, args.keep)
+    in_use = releases_in_use(args.releases_dir)
     worktrees = registered_worktree_paths(args.repo_root)
     candidates = []
     for release in release_dirs(args.releases_dir):
@@ -213,6 +237,8 @@ def prune(args: argparse.Namespace) -> int:
         age_seconds = max(0, datetime.now(timezone.utc).timestamp() - release.stat().st_mtime)
         if release.name in protected:
             reason = "retained_by_policy"
+        elif release.name in in_use:
+            reason = "in_use_by_worker"
         elif age_seconds < args.min_age_hours * 3600:
             reason = "grace_period"
         else:
