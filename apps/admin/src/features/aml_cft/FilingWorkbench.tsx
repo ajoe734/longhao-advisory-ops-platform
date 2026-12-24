@@ -43,11 +43,14 @@ type Read = { kind: "loading" | "denied" | "failed" | "changed" | "unknown" }
   | { kind: "ready"; history: FilingHistory };
 
 // DEV-4 has no allowed_actions in the filing body. Require the dedicated
-// authorized GET, the authenticated staff role AND current case scope. The
-// supervisor's case action also excludes case makers (_case_actions).
+// authorized GET, the authenticated staff role AND current case scope. After
+// the relationship decision only command_aml_filing remains. Whoever
+// investigated the case cannot review its filing, even with both roles.
 function authority({ item, identity }: Props, history: FilingHistory) {
-  const officer = identity.roles.includes("aml_officer") && item.allowed_actions.includes("add_aml_case_action");
-  const reviewer = identity.roles.includes("aml_supervisor") && item.allowed_actions.includes("decide_aml_case")
+  const filing = item.allowed_actions.includes("command_aml_filing");
+  const officer = identity.roles.includes("aml_officer") && (filing || item.allowed_actions.includes("add_aml_case_action"));
+  const reviewer = identity.roles.includes("aml_supervisor") && (filing || item.allowed_actions.includes("decide_aml_case"))
+    && item.actions.every(row => row.actor_id !== identity.actor_id || row.action.startsWith("decision_"))
     && (item.assignee_id === null || (filingId(item.assignee_id) && item.assignee_id !== identity.actor_id))
     && history.revisions.every(row => row.document.maker_id !== identity.actor_id);
   return { officer, reviewer };
