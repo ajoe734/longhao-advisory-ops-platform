@@ -6,7 +6,7 @@
 
 ## 版本與提交紀錄
 
-- 分支：`antigravity2/ux5-match-dev-21`
+- 實作分支：`antigravity2/ux5-match-dev-21`，由 Antigravity2 完成。接手與推送分支：`claude2/ux5-match-dev-21`，由 Claude2 以一般合併接入，原提交保持不變
 - 基準：`origin/dev@4aaac81bdccbacface7ee36cf69439ae2d74a475`（`git merge-base --is-ancestor` 確認含 `4aaac81b`）
 - 已合併子卡：
   - DEV-18（`16cd38f4`）：S03.2 `ContractImpactPanel.tsx` 顯示受影響契約與不受影響服務
@@ -16,7 +16,10 @@
   - `8de5218e4de0721ef149e9ab51c7653656b72dd0`：`test(UX5-MATCH-DEV-21)` 選定 G10 並保留修正前最小重現
   - `ffb4f3be23ae1281abc6ab104070110df50ac990`：`fix(UX5-MATCH-DEV-21)` 統一透過 `_read_source`／`_read_subscribed` 攔截來源錯誤並回傳 503
   - `eda51c0cbf56d456ae9635a1920065d5df919fec`：`fix(UX5-MATCH-DEV-21)` 僅對 `matching_source_unavailable` 隔離單客重評與交接降級（避免吞掉儲存層 503），固定重拋首筆錯誤
-  - 最終文件與決定性測試提交 SHA 以 `git rev-parse HEAD` 與回報為準（本環境無 GitHub 推送憑證，未執行推送）。
+  - `ea86b96a5650551c1c36ba9b791e8ef3788efc0f`：`docs(UX5-MATCH-DEV-21)` 固定單客隔離測試的失敗順序並補齊說明
+  - `875a24b56d8d5e9dc839bf085d0170adbfb1c0ce`：`test(UX5-MATCH-DEV-21)` 移除 G10 的 strict xfail，補多筆來源失敗案例
+  - 最終候選 SHA 記在 handoff 與 PR，請以 `git rev-parse HEAD`、遠端分支與 PR head 三方核對
+- 「實跑結果」表是 Antigravity2 在接手前的紀錄，候選版本以「接手後的實跑結果」為準
 
 ## 主線 4aaac81b 逐項重跑結果（DEV-19 剩餘 17 項缺口）
 
@@ -81,13 +84,13 @@ PYTHONPATH=.:apps/api/src .venv/bin/python -m pytest -p no:cacheprovider -q --ru
 |---|---|---|---|---|
 | 既有缺口逐項重現與選定理由 | `tests/modules/matching/ux5-matching-subflow-behavior.md`、本檔缺口表 | `4aaac81b` 重跑 25 案：8 通過、17 `SpecGap`；G6 已由 DEV-20 修正，選定唯一範圍內可完修的 G10 | `PYTHONPATH=.:apps/api/src .venv/bin/python -m pytest -p no:cacheprovider -q --runxfail --tb=line tests/modules/matching/test_ux5_matching_subflow_behavior.py`；退出 1（8 pass, 17 fail at `SpecGap`） | G1–G5、G7–G9、G11–G18 屬範圍外或政策待核定，留在 UX5-MATCH |
 | 修正前從正式 HTTP／服務入口重現失敗 | `service.py` `_inputs`、`get`、`member_command`、`metrics`、`_close_handoff`、`refresh_tracked` | `4aaac81b`：6 組 HTTP 來源故障案例全得 `AssertionError: (500, 'Internal Server Error')`；`refresh_tracked` 拋未攔截 `TimeoutError`（`service.py:236`） | `test_ux5_reevaluation_gap_fix.py` 於 Commit `8de5218e` 前：退出 1（6 fail `500 == 503` + `refresh_tracked` 單跑退出 1 `TimeoutError`） | 採 `TestClient(raise_server_exceptions=False)` 與合成資料 |
-| 修正後終態、版本、稽核紀錄與副作用次數 | `service.py` `_read_source`、`_read_subscribed`、`subscription_input`、`refresh_tracked` | `eda51c0c`：所有讀取與命令回 `503 application/problem+json`（通過 OpenAPI `Problem` schema、`retryable: true`、`X-Correlation-Id` 一致、不洩漏內部訊息）；故障期間零寫入（版本、runs、pending handoff、audit、outbox、receipts、business、services 皆不變）；恢復後同 `Idempotency-Key` 重送 `200`（`Idempotency-Replayed: false`），再重送 `Idempotency-Replayed: true` 零增寫 | `test_ux5_reevaluation_gap_fix.py`：退出 0（8 passed, 0 skipped）；`test_ux5_matching_subflow_behavior.py -k source_timeout`：退出 1（`[XPASS(strict)] G10`） | 尚未移除 DEV-19 的 `@product_gap("G10")` strict xfail，需 Supervisor 補範圍 |
+| 修正後終態、版本、稽核紀錄與副作用次數 | `service.py` `_read_source`、`_read_subscribed`、`subscription_input`、`refresh_tracked` | `eda51c0c`：所有讀取與命令回 `503 application/problem+json`（通過 OpenAPI `Problem` schema、`retryable: true`、`X-Correlation-Id` 一致、不洩漏內部訊息）；故障期間零寫入（版本、runs、pending handoff、audit、outbox、receipts、business、services 皆不變）；恢復後同 `Idempotency-Key` 重送 `200`（`Idempotency-Replayed: false`），再重送 `Idempotency-Replayed: true` 零增寫 | `test_ux5_reevaluation_gap_fix.py`：退出 0（8 passed, 0 skipped）；移除標記前 `test_ux5_matching_subflow_behavior.py -k source_timeout` 退出 1（`[XPASS(strict)] G10`），移除後全檔退出 0 | 無 |
 | 來源不可得／同步失敗不得判為 `no_match`；真正不適合者不能覆蓋 | `rules.py` `_evaluate`、`service.py` `_read_source`、`_read_subscribed`、`subscription_input` | 故障期間 `subscription_input` 回 `None`、訂閱申辦回 `409 match_handoff_unavailable`；`listings=None` 回 `needs_review / source_unavailable` 且 `valid_evaluation=False`；真正 `no_match` 遭 `sales` 403 與非法負載 422 拒絕 | `test_authorization_stale_version_and_no_match_protection_hold_across_source_outage`、`test_source_read_failures_return_retryable_503_and_never_become_no_match` | G11（事後校正空目錄分母）仍待正式標記依據 |
 | 歷史評估、規則版本與會員原選擇不被覆寫 | `service.py` `_update`、`_view`、`refresh_tracked` | 故障前後與恢復後 `assert_unchanged` 確認 `evaluated_at`、`rule_version`、`state`、`reason`、`candidates`、`assessment_ref`、`profile_version` 完整一致；有效 `handoff_id` 於故障恢復後維持原值，觸發 `_update` 關閉時才移入 `closed_handoffs` | `test_ux5_reevaluation_gap_fix.py`（前 3 組測試函數全通過） | 未涵蓋外部 LegendFlow 會員前台 |
 | 未授權角色、過期版本遭拒與冪等不重複寫入 | `http.py` `_staff`/`_member`/`_command`、`service.py` `_command` | 故障期間仍先回 `403 matching_staff_required`、`403 matching_member_required`、`403 COMPANY_CAPABILITY_NOT_APPROVED`、`422 matching_invalid_action`、`428 matching_version_required`；恢復後過期 `If-Match` 回 `412 matching_version_conflict`；同鍵重送回 `Idempotency-Replayed: true` 零增寫 | `test_ux5_reevaluation_gap_fix.py` 退出 0（8 passed, 0 skipped） | 同上 |
 | 移除被取代判斷、無新舊兩套路徑 | `service.py` `_SOURCE_UNAVAILABLE_ERRORS`、`_read_source`、`_read_subscribed` | 模組內僅剩 helper 內兩處直接 `self.sources.*` 呼叫；`contract_impact` 重用 `_SOURCE_UNAVAILABLE_ERRORS` | `grep -rn "sources\." apps/api/src/modules/matching/` 僅 2 處 | 無 |
-| 模組 Python 全套與 `qa/test_ux_v4_matching.py`、新增案例零略過 | `tests/modules/matching/`、`qa/test_ux_v4_matching.py` | 新增 8 例全通過、0 略過；其餘 13 個 Python 檔共 266 passed、12 既有 PG skipped；`qa/test_ux_v4_matching.py` 8 passed、0 skipped；Node 165 passed、0 skipped；`covers_all_storage` 1 passed | 見下方「實跑結果」表 | `test_ux5_matching_subflow_behavior.py` 因 G10 `[XPASS(strict)]` 退出 1，待補範圍移除該標記 |
-| 範圍與衛生檢查、同版 CI 與獨立審查 | `git diff --name-only origin/dev...HEAD` | 僅含核准 3 檔；`validate_contracts.py`、`check_public_repository.py`、`git diff --check` 皆退出 0 | 見下方「實跑結果」表 | 本機無 GitHub 推送憑證，未推送；待 Supervisor 擴充範圍／安排 Claude2 推送與合格獨立審查及同版 CI |
+| 模組 Python 全套與 `qa/test_ux_v4_matching.py`、新增案例零略過 | `tests/modules/matching/`、`qa/test_ux_v4_matching.py` | 新增 9 例全通過、0 略過；DEV-19 行為檔 9 passed、16 xfailed；其餘 13 個 Python 檔共 266 passed、12 既有 PG skipped；`qa/test_ux_v4_matching.py` 8 passed、0 skipped；Node 165 passed、0 skipped；`covers_all_storage` 1 passed | 見「接手後的實跑結果」 | 12 項 PostgreSQL 案例以同版 hosted CI 為準 |
+| 範圍與衛生檢查、同版 CI 與獨立審查 | `git diff --name-only origin/dev...HEAD` | 僅含核准 5 檔；`validate_contracts.py`、`check_public_repository.py`、`git diff --check` 皆退出 0 | 見「接手後的實跑結果」；同版 CI 記在 PR | 獨立審查由 Codex 執行。Antigravity2 與 Claude2 不得審查本卡 |
 
 ## 反向故障注入驗證
 
@@ -128,12 +131,35 @@ Python 3.12.3、pytest 9.2.0、Node 22.23.5。所有 Python 測試前設 `PYTHON
 
 原因皆為 `multi-connection PostgreSQL runs in the authorized hosted module job`。
 
-## 待補範圍與母卡接回（Rule 5）
+## 接手後的實跑結果
 
-本卡目前 `write_scopes` 不含 DEV-19 既有測試檔，因此依規範未直接修改。G10 修正後 `test_ux5_matching_subflow_behavior.py` 會因 `@product_gap("G10", ...)` 觸發 `[XPASS(strict)]` 而退出 1。請 Supervisor 補入以下兩個確切路徑，即可僅移除 G10 的 strict xfail 標記（斷言不變）並更新缺口數：
+Claude2 接手後在 `875a24b56d8d5e9dc839bf085d0170adbfb1c0ce` 前景分段重跑，環境與參數同上。該版已含 `origin/dev@e00cba932ce4ab94b0f447d6cc9e3358052622b9`，之後只更新說明文件。
 
-1. `tests/modules/matching/test_ux5_matching_subflow_behavior.py`：移除第 475 行 `@product_gap("G10", "資料來源逾時時回未處理的 500，不是契約中的 503")`
-2. `tests/modules/matching/ux5-matching-subflow-behavior.md`：註明 G10 已由 UX5-MATCH-DEV-21 修正，剩餘缺口更新為 16 項
+| 命令對象 | 退出碼 | 結果 |
+|---|---|---|
+| `test_ux5_reevaluation_gap_fix.py` | 0 | 9 通過、0 略過 |
+| `test_ux5_matching_subflow_behavior.py` | 0 | 9 通過、16 xfail、0 略過 |
+| `tests/modules/matching` 其餘 13 個 pytest 檔 | 各批 0 | 266 通過、12 略過（即上列既有項目） |
+| `qa/test_ux_v4_matching.py` | 0 | 8 通過、0 略過 |
+| `node --test tests/modules/matching/*.test.mjs` | 0 | 165 通過、0 略過 |
+| `tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` | 0 | 1 通過、45 未選取 |
+
+接手時複查的行為：
+
+- **三種來源例外。** `TimeoutError`、`ConnectionError`、`DependencyUnavailableError` 在匹配的讀取、命令與統計路由都回 503 `matching_source_unavailable`，不含例外原文，也不產生新評估。
+- **訂閱端。** `subscription_input` 在來源中斷時回 `None`。訂閱申辦因此回既有的 409 `match_handoff_unavailable`，簽署前的條款檢查則不通過。兩處都只拒絕當次操作，不會關閉交接或寫入失敗終態。
+- **批次重評。** 原測試只有一位客戶失敗，無法證明回報的是首筆錯誤。新增 `test_refresh_tracked_reports_the_first_of_several_failures_and_still_tries_everyone`：第一位在交易內關閉交接時失敗，第二位在讀取時失敗。結果回報第一位的錯誤，第二位仍有嘗試，兩位的資料都不變，恢復後各重評一次。此案沒有另做反向注入。
+
+沒有發現需要修改 `service.py` 的退步。
+
+## DEV-19 測試與說明的更新
+
+Supervisor 補入範圍後更新兩個檔案：
+
+1. [test_ux5_matching_subflow_behavior.py](test_ux5_matching_subflow_behavior.py)：只刪除 G10 的 `@product_gap` 標記，斷言與其他缺口的 xfail 都不變。該案現在是一般回歸測試。
+2. [ux5-matching-subflow-behavior.md](ux5-matching-subflow-behavior.md)：註明 G10 已修正，剩餘缺口更新為 16 項。
+
+## 母卡接回
 
 **母卡 `UX5-MATCH` 接回與保留項：**
 
