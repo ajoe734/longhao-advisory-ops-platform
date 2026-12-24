@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -514,6 +514,10 @@ def test_uc02_a_n01_gap_g01_newer_source_snapshot_during_review_invalidates_stal
         f"stale v1 approved despite newer v2: status={stale_approve.status_code}, "
         f"state={stale_approve.json().get('listing_state')}"
     )
+    assert any(
+        r["reason_code"] == "research_checked_v1"
+        for r in harness.get_staff(v1["id"]).json()["reviews"]
+    ), "original review reason_code must be preserved after stale decision rejection"
 
 
 @pytest.mark.xfail(
