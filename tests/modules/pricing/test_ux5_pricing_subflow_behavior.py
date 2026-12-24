@@ -486,3 +486,81 @@ def test_gap_c_e02_consent_to_an_old_version_is_left_for_clarification(case):
     if refused.status_code != 409:
         raise BrokenSetup(refused.status_code, refused.text)
     assert (case.read(), case.audit()) != before, refused.json()["code"]
+
+
+# UC-13-D
+
+
+def quote_member_service(case, **changes):
+    """Approved policy and terms for the member's own service, so only the handoff can be missing."""
+    terms = current_service(case.host, **changes)
+    case.originals.policy = replace(case.originals.policy, service_code=terms["service_code"])
+    case.originals.terms["terms-1"] = replace(QUOTE_TERMS, **terms)
+    return terms
+
+
+def test_d_n01_an_accepted_quote_changes_no_contract_receivable_revenue_or_credit(host, case):
+    with untouched(host):
+        case.approved()
+        assert ok(case.receipt("accepted"))["status"] == "accepted" and case.accepted()
+        # The reply states the customer's answer only. It never claims a contract, a payment or a service.
+        assert not tells(case.read(), "contract", "effective", "paid", "revenue", "entitlement")
+
+
+@gap("G9: UC-04 cannot take an accepted quote")
+def test_gap_d_n01_an_accepted_quote_opens_the_original_application(host, case):
+    quote_member_service(case, relationship="next_term")
+    ok(case.approved().receipt("accepted"))
+    if not case.accepted():
+        raise BrokenSetup(case.read())
+    response = case.send("member-a", "POST", "/subscriptions/applications", {
+        "plan_id": "standard_member", "preceding_contract_id": case.contract,
+        "accepted_quote": {"id": case.id, "version": case.version}})
+    assert response.is_success, (response.status_code, response.text)
+
+
+@gap("G10: finance bills a quote number as if it were a contract")
+def test_gap_d_n01_a_quote_without_a_contract_cannot_be_billed(host, case):
+    ok(case.approved().receipt("accepted"))
+    if any(contract == case.id for _, contract in host.world.modules["M02"].repository.snapshot().contracts):
+        raise BrokenSetup(case.id)
+    response = case.send("finance-operator", "POST", "/finance/invoices", {
+        "customer_id": case.customer, "contract_id": case.id, "invoice_date": "2026-12-25",
+        "due_date": "2027-01-08", "invoice_type": "service", "lines": [{
+            "contract_service_id": str(uuid4()), "service_code": QUOTE_TERMS.service_code,
+            "service_period_start": "2027-01-01", "service_period_end": "2028-01-01", "quantity": 1,
+            "untaxed_service_amount": {"amount": "1142.86", "currency": "TWD"},
+            "tax_amount": {"amount": "57.14", "currency": "TWD"}, "tax_code": synthetic_seed.TAX_CODE,
+            "tax_mapping_version": synthetic_seed.TAX_MAPPING_VERSION}]})
+    assert not response.is_success, (response.status_code, response.json()["state"], response.json()["total_amount"])
+
+
+@gap("G11: an accepted quote does not show which condition is still open")
+def test_gap_d_e01_an_accepted_quote_lists_the_open_conditions(case):
+    ok(case.approved().receipt("accepted"))
+    body = ok(case.send(OPS, "GET", f"{QUOTES}/{case.id}/acceptance", version=case.version))
+    if body["accepted"] is not True:
+        raise BrokenSetup(body)
+    assert tells(body, "application", "contract", "payment"), body
+
+
+@gap("G12: a service start that overlaps or leaves a break is approved without a warning")
+@pytest.mark.parametrize("days", [-10, 10], ids=["overlap", "break"])
+def test_gap_d_e02_a_start_date_that_conflicts_with_the_contract_is_shown(host, case, days):
+    end = current_service(host)["service_end"]
+    quote_member_service(case, relationship="replace", service_start=end + timedelta(days=days),
+                         service_end=end + timedelta(days=days + 365))
+    created = case.create()
+    approved = case.review() if created.is_success else created
+    assert not approved.is_success or tells(case.read(), "overlap", "break", "conflict", "impact"), (
+        str(end), days, approved.json()["status"])
+
+
+@gap("G2: an accepted quote ignores capacity that was lost afterwards")
+def test_gap_d_e03_lost_capacity_is_shown_on_an_accepted_quote(case):
+    ok(case.approved().receipt("accepted"))
+    if not case.accepted():
+        raise BrokenSetup(case.read())
+    case.originals.service_plan = decide(case.originals.service_plan, "suspend", LIVE)
+    body = ok(case.send(OPS, "GET", f"{QUOTES}/{case.id}/acceptance", version=case.version))
+    assert not body["accepted"] or tells(body, "capacity", "risk", "blocked"), body
