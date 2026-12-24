@@ -8,13 +8,13 @@
 
 ## 版本與執行結果
 
-- 分支：`antigravity2/ux5-delivery-dev-15`（原作者 Antigravity2；`d911e529ae6dc8fbae35c97e5a6fcd1d3f1f91a1` 起由 Claude 接續，原提交與測試檔保留不變）
-- 基底：以一般合併同步 `origin/dev@e90f23f6779e2350612c4190952bce7114540a62`，無衝突（`git merge-base --is-ancestor 9c91d3b2 HEAD` 退出碼 `0`，已包含 `9c91d3b2`）
-- 測試實跑版（TESTED_SHA）：`6af18eb05e7a4e97ef7a11454dcdca7d542c5d3a`（上述合併提交；T、L、P 在此版實跑，G 的探針取自本文件最終內容）
-- 候選完整 SHA：本文件提交後之 PR head 與 handoff `CANDIDATE_SHA`。可用以下指令核對候選版與 `TESTED_SHA` 之間僅修改本文件：
+- 分支：`antigravity2/ux5-delivery-dev-15`（原作者 Antigravity2；`d911e529ae6dc8fbae35c97e5a6fcd1d3f1f91a1` 起由 Claude 接續合併同步，原提交與測試檔保留不變；本次由 Antigravity2 在 `6dbed782cd29487ce9e8d583aa589459b389f76d` 補齊前景逐檔與全套重驗）
+- 基底：以一般合併同步 `origin/dev@274c02c4d09fea657f6d9ec00fad07b272385f8f`，無衝突（`git merge-base --is-ancestor 9c91d3b2 HEAD` 與 `git merge-base --is-ancestor 9f242240 HEAD` 退出碼皆為 `0`，已包含 `9c91d3b20c61aac92dbfc41932413f2fa1c72809` 與 `9f242240df8eeb9b8d04905d643dabf1c0956235` #494）
+- 測試實跑版（TESTED_SHA）：`6dbed782cd29487ce9e8d583aa589459b389f76d`（上述合併提交；T、L 逐檔、P、G、C 皆在此版實跑，G 的探針取自本文件末段唯一 python 區塊）
+- 候選完整 SHA：本文件提交後之 `HEAD`（與未來推送之 PR #490 head / handoff `CANDIDATE_SHA` 一致；`2ccbcafb87e89b5b39e2ee590510ef09bd7211e6` 之失敗 CI 結果已作廢不得沿用）。可用以下指令核對候選版與 `TESTED_SHA` 之間僅修改本文件：
 
 ```bash
-git diff --exit-code 6af18eb05e7a4e97ef7a11454dcdca7d542c5d3a HEAD -- . ':!tests/modules/legendflow_delivery/ux5-delivery-subflow-behavior.md'
+git diff --exit-code 6dbed782cd29487ce9e8d583aa589459b389f76d HEAD -- . ':!tests/modules/legendflow_delivery/ux5-delivery-subflow-behavior.md'
 ```
 
 執行環境：本 VM Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、pgserver 0.1.4（使用 `.venv/bin/python`）。未啟動開發伺服器、瀏覽器或 Docker Compose。`tests/modules/legendflow_delivery` 與 `tests/modules/publication` 各有獨立 `conftest.py`，依規定分開執行。
@@ -23,32 +23,57 @@ git diff --exit-code 6af18eb05e7a4e97ef7a11454dcdca7d542c5d3a HEAD -- . ':!tests
 PY=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
 # T：本卡新增 13 案（14 個參數化執行例）
 PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rs --tb=short -p no:cacheprovider tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py
-# L：M09 全套（含 T）
-PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rs --tb=short -p no:cacheprovider tests/modules/legendflow_delivery
+# L：Stage 4b M09 全套 13 檔（前景逐檔執行；T 已在同一 SHA 完成不重跑）
+PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rs --tb=short -p no:cacheprovider tests/modules/legendflow_delivery/<test_file>.py
 # P：M08 全套
 PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rs --tb=short -p no:cacheprovider tests/modules/publication
 # G：缺口重現（從本文件末段唯一 python 區塊抽出至 /tmp，不進 repo 測試集）
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' tests/modules/legendflow_delivery/ux5-delivery-subflow-behavior.md > /tmp/ux5_delivery_gaps.py
 PYTHONPATH=.:apps/api/src "$PY" -m pytest -q --tb=short -p no:cacheprovider --rootdir=. /tmp/ux5_delivery_gaps.py
+# C：PG16 儲存測試清單覆蓋檢查（#494 修復）
+PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rs --tb=short -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage
 ```
 
 | 命令 | 退出碼 | 通過 | 失敗 | 略過 | 說明 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| T | 0 | 14 | 0 | 0 | 13 個測試函式（`A-E02` 參數化 2 例），458.88 秒，零略過；2 則套件棄用警告 |
-| L | 0 | 340 | 0 | 0 | `tests/modules/legendflow_delivery` 全套（含 T 的 14 例，較基線 326 新增 14 例），1089.46 秒，零略過；1 則套件棄用警告 |
-| P | 0 | 107 | 0 | 0 | `tests/modules/publication` 全套，414.66 秒，零略過；2 則套件棄用警告 |
-| G | 1 | 0 | 11 | 0 | `G1`–`G9` 共 11 探針全數失敗於規格斷言，160.62 秒 |
+| T | 0 | 14 | 0 | 0 | 13 個測試函式（`A-E02` 參數化 2 例），201.18 秒，零略過；2 則套件棄用警告 |
+| L | 0 | 340 | 0 | 0 | `tests/modules/legendflow_delivery` 全 13 檔逐檔前景執行合計（含 T 的 14 例，較基線 326 新增 14 例），累計 733.49 秒，零略過 |
+| P | 0 | 107 | 0 | 0 | `tests/modules/publication` 全套，158.67 秒，零略過；2 則套件棄用警告 |
+| G | 1 | 0 | 11 | 0 | `G1`–`G9` 共 11 探針全數失敗於末行規格斷言，136.09 秒，零略過；2 則套件棄用警告 |
+| C | 0 | 1 | 0 | 0 | `tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage`（`45 deselected`），8.50 秒，零略過 |
 
-同步前後的數字比對（原紀錄為 Antigravity2 在 `81a66a95c9ba86a8cf5975dfd35c4e8b49619915` 的結果）：
+### Stage 4b 逐檔前景執行結果（`TESTED_SHA=6dbed782cd29487ce9e8d583aa589459b389f76d`）
 
-| 命令 | 原紀錄 | 同步後 | 差異 |
+每檔皆以 `PYTHONPATH=.:apps/api/src "$PY" -m pytest -q -rs --tb=short -p no:cacheprovider <檔案路徑>` 單檔循序前景執行：
+
+| 測試檔 | 退出碼 | 通過 | 失敗 | 略過 | 耗時 | 警告 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tests/modules/legendflow_delivery/test_contract_worker_http.py` | 0 | 30 | 0 | 0 | 2.37s | 0 |
+| `tests/modules/legendflow_delivery/test_platform_integration.py` | 0 | 6 | 0 | 0 | 65.07s | 1 |
+| `tests/modules/legendflow_delivery/test_security_automation.py` | 0 | 11 | 0 | 0 | 0.74s | 0 |
+| `tests/modules/legendflow_delivery/test_uat.py` | 0 | 22 | 0 | 0 | 0.70s | 0 |
+| `tests/modules/legendflow_delivery/test_ui_contract.py` | 0 | 4 | 0 | 0 | 0.08s | 0 |
+| `tests/modules/legendflow_delivery/test_ux5_common_report_access.py` | 0 | 29 | 0 | 0 | 76.43s | 2 |
+| `tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py`（即 `T`，同 SHA 不重跑） | 0 | 14 | 0 | 0 | 201.18s | 2 |
+| `tests/modules/legendflow_delivery/test_ux5_host_composition.py` | 0 | 68 | 0 | 0 | 48.69s | 2 |
+| `tests/modules/legendflow_delivery/test_ux5_partial_recovery.py` | 0 | 10 | 0 | 0 | 1.81s | 2 |
+| `tests/modules/legendflow_delivery/test_ux5_persistent_composition.py` | 0 | 72 | 0 | 0 | 179.76s | 2 |
+| `tests/modules/legendflow_delivery/test_ux5_postgres_recovery.py` | 0 | 4 | 0 | 0 | 49.54s | 0 |
+| `tests/modules/legendflow_delivery/test_ux5_postgres_repository.py` | 0 | 30 | 0 | 0 | 88.57s | 0 |
+| `tests/modules/legendflow_delivery/test_ux5_report_eligibility.py` | 0 | 40 | 0 | 0 | 18.55s | 2 |
+| **合計（13 檔）** | **0** | **340** | **0** | **0** | **733.49s** | — |
+
+同步前後的數字比對（前一輪為 `6af18eb05e7a4e97ef7a11454dcdca7d542c5d3a` 同步 `origin/dev@e90f23f6` 的結果，本輪為 `6dbed782cd29487ce9e8d583aa589459b389f76d` 同步 `origin/dev@274c02c4` 的結果）：
+
+| 命令 | 前輪 `6af18eb0` | 本輪 `6dbed782` | 差異 |
 | --- | --- | --- | --- |
 | T | 14 通過 | 14 通過 | 無 |
-| L | 340 通過 | 340 通過 | 無 |
+| L | 340 通過 | 340 通過（13 檔逐檔） | 無 |
 | P | 107 通過 | 107 通過 | 無 |
-| G | 11 失敗 | 11 失敗 | 無；`G4a` 探針只更名並加註，斷言不變 |
+| G | 11 失敗 | 11 失敗 | 無 |
+| C | 未執行（`2ccbcafb` 未含 #494） | 1 通過 | 隨合併 `9f242240` (#494) 通過 |
 
-同步帶入的產品變更只有 `agora_review` 的裝配與管理端 `assignment.tsx`，未觸及 M07、M08、M09，因此缺口未消除。T、L、P 本次耗時較長；三者同時執行且主機另有負載（load average 約 11，4 核）。
+`6dbed782` 同步帶入的變更為 #482（`catalog` 暫停模型恢復 UI）、#494（補登 PG16 儲存測試清單修復 `covers_all_storage`）與 #502（`profile` 子流程行為驗證測試），未觸及 M07、M08、M09，因此缺口 `G1`–`G9` 未消除。`2ccbcafb87e89b5b39e2ee590510ef09bd7211e6` 的失敗 CI 結果不得沿用；本文件提交產生之新候選 SHA 須推送遠端並重跑同版 CI，再交 Claude2 獨立審查。
 
 新增案例零 `skip`、零 `xfail`、零反向斷言。同版 CI 與 Claude2 獨審結果由 candidate lifecycle 記錄，本文件不預填。
 
@@ -97,8 +122,8 @@ PYTHONPATH=.:apps/api/src "$PY" -m pytest -q --tb=short -p no:cacheprovider --ro
 | 撤回後舊連結重新驗證權益且保留原撤回紀錄 | `test_uc08_c_e02_...`、`test_uc08_c_n01_...` | 延遲事件前後皆立即 403＋denied 稽核，原紀錄維持 `withdrawn` | T（退出 0） | 獨立撤回通知見 `G5`／`G7` |
 | 部分失敗／未知先查原筆再恢復，成功不重送 | `test_uc08_b_n01_...` | `send` `{A:1, B:1, C:6}`、`lookup` `{B:7}`、原 ID 與 hash 保留 | T（退出 0） | `delivery-supervisor` 清單查詢缺口見 `G3`；`redrive` 命令層漏查見 `G4c` |
 | 缺口以重現命令與實際輸出記錄，不以略過或反向斷言充通過 | 本文末段唯一 Python 區塊，與 `/tmp/ux5_delivery_gaps.py` 實跑輸出一致 | 11 探針全數失敗於規格斷言 | G（退出 1，0 passed／11 failed／0 skipped） | — |
-| 新增案例零略過，M08／M09 全套通過 | T、L、P | T：14/0/0；L：340/0/0；P：107/0/0 | 見「版本與執行結果」表 | hosted CI 同版執行待 handoff 後收錄 |
-| 文件列出候選 SHA、命令、13 案對照與分類 | 本文件 | 完成；候選完整 SHA 以 PR head 與 handoff 為準 | `git diff --exit-code 6af18eb05e7a4e97ef7a11454dcdca7d542c5d3a HEAD ...` | S08.1/S08.2 畫面、`research.tsx` 與外部驗收仍留給母卡 |
+| 新增案例零略過，M08／M09 全套與 `covers_all_storage` 通過 | T、L、P、C | T：14/0/0；L：340/0/0（13 檔逐檔）；P：107/0/0；C：1/0/0 | 見「版本與執行結果」及「Stage 4b 逐檔前景執行結果」表 | hosted CI 同版執行待推送新候選 SHA 後收錄 |
+| 文件列出候選 SHA、命令、13 案對照與分類 | 本文件 | 完成；候選完整 SHA 以新提交之 `HEAD`／PR #490 head 與 handoff 為準 | `git diff --exit-code 6dbed782cd29487ce9e8d583aa589459b389f76d HEAD ...` | S08.1/S08.2 畫面、`research.tsx` 與外部驗收仍留給母卡 |
 
 ## 缺口清單（`G1`–`G9`）
 
