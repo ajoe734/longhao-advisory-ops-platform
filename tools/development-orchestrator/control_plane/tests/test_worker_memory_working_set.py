@@ -404,3 +404,108 @@ class MaintainResourceGuardWorkingSetIntegrationTests(unittest.TestCase):
             self.assertEqual(worker_a["resource_usage"]["memory_current_bytes"], 2_800_000_000)
             self.assertEqual(worker_a["resource_usage"]["memory_peak_bytes"], 3_500_000_000)
             self.assertEqual(set(state["resource_guard"].keys()), EXPECTED_RESOURCE_GUARD_KEYS)
+
+    def test_observed_three_unit_snapshot_still_rejects_above_threshold(self) -> None:
+        # Observed 2026-12-25T04:58:52Z values: total current=4289716224,
+        # inactive_file=1557864448, working_set=2731851776 (> 2684354560).
+        observed_units = [
+            ("longhao-worker-obs1.service", 2667728896, 1440804864),
+            ("longhao-worker-obs2.service", 868044800, 72511488),
+            ("longhao-worker-obs3.service", 753942528, 44548096),
+        ]
+        expected_current_total = 4289716224
+        expected_inactive_total = 1557864448
+        expected_working_set = 2731851776
+        self.assertEqual(expected_current_total - expected_inactive_total, expected_working_set)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_root_cgroup(root, memory_current=f"{expected_current_total}\n")
+            workers = {}
+            for idx, (unit_name, current, inactive) in enumerate(observed_units, 1):
+                _write_worker_unit(
+                    root,
+                    unit_name,
+                    memory_current=current,
+                    memory_peak=current,
+                    memory_stat=f"inactive_file {inactive}\n",
+                )
+                workers[f"run-obs-{idx}"] = {"worker_unit": unit_name, "status": "running"}
+            state = {"workers": workers, "resource_guard": {}}
+
+            decision = _refresh_and_decide(root, state)
+
+            self.assertFalse(decision.allowed)
+            self.assertEqual(decision.reason, "worker memory admission threshold reached")
+            self.assertEqual(
+                state["resource_guard"]["worker_memory_working_set_bytes"],
+                expected_working_set,
+            )
+            self.assertEqual(state["resource_guard"]["worker_unit_count"], 3)
+            self.assertEqual(
+                sum(w["resource_usage"]["memory_current_bytes"] for w in state["workers"].values()),
+                expected_current_total,
+            )
+
+    def test_upgrade_first_round_without_working_set_bypasses_throttle_and_rejects(self) -> None:
+        observed_units = [
+            ("longhao-worker-obs1.service", 2667728896, 1440804864),
+            ("longhao-worker-obs2.service", 868044800, 72511488),
+            ("longhao-worker-obs3.service", 753942528, 44548096),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_root_cgroup(root, memory_current="4289716224\n")
+            for unit_name, current, inactive in observed_units:
+                _write_worker_unit(
+                    root,
+                    unit_name,
+                    memory_current=current,
+                    memory_peak=current,
+                    memory_stat=f"inactive_file {inactive}\n",
+                )
+            state = {
+                "workers": {},
+                "resource_guard": {
+                    "last_check_at": supervisor_runtime.utc_now(),
+                    "stale_pre_upgrade_metric": 4289716224,
+                },
+            }
+            with (
+                mock.patch.object(supervisor_runtime, "_current_cgroup_path", return_value=root),
+                mock.patch.object(
+                    supervisor_runtime,
+                    "_host_available_memory_bytes",
+                    return_value=12_000_000_000,
+                ),
+            ):
+                sampled = supervisor_runtime.maintain_resource_guard({}, state)
+                decision = resource_admission.decide({}, state)
+                second_sampled = supervisor_runtime.maintain_resource_guard({}, state)
+
+            self.assertTrue(sampled)
+            self.assertEqual(set(state["resource_guard"].keys()), EXPECTED_RESOURCE_GUARD_KEYS)
+            self.assertEqual(state["resource_guard"]["worker_memory_working_set_bytes"], 2731851776)
+            self.assertFalse(decision.allowed)
+            self.assertEqual(decision.reason, "worker memory admission threshold reached")
+            self.assertFalse(second_sampled)
+
+    def test_throttle_still_applies_when_working_set_is_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_root_cgroup(root, memory_current="0\n")
+            state = {"workers": {}, "resource_guard": {}}
+            with (
+                mock.patch.object(supervisor_runtime, "_current_cgroup_path", return_value=root),
+                mock.patch.object(
+                    supervisor_runtime,
+                    "_host_available_memory_bytes",
+                    return_value=12_000_000_000,
+                ),
+            ):
+                first_sampled = supervisor_runtime.maintain_resource_guard({}, state)
+                second_sampled = supervisor_runtime.maintain_resource_guard({}, state)
+
+            self.assertTrue(first_sampled)
+            self.assertEqual(state["resource_guard"]["worker_memory_working_set_bytes"], 0)
+            self.assertFalse(second_sampled)

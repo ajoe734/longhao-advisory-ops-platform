@@ -461,7 +461,8 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
     last = parse_runtime_timestamp(str(record.get("last_check_at") or ""))
     settings = ((config.get("supervisor") or {}).get("resource_guard") or {})
     interval = float(settings.get("check_interval_seconds", 5.0))
-    if last is not None and (now - last).total_seconds() < max(1.0, interval):
+    has_working_set = record.get("worker_memory_working_set_bytes") is not None
+    if has_working_set and last is not None and (now - last).total_seconds() < max(1.0, interval):
         return False
 
     cgroup = _current_cgroup_path()
