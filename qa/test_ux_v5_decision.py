@@ -6,11 +6,19 @@ read to count effects and never written.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import cache
+import json
+from types import SimpleNamespace
 from uuid import uuid4
 
+from jsonschema import Draft202012Validator, FormatChecker
 import pytest
+import yaml
 
+from longhao_platform.app import SyntheticAuthenticator
+from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import SERVICE_CODE, Seeder, onboard_customer, seed_configuration
 from longhao_platform.types import utc_now
@@ -363,6 +371,193 @@ def test_a_source_refused_before_any_case_carries_its_class(platform):
         problem(post_event(client, refused), 403, "DECISION_SOURCE_SCOPE")
     (row,) = in_queue(client, event, SUPERVISOR)["source_quarantine"]
     assert row["system_classes"] == ["entity_mismatch"]
+
+
+def without(event, *names):
+    return {name: value for name, value in event.items() if name not in names}
+
+
+def reweighted(event, weight):
+    return [{**event["after"][0], "weight_pct": weight}, *event["after"][1:]]
+
+
+# What the source sends, the refusal it still gets, its class, and what the source has to send again.
+REFUSED_CONTENT = {
+    "blank_rationale": (lambda e: {**e, "rationale": "   "}, "DECISION_RATIONALE_REQUIRED", ["missing_field"], ["rationale"]),
+    "evidence_mismatch": (lambda e: {**e, "evidence": [{**e["evidence"][0], "sha256": "0" * 64}]},
+                          "DECISION_EVIDENCE_INVALID", ["missing_field"], ["evidence"]),
+    "future_data": (lambda e: {**e, "data_at": later(hours=1), "research_at": None}, "DECISION_TIME_ORDER", ["time_reversed"],
+                    ["data_at", "decided_at", "executed_at"]),
+    "direction": (lambda e: {**e, "decision_type": "exit"}, "DECISION_DIRECTION_MISMATCH", [],
+                  ["decision_type", "before", "after"]),
+    "weights": (lambda e: {**e, "after": reweighted(e, "101")}, "DECISION_HOLDINGS_INVALID", [], ["before", "after"]),
+    "no_rationale": (lambda e: without(e, "rationale"), "DECISION_SCHEMA_INVALID", ["missing_field"], ["rationale"]),
+    "null_rationale": (lambda e: {**e, "rationale": None}, "DECISION_SCHEMA_INVALID", ["missing_field"], ["rationale"]),
+    "no_evidence": (lambda e: {**e, "evidence": []}, "DECISION_SCHEMA_INVALID", ["missing_field"], ["evidence"]),
+    "several": (lambda e: {**without(e, "data_at", "rationale"), "after": [without(e["after"][0], "weight_pct")]},
+                "DECISION_SCHEMA_INVALID", ["missing_field"], ["after", "data_at", "rationale"]),
+}
+
+
+@cache
+def inbox_page_contract():
+    schemas = yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))["components"]["schemas"]
+    return Draft202012Validator({"$ref": "#/components/schemas/DecisionInboxPage", "components": {"schemas": schemas}},
+                                format_checker=FormatChecker())
+
+
+def quarantined(client, event):
+    """The rows only a research supervisor sees, and how many are still open across the whole queue."""
+    rows = in_queue(client, event, SUPERVISOR)["source_quarantine"]
+    page = client.get(CASES, headers=identity(SUPERVISOR)).json()
+    inbox_page_contract().validate(page)
+    return rows, page["counts"]["quarantined"]
+
+
+@pytest.mark.parametrize("name", REFUSED_CONTENT)
+def test_refused_content_is_kept_until_the_source_corrects_it(platform, name):
+    client, world = platform
+    change, code, classes, fields = REFUSED_CONTENT[name]
+    event = event_from(client, "model")
+    refused = change(event)
+    open_before = quarantined(client, event)[1]
+    with effects(world, audits=1, quarantine=1):
+        problem(post_event(client, refused, key="refused-then-corrected"), 422, code)
+    with effects(world):
+        for key in ("refused-then-corrected", None):
+            problem(post_event(client, refused, key=key), 422, code)
+    (row,), count = quarantined(client, event)
+    assert (row["reason_code"], row["system_classes"], row["correction_fields"]) == (code, classes, fields)
+    assert (row["resolved_at"], row["event_version"], row["portfolio_kind"], count) == (None, 1, "model", open_before + 1)
+    assert in_queue(client, event, SUPERVISOR)["items"] == in_queue(client, event)["source_quarantine"] == []
+
+    # The source corrects the content under its original key. One case opens and the receipt stays.
+    with effects(world, cases=1, audits=1, events=1, intake_keys=1):
+        accepted = post_event(client, event, key="refused-then-corrected")
+    assert accepted.status_code == 202, accepted.text
+    (resolved,), count = quarantined(client, event)
+    assert resolved["resolved_at"] and {**resolved, "resolved_at": None} == row and count == open_before
+    with effects(world, intake_keys=1):
+        assert post_event(client, event).json() == {**accepted.json(), "status": "duplicate"}
+
+
+def test_member_content_refused_before_a_case_stays_with_the_supervisor(platform):
+    client, world = platform
+    event = event_from(client, "member")
+    with effects(world, audits=1, quarantine=1):
+        problem(post_event(client, {**event, "executed_at": event["decided_at"]}), 422, "DECISION_TIME_ORDER")
+    (row,), _ = quarantined(client, event)
+    assert (row["portfolio_kind"], row["system_classes"]) == ("member", ["time_reversed"])
+    for actor in ("analyst", "analyst-2", "analyst-reviewer"):
+        page = in_queue(client, event, actor)
+        assert (page["source_quarantine"], page["counts"]["quarantined"]) == ([], 0)
+
+
+def test_another_tenant_cannot_read_a_refused_receipt(platform, monkeypatch):
+    client, world = platform
+    event = event_from(client, "model")
+    problem(post_event(client, without(event, "rationale")), 422, "DECISION_SCHEMA_INVALID")
+    foreign = replace(PERSONAS_BY_KEY[SUPERVISOR].principal(), tenant_id=uuid4())
+
+    class TwoTenantAuthenticator(SyntheticAuthenticator):
+        def authenticate(self, request):
+            return foreign if request.headers.get("authorization") == "test-foreign-tenant" else super().authenticate(request)
+
+    monkeypatch.setattr(client.app.state.runtime, "authenticator", TwoTenantAuthenticator())
+    page = client.get(CASES, headers={"Authorization": "test-foreign-tenant"}).json()
+    assert (page["items"], page["source_quarantine"], page["counts"]["quarantined"]) == ([], [], 0)
+    assert len(quarantined(client, event)[0]) == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda e: without(e, "event_id"), lambda e: without(e, "event_version"), lambda e: without(e, "portfolio"),
+    lambda e: {**e, "portfolio": without(e["portfolio"], "kind")}, lambda e: {**e, "event_id": e["event_id"].upper()},
+    lambda e: {**e, "event_id": "not-a-uuid"}, lambda e: {**e, "event_version": 0}, lambda e: {**e, "decision_type": "hold"},
+    lambda e: {**e, "extra": "未定義欄位"}, lambda e: {**e, "after": [{}] * 5_000},
+], ids=["no_id", "no_version", "no_portfolio", "no_kind", "id_form", "bad_id", "bad_version", "bad_direction", "extra",
+        "oversized"])
+def test_an_unidentified_or_malformed_event_is_returned_and_not_kept(platform, change):
+    client, world = platform
+    with effects(world):
+        problem(post_event(client, change(without(event_from(client, "model"), "rationale"))), 422, "DECISION_SCHEMA_INVALID")
+
+
+def test_unverified_or_unanswered_content_is_not_kept(platform, monkeypatch):
+    client, world = platform
+    event = event_from(client, "model")
+    incomplete = without(event, "rationale")
+    with effects(world):
+        problem(post_event(client, incomplete, signed=False), 401, "INTEGRATION_SIGNATURE_INVALID")
+        # The digest is absent, belongs to other content, or cannot be computed at all.
+        problem(post_event(client, without(incomplete, "payload_sha256"), rehash=False), 422, "DECISION_SCHEMA_INVALID")
+        problem(post_event(client, incomplete, rehash=False), 422, "DECISION_SCHEMA_INVALID")
+        problem(post_event(client, [incomplete], rehash=False), 422, "DECISION_SCHEMA_INVALID")
+        with monkeypatch.context() as sender:
+            sender.setattr("qa.test_ux_v4_decision.json", SimpleNamespace(dumps=lambda body, **_: json.dumps(body)))
+            broken_text = {**event, "rationale": "\ud800", "evidence": []}
+            problem(post_event(client, broken_text, rehash=False), 422, "DECISION_SCHEMA_INVALID")
+        problem(post_event(client, {**event, "rationale": "  "}, rehash=False), 422, "DECISION_HASH_MISMATCH")
+        with monkeypatch.context() as source:
+            source.setattr(world.service("M05", "delivery_decisions").intake, "_evidence_exists", unanswered)
+            problem(post_event(client, event), 503, "DECISION_SOURCE_QUERY_UNKNOWN")
+
+
+def test_an_incomplete_resend_of_an_open_case_adds_no_receipt_before_intake(platform):
+    client, world = platform
+    event = event_from(client, "model")
+    receive(client, world, event)
+    with effects(world):
+        problem(post_event(client, without(event, "rationale")), 422, "DECISION_SCHEMA_INVALID")
+
+
+@pytest.mark.parametrize("kind", ["model", "member"])
+def test_a_corrected_company_or_member_resolves_the_earlier_receipt(platform, kind):
+    client, world = platform
+    event = event_from(client, kind)
+    open_before = quarantined(client, event)[1]
+    refused = {**event, "portfolio": {**event["portfolio"], "owner_ref": str(uuid4())}}
+    with effects(world, audits=1, intake_keys=1, quarantine=1):
+        assert post_event(client, refused).status_code == (403 if kind == "model" else 409)
+    (row,), count = quarantined(client, event)
+    assert (row["system_classes"], row["correction_fields"], count) == (["entity_mismatch"], [], open_before + 1)
+    with effects(world, cases=1, audits=1, events=1, intake_keys=1):
+        assert post_event(client, event).status_code == 202
+    (resolved,), count = quarantined(client, event)
+    assert resolved["resolved_at"] and {**resolved, "resolved_at": None} == row and count == open_before
+
+
+def test_one_corrected_event_resolves_every_receipt_of_that_event_only(platform):
+    client, world = platform
+    event, other = event_from(client, "model"), event_from(client, "model")
+    company = {"portfolio": {**event["portfolio"], "owner_ref": "OTHER-COMPANY-SYN"}}
+    open_before = quarantined(client, event)[1]
+    for sent in (event, other):
+        problem(post_event(client, {**sent, **company}), 403, "DECISION_SOURCE_SCOPE")
+    problem(post_event(client, {**event, "rationale": " "}), 422, "DECISION_RATIONALE_REQUIRED")
+    pending, count = quarantined(client, event)
+    assert (len(pending), count) == (2, open_before + 3)
+    with effects(world, cases=1, audits=1, events=1, intake_keys=1):
+        assert post_event(client, event).status_code == 202
+    resolved, count = quarantined(client, event)
+    assert all(row["resolved_at"] for row in resolved) and count == open_before + 1
+    assert [{**row, "resolved_at": None} for row in resolved] == pending
+    assert quarantined(client, other)[0][0]["resolved_at"] is None
+
+
+def test_a_receipt_names_what_still_blocks_the_same_content(platform, monkeypatch):
+    client, world = platform
+    event = {**event_from(client, "model"), "rationale": " "}
+    intake = world.service("M05", "delivery_decisions").intake
+    with monkeypatch.context() as source:
+        source.delitem(intake._sources, (world.tenant_id, event["portfolio"]["portfolio_ref"]))
+        problem(post_event(client, event), 403, "DECISION_SOURCE_SCOPE")
+    (first,), count = quarantined(client, event)
+    # The portfolio is listed now, so the same content is refused for its own gap instead.
+    with effects(world, audits=1):
+        problem(post_event(client, event), 422, "DECISION_RATIONALE_REQUIRED")
+    (row,), after = quarantined(client, event)
+    assert (row["reason_code"], row["correction_fields"], after) == ("DECISION_RATIONALE_REQUIRED", ["rationale"], count)
+    assert row["received_at"] == first["received_at"]
 
 
 def test_the_status_view_tells_missing_from_unknown_and_records_nothing(platform, monkeypatch):
