@@ -1,0 +1,101 @@
+# UX5-OPPORTUNITY 差異表與驗收對照
+
+UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。四項例外的缺口在其他模組，仍列為未修好，見[例外對照](../../diagnostics/ux5-opportunity-subflow-exceptions.md)。候選 SHA、命令與實跑結果記在 PR。
+
+「原判定」是修改前對照 UX4-CRM 的結果。已符合的功能沒有重寫。測試簡稱：
+
+- **QA**：`qa/test_ux_v5_opportunity.py`，經組合後的 HTTP 入口
+- **流程**：`tests/modules/crm/test_ux5_opportunity_flows.py`，M10 命令層
+- **畫面**：`apps/admin/tests/source-opportunity.test.mjs`，建置後的 App 接行程內正式 API，由 `test_ux5_opportunity_screens.py` 執行
+- **例外**：`tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py`
+
+## 子流程步驟
+
+| 流程與步驟 | 原判定 | 本卡差異 | 測試 |
+|---|---|---|---|
+| A1 來源事件去重 | 已符合 | — | QA `test_a_n01` |
+| A2 檢查聯絡方式與用途 | 需修改 | 手動建案也須有聯絡依據 | 例外 `test_ok_a_e01_*` |
+| A3 查看排除與疑似重複 | 需修改 | 逐條顯示條件、負責人與原案連結 | 畫面 S11.1 第 1 項 |
+| A4 同目的補上來源證據 | 缺 | 第二來源接回原案，原案進一版並發布一次 | QA `test_a_n01`、流程 `test_a_e02_*` |
+| A5 確認需要與下一步 | 需修改 | 有需求送評估，沒有需求以 `no_new_service_need` 結案 | QA `test_a_n01` |
+| B1 套用 S03 必要條件 | 需修改 | 增加具體需求、既有權益、必要資料與容量 | QA `test_b_n01` |
+| B2 顯示入選與排除 | 缺 | 次數不能代替提問，得 `demand_confirmation_required` | 例外 `test_ok_b_e01_*` |
+| B3 先確認原服務能否解決 | 缺 | 已含權益者交客服，未結申訴暫停銷售 | 例外 `test_ok_b_e02_*`、`test_ok_e_e01_*` |
+| B4 確認增加互動的內容 | 需修改 | 客戶確認需求後才能送評估或報價 | QA `test_b_n01`、畫面 S11.2 第 1 項 |
+| B5 準備標準服務報價 | 已符合 | 固定方案沿用，原契約不變 | QA `test_b_n01` |
+| C1 既有服務與需求 | 需修改 | 同 B1，目標為親帶 | QA `test_c_n01` |
+| C2 查看需求與待承接量 | 缺 | 獲利資料未核准用於篩選。顯示容量 | 流程 `test_a_field_without_approved_use_*`、例外 `test_ok_c_e01_*` |
+| C3 確認服務範圍 | 需修改 | 記錄客戶實際表達的需求 | QA `test_c_n01` |
+| C4 再評估與資料可得性 | 缺 | 列出缺少項目與用途，持倉未提供就顯示未提供 | 例外 `test_ok_c_e03_*` |
+| C5 有容量才報價 | 缺 | 額滿或讀數不明不能報價，可候補 | 例外 `test_ok_c_e01_*`、畫面 S11.2 第 2 項 |
+| D1 需人工才產生 S05 | 需修改 | 核對正式到期日，自動續訂不派案，已回覆的週期不再提醒 | 例外 `test_ok_d_e01_*`、`test_ok_d_e02_*` |
+| D2 S06 只建履約義務 | 已符合 | UX5-OPPORTUNITY-DEV-2 已完成 | QA `test_d_n01` |
+| D3 同客戶查看兩條工作 | 需修改 | 機會頁顯示同客戶服務案 | 畫面 S11.2 第 2 項 |
+| D4 完成回顧 | 缺 | M13 沒有 HTTP 路由，由 `UX5-SERVICE` 處理 | 例外 `test_gap_d_e03_*` |
+| D5 續約提案或原價保留 | 已符合 | 拒絕續約不影響回顧與契約 | QA `test_d_n01` |
+| E1 保存請求並辨識目的 | 已符合 | — | v4 QA `test_source_scopes_*` |
+| E2 只依本次要求聯絡 | 需修改 | S07 的依據只適用同一服務 | 流程 `test_a_e01_attendance_*` |
+| E3 查同目的未結商機 | 需修改 | 多通路訊息接回原案 | QA `test_e_n01` |
+| E4 釐清需求與可承接服務 | 需修改 | 已持有同一服務者交客服 | 例外 `test_ok_e_e01_*` |
+| E5 報價或結束查詢 | 需修改 | 可記答覆、撤回時間與分類更正 | QA `test_e_n01`、例外 `test_ok_e_e02_*`、`test_ok_e_e03_*` |
+| F1 辨識正常自助續約 | 缺 | 得 `automatic_renewal`，零機會、零待辦 | QA `test_f_n01` |
+| F2 異常連到原契約與付款 | 缺 | 帶原付款編號交財會。防止重複收款由 `UX5-LEDGER` 處理 | QA `test_f_n01`、例外 `test_gap_f_e01_*` |
+| F3 排除付款或交付障礙 | 需修改 | 待辦改為查原付款，標明政策待核定 | 流程 `test_f_e02_*` |
+| F4 分清障礙與不續約意向 | 缺 | 只有不滿或取消的明示才建留存機會 | 流程 `test_f_only_a_renewal_*` |
+| F5 可履行固定方案 | 已符合 | — | v4 QA `test_verified_conversion_*` |
+| F6 判斷業務介入歸因 | 已符合 | — | `test_crm_uat.py`、ownership_pool `test_f_e05_*` |
+
+## 畫面專屬狀態
+
+| 畫面 | 狀態 | 原判定 | 畫面測試 |
+|---|---|---|---|
+| S11.1 | 正常 | 需修改 | 預覽不寫入、分派一次、抽屜關閉後焦點與篩選不變 |
+| S11.1 | 無候選 | 需修改 | S03 沒有符合者時顯示資料時點 |
+| S11.1 | 資料載入失敗 | 缺 | 候選數顯示「不可計算」，恢復後重新載入 |
+| S11.1 | 規則尚未核定 | 缺 | 試算名單可讀，分派停用 |
+| S11.1 | 聯絡限制 | 需修改 | 停止聯絡的客戶列在排除原因 |
+| S11.2 | 待聯絡 | 缺 | 顯示要確認的提問，評估與報價停用 |
+| S11.2 | 等客戶回覆 | 缺 | 暫緩須有約定時間，並顯示停留原因 |
+| S11.2 | 原服務問題未解 | 需修改 | 連到原服務案，結案後仍須再次確認需求 |
+| S11.2 | 不適合／拒絕 | 需修改 | 二次確認後結束，原服務仍有效 |
+| S11.2 | 多人同時更新 | 缺 | 412 後比較差異，草稿保留 |
+| S11.3 | 草案 | 需修改 | 可修改與試算，零分派 |
+| S11.3 | 資料用途不符 | 缺 | 列出欄位與原因，移除後可試算 |
+| S11.3 | 抽樣不合格 | 缺 | 列出誤判客戶與原因，修訂後重新送審 |
+| S11.3 | 核准生效 | 需修改 | 第二位主管核准，歷史結果連到 S12.3 原版本 |
+
+結果未知時沿用原操作編號查詢，離開頁面後仍保留，伺服器只有一筆紀錄。權限不足、他人案件與行銷角色都有負例。
+
+## 既有測試的斷言變更
+
+多出的 `crm.opportunity_changed` 來自 UC-11-A 第 4 步與 A-E02：S02 事件接回 S01 原案，原案由第 1 版進到第 2 版。事件已登錄在 `events/registry.json`，每個機會的每一版恰好發布一次。
+
+### `qa/test_ux_v4_crm.py`
+
+| 測試 | 舊斷言 | 新斷言 | 規格依據 |
+|---|---|---|---|
+| `test_source_scopes_consent_and_duplicate_fair_assignment` | 機會異動事件數等於機會數 9 | 9 個機會的第 1 版各一筆，另只有被接回的原案多第 2 版一筆，並核對連結 | UC-11-A 步驟 4、A-E02 |
+| `test_public_api_restart_preserves_source_history_and_rejects_duplicate_replay` | 試算後直接核准 | 試算、抽樣送覆核、異人核准。重啟後的比對不變 | S11.3 送規則覆核 |
+| `test_rule_simulation_independent_approval_and_historic_cohorts` | 試算後由另一主管核准 | 未抽樣得 409 `sample_review_required`，送審後自審得 403、舊版本得 412，最後由另一主管核准。原有負例全部保留 | S11.3 抽樣正確性、核定與生效 |
+| `test_failed_upgrade_preserves_original_contract_and_entitlement` | 開案後直接推薦 | 未確認需求得 409 `need_confirmation_required`，確認後才推薦。其後斷言不變 | UC-11-B 步驟 4、S11.2 提出固定報價 |
+| `test_revoked_consent_blocks_outreach_on_existing_assignment` | 開案後即可推薦，撤回後得 409 | 先顯示缺少需求確認，確認後可推薦，撤回後得 409 且只剩結案 | UC-11-B 步驟 4 |
+
+### `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py`
+
+| 測試 | 舊斷言 | 新斷言 | 規格依據 |
+|---|---|---|---|
+| `test_b_n01` | 暫緩不帶日期即成功，待辦只有一筆 | 缺日期得 422 且零寫入，帶約定日才成功。待辦為原追蹤與約定日兩筆，核對到期時間與承辦 | S11.2 下一步與約定時間 |
+| `test_e_e01`、`test_e_e03` 共用的 `enact` | 試算後直接核准 | 未抽樣核准得 409，送審後自審得 403，異人核准才生效。版本比較與已派案件的斷言不變 | S11.3 送規則覆核 |
+| `test_e_e02` | 試算後退回，退回版與命令回應相同 | 送審後附原因退回，自退得 403，退回後不可核准。頁面另有 `first_batch_at`，退回版必為空 | S11.3 核准生效「首個生效批次」 |
+
+共用的合成參數 `WINDOWS` 只供測試。缺少任一值時不能核准，也不能分派。
+
+診斷檔的新舊斷言逐項列在[例外對照](../../diagnostics/ux5-opportunity-subflow-exceptions.md)。
+
+## 待核定與未驗項目
+
+- 需求次數、觀察窗口、冷卻期、成熟期、可接受的誤判比例都維持 TBD。合成設定標明不是公司政策，未核定的版本只能試算。
+- 固定報價送出後的 S13.2 工作頁由 `UX5-PRICING` 接續，本卡只記錄已提出。
+- 畫面測試在 jsdom 執行，沒有版面。1440×900 的 Chromium 與 Edge 畫面須由 Windows 驗收環境補跑。
+- 持久化為提案 SQL，只通過語法檢查，沒有在 PostgreSQL 執行。
+- `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 待合併後以合併版取證。

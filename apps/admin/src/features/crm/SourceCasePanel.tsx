@@ -79,6 +79,12 @@ export function SourceCasePanel({ entry, fetcher, replace }: { entry: SourceCase
     if (done && body.action === "record_outcome") setStored("");
     if (done) setClosing(null);
   }
+  async function query() {
+    const sent = command.unknown?.body;
+    const done = await settle(await command.query());
+    // Only the contact form's own command empties that form.
+    if (done && sent && "action" in sent && sent.action === "record_outcome") setStored("");
+  }
   async function compare() {
     setLatestError(null);
     try { setLatest(await sourceRequest<SourceCase>(fetcher, path)); } catch (error) { setLatestError(error); }
@@ -119,7 +125,7 @@ export function SourceCasePanel({ entry, fetcher, replace }: { entry: SourceCase
     <a href="#/crm/worklists">返回業務機會中心</a>
     <h3>{entry.source} {SOURCE_NAMES[entry.source]}・規則 v{entry.rule_number}</h3>
     <CaseState entry={entry} />
-    <CommandStatus command={command} version={opportunity.version} onQuery={() => void command.query().then(settle).then((done) => { if (done) setStored(""); })}
+    <CommandStatus command={command} version={opportunity.version} onQuery={() => void query()}
       onReload={latest ? () => { replace(latest); setLatest(null); command.clear(); } : undefined}
       differences={latest ? <table><caption>你的草稿仍保留，尚未送出</caption>
         <thead><tr><th scope="col">欄位</th><th scope="col">你開啟時</th><th scope="col">目前</th></tr></thead>
@@ -149,6 +155,7 @@ export function SourceCasePanel({ entry, fetcher, replace }: { entry: SourceCase
           <dl className="m10-source-facts">
             <dt>原始提問</dt><dd>{entry.demand ? `${entry.demand.summary}（${time(entry.demand.recorded_at)}）` : label(entry.condition)}</dd>
             <dt>已確認需求</dt><dd>{entry.need_summary ?? (entry.need_confirmed ? "客戶已提出要求" : "尚未確認")}{entry.need_confirmed_at && `・${time(entry.need_confirmed_at)}`}</dd>
+            {entry.source !== "S05" && <><dt>需求與服務差距</dt><dd>{entry.existing_entitlement_id ? "原方案已包含，先依原案履約" : `原方案未包含${entry.offer.title}`}</dd></>}
             <FactList facts={entry} />
             <dt>成交與歸屬</dt><dd>{entry.conversion ? `申辦查核：公司承接${entry.conversion_progress.accepted ? "已" : "待"}確認、收款${entry.conversion_progress.paid ? "已" : "待"}確認、權益${entry.conversion_progress.active ? "已" : "待"}確認` : "尚未成交"}
               {entry.facilitator_id && `・促成人 ${short(entry.facilitator_id)}`}{entry.commission_recipient_id && `・獎金受領人 ${short(entry.commission_recipient_id)}`}</dd>

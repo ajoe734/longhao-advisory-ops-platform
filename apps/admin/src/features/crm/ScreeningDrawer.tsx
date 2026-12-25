@@ -17,8 +17,12 @@ export function FactList({ facts }: { facts: Facts }) {
   </>;
 }
 
+/** Checks that fail because a fact is missing or unconfirmed, not because the customer has no need. */
+const DATA_REASONS = new Set(["demand_confirmation_required", "data_required", "capacity_unknown", "contract_dates_conflict", "payment_result_unknown"]);
+
 function CandidateDetail({ row, rule }: { row: Candidate; rule?: Rule }) {
   const target = row.opportunity_id ?? row.linked_opportunity_id;
+  const gaps = row.checks.flatMap((item) => item.reason && DATA_REASONS.has(item.reason) ? [label(item.reason)] : []);
   return <article className="m10-panel">
     <h4>客戶 {short(row.customer_id)}・{label(row.reason)}</h4>
     <dl className="m10-source-facts">
@@ -29,6 +33,7 @@ function CandidateDetail({ row, rule }: { row: Candidate; rule?: Rule }) {
         {row.demand ? `${label(row.demand.kind)}：${row.demand.summary}（${time(row.demand.recorded_at)}）` : label(row.condition)}</dd>
       <dt>可聯絡依據</dt><dd>{label(row.consent_purpose)}・{row.consent_evidence_id ? `依據 ${short(row.consent_evidence_id)}` : "沒有依據"}</dd>
       <dt>規則與觀察窗口</dt><dd>v{row.rule_number}・{rule?.settings.observation_window_days ? `${rule.settings.observation_window_days} 天` : "待公司核定"}</dd>
+      <dt>來源資料完整度</dt><dd>{gaps.length ? `不完整：${gaps.join("、")}。不代表客戶沒有需求` : "必要資料齊全"}</dd>
       <dt>負責處理</dt><dd>{handler(row.handler)}</dd>
       <dt>現有商機與承辦</dt><dd>{target ? <a href={`#/crm/opportunities/${target}`}>開啟 {short(target)}</a> : "沒有同目的機會"}
         {row.owner_id && `・承辦 ${short(row.owner_id)}`}</dd>

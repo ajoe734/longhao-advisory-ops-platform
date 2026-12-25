@@ -159,7 +159,7 @@ test("S11.1 previews, dispatches once and explains every exclusion", async t => 
   assert.equal(ui.document.activeElement, ui.button(/關閉/, drawer()));
   await ui.click(/缺少有效聯絡同意/, drawer);
   await ui.see(/必要條件.*未通過　有本次用途的聯絡依據.*排除條件/s, drawer);
-  await ui.see(/負責處理行銷營運/, drawer);
+  await ui.see(/來源資料完整度必要資料齊全負責處理行銷營運/, drawer);
   await ui.click(/已有未結商機/, drawer);
   const original = await until(() => drawer().querySelector('a[href^="#/crm/opportunities/"]'));
   await ui.click(/關閉/, drawer);
@@ -315,6 +315,7 @@ async function upgradeCase(t) {
 test("S11.2 records contacts, waits for the customer and offers only after a confirmed need", async t => {
   const { ui, contact, read } = await upgradeCase(t);
   await ui.see(/待聯絡這次要確認：合成提問/);
+  await ui.see(/需求與服務差距原方案未包含標準/);
   assert.ok(ui.button("送需求評估").disabled && ui.button("提出固定報價").disabled);
   await ui.see(/提出報價前須排除：尚未確認客戶需求/);
   await ui.click("儲存聯絡結果", contact);
@@ -431,6 +432,22 @@ test("S11.2 keeps the draft when someone else changed the case and never repeats
   assert.ok(lost.key && lost.key === asked.key);
   assert.deepEqual((await read()).contacts.map(row => row.next_step), ["明天再撥", "另一視窗已記錄"]);
   assert.equal(ui.field("下一步", contact()).value, "");
+
+  // Looking up another command leaves the unsent contact result alone.
+  ui.fill(ui.field("聯絡結果", contact()), "interested");
+  ui.fill(ui.field("聯絡時間", contact()), taipei(-1));
+  ui.fill(ui.field("通路", contact()), "phone");
+  ui.fill(ui.field("主要需求", contact()), "客戶希望每月說明研究");
+  ui.fill(ui.field("下一步", contact()), "送需求評估");
+  await ui.click("儲存聯絡結果", contact);
+  await until(() => !ui.button("送需求評估").disabled);
+  ui.fill(ui.field("下一步", contact()), "尚未送出的草稿");
+  ui.loseNextAnswer = true;
+  await ui.click("送需求評估");
+  await ui.see(/結果未知/);
+  await ui.click("查詢原筆");
+  await ui.see(/已送需求評估・/);
+  assert.equal(ui.field("下一步", contact()).value, "尚未送出的草稿");
 });
 
 test("S11.2 lets only a supervisor correct a misfiled case and links the service case", async t => {
