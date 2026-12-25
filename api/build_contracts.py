@@ -984,17 +984,18 @@ RECOVERY_ACTION = enum('query_original','handoff')
 RECOVERY_STEP = enum('query_original','handoff','propose_plan','approve_plan','close')
 RECOVERY_PLAN = enum('attach_receipt','replay_event','repair_data','manual_resolution')
 RECOVERY_ROOT_CAUSE = enum('provider_timeout','callback_lost','data_mismatch','operator_error','undetermined')
+RECOVERY_FOLLOW_UP = enum('none','provider_improvement','control_fix','data_repair','investigation')
 RECOVERY_REASON = enum('callback_evidence_required','provider_confirmation_required','domain_follow_up')
 RECOVERY_ROLE = enum('analyst_signer','compliance_reviewer','delivery_operator','delivery_supervisor','finance_operator','finance_checker')
 add('RecoveryReceipt',{'kind':enum('callback','attempt'),'ref':string(maxlen=160),'state':string(maxlen=80),'at':T})
 add('RecoveryLookup',{'state':RECOVERY_STATE,'provider_ref':nullable(string(maxlen=160)),'unavailable':B,'at':T,'correlation_id':U})
 add('RecoveryTimelineEntry',{'id':U,'action':RECOVERY_STEP,'actor_id':U,'actor_role':RECOVERY_ROLE,
     'assigned_role':nullable(RECOVERY_ROLE),'reason':nullable(RECOVERY_REASON),'at':T,'correlation_id':U,'observation':nullable(RECOVERY_STATE),
-    'plan':RECOVERY_PLAN,'root_cause':RECOVERY_ROOT_CAUSE},
+    'plan':RECOVERY_PLAN,'root_cause':RECOVERY_ROOT_CAUSE,'follow_up':RECOVERY_FOLLOW_UP},
     ['id','action','actor_id','actor_role','assigned_role','reason','at','correlation_id','observation'])
 add('RecoveryPlan',{'plan':RECOVERY_PLAN,'proposed_by':U,'proposed_role':RECOVERY_ROLE,'proposed_at':T,'evidence':nullable(ref('RecoveryLookup')),
     'approval':nullable(obj({'actor_id':U,'actor_role':RECOVERY_ROLE,'at':T})),'current':B})
-add('RecoveryClosure',{'root_cause':RECOVERY_ROOT_CAUSE,'actor_id':U,'actor_role':RECOVERY_ROLE,'at':T,
+add('RecoveryClosure',{'root_cause':RECOVERY_ROOT_CAUSE,'follow_up':RECOVERY_FOLLOW_UP,'actor_id':U,'actor_role':RECOVERY_ROLE,'at':T,
     'effects':{'type':'integer','minimum':0},'domain_state':string(maxlen=80)})
 add('RecoveryResolution',{'plans':arr(RECOVERY_PLAN,0,4),'plan':nullable(ref('RecoveryPlan')),'closure':nullable(ref('RecoveryClosure')),
     'allowed_actions':arr(enum('propose_plan','approve_plan','close'),0,3)})
@@ -1010,7 +1011,7 @@ add('RecoveryCase',{**RECOVERY_SUMMARY,'timeline':{'type':'array','items':ref('R
 add('RecoveryInboxPage',{'items':arr(ref('RecoverySummary'),0,200),'next_after':nullable(string(maxlen=70)),
     'counts':obj({state:{'type':'integer','minimum':0} for state in ('waiting','unknown','failed','succeeded','closed')})})
 add('RecoveryAction',{'action':RECOVERY_STEP,'reason':nullable(RECOVERY_REASON),'plan':nullable(RECOVERY_PLAN),
-    'root_cause':nullable(RECOVERY_ROOT_CAUSE)},['action'])
+    'root_cause':nullable(RECOVERY_ROOT_CAUSE),'follow_up':nullable(RECOVERY_FOLLOW_UP)},['action'])
 RECOVERY_READ_ROLES = 'analyst_signer,analyst_reviewer,compliance_reviewer,delivery_operator,delivery_supervisor,finance_operator,finance_checker'
 RECOVERY_WRITE_ROLES = 'analyst_signer,compliance_reviewer,delivery_operator,delivery_supervisor,finance_operator,finance_checker'
 RECOVERY_KIND_PARAM = {'name':'kind','in':'query','required':True,'schema':RECOVERY_KIND}

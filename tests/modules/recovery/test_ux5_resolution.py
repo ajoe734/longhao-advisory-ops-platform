@@ -22,7 +22,7 @@ UNAVAILABLE, NO_PLAN = "RECOVERY_ACTION_UNAVAILABLE", "RECOVERY_PLAN_UNAVAILABLE
 ATTACH = {"action": "propose_plan", "plan": "attach_receipt"}
 MANUAL = {"action": "propose_plan", "plan": "manual_resolution"}
 APPROVE = {"action": "approve_plan"}
-CLOSE = {"action": "close", "root_cause": "callback_lost"}
+CLOSE = {"action": "close", "root_cause": "callback_lost", "follow_up": "provider_improvement"}
 CHECKER = "finance-checker"
 
 
@@ -90,8 +90,9 @@ def test_plan_approval_callback_and_closure_need_two_people_and_one_effect(case)
     case.refuse(case.read(), 409, UNAVAILABLE, **CLOSE)  # The person who looked it up and proposed the plan.
     closed = case.act(done, CHECKER, **CLOSE)
     closure = resolution(closed)["closure"]
-    assert (closure["root_cause"], closure["effects"], closure["domain_state"]) == (
-        "callback_lost", 1, "accounting_adjusted")
+    assert (closure["root_cause"], closure["follow_up"], closure["effects"], closure["domain_state"]) == (
+        "callback_lost", "provider_improvement", 1, "accounting_adjusted")
+    assert closed.json()["timeline"][-1]["follow_up"] == "provider_improvement"
     assert resolution(closed)["allowed_actions"] == []
     assert [row["action"] for row in closed.json()["timeline"]] == [
         "query_original", "propose_plan", "approve_plan", "close"]
@@ -143,7 +144,9 @@ def test_a_plan_replays_its_receipt_and_loses_a_race(case):
 
 @pytest.mark.parametrize("extra", [
     {"action": "propose_plan"}, {"action": "propose_plan", "plan": "retry"}, {"action": "approve_plan", "plan": "repair_data"},
-    {"action": "close"}, {"action": "close", "root_cause": "unknown"}, {"action": "query_original", "plan": "repair_data"},
+    {"action": "close"}, {**CLOSE, "root_cause": "unknown"},
+    {"action": "close", "root_cause": "callback_lost"}, {**CLOSE, "follow_up": "later"},
+    {**CLOSE, "root_cause": "undetermined", "follow_up": "none"}, {**APPROVE, "follow_up": "none"}, {"action": "query_original", "plan": "repair_data"},
     {"action": "handoff", "reason": "domain_follow_up", "root_cause": "callback_lost"},
 ])
 def test_an_incomplete_or_mixed_step_is_rejected_before_any_write(case, extra):
@@ -170,7 +173,8 @@ def test_signature_and_delivery_also_need_a_second_role(platform, monkeypatch):
         case.submitted = case.effects()
         case.act(case.read(), **MANUAL)
         assert resolution(case.act(case.read(second), second, **APPROVE))["allowed_actions"] == ["close"]
-        closure = resolution(case.act(case.read(second), second, action="close", root_cause="provider_timeout"))["closure"]
+        closure = resolution(case.act(case.read(second), second, action="close", root_cause="provider_timeout",
+                                      follow_up="none"))["closure"]
         assert (closure["domain_state"], closure["effects"]) == ("failed", 0)
         row = case.store.aggregate(TENANT, RECOVERY_AGGREGATE, UUID(case.uid))
         assert row.state["closure"]["actor_id"] != row.state["plan"]["proposed_by"]

@@ -8,7 +8,7 @@ import { VendorGovernanceWorkbench } from "./VendorGovernanceWorkbench";
 import { kinds, states } from "./api";
 import type { CaseDetail, Kind, Reason, RecoveryProblem, State, Summary, Versioned } from "./api";
 import {
-  accessLost, canCheckReceipt, describe, duration, errorText, kindLabel, nextRole, planLabel, reasons, roleLabel,
+  accessLost, canCheckReceipt, describe, duration, errorText, followUps, kindLabel, nextRole, planLabel, reasons, roleLabel,
   rootCauses, rowId, sessionFor, sourceLink, stateLabel, time, useRecoveryData, type Attempt, type RecoverySession,
 } from "./view";
 import "./styles.css";
@@ -461,7 +461,7 @@ function Facts({ value }: { value: CaseDetail }) {
 function timelineText(item: CaseDetail["timeline"][number]) {
   if (item.observation) return `查原筆：${stateLabel[item.observation]}`;
   if (item.plan) return `提出方案：${planLabel[item.plan]}`;
-  if (item.root_cause) return `驗證結案：${rootCauses[item.root_cause]}`;
+  if (item.root_cause) return `驗證結案：${rootCauses[item.root_cause]} · ${followUps[item.follow_up!]}`;
   return item.action === "approve_plan" ? "核定恢復方案" : `交接 ${roleLabel[item.assigned_role ?? ""]}`;
 }
 

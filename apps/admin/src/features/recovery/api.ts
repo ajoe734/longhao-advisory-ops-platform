@@ -6,7 +6,8 @@ export type Action = "query_original" | "handoff";
 export type Reason = "callback_evidence_required" | "provider_confirmation_required" | "domain_follow_up";
 export type Plan = "attach_receipt" | "replay_event" | "repair_data" | "manual_resolution";
 export type RootCause = "provider_timeout" | "callback_lost" | "data_mismatch" | "operator_error" | "undetermined";
-export type Step = { action: "propose_plan"; plan: Plan } | { action: "approve_plan" } | { action: "close"; root_cause: RootCause };
+export type FollowUp = "none" | "provider_improvement" | "control_fix" | "data_repair" | "investigation";
+export type Step = { action: "propose_plan"; plan: Plan } | { action: "approve_plan" } | { action: "close"; root_cause: RootCause; follow_up: FollowUp };
 export type Input = { action: "query_original" } | { action: "handoff"; reason: Reason };
 
 export type Summary = {
@@ -25,11 +26,11 @@ export type CaseResolution = {
     plan: Plan; proposed_by: string; proposed_role: string; proposed_at: string; evidence: Lookup | null; current: boolean;
     approval: { actor_id: string; actor_role: string; at: string } | null;
   } | null;
-  closure: { root_cause: RootCause; actor_id: string; actor_role: string; at: string; effects: number; domain_state: string } | null;
+  closure: { root_cause: RootCause; follow_up: FollowUp; actor_id: string; actor_role: string; at: string; effects: number; domain_state: string } | null;
 };
 
 export type CaseDetail = Summary & { timeline: Array<{
-  id: string; action: Action | Step["action"]; plan?: Plan; root_cause?: RootCause; actor_id: string; actor_role: string; assigned_role: string | null;
+  id: string; action: Action | Step["action"]; plan?: Plan; root_cause?: RootCause; follow_up?: FollowUp; actor_id: string; actor_role: string; assigned_role: string | null;
   reason: Reason | null; at: string; correlation_id: string; observation: State | null;
 }> };
 

@@ -2,8 +2,8 @@ import { useRef, useState } from "react";
 import { StatePanel, confirmImpact } from "../../shell/states";
 import { idempotencyKey } from "../../shell/runtime";
 import { RecoveryProblem } from "./api";
-import type { Command, Plan, RecoveryApi, RootCause, Step, Versioned } from "./api";
-import { errorText, kindLabel, planLabel, roleLabel, rootCauses, stateLabel, time } from "./view";
+import type { Command, FollowUp, Plan, RecoveryApi, RootCause, Step, Versioned } from "./api";
+import { errorText, followUps, kindLabel, planLabel, roleLabel, rootCauses, stateLabel, time } from "./view";
 
 const prerequisites: Record<Plan, string> = {
   attach_receipt: "供應商已有明確結果，本地缺正式回執", replay_event: "供應商確認原筆未成立",
@@ -25,6 +25,7 @@ export function Resolution({ api, current, done }: { api: RecoveryApi; current: 
   const waiting = pending.get(id);
   const [choice, setChoice] = useState<Plan | "">("");
   const [cause, setCause] = useState<RootCause | "">("");
+  const [followUp, setFollowUp] = useState<FollowUp | "">("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const sending = useRef(false);
@@ -34,11 +35,11 @@ export function Resolution({ api, current, done }: { api: RecoveryApi; current: 
     let original = waiting;
     if (step) {
       const detail = step.action === "propose_plan" ? planLabel[step.plan]
-        : step.action === "close" ? rootCauses[step.root_cause] : planLabel[plan!.plan];
+        : step.action === "close" ? `${rootCauses[step.root_cause]} · ${followUps[step.follow_up]}` : planLabel[plan!.plan];
       if (!confirmImpact({
         subject: `${kindLabel[value.kind]} ${value.id} · ${steps[step.action]} · ${detail}`, version: value.version,
         amount: "依原業務，不在此變更", effective: "核定後由原業務模組執行",
-        consequence: step.action === "close" ? "核對原業務只成立一次後記錄根因並結案。" : "只記錄方案與核定，不重送、不付款、不通知。",
+        consequence: step.action === "close" ? "核對原業務只成立一次後記錄根因與後續工作並結案。" : "只記錄方案與核定，不重送、不付款、不通知。",
       })) return;
       original = { label: steps[step.action], sent: time(new Date().toISOString()), command: {
         kind: value.kind, id: value.id, etag, body: JSON.stringify(step), key: idempotencyKey("recovery-" + step.action),
@@ -71,7 +72,7 @@ export function Resolution({ api, current, done }: { api: RecoveryApi; current: 
     {closure ? <>
       {value.state === "succeeded" && <StatePanel kind="recovered" restored={kindLabel[value.kind] + " " + value.id}
         stopped="原筆以外的重送" failedAt={time(value.started_at)} recoveredAt={time(closure.at)} />}
-      <p role="status">已由{roleLabel[closure.actor_role]} {closure.actor_id} 結案。根因 {rootCauses[closure.root_cause]}，
+      <p role="status">已由{roleLabel[closure.actor_role]} {closure.actor_id} 結案。根因 {rootCauses[closure.root_cause]}，後續工作 {followUps[closure.follow_up]}，
         原業務成立 {closure.effects} 次，狀態 {closure.domain_state}。</p>
     </> : <>
       {plan ? <dl className="recovery-facts">
@@ -100,14 +101,25 @@ export function Resolution({ api, current, done }: { api: RecoveryApi; current: 
       </form>}
       {allowed.includes("approve_plan") && <button type="button" disabled={busy}
         onClick={() => void send({ action: "approve_plan" })}>{steps.approve_plan}</button>}
-      {allowed.includes("close") && <form onSubmit={event => { event.preventDefault(); if (cause) void send({ action: "close", root_cause: cause }); }}>
+      {allowed.includes("close") && <form onSubmit={event => { event.preventDefault(); if (cause && followUp) void send({ action: "close", root_cause: cause, follow_up: followUp }); }}>
         <label>根因
-          <select required value={cause} disabled={busy} onChange={event => setCause(event.target.value as RootCause | "")}>
+          <select required value={cause} disabled={busy} onChange={event => {
+            setCause(event.target.value as RootCause | "");
+            // An unknown cause always leaves work to do.
+            if (event.target.value === "undetermined" && followUp === "none") setFollowUp("");
+          }}>
             <option value="">選擇根因</option>
             {Object.entries(rootCauses).map(([code, label]) => <option key={code} value={code}>{label}</option>)}
           </select>
         </label>
-        <button type="submit" disabled={busy || !cause}>{steps.close}</button>
+        <label>後續工作
+          <select required value={followUp} disabled={busy} onChange={event => setFollowUp(event.target.value as FollowUp | "")}>
+            <option value="">選擇後續工作</option>
+            {Object.entries(followUps).filter(([code]) => code !== "none" || cause !== "undetermined")
+              .map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+          </select>
+        </label>
+        <button type="submit" disabled={busy || !cause || !followUp}>{steps.close}</button>
       </form>}
     </div>}
   </section>;

@@ -282,9 +282,15 @@ test("a refund plan is proposed, approved and closed by two people around the or
   await ui.click("重新載入");
   await ui.click("退款 ");
   await until(() => ui.button("驗證結果並結案"), "closure");
+  const followUps = () => [...ui.document.querySelectorAll(".recovery-detail label")]
+    .find(node => node.textContent.startsWith("後續工作")).textContent;
+  pick("根因", "undetermined");
+  await until(() => !followUps().includes("不需後續工作"), "an unknown cause leaves work to do");
   pick("根因", "callback_lost");
+  await until(() => ui.button("驗證結果並結案").disabled && followUps().includes("不需後續工作"), "follow-up is required");
+  pick("後續工作", "provider_improvement");
   await ui.click("驗證結果並結案");
-  await ui.see("根因 回呼遺失");
+  await ui.see("根因 回呼遺失，後續工作 要求供應商改善");
   assert.match(ui.text(), /原業務成立 1 次/);
   assert.equal(ui.posts.length, 4);
 });

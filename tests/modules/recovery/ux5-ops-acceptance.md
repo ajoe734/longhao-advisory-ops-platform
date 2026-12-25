@@ -1,0 +1,90 @@
+# UX5-OPS　原卡驗收對照
+
+接回 [UX5-OPS 工作包](../../../project/ux-v5-workpackets/UX5-OPS.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-21、S21.2 與 S21.3。對照基準是已合併的 UX4-OPS 與 DEV-4 至 DEV-27。
+
+**結論：UC-21-C 至 G 都能從正式產品入口用合成案件走完，但本卡還不能算完成。** 五項缺口仍在，其中三項的根因在本卡 `write_scopes` 之外，需要 Supervisor 安排（見「仍缺」）。1440×900 真實瀏覽器驗收也還沒做。
+
+本次之前，資安、個資與供應商三個工作頁雖然存在，但正式入口沒有案件來源，一律回 403。接上來源後，命令也會因事件未登錄而回 500，而且只能輸入 UUID 查單筆。
+
+## 差異表：子流程與例外
+
+「原狀」是本卡開工時的判定，「現況」是本候選。測試名稱省去 `test_`：**R** 是 [test_ux5_resolution.py](test_ux5_resolution.py)，**Q** 是 [test_ux_v5_ops.py](../../../qa/test_ux_v5_ops.py)，**N** 是 [ux5-governance-queues.test.mjs](ux5-governance-queues.test.mjs)。
+
+| 案例 | 原狀 | 現況 | 本次補上 | 證據 |
+| --- | --- | --- | --- | --- |
+| C 步驟 1 開事故、指明影響 | 需修改 | 部分 | 付款結果未知納入清單。發布與 LegendFlow 同步仍缺（G3） | R `an_expired_checkout_is_unknown…` |
+| C 步驟 2 查原結果與版本 | 已符合 | 已符合 | 無 | DEV-27 |
+| C 步驟 3 選恢復方案並送核 | 缺 | 已符合 | 四種方案各有前置，未確認未成立時不能重播，由另一人核定 | R `only_a_confirmed_absence…`、`plan_approval_callback…` |
+| C 步驟 4 驗證後結案 | 缺 | 已符合 | 原業務有正式結果且只成立一次，才由非提案人記錄根因與後續工作並結案。根因未明時必須選後續工作 | R `a_duplicate_business_result…`，N 最後一例 |
+| C-E01 結果無法取得 | 已符合 | 已符合 | 供應商無法查詢時顯示依賴服務與受影響物件 | R `nothing_can_be_planned…` |
+| C-E02 他人已更新 | 已符合 | 已符合 | 原筆更新後，舊方案自動失效 | R `a_new_result…withdraws_the_plan` |
+| D 步驟 1 至 4 | 需修改 | 已符合 | 登錄事件，補清單與合成案件 | Q `incident_contains_first…` |
+| D-E01 範圍未明 | 需修改 | 已符合 | 範圍擴大時仍顯示原圍堵，新範圍標示待補 | 同上，N 第 3 例 |
+| D-E02 修補失敗、通知未知 | 需修改 | 已符合 | 失敗紀錄保留，通知逐筆查回 | Q `failed_repair_stays…` |
+| E 步驟 1 至 4 | 需修改 | 已符合 | 登錄事件，補清單與四類合成請求 | Q `correction_waits…`、`stopping_use…` |
+| E-E01 本人或範圍不清 | 需修改 | 已符合 | 客服可看到待補項目代碼 | Q `correction_waits…`，N 第 4 例 |
+| E-E02 保存義務、副本未確認 | 需修改 | 部分 | 逐類列保留理由。保存期滿後的再處理仍缺（G9） | Q `deletion_lists…` |
+| F 步驟 1 申請、連既有供應商 | 需修改 | 已符合 | 同一服務不得另立新案 | [G10 紀錄](ux5-vendor-duplicate-engagement.md) |
+| F 步驟 2、3 評估與核定 | 需修改 | 已符合 | 登錄事件，各版評估可查 | Q `insufficient_terms…` |
+| F 步驟 4 續約或退出 | 缺 | 已符合 | 合約到期即失去取用資格，可續約或退出 | Q `an_ended_contract…` |
+| F-E01 條款不足 | 需修改 | 已符合 | 退回的原評估仍可讀取 | Q `insufficient_terms…` |
+| F-E02 退出證明不齊 | 需修改 | 已符合 | 可轉成資安事件，退出維持未完成 | Q `an_unproven_exit…`，N 第 2 例 |
+| G 步驟 1、2 選復原點與核定 | 缺 | 已符合 | 新增演練申請、退回與異人核定 | Q `drill_keeps_the_damaged…` |
+| G 步驟 3 還原與核對 | 需修改 | 部分 | 合成的契約、研究簽署、發布、交付與財務紀錄可隔離還原並比對。不含 PostgreSQL 財務資料（G17） | 同上 |
+| G 步驟 4 獨立驗證 | 缺 | 已符合 | 申請、核定與執行人都不能驗證。目標未核定時不標達標 | 同上，Q `an_approved_target…` |
+| G-E01 備份損毀 | 需修改 | 已符合 | 失敗批次、雜湊與損失窗口保留，可換復原點重驗 | 同上，N 第 5 例 |
+| G-E02 可能重播外部動作 | 需修改 | 部分 | 演練不接供應商，並列出須先查原結果的筆數。實際還原後的 worker 仍會重送（G18） | Q `drill_keeps_the_damaged…` |
+
+## 差異表：S21.2 與 S21.3
+
+| 畫面項目 | 現況 | 說明 |
+| --- | --- | --- |
+| S21.2 九個欄位 | 已符合 7、部分 2 | 「服務水準」只有條款是否符合，數值待合約來源。「影響物件」只列關聯業務物件，不彙整受影響客戶數 |
+| S21.2 查原事件、送核、執行演練 | 已符合 | 各動作分開，條件不符時不提供按鈕 |
+| S21.2 驗證結果並結案 | 已符合 | 保留根因、後續工作、起訖時間與成立次數 |
+| S21.2 專屬狀態四項 | 已符合 | 外部未知、provider 不可用、供應商待核定／退出、演練失敗 |
+| S21.3 八個欄位 | 已符合 7、部分 1 | 「適用期限」只顯示來源提供的期限，個資請求的期限尚無核定政策 |
+| S21.3 立即圍堵 | 部分 | 記錄已查驗的圍堵證明，不直接停用帳號或系統，且須先記錄影響評估 |
+| S21.3 補驗證、送核、查結果 | 已符合 | 無 |
+| S21.3 專屬狀態四項 | 已符合 | 範圍未明、身分未驗、保存義務衝突、通知未知與回覆退回 |
+| 共用狀態 | 已符合 | 載入、空清單、失敗、欄位錯誤、權限、版本衝突、處理中、未知、退回與恢復都有對應。清單讀不到時顯示錯誤，不顯示空清單 |
+
+## 仍缺
+
+| 缺口 | 現況與需要的條件 |
+| --- | --- |
+| **G18** 由較早備份還原後，已送出的交付會再送一次 | **需 Supervisor 安排**。修正位置是 `legendflow_delivery/service.py` 的 `process_job`，不在本卡範圍，屬於 UX5-DELIVERY 的模組。未修前，實際還原不能視為安全 |
+| **G17** 財務資料的持久化備份與還原 | **需 Supervisor 安排**。M14 財務仍只有記憶體儲存，與 UX5-LEDGER 相關，演練入口在 `scripts/` |
+| **G3 其餘** 發布與 LegendFlow 同步的結果未知 | **需 Supervisor 安排**。M08 與會員同步沒有保存「未知」結果，也沒有查詢介面 |
+| **G9** 保存期滿後再處理保留資料 | 待 OPS-02 核定保存期限 |
+| 演練紀錄持久化 | 需新增編號 migration，內容見[登錄紀錄](../../../database/proposals/ux-v5/ops/governance-registration.md) |
+
+另外待核定：權限矩陣、OPS-01 復原目標、適用通報期限。目前的職務對應只用於合成環境，定義在 [synthetic.py](../../../apps/api/src/modules/recovery/synthetic.py)。付款沒有查詢供應商的介面，查詢一律回「無法查詢」，由驗證過的回呼決定結果。非合成環境的四個治理工作台維持關閉。
+
+## 驗收項目
+
+| 驗收 | 證據 | 狀態 |
+| --- | --- | --- |
+| 差異表 | 本文 | 已附 |
+| 子流程逐步走通、例外可操作 | R、Q、N | 合成環境通過，缺口如上 |
+| 畫面欄位、條件與操作 | N，內建 App 接正式 API | JSDOM 通過，真實瀏覽器未驗 |
+| 未核定政策標 TBD | Q `an_approved_target…`、演練頁文字 | 通過 |
+| 結果以測試證明 | 每個成功命令恰好一版、一筆稽核、一則事件，外部動作次數不變 | 通過 |
+| 1440×900 瀏覽器 | 本 VM 不得啟動瀏覽器測試 | **未驗**，由 Windows 驗收環境補跑 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 合併後填寫 | 未到 |
+
+## 執行結果
+
+候選完整 SHA、逐項結果與 hosted CI 連結記在 [PR #564](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/564)，避免補記結果時改變候選。先啟用已安裝 `requirements-dev.txt` 的虛擬環境，DOM 測試也會呼叫其中的 `python3`。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+python3 api/build_contracts.py && git diff --exit-code -- api events mocks
+python3 scripts/validate_contracts.py && python3 scripts/validate_docs.py
+npm run build --prefix apps/admin
+python3 -m pytest -q -rs -p no:cacheprovider tests/modules/recovery
+python3 -m pytest -q -rs -p no:cacheprovider qa/test_ux_v4_recovery.py qa/test_ux_v5_ops.py
+node --test --test-concurrency=2 apps/admin/tests/recovery-return-focus.mjs tests/modules/recovery/ux5-*.test.mjs
+```
+
+本 VM 會略過 hosted 限定的 PostgreSQL 案例，這些由 CI 的 `database-runtime-and-isolation` 執行。

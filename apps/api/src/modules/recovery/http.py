@@ -37,6 +37,7 @@ class ActionInput(BaseModel):
     reason: Literal["callback_evidence_required", "provider_confirmation_required", "domain_follow_up"] | None = None
     plan: Literal["attach_receipt", "replay_event", "repair_data", "manual_resolution"] | None = None
     root_cause: Literal["provider_timeout", "callback_lost", "data_mismatch", "operator_error", "undetermined"] | None = None
+    follow_up: Literal["none", "provider_improvement", "control_fix", "data_repair", "investigation"] | None = None
 
 
 def _kind(value: str | None, *, required: bool = True) -> str | None:
@@ -133,7 +134,7 @@ def _provider_router(runtime, workbench: RecoveryWorkbench) -> APIRouter:
             raise PlatformError(422, "RECOVERY_REASON_INVALID", "交接操作需選擇原因。")
         value, replayed = workbench.act(
             actor, kind, _id(original_id), body.action, body.reason, version, key, request.state.correlation_id,
-            plan=body.plan, root_cause=body.root_cause,
+            plan=body.plan, root_cause=body.root_cause, follow_up=body.follow_up,
         )
         return JSONResponse(value, headers={
             "ETag": f'"{value["version"]}"', "Idempotency-Replayed": str(replayed).lower(),

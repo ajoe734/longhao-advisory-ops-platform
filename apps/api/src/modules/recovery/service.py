@@ -25,11 +25,13 @@ RECOVERY_WRITERS = frozenset().union(*WRITE_ROLES.values(), *REVIEW_ROLES.values
 HANDOFF_REASONS = ("callback_evidence_required", "provider_confirmation_required", "domain_follow_up")
 PLANS = ("attach_receipt", "replay_event", "repair_data", "manual_resolution")
 ROOT_CAUSES = ("provider_timeout", "callback_lost", "data_mismatch", "operator_error", "undetermined")
-# The one field each command takes, and its permitted values.
-ACTIONS: dict[str, tuple[str | None, tuple[str, ...]]] = {
-    "query_original": (None, ()), "handoff": ("reason", HANDOFF_REASONS),
-    "propose_plan": ("plan", PLANS), "approve_plan": (None, ()), "close": ("root_cause", ROOT_CAUSES),
+FOLLOW_UPS = ("none", "provider_improvement", "control_fix", "data_repair", "investigation")
+# The fields each command requires, and their permitted values.
+ACTIONS: dict[str, dict[str, tuple[str, ...]]] = {
+    "query_original": {}, "handoff": {"reason": HANDOFF_REASONS}, "propose_plan": {"plan": PLANS},
+    "approve_plan": {}, "close": {"root_cause": ROOT_CAUSES, "follow_up": FOLLOW_UPS},
 }
+RECORDED = ("plan", "root_cause", "follow_up")
 RESOLUTIONS = ("propose_plan", "approve_plan", "close")
 
 
@@ -163,22 +165,24 @@ class RecoveryWorkbench:
     def act(
         self, principal: Principal, kind: str, original_id: str, action: str, reason: str | None,
         expected_version: int, request_key: str, correlation_id: str,
-        *, plan: str | None = None, root_cause: str | None = None,
+        *, plan: str | None = None, root_cause: str | None = None, follow_up: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         if action not in ACTIONS:
             raise PlatformError(422, "RECOVERY_ACTION_INVALID", "不支援的恢復動作。")
-        field_name, choices = ACTIONS[action]
-        values = {"reason": reason, "plan": plan, "root_cause": root_cause}
-        if field_name and values[field_name] not in choices:
-            raise PlatformError(422, "RECOVERY_REASON_INVALID", "請選擇交接原因、恢復方案或根因。")
-        if any(value is not None for name, value in values.items() if name != field_name):
+        required = ACTIONS[action]
+        values = {"reason": reason, "plan": plan, "root_cause": root_cause, "follow_up": follow_up}
+        if any(values[name] not in choices for name, choices in required.items()):
+            raise PlatformError(422, "RECOVERY_REASON_INVALID", "請選擇交接原因、恢復方案，或根因與後續工作。")
+        if any(value is not None for name, value in values.items() if name not in required):
             raise PlatformError(422, "RECOVERY_REASON_INVALID", "此操作不可帶其他欄位。")
+        if root_cause == "undetermined" and follow_up == "none":
+            raise PlatformError(422, "RECOVERY_FOLLOW_UP_REQUIRED", "根因未明時須選擇後續工作。")
         if expected_version < 1:
             raise PlatformError(422, "RECOVERY_PRECONDITION_INVALID", "操作版號不正確。")
         command = Command(
             RECOVERY_COMMAND, RECOVERY_AGGREGATE, UUID(original_id), 0, request_key,
             {"kind": kind, "action": action, "reason": reason, "version": expected_version,
-             **{name: values[name] for name in ("plan", "root_cause") if values[name] is not None}}, UUID(correlation_id),
+             **{name: values[name] for name in RECORDED if values[name] is not None}}, UUID(correlation_id),
         )
         try:
             # The store can return a receipt or version conflict before invoking
@@ -247,7 +251,7 @@ class RecoveryWorkbench:
             "assigned_role": HANDOFF_ROLES[kind] if action == "handoff" else None,
             "reason": reason, "at": wire_time(now), "correlation_id": correlation_id,
             "observation": investigation.last_lookup["state"] if action == "query_original" else None,
-            **{name: command.payload[name] for name in ("plan", "root_cause") if name in command.payload},
+            **{name: command.payload[name] for name in RECORDED if name in command.payload},
         })
         # The response shows what this lookup changed or found on the original.
         investigation.versions.append(command.payload["version"] + 1)
@@ -338,8 +342,8 @@ class RecoveryWorkbench:
             effects = self.sources.effects(principal, original)
             if effects > 1:
                 raise PlatformError(409, "RECOVERY_DUPLICATE_EFFECT", "原業務有重複結果，影響解除前不可結案。")
-            info.closure = {"root_cause": payload["root_cause"], "actor_id": actor, "actor_role": role, "at": at,
-                            "effects": effects, "domain_state": original.domain_state,
+            info.closure = {"root_cause": payload["root_cause"], "follow_up": payload["follow_up"],
+                            "actor_id": actor, "actor_role": role, "at": at, "effects": effects, "domain_state": original.domain_state,
                             "source_revision": original.revision}
 
     def _resolution(self, principal: Principal, original: Original, info: Investigation, role: str | None,

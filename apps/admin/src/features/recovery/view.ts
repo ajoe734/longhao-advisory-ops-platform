@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { RecoveryApi, RecoveryProblem } from "./api";
-import type { CaseDetail, Command, Input, Kind, Plan, Reason, RootCause, State, Summary, Versioned } from "./api";
+import type { CaseDetail, Command, FollowUp, Input, Kind, Plan, Reason, RootCause, State, Summary, Versioned } from "./api";
 
 export const kindLabel: Record<Kind, string> = { signature: "分析師簽章", delivery: "訊號投遞", refund: "退款", payment: "付款" };
 export const stateLabel: Record<State, string> = {
@@ -22,6 +22,10 @@ export const planLabel: Record<Plan, string> = {
 export const rootCauses: Record<RootCause, string> = {
   provider_timeout: "供應商逾時", callback_lost: "回呼遺失", data_mismatch: "資料不一致",
   operator_error: "操作錯誤", undetermined: "根因未明，另案追查",
+};
+export const followUps: Record<FollowUp, string> = {
+  none: "不需後續工作", provider_improvement: "要求供應商改善", control_fix: "修正流程或控制",
+  data_repair: "補正關聯資料", investigation: "繼續追查根因",
 };
 
 const taipeiTime = new Intl.DateTimeFormat("zh-TW", {
