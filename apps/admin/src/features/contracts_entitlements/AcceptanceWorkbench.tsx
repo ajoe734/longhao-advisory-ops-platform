@@ -19,6 +19,13 @@ export interface GateSummary {
   };
 }
 
+/** Whether the case is already decided. The accepted timestamp, not a missing record, marks it complete. */
+export interface ApplicationAcceptanceStatus {
+  applicationState: string;
+  companyAcceptedAt: string | null;
+  contractId: string | null;
+}
+
 export interface DecisionDraft {
   reasonCode: string;
   /** Without it the service starts on acceptance. */
@@ -44,9 +51,10 @@ const DECISIONS = { accept: "確認承接", request_changes: "退回補正", rej
 const GATE_KEYS = ["kyc", "suitability", "clearance", "payment"] as const;
 const PASSING = new Set(["approved", "suitable", "conditional", "authorized", "paid"]);
 
-export function AcceptanceWorkbench({ state, gates, review, hold, onDecide, onReload }: {
+export function AcceptanceWorkbench({ state, gates, applicationStatus, review, hold, onDecide, onReload }: {
   state: ViewState<CompanyAcceptance>;
   gates: GateSummary;
+  applicationStatus: ApplicationAcceptanceStatus | null;
   review: AcceptanceReview | null;
   hold?: AcceptanceHold | null;
   onDecide: (decision: CompanyAcceptance["decision"], draft: DecisionDraft) => Promise<void>;
@@ -66,16 +74,16 @@ export function AcceptanceWorkbench({ state, gates, review, hold, onDecide, onRe
     reference="需公司承接職務，且不可為本契約條款的製作或核准者。財會收款確認不能替代承接" />;
   if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）
     <button type="button" onClick={onReload}>重查申辦</button></p>;
-  if (state.kind === "empty" && !review) return <p>{state.message}</p>;
+  if (state.kind === "empty" && !applicationStatus) return <p>{state.message}</p>;
 
   const missing = GATE_KEYS.filter(key => key !== "payment" && !PASSING.has(gates[key]));
   const { references } = gates;
   const allGatesPass = !missing.length
     && Boolean(references.kycSubmissionId && references.suitabilityAssessmentId && references.businessClearanceId);
   const acceptance = state.kind === "conflict" || state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
-  const alreadyAccepted = Boolean(review?.company_accepted_at) || review?.state === "accepted";
-  const pending = review && ["customer_signed", "due_diligence_pending", "review_in_progress"].includes(review.state);
-  const canDecide = !busy && !unknown && !hold && !alreadyAccepted && pending && !review.contract_id && Boolean(references.customerSignatureId)
+  const alreadyAccepted = Boolean(applicationStatus?.companyAcceptedAt) || applicationStatus?.applicationState === "accepted";
+  const pending = applicationStatus && ["customer_signed", "due_diligence_pending", "review_in_progress"].includes(applicationStatus.applicationState);
+  const canDecide = !busy && !unknown && !hold && !alreadyAccepted && pending && !applicationStatus.contractId && Boolean(references.customerSignatureId)
     && (state.kind === "empty" || (state.kind === "ready" && isAllowed(state.value.allowed_actions, "decide_company_acceptance")));
   const locked = busy || unknown || !!hold || !canDecide;
   const paid = gates.payment === "paid";
@@ -123,9 +131,9 @@ export function AcceptanceWorkbench({ state, gates, review, hold, onDecide, onRe
           : "必要審查已具備，待確認服務容量與承接決定"}</dd>
         <dt>已收款處理</dt><dd>{paid ? <>原款項 {review.payment_id}。已收款不是必須承接的理由；不承接時沿原筆交財會處理，不另建應收</> : "尚無已確認款項"}</dd>
       </dl>}
-      {alreadyAccepted && review && <p role="status"><strong>公司已承接</strong>
-        {review.company_accepted_at && <>：{taipeiTime(review.company_accepted_at)}</>}
-        {review.contract_id && <>・契約 {review.contract_id}</>}。此申請不能重複承接。</p>}
+      {alreadyAccepted && applicationStatus && <p role="status"><strong>公司已承接</strong>
+        {applicationStatus.companyAcceptedAt && <>：{taipeiTime(applicationStatus.companyAcceptedAt)}</>}
+        {applicationStatus.contractId && <>・契約 {applicationStatus.contractId}</>}。此申請不能重複承接。</p>}
       <table>
         <caption>承接條件：必要審查全部通過才可承接；收款不是承接前提</caption>
         <thead><tr><th scope="col">項目</th><th scope="col">狀態</th><th scope="col">依據紀錄</th></tr></thead>

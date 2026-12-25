@@ -360,6 +360,11 @@ export function AcceptanceScreen({ path, template, fetcher, identity, onDecided 
         hold={hold}
         state={state}
         gates={gatesFrom(application)}
+        applicationStatus={application ? {
+          applicationState: application.state,
+          companyAcceptedAt: application.company_accepted_at,
+          contractId: application.contract_id,
+        } : null}
         review={application}
         onDecide={decide}
         onReload={reload}

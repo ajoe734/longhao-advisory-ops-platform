@@ -105,7 +105,10 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     const drawerFits = async (dialog) => {
       const box = await dialog.boundingBox();
       assert.ok(box.x >= 0 && box.x + box.width <= width + 1 && box.y >= 0 && box.height <= height + 1, JSON.stringify(box));
-      assert.ok(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth), "the drawer must not scroll sideways");
+      const wide = await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth ? [] : [`${node.scrollWidth}/${node.clientWidth}`, ...[...node.querySelectorAll("*")]
+        .filter((item) => item.getBoundingClientRect().right > node.getBoundingClientRect().left + node.clientWidth)
+        .map((item) => item.tagName + ":" + item.textContent.slice(0, 30))]);
+      assert.deepEqual(wide, [], "the drawer must not scroll sideways");
       assert.ok(await dialog.evaluate((node) => node.contains(document.activeElement)), "focus belongs in the drawer");
     };
 
