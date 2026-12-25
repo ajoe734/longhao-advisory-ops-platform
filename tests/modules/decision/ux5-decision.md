@@ -126,15 +126,35 @@ DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項
 
 ## 執行結果
 
-產品程式最後一次變更在 `7f1f39d94249e76ec83a134187903e88b70962da`，其後只更正本文。候選 SHA 以 PR #563 的 head 與 handoff 紀錄為準。
+產品程式最後一次變更在 `1317fcbf1db0adfb8fef0f8b67046c36f9516bd5`，其後只更正本文。候選 SHA 以 PR #563 的 head 與 handoff 紀錄為準。
 
-| 檢查 | 版本 | 結果 |
-| --- | --- | --- |
-| hosted `ux5-uat`，含 Chrome 1440×900 與 1280×800 | `7f1f39d9`，[run 51689653435](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51689653435) | Node／DOM 3432 通過、0 失敗、0 略過。三個畫面狀態都沒有橫向溢出 |
-| hosted PostgreSQL 16 | `7f1f39d9`，同上 | 56 檔 1487 案，0 失敗、0 略過。其中決策模組 68 案 |
-| hosted `qa` 全套，含 V5 的 19 案 | `1b6da860`，[run 51683671962](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51683671962) | 322 通過 |
-| hosted 全部模組套件 | `1b6da860`，同上 | 只有 `test_ux5_host_registration.py` 的 4 案失敗，因為路由清單未列入新的讀取操作。`7f1f39d9` 已修正，該檔 23 案在本機與 PostgreSQL job 都通過 |
-| 契約、產生器一致性、文件、SQL、公開版本庫、TypeScript | 本機 | 全部通過 |
+下列 hosted 結果都來自 [run 51708902191](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51708902191)，六個 job 全部通過。該 run 由 PR 觸發，契約與模組 job 取出的是 `1317fcbf` 併入 `dev@15473b76` 的合併版 `67cd03e1`。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `ux5-uat`，含 Chrome 1440×900 與 1280×800 | Node／DOM 3433 通過、0 失敗、0 略過。S05.1、S05.2 與查詢未知三個畫面都沒有橫向溢出 |
+| `database-runtime-and-isolation`，PostgreSQL 16 | 56 檔 1487 案，0 失敗、0 略過。其中決策模組 68 案 |
+| `contracts-and-documentation` 的 `qa` 全套，含 V5 的 26 案 | 329 通過 |
+| 同一 job 的全部模組套件 | 0 失敗。其中決策模組 168 通過 |
+| 三個 `ux5-browser-evidence` | 通過。內容是退款與診斷探針，不是本卡畫面的驗收 |
+
+本機在 `1317fcbf` 另跑：
+
+| 檢查 | 結果 |
+| --- | --- |
+| V5 與決策模組 pytest，含本機 PostgreSQL | 194 通過（V5 26、決策模組 168）、0 失敗、0 略過 |
+| `ux5-*.test.mjs` | 37 通過、0 失敗、0 略過 |
+| 契約、產生器一致性、文件、SQL、公開版本庫、TypeScript | 結束碼皆為 0 |
+
+### 退修項目
+
+審查者 Claude2 於 `ef773162` 提出三項，修正都在 `1317fcbf`。
+
+| 項目 | 修改位置 | 舊版 → 修正版 | 證據 | 未驗與限制 |
+| --- | --- | --- | --- | --- |
+| R1 誤提交 `apps/admin/node_modules` 連結 | 自版本庫移除（`021af276`） | `ef773162` 有 mode 120000 的連結 → 無此項目 | `git ls-tree 1317fcbf apps/admin/node_modules` 無輸出；`git diff --name-only 42e0dc43 1317fcbf` 沒有該路徑 | `.gitignore` 與公開版本庫檢查仍不擋符號連結，不在本卡範圍，由 Supervisor 協調 |
+| R2 缺「異常分類」，且未逐欄核對 | `intake.py`、`service.py`、`SourceRepair.tsx`、`DecisionDetails.tsx`、`build_contracts.py` | 沒有此欄 → 系統分類加承辦補充 | V5 `each_conflict_is_classified` 等四例；PG `an_adopted_version`；SCR 第 3、7 例；上方欄位清單核對 | 仍為部分或缺的欄位已列原因與歸屬 |
+| R3 送簽後衝突，維持原版不補發 | 未改程式 | 文件核對，不適用 | 「限制與待核定」第三項 | 由 UC-07、UC-08 後續處理 |
 
 實作期間以測試先重現、再修正的缺陷有兩項，都在 SCR：
 
