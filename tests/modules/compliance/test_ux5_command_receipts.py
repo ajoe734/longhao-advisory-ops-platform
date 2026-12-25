@@ -526,11 +526,18 @@ def test_multiple_uses_keep_their_own_policy_references_after_replacement(platfo
     def revise_policy(document, decision):
         version = decisions[-1][-1]["version"]
         proposal = {**template, "document": document, "change_summary": f"合成修訂 {version}",
-                    "filing_receipt_asset_id": None}
+                    "filing_receipt_asset_id": (
+                        asset(client, f"合成送件回執 {version}", REVIEWER)["asset_id"]
+                        if decision == "approve"
+                        else None
+                    )}
         _, board = _commit_http(client, runtime, "/policies/versions", proposal, REVIEWER, version=version)
         selector = {"service_scope": template["service_scope"], "document": document}
         line = next(line for line in board["lines"] if all(line[k] == v for k, v in selector.items()))
-        assert line["versions"][-1]["filing_receipt"] is None
+        if decision == "approve":
+            assert line["versions"][-1]["filing_receipt"] is not None
+        else:
+            assert line["versions"][-1]["filing_receipt"] is None
         body = {
             **selector, **target(line["versions"][-1]), "decision": decision, "reason": "合成制度覆核",
             "evidence_asset_id": asset(client, f"合成制度核決 {version}", SUPERVISOR)["asset_id"],
@@ -563,12 +570,14 @@ def test_multiple_uses_keep_their_own_policy_references_after_replacement(platfo
     assert [next(ref["revision"] for ref in refs if ref["document"] == "contract") for refs in references] == [1, 1, 3]
     for record in decisions + uses:
         assert _lookup_record(service, record)["result"] == {**record[-1], "allowed_actions": []}
+    returned_decision = decisions[-2]
+    assert returned_decision[5]["decision"] == "return"
     with monkeypatch.context() as patch:
-        for _, _, policy_row in _receipt_snapshots(runtime.store, decisions[-1]):
+        for _, _, policy_row in _receipt_snapshots(runtime.store, returned_decision):
             assert policy_row["filing_receipt"] is None
             patch.delitem(policy_row, "filing_receipt")
-        assert _lookup_record(service, decisions[-1]) == {"kind": "unknown"}
-    assert _lookup_record(service, decisions[-1])["kind"] == "accepted"
+        assert _lookup_record(service, returned_decision) == {"kind": "unknown"}
+    assert _lookup_record(service, returned_decision)["kind"] == "accepted"
 
     _, _, _, version, key, body, saved = uses[0]
     before = _snapshot(runtime.store)
