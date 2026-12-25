@@ -67,7 +67,7 @@ class HostContract:
     def _unexpected(self, *args):
         pytest.fail("no external adapter calls in this registration test")
 
-    verify = exists = customer_authored = merge_allowed = content_sha256 = snapshots = _unexpected
+    verify = exists = customer_authored = merge_allowed = content_sha256 = content_size = answers = snapshots = _unexpected
     request_correction = lookup_correction = publish = lookup = seal = unseal = _unexpected
 
 
