@@ -1143,3 +1143,60 @@ python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$pin"
 三個業務 ID 任選一個會帶入兩個畫面，僅回填所選 ID 的局部探測。兩畫面單獨執行仍維持唯讀。先封存兩份 world，再用同一個合成 app 的 TestClient 收確認回調、重播、核帳、讀權益與追調。另製一張 1 TWD 錯額草案測退回。這些 API 步驟沒有操作 S16.3 畫面。收據保留 355 列，`partial_*` 的 PASS 僅指探測斷言，`--require-full` 仍應退出 2。
 
 新增 `ux5-browser-evidence` 矩陣按候選原始 SHA 執行 Chrome 與 Edge 同輪退款。另一個 Chrome job 補 S00.2、S07.1、S15.1、S15.2、S17.3、S18.3 的獨立診斷。各隔離世界的證據只供該畫面使用。下載 `ux5-<suite>-<channel>-<run>-<attempt>` 核對 commands.log、receipt.json、兩組 JSON trace、PNG 與 settlement.json。另保留既有 ux5-uat 正負例與離線回歸。詳見[實作與證據邊界](../../../project/ux-v5-evidence/UX5-UAT-PREP/README.md)。
+
+## CI-MODULE-TESTS-PARALLEL-20261225 模組測試平行與舊檢查取消
+
+[run_module_tests.py](../../../scripts/run_module_tests.py) 列出 `tests/modules/` 的全部目錄，每個目錄各用一個 pytest 程序，同時數等於核心數，耗時長的先跑。`qa` 在同一步驟一起跑。`pg16-module-storage` 用同一個 `run_groups` 平行跑 19 組，`TARGETS`、逐檔 JUnit 核對與零略過規則不變。各組輸出先存檔，全部結束後逐組印出，最後列出每組筆數與全部失敗的組。
+
+### 共用資源的結論
+
+| 資源 | 查證 | 結論 |
+| --- | --- | --- |
+| `apps/admin/dist` | 模組測試只有 [test_ui_contract.py](../../modules/customer_identity_application/test_ui_contract.py) 會建置並讀取它。shell 的 Node 測試建到自己的 `mkdtemp` 目錄，aml_cft 的 `vite build` 設 `write: false`。`qa` 的稽核與合規兩案在 `dist/index.html` 存在時會多檢查 | `customer_identity_application` 等 `qa` 結束才開始，所以 `qa` 與先前一樣看不到 `dist`。其他模組建立 App 時可能剛好遇到建置，但工作開始時沒有 `dist`，這次建置只新增檔案，也沒有模組測試讀取 `/admin` |
+| `longhao_*` 群組角色 | 在拋棄式 PostgreSQL 16.2 同時執行全部遷移。角色不存在時，兩個連線同時跑到 `0004` 會有一個因 `pg_authid_rolname_index` 重複而失敗。角色已存在時，兩個同時共 12 回合都成功 | 有衝突條件。只有 `ownership_pool` 與 `pantheon_intake` 使用服務容器，`after` 讓兩組輪流。其餘各組各自建立只開 Unix socket 的叢集 |
+
+[test_run_module_tests.py](../../test_run_module_tests.py) 與 [test_ci_integration.py](test_ci_integration.py) 會在出現第二個 `dist` 使用者或第三個服務容器使用者時失敗，須先重新判斷先後順序。
+
+### 失敗仍會擋下
+
+[test_run_module_tests.py](../../test_run_module_tests.py) 以真的 pytest 程序驗證：斷言失敗、fixture 錯誤、匯入錯誤、程序被終止、退出 0 但沒有結果、沒有測試，六種都使步驟失敗並列出該組，其他組仍跑完。後加的目錄不必登記就會執行。`test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips` 另加程序被終止與沒有結果兩案。
+
+### 取消舊檢查
+
+`concurrency` 對 PR 以編號分組並取消舊版。push main 與 workflow_dispatch 以 `run_id` 分組，每次各自一組，不會取消或排隊等候別次。
+
+### 修正前後的 GitHub 執行紀錄
+
+基準 [51785752648](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51785752648) 實際 checkout 的 merge tree 是 `a5499b31`，與 dev `8bc15462` 相同。後三次都是同一個 dev 加上本卡的改動，依序執行、都是第一次嘗試就成功。工作時間從開始執行算起，不含排隊。
+
+| 執行 | 候選 | 模組測試＋qa（秒） | contracts-and-documentation（分） | PG16 19 組（秒） | database-runtime-and-isolation（分） | 整次執行分鐘數 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 51785752648（修正前） | `afe4604a` | 3984＋685 | 80.0 | 680 | 12.0 | 112.3 |
+| [51813806895](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51813806895)（qa 仍單獨跑） | `b246f44e` | 1647＋733 | 42.1 | 359 | 6.5 | 63.8 |
+| [51822038508](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51822038508) | `5299d5d0` | 1381 | 24.7 | 510 | 9.1 | 48.4 |
+| [51828446318](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51828446318) | `027b2383` | 1283 | 23.3 | 546 | 9.7 | 49.2 |
+
+- 執行機有 4 顆核心、約 16 GB 記憶體，同時跑 4 組。qa 併入後，同一步驟由 2380 秒降為 1381 與 1283 秒，所以保留。
+- 逐組比對 job log 的 pytest 結尾：32 個模組加 qa 共 33 組，passed、xfailed 與 skipped 三次都和基準相同，skipped 為 0。PG16 的 56 行逐檔 JUnit 與總計（1502 例）三次都和基準逐字相同，19 組全部執行。
+- 筆數以外只有 warning 數不同：基準的 recovery 與後兩次的 PG16 compliance 各多一則 pydantic `UnsupportedFieldAttributeWarning`。修正前就會不定時出現。
+- 每次分到的執行機快慢不同，單次秒數不能直接換算成倍率。
+
+### 沒達成或沒量測
+
+- PG16 步驟只縮短 20% 到 47%，沒有接近 4 倍。各組同時跑時會互相拖慢，後兩次最長的 compliance 就要 337 與 358 秒。
+- 沒有記錄記憶體峰值，只有開始前的 `free -m`。三次都沒有程序被終止。
+- 基準那次沒有印核心數。
+- push main 的分組只以運算式與 `test_only_a_newer_push_to_the_same_pull_request_cancels_a_run` 核對，沒有為此推送 main。
+
+### 驗收對照
+
+| 驗收項 | 修改位置 | 舊版 → 修正版 | 證據 | 限制 |
+| --- | --- | --- | --- | --- |
+| 兩個工作的總時間與執行分鐘數下降、連續三次成功 | `ci.yml` 兩個測試步驟、`run_module_tests.py` | 80.0＋12.0 分 → 33.0 至 48.6 分 | 上方三次執行，皆 pass | PG16 縮短較少 |
+| 逐組筆數相同，沒有新增略過或重試 | `run_groups`、`counts` | 33 組與 19 組筆數全部相同 | 同上三次的 job log | warning 數不固定 |
+| 失敗、當掉或沒有結果都會擋下並列名 | `main`、`pg16-module-storage` | 不適用（新增） | `test_a_bad_group_fails_the_run_and_is_named` 六種、`test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips` 七種，hosted pass | 以小型合成測試驗證 |
+| 新目錄自動納入 | `main` | shell 迴圈 → `iterdir` | `test_every_directory_runs_and_counts_are_reported`，hosted pass | `SECONDS` 只影響先後 |
+| PG16 逐檔 JUnit 與零略過不變 | `pg16-module-storage` | 56 檔、1502 例、19 組 → 相同 | 同上三次的 job log | 無 |
+| 同一 PR 取消舊檢查，派工器不誤判 | `ci.yml` 的 `concurrency` | 舊檢查跑到底 → 取消 | 執行編號與派工器判定記在 [PR #586](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/586) 說明 | push main 未實跑 |
+| `dist` 與共用角色的競爭 | `AFTER`、`after` | 依序跑無競爭 → 平行但排先後 | 上方「共用資源的結論」 | 無 |
+| 同一 SHA 經審查與 CI 後合併 | 不適用 | 不適用 | 交審後由候選流程記錄 | 待審 |
