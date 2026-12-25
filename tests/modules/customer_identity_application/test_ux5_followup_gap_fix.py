@@ -135,7 +135,11 @@ def test_the_same_case_is_merged_after_one_side_is_settled():
     # The old ID leads to the surviving customer. What was signed and paid is not renumbered.
     assert desk.customer(new["customer_id"])["id"] == old["customer_id"]
     after = records(desk, old, new)
-    assert (after[0][0], after[0][1][1]) == (before[0][0], before[0][1][1])
+    assert [contract for _, contract in after[0]] == [contract for _, contract in before[0]]
+    # Both IDs now show the whole person: every contract and payment of the two records.
+    shown = {row["contract_id"] for row in after[0][0][0]["contracts"]}
+    assert shown == {old["contract_id"], new["contract_id"]} and after[0][0][0] == after[0][1][0]
+    assert len(after[0][0][0]["finance"]) == len(before[0][0][0]["finance"]) + len(before[0][1][0]["finance"])
     assert after[0][1][1]["customer_id"] == new["customer_id"]
     assert after[2:5] == before[2:5]
 
@@ -255,7 +259,8 @@ def test_other_decisions_do_not_depend_on_the_sources(desk, sources, monkeypatch
     _, _, case = pair(desk)
     monkeypatch.setattr(sources, "snapshots", outage)
     with effects(desk, **DONE):
-        assert review(desk, case, decision=decision, reason_code="synthetic_review").json()["status"] == "rejected"
+        done = review(desk, case, decision=decision, reason_code="synthetic_review").json()
+    assert done["status"] == {"reject": "rejected", "request_changes": "evidence_requested"}[decision]
 
 
 def test_a_merge_finished_during_the_check_is_checked_too(desk, sources, monkeypatch):

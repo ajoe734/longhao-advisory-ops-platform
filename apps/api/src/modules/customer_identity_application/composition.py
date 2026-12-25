@@ -58,7 +58,8 @@ class M01Host:
         require_trusted(self.repository, "atomic")
         require_trusted(self.repository.protection, "seal", "unseal")
         require_trusted(self.identity_provider, "verify")
-        require_trusted(self.evidence, "exists", "customer_authored", "merge_allowed", "content_sha256")
+        require_trusted(self.evidence, "exists", "customer_authored", "merge_allowed", "content_sha256",
+                        "content_size", "answers")
         require_trusted(self.customer_sources, "snapshots")
         require_trusted(self.bindings, "customer_for")
         require_trusted(self.corrections, "request_correction", "lookup_correction")
