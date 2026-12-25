@@ -51,6 +51,24 @@ export interface Progress {
     retried_at?: string | null;
   };
   can_withdraw: boolean;
+  as_of?: string;
+  relation?: string;
+  plan_title?: string | null;
+  billing_interval?: string | null;
+  evaluation_version?: number | null;
+  service_period?: { starts_at: string; ends_at: string } | null;
+  other_contracts?: Array<{ contract_id: string; state: string; service_codes: string[]; ends_at: string }>;
+  company_decision?: { decision: "accept" | "reject" | "request_changes"; decided_at: string; correction_items: string[]; reason_code: string | null } | null;
+  waiting_on?: string | null;
+}
+
+export interface WorkPage {
+  items: Array<{ application_id: string; application_version: number; state: string; customer_id: string; plan_title: string | null;
+    relation: string; waiting_on: string | null; service_period: { starts_at: string; ends_at: string } | null; view: string;
+    created_at: string; updated_at: string }>;
+  counts: Record<string, number>;
+  as_of: string;
+  next_cursor: string | null;
 }
 
 export interface SignatureLookup {

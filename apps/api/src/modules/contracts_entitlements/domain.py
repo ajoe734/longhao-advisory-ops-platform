@@ -289,6 +289,7 @@ class AcceptanceDecision:
             "decision_evidence_ids": self.evidence_snapshot.get("evidence_asset_ids", [self.customer_signature_id]),
             "intended_effective_at": self.evidence_snapshot.get("intended_effective_at"),
             "contract_id": self.contract_id,
+            **{key: self.evidence_snapshot[key] for key in ("correction_items", "service_capacity") if key in self.evidence_snapshot},
         }
 
 

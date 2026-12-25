@@ -57,6 +57,30 @@ export interface CompanyAcceptance {
   decision_evidence_ids: string[];
   intended_effective_at: string | null;
   contract_id: string | null;
+  correction_items?: string[];
+  service_capacity?: "confirmed" | "later_start";
+}
+
+/** What a company decision has to name. The company acceptor reads it here, not in the M01 application. */
+export interface AcceptanceReview {
+  id: string;
+  tenant_id: string;
+  version: number;
+  customer_id: string;
+  package_version_id: string;
+  state: string;
+  customer_signature_id: string | null;
+  kyc_status: "pending" | "approved" | "rejected" | "refresh_required";
+  kyc_submission_id: string | null;
+  suitability_status: "pending" | "suitable" | "conditional" | "not_suitable";
+  suitability_assessment_id: string | null;
+  business_clearance: "pending" | "approved" | "denied" | "expired";
+  business_clearance_id: string | null;
+  payment_status: "pending" | "paid";
+  payment_id: string | null;
+  company_accepted_at: string | null;
+  contract_id: string | null;
+  decisions: CompanyAcceptance[];
 }
 
 export interface ServiceSelection {

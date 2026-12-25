@@ -5,12 +5,12 @@ import re
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from longhao_platform.types import PlatformError, Request as PrincipalRequest
-from modules.contracts_entitlements.domain import ActorContext, DomainError as M02Error
+from longhao_platform.types import PlatformError, Request as PrincipalRequest, utc_now
+from modules.contracts_entitlements.domain import ActorContext, DomainError as M02Error, wire_time
 from modules.customer_identity_application.domain import DomainError as M01Error
 
 from .service import Subscriptions, SyntheticLegendFlow
@@ -85,12 +85,24 @@ def install(runtime, world) -> APIRouter:
         result = service.progress(tenant, application_id, customer=customer)
         return JSONResponse(result, status_code=201, headers={"Idempotency-Replayed": str(replayed).lower()})
 
+    @router.get("/subscriptions/applications", operation_id="list_subscription_applications")
+    def list_applications(
+        request: Request,
+        view: Literal["company", "external", "customer", "review", "technical", "upcoming", "settled"] | None = None,
+        limit: int = Query(default=50, ge=1, le=200), cursor: UUID | None = None,
+    ):
+        actor, tenant, customer = authorize(request)
+        if customer is not None or not actor.roles & {"contract_operator", "company_acceptor", "cms_operator"}:
+            raise PlatformError(403, "subscription_access_denied", "此身分無權查看申辦清單。")
+        return service.applications(tenant, view=view, limit=limit, cursor=str(cursor) if cursor else None)
+
     @router.get("/subscriptions/applications/{application_id}", operation_id="get_subscription_progress")
     def get_progress(request: Request, application_id: UUID):
         actor, tenant, customer = authorize(request)
         if customer is None and not actor.roles & {"contract_operator", "company_acceptor", "cms_operator"}:
             raise PlatformError(403, "subscription_access_denied", "此身分無權查看申辦進度。")
-        return service.progress(tenant, str(application_id), customer=customer)
+        # Only a read is dated: a replayed command has to return the same body.
+        return {**service.progress(tenant, str(application_id), customer=customer), "as_of": wire_time(utc_now())}
 
     @router.post("/subscriptions/applications/{application_id}/activation-sync/retry",
                  operation_id="retry_subscription_activation", status_code=202)

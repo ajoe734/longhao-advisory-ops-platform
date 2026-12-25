@@ -635,6 +635,7 @@ class SubscriptionHarness:
         payment_condition_version: str = "payment-terms-2026.11",
         key: str | None = None,
         expect: tuple[int, ...] = (200,),
+        **extra: str,
     ) -> HttpResult:
         current = self.call("cms-operator", "GET", f"/applications/{app_id}")
         return self.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
@@ -647,6 +648,7 @@ class SubscriptionHarness:
             "business_clearance_id": gates["business_clearance_id"],
             "intended_effective_at": _iso(intended_effective_at or self.now),
             "payment_condition_version": payment_condition_version,
+            **extra,
         }, etag=current.etag, key=key, expect=expect)
 
 
@@ -1093,6 +1095,7 @@ def test_uc04_b_n01_neutral_aml_block_request_changes_remediation_and_reject_pre
             "package_version_id": harness.model_package_id,
             "customer_signature_id": sig_b,
             "reason_code": "unauthorized_attempt",
+            "correction_items": ["suitability"],
         }, etag=current_b.etag, expect=(403,))
     assert len(harness.m02_state().acceptance_decisions) == decisions_before
 
@@ -1102,6 +1105,7 @@ def test_uc04_b_n01_neutral_aml_block_request_changes_remediation_and_reject_pre
         "package_version_id": harness.model_package_id,
         "customer_signature_id": sig_b,
         "reason_code": "review_clearance_pending",
+        "correction_items": ["suitability"],
     }, etag=current_b.etag)
     assert req_changes.body["decision"] == "request_changes"
     harness.world.tick()
@@ -1149,6 +1153,38 @@ def test_uc04_b_n01_neutral_aml_block_request_changes_remediation_and_reject_pre
     assert [e for e in ents_after if e["contract_id"] == orig_contract_id] == orig_ent_before
 
 
+def test_uc04_b_n01_without_capacity_a_later_start_needs_consent_and_opens_on_that_date(harness, monkeypatch):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id, customer_id = created["application_id"], active["customer_id"]
+    sig_id = harness.sign_application("member-a", customer_id, app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", customer_id, app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    consent = harness.asset(f"later start consent {app_id}", customer_id=customer_id).asset_id
+    start = harness.now + timedelta(days=20)
+    terms = {"service_capacity": "later_start", "start_consent_evidence_id": consent}
+
+    harness.accept_app(app_id, harness.model_package_id, sig_id, gates, intended_effective_at=start, service_capacity="later_start", expect=(422,))
+    harness.accept_app(app_id, harness.model_package_id, sig_id, gates, intended_effective_at=harness.now, expect=(422,), **terms)
+    assert harness.m02_state().contract_by_application.get((harness.world.tenant_id, app_id)) is None
+    accepted = harness.accept_app(app_id, harness.model_package_id, sig_id, gates, intended_effective_at=start, **terms).body
+    assert accepted["service_capacity"] == "later_start"
+    assert accepted["decision_evidence_ids"] == [sig_id, consent]
+    harness.world.tick()
+    harness.pay_contract(customer_id, app_id, accepted["contract_id"], total="1200.00")
+
+    waiting = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
+    assert (waiting["waiting_on"], waiting["entitlement"]["state"]) == ("service_start", "eligible")
+    assert datetime.fromisoformat(waiting["service_period"]["starts_at"].replace("Z", "+00:00")) == start
+    assert [row["application_id"] for row in harness.call("contract-operator", "GET", SUB_APPS + "?view=upcoming").body["items"]] == [app_id]
+    assert harness.submissions_for(app_id) == []
+
+    _advance_clock(monkeypatch, harness, start + timedelta(minutes=1))
+    harness.world.tick()
+    opened = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
+    assert (opened["waiting_on"], opened["entitlement"]["state"], opened["legendflow"]["state"]) == (None, "active", "acknowledged")
+    assert len(harness.submissions_for(app_id)) == 1
+
+
 def test_uc04_b_e01_terms_change_during_remediation_blocks_approving_old_version(harness):
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     created, listings, offers = harness.start_model_subscription("member-a", active, ("model-a",))
@@ -1187,6 +1223,7 @@ def test_uc04_b_e01_terms_change_during_remediation_blocks_approving_old_version
         "package_version_id": harness.model_package_id,
         "customer_signature_id": sig_id,
         "reason_code": "customer_revision",
+        "correction_items": ["contract_terms"],
     }, etag=current.etag)
     harness.world.tick()
 
@@ -1215,6 +1252,7 @@ def test_uc04_b_e01_gap_g4_cannot_revise_and_resign_service_selection_on_same_ap
         "package_version_id": harness.model_package_id,
         "customer_signature_id": sig_id,
         "reason_code": "revise_terms",
+        "correction_items": ["contract_terms"],
     }, etag=current.etag)
     harness.world.tick()
     resign = harness.start_signature(

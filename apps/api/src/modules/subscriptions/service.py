@@ -48,6 +48,12 @@ PLANS = {
 }
 # Synthetic polling plan for an unknown activation. The formal interval remains TBD.
 RECHECK_INTERVAL = timedelta(minutes=15)
+# Every blocker belongs to one work view, so no open case is left without someone to act next.
+WORK_VIEWS = {
+    "customer_signature": "customer", "correction": "customer", "signature_result": "external", "payment": "external", "refund": "external",
+    "kyc": "review", "suitability": "review", "business_clearance": "review", "entitlement": "review",
+    "company_acceptance": "company", "service_start": "upcoming", "activation": "technical", "website": "technical", None: "settled",
+}
 RESTRICTED_CODES = {plan.capability for plan in PLANS.values() if plan.capability}
 
 
@@ -301,6 +307,7 @@ class Subscriptions:
         if app is None:
             raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
         contract, entitlements = self._contract_status(record)
+        contracts = self._customer_contracts(record)
         decision = self._read("M02", lambda state: max(
             (row for (owner, _), row in state.acceptance_decisions.items()
              if owner == tenant and row.application_id == application_id),
@@ -318,8 +325,19 @@ class Subscriptions:
         receipt = sync.get("receipt")
         if receipt and not can_display:
             receipt = {**receipt, "portfolio_refs": []}
-        return {
+        result = {
             "application_id": app.id, "state": app.state, "application_version": app.version,
+            "relation": "upgrade" if record.preceding_contract_id else
+                        "parallel" if any(row["created_at"] < app.created_at for row in contracts) else "new",
+            "plan_title": plan.title if can_display else None, "billing_interval": plan.interval if can_display else None,
+            "service_period": {"starts_at": wire_time(min(row.valid_from for row in entitlements)),
+                               "ends_at": wire_time(max(row.valid_until for row in entitlements))} if entitlements else None,
+            "other_contracts": [{key: value for key, value in row.items() if key != "created_at"} for row in contracts],
+            "company_decision": {
+                "decision": decision.decision, "decided_at": wire_time(decision.decided_at),
+                "correction_items": list(decision.evidence_snapshot.get("correction_items", ())),
+                "reason_code": decision.safe_reason_code if customer is None else None,
+            } if decision else None,
             "plan_id": plan.id, "policy_status": "TBD", "package_version_id": record.package_version_id,
             "package_sha256": package.package_sha256 if package else None,
             "fixed_total": {"amount": format(record.total, "f"), "currency": "TWD"} if can_display else None,
@@ -348,6 +366,88 @@ class Subscriptions:
             "legendflow": self._activation(application_id, sync, receipt, entitlement_state, staff=customer is None),
             "can_withdraw": customer is not None and app.state not in {"accepted", "withdrawn", "rejected"},
         }
+        return {**result, "waiting_on": self._waiting_on(result)}
+
+    @staticmethod
+    def _waiting_on(progress: dict) -> str | None:
+        """The one condition that holds the case now, or None when nothing is left to do."""
+        entitlement, payment = progress["entitlement"]["state"], progress["payment"]["state"]
+        if entitlement == "closed":
+            return "refund" if payment == "refund_review" else None
+        if entitlement in {"revoked", "expired"}:
+            refund = progress["refund"]
+            return "refund" if refund and refund["state"] not in {"confirmed", "accounting_adjusted", "rejected"} else None
+        signature = progress["customer_signature"]["state"]
+        if signature != "verified":
+            return "signature_result" if signature == "unknown" else "customer_signature"
+        if progress["contract_id"] is None:
+            if progress["company_acceptance"] == "changes_requested":
+                return "correction"
+            return next((name for name in ("kyc", "suitability", "business_clearance") if progress["checks"][name] != "passed"),
+                        "company_acceptance")
+        if entitlement == "suspended":
+            return "entitlement"
+        if payment in {"pending", "received"}:
+            return "payment"
+        if entitlement == "eligible":
+            return "service_start"
+        if entitlement != "active":
+            return "activation"
+        return None if progress["legendflow"]["state"] == "acknowledged" else "website"
+
+    def applications(self, tenant: str, *, view: str | None, limit: int, cursor: str | None) -> dict:
+        """Cases by who has to act next. Counts cover every case, not only this page."""
+        rows = []
+        for (owner, app_id), record in tuple(self.records.items()):
+            app = self._read("M01", lambda state: state.applications.get((owner, app_id)))
+            if owner != tenant or app is None:
+                continue
+            progress = self.progress(tenant, app_id)
+            waiting_on, work_view = progress["waiting_on"], WORK_VIEWS[progress["waiting_on"]]
+            if waiting_on == "correction":
+                items = set(progress["company_decision"]["correction_items"])
+                if items <= {"service_capacity", "suitability"}:  # Nothing here is for the customer to correct.
+                    work_view = "company" if "service_capacity" in items else "review"
+            rows.append({
+                **{key: progress[key] for key in ("application_id", "application_version", "state", "plan_title", "relation", "waiting_on",
+                                                  "service_period")},
+                "customer_id": record.customer_id, "view": work_view,
+                "created_at": wire_time(app.created_at), "updated_at": wire_time(app.updated_at),
+            })
+        def place(row):
+            return row["created_at"], row["application_id"]
+
+        rows.sort(key=place)
+        counts = {name: sum(row["view"] == name for row in rows) for name in dict.fromkeys(WORK_VIEWS.values())}
+        selected = [row for row in rows if view is None or row["view"] == view]
+        if cursor is not None:
+            # The case may have left this view since the last page, so resume from its place in the whole list.
+            last = next((row for row in rows if row["application_id"] == cursor), None)
+            if last is None:
+                raise PlatformError(422, "invalid_cursor", "分頁位置無效，請重新載入清單。")
+            selected = [row for row in selected if place(row) > place(last)]
+        page = selected[:limit]
+        return {"items": page, "counts": counts, "as_of": wire_time(utc_now()),
+                "next_cursor": page[-1]["application_id"] if len(selected) > limit else None}
+
+    def _customer_contracts(self, record: Selection) -> list[dict]:
+        """The customer's other contracts that still grant, or will grant, a service."""
+        now = utc_now()
+
+        def query(state):
+            rows = []
+            for (owner, _), contract in state.contracts.items():
+                if (owner != record.tenant_id or contract.customer_id != record.customer_id
+                        or contract.application_id == record.application_id or contract.termination_due(now)):
+                    continue
+                granted = [row for (tenant, _), row in state.entitlements.items() if tenant == owner and row.contract_id == contract.id
+                           and row.status in {"active", "eligible"} and now < row.valid_until]
+                if granted:
+                    rows.append({"contract_id": contract.id, "state": contract.status, "created_at": contract.created_at,
+                                 "service_codes": sorted({row.feature_code for row in granted}),
+                                 "ends_at": wire_time(max(row.valid_until for row in granted))})
+            return sorted(rows, key=lambda row: (row["created_at"], row["contract_id"]))
+        return self._read("M02", query)
 
     @staticmethod
     def _entitlement_state(app, contract, entitlements, active) -> str:

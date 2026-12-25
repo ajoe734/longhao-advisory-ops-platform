@@ -1,5 +1,8 @@
 import React, { useRef, useState } from "react";
-import type { CompanyAcceptance, ViewState } from "./types";
+import { corrections, customerNotice, type Correction } from "../subscriptions/work";
+import { taipeiTime } from "../../shell/runtime";
+import { StatePanel } from "../../shell/states";
+import type { AcceptanceReview, CompanyAcceptance, ViewState } from "./types";
 import type { AcceptanceHold } from "./acceptanceCommand";
 import { isAllowed } from "./viewState";
 
@@ -16,124 +19,162 @@ export interface GateSummary {
   };
 }
 
-/**
- * The M01 application projection is the only read contract available before a
- * company-acceptance detail has been materialised in this screen.  Keep it
- * distinct from the M02 command result so the UI never invents acceptance
- * evidence while still reflecting an already accepted application.
- */
-export interface ApplicationAcceptanceStatus {
-  applicationState: string;
-  companyAcceptedAt: string | null;
-  contractId: string | null;
-  version?: number;
+export interface DecisionDraft {
+  reasonCode: string;
+  /** Without it the service starts on acceptance. */
+  startsAt?: string;
+  capacity?: "confirmed" | "later_start";
+  consentId?: string;
+  items?: Correction[];
 }
 
 const GATE_LABELS: Record<Exclude<keyof GateSummary, "references">, string> = {
-  kyc: "KYC", suitability: "適合度", clearance: "AML 審查", payment: "付款條件",
+  kyc: "KYC", suitability: "適合度", clearance: "業務准入（中性結論）", payment: "收款",
 };
+const GATE_VALUES: Record<string, string> = {
+  pending: "待處理", approved: "通過", rejected: "未通過", refresh_required: "需更新", suitable: "適合", conditional: "有條件適合",
+  not_suitable: "不適合", denied: "未通過", expired: "已逾期", not_required: "不以收款為條件", authorized: "已授權", paid: "已收款",
+  refunded: "已退款", disputed: "爭議中",
+};
+const STATE_LABELS: Record<string, string> = {
+  draft: "草稿", customer_signed: "客戶已簽署", due_diligence_pending: "盡職調查中", review_in_progress: "審核中",
+  accepted: "公司已承接", rejected: "不承接", withdrawn: "客戶已放棄",
+};
+const DECISIONS = { accept: "確認承接", request_changes: "退回補正", reject: "不承接" } as const;
 const GATE_KEYS = ["kyc", "suitability", "clearance", "payment"] as const;
 const PASSING = new Set(["approved", "suitable", "conditional", "authorized", "paid"]);
 
-export function AcceptanceWorkbench({
-  state, gates, applicationStatus, hold, onDecide, onReload,
-}: {
+export function AcceptanceWorkbench({ state, gates, review, hold, onDecide, onReload }: {
   state: ViewState<CompanyAcceptance>;
   gates: GateSummary;
-  applicationStatus: ApplicationAcceptanceStatus | null;
+  review: AcceptanceReview | null;
   hold?: AcceptanceHold | null;
-  /** Without ``startsAt`` the service starts on acceptance. */
-  onDecide: (decision: CompanyAcceptance["decision"], reasonCode: string, startsAt?: string) => Promise<void>;
+  onDecide: (decision: CompanyAcceptance["decision"], draft: DecisionDraft) => Promise<void>;
   onReload: () => void;
 }) {
+  const [decision, setDecision] = useState<CompanyAcceptance["decision"] | "">("");
   const [reasonCode, setReasonCode] = useState("");
   const [startsAt, setStartsAt] = useState("");
+  const [capacity, setCapacity] = useState<"" | "confirmed" | "later_start" | "none">("");
+  const [consentId, setConsentId] = useState("");
+  const [items, setItems] = useState<Correction[]>([]);
   const submitting = useRef(false);
   const [busy, setBusy] = useState(false);
   const [unknown, setUnknown] = useState(false);
-  if (state.kind === "loading") return <p role="status">公司接受工作台載入中…</p>;
-  if (state.kind === "denied") return <p role="alert">您無權限處理此公司接受決策（需 company_acceptor 職務，且不可為本契約條款製作／核准者）。</p>;
+  if (state.kind === "loading") return <p role="status">公司承接決定載入中…</p>;
+  if (state.kind === "denied") return <StatePanel kind="denied" title="待授權承接人處理"
+    reference="需公司承接職務，且不可為本契約條款的製作或核准者。財會收款確認不能替代承接" />;
   if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）
     <button type="button" onClick={onReload}>重查申辦</button></p>;
-  if (state.kind === "empty" && !applicationStatus) return <p>{state.message}</p>;
+  if (state.kind === "empty" && !review) return <p>{state.message}</p>;
 
-  const allGatesPass = GATE_KEYS.every(key => key === "payment" || PASSING.has(gates[key]))
-    && Boolean(gates.references.kycSubmissionId && gates.references.suitabilityAssessmentId && gates.references.businessClearanceId);
+  const missing = GATE_KEYS.filter(key => key !== "payment" && !PASSING.has(gates[key]));
+  const { references } = gates;
+  const allGatesPass = !missing.length
+    && Boolean(references.kycSubmissionId && references.suitabilityAssessmentId && references.businessClearanceId);
   const acceptance = state.kind === "conflict" || state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
-  const alreadyAccepted = Boolean(applicationStatus?.companyAcceptedAt) || applicationStatus?.applicationState === "accepted";
-  const pending = applicationStatus && ["customer_signed", "due_diligence_pending", "review_in_progress"].includes(applicationStatus.applicationState);
-  const canDecide = !busy && !hold && !alreadyAccepted && pending && !applicationStatus.contractId && Boolean(gates.references.customerSignatureId)
+  const alreadyAccepted = Boolean(review?.company_accepted_at) || review?.state === "accepted";
+  const pending = review && ["customer_signed", "due_diligence_pending", "review_in_progress"].includes(review.state);
+  const canDecide = !busy && !unknown && !hold && !alreadyAccepted && pending && !review.contract_id && Boolean(references.customerSignatureId)
     && (state.kind === "empty" || (state.kind === "ready" && isAllowed(state.value.allowed_actions, "decide_company_acceptance")));
-  const submit = async (decision: CompanyAcceptance["decision"]) => {
-    const reason = reasonCode.trim();
-    if (submitting.current || !canDecide || !reason || (decision === "accept" && !allGatesPass)) return;
+  const locked = busy || unknown || !!hold || !canDecide;
+  const paid = gates.payment === "paid";
+  const agreedStart = startsAt ? new Date(startsAt + ":00+08:00").toISOString() : undefined;
+  const ready = decision === "accept"
+    ? allGatesPass && (capacity === "confirmed" || (capacity === "later_start" && !!agreedStart && !!consentId.trim()))
+    : decision === "request_changes" ? items.length > 0 : decision === "reject";
+  const submit = async () => {
+    if (submitting.current || !canDecide || !decision || !ready || !reasonCode.trim()) return;
     submitting.current = true;
     setBusy(true);
     try {
-      await onDecide(decision, reason, ...(startsAt ? [new Date(startsAt + ":00+08:00").toISOString()] : []));
+      await onDecide(decision, { reasonCode: reasonCode.trim(), ...(decision === "request_changes" ? { items } : {}),
+        ...(decision === "accept" && capacity && capacity !== "none" ? { startsAt: agreedStart, capacity,
+          ...(capacity === "later_start" ? { consentId: consentId.trim() } : {}) } : {}) });
     } catch {
       // An unexpected callback failure cannot prove the command was rejected.
       setUnknown(true);
       return;
+    } finally {
+      setBusy(false);
     }
     submitting.current = false;
-    setBusy(false);
   };
 
   return (
-    <section className="m02-panel" aria-labelledby="acceptance-title">
-      <h1 id="acceptance-title">公司接受工作台</h1>
-      {state.kind === "conflict" && <div role="alert"><p>{state.message}</p><button onClick={onReload}>重載版本</button></div>}
+    <section className="m02-panel" aria-label="公司承接決定">
+      {state.kind === "conflict" && <div role="alert"><p>{state.message}</p><button type="button" onClick={onReload}>重載版本</button></div>}
       {state.kind === "processing" && <p role="status">決策處理中，收據：{state.receiptId}</p>}
-      {applicationStatus?.version && <p>申辦版本 {applicationStatus.version} · {applicationStatus.applicationState}</p>}
       {unknown && <p role="alert">決策結果未知，請核對原件，勿重送。</p>}
       {hold?.kind === "busy" && <p role="status">決策處理中，請勿重送。</p>}
       {hold?.kind === "blocked" && <p role="alert">無法核對原操作，請由原承接人查明，勿重送。</p>}
-      {hold?.kind === "changed" && <p role="alert">申辦內容已改變（原版本 {hold.version}），請重看新版再確認。
+      {hold?.kind === "changed" && <p role="alert">申辦內容已改變（原版本 {hold.version}），請重看新版再確認。草稿已保留。
         <button type="button" onClick={onReload}>重載版本</button></p>}
       {hold?.kind === "unknown" && <p role="alert">決策結果未知，勿重送。原版本 {hold.version} · 原操作 {hold.key}
         {hold.reference && <> · 參考識別 {hold.reference}</>} <button type="button" onClick={onReload}>查詢原筆</button></p>}
       {hold?.kind === "confirmed" && <p role="status">原版本 {hold.version} · 決策收據 {hold.reference}
         <button type="button" onClick={onReload}>查詢原筆</button></p>}
-      {acceptance && <p role="status">本次公司決策：{acceptance.decision}（{new Date(acceptance.decided_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}）</p>}
-      {!acceptance && applicationStatus?.companyAcceptedAt && <section aria-label="公司承接狀態">
-        <p role="status"><strong>公司已承接</strong>：{new Date(applicationStatus.companyAcceptedAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}</p>
-        <p>此狀態來自申請讀取投影；申請狀態：{applicationStatus.applicationState}。{applicationStatus.contractId ? `已建立契約：${applicationStatus.contractId}` : "契約建立狀態請由後續契約流程查詢。"}</p>
-      </section>}
-      {state.kind === "empty" && !hold && pending && !alreadyAccepted && <p>尚未作出公司承接決策。</p>}
+      {acceptance && <p role="status">本次公司決策：{DECISIONS[acceptance.decision]}（{taipeiTime(acceptance.decided_at)}）</p>}
+      {review && <dl aria-label="決定對象">
+        <dt>決定對象</dt><dd>申辦 {review.id}・版本 {review.version}・{STATE_LABELS[review.state] ?? review.state}</dd>
+        <dt>契約包版本</dt><dd>{review.package_version_id}</dd>
+        <dt>適用範圍</dt><dd>只適用本申辦，不影響同客戶其他契約</dd>
+        <dt>待決原因</dt><dd>{alreadyAccepted ? "無，公司已承接" : missing.length ? missing.map(key => GATE_LABELS[key]).join("、") + "尚未通過"
+          : "必要審查已具備，待確認服務容量與承接決定"}</dd>
+        <dt>已收款處理</dt><dd>{paid ? <>原款項 {review.payment_id}。已收款不是必須承接的理由；不承接時沿原筆交財會處理，不另建應收</> : "尚無已確認款項"}</dd>
+      </dl>}
+      {alreadyAccepted && review && <p role="status"><strong>公司已承接</strong>
+        {review.company_accepted_at && <>：{taipeiTime(review.company_accepted_at)}</>}
+        {review.contract_id && <>・契約 {review.contract_id}</>}。此申請不能重複承接。</p>}
       <table>
-        <caption>四項審核狀態（全部通過才可接受；付款不是必要前提，拒絕可在收款後發生）</caption>
-        <thead><tr><th scope="col">項目</th><th scope="col">狀態</th></tr></thead>
+        <caption>承接條件：必要審查全部通過才可承接；收款不是承接前提</caption>
+        <thead><tr><th scope="col">項目</th><th scope="col">狀態</th><th scope="col">依據紀錄</th></tr></thead>
         <tbody>
-          {GATE_KEYS.map((key) => (
-            <tr key={key}><th scope="row">{GATE_LABELS[key]}</th><td>{gates[key]}{key !== "payment" && !PASSING.has(gates[key]) ? "（未通過）" : ""}</td></tr>
-          ))}
+          <tr><th scope="row">客戶簽署</th><td>{references.customerSignatureId ? "已核驗" : "尚未具備"}</td><td>{references.customerSignatureId ?? "尚未建立"}</td></tr>
+          {GATE_KEYS.map(key => <tr key={key}><th scope="row">{GATE_LABELS[key]}</th><td>{GATE_VALUES[gates[key]] ?? gates[key]}</td>
+            <td>{{ kyc: references.kycSubmissionId, suitability: references.suitabilityAssessmentId,
+              clearance: references.businessClearanceId, payment: review?.payment_id }[key] ?? "尚未建立"}</td></tr>)}
         </tbody>
       </table>
-      <dl>
-        <dt>客戶簽署紀錄</dt><dd>{gates.references.customerSignatureId ?? "尚未建立"}</dd>
-        <dt>KYC 送件紀錄</dt><dd>{gates.references.kycSubmissionId ?? "尚未建立"}</dd>
-        <dt>適合度評估紀錄</dt><dd>{gates.references.suitabilityAssessmentId ?? "尚未建立"}</dd>
-        <dt>業務放行紀錄</dt><dd>{gates.references.businessClearanceId ?? "尚未建立"}</dd>
-      </dl>
-      <form onSubmit={event => event.preventDefault()}>
-        <label>
-          理由代碼
-          <input readOnly={busy || !!hold || state.kind === "processing"} required maxLength={80} value={reasonCode} onChange={(event) => setReasonCode(event.target.value)} />
+      {!!review?.decisions.length && <section aria-label="先前決定"><h3>先前決定</h3><ul>{review.decisions.map(row => <li key={row.id}>
+        {taipeiTime(row.decided_at)}・{DECISIONS[row.decision]}{!!row.correction_items?.length && "："
+          + row.correction_items.map(item => corrections[item as Correction]?.label ?? item).join("、")}</li>)}</ul></section>}
+
+      {pending && !alreadyAccepted && <form onSubmit={event => { event.preventDefault(); void submit(); }}>
+        <fieldset disabled={locked}>
+          <legend>決定</legend>
+          {(Object.keys(DECISIONS) as CompanyAcceptance["decision"][]).map(value => <label key={value}>
+            <input type="radio" name="decision" checked={decision === value} onChange={() => setDecision(value)} />{DECISIONS[value]}</label>)}
+        </fieldset>
+        {decision === "accept" && <>
+          <fieldset disabled={locked}>
+            <legend>服務負責人與容量</legend>
+            {([["confirmed", "已確認合資格人員與容量"], ["later_start", "目前無合格容量，客戶已同意較晚起始"], ["none", "沒有可行的承接安排"]] as const)
+              .map(([value, text]) => <label key={value}>
+                <input type="radio" name="capacity" checked={capacity === value} onChange={() => setCapacity(value)} />{text}</label>)}
+            <p>容量目前沒有核定的系統來源（待核定），由承接人依主管確認判斷。</p>
+          </fieldset>
+          {capacity === "none" && <p role="alert">無法承接。請退回補正重新約定起始，或作成不承接；不可先開通再補足人員。</p>}
+          {!allGatesPass && <p role="alert">尚有必要審查未通過，無法承接；仍可退回補正或不承接。</p>}
+          <label>約定服務起始（臺北時間{capacity === "later_start" ? "" : "，留空為承接時"}）
+            <input type="datetime-local" readOnly={locked} required={capacity === "later_start"} value={startsAt} onChange={event => setStartsAt(event.target.value)} /></label>
+          {capacity === "later_start" && <label>客戶同意新起始的證據 ID
+            <input readOnly={locked} required value={consentId} onChange={event => setConsentId(event.target.value)} /></label>}
+        </>}
+        {decision === "request_changes" && <fieldset disabled={locked}>
+          <legend>補正項目（至少一項）</legend>
+          {(Object.entries(corrections) as [Correction, { label: string; owner: string }][]).map(([value, row]) => <label key={value}>
+            <input type="checkbox" checked={items.includes(value)} onChange={event => setItems(event.target.checked
+              ? [...items, value] : items.filter(item => item !== value))} />{row.label}<small>由{row.owner}處理</small></label>)}
+        </fieldset>}
+        <label>理由代碼（內部，不對客）
+          <input readOnly={locked} required maxLength={80} value={reasonCode} onChange={event => setReasonCode(event.target.value)} />
         </label>
-        <button type="button" disabled={!canDecide || !allGatesPass || !reasonCode.trim()} onClick={() => void submit("accept")}>接受</button>
-        <button type="button" disabled={!canDecide || !reasonCode.trim()} onClick={() => void submit("reject")}>拒絕（含已收款需觸發退款工作）</button>
-        <button type="button" disabled={!canDecide || !reasonCode.trim()} onClick={() => void submit("request_changes")}>要求補件</button>
-        <label>
-          約定服務起始（臺北時間，留空為承接時）
-          <input type="datetime-local" readOnly={busy || !!hold || state.kind === "processing"} value={startsAt} onChange={(event) => setStartsAt(event.target.value)} />
-        </label>
-        <p>延後約定起始前須先取得客戶同意。服務負責人與容量目前沒有核定的資料來源（TBD），請依原案證據判斷。</p>
-        {gates.payment === "paid" && <p>已收款不是必須承接的理由。不承接時沿原筆交財會處理退回，不另建應收。</p>}
-        {!allGatesPass && <p>尚有審核項目未通過，無法接受；仍可拒絕或要求補件。</p>}
-        {state.kind === "ready" && !canDecide && !alreadyAccepted && <p>本次決策已記錄。</p>}
-        {alreadyAccepted && <p>此申請已承接，不能在此重複作成公司接受決策。</p>}
-      </form>
+        {decision && <section aria-label="對客說明預覽"><h3>對客說明預覽</h3>
+          <p>{customerNotice(decision, { items, startsAt: agreedStart && taipeiTime(agreedStart), paid })}</p>
+          <p><small>文案待核定（TBD）。不含理由代碼與審查內部資料。</small></p></section>}
+        <button type="submit" disabled={locked || !decision || !ready || !reasonCode.trim()}>{decision ? DECISIONS[decision] : "請先選擇決定"}</button>
+      </form>}
     </section>
   );
 }

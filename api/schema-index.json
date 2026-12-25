@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 409,
+  "schema_count": 412,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -107,6 +107,7 @@
     "CommunicationPreferenceRequest",
     "CompanyAcceptance",
     "CompanyAcceptanceRequest",
+    "CompanyAcceptanceReview",
     "CompanyCapabilityEvidence",
     "CompanyPoolPolicyVersion",
     "CompanyPoolPolicyVersionApproval",
@@ -404,6 +405,8 @@
     "SubscriptionPlans",
     "SubscriptionProgress",
     "SubscriptionSelectedPortfolio",
+    "SubscriptionWorkItem",
+    "SubscriptionWorkPage",
     "SuitabilityAssessment",
     "SuitabilityAssessmentList",
     "SuitabilityRequest",

@@ -123,6 +123,8 @@ class M02Controller:
             return self.service.get_customer_signature(context, path["application_id"], correlation_id=correlation_id)
         if operation_id == "receive_customer_signature":
             return self.service.receive_customer_signature(context, body, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "get_company_acceptance_review":
+            return self.service.get_company_acceptance_review(context, path["application_id"], correlation_id=correlation_id)
         if operation_id == "decide_company_acceptance":
             return self.service.decide_company_acceptance(context, path["application_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_contract":
@@ -177,6 +179,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/applications/{application_id}/customer-signature", "create_customer_signature"),
     ("GET", "/applications/{application_id}/customer-signature", "get_customer_signature"),
     ("POST", "/webhooks/customer-signatures", "receive_customer_signature"),
+    ("GET", "/applications/{application_id}/company-acceptance", "get_company_acceptance_review"),
     ("POST", "/applications/{application_id}/company-acceptance", "decide_company_acceptance"),
     ("GET", "/contracts/{contract_id}", "get_contract"),
     ("POST", "/contracts/{contract_id}/amendments", "create_contract_amendment"),

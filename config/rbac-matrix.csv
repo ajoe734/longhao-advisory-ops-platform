@@ -21,6 +21,7 @@ M02,get_contract_package,GET,/contract-packages/{package_version_id},contract_op
 M02,create_customer_signature,POST,/applications/{application_id}/customer-signature,contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M02,get_customer_signature,GET,/applications/{application_id}/customer-signature,contract_operator|company_acceptor,self_or_authorized_staff,tenant + member owner or authorized contract operations; read-only
 M02,receive_customer_signature,POST,/webhooks/customer-signatures,signature_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M02,get_company_acceptance_review,GET,/applications/{application_id}/company-acceptance,company_acceptor|contract_operator,tenant_and_scope,tenant + authorized contract operations; read-only
 M02,decide_company_acceptance,POST,/applications/{application_id}/company-acceptance,company_acceptor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,get_contract,GET,/contracts/{contract_id},contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M02,create_contract_amendment,POST,/contracts/{contract_id}/amendments,contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
@@ -190,6 +191,7 @@ M14,list_analytics_metric_records,GET,/analytics/metrics/{metric_id}/records,fin
 M14,get_analytics_service_economics,GET,/analytics/service-economics,finance_operator|finance_checker,tenant_and_scope,verified tenant + finance role
 M02,list_subscription_plans,GET,/subscriptions/plans,contract_operator|company_acceptor|cms_operator|sales,self_or_authorized_staff,tenant + effective_role + member identity + company display authority
 M02,create_subscription_application,POST,/subscriptions/applications,member,self_or_authorized_staff,tenant + linked customer + fixed plan + company authority
+M02,list_subscription_applications,GET,/subscriptions/applications,contract_operator|company_acceptor|cms_operator,tenant_and_scope,tenant + authorized contract operations; read-only
 M02,get_subscription_progress,GET,/subscriptions/applications/{application_id},contract_operator|company_acceptor|cms_operator,self_or_authorized_staff,tenant + member owner or authorized contract operations
 M02,retry_subscription_activation,POST,/subscriptions/applications/{application_id}/activation-sync/retry,contract_operator,tenant_and_scope,tenant + active contract and entitlement + provider confirms original request never ran
 M13,list_service_fulfillments,GET,/service-cases/{case_id}/fulfillments,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist

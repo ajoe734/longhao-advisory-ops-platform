@@ -23,11 +23,11 @@ before(async () => {
           import React from "react";
           import { flushSync } from "react-dom";
           import { createRoot } from "react-dom/client";
-          import { SubscriptionApplicationScreen } from "./screens/subscriptions";
+          import { SubscriptionApplicationScreen, SubscriptionApplicationsScreen } from "./screens/subscriptions";
           import { ContractScreen } from "./screens/onboarding";
           const root = createRoot(document.getElementById("root"));
           window.render = (name, props) => flushSync(() =>
-            root.render(React.createElement({ SubscriptionApplicationScreen, ContractScreen }[name], props)));
+            root.render(React.createElement({ SubscriptionApplicationScreen, SubscriptionApplicationsScreen, ContractScreen }[name], props)));
           window.unmount = () => root.unmount();
         `;
       },
@@ -53,7 +53,7 @@ async function until(predicate, what) {
   assert.fail("missing " + what);
 }
 
-function mount(t, screen, path, template, routes, identity = staff) {
+function mount(t, screen, path, template, routes, identity = staff, search) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://synthetic.invalid/admin/#" + path, runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -76,7 +76,7 @@ function mount(t, screen, path, template, routes, identity = staff) {
   };
   window.eval(code);
   t.after(() => { window.unmount(); window.close(); assert.deepEqual(unexpected, []); });
-  window.render(screen, { path, template, identity, fetcher });
+  window.render(screen, { path, template, identity, fetcher, search });
   const text = () => document.body.textContent;
   const button = label => [...document.querySelectorAll("button")].find(row => row.textContent === label);
   const field = label => [...document.querySelectorAll("label")].find(row => row.textContent.trim().startsWith(label)).querySelector("input");
@@ -85,7 +85,8 @@ function mount(t, screen, path, template, routes, identity = staff) {
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, value);
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   };
-  return { window, document, text, button, field, type, posts, confirms, waitFor: value => until(() => text().includes(value), value) };
+  const pick = label => [...document.querySelectorAll("label")].find(row => row.textContent.trim().startsWith(label)).querySelector("input").click();
+  return { window, document, text, button, field, type, pick, posts, confirms, waitFor: value => until(() => text().includes(value), value) };
 }
 
 // ------------------------------------------------------------- S04.1 / S04.2
@@ -98,11 +99,11 @@ const progress = {
   payment: { state: "pending", id: null }, refund: null, entitlement: { state: "locked", active_ids: [] },
   legendflow: { state: "pending", receipt: null }, can_withdraw: false,
 };
-const application = {
-  id: appId, tenant_id: uuid(4), version: 7, created_at: at, updated_at: at, allowed_actions: [], customer_id: uuid(5),
-  package_version_id: uuid(6), state: "review_in_progress", customer_signed_at: at, customer_signature_id: uuid(7),
-  company_accepted_at: null, contract_id: null, kyc_status: "approved", kyc_submission_id: uuid(8), suitability_status: "suitable",
+const review = {
+  id: appId, tenant_id: uuid(4), version: 7, customer_id: uuid(5), package_version_id: uuid(6), state: "review_in_progress",
+  customer_signature_id: uuid(7), kyc_status: "approved", kyc_submission_id: uuid(8), suitability_status: "suitable",
   suitability_assessment_id: uuid(9), business_clearance: "approved", business_clearance_id: uuid(10), payment_status: "pending",
+  payment_id: null, company_accepted_at: null, contract_id: null, decisions: [],
 };
 const progressUrl = "/api/v1/subscriptions/applications/" + appId;
 const appUrl = "/api/v1/applications/" + appId;
@@ -110,8 +111,7 @@ const appUrl = "/api/v1/applications/" + appId;
 function openCase(t, { value = {}, routes = {}, identity = staff } = {}) {
   return mount(t, "SubscriptionApplicationScreen", "/applications/" + appId, "/applications/:id", {
     ["GET " + progressUrl]: () => Response.json({ ...progress, ...value }),
-    ["GET " + appUrl]: () => Response.json(application, { headers: { ETag: '"7"' } }),
-    ["GET " + appUrl + "/suitability-assessments"]: () => problem(403, "forbidden"),
+    ["GET " + appUrl + "/company-acceptance"]: () => Response.json(review, { headers: { ETag: '"7"' } }),
     ...routes,
   }, identity);
 }
@@ -187,45 +187,162 @@ const receipt = decision => Response.json({
   decided_at: at, created_at: at, updated_at: at, decision_evidence_ids: [uuid(7)], intended_effective_at: null, contract_id: null,
 }, { headers: { ETag: '"1"' } });
 
-test("the decision drawer keeps the draft when closed and sends one decision with the agreed start", async t => {
-  const ui = openCase(t, { routes: { ["POST " + appUrl + "/company-acceptance"]: () => receipt("accept") } });
-  await until(() => ui.button("接受"), "workbench");
+const acceptor = { ...staff, key: "acceptor", roles: ["company_acceptor"] };
+const acceptance = "POST " + appUrl + "/company-acceptance";
+const open = async (t, options = {}) => {
+  const ui = openCase(t, { identity: acceptor, ...options });
+  await until(() => ui.button("請先選擇決定"), "decision form");
+  return ui;
+};
+const submitButton = ui => ui.document.querySelector('[aria-label="公司承接決定"] button[type="submit"]');
+
+test("the company acceptor alone reads the case, keeps the draft when the drawer closes and sends one acceptance", async t => {
+  let progressReads = 0;
+  const ui = await open(t, { routes: { [acceptance]: () => receipt("accept"),
+    ["GET " + progressUrl]: () => { progressReads++; return Response.json(progress); } } });
   const dialog = ui.document.querySelector("dialog");
   assert.equal(dialog.open, false);
   ui.button("處理公司承接決定").click();
   assert.equal(dialog.open, true);
+  assert.match(dialog.textContent, new RegExp("決定對象申辦 " + appId + "・版本 7.*只適用本申辦，不影響同客戶其他契約"));
+  ui.pick("確認承接");
+  await ui.waitFor("對客說明預覽");
   ui.type("理由代碼", "CASE_CHECK");
+  await delay(20);
+  assert.ok(submitButton(ui).disabled, "capacity has to be confirmed");
+  ui.pick("已確認合資格人員與容量");
   ui.type("約定服務起始", "2027-01-01T09:00");
+  await until(() => !submitButton(ui).disabled, "complete acceptance");
   ui.button("關閉").click();
   ui.button("處理公司承接決定").click();
   assert.equal(ui.field("理由代碼").value, "CASE_CHECK");
-  ui.button("接受").click();
-  ui.button("接受").click();
-  ui.button("要求補件").click();
-  await ui.waitFor("本次公司決策：accept");
+  assert.match(ui.document.querySelector('[aria-label="對客說明預覽"]').textContent, /服務自 2027年1月1日 上午9:00（臺北） 起/);
+  assert.doesNotMatch(ui.document.querySelector('[aria-label="對客說明預覽"]').textContent, /CASE_CHECK/);
+  submitButton(ui).click();
+  submitButton(ui).click();
+  await ui.waitFor("本次公司決策：確認承接");
   assert.equal(ui.posts.length, 1);
   assert.equal(ui.posts[0].etag, '"7"');
   assert.equal(ui.posts[0].body.intended_effective_at, "2027-01-01T01:00:00.000Z");
+  assert.equal(ui.posts[0].body.service_capacity, "confirmed");
+  await until(() => progressReads === 2, "progress is read again after the decision");
+});
+
+test("without capacity nothing can be accepted, and a later start needs the customer's own consent", async t => {
+  const ui = await open(t, { routes: { [acceptance]: () => receipt("accept") } });
+  ui.pick("確認承接");
+  await ui.waitFor("服務負責人與容量");
+  ui.type("理由代碼", "CAPACITY");
+  ui.pick("沒有可行的承接安排");
+  await ui.waitFor("不可先開通再補足人員");
+  assert.ok(submitButton(ui).disabled);
+  ui.pick("目前無合格容量，客戶已同意較晚起始");
+  await ui.waitFor("客戶同意新起始的證據 ID");
+  ui.type("約定服務起始", "2027-02-01T09:00");
+  await delay(20);
+  assert.ok(submitButton(ui).disabled, "consent evidence is missing");
+  ui.type("客戶同意新起始的證據 ID", uuid(62));
+  await until(() => !submitButton(ui).disabled, "consented later start");
+  submitButton(ui).click();
+  await until(() => ui.posts.length === 1, "acceptance");
+  assert.equal(ui.posts[0].body.service_capacity, "later_start");
+  assert.equal(ui.posts[0].body.start_consent_evidence_id, uuid(62));
+});
+
+test("a return names what to correct and by whom, and a refusal follows the original payment", async t => {
+  const returned = await open(t, { routes: { [acceptance]: () => receipt("request_changes") } });
+  returned.pick("退回補正");
+  await returned.waitFor("補正項目（至少一項）");
+  returned.type("理由代碼", "TERMS");
+  await delay(20);
+  assert.ok(submitButton(returned).disabled, "an item is required");
+  returned.pick("方案或契約條款");
+  await until(() => !submitButton(returned).disabled, "named correction");
+  assert.match(returned.document.querySelector('[aria-label="對客說明預覽"]').textContent, /需要補正：方案或契約條款。.*現有的其他服務不受影響/);
+  submitButton(returned).click();
+  await until(() => returned.posts.length === 1, "return");
+  assert.deepEqual(returned.posts[0].body.correction_items, ["contract_terms"]);
+
+  const paid = { ...review, payment_status: "paid", payment_id: uuid(20), business_clearance: "pending" };
+  const declined = await open(t, { routes: { [acceptance]: () => receipt("reject"),
+    ["GET " + appUrl + "/company-acceptance"]: () => Response.json(paid, { headers: { ETag: '"7"' } }) } });
+  assert.match(declined.text(), new RegExp("原款項 " + uuid(20) + "。已收款不是必須承接的理由"));
+  declined.pick("確認承接");
+  await declined.waitFor("尚有必要審查未通過，無法承接");
+  declined.pick("不承接");
+  declined.type("理由代碼", "NO_SERVICE");
+  await until(() => !submitButton(declined).disabled, "refusal");
+  assert.match(declined.document.querySelector('[aria-label="對客說明預覽"]').textContent, /無法承接本次申辦。已收款項由財會沿原付款處理/);
+  submitButton(declined).click();
+  await until(() => declined.posts.length === 1, "refusal sent");
+  assert.equal(declined.posts[0].body.decision, "reject");
+  assert.equal("correction_items" in declined.posts[0].body, false);
 });
 
 for (const [name, reply, message] of [
   ["a changed case", () => problem(412, "stale_version"), /申辦內容已改變（原版本 7）/],
   ["a lost response", () => { throw new TypeError("synthetic disconnect"); }, /決策結果未知，勿重送。原版本 7/],
 ]) test(name + " keeps the draft and blocks another decision", async t => {
-  const ui = openCase(t, { routes: { ["POST " + appUrl + "/company-acceptance"]: reply } });
-  await until(() => ui.button("接受"), "workbench");
+  const ui = await open(t, { routes: { [acceptance]: reply } });
+  ui.pick("不承接");
   ui.type("理由代碼", "CASE_CHECK");
-  ui.button("要求補件").click();
+  await until(() => !submitButton(ui).disabled, "refusal");
+  submitButton(ui).click();
   await until(() => message.test(ui.text()), String(message));
   assert.equal(ui.field("理由代碼").value, "CASE_CHECK");
-  assert.ok(ui.button("接受").disabled && ui.button("要求補件").disabled);
+  assert.ok(ui.field("不承接").checked && submitButton(ui).disabled);
+  submitButton(ui).click();
   assert.equal(ui.posts.length, 1);
 });
 
 test("without the acceptor role the drawer has no decision controls", async t => {
   const ui = openCase(t, { identity: { ...staff, roles: ["contract_operator", "cms_operator"] } });
-  await ui.waitFor("無權限處理此公司接受決策");
-  assert.equal(ui.button("接受"), undefined);
+  await ui.waitFor("待授權承接人處理");
+  assert.equal(submitButton(ui), null);
+});
+
+test("the case names its blocker, its owner and the contracts that stay, and the member sees no internal reason", async t => {
+  const value = { waiting_on: "correction", company_acceptance: "changes_requested", as_of: at, relation: "parallel", plan_title: "合成方案",
+    billing_interval: "month", service_period: null, other_contracts: [{ contract_id: contractId, state: "effective", service_codes: ["RESEARCH_ACCESS"], ends_at: at }],
+    company_decision: { decision: "request_changes", decided_at: at, correction_items: ["customer_data", "service_capacity"], reason_code: "INTERNAL-1" } };
+  const ui = openCase(t, { value });
+  await until(() => ui.document.querySelector('[aria-label="案件摘要"]'), "summary");
+  assert.match(ui.document.querySelector('[aria-label="案件摘要"]').textContent,
+    /服務類型並行增購目前卡在待補正負責人客戶（網站）・資料核對人員複核；服務主管.*期限依核定時限（待核定）資料時點2026年12月21日/);
+  assert.match(ui.document.querySelector('[aria-label="同客戶其他有效契約"]').textContent, new RegExp(contractId + "・RESEARCH_ACCESS.*都不改變上列契約"));
+  assert.match(ui.text(), /理由代碼（不對客）：INTERNAL-1/);
+
+  const member = openCase(t, { value: { ...value, company_decision: { ...value.company_decision, reason_code: null } },
+    identity: { ...staff, key: "member", actor_type: "customer", roles: ["member"] } });
+  await member.waitFor("本次申辦需要補正：客戶基本資料、服務人員安排。");
+  assert.doesNotMatch(member.text(), /理由代碼/);
+});
+
+test("the case list opens on the company's work, keeps the view in the address and recovers from a failed read", async t => {
+  const row = { application_id: appId, application_version: 7, state: "review_in_progress", customer_id: uuid(5), plan_title: "合成方案", relation: "upgrade",
+    waiting_on: "company_acceptance", service_period: null, view: "company", created_at: at, updated_at: at };
+  const counts = { company: 1, external: 0, customer: 2, review: 0, technical: 0, upcoming: 0, settled: 3 };
+  const list = "/api/v1/subscriptions/applications?view=";
+  let failures = 1;
+  const routes = {
+    "GET /api/v1/subscriptions/plans": () => Response.json({ items: [] }),
+    ["GET " + list + "company"]: () => Response.json({ items: [row], counts, as_of: at, next_cursor: null }),
+    ["GET " + list + "upcoming"]: () => failures-- > 0 ? problem(503, "unavailable") : Response.json({ items: [], counts, as_of: at, next_cursor: null }),
+  };
+  const ui = mount(t, "SubscriptionApplicationsScreen", "/applications", "/applications", routes, acceptor);
+  await until(() => ui.document.querySelector(".case-matrix tbody tr"), "row");
+  assert.match(ui.document.querySelector(".case-matrix tbody tr").textContent, /合成方案升級／增購，原契約保留待公司決定公司授權承接人開啟公司承接決定尚未約定/);
+  assert.equal(ui.document.querySelector(".case-matrix tbody a").getAttribute("href"), "#/applications/" + appId);
+  assert.equal(ui.document.querySelector('.case-views [aria-current="page"]').textContent, "待公司決定（1）");
+  assert.match(ui.document.querySelector(".case-views").textContent, /待客戶（2）/);
+  assert.equal([...ui.document.querySelectorAll(".case-views a")].find(link => link.textContent.startsWith("近期生效")).getAttribute("href"),
+    "#/applications?view=upcoming");
+
+  const later = mount(t, "SubscriptionApplicationsScreen", "/applications", "/applications", routes, acceptor, "view=upcoming");
+  await later.waitFor("申辦清單載入失敗");
+  assert.doesNotMatch(later.text(), /目前沒有申辦案件/);
+  later.button("重新載入").click();
+  await later.waitFor("此視圖目前沒有申辦案件");
 });
 
 // -------------------------------------------------------------------- S04.3
@@ -275,6 +392,10 @@ test("a renewal is blocked on overlap, gap or a new price without consent, and c
   ui.type("固定費用", "40000.00");
   await until(() => /等待客戶同意：新價尚未生效，原有效服務繼續/.test(drawer(ui)), "consent");
   assert.ok(ui.button("確認變更").disabled);
+  ui.button("取消新價，維持原條件").click();
+  await until(() => ui.field("固定費用").value === "36000.00" && !ui.button("確認變更").disabled, "original terms");
+  ui.type("固定費用", "40000.00");
+  await until(() => ui.button("確認變更").disabled, "consent again");
   ui.type("客戶同意證據 ID", uuid(60));
   await until(() => !ui.button("確認變更").disabled, "consented renewal");
   ui.button("確認變更").click();
@@ -323,7 +444,7 @@ test("registered, ended and not yet started contracts are told apart", async t =
   const ended = openContract(t, { refund: { state: "reconciliation_required", id: uuid(30), confirmed_at: null },
     value: { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] } });
   await until(() => /權益截止.*終止已生效退款狀態退款待查，不影響終止日期/.test(drawer(ended)), "two timelines");
-  assert.match(drawer(ended), /MODEL_SIGNAL/);
+  assert.match(drawer(ended), new RegExp("原退款 " + uuid(30) + "（由財會處理，本頁不執行退款）.*本契約受影響的權益RESEARCH_ACCESS・已失效.*MODEL_SIGNAL"));
 
   const renewed = openContract(t, { value: { services: [...contract.services, { ...contract.services[0], contract_service_id: uuid(15),
     service_period_start: end, service_period_end: "2100-01-20T01:02:03.123456Z", status: "locked" }] } });

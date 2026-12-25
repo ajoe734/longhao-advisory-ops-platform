@@ -1,7 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { idempotencyKey } from "../../shell/runtime";
-import type { Application } from "../customer_identity_application/types";
-import type { CompanyAcceptance } from "./types";
+import type { AcceptanceReview, CompanyAcceptance } from "./types";
 
 type Marker = {
   kind: "changed" | "unknown" | "confirmed";
@@ -23,7 +22,7 @@ function subscribe(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
-export function scopeOf(row: Application) {
+export function scopeOf(row: AcceptanceReview) {
   return "longhao.admin.acceptance.v1:" + JSON.stringify([row.tenant_id, row.id.toLowerCase()]);
 }
 
@@ -56,7 +55,7 @@ export function useAcceptanceHold(scope: string | null, actor: string) {
 // Only a fresh, authorized read can advance beyond a rejected version or
 // an acknowledged return for changes. An M01 projection cannot identify an
 // unknown M02 command, even if its version has advanced.
-export function reconcile(row: Application, actor: string) {
+export function reconcile(row: AcceptanceReview, actor: string) {
   const scope = scopeOf(row);
   const marker = decode(snapshot(scope), actor);
   if (marker && "version" in marker && row.version > marker.version &&

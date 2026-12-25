@@ -487,6 +487,31 @@
       "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295"
     }
   },
+  "get_company_acceptance_review": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "state": "synthetic_state",
+      "customer_signature_id": null,
+      "kyc_status": "pending",
+      "kyc_submission_id": null,
+      "suitability_status": "pending",
+      "suitability_assessment_id": null,
+      "business_clearance": "pending",
+      "business_clearance_id": null,
+      "payment_status": "pending",
+      "payment_id": null,
+      "company_accepted_at": null,
+      "contract_id": null,
+      "decisions": []
+    }
+  },
   "decide_company_acceptance": {
     "module": "M02",
     "request": {
@@ -5174,7 +5199,33 @@
         "state": "pending",
         "receipt": null
       },
-      "can_withdraw": false
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
+    }
+  },
+  "list_subscription_applications": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "counts": {
+        "company": 0,
+        "external": 0,
+        "customer": 0,
+        "review": 0,
+        "technical": 0,
+        "upcoming": 0,
+        "settled": 0
+      },
+      "as_of": "2026-11-22T00:00:00Z",
+      "next_cursor": null
     }
   },
   "get_subscription_progress": {
@@ -5223,7 +5274,14 @@
         "state": "pending",
         "receipt": null
       },
-      "can_withdraw": false
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
     }
   },
   "retry_subscription_activation": {
@@ -5274,7 +5332,14 @@
         "state": "pending",
         "receipt": null
       },
-      "can_withdraw": false
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
     }
   },
   "list_member_portfolio_withdrawable_authorizations": {

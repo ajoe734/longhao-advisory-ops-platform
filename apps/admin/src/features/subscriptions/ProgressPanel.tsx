@@ -3,6 +3,7 @@ import { ActionError, describe } from "../../screens/common";
 import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { request, SubscriptionApiError, type Progress, type SignatureLookup } from "./api";
+import { corrections, customerNotice, relations, settled, waiting, type Correction } from "./work";
 import "./styles.css";
 
 const labels: Record<string, string> = {
@@ -22,6 +23,7 @@ const refundLabels: Record<string, string> = {
   reconciliation_required: "結果待查", confirmed: "已確認退回", accounting_adjusted: "已確認退回並完成調整", failed: "退款失敗", rejected: "不予退款",
 };
 
+const intervals: Record<string, string> = { month: "月", year: "年", one_time: "一次" };
 const label = (state: string) => labels[state] ?? state;
 
 const taipei = (at?: string | null) => at ? taipeiTime(at) : "未提供";
@@ -30,7 +32,12 @@ type PanelProps = {
   id: string; fetcher: typeof fetch; member: boolean;
   /** The server decides; this only avoids offering commands the role cannot run. */
   canRecover?: boolean;
+  /** Reading a contract or the finance records needs its own role. */
+  roles?: readonly string[];
+  /** Changes when a decision made elsewhere on the page has to be shown here. */
+  revision?: number;
 };
+const noRoles: readonly string[] = [];
 type ReadResult = {
   source: PanelProps;
   attempt: number;
@@ -53,9 +60,9 @@ function matchesApplication(value: Progress, id: string) {
     && typeof value.can_withdraw === "boolean";
 }
 
-export function ProgressPanel({ id, fetcher, member, canRecover = false }: PanelProps) {
+export function ProgressPanel({ id, fetcher, member, canRecover = false, roles = noRoles, revision = 0 }: PanelProps) {
   // App binds the authorized fetcher to the selected identity.
-  const source = useMemo(() => ({ id, fetcher, member, canRecover }), [id, fetcher, member, canRecover]);
+  const source = useMemo(() => ({ id, fetcher, member, canRecover, roles, revision }), [id, fetcher, member, canRecover, roles, revision]);
   const [attempt, setAttempt] = useState(0);
   const [read, setRead] = useState<ReadResult>();
   const reload = () => setAttempt(value => value + 1);
@@ -126,7 +133,7 @@ function ActivationNotice({ progress, member }: { progress: Progress; member: bo
 
 type Row = { name: string; state: ReactNode; basis: ReactNode; owner: string; next?: ReactNode; blocking?: boolean };
 
-function conditions(progress: Progress, member: boolean): Row[] {
+function conditions(progress: Progress, member: boolean, roles: readonly string[]): Row[] {
   const { customer_signature: signature, checks, payment, entitlement, legendflow } = progress;
   const ended = ["closed", "revoked", "expired"].includes(entitlement.state);
   const check = (name: string, state: string, owner: string, open: string): Row => ({
@@ -135,6 +142,9 @@ function conditions(progress: Progress, member: boolean): Row[] {
   });
   const signed = signature.state === "verified";
   const accepted = progress.company_acceptance === "accepted";
+  const contract = label(progress.contract_state ?? "pending");
+  const finance = roles.some(role => ["finance_operator", "finance_checker"].includes(role));
+  const period = progress.service_period;
   return [
     { name: "客簽", state: signatureLabels[signature.state] ?? label(signature.state), owner: "客戶",
       basis: signature.at ? <>簽署時間 {taipei(signature.at)}</> : "網站簽署流程與來源回執", blocking: !ended && !signed,
@@ -147,15 +157,16 @@ function conditions(progress: Progress, member: boolean): Row[] {
     { name: "公司承接", state: label(progress.company_acceptance), owner: "公司授權承接人", basis: "公司承接決定，與客戶簽署分開記錄",
       blocking: !ended && !accepted, next: accepted || ended ? undefined : progress.company_acceptance === "changes_requested"
         ? "依補正項目修正後重新判斷" : "條件具備後由授權承接人決定" },
-    { name: "契約生效", owner: "契約營運", state: progress.contract_id
-        ? <a href={"#/contracts/" + progress.contract_id}>{label(progress.contract_state ?? "pending")}</a> : "待處理",
-      basis: progress.effective_at ? <>生效 {taipei(progress.effective_at)}</> : "依核定契約條件計算",
+    { name: "契約生效", owner: "契約營運", state: progress.contract_id && (member || roles.includes("contract_operator"))
+        ? <a href={"#/contracts/" + progress.contract_id}>{contract}</a> : contract,
+      basis: <>{progress.effective_at ? <>生效 {taipei(progress.effective_at)}</> : "依核定契約條件計算"}
+        {period && <>・服務 {taipei(period.starts_at)} 至 {taipei(period.ends_at)}</>}</>,
       next: progress.termination_effective_at && progress.contract_state !== "terminated"
         ? <>已登記終止，服務至 {taipei(progress.termination_effective_at)}</> : undefined },
     { name: "財會收款", state: label(payment.state), owner: "財會", basis: payment.id ? <>原款項 {payment.id}</> : "財會確認；付款頁成功不等於入帳",
       blocking: !ended && accepted && payment.state === "pending",
       next: payment.state === "pending" && !ended ? "等待財會確認原交易" : payment.state === "received" ? "已收款不代表公司必須承接"
-        : payment.state === "refund_review" ? "沿原筆款項處理退回，不另建應收" : undefined },
+        : payment.state === "refund_review" ? <>沿原筆款項處理退回，不另建應收{finance && <> · <a href="#/finance/refunds">開啟退款工作</a></>}</> : undefined },
     { name: "訊號權益", state: label(entitlement.state), owner: "系統", basis: entitlement.active_ids.length
         ? <>權益 {entitlement.active_ids.join("、")}</> : "依契約、條件及服務期間計算",
       next: entitlement.state === "eligible" ? "到期自動重驗後啟用，不需手動開通" : undefined },
@@ -181,7 +192,37 @@ function EndedNotice({ progress }: { progress: Progress }) {
   </dl>;
 }
 
-function LoadedProgress({ id, fetcher, member, canRecover, progress, reload }: PanelProps & { progress: Progress; reload: () => void }) {
+/** One reading of the case: what holds it, who acts, and what stays untouched. */
+function CaseSummary({ progress, member, roles }: { progress: Progress; member: boolean; roles: readonly string[] }) {
+  const { waiting_on: blocker, company_decision: decision, other_contracts: others } = progress;
+  const step = blocker ? waiting[blocker] ?? { label: blocker, owner: "契約營運", next: "開啟原案查明" } : settled;
+  const items = blocker === "correction" ? (decision?.correction_items ?? []).filter((item): item is Correction => item in corrections) : [];
+  return <>
+    {progress.as_of && <dl className="case-summary" aria-label="案件摘要">
+      {([["服務類型", relations[progress.relation ?? ""] ?? "待確認"], ["目前卡在", step.label],
+        ["負責人", items.length ? [...new Set(items.map(item => corrections[item].owner))].join("；") : step.owner], ["下一步", step.next],
+        ["期限", blocker ? "依核定時限（待核定）" : "不適用"], ["資料時點", taipei(progress.as_of)]] as const).map(([name, value]) =>
+        <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
+    </dl>}
+    {decision && decision.decision !== "accept" && (blocker === "correction" || progress.company_acceptance === "rejected") &&
+      <section aria-label="公司決定">
+        <h3>{member ? "公司回覆" : "公司決定與對客說明"}</h3>
+        <p>{taipei(decision.decided_at)}・{customerNotice(decision.decision, { items: decision.correction_items,
+          paid: ["refund_review", "received"].includes(progress.payment.state) })}</p>
+        {!member && decision.reason_code && <p>理由代碼（不對客）：{decision.reason_code}</p>}
+        {items.length > 0 && <ul aria-label="補正項目">{items.map(item => <li key={item}>{corrections[item].label}：{corrections[item].owner}</li>)}</ul>}
+      </section>}
+    {others && <section aria-label="同客戶其他有效契約">
+      <h3>同客戶其他有效契約</h3>
+      {others.length ? <ul>{others.map(row => <li key={row.contract_id}>{member || roles.includes("contract_operator")
+        ? <a href={"#/contracts/" + row.contract_id}>{row.contract_id}</a> : row.contract_id}・
+        {row.service_codes.join("、")}・至 {taipei(row.ends_at)}</li>)}</ul> : <p>目前沒有其他有效契約。</p>}
+      <p>本申辦的承接、補正、不承接或終止都不改變上列契約。</p>
+    </section>}
+  </>;
+}
+
+function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, progress, reload }: PanelProps & { progress: Progress; reload: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [signingUrl, setSigningUrl] = useState<string | null>(null);
@@ -220,17 +261,22 @@ function LoadedProgress({ id, fetcher, member, canRecover, progress, reload }: P
     <h2 id="subscription-progress">訂閱進度</h2>
     <ActionError error={error} />
     <button type="button" disabled={busy} onClick={reload}>重新查詢</button>
+    <CaseSummary progress={progress} member={member} roles={roles} />
     <dl>
+      <dt>申辦 ID</dt><dd>{progress.application_id}</dd>
       <dt>申辦版本</dt><dd>{progress.application_version}</dd>
       <dt>申辦狀態</dt><dd>{label(progress.state)}</dd>
-      <dt>方案成交總額</dt><dd>{progress.fixed_total ? progress.fixed_total.amount + " " + progress.fixed_total.currency : "待核定"}</dd>
+      <dt>方案</dt><dd>{progress.plan_title ?? "待核定"}</dd>
+      <dt>方案成交總額</dt><dd>{progress.fixed_total ? progress.fixed_total.amount + " " + progress.fixed_total.currency : "待核定"}
+        {progress.billing_interval && "／" + (intervals[progress.billing_interval] ?? progress.billing_interval)}（依客戶確認版本）</dd>
+      {!!progress.evaluation_version && <><dt>匹配評估版本</dt><dd>{progress.evaluation_version}（承接時再次驗證）</dd></>}
       {progress.shared_model_ref && <><dt>共用模型</dt><dd>{progress.shared_model_ref}</dd></>}
       {progress.preceding_contract_id && <><dt>原契約</dt><dd><a href={"#/contracts/" + progress.preceding_contract_id}>{progress.preceding_contract_id}</a></dd></>}
     </dl>
     <table className="case-matrix">
       <caption>條件矩陣：正常條件自動推進，只有真正阻塞需要處理</caption>
       <thead><tr><th scope="col">條件</th><th scope="col">目前狀態</th><th scope="col">依據</th><th scope="col">責任</th><th scope="col">下一步</th></tr></thead>
-      <tbody>{conditions(progress, member).map(row => <tr key={row.name} data-blocking={Boolean(row.blocking)}>
+      <tbody>{conditions(progress, member, roles).map(row => <tr key={row.name} data-blocking={Boolean(row.blocking)}>
         <th scope="row">{row.name}</th><td>{row.state}</td><td>{row.basis}</td><td>{row.owner}</td><td>{row.next ?? "無"}</td>
       </tr>)}</tbody>
     </table>

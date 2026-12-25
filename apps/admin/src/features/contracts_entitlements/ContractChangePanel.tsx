@@ -41,6 +41,7 @@ export function ContractChangePanel({ contract, entitlements, refund, busy, erro
   const [end, setEnd] = useState("");
   const [reason, setReason] = useState("");
   const [evidence, setEvidence] = useState("");
+  const own = entitlements.filter(row => row.contract_id === contract.id);
   const others = entitlements.filter(row => row.contract_id !== contract.id && ["active", "eligible"].includes(row.state));
   const waiting = services.filter(row => Date.parse(row.service_period_start) > Date.now() && ["locked", "eligible"].includes(row.status));
   const difference = start && current ? periodDifference(current.service_period_end, start) : 0;
@@ -54,11 +55,16 @@ export function ContractChangePanel({ contract, entitlements, refund, busy, erro
     {contract.state === "terminated" && <dl aria-label="終止與退款時間線">
       <dt>權益截止</dt><dd>{taipeiTime(contract.terminated_at)}・終止已生效</dd>
       <dt>退款狀態</dt><dd>{refund === undefined ? "目前無法確認" : refund === null ? "無退款案件" : refund.state === "accounting_adjusted" || refund.state === "confirmed"
-        ? "已確認退回 " + taipeiTime(refund.confirmed_at) : "退款待查，不影響終止日期"}</dd>
+        ? "已確認退回 " + taipeiTime(refund.confirmed_at) : "退款待查，不影響終止日期"}
+        {refund?.id && <>・原退款 <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a>（由財會處理，本頁不執行退款）</>}</dd>
     </dl>}
     {scheduled && <p role="status">已登記終止，服務至 {taipeiTime(contract.termination_effective_at ?? null)}。退款另行追蹤，不改變終止日期。</p>}
     {contract.state !== "terminated" && waiting.map(row => <p role="status" key={row.contract_service_id}>
       續約尚未開始：{row.service_code} 於 {taipeiTime(row.service_period_start)} 起，原期間照原日期結束。</p>)}
+    <h3>本契約受影響的權益</h3>
+    {own.length ? <ul>{own.map(row => <li key={row.id}>{row.service_code}・{entitlementLabels[row.state]}・{taipeiTime(row.valid_from)} 至 {taipeiTime(
+      scheduled && Date.parse(contract.termination_effective_at!) < Date.parse(row.valid_until) ? contract.termination_effective_at! : row.valid_until)}</li>)}</ul>
+      : <p>本契約目前沒有權益紀錄。</p>}
     <h3>變更後仍保留的其他契約權益</h3>
     {others.length ? <ul>{others.map(row => <li key={row.id}>{row.service_code}・契約 {row.contract_id}・
       {entitlementLabels[row.state]}・至 {taipeiTime(row.valid_until)}</li>)}</ul> : <p>此客戶沒有其他有效契約權益。</p>}
@@ -84,7 +90,8 @@ export function ContractChangePanel({ contract, entitlements, refund, busy, erro
       <label>客戶同意證據 ID<input value={consent} required={priceChanged} onChange={event => setConsent(event.target.value)} /></label>
       {difference < 0 && <p role="alert">與目前期間重疊 {Math.abs(difference).toFixed(1)} 天，會重複收費。請修正起始日或接續目前期間。</p>}
       {difference > 0 && <p role="alert">與目前期間相隔 {difference.toFixed(1)} 天沒有服務。請修正起始日或接續目前期間。</p>}
-      {priceChanged && !consent.trim() && <p role="status">等待客戶同意：新價尚未生效，原有效服務繼續。</p>}
+      {priceChanged && !consent.trim() && <p role="status">等待客戶同意：新價尚未生效，原有效服務繼續。請客戶在網站確認新版後填入同意證據。
+        <button type="button" onClick={() => setAmount(price)}>取消新價，維持原條件</button></p>}
       <button type="submit" disabled={!canRenew || busy || !start || difference !== 0 || !amount.trim() || (priceChanged && !consent.trim())}>確認變更</button>
     </form>}
 

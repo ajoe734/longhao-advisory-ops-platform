@@ -10,6 +10,13 @@
 }
 .case-drawer[open] { display: grid; align-content: start; gap: var(--space-3); }
 .case-drawer > header { position: sticky; top: 0; display: flex; justify-content: space-between; align-items: center; background: var(--surface); }
+.case-views { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block: var(--space-2); }
+.case-views a { border: 1px solid var(--border); border-radius: var(--radius-lg); padding: var(--space-2) var(--space-3); }
+.case-views a[aria-current] { background: var(--primary); color: var(--on-primary); }
+.case-scroll { overflow-x: auto; }
+.case-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: var(--space-2) var(--space-4); }
+.case-summary div { min-width: 0; overflow-wrap: anywhere; }
+.case-summary dd { margin: 0; }
 .case-matrix { width: 100%; border-collapse: collapse; }
 .case-matrix th, .case-matrix td { border: 1px solid var(--border); padding: var(--space-2); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 .case-matrix caption { text-align: left; font-weight: 600; margin-bottom: var(--space-1); }

@@ -1,4 +1,4 @@
-import type { ApiProblem, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, SignatureSession } from "./types";
+import type { AcceptanceReview, ApiProblem, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, SignatureSession } from "./types";
 
 export class M02ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -17,6 +17,7 @@ export interface M02Api {
   approveContractPackage(packageVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ContractPackage>>;
   getContractPackage(packageVersionId: string): Promise<Versioned<ContractPackage>>;
   createCustomerSignature(applicationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureSession>>;
+  getAcceptanceReview(applicationId: string): Promise<Versioned<AcceptanceReview>>;
   decideCompanyAcceptance(applicationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<CompanyAcceptance>>;
   getContract(contractId: string): Promise<Versioned<Contract>>;
   createContractAmendment(contractId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Record<string, unknown>>>;
@@ -38,6 +39,9 @@ export class FetchM02Api implements M02Api {
   getContractPackage(packageVersionId: string) { return this.versioned<ContractPackage>(`/contract-packages/${encodeURIComponent(packageVersionId)}`); }
   createCustomerSignature(applicationId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<SignatureSession>("POST", `/applications/${encodeURIComponent(applicationId)}/customer-signature`, body, key, etag);
+  }
+  getAcceptanceReview(applicationId: string) {
+    return this.versioned<AcceptanceReview>(`/applications/${encodeURIComponent(applicationId)}/company-acceptance`);
   }
   decideCompanyAcceptance(applicationId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<CompanyAcceptance>("POST", `/applications/${encodeURIComponent(applicationId)}/company-acceptance`,

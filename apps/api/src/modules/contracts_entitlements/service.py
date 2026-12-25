@@ -54,6 +54,7 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _PENDING_STATES = {"pending_company_acceptance"}
 _AMENDMENT_TYPES = {"upgrade", "renewal", "scope_change"}
 # Terms the customer must confirm again; staff cannot change them on their own.
+_CORRECTION_ITEMS = {"customer_data", "customer_signature", "suitability", "contract_terms", "service_capacity", "start_date"}
 _CONSENT_TERMS = ("offer_version", "quantity", "billing_interval", "quoted_price")
 _RETURN_ROUTES = {"application_progress", "member_contracts"}
 _MEDIA_TYPES = {"application/pdf", "application/json", "text/plain", "image/jpeg", "image/png"}
@@ -414,13 +415,57 @@ class ContractsEntitlementsService:
 
     # ---- company acceptance -------------------------------------------------
 
+    def get_company_acceptance_review(self, context, application_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+        """The exact version, evidence and gate records a company decision has to name."""
+        application_id = require_uuid(application_id, "application_id")
+        self._authorize_staff(context, {"company_acceptor", "contract_operator"})
+        tenant = context.tenant_id
+        application = self.applications.get(tenant, application_id)
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+        kyc = self.kyc.current(tenant, application_id)
+        suitability = self.suitability.current(tenant, application_id)
+        clearance = self.clearance.current(tenant, application_id)
+        received = self.payments.received_refs(tenant, application_id)
+        payment = self.payments.condition_ref(tenant, application_id) or (received[-1] if received else None)
+
+        def query(state: StoreState) -> ServiceResponse:
+            signature = max((row for (owner, _), row in state.signatures.items() if owner == tenant and row.application_id == application_id
+                             and row.package_version_id == application.package_version_id),
+                            key=lambda row: (row.customer_signed_at, row.id), default=None)
+            decisions = sorted((row for (owner, _), row in state.acceptance_decisions.items()
+                                if owner == tenant and row.application_id == application_id),
+                               key=lambda row: (row.decided_at, row.id), reverse=True)
+            accepted = next((row for row in decisions if row.decision == "accept"), None)
+            self._audit(state, context, "get_company_acceptance_review", "application", application_id, application.version,
+                        correlation_id, "succeeded")
+            return ServiceResponse({
+                "id": application_id, "tenant_id": tenant, "version": application.version, "customer_id": application.customer_id,
+                "package_version_id": application.package_version_id, "state": application.state,
+                "customer_signature_id": signature.id if signature else None,
+                "kyc_status": kyc.decision if kyc and kyc.decision in {"approved", "rejected", "refresh_required"} else "pending",
+                "kyc_submission_id": kyc.submission_id if kyc else None,
+                "suitability_status": suitability.state if suitability else "pending",
+                "suitability_assessment_id": suitability.assessment_id if suitability else None,
+                "business_clearance": "pending" if clearance is None else
+                                      "expired" if clearance.expires_at and clearance.expires_at <= now else clearance.decision,
+                "business_clearance_id": clearance.clearance_id if clearance else None,
+                "payment_status": "paid" if payment else "pending", "payment_id": payment,
+                "company_accepted_at": wire_time(accepted.decided_at) if accepted else None,
+                "contract_id": state.contract_by_application.get((tenant, application_id)),
+                "decisions": [row.to_api([]) for row in decisions[:20]],
+            }, etag=self._etag(application.version))
+
+        return self.repository.atomic(query)
+
     def decide_company_acceptance(
         self, context, application_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None,
     ) -> ServiceResponse:
         application_id = require_uuid(application_id, "application_id")
         self._authorize_staff(context, {"company_acceptor"})
         allowed = {"decision", "kyc_submission_id", "suitability_assessment_id", "business_clearance_id", "package_version_id",
-                   "customer_signature_id", "intended_effective_at", "reason_code", "company_signature_evidence_asset_id", "payment_condition_version"}
+                   "customer_signature_id", "intended_effective_at", "reason_code", "company_signature_evidence_asset_id", "payment_condition_version",
+                   "correction_items", "service_capacity", "start_consent_evidence_id"}
         self._body(body, allowed, {"decision", "package_version_id", "customer_signature_id", "reason_code"})
         if body["decision"] not in {"accept", "reject", "request_changes"}:
             raise ValidationError("decision is not supported", field_name="decision")
@@ -433,6 +478,7 @@ class ContractsEntitlementsService:
             for field_name in ("kyc_submission_id", "suitability_assessment_id", "business_clearance_id", "intended_effective_at", "payment_condition_version"):
                 if field_name not in body:
                     raise ValidationError(f"{field_name} is required when decision=accept", field_name=field_name)
+        terms = self._decision_terms(context.tenant_id, body)
         application = self.applications.get(context.tenant_id, application_id)
         self._cas(application.version, expected_version)
         package = self._find_package(context.tenant_id, package_version_id)
@@ -456,7 +502,7 @@ class ContractsEntitlementsService:
                 decision = AcceptanceDecision(
                     id=new_id(), tenant_id=context.tenant_id, application_id=application_id, customer_signature_id=customer_signature_id,
                     decision=body["decision"], decided_by=context.actor_id, decided_at=now, safe_reason_code=reason_code,
-                    evidence_snapshot={"evidence_asset_ids": [customer_signature_id]}, created_at=now,
+                    evidence_snapshot={"evidence_asset_ids": [customer_signature_id], **terms}, created_at=now,
                 )
                 state.acceptance_decisions[(context.tenant_id, decision.id)] = decision
                 if body["decision"] == "reject":
@@ -476,6 +522,9 @@ class ContractsEntitlementsService:
             if state.contract_by_application.get((context.tenant_id, application_id)) is not None:
                 raise ConflictError("a contract already exists for this application", code="contract_already_exists")
             intended_effective_at = self._parse_time(body["intended_effective_at"], "intended_effective_at")
+            consent = [terms["start_consent_evidence_id"]] if "start_consent_evidence_id" in terms else []
+            if consent and intended_effective_at <= now:
+                raise ValidationError("a later start must be in the future", field_name="intended_effective_at")
             kyc = self.kyc.current(context.tenant_id, application_id)
             if kyc is None or kyc.decision != "approved":
                 raise ValidationError("KYC has not been approved", code="gate_not_satisfied")
@@ -497,7 +546,8 @@ class ContractsEntitlementsService:
             decision = AcceptanceDecision(
                 id=new_id(), tenant_id=context.tenant_id, application_id=application_id, customer_signature_id=customer_signature_id,
                 decision="accept", decided_by=context.actor_id, decided_at=now, safe_reason_code=reason_code,
-                evidence_snapshot={"evidence_asset_ids": [customer_signature_id], "intended_effective_at": wire_time(intended_effective_at)},
+                evidence_snapshot={**terms, "evidence_asset_ids": [customer_signature_id, *consent],
+                                   "intended_effective_at": wire_time(intended_effective_at)},
                 created_at=now,
             )
             state.acceptance_decisions[(context.tenant_id, decision.id)] = decision
@@ -552,6 +602,27 @@ class ContractsEntitlementsService:
             return _Outcome(decision.to_api([]), 200, "acceptance_decision", decision.id, 1)
 
         return self._run_command(context, "decide_company_acceptance", idempotency_key, {"application_id": application_id, **body}, correlation_id, mutate)
+
+    def _decision_terms(self, tenant_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """What has to be corrected, or the capacity and agreed start an acceptance relies on."""
+        items, capacity, consent = body.get("correction_items"), body.get("service_capacity"), body.get("start_consent_evidence_id")
+        if body["decision"] == "request_changes":
+            if (not isinstance(items, list) or not items or not all(isinstance(item, str) for item in items)
+                    or len(set(items)) != len(items) or not _CORRECTION_ITEMS.issuperset(items)):
+                raise ValidationError("request_changes must name what has to be corrected", field_name="correction_items")
+        elif items is not None:
+            raise ValidationError("correction_items only apply to request_changes", field_name="correction_items")
+        if body["decision"] != "accept" and (capacity is not None or consent is not None):
+            raise ValidationError("service capacity and start consent only apply to an acceptance", field_name="service_capacity")
+        if capacity not in {None, "confirmed", "later_start"}:
+            raise ValidationError("service_capacity is not supported", field_name="service_capacity")
+        if (capacity == "later_start") != (consent is not None):
+            raise ValidationError("a later start needs the customer's own consent evidence", code="customer_consent_required",
+                                  field_name="start_consent_evidence_id")
+        if consent is not None and not self.evidence.exists(tenant_id, require_uuid(consent, "start_consent_evidence_id")):
+            raise ValidationError("customer consent evidence does not exist", code="evidence_not_found", field_name="start_consent_evidence_id")
+        return {key: value for key, value in (("correction_items", items), ("service_capacity", capacity),
+                                              ("start_consent_evidence_id", consent)) if value is not None}
 
     def _review_received_payments(self, state: StoreState, tenant_id: str, application_id: str, reason_code: str, now: datetime) -> None:
         """Queue one review per application holding the original payments; never a second receivable."""

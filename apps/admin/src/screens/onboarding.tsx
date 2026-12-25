@@ -1,15 +1,15 @@
 import { confirmImpact, StatePanel } from "../shell/states";
 // UI-01..UI-10: customers, applications, contracts, KYC/suitability, AML (M01-M04).
 import { useLayoutEffect, useMemo, useState } from "react";
-import { M01ApiError, ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, RegistrationQueue, failedState as m01Failed } from "../features/customer_identity_application";
+import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, RegistrationQueue, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
 import type { RefundTimeline, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
 import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
 import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
-import type { CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
+import type { AcceptanceReview, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
 import { acquire, reconcile, scopeOf, useAcceptanceHold } from "../features/contracts_entitlements/acceptanceCommand";
-import type { GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
+import type { DecisionDraft, GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
 import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
 import type { KycSubmission, SuitabilityAssessment, ViewState as M03View } from "../features/kyc_suitability/types";
 import { MemberPortfolioScreen } from "../features/member_portfolio/MemberPortfolioScreen";
@@ -203,10 +203,10 @@ export function ApplicationScreen({ fetcher }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M02
-function gatesFrom(application: Application | null): GateSummary {
+function gatesFrom(application: AcceptanceReview | null): GateSummary {
   const item = application;
   return {
-    kyc: item?.kyc_status === "approved" || item?.kyc_status === "rejected" || item?.kyc_status === "refresh_required" ? item.kyc_status : "pending",
+    kyc: item?.kyc_status ?? "pending",
     suitability: item?.suitability_status ?? "pending",
     clearance: item?.business_clearance ?? "pending",
     payment: item?.payment_status ?? "pending",
@@ -219,7 +219,7 @@ function gatesFrom(application: Application | null): GateSummary {
   };
 }
 
-function checkedApplication(result: Awaited<ReturnType<FetchM01Api["getApplication"]>>, id: string) {
+function checkedApplication(result: Awaited<ReturnType<FetchM02Api["getAcceptanceReview"]>>, id: string) {
   const row = result.value;
   if (!row?.tenant_id || row.id?.toLowerCase() !== id.toLowerCase() || !row.customer_id || !row.package_version_id
       || !Number.isSafeInteger(row.version) || row.version < 1 || result.etag !== '"' + row.version + '"') {
@@ -229,22 +229,21 @@ function checkedApplication(result: Awaited<ReturnType<FetchM01Api["getApplicati
 }
 
 function acceptanceDenied(error: unknown) {
-  return (error instanceof M01ApiError || error instanceof M02ApiError) && [401, 403, 404].includes(error.problem.status);
+  return error instanceof M02ApiError && [401, 403, 404].includes(error.problem.status);
 }
 
-export function AcceptanceScreen({ path, template, fetcher, identity }: ScreenProps) {
+export function AcceptanceScreen({ path, template, fetcher, identity, onDecided }: ScreenProps & { onDecided?: () => void }) {
   const id = routeParam(path, template);
   const actor = identity?.actor_type === "human" && identity.roles.includes("company_acceptor") ? identity.actor_id : "";
-  const m01 = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher]);
   const m02 = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
   const m03 = useMemo(() => new FetchM03Api("/api/v1", fetcher), [fetcher]);
-  const [loaded, setLoaded] = useState<{ source: FetchM01Api; row: Application }>();
-  const application = loaded?.source === m01 ? loaded.row : null;
+  const [loaded, setLoaded] = useState<{ source: FetchM02Api; row: AcceptanceReview }>();
+  const application = loaded?.source === m02 ? loaded.row : null;
   const [error, setError] = useState<string | null>(null);
   const [state, setState] = useState<M02View<CompanyAcceptance>>({ kind: "loading" });
   const [revision, setRevision] = useState(0);
   const reload = () => setRevision(n => n + 1);
-  const session = useMemo(() => ({ live: false }), [id, actor, identity?.key, m01, revision]);
+  const session = useMemo(() => ({ live: false }), [id, actor, identity?.key, m02, revision]);
   const scope = application && actor ? scopeOf(application) : null;
   const hold = useAcceptanceHold(scope, actor);
 
@@ -254,22 +253,25 @@ export function AcceptanceScreen({ path, template, fetcher, identity }: ScreenPr
     let cancelled = false;
     setError(null);
     setState({ kind: "loading" });
-    m01.getApplication(id).then(result => {
+    if (!actor) {
+      setState({ kind: "denied" });
+      return;
+    }
+    m02.getAcceptanceReview(id).then(result => {
       if (cancelled) return;
-      if (!actor) return setState({ kind: "denied" });
       const row = checkedApplication(result, id);
       reconcile(row, actor);
-      setLoaded({ source: m01, row });
+      setLoaded({ source: m02, row });
       setState({ kind: "empty", message: result.value.company_accepted_at
         ? `申請已於 ${new Date(result.value.company_accepted_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })} 由公司承接。`
         : `申請狀態：${result.value.state}。尚未作出公司承接決策。` });
     }).catch(failure => {
-      if (!cancelled) setState(m01Failed<CompanyAcceptance>(failure));
+      if (!cancelled) setState(m02Failed<CompanyAcceptance>(failure));
     });
     return () => { cancelled = true; session.live = false; };
-  }, [session, m01, id, actor]);
+  }, [session, m02, id, actor]);
   const [assessments, reloadAssessments] = useViewState<M03View<SuitabilityAssessment[]>>(
-    () => id ? m03.listSuitabilityAssessments(id).then((result) => result.items.length
+    () => id && identity?.roles.includes("suitability_reviewer") ? m03.listSuitabilityAssessments(id).then((result) => result.items.length
       ? { kind: "ready" as const, value: result.items }
       : { kind: "empty" as const, message: "此申請尚無適合度評估紀錄。" })
       .catch((failure) => m03Failed<SuitabilityAssessment[]>(failure))
@@ -277,15 +279,15 @@ export function AcceptanceScreen({ path, template, fetcher, identity }: ScreenPr
     { kind: "loading" }, [m03, id],
   );
   if (!id) return <IdLookup label="申請 ID" base="/applications" />;
-  const decide = async (decision: CompanyAcceptance["decision"], reasonCode: string, startsAt?: string) => {
-    if (!session.live || !actor || !application || !scope || state.kind !== "empty" || hold || !reasonCode.trim()) return;
+  const decide = async (decision: CompanyAcceptance["decision"], draft: DecisionDraft) => {
+    if (!session.live || !actor || !application || !scope || state.kind !== "empty" || hold || !draft.reasonCode) return;
     const reservation = acquire(scope);
     if (!reservation) return;
     const original = { actor, version: application.version, decision, key: reservation.key };
     setError(null);
     let sent = false;
     try {
-      const current = await m01.getApplication(id);
+      const current = await m02.getAcceptanceReview(id);
       if (!session.live) return reservation.finish();
       const value = checkedApplication(current, id);
       if (scopeOf(value) !== scope || value.customer_id !== application.customer_id) {
@@ -300,8 +302,8 @@ export function AcceptanceScreen({ path, template, fetcher, identity }: ScreenPr
       }
       if (!value.customer_signature_id) throw new Error("申請尚無客戶簽署紀錄，無法送出公司決策。");
       const body: Record<string, unknown> = {
-        decision, reason_code: reasonCode, package_version_id: value.package_version_id,
-        customer_signature_id: value.customer_signature_id,
+        decision, reason_code: draft.reasonCode, package_version_id: value.package_version_id,
+        customer_signature_id: value.customer_signature_id, ...(draft.items ? { correction_items: draft.items } : {}),
       };
       if (decision === "accept") {
         if (!value.kyc_submission_id || !value.suitability_assessment_id || !value.business_clearance_id) {
@@ -311,7 +313,8 @@ export function AcceptanceScreen({ path, template, fetcher, identity }: ScreenPr
           kyc_submission_id: value.kyc_submission_id,
           suitability_assessment_id: value.suitability_assessment_id,
           business_clearance_id: value.business_clearance_id,
-          intended_effective_at: startsAt ?? new Date().toISOString(), payment_condition_version: "payment-terms-2026.11",
+          intended_effective_at: draft.startsAt ?? new Date().toISOString(), payment_condition_version: "payment-terms-2026.11",
+          service_capacity: draft.capacity, ...(draft.consentId ? { start_consent_evidence_id: draft.consentId } : {}),
         });
       }
       // Install the recovery marker before the write. No retry or lookup
@@ -329,6 +332,7 @@ export function AcceptanceScreen({ path, template, fetcher, identity }: ScreenPr
         if (session.live) {
           setState({ kind: "ready", value: receipt });
           setError(null);
+          onDecided?.();
         }
       }
     } catch (failure) {
@@ -342,7 +346,7 @@ export function AcceptanceScreen({ path, template, fetcher, identity }: ScreenPr
       }
       if (session.live) {
         if (denied) setState({ kind: "denied" });
-        else if (!sent) setState(m01Failed<CompanyAcceptance>(failure));
+        else if (!sent) setState(m02Failed<CompanyAcceptance>(failure));
         else if (rejected) setError(describe(failure));
       }
     }
@@ -351,21 +355,16 @@ export function AcceptanceScreen({ path, template, fetcher, identity }: ScreenPr
   return (
     <>
       <ActionError error={error} />
-      {!application && state.kind === "loading" ? <p role="status">公司接受工作台載入中…</p> : <AcceptanceWorkbench
+      {!application && state.kind === "loading" ? <p role="status">公司承接決定載入中…</p> : <AcceptanceWorkbench
         key={JSON.stringify([id, identity?.key, actor])}
         hold={hold}
         state={state}
         gates={gatesFrom(application)}
-        applicationStatus={application ? {
-          applicationState: application.state,
-          version: application.version,
-          companyAcceptedAt: application.company_accepted_at,
-          contractId: application.contract_id ?? null,
-        } : null}
+        review={application}
         onDecide={decide}
         onReload={reload}
       />}
-      <SuitabilityHistory state={assessments} onReload={reloadAssessments} />
+      {identity?.roles.includes("suitability_reviewer") && <SuitabilityHistory state={assessments} onReload={reloadAssessments} />}
     </>
   );
 }

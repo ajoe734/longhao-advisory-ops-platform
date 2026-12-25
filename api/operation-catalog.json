@@ -341,6 +341,23 @@
   },
   {
     "module": "M02",
+    "method": "get",
+    "path": "/applications/{application_id}/company-acceptance",
+    "operation_id": "get_company_acceptance_review",
+    "request": null,
+    "response": "CompanyAcceptanceReview",
+    "summary": "讀取承接決定所依據的申辦版本、簽署、審查與收款引用",
+    "roles": [
+      "company_acceptor",
+      "contract_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
     "method": "post",
     "path": "/applications/{application_id}/company-acceptance",
     "operation_id": "decide_company_acceptance",
@@ -3273,6 +3290,24 @@
     ],
     "auth": "customer",
     "status": 201,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/subscriptions/applications",
+    "operation_id": "list_subscription_applications",
+    "request": null,
+    "response": "SubscriptionWorkPage",
+    "summary": "依目前阻塞項與下一處理人列出申辦案件",
+    "roles": [
+      "contract_operator",
+      "company_acceptor",
+      "cms_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
     "compare_and_set": false,
     "emits": null
   },

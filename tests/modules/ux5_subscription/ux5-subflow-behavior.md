@@ -2,7 +2,7 @@
 
 接回母卡 [UX5-SUBSCRIPTION](../../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 第 4 節的 UC-04-A 至 UC-04-D（對應 W01 至 W04）及差異表；規格另據 [UC_04.txt](../../../docs/ux-v5/text/UC_04.txt)。本卡只新增兩個指定檔案（本文件與 [test_ux5_subflow_behavior.py](test_ux5_subflow_behavior.py)），未修改任何產品程式、既有測試、`qa/`、`tests/modules/subscriptions/`、`tests/modules/contracts_entitlements/` 或 CI。
 
-**本文件第 1 至 6 節保留 DEV-6 當時的基準、命令與結果。G3、G6a、G7、G8 之後已由母卡修復，現況、修復證據與仍未解的 G1、G2、G4、G5、G6b、G9 及新增的 G10 見[第 7 節](#7-母卡修復紀錄g3g6ag7g8-與-checkout-一般錯誤)。**
+**本文件第 1 至 6 節保留 DEV-6 當時的基準、命令與結果。G3、G6a、G7、G8 之後已由母卡修復，修復紀錄見[第 7 節](#7-母卡修復紀錄g3g6ag7g8-與-checkout-一般錯誤)，現況與差異表見[第 8 節](#8-差異表uc-04-與-s041-至-s043)。**
 
 **13 個案例（4 個正常、9 個例外）均有具名實跑測試，對照規格仍有 9 項產品缺口（G1 至 G9，其中 G6 拆為 G6a、G6b，共 10 個 `strict xfail`，另計且不算作通過）。`B-E02` 的通過測試只涵蓋注入付款條件後的 M02 反應，原款項關聯與退款完成未驗證（見第 3 節與 5.1）。** 原卡 `UX5-SUBSCRIPTION` 的狀態、候選、瀏覽器畫面證據、`UX5-FOUNDATION` 前置及外部驗收全部保留；專用工作區的 `ProgressPanel` 草稿不屬本次交付，未重套。
 
@@ -181,16 +181,133 @@ G6b 的限制：
 
 查詢來源無回應時的行為也一併改變：尚未送出者不會送出，因為無法排除先前已送出；已送出者保留最後一次有回覆的查詢時間並照計畫升級。原本單一查詢例外會中斷其他申辦的同步。
 
-### 7.2 實跑結果
+### 7.2 其餘缺口的處理
 
-@@RESULTS@@
+G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 `strict xfail` 改為一般測試。第 3、4 節保留 DEV-6 當時的觀測，現況以第 8 節為準。實跑結果見 8.6。
 
-### 7.3 本輪新發現，尚未修復
+## 8. 差異表：UC-04 與 S04.1 至 S04.3
 
-- **G10 未來生效的終止立即撤權**：`contracts_entitlements/service.py` `terminate_contract` 不看 `effective_at`，一律當下設為 `terminated` 並撤銷權益。`onboarding.tsx` `ContractScreen` 送出的終止日固定為 30 天後，因此客戶會提早失去 30 天服務。S04.3 要求權益在約定生效日截止。以 `test_uc04_d_n01_gap_g10_*` 重現並以 `strict xfail` 鎖定。
+對照基準是已合併的 `UX4-SUBSCRIPTION`。「原狀」是 v4 的情形，「現況」是本分支。測試檔縮寫：
 
-### 7.4 母卡仍未完成
+- **P**：[test_ux5_subflow_behavior.py](test_ux5_subflow_behavior.py)
+- **Q**：[test_ux_v5_subscriptions.py](../../../qa/test_ux_v5_subscriptions.py)
+- **D**：[subscription-change.test.mjs](../../../apps/admin/tests/subscription-change.test.mjs)
+- **S**：[subscription-states.test.mjs](../../../apps/admin/tests/subscription-states.test.mjs)
+- **L**：[subscription-layout.test.mjs](../../../apps/admin/tests/subscription-layout.test.mjs)，1440×900 與 1280×800 真實 Chrome，只在託管 CI 執行
 
-- 產品缺口：G1、G4、G9 須與 `UX5-PRICING` 協調，G5 須與 `UX5-REFUND` 協調，G2、G6b 涉及新增 HTTP 路徑，另有 G10。
-- S04.1 條件矩陣的依據、責任與下一步，S04.2 抽屜與 DEV-4 防重補丁接回，S04.3 契約變更抽屜。
-- 差異表、DEV-5 持久化接回、瀏覽器 1440×900 證據與母卡兩項 `required_acceptance`。
+### 8.1 子流程步驟
+
+| 步驟 | 原狀 | 現況 | 測試 |
+| --- | --- | --- | --- |
+| A-1 驗證簽署、方案、評估與版本 | 已符合 | 沿用 | P `a_n01`、`a_e01` |
+| A-2 自動彙總承接條件，需人工才開 S04.2 | 需修改：唯一可承接的 `company_acceptor` 讀不到申辦（M01 回 404），抽屜無法使用 | 已補：M02 新增唯讀 `get_company_acceptance_review`，提供命令所需的版本與引用 | Q `test_the_acceptor_reads_*`；D 承接案例只用 `company_acceptor` |
+| A-3 收款條件依契約 | 需修改（G1） | 已補 | P `a_n01_payment_is_a_condition_only_*` |
+| A-4 每份契約獨立權益 | 已符合 | 沿用，另列同客戶其他有效契約 | P `a_n01`、`d_n01`；Q |
+| A-5 同步並取得可用回執 | 已符合 | 沿用 | P `a_n01`；Q `test_a_case_always_shows_*` |
+| B-1 定位阻塞項，一般角色只見中性限制 | 需修改：只有分欄，沒有阻塞項與清單，須自行輸入申辦 ID | 已補：`waiting_on`、案件摘要與依下一處理人分類的清單 | Q；D 案件摘要、清單 |
+| B-2 判斷補正或不承接，列明修正項 | 缺：只有理由代碼 | 已補：退回必須列補正項目，每項有負責人 | Q；D `a return names *` |
+| B-3 確認對客內容與已收款處理 | 缺 | 已補：對客說明預覽、原款項編號與處理原則 | D |
+| B-4 補正後回原案重評，或結束並連原款項 | 需修改（G4、G5） | G5 已補 M02 部分。**G4 未修**，見 8.4 | P `b_e02_*`；G4 為 `strict xfail` |
+| B-5 回覆結果與未受影響服務 | 缺 | 已補：會員進度頁顯示公司回覆與其他有效契約。**尚無主動通知** | Q；D |
+| C-1 內部權益與前台分欄 | 已符合 | 沿用 | P `c_n01`；S |
+| C-2 查原開通事件 | 需修改（G7） | 已補原事件識別與自動查詢計畫。人工只能經「恢復原開通事件」查來源：有回執就回補，未確認未執行就拒絕重送 | P `c_e01_*`；S |
+| C-3 回補證據，保留兩個時點 | 需修改（G6a） | 已補 | P `c_n01_recovered_*`；S |
+| C-4 確認未執行且仍有效才恢復同一命令 | 缺（G6b） | 已補 | P `c_n01_retry_*`；D |
+| C-5 核對可用並說明服務異常 | 已符合：分開顯示網站可用狀態 | 沿用。補償依 UC-14 原案處理 | P；S |
+| D-1 選定契約與關係 | 需修改：續約、終止沒有關係選擇 | 已補 | D |
+| D-2 核對新條件與客戶同意 | 需修改（G9） | 已補：新價無同意證據不得送出 | P `d_e03_*`；D |
+| D-3 確認生效日與權益影響 | 需修改（G10） | 已補：到約定生效日才截止 | P `d_n01_future_*`；D |
+| D-4 生效日調整並重新彙總權益 | 已符合 | 沿用 | P `d_n01` |
+| D-5 履約截止與退款分別追蹤 | 需修改：退款沒有出現在契約畫面 | 已補兩條時間線與原退款連結 | P `d_e02`；D |
+
+### 8.2 例外
+
+| 例外 | 現況 | 測試 |
+| --- | --- | --- |
+| A-E01 簽署缺失或版本錯誤 | 已符合：區分待簽、待查、未成立，可查原簽署 | P `a_e01_*`；D |
+| A-E02 起始日未到 | 已符合：到期自動重驗後啟用一次 | P `a_e02_*`；S |
+| B-E01 補正期間改服務 | **部分符合**：舊版不可承接。原案改版與重簽受 G4 阻擋 | P `b_e01_*` |
+| B-E02 已付款但不承接 | 已符合 M02 範圍：保留原款項並建立一筆退款評估。無契約款項的 M14 退款仍受 `payment_invoice_not_found` 阻擋，須由 `UX5-REFUND` 處理 | P `b_e02_*`；D |
+| C-E01 查原結果仍未知 | 已符合：查明前不重送。升級故障只標示，未接 `UX5-OPS` | P `c_e01_*`；S；L |
+| C-E02 恢復前契約已終止 | 已符合 | P `c_e02_*`；S |
+| D-E01 客戶不同意新價 | 已符合：可取消新價，原約不變 | P `d_e01`；D |
+| D-E02 退費執行待查 | 已符合：查明只更新財務結果 | P `d_e02`；D |
+| D-E03 空窗或重疊 | 已符合：顯示相差天數並阻擋，不改日期 | P `d_e03_*`；D；L |
+
+### 8.3 畫面狀態
+
+| 畫面／狀態 | 現況 | 測試 |
+| --- | --- | --- |
+| S04.1 正常自動推進 | 已符合：九列條件各有狀態、依據、責任與下一步，只有阻塞項標示 | D；L |
+| S04.1 款項待查 | 已符合：交財會查原交易，沒有自行勾選收款 | D |
+| S04.1 簽署結果未知 | 已符合：顯示原事件與最後查詢時間，不提供重簽 | D |
+| S04.1 前台未開通 | 已符合 | S；L |
+| S04.1 資料載入錯誤 | 已符合：保留最後成功時點，不顯示為待簽或未付款。清單失敗也不顯示為無案件 | [ux5-progress-load-recovery.test.mjs](../contracts_entitlements/ux5-progress-load-recovery.test.mjs)；D |
+| S04.2 待決定 | 已符合：決定對象、待決原因、條件與依據紀錄 | D；L |
+| S04.2 客戶更新條件 | 已符合：版本衝突保留草稿，重看新版後再決定 | D |
+| S04.2 暫無合格容量 | 已補：沒有可行安排時不可承接。延後起始須附客戶同意證據，由伺服器核對。**容量來源與最早可承接日期未核定（TBD）**，由承接人判斷 | P `b_n01_without_capacity_*`；Q；D |
+| S04.2 無權限 | **部分符合**：顯示待授權承接人處理，財會收款不能替代。現有工作項目沒有承接的轉派命令，其他承接人可由「待公司決定」視圖接手 | Q；D |
+| S04.3 等待客戶同意 | 已符合 | D |
+| S04.3 終止已生效，退款待查 | 已符合：兩行並列 | D |
+| S04.3 續約尚未開始 | 已符合 | D |
+| S04.3 原契約仍並行 | 已符合：分列受影響與保留的權益。**待發內容未列**，須由 `UX5-DELIVERY` 提供讀取介面 | D；L |
+
+S04.1 的 KYC、適合度阻塞項只顯示負責人。這兩項原工作的讀取權限不含可看申辦進度的角色，因此不提供連結。處理期限未核定，一律標示待核定。
+
+### 8.4 G4：原案改版與重簽（等待 PR #558）
+
+- **最小重現**：`python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g4`。申辦簽署後由承接人退回補正（`contract_terms`），客戶再簽署，得到 `409 application_not_signable`。
+- **原因**：M01 收到 `request_changes` 後把申辦設為 `review_in_progress`，而 M02 只允許 `draft` 簽署。M01 也沒有更新原案服務選項的命令。
+- **期望終態**：同一申辦 ID 產生新版。舊簽署、舊評估與先前決定保留但不能用於新版承接。新版重新核對價格、適合度並取得簽署後，回到原案判斷承接。
+- **需要的 M01 介面**：會員本人以 `If-Match` 修訂原案的契約包與服務選項，限公司已退回補正的申辦。成功後回到待簽署、清除目前簽署與評估引用、版本加一，並保留前版內容與稽核。
+- **預計修改**：
+  - `customer_identity_application/service.py`：新增修訂命令。
+  - `workers/tasks/customer_identity_application/consumer.py`：`application.company_decided` 的 `request_changes` 分支，以及舊版簽署、評估事件不得套用到新版。
+  - `contracts_entitlements/service.py`：`create_customer_signature`、`decide_company_acceptance`、`get_company_acceptance_review` 改以目前版本的簽署為準。
+  - `subscriptions/service.py`：`Selection` 保留版本鏈，`guard_terms` 核對目前版本。
+- M01 兩個檔案由 `UX5-PROFILE` 單一寫入，本分支未修改。
+
+### 8.5 契約變更
+
+| 項目 | 內容 | 相容性 |
+| --- | --- | --- |
+| `list_subscription_applications` | 新增，依下一處理人分類並分頁，限內部角色 | 新增 |
+| `get_company_acceptance_review` | 新增，限公司承接人與契約營運 | 新增 |
+| `CompanyAcceptanceRequest` | 新增 `correction_items`、`service_capacity`、`start_consent_evidence_id`。必填欄位改為與伺服器一致，不承接與補正不再要求三項審查引用 | **`request_changes` 必須帶 `correction_items`**，未帶回 `422` |
+| `SubscriptionProgress` | 新增阻塞項、公司決定、服務期間、關係、方案名稱與其他有效契約。理由代碼只回內部人員 | 新增欄位 |
+| `SubscriptionProgress.as_of` | 只有 GET 回傳。命令重送必須得到相同內容 | 選填 |
+
+### 8.6 實跑結果
+
+**修改前基準** `7eb38685ec6bafc1673bceec8ed9910829cb653f`（錨點 `071d8ab9` 合併當時的 `origin/dev`）。以 `PYTHONPATH=.:apps/api/src` 執行，避免載入另一個工作樹的套件。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| `pytest tests/modules/ux5_subscription` | 0 | 31 passed、1 xfailed（G4） |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest tests/modules/customer_identity_application` | 0 | 219 passed、22 xfailed（屬 `UX5-PROFILE`） |
+| `pytest tests/modules/finance_control` | 0 | 53 passed |
+| `validate_contracts.py`、`validate_sql.py`、`check_public_repository.py`、`npm run build` | 0 | 通過 |
+| `validate_docs.py` | **1** | `get_customer_signature`、`retry_subscription_activation` 沒有 UAT 對應。本卡造成，已補 `UAT-UX5-SUBSCRIPTION-01`、`-02` |
+| CI 的 DOM 測試命令 | **1** | 3 項失敗都在 `tests/modules/analytics`：`ux5-cost-conservation` 以 SIGABRT 中止，`ux5-improvement-handoff-ui` 兩案失敗。本卡未改該模組，以下方託管結果為準 |
+| `pytest qa` | 未完成 | 主機負載過高，約 55% 時停止。當時的失敗只有 `test_catalog_counts.py`，與 `validate_docs` 同因 |
+
+**修改後，窄範圍**：
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py` | 0 | 8 passed |
+| `pytest tests/modules/ux5_subscription -k "capacity or b_n01 or b_e01"` | 0 | 3 passed、1 xfailed（G4） |
+| `node --test apps/admin/tests/subscription-change.test.mjs` | 0 | 16 passed |
+| `node --test apps/admin/tests/subscription-states.test.mjs` | 0 | 13 passed |
+| `validate_contracts.py`、`validate_docs.py`、`tsc -b` | 0 | 通過 |
+
+`subscription-layout.test.mjs` 在開發機回報 skip，不算通過。全量回歸與 Chrome 1440×900 以託管 CI 的同版結果為準：待執行。
+
+### 8.7 尚未完成
+
+- G4，等待 PR #558 合併與寫入範圍。
+- 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
+- 申辦綁定與開通同步仍在記憶體。DEV-5 提案尚無 `backfilled_at`、`next_check_at`、`escalation_required_at`、`retried_at` 欄位。
+- 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
+- `operational_acceptance_sha`、`ux_v5_acceptance_report` 兩項正式驗收證據為缺件。
