@@ -207,7 +207,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | B-1 定位阻塞項，一般角色只見中性限制 | 需修改：只有分欄，沒有阻塞項與清單，須自行輸入申辦 ID | 已補：`waiting_on`、案件摘要與依下一處理人分類的清單。清單給契約營運與承接人，客戶作業員沿用 M01 申請佇列 | Q；D 案件摘要、清單 |
 | B-2 判斷補正或不承接，列明修正項 | 缺：只有理由代碼 | 已補：退回必須列補正項目，每項有負責人 | Q；D `a return names *` |
 | B-3 確認對客內容與已收款處理 | 缺 | 已補：對客說明預覽、原款項編號與處理原則 | D |
-| B-4 補正後回原案重評，或結束並連原款項 | 需修改（G4、G5） | G5 已補 M02 部分。**G4 未修**，見 8.4 | P `b_e02_*`；G4 為 `strict xfail` |
+| B-4 補正後回原案重評，或結束並連原款項 | 需修改（G4、G5） | G5 已補 M02 部分。退回適合度後可在原案重評（8.4.2）。**G4 未修**，見 8.4 | P `b_n01_a_suitability_return_*`、`b_e02_*`；G4 為 `strict xfail` |
 | B-5 回覆結果與未受影響服務 | 缺 | 已補：會員進度頁顯示公司回覆與其他有效契約。**尚無主動通知** | Q；D |
 | C-1 內部權益與前台分欄 | 已符合 | 沿用 | P `c_n01`；S |
 | C-2 查原開通事件 | 需修改（G7） | 已補原事件識別與自動查詢計畫。人工只能經「恢復原開通事件」查來源：有回執就回補，未確認未執行就拒絕重送 | P `c_e01_*`；S |
@@ -256,16 +256,66 @@ S04.1 的 KYC、適合度阻塞項只顯示負責人。這兩項原工作的讀�
 
 ### 8.4 G4：原案改版與重簽（等待 PR #558）
 
-- **最小重現**：`python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g4`。申辦簽署後由承接人退回補正（`contract_terms`），客戶再簽署，得到 `409 application_not_signable`。
-- **原因**：M01 收到 `request_changes` 後把申辦設為 `review_in_progress`，而 M02 只允許 `draft` 簽署。M01 也沒有更新原案服務選項的命令。
-- **期望終態**：同一申辦 ID 產生新版。舊簽署、舊評估與先前決定保留但不能用於新版承接。新版重新核對價格、適合度並取得簽署後，回到原案判斷承接。
-- **需要的 M01 介面**：會員本人以 `If-Match` 修訂原案的契約包與服務選項，限公司已退回補正的申辦。成功後回到待簽署、清除目前簽署與評估引用、版本加一，並保留前版內容與稽核。
-- **預計修改**：
-  - `customer_identity_application/service.py`：新增修訂命令。
-  - `workers/tasks/customer_identity_application/consumer.py`：`application.company_decided` 的 `request_changes` 分支，以及舊版簽署、評估事件不得套用到新版。
-  - `contracts_entitlements/service.py`：`create_customer_signature`、`decide_company_acceptance`、`get_company_acceptance_review` 改以目前版本的簽署為準。
-  - `subscriptions/service.py`：`Selection` 保留版本鏈，`guard_terms` 核對目前版本。
-- M01 兩個檔案由 `UX5-PROFILE` 單一寫入，本分支未修改。
+維持 `strict xfail`，斷言未放寬。M01 的 `customer_identity_application/` 與其 consumer 目前只由 `UX5-PROFILE` 寫入，本分支未修改。以下是接手時的完整修改規格，行號以 `2dc88d3b` 為準。
+
+**最小重現**
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g4
+```
+
+申辦簽署後由承接人以 `contract_terms` 退回，客戶再簽署。實際：`409 application_not_signable`，1 failed（`SpecGap`）。不加 `--runxfail` 時為 1 xfailed。
+
+**現有 xfail 不足以驗收 G4**：它只檢查第二次簽署請求回 `202`，沒有修訂方案，也沒有走到承接。只拿掉 M02 的 `draft` 檢查，它就會轉為通過，但問題仍在。以拋棄式 probe 只替換 M02 讀到的申辦狀態後，實際結果如下（模擬前提，不算產品驗收）：
+
+| 情境 | 實際結果 | 含意 |
+| --- | --- | --- |
+| 尚未審查就退回，重簽 | M02 存下第二份簽署並回成功；M01 以 `customer_signature_conflict` 拒收事件，仍指向舊簽署，狀態停在 `review_in_progress` | M01 consumer 必須一起改，否則兩邊簽署不一致 |
+| 審查完成後退回，重簽 | `409 subscription_terms_unavailable` | 新的適合度評估已使原模型交接失效，必須換用新交接 |
+| 審查完成後，同一申辦重新送 KYC | `409 submission_already_approved` | 改版不可清除已核准的 KYC，否則客戶無法再送，案件卡死 |
+
+#### 需要修改的函式
+
+| 函式 | 輸入 | 預期結果 |
+| --- | --- | --- |
+| M01 `service.py`：新增修訂命令（下稱 `revise_application`，名稱待定） | 會員本人；`If-Match` 申辦版本；`Idempotency-Key`；`package_version_id`、`service_selections`。不可改客戶、`intent`、前約 | 只接受 `review_in_progress`，且最近一次公司決定為要求重簽的退回。成功後申辦 ID 不變、版本加一、保留前版內容與稽核，回到待簽署。清除目前簽署與適合度引用，**保留 KYC 與 AML 引用**。其他狀態 `409`，舊版本 `412`，非本人 `404` 或 `403`，重送回相同結果 |
+| M01 `service.py` `create_application`(L529)、`withdraw_application`(L617) | 不變 | 改版後的原案回到 `draft`，會被 `create_application` 的同方案草稿比對找到。須確認不會把另一件申辦併入原案 |
+| M01 `consumer.py` `_apply`(L170) 的 `application.customer_signed` | 新簽署編號、契約包版本、簽署時間 | 待簽署的新版收下新簽署並轉 `customer_signed`。前版簽署的重送或遲到事件不得覆寫新版，也不得使事件失敗 |
+| M01 `consumer.py` `_apply` 的 `application.company_decided` | `request_changes`。事件目前沒有補正項目 | M01 要能分辨是否需重簽：由 M02 提供查詢，或在事件加選填欄位。改事件須同步 registry、schema、example 與所有消費端 |
+| M01 `consumer.py` `_apply` 的 `suitability.assessed` | 前版的評估事件 | 不得套用到新版 |
+| M02 `create_customer_signature`(L220) | 不變 | `draft` 或已退回重簽的原案可簽。其餘仍為 `409 application_not_signable`。開啟中或結果未知的簽署仍不可重開 |
+| M02 `receive_customer_signature`(L339) | 前版簽署工作階段的遲到回呼 | 保留為證據，但不得成為新版的有效簽署 |
+| M02 `decide_company_acceptance`(L463)、`get_company_acceptance_review`(L420) | 不變 | 只認目前版本的簽署，以及改版後完成的適合度評估。現行 `409 customer_signature_superseded` 保留 |
+| `subscriptions/service.py` `Selection`(L65)、`guard_terms`(L271)、`progress`(L302)，另加修訂入口 | 方案、新的 `handoff_id`、申辦版本 | 價格與模型由 `_terms` 重新核對，不收客戶自填價格。各版 `Selection` 都保留，舊交接仍指向原案，`guard_terms` 只核對目前版本。客戶在原案看到要重簽的新條款 |
+| `synthetic_projections.py` `project_application_to_m02`(L37)、`project_suitability_gate` | 修訂事件 | M02 取得新方案與版本，並移除前版適合度閘門 |
+| `subscription-persistence.sql`（提案） | 每次修訂 | `contract.subscription_application` 目前每件申辦只能有一列，須能保存各版 |
+
+另需更新 `api/build_contracts.py`、RBAC、事件與 fixtures 的產生結果，以及會員端與 S04.2 畫面。
+
+**完成時須新增的案例**，除了移除 xfail 標記外：
+
+1. 退回、改選模型、重驗適合度與價格、重簽、承接。只成立一份契約，內容為新版，申辦 ID 不變。
+2. 條款不變、只需重簽時，M01、M02 的目前簽署一致。
+3. 舊簽署、舊適合度、舊版 `If-Match` 與遲到的舊回呼都不能用於新版承接。
+4. 改版期間取消，或已承接、已不承接、非本人時，修訂被拒且沒有副作用。
+5. 改版全程，既有有效契約的狀態、期間與權益不變。
+
+#### 對照 UX5-PROFILE 退修項 N2
+
+N2（獨審 `7b637e39`）要求：取消申辦後，未解疑點不得用於新承接，並有可操作的恢復路徑；既有有效契約不受影響。以下依 `7b637e39` 原始碼與獨審紀錄靜態對照，沒有與該候選合併執行。新候選出來後須重新核對。
+
+| 案例 | G4 預期 | N2 預期 | 結論 |
+| --- | --- | --- | --- |
+| 更正未結，客戶在原案改版 | 可以改版與重簽，不視為解除疑點 | 疑點未解不得承接 | 一致。承接仍被擋，核對新版資料後才恢復 |
+| 更正未結，取消後另開申辦 | 不適用，G4 不經過取消 | 新申辦不得承接 | 一致。8.4.1 所列「放棄後重新申辦」在 N2 修正後同樣會被擋，直到疑點解除 |
+| 已有有效契約，新申辦改版或取消 | 不變更原契約 | 不受影響 | 一致 |
+| 改版時清除全部評估引用 | 本節舊稿如此要求 | `7b637e39` 的 `project_registration_recheck` 只追蹤 KYC 為 `approved` 或 `refresh_required` 的申辦 | **原有衝突，已由 G4 讓步**：若 M01 清成 `not_started` 而 M02 仍留有舊核准，疑點就擋不住承接。上表改為保留 KYC、AML 引用，只重驗適合度與價格，也符合 UC-04-B 例外 1 |
+| 承接人以 `customer_data` 退回，客戶取消後另開申辦 | 補正由原案處理，未定義取消後如何處理 | 若此退回算「未解疑點」，新申辦應被擋 | **待 Supervisor 裁定**，見下 |
+
+**待裁定：`customer_data` 退回是否算 N2 的未解疑點。** `2dc88d3b` 實際結果：退回 `customer_data` → 客戶取消 → 新申辦完成簽署與審查 → 承接 `200` 並成立契約，原有效契約不變。原因是此退回只存在 M02 的公司決定，M01 沒有對應的更正要求，因此 N2 的修正即使完成也看不到它。
+
+- **甲（建議）**：算。設計寫明「內容更正交 UC-01」，因此退回 `customer_data` 時應在 M01 建立更正要求，再由 N2 的同一套規則阻擋與恢復。需要兩卡協調，並定義客戶沒有網站收件時的處理方式。
+- **乙**：不算。N2 只涵蓋網站收件的更正要求，此退回由承接人在每件申辦重新判斷。不必改程式，但新申辦的承接畫面應帶出前案的退回原因，目前沒有。
 
 #### 8.4.1 已退回重簽的原簽署仍可承接（已修）
 
@@ -274,6 +324,14 @@ S04.1 的 KYC、適合度阻塞項只顯示負責人。這兩項原工作的讀�
 - **修正**：`contracts_entitlements/service.py` 對這兩種退回所指的簽署回 `409 customer_signature_superseded`，之後再以其他項目退回也不會解除。S04.2 顯示「已退回，待重新簽署」並停用承接，退回補正與不承接仍可用。契約檔未變更，`409` 原已列在此命令的回應中。
 - **不受影響**：退回項目不需重簽時（例如服務容量），仍可用原簽署承接。適合度與客戶資料退回後，由承接人依目前審查結果重新判斷。
 - **限制**：G4 完成前，客戶無法在原案重簽，這類申辦只能不承接，或由客戶放棄後重新申辦。
+
+#### 8.4.2 公司退回後無法重評適合度（已修）
+
+- **重現**：審查完成後，承接人以 `suitability` 退回，適合度審查人以申辦目前版本重評。`2dc88d3b` 一律回 `412 stale_version`，重新整理也相同，原案無法補正。以 `customer_data` 退回後重評也一樣。
+- **原因**：每次公司決定都使 M01 申辦版本加一，但 M03 保存的申辦版本沒有更新。
+- **修正**：`synthetic_projections.py` 的 `project_company_decision_to_m03` 一併更新 M03 的申辦版本。契約檔未變更。
+- **測試**：P `b_n01_a_suitability_return_is_reassessed_*` 走完退回、重評、拒絕舊評估、以新評估承接並成立契約。
+- **與 G4 的關係**：改版後的重驗適合度也依賴這項修正。
 
 ### 8.5 契約變更
 
