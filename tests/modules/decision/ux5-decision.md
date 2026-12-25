@@ -164,6 +164,8 @@ DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項
 
 `qa/test_ux_v4_decision.py` 沒有修改。
 
+有一個既有案例因裁定而改變預期：DEV-11 的 [test_ux5_recorded_gap_fix.py](test_ux5_recorded_gap_fix.py)，`test_g6_intake_duplicate_mismatched_hash_and_duplicate_resend`。它原本要求附件重複或摘要不符的首次收件不增加任何資料，與 F1 第 1 點相反。兩處改為各增加一筆隔離列與一筆稽核，狀態碼、錯誤碼、錯誤內容與其他筆數的檢查都沒有動。
+
 重現命令：
 
 ```bash
