@@ -1,16 +1,18 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { StatePanel, confirmImpact } from "../../shell/states";
 import { RecoveryProblem } from "./api";
+import { CaseQueue } from "./CaseQueue";
 import { accessLost, time } from "./view";
 import {
   actions, approvals, command, deadlines, dimensions, getIncident, getNotice, investigate, isId, notifications,
-  origins, outcomeLabel, repairs, sendIncident, type Action, type Axes, type Command, type Incident, type Investigation,
+  origins, outcomeLabel, repairs, sendIncident, type Action, type Axes, type Command, type Incident, type IncidentRow, type Investigation,
 } from "./security-incident-api";
 
 function explain(error: Error) {
   if (!(error instanceof RecoveryProblem)) return "連線中斷或資料不符，請重查原案。";
   if (error.status === 401) return "登入已失效，請重新登入。";
   if (error.message === "INCIDENT_INDEPENDENT_APPROVAL_REQUIRED") return "製單與核定須由不同人員辦理。";
+  if (error.message === "INCIDENT_INDEPENDENT_VERIFICATION_REQUIRED") return "圍堵人員不得驗證本案修復，請由另一人驗證。";
   if (error.status === 403) return "此身分無權執行本案操作。";
   if (error.message === "INCIDENT_NOT_FOUND") return "查無原案或已無權查看。";
   if ([404, 405, 501].includes(error.status)) return "資安事件路由尚未掛載或契約不符。";
@@ -24,7 +26,8 @@ function explain(error: Error) {
 function axes(view: Axes) {
   return {
     影響範圍: view.impact === "known" ? "範圍已明" : "範圍待查，持續補證",
-    圍堵: view.contained ? "已有圍堵證明" : "待核實圍堵",
+    圍堵: view.contained ? "已有圍堵證明"
+      : view.containment === "earlier_scope" ? "原範圍已圍堵，新範圍待補" : "待核實圍堵",
     證據保全: view.preserved ? "已有保全證明" : "待核實保全",
     方案核定: approvals[view.approval], 修復: repairs[view.repair], 通知: notifications[view.notification],
     適用期限: deadlines[view.deadline],
@@ -150,35 +153,35 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
     }
   }
 
-  async function load(signal: AbortSignal) {
+  async function load(signal: AbortSignal, uid = id) {
     setBusy("read");
     try {
-      const fresh = await getIncident(fetcher, id, signal);
+      const fresh = await getIncident(fetcher, uid, signal);
       if (signal.aborted) return;
-      const prior = requests.get(id);
+      const prior = requests.get(uid);
       if (prior?.receipt) {
         if (fresh.version < prior.receipt) throw new Error("STALE_INCIDENT_VIEW");
-        requests.delete(id);
+        requests.delete(uid);
         setMessage("已核對操作回執，以下為重查的原案狀態。");
       }
       setCurrent({ view: fresh, at: time(new Date().toISOString()) });
     } catch (error) {
-      if (!signal.aborted) fail(error, !requests.has(id));
+      if (!signal.aborted) fail(error, !requests.has(uid));
     } finally {
       finish(signal);
     }
   }
 
-  function query() {
+  function query(uid = id) {
     if (active.current) return;
-    if (!isId(id)) {
+    if (!isId(uid)) {
       setInvalid(true);
       field.current?.focus();
       return;
     }
-    clear(id);
+    clear(uid);
     active.current = new AbortController();
-    void load(active.current.signal);
+    void load(active.current.signal, uid);
   }
 
   function validOperation() {
@@ -276,13 +279,17 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
           <button type="button" key={uid} onClick={() => { clear(uid); field.current?.focus(); }}>
             帶入待核對案號 {index + 1}
           </button>)}
+        <CaseQueue<IncidentRow> fetcher={fetcher} path="security-incidents" title="資安事件清單" selected={id}
+          revision={current?.at} disabled={!!busy} id={row => row.incident_id} choose={row => query(row.incident_id)}
+          label={row => row.complete ? "已完成" : row.version === 0 ? "待評估" : "處理中"}
+          detail={row => <>{origins[row.origin]} · 偵測 {time(row.detected_at)} · {axes(row).影響範圍}</>} />
       </form>
       <div className="work-items">
         {busy && busy !== "send" && <StatePanel kind="loading" title={busy === "read" ? "查詢資安原案"
           : busy === "notice" ? "查詢核定通知" : "查詢受限調查"} />}
         {busy === "send" && request && <StatePanel kind="pending" {...request} next="等待操作回執" />}
         {error && (accessLost(error) ? <StatePanel kind="denied" title={explain(error)} reference={reference} />
-          : <StatePanel kind="failed" title={explain(error)} reference={reference} retry={query} previous={previous} />)}
+          : <StatePanel kind="failed" title={explain(error)} reference={reference} retry={() => query()} previous={previous} />)}
         {message && <p role="status">{message}</p>}
         {!busy && waiting && request && (waiting.conflict ? <>
           <p role="alert">{waiting.conflict}</p>
@@ -297,7 +304,7 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
               }}>確認目前版本</button> : <p>尚未讀到差異，請重查原案或依權限核對調查材料。</p>}
             </>} />}
         </> : waiting.receipt ? <p role="status">已收到回執，待重查原案。{request.request}</p> : <>
-          <StatePanel kind="unknown" {...request} query={query}
+          <StatePanel kind="unknown" {...request} query={() => query()}
             guidance="先重讀原案。版本增加不代表原命令成功，須以原鍵核對回執。" />
           {replayable && <button type="button" onClick={() => void send()}>以原鍵核對操作回執</button>}
         </>)}
@@ -313,7 +320,7 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
             {canInvestigate && <button type="button" disabled={!!busy} onClick={() => void readRestricted("investigation")}>
               查閱受限調查
             </button>}
-            {detail && <InvestigationDetail detail={detail} />}
+            {detail && <InvestigationDetail detail={detail} pick={choices.includes("lookup") || canReadNotice ? selectOperation : undefined} />}
             {(canReadNotice || choices.includes("lookup")) && <section className="work-items" aria-label="原通知查證">
               <label htmlFor="incident-operation">原通知操作識別碼（UUID）</label>
               <input ref={operationField} id="incident-operation" disabled={!!busy} value={operationInput}
@@ -342,7 +349,7 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
   </section>;
 }
 
-function InvestigationDetail({ detail }: { detail: Investigation }) {
+function InvestigationDetail({ detail, pick }: { detail: Investigation; pick?: (operation: string) => void }) {
   const { material: m, digest, revisions } = detail;
   return <section aria-labelledby="incident-investigation">
     <h3 id="incident-investigation">受限調查 · 材料 v{m.revision}</h3>
@@ -356,7 +363,8 @@ function InvestigationDetail({ detail }: { detail: Investigation }) {
     <h4>通知方案與期限</h4>
     {!m.notices ? <p>通知對象待判定</p> : !m.notices.length ? <p>未列通知對象，免通知仍須核定。</p>
       : <ul>{m.notices.map(n => <li key={n.operation_id}>原操作 {n.operation_id} · 對象 {n.audience_id}
-        {" · "}{n.due_at ? time(n.due_at) : "期限待核定"}</li>)}</ul>}
+        {" · "}{n.due_at ? time(n.due_at) : "期限待核定"}
+        {pick && <button type="button" onClick={() => pick(n.operation_id)}>帶入查證</button>}</li>)}</ul>}
     <details><summary>評估與處置歷程（{revisions.length} 版）</summary>
       {revisions.map(r => <section key={r.material.revision}>
         <h4>材料 v{r.material.revision} · 製單人 {r.maker}</h4>

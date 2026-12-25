@@ -18,8 +18,7 @@ from longhao_platform.types import utc_now
 from modules.recovery.vendor import AGGREGATE, COMMAND
 from modules.recovery.vendor_ports import ExitReceipt
 from test_ux5_governance_composition import (
-    CHECKER, CONTRACT, VENDOR, auth, local_state, post, official_config,
-    sources,
+    CHECKER, CONTRACT, VENDOR, auth, local_state, official_config, post, sources,
 )
 from test_ux5_vendor_governance import Synthetic
 

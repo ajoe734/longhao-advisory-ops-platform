@@ -133,7 +133,8 @@ class RecoveryWorkbench:
                 if source.state in {"succeeded", "closed"} and not source.prior_anomaly and not info.timeline:
                     continue
                 role = self._action_role(source, principal, access)
-                summary = self._view(source, info, role, now, detail=False)
+                reviewer = self._action_role(source, principal, access, REVIEW_ROLES)
+                summary = self._view(principal, source, info, role, reviewer, now, detail=False)
                 if (status and status != summary["state"]) or q and not any(
                     q in (value or "").casefold()
                     for value in (source.id, source.related_id, source.correlation_id, source.reference, source.provider)
@@ -156,7 +157,8 @@ class RecoveryWorkbench:
     def get(self, principal: Principal, kind: str, original_id: str) -> dict[str, Any]:
         now = self._clock()
         original, role = self._original(principal, kind, original_id, now)
-        return self._detail(principal, original, self._investigation(principal, original), role, now)
+        info = self._investigation(principal, original)
+        return self._view(principal, original, info, role, self._reviewer(principal, original), now)
 
     def act(
         self, principal: Principal, kind: str, original_id: str, action: str, reason: str | None,
@@ -250,7 +252,7 @@ class RecoveryWorkbench:
         # The response shows what this lookup changed or found on the original.
         investigation.versions.append(command.payload["version"] + 1)
         investigation.source_revision = original.revision
-        response = self._detail(principal, original, investigation, role, self._clock())
+        response = self._view(principal, original, investigation, role, self._reviewer(principal, original), self._clock())
         event = PendingEvent("operations.recovery_recorded", {
             "original_id": original.id, "kind": original.kind, "action": action, "state": response["state"],
             "responsible_role": response["responsible_role"], "observed_at": wire_time(now),
@@ -340,22 +342,21 @@ class RecoveryWorkbench:
                             "effects": effects, "domain_state": original.domain_state,
                             "source_revision": original.revision}
 
-    def _detail(self, principal: Principal, original: Original, info: Investigation, role: str | None,
-                now: datetime) -> dict[str, Any]:
-        value = self._view(original, info, role, now)
+    def _resolution(self, principal: Principal, original: Original, info: Investigation, role: str | None,
+                    reviewer: str | None) -> dict[str, Any]:
         plan, closure = info.plan, info.closure
-        value["resolution"] = deepcopy({
+        return {
             "plans": self._plans(original, info),
             "plan": {**{key: item for key, item in plan.items() if key != "source_revision"},
                      "current": self._live_plan(original, info) is not None} if plan else None,
             "closure": {key: item for key, item in closure.items() if key != "source_revision"}
             if closure and closure["source_revision"] == original.revision else None,
-            "allowed_actions": self._resolutions(principal, original, info, role, self._reviewer(principal, original)),
-        })
-        return value
+            "allowed_actions": self._resolutions(principal, original, info, role, reviewer),
+        }
 
     def _view(
-        self, original: Original, info: Investigation, role: str | None, now: datetime, *, detail: bool = True,
+        self, principal: Principal, original: Original, info: Investigation, role: str | None, reviewer: str | None,
+        now: datetime, *, detail: bool = True,
     ) -> dict[str, Any]:
         state = original.state
         if state == "waiting" and info.observed_ambiguity:
@@ -372,6 +373,9 @@ class RecoveryWorkbench:
             "responsible_role": HANDOFF_ROLES[original.kind] if info.handed_off else None,
             "allowed_actions": self._actions(original, info, role),
         }
+        if info.timeline:
+            # Nothing can be planned or closed before the original has been investigated.
+            value["resolution"] = self._resolution(principal, original, info, role, reviewer)
         if detail:
             value["timeline"] = info.timeline
         return deepcopy(value)

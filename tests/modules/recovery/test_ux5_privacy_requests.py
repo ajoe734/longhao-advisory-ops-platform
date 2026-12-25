@@ -241,7 +241,7 @@ def test_delete_conflicts_and_safe_case_projection(case):
     reply = case.operations()[-1]
     result = case.confirm(reply, "delivered")
     projection = case.core.case_view(case.service, case.uid)
-    assert set(projection) == {"status", "received_at", "customer_result"}
+    assert set(projection) == {"status", "received_at", "missing", "customer_result"}
     assert projection["customer_result"]["outcome"] == "limited"
     assert {item["category"]: item["reason"] for item in projection["customer_result"]["items"]} == {
         "contact": "schedule_pending", "contract": "preservation_required", "profile": "limited", "consent": "limited",

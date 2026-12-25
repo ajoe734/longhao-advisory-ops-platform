@@ -5,13 +5,13 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from longhao_platform.bus import CommandBus, HandlerSpec
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
-from .cases import recorded
+from .cases import recorded, wire
 from .drill_ports import Check, DrillAccess, DrillSource, RecoveryPoint, Report, Targets
 
 
@@ -36,10 +36,6 @@ def _hash(value: object) -> bool:
 
 def _aware(value: object) -> bool:
     return isinstance(value, datetime) and value.utcoffset() is not None
-
-
-def _wire(value: datetime) -> str:
-    return value.astimezone(timezone.utc).isoformat()
 
 
 def _uuid(value: object) -> UUID | None:
@@ -72,7 +68,7 @@ def _point(point: RecoveryPoint) -> dict:
             or not isinstance(point.point_id, UUID)):
         raise PlatformError(409, "DRILL_POINT_INVALID")
     return {"point_id": str(point.point_id), "label": point.label, "datasets": list(point.datasets),
-            "batch_sha256": point.batch_sha256, "taken_at": _wire(point.taken_at)}
+            "batch_sha256": point.batch_sha256, "taken_at": wire(point.taken_at)}
 
 
 def _digest(attempt: int, point: dict, targets: dict | None) -> str:
@@ -105,7 +101,7 @@ def _report(report: Report | None, tenant: UUID, uid: UUID, attempt: dict) -> di
          "expected": "0", "actual": str(report.external_effects)},
     ]
     return {
-        "started_at": _wire(report.started_at), "finished_at": _wire(report.finished_at),
+        "started_at": wire(report.started_at), "finished_at": wire(report.finished_at),
         "recovery_ms": round((report.finished_at - report.started_at).total_seconds() * 1000),
         "loss_window_seconds": round((report.started_at - datetime.fromisoformat(point["taken_at"])).total_seconds()),
         "batch_sha256": report.batch_sha256, "checks": checks, "blocked_actions": report.blocked_actions,
@@ -194,7 +190,7 @@ class RecoveryDrills:
     def _handle(self, state: dict | None, command: Command, scoped: Principal) -> HandlerResult:
         actor = replace(scoped, roles=scoped.roles - {self._dispatch})
         action, uid, tenant = _action(command), command.aggregate_id, actor.tenant_id
-        fields, actor_id, now = command.payload, str(actor.actor_id), utc_now().isoformat()
+        fields, actor_id, now = command.payload, str(actor.actor_id), wire(utc_now())
         if state is None:
             if action != "request":
                 raise PlatformError(404, "DRILL_NOT_FOUND")

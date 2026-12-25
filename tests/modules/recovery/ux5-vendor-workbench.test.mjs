@@ -50,6 +50,8 @@ async function mount(t, respond) {
   window.fetch = async (url, init = {}) => {
     if (url === "/health/ready") return Response.json({ status: "ready" });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
+    // The left queue has its own cases in ux5-governance-queues.test.mjs.
+    if (/^\/api\/v1\/operations\/[a-z-]+$/.test(url)) return Response.json({ items: [], unreadable: 0 });
     if (url.startsWith("/api/v1/operations/recovery?")) {
       return Response.json({ items: [], next_after: null, counts: { waiting: 0, unknown: 0, succeeded: 0, failed: 0 } });
     }

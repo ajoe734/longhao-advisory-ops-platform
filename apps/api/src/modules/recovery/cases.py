@@ -1,10 +1,16 @@
-"""Inventory reads shared by the UC-21 workbenches."""
+"""Inventory reads and the wire time format shared by the UC-21 workbenches."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 from uuid import UUID
 
 from longhao_platform.types import PlatformError
+
+
+def wire(value: datetime) -> str:
+    """The published API format. Every stored and returned time uses it."""
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def recorded(store: Any, tenant: UUID, aggregate: str) -> set[UUID]:

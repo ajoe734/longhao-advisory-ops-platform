@@ -497,7 +497,8 @@ def test_e_e01_an_unverified_person_or_scope_gets_no_data_until_it_is_supplement
             desk.refuse(OWNER, action, 409, "PRIVACY_SUPPLEMENT_REQUIRED")
         view = desk.read()
         assert not view["operations"] and not view["decisions"] and view["evidence"] is None
-        assert privacy.case() == {"status": "needs_supplement", "received_at": received, "customer_result": None}
+        assert privacy.case() == {"status": "needs_supplement", "received_at": received,
+                                  "missing": view["missing"], "customer_result": None}
         assert not privacy.source.calls
 
     withheld()

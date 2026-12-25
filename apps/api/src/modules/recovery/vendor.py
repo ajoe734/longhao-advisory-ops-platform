@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID, uuid4, uuid5
 
 from longhao_platform.bus import CommandBus, HandlerSpec
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
-from .cases import inventory, recorded, visible
+from .cases import inventory, recorded, visible, wire
 from .vendor_ports import (
     ExitReceipt, Terms, VendorAccess, VendorAssessments, VendorReceipts, VendorScope, VendorScopes, digest,
 )
@@ -138,7 +138,7 @@ def _observe(item: dict, receipt: ExitReceipt | None, scope: VendorScope, starte
     now = utc_now()
     history = item["observations"]
     if receipt is None:
-        history.append({"checked_at": now.isoformat(), "outcome": "unknown"})
+        history.append({"checked_at": wire(now), "outcome": "unknown"})
         return
     if ((receipt.tenant_id, receipt.engagement_id) != (scope.tenant_id, scope.engagement_id)
             or receipt.operation_id != UUID(item["operation_id"])
@@ -156,8 +156,8 @@ def _observe(item: dict, receipt: ExitReceipt | None, scope: VendorScope, starte
     elif receipt.outcome not in ("unknown", "pending", "failed", "payment_stopped"):
         raise PlatformError(409, "VENDOR_RECEIPT_INVALID")
     history.append({
-        "checked_at": now.isoformat(), "outcome": receipt.outcome,
-        "observed_at": at.astimezone(timezone.utc).isoformat(), "evidence_id": item["evidence_id"],
+        "checked_at": wire(now), "outcome": receipt.outcome,
+        "observed_at": wire(at), "evidence_id": item["evidence_id"],
     })
 
 
@@ -284,7 +284,7 @@ class VendorGovernance:
         actor_id = str(actor.actor_id)
         action = _action(command)
         scope = self._scope(actor, command.aggregate_id, action)
-        now = utc_now().isoformat()
+        now = wire(utc_now())
         if state is None:
             if action != "submit":
                 raise PlatformError(404, "VENDOR_NOT_FOUND")

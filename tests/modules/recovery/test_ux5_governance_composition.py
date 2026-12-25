@@ -60,7 +60,7 @@ def test_default_composition_authenticates_all_routes_and_denies_unconfigured_op
         # Guard the scope of the middleware's no-tick prefix if another module adds routes.
         paths = client.app.openapi()["paths"]
         assert {p.split("/")[4] for p in paths if p.startswith(OPS + "/")} == {
-            "recovery", "security-incidents", "privacy-requests", "vendor-engagements",
+            "recovery", "security-incidents", "privacy-requests", "vendor-engagements", "recovery-drills",
         }
         assert not any("/operations/recovery/operations/" in p or "/api/v1/api/v1/" in p for p in paths)
         for root, actor, body, denial, extra in (
@@ -162,15 +162,19 @@ def sources():
     assert not source.incident.external_calls and not source.vendor.external_actions
 
 
-def test_missing_governance_events_roll_back(sources, tmp_path):
+def without_governance_events(tmp_path):
     config = PlatformConfig(environment="test")
     path = config.event_registry_path
-    missing = {module.EVENT for _, _, _, module, _ in sources.cases}
+    missing = {module.EVENT for module in (security_incident, privacy, vendor)}
     rows = [dict(row, schema=str(path.parent / row["schema"]))
             for row in json.loads(path.read_text()) if row["event_type"] not in missing]
     registry = tmp_path / "missing-governance.json"
     registry.write_text(json.dumps(rows))
-    runtime = sources.bootstrap(replace(config, event_registry_path=registry))
+    return replace(config, event_registry_path=registry)
+
+
+def test_missing_governance_events_roll_back(sources, tmp_path):
+    runtime = sources.bootstrap(without_governance_events(tmp_path))
     with TestClient(create_app(runtime)) as client:
         for root, uid, name, module, body in sources.cases:
             response = post(client, f"{root}/{uid}", auth(name), body)
@@ -371,7 +375,7 @@ def test_privacy_lookup_requires_bound_original_and_limits_service_case(sources,
         assert commit(client, path, OWNER, 4, "lookup", operation_id=str(op))["status"] == "reply_ready"
         assert client.get(path, headers=auth("service-agent")).status_code == 403
         case = client.get(path + "/case", headers=auth("service-agent")).json()
-        assert set(case) == {"status", "received_at", "customer_result"} and case["customer_result"] is None
+        assert set(case) == {"status", "received_at", "missing", "customer_result"} and case["customer_result"] is None
     assert source.calls == [(SYNTHETIC_TENANT_ID, uid, op)] * 2
     assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 5
 

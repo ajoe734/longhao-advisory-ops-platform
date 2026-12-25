@@ -5,14 +5,14 @@ import hashlib
 import json
 import re
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 from longhao_platform.bus import CommandBus, HandlerSpec
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
-from .cases import inventory, visible
+from .cases import inventory, visible, wire
 from .privacy_ports import Original, PrivacyAccess, PrivacyOriginals, PrivacyReceipts, ScopeItem
 
 
@@ -37,7 +37,7 @@ _CATEGORIES = {"contact", "profile", "consent", "contract", "advice", "financial
 def _time(value: datetime) -> str:
     if not isinstance(value, datetime) or value.utcoffset() is None:
         raise PlatformError(409, "PRIVACY_TIME_INVALID")
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return wire(value)
 
 
 def _digest(value: dict) -> str:

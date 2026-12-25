@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Literal, Protocol
 from uuid import UUID
 
 from longhao_platform.types import Principal
+
+from .cases import wire
 
 
 def digest(material: dict) -> str:
@@ -44,7 +46,7 @@ class VendorScope:
             "vendor_id": str(self.vendor_id), "service_id": str(self.service_id),
             "contract_version_id": str(self.contract_version_id),
             "data_classes": sorted(self.data_classes), "access_scope": sorted(self.access_scope),
-            "valid_until": self.valid_until.astimezone(timezone.utc).isoformat() if self.valid_until else None,
+            "valid_until": wire(self.valid_until) if self.valid_until else None,
         }
 
     @property

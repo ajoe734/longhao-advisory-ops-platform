@@ -4,18 +4,20 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Literal, Protocol
 from uuid import UUID
 
 from longhao_platform.types import Principal
+
+from .cases import wire
 
 
 def _wire(value: UUID | datetime) -> str:
     if isinstance(value, UUID):
         return str(value)
     if isinstance(value, datetime) and value.utcoffset() is not None:
-        return value.astimezone(timezone.utc).isoformat()
+        return wire(value)
     raise TypeError("Invalid projection field")
 
 

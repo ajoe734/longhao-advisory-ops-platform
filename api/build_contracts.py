@@ -992,19 +992,21 @@ add('RecoveryTimelineEntry',{'id':U,'action':RECOVERY_STEP,'actor_id':U,'actor_r
     'assigned_role':nullable(RECOVERY_ROLE),'reason':nullable(RECOVERY_REASON),'at':T,'correlation_id':U,'observation':nullable(RECOVERY_STATE),
     'plan':RECOVERY_PLAN,'root_cause':RECOVERY_ROOT_CAUSE},
     ['id','action','actor_id','actor_role','assigned_role','reason','at','correlation_id','observation'])
-RECOVERY_SUMMARY = {'id':U,'kind':RECOVERY_KIND,'related_id':U,'state':RECOVERY_STATE,
-    'domain_state':string(maxlen=80),'version':POS,'provider':nullable(string(maxlen=160)),
-    'provider_ref':nullable(string(maxlen=160)),'lookup_key_sha256':nullable(SHA),'correlation_id':nullable(U),
-    'started_at':T,'wait_seconds':{'type':'integer','minimum':0},'last_receipt':nullable(ref('RecoveryReceipt')),
-    'last_lookup':nullable(ref('RecoveryLookup')),'responsible_role':nullable(RECOVERY_ROLE),'allowed_actions':arr(RECOVERY_ACTION,0,2)}
-add('RecoverySummary',RECOVERY_SUMMARY)
 add('RecoveryPlan',{'plan':RECOVERY_PLAN,'proposed_by':U,'proposed_role':RECOVERY_ROLE,'proposed_at':T,'evidence':nullable(ref('RecoveryLookup')),
     'approval':nullable(obj({'actor_id':U,'actor_role':RECOVERY_ROLE,'at':T})),'current':B})
 add('RecoveryClosure',{'root_cause':RECOVERY_ROOT_CAUSE,'actor_id':U,'actor_role':RECOVERY_ROLE,'at':T,
     'effects':{'type':'integer','minimum':0},'domain_state':string(maxlen=80)})
 add('RecoveryResolution',{'plans':arr(RECOVERY_PLAN,0,4),'plan':nullable(ref('RecoveryPlan')),'closure':nullable(ref('RecoveryClosure')),
     'allowed_actions':arr(enum('propose_plan','approve_plan','close'),0,3)})
-add('RecoveryCase',{**RECOVERY_SUMMARY,'timeline':{'type':'array','items':ref('RecoveryTimelineEntry')},'resolution':ref('RecoveryResolution')})
+RECOVERY_SUMMARY = {'id':U,'kind':RECOVERY_KIND,'related_id':U,'state':RECOVERY_STATE,
+    'domain_state':string(maxlen=80),'version':POS,'provider':nullable(string(maxlen=160)),
+    'provider_ref':nullable(string(maxlen=160)),'lookup_key_sha256':nullable(SHA),'correlation_id':nullable(U),
+    'started_at':T,'wait_seconds':{'type':'integer','minimum':0},'last_receipt':nullable(ref('RecoveryReceipt')),
+    'last_lookup':nullable(ref('RecoveryLookup')),'responsible_role':nullable(RECOVERY_ROLE),'allowed_actions':arr(RECOVERY_ACTION,0,2),
+    'resolution':ref('RecoveryResolution')}
+RECOVERY_REQUIRED = [name for name in RECOVERY_SUMMARY if name != 'resolution']  # Present once the original has been investigated.
+add('RecoverySummary',RECOVERY_SUMMARY,RECOVERY_REQUIRED)
+add('RecoveryCase',{**RECOVERY_SUMMARY,'timeline':{'type':'array','items':ref('RecoveryTimelineEntry')}},[*RECOVERY_REQUIRED,'timeline'])
 add('RecoveryInboxPage',{'items':arr(ref('RecoverySummary'),0,200),'next_after':nullable(string(maxlen=70)),
     'counts':obj({state:{'type':'integer','minimum':0} for state in ('waiting','unknown','failed','succeeded','closed')})})
 add('RecoveryAction',{'action':RECOVERY_STEP,'reason':nullable(RECOVERY_REASON),'plan':nullable(RECOVERY_PLAN),

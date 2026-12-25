@@ -8,8 +8,8 @@ import pytest
 from database.tools.verify_database import GOVERNANCE_SCHEMA_SQL, ROOT, numbered_migrations
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
 from test_ux5_governance_persistence import (
-    OTHER, Cases, auth, cluster, engine, evidence, local_state, offline_sql, persistent,
-    post, official_config, storage,
+    OTHER, Cases, auth, cluster, engine, evidence, local_state, official_config, offline_sql, persistent,
+    post, storage,
 )
 
 BASE = [path for path in numbered_migrations() if path.name[:4] < "0010"]

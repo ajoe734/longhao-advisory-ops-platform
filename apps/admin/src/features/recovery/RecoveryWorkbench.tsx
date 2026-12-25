@@ -1,20 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { PrivacyRequestsWorkbench } from "./PrivacyRequestsWorkbench";
+import { RecoveryDrillWorkbench } from "./RecoveryDrillWorkbench";
+import { Resolution } from "./Resolution";
 import { SecurityIncidentWorkbench } from "./SecurityIncidentWorkbench";
 import { VendorGovernanceWorkbench } from "./VendorGovernanceWorkbench";
 import { kinds, states } from "./api";
 import type { CaseDetail, Kind, Reason, RecoveryProblem, State, Summary, Versioned } from "./api";
 import {
-  accessLost, canCheckReceipt, describe, duration, errorText, kindLabel, nextRole, reasons, roleLabel,
-  rowId, sessionFor, sourceLink, stateLabel, time, useRecoveryData, type Attempt, type RecoverySession,
+  accessLost, canCheckReceipt, describe, duration, errorText, kindLabel, nextRole, planLabel, reasons, roleLabel,
+  rootCauses, rowId, sessionFor, sourceLink, stateLabel, time, useRecoveryData, type Attempt, type RecoverySession,
 } from "./view";
 import "./styles.css";
 
 const countStates = ["waiting", "unknown", "failed", "succeeded"] as const;
 const missing = "未取得";
-const modes = { privacy: "個資請求", incident: "資安事件", vendor: "供應商風險與合約" };
+const modes = { vendor: "供應商風險與合約", drill: "備份與復原演練", incident: "資安事件", privacy: "個資請求" };
 type Mode = keyof typeof modes;
+const screens: [string, Mode[]][] = [["S21.2 系統營運", ["vendor", "drill"]], ["S21.3 資安與個資", ["incident", "privacy"]]];
 
 function queuePosition(list: HTMLDivElement) {
   return { left: list.scrollLeft, top: list.scrollTop, x: window.scrollX, y: window.scrollY };
@@ -22,7 +25,7 @@ function queuePosition(list: HTMLDivElement) {
 
 const readRoles: Record<Kind, string[]> = {
   signature: ["analyst_signer", "analyst_reviewer", "compliance_reviewer"],
-  delivery: ["delivery_operator"],
+  delivery: ["delivery_operator", "delivery_supervisor"],
   refund: ["finance_operator", "finance_checker"],
 };
 
@@ -193,6 +196,7 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
   }
   if (mode === "privacy") return <PrivacyRequestsWorkbench fetcher={fetcher} roles={roles} onBack={back} />;
   if (mode === "incident") return <SecurityIncidentWorkbench fetcher={fetcher} onBack={back} />;
+  if (mode === "drill") return <RecoveryDrillWorkbench fetcher={fetcher} onBack={back} />;
   if (mode === "vendor") return <VendorGovernanceWorkbench fetcher={fetcher} onBack={back} />;
   const page = data.kind === "ready" ? data.value : null;
   return <div className="provider-recovery">
@@ -201,9 +205,13 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
       <p>依原筆簽章、投遞及退款追蹤供應商結果與待辦。</p>
       <div role="group" aria-label="切換工作頁"
         style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", marginTop: "var(--space-3)" }}>
-        {(Object.keys(modes) as Mode[]).map(key =>
-          <button type="button" className="worklist-reload" key={key} ref={node => { openers.current[key] = node; }}
-            onClick={() => guard(() => open(key))}>{modes[key]}</button>)}
+        {screens.map(([screen, keys]) => <span key={screen} role="group" aria-label={screen}
+          style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-2)" }}>
+          <small>{screen}</small>
+          {keys.map(key =>
+            <button type="button" className="worklist-reload" key={key} ref={node => { openers.current[key] = node; }}
+              onClick={() => guard(() => open(key))}>{modes[key]}</button>)}
+        </span>)}
       </div>
     </header>
     {page && <dl className="recovery-counts" aria-label="篩選結果統計">
@@ -406,6 +414,8 @@ function Detail({ session, row, queueLoading, onChanged, onClose }: {
         ? <Conflict current={data.value} attempt={attempt} reload={reload}
             confirm={restore => confirm(data.value, attempt, restore)} />
         : <Actions session={session} current={data.value} attempt={attempt} reason={reason} setReason={next => edit(data.value, next)} reload={reload} />}
+      {!attempt && data.value.value.resolution && <Resolution key={data.value.value.version} api={session.api}
+        current={data.value} done={message => { setNotice(message); setRevision(value => value + 1); onChanged(); }} />}
     </>}
   </section>;
 }
@@ -437,12 +447,19 @@ function Facts({ value }: { value: CaseDetail }) {
     {value.timeline.length > 0 && <details>
       <summary>查詢與交接紀錄（{value.timeline.length} 筆）</summary>
       <ol>{value.timeline.map((item) => <li key={item.id}>
-        {time(item.at)} · {roleLabel[item.actor_role]} · {item.observation ? `查原筆：${stateLabel[item.observation]}` : `交接 ${roleLabel[item.assigned_role ?? ""]}`}
+        {time(item.at)} · {roleLabel[item.actor_role]} · {timelineText(item)}
         {item.reason && ` · ${reasons[item.reason]}`}
         <small>處理人 {item.actor_id} · 回執 {item.correlation_id}</small>
       </li>)}</ol>
     </details>}
   </>;
+}
+
+function timelineText(item: CaseDetail["timeline"][number]) {
+  if (item.observation) return `查原筆：${stateLabel[item.observation]}`;
+  if (item.plan) return `提出方案：${planLabel[item.plan]}`;
+  if (item.root_cause) return `驗證結案：${rootCauses[item.root_cause]}`;
+  return item.action === "approve_plan" ? "核定恢復方案" : `交接 ${roleLabel[item.assigned_role ?? ""]}`;
 }
 
 function intent(attempt: Attempt) {

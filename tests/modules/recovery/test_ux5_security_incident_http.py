@@ -146,8 +146,8 @@ def test_workbench_get_projects_current_grants_without_prefetch(http):
     view = http.read()
     actions = ["assess", "contain", "investigation", "lookup", "preserve", "verify"]
     assert view == {
-        "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
-        "deadline": "specified", "repair": "passed", "notification": "unknown", "complete": False,
+        "version": 5, "impact": "known", "contained": True, "containment": "current", "preserved": True,
+        "approval": "approved", "deadline": "specified", "repair": "passed", "notification": "unknown", "complete": False,
         "allowed_actions": actions,
     }
     case.source.grants.clear()
@@ -320,7 +320,7 @@ def test_investigation_not_disclosed_to_viewer_or_notice_reader(http):
     before = case.snapshot()
     general = http.get("checker")
     assert general.status_code == 200
-    assert set(general.json()) == {"version", "impact", "contained", "preserved", "approval",
+    assert set(general.json()) == {"version", "impact", "contained", "containment", "preserved", "approval",
                                   "deadline", "repair", "notification", "complete", "allowed_actions"}
     assert general.json()["allowed_actions"] == ["approve"]
     denied = http.get("checker", "/investigation")

@@ -520,8 +520,8 @@ def test_restricted_information_never_leaves_investigation(case):
         case.core.approved_notice(viewer, case.uid, uuid4())
     projected = case.core.view(viewer, case.uid)
     assert projected == {
-        "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
-        "repair": "unverified", "deadline": "specified", "notification": "delivered", "complete": False,
+        "version": 5, "impact": "known", "contained": True, "containment": "current", "preserved": True,
+        "approval": "approved", "repair": "unverified", "deadline": "specified", "notification": "delivered", "complete": False,
         "allowed_actions": ["notice"],
     }
     package = case.core.approved_notice(viewer, case.uid, notice.operation_id)

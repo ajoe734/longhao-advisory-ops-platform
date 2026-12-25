@@ -15651,7 +15651,7 @@ paths:
         required: false
         schema:
           type: string
-          enum: &id168
+          enum: &id169
           - module_data
           - mock_reconciliation
           default: module_data
@@ -15718,7 +15718,7 @@ paths:
       - in: path
         name: metric_id
         required: true
-        schema: &id160
+        schema: &id161
           type: string
           enum:
           - eligible_match_rate
@@ -15741,13 +15741,13 @@ paths:
       - in: query
         name: group
         required: false
-        schema: &id157
+        schema: &id158
           type: string
           maxLength: 200
       - in: query
         name: offset
         required: false
-        schema: &id159
+        schema: &id160
           type: integer
           minimum: 0
       - in: query
@@ -20233,7 +20233,7 @@ components:
           anyOf:
           - *id014
           - type: 'null'
-        state: &id153
+        state: &id154
           type: string
           enum:
           - draft
@@ -20343,7 +20343,7 @@ components:
         version: *id016
         created_at: *id015
         updated_at: *id015
-        allowed_actions: &id150
+        allowed_actions: &id151
           type: array
           items:
             type: string
@@ -20352,12 +20352,12 @@ components:
           minItems: 0
           maxItems: 40
         report_version_id: *id001
-        review_type: &id151
+        review_type: &id152
           type: string
           enum:
           - professional
           - compliance
-        decision: &id152
+        decision: &id153
           type: string
           enum:
           - approve
@@ -29551,7 +29551,7 @@ components:
       additionalProperties: false
       properties:
         id: *id001
-        action: &id119
+        action: &id120
           type: string
           enum:
           - query_original
@@ -29575,7 +29575,7 @@ components:
           - type: 'null'
         reason:
           anyOf:
-          - &id120
+          - &id121
             type: string
             enum:
             - callback_evidence_required
@@ -29613,78 +29613,6 @@ components:
       - at
       - correlation_id
       - observation
-    RecoverySummary:
-      type: object
-      additionalProperties: false
-      properties:
-        id: *id001
-        kind: *id006
-        related_id: *id001
-        state: *id105
-        domain_state: &id109
-          type: string
-          maxLength: 80
-        version: *id016
-        provider: &id110
-          anyOf:
-          - type: string
-            maxLength: 160
-          - type: 'null'
-        provider_ref: &id111
-          anyOf:
-          - type: string
-            maxLength: 160
-          - type: 'null'
-        lookup_key_sha256: &id112
-          anyOf:
-          - *id014
-          - type: 'null'
-        correlation_id: &id113
-          anyOf:
-          - *id001
-          - type: 'null'
-        started_at: *id015
-        wait_seconds: &id114
-          type: integer
-          minimum: 0
-        last_receipt: &id115
-          anyOf:
-          - $ref: '#/components/schemas/RecoveryReceipt'
-          - type: 'null'
-        last_lookup: &id116
-          anyOf:
-          - $ref: '#/components/schemas/RecoveryLookup'
-          - type: 'null'
-        responsible_role: &id117
-          anyOf:
-          - *id106
-          - type: 'null'
-        allowed_actions: &id118
-          type: array
-          items:
-            type: string
-            enum:
-            - query_original
-            - handoff
-          minItems: 0
-          maxItems: 2
-      required:
-      - id
-      - kind
-      - related_id
-      - state
-      - domain_state
-      - version
-      - provider
-      - provider_ref
-      - lookup_key_sha256
-      - correlation_id
-      - started_at
-      - wait_seconds
-      - last_receipt
-      - last_lookup
-      - responsible_role
-      - allowed_actions
     RecoveryPlan:
       type: object
       additionalProperties: false
@@ -29772,6 +29700,80 @@ components:
       - plan
       - closure
       - allowed_actions
+    RecoverySummary:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        kind: *id006
+        related_id: *id001
+        state: *id105
+        domain_state: &id109
+          type: string
+          maxLength: 80
+        version: *id016
+        provider: &id110
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        provider_ref: &id111
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        lookup_key_sha256: &id112
+          anyOf:
+          - *id014
+          - type: 'null'
+        correlation_id: &id113
+          anyOf:
+          - *id001
+          - type: 'null'
+        started_at: *id015
+        wait_seconds: &id114
+          type: integer
+          minimum: 0
+        last_receipt: &id115
+          anyOf:
+          - $ref: '#/components/schemas/RecoveryReceipt'
+          - type: 'null'
+        last_lookup: &id116
+          anyOf:
+          - $ref: '#/components/schemas/RecoveryLookup'
+          - type: 'null'
+        responsible_role: &id117
+          anyOf:
+          - *id106
+          - type: 'null'
+        allowed_actions: &id118
+          type: array
+          items:
+            type: string
+            enum:
+            - query_original
+            - handoff
+          minItems: 0
+          maxItems: 2
+        resolution: &id119
+          $ref: '#/components/schemas/RecoveryResolution'
+      required:
+      - id
+      - kind
+      - related_id
+      - state
+      - domain_state
+      - version
+      - provider
+      - provider_ref
+      - lookup_key_sha256
+      - correlation_id
+      - started_at
+      - wait_seconds
+      - last_receipt
+      - last_lookup
+      - responsible_role
+      - allowed_actions
     RecoveryCase:
       type: object
       additionalProperties: false
@@ -29792,12 +29794,11 @@ components:
         last_lookup: *id116
         responsible_role: *id117
         allowed_actions: *id118
+        resolution: *id119
         timeline:
           type: array
           items:
             $ref: '#/components/schemas/RecoveryTimelineEntry'
-        resolution:
-          $ref: '#/components/schemas/RecoveryResolution'
       required:
       - id
       - kind
@@ -29816,7 +29817,6 @@ components:
       - responsible_role
       - allowed_actions
       - timeline
-      - resolution
     RecoveryInboxPage:
       type: object
       additionalProperties: false
@@ -29865,10 +29865,10 @@ components:
       type: object
       additionalProperties: false
       properties:
-        action: *id119
+        action: *id120
         reason:
           anyOf:
-          - *id120
+          - *id121
           - type: 'null'
         plan:
           anyOf:
@@ -29884,41 +29884,41 @@ components:
       type: object
       additionalProperties: false
       properties:
-        version: &id121
+        version: &id122
           type: integer
           minimum: 0
-        impact: &id122
+        impact: &id123
           type: string
           enum:
           - unknown
           - known
         contained: *id002
-        containment: &id123
+        containment: &id124
           type: string
           enum:
           - none
           - current
           - earlier_scope
         preserved: *id002
-        approval: &id124
+        approval: &id125
           type: string
           enum:
           - pending
           - stale
           - approved
-        deadline: &id125
+        deadline: &id126
           type: string
           enum:
           - pending_approval
           - specified
           - not_required
-        repair: &id126
+        repair: &id127
           type: string
           enum:
           - unverified
           - passed
           - failed
-        notification: &id127
+        notification: &id128
           type: string
           enum:
           - pending_approval
@@ -29931,7 +29931,7 @@ components:
           - delivered
           - partial
         complete: *id002
-        allowed_actions: &id128
+        allowed_actions: &id129
           type: array
           items:
             type: string
@@ -29963,7 +29963,7 @@ components:
       additionalProperties: false
       properties:
         incident_id: *id001
-        origin: &id129
+        origin: &id130
           type: string
           enum:
           - monitor
@@ -29973,17 +29973,17 @@ components:
           type: string
           maxLength: 80
         detected_at: *id015
-        version: *id121
-        impact: *id122
+        version: *id122
+        impact: *id123
         contained: *id002
-        containment: *id123
+        containment: *id124
         preserved: *id002
-        approval: *id124
-        deadline: *id125
-        repair: *id126
-        notification: *id127
+        approval: *id125
+        deadline: *id126
+        repair: *id127
+        notification: *id128
         complete: *id002
-        allowed_actions: *id128
+        allowed_actions: *id129
       required:
       - incident_id
       - origin
@@ -30010,7 +30010,7 @@ components:
             $ref: '#/components/schemas/SecurityIncidentRow'
           minItems: 0
           maxItems: 1000
-        unreadable: *id121
+        unreadable: *id122
       required:
       - items
       - unreadable
@@ -30037,22 +30037,22 @@ components:
         tenant_id: *id001
         incident_id: *id001
         revision: *id016
-        origin: *id129
+        origin: *id130
         detected_at: *id015
         owner_id: *id001
         severity:
           type: string
           maxLength: 80
         investigation_id: *id001
-        systems: &id130
+        systems: &id131
           type: array
           items:
             type: string
             maxLength: 160
           minItems: 0
           maxItems: 200
-        data_classes: *id130
-        groups: *id130
+        data_classes: *id131
+        groups: *id131
         unresolved:
           type: array
           items:
@@ -30102,7 +30102,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        action: &id131
+        action: &id132
           type: string
           enum:
           - assess
@@ -30150,15 +30150,15 @@ components:
       type: object
       additionalProperties: false
       properties:
-        version: *id121
-        impact: *id122
+        version: *id122
+        impact: *id123
         contained: *id002
-        containment: *id123
+        containment: *id124
         preserved: *id002
-        approval: *id124
-        deadline: *id125
-        repair: *id126
-        notification: *id127
+        approval: *id125
+        deadline: *id126
+        repair: *id127
+        notification: *id128
         complete: *id002
         material:
           $ref: '#/components/schemas/SecurityIncidentMaterial'
@@ -30194,7 +30194,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        action: *id131
+        action: *id132
         digest: *id014
         operation_id: *id001
       required:
@@ -30205,7 +30205,7 @@ components:
       properties:
         incident_id: *id001
         version: *id016
-        action: *id131
+        action: *id132
       required:
       - incident_id
       - version
@@ -30224,7 +30224,7 @@ components:
       additionalProperties: false
       properties:
         request_id: *id001
-        kind: &id134
+        kind: &id135
           type: string
           enum:
           - access
@@ -30237,7 +30237,7 @@ components:
           - legendflow
           - service_case
         received_at: *id015
-        version: *id121
+        version: *id122
         status:
           type: string
           enum:
@@ -30251,7 +30251,7 @@ components:
           - reply_pending
           - returned
           - responded
-        missing: &id133
+        missing: &id134
           type: array
           items:
             type: string
@@ -30263,7 +30263,7 @@ components:
           maxItems: 3
         allowed_actions:
           type: array
-          items: &id135
+          items: &id136
             type: string
             enum:
             - receive
@@ -30294,7 +30294,7 @@ components:
             $ref: '#/components/schemas/PrivacyRequestRow'
           minItems: 0
           maxItems: 1000
-        unreadable: *id121
+        unreadable: *id122
       required:
       - items
       - unreadable
@@ -30302,7 +30302,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        category: &id132
+        category: &id133
           type: string
           enum:
           - contact
@@ -30318,7 +30318,7 @@ components:
           - service
           - marketing
           - evidence
-        action: &id137
+        action: &id138
           type: string
           enum:
           - retain
@@ -30326,7 +30326,7 @@ components:
           - append_version
           - stop_use
           - deletion_preview
-        reason: &id138
+        reason: &id139
           type: string
           enum:
           - limited
@@ -30408,7 +30408,7 @@ components:
           - returned
         category:
           anyOf:
-          - *id132
+          - *id133
           - type: 'null'
         version_id:
           anyOf:
@@ -30439,7 +30439,7 @@ components:
       properties:
         request_id: *id001
         version: *id016
-        status: &id136
+        status: &id137
           type: string
           enum:
           - needs_supplement
@@ -30451,16 +30451,16 @@ components:
           - reply_pending
           - returned
           - responded
-        missing: *id133
+        missing: *id134
         received_at: *id015
-        kind: *id134
+        kind: *id135
         target:
           anyOf:
           - $ref: '#/components/schemas/GovernanceTarget'
           - type: 'null'
         allowed_actions:
           type: array
-          items: *id135
+          items: *id136
           minItems: 0
           maxItems: 7
         evidence:
@@ -30527,9 +30527,9 @@ components:
       type: object
       additionalProperties: false
       properties:
-        status: *id136
+        status: *id137
         received_at: *id015
-        missing: *id133
+        missing: *id134
         customer_result:
           anyOf:
           - type: object
@@ -30546,9 +30546,9 @@ components:
                   type: object
                   additionalProperties: false
                   properties:
-                    category: *id132
-                    action: *id137
-                    reason: *id138
+                    category: *id133
+                    action: *id138
+                    reason: *id139
                   required:
                   - category
                   - action
@@ -30568,7 +30568,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        action: *id135
+        action: *id136
         revision: *id016
         digest: *id014
         operation_id: *id001
@@ -30580,8 +30580,8 @@ components:
       properties:
         request_id: *id001
         version: *id016
-        action: *id135
-        status: *id136
+        action: *id136
+        status: *id137
       required:
       - request_id
       - version
@@ -30600,8 +30600,8 @@ components:
         purpose:
           type: string
           maxLength: 500
-        data_classes: *id130
-        access_scope: *id130
+        data_classes: *id131
+        access_scope: *id131
         cost:
           type: string
           maxLength: 40
@@ -30686,7 +30686,7 @@ components:
           anyOf:
           - $ref: '#/components/schemas/VendorAssessment'
           - type: 'null'
-        missing: &id139
+        missing: &id140
           type: array
           items:
             type: string
@@ -30769,8 +30769,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        version: *id121
-        status: &id140
+        version: *id122
+        status: &id141
           type: string
           enum:
           - new
@@ -30782,7 +30782,7 @@ components:
           - review_required
         allowed_actions:
           type: array
-          items: &id141
+          items: &id142
             type: string
             enum:
             - submit
@@ -30803,7 +30803,7 @@ components:
           anyOf:
           - $ref: '#/components/schemas/VendorAssessment'
           - type: 'null'
-        missing: *id139
+        missing: *id140
         obligations:
           type: array
           items:
@@ -30870,15 +30870,15 @@ components:
           anyOf:
           - *id015
           - type: 'null'
-        version: *id121
-        status: *id140
+        version: *id122
+        status: *id141
         expired: *id002
         allowed_actions:
           type: array
-          items: *id141
+          items: *id142
           minItems: 0
           maxItems: 5
-        remaining: *id121
+        remaining: *id122
       required:
       - engagement_id
       - vendor_id
@@ -30900,7 +30900,7 @@ components:
             $ref: '#/components/schemas/VendorEngagementRow'
           minItems: 0
           maxItems: 1000
-        unreadable: *id121
+        unreadable: *id122
       required:
       - items
       - unreadable
@@ -30908,7 +30908,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        action: *id141
+        action: *id142
         scope_digest: *id014
         revision: *id016
         digest: *id014
@@ -30920,7 +30920,7 @@ components:
       properties:
         engagement_id: *id001
         version: *id016
-        action: *id141
+        action: *id142
         status:
           type: string
           enum:
@@ -31002,8 +31002,8 @@ components:
       properties:
         started_at: *id015
         finished_at: *id015
-        recovery_ms: *id121
-        loss_window_seconds: *id121
+        recovery_ms: *id122
+        loss_window_seconds: *id122
         batch_sha256: *id014
         checks:
           type: array
@@ -31011,8 +31011,8 @@ components:
             $ref: '#/components/schemas/DrillCheck'
           minItems: 1
           maxItems: 200
-        blocked_actions: *id121
-        external_effects: *id121
+        blocked_actions: *id122
+        external_effects: *id122
         passed: *id002
       required:
       - started_at
@@ -31045,7 +31045,7 @@ components:
             properties:
               actor_id: *id001
               at: *id015
-              reason: &id144
+              reason: &id145
                 type: string
                 enum:
                 - scope_unclear
@@ -31083,7 +31083,7 @@ components:
               actor_id: *id001
               at: *id015
               accepted: *id002
-              target_result: &id142
+              target_result: &id143
                 type: string
                 enum:
                 - target_not_approved
@@ -31096,7 +31096,7 @@ components:
             - accepted
             - target_result
           - type: 'null'
-        target_result: *id142
+        target_result: *id143
       required:
       - attempt
       - point
@@ -31116,7 +31116,7 @@ components:
       properties:
         drill_id: *id001
         version: *id016
-        status: &id145
+        status: &id146
           type: string
           enum:
           - review
@@ -31133,7 +31133,7 @@ components:
           maxItems: 1000
         allowed_actions:
           type: array
-          items: &id143
+          items: &id144
             type: string
             enum:
             - request
@@ -31171,7 +31171,7 @@ components:
           - type: 'null'
         allowed_actions:
           type: array
-          items: *id143
+          items: *id144
           minItems: 0
           maxItems: 1
       required:
@@ -31183,11 +31183,11 @@ components:
       type: object
       additionalProperties: false
       properties:
-        action: *id143
+        action: *id144
         point_id: *id001
         attempt: *id016
         digest: *id014
-        reason: *id144
+        reason: *id145
         accepted: *id002
       required:
       - action
@@ -31197,8 +31197,8 @@ components:
       properties:
         drill_id: *id001
         version: *id016
-        action: *id143
-        status: *id145
+        action: *id144
+        status: *id146
       required:
       - drill_id
       - version
@@ -31232,16 +31232,16 @@ components:
           enum:
           - model
           - member
-        portfolio_ref: &id146
+        portfolio_ref: &id147
           type: string
           pattern: ^[A-Za-z0-9._:-]{1,100}$
-        agent_ref: *id146
-        owner_ref: *id146
+        agent_ref: *id147
+        owner_ref: *id147
         pool_ref:
           anyOf:
-          - *id146
+          - *id147
           - type: 'null'
-        agent_ref_version: *id146
+        agent_ref_version: *id147
       required:
       - kind
       - portfolio_ref
@@ -31252,8 +31252,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        market: *id146
-        instrument_code: *id146
+        market: *id147
+        instrument_code: *id147
       required:
       - market
       - instrument_code
@@ -31431,7 +31431,7 @@ components:
           - type: 'null'
         query_reason:
           anyOf:
-          - *id146
+          - *id147
           - type: 'null'
         authority_sha256:
           anyOf:
@@ -31440,7 +31440,7 @@ components:
         changed_fields:
           anyOf:
           - type: array
-            items: *id146
+            items: *id147
             minItems: 0
             maxItems: 20
           - type: 'null'
@@ -31490,7 +31490,7 @@ components:
           - supplement
           - assign_research
         actor_id: *id001
-        actor_role: &id147
+        actor_role: &id148
           type: string
           enum:
           - pantheon_adapter
@@ -31498,7 +31498,7 @@ components:
           - research_supervisor
         next_role:
           anyOf:
-          - *id147
+          - *id148
           - type: 'null'
         reason:
           anyOf:
@@ -31549,7 +31549,7 @@ components:
           $ref: '#/components/schemas/DecisionPortfolioRef'
         instrument:
           $ref: '#/components/schemas/DecisionInstrument'
-        state: &id149
+        state: &id150
           type: string
           enum:
           - received
@@ -31594,8 +31594,8 @@ components:
       properties:
         member_id: *id001
         customer_id: *id001
-        approved_agent_ref: *id146
-        approved_agent_version: *id146
+        approved_agent_ref: *id147
+        approved_agent_version: *id147
         authorization_id: *id001
         authorization_version: *id016
         profile_id: *id001
@@ -31619,7 +31619,7 @@ components:
       properties:
         event_id: *id001
         payload_sha256: *id014
-        reason_code: &id148
+        reason_code: &id149
           type: string
           enum:
           - DECISION_MEMBER_BINDING_MISSING
@@ -31653,7 +31653,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        reason_code: *id148
+        reason_code: *id149
         event_version:
           anyOf:
           - *id016
@@ -31740,7 +31740,7 @@ components:
             $ref: '#/components/schemas/DecisionActionCode'
           minItems: 0
           maxItems: 8
-        state: *id149
+        state: *id150
         event:
           $ref: '#/components/schemas/DecisionEventInput'
         received_at: *id015
@@ -31973,10 +31973,10 @@ components:
         version: *id016
         created_at: *id015
         updated_at: *id015
-        allowed_actions: *id150
+        allowed_actions: *id151
         report_version_id: *id001
-        review_type: *id151
-        decision: *id152
+        review_type: *id152
+        decision: *id153
         reviewer_id: *id001
         reviewed_at: *id015
         report_content_sha256: *id014
@@ -31984,7 +31984,7 @@ components:
         checklist_result_asset_id: *id001
         disposition:
           anyOf:
-          - &id156
+          - &id157
             type: string
             enum:
             - approve
@@ -32021,7 +32021,7 @@ components:
         id: *id001
         version: *id016
         version_number: *id016
-        state: *id153
+        state: *id154
         created_at: *id015
         author_id: *id001
         change_summary:
@@ -32134,7 +32134,7 @@ components:
         allowed_upload: *id002
         allowed_reviews:
           type: array
-          items: &id155
+          items: &id156
             type: string
             enum:
             - professional
@@ -32171,7 +32171,7 @@ components:
           type: string
           minLength: 1
           maxLength: 65536
-        change_summary: &id154
+        change_summary: &id155
           type: string
           minLength: 1
           maxLength: 200
@@ -32189,7 +32189,7 @@ components:
           - type: 'null'
         title:
           anyOf:
-          - *id154
+          - *id155
           - type: 'null'
       required:
       - filename
@@ -32200,9 +32200,9 @@ components:
       type: object
       additionalProperties: false
       properties:
-        review_type: *id155
-        disposition: *id156
-        note: *id154
+        review_type: *id156
+        disposition: *id157
+        note: *id155
         checklist:
           type: object
           additionalProperties: false
@@ -32302,8 +32302,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        key: *id157
-        state: &id161
+        key: *id158
+        state: &id162
           type: string
           enum:
           - complete
@@ -32311,29 +32311,29 @@ components:
           - unavailable
           - segmented
           - restricted
-        value: &id162
+        value: &id163
           anyOf:
-          - &id158
+          - &id159
             type: string
             maxLength: 120
           - type: 'null'
-        numerator: &id163
-          anyOf:
-          - *id158
-          - type: 'null'
-        denominator: &id164
-          anyOf:
-          - *id158
-          - type: 'null'
-        observations: &id165
+        numerator: &id164
           anyOf:
           - *id159
           - type: 'null'
-        pending: &id166
+        denominator: &id165
           anyOf:
           - *id159
           - type: 'null'
-        gaps: &id167
+        observations: &id166
+          anyOf:
+          - *id160
+          - type: 'null'
+        pending: &id167
+          anyOf:
+          - *id160
+          - type: 'null'
+        gaps: &id168
           type: array
           items:
             type: string
@@ -32353,7 +32353,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        id: *id160
+        id: *id161
         title:
           type: string
           maxLength: 160
@@ -32372,13 +32372,13 @@ components:
           - ratio
           - minutes
           - TWD
-        state: *id161
-        value: *id162
-        numerator: *id163
-        denominator: *id164
-        observations: *id165
-        pending: *id166
-        gaps: *id167
+        state: *id162
+        value: *id163
+        numerator: *id164
+        denominator: *id165
+        observations: *id166
+        pending: *id167
+        gaps: *id168
         source_version:
           anyOf:
           - type: string
@@ -32412,12 +32412,12 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period: &id169
+        period: &id170
           $ref: '#/components/schemas/AnalyticsPeriod'
-        mode: &id170
+        mode: &id171
           type: string
-          enum: *id168
-        metric_version: &id171
+          enum: *id169
+        metric_version: &id172
           type: string
           maxLength: 80
         metrics:
@@ -32470,11 +32470,11 @@ components:
           type: string
           maxLength: 200
         at: *id015
-        numerator: *id158
-        denominator: *id158
+        numerator: *id159
+        denominator: *id159
         group:
           anyOf:
-          - *id157
+          - *id158
           - type: 'null'
         state:
           type: string
@@ -32501,10 +32501,10 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period: *id169
-        mode: *id170
-        metric_version: *id171
-        metric: *id160
+        period: *id170
+        mode: *id171
+        metric_version: *id172
+        metric: *id161
         source_version:
           type: string
           maxLength: 1000
@@ -32521,10 +32521,10 @@ components:
             maxLength: 400
           minItems: 0
           maxItems: 100
-        total: *id159
+        total: *id160
         next_offset:
           anyOf:
-          - *id159
+          - *id160
           - type: 'null'
       required:
       - period
@@ -32540,47 +32540,47 @@ components:
       type: object
       additionalProperties: false
       properties:
-        id: &id172
+        id: &id173
           type: string
           enum:
           - online_model
           - standard_advisory
           - guided_member
-        flows: &id173
+        flows: &id174
           type: object
           additionalProperties: false
           properties:
             receivable:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             collected:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             settled:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             psp_fee:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             prepaid:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             recognized:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             refunded:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             commission_paid:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
           required:
           - receivable
@@ -32591,29 +32591,29 @@ components:
           - recognized
           - refunded
           - commission_paid
-        costs: &id174
+        costs: &id175
           type: object
           additionalProperties: false
           properties:
             shared_research:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             ai:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             data:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             labor:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
             fulfilment:
               anyOf:
-              - *id158
+              - *id159
               - type: 'null'
           required:
           - shared_research
@@ -32623,11 +32623,11 @@ components:
           - fulfilment
         total_cost:
           anyOf:
-          - *id158
+          - *id159
           - type: 'null'
         contribution:
           anyOf:
-          - *id158
+          - *id159
           - type: 'null'
       required:
       - id
@@ -32652,9 +32652,9 @@ components:
           - commission_paid
         chain:
           anyOf:
-          - *id172
+          - *id173
           - type: 'null'
-        amount: *id158
+        amount: *id159
         currency:
           type: string
           maxLength: 3
@@ -32678,7 +32678,7 @@ components:
           - data
           - labor
           - fulfilment
-        source_cost: *id158
+        source_cost: *id159
         currency:
           type: string
           maxLength: 3
@@ -32688,8 +32688,8 @@ components:
             type: object
             additionalProperties: false
             properties:
-              chain: *id172
-              amount: *id158
+              chain: *id173
+              amount: *id159
               weight: *id016
             required:
             - chain
@@ -32709,9 +32709,9 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period: *id169
-        mode: *id170
-        metric_version: *id171
+        period: *id170
+        mode: *id171
+        metric_version: *id172
         currency:
           anyOf:
           - type: string
@@ -32738,21 +32738,21 @@ components:
             maxLength: 400
           minItems: 0
           maxItems: 100
-        consolidated: *id173
+        consolidated: *id174
         chains:
           type: array
           items:
             $ref: '#/components/schemas/AnalyticsChainEconomics'
           minItems: 0
           maxItems: 3
-        cost_totals: *id174
+        cost_totals: *id175
         total_cost:
           anyOf:
-          - *id158
+          - *id159
           - type: 'null'
         contribution:
           anyOf:
-          - *id158
+          - *id159
           - type: 'null'
         entries:
           type: array

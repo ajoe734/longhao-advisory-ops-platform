@@ -6249,13 +6249,7 @@
       "last_lookup": null,
       "responsible_role": null,
       "allowed_actions": [],
-      "timeline": [],
-      "resolution": {
-        "plans": [],
-        "plan": null,
-        "closure": null,
-        "allowed_actions": []
-      }
+      "timeline": []
     }
   },
   "act_on_provider_recovery_case": {
@@ -6281,13 +6275,7 @@
       "last_lookup": null,
       "responsible_role": null,
       "allowed_actions": [],
-      "timeline": [],
-      "resolution": {
-        "plans": [],
-        "plan": null,
-        "closure": null,
-        "allowed_actions": []
-      }
+      "timeline": []
     }
   },
   "list_security_incidents": {

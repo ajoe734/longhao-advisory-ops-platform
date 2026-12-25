@@ -26,6 +26,7 @@ from modules.recovery.postgres_repository import PostgresConfig
 from modules.recovery.sources import CaseGrant
 from test_ux5_governance_composition import (
     CHECKER, CONTRACT, OWNER, REVIEWER, auth, local_state, official_config, post,
+    without_governance_events,
 )
 # scripts/recovery_governance_drill.py still builds its configuration from these names.
 from test_ux5_privacy_requests import catalog as privacy_catalog
@@ -562,10 +563,10 @@ def test_failure_at_each_write_and_commit(cluster, official_config):
         assert counts(db) == (3,) * 4
 
 
-def test_unregistered_events_rollback(cluster):
+def test_unregistered_events_rollback(cluster, tmp_path):
     socket, db = cluster
     cases = Cases()
-    with persistent(PlatformConfig(environment="test"), cases, socket) as client:
+    with persistent(without_governance_events(tmp_path), cases, socket) as client:
         for root, uid, name, _, body in cases.cases:
             response = post(client, f"{root}/{uid}", auth(name), body)
             assert response.status_code == 500 and response.json()["code"] == "EVENT_CONTRACT_NOT_REGISTERED"

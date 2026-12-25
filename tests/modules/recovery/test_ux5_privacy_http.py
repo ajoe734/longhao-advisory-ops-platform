@@ -120,7 +120,7 @@ def test_full_flow_through_http_matches_core(http):
     assert http.get("service", "/case").json()["customer_result"] is None
     assert http.lookup(reply, "delivered").json()["status"] == "responded"
     projection = http.get("service", "/case").json()
-    assert set(projection) == {"status", "received_at", "customer_result"}
+    assert set(projection) == {"status", "received_at", "missing", "customer_result"}
     assert projection["customer_result"]["outcome"] == "processed"
     assert http.get("owner").json() == http.s.core.view(http.s.owner, http.uid)
     history = http.s.record().state["history"]
