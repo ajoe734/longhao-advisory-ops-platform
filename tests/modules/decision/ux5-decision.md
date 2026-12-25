@@ -149,6 +149,32 @@ DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項
 - 來源權威、會員歸屬與證據都是合成替身。真實 Pantheon 查詢與撤銷通知尚未接線，正式部署也還沒有排程來源通知工作。
 - 本機依規定不能開瀏覽器，1440 版面案例在本機列為略過，由 hosted CI 以 Chrome 執行。Windows 驗收環境的真實瀏覽器驗收待合併後補跑。
 
+## F1、F2 的重現與修正
+
+審查者 Claude2 於 2026-12-25 裁定重開，兩項都屬驗收條件 2 的缺口。產品程式的修改都在 `a410792fd07da36deddbf368a9a91d968332f370`，其後只更正文件，並把 SCR 的新案例移到檔尾。
+
+候選 SHA、本機與 hosted 的執行結果記在本次 PR 的驗收紀錄，因為寫回本文會改變候選 SHA。
+
+| 項目 | 修改位置 | 舊版（`48759776` 套用新案例） | 修正版應有結果與案例 | 未驗與限制 |
+| --- | --- | --- | --- | --- |
+| F1 首次收件被拒不留紀錄 | `service.py` 的 `CONTENT_REFUSALS`、`_quarantine`、`keep_incomplete`；`http.py` 的 `_absent_fields`；`build_contracts.py` 的 `DECISION_QUARANTINE_REASON`、`DECISION_CORRECTION_FIELD`；`DecisionInbox.tsx`、`view.ts` | 九種內容各新增 0 筆，九例全部失敗。會員來源、他租戶讀取與原因更換三例也失敗。SCR 第 14 例失敗 | 各留一列與一筆稽核，不建案、不推播，同內容再送不增列。以原冪等鍵更正後建一案。V5 `refused_content_is_kept`（九例）、`member_content_refused`、`another_tenant_cannot_read`、`a_receipt_names_what`；SCR 第 14 例；1440 | 無法識別的收件仍不留列，界線見上表 |
+| F2 更正後重送，隔離列不解除 | `service.py` 的 `ingest`：建案時解除同租戶同事件的全部未解除列 | 投資公司、會員歸屬及多列解除三例失敗，PostgreSQL 一例失敗 | 舊列解除，計數歸零，其他事件與其他租戶的列不變。V5 `a_corrected_company_or_member`（兩例）、`one_corrected_event_resolves`；PG `refused_content_is_kept` | 修正前已建案而仍卡住的舊列，要等來源再送一次該事件才會解除。平台目前只有合成資料，沒有另做回填 |
+
+舊版共 16 個 pytest 案例與 1 個 SCR 案例失敗。維持原狀的界線案例（無法識別、簽章無效、摘要不符、來源查詢未知、已建案重送）在舊版與修正版都應通過。
+
+`qa/test_ux_v4_decision.py` 沒有修改。
+
+重現命令：
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+python -m pytest -q qa/test_ux_v4_decision.py qa/test_ux_v5_decision.py tests/modules/decision tests/modules/pantheon_intake
+node --test tests/modules/decision/ux5-*.test.mjs
+npm run build --prefix apps/admin && node --test apps/admin/tests/decision-layout.test.mjs   # 需要 Chrome
+```
+
+合併後須在新的 merge SHA 重跑驗收，S05.1、S05.2 的 Windows 真實瀏覽器驗收也以該 SHA 執行。
+
 ## PR #563 的執行結果
 
 本節是 F1、F2 修正前的紀錄，不能當作目前版本的驗收結果。
