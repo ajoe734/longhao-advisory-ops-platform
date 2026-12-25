@@ -4,6 +4,7 @@ The contract here sells two services. It is signed, assessed, accepted and paid 
 suspension, termination and re-evaluation use the published commands too. Only a lapsed AML clearance is
 stated at its synthetic source, because no command withdraws one.
 """
+from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
@@ -26,7 +27,9 @@ BOTH = [RESEARCH, HIGH_RISK]
 
 
 class TwoServiceSeeder(synthetic_seed.Seeder):
-    """The standard onboarding, with a package, an application and an assessment that cover both services."""
+    """The standard onboarding, with a package and an application for both services."""
+
+    assessed = BOTH  # What the onboarding's own assessment covers.
 
     def call(self, persona, method, path, body=None, **kwargs):
         if method == "POST" and path in {"/contract-packages", "/applications"} or path.endswith("/suitability-assessments"):
@@ -35,7 +38,7 @@ class TwoServiceSeeder(synthetic_seed.Seeder):
                 row, = body["service_selections"]
                 body["service_selections"] = [{**row, "service_code": code} for code in BOTH]
             else:
-                body["service_codes"] = BOTH
+                body["service_codes"] = self.assessed if "decision" in body else BOTH
         return super().call(persona, method, path, body, **kwargs)
 
 
@@ -103,9 +106,14 @@ def pay(desk):
                    "tax_amount": {"amount": "1714.29", "currency": "TWD"}, "tax_code": TAX_CODE,
                    "tax_mapping_version": TAX_MAPPING_VERSION} for row in services],
     }).body["id"]
-    total = {"amount": "72000.00", "currency": "TWD"}
+    receive(desk, {"invoice_id": invoice})
+
+
+def receive(desk, invoice={}):
+    """A confirmed card payment. The member may also pay before there is a contract to invoice."""
+    s, total = desk.seeder, {"amount": "72000.00", "currency": "TWD"}
     intent = s.call("finance-operator", "POST", "/finance/payment-intents", {
-        "application_id": desk.active["application_id"], "invoice_id": invoice, "amount": total,
+        "application_id": desk.active["application_id"], **invoice, "amount": total,
         "method": "card", "return_route": "application_progress"}).body["id"]
     receipt = s.asset(f"payment receipt {intent}", content="synthetic card payment receipt")
     s.call("payment-adapter", "POST", "/webhooks/payments", {
@@ -126,40 +134,122 @@ def desk(onboarding):
 # ---- the conclusion of each service -----------------------------------------
 
 
+class AcceptanceDesk(ServiceDesk):
+    """The same application while the company still has to accept it."""
+
+    url = property(lambda self: f"/applications/{self.active['application_id']}")
+
+    def accept(self):
+        current = self.seeder.http("cms-operator", "GET", self.url)
+        return self.seeder.http("company-acceptor", "POST", self.url + "/company-acceptance", {
+            **self.request, "suitability_assessment_id": self.assessment}, etag=current.etag, expect=(200, 422))
+
+    def assess(self, services, decision="suitable", risk="medium", **options):
+        saved = super().assess(services, decision, risk, **options)
+        self.world.tick()
+        return saved
+
+    def gate(self):
+        """What M02 reads for the whole application."""
+        return self.world.service("M02", "service").suitability.current(self.world.tenant_id, self.active["application_id"]).state
+
+    def records(self):
+        def of(module, *names):
+            return self.world.modules[module].repository.read(lambda state: {name: deepcopy(getattr(state, name)) for name in names})
+        return (of("M02", "contracts", "contract_services", "entitlements", "acceptance_decisions", "company_acceptances", "jobs"),
+                of("M14", "invoices", "payments", "refund_intents"))
+
+    def refuse(self):
+        before = self.records()
+        response = self.accept()
+        assert (response.status, response.body.get("code")) == (422, "gate_not_satisfied"), response.body
+        assert self.records() == before
+        return response.body
+
+
+def accept_after(onboarding, monkeypatch, steps, assessed=BOTH):
+    """Stop the onboarding at the company decision, run ``steps``, and finish with an accepted contract."""
+    seeder, authority, configuration = onboarding
+    seeder.http, reached = seeder.call, []
+
+    def decide(persona, method, path, body=None, **kwargs):
+        if not path.endswith("/company-acceptance"):
+            return seeder.http(persona, method, path, body, **kwargs)
+        monkeypatch.setattr(seeder, "call", seeder.http)
+        application = path.split("/")[2]
+        desk = AcceptanceDesk((seeder, authority, configuration, {
+            "customer_id": seeder.http("cms-operator", "GET", f"/applications/{application}").body["customer_id"],
+            "application_id": application, "kyc_submission_id": body["kyc_submission_id"],
+            "suitability_assessment_id": body["suitability_assessment_id"]}))
+        desk.request = body
+        steps(desk)
+        reached.append(application)
+        return desk.accept()
+
+    monkeypatch.setattr(seeder, "assessed", assessed, raising=False)
+    monkeypatch.setattr(seeder, "call", decide)
+    accepted = onboard(onboarding)
+    assert reached and accepted.active["contract_id"]
+    assert set(accepted.states()) == set(BOTH)
+
+
 def test_r2_company_acceptance_still_refuses_after_only_the_other_service_is_reassessed(onboarding, monkeypatch):
     """The later assessment says nothing about the denied service, so the denial stands."""
-    seeder, authority, configuration = onboarding
-    call, refused = seeder.call, []
-
-    def before_acceptance(persona, method, path, body=None, **kwargs):
-        if not path.endswith("/company-acceptance"):
-            return call(persona, method, path, body, **kwargs)
-        monkeypatch.setattr(seeder, "call", call)
-        application = path.split("/")[2]
-        customer = call("cms-operator", "GET", f"/applications/{application}").body["customer_id"]
-        desk = ServiceDesk((seeder, authority, configuration, {
-            "customer_id": customer, "application_id": application, "kyc_submission_id": body["kyc_submission_id"],
-            "suitability_assessment_id": body["suitability_assessment_id"]}))
-
-        def accept():
-            current = call("cms-operator", "GET", f"/applications/{application}")
-            return call(persona, method, path, {**body, "suitability_assessment_id": desk.assessment},
-                        etag=current.etag, expect=(200, 422))
-
+    def steps(desk):
         for services, decision in ((BOTH, "not_suitable"), ([RESEARCH], "suitable")):
             desk.assess(services, decision, "low")
-            seeder.world.tick()
-            response = accept()
-            refused.append((response.status, response.body.get("code")))
-            assert refused[-1] == (422, "gate_not_satisfied"), (services, response.body)
+            desk.refuse()
+            assert desk.gate() == "not_suitable"
         # Only an assessment of the denied service itself lifts the denial.
         desk.assess([HIGH_RISK])
-        seeder.world.tick()
-        return accept()
 
-    monkeypatch.setattr(seeder, "call", before_acceptance)
-    accepted = onboard(onboarding)
-    assert len(refused) == 2 and accepted.active["contract_id"]
+    accept_after(onboarding, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("first, missing", [(RESEARCH, HIGH_RISK), (HIGH_RISK, RESEARCH)])
+def test_company_acceptance_refuses_until_every_service_has_been_assessed(onboarding, monkeypatch, first, missing):
+    """One suitable service says nothing about the other. That is not a denial, and assessing it is enough."""
+    def steps(desk):
+        receive(desk)
+        assert [row.status for row in desk.records()[1]["payments"].values()] == ["paid"]
+        desk.refuse()
+        assert desk.gate() == "pending"
+        desk.assess([missing])
+        assert desk.gate() == "suitable"
+
+    accept_after(onboarding, monkeypatch, steps, assessed=[first])
+
+
+def test_a_denial_and_a_missing_assessment_are_told_apart(onboarding, monkeypatch):
+    def steps(desk):
+        desk.assess([HIGH_RISK], "not_suitable", "low")
+        desk.refuse()
+        assert desk.gate() == "not_suitable"
+        desk.assess([HIGH_RISK])
+        desk.refuse()
+        assert desk.gate() == "pending"  # RESEARCH_ACCESS has still never been assessed.
+        desk.assess([RESEARCH])
+
+    accept_after(onboarding, monkeypatch, steps, assessed=["another_service"])
+
+
+def test_a_joint_assessment_that_denies_one_service_has_assessed_the_other(onboarding, monkeypatch):
+    def steps(desk):
+        desk.assess(BOTH, "not_suitable", "low")
+        desk.refuse()
+        desk.assess([HIGH_RISK])
+
+    accept_after(onboarding, monkeypatch, steps, assessed=["another_service"])
+
+
+@product_gap("U1", "承接被拒時沒有指出缺評估的服務，須改 M02")
+def test_u1_the_refusal_names_the_service_that_was_never_assessed(onboarding, monkeypatch):
+    def steps(desk):
+        refusal = str(desk.refuse())
+        required(HIGH_RISK in refusal and RESEARCH not in refusal, refusal)
+        desk.assess([HIGH_RISK])
+
+    accept_after(onboarding, monkeypatch, steps, assessed=[RESEARCH])
 
 
 @product_gap("Q1", "同一契約只否決一項服務，另一項也被停")

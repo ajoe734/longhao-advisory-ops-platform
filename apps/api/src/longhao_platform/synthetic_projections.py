@@ -193,11 +193,12 @@ def project_kyc_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     ))
 
 
-def _suitability_by_service(world: SyntheticWorld, application: Any) -> dict[str, Any]:
-    """The latest assessment that decides each service this application sells.
+def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[dict[str, Any], set[str]]:
+    """The latest assessment that decides each service this application sells, and the services never assessed.
 
     An assessment of other services decides nothing here. Nor does a combined denial that the rule ties to
-    other services. A denial it cannot tie to a service covers every service it assessed.
+    other services, though it did assess these. A denial it cannot tie to a service covers every service it
+    assessed.
     """
     sold = {row["service_code"].strip().lower() for row in application.service_selections}
     assessments = _read(world, "M03", lambda state: sorted(
@@ -205,15 +206,19 @@ def _suitability_by_service(world: SyntheticWorld, application: Any) -> dict[str
          if tenant == world.tenant_id and row.application_id == application.id),
         key=lambda row: row.version,
     ))
-    decided = {}
+    decided, unassessed = {}, set(sold)
     for row in assessments:
         covered = row.service_codes if row.denied_services is None else row.denied_services
         decided.update(dict.fromkeys(sold & {code.strip().lower() for code in covered}, row))
-    return decided
+        unassessed -= {code.strip().lower() for code in row.service_codes}
+    return decided, unassessed
 
 
 def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
-    """M02 holds one state per application, so a denial stands until that same service is assessed again."""
+    """M02 holds one state per application, so a denial stands until that same service is assessed again.
+
+    Without a denial, a service nobody has assessed leaves the application ``pending``, never ``not_suitable``.
+    """
     payload = envelope["payload"]
     gates = world.service("M02", "gates")
     if gates is None:
@@ -223,11 +228,13 @@ def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) ->
     assessment_id, state = payload["assessment_id"], payload["state"]
     application = _m01_application(world, payload["application_id"])
     if application is not None and application.service_selections:
-        decided = _suitability_by_service(world, application).values()
+        decided, unassessed = _suitability_by_service(world, application)
         if not decided:
             return
-        current = max(decided, key=lambda row: (row.status == "not_suitable", row.version))
+        current = max(decided.values(), key=lambda row: (row.status == "not_suitable", row.version))
         assessment_id, state = current.id, current.status
+        if unassessed and state != "not_suitable":
+            state = "pending"
     gates.set_suitability(world.tenant_id, payload["application_id"], SuitabilityStatus(
         assessment_id=assessment_id,
         state=state,
