@@ -101,6 +101,7 @@ from control_plane.infra.agent_directory import (
 )
 from control_plane.infra.host_probes import (
     observe_worker_process_activity,
+    read_cgroup_memory_working_set_bytes,
     worker_process_tree_cpu_ticks,
     worker_unit_cpu_usage,
     _current_cgroup_path,
@@ -489,7 +490,11 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
                         "memory_max_bytes": _read_cgroup_number(child, "memory.max"),
                     }
                 role = str((worker or {}).get("role") or ((worker or {}).get("metadata") or {}).get("control_role") or "")
-                (control_units if role == "chair" else worker_units)[child.name] = usage
+                if role == "chair":
+                    control_units[child.name] = usage
+                else:
+                    working_set = read_cgroup_memory_working_set_bytes(child, current_bytes=usage)
+                    worker_units[child.name] = usage if working_set is None else working_set
         except OSError:
             pass
 
@@ -497,7 +502,7 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
         "last_check_at": utc_now(),
         "cgroup_path": str(cgroup) if cgroup else None,
         "memory_current_bytes": _read_cgroup_number(cgroup, "memory.current"),
-        "worker_memory_current_bytes": sum(worker_units.values()),
+        "worker_memory_working_set_bytes": sum(worker_units.values()),
         "control_memory_current_bytes": sum(control_units.values()),
         "worker_unit_count": len(worker_units),
         "control_unit_count": len(control_units),
@@ -505,7 +510,8 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
         "memory_max_bytes": _read_cgroup_number(cgroup, "memory.max"),
         "memory_pressure_some_avg10": _read_memory_pressure_avg10(cgroup),
     }
-    changed = any(record.get(key) != value for key, value in snapshot.items())
+    changed = record != snapshot
+    record.clear()
     record.update(snapshot)
     return changed
 
