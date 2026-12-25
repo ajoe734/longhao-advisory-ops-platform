@@ -638,3 +638,82 @@ def test_timeout_never_rewrites_a_check_that_was_already_answered(either, decisi
     assert _clearances(either) == before
     assert _check(either, answered) == (("possible_match", False), ("dead_letter", "screening_provider_timeout"))
     assert either.audits(answered) == []
+
+
+def test_restriction_review_filing_and_closing_survive_restart(pg, monkeypatch):
+    """UX5-AML: every step reads what the previous connection stored. No table was added for it."""
+    from workers.tasks.aml_cft import tasks
+
+    def act(case, action, **fields):
+        version = pg.service().get_aml_case(OFFICER, case).data["version"]
+        return pg.service().add_aml_case_action(OFFICER, case, dict(
+            action=action, reason_code=action, restricted_note_asset_id=NOTE, **fields),
+            expected_version=version, idempotency_key=str(uuid4())).data
+
+    def decide(case, decision, **fields):
+        version = pg.service().get_aml_case(REVIEWER, case).data["version"]
+        return pg.service().decide_aml_case(REVIEWER, case, dict(
+            decision=decision, risk_level="high", reason_code=decision, restricted_evidence_ids=[NOTE], **fields),
+            expected_version=version, idempotency_key=str(uuid4())).data
+
+    either = SimpleNamespace(service=pg.service, provider=FakeScreeningProvider())
+    failed = _start(either)
+    _dispatch(either, "timeout")
+    row, = pg.service().list_aml_screenings(OFFICER).data["items"]
+    assert (row["id"], row["state"], row["dispatch_state"]) == (failed, "error", "dead_letter")
+    assert (row["kyc_submission_id"], row["restricted_identity_asset_id"], row["scope"]) == (KYC, HIT, ["sanctions"])
+
+    hit = _start(either)
+    _dispatch(either)
+    _report(either, hit, "possible_match")
+    assert pg.service().list_aml_screenings(OFFICER).data["items"] == []
+    original, = [item["id"] for item in pg.service().list_aml_cases(OFFICER, view="new_match").data["items"]]
+    act(original, "request_edd", requested_items=["source_of_funds"])
+    act(original, "escalate", recommendation="restrict", restriction_scope=["payment_refund"])
+    decide(original, "deny", restriction_scope=["payment_refund"], release_conditions=["合成解除條件"])
+    denied, stored = pg.service().get_aml_case(OFFICER, original).data, _clearances(either)
+    assert denied["neutral_status"] == {
+        **{key: denied["neutral_status"][key] for key in ("version", "decided_at", "expires_at")},
+        "decision": "denied", "delivery": "pending"}
+
+    review = act(original, "open_related_review")["id"]
+    act(review, "request_information", requested_items=["source_of_funds"])
+    assert _clearances(either) == stored
+    detail = pg.service().get_aml_case(REVIEWER, review).data
+    assert (detail["triggers"], detail["original_decision"]["case_id"]) == (["related_review"], original)
+    assert detail["original_decision"]["restriction_scope"] == ["payment_refund"]
+    assert detail["original_decision"]["release_conditions"] == ["合成解除條件"]
+    assert detail["actions"][0]["related_case_id"] == original
+    assert detail["allowed_actions"] == ["decide_aml_case"]
+    assert pg.service().get_aml_case(OFFICER, original).data == denied
+    assert pg.db.execute("""SELECT count(*), max(sequence_no) FROM core.outbox
+                            WHERE event_type='application.information_requested'""").fetchone()[0] == 2
+
+    version = detail["version"]
+    draft = _command(pg.service(), review, dict(DRAFT, restricted_evidence_ids=[NOTE]), version, "draft-review").data
+    listed, = pg.service().list_aml_filings(OFFICER, view="awaiting_decision").data["items"]
+    assert (listed["case_id"], listed["revision"], listed["state"]) == (review, 1, "draft")
+    ready = _command(pg.service(), review, dict(action="approve", revision=1, reason=REASON,
+                     document_sha256=draft["document_sha256"]), version + 1, "approve-review", REVIEWER).data
+    decide(review, "approve")
+    due = utc_now() + timedelta(days=30)
+    with pytest.raises(ConflictError, match="receipt"):
+        act(review, "close_case", due_at=due.isoformat())
+    assert ready["state"] == pg.service().list_aml_filings(OFFICER).data["items"][0]["state"] == "approved"
+
+    # The other decided case never had a filing, so it can be closed.
+    assert act(original, "close_case", due_at=due.isoformat())["state"] == "closed"
+    clear = _start(either)
+    _dispatch(either)
+    _report(either, clear, "clear")
+    assert _clearances(either)[0][-1].decision == "approved"
+
+    worker = tasks.ReviewDueWorker(pg.service().repository)
+    assert worker.run_once(tenant_id=T) == 0
+    monkeypatch.setattr(tasks, "utc_now", lambda: due + timedelta(hours=1))
+    assert [worker.run_once(tenant_id=T) for _ in range(2)] == [1, 0]
+    scheduled = pg.db.execute("""SELECT case_id FROM aml.case_action WHERE action_code='open_related_review'
+                                 AND actor_id=%s""", (SYSTEM_ACTOR_ID,)).fetchone()[0]
+    opened = pg.service().get_aml_case(REVIEWER, str(scheduled)).data
+    assert opened["original_decision"]["case_id"] == original and opened["actions"][0]["reason_code"] == "scheduled_review"
+    assert _clearances(either)[0][-1].decision == "approved"
