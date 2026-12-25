@@ -64,8 +64,8 @@ from .domain import (
     wire_date,
     wire_time,
 )
-from .ports import EvidenceAssetPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
-from .repository import ContractSnapshot, InMemoryRepository, StoreState
+from .ports import EvidenceAssetPort, ExportFilePort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
+from .repository import ContractSnapshot, Repository, StoreState
 from .traceability import (
     journal_view, payment_trace, prepaid_after_refund_hold, refunded_on_payment, settlement_source, validate_refund_allocations,
 )
@@ -130,18 +130,19 @@ class FinanceControlService:
 
     def __init__(
         self,
-        repository: InMemoryRepository,
+        repository: Repository,
         refund_provider: RefundProviderPort,
         settlement_statements: SettlementStatementPort,
         evidence: EvidenceAssetPort,
         tax_mappings: TaxMappingPort,
         *,
+        export_files: ExportFilePort | None = None,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
         if environment == "production" and any(
             getattr(adapter, "is_fake", False)
-            for adapter in (repository, refund_provider, settlement_statements, evidence, tax_mappings)
+            for adapter in (repository, refund_provider, settlement_statements, evidence, tax_mappings, export_files)
         ):
             raise RuntimeError("fake M14 adapters are forbidden in production")
         self.repository = repository
@@ -149,6 +150,7 @@ class FinanceControlService:
         self.settlement_statements = settlement_statements
         self.evidence = evidence
         self.tax_mappings = tax_mappings
+        self.export_files = export_files
         self._clock = clock
 
     # ======================================================================
@@ -245,6 +247,12 @@ class FinanceControlService:
             state.invoices[(context.tenant_id, invoice_id)] = invoice
             state.invoice_number_index[(context.tenant_id, invoice_number)] = invoice_id
             for line in lines:
+                # The same service and start date can be billed again, e.g. by an adjustment invoice.
+                earlier = [
+                    row.schedule_version for (tenant, _), row in state.service_schedules.items()
+                    if tenant == context.tenant_id and row.contract_service_id == line.contract_service_id
+                    and row.period_start == line.service_period_start
+                ]
                 schedule_id = new_id()
                 state.service_schedules[(context.tenant_id, schedule_id)] = ServiceSchedule(
                     id=schedule_id,
@@ -252,7 +260,7 @@ class FinanceControlService:
                     contract_service_id=line.contract_service_id,
                     invoice_id=invoice_id,
                     invoice_line_id=line.id,
-                    schedule_version=1,
+                    schedule_version=1 + max(earlier, default=0),
                     period_start=line.service_period_start,
                     period_end=line.service_period_end,
                     untaxed_amount=line.untaxed_amount,
@@ -279,6 +287,7 @@ class FinanceControlService:
             raise ValidationError("return_route is not supported", field_name="return_route")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
+        applicant = None if invoice_id else self.repository.for_tenant(context.tenant_id).application_customer(application_id)
 
         def mutate(state: StoreState) -> _Outcome:
             customer_id: str
@@ -292,7 +301,7 @@ class FinanceControlService:
                     raise ConflictError("invoice is not payable", code="invoice_not_payable")
                 customer_id = invoice.customer_id
             else:
-                customer_id = self._placeholder_customer_id(context.tenant_id, application_id)
+                customer_id = applicant or self._placeholder_customer_id(context.tenant_id, application_id)
             payment_id = new_id()
             provider_ref = new_id()
             payment = Payment(
@@ -638,7 +647,7 @@ class FinanceControlService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def get_payment_trace(self, context: ActorContext, payment_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
@@ -650,7 +659,7 @@ class FinanceControlService:
             self._audit(state, context, "get_payment_trace", "payment", payment_id, correlation_id, "success", "customer_confidential")
             return ServiceResponse(value)
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def get_reconciliation_source(self, context: ActorContext, item_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
@@ -665,7 +674,7 @@ class FinanceControlService:
                                     "statement_line": item.source_line, "original_payment": trace,
                                     "resolution_evidence_asset_id": item.resolution_evidence_asset_id}, etag=self._etag(item.version))
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def resolve_reconciliation_item(self, context: ActorContext, item_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         item_id = require_uuid(item_id, "item_id")
@@ -917,7 +926,7 @@ class FinanceControlService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def get_revenue_run(self, context: ActorContext, run_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         run_id = require_uuid(run_id, "run_id")
@@ -929,7 +938,7 @@ class FinanceControlService:
             self._audit(state, context, "get_revenue_run", "revenue_run", run.id, correlation_id, "success", "internal")
             return ServiceResponse(run.to_api(self._revenue_run_actions(run, context)), etag=self._etag(run.version))
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def approve_revenue_run(self, context: ActorContext, run_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         run_id = require_uuid(run_id, "run_id")
@@ -1132,7 +1141,7 @@ class FinanceControlService:
             return ServiceResponse(result)
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.for_tenant(context.tenant_id).atomic(query)
         except DomainError as exc:
             self._audit_failure(context, "get_refund_intent", correlation_id, exc.code)
             raise
@@ -1346,7 +1355,7 @@ class FinanceControlService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def get_refund(self, context: ActorContext, refund_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         refund_id = require_uuid(refund_id, "refund_id")
@@ -1358,7 +1367,7 @@ class FinanceControlService:
             self._audit(state, context, "get_refund", "refund", refund.id, correlation_id, "success", "customer_confidential")
             return ServiceResponse(refund.to_api(self._refund_actions(refund, context)), etag=self._etag(refund.version))
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def get_refund_impact(self, context: ActorContext, refund_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
@@ -1382,7 +1391,7 @@ class FinanceControlService:
                 "journal": journal_view(journal) if journal else None,
             }, etag=self._etag(refund.version))
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def approve_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         refund_id = require_uuid(refund_id, "refund_id")
@@ -1442,7 +1451,7 @@ class FinanceControlService:
                 raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
             return receipt
 
-        replay = self.repository.atomic(load_replay)
+        replay = self.repository.for_tenant(context.tenant_id).atomic(load_replay)
         if replay is not None:
             if replay.error:
                 raise replay.error
@@ -1475,7 +1484,7 @@ class FinanceControlService:
             return refund
 
         try:
-            prepared = self.repository.atomic(prepare)
+            prepared = self.repository.for_tenant(context.tenant_id).atomic(prepare)
         except DomainError as exc:
             self._audit_failure(context, "execute_refund", correlation_id, exc.code)
             raise
@@ -1521,7 +1530,7 @@ class FinanceControlService:
             )
             return outcome
 
-        outcome = self.repository.atomic(finalize)
+        outcome = self.repository.for_tenant(context.tenant_id).atomic(finalize)
         etag = self._etag(outcome.aggregate_version) if outcome.aggregate_version else None
         return ServiceResponse(outcome.value, outcome.status, etag, False)
 
@@ -1661,7 +1670,7 @@ class FinanceControlService:
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
-        def mutate(state: StoreState) -> _Outcome:
+        def select(state: StoreState) -> tuple[list[Journal], str, AccountingExport | None]:
             journals: list[Journal] = []
             for journal_id in journal_ids:
                 journal = state.journals.get((context.tenant_id, journal_id))
@@ -1682,9 +1691,16 @@ class FinanceControlService:
                 raise ValidationError("all exported journals must share one currency", field_name="journal_ids")
             manifest = canonical_hash({"journals": [{"id": j.id, "lines": [(l.account_code, str(l.debit), str(l.credit)) for l in j.lines]} for j in sorted(journals, key=lambda j: j.id)]})
             existing_id = state.export_hash_index.get((context.tenant_id, _EXPORT_DESTINATION, manifest))
-            if existing_id:
-                export = state.accounting_exports[(context.tenant_id, existing_id)]
+            return journals, manifest, state.accounting_exports[(context.tenant_id, existing_id)] if existing_id else None
+
+        export_asset_id = self._store_export_file(context, idempotency_key, body["export_format"], select)
+
+        def mutate(state: StoreState) -> _Outcome:
+            journals, manifest, export = select(state)
+            if export is not None:
                 return _Outcome(export.to_api(self._export_actions(export, context)), 202, "accounting_export", export.id, export.version)
+            if export_asset_id is None:
+                raise DependencyUnavailableError("the accounting file is not stored yet", code="export_file_unavailable")
 
             export_id = new_id()
             export = AccountingExport(
@@ -1698,11 +1714,11 @@ class FinanceControlService:
                 tax_mapping_version=str(body["tax_mapping_version"])[:80],
                 export_format=body["export_format"],
                 prepared_by=context.actor_id,
-                currency=currency,
+                currency=journals[0].currency,
                 debit_total=sum((j.debit_total for j in journals), Decimal("0")),
                 credit_total=sum((j.credit_total for j in journals), Decimal("0")),
                 entry_count=sum(len(j.lines) for j in journals),
-                export_asset_id=new_id(),
+                export_asset_id=export_asset_id,
                 export_sha256=manifest,
                 created_at=now,
                 updated_at=now,
@@ -1714,6 +1730,28 @@ class FinanceControlService:
             return _Outcome(export.to_api(self._export_actions(export, context)), 202, "accounting_export", export_id, export.version)
 
         return self._run_command(context, "create_accounting_export", idempotency_key, body, correlation_id, mutate)
+
+    def _store_export_file(self, context: ActorContext, key: str, export_format: str,
+                           select: Callable[[StoreState], tuple[list[Journal], str, AccountingExport | None]]) -> str | None:
+        """Write the file before the command, because no transaction may wait for storage.
+
+        Posted journals never change, so the file still matches when the command selects them
+        again. None means there is nothing to write or the command will refuse the request.
+        """
+        if self.export_files is None:
+            return new_id() if self.repository.is_fake else None
+
+        def pending(state: StoreState) -> tuple[str, list[dict[str, Any]]] | None:
+            if (context.tenant_id, context.actor_id, "create_accounting_export", key) in state.idempotency:
+                return None
+            try:
+                journals, manifest, existing = select(state)
+            except DomainError:
+                return None  # The command repeats this check and records the refusal.
+            return None if existing else (manifest, [{**journal_view(row), "currency": row.currency} for row in journals])
+
+        found = self.repository.for_tenant(context.tenant_id).read(pending)
+        return self.export_files.store(context.tenant_id, found[0], export_format, found[1]) if found else None
 
     def list_accounting_exports(
         self,
@@ -1755,7 +1793,7 @@ class FinanceControlService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def list_period_closes(
         self,
@@ -1834,7 +1872,7 @@ class FinanceControlService:
                 }
             )
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def get_accounting_export(self, context: ActorContext, export_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         export_id = require_uuid(export_id, "export_id")
@@ -1846,7 +1884,7 @@ class FinanceControlService:
             self._audit(state, context, "get_accounting_export", "accounting_export", export.id, correlation_id, "success", "internal")
             return ServiceResponse(export.to_api(self._export_actions(export, context)), etag=self._etag(export.version))
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def acknowledge_accounting_export(self, context: ActorContext, export_id: str, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         export_id = require_uuid(export_id, "export_id")
@@ -1930,7 +1968,7 @@ class FinanceControlService:
             self._audit(state, context, "list_audit_events", "audit_event", None, correlation_id, "success", "internal")
             return ServiceResponse({"items": items, "next_cursor": page[-1].id if len(rows) > limit else None, "as_of": wire_time(snapshot_at), "total_estimate": len(rows)})
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def create_evidence_export(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {INTERNAL_AUDITOR})
@@ -1994,7 +2032,7 @@ class FinanceControlService:
             return ServiceResponse(export.to_api([]), etag=self._etag(export.version))
 
         try:
-            return self.repository.atomic(query)
+            return self.repository.for_tenant(context.tenant_id).atomic(query)
         except ForbiddenError as exc:
             self._audit_failure(context, "get_evidence_export", correlation_id, exc.code)
             raise
@@ -2212,7 +2250,7 @@ class FinanceControlService:
             self._audit(state, context, "purge_eligible", scope, subject_id, correlation_id, "success", "internal")
             return {"action": "eligible_for_delete", "reason_code": "no_active_hold"}
 
-        return self.repository.atomic(query)
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     # ======================================================================
     # Consumer-side event application (idempotent inbox)
@@ -2287,7 +2325,7 @@ class FinanceControlService:
             state.inbox[key] = InboxReceipt(tenant_id, "M14", producer, event_id, expected_type, payload_sha256, aggregate_id, sequence_no, "applied", "applied", now)
             return {"status": "applied", "result_code": "applied"}
 
-        return self.repository.atomic(mutate)
+        return self.repository.for_tenant(tenant_id).atomic(mutate)
 
     @staticmethod
     def _project_company_decided(state: StoreState, tenant_id: str, payload: dict[str, Any], now: datetime) -> None:
@@ -2372,7 +2410,7 @@ class FinanceControlService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            outcome, replayed = self.repository.for_tenant(context.tenant_id).atomic(transaction)
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -2411,7 +2449,8 @@ class FinanceControlService:
             sequence_no=sequence,
             correlation_id=correlation_id,
             causation_id=causation_id,
-            idempotency_key=idempotency_key,
+            # Two people may send the same Idempotency-Key, but event keys are unique per producer.
+            idempotency_key=canonical_hash([idempotency_key, aggregate_id, sequence]),
             classification=classification,
             payload=payload,
             occurred_at=now,
@@ -2666,7 +2705,7 @@ class FinanceControlService:
         def record(state: StoreState) -> None:
             self._audit(state, context, action, "security", None, correlation, "denied", "internal", reason_code)
 
-        self.repository.atomic(record)
+        self.repository.for_tenant(context.tenant_id).atomic(record)
 
     @staticmethod
     def _stored_reconciliation(state: StoreState, tenant_id: str, item_id: str) -> ReconciliationItem:

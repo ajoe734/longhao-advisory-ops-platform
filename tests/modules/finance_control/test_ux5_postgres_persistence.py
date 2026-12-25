@@ -1,0 +1,719 @@
+"""UX5-LEDGER: finance_control keeps its records in PostgreSQL and finds them after a restart.
+
+Every case goes through the production PostgresRepository and FinanceControlService, and the
+host cases through module discovery and HTTP. The disposable cluster and the scenario helpers
+are those of tests/diagnostics/test_ux5_finance_control_persistence.py. A missing PostgreSQL
+toolchain is a failure there, never a skip. Payment, statement, tax, evidence and file adapters
+are synthetic stand-ins for the external systems.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import fields, replace
+from datetime import timedelta
+from decimal import Decimal
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path[:0] = [str(ROOT / "apps/api/src"), str(ROOT)]
+
+from fastapi.testclient import TestClient
+import pytest
+
+from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.types import PlatformError, Principal
+from modules.finance_control.automation import LocalReconciliationAssistant, ReconciliationNarrationService
+from modules.finance_control.domain import (
+    ConflictError, DependencyUnavailableError, Job, NotFoundError, StaleVersionError, ValidationError, canonical_hash,
+)
+from modules.finance_control.plugin import M14Host
+from modules.finance_control.ports import (
+    FakeEvidenceAssets, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings, RefundProviderResult, SettlementLine,
+)
+from modules.finance_control.postgres_repository import PostgresRepository, _bind, _Unit
+from modules.finance_control.repository import InMemoryRepository, StoreState
+from modules.finance_control.service import FinanceControlService
+from tests.diagnostics.test_ux5_finance_control_persistence import (  # noqa: F401 (fixtures)
+    APPLICATION, ADMIN, ASSET, CHECKER, COMPLIANCE, CONTRACT_ID, CUSTOMER, MAKER, NOW, OPERATOR, OTHER, OWNER, PAYER, POLICY,
+    PSP, RETENTION, REVIEWER, SERVICE, TENANT, WORKER, Scenario, actor, cluster, insert, money, pg,
+)
+from workers.tasks.finance_control.tasks import LocalEventBus, OutboxPublisher, TaskRunner
+
+API = "/api/v1"
+SEEDED = ("revenue_recognition", "service_schedule", "revenue_run", "settlement", "payment", "invoice_line", "invoice")
+
+
+# ---- adapters and helpers -----------------------------------------------------------
+
+
+class HostRefunds(FakeRefundProvider):
+    is_fake = False
+
+
+class HostStatements(FakeSettlementStatements):
+    is_fake = False
+
+
+class HostEvidence(FakeEvidenceAssets):
+    is_fake = False
+
+
+class HostTaxes(FakeTaxMappings):
+    is_fake = False
+
+
+class HostFiles:
+    """Registers the file the way a storage adapter would, on its own connection."""
+
+    is_fake = False
+
+    def __init__(self, admin):
+        self.admin, self.stored = admin, []
+
+    def store(self, tenant_id, export_sha256, export_format, journals):
+        uid = str(uuid5(NAMESPACE_URL, f"{tenant_id}:{export_sha256}:{export_format}"))
+        self.stored.append((export_sha256, journals))
+        self.admin("""INSERT INTO core.object_asset (tenant_id, id, storage_key, object_version, sha256, byte_length, media_type,
+                          classification, key_ref, retention_policy_id)
+                      VALUES (%s, %s, %s, '1', %s, 1, 'application/json', 'internal', 'synthetic-not-a-key', %s)
+                      ON CONFLICT DO NOTHING RETURNING id""",
+                   (tenant_id, uid, f"synthetic/{uid}", canonical_hash(journals), RETENTION))
+        return uid
+
+
+def settled(state: StoreState) -> dict:
+    """State without the three values the database owns: its clock and two version counters."""
+    plain = {}
+    for f in fields(StoreState):
+        if f.name == "audit_events":
+            continue
+        value = deepcopy(getattr(state, f.name))
+        for row in value.values() if isinstance(value, dict) else ():
+            if f.name != "jobs" and hasattr(row, "updated_at"):
+                row.updated_at = None
+            if f.name in {"journals", "invoices"}:
+                row.version = None
+            if f.name == "idempotency" and row.error:
+                row.error = (type(row.error).__name__, vars(row.error))
+        plain[f.name] = value
+    return plain
+
+
+class Checked:
+    """After every commit, a new connection must read exactly what the service left behind."""
+
+    is_fake = False
+
+    def __init__(self, store):
+        self.store, self.commits = store, 0
+
+    def for_tenant(self, tenant):
+        inner = self.store.for_tenant(tenant)
+
+        def atomic(callback):
+            left = {}
+
+            def run(state):
+                result = callback(state)
+                left.update(settled(state))
+                return result
+
+            result = inner.atomic(run)
+            assert settled(inner.read(lambda state: state)) == left
+            self.commits += 1
+            return result
+
+        return SimpleNamespace(is_fake=False, atomic=atomic, read=inner.read, application_customer=inner.application_customer)
+
+
+class Durable(Scenario):
+    """The DEV-9 scenario with the production repository. ``restart`` keeps only the outside world."""
+
+    def __init__(self, pg):
+        super().__init__()
+        self.pg = pg
+        self.dsn = f"host={pg.cluster.root} port=5432 user=fixture_m14 dbname={pg.name}"
+        self.files, self.taxes = HostFiles(pg.admin), HostTaxes()
+        self.taxes.approve(TENANT, "TW_VAT_5", "tax-v1")
+        self.restart()
+
+    def restart(self, *, crash=False):
+        if crash:
+            self.pg.cluster.stop("immediate")
+            self.pg.cluster.start()
+        self.repository = Checked(PostgresRepository(self.dsn))
+        self.service = self.new_service(self.repository)
+        return self
+
+    def new_service(self, repository, **changes):
+        return FinanceControlService(repository, self.provider, self.statements, self.evidence, self.taxes,
+                                     **{"clock": lambda: NOW, "export_files": self.files, **changes})
+
+    @property
+    def tenant(self):
+        return self.repository.store.for_tenant(TENANT)
+
+    @property
+    def state(self):
+        return self.tenant.read(lambda state: state)
+
+    def event(self, handler, event_type, producer, aggregate_type, payload, *, aggregate=None, sequence=1, stored=True):
+        envelope = {
+            "event_id": str(uuid4()), "event_type": event_type, "schema_version": "1.0.0", "tenant_id": TENANT,
+            "producer": producer, "aggregate_type": aggregate_type, "aggregate_id": aggregate or str(uuid4()),
+            "aggregate_version": sequence, "sequence_no": sequence, "correlation_id": str(uuid4()),
+            "idempotency_key": str(uuid4()), "classification": "internal", "payload": payload,
+        }
+        if stored:
+            self.publish(envelope)
+        return envelope, lambda: getattr(self.service, handler)(envelope)
+
+    def publish(self, envelope):
+        with self.pg.cluster.connect(self.pg.name) as db:
+            insert(db, "core.outbox", **envelope, payload_sha256=canonical_hash(envelope["payload"]), occurred_at=NOW, emitted_at=NOW)
+
+    def activate(self):
+        for handler, kind, payload in (
+            ("apply_application_company_decided", "application.company_decided", {
+                "application_id": APPLICATION, "acceptance_id": str(uuid4()), "decision": "accept", "contract_id": CONTRACT_ID}),
+            ("apply_contract_effective", "contract.effective", {
+                "contract_id": CONTRACT_ID, "customer_id": CUSTOMER, "effective_at": "2025-12-31T16:00:00Z",
+                "service_starts_at": "2025-12-31T16:00:00Z", "service_ends_at": "2026-12-31T16:00:00Z"}),
+        ):
+            assert self.event(handler, kind, "M02", kind.split(".")[0], payload)[1]()["status"] == "applied"
+
+    def statement(self, *lines, batch="batch-1", digest="b" * 64):
+        rows = [SettlementLine(ref, Decimal(gross), Decimal(fee), Decimal(gross) - Decimal(fee), "TWD", f"bank-{ref}")
+                for ref, gross, fee in lines]
+        self.statements.register(TENANT, ASSET, digest, rows)
+        total = {name: money(str(sum((getattr(row, f"{name}_amount") for row in rows), Decimal(0)))) for name in ("gross", "fee", "net")}
+        return {"provider": "synthetic_payment_provider", "batch_ref": batch, "settlement_date": "2026-01-03",
+                "statement_asset_id": ASSET, "statement_sha256": digest, "format_version": "v1", "declared_count": len(rows),
+                **{f"declared_{name}": value for name, value in total.items()}}
+
+    def calculate(self):
+        return self.call("run_revenue_recognition", OPERATOR, {
+            "period_start": "2026-01-01", "period_end": "2026-02-01", "recognition_policy_version": POLICY,
+            "cutoff_at": "2026-02-01T00:00:00Z", "dry_run": False})
+
+    def post(self, run, who=REVIEWER, **options):
+        return self.call("approve_revenue_run", who, run["id"], {
+            "decision": "approve", "reason_code": "ok", "review_evidence_id": ASSET,
+            "calculation_manifest_sha256": run["calculation_manifest_sha256"]}, expected_version=run["version"], **options)
+
+    def export(self, journals, **options):
+        return self.call("create_accounting_export", OPERATOR, {
+            "period_start": "2026-01-01", "period_end": "2026-04-01", "journal_ids": journals,
+            "account_mapping_version": "synthetic-accounts", "tax_mapping_version": "tax-v1", "export_format": "json_v1"}, **options)
+
+
+@pytest.fixture
+def history(pg):  # noqa: F811
+    """The central seed as is: finance rows from before the supplement."""
+    return pg
+
+
+@pytest.fixture
+def desk(history):
+    with history.cluster.connect(history.name) as db:
+        db.execute("SET LOCAL session_replication_role = replica")
+        for table in SEEDED:
+            db.execute(f"DELETE FROM finance.{table}")
+    return Durable(history)
+
+
+# ---- records survive a restart ---------------------------------------------------------
+
+
+def test_the_whole_money_trail_continues_across_crashes(desk):
+    """Receivable, receipt, settlement, recognition, refund, export and its acknowledgement, with a crash between steps."""
+    desk.activate()
+    invoice, payment = desk.paid([(1, "1000.123456", "50.000001"), (2, "2000.5", "100.25")], "TWD", "psp-twd")
+    desk.restart(crash=True)
+
+    paid = invoice["total_amount"]["amount"]
+    batch = desk.call("import_settlement", OPERATOR, desk.statement(("psp-twd", paid, "30.000001"), ("psp-late", "9.5", "0.5")))
+    assert (batch["state"], batch["matched_count"], batch["exception_count"]) == ("exceptions", 1, 1)
+    desk.restart(crash=True)
+
+    [item] = desk.service.list_reconciliation_items(REVIEWER).data["items"]
+    assert (item["difference_type"], item["actual_amount"], item["state"]) == ("unmatched_settlement", money("9.5"), "open")
+    held = desk.call("resolve_reconciliation_item", REVIEWER, item["id"], {
+        "decision": "reject", "reason_code": "need_bank_copy", "evidence_asset_id": ASSET}, expected_version=item["version"])
+    assert (held["state"], held["version"]) == ("investigating", 2)
+
+    run = desk.calculate()
+    assert run["recognized_untaxed_total"] == money("1000.123456")
+    desk.restart(crash=True)
+    posted = desk.post(run)
+    assert (posted["state"], len(posted["journal_ids"])) == ("posted", 1)
+    [recognition] = desk.state.revenue_recognitions.values()
+
+    key, body = desk.reserve(desk.draft(invoice, payment, [
+        (1, None, "100.000001", "0", "5"), (0, recognition.id, "0", "10.5", "0"), (1, None, "7", "0", "0")]))
+    stale_key, stale = desk.reserve(desk.draft(invoice, payment, [(1, None, "50", "0", "0")]))
+    desk.restart(crash=True)
+    refund = desk.request(key, body)
+    with pytest.raises(ConflictError):  # the first request changed the balance; the refusal is remembered
+        desk.request(stale_key, stale)
+    assert desk.state.refund_intents[TENANT, stale_key].status == "returned"
+    executed = desk.execute(refund, "provider-key-1")
+    assert executed["state"] == "reconciliation_required"
+    desk.restart(crash=True)
+
+    desk.call("receive_refund_webhook", PSP, {
+        "event_id": str(uuid4()), "refund_id": refund["id"], "provider_refund_ref": "psp-refund-1", "status": "confirmed",
+        "amount": executed["approved_amount"], "provider_occurred_at": "2026-03-09T00:00:00Z", "evidence_asset_id": ASSET})
+    export = desk.export([row.id for row in desk.state.journals.values()])
+    desk.restart(crash=True)
+    first, second = desk.state.accounting_exports[TENANT, export["id"]].journal_ids
+    acknowledged = desk.call("acknowledge_accounting_export", actor(WORKER, "accounting_adapter", kind="service"), export["id"], {
+        "event_id": str(uuid4()), "external_batch_ref": "erp-1", "export_sha256": export["export_sha256"], "status": "accepted",
+        "accepted_journal_ids": [first, second], "rejected_journal_ids": [], "rejection_evidence_asset_id": ASSET})
+    assert acknowledged["state"] == "acknowledged"
+    desk.restart(crash=True)
+
+    trace = desk.service.get_payment_trace(OPERATOR, payment["id"]).data
+    assert trace["refunded"] == refund["requested_amount"] and trace["earned_reversed"] == money("10.5")
+    assert [row["statement_line"]["provider_transaction_ref"] for row in trace["settlements"]] == ["psp-twd"]
+    assert [row["recognition_id"] for row in trace["recognitions"]] == [recognition.id]
+    [final] = desk.state.refunds.values()
+    assert (final.status, final.provider_refund_ref, len(final.allocations)) == ("accounting_adjusted", "psp-refund-1", 3)
+    # Balanced in the database as well, read by a role that is not the module.
+    assert desk.pg.admin("SELECT count(*), sum(debit) = sum(credit) FROM finance.journal_line") == [(6, True)]  # two for revenue, four for the refund
+
+
+def test_another_process_finishes_what_this_one_prepared(desk):
+    desk.activate()
+    desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    run = desk.calculate()
+    script = f"""
+import sys
+sys.path[:0] = {[str(ROOT / "apps/api/src"), str(ROOT)]!r}
+from modules.finance_control.domain import ActorContext
+from modules.finance_control.ports import FakeEvidenceAssets, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings
+from modules.finance_control.postgres_repository import PostgresRepository
+from modules.finance_control.service import FinanceControlService
+evidence = FakeEvidenceAssets(); evidence.add({TENANT!r}, {ASSET!r})
+service = FinanceControlService(PostgresRepository({desk.dsn!r}), FakeRefundProvider(), FakeSettlementStatements(), evidence, FakeTaxMappings())
+print(service.approve_revenue_run(ActorContext({TENANT!r}, {CHECKER!r}, frozenset(["finance_checker"])), {run["id"]!r}, {{
+    "decision": "approve", "reason_code": "ok", "review_evidence_id": {ASSET!r},
+    "calculation_manifest_sha256": {run["calculation_manifest_sha256"]!r}}}, expected_version=1, idempotency_key="other-process").data["state"])
+"""
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120,
+                          env={key: value for key, value in os.environ.items() if not key.startswith("PG")})
+    assert (done.returncode, done.stdout.strip()) == (0, "posted"), done.stderr
+    assert desk.service.get_revenue_run(REVIEWER, run["id"]).data["state"] == "posted"
+
+
+def test_a_resent_command_returns_the_original_after_a_restart(desk):
+    desk.activate()
+    desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    run = desk.calculate()
+    first = desk.post(run, key="approve-once")
+    before = settled(desk.state)
+    desk.restart(crash=True)
+    again = desk.service.approve_revenue_run(REVIEWER, run["id"], {
+        "decision": "approve", "reason_code": "ok", "review_evidence_id": ASSET,
+        "calculation_manifest_sha256": run["calculation_manifest_sha256"]}, expected_version=1, idempotency_key="approve-once")
+    assert again.idempotency_replayed and again.data == first and list(again.data) == list(first)
+    assert settled(desk.state) == before
+    with pytest.raises(ConflictError) as reused:
+        desk.post({**run, "calculation_manifest_sha256": "0" * 64}, key="approve-once")
+    assert reused.value.code == "idempotency_conflict"
+
+
+def test_an_unknown_payout_is_looked_up_by_its_original_key_after_a_restart(desk):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    unknown = desk.execute(refund, "provider-key-1")
+    assert unknown["state"] == "reconciliation_required"
+    desk.restart(crash=True)
+
+    def execute(key):
+        return desk.call("execute_refund", PAYER, refund["id"], {
+            "approval_record_id": refund["id"], "original_payment_id": payment["id"], "provider_idempotency_key": key,
+            "last_provider_status": "not_submitted"}, expected_version=unknown["version"])
+
+    with pytest.raises(ConflictError) as other:
+        execute("provider-key-2")
+    assert other.value.code == "provider_idempotency_key_mismatch"
+    desk.provider.register("provider-key-1", RefundProviderResult("confirmed", "psp-late", NOW))
+    assert execute("provider-key-1")["state"] == "accounting_adjusted"
+    assert desk.provider.submit_calls == ["provider-key-1"]  # asked again, paid once
+    assert len(desk.state.journals) == 1
+
+
+def test_controls_holds_drafts_and_jobs_are_kept(desk):
+    auditor, supervisor = actor(COMPLIANCE, "internal_auditor"), actor(COMPLIANCE, "compliance_supervisor")
+    control = desk.call("record_control_exception", auditor, {
+        "control_code": "M14-SOD", "severity": "high", "description": "合成例外", "evidence_asset_ids": [ASSET],
+        "remediation_owner_id": OWNER, "due_at": "2026-04-01T00:00:00Z"})
+    owner = actor(OWNER, "control_remediation_owner")
+    steps = [(owner, "add_remediation_evidence"), (owner, "request_closure"), (auditor, "approve_closure"), (auditor, "reopen")]
+    for version, (who, action) in enumerate(steps, start=1):
+        desk.restart()
+        control = desk.call("act_on_control_exception", who, control["id"], {
+            "action": action, "reason_code": "ok", "evidence_asset_ids": [ASSET]}, expected_version=version)
+    assert (control["state"], control["closed_by"], control["version"]) == ("reopened", None, 5)
+
+    subjects = [str(uuid4()), str(uuid4())]
+    hold = desk.call("create_legal_hold", supervisor, {
+        "scope": "refund", "subject_ids": subjects, "reason_code": "dispute", "authority_evidence_asset_id": ASSET,
+        "review_due_at": "2026-06-01T00:00:00Z"})
+    desk.restart()
+    assert desk.service.evaluate_purge_candidate(supervisor, "refund", subjects[1])["action"] == "skip"
+    desk.call("release_legal_hold", actor(ADMIN, "compliance_supervisor"), hold["id"], {
+        "reason_code": "settled", "release_authority_evidence_id": ASSET, "independent_approver_id": ADMIN,
+        "effective_at": "2026-03-10T00:00:00Z"}, expected_version=1)
+    # The shared table that other modules enforce has one hold and one release per subject.
+    assert sorted(desk.pg.admin("SELECT target_id::text, action FROM core.legal_hold WHERE target_id = ANY(%s::uuid[])", (subjects,))
+                  ) == sorted((uid, action) for uid in subjects for action in ("hold", "release"))
+
+    narration = ReconciliationNarrationService(desk.repository, LocalReconciliationAssistant())
+    draft = narration.suggest(OPERATOR, [{
+        "item_id": str(uuid4()), "difference_type": "timing", "expected_amount": "0", "actual_amount": "9.5",
+        "currency": "TWD", "evidence_refs": [ASSET]}])
+    narration.record_review(REVIEWER, draft.id, action="modified", reason_code="clarified")
+    assert desk.state.automation_runs[TENANT, draft.id] == draft and draft.requested_by == MAKER
+
+    job = Job(str(uuid4()), TENANT, "settlement_parse", {"asset": ASSET}, created_at=NOW, updated_at=NOW)
+    desk.tenant.atomic(lambda state: state.jobs.update({(TENANT, job.id): job}))
+    clock = {"now": NOW}
+    [leased] = TaskRunner(desk.tenant, clock=lambda: clock["now"]).lease("worker-1")
+    desk.restart()
+    clock["now"] += timedelta(seconds=31)
+    [again] = TaskRunner(desk.tenant, clock=lambda: clock["now"]).lease("worker-2")
+    assert (leased.lease_owner, again.id, again.lease_owner, again.attempt_count) == ("worker-1", job.id, "worker-2", 1)
+
+
+def test_events_are_published_once_by_whichever_worker_holds_the_lease(desk):
+    desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    bus, clock = LocalEventBus(), {"now": NOW}
+    bus.failure_mode = "timeout"
+    assert OutboxPublisher(desk.tenant, bus, clock=lambda: clock["now"]).run_once("worker-1").retried == 1
+    desk.restart(crash=True)
+    bus.failure_mode, clock["now"] = None, NOW + timedelta(minutes=10)
+    worker = OutboxPublisher(desk.tenant, bus, clock=lambda: clock["now"])
+    assert (worker.run_once("worker-2").processed, worker.run_once("worker-2").processed) == (1, 0)
+    [event] = bus.envelopes.values()
+    assert event["event_type"] == "finance.payment_confirmed" and len(event["idempotency_key"]) <= 160
+
+
+# ---- one result under competition and failure -----------------------------------------------
+
+
+def compete(desk, *commands):
+    """Every command gets its own repository, as separate API processes would."""
+    services = [desk.new_service(PostgresRepository(desk.dsn)) for _ in commands]
+
+    def attempt(pair):
+        try:
+            return pair[1](pair[0])
+        except (ConflictError, StaleVersionError) as exc:
+            return exc
+
+    with ThreadPoolExecutor(len(commands)) as pool:
+        return list(pool.map(attempt, zip(services, commands)))
+
+
+def test_two_processes_with_one_key_create_one_record(desk):
+    body = {"customer_id": CUSTOMER, "contract_id": CONTRACT_ID, "invoice_date": "2026-01-01", "due_date": "2026-01-15",
+            "invoice_type": "service", "lines": [{
+                "contract_service_id": SERVICE, "service_code": "advisory_basic", "quantity": 1, "tax_code": "TW_VAT_5",
+                "service_period_start": "2026-01-01", "service_period_end": "2026-02-01", "tax_mapping_version": "tax-v1",
+                "untaxed_service_amount": money("100"), "tax_amount": money("5")}]}
+    results = compete(desk, *[lambda service: service.create_invoice(OPERATOR, body, idempotency_key="one-invoice")] * 4)
+    assert {row.data["id"] for row in results} == {next(iter(desk.state.invoices))[1]}
+    assert sorted(row.idempotency_replayed for row in results) == [False, True, True, True]
+
+
+def test_two_reviewers_post_one_batch(desk):
+    desk.activate()
+    desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    run = desk.calculate()
+
+    def approve(who):
+        return lambda service: service.approve_revenue_run(who, run["id"], {
+            "decision": "approve", "reason_code": "ok", "review_evidence_id": ASSET,
+            "calculation_manifest_sha256": run["calculation_manifest_sha256"]}, expected_version=1, idempotency_key="approve-it")
+
+    results = compete(desk, approve(REVIEWER), approve(actor(ADMIN, "finance_checker")))
+    [refused] = [row for row in results if isinstance(row, Exception)]
+    assert isinstance(refused, StaleVersionError) and refused.current_version == 2
+    assert len(desk.state.journals) == len(desk.state.revenue_recognitions) == 1
+
+
+@pytest.mark.parametrize("step", ["_flush_billing", "_flush_messages", "_flush_receipts"])
+def test_a_failure_while_writing_leaves_nothing_and_the_same_command_succeeds_later(desk, monkeypatch, step):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    tables = ("finance.refund", "finance.payment", "finance.journal", "core.outbox", "core.idempotency_record", "core.audit_event",
+              "finance.provider_callback_receipt")
+    counts = "SELECT " + ",".join(f"(SELECT count(*) FROM {name})" for name in tables)
+    refund = desk.call("request_refund", OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
+    unknown = desk.execute(refund, "provider-key-1")
+    before, rows = settled(desk.state), desk.pg.admin(counts)
+    body = {"event_id": str(uuid4()), "refund_id": refund["id"], "provider_refund_ref": "psp-refund-1", "status": "confirmed",
+            "amount": unknown["approved_amount"], "provider_occurred_at": "2026-03-09T00:00:00Z", "evidence_asset_id": ASSET}
+
+    original = getattr(_Unit, step)
+
+    def broken(self, old, new):
+        original(self, old, new)
+        self.db.execute("SELECT 1/0")
+
+    with monkeypatch.context() as patch, pytest.raises(DependencyUnavailableError):
+        patch.setattr(_Unit, step, broken)
+        desk.call("receive_refund_webhook", PSP, body, key="refund-callback")
+    assert (settled(desk.state), desk.pg.admin(counts)) == (before, rows)
+    assert desk.call("receive_refund_webhook", PSP, body, key="refund-callback")["status"] == "accepted"
+    assert desk.state.refunds[TENANT, refund["id"]].status == "accounting_adjusted"
+
+
+# ---- where the database is stricter than memory ------------------------------------------------
+
+
+def test_a_resent_statement_file_is_refused_and_a_corrected_batch_only_adds_a_difference(desk):
+    desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    body = desk.statement(("psp-1", "105", "3"))
+    desk.call("import_settlement", OPERATOR, body)
+    with pytest.raises(ConflictError) as again:
+        desk.call("import_settlement", OPERATOR, body)
+    assert again.value.code == "settlement_already_imported"
+    later = desk.call("import_settlement", OPERATOR, {**body, "batch_ref": "batch-2"})
+    assert (later["matched_count"], later["exception_count"]) == (0, 1)
+    assert len(desk.state.settlements) == 1 and [row.difference_type for row in desk.state.reconciliation_items.values()] == ["duplicate"]
+
+
+def test_amounts_the_columns_cannot_hold_are_refused_instead_of_rounded(desk):
+    """The API allows six decimals, but a parsed statement returns any Decimal."""
+    desk.statements.register(TENANT, ASSET, "c" * 64, [
+        SettlementLine(f"psp-{i}", Decimal("1.0000005"), Decimal(0), Decimal("1.0000005"), "TWD", "bank") for i in range(2)])
+    body = desk.statement(digest="d" * 64) | {
+        "statement_sha256": "c" * 64, "declared_count": 2, "declared_gross": money("2.000001"), "declared_net": money("2.000001")}
+    with pytest.raises(ValidationError):
+        desk.call("import_settlement", OPERATOR, body)
+    state = desk.state
+    assert not state.settlement_imports and not state.settlements and not state.reconciliation_items
+    for amount in ("0.0000001", "100000000000000", "NaN"):
+        with pytest.raises(ValidationError) as refused:
+            _bind(Decimal(amount))
+        assert refused.value.code == "amount_precision_unsupported"
+    assert _bind(Decimal("99999999999999.999999")) == Decimal("99999999999999.999999")
+
+
+def test_a_payment_without_an_invoice_belongs_to_the_applicant(desk):
+    body = {"application_id": APPLICATION, "amount": money("100"), "method": "card", "return_route": "application_progress"}
+    intent = desk.call("create_payment_intent", OPERATOR, body)
+    assert desk.state.payments[TENANT, intent["id"]].customer_id == CUSTOMER
+    with pytest.raises(ValidationError) as unknown:
+        desk.call("create_payment_intent", OPERATOR, {**body, "application_id": str(uuid4())})
+    assert unknown.value.code == "application_not_found"
+
+
+def test_the_same_service_month_can_be_billed_twice(desk):
+    desk.activate()
+    desk.paid([(1, "100", "5"), (1, "20", "1")], "TWD", "psp-1")
+    desk.paid([(1, "3", "0")], "TWD", "psp-2")
+    assert sorted(row.schedule_version for row in desk.state.service_schedules.values()) == [1, 2, 3]
+    assert desk.calculate()["recognized_untaxed_total"] == money("123")
+
+
+def test_two_people_may_send_the_same_key(desk):
+    for who in (COMPLIANCE, ADMIN):
+        desk.call("create_legal_hold", actor(who, "compliance_supervisor"), {
+            "scope": "refund", "subject_ids": [str(uuid4())], "reason_code": "dispute", "authority_evidence_asset_id": ASSET,
+            "review_due_at": "2026-06-01T00:00:00Z"}, key="shared-key")
+    assert len(desk.state.legal_holds) == 2 and len({row.idempotency_key for row in desk.state.outbox.values()}) == 2
+
+
+def test_an_unknown_contract_is_a_correctable_error_without_database_details(desk):
+    with pytest.raises(ValidationError) as missing:
+        desk.call("create_invoice", OPERATOR, {
+            "customer_id": CUSTOMER, "contract_id": str(uuid4()), "invoice_date": "2026-01-01", "due_date": "2026-01-15",
+            "invoice_type": "service", "lines": [{
+                "contract_service_id": SERVICE, "service_code": "advisory_basic", "quantity": 1, "tax_code": "TW_VAT_5",
+                "service_period_start": "2026-01-01", "service_period_end": "2026-02-01", "tax_mapping_version": "tax-v1",
+                "untaxed_service_amount": money("100"), "tax_amount": money("5")}]})
+    assert (missing.value.code, missing.value.detail) == ("finance_reference_not_found", "a referenced record does not exist")
+    assert not desk.state.invoices
+
+
+def test_events_need_their_original_and_wait_for_the_missing_one(desk):
+    ended = {"contract_id": CONTRACT_ID, "customer_id": CUSTOMER, "terminated_at": "2026-06-30T16:00:00Z", "refund_evaluation_required": True}
+    started = {"contract_id": CONTRACT_ID, "customer_id": CUSTOMER, "effective_at": "2025-12-31T16:00:00Z",
+               "service_starts_at": "2025-12-31T16:00:00Z", "service_ends_at": "2026-12-31T16:00:00Z"}
+    late, apply_late = desk.event("apply_contract_terminated", "contract.terminated", "M02", "contract", ended,
+                                  aggregate=CONTRACT_ID, sequence=2, stored=False)
+    with pytest.raises(DependencyUnavailableError) as absent:
+        apply_late()
+    assert absent.value.code == "source_event_not_found" and not desk.state.inbox
+    desk.publish(late)
+    assert apply_late()["status"] == "retry"
+    desk.restart(crash=True)
+    assert desk.event("apply_contract_effective", "contract.effective", "M02", "contract", started, aggregate=CONTRACT_ID)[1]()["status"] == "applied"
+    assert apply_late()["status"] == "applied" and apply_late()["status"] == "duplicate"
+    snapshot = desk.state.contracts[TENANT, CONTRACT_ID]
+    assert snapshot.effective_at and snapshot.terminated_at and snapshot.refund_evaluation_required
+
+
+def test_the_accounting_file_is_stored_before_the_export_and_never_invented(desk):
+    desk.activate()
+    desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    [journal] = desk.post(desk.calculate())["journal_ids"]
+    without = desk.new_service(desk.repository, export_files=None)
+    desk.service, complete = without, desk.service
+    with pytest.raises(DependencyUnavailableError) as missing:
+        desk.export([journal])
+    assert missing.value.code == "export_file_unavailable" and not desk.state.accounting_exports
+    desk.service = complete
+    export = desk.export([journal], key="export-once")
+    assert desk.export([journal], key="export-once") == export
+    [(digest, [content])] = desk.files.stored  # the resent command wrote no second file
+    assert (digest, content["id"], content["currency"]) == (export["export_sha256"], journal, "TWD")
+    assert desk.pg.admin("SELECT count(*) FROM core.object_asset WHERE id=%s", (export["export_asset_id"],)) == [(1,)]
+    with pytest.raises(ConflictError) as twice:
+        desk.export([journal])
+    assert twice.value.code == "journal_already_exported"
+
+
+def test_audit_reads_fail_instead_of_showing_an_empty_trail(desk):
+    auditor = actor(COMPLIANCE, "internal_auditor")
+    with pytest.raises(DependencyUnavailableError) as listing:
+        desk.service.list_audit_events(auditor)
+    with pytest.raises(DependencyUnavailableError) as evidence:
+        desk.call("create_evidence_export", auditor, {
+            "scope": "customer", "subject_id": CUSTOMER, "purpose": "internal_audit", "include_restricted_aml": False,
+            "approval_record_id": ASSET, "expires_at": "2026-04-01T00:00:00Z"})
+    assert listing.value.code == evidence.value.code == "audit_reader_unavailable" and not desk.state.evidence_exports
+    assert desk.pg.admin("SELECT action, outcome FROM core.audit_event WHERE action LIKE 'm14.%%'") == [("m14.create_evidence_export", "denied")]
+
+
+def test_rows_from_before_the_supplement_are_refused_not_guessed(history):
+    store = PostgresRepository(f"host={history.cluster.root} port=5432 user=fixture_m14 dbname={history.name}")
+    with pytest.raises(DependencyUnavailableError) as incomplete:
+        store.for_tenant(TENANT).read(lambda state: state)
+    assert incomplete.value.code == "finance_history_incomplete"
+    assert not store.for_tenant(OTHER).read(lambda state: state).invoices
+
+
+def test_only_the_module_role_on_the_complete_schema_is_accepted(history):
+    root, name = history.cluster.root, history.name
+    for dsn in ("", f"host={root} user=postgres dbname={name}", f"host={root} user=fixture_m12 dbname={name}",
+                f"host={root} user=fixture_m14 dbname=baseline", f"host={root} user=fixture_m14 dbname=absent"):
+        with pytest.raises(RuntimeError) as refused:
+            PostgresRepository(dsn)
+        assert root not in str(refused.value)
+
+
+def test_a_stopped_database_is_reported_and_nothing_falls_back_to_memory(desk):
+    invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    desk.pg.cluster.stop("immediate")
+    try:
+        with pytest.raises(DependencyUnavailableError) as stopped:
+            desk.service.get_payment_trace(OPERATOR, payment["id"])
+    finally:
+        desk.pg.cluster.start()
+    assert (stopped.value.status, stopped.value.retryable, stopped.value.code) == (503, True, "persistence_unavailable")
+    assert desk.service.get_payment_trace(OPERATOR, payment["id"]).data["invoice"]["id"] == invoice["id"]
+
+
+# ---- the configured host, through discovery and HTTP -----------------------------------------------
+
+
+class HostAuthenticator:
+    """The test names a verified principal in the Authorization header."""
+
+    is_fake = False
+    principals = {
+        "operator": Principal(UUID(MAKER), UUID(TENANT), "operator", frozenset({"finance_operator"})),
+        "checker": Principal(UUID(CHECKER), UUID(TENANT), "checker", frozenset({"finance_checker"})),
+        "sales": Principal(UUID(OWNER), UUID(TENANT), "sales", frozenset({"sales_agent"})),
+        "psp": Principal(UUID(WORKER), UUID(TENANT), "psp", frozenset({"payment_adapter"}), actor_type="service"),
+        "disabled": Principal(UUID(MAKER), UUID(TENANT), "operator", frozenset({"finance_operator"}), enabled=False),
+        "member": Principal(UUID(int=7), UUID(TENANT), "member", frozenset({"member"}), actor_type="customer"),
+        "other": Principal(UUID(MAKER), UUID(OTHER), "operator", frozenset({"finance_operator", "finance_checker"})),
+    }
+
+    def authenticate(self, request):
+        principal = self.principals.get(request.headers.get("authorization"))
+        if principal is None:
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+        return principal
+
+
+def host(desk):
+    evidence, taxes = HostEvidence(), HostTaxes()
+    evidence.add(TENANT, ASSET)
+    taxes.approve(TENANT, "TW_VAT_5", "tax-v1")
+    return M14Host(PostgresRepository(desk.dsn), HostRefunds(), HostStatements(), evidence, taxes, desk.files)
+
+
+def start(configured, *, environment="production", synthetic=False, authenticator=None):
+    config = PlatformConfig(environment=environment, synthetic_providers=synthetic, allow_missing_modules=environment != "production")
+    runtime = PlatformRuntime.bootstrap(config, authenticator=authenticator or HostAuthenticator(), discover_modules=False)
+    runtime.m14_host = configured
+    runtime.discover_modules()
+    [row] = [row for row in runtime.module_statuses if row.module_id == "M14"]
+    return runtime, row.status
+
+
+def headers(who, key=None):
+    return {"Authorization": who, **({"Idempotency-Key": key} if key else {})}
+
+
+def test_a_restarted_production_host_serves_the_same_records(desk):
+    invoice = {"customer_id": CUSTOMER, "contract_id": CONTRACT_ID, "invoice_date": "2026-01-01", "due_date": "2026-01-15",
+               "invoice_type": "service", "lines": [{
+                   "contract_service_id": SERVICE, "service_code": "advisory_basic", "quantity": 1, "tax_code": "TW_VAT_5",
+                   "service_period_start": "2026-01-01", "service_period_end": "2026-02-01", "tax_mapping_version": "tax-v1",
+                   "untaxed_service_amount": money("100"), "tax_amount": money("5")}]}
+    runtime, status = start(host(desk))
+    assert status == "loaded" and runtime.m14_finance_control.repository.is_fake is False
+    with TestClient(create_app(runtime)) as client:
+        billed = client.post(f"{API}/finance/invoices", json=invoice, headers=headers("operator", "invoice-1"))
+        assert billed.status_code == 201, billed.text
+        payment = client.post(f"{API}/finance/payment-intents", headers=headers("operator", "payment-1"), json={
+            "application_id": APPLICATION, "invoice_id": billed.json()["id"], "amount": money("105"), "method": "card",
+            "return_route": "application_progress"}).json()
+        callback = {"event_id": str(uuid4()), "provider_transaction_ref": "psp-1", "payment_intent_id": payment["id"], "status": "paid",
+                    "amount": money("105"), "provider_occurred_at": "2026-01-02T03:04:05Z", "evidence_asset_id": ASSET}
+        assert client.post(f"{API}/webhooks/payments", json=callback, headers=headers("psp", "callback-1")).json()["status"] == "accepted"
+        path = f"{API}/finance/payments/{payment['id']}/trace"
+        before = client.get(path, headers=headers("checker")).json()
+    del runtime
+
+    desk.pg.cluster.stop("immediate")
+    desk.pg.cluster.start()
+    runtime, _ = start(host(desk))
+    with TestClient(create_app(runtime)) as client:
+        assert client.get(path, headers=headers("checker")).json() == before
+        assert (before["payment_state"], before["provider_transaction_ref"]) == ("paid", "psp-1")
+        again = client.post(f"{API}/finance/invoices", json=invoice, headers=headers("operator", "invoice-1"))
+        assert (again.json(), again.headers["Idempotency-Replayed"]) == (billed.json(), "true")
+        # The provider repeats its callback with another command key. It is still one receipt.
+        assert client.post(f"{API}/webhooks/payments", json=callback, headers=headers("psp", "callback-2")).json()["status"] == "duplicate"
+        for who, expected in {"other": 404, "sales": 403, "disabled": 403, "member": 403, "nobody": 401}.items():
+            assert client.get(path, headers=headers(who)).status_code == expected, who
+    assert len(desk.state.invoices) == len(desk.state.payments) == 1
+
+
+def test_an_incomplete_host_is_not_served(desk):
+    complete = host(desk)
+    fakes = {"repository": InMemoryRepository(), "refund_provider": FakeRefundProvider(), "settlement_statements": FakeSettlementStatements(),
+             "evidence": FakeEvidenceAssets(), "tax_mappings": FakeTaxMappings(), "export_files": None}
+    for candidate in (SimpleNamespace(**vars(complete)), *(replace(complete, **{name: fake}) for name, fake in fakes.items())):
+        runtime, status = start(candidate)
+        assert status == "broken" and not hasattr(runtime, "m14_finance_control")
+    assert start(complete, environment="test", synthetic=True)[1] == "broken"
+    assert start(complete, environment="test", authenticator=SyntheticAuthenticator())[1] == "broken"
+    assert start(None)[1] == "broken"  # production without a host never uses the in-memory fakes
+    assert start(complete, environment="test")[1] == "loaded"

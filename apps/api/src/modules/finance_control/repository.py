@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import RLock
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Protocol, TypeVar
 
 from .domain import (
     AccountingExport,
@@ -87,6 +87,24 @@ class StoreState:
 T = TypeVar("T")
 
 
+class TenantStore(Protocol):
+    """What the service, the automation and the workers use inside one tenant."""
+
+    is_fake: bool
+
+    def atomic(self, callback: Callable[[StoreState], T]) -> T: ...
+
+    def read(self, callback: Callable[[StoreState], T]) -> T: ...
+
+    def application_customer(self, application_id: str) -> str | None: ...
+
+
+class Repository(Protocol):
+    is_fake: bool
+
+    def for_tenant(self, tenant_id: str) -> TenantStore: ...
+
+
 class InMemoryRepository:
     """Copy-on-write transaction adapter used by module and UAT tests.
 
@@ -99,6 +117,13 @@ class InMemoryRepository:
     def __init__(self) -> None:
         self._state = StoreState()
         self._lock = RLock()
+
+    def for_tenant(self, tenant_id: str) -> InMemoryRepository:
+        return self
+
+    def application_customer(self, application_id: str) -> str | None:
+        """No application table here; the service falls back to its synthetic customer."""
+        return None
 
     def atomic(self, callback: Callable[[StoreState], T]) -> T:
         with self._lock:

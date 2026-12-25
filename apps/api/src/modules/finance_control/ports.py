@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Protocol
+from typing import Any, Protocol
 
 from .domain import DependencyUnavailableError
 
@@ -135,3 +135,15 @@ class FakeTaxMappings:
 
     def approved(self, tenant_id: str, tax_code: str, tax_mapping_version: str) -> bool:
         return (tenant_id, tax_code, tax_mapping_version) in self._approved
+
+
+class ExportFilePort(Protocol):
+    """Writes the accounting file and registers it in ``core.object_asset``.
+
+    The same tenant and ``export_sha256`` must return the same asset, because a
+    command that failed after this call is sent again.
+    """
+
+    is_fake: bool
+
+    def store(self, tenant_id: str, export_sha256: str, export_format: str, journals: list[dict[str, Any]]) -> str: ...

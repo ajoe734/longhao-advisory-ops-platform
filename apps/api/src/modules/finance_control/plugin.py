@@ -6,6 +6,10 @@ environment guard rejects fake ports outside local/development/test, so in
 production module discovery reports M14 as broken instead of silently
 serving through synthetic adapters.
 
+``runtime.m14_host`` is the only durable composition: PostgreSQL plus adapters the
+host vouches for. It is refused together with synthetic providers, because the
+``SyntheticWorld`` delivers events that no producer has stored.
+
 With synthetic providers the module also joins the development
 ``SyntheticWorld``: its consumer receives the events it subscribes to, its fake
 evidence store learns every registered synthetic asset, and its fakes are
@@ -13,19 +17,62 @@ exposed to the world's cross-module projections.
 """
 from __future__ import annotations
 
-from dataclasses import fields
-from typing import Any
+from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING, Any
 
 from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
 from .domain import ActorContext
 from .http import create_fastapi_router
-from .ports import FakeEvidenceAssets, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings
+from .ports import (
+    EvidenceAssetPort, ExportFilePort, FakeEvidenceAssets, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings,
+    RefundProviderPort, SettlementStatementPort, TaxMappingPort,
+)
 from .repository import InMemoryRepository
 from .service import FinanceControlService
 
+if TYPE_CHECKING:
+    from .postgres_repository import PostgresRepository
+
 MODULE_ID = "M14"
+
+
+def _trusted(port: Any, *methods: str) -> None:
+    if getattr(port, "is_fake", None) is not False or not all(callable(getattr(port, name, None)) for name in methods):
+        raise RuntimeError("M14 host requires explicitly trusted adapters")
+
+
+@dataclass(frozen=True)
+class M14Host:
+    repository: PostgresRepository
+    refund_provider: RefundProviderPort
+    settlement_statements: SettlementStatementPort
+    evidence: EvidenceAssetPort
+    tax_mappings: TaxMappingPort
+    export_files: ExportFilePort
+
+    def compose(self, runtime: Any) -> FinanceControlService:
+        from longhao_platform.app import SyntheticAuthenticator
+
+        from .postgres_repository import PostgresRepository
+
+        if getattr(runtime.config, "synthetic_providers", None) is not False:
+            raise RuntimeError("M14 host cannot be combined with synthetic providers")
+        if type(self.repository) is not PostgresRepository:
+            raise RuntimeError("M14 host requires PostgreSQL")
+        if isinstance(getattr(runtime, "base_authenticator", None), SyntheticAuthenticator):
+            raise RuntimeError("M14 host requires a verified authenticator")
+        _trusted(runtime.authenticator, "authenticate")
+        _trusted(self.refund_provider, "submit", "query")
+        _trusted(self.settlement_statements, "parse")
+        _trusted(self.evidence, "exists")
+        _trusted(self.tax_mappings, "approved")
+        _trusted(self.export_files, "store")
+        return FinanceControlService(
+            self.repository, self.refund_provider, self.settlement_statements, self.evidence, self.tax_mappings,
+            export_files=self.export_files, environment=runtime.config.environment,
+        )
 
 
 def _context_resolver(runtime: Any):
@@ -36,6 +83,8 @@ def _context_resolver(runtime: Any):
         principal: Principal = runtime.authenticator.authenticate(
             PlatformRequest(request.method, request.url.path, dict(request.headers))
         )
+        if not principal.enabled:
+            raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED", "This identity is disabled.")
         if principal.actor_type == "service":
             principal_type = "service"
         elif principal.actor_type == "customer":
@@ -63,6 +112,16 @@ def _context_resolver(runtime: Any):
 
 
 def register(runtime: Any) -> None:
+    host = getattr(runtime, "m14_host", None)
+    if host is not None:
+        if type(host) is not M14Host:
+            raise RuntimeError("runtime.m14_host must be an M14Host")
+        service = host.compose(runtime)
+        runtime.include_router(create_fastapi_router(service, _context_resolver(runtime)))
+        # Event consumers and queue workers run beside the API and need the same service.
+        runtime.m14_finance_control = service
+        return
+
     env = runtime.config.environment
     repository = InMemoryRepository()
     refund_provider = FakeRefundProvider()
