@@ -14,7 +14,7 @@ import pytest
 
 from longhao_platform.event_ordering import requires_contiguous_sequence
 from longhao_platform.synthetic_seed import iso, onboard_customer
-from modules.aml_cft.domain import ActorContext, utc_now
+from modules.aml_cft.domain import ActorContext, ForbiddenError, utc_now
 from qa.test_ux_v4_aml import (  # noqa: F401
     auth, case_action, check_status, decision, response_validator, scenario, validate_response,
 )
@@ -49,6 +49,18 @@ def screenings(s, application_id=None, persona="aml-officer"):
 
 def filings(s, view=None):
     return s.call("aml-officer", "GET", f"/aml/filings{f'?view={view}' if view else ''}").body["items"]
+
+
+def no_filing(s, case_id, *, persona="aml-supervisor", etag=None, expect=(200,), key=None, reason="合成理由：改採關係限制"):
+    current = read_case(s, case_id)
+    return s.call(persona, "POST", f"/aml/cases/{case_id}/filing", {
+        "action": "no_filing", "reason": reason, "restricted_evidence_ids": current.body["restricted_evidence_ids"][:1],
+    }, etag=etag or current.etag, expect=expect, headers={"Idempotency-Key": key} if key else None)
+
+
+def close(s, case_id, due):
+    no_filing(s, case_id)
+    return act(s, case_id, "close_case", due_at=iso(due)).body
 
 
 def restricted_case(s, config, member="member-a", name="合成付款甲", phone="+886900000101"):
@@ -452,3 +464,181 @@ def test_s17_3_undecided_case_cannot_be_closed(scenario):
         "action": "close_case", "reason_code": "synthetic", "due_at": iso(s.now + timedelta(days=30)),
         "restricted_note_asset_id": restricted(s, "合成結案"),
     }, etag=read_case(s, case_id).etag, expect=(403,))
+
+
+@pytest.mark.parametrize("later", ["not_closed", "closed_with_a_later_date", "decided_after_the_date"])
+def test_d_a_later_decision_replaces_the_earlier_review_date(scenario, monkeypatch, later):
+    """The finding: the first case's date reopened a restriction that a supervisor had already released."""
+    s, config = scenario
+    entry, first = restricted_case(s, config)
+    application = entry["application_id"]
+    decide(s, first, "deny", restriction_scope=["payment_refund"], release_conditions=CONDITIONS)
+    due, next_due = s.now + timedelta(days=30), s.now + timedelta(days=180)
+    close(s, first, due)
+
+    def cases():
+        return {ref for _tenant, ref in state_of(s).cases}
+
+    def review_due(at):
+        return [row["id"] for row in s.call("aml-officer", "GET", f"/aml/cases?view=review_due&as_of={iso(at)}").body["items"]]
+
+    def tick(at):
+        monkeypatch.setattr(tasks, "utc_now", lambda: at)
+        s.world.tick()
+
+    passed = due + timedelta(hours=1)
+    assert review_due(due - timedelta(days=1)) == [] and review_due(passed) == [first]  # Nothing later yet: still due.
+    second = act(s, first, "open_related_review").body["id"]
+    assert review_due(passed) == []
+    if later == "decided_after_the_date":
+        tick(passed)
+        assert cases() == {first, second}
+    decide(s, second, "approve")
+    if later == "closed_with_a_later_date":
+        close(s, second, next_due)
+    history = clearances(s, application)
+    for _ in range(2):
+        tick(passed)
+    assert cases() == {first, second} and review_due(passed) == []
+    assert clearances(s, application) == history and check_status(s, "sales", application) == "approved"
+
+    if later != "closed_with_a_later_date":
+        close(s, second, next_due)
+    assert review_due(next_due + timedelta(hours=1)) == [second]
+    for _ in range(2):
+        tick(next_due + timedelta(hours=1))
+    third, = cases() - {first, second}
+    assert read_case(s, third).body["original_decision"]["case_id"] == second
+    assert not s.world.failures
+
+
+# ---- UC-17-C steps 2 and 4: closing needs a filing judgement ----------------------
+
+
+@pytest.mark.parametrize("outcome", ["approve", "deny"])
+def test_s17_3_closing_needs_a_supervisor_decision_not_to_file(scenario, response_validator, outcome):
+    s, config = scenario
+    entry, case_id = restricted_case(s, config)
+    application, path, due = entry["application_id"], f"/aml/cases/{case_id}/filing", iso(s.now + timedelta(days=30))
+    note = restricted(s, "合成調查筆記")
+    act(s, case_id, "record_investigation", note=note)
+    assert no_filing(s, case_id, expect=(409,)).body["code"] == "case_not_decided"
+    assert filings(s) == []
+    decide(s, case_id, outcome)
+    waiting, = filings(s, "awaiting_decision")
+    assert (waiting["case_id"], waiting["revision"], waiting["state"]) == (case_id, None, "undecided")
+
+    before = state_of(s)
+    assert act(s, case_id, "close_case", due_at=due, expect=(409,)).body["code"] == "filing_undecided"
+    no_filing(s, case_id, persona="aml-officer", expect=(403,))
+    for persona in (*BUSINESS_ROLES, "worker"):
+        no_filing(s, case_id, persona=persona, expect=(403,))
+    after = state_of(s)
+    assert (after.cases, after.case_actions, after.clearances) == (before.cases, before.case_actions, before.clearances)
+
+    etag, key, status = read_case(s, case_id).etag, f"no-filing:{uuid4()}", check_status(s, "sales", application)
+    shown = read_case(s, case_id).body
+    published = len(clearance_events(s, application))
+    decided = no_filing(s, case_id, etag=etag, key=key)
+    validate_response(response_validator, "AmlFilingResult", decided.body)
+    assert (decided.body["state"], decided.body["revision"], decided.body["reviewer_id"], decided.body["reason"]) == (
+        "no_filing", None, s.actor("aml-supervisor"), "合成理由：改採關係限制")
+    assert decided.etag == f'"{shown["version"] + 1}"'
+    replay = no_filing(s, case_id, etag=etag, key=key)
+    assert replay.body == decided.body
+    assert no_filing(s, case_id, expect=(409,)).body["code"] == "filing_already_settled"
+    history = s.call("aml-officer", "GET", path).body
+    validate_response(response_validator, "AmlFilingHistory", history)
+    assert (history["revisions"], history["no_filing_decisions"]) == ([], [decided.body])
+    page = s.call("aml-supervisor", "GET", "/aml/filings?view=monitoring").body
+    validate_response(response_validator, "AmlFilingWorkList", page)
+    assert [row["state"] for row in page["items"]] == ["no_filing"] and filings(s, "awaiting_decision") == []
+
+    # Only the restricted filing read carries it: not the case view, an audit grant, an event or a business role.
+    current = read_case(s, case_id).body
+    assert current["actions"] == shown["actions"]
+    service, auditor = s.service("M04", "service"), ActorContext(s.world.tenant_id, str(uuid4()), frozenset({"internal_auditor"}))
+    service.grant_case_read(ActorContext(s.world.tenant_id, s.actor("aml-supervisor"), frozenset({"aml_supervisor"})), case_id,
+                            auditor.actor_id, reason_code="synthetic", expires_at=utc_now() + timedelta(hours=1))
+    secrets = ("no_filing", "不申報", decided.body["reason"])
+    for seen in (service.get_aml_case(auditor, case_id).data, s.world.events):
+        assert not [text for text in secrets if text in str(seen)]
+    for persona in (*BUSINESS_ROLES, "worker"):
+        denied = s.call(persona, "GET", path, expect=(403,)).body
+        assert not [text for text in secrets if text in str(denied)]
+    assert check_status(s, "sales", application) == status and len(clearance_events(s, application)) == published
+
+    assert act(s, case_id, "close_case", due_at=due).body["state"] == "closed"
+    assert filings(s) == []
+    assert s.call("aml-officer", "GET", path).body["no_filing_decisions"] == [decided.body]
+    assert not s.world.failures
+
+
+def test_s17_3_a_new_draft_reopens_the_judgement_and_a_handler_cannot_make_it(scenario):
+    s, config = scenario
+    _entry, case_id = restricted_case(s, config)
+    path, due = f"/aml/cases/{case_id}/filing", iso(s.now + timedelta(days=30))
+    proof = restricted(s, "合成申報附件")
+    act(s, case_id, "record_investigation", note=proof)
+    decide(s, case_id, "deny")
+
+    def draft(content):
+        return s.call("aml-officer", "POST", path, {"action": "draft", "content": content, "restricted_evidence_ids": [proof]},
+                      etag=read_case(s, case_id).etag)
+
+    first = no_filing(s, case_id).body
+    returned = draft("合成申報稿一")
+    assert act(s, case_id, "close_case", due_at=due, expect=(409,)).body["code"] == "filing_unresolved"
+    assert [row["state"] for row in filings(s, "awaiting_decision")] == ["draft"]
+    s.call("aml-supervisor", "POST", path, {"action": "return", "revision": 1, "reason": "合成退回",
+           "document_sha256": returned.body["document_sha256"]}, etag=returned.etag)
+    assert act(s, case_id, "close_case", due_at=due, expect=(409,)).body["code"] == "filing_unresolved"
+    second = no_filing(s, case_id).body
+    assert second["revision"] == 1 and [row["state"] for row in filings(s, "monitoring")] == ["no_filing"]
+    assert filings(s, "correction") == []
+
+    # The same person with both roles handled this case, or wrote one of its drafts.
+    service, tenant = s.service("M04", "service"), s.world.tenant_id
+    both = ActorContext(tenant, s.actor("aml-officer"), frozenset({"aml_officer", "aml_supervisor"}))
+    drafter = ActorContext(tenant, str(uuid4()), frozenset({"aml_officer", "aml_supervisor"}))
+    version = read_case(s, case_id).body["version"]
+    service.command_aml_filing(drafter, case_id, {"action": "draft", "content": "合成申報稿二", "restricted_evidence_ids": [proof]},
+                               expected_version=version, idempotency_key=str(uuid4()))
+    for handler in (both, drafter):
+        with pytest.raises(ForbiddenError) as refused:
+            service.command_aml_filing(handler, case_id, {"action": "no_filing", "reason": "合成", "restricted_evidence_ids": [proof]},
+                                       expected_version=version + 1, idempotency_key=str(uuid4()))
+        assert refused.value.code == "maker_checker_violation"
+
+    third = no_filing(s, case_id).body
+    # A decision not to file also withdraws the draft it judged.
+    s.call("aml-supervisor", "POST", path, {"action": "approve", "revision": 2, "reason": "合成", "document_sha256":
+           s.call("aml-officer", "GET", path).body["revisions"][1]["document_sha256"]}, etag=read_case(s, case_id).etag, expect=(409,))
+    assert s.call("aml-officer", "GET", path).body["no_filing_decisions"] == [first, second, third]
+    assert act(s, case_id, "close_case", due_at=due).body["state"] == "closed"
+
+
+@pytest.mark.parametrize("answer", ["lost_response", "correction_required"])
+def test_s17_3_a_sent_filing_cannot_be_declared_unnecessary(scenario, answer):
+    s, config = scenario
+    _entry, case_id = restricted_case(s, config)
+    path, proof = f"/aml/cases/{case_id}/filing", restricted(s, "合成申報附件")
+    act(s, case_id, "record_investigation", note=proof)
+    decide(s, case_id, "deny")
+    drafted = s.call("aml-officer", "POST", path, {
+        "action": "draft", "content": "合成申報全文", "restricted_evidence_ids": [proof]}, etag=read_case(s, case_id).etag)
+    ready = s.call("aml-supervisor", "POST", path, {"action": "approve", "revision": 1, "reason": "合成核准",
+                   "document_sha256": drafted.body["document_sha256"]}, etag=drafted.etag)
+    channel = s.service("M04", "filing_provider")
+    if answer == "lost_response":
+        channel.failure_mode = answer
+    else:
+        channel.outcome = answer
+    s.call("aml-officer", "POST", path, {"action": "submit", "revision": 1, "approval_sha256": ready.body["approval_sha256"]},
+           etag=ready.etag, expect=(200, 202))
+    assert no_filing(s, case_id, expect=(409,)).body["code"] == "filing_unresolved"
+    assert act(s, case_id, "close_case", due_at=iso(s.now + timedelta(days=30)), expect=(409,)).body["code"] == "filing_unresolved"
+    if answer == "correction_required":  # An unfinished correction does not hide what the channel asked for.
+        s.call("aml-officer", "POST", path, {"action": "correct", "correction_of": 1, "content": "合成補正稿",
+               "restricted_evidence_ids": [proof]}, etag=read_case(s, case_id).etag)
+        assert no_filing(s, case_id, expect=(409,)).body["code"] == "filing_unresolved"

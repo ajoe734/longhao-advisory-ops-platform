@@ -590,6 +590,29 @@ def _check(either, screening):
     return (screening.state, screening.manual_required), (job.status, job.last_error_code)
 
 
+def _settle(either, case, key=None, version=None):
+    version = version or either.service().get_aml_case(REVIEWER, case).data["version"]
+    return either.service().command_aml_filing(REVIEWER, case, dict(
+        action="no_filing", reason=REASON, restricted_evidence_ids=[NOTE]),
+        expected_version=version, idempotency_key=key or str(uuid4()))
+
+
+def _act(either, case, action, **fields):
+    version = either.service().get_aml_case(OFFICER, case).data["version"]
+    return either.service().add_aml_case_action(OFFICER, case, dict(
+        action=action, reason_code=action, restricted_note_asset_id=NOTE, **fields),
+        expected_version=version, idempotency_key=str(uuid4())).data
+
+
+def _denied(either):
+    hit = _start(either)
+    _dispatch(either)
+    _report(either, hit, "possible_match")
+    case, = either.service().list_aml_cases(OFFICER, state_filter="open").data["items"]
+    _decide(either, "deny")
+    return case["id"]
+
+
 TIMED_OUT = ("error", True), ("dead_letter", "screening_provider_timeout")
 TIMEOUT_AUDIT = [("m04.screening_provider_timeout", "manual_required", "screening_provider_timeout")]
 
@@ -715,7 +738,11 @@ def test_restriction_review_filing_and_closing_survive_restart(pg, monkeypatch):
         act(review, "close_case", due_at=due.isoformat())
     assert ready["state"] == pg.service().list_aml_filings(OFFICER).data["items"][0]["state"] == "approved"
 
-    # The other decided case never had a filing, so it can be closed.
+    # The other decided case never had a filing. A supervisor has to say so before it closes.
+    with pytest.raises(ConflictError) as undecided:
+        act(original, "close_case", due_at=due.isoformat())
+    assert undecided.value.code == "filing_undecided"
+    _settle(either, original)
     assert act(original, "close_case", due_at=due.isoformat())["state"] == "closed"
     clear = _start(either)
     _dispatch(either)
@@ -725,9 +752,92 @@ def test_restriction_review_filing_and_closing_survive_restart(pg, monkeypatch):
     worker = tasks.ReviewDueWorker(pg.service().repository)
     assert worker.run_once(tenant_id=T) == 0
     monkeypatch.setattr(tasks, "utc_now", lambda: due + timedelta(hours=1))
+    assert worker.run_once(tenant_id=T) == 0  # The review decided after the original carries the date from now on.
+    _settle(either, review)
+    act(review, "close_case", due_at=due.isoformat())
     assert [worker.run_once(tenant_id=T) for _ in range(2)] == [1, 0]
     scheduled = pg.db.execute("""SELECT case_id FROM aml.case_action WHERE action_code='open_related_review'
                                  AND actor_id=%s""", (SYSTEM_ACTOR_ID,)).fetchone()[0]
     opened = pg.service().get_aml_case(REVIEWER, str(scheduled)).data
-    assert opened["original_decision"]["case_id"] == original and opened["actions"][0]["reason_code"] == "scheduled_review"
+    assert opened["original_decision"]["case_id"] == review and opened["actions"][0]["reason_code"] == "scheduled_review"
     assert _clearances(either)[0][-1].decision == "approved"
+
+
+@pytest.mark.parametrize("later", ["none", "not_closed", "closed_with_a_later_date", "decided_after_the_date"])
+def test_review_date_follows_the_latest_supervisor_decision(either, monkeypatch, later):
+    from workers.tasks.aml_cft import tasks
+
+    first = _denied(either)
+    _settle(either, first)
+    due, next_due = (utc_now() + timedelta(days=days) for days in (30, 180))
+    _act(either, first, "close_case", due_at=due.isoformat())
+
+    def due_at(at):
+        listed = [row["id"] for row in either.service().list_aml_cases(OFFICER, view="review_due", as_of=at).data["items"]]
+        monkeypatch.setattr(tasks, "utc_now", lambda: at)
+        return listed, tasks.ReviewDueWorker(either.service().repository).run_once(tenant_id=T)
+
+    passed = due + timedelta(hours=1)
+    assert due_at(due - timedelta(days=1)) == ([], 0)
+    if later == "none":
+        assert due_at(passed) == ([first], 1)
+        assert due_at(passed)[1] == 0
+        return
+    second = _act(either, first, "open_related_review")["id"]
+    if later == "decided_after_the_date":
+        assert due_at(passed) == ([], 0)
+    _decide(either, "approve")
+    if later == "closed_with_a_later_date":
+        _settle(either, second)
+        _act(either, second, "close_case", due_at=next_due.isoformat())
+    before = _clearances(either)
+    assert [due_at(passed) for _ in range(2)] == [([], 0)] * 2
+    assert _clearances(either) == before and before[0][-1].decision == "approved"
+    if later == "closed_with_a_later_date":
+        assert due_at(next_due + timedelta(hours=1)) == ([second], 1)
+
+
+def test_decision_not_to_file_is_read_back_and_binds_to_the_drafts_it_judged(either):
+    case, due = _denied(either), (utc_now() + timedelta(days=30)).isoformat()
+
+    def version():
+        return either.service().get_aml_case(OFFICER, case).data["version"]
+
+    def refused(code):
+        with pytest.raises(ConflictError) as error:
+            _act(either, case, "close_case", due_at=due)
+        assert error.value.code == code
+
+    def listed():
+        return [(row["revision"], row["state"]) for row in either.service().list_aml_filings(OFFICER).data["items"]]
+
+    refused("filing_undecided")
+    assert listed() == [(None, "undecided")]
+    with pytest.raises(ForbiddenError):
+        either.service().command_aml_filing(OFFICER, case, dict(action="no_filing", reason=REASON, restricted_evidence_ids=[NOTE]),
+                                            expected_version=version(), idempotency_key=str(uuid4()))
+    asked = version()
+    first = _settle(either, case, "no-filing-01", asked)
+    assert first.data == dict(version=asked + 1, revision=None, state="no_filing", reviewer_id=REVIEWER.actor_id, reason=REASON,
+                              decided_at=first.data["decided_at"], restricted_evidence_ids=[NOTE])
+    replay = _settle(either, case, "no-filing-01", asked)
+    assert replay.data == first.data and replay.idempotency_replayed and version() == asked + 1
+    with pytest.raises(ConflictError) as reused:
+        either.service().command_aml_filing(REVIEWER, case, dict(action="no_filing", reason="另一理由", restricted_evidence_ids=[NOTE]),
+                                            expected_version=asked, idempotency_key="no-filing-01")
+    assert reused.value.code == "idempotency_conflict"
+    assert listed() == [(None, "no_filing")]
+    assert "no_filing" not in str(either.service().get_aml_case(OFFICER, case).data)
+    assert "decide_aml_case" not in either.service().get_aml_case(REVIEWER, case).data["allowed_actions"]
+
+    # A new draft reopens the question. The earlier decision stays on record and still replays.
+    _command(either.service(), case, DRAFT, version(), "draft-after")
+    refused("filing_unresolved")
+    assert listed() == [(1, "draft")]
+    assert _settle(either, case, "no-filing-01", asked).data == first.data
+    second = _settle(either, case)
+    assert second.data["revision"] == 1 and listed() == [(1, "no_filing")]
+    history = either.service().get_aml_filing(REVIEWER, case).data
+    assert history["no_filing_decisions"] == [first.data, second.data] and history["revisions"][0]["state"] == "draft"
+    assert _act(either, case, "close_case", due_at=due)["state"] == "closed"
+    assert either.service().get_aml_filing(OFFICER, case).data["no_filing_decisions"] == [first.data, second.data]

@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 459,
+  "schema_count": 461,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -23,11 +23,13 @@
     "AmlDeclarationRequest",
     "AmlFilingCommand",
     "AmlFilingHistory",
+    "AmlFilingResult",
     "AmlFilingRevision",
     "AmlFilingSummary",
     "AmlFilingWorkItem",
     "AmlFilingWorkList",
     "AmlNeutralStatus",
+    "AmlNoFilingDecision",
     "AmlOriginalDecision",
     "AmlPaymentReferralReceipt",
     "AmlPaymentReferralRequest",

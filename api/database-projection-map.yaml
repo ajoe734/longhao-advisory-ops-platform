@@ -164,11 +164,11 @@ resources:
     visibility: aml_role_only
   AmlFilingWorkItem:
     owner: M04
-    authority: [aml.filing_revision, aml.filing_decision, aml.filing_intent, aml.filing_receipt, aml.case_file]
+    authority: [aml.filing_revision, aml.filing_decision, aml.filing_intent, aml.filing_receipt, aml.case_file, aml.case_action]
     visibility: aml_role_only
   AmlFilingHistory:
     owner: M04
-    authority: [aml.filing_revision, aml.filing_evidence, aml.filing_decision, aml.filing_intent, aml.filing_receipt]
+    authority: [aml.filing_revision, aml.filing_evidence, aml.filing_decision, aml.filing_intent, aml.filing_receipt, aml.case_action]
     visibility: aml_role_only
   AmlCheckStatus:
     owner: M04

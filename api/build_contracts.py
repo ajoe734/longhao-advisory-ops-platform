@@ -76,13 +76,13 @@ op('M04','get','/aml/cases','list_aml_cases',None,'AmlCasePage','受限 AML 案�
                  {'in':'query','name':'view','required':False,'schema':{'type':'string','enum':['new_match','data_conflict','payment_exception','review_due','awaiting_supervisor']},'description':'受限佇列視圖'}])
 op('M04','get','/aml/cases/{aml_case_id}','get_aml_case',None,'AmlCase','檢視 AML 證據與審查紀錄','aml_officer,aml_supervisor')
 op('M04','post','/aml/cases/{aml_case_id}/actions','add_aml_case_action','AmlActionRequest','AmlCase','要求 EDD、補件、向主管升級、建立關聯複核或受限結案','aml_officer',cas=True,
-   description='以案件版本進行 compare-and-set。open_related_review 只用於已核決案件，回傳新案，原案與其版本不變。close_case 須附下次複核日，且申報已有收件回執或未曾建稿。')
+   description='以案件版本進行 compare-and-set。open_related_review 只用於已核決案件，回傳新案，原案與其版本不變。close_case 須附下次複核日，且申報已有收件回執，或主管已決定不申報且其後沒有新稿。')
 op('M04','get','/aml/filings','list_aml_filings',None,'AmlFilingWorkList','受限申報跨案工作清單','aml_officer,aml_supervisor',etag=False,
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'in':'query','name':'view','required':False,'schema':{'type':'string','enum':['awaiting_decision','awaiting_submission','awaiting_receipt','correction','monitoring']}}])
 op('M04','get','/aml/cases/{aml_case_id}/filing','get_aml_filing',None,'AmlFilingHistory','讀取受限申報版本、核決與原回執','aml_officer,aml_supervisor',
    description='只讀已存歷史並留調閱稽核，不聯絡申報通路。案件調閱授權不含此查詢。')
-op('M04','post','/aml/cases/{aml_case_id}/filing','command_aml_filing','AmlFilingCommand','AmlFilingSummary','受限申報建稿、核決、提交與補正','aml_officer,aml_supervisor',cas=True,
-   description='以案件版本進行 compare-and-set。建稿、補正與提交限專責，核准與退回限未經手的主管。沒有原回執時回 202，只能以原鍵查原，不得換鍵重送。正式通路與申報資格待 BIZ-AML-01 核定。',
+op('M04','post','/aml/cases/{aml_case_id}/filing','command_aml_filing','AmlFilingCommand','AmlFilingResult','受限申報建稿、核決、提交與補正，或決定不申報','aml_officer,aml_supervisor',cas=True,
+   description='以案件版本進行 compare-and-set。建稿、補正與提交限專責，核准、退回與不申報限未經手的主管。no_filing 是已核決案件的整案決定，須附理由與本案證據，原提交未取得收件回執時不得使用，其後建立新稿即須重新判斷。沒有原回執時回 202，只能以原鍵查原，不得換鍵重送。正式通路與申報資格待 BIZ-AML-01 核定。',
    success_description='已記錄')
 op('M04','post','/aml/cases/{aml_case_id}/decision','decide_aml_case','AmlDecisionRequest','BusinessClearance','受權人裁決與公司建立關係之 clearance','aml_supervisor',cas=True)
 op('M04','get','/applications/{application_id}/business-clearance','get_business_clearance',None,'BusinessClearance','僅輸出通過／待處理／不通過及有效期限','company_acceptor')
@@ -374,19 +374,22 @@ S['AmlFilingCommand']={'oneOf':[
  obj({'action':{'type':'string','const':'correct'},'content':FILING_TEXT,'restricted_evidence_ids':FILING_REFS,'correction_of':POS}),
  obj({'action':enum('approve','return'),'revision':POS,'document_sha256':SHA,'reason':FILING_TEXT}),
  obj({'action':{'type':'string','const':'submit'},'revision':POS,'approval_sha256':SHA}),
+ obj({'action':{'type':'string','const':'no_filing'},'reason':FILING_TEXT,'restricted_evidence_ids':FILING_REFS}),
 ]}
 filing_channel={'tenant_id':U,'submission_id':U,'provider':string(maxlen=160),'approval_sha256':SHA}
 filing_state=enum('draft','returned','approved','pending','accepted','correction_required')
 filing_summary={'version':POS,'revision':POS,'state':filing_state,'document_sha256':SHA,'approval_sha256':nullable(SHA),'submission_id':nullable(U),
  'receipt':nullable(obj({**filing_channel,'receipt_id':string(maxlen=500),'outcome':enum('accepted','correction_required')}))}
 add('AmlFilingSummary',filing_summary)
+add('AmlNoFilingDecision',{'version':POS,'revision':{**nullable(POS),'description':'決定當時的最新稿版，未曾建稿時為 null'},'state':{'type':'string','const':'no_filing'},'reviewer_id':U,'decided_at':T,'reason':FILING_TEXT,'restricted_evidence_ids':FILING_REFS})
+S['AmlFilingResult']={'oneOf':[ref('AmlFilingSummary'),ref('AmlNoFilingDecision')]}
 add('AmlFilingRevision',{**filing_summary,
  'document':obj({'tenant_id':U,'case_id':U,'revision':POS,'maker_id':U,'created_at':T,'content':FILING_TEXT,
   'evidence':arr({**arr({'type':'string'},2,2),'description':'依序為資產 UUID 與全文 SHA-256'},1,100),'correction_of':nullable(POS),'original_receipt_id':nullable(string(maxlen=500))}),
  'decision':nullable(obj({'document_sha256':SHA,'reviewer_id':U,'decided_at':T,'case_version':POS,'decision':enum('approve','return'),'reason':FILING_TEXT})),
  'intent':nullable(obj({**filing_channel,'submitted_by':U,'submitted_at':T})),'received_at':nullable(T)})
-add('AmlFilingHistory',{'version':POS,'revisions':{'type':'array','items':ref('AmlFilingRevision')}})
-add('AmlFilingWorkItem',{'case_id':U,'application_id':U,'case_state':enum('open','under_review','escalated','cleared','rejected','closed'),'case_version':POS,'revision':POS,'state':filing_state,'updated_at':T,'next_review_due_at':nullable(T)})
+add('AmlFilingHistory',{'version':POS,'revisions':{'type':'array','items':ref('AmlFilingRevision')},'no_filing_decisions':{'type':'array','items':ref('AmlNoFilingDecision')}})
+add('AmlFilingWorkItem',{'case_id':U,'application_id':U,'case_state':enum('open','under_review','escalated','cleared','rejected','closed'),'case_version':POS,'revision':nullable(POS),'state':enum('undecided','no_filing',*filing_state['enum']),'updated_at':T,'next_review_due_at':nullable(T)})
 add('AmlFilingWorkList',{'items':arr(ref('AmlFilingWorkItem'),0,200),'next_cursor':nullable(U)})
 resource('BusinessClearance',{'application_id':U,'customer_id':U,'decision':enum('pending','approved','denied','expired'),'decided_at':nullable(T),'expires_at':nullable(T),'policy_version':string(maxlen=80)})
 # M05-06

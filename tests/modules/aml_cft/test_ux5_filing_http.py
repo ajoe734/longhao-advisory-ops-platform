@@ -78,7 +78,7 @@ def test_filing_dispatch(filing, method):
         assert response.headers["idempotency-replayed"] == "false"
         filing.flow.check(["draft"], 1, 0)
     else:
-        assert response.json() == {"version": 1, "revisions": []}
+        assert response.json() == {"version": 1, "revisions": [], "no_filing_decisions": []}
         assert response.headers["etag"] == '"1"'
         assert "idempotency-replayed" not in response.headers
         filing.flow.check([], 0, 0, reads=1)

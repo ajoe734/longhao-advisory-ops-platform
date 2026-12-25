@@ -23,6 +23,7 @@ from .domain import (
     ForbiddenError,
     IdempotencyReceipt,
     Job,
+    NO_FILING,
     NotFoundError,
     OutboxEvent,
     PreconditionRequiredError,
@@ -59,8 +60,8 @@ _RECOMMENDATIONS = {"exclude_match", "enhanced_review", "restrict", "maintain", 
 _RESTRICTION_SCOPES = {"new_relationship", "payment_refund", "service_delivery"}
 _CASE_VIEWS = {"new_match", "data_conflict", "payment_exception", "review_due", "awaiting_supervisor"}
 _FILING_VIEWS = {
-    "awaiting_decision": {"draft"}, "awaiting_submission": {"approved"}, "awaiting_receipt": {"pending"},
-    "correction": {"returned", "correction_required"}, "monitoring": {"accepted"},
+    "awaiting_decision": {"undecided", "draft"}, "awaiting_submission": {"approved"}, "awaiting_receipt": {"pending"},
+    "correction": {"returned", "correction_required"}, "monitoring": {"accepted", "no_filing"},
 }
 _EXCEPTION_RESULTS = {"possible_match", "confirmed_match", "identity_conflict", "edd_required"}
 _AML_ROLES = {"aml_officer", "aml_supervisor"}
@@ -90,6 +91,14 @@ _PENDING_VALIDITY = timedelta(days=1)
 _INFORMATION_VALIDITY = timedelta(days=7)
 _DENIED_VALIDITY = timedelta(days=365)
 _APPROVE_VALIDITY_DEFAULT = timedelta(days=180)
+
+
+def _no_filing_decisions(state: StoreState, case: AmlCaseFile) -> list[AmlCaseAction]:
+    return sorted(
+        (row for row in state.case_actions.values()
+         if row.tenant_id == case.tenant_id and row.case_id == case.id and row.action_code == NO_FILING),
+        key=lambda row: row.case_version,
+    )
 
 
 @dataclass(frozen=True)
@@ -554,14 +563,19 @@ class AmlCftService:
 
     @staticmethod
     def _require_closable(state: StoreState, case: AmlCaseFile) -> None:
-        """S17.3: the relationship decision and any filing are settled before closing."""
+        """S17.3: closing needs the relationship decision, plus an accepted receipt or a decision not to file."""
         if case.state == "closed":
             raise ConflictError("case is already closed", code="case_already_resolved")
         if case.state not in _CASE_RESOLVED:
             raise ConflictError("case is not decided yet", code="case_not_decided")
         history = state.filings.get((case.tenant_id, case.id), [])
-        if history and history[-1].state != "accepted":
-            raise ConflictError("the filing has no accepted receipt yet", code="filing_unresolved")
+        if history and history[-1].state == "accepted":
+            return
+        if filing.standing_no_filing(history, _no_filing_decisions(state, case)) is None:
+            raise ConflictError(
+                "no accepted receipt and no current decision not to file",
+                code="filing_unresolved" if history else "filing_undecided",
+            )
 
     def command_aml_filing(
         self, context: ActorContext, aml_case_id: str, body: dict[str, Any], *,
@@ -573,7 +587,7 @@ class AmlCftService:
         self._authorize_staff(context, _AML_ROLES, action=operation, correlation_id=correlation_id)
         body = deepcopy(body)
         action = filing.action_for(body)
-        roles = {"aml_supervisor"} if action in {"approve", "return"} else {"aml_officer"}
+        roles = {"aml_supervisor"} if action in {"approve", "return", "no_filing"} else {"aml_officer"}
         self._authorize_staff(context, roles, action=operation, correlation_id=correlation_id)
         context = replace(context, actor_id=require_uuid(context.actor_id, "actor_id"))
         case_id = require_uuid(aml_case_id, "aml_case_id")
@@ -589,11 +603,17 @@ class AmlCftService:
         def mutate(state: StoreState) -> _Outcome:
             case = self._stored_case(state, *scope)
             self._cas(case.version, expected_version)
+            history = state.filings.setdefault(scope, [])
+            if action == "no_filing":
+                decision = filing.decline(
+                    history, _no_filing_decisions(state, case), case, context.actor_id, body, self._clock(), self.evidence,
+                )
+                state.case_actions[(context.tenant_id, decision.id)] = decision
+                return self._filing_outcome(case, filing.no_filing_summary(decision), "decide_no_aml_filing")
             revision = filing.advance(
-                state.filings.setdefault(scope, []), case, context.actor_id, body,
-                self._clock(), self.evidence, self.filing_provider,
+                history, case, context.actor_id, body, self._clock(), self.evidence, self.filing_provider,
             )
-            return self._filing_outcome(case, revision, f"{action}_aml_filing")
+            return self._filing_outcome(case, filing.summary(revision), f"{action}_aml_filing")
 
         # Commit the immutable intent, audit, outbox and command receipt before any remote call.
         result = self._run_command(context, operation, key, request, correlation_id, mutate, filing_case_id=case_id)
@@ -621,7 +641,7 @@ class AmlCftService:
                 raise ConflictError("receipt already recorded", code="duplicate_filing_receipt")
             state.filing_receipts[receipt_key] = receipt.submission_id
             history[index] = replace(original, case_version=case.version + 1, receipt=receipt, received_at=self._clock())
-            return self._filing_outcome(case, history[index], "record_aml_filing_receipt")
+            return self._filing_outcome(case, filing.summary(history[index]), "record_aml_filing_receipt")
 
         # Race-safe even when lookup and the original response arrive simultaneously.
         record_key = canonical_hash(["record_aml_filing_receipt", context.tenant_id, receipt.submission_id])
@@ -634,11 +654,11 @@ class AmlCftService:
             idempotency_replayed=result.idempotency_replayed or confirmed.idempotency_replayed,
         )
 
-    def _filing_outcome(self, case: AmlCaseFile, row: FilingRevision, action: str) -> _Outcome:
-        case.version = row.case_version
+    def _filing_outcome(self, case: AmlCaseFile, summary: dict[str, Any], action: str) -> _Outcome:
+        case.version = summary["version"]
         case.updated_at = self._clock()
         return _Outcome(
-            filing.summary(row), 202 if row.state == "pending" else 200, "aml_case", case.id, case.version,
+            summary, 202 if summary["state"] == "pending" else 200, "aml_case", case.id, case.version,
             events=(("aml.case_changed", case.id, case.version, case_changed_payload(case)),),
             audit_action=action,
         )
@@ -657,7 +677,10 @@ class AmlCftService:
             history = state.filings.get((context.tenant_id, case_id), [])
             self._audit(state, context, operation, "aml_case", case_id, case.version, correlation_id, "succeeded")
             return ServiceResponse(
-                {"version": case.version, "revisions": [filing.detail(row) for row in history]},
+                {
+                    "version": case.version, "revisions": [filing.detail(row) for row in history],
+                    "no_filing_decisions": [filing.no_filing_summary(row) for row in _no_filing_decisions(state, case)],
+                },
                 etag=self._etag(case.version),
             )
 
@@ -854,7 +877,9 @@ class AmlCftService:
     def _case_detail(self, state: StoreState, case: AmlCaseFile, context: ActorContext) -> dict[str, Any]:
         screenings = [state.screenings[(case.tenant_id, ref)] for ref in case.screening_ids]
         actions = sorted(
-            (row for (tenant, _), row in state.case_actions.items() if tenant == case.tenant_id and row.case_id == case.id),
+            # Whether to file is shown by the dedicated filing read only. An audit grant opens this view.
+            (row for (tenant, _), row in state.case_actions.items()
+             if tenant == case.tenant_id and row.case_id == case.id and row.action_code != NO_FILING),
             key=lambda row: row.occurred_at,
         )
         # A time-boxed audit grant covers this case only, never the original one.
@@ -1082,7 +1107,10 @@ class AmlCftService:
         self, context: ActorContext, *, view: str | None = None, cursor: str | None = None,
         limit: int = 50, correlation_id: str | None = None,
     ) -> ServiceResponse:
-        """S17.3 work list. Filing progress stays out of the generic case list and audit grants."""
+        """S17.3 work list. Filing progress stays out of the generic case list and audit grants.
+
+        A decided case without any draft is listed until it closes: a supervisor still has to say whether to file.
+        """
         operation = "list_aml_filings"
         self._authorize_staff(context, _AML_ROLES, action=operation, correlation_id=correlation_id)
         if view is not None and view not in _FILING_VIEWS:
@@ -1095,9 +1123,16 @@ class AmlCftService:
 
         def query(state: StoreState) -> ServiceResponse:
             current = dict(state.filing_states)
-            for key, history in state.filings.items():
+            for key, case in state.cases.items():
+                history = state.filings.get(key, [])
                 if history:
                     current[key] = (history[-1].document.revision, history[-1].state)
+                if filing.standing_no_filing(history, _no_filing_decisions(state, case)):
+                    current[key] = (len(history), "no_filing")
+                if case.state in {"cleared", "rejected"}:
+                    current.setdefault(key, (0, "undecided"))
+                elif current.get(key, (1, ""))[0] == 0:
+                    del current[key]
             rows = sorted(
                 (case_id, revision, filing_state) for (tenant, case_id), (revision, filing_state) in current.items()
                 if tenant == context.tenant_id and (cursor is None or case_id > cursor)
@@ -1108,7 +1143,7 @@ class AmlCftService:
                 case = self._stored_case(state, context.tenant_id, case_id)
                 items.append({
                     "case_id": case.id, "application_id": case.application_id, "case_state": case.state,
-                    "case_version": case.version, "revision": revision, "state": filing_state,
+                    "case_version": case.version, "revision": revision or None, "state": filing_state,
                     "updated_at": wire_time(case.updated_at),
                     "next_review_due_at": wire_time(case.next_review_due_at) if case.next_review_due_at else None,
                 })

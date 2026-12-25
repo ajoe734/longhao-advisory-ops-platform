@@ -19,13 +19,23 @@ def active_case(state: StoreState, tenant_id: str, application_id: str, customer
     ), None)
 
 
+def standing_decision_case(state: StoreState, tenant_id: str, application_id: str) -> str | None:
+    """The case of the latest supervisor decision. Automatic results name no case and returns decide nothing."""
+    rows = (state.clearances[(tenant_id, ref)]
+            for ref in reversed(state.clearance_by_application.get((tenant_id, application_id), [])))
+    return next((row.case_id for row in rows if row.case_id and row.decision in {"approved", "denied"}), None)
+
+
 def review_is_due(state: StoreState, case: AmlCaseFile, now: datetime) -> bool:
-    """The recorded date of a decided case has passed and no later case took the review up."""
+    """The recorded date has passed on the case whose decision stands, and no review is open.
+
+    A later decision replaces the earlier one together with its date, whenever that later case was opened.
+    """
     due = case.next_review_due_at
-    return due is not None and due <= now and case.state in RESOLVED_STATES and not any(
-        other.application_id == case.application_id and other.customer_id == case.customer_id
-        and (other.state not in RESOLVED_STATES or other.opened_at >= due)
-        for (tenant, _), other in state.cases.items() if tenant == case.tenant_id
+    return (
+        due is not None and due <= now and case.state in RESOLVED_STATES
+        and standing_decision_case(state, case.tenant_id, case.application_id) in {None, case.id}
+        and active_case(state, case.tenant_id, case.application_id, case.customer_id) is None
     )
 
 

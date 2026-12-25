@@ -932,8 +932,8 @@
     "path": "/aml/cases/{aml_case_id}/filing",
     "operation_id": "command_aml_filing",
     "request": "AmlFilingCommand",
-    "response": "AmlFilingSummary",
-    "summary": "受限申報建稿、核決、提交與補正",
+    "response": "AmlFilingResult",
+    "summary": "受限申報建稿、核決、提交與補正，或決定不申報",
     "roles": [
       "aml_officer",
       "aml_supervisor"

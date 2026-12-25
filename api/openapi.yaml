@@ -3544,7 +3544,7 @@ paths:
       x-resource-ownership: tenant_and_scope
       x-audit-action: m04.add_aml_case_action
       x-idempotency-required: true
-      description: 以案件版本進行 compare-and-set。open_related_review 只用於已核決案件，回傳新案，原案與其版本不變。close_case 須附下次複核日，且申報已有收件回執或未曾建稿。
+      description: 以案件版本進行 compare-and-set。open_related_review 只用於已核決案件，回傳新案，原案與其版本不變。close_case 須附下次複核日，且申報已有收件回執，或主管已決定不申報且其後沒有新稿。
       responses:
         '200':
           description: 成功
@@ -3706,7 +3706,7 @@ paths:
           $ref: '#/components/responses/Error503'
     post:
       operationId: command_aml_filing
-      summary: 受限申報建稿、核決、提交與補正
+      summary: 受限申報建稿、核決、提交與補正，或決定不申報
       tags:
       - M04
       security:
@@ -3726,7 +3726,8 @@ paths:
       x-resource-ownership: tenant_and_scope
       x-audit-action: m04.command_aml_filing
       x-idempotency-required: true
-      description: 以案件版本進行 compare-and-set。建稿、補正與提交限專責，核准與退回限未經手的主管。沒有原回執時回 202，只能以原鍵查原，不得換鍵重送。正式通路與申報資格待 BIZ-AML-01 核定。
+      description: 以案件版本進行 compare-and-set。建稿、補正與提交限專責，核准、退回與不申報限未經手的主管。no_filing 是已核決案件的整案決定，須附理由與本案證據，原提交未取得收件回執時不得使用，其後建立新稿即須重新判斷。沒有原回執時回
+        202，只能以原鍵查原，不得換鍵重送。正式通路與申報資格待 BIZ-AML-01 核定。
       responses:
         '200':
           description: 已記錄
@@ -3742,7 +3743,7 @@ paths:
           content: &id004
             application/json:
               schema:
-                $ref: '#/components/schemas/AmlFilingSummary'
+                $ref: '#/components/schemas/AmlFilingResult'
         '400':
           $ref: '#/components/responses/Error400'
         '401':
@@ -20108,6 +20109,18 @@ components:
         - action
         - revision
         - approval_sha256
+      - type: object
+        additionalProperties: false
+        properties:
+          action:
+            type: string
+            const: no_filing
+          reason: *id047
+          restricted_evidence_ids: *id048
+        required:
+        - action
+        - reason
+        - restricted_evidence_ids
     AmlFilingSummary:
       type: object
       additionalProperties: false
@@ -20167,6 +20180,35 @@ components:
       - approval_sha256
       - submission_id
       - receipt
+    AmlNoFilingDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        version: *id017
+        revision:
+          anyOf:
+          - *id017
+          - type: 'null'
+          description: 決定當時的最新稿版，未曾建稿時為 null
+        state:
+          type: string
+          const: no_filing
+        reviewer_id: *id001
+        decided_at: *id015
+        reason: *id047
+        restricted_evidence_ids: *id048
+      required:
+      - version
+      - revision
+      - state
+      - reviewer_id
+      - decided_at
+      - reason
+      - restricted_evidence_ids
+    AmlFilingResult:
+      oneOf:
+      - $ref: '#/components/schemas/AmlFilingSummary'
+      - $ref: '#/components/schemas/AmlNoFilingDecision'
     AmlFilingRevision:
       type: object
       additionalProperties: false
@@ -20285,9 +20327,14 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AmlFilingRevision'
+        no_filing_decisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlNoFilingDecision'
       required:
       - version
       - revisions
+      - no_filing_decisions
     AmlFilingWorkItem:
       type: object
       additionalProperties: false
@@ -20304,8 +20351,21 @@ components:
           - rejected
           - closed
         case_version: *id017
-        revision: *id017
-        state: *id049
+        revision:
+          anyOf:
+          - *id017
+          - type: 'null'
+        state:
+          type: string
+          enum:
+          - undecided
+          - no_filing
+          - draft
+          - returned
+          - approved
+          - pending
+          - accepted
+          - correction_required
         updated_at: *id015
         next_review_due_at:
           anyOf:

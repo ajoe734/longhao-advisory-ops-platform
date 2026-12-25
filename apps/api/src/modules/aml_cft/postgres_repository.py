@@ -25,7 +25,7 @@ from .domain import (
     AmlCaseAction, AmlCaseFile, AmlCaseReadGrant, AmlDeclaration, AmlScreening,
     AuditEvent, BusinessClearance, ConflictError, DependencyUnavailableError, FilingDecision,
     FilingDocument, FilingIntent, FilingReceipt, FilingRevision, IdempotencyReceipt,
-    InboxReceipt, Job, OutboxEvent, SYSTEM_ACTOR_ID, StaleVersionError,
+    InboxReceipt, Job, NO_FILING, OutboxEvent, SYSTEM_ACTOR_ID, StaleVersionError,
     ValidationError, canonical_hash, new_id, require_uuid, utc_now, wire_time,
 )
 from .repository import AssetLocation, RestrictedArchive, Scope, StoreState, T
@@ -185,7 +185,8 @@ class _Unit:
     def load(self):
         state = StoreState()
         area = self.scope.area
-        if area in ("domain", "dispatch", "inbox", "clearance"):
+        # The case list needs them to tell which decision, and so which review date, stands.
+        if area in ("domain", "dispatch", "inbox", "clearance") or area == "cases" and not self.scope.case_id:
             for row in self.rows("SELECT * FROM aml.business_clearance WHERE tenant_id=%s ORDER BY version,created_at,id"):
                 c = BusinessClearance(**row)
                 state.clearances[self.tenant, c.id] = c
@@ -308,6 +309,12 @@ class _Unit:
                     item = replace(item, receipt=receipt, received_at=r["received_at"], case_version=version)
                     state.filing_receipts[self.tenant, receipt.provider, receipt.receipt_id] = receipt.submission_id
                 history[i] = self.stages[version] = item
+        for action in state.case_actions.values():
+            if action.action_code == NO_FILING:
+                version = action.case_version
+                _require(version <= state.cases[scope].version and version not in self.stages
+                         and action.filing_revision <= len(history))
+                self.stages[version] = action
 
     def load_filing_states(self, state):
         # Progress only. No filing text, reason or attachment is decrypted for a work list.
@@ -322,6 +329,12 @@ class _Unit:
             WHERE r.tenant_id=%s ORDER BY r.case_id, r.revision DESC
         """):
             state.filing_states[self.tenant, r["case_id"]] = (r["revision"], r["state"])
+        for r in self.rows("SELECT * FROM aml.case_action WHERE tenant_id=%s AND action_code=%s", NO_FILING):
+            key = self.tenant, r["case_id"]
+            revision, current = state.filing_states.get(key, (0, None))
+            # A later draft reopens the question. A sent filing or a case without drafts needs no lookup.
+            if current is None or current in ("draft", "returned", "approved") and self.case_action(r).filing_revision == revision:
+                state.filing_states[key] = (revision, "no_filing")
 
     def load_declarations(self, state, query, *params):
         for row in self.rows(query, *params):
@@ -433,13 +446,16 @@ class _Unit:
             stage = self.stages.get(ref["version"])
             _require(stage)
             if operation == "command_aml_filing":
-                _require(not stage.receipt and bool(stage.intent) == bool(intent))
-                if not stage.intent:
-                    owner = stage.decision.reviewer_id if stage.decision else stage.document.maker_id
-                    _require(actor == owner)
+                if isinstance(stage, AmlCaseAction):
+                    _require(not intent and stage.actor_id == actor)
+                else:
+                    _require(not stage.receipt and bool(stage.intent) == bool(intent))
+                    if not stage.intent:
+                        owner = stage.decision.reviewer_id if stage.decision else stage.document.maker_id
+                        _require(actor == owner)
             else:
-                _require(stage.receipt and stage.intent.submitted_by == actor)
-            response = filing.summary(stage)
+                _require(isinstance(stage, FilingRevision) and stage.receipt and stage.intent.submitted_by == actor)
+            response = filing.no_filing_summary(stage) if isinstance(stage, AmlCaseAction) else filing.summary(stage)
         else:
             stored = json.loads(self.get(ref["asset_id"]))
             _require(stored["binding"] == canonical_hash([self.tenant, actor, operation, key, row["request_sha256"]]))
@@ -665,7 +681,8 @@ class _Unit:
         for row in linked("case_action"):
             if not row["action_code"].startswith("decision_") and row["actor_id"] != SYSTEM_ACTOR_ID:
                 state.cases[self.tenant, row["case_id"]].maker_actor_ids.add(row["actor_id"])
-            if self.scope.area == "cases" and case_id:
+            if case_id and (self.scope.area == "cases"
+                            or self.scope.area in ("domain", "filing") and row["action_code"] == NO_FILING):
                 state.case_actions[self.tenant, row["id"]] = self.case_action(row)
         for row in self.rows("""
             SELECT h.target_id,h.reason_code FROM core.legal_hold h WHERE h.tenant_id=%s
@@ -706,6 +723,7 @@ class _Unit:
             data = asdict(action)
             detail = {k: data.pop(k) for k in ("reason_code", "restricted_note_asset_id", "restricted_evidence_ids",
                                                "due_at", "independent_reviewer_id", "requested_items", "recommendation",
-                                               "restriction_scope", "release_conditions", "related_case_id")}
+                                               "restriction_scope", "release_conditions", "related_case_id",
+                                               "reason", "filing_revision", "case_version")}
             self.insert("aml.case_action", **data,
                         restricted_detail_ciphertext=self.archive.seal(self.tenant, action.id, _json(detail)))
