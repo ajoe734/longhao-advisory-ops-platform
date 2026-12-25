@@ -8,6 +8,7 @@ import type { ReconciliationItem, Refund, RevenueRun } from "../features/finance
 import {
   financeRequest, type CommissionRefundTrace, type PaymentTrace, type ReconciliationSource, type RefundImpact,
 } from "../features/finance/api";
+import { Differences } from "../features/finance/Differences";
 import { ExpenditureWorkspace } from "../features/finance/Expenditure";
 import { CloseWorkspace } from "../features/finance/PeriodClose";
 import { FinanceCommandForm, List, Lookup, useFinanceRecord } from "../features/finance/workspace";
@@ -39,7 +40,20 @@ function FinanceWorkspaceNavigation({ current }: { current: "reconciliation" | "
   </nav>;
 }
 
-export function FinanceReconciliationScreen({ fetcher, search }: ScreenProps) {
+export function FinanceReconciliationScreen(props: ScreenProps) {
+  const query = new URLSearchParams(props.search);
+  // The Windows and Chrome probes pin the plain route word by word, so the full S15.1 page opens beside it.
+  if (query.get("view") === "differences") {
+    return <>
+      <FinanceWorkspaceNavigation current="reconciliation" />
+      <Differences fetcher={props.fetcher} item={query.get("item")} />
+      <PaymentLookup fetcher={props.fetcher} />
+    </>;
+  }
+  return <ReconciliationQueue {...props} />;
+}
+
+function ReconciliationQueue({ fetcher, search }: ScreenProps) {
   const [id, setId] = useState(() => new URLSearchParams(search).get("item") ?? "");
   const path = "/finance/reconciliation-items/" + encodeURIComponent(id);
   const { record, error, reload } = useFinanceRecord<ReconciliationSource>(fetcher, id ? path + "/source" : null);

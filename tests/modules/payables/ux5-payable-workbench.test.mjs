@@ -36,6 +36,9 @@ from modules.payables.domain import CREATE, VERIFY, SUBMIT, APPROVE, payable_id
 from test_commands import Case, Source, MAKER, CHECKER, TENANT
 from test_http import ROOT, OPERATOR, REVIEWER, write
 
+# What other records say about the payable. It is answered on every read and never stored with it.
+DERIVED = ("cost_status", "payment_batch_id", "similar_payable_ids")
+
 def identity(actor):
     return dict(tenant_id=str(actor.tenant_id), actor_id=str(actor.actor_id), actor_type=actor.actor_type,
                 roles=sorted(actor.roles), enabled=actor.enabled)
@@ -49,14 +52,14 @@ def checked(request, actor, key, operation, uid):
     if response.is_success:
         assert response.headers["etag"] == '"%s"' % data["version"]
         assert data["payment_status"] == "not_initiated" and data["simulation_only"] is True
-        assert row.state == {k:v for k,v in data.items() if k not in ("version", "payable_id")}
+        assert row.state == {k:v for k,v in data.items() if k not in ("version", "payable_id", *DERIVED)}
         assert str(uid) == data["payable_id"] and row.version == data["version"]
     if operation and response.is_success:
         assert response.headers["idempotency-replayed"] == "false"
         assert case.counts() == (len(before[0])+int(operation==CREATE), len(before[1])+1, len(before[2])+1, len(before[3])+1)
         receipt = after[1][TENANT, actor.actor_id, operation, key].result
         audit, event = after[2][-1], after[3][-1]
-        assert receipt.response == data and receipt.event_ids == (event.event_id,)
+        assert receipt.response == {k:v for k,v in data.items() if k not in DERIVED} and receipt.event_ids == (event.event_id,)
         assert receipt.version == event.aggregate_version == event.sequence_no == row.version
         assert audit.action == operation and audit.outcome == "success" and audit.classification == "financial"
         assert audit.actor_id == actor.actor_id and audit.resource_id == event.aggregate_id == uid

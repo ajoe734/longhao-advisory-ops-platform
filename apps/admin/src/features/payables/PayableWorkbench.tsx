@@ -16,7 +16,7 @@ export interface PayableWorkbenchProps {
 
 const status = { draft: "草稿", verified: "已核對", submitted: "待異人覆核", approved: "已核准" };
 export const payments: Record<Payable["payment_status"], string> = {
-  not_initiated: "尚未付款", in_batch: "已入批次，待覆核", unknown: "結果未知，待查原筆", not_executed: "確認未執行，待重送",
+  not_initiated: "尚未支付", in_batch: "已入批次，待覆核", unknown: "結果未知，待查原筆", not_executed: "確認未執行，待重送",
   failed: "付款失敗，待修正", paid: "已付款" };
 export const costs: Record<Payable["cost_status"], string> = {
   pending: "待歸集，缺成本動因或分攤版本", basis_recorded: "已有分攤依據，待歸集", assigned: "已核准歸集" };

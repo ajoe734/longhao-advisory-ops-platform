@@ -17,9 +17,10 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import SyntheticWorld, existing_world, latest_event
@@ -625,8 +626,6 @@ def close_month(s: Seeder, business: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------- finance operations (M14)
 def finance_operations(s: Seeder, onboarded: dict[str, Any], month: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
     """An accounting export, a settlement import with one unmatched line, a refund request awaiting the checker."""
-    from decimal import Decimal
-
     from modules.finance_control.ports import SettlementLine
 
     # The stray line below blocks the month, and a blocked month cannot be exported.
@@ -674,6 +673,39 @@ def finance_operations(s: Seeder, onboarded: dict[str, Any], month: dict[str, An
 
 
 # --------------------------------------------------------- service cases (M13)
+def spending_inbox(s: Seeder) -> list[str]:
+    """S15.3 originals to claim: supplier vouchers with acceptance, a verified account each and a trial policy.
+
+    Two suppliers are paid at once. The third never answers, so its payment stays unknown. Nothing is claimed here.
+    """
+    from modules.finance.ports import PayeeAccount, PaymentResult
+    from modules.payables.ports import Acceptance, Money, TrialPolicy, Voucher
+
+    tenant = UUID(s.world.tenant_id)
+    vouchers, accounts, rail = (s.service("M14", name) for name in ("vouchers", "supplier_accounts", "payment_rail"))
+    vouchers.put(TrialPolicy(tenant_id=tenant, approval_version="trial-tbd", ceiling=Money(amount="100000.00", currency="TWD"),
+                             tax_version="trial-tbd", tax_code="SYN-A", tax_rate="0.05"))
+    first = s.now.date().replace(day=1)
+    listed = []
+    for index, (category, center, untaxed) in enumerate((("data", "research", "12000.00"), ("ai", "research", "3000.00"),
+                                                         ("premises", "operations", "50000.00"))):
+        supplier, amount = uuid4(), Decimal(untaxed)
+        row = Voucher(tenant_id=tenant, voucher_id=uuid4(), version=1, supplier_id=supplier, supplier_version=1,
+                      gross=Money(amount=f"{amount * Decimal('1.05'):.2f}", currency="TWD"), untaxed_amount=untaxed,
+                      tax_amount=f"{amount * Decimal('0.05'):.2f}", tax_code="SYN-A", period_start=first,
+                      period_end=date(first.year, first.month, 28), expense_category=category, cost_center=center,
+                      budget_cleared=True, account_verified=True)
+        vouchers.put(row, Acceptance(tenant_id=tenant, acceptance_id=uuid4(), version=1, voucher_id=row.voucher_id,
+                                     voucher_version=1, supplier_id=supplier, accepted=True))
+        accounts.put(PayeeAccount(tenant_id=tenant, supplier_id=supplier, supplier_version=1, verified=True,
+                                  masked_account=f"****{1001 + index}"))
+        if index < 2:
+            rail.outcomes[supplier] = PaymentResult(status="confirmed", reference=f"synthetic-rail-{index}",
+                                                    bank_line_ref=f"synthetic-bank-{index}", settled_on=s.now.date())
+        listed.append(str(row.voucher_id))
+    return listed
+
+
 def service_case(s: Seeder, onboarded: dict[str, Any], business: dict[str, Any], *, answer: bool) -> dict[str, Any]:
     """A member asks about the invoice; with ``answer`` the case is assigned, drafted, approved and sent."""
     member, customer = onboarded["member"], onboarded["customer_id"]
@@ -726,6 +758,7 @@ def run(client: Any, world: SyntheticWorld) -> dict[str, Any]:
     month = close_month(s, business)
     cases = [service_case(s, customers[0], business, answer=True), service_case(s, customers[1], business, answer=False)]
     finance = finance_operations(s, customers[0], month, cases[0])
+    spending_inbox(s)
     world.tick()
     return {"configuration": config, "business": business, "customers": customers, "research": research,
             "month_close": month, "service_cases": cases, "finance": finance, "requests": len(s.log),

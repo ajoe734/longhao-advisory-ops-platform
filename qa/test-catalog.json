@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 219,
+  "module_case_count": 221,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6473,6 +6473,75 @@
         "四版請款與同交易證據",
         "合成隔離、版本、權限與冪等負例"
       ]
+    },
+    {
+      "id": "UAT-UX5-LEDGER-04",
+      "requirement_id": "UC-15-C",
+      "module": "M14",
+      "title": "付款批次異人放行與原指令查詢",
+      "given": "已核准應付、已核實帳戶與合成付款端",
+      "when": "建立批次、異人放行、逾時後查原筆、確認未執行後重送",
+      "expected": "同一應付只有一筆有效指令；結果未知時不能再次付款；重送沿用原指令；銀行入帳後才標示已付款",
+      "operation_ids": [
+        "list_payables",
+        "list_payable_vouchers",
+        "list_payment_batches",
+        "get_payment_batch",
+        "create_payment_batch",
+        "decide_payment_batch",
+        "query_payment_batch",
+        "resend_supplier_payment"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-05",
+      "requirement_id": "UC-15-E",
+      "module": "M14",
+      "title": "成本單次歸集、預算三層與資產保證金異動",
+      "given": "已核准支出與核定預算",
+      "when": "分攤、補使用量重算、調整預算、處分資產及退回保證金",
+      "expected": "分攤加總等於來源成本；同筆支出只有一種成本紀錄；核准與外部證明齊備前異動不生效；歷次版本保留",
+      "operation_ids": [
+        "list_cost_allocations",
+        "create_cost_allocation",
+        "revise_cost_allocation",
+        "decide_cost_allocation",
+        "list_finance_budgets",
+        "create_finance_budget",
+        "revise_finance_budget",
+        "change_finance_budget",
+        "decide_finance_budget",
+        "list_finance_assets",
+        "create_finance_asset",
+        "revise_finance_asset",
+        "change_finance_asset",
+        "decide_finance_asset",
+        "list_finance_deposits",
+        "create_finance_deposit",
+        "revise_finance_deposit",
+        "change_finance_deposit",
+        "decide_finance_deposit"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
     }
   ]
 }
