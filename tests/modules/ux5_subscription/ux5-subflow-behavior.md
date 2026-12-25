@@ -484,6 +484,23 @@ G11 案例的退回步驟依新契約補上項目，斷言沒有更動，仍為 
 | `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py qa/test_ux_v4_profile.py` | 0 | 69 passed |
 | `validate_contracts.py`、`validate_docs.py` | 0 | 通過 |
 
+**8.4.3 客戶資料退回的更正項目，本機**：`c9b7f922968bf634ff9a6df4af9e156a180ba53b`，已合併 `origin/dev@8bc15462`（含 PR #558），其後只改本文件。以 `PYTHONPATH=.:apps/api/src` 執行。這一版**沒有跑託管 CI**，也不是送審候選。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| 修正前 `05ee884c` 的畫面，`node --test apps/admin/tests/subscription-change.test.mjs` | 1 | 17 passed、5 failed（都是新增案例；「伺服器拒絕」一案後來才加，未在舊版執行） |
+| `pytest tests/modules/ux5_subscription` | 0 | 42 passed、2 xfailed（G4、G11） |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py qa/test_ux_v4_profile.py qa/test_synthetic_world.py` | 0 | 112 passed |
+| `node --test apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 0 | 49 passed、2 skipped（需真實 Chrome，不算通過） |
+| `check_contract_generator_parity.py`、`validate_contracts.py`、`validate_docs.py`、`validate_sql.py` | 0 | 通過 |
+| `pytest tests/modules/customer_identity_application`（合併後、修正前的 `05ee884c`） | 1 | **285 passed、2 failed**，見下 |
+
+M01 套件的兩項失敗：
+
+- `c_e02_a_company_return_holds_*`：可重現，由本分支的契約造成，見 8.7。
+- `c_e02_a_supplement_waits_until_the_original_request_is_confirmed`：單獨重跑通過。它的重試間隔以真實時鐘計，自 2 秒起；當時主機負載約 12。推定為時間敏感，沒有進一步證實。M01 檔案與 `origin/dev` 相同。
+
 ### 8.7 尚未完成
 
 - G4，PR #558 已合併，等待 M01 寫入範圍。以 `strict xfail` 鎖定。
