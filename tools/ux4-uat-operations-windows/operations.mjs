@@ -368,7 +368,12 @@ export async function runBrowserOperations(args) {
     };
 
     const visitOn = async (targetPage, role, hashPath) => {
-      await targetPage.goto(`${origin}/admin/?as=${encodeURIComponent(role)}#${hashPath}`);
+      const dest = `${origin}/admin/?as=${encodeURIComponent(role)}#${hashPath}`;
+      if (targetPage.url() === dest) {
+        await targetPage.reload();
+      } else {
+        await targetPage.goto(dest);
+      }
       await targetPage.locator(".identity select").waitFor();
       assert.equal(await targetPage.locator(".identity select").inputValue(), role);
     };
@@ -1414,8 +1419,12 @@ export async function runBrowserOperations(args) {
           { signature: modelInfo.signature, audience: modelInfo.audience },
           { signature: pub.signature_id, audience: pub.audience_snapshot_id });
 
-        await ctx.page.getByRole("button", { name: "開啟發布報告", exact: true }).click();
+        const [deniedSignRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth(`/api/v1/report-versions/${modelInfo.version}`, "GET")),
+          ctx.page.getByRole("button", { name: "開啟發布報告", exact: true }).click(),
+        ]);
         ctx.interact("click", "開啟發布報告");
+        ctx.check("service_agent_sign_denied_403", deniedSignRes.status() === 403, 403, deniedSignRes.status());
         await ctx.page.waitForURL(url => url.hash === `#/report-versions/${modelInfo.version}/sign`);
         const [signVerRes] = await Promise.all([
           ctx.page.waitForResponse(matchAuth(`/api/v1/report-versions/${modelInfo.version}`, "GET")),
