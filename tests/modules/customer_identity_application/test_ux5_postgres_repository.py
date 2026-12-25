@@ -81,6 +81,7 @@ def cluster():
             db.execute((DB / "seeds/001_synthetic.sql").read_text())
             db.execute((DB / "proposals/M01/001_customer_identity_application.sql").read_text())
             db.execute((DB / "proposals/ux-v5/profile/customer-identity-persistence.sql").read_text())
+            db.execute((DB / "proposals/ux-v5/profile/registration-review.sql").read_text())
             db.execute("CREATE ROLE fixture_m01 LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m01")
             db.execute("CREATE ROLE wrong_module LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE longhao_m10")
             for tenant in (TENANT, OTHER):
@@ -414,12 +415,15 @@ def test_applications_touches_withdrawal_consent_and_alias(pg, operator, supervi
         b.customer_sources.set(TENANT, owner, [
             SourceSnapshot("contracts", "available", None, []), SourceSnapshot("finance", "available", None, []),
         ])
+    b.propose_customer_merge(operator, {
+        "source_customer_id": source, "target_customer_id": customer, "evidence_asset_ids": [PROOF_A], "reason_code": "fixture",
+    }, idempotency_key="merge-evidence")
     b.decide_customer_merge(supervisor, case["id"], {
         "decision": "approve", "reason_code": "fixture", "evidence_asset_ids": [PROOF_A],
-    }, expected_version=1, idempotency_key="merge-case")
+    }, expected_version=2, idempotency_key="merge-case")
     assert a.repository.atomic(lambda s: s.aliases[TENANT, source], scope=Scope.of(operator)) == customer
     assert pg.db.execute("SELECT evidence_role FROM customer.merge_case_evidence WHERE tenant_id=%s ORDER BY 1",
-                         (TENANT,)).fetchall() == [("proposal",), ("review",)]
+                         (TENANT,)).fetchall() == [("proposal",), ("proposal",), ("review",)]
 
 
 def test_inbox_sequence_gap_recovers_same_receipt_after_restart(pg, operator):
@@ -485,3 +489,354 @@ def test_schema_and_runtime_grants_are_required(pg):
     pg.db.execute("REVOKE UPDATE (provider_reference) ON customer.correction_request FROM longhao_m01")
     with pytest.raises(RuntimeError, match="schema"):
         pg.service()
+
+
+def _reviewer(actor=SUPERVISOR, *roles):
+    return ActorContext(TENANT, actor, frozenset(roles), principal_type="staff")
+
+
+def test_conclusions_checks_and_technical_work_survive_a_restart(pg, operator):
+    service, missing = pg.service(), str(uuid4())
+    body = _body(1)
+    body["attachments"][0].update(asset_id=missing, size_bytes=4)
+    assert _ingest(service, body).data["state"] == "attachment_unreadable"
+    opened = service.request_registration_sync_investigation(
+        operator, RID, {"reason_code": "fixture"}, expected_version=1, idempotency_key="investigate").data
+    assert opened["asset_ids"] == [missing]
+    with pytest.raises(ConflictError) as error:
+        pg.service().request_registration_sync_investigation(
+            operator, RID, {"reason_code": "again"}, expected_version=1, idempotency_key="investigate-2")
+    assert error.value.code == "investigation_already_open"
+    # The refused content is kept once, although the command itself is rolled back.
+    for _ in range(2):
+        with pytest.raises(ConflictError):
+            _ingest(pg.service(), dict(body, answers_version="changed"))
+    assert pg.db.execute("SELECT count(*), min(answers_version) FROM customer.registration_conflict").fetchone() == (1, "changed")
+
+    admin = _reviewer(SUPERVISOR, "platform_admin")
+    with pytest.raises(ConflictError) as error:
+        pg.service().resolve_registration_sync_investigation(
+            admin, opened["id"], {"outcome": "repaired", "reason_code": "fixture"}, expected_version=1, idempotency_key="settle-1")
+    assert error.value.code == "source_still_unverified"
+    repaired = pg.service()
+    for tenant in (TENANT, OTHER):
+        repaired.evidence.add(tenant, missing, sha256="a"*64, content="四")  # Three bytes, not the declared four.
+    with pytest.raises(ConflictError):
+        repaired.resolve_registration_sync_investigation(
+            admin, opened["id"], {"outcome": "repaired", "reason_code": "fixture"}, expected_version=1, idempotency_key="settle-2")
+    repaired.evidence.add(TENANT, missing, sha256="a"*64, content="abcd")
+    closed = repaired.resolve_registration_sync_investigation(
+        admin, opened["id"], {"outcome": "repaired", "reason_code": "fixture"}, expected_version=1, idempotency_key="settle-3").data
+    assert (closed["state"], closed["version"], closed["resolved_by"]) == ("repaired", 2, SUPERVISOR)
+
+    fresh = pg.service()
+    view = fresh.get_registration_review(operator, RID).data
+    assert (view["state"], view["blockers"]) == ("validated", ["source_conflict_open"])
+    assert [row["state"] for row in view["checks"]] == ["validated"] and view["investigations"][0]["state"] == "repaired"
+    # The received version is still what arrived. Only the appended check changed the current state.
+    assert pg.db.execute("SELECT status FROM customer.registration_version").fetchall() == [("attachment_unreadable",)]
+    for table in ("registration_check", "registration_conflict"):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            pg.db.execute(sql.SQL("DELETE FROM customer.{}").format(sql.Identifier(table)))
+    with psycopg.connect(pg.dsn) as db:
+        db.execute("SET LOCAL ROLE longhao_m01")
+        db.execute("SELECT set_config('app.tenant_id', %s, true)", (OTHER,))
+        for table in ("registration_review", "registration_check", "registration_conflict", "sync_investigation"):
+            assert db.execute(sql.SQL("SELECT * FROM customer.{}").format(sql.Identifier(table))).fetchall() == []
+
+
+def test_two_reviewers_record_one_acceptance_and_close_the_correction(pg, operator):
+    a, b = pg.service(), pg.service()
+    _ingest(a, _body(1))
+    ask = dict(requested_fields=["answers_version"], reason_code="fixture", note="internal only")
+    first = a.request_legendflow_correction(operator, RID, ask, expected_version=1, idempotency_key="ask-first").data
+    adapter = LocalLegendFlowCorrectionAdapter()
+    worker = LegendFlowCorrectionWorker(a.repository, adapter, scope=WORKER)
+    assert worker.run_once("one").processed == 1
+    more = b.request_legendflow_correction(
+        operator, RID, dict(requested_fields=["answers_version"], reason_code="clearer", supplements_request_id=first["id"]),
+        expected_version=1, idempotency_key="ask-more").data
+    assert more["supplements_request_id"] == first["id"] and "internal" not in str(adapter.requests)
+    _ingest(b, _body(2))
+    peer = _reviewer(SUPERVISOR, "kyc_reviewer")
+    calls = _race(
+        lambda: a.complete_registration_review(operator, RID, {"conclusion": "accepted"}, expected_version=2, idempotency_key="accept-a"),
+        lambda: b.complete_registration_review(peer, RID, {"conclusion": "accepted"}, expected_version=2, idempotency_key="accept-b"),
+    )
+    assert sorted(row.status for row in calls) == [201, 409]
+    done = next(row for row in calls if row.status == 201).data
+    assert pg.db.execute("""SELECT resolution, resolution_ref::text, resolved_by::text, internal_note
+                            FROM customer.correction_request ORDER BY created_at, internal_note NULLS LAST""").fetchall() == [
+        ("resolved", done["id"], done["reviewer_id"], "internal only"), ("resolved", done["id"], done["reviewer_id"], None)]
+    # The supplement was closed before it was sent, so a later run has nothing to send.
+    assert worker.run_once("two").processed == 0 and list(adapter.requests) == [first["id"]]
+    view = pg.service().get_registration_review(operator, RID).data
+    assert view["review_state"] == "checked" and view["reviews"][0]["registration_version"] == 2
+    _ingest(pg.service(), dict(_body(3), answer_sha256="b"*64))
+    assert pg.service().get_registration_review(operator, RID).data["review_state"] == "recheck_required"
+    assert pg.db.execute("SELECT count(*) FROM core.outbox WHERE event_type='customer.profile_updated'").fetchone() == (1,)
+
+
+def test_an_accepted_version_is_final_and_only_the_checked_one_lets_an_approval_count(pg, operator):
+    service = pg.service()
+    customer = create_customer(service, operator, PROOF_A, "hold-create").data["id"]
+    application = service.create_application(
+        customer_context(customer), application_body(customer), idempotency_key="hold-application").data["id"]
+    # The M03 decision is a fixture. Its own event is covered with the composed modules.
+    pg.db.execute("UPDATE customer.application SET kyc_status='approved' WHERE id=%s", (application,))
+
+    def shown():
+        view = pg.service().get_application(operator, application).data
+        return view["kyc_status"], view["version"]
+
+    def conclude(conclusion, version, key, **body):
+        return pg.service().complete_registration_review(
+            operator, RID, {"conclusion": conclusion, **body}, expected_version=version, idempotency_key=key)
+
+    doubt = {"item_codes": ["answers_version"], "reason_code": "fixture"}
+    status, start = shown()
+    assert status == "approved"
+    _ingest(pg.service(), _body(1))
+    assert shown() == ("refresh_required", start + 1)
+    assert conclude("not_accepted", 1, "doubt-before", **doubt).status == 201
+    assert conclude("accepted", 1, "accept-one").status == 201
+    assert shown() == ("approved", start + 2)
+    # The refused order was a service answer in memory and an index error here. Both are the same refusal now.
+    for conclusion, key, body in (("not_accepted", "doubt-after", doubt), ("accepted", "accept-two", {})):
+        with pytest.raises(ConflictError) as error:
+            conclude(conclusion, 1, key, **body)
+        assert error.value.code == "review_already_recorded"
+    assert "complete_registration_review" not in pg.service().get_registration_review(operator, RID).data["allowed_actions"]
+    assert pg.db.execute("SELECT conclusion FROM customer.registration_review ORDER BY conclusion").fetchall() == [
+        ("accepted",), ("not_accepted",)]
+
+    _ingest(pg.service(), dict(_body(2), answers_version="changed", answer_snapshot_asset_id=PROOF_B))
+    assert shown() == ("refresh_required", start + 3)
+    # M02 is told about every change of the condition, and M03's own decision is never rewritten.
+    assert pg.db.execute("SELECT count(*) FROM core.outbox WHERE event_type='customer.profile_updated'").fetchone() == (3,)
+    assert pg.db.execute("SELECT kyc_status FROM customer.application WHERE id=%s", (application,)).fetchone() == ("approved",)
+
+
+def test_an_investigation_is_handed_over_to_the_next_version(pg, operator):
+    missing, bodies = [str(uuid4()), str(uuid4())], [_body(1), _body(2)]
+    for body, asset in zip(bodies, missing):
+        body["attachments"][0]["asset_id"] = asset
+    _ingest(pg.service(), bodies[0])
+    opened = pg.service().request_registration_sync_investigation(
+        operator, RID, {"reason_code": "fixture"}, expected_version=1, idempotency_key="investigate").data
+    _ingest(pg.service(), bodies[1])
+    old, new = sorted(pg.service().get_registration_review(operator, RID).data["investigations"], key=lambda row: row["registration_version"])
+    assert (old["id"], old["state"], old["version"], old["resolved_by"]) == (opened["id"], "superseded", 2, ADAPTER.actor_id)
+    assert (new["state"], new["source_event_id"], new["asset_ids"], new["requested_by"]) == (
+        "open", bodies[1]["event_id"], [missing[1]], OPERATOR)
+    settled = pg.service().resolve_registration_sync_investigation(
+        _reviewer(SUPERVISOR, "platform_admin"), new["id"], {"outcome": "source_damaged", "reason_code": "fixture"},
+        expected_version=1, idempotency_key="settle-damage").data
+    assert settled["state"] == "source_damaged"
+    asked = pg.service().request_legendflow_correction(
+        operator, RID, dict(requested_fields=["attachments"], reason_code="fixture"), expected_version=2, idempotency_key="ask-again")
+    assert asked.status == 202
+    assert pg.db.execute("SELECT registration_version, status FROM customer.sync_investigation ORDER BY 1").fetchall() == [
+        (1, "superseded"), (2, "source_damaged")]
+
+
+def test_added_evidence_the_survivor_and_the_reply_are_persistent(pg, operator, supervisor):
+    service = pg.service()
+    old = create_customer(service, operator, PROOF_A, "create-old").data["id"]
+    new = create_customer(service, operator, PROOF_B, "create-new").data["id"]
+    [case] = service.list_customer_merges(supervisor).data["items"]
+    approve = {"decision": "approve", "reason_code": "fixture"}
+    with pytest.raises(ValidationError) as error:
+        service.decide_customer_merge(supervisor, case["id"], approve, expected_version=1, idempotency_key="approve-1")
+    assert error.value.code == "identity_evidence_required"
+    peer = _reviewer(ADAPTER.actor_id, "cms_operator", "cms_supervisor")
+    with pytest.raises(ForbiddenError):  # A service actor cannot act as staff, even with the role.
+        pg.service().propose_customer_merge(peer, {"source_customer_id": new, "target_customer_id": old,
+                                            "evidence_asset_ids": [PROOF_A], "reason_code": "x"}, idempotency_key="peer-key-1")
+    both = _reviewer(SUPERVISOR, "cms_operator", "cms_supervisor")
+    again = pg.service().propose_customer_merge(both, {
+        "source_customer_id": new, "target_customer_id": old, "evidence_asset_ids": [PROOF_A], "reason_code": "fixture",
+    }, idempotency_key="add-evidence").data
+    assert (again["id"], again["version"]) == (case["id"], 2)
+    with pytest.raises(ForbiddenError) as error:
+        pg.service().decide_customer_merge(both, case["id"], approve, expected_version=2, idempotency_key="approve-2")
+    assert error.value.code == "maker_checker_violation"
+    assert pg.db.execute("""SELECT ordinal, added_by::text FROM customer.merge_case_evidence ORDER BY ordinal""").fetchall() == [
+        (0, OPERATOR), (1, SUPERVISOR)]
+    asked = pg.service().decide_customer_merge(_reviewer(CUSTOMER_ACTOR_A, "cms_supervisor"), case["id"],
+                                              {"decision": "request_changes", "reason_code": "fixture"},
+                                              expected_version=2, idempotency_key="ask-evidence").data
+    assert asked["status"] == "evidence_requested"
+    page = pg.service().get_customer_360(operator, new)
+    assert page["identity_review"] == {"pending": True, "case_ids": [case["id"]]}
+
+    actor = customer_context(old)
+    application = service.create_application(actor, application_body(old), idempotency_key="reply-app").data["id"]
+    service.withdraw_application(actor, application, {"reason_code": "fixture", "note": "已依您的要求取消"},
+                                 expected_version=1, idempotency_key="reply-withdraw")
+    assert pg.service().get_application(actor, application).data["withdrawal_note"] == "已依您的要求取消"
+
+
+def test_a_shared_contact_needs_evidence_from_someone_other_than_the_reviewer(pg, operator, supervisor):
+    old = create_customer(pg.service(), operator, PROOF_A, "create-old").data["id"]
+    new = create_customer(pg.service(), operator, PROOF_B, "create-new").data["id"]
+    [case] = pg.service().list_customer_merges(supervisor).data["items"]
+    approve = {"decision": "approve", "reason_code": "本人驗證相符", "note": "兩人核對"}
+
+    def deciding():
+        """Both customers are free of contracts and money, so only the identity evidence is in question."""
+        service = pg.service()
+        for customer in (old, new):
+            service.customer_sources.set(TENANT, customer, [
+                SourceSnapshot(name, "available", None, []) for name in ("contracts", "finance")])
+        return service
+
+    with pytest.raises(ValidationError) as error:
+        deciding().decide_customer_merge(supervisor, case["id"], {**approve, "evidence_asset_ids": [PROOF_A]},
+                                         expected_version=1, idempotency_key="approve-alone")
+    assert error.value.code == "identity_evidence_required"
+    assert pg.db.execute("SELECT count(*) FROM customer.customer_alias").fetchone() == (0,)
+    assert pg.db.execute("SELECT status, version FROM customer.merge_case").fetchall() == [("proposed", 1)]
+
+    added = pg.service().propose_customer_merge(operator, {
+        "source_customer_id": new, "target_customer_id": old, "evidence_asset_ids": [PROOF_A], "reason_code": "網站身分驗證完成",
+    }, idempotency_key="add-evidence").data
+    assert (added["id"], added["version"]) == (case["id"], 2)
+    view = pg.service().get_customer_merge(supervisor, case["id"]).data
+    assert view["identity_evidence_required"] is False and [row["reason_code"] for row in view["statements"]] == ["網站身分驗證完成"]
+    done = deciding().decide_customer_merge(supervisor, case["id"], approve, expected_version=2, idempotency_key="approve-second")
+    assert done.data["status"] == "applied"
+    assert [(row["role"], row["actor_id"], row["reason_code"], row["note"], row["evidence_asset_ids"])
+            for row in pg.service().get_customer_merge(operator, case["id"]).data["statements"]] == [
+        ("proposal", OPERATOR, "網站身分驗證完成", None, [PROOF_A]), ("review", SUPERVISOR, "本人驗證相符", "兩人核對", [])]
+    with pytest.raises(psycopg.errors.CheckViolation):
+        pg.db.execute("UPDATE customer.merge_case_statement SET reason_code='lost'")
+    with psycopg.connect(pg.dsn) as db:
+        db.execute("SET LOCAL ROLE longhao_m01")
+        db.execute("SELECT set_config('app.tenant_id', %s, true)", (OTHER,))
+        assert db.execute("SELECT * FROM customer.merge_case_statement").fetchall() == []
+
+
+def test_a_question_left_by_a_cancelled_application_is_persistent_until_it_is_answered(pg, operator):
+    customer = create_customer(pg.service(), operator, PROOF_A, "doubt-create").data["id"]
+
+    def apply(intent, key):
+        body = {**application_body(customer), "intent": intent}
+        return pg.service().create_application(customer_context(customer), body, idempotency_key=key).data["id"]
+
+    def accept(key, version=1):
+        return pg.service().complete_registration_review(
+            operator, RID, {"conclusion": "accepted"}, expected_version=version, idempotency_key=key)
+
+    first = apply("new", "doubt-application-1")
+    _ingest(pg.service(), _body(1))
+    assert accept("doubt-accept-1").status == 201
+    asked = pg.service().request_legendflow_correction(
+        operator, RID, dict(requested_fields=["answers_version"], reason_code="fixture"), expected_version=1, idempotency_key="doubt-ask").data
+    pg.service().withdraw_application(customer_context(customer), first, {"reason_code": "fixture"},
+                                      expected_version=1, idempotency_key="doubt-withdraw")
+    second = apply("renewal", "doubt-application-2")
+    pg.db.execute("UPDATE customer.application SET kyc_status='approved' WHERE id=%s", (second,))
+    assert pg.service().get_application(operator, second).data["kyc_status"] == "refresh_required"
+    view = pg.service().get_registration_review(operator, RID).data
+    assert (view["review_state"], [row["correction_request_id"] for row in view["doubts"]]) == ("doubt_unresolved", [asked["id"]])
+    with pytest.raises(ConflictError) as error:
+        accept("doubt-accept-2")
+    assert error.value.code == "correction_awaiting_new_version"
+    _ingest(pg.service(), dict(_body(2), answers_version="changed", answer_snapshot_asset_id=PROOF_B))
+    assert pg.service().get_application(operator, second).data["kyc_status"] == "refresh_required"
+    assert accept("doubt-accept-3", 2).status == 201
+    assert pg.service().get_application(operator, second).data["kyc_status"] == "approved"
+    assert pg.service().get_registration_review(operator, RID).data["review_state"] == "checked"
+    # The index still refuses a second acceptance of one version.
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        pg.db.execute("""INSERT INTO customer.registration_review
+            SELECT tenant_id, gen_random_uuid(), registration_id, registration_version, reviewer_id, conclusion, item_codes,
+                   reason_code, ruleset_version, created_at FROM customer.registration_review LIMIT 1""")
+
+
+def test_a_company_return_is_persistent_and_asks_once(pg, operator):
+    customer = create_customer(pg.service(), operator, PROOF_A, "return-create").data["id"]
+    contracts = replace(ADAPTER, roles=frozenset(), scopes=frozenset({"m01:company_return"}))
+
+    def at(minutes):
+        service = pg.service()
+        service._clock = lambda: NOW + timedelta(minutes=minutes)
+        return service
+
+    def apply(intent):
+        body = {**application_body(customer), "intent": intent}
+        application = pg.service().create_application(customer_context(customer), body, idempotency_key="return-" + intent).data["id"]
+        pg.db.execute("UPDATE customer.application SET kyc_status='approved' WHERE id=%s", (application,))
+        return application
+
+    def back(minutes, application, *fields, decision=None):
+        return at(minutes).request_correction_for_company_return(contracts, application, {
+            "decision_id": decision or str(uuid4()), "decided_at": (NOW + timedelta(minutes=minutes)).isoformat(),
+            "correction_items": ["customer_data", "suitability"], "requested_fields": list(fields)})
+
+    def accept(version):
+        return at(version * 10).complete_registration_review(
+            operator, RID, {"conclusion": "accepted"}, expected_version=version, idempotency_key=f"return-accept-{version}")
+
+    def kyc(application):
+        return pg.service().get_application(operator, application).data["kyc_status"]
+
+    first = apply("new")
+    assert back(1, first, "phone").data["held_reason"] == "no_registration"
+    assert kyc(first) == "refresh_required"
+    _ingest(at(10), _body(1))
+    assert accept(1).status == 201 and kyc(first) == "approved"
+
+    decision = str(uuid4())
+    done = back(11, first, "answers_version", decision=decision)
+    assert (done.status, done.data["state"]) == (202, "correction_requested")
+    assert back(12, first, "answers_version", decision=decision).data == done.data
+    # The receipt can expire. The unique decision still finds the first result.
+    pg.db.execute("SET session_replication_role = replica")
+    pg.db.execute("DELETE FROM customer.command_response")
+    pg.db.execute("DELETE FROM core.idempotency_record")
+    pg.db.execute("SET session_replication_role = DEFAULT")
+    assert back(13, first, "answers_version", decision=decision).data == done.data
+    assert back(14, first, "answers_version").data["correction_request_id"] == done.data["correction_request_id"]
+    assert pg.db.execute("SELECT count(*), count(DISTINCT correction_id) FROM customer.m01_job").fetchone() == (1, 1)
+    assert pg.db.execute("SELECT payload->>'reason_code' FROM customer.m01_job").fetchone() == ("company_return_customer_data",)
+    assert kyc(first) == "refresh_required"
+
+    version = pg.service().get_application(operator, first).data["version"]
+    pg.service().withdraw_application(customer_context(customer), first, {"reason_code": "fixture"},
+                                      expected_version=version, idempotency_key="return-withdraw")
+    second = apply("renewal")
+    assert kyc(second) == "refresh_required"
+    with pytest.raises(ConflictError) as error:
+        accept(1)
+    assert error.value.code == "correction_awaiting_new_version"
+    _ingest(at(20), dict(_body(2), answers_version="changed", answer_snapshot_asset_id=PROOF_B))
+    assert accept(2).status == 201 and kyc(second) == "approved"
+
+    assert pg.db.execute("SELECT count(*) FROM customer.company_return").fetchone() == (3,)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        pg.db.execute("UPDATE customer.company_return SET item_codes='[\"lost\"]'")
+    with psycopg.connect(pg.dsn) as db:
+        db.execute("SET LOCAL ROLE longhao_m01")
+        db.execute("SELECT set_config('app.tenant_id', %s, true)", (OTHER,))
+        assert db.execute("SELECT * FROM customer.company_return").fetchall() == []
+
+
+def test_a_late_conflict_is_stored_with_the_version_it_contradicts(pg, operator):
+    first, second = _body(1), _body(2)
+    repeated = dict(first, event_id=str(uuid4()))
+    for body in (first, repeated, second):
+        _ingest(pg.service(), body)
+    for late in (dict(first, answers_version="changed"), dict(repeated, answers_version="changed", event_version=3),
+                 dict(first, answers_version="other", event_id=str(uuid4()))):
+        with pytest.raises(ConflictError):
+            _ingest(pg.service(), late)
+    assert pg.db.execute("SELECT kept_version FROM customer.registration_conflict").fetchall() == [(1,)] * 3
+    assert pg.service().get_registration_review(operator, RID).data["blockers"] == []
+    assert pg.service().complete_registration_review(
+        operator, RID, {"conclusion": "accepted"}, expected_version=2, idempotency_key="late-accept").status == 201
+    with pytest.raises(ConflictError):
+        _ingest(pg.service(), dict(first, event_version=2))  # Version 2 with the content of version 1.
+    assert pg.db.execute("SELECT max(kept_version) FROM customer.registration_conflict").fetchone() == (2,)
+    assert pg.db.execute("SELECT event_version FROM customer.registration_event ORDER BY 1").fetchall() == [(1,), (1,), (2,)]

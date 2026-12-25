@@ -1,6 +1,6 @@
 # M01 客戶身分與申請模組
 
-此目錄實作 OpenAPI 1.0.0 的 13 個 M01 operationId。`domain.py` 與 `service.py` 保存業務不變量，`http.py` 提供 framework-neutral controller 及可由 shared app 掛載的 FastAPI router；`ports.py` 的 fake 只接受合成 fixture，production composition 會拒絕 fake adapter。
+此目錄實作 OpenAPI 1.0.0 的 23 個 M01 operationId。網站收件的核對結論、同步調查、更正結案與身分覆核見 [UX5-PROFILE 驗收對照](../../../../../tests/modules/customer_identity_application/ux5-profile-acceptance.md)。`domain.py` 與 `service.py` 保存業務不變量，`http.py` 提供 framework-neutral controller 及可由 shared app 掛載的 FastAPI router；`ports.py` 的 fake 只接受合成 fixture，production composition 會拒絕 fake adapter。
 
 關鍵控制：可信任 context 決定 tenant/actor、自有資源與 staff ABAC、CAS、payload-bound idempotency、maker-checker、不可逆合併 alias、append-only consent、無 PII 事件、audit/outbox 原子提交。OpenAPI `blocked/applied` 分別映射資料層 `restricted/executed`。
 
