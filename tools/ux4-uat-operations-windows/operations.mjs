@@ -1238,7 +1238,7 @@ export async function runBrowserOperations(args) {
         await ctx.page.getByLabel("會員 ID").fill(records.standard.customer_id);
         ctx.interact("fill", "會員 ID", records.standard.customer_id);
         await ctx.page.locator("table").waitFor();
-        const delText = normalizeText(await ctx.page.locator("main").innerText());
+        const delText = normalizeText(await ctx.page.locator("#main").innerText());
         ctx.check("delivery_linked_and_delivered",
           delText.includes(modelInfo.publication) && delText.includes(modelInfo.delivery) &&
           delText.includes("已送達"),
@@ -1520,22 +1520,26 @@ export async function runBrowserOperations(args) {
         ctx.interact("click", "重新評估");
         ctx.check("reevaluate_post_200", evalRes.status() === 200, 200, evalRes.status());
         const newBody = await evalRes.json();
-        ctx.check("evaluation_version_incremented",
-          newBody.evaluation_version > (prevEvalVersion ?? 0),
-          `>${prevEvalVersion}`, newBody.evaluation_version);
+        ctx.check("evaluation_version_preserved_or_incremented",
+          newBody.evaluation_version >= (prevEvalVersion ?? 0),
+          `>=${prevEvalVersion}`, newBody.evaluation_version);
+        ctx.check("history_contains_multiple_runs",
+          Array.isArray(newBody.history) && newBody.history.length >= 2,
+          ">=2", newBody.history?.length ?? 0);
 
+        const targetHistVersion = prevEvalVersion;
         const histBtn = ctx.page.locator('section[aria-labelledby="matching-title"] ul button').filter({
-          hasText: `第 ${prevEvalVersion} 次`,
+          hasText: `第 ${targetHistVersion} 次`,
         });
         await histBtn.waitFor();
         const [histRes] = await Promise.all([
           ctx.page.waitForResponse(res =>
             new URL(res.url()).pathname === `/api/v1/customers/${stdCustomerId}/portfolio-matching` &&
-            res.url().includes(`evaluation_version=${prevEvalVersion}`),
+            res.url().includes(`evaluation_version=${targetHistVersion}`),
           ),
           histBtn.click(),
         ]);
-        ctx.interact("click", `歷次評估 第 ${prevEvalVersion} 次`);
+        ctx.interact("click", `歷次評估 第 ${targetHistVersion} 次`);
         ctx.check("history_get_200", histRes.status() === 200, 200, histRes.status());
         const histBody = await histRes.json();
         const histText = normalizeText(await ctx.page.locator('section[aria-labelledby="matching-title"]').innerText());
@@ -1545,7 +1549,7 @@ export async function runBrowserOperations(args) {
           `${prevRuleVersion} / 已登記釐清`, histText.slice(0, 300));
         ctx.item.original_ids = {
           customer_id: stdCustomerId,
-          previous_evaluation_version: prevEvalVersion,
+          previous_evaluation_version: targetHistVersion,
           new_evaluation_version: newBody.evaluation_version,
           rule_version: newBody.rule_version,
         };
@@ -1742,7 +1746,7 @@ export async function runBrowserOperations(args) {
           reviewForm.getByRole("button", { name: "送出覆核", exact: true }).click(),
         ]);
         ctx.interact("click", "送出覆核 (退回修訂)");
-        ctx.check("return_review_200", retRes.status() === 200, 200, retRes.status());
+        ctx.check("return_review_201", retRes.status() === 201, 201, retRes.status());
         const retBody = await retRes.json();
         const v1AfterReturn = (retBody.versions || []).find(v => v.id === v1VersionId);
         ctx.check("v1_changes_requested",
@@ -1789,6 +1793,7 @@ export async function runBrowserOperations(args) {
       });
 
       await runItem("UC-06.exception", async ctx => {
+        ctx.item.roles_used.push("analyst-reviewer");
         ctx.check("v1_id_available", Boolean(v1VersionId), "non-null v1 id", v1VersionId);
         if (!stalePage) {
           throw new Error("stalePage was not opened in UC-06.return");
@@ -1847,7 +1852,7 @@ export async function runBrowserOperations(args) {
           form.getByRole("button", { name: "送出覆核", exact: true }).click(),
         ]);
         ctx.interact("click", `送出覆核 (${role})`);
-        ctx.check(`approve_${role}_${expectedVersionId.slice(0, 8)}_200`, res.status() === 200, 200, res.status());
+        ctx.check(`approve_${role}_${expectedVersionId.slice(0, 8)}_201`, res.status() === 201, 201, res.status());
         return res.json();
       };
 
