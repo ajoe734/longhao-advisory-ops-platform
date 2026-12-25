@@ -624,10 +624,16 @@ def close_month(s: Seeder, business: dict[str, Any]) -> dict[str, Any]:
 
 # ------------------------------------------------- finance operations (M14)
 def finance_operations(s: Seeder, onboarded: dict[str, Any], month: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
-    """Settlement import with one unmatched line, a refund request awaiting the checker, an accounting export."""
+    """An accounting export, a settlement import with one unmatched line, a refund request awaiting the checker."""
     from decimal import Decimal
 
     from modules.finance_control.ports import SettlementLine
+
+    # The stray line below blocks the month, and a blocked month cannot be exported.
+    export = s.call("finance-operator", "POST", "/finance/accounting-exports", {
+        "period_start": month["period"][0], "period_end": month["period"][1], "journal_ids": month["journal_ids"],
+        "account_mapping_version": "coa-2026", "tax_mapping_version": TAX_MAPPING_VERSION, "export_format": "csv_v1",
+    })
 
     paid = Decimal("36000.00")
     fee = Decimal("720.00")
@@ -660,11 +666,6 @@ def finance_operations(s: Seeder, onboarded: dict[str, Any], month: dict[str, An
                          "earned_reversal_amount": {"amount": "0.00", "currency": "TWD"},
                          "tax_adjustment_amount": {"amount": "0.00", "currency": "TWD"}}],
         "calculation_policy_version": "refund-policy-2026.11", "customer_request_evidence_id": request.asset_id,
-    })
-
-    export = s.call("finance-operator", "POST", "/finance/accounting-exports", {
-        "period_start": month["period"][0], "period_end": month["period"][1], "journal_ids": month["journal_ids"],
-        "account_mapping_version": "coa-2026", "tax_mapping_version": TAX_MAPPING_VERSION, "export_format": "csv_v1",
     })
     s.world.tick()
     return {"settlement_import_id": settlement.body.get("id"), "refund_id": refund.body["id"],
