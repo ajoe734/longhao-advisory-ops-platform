@@ -215,7 +215,10 @@ async function revenue(page, trace, check, actors) {
       for (const item of rows) assert.match(item.id, /^[0-9a-f-]{36}$/);
     }
     if (row) {
-      assert.deepEqual(http[0].body, row);
+      // The detail repeats the list row and adds the service days behind it. receipt.py recomputes those.
+      const { entries, exceptions, superseded, ...summary } = http[0].body;
+      assert.deepEqual(summary, row);
+      assert.deepEqual([entries.length, exceptions, superseded], [row.entry_count, [], false]);
       assert.equal(http[0].etag, '"' + row.version + '"');
     }
     if (denied) problems.push(http[0].body);

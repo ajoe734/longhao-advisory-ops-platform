@@ -31,4 +31,4 @@ python3 -m pytest -q -p no:cacheprovider tests/modules/finance_control/test_ux5_
 
 ## 未驗
 
-真實金流、稅務對照、會計檔案與憑證系統都是替身。備份還原、正式帳號權限與資料量由部署環境驗證。應付另有[自己的 PostgreSQL 驗證](../payables/ux5-persistent-composition.md)。付款批次與成本紀錄沒有持久化。
+真實金流、稅務對照、會計檔案與憑證系統都是替身。備份還原、正式帳號權限與資料量由部署環境驗證。應付另有[自己的 PostgreSQL 驗證](../payables/ux5-persistent-composition.md)。付款批次與成本紀錄另見[付款與成本持久化](../finance/ux5-spending-persistence.md)。
