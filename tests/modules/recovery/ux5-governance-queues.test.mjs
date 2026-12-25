@@ -280,7 +280,6 @@ test("a refund plan is proposed, approved and closed by two people around the or
   assert.equal(ui.button("驗證結果並結案"), undefined);
   assert.deepEqual(await call({ confirm: true }), { effects: 1 });
   await ui.click("重新載入");
-  await ui.click("返回佇列");
   await ui.click("退款 ");
   await until(() => ui.button("驗證結果並結案"), "closure");
   pick("根因", "callback_lost");
