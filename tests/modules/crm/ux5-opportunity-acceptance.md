@@ -88,6 +88,19 @@ UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。四項例外的缺�
 | `test_e_e01`、`test_e_e03` 共用的 `enact` | 試算後直接核准 | 未抽樣核准得 409，送審後自審得 403，異人核准才生效。版本比較與已派案件的斷言不變 | S11.3 送規則覆核 |
 | `test_e_e02` | 試算後退回，退回版與命令回應相同 | 送審後附原因退回，自退得 403，退回後不可核准。頁面另有 `first_batch_at`，退回版必為空 | S11.3 核准生效「首個生效批次」 |
 
+### `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py`
+
+這個檔案由 #548 合入，前置步驟仍走舊流程，在 `52a4f51e` 有 6 項失敗。原因全在前置步驟，不是產品缺陷。修正提交是 `47d3a76e`。
+
+| 測試 | 舊流程的結果 | 前置步驟的修改 | 規格依據 |
+|---|---|---|---|
+| `test_n01_step1_full_population_*`、`test_gap_g6_n01_step1_each_*`、`test_gap_g7_*`，共用 `_build_s01_six_outcome_cohort` | 已接觸未帶時間與通路，得 422 | 先確認缺少時間與通路得 422 `contacted_at`，再帶實際時間與通路記錄 | S11.2 聯絡時間與通路 |
+| `test_gap_g5_*` 的 `source`、`service`、`rule_version` | S01 第 2 版試算後直接核准，得 409 | 先確認未抽樣得 409 `sample_review_required`，抽樣送覆核後由另一主管核准，並補上觀察窗口與冷卻期 | S11.3 送規則覆核 |
+
+指標數值、分母、權限與來源斷言都沒有改。step1 的 7 個案例在 dev 原版與本分支各跑一次，通過與缺口的分類相同，`SpecGap` 列出的數值也相同。唯一差異是規則修訂號由 `S01@2.3` 變成 `S01@2.4`，因為多了送覆核這一步。其餘 20 個案例沒有改動，21 個 strict xfail 全部保留。
+
+其他負例：`test_contact_results_carry_their_own_facts`（缺時間或通路）、`test_rule_needs_a_trial_a_passed_sample_and_another_supervisor`（未抽樣即核准）。
+
 共用的合成參數 `WINDOWS` 只供測試。缺少任一值時不能核准，也不能分派。
 
 診斷檔的新舊斷言逐項列在[例外對照](../../diagnostics/ux5-opportunity-subflow-exceptions.md)。
