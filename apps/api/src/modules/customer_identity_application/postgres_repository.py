@@ -16,11 +16,11 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .domain import (
-    Application, ConflictError, Consent, Customer, DependencyUnavailableError,
+    Application, CompanyReturn, ConflictError, Consent, Customer, DependencyUnavailableError,
     ExternalIdentity, ForbiddenError, Job, LegendFlowRegistration,
-    MergeCase, OutboxEvent, RegistrationAttachment, RegistrationConsentVersion,
-    RegistrationCorrectionRequest, StaleVersionError, canonical_hash, new_id,
-    require_uuid, utc_now,
+    MergeCase, MergeStatement, OutboxEvent, RegistrationAttachment, RegistrationCheck, RegistrationConflict,
+    RegistrationConsentVersion, RegistrationCorrectionRequest, RegistrationReview,
+    StaleVersionError, SyncInvestigation, canonical_hash, new_id, require_uuid, utc_now,
 )
 from .repository import CommandReceipt, ReceivedEvent, Scope, StoreState, T
 
@@ -98,6 +98,9 @@ class PostgresRepository:
             "customer.merge_case_evidence", "customer.application_touch", "customer.contact_lookup",
             "customer.registration", "customer.registration_event", "customer.registration_version",
             "customer.correction_request", "customer.m01_job", "customer.command_response",
+            "customer.registration_review", "customer.registration_check",
+            "customer.registration_conflict", "customer.sync_investigation", "customer.merge_case_statement",
+            "customer.company_return",
             "core.outbox", "core.inbox", "core.audit_event", "core.idempotency_record",
         ]
         row = db.execute("""
@@ -120,18 +123,24 @@ class PostgresRepository:
                 AND has_table_privilege('core.inbox','UPDATE')
                 AND has_table_privilege('core.outbox','UPDATE')
                 AND (SELECT bool_and(has_column_privilege('customer.correction_request',col,'UPDATE'))
-                     FROM unnest(ARRAY['status','provider_reference']) AS col)
+                     FROM unnest(ARRAY['status','provider_reference','resolution','resolution_ref',
+                                       'resolved_by','resolved_at']) AS col)
+                AND (SELECT bool_and(has_column_privilege('customer.sync_investigation',col,'UPDATE'))
+                     FROM unnest(ARRAY['status','resolution_reason','resolved_by','resolved_at']) AS col)
                 AND (SELECT bool_and(has_column_privilege('customer.m01_job',col,'UPDATE'))
                      FROM unnest(ARRAY['status','attempt_count','lease_owner','lease_until','next_attempt_at',
                                        'last_error_code','redrive_reason']) AS col) AS ok
             FROM pg_database WHERE datname=current_database()
         """).fetchone()
         _require(privileges and privileges["ok"])
-        db.execute("""SELECT r.event_version, c.original_registration_version, j.correction_id,
+        db.execute("""SELECT r.event_version, c.original_registration_version, c.supplements_request_id,
+                             c.internal_note, p.withdrawal_note, j.correction_id, v.event_version, w.ruleset_version, t.held_reason,
                              a.ordinal, e.ordinal, s.ciphertext
                       FROM customer.registration_version r, customer.correction_request c,
-                           customer.m01_job j, customer.application_touch a,
-                           customer.merge_case_evidence e, customer.command_response s LIMIT 0""")
+                           customer.application p, customer.m01_job j, customer.application_touch a,
+                           customer.merge_case_evidence e, customer.command_response s,
+                           customer.registration_event v, customer.registration_review w,
+                           customer.company_return t LIMIT 0""")
 
     def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope | None) -> T:
         if scope is None:
@@ -255,9 +264,18 @@ class _UnitOfWork(StoreState):
             LEFT JOIN customer.registration_version v USING (tenant_id,id) GROUP BY r.tenant_id,r.id
         """, self._latest)
         self.registration_events = rows("SELECT * FROM customer.registration_event",
-                                        lambda r: (r["registration_id"], r["request_sha256"]), "event_id")
+                                        lambda r: (r["registration_id"], r["request_sha256"], r["event_version"]), "event_id")
         self.correction_requests = rows("SELECT * FROM customer.correction_request",
                                         lambda r: _model(RegistrationCorrectionRequest, r))
+        self.company_returns = rows("SELECT * FROM customer.company_return", lambda r: _model(CompanyReturn, r), "decision_id")
+        self.registration_reviews = rows("SELECT * FROM customer.registration_review",
+                                         lambda r: _model(RegistrationReview, r))
+        self.registration_checks = rows("SELECT * FROM customer.registration_check",
+                                        lambda r: _model(RegistrationCheck, r))
+        self.registration_conflicts = rows("SELECT * FROM customer.registration_conflict",
+                                           lambda r: _model(RegistrationConflict, r))
+        self.sync_investigations = rows("SELECT * FROM customer.sync_investigation",
+                                        lambda r: _model(SyncInvestigation, r))
         self.jobs = rows("SELECT * FROM customer.m01_job", lambda r: _model(Job, r))
         self.outbox = rows("SELECT *, available_at AS next_attempt_at FROM core.outbox WHERE producer='M01'",
                            self._outbox_event, "event_id")
@@ -303,9 +321,13 @@ class _UnitOfWork(StoreState):
         assets = self.db.execute("""SELECT evidence_role, evidence_asset_id::text FROM customer.merge_case_evidence
                                     WHERE tenant_id=%s AND merge_case_id=%s ORDER BY ordinal,created_at,id""",
                                  (self.tenant, row["id"])).fetchall()
+        statements = self.db.execute("""SELECT role, actor_id::text, reason_code, note, evidence_asset_ids, created_at
+                                        FROM customer.merge_case_statement
+                                        WHERE tenant_id=%s AND merge_case_id=%s ORDER BY ordinal""", (self.tenant, row["id"]))
         return _model(MergeCase, row,
                       evidence_asset_ids=[r["evidence_asset_id"] for r in assets if r["evidence_role"] == "proposal"]
                       or [row["evidence_asset_id"]],
+                      statements=[MergeStatement(**r) for r in statements],
                       reviewer_evidence_asset_ids=[r["evidence_asset_id"] for r in assets if r["evidence_role"] == "review"])
 
     @staticmethod
@@ -408,7 +430,7 @@ class _UnitOfWork(StoreState):
         for old, app in self.applications.changes():
             values = _columns(app, "customer_signed_at company_accepted_at customer_signature_id kyc_submission_id "
                                    "suitability_assessment_id business_clearance_id kyc_status suitability_status "
-                                   "business_clearance payment_status contract_id withdrawal_reason_code withdrawn_at")
+                                   "business_clearance payment_status contract_id withdrawal_reason_code withdrawal_note withdrawn_at")
             values["status"] = app.state
             if not old:
                 self._insert("customer.application", {
@@ -436,19 +458,27 @@ class _UnitOfWork(StoreState):
         for old, case in self.merge_cases.changes():
             values = dict(status=case.status, reviewed_by=case.reviewer_id, decided_at=case.decided_at,
                           executed_at=case.executed_at, reason_code=case.reason_code)
+            held = 0
             if old:
                 self._update("customer.merge_case", {"id": case.id}, old.version, values)
                 role, actor, assets = "review", case.reviewer_id, case.reviewer_evidence_asset_ids
+                if case.status == "proposed":
+                    # The case is still open: someone added evidence to the proposal.
+                    held = len(old.evidence_asset_ids)
+                    role, actor, assets = "proposal", self.scope.actor_id, case.evidence_asset_ids[held:]
             else:
                 self._insert("customer.merge_case", {
                     **_columns(case, "id version created_at updated_at source_customer_id target_customer_id"),
                     **values, "proposed_by": case.proposer_id, "evidence_asset_id": case.evidence_asset_ids[0],
                 })
                 role, actor, assets = "proposal", case.proposer_id, case.evidence_asset_ids
-            for position, asset in enumerate(dict.fromkeys(assets)):
+            for position, asset in enumerate(dict.fromkeys(assets), held):
                 self._insert("customer.merge_case_evidence", dict(
                     merge_case_id=case.id, ordinal=position, evidence_role=role, evidence_asset_id=asset, added_by=actor,
                 ))
+            known = len(old.statements) if old else 0
+            for ordinal, statement in enumerate(case.statements[known:], known):
+                self._insert("customer.merge_case_statement", dict(merge_case_id=case.id, ordinal=ordinal, **asdict(statement)))
             if case.status == "executed":
                 self._insert("customer.customer_alias", dict(
                     alias_customer_id=case.source_customer_id, surviving_customer_id=case.target_customer_id,
@@ -459,9 +489,9 @@ class _UnitOfWork(StoreState):
         for _, row in self.registrations.additions():
             if (self.tenant, row.id) not in self.registration_latest_versions.original:
                 self._insert("customer.registration", dict(id=row.id, customer_id=row.customer_id))
-        for (_, event_id), (registration, digest) in self.registration_events.additions():
+        for (_, event_id), (registration, digest, version) in self.registration_events.additions():
             self._insert("customer.registration_event", dict(
-                event_id=event_id, registration_id=registration, request_sha256=digest,
+                event_id=event_id, registration_id=registration, request_sha256=digest, event_version=version,
             ))
         for _, row in self.registrations.additions():
             values = asdict(row)
@@ -471,9 +501,20 @@ class _UnitOfWork(StoreState):
         for old, request in self.correction_requests.changes():
             if old:
                 self._update("customer.correction_request", {"id": request.id}, old.version,
-                             _columns(request, "status provider_reference"))
+                             _columns(request, "status provider_reference resolution resolution_ref resolved_by resolved_at"))
             else:
                 self._insert("customer.correction_request", asdict(request))
+        for table, rows in (("company_return", self.company_returns),
+                            ("registration_review", self.registration_reviews), ("registration_check", self.registration_checks),
+                            ("registration_conflict", self.registration_conflicts)):
+            for _, row in rows.additions():
+                self._insert("customer." + table, asdict(row))
+        for old, row in self.sync_investigations.changes():
+            if old:
+                self._update("customer.sync_investigation", {"id": row.id}, old.version,
+                             _columns(row, "status resolution_reason resolved_by resolved_at"))
+            else:
+                self._insert("customer.sync_investigation", asdict(row))
         for old, job in self.jobs.changes():
             if old:
                 self._update("customer.m01_job", {"id": job.id}, self.jobs.versions[self.tenant, job.id],

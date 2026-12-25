@@ -31,6 +31,8 @@ const card = "/api/v1/customers/" + customer + "/360";
 const work = "/api/v1/work-items";
 const link = original.work.items.find(item => item.open_path.includes(id)).open_path;
 const other = "00000000-0000-4000-8000-000000000099";
+// The customer summary on the same page has its own tables and buttons.
+const row = '[aria-label="網站註冊收件"] tbody tr button';
 const problem = status => Response.json({ code: status === 409 ? "registration_list_changed" : "failed",
   correlation_id: "ref-" + status, detail: "private-error" }, { status });
 const json = row => Response.json(row, { headers: { ETag: '"' + row.version + '"' } });
@@ -101,7 +103,7 @@ for (const actor of Object.keys(records).filter(key => key !== finance)) {
     assert.ok(ui.text().includes(original.detail.event_id));
     assert.equal(!!ui.button("提出更正要求"), actor === operator);
     ui.button("查看本戶收件清單").click();
-    await ui.until(() => ui.find("tbody tr button"));
+    await ui.until(() => ui.find(row));
     assert.equal(ui.reads.at(-1).url, scoped);
     assert.equal(!!ui.find('select[name="has_open_correction"]'), actor === operator);
     assert.ok(!ui.text().includes(digest));
@@ -125,7 +127,7 @@ const newer = { ...original.detail, version: 2, event_version: 2, answers_versio
 for (const [path, initial] of [[link, read], [queuePath, scoped]]) {
   test("switch to finance clears " + (path === link ? "the pinned receipt" : "the scoped queue") + " without preloading it", async t => {
     const ui = login(t, operator, path, { detail: () => json(original.recovered) });
-    await ui.until(() => path === link ? ui.button("查詢原筆") : ui.find("tbody tr button"));
+    await ui.until(() => path === link ? ui.button("查詢原筆") : ui.find(row));
     assert.ok(ui.text().includes(path === link ? original.body.reason_code : id));
     ui.change(ui.find(".identity select"), finance);
     await ui.until(() => ui.find('[data-state="denied"]'));
@@ -152,15 +154,15 @@ test("legacy Customer360 lookup is directly usable and only reads a receipt on s
 
 test("global queue restores filter and focus through a fresh GET, selecting the exact customer", async t => {
   const ui = login(t, operator, "/customers?registrations");
-  await ui.until(() => ui.find("tbody tr button"));
+  await ui.until(() => ui.find(row));
   ui.change(ui.find("select[name=state]"), "validated");
-  await ui.until(() => ui.reads.length === 2 && ui.find("tbody tr button"));
-  ui.find("tbody tr button").click();
+  await ui.until(() => ui.reads.length === 2 && ui.find(row));
+  ui.find(row).click();
   await ui.until(() => ui.text().includes(digest));
   ui.button("返回收件清單").click();
-  await ui.until(() => ui.find("tbody tr button"));
+  await ui.until(() => ui.find(row));
   assert.equal(ui.find("select[name=state]").value, "validated");
-  assert.equal(ui.window.document.activeElement, ui.find("tbody tr button"));
+  assert.equal(ui.window.document.activeElement, ui.find(row));
   assert.deepEqual(ui.reads.map(r => r.url), [list, list + "?state=validated", card, read, list + "?state=validated"]);
   assert.deepEqual(ui.writes, []);
 });
@@ -174,7 +176,7 @@ test("scoped queue discards changed page and cursor, 503 retries first, 403 eras
   assert.match(ui.text(), /捨棄舊分頁.*ref-503/s);
   assert.ok(!ui.text().includes(id) && !ui.find('[data-state="empty"]'));
   ui.button("重新載入").click();
-  await ui.until(() => ui.find("tbody tr button"));
+  await ui.until(() => ui.find(row));
   ui.button("更新清單").click();
   await ui.until(() => ui.find('[data-state="denied"]'));
   assert.ok(!ui.text().includes(id) && !ui.button("開啟收件"));
@@ -213,8 +215,8 @@ test("duplicate version fails closed before detail, stale deep link needs fresh 
   await ui.until(() => ui.find('[data-state="changed"]'));
   assert.ok(!ui.button("提出更正要求") && !ui.text().includes(newer.answer_sha256));
   ui.button("查看本戶收件清單").click();
-  await ui.until(() => ui.find("tbody tr button"));
-  ui.find("tbody tr button").click();
+  await ui.until(() => ui.find(row));
+  ui.find(row).click();
   await ui.until(() => ui.button("提出更正要求"));
   assert.ok(ui.text().includes(newer.answer_sha256));
   assert.ok(ui.window.location.hash.endsWith("&version=2"));
@@ -329,7 +331,7 @@ test("inconsistent event version or ETag blocks the original until a consistent 
 test("same customer queue drops restricted filters and cursor after a 403", async t => {
   const pages = [pageWith({}), pageWith({}, "revoked"), problem(403), pageWith({})];
   const ui = login(t, operator, queuePath, { page: () => pages.shift() });
-  await ui.until(() => ui.find("tbody tr button"));
+  await ui.until(() => ui.find(row));
   ui.change(ui.find("select[name=has_open_correction]"), "false");
   await ui.until(() => ui.button("下一頁"));
   ui.button("下一頁").click();
@@ -337,7 +339,7 @@ test("same customer queue drops restricted filters and cursor after a 403", asyn
   assert.equal(ui.find("select[name=has_open_correction]").value, "");
   assert.ok(!ui.text().includes(id));
   ui.button("更新清單").click();
-  await ui.until(() => ui.find("tbody tr button"));
+  await ui.until(() => ui.find(row));
   assert.equal(ui.reads.at(-1).url, scoped);
   assert.deepEqual(ui.writes, []);
 });

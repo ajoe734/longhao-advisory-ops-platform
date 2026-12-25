@@ -5,6 +5,7 @@ export * from "./CustomerSearch";
 export { Customer360 as Customer360View } from "./Customer360";
 export * from "./LegendFlowRegistrationReceipt";
 export * from "./RegistrationQueue";
+export * from "./RegistrationReview";
 export * from "./ApplicationTimeline";
 export * from "./ApplicationQueue";
 export * from "./MergeReview";
