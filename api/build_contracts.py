@@ -432,12 +432,14 @@ add('InvoiceCreate',{'customer_id':U,'contract_id':U,'invoice_date':D,'due_date'
 resource('Invoice',{'customer_id':U,'contract_id':U,'invoice_date':D,'due_date':D,'state':enum('draft','issued','partially_paid','paid','voided','credited'),'untaxed_service_amount':ref('Money'),'tax_amount':ref('Money'),'total_amount':ref('Money'),'lines':arr(ref('InvoiceLineCreate'),1,100)})
 add('PaymentIntentCreate',{'application_id':U,'invoice_id':nullable(U),'amount':ref('Money'),'method':enum('card','bank_transfer','approved_wallet'),'return_route':enum('application_progress','member_billing')},['application_id','amount','method','return_route'])
 resource('PaymentIntent',{'application_id':U,'provider_intent_ref':string(maxlen=160),'state':enum('pending','authorized','paid','failed','expired'),'checkout_url':{'type':'string','format':'uri','pattern':'^https://'},'amount':ref('Money'),'expires_at':T})
-add('PaymentCallback',{'event_id':U,'provider_transaction_ref':string(maxlen=200),'payment_intent_id':U,'status':enum('authorized','paid','failed','disputed'),'amount':ref('Money'),'provider_occurred_at':T,'evidence_asset_id':U})
+add('PaymentCallback',{'event_id':U,'provider_transaction_ref':string(maxlen=200),'payment_intent_id':U,'status':enum('authorized','paid','failed','disputed'),'amount':ref('Money'),'provider_occurred_at':T,'evidence_asset_id':U,
+    'payer_ref':string('供應商判定付款人不是契約客戶時才傳送的不透明代碼，不含姓名或帳號。',160)},
+    ['event_id','provider_transaction_ref','payment_intent_id','status','amount','provider_occurred_at','evidence_asset_id'])
 add('SettlementImportRequest',{'provider':string(maxlen=80),'batch_ref':string(maxlen=160),'settlement_date':D,'statement_asset_id':U,'statement_sha256':SHA,'declared_gross':ref('Money'),'declared_fee':ref('Money'),'declared_net':ref('Money'),'declared_count':{'type':'integer','minimum':0},'format_version':string(maxlen=80)})
 resource('SettlementImport',{'provider':string(maxlen=80),'batch_ref':string(maxlen=160),'state':enum('received','parsing','matched','exceptions','rejected'),'settlement_date':D,'matched_count':{'type':'integer','minimum':0},'exception_count':{'type':'integer','minimum':0},'gross':ref('Money'),'fee':ref('Money'),'net':ref('Money')})
-resource('ReconciliationItem',{'settlement_id':U,'payment_id':nullable(U),'difference_type':enum('unmatched_payment','unmatched_settlement','amount_mismatch','duplicate','fee_mismatch','timing'),'expected_amount':ref('Money'),'actual_amount':ref('Money'),'state':enum('open','investigating','resolved','escalated'),'owner_id':nullable(U),'resolved_by':nullable(U)})
+resource('ReconciliationItem',{'settlement_id':U,'payment_id':nullable(U),'difference_type':enum('unmatched_payment','unmatched_settlement','amount_mismatch','duplicate','fee_mismatch','timing','third_party_payer'),'expected_amount':ref('Money'),'actual_amount':ref('Money'),'state':enum('open','investigating','resolved','escalated'),'owner_id':nullable(U),'resolved_by':nullable(U)})
 add('ReconciliationResolution',{'decision':enum('match','correct_mapping','accept_timing','reject','escalate'),'payment_id':nullable(U),'reason_code':string(maxlen=80),'evidence_asset_id':U},['decision','reason_code','evidence_asset_id'])
-add('RevenueRunRequest',{'period_start':D,'period_end':D,'recognition_policy_version':string(maxlen=80),'cutoff_at':T,'dry_run':B})
+add('RevenueRunRequest',{'period_start':D,'period_end':D,'recognition_policy_version':string(maxlen=80),'cutoff_at':T,'dry_run':B,'adjustment':ref('PeriodAdjustmentBasis')},['period_start','period_end','recognition_policy_version','cutoff_at','dry_run'])
 resource('RevenueRun',{'period_start':D,'period_end':D,'recognition_policy_version':string(maxlen=80),'state':enum('queued','calculated','review_pending','approved','posted','failed'),'recognized_untaxed_total':ref('Money'),'deferred_remaining':ref('Money'),'entry_count':{'type':'integer','minimum':0},'exception_count':{'type':'integer','minimum':0},'journal_ids':arr(U,0,10000)})
 add('RefundAllocation',{'invoice_line_ref':U,'recognition_id':nullable(U),'unearned_amount':ref('Money'),'earned_reversal_amount':ref('Money'),'tax_adjustment_amount':ref('Money')},d='unearned_amount與earned_reversal_amount分開；獎金只扣已進計獎基礎的earned reversal。')
 add('RefundCreate',{'customer_id':U,'contract_id':U,'original_payment_id':U,'case_id':nullable(U),'reason_code':string(maxlen=80),'requested_amount':ref('Money'),'allocations':arr(ref('RefundAllocation'),1,100),'calculation_policy_version':string(maxlen=80),'customer_request_evidence_id':U},['customer_id','contract_id','original_payment_id','reason_code','requested_amount','allocations','calculation_policy_version','customer_request_evidence_id'])
@@ -621,6 +623,62 @@ op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePa
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
      {'in':'query','name':'state','required':False,'schema':enum('blocked','revenue_pending','ready_for_export','export_pending','closed')}],
    description='此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。')
+# UC-15 difference ownership, straight-line recognition, close versions and corrections of a closed period.
+def extend(name, fields, required=None):
+    S[name]['properties'].update(fields)
+    S[name]['required'] += list(fields) if required is None else required
+finance_close_state = enum('blocked','revenue_pending','open_items','ready_for_export','export_pending','approval_pending','closed')
+extend('ReconciliationItem',{'owner_role':nullable(enum('finance_operator','finance_checker')),'reason_code':nullable(string(maxlen=80)),
+    'difference_amount':ref('Money'),'business_date':nullable(D),
+    'case_handoff':{**nullable(enum('refund_review','aml_payer_check')),'description':'須先由其他流程處理的去向；不含 AML 調查內容。'}})
+add('PeriodAdjustmentBasis',{'reason_code':string(maxlen=80),'evidence_asset_id':U},d='只在補認列已關帳期間時提供，核准人另定入帳日。')
+extend('RevenueRun',{'dry_run':B,'policy_status':enum('TBD'),'prepared_by':U,'approved_by':nullable(U),'posted_at':nullable(T),
+    'accounting_date':nullable(D),'adjusts_close_id':nullable(U)})
+extend('RevenueApprovalRequest',{'accounting_date':{**D,'description':'只用於已關帳期間的補認列：由覆核人指定承接調整的未關帳日期。'}},[])
+add('RevenueRunEntry',{'schedule_id':U,'contract_id':U,'contract_service_id':U,'invoice_id':U,'service_period_start':D,'service_period_end':D,
+    'recognized_from':D,'recognized_to':D,'billed_untaxed':ref('Money'),'amount':ref('Money'),'collected':ref('Money'),'prepayment_remaining':ref('Money')})
+add('RevenueRunException',{'schedule_id':U,'contract_id':U,'contract_service_id':U,
+    'reason_code':enum('contract_basis_missing','contract_service_ended','refund_balance_held')})
+add('RevenueRunDetail',{**S['RevenueRun']['properties'],'entries':arr(ref('RevenueRunEntry'),0,10000),
+    'exceptions':arr(ref('RevenueRunException'),0,10000),'superseded':B})
+extend('AccountingExport',{'journal_ids':arr(U,0,10000),'rejected_journal_ids':arr(U,0,10000),'replaces_export_id':nullable(U)})
+S['PeriodClose']['properties']['state'] = finance_close_state
+extend('PeriodClose',{'locked':B,'close_version':{'type':'integer','minimum':0},
+    'restated':{**B,'description':'關帳後已有核准的更正，原版本仍保留。'}})
+add('PeriodCloseTotals',{'currency':{'type':'string','pattern':'^[A-Z]{3}$'},'debit':ref('Money'),'credit':ref('Money')})
+add('PeriodCloseLedger',{'ledger':string(maxlen=80),'status':enum('clear','open','unavailable'),'owner_role':enum('finance_operator','finance_checker'),
+    'item_ids':arr(U,0,100000)})
+add('PeriodCloseJournal',{'id':U,'source_type':enum('revenue','refund','correction'),'source_id':U,'accounting_date':D,
+    'receipt':enum('unexported','pending','accepted','rejected')})
+add('PeriodCloseDisclosure',{'ledger':string(maxlen=80),'treatment':enum('disclosed_open','accrual_required'),'reason_code':string(maxlen=80)})
+add('PeriodCloseAdjustment',{'type':enum('revenue_run','period_correction'),'id':U,'journal_id':nullable(U),'accounting_date':D,'amount':ref('Money')})
+add('PeriodCloseVersion',{'id':U,'close_version':POS,'kind':enum('close','correction'),'previous_id':nullable(U),'control_sha256':SHA,
+    'totals':arr(ref('PeriodCloseTotals'),0,20),'journal_ids':arr(U,0,100000),'disclosures':arr(ref('PeriodCloseDisclosure'),0,20),
+    'adjustments':arr(ref('PeriodCloseAdjustment'),0,10000),'reason_code':string(maxlen=80),'review_evidence_id':U,'approved_by':U,'approved_at':T})
+add('PeriodCloseDetail',{**S['PeriodClose']['properties'],
+    'blockers':arr(enum('reconciliation_open','journal_unbalanced','revenue_run_returned','export_rejected'),0,4),
+    'ledgers':arr(ref('PeriodCloseLedger'),0,20),
+    'ledgers_not_connected':{**arr(enum('payables','commission_payouts','accruals'),0,3),'description':'尚無來源可查的子帳，不代表沒有未決項目。'},
+    'totals':arr(ref('PeriodCloseTotals'),0,20),'journals':arr(ref('PeriodCloseJournal'),0,100000),'control_sha256':SHA,
+    'versions':arr(ref('PeriodCloseVersion'),0,1000),'allowed_actions':arr(string(maxlen=100),0,10)})
+add('PeriodCloseApproval',{'control_sha256':SHA,'disclosures':arr(ref('PeriodCloseDisclosure'),0,20),'reason_code':string(maxlen=80),'review_evidence_id':U})
+add('PeriodCorrectionCreate',{'recognition_id':U,'amount':ref('Money'),'reason_code':string(maxlen=80),'evidence_asset_id':U})
+add('PeriodCorrectionApproval',{'decision':enum('approve','reject'),'reason_code':string(maxlen=80),'review_evidence_id':U,'accounting_date':D},
+    ['decision','reason_code','review_evidence_id'])
+resource('PeriodCorrection',{'recognition_id':U,'original_journal_id':U,'close_id':U,'amount':ref('Money'),'reason_code':string(maxlen=80),
+    'evidence_asset_id':U,'state':enum('review_pending','posted','rejected'),'prepared_by':U,'approved_by':nullable(U),
+    'accounting_date':nullable(D),'journal_id':nullable(U)})
+next(row for row in OPS if row['operation_id']=='get_revenue_run')['response'] = 'RevenueRunDetail'
+closes = next(row for row in OPS if row['operation_id']=='list_period_closes')
+closes['extra_params'][-1]['schema'] = finance_close_state
+closes['description'] = '依期間內的分錄、收入批次、會計匯出、對帳差異與已核准關帳版本計算狀態。此端點只讀。'
+op('M14','get','/finance/period-closes/{close_key}','get_period_close',None,'PeriodCloseDetail','列出單一期間的勾稽結果、未決來源、控制總額與關帳版本','finance_operator,finance_checker',
+   etag=False,description='close_key 為 period_start:period_end。外部子帳查不到時標示 unavailable，不視為已清。')
+op('M14','post','/finance/period-closes/{close_key}/approval','approve_period_close','PeriodCloseApproval','PeriodCloseDetail','由未參與製單的覆核人核准並鎖定關帳版本','finance_checker',
+   etag=False,description='control_sha256 須與目前勾稽結果相同。每個未決子帳都要說明處理方式。有對帳差異、借貸不平、退回批次或遭拒匯出時不可核准。')
+op('M14','get','/finance/period-corrections','list_period_corrections',None,'PeriodCorrectionPage','列出已關帳期間的更正申請','finance_operator,finance_checker')
+op('M14','post','/finance/period-corrections','request_period_correction','PeriodCorrectionCreate','PeriodCorrection','引用原認列與新證據發起原期更正','finance_operator',status=201)
+op('M14','post','/finance/period-corrections/{correction_id}/approval','approve_period_correction','PeriodCorrectionApproval','PeriodCorrection','由覆核人指定承接期間並入帳，原分錄與關帳版本不變','finance_checker',cas=True)
 # UC04/13 projects the existing application, contract and payment lifecycle.
 op('M02','get','/subscriptions/plans','list_subscription_plans',None,'SubscriptionPlans','列出固定服務方案、契約包及對客核定狀態','contract_operator,company_acceptor,cms_operator,sales','customer',etag=False)
 op('M02','post','/subscriptions/applications','create_subscription_application','SubscriptionApplicationCreate','SubscriptionProgress','由會員本人依固定方案或匹配交接建立 M01 申辦','member','customer',201,etag=False)
@@ -1253,6 +1311,7 @@ for code,description in error_descriptions.items():
  responses['Error'+str(code)]={'description':description,'headers':{'X-Correlation-Id':{'schema':U}},'content':{'application/problem+json':{'schema':ref('Problem')}}}
  if code in (429,503): responses['Error'+str(code)]['headers']['Retry-After']={'schema':{'type':'integer','minimum':1}}
 # Frame 21 analytics projects already authorized module evidence.
+PERIOD_KEY = S['PeriodClose']['properties']['close_key']
 METRIC_ID = enum('eligible_match_rate','recommendation_acceptance_rate','signal_processing_time','research_basis_completeness',
     'valid_delivery_rate','same_source_upgrade_rate','rule_conversion_rate','renewal_rate','automatic_reconciliation_rate',
     'refund_completion_time','service_cost_per_customer','audit_evidence_time','unknown_resolution_time')
@@ -1319,7 +1378,7 @@ paths={}
 for row in OPS:
  oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
  params=[{'$ref':'#/components/parameters/CorrelationId'}]
- for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':METRIC_ID if p=='metric_id' else CRM_SOURCE if p=='source_code' else U})
+ for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':PERIOD_KEY if p=='close_key' else METRIC_ID if p=='metric_id' else CRM_SOURCE if p=='source_code' else U})
  if mutation: params.append({'$ref':'#/components/parameters/IdempotencyKey'})
  if row['compare_and_set']: params.append({'$ref':'#/components/parameters/IfMatch'})
  if row['response'].endswith('Page') and not row['skip_auto_page']:
@@ -1475,6 +1534,7 @@ def sample(schema,key='value',depth=0):
  if '-?' in pat and '\\d{0,13}' in pat:return '100.000000'
  if pat=='^\\d{4}-\\d{2}$':return '2026-11'
  if pat.startswith('^"'):return '"1"'
+ if schema.get('minLength')==21 and pat.startswith(r'^\d{4}-'):return '2026-11-01:2026-12-01'
  if schema.get('minLength',0)>len('synthetic'):return 'synthetic'.ljust(schema['minLength'],'x')
  return ('synthetic_'+key)[:schema.get('maxLength',500)]
 import hashlib

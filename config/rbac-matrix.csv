@@ -244,3 +244,8 @@ M03,get_portfolio_matching_clarification,GET,/customers/{customer_id}/portfolio-
 M03,record_portfolio_matching_judgement,POST,/customers/{customer_id}/portfolio-matching/clarification,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + exact workspace version + model_signal_subscription.customer_display + in-force contract evidence for service handling
 M03,get_portfolio_matching_contract_impact,GET,/customers/{customer_id}/portfolio-matching/contract-impact,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + model_signal_subscription.customer_display + contract source reauthorization
 M03,get_customer_available_services,GET,/customers/{customer_id}/available-services,sales,tenant_and_scope,tenant + neutral eligible-service projection + model_signal_subscription.customer_display
+M14,get_period_close,GET,/finance/period-closes/{close_key},finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + unavailable ledgers stay visible
+M14,approve_period_close,POST,/finance/period-closes/{close_key}/approval,finance_checker,tenant_and_scope,not a preparer of the period + unchanged control digest + no blocker + a decision for every open ledger + idempotency
+M14,list_period_corrections,GET,/finance/period-corrections,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role
+M14,request_period_correction,POST,/finance/period-corrections,finance_operator,tenant_and_scope,closed original period + original recognition + new evidence + remaining amount + idempotency
+M14,approve_period_correction,POST,/finance/period-corrections/{correction_id}/approval,finance_checker,tenant_and_scope,maker_checker + version CAS + open accounting date after the original period + idempotency

@@ -27,7 +27,7 @@ from .domain import ActorContext
 from .http import create_fastapi_router
 from .ports import (
     EvidenceAssetPort, ExportFilePort, FakeEvidenceAssets, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings,
-    RefundProviderPort, SettlementStatementPort, TaxMappingPort,
+    LedgerSourcePort, PayerCheckPort, RecognitionPolicyPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort,
 )
 from .repository import InMemoryRepository
 from .service import FinanceControlService
@@ -51,6 +51,10 @@ class M14Host:
     evidence: EvidenceAssetPort
     tax_mappings: TaxMappingPort
     export_files: ExportFilePort
+    recognition_policies: RecognitionPolicyPort
+    # Without these a third-party receipt stays held, and a close lists the missing sub-ledgers.
+    payer_checks: PayerCheckPort | None = None
+    ledger_sources: LedgerSourcePort | None = None
 
     def compose(self, runtime: Any) -> FinanceControlService:
         from longhao_platform.app import SyntheticAuthenticator
@@ -69,9 +73,15 @@ class M14Host:
         _trusted(self.evidence, "exists")
         _trusted(self.tax_mappings, "approved")
         _trusted(self.export_files, "store")
+        _trusted(self.recognition_policies, "approved")
+        if self.payer_checks is not None:
+            _trusted(self.payer_checks, "cleared")
+        if self.ledger_sources is not None:
+            _trusted(self.ledger_sources, "open_items")
         return FinanceControlService(
             self.repository, self.refund_provider, self.settlement_statements, self.evidence, self.tax_mappings,
-            export_files=self.export_files, environment=runtime.config.environment,
+            export_files=self.export_files, recognition_policies=self.recognition_policies, payer_checks=self.payer_checks,
+            ledger_sources=self.ledger_sources, environment=runtime.config.environment,
         )
 
 
@@ -128,12 +138,17 @@ def register(runtime: Any) -> None:
     statements = FakeSettlementStatements()
     evidence = FakeEvidenceAssets()
     tax_mappings = FakeTaxMappings()
+    world = world_for(runtime)
+    payer_checks = None
+    if world is not None:
+        from longhao_platform.synthetic_projections import SyntheticPayerChecks
+
+        payer_checks = SyntheticPayerChecks(world)
     service = FinanceControlService(
-        repository, refund_provider, statements, evidence, tax_mappings, environment=env,
+        repository, refund_provider, statements, evidence, tax_mappings, payer_checks=payer_checks, environment=env,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 
-    world = world_for(runtime)
     if world is not None:
         from workers.tasks.finance_control.consumer import M14EventConsumer
 

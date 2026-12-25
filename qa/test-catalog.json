@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 214,
+  "module_case_count": 217,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6336,6 +6336,84 @@
         "同一申辦的簽署、檢核、承接與付款引用",
         "原權益前後及 LegendFlow 合成回執"
       ]
+    },
+    {
+      "id": "UAT-UX5-LEDGER-01",
+      "requirement_id": "UC-15-A",
+      "module": "M14",
+      "title": "收款差異的責任、異人覆核與第三人付款",
+      "given": "已建立契約應收，金流與銀行檔有短溢收、重複檔及第三人付款",
+      "when": "匯入、重送同檔、轉介第三人付款並由覆核人處置差異",
+      "expected": "同檔只有一次匯入；匯入人不能自行核定；已結案差異不可改寫；第三人付款核實前不入帳",
+      "operation_ids": [
+        "import_settlement",
+        "receive_payment_webhook",
+        "resolve_reconciliation_item",
+        "get_reconciliation_source"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-02",
+      "requirement_id": "UC-15-B",
+      "module": "M14",
+      "title": "依履約期間認列與終止調整",
+      "given": "全年預收、期中終止及缺生效依據的契約",
+      "when": "試算、補件重算、異人核准並比對預收",
+      "expected": "各期金額加總等於原未稅額；終止後不認列；未核定政策不能送核；批次與付款軌跡的預收一致",
+      "operation_ids": [
+        "run_revenue_recognition",
+        "approve_revenue_run",
+        "get_revenue_run",
+        "get_payment_trace"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-03",
+      "requirement_id": "UC-15-F",
+      "module": "M14",
+      "title": "關帳版本、匯出回執與原期更正",
+      "given": "本期分錄已過帳，另有未結算收款與遲到的更正證據",
+      "when": "覆核控制總額、匯出、外部拒收後重送，關帳後更正原期",
+      "expected": "製單人不能核准關帳；鎖定期間拒絕補過帳；拒收後新批次引用原批次；更正新增版本且原版本不變",
+      "operation_ids": [
+        "get_period_close",
+        "approve_period_close",
+        "create_accounting_export",
+        "acknowledge_accounting_export",
+        "request_period_correction",
+        "approve_period_correction",
+        "list_period_corrections"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
     }
   ]
 }

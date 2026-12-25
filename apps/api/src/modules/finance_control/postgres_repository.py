@@ -47,6 +47,8 @@ from .domain import (
     ModuleAuditEvent,
     OutboxEvent,
     Payment,
+    PeriodClose,
+    PeriodCorrection,
     ReconciliationItem,
     Refund,
     RefundAllocation,
@@ -79,18 +81,19 @@ _READ_WRITE = (
     "finance.journal", "finance.accounting_export", "finance.control_exception", "finance.refund_intent",
     "finance.settlement_import", "finance.contract_snapshot", "finance.commission_notice",
     "finance.accounting_export_journal", "finance.evidence_export", "finance.legal_hold_case", "finance.control_job",
+    "finance.period_correction",
     "core.outbox", "core.inbox",
 )
 _READ_INSERT = (
     "finance.invoice_line", "finance.settlement", "finance.service_schedule", "finance.revenue_recognition",
     "finance.refund_allocation", "finance.journal_line", "finance.provider_callback_receipt",
     "finance.legal_hold_subject", "finance.command_response", "finance.reconciliation_automation_run",
-    "finance.reconciliation_automation_review", "core.legal_hold", "core.idempotency_record",
+    "finance.reconciliation_automation_review", "finance.period_close", "core.legal_hold", "core.idempotency_record",
 )
 # Columns that only exist after both proposals are applied.
 _SCHEMA_PROBE = """
-    SELECT i.invoice_type, p.provider_intent_ref, s.source_line, r.source_line, v.invoice_line_id,
-           f.preview_sha256, a.allocation_no, x.export_format, c.created_by
+    SELECT i.invoice_type, p.provider_intent_ref, s.source_line, r.held_receipt, v.invoice_line_id,
+           f.preview_sha256, a.allocation_no, x.replaces_export_id, c.created_by
     FROM finance.invoice i, finance.payment p, finance.settlement s, finance.reconciliation_item r,
          finance.service_schedule v, finance.refund f, finance.refund_allocation a, finance.accounting_export x,
          finance.control_exception c LIMIT 0
@@ -247,6 +250,7 @@ def _build(model: type, row: dict[str, Any], *, renamed: dict[str, str] | None =
     return model(**{f.name: extra[f.name] if f.name in extra else row[names.get(f.name, f.name)] for f in fields(model)})
 
 
+_CALCULATION = ("included_schedule_ids", "exception_schedule_ids", "entries", "exceptions")
 _REFUND = {"original_payment_id": "payment_id", "requested_amount": "amount", "provider_refund_ref": "provider_refund_id"}
 _EXPORT = {"export_asset_id": "asset_id", "acknowledgement_ref": "external_batch_id"}
 _OUTBOX = {"next_attempt_at": "available_at"}
@@ -386,12 +390,16 @@ class _Unit:
                 posted.setdefault(journal.source_id, []).append(journal.id)
         for row in self.rows("SELECT * FROM finance.revenue_run WHERE tenant_id=%s ORDER BY created_at, id"):
             run = _build(RevenueRun, row, journal_ids=posted.get(row["id"], []), **{
-                name: list(row["calculation_detail"][name]) for name in ("included_schedule_ids", "exception_schedule_ids")})
+                name: list(row["calculation_detail"].get(name, ())) for name in _CALCULATION})
             state.revenue_runs[self.tenant, run.id] = run
             state.revenue_run_key_index[self.tenant, run.run_key] = run.id
         for row in self.rows("SELECT * FROM finance.revenue_recognition WHERE tenant_id=%s ORDER BY created_at, id"):
             state.revenue_recognitions[self.tenant, row["id"]] = _build(RevenueRecognition, row)
             state.recognition_key_index[self.tenant, row["recognition_key"]] = row["id"]
+        for row in self.rows("SELECT * FROM finance.period_close WHERE tenant_id=%s ORDER BY created_at, close_version"):
+            state.period_closes[self.tenant, row["id"]] = _build(PeriodClose, row)
+        for row in self.rows("SELECT * FROM finance.period_correction WHERE tenant_id=%s ORDER BY created_at, id"):
+            state.period_corrections[self.tenant, row["id"]] = _build(PeriodCorrection, row)
 
     def _load_refunds(self, state: StoreState) -> None:
         parts = self._group("SELECT * FROM finance.refund_allocation WHERE tenant_id=%s ORDER BY refund_id, allocation_no", "refund_id")
@@ -592,9 +600,10 @@ class _Unit:
             self._update("finance.journal", {"id": row.id}, {"status": "posted", "approved_by": row.approved_by, "posted_at": row.posted_at})
         # A run has to be posted before its recognitions are accepted.
         self._save("finance.revenue_run", before.revenue_runs, after.revenue_runs, lambda row: _columns(
-            row, skip=("journal_ids", "included_schedule_ids", "exception_schedule_ids"),
-            calculation_detail={"included_schedule_ids": row.included_schedule_ids, "exception_schedule_ids": row.exception_schedule_ids}))
+            row, skip=("journal_ids", *_CALCULATION), calculation_detail={name: getattr(row, name) for name in _CALCULATION}))
         self._append("finance.revenue_recognition", before.revenue_recognitions, after.revenue_recognitions, _columns)
+        self._append("finance.period_close", before.period_closes, after.period_closes, _columns)
+        self._save("finance.period_correction", before.period_corrections, after.period_corrections, _columns)
 
     def _flush_refunds(self, before: StoreState, after: StoreState) -> None:
         def intent(row: RefundIntent) -> dict[str, Any]:

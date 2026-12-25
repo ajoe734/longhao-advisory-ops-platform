@@ -46,9 +46,21 @@ ALTER TABLE finance.reconciliation_item
   ADD COLUMN owner_id uuid,
   ADD COLUMN source_line jsonb CHECK (jsonb_typeof(source_line) = 'object'),
   ADD COLUMN resolution_evidence_asset_id uuid,
+  ADD COLUMN created_by uuid,
+  ADD COLUMN business_date date,
+  ADD COLUMN held_receipt jsonb CHECK (jsonb_typeof(held_receipt) = 'object'),
+  DROP CONSTRAINT m14_reconciliation_difference_type_ck,
+  ADD CONSTRAINT m14_reconciliation_difference_type_ck CHECK (difference_type IS NULL OR difference_type IN (
+    'unmatched_payment','unmatched_settlement','amount_mismatch','duplicate','fee_mismatch','timing','third_party_payer'
+  )) NOT VALID,
+  ADD CONSTRAINT m14_reconciliation_review_ck CHECK (resolved_by IS NULL OR created_by IS NULL OR resolved_by <> created_by),
+  ADD FOREIGN KEY (tenant_id, created_by) REFERENCES core.actor(tenant_id, id),
   ADD FOREIGN KEY (tenant_id, owner_id) REFERENCES core.actor(tenant_id, id),
   ADD FOREIGN KEY (tenant_id, resolution_evidence_asset_id) REFERENCES core.object_asset(tenant_id, id);
 COMMENT ON COLUMN finance.reconciliation_item.owner_id IS 'ReconciliationItem.owner_id。';
+COMMENT ON COLUMN finance.reconciliation_item.created_by IS '匯入結算檔的人員，不得核定自己匯入的差異。';
+COMMENT ON COLUMN finance.reconciliation_item.business_date IS '結算日或供應商收款日，決定差異屬於哪個會計期間。';
+COMMENT ON COLUMN finance.reconciliation_item.held_receipt IS '付款人待核實時保留的原收款通知，核實後據以入帳。';
 COMMENT ON COLUMN finance.reconciliation_item.source_line IS '結算檔原始行，配對後原樣寫入 finance.settlement。';
 COMMENT ON COLUMN finance.reconciliation_item.resolution_evidence_asset_id IS '最近一次裁決引用的證據。';
 
@@ -58,6 +70,36 @@ ALTER TABLE finance.service_schedule
   ADD FOREIGN KEY (tenant_id, invoice_line_id) REFERENCES finance.invoice_line(tenant_id, id);
 CREATE INDEX ix_finance_service_schedule_invoice_line_id ON finance.service_schedule (tenant_id, invoice_line_id);
 COMMENT ON COLUMN finance.service_schedule.invoice_line_id IS '產生本排程的發票行；發票與幣別由此取得。';
+
+-- A batch posts what it could recognize and names what it left out, so exception_count
+-- may stay above zero. An empty batch with exceptions still cannot be posted.
+DO $$
+DECLARE old_check text;
+BEGIN
+  SELECT conname INTO STRICT old_check FROM pg_constraint
+  WHERE conrelid = 'finance.revenue_run'::regclass AND contype = 'c'
+    AND pg_get_constraintdef(oid) LIKE '%dry_run%' AND pg_get_constraintdef(oid) LIKE '%exception_count = 0%';
+  EXECUTE format('ALTER TABLE finance.revenue_run DROP CONSTRAINT %I', old_check);
+END $$;
+ALTER TABLE finance.revenue_run
+  ADD COLUMN adjusts_close_id uuid,
+  ADD COLUMN adjustment_reason_code text,
+  ADD COLUMN adjustment_evidence_id uuid,
+  ADD COLUMN accounting_date date,
+  ADD CONSTRAINT m14_revenue_run_posting_ck CHECK (status NOT IN ('approved','posted') OR (
+    NOT dry_run AND approved_by IS NOT NULL AND approved_at IS NOT NULL AND (exception_count = 0 OR entry_count > 0))),
+  ADD CONSTRAINT m14_revenue_run_adjustment_ck CHECK (
+    (adjusts_close_id IS NULL) = (adjustment_reason_code IS NULL) AND (adjusts_close_id IS NULL) = (adjustment_evidence_id IS NULL)),
+  ADD FOREIGN KEY (tenant_id, adjustment_evidence_id) REFERENCES core.object_asset(tenant_id, id);
+COMMENT ON COLUMN finance.revenue_run.adjusts_close_id IS '補認列所更正的關帳版本。';
+COMMENT ON COLUMN finance.revenue_run.accounting_date IS '分錄入帳日。更正已關帳期間時由覆核人指定。';
+
+ALTER TABLE finance.revenue_recognition
+  ADD COLUMN period_start date,
+  ADD COLUMN period_end date,
+  ADD CONSTRAINT m14_recognition_period_ck CHECK ((period_start IS NULL) = (period_end IS NULL) AND period_end > period_start);
+COMMENT ON COLUMN finance.revenue_recognition.period_start IS '本列涵蓋的履約起日；空值表示涵蓋整段排程。';
+COMMENT ON COLUMN finance.revenue_recognition.period_end IS '本列涵蓋的履約迄日（不含）。';
 
 ALTER TABLE finance.refund
   ADD COLUMN preview_sha256 char(64) CHECK (preview_sha256 ~ '^[0-9a-f]{64}$'),
@@ -96,7 +138,10 @@ COMMENT ON COLUMN finance.refund_allocation.allocation_no IS '原申請 allocati
 
 ALTER TABLE finance.accounting_export
   ADD COLUMN export_format text CHECK (export_format IN ('csv_v1','json_v1')),
-  ADD COLUMN currency text CHECK (currency ~ '^[A-Z]{3}$');
+  ADD COLUMN currency text CHECK (currency ~ '^[A-Z]{3}$'),
+  ADD COLUMN replaces_export_id uuid CHECK (replaces_export_id <> id),
+  ADD FOREIGN KEY (tenant_id, replaces_export_id) REFERENCES finance.accounting_export(tenant_id, id);
+COMMENT ON COLUMN finance.accounting_export.replaces_export_id IS '會計系統明確拒收後重送時，指向被取代的批次。';
 COMMENT ON COLUMN finance.accounting_export.export_format IS 'AccountingExportRequest.export_format。';
 COMMENT ON COLUMN finance.accounting_export.currency IS 'debit_total 與 credit_total 的幣別。';
 
@@ -299,13 +344,76 @@ CREATE FUNCTION finance.guard_export_claim() RETURNS trigger LANGUAGE plpgsql AS
 BEGIN
   IF (NEW.tenant_id, NEW.journal_id) IS DISTINCT FROM (OLD.tenant_id, OLD.journal_id)
      OR NOT EXISTS (SELECT 1 FROM finance.accounting_export
-                    WHERE tenant_id = OLD.tenant_id AND id = OLD.export_id AND status = 'failed') THEN
+                    WHERE tenant_id = OLD.tenant_id AND id = OLD.export_id
+                      AND NOT accepted_journal_ids ? OLD.journal_id::text
+                      AND (status = 'failed' OR rejected_journal_ids ? OLD.journal_id::text)) THEN
     RAISE EXCEPTION 'journal already belongs to a live export' USING ERRCODE = '23514';
   END IF;
   RETURN NEW;
 END $$;
 CREATE TRIGGER guard_row BEFORE UPDATE ON finance.accounting_export_journal
 FOR EACH ROW EXECUTE FUNCTION finance.guard_export_claim();
+
+-- ---- month close and corrections of a closed period --------------------------
+-- Each approval or later correction is one more row. No version is ever changed.
+CREATE TABLE finance.period_close (
+  tenant_id uuid NOT NULL REFERENCES core.tenant(id),
+  id uuid NOT NULL,
+  period_start date NOT NULL,
+  period_end date NOT NULL CHECK (period_end > period_start),
+  close_version integer NOT NULL CHECK (close_version > 0),
+  kind text NOT NULL CHECK (kind IN ('close','correction')),
+  previous_id uuid,
+  control jsonb NOT NULL CHECK (jsonb_typeof(control) = 'object'),
+  control_sha256 char(64) NOT NULL CHECK (control_sha256 ~ '^[0-9a-f]{64}$'),
+  disclosures jsonb NOT NULL CHECK (jsonb_typeof(disclosures) = 'array'),
+  adjustments jsonb NOT NULL CHECK (jsonb_typeof(adjustments) = 'array'),
+  reason_code text NOT NULL,
+  review_evidence_id uuid NOT NULL,
+  approved_by uuid NOT NULL,
+  created_at timestamptz NOT NULL,
+  PRIMARY KEY (tenant_id, id),
+  UNIQUE (tenant_id, period_start, period_end, close_version),
+  UNIQUE (tenant_id, previous_id),
+  CHECK ((close_version = 1) = (kind = 'close') AND (close_version = 1) = (previous_id IS NULL)),
+  FOREIGN KEY (tenant_id, previous_id) REFERENCES finance.period_close(tenant_id, id),
+  FOREIGN KEY (tenant_id, review_evidence_id) REFERENCES core.object_asset(tenant_id, id),
+  FOREIGN KEY (tenant_id, approved_by) REFERENCES core.actor(tenant_id, id)
+);
+ALTER TABLE finance.revenue_run
+  ADD FOREIGN KEY (tenant_id, adjusts_close_id) REFERENCES finance.period_close(tenant_id, id);
+
+CREATE TABLE finance.period_correction (
+  tenant_id uuid NOT NULL REFERENCES core.tenant(id),
+  id uuid NOT NULL,
+  version integer NOT NULL DEFAULT 1 CHECK (version > 0),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  recognition_id uuid NOT NULL,
+  original_journal_id uuid NOT NULL,
+  close_id uuid NOT NULL,
+  amount numeric(20,6) NOT NULL CHECK (amount > 0),
+  currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+  reason_code text NOT NULL,
+  evidence_asset_id uuid NOT NULL,
+  status text NOT NULL CHECK (status IN ('review_pending','posted','rejected')),
+  prepared_by uuid NOT NULL,
+  approved_by uuid CHECK (approved_by <> prepared_by),
+  accounting_date date,
+  journal_id uuid,
+  PRIMARY KEY (tenant_id, id),
+  CHECK ((status = 'review_pending') = (approved_by IS NULL)),
+  CHECK ((status = 'posted') = (journal_id IS NOT NULL) AND (status = 'posted') = (accounting_date IS NOT NULL)),
+  FOREIGN KEY (tenant_id, recognition_id) REFERENCES finance.revenue_recognition(tenant_id, id),
+  FOREIGN KEY (tenant_id, original_journal_id) REFERENCES finance.journal(tenant_id, id),
+  FOREIGN KEY (tenant_id, close_id) REFERENCES finance.period_close(tenant_id, id),
+  FOREIGN KEY (tenant_id, journal_id) REFERENCES finance.journal(tenant_id, id),
+  FOREIGN KEY (tenant_id, evidence_asset_id) REFERENCES core.object_asset(tenant_id, id),
+  FOREIGN KEY (tenant_id, prepared_by) REFERENCES core.actor(tenant_id, id),
+  FOREIGN KEY (tenant_id, approved_by) REFERENCES core.actor(tenant_id, id)
+);
+CREATE TRIGGER guard_row BEFORE UPDATE ON finance.period_correction
+FOR EACH ROW EXECUTE FUNCTION core.touch_version();
 
 -- ---- evidence and legal hold ------------------------------------------------
 CREATE TABLE finance.evidence_export (
@@ -418,14 +526,14 @@ BEGIN
   FOREACH table_name IN ARRAY ARRAY[
     'refund_intent', 'provider_callback_receipt', 'settlement_import', 'contract_snapshot', 'commission_notice',
     'accounting_export_journal', 'evidence_export', 'legal_hold_case', 'legal_hold_subject', 'command_response',
-    'control_job'
+    'control_job', 'period_close', 'period_correction'
   ] LOOP
     EXECUTE format('ALTER TABLE finance.%I ENABLE ROW LEVEL SECURITY', table_name);
     EXECUTE format('ALTER TABLE finance.%I FORCE ROW LEVEL SECURITY', table_name);
     EXECUTE format('CREATE POLICY tenant_isolation ON finance.%I USING (tenant_id = core.current_tenant_id()) '
       'WITH CHECK (tenant_id = core.current_tenant_id())', table_name);
     EXECUTE format('GRANT SELECT, INSERT ON finance.%I TO longhao_m14', table_name);
-    IF table_name IN ('provider_callback_receipt', 'legal_hold_subject', 'command_response') THEN
+    IF table_name IN ('provider_callback_receipt', 'legal_hold_subject', 'command_response', 'period_close') THEN
       EXECUTE format('CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON finance.%I '
         'FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation()', table_name);
     ELSE

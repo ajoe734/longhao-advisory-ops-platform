@@ -36,7 +36,8 @@ from modules.finance_control.domain import (
 )
 from modules.finance_control.plugin import M14Host
 from modules.finance_control.ports import (
-    FakeEvidenceAssets, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings, RefundProviderResult, SettlementLine,
+    FakeEvidenceAssets, FakeRecognitionPolicies, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings,
+    RefundProviderResult, SettlementLine,
 )
 from modules.finance_control.postgres_repository import PostgresRepository, _bind, _Unit
 from modules.finance_control.repository import InMemoryRepository, StoreState
@@ -67,6 +68,10 @@ class HostEvidence(FakeEvidenceAssets):
 
 
 class HostTaxes(FakeTaxMappings):
+    is_fake = False
+
+
+class HostPolicies(FakeRecognitionPolicies):
     is_fake = False
 
 
@@ -155,7 +160,8 @@ class Durable(Scenario):
 
     def new_service(self, repository, **changes):
         return FinanceControlService(repository, self.provider, self.statements, self.evidence, self.taxes,
-                                     **{"clock": lambda: NOW, "export_files": self.files, **changes})
+                                     **{"clock": lambda: NOW, "export_files": self.files, "recognition_policies": HostPolicies(POLICY),
+                                        **changes})
 
     @property
     def tenant(self):
@@ -272,6 +278,11 @@ def test_the_whole_money_trail_continues_across_crashes(desk):
     desk.call("receive_refund_webhook", PSP, {
         "event_id": str(uuid4()), "refund_id": refund["id"], "provider_refund_ref": "psp-refund-1", "status": "confirmed",
         "amount": executed["approved_amount"], "provider_occurred_at": "2026-03-09T00:00:00Z", "evidence_asset_id": ASSET})
+    with pytest.raises(ConflictError) as blocked:  # the bank difference of January is still under investigation
+        desk.export([row.id for row in desk.state.journals.values()])
+    assert blocked.value.code == "period_close_blocked"
+    desk.call("resolve_reconciliation_item", REVIEWER, item["id"], {
+        "decision": "accept_timing", "reason_code": "bank_copy_received", "evidence_asset_id": ASSET}, expected_version=2)
     export = desk.export([row.id for row in desk.state.journals.values()])
     desk.restart(crash=True)
     first, second = desk.state.accounting_exports[TENANT, export["id"]].journal_ids
@@ -291,6 +302,60 @@ def test_the_whole_money_trail_continues_across_crashes(desk):
     assert desk.pg.admin("SELECT count(*), sum(debit) = sum(credit) FROM finance.journal_line") == [(6, True)]  # two for revenue, four for the refund
 
 
+def test_a_closed_month_its_correction_and_a_resent_export_survive_crashes(desk):
+    """Only days before the termination are earned. The close is locked, then corrected in an open period."""
+    desk.activate()
+    _, payment = desk.paid([(1, "310", "15.5")], "TWD", "psp-1")
+    desk.event("apply_contract_terminated", "contract.terminated", "M02", "contract", {
+        "contract_id": CONTRACT_ID, "customer_id": CUSTOMER, "terminated_at": "2026-01-11T00:00:00Z",
+        "refund_evaluation_required": True}, aggregate=str(uuid4()))[1]()
+    run = desk.post(desk.calculate())
+    assert run["recognized_untaxed_total"] == money("100") and run["accounting_date"] == "2026-01-31"
+    desk.restart(crash=True)
+
+    period = {"period_start": "2026-01-01", "period_end": "2026-02-01"}
+    desk.call("import_settlement", OPERATOR, desk.statement(("psp-1", "325.5", "3")))
+    accounting = actor(WORKER, "accounting_adapter", kind="service")
+
+    def send(status):
+        export = desk.call("create_accounting_export", OPERATOR, {
+            **period, "journal_ids": run["journal_ids"], "account_mapping_version": "synthetic-accounts",
+            "tax_mapping_version": "tax-v1", "export_format": "json_v1"})
+        desk.call("acknowledge_accounting_export", accounting, export["id"], {
+            "event_id": str(uuid4()), "external_batch_ref": "erp", "export_sha256": export["export_sha256"], "status": status,
+            "accepted_journal_ids": run["journal_ids"] if status == "accepted" else [],
+            "rejected_journal_ids": [] if status == "accepted" else run["journal_ids"], "rejection_evidence_asset_id": ASSET})
+        desk.restart(crash=True)
+        return export
+
+    returned, accepted = send("rejected"), send("accepted")
+    assert accepted["id"] != returned["id"] and accepted["replaces_export_id"] == returned["id"]
+
+    key = "2026-01-01:2026-02-01"
+    view = desk.service.get_period_close(REVIEWER, key).data
+    assert (view["state"], view["blockers"]) == ("approval_pending", [])
+    closed = desk.call("approve_period_close", REVIEWER, key, {
+        "control_sha256": view["control_sha256"], "disclosures": [], "reason_code": "reviewed", "review_evidence_id": ASSET})
+    assert (closed["state"], closed["close_version"]) == ("closed", 1)
+    desk.restart(crash=True)
+
+    [recognition] = desk.state.revenue_recognitions.values()
+    correction = desk.call("request_period_correction", OPERATOR, {
+        "recognition_id": recognition.id, "amount": money("10"), "reason_code": "late_evidence", "evidence_asset_id": ASSET})
+    desk.restart(crash=True)
+    posted = desk.call("approve_period_correction", REVIEWER, correction["id"], {
+        "decision": "approve", "reason_code": "agreed", "review_evidence_id": ASSET, "accounting_date": "2026-03-10"}, expected_version=1)
+    assert (posted["state"], posted["version"]) == ("posted", 2)
+    desk.restart(crash=True)
+    after = desk.service.get_period_close(REVIEWER, key).data
+    assert after["versions"][0] == closed["versions"][0] and after["restated"] and after["close_version"] == 2
+    assert desk.service.get_payment_trace(OPERATOR, payment["id"]).data["prepayment_remaining"] == money("220")
+    # The database refuses to rewrite an approved close, whoever asks through the module role.
+    with pytest.raises(Exception, match="evidence|permission"):
+        with desk.pg.cluster.connect(desk.pg.name) as db:
+            db.execute("UPDATE finance.period_close SET reason_code = 'changed'")
+
+
 def test_another_process_finishes_what_this_one_prepared(desk):
     desk.activate()
     desk.paid([(1, "100", "5")], "TWD", "psp-1")
@@ -299,11 +364,12 @@ def test_another_process_finishes_what_this_one_prepared(desk):
 import sys
 sys.path[:0] = {[str(ROOT / "apps/api/src"), str(ROOT)]!r}
 from modules.finance_control.domain import ActorContext
-from modules.finance_control.ports import FakeEvidenceAssets, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings
+from modules.finance_control.ports import FakeEvidenceAssets, FakeRecognitionPolicies, FakeRefundProvider, FakeSettlementStatements, FakeTaxMappings
 from modules.finance_control.postgres_repository import PostgresRepository
 from modules.finance_control.service import FinanceControlService
 evidence = FakeEvidenceAssets(); evidence.add({TENANT!r}, {ASSET!r})
-service = FinanceControlService(PostgresRepository({desk.dsn!r}), FakeRefundProvider(), FakeSettlementStatements(), evidence, FakeTaxMappings())
+service = FinanceControlService(PostgresRepository({desk.dsn!r}), FakeRefundProvider(), FakeSettlementStatements(), evidence, FakeTaxMappings(),
+                                recognition_policies=FakeRecognitionPolicies({POLICY!r}))
 print(service.approve_revenue_run(ActorContext({TENANT!r}, {CHECKER!r}, frozenset(["finance_checker"])), {run["id"]!r}, {{
     "decision": "approve", "reason_code": "ok", "review_evidence_id": {ASSET!r},
     "calculation_manifest_sha256": {run["calculation_manifest_sha256"]!r}}}, expected_version=1, idempotency_key="other-process").data["state"])
@@ -498,13 +564,15 @@ def test_a_failure_while_writing_leaves_nothing_and_the_same_command_succeeds_la
 # ---- where the database is stricter than memory ------------------------------------------------
 
 
-def test_a_resent_statement_file_is_refused_and_a_corrected_batch_only_adds_a_difference(desk):
+def test_a_resent_statement_file_joins_the_original_import_and_a_corrected_batch_only_adds_a_difference(desk):
     desk.paid([(1, "100", "5")], "TWD", "psp-1")
     body = desk.statement(("psp-1", "105", "3"))
-    desk.call("import_settlement", OPERATOR, body)
-    with pytest.raises(ConflictError) as again:
-        desk.call("import_settlement", OPERATOR, body)
-    assert again.value.code == "settlement_already_imported"
+    first = desk.call("import_settlement", OPERATOR, body)
+    desk.restart(crash=True)
+    assert desk.call("import_settlement", OPERATOR, body)["id"] == first["id"] and len(desk.state.settlement_imports) == 1
+    with pytest.raises(ConflictError) as changed:
+        desk.call("import_settlement", OPERATOR, {**body, "declared_fee": money("4")})
+    assert changed.value.code == "settlement_import_conflict"
     later = desk.call("import_settlement", OPERATOR, {**body, "batch_ref": "batch-2"})
     assert (later["matched_count"], later["exception_count"]) == (0, 1)
     assert len(desk.state.settlements) == 1 and [row.difference_type for row in desk.state.reconciliation_items.values()] == ["duplicate"]
@@ -671,7 +739,7 @@ def host(desk):
     evidence, taxes = HostEvidence(), HostTaxes()
     evidence.add(TENANT, ASSET)
     taxes.approve(TENANT, "TW_VAT_5", "tax-v1")
-    return M14Host(PostgresRepository(desk.dsn), HostRefunds(), HostStatements(), evidence, taxes, desk.files)
+    return M14Host(PostgresRepository(desk.dsn), HostRefunds(), HostStatements(), evidence, taxes, desk.files, HostPolicies(POLICY))
 
 
 def start(configured, *, environment="production", synthetic=False, authenticator=None):

@@ -244,10 +244,33 @@ class SyntheticOriginalPaymentAccess:
     def confirmed_payment(self, tenant_id: str, payment_id: str) -> OriginalPayment | None:
         from modules.aml_cft.ports import OriginalPayment
 
-        payment = _read(self.world, "M14", lambda state: state.payments.get((tenant_id, payment_id)))
-        if payment is None or payment.paid_at is None or payment.application_id is None:
+        def received(state):
+            payment = state.payments.get((tenant_id, payment_id))
+            held = any(tenant == tenant_id and row.payment_id == payment_id and row.held_receipt and row.status != "resolved"
+                       for (tenant, _), row in state.reconciliation_items.items())
+            # A receipt from another payer reached the provider but is not booked until this check clears it.
+            return payment if payment is not None and (payment.paid_at is not None or held) else None
+
+        payment = _read(self.world, "M14", received)
+        if payment is None or payment.application_id is None:
             return None
         return OriginalPayment(application_id=payment.application_id, customer_id=payment.customer_id)
+
+
+class SyntheticPayerChecks:
+    """Tell M14 only whether the restricted case on a payment ended in clearance."""
+
+    is_fake = True
+
+    def __init__(self, world: SyntheticWorld) -> None:
+        self.world = world
+
+    def cleared(self, tenant_id: str, payment_id: str) -> bool:
+        def decided(state):
+            case = state.cases.get((tenant_id, state.case_id_by_payment.get((tenant_id, payment_id), "")))
+            return case is not None and case.state == "cleared"
+
+        return bool(_read(self.world, "M04", decided))
 
 
 def project_payment_condition(world: SyntheticWorld, envelope: dict[str, Any]) -> None:

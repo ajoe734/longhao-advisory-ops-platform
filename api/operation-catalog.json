@@ -2786,7 +2786,7 @@
     "path": "/finance/revenue-runs/{run_id}",
     "operation_id": "get_revenue_run",
     "request": null,
-    "response": "RevenueRun",
+    "response": "RevenueRunDetail",
     "summary": "檢視收入攤認批次與控制總額",
     "roles": [
       "finance_operator",
@@ -3222,6 +3222,88 @@
     "auth": "staff",
     "status": 200,
     "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/period-closes/{close_key}",
+    "operation_id": "get_period_close",
+    "request": null,
+    "response": "PeriodCloseDetail",
+    "summary": "列出單一期間的勾稽結果、未決來源、控制總額與關帳版本",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/period-closes/{close_key}/approval",
+    "operation_id": "approve_period_close",
+    "request": "PeriodCloseApproval",
+    "response": "PeriodCloseDetail",
+    "summary": "由未參與製單的覆核人核准並鎖定關帳版本",
+    "roles": [
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/period-corrections",
+    "operation_id": "list_period_corrections",
+    "request": null,
+    "response": "PeriodCorrectionPage",
+    "summary": "列出已關帳期間的更正申請",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/period-corrections",
+    "operation_id": "request_period_correction",
+    "request": "PeriodCorrectionCreate",
+    "response": "PeriodCorrection",
+    "summary": "引用原認列與新證據發起原期更正",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/period-corrections/{correction_id}/approval",
+    "operation_id": "approve_period_correction",
+    "request": "PeriodCorrectionApproval",
+    "response": "PeriodCorrection",
+    "summary": "由覆核人指定承接期間並入帳，原分錄與關帳版本不變",
+    "roles": [
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
     "emits": null
   },
   {
