@@ -1428,13 +1428,208 @@ add('AnalyticsEconomics',{**analytic_request,'currency':nullable(string(maxlen=3
     'consolidated':analytic_flows,'chains':arr(ref('AnalyticsChainEconomics'),0,3),
     'cost_totals':analytic_costs,'total_cost':nullable(ANALYTIC_AMOUNT),'contribution':nullable(ANALYTIC_AMOUNT),
     'entries':arr(ref('AnalyticsLedgerEntry'),0,100000),'allocations':arr(ref('AnalyticsAllocation'),0,100000)})
+# UC-15-C: opt-in M14 simulation only. No payout, accounting or production authority.
+payable_event = 'finance.payable_changed'
+payable_root = '/finance/payables'
+payable_item = payable_root + '/{payable_id}'
+payable_scope = '限合成環境同租戶有效人員，不接受查詢參數。'
+payable_codes = [400,401,403,404,409,412,422,428,500,503]
+payable_steps = [
+    ('create_payable', payable_root, 'PayableClaim', 'draft', '依原憑證建立應付草稿',
+     'If-Match 必須為 "0"。同一原件重複建立回 409 與既有 ID。'),
+    ('verify_payable', payable_item+'/verification', 'PayableVerification', 'verified', '核對應付原憑證與驗收',
+     '僅原建立人可核對未核准案件。補件保存前版並撤銷先前送核。'),
+    ('submit_payable', payable_item+'/submission', 'PayableEmpty', 'submitted', '送核已核對的應付',
+     '僅原建立人可送核 verified 案件。重驗原件並鎖定試算政策。'),
+    ('approve_payable', payable_item+'/approval', 'PayableEmpty', 'approved', '異人核准已送核應付',
+     '僅 submitted 可核准。核准人須與建立人及送核人不同，重驗來源及試算政策，不啟動付款。'),
+]
+for oid,path,request,status,summary,guard in payable_steps:
+    op('M14','post',path,oid,request,'Payable'+status.title(),summary,
+       'finance_checker' if oid=='approve_payable' else 'finance_operator',
+       status=201 if oid=='create_payable' else 200,cas=True,event=payable_event,codes=payable_codes,
+       description=payable_scope+guard+' 限單一強 If-Match 與 Idempotency-Key，JSON 至多 4096 bytes，拒絕重複鍵。')
+op('M14','get',payable_item,'get_payable',None,'Payable','讀取應付與歷次核對快照',
+   'finance_operator,finance_checker',codes=[400,401,403,404,422],
+   description=payable_scope+'僅讀已存版本，跨租戶或找不到回 404。')
+
+payable_version = {**POS,'maximum':2**63-1}
+payable_code = {'type':'string','pattern':r'^[A-Za-z0-9._:-]{1,80}$'}
+payable_amount = {'type':'string','pattern':r'^(0|[1-9][0-9]{0,13})(\.[0-9]{1,6})?$'}
+payable_status = enum('draft','verified','submitted','approved')
+simulation_only = {'type':'boolean','const':True}
+add('PayableClaim',{'voucher_id':U,'voucher_version':payable_version,
+    'purpose':{'type':'string','pattern':r'^\s*\S(?:[\s\S]{0,238}\S)?\s*$','description':'去除首尾空白後 1–240 字。'}})
+add('PayableVerification',{'voucher_version':payable_version,'acceptance_id':U,'acceptance_version':payable_version})
+add('PayableEmpty',{})
+add('PayableMoney',{'amount':payable_amount,'currency':{'type':'string','pattern':'^[A-Z]{3}$'}})
+add('PayableVoucher',{
+    'tenant_id':U,'voucher_id':U,'version':payable_version,'supplier_id':U,'supplier_version':payable_version,
+    'gross':{**ref('PayableMoney'),'properties':{'amount':{'not':{'pattern':r'^0(\.0+)?$'}}}},
+    'untaxed_amount':payable_amount,'tax_amount':payable_amount,'tax_code':payable_code,
+    'period_start':D,'period_end':D,'expense_category':payable_code,'cost_center':payable_code,
+    'cost_driver':nullable(payable_code),'allocation_version':nullable(payable_version),
+    'budget_cleared':B,'account_verified':B,
+},d='原件快照，總額為正且等於未稅額加稅額。缺成本動因或分攤版保留 null。')
+add('PayableAcceptance',{'tenant_id':U,'acceptance_id':U,'version':payable_version,'voucher_id':U,
+    'voucher_version':payable_version,'supplier_id':U,'accepted':{'type':'boolean','const':True}})
+add('PayableTrialPolicy',{'tenant_id':U,'approval_version':payable_code,'ceiling':ref('PayableMoney'),
+    'tax_version':payable_code,'tax_code':payable_code,'tax_rate':{'type':'string','pattern':r'^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$'}})
+payable_review = {
+    'status':payable_status,'version':payable_version,'voucher':ref('PayableVoucher'),
+    'acceptance':nullable(ref('PayableAcceptance')),'policy':nullable(ref('PayableTrialPolicy')),'submitted_by':nullable(U),
+}
+add('PayablePreviousReview',{**payable_review,'status':enum('draft','verified','submitted')})
+payable_follow_up = {
+    'payment_status':enum('not_initiated','in_batch','unknown','not_executed','failed','paid'),'payment_batch_id':nullable(U),
+    'cost_status':{**enum('pending','basis_recorded','assigned'),'description':'pending 表示缺成本動因或分攤版本，待歸集。'},
+    'similar_payable_ids':{**arr(U,0,1000),'description':'同供應商、同額、同期間但原憑證不同的應付。比對條件待公司核定，只提示不合併。'},
+}
+add('Payable',{**payable_review,'payable_id':U,'created_by':U,'approved_by':nullable(U),
+    'purpose':{'type':'string','minLength':1,'maxLength':240,'pattern':r'^\S(?:[\s\S]*\S)?$'},
+    'previous_reviews':{'type':'array','items':ref('PayablePreviousReview')},
+    'simulation_only':simulation_only,**payable_follow_up})
+for schema in ('PayablePreviousReview','Payable'):
+    S[schema]['allOf'] = [
+        {'if':{'properties':{'status':{'const':'draft'}}},
+         'then':{'properties':{'acceptance':{'type':'null'}}},
+         'else':{'properties':{'acceptance':{'type':'object'}}}},
+        {'if':{'properties':{'status':enum('submitted','approved')}},
+         'then':{'properties':{'policy':{'type':'object'},'submitted_by':U,
+                               'voucher':{'properties':{'budget_cleared':{'const':True},'account_verified':{'const':True}}}}},
+         'else':{'properties':{'policy':{'type':'null'},'submitted_by':{'type':'null'}}}},
+    ]
+S['Payable']['allOf'].append({'if':{'properties':{'status':{'const':'approved'}}},
+    'then':{'properties':{'approved_by':U}},'else':{'properties':{'approved_by':{'type':'null'}}}})
+for _,_,_,status,_,_ in payable_steps:
+    S['Payable'+status.title()] = {**ref('Payable'),'properties':{'status':{'const':status}}}
+
+# UC-15-C payment batches and UC-15-E cost records. Every operating policy they need is still TBD.
+spending_kinds = {'payment_batch':'payment_batch','cost_allocation':'cost_allocation','finance_budget':'budget',
+                  'finance_asset':'asset','finance_deposit':'deposit'}
+spending_codes = [400,401,403,404,409,412,422,428,500,503]
+spending_roles = 'finance_operator,finance_checker'
+spending_decision = enum('approve','return')
+reason = payable_code
+positive_amount = {**payable_amount,'not':{'pattern':r'^0(\.0+)?$'}}
+currency = {'type':'string','pattern':'^[A-Z]{3}$'}
+add('PayableSummary',{'payable_id':U,'tenant_id':U,'version':payable_version,'status':payable_status,'purpose':string(maxlen=240),'created_by':U,'supplier_id':U,
+    'gross':ref('PayableMoney'),'period_start':D,'period_end':D,'expense_category':payable_code,'cost_center':payable_code,
+    'budget_cleared':B,'account_verified':B,**payable_follow_up})
+add('ReceivedVoucher',{'voucher_id':U,'status':enum('received','claimed'),'payable_id':nullable(U),'voucher':ref('PayableVoucher'),
+    'acceptance':nullable(ref('PayableAcceptance'))})
+add('SpendingEmpty',{})
+add('SpendingDecision',{'decision':spending_decision,'reason_code':reason})
+add('SpendingChangeDecision',{'decision':spending_decision,'reason_code':reason,'external_proof_id':nullable(U)},['decision','reason_code'],
+    '核准資產處分或保證金退回時必填外部證明。')
+add('PaymentBatchCreate',{'payable_ids':arr(U,1,50),'planned_payment_date':D,'distinct_from':{**arr(U,0,50),
+    'description':'製單人已比對並確認不是同一筆的相似應付。'}},['payable_ids','planned_payment_date'])
+add('SupplierPaymentResend',{'payable_id':U,'reason_code':reason,'evidence_asset_id':U})
+add('SupplierPaymentCheck',{'at':T,'by':U,'action':enum('submit','inquiry','resend'),'status':enum('submitted','unknown','not_executed','failed','confirmed'),
+    'reason_code':nullable(reason),'evidence_asset_id':nullable(U)})
+add('SupplierPayment',{'payable_id':U,'payable_version':payable_version,'purpose':string(maxlen=240),'supplier_id':U,'supplier_version':payable_version,
+    'masked_account':{'type':'string','pattern':r'^\*{2,}[0-9]{2,6}$','maxLength':40},'account_changed_since_approval':B,'distinct_from':arr(U,0,50),
+    'gross':ref('PayableMoney'),'instruction_key':U,'status':enum('pending','submitted','unknown','not_executed','failed','confirmed'),
+    'attempts':{'type':'integer','minimum':0},'reference':nullable(string(maxlen=160)),'bank_line_ref':nullable(string(maxlen=160)),
+    'settled_on':nullable(D),'checks':arr(ref('SupplierPaymentCheck'),0,10000)})
+def spending_record(name,status,fields):
+    add(name,{'id':U,'version':payable_version,'status':status,**fields,'simulation_only':simulation_only})
+spending_record('PaymentBatch',enum('review_pending','returned','unknown','repair_required','paid'),{'prepared_by':U,'released_by':nullable(U),
+    'reason_code':nullable(reason),'planned_payment_date':D,'schedule_policy_status':enum('TBD'),'total':ref('PayableMoney'),'item_count':POS,
+    'items':arr(ref('SupplierPayment'),1,50)})
+add('CostShareInput',{'target':payable_code,'quantity':nullable(payable_amount)})
+add('CostMethodRequest',{'basis_code':payable_code,'evidence_asset_id':nullable(U),'substitute':{**B,'description':'會計主管核定的替代基礎。'},
+    'shares':arr(ref('CostShareInput'),1,100)})
+add('CostAllocationCreate',{'payable_id':U,**S['CostMethodRequest']['properties']})
+add('CostShare',{'target':payable_code,'quantity':nullable(payable_amount),'amount':nullable(payable_amount)})
+add('CostMethod',{'method_version':POS,'basis_code':payable_code,'substitute':B,'evidence_asset_id':nullable(U),'shares':arr(ref('CostShare'),1,100),
+    'allocated':payable_amount,'unallocated':payable_amount,'unit_cost':nullable(payable_amount),
+    'unit_cost_status':enum('computed','substitute','not_computable'),'prepared_by':U,'approved_by':nullable(U),'reason_code':nullable(reason)},
+    d='已分攤加未分攤等於來源成本。缺使用量時不計算，也不補估。')
+spending_record('CostAllocation',enum('basis_missing','review_pending','approved','returned'),{'payable_id':U,'policy_status':enum('TBD'),
+    'total':ref('PayableMoney'),'period_start':D,'period_end':D,'method':ref('CostMethod'),
+    'effective':{**nullable(ref('CostMethod')),'description':'最近一次核准的分攤。重算待核時仍有效。'},'previous_methods':arr(ref('CostMethod'),0,1000)})
+budget_input = {'amount':positive_amount,'reason_code':reason,'evidence_asset_id':U}
+asset_input = {'name':string(maxlen=240),'custodian_id':U,'useful_life_months':nullable({'type':'integer','minimum':1,'maximum':1200}),'reason_code':reason,'evidence_asset_id':U}
+deposit_input = {'name':string(maxlen=240),'custodian_id':U,'maturity_date':nullable(D),'reason_code':reason,'evidence_asset_id':U}
+budget_key = {'cost_center':payable_code,'expense_category':payable_code,'period_start':D,'period_end':D,'currency':currency}
+add('FinanceBudgetCreate',{**budget_key,**budget_input}); add('FinanceBudgetRevision',budget_input)
+add('FinanceBudgetChange',{'change':enum('adjust'),**budget_input})
+add('FinanceAssetCreate',{'payable_id':U,**asset_input}); add('FinanceAssetRevision',asset_input)
+add('FinanceAssetChange',{'change':enum('transfer','dispose'),'custodian_id':nullable(U),'reason_code':reason,'evidence_asset_id':U},
+    ['change','reason_code','evidence_asset_id'],'移轉須指定下一位保管人，處分不可帶保管人。')
+add('FinanceDepositCreate',{'payable_id':U,**deposit_input}); add('FinanceDepositRevision',deposit_input)
+add('FinanceDepositChange',{'change':enum('return'),**budget_input})
+add('SpendingPendingChange',{'change':enum('adjust','transfer','dispose','return'),'amount':nullable(positive_amount),'custodian_id':nullable(U),
+    'reason_code':reason,'evidence_asset_id':U,'prepared_by':U},['change','reason_code','evidence_asset_id','prepared_by'])
+add('SpendingSnapshot',{'amount':payable_amount,'custodian_id':U},['amount'])
+add('SpendingEvent',{'action':enum('register','adjust','transfer','dispose','return'),'decision':spending_decision,'before':ref('SpendingSnapshot'),
+    'after':ref('SpendingSnapshot'),'status':string(maxlen=40),'requested_by':U,'request_reason_code':reason,'evidence_asset_id':U,'decided_by':U,
+    'reason_code':reason,'external_proof_id':nullable(U),'at':T})
+def register_record(name,fields,closed):
+    spending_record(name,enum('review_pending','returned','active','change_pending',*closed),{**fields,'original_amount':payable_amount,'currency':currency,
+        'prepared_by':U,'approved_by':nullable(U),'policy_status':enum('TBD'),'pending_change':nullable(ref('SpendingPendingChange')),
+        'events':arr(ref('SpendingEvent'),0,10000)})
+add('BudgetPosition',{'paid':payable_amount,'committed':payable_amount,'forecast':payable_amount,'remaining':DEC,'over_budget':B},
+    d='已付款、已核准未付款、已送核分開列。剩餘額只扣前兩項。均為未稅。')
+register_record('FinanceBudget',{**budget_key,**budget_input,'position':ref('BudgetPosition')},[])
+# A receivable balance may reach zero.
+register_record('FinanceAsset',{'payable_id':U,**asset_input,'amount':payable_amount,'depreciation_status':enum('policy_pending')},['disposed'])
+register_record('FinanceDeposit',{'payable_id':U,**deposit_input,'amount':payable_amount},['refunded'])
+for name,item in (('PayablePage','PayableSummary'),('ReceivedVoucherPage','ReceivedVoucher'),('PaymentBatchPage','PaymentBatch'),
+                  ('CostAllocationPage','CostAllocation'),('FinanceBudgetPage','FinanceBudget'),('FinanceAssetPage','FinanceAsset'),
+                  ('FinanceDepositPage','FinanceDeposit')):
+    page(name,item)
+def spending_op(method,path,oid,request,response,summary,roles=spending_roles,kind=None):
+    create = request is not None and oid.startswith('create_')
+    op('M14',method,'/finance/'+path,oid,request,response,summary,roles,status=201 if create else 200,cas=request is not None,
+       event=kind and f'finance.{spending_kinds[kind]}_changed',codes=spending_codes if request else [400,401,403,404,422,503],
+       etag=not response.endswith('Page'),description='限合成環境同租戶有效人員。'+(
+           '建立時 If-Match 必須為 "0"。' if create else '限單一強 If-Match 與 Idempotency-Key。' if request else ''))
+spending_op('get','payables','list_payables',None,'PayablePage','列出請款、應付、付款狀態與待歸集成本')
+spending_op('get','payable-vouchers','list_payable_vouchers',None,'ReceivedVoucherPage','列出已收原憑證、可引用驗收與既有應付')
+spending_op('get','payment-batches','list_payment_batches',None,'PaymentBatchPage','列出付款批次與各筆原指令狀態')
+spending_op('get','payment-batches/{record_id}','get_payment_batch',None,'PaymentBatch','查看付款批次、遮罩帳戶與每次查詢紀錄')
+spending_op('post','payment-batches','create_payment_batch','PaymentBatchCreate','PaymentBatch','由已核准應付建立付款批次','finance_operator','payment_batch')
+spending_op('post','payment-batches/{record_id}/approval','decide_payment_batch','SpendingDecision','PaymentBatch','非製單人核准出款或退回','finance_checker','payment_batch')
+spending_op('post','payment-batches/{record_id}/inquiry','query_payment_batch','SpendingEmpty','PaymentBatch','以原指令查詢出款與銀行結果',kind='payment_batch')
+spending_op('post','payment-batches/{record_id}/resubmission','resend_supplier_payment','SupplierPaymentResend','PaymentBatch',
+            '確認原指令未執行後以同一指令重送','finance_checker','payment_batch')
+spending_op('get','cost-allocations','list_cost_allocations',None,'CostAllocationPage','列出成本分攤、待歸集與方法版本')
+spending_op('post','cost-allocations','create_cost_allocation','CostAllocationCreate','CostAllocation','依使用量分攤一筆已核准支出','finance_operator','cost_allocation')
+spending_op('post','cost-allocations/{record_id}/revision','revise_cost_allocation','CostMethodRequest','CostAllocation','補來源或替代基礎後另立方法版本','finance_operator','cost_allocation')
+spending_op('post','cost-allocations/{record_id}/approval','decide_cost_allocation','SpendingDecision','CostAllocation','異人核定分攤基礎','finance_checker','cost_allocation')
+for kind,schema,label,revision,change in (
+        ('finance_budget','FinanceBudget','預算','補正遭退回的預算申請','申請調整核定預算'),
+        ('finance_asset','FinanceAsset','資產','補正遭退回的資產登錄','申請移轉或處分資產'),
+        ('finance_deposit','FinanceDeposit','營業保證金','補正遭退回的保證金登錄','申請保證金退回')):
+    path = spending_kinds[kind]+'s'
+    spending_op('get',path,f'list_{kind}s',None,schema+'Page','列出'+label+'、待核異動與歷次事件')
+    spending_op('post',path,f'create_{kind}',schema+'Create',schema,'登錄'+label+'並送核','finance_operator',kind)
+    spending_op('post',path+'/{record_id}/revision',f'revise_{kind}',schema+'Revision',schema,revision,'finance_operator',kind)
+    spending_op('post',path+'/{record_id}/changes',f'change_{kind}',schema+'Change',schema,change,'finance_operator',kind)
+    spending_op('post',path+'/{record_id}/approval',f'decide_{kind}','SpendingChangeDecision',schema,'異人核准或退回'+label+'登錄與異動','finance_checker',kind)
+spending_oids = {row['operation_id'] for row in OPS if row['path'].startswith('/finance/payable') or any(
+    row['path'].startswith('/finance/'+part) for part in ('payment-batches','cost-allocations','budgets','assets','deposits'))}
+spending_writes = {row['operation_id'] for row in OPS if row['operation_id'] in spending_oids and row['method']=='post'}
+spending_creates = {oid for oid in spending_writes if oid.startswith('create_')}
+
+# Preserve the positive-version IfMatch contract for all other commands.
+parameters['PayableCreateIfMatch'] = {**parameters['IfMatch'],'schema':{'type':'string','const':'"0"'},
+                                      'description':'建立時只接受強 ETag "0"。'}
+parameters['PayableIfMatch'] = {**parameters['IfMatch'],'schema':{'type':'string','pattern':'^"[1-9][0-9]{0,17}"$'}}
+responses['Error500'] = {'description':'事件契約缺漏或驗證失敗，整筆命令回滾。',
+                         'headers':{'X-Correlation-Id':{'schema':U}},
+                         'content':{'application/problem+json':{'schema':ref('Problem')}}}
 paths={}
 for row in OPS:
  oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
  params=[{'$ref':'#/components/parameters/CorrelationId'}]
  for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':PERIOD_KEY if p=='close_key' else METRIC_ID if p=='metric_id' else CRM_SOURCE if p=='source_code' else U})
  if mutation: params.append({'$ref':'#/components/parameters/IdempotencyKey'})
- if row['compare_and_set']: params.append({'$ref':'#/components/parameters/IfMatch'})
+ if row['compare_and_set']:
+  match = 'PayableCreateIfMatch' if oid in spending_creates else 'PayableIfMatch' if oid in spending_writes else 'IfMatch'
+  params.append({'$ref':'#/components/parameters/'+match})
  if row['response'].endswith('Page') and not row['skip_auto_page']:
   params += [{'$ref':'#/components/parameters/'+p} for p in ['Cursor','Limit','AsOf']]
   params.append({'in':'query','name':'state','required':False,'schema':string(maxlen=80),'description':'只允許該資源已定義state；不允許任意SQL語法。'})
@@ -1449,6 +1644,8 @@ for row in OPS:
  codes=row['codes'] if row['codes'] is not None else list(error_descriptions)
  success_headers={'X-Correlation-Id':{'schema':U}}
  if row['etag']: success_headers['ETag']={'schema':{'type':'string','pattern':'^"[1-9][0-9]*"$'}}
+ if oid in spending_oids:
+  success_headers['Cache-Control']={'schema':{'type':'string','const':'no-store'}}
  success_description=row['success_description'] if row['success_description'] is not None else ('成功（202僅表示已持久接收，需讀取資源／事件確認完成）' if row['status']==202 else '成功')
  d={'operationId':oid,'summary':row['summary'],'tags':[row['module']],'security':security,'parameters':params,
     'x-module':row['module'],'x-allowed-roles':row['roles'],'x-resource-ownership':('self_or_authorized_staff' if auth=='customer' and row['roles']!=['member'] else 'self' if auth=='customer' else 'tenant_and_scope'),
@@ -1458,6 +1655,8 @@ for row in OPS:
  if mutation:
   d['requestBody']={'required':True,'content':{'application/json':{'schema':ref(row['request'])}}}
   d['responses'][str(row['status'])]['headers']['Idempotency-Replayed']={'schema':B}
+ if oid in spending_oids:
+  d['x-synthetic-only']=True
  paths.setdefault(row['path'],{})[method]=d
 for row in OPS:
  for key in ['request','response']:
@@ -1548,6 +1747,12 @@ evt('operations.recovery_recorded','M14','','provider_recovery',{
 },'internal','UC-21 安全恢復查原與責任交接的最小必要索引；不含 provider key、憑證或原始 payload。')
 evt(compliance_material_event,'M14','','compliance_material',{'compliance_material_id':U,'revision':POS,'revision_sha256':SHA,'action':enum('create','revise','submit','approve','return','withdraw','use'),'use_id':nullable(U)},purpose='UC-18 素材變動與合成使用證據索引；無外部觸達。')
 evt(compliance_policy_event,'M14','','compliance_policy',{'compliance_policy_id':U,**policy_target,**material_target,'action':enum('propose','approve','return'),'company_status':enum('TBD')},purpose='UC-18 制度演練證據；不授權正式顯示或啟用。')
+evt(payable_event,'M14','','payable',{'status':payable_status,'voucher_version':payable_version,
+    'acceptance_version':nullable(payable_version),'simulation_only':simulation_only},
+    purpose='UC-15-C 合成應付變更索引，禁止正式過帳、計獎或出款。月結直接讀取應付現況。')
+for kind,name in spending_kinds.items():
+    evt(f'finance.{name}_changed','M14','',kind,{'action':string(maxlen=80),'status':string(maxlen=80),'simulation_only':simulation_only},
+        purpose='UC-15-C／E 合成支出紀錄變更索引，不含金額、帳戶或證據。')
 envelope={
  'event_id':U,'event_type':string(maxlen=160),'schema_version':{'type':'string','pattern':r'^\d+\.\d+\.\d+$'},'tenant_id':U,'producer':string(maxlen=80),'aggregate_type':string(maxlen=80),'aggregate_id':U,'aggregate_version':POS,'sequence_no':POS,'occurred_at':T,'emitted_at':T,'correlation_id':U,'causation_id':nullable(U),'idempotency_key':string(maxlen=160),'classification':enum('internal','customer_confidential','aml_restricted','research_confidential'),'payload_sha256':SHA}
 # Schema-derived fixture helper: returns type-valid deterministic SYNTHETIC data, not business-valid approvals.
@@ -1586,6 +1791,8 @@ def sample(schema,key='value',depth=0):
  if '0(?:' in pat and '1(?:' in pat:return '0.03'
  if pat=='^[A-Z]{3}$':return 'TWD'
  if '-?' in pat and '\\d{0,13}' in pat:return '100.000000'
+ if pat==payable_amount['pattern']:return '100.00'
+ if pat.startswith(r'^\*{2,}'):return '****0000'
  if pat=='^\\d{4}-\\d{2}$':return '2026-11'
  if pat.startswith('^"'):return '"1"'
  if schema.get('minLength')==21 and pat.startswith(r'^\d{4}-'):return '2026-11-01:2026-12-01'
@@ -1595,6 +1802,12 @@ import hashlib
 registry=[]
 for e in EV:
  fields={**envelope,'event_type':{'const':e['event_type'],'type':'string'},'schema_version':{'const':e['schema_version'],'type':'string'},'producer':{'const':e['producer'],'type':'string'},'aggregate_type':{'const':e['aggregate_type'],'type':'string'},'classification':{'const':e['classification'],'type':'string'},'payload':obj(e['payload_properties'], [k for k in e['payload_properties'] if k not in e['optional_fields']])}
+ if e['event_type']==payable_event:
+  fields['payload'].update({
+      'if':{'properties':{'status':{'const':'draft'}}},
+      'then':{'properties':{'acceptance_version':{'type':'null'}}},
+      'else':{'properties':{'acceptance_version':{'type':'integer'}}},
+  })
  fn=e['event_type']+'.v1.schema.json'
  sch={'$schema':'https://json-schema.org/draft/2020-12/schema','$id':'https://schemas.example.invalid/longgood/'+fn,'title':e['event_type'],**obj(fields),'description':e['purpose'] or 'LongGood內部已持久化事實；consumer不得直接相信事件即可越過自身授權與版本檢查。'}
  (ROOT/'events/schemas'/fn).write_text(json.dumps(sch,ensure_ascii=False,indent=2)+'\n')
@@ -1610,5 +1823,22 @@ for e in EV:
  registry.append({k:e[k] for k in ['event_type','schema_version','producer','consumers','aggregate_type','classification','purpose']}|{'schema':'schemas/'+fn,'example':'examples/'+e['event_type']+'.v1.json','ordering_key':'tenant_id:aggregate_type:aggregate_id','delivery_semantics':'at_least_once','dedup_key':'consumer:tenant_id:event_id'})
 (ROOT/'events/registry.json').write_text(json.dumps(registry,ensure_ascii=False,indent=2)+'\n')
 fixtures={r['operation_id']:{'module':r['module'],'request':sample(S[r['request']]) if r['request'] else None,'response_status':r['status'],'response':sample(S[r['response']])} for r in OPS}
+# Keep the five synthetic snapshots on one original, including the prior draft at verification.
+draft = fixtures['create_payable']['response']
+voucher = draft['voucher']
+draft['payable_id'] = str(uuid.uuid5(uuid.UUID(voucher['tenant_id']), 'm14.payable:'+voucher['voucher_id']))
+voucher['gross']['amount'] = voucher['untaxed_amount'] = '100.00'
+voucher.update(tax_amount='0.00',budget_cleared=True,account_verified=True)
+acceptance = sample(S['PayableAcceptance'])
+trial = sample(S['PayableTrialPolicy'])
+trial['ceiling'] = voucher['gross']
+trial['tax_rate'] = '0'
+history = [{key:draft[key] for key in payable_review}]
+verified = dict(draft,status='verified',version=2,acceptance=acceptance,previous_reviews=history)
+submitted = dict(verified,status='submitted',version=3,submitted_by=draft['created_by'],policy=trial)
+approved = dict(submitted,status='approved',version=4,approved_by=sample(U,'approved_by'))
+fixtures['verify_payable']['response'] = verified
+fixtures['submit_payable']['response'] = submitted
+fixtures['approve_payable']['response'] = fixtures['get_payable']['response'] = approved
 (ROOT/'mocks/fixtures.json').write_text(json.dumps(fixtures,ensure_ascii=False,indent=2)+'\n')
 print('events',len(registry),'fixtures',len(fixtures))

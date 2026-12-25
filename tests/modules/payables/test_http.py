@@ -1,18 +1,23 @@
 """UC-15-C through the platform FastAPI app. No HTTP server, bank or external traffic."""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
 
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.contracts import EventCatalog, PlatformConfig
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from modules.payables.composition import compose_payables
-from test_commands import CHECKER, MAKER, TENANT, Case, proposal
+from modules.payables.domain import AGGREGATE, APPROVE, CREATE, EVENT, SUBMIT, VERIFY
+from test_commands import CHECKER, MAKER, TENANT, Case, corrupt_event
 
 
 ROOT = "/api/v1/finance/payables"
@@ -52,8 +57,8 @@ def local(monkeypatch):
 
 
 @pytest.fixture
-def case(tmp_path):
-    return Case(proposal(tmp_path))
+def case():
+    return Case(PlatformConfig(environment="test"))
 
 
 @pytest.fixture
@@ -62,7 +67,36 @@ def client(case):
         yield http
 
 
-def test_real_router_and_historical_replay(case, client):
+@pytest.fixture(scope="module")
+def spec():
+    return yaml.safe_load((Path(__file__).resolve().parents[3] / "api/openapi.yaml").read_text())
+
+
+def check_wire(spec, reply, uid, operation_id):
+    request = reply.request
+    path = request.url.path.removeprefix("/api/v1").replace(str(uid), "{payable_id}")
+    operation = spec["paths"][path][request.method.lower()]
+    assert operation["operationId"] == operation_id
+
+    def validate(schema, value):
+        validator = Draft202012Validator({**schema, "components": spec["components"]}, format_checker=FormatChecker())
+        validator.validate(value)
+
+    for parameter in operation["parameters"]:
+        if "$ref" in parameter:
+            header = spec["components"]["parameters"][parameter["$ref"].split("/")[-1]]
+            if header["required"]:
+                validate(header["schema"], request.headers[header["name"]])
+    if request.method == "POST":
+        validate(operation["requestBody"]["content"]["application/json"]["schema"], json.loads(request.content))
+    response = operation["responses"][str(reply.status_code)]
+    validate(response["content"]["application/json"]["schema"], reply.json())
+    for name, header in response["headers"].items():
+        value = reply.headers[name]
+        validate(header["schema"], json.loads(value) if name == "Idempotency-Replayed" else value)
+
+
+def test_real_router_and_historical_replay(case, client, spec):
     replies = []
     for step, status in enumerate(("draft", "verified", "submitted", "approved")):
         result = write(client, case, step)
@@ -73,8 +107,37 @@ def test_real_router_and_historical_replay(case, client):
         assert result.json()["status"] == status and result.json()["version"] == step+1
         assert result.json()["payment_status"] == "not_initiated"
         assert UUID(result.json()["payable_id"]) == case.uid
-        assert read(client, case).json() == result.json()
-        replies.append(result.json())
+        version = step + 1
+        actor = CHECKER if step == 3 else MAKER
+        command = (CREATE, VERIFY, SUBMIT, APPROVE)[step]
+        check_wire(spec, result, case.uid, command.removeprefix("m14."))
+        data = result.json()
+        assert data["simulation_only"] is True
+        assert case.counts() == (1, version, version, version)
+        row = case.store.aggregate(TENANT, AGGREGATE, case.uid)
+        derived = {"cost_status": "pending", "payment_batch_id": None, "similar_payable_ids": []}
+        assert row.version == version
+        assert data == {**row.state, **derived, "payable_id": str(case.uid), "version": version}
+        key = f"original-{step}"
+        receipt = case.store._receipts[TENANT, actor.actor_id, command, key].result
+        audit, event = case.store.audits()[-1], case.store.outbox()[-1]
+        assert receipt.aggregate_id == case.uid and receipt.version == version and not receipt.replayed
+        assert {**receipt.response, **derived} == data and receipt.event_ids == (event.event_id,)
+        assert (audit.tenant_id, audit.actor_id, audit.action) == (TENANT, actor.actor_id, command)
+        assert (audit.resource_type, audit.resource_id, audit.correlation_id) == (AGGREGATE, case.uid, event.correlation_id)
+        assert (audit.outcome, audit.classification) == ("success", "financial")
+        assert (event.tenant_id, event.aggregate_type, event.aggregate_id) == (TENANT, AGGREGATE, case.uid)
+        assert (event.aggregate_version, event.sequence_no, event.idempotency_key) == (version, version, key + ":1")
+        assert (event.producer, event.event_type, event.schema_version, event.classification) == (
+            "M14", EVENT, "1.0.0", "internal")
+        assert event.payload == {"status": status, "voucher_version": 7, "acceptance_version": 2 if step else None,
+                                 "simulation_only": True}
+        before = case.snapshot()
+        current = read(client, case)
+        check_wire(spec, current, case.uid, "get_payable")
+        assert current.json() == data and current.headers["etag"] == result.headers["etag"]
+        assert case.snapshot() == before
+        replies.append(data)
     assert case.counts() == (1, 4, 4, 4)
     before = case.snapshot()
     case.source.offline = True
@@ -224,36 +287,42 @@ def test_http_competition(case, client, step, same_key):
     assert read(client, case).json()["version"] == step+1
 
 
-def test_central_registry_fails_closed_and_missing_port_stops(tmp_path):
-    config = PlatformConfig(environment="test")
-    case = Case(config)
-    with TestClient(create_app(case.runtime)) as client:
-        problem(write(client, case, 0), 500, "EVENT_CONTRACT_NOT_REGISTERED")
+@pytest.mark.parametrize("step", range(4))
+def test_missing_contract_rolls_back_and_releases_key(case, client, step, monkeypatch):
+    for prior in range(step):
+        assert write(client, case, prior).is_success
+    before = case.snapshot()
+    with monkeypatch.context() as fault:
+        fault.delitem(case.store.catalog._definitions, EVENT)
+        problem(write(client, case, step), 500, "EVENT_CONTRACT_NOT_REGISTERED")
+    assert case.snapshot() == before
+    if not step:
         problem(read(client, case), 404, "PAYABLE_NOT_FOUND")
-        assert case.counts() == (0, 0, 0, 0)
-        case.store.catalog = EventCatalog.load(proposal(tmp_path).event_registry_path)
-        assert write(client, case, 0).headers["idempotency-replayed"] == "false"
-        assert case.counts() == (1, 1, 1, 1)
-    runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
+    retry = write(client, case, step)
+    assert retry.is_success and retry.headers["idempotency-replayed"] == "false"
+    assert case.counts() == (1, step+1, step+1, step+1)
+
+
+def test_missing_port_stops(case):
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
     compose_payables(runtime, source=None)
     with TestClient(create_app(runtime)) as client:
         problem(write(client, case, 0), 503, "PAYABLE_SOURCE_UNAVAILABLE")
     assert not runtime.store.outbox() and not runtime.store._receipts
 
 
-def test_approval_schema_rollback_and_original_key_recovery(tmp_path):
-    case = Case(proposal(tmp_path, reject_approval=True))
-    with TestClient(create_app(case.runtime)) as client:
-        for step in range(3):
-            assert write(client, case, step).is_success
-        before = case.snapshot()
+def test_approval_schema_rollback_and_original_key_recovery(case, client, monkeypatch):
+    for step in range(3):
+        assert write(client, case, step).is_success
+    before = case.snapshot()
+    with monkeypatch.context() as fault:
+        fault.setattr("modules.payables.service.PendingEvent", corrupt_event)
         problem(write(client, case, 3), 500, "EVENT_SCHEMA_VALIDATION_FAILED")
-        assert case.snapshot() == before
-        assert read(client, case).json()["status"] == "submitted"
-        case.store.catalog = EventCatalog.load(proposal(tmp_path).event_registry_path)
-        approved = write(client, case, 3)
-        assert approved.headers["idempotency-replayed"] == "false" and approved.json()["status"] == "approved"
-        assert case.counts() == (1, 4, 4, 4)
+    assert case.snapshot() == before
+    assert read(client, case).json()["status"] == "submitted"
+    approved = write(client, case, 3)
+    assert approved.headers["idempotency-replayed"] == "false" and approved.json()["status"] == "approved"
+    assert case.counts() == (1, 4, 4, 4)
 
 
 def test_default_bootstrap_has_just_one_m14_and_no_payable_route():

@@ -15858,6 +15858,2078 @@ paths:
           $ref: '#/components/responses/Error429'
         '503':
           $ref: '#/components/responses/Error503'
+  /finance/payables:
+    post:
+      operationId: create_payable
+      summary: 依原憑證建立應付草稿
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableCreateIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_payable
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員，不接受查詢參數。If-Match 必須為 "0"。同一原件重複建立回 409 與既有 ID。 限單一強 If-Match 與 Idempotency-Key，JSON 至多 4096
+        bytes，拒絕重複鍵。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PayableDraft'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayableClaim'
+      x-synthetic-only: true
+    get:
+      operationId: list_payables
+      summary: 列出請款、應付、付款狀態與待歸集成本
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_payables
+      x-idempotency-required: false
+      description: 限合成環境同租戶有效人員。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PayablePage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '503':
+          $ref: '#/components/responses/Error503'
+      x-synthetic-only: true
+  /finance/payables/{payable_id}/verification:
+    post:
+      operationId: verify_payable
+      summary: 核對應付原憑證與驗收
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: payable_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.verify_payable
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員，不接受查詢參數。僅原建立人可核對未核准案件。補件保存前版並撤銷先前送核。 限單一強 If-Match 與 Idempotency-Key，JSON 至多 4096 bytes，拒絕重複鍵。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PayableVerified'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayableVerification'
+      x-synthetic-only: true
+  /finance/payables/{payable_id}/submission:
+    post:
+      operationId: submit_payable
+      summary: 送核已核對的應付
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: payable_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.submit_payable
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員，不接受查詢參數。僅原建立人可送核 verified 案件。重驗原件並鎖定試算政策。 限單一強 If-Match 與 Idempotency-Key，JSON 至多 4096 bytes，拒絕重複鍵。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PayableSubmitted'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayableEmpty'
+      x-synthetic-only: true
+  /finance/payables/{payable_id}/approval:
+    post:
+      operationId: approve_payable
+      summary: 異人核准已送核應付
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: payable_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.approve_payable
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員，不接受查詢參數。僅 submitted 可核准。核准人須與建立人及送核人不同，重驗來源及試算政策，不啟動付款。 限單一強 If-Match 與 Idempotency-Key，JSON
+        至多 4096 bytes，拒絕重複鍵。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PayableApproved'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayableEmpty'
+      x-synthetic-only: true
+  /finance/payables/{payable_id}:
+    get:
+      operationId: get_payable
+      summary: 讀取應付與歷次核對快照
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: payable_id
+        required: true
+        schema: *id001
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_payable
+      x-idempotency-required: false
+      description: 限合成環境同租戶有效人員，不接受查詢參數。僅讀已存版本，跨租戶或找不到回 404。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payable'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+      x-synthetic-only: true
+  /finance/payable-vouchers:
+    get:
+      operationId: list_payable_vouchers
+      summary: 列出已收原憑證、可引用驗收與既有應付
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_payable_vouchers
+      x-idempotency-required: false
+      description: 限合成環境同租戶有效人員。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReceivedVoucherPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '503':
+          $ref: '#/components/responses/Error503'
+      x-synthetic-only: true
+  /finance/payment-batches:
+    get:
+      operationId: list_payment_batches
+      summary: 列出付款批次與各筆原指令狀態
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_payment_batches
+      x-idempotency-required: false
+      description: 限合成環境同租戶有效人員。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentBatchPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '503':
+          $ref: '#/components/responses/Error503'
+      x-synthetic-only: true
+    post:
+      operationId: create_payment_batch
+      summary: 由已核准應付建立付款批次
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableCreateIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_payment_batch
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。建立時 If-Match 必須為 "0"。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentBatch'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentBatchCreate'
+      x-synthetic-only: true
+  /finance/payment-batches/{record_id}:
+    get:
+      operationId: get_payment_batch
+      summary: 查看付款批次、遮罩帳戶與每次查詢紀錄
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_payment_batch
+      x-idempotency-required: false
+      description: 限合成環境同租戶有效人員。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentBatch'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '503':
+          $ref: '#/components/responses/Error503'
+      x-synthetic-only: true
+  /finance/payment-batches/{record_id}/approval:
+    post:
+      operationId: decide_payment_batch
+      summary: 非製單人核准出款或退回
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.decide_payment_batch
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentBatch'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpendingDecision'
+      x-synthetic-only: true
+  /finance/payment-batches/{record_id}/inquiry:
+    post:
+      operationId: query_payment_batch
+      summary: 以原指令查詢出款與銀行結果
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.query_payment_batch
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentBatch'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpendingEmpty'
+      x-synthetic-only: true
+  /finance/payment-batches/{record_id}/resubmission:
+    post:
+      operationId: resend_supplier_payment
+      summary: 確認原指令未執行後以同一指令重送
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.resend_supplier_payment
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentBatch'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SupplierPaymentResend'
+      x-synthetic-only: true
+  /finance/cost-allocations:
+    get:
+      operationId: list_cost_allocations
+      summary: 列出成本分攤、待歸集與方法版本
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_cost_allocations
+      x-idempotency-required: false
+      description: 限合成環境同租戶有效人員。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostAllocationPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '503':
+          $ref: '#/components/responses/Error503'
+      x-synthetic-only: true
+    post:
+      operationId: create_cost_allocation
+      summary: 依使用量分攤一筆已核准支出
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableCreateIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_cost_allocation
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。建立時 If-Match 必須為 "0"。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostAllocation'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CostAllocationCreate'
+      x-synthetic-only: true
+  /finance/cost-allocations/{record_id}/revision:
+    post:
+      operationId: revise_cost_allocation
+      summary: 補來源或替代基礎後另立方法版本
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.revise_cost_allocation
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostAllocation'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CostMethodRequest'
+      x-synthetic-only: true
+  /finance/cost-allocations/{record_id}/approval:
+    post:
+      operationId: decide_cost_allocation
+      summary: 異人核定分攤基礎
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.decide_cost_allocation
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostAllocation'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpendingDecision'
+      x-synthetic-only: true
+  /finance/budgets:
+    get:
+      operationId: list_finance_budgets
+      summary: 列出預算、待核異動與歷次事件
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_finance_budgets
+      x-idempotency-required: false
+      description: 限合成環境同租戶有效人員。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceBudgetPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '503':
+          $ref: '#/components/responses/Error503'
+      x-synthetic-only: true
+    post:
+      operationId: create_finance_budget
+      summary: 登錄預算並送核
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableCreateIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_finance_budget
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。建立時 If-Match 必須為 "0"。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceBudget'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceBudgetCreate'
+      x-synthetic-only: true
+  /finance/budgets/{record_id}/revision:
+    post:
+      operationId: revise_finance_budget
+      summary: 補正遭退回的預算申請
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.revise_finance_budget
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceBudget'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceBudgetRevision'
+      x-synthetic-only: true
+  /finance/budgets/{record_id}/changes:
+    post:
+      operationId: change_finance_budget
+      summary: 申請調整核定預算
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.change_finance_budget
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceBudget'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceBudgetChange'
+      x-synthetic-only: true
+  /finance/budgets/{record_id}/approval:
+    post:
+      operationId: decide_finance_budget
+      summary: 異人核准或退回預算登錄與異動
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.decide_finance_budget
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceBudget'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpendingChangeDecision'
+      x-synthetic-only: true
+  /finance/assets:
+    get:
+      operationId: list_finance_assets
+      summary: 列出資產、待核異動與歷次事件
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_finance_assets
+      x-idempotency-required: false
+      description: 限合成環境同租戶有效人員。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceAssetPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '503':
+          $ref: '#/components/responses/Error503'
+      x-synthetic-only: true
+    post:
+      operationId: create_finance_asset
+      summary: 登錄資產並送核
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableCreateIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_finance_asset
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。建立時 If-Match 必須為 "0"。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceAsset'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceAssetCreate'
+      x-synthetic-only: true
+  /finance/assets/{record_id}/revision:
+    post:
+      operationId: revise_finance_asset
+      summary: 補正遭退回的資產登錄
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.revise_finance_asset
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceAsset'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceAssetRevision'
+      x-synthetic-only: true
+  /finance/assets/{record_id}/changes:
+    post:
+      operationId: change_finance_asset
+      summary: 申請移轉或處分資產
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.change_finance_asset
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceAsset'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceAssetChange'
+      x-synthetic-only: true
+  /finance/assets/{record_id}/approval:
+    post:
+      operationId: decide_finance_asset
+      summary: 異人核准或退回資產登錄與異動
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.decide_finance_asset
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceAsset'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpendingChangeDecision'
+      x-synthetic-only: true
+  /finance/deposits:
+    get:
+      operationId: list_finance_deposits
+      summary: 列出營業保證金、待核異動與歷次事件
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_finance_deposits
+      x-idempotency-required: false
+      description: 限合成環境同租戶有效人員。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceDepositPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '503':
+          $ref: '#/components/responses/Error503'
+      x-synthetic-only: true
+    post:
+      operationId: create_finance_deposit
+      summary: 登錄營業保證金並送核
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableCreateIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_finance_deposit
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。建立時 If-Match 必須為 "0"。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceDeposit'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceDepositCreate'
+      x-synthetic-only: true
+  /finance/deposits/{record_id}/revision:
+    post:
+      operationId: revise_finance_deposit
+      summary: 補正遭退回的保證金登錄
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.revise_finance_deposit
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceDeposit'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceDepositRevision'
+      x-synthetic-only: true
+  /finance/deposits/{record_id}/changes:
+    post:
+      operationId: change_finance_deposit
+      summary: 申請保證金退回
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.change_finance_deposit
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceDeposit'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceDepositChange'
+      x-synthetic-only: true
+  /finance/deposits/{record_id}/approval:
+    post:
+      operationId: decide_finance_deposit
+      summary: 異人核准或退回營業保證金登錄與異動
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: record_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/PayableIfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.decide_finance_deposit
+      x-idempotency-required: true
+      description: 限合成環境同租戶有效人員。限單一強 If-Match 與 Idempotency-Key。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceDeposit'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpendingChangeDecision'
+      x-synthetic-only: true
 components:
   securitySchemes:
     staffBearer:
@@ -15974,6 +18046,22 @@ components:
         type: string
         minLength: 8
         maxLength: 128
+    PayableCreateIfMatch:
+      in: header
+      name: If-Match
+      required: true
+      schema:
+        type: string
+        const: '"0"'
+      description: 建立時只接受強 ETag "0"。
+    PayableIfMatch:
+      in: header
+      name: If-Match
+      required: true
+      schema:
+        type: string
+        pattern: ^"[1-9][0-9]{0,17}"$
+      description: 強ETag，例如 "7"；不足回428，過時回412。以操作路徑主aggregate的version做CAS。
   responses:
     Error400:
       description: 輸入語法不正確
@@ -16069,6 +18157,15 @@ components:
           schema:
             type: integer
             minimum: 1
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Error500:
+      description: 事件契約缺漏或驗證失敗，整筆命令回滾。
+      headers:
+        X-Correlation-Id:
+          schema: *id001
       content:
         application/problem+json:
           schema:
@@ -34059,3 +36156,1444 @@ components:
       - contribution
       - entries
       - allocations
+    PayableClaim:
+      type: object
+      additionalProperties: false
+      properties:
+        voucher_id: *id001
+        voucher_version: &id191
+          type: integer
+          minimum: 1
+          maximum: 9223372036854775807
+        purpose:
+          type: string
+          pattern: ^\s*\S(?:[\s\S]{0,238}\S)?\s*$
+          description: 去除首尾空白後 1–240 字。
+      required:
+      - voucher_id
+      - voucher_version
+      - purpose
+    PayableVerification:
+      type: object
+      additionalProperties: false
+      properties:
+        voucher_version: *id191
+        acceptance_id: *id001
+        acceptance_version: *id191
+      required:
+      - voucher_version
+      - acceptance_id
+      - acceptance_version
+    PayableEmpty:
+      type: object
+      additionalProperties: false
+      properties: {}
+      required: []
+    PayableMoney:
+      type: object
+      additionalProperties: false
+      properties:
+        amount: &id192
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,13})(\.[0-9]{1,6})?$
+        currency:
+          type: string
+          pattern: ^[A-Z]{3}$
+      required:
+      - amount
+      - currency
+    PayableVoucher:
+      type: object
+      additionalProperties: false
+      properties:
+        tenant_id: *id001
+        voucher_id: *id001
+        version: *id191
+        supplier_id: *id001
+        supplier_version: *id191
+        gross:
+          $ref: '#/components/schemas/PayableMoney'
+          properties:
+            amount:
+              not:
+                pattern: ^0(\.0+)?$
+        untaxed_amount: *id192
+        tax_amount: *id192
+        tax_code: &id193
+          type: string
+          pattern: ^[A-Za-z0-9._:-]{1,80}$
+        period_start: *id009
+        period_end: *id009
+        expense_category: *id193
+        cost_center: *id193
+        cost_driver:
+          anyOf:
+          - *id193
+          - type: 'null'
+        allocation_version:
+          anyOf:
+          - *id191
+          - type: 'null'
+        budget_cleared: *id002
+        account_verified: *id002
+      required:
+      - tenant_id
+      - voucher_id
+      - version
+      - supplier_id
+      - supplier_version
+      - gross
+      - untaxed_amount
+      - tax_amount
+      - tax_code
+      - period_start
+      - period_end
+      - expense_category
+      - cost_center
+      - cost_driver
+      - allocation_version
+      - budget_cleared
+      - account_verified
+      description: 原件快照，總額為正且等於未稅額加稅額。缺成本動因或分攤版保留 null。
+    PayableAcceptance:
+      type: object
+      additionalProperties: false
+      properties:
+        tenant_id: *id001
+        acceptance_id: *id001
+        version: *id191
+        voucher_id: *id001
+        voucher_version: *id191
+        supplier_id: *id001
+        accepted:
+          type: boolean
+          const: true
+      required:
+      - tenant_id
+      - acceptance_id
+      - version
+      - voucher_id
+      - voucher_version
+      - supplier_id
+      - accepted
+    PayableTrialPolicy:
+      type: object
+      additionalProperties: false
+      properties:
+        tenant_id: *id001
+        approval_version: *id193
+        ceiling:
+          $ref: '#/components/schemas/PayableMoney'
+        tax_version: *id193
+        tax_code: *id193
+        tax_rate:
+          type: string
+          pattern: ^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$
+      required:
+      - tenant_id
+      - approval_version
+      - ceiling
+      - tax_version
+      - tax_code
+      - tax_rate
+    PayablePreviousReview:
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum:
+          - draft
+          - verified
+          - submitted
+        version: *id191
+        voucher: &id194
+          $ref: '#/components/schemas/PayableVoucher'
+        acceptance: &id195
+          anyOf:
+          - $ref: '#/components/schemas/PayableAcceptance'
+          - type: 'null'
+        policy: &id196
+          anyOf:
+          - $ref: '#/components/schemas/PayableTrialPolicy'
+          - type: 'null'
+        submitted_by: &id197
+          anyOf:
+          - *id001
+          - type: 'null'
+      required:
+      - status
+      - version
+      - voucher
+      - acceptance
+      - policy
+      - submitted_by
+      allOf:
+      - if:
+          properties:
+            status:
+              const: draft
+        then:
+          properties:
+            acceptance:
+              type: 'null'
+        else:
+          properties:
+            acceptance:
+              type: object
+      - if:
+          properties:
+            status:
+              type: string
+              enum:
+              - submitted
+              - approved
+        then:
+          properties:
+            policy:
+              type: object
+            submitted_by: *id001
+            voucher:
+              properties:
+                budget_cleared:
+                  const: true
+                account_verified:
+                  const: true
+        else:
+          properties:
+            policy:
+              type: 'null'
+            submitted_by:
+              type: 'null'
+    Payable:
+      type: object
+      additionalProperties: false
+      properties:
+        status: &id198
+          type: string
+          enum:
+          - draft
+          - verified
+          - submitted
+          - approved
+        version: *id191
+        voucher: *id194
+        acceptance: *id195
+        policy: *id196
+        submitted_by: *id197
+        payable_id: *id001
+        created_by: *id001
+        approved_by:
+          anyOf:
+          - *id001
+          - type: 'null'
+        purpose:
+          type: string
+          minLength: 1
+          maxLength: 240
+          pattern: ^\S(?:[\s\S]*\S)?$
+        previous_reviews:
+          type: array
+          items:
+            $ref: '#/components/schemas/PayablePreviousReview'
+        simulation_only: &id204
+          type: boolean
+          const: true
+        payment_status: &id199
+          type: string
+          enum:
+          - not_initiated
+          - in_batch
+          - unknown
+          - not_executed
+          - failed
+          - paid
+        payment_batch_id: &id200
+          anyOf:
+          - *id001
+          - type: 'null'
+        cost_status: &id201
+          type: string
+          enum:
+          - pending
+          - basis_recorded
+          - assigned
+          description: pending 表示缺成本動因或分攤版本，待歸集。
+        similar_payable_ids: &id202
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 1000
+          description: 同供應商、同額、同期間但原憑證不同的應付。比對條件待公司核定，只提示不合併。
+      required:
+      - status
+      - version
+      - voucher
+      - acceptance
+      - policy
+      - submitted_by
+      - payable_id
+      - created_by
+      - approved_by
+      - purpose
+      - previous_reviews
+      - simulation_only
+      - payment_status
+      - payment_batch_id
+      - cost_status
+      - similar_payable_ids
+      allOf:
+      - if:
+          properties:
+            status:
+              const: draft
+        then:
+          properties:
+            acceptance:
+              type: 'null'
+        else:
+          properties:
+            acceptance:
+              type: object
+      - if:
+          properties:
+            status:
+              type: string
+              enum:
+              - submitted
+              - approved
+        then:
+          properties:
+            policy:
+              type: object
+            submitted_by: *id001
+            voucher:
+              properties:
+                budget_cleared:
+                  const: true
+                account_verified:
+                  const: true
+        else:
+          properties:
+            policy:
+              type: 'null'
+            submitted_by:
+              type: 'null'
+      - if:
+          properties:
+            status:
+              const: approved
+        then:
+          properties:
+            approved_by: *id001
+        else:
+          properties:
+            approved_by:
+              type: 'null'
+    PayableDraft:
+      $ref: '#/components/schemas/Payable'
+      properties:
+        status:
+          const: draft
+    PayableVerified:
+      $ref: '#/components/schemas/Payable'
+      properties:
+        status:
+          const: verified
+    PayableSubmitted:
+      $ref: '#/components/schemas/Payable'
+      properties:
+        status:
+          const: submitted
+    PayableApproved:
+      $ref: '#/components/schemas/Payable'
+      properties:
+        status:
+          const: approved
+    PayableSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        payable_id: *id001
+        tenant_id: *id001
+        version: *id191
+        status: *id198
+        purpose:
+          type: string
+          maxLength: 240
+        created_by: *id001
+        supplier_id: *id001
+        gross:
+          $ref: '#/components/schemas/PayableMoney'
+        period_start: *id009
+        period_end: *id009
+        expense_category: *id193
+        cost_center: *id193
+        budget_cleared: *id002
+        account_verified: *id002
+        payment_status: *id199
+        payment_batch_id: *id200
+        cost_status: *id201
+        similar_payable_ids: *id202
+      required:
+      - payable_id
+      - tenant_id
+      - version
+      - status
+      - purpose
+      - created_by
+      - supplier_id
+      - gross
+      - period_start
+      - period_end
+      - expense_category
+      - cost_center
+      - budget_cleared
+      - account_verified
+      - payment_status
+      - payment_batch_id
+      - cost_status
+      - similar_payable_ids
+    ReceivedVoucher:
+      type: object
+      additionalProperties: false
+      properties:
+        voucher_id: *id001
+        status:
+          type: string
+          enum:
+          - received
+          - claimed
+        payable_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        voucher:
+          $ref: '#/components/schemas/PayableVoucher'
+        acceptance:
+          anyOf:
+          - $ref: '#/components/schemas/PayableAcceptance'
+          - type: 'null'
+      required:
+      - voucher_id
+      - status
+      - payable_id
+      - voucher
+      - acceptance
+    SpendingEmpty:
+      type: object
+      additionalProperties: false
+      properties: {}
+      required: []
+    SpendingDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        decision: &id203
+          type: string
+          enum:
+          - approve
+          - return
+        reason_code: *id193
+      required:
+      - decision
+      - reason_code
+    SpendingChangeDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        decision: *id203
+        reason_code: *id193
+        external_proof_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+      required:
+      - decision
+      - reason_code
+      description: 核准資產處分或保證金退回時必填外部證明。
+    PaymentBatchCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        payable_ids:
+          type: array
+          items: *id001
+          minItems: 1
+          maxItems: 50
+        planned_payment_date: *id009
+        distinct_from:
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 50
+          description: 製單人已比對並確認不是同一筆的相似應付。
+      required:
+      - payable_ids
+      - planned_payment_date
+    SupplierPaymentResend:
+      type: object
+      additionalProperties: false
+      properties:
+        payable_id: *id001
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - payable_id
+      - reason_code
+      - evidence_asset_id
+    SupplierPaymentCheck:
+      type: object
+      additionalProperties: false
+      properties:
+        at: *id014
+        by: *id001
+        action:
+          type: string
+          enum:
+          - submit
+          - inquiry
+          - resend
+        status:
+          type: string
+          enum:
+          - submitted
+          - unknown
+          - not_executed
+          - failed
+          - confirmed
+        reason_code:
+          anyOf:
+          - *id193
+          - type: 'null'
+        evidence_asset_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+      required:
+      - at
+      - by
+      - action
+      - status
+      - reason_code
+      - evidence_asset_id
+    SupplierPayment:
+      type: object
+      additionalProperties: false
+      properties:
+        payable_id: *id001
+        payable_version: *id191
+        purpose:
+          type: string
+          maxLength: 240
+        supplier_id: *id001
+        supplier_version: *id191
+        masked_account:
+          type: string
+          pattern: ^\*{2,}[0-9]{2,6}$
+          maxLength: 40
+        account_changed_since_approval: *id002
+        distinct_from:
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 50
+        gross:
+          $ref: '#/components/schemas/PayableMoney'
+        instruction_key: *id001
+        status:
+          type: string
+          enum:
+          - pending
+          - submitted
+          - unknown
+          - not_executed
+          - failed
+          - confirmed
+        attempts:
+          type: integer
+          minimum: 0
+        reference:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        bank_line_ref:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        settled_on:
+          anyOf:
+          - *id009
+          - type: 'null'
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/SupplierPaymentCheck'
+          minItems: 0
+          maxItems: 10000
+      required:
+      - payable_id
+      - payable_version
+      - purpose
+      - supplier_id
+      - supplier_version
+      - masked_account
+      - account_changed_since_approval
+      - distinct_from
+      - gross
+      - instruction_key
+      - status
+      - attempts
+      - reference
+      - bank_line_ref
+      - settled_on
+      - checks
+    PaymentBatch:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        version: *id191
+        status:
+          type: string
+          enum:
+          - review_pending
+          - returned
+          - unknown
+          - repair_required
+          - paid
+        prepared_by: *id001
+        released_by:
+          anyOf:
+          - *id001
+          - type: 'null'
+        reason_code:
+          anyOf:
+          - *id193
+          - type: 'null'
+        planned_payment_date: *id009
+        schedule_policy_status:
+          type: string
+          enum:
+          - TBD
+        total:
+          $ref: '#/components/schemas/PayableMoney'
+        item_count: *id016
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SupplierPayment'
+          minItems: 1
+          maxItems: 50
+        simulation_only: *id204
+      required:
+      - id
+      - version
+      - status
+      - prepared_by
+      - released_by
+      - reason_code
+      - planned_payment_date
+      - schedule_policy_status
+      - total
+      - item_count
+      - items
+      - simulation_only
+    CostShareInput:
+      type: object
+      additionalProperties: false
+      properties:
+        target: *id193
+        quantity:
+          anyOf:
+          - *id192
+          - type: 'null'
+      required:
+      - target
+      - quantity
+    CostMethodRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        basis_code: *id193
+        evidence_asset_id: &id205
+          anyOf:
+          - *id001
+          - type: 'null'
+        substitute: &id206
+          type: boolean
+          description: 會計主管核定的替代基礎。
+        shares: &id207
+          type: array
+          items:
+            $ref: '#/components/schemas/CostShareInput'
+          minItems: 1
+          maxItems: 100
+      required:
+      - basis_code
+      - evidence_asset_id
+      - substitute
+      - shares
+    CostAllocationCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        payable_id: *id001
+        basis_code: *id193
+        evidence_asset_id: *id205
+        substitute: *id206
+        shares: *id207
+      required:
+      - payable_id
+      - basis_code
+      - evidence_asset_id
+      - substitute
+      - shares
+    CostShare:
+      type: object
+      additionalProperties: false
+      properties:
+        target: *id193
+        quantity:
+          anyOf:
+          - *id192
+          - type: 'null'
+        amount:
+          anyOf:
+          - *id192
+          - type: 'null'
+      required:
+      - target
+      - quantity
+      - amount
+    CostMethod:
+      type: object
+      additionalProperties: false
+      properties:
+        method_version: *id016
+        basis_code: *id193
+        substitute: *id002
+        evidence_asset_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        shares:
+          type: array
+          items:
+            $ref: '#/components/schemas/CostShare'
+          minItems: 1
+          maxItems: 100
+        allocated: *id192
+        unallocated: *id192
+        unit_cost:
+          anyOf:
+          - *id192
+          - type: 'null'
+        unit_cost_status:
+          type: string
+          enum:
+          - computed
+          - substitute
+          - not_computable
+        prepared_by: *id001
+        approved_by:
+          anyOf:
+          - *id001
+          - type: 'null'
+        reason_code:
+          anyOf:
+          - *id193
+          - type: 'null'
+      required:
+      - method_version
+      - basis_code
+      - substitute
+      - evidence_asset_id
+      - shares
+      - allocated
+      - unallocated
+      - unit_cost
+      - unit_cost_status
+      - prepared_by
+      - approved_by
+      - reason_code
+      description: 已分攤加未分攤等於來源成本。缺使用量時不計算，也不補估。
+    CostAllocation:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        version: *id191
+        status:
+          type: string
+          enum:
+          - basis_missing
+          - review_pending
+          - approved
+          - returned
+        payable_id: *id001
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        total:
+          $ref: '#/components/schemas/PayableMoney'
+        period_start: *id009
+        period_end: *id009
+        method:
+          $ref: '#/components/schemas/CostMethod'
+        effective:
+          anyOf:
+          - $ref: '#/components/schemas/CostMethod'
+          - type: 'null'
+          description: 最近一次核准的分攤。重算待核時仍有效。
+        previous_methods:
+          type: array
+          items:
+            $ref: '#/components/schemas/CostMethod'
+          minItems: 0
+          maxItems: 1000
+        simulation_only: *id204
+      required:
+      - id
+      - version
+      - status
+      - payable_id
+      - policy_status
+      - total
+      - period_start
+      - period_end
+      - method
+      - effective
+      - previous_methods
+      - simulation_only
+    FinanceBudgetCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        cost_center: *id193
+        expense_category: *id193
+        period_start: *id009
+        period_end: *id009
+        currency: &id213
+          type: string
+          pattern: ^[A-Z]{3}$
+        amount: &id208
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,13})(\.[0-9]{1,6})?$
+          not:
+            pattern: ^0(\.0+)?$
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - cost_center
+      - expense_category
+      - period_start
+      - period_end
+      - currency
+      - amount
+      - reason_code
+      - evidence_asset_id
+    FinanceBudgetRevision:
+      type: object
+      additionalProperties: false
+      properties:
+        amount: *id208
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - amount
+      - reason_code
+      - evidence_asset_id
+    FinanceBudgetChange:
+      type: object
+      additionalProperties: false
+      properties:
+        change:
+          type: string
+          enum:
+          - adjust
+        amount: *id208
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - change
+      - amount
+      - reason_code
+      - evidence_asset_id
+    FinanceAssetCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        payable_id: *id001
+        name: &id209
+          type: string
+          maxLength: 240
+        custodian_id: *id001
+        useful_life_months: &id210
+          anyOf:
+          - type: integer
+            minimum: 1
+            maximum: 1200
+          - type: 'null'
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - payable_id
+      - name
+      - custodian_id
+      - useful_life_months
+      - reason_code
+      - evidence_asset_id
+    FinanceAssetRevision:
+      type: object
+      additionalProperties: false
+      properties:
+        name: *id209
+        custodian_id: *id001
+        useful_life_months: *id210
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - name
+      - custodian_id
+      - useful_life_months
+      - reason_code
+      - evidence_asset_id
+    FinanceAssetChange:
+      type: object
+      additionalProperties: false
+      properties:
+        change:
+          type: string
+          enum:
+          - transfer
+          - dispose
+        custodian_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - change
+      - reason_code
+      - evidence_asset_id
+      description: 移轉須指定下一位保管人，處分不可帶保管人。
+    FinanceDepositCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        payable_id: *id001
+        name: &id211
+          type: string
+          maxLength: 240
+        custodian_id: *id001
+        maturity_date: &id212
+          anyOf:
+          - *id009
+          - type: 'null'
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - payable_id
+      - name
+      - custodian_id
+      - maturity_date
+      - reason_code
+      - evidence_asset_id
+    FinanceDepositRevision:
+      type: object
+      additionalProperties: false
+      properties:
+        name: *id211
+        custodian_id: *id001
+        maturity_date: *id212
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - name
+      - custodian_id
+      - maturity_date
+      - reason_code
+      - evidence_asset_id
+    FinanceDepositChange:
+      type: object
+      additionalProperties: false
+      properties:
+        change:
+          type: string
+          enum:
+          - return
+        amount: *id208
+        reason_code: *id193
+        evidence_asset_id: *id001
+      required:
+      - change
+      - amount
+      - reason_code
+      - evidence_asset_id
+    SpendingPendingChange:
+      type: object
+      additionalProperties: false
+      properties:
+        change:
+          type: string
+          enum:
+          - adjust
+          - transfer
+          - dispose
+          - return
+        amount:
+          anyOf:
+          - *id208
+          - type: 'null'
+        custodian_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        reason_code: *id193
+        evidence_asset_id: *id001
+        prepared_by: *id001
+      required:
+      - change
+      - reason_code
+      - evidence_asset_id
+      - prepared_by
+    SpendingSnapshot:
+      type: object
+      additionalProperties: false
+      properties:
+        amount: *id192
+        custodian_id: *id001
+      required:
+      - amount
+    SpendingEvent:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - register
+          - adjust
+          - transfer
+          - dispose
+          - return
+        decision: *id203
+        before:
+          $ref: '#/components/schemas/SpendingSnapshot'
+        after:
+          $ref: '#/components/schemas/SpendingSnapshot'
+        status:
+          type: string
+          maxLength: 40
+        requested_by: *id001
+        request_reason_code: *id193
+        evidence_asset_id: *id001
+        decided_by: *id001
+        reason_code: *id193
+        external_proof_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        at: *id014
+      required:
+      - action
+      - decision
+      - before
+      - after
+      - status
+      - requested_by
+      - request_reason_code
+      - evidence_asset_id
+      - decided_by
+      - reason_code
+      - external_proof_id
+      - at
+    BudgetPosition:
+      type: object
+      additionalProperties: false
+      properties:
+        paid: *id192
+        committed: *id192
+        forecast: *id192
+        remaining: *id032
+        over_budget: *id002
+      required:
+      - paid
+      - committed
+      - forecast
+      - remaining
+      - over_budget
+      description: 已付款、已核准未付款、已送核分開列。剩餘額只扣前兩項。均為未稅。
+    FinanceBudget:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        version: *id191
+        status:
+          type: string
+          enum:
+          - review_pending
+          - returned
+          - active
+          - change_pending
+        cost_center: *id193
+        expense_category: *id193
+        period_start: *id009
+        period_end: *id009
+        currency: *id213
+        amount: *id208
+        reason_code: *id193
+        evidence_asset_id: *id001
+        position:
+          $ref: '#/components/schemas/BudgetPosition'
+        original_amount: *id192
+        prepared_by: *id001
+        approved_by:
+          anyOf:
+          - *id001
+          - type: 'null'
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        pending_change:
+          anyOf:
+          - $ref: '#/components/schemas/SpendingPendingChange'
+          - type: 'null'
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpendingEvent'
+          minItems: 0
+          maxItems: 10000
+        simulation_only: *id204
+      required:
+      - id
+      - version
+      - status
+      - cost_center
+      - expense_category
+      - period_start
+      - period_end
+      - currency
+      - amount
+      - reason_code
+      - evidence_asset_id
+      - position
+      - original_amount
+      - prepared_by
+      - approved_by
+      - policy_status
+      - pending_change
+      - events
+      - simulation_only
+    FinanceAsset:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        version: *id191
+        status:
+          type: string
+          enum:
+          - review_pending
+          - returned
+          - active
+          - change_pending
+          - disposed
+        payable_id: *id001
+        name: *id209
+        custodian_id: *id001
+        useful_life_months: *id210
+        reason_code: *id193
+        evidence_asset_id: *id001
+        amount: *id192
+        depreciation_status:
+          type: string
+          enum:
+          - policy_pending
+        original_amount: *id192
+        currency: *id213
+        prepared_by: *id001
+        approved_by:
+          anyOf:
+          - *id001
+          - type: 'null'
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        pending_change:
+          anyOf:
+          - $ref: '#/components/schemas/SpendingPendingChange'
+          - type: 'null'
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpendingEvent'
+          minItems: 0
+          maxItems: 10000
+        simulation_only: *id204
+      required:
+      - id
+      - version
+      - status
+      - payable_id
+      - name
+      - custodian_id
+      - useful_life_months
+      - reason_code
+      - evidence_asset_id
+      - amount
+      - depreciation_status
+      - original_amount
+      - currency
+      - prepared_by
+      - approved_by
+      - policy_status
+      - pending_change
+      - events
+      - simulation_only
+    FinanceDeposit:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        version: *id191
+        status:
+          type: string
+          enum:
+          - review_pending
+          - returned
+          - active
+          - change_pending
+          - refunded
+        payable_id: *id001
+        name: *id211
+        custodian_id: *id001
+        maturity_date: *id212
+        reason_code: *id193
+        evidence_asset_id: *id001
+        amount: *id192
+        original_amount: *id192
+        currency: *id213
+        prepared_by: *id001
+        approved_by:
+          anyOf:
+          - *id001
+          - type: 'null'
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        pending_change:
+          anyOf:
+          - $ref: '#/components/schemas/SpendingPendingChange'
+          - type: 'null'
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpendingEvent'
+          minItems: 0
+          maxItems: 10000
+        simulation_only: *id204
+      required:
+      - id
+      - version
+      - status
+      - payable_id
+      - name
+      - custodian_id
+      - maturity_date
+      - reason_code
+      - evidence_asset_id
+      - amount
+      - original_amount
+      - currency
+      - prepared_by
+      - approved_by
+      - policy_status
+      - pending_change
+      - events
+      - simulation_only
+    PayablePage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PayableSummary'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id014
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    ReceivedVoucherPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReceivedVoucher'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id014
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    PaymentBatchPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PaymentBatch'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id014
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    CostAllocationPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CostAllocation'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id014
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    FinanceBudgetPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FinanceBudget'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id014
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    FinanceAssetPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FinanceAsset'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id014
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    FinanceDepositPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FinanceDeposit'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id014
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of

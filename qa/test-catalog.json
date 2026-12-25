@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 218,
+  "module_case_count": 219,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6446,6 +6446,33 @@
         "受測 SHA 的行為測試結果"
       ],
       "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-PAYABLE",
+      "requirement_id": "UC-15-C",
+      "task_id": "UX5-LEDGER",
+      "module": "M14",
+      "title": "應付核對與異人核准合成演練",
+      "given": "同租戶原憑證、驗收與試算政策，兩位不同的有效人員",
+      "when": "建立、核對、送核、異人核准及讀回，另驗自核、撤權、跨戶、改版與重播",
+      "expected": "逐版保存狀態、收據、稽核及事件。拒絕不當寫入，缺契約回滾，不啟動付款。",
+      "operation_ids": [
+        "create_payable",
+        "verify_payable",
+        "submit_payable",
+        "approve_payable",
+        "get_payable"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "四版請款與同交易證據",
+        "合成隔離、版本、權限與冪等負例"
+      ]
     }
   ]
 }

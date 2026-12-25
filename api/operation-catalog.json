@@ -4394,5 +4394,527 @@
     "status": 200,
     "compare_and_set": false,
     "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/payables",
+    "operation_id": "create_payable",
+    "request": "PayableClaim",
+    "response": "PayableDraft",
+    "summary": "依原憑證建立應付草稿",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "finance.payable_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/payables/{payable_id}/verification",
+    "operation_id": "verify_payable",
+    "request": "PayableVerification",
+    "response": "PayableVerified",
+    "summary": "核對應付原憑證與驗收",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.payable_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/payables/{payable_id}/submission",
+    "operation_id": "submit_payable",
+    "request": "PayableEmpty",
+    "response": "PayableSubmitted",
+    "summary": "送核已核對的應付",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.payable_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/payables/{payable_id}/approval",
+    "operation_id": "approve_payable",
+    "request": "PayableEmpty",
+    "response": "PayableApproved",
+    "summary": "異人核准已送核應付",
+    "roles": [
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.payable_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/payables/{payable_id}",
+    "operation_id": "get_payable",
+    "request": null,
+    "response": "Payable",
+    "summary": "讀取應付與歷次核對快照",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/payables",
+    "operation_id": "list_payables",
+    "request": null,
+    "response": "PayablePage",
+    "summary": "列出請款、應付、付款狀態與待歸集成本",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/payable-vouchers",
+    "operation_id": "list_payable_vouchers",
+    "request": null,
+    "response": "ReceivedVoucherPage",
+    "summary": "列出已收原憑證、可引用驗收與既有應付",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/payment-batches",
+    "operation_id": "list_payment_batches",
+    "request": null,
+    "response": "PaymentBatchPage",
+    "summary": "列出付款批次與各筆原指令狀態",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/payment-batches/{record_id}",
+    "operation_id": "get_payment_batch",
+    "request": null,
+    "response": "PaymentBatch",
+    "summary": "查看付款批次、遮罩帳戶與每次查詢紀錄",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/payment-batches",
+    "operation_id": "create_payment_batch",
+    "request": "PaymentBatchCreate",
+    "response": "PaymentBatch",
+    "summary": "由已核准應付建立付款批次",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "finance.payment_batch_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/payment-batches/{record_id}/approval",
+    "operation_id": "decide_payment_batch",
+    "request": "SpendingDecision",
+    "response": "PaymentBatch",
+    "summary": "非製單人核准出款或退回",
+    "roles": [
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.payment_batch_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/payment-batches/{record_id}/inquiry",
+    "operation_id": "query_payment_batch",
+    "request": "SpendingEmpty",
+    "response": "PaymentBatch",
+    "summary": "以原指令查詢出款與銀行結果",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.payment_batch_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/payment-batches/{record_id}/resubmission",
+    "operation_id": "resend_supplier_payment",
+    "request": "SupplierPaymentResend",
+    "response": "PaymentBatch",
+    "summary": "確認原指令未執行後以同一指令重送",
+    "roles": [
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.payment_batch_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/cost-allocations",
+    "operation_id": "list_cost_allocations",
+    "request": null,
+    "response": "CostAllocationPage",
+    "summary": "列出成本分攤、待歸集與方法版本",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/cost-allocations",
+    "operation_id": "create_cost_allocation",
+    "request": "CostAllocationCreate",
+    "response": "CostAllocation",
+    "summary": "依使用量分攤一筆已核准支出",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "finance.cost_allocation_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/cost-allocations/{record_id}/revision",
+    "operation_id": "revise_cost_allocation",
+    "request": "CostMethodRequest",
+    "response": "CostAllocation",
+    "summary": "補來源或替代基礎後另立方法版本",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.cost_allocation_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/cost-allocations/{record_id}/approval",
+    "operation_id": "decide_cost_allocation",
+    "request": "SpendingDecision",
+    "response": "CostAllocation",
+    "summary": "異人核定分攤基礎",
+    "roles": [
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.cost_allocation_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/budgets",
+    "operation_id": "list_finance_budgets",
+    "request": null,
+    "response": "FinanceBudgetPage",
+    "summary": "列出預算、待核異動與歷次事件",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/budgets",
+    "operation_id": "create_finance_budget",
+    "request": "FinanceBudgetCreate",
+    "response": "FinanceBudget",
+    "summary": "登錄預算並送核",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "finance.budget_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/budgets/{record_id}/revision",
+    "operation_id": "revise_finance_budget",
+    "request": "FinanceBudgetRevision",
+    "response": "FinanceBudget",
+    "summary": "補正遭退回的預算申請",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.budget_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/budgets/{record_id}/changes",
+    "operation_id": "change_finance_budget",
+    "request": "FinanceBudgetChange",
+    "response": "FinanceBudget",
+    "summary": "申請調整核定預算",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.budget_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/budgets/{record_id}/approval",
+    "operation_id": "decide_finance_budget",
+    "request": "SpendingChangeDecision",
+    "response": "FinanceBudget",
+    "summary": "異人核准或退回預算登錄與異動",
+    "roles": [
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.budget_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/assets",
+    "operation_id": "list_finance_assets",
+    "request": null,
+    "response": "FinanceAssetPage",
+    "summary": "列出資產、待核異動與歷次事件",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/assets",
+    "operation_id": "create_finance_asset",
+    "request": "FinanceAssetCreate",
+    "response": "FinanceAsset",
+    "summary": "登錄資產並送核",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "finance.asset_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/assets/{record_id}/revision",
+    "operation_id": "revise_finance_asset",
+    "request": "FinanceAssetRevision",
+    "response": "FinanceAsset",
+    "summary": "補正遭退回的資產登錄",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.asset_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/assets/{record_id}/changes",
+    "operation_id": "change_finance_asset",
+    "request": "FinanceAssetChange",
+    "response": "FinanceAsset",
+    "summary": "申請移轉或處分資產",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.asset_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/assets/{record_id}/approval",
+    "operation_id": "decide_finance_asset",
+    "request": "SpendingChangeDecision",
+    "response": "FinanceAsset",
+    "summary": "異人核准或退回資產登錄與異動",
+    "roles": [
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.asset_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/deposits",
+    "operation_id": "list_finance_deposits",
+    "request": null,
+    "response": "FinanceDepositPage",
+    "summary": "列出營業保證金、待核異動與歷次事件",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/deposits",
+    "operation_id": "create_finance_deposit",
+    "request": "FinanceDepositCreate",
+    "response": "FinanceDeposit",
+    "summary": "登錄營業保證金並送核",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "finance.deposit_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/deposits/{record_id}/revision",
+    "operation_id": "revise_finance_deposit",
+    "request": "FinanceDepositRevision",
+    "response": "FinanceDeposit",
+    "summary": "補正遭退回的保證金登錄",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.deposit_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/deposits/{record_id}/changes",
+    "operation_id": "change_finance_deposit",
+    "request": "FinanceDepositChange",
+    "response": "FinanceDeposit",
+    "summary": "申請保證金退回",
+    "roles": [
+      "finance_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.deposit_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/deposits/{record_id}/approval",
+    "operation_id": "decide_finance_deposit",
+    "request": "SpendingChangeDecision",
+    "response": "FinanceDeposit",
+    "summary": "異人核准或退回營業保證金登錄與異動",
+    "roles": [
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "finance.deposit_changed"
   }
 ]

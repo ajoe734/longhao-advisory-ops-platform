@@ -135,6 +135,14 @@ class PostgresRepository:
             state, version = self._state(db, tenant_id, aggregate_id)
         return AggregateRecord(tenant_id, aggregate_type, aggregate_id, version, state) if state else None
 
+    def rows(self, tenant_id: UUID, kind: str) -> list[AggregateRecord]:
+        if kind != AGGREGATE:
+            return []
+        with self._connection(tenant_id, write=False) as db:
+            ids = db.execute("SELECT id FROM finance.payable WHERE tenant_id=%s ORDER BY created_at, id", (tenant_id,)).fetchall()
+            found = [(uid, *self._state(db, tenant_id, uid)) for (uid,) in ids]
+        return [AggregateRecord(tenant_id, kind, uid, version, state) for uid, state, version in found]
+
     def record_denial(self, command: Command, principal: Principal, code: str) -> None:
         # A denial must survive rollback of the command it blocked.
         with self._connection(principal.tenant_id, write=True) as db:

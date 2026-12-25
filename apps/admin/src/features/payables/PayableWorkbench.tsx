@@ -15,6 +15,11 @@ export interface PayableWorkbenchProps {
 }
 
 const status = { draft: "草稿", verified: "已核對", submitted: "待異人覆核", approved: "已核准" };
+export const payments: Record<Payable["payment_status"], string> = {
+  not_initiated: "尚未付款", in_batch: "已入批次，待覆核", unknown: "結果未知，待查原筆", not_executed: "確認未執行，待重送",
+  failed: "付款失敗，待修正", paid: "已付款" };
+export const costs: Record<Payable["cost_status"], string> = {
+  pending: "待歸集，缺成本動因或分攤版本", basis_recorded: "已有分攤依據，待歸集", assigned: "已核准歸集" };
 const actions = { verification: "核對憑證與驗收", submission: "送核請款", approval: "核准應付" };
 const problems: Record<string, string> = {
   PAYABLE_VOUCHER_NOT_FOUND: "查無原憑證，請向來源確認。",
@@ -67,9 +72,14 @@ function Details({ row }: { row: Payable }) {
     <dl>
       <div><dt>應付案件</dt><dd>{row.payable_id}</dd></div>
       <div><dt>案件版本</dt><dd>{row.version}（ETag {row.etag}）</dd></div>
+      <div><dt>付款</dt><dd>{payments[row.payment_status]}{row.payment_batch_id && <> · <a
+        href={"#/finance/close?view=expenditure&tab=batches&item=" + row.payment_batch_id}>原付款批次</a></>}</dd></div>
+      <div><dt>成本歸集</dt><dd>{costs[row.cost_status]}</dd></div>
       <div><dt>製單人</dt><dd>{row.created_by}</dd></div>
       <div><dt>核准人</dt><dd>{row.approved_by ?? "尚未核准"}</dd></div>
     </dl>
+    {row.similar_payable_ids.length > 0 && <p role="alert">疑似重複憑證，請先比對既有應付：{row.similar_payable_ids.map(other =>
+      <a key={other} href={"#/finance/close?view=expenditure&item=" + other}>{other} </a>)}</p>}
     <Evidence row={row} />
     <details><summary>歷次核對前的覆核紀錄（{row.previous_reviews.length}）</summary>
       {row.previous_reviews.map(prior => <section key={prior.version}>
@@ -194,7 +204,7 @@ function OpenCase({ entry, identity, fetcher, id }: {
   const conflict = rejected?.status === 412 || (attempt?.kind === "unknown" && !unknown);
   return <section className="workbench screen" aria-label="應付案件核對與覆核">
     <div className="team-summary" role="status">
-      <strong>僅合成試算 · 尚未支付</strong>
+      <strong>僅合成試算 · {row ? payments[row.payment_status] : "尚未支付"}</strong>
       核准只記錄應付決定，不會出款、過帳或認列成本。
     </div>
     {attempt?.kind === "pending" && <p role="status" aria-busy="true">{actions[attempt.action]}送出中，請勿重送。</p>}

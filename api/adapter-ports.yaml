@@ -196,3 +196,12 @@ ports:
     handoff_output: [evaluation_version, portfolios, package_version_id, service_selections]
     readiness: implemented_mock_verified
     staging_evidence: [catalog_effective_listing, profile_purpose_scope, subscription_receipt, stale_handoff_denial, revoked_display_denies_replay_and_handoff]
+  payable_source:
+    owner: M14
+    operations: [create_payable, verify_payable, submit_payable, approve_payable]
+    implementation: modules.payables.ports.PayableSource.current
+    inbound: [tenant_id, voucher_id, acceptance_id_or_null]
+    outbound: [voucher, acceptance_or_null, trial_policy_or_null]
+    authentication: enabled_human_in_tenant_with_effective_finance_role
+    synthetic_only: true
+    invariant: 僅讀同戶同一快照，來源失聯回 503。查詢與已提交收據的重播不讀來源。

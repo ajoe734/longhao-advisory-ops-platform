@@ -1,9 +1,9 @@
 """Straight-line recognition by service day for UC-15-B.
 
-The cumulative amount earned up to a day is truncated to the stored precision, and a
-period's share is the difference between two such amounts. Shares therefore add up to the
-billed amount exactly, whatever the order or length of the periods. Truncation is only the
-storage precision: the accounting rounding rule (BIZ-FIN-01) is not decided.
+The cumulative amount earned up to a day is truncated to the unit its currency is booked in,
+and a period's share is the difference between two such amounts. Shares therefore add up to
+the billed amount exactly, whatever the order or length of the periods. The unit is a
+provisional choice: the accounting rounding rule (BIZ-FIN-01) is not decided.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from .repository import StoreState
 from .traceability import prepaid_after_refund_hold, prepaid_remaining
 
 ZERO = Decimal("0")
-_SCALE = Decimal("0.000001")
+_UNITS = {"TWD": Decimal("1")}  # New Taiwan dollars are booked in whole dollars, other currencies in hundredths.
 STRAIGHT_LINE = "service_period_straight_line_v1"
 
 BASIS_MISSING = "contract_basis_missing"
@@ -30,7 +30,7 @@ def earned_until(schedule: ServiceSchedule, day: date) -> Decimal:
     served = min(max((day - schedule.period_start).days, 0), total)
     if served == total:
         return schedule.untaxed_amount
-    return (schedule.untaxed_amount * served / total).quantize(_SCALE, rounding=ROUND_DOWN)
+    return (schedule.untaxed_amount * served / total).quantize(_UNITS.get(schedule.currency, Decimal("0.01")), rounding=ROUND_DOWN)
 
 
 def recognized_windows(state: StoreState, tenant_id: str) -> dict[str, list[tuple[date, date]]]:

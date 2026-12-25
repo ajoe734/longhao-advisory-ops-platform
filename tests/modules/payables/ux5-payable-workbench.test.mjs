@@ -23,18 +23,17 @@ const [bundle] = await require("vite").build({
 const compiled = {};
 Function("require", "exports", bundle.output.find(item => item.type === "chunk").code)(require, compiled);
 
-// No socket. DEV-3 Case installs compose_payables and the isolated event proposal.
+// No socket. DEV-3 Case installs compose_payables with the generated event catalog.
 // Check the real store around EVERY request, including fixture setup and competing writes.
 const bridge = String.raw`
 import json, sys
 from dataclasses import replace
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4, UUID
 from fastapi.testclient import TestClient
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from modules.payables.domain import CREATE, VERIFY, SUBMIT, APPROVE, payable_id
-from test_commands import Case, Source, proposal, MAKER, CHECKER, TENANT
+from test_commands import Case, Source, MAKER, CHECKER, TENANT
 from test_http import ROOT, OPERATOR, REVIEWER, write
 
 def identity(actor):
@@ -134,14 +133,13 @@ def handle(msg):
                    headers={**headers,"Authorization":token}), principals[token], headers.get("idempotency-key"), operation,
                    UUID(msg["path"].removeprefix(ROOT + "/").split("/")[0]))
 
-with TemporaryDirectory() as tmp:
-    config = proposal(Path(tmp))
-    client = None
-    try:
-        for line in sys.stdin:
-            print(json.dumps(handle(json.loads(line))), flush=True)
-    finally:
-        if client: client.__exit__(None, None, None)
+config = PlatformConfig(environment="test")
+client = None
+try:
+    for line in sys.stdin:
+        print(json.dumps(handle(json.loads(line))), flush=True)
+finally:
+    if client: client.__exit__(None, None, None)
 `;
 const env = { ...process.env, LONGHAO_DECISION_SQLITE_PATH: ":memory:",
   PYTHONPATH: ["tests/modules/payables", "apps/api/src", "."].join(delimiter) };

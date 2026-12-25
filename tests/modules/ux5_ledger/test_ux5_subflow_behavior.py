@@ -1,9 +1,8 @@
 """UC-15-A, B, C, E and F through the mounted M14 and payables HTTP routes.
 
 Cases already proven by other suites are cited in ux5-subflow-behavior.md, not repeated.
-Tests marked ``gap`` assert the specified result and fail today for that reason only: a
-broken setup raises something other than AssertionError, and a fixed product turns the
-strict xfail into a failure so the marker has to be removed.
+Tests named ``test_fixed_`` each began as a strict xfail for one gap in that document. A broken
+setup still raises something other than AssertionError.
 """
 from collections import Counter
 from contextlib import contextmanager
@@ -26,7 +25,7 @@ from modules.finance_control.repository import StoreState
 from tests.modules.finance_control.conftest import (
     RECOGNITION_POLICY_VERSION, TAX_CODE, TAX_MAPPING_VERSION, Decimal, invoice_body, money,
 )
-from tests.modules.payables.test_commands import Case, proposal
+from tests.modules.payables.test_commands import Case
 
 MAKER, CHECKER = "finance-operator", "finance-checker"
 PSP, REFUNDS, ERP = "payment-adapter", "refund-service", "accounting-adapter"
@@ -34,10 +33,6 @@ JAN, FEB = ("2026-01-01", "2026-02-01"), ("2026-02-01", "2026-03-01")
 RUNS, ITEMS, EXPORTS = "/finance/revenue-runs", "/finance/reconciliation-items", "/finance/accounting-exports"
 IMPORTS, INTENTS, CLOSES = "/finance/settlement-imports", "/finance/payment-intents", "/finance/period-closes"
 PAYABLES = "/finance/payables"
-
-
-def gap(reason):
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
 
 
 class BrokenSetup(Exception):
@@ -276,9 +271,9 @@ def desk():
 
 
 @pytest.fixture
-def claims(tmp_path):
-    """The payables routes with a proposed event registry, as in tests/modules/payables."""
-    case = Case(proposal(tmp_path))
+def claims():
+    """The payables routes alone, as in tests/modules/payables."""
+    case = Case(PlatformConfig(environment="test"))
     with TestClient(create_app(case.runtime)) as client:
         def step(name, version, body=None, actor=MAKER):
             path = PAYABLES + ("" if name == "create" else f"/{case.uid}/{name}")
@@ -624,27 +619,17 @@ def test_c_e02_a_changed_account_stops_the_claim_until_it_is_verified_again(clai
     assert claims.counts() == (1, 7, 7, 7)
 
 
-# The five operations delivered by DEV-3. Anything else mounted beside them would be the payment work.
-KNOWN = {"POST /api/v1" + PAYABLES, *(f"{verb} /api/v1{PAYABLES}/{{payable_id}}{tail}" for verb, tail in (
-    ("GET", ""), ("POST", "/verification"), ("POST", "/submission"), ("POST", "/approval")))}
+def test_fixed_c_n01_an_approved_payable_enters_a_payment_batch(platform):
+    # qa/test_ux_v5_ledger.py walks the batch itself. This keeps the operation mounted in the default composition.
+    assert "POST /api/v1/finance/payment-batches" in operations(platform, "payment-batches", method="POST")
 
 
-@gap("G12")
-def test_gap_c_n01_an_approved_payable_enters_a_payment_batch(claims):
-    approved = claims.through("create", "verification", "submission", "approval")
-    found = set(operations(claims.client.app, "", method="POST")) - KNOWN
-    assert found, (approved["status"], approved["payment_status"])
+def test_fixed_c_e02_an_unknown_payment_is_looked_up_by_its_original(platform):
+    found = operations(platform, "inquiry", method="POST")
+    assert found == ["POST /api/v1/finance/payment-batches/{record_id}/inquiry"], found
 
 
-@gap("G12")
-def test_gap_c_e02_an_unknown_payment_is_looked_up_by_its_original(claims):
-    approved = claims.through("create", "verification", "submission", "approval")
-    found = set(operations(claims.client.app, "", method="GET")) - KNOWN
-    assert found, (approved["status"], approved["payment_status"])
-
-
-@gap("G13")
-def test_gap_c_e01_a_second_voucher_with_the_same_supplier_amount_and_period_is_flagged(claims):
+def test_fixed_c_e01_a_second_voucher_with_the_same_supplier_amount_and_period_is_flagged(claims):
     first = claims.through("create")
     claims.source.voucher = claims.source.voucher.model_copy(update={"voucher_id": uuid4()})
     second = claims.step("create", 0, {**claims.claim, "voucher_id": str(claims.source.voucher.voucher_id)})
@@ -656,14 +641,12 @@ def test_gap_c_e01_a_second_voucher_with_the_same_supplier_amount_and_period_is_
 
 @pytest.mark.parametrize("words", [("budget",), ("allocation", "cost"), ("asset", "depreciation"), ("deposit",)],
                          ids=["budget", "allocation", "asset", "deposit"])
-@gap("G14")
-def test_gap_e_n01_finance_can_classify_allocate_and_track_a_cost(platform, words):
+def test_fixed_e_n01_finance_can_classify_allocate_and_track_a_cost(platform, words):
     found = operations(platform, *words)
     assert found, found
 
 
-@gap("G15")
-def test_gap_e_e01_a_payable_without_an_allocation_basis_is_marked_as_pending(claims):
+def test_fixed_e_e01_a_payable_without_an_allocation_basis_is_marked_as_pending(claims):
     def status(view):
         """Everything the payable says about itself, apart from the copied originals and history."""
         return {name: value for name, value in view.items()
@@ -679,8 +662,7 @@ def test_gap_e_e01_a_payable_without_an_allocation_basis_is_marked_as_pending(cl
     assert status(missing) != status(supplied), status(missing)
 
 
-@gap("G14")
-def test_gap_e_e02_an_unapproved_disposal_or_deposit_change_is_kept_as_a_request(platform):
+def test_fixed_e_e02_an_unapproved_disposal_or_deposit_change_is_kept_as_a_request(platform):
     found = operations(platform, "disposal", "deposit", "asset", method="POST")
     assert found, found
 

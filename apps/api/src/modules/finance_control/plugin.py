@@ -139,18 +139,23 @@ def register(runtime: Any) -> None:
     evidence = FakeEvidenceAssets()
     tax_mappings = FakeTaxMappings()
     world = world_for(runtime)
-    payer_checks = None
+    payer_checks = ledger_sources = None
     if world is not None:
-        from longhao_platform.synthetic_projections import SyntheticPayerChecks
+        from longhao_platform.synthetic_projections import SyntheticLedgers, SyntheticPayerChecks
 
-        payer_checks = SyntheticPayerChecks(world)
+        payer_checks, ledger_sources = SyntheticPayerChecks(world), SyntheticLedgers(world)
     service = FinanceControlService(
-        repository, refund_provider, statements, evidence, tax_mappings, payer_checks=payer_checks, environment=env,
+        repository, refund_provider, statements, evidence, tax_mappings, payer_checks=payer_checks,
+        ledger_sources=ledger_sources, environment=env,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 
     if world is not None:
+        from modules.finance.composition import compose_spending
+        from modules.finance.ports import FakePaymentRail, FakeSupplierAccounts, FakeVouchers
         from workers.tasks.finance_control.consumer import M14EventConsumer
+
+        vouchers, supplier_accounts, payment_rail = FakeVouchers(), FakeSupplierAccounts(), FakePaymentRail()
 
         world.bind(
             MODULE_ID,
@@ -161,5 +166,9 @@ def register(runtime: Any) -> None:
             refund_provider=refund_provider,
             statements=statements,
             tax_mappings=tax_mappings,
+            vouchers=vouchers,
+            supplier_accounts=supplier_accounts,
+            payment_rail=payment_rail,
+            spending=compose_spending(runtime, source=vouchers, accounts=supplier_accounts, rail=payment_rail, evidence=evidence),
         )
     runtime.include_router(router)

@@ -1,59 +1,18 @@
-import { useDraft } from "../shell/drafts";
-import { StatePanel, confirmImpact } from "../shell/states";
+import { StatePanel } from "../shell/states";
 import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { ActionError, describe, IdLookup, type ScreenProps } from "./common";
+import { useState } from "react";
+import { ActionError, IdLookup, type ScreenProps } from "./common";
 import { CommissionsScreen } from "./operations";
-import { idempotencyKey, routeParam } from "../shell/runtime";
-import type { AccountingExport, Page, ReconciliationItem, Refund, RevenueRun } from "../features/finance_control/types";
+import { routeParam } from "../shell/runtime";
+import type { ReconciliationItem, Refund, RevenueRun } from "../features/finance_control/types";
 import {
-  financeRequest, type CommissionRefundTrace, type PaymentTrace, type PeriodClose, type ReconciliationSource, type RefundImpact,
+  financeRequest, type CommissionRefundTrace, type PaymentTrace, type ReconciliationSource, type RefundImpact,
 } from "../features/finance/api";
+import { ExpenditureWorkspace } from "../features/finance/Expenditure";
+import { CloseWorkspace } from "../features/finance/PeriodClose";
+import { FinanceCommandForm, List, Lookup, useFinanceRecord } from "../features/finance/workspace";
 import { RefundDraft } from "../features/finance/RefundDraft";
 import { AllocationTable, money, PaymentDetails, StatementDetails } from "../features/finance/TraceDetails";
-
-function useFinanceRecord<T>(fetcher: typeof fetch, path: string | null) {
-  const [record, setRecord] = useState<Awaited<ReturnType<typeof financeRequest<T>>> | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    let active = true;
-    setRecord(null);
-    setError(null);
-    if (path) financeRequest<T>(fetcher, path).then(result => {
-      if (active) setRecord(result);
-    }).catch(failure => {
-      if (active) setError(describe(failure));
-    });
-    return () => { active = false; };
-  }, [fetcher, path, revision]);
-  return { record, error, reload: () => setRevision(value => value + 1) };
-}
-
-function Lookup({ label, load }: { label: string; load: (id: string) => void }) {
-  return <form className="lookup" onSubmit={event => {
-    event.preventDefault();
-    const value = String(new FormData(event.currentTarget).get("id")).trim();
-    if (value) load(value);
-  }}>
-    <label>{label}<input name="id" required /></label><button type="submit">查詢</button>
-  </form>;
-}
-
-function List<T>({ fetcher, path, children }: {
-  fetcher: typeof fetch; path: string; children: (items: T[]) => ReactNode;
-}) {
-  const [cursor, setCursor] = useState<string | null>(null);
-  const { record, error, reload } = useFinanceRecord<Page<T>>(fetcher, path + "?limit=30" +
-    (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""));
-  return <>
-    <button type="button" onClick={() => cursor ? setCursor(null) : reload()}>重新整理</button>
-    <ActionError error={error} />
-    {!record && !error && <p role="status">載入中…</p>}
-    {record && (record.value.items.length ? children(record.value.items) : <p>此頁沒有紀錄。</p>)}
-    {record?.value.next_cursor && <button type="button" onClick={() => setCursor(record.value.next_cursor)}>下一頁</button>}
-  </>;
-}
 
 function PaymentLookup({ fetcher, draft }: { fetcher: typeof fetch; draft?: boolean }) {
   const [id, setId] = useState("");
@@ -65,44 +24,6 @@ function PaymentLookup({ fetcher, draft }: { fetcher: typeof fetch; draft?: bool
     {record && (draft ? <RefundDraft key={record.value.payment_id} fetcher={fetcher} payment={record.value} /> :
       <PaymentDetails trace={record.value} />)}
   </section>;
-}
-
-function FinanceCommandForm({ children, label, run, draftKey, impact }: {
-  draftKey?: string;
-  impact?: Parameters<typeof confirmImpact>[0] | ((body: FormData) => Parameters<typeof confirmImpact>[0]);
-  children: ReactNode; label: string; run: (body: FormData) => Promise<unknown>;
-}) {
-  const [error, setError] = useState<string | null>(null);
-  const [draft, saveDraft] = useDraft(draftKey ?? label);
-  const [busy, setBusy] = useState(false);
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const body = new FormData(event.currentTarget);
-    if (busy || (impact && !confirmImpact(typeof impact === "function" ? impact(body) : impact))) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await run(body);
-      saveDraft("");
-    } catch (failure) {
-      setError(describe(failure));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return <form onSubmit={submit} onChange={event => {
-    if (draftKey) saveDraft(JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))));
-  }} ref={form => {
-    if (!form || !draftKey || !draft || busy) return;
-    const saved: Record<string, string> = JSON.parse(draft);
-    for (const field of form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input[name], select[name]")) {
-      const value = saved[field.name];
-      if (typeof value === "string") field.value = value;
-    }
-  }}>
-    <ActionError error={error} />
-    <fieldset disabled={busy}>{children}<button type="submit">{label}</button></fieldset>
-  </form>;
 }
 
 function FinanceWorkspaceNavigation({ current }: { current: "reconciliation" | "refunds" | "revenue" | "close" }) {
@@ -146,10 +67,10 @@ export function FinanceReconciliationScreen({ fetcher, search }: ScreenProps) {
         {source.statement_line ? <StatementDetails line={source.statement_line} /> : <p>無清算來源索引。</p>}
         {source.original_payment && <PaymentDetails trace={source.original_payment} />}
         {source.item.allowed_actions.includes("resolve_reconciliation_item") &&
-          <FinanceCommandForm key={`${source.item.id}:${source.item.version}`} draftKey={`resolution:${source.item.id}:${source.item.version}:${record.etag}`} label="儲存差異覆核" run={async form => {
+          <FinanceCommandForm key={`${source.item.id}:${source.item.version}`} draftKey={`resolution:${source.item.id}:${source.item.version}:${record.etag}`} label="儲存差異覆核" run={async (form, key) => {
             const paymentId = String(form.get("payment")).trim();
             await financeRequest(fetcher, path + "/resolution", {
-              etag: record.etag, key: idempotencyKey("resolve_reconciliation_item"),
+              etag: record.etag, key,
               body: { decision: form.get("decision"), payment_id: paymentId || null, reason_code: form.get("reason"),
                 evidence_asset_id: form.get("evidence") },
             });
@@ -231,10 +152,10 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
           consequence: form.get("decision") === "approve"
             ? "核准後進入待執行，尚未退款。PSP 確認成功後才反映調帳與契約權益。"
             : "拒絕本次退款申請，不會送交 PSP。",
-        })} run={async form => {
+        })} run={async (form, key) => {
         await financeRequest(fetcher, path + "/approval", {
           body: { decision: form.get("decision"), reason_code: form.get("reason"), evidence_asset_ids: [form.get("evidence")] },
-          key: idempotencyKey("approve_refund"), etag: record.etag,
+          key, etag: record.etag,
         });
         reload();
       }}>
@@ -292,11 +213,11 @@ function RefundCommissionLedger({ fetcher, id, canAdjust }: { fetcher: typeof fe
           <td>{money(row.proposed_adjustment)}</td>
           <td>{row.adjustment ? <>{row.adjustment.id} · {row.adjustment.state} · {money(row.adjustment.amount)}</> :
             canAdjust && row.proposed_adjustment.amount.startsWith("-") ?
-              <FinanceCommandForm label="建立原批次調整" run={async form => {
+              <FinanceCommandForm label="建立原批次調整" run={async (form, key) => {
                 await financeRequest(fetcher, "/commissions/adjustments", {
                   body: { original_entry_id: row.original_entry_id, refund_id: id, attributable_recognition_id: row.recognition_id,
                     adjustment_amount: row.proposed_adjustment, reason_code: form.get("reason"), evidence_asset_id: form.get("evidence") },
-                  key: idempotencyKey("create_commission_adjustment"),
+                  key,
                 });
                 reload();
               }}>
@@ -342,46 +263,15 @@ export function FinanceRevenueScreen({ fetcher }: ScreenProps) {
   </section></>;
 }
 
-export function FinanceCloseScreen({ fetcher }: ScreenProps) {
-  const [id, setId] = useState("");
-  const { record, error, reload } = useFinanceRecord<AccountingExport>(
-    fetcher, id ? "/finance/accounting-exports/" + encodeURIComponent(id) : null,
-  );
+export function FinanceCloseScreen({ fetcher, identity, search }: ScreenProps) {
+  const query = new URLSearchParams(search);
+  // S15.3 shares this route until the registry has one of its own.
+  if (query.get("view") === "expenditure") {
+    return <ExpenditureWorkspace fetcher={fetcher} identity={identity} tab={query.get("tab")} item={query.get("item")} />;
+  }
   return <>
     <FinanceWorkspaceNavigation current="close" />
-    <section className="panel">
-      <h2>月結就緒</h2>
-      <List<PeriodClose> fetcher={fetcher} path="/finance/period-closes">{items =>
-        <table className="m14-table-scroll">
-          <thead><tr><th>期間</th><th>狀態</th><th>未結差異</th><th>收入批次</th><th>總帳匯出</th></tr></thead>
-          <tbody>{items.map(row => <tr key={row.close_key}>
-            <td>{row.period_start} 至 {row.period_end}</td><td>{row.state}</td>
-            <td><a href="#/finance/reconciliation">{row.unresolved_reconciliation_count}</a></td>
-            <td>{row.revenue_run_ids.join("、") || "—"}</td><td>{row.accounting_export_ids.join("、") || "—"}</td>
-          </tr>)}</tbody>
-        </table>}
-      </List>
-    </section>
-    <section className="panel">
-      <h2>會計匯出與外部回執</h2>
-      <Lookup label="會計匯出 ID" load={value => value === id ? reload() : setId(value)} />
-      <ActionError error={error} />
-      {record && <dl>
-        <dt>匯出</dt><dd>{record.value.id} · {record.value.state} · {record.value.entry_count} 筆</dd>
-        <dt>帳戶／稅務映射</dt><dd>{record.value.account_mapping_version} ／ {record.value.tax_mapping_version}</dd>
-        <dt>借貸合計</dt><dd>{money(record.value.debit_total)} ／ {money(record.value.credit_total)}</dd>
-        <dt>資產／SHA-256</dt><dd>{record.value.export_asset_id ?? "—"}<br /><code>{record.value.export_sha256 ?? "—"}</code></dd>
-        <dt>外部回執</dt><dd>{record.value.acknowledgement_ref ?? "待外部回執"}</dd>
-      </dl>}
-      <List<AccountingExport> fetcher={fetcher} path="/finance/accounting-exports">{items =>
-        <table className="m14-table-scroll">
-          <thead><tr><th>匯出</th><th>狀態</th><th>借貸合計</th><th>匯出摘要／外部回執</th></tr></thead>
-          <tbody>{items.map(row => <tr key={row.id}>
-            <td>{row.id}</td><td>{row.state}</td><td>{money(row.debit_total)} ／ {money(row.credit_total)}</td>
-            <td>{row.export_asset_id ?? "—"}<br /><code>{row.export_sha256 ?? "—"}</code><br />{row.acknowledgement_ref ?? "待外部回執"}</td>
-          </tr>)}</tbody>
-        </table>}
-      </List>
-    </section>
+    <p><a href="#/finance/close?view=expenditure">支出、應付、預算與資產</a></p>
+    <CloseWorkspace fetcher={fetcher} identity={identity} period={query.get("period")} />
   </>;
 }

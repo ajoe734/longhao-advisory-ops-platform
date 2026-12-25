@@ -41,6 +41,19 @@ class Verification(Empty):
     acceptance_version: Version
 
 
+def similar(voucher: dict, other: dict) -> bool:
+    """A different original for the same supplier, amount and expense period. The company has not approved
+    a matching rule, so this only points a reviewer to the other payable and never merges anything."""
+    return voucher["voucher_id"] != other["voucher_id"] and all(
+        voucher[name] == other[name] for name in ("supplier_id", "period_start", "period_end")
+    ) and voucher["gross"]["currency"] == other["gross"]["currency"] and (
+        Decimal(voucher["gross"]["amount"]) == Decimal(other["gross"]["amount"]))
+
+
+def cost_status(voucher: dict) -> str:
+    return "pending" if voucher["cost_driver"] is None or voucher["allocation_version"] is None else "basis_recorded"
+
+
 def check_voucher(source: Originals | None, tenant: UUID, uid: UUID, version: int) -> Voucher:
     if source is None or (source.voucher.tenant_id, source.voucher.voucher_id) != (tenant, uid):
         raise PlatformError(404, "PAYABLE_VOUCHER_NOT_FOUND")

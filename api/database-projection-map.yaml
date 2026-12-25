@@ -448,7 +448,31 @@ resources:
       lines: 每個服務的 v25、內控、契約及揭露版本分流
       service_gates: 正式核定待 TBD，對客顯示及服務啟用皆關閉
     invariant: 合成核准不作正式公司授權；任何新正式權威須經獨立驗證後另行接入。
+  Payable:
+    owner: M14
+    authority: [InMemoryAtomicStore]
+    proposed_tables: [finance.payable, finance.payable_history]
+    operations: [create_payable, verify_payable, submit_payable, approve_payable, get_payable]
+    mappings:
+      payable_id: tenant UUID 作 namespace，對 m14.payable 加冒號與原憑證 UUID 產生 UUIDv5
+      version: 同租戶 payable 聚合的 CAS 版本
+      voucher: 來源原憑證與供應商的固定版本，缺成本動因與分攤版保留 null
+      acceptance: 核對時同戶、同供應商及同原憑證版本的驗收快照
+      policy: 送核鎖定的試算政策，核准須重驗相同版本及內容
+      previous_reviews: 每次核對前的原版本及證據
+    invariant: 僅供合成演練，核准不啟動付款、入帳或計獎。正式來源與 PG 同交易尚待接線。
 critical_event_mapping:
+  finance.payable_changed:
+    schema_version: 1.0.0
+    producer: M14
+    aggregate_type: payable
+    aggregate_id: Payable.payable_id
+    payload:
+      status: Payable.status
+      voucher_version: Payable.voucher.version
+      acceptance_version: 草稿為 null，其餘取 Payable.acceptance.version
+      simulation_only: true
+    transaction_rule: 記憶體交易驗證事件後一併提交狀態、收據、financial 稽核與 outbox。
   report.signature_verified:
     schema_version: 1.0.0
     producer: M07

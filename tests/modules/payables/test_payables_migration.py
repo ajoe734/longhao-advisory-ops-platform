@@ -16,12 +16,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from database.tools.verify_database import PAYABLES_SCHEMA_SQL, numbered_migrations
 from modules.payables.composition import compose_payables
 from modules.payables.domain import payable_id
 from modules.payables.postgres_repository import PostgresConfig
-from test_commands import CHECKER, MAKER, TENANT, Source, proposal
+from test_commands import CHECKER, MAKER, TENANT, Source
 from test_http import write
 from test_postgres_proposal import OTHER, disposable, head, seed, session
 from tests.modules.audit.verify_population_schema import binaries
@@ -199,7 +200,7 @@ def test_postgres_upgrade_preserves_evidence_rejects_reinstall_and_wrong_access(
     # Commit a real six-revision chain through compose_payables and the production
     # PostgresRepository -- the same payable_user/longhao_m14 connection shape the
     # application runs under -- not hand-written INSERT/CAS statements.
-    config = proposal(tmp_path)
+    config = PlatformConfig(environment="test")
     runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
     source = Source()
     persistence = PostgresConfig(
