@@ -11,7 +11,8 @@ export function SubscriptionApplicationsScreen(props: ScreenProps) {
   const member = props.identity?.actor_type === "customer";
   const canReadCatalog = member || !props.identity || props.identity.roles.some(role =>
     ["contract_operator", "company_acceptor", "cms_operator", "sales"].includes(role));
-  const canReadCases = !member && props.identity?.roles.some(role => ["contract_operator", "company_acceptor", "cms_operator"].includes(role));
+  // Customer operations already work from the M01 application queue below.
+  const canReadCases = !member && props.identity?.roles.some(role => ["contract_operator", "company_acceptor"].includes(role));
   return <>
     {canReadCases && <CaseList key={"cases:" + props.identity?.actor_id} fetcher={props.fetcher} search={props.search} />}
     {canReadCatalog && <Checkout key={props.identity?.actor_id} fetcher={props.fetcher} member={member} />}

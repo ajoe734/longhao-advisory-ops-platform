@@ -204,7 +204,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | A-3 收款條件依契約 | 需修改（G1） | 已補 | P `a_n01_payment_is_a_condition_only_*` |
 | A-4 每份契約獨立權益 | 已符合 | 沿用，另列同客戶其他有效契約 | P `a_n01`、`d_n01`；Q |
 | A-5 同步並取得可用回執 | 已符合 | 沿用 | P `a_n01`；Q `test_a_case_always_shows_*` |
-| B-1 定位阻塞項，一般角色只見中性限制 | 需修改：只有分欄，沒有阻塞項與清單，須自行輸入申辦 ID | 已補：`waiting_on`、案件摘要與依下一處理人分類的清單 | Q；D 案件摘要、清單 |
+| B-1 定位阻塞項，一般角色只見中性限制 | 需修改：只有分欄，沒有阻塞項與清單，須自行輸入申辦 ID | 已補：`waiting_on`、案件摘要與依下一處理人分類的清單。清單給契約營運與承接人，客戶作業員沿用 M01 申請佇列 | Q；D 案件摘要、清單 |
 | B-2 判斷補正或不承接，列明修正項 | 缺：只有理由代碼 | 已補：退回必須列補正項目，每項有負責人 | Q；D `a return names *` |
 | B-3 確認對客內容與已收款處理 | 缺 | 已補：對客說明預覽、原款項編號與處理原則 | D |
 | B-4 補正後回原案重評，或結束並連原款項 | 需修改（G4、G5） | G5 已補 M02 部分。**G4 未修**，見 8.4 | P `b_e02_*`；G4 為 `strict xfail` |
@@ -302,11 +302,27 @@ S04.1 的 KYC、適合度阻塞項只顯示負責人。這兩項原工作的讀�
 | `node --test apps/admin/tests/subscription-states.test.mjs` | 0 | 13 passed |
 | `validate_contracts.py`、`validate_docs.py`、`tsc -b` | 0 | 通過 |
 
-`subscription-layout.test.mjs` 在開發機回報 skip，不算通過。全量回歸與 Chrome 1440×900 以託管 CI 的同版結果為準：待執行。
+`subscription-layout.test.mjs` 在開發機回報 skip，不算通過。
+
+**託管 CI**（以 `workflow_dispatch` 執行既有 `ci.yml`）：
+
+| Run／SHA | 結果 |
+| --- | --- |
+| [51697309387](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51697309387)／`f43097741c7baad051e80372c0872d72468a440b` | DOM 3447 passed、2 failed：S04.3 抽屜在兩種寬度都橫向捲動。`qa` 305 passed、1 failed：`test_ui_registry.py` 的承接狀態介面。兩項都已修正 |
+| [51700107168](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700107168)／`c34a937ce2b7021748e1cbd3d150af63263a6f12` | `ux5-uat`、PG16 與瀏覽器收證 job 通過。DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900 與 1280×800。`qa` 通過。模組套件 3 failed，見下 |
+
+`c34a937c` 的 3 項模組失敗：
+
+- `customer_identity_application/test_ui_contract.py::test_application_queue_failure_retry_and_customer_context`：客戶作業員同時看到 M01 佇列與新清單。已改為只給契約營運與承接人，本機重跑 20 passed。
+- `refund/test_ux5_refund_subflow_behavior.py::test_gap_a_e02_the_original_request_time_is_kept`：缺口 G6 已由本卡修復，`strict xfail` 因此回報 XPASS。
+- `refund/test_ux5_refund_subflow_behavior.py::test_gap_a_n01_a_future_end_date_keeps_the_service_until_then`：缺口 G1 已由本卡修復，但前置斷言仍要求登記當下 `terminated_at` 等於未來日期。正確值在 `termination_effective_at`，到期後才寫入 `terminated_at`。
+
+後兩項須更新 `tests/modules/refund/` 的測試與缺口文件。該目錄不在本卡寫入範圍，本卡未修改。更新前模組套件不會全綠，因此不送審。
 
 ### 8.7 尚未完成
 
 - G4，等待 PR #558 合併與寫入範圍。
+- `tests/modules/refund/` 兩項測試更新（見 8.6），等待寫入範圍。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
 - 申辦綁定與開通同步仍在記憶體。DEV-5 提案尚無 `backfilled_at`、`next_check_at`、`escalation_required_at`、`retried_at` 欄位。
 - 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
