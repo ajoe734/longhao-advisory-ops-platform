@@ -1143,3 +1143,24 @@ python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$pin"
 三個業務 ID 任選一個會帶入兩個畫面，僅回填所選 ID 的局部探測。兩畫面單獨執行仍維持唯讀。先封存兩份 world，再用同一個合成 app 的 TestClient 收確認回調、重播、核帳、讀權益與追調。另製一張 1 TWD 錯額草案測退回。這些 API 步驟沒有操作 S16.3 畫面。收據保留 355 列，`partial_*` 的 PASS 僅指探測斷言，`--require-full` 仍應退出 2。
 
 新增 `ux5-browser-evidence` 矩陣按候選原始 SHA 執行 Chrome 與 Edge 同輪退款。另一個 Chrome job 補 S00.2、S07.1、S15.1、S15.2、S17.3、S18.3 的獨立診斷。各隔離世界的證據只供該畫面使用。下載 `ux5-<suite>-<channel>-<run>-<attempt>` 核對 commands.log、receipt.json、兩組 JSON trace、PNG 與 settlement.json。另保留既有 ux5-uat 正負例與離線回歸。詳見[實作與證據邊界](../../../project/ux-v5-evidence/UX5-UAT-PREP/README.md)。
+
+## CI-MODULE-TESTS-PARALLEL-20261225 模組測試平行與舊檢查取消
+
+[run_module_tests.py](../../../scripts/run_module_tests.py) 列出 `tests/modules/` 的全部目錄，每個目錄各用一個 pytest 程序，同時數等於核心數，耗時長的先跑。`qa` 在同一步驟一起跑。`pg16-module-storage` 用同一個 `run_groups` 平行跑 19 組，`TARGETS`、逐檔 JUnit 核對與零略過規則不變。各組輸出先存檔，全部結束後逐組印出，最後列出每組筆數與全部失敗的組。
+
+### 共用資源的結論
+
+| 資源 | 查證 | 結論 |
+| --- | --- | --- |
+| `apps/admin/dist` | 模組測試只有 [test_ui_contract.py](../../modules/customer_identity_application/test_ui_contract.py) 會建置並讀取它。shell 的 Node 測試建到自己的 `mkdtemp` 目錄，aml_cft 的 `vite build` 設 `write: false`。`qa` 的稽核與合規兩案在 `dist/index.html` 存在時會多檢查 | `customer_identity_application` 等 `qa` 結束才開始，所以 `qa` 與先前一樣看不到 `dist`。其他模組建立 App 時可能剛好遇到建置，但工作開始時沒有 `dist`，這次建置只新增檔案，也沒有模組測試讀取 `/admin` |
+| `longhao_*` 群組角色 | 在拋棄式 PostgreSQL 16.2 同時執行全部遷移。角色不存在時，兩個連線同時跑到 `0004` 會有一個因 `pg_authid_rolname_index` 重複而失敗。角色已存在時，兩個同時共 12 回合都成功 | 有衝突條件。只有 `ownership_pool` 與 `pantheon_intake` 使用服務容器，`after` 讓兩組輪流。其餘各組各自建立只開 Unix socket 的叢集 |
+
+[test_run_module_tests.py](../../test_run_module_tests.py) 與 [test_ci_integration.py](test_ci_integration.py) 會在出現第二個 `dist` 使用者或第三個服務容器使用者時失敗，須先重新判斷先後順序。
+
+### 失敗仍會擋下
+
+[test_run_module_tests.py](../../test_run_module_tests.py) 以真的 pytest 程序驗證：斷言失敗、fixture 錯誤、匯入錯誤、程序被終止、退出 0 但沒有結果、沒有測試，六種都使步驟失敗並列出該組，其他組仍跑完。後加的目錄不必登記就會執行。`test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips` 另加程序被終止與沒有結果兩案。
+
+### 取消舊檢查
+
+`concurrency` 對 PR 以編號分組並取消舊版。push main 與 workflow_dispatch 以 `run_id` 分組，每次各自一組，不會取消或排隊等候別次。
