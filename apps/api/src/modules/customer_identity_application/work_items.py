@@ -26,9 +26,25 @@ def _project(page: Mapping[str, Any]) -> Iterable[WorkItem]:
     for row in page["items"]:
         registration, customer, version = row["id"], row["customer_id"], row["version"]
         reason, status, step = _STATES[row["state"]]
+        if row["has_source_conflict"]:
+            reason, status, step = "來源同版內容衝突", "blocked", "查衝突原件並等待來源釐清"
+        elif row["has_open_investigation"]:
+            reason, status, step = reason + "・已轉同步調查", "blocked", "查調查結果與原檔重新驗證"
+        elif row["review_state"] == "checked" and not row.get("has_open_correction"):
+            if not row["identity_review_pending"]:
+                continue  # Concluded by a person. The queue still lists it as completed.
+            reason, step = "資料已核對", "查身分覆核案件"
+        elif row["review_state"] == "recheck_required":
+            reason, step = reason + "・須重新核對", "與前次核對內容比較後重新核對"
+        elif row["review_state"] == "doubt_unresolved":
+            reason, step = reason + "・疑點未釐清", "提出更正要求，等待客戶送新版"
+        elif row["review_state"] == "not_accepted":
+            reason, step = reason + "・本版不接受", "依不接受項目提出更正"
         if row.get("has_open_correction"):
             reason += "・已有未結更正要求"
             step = "查原更正要求與通知回執"
+        if row["identity_review_pending"]:
+            reason += "・身分待釐清"
         query = urlencode({"registration": registration, "version": version})
         yield WorkItem(
             tenant_id=page["tenant_id"], work_item_id=f"registration:{registration}",
@@ -70,7 +86,8 @@ def mount_work_items(router: APIRouter, controller: M01Controller, resolve: Call
                     raise PlatformError(503, "REGISTRATION_SNAPSHOT_CHANGED", retryable=True)
                 for row in body["items"]:
                     items.append({key: row[key] for key in (
-                        "id", "customer_id", "version", "state", "has_open_correction",
+                        "id", "customer_id", "version", "state", "has_open_correction", "review_state",
+                        "has_source_conflict", "has_open_investigation", "identity_review_pending",
                     ) if key in row})
                 cursor = body["next_cursor"]
                 if cursor is None:
