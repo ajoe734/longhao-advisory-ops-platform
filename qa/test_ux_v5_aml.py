@@ -1,7 +1,7 @@
 """UX5-AML: UC-17 through the real HTTP routes, S17.1 to S17.3 server side.
 
 Covers what this card added on top of the merged UX5-AML-DEV work. The difference table in
-project/ux-v5-evidence/UX5-AML/README.md maps every step to these and the earlier tests.
+tests/modules/aml_cft/ux5-aml-acceptance.md maps every step to these and the earlier tests.
 All data, providers and filing channels are synthetic.
 """
 from datetime import timedelta
