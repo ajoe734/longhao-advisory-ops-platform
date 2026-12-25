@@ -61,7 +61,7 @@
 
 ### G18 與 G3 的最小重現
 
-程式是 [probe_ux5_open_gaps.py](probe_ux5_open_gaps.py)，不會被測試套件自動收集。在 `5eac6e57` 的結果是 3 例失敗、1 例通過。失敗的 3 例就是缺口，修好後應轉為通過。
+程式是 [probe_ux5_open_gaps.py](probe_ux5_open_gaps.py)，不會被測試套件自動收集。在 `3d11e680` 的結果是 3 例失敗、1 例通過。失敗的 3 例就是缺口，修好後應轉為通過。
 
 ```bash
 PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules/recovery/probe_ux5_open_gaps.py
@@ -91,7 +91,19 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules
 
 ## 執行結果
 
-候選完整 SHA、逐項結果與 hosted CI 連結記在 [PR #564](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/564)，避免補記結果時改變候選。先啟用已安裝 `requirements-dev.txt` 的虛擬環境，DOM 測試也會呼叫其中的 `python3`。
+實測版本是 `3d11e680997da6d300effacd57bfc2f2ef3ce0e3`，已用一般 merge 併入 `origin/dev` 的 `0f73cebd` 與 `5c92bb0d`。衝突檔是 `api/openapi.yaml`、`api/schema-index.json` 與 `qa/test-catalog.json`。前兩份由產生器重建，測試目錄保留雙方案例，`module_case_count` 依實際案例數改為 219。
+
+| 本機檢查 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- |
+| recovery Python 全套 | 802 | 0 | 19 |
+| recovery Node 全套 | 148 | 0 | 0 |
+| 受影響 qa，共 14 檔 | 242 | 0 | 0 |
+
+- 契約重建後沒有差異，契約、文件檢查與後台建置都通過。
+- `ba8ca784` 修正的原 `ux5-uat` 失敗案例是 `UI-34 opens S21.3 and returns to the filtered four-domain queue…`，已通過。
+- 候選在實測版本之後只改本文。候選完整 SHA 與同版 hosted CI 結果記在 [PR #564](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/564)，避免補記結果時改變候選。
+
+先啟用已安裝 `requirements-dev.txt` 的虛擬環境，DOM 測試也會呼叫其中的 `python3`。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
@@ -99,8 +111,11 @@ python3 api/build_contracts.py && git diff --exit-code -- api events mocks
 python3 scripts/validate_contracts.py && python3 scripts/validate_docs.py
 npm run build --prefix apps/admin
 python3 -m pytest -q -rs -p no:cacheprovider tests/modules/recovery
-python3 -m pytest -q -rs -p no:cacheprovider qa/test_ux_v4_recovery.py qa/test_ux_v5_ops.py
+python3 -m pytest -q -rs -p no:cacheprovider \
+  qa/test_ux_v4_{recovery,decision,matching,shell}.py \
+  qa/test_ux_v5_{ops,decision,matching,foundation,workbench_assignment}.py \
+  qa/test_{catalog_counts,ui_registry,module_integration,synthetic_identities,synthetic_world}.py
 node --test --test-concurrency=2 apps/admin/tests/recovery-return-focus.mjs tests/modules/recovery/ux5-*.test.mjs
 ```
 
-本 VM 會略過 hosted 限定的 PostgreSQL 案例，這些由 CI 的 `database-runtime-and-isolation` 執行。
+本 VM 略過的 19 例都是 hosted 限定的 PostgreSQL 案例，由 CI 的 `contracts-and-documentation` 執行。
