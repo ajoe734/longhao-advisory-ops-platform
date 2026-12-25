@@ -102,6 +102,8 @@ async function sample() {
     notices: [...work?.querySelectorAll('[role="status"]') ?? []].map(el => el.textContent),
     selected: select?.value ?? null,
     options: select ? [...select.options].map(el => [el.value, el.textContent.trim()]) : [],
+    digest: [...work?.querySelectorAll("details[open] dt") ?? []].find(el => el.textContent === "文件 SHA-256")
+      ?.nextElementSibling.textContent ?? null,
     preview: work?.querySelector(".research-preview")?.textContent ?? null,
   };
 }
@@ -256,6 +258,7 @@ async function exercise(context, origin, reviewCase, report, evidence, out) {
       await loaded;
     }
     await page.locator(".research-workbench p strong").filter({ hasText: new RegExp(`^v${number}$`) }).waitFor();
+    await page.getByText("訊號、版次與覆核證據", { exact: true }).click();
     const [saved] = await Promise.all([
       page.waitForEvent("download"), page.getByRole("button", { name: "下載目前預覽", exact: true }).click(),
     ]);

@@ -61,7 +61,7 @@ def simulate():
         request("POST", API + "/research-versions", status, ifMatch='"4"' if number else '"2"', etag=etag,
                 keyHash=v.digest(str(len(http)).encode()), body=json.dumps(body), response=json.dumps(response))
 
-    def step(name, alerts=(), selected=None, preview="source", options=(), notices=()):
+    def step(name, alerts=(), selected=None, preview="source", options=(), notices=(), digest=None):
         _, submits, file, summary, signal = v.STEPS[name]
         rect = dict(box=[400, 300, 200, 20], visible=True)
         form = None if summary is None else dict(
@@ -70,7 +70,7 @@ def simulate():
             invalid="true" if name == "invalid" else None, described="r1" if name == "invalid" else None)
         steps.append(dict(step=name, ms=next(clock), requests=len(http), image=name + ".png",
                           trace=[["submit", "", True]] * submits, hash="#/reviews/" + CASE, viewport=v.VIEW,
-                          foreground=True, actor="analyst", form=form, selected=selected, preview=preview,
+                          foreground=True, actor="analyst", form=form, digest=digest, selected=selected, preview=preview,
                           options=[[value, ""] for value in options], notices=list(notices),
                           alerts=[dict(rect=rect, **alert) for alert in alerts]))
 
@@ -88,17 +88,18 @@ def simulate():
     step("invalid", [dict(id="r1", text=v.FIELD_ERROR, field=True, resolved=True)], **on_v1)
     step("replaced", **on_v1)
     upload("input-valid.md", 1, 409, None, refused, base_version_id=V1)
-    step("unchanged", [dict(id=None, text=v.UNCHANGED + " · c1", field=False, resolved=False)], **on_v1)
-    step("edited", **on_v1)
+    refusal = [dict(id=None, text=v.UNCHANGED + " · c1", field=False, resolved=False)]
+    step("unchanged", refusal, **on_v1)
+    step("edited", refusal, **on_v1)
     upload("input-revision.md", 1, 201, '"6"', workspace(2, 1), base_version_id=V1)
     read("", 2, 1)
     step("revision", selected=V2, preview=second, options=[V2, V1], notices=[v.CREATED])
     read("?version_id=" + V1, 2, 1)
     request("GET", API + "/research-artifacts/artifact-1", 200, sha256=v.digest(v.INPUTS["input-baseline.md"]))
-    step("previous", selected=V1, preview=first, options=[V2, V1])
+    step("previous", selected=V1, preview=first, options=[V2, V1], digest=v.digest(first.encode()))
     read("?version_id=" + V2, 2, 1)
     request("GET", API + "/research-artifacts/artifact-2", 200, sha256=v.digest(v.INPUTS["input-revision.md"]))
-    step("current", selected=V2, preview=second, options=[V2, V1])
+    step("current", selected=V2, preview=second, options=[V2, V1], digest=v.digest(second.encode()))
     return dict(origin="http://127.0.0.1:5000", review_case=CASE, ready=v.READY.copy(), platform="Windows",
                 http=http, steps=steps, downloads=[dict(version=V1, file="download-v1.md"),
                                                    dict(version=V2, file="download-v2.md")])
@@ -342,6 +343,8 @@ class EvidenceTests(unittest.TestCase):
                 row["response"] = json.dumps(body)
                 self.reject("the previous version changed")
                 row["response"] = previous
+        self.step("previous")["digest"] = v.digest(v.INPUTS["input-revision.md"])
+        self.reject("wrong digest shown at previous")
         self.step("previous")["preview"] = v.INPUTS["input-revision.md"].decode()
         self.reject("wrong preview at previous")
 
@@ -349,6 +352,14 @@ class EvidenceTests(unittest.TestCase):
         row = self.posts()[1]
         row["response"] = row["response"].replace("RESEARCH_UNCHANGED", "RESEARCH_VERSION_STALE")
         self.reject("wrong refusal")
+
+    def test_refusal_must_be_shown(self):
+        for step in ("unchanged", "edited"):
+            with self.subTest(step=step):
+                alert = self.step(step)["alerts"][0]
+                previous, alert["text"] = alert["text"], v.FIELD_ERROR
+                self.reject("does not show the refusal at " + step)
+                alert["text"] = previous
 
     def test_receipt_claims_are_compared_with_events(self):
         self.report["versions"] = [V2, V1]

@@ -233,13 +233,15 @@ def check_steps(events):
             require((form["summary"], form["signal"]) == (summary, signal), f"text was not kept at {name}")
             require((form["files"], form["file"], form["hex"]) ==
                     ((1, file, INPUTS[file].hex()) if file else (0, None, None)), f"wrong selected file at {name}")
-        if name in ("invalid", "unchanged"):
+        # The product keeps the 409 message until the next submission. See README.
+        if name in ("invalid", "unchanged", "edited"):
             alert, = row["alerts"]
             require(in_view(alert["rect"]), f"hidden message at {name}")
+            require(alert["field"] is (name == "invalid"), f"message in the wrong place at {name}")
         else:
             require(row["alerts"] == [], f"unexpected message at {name}")
         if name == "invalid":
-            require(alert["text"] == FIELD_ERROR and alert["field"], "wrong field message")
+            require(alert["text"] == FIELD_ERROR, "wrong field message")
             require(form["invalid"] == "true" and alert["id"] and alert["resolved"]
                     and form["described"] == alert["id"], "wrong ARIA relation")
         elif form:
@@ -259,8 +261,9 @@ def check_versions(events, posts, steps, folder):
                 and (body["change_summary"], body["signal_text"]) == (summary, signal), f"wrong upload body: {file}")
     first, refused, revised = results
     require(refused["code"] == "RESEARCH_UNCHANGED" and refused["detail"] == UNCHANGED, "wrong refusal")
-    require(steps["unchanged"]["alerts"][0]["text"] == f"{UNCHANGED} · {refused['correlation_id']}",
-            "the page does not show the refusal")
+    for step in ("unchanged", "edited"):
+        require(steps[step]["alerts"][0]["text"] == f"{UNCHANGED} · {refused['correlation_id']}",
+                f"the page does not show the refusal at {step}")
     require(all(row["ifMatch"] == posts[0]["etag"] for row in posts[1:]) and posts[2]["etag"] != posts[0]["etag"],
             "wrong revision precondition")
 
@@ -283,6 +286,8 @@ def check_versions(events, posts, steps, folder):
         require(row["selected"] == version["id"], f"wrong version shown at {step}")
         source = "input-baseline.md" if version is v1 else "input-revision.md"
         require(row["preview"] == INPUTS[source].decode(), f"wrong preview at {step}")
+    for step, version in (("previous", v1), ("current", v2)):
+        require(steps[step]["digest"] == version["report_content_sha256"], f"wrong digest shown at {step}")
     for step in ("revision", "previous", "current"):
         require([value for value, _ in steps[step]["options"]] == [v2["id"], v1["id"]], f"missing version at {step}")
     require(CREATED in steps["revision"]["notices"], "missing confirmation")
