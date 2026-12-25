@@ -83,7 +83,7 @@ Claude 的執行 `claude-20261225T111043Z-12f804d6` 在 2026-12-25 11:30 因 dev
 
 R6 讀取會員最近一次評估是否涵蓋目標服務。只重評單一服務會蓋掉先前否決的問題屬於 UX5-MATCH，本卡沒有修改。
 
-因 R6 增加前置步驟的既有測試有四項，斷言沒有放寬：v4 `test_failed_upgrade_*`（多驗證未評估得 409）、v4 `test_revoked_consent_*`、例外 `test_ok_b_e02_*` 與 `test_ok_c_e01_*`。本卡自己的 QA `test_b_n01` 另把開案時的報價阻擋由一項改為兩項。
+因 R6 增加前置步驟的既有測試有四項，斷言沒有放寬：v4 `test_failed_upgrade_*`（多驗證未評估得 409）、v4 `test_revoked_consent_*`、例外 `test_ok_b_e02_*` 與 `test_ok_c_e01_*`。再評估會讓 M02 重驗原權益，更新版本、更新時間與 `last_decision_id`。共用的 `reassess` 驗證權益其他欄位完全不變，其後仍逐欄比對原契約與權益。本卡自己的 QA `test_b_n01` 另把開案時的報價阻擋由一項改為兩項。
 
 ## 既有測試的斷言變更
 

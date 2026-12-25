@@ -127,6 +127,7 @@ def test_b_n01_an_online_member_asks_and_the_original_service_continues(s, contr
     assert held.body["code"] == "target_assessment_required"
     sent = act(s, contract, seller, path, first.etag, "request_assessment")
     reassess(s, member, "RESEARCH_ACCESS", "STANDARD_ADVISORY")
+    before = originals(s, member)
     offered = act(s, contract, seller, path, sent.etag, "recommend")
     assert offered.body["opportunity"]["state"] == "proposal" and offered.body["offer"]["code"] == "standard"
     assert originals(s, member) == before  # The new offer replaces nothing by itself.
@@ -245,7 +246,7 @@ def test_e_step4_a_guided_request_needs_a_usable_assessment_before_its_quote(s, 
     contract("CrmSourceCase", current.body)
     items = {item["item"]: item["status"] for item in current.body["data_items"]}
     assert items["suitability_assessment"] == "expired" and items["portfolio_holdings"] == "missing"
-    assert current.body["offer_blockers"] == ["data_required"]
+    assert current.body["offer_blockers"] == ["data_required", "target_assessment_required"]
     refused = act(s, contract, seller, path, current.etag, "recommend", expect=(409,))
     assert refused.body["code"] == "data_required"
     sent = act(s, contract, seller, path, current.etag, "request_assessment")

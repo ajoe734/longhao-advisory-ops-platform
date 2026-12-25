@@ -62,17 +62,27 @@ def confirm_need(s, seller, path, etag):
         "contacted_at": iso(datetime.now(timezone.utc)), "channel": "phone", "next_step": "送需求評估"}, etag)
 
 
-def reassess(s, member, *service_codes, decision="suitable"):
-    """The suitability reviewer assesses the member for these services on the member's own application."""
+def reassess(s, member, *service_codes):
+    """The suitability reviewer assesses the member for these services on the member's own application.
+
+    M02 rechecks the member's rights on the new result. That records a new check and changes nothing the member has.
+    """
+    def rights():
+        rows = call(s, "contract-operator", "GET", f"/customers/{member['customer_id']}/entitlements").body["items"]
+        return [{key: value for key, value in row.items() if key not in {"version", "updated_at", "last_decision_id"}} for row in rows]
+
+    before = rights()
     path = f"/applications/{member['application_id']}/suitability-assessments"
     body = {"kyc_submission_id": member["kyc_submission_id"], "questionnaire_version": "m03-suitability-questionnaire-v1",
-            "rule_version": "m03-suitability-rule-v1", "service_codes": list(service_codes), "decision": decision,
+            "rule_version": "m03-suitability-rule-v1", "service_codes": list(service_codes), "decision": "suitable",
             "answers": [{"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["medium"]},
                         {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "5"}],
             "conditions": [], "reason_code": "rule_pass", "next_review_due_at": iso(datetime.now(timezone.utc) + timedelta(days=180))}
     # M03 keeps its own application version and names it when another one is sent.
     stale = call(s, "suitability-reviewer", "POST", path, body, '"99"', expect=(412,))
-    return call(s, "suitability-reviewer", "POST", path, body, f'"{stale.body["current_version"]}"', expect=(201,))
+    result = call(s, "suitability-reviewer", "POST", path, body, f'"{stale.body["current_version"]}"', expect=(201,))
+    assert rights() == before
+    return result
 
 
 def test_source_scopes_consent_and_duplicate_fair_assignment(crm):
@@ -282,6 +292,7 @@ def test_failed_upgrade_preserves_original_contract_and_entitlement(crm):
     unassessed = call(s, seller, "POST", path, {"action": "recommend"}, needed.etag, expect=(409,))
     assert unassessed.body["code"] == "target_assessment_required"
     reassess(s, original, "RESEARCH_ACCESS", "STANDARD_ADVISORY")
+    before = call(s, "contract-operator", "GET", entitlements).body["items"]
     recommended = call(s, seller, "POST", path, {"action": "recommend"}, needed.etag, key="ux4-recommend")
     assert recommended.body["recommended_at"] and recommended.body["commission_recipient_id"] is None
     assert call(s, seller, "POST", path, {"action": "recommend"}, needed.etag, key="ux4-recommend").etag == recommended.etag
