@@ -18,10 +18,21 @@
 - **Stage A（已完成）**：`S05.1.reviewable`（`scope=s05-1-reviewable`）首次代管 Windows Edge 執行已完成。
 - **Stage B（目前）**：涵蓋全部 11 項（`scope=full`），於單一合成環境內依序執行，並將 `S05.2.source_withdrawn` 排在最後。
 
-## 固定受測版 `5c92bb0d` 已觀察到的產品缺口與未跑項目（本卡不修改產品、不放寬斷言）
+## Run `51804431103`（`32fb3f48` 對 `5c92bb0d`）收據摘要
 
-- **`S05.2.awaiting_source`（`failed`、`defect_classification: "product"`）**：前端 `apps/admin/src/features/decision/DecisionDetails.tsx` 的 `dueTime` 以 `+08:00` 送出 `due_at`，但 `apps/api/src/modules/decision/http.py` 依 `api/openapi.yaml` `DecisionInboxAction.due_at`（`*id013`，僅接受 UTC `Z` 格式）驗證並回傳 HTTP `422 DECISION_SCHEMA_INVALID`（`請核對必填欄位與格式。due_at`）。依驗收規定保留 `failed`、工作回傳失敗，但仍完成收據驗證並上傳全部原件，交 `UX5-DECISION` 承接。
-- **`S05.2.source_withdrawn`（`not_run`）**：固定受測版 `5c92bb0d` 無正式 HTTP/webhook 入口可寫入來源撤銷通知或撤銷預置會員綁定，正式畫面僅提供人工「不採用並結案」（`declined`），與來源撤銷終態不同，不得混充通過。
+- `receipt_sha256`：`88134220b79937e28c3aef713566feb18cb0b60db3bcd7b34d4ebe2bc623cc93`（29 張 PNG 驗證通過）
+- 結果：`total=11`、`passed=9`、`failed=1`、`not_run=1`
+  - **Passed（9 項）**：`S05.1.reviewable`、`S05.1.no_todo`、`S05.1.load_failed`、`S05.1.event_updated`、`S05.intake_quarantine_recovery`、`S05.quarantine_rbac`、`S05.1.source_conflict`、`S05.2.source_not_found`、`S05.2.conflict_resolved`
+  - **Failed（1 項，產品缺陷）**：`S05.2.awaiting_source`（`POST 422 DECISION_SCHEMA_INVALID`，`sent_due_at=2026-12-26T23:29:00+08:00`）。第一個失敗斷言：`request_evidence UI submit rejected (If-Match="2" -> 422/DECISION_SCHEMA_INVALID (請核對必填欄位與格式。due_at); ...)`。本卡不放寬斷言，並在 `http_responses` 與 `receipt.json` 保存 `POST 422`。
+  - **Not run（1 項，工具缺件，已於第一段補齊合成觸發）**：`S05.2.source_withdrawn`（run `51804431103` 時尚未於 `_serve` 注入 `withdrawn` `SourceCondition`）。
+
+## 固定受測版 `5c92bb0d` 已觀察到的產品缺陷與合成來源撤銷機制
+
+- **`S05.2.awaiting_source`（產品缺陷，待 `UX5-DECISION` 修正合併）**：前端 `apps/admin/src/features/decision/DecisionDetails.tsx` 的 `dueTime` 以 `+08:00` 送出 `due_at`，但 `apps/api/src/modules/decision/http.py` 依 `api/openapi.yaml` `DecisionInboxAction.due_at`（僅接受 UTC `Z` 格式）驗證並回傳 HTTP `422 DECISION_SCHEMA_INVALID`（`請核對必填欄位與格式。due_at`）。依 Claude2 裁定（2026-12-25T14:59:03Z），由 Claude 於 `UX5-DECISION` 修正產品；本卡不改產品、不放寬斷言。
+- **`S05.2.source_withdrawn`（合成來源觸發，排最後執行）**：僅在工具自己的 `run_decision.py _serve` 程序內透過臨時控制檔對 `SyntheticSourceAuthority.conditions` 寫入單筆 `SourceCondition(state="withdrawn", version=2, source_time<=now)`；不改案件、資料庫、權限或受測版檔案，亦不替產品新增 HTTP 路由。結案由正式畫面操作「接手並檢視研究」（`take` → HTTP `409 DECISION_SOURCE_WITHDRAWN`）觸發，收據以 `synthetic_source_trigger.mechanism = "tool_serve_source_condition"` 明示為合成來源觸發，並由驗證器拒絕以人工「不採用並結案」（`declined`）代替。
+- **階段管制**：
+  - **第一段（目前）**：產品修正尚未合併至 `origin/dev`，代管 Edge 對 `5c92bb0d` 失敗屬預期；不重跑代管 Edge、不交審、不改斷言變綠。
+  - **第二段**：待 `UX5-DECISION` 修正合併後，以一般 merge 同步最新 `origin/dev`，將受測版換成該修正的完整合併 SHA（與工具版本分開記錄，保留 `5c92bb0d` 失敗收據供 Claude2 核對），於同一輪重跑全部 11 項且不拼接舊收據；同版 CI 與代管 Edge 皆通過後再交 Claude2 獨審。
 
 ## 後續另案（本卡不修改）
 

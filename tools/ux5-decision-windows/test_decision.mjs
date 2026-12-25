@@ -11,9 +11,11 @@ import {
   EXPECTED_PRODUCT_SHA,
   SCHEMA,
   SCOPES,
+  WITHDRAWAL_TRIGGER_MECHANISM,
   canonicalHash,
   hasOriginalId,
   hasOriginalVersion,
+  utcIso,
   validateEvidenceBundle,
 } from "./decision.mjs";
 
@@ -38,14 +40,28 @@ function makePassedItem(id, images) {
   const after = `${id}-after.png`;
   images[before] = PNG_SHA;
   images[after] = PNG_SHA;
+  const isWithdrawn = id === "S05.2.source_withdrawn";
+  const eventId = "00000000-0000-4000-8000-000000000001";
+  const caseId = "00000000-0000-4000-8000-000000000002";
   return {
     id,
     status: "passed",
-    roles_used: ["analyst"],
-    ui_interactions: [{ type: "click", target: "button:確認送出" }],
+    roles_used: isWithdrawn ? ["research-supervisor"] : ["analyst"],
+    ui_interactions: isWithdrawn
+      ? [
+          { type: "select", target: "combobox:選擇操作=take" },
+          { type: "click", target: "button:確認送出" },
+        ]
+      : [{ type: "click", target: "button:確認送出" }],
     assertions: [
-      { source: "api", description: "POST 200", expected: "200", actual: "200", passed: true },
-      { source: "dom", description: "status text", expected: "待選研究", actual: "待選研究", passed: true },
+      { source: "api", description: isWithdrawn ? "POST 409 withdrawn" : "POST 200", expected: isWithdrawn ? "409" : "200", actual: isWithdrawn ? "409" : "200", passed: true },
+      {
+        source: "dom",
+        description: "status text",
+        expected: isWithdrawn ? "已撤回 / 來源已撤銷" : "待選研究",
+        actual: isWithdrawn ? "已撤回 / 來源已撤銷" : "待選研究",
+        passed: true,
+      },
     ],
     viewport_checks: [
       {
@@ -55,8 +71,28 @@ function makePassedItem(id, images) {
         box: { x: 40, y: 120, width: 600, height: 80 },
       },
     ],
-    http_responses: [{ method: "POST", path: "/api/v1/decision-cases/1/actions", status: 200, if_match: '"1"', etag: '"2"' }],
-    original_ids: { event_id: "00000000-0000-4000-8000-000000000001", case_id: "00000000-0000-4000-8000-000000000002", event_version: 1, version: 2 },
+    http_responses: [
+      {
+        method: "POST",
+        path: "/api/v1/decision-cases/1/actions",
+        status: isWithdrawn ? 409 : 200,
+        if_match: '"1"',
+        ...(isWithdrawn ? {} : { etag: '"2"' }),
+      },
+    ],
+    original_ids: { event_id: eventId, case_id: caseId, event_version: 1, version: 2 },
+    synthetic_source_trigger: isWithdrawn
+      ? {
+          mechanism: WITHDRAWAL_TRIGGER_MECHANISM,
+          state: "withdrawn",
+          event_id: eventId,
+          event_version: 1,
+          source_version: 2,
+          source_time: "2026-12-25T15:00:00Z",
+          closure_operation: "POST /api/v1/decision-cases/{id}/actions (action=take -> 409 DECISION_SOURCE_WITHDRAWN)",
+          note: "合成來源觸發測試資料",
+        }
+      : null,
     screenshots: {
       before: { file: before, sha256: PNG_SHA },
       after: { file: after, sha256: PNG_SHA },
@@ -313,4 +349,152 @@ test("enforces not_run reason/prerequisites and failed item behavior", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("utcIso emits UTC Z timestamps and never +08:00", () => {
+  const value = utcIso(48);
+  assert.match(value, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  assert.ok(!value.includes("+08:00"));
+});
+
+test("S05.2.source_withdrawn rejects missing/invalid synthetic trigger, manual decline, and missing closure HTTP", () => {
+  const makeWithdrawnBundle = mutator => makeBundle("full", items => {
+    const target = items.find(i => i.id === "S05.2.source_withdrawn");
+    mutator(target);
+  });
+
+  const cases = [
+    ["missing trigger", i => { i.synthetic_source_trigger = null; }, /requires synthetic_source_trigger/],
+    ["wrong mechanism", i => { i.synthetic_source_trigger.mechanism = "direct_db_write"; }, /mechanism must be/],
+    ["wrong state", i => { i.synthetic_source_trigger.state = "declined"; }, /state must be withdrawn/],
+    ["mismatched event_id", i => { i.synthetic_source_trigger.event_id = "00000000-0000-4000-8000-999999999998"; }, /event_id must match/],
+    ["non-UTC source_time", i => { i.synthetic_source_trigger.source_time = "2026-12-25T23:00:00+08:00"; }, /UTC Z/],
+    ["manual decline interaction", i => { i.ui_interactions.push({ type: "select", target: "combobox:選擇操作=decline" }); }, /manual decline cannot substitute/],
+    ["missing formal closure HTTP", i => { i.http_responses = [{ method: "GET", path: "/api/v1/decision-cases/1", status: 200 }]; }, /formal closure HTTP evidence/],
+  ];
+
+  for (const [label, mutate, re] of cases) {
+    const bundle = makeWithdrawnBundle(mutate);
+    const jsErrors = validateEvidenceBundle(bundle, "full");
+    assert.ok(jsErrors.some(e => re.test(e)), `JS should reject ${label}, got: ${jsErrors.join("; ")}`);
+    const { dir, receiptSha } = writeEvidenceDir(bundle);
+    try {
+      const pyRes = runPyVerify(dir, receiptSha, "full");
+      assert.notEqual(pyRes.code, 0, `Python should reject ${label}`);
+      assert.match(pyRes.stderr, re, `Python stderr mismatch for ${label}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("S05.2.awaiting_source failed with POST 422 fails strict verify and passes integrity-only verify", () => {
+  const bundle = makeBundle("full", items => {
+    const awaiting = items.find(i => i.id === "S05.2.awaiting_source");
+    awaiting.status = "failed";
+    awaiting.defect_classification = "product";
+    awaiting.first_failure_assertion = "request_evidence UI submit rejected (422 DECISION_SCHEMA_INVALID due_at)";
+    awaiting.http_responses = [
+      { method: "POST", path: "/api/v1/decision-events", status: 202 },
+      { method: "POST", path: "/api/v1/decision-cases/1/actions", status: 422, if_match: '"2"' },
+    ];
+    awaiting.assertions.push({
+      source: "api",
+      description: "request_evidence returns 200",
+      expected: "200",
+      actual: "422",
+      passed: false,
+    });
+  });
+  assert.deepEqual(validateEvidenceBundle(bundle, "full"), []);
+  const { dir, receiptSha } = writeEvidenceDir(bundle);
+  try {
+    const strictRes = runPyVerify(dir, receiptSha, "full");
+    assert.notEqual(strictRes.code, 0);
+    assert.match(strictRes.stderr, /1 failed item/);
+    const integrityRes = runPyVerify(dir, receiptSha, "full", { allowFailures: true });
+    assert.equal(integrityRes.code, 0, integrityRes.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("_serve apply_withdrawn_condition and process_source_notice_file enforce exact scope", () => {
+  const apiSrc = resolve(HERE, "../../apps/api/src");
+  const script = `
+import json, sys, tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+
+import run_decision as rd
+
+class FakeAuthority:
+    def __init__(self):
+        self.records = {"keep": "unchanged"}
+        self.conditions = {}
+
+auth = FakeAuthority()
+now = datetime(2026, 12, 25, 16, 0, 0, tzinfo=timezone.utc)
+good_req = {
+    "tenant_id": rd.EXPECTED_TENANT_ID,
+    "portfolio": {
+        "kind": "model",
+        "portfolio_ref": "MODEL-SYN-01",
+        "owner_ref": "INVESTMENT-COMPANY-SYN",
+        "agent_ref": "AGENT-SYN-MODEL",
+        "pool_ref": "POOL-SYN-01",
+    },
+    "event_id": "11111111-1111-4111-8111-111111111111",
+    "event_version": 1,
+    "state": "withdrawn",
+    "source_version": 2,
+}
+
+with tempfile.TemporaryDirectory() as tmp:
+    tdir = Path(tmp)
+    trig = tdir / "withdraw-request.json"
+    ack = tdir / "withdraw-ack.json"
+
+    # Negative cases: must leave conditions empty and ack ok=False
+    bad_cases = [
+        {**good_req, "tenant_id": "00000000-0000-4000-8000-000000000000"},
+        {**good_req, "state": "expired"},
+        {**good_req, "portfolio": {"kind": "model"}},
+    ]
+    for bad in bad_cases:
+        try:
+            rd.apply_withdrawn_condition(auth, bad, now=now)
+            raise AssertionError("expected ValueError for bad request")
+        except ValueError:
+            pass
+        trig.write_text(json.dumps(bad), encoding="utf-8")
+        assert rd.process_source_notice_file(auth, trig, ack) is True
+        assert not trig.exists()
+        ack_data = json.loads(ack.read_text(encoding="utf-8"))
+        assert ack_data["ok"] is False
+        assert auth.conditions == {}
+
+    # Positive case
+    trig.write_text(json.dumps(good_req), encoding="utf-8")
+    assert rd.process_source_notice_file(auth, trig, ack) is True
+    assert not trig.exists()
+    ack_data = json.loads(ack.read_text(encoding="utf-8"))
+    assert ack_data["ok"] is True
+    assert ack_data["state"] == "withdrawn"
+    assert ack_data["source_version"] == 2
+    assert ack_data["source_time"].endswith("Z")
+    assert auth.records == {"keep": "unchanged"}
+    assert len(auth.conditions) == 1
+    cond = next(iter(auth.conditions.values()))
+    assert cond.state == "withdrawn"
+    assert cond.version == 2
+    assert cond.source_time <= datetime.now(timezone.utc)
+    assert cond.key.event_id == good_req["event_id"]
+    print("OK")
+`;
+  const out = execFileSync("python3", ["-B", "-c", script, apiSrc, HERE], { encoding: "utf8" }).trim();
+  assert.equal(out, "OK");
 });

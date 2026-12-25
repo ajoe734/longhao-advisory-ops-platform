@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from uuid import uuid4
@@ -50,12 +51,14 @@ SCOPES: dict[str, tuple[str, ...]] = {
 VALID_STATUSES = ("passed", "failed", "not_run")
 VALID_INTERACTION_TYPES = ("click", "fill", "select", "keyboard")
 VALID_DEFECT_CLASSES = ("product", "operation", "environment")
+WITHDRAWAL_TRIGGER_MECHANISM = "tool_serve_source_condition"
 
 PNG_HEADER = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x05\xa0\0\0\x03\x84"
 PNG_FOOTER = b"\0\0\0\0IEND\xaeB\x60\x82"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
+UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 
 
 def require(ok: object, message: str) -> None:
@@ -169,6 +172,52 @@ def _validate_viewport_check(check: object, label: str, images: dict[str, str]) 
             f"{label}: bounding box outside 1440x900 viewport: {box}")
 
 
+def _validate_synthetic_source_trigger(
+    trigger: object,
+    item_id: str,
+    original_ids: dict[str, object],
+) -> None:
+    if trigger is None:
+        return
+    require(isinstance(trigger, dict), f"{item_id}: synthetic_source_trigger must be object or null")
+    require(
+        trigger.get("mechanism") == WITHDRAWAL_TRIGGER_MECHANISM,
+        f"{item_id}: synthetic_source_trigger.mechanism must be {WITHDRAWAL_TRIGGER_MECHANISM}",
+    )
+    require(
+        trigger.get("state") == "withdrawn",
+        f"{item_id}: synthetic_source_trigger.state must be withdrawn",
+    )
+    event_id = trigger.get("event_id")
+    require(
+        _is_non_empty_str(event_id) and event_id == original_ids.get("event_id"),
+        f"{item_id}: synthetic_source_trigger.event_id must match original_ids.event_id",
+    )
+    event_version = trigger.get("event_version")
+    require(
+        type(event_version) is int and event_version >= 1 and event_version == original_ids.get("event_version"),
+        f"{item_id}: synthetic_source_trigger.event_version must match original_ids.event_version",
+    )
+    source_version = trigger.get("source_version")
+    require(
+        type(source_version) is int and source_version >= 1,
+        f"{item_id}: synthetic_source_trigger.source_version must be positive int",
+    )
+    source_time = trigger.get("source_time")
+    require(
+        isinstance(source_time, str) and UTC_ISO_RE.fullmatch(source_time) is not None,
+        f"{item_id}: synthetic_source_trigger.source_time must be UTC Z ISO string",
+    )
+    require(
+        _is_non_empty_str(trigger.get("closure_operation")),
+        f"{item_id}: synthetic_source_trigger.closure_operation missing",
+    )
+    require(
+        _is_non_empty_str(trigger.get("note")),
+        f"{item_id}: synthetic_source_trigger.note missing",
+    )
+
+
 def validate_item_record(
     item: object,
     expected_ids: set[str],
@@ -223,6 +272,9 @@ def validate_item_record(
     original_ids = item.get("original_ids")
     require(isinstance(original_ids, dict), f"{item_id}: original_ids must be object")
 
+    trigger = item.get("synthetic_source_trigger")
+    _validate_synthetic_source_trigger(trigger, item_id, original_ids)
+
     shots = item.get("screenshots")
     require(isinstance(shots, dict), f"{item_id}: screenshots must be object")
     for slot in ("before", "after", "failure"):
@@ -247,6 +299,37 @@ def validate_item_record(
                 f"{item_id}: passed requires integer original version in original_ids")
         require(shots.get("before") is not None and shots.get("after") is not None,
                 f"{item_id}: passed requires before and after screenshots")
+        if item_id == "S05.2.source_withdrawn":
+            require(
+                trigger is not None,
+                f"{item_id}: passed requires synthetic_source_trigger",
+            )
+            require(
+                not any(
+                    "=decline" in step["target"] or "不採用並結案" in step["target"]
+                    for step in interactions
+                ),
+                f"{item_id}: manual decline cannot substitute for source withdrawal",
+            )
+            require(
+                any(
+                    a["source"] == "dom" and ("已撤回" in str(a["actual"]) or "來源已撤銷" in str(a["actual"]))
+                    for a in assertions
+                ),
+                f"{item_id}: passed requires DOM assertion for 已撤回 or 來源已撤銷",
+            )
+            has_409_action = any(
+                r["method"] == "POST" and "/actions" in r["path"] and r["status"] == 409
+                for r in http_responses
+            )
+            accepted_event_posts = sum(
+                1 for r in http_responses
+                if r["method"] == "POST" and r["path"] == "/api/v1/decision-events" and r["status"] == 202
+            )
+            require(
+                has_409_action or accepted_event_posts >= 2,
+                f"{item_id}: passed requires formal closure HTTP evidence (POST /actions 409 or >=2 POST decision-events 202)",
+            )
     elif status == "failed":
         require(_is_non_empty_str(item.get("first_failure_assertion")),
                 f"{item_id}: failed requires first_failure_assertion")
@@ -387,7 +470,108 @@ def sanitized_env(product_dir: Path | None = None) -> dict[str, str]:
     return env
 
 
-def serve() -> None:
+def apply_withdrawn_condition(
+    authority: object,
+    request_obj: object,
+    *,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Write a single withdrawn SourceCondition into the in-memory synthetic authority.
+
+    Only called inside the tool's own `_serve` process. Does not modify cases,
+    databases, permissions, product files, or add HTTP routes.
+    """
+    require(isinstance(request_obj, dict), "withdraw request must be object")
+    require(request_obj.get("tenant_id") == EXPECTED_TENANT_ID, "withdraw request tenant_id mismatch")
+    require(request_obj.get("state", "withdrawn") == "withdrawn", "withdraw request state must be withdrawn")
+
+    event_id = request_obj.get("event_id")
+    require(_is_non_empty_str(event_id), "withdraw request missing event_id")
+    event_version = request_obj.get("event_version")
+    require(type(event_version) is int and event_version >= 1, "withdraw request event_version must be positive int")
+    source_version = request_obj.get("source_version")
+    require(type(source_version) is int and source_version >= 1, "withdraw request source_version must be positive int")
+
+    portfolio = request_obj.get("portfolio")
+    require(isinstance(portfolio, dict), "withdraw request portfolio must be object")
+    for field in ("kind", "portfolio_ref", "owner_ref", "agent_ref"):
+        require(_is_non_empty_str(portfolio.get(field)), f"withdraw request portfolio.{field} missing")
+    pool_ref = portfolio.get("pool_ref")
+    require(pool_ref is None or _is_non_empty_str(pool_ref), "withdraw request portfolio.pool_ref invalid")
+    agent_ref_version = portfolio.get("agent_ref_version")
+    require(
+        agent_ref_version is None or _is_non_empty_str(agent_ref_version),
+        "withdraw request portfolio.agent_ref_version invalid",
+    )
+
+    conditions = getattr(authority, "conditions", None)
+    require(isinstance(conditions, dict), "source authority does not expose mutable conditions dict")
+
+    from modules.decision.source_authority import EventKey, SourceCondition
+
+    key = EventKey(
+        tenant_id=EXPECTED_TENANT_ID,
+        kind=str(portfolio["kind"]),
+        portfolio_ref=str(portfolio["portfolio_ref"]),
+        owner_ref=str(portfolio["owner_ref"]),
+        agent_ref=str(portfolio["agent_ref"]),
+        pool_ref=None if pool_ref is None else str(pool_ref),
+        event_id=str(event_id),
+        event_version=event_version,
+        agent_ref_version=None if agent_ref_version is None else str(agent_ref_version),
+    )
+    current_now = now if now is not None else datetime.now(timezone.utc)
+    source_time = (current_now - timedelta(seconds=5)).replace(microsecond=0)
+    conditions[key] = SourceCondition(
+        key=key,
+        state="withdrawn",
+        version=source_version,
+        source_time=source_time,
+    )
+    return {
+        "ok": True,
+        "event_id": str(event_id),
+        "event_version": event_version,
+        "state": "withdrawn",
+        "source_version": source_version,
+        "source_time": source_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def process_source_notice_file(authority: object, trigger_path: Path, ack_path: Path) -> bool:
+    if not trigger_path.is_file():
+        return False
+    try:
+        raw = trigger_path.read_bytes()
+    except OSError:
+        # Tolerate transient Windows sharing/rename races and retry on the next tick.
+        return False
+    try:
+        req = decode_json(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    try:
+        ack = apply_withdrawn_condition(authority, req)
+    except Exception as exc:
+        ack = {
+            "ok": False,
+            "event_id": req.get("event_id") if isinstance(req, dict) else None,
+            "error": str(exc),
+        }
+    write_json(ack_path, ack)
+    trigger_path.unlink(missing_ok=True)
+    return True
+
+
+def watch_source_notice_dir(authority: object, notice_dir: Path, stop_event: threading.Event) -> None:
+    trigger_path = notice_dir / "withdraw-request.json"
+    ack_path = notice_dir / "withdraw-ack.json"
+    while not stop_event.is_set():
+        process_source_notice_file(authority, trigger_path, ack_path)
+        stop_event.wait(0.05)
+
+
+def serve(source_notice_dir: Path | None = None) -> None:
     """Start the pinned product's synthetic workbench on 127.0.0.1:0 until stdin EOF."""
     import uvicorn
 
@@ -396,6 +580,14 @@ def serve() -> None:
     from run_windows import build_fixture as load_workbench
 
     app, _, _ = load_workbench("smoke")
+    stop_event = threading.Event()
+    if source_notice_dir is not None:
+        authority = app.state.runtime.decision_inbox.intake.source_authority
+        threading.Thread(
+            target=watch_source_notice_dir,
+            args=(authority, source_notice_dir, stop_event),
+            daemon=True,
+        ).start()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if sys.platform == "win32":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -404,6 +596,7 @@ def serve() -> None:
 
         def stop_on_eof() -> None:
             os.read(0, 1)
+            stop_event.set()
             server.should_exit = True
 
         threading.Thread(target=stop_on_eof, daemon=True).start()
@@ -413,11 +606,21 @@ def serve() -> None:
 
 
 @contextmanager
-def start_fixture(product_dir: Path, tool_script: Path, env: dict[str, str], commands: dict[str, int]):
+def start_fixture(
+    product_dir: Path,
+    tool_script: Path,
+    env: dict[str, str],
+    commands: dict[str, int],
+    *,
+    source_notice_dir: Path | None = None,
+):
     listener = product_dir / "listener.port"
     listener.unlink(missing_ok=True)
+    cmd = [sys.executable, "-s", "-B", str(tool_script), "_serve"]
+    if source_notice_dir is not None:
+        cmd.extend(["--source-notice-dir", str(source_notice_dir)])
     server = subprocess.Popen(
-        [sys.executable, "-s", "-B", str(tool_script), "_serve"],
+        cmd,
         cwd=product_dir,
         env=env,
         stdin=subprocess.PIPE,
@@ -529,29 +732,33 @@ def collect(args: argparse.Namespace) -> int:
     commands["playwright_preflight"] = preflight.returncode
     require(preflight.returncode == 0, f"playwright preflight exited {preflight.returncode}")
 
-    with start_fixture(product_dir, tool_script, env, commands) as origin:
-        payload = {
-            "origin": origin,
-            "output": str(output),
-            "productDir": str(product_dir),
-            "scope": args.scope,
-            "productSha": verified_product_sha,
-            "toolSha": verified_tool_sha,
-            "runId": args.run_id,
-            "attempt": str(args.attempt),
-            "fixtureSessionId": fixture_session_id,
-            "webhookKeyId": webhook_key_id,
-            "webhookSecretBase64": webhook_secret_b64,
-        }
-        proc = subprocess.run(
-            ["node", str(driver_script)],
-            cwd=product_dir,
-            env=env,
-            input=json.dumps(payload).encode("utf-8"),
-            timeout=900,
-        )
-        commands["decision_mjs"] = proc.returncode
-        require(proc.returncode in (0, 1), f"decision.mjs exited unexpectedly with {proc.returncode}")
+    with tempfile.TemporaryDirectory(prefix="ux5-dec-ctrl-") as ctrl_tmp:
+        ctrl_dir = Path(ctrl_tmp).resolve()
+        with start_fixture(product_dir, tool_script, env, commands, source_notice_dir=ctrl_dir) as origin:
+            payload = {
+                "origin": origin,
+                "output": str(output),
+                "productDir": str(product_dir),
+                "scope": args.scope,
+                "productSha": verified_product_sha,
+                "toolSha": verified_tool_sha,
+                "runId": args.run_id,
+                "attempt": str(args.attempt),
+                "fixtureSessionId": fixture_session_id,
+                "webhookKeyId": webhook_key_id,
+                "webhookSecretBase64": webhook_secret_b64,
+                "sourceNoticeTriggerFile": str(ctrl_dir / "withdraw-request.json"),
+                "sourceNoticeAckFile": str(ctrl_dir / "withdraw-ack.json"),
+            }
+            proc = subprocess.run(
+                ["node", str(driver_script)],
+                cwd=product_dir,
+                env=env,
+                input=json.dumps(payload).encode("utf-8"),
+                timeout=900,
+            )
+            commands["decision_mjs"] = proc.returncode
+            require(proc.returncode in (0, 1), f"decision.mjs exited unexpectedly with {proc.returncode}")
 
     decision_path = output / "decision.json"
     decision_raw = check_regular_file(decision_path, "decision.json")
@@ -571,7 +778,7 @@ def collect(args: argparse.Namespace) -> int:
     for item in decision.get("items", []):
         counts["total"] += 1
         counts[item["status"]] += 1
-        items_summary.append({
+        summary_entry: dict[str, object] = {
             "id": item["id"],
             "status": item["status"],
             "roles_used": item.get("roles_used", []),
@@ -583,7 +790,12 @@ def collect(args: argparse.Namespace) -> int:
                 for slot in ("before", "after", "failure")
                 for ref in ([item.get("screenshots", {}).get(slot)] if item.get("screenshots", {}).get(slot) else [])
             ] + [ref["file"] for ref in item.get("screenshots", {}).get("extra", [])],
-        })
+        }
+        if item.get("synthetic_source_trigger") is not None:
+            summary_entry["synthetic_source_trigger"] = item["synthetic_source_trigger"]
+        if item.get("first_failure_assertion") is not None:
+            summary_entry["first_failure_assertion"] = item["first_failure_assertion"]
+        items_summary.append(summary_entry)
 
     receipt = {
         "schema": SCHEMA,
@@ -642,6 +854,9 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else argv
     if raw_argv == ["_serve"]:
         serve()
+        return 0
+    if len(raw_argv) == 3 and raw_argv[0] == "_serve" and raw_argv[1] == "--source-notice-dir":
+        serve(Path(raw_argv[2]).resolve())
         return 0
     args = parse_args(raw_argv)
     try:

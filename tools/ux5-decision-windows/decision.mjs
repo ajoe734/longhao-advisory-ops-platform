@@ -2,7 +2,7 @@
 // Pure helpers are exported for offline node:test on Linux without Playwright.
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -36,10 +36,12 @@ export const SCOPES = {
 export const VALID_STATUSES = new Set(["passed", "failed", "not_run"]);
 export const VALID_INTERACTION_TYPES = new Set(["click", "fill", "select", "keyboard"]);
 export const VALID_DEFECT_CLASSES = new Set(["product", "operation", "environment"]);
+export const WITHDRAWAL_TRIGGER_MECHANISM = "tool_serve_source_condition";
 
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const SAFE_IMAGE_NAME = /^[A-Za-z0-9._-]+\.png$/;
+const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
@@ -80,6 +82,40 @@ export function hasOriginalVersion(originalIds) {
     if (key !== "version" && !key.endsWith("_version")) return false;
     return typeof value === "number" && Number.isInteger(value) && value >= 1;
   });
+}
+
+function validateSyntheticSourceTrigger(trigger, id, originalIds) {
+  const errors = [];
+  if (trigger == null) return errors;
+  if (typeof trigger !== "object" || Array.isArray(trigger)) {
+    return [`${id}: synthetic_source_trigger must be object or null`];
+  }
+  if (trigger.mechanism !== WITHDRAWAL_TRIGGER_MECHANISM) {
+    errors.push(`${id}: synthetic_source_trigger.mechanism must be ${WITHDRAWAL_TRIGGER_MECHANISM}`);
+  }
+  if (trigger.state !== "withdrawn") {
+    errors.push(`${id}: synthetic_source_trigger.state must be withdrawn`);
+  }
+  if (!nonEmptyString(trigger.event_id) || trigger.event_id !== originalIds?.event_id) {
+    errors.push(`${id}: synthetic_source_trigger.event_id must match original_ids.event_id`);
+  }
+  if (!Number.isInteger(trigger.event_version) || trigger.event_version < 1
+    || trigger.event_version !== originalIds?.event_version) {
+    errors.push(`${id}: synthetic_source_trigger.event_version must match original_ids.event_version`);
+  }
+  if (!Number.isInteger(trigger.source_version) || trigger.source_version < 1) {
+    errors.push(`${id}: synthetic_source_trigger.source_version must be positive integer`);
+  }
+  if (typeof trigger.source_time !== "string" || !UTC_ISO_RE.test(trigger.source_time)) {
+    errors.push(`${id}: synthetic_source_trigger.source_time must be UTC Z ISO string`);
+  }
+  if (!nonEmptyString(trigger.closure_operation)) {
+    errors.push(`${id}: synthetic_source_trigger.closure_operation missing`);
+  }
+  if (!nonEmptyString(trigger.note)) {
+    errors.push(`${id}: synthetic_source_trigger.note missing`);
+  }
+  return errors;
 }
 
 export function validateItemRecord(item, expectedIds, images) {
@@ -152,6 +188,7 @@ export function validateItemRecord(item, expectedIds, images) {
   if (!item.original_ids || typeof item.original_ids !== "object" || Array.isArray(item.original_ids)) {
     errors.push(`${id}: original_ids must be object`);
   }
+  errors.push(...validateSyntheticSourceTrigger(item.synthetic_source_trigger, id, item.original_ids));
   const shots = item.screenshots || {};
   const checkShot = (ref, slot) => {
     if (!ref || !SAFE_IMAGE_NAME.test(ref.file || "") || !HEX64.test(ref.sha256 || "")) {
@@ -181,6 +218,30 @@ export function validateItemRecord(item, expectedIds, images) {
     if (!hasOriginalId(item.original_ids)) errors.push(`${id}: passed requires event_id or case_id`);
     if (!hasOriginalVersion(item.original_ids)) errors.push(`${id}: passed requires integer original version`);
     if (!shots.before || !shots.after) errors.push(`${id}: passed requires before and after screenshots`);
+    if (id === "S05.2.source_withdrawn") {
+      if (item.synthetic_source_trigger == null) {
+        errors.push(`${id}: passed requires synthetic_source_trigger`);
+      }
+      if ((item.ui_interactions || []).some(
+        step => step && (String(step.target).includes("=decline") || String(step.target).includes("不採用並結案")),
+      )) {
+        errors.push(`${id}: manual decline cannot substitute for source withdrawal`);
+      }
+      if (!(item.assertions || []).some(
+        a => a?.source === "dom" && (String(a.actual).includes("已撤回") || String(a.actual).includes("來源已撤銷")),
+      )) {
+        errors.push(`${id}: passed requires DOM assertion for 已撤回 or 來源已撤銷`);
+      }
+      const has409Action = (item.http_responses || []).some(
+        r => r?.method === "POST" && String(r?.path).includes("/actions") && r?.status === 409,
+      );
+      const acceptedEventPosts = (item.http_responses || []).filter(
+        r => r?.method === "POST" && r?.path === EVENTS_PATH && r?.status === 202,
+      ).length;
+      if (!has409Action && acceptedEventPosts < 2) {
+        errors.push(`${id}: passed requires formal closure HTTP evidence (POST /actions 409 or >=2 POST decision-events 202)`);
+      }
+    }
   } else if (item.status === "failed") {
     if (!nonEmptyString(item.first_failure_assertion)) errors.push(`${id}: failed requires first_failure_assertion`);
     if (!VALID_DEFECT_CLASSES.has(item.defect_classification)) errors.push(`${id}: invalid defect_classification`);
@@ -249,7 +310,7 @@ function taipeiParts(hoursAhead) {
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 }
 
-function utcIso(hoursAhead) {
+export function utcIso(hoursAhead) {
   return new Date(Date.now() + hoursAhead * 3600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
@@ -494,6 +555,7 @@ function newItem(id, rolesUsed = []) {
     viewport_checks: [],
     http_responses: [],
     original_ids: {},
+    synthetic_source_trigger: null,
     screenshots: { before: null, after: null, failure: null, extra: [] },
     first_failure_assertion: null,
     defect_classification: null,
@@ -1470,6 +1532,49 @@ async function s05_2_awaiting_source(ctx, item) {
   item.status = "passed";
 }
 
+async function triggerSyntheticSourceWithdrawal(ctx, event, sourceVersion = 2) {
+  assert.ok(ctx.sourceNoticeTriggerFile && ctx.sourceNoticeAckFile, "missing _serve source notice control files");
+  try {
+    unlinkSync(ctx.sourceNoticeAckFile);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  const reqPayload = {
+    tenant_id: EXPECTED_TENANT_ID,
+    portfolio: event.portfolio,
+    event_id: event.event_id,
+    event_version: event.event_version,
+    state: "withdrawn",
+    source_version: sourceVersion,
+  };
+  writeJsonAtomic(ctx.sourceNoticeTriggerFile, reqPayload);
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    let raw = null;
+    try {
+      raw = readFileSync(ctx.sourceNoticeAckFile, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES") {
+        await delay(50);
+        continue;
+      }
+      throw err;
+    }
+    let ack;
+    try {
+      ack = JSON.parse(raw);
+    } catch {
+      await delay(50);
+      continue;
+    }
+    assert.equal(ack.ok, true, `synthetic source withdrawal rejected: ${ack.error || "unknown"}`);
+    assert.equal(ack.event_id, event.event_id, "synthetic source withdrawal ack event_id mismatch");
+    assert.equal(ack.state, "withdrawn", "synthetic source withdrawal ack state mismatch");
+    return ack;
+  }
+  throw new Error(`timed out waiting for _serve withdrawn SourceCondition ack for ${event.event_id}`);
+}
+
 // 11. S05.2.source_withdrawn (MUST remain last)
 async function s05_2_source_withdrawn(ctx, item) {
   const { event, caseId } = await freshModelEvent(ctx, item);
@@ -1495,22 +1600,165 @@ async function s05_2_source_withdrawn(ctx, item) {
     .locator("option").evaluateAll(opts => opts.map(o => o.textContent.trim()));
   assertDom(item, "screen shows 來源有效 with no withdrawal trigger", "來源有效, no 撤銷 action",
     `${sourceText} | ${JSON.stringify(optionLabels)}`,
-    sourceText.includes("來源有效") && optionLabels.includes("不採用並結案")
+    sourceText.includes("來源有效") && optionLabels.includes("接手並檢視研究")
+      && optionLabels.includes("不採用並結案")
       && !optionLabels.some(l => l.includes("撤銷")));
 
   item.screenshots.before = await captureFramed(ctx, item, "S05.2.source_withdrawn-before.png", [
     { locator: sourcePanel, label: "C6 source status panel showing 來源有效" },
-    { locator: ctx.page.locator("fieldset.decision-command"), label: "C6 action form offering only decline" },
+    { locator: ctx.page.locator("fieldset.decision-command"), label: "C6 action form before synthetic withdrawal" },
   ], { scrollTarget: sourcePanel, block: "start" });
 
-  item.status = "not_run";
-  item.not_run_reason =
-    "畫面「來源現況與對客影響」實測顯示「來源有效」，操作選單僅提供人工「不採用並結案」（declined），並非來源撤銷終態（source_withdrawn / 已撤回）。固定受測版 5c92bb0d 無正式 HTTP/webhook 入口可寫入來源撤銷通知或撤銷預置會員綁定，故無法在不直接改寫儲存狀態下於正式畫面觸發。";
-  item.missing_prerequisites = [
-    "apps/api/src/modules/decision/source_authority.py 與 synthetic.py：SyntheticSourceAuthority.conditions 在 5c92bb0d 無正式 HTTP/webhook 撤銷通知入口可觸發 DECISION_SOURCE_WITHDRAWN。",
-    "apps/api/src/modules/decision/intake.py 與 synthetic.py：M02 會員授權撤回時 lookup_binding 回傳 None（DECISION_MEMBER_BINDING_MISSING，未列於 TERMINAL_STATES），且預置 MEMBER-SYN-01 demo_binding 無正式撤銷入口可觸發 DECISION_MEMBER_BINDING_INACTIVE。",
-    "正式畫面僅能執行人工「不採用並結案」（declined），與來源撤銷（source_withdrawn）屬不同終態，依規不得混充通過。",
-  ];
+  // Inject withdrawn SourceCondition in the tool's own _serve process only.
+  const ack = await triggerSyntheticSourceWithdrawal(ctx, event, 2);
+  item.synthetic_source_trigger = {
+    mechanism: WITHDRAWAL_TRIGGER_MECHANISM,
+    state: "withdrawn",
+    event_id: event.event_id,
+    event_version: event.event_version,
+    source_version: ack.source_version,
+    source_time: ack.source_time,
+    closure_operation: "POST /api/v1/decision-cases/{id}/actions (action=take -> 409 DECISION_SOURCE_WITHDRAWN)",
+    note: "合成來源觸發：僅於工具 _serve 程序對 SyntheticSourceAuthority.conditions 寫入 withdrawn SourceCondition，再於正式畫面送出「接手並檢視研究」取得 409 DECISION_SOURCE_WITHDRAWN 觸發正式結案；未改寫案件、資料庫、權限或受測版檔案，亦未以人工「不採用並結案」代替。",
+  };
+
+  // Trigger formal closure via UI take -> 409 DECISION_SOURCE_WITHDRAWN (NEVER manual decline).
+  await ctx.page.getByRole("combobox", { name: "選擇操作" }).selectOption("take");
+  await ctx.page.getByRole("textbox", { name: "操作原因" }).fill("S05.2 來源撤銷驗證：對原案送出接手以觸發來源核驗（合成）");
+  item.ui_interactions.push(
+    { type: "select", target: "combobox:選擇操作=take" },
+    { type: "fill", target: "textbox:操作原因" },
+  );
+
+  const reloadPromise = ctx.page.waitForResponse(
+    res => new URL(res.url()).pathname === `${CASES_PATH}/${caseId}`
+      && res.request().method() === "GET"
+      && res.headers()["etag"] === '"2"',
+  );
+  reloadPromise.catch(() => null);
+  const statusAfterPromise = ctx.page.waitForResponse(
+    res => new URL(res.url()).pathname === `${CASES_PATH}/${caseId}/source-status`
+      && res.request().method() === "GET"
+      && res.status() === 200,
+  );
+  statusAfterPromise.catch(() => null);
+  const listReloadPromise = ctx.page.waitForResponse(
+    res => new URL(res.url()).pathname === CASES_PATH
+      && res.request().method() === "GET"
+      && res.status() === 200,
+  );
+  listReloadPromise.catch(() => null);
+
+  const takeResp = await recordBrowserResponse(
+    ctx.page,
+    () => ctx.page.getByRole("button", { name: "確認送出" }).click(),
+    res => new URL(res.url()).pathname === `${CASES_PATH}/${caseId}/actions` && res.request().method() === "POST",
+  );
+  item.ui_interactions.push({ type: "click", target: "button:確認送出" });
+  recordHttp(item, takeResp);
+  assertApi(item, "take after synthetic withdrawal sends actual If-Match \"1\" and returns 409 DECISION_SOURCE_WITHDRAWN",
+    'If-Match="1" -> 409/DECISION_SOURCE_WITHDRAWN',
+    `If-Match=${takeResp.if_match} -> ${takeResp.status}/${takeResp.body?.code}`,
+    takeResp.if_match === '"1"' && takeResp.status === 409 && takeResp.body?.code === "DECISION_SOURCE_WITHDRAWN");
+
+  const reloadResp = await reloadPromise;
+  recordHttp(item, {
+    method: reloadResp.request().method(),
+    path: new URL(reloadResp.url()).pathname,
+    status: reloadResp.status(),
+    if_match: reloadResp.request().headers()["if-match"] ?? null,
+    etag: reloadResp.headers()["etag"] ?? null,
+  });
+  assertApi(item, "reloaded C6 after withdrawal returns 200 ETag \"2\"", '200/"2"',
+    `${reloadResp.status()}/${reloadResp.headers()["etag"] ?? null}`,
+    reloadResp.status() === 200 && reloadResp.headers()["etag"] === '"2"');
+  item.original_ids.version = 2;
+
+  const statusAfterResp = await statusAfterPromise;
+  const statusAfterJson = await statusAfterResp.json().catch(() => null);
+  recordHttp(item, {
+    method: statusAfterResp.request().method(),
+    path: new URL(statusAfterResp.url()).pathname,
+    status: statusAfterResp.status(),
+    if_match: statusAfterResp.request().headers()["if-match"] ?? null,
+    etag: statusAfterResp.headers()["etag"] ?? null,
+  });
+  assertApi(item, "source-status after withdrawal reports withdrawn and DECISION_SOURCE_WITHDRAWN",
+    "200/withdrawn/DECISION_SOURCE_WITHDRAWN",
+    `${statusAfterResp.status()}/${statusAfterJson?.source?.state}/${statusAfterJson?.source?.reason_code}`,
+    statusAfterResp.status() === 200
+      && statusAfterJson?.source?.state === "withdrawn"
+      && statusAfterJson?.source?.reason_code === "DECISION_SOURCE_WITHDRAWN");
+
+  await listReloadPromise.catch(() => null);
+
+  const topAlert = ctx.page.locator('section.decision-detail > p[role="alert"]').first();
+  const terminalPanel = ctx.page.locator('section.decision-detail section[data-state="terminal"]');
+  const blockDetails = ctx.page.locator("details").filter({ hasText: "來源阻擋紀錄" });
+  const unavailableEl = ctx.page.locator("p.decision-unavailable");
+  await topAlert.waitFor({ state: "visible" });
+  await terminalPanel.waitFor({ state: "visible" });
+  await terminalPanel.getByText("尚未對客").waitFor({ state: "visible" });
+  await sourcePanel.getByText("來源已撤銷").waitFor({ state: "visible" });
+  await blockDetails.waitFor({ state: "visible" });
+  await unavailableEl.waitFor({ state: "visible" });
+
+  const alertText = normalizeText(await topAlert.innerText());
+  const briefMap = await readBriefMap(ctx.page);
+  const terminalHeading = normalizeText(await terminalPanel.locator("h3").innerText());
+  const terminalText = normalizeText(await terminalPanel.innerText());
+  const blockText = normalizeText(await blockDetails.innerText());
+  const sourceAfterText = normalizeText(await sourcePanel.innerText());
+  const unavailableText = normalizeText(await unavailableEl.innerText());
+  const commandFormCount = await ctx.page.locator("fieldset.decision-command").count();
+  const row = ctx.page.locator("tbody tr").filter({ hasText: event.event_id });
+  const rowText = normalizeText(await row.innerText());
+
+  assertDom(item, "top alert reports 決策來源已撤銷。", "決策來源已撤銷。", alertText,
+    alertText.includes("決策來源已撤銷。"));
+  assertDom(item, "brief shows 來源已撤銷 and 已結案，不再派工", "來源已撤銷 / 已結案，不再派工",
+    JSON.stringify(briefMap),
+    briefMap["狀態"] === "來源已撤銷" && briefMap["下一步"] === "已結案，不再派工");
+  assertDom(item, "terminal panel shows 已撤回 (not 不採用) and impact",
+    "已撤回 / 來源已撤銷 / 已簽研究 0 件、未簽研究 0 件；尚未對客 / 新事實請建立有引用的新案。",
+    `${terminalHeading} | ${terminalText}`,
+    terminalHeading === "已撤回"
+      && terminalText.includes("來源已撤銷")
+      && terminalText.includes("已簽研究 0 件、未簽研究 0 件；尚未對客")
+      && terminalText.includes("新事實請建立有引用的新案。"));
+  assertDom(item, "source block record shows DECISION_SOURCE_WITHDRAWN v2 and stop dispatch",
+    "決策來源已撤銷 / DECISION_SOURCE_WITHDRAWN / v2 / 來源已撤銷，此事件停止派工",
+    blockText,
+    blockText.includes("決策來源已撤銷")
+      && blockText.includes("DECISION_SOURCE_WITHDRAWN")
+      && blockText.includes("v2")
+      && blockText.includes("來源已撤銷，此事件停止派工"));
+  assertDom(item, "source status panel shows 來源已撤銷 and reason", "來源已撤銷 / 決策來源已撤銷",
+    sourceAfterText,
+    sourceAfterText.includes("來源已撤銷") && sourceAfterText.includes("決策來源已撤銷"));
+  assertDom(item, "closed case shows unavailable notice and hides action form",
+    "本案已結案。新事實請由來源建立新事件，不可在此重開。 / commandFormCount=0",
+    `${unavailableText} | commandFormCount=${commandFormCount}`,
+    unavailableText.includes("本案已結案。新事實請由來源建立新事件，不可在此重開。") && commandFormCount === 0);
+  assertDom(item, "queue row shows 來源已撤銷 and 已結案，不再派工", "來源已撤銷 / 已結案，不再派工",
+    rowText, rowText.includes("來源已撤銷") && rowText.includes("已結案，不再派工"));
+
+  item.screenshots.after = await captureFramed(ctx, item, "S05.2.source_withdrawn-after.png", [
+    { locator: topAlert, label: "C6 409 withdrawal alert" },
+    { locator: ctx.page.locator("dl.decision-brief"), label: "C6 brief showing 來源已撤銷" },
+    { locator: terminalPanel, label: "C6 terminal StatePanel showing 已撤回" },
+  ], { scrollTarget: ctx.page.locator("section.decision-detail h3"), block: "start" });
+  item.screenshots.extra.push(await captureFramed(ctx, item, "S05.2.source_withdrawn-block.png", [
+    { locator: blockDetails, label: "C6 open 來源阻擋紀錄" },
+  ]));
+  item.screenshots.extra.push(await captureFramed(ctx, item, "S05.2.source_withdrawn-status.png", [
+    { locator: sourcePanel, label: "C6 source status panel showing 來源已撤銷" },
+    { locator: unavailableEl, label: "C6 closed unavailable message" },
+  ], { scrollTarget: sourcePanel, block: "start" }));
+  item.screenshots.extra.push(await captureFramed(ctx, item, "S05.2.source_withdrawn-queue.png", [
+    { locator: row, label: "C6 queue row showing 來源已撤銷" },
+  ]));
+  item.status = "passed";
 }
 
 async function runBrowser(config) {
@@ -1574,6 +1822,8 @@ async function runBrowser(config) {
       identities,
       webhook,
       modelTemplate,
+      sourceNoticeTriggerFile: config.sourceNoticeTriggerFile || null,
+      sourceNoticeAckFile: config.sourceNoticeAckFile || null,
       page,
       images,
       items,
