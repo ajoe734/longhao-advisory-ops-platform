@@ -17,6 +17,38 @@
 
 UC-01-C 的案例改用可讀、雜湊相符但答案互相矛盾的原件。
 
+產品碼的修正在 `88545501`（F1、F2 及 F3、F4 的命令判斷）與 `315c0dab`（契約、畫面、資料表提案與回歸案例）。各項可單獨執行，環境變數同[驗證](#驗證)：
+
+```bash
+M01=tests/modules/customer_identity_application
+python -m pytest -q -p no:cacheprovider $M01 -k "c_n01_only_the_checked or c_n01_every_unchecked or an_accepted_version_is_final"          # F1
+python -m pytest -q -p no:cacheprovider $M01 -k "an_investigation_continues or an_investigation_ends or an_investigation_is_handed_over"  # F2
+python -m pytest -q -p no:cacheprovider $M01 -k "b_n01_a_copy_that_differs"                                                             # F3
+python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_doubt or an_accepted_version_is_final"                     # F4
+```
+
+同一組案例分別在兩版執行：
+
+| 項目 | `6cc87a1c` 的產品碼 | `ac4a5e36` |
+| --- | --- | --- |
+| F1 | 4 案失敗：公司承接沒有被擋、KYC 條件仍為 `approved` | 4 案通過 |
+| F2 | 4 案失敗：舊調查仍為 `open`，新版沒有接續 | 4 案通過 |
+| F3 | 3 案失敗：查明前仍列出 `request_legendflow_correction` | 3 案通過 |
+| F4 | 3 案失敗：2 案顯示核對後仍可另作結論；PG 案與 F1 共用，先停在 F1 的斷言 | 3 案通過 |
+| 畫面 15 案 | 7 案失敗（1、6 至 10、14），8 案通過 | 15 案通過 |
+
+失敗都出自上述行為，沒有環境或 fixture 錯誤，也沒有略過。
+
+### UX4 案例隨 F3 改變
+
+[test_ux_v4_profile.py](../../../qa/test_ux_v4_profile.py) 的 `legendflow_registration_replay_distinguishes_all_exception_states_and_returns_correction_without_overwriting_original_answers` 原本對雜湊不符的收件直接索件，預期 202。這正是 F3 退回的行為：雜湊不符可能只是同步問題，查明前不應要客戶重送。`ac4a5e36` 只改這一案：
+
+1. 直接索件必須回 409 `source_check_required`，且沒有新增更正要求、工作或通知。
+2. 經正式 HTTP 入口轉同步調查，由 `platform-admin` 確認源檔損壞。
+3. 再索件回 202，之後的原有斷言全部保留。`If-Match` 改用當時讀回的 ETag，不再寫死版本。
+
+同一檔案在修正前的 `1bb6dafa` 是 12 過 1 敗（`assert 409 == 202`），在 `ac4a5e36` 是 13 過。
+
 ## 差異表
 
 「原狀」指本卡開工時的 `origin/dev`。測試省略 `test_`，未註明者在 [test_ux5_profile_subflow_behavior.py](test_ux5_profile_subflow_behavior.py)；「畫面 n」指 [profile-review.test.mjs](../../../apps/admin/tests/profile-review.test.mjs) 的第 n 案。
@@ -77,30 +109,35 @@ UC-01-C 的案例改用可讀、雜湊相符但答案互相矛盾的原件。
 
 ## 驗證
 
-產品碼與本卡測試的版本是 `f3756deb004c5979e70810485852f07788eed4b0`。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。Hosted 結果取自 [run 51682130447](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51682130447)。
+測試版本是 `ac4a5e36b58498b29d0dcb1878c4ce29a19d1d0d`，已含 `origin/dev` 的 `d273b389`；其後只改本文件。環境為 Python 3.12.3、Node v22.23.5，合成資料，本機未啟動伺服器或瀏覽器。
 
-**這一版還不能交審：[UX4 回歸案例](../../../qa/test_ux_v4_profile.py) 有 1 案失敗。** 該案對雜湊不符的收件直接索件並預期 202，與 F3 的規則衝突。檔案不在本卡寫入範圍，已請 Supervisor 核定。擬改為先斷言 409，經調查確認源檔損壞後再斷言 202，其餘斷言保留。
+Hosted 結果取自 [run 51716002601](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51716002601)，六項檢查全部通過。`ux5-uat` 直接執行 `ac4a5e36`；契約與資料庫兩項執行 PR 合併提交 `beb409e1`，即 `ac4a5e36` 併入 `d273b389`。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
 python -m pytest -q -p no:cacheprovider tests/modules/customer_identity_application
-python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py
+python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py qa/test_ux_v4_profile.py
 node --test apps/admin/tests/profile-review.test.mjs
 ```
 
 | 範圍 | 執行位置 | 通過 | 失敗 | 略過 |
 | --- | --- | ---: | ---: | ---: |
-| M01 模組全套，含 PostgreSQL | 本機 | 261 | 0 | 0 |
-| `qa` 全套 | hosted | 306 | 1 | 0 |
-| `qa/test_ux_v4_profile.py`，套用擬改內容的匯出副本 | 本機 | 13 | 0 | 0 |
-| Node：M01 與 `apps/admin/tests` 的 DOM 案例 | 本機 | 238 | 0 | 1 |
+| M01 模組全套，含 PostgreSQL | 本機、hosted | 261 | 0 | 0 |
+| `qa/test_ux_v4_profile.py` | 本機 | 13 | 0 | 0 |
+| `qa/test_ux_v5_profile.py` | 本機 | 4 | 0 | 0 |
+| `profile-review.test.mjs` | 本機 | 15 | 0 | 0 |
+| `qa` 全套 | hosted | 307 | 0 | 0 |
+| 全部模組套件 | hosted | 5493 | 0 | 0 |
+| `tests/e2e/ux4_uat` | hosted | 42 | 0 | 0 |
 | `tests/e2e/ux5_uat` | hosted | 1182 | 0 | 0 |
-| `tests/e2e/ux4_uat` | hosted、本機 | 42 | 0 | 0 |
-| service_cases | 本機 | 325 | 0 | 0 |
+| Node 與 DOM 全套 | hosted | 3433 | 0 | 0 |
+| M01 儲存案例，PostgreSQL 16 | hosted | 27 | 0 | 0 |
+| 全部模組儲存案例，PostgreSQL 16 | hosted | 1491 | 0 | 0 |
+| `tests/diagnostics` | 本機 | 122 | 0 | 0 |
 
-- **尚無同版結果**：其餘模組套件與 `tests/diagnostics`。Hosted 在 `qa` 失敗後略過模組套件，須待新版 CI 執行。前一候選的結果不代表本版。
-- `ux5_uat` 在本機有 1 案失敗，因該案另開的程序使用系統 `python3`，沒有安裝 pytest；同版 hosted 全數通過。
-- `npm run build`、契約、產生器一致性、文件、SQL 與公開倉庫檢查都通過。
+- **預期失敗不計入通過**：全部模組套件另有 193 案預期失敗，都屬於其他模組，M01 沒有。
+- **`tests/diagnostics` 分兩處執行**：115 案在匯出副本通過；另 7 案需要 git 倉庫，在副本無法執行，改在同版工作樹通過。CI 不執行這個目錄。
+- 契約、文件、SQL、公開倉庫檢查與 `npm run build` 都在同一次 hosted run 通過。
 
 ## 採用的假設
 
