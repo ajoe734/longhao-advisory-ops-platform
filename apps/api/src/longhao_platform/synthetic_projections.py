@@ -252,7 +252,9 @@ def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[di
 def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     """M02 holds one state per application, so a denial stands until that same service is assessed again.
 
-    Without a denial, a service nobody has assessed leaves the application ``pending``, never ``not_suitable``.
+    A combined denial of other services never lifts it, even if the rule found this service suitable. Without a
+    denial, a service nobody has assessed leaves the application ``pending``, never ``not_suitable``. An
+    assessment that decides none of the services sold here changes nothing, even if theirs are due again.
     """
     payload = envelope["payload"]
     gates = world.service("M02", "gates")
@@ -264,11 +266,12 @@ def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) ->
     application = _m01_application(world, payload["application_id"])
     if application is not None and application.service_selections:
         decided, unassessed = _suitability_by_service(world, application)
-        if not decided:
+        if all(row.id != assessment_id for row in decided.values()):
             return
-        current = max(decided.values(), key=lambda row: (row.status == "not_suitable", row.version))
-        assessment_id, state = current.id, current.status
-        if unassessed and state != "not_suitable":
+        denials = [row for row in decided.values() if row.status == "not_suitable"]
+        if denials:
+            assessment_id, state = max(denials, key=lambda row: row.version).id, "not_suitable"
+        elif unassessed:
             state = "pending"
     gates.set_suitability(world.tenant_id, payload["application_id"], SuitabilityStatus(
         assessment_id=assessment_id,

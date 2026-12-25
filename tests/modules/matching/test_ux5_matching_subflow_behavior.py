@@ -124,6 +124,24 @@ class Desk:
         self.assessment = saved.data["id"]
         self.world.tick()
 
+    def refresh_kyc(self, *, delivered=True):
+        """A scheduled KYC refresh. The worker approves the same submission again; the last assessment falls due."""
+        customer = self.read(f"/api/v1/customers/{self.customer}", "cms-operator")
+        response = self.send(f"/api/v1/customers/{self.customer}/due-diligence-refreshes", {
+            "trigger": "scheduled", "reason_code": "periodic_refresh", "form_version": "m03-kyc-form-v1",
+            "due_at": iso(self.now + timedelta(days=30))}, version=customer["version"], actor="kyc-reviewer")
+        assert response.status_code == 201, response.text
+        assert self.read(f"/api/v1/suitability-assessments/{self.assessment}")["state"] == "reassessment_due"
+        if not delivered:
+            return
+        self.world.tick()
+        assert self.world.service("M02", "service").kyc.current(
+            self.world.tenant_id, self.active["application_id"]).decision == "approved"
+
+    def suitability(self):
+        """What M02 reads for the whole application."""
+        return self.world.service("M02", "service").suitability.current(self.world.tenant_id, self.active["application_id"])
+
     def facts(self, *, risks=("low", "moderate"), markets=("US",)):
         """The synthetic Profile source states the risk and market limits for the current assessment."""
         row = self.read(f"/api/v1/suitability-assessments/{self.assessment}")
@@ -987,6 +1005,44 @@ def test_c_n01_a_denial_for_another_service_leaves_the_running_one_active(desk):
     desk.recheck()
     assert desk.services() == running
     assert desk.case()["customer_profile"]["denied_services"] == [HIGH_RISK]
+
+
+@pytest.mark.parametrize("services, decision, risk", [
+    ([HIGH_RISK], "not_suitable", "low"),
+    ([RESEARCH, HIGH_RISK], "not_suitable", "low"),
+    ([HIGH_RISK], "suitable", "medium"),
+])
+def test_c_n01_assessing_an_upgrade_after_a_kyc_refresh_leaves_the_running_service_active(desk, services, decision, risk):
+    """The refresh makes the running service due for reassessment. Only its own assessment may change it."""
+    running, gate = {(desk.active["contract_id"], RESEARCH): "active"}, desk.suitability()
+    assert gate.state == "suitable"
+    desk.refresh_kyc()
+    desk.recheck()
+    assert (desk.services(), desk.suitability()) == (running, gate)
+    desk.assess(services, decision, risk)
+    desk.world.tick()
+    desk.recheck()
+    assert (desk.services(), desk.suitability()) == (running, gate)
+    # Its own assessment still does.
+    desk.assess([RESEARCH])
+    desk.world.tick()
+    desk.recheck()
+    assert desk.services() == running
+    assert (desk.suitability().state, desk.suitability().assessment_id) == ("suitable", desk.assessment)
+    desk.deny(RESEARCH)
+    assert (desk.suitability().state, set(desk.services().values())) == ("not_suitable", {"suspended"})
+
+
+def test_c_n01_a_kyc_refresh_before_the_assessment_is_delivered_leaves_the_running_service_active(desk, monkeypatch):
+    with monkeypatch.context() as held:
+        held.setattr(desk.world, "relay", lambda **_: 0)
+        desk.assess([RESEARCH])
+        desk.refresh_kyc(delivered=False)
+        assert desk.suitability().assessment_id != desk.assessment
+    desk.world.tick()
+    desk.recheck()
+    assert (desk.suitability().state, desk.suitability().assessment_id) == ("suitable", desk.assessment)
+    assert set(desk.services().values()) == {"active"}
 
 
 @pytest.mark.parametrize("services", [[RESEARCH], [RESEARCH, HIGH_RISK]])

@@ -150,8 +150,7 @@ class AcceptanceDesk(ServiceDesk):
         return saved
 
     def gate(self):
-        """What M02 reads for the whole application."""
-        return self.world.service("M02", "service").suitability.current(self.world.tenant_id, self.active["application_id"]).state
+        return self.suitability().state
 
     def records(self):
         def of(module, *names):
@@ -242,6 +241,35 @@ def test_a_joint_assessment_that_denies_one_service_has_assessed_the_other(onboa
     accept_after(onboarding, monkeypatch, steps, assessed=["another_service"])
 
 
+def test_a_joint_denial_of_one_service_never_lifts_an_earlier_denial_of_the_other(onboarding, monkeypatch):
+    """The rule finds RESEARCH_ACCESS suitable, but only an assessment that is not a denial lifts the authorizer's."""
+    def steps(desk):
+        desk.deny(*BOTH)
+        for services, decision, risk in ((BOTH, "not_suitable", "low"), ([HIGH_RISK], "suitable", "medium")):
+            desk.assess(services, decision, risk)
+            desk.refuse()
+            assert desk.gate() == "not_suitable"
+        desk.assess([RESEARCH])
+        assert desk.gate() == "suitable"
+
+    accept_after(onboarding, monkeypatch, steps)
+
+
+@product_gap("N1", "KYC 更新後，仍有服務未重評也能承接")
+@pytest.mark.parametrize("reassessed", [[], [RESEARCH]])
+def test_n1_company_acceptance_refuses_while_a_service_is_due_for_reassessment(onboarding, monkeypatch, reassessed):
+    def steps(desk):
+        desk.refresh_kyc()
+        if reassessed:
+            desk.assess(reassessed)
+        before, response = desk.records(), desk.accept()
+        required(response.status == 422, (response.status, response.body.get("state")))
+        assert response.body["code"] == "gate_not_satisfied" and desk.records() == before
+        desk.assess([code for code in BOTH if code not in reassessed])
+
+    accept_after(onboarding, monkeypatch, steps)
+
+
 @product_gap("U1", "承接被拒時沒有指出缺評估的服務，須改 M02")
 def test_u1_the_refusal_names_the_service_that_was_never_assessed(onboarding, monkeypatch):
     def steps(desk):
@@ -250,6 +278,14 @@ def test_u1_the_refusal_names_the_service_that_was_never_assessed(onboarding, mo
         desk.assess([HIGH_RISK])
 
     accept_after(onboarding, monkeypatch, steps, assessed=[RESEARCH])
+
+
+@pytest.mark.parametrize("services", [["another_service"], [RESEARCH]])
+def test_a_contract_in_force_stays_active_when_only_part_of_it_is_reassessed_after_a_kyc_refresh(desk, services):
+    running = desk.states()
+    desk.refresh_kyc()
+    desk.reassess(services)
+    assert desk.states() == running == {RESEARCH: "active", HIGH_RISK: "active"}
 
 
 @product_gap("Q1", "同一契約只否決一項服務，另一項也被停")
