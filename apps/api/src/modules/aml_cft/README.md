@@ -10,6 +10,7 @@
 - 名單 provider 失聯／結果未知保持 `pending`/`manual_required`，絕不等同 `clear`；`start_aml_screening` 只建立 `pending` screening 並排入 dispatch job，真正對外呼叫在 worker（`workers/tasks/aml_cft`）內完成，不在 DB 交易中等待網路。
 - `aml.business_clearance` 依資料字典標記為 append-only：案件核決、需人工判斷的命中、EDD 要求，以及會改變關係狀態的檢核結果，都建立新版本列，舊版本保留供追溯；`get_business_clearance` 只回最新版本，並在讀取時把已過期的 `approved` 投影為 `expired`（不回寫 storage）。
 - 檢核結果不一定建立新 clearance。最新一筆為 `denied` 時，`clear`、`error` 與供應商逾時（worker `_mark_manual_required`）只保存檢核本身與稽核，不新增 clearance，也不發 `business_clearance.changed`；`error` 與逾時仍標記 `manual_required`，逾時的 dispatch job 仍為 `dead_letter`。只有新的主管核決能解除 `denied`；`possible_match` 等命中照舊開複核案並轉為 `pending`。最新為 `approved` 或沒有紀錄時，`error` 與逾時建立 `pending`。較舊檢核晚到的 `clear` 若已有較新的失敗檢核，也不會核准。
+- `application.information_requested` 以每次補證為獨立聚合（`information_request`），不使用 `business_clearance` 的序號。M01、M02 才能在漏收核決事件時發現缺號。目前沒有 consumer。
 - 受限內稽存取採獨立 grant（`grant_case_read`，尚未公開路由，見下）：`internal_auditor` 角色沒有案件瀏覽權，只能用授權人核發、限定案件、有效期內的 grant 讀取單一案件；每次讀取皆落 audit。
 
 ## 本模組對 OpenAPI／資料字典落差的實作決定

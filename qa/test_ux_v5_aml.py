@@ -12,6 +12,7 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator, FormatChecker
 import pytest
 
+from longhao_platform.event_ordering import requires_contiguous_sequence
 from longhao_platform.synthetic_seed import iso, onboard_customer
 from modules.aml_cft.domain import ActorContext, utc_now
 from qa.test_ux_v4_aml import (  # noqa: F401
@@ -179,7 +180,9 @@ def test_s17_2_request_restrict_and_leave_other_services_alone(scenario, respons
     requested = act(s, case_id, "request_edd", requested_items=["payer_relationship", "source_of_funds"], due_at=due)
     assert requested.body["state"] == "under_review" and requested.body["next_review_due_at"][:19] == due[:19]
     event, = [row for row in s.world.events if row["event_type"] == "application.information_requested"]
+    assert (event["aggregate_type"], event["aggregate_id"]) == ("information_request", event["payload"]["information_request_id"])
     assert event["payload"] == {
+        "information_request_id": read_case(s, case_id).body["actions"][-1]["id"],
         "clearance_id": clearances(s, entry["application_id"])[-1].id, "application_id": entry["application_id"],
         "requested_items": ["payer_relationship", "source_of_funds"], "due_at": requested.body["next_review_due_at"],
     }
@@ -213,6 +216,28 @@ def test_s17_2_request_restrict_and_leave_other_services_alone(scenario, respons
         assert not [text for text in ("payment_refund", *CONDITIONS, "source_of_funds") if text in str(body)]
     assert check_status(s, "sales", other["application_id"]) == "approved"
     assert not s.world.failures
+
+
+def test_s17_2_requests_never_take_a_number_from_the_clearance_stream(scenario):
+    s, config = scenario
+    entry, original_id = restricted_case(s, config)
+    act(s, original_id, "request_edd", requested_items=["source_of_funds"])
+    decide(s, original_id, "deny")
+    review_id = act(s, original_id, "open_related_review").body["id"]
+    # Under a standing denial both requests point at the same clearance.
+    for item in ("payer_relationship", "source_of_funds"):
+        act(s, review_id, "request_information", requested_items=[item])
+
+    rows = [row for row in s.world.events if row["producer"] == "M04"]
+    requests = [row for row in rows if row["event_type"] == "application.information_requested"]
+    assert len({row["aggregate_id"] for row in requests}) == 3
+    assert [(row["aggregate_version"], row["sequence_no"]) for row in requests] == [(1, 1)] * 3
+    assert requests[1]["payload"]["clearance_id"] == requests[2]["payload"]["clearance_id"]
+    # M01 and M02 can only notice a lost decision while they receive every event of this stream.
+    assert all(requires_contiguous_sequence(consumer, "M04", "business_clearance") for consumer in ("M01", "M02"))
+    assert {row["event_type"] for row in rows if row["aggregate_type"] == "business_clearance"} == {"business_clearance.changed"}
+    decide(s, review_id, "approve")
+    assert check_status(s, "sales", entry["application_id"]) == "approved" and not s.world.failures
 
 
 def test_s17_2_customer_supplement_reaches_the_case_without_being_adopted(scenario, response_validator):

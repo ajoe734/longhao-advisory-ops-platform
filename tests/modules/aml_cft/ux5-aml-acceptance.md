@@ -36,7 +36,7 @@
 | 步驟／例外 | 原況 | 本卡處理 | 證據 |
 | --- | --- | --- | --- |
 | 1 原付款進受限案 | 已符合 | 無 | S `b_n01` |
-| 2 列必要問題與對客中性補證 | 缺（G7） | 可指定項目與期限，產生只含項目代碼與期限的 `application.information_requested`，畫面預覽中性文案 | Q `s17_2_request_restrict…`；W 3 |
+| 2 列必要問題與對客中性補證 | 缺（G7） | 可指定項目與期限，產生只含項目代碼與期限的 `application.information_requested`，畫面預覽中性文案。每次補證是獨立聚合，不佔用中性狀態的序號 | Q `s17_2_request_restrict…`、`s17_2_requests_never…`；W 3 |
 | 3 核對補件，建議限制或維持 | 需修改 | 顯示客戶最新補件，承辦引用後才列為本案證據。建議可帶限制範圍 | Q `s17_2_customer_supplement…`；W 3 |
 | 4 主管核決 | 缺範圍與解除條件（G5） | 核定限制時畫面要求範圍與解除條件，API 為相容舊呼叫仍可省略。範圍為受限案內的紀錄，中性狀態仍以整筆申請為單位 | Q `s17_2_request_restrict…`；W 4 |
 | E01 未補證或矛盾 | 需修改 | 缺口、期限與逾期逐項顯示，可用「無法完成審查」呈核 | S `b_e01`；W 3、4 |
@@ -93,3 +93,22 @@
 | 客戶網站收件（B 步驟 2） | 事件已發出，註冊表的 consumer 為空，客戶還看不到 | 申請端與 LegendFlow 接收並顯示 | 整合端 |
 | 名單更新自動重檢（A 觸發） | 名單改版不會自動建立檢核。到期只依承辦登錄的日期 | 核定週期與名單改版通知來源 | BIZ-AML-01 |
 
+## 交審前修正與驗證
+
+| 觸發情境 | 修改位置 | `18f57ad1` 的結果 | 修正後 |
+| --- | --- | --- | --- |
+| 補證事件與中性狀態共用 `business_clearance` 聚合。M01、M02 沒有訂閱補證事件，因此不再檢查序號連續，漏收一筆核決也不會發現 | `api/build_contracts.py` 將事件聚合改為 `information_request`，事件本文加 `information_request_id`。`service.py` 的 `add_aml_case_action` 與 `_emit` 以該次補證為聚合。事件尚未合併，版本維持 1.0.0 | `qa/test_event_ordering.py` 的 M02 案例與新回歸各失敗一例 | 兩檔 36 例通過 |
+
+重跑命令（在 repo 根目錄，已安裝 `requirements-dev.txt` 與 `apps/api`）：
+
+```bash
+export PYTHONPATH=.:apps/api/src
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+python3 -m pytest -q qa/test_ux_v5_aml.py qa/test_ux_v4_aml.py qa/test_event_ordering.py
+python3 -m pytest -q tests/modules/aml_cft
+npm run build --prefix apps/admin
+node --test apps/admin/tests/aml-workspace.test.mjs
+```
+
+P 需要 PostgreSQL 16，C 需要 Chrome。開發 VM 沒有這兩項，會列為略過，由 hosted CI 執行。候選 SHA、各 job 結果與連結記在 [PR #583](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/583)。

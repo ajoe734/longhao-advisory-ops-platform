@@ -244,7 +244,7 @@
     "schema_version": "1.0.0",
     "producer": "M04",
     "consumers": [],
-    "aggregate_type": "business_clearance",
+    "aggregate_type": "information_request",
     "classification": "customer_confidential",
     "purpose": "對客中性補證要求，只含項目代碼與期限。申請端與 LegendFlow 尚未接線，因此沒有 consumer。",
     "schema": "schemas/application.information_requested.v1.schema.json",

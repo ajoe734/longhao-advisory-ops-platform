@@ -536,9 +536,10 @@ class AmlCftService:
                     )
                     events.append(("business_clearance.changed", clearance.id, clearance.version, self._clearance_event_payload(clearance)))
                 if requested_items:
-                    # Neutral codes only: never the case, the match or the reason.
-                    events.append(("application.information_requested", clearance.id, clearance.version, {
-                        "clearance_id": clearance.id, "application_id": case.application_id,
+                    # Neutral codes only: never the case, the match or the reason. Each request is its
+                    # own aggregate, so gate consumers still see every clearance sequence number.
+                    events.append(("application.information_requested", action.id, action.version, {
+                        "information_request_id": action.id, "clearance_id": clearance.id, "application_id": case.application_id,
                         "requested_items": requested_items, "due_at": wire_time(case.next_review_due_at),
                     }))
             case.version += 1
@@ -1276,7 +1277,9 @@ class AmlCftService:
         state: StoreState, *, event_type: str, tenant_id: str, aggregate_id: str, aggregate_version: int,
         correlation_id: str, idempotency_key: str, payload: dict[str, Any], now: datetime,
     ) -> None:
-        aggregate_type = "aml_case" if event_type == "aml.case_changed" else "business_clearance"
+        aggregate_type = {
+            "aml.case_changed": "aml_case", "application.information_requested": "information_request",
+        }.get(event_type, "business_clearance")
         classification = "aml_restricted" if event_type == "aml.case_changed" else "customer_confidential"
         sequence = 1 + max(
             (event.sequence_no for (tenant, _), event in state.outbox.items() if tenant == tenant_id and event.aggregate_type == aggregate_type and event.aggregate_id == aggregate_id),
