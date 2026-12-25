@@ -47,6 +47,8 @@
 
 **從未評估與已否決分開。** 申辦層級狀態分別為 `pending` 與 `not_suitable`，依讀碼（`subscriptions/service.py` 的 `_check`、`ProgressPanel.tsx`），S04.1 的適合度欄分別顯示「待處理」與「未通過」。每次拒絕前後都比對契約、契約服務、權益、承接決定、發票、付款與退款紀錄，沒有改變。只評估一項的案例在拒絕前已有一筆確認付款。
 
+**S04.2 目前仍可能顯示適合。** 現行公司承接畫面讀 M01 的 `suitability_status`，它只反映最近一次評估。只評估一項為適合時，畫面顯示 `suitable`，送出後才被 422 拒絕（`probe_m01_status.log`）。UX5-SUBSCRIPTION `bb5b18da` 的 `get_company_acceptance_review` 改讀 M02，合併後會一致，須在第二段重跑確認。M01 欄位與該畫面不在本次修改內。
+
 在 `88af9402`（已接入 `origin/dev@a52606bf`）實跑。Python 命令都設 `PYTHONPATH=.:apps/api/src`，各目錄分開執行。紀錄都在 `.orchestrator/evidence/ux5-match-stage1-unassessed/`，本分支為 `branch-regression.log`，隔離副本為 `patched-copy.log`：
 
 | 對象 | 本分支 | 隔離副本加第二段修補檔 |
