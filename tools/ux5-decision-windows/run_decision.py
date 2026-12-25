@@ -148,10 +148,14 @@ def _validate_screenshot_ref(
         require(actual == digest, f"screenshot digest mismatch on disk for {name}: expected {digest}, got {actual}")
 
 
-def _validate_viewport_check(check: object, label: str) -> None:
+def _validate_viewport_check(check: object, label: str, images: dict[str, str]) -> None:
     require(isinstance(check, dict), f"{label}: viewport check must be object")
     require(_is_non_empty_str(check.get("label")), f"{label}: viewport check missing label")
     require(check.get("in_viewport") is True, f"{label}: element not in viewport ({check.get('label')})")
+    if "screenshot" in check:
+        shot = check.get("screenshot")
+        require(isinstance(shot, str) and SAFE_IMAGE_NAME.fullmatch(shot) and shot in images,
+                f"{label}: screenshot ref invalid or missing from images: {shot}")
     vp = check.get("viewport")
     require(vp == VIEWPORT, f"{label}: viewport check must be 1440x900, got {vp}")
     box = check.get("box")
@@ -205,7 +209,7 @@ def validate_item_record(
     viewport_checks = item.get("viewport_checks")
     require(isinstance(viewport_checks, list), f"{item_id}: viewport_checks must be list")
     for idx, vc in enumerate(viewport_checks):
-        _validate_viewport_check(vc, f"{item_id}:viewport_checks[{idx}]")
+        _validate_viewport_check(vc, f"{item_id}:viewport_checks[{idx}]", images)
 
     http_responses = item.get("http_responses")
     require(isinstance(http_responses, list), f"{item_id}: http_responses must be list")

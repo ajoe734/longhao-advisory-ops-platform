@@ -239,6 +239,12 @@ test("rejects API-only passed, missing role/id/version/http_responses, and off-v
     items[0].viewport_checks[0].box.height = 100;
   });
   assert.ok(validateEvidenceBundle(offVp, "s05-1-reviewable").some(e => e.includes("outside 1440x900")));
+
+  const badVpShot = makeBundle("s05-1-reviewable", items => {
+    items[0].viewport_checks[0].screenshot = "nonexistent.png";
+  });
+  assert.ok(validateEvidenceBundle(badVpShot, "s05-1-reviewable").some(e => e.includes("screenshot invalid or missing")));
+  assert.equal(SCOPES.full.at(-1), "S05.2.source_withdrawn");
 });
 
 test("enforces not_run reason/prerequisites and failed item behavior", () => {
