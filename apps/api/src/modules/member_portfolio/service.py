@@ -121,13 +121,32 @@ class MemberPortfolioService:
             raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         return service, version, state
 
+    def _status(self, service: MemberService, state: Mapping[str, Any], profile_version: int | None) -> str:
+        """The only judgement of whether the source may be used. `source_stale` means that
+        nothing but the source's own validity has lapsed; the consent still covers it."""
+        authorization = self._authorization(state)
+        portfolio = state["portfolio"]
+        if not self._service_effective(service):
+            return "service_inactive"
+        if (
+            authorization is None or ANALYSIS not in authorization["scopes"]
+            or authorization["profile_version"] != profile_version
+            or authorization["policy_version"] != POLICY_VERSION
+        ):
+            return "authorization_required"
+        if (
+            portfolio is None or portfolio["authorization_id"] != authorization["analysis_grant_id"]
+            or portfolio["profile_version"] != profile_version
+        ):
+            return "source_required"
+        if parse_time(portfolio["source_valid_until"]) <= datetime.now(timezone.utc):
+            return "source_stale"
+        return "active"
+
     def _binding(
         self, tenant_id: UUID, service: MemberService, state: Mapping[str, Any],
         *, profile_version: int | None = _NO_PROFILE_VERSION,
     ) -> MemberPortfolioBinding | None:
-        now = datetime.now(timezone.utc)
-        authorization = self._authorization(state)
-        portfolio = state["portfolio"]
         # `eligibility.profile_version` is a real, lockable M01 read. Most
         # callers want it fetched here, at this call's own point in time.
         # `_execution_context`'s staleness recheck instead fetches it itself
@@ -137,17 +156,15 @@ class MemberPortfolioService:
             self.eligibility.profile_version(tenant_id, service.customer_id)
             if profile_version is _NO_PROFILE_VERSION else profile_version
         )
-        if (
-            service.entitlement_id is None or service.entitlement_version is None
-            or service.valid_until is None or service.valid_until <= now
-            or authorization is None or ANALYSIS not in authorization["scopes"]
-            or portfolio is None or portfolio["authorization_id"] != authorization["analysis_grant_id"]
-            or authorization["policy_version"] != POLICY_VERSION
-            or portfolio["profile_version"] != authorization["profile_version"]
-            or portfolio["profile_version"] != live_profile_version
-            or parse_time(portfolio["source_valid_until"]) <= now
-        ):
+        if self._status(service, state, live_profile_version) != "active":
             return None
+        return self._active_binding(tenant_id, service, state)
+
+    def _active_binding(
+        self, tenant_id: UUID, service: MemberService, state: Mapping[str, Any],
+    ) -> MemberPortfolioBinding:
+        authorization = self._authorization(state)
+        portfolio = state["portfolio"]
         return MemberPortfolioBinding(
             tenant_id, portfolio_ref(tenant_id, service.contract_id), service.contract_id,
             UUID(authorization["member_id"]), service.customer_id, portfolio["agent_ref"],
@@ -211,20 +228,8 @@ class MemberPortfolioService:
         }
 
     def _summary(self, tenant_id: UUID, service: MemberService, version: int, state: Mapping[str, Any]) -> dict:
-        authorization = self._authorization(state)
         portfolio = state["portfolio"]
-        if service.entitlement_id is None:
-            status = "service_inactive"
-        elif (
-            authorization is None or ANALYSIS not in authorization["scopes"]
-            or authorization["profile_version"] != self.eligibility.profile_version(tenant_id, service.customer_id)
-            or authorization["policy_version"] != POLICY_VERSION
-        ):
-            status = "authorization_required"
-        elif portfolio is None or portfolio["authorization_id"] != authorization["analysis_grant_id"]:
-            status = "source_required"
-        else:
-            status = "active" if self._binding(tenant_id, service, state) else "source_stale"
+        status = self._status(service, state, self.eligibility.profile_version(tenant_id, service.customer_id))
         return {
             "contract_id": str(service.contract_id), "customer_id": str(service.customer_id),
             "member_portfolio_ref": str(portfolio_ref(tenant_id, service.contract_id)) if portfolio else None,
@@ -236,7 +241,9 @@ class MemberPortfolioService:
         summary = self._summary(principal.tenant_id, service, version, state)
         authorization = self._authorization(state)
         member = self._member(principal)
-        binding = self._binding(principal.tenant_id, service, state)
+        binding = self._active_binding(principal.tenant_id, service, state) if summary["status"] == "active" else None
+        # Staff also see which source expired and when. Every use of it still requires `binding`.
+        source_shown = member or summary["status"] in {"source_stale", "active"}
         allowed_actions = []
         if member and (service.entitlement_id is not None or authorization is not None):
             allowed_actions.append(SET_AUTHORIZATION)
@@ -254,8 +261,8 @@ class MemberPortfolioService:
             "policy_text": POLICY_TEXT,
             "authorization": authorization,
             "authorization_history": state["authorizations"] if member else [],
-            "portfolio": state["portfolio"] if binding or member else None,
-            "source_history": state["source_history"] if binding or member else [],
+            "portfolio": state["portfolio"] if source_shown else None,
+            "source_history": state["source_history"] if source_shown else [],
             "entitlement_id": str(service.entitlement_id) if service.entitlement_id else None,
             "entitlement_valid_until": wire_time(service.valid_until) if service.valid_until else None,
             "decisions": decisions,

@@ -1692,3 +1692,556 @@ class ActiveWorkerDetectionTests(unittest.TestCase):
         agents, task_agents = dispatch_runtime.active_worker_indexes(state, active_statuses)
         self.assertEqual(agents, {"gemini2"})
         self.assertEqual(task_agents, {("T1", "gemini2"), ("T2", "gemini2")})
+
+
+class CardPriorityDispatchTests(EvidenceOutputIsolation, unittest.TestCase):
+    def _write_temp_board(
+        self,
+        tmp: Path,
+        tasks: list[dict[str, object]],
+        *,
+        agents: dict[str, dict[str, object]] | None = None,
+        ready_dispatcher: dict[str, object] | None = None,
+        helper_claim: dict[str, object] | None = None,
+    ) -> tuple[dict[str, object], Path]:
+        status_path = tmp / "ai-status.json"
+        queue_path = tmp / "event-queue.jsonl"
+        activity_path = tmp / "ai-activity-log.jsonl"
+        briefs_dir = tmp / "task-briefs"
+        status_path.write_text(
+            json.dumps({"tasks": tasks}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        configured_agents = agents or {
+            "codex": {
+                "id": "codex",
+                "name": "Codex",
+                "display_name": "Codex",
+                "provider": "codex",
+                "adapter": "codex",
+            }
+        }
+        providers = {
+            str(agent.get("provider") or agent_id): {"delivery_mode": str(agent.get("adapter") or "codex")}
+            for agent_id, agent in configured_agents.items()
+        }
+        dispatcher_cfg: dict[str, object] = {
+            "max_tasks_per_agent": 1,
+            "max_dispatches_per_tick": 4,
+        }
+        if ready_dispatcher:
+            dispatcher_cfg.update(ready_dispatcher)
+        config: dict[str, object] = {
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "status_field": "status",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+                "handoffs_path": "handoffs",
+            },
+            "paths": {
+                "status_file": str(status_path),
+                "event_queue": str(queue_path),
+                "activity_log": str(activity_path),
+                "task_briefs_dir": str(briefs_dir),
+            },
+            "ready_dispatcher": dispatcher_cfg,
+            "agents": configured_agents,
+            "providers": providers,
+        }
+        if helper_claim is not None:
+            dispatcher_cfg["helper_claim"] = helper_claim
+        return config, queue_path
+
+    def _read_queue_events(self, queue_path: Path) -> list[dict[str, object]]:
+        if not queue_path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in queue_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_dispatch_ready_tasks_prefers_p1_todo_over_earlier_unmarked_todo(self) -> None:
+        tasks = [
+            {
+                "id": "TASK-UNMARKED",
+                "title": "Earlier unmarked todo",
+                "status": "todo",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "depends_on": [],
+            },
+            {
+                "id": "TASK-P1",
+                "title": "Later P1 todo",
+                "status": "todo",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "depends_on": [],
+                "priority": "P1",
+            },
+        ]
+        state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+            changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            events = self._read_queue_events(queue_path)
+
+        self.assertTrue(changed)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["task_id"], "TASK-P1")
+        self.assertEqual(events[0]["reason"], "owned_ready_dispatch")
+
+    def test_dispatch_category_outranks_card_priority(self) -> None:
+        scenarios = [
+            (
+                "review_beats_in_progress_and_ready",
+                [
+                    {"id": "READY-P0", "title": "P0 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P0"},
+                    {"id": "WIP-P0", "title": "P0 wip", "status": "in_progress", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P0"},
+                    {"id": "REV-P3", "title": "P3 review", "status": "review", "owner": "Claude", "reviewer": "Codex", "depends_on": [], "priority": "P3"},
+                ],
+                "REV-P3",
+                "review_ready_dispatch",
+            ),
+            (
+                "acceptance_beats_in_progress_and_ready",
+                [
+                    {"id": "READY-P0", "title": "P0 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P0"},
+                    {"id": "WIP-P1", "title": "P1 wip", "status": "in_progress", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+                    {"id": "ACC-P3", "title": "P3 acceptance", "status": "acceptance", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P3", "mutates_canonical": False},
+                ],
+                "ACC-P3",
+                "acceptance_ready_dispatch",
+            ),
+            (
+                "in_progress_beats_ready",
+                [
+                    {"id": "READY-P0", "title": "P0 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P0"},
+                    {"id": "READY-P1", "title": "P1 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+                    {"id": "WIP-P3", "title": "P3 wip", "status": "in_progress", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P3"},
+                ],
+                "WIP-P3",
+                "owned_in_progress_dispatch",
+            ),
+            (
+                "in_progress_unmarked_beats_ready_p0",
+                [
+                    {"id": "READY-P0", "title": "P0 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P0"},
+                    {"id": "WIP-UNMARKED", "title": "Unmarked wip", "status": "in_progress", "owner": "Codex", "reviewer": "Claude", "depends_on": []},
+                ],
+                "WIP-UNMARKED",
+                "owned_in_progress_dispatch",
+            ),
+        ]
+
+        for name, tasks, expected_task_id, expected_reason in scenarios:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+                config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+                changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+                events = self._read_queue_events(queue_path)
+
+                self.assertTrue(changed)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["task_id"], expected_task_id)
+                self.assertEqual(events[0]["reason"], expected_reason)
+
+    def test_same_category_and_same_priority_keeps_board_order(self) -> None:
+        scenarios = [
+            (
+                "todo_same_p1_keeps_board_order",
+                [
+                    {"id": "TODO-P1-FIRST", "title": "First P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+                    {"id": "TODO-P1-SECOND", "title": "Second P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+                ],
+                "TODO-P1-FIRST",
+            ),
+            (
+                "todo_unmarked_matches_p2_keeps_board_order",
+                [
+                    {"id": "TODO-UNMARKED-FIRST", "title": "Unmarked first", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": []},
+                    {"id": "TODO-P2-SECOND", "title": "Explicit P2 second", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P2"},
+                ],
+                "TODO-UNMARKED-FIRST",
+            ),
+            (
+                "review_p1_beats_earlier_p2",
+                [
+                    {"id": "REV-P2-FIRST", "title": "P2 review", "status": "review", "owner": "Claude", "reviewer": "Codex", "depends_on": [], "priority": "P2"},
+                    {"id": "REV-P1-SECOND", "title": "P1 review", "status": "review", "owner": "Claude", "reviewer": "Codex", "depends_on": [], "priority": "P1"},
+                ],
+                "REV-P1-SECOND",
+            ),
+            (
+                "review_same_p1_keeps_board_order",
+                [
+                    {"id": "REV-P1-FIRST", "title": "First P1 review", "status": "review", "owner": "Claude", "reviewer": "Codex", "depends_on": [], "priority": "P1"},
+                    {"id": "REV-P1-SECOND", "title": "Second P1 review", "status": "review", "owner": "Claude", "reviewer": "Codex", "depends_on": [], "priority": "P1"},
+                ],
+                "REV-P1-FIRST",
+            ),
+            (
+                "p0_beats_earlier_p1",
+                [
+                    {"id": "TODO-P1", "title": "P1 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+                    {"id": "TODO-P0", "title": "P0 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P0"},
+                ],
+                "TODO-P0",
+            ),
+            (
+                "p1_beats_earlier_p2",
+                [
+                    {"id": "TODO-P2", "title": "P2 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P2"},
+                    {"id": "TODO-P1", "title": "P1 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+                ],
+                "TODO-P1",
+            ),
+            (
+                "unmarked_p2_beats_earlier_p3",
+                [
+                    {"id": "TODO-P3", "title": "P3 todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P3"},
+                    {"id": "TODO-UNMARKED", "title": "Unmarked todo", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": []},
+                ],
+                "TODO-UNMARKED",
+            ),
+        ]
+
+        for name, tasks, expected_task_id in scenarios:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+                config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+                changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+                events = self._read_queue_events(queue_path)
+
+                self.assertTrue(changed)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["task_id"], expected_task_id)
+
+    def test_missing_or_unrecognized_priority_defaults_to_p2_without_breaking_dispatch(self) -> None:
+        invalid_values: list[object] = [None, "", "   ", "URGENT", "P99", 123, ["P0"], {"level": "P0"}]
+
+        for raw_priority in invalid_values:
+            with self.subTest(case="invalid_beats_earlier_p3", raw_priority=raw_priority), tempfile.TemporaryDirectory() as tmpdir:
+                tasks = [
+                    {"id": "TASK-P3", "title": "Earlier P3", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P3"},
+                    {"id": "TASK-INVALID", "title": "Invalid priority", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": raw_priority},
+                ]
+                state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+                config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+                changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+                events = self._read_queue_events(queue_path)
+
+                self.assertTrue(changed)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["task_id"], "TASK-INVALID")
+
+            with self.subTest(case="p1_beats_earlier_invalid", raw_priority=raw_priority), tempfile.TemporaryDirectory() as tmpdir:
+                tasks = [
+                    {"id": "TASK-INVALID", "title": "Earlier invalid", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": raw_priority},
+                    {"id": "TASK-P1", "title": "Later P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+                ]
+                state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+                config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+                changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+                events = self._read_queue_events(queue_path)
+
+                self.assertTrue(changed)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["task_id"], "TASK-P1")
+
+        with self.subTest(case="padded_lowercase_p1_recognized"), tempfile.TemporaryDirectory() as tmpdir:
+            tasks = [
+                {"id": "TASK-UNMARKED", "title": "Earlier unmarked", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": []},
+                {"id": "TASK-P1-NORM", "title": "Padded lowercase p1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": " p1 "},
+            ]
+            state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+            config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+            changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            events = self._read_queue_events(queue_path)
+
+            self.assertTrue(changed)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["task_id"], "TASK-P1-NORM")
+
+    def test_ineligible_p1_with_unsatisfied_dep_pause_or_active_writer_is_not_dispatched(self) -> None:
+        with self.subTest(case="unsatisfied_dependency"), tempfile.TemporaryDirectory() as tmpdir:
+            tasks = [
+                {"id": "DEP-OPEN", "title": "Open dep", "status": "in_progress", "owner": "Claude", "reviewer": "Codex2", "depends_on": []},
+                {"id": "TASK-P1-DEP", "title": "Blocked P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": ["DEP-OPEN"], "priority": "P1"},
+                {"id": "TASK-UNMARKED", "title": "Ready unmarked", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": []},
+            ]
+            state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+            config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+            changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            events = self._read_queue_events(queue_path)
+
+            self.assertTrue(changed)
+            self.assertEqual([event["task_id"] for event in events], ["TASK-UNMARKED"])
+
+        with self.subTest(case="task_paused_or_non_dispatchable"), tempfile.TemporaryDirectory() as tmpdir:
+            tasks = [
+                {"id": "TASK-P1-HOLD", "title": "Held P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1", "dispatch_hold_reason": "operator_hold"},
+                {"id": "TASK-P1-NONDISP", "title": "Non-dispatchable P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1", "non_dispatchable": True},
+                {"id": "TASK-UNMARKED", "title": "Ready unmarked", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": []},
+            ]
+            state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+            config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+            changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            events = self._read_queue_events(queue_path)
+
+            self.assertTrue(changed)
+            self.assertEqual([event["task_id"] for event in events], ["TASK-UNMARKED"])
+
+        with self.subTest(case="lane_paused"), tempfile.TemporaryDirectory() as tmpdir:
+            tasks = [
+                {"id": "TASK-P1", "title": "Ready P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+            ]
+            state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+            config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+            changed = supervisor.dispatch_ready_tasks(
+                config,
+                state,
+                provider_report={"providers": {"codex": {"auth_ready": False}}},
+            )
+            events = self._read_queue_events(queue_path)
+
+            self.assertFalse(changed)
+            self.assertEqual(events, [])
+
+        with self.subTest(case="active_writer_same_lane"), tempfile.TemporaryDirectory() as tmpdir:
+            tasks = [
+                {"id": "TASK-P1", "title": "Active P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+                {"id": "TASK-UNMARKED", "title": "Ready unmarked", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": []},
+            ]
+            state: dict[str, object] = {
+                "queue": {"events": {}},
+                "workers": {
+                    "run-p1": {
+                        "run_id": "run-p1",
+                        "task_id": "TASK-P1",
+                        "agent_id": "codex",
+                        "provider": "codex",
+                        "status": "running",
+                        "request_snapshot": {"reason": "owned_ready_dispatch"},
+                    }
+                },
+                "seen_event_keys": {},
+            }
+            config, queue_path = self._write_temp_board(
+                Path(tmpdir),
+                tasks,
+                ready_dispatcher={"max_tasks_per_agent": 2, "max_dispatches_per_tick": 4},
+            )
+            changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            events = self._read_queue_events(queue_path)
+
+            self.assertTrue(changed)
+            self.assertEqual([event["task_id"] for event in events], ["TASK-UNMARKED"])
+
+        with self.subTest(case="active_writer_other_lane_blocks_helper_claim"), tempfile.TemporaryDirectory() as tmpdir:
+            tasks = [
+                {"id": "TASK-P1", "title": "Active P1 on Codex", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+            ]
+            agents = {
+                "codex": {"id": "codex", "name": "Codex", "display_name": "Codex", "provider": "codex", "adapter": "codex"},
+                "codex2": {"id": "codex2", "name": "Codex2", "display_name": "Codex2", "provider": "codex2", "adapter": "codex"},
+            }
+            state: dict[str, object] = {
+                "queue": {"events": {}},
+                "workers": {
+                    "run-p1": {
+                        "run_id": "run-p1",
+                        "task_id": "TASK-P1",
+                        "agent_id": "codex",
+                        "provider": "codex",
+                        "status": "running",
+                        "request_snapshot": {"reason": "owned_ready_dispatch"},
+                    }
+                },
+                "seen_event_keys": {},
+            }
+            config, queue_path = self._write_temp_board(
+                Path(tmpdir),
+                tasks,
+                agents=agents,
+                ready_dispatcher={"max_tasks_per_agent": 1, "max_dispatches_per_tick": 4},
+                helper_claim={
+                    "enabled": True,
+                    "availability_first": True,
+                    "allow_any_idle_lane": True,
+                    "task_statuses": ["backlog", "todo", "in_progress", "review"],
+                },
+            )
+            self.assertTrue(supervisor.helper_claim_settings(config)["enabled"])
+            with mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist:
+                changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            events = self._read_queue_events(queue_path)
+
+            self.assertFalse(changed)
+            self.assertEqual(events, [])
+            persist.assert_not_called()
+
+        with self.subTest(case="helper_claim_positive_control_when_owner_busy_on_other_task"), tempfile.TemporaryDirectory() as tmpdir:
+            tasks = [
+                {"id": "TASK-P1", "title": "Ready P1 while Codex is busy on another task", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+            ]
+            agents = {
+                "codex": {"id": "codex", "name": "Codex", "display_name": "Codex", "provider": "codex", "adapter": "codex"},
+                "codex2": {"id": "codex2", "name": "Codex2", "display_name": "Codex2", "provider": "codex2", "adapter": "codex"},
+            }
+            state: dict[str, object] = {
+                "queue": {"events": {}},
+                "workers": {
+                    "run-other": {
+                        "run_id": "run-other",
+                        "task_id": "TASK-OTHER",
+                        "agent_id": "codex",
+                        "provider": "codex",
+                        "status": "running",
+                        "request_snapshot": {"reason": "owned_ready_dispatch"},
+                    }
+                },
+                "seen_event_keys": {},
+            }
+            config, queue_path = self._write_temp_board(
+                Path(tmpdir),
+                tasks,
+                agents=agents,
+                ready_dispatcher={"max_tasks_per_agent": 1, "max_dispatches_per_tick": 4},
+                helper_claim={
+                    "enabled": True,
+                    "availability_first": True,
+                    "allow_any_idle_lane": True,
+                    "task_statuses": ["backlog", "todo", "in_progress", "review"],
+                },
+            )
+            self.assertTrue(supervisor.helper_claim_settings(config)["enabled"])
+            with mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist:
+                changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+            events = self._read_queue_events(queue_path)
+
+            self.assertTrue(changed)
+            persist.assert_called_once()
+            self.assertEqual(persist.call_args.kwargs["task_id"], "TASK-P1")
+            self.assertEqual(persist.call_args.kwargs["new_owner"], "Codex2")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["task_id"], "TASK-P1")
+            self.assertEqual(events[0]["target_agent"], "codex2")
+            self.assertEqual(events[0]["reason"], "owned_ready_dispatch")
+
+    def test_card_priority_does_not_preempt_running_worker_and_preserves_preemption_rules(self) -> None:
+        for running_reason in ("owned_ready_dispatch", "owned_in_progress_dispatch"):
+            with self.subTest(case="no_preempt_by_card_priority", running_reason=running_reason), tempfile.TemporaryDirectory() as tmpdir:
+                running_status = "todo" if running_reason == "owned_ready_dispatch" else "in_progress"
+                tasks = [
+                    {"id": "TASK-RUNNING", "title": "Running P2", "status": running_status, "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P2"},
+                    {"id": "TASK-P0", "title": "Ready P0", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P0"},
+                    {"id": "TASK-P1", "title": "Ready P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+                ]
+                task_map = {str(task["id"]): task for task in tasks}
+                worker = {
+                    "run_id": "run-active",
+                    "task_id": "TASK-RUNNING",
+                    "agent_id": "codex",
+                    "provider": "codex",
+                    "status": "running",
+                    "request_snapshot": {"reason": running_reason},
+                }
+                state: dict[str, object] = {
+                    "queue": {"events": {}},
+                    "workers": {"run-active": worker},
+                    "seen_event_keys": {},
+                }
+                config, queue_path = self._write_temp_board(Path(tmpdir), tasks)
+
+                self.assertFalse(
+                    supervisor.higher_priority_ready_task_exists(config, worker, task_map, state=state)
+                )
+                changed = supervisor.dispatch_ready_tasks(config, state, provider_report={})
+                events = self._read_queue_events(queue_path)
+
+                self.assertFalse(changed)
+                self.assertEqual(events, [])
+
+        with self.subTest(case="review_still_preempts_in_progress"), tempfile.TemporaryDirectory() as tmpdir:
+            tasks = [
+                {"id": "TASK-RUNNING", "title": "Running P0 wip", "status": "in_progress", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P0"},
+                {"id": "TASK-REV-P3", "title": "Ready P3 review", "status": "review", "owner": "Claude", "reviewer": "Codex", "depends_on": [], "priority": "P3"},
+            ]
+            task_map = {str(task["id"]): task for task in tasks}
+            worker = {
+                "run_id": "run-active",
+                "task_id": "TASK-RUNNING",
+                "agent_id": "codex",
+                "provider": "codex",
+                "status": "running",
+                "request_snapshot": {"reason": "owned_in_progress_dispatch"},
+            }
+            state: dict[str, object] = {
+                "queue": {"events": {}},
+                "workers": {"run-active": worker},
+                "seen_event_keys": {},
+            }
+            config, _queue_path = self._write_temp_board(Path(tmpdir), tasks)
+
+            self.assertTrue(
+                supervisor.higher_priority_ready_task_exists(config, worker, task_map, state=state)
+            )
+
+    def test_multi_round_dispatch_and_restart_do_not_duplicate_tasks(self) -> None:
+        tasks = [
+            {"id": "TASK-UNMARKED", "title": "Earlier unmarked", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": []},
+            {"id": "TASK-P3", "title": "Middle P3", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P3"},
+            {"id": "TASK-P1", "title": "Later P1", "status": "todo", "owner": "Codex", "reviewer": "Claude", "depends_on": [], "priority": "P1"},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config, queue_path = self._write_temp_board(
+                Path(tmpdir),
+                tasks,
+                ready_dispatcher={"max_tasks_per_agent": 2, "max_dispatches_per_tick": 1},
+            )
+            state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+
+            # Round 1: picks P1
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            self.assertEqual([event["task_id"] for event in self._read_queue_events(queue_path)], ["TASK-P1"])
+
+            # Round 2: picks unmarked (P2), does not repeat P1
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            self.assertEqual(
+                [event["task_id"] for event in self._read_queue_events(queue_path)],
+                ["TASK-P1", "TASK-UNMARKED"],
+            )
+
+            # Round 3: capacity full, queues nothing
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, state, provider_report={}))
+            self.assertEqual(
+                [event["task_id"] for event in self._read_queue_events(queue_path)],
+                ["TASK-P1", "TASK-UNMARKED"],
+            )
+
+            # Simulated restart with fresh in-memory state reading persisted temp queue
+            restarted_state: dict[str, object] = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, restarted_state, provider_report={}))
+            self.assertEqual(
+                [event["task_id"] for event in self._read_queue_events(queue_path)],
+                ["TASK-P1", "TASK-UNMARKED"],
+            )
+
+            # Expanding capacity after restart dispatches only the remaining P3 task once
+            config["ready_dispatcher"]["max_tasks_per_agent"] = 3  # type: ignore[index]
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, restarted_state, provider_report={}))
+            self.assertEqual(
+                [event["task_id"] for event in self._read_queue_events(queue_path)],
+                ["TASK-P1", "TASK-UNMARKED", "TASK-P3"],
+            )
+            self.assertFalse(supervisor.dispatch_ready_tasks(config, restarted_state, provider_report={}))
+            self.assertEqual(
+                [event["task_id"] for event in self._read_queue_events(queue_path)],
+                ["TASK-P1", "TASK-UNMARKED", "TASK-P3"],
+            )
