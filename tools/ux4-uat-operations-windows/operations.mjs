@@ -479,9 +479,50 @@ export async function runBrowserOperations(args) {
       }
     };
 
-    // Shared helpers
+    // Shared state and helpers across Phase A and Phase B
     const reg0 = records.registration[0];
     const reg1 = records.registration[1];
+    let uploadedReportId = null;
+    let v1Digest = null;
+    let v1VersionId = null;
+    let v1Etag = null;
+
+    const openInbox = async ctx => {
+      await ctx.visit("analyst", "/research/candidates/decision-inbox");
+      await ctx.page.locator("#decision-events-heading").waitFor();
+      const closeBtn = ctx.page.locator(".decision-detail").getByRole("button", { name: "返回佇列", exact: true });
+      if ((await closeBtn.count()) > 0 && (await closeBtn.isVisible())) {
+        await closeBtn.click();
+        ctx.interact("click", "返回佇列");
+        await ctx.page.locator(".decision-detail").waitFor({ state: "detached" });
+      }
+      await ctx.page.locator('table[aria-label="決策事件"]').waitFor();
+    };
+
+    const searchInboxAndOpen = async (ctx, eventId, caseId) => {
+      await ctx.page.getByLabel("搜尋事件").fill(eventId);
+      ctx.interact("fill", "搜尋事件", eventId);
+      const [listRes] = await Promise.all([
+        ctx.page.waitForResponse(res =>
+          new URL(res.url()).pathname === "/api/v1/decision-cases" &&
+          res.request().method() === "GET" &&
+          res.url().includes(encodeURIComponent(eventId)),
+        ),
+        ctx.page.locator("form.decision-filter button[type='submit']").click(),
+      ]);
+      ctx.interact("click", "搜尋");
+      const row = ctx.page.locator('table[aria-label="決策事件"] tbody tr').filter({ hasText: eventId });
+      await row.first().waitFor();
+      const rowCount = await row.count();
+      const [detailRes] = await Promise.all([
+        ctx.page.waitForResponse(matchAuth(`/api/v1/decision-cases/${caseId}`, "GET")),
+        row.first().getByRole("button", { name: eventId }).click(),
+      ]);
+      ctx.interact("click", `開啟事件 ${eventId}`);
+      await ctx.page.locator("#decision-detail-title").waitFor();
+      await ctx.page.locator(".decision-facts").first().waitFor();
+      return { rowCount, listStatus: listRes.status(), detailStatus: detailRes.status(), detail: await detailRes.json() };
+    };
 
     const openCustomerSearch = async ctx => {
       await ctx.visit("cms-operator", "/customers");
@@ -672,6 +713,12 @@ export async function runBrowserOperations(args) {
       await runItem("UC-02.exception", async ctx => {
         await ctx.visit("product-operator", "/catalog");
         await ctx.page.locator("#portfolio-catalog-title").waitFor();
+        const [reloadRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth("/api/v1/catalog/portfolios", "GET")),
+          ctx.page.getByRole("button", { name: "重新載入", exact: true }).click(),
+        ]);
+        ctx.interact("click", "重新載入");
+        ctx.check("catalog_reload_200", reloadRes.status() === 200, 200, reloadRes.status());
         const row = catalogRowFor("快照 v1")(ctx.page).first();
         await row.waitFor();
         await ctx.before();
@@ -950,38 +997,6 @@ export async function runBrowserOperations(args) {
       });
 
       // --- UC-05 reads/exception ---
-      const openInbox = async ctx => {
-        const [role] = ["analyst"];
-        await ctx.visit(role, "/research/candidates/decision-inbox");
-        await ctx.page.locator("#decision-events-heading").waitFor();
-        await ctx.page.locator(".decision-inbox table").waitFor();
-      };
-
-      const searchInboxAndOpen = async (ctx, eventId, caseId) => {
-        await ctx.page.getByLabel("搜尋事件").fill(eventId);
-        ctx.interact("fill", "搜尋事件", eventId);
-        const [listRes] = await Promise.all([
-          ctx.page.waitForResponse(res =>
-            new URL(res.url()).pathname === "/api/v1/decision-cases" &&
-            res.request().method() === "GET" &&
-            res.url().includes(encodeURIComponent(eventId)),
-          ),
-          ctx.page.locator("form.decision-filter button[type='submit']").click(),
-        ]);
-        ctx.interact("click", "搜尋");
-        const row = ctx.page.locator(".decision-inbox tbody tr").filter({ hasText: eventId });
-        await row.first().waitFor();
-        const rowCount = await row.count();
-        const [detailRes] = await Promise.all([
-          ctx.page.waitForResponse(matchAuth(`/api/v1/decision-cases/${caseId}`, "GET")),
-          row.first().getByRole("button", { name: eventId }).click(),
-        ]);
-        ctx.interact("click", `開啟事件 ${eventId}`);
-        await ctx.page.locator("#decision-detail-title").waitFor();
-        await ctx.page.locator(".decision-facts").first().waitFor();
-        return { rowCount, listStatus: listRes.status(), detailStatus: detailRes.status(), detail: await detailRes.json() };
-      };
-
       await runItem("UC-05.entry", async ctx => {
         await openInbox(ctx);
         await ctx.before();
@@ -1053,10 +1068,6 @@ export async function runBrowserOperations(args) {
 
       // --- UC-06 reads/positive ---
       const draftCaseId = records.draft;
-      let uploadedReportId = null;
-      let v1Digest = null;
-      let v1VersionId = null;
-      let v1Etag = null;
 
       await runItem("UC-06.entry", async ctx => {
         await ctx.visit("analyst", "/reviews");
@@ -1187,36 +1198,58 @@ export async function runBrowserOperations(args) {
 
       await runItem("UC-07.normal", async ctx => {
         const [audRole, audPath] = ctx.handoff("audience");
-        await ctx.visit("analyst-reviewer", `/report-versions/${modelInfo.version}/sign`);
-        await ctx.page.locator("#sign-confirm-title").waitFor();
+        const [pubRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth(`/api/v1/publications/${modelInfo.publication}`, "GET")),
+          ctx.visit(audRole, audPath),
+        ]);
+        ctx.check("publication_get_200", pubRes.status() === 200, 200, pubRes.status());
+        const pub = await pubRes.json();
+        await ctx.page.getByRole("heading", { name: `原發布 ${modelInfo.publication}`, exact: true }).waitFor();
         await ctx.before();
 
-        await ctx.visit(audRole, "/publications");
-        await ctx.page.locator('table[aria-label="發布清單"]').waitFor();
-        const matchingRows = ctx.page.locator('table[aria-label="發布清單"] tbody tr').filter({ hasText: modelInfo.publication });
-        const pubCount = await matchingRows.count();
-        ctx.check("single_publication_row", pubCount === 1, 1, pubCount);
-        await matchingRows.first().locator("summary").click();
-        ctx.interact("click", "簽署與受眾快照");
-        const pubText = normalizeText(await matchingRows.first().innerText());
-        ctx.check("publication_matches_signature_and_audience",
-          pubText.includes(modelInfo.version) && pubText.includes(modelInfo.signature) && pubText.includes(modelInfo.audience),
-          `${modelInfo.version} / ${modelInfo.signature} / ${modelInfo.audience}`, pubText);
-        await matchingRows.first().getByRole("button", { name: "追蹤逐會員交付", exact: true }).click();
-        ctx.interact("click", "追蹤逐會員交付");
-        await ctx.page.waitForURL(url => url.hash.includes(`/deliveries?publication=${modelInfo.publication}`));
+        const origText = normalizeText(await ctx.page.locator('article[aria-labelledby="original-heading"]').innerText());
+        ctx.check("publication_state_and_audience",
+          origText.includes("狀態：published") && origText.includes("受眾人數：1") &&
+          origText.includes(`報告版本：${modelInfo.version}`),
+          `published / 1 / ${modelInfo.version}`, origText);
+        ctx.check("publication_signature_and_snapshot",
+          pub.signature_id === modelInfo.signature && pub.audience_snapshot_id === modelInfo.audience,
+          { signature: modelInfo.signature, audience: modelInfo.audience },
+          { signature: pub.signature_id, audience: pub.audience_snapshot_id });
+
+        await ctx.page.getByRole("button", { name: "開啟發布報告", exact: true }).click();
+        ctx.interact("click", "開啟發布報告");
+        await ctx.page.waitForURL(url => url.hash === `#/report-versions/${modelInfo.version}/sign`);
+        await ctx.visit("analyst-reviewer", `/report-versions/${modelInfo.version}/sign`);
+        await ctx.page.locator("#sign-confirm-title").waitFor();
+        const signDl = await readDefinitionList(ctx.page.locator(".m07-panel dl"));
+        ctx.check("sign_content_hash_matches",
+          signDl["內容雜湊"] === modelInfo.report_sha256,
+          modelInfo.report_sha256, signDl["內容雜湊"]);
+        const signDisabled = await ctx.page.locator(".m07-panel button").filter({ hasText: "確認簽署" }).isDisabled();
+        ctx.check("sign_button_disabled", signDisabled, true, signDisabled);
+
+        const [delRole, delPath] = ctx.handoff("model");
+        const [delRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth("/api/v1/deliveries", "GET")),
+          ctx.visit(delRole, delPath),
+        ]);
+        ctx.check("deliveries_get_200", delRes.status() === 200, 200, delRes.status());
+        await ctx.page.getByLabel("會員 ID").fill(records.standard.customer_id);
+        ctx.interact("fill", "會員 ID", records.standard.customer_id);
         await ctx.page.locator("table").waitFor();
         const delText = normalizeText(await ctx.page.locator("main").innerText());
-        ctx.check("delivery_linked_to_publication",
-          delText.includes(modelInfo.delivery),
-          modelInfo.delivery, "checked in deliveries view");
+        ctx.check("delivery_linked_and_delivered",
+          delText.includes(modelInfo.publication) && delText.includes(modelInfo.delivery) &&
+          delText.includes("已送達"),
+          `${modelInfo.publication} / ${modelInfo.delivery} / 已送達`, delText.slice(0, 300));
         ctx.item.original_ids = {
           report_version_id: modelInfo.version,
           signature_id: modelInfo.signature,
           publication_id: modelInfo.publication,
           audience_snapshot_id: modelInfo.audience,
           delivery_id: modelInfo.delivery,
-          audience_path: audPath,
+          customer_id: records.standard.customer_id,
         };
         await ctx.after();
       });
@@ -1475,12 +1508,14 @@ export async function runBrowserOperations(args) {
           ctx.page.getByRole("button", { name: "查詢", exact: true }).click(),
         ]);
         ctx.interact("click", "查詢");
-        await ctx.page.getByRole("button", { name: "重新評估", exact: true }).waitFor();
+        const matchingPanel = ctx.page.locator('section[aria-labelledby="matching-title"]');
+        const reevalBtn = matchingPanel.getByRole("button", { name: "重新評估", exact: true });
+        await reevalBtn.waitFor();
         await ctx.before();
 
         const [evalRes] = await Promise.all([
           ctx.page.waitForResponse(matchAuth(`/api/v1/customers/${stdCustomerId}/portfolio-matching/evaluations`, "POST")),
-          ctx.page.getByRole("button", { name: "重新評估", exact: true }).click(),
+          reevalBtn.click(),
         ]);
         ctx.interact("click", "重新評估");
         ctx.check("reevaluate_post_200", evalRes.status() === 200, 200, evalRes.status());
@@ -1553,7 +1588,7 @@ export async function runBrowserOperations(args) {
         const withdrawBtn = ctx.page.getByRole("button", { name: "放棄本次申辦", exact: true });
         await withdrawBtn.waitFor();
         const [wdRes] = await Promise.all([
-          ctx.page.waitForResponse(matchAuth(`/api/v1/subscriptions/applications/${draftApp.application_id}/withdrawal`, "POST")),
+          ctx.page.waitForResponse(matchAuth(`/api/v1/applications/${draftApp.application_id}/withdrawal`, "POST")),
           withdrawBtn.click(),
         ]);
         ctx.interact("click", "放棄本次申辦");
@@ -1680,6 +1715,7 @@ export async function runBrowserOperations(args) {
       // --- UC-06 return / exception (2-tab real stale-ETag 412!) / recovered ---
       const draftCaseId = records.draft;
       await runItem("UC-06.return", async ctx => {
+        ctx.check("v1_id_available", Boolean(v1VersionId), "non-null v1 id", v1VersionId);
         // Open a second tab BEFORE returning v1 so it holds stale ETag "1".
         stalePage = await context.newPage();
         stalePage.setDefaultTimeout(15000);
@@ -1753,6 +1789,7 @@ export async function runBrowserOperations(args) {
       });
 
       await runItem("UC-06.exception", async ctx => {
+        ctx.check("v1_id_available", Boolean(v1VersionId), "non-null v1 id", v1VersionId);
         if (!stalePage) {
           throw new Error("stalePage was not opened in UC-06.return");
         }
