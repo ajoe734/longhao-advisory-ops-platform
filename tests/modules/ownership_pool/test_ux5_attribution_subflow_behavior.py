@@ -716,7 +716,9 @@ def test_e_e02_a_returned_draft_never_replaces_the_rule_in_force(desk, clock):
     assert again.body["simulation"]["draft"] == [{"reason": "eligible", "count": 6}]
     page = desk.read(SUPERVISOR, S01)
     assert page["active_rule"] == 1 and page["rules"][0] == in_force
-    assert page["rules"][1] == returned.body and returned.body["simulation"] == simulated.body["simulation"]
+    # The page also names each version's first batch. A returned version never has one.
+    assert page["rules"][1] == {**returned.body, "first_batch_at": None}
+    assert returned.body["simulation"] == simulated.body["simulation"]
     assert {row["rule_number"] for row in desk.generate()} == {1}
 
 

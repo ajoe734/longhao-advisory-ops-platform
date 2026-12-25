@@ -1,0 +1,81 @@
+"""In-process transport for the UC-11 screen tests. No listener or external service.
+
+Requests run through the composed FastAPI app. ``control`` lines stand in for what other
+systems do: the upstream feed, plan capacity, undecided policy values and the service desk.
+"""
+from dataclasses import replace
+import json
+import sys
+
+from fastapi.testclient import TestClient
+
+from longhao_platform import synthetic_seed as seed
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_world import existing_world
+from modules.crm.domain import DependencyUnavailableError
+from modules.crm.source_policy import Capacity
+from modules.crm.synthetic_sources import OFFERS
+from qa.test_ux_v4_service import handoff, open_case, verified_call
+
+runtime = PlatformRuntime.bootstrap()
+
+
+class Controls:
+    def __init__(self, client):
+        self.s = seed.Seeder(client, existing_world(runtime))
+        self.inputs = self.s.service("M10", "service").source_inputs
+        self.original = {name: getattr(self.inputs, name) for name in ("signals", "initial_rule", "capacity")}
+
+    def member(self, level):
+        """One member holding an effective contract at this level."""
+        seed.SERVICE_CODE = OFFERS[level].service_code
+        row = seed.onboard_customer(self.s, seed.seed_configuration(self.s), "member-a", "合成會員", "+886900000301",
+                                    annual_fee=OFFERS[level].amount)
+        assert row["stage"] == "effective"
+        return row["customer_id"]
+
+    def feed(self, down):
+        def unavailable(tenant, source):
+            raise DependencyUnavailableError("synthetic feed outage")
+
+        self.inputs.signals = unavailable if down else self.original["signals"]
+
+    def undecided(self, source):
+        def initial(tenant, wanted):
+            rule = self.original["initial_rule"](tenant, wanted)
+            return replace(rule, settings=replace(rule.settings, observation_window_days=None)) if wanted == source else rule
+
+        self.inputs.initial_rule = initial
+
+    def capacity(self, status):
+        self.inputs.capacity = (lambda tenant, offer, at: Capacity(status)) if status else self.original["capacity"]
+
+    def complaint(self, customer):
+        return open_case(self.s, customer, "complaint").body["id"]
+
+    def solve(self, case):
+        etag = self.s.call("service-agent", "GET", f"/service-cases/{case}").etag
+        moved = handoff(self.s, case, etag, "compliance", self.s.asset("合成交接").asset_id, target=self.s.actor("compliance-reviewer"))
+        notice = verified_call(self.s, case, moved.etag)
+        ready = self.s.call("compliance-reviewer", "GET", f"/service-cases/{case}")
+        self.s.call("compliance-reviewer", "POST", f"/service-cases/{case}/resolution", {
+            "resolution_code": "independent_review_done", "resolution_summary": "合成履約問題已處理",
+            "customer_notice_evidence_id": notice}, etag=ready.etag)
+
+    def stop(self, customer):
+        self.s.call("service-agent", "POST", "/crm/suppressions", {
+            "customer_id": customer, "scope": "sales_contact", "reason_category": "customer_request",
+            "reason_ref": self.s.asset("合成停止聯絡要求", customer_id=customer).asset_id, "expires_at": None})
+
+
+with TestClient(create_app(runtime)) as client:
+    controls = Controls(client)
+    for line in sys.stdin:
+        request = json.loads(line)
+        if "control" in request:
+            answer = {"value": getattr(controls, request["control"])(*request["args"])}
+        else:
+            response = client.request(request["method"], request["path"], headers=request["headers"], content=request.get("body"))
+            answer = {"status": response.status_code, "body": response.json(), "etag": response.headers.get("ETag")}
+        print(json.dumps(answer), flush=True)
