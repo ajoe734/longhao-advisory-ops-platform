@@ -32,8 +32,8 @@ def suites(root, **files):
         (folder / "test_same_name.py").write_text(text, encoding="utf-8")
 
 
-def run(root):
-    done = subprocess.run([sys.executable, SCRIPT], cwd=root, text=True, capture_output=True, timeout=120)
+def run(root, *extra):
+    done = subprocess.run([sys.executable, SCRIPT, *extra], cwd=root, text=True, capture_output=True, timeout=120)
     return done.returncode, done.stdout + done.stderr
 
 
@@ -122,9 +122,23 @@ def test_longest_first_and_a_group_waits_for_its_predecessor(tmp_path, monkeypat
     assert [result.returncode for result in results] == [1, 0, 0]
 
 
+@pytest.mark.parametrize("text,code", [(PASS, 0), ("def test_bad(): assert False\n", 1)])
+def test_qa_runs_alongside_and_ends_before_the_suite_that_builds_the_admin(tmp_path, text, code):
+    suites(tmp_path, alpha=PASS, customer_identity_application=PASS)
+    (tmp_path / "qa").mkdir()
+    (tmp_path / "qa/test_same_name.py").write_text(text, encoding="utf-8")
+    result, output = run(tmp_path, "qa")
+    assert result == code and len(errors(output)) == code, output
+    assert "3 groups, " in output and f"qa exit={code} tests=1" in output
+    lines = re.findall(r"^(start|end) (\w+)", output, re.M)
+    assert lines.index(("end", "qa")) < lines.index(("start", "customer_identity_application"))
+    assert run(tmp_path, "absent")[0] == 1
+
+
 def test_only_the_customer_suite_writes_the_shared_admin_build():
     # Groups run at the same time. A second writer or a reader of apps/admin/dist would race with it.
     named = re.compile(r"""['"]npm['"]|admin/dist|['"]dist['"/]|admin/index\.html""")
     users = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/modules").rglob("*.py")
              if named.search(path.read_text(encoding="utf-8"))}
     assert users == {"tests/modules/customer_identity_application/test_ui_contract.py"}
+    assert runner.AFTER == {"customer_identity_application": "qa"}

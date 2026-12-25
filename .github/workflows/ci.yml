@@ -30,7 +30,6 @@ jobs:
       - run: python -m pytest -q mocks/test_server.py
       - run: python -m pytest -q tests/test_run_module_tests.py
       - run: PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux4_uat --tb=short
-      - run: python -m pytest -q qa
       # The M01 pytest suite mounts the built App and skips its 17 DOM cases without jsdom.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -40,11 +39,11 @@ jobs:
       # once the reviewed lockfile can be generated in a registry-enabled environment.
       - run: npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund
       - run: test -d apps/admin/node_modules/jsdom
-      - name: Module test suites (one process per directory; test file names repeat across modules)
+      - name: Module test suites and qa (one process per directory; test file names repeat across modules)
         run: |
           nproc
           free -m
-          python scripts/run_module_tests.py
+          python scripts/run_module_tests.py qa
       - run: python -m longhao_platform.main --check
       - run: npm run build --prefix apps/admin
       - run: python scripts/check_public_repository.py

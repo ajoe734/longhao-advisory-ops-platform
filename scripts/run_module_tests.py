@@ -1,5 +1,7 @@
 """Run every tests/modules/* directory in its own pytest process, one process per core.
 
+Directories given as arguments run alongside them: python scripts/run_module_tests.py qa
+
 Test file names repeat across modules, so the directories cannot share a process. The list
 comes from the file system: a new directory is picked up without editing this file. A group
 passes only if pytest exits 0 and leaves a JUnit result with at least one test. A group that
@@ -21,12 +23,16 @@ import xml.etree.ElementTree as ET
 # Seconds on a hosted runner (run 51785752648). Only the start order uses them, so that a slow
 # directory does not start last and run on alone. A missing or outdated entry costs time only.
 SECONDS = {
-    "people": 396, "member_portfolio": 382, "decision": 339, "matching": 316, "audit": 310, "compliance": 288,
-    "analytics": 229, "recovery": 201, "aml_cft": 192, "customer_identity_application": 181,
+    "qa": 682, "people": 396, "member_portfolio": 382, "decision": 339, "matching": 316, "audit": 310,
+    "compliance": 288, "analytics": 229, "recovery": 201, "aml_cft": 192, "customer_identity_application": 181,
     "legendflow_delivery": 179, "service_cases": 119, "catalog": 109, "refund": 103, "ownership_pool": 99,
     "ux5_subscription": 65, "pantheon_intake": 61, "publication": 60, "research": 59, "pricing": 56,
     "report_signature": 56, "bonus": 53, "agora_review": 45, "payables": 30,
 }
+
+# customer_identity_application builds apps/admin/dist and qa checks more once that exists. Keep
+# qa ahead, so that it never sees a build, finished or half written.
+AFTER = {"customer_identity_application": "qa"}
 
 
 @dataclass(frozen=True)
@@ -109,15 +115,17 @@ def counts(xml: Path) -> dict[str, int] | None:
     return found
 
 
-def main() -> int:
+def main(extra: Sequence[str] = ()) -> int:
     suites = sorted(path for path in Path("tests/modules").iterdir() if path.is_dir() and path.name[0] != ".")
     groups = [Group(path.name, (f"{path}/",)) for path in suites]
     if not groups:
         print("no directories in tests/modules", file=sys.stderr)
         return 1
+    groups += [Group(Path(path).name, (path,)) for path in extra]
+    assert len({group.name for group in groups}) == len(groups), "two directories share a name"
     with TemporaryDirectory(prefix="module-tests-") as folder:
         started = monotonic()
-        results = run_groups(groups, Path(folder))
+        results = run_groups(groups, Path(folder), after=AFTER)
         elapsed = monotonic() - started
         summary, failed = [], []
         for result in results:
@@ -135,4 +143,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

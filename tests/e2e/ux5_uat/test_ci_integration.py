@@ -87,9 +87,10 @@ def test_admin_dependencies_precede_module_pytest():
     install, = [i for i, s in enumerate(steps) if "npm install --prefix apps/admin" in s.get("run", "")]
     guard, = [i for i, s in enumerate(steps) if "test -d apps/admin/node_modules/jsdom" in s.get("run", "")]
     modules, = [i for i, s in enumerate(steps) if "scripts/run_module_tests.py" in s.get("run", "")]
-    # qa checks more when apps/admin/dist exists. A module suite builds it, so qa stays ahead of them.
-    qa, = [i for i, s in enumerate(steps) if s.get("run") == "python -m pytest -q qa"]
-    assert qa < install < guard < modules
+    build, = [i for i, s in enumerate(steps) if "npm run build --prefix apps/admin" in s.get("run", "")]
+    # qa runs in the same step. It checks more when apps/admin/dist exists, so no build comes first.
+    assert steps[modules]["run"].splitlines()[-1] == "python scripts/run_module_tests.py qa"
+    assert install < guard < modules < build
 
 
 def test_only_a_newer_push_to_the_same_pull_request_cancels_a_run():
@@ -442,7 +443,7 @@ def db_shell(step, root, temp, **env):
 def test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests():
     assert {"contracts-and-documentation", "ux5-uat", "database-runtime-and-isolation"} <= set(CI["jobs"])
     contracts_commands = "\n".join(s.get("run", "") for s in CI["jobs"]["contracts-and-documentation"]["steps"])
-    assert "python scripts/run_module_tests.py\n" in contracts_commands
+    assert contracts_commands.count("python scripts/run_module_tests.py qa\n") == 1
     assert "pytest -q tests/test_run_module_tests.py" in contracts_commands
 
     # Ubuntu 24.04 is the newest runner whose own archive carries postgresql-16.
