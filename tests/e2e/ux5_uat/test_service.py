@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import cache
 import json
@@ -70,6 +71,33 @@ def test_seed_and_authenticated_reads():
         result = world.evidence({})
         assert result["unchanged"] and result["before"] == result["after"]
         assert len(result["http"]) == 5 and len(result["audits"]) == 3
+
+
+@pytest.mark.parametrize("case,status,unchanged", [
+    (None, "reconciliation_required", True), (0, "approval_pending", False), (1, "approval_pending", False), ("held", "closed", False),
+])
+def test_refund_changes_that_concern_the_cases(case, status, unchanged):
+    """In --all, S16.2 opens a refund for the same customer and payment without a case. Only a case's own refund counts."""
+    from fastapi.testclient import TestClient
+
+    with offline():
+        from qa import test_ux_v4_service as qa
+
+        world = run.ServiceWorld(*run.seeded_workbench())
+        with TestClient(world) as client:
+            assert client.get(QUEUE, headers=qa.auth(qa.AGENT)).status_code == 200
+        assert world.evidence({})["unchanged"] is True
+
+        def change(owner):
+            held, = owner.refunds.values()
+            if case == "held":
+                held.status = status
+            else:
+                owner.refunds["other"] = replace(held, id="other", status=status,
+                                                 case_id=None if case is None else world.cases[case]["id"])
+
+        world.owners["M14"].atomic(change)
+        assert world.evidence({})["unchanged"] is unchanged
 
 
 def exercise(client, actors, world, width):

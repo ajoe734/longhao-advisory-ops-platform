@@ -1049,7 +1049,9 @@ class ServiceWorld:
         self.http = []
 
     def originals(self):
-        """The records each owner stored for the two cases. No part is read from a case response."""
+        """The records each owner stored for the two cases. No part is read from a case response.
+
+        In --all, S16.2 opens another refund for this customer. It belongs to no case and is not a service fact."""
         def pick(row, *names):
             return {name: value.isoformat() if hasattr(value := getattr(row, name), "isoformat") else value for name in names}
 
@@ -1064,9 +1066,11 @@ class ServiceWorld:
                          "note", "next_step", "next_step_due_at")
                     for row in state.sla_events.values() if row.case_id in case_ids],
             contracts=[pick(row, "id", "customer_id", "status", "terminated_at")
-                       for row in self.owners["M02"].read(lambda owner: list(owner.contracts.values()))],
+                       for row in self.owners["M02"].read(lambda owner: list(owner.contracts.values()))
+                       if row.id == self.source["contract"]],
             refunds=[pick(row, "id", "case_id", "customer_id", "contract_id", "original_payment_id", "status")
-                     for row in self.owners["M14"].read(lambda owner: list(owner.refunds.values()))])
+                     for row in self.owners["M14"].read(lambda owner: list(owner.refunds.values()))
+                     if row.case_id is not None])
 
     async def __call__(self, scope, receive, send):
         from starlette.datastructures import Headers
