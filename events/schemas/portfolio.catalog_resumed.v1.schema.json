@@ -117,6 +117,12 @@
           "type": "string",
           "format": "uuid"
         },
+        "effective_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
+          "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
+        },
         "pause_review_id": {
           "type": "string",
           "format": "uuid"
@@ -249,6 +255,7 @@
         "reason_code",
         "source_snapshot_sha256",
         "resume_review_id",
+        "effective_at",
         "pause_review_id",
         "research_review_id",
         "service_impact_sha256",
@@ -280,5 +287,5 @@
     "payload_sha256",
     "payload"
   ],
-  "description": "暫停解除的範圍與排除名單；不補發過時訊號，不重啟已終止服務。"
+  "description": "暫停解除的範圍、排除名單與生效時間，未到 effective_at 不得提前恢復；不補發過時訊號，不重啟已終止服務。"
 }

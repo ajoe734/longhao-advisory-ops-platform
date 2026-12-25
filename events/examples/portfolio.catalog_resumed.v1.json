@@ -14,7 +14,7 @@
   "causation_id": null,
   "idempotency_key": "portfolio.catalog_resumed:synthetic-1",
   "classification": "research_confidential",
-  "payload_sha256": "f138fd7d28decc7275d15ebdc297ad2b5d9c3c0a57c3dca77b53499976cc2887",
+  "payload_sha256": "d796a23c43f6120459ad3f703e38ab545dd02dd7f464968230e2d1d314423746",
   "payload": {
     "portfolio_catalog_id": "ac872906-2337-5263-b62d-9c7d7bc17c05",
     "portfolio_ref": "synthetic_portfolio_ref",
@@ -23,6 +23,7 @@
     "reason_code": "synthetic_reason_code",
     "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
     "resume_review_id": "cb1f2259-aac5-52dd-88fd-c415189c35cd",
+    "effective_at": "2026-11-22T00:00:00Z",
     "pause_review_id": "f1687dc7-564d-5f95-8818-ccc867777ff1",
     "research_review_id": "33b11745-081e-5722-ad2a-fcdaa34db93f",
     "service_impact_sha256": null,

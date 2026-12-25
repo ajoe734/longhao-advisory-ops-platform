@@ -313,7 +313,7 @@ class PortfolioCatalogService:
             if reopened is not None:
                 self._append_event(state, record, "portfolio.catalog_resumed", {
                     **listing, "source_snapshot_sha256": record.source_snapshot_sha256,
-                    "resume_review_id": review.id, **reopened,
+                    "resume_review_id": review.id, "effective_at": details["effective_at"], **reopened,
                 }, idempotency_key, correlation_id)
             plan = (details or {}).get("treatment_plan")
             if plan is not None:
@@ -690,6 +690,8 @@ class PortfolioCatalogService:
                 "pause_review_id": parsed["pause_review_id"],
                 "research_review_id": parsed["research_review_id"],
                 "resume_review_id": resume_review.id,
+                # A listing paused before its approved start still opens at that start.
+                "effective_at": wire_time(max(now, record.effective_at() or now)),
                 "service_impact_sha256": service_impact["preview_sha256"],
                 "resume_scope": dict(parsed["resume_scope"]),
                 "resumed_service_refs": scope_result["resumed_service_refs"],

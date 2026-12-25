@@ -406,7 +406,7 @@
     ],
     "aggregate_type": "portfolio_catalog",
     "classification": "research_confidential",
-    "purpose": "暫停解除的範圍與排除名單；不補發過時訊號，不重啟已終止服務。",
+    "purpose": "暫停解除的範圍、排除名單與生效時間，未到 effective_at 不得提前恢復；不補發過時訊號，不重啟已終止服務。",
     "schema": "schemas/portfolio.catalog_resumed.v1.schema.json",
     "example": "examples/portfolio.catalog_resumed.v1.json",
     "ordering_key": "tenant_id:aggregate_type:aggregate_id",

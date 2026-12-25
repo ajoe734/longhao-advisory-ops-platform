@@ -14,11 +14,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
 import pytest
 
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
@@ -31,6 +33,7 @@ from modules.pantheon_intake.domain import ActorContext, ForbiddenError
 
 TENANT_ID = str(SYNTHETIC_TENANT_ID)
 IMPACT_SCOPE = frozenset({"catalog:service_impact:read"})
+EVENT_SCHEMAS = Path(__file__).resolve().parents[3] / "events" / "schemas"
 
 INTEGRATION = ActorContext(
     TENANT_ID, "00000000-0000-4000-8000-00000000c001", frozenset({"pantheon_adapter"}),
@@ -1471,6 +1474,68 @@ def test_uc02_c_e01_g12_newer_approval_after_pause_requires_recorded_resume_scop
         f"public_versions={public_versions}, scoped_events={len(scoped_events)}, "
         f"catalog_resumed_events={len(resumed_events)}, resume_summary_present={'resume_summary' in c2.json()}"
     )
+
+
+def _payload(harness: CatalogHarness, event_type: str) -> dict[str, Any]:
+    """The latest payload of one event type, checked against the published event contract."""
+    payload = [e.payload for e in harness.repository.snapshot().outbox.values() if e.event_type == event_type][-1]
+    schema = json.loads((EVENT_SCHEMAS / f"{event_type}.v1.schema.json").read_text(encoding="utf-8"))
+    Draft202012Validator(schema["properties"]["payload"], format_checker=FormatChecker()).validate(payload)
+    return payload
+
+
+def test_uc02_c_n01_scheduled_reopening_tells_consumers_when_it_takes_effect(harness: CatalogHarness):
+    v1 = harness.approve_through_http(harness.ingest(_snapshot("model-a", source_version=1)).json(), ensure_mode=True)
+    paused = harness.review(v1["id"], 4, SUPERVISOR, "pause", reason_code="source_outage")
+    _ensure(paused.status_code == 200, f"pause failed: {paused.status_code}")
+    harness.clock.advance(60)
+    v2 = harness.ingest(_snapshot(
+        "model-a", source_version=2, source_occurred_at="2026-12-20T09:00:00Z",
+        risk_as_of="2026-12-20T08:00:00Z", perf_as_of="2026-12-20T08:00:00Z",
+    )).json()
+    for version, actor, action in ((1, PRODUCT, "product_verified"), (2, RESEARCH, "research_verified")):
+        _ensure(harness.review(v2["id"], version, actor, action).status_code == 200, f"{action} failed")
+    starts = harness.clock.now + timedelta(days=2)
+    approved = harness.review(
+        v2["id"], 3, COMPLIANCE, "compliance_approved", extra={"effective_at": starts.isoformat()},
+    )
+    _ensure(approved.status_code == 200, f"scheduled approval failed: {approved.text}")
+
+    # The model is still paused, so the event must not read as an immediate reopening.
+    assert harness.list_public().json()["items"] == []
+    stated = _payload(harness, "portfolio.catalog_approved")["effective_at"]
+    assert datetime.fromisoformat(stated.replace("Z", "+00:00")) == starts
+    assert _payload(harness, "portfolio.catalog_resumed")["effective_at"] == stated
+
+    harness.clock.advance(2 * 24 * 3600)
+    assert [row["listing_version"] for row in harness.list_public().json()["items"]] == [2]
+
+
+def test_uc02_c_n01_resuming_before_the_approved_start_keeps_that_start(harness: CatalogHarness):
+    v1 = harness.ingest(_snapshot("model-a", source_version=1)).json()
+    for version, actor, action in ((1, PRODUCT, "product_verified"), (2, RESEARCH, "research_verified")):
+        _ensure(harness.review(v1["id"], version, actor, action).status_code == 200, f"{action} failed")
+    starts = harness.clock.now + timedelta(days=2)
+    scheduled = harness.review(
+        v1["id"], 3, COMPLIANCE, "compliance_approved", extra={"effective_at": starts.isoformat()},
+    )
+    _ensure(scheduled.status_code == 200, f"scheduled approval failed: {scheduled.text}")
+    paused = harness.review(v1["id"], 4, SUPERVISOR, "pause", reason_code="source_outage")
+    _ensure(paused.status_code == 200, f"pause failed: {paused.status_code}")
+    harness.clock.advance(60)
+    confirmed = harness.confirm_resume_risk(paused.json())
+    _ensure(confirmed.status_code == 200, f"risk confirmation failed: {confirmed.text}")
+    record = confirmed.json()
+    readiness = harness.resume_readiness(record).json()
+    resumed = harness.resume(record, _resume_payload(
+        record, harness.clock, service_impact_sha256=readiness["service_impact"]["preview_sha256"],
+        resumed_service_refs=[],
+    ))
+    _ensure(resumed.status_code == 200, f"resume failed: {resumed.text}")
+
+    stated = _payload(harness, "portfolio.catalog_resumed")["effective_at"]
+    assert datetime.fromisoformat(stated.replace("Z", "+00:00")) == starts
+    assert harness.list_public().json()["items"] == []
 
 
 def test_uc02_c_e02_g13_service_impact_projects_terminated_or_unsubscribed_as_non_resumable(
