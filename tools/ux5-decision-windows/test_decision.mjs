@@ -1,0 +1,274 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  EXPECTED_PRODUCT_SHA,
+  SCHEMA,
+  SCOPES,
+  canonicalHash,
+  hasOriginalId,
+  hasOriginalVersion,
+  validateEvidenceBundle,
+} from "./decision.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const RUN_PY = resolve(HERE, "run_decision.py");
+const TOOL_SHA = "1111111111111111111111111111111111111111";
+
+// Minimal syntactically valid 1440x900 PNG header + footer matching run_decision.py checks.
+const PNG_1440_900 = Buffer.concat([
+  Buffer.from("89504e470d0a1a0a0000000d49484452000005a000000384", "hex"),
+  Buffer.from("0806000000", "hex"),
+  Buffer.from("0000000049454e44ae426082", "hex"),
+]);
+const PNG_SHA = createHash("sha256").update(PNG_1440_900).digest("hex");
+
+function sha256(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function makePassedItem(id, images) {
+  const before = `${id}-before.png`;
+  const after = `${id}-after.png`;
+  images[before] = PNG_SHA;
+  images[after] = PNG_SHA;
+  return {
+    id,
+    status: "passed",
+    roles_used: ["analyst"],
+    ui_interactions: [{ type: "click", target: "button:確認送出" }],
+    assertions: [
+      { source: "api", description: "POST 200", expected: "200", actual: "200", passed: true },
+      { source: "dom", description: "status text", expected: "待選研究", actual: "待選研究", passed: true },
+    ],
+    viewport_checks: [
+      {
+        label: "brief",
+        in_viewport: true,
+        viewport: { width: 1440, height: 900 },
+        box: { x: 40, y: 120, width: 600, height: 80 },
+      },
+    ],
+    http_responses: [{ method: "POST", path: "/api/v1/decision-cases/1/actions", status: 200, if_match: '"1"', etag: '"2"' }],
+    original_ids: { event_id: "00000000-0000-4000-8000-000000000001", case_id: "00000000-0000-4000-8000-000000000002", event_version: 1, version: 2 },
+    screenshots: {
+      before: { file: before, sha256: PNG_SHA },
+      after: { file: after, sha256: PNG_SHA },
+      failure: null,
+      extra: [],
+    },
+    first_failure_assertion: null,
+    defect_classification: null,
+    not_run_reason: null,
+    missing_prerequisites: [],
+  };
+}
+
+function makeBundle(scope, mutateItems = null) {
+  const images = {};
+  const items = SCOPES[scope].map(id => makePassedItem(id, images));
+  if (mutateItems) mutateItems(items, images);
+  return {
+    schema: SCHEMA,
+    product_sha: EXPECTED_PRODUCT_SHA,
+    tool_sha: TOOL_SHA,
+    scope,
+    run_id: "test-run-1",
+    attempt: "1",
+    fixture_session_id: "00000000-0000-4000-8000-999999999999",
+    browser: { brand: "Microsoft Edge", version: "130.0.0.0" },
+    items,
+    images,
+  };
+}
+
+function writeEvidenceDir(bundle, extraPngs = []) {
+  const dir = mkdtempSync(join(tmpdir(), "ux5-dec-test-"));
+  for (const name of Object.keys(bundle.images)) {
+    writeFileSync(join(dir, name), PNG_1440_900);
+  }
+  for (const [name, buf] of extraPngs) {
+    writeFileSync(join(dir, name), buf);
+  }
+  const decisionRaw = Buffer.from(JSON.stringify(bundle, null, 2), "utf8");
+  writeFileSync(join(dir, "decision.json"), decisionRaw);
+  const counts = { total: 0, passed: 0, failed: 0, not_run: 0 };
+  for (const item of bundle.items) {
+    counts.total += 1;
+    counts[item.status] += 1;
+  }
+  const receipt = {
+    schema: SCHEMA,
+    product_sha: bundle.product_sha,
+    tool_sha: bundle.tool_sha,
+    scope: bundle.scope,
+    run_id: bundle.run_id,
+    attempt: bundle.attempt,
+    fixture_session_id: bundle.fixture_session_id,
+    decision_file: "decision.json",
+    decision_sha256: sha256(decisionRaw),
+    images: bundle.images,
+    counts,
+    visual_review_required: true,
+    acceptance: "pending",
+  };
+  const receiptRaw = Buffer.from(JSON.stringify(receipt, null, 2), "utf8");
+  writeFileSync(join(dir, "receipt.json"), receiptRaw);
+  return { dir, receiptSha: sha256(receiptRaw) };
+}
+
+function runPyVerify(dir, receiptSha, scope, { productSha = EXPECTED_PRODUCT_SHA, toolSha = TOOL_SHA, allowFailures = false } = {}) {
+  const args = ["-B", RUN_PY, "--verify", "--output", dir, "--product-sha", productSha, "--tool-sha", toolSha, "--scope", scope, "--sha256", receiptSha];
+  if (allowFailures) args.push("--allow-item-failures");
+  try {
+    const out = execFileSync("python3", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return { code: 0, stdout: out, stderr: "" };
+  } catch (err) {
+    return { code: err.status ?? 1, stdout: err.stdout || "", stderr: err.stderr || "" };
+  }
+}
+
+test("canonicalHash matches Python modules.pantheon_intake canonical_hash rules", () => {
+  const sample = { z: "合成測試", a: [{ d: 2, b: 1 }], m: null };
+  const pyOut = execFileSync(
+    "python3",
+    [
+      "-B",
+      "-c",
+      "import hashlib, json, sys; v=json.loads(sys.argv[1]); print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest())",
+      JSON.stringify(sample),
+    ],
+    { encoding: "utf8" },
+  ).trim();
+  assert.equal(canonicalHash(sample), pyOut);
+});
+
+test("hasOriginalId and hasOriginalVersion reject UUID-only *_version_id keys", () => {
+  assert.equal(hasOriginalId({ event_id: "e1" }), true);
+  assert.equal(hasOriginalId({ case_id: "c1" }), true);
+  assert.equal(hasOriginalId({ report_id: "r1" }), false);
+  assert.equal(hasOriginalVersion({ report_version_id: "00000000-0000-4000-8000-000000000001" }), false);
+  assert.equal(hasOriginalVersion({ version: 0 }), false);
+  assert.equal(hasOriginalVersion({ version: "1" }), false);
+  assert.equal(hasOriginalVersion({ event_version: 1 }), true);
+  assert.equal(hasOriginalVersion({ version: 2 }), true);
+});
+
+test("valid s05-1-reviewable and full bundles pass JS and Python verification", () => {
+  for (const scope of ["s05-1-reviewable", "full"]) {
+    const bundle = makeBundle(scope);
+    assert.deepEqual(validateEvidenceBundle(bundle, scope), []);
+    const { dir, receiptSha } = writeEvidenceDir(bundle);
+    try {
+      const res = runPyVerify(dir, receiptSha, scope);
+      assert.equal(res.code, 0, res.stderr);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("rejects missing item, duplicate item, wrong product_sha, and invalid tool_sha", () => {
+  const missing = makeBundle("full", items => { items.pop(); });
+  assert.ok(validateEvidenceBundle(missing, "full").some(e => e.includes("missing id")));
+
+  const dup = makeBundle("s05-1-reviewable", items => { items.push(structuredClone(items[0])); });
+  assert.ok(validateEvidenceBundle(dup, "s05-1-reviewable").some(e => e.includes("duplicate id")));
+
+  const badProd = makeBundle("s05-1-reviewable");
+  badProd.product_sha = "0".repeat(40);
+  assert.ok(validateEvidenceBundle(badProd, "s05-1-reviewable").some(e => e.includes("wrong product_sha")));
+
+  const badTool = makeBundle("s05-1-reviewable");
+  badTool.tool_sha = "not-a-sha";
+  assert.ok(validateEvidenceBundle(badTool, "s05-1-reviewable").some(e => e.includes("invalid tool_sha")));
+
+  const { dir, receiptSha } = writeEvidenceDir(missing);
+  try {
+    assert.notEqual(runPyVerify(dir, receiptSha, "full").code, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects screenshot digest mismatch and extra unreferenced PNG (cross-run splicing)", () => {
+  const badDigest = makeBundle("s05-1-reviewable", items => {
+    items[0].screenshots.after.sha256 = "f".repeat(64);
+  });
+  assert.ok(validateEvidenceBundle(badDigest, "s05-1-reviewable").some(e => e.includes("digest mismatch")));
+
+  const bundle = makeBundle("s05-1-reviewable");
+  const { dir, receiptSha } = writeEvidenceDir(bundle, [["spliced.png", PNG_1440_900]]);
+  try {
+    const res = runPyVerify(dir, receiptSha, "s05-1-reviewable");
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /unreferenced PNG/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects API-only passed, missing role/id/version/http_responses, and off-viewport checks", () => {
+  const apiOnly = makeBundle("s05-1-reviewable", items => {
+    items[0].assertions = [{ source: "api", description: "only api", expected: "200", actual: "200", passed: true }];
+  });
+  assert.ok(validateEvidenceBundle(apiOnly, "s05-1-reviewable").some(e => e.includes("DOM assertion")));
+
+  const noRole = makeBundle("s05-1-reviewable", items => { items[0].roles_used = []; });
+  assert.ok(validateEvidenceBundle(noRole, "s05-1-reviewable").some(e => e.includes("roles_used")));
+
+  const noId = makeBundle("s05-1-reviewable", items => { items[0].original_ids = { version: 1 }; });
+  assert.ok(validateEvidenceBundle(noId, "s05-1-reviewable").some(e => e.includes("event_id or case_id")));
+
+  const uuidOnlyVer = makeBundle("s05-1-reviewable", items => {
+    items[0].original_ids = { event_id: "e1", report_version_id: "00000000-0000-4000-8000-000000000001" };
+  });
+  assert.ok(validateEvidenceBundle(uuidOnlyVer, "s05-1-reviewable").some(e => e.includes("original version")));
+
+  const noHttp = makeBundle("s05-1-reviewable", items => { items[0].http_responses = []; });
+  assert.ok(validateEvidenceBundle(noHttp, "s05-1-reviewable").some(e => e.includes("http_responses")));
+
+  const offVp = makeBundle("s05-1-reviewable", items => {
+    items[0].viewport_checks[0].box.y = 880;
+    items[0].viewport_checks[0].box.height = 100;
+  });
+  assert.ok(validateEvidenceBundle(offVp, "s05-1-reviewable").some(e => e.includes("outside 1440x900")));
+});
+
+test("enforces not_run reason/prerequisites and failed item behavior", () => {
+  const badNotRun = makeBundle("s05-1-reviewable", items => {
+    items[0].status = "not_run";
+    items[0].not_run_reason = "";
+    items[0].missing_prerequisites = [];
+  });
+  assert.ok(validateEvidenceBundle(badNotRun, "s05-1-reviewable").some(e => e.includes("not_run_reason")));
+
+  const badFailed = makeBundle("s05-1-reviewable", items => {
+    items[0].status = "failed";
+    items[0].first_failure_assertion = "";
+    items[0].defect_classification = "unknown";
+  });
+  const failErrs = validateEvidenceBundle(badFailed, "s05-1-reviewable");
+  assert.ok(failErrs.some(e => e.includes("first_failure_assertion")));
+  assert.ok(failErrs.some(e => e.includes("defect_classification")));
+
+  const validFailed = makeBundle("s05-1-reviewable", items => {
+    items[0].status = "failed";
+    items[0].first_failure_assertion = "DOM text mismatch";
+    items[0].defect_classification = "product";
+  });
+  assert.deepEqual(validateEvidenceBundle(validFailed, "s05-1-reviewable"), []);
+  const { dir, receiptSha } = writeEvidenceDir(validFailed);
+  try {
+    assert.notEqual(runPyVerify(dir, receiptSha, "s05-1-reviewable").code, 0);
+    assert.equal(runPyVerify(dir, receiptSha, "s05-1-reviewable", { allowFailures: true }).code, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
