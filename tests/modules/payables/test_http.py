@@ -325,8 +325,10 @@ def test_approval_schema_rollback_and_original_key_recovery(case, client, monkey
     assert case.counts() == (1, 4, 4, 4)
 
 
-def test_default_bootstrap_has_just_one_m14_and_no_payable_route():
+def test_default_bootstrap_mounts_payables_once_inside_m14():
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
     assert [m.status for m in runtime.module_statuses if m.module_id == "M14"] == ["loaded"]
-    with TestClient(create_app(runtime)) as client:
-        assert client.get(f"{ROOT}/{uuid4()}", headers={"Authorization": OPERATOR}).status_code == 404
+    app = create_app(runtime)
+    assert set(app.openapi()["paths"][f"{ROOT}/{{payable_id}}"]) == {"get"}
+    with TestClient(app) as client:
+        problem(client.get(f"{ROOT}/{uuid4()}", headers={"Authorization": OPERATOR}), 404, "PAYABLE_NOT_FOUND")
