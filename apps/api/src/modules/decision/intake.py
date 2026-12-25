@@ -161,10 +161,10 @@ class DecisionIntake:
         if current.member_binding != source.member_binding:
             raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
 
-    def check_current_source(
+    def source_notice(
         self, source: PortfolioSource, event: dict[str, Any], now: datetime,
     ) -> MemberSourceQuarantined | None:
-        """An empty active-binding response cannot identify the cause of loss."""
+        """The source's own dated expiry or withdrawal of exactly this event version."""
         key = EventKey(source.tenant_id, **source.reference(), event_id=event["event_id"],
                        event_version=event["event_version"])
         try:
@@ -183,6 +183,15 @@ class DecisionIntake:
                 "決策來源已過期。" if expired else "決策來源已撤銷。",
                 source_time=notice.source_time, source_version=notice.version,
             )
+        return None
+
+    def check_current_source(
+        self, source: PortfolioSource, event: dict[str, Any], now: datetime,
+    ) -> MemberSourceQuarantined | None:
+        """An empty active-binding response cannot identify the cause of loss."""
+        notice = self.source_notice(source, event, now)
+        if notice is not None:
+            return notice
         if source.kind == "model":
             current = self._sources.get((source.tenant_id, source.portfolio_ref))
             if current != source:
@@ -307,26 +316,48 @@ class DecisionIntake:
                 ),
             )
 
+    def evidence_states(self, source: PortfolioSource, event: dict[str, Any]) -> list[dict[str, str]]:
+        """Each attachment as it can be read now, for display. ``verify_evidence`` decides."""
+        states = []
+        for ref in event["evidence"]:
+            try:
+                state = "available" if self._evidence_exists(source, ref) else "missing"
+            except Exception:
+                state = "unknown"
+            states.append({**ref, "state": state})
+        return states
+
+    @staticmethod
+    def content_anomalies(source: PortfolioSource, event: dict[str, Any], received_at: datetime) -> set[str]:
+        """What the received content shows by itself, without asking the source."""
+        return {name for name, found in (
+            ("entity_mismatch", event["portfolio"] != source.reference()),
+            ("time_reversed", not _times_in_order(source, event, received_at)),
+            ("missing_field", not event["rationale"].strip() or not event["evidence"]),
+        ) if found}
+
     def validate_new(
         self, source: PortfolioSource, event: dict[str, Any], received_at: datetime,
     ) -> list[dict[str, Any]]:
-        data_at = datetime.fromisoformat(event["data_at"])
-        decided_at = datetime.fromisoformat(event["decided_at"])
-        executed_at = datetime.fromisoformat(event["executed_at"]) if event["executed_at"] else None
-        research_at = datetime.fromisoformat(event["research_at"]) if event["research_at"] else None
-        if (
-            not data_at <= decided_at <= received_at
-            or executed_at is not None and (
-                source.kind != "model" or not decided_at <= executed_at <= received_at
-            )
-            or research_at is not None and not data_at <= research_at <= received_at
-        ):
+        if not _times_in_order(source, event, received_at):
             raise PlatformError(422, "DECISION_TIME_ORDER", "請核對資料、決策、模型執行、研究及接收時點。")
         if not event["rationale"].strip():
             raise PlatformError(422, "DECISION_RATIONALE_REQUIRED", "請提供決策理由。")
         changes = _holding_changes(event)
         self.verify_evidence(source, event)
         return changes
+
+
+def _times_in_order(source: PortfolioSource, event: dict[str, Any], received_at: datetime) -> bool:
+    data_at = datetime.fromisoformat(event["data_at"])
+    decided_at = datetime.fromisoformat(event["decided_at"])
+    executed_at = datetime.fromisoformat(event["executed_at"]) if event["executed_at"] else None
+    research_at = datetime.fromisoformat(event["research_at"]) if event["research_at"] else None
+    return (
+        data_at <= decided_at <= received_at
+        and (executed_at is None or source.kind == "model" and decided_at <= executed_at <= received_at)
+        and (research_at is None or data_at <= research_at <= received_at)
+    )
 
 
 _PROBLEM_DETAIL_MAX_LENGTH = 2000

@@ -15119,6 +15119,59 @@ paths:
           $ref: '#/components/responses/Error429'
         '503':
           $ref: '#/components/responses/Error503'
+  /decision-cases/{decision_case_id}/source-status:
+    get:
+      operationId: get_decision_source_status
+      summary: 查詢來源現況、附件可讀性、收件回執與已對客影響
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: decision_case_id
+        required: true
+        schema: *id001
+      x-module: M05
+      x-allowed-roles:
+      - analyst
+      - analyst_reviewer
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.get_decision_source_status
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionSourceStatus'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
   /decision-cases/{decision_case_id}/actions:
     post:
       operationId: act_on_decision_case
@@ -15545,7 +15598,7 @@ paths:
         required: false
         schema:
           type: string
-          enum: &id149
+          enum: &id153
           - module_data
           - mock_reconciliation
           default: module_data
@@ -15612,7 +15665,7 @@ paths:
       - in: path
         name: metric_id
         required: true
-        schema: &id141
+        schema: &id145
           type: string
           enum:
           - eligible_match_rate
@@ -15635,13 +15688,13 @@ paths:
       - in: query
         name: group
         required: false
-        schema: &id138
+        schema: &id142
           type: string
           maxLength: 200
       - in: query
         name: offset
         required: false
-        schema: &id140
+        schema: &id144
           type: integer
           minimum: 0
       - in: query
@@ -20131,7 +20184,7 @@ components:
           anyOf:
           - *id014
           - type: 'null'
-        state: &id134
+        state: &id138
           type: string
           enum:
           - draft
@@ -20241,7 +20294,7 @@ components:
         version: *id015
         created_at: *id013
         updated_at: *id013
-        allowed_actions: &id131
+        allowed_actions: &id135
           type: array
           items:
             type: string
@@ -20250,12 +20303,12 @@ components:
           minItems: 0
           maxItems: 40
         report_version_id: *id001
-        review_type: &id132
+        review_type: &id136
           type: string
           enum:
           - professional
           - compliance
-        decision: &id133
+        decision: &id137
           type: string
           enum:
           - approve
@@ -30836,6 +30889,11 @@ components:
       - link_research
       - supplement
       - assign_research
+      - query_source
+      - adopt_version
+      - decline
+      - set_deadline
+      - classify_anomaly
     DecisionDirection:
       type: string
       enum:
@@ -30848,7 +30906,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        kind:
+        kind: &id131
           type: string
           enum:
           - model
@@ -31010,6 +31068,8 @@ components:
         report_content_sha256: *id014
         signed_at: *id013
         published_at: *id013
+        support:
+          $ref: '#/components/schemas/DecisionResearchSupport'
       required:
       - report_id
       - report_version_id
@@ -31019,6 +31079,67 @@ components:
       - report_content_sha256
       - signed_at
       - published_at
+      description: support 為簽署證據所載的方向、假設、風險與適用時間；關聯時一併留存。舊關聯可能沒有此欄。
+    DecisionResearchSupport:
+      type: object
+      additionalProperties: false
+      properties:
+        direction:
+          type: string
+          enum:
+          - long
+          - short
+        supported_decision_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionDirection'
+          minItems: 1
+          maxItems: 5
+        as_of: *id013
+        valid_until: *id013
+        assumptions:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              id:
+                type: string
+                maxLength: 200
+              statement:
+                type: string
+                maxLength: 2000
+              valid_until: *id013
+            required:
+            - id
+            - statement
+            - valid_until
+          minItems: 1
+          maxItems: 100
+        risks:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              code:
+                type: string
+                maxLength: 200
+              summary:
+                type: string
+                maxLength: 2000
+            required:
+            - code
+            - summary
+          minItems: 1
+          maxItems: 100
+      required:
+      - direction
+      - supported_decision_types
+      - as_of
+      - valid_until
+      - assumptions
+      - risks
     DecisionConflict:
       type: object
       additionalProperties: false
@@ -31029,6 +31150,14 @@ components:
         resolved_at:
           anyOf:
           - *id013
+          - type: 'null'
+        resolution:
+          anyOf:
+          - type: string
+            enum:
+            - retained
+            - adopted
+            - declined
           - type: 'null'
         resolution_reason:
           anyOf:
@@ -31083,6 +31212,7 @@ components:
       - event_version
       - received_at
       - resolved_at
+      - resolution
       - resolution_reason
       - resolved_by
       - query_state
@@ -31093,6 +31223,56 @@ components:
       - source_time
       - queried_at
       description: 逐筆保存權威摘要、來源時間、查詢結果與處置人。查詢未知時 query_state 為 null，query_reason 記錄阻擋原因。
+    DecisionAnomaly:
+      type: object
+      additionalProperties: false
+      properties:
+        target_payload_sha256:
+          anyOf:
+          - *id014
+          - type: 'null'
+        open: *id002
+        system_classes:
+          type: array
+          items: &id132
+            type: string
+            enum:
+            - missing_field
+            - time_reversed
+            - entity_mismatch
+            - content_conflict
+          minItems: 0
+          maxItems: 4
+        added:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              anomaly_class: &id129
+                type: string
+                enum:
+                - missing_field
+                - time_reversed
+                - entity_mismatch
+              reason:
+                type: string
+                maxLength: 1000
+              recorded_by: *id001
+              recorded_at: *id013
+            required:
+            - anomaly_class
+            - reason
+            - recorded_by
+            - recorded_at
+          minItems: 0
+          maxItems: 3
+      required:
+      - target_payload_sha256
+      - open
+      - system_classes
+      - added
+      description: 每個重送內容一筆；target_payload_sha256 為 null 是案件本身的來源異常。system_classes 由系統依收件內容與核驗結果產生，added 為承辦補充，不影響處置與原始內容。
     DecisionTimelineEntry:
       type: object
       additionalProperties: false
@@ -31110,6 +31290,11 @@ components:
           - link_research
           - supplement
           - assign_research
+          - query_source
+          - adopt_version
+          - decline
+          - set_deadline
+          - classify_anomaly
         actor_id: *id001
         actor_role: &id128
           type: string
@@ -31152,10 +31337,164 @@ components:
           anyOf:
           - *id014
           - type: 'null'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionEvidenceItemInput'
+          minItems: 1
+          maxItems: 20
+        due_at: *id013
+        anomaly_class: *id129
       required:
       - action
       - reason
-      description: target_payload_sha256 於 retain_original 指定要處置的衝突版本；僅一筆待處理衝突時可省略。
+      description: target_payload_sha256 於 retain_original 或 adopt_version 指定要處置的衝突版本；僅一筆待處理衝突時可省略。items 與 due_at 供 request_evidence
+        列出缺項與要求回覆時間；due_at 於 set_deadline 為研究主管核定的處理期限。classify_anomaly 以 anomaly_class 補充分類，target_payload_sha256 指定重送內容，省略則為案件本身的來源異常；content_conflict
+        只由系統判定。
+    DecisionEvidenceItemInput:
+      type: object
+      additionalProperties: false
+      properties:
+        field: &id130
+          type: string
+          enum:
+          - evidence
+          - rationale
+          - assumptions
+          - risks
+          - data_at
+          - decided_at
+          - executed_at
+          - research_at
+          - before
+          - after
+          - portfolio
+        data_period:
+          type: string
+          minLength: 1
+          maxLength: 80
+        reference:
+          type: string
+          minLength: 1
+          maxLength: 200
+        note:
+          type: string
+          minLength: 1
+          maxLength: 300
+      required:
+      - field
+    DecisionEvidenceRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              field: *id130
+              data_period:
+                anyOf:
+                - type: string
+                  maxLength: 80
+                - type: 'null'
+              reference:
+                anyOf:
+                - type: string
+                  maxLength: 200
+                - type: 'null'
+              note:
+                anyOf:
+                - type: string
+                  maxLength: 300
+                - type: 'null'
+            required:
+            - field
+            - data_period
+            - reference
+            - note
+          minItems: 0
+          maxItems: 20
+        due_at:
+          anyOf:
+          - *id013
+          - type: 'null'
+        reason:
+          type: string
+          maxLength: 1000
+        requested_at: *id013
+        requested_by: *id001
+        resolved_at:
+          anyOf:
+          - *id013
+          - type: 'null'
+      required:
+      - items
+      - due_at
+      - reason
+      - requested_at
+      - requested_by
+      - resolved_at
+      description: items 為空代表由舊用戶端送出，只有原因文字。
+    DecisionDeadline:
+      type: object
+      additionalProperties: false
+      properties:
+        due_at: *id013
+        approved_by: *id001
+        approved_at: *id013
+        reason:
+          type: string
+          maxLength: 1000
+      required:
+      - due_at
+      - approved_by
+      - approved_at
+      - reason
+      description: 研究主管逐案核定。公司時效規則仍待核定，系統不推算期限。
+    DecisionNextStep:
+      type: string
+      enum:
+      - take
+      - select_research
+      - await_source
+      - query_source
+      - resolve_conflict
+      - assign_research
+      - continue_research
+      - closed
+    DecisionSupersededVersion:
+      type: object
+      additionalProperties: false
+      properties:
+        event:
+          $ref: '#/components/schemas/DecisionEventInput'
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionHoldingChange'
+          minItems: 1
+          maxItems: 400
+        received_at: *id013
+        replaced_at: *id013
+        replaced_by: *id001
+        reason:
+          type: string
+          maxLength: 1000
+        linked_research:
+          anyOf:
+          - $ref: '#/components/schemas/DecisionFormalResearch'
+          - type: 'null'
+      required:
+      - event
+      - changes
+      - received_at
+      - replaced_at
+      - replaced_by
+      - reason
+      - linked_research
+      description: 採用新版前的原始事件，內容與時點不變。
     DecisionCaseSummary:
       type: object
       additionalProperties: false
@@ -31170,7 +31509,7 @@ components:
           $ref: '#/components/schemas/DecisionPortfolioRef'
         instrument:
           $ref: '#/components/schemas/DecisionInstrument'
-        state: &id130
+        state: &id134
           type: string
           enum:
           - received
@@ -31178,6 +31517,7 @@ components:
           - needs_evidence
           - returned
           - handed_off
+          - declined
           - source_expired
           - source_withdrawn
         decided_at: *id013
@@ -31195,6 +31535,22 @@ components:
           anyOf:
           - *id001
           - type: 'null'
+        event_version: *id015
+        data_at: *id013
+        owner_actor_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        assigned_analyst_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        due_at:
+          anyOf:
+          - *id013
+          - type: 'null'
+        next_step:
+          $ref: '#/components/schemas/DecisionNextStep'
       required:
       - source_block
       - id
@@ -31209,6 +31565,12 @@ components:
       - decision_type
       - primary_change
       - linked_report_version_id
+      - event_version
+      - data_at
+      - owner_actor_id
+      - assigned_analyst_id
+      - due_at
+      - next_step
     DecisionMemberBinding:
       type: object
       additionalProperties: false
@@ -31240,9 +31602,10 @@ components:
       properties:
         event_id: *id001
         payload_sha256: *id014
-        reason_code: &id129
+        reason_code: &id133
           type: string
           enum:
+          - DECISION_SOURCE_SCOPE
           - DECISION_MEMBER_BINDING_MISSING
           - DECISION_MEMBER_BINDING_MISMATCH
           - DECISION_MEMBER_BINDING_INACTIVE
@@ -31262,6 +31625,16 @@ components:
           anyOf:
           - *id013
           - type: 'null'
+        portfolio_kind: *id131
+        event_version:
+          anyOf:
+          - *id015
+          - type: 'null'
+        system_classes:
+          type: array
+          items: *id132
+          minItems: 0
+          maxItems: 4
       required:
       - event_id
       - payload_sha256
@@ -31270,11 +31643,14 @@ components:
       - resolved_at
       - correlation_id
       - source_time
+      - portfolio_kind
+      - event_version
+      - system_classes
     DecisionSourceBlock:
       type: object
       additionalProperties: false
       properties:
-        reason_code: *id129
+        reason_code: *id133
         event_version:
           anyOf:
           - *id015
@@ -31360,8 +31736,8 @@ components:
           items:
             $ref: '#/components/schemas/DecisionActionCode'
           minItems: 0
-          maxItems: 8
-        state: *id130
+          maxItems: 13
+        state: *id134
         event:
           $ref: '#/components/schemas/DecisionEventInput'
         received_at: *id013
@@ -31433,6 +31809,27 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DecisionSourceBlock'
+        next_step:
+          anyOf:
+          - $ref: '#/components/schemas/DecisionNextStep'
+          - type: 'null'
+        deadline:
+          anyOf:
+          - $ref: '#/components/schemas/DecisionDeadline'
+          - type: 'null'
+        event_received_at: *id013
+        evidence_requests:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionEvidenceRequest'
+        superseded_versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionSupersededVersion'
+        anomalies:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionAnomaly'
       required:
       - id
       - tenant_id
@@ -31457,6 +31854,183 @@ components:
       - timeline
       - source_block
       - source_history
+      - next_step
+      - deadline
+      - event_received_at
+      - evidence_requests
+      - superseded_versions
+      - anomalies
+    DecisionSourceStatus:
+      type: object
+      additionalProperties: false
+      properties:
+        decision_case_id: *id001
+        case_version: *id015
+        checked_at: *id013
+        source:
+          type: object
+          additionalProperties: false
+          properties:
+            state:
+              type: string
+              enum:
+              - current
+              - expired
+              - withdrawn
+              - changed
+              - unknown
+            reason_code:
+              anyOf:
+              - *id133
+              - type: 'null'
+            source_time:
+              anyOf:
+              - *id013
+              - type: 'null'
+            source_version:
+              anyOf:
+              - *id015
+              - type: 'null'
+          required:
+          - state
+          - reason_code
+          - source_time
+          - source_version
+        evidence:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              asset_id: *id001
+              sha256: *id014
+              state:
+                type: string
+                enum:
+                - available
+                - missing
+                - unknown
+            required:
+            - asset_id
+            - sha256
+            - state
+          minItems: 0
+          maxItems: 30
+        receipt_count:
+          type: integer
+          minimum: 0
+        receipts:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              received_at: *id013
+              payload_sha256: *id014
+              kind:
+                type: string
+                enum:
+                - original
+                - duplicate
+                - conflict
+            required:
+            - received_at
+            - payload_sha256
+            - kind
+          minItems: 0
+          maxItems: 50
+        impact:
+          type: object
+          additionalProperties: false
+          properties:
+            state:
+              type: string
+              enum:
+              - none
+              - affected
+              - unknown
+            unsigned_reports:
+              anyOf:
+              - type: integer
+                minimum: 0
+              - type: 'null'
+            signed_reports:
+              anyOf:
+              - type: integer
+                minimum: 0
+              - type: 'null'
+            publications:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                properties:
+                  publication_id: *id001
+                  report_version_id: *id001
+                  state:
+                    type: string
+                    maxLength: 40
+                  recipient_count:
+                    type: integer
+                    minimum: 0
+                  event_sha256:
+                    anyOf:
+                    - *id014
+                    - type: 'null'
+                  published_at:
+                    anyOf:
+                    - *id013
+                    - type: 'null'
+                required:
+                - publication_id
+                - report_version_id
+                - state
+                - recipient_count
+                - event_sha256
+                - published_at
+          required:
+          - state
+          - unsigned_reports
+          - signed_reports
+          - publications
+        excluded_research:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              report_id: *id001
+              report_version_id: *id001
+              title:
+                type: string
+                maxLength: 300
+              version_number: *id015
+              reasons:
+                type: array
+                items:
+                  type: string
+                  maxLength: 200
+                minItems: 1
+                maxItems: 10
+            required:
+            - report_id
+            - report_version_id
+            - title
+            - version_number
+            - reasons
+          minItems: 0
+          maxItems: 50
+      required:
+      - decision_case_id
+      - case_version
+      - checked_at
+      - source
+      - evidence
+      - receipt_count
+      - receipts
+      - impact
+      - excluded_research
+      description: 讀取當下的來源、附件、收件回執、已簽研究與交付影響，以及未列入候選的報告原因。讀取不寫入案件；查不到時標示 unknown。
     ResearchArtifact:
       type: object
       additionalProperties: false
@@ -31594,10 +32168,10 @@ components:
         version: *id015
         created_at: *id013
         updated_at: *id013
-        allowed_actions: *id131
+        allowed_actions: *id135
         report_version_id: *id001
-        review_type: *id132
-        decision: *id133
+        review_type: *id136
+        decision: *id137
         reviewer_id: *id001
         reviewed_at: *id013
         report_content_sha256: *id014
@@ -31605,7 +32179,7 @@ components:
         checklist_result_asset_id: *id001
         disposition:
           anyOf:
-          - &id137
+          - &id141
             type: string
             enum:
             - approve
@@ -31642,7 +32216,7 @@ components:
         id: *id001
         version: *id015
         version_number: *id015
-        state: *id134
+        state: *id138
         created_at: *id013
         author_id: *id001
         change_summary:
@@ -31755,7 +32329,7 @@ components:
         allowed_upload: *id002
         allowed_reviews:
           type: array
-          items: &id136
+          items: &id140
             type: string
             enum:
             - professional
@@ -31792,7 +32366,7 @@ components:
           type: string
           minLength: 1
           maxLength: 65536
-        change_summary: &id135
+        change_summary: &id139
           type: string
           minLength: 1
           maxLength: 200
@@ -31810,7 +32384,7 @@ components:
           - type: 'null'
         title:
           anyOf:
-          - *id135
+          - *id139
           - type: 'null'
       required:
       - filename
@@ -31821,9 +32395,9 @@ components:
       type: object
       additionalProperties: false
       properties:
-        review_type: *id136
-        disposition: *id137
-        note: *id135
+        review_type: *id140
+        disposition: *id141
+        note: *id139
         checklist:
           type: object
           additionalProperties: false
@@ -31923,8 +32497,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        key: *id138
-        state: &id142
+        key: *id142
+        state: &id146
           type: string
           enum:
           - complete
@@ -31932,29 +32506,29 @@ components:
           - unavailable
           - segmented
           - restricted
-        value: &id143
+        value: &id147
           anyOf:
-          - &id139
+          - &id143
             type: string
             maxLength: 120
           - type: 'null'
-        numerator: &id144
+        numerator: &id148
           anyOf:
-          - *id139
+          - *id143
           - type: 'null'
-        denominator: &id145
+        denominator: &id149
           anyOf:
-          - *id139
+          - *id143
           - type: 'null'
-        observations: &id146
+        observations: &id150
           anyOf:
-          - *id140
+          - *id144
           - type: 'null'
-        pending: &id147
+        pending: &id151
           anyOf:
-          - *id140
+          - *id144
           - type: 'null'
-        gaps: &id148
+        gaps: &id152
           type: array
           items:
             type: string
@@ -31974,7 +32548,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        id: *id141
+        id: *id145
         title:
           type: string
           maxLength: 160
@@ -31993,13 +32567,13 @@ components:
           - ratio
           - minutes
           - TWD
-        state: *id142
-        value: *id143
-        numerator: *id144
-        denominator: *id145
-        observations: *id146
-        pending: *id147
-        gaps: *id148
+        state: *id146
+        value: *id147
+        numerator: *id148
+        denominator: *id149
+        observations: *id150
+        pending: *id151
+        gaps: *id152
         source_version:
           anyOf:
           - type: string
@@ -32033,12 +32607,12 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period: &id150
+        period: &id154
           $ref: '#/components/schemas/AnalyticsPeriod'
-        mode: &id151
+        mode: &id155
           type: string
-          enum: *id149
-        metric_version: &id152
+          enum: *id153
+        metric_version: &id156
           type: string
           maxLength: 80
         metrics:
@@ -32091,11 +32665,11 @@ components:
           type: string
           maxLength: 200
         at: *id013
-        numerator: *id139
-        denominator: *id139
+        numerator: *id143
+        denominator: *id143
         group:
           anyOf:
-          - *id138
+          - *id142
           - type: 'null'
         state:
           type: string
@@ -32122,10 +32696,10 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period: *id150
-        mode: *id151
-        metric_version: *id152
-        metric: *id141
+        period: *id154
+        mode: *id155
+        metric_version: *id156
+        metric: *id145
         source_version:
           type: string
           maxLength: 1000
@@ -32142,10 +32716,10 @@ components:
             maxLength: 400
           minItems: 0
           maxItems: 100
-        total: *id140
+        total: *id144
         next_offset:
           anyOf:
-          - *id140
+          - *id144
           - type: 'null'
       required:
       - period
@@ -32161,47 +32735,47 @@ components:
       type: object
       additionalProperties: false
       properties:
-        id: &id153
+        id: &id157
           type: string
           enum:
           - online_model
           - standard_advisory
           - guided_member
-        flows: &id154
+        flows: &id158
           type: object
           additionalProperties: false
           properties:
             receivable:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             collected:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             settled:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             psp_fee:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             prepaid:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             recognized:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             refunded:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             commission_paid:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
           required:
           - receivable
@@ -32212,29 +32786,29 @@ components:
           - recognized
           - refunded
           - commission_paid
-        costs: &id155
+        costs: &id159
           type: object
           additionalProperties: false
           properties:
             shared_research:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             ai:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             data:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             labor:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
             fulfilment:
               anyOf:
-              - *id139
+              - *id143
               - type: 'null'
           required:
           - shared_research
@@ -32244,11 +32818,11 @@ components:
           - fulfilment
         total_cost:
           anyOf:
-          - *id139
+          - *id143
           - type: 'null'
         contribution:
           anyOf:
-          - *id139
+          - *id143
           - type: 'null'
       required:
       - id
@@ -32273,9 +32847,9 @@ components:
           - commission_paid
         chain:
           anyOf:
-          - *id153
+          - *id157
           - type: 'null'
-        amount: *id139
+        amount: *id143
         currency:
           type: string
           maxLength: 3
@@ -32299,7 +32873,7 @@ components:
           - data
           - labor
           - fulfilment
-        source_cost: *id139
+        source_cost: *id143
         currency:
           type: string
           maxLength: 3
@@ -32309,8 +32883,8 @@ components:
             type: object
             additionalProperties: false
             properties:
-              chain: *id153
-              amount: *id139
+              chain: *id157
+              amount: *id143
               weight: *id015
             required:
             - chain
@@ -32330,9 +32904,9 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period: *id150
-        mode: *id151
-        metric_version: *id152
+        period: *id154
+        mode: *id155
+        metric_version: *id156
         currency:
           anyOf:
           - type: string
@@ -32359,21 +32933,21 @@ components:
             maxLength: 400
           minItems: 0
           maxItems: 100
-        consolidated: *id154
+        consolidated: *id158
         chains:
           type: array
           items:
             $ref: '#/components/schemas/AnalyticsChainEconomics'
           minItems: 0
           maxItems: 3
-        cost_totals: *id155
+        cost_totals: *id159
         total_cost:
           anyOf:
-          - *id139
+          - *id143
           - type: 'null'
         contribution:
           anyOf:
-          - *id139
+          - *id143
           - type: 'null'
         entries:
           type: array

@@ -51,6 +51,7 @@ DECISION = (
     ("POST", "/decision-events", "ingest_decision_event"),
     ("GET", "/decision-cases", "list_decision_cases"),
     ("GET", "/decision-cases/{decision_case_id}", "get_decision_case"),
+    ("GET", "/decision-cases/{decision_case_id}/source-status", "get_decision_source_status"),
     ("POST", "/decision-cases/{decision_case_id}/actions", "act_on_decision_case"),
 )
 # Keep the adapter actor fixed but make the development signature invalid.

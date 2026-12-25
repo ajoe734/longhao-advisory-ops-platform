@@ -4201,6 +4201,24 @@
   },
   {
     "module": "M05",
+    "method": "get",
+    "path": "/decision-cases/{decision_case_id}/source-status",
+    "operation_id": "get_decision_source_status",
+    "request": null,
+    "response": "DecisionSourceStatus",
+    "summary": "查詢來源現況、附件可讀性、收件回執與已對客影響",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
     "method": "post",
     "path": "/decision-cases/{decision_case_id}/actions",
     "operation_id": "act_on_decision_case",

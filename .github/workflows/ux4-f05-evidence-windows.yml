@@ -1,0 +1,142 @@
+name: UX4 F05 Windows evidence
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux4-f05-evidence-windows.yml"
+      - "tools/ux4-f05-evidence/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  f05-evidence-windows:
+    # The collector uses only synthetic identities and 127.0.0.1 inside this
+    # hosted runner. Do not run it for forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PRODUCT_SHA: 7f55abe49da7a4e7d9dd9e32e6c6b44ddb27e4d9
+      CANDIDATE_SHA: 505111d05c5473ad18bb19228a902c55c797fdc2
+      PYTHONUTF8: "1"
+    steps:
+      - name: Keep checked out bytes and long paths unchanged
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Check out the evidence tool with full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TOOL_SHA }}
+          path: tool
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the merged PR 119 product
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.15.0"
+          package-manager-cache: false
+
+      - name: Bind the tool, PR 119 and the product
+        run: |
+          set -euo pipefail
+          test "$(git -C tool rev-parse HEAD)" = "$TOOL_SHA"
+          test "$(git -C product rev-parse HEAD)" = "$PRODUCT_SHA"
+          git -C tool fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev \
+            +refs/pull/119/head:refs/remotes/origin/pr/119
+          test "$(git -C tool rev-parse refs/remotes/origin/pr/119)" = "$CANDIDATE_SHA"
+          status=0
+          python -B tool/tools/ux4-f05-evidence/verify.py bind --tool-sha "$TOOL_SHA" --product product || status=$?
+          {
+            echo "### UX4-UAT-F05-ENCODING on a hosted Windows runner"
+            echo
+            echo "- Run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT"
+            echo "- Tool $TOOL_SHA"
+            echo "- Product $PRODUCT_SHA"
+            echo "- PR 119 candidate $CANDIDATE_SHA"
+            echo "- verify.py bind exit code $status"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Test the verifier
+        run: python -B tool/tools/ux4-f05-evidence/test_verify.py -v
+
+      - name: Run the regression, the build and headed Edge
+        id: collect
+        timeout-minutes: 50
+        env:
+          # The default TEMP is an 8.3 short path.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/f05"
+          status=0
+          node tool/tools/ux4-f05-evidence/capture.mjs --product product --out "$RUNNER_TEMP/f05/evidence" \
+            --tool-sha "$TOOL_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            2>&1 | tee "$RUNNER_TEMP/f05/console.txt" || status=$?
+          # Take the digest from the console, never from the evidence files.
+          digest=$(sed -n 's/^Independent receipt SHA-256 \([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$RUNNER_TEMP/f05/console.txt")
+          echo "receipt=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "- capture.mjs exit code $status"
+            echo "- Independent receipt SHA-256 (console) ${digest:-missing}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Check the evidence with the console digest
+        env:
+          RECEIPT_SHA: ${{ steps.collect.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          status=0
+          python -B tool/tools/ux4-f05-evidence/verify.py check "$RUNNER_TEMP/f05/evidence" --sha256 "$RECEIPT_SHA" \
+            --tool-sha "$TOOL_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            2>&1 | tee "$RUNNER_TEMP/f05/check.txt" || status=$?
+          {
+            echo "- verify.py check exit code $status"
+            sed 's/^/- /' "$RUNNER_TEMP/f05/check.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      # A failure keeps the job red. The originals are uploaded either way.
+      - name: Record a failure outside the evidence
+        if: failure() || cancelled()
+        run: |
+          mkdir -p "$RUNNER_TEMP/f05"
+          {
+            echo "job: ${{ job.status }}"
+            echo "collect: ${{ steps.collect.outcome }}"
+          } | tee "$RUNNER_TEMP/f05/failure.txt" >> "$GITHUB_STEP_SUMMARY"
+          cp -r "$LOCALAPPDATA/npm-cache/_logs" "$RUNNER_TEMP/f05/npm-logs" || true
+
+      - name: Upload the original evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ux4-f05-evidence-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
+          path: ${{ runner.temp }}/f05/
