@@ -98,6 +98,19 @@ node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflo
 | `tests/e2e/ux5_uat/test_catalog.py` | `69dfa236` 加畫面修改 | 38 | 37 | 0 | 未解，原因見下節 `receipt.py` |
 | 文件、契約、SQL、公開庫檢查 | `2620a21f` | 4 | 0 | 0 | 四個 `scripts/` 檢查 |
 
+## Hosted CI 結果
+
+[PR #565](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/565) 的 `56fcfab356e2e0b6d432886e4e30cde4fea6c66d`，[執行紀錄 51694261753](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51694261753)：
+
+| Job | 結果 | 內容 |
+| --- | --- | --- |
+| `contracts-and-documentation` | 通過 | 含 `qa`、`tests/e2e/ux4_uat`、各模組測試與建置 |
+| `database-runtime-and-isolation` | 通過 | PG16 |
+| `ux5-browser-evidence` 三項 | 通過 | 診斷與退款，不含目錄 |
+| `ux5-uat` | 失敗 | DOM 測試 3433 項全過；離線收據 1144 通過、38 失敗（`test_catalog.py` 37 項、`test_runner.py` 1 項） |
+
+`ux5-uat` 的 S02.1 Chrome 情境在 1280、1440、1600×900 三種寬度各 17 步，互動都通過並留有截圖。收據核對因 `different catalog intake` 回 `BLOCKED`，所以這份瀏覽器結果還不能當驗收證據。38 項離線失敗是同一原因，見下節 `receipt.py`。
+
 ## 需要其他卡配合
 
 | 對象 | 內容 |
@@ -109,7 +122,7 @@ node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflo
 ## 未驗與 TBD
 
 - 組裝後的端到端結果未驗。組裝應用目前對服務影響一律回 403，見 QA5 `composed_host_still_refuses_the_unassigned_scope`，需等 UX5-DECISION 接線。
-- 1440×900 的真實瀏覽器版面未驗。本機只跑 DOM 行為測試，不能證明版面；畫面需由 hosted CI 與 Windows 環境補驗。
+- 1440×900 真實瀏覽器只跑過 S02.1 的清單、詳情與無權限畫面，且收據尚未成立。S02.2 與三條子流程只有 DOM 行為測試，版面未驗，需由 Windows 驗收環境補跑。
 - 正式身分的 scope 發放對象、過期門檻、審查期限均為 TBD。
 - 真實 Pantheon 與 LegendFlow 目錄同步未驗，測試使用合成來源與合成回執。
 - `operational_acceptance_sha`、`ux_v5_acceptance_report` 仍缺件，需合併後補。
