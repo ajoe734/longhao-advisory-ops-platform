@@ -1015,7 +1015,7 @@ op('M14','post','/operations/recovery/{original_id}/actions','act_on_provider_re
 DECISION_KIND = enum('model','member')
 DECISION_STATE = enum('received','opened','needs_evidence','returned','handed_off','declined','source_expired','source_withdrawn')
 DECISION_ACTIONS = ('take','request_evidence','return_to_source','reopen','retain_original','link_research','supplement','assign_research',
-    'query_source','adopt_version','decline','set_deadline')
+    'query_source','adopt_version','decline','set_deadline','classify_anomaly')
 S['DecisionActionCode'] = enum(*DECISION_ACTIONS)
 S['DecisionDirection'] = enum('entry','increase','decrease','exit','rebalance')
 DECISION_ROLE = enum('pantheon_adapter','analyst','research_supervisor')
@@ -1056,13 +1056,19 @@ add('DecisionConflict',{'payload_sha256':SHA,'event_version':POS,'received_at':T
     'changed_fields':nullable(arr(DECISION_CODE,0,20)),'conflicting_rationale':nullable(string(maxlen=2000)),
     'source_time':nullable(T),'queried_at':nullable(T)},
     d='逐筆保存權威摘要、來源時間、查詢結果與處置人。查詢未知時 query_state 為 null，query_reason 記錄阻擋原因。')
+DECISION_ANOMALY_CLASS = enum('missing_field','time_reversed','entity_mismatch','content_conflict')
+DECISION_ADDED_CLASS = enum('missing_field','time_reversed','entity_mismatch')
+add('DecisionAnomaly',{'target_payload_sha256':nullable(SHA),'open':B,'system_classes':arr(DECISION_ANOMALY_CLASS,0,4),
+    'added':arr(obj({'anomaly_class':DECISION_ADDED_CLASS,'reason':string(maxlen=1000),'recorded_by':U,'recorded_at':T}),0,3)},
+    d='每個重送內容一筆；target_payload_sha256 為 null 是案件本身的來源異常。system_classes 由系統依收件內容與核驗結果產生，added 為承辦補充，不影響處置與原始內容。')
 add('DecisionTimelineEntry',{'action':enum('receive','quarantine',*DECISION_ACTIONS),'actor_id':U,'actor_role':DECISION_ROLE,
     'next_role':nullable(DECISION_ROLE),'reason':nullable(string(maxlen=1000)),'recorded_at':T,'correlation_id':U})
 add('DecisionInboxAction',{'action':ref('DecisionActionCode'),'reason':{'type':'string','minLength':1,'maxLength':1000},
     'report_version_id':U,'analyst_id':U,'target_payload_sha256':nullable(SHA),
-    'items':arr(ref('DecisionEvidenceItemInput'),1,20),'due_at':T},['action','reason'],
+    'items':arr(ref('DecisionEvidenceItemInput'),1,20),'due_at':T,'anomaly_class':DECISION_ADDED_CLASS},['action','reason'],
     d='target_payload_sha256 於 retain_original 或 adopt_version 指定要處置的衝突版本；僅一筆待處理衝突時可省略。'
-      'items 與 due_at 供 request_evidence 列出缺項與要求回覆時間；due_at 於 set_deadline 為研究主管核定的處理期限。')
+      'items 與 due_at 供 request_evidence 列出缺項與要求回覆時間；due_at 於 set_deadline 為研究主管核定的處理期限。'
+      'classify_anomaly 以 anomaly_class 補充分類，target_payload_sha256 指定重送內容，省略則為案件本身的來源異常；content_conflict 只由系統判定。')
 DECISION_EVIDENCE_FIELD = enum('evidence','rationale','assumptions','risks','data_at','decided_at','executed_at','research_at',
     'before','after','portfolio')
 add('DecisionEvidenceItemInput',{'field':DECISION_EVIDENCE_FIELD,'data_period':{'type':'string','minLength':1,'maxLength':80},
@@ -1088,7 +1094,7 @@ add('DecisionMemberBinding',{'member_id':U,'customer_id':U,'approved_agent_ref':
     'authorization_id':U,'authorization_version':POS,'profile_id':U,'profile_version':POS,'entitlement_id':U,'entitlement_version':POS})
 add('DecisionSourceQuarantine',{'event_id':U,'payload_sha256':SHA,'reason_code':DECISION_SOURCE_REASON,
     'received_at':T,'resolved_at':nullable(T),'correlation_id':U,'source_time':nullable(T),
-    'portfolio_kind':DECISION_KIND,'event_version':nullable(POS)})
+    'portfolio_kind':DECISION_KIND,'event_version':nullable(POS),'system_classes':arr(DECISION_ANOMALY_CLASS,0,4)})
 add('DecisionSourceBlock',{'reason_code':DECISION_SOURCE_REASON,'event_version':nullable(POS),
     'source_version':nullable(POS),'source_time':nullable(T),'blocked_at':T,'resolved_at':nullable(T)},
     d='既有案件在接案後才被來源權威判定過期或撤銷時的終態證據，獨立於新事件入件的 source_quarantine。')
@@ -1103,7 +1109,8 @@ resource('DecisionCase',{'state':DECISION_STATE,'event':ref('DecisionEventInput'
     'source_block':nullable(ref('DecisionSourceBlock')),'source_history':{'type':'array','items':ref('DecisionSourceBlock')},
     'next_step':nullable(ref('DecisionNextStep')),'deadline':nullable(ref('DecisionDeadline')),'event_received_at':T,
     'evidence_requests':{'type':'array','items':ref('DecisionEvidenceRequest')},
-    'superseded_versions':{'type':'array','items':ref('DecisionSupersededVersion')}})
+    'superseded_versions':{'type':'array','items':ref('DecisionSupersededVersion')},
+    'anomalies':{'type':'array','items':ref('DecisionAnomaly')}})
 S['DecisionCase']['properties']['allowed_actions'] = arr(ref('DecisionActionCode'),0,len(DECISION_ACTIONS))
 add('DecisionSourceStatus',{'decision_case_id':U,'case_version':POS,'checked_at':T,
     'source':obj({'state':enum('current','expired','withdrawn','changed','unknown'),'reason_code':nullable(DECISION_SOURCE_REASON),

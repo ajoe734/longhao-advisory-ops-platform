@@ -1,7 +1,7 @@
 import { StatePanel } from "../../shell/states";
-import type { Conflict, DecisionCase, EvidenceRequest, FormalResearch, QueryResult, SourceStatus } from "./api";
+import type { Anomaly, Conflict, DecisionCase, EvidenceRequest, FormalResearch, QueryResult, SourceStatus } from "./api";
 import {
-  directionLabels, dueText, errorReference, evidenceFieldLabels, isUnanswered, kindLabel, nextStepLabels,
+  anomalyLabels, directionLabels, dueText, errorReference, evidenceFieldLabels, isUnanswered, kindLabel, nextStepLabels,
   sourceReasonLabels, sourceStateLabels, stateLabels, timeText,
 } from "./view";
 import type { Result } from "./view";
@@ -75,6 +75,29 @@ export function CaseState({ detail, impact, query }: {
       release={`補件可讀取並重新驗證；要求回覆時間 ${asked?.due_at ? timeText(asked.due_at) : "未提供"}`} />;
   }
   return null;
+}
+
+export function anomalyName(row: Anomaly, detail: DecisionCase): string {
+  if (!row.target_payload_sha256) return "本案來源";
+  const resent = detail.conflicts.find((item) => item.payload_sha256 === row.target_payload_sha256);
+  return `重送版本${resent ? ` v${resent.event_version}` : ""} · ${row.target_payload_sha256.slice(0, 12)}…`;
+}
+
+/** What is wrong, as the system found it, with whatever a person added kept apart. */
+export function AnomalyClasses({ detail }: { detail: DecisionCase }) {
+  const rows = detail.anomalies ?? [];
+  if (!rows.length) return null;
+  return <section aria-label="異常分類">
+    <h4>異常分類</h4>
+    <dl className="decision-facts">{rows.map((row) => <div className="decision-evidence" key={row.target_payload_sha256 ?? "case"}>
+      <dt>{anomalyName(row, detail)}</dt>
+      <dd>系統分類：{row.system_classes.map((name) => anomalyLabels[name]).join("、") || "未歸類，原因見來源阻擋與處理紀錄"}
+        {!row.open && "（已結束）"}
+        {row.added.length > 0 && <ul>{row.added.map((note) => <li key={note.anomaly_class}>
+          承辦補充：{anomalyLabels[note.anomaly_class]} · {note.recorded_by} · {timeText(note.recorded_at)}：{note.reason}
+        </li>)}</ul>}</dd>
+    </div>)}</dl>
+  </section>;
 }
 
 function Disposition({ row, current }: { row: Conflict; current: number }) {

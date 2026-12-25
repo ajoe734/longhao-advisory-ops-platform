@@ -104,7 +104,8 @@
             "query_source",
             "adopt_version",
             "decline",
-            "set_deadline"
+            "set_deadline",
+            "classify_anomaly"
           ]
         },
         "state": {

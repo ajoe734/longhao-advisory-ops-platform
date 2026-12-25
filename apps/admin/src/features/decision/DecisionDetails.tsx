@@ -4,13 +4,13 @@ import { useDraft } from "../../shell/drafts";
 import { idempotencyKey } from "../../shell/runtime";
 import { confirmImpact, StatePanel } from "../../shell/states";
 import { DecisionApi, DecisionProblem } from "./api";
-import type { ActionRequest, DecisionCase, EvidenceField, InboxAction, SourceStatus, VersionedCase } from "./api";
+import type { ActionRequest, AddedClass, DecisionCase, EvidenceField, InboxAction, SourceStatus, VersionedCase } from "./api";
 import {
-  CaseBrief, CaseState, EvidenceRequests, ExcludedResearch, impactText, ResearchFit, SourceBlocks, SourceStatusPanel,
+  AnomalyClasses, anomalyName, CaseBrief, CaseState, EvidenceRequests, ExcludedResearch, impactText, ResearchFit, SourceBlocks, SourceStatusPanel,
   VersionHistory,
 } from "./SourceRepair";
 import {
-  actionLabels, directionLabels, errorReference, errorText, evidenceFieldLabels, isDenied, kindLabel, roleLabels,
+  actionLabels, addedClassLabels, directionLabels, errorReference, errorText, evidenceFieldLabels, isDenied, kindLabel, roleLabels,
   timeText, useDecisionQuery,
 } from "./view";
 
@@ -105,7 +105,8 @@ function CaseDetails({ api, id, onChanged, onClose }: DetailsProps) {
     const body = saved?.attempt.body;
     if (body && body.action !== "query_source") {
       setDraft({
-        ...EMPTY_DRAFT, action: body.action, reason: body.reason, target: body.target_payload_sha256 ?? "",
+        ...EMPTY_DRAFT, action: body.action, reason: body.reason,
+        target: body.target_payload_sha256 ?? (body.action === "classify_anomaly" ? OWN_SOURCE : ""), anomaly: body.anomaly_class ?? "",
         report: body.report_version_id ?? "", analyst: body.analyst_id ?? "",
         items: (body.items ?? []).map((item) => ({ ...BLANK_ITEM, ...item })), due: body.due_at?.slice(0, 16) ?? "",
       });
@@ -156,6 +157,7 @@ function CaseDetails({ api, id, onChanged, onClose }: DetailsProps) {
       const handedOver = action === "link_research" || action === "supplement";
       setNotice(handedOver && updated.review_case_id ? "已建立研究覆核交接，可開啟研究案件。"
         : action === "query_source" ? "原事件查詢已記錄，請看下方核驗結果。"
+        : action === "classify_anomaly" ? "已補充異常分類，案件仍維持原來的阻擋與處置步驟。"
         : action === "adopt_version" ? "已採用新版並重新校驗，原版本保留於對照區。"
         : "已更新案件，請查看紀錄。");
       // Asking the source is not the action the person was drafting.
@@ -227,12 +229,14 @@ function CaseDetails({ api, id, onChanged, onClose }: DetailsProps) {
 
 type DraftItem = { field: EvidenceField | ""; data_period: string; reference: string; note: string };
 type Draft = {
-  action: InboxAction | ""; reason: string; report: string; analyst: string; target: string;
+  action: InboxAction | ""; reason: string; report: string; analyst: string; target: string; anomaly: AddedClass | "";
   items: DraftItem[]; due: string; seenVersion: number | null;
 };
 const BLANK_ITEM: DraftItem = { field: "", data_period: "", reference: "", note: "" };
+// Stands for the case's own source where a resent version would be named by its digest.
+const OWN_SOURCE = "case";
 const EMPTY_DRAFT: Draft = {
-  action: "", reason: "", report: "", analyst: "", target: "", items: [], due: "", seenVersion: null,
+  action: "", reason: "", report: "", analyst: "", target: "", anomaly: "", items: [], due: "", seenVersion: null,
 };
 
 function DecisionFacts({ detail, status }: { detail: DecisionCase; status: SourceStatus | null }) {
@@ -292,6 +296,7 @@ function DecisionFacts({ detail, status }: { detail: DecisionCase; status: Sourc
         </div>)}
       </dl>
     </details>
+    <AnomalyClasses detail={detail} />
     <VersionHistory detail={detail} />
     <EvidenceRequests rows={detail.evidence_requests ?? []} />
     <SourceBlocks detail={detail} />
@@ -345,11 +350,17 @@ function DecisionActionForm({ snapshot, status, draft, setDraft, pending, send, 
   pending: Pending | null; send: (command: NewCommand | Pending) => Promise<void>; query?: () => void; onRefresh: () => void;
 }) {
   const { value, etag } = snapshot;
+  const classifiable = (value.anomalies ?? []).filter((row) => row.open).map((row) => ({
+    key: row.target_payload_sha256 ?? OWN_SOURCE, name: anomalyName(row, value),
+    classes: (Object.keys(addedClassLabels) as AddedClass[]).filter((name) =>
+      !row.system_classes.includes(name) && !row.added.some((note) => note.anomaly_class === name)),
+  })).filter((row) => row.classes.length > 0);
   const choices = value.allowed_actions.filter((item) => item !== "query_source" &&
+    (item !== "classify_anomaly" || classifiable.length > 0) &&
     (item !== "link_research" || value.formal_research.length > 0) &&
     (item !== "assign_research" || value.eligible_analysts.length > 0),
   );
-  const { action, reason, report, analyst, target, items, due } = draft;
+  const { action, reason, report, analyst, target, anomaly, items, due } = draft;
   // The first edit pins the version it was written against, so a later one is always compared.
   const edit = (change: Partial<Draft>) =>
     setDraft((current) => ({ ...current, seenVersion: current.seenVersion ?? value.version, ...change }));
@@ -361,14 +372,16 @@ function DecisionActionForm({ snapshot, status, draft, setDraft, pending, send, 
     ? unresolved.filter((row) => row.query_state === "confirmed" && row.event_version >= value.event.event_version) : unresolved;
   const targeted = action === "retain_original" || action === "adopt_version";
   const pendingConflicts = targetsFor(action);
+  const addable = classifiable.find((row) => row.key === target)?.classes ?? [];
   // A target pinned against an earlier read of the case (including the one
   // auto-filled below when only a single version was pending) must still be
   // one of the CURRENT pending versions after any reload; otherwise the
   // operator's typed reason would silently resolve a different, unreviewed
   // version instead of the one they actually looked at.
   useEffect(() => {
-    if (targeted && target && !pendingConflicts.some((row) => row.payload_sha256 === target)) {
-      setDraft((current) => ({ ...current, action: "", target: "" }));
+    if (targeted && target && !pendingConflicts.some((row) => row.payload_sha256 === target)
+      || action === "classify_anomaly" && target && !classifiable.some((row) => row.key === target)) {
+      setDraft((current) => ({ ...current, action: "", target: "", anomaly: "" }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value.version]);
@@ -377,6 +390,7 @@ function DecisionActionForm({ snapshot, status, draft, setDraft, pending, send, 
     || (action === "link_research" && !value.formal_research.some((row) => row.report_version_id === report))
     || (action === "assign_research" && !value.eligible_analysts.some((row) => row.actor_id === analyst))
     || (targeted && !pendingConflicts.some((row) => row.payload_sha256 === target))
+    || (action === "classify_anomaly" && (!anomaly || !addable.includes(anomaly)))
     || (action === "request_evidence" && (!items.length || items.some((item) => !item.field) || !due))
     || (action === "set_deadline" && !due);
   const overdue = due !== "" && !(new Date(dueTime(due)).getTime() > Date.now());
@@ -394,6 +408,10 @@ function DecisionActionForm({ snapshot, status, draft, setDraft, pending, send, 
     if (action === "link_research") body.report_version_id = report;
     if (action === "assign_research") body.analyst_id = analyst;
     if (targeted && target) body.target_payload_sha256 = target;
+    if (action === "classify_anomaly" && anomaly) {
+      body.anomaly_class = anomaly;
+      if (target !== OWN_SOURCE) body.target_payload_sha256 = target;
+    }
     if (action === "request_evidence") {
       body.items = items.map((item) => ({
         field: item.field as EvidenceField,
@@ -428,9 +446,10 @@ function DecisionActionForm({ snapshot, status, draft, setDraft, pending, send, 
           // hidden because there is only one -- later reconfirmation then
           // has something concrete to re-validate against, instead of a
           // blank slot the server silently fills with whatever is pending.
-          const targets = next === "retain_original" || next === "adopt_version" ? targetsFor(next) : [];
+          const targets = next === "retain_original" || next === "adopt_version" ? targetsFor(next).map((row) => row.payload_sha256)
+            : next === "classify_anomaly" ? classifiable.map((row) => row.key) : [];
           edit({
-            action: next, target: targets.length === 1 ? targets[0]?.payload_sha256 ?? "" : "",
+            action: next, target: targets.length === 1 ? targets[0] ?? "" : "", anomaly: "",
             items: next === "request_evidence" && !items.length ? [BLANK_ITEM] : items,
           });
         }}>
@@ -460,6 +479,21 @@ function DecisionActionForm({ snapshot, status, draft, setDraft, pending, send, 
           </option>)}
         </select>
       </label>}
+      {action === "classify_anomaly" && <>
+        {classifiable.length > 1 && <label>分類對象
+          <select required value={target} onChange={(event) => edit({ target: event.target.value, anomaly: "" })}>
+            <option value="">請選擇異常對象</option>
+            {classifiable.map((row) => <option key={row.key} value={row.key}>{row.name}</option>)}
+          </select>
+        </label>}
+        <label>補充分類
+          <select required value={anomaly} onChange={(event) => edit({ anomaly: event.target.value as AddedClass | "" })}>
+            <option value="">請選擇</option>
+            {addable.map((name) => <option key={name} value={name}>{addedClassLabels[name]}</option>)}
+          </select>
+        </label>
+        <p>系統分類保留不變。補充後不能移除，也不會處置衝突或修改原始內容。</p>
+      </>}
       {action === "request_evidence" && <>
         {items.map((item, index) => <fieldset className="decision-item" key={index}>
           <legend>補充項目 {index + 1}</legend>

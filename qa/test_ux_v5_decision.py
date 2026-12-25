@@ -163,6 +163,70 @@ def test_the_original_event_can_be_queried_without_deciding(platform, monkeypatc
     assert workspace(client, path).json()["allowed_upload"]
 
 
+def anomaly(record, target=None):
+    (found,) = [row for row in record.json()["anomalies"] if row["target_payload_sha256"] == target]
+    return found["system_classes"], [note["anomaly_class"] for note in found["added"]], found["open"]
+
+
+@pytest.mark.parametrize("found", ["content", "missing", "time", "entity"])
+def test_each_conflict_is_classified_by_the_system_and_a_person_only_adds_to_it(platform, found):
+    client, world = platform
+    event = event_from(client, "model")
+    case_id = receive(client, world, event)["decision_case_id"]
+    change, system = {
+        "content": ({}, []),
+        "missing": ({"evidence": [{"asset_id": str(uuid4()), "sha256": "0" * 64}]}, ["missing_field"]),
+        "time": ({"data_at": wire_time(datetime.fromisoformat(event["decided_at"]) + timedelta(seconds=1))}, ["time_reversed"]),
+        "entity": ({"portfolio": {**event["portfolio"], "owner_ref": "OTHER-COMPANY-SYN"}}, ["entity_mismatch"]),
+    }[found]
+    isolate(client, world, event, event_version=2, rationale="不同內容（合成）", **change)
+    record = read(client, case_id, SUPERVISOR)
+    (conflict,) = record.json()["conflicts"]
+    target, system = conflict["payload_sha256"], ["content_conflict", *system]
+    assert anomaly(record, target) == (system, [], True)
+
+    added = next(name for name in ("entity_mismatch", "time_reversed") if name not in system)
+    refuse(client, world, read(client, case_id), "classify_anomaly", 409, "DECISION_ACTION_UNAVAILABLE",
+           anomaly_class=added, target_payload_sha256=target)
+    refuse(client, world, record, "classify_anomaly", 422, "DECISION_ACTION_INVALID", SUPERVISOR, target_payload_sha256=target)
+    refuse(client, world, record, "classify_anomaly", 422, "DECISION_SCHEMA_INVALID", SUPERVISOR,
+           anomaly_class="content_conflict", target_payload_sha256=target)
+    for wrong in ({}, {"target_payload_sha256": "f" * 64}):
+        refuse(client, world, record, "classify_anomaly", 409, "DECISION_ANOMALY_TARGET_UNAVAILABLE", SUPERVISOR,
+               anomaly_class=added, **wrong)
+    fields = {"anomaly_class": added, "target_payload_sha256": target, "reason": "人工比對原始文件（合成）"}
+    noted = commit(client, world, record, "classify_anomaly", SUPERVISOR, key=f"b-classify-{found}", **fields)
+    assert anomaly(noted, target) == (system, [added], True)
+    # Naming the anomaly settles nothing and rewrites nothing.
+    for name in ("event", "conflicts", "conflict_pending", "next_step", "state", "allowed_actions"):
+        assert noted.json()[name] == record.json()[name], name
+    note = next(row for row in noted.json()["anomalies"] if row["target_payload_sha256"] == target)["added"][0]
+    assert (note["recorded_by"], note["reason"]) == (SUPERVISOR_ID, "人工比對原始文件（合成）")
+    audit = world.service("M05", "delivery_decisions").repository.snapshot().audit_events[-1]
+    assert (audit["action"], audit["anomaly_class"], audit["target_payload_sha256"]) == ("classify_anomaly", added, target)
+    for known in (added, system[-1]):
+        if known != "content_conflict":
+            refuse(client, world, noted, "classify_anomaly", 409, "DECISION_ANOMALY_RECORDED", SUPERVISOR,
+                   anomaly_class=known, target_payload_sha256=target)
+    kept = commit(client, world, noted, "retain_original", SUPERVISOR)
+    assert anomaly(kept, target) == (system, [added], False)
+    replay(client, world, record, "classify_anomaly", f"b-classify-{found}", noted, SUPERVISOR, **fields)
+
+
+def test_the_time_order_class_does_not_depend_on_the_source_answering(platform, monkeypatch):
+    client, world = platform
+    event = event_from(client, "member")
+    case_id = receive(client, world, event)["decision_case_id"]
+    intake = world.service("M05", "delivery_decisions").intake
+    monkeypatch.setattr(intake._member_lookup, "lookup", unanswered)
+    late = wire_time(datetime.fromisoformat(event["decided_at"]) + timedelta(seconds=1))
+    problem(post_event(client, {**event, "data_at": late}), 503, "DECISION_SOURCE_QUERY_UNKNOWN")
+    record = read(client, case_id, SUPERVISOR)
+    (conflict,) = record.json()["conflicts"]
+    assert conflict["query_state"] is None
+    assert anomaly(record, conflict["payload_sha256"]) == (["content_conflict", "time_reversed"], [], True)
+
+
 def test_a_confirmed_version_is_adopted_on_the_same_research_and_the_old_one_is_kept(platform):
     client, world = platform
     event = event_from(client, "model")
@@ -268,6 +332,37 @@ def test_missing_items_are_named_and_the_supplied_version_returns_to_the_same_ca
     assert adopted.json()["superseded_versions"][0]["event"]["data_at"] == event["data_at"]
     handed = commit(client, world, read(client, record.json()["id"]), "supplement", handoff=True)
     assert handed.json()["id"] == record.json()["id"]
+
+
+def test_the_holder_classifies_a_case_whose_own_source_is_in_question(platform):
+    client, world = platform
+    record = read(client, receive(client, world, event_from(client, "model"))["decision_case_id"])
+    taken = commit(client, world, record, "take")
+    assert taken.json()["anomalies"] == []
+    refuse(client, world, taken, "classify_anomaly", 409, "DECISION_ACTION_UNAVAILABLE", anomaly_class="time_reversed")
+    asked = commit(client, world, taken, "request_evidence", items=[{"field": "evidence"}], due_at=later(days=1))
+    assert anomaly(asked) == (["missing_field"], [], True)
+    refuse(client, world, asked, "classify_anomaly", 403, "DECISION_CASE_OWNER_REQUIRED", "analyst-2", anomaly_class="time_reversed")
+    refuse(client, world, asked, "classify_anomaly", 403, "DECISION_ACCESS_DENIED", "sales", anomaly_class="time_reversed")
+    noted = commit(client, world, asked, "classify_anomaly", anomaly_class="time_reversed", reason="附件日期晚於決策（合成）")
+    assert anomaly(noted) == (["missing_field"], ["time_reversed"], True)
+    # The source still owes the reply, so the work does not come back to the analyst.
+    assert noted.json()["timeline"][-1]["next_role"] == "pantheon_adapter"
+    returned = commit(client, world, noted, "return_to_source")
+    assert anomaly(returned) == ([], ["time_reversed"], True)
+    reopened = commit(client, world, returned, "reopen")
+    assert anomaly(reopened) == ([], ["time_reversed"], False)
+    assert "classify_anomaly" not in reopened.json()["allowed_actions"]
+
+
+def test_a_source_refused_before_any_case_carries_its_class(platform):
+    client, world = platform
+    event = event_from(client, "model")
+    refused = {**event, "portfolio": {**event["portfolio"], "owner_ref": "OTHER-COMPANY-SYN"}}
+    with effects(world, audits=1, intake_keys=1, quarantine=1):
+        problem(post_event(client, refused), 403, "DECISION_SOURCE_SCOPE")
+    (row,) = in_queue(client, event, SUPERVISOR)["source_quarantine"]
+    assert row["system_classes"] == ["entity_mismatch"]
 
 
 def test_the_status_view_tells_missing_from_unknown_and_records_nothing(platform, monkeypatch):

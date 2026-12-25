@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 414,
+  "schema_count": 415,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -176,6 +176,7 @@
     "CustomerUpdate",
     "Decision",
     "DecisionActionCode",
+    "DecisionAnomaly",
     "DecisionCase",
     "DecisionCaseSummary",
     "DecisionConflict",

@@ -29,6 +29,13 @@ ACTION_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "assign_research": (frozenset({"analyst_id"}), frozenset()),
     "set_deadline": (frozenset({"due_at"}), frozenset()),
     "request_evidence": (frozenset(), frozenset({"items", "due_at"})),
+    "classify_anomaly": (frozenset({"anomaly_class"}), frozenset()),
+}
+# The class a recorded refusal belongs to. An expiry, a withdrawal or an unanswered query has none.
+REASON_CLASSES = {
+    "DECISION_EVIDENCE_INVALID": "missing_field", "DECISION_RATIONALE_REQUIRED": "missing_field",
+    "DECISION_TIME_ORDER": "time_reversed",
+    "DECISION_SOURCE_SCOPE": "entity_mismatch", "DECISION_MEMBER_BINDING_MISMATCH": "entity_mismatch",
 }
 TERMINAL_STATES = {
     "DECISION_SOURCE_EXPIRED": "source_expired", "DECISION_MEMBER_BINDING_EXPIRED": "source_expired",
@@ -99,6 +106,13 @@ class DecisionCase:
     event_received_at: datetime | None = None
     # BIZ-RES-01 is pending, so no limit is derived. Only a supervisor sets one, per case.
     deadline: dict[str, Any] | None = None
+    # Classes a person added. The system's own classes are derived and never stored over.
+    anomaly_notes: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def source_anomaly(self) -> bool:
+        """Something is wrong with the case itself, as opposed to one resent content."""
+        return not self.terminal and (self.source_blocked or self.state in {"needs_evidence", "returned"})
 
     @property
     def source_blocked(self) -> bool:
@@ -308,7 +322,8 @@ class DecisionInbox:
             source_quarantine = [
                 # Rows kept before the kind was recorded could only be member sources.
                 {**row, "source_time": row.get("source_time"), "event_version": row.get("event_version"),
-                 "portfolio_kind": row.get("portfolio_kind", "member")}
+                 "portfolio_kind": row.get("portfolio_kind", "member"),
+                 "system_classes": [REASON_CLASSES[row["reason_code"]]] if row["reason_code"] in REASON_CLASSES else []}
                 for (tenant, event_id, _), row in reversed(store.source_quarantine.items())
                 if tenant == str(principal.tenant_id) and "research_supervisor" in principal.roles
                 and kind in (None, row.get("portfolio_kind", "member")) and review_id is None and search.casefold() in event_id
@@ -358,9 +373,9 @@ class DecisionInbox:
         analyst_id = body.get("analyst_id")
         target_payload_sha256 = body.get("target_payload_sha256")
         needed, optional = ACTION_FIELDS.get(action, (frozenset(), frozenset()))
-        given = {name for name in ("report_version_id", "analyst_id", "items", "due_at") if body.get(name) is not None}
+        given = {name for name in ("report_version_id", "analyst_id", "items", "due_at", "anomaly_class") if body.get(name) is not None}
         if not reason or not needed <= given <= needed | optional:
-            raise PlatformError(422, "DECISION_ACTION_INVALID", "請填寫操作原因及該操作要求的研究版本、分析師、補充項目或期限。")
+            raise PlatformError(422, "DECISION_ACTION_INVALID", "請填寫操作原因及該操作要求的研究版本、分析師、補充項目、期限或異常分類。")
 
         def transaction(store: DecisionStore) -> tuple[dict[str, Any] | None, bool, tuple[int, str, str, bool] | None]:
             case = self._stored_case(store, principal, case_id)
@@ -413,6 +428,9 @@ class DecisionInbox:
                     if row["queried_at"] == wire_time(now):
                         self._record_query(store, case, row, actor, role, now, correlation_id)
                     return None, False, refusal
+            if action == "classify_anomaly":
+                row = case.conflicts.get(target_payload_sha256)
+                self._classify(case, target_payload_sha256, body["anomaly_class"], reason, actor, now)
             checked = action in SOURCE_CHECKS
             if checked:
                 try:
@@ -485,7 +503,8 @@ class DecisionInbox:
                 case.source_block["resolved_at"] = wire_time(now)
             case.version += 1
             case.updated_at = now
-            next_role = None if case.terminal else (
+            # Naming what is wrong leaves the work with whoever already had it.
+            next_role = case.timeline[-1]["next_role"] if action == "classify_anomaly" else None if case.terminal else (
                 "pantheon_adapter" if action in {"request_evidence", "return_to_source"} else "analyst")
             self._record_change(store, case, action, actor, role, next_role, reason, now, correlation_id, conflict=row)
             # Read dependencies before the handoff or on the next GET, so a read failure
@@ -504,6 +523,41 @@ class DecisionInbox:
     @staticmethod
     def _settle(row: dict[str, Any], resolution: str, reason: str, actor: str, now: datetime) -> None:
         row.update(resolved_at=wire_time(now), resolution=resolution, resolution_reason=reason, resolved_by=actor)
+
+    def _anomalies(self, case: DecisionCase) -> list[dict[str, Any]]:
+        """One entry per resent content, and one for the case itself (no target) when its source is in question."""
+        def entry(target: str | None, is_open: bool, found: set[str | None]) -> dict[str, Any]:
+            return {
+                "target_payload_sha256": target, "open": is_open, "system_classes": sorted(found - {None}),
+                "added": [{name: value for name, value in note.items() if name != "target_payload_sha256"}
+                          for note in case.anomaly_notes if note["target_payload_sha256"] == target],
+            }
+
+        rows = []
+        for digest, row in case.conflicts.items():
+            found = {"content_conflict", REASON_CLASSES.get(row.get("query_reason"))}
+            if row.get("event"):
+                found |= self.intake.content_anomalies(case.source, row["event"], datetime.fromisoformat(row["received_at"]))
+            rows.append(entry(digest, row["resolved_at"] is None and not case.terminal, found))
+        own = entry(None, case.source_anomaly, {
+            "missing_field" if case.state == "needs_evidence" else None,
+            REASON_CLASSES.get(case.source_block["reason_code"]) if case.source_blocked else None,
+        })
+        return [*rows, own] if own["open"] or own["added"] else rows
+
+    def _classify(
+        self, case: DecisionCase, target: str | None, anomaly_class: str, reason: str, actor: str, now: datetime,
+    ) -> None:
+        """Add a class to one open anomaly. It settles nothing and changes no original content."""
+        found = next((row for row in self._anomalies(case) if row["open"] and row["target_payload_sha256"] == target), None)
+        if found is None:
+            raise PlatformError(409, "DECISION_ANOMALY_TARGET_UNAVAILABLE", "指定的異常不存在或已處理，請重新載入並指定對象。")
+        if anomaly_class in {*found["system_classes"], *(note["anomaly_class"] for note in found["added"])}:
+            raise PlatformError(409, "DECISION_ANOMALY_RECORDED", "此異常已列有相同分類。")
+        case.anomaly_notes.append({
+            "target_payload_sha256": target, "anomaly_class": anomaly_class, "reason": reason,
+            "recorded_by": actor, "recorded_at": wire_time(now),
+        })
 
     def _query_original(
         self, store: DecisionStore, case: DecisionCase, principal: Principal, reason: str, role: str, now: datetime,
@@ -692,7 +746,8 @@ class DecisionInbox:
         value["source_history"] = [_block_view(entry) for entry in value.get("source_history", [])]
         value["conflicts"] = [_conflict_view(row, value["event"]) for row in value.get("conflicts", [])]
         for name, default in (("next_step", None), ("deadline", None), ("evidence_requests", []),
-                              ("superseded_versions", []), ("event_received_at", value["received_at"])):
+                              ("superseded_versions", []), ("anomalies", []),
+                              ("event_received_at", value["received_at"])):
             value.setdefault(name, default)
         return value
 
@@ -716,6 +771,7 @@ class DecisionInbox:
             "recorded_at": recorded_at, "version": case.version,
             "reason_code": conflict["query_reason"] if conflict else reason if action == "quarantine" else None,
             "target_payload_sha256": conflict["payload_sha256"] if conflict else None,
+            **({"anomaly_class": case.anomaly_notes[-1]["anomaly_class"]} if action == "classify_anomaly" else {}),
             **({
                 "linked_report_version_id": linked["report_version_id"],
                 "linked_publication_id": linked["publication_id"],
@@ -767,7 +823,7 @@ class DecisionInbox:
             "source_block": _block_view(case.source_block),
             "source_history": [_block_view(entry) for entry in case.source_history],
             "next_step": case.next_step, "deadline": case.deadline, "evidence_requests": case.evidence_requests,
-            "superseded_versions": case.superseded_versions,
+            "superseded_versions": case.superseded_versions, "anomalies": self._anomalies(case),
             "event_received_at": wire_time(case.event_received_at or case.received_at),
         })
 
@@ -788,7 +844,8 @@ class DecisionInbox:
                 row["resolved_at"] is None and row.get("query_state") == "confirmed"
                 and row["event_version"] >= case.event["event_version"] for row in case.conflicts.values()
             ) and not (case.source.kind == "member" and case.candidate_id)
-            return ["query_source", "retain_original", *(["adopt_version"] if adoptable else []), "decline", "set_deadline"]
+            return ["query_source", "retain_original", *(["adopt_version"] if adoptable else []), "decline",
+                    "set_deadline", "classify_anomaly"]
         if case.owner_actor_id not in (None, str(principal.actor_id)) and not supervisor:
             return []
         actions = {
@@ -804,4 +861,5 @@ class DecisionInbox:
             # Whoever answers for the case may end it. Nobody ends a case they have not taken.
             *(("decline",) if supervisor or case.owner_actor_id and case.state != "handed_off" else ()),
             *(("set_deadline",) if supervisor else ()),
+            *(("classify_anomaly",) if case.source_anomaly and (supervisor or case.owner_actor_id) else ()),
         ]

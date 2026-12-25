@@ -284,6 +284,7 @@ def _case_to_json(case: Any) -> dict[str, Any]:
         "superseded_versions": case.superseded_versions,
         "event_received_at": wire_time(case.event_received_at) if case.event_received_at else None,
         "deadline": case.deadline,
+        "anomaly_notes": case.anomaly_notes,
     }
 
 
@@ -304,7 +305,7 @@ def _case_from_json(value: dict[str, Any], case_type: type[Any]) -> Any:
         source_block=value.get("source_block"), source_history=value.get("source_history", []),
         evidence_requests=value.get("evidence_requests", []), superseded_versions=value.get("superseded_versions", []),
         event_received_at=_parse_time(value["event_received_at"]) if value.get("event_received_at") else None,
-        deadline=value.get("deadline"),
+        deadline=value.get("deadline"), anomaly_notes=value.get("anomaly_notes", []),
     )
 
 

@@ -14,11 +14,17 @@ type Stage = "received" | "opened" | "needs_evidence" | "returned" | "handed_off
 export type CaseState = Stage | "declined" | `source_${string}`;
 type DecisionState = Stage | "declined" | "source_expired" | "source_withdrawn";
 export type InboxAction = "take" | "request_evidence" | "return_to_source" | "reopen" | "retain_original" | "link_research" | "supplement" | "assign_research"
-  | "query_source" | "adopt_version" | "decline" | "set_deadline";
+  | "query_source" | "adopt_version" | "decline" | "set_deadline" | "classify_anomaly";
 export type NextStep = "take" | "select_research" | "await_source" | "query_source" | "resolve_conflict"
   | "assign_research" | "continue_research" | "closed";
 export type EvidenceField = "evidence" | "rationale" | "assumptions" | "risks" | "data_at" | "decided_at"
   | "executed_at" | "research_at" | "before" | "after" | "portfolio";
+export type AddedClass = "missing_field" | "time_reversed" | "entity_mismatch";
+export type AnomalyClass = AddedClass | "content_conflict";
+export type Anomaly = {
+  target_payload_sha256: string | null; open: boolean; system_classes: AnomalyClass[];
+  added: Array<{ anomaly_class: AddedClass; reason: string; recorded_by: string; recorded_at: string }>;
+};
 type InboxRole = "pantheon_adapter" | "analyst" | "research_supervisor";
 
 type Holding = { instrument: Instrument; weight_pct: string };
@@ -74,7 +80,7 @@ export type Conflict = {
 };
 type SourceQuarantine = Pick<Conflict, "payload_sha256" | "received_at" | "resolved_at" | "source_time"> & {
   event_id: string; reason_code: string; correlation_id: string;
-  portfolio_kind: Portfolio["kind"]; event_version: number | null;
+  portfolio_kind: Portfolio["kind"]; event_version: number | null; system_classes?: AnomalyClass[];
 };
 export type SourceBlock = {
   reason_code: string; source_time: string | null; blocked_at: string; resolved_at: string | null;
@@ -161,6 +167,7 @@ export type DecisionCase = {
   event_received_at: string;
   evidence_requests: EvidenceRequest[];
   superseded_versions: SupersededVersion[];
+  anomalies: Anomaly[];
   timeline: Array<{
     action: InboxAction | "receive" | "quarantine";
     actor_id: string;
@@ -175,6 +182,7 @@ export type DecisionCase = {
 export type ActionRequest = {
   action: InboxAction; reason: string; report_version_id?: string; analyst_id?: string;
   target_payload_sha256?: string;
+  anomaly_class?: AddedClass;
   items?: Array<{ field: EvidenceField; data_period?: string; reference?: string; note?: string }>;
   due_at?: string;
 };

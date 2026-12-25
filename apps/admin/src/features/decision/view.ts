@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { DecisionProblem } from "./api";
 import type {
-  CaseState, DecisionCase, Direction, EvidenceField, InboxAction, NextStep, Portfolio, SourceStatus,
+  AddedClass, AnomalyClass, CaseState, DecisionCase, Direction, EvidenceField, InboxAction, NextStep, Portfolio, SourceStatus,
 } from "./api";
 
 // The legacy M05 detail route reserves this subpath for the Inbox. Candidate IDs are UUIDs.
@@ -14,8 +14,13 @@ export const actionLabels: Record<InboxAction, string> = {
   assign_research: "指派研究覆核",
   link_research: "關聯正式研究並交覆核", supplement: "建立補研工作",
   query_source: "查詢原事件", adopt_version: "接受經核驗新版", decline: "不採用並結案",
-  set_deadline: "核定本案處理期限",
+  set_deadline: "核定本案處理期限", classify_anomaly: "補充異常分類",
 };
+// Only the system finds a content conflict, by comparing digests. A person adds one of the other three.
+export const addedClassLabels: Record<AddedClass, string> = {
+  missing_field: "缺欄或缺件", time_reversed: "時間倒置", entity_mismatch: "法人或來源身分不符",
+};
+export const anomalyLabels: Record<AnomalyClass, string> = { ...addedClassLabels, content_conflict: "同編號異內容" };
 export const nextStepLabels: Record<NextStep, string> = {
   take: "分析師接手並檢視研究", select_research: "比對可用研究，引用或補研", await_source: "等待來源補齊",
   query_source: "查詢原事件", resolve_conflict: "研究主管處置來源衝突", assign_research: "研究主管指派分析師",

@@ -6408,7 +6408,8 @@
       "deadline": null,
       "event_received_at": "2026-11-22T00:00:00Z",
       "evidence_requests": [],
-      "superseded_versions": []
+      "superseded_versions": [],
+      "anomalies": []
     }
   },
   "get_decision_source_status": {
@@ -6512,7 +6513,8 @@
       "deadline": null,
       "event_received_at": "2026-11-22T00:00:00Z",
       "evidence_requests": [],
-      "superseded_versions": []
+      "superseded_versions": [],
+      "anomalies": []
     }
   },
   "get_research_case_workbench": {

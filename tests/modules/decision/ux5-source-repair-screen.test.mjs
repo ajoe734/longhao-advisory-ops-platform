@@ -56,7 +56,7 @@ const detail = (overrides = {}) => ({
   event_received_at: "2026-12-12T02:06:00Z", owner_actor_id: uid(7), review_case_id: null, assigned_analyst_id: null,
   eligible_analysts: [], allowed_actions: [], linked_research: null, formal_research: [], member_binding: null,
   conflicts: [], conflict_pending: false, timeline: [], source_block: null, source_history: [], next_step: "select_research",
-  deadline: null, evidence_requests: [], superseded_versions: [], ...overrides,
+  deadline: null, evidence_requests: [], superseded_versions: [], anomalies: [], ...overrides,
 });
 const conflict = (overrides = {}) => ({
   payload_sha256: "c".repeat(64), event_version: 2, received_at: "2026-12-12T03:00:00Z", resolved_at: null, resolution: null,
@@ -164,8 +164,9 @@ test("S05.1 shows a source refused before any case exists and who has to correct
   await show(t, server({ list: page([], { source_quarantine: [{
     event_id: uid(8), event_version: 1, portfolio_kind: "model", payload_sha256: "d".repeat(64),
     reason_code: "DECISION_SOURCE_SCOPE", received_at: "2026-12-12T02:06:00Z", resolved_at: null, source_time: null, correlation_id: "corr-1",
+    system_classes: ["entity_mismatch"],
   }] }) }));
-  assert.match(text(), /來源權責人修正.*來源尚未上架或投資公司不符 · 模型組合 · .*待來源查核/);
+  assert.match(text(), /來源權責人修正.*來源尚未上架或投資公司不符 · 異常分類 法人或來源身分不符 · 模型組合 · .*待來源查核/);
 });
 
 test("leaving and returning keeps the filter and an unsent draft, and a newer version is compared", async (t) => {
@@ -259,6 +260,56 @@ test("S05.2 adopts only a confirmed version, after the impact is shown and accep
   assert.equal(sent.headers["If-Match"], '"5"');
   assert.match(text(), /目前採用 v2.*採用新版 v2 · 決定人 .*已核驗第 2 版.*被取代的版本 v1.*合成理由/);
   assert.match(text(), /依據已被取代的來源版本/);
+});
+
+test("S05.2 shows the system's classes and lets a person add another without deciding anything", async (t) => {
+  const second = conflict({ payload_sha256: "e".repeat(64), event_version: 3 });
+  const added = { anomaly_class: "time_reversed", reason: "附件日期晚於決策", recorded_by: uid(9), recorded_at: "2026-12-12T05:00:00Z" };
+  const anomalies = [
+    { target_payload_sha256: "c".repeat(64), open: true, system_classes: ["content_conflict"], added: [] },
+    { target_payload_sha256: "e".repeat(64), open: true, system_classes: ["content_conflict", "entity_mismatch"], added: [] },
+    { target_payload_sha256: null, open: true, system_classes: ["missing_field"], added: [] },
+  ];
+  const blocked = { version: 5, conflict_pending: true, next_step: "resolve_conflict", conflicts: [conflict(), second],
+    allowed_actions: ["retain_original", "classify_anomaly"] };
+  const state = { detail: detail({ ...blocked, anomalies }) };
+  const api = server(state);
+  await show(t, api, { initialCase: ID });
+  const shown = () => document.querySelector('[aria-label="異常分類"]').textContent;
+  assert.match(shown(), /重送版本 v2.*系統分類：同編號異內容.*重送版本 v3.*同編號異內容、法人或來源身分不符.*本案來源系統分類：缺欄或缺件/);
+
+  await fill(field("選擇操作"), "classify_anomaly");
+  await fill(field("操作原因"), "附件日期晚於決策");
+  assert.deepEqual(options("補充分類"), [], "the anomaly is chosen first");
+  await fill(field("分類對象"), "e".repeat(64));
+  assert.deepEqual(options("補充分類"), ["missing_field", "time_reversed"], "nothing already listed, and never a content conflict");
+  await fill(field("補充分類"), "missing_field");
+  await fill(field("分類對象"), "case");
+  assert.equal(field("補充分類").value, "", "another anomaly needs its own choice");
+  assert.ok(button("確認送出").disabled);
+  await fill(field("補充分類"), "time_reversed");
+  state.post = () => refusal(503, "DECISION_PERSISTENCE_UNAVAILABLE", "未完成");
+  await click("確認送出");
+  await click("查看原筆目前狀態");
+  state.post = () => {
+    state.detail = detail({ ...blocked, version: 6, anomalies: [...anomalies.slice(0, 2), { ...anomalies[2], added: [added] }] });
+    return Response.json(state.detail);
+  };
+  await click("重送原操作");
+  const [lost, replay] = api.posts();
+  assert.deepEqual(replay.body, { action: "classify_anomaly", reason: "附件日期晚於決策", anomaly_class: "time_reversed" });
+  assert.deepEqual([replay.body, replay.headers["Idempotency-Key"]], [lost.body, lost.headers["Idempotency-Key"]]);
+  assert.match(shown(), /本案來源系統分類：缺欄或缺件承辦補充：時間倒置 · .*附件日期晚於決策/);
+  assert.match(text(), /已補充異常分類，案件仍維持原來的阻擋與處置步驟/);
+
+  await fill(field("選擇操作"), "classify_anomaly");
+  await fill(field("操作原因"), "身分不同");
+  await fill(field("分類對象"), "c".repeat(64));
+  await fill(field("補充分類"), "entity_mismatch");
+  await click("確認送出");
+  assert.deepEqual(api.posts()[2].body, {
+    action: "classify_anomaly", reason: "身分不同", anomaly_class: "entity_mismatch", target_payload_sha256: "c".repeat(64),
+  });
 });
 
 test("S05.2 shows an unanswered query as unknown and asks about the same event only once", async (t) => {

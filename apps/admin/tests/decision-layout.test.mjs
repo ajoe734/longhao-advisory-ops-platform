@@ -26,9 +26,11 @@ const conflict = {
 const detail = {
   id: uid(4), version: 5, state: "handed_off", event, changes: [change], received_at: at, event_received_at: at,
   owner_actor_id: uid(7), assigned_analyst_id: uid(7), review_case_id: uid(8), eligible_analysts: [], linked_research: null,
-  allowed_actions: ["query_source", "retain_original", "adopt_version", "decline", "set_deadline"], formal_research: [],
+  allowed_actions: ["query_source", "retain_original", "adopt_version", "decline", "set_deadline", "classify_anomaly"], formal_research: [],
   member_binding: null, conflicts: [conflict], conflict_pending: true, timeline: [], source_block: null, source_history: [],
   next_step: "resolve_conflict", deadline: null, evidence_requests: [], superseded_versions: [],
+  anomalies: [{ target_payload_sha256: "c".repeat(64), open: true, system_classes: ["content_conflict"], added: [
+    { anomaly_class: "time_reversed", reason: "附件日期晚於決策（合成）", recorded_by: uid(9), recorded_at: at }] }],
 };
 const row = (number, extra = {}) => ({
   id: uid(number), event_id: number === 4 ? event.event_id : uid(number + 100), event_version: 1, portfolio, instrument, state: "received", decision_type: "increase",
@@ -105,6 +107,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await panel.getByText("原事件與重送版本對照（唯讀原始）").waitFor();
     assert.equal(await page.evaluate(() => document.activeElement?.id), "decision-detail-title");
     await panel.getByText("尚未對客").waitFor();
+    await panel.getByText("系統分類：同編號異內容").waitFor();
     await fits("S05.2");
     await image("S05.2");
     await panel.getByLabel("選擇操作").selectOption("adopt_version");

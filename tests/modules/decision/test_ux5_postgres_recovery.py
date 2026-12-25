@@ -478,11 +478,17 @@ def test_an_adopted_version_deadline_and_requests_survive_a_restart(pg):
     with pytest.raises(PlatformError) as caught:
         inbox.ingest(pg.tenant, ADAPTER_ACTOR, supplied, "ingest:adopt-2", str(uuid4()))
     assert caught.value.code == "DECISION_HASH_CONFLICT"
-    adopted = act(supervisor, 5, "adopt_version")
+    noted = act(supervisor, 5, "classify_anomaly", anomaly_class="entity_mismatch",
+                target_payload_sha256=supplied["payload_sha256"])
+    assert noted["conflict_pending"] and noted["event"] == event
+    adopted = act(supervisor, 6, "adopt_version")
 
     restarted, repository = _inbox(pg.dsn, pg.tenant)
     case = restarted.get_case(supervisor, case_id)
-    assert case == adopted and case["event"] == supplied and case["version"] == 6
+    assert case == adopted and case["event"] == supplied and case["version"] == 7
+    (anomaly,) = case["anomalies"]
+    assert (anomaly["system_classes"], anomaly["open"]) == (["content_conflict"], False)
+    assert [row["anomaly_class"] for row in anomaly["added"]] == ["entity_mismatch"]
     assert [row["event"] for row in case["superseded_versions"]] == [event]
     assert case["deadline"]["due_at"] == due and case["evidence_requests"][0]["resolved_at"]
     assert case["received_at"] == accepted["received_at"] < case["event_received_at"]
