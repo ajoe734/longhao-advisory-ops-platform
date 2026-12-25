@@ -44,6 +44,7 @@ from .ports import (
     EvidencePort,
     KycPort,
     PaymentPort,
+    RegistrationItemsPort,
     SignatureProviderPort,
     SuitabilityPort,
 )
@@ -101,6 +102,7 @@ class ContractsEntitlementsService:
         payments: PaymentPort,
         signature_provider: SignatureProviderPort,
         evidence: EvidencePort,
+        registration_items: RegistrationItemsPort,
         *,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
@@ -108,7 +110,7 @@ class ContractsEntitlementsService:
     ) -> None:
         if environment == "production" and any(
             getattr(adapter, "is_fake", False)
-            for adapter in (repository, applications, kyc, suitability, clearance, payments, signature_provider, evidence)
+            for adapter in (repository, applications, kyc, suitability, clearance, payments, signature_provider, evidence, registration_items)
         ):
             raise RuntimeError("fake M02 adapters are forbidden in production")
         self.repository = repository
@@ -119,6 +121,7 @@ class ContractsEntitlementsService:
         self.payments = payments
         self.signature_provider = signature_provider
         self.evidence = evidence
+        self.registration_items = registration_items
         self._clock = clock
         self.subscription_terms_guard: Callable[[Any, str, str], bool] | None = None
         self.service_capabilities = service_capabilities or ServiceCapabilityGate()
@@ -430,6 +433,13 @@ class ContractsEntitlementsService:
         clearance = self.clearance.current(tenant, application_id)
         received = self.payments.received_refs(tenant, application_id)
         payment = self.payments.condition_ref(tenant, application_id) or (received[-1] if received else None)
+        returnable: dict[str, Any] = {}
+        if "company_acceptor" in context.roles:  # Only the person who decides has to name them.
+            names = self.registration_items.names(tenant, application_id)
+            returnable["registration_items"] = {
+                "state": "unknown" if names is None else "available",
+                "items": [{"code": code, "name": name} for code, name in (names or {}).items()],
+            }
 
         def query(state: StoreState) -> ServiceResponse:
             signature = max((row for (owner, _), row in state.signatures.items() if owner == tenant and row.application_id == application_id
@@ -456,6 +466,7 @@ class ContractsEntitlementsService:
                 "company_accepted_at": wire_time(accepted.decided_at) if accepted else None,
                 "contract_id": state.contract_by_application.get((tenant, application_id)),
                 "decisions": [row.to_api([]) for row in decisions[:20]],
+                **returnable,
             }, etag=self._etag(application.version))
 
         return self.repository.atomic(query)
@@ -467,7 +478,7 @@ class ContractsEntitlementsService:
         self._authorize_staff(context, {"company_acceptor"})
         allowed = {"decision", "kyc_submission_id", "suitability_assessment_id", "business_clearance_id", "package_version_id",
                    "customer_signature_id", "intended_effective_at", "reason_code", "company_signature_evidence_asset_id", "payment_condition_version",
-                   "correction_items", "service_capacity", "start_consent_evidence_id"}
+                   "correction_items", "requested_fields", "service_capacity", "start_consent_evidence_id"}
         self._body(body, allowed, {"decision", "package_version_id", "customer_signature_id", "reason_code"})
         if body["decision"] not in {"accept", "reject", "request_changes"}:
             raise ValidationError("decision is not supported", field_name="decision")
@@ -480,9 +491,12 @@ class ContractsEntitlementsService:
             for field_name in ("kyc_submission_id", "suitability_assessment_id", "business_clearance_id", "intended_effective_at", "payment_condition_version"):
                 if field_name not in body:
                     raise ValidationError(f"{field_name} is required when decision=accept", field_name=field_name)
-        terms = self._decision_terms(context.tenant_id, body)
         application = self.applications.get(context.tenant_id, application_id)
-        self._cas(application.version, expected_version)
+        terms: dict[str, Any] = {}
+        # A replay is answered from its receipt: the application and the items have moved on since.
+        if self._existing_receipt(context, "decide_company_acceptance", idempotency_key) is None:
+            terms = self._decision_terms(context.tenant_id, application_id, body)
+            self._cas(application.version, expected_version)
         package = self._find_package(context.tenant_id, package_version_id)
         if package is None:
             raise NotFoundError("contract package was not found")
@@ -509,6 +523,13 @@ class ContractsEntitlementsService:
                 state.acceptance_decisions[(context.tenant_id, decision.id)] = decision
                 if body["decision"] == "reject":
                     self._review_received_payments(state, context.tenant_id, application_id, reason_code, now)
+                if "requested_fields" in terms:
+                    # Kept with the decision so M01 can always be asked again about the same one.
+                    job = Job(id=new_id(), tenant_id=context.tenant_id, kind="company_return_correction",
+                              payload={"application_id": application_id, "decision_id": decision.id, "decided_at": wire_time(now),
+                                       "correction_items": terms["correction_items"], "requested_fields": terms["requested_fields"]},
+                              created_at=now, updated_at=now)
+                    state.jobs[(context.tenant_id, job.id)] = job
                 self._emit(
                     state, event_type="application.company_decided", tenant_id=context.tenant_id, aggregate_type="application",
                     aggregate_id=application_id, aggregate_version=1, correlation_id=correlation_id,
@@ -608,7 +629,7 @@ class ContractsEntitlementsService:
 
         return self._run_command(context, "decide_company_acceptance", idempotency_key, {"application_id": application_id, **body}, correlation_id, mutate)
 
-    def _decision_terms(self, tenant_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    def _decision_terms(self, tenant_id: str, application_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """What has to be corrected, or the capacity and agreed start an acceptance relies on."""
         items, capacity, consent = body.get("correction_items"), body.get("service_capacity"), body.get("start_consent_evidence_id")
         if body["decision"] == "request_changes":
@@ -617,6 +638,11 @@ class ContractsEntitlementsService:
                 raise ValidationError("request_changes must name what has to be corrected", field_name="correction_items")
         elif items is not None:
             raise ValidationError("correction_items only apply to request_changes", field_name="correction_items")
+        fields = body.get("requested_fields")
+        if "customer_data" in (items or ()):
+            self._check_requested_fields(tenant_id, application_id, fields)
+        elif fields is not None:
+            raise ValidationError("requested_fields only apply to customer_data", field_name="requested_fields")
         if body["decision"] != "accept" and (capacity is not None or consent is not None):
             raise ValidationError("service capacity and start consent only apply to an acceptance", field_name="service_capacity")
         if capacity not in {None, "confirmed", "later_start"}:
@@ -626,8 +652,21 @@ class ContractsEntitlementsService:
                                   field_name="start_consent_evidence_id")
         if consent is not None and not self.evidence.exists(tenant_id, require_uuid(consent, "start_consent_evidence_id")):
             raise ValidationError("customer consent evidence does not exist", code="evidence_not_found", field_name="start_consent_evidence_id")
-        return {key: value for key, value in (("correction_items", items), ("service_capacity", capacity),
+        return {key: value for key, value in (("correction_items", items), ("requested_fields", fields), ("service_capacity", capacity),
                                               ("start_consent_evidence_id", consent)) if value is not None}
+
+    def _check_requested_fields(self, tenant_id: str, application_id: str, fields: Any) -> None:
+        """The customer can only be asked about items M01 lists for this application."""
+        if (not isinstance(fields, list) or not 1 <= len(fields) <= 20 or len({str(item) for item in fields}) != len(fields)
+                or not all(isinstance(item, str) and 1 <= len(item) <= 80 for item in fields)):
+            raise ValidationError("customer_data must name 1 to 20 different items to correct", field_name="requested_fields")
+        names = self.registration_items.names(tenant_id, application_id)
+        if names is None:
+            raise ValidationError("the items that can be corrected are not known now", code="registration_items_unknown",
+                                  field_name="requested_fields")
+        unknown = sorted(set(fields) - names.keys())
+        if unknown:
+            raise ValidationError(f"not in the original answers: {', '.join(unknown)}", code="item_not_in_original", field_name="requested_fields")
 
     def _review_received_payments(self, state: StoreState, tenant_id: str, application_id: str, reason_code: str, now: datetime) -> None:
         """Queue one review per application holding the original payments; never a second receivable."""

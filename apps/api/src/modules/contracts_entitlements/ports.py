@@ -66,6 +66,15 @@ class PaymentPort(Protocol):
         """Whether the approved condition makes payment a precondition. Unknown versions must return True."""
 
 
+class RegistrationItemsPort(Protocol):
+    """The website items a ``customer_data`` return may ask the customer to correct. M01 owns the codes and names."""
+
+    is_fake: bool
+
+    def names(self, tenant_id: str, application_id: str) -> dict[str, str] | None:
+        """Item code to display name, never an answer. None means M01 gave no answer, not that there are no items."""
+
+
 class EvidencePort(Protocol):
     is_fake: bool
 
@@ -195,6 +204,19 @@ class FakeGateDirectory:
 
     def clearance_port(self) -> "FakeGateDirectory._ClearanceView":
         return self._ClearanceView(self)
+
+
+class FakeRegistrationItems:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._rows: dict[tuple[str, str], dict[str, str] | None] = {}
+
+    def set(self, tenant_id: str, application_id: str, names: dict[str, str] | None) -> None:
+        self._rows[(tenant_id, application_id)] = names
+
+    def names(self, tenant_id: str, application_id: str) -> dict[str, str] | None:
+        return self._rows.get((tenant_id, application_id))
 
 
 class FakePaymentDirectory:

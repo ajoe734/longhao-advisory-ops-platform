@@ -25,6 +25,7 @@ from modules.contracts_entitlements.ports import (
     FakeEvidenceStore,
     FakeGateDirectory,
     FakePaymentDirectory,
+    FakeRegistrationItems,
     FakeSignatureProvider,
     FakeWebhookVerifier,
 )
@@ -69,7 +70,7 @@ def m02():
     clock = FixedClock()
     service = ContractsEntitlementsService(
         repository, applications, gates.kyc_port(), gates.suitability_port(), gates.clearance_port(),
-        payments, signer, evidence, clock=clock,
+        payments, signer, evidence, FakeRegistrationItems(), clock=clock,
     )
     controller = M02Controller(service, webhook)
     return {

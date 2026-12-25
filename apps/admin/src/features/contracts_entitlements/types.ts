@@ -58,6 +58,7 @@ export interface CompanyAcceptance {
   intended_effective_at: string | null;
   contract_id: string | null;
   correction_items?: string[];
+  requested_fields?: string[];
   service_capacity?: "confirmed" | "later_start";
 }
 
@@ -81,6 +82,8 @@ export interface AcceptanceReview {
   company_accepted_at: string | null;
   contract_id: string | null;
   decisions: CompanyAcceptance[];
+  /** What a customer_data return may ask the customer to correct. Only the company acceptor gets it. Unknown is not empty. */
+  registration_items?: { state: "available" | "unknown"; items: { code: string; name: string }[] };
 }
 
 export interface ServiceSelection {

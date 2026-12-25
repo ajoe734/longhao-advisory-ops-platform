@@ -651,7 +651,10 @@
       "suitability_assessment_id": "58c2101c-9543-58fb-ab83-06e6d81f6ecc",
       "business_clearance_id": "79f0f74f-2c9e-5f1e-b217-6d5f19d8e613",
       "intended_effective_at": "2026-11-22T00:00:00Z",
-      "payment_condition_version": "synthetic_payment_condition_version"
+      "payment_condition_version": "synthetic_payment_condition_version",
+      "requested_fields": [
+        "synthetic_requested_fields"
+      ]
     },
     "response_status": 200,
     "response": {

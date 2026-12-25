@@ -1317,12 +1317,116 @@ def test_uc04_b_n01_a_suitability_return_is_reassessed_and_accepted_on_the_same_
     assert accepted.body["contract_id"]
 
 
+# The items M01 lets a customer_data return ask about. M01 owns the codes; its answer is set here.
+RETURN_ITEMS = {"risk_tolerance": "風險承受度", "investment_horizon": "投資期間"}
+
+
+class ReturnCase:
+    def __init__(self, harness):
+        self.h = harness
+        self.active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+        created, _, _ = harness.start_model_subscription("member-a", self.active, ("model-a",))
+        self.id = created["application_id"]
+        self.signature = harness.sign_application(
+            "member-a", self.active["customer_id"], self.id, harness.model_package_id, harness.model_package_sha256,
+        )
+        self.path = f"/applications/{self.id}/company-acceptance"
+
+    def publish(self, items=RETURN_ITEMS):
+        self.h.service("M02", "registration_items").set(self.h.world.tenant_id, self.id, items)
+
+    def sheet(self, persona="company-acceptor"):
+        return self.h.call(persona, "GET", self.path)
+
+    def send(self, expect=200, *, persona="company-acceptor", etag=None, key=None, **values):
+        body = {"decision": "request_changes", "package_version_id": self.h.model_package_id,
+                "customer_signature_id": self.signature, "reason_code": "returned", **values}
+        return self.h.call(persona, "POST", self.path, body, etag=etag or self.sheet().etag, key=key, expect=(expect,))
+
+    def recorded(self):
+        state = self.h.m02_state()
+        return ([row for row in state.acceptance_decisions.values() if row.application_id == self.id],
+                [job for job in state.jobs.values() if job.kind == "company_return_correction"])
+
+
+@pytest.fixture
+def case(harness):
+    return ReturnCase(harness)
+
+
+def test_uc04_b_n01_a_customer_data_return_names_the_items_to_correct(case):
+    case.publish()
+    assert case.sheet().body["registration_items"] == {
+        "state": "available", "items": [{"code": code, "name": name} for code, name in RETURN_ITEMS.items()]}
+    decided = case.send(correction_items=["customer_data", "suitability"], requested_fields=["risk_tolerance"]).body
+    assert decided["requested_fields"] == ["risk_tolerance"]
+    assert case.sheet().body["decisions"][0]["requested_fields"] == ["risk_tolerance"]
+    (decision,), (job,) = case.recorded()
+    # Everything M01 needs is kept with the decision, so sending it later asks about the same decision.
+    assert job.payload == {"application_id": case.id, "decision_id": decision.id, "decided_at": decided["decided_at"],
+                           "correction_items": ["customer_data", "suitability"], "requested_fields": ["risk_tolerance"]}
+
+
+def test_uc04_b_n01_sending_the_same_return_again_records_one_request(case):
+    case.publish()
+    values = dict(correction_items=["customer_data"], requested_fields=["risk_tolerance"], etag=case.sheet().etag, key="ux5-return-once")
+    first = case.send(**values)
+    case.h.world.tick()
+    assert case.sheet().etag != values["etag"]
+    # The application moved on and M01 stopped answering. The recorded result is still the answer.
+    case.publish(None)
+    again = case.send(**values)
+    assert again.body == first.body and again.headers["Idempotency-Replayed"] == "true"
+    assert case.send(409, **{**values, "requested_fields": ["investment_horizon"]}).body["code"] == "idempotency_conflict"
+    decisions, jobs = case.recorded()
+    assert (len(decisions), len(jobs)) == (1, 1)
+
+
+def test_uc04_b_n01_a_return_without_checked_items_is_refused_without_a_trace(case):
+    data = dict(correction_items=["customer_data"])
+    unknown = case.send(422, **data, requested_fields=["risk_tolerance"]).body
+    assert unknown["code"] == "registration_items_unknown"
+    assert case.sheet().body["registration_items"] == {"state": "unknown", "items": []}
+
+    case.publish()
+    for fields in (None, [], "risk_tolerance", ["risk_tolerance", "risk_tolerance"], [1], [""], ["x"] * 21):
+        refused = case.send(422, **data, **({} if fields is None else {"requested_fields": fields})).body
+        assert refused["field_errors"][0]["field"] == "requested_fields", fields
+    assert case.send(422, **data, requested_fields=["risk_tolerance", "home_address"]).body["code"] == "item_not_in_original"
+    # Items only belong to a customer_data return.
+    case.send(422, correction_items=["suitability"], requested_fields=["risk_tolerance"])
+    case.send(422, decision="reject", requested_fields=["risk_tolerance"])
+    assert case.recorded() == ([], [])
+
+
+def test_uc04_b_n01_a_return_is_refused_for_an_old_version_or_another_role(case):
+    case.publish()
+    values = dict(correction_items=["customer_data"], requested_fields=["risk_tolerance"])
+    old = case.sheet().etag
+    case.send(correction_items=["service_capacity"])
+    case.h.world.tick()
+    before = case.recorded()
+    assert case.send(412, etag=old, **values).body["code"] == "stale_version"
+    for persona in ("contract-operator", "cms-operator", "finance-operator", "member-a"):
+        case.send(403, persona=persona, **values)
+    assert case.recorded() == before
+    # Only the person who decides needs the items.
+    assert "registration_items" not in case.sheet("contract-operator").body
+
+
+def test_uc04_b_n01_other_returns_do_not_need_the_items(case):
+    for item in ("suitability", "contract_terms", "service_capacity", "start_date", "customer_signature"):
+        assert "requested_fields" not in case.send(correction_items=[item]).body
+        case.h.world.tick()
+    assert case.recorded()[1] == []
+
+
 @pytest.mark.parametrize("item, held", [
     ("service_capacity", False),
     pytest.param("customer_data", True, marks=pytest.mark.xfail(
         strict=True,
         raises=SpecGap,
-        reason="Gap G11: a customer_data return is only stored in M02. M01 records no correction request, so the question disappears with the withdrawn application and the next one is accepted.",
+        reason="Gap G11: a customer_data return and its items are only stored in M02. M01 records no correction request, so the question disappears with the withdrawn application and the next one is accepted.",
     )),
 ])
 def test_uc04_b_n01_customer_data_question_outlives_the_withdrawn_application(harness, item, held):
@@ -1340,10 +1444,14 @@ def test_uc04_b_n01_customer_data_question_outlives_the_withdrawn_application(ha
         return app_id, sig_id, harness.complete_reviews("member-a", customer_id, app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
 
     returned_id, sig_id, gates = apply(active, "model-a")
+    fields = {}
+    if item == "customer_data":
+        harness.service("M02", "registration_items").set(harness.world.tenant_id, returned_id, RETURN_ITEMS)
+        fields = {"requested_fields": ["risk_tolerance"]}
     current = harness.call("cms-operator", "GET", f"/applications/{returned_id}")
     harness.call("company-acceptor", "POST", f"/applications/{returned_id}/company-acceptance", {
         "decision": "request_changes", "package_version_id": harness.model_package_id, "customer_signature_id": sig_id,
-        "reason_code": "returned", "correction_items": [item],
+        "reason_code": "returned", "correction_items": [item], **fields,
     }, etag=current.etag)
     harness.world.tick()
     current = harness.call("cms-operator", "GET", f"/applications/{returned_id}")

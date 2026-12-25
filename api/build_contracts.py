@@ -292,18 +292,23 @@ add('CustomerSignatureStatus',{'application_id':U,'state':enum('not_started','pe
 add('CustomerSignatureCallback',{'event_id':U,'provider_session_ref':string(maxlen=160),'application_id':U,'package_version_id':U,'document_sha256':SHA,'signed_asset_id':U,'signed_file_sha256':SHA,'provider_signed_at':T,'verification_evidence_asset_id':U,'result':enum('signed','failed','expired')})
 correction_item=enum('customer_data','customer_signature','suitability','contract_terms','service_capacity','start_date')
 service_capacity=enum('confirmed','later_start')
+requested_fields={**arr(string(maxlen=80),1,20),'uniqueItems':True,'description':'客戶須更正的項目代碼，由M01提供；只在退回項目含customer_data時使用，且必填。'}
 add('CompanyAcceptanceRequest',{'decision':enum('accept','reject','request_changes'),'kyc_submission_id':U,'suitability_assessment_id':U,'business_clearance_id':U,'package_version_id':U,'customer_signature_id':U,'intended_effective_at':T,'reason_code':string(maxlen=80),'company_signature_evidence_asset_id':nullable(U),'payment_condition_version':string(maxlen=80),
-    'correction_items':{**arr(correction_item,1,6),'uniqueItems':True},'service_capacity':service_capacity,'start_consent_evidence_id':U},
+    'correction_items':{**arr(correction_item,1,6),'uniqueItems':True},'requested_fields':requested_fields,'service_capacity':service_capacity,'start_consent_evidence_id':U},
     ['decision','package_version_id','customer_signature_id','reason_code'],
     'accept 另需三項審查引用、起始時點與收款條件版本；request_changes 必須列出補正項目；延後起始必須附客戶同意證據。')
-resource('CompanyAcceptance',{'application_id':U,'decision':enum('accept','reject','request_changes'),'actor_id':U,'decided_at':T,'decision_evidence_ids':arr(U,1,30),'intended_effective_at':nullable(T),'contract_id':nullable(U),'correction_items':arr(correction_item,1,6),'service_capacity':service_capacity},
+resource('CompanyAcceptance',{'application_id':U,'decision':enum('accept','reject','request_changes'),'actor_id':U,'decided_at':T,'decision_evidence_ids':arr(U,1,30),'intended_effective_at':nullable(T),'contract_id':nullable(U),'correction_items':arr(correction_item,1,6),'requested_fields':requested_fields,'service_capacity':service_capacity},
     ['application_id','decision','actor_id','decided_at','decision_evidence_ids','intended_effective_at','contract_id'])
+add('RegistrationItems',{'state':enum('available','unknown'),'items':arr(obj({'code':string(maxlen=80),'name':string(maxlen=200)}),0,200)},
+    d='公司承接人可要求客戶更正的項目代碼與名稱，不含答案。unknown表示目前讀不到，不代表沒有項目。')
 add('CompanyAcceptanceReview',{'id':U,'tenant_id':U,'version':POS,'customer_id':U,'package_version_id':U,'state':string(maxlen=80),'customer_signature_id':nullable(U),
     'kyc_status':enum('pending','approved','rejected','refresh_required'),'kyc_submission_id':nullable(U),
     'suitability_status':enum('pending','suitable','conditional','not_suitable'),'suitability_assessment_id':nullable(U),
     'business_clearance':enum('pending','approved','denied','expired'),'business_clearance_id':nullable(U),
     'payment_status':enum('pending','paid'),'payment_id':nullable(U),'company_accepted_at':nullable(T),'contract_id':nullable(U),
-    'decisions':arr(ref('CompanyAcceptance'),0,20)})
+    'decisions':arr(ref('CompanyAcceptance'),0,20),'registration_items':ref('RegistrationItems')},
+    ['id','tenant_id','version','customer_id','package_version_id','state','customer_signature_id','kyc_status','kyc_submission_id','suitability_status','suitability_assessment_id','business_clearance','business_clearance_id','payment_status','payment_id','company_accepted_at','contract_id','decisions'],
+    'registration_items只提供給公司承接人。')
 resource('Contract',{'customer_id':U,'application_id':U,'package_version_id':U,'state':enum('pending_company_acceptance','accepted','effective','suspended','expired','terminated'),'customer_signed_at':T,'company_accepted_at':nullable(T),'effective_at':nullable(T),'service_starts_at':nullable(T),'service_ends_at':nullable(T),'terminated_at':nullable(T),'termination_requested_at':nullable(T),'termination_effective_at':nullable(T),'service_selections':arr(ref('ServiceSelection'),1,10),'preceding_contract_id':nullable(U)})
 add('AmendmentRequest',{'amendment_type':enum('upgrade','renewal','scope_change'),'new_package_version_id':U,'service_selections':arr(ref('ServiceSelection'),1,10),'effective_at':T,'opportunity_id':nullable(U),'customer_consent_evidence_id':U},['amendment_type','new_package_version_id','service_selections','effective_at'])
 add('TerminationRequest',{'requested_at':T,'effective_at':T,'reason_code':string(maxlen=80),'customer_request_evidence_id':U,'refund_evaluation_required':B})
@@ -566,7 +571,8 @@ S['RecommendationVersionCreate']['properties']['client_version_id']=nullable(U)
 S['RecommendationVersionCreate']['description']='支援循環建立時，呼叫端可先提供 client_version_id（UUID）給 M07 manifest 引用；M08 會以該 UUID 建立版本，重複使用在同一 tenant 回 409。正式建立仍必須帶至少一個 supporting_report_version_id，且該 M07 版本的 immutable manifest 必須列出同一 UUID。'
 # Reject/request-information decisions may occur before all due diligence exists.
 S['CompanyAcceptanceRequest']['required']=['decision','package_version_id','customer_signature_id','reason_code']
-S['CompanyAcceptanceRequest']['allOf']=[{'if':{'properties':{'decision':{'const':'accept'}},'required':['decision']},'then':{'required':['kyc_submission_id','suitability_assessment_id','business_clearance_id','intended_effective_at','payment_condition_version']}}]
+S['CompanyAcceptanceRequest']['allOf']=[{'if':{'properties':{'decision':{'const':'accept'}},'required':['decision']},'then':{'required':['kyc_submission_id','suitability_assessment_id','business_clearance_id','intended_effective_at','payment_condition_version']}},
+    {'if':{'properties':{'correction_items':{'contains':{'const':'customer_data'}}},'required':['correction_items']},'then':{'required':['requested_fields']}}]
 S['CompanyAcceptanceRequest']['description']='accept必須綁完整且有效的KYC/適合度/clearance；reject或request_changes可在尚未完成審查時記錄，不得要求偽造不存在的核准證據。'
 # A submitted answer must carry exactly the value corresponding to its declared type.
 S['QuestionAnswer']={'oneOf':[

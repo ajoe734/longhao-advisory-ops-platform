@@ -26,6 +26,7 @@ from .ports import (
     FakeEvidenceStore,
     FakeGateDirectory,
     FakePaymentDirectory,
+    FakeRegistrationItems,
     FakeSignatureProvider,
     FakeWebhookVerifier,
 )
@@ -77,11 +78,12 @@ def register(runtime: Any) -> None:
     payments = FakePaymentDirectory()
     if world_for(runtime) is not None:
         payments.not_required.add((world_for(runtime).tenant_id, "payment-not-required-v1"))
+    registration_items = FakeRegistrationItems()
     evidence = FakeEvidenceStore()
     webhook = FakeWebhookVerifier()
     service = ContractsEntitlementsService(
         repository, applications, gates.kyc_port(), gates.suitability_port(), gates.clearance_port(),
-        payments, FakeSignatureProvider(), evidence, environment=env, service_capabilities=runtime.service_capabilities,
+        payments, FakeSignatureProvider(), evidence, registration_items, environment=env, service_capabilities=runtime.service_capabilities,
     )
     router = create_fastapi_router(service, webhook, _context_resolver(runtime))
 
@@ -106,6 +108,7 @@ def register(runtime: Any) -> None:
             applications=applications,
             gates=gates,
             payments=payments,
+            registration_items=registration_items,
             webhook=webhook,
             member_portfolio_binding=MemberPortfolioBindingReader(member_portfolios.lookup_binding),
             member_portfolio_inputs=member_inputs,

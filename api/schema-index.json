@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 453,
+  "schema_count": 454,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -380,6 +380,7 @@
     "RefundPage",
     "RegistrationCorrectionCase",
     "RegistrationCorrectionRequest",
+    "RegistrationItems",
     "RegistrationReview",
     "RegistrationReviewRequest",
     "RegistrationReviewWorkspace",

@@ -280,6 +280,16 @@ function acceptanceDenied(error: unknown) {
   return error instanceof M02ApiError && [401, 403, 404].includes(error.problem.status);
 }
 
+const returnErrors: Record<string, string> = {
+  registration_items_unknown: "可更正的項目未知，未送出退回。請重新讀取項目。",
+  item_not_in_original: "所選項目已不在客戶原件內，未送出退回。請重新讀取項目後再選。",
+};
+
+function decisionFailure(failure: unknown) {
+  const known = failure instanceof M02ApiError ? returnErrors[failure.problem.code] : undefined;
+  return known ? `${known}（${describe(failure)}）` : describe(failure);
+}
+
 export function AcceptanceScreen({ path, template, fetcher, identity, onDecided }: ScreenProps & { onDecided?: () => void }) {
   const id = routeParam(path, template);
   const actor = identity?.actor_type === "human" && identity.roles.includes("company_acceptor") ? identity.actor_id : "";
@@ -352,6 +362,7 @@ export function AcceptanceScreen({ path, template, fetcher, identity, onDecided 
       const body: Record<string, unknown> = {
         decision, reason_code: draft.reasonCode, package_version_id: value.package_version_id,
         customer_signature_id: value.customer_signature_id, ...(draft.items ? { correction_items: draft.items } : {}),
+        ...(draft.requestedFields ? { requested_fields: draft.requestedFields } : {}),
       };
       if (decision === "accept") {
         if (!value.kyc_submission_id || !value.suitability_assessment_id || !value.business_clearance_id) {
@@ -395,7 +406,7 @@ export function AcceptanceScreen({ path, template, fetcher, identity, onDecided 
       if (session.live) {
         if (denied) setState({ kind: "denied" });
         else if (!sent) setState(m02Failed<CompanyAcceptance>(failure));
-        else if (rejected) setError(describe(failure));
+        else if (rejected) setError(decisionFailure(failure));
       }
     }
     reservation.finish();

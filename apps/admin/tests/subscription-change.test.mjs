@@ -280,6 +280,94 @@ test("a return names what to correct and by whom, and a refusal follows the orig
   assert.equal("correction_items" in declined.posts[0].body, false);
 });
 
+const items = [{ code: "risk_tolerance", name: "風險承受度" }, { code: "investment_horizon", name: "投資期間" }];
+const sheetOf = (registration_items, decisions = []) => () =>
+  Response.json({ ...review, decisions, ...(registration_items && { registration_items }) }, { headers: { ETag: '"7"' } });
+
+test("a customer data return names the website items, from the list the server gives", async t => {
+  const earlier = { ...receiptRow("request_changes"), id: uuid(70), correction_items: ["customer_data"], requested_fields: ["investment_horizon", "old_item"] };
+  const ui = await open(t, { routes: { [acceptance]: () => receipt("request_changes"),
+    ["GET " + appUrl + "/company-acceptance"]: sheetOf({ state: "available", items }, [earlier]) } });
+  assert.match(ui.document.querySelector('[aria-label="先前決定"]').textContent, /客戶基本資料（投資期間、old_item）/);
+  ui.pick("退回補正");
+  await ui.waitFor("補正項目（至少一項）");
+  ui.type("理由代碼", "DATA");
+  assert.doesNotMatch(ui.text(), /請客戶更正的資料/);
+  ui.pick("客戶基本資料");
+  await ui.waitFor("請客戶更正的資料（1 至 20 項）");
+  await delay(20);
+  assert.ok(submitButton(ui).disabled, "an item is required");
+  ui.pick("風險承受度");
+  await until(() => !submitButton(ui).disabled, "named item");
+  submitButton(ui).click();
+  await until(() => ui.posts.length === 1, "return");
+  assert.deepEqual(ui.posts[0].body.correction_items, ["customer_data"]);
+  assert.deepEqual(ui.posts[0].body.requested_fields, ["risk_tolerance"]);
+});
+
+test("a customer data return the server refuses is not recorded and can be corrected", async t => {
+  const ui = await open(t, { routes: { [acceptance]: n => n === 1 ? problem(422, "item_not_in_original") : receipt("request_changes"),
+    ["GET " + appUrl + "/company-acceptance"]: sheetOf({ state: "available", items }) } });
+  ui.pick("退回補正");
+  await ui.waitFor("補正項目（至少一項）");
+  ui.type("理由代碼", "DATA");
+  ui.pick("客戶基本資料");
+  await ui.waitFor("請客戶更正的資料");
+  ui.pick("風險承受度");
+  await until(() => !submitButton(ui).disabled, "named item");
+  submitButton(ui).click();
+  await ui.waitFor("所選項目已不在客戶原件內，未送出退回");
+  await until(() => !submitButton(ui).disabled, "draft is still there");
+  ui.pick("風險承受度");
+  ui.pick("投資期間");
+  await delay(20);
+  submitButton(ui).click();
+  await until(() => ui.posts.length === 2, "corrected return");
+  assert.deepEqual(ui.posts[1].body.requested_fields, ["investment_horizon"]);
+  assert.notEqual(ui.posts[1].key, ui.posts[0].key);
+});
+
+test("items chosen for a customer data return are not sent with another return", async t => {
+  const ui = await open(t, { routes: { [acceptance]: () => receipt("request_changes"),
+    ["GET " + appUrl + "/company-acceptance"]: sheetOf({ state: "available", items }) } });
+  ui.pick("退回補正");
+  await ui.waitFor("補正項目（至少一項）");
+  ui.type("理由代碼", "TERMS");
+  ui.pick("客戶基本資料");
+  await ui.waitFor("請客戶更正的資料");
+  ui.pick("風險承受度");
+  ui.pick("客戶基本資料");
+  ui.pick("方案或契約條款");
+  await until(() => !submitButton(ui).disabled, "other return");
+  submitButton(ui).click();
+  await until(() => ui.posts.length === 1, "return");
+  assert.deepEqual(ui.posts[0].body.correction_items, ["contract_terms"]);
+  assert.equal("requested_fields" in ui.posts[0].body, false);
+});
+
+for (const [name, list] of [["unknown", { state: "unknown", items: [] }], ["missing", undefined], ["empty", { state: "available", items: [] }]])
+  test(`an ${name} item list blocks a customer data return until it can be read, and keeps the draft`, async t => {
+    let current = list;
+    const ui = await open(t, { routes: { [acceptance]: () => receipt("request_changes"),
+      ["GET " + appUrl + "/company-acceptance"]: () => sheetOf(current)() } });
+    ui.pick("退回補正");
+    await ui.waitFor("補正項目（至少一項）");
+    ui.type("理由代碼", "DATA");
+    ui.pick("客戶基本資料");
+    await ui.waitFor(name === "empty" ? "來源沒有列出可更正的項目" : "可更正的項目未知");
+    await delay(20);
+    assert.ok(submitButton(ui).disabled);
+    submitButton(ui).click();
+    assert.deepEqual(ui.posts, []);
+
+    current = { state: "available", items };
+    ui.button("重新讀取項目").click();
+    await ui.waitFor("風險承受度");
+    assert.equal(ui.field("理由代碼").value, "DATA");
+    ui.pick("風險承受度");
+    await until(() => !submitButton(ui).disabled, "readable list");
+  });
+
 test("a signature returned for new terms cannot carry an acceptance, but the case can still be refused", async t => {
   const row = (id, items, evidence) => ({ ...receiptRow("request_changes"), id, correction_items: items, decision_evidence_ids: [evidence] });
   const sheet = decisions => ({ ["GET " + appUrl + "/company-acceptance"]: () =>

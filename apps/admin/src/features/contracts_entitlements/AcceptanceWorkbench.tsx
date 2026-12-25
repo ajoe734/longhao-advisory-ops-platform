@@ -33,6 +33,8 @@ export interface DecisionDraft {
   capacity?: "confirmed" | "later_start";
   consentId?: string;
   items?: Correction[];
+  /** Website items the customer has to correct. Only with customer_data. */
+  requestedFields?: string[];
 }
 
 const GATE_LABELS: Record<Exclude<keyof GateSummary, "references">, string> = {
@@ -66,6 +68,7 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
   const [capacity, setCapacity] = useState<"" | "confirmed" | "later_start" | "none">("");
   const [consentId, setConsentId] = useState("");
   const [items, setItems] = useState<Correction[]>([]);
+  const [chosen, setChosen] = useState<string[]>([]);
   const submitting = useRef(false);
   const [busy, setBusy] = useState(false);
   const [unknown, setUnknown] = useState(false);
@@ -91,16 +94,22 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
     && (state.kind === "empty" || (state.kind === "ready" && isAllowed(state.value.allowed_actions, "decide_company_acceptance")));
   const locked = busy || unknown || !!hold || !canDecide;
   const paid = gates.payment === "paid";
+  const returnable = review?.registration_items?.state === "available" ? review.registration_items.items : null;
+  const itemName = (code: string) => returnable?.find(row => row.code === code)?.name ?? code;
+  const asksCustomer = decision === "request_changes" && items.includes("customer_data");
+  // A list read again can have lost an item that was chosen before.
+  const fields = chosen.filter(code => returnable?.some(row => row.code === code));
   const agreedStart = startsAt ? new Date(startsAt + ":00+08:00").toISOString() : undefined;
   const ready = decision === "accept"
     ? allGatesPass && (capacity === "confirmed" || (capacity === "later_start" && !!agreedStart && !!consentId.trim()))
-    : decision === "request_changes" ? items.length > 0 : decision === "reject";
+    : decision === "request_changes" ? items.length > 0 && (!asksCustomer || (fields.length > 0 && fields.length <= 20)) : decision === "reject";
   const submit = async () => {
     if (submitting.current || !canDecide || !decision || !ready || !reasonCode.trim()) return;
     submitting.current = true;
     setBusy(true);
     try {
       await onDecide(decision, { reasonCode: reasonCode.trim(), ...(decision === "request_changes" ? { items } : {}),
+        ...(asksCustomer ? { requestedFields: fields } : {}),
         ...(decision === "accept" && capacity && capacity !== "none" ? { startsAt: agreedStart, capacity,
           ...(capacity === "later_start" ? { consentId: consentId.trim() } : {}) } : {}) });
     } catch {
@@ -151,7 +160,8 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
       </table>
       {!!review?.decisions.length && <section aria-label="先前決定"><h3>先前決定</h3><ul>{review.decisions.map(row => <li key={row.id}>
         {taipeiTime(row.decided_at)}・{DECISIONS[row.decision]}{!!row.correction_items?.length && "："
-          + row.correction_items.map(item => corrections[item as Correction]?.label ?? item).join("、")}</li>)}</ul></section>}
+          + row.correction_items.map(item => (corrections[item as Correction]?.label ?? item)
+            + (item === "customer_data" && row.requested_fields?.length ? `（${row.requested_fields.map(itemName).join("、")}）` : "")).join("、")}</li>)}</ul></section>}
 
       {pending && !alreadyAccepted && <form onSubmit={event => { event.preventDefault(); void submit(); }}>
         <fieldset disabled={locked}>
@@ -180,6 +190,15 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
           {(Object.entries(corrections) as [Correction, { label: string; owner: string }][]).map(([value, row]) => <label key={value}>
             <input type="checkbox" checked={items.includes(value)} onChange={event => setItems(event.target.checked
               ? [...items, value] : items.filter(item => item !== value))} />{row.label}<small>由{row.owner}處理</small></label>)}
+        </fieldset>}
+        {asksCustomer && <fieldset disabled={locked}>
+          <legend>請客戶更正的資料（1 至 20 項）</legend>
+          {returnable?.map(row => <label key={row.code}>
+            <input type="checkbox" checked={chosen.includes(row.code)} onChange={event => setChosen(event.target.checked
+              ? [...chosen, row.code] : chosen.filter(code => code !== row.code))} />{row.name}</label>)}
+          {!returnable && <p role="alert">可更正的項目未知，暫時不能以客戶基本資料退回。讀到項目前請勿送出，也不代表沒有項目。</p>}
+          {returnable?.length === 0 && <p role="alert">來源沒有列出可更正的項目，暫時不能以客戶基本資料退回。</p>}
+          <button type="button" onClick={onReload}>重新讀取項目</button>
         </fieldset>}
         <label>理由代碼（內部，不對客）
           <input readOnly={locked} required maxLength={80} value={reasonCode} onChange={event => setReasonCode(event.target.value)} />
