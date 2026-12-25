@@ -146,3 +146,29 @@ def test_a_content_question_and_a_transfer_problem_never_share_a_way_out(desk):
     desk.deliver(desk.event(unverified, 2, answer_sha256="f" * 64))
     old, new = valid("RegistrationReviewWorkspace", desk.review(unverified.rid))["investigations"]
     assert (old["id"], old["state"], new["state"], new["registration_version"]) == (opened["id"], "superseded", "open", 2)
+
+
+def test_reasons_and_open_questions_follow_the_contract(desk):
+    """A shared phone takes two people, and a question outlives the application it was asked for."""
+    phone = f"+{next(desk.phones)}"
+    known, new = desk.arrive(phone=phone), desk.arrive(phone=phone)
+    [case] = desk.receipt(new.rid)["duplicate_review_case_ids"]
+    refused(desk.decide(case, "approve"), 422, "identity_evidence_required")
+    added = desk.merge(new.customer, known.customer, reason="網站身分驗證完成")
+    assert (added["id"], desk.decide(case, "approve", version=2).status_code) == (case, 200)
+    shown = valid("MergeCase", desk.read(SUPERVISOR, f"/customer-merges/{case}"))
+    assert [(row["role"], row["reason_code"]) for row in shown["statements"]] == [
+        ("proposal", "網站身分驗證完成"), ("review", "synthetic_review")]
+
+    site = desk.questionnaire(desk.signup(), horizon="三年")
+    desk.deliver(desk.event(site))
+    assert desk.conclude(site.rid, 1).status_code == 201
+    application = desk.apply(site.customer, "new").json()
+    asked = desk.correct(site.rid, 1, fields=["horizon"]).json()
+    assert desk.withdraw(application["id"]).status_code == 200
+    view = valid("RegistrationReviewWorkspace", desk.review(site.rid))
+    assert (view["review_state"], [row["correction_request_id"] for row in view["doubts"]]) == ("doubt_unresolved", [asked["id"]])
+    valid("LegendFlowRegistrationSummaryPage", desk.read(OPERATOR, "/legendflow/registrations?review_state=doubt_unresolved"))
+    done = valid("RegistrationReview", desk.conclude(site.rid, 1, reason_code="已確認期限").json())
+    assert done["settled_correction_ids"] == [asked["id"]]
+    assert desk.review(site.rid)["review_state"] == "checked"

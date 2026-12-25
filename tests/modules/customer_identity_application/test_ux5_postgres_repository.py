@@ -415,12 +415,15 @@ def test_applications_touches_withdrawal_consent_and_alias(pg, operator, supervi
         b.customer_sources.set(TENANT, owner, [
             SourceSnapshot("contracts", "available", None, []), SourceSnapshot("finance", "available", None, []),
         ])
+    b.propose_customer_merge(operator, {
+        "source_customer_id": source, "target_customer_id": customer, "evidence_asset_ids": [PROOF_A], "reason_code": "fixture",
+    }, idempotency_key="merge-evidence")
     b.decide_customer_merge(supervisor, case["id"], {
         "decision": "approve", "reason_code": "fixture", "evidence_asset_ids": [PROOF_A],
-    }, expected_version=1, idempotency_key="merge-case")
+    }, expected_version=2, idempotency_key="merge-case")
     assert a.repository.atomic(lambda s: s.aliases[TENANT, source], scope=Scope.of(operator)) == customer
     assert pg.db.execute("SELECT evidence_role FROM customer.merge_case_evidence WHERE tenant_id=%s ORDER BY 1",
-                         (TENANT,)).fetchall() == [("proposal",), ("review",)]
+                         (TENANT,)).fetchall() == [("proposal",), ("proposal",), ("review",)]
 
 
 def test_inbox_sequence_gap_recovers_same_receipt_after_restart(pg, operator):
