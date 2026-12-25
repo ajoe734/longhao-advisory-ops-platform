@@ -2190,8 +2190,8 @@
    "entry": "工作區導覽「業務機會與績效」→ 選來源 →「來源規則與版本」。sales 只能看版本；草擬、模擬、核准與退回限 sales_supervisor；模擬只能由草擬者執行，核准與退回須由另一位主管執行。",
    "mode_anchor": {
     "file": "apps/admin/src/features/crm/SourceWorkbench.tsx",
-    "symbol": "RuleTable",
-    "text": "模擬結果／操作"
+    "symbol": "SourceBoard",
+    "text": "此來源尚無規則版本。"
    },
    "entry_anchor": {
     "file": "apps/admin/src/shell/workbench.tsx",
