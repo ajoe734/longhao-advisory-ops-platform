@@ -228,6 +228,7 @@ M14,get_compliance_service_gates,GET,/compliance/service-gates,entitlement_servi
 M05,ingest_decision_event,POST,/decision-events,pantheon_adapter,tenant_and_scope,signed integration + registered Portfolio owner and Evidence
 M05,list_decision_cases,GET,/decision-cases,analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
 M05,get_decision_case,GET,/decision-cases/{decision_case_id},analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
+M05,get_decision_source_status,GET,/decision-cases/{decision_case_id}/source-status,analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant; read only
 M05,act_on_decision_case,POST,/decision-cases/{decision_case_id}/actions,analyst|research_supervisor,tenant_and_scope,tenant + member Portfolio grant + case owner or supervisor + expected version
 M03,get_portfolio_matching,GET,/customers/{customer_id}/portfolio-matching,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + model_signal_subscription.customer_display
 M03,evaluate_portfolio_matching,POST,/customers/{customer_id}/portfolio-matching/evaluations,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + exact workspace version + model_signal_subscription.customer_display
@@ -239,3 +240,7 @@ M07,download_research_artifact,GET,/review-cases/{review_case_id}/research-artif
 M07,upload_research_version,POST,/review-cases/{review_case_id}/research-versions,analyst,tenant_and_scope,case assignee + version CAS + immutable artifact
 M07,review_research_workbench_version,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/review,analyst_reviewer|compliance_reviewer,tenant_and_scope,exact revision + effective review role + maker_checker
 M07,set_research_publication_scope,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope,analyst,tenant_and_scope,case assignee + current reviewed intake revision + Decision scope + version CAS + idempotency
+M03,get_portfolio_matching_clarification,GET,/customers/{customer_id}/portfolio-matching/clarification,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + model_signal_subscription.customer_display
+M03,record_portfolio_matching_judgement,POST,/customers/{customer_id}/portfolio-matching/clarification,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + exact workspace version + model_signal_subscription.customer_display + in-force contract evidence for service handling
+M03,get_portfolio_matching_contract_impact,GET,/customers/{customer_id}/portfolio-matching/contract-impact,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + model_signal_subscription.customer_display + contract source reauthorization
+M03,get_customer_available_services,GET,/customers/{customer_id}/available-services,sales,tenant_and_scope,tenant + neutral eligible-service projection + model_signal_subscription.customer_display

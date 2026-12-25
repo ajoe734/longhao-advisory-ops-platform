@@ -101,6 +101,7 @@ from control_plane.infra.agent_directory import (
 )
 from control_plane.infra.host_probes import (
     observe_worker_process_activity,
+    read_cgroup_memory_working_set_bytes,
     worker_process_tree_cpu_ticks,
     worker_unit_cpu_usage,
     _current_cgroup_path,
@@ -139,6 +140,7 @@ from control_plane.infra.artifact_retention import (
     prune_runtime_artifacts,
     prune_stale_releases,
 )
+from control_plane.infra.scratch_cleanup import maintain_scratch_cleanup
 from control_plane.infra.worktree_maintenance import (
     _disk_guard_path,
     _disk_guard_should_cleanup,
@@ -328,6 +330,9 @@ def clear_supervisor_pid(config: dict[str, Any]) -> None:
 
 def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
     resource_changed = maintain_resource_guard(config, state)
+    # Has its own switch: reclaiming /tmp must not require opting in to the
+    # usage threshold below, which stops dispatch.
+    resource_changed = maintain_scratch_cleanup(config, state) or resource_changed
     settings = disk_guard_settings(config)
     if not settings.get("enabled", False):
         return resource_changed
@@ -456,7 +461,8 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
     last = parse_runtime_timestamp(str(record.get("last_check_at") or ""))
     settings = ((config.get("supervisor") or {}).get("resource_guard") or {})
     interval = float(settings.get("check_interval_seconds", 5.0))
-    if last is not None and (now - last).total_seconds() < max(1.0, interval):
+    has_working_set = record.get("worker_memory_working_set_bytes") is not None
+    if has_working_set and last is not None and (now - last).total_seconds() < max(1.0, interval):
         return False
 
     cgroup = _current_cgroup_path()
@@ -485,7 +491,11 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
                         "memory_max_bytes": _read_cgroup_number(child, "memory.max"),
                     }
                 role = str((worker or {}).get("role") or ((worker or {}).get("metadata") or {}).get("control_role") or "")
-                (control_units if role == "chair" else worker_units)[child.name] = usage
+                if role == "chair":
+                    control_units[child.name] = usage
+                else:
+                    working_set = read_cgroup_memory_working_set_bytes(child, current_bytes=usage)
+                    worker_units[child.name] = usage if working_set is None else working_set
         except OSError:
             pass
 
@@ -493,7 +503,7 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
         "last_check_at": utc_now(),
         "cgroup_path": str(cgroup) if cgroup else None,
         "memory_current_bytes": _read_cgroup_number(cgroup, "memory.current"),
-        "worker_memory_current_bytes": sum(worker_units.values()),
+        "worker_memory_working_set_bytes": sum(worker_units.values()),
         "control_memory_current_bytes": sum(control_units.values()),
         "worker_unit_count": len(worker_units),
         "control_unit_count": len(control_units),
@@ -501,7 +511,8 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
         "memory_max_bytes": _read_cgroup_number(cgroup, "memory.max"),
         "memory_pressure_some_avg10": _read_memory_pressure_avg10(cgroup),
     }
-    changed = any(record.get(key) != value for key, value in snapshot.items())
+    changed = record != snapshot
+    record.clear()
     record.update(snapshot)
     return changed
 

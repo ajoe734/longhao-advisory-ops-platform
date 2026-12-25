@@ -736,6 +736,11 @@ op('M03','post','/customers/{customer_id}/portfolio-matching/evaluations','evalu
 op('M03','get','/member/portfolio-matching','get_member_portfolio_matching',None,'PortfolioMatchingMemberView','本人讀取目前可比較的模型組合與核定固定方案','member','customer')
 op('M03','post','/member/portfolio-matching/selection','choose_member_portfolio_matching','PortfolioMatchingSelectionRequest','PortfolioMatchingMemberView','本人選擇、放棄或重新開啟一次匹配交接','member','customer',cas=True,event=matching_event)
 op('M03','get','/portfolio-matching/metrics','get_portfolio_matching_metrics',None,'PortfolioMatchingMetrics','讀取同期間及規則版本的匹配與推薦接受率','suitability_reviewer',etag=False,extra_params=[{'in':'query','name':'cohort','required':False,'schema':{'type':'string','pattern':r'^[0-9]{4}-(?:0[1-9]|1[0-2])/[a-z0-9-]{1,80}$'}}])
+evaluation_version_param={'in':'query','name':'evaluation_version','required':False,'schema':{'type':'integer','minimum':1}}
+op('M03','get','/customers/{customer_id}/portfolio-matching/clarification','get_portfolio_matching_clarification',None,'PortfolioMatchingClarification','讀取釐清抽屜的資料時點、網站更正案與專業判斷','suitability_reviewer',extra_params=[evaluation_version_param])
+op('M03','post','/customers/{customer_id}/portfolio-matching/clarification','record_portfolio_matching_judgement','PortfolioMatchingJudgementRequest','PortfolioMatchingClarification','保存附理由的專業判斷或處理建議，不改規則結果與契約','suitability_reviewer',cas=True,event=matching_event)
+op('M03','get','/customers/{customer_id}/portfolio-matching/contract-impact','get_portfolio_matching_contract_impact',None,'PortfolioMatchingContractImpact','比較兩次評估並列出受影響契約與升級申辦','suitability_reviewer',etag=False,extra_params=[{'in':'query','name':name,'required':True,'schema':{'type':'integer','minimum':1}} for name in ('previous_version','current_version')])
+op('M03','get','/customers/{customer_id}/available-services','get_customer_available_services',None,'CustomerAvailableServices','業務唯讀客戶可申辦的既有組合與中性狀態','sales',etag=False)
 # UC03 matching schemas
 matching_states=enum('eligible','needs_review','no_match')
 matching_rates=nullable({'type':'number','minimum':0,'maximum':1})
@@ -750,7 +755,41 @@ add('PortfolioMatchingEvaluationRequest',{'action':enum('evaluate','request_clar
 matching_selection_refs=arr({'type':'string','minLength':1,'maxLength':256},0,10)|{'uniqueItems':True}
 add('PortfolioMatchingSelectionRequest',{'action':enum('decline','select','resume'),'portfolio_refs':matching_selection_refs})
 S['PortfolioMatchingSelectionRequest']['allOf']=[{'if':{'properties':{'action':{'const':'select'}}},'then':{'properties':{'portfolio_refs':{'minItems':1}}},'else':{'properties':{'portfolio_refs':{'maxItems':0}}}}]
-add('PortfolioMatchingMetrics',{'cohort':string(maxlen=100),'as_of':T,'evaluated_members':matching_count,'matched_members':matching_count,'recommended_portfolios':matching_count,'subscribed_portfolios':matching_count,'match_rate':matching_rates,'acceptance_rate':matching_rates})
+add('PortfolioMatchingReasonCount',{'reason':string(maxlen=80),'members':POS})
+add('PortfolioMatchingMetrics',{'cohort':string(maxlen=100),'as_of':T,'evaluated_members':matching_count,'matched_members':matching_count,'recommended_portfolios':matching_count,'subscribed_portfolios':matching_count,'match_rate':matching_rates,'acceptance_rate':matching_rates,'no_match_reasons':arr(ref('PortfolioMatchingReasonCount'),0,100),'due_reassessments':matching_count,'completed_reassessments':matching_count,'overdue_reassessments':matching_count,'reassessment_rate':matching_rates})
+# S03.2 clarification. Judgements never change a rule result or a contract.
+matching_judgements=enum('explain','request_correction','confirm_no_match','report_source_failure','propose_rule_review','propose_service_handling')
+matching_handlings=enum('continue','restrict_new_advice','contract_adjustment')
+add('PortfolioMatchingJudgement',{'evaluation_version':POS,'action':matching_judgements,'reason':string(maxlen=1000),'actor_id':U,'recorded_at':T,'contract_id':nullable(U),'handling':nullable(matching_handlings)})
+add('PortfolioMatchingWebsiteCorrection',{'id':U,'status':string(maxlen=80),'requested_fields':arr(string(maxlen=120),0,100),'requested_at':T,'last_reply_at':nullable(T),'related':B})
+# The answers and requirements one run used. A member or sales view must never reuse these.
+add('PortfolioMatchingCustomerProfile',{'assessed_at':nullable(T),'risk_tolerance':nullable(string(maxlen=80)),'horizon_months':nullable({'type':'integer','minimum':0}),'liquidity_need':nullable(string(maxlen=80)),'preferred_risk':nullable(string(maxlen=80)),'allowed_risks':arr(string(maxlen=80),0,100),'restricted_markets':arr(string(maxlen=120),0,500),'denied_services':nullable(arr(string(maxlen=80),0,20))})
+add('PortfolioMatchingRequirement',{'portfolio_ref':string(maxlen=256),'min_horizon_months':nullable({'type':'integer','minimum':0}),'liquidity_needs':nullable(arr(string(maxlen=80),0,100))})
+add('PortfolioMatchingClarification',{'customer_id':U,'version':POS,'evaluation_version':nullable(POS),'stale':B,'profile_updated_at':nullable(T),'profile_valid_until':nullable(T),'customer_profile':nullable(ref('PortfolioMatchingCustomerProfile')),'requirements':arr(ref('PortfolioMatchingRequirement'),0,5000),'progress':nullable(enum('clarifiable','correction_pending','correction_unverified','waiting_customer','customer_replied','rule_conflict','no_match_confirmed','source_failed')),'website_corrections':nullable(arr(ref('PortfolioMatchingWebsiteCorrection'),0,20)),'judgements':arr(ref('PortfolioMatchingJudgement'),0,100),'allowed_actions':arr(matching_judgements,0,6)})
+add('PortfolioMatchingJudgementRequest',{'action':matching_judgements,'reason':{'type':'string','minLength':1,'maxLength':1000},'contract_id':U,'handling':matching_handlings},['action','reason'])
+S['PortfolioMatchingJudgementRequest']['allOf']=[{'if':{'properties':{'action':{'const':'propose_service_handling'}}},'then':{'required':['contract_id','handling']},'else':{'properties':{'contract_id':False,'handling':False}}}]
+# UC-03-C contract impact. An unknown answer has no lists, so it cannot read as no impact.
+matching_conclusion={'conclusion':enum('supported','not_supported','undetermined'),'reason':string(maxlen=80)}
+matching_contract={'id':U,'version':POS}
+matching_in_force=enum('pending_company_acceptance','accepted','effective','suspended')
+add('PortfolioMatchingEvaluationBasis',{'evaluation_version':POS,'evaluated_at':T,'state':matching_states,'reason':string(maxlen=80),'rule_version':string(maxlen=80),'assessment_ref':nullable(U),'profile_version':nullable(string(maxlen=160))})
+add('PortfolioMatchingConclusion',matching_conclusion)
+add('PortfolioMatchingModelSide',{**matching_conclusion,'listing_version':nullable(POS),'risk_level':nullable(string(maxlen=80))})
+add('PortfolioMatchingModelChange',{'portfolio_ref':string(maxlen=256),'previous':ref('PortfolioMatchingModelSide'),'current':ref('PortfolioMatchingModelSide'),'changed':B})
+add('PortfolioMatchingLinkedModel',{'portfolio_ref':string(maxlen=256),'previous':ref('PortfolioMatchingConclusion'),'current':ref('PortfolioMatchingConclusion'),'affected':B,'follow_up':nullable(enum('contract_adjustment_review','upgrade_not_supported','own_terms_review','awaiting_data'))})
+add('PortfolioMatchingLinkedContract',{**matching_contract,'status':matching_in_force,'portfolios':arr(ref('PortfolioMatchingLinkedModel'),1)})
+add('PortfolioMatchingOtherContract',{**matching_contract,'status':matching_in_force,'service_codes':arr(string(maxlen=80),1),'follow_up':enum('own_terms_review')})
+add('PortfolioMatchingEndedContract',{**matching_contract,'status':enum('expired','terminated'),'portfolio_refs':arr(string(maxlen=256),0)})
+add('PortfolioMatchingUpgradeRequest',{**matching_contract,'preceding_contract_id':U,'portfolios':arr(ref('PortfolioMatchingLinkedModel'),1)})
+matching_impact={'customer_id':U,'previous':ref('PortfolioMatchingEvaluationBasis'),'current':ref('PortfolioMatchingEvaluationBasis'),'is_latest':B,'stale':B,'portfolios':arr(ref('PortfolioMatchingModelChange'),0,5000)}
+matching_lists={'affected_contracts':'LinkedContract','unaffected_contracts':'LinkedContract','other_contracts':'OtherContract','ended_contracts':'EndedContract','upgrade_requests':'UpgradeRequest'}
+add('PortfolioMatchingKnownContractImpact',{**matching_impact,'status':{'const':'known'},'reason':{'type':'null'},'association_snapshot':obj({'source_version':POS,'observed_at':T,'valid_until':T,'complete':{'const':True}}),
+ **{name:obj({'items':arr(ref('PortfolioMatching'+item)),'count':matching_count}) for name,item in matching_lists.items()}})
+add('PortfolioMatchingUnknownContractImpact',{**matching_impact,'status':{'const':'unknown'},'reason':enum('unavailable','incomplete','expired','unverified'),**{name:{'type':'null'} for name in ('association_snapshot',*matching_lists)}})
+S['PortfolioMatchingContractImpact']={'oneOf':[ref('PortfolioMatchingKnownContractImpact'),ref('PortfolioMatchingUnknownContractImpact')]}
+# Sales reads the member's own choices. No reason, risk or Profile field belongs here.
+add('CustomerAvailableService',{'portfolio_ref':string(maxlen=256),'listing_version':POS,'name':string(maxlen=240),'description':string(maxlen=12000),'offer':ref('PortfolioMatchingOffer')})
+add('CustomerAvailableServices',{'customer_id':U,'evaluated_at':nullable(T),'state':enum('available','none','pending'),'declined':B,'services':arr(ref('CustomerAvailableService'),0,5000),'selected_portfolio_refs':arr(string(maxlen=256),0,10)})
 # UX4-PEOPLE. Dates and scope are carried from each approval; policy remains TBD.
 PEOPLE_ROLE = enum('analyst','analyst_signer','analyst_reviewer','delivery_operator','sales')
 PEOPLE_SYMBOL = {'type':'string','pattern':r'^[A-Z0-9_]{1,16}:[A-Z0-9._-]{1,40}$'}
@@ -1013,13 +1052,15 @@ op('M14','post','/operations/recovery/{original_id}/actions','act_on_provider_re
     description='只以已保存的原物件與 provider 識別查原結果，或記錄業務角色交接。簽章及退款正式結果依原業務驗證回呼。')
 # UX4-DECISION local Pantheon bridge, separate from existing candidate input.
 DECISION_KIND = enum('model','member')
-DECISION_STATE = enum('received','opened','needs_evidence','returned','handed_off','source_expired','source_withdrawn')
-S['DecisionActionCode'] = enum('take','request_evidence','return_to_source','reopen','retain_original','link_research','supplement','assign_research')
+DECISION_STATE = enum('received','opened','needs_evidence','returned','handed_off','declined','source_expired','source_withdrawn')
+DECISION_ACTIONS = ('take','request_evidence','return_to_source','reopen','retain_original','link_research','supplement','assign_research',
+    'query_source','adopt_version','decline','set_deadline','classify_anomaly')
+S['DecisionActionCode'] = enum(*DECISION_ACTIONS)
 S['DecisionDirection'] = enum('entry','increase','decrease','exit','rebalance')
 DECISION_ROLE = enum('pantheon_adapter','analyst','research_supervisor')
 DECISION_CODE = {'type':'string','pattern':r'^[A-Za-z0-9._:-]{1,100}$'}
 # Source notices are distinct from an inconclusive active-binding lookup.
-DECISION_SOURCE_REASON = enum('DECISION_MEMBER_BINDING_MISSING','DECISION_MEMBER_BINDING_MISMATCH',
+DECISION_SOURCE_REASON = enum('DECISION_SOURCE_SCOPE','DECISION_MEMBER_BINDING_MISSING','DECISION_MEMBER_BINDING_MISMATCH',
     'DECISION_MEMBER_BINDING_INACTIVE','DECISION_MEMBER_BINDING_EXPIRED','DECISION_SOURCE_WITHDRAWN',
     'DECISION_SOURCE_EXPIRED','DECISION_SOURCE_QUERY_UNKNOWN','DECISION_SOURCE_RESPONSE_INVALID','DECISION_MEMBER_BINDING_CHANGED')
 add('DecisionPortfolioRef',{'kind':DECISION_KIND,'portfolio_ref':DECISION_CODE,'agent_ref':DECISION_CODE,
@@ -1039,28 +1080,60 @@ add('DecisionEventInput',{'schema_version':enum('1.0'),'event_id':U,'event_versi
 add('DecisionIntakeReceipt',{'decision_case_id':U,'event_id':U,'payload_sha256':SHA,
     'status':enum('accepted','duplicate'),'received_at':T})
 add('DecisionFormalResearch',{'report_id':U,'report_version_id':U,'publication_id':U,'title':string(maxlen=300),
-    'version_number':POS,'report_content_sha256':SHA,'signed_at':T,'published_at':T})
+    'version_number':POS,'report_content_sha256':SHA,'signed_at':T,'published_at':T,
+    'support':ref('DecisionResearchSupport')},
+    ['report_id','report_version_id','publication_id','title','version_number','report_content_sha256','signed_at','published_at'],
+    d='support 為簽署證據所載的方向、假設、風險與適用時間；關聯時一併留存。舊關聯可能沒有此欄。')
+add('DecisionResearchSupport',{'direction':enum('long','short'),'supported_decision_types':arr(ref('DecisionDirection'),1,5),
+    'as_of':T,'valid_until':T,'assumptions':arr(obj({'id':string(maxlen=200),'statement':string(maxlen=2000),'valid_until':T}),1,100),
+    'risks':arr(obj({'code':string(maxlen=200),'summary':string(maxlen=2000)}),1,100)})
 add('DecisionConflict',{'payload_sha256':SHA,'event_version':POS,'received_at':T,'resolved_at':nullable(T),
+    'resolution':nullable(enum('retained','adopted','declined')),
     'resolution_reason':nullable(string(maxlen=1000)),'resolved_by':nullable(U),
     'query_state':nullable(enum('not_found','confirmed','identity_mismatch','evidence_invalid','content_invalid','digest_mismatch')),
     'query_reason':nullable(DECISION_CODE),'authority_sha256':nullable(SHA),
     'changed_fields':nullable(arr(DECISION_CODE,0,20)),'conflicting_rationale':nullable(string(maxlen=2000)),
     'source_time':nullable(T),'queried_at':nullable(T)},
     d='逐筆保存權威摘要、來源時間、查詢結果與處置人。查詢未知時 query_state 為 null，query_reason 記錄阻擋原因。')
-add('DecisionTimelineEntry',{'action':enum('receive','quarantine','take','request_evidence','return_to_source',
-    'reopen','retain_original','link_research','supplement','assign_research'),'actor_id':U,'actor_role':DECISION_ROLE,
+DECISION_ANOMALY_CLASS = enum('missing_field','time_reversed','entity_mismatch','content_conflict')
+DECISION_ADDED_CLASS = enum('missing_field','time_reversed','entity_mismatch')
+add('DecisionAnomaly',{'target_payload_sha256':nullable(SHA),'open':B,'system_classes':arr(DECISION_ANOMALY_CLASS,0,4),
+    'added':arr(obj({'anomaly_class':DECISION_ADDED_CLASS,'reason':string(maxlen=1000),'recorded_by':U,'recorded_at':T}),0,3)},
+    d='每個重送內容一筆；target_payload_sha256 為 null 是案件本身的來源異常。system_classes 由系統依收件內容與核驗結果產生，added 為承辦補充，不影響處置與原始內容。')
+add('DecisionTimelineEntry',{'action':enum('receive','quarantine',*DECISION_ACTIONS),'actor_id':U,'actor_role':DECISION_ROLE,
     'next_role':nullable(DECISION_ROLE),'reason':nullable(string(maxlen=1000)),'recorded_at':T,'correlation_id':U})
 add('DecisionInboxAction',{'action':ref('DecisionActionCode'),'reason':{'type':'string','minLength':1,'maxLength':1000},
-    'report_version_id':U,'analyst_id':U,'target_payload_sha256':nullable(SHA)},['action','reason'],
-    d='target_payload_sha256 於 retain_original 指定要處置的衝突版本；僅一筆待處理衝突時可省略。')
+    'report_version_id':U,'analyst_id':U,'target_payload_sha256':nullable(SHA),
+    'items':arr(ref('DecisionEvidenceItemInput'),1,20),'due_at':T,'anomaly_class':DECISION_ADDED_CLASS},['action','reason'],
+    d='target_payload_sha256 於 retain_original 或 adopt_version 指定要處置的衝突版本；僅一筆待處理衝突時可省略。'
+      'items 與 due_at 供 request_evidence 列出缺項與要求回覆時間；due_at 於 set_deadline 為研究主管核定的處理期限。'
+      'classify_anomaly 以 anomaly_class 補充分類，target_payload_sha256 指定重送內容，省略則為案件本身的來源異常；content_conflict 只由系統判定。')
+DECISION_EVIDENCE_FIELD = enum('evidence','rationale','assumptions','risks','data_at','decided_at','executed_at','research_at',
+    'before','after','portfolio')
+add('DecisionEvidenceItemInput',{'field':DECISION_EVIDENCE_FIELD,'data_period':{'type':'string','minLength':1,'maxLength':80},
+    'reference':{'type':'string','minLength':1,'maxLength':200},'note':{'type':'string','minLength':1,'maxLength':300}},['field'])
+add('DecisionEvidenceRequest',{'items':arr(obj({'field':DECISION_EVIDENCE_FIELD,'data_period':nullable(string(maxlen=80)),
+    'reference':nullable(string(maxlen=200)),'note':nullable(string(maxlen=300))}),0,20),'due_at':nullable(T),
+    'reason':string(maxlen=1000),'requested_at':T,'requested_by':U,'resolved_at':nullable(T)},
+    d='items 為空代表由舊用戶端送出，只有原因文字。')
+add('DecisionDeadline',{'due_at':T,'approved_by':U,'approved_at':T,'reason':string(maxlen=1000)},
+    d='研究主管逐案核定。公司時效規則仍待核定，系統不推算期限。')
+S['DecisionNextStep'] = enum('take','select_research','await_source','query_source','resolve_conflict','assign_research',
+    'continue_research','closed')
+add('DecisionSupersededVersion',{'event':ref('DecisionEventInput'),'changes':arr(ref('DecisionHoldingChange'),1,400),
+    'received_at':T,'replaced_at':T,'replaced_by':U,'reason':string(maxlen=1000),
+    'linked_research':nullable(ref('DecisionFormalResearch'))},d='採用新版前的原始事件，內容與時點不變。')
 add('DecisionCaseSummary',{'source_block':nullable(ref('DecisionSourceBlock')),'id':U,'event_id':U,'portfolio':ref('DecisionPortfolioRef'),
     'instrument':ref('DecisionInstrument'),'state':DECISION_STATE,'decided_at':T,'received_at':T,
     'review_case_id':nullable(U),'conflict_pending':B,'decision_type':ref('DecisionDirection'),
-    'primary_change':ref('DecisionHoldingChange'),'linked_report_version_id':nullable(U)})
+    'primary_change':ref('DecisionHoldingChange'),'linked_report_version_id':nullable(U),
+    'event_version':POS,'data_at':T,'owner_actor_id':nullable(U),'assigned_analyst_id':nullable(U),'due_at':nullable(T),
+    'next_step':ref('DecisionNextStep')})
 add('DecisionMemberBinding',{'member_id':U,'customer_id':U,'approved_agent_ref':DECISION_CODE,'approved_agent_version':DECISION_CODE,
     'authorization_id':U,'authorization_version':POS,'profile_id':U,'profile_version':POS,'entitlement_id':U,'entitlement_version':POS})
 add('DecisionSourceQuarantine',{'event_id':U,'payload_sha256':SHA,'reason_code':DECISION_SOURCE_REASON,
-    'received_at':T,'resolved_at':nullable(T),'correlation_id':U,'source_time':nullable(T)})
+    'received_at':T,'resolved_at':nullable(T),'correlation_id':U,'source_time':nullable(T),
+    'portfolio_kind':DECISION_KIND,'event_version':nullable(POS),'system_classes':arr(DECISION_ANOMALY_CLASS,0,4)})
 add('DecisionSourceBlock',{'reason_code':DECISION_SOURCE_REASON,'event_version':nullable(POS),
     'source_version':nullable(POS),'source_time':nullable(T),'blocked_at':T,'resolved_at':nullable(T)},
     d='既有案件在接案後才被來源權威判定過期或撤銷時的終態證據，獨立於新事件入件的 source_quarantine。')
@@ -1072,8 +1145,25 @@ resource('DecisionCase',{'state':DECISION_STATE,'event':ref('DecisionEventInput'
     'assigned_analyst_id':nullable(U),'eligible_analysts':arr(obj({'actor_id':U,'label':string(maxlen=100)}),0,50),
     'formal_research':arr(ref('DecisionFormalResearch'),0,50),'conflicts':{'type':'array','items':ref('DecisionConflict')},
     'member_binding':nullable(ref('DecisionMemberBinding')),'conflict_pending':B,'timeline':{'type':'array','items':ref('DecisionTimelineEntry')},
-    'source_block':nullable(ref('DecisionSourceBlock')),'source_history':{'type':'array','items':ref('DecisionSourceBlock')}})
-S['DecisionCase']['properties']['allowed_actions'] = arr(ref('DecisionActionCode'),0,8)
+    'source_block':nullable(ref('DecisionSourceBlock')),'source_history':{'type':'array','items':ref('DecisionSourceBlock')},
+    'next_step':nullable(ref('DecisionNextStep')),'deadline':nullable(ref('DecisionDeadline')),'event_received_at':T,
+    'evidence_requests':{'type':'array','items':ref('DecisionEvidenceRequest')},
+    'superseded_versions':{'type':'array','items':ref('DecisionSupersededVersion')},
+    'anomalies':{'type':'array','items':ref('DecisionAnomaly')}})
+S['DecisionCase']['properties']['allowed_actions'] = arr(ref('DecisionActionCode'),0,len(DECISION_ACTIONS))
+add('DecisionSourceStatus',{'decision_case_id':U,'case_version':POS,'checked_at':T,
+    'source':obj({'state':enum('current','expired','withdrawn','changed','unknown'),'reason_code':nullable(DECISION_SOURCE_REASON),
+        'source_time':nullable(T),'source_version':nullable(POS)}),
+    'evidence':arr(obj({'asset_id':U,'sha256':SHA,'state':enum('available','missing','unknown')}),0,30),
+    'receipt_count':{'type':'integer','minimum':0},
+    'receipts':arr(obj({'received_at':T,'payload_sha256':SHA,'kind':enum('original','duplicate','conflict')}),0,50),
+    'impact':obj({'state':enum('none','affected','unknown'),'unsigned_reports':nullable({'type':'integer','minimum':0}),
+        'signed_reports':nullable({'type':'integer','minimum':0}),
+        'publications':{'type':'array','items':obj({'publication_id':U,'report_version_id':U,'state':string(maxlen=40),
+            'recipient_count':{'type':'integer','minimum':0},'event_sha256':nullable(SHA),'published_at':nullable(T)})}}),
+    'excluded_research':arr(obj({'report_id':U,'report_version_id':U,'title':string(maxlen=300),'version_number':POS,
+        'reasons':arr(string(maxlen=200),1,10)}),0,50)},
+    d='讀取當下的來源、附件、收件回執、已簽研究與交付影響，以及未列入候選的報告原因。讀取不寫入案件；查不到時標示 unknown。')
 
 op('M05','post','/decision-events','ingest_decision_event','DecisionEventInput','DecisionIntakeReceipt','驗證並接收 Pantheon 模型或會員專屬決策','pantheon_adapter','integration',202,etag=False)
 op('M05','get','/decision-cases','list_decision_cases',None,'DecisionInboxPage','查詢授權範圍內的決策事件','analyst,analyst_reviewer,research_supervisor',etag=False,skip_auto_page=True,extra_params=[
@@ -1084,6 +1174,7 @@ op('M05','get','/decision-cases','list_decision_cases',None,'DecisionInboxPage',
     {'$ref':'#/components/parameters/Limit'},
 ])
 op('M05','get','/decision-cases/{decision_case_id}','get_decision_case',None,'DecisionCase','讀取決策、驗證證據、異常隔離與可引用正式研究','analyst,analyst_reviewer,research_supervisor')
+op('M05','get','/decision-cases/{decision_case_id}/source-status','get_decision_source_status',None,'DecisionSourceStatus','查詢來源現況、附件可讀性、收件回執與已對客影響','analyst,analyst_reviewer,research_supervisor',etag=False)
 op('M05','post','/decision-cases/{decision_case_id}/actions','act_on_decision_case','DecisionInboxAction','DecisionCase','接案、補件、退回或交接實際覆核案件','analyst,research_supervisor',cas=True)
 # UX4-RESEARCH Frame 05, backed by the same M07 report and review aggregates.
 RESEARCH_TYPES = enum('professional','compliance')
@@ -1280,7 +1371,7 @@ evt('entitlement.changed','M02','M08,M09,M10','entitlement',{'entitlement_id':U,
 evt('kyc.decision_recorded','M03','M01,M02,M04','kyc_submission',{'submission_id':U,'application_id':U,'decision':enum('approved','rejected','incomplete'),'next_review_due_at':nullable(T)},'customer_confidential')
 evt('suitability.assessed','M03','M01,M02','suitability_assessment',{'assessment_id':U,'application_id':U,'state':enum('suitable','conditional','not_suitable'),'rule_version':string(maxlen=80)},'customer_confidential')
 evt(matching_event,'M03','','portfolio_matching',{
- 'action':enum('evaluate','request_clarification','select','decline','resume','refresh'),
+ 'action':enum('evaluate','request_clarification','select','decline','resume','refresh',*matching_judgements['enum']),
  'actor_id':U,'purpose':enum('suitability_review','member_choice','matching_refresh'),
  'evaluation_version':POS,'rule_version':string(maxlen=80),
 },'customer_confidential','UC-03 匹配操作與自動重評紀錄。不得據此取得交接資料或啟用訂閱。')
@@ -1288,7 +1379,7 @@ evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'res
 evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
 evt('research.candidate_received','M05','M05','research_candidate',{'candidate_id':U,'external_event_id':U,'artifact_content_sha256':SHA,'origin':enum('persona_autonomous','analyst_initiated')},'research_confidential')
 evt('research.candidate_validated','M05','M06','research_candidate',{'candidate_id':U,'review_case_id':U,'artifact_content_sha256':SHA,'validation_result':enum('accepted','quarantined','rejected')},'research_confidential')
-evt('decision.case_changed','M05','','decision_case',{'decision_case_id':U,'action':enum('receive','quarantine','take','request_evidence','return_to_source','reopen','retain_original','link_research','supplement','assign_research'),'state':DECISION_STATE,'actor_role':enum('pantheon_adapter','analyst','research_supervisor'),'conflict_pending':B},'research_confidential','M05 Decision Inbox 的原子案例、角色歷程與 outbox 事實；不含會員或持倉資料。')
+evt('decision.case_changed','M05','','decision_case',{'decision_case_id':U,'action':enum('receive','quarantine',*DECISION_ACTIONS),'state':DECISION_STATE,'actor_role':enum('pantheon_adapter','analyst','research_supervisor'),'conflict_pending':B},'research_confidential','M05 Decision Inbox 的原子案例、角色歷程與 outbox 事實；不含會員或持倉資料。')
 evt('portfolio.catalog_snapshot_received','M05','M05','portfolio_catalog',{'portfolio_catalog_id':U,'portfolio_ref':string(maxlen=256),'snapshot_version':POS,'integrity_codes':arr(string(maxlen=100),0,30)},'research_confidential','Pantheon模型組合來源快照已保存；不代表對客上架。')
 evt('portfolio.catalog_quarantined','M05','M05','portfolio_catalog',{'portfolio_catalog_id':U,'portfolio_ref':string(maxlen=256),'snapshot_version':POS,'integrity_codes':arr(string(maxlen=100),1,30)},'research_confidential','來源或績效驗證失敗的型錄快照隔離，禁止對客交付。')
 for event_name in ('portfolio.catalog_product_verified','portfolio.catalog_research_verified','portfolio.catalog_approved','portfolio.catalog_changes_requested','portfolio.catalog_paused'):

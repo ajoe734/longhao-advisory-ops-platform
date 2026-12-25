@@ -45,6 +45,8 @@ async function mount(t, respond) {
     actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
   const requests = [];
   window.fetch = async (url, init) => {
+    // The page's own read of answers and requirements is covered by ux5-clarification-case.test.mjs.
+    if (url.includes("/clarification") && !init.method && !window.document.querySelector("dialog[open]")) return new Promise(() => {});
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       actor, { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
@@ -227,7 +229,7 @@ test("only a current, successful no_match is an empty result; stale, failure and
   let current = { ...view, state: "no_match", reason: "no_eligible_listing" };
   const { find, button, text, posts } = await mount(t, () => current ? Response.json(current) : problem(503));
   await until(() => text().includes("目前無可提供的合適組合"));
-  assert.ok(button("請求釐清").disabled);
+  assert.ok(!button("請求釐清").disabled, "a disputed No Match can be clarified");
   current = null;
   button("重新整理").click();
   await until(() => find('[data-state="failed"]'));

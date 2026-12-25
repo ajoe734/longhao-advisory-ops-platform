@@ -1,6 +1,6 @@
 # M03 受影響契約 HTTP 唯讀查詢契約
 
-UX5-MATCH-DEV-17 將 [DEV-16 的投影](../../../../tests/modules/matching/ux5-contract-impact.md)掛上正式路由，接回 [UX5-MATCH](../../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-C 差異表。執行證據見[驗收紀錄](../../../../tests/modules/matching/ux5-contract-impact-http.md)。本路由尚未登錄於 OpenAPI，待辦列在文末。
+UX5-MATCH-DEV-17 將 [DEV-16 的投影](../../../../tests/modules/matching/ux5-contract-impact.md)掛上正式路由，接回 [UX5-MATCH](../../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-C 差異表。執行證據見[驗收紀錄](../../../../tests/modules/matching/ux5-contract-impact-http.md)。本路由已由 UX5-MATCH 登錄於 OpenAPI，其餘待辦列在文末。
 
 ## 請求
 
@@ -29,12 +29,13 @@ HTTP 200，原樣回傳 `MatchingService.contract_impact` 的結果，路由不�
 | `status`、`reason` | `known` 時 `reason` 為 null。`unknown` 時為 `unavailable`、`incomplete`、`expired` 或 `unverified` |
 | `association_snapshot` | `source_version`、`observed_at`、`valid_until`、`complete`。未知時為 null |
 | `affected_contracts`、`unaffected_contracts` | `{items, count}`。每列為 `id`、`version`、`status`、`portfolios` |
+| `other_contracts` | `{items, count}`。未使用模型的有效契約，每列為 `id`、`version`、`status`、`service_codes`、`follow_up`。`follow_up` 固定為 `own_terms_review`，兩次評估都不能說明它是否受影響 |
 | `ended_contracts` | `{items, count}`。每列為 `id`、`version`、`status`、`portfolio_refs` |
 | `upgrade_requests` | `{items, count}`。每列為 `id`、`version`、`preceding_contract_id`、`portfolios` |
 
-契約與升級中的 `portfolios` 每列為 `portfolio_ref`、`previous`、`current`、`affected`、`follow_up`，新舊兩側只有 `conclusion` 與 `reason`。`conclusion` 為 `supported`、`not_supported` 或 `undetermined`。`follow_up` 為 null、`contract_adjustment_review`、`upgrade_not_supported`、`own_terms_review` 或 `awaiting_data`。各值的判定規則見 DEV-16 文件。
+契約與升級中的 `portfolios` 每列為 `portfolio_ref`、`previous`、`current`、`affected`、`follow_up`，新舊兩側只有 `conclusion` 與 `reason`。`conclusion` 為 `supported`、`not_supported` 或 `undetermined`。`follow_up` 為 null、`contract_adjustment_review`、`upgrade_not_supported`、`own_terms_review` 或 `awaiting_data`。各值的判定規則見 DEV-16 文件。適合度不合適但規則只否決其他服務時，原契約為 `undetermined / service_not_denied`，後續為 `own_terms_review`。
 
-**使用端必須先看 `status`。** `unknown` 時四個清單都是 null，評估對照 `portfolios` 仍然有效。畫面應顯示未知，不得把 null 當成零件或「無影響」。只有 `known` 且 `count` 為 0 才代表沒有受影響契約。
+**使用端必須先看 `status`。** `unknown` 時五個清單都是 null，評估對照 `portfolios` 仍然有效。畫面應顯示未知，不得把 null 當成零件或「無影響」。只有 `known` 且 `count` 為 0 才代表沒有受影響契約。
 
 ## 拒絕
 
@@ -57,8 +58,8 @@ HTTP 200，原樣回傳 `MatchingService.contract_impact` 的結果，路由不�
 
 ## 待其他負責人接續
 
-1. **API steward 登錄契約。** 在 `api/build_contracts.py` 的 UC03 區段新增本操作與上述回應 schema：角色 `suitability_reviewer`、`etag=False`、兩個必填的整數查詢參數，`status` 為 `known` 與 `unknown` 時分開定義。再同步 `api/openapi.yaml`、操作目錄、schema 索引、fixtures、`api/adapter-ports.yaml`、`config/rbac-matrix.csv` 與前端型別。現有契約檢查不比對已掛載路由與 OpenAPI，所以未登錄時檢查仍會通過，不能當作已登錄的證據。
-2. **SUBSCRIPTION 提供契約來源。** 正式註冊目前沒有注入 `ContractLinkPort`，本路由在實際環境一律回 `unknown / unavailable`。來源須每次重新核對租戶、操作者、角色、用途與客戶。無法讀取時應丟出 `DependencyUnavailableError`、`TimeoutError` 或 `ConnectionError`，其他例外不會轉為未知。
-3. **S03.2 畫面** 由母卡接線，依上面的 `status` 規則顯示。
+1. **契約已登錄。** `api/build_contracts.py` 將 `known` 與 `unknown` 定義為兩個封閉 schema，產物、權限表與 adapter 清單已同步。
+2. **合成環境已接上契約來源。** `SyntheticContractLinks` 讀取 M02 契約與未完成的升級申辦。正式宿主仍須由 SUBSCRIPTION 提供 `ContractLinkPort`，經 `M03Host.contract_links` 注入。來源須每次重新核對租戶、操作者、角色、用途與客戶。無法讀取時應丟出 `DependencyUnavailableError`、`TimeoutError` 或 `ConnectionError`，其他例外不會轉為未知。
+3. **S03.2 畫面已接線。** 有契約資料時，審查人可逐件提出續行、限縮新建議或契約調整的建議。
 
 本卡沒有 migration、資料回填、命令或事件。移除該路由即可回復。

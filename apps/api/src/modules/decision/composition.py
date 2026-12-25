@@ -65,6 +65,9 @@ class DecisionHost:
     verifier: WebhookSignaturePort
     tenant_id: str
     clock: Callable[[], datetime] = utc_now
+    # Without these the status view shows the check as not performed, never as "no impact".
+    explain_exclusions: Callable[[DecisionCase, datetime], list[dict[str, Any]]] | None = None
+    find_impact: Callable[[DecisionCase], dict[str, Any]] | None = None
 
     def _validate(self) -> None:
         if type(self.repository) is not PostgresDecisionRepository:
@@ -82,7 +85,8 @@ class DecisionHost:
         require_trusted(self.intake.source_authority, "condition", "lookup")
         require_trusted(self.intake._member_lookup, "lookup")
         for callback in (self.intake._evidence_exists, self.find_research, self.handoff,
-                         self.eligible_analysts, self.assign):
+                         self.eligible_analysts, self.assign,
+                         *(port for port in (self.explain_exclusions, self.find_impact) if port is not None)):
             if not _synchronous(callback):
                 raise RuntimeError("UC-05 requires explicit evidence and research callables")
             require_trusted(getattr(callback, "__self__", callback))
@@ -92,6 +96,7 @@ class DecisionHost:
         return DecisionInbox(
             self.intake, self.find_research, self.handoff, self.eligible_analysts, self.assign,
             clock=self.clock, repository=self.repository,
+            explain_exclusions=self.explain_exclusions, find_impact=self.find_impact,
         )
 
     def router(self, runtime: PlatformRuntime) -> Any:
