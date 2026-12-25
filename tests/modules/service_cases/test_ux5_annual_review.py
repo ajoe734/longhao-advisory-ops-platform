@@ -310,6 +310,10 @@ class Availability:
     def available(self, tenant_id, case_id, assignee_id, at):
         return (tenant_id, case_id, assignee_id, at) in self.slots
 
+    def open_slots(self, tenant_id, case_id, assignee_id, start, until):
+        return tuple(at for tenant, case, actor, at in self.slots
+                     if (tenant, case, actor) == (tenant_id, case_id, assignee_id) and start < at < until)
+
 
 def handoff(service, agent, case_id, analyst):
     return service.escalate_service_case(agent, case_id, {

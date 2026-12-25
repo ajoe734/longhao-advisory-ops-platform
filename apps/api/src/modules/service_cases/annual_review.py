@@ -38,11 +38,19 @@ class AnnualReviewSource(Protocol):
         self, tenant_id: str, contract_id: str, obligation_id: str, cycle_id: str,
     ) -> AnnualReviewObligation | None: ...
 
+    def due(self, tenant_id: str, at: datetime) -> tuple[tuple[str, str, str, str], ...]:
+        """The key of every obligation due by now, so a missing case is noticed."""
+        ...
+
 
 class ReviewAvailability(Protocol):
     is_fake: bool
 
     def available(self, tenant_id: str, case_id: str, assignee_id: str, at: datetime) -> bool: ...
+
+    def open_slots(
+        self, tenant_id: str, case_id: str, assignee_id: str, start: datetime, until: datetime,
+    ) -> tuple[datetime, ...]: ...
 
 
 def verified_obligation(

@@ -51,7 +51,7 @@ class FulfillmentRef:
     """Minimum M13 source identity for a rate and allocation lookup."""
     fulfillment_id: str
     version: int
-    contract_service_id: str
+    contract_service_id: str | None
     actor_id: str
     occurred_at: datetime
 
@@ -61,9 +61,10 @@ class FulfillmentRecord:
     id: str
     tenant_id: str
     case_id: str
-    contract_id: str
-    contract_service_id: str
-    entitlement_id: str
+    # Administrative work is costed to the case without using up a contract service.
+    contract_id: str | None
+    contract_service_id: str | None
+    entitlement_id: str | None
     actor_id: str
     occurred_at: datetime
     recorded_at: datetime
@@ -73,15 +74,22 @@ class FulfillmentRecord:
     publication_id: str | None
     report_version_id: str | None
     version: int = 1
+    # Minutes measured by the call or meeting record, kept beside the minutes finally counted.
+    work_source_id: str | None = None
+    source_minutes: int | None = None
+    correction_reason: str | None = None
+    corrects_id: str | None = None
 
     def cost_ref(self) -> FulfillmentRef:
         return FulfillmentRef(self.id, self.version, self.contract_service_id, self.actor_id, self.occurred_at)
 
-    def to_api(self) -> dict:
+    def to_api(self, superseded_by: str | None = None) -> dict:
         return {
             "id": self.id, "case_id": self.case_id, "contract_id": self.contract_id,
             "contract_service_id": self.contract_service_id, "entitlement_id": self.entitlement_id,
             "performed_by": self.actor_id, "occurred_at": wire_time(self.occurred_at), "recorded_at": wire_time(self.recorded_at),
             "minutes_spent": self.minutes_spent, "outcome": self.outcome, "outcome_summary": self.outcome_summary,
             "publication_id": self.publication_id, "report_version_id": self.report_version_id,
+            "work_source_id": self.work_source_id, "source_minutes": self.source_minutes,
+            "correction_reason": self.correction_reason, "corrects_id": self.corrects_id, "superseded_by": superseded_by,
         }

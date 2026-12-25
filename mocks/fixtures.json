@@ -3567,6 +3567,7 @@
       "model_version": "synthetic_model_version",
       "prompt_version": "synthetic_prompt_version",
       "contains_new_investment_judgment": false,
+      "publication_id": null,
       "send_authorized": false
     }
   },
@@ -3652,9 +3653,9 @@
     "response": {
       "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
       "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
-      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
-      "contract_service_id": "2b4f9936-cac9-5e93-a2a7-89b591cb5a23",
-      "entitlement_id": "64779136-5834-5474-a8ad-c2da7340a8d3",
+      "contract_id": null,
+      "contract_service_id": null,
+      "entitlement_id": null,
       "performed_by": "07426423-4746-5afd-ac41-0a66f440aaca",
       "occurred_at": "2026-11-22T00:00:00Z",
       "recorded_at": "2026-11-22T00:00:00Z",
@@ -3662,7 +3663,382 @@
       "outcome": "research_explained",
       "outcome_summary": "synthetic_outcome_summary",
       "publication_id": null,
-      "report_version_id": null
+      "report_version_id": null,
+      "work_source_id": null,
+      "source_minutes": null,
+      "correction_reason": null,
+      "corrects_id": null,
+      "superseded_by": null
+    }
+  },
+  "list_service_schedule": {
+    "module": "M13",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z",
+      "total_estimate": 0,
+      "source_state": "complete",
+      "missing_obligations": null
+    }
+  },
+  "get_annual_review": {
+    "module": "M13",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "version": 1,
+      "case_state": "new",
+      "assignee_id": null,
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "contract_service_id": "2b4f9936-cac9-5e93-a2a7-89b591cb5a23",
+      "obligation_id": "synthetic_obligation_id",
+      "cycle_id": "synthetic_cycle_id",
+      "source_version": 1,
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "initial_due_at": "2026-11-22T00:00:00Z",
+      "status": "pending",
+      "corrections": [],
+      "history": []
+    }
+  },
+  "update_annual_review": {
+    "module": "M13",
+    "request": {
+      "action": "scheduled"
+    },
+    "response_status": 200,
+    "response": {
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "version": 1,
+      "case_state": "new",
+      "assignee_id": null,
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "contract_service_id": "2b4f9936-cac9-5e93-a2a7-89b591cb5a23",
+      "obligation_id": "synthetic_obligation_id",
+      "cycle_id": "synthetic_cycle_id",
+      "source_version": 1,
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "initial_due_at": "2026-11-22T00:00:00Z",
+      "status": "pending",
+      "corrections": [],
+      "history": []
+    }
+  },
+  "save_case_progress": {
+    "module": "M13",
+    "request": {
+      "note": "synthetic_note",
+      "next_step": "synthetic_next_step"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "customer_id": null,
+      "intake_channel": "web",
+      "category": "application",
+      "subject": "synthetic_subject",
+      "state": "new",
+      "priority": "normal",
+      "assignee_id": null,
+      "maintenance_owner_id": null,
+      "first_response_due_at": "2026-12-22T00:00:00Z",
+      "resolution_due_at": "2026-12-22T00:00:00Z",
+      "sla_paused_reason": null,
+      "linked_contract_id": null,
+      "linked_publication_id": null,
+      "linked_refund_id": null
+    }
+  },
+  "return_service_case": {
+    "module": "M13",
+    "request": {
+      "reason_code": "synthetic_reason_code",
+      "note": "synthetic_note"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "customer_id": null,
+      "intake_channel": "web",
+      "category": "application",
+      "subject": "synthetic_subject",
+      "state": "new",
+      "priority": "normal",
+      "assignee_id": null,
+      "maintenance_owner_id": null,
+      "first_response_due_at": "2026-12-22T00:00:00Z",
+      "resolution_due_at": "2026-12-22T00:00:00Z",
+      "sla_paused_reason": null,
+      "linked_contract_id": null,
+      "linked_publication_id": null,
+      "linked_refund_id": null
+    }
+  },
+  "link_original_case": {
+    "module": "M13",
+    "request": {
+      "original_case_id": "421fe8b9-ba4f-58aa-887d-6c36462649d1",
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "customer_id": null,
+      "intake_channel": "web",
+      "category": "application",
+      "subject": "synthetic_subject",
+      "state": "new",
+      "priority": "normal",
+      "assignee_id": null,
+      "maintenance_owner_id": null,
+      "first_response_due_at": "2026-12-22T00:00:00Z",
+      "resolution_due_at": "2026-12-22T00:00:00Z",
+      "sla_paused_reason": null,
+      "linked_contract_id": null,
+      "linked_publication_id": null,
+      "linked_refund_id": null
+    }
+  },
+  "request_case_research": {
+    "module": "M13",
+    "request": {
+      "question": "synthetic_question",
+      "scope": "synthetic_scope"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "customer_id": null,
+      "intake_channel": "web",
+      "category": "application",
+      "subject": "synthetic_subject",
+      "state": "new",
+      "priority": "normal",
+      "assignee_id": null,
+      "maintenance_owner_id": null,
+      "first_response_due_at": "2026-12-22T00:00:00Z",
+      "resolution_due_at": "2026-12-22T00:00:00Z",
+      "sla_paused_reason": null,
+      "linked_contract_id": null,
+      "linked_publication_id": null,
+      "linked_refund_id": null
+    }
+  },
+  "correct_fulfillment_time": {
+    "module": "M13",
+    "request": {
+      "minutes_spent": 1,
+      "reason": "synthetic_reason"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "contract_id": null,
+      "contract_service_id": null,
+      "entitlement_id": null,
+      "performed_by": "07426423-4746-5afd-ac41-0a66f440aaca",
+      "occurred_at": "2026-11-22T00:00:00Z",
+      "recorded_at": "2026-11-22T00:00:00Z",
+      "minutes_spent": 1,
+      "outcome": "research_explained",
+      "outcome_summary": "synthetic_outcome_summary",
+      "publication_id": null,
+      "report_version_id": null,
+      "work_source_id": null,
+      "source_minutes": null,
+      "correction_reason": null,
+      "corrects_id": null,
+      "superseded_by": null
+    }
+  },
+  "get_service_costs": {
+    "module": "M13",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "customer_id": null,
+      "method": "synthetic_method",
+      "finance_version": null,
+      "currency": null,
+      "status": "actual",
+      "gaps": [],
+      "budget": null,
+      "estimate": null,
+      "items": [],
+      "total": null,
+      "revision": null
+    }
+  },
+  "list_service_activities": {
+    "module": "M13",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "create_service_activity": {
+    "module": "M13",
+    "request": {
+      "title": "synthetic_title",
+      "scheduled_at": "2026-11-22T00:00:00Z",
+      "publication_id": "42563731-a918-572d-a9b4-fe67ecd1dcd1",
+      "budget": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "participants": [
+        {
+          "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+          "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185"
+        }
+      ]
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "state": "planned",
+      "title": "synthetic_title",
+      "scheduled_at": "2026-11-22T00:00:00Z",
+      "publication_id": "42563731-a918-572d-a9b4-fe67ecd1dcd1",
+      "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+      "budget": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "participants": [
+        {
+          "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+          "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+          "contract_service_id": "2b4f9936-cac9-5e93-a2a7-89b591cb5a23",
+          "entitlement_id": "64779136-5834-5474-a8ad-c2da7340a8d3",
+          "attendance": "attended",
+          "follow_up": "granted",
+          "contact_consent_id": null,
+          "revisions": []
+        }
+      ],
+      "attended_count": 0,
+      "absent_count": 0,
+      "unknown_count": 0,
+      "cancel_reason": null
+    }
+  },
+  "record_activity_attendance": {
+    "module": "M13",
+    "request": {
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "attendance": "attended",
+      "follow_up": "granted",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "reason": "synthetic_reason"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "state": "planned",
+      "title": "synthetic_title",
+      "scheduled_at": "2026-11-22T00:00:00Z",
+      "publication_id": "42563731-a918-572d-a9b4-fe67ecd1dcd1",
+      "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+      "budget": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "participants": [
+        {
+          "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+          "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+          "contract_service_id": "2b4f9936-cac9-5e93-a2a7-89b591cb5a23",
+          "entitlement_id": "64779136-5834-5474-a8ad-c2da7340a8d3",
+          "attendance": "attended",
+          "follow_up": "granted",
+          "contact_consent_id": null,
+          "revisions": []
+        }
+      ],
+      "attended_count": 0,
+      "absent_count": 0,
+      "unknown_count": 0,
+      "cancel_reason": null
+    }
+  },
+  "cancel_service_activity": {
+    "module": "M13",
+    "request": {
+      "reason": "synthetic_reason"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "state": "planned",
+      "title": "synthetic_title",
+      "scheduled_at": "2026-11-22T00:00:00Z",
+      "publication_id": "42563731-a918-572d-a9b4-fe67ecd1dcd1",
+      "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+      "budget": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "participants": [
+        {
+          "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+          "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+          "contract_service_id": "2b4f9936-cac9-5e93-a2a7-89b591cb5a23",
+          "entitlement_id": "64779136-5834-5474-a8ad-c2da7340a8d3",
+          "attendance": "attended",
+          "follow_up": "granted",
+          "contact_consent_id": null,
+          "revisions": []
+        }
+      ],
+      "attended_count": 0,
+      "absent_count": 0,
+      "unknown_count": 0,
+      "cancel_reason": null
     }
   },
   "create_invoice": {
@@ -4493,6 +4869,7 @@
       "model_version": "synthetic_model_version",
       "prompt_version": "synthetic_prompt_version",
       "contains_new_investment_judgment": false,
+      "publication_id": null,
       "send_authorized": false
     }
   },

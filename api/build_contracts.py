@@ -4,6 +4,7 @@ from pathlib import Path
 import json, yaml, re, uuid
 ROOT=Path(__file__).resolve().parents[1]
 OPS=[]
+SHA_PARAM={'type':'string','pattern':'^[a-f0-9]{64}$'}
 def op(module,method,path,oid,req,res,summary,roles,auth='staff',status=200,cas=False,event=None,extra_params=None,codes=None,skip_auto_page=False,etag=True,description=None,success_description=None,response_media_types=('application/json',)):
     OPS.append(dict(module=module,method=method,path=path,operation_id=oid,request=req,response=res,summary=summary,roles=roles.split(','),auth=auth,status=status,compare_and_set=cas,emits=event,extra_params=extra_params or [],codes=codes,skip_auto_page=skip_auto_page,etag=etag,description=description,success_description=success_description,response_media_types=response_media_types))
 # M01
@@ -160,13 +161,32 @@ op('M13','get','/service-cases/{case_id}','get_service_case',None,'ServiceCase',
 op('M13','post','/service-cases/{case_id}/interactions','add_case_interaction','CaseInteractionCreate','CaseInteraction','記錄跨渠道互動與原始內容證據','service_agent','customer',201,True)
 op('M13','post','/service-cases/{case_id}/assignment','assign_service_case','AssignmentRequest','ServiceCase','客服承辦人與業務維護人分離','service_supervisor',cas=True)
 op('M13','post','/service-cases/{case_id}/escalations','escalate_service_case','CaseEscalationRequest','ServiceCase','升級分析師、財會或法遵並限制敏感資料','service_agent',cas=True)
-op('M13','post','/service-cases/{case_id}/response-drafts','draft_service_response','ResponseDraftRequest','ResponseDraft','LLM 僅使用獲准知識與既有案件資訊起草','service_agent',status=202,cas=True)
+op('M13','post','/service-cases/{case_id}/response-drafts','draft_service_response','ResponseDraftRequest','ResponseDraft','標準回覆由獲准知識起草；專業說明由指派顧問引用正式研究撰寫',service_case_readers,status=202,cas=True)
 op('M13','post','/service-cases/{case_id}/resolution','resolve_service_case','CaseResolutionRequest','ServiceCase','記錄解決方式及客戶告知證據',service_case_readers,cas=True,
    description='投資問題及申訴由已指派且資格有效的專責結案；一般案件沿用客服角色。')
 op('M13','post','/service-cases/{case_id}/reopen','reopen_service_case','ReasonRequest','ServiceCase','客戶回覆或未解決問題重新開案','service_agent','customer',cas=True)
 op('M13','get','/service-cases/{case_id}/fulfillments','list_service_fulfillments',None,'ServiceFulfillmentPage','查詢本案契約履約與工時證據',service_case_readers,etag=False,skip_auto_page=True,
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}])
-op('M13','post','/service-cases/{case_id}/fulfillments','record_service_fulfillment','ServiceFulfillmentRequest','ServiceFulfillment','記錄實際工時、合約服務、核准研究及成果','service_agent,analyst',status=201,cas=True,event='support.service_fulfilled')
+op('M13','post','/service-cases/{case_id}/fulfillments','record_service_fulfillment','ServiceFulfillmentRequest','ServiceFulfillment','記錄實際工時、合約服務、核准研究及成果',service_case_readers,status=201,cas=True,event='support.service_fulfilled')
+# UX5-SERVICE S14.1 to S14.3
+op('M13','get','/service-schedule','list_service_schedule',None,'ServiceSchedulePage','到期契約義務、承辦資格容量與可約時段',service_case_readers,etag=False,skip_auto_page=True,
+   extra_params=[{'in':'query','name':'view','required':False,'schema':{'type':'string','enum':['open','unscheduled','waiting_customer','blocked','ended'],'default':'open'}},
+     {'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}],
+   description='source_state 不是 complete 時，清單不完整，不得顯示為沒有到期工作。專責顧問只看到指派給自己的義務。')
+op('M13','get','/service-cases/{case_id}/annual-review','get_annual_review',None,'ServiceAnnualReview','原到期日、約定與改期歷程',service_case_readers)
+op('M13','post','/service-cases/{case_id}/annual-review','update_annual_review','ServiceAnnualReviewUpdate','ServiceAnnualReview','記錄約定、改期或已送達但未回覆，不改原到期日','service_agent,service_supervisor',cas=True)
+op('M13','post','/service-cases/{case_id}/progress','save_case_progress','CaseProgressRequest','ServiceCase','保存查明事實、分類與下一步，不自動結案',service_case_readers,cas=True)
+op('M13','post','/service-cases/{case_id}/returns','return_service_case','CaseReturnRequest','ServiceCase','覆核者指出具體缺漏並退回承辦','service_supervisor',cas=True)
+op('M13','post','/service-cases/{case_id}/original-case','link_original_case','CaseOriginalRequest','ServiceCase','客服確認同一客戶的同一問題後關聯原案，保留本案原話與收件時間','service_agent',cas=True)
+op('M13','post','/service-cases/{case_id}/research-requests','request_case_research','CaseResearchRequest','ServiceCase','新個別建議送研究，未發布前不得結案','analyst',cas=True)
+op('M13','post','/service-cases/{case_id}/fulfillments/{fulfillment_id}/corrections','correct_fulfillment_time','FulfillmentCorrectionRequest','ServiceFulfillment','原執行人附理由校正工時，保留原值',service_case_readers,status=201,cas=True)
+op('M13','get','/service-cases/{case_id}/costs','get_service_costs',None,'ServiceCosts','本案實際投入、共同成本分攤與預算暫估差異','service_supervisor',etag=False,
+   extra_params=[{'in':'query','name':'revision','required':False,'schema':SHA_PARAM,'description':'重讀先前查閱過的成本版本。'}])
+op('M13','get','/service-activities','list_service_activities',None,'ServiceActivityPage','會員活動、出席、缺席與後續聯絡意願','service_agent,service_supervisor',etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}])
+op('M13','post','/service-activities','create_service_activity','ServiceActivityCreate','ServiceActivity','關聯正式研究、合格會員與預算；不得建立對未簽約大眾的活動','service_agent',status=201)
+op('M13','post','/service-activities/{activity_id}/attendance','record_activity_attendance','ActivityAttendanceRequest','ServiceActivity','依簽到或平台紀錄登錄出席與聯絡意願，保留各次修正','service_agent',cas=True)
+op('M13','post','/service-activities/{activity_id}/cancellation','cancel_service_activity','ActivityCancellationRequest','ServiceActivity','停止不適當安排；已有人出席時不得取消','service_agent',cas=True)
 # M14
 op('M14','post','/finance/invoices','create_invoice','InvoiceCreate','Invoice','依契約、稅務代碼與服務期建立應收','finance_operator',status=201)
 op('M14','post','/finance/payment-intents','create_payment_intent','PaymentIntentCreate','PaymentIntent','建立支付意圖；簽約前後款項保持獨立狀態','finance_operator','customer',201)
@@ -417,14 +437,90 @@ S['CaseEscalationRequest']['properties']['target_actor_id']=nullable(U)
 S['CaseInteractionCreate']['properties']['external_message_id']=nullable(string(maxlen=200))
 add('ServiceEligibleHandler',{'actor_id':U,'label':string(maxlen=160)})
 add('ServiceFulfillmentRequest',{'occurred_at':T,'minutes_spent':SERVICE_MINUTES,'outcome':FULFILLMENT_OUTCOME,'outcome_summary':string(maxlen=2000),
-    'publication_id':nullable(U),'contract_service_id':nullable(U)},['occurred_at','minutes_spent','outcome','outcome_summary'])
-add('ServiceFulfillment',{'id':U,'case_id':U,'contract_id':U,'contract_service_id':U,'entitlement_id':U,'performed_by':U,
+    'publication_id':nullable(U),'contract_service_id':nullable(U),'work_source_id':nullable(string(maxlen=200)),
+    'time_correction_reason':nullable(string(maxlen=400))},['occurred_at','minutes_spent','outcome','outcome_summary'])
+add('ServiceFulfillment',{'id':U,'case_id':U,'contract_id':nullable(U),'contract_service_id':nullable(U),'entitlement_id':nullable(U),'performed_by':U,
     'occurred_at':T,'recorded_at':T,'minutes_spent':SERVICE_MINUTES,'outcome':FULFILLMENT_OUTCOME,'outcome_summary':string(maxlen=2000),
-    'publication_id':nullable(U),'report_version_id':nullable(U)})
+    'publication_id':nullable(U),'report_version_id':nullable(U),'work_source_id':nullable(string(maxlen=200)),
+    'source_minutes':nullable(SERVICE_MINUTES),'correction_reason':nullable(string(maxlen=400)),'corrects_id':nullable(U),'superseded_by':nullable(U)})
 page('ServiceFulfillmentPage','ServiceFulfillment')
+# UX5-SERVICE. The case keeps its own words and references. Owning modules supply the current state.
+S['ServiceCaseCreate']['properties'].update({'delivery_id':nullable(U),'activity_id':nullable(U)})
+CASE_CATEGORY,CASE_PRIORITY,CASE_STATE=(S['ServiceCase']['properties'][name] for name in ('category','priority','state'))
+OWNER_STATE=string('權責模組目前狀態；unavailable 表示暫時讀不到，不代表沒有。',40)
+WHOLE={'type':'integer','minimum':0}
+add('CaseEvent',{'action':string(maxlen=40),'occurred_at':T,'actor_id':U,'target_queue':nullable(S['CaseEscalationRequest']['properties']['target_queue']),
+    'restricted':B,'reason_code':nullable(string(maxlen=80)),'note':nullable(string(maxlen=4000)),
+    'next_step':nullable(string(maxlen=400)),'next_step_due_at':nullable(T)},d='受限事項只顯示已轉交及對象，不含原因。')
+add('CaseResolutionRecord',{'resolution_code':string(maxlen=80),'resolution_summary':string(maxlen=4000),'resolved_by':U,'resolved_at':T,
+    'customer_notice_evidence_id':U,'linked_refund_id':nullable(U),'follow_up_due_at':nullable(T)})
+add('CaseResearchState',{'question':string(maxlen=2000),'scope':string(maxlen=1000),'state':enum('pending','answered'),'requested_by':U,'requested_at':T,
+    'previous_publication_id':nullable(U),'publication_id':nullable(U),'answered_at':nullable(T)})
+add('CaseResearch',{'publication_id':nullable(U),'state':nullable(OWNER_STATE),'title':nullable(string(maxlen=200)),'report_version_id':nullable(U),
+    'valid_until':nullable(T),'withdrawal_reason':nullable(string(maxlen=80)),'review_case_id':nullable(U),
+    'replacement_publication_id':nullable(U),'request':nullable(ref('CaseResearchState'))},d='publication_id 保留客戶當時收到的版本；更正版另列於 replacement_publication_id。')
+add('RelatedCase',{'id':U,'case_number':string(maxlen=80),'relation':enum('original','joined','possible_duplicate'),'subject':string(maxlen=200),
+    'state':CASE_STATE,'intake_channel':enum('web','line','email','phone','onsite'),'created_at':T})
+add('WorkSession',{'source_id':string(maxlen=200),'performed_by':U,'occurred_at':T,'minutes':SERVICE_MINUTES,'recorded':B},d='通話或會議紀錄量得的時間；頁面停留時間不是來源。')
+add('ServiceCaseContext',{'description':string(maxlen=12000),'original_content_asset_id':nullable(U),'events':arr(ref('CaseEvent'),0,5000),
+    'resolutions':arr(ref('CaseResolutionRecord')),'progress':nullable(ref('CaseEvent')),
+    'contract':nullable(obj({'id':U,'state':OWNER_STATE,'ended_at':nullable(T)})),'payment':nullable(obj({'id':U,'state':OWNER_STATE})),
+    'refund':nullable(obj({'id':nullable(U),'state':OWNER_STATE})),
+    'delivery':nullable(obj({'id':U,'state':OWNER_STATE,'affected_at':T,'recovered_at':nullable(T)})),
+    'research':nullable(ref('CaseResearch')),'related_cases':arr(ref('RelatedCase'),0,20),'work_sessions':nullable(arr(ref('WorkSession'))),
+    'activity':nullable(obj({'id':U,'title':string(maxlen=200),'scheduled_at':T,'state':enum('planned','cancelled')}))},
+    d='只在員工讀取單一案件時提供，會員介面不含此欄位。')
+S['ServiceCase']['properties']['context']=ref('ServiceCaseContext')
+add('CaseProgressRequest',{'note':string(maxlen=4000),'next_step':string(maxlen=400),'next_step_due_at':nullable(T),'category':nullable(CASE_CATEGORY),
+    'priority':nullable(CASE_PRIORITY),'payment_id':nullable(U)},['note','next_step'])
+add('CaseReturnRequest',{'reason_code':string(maxlen=80),'note':string(maxlen=4000)})
+add('CaseOriginalRequest',{'original_case_id':U,'reason_code':string(maxlen=80)})
+add('CaseResearchRequest',{'question':string(maxlen=2000),'scope':string(maxlen=1000)})
+add('FulfillmentCorrectionRequest',{'minutes_spent':SERVICE_MINUTES,'reason':string(maxlen=400)})
+REVIEW_ACTION=enum('scheduled','rescheduled','no_response')
+add('ServiceAnnualReviewUpdate',{'action':REVIEW_ACTION,'appointment_at':T,'reason':string(maxlen=200),'notice_id':U},['action'])
+add('ServiceAnnualReviewStep',{'action':enum('scheduled','rescheduled','no_response','completed','declined'),'actor_id':U,'recorded_at':T,'assignee_id':nullable(U),
+    'appointment_at':nullable(T),'reason':nullable(string(maxlen=200)),'notice_id':nullable(U),'fulfillment_id':nullable(U)})
+REVIEW_STATUS=enum('pending','scheduled','rescheduled','no_response','completed','declined')
+add('ServiceAnnualReview',{'case_id':U,'version':POS,'case_state':CASE_STATE,'assignee_id':nullable(U),'contract_id':U,'contract_service_id':U,
+    'obligation_id':string(maxlen=200),'cycle_id':string(maxlen=200),'source_version':POS,'event_id':U,'initial_due_at':T,'status':REVIEW_STATUS,
+    'corrections':arr(obj({'event_id':U,'source_version':POS,'due_at':T,'reason':string(maxlen=200)})),'history':arr(ref('ServiceAnnualReviewStep'),0,5000)})
+add('ServiceScheduleItem',{'case_id':U,'version':POS,'case_state':CASE_STATE,'customer_id':U,'contract_id':U,'obligation_id':string(maxlen=200),
+    'cycle_id':string(maxlen=200),'purpose':string(maxlen=200),'views':arr(enum('open','unscheduled','waiting_customer','blocked','ended'),1,5),
+    'review_status':REVIEW_STATUS,'initial_due_at':T,'due_at':T,'service_ends_at':T,'appointment_at':nullable(T),'last_reason':nullable(string(maxlen=200)),
+    'assignee_id':nullable(U),'assignee_qualified':nullable(B),
+    'capacity':enum('open','exceeded','unassigned','unqualified','unavailable','closed'),'open_slots':arr(T,0,20),
+    'entitlement':obj({'id':U,'used_count':WHOLE}),'publication_id':nullable(U)})
+add('ServiceSchedulePage',{'items':arr(ref('ServiceScheduleItem'),0,200),'next_cursor':nullable(string(maxlen=1024)),'as_of':T,'total_estimate':WHOLE,
+    'source_state':enum('complete','incomplete','unavailable'),'missing_obligations':nullable(WHOLE)})
+COST_GAP=string('仍缺的成本依據。',80)
+add('ServiceCostAllocation',{'activity_id':string(maxlen=200),'source_id':string(maxlen=200),'version':POS,'policy_version':string(maxlen=200),'share_labor':B,
+    'amount':nullable(DEC),'budget':nullable(DEC),'estimate':nullable(DEC),'weight':WHOLE,'denominator':WHOLE,'share':nullable(DEC),'basis_sha256':SHA})
+add('ServiceCostItem',{'fulfillment_id':U,'version':POS,'contract_id':nullable(U),'contract_service_id':nullable(U),'entitlement_id':nullable(U),'performed_by':U,
+    'occurred_at':T,'recorded_at':T,'minutes_spent':SERVICE_MINUTES,
+    'rate':nullable(obj({'source_id':string(maxlen=200),'version':POS,'per_minute':DEC,'valid_from':T,'valid_until':T})),
+    'allocations':arr(ref('ServiceCostAllocation')),'labor':nullable(DEC)})
+add('ServiceCosts',{'case_id':U,'customer_id':nullable(U),'method':string(maxlen=80),'finance_version':nullable(POS),'currency':nullable({'type':'string','pattern':'^[A-Z]{3}$'}),
+    'status':enum('actual','estimated','unknown'),'gaps':arr(COST_GAP,0,20),'budget':nullable(DEC),'estimate':nullable(DEC),
+    'items':arr(ref('ServiceCostItem'),0,5000),'total':nullable(DEC),'revision':nullable(SHA)},d='estimated 只表示共同費用未結；total 在全部依據齊備前為 null。')
+ATTENDANCE,FOLLOW_UP=enum('attended','absent','unknown'),enum('granted','declined','unknown')
+ATTENDANCE_FACT={'attendance':ATTENDANCE,'follow_up':FOLLOW_UP,'contact_consent_id':nullable(U)}
+add('ActivityAttendanceRevision',{**ATTENDANCE_FACT,'reason':string(maxlen=400),'evidence_asset_id':U,'recorded_by':U,'recorded_at':T})
+add('ActivityParticipant',{'customer_id':U,'contract_id':U,'contract_service_id':U,'entitlement_id':U,**ATTENDANCE_FACT,
+    'revisions':arr(ref('ActivityAttendanceRevision'))})
+resource('ServiceActivity',{'state':enum('planned','cancelled'),'title':string(maxlen=200),'scheduled_at':T,'publication_id':U,'report_version_id':U,'budget':ref('Money'),
+    'participants':arr(ref('ActivityParticipant'),1,500),'attended_count':WHOLE,'absent_count':WHOLE,'unknown_count':WHOLE,'cancel_reason':nullable(string(maxlen=400))})
+page('ServiceActivityPage','ServiceActivity')
+add('ServiceActivityCreate',{'title':string(maxlen=200),'scheduled_at':T,'publication_id':U,'budget':ref('Money'),
+    'participants':arr(obj({'customer_id':U,'contract_id':U,'contract_service_id':nullable(U)},['customer_id','contract_id']),1,500)})
+add('ActivityAttendanceRequest',{'customer_id':U,'attendance':ATTENDANCE,'follow_up':FOLLOW_UP,'evidence_asset_id':U,'reason':string(maxlen=400),
+    'contact_consent_id':nullable(U)},['customer_id','attendance','follow_up','evidence_asset_id','reason'])
+add('ActivityCancellationRequest',{'reason':string(maxlen=400)})
 
-add('ResponseDraftRequest',{'knowledge_version':string(maxlen=80),'approved_source_refs':arr(U,1,30),'intent':enum('status','procedure','approved_report_explanation','billing_explanation'),'requested_tone':enum('professional','concise'),'model_policy_version':string(maxlen=80)})
-resource('ResponseDraft',{'case_id':U,'state':enum('queued','drafted','requires_human','blocked','failed'),'text':nullable(string(maxlen=12000)),'citations':arr(U,0,30),'model_version':string(maxlen=100),'prompt_version':string(maxlen=100),'contains_new_investment_judgment':B,'send_authorized':{'type':'boolean','const':False}})
+add('ResponseDraftRequest',{'knowledge_version':string(maxlen=80),'approved_source_refs':arr(U,1,30),'intent':enum('status','procedure','approved_report_explanation','billing_explanation'),'requested_tone':enum('professional','concise'),'model_policy_version':string(maxlen=80),
+    'text':string('指派承辦人撰寫的回覆；未提供時由標準知識起草。',8000),'publication_id':nullable(U),'contains_new_advice':B},
+    ['knowledge_version','approved_source_refs','intent','requested_tone','model_policy_version'])
+resource('ResponseDraft',{'case_id':U,'state':enum('queued','drafted','requires_human','blocked','failed'),'text':nullable(string(maxlen=12000)),'citations':arr(U,0,30),'model_version':string(maxlen=100),'prompt_version':string(maxlen=100),'contains_new_investment_judgment':B,'publication_id':nullable(U),'send_authorized':{'type':'boolean','const':False}})
 add('CaseResolutionRequest',{'resolution_code':string(maxlen=80),'resolution_summary':string(maxlen=4000),'customer_notice_evidence_id':U,'linked_refund_id':nullable(U),'follow_up_due_at':nullable(T)},['resolution_code','resolution_summary','customer_notice_evidence_id'])
 # M14
 add('InvoiceLineCreate',{'contract_service_id':U,'service_code':string(maxlen=80),'service_period_start':D,'service_period_end':D,'quantity':{'type':'integer','minimum':1},'untaxed_service_amount':ref('Money'),'tax_amount':ref('Money'),'tax_code':string(maxlen=40),'tax_mapping_version':string(maxlen=80)})
@@ -465,7 +561,7 @@ op('M11','get','/customers/{customer_id}/ownership-history','get_ownership_histo
 op('M12','get','/commissions/payout-batches/{batch_id}','get_commission_payout_batch',None,'PayoutBatch','查詢薪酬匯出、核准及接收狀態','payroll_operator,commission_approver')
 op('M12','post','/commissions/payout-batches/{batch_id}/approval','approve_commission_payout_batch','Decision','PayoutBatch','薪酬輸出由不同人核准與原run控制總額對比','commission_approver',cas=True)
 op('M12','post','/commissions/payout-batches/{batch_id}/acknowledgement','acknowledge_commission_payout_batch','PayoutAckRequest','PayoutBatch','記錄薪酬接收結果，部分成功不重複發放','payroll_adapter','integration',202)
-op('M13','get','/service-response-drafts/{draft_id}','get_service_response_draft',None,'ResponseDraft','取回LLM草稿及引用供客服覆核','service_agent')
+op('M13','get','/service-response-drafts/{draft_id}','get_service_response_draft',None,'ResponseDraft','取回草稿及引用供客服覆核或原撰稿人查閱',service_case_readers)
 op('M14','get','/finance/revenue-runs/{run_id}','get_revenue_run',None,'RevenueRun','檢視收入攤認批次與控制總額','finance_operator,finance_checker')
 op('M14','post','/finance/revenue-runs/{run_id}/approval','approve_revenue_run','RevenueApprovalRequest','RevenueRun','異人核准攤認批次，核准後才能過帳及產生獎金基礎','finance_checker',cas=True)
 op('M14','get','/finance/refunds/{refund_id}','get_refund',None,'Refund','查詢退款、對帳與收入沖回進度','finance_operator,service_agent,finance_checker,refund_service')
