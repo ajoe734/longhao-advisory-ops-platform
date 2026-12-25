@@ -235,6 +235,17 @@ def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) ->
         return
     from modules.contracts_entitlements.ports import SuitabilityStatus
 
+    # An assessment of other services decides nothing about the services this application sells. Nor does a
+    # combined denial that the rule ties to other services. A denial it cannot tie to a service stops them all.
+    assessment = _read(world, "M03", lambda state: state.assessments.get((world.tenant_id, payload["assessment_id"])))
+    application = _m01_application(world, payload["application_id"])
+    if assessment is not None and application is not None:
+        assessed = {code.strip().lower() for code in assessment.service_codes}
+        sold = {row["service_code"].strip().lower() for row in application.service_selections}
+        if payload["state"] == "not_suitable" and assessment.denied_services is not None:
+            assessed = {code.strip().lower() for code in assessment.denied_services}
+        if sold and assessed.isdisjoint(sold):
+            return
     gates.set_suitability(world.tenant_id, payload["application_id"], SuitabilityStatus(
         assessment_id=payload["assessment_id"],
         state=payload["state"],

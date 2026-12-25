@@ -436,6 +436,7 @@ _UNSUPPORTED_ASSIGNMENTS = {
     "research_candidates": "此候選沒有進行中的研究覆核可指派",
     "deliveries": "交付回執沒有個人承辦欄位，也沒有接手或轉派命令",
     "legendflow_registrations": "網站註冊收件沒有接手或轉派命令",
+    "portfolio_matching": "適合度交接由匹配案件即時算出並交給對應角色，沒有個人承辦欄位，也沒有接手或轉派命令",
 }
 _FINISHED = WorkAssignment("工作已結束，不再接手或轉派")
 

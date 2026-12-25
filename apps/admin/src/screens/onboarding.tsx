@@ -7,6 +7,7 @@ import { AcceptanceWorkbench, ContractEntitlementDetail, FetchM02Api, failedStat
 import type { CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
 import type { GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
 import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
+import { AvailableServices } from "../features/matching/AvailableServices";
 import type { KycSubmission, SuitabilityAssessment, ViewState as M03View } from "../features/kyc_suitability/types";
 import { MemberPortfolioScreen } from "../features/member_portfolio/MemberPortfolioScreen";
 export { AmlQueueScreen, AmlCaseScreen } from "../features/aml_cft/Screens";
@@ -89,8 +90,12 @@ export function Customer360Screen({ path, template, fetcher, identity, search }:
   const cases = state.kind === "ready" ? state.value.identity_review?.case_ids ?? [] : [];
   const identityPanel = state.kind === "ready" && identity && cases.length > 0 &&
     <IdentityCases api={api} customer={state.value.customer} cases={cases} identity={identity} onReload={reload} />;
-  return <><ActionError error={error} /><Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel}
-    identityPanel={identityPanel} roles={identity?.roles} /></>;
+  return <>
+    <ActionError error={error} />
+    <Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel}
+      identityPanel={identityPanel} roles={identity?.roles} />
+    {identity?.roles.includes("sales") && <AvailableServices key={`${identity.key}:${id}`} fetcher={fetcher} customerId={id.toLowerCase()} />}
+  </>;
 }
 
 // A duplicate can be suspected before the website sends any registration, so the review also opens from the customer.
