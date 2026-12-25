@@ -100,7 +100,10 @@
           "type": "string",
           "enum": [
             "query_original",
-            "handoff"
+            "handoff",
+            "propose_plan",
+            "approve_plan",
+            "close"
           ]
         },
         "state": {

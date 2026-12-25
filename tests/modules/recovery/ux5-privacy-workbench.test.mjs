@@ -97,7 +97,7 @@ from test_ux5_privacy_http import Http, Scenario, catalog
 
 config = PlatformConfig(environment="test")
 with TemporaryDirectory() as tmp:
-    proposed = catalog.__wrapped__(Path(tmp))
+    official = catalog.__wrapped__(Path(tmp))
     for line in sys.stdin:
         args = json.loads(line)
         if "start" in args:
@@ -106,7 +106,7 @@ with TemporaryDirectory() as tmp:
                 client = TestClient(create_app(PlatformRuntime.bootstrap(config)))
                 uid = uuid4()
             else:
-                s = Scenario(EventCatalog.load(config.event_registry_path) if kind == "official" else proposed)
+                s = Scenario(EventCatalog([]) if kind == "missing-event" else official)
                 h = Http(s)
                 h.auth._principals["token-both"] = s.actor("compliance_reviewer", "compliance_supervisor")
                 client, uid = h.client, s.uid
@@ -231,8 +231,8 @@ test("shared App rejects an unknown identity before disclosing a privacy case", 
   assert.ok(!ui.button("受理原案") && !ui.find("#privacy-detail"));
 });
 
-test("DEV-5 + official registry rejects receive and rolls back with no success or retry", async t => {
-  const ui = await scenario(t, "official");
+test("DEV-5 + missing event contract rejects receive and rolls back with no success or retry", async t => {
+  const ui = await scenario(t, "missing-event");
   ui.type();
   await ui.click("受理原案");
   await ui.alert("事件契約尚未登錄");

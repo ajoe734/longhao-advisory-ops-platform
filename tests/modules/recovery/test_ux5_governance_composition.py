@@ -19,9 +19,9 @@ from modules.recovery.composition import GovernancePorts, configure_governance
 from modules.recovery.privacy_ports import Receipt as PrivacyReceipt
 from modules.recovery.security_incident_ports import Evidence, Receipt as IncidentReceipt
 from modules.recovery.vendor_ports import ExitReceipt
-from test_ux5_privacy_requests import SyntheticSources, catalog as privacy_catalog
-from test_ux5_security_incident import Synthetic as IncidentSource, catalog as incident_catalog
-from test_ux5_vendor_governance import Synthetic as VendorSource, catalog as vendor_catalog
+from test_ux5_privacy_requests import SyntheticSources
+from test_ux5_security_incident import Synthetic as IncidentSource
+from test_ux5_vendor_governance import Synthetic as VendorSource
 
 
 OPS = "/api/v1/operations"
@@ -101,23 +101,8 @@ def test_synthetic_configuration_is_closed_without_a_synthetic_world():
 
 
 @pytest.fixture
-def proposal_config(tmp_path, incident_catalog, privacy_catalog, vendor_catalog):
-    """Use the existing proposal schemas via bootstrap's registry input, alongside all real events."""
-    config = PlatformConfig(environment="test")
-    path = config.event_registry_path
-    rows = json.loads(path.read_text())
-    for row in rows:
-        row["schema"] = str(path.parent / row["schema"])
-    for module, catalog in ((security_incident, incident_catalog), (privacy, privacy_catalog),
-                            (vendor, vendor_catalog)):
-        definition = catalog.require(module.EVENT, producer="M14", aggregate_type=module.AGGREGATE)
-        rows.append(dict(event_type=definition.event_type, schema_version=definition.schema_version,
-                         producer=definition.producer, consumers=definition.consumers,
-                         aggregate_type=definition.aggregate_type, classification=definition.classification,
-                         schema=str(definition.schema_path)))
-    registry = tmp_path / "proposal-registry.json"
-    registry.write_text(json.dumps(rows))
-    return replace(config, event_registry_path=registry)
+def official_config():
+    return PlatformConfig(environment="test")
 
 
 class Sources:
@@ -177,8 +162,15 @@ def sources():
     assert not source.incident.external_calls and not source.vendor.external_actions
 
 
-def test_official_catalog_cannot_commit_unregistered_events(sources):
-    runtime = sources.bootstrap(PlatformConfig(environment="test"))
+def test_missing_governance_events_roll_back(sources, tmp_path):
+    config = PlatformConfig(environment="test")
+    path = config.event_registry_path
+    missing = {module.EVENT for _, _, _, module, _ in sources.cases}
+    rows = [dict(row, schema=str(path.parent / row["schema"]))
+            for row in json.loads(path.read_text()) if row["event_type"] not in missing]
+    registry = tmp_path / "missing-governance.json"
+    registry.write_text(json.dumps(rows))
+    runtime = sources.bootstrap(replace(config, event_registry_path=registry))
     with TestClient(create_app(runtime)) as client:
         for root, uid, name, module, body in sources.cases:
             response = post(client, f"{root}/{uid}", auth(name), body)
@@ -187,8 +179,8 @@ def test_official_catalog_cannot_commit_unregistered_events(sources):
     assert not runtime.store.audits() and not runtime.store.outbox() and not runtime.store._receipts
 
 
-def test_rebuild_preserves_receipts_but_not_revoked_authority(sources, proposal_config):
-    runtime = sources.bootstrap(proposal_config)
+def test_rebuild_preserves_receipts_but_not_revoked_authority(sources, official_config):
+    runtime = sources.bootstrap(official_config)
     store = runtime.store
     with TestClient(create_app(runtime)) as first:
         originals = {}
@@ -227,8 +219,8 @@ def test_rebuild_preserves_receipts_but_not_revoked_authority(sources, proposal_
     assert [a.outcome for a in store.audits()] == ["success"] * 3 + ["denied"] * 6
 
 
-def test_two_apps_race_for_version_zero(sources, proposal_config):
-    runtime = sources.bootstrap(proposal_config)
+def test_two_apps_race_for_version_zero(sources, official_config):
+    runtime = sources.bootstrap(official_config)
     with TestClient(create_app(runtime)) as first, TestClient(create_app(runtime)) as second, \
             ThreadPoolExecutor(max_workers=2) as pool:
         for root, uid, name, module, body in sources.cases:
@@ -251,8 +243,8 @@ def test_two_apps_race_for_version_zero(sources, proposal_config):
     dict(incident_evidence=None, privacy_originals=None, vendor_assessments=None),
     dict(incident_receipts=object(), privacy_receipts=object(), vendor_scopes=object()),
 ])
-def test_incomplete_adapters_close_even_the_first_command(sources, proposal_config, missing):
-    runtime = sources.bootstrap(proposal_config, **missing)
+def test_incomplete_adapters_close_even_the_first_command(sources, official_config, missing):
+    runtime = sources.bootstrap(official_config, **missing)
     with TestClient(create_app(runtime)) as client:
         for root, uid, name, _, body in sources.cases:
             response = post(client, f"{root}/{uid}", auth(name), body)
@@ -261,12 +253,12 @@ def test_incomplete_adapters_close_even_the_first_command(sources, proposal_conf
     assert not runtime.store._receipts and not runtime.store.outbox()
 
 
-def test_authority_outage_does_not_leak_provider_details(sources, proposal_config, monkeypatch):
+def test_authority_outage_does_not_leak_provider_details(sources, official_config, monkeypatch):
     def unavailable(*args):
         raise TimeoutError("internal access projection")
 
     monkeypatch.setattr(sources, "allowed", unavailable)
-    runtime = sources.bootstrap(proposal_config)
+    runtime = sources.bootstrap(official_config)
     with TestClient(create_app(runtime), raise_server_exceptions=False) as client:
         for root, uid, name, _, body in sources.cases:
             response = post(client, f"{root}/{uid}", auth(name), body)
@@ -275,8 +267,8 @@ def test_authority_outage_does_not_leak_provider_details(sources, proposal_confi
     assert not runtime.store._receipts and not runtime.store.outbox()
 
 
-def test_client_claims_never_replace_server_evidence_and_lost_original_blocks_replay(sources, proposal_config):
-    runtime = sources.bootstrap(proposal_config)
+def test_client_claims_never_replace_server_evidence_and_lost_original_blocks_replay(sources, official_config):
+    runtime = sources.bootstrap(official_config)
     with TestClient(create_app(runtime)) as client:
         path = f"{INCIDENT}/{sources.incident.facts.incident_id}"
         assert client.get(path + "?unused=1", headers=auth(REVIEWER)).status_code == 422
@@ -308,8 +300,8 @@ def commit(client, path, name, version, action, **fields):
     return response.json()
 
 
-def test_incident_needs_actual_proofs_and_replays_historical_lookup_after_rebuild(sources, proposal_config):
-    runtime = sources.bootstrap(proposal_config)
+def test_incident_needs_actual_proofs_and_replays_historical_lookup_after_rebuild(sources, official_config):
+    runtime = sources.bootstrap(official_config)
     source = sources.incident
     facts = source.facts
     uid = facts.incident_id
@@ -355,8 +347,8 @@ def test_incident_needs_actual_proofs_and_replays_historical_lookup_after_rebuil
     assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 6
 
 
-def test_privacy_lookup_requires_bound_original_and_limits_service_case(sources, proposal_config):
-    runtime = sources.bootstrap(proposal_config)
+def test_privacy_lookup_requires_bound_original_and_limits_service_case(sources, official_config):
+    runtime = sources.bootstrap(official_config)
     source = sources.privacy
     uid = source.original.request_id
     path = f"{PRIVACY}/{uid}"
@@ -384,8 +376,8 @@ def test_privacy_lookup_requires_bound_original_and_limits_service_case(sources,
     assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 5
 
 
-def test_vendor_eligibility_and_exit_read_original_obligations_only(sources, proposal_config):
-    runtime = sources.bootstrap(proposal_config)
+def test_vendor_eligibility_and_exit_read_original_obligations_only(sources, official_config):
+    runtime = sources.bootstrap(official_config)
     source = sources.vendor
     uid = source.source.engagement_id
     path = f"{VENDOR}/{uid}"

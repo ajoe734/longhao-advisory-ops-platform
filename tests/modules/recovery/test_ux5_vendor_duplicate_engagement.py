@@ -18,8 +18,8 @@ from longhao_platform.types import utc_now
 from modules.recovery.vendor import AGGREGATE, COMMAND
 from modules.recovery.vendor_ports import ExitReceipt
 from test_ux5_governance_composition import (
-    CHECKER, CONTRACT, VENDOR, auth, incident_catalog, local_state, post, privacy_catalog, proposal_config,
-    sources, vendor_catalog,
+    CHECKER, CONTRACT, VENDOR, auth, local_state, post, official_config,
+    sources,
 )
 from test_ux5_vendor_governance import Synthetic
 
@@ -115,9 +115,9 @@ class Desk:
 
 
 @pytest.fixture
-def desk(sources, proposal_config):
+def desk(sources, official_config):
     desk = Desk(None, None, sources)
-    runtime = sources.bootstrap(proposal_config, vendor_scopes=desk, vendor_assessments=desk, vendor_receipts=desk)
+    runtime = sources.bootstrap(official_config, vendor_scopes=desk, vendor_assessments=desk, vendor_receipts=desk)
     desk.store = runtime.store
     with TestClient(create_app(runtime)) as desk.client:
         yield desk

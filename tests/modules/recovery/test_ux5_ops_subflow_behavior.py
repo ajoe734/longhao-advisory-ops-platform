@@ -34,8 +34,8 @@ from modules.recovery.vendor_ports import ExitReceipt
 from qa.test_ux_v4_recovery import act, get, platform
 from scripts import recovery_drill as drill
 from test_ux5_governance_composition import (
-    CHECKER, CONTRACT, INCIDENT, OWNER, PRIVACY, REVIEWER, VENDOR, auth, incident_catalog, local_state,
-    post, privacy_catalog, proposal_config, sources, vendor_catalog,
+    CHECKER, CONTRACT, INCIDENT, OWNER, PRIVACY, REVIEWER, VENDOR, auth, local_state,
+    post, official_config, sources,
 )
 from test_ux5_restore_drill import archive
 
@@ -270,8 +270,8 @@ class Desk:
 
 
 @pytest.fixture
-def desk(sources, proposal_config):
-    runtime = sources.bootstrap(proposal_config)
+def desk(sources, official_config):
+    runtime = sources.bootstrap(official_config)
     with TestClient(create_app(runtime)) as client:
         yield lambda path, uid, reader: Desk(client, runtime.store, f"{path}/{uid}", reader)
 

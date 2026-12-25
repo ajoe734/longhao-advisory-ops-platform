@@ -8,8 +8,8 @@ import pytest
 from database.tools.verify_database import GOVERNANCE_SCHEMA_SQL, ROOT, numbered_migrations
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
 from test_ux5_governance_persistence import (
-    OTHER, Cases, auth, cluster, engine, evidence, incident_catalog, local_state, offline_sql, persistent,
-    post, privacy_catalog, proposal_config, storage, vendor_catalog,
+    OTHER, Cases, auth, cluster, engine, evidence, local_state, offline_sql, persistent,
+    post, official_config, storage,
 )
 
 BASE = [path for path in numbered_migrations() if path.name[:4] < "0010"]
@@ -155,12 +155,12 @@ def test_verifier_rejects_policy_trigger_and_acl_drift(engine, capsys):
         print(f"OPS-24 refused {len(errors)} metadata faults between two clean checks")
 
 
-def test_hosted_permissions_immutability_and_repeat_install(cluster, proposal_config, capsys):
+def test_hosted_permissions_immutability_and_repeat_install(cluster, official_config, capsys):
     socket, admin = cluster
     cases = Cases()
     root, uid, name, _, body = cases.cases[1]
     path = f"{root}/{uid}"
-    with persistent(proposal_config, cases, socket) as client:
+    with persistent(official_config, cases, socket) as client:
         first = post(client, path, auth(name), body)
         assert first.status_code == 200 and first.headers["idempotency-replayed"] == "false"
         cases.versions[uid] = 1

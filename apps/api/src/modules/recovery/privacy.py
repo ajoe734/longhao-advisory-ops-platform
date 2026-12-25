@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from longhao_platform.bus import CommandBus, HandlerSpec
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
+from .cases import inventory, visible
 from .privacy_ports import Original, PrivacyAccess, PrivacyOriginals, PrivacyReceipts, ScopeItem
 
 
@@ -416,6 +417,9 @@ class PrivacyRequests:
         return allowed
 
     def view(self, actor: Principal, uid: UUID) -> dict[str, Any]:
+        return self._view(actor, uid)
+
+    def _view(self, actor: Principal, uid: UUID) -> dict[str, Any]:
         state, version, original = self._read(actor, uid, "view")
         plan = state["plans"][-1] if state["plans"] and state["status"] not in ("needs_supplement", "ready") else None
         target = _target(plan) if plan else None
@@ -432,9 +436,33 @@ class PrivacyRequests:
             "operations": state["operations"],
         }
 
+    def list(self, actor: Principal) -> dict[str, Any]:
+        def row(uid: UUID) -> dict:
+            original = self._original(actor, uid, "view")
+            origin = _origin(original)
+            summary = {"request_id": str(uid), "kind": origin["kind"], "origin": origin["origin"],
+                       "received_at": origin["received_at"]}
+            if self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid) is not None:
+                view = self._view(actor, uid)
+                return {**summary, **{key: view[key] for key in ("version", "status", "missing", "allowed_actions")}}
+            try:
+                self._authorize(actor, uid, "receive")
+                actions = ["receive"]
+            except PlatformError:
+                actions = []
+            return {**summary, "version": 0, "status": "new", "missing": _missing(original), "allowed_actions": actions}
+
+        if actor.roles.isdisjoint(_ROLES["view"]):
+            raise PlatformError(403, "PRIVACY_ACCESS_DENIED")
+        result = visible(inventory(self.originals, "requests", actor.tenant_id), row, "PRIVACY_ACCESS_DENIED")
+        result["items"].sort(key=lambda item: item["received_at"])
+        return result
+
     def case_view(self, actor: Principal, uid: UUID) -> dict[str, Any]:
         state, _, _ = self._read(actor, uid, "case_view")
         return {
             "status": state["status"], "received_at": state["origin"]["received_at"],
+            # Codes only. Service staff can tell the requester what to supply, without any evidence.
+            "missing": state["missing"] if state["status"] == "needs_supplement" else [],
             "customer_result": _customer_result(state) if state["status"] == "responded" else None,
         }

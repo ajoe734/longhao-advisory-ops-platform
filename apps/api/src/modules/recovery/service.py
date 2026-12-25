@@ -14,12 +14,23 @@ from longhao_platform.types import Command, HandlerResult, PendingEvent, Platfor
 from modules.people.policy import RecoveryAccess, SIGNING_ROLE
 from modules.report_signature.domain import wire_time
 
-from .sources import HANDOFF_ROLES, ORIGINAL_SIGNER, READ_ROLES, WRITE_ROLES, Observation, Original, RecoverySources
+from .sources import (
+    HANDOFF_ROLES, ORIGINAL_SIGNER, READ_ROLES, REVIEW_ROLES, WRITE_ROLES, Observation, Original, RecoverySources,
+)
 
 
 RECOVERY_AGGREGATE = "provider_recovery"
 RECOVERY_COMMAND = "m14.act_on_provider_recovery_case"
-RECOVERY_WRITERS = frozenset().union(*WRITE_ROLES.values(), {ORIGINAL_SIGNER})
+RECOVERY_WRITERS = frozenset().union(*WRITE_ROLES.values(), *REVIEW_ROLES.values(), {ORIGINAL_SIGNER})
+HANDOFF_REASONS = ("callback_evidence_required", "provider_confirmation_required", "domain_follow_up")
+PLANS = ("attach_receipt", "replay_event", "repair_data", "manual_resolution")
+ROOT_CAUSES = ("provider_timeout", "callback_lost", "data_mismatch", "operator_error", "undetermined")
+# The one field each command takes, and its permitted values.
+ACTIONS: dict[str, tuple[str | None, tuple[str, ...]]] = {
+    "query_original": (None, ()), "handoff": ("reason", HANDOFF_REASONS),
+    "propose_plan": ("plan", PLANS), "approve_plan": (None, ()), "close": ("root_cause", ROOT_CAUSES),
+}
+RESOLUTIONS = ("propose_plan", "approve_plan", "close")
 
 
 @dataclass
@@ -31,6 +42,10 @@ class Investigation:
     # The case version after each command, and the original's revision at the last one.
     versions: list[int] = field(default_factory=list)
     source_revision: int = 0
+    lookup_revision: int | None = None
+    lookup_actor: str | None = None
+    plan: dict[str, Any] | None = None
+    closure: dict[str, Any] | None = None
 
     def version(self, original: Original) -> int:
         """Each command and each other revision of the original makes a held version stale."""
@@ -75,6 +90,21 @@ class RecoveryWorkbench:
         self, principal: Principal, kind: str, original_id: str, now: datetime,
     ) -> tuple[Original, str]:
         original, role = self._original(principal, kind, original_id, now)
+        if role is None:
+            raise PlatformError(403, "RECOVERY_ACTION_DENIED", "此身分只可讀取原業務結果。")
+        return original, role
+
+    def _reviewer(self, principal: Principal, original: Original) -> str | None:
+        access = self._authorize(principal, original.kind)
+        return self._action_role(original, principal, access, REVIEW_ROLES)
+
+    def _command_target(
+        self, principal: Principal, kind: str, original_id: str, now: datetime, action: str,
+    ) -> tuple[Original, str]:
+        if action not in RESOLUTIONS:
+            return self._action_target(principal, kind, original_id, now)
+        original, role = self._original(principal, kind, original_id, now)
+        role = self._reviewer(principal, original) if action != "propose_plan" else role
         if role is None:
             raise PlatformError(403, "RECOVERY_ACTION_DENIED", "此身分只可讀取原業務結果。")
         return original, role
@@ -126,28 +156,32 @@ class RecoveryWorkbench:
     def get(self, principal: Principal, kind: str, original_id: str) -> dict[str, Any]:
         now = self._clock()
         original, role = self._original(principal, kind, original_id, now)
-        return self._view(original, self._investigation(principal, original), role, now)
+        return self._detail(principal, original, self._investigation(principal, original), role, now)
 
     def act(
         self, principal: Principal, kind: str, original_id: str, action: str, reason: str | None,
         expected_version: int, request_key: str, correlation_id: str,
+        *, plan: str | None = None, root_cause: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        if action not in {"query_original", "handoff"}:
+        if action not in ACTIONS:
             raise PlatformError(422, "RECOVERY_ACTION_INVALID", "不支援的恢復動作。")
-        if action == "handoff" and reason not in {"callback_evidence_required", "provider_confirmation_required", "domain_follow_up"}:
-            raise PlatformError(422, "RECOVERY_REASON_INVALID", "請選擇交接原因。")
-        if action == "query_original" and reason is not None:
-            raise PlatformError(422, "RECOVERY_REASON_INVALID", "查詢原筆不可帶交接原因。")
+        field_name, choices = ACTIONS[action]
+        values = {"reason": reason, "plan": plan, "root_cause": root_cause}
+        if field_name and values[field_name] not in choices:
+            raise PlatformError(422, "RECOVERY_REASON_INVALID", "請選擇交接原因、恢復方案或根因。")
+        if any(value is not None for name, value in values.items() if name != field_name):
+            raise PlatformError(422, "RECOVERY_REASON_INVALID", "此操作不可帶其他欄位。")
         if expected_version < 1:
             raise PlatformError(422, "RECOVERY_PRECONDITION_INVALID", "操作版號不正確。")
         command = Command(
             RECOVERY_COMMAND, RECOVERY_AGGREGATE, UUID(original_id), 0, request_key,
-            {"kind": kind, "action": action, "reason": reason, "version": expected_version}, UUID(correlation_id),
+            {"kind": kind, "action": action, "reason": reason, "version": expected_version,
+             **{name: values[name] for name in ("plan", "root_cause") if values[name] is not None}}, UUID(correlation_id),
         )
         try:
             # The store can return a receipt or version conflict before invoking
             # the handler. Recheck the actor's current scope even on those paths.
-            original, role = self._action_target(principal, kind, original_id, self._clock())
+            original, role = self._command_target(principal, kind, original_id, self._clock(), action)
             # The number of commands the caller had seen. Later ones cannot change
             # it, so a retry still matches its receipt.
             seen = bisect_right(self._investigation(principal, original).versions, expected_version)
@@ -158,7 +192,7 @@ class RecoveryWorkbench:
             result = self.runtime.commands.execute(command, command_actor)
             if result.replayed:
                 # The store may have waited for a writer before reading the receipt.
-                _, current_role = self._action_target(principal, kind, original_id, self._clock())
+                _, current_role = self._command_target(principal, kind, original_id, self._clock(), action)
                 if current_role != role:
                     raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
         except PlatformError as exc:
@@ -172,9 +206,14 @@ class RecoveryWorkbench:
     def _handle_command(self, state: dict[str, Any] | None, command: Command, principal: Principal) -> HandlerResult:
         kind, action, reason = command.payload["kind"], command.payload["action"], command.payload.get("reason")
         now = self._clock()
-        original, role = self._action_target(principal, kind, str(command.aggregate_id), now)
+        original, role = self._command_target(principal, kind, str(command.aggregate_id), now, action)
         investigation = self._restore(state, original)
-        if action not in self._actions(original, investigation, role):
+        if action in RESOLUTIONS:
+            available = self._resolutions(principal, original, investigation,
+                                          role if action == "propose_plan" else None, role)
+        else:
+            available = self._actions(original, investigation, role)
+        if action not in available:
             raise PlatformError(409, "RECOVERY_ACTION_UNAVAILABLE", "請先查詢原筆，或重新載入已完成案件。")
         if command.payload["version"] != investigation.version(original):
             raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
@@ -195,19 +234,23 @@ class RecoveryWorkbench:
             original = current
             investigation.last_lookup = self._observation(result, self._clock(), correlation_id)
             investigation.observed_ambiguity |= result.state != "waiting"
-        else:
+            investigation.lookup_revision, investigation.lookup_actor = original.revision, str(principal.actor_id)
+        elif action == "handoff":
             investigation.handed_off = True
+        else:
+            self._resolve(principal, original, investigation, role, command.payload, wire_time(now))
 
         investigation.timeline.append({
             "id": str(uuid4()), "action": action, "actor_id": str(principal.actor_id), "actor_role": role,
             "assigned_role": HANDOFF_ROLES[kind] if action == "handoff" else None,
             "reason": reason, "at": wire_time(now), "correlation_id": correlation_id,
             "observation": investigation.last_lookup["state"] if action == "query_original" else None,
+            **{name: command.payload[name] for name in ("plan", "root_cause") if name in command.payload},
         })
         # The response shows what this lookup changed or found on the original.
         investigation.versions.append(command.payload["version"] + 1)
         investigation.source_revision = original.revision
-        response = self._view(original, investigation, role, self._clock())
+        response = self._detail(principal, original, investigation, role, self._clock())
         event = PendingEvent("operations.recovery_recorded", {
             "original_id": original.id, "kind": original.kind, "action": action, "state": response["state"],
             "responsible_role": response["responsible_role"], "observed_at": wire_time(now),
@@ -215,7 +258,8 @@ class RecoveryWorkbench:
         return HandlerResult(
             state={"kind": original.kind, **asdict(investigation)}, events=(event,), response=response,
             classification="internal",
-            changed_fields=("last_lookup" if action == "query_original" else "responsible_role",),
+            changed_fields=({"query_original": "last_lookup", "handoff": "responsible_role", "close": "closure"}
+                            .get(action, "plan"),),
         )
 
     @staticmethod
@@ -226,9 +270,10 @@ class RecoveryWorkbench:
         }
 
     @staticmethod
-    def _action_role(original: Original, principal: Principal, access: RecoveryAccess) -> str | None:
+    def _action_role(original: Original, principal: Principal, access: RecoveryAccess,
+                     duties: Mapping[str, tuple[str, ...]] = WRITE_ROLES) -> str | None:
         return next((
-            role for role in WRITE_ROLES[original.kind] if role in access.roles
+            role for role in duties[original.kind] if role in access.roles
             and (role != SIGNING_ROLE or original.owner_actor_id == str(principal.actor_id))
         ), None)
 
@@ -240,6 +285,74 @@ class RecoveryWorkbench:
         if info.last_lookup is not None and not info.handed_off:
             actions.append("handoff")
         return actions
+
+    @staticmethod
+    def _plans(original: Original, info: Investigation) -> list[str]:
+        """Plans whose prerequisite is met by the latest look at this exact original."""
+        found, plans = info.last_lookup, []
+        if (found and not found["unavailable"] and found["state"] in ("succeeded", "failed")
+                and info.lookup_revision == original.revision):
+            plans += ["attach_receipt", "repair_data"]
+            if found["state"] == "failed":
+                # Repeat only what the provider confirms never took effect.
+                plans.append("replay_event")
+        if info.handed_off:
+            plans.append("manual_resolution")
+        return plans
+
+    @staticmethod
+    def _live_plan(original: Original, info: Investigation) -> dict[str, Any] | None:
+        """A plan stops applying as soon as the original has another result."""
+        return info.plan if info.plan and info.plan["source_revision"] == original.revision else None
+
+    def _resolutions(self, principal: Principal, original: Original, info: Investigation,
+                     role: str | None, reviewer: str | None) -> list[str]:
+        if info.closure and info.closure["source_revision"] == original.revision:
+            return []
+        actor, plan, actions = str(principal.actor_id), self._live_plan(original, info), []
+        finished = original.state in {"succeeded", "closed"}
+        if role and not finished and plan is None and self._plans(original, info):
+            actions.append("propose_plan")
+        if reviewer and not finished and plan and plan["approval"] is None and actor != plan["proposed_by"]:
+            actions.append("approve_plan")
+        # The owning domain must show the result. Neither a lookup nor an approval finishes a case.
+        confirmed = finished or (original.state == "failed" and plan is not None and plan["approval"] is not None)
+        involved = {info.lookup_actor, (info.plan or {}).get("proposed_by")}
+        if reviewer and confirmed and info.timeline and actor not in involved:
+            actions.append("close")
+        return actions
+
+    def _resolve(self, principal: Principal, original: Original, info: Investigation, role: str,
+                 payload: Mapping[str, Any], at: str) -> None:
+        actor = str(principal.actor_id)
+        if payload["action"] == "propose_plan":
+            if payload["plan"] not in self._plans(original, info):
+                raise PlatformError(409, "RECOVERY_PLAN_UNAVAILABLE", "此方案的前置證據不足，請先查詢原筆或交接。")
+            info.plan = {"plan": payload["plan"], "proposed_by": actor, "proposed_role": role, "proposed_at": at,
+                         "evidence": info.last_lookup, "source_revision": original.revision, "approval": None}
+        elif payload["action"] == "approve_plan":
+            info.plan = {**info.plan, "approval": {"actor_id": actor, "actor_role": role, "at": at}}
+        else:
+            effects = self.sources.effects(principal, original)
+            if effects > 1:
+                raise PlatformError(409, "RECOVERY_DUPLICATE_EFFECT", "原業務有重複結果，影響解除前不可結案。")
+            info.closure = {"root_cause": payload["root_cause"], "actor_id": actor, "actor_role": role, "at": at,
+                            "effects": effects, "domain_state": original.domain_state,
+                            "source_revision": original.revision}
+
+    def _detail(self, principal: Principal, original: Original, info: Investigation, role: str | None,
+                now: datetime) -> dict[str, Any]:
+        value = self._view(original, info, role, now)
+        plan, closure = info.plan, info.closure
+        value["resolution"] = deepcopy({
+            "plans": self._plans(original, info),
+            "plan": {**{key: item for key, item in plan.items() if key != "source_revision"},
+                     "current": self._live_plan(original, info) is not None} if plan else None,
+            "closure": {key: item for key, item in closure.items() if key != "source_revision"}
+            if closure and closure["source_revision"] == original.revision else None,
+            "allowed_actions": self._resolutions(principal, original, info, role, self._reviewer(principal, original)),
+        })
+        return value
 
     def _view(
         self, original: Original, info: Investigation, role: str | None, now: datetime, *, detail: bool = True,

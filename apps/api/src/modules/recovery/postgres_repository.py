@@ -151,6 +151,11 @@ class PostgresRepository:
         """, key).fetchone()
         return AggregateRecord(*key, *row) if row else None
 
+    def cases(self, tenant_id: UUID, aggregate_type: str) -> tuple[UUID, ...]:
+        return tuple(row[0] for row in self._current(tenant_id).db.execute(
+            "SELECT DISTINCT aggregate_id FROM recovery.governance_revision WHERE tenant_id=%s AND aggregate_type=%s",
+            (tenant_id, aggregate_type)).fetchall())
+
     def open_vendor_case(self, scope: vendor.VendorScope) -> UUID | None:
         session = self._current(scope.tenant_id)
         service = str(scope.vendor_id), str(scope.service_id)

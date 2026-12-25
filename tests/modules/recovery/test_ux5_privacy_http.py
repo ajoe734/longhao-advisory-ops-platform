@@ -1,6 +1,6 @@
 """UX5-OPS-DEV-5: the privacy HTTP adapter over the real PrivacyRequests core.
 
-An isolated FastAPI app, fake ports and a proposal-only EventCatalog. No shared app,
+An isolated FastAPI app, fake ports and the generated EventCatalog. No shared app,
 route, OpenAPI, RBAC or public event registry is touched.
 """
 from copy import deepcopy
@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from longhao_platform.app import SyntheticAuthenticator
-from longhao_platform.contracts import EventCatalog, PlatformConfig
+from longhao_platform.contracts import EventCatalog
 from longhao_platform.types import PlatformError
 from modules.recovery.privacy import AGGREGATE
 from modules.recovery.privacy_http import PRIVACY_PATH, create_privacy_router
@@ -402,14 +402,13 @@ def test_restricted_investigation_data_never_reaches_service_or_customer(http):
 
 
 def test_unregistered_event_contract_is_rejected_and_rolled_back(catalog):
-    official = EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
-    http = Http(Scenario(official))
+    http = Http(Scenario(EventCatalog([])))
     key = f"http:{uuid4()}"
     body = {"action": "receive"}
     http.reject("owner", body, 500, "EVENT_CONTRACT_NOT_REGISTERED", key=key, version=0)
     assert http.s.record() is None and not http.s.store.outbox() and not http.s.store.audits()
     assert http.get("owner").status_code == 404
-    # Only the isolated store switches to the proposal. No receipt survived the failed transaction.
+    # Restore the generated catalog. No receipt survived the failed transaction.
     http.s.store.catalog = catalog
     retry = http.post("owner", body, key=key, version=0)
     assert retry.status_code == 200 and retry.headers["idempotency-replayed"] == "false"

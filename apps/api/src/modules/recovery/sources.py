@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 from typing import Any, Callable, Protocol, TypeVar
 from uuid import UUID
@@ -19,12 +20,13 @@ from modules.report_signature.domain import ActorContext as SignatureActor, Doma
 from modules.report_signature.service import RecoverySession
 
 from . import privacy_ports as personal, security_incident_ports as incident, vendor_ports as vendor
+from .cases import inventory
 
 # Internal command capability, never a directory or login role.
 ORIGINAL_SIGNER = "signature_recovery_owner"
 READ_ROLES = {
     "signature": frozenset({SIGNING_ROLE, "analyst_reviewer", "compliance_reviewer"}),
-    "delivery": frozenset({"delivery_operator"}),
+    "delivery": frozenset({"delivery_operator", "delivery_supervisor"}),
     "refund": frozenset({"finance_operator", "finance_checker"}),
 }
 WRITE_ROLES = {
@@ -33,6 +35,12 @@ WRITE_ROLES = {
     "refund": ("finance_operator", "finance_checker"),
 }
 HANDOFF_ROLES = {"signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker"}
+# Who may approve a recovery plan or close a case. Always a different person. Pending rights-matrix approval.
+REVIEW_ROLES = {
+    "signature": (SIGNING_ROLE, "compliance_reviewer"),
+    "delivery": ("delivery_supervisor", "delivery_operator"),
+    "refund": ("finance_checker", "finance_operator"),
+}
 MODULES = {"signature": "M07", "delivery": "M09", "refund": "M14"}
 STATE_TABLE = {"delivery": "deliveries", "refund": "refunds"}
 SAFE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}")
@@ -228,6 +236,20 @@ class RecoverySources:
             2 * results + (status == "unknown"),
         )
 
+    def effects(self, principal: Principal, original: Original) -> int:
+        """How many times the original took effect, counted in the owning module's own records."""
+        tenant = str(principal.tenant_id)
+        if original.kind == "delivery":
+            return self._repository("delivery").read(lambda state: sum(
+                row.tenant_id == tenant and row.message_id == original.id and row.outcome == "accepted"
+                for row in state.attempts.values()))
+        if original.kind == "signature":
+            return self._repository("signature").read(lambda state: sum(
+                row.tenant_id == tenant and row.request_id == original.id for row in state.signatures.values()))
+        return self._repository("refund").read(lambda state: sum(
+            row.tenant_id == tenant and row.source_type == "refund" and row.source_id == original.id
+            and row.reverses_id is None for row in state.journals.values()))
+
     def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
         service = self._service(original.kind)
@@ -360,6 +382,21 @@ class GovernanceProjections:
         if value is not None and value.synthetic is True and not self.test_fixture:
             raise PlatformError(403, "INCIDENT_ACCESS_DENIED")
         return value
+
+    def _cases(self, source: object, method: str, tenant_id: UUID) -> tuple[UUID, ...]:
+        rows = _read(tuple, partial(inventory, source, method), tenant_id)
+        if rows is None or not all(type(uid) is UUID for uid in rows):
+            raise PlatformError(503, "GOVERNANCE_SOURCE_INVALID")
+        return rows
+
+    def incidents(self, tenant_id: UUID) -> tuple[UUID, ...]:
+        return self._cases(self.sources.incident_evidence, "incidents", tenant_id)
+
+    def requests(self, tenant_id: UUID) -> tuple[UUID, ...]:
+        return self._cases(self.sources.privacy_originals, "requests", tenant_id)
+
+    def engagements(self, tenant_id: UUID) -> tuple[UUID, ...]:
+        return self._cases(self.sources.vendor_scopes, "engagements", tenant_id)
 
     def evidence(self, tenant_id: UUID, uid: UUID, action: str, version: int) -> incident.Evidence | None:
         return _read(incident.Evidence, self.sources.incident_evidence.evidence, tenant_id, uid, action, version)

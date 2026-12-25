@@ -4,11 +4,12 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 from datetime import datetime, timezone
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from longhao_platform.bus import CommandBus, HandlerSpec
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
+from .cases import inventory, recorded, visible
 from .vendor_ports import (
     ExitReceipt, Terms, VendorAccess, VendorAssessments, VendorReceipts, VendorScope, VendorScopes, digest,
 )
@@ -19,8 +20,10 @@ COMMAND = "m14.vendor_governance"
 EVENT = "operations.vendor_governance_changed"  # Proposal only.
 _FIELDS = {
     "submit": {"action", "scope_digest"}, "approve": {"action", "revision", "digest"},
-    "begin_exit": {"action"}, "check_exit": {"action"},
+    "begin_exit": {"action"}, "check_exit": {"action"}, "escalate": {"action"},
 }
+# Derives one stable incident number from an engagement. It is an identifier, never a grant.
+_INCIDENTS = UUID("5a0f0b0e-6f0b-5a52-9d0e-2f6d3f6f7a21")
 _CONTROLS = ("responsibility", "service_level", "data_use", "exit", "incident")
 _PROOF = {"data": ("returned", "deleted"), "access": ("revoked",)}
 
@@ -50,9 +53,15 @@ def _validate_scope(scope: VendorScope) -> None:
             or not all(isinstance(uid, UUID) for uid in (scope.vendor_id, scope.service_id, scope.contract_version_id))
             or not isinstance(scope.purpose, str) or not scope.purpose.strip()
             or not _inventory(scope.data_classes) or not _inventory(scope.access_scope)
+            or (scope.valid_until is not None
+                and (not isinstance(scope.valid_until, datetime) or scope.valid_until.utcoffset() is None))
             or not isinstance(scope.currency, str) or not re.fullmatch("[A-Z]{3}", scope.currency)
             or not isinstance(scope.cost, str) or not re.fullmatch(r"(0|[1-9][0-9]*)(\.[0-9]+)?", scope.cost)):
         raise PlatformError(409, "VENDOR_SCOPE_INVALID")
+
+
+def _expired(scope: VendorScope) -> bool:
+    return scope.valid_until is not None and scope.valid_until <= utc_now()
 
 
 def _assessment(scope: VendorScope, terms: Terms | None) -> dict | None:
@@ -192,8 +201,7 @@ class VendorGovernance:
     def _engaged(self, scope: VendorScope) -> UUID | None:
         """Another open case for this vendor and service. A command reads this under the store's lock."""
         store = self.bus.store
-        cases = {event.aggregate_id for event in store.outbox(scope.tenant_id) if event.aggregate_type == AGGREGATE}
-        for uid in cases - {scope.engagement_id}:
+        for uid in recorded(store, scope.tenant_id, AGGREGATE) - {scope.engagement_id}:
             state = store.aggregate(scope.tenant_id, AGGREGATE, uid).state
             original = state["revisions"][0]["scope"]
             if state["status"] != "exited" and (original["vendor_id"], original["service_id"]) == (
@@ -218,6 +226,19 @@ class VendorGovernance:
     def _current(self, proposal: dict, scope: VendorScope) -> bool:
         _validate_scope(scope)
         return proposal["scope"] == scope.material() and self._terms(scope) == proposal["assessment"]
+
+    @staticmethod
+    def _escalate(state: dict, scope: VendorScope, actor_id: str, now: str) -> None:
+        """Hand unproven obligations to incident handling. The exit itself stays open."""
+        remaining = [item for item in state["obligations"] if not item["evidence_id"]]
+        if state["status"] != "exiting" or not remaining or any(not item["observations"] for item in remaining):
+            raise PlatformError(409, "VENDOR_EXIT_NOT_CHECKED")
+        if state.get("escalation"):
+            raise PlatformError(409, "VENDOR_ALREADY_ESCALATED")
+        state["escalation"] = {
+            "incident_id": str(uuid5(_INCIDENTS, f"{scope.tenant_id}:{scope.engagement_id}")),
+            "actor_id": actor_id, "at": now, "operation_ids": [item["operation_id"] for item in remaining],
+        }
 
     def _check_exit(self, state: dict, scope: VendorScope, actor: Principal) -> None:
         if state["status"] != "exiting":
@@ -270,7 +291,8 @@ class VendorGovernance:
             state = {"revisions": [], "history": [], "obligations": []}
         else:
             self._identity(scope, state)
-            if state["status"] == "exited" or (state["status"] == "exiting" and action != "check_exit"):
+            if state["status"] == "exited" or (
+                    state["status"] == "exiting" and action not in ("check_exit", "escalate")):
                 raise PlatformError(409, "VENDOR_EXIT_LOCKED")
 
         if action == "submit":
@@ -279,13 +301,17 @@ class VendorGovernance:
                 raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
             if not state["revisions"]:
                 self._require_single_case(actor, scope)
+            if _expired(scope):
+                raise PlatformError(409, "VENDOR_TERM_EXPIRED")
             _submit(state, scope, self._terms(scope), actor_id)
         elif action == "approve":
-            if not self._current(state["revisions"][-1], scope):
+            if not self._current(state["revisions"][-1], scope) or _expired(scope):
                 raise PlatformError(412, "VENDOR_REVIEW_REQUIRED")
             _approve(state, command, actor_id, now)
         elif action == "begin_exit":
             _begin_exit(state, now)
+        elif action == "escalate":
+            self._escalate(state, scope, actor_id, now)
         else:
             self._check_exit(state, scope, actor)
 
@@ -303,33 +329,42 @@ class VendorGovernance:
         return HandlerResult(state, (PendingEvent(EVENT, summary),), summary, changed_fields=(action, "status"))
 
     def _allowed_actions(self, actor: Principal, scope: VendorScope, state: dict | None, status: str) -> list[str]:
-        # Only the next workbench command for this current proposal. Historical
+        # Only the next workbench commands for this current proposal. Historical
         # approvals still contribute obligations when execute starts an exit.
-        action = {"new": "submit", "review_required": "submit", "review": "approve",
-                  "approved": "begin_exit", "exiting": "check_exit"}.get(status)
-        if not action:
-            return []
+        actions = {"new": ("submit",), "review_required": ("submit", "begin_exit"), "review": ("approve",),
+                   "approved": ("begin_exit",), "exiting": ("check_exit", "escalate")}.get(status, ())
+        return [action for action in actions if self._offered(actor, scope, state, status, action)]
+
+    def _offered(self, actor: Principal, scope: VendorScope, state: dict | None, status: str, action: str) -> bool:
         try:
             if action == "submit":
                 # Do not fetch a new assessment on behalf of a read-only actor.
                 self._authorize(actor, scope.engagement_id, action)
                 if not state:
                     self._require_single_case(actor, scope)
+                if _expired(scope):
+                    return False
                 _validate_submission(state["revisions"] if state else [], scope.material(), self._terms(scope))
             elif action == "approve":
                 target = state["revisions"][-1]["target"]
                 _validate_approval(state, str(actor.actor_id), {"action": action, **target})
             elif action == "begin_exit":
-                if not state["revisions"][-1]["approval"]:
-                    return []
+                # A changed scope or an ended term must still be able to exit what was approved before.
+                approved = state["revisions"] if status == "review_required" else state["revisions"][-1:]
+                if not any(proposal["approval"] for proposal in approved):
+                    return False
+            elif action == "escalate":
+                remaining = [item for item in state["obligations"] if not item["evidence_id"]]
+                if state.get("escalation") or not remaining or any(not item["observations"] for item in remaining):
+                    return False
             elif all(item["evidence_id"] for item in state["obligations"]):
-                return []
+                return False
             self._authorize(actor, scope.engagement_id, action)
         except PlatformError as exc:
             if exc.status not in (403, 409, 412):
                 raise
-            return []
-        return [action]
+            return False
+        return True
 
     def _read(self, actor: Principal, uid: UUID, action: str) -> tuple[VendorScope, dict | None, int, str, list[str]]:
         scope = self._scope(actor, uid, action)
@@ -340,7 +375,8 @@ class VendorGovernance:
             self._identity(scope, state)
         if not state:
             _validate_scope(scope)
-        elif status not in ("exiting", "exited") and not self._current(state["revisions"][-1], scope):
+        elif status not in ("exiting", "exited") and (
+                not self._current(state["revisions"][-1], scope) or _expired(scope)):
             status = "review_required"
         # Keep the access port calls inside the source and version checks. GET
         # eligible has its own authority and never probes command grants.
@@ -361,6 +397,9 @@ class VendorGovernance:
         return scope, state, version, status, actions
 
     def view(self, actor: Principal, uid: UUID) -> dict:
+        return self._view(actor, uid)
+
+    def _view(self, actor: Principal, uid: UUID) -> dict:
         scope, state, version, status, actions = self._read(actor, uid, "view")
         proposal = state["revisions"][-1] if status in ("pending", "review", "approved") else None
         obligations = state["obligations"] if state else []
@@ -371,7 +410,28 @@ class VendorGovernance:
             "assessment": proposal["assessment"] if proposal else None,
             "missing": proposal["missing"] if status == "pending" else [],
             "obligations": obligations, "remaining": [item for item in obligations if not item["evidence_id"]],
+            "expired": _expired(scope), "escalation": (state or {}).get("escalation"),
+            # Each submitted version with the assessment it was decided on, including returned ones.
+            "proposals": [{
+                "target": item["target"], "scope_version": item["scope"]["version"],
+                "contract_version_id": item["scope"]["contract_version_id"], "assessment": item["assessment"],
+                "missing": item["missing"], "approval": item["approval"],
+            } for item in (state["revisions"] if state else [])],
         }
+
+    def list(self, actor: Principal) -> dict:
+        def row(uid: UUID) -> dict:
+            view = self._view(actor, uid)
+            scope = view["scope"]
+            return {
+                **{key: scope[key] for key in ("engagement_id", "vendor_id", "service_id", "purpose", "valid_until")},
+                **{key: view[key] for key in ("version", "status", "expired", "allowed_actions")},
+                "remaining": len(view["remaining"]),
+            }
+
+        result = visible(inventory(self.scopes, "engagements", actor.tenant_id), row, "VENDOR_ACCESS_DENIED")
+        result["items"].sort(key=lambda item: (item["status"] == "exited", item["purpose"], item["engagement_id"]))
+        return result
 
     def eligible(self, actor: Principal, uid: UUID, *, revision: int, digest: str) -> bool:
         """Point-in-time test decision for this exact revision, never a reusable permission."""

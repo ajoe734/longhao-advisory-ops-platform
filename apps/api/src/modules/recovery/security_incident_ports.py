@@ -101,6 +101,10 @@ class IncidentAccess(Protocol):
 
 
 class IncidentEvidence(Protocol):
+    def incidents(self, tenant_id: UUID) -> tuple[UUID, ...]:
+        """Every known case number, including cases that have not been assessed."""
+        ...
+
     def impact(self, tenant_id: UUID, incident_id: UUID) -> Impact | None: ...
 
     def evidence(self, tenant_id: UUID, incident_id: UUID, action: str, version: int) -> Evidence | None:
