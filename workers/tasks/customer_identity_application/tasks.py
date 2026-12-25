@@ -134,6 +134,10 @@ class LegendFlowCorrectionWorker:
                 continue
             if job.lease_until is not None and job.lease_until > now:
                 continue
+            # The website cannot place a supplement to a request it may not have received.
+            origin = job.payload.get("supplements_request_id")
+            if origin and state.correction_requests[(job.tenant_id, origin)].status != "sent":
+                continue
             # Historical jobs leased by the generic runner did not count attempts.
             if job.status != "pending":
                 job.attempt_count = max(1, job.attempt_count)
