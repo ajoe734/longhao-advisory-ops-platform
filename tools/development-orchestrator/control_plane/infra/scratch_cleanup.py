@@ -19,6 +19,7 @@ supervisor tick may. It therefore runs as a child process
 """
 from __future__ import annotations
 
+import fcntl
 import fnmatch
 import getpass
 import hashlib
@@ -182,10 +183,26 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
     return True
 
 
+def _sweep_lock_held(report_dir: Path) -> bool:
+    lock_path = report_dir / "sweep.lock"
+    try:
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    except OSError:
+        return False
+    return False
+
+
 def _start_sweep(config: dict[str, Any], settings: dict[str, Any]) -> None:
     state_file = config_path(config, "state_file")
     report_dir = _report_dir(config)
     report_dir.mkdir(parents=True, exist_ok=True)
+    if _sweep_lock_held(report_dir):
+        return
     env = dict(os.environ)
     for key in ("NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID"):
         env.pop(key, None)
@@ -234,17 +251,24 @@ class Sweep:
         documents: Iterable[str] = (),
         apply: bool = False,
         proc: Path = Path("/proc"),
+        log_dir: Path | None = None,
     ) -> None:
         self.settings = settings
         self.root = Path(settings["root"]).resolve()
         self.repo_root = repo_root
         self.apply = apply
         self.proc = proc
+        self.log_dir = log_dir
+        self._logged_count = 0
+        self._mounts: tuple[Path, ...] | None = None
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
-        self._name = re.compile(re.escape(str(self.root)) + r"/([^/\s\"'`:,;)\]}>\\\x00]+)")
+        self._name = re.compile(
+            re.escape(str(self.root))
+            + r"/([^/\s\"'`:,;(\[\{<)\]}>\\\x00\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+)"
+        )
         self._run_name = re.compile(re.escape(str(self.root)) + r"/(pytest-of-[^/\s]+/pytest-\d+)")
-        self.mentioned = {name for text in documents for name in self._name.findall(text)}
+        self.mentioned = {name for text in documents for name in self._extract_names(text)}
         self.active_runs = {
             run_scratch_dir(self.root, run_id).name
             for run_id, worker in (state.get("workers") or {}).items()
@@ -259,12 +283,52 @@ class Sweep:
         self.bytes = 0
         self.truncated = False
 
+    def _extract_names(self, text: str) -> set[str]:
+        found: set[str] = set()
+        for token in self._name.findall(text):
+            found.add(token)
+            trimmed = token.rstrip(".")
+            if trimmed:
+                found.add(trimmed)
+        return found
+
+    @staticmethod
+    def _unescape_mount_path(raw: str) -> str:
+        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), raw)
+
+    def _read_mounts(self) -> tuple[Path, ...]:
+        mountinfo = self.proc / "self" / "mountinfo"
+        try:
+            text = mountinfo.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ()
+        prefix = f"{self.root}/"
+        mounts: list[Path] = []
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            target = self._unescape_mount_path(parts[4])
+            if target.startswith(prefix):
+                mounts.append(Path(target))
+        return tuple(mounts)
+
+    def _is_mountpoint(self, path: Path) -> bool:
+        if self._mounts is None:
+            self._mounts = self._read_mounts()
+        return path in self._mounts
+
+    def _holds_mount(self, path: Path) -> bool:
+        if self._mounts is None:
+            self._mounts = self._read_mounts()
+        return any(mp == path or path in mp.parents for mp in self._mounts)
+
     # -- evidence that something still needs an entry
 
-    def busy(self) -> set[str]:
+    def busy(self, *, refresh: bool = False) -> set[str]:
         """Names under the root that a live process refers to, at most 30s old."""
         taken, names = self._busy
-        if time.monotonic() - taken < 30.0:
+        if not refresh and time.monotonic() - taken < 30.0:
             return names
         names = set()
         own = str(os.getpid())
@@ -292,9 +356,10 @@ class Sweep:
                     # A real path, so unlike free text it may contain spaces.
                     names.add(target[len(str(self.root)) + 1:].split("/", 1)[0])
             for text in texts:
-                names.update(self._name.findall(text))
+                names.update(self._extract_names(text))
                 names.update(self._run_name.findall(text))
         names |= self._registered_worktrees()
+        self._mounts = self._read_mounts()
         self._busy = (time.monotonic(), names)
         return names
 
@@ -306,12 +371,15 @@ class Sweep:
         if result.returncode != 0:
             # Without the list a live worktree looks like litter. Stop.
             raise RuntimeError(f"cannot list worktrees: {result.stderr.strip()[:160]}")
-        return {
-            name
-            for line in result.stdout.splitlines()
-            if line.startswith("worktree ")
-            for name in self._name.findall(line)
-        }
+        prefix = f"{self.root}/"
+        found: set[str] = set()
+        for line in result.stdout.splitlines():
+            if not line.startswith("worktree "):
+                continue
+            wt = line[len("worktree "):]
+            if wt.startswith(prefix):
+                found.add(wt[len(prefix):].split("/", 1)[0])
+        return found
 
     def inspect(self, path: Path, cutoff: float) -> tuple[float, int, list[Path], bool]:
         """(newest change, bytes, git entries, holds a mount), stopping at `cutoff`.
@@ -320,9 +388,12 @@ class Sweep:
         old mtimes of its contents.
         """
         info = path.lstat()
+        parent_dev = path.parent.lstat().st_dev
         newest = max(info.st_mtime, info.st_ctime)
         size = info.st_blocks * 512
         repos: list[Path] = []
+        if info.st_dev != parent_dev or self._holds_mount(path):
+            return newest, size, repos, True
         if not stat.S_ISDIR(info.st_mode):
             return newest, size, repos, False
         pending = [(path, 0)]
@@ -341,7 +412,7 @@ class Sweep:
                     return newest, size, repos, True
                 newest = max(newest, child_info.st_mtime, child_info.st_ctime)
                 size += child_info.st_blocks * 512
-                if child.name == ".git" and depth < 4:
+                if child.name == ".git":
                     repos.append(Path(child.path))
                 if stat.S_ISDIR(child_info.st_mode):
                     pending.append((Path(child.path), depth + 1))
@@ -360,7 +431,7 @@ class Sweep:
                     git_entry.parent / text.partition(":")[2].strip()
                 )
             return any(
-                outside(Path(link.read_text(encoding="utf-8", errors="replace").strip()))
+                outside(link.parent / link.read_text(encoding="utf-8", errors="replace").strip())
                 for link in (git_entry / "worktrees").glob("*/gitdir")
             )
         except OSError:
@@ -372,6 +443,7 @@ class Sweep:
         for args in (
             ["status", "--porcelain"],
             ["log", "--oneline", "-1", "HEAD", "--branches", "--not", "--remotes"],
+            ["stash", "list"],
         ):
             try:
                 result = subprocess.run(
@@ -407,8 +479,10 @@ class Sweep:
                 return self.keep("mentioned")
             if any(self.unsaved_git(repo.parent) for repo in repos):
                 return self.keep("unsaved_git")
-        if name in self.busy():
+        if name in self.busy(refresh=True):
             return self.keep("in_use")
+        if self._holds_mount(path):
+            return self.keep("mount")
         if self.apply:
             self._remove(path)
             if os.path.lexists(path):
@@ -417,6 +491,9 @@ class Sweep:
         self.removed += 1
         self.bytes += size
         self.entries.append({"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)})
+        if self.log_dir is not None:
+            _append_sweep_entries(self.log_dir, [self.entries[-1]], applied=self.apply)
+            self._logged_count = len(self.entries)
 
     @staticmethod
     def _remove(path: Path) -> None:
@@ -430,7 +507,7 @@ class Sweep:
                 return
             try:
                 for target in (os.path.dirname(failed), failed):
-                    if target.startswith(str(path)) and not os.path.islink(target):
+                    if (target == str(path) or target.startswith(f"{path}{os.sep}")) and not os.path.islink(target):
                         os.chmod(target, 0o700)
                 if function in (os.unlink, os.rmdir):
                     function(failed)
@@ -472,6 +549,8 @@ class Sweep:
         if problem:
             raise RuntimeError(problem)
         # Oldest first, so a sweep that runs out of time still makes progress.
+        root_dev = self.root.lstat().st_dev
+        self._mounts = self._read_mounts()
         found: list[tuple[float, Path]] = []
         for child in os.scandir(self.root):
             try:
@@ -489,7 +568,15 @@ class Sweep:
                 break
             name = path.name
             if name == pytest_base:
-                if path.is_dir() and not path.is_symlink():
+                try:
+                    base_info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if (
+                    stat.S_ISDIR(base_info.st_mode)
+                    and base_info.st_dev == root_dev
+                    and not self._is_mountpoint(path)
+                ):
                     self._pytest_runs(path)
                 continue
             if any(fnmatch.fnmatchcase(name, pattern) for pattern in self.settings["exclude"]):
@@ -513,12 +600,19 @@ class Sweep:
         }
 
 
-def write_sweep_log(report_dir: Path, sweep: Sweep, retention_days: float) -> None:
-    """One JSON line per removed entry, so a missing file can be explained later."""
+def _append_sweep_entries(report_dir: Path, entries: Iterable[dict[str, Any]], *, applied: bool) -> None:
     log = report_dir / f"{datetime.now(timezone.utc):%Y%m%d}.jsonl"
     with log.open("a", encoding="utf-8") as handle:
-        for entry in sweep.entries:
-            handle.write(json.dumps({"ts": utc_now(), "applied": sweep.apply, **entry}) + "\n")
+        for entry in entries:
+            handle.write(json.dumps({"ts": utc_now(), "applied": applied, **entry}) + "\n")
+
+
+def write_sweep_log(report_dir: Path, sweep: Sweep, retention_days: float) -> None:
+    """One JSON line per removed entry, so a missing file can be explained later."""
+    pending = sweep.entries[sweep._logged_count:]
+    if pending:
+        _append_sweep_entries(report_dir, pending, applied=sweep.apply)
+        sweep._logged_count = len(sweep.entries)
     cutoff = time.time() - retention_days * 86400.0
     for old in report_dir.glob("[0-9]*.jsonl"):
         if old.stat().st_mtime < cutoff:
