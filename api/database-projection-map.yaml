@@ -182,7 +182,11 @@ resources:
       published_listing_version: 最新仍為 approved 的快照版次；新來源版本待覆核時不覆寫既有已核准版
       source_snapshot_sha256: 收件時的標準化 Pantheon 快照雜湊
       source_refs: 各法人／Pool／Agent／Portfolio／風險／績效的 Pantheon 來源引用
-      reviews: 產品、研究、法遵覆核及退修／暫停的 append-only 證據
+      reviews: 產品、研究、法遵覆核、退修／暫停、恢復與對外同步回執的 append-only 證據；details 為該決定固定的範圍與方案
+      display_rights: 來源附的展示權利證據引用；未提供即不出現，不推定已授權
+      description_revision: 同一來源快照的說明版次；收件原文為 1
+      change_classification: 與所取代核准版的欄位比較；研究主管可提高為重大變更
+      external_sync_status: 目前上架決定的對外目錄回執；與核定狀態分開
     invariant: >-
       未驗證績效或缺少任何必要 Pantheon 來源引用一律quarantined；會員端只投影approved。
       pool.capital_owner必須為pantheon_investment_company且member_assets_included=false，禁止把模型資金映射成會員資金。

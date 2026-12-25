@@ -14,12 +14,18 @@
   "causation_id": null,
   "idempotency_key": "portfolio.catalog_paused:synthetic-1",
   "classification": "research_confidential",
-  "payload_sha256": "38875f4fd52418cbfec077abd248c85f8a34218c05c259eec7798526846de30b",
+  "payload_sha256": "326cd21f6f6030b03e9edd66fea443e0f4941ab9d48085326d51367e2af35b1f",
   "payload": {
     "portfolio_catalog_id": "ac872906-2337-5263-b62d-9c7d7bc17c05",
     "portfolio_ref": "synthetic_portfolio_ref",
     "snapshot_version": 1,
     "listing_state": "pending_research",
-    "reason_code": "synthetic_reason_code"
+    "reason_code": "synthetic_reason_code",
+    "review_id": "e8ceb051-1c37-5908-a343-e4a5eb0277cb",
+    "pause_scope": {
+      "new_subscriptions": "pause",
+      "existing_services": "keep_active"
+    },
+    "affected_service_refs": null
   }
 }

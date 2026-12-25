@@ -1584,6 +1584,480 @@
       "reviews": []
     }
   },
+  "preview_service_impact": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "version": 1,
+      "snapshot_version": 1,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "published_listing_version": null,
+      "status": "known",
+      "reason": null,
+      "pending_decisions": [
+        "change_classification",
+        "change_classification"
+      ],
+      "association_snapshot": null,
+      "active_services": null,
+      "pending_applications": null,
+      "pending_deliveries": null,
+      "non_resumable_services": null,
+      "preview_sha256": null
+    }
+  },
+  "check_resume_readiness": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "paused_source": {
+        "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+        "version": 1,
+        "snapshot_version": 1,
+        "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+        "listing_state": "pending_product",
+        "received_at": "2026-11-22T00:00:00Z",
+        "integrity_codes": []
+      },
+      "action_source": null,
+      "restriction_retained": false,
+      "open_conditions": [],
+      "pending_roles": [],
+      "conditions": [
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        }
+      ],
+      "service_impact": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+        "portfolio_ref": "synthetic_portfolio_ref",
+        "version": 1,
+        "snapshot_version": 1,
+        "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+        "published_listing_version": null,
+        "status": "known",
+        "reason": null,
+        "pending_decisions": [
+          "change_classification",
+          "change_classification"
+        ],
+        "association_snapshot": null,
+        "active_services": null,
+        "pending_applications": null,
+        "pending_deliveries": null,
+        "non_resumable_services": null,
+        "preview_sha256": null
+      },
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "confirm_resume_risk": {
+    "module": "M05",
+    "request": {
+      "expected_portfolio_ref": "synthetic_expected_portfolio_ref",
+      "expected_source_snapshot_sha256": "49b5a583057fb8d1d98bf7763dc84dab6366956bbc05e73cc478ae9875cde2c1",
+      "pause_review_id": "f1687dc7-564d-5f95-8818-ccc867777ff1",
+      "reason_code": "synthetic_reason_code",
+      "evidence_ref": "synthetic_evidence_ref"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": []
+    }
+  },
+  "resume_portfolio_catalog": {
+    "module": "M05",
+    "request": {
+      "expected_portfolio_ref": "synthetic_expected_portfolio_ref",
+      "expected_source_snapshot_sha256": "49b5a583057fb8d1d98bf7763dc84dab6366956bbc05e73cc478ae9875cde2c1",
+      "reason_code": "synthetic_reason_code",
+      "evidence_ref": "synthetic_evidence_ref",
+      "pause_review_id": "f1687dc7-564d-5f95-8818-ccc867777ff1",
+      "resume_scope": {
+        "new_subscriptions": "resume",
+        "existing_services": "resume_verified",
+        "replay_stale_signals": false
+      }
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": [],
+      "resume_summary": {
+        "pause_review_id": "f1687dc7-564d-5f95-8818-ccc867777ff1",
+        "research_review_id": "33b11745-081e-5722-ad2a-fcdaa34db93f",
+        "service_impact_sha256": null,
+        "resume_scope": {
+          "new_subscriptions": "resume",
+          "existing_services": "resume_verified",
+          "replay_stale_signals": false
+        },
+        "resumed_service_refs": [],
+        "non_resumable_services": [],
+        "deferred_application_refs": [],
+        "withheld_delivery_refs": [],
+        "replay_stale_signals": false,
+        "restored_state": "pending_product",
+        "source_recovery_evidence_ref": "synthetic_source_recovery_evidence_ref",
+        "source_freshness_valid_until": "2026-11-22T00:00:00Z",
+        "policy_decision_refs": {
+          "data_freshness": "synthetic_data_freshness",
+          "display_rights": "synthetic_display_rights"
+        },
+        "resume_review_id": "cb1f2259-aac5-52dd-88fd-c415189c35cd"
+      }
+    }
+  },
+  "revise_portfolio_catalog_description": {
+    "module": "M05",
+    "request": {
+      "client_description": {
+        "version": "synthetic_version",
+        "risk_disclosure_version": "synthetic_risk_disclosure_version",
+        "text": "synthetic_text"
+      },
+      "reason_code": "synthetic_reason_code",
+      "evidence_ref": "synthetic_evidence_ref"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": []
+    }
+  },
+  "check_portfolio_catalog_sync": {
+    "module": "M05",
+    "request": {},
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": [],
+      "sync_check": {
+        "result": "accepted",
+        "reason": null
+      }
+    }
+  },
   "list_member_portfolio_catalog": {
     "module": "M05",
     "request": null,

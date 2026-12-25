@@ -7,6 +7,8 @@ import json
 from typing import Any
 from uuid import uuid4
 
+from .revisions import performance_supported
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -28,6 +30,8 @@ def new_id() -> str:
 CATALOG_STATES = frozenset({
     "pending_product", "pending_research", "pending_compliance", "approved",
     "changes_requested", "paused", "quarantined",
+    # A metrics-only receipt of a listed model: kept as evidence, never queued for review.
+    "snapshot_retained",
 })
 PUBLIC_CATALOG_STATES = frozenset({"approved"})
 
@@ -42,9 +46,11 @@ class CatalogReview:
     evidence_ref: str
     decided_at: datetime
     note: str | None = None
+    #: What this decision fixed beyond its reason: effective time, scope, treatment plan or receipt.
+    details: dict[str, Any] | None = None
 
     def to_api(self) -> dict[str, Any]:
-        return {
+        body = {
             "id": self.id,
             "actor_id": self.actor_id,
             "role": self.role,
@@ -54,6 +60,9 @@ class CatalogReview:
             "decided_at": wire_time(self.decided_at),
             "note": self.note,
         }
+        if self.details is not None:
+            body["details"] = self.details
+        return body
 
 
 @dataclass
@@ -75,6 +84,8 @@ class PortfolioCatalogRecord:
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
     reviews: list[CatalogReview] = field(default_factory=list)
+    #: 1 for the received text. Staff corrections of the same source snapshot count up from 2.
+    description_revision: int = 1
 
     def _common(self) -> dict[str, Any]:
         portfolio = self.snapshot["portfolio"]
@@ -110,7 +121,17 @@ class PortfolioCatalogRecord:
             "risk_disclosure_version": self.snapshot["client_description"].get("risk_disclosure_version"),
         }
 
-    def to_staff_api(self, *, allowed_actions: list[str], published_listing_version: int | None) -> dict[str, Any]:
+    def effective_at(self) -> datetime | None:
+        approval = next((row for row in reversed(self.reviews) if row.action == "compliance_approved"), None)
+        if approval is None:
+            return None
+        stated = (approval.details or {}).get("effective_at")
+        return datetime.fromisoformat(stated.replace("Z", "+00:00")) if stated else approval.decided_at
+
+    def to_staff_api(
+        self, *, allowed_actions: list[str], published_listing_version: int | None, facts: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """``facts`` are optional contract fields. A fact nobody recorded is left out, not guessed."""
         body = self._common()
         body.update({
             "allowed_actions": allowed_actions,
@@ -124,6 +145,17 @@ class PortfolioCatalogRecord:
             },
             "reviews": [review.to_api() for review in self.reviews],
         })
+        performance = self.snapshot["performance_snapshot"]
+        effective_at = self.effective_at()
+        recorded = {
+            "performance_fee_basis": performance.get("fee_basis"),
+            "performance_trade_evidence_ref": performance.get("trade_evidence_ref"),
+            "display_rights": self.snapshot.get("display_rights"),
+            "description_revision": self.description_revision if self.description_revision > 1 else None,
+            "effective_at": wire_time(effective_at) if effective_at else None,
+            **(facts or {}),
+        }
+        body.update({name: value for name, value in recorded.items() if value is not None})
         return body
 
     def to_public_api(self) -> dict[str, Any]:
@@ -136,7 +168,13 @@ class PortfolioCatalogRecord:
         for key in ("tenant_id", "version", "created_at", "updated_at", "listing_state", "integrity_codes"):
             body.pop(key, None)
         body["listing_version"] = self.snapshot_version
+        body["description_revision"] = self.description_revision
+        body["effective_at"] = wire_time(self.effective_at() or self.updated_at)
         body["client_description"] = self.snapshot["client_description"]["text"]
+        if not performance_supported(self.snapshot):
+            # Without a fee basis and trade evidence the figure must not read as a real result.
+            body["performance_verified"] = False
+            body["performance_return_bps"] = None
         return body
 
 

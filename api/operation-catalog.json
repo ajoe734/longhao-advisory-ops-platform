@@ -993,6 +993,112 @@
   {
     "module": "M05",
     "method": "get",
+    "path": "/catalog/portfolios/{portfolio_id}/service-impact",
+    "operation_id": "preview_service_impact",
+    "request": null,
+    "response": "PortfolioServiceImpact",
+    "summary": "核定或限制前查詢受影響的有效服務、待簽申辦、待交付與已終止服務",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/catalog/portfolios/{portfolio_id}/resume-readiness",
+    "operation_id": "check_resume_readiness",
+    "request": null,
+    "response": "PortfolioResumeReadiness",
+    "summary": "列出暫停模型尚未滿足的恢復條件",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/resume-risk-confirmations",
+    "operation_id": "confirm_resume_risk",
+    "request": "PortfolioResumeRiskConfirmation",
+    "response": "PortfolioCatalogRecord",
+    "summary": "研究主管記錄暫停後的風險確認，模型仍維持暫停",
+    "roles": [
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/resumes",
+    "operation_id": "resume_portfolio_catalog",
+    "request": "PortfolioResumeRequest",
+    "response": "PortfolioResumeReceipt",
+    "summary": "條件齊備時依範圍恢復暫停模型，不補發過時訊號",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/description-revisions",
+    "operation_id": "revise_portfolio_catalog_description",
+    "request": "PortfolioDescriptionRevisionRequest",
+    "response": "PortfolioCatalogRecord",
+    "summary": "以同一來源快照另存對客說明新版，原版與退修理由保留",
+    "roles": [
+      "product_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/sync-checks",
+    "operation_id": "check_portfolio_catalog_sync",
+    "request": "PortfolioSyncCheckRequest",
+    "response": "PortfolioSyncCheckResult",
+    "summary": "以原上架決定查詢對外目錄同步結果，不重送核定",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
     "path": "/member/catalog/portfolios",
     "operation_id": "list_member_portfolio_catalog",
     "request": null,

@@ -1963,7 +1963,9 @@
         "ingest_portfolio_catalog_snapshot",
         "list_portfolio_catalog",
         "get_portfolio_catalog",
-        "get_portfolio_catalog_history"
+        "get_portfolio_catalog_history",
+        "check_portfolio_catalog_sync",
+        "revise_portfolio_catalog_description"
       ],
       "tables": [
         "core.inbox",
@@ -1992,7 +1994,8 @@
       "expected": "角色不得跳步或越權；每個決定有 CAS、idempotency、evidence 與 audit/outbox；會員只見已核准的對客欄位，待覆核新版本不覆寫既有已上架版本",
       "operation_ids": [
         "review_portfolio_catalog",
-        "list_member_portfolio_catalog"
+        "list_member_portfolio_catalog",
+        "preview_service_impact"
       ],
       "tables": [
         "core.outbox",
@@ -2021,7 +2024,10 @@
       "operation_ids": [
         "ingest_portfolio_catalog_snapshot",
         "review_portfolio_catalog",
-        "list_member_portfolio_catalog"
+        "list_member_portfolio_catalog",
+        "check_resume_readiness",
+        "confirm_resume_risk",
+        "resume_portfolio_catalog"
       ],
       "tables": [
         "core.outbox",

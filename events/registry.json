@@ -350,22 +350,6 @@
     "dedup_key": "consumer:tenant_id:event_id"
   },
   {
-    "event_type": "portfolio.catalog_approved",
-    "schema_version": "1.0.0",
-    "producer": "M05",
-    "consumers": [
-      "M05"
-    ],
-    "aggregate_type": "portfolio_catalog",
-    "classification": "research_confidential",
-    "purpose": "型錄上架狀態的可稽核轉換；客戶讀取只接受 approved。",
-    "schema": "schemas/portfolio.catalog_approved.v1.schema.json",
-    "example": "examples/portfolio.catalog_approved.v1.json",
-    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
-    "delivery_semantics": "at_least_once",
-    "dedup_key": "consumer:tenant_id:event_id"
-  },
-  {
     "event_type": "portfolio.catalog_changes_requested",
     "schema_version": "1.0.0",
     "producer": "M05",
@@ -382,6 +366,22 @@
     "dedup_key": "consumer:tenant_id:event_id"
   },
   {
+    "event_type": "portfolio.catalog_approved",
+    "schema_version": "1.0.0",
+    "producer": "M05",
+    "consumers": [
+      "M05"
+    ],
+    "aggregate_type": "portfolio_catalog",
+    "classification": "research_confidential",
+    "purpose": "型錄版本核定與生效時間；不代表對外目錄已同步，也不取代每次建議的分析師確認。",
+    "schema": "schemas/portfolio.catalog_approved.v1.schema.json",
+    "example": "examples/portfolio.catalog_approved.v1.json",
+    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
+    "delivery_semantics": "at_least_once",
+    "dedup_key": "consumer:tenant_id:event_id"
+  },
+  {
     "event_type": "portfolio.catalog_paused",
     "schema_version": "1.0.0",
     "producer": "M05",
@@ -390,9 +390,73 @@
     ],
     "aggregate_type": "portfolio_catalog",
     "classification": "research_confidential",
-    "purpose": "型錄上架狀態的可稽核轉換；客戶讀取只接受 approved。",
+    "purpose": "模型限制生效，新訂閱與既有服務分開；受影響服務為 null 表示當下未查證。",
     "schema": "schemas/portfolio.catalog_paused.v1.schema.json",
     "example": "examples/portfolio.catalog_paused.v1.json",
+    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
+    "delivery_semantics": "at_least_once",
+    "dedup_key": "consumer:tenant_id:event_id"
+  },
+  {
+    "event_type": "portfolio.catalog_resumed",
+    "schema_version": "1.0.0",
+    "producer": "M05",
+    "consumers": [
+      "M05"
+    ],
+    "aggregate_type": "portfolio_catalog",
+    "classification": "research_confidential",
+    "purpose": "暫停解除的範圍與排除名單；不補發過時訊號，不重啟已終止服務。",
+    "schema": "schemas/portfolio.catalog_resumed.v1.schema.json",
+    "example": "examples/portfolio.catalog_resumed.v1.json",
+    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
+    "delivery_semantics": "at_least_once",
+    "dedup_key": "consumer:tenant_id:event_id"
+  },
+  {
+    "event_type": "portfolio.catalog_description_revised",
+    "schema_version": "1.0.0",
+    "producer": "M05",
+    "consumers": [
+      "M05"
+    ],
+    "aggregate_type": "portfolio_catalog",
+    "classification": "research_confidential",
+    "purpose": "同一來源快照另存說明新版並重新送審；原版保留。",
+    "schema": "schemas/portfolio.catalog_description_revised.v1.schema.json",
+    "example": "examples/portfolio.catalog_description_revised.v1.json",
+    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
+    "delivery_semantics": "at_least_once",
+    "dedup_key": "consumer:tenant_id:event_id"
+  },
+  {
+    "event_type": "portfolio.catalog_reassessment_required",
+    "schema_version": "1.0.0",
+    "producer": "M05",
+    "consumers": [
+      "M03"
+    ],
+    "aggregate_type": "portfolio_catalog",
+    "classification": "research_confidential",
+    "purpose": "重大變更核定後交 UC-03 的受影響服務引用；只含已查證對象，純說明修正不發出。",
+    "schema": "schemas/portfolio.catalog_reassessment_required.v1.schema.json",
+    "example": "examples/portfolio.catalog_reassessment_required.v1.json",
+    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
+    "delivery_semantics": "at_least_once",
+    "dedup_key": "consumer:tenant_id:event_id"
+  },
+  {
+    "event_type": "portfolio.catalog_sync_recorded",
+    "schema_version": "1.0.0",
+    "producer": "M05",
+    "consumers": [
+      "M05"
+    ],
+    "aggregate_type": "portfolio_catalog",
+    "classification": "research_confidential",
+    "purpose": "對外目錄對同一筆上架決定的回執。",
+    "schema": "schemas/portfolio.catalog_sync_recorded.v1.schema.json",
+    "example": "examples/portfolio.catalog_sync_recorded.v1.json",
     "ordering_key": "tenant_id:aggregate_type:aggregate_id",
     "delivery_semantics": "at_least_once",
     "dedup_key": "consumer:tenant_id:event_id"

@@ -109,6 +109,51 @@
         "reason_code": {
           "type": "string",
           "maxLength": 80
+        },
+        "review_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "pause_scope": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "new_subscriptions": {
+              "type": "string",
+              "enum": [
+                "pause",
+                "stop"
+              ]
+            },
+            "existing_services": {
+              "type": "string",
+              "enum": [
+                "keep_active",
+                "manual_review",
+                "stop_new_advice"
+              ]
+            }
+          },
+          "required": [
+            "new_subscriptions",
+            "existing_services"
+          ]
+        },
+        "affected_service_refs": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "minItems": 0,
+              "maxItems": 500
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -139,5 +184,5 @@
     "payload_sha256",
     "payload"
   ],
-  "description": "型錄上架狀態的可稽核轉換；客戶讀取只接受 approved。"
+  "description": "模型限制生效，新訂閱與既有服務分開；受影響服務為 null 表示當下未查證。"
 }

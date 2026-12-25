@@ -16,6 +16,11 @@ _Query = dict[str, str] | list[tuple[str, str]]
 _PREVIEW = "preview_service_impact"
 _READINESS = "check_resume_readiness"
 _RESUME = "resume_portfolio_catalog"
+_CONFIRM_RISK = "confirm_resume_risk"
+_REVISE = "revise_portfolio_catalog_description"
+_SYNC = "check_portfolio_catalog_sync"
+# Newer commands read their own bytes, so a broken body is refused instead of read as empty.
+_STRICT_BODY = frozenset({_RESUME, _CONFIRM_RISK, _REVISE, _SYNC})
 _KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{8,128}")
 
 
@@ -65,14 +70,14 @@ class CatalogController:
             values.setdefault(name.lower(), []).append(value)
         correlation_id = values.get("x-correlation-id", [""])[0] or new_id()
         response_headers = {"X-Correlation-Id": correlation_id}
-        if operation_id in {_PREVIEW, _READINESS, _RESUME}:
+        if operation_id in {_PREVIEW, _READINESS} | _STRICT_BODY:
             response_headers["Cache-Control"] = "no-store"
         started = perf_counter()
         try:
             response = self._dispatch(operation_id, context, body, path, values, correlation_id, query or {})
             if response.etag:
                 response_headers["ETag"] = response.etag
-            if operation_id in {"ingest_portfolio_catalog_snapshot", "review_portfolio_catalog", _RESUME}:
+            if operation_id in {"ingest_portfolio_catalog_snapshot", "review_portfolio_catalog"} | _STRICT_BODY:
                 response_headers["Idempotency-Replayed"] = str(response.idempotency_replayed).lower()
             return ApiResponse(response.status, response.data, response_headers)
         except DomainError as exc:
@@ -116,14 +121,24 @@ class CatalogController:
                 expected_portfolio_ref=params["expected_portfolio_ref"],
                 expected_source_snapshot_sha256=params["expected_source_snapshot_sha256"],
             )
-        if operation_id == _RESUME:
+        if operation_id in _STRICT_BODY:
             command = _json_object(body) if isinstance(body, bytes) else dict(body)
-            model, source_sha256 = self._source_binding(command)
-            del command["expected_portfolio_ref"], command["expected_source_snapshot_sha256"]
-            return self.service.resume(
-                context, path["portfolio_id"], command, expected_version=self._if_match(headers.get("if-match", [])),
-                expected_portfolio_ref=model, expected_source_snapshot_sha256=source_sha256,
+            binding: dict[str, str] = {}
+            if operation_id in {_RESUME, _CONFIRM_RISK}:
+                model, source_sha256 = self._source_binding(command)
+                del command["expected_portfolio_ref"], command["expected_source_snapshot_sha256"]
+                binding = {"expected_portfolio_ref": model, "expected_source_snapshot_sha256": source_sha256}
+            elif operation_id == _SYNC and command:
+                raise ValidationError("a sync check takes no fields", field_name="body")
+            method = {
+                _RESUME: self.service.resume, _CONFIRM_RISK: self.service.confirm_resume_risk,
+                _REVISE: self.service.revise_description, _SYNC: self.service.check_external_sync,
+            }[operation_id]
+            return method(
+                context, path["portfolio_id"], *([] if operation_id == _SYNC else [command]),
+                expected_version=self._if_match(headers.get("if-match", [])),
                 idempotency_key=self._single_key(headers.get("idempotency-key", [])), correlation_id=correlation_id,
+                **binding,
             )
         if operation_id == "review_portfolio_catalog":
             return self.service.review(
@@ -184,7 +199,10 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/catalog/portfolios/{portfolio_id}/history", "get_portfolio_catalog_history"),
     ("GET", "/catalog/portfolios/{portfolio_id}/service-impact", _PREVIEW),
     ("GET", "/catalog/portfolios/{portfolio_id}/resume-readiness", _READINESS),
+    ("POST", "/catalog/portfolios/{portfolio_id}/resume-risk-confirmations", _CONFIRM_RISK),
     ("POST", "/catalog/portfolios/{portfolio_id}/resumes", _RESUME),
+    ("POST", "/catalog/portfolios/{portfolio_id}/description-revisions", _REVISE),
+    ("POST", "/catalog/portfolios/{portfolio_id}/sync-checks", _SYNC),
     ("POST", "/catalog/portfolios/{portfolio_id}/reviews", "review_portfolio_catalog"),
     ("GET", "/catalog/portfolios/{portfolio_id}", "get_portfolio_catalog"),
     ("GET", "/member/catalog/portfolios", "list_member_portfolio_catalog"),
@@ -207,7 +225,7 @@ def create_fastapi_router(service: PortfolioCatalogService, context_resolver: Ca
             if inspect.isawaitable(context):
                 context = await context
             request_body: dict[str, Any] | bytes = {}
-            if operation_id == _RESUME:
+            if operation_id in _STRICT_BODY:
                 request_body = await request.body()
             elif method not in {"GET", "HEAD"}:
                 try:
