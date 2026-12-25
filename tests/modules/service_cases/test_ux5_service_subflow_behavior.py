@@ -5,8 +5,8 @@ Cases already asserted elsewhere are cited in ux5-service-subflow-behavior.md, w
 reproduces each product gap. Where a case meets a gap, only what holds before and after the
 fix is asserted here.
 
-Annual scheduling and cost evidence have no HTTP route, so those steps go through
-M13Controller, the module's own dispatch. External providers are the registered fakes.
+Annual scheduling and cost evidence go through M13Controller, the module's own dispatch. Their
+published routes are asserted in qa/test_ux_v5_service.py. External providers are the registered fakes.
 """
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -190,8 +190,7 @@ def sales_effects(s):
 
 
 def cost_reader(s):
-    # No identity mapping grants this scope yet (gap G1), so the domain context carries it.
-    return replace(staff_context(s.client.app.state.runtime, SUPERVISOR), scopes=frozenset({"service_cost:read"}))
+    return staff_context(s.client.app.state.runtime, SUPERVISOR)
 
 
 def costs(s, case_id, **query):
@@ -729,12 +728,13 @@ def test_d_e03_termination_takes_effect_while_the_refund_is_still_unknown(scenar
 # ---- UC-14-E -----------------------------------------------------------------
 
 
-def activity_costs(s, *rows, version=1, amount="1000", complete=True):
+def activity_costs(s, *rows, version=1, amount="1000", complete=True, budget=None, estimate=None):
     """Finance's single answer for one member activity and everyone who worked on it."""
     refs = {row["id"]: m13(s).fulfillments[s.world.tenant_id, row["id"]].cost_ref() for row in rows}
     weights = tuple(AllocationWeight(ref.fulfillment_id, ref.version, 1) for ref in refs.values())
     pool = ActivityCost("synthetic-briefing", "synthetic-venue-and-speaker", version, "synthetic-policy-v1",
-                        None if amount is None else Decimal(amount), weights, False, amount is not None)
+                        None if amount is None else Decimal(amount), weights, False, amount is not None,
+                        **{name: Decimal(value) for name, value in (("budget", budget), ("estimate", estimate)) if value})
     for row in rows:
         ref = refs[row["id"]]
         rate = LaborRate("synthetic-rate", 1, ref.actor_id, s.now - timedelta(days=1), s.now + timedelta(days=1), Decimal("2"), True)

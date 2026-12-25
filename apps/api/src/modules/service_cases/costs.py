@@ -58,6 +58,10 @@ def _canonical_amount(value: Decimal | None) -> Decimal | None:
     return None if value is None else Decimal(_money(_units(value)))
 
 
+def _amount(value: Decimal | None) -> str | None:
+    return None if value is None else _money(_units(value))
+
+
 def _split(units: int, weights: dict[str, int]) -> dict[str, int]:
     denominator = sum(weights.values())
     parts = {key: divmod(units * value, denominator) for key, value in weights.items()}
@@ -99,7 +103,8 @@ def _read(port: FinanceCostPort | None, tenant: str, work: tuple[FulfillmentReco
         for entry in pool.weights:
             if not _positive(entry.version) or type(entry.weight) is not int or entry.weight < 0:
                 raise _conflict()
-        pools.append(replace(pool, amount=_canonical_amount(pool.amount),
+        pools.append(replace(pool, amount=_canonical_amount(pool.amount), budget=_canonical_amount(pool.budget),
+                             estimate=_canonical_amount(pool.estimate),
                              weights=_unique(pool.weights, lambda entry: entry.fulfillment_id)))
     activities = _unique(pools, lambda pool: pool.activity_id)
     _unique(activities, lambda pool: pool.source_id)
@@ -166,6 +171,8 @@ def _calculate(case: ServiceCase, work: tuple[FulfillmentRecord, ...], facts: Fi
 
     shared_labor = set()
     expenses = 0
+    planned = {"budget": 0, "estimate": 0}  # None as soon as one activity has no such figure.
+    expected_labor = dict(labor)
     for pool in facts.activities if facts else ():
         weights = _basis(pool, case.tenant_id, lookup)
         selected = items.keys() & weights.keys()
@@ -174,8 +181,8 @@ def _calculate(case: ServiceCase, work: tuple[FulfillmentRecord, ...], facts: Fi
         denominator = sum(weights.values())
         if not denominator:
             gaps.add("zero_denominator")
-        allocatable = (denominator > 0 and pool.approved is True
-                       and isinstance(pool.policy_version, str) and bool(pool.policy_version.strip()))
+        divisible = denominator > 0 and isinstance(pool.policy_version, str) and bool(pool.policy_version.strip())
+        allocatable = divisible and pool.approved is True
         if not allocatable or pool.amount is None:
             gaps.add("incomplete_allocation")
         amount = _units(pool.amount) if pool.amount is not None and pool.approved is True else None
@@ -187,14 +194,22 @@ def _calculate(case: ServiceCase, work: tuple[FulfillmentRecord, ...], facts: Fi
             # Every beneficiary references the same performer, time and duration.
             full = labor[next(iter(selected))] if selected else None
             split = _split(full, weights) if allocatable and full is not None else {}
+            expected = _split(full, weights) if divisible and full is not None else {}
             for key in selected:
                 labor[key] = split.get(key)
+                expected_labor[key] = expected.get(key)
+        for name, figure in (("budget", pool.budget), ("estimate", pool.estimate)):
+            if figure is None or not divisible:
+                planned[name] = None
+            elif planned[name] is not None:
+                part = _split(_units(figure), weights)
+                planned[name] += sum(part[key] for key in selected)
         for key in selected:
             expenses += shares.get(key, 0)
             items[key]["allocations"].append({
                 "activity_id": pool.activity_id, "source_id": pool.source_id, "version": pool.version,
                 "policy_version": pool.policy_version, "share_labor": pool.share_labor,
-                "amount": _money(amount), "weight": weights[key], "denominator": denominator,
+                "amount": _money(amount), "budget": _amount(pool.budget), "estimate": _amount(pool.estimate), "weight": weights[key], "denominator": denominator,
                 "share": _money(shares.get(key)), "basis_sha256": canonical_hash(weights),
             })
 
@@ -204,13 +219,25 @@ def _calculate(case: ServiceCase, work: tuple[FulfillmentRecord, ...], facts: Fi
         if len(sources) > 1:
             gaps.add("ambiguous_work_time")
             for key in sources:
-                labor[key] = None
+                labor[key] = expected_labor[key] = None
     for key, item in items.items():
         item["labor"] = _money(labor[key])
+    # Only the unsettled expense may be estimated. Missing work, rates or a doubtful hour stay unknown.
+    if not facts or not facts.activities:
+        planned = {"budget": None, "estimate": None}
+    if planned["estimate"] is not None and None not in expected_labor.values():
+        planned["estimate"] += sum(expected_labor.values())
+    else:
+        planned["estimate"] = None
+    status = "actual"
+    if gaps:
+        unsettled = gaps <= {"incomplete_finance_evidence", "incomplete_allocation"}
+        status = "estimated" if unsettled and planned["estimate"] is not None else "unknown"
     return {
         "case_id": case.id, "customer_id": case.customer_id, "method": METHOD,
         "finance_version": facts.version if facts else None, "currency": facts.currency if facts else None,
-        "status": "unknown" if gaps else "actual", "gaps": sorted(gaps),
+        "status": status, "gaps": sorted(gaps),
+        "budget": _money(planned["budget"]), "estimate": _money(planned["estimate"]),
         "items": list(items.values()), "total": None if gaps else _money(sum(labor.values()) + expenses),
     }
 
@@ -277,6 +304,10 @@ class CostEvidence:
     def query(self, case: ServiceCase, rows: list[FulfillmentRecord], port: FinanceCostPort | None,
               revision: str | None) -> dict:
         work = _unique(rows, lambda row: row.id)
+        if revision is None:
+            # A corrected entry is replaced, not added. Earlier revisions still read the original.
+            corrected = {row.corrects_id for row in work}
+            work = tuple(row for row in work if row.id not in corrected)
         if revision is not None:
             if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision):
                 raise NotFoundError("cost revision was not found")
@@ -289,8 +320,8 @@ class CostEvidence:
                 raise _conflict()
         for row in work:
             if (row.tenant_id != case.tenant_id or row.case_id != case.id or row.contract_id != case.contract_id
-                    or not case.customer_id or not row.contract_service_id or not row.entitlement_id
-                    or (case.contract_service_id and row.contract_service_id != case.contract_service_id)
+                    or not case.customer_id or (row.contract_service_id is None) != (row.entitlement_id is None)
+                    or (row.contract_service_id and case.contract_service_id and row.contract_service_id != case.contract_service_id)
                     or not _positive(row.version) or not _positive(row.minutes_spent) or row.minutes_spent > 1440):
                 raise _conflict()
         if revision is None:

@@ -38,6 +38,9 @@ class ActivityCost:
     weights: tuple[AllocationWeight, ...]
     share_labor: bool
     approved: bool
+    # Kept beside the settled amount so the difference stays visible.
+    budget: Decimal | None = None
+    estimate: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,77 @@ class FinanceCostPort(Protocol):
     is_fake: bool
 
     def lookup(self, tenant_id: str, targets: tuple[FulfillmentRef, ...]) -> FinanceCosts | None: ...
+
+
+@dataclass(frozen=True)
+class WorkSession:
+    """One measured call or meeting. Time spent with a page open is never a source."""
+    source_id: str
+    actor_id: str
+    occurred_at: datetime
+    minutes: int
+
+
+class WorkTimePort(Protocol):
+    is_fake: bool
+
+    def sessions(self, tenant_id: str, case_id: str) -> tuple[WorkSession, ...]: ...
+
+
+class FakeWorkTimes:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._sessions: dict[tuple[str, str], dict[str, WorkSession]] = {}
+
+    def register(self, tenant_id: str, case_id: str, session: WorkSession) -> None:
+        self._sessions.setdefault((tenant_id, case_id), {})[session.source_id] = session
+
+    def sessions(self, tenant_id: str, case_id: str) -> tuple[WorkSession, ...]:
+        return tuple(self._sessions.get((tenant_id, case_id), {}).values())
+
+
+@dataclass(frozen=True)
+class PublicationFact:
+    id: str
+    report_version_id: str
+    state: str
+    valid_until: datetime
+    published_at: datetime | None = None
+    title: str | None = None
+    withdrawal_reason: str | None = None
+    replacement_publication_id: str | None = None
+    review_case_id: str | None = None
+
+
+@dataclass(frozen=True)
+class OwnedFact:
+    """The owning module's current word on a contract, payment, refund or delivery."""
+    id: str
+    customer_id: str
+    state: str
+    ended_at: datetime | None = None
+
+
+class CaseSourcePort(Protocol):
+    """Reads the original records a case refers to. It never changes them.
+
+    An unreachable owner raises OSError, so the case shows it as unavailable instead of absent.
+    """
+
+    is_fake: bool
+
+    def publication(self, tenant_id: str, publication_id: str, at: datetime) -> PublicationFact | None: ...
+
+    def contract(self, tenant_id: str, contract_id: str) -> OwnedFact | None: ...
+
+    def payment(self, tenant_id: str, payment_id: str) -> OwnedFact | None: ...
+
+    def case_refund(self, tenant_id: str, case_id: str) -> OwnedFact | None: ...
+
+    def delivery(
+        self, tenant_id: str, customer_id: str, *, delivery_id: str | None = None, publication_id: str | None = None,
+    ) -> OwnedFact | None: ...
 
 
 class ObjectAssetPort(Protocol):

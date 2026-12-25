@@ -66,13 +66,27 @@ async function screenshot(page, check, state, target) {
 const queue = base + "?limit=25&queue=support";
 const version = row => "案件版本 v" + row.version;
 const contract = row => row.linked_contract_id ?? "（未揭露或未連結）";
+// The seed asks M14 for one refund, for the member's own case. It waits for the finance checker, so
+// only that case waits for it. The other case shares the customer and contract but has no refund.
+const CASES = {
+  "合成客服受理": { block: "notice_required", words: "合成客服來源摘要", refund: null },
+  "帳單與服務期間": { block: "refund_outcome_pending", words: "請問年費的服務期間從哪一天開始計算？", refund: "approval_pending" },
+};
 
 export function assertService(row, work, history) {
+  const expected = CASES[row.subject];
   for (const step of [work, history]) {
     const { detail, interactions, responses } = step.http;
-    assert.deepEqual(detail.body, row, "queue and detail disagree");
+    const { context, ...listed } = detail.body;
+    assert.deepEqual(listed, row, "queue and detail disagree");
+    assert.ok(!("context" in row));
+    assert.equal(context.description, expected.words);
+    assert.equal(context.refund?.state ?? null, expected.refund);
+    assert.equal(context.contract?.id ?? null, row.linked_contract_id);
+    // Neither case cites research or has a saved next step.
+    assert.deepEqual([context.research, context.progress], [null, null]);
     assert.equal(detail.etag, `"${row.version}"`);
-    assert.equal(detail.block, "notice_required");
+    assert.equal(detail.block, expected.block);
     assert.equal(step.version, version(row));
     assert.ok(step.entry.endsWith("#/support/" + row.id));
     for (const item of interactions.body.items) assert.equal(item.case_id, row.id);
@@ -80,6 +94,7 @@ export function assertService(row, work, history) {
       if (item.record_type !== "approval") assert.equal(item[item.record_type].case_id, row.id);
     }
   }
+  assert.deepEqual(work.http.detail.body, history.http.detail.body);
   for (const key of ["interactions", "responses"]) {
     assert.deepEqual(work.http[key].body.items, history.http[key].body.items);
   }
@@ -183,6 +198,7 @@ async function service(page, trace, check, actors) {
     const label = screen.getByText(version(row), { exact: true });
     await label.waitFor();
     work.version = await label.innerText();
+    assert.equal(await screen.locator("blockquote").innerText(), CASES[row.subject].words);
     const detail = await visit(phase, row, "history", history);
     const panel = screen.locator("main.m13-stack").filter({ has: page.locator("#timeline") });
     await panel.waitFor();

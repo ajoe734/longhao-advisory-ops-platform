@@ -35,6 +35,12 @@ def require_uuid(value: str, field_name: str) -> str:
         raise ValidationError(f"{field_name} must be a UUID", field_name=field_name) from exc
 
 
+def require_text(value: object, field_name: str, limit: int) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise ValidationError(f"{field_name} must contain 1 to {limit} characters", field_name=field_name)
+    return value.strip()
+
+
 @dataclass(frozen=True)
 class ActorContext:
     tenant_id: str
@@ -132,6 +138,30 @@ _DISPATCH_RANK = {"queued": 0, "accepted": 1, "sent": 2, "delivered": 3}
 
 
 @dataclass
+class ResearchRequest:
+    """New advice asked for in this case. Only research published afterwards can answer it."""
+    question: str
+    scope: str
+    requested_by: str
+    requested_at: datetime
+    previous_publication_id: str | None = None
+    publication_id: str | None = None
+    answered_at: datetime | None = None
+
+    @property
+    def state(self) -> str:
+        return "answered" if self.publication_id else "pending"
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "question": self.question, "scope": self.scope, "state": self.state, "requested_by": self.requested_by,
+            "requested_at": wire_time(self.requested_at), "previous_publication_id": self.previous_publication_id,
+            "publication_id": self.publication_id,
+            "answered_at": wire_time(self.answered_at) if self.answered_at else None,
+        }
+
+
+@dataclass
 class ServiceCase:
     id: str
     tenant_id: str
@@ -171,6 +201,15 @@ class ServiceCase:
     round_id: str | None = None
     prior_assignees: set[str] = field(default_factory=set)
     annual_review: AnnualReview | None = None
+    # The version the customer received stays in publication_id. This only points to what replaced it.
+    replacement_publication_id: str | None = None
+    delivery_id: str | None = None
+    delivery_state: str | None = None
+    delivery_affected_at: datetime | None = None
+    delivery_recovered_at: datetime | None = None
+    joined_to_case_id: str | None = None
+    activity_id: str | None = None
+    research_request: ResearchRequest | None = None
 
     @property
     def work_queue(self) -> str:
@@ -281,6 +320,7 @@ class ResponseDraft:
     content_sha256: str | None = None
     contains_new_investment_judgment: bool = False
     supersedes_id: str | None = None
+    publication_id: str | None = None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
@@ -297,6 +337,7 @@ class ResponseDraft:
             "model_version": self.model_version,
             "prompt_version": self.prompt_version,
             "contains_new_investment_judgment": self.contains_new_investment_judgment,
+            "publication_id": self.publication_id,
             "send_authorized": False,
         }
 
@@ -475,6 +516,14 @@ class CaseResolution:
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
 
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "resolution_code": self.resolution_code, "resolution_summary": self.resolution_summary,
+            "resolved_by": self.resolved_by, "resolved_at": wire_time(self.resolved_at),
+            "customer_notice_evidence_id": self.customer_notice_evidence_id, "linked_refund_id": self.linked_refund_id,
+            "follow_up_due_at": wire_time(self.follow_up_due_at) if self.follow_up_due_at else None,
+        }
+
 
 @dataclass
 class SlaEvent:
@@ -489,9 +538,23 @@ class SlaEvent:
     round_id: str | None = None
     note: str | None = None
     evidence_asset_ids: list[str] = field(default_factory=list)
+    next_step: str | None = None
+    next_step_due_at: datetime | None = None
+    restricted: bool = False
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+
+    def to_api(self) -> dict[str, Any]:
+        """A restricted hand-over shows that it happened and to whom, never why."""
+        hidden = self.restricted
+        return {
+            "action": self.action, "occurred_at": wire_time(self.occurred_at), "actor_id": self.actor_id,
+            "target_queue": self.target_queue, "restricted": hidden,
+            "reason_code": None if hidden else self.reason_code, "note": None if hidden else self.note,
+            "next_step": None if hidden else self.next_step,
+            "next_step_due_at": wire_time(self.next_step_due_at) if self.next_step_due_at and not hidden else None,
+        }
 
 
 @dataclass

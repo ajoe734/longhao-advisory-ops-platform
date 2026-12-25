@@ -508,3 +508,81 @@ def test_audit_outcome_reflects_accepted_results_not_the_literal_succeeded_strin
         (TENANT, "m13.receive_service_response_receipt", quarantined["receipt_id"]),
     ))
     assert denied["outcome"] == "denied"
+
+
+def test_new_process_recovers_one_problem_its_corrected_time_and_the_activity_list(pg):
+    """UC-14 continuity records written by real commands, read by a repository that shares nothing."""
+    from decimal import Decimal
+
+    from modules.service_cases.activities import ActivityParticipant, AttendanceRevision, ServiceActivity
+    from modules.service_cases.domain import ResearchRequest
+    from modules.service_cases.repository import Scope
+
+    service, agent, supervisor = _build_service(pg.dsn), _agent(), _supervisor()
+
+    def act(command, *args, version, who=agent, **body):
+        return command(who, *args, body, expected_version=version, idempotency_key=f"pg-{uuid4()}").data
+
+    first = create_case(service, agent, "pg-continuity-001", customer_id=CUSTOMER_ID, category="billing").data
+    second = create_case(service, agent, "pg-continuity-002", customer_id=CUSTOMER_ID, category="billing").data
+    case_id = first["id"]
+    saved = act(service.save_case_progress, case_id, version=1, note="已核對原帳單", next_step="等待財會",
+                next_step_due_at="2027-01-05T02:00:00Z", priority="high")
+    back = act(service.return_service_case, case_id, version=saved["version"], who=supervisor,
+               reason_code="missing_customer_answer", note="尚未回答")
+    done = act(service.record_service_fulfillment, case_id, version=back["version"], occurred_at="2026-12-01T01:00:00Z",
+               minutes_spent=18, outcome="request_addressed", outcome_summary="合成行政處理")
+    fixed = act(service.correct_fulfillment_time, case_id, done["id"], version=back["version"] + 1, minutes_spent=15, reason="扣除等待")
+    act(service.link_original_case, second["id"], version=1, original_case_id=case_id, reason_code="same_problem")
+
+    now, publication_id, activity_id = utc_now(), str(uuid4()), str(uuid4())
+    pg.db.execute("SET session_replication_role = replica")  # M08 owns this row. Only its identity matters here.
+    pg.db.execute(
+        "INSERT INTO publication.publication (tenant_id, id, recommendation_version_id, signature_id, bundle_sha256, queued_at, expires_at)"
+        " VALUES (%s, %s, gen_random_uuid(), gen_random_uuid(), %s, %s, %s)", (TENANT, publication_id, "0" * 64, now, now),
+    )
+    pg.db.execute("SET session_replication_role = origin")
+    activity = ServiceActivity(
+        activity_id, TENANT, 1, now, now, "planned", "合成說明會", now, publication_id, str(uuid4()), AGENT, Decimal("3000.5"), "TWD",
+        [ActivityParticipant(CUSTOMER_ID, str(uuid4()), str(uuid4()), str(uuid4()))],
+    )
+
+    def extend(state):
+        state.activities[TENANT, activity_id] = activity
+        case = state.cases[TENANT, case_id]
+        case.research_request = ResearchRequest("合成問題", "合成範圍", AGENT, now)
+        case.replacement_publication_id, case.activity_id = publication_id, activity_id
+        case.delivery_id, case.delivery_state, case.delivery_affected_at = str(uuid4()), "failed", now
+        case.version += 1
+
+    service.repository.atomic(extend, scope=Scope(TENANT))
+
+    def attend(state):
+        row = state.activities[TENANT, activity_id]
+        row.participants[0].revisions.append(AttendanceRevision("attended", "declined", "依簽到", FIXTURE_ASSET_ID, None, AGENT, now))
+        row.version += 1
+
+    service.repository.atomic(attend, scope=Scope(TENANT))
+    expected = service.repository.read(lambda state: state, scope=Scope(TENANT))
+
+    restarted = _build_service(pg.dsn)
+    actual = restarted.repository.read(lambda state: state, scope=Scope(TENANT))
+    assert actual.cases == expected.cases and actual.activities == expected.activities
+    assert actual.fulfillments == expected.fulfillments and actual.sla_events == expected.sla_events
+    assert actual.activities[TENANT, activity_id].budget_amount == Decimal("3000.5")
+    assert actual.activities[TENANT, activity_id].participants[0].attendance == "attended"
+    context = restarted.get_service_case(agent, case_id).data["context"]
+    assert (context["progress"]["next_step"], context["progress"]["next_step_due_at"]) == ("等待財會", "2027-01-05T02:00:00.000000Z")
+    assert [(row["id"], row["relation"]) for row in context["related_cases"]] == [(second["id"], "joined")]
+    assert context["research"]["request"]["question"] == "合成問題"
+    rows = restarted.list_service_fulfillments(agent, case_id).data["items"]
+    assert [(row["id"], row["minutes_spent"], row["superseded_by"]) for row in rows] == [(done["id"], 18, fixed["id"]), (fixed["id"], 15, None)]
+    # The database keeps one correction per entry and the joined case closed, whatever writes to it.
+    with pytest.raises(psycopg.errors.CheckViolation):
+        pg.db.execute("UPDATE support.case_file SET status='assigned' WHERE id=%s", (second["id"],))
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        pg.db.execute(
+            "INSERT INTO support.fulfillment (tenant_id, id, case_id, actor_id, occurred_at, recorded_at, minutes_spent, outcome,"
+            " outcome_summary, source_minutes, correction_reason, corrects_id) VALUES (%s, gen_random_uuid(), %s, %s, now(), now(), 9,"
+            " 'request_addressed', 'x', 18, 'x', %s)", (TENANT, case_id, AGENT, done["id"]),
+        )

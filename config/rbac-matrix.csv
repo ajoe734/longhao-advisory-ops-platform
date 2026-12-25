@@ -130,7 +130,7 @@ M13,get_service_case,GET,/service-cases/{case_id},service_agent|service_supervis
 M13,add_case_interaction,POST,/service-cases/{case_id}/interactions,service_agent,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M13,assign_service_case,POST,/service-cases/{case_id}/assignment,service_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M13,escalate_service_case,POST,/service-cases/{case_id}/escalations,service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
-M13,draft_service_response,POST,/service-cases/{case_id}/response-drafts,service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M13,draft_service_response,POST,/service-cases/{case_id}/response-drafts,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + service agent or qualified assigned specialist + usable research
 M13,resolve_service_case,POST,/service-cases/{case_id}/resolution,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M13,reopen_service_case,POST,/service-cases/{case_id}/reopen,service_agent,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M14,create_invoice,POST,/finance/invoices,finance_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
@@ -158,7 +158,7 @@ M11,get_ownership_history,GET,/customers/{customer_id}/ownership-history,sales|s
 M12,get_commission_payout_batch,GET,/commissions/payout-batches/{batch_id},payroll_operator|commission_approver,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M12,approve_commission_payout_batch,POST,/commissions/payout-batches/{batch_id}/approval,commission_approver,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M12,acknowledge_commission_payout_batch,POST,/commissions/payout-batches/{batch_id}/acknowledgement,payroll_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
-M13,get_service_response_draft,GET,/service-response-drafts/{draft_id},service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M13,get_service_response_draft,GET,/service-response-drafts/{draft_id},service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + service staff or original drafter
 M14,get_revenue_run,GET,/finance/revenue-runs/{run_id},finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,approve_revenue_run,POST,/finance/revenue-runs/{run_id}/approval,finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,get_refund,GET,/finance/refunds/{refund_id},finance_operator|service_agent|finance_checker|refund_service,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
@@ -191,7 +191,7 @@ M02,list_subscription_plans,GET,/subscriptions/plans,contract_operator|company_a
 M02,create_subscription_application,POST,/subscriptions/applications,member,self_or_authorized_staff,tenant + linked customer + fixed plan + company authority
 M02,get_subscription_progress,GET,/subscriptions/applications/{application_id},contract_operator|company_acceptor|cms_operator,self_or_authorized_staff,tenant + member owner or authorized contract operations
 M13,list_service_fulfillments,GET,/service-cases/{case_id}/fulfillments,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
-M13,record_service_fulfillment,POST,/service-cases/{case_id}/fulfillments,service_agent|analyst,tenant_and_scope,tenant + advisory scope + assigned role + contract evidence
+M13,record_service_fulfillment,POST,/service-cases/{case_id}/fulfillments,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + current handler or qualified assigned specialist + contract evidence for contract services
 M02,list_member_portfolio_withdrawable_authorizations,GET,/member-portfolio-workspaces/withdrawable-authorizations,member,self,verified linked customer + original authorization identity + active scopes
 M14,get_audit_workspace,GET,/audit/workspace,internal_auditor|control_remediation_owner,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,create_audit_plan,POST,/audit/plans,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
@@ -240,3 +240,16 @@ M07,download_research_artifact,GET,/review-cases/{review_case_id}/research-artif
 M07,upload_research_version,POST,/review-cases/{review_case_id}/research-versions,analyst,tenant_and_scope,case assignee + version CAS + immutable artifact
 M07,review_research_workbench_version,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/review,analyst_reviewer|compliance_reviewer,tenant_and_scope,exact revision + effective review role + maker_checker
 M07,set_research_publication_scope,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope,analyst,tenant_and_scope,case assignee + current reviewed intake revision + Decision scope + version CAS + idempotency
+M13,list_service_schedule,GET,/service-schedule,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
+M13,get_annual_review,GET,/service-cases/{case_id}/annual-review,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
+M13,update_annual_review,POST,/service-cases/{case_id}/annual-review,service_agent|service_supervisor,tenant_and_scope,tenant + current obligation + qualified adviser + open slot
+M13,save_case_progress,POST,/service-cases/{case_id}/progress,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + current handler + open case
+M13,return_service_case,POST,/service-cases/{case_id}/returns,service_supervisor,tenant_and_scope,tenant + open case + named gap
+M13,link_original_case,POST,/service-cases/{case_id}/original-case,service_agent,tenant_and_scope,tenant + same verified customer + earlier open case
+M13,request_case_research,POST,/service-cases/{case_id}/research-requests,analyst,tenant_and_scope,tenant + assigned qualified adviser + open case
+M13,correct_fulfillment_time,POST,/service-cases/{case_id}/fulfillments/{fulfillment_id}/corrections,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + original performer + reason
+M13,get_service_costs,GET,/service-cases/{case_id}/costs,service_supervisor,tenant_and_scope,tenant + service_cost:read
+M13,list_service_activities,GET,/service-activities,service_agent|service_supervisor,tenant_and_scope,tenant + service staff
+M13,create_service_activity,POST,/service-activities,service_agent,tenant_and_scope,tenant + active contract service + published research
+M13,record_activity_attendance,POST,/service-activities/{activity_id}/attendance,service_agent,tenant_and_scope,tenant + attendance evidence + current contact consent
+M13,cancel_service_activity,POST,/service-activities/{activity_id}/cancellation,service_agent,tenant_and_scope,tenant + no recorded attendance

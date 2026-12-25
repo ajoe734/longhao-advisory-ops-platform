@@ -22,6 +22,8 @@ ENTRY = "/admin/?as=service-agent#/support"
 BASE = "/api/v1/service-cases"
 QUEUE = BASE + "?limit=25&queue=support"
 IMAGES = ("queue", "initial", "switch", "reload", "denied")
+# Judged case by case. M14 holds one refund, opened for the second case and still waiting for its checker.
+BLOCKS = {"合成客服受理": "notice_required", "帳單與服務期間": "refund_outcome_pending"}
 COMMANDS = dict.fromkeys((*receipt.SETUP, "service"), 0)
 image = cache(png)
 
@@ -51,10 +53,20 @@ def test_seed_and_authenticated_reads():
                 assert row in listing.json()["items"]
                 path = BASE + "/" + row["id"]
                 current = client.get(path, headers=qa.auth(qa.AGENT))
-                assert current.status_code == 200 and current.json() == row
+                body = current.json()
+                assert current.status_code == 200 and body.pop("context") and body == row
                 assert current.headers["etag"] == f'"{row["version"]}"'
+                assert current.headers["x-service-closure-block"] == BLOCKS[row["subject"]]
                 refused = client.get(path, headers=qa.auth("sales"))
                 assert refused.status_code == 403 and refused.json()["code"] == "forbidden"
+        # The refund names the second case. The first shares its customer and contract, and is not held.
+        asked, answered = world.cases
+        source = world.source
+        refund, = source["originals"]["refunds"]
+        assert (refund["case_id"], refund["customer_id"], refund["contract_id"], refund["original_payment_id"], refund["status"]) == (
+            answered["id"], source["customer"], source["contract"], source["payment"], "approval_pending")
+        assert asked["customer_id"] == answered["customer_id"] == source["customer"]
+        assert (asked["linked_contract_id"], answered["linked_contract_id"]) == (source["contract"], None)
         result = world.evidence({})
         assert result["unchanged"] and result["before"] == result["after"]
         assert len(result["http"]) == 5 and len(result["audits"]) == 3
@@ -104,9 +116,10 @@ def exercise(client, actors, world, width):
             if tab == "work":
                 http["fulfillments"] = read(route + "/fulfillments?limit=25", actor)
             if not message:
-                assert http["detail"]["body"] == row
+                listed = {key: value for key, value in http["detail"]["body"].items() if key != "context"}
+                assert listed == row and "context" in http["detail"]["body"]
                 assert http["detail"]["etag"] == f'"{row["version"]}"'
-                assert http["detail"]["block"] == "notice_required"
+                assert http["detail"]["block"] == BLOCKS[row["subject"]]
                 assert "resolve_service_case" not in row["allowed_actions"]
         fields = dict(cleared=True, message=message) if message else receipt.service_fields(row, tab, http)
         steps.append(dict(phase=phase, entry=entry, http=http, **fields))
@@ -448,7 +461,7 @@ try {
   const button = name => [...document.querySelectorAll(".screen button")].find(n => n.textContent === name);
   await mount();
   for (const [list, work, history] of [[0, 1, 2], [3, 4, 5], [3, 6, 7]]) {
-    const row = steps[work].http.detail.body;
+    const row = steps[list].http.queue.body.items.find(r => r.id === steps[work].http.detail.body.id);
     if (history === 7) await mount();
     else {
       if (list) await click(find('a[href="#/support"]'));

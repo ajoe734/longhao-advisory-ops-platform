@@ -40,15 +40,20 @@ function hasCostEvidence(costs: ServiceCosts, serviceCase: ServiceWorkspaceCase)
       || (costs.currency === null ? actual : !text(costs.currency) || !/^[A-Z]{3}$/.test(costs.currency))) return false;
   if (actual) {
     if (!money(costs.total) || costs.gaps.length || !costs.items.length) return false;
-  } else if (costs.status !== "unknown" || costs.total !== null || !costs.gaps.length
+  } else if ((costs.status !== "unknown" && costs.status !== "estimated") || costs.total !== null || !costs.gaps.length
+      || (costs.status === "estimated" && (costs.estimate == null || costs.currency === null))
       || costs.gaps.some(gap => !text(gap) || !Object.hasOwn(gaps, gap))) return false;
 
-  // One case can cover several service lines unless the original case pins one.
+  if (![costs.budget, costs.estimate].every(value => value == null || money(value))) return false;
+
+  // One case can cover several service lines unless the original case pins one. Administrative work has none.
   return costs.items.every(item => {
     if (!record(item) || !text(item.fulfillment_id) || !positive(item.version)
-        || !text(serviceCase.customer_id) || !text(item.contract_id) || item.contract_id !== serviceCase.linked_contract_id
-        || !text(item.contract_service_id) || (serviceCase.contract_service_id && item.contract_service_id !== serviceCase.contract_service_id)
-        || !text(item.entitlement_id) || !text(item.performed_by)
+        || !text(serviceCase.customer_id) || (item.contract_id !== serviceCase.linked_contract_id)
+        || (item.contract_service_id === null) !== (item.entitlement_id === null)
+        || (item.contract_service_id !== null && (!text(item.contract_id) || !text(item.contract_service_id) || !text(item.entitlement_id)
+          || (serviceCase.contract_service_id && item.contract_service_id !== serviceCase.contract_service_id)))
+        || (item.contract_service_id === null && serviceCase.work_queue !== "support") || !text(item.performed_by)
         || !positive(item.minutes_spent) || item.minutes_spent > 1440
         || !timestamp(item.occurred_at) || !timestamp(item.recorded_at) || !money(item.labor)) return false;
 
@@ -86,14 +91,16 @@ function CostItem({ item }: { item: ServiceCostItem }) {
   const { rate } = item;
   return <li>
     <strong>履約原件 {item.fulfillment_id}・版本 {item.version}</strong>
-    <p>契約 {item.contract_id}・服務列 {item.contract_service_id}・權益 {item.entitlement_id}</p>
+    <p>{item.contract_service_id ? `契約 ${item.contract_id}・服務列 ${item.contract_service_id}・權益 ${item.entitlement_id}`
+      : `行政客服投入・契約 ${item.contract_id ?? "未連結"}・不使用契約服務次數`}</p>
     <p>執行人 {item.performed_by}・{item.minutes_spent} 分鐘・履約 {item.occurred_at}・登錄 {item.recorded_at}</p>
     {rate ? <p>每分鐘費率 {rate.per_minute}・來源 {rate.source_id}・版本 {rate.version}・
       有效期間 {rate.valid_from} 至 {rate.valid_until}（不含）</p> : <p>核定費率未知</p>}
     <p>本案人工費 {item.labor ?? "未知"}</p>
     {item.allocations.length > 0 && <ul>{item.allocations.map(row => <li key={row.activity_id}>
       <p>活動 {row.activity_id}・費用來源 {row.source_id}・版本 {row.version}</p>
-      <p>原費用 {row.amount ?? "未知"}・本案分攤 {row.share ?? "未知"}</p>
+      <p>原費用 {row.amount ?? "未知"}・本案分攤 {row.share ?? "未知"}
+        {row.budget != null && `・活動預算 ${row.budget}`}{row.estimate != null && `・活動暫估 ${row.estimate}`}</p>
       <p>分攤政策 {row.policy_version || "未提供"}・權重 {row.weight} / {row.denominator}・
         {row.share_labor ? "共用人工" : "未共用人工"}</p>
       <p>分攤依據摘要 {row.basis_sha256}</p>
@@ -105,7 +112,10 @@ function CostSummary({ costs }: { costs: ServiceCosts }) {
   return <>
     <p role="status">{costs.status === "actual"
       ? <strong>實際成本 {costs.total} {costs.currency}</strong>
+      : costs.status === "estimated" ? <strong>暫估成本 {costs.estimate} {costs.currency}（費用未結，非實際成本）</strong>
       : <strong>成本總額未知</strong>}</p>
+    {(costs.budget != null || costs.estimate != null) && <p>本案共同費用預算 {costs.budget ?? "未提供"}・含人工暫估 {costs.estimate ?? "未提供"}・
+      實際 {costs.total ?? "未結"}</p>}
     {costs.gaps.length > 0 && <p className="unknown-result">待核對項目：{costs.gaps.map(gap => gaps[gap]).join("、")}</p>}
     <p>財會版本 {costs.finance_version ?? "未提供"}・幣別 {costs.currency ?? "未知"}</p>
     <p>成本版本摘要 {costs.revision ?? "未提供"}</p>

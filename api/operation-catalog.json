@@ -2244,9 +2244,12 @@
     "operation_id": "draft_service_response",
     "request": "ResponseDraftRequest",
     "response": "ResponseDraft",
-    "summary": "LLM 僅使用獲准知識與既有案件資訊起草",
+    "summary": "標準回覆由獲准知識起草；專業說明由指派顧問引用正式研究撰寫",
     "roles": [
-      "service_agent"
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 202,
@@ -2317,12 +2320,236 @@
     "summary": "記錄實際工時、合約服務、核准研究及成果",
     "roles": [
       "service_agent",
-      "analyst"
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 201,
     "compare_and_set": true,
     "emits": "support.service_fulfilled"
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-schedule",
+    "operation_id": "list_service_schedule",
+    "request": null,
+    "response": "ServiceSchedulePage",
+    "summary": "到期契約義務、承辦資格容量與可約時段",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-cases/{case_id}/annual-review",
+    "operation_id": "get_annual_review",
+    "request": null,
+    "response": "ServiceAnnualReview",
+    "summary": "原到期日、約定與改期歷程",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/annual-review",
+    "operation_id": "update_annual_review",
+    "request": "ServiceAnnualReviewUpdate",
+    "response": "ServiceAnnualReview",
+    "summary": "記錄約定、改期或已送達但未回覆，不改原到期日",
+    "roles": [
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/progress",
+    "operation_id": "save_case_progress",
+    "request": "CaseProgressRequest",
+    "response": "ServiceCase",
+    "summary": "保存查明事實、分類與下一步，不自動結案",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/returns",
+    "operation_id": "return_service_case",
+    "request": "CaseReturnRequest",
+    "response": "ServiceCase",
+    "summary": "覆核者指出具體缺漏並退回承辦",
+    "roles": [
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/original-case",
+    "operation_id": "link_original_case",
+    "request": "CaseOriginalRequest",
+    "response": "ServiceCase",
+    "summary": "客服確認同一客戶的同一問題後關聯原案，保留本案原話與收件時間",
+    "roles": [
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/research-requests",
+    "operation_id": "request_case_research",
+    "request": "CaseResearchRequest",
+    "response": "ServiceCase",
+    "summary": "新個別建議送研究，未發布前不得結案",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/fulfillments/{fulfillment_id}/corrections",
+    "operation_id": "correct_fulfillment_time",
+    "request": "FulfillmentCorrectionRequest",
+    "response": "ServiceFulfillment",
+    "summary": "原執行人附理由校正工時，保留原值",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-cases/{case_id}/costs",
+    "operation_id": "get_service_costs",
+    "request": null,
+    "response": "ServiceCosts",
+    "summary": "本案實際投入、共同成本分攤與預算暫估差異",
+    "roles": [
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-activities",
+    "operation_id": "list_service_activities",
+    "request": null,
+    "response": "ServiceActivityPage",
+    "summary": "會員活動、出席、缺席與後續聯絡意願",
+    "roles": [
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-activities",
+    "operation_id": "create_service_activity",
+    "request": "ServiceActivityCreate",
+    "response": "ServiceActivity",
+    "summary": "關聯正式研究、合格會員與預算；不得建立對未簽約大眾的活動",
+    "roles": [
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-activities/{activity_id}/attendance",
+    "operation_id": "record_activity_attendance",
+    "request": "ActivityAttendanceRequest",
+    "response": "ServiceActivity",
+    "summary": "依簽到或平台紀錄登錄出席與聯絡意願，保留各次修正",
+    "roles": [
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-activities/{activity_id}/cancellation",
+    "operation_id": "cancel_service_activity",
+    "request": "ActivityCancellationRequest",
+    "response": "ServiceActivity",
+    "summary": "停止不適當安排；已有人出席時不得取消",
+    "roles": [
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
   },
   {
     "module": "M14",
@@ -2771,9 +2998,12 @@
     "operation_id": "get_service_response_draft",
     "request": null,
     "response": "ResponseDraft",
-    "summary": "取回LLM草稿及引用供客服覆核",
+    "summary": "取回草稿及引用供客服覆核或原撰稿人查閱",
     "roles": [
-      "service_agent"
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 200,

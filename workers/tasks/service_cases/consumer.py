@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from modules.service_cases.case_context import track_delivery
 from modules.service_cases.domain import (
     AuditEvent,
     ConflictError,
@@ -104,17 +105,37 @@ class M13EventConsumer:
         tenant_id = envelope["tenant_id"]
 
         if event_type in {
-            "customer.created", "delivery.status_changed",
+            "customer.created",
             "support.case_opened", "support.case_escalated", "support.response_status_changed", "support.service_fulfilled",
         }:
-            # M13 does not maintain its own customer or delivery projection and
+            # M13 does not maintain its own customer projection and
             # already applies case/response escalation state synchronously
             # inside the producing command's own transaction; this consumer
             # path exists for contract completeness and future async readers.
             return "acknowledged_no_projection"
 
+        if event_type == "delivery.status_changed":
+            changed = 0
+            read_at = self._time(payload["read_at"]) if payload["read_at"] else None
+            for (tenant, _), case in state.cases.items():
+                if (tenant == tenant_id and case.delivery_id == payload["delivery_id"]
+                        and case.customer_id == payload["customer_id"]
+                        and track_delivery(case, payload["state"], self._time(envelope["occurred_at"]), read_at)):
+                    case.version += 1
+                    case.updated_at = utc_now()
+                    changed += 1
+            return f"original_delivery_tracked:{changed}"
+
         if event_type == "publication.withdrawn":
             changed = 0
+            for (tenant, _), dispatch in state.response_dispatches.items():
+                # Nothing has left for the provider yet, so the reply can still be stopped.
+                if (tenant == tenant_id and payload["publication_id"] in dispatch.publication_reference_ids
+                        and dispatch.status == "queued" and not dispatch.attempt_count and not dispatch.lease_owner):
+                    dispatch.status = "cancelled"
+                    dispatch.last_error_code = "publication_withdrawn"
+                    dispatch.version += 1
+                    dispatch.updated_at = utc_now()
             for (tenant, _), case in state.cases.items():
                 if tenant == tenant_id and case.publication_id == payload["publication_id"] and case.status not in {"resolved", "closed"}:
                     sla_event_id = new_id()
@@ -130,7 +151,8 @@ class M13EventConsumer:
             changed = 0
             for (tenant, _), case in state.cases.items():
                 if tenant == tenant_id and case.publication_id == payload["publication_id"]:
-                    case.publication_id = payload["replacement_publication_id"]
+                    # Keep the version this customer received. The replacement is shown beside it.
+                    case.replacement_publication_id = payload["replacement_publication_id"]
                     case.version += 1
                     case.updated_at = utc_now()
                     changed += 1
