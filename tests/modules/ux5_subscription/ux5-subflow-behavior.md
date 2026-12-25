@@ -436,17 +436,17 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 
 - G4，等待 PR #558 合併與寫入範圍。以 `strict xfail` 鎖定。
 - G11，M02 呼叫 M01 更正要求入口的接線，等待 PR #558 合併（8.4）。以 `strict xfail` 鎖定。
-- PR #558 合併後須再次同步 `origin/dev`。目前已含 `0f73cebd`，尚缺 `5c92bb0d`（#580）。
+- PR #558 合併後須再次同步 `origin/dev`。目前已含 `a52606bf`。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
-- 申辦綁定與開通同步仍在記憶體。DEV-5 的 SQL 提案落後現行服務，見 8.7.1。
+- 申辦綁定與開通同步仍在記憶體。SQL 提案已補齊現行狀態（8.7.1），服務尚未接上。
 - 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
 - `operational_acceptance_sha`、`ux_v5_acceptance_report` 兩項正式驗收證據為缺件。
 
-#### 8.7.1 DEV-5 儲存提案與現行服務的差異（未修改）
+#### 8.7.1 DEV-5 儲存提案與現行服務的差異（提案已補齊）
 
-以下依 `3d91f89f` 的 `subscriptions/service.py` 與 `subscription-persistence.sql` 靜態核對，沒有執行。接上資料庫前必須補齊，否則重啟後會遺失恢復紀錄。
+以下依 `3d91f89f` 的 `subscriptions/service.py` 與 `subscription-persistence.sql` 靜態核對列出。五項都已在提案補齊，並在本機 PostgreSQL 16 實跑，證據見[儲存驗證 §6](../../diagnostics/ux5-subscription-persistence.md#6-查詢排程升級補登與重送)。
 
-| 現行服務 | 提案現況 | 須補的內容 |
+| 現行服務 | 補齊前的提案 | 當時列出的須補內容 |
 | --- | --- | --- |
 | `next_check_at`、`escalation_required_at` | 沒有欄位 | 兩個時間欄。升級時間寫入後不可清除或改寫 |
 | `backfilled_at` | 沒有欄位，無法分辨回執是送出當下取得還是事後查回 | 一個時間欄，只能隨回執一起寫入 |
@@ -454,4 +454,4 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 | `retry_activation`：來源提出未執行證據後，以原事件重送 | 沒有 `retried_at`、`not_executed_ref`。契約文件 2.2 也寫明不提供重送 | 兩欄同時有值或同時為空；沒有證據不得寫入重送。`sync_idempotency_key`、送出範圍與首次送出時間維持不可變 |
 | `sync_retries`：重送命令的防重紀錄 | 沒有對應資料表 | 以 `core.idempotency_record` 的 `retry_subscription_activation` 收據綁定申辦 |
 
-這一輪沒有直接改 SQL。該提案唯一的 PG16 測試是 `tests/diagnostics/test_ux5_subscription_persistence.py`，不在託管 CI 執行；要納入須登錄到 `.github/workflows/ci.yml`。兩個檔案都不在本卡寫入範圍，改了也無法用正式 schema 驗證。G4 的分版保存會改同一份提案，應一起處理。
+實作與上表有一處不同：`retried_at`、`not_executed_ref` 沒有加在同步列，而是與防重紀錄一起放在只能新增的 `contract.subscription_activation_retry`，避免第二次重送覆蓋第一次的證據。`ci.yml` 不執行這份測試，須由 Claude2 在同一 SHA 重跑。G4 的分版保存會再改同一份提案，待 PR #558 合併後處理。

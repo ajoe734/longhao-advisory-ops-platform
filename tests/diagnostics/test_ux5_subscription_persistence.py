@@ -1747,8 +1747,9 @@ def _insert_retry(db, tenant, actor_id, app_id, *, key: str, evidence: str | Non
     db.execute(
         """
         INSERT INTO contract.subscription_activation_retry
-          (tenant_id, actor_id, idempotency_key, receipt_id, request_sha256, application_id, result, not_executed_ref, retried_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+          (tenant_id, actor_id, idempotency_key, receipt_id, request_sha256, application_id, result, not_executed_ref, retried_at,
+           created_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, '2099-01-01T00:00:00Z')  -- ignored: the trigger derives it
         """,
         (tenant, actor_id, key, receipt_id, digest, app_id, result, evidence, at),
     )
@@ -1877,6 +1878,10 @@ def test_lookup_schedule_and_escalation_survive_reconnect_and_cannot_be_rewritte
         ("escalation_required_at = %s", (None,)),
         ("escalation_required_at = %s", (due["escalation_required_at"] + timedelta(minutes=1),)),
         ("next_check_at = %s", (first["next_check_at"],)),
+        ("next_check_at = %s", (due["escalation_required_at"] + timedelta(seconds=1),)),
+        # Even a due lookup that plans the next one keeps the first escalation time.
+        ("escalation_required_at = %s, next_check_at = %s",
+         (outage["next_check_at"], outage["next_check_at"] + RECHECK_INTERVAL)),
     )
     for assignment, values in rewrites:
         with pytest.raises(CheckViolation):
@@ -2279,3 +2284,9 @@ def test_interrupted_resend_leaves_no_partial_state_and_the_key_can_retry(pg_env
     after = _load(pg_env, tenant, app_id)
     assert after == {**before, "last_checked_at": at, "next_check_at": at + RECHECK_INTERVAL,
                      "retried_at": at, "not_executed_ref": "not-executed-01"}
+
+    # The committed resend planned one lookup. It cannot be used again to postpone the plan.
+    with pytest.raises(CheckViolation, match="next_check_at"):
+        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            _replan(db, tenant, app_id, at + timedelta(minutes=1))
+    assert _load(pg_env, tenant, app_id) == after

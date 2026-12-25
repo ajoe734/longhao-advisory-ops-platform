@@ -327,6 +327,7 @@ CREATE TABLE contract.subscription_activation_sync (
     FOREIGN KEY (tenant_id, application_id) REFERENCES contract.subscription_application (tenant_id, application_id),
     -- submission_count = 0: a receipt already existed before anything was sent from here.
     CHECK ((submission_count = 1) = (first_submitted_at IS NOT NULL)),
+    -- An escalated case always has a later lookup planned.
     CHECK (escalation_required_at < next_check_at),
     CHECK (backfilled_at IS NULL OR state = 'acknowledged'),
     CHECK (num_nonnulls(receipt_ref, receipt_received_at, adapter_name, receipt_payload)
@@ -524,9 +525,8 @@ BEGIN
     END IF;
     IF NEW.escalation_required_at IS DISTINCT FROM OLD.escalation_required_at
        AND (OLD.escalation_required_at IS NOT NULL
-            OR NEW.escalation_required_at < OLD.next_check_at
-            OR NEW.next_check_at = OLD.next_check_at) THEN
-        RAISE EXCEPTION 'escalation_required_at is set once, by a due lookup that also plans the next one'
+            OR NEW.escalation_required_at < OLD.next_check_at) THEN
+        RAISE EXCEPTION 'escalation_required_at is set once, by a due lookup'
             USING ERRCODE = '23514';
     END IF;
     -- Same rule as Subscriptions.sync_active: only a due lookup moves the plan, and it escalates.
