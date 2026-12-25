@@ -229,6 +229,12 @@ class AmlCaseAction:
     due_at: datetime | None = None
     evidence_asset_id: str | None = None
     independent_reviewer_id: str | None = None
+    # Restricted detail. Actions recorded before UX5-AML simply have none of it.
+    requested_items: list[str] = field(default_factory=list)
+    recommendation: str | None = None
+    restriction_scope: list[str] = field(default_factory=list)
+    release_conditions: list[str] = field(default_factory=list)
+    related_case_id: str | None = None
 
 
 def case_changed_payload(case: AmlCaseFile) -> dict[str, Any]:

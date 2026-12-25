@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Protocol
 
+from modules.aml_cft import reviews
 from modules.aml_cft.domain import (
     AuditEvent,
     BusinessClearance,
@@ -12,12 +13,14 @@ from modules.aml_cft.domain import (
     Job,
     OutboxEvent,
     SYSTEM_ACTOR_ID,
+    case_changed_payload,
     new_id,
     utc_now,
     wire_time,
 )
 from modules.aml_cft.ports import ScreeningProviderPort
 from modules.aml_cft.repository import Repository, Scope, StoreState
+from modules.aml_cft.service import AmlCftService
 from modules.aml_cft.telemetry import M04Telemetry
 
 
@@ -411,6 +414,60 @@ class ScreeningDispatchWorker:
             ))
 
         self.repository.atomic(apply, scope=Scope(tenant_id, "dispatch"))
+
+
+class ReviewDueWorker:
+    """Opens a linked review when the review date an officer recorded on a decided case arrives.
+
+    The date always comes from the case: no review cycle is assumed here. The
+    business status stays as decided until a supervisor decides the new review.
+    """
+
+    def __init__(self, repository: Repository) -> None:
+        self.repository = repository
+
+    def run_once(self, *, tenant_id: str | None = None) -> int:
+        now = utc_now()
+
+        def run(state: StoreState) -> int:
+            opened = 0
+            for original in self._due(state, now, tenant_id):
+                if reviews.active_case(state, original.tenant_id, original.application_id, original.customer_id):
+                    continue  # An earlier row of this run already covers the relationship.
+                evidence = original.restricted_evidence_ids
+                review = reviews.open_related_review(
+                    state, original, actor_id=SYSTEM_ACTOR_ID, reason_code="scheduled_review",
+                    note_asset_id=evidence[0], evidence_ids=evidence[1:], now=now,
+                )
+                correlation_id = new_id()
+                state.audit_events.append(AuditEvent(
+                    id=new_id(), tenant_id=review.tenant_id, actor_id=SYSTEM_ACTOR_ID, purpose="scheduled_review",
+                    action="m04.scheduled_review_opened", aggregate_type="aml_case", aggregate_id=review.id,
+                    aggregate_version=review.version, correlation_id=correlation_id, result="succeeded",
+                    reason_code="scheduled_review", recorded_at=now,
+                ))
+                AmlCftService._emit(
+                    state, event_type="aml.case_changed", tenant_id=review.tenant_id, aggregate_id=review.id,
+                    aggregate_version=review.version, correlation_id=correlation_id,
+                    idempotency_key=f"review_due:{original.id}:{wire_time(original.next_review_due_at)}",
+                    payload=case_changed_payload(review), now=now,
+                )
+                opened += 1
+            return opened
+
+        # The synthetic world ticks after every request; skip the write transaction when nothing is due.
+        scope = Scope(tenant_id, "domain")
+        if not self.repository.read(lambda state: len(self._due(state, now, tenant_id)), scope=scope):
+            return 0
+        return self.repository.atomic(run, scope=scope)
+
+    @staticmethod
+    def _due(state: StoreState, now, tenant_id: str | None) -> list:
+        return [
+            case for (tenant, _), case in state.cases.items()
+            if (tenant_id is None or tenant == tenant_id) and case.restricted_evidence_ids
+            and reviews.review_is_due(state, case, now)
+        ]
 
 
 @dataclass(frozen=True)

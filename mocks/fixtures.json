@@ -1032,6 +1032,15 @@
       "case_id": null
     }
   },
+  "list_aml_screenings": {
+    "module": "M04",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null
+    }
+  },
   "receive_aml_screening": {
     "module": "M04",
     "request": {
@@ -1129,6 +1138,44 @@
       "restricted_evidence_ids": [],
       "opened_at": "2026-11-22T00:00:00Z",
       "next_review_due_at": null
+    }
+  },
+  "list_aml_filings": {
+    "module": "M04",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null
+    }
+  },
+  "get_aml_filing": {
+    "module": "M04",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "revisions": []
+    }
+  },
+  "command_aml_filing": {
+    "module": "M04",
+    "request": {
+      "action": "draft",
+      "content": "synthetic_content",
+      "restricted_evidence_ids": [
+        "a5a136e1-36ad-5ee3-ad16-04338390a6c2"
+      ]
+    },
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "revision": 1,
+      "state": "draft",
+      "document_sha256": "eda1a7bdaee08056611f9a59aa815a8030b9243f5c2b59c2babfb59f1de69a74",
+      "approval_sha256": null,
+      "submission_id": null,
+      "receipt": null
     }
   },
   "decide_aml_case": {

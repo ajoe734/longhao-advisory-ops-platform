@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Callable
 
-from . import filing
+from . import filing, reviews
 from .domain import (
     ActorContext,
     AmlCaseAction,
@@ -46,7 +46,22 @@ _SHA_RE = re.compile(r"^[a-f0-9]{64}$")
 _WEBHOOK_TIMESTAMP_RE = re.compile(r"^[0-9]{10}$")
 _WEBHOOK_SKEW_SECONDS = 300
 _SCOPE_VALUES = {"sanctions", "terrorist_financing", "pep", "adverse_media"}
-_ACTION_VALUES = {"request_edd", "request_information", "escalate", "record_investigation", "record_filing_reference"}
+_ACTION_VALUES = {
+    "request_edd", "request_information", "escalate", "record_investigation", "record_filing_reference",
+    "open_related_review", "close_case",
+}
+# Synthetic codes from the S17.2 design. The approved lists are pending (BIZ-AML-01).
+_REQUEST_ITEMS = {
+    "identity_document", "payer_relationship", "source_of_funds", "payment_account_ownership",
+    "business_relationship_purpose", "other_document",
+}
+_RECOMMENDATIONS = {"exclude_match", "enhanced_review", "restrict", "maintain", "unable_to_complete"}
+_RESTRICTION_SCOPES = {"new_relationship", "payment_refund", "service_delivery"}
+_CASE_VIEWS = {"new_match", "data_conflict", "payment_exception", "review_due", "awaiting_supervisor"}
+_FILING_VIEWS = {
+    "awaiting_decision": {"draft"}, "awaiting_submission": {"approved"}, "awaiting_receipt": {"pending"},
+    "correction": {"returned", "correction_required"}, "monitoring": {"accepted"},
+}
 _EXCEPTION_RESULTS = {"possible_match", "confirmed_match", "identity_conflict", "edd_required"}
 _AML_ROLES = {"aml_officer", "aml_supervisor"}
 _FINANCE_ROLES = {"finance_operator", "finance_checker"}
@@ -59,7 +74,7 @@ _STATUS_ROLES = _AML_ROLES | _FINANCE_ROLES | {
 _PAYMENT_REFERRAL_POLICY = "synthetic-payment-referral-v1"  # TBD pending approval
 _DECISION_VALUES = {"approve", "deny", "request_information"}
 _RISK_VALUES = {"low", "standard", "high"}
-_CASE_RESOLVED = {"cleared", "rejected", "closed"}
+_CASE_RESOLVED = reviews.RESOLVED_STATES
 # A "clear" screening result must never auto-approve while any case for the
 # same application/customer is still unresolved or was rejected without a
 # later supervisor release (see _blocking_case_for).
@@ -442,7 +457,8 @@ class AmlCftService:
         aml_case_id = require_uuid(aml_case_id, "aml_case_id")
         self._body(
             body,
-            {"action", "reason_code", "restricted_note_asset_id", "restricted_evidence_ids", "due_at"},
+            {"action", "reason_code", "restricted_note_asset_id", "restricted_evidence_ids", "due_at",
+             "requested_items", "recommendation", "restriction_scope"},
             {"action", "reason_code", "restricted_note_asset_id"},
         )
         if body["action"] not in _ACTION_VALUES:
@@ -459,42 +475,92 @@ class AmlCftService:
         if any(not self.evidence.exists(context.tenant_id, value) for value in evidence_ids):
             raise ValidationError("restricted evidence does not exist", code="evidence_not_found", field_name="restricted_evidence_ids")
         due_at = self._parse_time(body["due_at"], "due_at") if body.get("due_at") else None
+        requested_items = self._codes(body, "requested_items", _REQUEST_ITEMS)
+        if requested_items and body["action"] not in {"request_edd", "request_information"}:
+            raise ValidationError("requested_items only apply to an information request", field_name="requested_items")
+        recommendation = body.get("recommendation")
+        if recommendation is not None and (
+            body["action"] != "escalate" or not isinstance(recommendation, str) or recommendation not in _RECOMMENDATIONS
+        ):
+            raise ValidationError("recommendation is not supported", field_name="recommendation")
+        restriction_scope = self._codes(body, "restriction_scope", _RESTRICTION_SCOPES)
+        if restriction_scope and recommendation != "restrict":
+            raise ValidationError("restriction_scope requires a restrict recommendation", field_name="restriction_scope")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
+        if body["action"] == "close_case" and (due_at is None or due_at <= now):
+            raise ValidationError("closing requires the next review date", field_name="due_at")
 
         def mutate(state: StoreState) -> _Outcome:
             case = self._stored_case(state, context.tenant_id, aml_case_id)
             self._cas(case.version, expected_version)
-            if case.state in _CASE_RESOLVED:
+            if body["action"] == "open_related_review":
+                review = reviews.open_related_review(
+                    state, case, actor_id=context.actor_id, reason_code=body["reason_code"],
+                    note_asset_id=restricted_note_asset_id, evidence_ids=evidence_ids, now=now,
+                )
+                return _Outcome(
+                    review.to_api(self._case_actions(review, context)), 200, "aml_case", review.id, review.version,
+                    events=(("aml.case_changed", review.id, review.version, case_changed_payload(review)),),
+                )
+            if body["action"] == "close_case":
+                self._require_closable(state, case)
+            elif case.state in _CASE_RESOLVED:
                 raise ConflictError("case is already resolved", code="case_already_resolved")
             action = AmlCaseAction(
                 id=new_id(), tenant_id=context.tenant_id, version=1, created_at=now, updated_at=now,
                 case_id=case.id, actor_id=context.actor_id, action_code=body["action"], reason_code=body["reason_code"],
                 restricted_note_asset_id=restricted_note_asset_id, occurred_at=now, restricted_evidence_ids=evidence_ids, due_at=due_at,
+                requested_items=requested_items, recommendation=recommendation, restriction_scope=restriction_scope,
             )
             state.case_actions[(context.tenant_id, action.id)] = action
             case.maker_actor_ids.add(context.actor_id)
             case.restricted_evidence_ids = sorted(set(case.restricted_evidence_ids) | set(evidence_ids) | {restricted_note_asset_id})
             events: list[tuple[str, str, int, dict[str, Any]]] = []
-            if body["action"] == "escalate":
+            if body["action"] == "close_case":
+                case.state = "closed"
+                case.next_review_due_at = due_at
+            elif body["action"] == "escalate":
                 case.state = "escalated"
             elif body["action"] == "record_investigation" and case.state == "open":
                 case.state = "under_review"
             elif body["action"] in {"request_edd", "request_information"}:
                 case.state = "under_review"
                 case.next_review_due_at = due_at or (now + _INFORMATION_VALIDITY)
-                clearance = self._append_clearance(
-                    state, context.tenant_id, case.application_id, case.customer_id,
-                    decision="pending", policy_version=self._case_policy_version(state, case), decided_by=context.actor_id,
-                    decided_at=now, valid_until=case.next_review_due_at, safe_reason_code="information_requested", case_id=case.id,
-                )
-                events.append(("business_clearance.changed", clearance.id, clearance.version, self._clearance_event_payload(clearance)))
+                clearance = self._standing_denial(state, case)
+                if clearance is None:
+                    clearance = self._append_clearance(
+                        state, context.tenant_id, case.application_id, case.customer_id,
+                        decision="pending", policy_version=self._case_policy_version(state, case), decided_by=context.actor_id,
+                        decided_at=now, valid_until=case.next_review_due_at, safe_reason_code="information_requested", case_id=case.id,
+                    )
+                    events.append(("business_clearance.changed", clearance.id, clearance.version, self._clearance_event_payload(clearance)))
+                if requested_items:
+                    # Neutral codes only: never the case, the match or the reason.
+                    events.append(("application.information_requested", clearance.id, clearance.version, {
+                        "clearance_id": clearance.id, "application_id": case.application_id,
+                        "requested_items": requested_items, "due_at": wire_time(case.next_review_due_at),
+                    }))
             case.version += 1
             case.updated_at = now
             events.append(("aml.case_changed", case.id, case.version, case_changed_payload(case)))
             return _Outcome(case.to_api(self._case_actions(case, context)), 200, "aml_case", case.id, case.version, events=tuple(events))
 
-        return self._run_command(context, "add_aml_case_action", idempotency_key, {"aml_case_id": aml_case_id, **body}, correlation_id, mutate)
+        return self._run_command(
+            context, "add_aml_case_action", idempotency_key, {"aml_case_id": aml_case_id, **body}, correlation_id, mutate,
+            closing_case_id=aml_case_id if body["action"] == "close_case" else None,
+        )
+
+    @staticmethod
+    def _require_closable(state: StoreState, case: AmlCaseFile) -> None:
+        """S17.3: the relationship decision and any filing are settled before closing."""
+        if case.state == "closed":
+            raise ConflictError("case is already closed", code="case_already_resolved")
+        if case.state not in _CASE_RESOLVED:
+            raise ConflictError("case is not decided yet", code="case_not_decided")
+        history = state.filings.get((case.tenant_id, case.id), [])
+        if history and history[-1].state != "accepted":
+            raise ConflictError("the filing has no accepted receipt yet", code="filing_unresolved")
 
     def command_aml_filing(
         self, context: ActorContext, aml_case_id: str, body: dict[str, Any], *,
@@ -614,7 +680,8 @@ class AmlCftService:
         aml_case_id = require_uuid(aml_case_id, "aml_case_id")
         self._body(
             body,
-            {"decision", "risk_level", "reason_code", "restricted_evidence_ids", "independent_reviewer_id", "expires_at"},
+            {"decision", "risk_level", "reason_code", "restricted_evidence_ids", "independent_reviewer_id", "expires_at",
+             "requested_items", "restriction_scope", "release_conditions"},
             {"decision", "risk_level", "reason_code", "restricted_evidence_ids"},
         )
         if body["decision"] not in _DECISION_VALUES:
@@ -635,6 +702,17 @@ class AmlCftService:
             if independent_reviewer_id == context.actor_id:
                 raise ValidationError("independent_reviewer_id must differ from the deciding actor", field_name="independent_reviewer_id")
         expires_at = self._parse_time(body["expires_at"], "expires_at") if body.get("expires_at") else None
+        requested_items = self._codes(body, "requested_items", _REQUEST_ITEMS)
+        if requested_items and body["decision"] != "request_information":
+            raise ValidationError("requested_items only apply to a return", field_name="requested_items")
+        restriction_scope = self._codes(body, "restriction_scope", _RESTRICTION_SCOPES)
+        release_conditions = body.get("release_conditions", [])
+        if not isinstance(release_conditions, list) or len(release_conditions) > 10 or any(
+            not isinstance(text, str) or not text.strip() or len(text) > 200 for text in release_conditions
+        ):
+            raise ValidationError("release_conditions must contain 0 to 10 texts of 1 to 200 characters", field_name="release_conditions")
+        if (restriction_scope or release_conditions) and body["decision"] != "deny":
+            raise ValidationError("restriction details only apply to a restriction", field_name="restriction_scope")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
@@ -664,7 +742,8 @@ class AmlCftService:
             valid_until = expires_at or (now + default_validity)
             if valid_until <= now:
                 raise ValidationError("expires_at must be in the future", field_name="expires_at")
-            clearance = self._append_clearance(
+            standing = self._standing_denial(state, case) if decision == "request_information" else None
+            clearance = standing or self._append_clearance(
                 state, context.tenant_id, case.application_id, case.customer_id,
                 decision=clearance_decision, policy_version=self._case_policy_version(state, case), decided_by=context.actor_id,
                 decided_at=now, valid_until=valid_until, safe_reason_code=safe_reason, case_id=case.id,
@@ -675,16 +754,16 @@ class AmlCftService:
                 id=new_id(), tenant_id=context.tenant_id, version=1, created_at=now, updated_at=now,
                 case_id=case.id, actor_id=context.actor_id, action_code=action_code, reason_code=body["reason_code"],
                 restricted_note_asset_id=evidence_ids[0], occurred_at=now, restricted_evidence_ids=evidence_ids,
-                independent_reviewer_id=independent_reviewer_id,
+                independent_reviewer_id=independent_reviewer_id, requested_items=requested_items,
+                restriction_scope=restriction_scope, release_conditions=release_conditions,
             )
             state.case_actions[(context.tenant_id, action.id)] = action
             case.version += 1
             case.updated_at = now
-            events = (
-                ("aml.case_changed", case.id, case.version, case_changed_payload(case)),
-                ("business_clearance.changed", clearance.id, clearance.version, self._clearance_event_payload(clearance)),
-            )
-            return _Outcome(clearance.to_api([], as_of=now), 200, "aml_case", case.id, case.version, events=events)
+            events = [("aml.case_changed", case.id, case.version, case_changed_payload(case))]
+            if standing is None:
+                events.append(("business_clearance.changed", clearance.id, clearance.version, self._clearance_event_payload(clearance)))
+            return _Outcome(clearance.to_api([], as_of=now), 200, "aml_case", case.id, case.version, events=tuple(events))
 
         return self._run_command(context, "decide_aml_case", idempotency_key, {"aml_case_id": aml_case_id, **body}, correlation_id, mutate)
 
@@ -777,8 +856,16 @@ class AmlCftService:
             (row for (tenant, _), row in state.case_actions.items() if tenant == case.tenant_id and row.case_id == case.id),
             key=lambda row: row.occurred_at,
         )
+        # A time-boxed audit grant covers this case only, never the original one.
+        related = {} if self._is_scoped_auditor(context) else {
+            "original_decision": reviews.original_decision(state, case),
+            "neutral_status": self._neutral_status(state, case),
+        }
         return {
             **case.to_api(self._case_actions(case, context)),
+            **related,
+            "triggers": self._triggers(state, case),
+            "available_case_actions": self._available_case_actions(case, context),
             "policy_status": "TBD",
             "evidence_previews": [
                 {"asset_id": ref, "text": preview}
@@ -789,7 +876,10 @@ class AmlCftService:
                 {
                     "id": row.id, "provider": row.provider, "list_version": row.list_version, "result": row.state,
                     "policy_version": row.policy_version, "screened_at": wire_time(row.screened_at),
-                    "result_asset_id": row.result_asset_id,
+                    "result_asset_id": row.result_asset_id, "trigger": row.reason_code,
+                    "requested_at": wire_time(row.created_at), "identity_asset_id": row.restricted_identity_asset_id or None,
+                    "identity_preview": self._preview(case.tenant_id, row.restricted_identity_asset_id),
+                    "result_preview": self._preview(case.tenant_id, row.result_asset_id),
                 }
                 for row in screenings if row.screened_at is not None
             ],
@@ -800,10 +890,51 @@ class AmlCftService:
                 {
                     "id": row.id, "actor_id": row.actor_id, "action": row.action_code, "reason_code": row.reason_code,
                     "occurred_at": wire_time(row.occurred_at), "note_asset_id": row.restricted_note_asset_id,
+                    "due_at": wire_time(row.due_at) if row.due_at else None, "requested_items": row.requested_items,
+                    "recommendation": row.recommendation, "restriction_scope": row.restriction_scope,
+                    "release_conditions": row.release_conditions, "related_case_id": row.related_case_id,
                 }
                 for row in actions
             ],
         }
+
+    def _preview(self, tenant_id: str, asset_id: str | None) -> str | None:
+        return self.evidence.restricted_preview(tenant_id, asset_id) if asset_id else None
+
+    def _neutral_status(self, state: StoreState, case: AmlCaseFile) -> dict[str, Any] | None:
+        """What the business sees, and whether that decision has left this module yet."""
+        clearance = self._latest_clearance(state, case.tenant_id, case.application_id)
+        if clearance is None:
+            return None
+        event = next((
+            row for row in state.outbox.values()
+            if row.event_type == "business_clearance.changed" and row.aggregate_id == clearance.id
+        ), None)
+        delivery = {"published": "published", "dead_letter": "failed"}.get(event.status, "pending") if event else "not_recorded"
+        current = clearance.to_api([], as_of=self._clock())
+        return {**{key: current[key] for key in ("version", "decision", "decided_at", "expires_at")}, "delivery": delivery}
+
+    @staticmethod
+    def _triggers(state: StoreState, case: AmlCaseFile) -> list[str]:
+        if not case.screening_ids and not case.payment_refs:
+            return ["related_review"]  # Only a linked review starts without a check or a payment.
+        rows = (state.screenings.get((case.tenant_id, ref)) for ref in case.screening_ids)
+        results = {row.state for row in rows if row}
+        return [name for name, found in (
+            ("new_match", results & {"possible_match", "confirmed_match"}),
+            ("data_conflict", "identity_conflict" in results),
+            ("enhanced_review", "edd_required" in results),
+            ("payment_exception", case.payment_refs),
+        ) if found]
+
+    def _in_view(self, state: StoreState, case: AmlCaseFile, view: str, now: datetime) -> bool:
+        if view == "review_due":
+            if case.state in _CASE_RESOLVED:
+                return reviews.review_is_due(state, case, now)
+            return case.next_review_due_at is not None and case.next_review_due_at <= now
+        if view == "awaiting_supervisor":
+            return case.state == "escalated"
+        return case.state not in _CASE_RESOLVED and view in self._triggers(state, case)
 
     def list_aml_cases(
         self,
@@ -811,6 +942,7 @@ class AmlCftService:
         *,
         state_filter: str | None = None,
         reference: str | None = None,
+        view: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
         as_of: datetime | None = None,
@@ -824,6 +956,8 @@ class AmlCftService:
             raise ValidationError("limit must be between 1 and 200", field_name="limit")
         if state_filter and state_filter not in {"open", "under_review", "escalated", "cleared", "rejected", "closed"}:
             raise ValidationError("state filter is not supported", field_name="state")
+        if view is not None and view not in _CASE_VIEWS:
+            raise ValidationError("view is not supported", field_name="view")
         correlation_id = self._correlation(correlation_id)
         if reference is not None:
             reference = require_uuid(reference, "reference")
@@ -847,6 +981,7 @@ class AmlCftService:
                     and item.opened_at <= snapshot_at
                     and (not state_filter or item.state == state_filter)
                     and (reference is None or reference in {item.id, item.application_id} or reference in item.payment_refs)
+                    and (view is None or self._in_view(state, item, view, snapshot_at))
                     and (not cursor or item.id > cursor)
                     and (granted_case_ids is None or item.id in granted_case_ids)
                 ),
@@ -856,7 +991,9 @@ class AmlCftService:
             self._audit(state, context, "list_aml_cases", "aml_case", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [item.to_api(self._case_actions(item, context)) for item in page],
+                    "items": [
+                        {**item.to_api(self._case_actions(item, context)), "triggers": self._triggers(state, item)} for item in page
+                    ],
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -864,6 +1001,105 @@ class AmlCftService:
             )
 
         return self.repository.atomic(query, scope=Scope(context.tenant_id, "cases"))
+
+    def list_aml_screenings(
+        self, context: ActorContext, *, application_id: str | None = None, cursor: str | None = None,
+        limit: int = 50, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Checks that have no answer yet, or one application's complete check history.
+
+        Clean checks never form a queue of their own: they are only listed when
+        an officer looks up that application.
+        """
+        operation = "list_aml_screenings"
+        self._authorize_staff(context, _AML_ROLES, action=operation, correlation_id=correlation_id)
+        if not 1 <= limit <= 200:
+            raise ValidationError("limit must be between 1 and 200", field_name="limit")
+        if application_id is not None:
+            application_id = require_uuid(application_id, "application_id")
+        if cursor is not None:
+            cursor = require_uuid(cursor, "cursor")
+        correlation_id = self._correlation(correlation_id)
+
+        def query(state: StoreState) -> ServiceResponse:
+            rows = sorted(
+                (row for (tenant, _), row in state.screenings.items() if tenant == context.tenant_id),
+                key=lambda row: (row.created_at, row.id), reverse=True,
+            )
+            latest: dict[str, str] = {}
+            for row in rows:
+                latest.setdefault(row.application_id, row.id)
+            if application_id is None:
+                rows = [row for row in rows if latest[row.application_id] == row.id
+                        and (row.state in {"pending", "error"} or row.manual_required)]
+            else:
+                rows = [row for row in rows if row.application_id == application_id]
+            if cursor is not None:
+                position = next((index for index, row in enumerate(rows) if row.id == cursor), None)
+                if position is None:
+                    raise ValidationError("cursor is no longer available", field_name="cursor")
+                rows = rows[position + 1:]
+            jobs = {job.payload["screening_id"]: job for (tenant, _), job in state.jobs.items() if tenant == context.tenant_id}
+            self._audit(state, context, operation, "aml_screening", None, None, correlation_id, "succeeded")
+            page = rows[:limit]
+            return ServiceResponse({
+                "items": [self._screening_row(row, jobs.get(row.id), latest[row.application_id] == row.id, context) for row in page],
+                "next_cursor": page[-1].id if len(rows) > limit else None,
+            })
+
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, "cases"))
+
+    def _screening_row(self, row: AmlScreening, job: Job | None, is_latest: bool, context: ActorContext) -> dict[str, Any]:
+        unfinished = row.state in {"pending", "error"} or row.manual_required
+        # While the original request is still being sent there is nothing to start again.
+        sending = row.state == "pending" and job is not None and job.status in {"pending", "retry", "leased"}
+        can_retry = is_latest and unfinished and not sending and self._staff(context, {"aml_officer"})
+        return {
+            **row.to_api(["start_aml_screening"] if can_retry else []),
+            "kyc_submission_id": row.submission_id, "scope": list(row.scope), "reason_code": row.reason_code,
+            "restricted_identity_asset_id": row.restricted_identity_asset_id or None,
+            "manual_required": row.manual_required,
+            "dispatch_state": job.status if job else None, "dispatch_error_code": job.last_error_code if job else None,
+        }
+
+    def list_aml_filings(
+        self, context: ActorContext, *, view: str | None = None, cursor: str | None = None,
+        limit: int = 50, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """S17.3 work list. Filing progress stays out of the generic case list and audit grants."""
+        operation = "list_aml_filings"
+        self._authorize_staff(context, _AML_ROLES, action=operation, correlation_id=correlation_id)
+        if view is not None and view not in _FILING_VIEWS:
+            raise ValidationError("view is not supported", field_name="view")
+        if not 1 <= limit <= 200:
+            raise ValidationError("limit must be between 1 and 200", field_name="limit")
+        if cursor is not None:
+            cursor = require_uuid(cursor, "cursor")
+        correlation_id = self._correlation(correlation_id)
+
+        def query(state: StoreState) -> ServiceResponse:
+            current = dict(state.filing_states)
+            for key, history in state.filings.items():
+                if history:
+                    current[key] = (history[-1].document.revision, history[-1].state)
+            rows = sorted(
+                (case_id, revision, filing_state) for (tenant, case_id), (revision, filing_state) in current.items()
+                if tenant == context.tenant_id and (cursor is None or case_id > cursor)
+                and (view is None or filing_state in _FILING_VIEWS[view])
+            )
+            items = []
+            for case_id, revision, filing_state in rows[:limit]:
+                case = self._stored_case(state, context.tenant_id, case_id)
+                items.append({
+                    "case_id": case.id, "application_id": case.application_id, "case_state": case.state,
+                    "case_version": case.version, "revision": revision, "state": filing_state,
+                    "updated_at": wire_time(case.updated_at),
+                    "next_review_due_at": wire_time(case.next_review_due_at) if case.next_review_due_at else None,
+                })
+            self._audit(state, context, operation, "aml_case", None, None, correlation_id, "succeeded")
+            return ServiceResponse({"items": items, "next_cursor": items[-1]["case_id"] if len(rows) > limit else None})
+
+        return self.repository.atomic(query, scope=Scope(context.tenant_id, "filing"))
 
     def get_aml_case(self, context: ActorContext, aml_case_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         aml_case_id = require_uuid(aml_case_id, "aml_case_id")
@@ -972,7 +1208,7 @@ class AmlCftService:
         request: dict[str, Any],
         correlation_id: str,
         mutate: Callable[[StoreState], _Outcome],
-        *, filing_case_id: str | None = None,
+        *, filing_case_id: str | None = None, closing_case_id: str | None = None,
     ) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
@@ -1010,7 +1246,7 @@ class AmlCftService:
                 "start_aml_screening": "start",
             }.get(operation, "domain")
             scope = Scope(context.tenant_id, "filing" if filing_case_id else area,
-                          filing_case_id, (context.actor_id, operation, key))
+                          filing_case_id or closing_case_id, (context.actor_id, operation, key))
             outcome, replayed = self.repository.atomic(transaction, scope=scope)
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
@@ -1020,8 +1256,9 @@ class AmlCftService:
         etag = self._etag(outcome.aggregate_version) if outcome.aggregate_version else None
         return ServiceResponse(outcome.value, outcome.status, etag, replayed)
 
+    @staticmethod
     def _emit(
-        self, state: StoreState, *, event_type: str, tenant_id: str, aggregate_id: str, aggregate_version: int,
+        state: StoreState, *, event_type: str, tenant_id: str, aggregate_id: str, aggregate_version: int,
         correlation_id: str, idempotency_key: str, payload: dict[str, Any], now: datetime,
     ) -> None:
         aggregate_type = "aml_case" if event_type == "aml.case_changed" else "business_clearance"
@@ -1062,6 +1299,11 @@ class AmlCftService:
             return None
         return state.clearances[(tenant_id, ids[-1])]
 
+    def _standing_denial(self, state: StoreState, case: AmlCaseFile) -> BusinessClearance | None:
+        """Asking for evidence never lifts the restriction under review; only a new decision does."""
+        current = self._latest_clearance(state, case.tenant_id, case.application_id)
+        return current if current is not None and current.decision == "denied" else None
+
     @staticmethod
     def _clearance_event_payload(clearance: BusinessClearance) -> dict[str, Any]:
         return {
@@ -1093,6 +1335,7 @@ class AmlCftService:
         # Read the append-only decisions in order: a supervisor release (an
         # approval bound to a case) covers every denial made before it. A
         # rejected case without that evidence keeps blocking.
+        # A case closed after its own release does not block either.
         denied: set[str | None] = set()
         released: set[str | None] = set()
         for ref in state.clearance_by_application.get((tenant_id, application_id), []):
@@ -1100,7 +1343,7 @@ class AmlCftService:
             if clearance.decision == "denied":
                 denied.add(clearance.case_id)
             elif clearance.decision == "approved" and clearance.case_id is not None:
-                released |= denied
+                released |= denied | {clearance.case_id}
         return next(
             (
                 case for (tenant, _), case in state.cases.items()
@@ -1136,11 +1379,7 @@ class AmlCftService:
 
     @staticmethod
     def _active_case(state: StoreState, tenant_id: str, application_id: str, customer_id: str) -> AmlCaseFile | None:
-        return next((
-            case for (tenant, _), case in state.cases.items()
-            if tenant == tenant_id and case.application_id == application_id and case.customer_id == customer_id
-            and case.state not in _CASE_RESOLVED
-        ), None)
+        return reviews.active_case(state, tenant_id, application_id, customer_id)
 
     def _open_or_attach_case(
         self, state: StoreState, context: ActorContext, screening: AmlScreening, restricted_evidence_id: str, now: datetime,
@@ -1247,6 +1486,15 @@ class AmlCftService:
             raise ValidationError("request body has too few properties")
 
     @staticmethod
+    def _codes(body: dict[str, Any], name: str, supported: set[str]) -> list[str]:
+        values = body.get(name, [])
+        if not isinstance(values, list) or any(not isinstance(value, str) or value not in supported for value in values):
+            raise ValidationError(f"{name} contains an unsupported value", field_name=name)
+        if len(set(values)) != len(values):
+            raise ValidationError(f"{name} must not repeat a value", field_name=name)
+        return list(values)
+
+    @staticmethod
     def _cas(current: int, expected: int | None) -> None:
         if expected is None:
             raise PreconditionRequiredError("If-Match is required")
@@ -1288,6 +1536,14 @@ class AmlCftService:
         if self._staff(context, {"aml_supervisor"}) and context.actor_id not in case.maker_actor_ids:
             actions.append("command_aml_filing" if resolved else "decide_aml_case")
         return sorted(set(actions))
+
+    def _available_case_actions(self, case: AmlCaseFile, context: ActorContext) -> list[str]:
+        """Which add_aml_case_action values this officer may use on the case as it stands."""
+        if not self._staff(context, {"aml_officer"}):
+            return []
+        if case.state not in _CASE_RESOLVED:
+            return ["record_investigation", "request_edd", "request_information", "escalate"]
+        return ["open_related_review"] + (["close_case"] if case.state != "closed" else [])
 
     def _audit(
         self, state: StoreState, context: ActorContext, action: str, aggregate_type: str, aggregate_id: str | None,
