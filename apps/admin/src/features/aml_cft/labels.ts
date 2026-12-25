@@ -15,6 +15,7 @@ export const FILING_VIEW_LABEL: Record<FilingListView, string> = {
   awaiting_decision: "待核決", awaiting_submission: "待申報", awaiting_receipt: "待回執", correction: "補正", monitoring: "後續監測",
 };
 export const FILING_STATE_LABEL = {
+  undecided: "尚無申報判斷", no_filing: "主管決定不申報",
   draft: "待核決", returned: "核決退回", approved: "已核准，待申報",
   pending: "等待外部結果", accepted: "已取得收件回執", correction_required: "通路要求補正",
 };
@@ -48,7 +49,8 @@ export const REFUSAL_TEXT: Record<string, string> = {
   review_already_open: "此申請已有進行中的複核案，請在該案處理。",
   case_not_decided: "案件尚未核決，不能結案或建立關聯複核。",
   case_already_resolved: "案件已核決或結案，請重新讀取。",
-  filing_unresolved: "申報尚未取得收件回執，不能結案。請先查原申報或完成補正。",
+  filing_unresolved: "申報尚未取得收件回執，也沒有有效的不申報決定，不能結案。請先查原申報、完成補正或交主管判斷。",
+  filing_undecided: "主管尚未判斷本案是否申報，不能結案。請送申報稿核決，或由主管決定不申報。",
   maker_checker_violation: "你已參與本案調查，不能核決。請由其他主管處理。",
 };
 

@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import { build } from "vite";
-import { CASE, CONDITION, FILING_TEXT, HIT, IDENTITY, answer, identities, uid } from "./aml-fixture.mjs";
+import { CASE, CONDITION, DECLINED_TEXT, FILING_TEXT, HIT, IDENTITY, answer, identities, uid } from "./aml-fixture.mjs";
 
 const [bundle] = await build({
   root: fileURLToPath(new URL("../", import.meta.url)), logLevel: "error",
@@ -78,7 +78,7 @@ async function mount(t, as, hash, post = () => assert.fail("unexpected command")
 
 test("S17.1 keeps its restricted view on return and puts verified data beside the candidate", async t => {
   const ui = await mount(t, "aml-officer", "/aml/cases");
-  await ui.shows("全部受限案件・共 6 筆");
+  await ui.shows("全部受限案件・共 8 筆");
   await ui.click("新命中");
   await ui.shows("新命中・共 1 筆");
   assert.ok(ui.gets.at(-1).includes("view=new_match"));
@@ -231,7 +231,7 @@ test("S17.3 a filing without a receipt is not done, and closing says what is mis
   ui.set("下次覆核日", "2099-01-31");
   await ui.click("送出調查作業");
   assert.match(ui.dialogs.at(-1), /結案不解除限制/);
-  await ui.shows("申報尚未取得收件回執，不能結案");
+  await ui.shows("申報尚未取得收件回執，也沒有有效的不申報決定，不能結案");
   assert.deepEqual(ui.posts[0].body, {
     action: "close_case", reason_code: "synthetic_close", restricted_note_asset_id: uid(700), due_at: "2099-01-31T15:59:59.000Z" });
 
@@ -242,6 +242,43 @@ test("S17.3 a filing without a receipt is not done, and closing says what is mis
   await ui.shows("原申報回執 synthetic-receipt-1");
   assert.ok(ui.text().includes("到覆核日會自動建立關聯複核"));
   assert.deepEqual([...ui.field("調查動作").options].map(node => node.value), ["open_related_review"]);
+
+  // A decision not to file is a filing matter: listed and shown in S17.3, absent from the case page.
+  ui.go("/aml/cases");
+  await ui.click("受限申報");
+  await ui.click("後續監測");
+  await until(() => ui.all("tbody tr").length === 2);
+  assert.ok(ui.text().includes("主管決定不申報") && ui.text().includes("尚未建稿"));
+  await ui.click(CASE.declined);
+  await ui.shows(DECLINED_TEXT);
+  assert.ok(ui.text().includes("不申報，改採其他處置・有效") && ui.text().includes("主管已決定不申報。") && !ui.button("決定不申報"));
+  await ui.click("返回案件明細");
+  await until(() => ui.text().includes("處理紀錄"));
+  assert.ok(!ui.text().includes(DECLINED_TEXT) && !ui.text().includes("不申報，改採"));
+});
+
+test("S17.3 a decided case waits for a filing judgement, and only a named reason and evidence settle it", async t => {
+  const ui = await mount(t, "aml-supervisor", "/aml/cases", () => problem(409, "filing_unresolved"));
+  await ui.shows("全部受限案件");
+  await ui.click("受限申報");
+  await ui.click("待核決");
+  await until(() => ui.all("tbody tr").length === 1 && ui.text().includes("尚無申報判斷"));
+  await ui.click(CASE.undecided);
+  await ui.shows("適用標準待法遵核定（TBD）");
+  ui.set("不申報的理由", DECLINED_TEXT);
+  await until(() => ui.field("不申報的理由").value === DECLINED_TEXT);
+  assert.ok(ui.button("決定不申報").disabled, "a reason alone is not a basis");
+  ui.choose("本次判斷依據", uid(700));
+  ui.accept = false;
+  await ui.click("決定不申報");
+  assert.equal(ui.posts.length, 0);
+  assert.match(ui.dialogs.at(-1), new RegExp(`${CASE.undecided}[\\s\\S]*尚未建稿[\\s\\S]*關係狀態不變`));
+  ui.accept = true;
+  await ui.click("決定不申報");
+  await until(() => ui.posts.length === 1 && ui.text().includes("申報版本或證據不符"));
+  assert.deepEqual(ui.posts.map(({ path, match, body }) => [path, match, body]), [[`/api/v1/aml/cases/${CASE.undecided}/filing`, '"4"',
+    { action: "no_filing", reason: DECLINED_TEXT, restricted_evidence_ids: [uid(700)] }]]);
+  ui.accept = false;
 });
 
 test("leaving asks about unsent text, keeps it for the same person only and never keeps evidence", async t => {
@@ -299,7 +336,7 @@ test("a business role gets the neutral status only and a direct link reveals not
   ui.go(`/aml/cases/${CASE.restricted}`);
   await delay(300);
   await until(() => ui.text().trim());
-  for (const secret of [CONDITION, FILING_TEXT, "收款與退款", "核定限制", uid(404)]) assert.ok(!ui.text().includes(secret), secret);
+  for (const secret of [CONDITION, FILING_TEXT, DECLINED_TEXT, "收款與退款", "核定限制", uid(404)]) assert.ok(!ui.text().includes(secret), secret);
   assert.ok(!ui.all("form, select").length && ui.posts.length === 0);
   t.diagnostic(ui.text().slice(0, 200));
 });

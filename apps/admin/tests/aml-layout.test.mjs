@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { CASE, CONDITION, HIT, IDENTITY, answer, identities, uid } from "./aml-fixture.mjs";
+import { CASE, CONDITION, DECLINED_TEXT, HIT, IDENTITY, answer, identities, uid } from "./aml-fixture.mjs";
 
 const dist = new URL("../dist/", import.meta.url);
 
@@ -61,7 +61,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     }
 
     const officer = await open("aml-officer", "/aml/cases");
-    await officer.main.getByText("全部受限案件・共 6 筆").waitFor();
+    await officer.main.getByText("全部受限案件・共 8 筆").waitFor();
     await officer.check("S17.1-queue");
     await officer.main.getByRole("button", { name: "未完成檢核" }).press("Enter");
     await officer.main.getByText("供應商中斷，檢核未完成").waitFor();
@@ -103,6 +103,15 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await filing.main.getByText("第 1 版・等待外部結果").first().waitFor();
     await filing.columns(".m04-filing-layout");
     await filing.check("S17.3-waiting");
+
+    const judge = await open("aml-supervisor", "/aml/cases");
+    await judge.main.getByRole("button", { name: "受限申報" }).press("Enter");
+    await judge.main.getByRole("button", { name: CASE.undecided }).press("Enter");
+    await judge.main.getByLabel("不申報的理由").fill(DECLINED_TEXT);
+    await judge.main.locator(`.m04-evidence-selection input[value="${uid(700)}"]`).press("Space");
+    assert.ok(await judge.main.getByRole("button", { name: "決定不申報" }).isEnabled());
+    await judge.columns(".m04-filing-layout");
+    await judge.check("S17.3-judgement");
 
     const sales = await open("sales", `/aml/cases/${CASE.restricted}`);
     await sales.main.getByRole("heading").first().waitFor();

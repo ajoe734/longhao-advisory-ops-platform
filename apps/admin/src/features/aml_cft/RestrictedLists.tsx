@@ -153,7 +153,7 @@ function FilingList({ api, memory, open }: ListProps) {
         <tbody>{items.map(item => <tr key={item.case_id}>
           <td><button data-case={item.case_id} onClick={() => open(item.case_id, true)}>{item.case_id}</button></td>
           <td>{FILING_STATE_LABEL[item.state]}</td>
-          <td>第 {item.revision} 版</td>
+          <td>{item.revision ? `第 ${item.revision} 版` : "尚未建稿"}</td>
           <td>{CASE_STATE_LABEL[item.case_state]}</td>
           <td>{item.next_review_due_at ? taipeiTime(item.next_review_due_at) : "未排定"}</td>
         </tr>)}</tbody>

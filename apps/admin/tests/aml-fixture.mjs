@@ -10,6 +10,7 @@ export const NOTE = "合成調查筆記：付款關係待核實";
 export const IDENTITY = "合成客戶核實資料：姓名甲、出生年 1980";
 export const HIT = "合成名單候選：姓名甲、出生年 1965";
 export const FILING_TEXT = "合成申報全文：事實時間線與適用依據";
+export const DECLINED_TEXT = "合成不申報理由：付款關係已核實";
 export const CONDITION = "合成條件：付款關係經核實";
 
 export const identities = [
@@ -41,7 +42,7 @@ function amlCase(n, state, { officer, supervisor = [], ...detail }) {
 
 const payment = n => [{ original_payment_id: uid(n + 300), policy_version: "policy-v1" }];
 const restriction = { restriction_scope: ["payment_refund"], release_conditions: [CONDITION] };
-export const CASE = { match: uid(1), returned: uid(2), escalated: uid(3), restricted: uid(4), closed: uid(5), review: uid(6) };
+export const CASE = { match: uid(1), returned: uid(2), escalated: uid(3), restricted: uid(4), closed: uid(5), review: uid(6), declined: uid(7), undecided: uid(8) };
 const cases = new Map([
   amlCase(1, "open", {
     officer: officerActions, triggers: ["new_match"], screening_ids: [uid(401)], restricted_evidence_ids: [uid(700), uid(702)],
@@ -80,6 +81,16 @@ const cases = new Map([
     original_decision: { case_id: uid(4), decision: "deny", reason_code: "synthetic_decision_deny", decided_at: later, ...restriction },
     neutral_status: { version: 3, decision: "denied", decided_at: later, expires_at: null, delivery: "published" },
   }),
+  amlCase(7, "cleared", {
+    officer: settledActions, supervisor: ["command_aml_filing"], third_party_payments: payment(7),
+    actions: [action(61, "record_investigation"), action(62, "decision_approve")],
+    neutral_status: { version: 3, decision: "approved", decided_at: later, expires_at: future, delivery: "published" },
+  }),
+  amlCase(8, "rejected", {
+    officer: settledActions, supervisor: ["command_aml_filing"], third_party_payments: payment(8), risk_level: "high",
+    actions: [action(71, "record_investigation"), action(72, "decision_deny", restriction)],
+    neutral_status: { version: 3, decision: "denied", decided_at: later, expires_at: null, delivery: "published" },
+  }),
 ].map(row => [row.body.id, row]));
 
 function caseFor(row, role) {
@@ -112,8 +123,11 @@ function revision(row, outcome) {
   };
 }
 
-const filings = new Map([[CASE.restricted, "pending"], [CASE.closed, "accepted"]]);
-const FILING_VIEW = { awaiting_receipt: "pending", monitoring: "accepted" };
+const filings = new Map([[CASE.restricted, "pending"], [CASE.closed, "accepted"], [CASE.declined, "no_filing"], [CASE.undecided, "undecided"]]);
+const NO_DRAFT = ["no_filing", "undecided"];
+const FILING_VIEW = { awaiting_decision: ["undecided"], awaiting_receipt: ["pending"], monitoring: ["accepted", "no_filing"] };
+const declined = { version: 4, revision: null, state: "no_filing", reviewer_id: supervisorId, decided_at: later,
+  reason: DECLINED_TEXT, restricted_evidence_ids: [uid(700)] };
 
 const check = (n, state, detail) => ({
   ...base, id: uid(n), version: 2, allowed_actions: [], application_id: uid(250), customer_id: uid(150), provider_ref: `synthetic-${n}`,
@@ -152,9 +166,9 @@ export function answer(role, path, query = new URLSearchParams()) {
   }
   if (path === "/aml/filings") {
     const view = query.get("view");
-    const items = [...filings].filter(([, state]) => !view || FILING_VIEW[view] === state).map(([id, state]) => {
+    const items = [...filings].filter(([, state]) => !view || FILING_VIEW[view]?.includes(state)).map(([id, state]) => {
       const { application_id, state: case_state, version, updated_at, next_review_due_at } = cases.get(id).body;
-      return { case_id: id, application_id, case_state, case_version: version, revision: 1, state, updated_at, next_review_due_at };
+      return { case_id: id, application_id, case_state, case_version: version, revision: NO_DRAFT.includes(state) ? null : 1, state, updated_at, next_review_due_at };
     });
     return ok("AmlFilingWorkList", { ...none, items });
   }
@@ -163,7 +177,8 @@ export function answer(role, path, query = new URLSearchParams()) {
   if (!row) return { schema: "Problem", status: 404, body: { ...refusal, type: "https://errors.longgood.example/not_found", title: "Not found", status: 404, code: "not_found" } };
   if (!filing) return ok("AmlCase", caseFor(row, role), 4);
   const state = filings.get(id);
-  return ok("AmlFilingHistory", { version: 4, revisions: state ? [revision(row.body, state)] : [] }, 4);
+  return ok("AmlFilingHistory", { version: 4, revisions: state && !NO_DRAFT.includes(state) ? [revision(row.body, state)] : [],
+    no_filing_decisions: state === "no_filing" ? [declined] : [] }, 4);
 }
 
 export const PATHS = [

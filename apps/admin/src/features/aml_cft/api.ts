@@ -1,6 +1,6 @@
 import type { AmlCase, AmlCaseInvestigation, AmlDeclarationReceipt, AmlScreening, ApiProblem, BusinessClearance, CaseListView,
-  CheckStatusList, CursorList, FilingCommand, FilingHistory, FilingListView, FilingRevision, FilingSummary, FilingWorkItem, Page,
-  ScreeningEntry } from "./types";
+  CheckStatusList, CursorList, FilingCommand, FilingHistory, FilingListView, FilingRevision, FilingSummary, FilingWorkItem,
+  NoFilingDecision, Page, ScreeningEntry } from "./types";
 
 export class M04ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -25,7 +25,7 @@ export interface M04Api {
   listCases(params?: { state?: string; view?: CaseListView; reference?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<AmlCase>>;
   getCase(caseId: string): Promise<Versioned<CaseSnapshot>>;
   getFiling(item: AmlCase): Promise<Versioned<FilingHistory>>;
-  commandFiling(caseId: string, etag: string, body: FilingCommand, key: string): Promise<Versioned<FilingSummary>>;
+  commandFiling(caseId: string, etag: string, body: FilingCommand, key: string): Promise<Versioned<FilingSummary | NoFilingDecision>>;
   listCheckStatuses(params?: { application_id?: string; cursor?: string; limit?: number }): Promise<CheckStatusList>;
   referThirdPartyPayment(originalPaymentId: string, key: string): Promise<Versioned<{ status: "received" }>>;
   addCaseAction(caseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<AmlCase>>;
@@ -60,7 +60,9 @@ export class FetchM04Api implements M04Api {
     const value = await this.read<FilingHistory>(response);
     const etag = response.headers.get("ETag");
     if (response.status !== 200 || !positive(value.version) || etag !== `"${value.version}"`
-      || !Array.isArray(value.revisions)) throw new Error("Invalid filing history");
+      || !Array.isArray(value.revisions) || !Array.isArray(value.no_filing_decisions)
+      || !value.no_filing_decisions.every(row => validNoFiling(row) && row.version <= value.version
+        && (row.revision ?? 0) <= value.revisions.length)) throw new Error("Invalid filing history");
     await Promise.all(value.revisions.map((row, index) => verifyRevision(item, value, row, index)));
     return { value, etag, replayed: false };
   }
@@ -70,7 +72,7 @@ export class FetchM04Api implements M04Api {
       headers: { "Content-Type": "application/json", "If-Match": etag, "Idempotency-Key": key },
       body: JSON.stringify(body),
     });
-    const value = await this.read<FilingSummary>(response);
+    const value = await this.read<FilingSummary | NoFilingDecision>(response);
     const returned = response.headers.get("ETag");
     const replay = response.headers.get("Idempotency-Replayed");
     if (response.status !== (value.state === "pending" ? 202 : 200) || returned !== `"${value.version}"`
@@ -164,6 +166,12 @@ export function validSummary(row: FilingSummary, tenant: string) {
     && (submitted ? filingId(submission_id) : submission_id === null)
     && (delivered ? receipt?.outcome === state && receipt.tenant_id === tenant && receipt.submission_id === submission_id
       && receipt.approval_sha256 === approval_sha256 && text(receipt.provider) && text(receipt.receipt_id) : receipt === null);
+}
+
+export function validNoFiling(row: NoFilingDecision) {
+  return row.state === "no_filing" && positive(row.version) && (row.revision === null || positive(row.revision))
+    && filingId(row.reviewer_id) && timestamp(row.decided_at) && text(row.reason)
+    && Array.isArray(row.restricted_evidence_ids) && row.restricted_evidence_ids.length > 0 && row.restricted_evidence_ids.every(filingId);
 }
 
 async function verifyRevision(item: AmlCase, history: FilingHistory, row: FilingRevision, index: number) {

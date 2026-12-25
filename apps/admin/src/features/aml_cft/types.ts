@@ -101,8 +101,8 @@ export interface FilingWorkItem {
   application_id: string;
   case_state: CaseState;
   case_version: number;
-  revision: number;
-  state: FilingSummary["state"];
+  revision: number | null;
+  state: FilingSummary["state"] | "undecided" | "no_filing";
   updated_at: string;
   next_review_due_at: string | null;
 }
@@ -202,7 +202,8 @@ export type FilingCommand =
   | { action: "draft"; content: string; restricted_evidence_ids: string[] }
   | { action: "correct"; content: string; restricted_evidence_ids: string[]; correction_of: number }
   | { action: "approve" | "return"; revision: number; document_sha256: string; reason: string }
-  | { action: "submit"; revision: number; approval_sha256: string };
+  | { action: "submit"; revision: number; approval_sha256: string }
+  | { action: "no_filing"; reason: string; restricted_evidence_ids: string[] };
 
 interface FilingChannel {
   tenant_id: string;
@@ -245,7 +246,19 @@ export interface FilingRevision extends FilingSummary {
   received_at: string | null;
 }
 
+// A supervisor's decision on the whole case. A later draft reopens the question.
+export interface NoFilingDecision {
+  version: number;
+  revision: number | null;
+  state: "no_filing";
+  reviewer_id: string;
+  decided_at: string;
+  reason: string;
+  restricted_evidence_ids: string[];
+}
+
 export interface FilingHistory {
   version: number;
   revisions: FilingRevision[];
+  no_filing_decisions: NoFilingDecision[];
 }

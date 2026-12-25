@@ -31,6 +31,9 @@ m04 = fixtures.m04.__wrapped__()
 case = case_id.__wrapped__(m04, officer, fixtures.adapter.__wrapped__())
 flow = Scenario(m04, case, officer, reviewer)
 controller = M04Controller(flow.service)
+if sys.argv[1:] == ["deny"]:
+    flow.service.decide_aml_case(reviewer, case, {"decision": "deny", "risk_level": "high", "reason_code": "synthetic",
+        "restricted_evidence_ids": [fixtures.EVIDENCE_2]}, expected_version=1, idempotency_key="decide-01")
 print(json.dumps({"id": case, "actors": {k: v.actor_id for k,v in actors.items()}, "asset": fixtures.EVIDENCE_2}))
 for line in sys.stdin:
     req = json.loads(line)
@@ -42,8 +45,8 @@ for line in sys.stdin:
     print(json.dumps({**asdict(res), "submissions": len(flow.provider.submissions), "lookups": len(flow.provider.lookups)}))
 `;
 
-async function fixture(t) {
-  const child = spawn("python3", ["-u", "-c", driver], {
+async function fixture(t, ...setup) {
+  const child = spawn("python3", ["-u", "-c", driver, ...setup], {
     cwd: fileURLToPath(new URL(".", import.meta.url)), stdio: ["pipe", "pipe", "inherit"],
   });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -78,8 +81,8 @@ async function fixture(t) {
       calls.push(call);
       const response = await backend.intercept?.(call);
       if (response) return response;
-      assert.ok(path === url || path === url + "/filing", path);
-      const operation = path === url ? "get_aml_case" : method === "GET" ? "get_aml_filing" : "command_aml_filing";
+      assert.ok([url, url + "/filing", url + "/actions"].includes(path), path);
+      const operation = path === url ? "get_aml_case" : path === url + "/actions" ? "add_aml_case_action" : method === "GET" ? "get_aml_filing" : "command_aml_filing";
       child.stdin.write(JSON.stringify({ operation, headers: call.headers, body: init.body && JSON.parse(init.body), channel }) + "\n");
       const result = await read();
       call.result = result;
@@ -638,3 +641,73 @@ if (process.env.GITHUB_ACTIONS === "true" && process.env.UX5_SHA && process.env.
     await writeFile(join(out, "effects-aml-filing.json"), JSON.stringify({ sha, synthetic: true, effects }, null, 2));
   });
 }
+
+test("closing needs a receipt or a supervisor's decision not to file, and a new draft reopens that decision", async t => {
+  const server = await fixture(t, "deny");
+  const ui = await mount(t, server);
+  const field = label => [...ui.window.document.querySelectorAll("#main label")].find(node => node.textContent.startsWith(label))
+    ?.querySelector("input, select, textarea");
+  const set = (label, value) => {
+    const node = field(label);
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value").set.call(node, value);
+    node.dispatchEvent(new ui.window.Event(node.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+  };
+  const close = async () => {
+    set("調查動作", "close_case");
+    await until(() => field("下次覆核日"));
+    set("調查或處置理由", "synthetic_close");
+    set("下次覆核日", "2099-01-31");
+    ui.find('.m04-filing input[type="radio"]').click();
+    await ui.click("送出調查作業");
+  };
+  const decline = async value => {
+    const details = field("不申報的理由").closest("details");
+    if (!details.open) details.querySelector("summary").click();
+    set("不申報的理由", value);
+    details.querySelector("input[type=checkbox]").click();
+    await ui.click("決定不申報");
+  };
+  const commands = action => server.posts().filter(call => JSON.parse(call.body).action === action);
+
+  await ui.enter();
+  await ui.shows("主管也沒有決定不申報，目前不能結案");
+  assert.equal(ui.button("決定不申報"), undefined, "an officer cannot decide it");
+  await close();
+  await ui.shows("主管尚未判斷本案是否申報，不能結案");
+
+  // The answer is lost once. The original request is checked with its own key, never sent as a second decision.
+  await ui.enter("reviewer");
+  assert.ok(ui.text().includes("適用標準待法遵核定（TBD）") && ui.button("決定不申報").disabled);
+  let lost = false;
+  server.after = call => {
+    if (lost || !call.body || JSON.parse(call.body).action !== "no_filing") return null;
+    lost = true;
+    throw new TypeError("lost response");
+  };
+  await decline("合成理由：無可疑事實，維持關係限制");
+  await until(() => ui.text().includes("請先重讀申報紀錄，再核對原請求"));
+  await ui.click("重讀申報紀錄");
+  await ui.click("核對原請求");
+  await until(() => commands("no_filing")[1]?.result);
+  await until(() => ui.text().includes("不申報，改採其他處置・有效") && !ui.button("核對原請求"));
+  const [first, again] = commands("no_filing");
+  assert.deepEqual([again.body, again.headers["idempotency-key"], again.headers["if-match"], again.result.headers["Idempotency-Replayed"]],
+    [first.body, first.headers["idempotency-key"], first.headers["if-match"], "true"]);
+  assert.equal(ui.button("決定不申報"), undefined, "nothing is left to decide");
+
+  await ui.enter("officer");
+  await ui.shows("主管已決定不申報。");
+  assert.ok(ui.text().includes("合成理由：無可疑事實，維持關係限制"));
+  await ui.draft(content);
+  await ui.shows("不申報，改採其他處置・已有新稿，須重新判斷");
+  assert.ok(ui.text().includes("目前不能結案"));
+  await ui.enter("reviewer");
+  await decline("合成理由：新稿內容不構成可疑事實");
+  await ui.shows("不申報，改採其他處置・有效");
+  assert.equal(ui.button("核准此版本"), undefined, "the judged draft is withdrawn");
+  await ui.enter("officer");
+  await close();
+  await until(() => ui.text().includes("已受限結案"));
+  assert.equal(commands("no_filing").length, 3);
+  assert.equal(commands("close_case").at(-1).result.body.state, "closed");
+});

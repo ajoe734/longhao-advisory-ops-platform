@@ -49,7 +49,7 @@ const nextStep: Record<InvestigationAction, string> = {
   request_information: "案件轉為審查中，並產生對客中性補證要求，由客戶網站接收。",
   escalate: "送主管核決。建議不是核決，關係狀態不變。",
   open_related_review: "建立一筆連到本案的新複核案。本案核決、限制與歷史都不變，新核決成立前維持原狀態。",
-  close_case: "關係處置、申報回執與下次覆核都交代後才能結案。結案不解除限制，紀錄繼續受限保存。",
+  close_case: "關係處置、申報回執或主管的不申報決定，以及下次覆核都交代後才能結案。結案不解除限制，紀錄繼續受限保存。",
 };
 
 type OfficerFields = {

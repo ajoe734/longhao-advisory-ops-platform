@@ -728,15 +728,19 @@ def test_restriction_review_filing_and_closing_survive_restart(pg, monkeypatch):
 
     version = detail["version"]
     draft = _command(pg.service(), review, dict(DRAFT, restricted_evidence_ids=[NOTE]), version, "draft-review").data
-    listed, = pg.service().list_aml_filings(OFFICER, view="awaiting_decision").data["items"]
-    assert (listed["case_id"], listed["revision"], listed["state"]) == (review, 1, "draft")
+
+    def filing_work(**view):
+        return {row["case_id"]: (row["revision"], row["state"]) for row in pg.service().list_aml_filings(OFFICER, **view).data["items"]}
+
+    waiting = filing_work(view="awaiting_decision")
+    assert (waiting[review], waiting[original]) == ((1, "draft"), (None, "undecided"))
     ready = _command(pg.service(), review, dict(action="approve", revision=1, reason=REASON,
                      document_sha256=draft["document_sha256"]), version + 1, "approve-review", REVIEWER).data
     decide(review, "approve")
     due = utc_now() + timedelta(days=30)
     with pytest.raises(ConflictError, match="receipt"):
         act(review, "close_case", due_at=due.isoformat())
-    assert ready["state"] == pg.service().list_aml_filings(OFFICER).data["items"][0]["state"] == "approved"
+    assert ready["state"] == filing_work()[review][1] == "approved"
 
     # The other decided case never had a filing. A supervisor has to say so before it closes.
     with pytest.raises(ConflictError) as undecided:
@@ -809,7 +813,9 @@ def test_decision_not_to_file_is_read_back_and_binds_to_the_drafts_it_judged(eit
         assert error.value.code == code
 
     def listed():
-        return [(row["revision"], row["state"]) for row in either.service().list_aml_filings(OFFICER).data["items"]]
+        # The PostgreSQL seed also holds an older decided case.
+        return [(row["revision"], row["state"]) for row in either.service().list_aml_filings(OFFICER).data["items"]
+                if row["case_id"] == case]
 
     refused("filing_undecided")
     assert listed() == [(None, "undecided")]
