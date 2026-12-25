@@ -241,7 +241,11 @@
         "masked_email": null,
         "masked_phone": null
       },
-      "sources": []
+      "sources": [],
+      "identity_review": {
+        "pending": false,
+        "case_ids": []
+      }
     }
   },
   "receive_legendflow_registration": {
@@ -322,6 +326,130 @@
       "reason_code": "synthetic_reason_code",
       "state": "queued",
       "provider_reference": null
+    }
+  },
+  "list_legendflow_registrations": {
+    "module": "M01",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "get_registration_review": {
+    "module": "M01",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "version": 1,
+      "state": "unsubmitted",
+      "inconsistency_codes": [],
+      "review_state": "awaiting_review",
+      "blockers": [],
+      "allowed_actions": [],
+      "versions": [
+        {
+          "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+          "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+          "version": 1,
+          "created_at": "2026-11-22T00:00:00Z",
+          "updated_at": "2026-11-22T00:00:00Z",
+          "allowed_actions": [],
+          "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+          "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+          "event_version": 1,
+          "submission_state": "unsubmitted",
+          "state": "unsubmitted",
+          "occurred_at": "2026-11-22T00:00:00Z",
+          "attachments": [],
+          "consents": [],
+          "inconsistency_codes": [],
+          "duplicate_review_case_ids": []
+        }
+      ],
+      "reviews": [],
+      "checks": [],
+      "conflicts": [],
+      "investigations": [],
+      "doubts": [],
+      "company_returns": [],
+      "corrections": [],
+      "answers": [],
+      "customer_messages": null
+    }
+  },
+  "complete_registration_review": {
+    "module": "M01",
+    "request": {
+      "conclusion": "accepted"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "registration_version": 1,
+      "reviewer_id": "971b8651-7f00-5d50-8258-8c145a53d9e5",
+      "conclusion": "accepted",
+      "item_codes": [],
+      "reason_code": null,
+      "ruleset_version": "synthetic_ruleset_version",
+      "reviewed_at": "2026-11-22T00:00:00Z"
+    }
+  },
+  "request_registration_sync_investigation": {
+    "module": "M01",
+    "request": {
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "registration_version": 1,
+      "source_event_id": "52f35115-7769-5a00-ad5a-041965559783",
+      "asset_ids": [],
+      "reason_code": "synthetic_reason_code",
+      "requested_by": "65d2e998-abc6-50fe-8e10-32978320812f",
+      "state": "open",
+      "resolution_reason": null,
+      "resolved_by": null,
+      "resolved_at": null
+    }
+  },
+  "resolve_registration_sync_investigation": {
+    "module": "M01",
+    "request": {
+      "outcome": "repaired",
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "registration_version": 1,
+      "source_event_id": "52f35115-7769-5a00-ad5a-041965559783",
+      "asset_ids": [],
+      "reason_code": "synthetic_reason_code",
+      "requested_by": "65d2e998-abc6-50fe-8e10-32978320812f",
+      "state": "open",
+      "resolution_reason": null,
+      "resolved_by": null,
+      "resolved_at": null
     }
   },
   "create_contract_package": {

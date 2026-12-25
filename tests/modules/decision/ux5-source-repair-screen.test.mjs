@@ -1,6 +1,7 @@
 // S05.1 and S05.2 mounted in jsdom from the product build. Only fetch is synthetic.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -218,7 +219,7 @@ test("S05.2 asks for named items and a reply time, never just a note", async (t)
   };
   await click("確認送出");
   assert.deepEqual(api.posts()[0].body, {
-    action: "request_evidence", reason: "請補件", due_at: "2099-01-01T09:00:00+08:00",
+    action: "request_evidence", reason: "請補件", due_at: "2099-01-01T01:00:00.000Z",
     items: [{ field: "risks", data_period: "2026-11" }, { field: "evidence" }],
   });
   assert.match(document.querySelector('[data-state="returned"]').textContent, /風險說明，資料期 2026-11；來源附件.*平台不代填原始內容.*要求回覆時間/);
@@ -466,4 +467,95 @@ test("S05.1 names what a refused first receipt lacks, and shows when the source 
   assert.doesNotMatch(text(), /待查隔離/);
   assert.equal(document.querySelector("details").open, false);
   assert.deepEqual(api.posts(), [], "nobody fills in the original content here");
+});
+
+const command = {
+  request_evidence: async () => { await fill(field("缺少的欄位"), "risks"); return field("要求回覆時間（台北時間）"); },
+  set_deadline: async () => field("處理期限（台北時間）"),
+};
+async function draftDue(action, due) {
+  await fill(field("選擇操作"), action);
+  await fill(field("操作原因"), "核定期限（合成）");
+  await fill(await command[action](), due);
+}
+function inZone(t, zone) {
+  const before = process.env.TZ;
+  t.after(() => { if (before === undefined) delete process.env.TZ; else process.env.TZ = before; });
+  process.env.TZ = zone;
+  assert.equal(Intl.DateTimeFormat().resolvedOptions().timeZone, zone);
+}
+
+test("both deadline commands send what the published contract and the real route accept, from any browser zone", async (t) => {
+  // New York skips 02:30 on 8 March 2099, so a conversion through the browser's own zone cannot pass.
+  const due = "2099-03-08T02:30", sent = [];
+  for (const zone of ["Asia/Taipei", "UTC", "America/New_York"]) await t.test(zone, async (t) => {
+    inZone(t, zone);
+    for (const action of Object.keys(command)) {
+      const state = { detail: detail({ allowed_actions: [action] }) };
+      const api = server(state);
+      const view = await show(t, api, { initialCase: ID });
+      await draftDue(action, due);
+      state.post = () => Response.json(state.detail);
+      await click("確認送出");
+      const [{ body }] = api.posts();
+      assert.equal(Date.parse(body.due_at), Date.parse("2099-03-07T18:30:00Z"), action);
+      sent.push(body);
+      await view.close();
+    }
+  });
+  assert.equal(sent.length, 6);
+  // The same command with a local offset proves that the check below can refuse.
+  const offset = Object.keys(command).map((action) => ({ ...sent.find((body) => body.action === action), due_at: `${due}:00+08:00` }));
+  const run = spawnSync("python3", [fileURLToPath(new URL("ux5_screen_commands.py", import.meta.url))], {
+    input: JSON.stringify([...sent, ...offset]), encoding: "utf8", cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    env: { ...process.env, PYTHONPATH: ".:apps/api/src", PYTHONDONTWRITEBYTECODE: "1", LONGHAO_DECISION_SQLITE_PATH: ":memory:" },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const answers = JSON.parse(run.stdout.trim().split("\n").at(-1));
+  for (const answer of answers.slice(0, 6)) {
+    assert.deepEqual([answer.contract, answer.status, answer.code], [[], 200, null], answer.action);
+    assert.equal(Date.parse(answer.due_at), Date.parse("2099-03-07T18:30:00Z"));
+  }
+  for (const answer of answers.slice(6)) {
+    assert.deepEqual([answer.contract, answer.status, answer.code], [["due_at"], 422, "DECISION_SCHEMA_INVALID"], answer.action);
+  }
+});
+
+for (const action of Object.keys(command)) {
+  test(`an unanswered ${action} comes back in Taipei time and is replayed unchanged`, async (t) => {
+    inZone(t, "America/New_York");
+    const state = { detail: detail({ allowed_actions: [action] }), post: () => refusal(503, "DECISION_PERSISTENCE_UNAVAILABLE", "未完成") };
+    const api = server(state);
+    answers(true);
+    await show(t, api, { initialCase: ID });
+    await draftDue(action, "2099-01-01T09:00");
+    await click("確認送出");
+    await click("返回佇列");
+    await click(event.event_id);
+    assert.equal(field(action === "set_deadline" ? "處理期限" : "要求回覆時間").value, "2099-01-01T09:00");
+    assert.doesNotMatch(text(), /時間必須晚於現在/);
+    state.post = () => Response.json(state.detail);
+    await click("重送原操作");
+    const [lost, replay] = api.posts();
+    assert.equal(Date.parse(lost.body.due_at), Date.parse("2099-01-01T01:00:00Z"));
+    assert.deepEqual([replay.body, replay.headers["Idempotency-Key"], replay.headers["If-Match"]],
+      [lost.body, lost.headers["Idempotency-Key"], lost.headers["If-Match"]]);
+  });
+}
+
+test("an empty or impossible deadline is shown without failing and is never sent", async (t) => {
+  for (const action of Object.keys(command)) for (const due of ["", "12026-01-01T09:00", "2099-02-30T09:00", "2099-01-01T25:00", "未定"]) {
+    const drafts = new Map([[`decision-case:${ID}`, JSON.stringify({
+      action, reason: "核定期限（合成）", report: "", analyst: "", target: "", anomaly: "", due, seenVersion: 1,
+      items: [{ field: "risks", data_period: "", reference: "", note: "" }],
+    })]]);
+    const api = server({ detail: detail({ allowed_actions: [action] }), post: () => assert.fail("sent " + due) });
+    const view = await show(t, api, { initialCase: ID, drafts });
+    assert.equal(field("操作原因").value, "核定期限（合成）", "the stored draft is on screen");
+    assert.ok(button("確認送出").disabled, `${action} ${due}`);
+    await act(async () => document.querySelector(".decision-detail form").dispatchEvent(
+      new window.Event("submit", { bubbles: true, cancelable: true })));
+    assert.deepEqual(api.posts(), [], `${action} ${due}`);
+    await view.close();
+  }
 });
