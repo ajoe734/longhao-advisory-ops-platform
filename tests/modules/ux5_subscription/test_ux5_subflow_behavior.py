@@ -1236,6 +1236,48 @@ def test_uc04_b_e01_terms_change_during_remediation_blocks_approving_old_version
     assert len(harness.m02_state().contracts) == contracts_before
 
 
+@pytest.mark.parametrize("item", ["contract_terms", "customer_signature"])
+def test_uc04_b_e01_a_signature_returned_for_signing_again_cannot_be_accepted(harness, item):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+
+    def decide(**values):
+        current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+        harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+            "package_version_id": harness.model_package_id, "customer_signature_id": sig_id, "reason_code": "returned", **values,
+        }, etag=current.etag)
+        harness.world.tick()
+
+    # A later return for something else does not make the returned signature usable again.
+    for items in ([item], ["service_capacity"]):
+        decide(decision="request_changes", correction_items=items)
+        refused = harness.accept_app(app_id, harness.model_package_id, sig_id, gates, expect=(409,))
+        assert refused.body["code"] == "customer_signature_superseded"
+    assert harness.m02_state().contract_by_application.get((harness.world.tenant_id, app_id)) is None
+    assert harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body["company_acceptance"] == "changes_requested"
+
+    decide(decision="reject")
+    assert harness.call("member-a", "GET", f"{SUB_APPS}/{app_id}").body["company_acceptance"] == "rejected"
+
+
+def test_uc04_b_n01_a_return_that_needs_no_new_signature_is_accepted_on_the_original_one(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+        "decision": "request_changes", "package_version_id": harness.model_package_id, "customer_signature_id": sig_id,
+        "reason_code": "capacity", "correction_items": ["service_capacity"],
+    }, etag=current.etag)
+    harness.world.tick()
+    assert harness.accept_app(app_id, harness.model_package_id, sig_id, gates).body["contract_id"]
+
+
 @pytest.mark.xfail(
     strict=True,
     raises=SpecGap,

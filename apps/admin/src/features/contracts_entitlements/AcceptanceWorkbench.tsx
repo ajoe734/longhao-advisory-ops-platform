@@ -78,7 +78,11 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
 
   const missing = GATE_KEYS.filter(key => key !== "payment" && !PASSING.has(gates[key]));
   const { references } = gates;
-  const allGatesPass = !missing.length
+  // A signature returned for new terms or signing cannot carry an acceptance; the server refuses it too.
+  const resign = !!review?.decisions.some(row => row.decision === "request_changes"
+    && row.correction_items?.some(item => item === "contract_terms" || item === "customer_signature")
+    && row.decision_evidence_ids.includes(references.customerSignatureId ?? ""));
+  const allGatesPass = !missing.length && !resign
     && Boolean(references.kycSubmissionId && references.suitabilityAssessmentId && references.businessClearanceId);
   const acceptance = state.kind === "conflict" || state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
   const alreadyAccepted = Boolean(applicationStatus?.companyAcceptedAt) || applicationStatus?.applicationState === "accepted";
@@ -128,6 +132,7 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
         <dt>契約包版本</dt><dd>{review.package_version_id}</dd>
         <dt>適用範圍</dt><dd>只適用本申辦，不影響同客戶其他契約</dd>
         <dt>待決原因</dt><dd>{alreadyAccepted ? "無，公司已承接" : missing.length ? missing.map(key => GATE_LABELS[key]).join("、") + "尚未通過"
+          : resign ? "原簽署已退回，等待客戶重新簽署"
           : "必要審查已具備，待確認服務容量與承接決定"}</dd>
         <dt>已收款處理</dt><dd>{paid ? <>原款項 {review.payment_id}。已收款不是必須承接的理由；不承接時沿原筆交財會處理，不另建應收</> : "尚無已確認款項"}</dd>
       </dl>}
@@ -138,7 +143,7 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
         <caption>承接條件：必要審查全部通過才可承接；收款不是承接前提</caption>
         <thead><tr><th scope="col">項目</th><th scope="col">狀態</th><th scope="col">依據紀錄</th></tr></thead>
         <tbody>
-          <tr><th scope="row">客戶簽署</th><td>{references.customerSignatureId ? "已核驗" : "尚未具備"}</td><td>{references.customerSignatureId ?? "尚未建立"}</td></tr>
+          <tr><th scope="row">客戶簽署</th><td>{resign ? "已退回，待重新簽署" : references.customerSignatureId ? "已核驗" : "尚未具備"}</td><td>{references.customerSignatureId ?? "尚未建立"}</td></tr>
           {GATE_KEYS.map(key => <tr key={key}><th scope="row">{GATE_LABELS[key]}</th><td>{GATE_VALUES[gates[key]] ?? gates[key]}</td>
             <td>{{ kyc: references.kycSubmissionId, suitability: references.suitabilityAssessmentId,
               clearance: references.businessClearanceId, payment: review?.payment_id }[key] ?? "尚未建立"}</td></tr>)}
@@ -163,7 +168,8 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
             <p>容量目前沒有核定的系統來源（待核定），由承接人依主管確認判斷。</p>
           </fieldset>
           {capacity === "none" && <p role="alert">無法承接。請退回補正重新約定起始，或作成不承接；不可先開通再補足人員。</p>}
-          {!allGatesPass && <p role="alert">尚有必要審查未通過，無法承接；仍可退回補正或不承接。</p>}
+          {resign ? <p role="alert">原簽署已退回補正，客戶重新簽署前無法承接；仍可退回補正或不承接。</p>
+            : !allGatesPass && <p role="alert">尚有必要審查未通過，無法承接；仍可退回補正或不承接。</p>}
           <label>約定服務起始（臺北時間{capacity === "later_start" ? "" : "，留空為承接時"}）
             <input type="datetime-local" readOnly={locked} required={capacity === "later_start"} value={startsAt} onChange={event => setStartsAt(event.target.value)} /></label>
           {capacity === "later_start" && <label>客戶同意新起始的證據 ID

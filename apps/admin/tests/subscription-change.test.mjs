@@ -182,10 +182,11 @@ test("a declined paid case and a terminated contract each show the money separat
   assert.match(timeline, /權益截止2026年12月21日.*終止已生效.*退款狀態結果待查/);
 });
 
-const receipt = decision => Response.json({
+const receiptRow = decision => ({
   id: uuid(11), tenant_id: uuid(4), application_id: appId, actor_id: staff.actor_id, version: 1, decision, allowed_actions: [],
   decided_at: at, created_at: at, updated_at: at, decision_evidence_ids: [uuid(7)], intended_effective_at: null, contract_id: null,
-}, { headers: { ETag: '"1"' } });
+});
+const receipt = decision => Response.json(receiptRow(decision), { headers: { ETag: '"1"' } });
 
 const acceptor = { ...staff, key: "acceptor", roles: ["company_acceptor"] };
 const acceptance = "POST " + appUrl + "/company-acceptance";
@@ -277,6 +278,33 @@ test("a return names what to correct and by whom, and a refusal follows the orig
   await until(() => declined.posts.length === 1, "refusal sent");
   assert.equal(declined.posts[0].body.decision, "reject");
   assert.equal("correction_items" in declined.posts[0].body, false);
+});
+
+test("a signature returned for new terms cannot carry an acceptance, but the case can still be refused", async t => {
+  const row = (id, items, evidence) => ({ ...receiptRow("request_changes"), id, correction_items: items, decision_evidence_ids: [evidence] });
+  const sheet = decisions => ({ ["GET " + appUrl + "/company-acceptance"]: () =>
+    Response.json({ ...review, decisions }, { headers: { ETag: '"7"' } }) });
+  const fill = async ui => {
+    ui.pick("確認承接");
+    await ui.waitFor("服務負責人與容量");
+    ui.pick("已確認合資格人員與容量");
+    ui.type("理由代碼", "CASE_CHECK");
+    await delay(20);
+  };
+  const signature = review.customer_signature_id;
+  const held = await open(t, { routes: { [acceptance]: () => receipt("reject"),
+    ...sheet([row(uuid(71), ["service_capacity"], signature), row(uuid(70), ["contract_terms"], signature)]) } });
+  await fill(held);
+  assert.match(held.text(), /原簽署已退回，等待客戶重新簽署/);
+  assert.match(held.text(), /客戶重新簽署前無法承接；仍可退回補正或不承接/);
+  assert.ok(submitButton(held).disabled);
+  held.pick("不承接");
+  await until(() => !submitButton(held).disabled, "refusal stays possible");
+
+  // A return of an older signature, or one that needs no signing, does not hold the current one.
+  const free = await open(t, { routes: sheet([row(uuid(71), ["service_capacity"], signature), row(uuid(70), ["contract_terms"], uuid(72))]) });
+  await fill(free);
+  await until(() => !submitButton(free).disabled, "acceptance");
 });
 
 for (const [name, reply, message] of [

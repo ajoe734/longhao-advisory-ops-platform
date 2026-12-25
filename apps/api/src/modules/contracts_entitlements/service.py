@@ -55,6 +55,8 @@ _PENDING_STATES = {"pending_company_acceptance"}
 _AMENDMENT_TYPES = {"upgrade", "renewal", "scope_change"}
 # Terms the customer must confirm again; staff cannot change them on their own.
 _CORRECTION_ITEMS = {"customer_data", "customer_signature", "suitability", "contract_terms", "service_capacity", "start_date"}
+# Returned for one of these, the application needs a new customer signature.
+_RESIGN_ITEMS = {"customer_signature", "contract_terms"}
 _CONSENT_TERMS = ("offer_version", "quantity", "billing_interval", "quoted_price")
 _RETURN_ROUTES = {"application_progress", "member_contracts"}
 _MEDIA_TYPES = {"application/pdf", "application/json", "text/plain", "image/jpeg", "image/png"}
@@ -543,6 +545,9 @@ class ContractsEntitlementsService:
 
             if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "service_activation"):
                 raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
+            if any(row.customer_signature_id == customer_signature_id and not _RESIGN_ITEMS.isdisjoint(row.evidence_snapshot.get("correction_items", ()))
+                   for (tenant, _), row in state.acceptance_decisions.items() if tenant == context.tenant_id):
+                raise ConflictError("the customer has to sign again after this signature was returned", code="customer_signature_superseded")
             decision = AcceptanceDecision(
                 id=new_id(), tenant_id=context.tenant_id, application_id=application_id, customer_signature_id=customer_signature_id,
                 decision="accept", decided_by=context.actor_id, decided_at=now, safe_reason_code=reason_code,
