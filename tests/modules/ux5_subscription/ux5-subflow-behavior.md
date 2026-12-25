@@ -226,7 +226,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | --- | --- | --- |
 | A-E01 簽署缺失或版本錯誤 | 已符合：區分待簽、待查、未成立，可查原簽署 | P `a_e01_*`；D |
 | A-E02 起始日未到 | 已符合：到期自動重驗後啟用一次 | P `a_e02_*`；S |
-| B-E01 補正期間改服務 | **部分符合**：舊版不可承接。原案改版與重簽受 G4 阻擋 | P `b_e01_*` |
+| B-E01 補正期間改服務 | **部分符合**：舊版不可承接；因條款或簽署退回的原簽署也不可承接（8.4.1）。原案改版與重簽受 G4 阻擋 | P `b_e01_*`；D `a signature returned *` |
 | B-E02 已付款但不承接 | 已符合 M02 範圍：保留原款項並建立一筆退款評估。無契約款項的 M14 退款仍受 `payment_invoice_not_found` 阻擋，須由 `UX5-REFUND` 處理 | P `b_e02_*`；D |
 | C-E01 查原結果仍未知 | 已符合：查明前不重送。升級故障只標示，未接 `UX5-OPS` | P `c_e01_*`；S；L |
 | C-E02 恢復前契約已終止 | 已符合 | P `c_e02_*`；S |
@@ -266,6 +266,14 @@ S04.1 的 KYC、適合度阻塞項只顯示負責人。這兩項原工作的讀�
   - `contracts_entitlements/service.py`：`create_customer_signature`、`decide_company_acceptance`、`get_company_acceptance_review` 改以目前版本的簽署為準。
   - `subscriptions/service.py`：`Selection` 保留版本鏈，`guard_terms` 核對目前版本。
 - M01 兩個檔案由 `UX5-PROFILE` 單一寫入，本分支未修改。
+
+#### 8.4.1 已退回重簽的原簽署仍可承接（已修）
+
+- **重現**：申辦完成簽署與審查後，承接人以 `contract_terms` 或 `customer_signature` 退回補正，接著用同一份簽署送出承接。`77266e17` 回 `200` 並建立契約，等於略過補正。
+- **原因**：`decide_company_acceptance` 只核對簽署屬於本申辦與契約包版本，沒有核對先前的退回決定。原有 `b_e01` 測試同時更換了報價，因此只驗到條款不符。
+- **修正**：`contracts_entitlements/service.py` 對這兩種退回所指的簽署回 `409 customer_signature_superseded`，之後再以其他項目退回也不會解除。S04.2 顯示「已退回，待重新簽署」並停用承接，退回補正與不承接仍可用。契約檔未變更，`409` 原已列在此命令的回應中。
+- **不受影響**：退回項目不需重簽時（例如服務容量），仍可用原簽署承接。適合度與客戶資料退回後，由承接人依目前審查結果重新判斷。
+- **限制**：G4 完成前，客戶無法在原案重簽，這類申辦只能不承接，或由客戶放棄後重新申辦。
 
 ### 8.5 契約變更
 
@@ -320,10 +328,26 @@ S04.1 的 KYC、適合度阻塞項只顯示負責人。這兩項原工作的讀�
 
 後兩項在寫入範圍補上後，由 `3be43fdb` 改為驗證正確終態，見[退款子流程文件的修復紀錄](../refund/ux5-refund-subflow-behavior.md#修復紀錄g1g6)。
 
+**同步 dev 與 8.4.1 修正後，本機**：`9ce3ca67`，已合併 `origin/dev@4a331bb4`（含 #563、#570）。以 `PYTHONPATH=.:apps/api/src` 執行，尚未跑託管 CI。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| 修正前 `77266e17` 放入新測試，`pytest tests/modules/ux5_subscription -k "returned_for_signing or needs_no_new_signature"` | 1 | 2 failed（承接回 `200`）、1 passed（不需重簽的對照案例） |
+| 修正前 `77266e17` 放入新測試，`node --test apps/admin/tests/subscription-change.test.mjs` | 1 | 16 passed、1 failed（只有新增案例） |
+| `pytest tests/modules/ux5_subscription` | 0 | 35 passed、1 xfailed（G4） |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest tests/modules/refund` | 0 | 19 passed、21 xfailed（屬 `UX5-REFUND`） |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py` | 0 | 56 passed |
+| `node --test apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 0 | 43 passed、2 skipped（不算通過） |
+| `validate_contracts.py`、`validate_docs.py`、`validate_sql.py`、`tsc -b` | 0 | 通過 |
+| `check_public_repository.py`（乾淨 clone） | 0 | 通過。工作樹內直接執行會因未追蹤的本機 `apps/admin/node_modules` 連結失敗 |
+
+合併時 `api/openapi.yaml`、`api/schema-index.json` 由產生器重建，`openapi.yaml` 與兩側逐項比對 690 個操作與元件，沒有遺失。`qa/test-catalog.json` 的模組案例數改為合併後實際的 214。
+
 ### 8.7 尚未完成
 
 - G4，等待 PR #558 合併與寫入範圍。本卡的測試中只剩這項以 `strict xfail` 鎖定。
-- 與 `origin/dev@9c8f22a1`（#570，公開檢查改為拒絕外部、絕對與失效的符號連結）合併後的檢查尚未執行。本分支沒有追蹤任何符號連結；G4 開工時同步 dev 再跑。
+- 合併 `origin/dev@4a331bb4` 與 8.4.1 之後的版本尚未執行託管 CI，只有 8.6 所列的本機檢查。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
 - 申辦綁定與開通同步仍在記憶體。DEV-5 提案尚無 `backfilled_at`、`next_check_at`、`escalation_required_at`、`retried_at` 欄位。
 - 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
