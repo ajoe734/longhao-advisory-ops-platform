@@ -332,6 +332,25 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 - **測試客戶沒有網站收件**：PR #558 本來就會擋下未核對的網站收件。若帶收件，案例會因別的原因轉為通過，看不出接線是否完成。
 - **接線時須補的案例**：有網站收件的客戶，在新版核對完成後可以承接；沒有網站收件的客戶如何解除疑點，依 `UX5-PROFILE` 交接的入口定義補上。
 
+##### G11 與 `afe4604a` 的接線核對（靜態）
+
+2026-12-25 依 PR #558 候選 `afe4604ae5679bf6bb6ea3f7916b7afd33822ea1` 與本分支 `15bb8c3e` 的原始碼核對。兩個版本**沒有合併執行**，以下不是測試結果。
+
+**已對上**：`request_correction_for_company_return` 以決定編號去重，取消後仍保留疑點。沒有網站收件時由 `returns_without_receipt` 擋住新申辦，`project_kyc_gate` 會把 M02 的 KYC 條件設為 `refresh_required`。其他退回原因回 `not_applicable`。這些都符合本節預期，N2 對照表的結論也不變。
+
+**接線前須先補**：
+
+| 缺口 | 依據 | 影響 | 建議分工 |
+| --- | --- | --- | --- |
+| 承接人沒有指明要更正哪些項目 | M01 規定 `customer_data` 必須帶 1 至 20 個 `requested_fields`。`CompanyAcceptanceRequest` 與 S04.2 沒有這個欄位 | 直接接線一律得到 `422 validation_failed`，疑點不會保存 | 本卡：命令新增 `requested_fields`，只在含 `customer_data` 時必填；S04.2 新增選擇項目 |
+| 承接人看不到可選項目 | `_authorize_registration_reader` 與 `_ANSWER_READERS` 都沒有 `company_acceptor` | S04.2 無法列出題號、檔案或區段，只能手填代碼 | `UX5-PROFILE`：提供只含項目代碼與名稱、不含答案的讀取入口 |
+| 沒有網站收件時仍要求項目 | `_codes(..., 1)` 在查收件之前執行 | 這正是 G11 現有案例的情境。沒有原件可選，卻必須填一項 | `UX5-PROFILE`：沒有收件時允許空清單，仍記為 `held`／`no_registration` |
+| 決定與更正要求分兩次寫入 | M01 可能回 `422 item_not_in_original` 或暫時失敗，此時 M02 決定已成立 | 決定已記錄，疑點卻沒有保存，後續申辦不受阻擋 | 本卡：決定成立前先核對項目；同一交易寫入待送工作，以原 `decision_id` 重試。未確認前，同一客戶的新承接一併擋下 |
+
+**須增加的案例**：未選項目時拒絕且沒有副作用；M01 暫時失敗後以原決定重試，只有一筆要求；重試完成前，新申辦不得承接。
+
+**試合併**（`git merge-tree`，未寫入工作樹）：只有 `api/openapi.yaml`、`api/schema-index.json`、`qa/test-catalog.json` 衝突。前兩個由產生器重建，第三個重算案例數；產品碼沒有文字衝突。
+
 #### 8.4.1 已退回重簽的原簽署仍可承接（已修）
 
 - **重現**：申辦完成簽署與審查後，承接人以 `contract_terms` 或 `customer_signature` 退回補正，接著用同一份簽署送出承接。`77266e17` 回 `200` 並建立契約，等於略過補正。
@@ -394,6 +413,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 | [51719362607](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51719362607)／`22dd6d1775d7247804d327b426f38e47473f7745` | 六個 job 全部通過，含 `origin/dev@d273b389`。`ux5-uat` pytest 1182 passed；DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900；`qa` 306 passed；PG16 共 1486 項、0 skipped。模組套件無失敗：`ux5_subscription` 32 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed（屬 `UX5-REFUND`）；`customer_identity_application` 219 passed、22 xfailed（屬 `UX5-PROFILE`） |
 | [51747986570](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51747986570)（attempt 1）／`2dc88d3be7e7212da9de34f2ea5420adb55f23c2` | 六個 job 全部通過，含 `origin/dev@4a331bb4`。`ux5-uat` pytest 1182 passed；DOM 3465 passed、0 failed、0 skipped；`qa` 332 passed；PG16 共 1487 項、0 skipped。模組套件無失敗：`ux5_subscription` 35 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed；`customer_identity_application` 219 passed、22 xfailed |
 | [51769670150](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51769670150)（attempt 1）／`3d91f89f608aa4ae29fe0ca84f0a39b584dd0ed5` | 六個 job 全部通過，含 `origin/dev@0f73cebd` 與 8.4.2 的修正。`ux5-uat` pytest 1182 passed；DOM 3480 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900；`qa` 341 passed；PG16 共 1492 項、0 skipped。模組套件無失敗：`ux5_subscription` 37 passed、2 xfailed（G4、G11）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed；`kyc_suitability` 34 passed；`customer_identity_application` 219 passed、22 xfailed |
+| [51785787986](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51785787986)／`15bb8c3e363f7260f0a37e538518873ea9471c20` | 六個 job 全部通過，含 `origin/dev@a52606bf`。**案例數與略過數未讀取**：查詢時 GitHub REST 額度受限，log 無法下載。此版與 `3d91f89f` 之間本卡只改儲存提案、診斷測試與文件，其餘來自合併 `dev`；診斷測試不在此 run 內 |
 
 `c34a937c` 的 3 項模組失敗，都已在 `22dd6d17` 消除：
 
@@ -435,7 +455,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 ### 8.7 尚未完成
 
 - G4，等待 PR #558 合併與寫入範圍。以 `strict xfail` 鎖定。
-- G11，M02 呼叫 M01 更正要求入口的接線，等待 PR #558 合併（8.4）。以 `strict xfail` 鎖定。
+- G11，M02 呼叫 M01 更正要求入口的接線，等待 PR #558 合併（8.4）。以 `strict xfail` 鎖定。`afe4604a` 的入口還缺兩項 M01 配合，見 8.4 的接線核對。
 - PR #558 合併後須再次同步 `origin/dev`。目前已含 `a52606bf`。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
 - 申辦綁定與開通同步仍在記憶體。SQL 提案已補齊現行狀態（8.7.1），服務尚未接上。
