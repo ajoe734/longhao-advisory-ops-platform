@@ -15,7 +15,7 @@ from longhao_platform.synthetic_seed import onboard_customer
 from modules.aml_cft.domain import ActorContext
 from qa.test_ux_v4_aml import case_action, check_status, decision, scenario  # noqa: F401
 from tests.modules.aml_cft.test_ux5_subflow_behavior import (
-    cases_for, clearance_events, clearances, denied_payment_case, read_case, refer, report, restricted, review_case, screen,
+    cases_for, clearance_events, clearances, denied_payment_case, read_case, recorded, refer, report, restricted, review_case, screen,
     state_of,
 )
 
@@ -91,13 +91,13 @@ def test_g4_released_restriction_no_longer_blocks_a_clean_recheck(scenario):
     entry, original_id = denied_payment_case(s, config)
     application = entry["application_id"]
     release(s, entry, original_id, list_version="list-v18")
-    original = read_case(s, original_id).body
+    original = recorded(read_case(s, original_id))
 
     report(s, screen(s, entry, policy="policy-v3")["id"], "clear", list_version="list-v19")
     assert {row["state"] for row in cases_for(s, application)} == {"rejected", "cleared"}
     assert check_status(s, "sales", application) == "approved"
     assert s.service("M02", "gates").clearance_port().current(s.world.tenant_id, application).decision == "approved"
-    assert read_case(s, original_id).body == original
+    assert recorded(read_case(s, original_id)) == original
 
     # A failed check after the release is still not a pass.
     report(s, screen(s, entry, policy="policy-v3")["id"], "error", list_version="list-v20")
@@ -179,7 +179,9 @@ async function until(check) {
   assert.fail(String(check) + " " + find("#main")?.textContent);
 }
 await until(() => button("受限申報"));
-assert.equal(button("送出調查作業"), undefined);
+// Only what the server offers after the decision. Nobody investigates or decides again.
+const actions = [...(find("#main select")?.options ?? [])].map(option => option.value);
+assert.deepEqual(actions, input.item.available_case_actions);
 assert.equal(button("核定解除"), undefined);
 button("受限申報").click();
 await until(() => find(".m04-filing-layout"));
@@ -235,6 +237,7 @@ def test_g9_filing_stays_operable_after_the_relationship_decision(scenario, outc
     current = s.call("aml-officer", "GET", path)
     assert current.body["allowed_actions"] == ["command_aml_filing"]
     assert read_case(s, case_id).body["allowed_actions"] == ["command_aml_filing"]
+    assert current.body["available_case_actions"] == ["open_related_review", "close_case"]
     sent = filing_page(s, case_id, "aml-officer", "aml_officer")
     assert sent, "no correction form"
     assert sent["path"] == f"/api/v1{path}/filing" and sent["etag"] == current.etag
