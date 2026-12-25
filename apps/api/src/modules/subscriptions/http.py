@@ -23,6 +23,12 @@ class SubscriptionCreate(BaseModel):
     preceding_contract_id: UUID | None = None
 
 
+class SubscriptionRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan_id: Literal["model_signal", "standard_member", "dedicated_member"]
+    handoff_id: UUID | None = None
+
+
 class ActivationRetry(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason_code: str = Field(min_length=1, max_length=80)
@@ -35,6 +41,15 @@ def idempotency_key(request: Request) -> str:
     if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", key):
         raise PlatformError(422, "invalid_idempotency_key", "重送識別碼格式不正確。")
     return key
+
+
+def expected_version(request: Request) -> int:
+    value = request.headers.get("If-Match")
+    if not value:
+        raise PlatformError(428, "precondition_required", "此操作需要目前的申辦版本。")
+    if not re.fullmatch(r'"[1-9][0-9]*"', value):
+        raise PlatformError(422, "validation_failed", "申辦版本格式不正確。")
+    return int(value[1:-1])
 
 
 def install(runtime, world) -> APIRouter:
@@ -64,6 +79,10 @@ def install(runtime, world) -> APIRouter:
             raise PlatformError(403, "subscription_access_denied", "此身分無權操作訂閱。")
         return actor, tenant, None
 
+    def described(tenant: str, application_id: str, customer: str) -> dict:
+        world.relay()  # M02 can only describe terms it has already received from M01.
+        return service.progress(tenant, application_id, customer=customer)
+
     @router.get("/subscriptions/plans", operation_id="list_subscription_plans")
     def list_plans(request: Request):
         _, tenant, customer = authorize(request)
@@ -82,8 +101,21 @@ def install(runtime, world) -> APIRouter:
             )
         except (M01Error, M02Error) as error:
             raise PlatformError(error.status, error.code, error.detail, retryable=error.retryable) from error
-        result = service.progress(tenant, application_id, customer=customer)
-        return JSONResponse(result, status_code=201, headers={"Idempotency-Replayed": str(replayed).lower()})
+        return JSONResponse(described(tenant, application_id, customer), status_code=201, headers={"Idempotency-Replayed": str(replayed).lower()})
+
+    @router.post("/subscriptions/applications/{application_id}/revision", operation_id="revise_subscription_application")
+    def revise_application(request: Request, application_id: UUID, body: SubscriptionRevision):
+        actor, tenant, customer = authorize(request, member_only=True)
+        key, version = idempotency_key(request), expected_version(request)
+        try:
+            replayed = service.revise(
+                tenant, customer, str(actor.actor_id), str(application_id), plan_id=body.plan_id,
+                handoff=str(body.handoff_id) if body.handoff_id else None, expected_version=version,
+                key=key, correlation=request.state.correlation_id,
+            )
+        except (M01Error, M02Error) as error:
+            raise PlatformError(error.status, error.code, error.detail, retryable=error.retryable) from error
+        return JSONResponse(described(tenant, str(application_id), customer), headers={"Idempotency-Replayed": str(replayed).lower()})
 
     @router.get("/subscriptions/applications", operation_id="list_subscription_applications")
     def list_applications(

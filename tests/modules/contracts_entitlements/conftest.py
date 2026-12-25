@@ -164,6 +164,7 @@ def sign_application(m02, application_id: str, package: dict, package_sha256: st
         callback, idempotency_key=f"receive-{application_id}",
     )
     signature_id = m02["repository"].snapshot().signatures_by_application[(TENANT, application_id)]
+    m02["applications"].set_signature(TENANT, application_id, signature_id)  # What M01 holds after the event.
     return session, receive_resp, signature_id
 
 

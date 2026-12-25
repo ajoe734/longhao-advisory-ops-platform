@@ -12276,6 +12276,67 @@ paths:
           $ref: '#/components/responses/Error429'
         '503':
           $ref: '#/components/responses/Error503'
+  /subscriptions/applications/{application_id}/revision:
+    post:
+      operationId: revise_subscription_application
+      summary: 公司退回重簽後，由會員本人在同一申辦改選方案或模型，重新評估並重新簽署
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: application_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M02
+      x-allowed-roles:
+      - member
+      x-resource-ownership: self
+      x-audit-action: m02.revise_subscription_application
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProgress'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionRevision'
   /subscriptions/applications/{application_id}:
     get:
       operationId: get_subscription_progress
@@ -18079,10 +18140,10 @@ components:
           items:
             type: string
             maxLength: 80
-          minItems: 1
+          minItems: 0
           maxItems: 20
           uniqueItems: true
-          description: 客戶須更正的項目代碼，由M01提供；只在退回項目含customer_data時使用，且必填。
+          description: 客戶須更正的項目代碼，由M01提供；只在退回項目含customer_data時使用，且必填。只有網站尚無收件（no_registration）時可為空。
         service_capacity: &id030
           type: string
           enum:
@@ -18164,6 +18225,10 @@ components:
           minItems: 1
           maxItems: 6
         requested_fields: *id029
+        no_items_reason:
+          type: string
+          enum:
+          - no_registration
         service_capacity: *id030
       required:
       - id
@@ -18187,6 +18252,7 @@ components:
           type: string
           enum:
           - available
+          - no_registration
           - unknown
         items:
           type: array
@@ -18208,7 +18274,7 @@ components:
       required:
       - state
       - items
-      description: 公司承接人可要求客戶更正的項目代碼與名稱，不含答案。unknown表示目前讀不到，不代表沒有項目。
+      description: 公司承接人可要求客戶更正的項目代碼與名稱，不含答案。no_registration表示網站尚無收件；unknown表示目前讀不到，不代表沒有項目。
     CompanyAcceptanceReview:
       type: object
       additionalProperties: false
@@ -18283,6 +18349,30 @@ components:
           maxItems: 20
         registration_items:
           $ref: '#/components/schemas/RegistrationItems'
+        customer_data_return:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              decision_id: *id001
+              state:
+                type: string
+                enum:
+                - pending
+                - correction_requested
+                - held
+                - failed
+              held_reason:
+                anyOf:
+                - type: string
+                  maxLength: 80
+                - type: 'null'
+            required:
+            - decision_id
+            - state
+            - held_reason
+            description: 最近一次客戶資料退回在M01的狀態。pending與failed表示M01尚未確認，確認前不可承接。
+          - type: 'null'
       required:
       - id
       - tenant_id
@@ -18302,6 +18392,7 @@ components:
       - company_accepted_at
       - contract_id
       - decisions
+      - customer_data_return
       description: registration_items只提供給公司承接人。
     Contract:
       type: object
@@ -26182,6 +26273,17 @@ components:
           - type: 'null'
       required:
       - plan_id
+    SubscriptionRevision:
+      type: object
+      additionalProperties: false
+      properties:
+        plan_id: *id039
+        handoff_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+      required:
+      - plan_id
     SubscriptionActivationRetry:
       type: object
       additionalProperties: false
@@ -26551,6 +26653,7 @@ components:
           - state
           - receipt
           description: 原開通事件識別、查詢計畫、升級與回補時點只回給內部人員；查詢間隔正式值 TBD。
+        can_revise: *id002
         can_withdraw: *id002
         as_of: *id013
         relation: &id041
@@ -26681,6 +26784,7 @@ components:
       - refund
       - entitlement
       - legendflow
+      - can_revise
       - can_withdraw
       - relation
       - plan_title

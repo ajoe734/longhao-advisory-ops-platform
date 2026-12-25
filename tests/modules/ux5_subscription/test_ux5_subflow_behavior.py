@@ -606,6 +606,47 @@ class SubscriptionHarness:
             **paid,
         }
 
+    def website(self, member: str, customer_id: str, registration_id: str, version: int, **answers: str) -> None:
+        """The website sends one version of the member's questionnaire through its own webhook."""
+        from modules.customer_identity_application.ports import VerifiedIdentity
+
+        proof = self.asset(f"{member} website proof {uuid4()}")
+        self.service("M01", "identity_provider").register(proof.asset_id, VerifiedIdentity(
+            "legendflow", f"synthetic:{member}", "https://legendflow.example.invalid", "longhao-ops",
+            self.now, self.now + timedelta(days=30), "aal2", "合成註冊者", f"{member}@example.invalid", None,
+        ))
+        original = self.asset(f"{member} questionnaire {uuid4()}", customer_id=customer_id, classification="customer_confidential",
+                              content=json.dumps({"answers": [{"question_id": code, "answer_type": "text", "text_value": value}
+                                                              for code, value in answers.items()]}, ensure_ascii=False))
+        self.call("legendflow-adapter", "POST", "/webhooks/legendflow/registrations", {
+            "event_id": str(uuid4()), "registration_id": registration_id, "verified_identity_proof_ref": proof.asset_id,
+            "event_version": version, "submission_state": "submitted", "occurred_at": _iso(datetime.now(timezone.utc)),
+            "customer_id": customer_id, "answers_version": f"questionnaire-v{version}", "answer_snapshot_asset_id": original.asset_id,
+            "answer_sha256": original.sha256, "attachments": [], "consents": [],
+        })
+
+    def check_website(self, registration_id: str, version: int) -> None:
+        self.call("cms-operator", "POST", f"/legendflow/registrations/{registration_id}/reviews", {"conclusion": "accepted"},
+                  etag=f'"{version}"', expect=(201,))
+
+    def reassess(self, customer_id: str, application_id: str, kyc_submission_id: str, **options: Any) -> HttpResult:
+        """The reviewer assesses the version the application shows now, and matching reads that assessment."""
+        current = self.call("cms-operator", "GET", f"/applications/{application_id}")
+        assessed = self.call("suitability-reviewer", "POST", f"/applications/{application_id}/suitability-assessments", {
+            "kyc_submission_id": kyc_submission_id, "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1", "service_codes": [MODEL_SERVICE_CODE], "decision": "suitable",
+            "answers": [
+                {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["medium"]},
+                {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "5"},
+            ],
+            "conditions": [], "reason_code": "reassessed", "next_review_due_at": _iso(self.now + timedelta(days=180)),
+        }, etag=current.etag, **options)
+        if assessed.status < 300:
+            self.service("M03", "matching_inputs").set_profile_facts(
+                customer_id, assessed.body["id"], assessed.body["version"], allowed_risks={"low", "moderate"}, restricted_markets=())
+            self.world.tick()
+        return assessed
+
     def start_model_subscription(
         self,
         member: str,
@@ -1317,36 +1358,52 @@ def test_uc04_b_n01_a_suitability_return_is_reassessed_and_accepted_on_the_same_
     assert accepted.body["contract_id"]
 
 
-# The items M01 lets a customer_data return ask about. M01 owns the codes; its answer is set here.
-RETURN_ITEMS = {"risk_tolerance": "風險承受度", "investment_horizon": "投資期間"}
+# One website questionnaire. M01 publishes its questions as the items a return can name.
+ANSWERS = {"risk_tolerance": "中", "investment_horizon": "三年"}
 
 
 class ReturnCase:
-    def __init__(self, harness):
+    def __init__(self, harness, *, reviewed=False):
         self.h = harness
         self.active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+        self.customer = self.active["customer_id"]
         created, _, _ = harness.start_model_subscription("member-a", self.active, ("model-a",))
         self.id = created["application_id"]
+        self.site = str(uuid4())
         self.signature = harness.sign_application(
-            "member-a", self.active["customer_id"], self.id, harness.model_package_id, harness.model_package_sha256,
-        )
+            "member-a", self.customer, self.id, harness.model_package_id, harness.model_package_sha256)
         self.path = f"/applications/{self.id}/company-acceptance"
+        self.gates = harness.complete_reviews("member-a", self.customer, self.id, self.signature,
+                                              service_codes=[MODEL_SERVICE_CODE]) if reviewed else {}
 
-    def publish(self, items=RETURN_ITEMS):
-        self.h.service("M02", "registration_items").set(self.h.world.tenant_id, self.id, items)
+    def publish(self, version=1, *, checked=False, **answers):
+        self.h.website("member-a", self.customer, self.site, version, **{**ANSWERS, **answers})
+        if checked:
+            self.h.check_website(self.site, version)
 
     def sheet(self, persona="company-acceptor"):
         return self.h.call(persona, "GET", self.path)
+
+    def progress(self, persona="member-a"):
+        return self.h.call(persona, "GET", f"{SUB_APPS}/{self.id}").body
 
     def send(self, expect=200, *, persona="company-acceptor", etag=None, key=None, **values):
         body = {"decision": "request_changes", "package_version_id": self.h.model_package_id,
                 "customer_signature_id": self.signature, "reason_code": "returned", **values}
         return self.h.call(persona, "POST", self.path, body, etag=etag or self.sheet().etag, key=key, expect=(expect,))
 
+    def accept(self, expect=200):
+        return self.h.accept_app(self.id, self.h.model_package_id, self.signature, self.gates, expect=(expect,))
+
     def recorded(self):
         state = self.h.m02_state()
         return ([row for row in state.acceptance_decisions.values() if row.application_id == self.id],
                 [job for job in state.jobs.values() if job.kind == "company_return_correction"])
+
+    def asked(self):
+        """What M01 kept: the returns, and the requests the customer has been sent."""
+        state = self.h.m01_state()
+        return list(state.company_returns.values()), list(state.correction_requests.values())
 
 
 @pytest.fixture
@@ -1354,40 +1411,74 @@ def case(harness):
     return ReturnCase(harness)
 
 
+@pytest.fixture
+def m01(harness):
+    return harness.service("M01", "service")
+
+
+def _unavailable(*_, **__):
+    raise RuntimeError("synthetic M01 outage")
+
+
 def test_uc04_b_n01_a_customer_data_return_names_the_items_to_correct(case):
     case.publish()
-    assert case.sheet().body["registration_items"] == {
-        "state": "available", "items": [{"code": code, "name": name} for code, name in RETURN_ITEMS.items()]}
+    sheet = case.sheet().body
+    assert sheet["registration_items"] == {"state": "available", "items": [
+        {"code": "answers_version", "name": "問卷版本"}, {"code": "risk_tolerance", "name": "題目 risk_tolerance"},
+        {"code": "investment_horizon", "name": "題目 investment_horizon"}]}
+    assert not set(ANSWERS.values()) & set(json.dumps(sheet, ensure_ascii=False).split('"'))  # Never an answer.
     decided = case.send(correction_items=["customer_data", "suitability"], requested_fields=["risk_tolerance"]).body
-    assert decided["requested_fields"] == ["risk_tolerance"]
+    assert decided["requested_fields"] == ["risk_tolerance"] and "no_items_reason" not in decided
     assert case.sheet().body["decisions"][0]["requested_fields"] == ["risk_tolerance"]
     (decision,), (job,) = case.recorded()
     # Everything M01 needs is kept with the decision, so sending it later asks about the same decision.
     assert job.payload == {"application_id": case.id, "decision_id": decision.id, "decided_at": decided["decided_at"],
                            "correction_items": ["customer_data", "suitability"], "requested_fields": ["risk_tolerance"]}
+    (known,), (request,) = case.asked()
+    assert (known.decision_id, known.registration_id, known.registration_version) == (decision.id, case.site, 1)
+    assert (request.id, request.requested_fields, request.status) == (known.correction_request_id, ["risk_tolerance"], "sent")
+    assert case.sheet().body["customer_data_return"] == {
+        "decision_id": decision.id, "state": "correction_requested", "held_reason": None}
 
 
-def test_uc04_b_n01_sending_the_same_return_again_records_one_request(case):
+def test_uc04_b_n01_a_corrected_and_checked_version_lets_the_same_application_be_accepted(harness):
+    case = ReturnCase(harness, reviewed=True)
+    case.publish(checked=True)
+    assert case.progress()["waiting_on"] == "company_acceptance"
+    case.send(correction_items=["customer_data"], requested_fields=["risk_tolerance"])
+    assert case.progress()["waiting_on"] == "correction" and case.sheet().body["kyc_status"] == "refresh_required"
+    assert case.accept(422).body["code"] == "gate_not_satisfied"
+
+    case.publish(2, risk_tolerance="低")
+    assert case.accept(422).body["code"] == "gate_not_satisfied"  # Received is not checked.
+    case.h.check_website(case.site, 2)
+    assert case.progress()["waiting_on"] == "company_acceptance"
+    assert case.accept().body["contract_id"]
+    assert (len(case.asked()[0]), len(case.asked()[1])) == (1, 1)
+
+
+def test_uc04_b_n01_sending_the_same_return_again_records_one_request(case, m01, monkeypatch):
     case.publish()
     values = dict(correction_items=["customer_data"], requested_fields=["risk_tolerance"], etag=case.sheet().etag, key="ux5-return-once")
     first = case.send(**values)
     case.h.world.tick()
     assert case.send(412, **values).body["code"] == "stale_version"
     # M01 stopped answering since. The recorded result is still the answer for the version read again.
-    case.publish(None)
+    monkeypatch.setattr(m01, "get_company_return_items", _unavailable)
     values["etag"] = case.sheet().etag
     again = case.send(**values)
     assert again.body == first.body and again.headers["Idempotency-Replayed"] == "true"
     assert case.send(409, **{**values, "requested_fields": ["investment_horizon"]}).body["code"] == "idempotency_conflict"
-    decisions, jobs = case.recorded()
-    assert (len(decisions), len(jobs)) == (1, 1)
+    assert [len(rows) for rows in (*case.recorded(), *case.asked())] == [1, 1, 1, 1]
 
 
-def test_uc04_b_n01_a_return_without_checked_items_is_refused_without_a_trace(case):
+def test_uc04_b_n01_a_return_without_checked_items_is_refused_without_a_trace(case, m01, monkeypatch):
     data = dict(correction_items=["customer_data"])
-    unknown = case.send(422, **data, requested_fields=["risk_tolerance"]).body
-    assert unknown["code"] == "registration_items_unknown"
-    assert case.sheet().body["registration_items"] == {"state": "unknown", "items": []}
+    with monkeypatch.context() as outage:
+        outage.setattr(m01, "get_company_return_items", _unavailable)
+        for fields in (["risk_tolerance"], []):
+            assert case.send(422, **data, requested_fields=fields).body["code"] == "registration_items_unknown"
+        assert case.sheet().body["registration_items"] == {"state": "unknown", "items": []}
 
     case.publish()
     for fields in (None, [], "risk_tolerance", ["risk_tolerance", "risk_tolerance"], [1], [""], ["x"] * 21):
@@ -1397,7 +1488,73 @@ def test_uc04_b_n01_a_return_without_checked_items_is_refused_without_a_trace(ca
     # Items only belong to a customer_data return.
     case.send(422, correction_items=["suitability"], requested_fields=["risk_tolerance"])
     case.send(422, decision="reject", requested_fields=["risk_tolerance"])
+    assert (case.recorded(), case.asked()) == (([], []), ([], []))
+
+
+def test_uc04_b_n01_without_a_website_receipt_the_return_says_why_it_names_nothing(case):
+    assert case.sheet().body["registration_items"] == {"state": "no_registration", "items": []}
+    data = dict(correction_items=["customer_data"])
+    assert case.send(422, **data).body["field_errors"][0]["field"] == "requested_fields"
+    assert case.send(422, **data, requested_fields=["risk_tolerance"]).body["code"] == "item_not_in_original"
     assert case.recorded() == ([], [])
+    decided = case.send(**data, requested_fields=[]).body
+    assert (decided["requested_fields"], decided["no_items_reason"]) == ([], "no_registration")
+    (known,), requests = case.asked()
+    assert (known.item_codes, known.held_reason, requests) == ([], "no_registration", [])
+    assert case.sheet().body["customer_data_return"] == {
+        "decision_id": decided["id"], "state": "held", "held_reason": "no_registration"}
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_uc04_b_n01_an_unknown_result_is_looked_up_before_the_return_is_sent_again(harness, m01, monkeypatch, recorded):
+    case = ReturnCase(harness, reviewed=True)
+    case.publish(checked=True)
+    sent, real = [], m01.request_correction_for_company_return
+
+    def lost(*args, **kwargs):
+        sent.append(args)
+        if recorded:
+            real(*args, **kwargs)
+        raise TimeoutError("synthetic lost answer")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(m01, "request_correction_for_company_return", lost)
+        case.send(correction_items=["customer_data"], requested_fields=["risk_tolerance"])
+    (job,) = case.recorded()[1]
+    assert (job.status, job.last_error_code, len(sent)) == ("retry", "company_return_unknown", 1)
+    assert case.sheet().body["customer_data_return"]["state"] == "pending"
+    # Until M01 confirms, neither this application nor another one of this person can be accepted.
+    assert case.sheet().body["kyc_status"] == "refresh_required" and case.progress()["waiting_on"] == "correction"
+    assert case.accept(422).body["code"] == "gate_not_satisfied"
+
+    monkeypatch.setattr(m01, "request_correction_for_company_return", lambda *args, **kwargs: sent.append(args) or real(*args, **kwargs))
+    _advance_clock(monkeypatch, harness, datetime.now(timezone.utc) + timedelta(minutes=10))
+    harness.world.tick()
+    (job,) = case.recorded()[1]
+    assert (job.status, job.result["state"], len(sent)) == ("done", "correction_requested", 1 if recorded else 2)
+    assert (len(case.asked()[0]), len(case.asked()[1])) == (1, 1)
+
+
+def test_uc04_b_n01_a_return_m01_refuses_waits_for_a_person_and_keeps_holding(harness, m01, monkeypatch):
+    from modules.customer_identity_application.domain import ForbiddenError
+    from workers.tasks.contracts_entitlements.tasks import TaskRunner
+
+    def refused(*_, **__):
+        raise ForbiddenError("synthetic refusal")
+
+    case = ReturnCase(harness, reviewed=True)
+    case.publish(checked=True)
+    with monkeypatch.context() as broken:
+        broken.setattr(m01, "request_correction_for_company_return", refused)
+        case.send(correction_items=["customer_data"], requested_fields=["risk_tolerance"])
+    (job,) = case.recorded()[1]
+    assert (job.status, job.attempt_count, job.last_error_code) == ("dead_letter", 1, "forbidden")
+    harness.world.tick()
+    assert case.sheet().body["customer_data_return"]["state"] == "failed"
+    assert case.accept(422).body["code"] == "gate_not_satisfied"
+    TaskRunner(harness.world.modules["M02"].repository).redrive(job.tenant_id, job.id, "synthetic repair")
+    harness.world.tick()
+    assert case.sheet().body["customer_data_return"]["state"] == "correction_requested"
 
 
 def test_uc04_b_n01_a_return_is_refused_for_an_old_version_or_another_role(case):
@@ -1406,11 +1563,11 @@ def test_uc04_b_n01_a_return_is_refused_for_an_old_version_or_another_role(case)
     old = case.sheet().etag
     case.send(correction_items=["service_capacity"])
     case.h.world.tick()
-    before = case.recorded()
+    before = case.recorded(), case.asked()
     assert case.send(412, etag=old, **values).body["code"] == "stale_version"
     for persona in ("contract-operator", "cms-operator", "finance-operator", "member-a"):
         case.send(403, persona=persona, **values)
-    assert case.recorded() == before
+    assert (case.recorded(), case.asked()) == before
     # Only the person who decides needs the items.
     assert "registration_items" not in case.sheet("contract-operator").body
 
@@ -1422,14 +1579,7 @@ def test_uc04_b_n01_other_returns_do_not_need_the_items(case):
     assert case.recorded()[1] == []
 
 
-@pytest.mark.parametrize("item, held", [
-    ("service_capacity", False),
-    pytest.param("customer_data", True, marks=pytest.mark.xfail(
-        strict=True,
-        raises=SpecGap,
-        reason="Gap G11: a customer_data return and its items are only stored in M02. M01 records no correction request, so the question disappears with the withdrawn application and the next one is accepted.",
-    )),
-])
+@pytest.mark.parametrize("item, held", [("service_capacity", False), ("customer_data", True)])
 def test_uc04_b_n01_customer_data_question_outlives_the_withdrawn_application(harness, item, held):
     # No website registration here: UX5-PROFILE holds unchecked website data back on its own,
     # which would hide whether the return itself is what blocks the next application.
@@ -1445,10 +1595,7 @@ def test_uc04_b_n01_customer_data_question_outlives_the_withdrawn_application(ha
         return app_id, sig_id, harness.complete_reviews("member-a", customer_id, app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
 
     returned_id, sig_id, gates = apply(active, "model-a")
-    fields = {}
-    if item == "customer_data":
-        harness.service("M02", "registration_items").set(harness.world.tenant_id, returned_id, RETURN_ITEMS)
-        fields = {"requested_fields": ["risk_tolerance"]}
+    fields = {"requested_fields": []} if item == "customer_data" else {}  # The website has sent nothing to name.
     current = harness.call("cms-operator", "GET", f"/applications/{returned_id}")
     harness.call("company-acceptor", "POST", f"/applications/{returned_id}/company-acceptance", {
         "decision": "request_changes", "package_version_id": harness.model_package_id, "customer_signature_id": sig_id,
@@ -1476,13 +1623,16 @@ def test_uc04_b_n01_customer_data_question_outlives_the_withdrawn_application(ha
     _require_spec(decided.status == 422 and contract_id is None, (decided.status, decided.body))
     assert decided.body["code"] == "gate_not_satisfied"
 
+    # What the customer sends to the website answers the question once a person has checked it.
+    site = str(uuid4())
+    harness.website("member-a", customer_id, site, 1, **ANSWERS)
+    assert harness.accept_app(next_id, harness.model_package_id, sig_id, gates, expect=(422,)).body["code"] == "gate_not_satisfied"
+    harness.check_website(site, 1)
+    assert harness.accept_app(next_id, harness.model_package_id, sig_id, gates).body["contract_id"]
+    assert harness.call("contract-operator", "GET", f"/contracts/{orig_contract_id}").body == orig_contract
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=SpecGap,
-    reason="Gap G4: contracts_entitlements/service.py:229 rejects create_customer_signature when app.state != 'draft' (after request_changes puts app into 'review_in_progress'), and M01 has no endpoint to revise service_selections on the same application chain.",
-)
-def test_uc04_b_e01_gap_g4_cannot_revise_and_resign_service_selection_on_same_application_chain(harness):
+
+def test_uc04_b_e01_a_returned_signature_can_be_signed_again_on_the_same_application(harness):
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
     app_id = created["application_id"]
@@ -1501,6 +1651,210 @@ def test_uc04_b_e01_gap_g4_cannot_revise_and_resign_service_selection_on_same_ap
         expect=ANY_STATUS,
     )
     _require_spec(resign.status == 202, (resign.status, resign.body))
+
+
+class RevisionCase(ReturnCase):
+    """A returned application whose member chooses again, only through published commands."""
+
+    def __init__(self, harness, *, reviewed=True, item="contract_terms"):
+        super().__init__(harness, reviewed=reviewed)
+        if item:
+            self.send(correction_items=[item])
+
+    def others(self):
+        """The contract that was already in force, with its entitlements."""
+        return (self.h.call("contract-operator", "GET", f"/contracts/{self.active['contract_id']}").body,
+                [row for row in self.h.call("contract-operator", "GET", f"/customers/{self.customer}/entitlements").body["items"]
+                 if row["contract_id"] == self.active["contract_id"]])
+
+    def choose(self, *refs):
+        assessment = self.gates.get("suitability_assessment_id", self.active["suitability_assessment_id"])
+        return self.h.prepare_matching_handoff("member-a", self.customer, assessment, refs)[0]
+
+    def revise(self, handoff, expect=200, *, plan="model_signal", persona="member-a", version=None, key=None):
+        body = {"plan_id": plan, **({"handoff_id": handoff} if handoff else {})}
+        return self.h.call(persona, "POST", f"{SUB_APPS}/{self.id}/revision", body, key=key,
+                           etag=f'"{version or self.progress()["application_version"]}"', expect=(expect,))
+
+    def sign(self):
+        self.signature = self.h.sign_application("member-a", self.customer, self.id, self.h.model_package_id, self.h.model_package_sha256)
+
+    def m01(self):
+        return self.h.m01_state().applications[(self.h.world.tenant_id, self.id)]
+
+    def contracts(self):
+        return [row for row in self.h.m02_state().contracts.values() if row.application_id == self.id]
+
+
+def test_uc04_b_e01_revised_terms_are_assessed_signed_and_accepted_as_one_contract(harness):
+    case = RevisionCase(harness)
+    kept, first_signature, first_gates = case.others(), case.signature, dict(case.gates)
+    before = case.progress()
+    assert (before["waiting_on"], before["can_revise"], before["company_acceptance"]) == ("correction", True, "changes_requested")
+    assert case.progress("contract-operator")["can_revise"] is False
+
+    handoff = case.choose("model-b", "model-c")
+    revised = case.revise(handoff, key="ux5-revise-once").body
+    assert (revised["application_id"], revised["application_version"]) == (case.id, before["application_version"] + 1)
+    assert (revised["state"], revised["waiting_on"], revised["can_revise"]) == ("draft", "customer_signature", False)
+    assert revised["customer_signature"] == {"state": "pending", "id": None, "at": None}
+    assert revised["checks"] == {"kyc": "passed", "suitability": "pending", "business_clearance": "passed"}
+    assert (revised["fixed_total"]["amount"], revised["company_acceptance"]) == ("2400.00", "pending")
+    # The same request again changes nothing. The same key for other content is refused.
+    replay = case.revise(handoff, key="ux5-revise-once", version=before["application_version"])
+    assert replay.headers["Idempotency-Replayed"] == "true" and replay.body == revised
+    assert case.revise(None, 409, plan="standard_member", key="ux5-revise-once").body["code"] == "idempotency_conflict"
+    [replaced] = harness.service("M02", "subscriptions").replaced[(harness.world.tenant_id, case.id)]
+    assert [row["portfolio_ref"] for row in replaced.portfolios] == ["model-a"]
+
+    # Nothing of the earlier version counts for this one.
+    assert case.sheet().body["customer_signature_id"] is None
+    assert case.accept(409).body["code"] == "customer_signature_superseded"
+    case.sign()
+    assert case.signature != first_signature and case.m01().customer_signature_id == case.signature
+    assert case.sheet().body["customer_signature_id"] == case.signature
+    assert case.progress()["waiting_on"] == "suitability"
+    assert case.accept(422).body["code"] == "gate_not_satisfied"
+    case.gates["suitability_assessment_id"] = harness.reassess(case.customer, case.id, case.gates["kyc_submission_id"]).body["id"]
+    assert case.progress()["waiting_on"] == "company_acceptance"
+    assert harness.accept_app(case.id, harness.model_package_id, case.signature, first_gates, expect=(412,)).body["code"] == "stale_assessment"
+    assert harness.accept_app(case.id, harness.model_package_id, first_signature, case.gates, expect=(409,)).body["code"] == "customer_signature_superseded"
+
+    contract_id = case.accept().body["contract_id"]
+    [contract] = case.contracts()
+    assert (contract.id, contract.customer_signature_id, len(contract.service_selections)) == (contract_id, case.signature, 2)
+    assert case.others() == kept
+    harness.pay_contract(case.customer, case.id, contract_id, total="2400.00")
+    done = case.progress()
+    assert (done["entitlement"]["state"], done["legendflow"]["state"], done["waiting_on"]) == ("active", "acknowledged", None)
+    assert done["legendflow"]["receipt"]["portfolio_refs"] == ["model-b", "model-c"]
+    assert case.others() == kept and not harness.world.failures
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+@pytest.mark.parametrize("item", ["contract_terms", "customer_signature"])
+def test_uc04_b_e01_unchanged_terms_can_be_signed_again_and_accepted(harness, reviewed, item):
+    case = RevisionCase(harness, reviewed=reviewed, item=item)
+    returned = case.signature
+    case.sign()
+    app = case.m01()
+    assert case.signature != returned and (app.state, app.customer_signature_id) == ("customer_signed", case.signature)
+    assert case.sheet().body["customer_signature_id"] == case.signature
+    progress = case.progress()
+    assert (progress["company_acceptance"], progress["can_revise"]) == ("pending", False)
+    if reviewed:  # The reviews were about the same terms, so they still count.
+        assert progress["waiting_on"] == "company_acceptance"
+    else:
+        case.gates = harness.complete_reviews("member-a", case.customer, case.id, case.signature, service_codes=[MODEL_SERVICE_CODE])
+    assert case.accept().body["contract_id"] and len(case.contracts()) == 1
+
+
+def test_uc04_b_e01_late_results_of_the_earlier_version_do_not_reach_the_new_one(harness):
+    from workers.tasks.customer_identity_application.consumer import M01EventConsumer
+
+    case = RevisionCase(harness)
+    earlier = case.gates["suitability_assessment_id"]
+    # The member opened a signing page for the old terms, then changed them.
+    session = harness.start_signature("member-a", case.customer, case.id, harness.model_package_id, harness.model_package_sha256).body
+    assert case.progress()["waiting_on"] == "customer_signature"
+    case.revise(case.choose("model-b"))
+    refused = harness.start_signature("member-a", case.customer, case.id, harness.model_package_id, harness.model_package_sha256, expect=(409,))
+    assert refused.body["code"] == "signature_in_progress"
+    signed, proof = (harness.asset(f"late {label} {uuid4()}", customer_id=case.customer) for label in ("file", "proof"))
+    callback = {
+        "event_id": str(uuid4()), "provider_session_ref": session["provider_session_ref"], "application_id": case.id,
+        "package_version_id": harness.model_package_id, "document_sha256": harness.model_package_sha256, "result": "signed",
+        "signed_asset_id": signed.asset_id, "signed_file_sha256": signed.sha256, "provider_signed_at": _iso(harness.now),
+        "verification_evidence_asset_id": proof.asset_id,
+    }
+    signatures = len(harness.m02_state().signatures)
+    harness.call("signature-adapter", "POST", "/webhooks/customer-signatures", callback,
+                 headers=harness.webhook_headers("m02-signature-provider", signature="valid"))
+    assert len(harness.m02_state().signatures) == signatures + 1  # Kept as evidence.
+    app = case.m01()
+    assert (app.state, app.customer_signature_id) == ("draft", None)
+    assert case.progress()["customer_signature"] == {"state": "pending", "id": None, "at": None}
+    assert case.sheet().body["customer_signature_id"] is None
+
+    # An assessment of the old terms delivered now is not about the new ones, before or after they are signed.
+    old = latest_event(harness.world, "suitability.assessed", assessment_id=earlier)
+    consumer = M01EventConsumer(harness.world.modules["M01"].repository)
+    for version, sign in ((8, True), (9, False)):
+        result = consumer.consume({**old, "event_id": str(uuid4()), "aggregate_version": version})
+        assert result.result_code == "earlier_terms_ignored"
+        assert case.m01().suitability_assessment_id is None
+        if sign:
+            case.sign()
+    assert case.accept(422).body["code"] == "gate_not_satisfied"
+    case.gates["suitability_assessment_id"] = harness.reassess(case.customer, case.id, case.gates["kyc_submission_id"]).body["id"]
+    assert case.accept().body["contract_id"]
+
+
+def test_uc04_b_e01_a_revision_is_refused_without_a_trace(harness):
+    case = RevisionCase(harness, item="service_capacity")
+    harness.create_customer("member-b", "合成會員乙", "+886900000402")
+
+    def stored():
+        return case.m01(), harness.service("M02", "subscriptions").records[(harness.world.tenant_id, case.id)], len(harness.m01_state().applications)
+
+    before = stored()
+    handoff = case.choose("model-b")
+    # The company did not ask for a new signature.
+    assert case.progress()["can_revise"] is False
+    assert case.revise(handoff, 409).body["code"] == "application_not_revisable"
+    assert harness.start_signature("member-a", case.customer, case.id, harness.model_package_id, harness.model_package_sha256,
+                                   expect=(409,)).body["code"] == "application_not_signable"
+    assert stored() == before
+
+    case.send(correction_items=["contract_terms"])
+    before = stored()
+    assert case.revise(handoff, 412, version=1).body["code"] == "stale_version"
+    assert case.revise(handoff, 404, persona="member-b", version=before[0].version).body["code"] == "subscription_not_found"
+    for persona in ("contract-operator", "company-acceptor", "cms-operator"):
+        case.revise(handoff, 403, persona=persona)
+    assert case.revise(None, 422).body["code"] == "match_handoff_required"
+    assert case.revise(str(uuid4()), 409).body["code"] == "match_handoff_unavailable"
+    for body in ({"plan_id": "model_signal", "handoff_id": handoff, "fixed_price": "1.00"},
+                 {"plan_id": "model_signal", "handoff_id": handoff, "preceding_contract_id": None}):  # Neither is the member's to change.
+        harness.call("member-a", "POST", f"{SUB_APPS}/{case.id}/revision", body, etag=f'"{before[0].version}"', expect=(422,))
+    harness.call("member-a", "POST", f"{SUB_APPS}/{case.id}/revision", {"plan_id": "model_signal", "handoff_id": handoff}, expect=(428,))
+    assert stored() == before
+
+    # A revised draft stays its own case: the same package cannot be applied for beside it, and it can be cancelled.
+    case.revise(handoff)
+    beside = harness.call("member-a", "POST", SUB_APPS, {"plan_id": "model_signal", "handoff_id": case.choose("model-c"),
+                                                         "preceding_contract_id": case.active["contract_id"]}, expect=(409,))
+    assert beside.body["code"] == "subscription_draft_in_progress"
+    assert [row["portfolio_ref"] for row in case.progress()["portfolios"]] == ["model-b"]
+    withdrawn = harness.call("member-a", "POST", f"/applications/{case.id}/withdrawal", {"reason_code": "start_over"},
+                             etag=f'"{case.m01().version}"')
+    assert withdrawn.body["state"] == "withdrawn"
+    assert case.revise(handoff, 409).body["code"] == "application_not_revisable"
+
+
+@pytest.mark.parametrize("decision", ["accept", "reject"])
+def test_uc04_b_e01_a_decided_application_cannot_be_revised(harness, decision):
+    case = RevisionCase(harness, item=None)
+    if decision == "accept":
+        case.accept()
+    else:
+        case.send(decision="reject")
+    assert case.progress()["can_revise"] is False
+    assert case.revise(case.choose("model-b"), 409).body["code"] == "application_not_revisable"
+
+
+def test_uc04_b_e01_a_customer_question_stays_open_while_the_terms_are_revised(harness):
+    """N2: new terms do not answer the question about the customer's own data."""
+    case = RevisionCase(harness, item=None)
+    case.publish(checked=True)
+    case.send(correction_items=["customer_data", "contract_terms"], requested_fields=["risk_tolerance"])
+    case.revise(case.choose("model-b"))
+    case.sign()
+    case.gates["suitability_assessment_id"] = harness.reassess(case.customer, case.id, case.gates["kyc_submission_id"]).body["id"]
+    assert case.accept(422).body["code"] == "gate_not_satisfied"
+    case.publish(2, risk_tolerance="低")
+    case.h.check_website(case.site, 2)
+    assert case.accept().body["contract_id"]
 
 
 def test_uc04_b_e02_reject_with_injected_payment_condition_queues_one_refund_review_and_keeps_existing_service(harness):

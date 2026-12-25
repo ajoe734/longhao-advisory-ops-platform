@@ -9,7 +9,11 @@ const matchingPath = "/member/portfolio-matching";
 
 const explain = (failure: unknown, lost: string) => failure instanceof SubscriptionApiError ? describe(failure) : lost;
 
-export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: boolean }) {
+export function Checkout({ fetcher, member, revising }: {
+  fetcher: typeof fetch; member: boolean;
+  /** Changes the terms of this returned application instead of starting another one. */
+  revising?: { id: string; version: number; onRevised: () => void };
+}) {
   const [plans, setPlans] = useState<Plan[] | null>(null);
   const [choice, setChoice] = useState<Plan | null>(null);
   const [preceding, setPreceding] = useState("");
@@ -104,10 +108,18 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
       const handoff = choice.plan_id === "model_signal" ?
         matching?.value.handoff_id ?? await chooseModels("select") : null;
       if (choice.plan_id === "model_signal" && !handoff) return;
-      const body = { plan_id: choice.plan_id, handoff_id: handoff, preceding_contract_id: preceding.trim() || null };
+      const body = { plan_id: choice.plan_id, handoff_id: handoff,
+        ...(revising ? {} : { preceding_contract_id: preceding.trim() || null }) };
       const fingerprint = JSON.stringify(body);
-      const key = retry?.request === fingerprint ? retry.key : idempotencyKey("create_subscription_application");
+      const key = retry?.request === fingerprint ? retry.key
+        : idempotencyKey(revising ? "revise_subscription_application" : "create_subscription_application");
       setRetry({ key, request: fingerprint });
+      if (revising) {
+        await request<Progress>(fetcher, "/subscriptions/applications/" + encodeURIComponent(revising.id) + "/revision",
+          { body, key, etag: '"' + revising.version + '"' });
+        revising.onRevised();
+        return;
+      }
       const { value } = await request<Progress>(fetcher, "/subscriptions/applications", { body, key });
       navigate("/applications/" + value.application_id);
     });
@@ -131,13 +143,13 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
       </section>)}
     </div>}
     {choice && <form onSubmit={submit} className="panel">
-      <h3>訂閱申辦 · {choice.title}</h3>
+      <h3>{revising ? "變更原申辦" : "訂閱申辦"} · {choice.title}</h3>
       <fieldset disabled={busy}>
-        <label>原契約 ID（僅升級填寫）
+        {!revising && <label>原契約 ID（僅升級填寫）
           <input ref={precedingInput} value={preceding} aria-invalid={!!precedingError}
             aria-describedby={precedingError ? "preceding-contract-error" : undefined}
             onChange={event => { setPreceding(event.target.value); setPrecedingError(null); setError(null); }} />
-        </label>
+        </label>}
         {precedingError && <p id="preceding-contract-error" role="alert" className="action-error">{precedingError}</p>}
         {choice.plan_id === "model_signal" && matching && <section>
           {matching.value.handoff_id ? <>
@@ -164,7 +176,7 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
         </section>}
         {error && <div ref={errorBox} tabIndex={-1}><ActionError error={error} /></div>}
         <button type="submit" disabled={choice.plan_id === "model_signal" && (!matching ||
-          (!matching.value.handoff_id && selected.length === 0))}>建立申辦</button>
+          (!matching.value.handoff_id && selected.length === 0))}>{revising ? "確認變更" : "建立申辦"}</button>
         <button type="button" onClick={() => setChoice(null)}>返回方案</button>
       </fieldset>
     </form>}

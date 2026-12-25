@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 from .domain import (
     ApplicationSnapshot,
@@ -66,13 +66,34 @@ class PaymentPort(Protocol):
         """Whether the approved condition makes payment a precondition. Unknown versions must return True."""
 
 
+@dataclass(frozen=True)
+class RegistrationItems:
+    """Item code to display name, never an answer. Only a person whose website had sent nothing has no items."""
+
+    names: dict[str, str]
+    # Every customer record M01 has merged with the applicant, including the applicant.
+    customer_ids: frozenset[str]
+
+
 class RegistrationItemsPort(Protocol):
     """The website items a ``customer_data`` return may ask the customer to correct. M01 owns the codes and names."""
 
     is_fake: bool
 
-    def names(self, tenant_id: str, application_id: str) -> dict[str, str] | None:
-        """Item code to display name, never an answer. None means M01 gave no answer, not that there are no items."""
+    def at(self, tenant_id: str, application_id: str, as_of: datetime) -> RegistrationItems | None:
+        """None means M01 gave no answer, not that there are no items."""
+
+
+class CompanyReturnPort(Protocol):
+    """M01's record of a ``customer_data`` return. M01 asks the customer and keeps the question open."""
+
+    is_fake: bool
+
+    def find(self, tenant_id: str, decision_id: str) -> dict[str, Any] | None:
+        """What M01 already recorded for the decision, or None when it recorded nothing."""
+
+    def record(self, tenant_id: str, application_id: str, command: dict[str, Any]) -> dict[str, Any]:
+        """Raises ``DomainError`` when M01 refuses. Any other failure leaves the result unknown."""
 
 
 class EvidencePort(Protocol):
@@ -126,18 +147,16 @@ class FakeApplicationSource:
         self._rows[(snapshot.tenant_id, snapshot.id)] = snapshot
 
     def set_version(self, tenant_id: str, application_id: str, version: int) -> None:
-        current = self._rows[(tenant_id, application_id)]
-        self._rows[(tenant_id, application_id)] = ApplicationSnapshot(
-            current.id, current.tenant_id, version, current.customer_id, current.package_version_id,
-            current.service_selections, current.intent, current.preceding_contract_id, current.state,
-        )
+        self._change(tenant_id, application_id, version=version)
 
     def set_state(self, tenant_id: str, application_id: str, state: str) -> None:
-        current = self._rows[(tenant_id, application_id)]
-        self._rows[(tenant_id, application_id)] = ApplicationSnapshot(
-            current.id, current.tenant_id, current.version, current.customer_id, current.package_version_id,
-            current.service_selections, current.intent, current.preceding_contract_id, state,
-        )
+        self._change(tenant_id, application_id, state=state)
+
+    def set_signature(self, tenant_id: str, application_id: str, signature_id: str) -> None:
+        self._change(tenant_id, application_id, customer_signature_id=signature_id)
+
+    def _change(self, tenant_id: str, application_id: str, **values: Any) -> None:
+        self._rows[(tenant_id, application_id)] = replace(self._rows[(tenant_id, application_id)], **values)
 
     def get(self, tenant_id: str, application_id: str) -> ApplicationSnapshot:
         row = self._rows.get((tenant_id, application_id))
@@ -161,6 +180,9 @@ class FakeGateDirectory:
 
     def set_suitability(self, tenant_id: str, application_id: str, status: SuitabilityStatus) -> None:
         self._suitability[(tenant_id, application_id)] = status
+
+    def clear_suitability(self, tenant_id: str, application_id: str) -> None:
+        self._suitability.pop((tenant_id, application_id), None)
 
     def set_clearance(self, tenant_id: str, application_id: str, status: ClearanceStatus) -> None:
         self._clearance[(tenant_id, application_id)] = status
@@ -210,12 +232,12 @@ class FakeRegistrationItems:
     is_fake = True
 
     def __init__(self) -> None:
-        self._rows: dict[tuple[str, str], dict[str, str] | None] = {}
+        self._rows: dict[tuple[str, str], RegistrationItems] = {}
 
-    def set(self, tenant_id: str, application_id: str, names: dict[str, str] | None) -> None:
-        self._rows[(tenant_id, application_id)] = names
+    def set(self, tenant_id: str, application_id: str, items: RegistrationItems) -> None:
+        self._rows[(tenant_id, application_id)] = items
 
-    def names(self, tenant_id: str, application_id: str) -> dict[str, str] | None:
+    def at(self, tenant_id: str, application_id: str, as_of: datetime) -> RegistrationItems | None:
         return self._rows.get((tenant_id, application_id))
 
 

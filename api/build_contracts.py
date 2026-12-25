@@ -292,22 +292,25 @@ add('CustomerSignatureStatus',{'application_id':U,'state':enum('not_started','pe
 add('CustomerSignatureCallback',{'event_id':U,'provider_session_ref':string(maxlen=160),'application_id':U,'package_version_id':U,'document_sha256':SHA,'signed_asset_id':U,'signed_file_sha256':SHA,'provider_signed_at':T,'verification_evidence_asset_id':U,'result':enum('signed','failed','expired')})
 correction_item=enum('customer_data','customer_signature','suitability','contract_terms','service_capacity','start_date')
 service_capacity=enum('confirmed','later_start')
-requested_fields={**arr(string(maxlen=80),1,20),'uniqueItems':True,'description':'客戶須更正的項目代碼，由M01提供；只在退回項目含customer_data時使用，且必填。'}
+requested_fields={**arr(string(maxlen=80),0,20),'uniqueItems':True,'description':'客戶須更正的項目代碼，由M01提供；只在退回項目含customer_data時使用，且必填。只有網站尚無收件（no_registration）時可為空。'}
+no_items_reason=enum('no_registration')
 add('CompanyAcceptanceRequest',{'decision':enum('accept','reject','request_changes'),'kyc_submission_id':U,'suitability_assessment_id':U,'business_clearance_id':U,'package_version_id':U,'customer_signature_id':U,'intended_effective_at':T,'reason_code':string(maxlen=80),'company_signature_evidence_asset_id':nullable(U),'payment_condition_version':string(maxlen=80),
     'correction_items':{**arr(correction_item,1,6),'uniqueItems':True},'requested_fields':requested_fields,'service_capacity':service_capacity,'start_consent_evidence_id':U},
     ['decision','package_version_id','customer_signature_id','reason_code'],
     'accept 另需三項審查引用、起始時點與收款條件版本；request_changes 必須列出補正項目；延後起始必須附客戶同意證據。')
-resource('CompanyAcceptance',{'application_id':U,'decision':enum('accept','reject','request_changes'),'actor_id':U,'decided_at':T,'decision_evidence_ids':arr(U,1,30),'intended_effective_at':nullable(T),'contract_id':nullable(U),'correction_items':arr(correction_item,1,6),'requested_fields':requested_fields,'service_capacity':service_capacity},
+resource('CompanyAcceptance',{'application_id':U,'decision':enum('accept','reject','request_changes'),'actor_id':U,'decided_at':T,'decision_evidence_ids':arr(U,1,30),'intended_effective_at':nullable(T),'contract_id':nullable(U),'correction_items':arr(correction_item,1,6),'requested_fields':requested_fields,'no_items_reason':no_items_reason,'service_capacity':service_capacity},
     ['application_id','decision','actor_id','decided_at','decision_evidence_ids','intended_effective_at','contract_id'])
-add('RegistrationItems',{'state':enum('available','unknown'),'items':arr(obj({'code':string(maxlen=80),'name':string(maxlen=200)}),0,200)},
-    d='公司承接人可要求客戶更正的項目代碼與名稱，不含答案。unknown表示目前讀不到，不代表沒有項目。')
+add('RegistrationItems',{'state':enum('available','no_registration','unknown'),'items':arr(obj({'code':string(maxlen=80),'name':string(maxlen=200)}),0,200)},
+    d='公司承接人可要求客戶更正的項目代碼與名稱，不含答案。no_registration表示網站尚無收件；unknown表示目前讀不到，不代表沒有項目。')
 add('CompanyAcceptanceReview',{'id':U,'tenant_id':U,'version':POS,'customer_id':U,'package_version_id':U,'state':string(maxlen=80),'customer_signature_id':nullable(U),
     'kyc_status':enum('pending','approved','rejected','refresh_required'),'kyc_submission_id':nullable(U),
     'suitability_status':enum('pending','suitable','conditional','not_suitable'),'suitability_assessment_id':nullable(U),
     'business_clearance':enum('pending','approved','denied','expired'),'business_clearance_id':nullable(U),
     'payment_status':enum('pending','paid'),'payment_id':nullable(U),'company_accepted_at':nullable(T),'contract_id':nullable(U),
-    'decisions':arr(ref('CompanyAcceptance'),0,20),'registration_items':ref('RegistrationItems')},
-    ['id','tenant_id','version','customer_id','package_version_id','state','customer_signature_id','kyc_status','kyc_submission_id','suitability_status','suitability_assessment_id','business_clearance','business_clearance_id','payment_status','payment_id','company_accepted_at','contract_id','decisions'],
+    'decisions':arr(ref('CompanyAcceptance'),0,20),'registration_items':ref('RegistrationItems'),
+    'customer_data_return':nullable(obj({'decision_id':U,'state':enum('pending','correction_requested','held','failed'),'held_reason':nullable(string(maxlen=80))},
+        desc='最近一次客戶資料退回在M01的狀態。pending與failed表示M01尚未確認，確認前不可承接。'))},
+    ['id','tenant_id','version','customer_id','package_version_id','state','customer_signature_id','kyc_status','kyc_submission_id','suitability_status','suitability_assessment_id','business_clearance','business_clearance_id','payment_status','payment_id','company_accepted_at','contract_id','decisions','customer_data_return'],
     'registration_items只提供給公司承接人。')
 resource('Contract',{'customer_id':U,'application_id':U,'package_version_id':U,'state':enum('pending_company_acceptance','accepted','effective','suspended','expired','terminated'),'customer_signed_at':T,'company_accepted_at':nullable(T),'effective_at':nullable(T),'service_starts_at':nullable(T),'service_ends_at':nullable(T),'terminated_at':nullable(T),'termination_requested_at':nullable(T),'termination_effective_at':nullable(T),'service_selections':arr(ref('ServiceSelection'),1,10),'preceding_contract_id':nullable(U)})
 add('AmendmentRequest',{'amendment_type':enum('upgrade','renewal','scope_change'),'new_package_version_id':U,'service_selections':arr(ref('ServiceSelection'),1,10),'effective_at':T,'opportunity_id':nullable(U),'customer_consent_evidence_id':U},['amendment_type','new_package_version_id','service_selections','effective_at'])
@@ -692,6 +695,7 @@ op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePa
 # UC04/13 projects the existing application, contract and payment lifecycle.
 op('M02','get','/subscriptions/plans','list_subscription_plans',None,'SubscriptionPlans','列出固定服務方案、契約包及對客核定狀態','contract_operator,company_acceptor,cms_operator,sales','customer',etag=False)
 op('M02','post','/subscriptions/applications','create_subscription_application','SubscriptionApplicationCreate','SubscriptionProgress','由會員本人依固定方案或匹配交接建立 M01 申辦','member','customer',201,etag=False)
+op('M02','post','/subscriptions/applications/{application_id}/revision','revise_subscription_application','SubscriptionRevision','SubscriptionProgress','公司退回重簽後，由會員本人在同一申辦改選方案或模型，重新評估並重新簽署','member','customer',cas=True,etag=False)
 op('M02','get','/subscriptions/applications','list_subscription_applications',None,'SubscriptionWorkPage','依目前阻塞項與下一處理人列出申辦案件','contract_operator,company_acceptor,cms_operator',etag=False,skip_auto_page=True,
    extra_params=[{'$ref':'#/components/parameters/Limit'},{'in':'query','name':'cursor','required':False,'schema':{'type':'string','format':'uuid'}},
     {'in':'query','name':'view','required':False,'schema':enum('company','external','customer','review','technical','upcoming','settled')}])
@@ -700,6 +704,7 @@ op('M02','post','/subscriptions/applications/{application_id}/activation-sync/re
 subscription_plan = enum('model_signal','standard_member','dedicated_member')
 subscription_check = enum('pending','passed','failed')
 add('SubscriptionApplicationCreate',{'plan_id':subscription_plan,'handoff_id':nullable(U),'preceding_contract_id':nullable(U)},['plan_id'])
+add('SubscriptionRevision',{'plan_id':subscription_plan,'handoff_id':nullable(U)},['plan_id'])
 add('SubscriptionActivationRetry',{'reason_code':string(maxlen=80)})
 add('SubscriptionPlan',{'plan_id':subscription_plan,'title':nullable(string(maxlen=120)),'service_scope':nullable(string(maxlen=300)),
     'fixed_price':nullable(ref('Money')),'billing_interval':nullable(enum('month','year','one_time')),'capacity':nullable(POS),'package_version_id':nullable(U),
@@ -728,7 +733,7 @@ add('SubscriptionProgress',{
         'event_ref':nullable(string(maxlen=128)),'submitted_at':nullable(T),'last_checked_at':nullable(T),'next_check_at':nullable(T),
         'escalation_required_at':nullable(T),'backfilled_at':nullable(T),'retried_at':nullable(T)},['state','receipt'],
         '原開通事件識別、查詢計畫、升級與回補時點只回給內部人員；查詢間隔正式值 TBD。'),
-    'can_withdraw':B,'as_of':T,'relation':subscription_relation,'plan_title':nullable(string(maxlen=120)),
+    'can_revise':B,'can_withdraw':B,'as_of':T,'relation':subscription_relation,'plan_title':nullable(string(maxlen=120)),
     'billing_interval':nullable(enum('month','year','one_time')),'service_period':nullable(subscription_period),
     'other_contracts':arr(obj({'contract_id':U,'state':string(maxlen=80),'service_codes':arr(string(maxlen=80),1,10),'ends_at':T}),0,100),
     'company_decision':nullable(obj({'decision':enum('accept','reject','request_changes'),'decided_at':T,
@@ -1464,6 +1469,7 @@ def evt(name,producer,consumers,aggregate,fields,classification='internal',purpo
 evt('customer.created','M01','M10,M13','customer',{'customer_id':U,'marketing_attribution_id':nullable(U)},'customer_confidential','建立CRM主檔投影，不帶直接個資。')
 evt('customer.identity_linked','M01','M09','customer',{'customer_id':U,'identity_id':U,'provider':enum('legendflow','line','email','phone')},'customer_confidential')
 evt('application.created','M01','M02,M10','application',{'application_id':U,'customer_id':U,'package_version_id':U,'intent':enum('new','renewal','upgrade','reactivation')},'customer_confidential')
+evt('application.revised','M01','M02','application',{'application_id':U,'customer_id':U,'package_version_id':U},'customer_confidential','公司退回後由會員在同一申辦改選條件；原簽署與適合度不再適用。')
 evt('application.customer_signed','M02','M01,M03,M04,M10','application',{'application_id':U,'customer_signature_id':U,'package_version_id':U,'document_sha256':SHA,'customer_signed_at':T},'customer_confidential')
 evt('application.company_decided','M02','M01,M10,M14','application',{'application_id':U,'acceptance_id':U,'decision':enum('accept','reject','request_changes'),'contract_id':nullable(U)},'customer_confidential')
 evt('contract.effective','M02','M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'effective_at':T,'service_starts_at':T,'service_ends_at':T},'customer_confidential')

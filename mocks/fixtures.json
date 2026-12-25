@@ -637,7 +637,8 @@
       "payment_id": null,
       "company_accepted_at": null,
       "contract_id": null,
-      "decisions": []
+      "decisions": [],
+      "customer_data_return": null
     }
   },
   "decide_company_acceptance": {
@@ -652,9 +653,7 @@
       "business_clearance_id": "79f0f74f-2c9e-5f1e-b217-6d5f19d8e613",
       "intended_effective_at": "2026-11-22T00:00:00Z",
       "payment_condition_version": "synthetic_payment_condition_version",
-      "requested_fields": [
-        "synthetic_requested_fields"
-      ]
+      "requested_fields": []
     },
     "response_status": 200,
     "response": {
@@ -5330,6 +5329,66 @@
         "state": "pending",
         "receipt": null
       },
+      "can_revise": false,
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
+    }
+  },
+  "revise_subscription_application": {
+    "module": "M02",
+    "request": {
+      "plan_id": "model_signal"
+    },
+    "response_status": 200,
+    "response": {
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "state": "synthetic_state",
+      "application_version": 1,
+      "plan_id": "model_signal",
+      "policy_status": "TBD",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "package_sha256": null,
+      "fixed_total": null,
+      "portfolios": [],
+      "shared_model_ref": null,
+      "preceding_contract_id": null,
+      "handoff_id": null,
+      "evaluation_version": null,
+      "customer_signature": {
+        "state": "pending",
+        "id": null,
+        "at": null
+      },
+      "checks": {
+        "kyc": "pending",
+        "suitability": "pending",
+        "business_clearance": "pending"
+      },
+      "company_acceptance": "pending",
+      "contract_id": null,
+      "contract_state": null,
+      "effective_at": null,
+      "termination_effective_at": null,
+      "payment": {
+        "state": "pending",
+        "id": null
+      },
+      "refund": null,
+      "entitlement": {
+        "state": "locked",
+        "active_ids": []
+      },
+      "legendflow": {
+        "state": "pending",
+        "receipt": null
+      },
+      "can_revise": false,
       "can_withdraw": false,
       "relation": "new",
       "plan_title": null,
@@ -5405,6 +5464,7 @@
         "state": "pending",
         "receipt": null
       },
+      "can_revise": false,
       "can_withdraw": false,
       "relation": "new",
       "plan_title": null,
@@ -5463,6 +5523,7 @@
         "state": "pending",
         "receipt": null
       },
+      "can_revise": false,
       "can_withdraw": false,
       "relation": "new",
       "plan_title": null,

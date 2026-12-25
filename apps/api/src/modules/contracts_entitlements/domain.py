@@ -136,6 +136,12 @@ class ApplicationSnapshot:
     intent: str
     preceding_contract_id: str | None
     state: str
+    # The one signature M01 holds for these terms. None again once the customer changed them.
+    customer_signature_id: str | None = None
+
+    @property
+    def terms_sha256(self) -> str:
+        return canonical_hash([self.package_version_id, list(self.service_selections)])
 
 
 @dataclass(frozen=True)
@@ -214,6 +220,8 @@ class SignatureSession:
     provider_session_ref: str
     redirect_url: str
     expires_at: datetime
+    # The terms shown to the customer. A result for other terms than the current ones is evidence only.
+    terms_sha256: str
     version: int = 1
     purpose: str = "customer_application"
     status: str = "pending"
@@ -289,7 +297,7 @@ class AcceptanceDecision:
             "decision_evidence_ids": self.evidence_snapshot.get("evidence_asset_ids", [self.customer_signature_id]),
             "intended_effective_at": self.evidence_snapshot.get("intended_effective_at"),
             "contract_id": self.contract_id,
-            **{key: self.evidence_snapshot[key] for key in ("correction_items", "requested_fields", "service_capacity") if key in self.evidence_snapshot},
+            **{key: self.evidence_snapshot[key] for key in ("correction_items", "requested_fields", "no_items_reason", "service_capacity") if key in self.evidence_snapshot},
         }
 
 
@@ -619,5 +627,6 @@ class Job:
     next_attempt_at: datetime | None = None
     last_error_code: str | None = None
     redrive_reason: str | None = None
+    result: dict[str, Any] | None = None
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)

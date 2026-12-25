@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -120,6 +120,8 @@ class Subscriptions:
         self.legendflow = legendflow
         self.matching: MatchingPort | None = None
         self.records: dict[tuple[str, str], Selection] = {}
+        # What the customer chose before each revision, oldest first.
+        self.replaced: dict[tuple[str, str], tuple[Selection, ...]] = {}
         self.requests: dict[tuple[str, str, str, str], tuple[tuple, str]] = {}
         self.handoffs: dict[tuple[str, str, str], str] = {}
         self.sync: dict[tuple[str, str], dict] = {}
@@ -243,6 +245,40 @@ class Subscriptions:
                 self.handoffs[(tenant, customer, handoff)] = app_id
             return app_id, False
 
+    def revise(self, tenant: str, customer: str, actor: str, application_id: str, *, plan_id: str, handoff: str | None,
+               expected_version: int | None, key: str, correlation: str) -> bool:
+        """New terms on the same application after the company returned the signed ones. The customer signs again."""
+        fingerprint = ("revise", application_id, plan_id, handoff)
+        request_key = (tenant, actor, customer, key)
+        with self._lock:
+            previous = self.requests.get(request_key)
+            if previous:
+                if previous[0] != fingerprint:
+                    raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的申辦。")
+                return True
+            record = self.records.get((tenant, application_id))
+            if record is None or record.customer_id != customer:
+                raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
+            if not self.world.service("M02", "service").signature_returned(tenant, application_id):
+                raise PlatformError(409, "application_not_revisable", "公司沒有要求重新簽署，此申辦目前不可變更方案。")
+            if handoff and self.handoffs.get((tenant, customer, handoff), application_id) != application_id:
+                raise PlatformError(409, "match_handoff_already_used", "此模型選擇已用於另一項申辦。")
+            # The price and the models come from the company's current terms, never from the customer.
+            package, selections, portfolios, evaluation = self._terms(tenant, customer, PLANS[plan_id], handoff)
+            self.world.service("M01", "service").revise_application(
+                ActorContext(tenant, actor, frozenset(), principal_type="customer", customer_id=customer), application_id,
+                {"package_version_id": package, "service_selections": list(selections)}, expected_version=expected_version,
+                idempotency_key="revision:" + sha256(repr((request_key, fingerprint)).encode()).hexdigest(), correlation_id=correlation,
+            )
+            self.replaced[(tenant, application_id)] = (*self.replaced.get((tenant, application_id), ()), record)
+            self.records[(tenant, application_id)] = replace(
+                record, plan_id=plan_id, package_version_id=package, selections=deepcopy(selections),
+                portfolios=deepcopy(portfolios), handoff_id=handoff, evaluation_version=evaluation)
+            if handoff:
+                self.handoffs[(tenant, customer, handoff)] = application_id
+            self.requests[request_key] = (fingerprint, application_id)
+            return False
+
     def _eligible_after_review(self, record: Selection) -> bool:
         # A fresh M03 assessment closes the pre-signature handoff. Re-evaluate
         # the signed set against that assessment without changing any terms.
@@ -291,7 +327,11 @@ class Subscriptions:
         if permission == "customer_display" and record.handoff_id:
             matching = self.matching or self.world.service("M03", "matching")
             current = matching.subscription_input(app.tenant_id, app.customer_id, record.handoff_id) if matching else None
-            if (not current or tuple(current["portfolios"]) != record.portfolios
+            if current is None:
+                # Signed once and reviewed since, which closed the handoff. The same terms may be signed again.
+                if not app.customer_signature_id or not self._eligible_after_review(record):
+                    return False
+            elif (tuple(current["portfolios"]) != record.portfolios
                     or tuple(current["service_selections"]) != record.selections
                     or current["package_version_id"] != record.package_version_id):
                 return False
@@ -319,6 +359,9 @@ class Subscriptions:
         active = self._active_ids(record, contract, entitlements)
         sync = self.sync.get((tenant, application_id), {})
         entitlement_state = self._entitlement_state(app, contract, entitlements, active)
+        resign = contract is None and m02.signature_returned(tenant, application_id)
+        signing = m02.signature_state(tenant, application_id, now=now)
+        signed = app.customer_signature_id is not None and not (resign and signing in {"pending", "unknown"})
         plan = PLANS[record.plan_id]
         can_display = customer is None or self._permits(tenant, plan, "customer_display")
         package = self.package(tenant, plan, record.package_version_id) if can_display else None
@@ -345,17 +388,17 @@ class Subscriptions:
             "shared_model_ref": plan.shared_model_ref if can_display else None,
             "preceding_contract_id": record.preceding_contract_id, "handoff_id": record.handoff_id,
             "evaluation_version": record.evaluation_version,
-            "customer_signature": {"state": "verified" if app.customer_signature_id else
-                                            {"not_started": "pending"}.get(signing := m02.signature_state(tenant, application_id, now=now), signing),
+            "customer_signature": {"state": "verified" if signed else {"not_started": "pending"}.get(signing, signing),
                                    "id": app.customer_signature_id, "at": wire_time(app.customer_signed_at) if app.customer_signed_at else None},
             "checks": {
-                "kyc": self._check(m02.kyc.current(tenant, application_id), "decision", {"approved"}),
+                "kyc": self._check(m02.kyc_condition(tenant, application_id), "decision", {"approved"}),
                 "suitability": self._check(m02.suitability.current(tenant, application_id), "state", {"suitable", "conditional"}),
                 "business_clearance": self._check(m02.clearance.current(tenant, application_id), "decision", {"approved"}, now=now),
             },
-            "company_acceptance": "accepted" if contract else
-                                  {"reject": "rejected", "request_changes": "changes_requested"}.get(decision.decision, "pending")
-                                  if decision else "pending",
+            # A return of the signed terms ends once the customer has changed or signed them again.
+            "company_acceptance": "accepted" if contract else "pending" if decision is None or (
+                                      decision.decision == "request_changes" and decision.customer_signature_id != app.customer_signature_id
+                                  ) else {"reject": "rejected", "request_changes": "changes_requested"}[decision.decision],
             "contract_id": contract.id if contract else None, "contract_state": contract.status if contract else None,
             "effective_at": wire_time(contract.effective_at) if contract and contract.effective_at else None,
             "termination_effective_at": wire_time(contract.termination_effective_at)
@@ -364,12 +407,16 @@ class Subscriptions:
             "refund": self._refund(tenant, contract),
             "entitlement": {"state": entitlement_state, "active_ids": list(active)},
             "legendflow": self._activation(application_id, sync, receipt, entitlement_state, staff=customer is None),
+            "can_revise": customer is not None and resign,
             "can_withdraw": customer is not None and app.state not in {"accepted", "withdrawn", "rejected"},
         }
-        return {**result, "waiting_on": self._waiting_on(result)}
+        # M01 says when the website data of this person has been checked again.
+        unchecked = m02.return_unrecorded(tenant, application_id) or self._read("M01", lambda state: state.registration_unchecked(
+            tenant, state.linked_customers(tenant, app.customer_id)))
+        return {**result, "waiting_on": self._waiting_on(result, unchecked)}
 
     @staticmethod
-    def _waiting_on(progress: dict) -> str | None:
+    def _waiting_on(progress: dict, data_unchecked: bool) -> str | None:
         """The one condition that holds the case now, or None when nothing is left to do."""
         entitlement, payment = progress["entitlement"]["state"], progress["payment"]["state"]
         if entitlement == "closed":
@@ -381,7 +428,8 @@ class Subscriptions:
         if signature != "verified":
             return "signature_result" if signature == "unknown" else "customer_signature"
         if progress["contract_id"] is None:
-            if progress["company_acceptance"] == "changes_requested":
+            if progress["company_acceptance"] == "changes_requested" and (
+                    data_unchecked or progress["company_decision"]["correction_items"] != ["customer_data"]):
                 return "correction"
             return next((name for name in ("kyc", "suitability", "business_clearance") if progress["checks"][name] != "passed"),
                         "company_acceptance")

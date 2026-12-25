@@ -50,6 +50,12 @@ const STATE_LABELS: Record<string, string> = {
   accepted: "公司已承接", rejected: "不承接", withdrawn: "客戶已放棄",
 };
 const DECISIONS = { accept: "確認承接", request_changes: "退回補正", reject: "不承接" } as const;
+/** Why M01 keeps the question without asking the customer now. */
+const HELD: Record<string, string> = {
+  no_registration: "網站尚無收件，等待客戶首次送出資料並核對", newer_version_received: "客戶已送出較新版本，等待核對",
+  registration_not_submitted: "客戶正在網站修改，等待重新送出", source_check_required: "來源原件待查明，暫不向客戶索取",
+  application_closed: "原申辦已結束，疑點保留至新版資料核對",
+};
 const GATE_KEYS = ["kyc", "suitability", "clearance", "payment"] as const;
 const PASSING = new Set(["approved", "suitable", "conditional", "authorized", "paid"]);
 
@@ -94,7 +100,11 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
     && (state.kind === "empty" || (state.kind === "ready" && isAllowed(state.value.allowed_actions, "decide_company_acceptance")));
   const locked = busy || unknown || !!hold || !canDecide;
   const paid = gates.payment === "paid";
-  const returnable = review?.registration_items?.state === "available" ? review.registration_items.items : null;
+  const source = review?.registration_items;
+  const returnable = source?.state === "available" ? source.items : null;
+  // The website has sent nothing, so there is no item to name. The return then says so by itself.
+  const noReceipt = source?.state === "no_registration";
+  const asked = review?.customer_data_return;
   const itemName = (code: string) => returnable?.find(row => row.code === code)?.name ?? code;
   const asksCustomer = decision === "request_changes" && items.includes("customer_data");
   // A list read again can have lost an item that was chosen before.
@@ -102,7 +112,7 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
   const agreedStart = startsAt ? new Date(startsAt + ":00+08:00").toISOString() : undefined;
   const ready = decision === "accept"
     ? allGatesPass && (capacity === "confirmed" || (capacity === "later_start" && !!agreedStart && !!consentId.trim()))
-    : decision === "request_changes" ? items.length > 0 && (!asksCustomer || (fields.length > 0 && fields.length <= 20)) : decision === "reject";
+    : decision === "request_changes" ? items.length > 0 && (!asksCustomer || noReceipt || (fields.length > 0 && fields.length <= 20)) : decision === "reject";
   const submit = async () => {
     if (submitting.current || !canDecide || !decision || !ready || !reasonCode.trim()) return;
     submitting.current = true;
@@ -143,6 +153,9 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
         <dt>待決原因</dt><dd>{alreadyAccepted ? "無，公司已承接" : missing.length ? missing.map(key => GATE_LABELS[key]).join("、") + "尚未通過"
           : resign ? "原簽署已退回，等待客戶重新簽署"
           : "必要審查已具備，待確認服務容量與承接決定"}</dd>
+        {asked && <><dt>客戶資料更正</dt><dd>{asked.state === "correction_requested" ? "已向客戶提出更正，等待新版資料與核對"
+          : asked.state === "held" ? HELD[asked.held_reason ?? ""] ?? "已保留疑點，等待客戶資料核對"
+          : asked.state === "failed" ? "更正要求未被接受，請契約營運查明；查明前不可承接" : "更正要求結果待確認，確認前不可承接"}</dd></>}
         <dt>已收款處理</dt><dd>{paid ? <>原款項 {review.payment_id}。已收款不是必須承接的理由；不承接時沿原筆交財會處理，不另建應收</> : "尚無已確認款項"}</dd>
       </dl>}
       {alreadyAccepted && applicationStatus && <p role="status"><strong>公司已承接</strong>
@@ -161,7 +174,8 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
       {!!review?.decisions.length && <section aria-label="先前決定"><h3>先前決定</h3><ul>{review.decisions.map(row => <li key={row.id}>
         {taipeiTime(row.decided_at)}・{DECISIONS[row.decision]}{!!row.correction_items?.length && "："
           + row.correction_items.map(item => (corrections[item as Correction]?.label ?? item)
-            + (item === "customer_data" && row.requested_fields?.length ? `（${row.requested_fields.map(itemName).join("、")}）` : "")).join("、")}</li>)}</ul></section>}
+            + (item !== "customer_data" ? "" : row.requested_fields?.length ? `（${row.requested_fields.map(itemName).join("、")}）`
+              : row.no_items_reason ? "（網站尚無收件，未指定項目）" : "")).join("、")}</li>)}</ul></section>}
 
       {pending && !alreadyAccepted && <form onSubmit={event => { event.preventDefault(); void submit(); }}>
         <fieldset disabled={locked}>
@@ -196,7 +210,8 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
           {returnable?.map(row => <label key={row.code}>
             <input type="checkbox" checked={chosen.includes(row.code)} onChange={event => setChosen(event.target.checked
               ? [...chosen, row.code] : chosen.filter(code => code !== row.code))} />{row.name}</label>)}
-          {!returnable && <p role="alert">可更正的項目未知，暫時不能以客戶基本資料退回。讀到項目前請勿送出，也不代表沒有項目。</p>}
+          {noReceipt && <p role="status">網站尚無此客戶的收件，沒有項目可選。退回後會記為「等待首次收件」，客戶在網站送出資料並核對後才可承接。</p>}
+          {!returnable && !noReceipt && <p role="alert">可更正的項目未知，暫時不能以客戶基本資料退回。讀到項目前請勿送出，也不代表沒有項目。</p>}
           {returnable?.length === 0 && <p role="alert">來源沒有列出可更正的項目，暫時不能以客戶基本資料退回。</p>}
           <button type="button" onClick={onReload}>重新讀取項目</button>
         </fieldset>}

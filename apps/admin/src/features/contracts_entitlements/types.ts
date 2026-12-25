@@ -59,6 +59,8 @@ export interface CompanyAcceptance {
   contract_id: string | null;
   correction_items?: string[];
   requested_fields?: string[];
+  /** Why a customer_data return names no item. */
+  no_items_reason?: "no_registration";
   service_capacity?: "confirmed" | "later_start";
 }
 
@@ -83,7 +85,9 @@ export interface AcceptanceReview {
   contract_id: string | null;
   decisions: CompanyAcceptance[];
   /** What a customer_data return may ask the customer to correct. Only the company acceptor gets it. Unknown is not empty. */
-  registration_items?: { state: "available" | "unknown"; items: { code: string; name: string }[] };
+  registration_items?: { state: "available" | "no_registration" | "unknown"; items: { code: string; name: string }[] };
+  /** Whether M01 has recorded the latest customer_data return. Until it has, nothing can be accepted. */
+  customer_data_return?: { decision_id: string; state: "pending" | "correction_requested" | "held" | "failed"; held_reason: string | null } | null;
 }
 
 export interface ServiceSelection {

@@ -12,6 +12,7 @@ from modules.compliance.gate import (
 from .domain import (
     AcceptanceDecision,
     AmendmentRecord,
+    ApplicationSnapshot,
     AuditEvent,
     CompanyAcceptance,
     ConflictError,
@@ -24,6 +25,7 @@ from .domain import (
     ForbiddenError,
     IdempotencyReceipt,
     Job,
+    KycStatus,
     NotFoundError,
     OutboxEvent,
     PackageVersion,
@@ -59,6 +61,8 @@ _CORRECTION_ITEMS = {"customer_data", "customer_signature", "suitability", "cont
 # Returned for one of these, the application needs a new customer signature.
 _RESIGN_ITEMS = {"customer_signature", "contract_terms"}
 _CONSENT_TERMS = ("offer_version", "quantity", "billing_interval", "quoted_price")
+# Tells M01 about a decision that questioned the customer's own data.
+COMPANY_RETURN = "company_return_correction"
 _RETURN_ROUTES = {"application_progress", "member_contracts"}
 _MEDIA_TYPES = {"application/pdf", "application/json", "text/plain", "image/jpeg", "image/png"}
 _DOC_CLASSIFICATIONS = {"internal", "customer_confidential", "aml_restricted", "research_confidential"}
@@ -234,7 +238,7 @@ class ContractsEntitlementsService:
         application = self.applications.get(context.tenant_id, application_id)
         self._authorize_customer_resource(context, application.customer_id, {"contract_operator"})
         self._cas(application.version, expected_version)
-        if application.state != "draft":
+        if application.state != "draft" and not self.signature_returned(context.tenant_id, application_id):
             raise ConflictError("application is not awaiting a customer signature", code="application_not_signable")
         package = self._find_package(context.tenant_id, package_version_id)
         if package is None or package.tenant_id != context.tenant_id:
@@ -267,7 +271,7 @@ class ContractsEntitlementsService:
                 id=new_id(), tenant_id=context.tenant_id, application_id=application_id, package_version_id=package_version_id,
                 customer_id=application.customer_id, package_sha256=package_sha256, electronic_signing_consent_id=consent_id,
                 return_route=body["return_route"], provider_session_ref=draft.provider_session_ref, redirect_url=draft.redirect_url,
-                expires_at=draft.expires_at, created_at=now, updated_at=now,
+                expires_at=draft.expires_at, terms_sha256=application.terms_sha256, created_at=now, updated_at=now,
             )
             state.sessions[(context.tenant_id, session.id)] = session
             state.session_by_ref[draft.provider_session_ref] = (context.tenant_id, session.id)
@@ -275,11 +279,36 @@ class ContractsEntitlementsService:
 
         return self._run_command(context, "create_customer_signature", idempotency_key, {"application_id": application_id, **body}, correlation_id, mutate)
 
+    @staticmethod
+    def _returned_signatures(state: StoreState, tenant_id: str) -> set[str]:
+        """Signatures the company sent back to be signed again. A later return for something else does not revive one."""
+        return {row.customer_signature_id for (tenant, _), row in state.acceptance_decisions.items()
+                if tenant == tenant_id and not _RESIGN_ITEMS.isdisjoint(row.evidence_snapshot.get("correction_items", ()))}
+
+    def signature_returned(self, tenant_id: str, application_id: str) -> bool:
+        """The one rule for signing again and for choosing other terms on the same application."""
+        application = self.applications.get(tenant_id, application_id)
+        return application.state == "review_in_progress" and application.customer_signature_id in self.repository.read(
+            lambda state: self._returned_signatures(state, tenant_id))
+
     def _latest_session(self, tenant_id: str, application_id: str) -> SignatureSession | None:
-        return self.repository.read(lambda state: max(
-            (row for (tenant, _), row in state.sessions.items() if tenant == tenant_id and row.application_id == application_id),
-            key=lambda row: (row.created_at, row.id), default=None,
-        ))
+        """The signing request that still matters: an open one, or the last one for the current terms.
+
+        One the company returned, or that only signed terms the customer has since replaced, no longer counts.
+        """
+        terms = self.applications.get(tenant_id, application_id).terms_sha256
+
+        def latest(state: StoreState) -> SignatureSession | None:
+            rows = [row for (tenant, _), row in state.sessions.items() if tenant == tenant_id and row.application_id == application_id]
+            returned = {state.signatures[(tenant_id, ref)].session_id for ref in self._returned_signatures(state, tenant_id)}
+            since = max((row.created_at for row in rows if row.id in returned), default=None)
+            effective = state.signatures.get((tenant_id, state.signatures_by_application.get((tenant_id, application_id), "")))
+            return max((row for row in rows if row.status == "pending" or (
+                row.terms_sha256 == terms and (since is None or row.created_at > since)
+                and (row.status != "verified" or (effective is not None and row.id == effective.session_id))
+            )), key=lambda row: (row.created_at, row.id), default=None)
+
+        return self.repository.read(latest)
 
     def _provider_signature_state(self, session: SignatureSession) -> str | None:
         try:
@@ -398,11 +427,16 @@ class ContractsEntitlementsService:
                 evidence_asset_id=verification_evidence_asset_id, created_at=now,
             )
             state.signatures[(context.tenant_id, signature.id)] = signature
-            state.signatures_by_application[(context.tenant_id, application_id)] = signature.id
             state.provider_tx_index[provider_tx_key] = session.id
             session.status = "verified"
             session.version += 1
             session.updated_at = now
+            if session.terms_sha256 != self.applications.get(context.tenant_id, application_id).terms_sha256:
+                # The customer chose other terms meanwhile. This stays as evidence and signs nothing.
+                self._audit(state, context, "receive_customer_signature", "customer_signature", signature.id, 1, correlation_id,
+                            "succeeded", "earlier_terms_signed")
+                return _Outcome(self._receipt(event_id, "accepted", correlation_id), 202, "signature_session", session.id, session.version)
+            state.signatures_by_application[(context.tenant_id, application_id)] = signature.id
             self._emit(
                 state, event_type="application.customer_signed", tenant_id=context.tenant_id, aggregate_type="application",
                 aggregate_id=application_id, aggregate_version=1, correlation_id=correlation_id,
@@ -428,33 +462,32 @@ class ContractsEntitlementsService:
         application = self.applications.get(tenant, application_id)
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
-        kyc = self.kyc.current(tenant, application_id)
+        kyc = self.kyc_condition(tenant, application_id)
         suitability = self.suitability.current(tenant, application_id)
         clearance = self.clearance.current(tenant, application_id)
         received = self.payments.received_refs(tenant, application_id)
         payment = self.payments.condition_ref(tenant, application_id) or (received[-1] if received else None)
         returnable: dict[str, Any] = {}
         if "company_acceptor" in context.roles:  # Only the person who decides has to name them.
-            names = self.registration_items.names(tenant, application_id)
+            items = self.registration_items.at(tenant, application_id, now)
             returnable["registration_items"] = {
-                "state": "unknown" if names is None else "available",
-                "items": [{"code": code, "name": name} for code, name in (names or {}).items()],
+                "state": "unknown" if items is None else "available" if items.names else "no_registration",
+                "items": [{"code": code, "name": name} for code, name in (items.names if items else {}).items()],
             }
 
         def query(state: StoreState) -> ServiceResponse:
-            signature = max((row for (owner, _), row in state.signatures.items() if owner == tenant and row.application_id == application_id
-                             and row.package_version_id == application.package_version_id),
-                            key=lambda row: (row.customer_signed_at, row.id), default=None)
             decisions = sorted((row for (owner, _), row in state.acceptance_decisions.items()
                                 if owner == tenant and row.application_id == application_id),
                                key=lambda row: (row.decided_at, row.id), reverse=True)
             accepted = next((row for row in decisions if row.decision == "accept"), None)
+            jobs = {job.payload["decision_id"]: job for (owner, _), job in state.jobs.items() if owner == tenant and job.kind == COMPANY_RETURN}
+            asked = next((jobs[row.id] for row in decisions if row.id in jobs), None)
             self._audit(state, context, "get_company_acceptance_review", "application", application_id, application.version,
                         correlation_id, "succeeded")
             return ServiceResponse({
                 "id": application_id, "tenant_id": tenant, "version": application.version, "customer_id": application.customer_id,
                 "package_version_id": application.package_version_id, "state": application.state,
-                "customer_signature_id": signature.id if signature else None,
+                "customer_signature_id": application.customer_signature_id,
                 "kyc_status": kyc.decision if kyc and kyc.decision in {"approved", "rejected", "refresh_required"} else "pending",
                 "kyc_submission_id": kyc.submission_id if kyc else None,
                 "suitability_status": suitability.state if suitability else "pending",
@@ -466,6 +499,11 @@ class ContractsEntitlementsService:
                 "company_accepted_at": wire_time(accepted.decided_at) if accepted else None,
                 "contract_id": state.contract_by_application.get((tenant, application_id)),
                 "decisions": [row.to_api([]) for row in decisions[:20]],
+                "customer_data_return": None if asked is None else {
+                    "decision_id": asked.payload["decision_id"],
+                    "state": asked.result["state"] if asked.result else "failed" if asked.status == "dead_letter" else "pending",
+                    "held_reason": asked.result["held_reason"] if asked.result else None,
+                },
                 **returnable,
             }, etag=self._etag(application.version))
 
@@ -491,9 +529,10 @@ class ContractsEntitlementsService:
             for field_name in ("kyc_submission_id", "suitability_assessment_id", "business_clearance_id", "intended_effective_at", "payment_condition_version"):
                 if field_name not in body:
                     raise ValidationError(f"{field_name} is required when decision=accept", field_name=field_name)
+        now = self._clock()
         # A replay is answered from its receipt, even when the items can no longer be read.
         replay = self._existing_receipt(context, "decide_company_acceptance", idempotency_key) is not None
-        terms = {} if replay else self._decision_terms(context.tenant_id, application_id, body)
+        terms = {} if replay else self._decision_terms(context.tenant_id, application_id, body, now)
         application = self.applications.get(context.tenant_id, application_id)
         self._cas(application.version, expected_version)
         package = self._find_package(context.tenant_id, package_version_id)
@@ -504,7 +543,7 @@ class ContractsEntitlementsService:
         if context.actor_id in {package.proposed_by, package.approved_by}:
             raise ForbiddenError("the package drafter or approver cannot also decide company acceptance", code="segregation_conflict")
         correlation_id = self._correlation(correlation_id)
-        now = self._clock()
+        linked = self._linked_customers(application, now)
 
         def mutate(state: StoreState) -> _Outcome:
             signature = state.signatures.get((context.tenant_id, customer_signature_id))
@@ -512,6 +551,8 @@ class ContractsEntitlementsService:
                 raise NotFoundError("customer signature was not found")
             if signature.package_version_id != package_version_id:
                 raise ValidationError("customer signature does not match the referenced package version", code="package_version_mismatch")
+            if signature.id != application.customer_signature_id:
+                raise ConflictError("the application is not signed with this signature any more", code="customer_signature_superseded")
 
             if body["decision"] != "accept":
                 decision = AcceptanceDecision(
@@ -524,7 +565,7 @@ class ContractsEntitlementsService:
                     self._review_received_payments(state, context.tenant_id, application_id, reason_code, now)
                 if "requested_fields" in terms:
                     # Kept with the decision so M01 can always be asked again about the same one.
-                    job = Job(id=new_id(), tenant_id=context.tenant_id, kind="company_return_correction",
+                    job = Job(id=new_id(), tenant_id=context.tenant_id, kind=COMPANY_RETURN,
                               payload={"application_id": application_id, "decision_id": decision.id, "decided_at": wire_time(now),
                                        "correction_items": terms["correction_items"], "requested_fields": terms["requested_fields"]},
                               created_at=now, updated_at=now)
@@ -547,7 +588,7 @@ class ContractsEntitlementsService:
             consent = [terms["start_consent_evidence_id"]] if "start_consent_evidence_id" in terms else []
             if consent and intended_effective_at <= now:
                 raise ValidationError("a later start must be in the future", field_name="intended_effective_at")
-            kyc = self.kyc.current(context.tenant_id, application_id)
+            kyc = self._kyc_held(state, application, linked)
             if kyc is None or kyc.decision != "approved":
                 raise ValidationError("KYC has not been approved", code="gate_not_satisfied")
             if kyc.submission_id != str(body["kyc_submission_id"]):
@@ -565,8 +606,7 @@ class ContractsEntitlementsService:
 
             if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "service_activation"):
                 raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
-            if any(row.customer_signature_id == customer_signature_id and not _RESIGN_ITEMS.isdisjoint(row.evidence_snapshot.get("correction_items", ()))
-                   for (tenant, _), row in state.acceptance_decisions.items() if tenant == context.tenant_id):
+            if customer_signature_id in self._returned_signatures(state, context.tenant_id):
                 raise ConflictError("the customer has to sign again after this signature was returned", code="customer_signature_superseded")
             decision = AcceptanceDecision(
                 id=new_id(), tenant_id=context.tenant_id, application_id=application_id, customer_signature_id=customer_signature_id,
@@ -628,7 +668,40 @@ class ContractsEntitlementsService:
 
         return self._run_command(context, "decide_company_acceptance", idempotency_key, {"application_id": application_id, **body}, correlation_id, mutate)
 
-    def _decision_terms(self, tenant_id: str, application_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _unrecorded_returns(state: StoreState, tenant_id: str) -> set[str]:
+        """Customers whose own data the company questioned while M01 has not confirmed that it knows."""
+        waiting = {job.payload["decision_id"] for (tenant, _), job in state.jobs.items()
+                   if tenant == tenant_id and job.kind == COMPANY_RETURN and job.status != "done"}
+        return {state.signatures[(tenant_id, state.acceptance_decisions[(tenant_id, ref)].customer_signature_id)].customer_id for ref in waiting}
+
+    def return_unrecorded(self, tenant_id: str, application_id: str) -> bool:
+        return self.repository.read(lambda state: any(
+            tenant == tenant_id and job.kind == COMPANY_RETURN and job.status != "done" and job.payload["application_id"] == application_id
+            for (tenant, _), job in state.jobs.items()))
+
+    def _linked_customers(self, application: ApplicationSnapshot, now: datetime) -> frozenset[str] | None:
+        """The applicant's merged records, read only while a return waits for M01. None means it could not be read."""
+        if not self.repository.read(lambda state: self._unrecorded_returns(state, application.tenant_id)):
+            return None
+        items = self.registration_items.at(application.tenant_id, application.id, now)
+        return items and items.customer_ids
+
+    def _kyc_held(self, state: StoreState, application: ApplicationSnapshot, linked: frozenset[str] | None) -> KycStatus | None:
+        """The KYC condition of a new acceptance. M01 holds an approval back for a question it knows about.
+        Until it does, the same person's approval cannot count here either."""
+        kyc = self.kyc.current(application.tenant_id, application.id)
+        waiting = self._unrecorded_returns(state, application.tenant_id)
+        if kyc is None or kyc.decision != "approved" or not waiting or (linked is not None and waiting.isdisjoint(linked)):
+            return kyc
+        return replace(kyc, decision="refresh_required")
+
+    def kyc_condition(self, tenant_id: str, application_id: str) -> KycStatus | None:
+        application = self.applications.get(tenant_id, application_id)
+        linked = self._linked_customers(application, self._clock())
+        return self.repository.read(lambda state: self._kyc_held(state, application, linked))
+
+    def _decision_terms(self, tenant_id: str, application_id: str, body: dict[str, Any], now: datetime) -> dict[str, Any]:
         """What has to be corrected, or the capacity and agreed start an acceptance relies on."""
         items, capacity, consent = body.get("correction_items"), body.get("service_capacity"), body.get("start_consent_evidence_id")
         if body["decision"] == "request_changes":
@@ -637,9 +710,9 @@ class ContractsEntitlementsService:
                 raise ValidationError("request_changes must name what has to be corrected", field_name="correction_items")
         elif items is not None:
             raise ValidationError("correction_items only apply to request_changes", field_name="correction_items")
-        fields = body.get("requested_fields")
+        fields, no_items_reason = body.get("requested_fields"), None
         if "customer_data" in (items or ()):
-            self._check_requested_fields(tenant_id, application_id, fields)
+            no_items_reason = self._check_requested_fields(tenant_id, application_id, fields, now)
         elif fields is not None:
             raise ValidationError("requested_fields only apply to customer_data", field_name="requested_fields")
         if body["decision"] != "accept" and (capacity is not None or consent is not None):
@@ -651,21 +724,24 @@ class ContractsEntitlementsService:
                                   field_name="start_consent_evidence_id")
         if consent is not None and not self.evidence.exists(tenant_id, require_uuid(consent, "start_consent_evidence_id")):
             raise ValidationError("customer consent evidence does not exist", code="evidence_not_found", field_name="start_consent_evidence_id")
-        return {key: value for key, value in (("correction_items", items), ("requested_fields", fields), ("service_capacity", capacity),
-                                              ("start_consent_evidence_id", consent)) if value is not None}
+        return {key: value for key, value in (("correction_items", items), ("requested_fields", fields), ("no_items_reason", no_items_reason),
+                                              ("service_capacity", capacity), ("start_consent_evidence_id", consent)) if value is not None}
 
-    def _check_requested_fields(self, tenant_id: str, application_id: str, fields: Any) -> None:
-        """The customer can only be asked about items M01 lists for this application."""
-        if (not isinstance(fields, list) or not 1 <= len(fields) <= 20 or len({str(item) for item in fields}) != len(fields)
+    def _check_requested_fields(self, tenant_id: str, application_id: str, fields: Any, now: datetime) -> str | None:
+        """The customer can only be asked about items M01 lists at this moment. Returns why none can be named."""
+        if (not isinstance(fields, list) or len(fields) > 20 or len({str(item) for item in fields}) != len(fields)
                 or not all(isinstance(item, str) and 1 <= len(item) <= 80 for item in fields)):
-            raise ValidationError("customer_data must name 1 to 20 different items to correct", field_name="requested_fields")
-        names = self.registration_items.names(tenant_id, application_id)
-        if names is None:
+            raise ValidationError("customer_data must name up to 20 different items to correct", field_name="requested_fields")
+        items = self.registration_items.at(tenant_id, application_id, now)
+        if items is None:
             raise ValidationError("the items that can be corrected are not known now", code="registration_items_unknown",
                                   field_name="requested_fields")
-        unknown = sorted(set(fields) - names.keys())
+        if items.names and not fields:
+            raise ValidationError("customer_data must name the items to correct", field_name="requested_fields")
+        unknown = sorted(set(fields) - items.names.keys())
         if unknown:
             raise ValidationError(f"not in the original answers: {', '.join(unknown)}", code="item_not_in_original", field_name="requested_fields")
+        return None if items.names else "no_registration"
 
     def _review_received_payments(self, state: StoreState, tenant_id: str, application_id: str, reason_code: str, now: datetime) -> None:
         """Queue one review per application holding the original payments; never a second receivable."""

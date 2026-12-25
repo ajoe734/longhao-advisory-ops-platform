@@ -51,6 +51,8 @@ export interface Progress {
     retried_at?: string | null;
   };
   can_withdraw: boolean;
+  /** The company returned the signed terms, so the member may choose others or sign the same ones again. */
+  can_revise?: boolean;
   as_of?: string;
   relation?: string;
   plan_title?: string | null;

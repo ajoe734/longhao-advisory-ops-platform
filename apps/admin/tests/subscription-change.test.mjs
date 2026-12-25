@@ -368,6 +368,82 @@ for (const [name, list] of [["unknown", { state: "unknown", items: [] }], ["miss
     await until(() => !submitButton(ui).disabled, "readable list");
   });
 
+test("without a website receipt the return names nothing and says why", async t => {
+  const earlier = { ...receiptRow("request_changes"), id: uuid(71), correction_items: ["customer_data"], requested_fields: [], no_items_reason: "no_registration" };
+  const ui = await open(t, { routes: { [acceptance]: () => receipt("request_changes"),
+    ["GET " + appUrl + "/company-acceptance"]: sheetOf({ state: "no_registration", items: [] }, [earlier]) } });
+  assert.match(ui.document.querySelector('[aria-label="先前決定"]').textContent, /客戶基本資料（網站尚無收件，未指定項目）/);
+  ui.pick("退回補正");
+  await ui.waitFor("補正項目（至少一項）");
+  ui.type("理由代碼", "DATA");
+  ui.pick("客戶基本資料");
+  await ui.waitFor("網站尚無此客戶的收件，沒有項目可選");
+  assert.doesNotMatch(ui.text(), /可更正的項目未知|來源沒有列出/);
+  await until(() => !submitButton(ui).disabled, "return without items");
+  submitButton(ui).click();
+  await until(() => ui.posts.length === 1, "return");
+  assert.deepEqual(ui.posts[0].body.requested_fields, []);
+});
+
+for (const [state, held_reason, words] of [
+  ["pending", null, "更正要求結果待確認，確認前不可承接"], ["failed", null, "更正要求未被接受，請契約營運查明"],
+  ["correction_requested", null, "已向客戶提出更正，等待新版資料與核對"], ["held", "no_registration", "網站尚無收件，等待客戶首次送出資料並核對"],
+]) test(`a customer data return shown as ${state} says what happens next`, async t => {
+  const ui = await open(t, { routes: { ["GET " + appUrl + "/company-acceptance"]: () => Response.json({ ...review, kyc_status: "refresh_required",
+    customer_data_return: { decision_id: uuid(72), state, held_reason } }, { headers: { ETag: '"7"' } }) } });
+  assert.ok(ui.document.querySelector('[aria-label="決定對象"]').textContent.includes(words));
+});
+
+// ------------------------------------------------ the member signs again or chooses other terms on the same application
+const member = { ...staff, key: "member", actor_type: "customer", roles: ["member"] };
+const returned = { waiting_on: "correction", company_acceptance: "changes_requested", can_revise: true, can_withdraw: true, package_sha256: "a".repeat(64),
+  company_decision: { decision: "request_changes", decided_at: at, correction_items: ["contract_terms"], reason_code: null } };
+const plan = (plan_id, title) => ({ plan_id, title, service_scope: null, fixed_price: { amount: "36000.00", currency: "TWD" }, billing_interval: "year", capacity: 1,
+  available: true, customer_display_allowed: true, service_activation_allowed: true, policy_status: "TBD", shared_model_ref: null });
+
+test("a member chooses other terms on the same application, and a lost answer is sent again as the same request", async t => {
+  let current = returned;
+  const ui = openCase(t, { identity: member, routes: {
+    ["GET " + progressUrl]: () => Response.json({ ...progress, ...current }),
+    "GET /api/v1/subscriptions/plans": () => Response.json({ items: [plan("standard_member", "標準會員")] }),
+    ["POST " + progressUrl + "/revision"]: n => {
+      if (n === 1) throw new TypeError("lost");
+      current = { ...returned, state: "draft", application_version: 8, waiting_on: "customer_signature", can_revise: false, company_acceptance: "pending",
+        customer_signature: { state: "pending", id: null, at: null } };
+      return Response.json({ ...progress, ...current });
+    } } });
+  await ui.waitFor("公司已退回原簽署，原簽署不再使用");
+  assert.ok(ui.button("以相同內容重新簽署"));
+  ui.button("改選方案或模型").click();
+  await until(() => ui.button("選擇標準會員"), "plans");
+  assert.equal(ui.button("以相同內容重新簽署"), undefined);
+  ui.button("選擇標準會員").click();
+  await ui.waitFor("變更原申辦 · 標準會員");
+  assert.doesNotMatch(ui.text(), /原契約 ID（僅升級填寫）/);
+  ui.button("確認變更").click();
+  await ui.waitFor("結果尚未確認。內容已保留");
+  ui.button("確認變更").click();
+  await until(() => ui.button("建立契約客簽"), "new terms wait for a signature");
+  assert.equal(ui.posts[0].key, ui.posts[1].key);
+  for (const post of ui.posts) assert.deepEqual([post.url, post.etag, post.body],
+    [progressUrl + "/revision", '"7"', { plan_id: "standard_member", handoff_id: null }]);
+  assert.doesNotMatch(ui.text(), /公司已退回原簽署/);
+});
+
+test("a member signs the unchanged terms again, and nobody else is offered to", async t => {
+  const ui = openCase(t, { identity: member, value: returned, routes: {
+    ["POST " + appUrl + "/customer-signature"]: () => Response.json({ redirect_url: "https://signing.example.invalid/again" }, { status: 202 }) } });
+  await until(() => ui.button("以相同內容重新簽署"), "sign again");
+  ui.type("電子簽署同意證據 ID", uuid(73));
+  ui.button("以相同內容重新簽署").click();
+  await ui.waitFor("https://signing.example.invalid/again");
+  assert.deepEqual([ui.posts[0].etag, ui.posts[0].body.package_version_id], ['"7"', progress.package_version_id]);
+
+  const other = openCase(t, { value: { ...returned, can_revise: false } });
+  await other.waitFor("訂閱進度");
+  assert.doesNotMatch(other.text(), /重新確認申辦內容/);
+});
+
 test("a signature returned for new terms cannot carry an acceptance, but the case can still be refused", async t => {
   const row = (id, items, evidence) => ({ ...receiptRow("request_changes"), id, correction_items: items, decision_evidence_ids: [evidence] });
   const sheet = decisions => ({ ["GET " + appUrl + "/company-acceptance"]: () =>

@@ -3,6 +3,7 @@ import { ActionError, describe } from "../../screens/common";
 import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { request, SubscriptionApiError, type Progress, type SignatureLookup } from "./api";
+import { Checkout } from "./Checkout";
 import { corrections, customerNotice, relations, settled, waiting, type Correction } from "./work";
 import "./styles.css";
 
@@ -227,6 +228,7 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
   const [busy, setBusy] = useState(false);
   const [signingUrl, setSigningUrl] = useState<string | null>(null);
   const [lookup, setLookup] = useState<SignatureLookup | null>(null);
+  const [revising, setRevising] = useState(false);
   // A lost response has to be retried as the same request.
   const [retryKey] = useState(() => idempotencyKey("retry_subscription_activation"));
   const canLookUp = canRecover && progress.customer_signature.state !== "verified" && !["withdrawn", "rejected"].includes(progress.state);
@@ -298,9 +300,18 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
     {!!progress.portfolios.length && <ul aria-label="申辦的模型">
       {progress.portfolios.map(row => <li key={row.portfolio_ref}>{row.portfolio_ref} · 上架 v{row.listing_version} · 方案 {row.offer_version}</li>)}
     </ul>}
-    {member && progress.state === "draft" && progress.package_sha256 && <form onSubmit={sign}>
+    {member && progress.can_revise && <section aria-label="重新確認申辦內容">
+      <h3>重新確認申辦內容</h3>
+      <p>公司已退回原簽署，原簽署不再使用。您可以改選方案或模型，或以相同內容重新簽署。申辦編號不變，現有其他服務不受影響。</p>
+      <button type="button" aria-expanded={revising} onClick={() => setRevising(open => !open)}>{revising ? "維持原內容" : "改選方案或模型"}</button>
+      {revising && <>
+        <p>變更後須重新評估適合度並重新簽署；身分審查結果保留。</p>
+        <Checkout fetcher={fetcher} member revising={{ id, version: progress.application_version, onRevised: reload }} />
+      </>}
+    </section>}
+    {member && (progress.state === "draft" || (progress.can_revise && !revising)) && progress.package_sha256 && <form onSubmit={sign}>
       <label>電子簽署同意證據 ID <input name="consent" required /></label>
-      <button type="submit" disabled={busy}>建立契約客簽</button>
+      <button type="submit" disabled={busy}>{progress.can_revise ? "以相同內容重新簽署" : "建立契約客簽"}</button>
       {signingUrl && <p>簽署端回傳連結 <code>{signingUrl}</code></p>}
     </form>}
     {member && progress.can_withdraw && <button disabled={busy} onClick={() => {

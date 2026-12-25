@@ -3386,6 +3386,22 @@
   },
   {
     "module": "M02",
+    "method": "post",
+    "path": "/subscriptions/applications/{application_id}/revision",
+    "operation_id": "revise_subscription_application",
+    "request": "SubscriptionRevision",
+    "response": "SubscriptionProgress",
+    "summary": "公司退回重簽後，由會員本人在同一申辦改選方案或模型，重新評估並重新簽署",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M02",
     "method": "get",
     "path": "/subscriptions/applications",
     "operation_id": "list_subscription_applications",
