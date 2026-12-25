@@ -419,3 +419,51 @@ test("a reader without a command sees why, and a denied case shows no facts", as
   assert.doesNotMatch(text(), /合成理由|選擇操作|來源現況與對客影響/);
   assert.deepEqual(api.posts(), []);
 });
+
+test("S05.1 names what a refused first receipt lacks, and shows when the source has corrected it", async (t) => {
+  const row = (n, reason_code, system_classes, correction_fields) => ({
+    event_id: uid(n), event_version: 1, portfolio_kind: "model", payload_sha256: String(n).repeat(64), reason_code, system_classes,
+    correction_fields, received_at: "2026-12-12T02:06:00Z", resolved_at: null, source_time: null, correlation_id: "corr-" + n,
+  });
+  const rows = [
+    row(1, "DECISION_SCHEMA_INVALID", ["missing_field"], ["instrument", "rationale"]),
+    row(2, "DECISION_RATIONALE_REQUIRED", ["missing_field"], ["rationale"]),
+    row(3, "DECISION_EVIDENCE_INVALID", ["missing_field"], ["evidence"]),
+    row(4, "DECISION_TIME_ORDER", ["time_reversed"], ["data_at", "decided_at"]),
+    row(5, "DECISION_DIRECTION_MISMATCH", [], ["decision_type", "before", "after"]),
+    row(6, "DECISION_HOLDINGS_INVALID", [], ["before", "after"]),
+  ];
+  const counts = (quarantined) => ({ pending: 0, needs_evidence: 0, returned: 0, quarantined });
+  const state = { list: page([], { source_quarantine: rows, counts: counts(6) }) };
+  const api = server(state);
+  await show(t, api);
+  const lines = () => [...document.querySelectorAll("details li")].map((item) => item.textContent);
+  const expected = [
+    "缺少必填內容 · 異常分類 缺欄或缺件 · 須更正或補上 標的、決策理由 · ",
+    "缺少決策理由 · 異常分類 缺欄或缺件 · 須更正或補上 決策理由 · ",
+    "來源附件缺漏、重複或無法核對 · 異常分類 缺欄或缺件 · 須更正或補上 來源附件 · ",
+    "資料、決策、成交或研究時點順序矛盾 · 異常分類 時間倒置 · 須更正或補上 資料時點、決策時點 · ",
+    "決策方向與持倉變化矛盾 · 異常分類 未歸類 · 須更正或補上 決策方向、變動前持倉、變動後持倉 · ",
+    "持倉標的重複或權重超出範圍 · 異常分類 未歸類 · 須更正或補上 變動前持倉、變動後持倉 · ",
+  ];
+  assert.equal(lines().length, 6);
+  lines().forEach((line, index) => {
+    assert.ok(line.startsWith(expected[index]), line);
+    assert.match(line, /待來源更正/);
+  });
+  assert.match(text(), /待查隔離6.*由來源更正列出的項目，平台不代填.*以同一事件編號重送/);
+  assert.ok(document.querySelector("details").open);
+
+  state.list = page([summary({ event_id: uid(1) })], {
+    source_quarantine: rows.map((item) => ({ ...item, resolved_at: "2026-12-12T03:00:00Z" })), counts: { ...counts(0), pending: 1 },
+  });
+  await click("重新整理");
+  lines().forEach((line, index) => {
+    assert.ok(line.startsWith(expected[index]), "the reason stays: " + line);
+    assert.match(line, /已更正並建立案件/);
+    assert.doesNotMatch(line, /待來源更正/);
+  });
+  assert.doesNotMatch(text(), /待查隔離/);
+  assert.equal(document.querySelector("details").open, false);
+  assert.deepEqual(api.posts(), [], "nobody fills in the original content here");
+});

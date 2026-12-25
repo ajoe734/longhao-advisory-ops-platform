@@ -34,8 +34,14 @@ ACTION_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # The class a recorded refusal belongs to. An expiry, a withdrawal or an unanswered query has none.
 REASON_CLASSES = {
     "DECISION_EVIDENCE_INVALID": "missing_field", "DECISION_RATIONALE_REQUIRED": "missing_field",
-    "DECISION_TIME_ORDER": "time_reversed",
+    "DECISION_SCHEMA_INVALID": "missing_field", "DECISION_TIME_ORDER": "time_reversed",
     "DECISION_SOURCE_SCOPE": "entity_mismatch", "DECISION_MEMBER_BINDING_MISMATCH": "entity_mismatch",
+}
+# A first receipt refused for its own content is kept, with the fields the source has to send again.
+CONTENT_REFUSALS = {
+    "DECISION_RATIONALE_REQUIRED": ("rationale",), "DECISION_EVIDENCE_INVALID": ("evidence",),
+    "DECISION_TIME_ORDER": ("data_at", "decided_at", "executed_at", "research_at"),
+    "DECISION_DIRECTION_MISMATCH": ("decision_type", "before", "after"), "DECISION_HOLDINGS_INVALID": ("before", "after"),
 }
 TERMINAL_STATES = {
     "DECISION_SOURCE_EXPIRED": "source_expired", "DECISION_MEMBER_BINDING_EXPIRED": "source_expired",
@@ -204,7 +210,6 @@ class DecisionInbox:
             if previous and previous[0] != event_id:
                 raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他事件。")
             now = self._clock()
-            quarantine_key = (tenant, event_id, digest)
             self.intake.verify_payload_hash(event)
             case = store.events.get((tenant, event_id))
             replaced = case.superseded(digest) if case is not None else None
@@ -236,31 +241,30 @@ class DecisionInbox:
                     # Any other refusal says nothing about who has to correct the source.
                     if not isinstance(exc, MemberSourceQuarantined) and exc.code != "DECISION_SOURCE_SCOPE":
                         raise
-                    source_time = getattr(exc, "source_time", None)
-                    if quarantine_key not in store.source_quarantine:
-                        store.source_quarantine[quarantine_key] = {
-                            "event_id": event_id, "payload_sha256": digest, "reason_code": exc.code,
-                            "received_at": wire_time(now), "resolved_at": None, "correlation_id": correlation_id,
-                            # The authority's own timestamp for the condition (e.g. an
-                            # EXPIRED binding's effective_until), distinct from received_at.
-                            "source_time": wire_time(source_time) if source_time else None,
-                            "portfolio_kind": event["portfolio"]["kind"], "event_version": event["event_version"],
-                        }
-                        self._record_quarantine(store, tenant, event_id, actor, exc.code, now, correlation_id)
+                    self._quarantine(store, tenant, event, actor, exc, [], now, correlation_id)
                     store.ingest_keys.setdefault(request_key, (event_id, digest, wire_time(now)))
                     return None, False, (exc.status, exc.code, exc.detail, exc.retryable)
             if previous and previous[1] != digest:
                 raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他內容。")
             duplicate = case is not None
             if case is None:
-                changes = self.intake.validate_new(source, event, now)
+                try:
+                    changes = self.intake.validate_new(source, event, now)
+                except PlatformError as exc:
+                    if exc.code not in CONTENT_REFUSALS:
+                        raise
+                    fields = [name for name in CONTENT_REFUSALS[exc.code] if event[name] is not None]
+                    self._quarantine(store, tenant, event, actor, exc, fields, now, correlation_id)
+                    # The key stays free, so the source may correct the content under it.
+                    return None, False, (exc.status, exc.code, exc.detail, exc.retryable)
                 case = DecisionCase(str(uuid4()), source, deepcopy(event), changes, now, now)
                 self._record_change(store, case, "receive", actor, "pantheon_adapter", "analyst", None, now, correlation_id)
                 store.cases[case.id] = store.events[(tenant, event_id)] = case
             store.ingest_keys.setdefault(request_key, (event_id, digest, wire_time(now)))
-            quarantine_row = store.source_quarantine.get(quarantine_key)
-            if quarantine_row is not None and quarantine_row["resolved_at"] is None:
-                store.source_quarantine[quarantine_key]["resolved_at"] = wire_time(now)
+            # Corrected content has another digest, so every receipt of this event ends here.
+            for (row_tenant, row_event, _), row in store.source_quarantine.items():
+                if (row_tenant, row_event) == (tenant, event_id) and row["resolved_at"] is None:
+                    row["resolved_at"] = wire_time(now)
             return {
                 "decision_case_id": case.id, "event_id": event_id, "payload_sha256": digest,
                 "status": "duplicate" if duplicate else "accepted",
@@ -273,6 +277,37 @@ class DecisionInbox:
             raise PlatformError(status, code, detail, retryable=retryable)
         assert value is not None
         return value, duplicate
+
+    def keep_incomplete(
+        self, tenant: str, actor: str, event: dict[str, Any], fields: list[str], refusal: PlatformError, correlation_id: str,
+    ) -> None:
+        """Keep a first receipt the schema refused, when only its values are absent and it can still be identified."""
+        def transaction(store: DecisionStore) -> None:
+            if (tenant, event["event_id"]) not in store.events:
+                self._quarantine(store, tenant, event, actor, refusal, fields, self._clock(), correlation_id)
+
+        self.repository.atomic(transaction)
+
+    def _quarantine(
+        self, store: DecisionStore, tenant: str, event: dict[str, Any], actor: str, refusal: PlatformError,
+        fields: list[str], now: datetime, correlation_id: str,
+    ) -> None:
+        """One row per content. The same refusal adds nothing, another one replaces the reason and is audited."""
+        key = (tenant, event["event_id"], event["payload_sha256"])
+        row = store.source_quarantine.get(key)
+        if row is not None and row["reason_code"] == refusal.code:
+            return
+        source_time = getattr(refusal, "source_time", None)
+        store.source_quarantine[key] = {
+            "event_id": event["event_id"], "payload_sha256": event["payload_sha256"],
+            "received_at": wire_time(now), "resolved_at": None, "correlation_id": correlation_id,
+            "portfolio_kind": event["portfolio"]["kind"], "event_version": event["event_version"],
+            **(row or {}), "reason_code": refusal.code, "correction_fields": fields,
+            # The authority's own timestamp for the condition (e.g. an
+            # EXPIRED binding's effective_until), distinct from received_at.
+            "source_time": wire_time(source_time) if source_time else None,
+        }
+        self._record_quarantine(store, tenant, event["event_id"], actor, refusal.code, now, correlation_id)
 
     def _query(
         self, case: DecisionCase, row: dict[str, Any], now: datetime,
@@ -322,7 +357,7 @@ class DecisionInbox:
             source_quarantine = [
                 # Rows kept before the kind was recorded could only be member sources.
                 {**row, "source_time": row.get("source_time"), "event_version": row.get("event_version"),
-                 "portfolio_kind": row.get("portfolio_kind", "member"),
+                 "portfolio_kind": row.get("portfolio_kind", "member"), "correction_fields": row.get("correction_fields", []),
                  "system_classes": [REASON_CLASSES[row["reason_code"]]] if row["reason_code"] in REASON_CLASSES else []}
                 for (tenant, event_id, _), row in reversed(store.source_quarantine.items())
                 if tenant == str(principal.tenant_id) and "research_supervisor" in principal.roles
