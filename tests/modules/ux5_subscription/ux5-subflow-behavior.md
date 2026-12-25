@@ -342,7 +342,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 
 | 缺口 | 依據 | 影響 | 建議分工 |
 | --- | --- | --- | --- |
-| 承接人沒有指明要更正哪些項目 | M01 規定 `customer_data` 必須帶 1 至 20 個 `requested_fields`。`CompanyAcceptanceRequest` 與 S04.2 沒有這個欄位 | 直接接線一律得到 `422 validation_failed`，疑點不會保存 | 本卡：命令新增 `requested_fields`，只在含 `customer_data` 時必填；S04.2 新增選擇項目 |
+| 承接人沒有指明要更正哪些項目（**M02 與 S04.2 已補，見 8.4.3**） | M01 規定 `customer_data` 必須帶 1 至 20 個 `requested_fields`。`CompanyAcceptanceRequest` 與 S04.2 沒有這個欄位 | 直接接線一律得到 `422 validation_failed`，疑點不會保存 | 本卡：命令新增 `requested_fields`，只在含 `customer_data` 時必填；S04.2 新增選擇項目 |
 | 承接人看不到可選項目 | `_authorize_registration_reader` 與 `_ANSWER_READERS` 都沒有 `company_acceptor` | S04.2 無法列出題號、檔案或區段，只能手填代碼 | `UX5-PROFILE`：提供只含項目代碼與名稱、不含答案的讀取入口 |
 | 沒有網站收件時仍要求項目 | `_codes(..., 1)` 在查收件之前執行 | 這正是 G11 現有案例的情境。沒有原件可選，卻必須填一項 | `UX5-PROFILE`：沒有收件時允許空清單，仍記為 `held`／`no_registration` |
 | 決定與更正要求分兩次寫入 | M01 可能回 `422 item_not_in_original` 或暫時失敗，此時 M02 決定已成立 | 決定已記錄，疑點卻沒有保存，後續申辦不受阻擋 | 本卡：決定成立前先核對項目；同一交易寫入待送工作，以原 `decision_id` 重試。未確認前，同一客戶的新承接一併擋下 |
@@ -367,6 +367,36 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 - **測試**：P `b_n01_a_suitability_return_is_reassessed_*` 走完退回、重評、拒絕舊評估、以新評估承接並成立契約。
 - **與 G4 的關係**：改版後的重驗適合度也依賴這項修正。
 
+#### 8.4.3 客戶資料退回時帶出更正項目（M02 與 S04.2 已補）
+
+第一段修正，產品碼版本 `2a5772077ecc88ead9d21596d686fa4741251e19`，已合併含 PR #558 的 `origin/dev@8bc15462`。沒有修改 M01。
+
+**修正前重現**（`05ee884c`，正式 API）：
+
+| 送出內容 | 修正前 | 修正後 |
+| --- | --- | --- |
+| `customer_data` 加 `requested_fields` | `422 validation_failed`，`unsupported fields: requested_fields` | `200`，決定與待送要求各一筆 |
+| `customer_data`，不帶項目 | `200`，決定已成立，但沒有項目，也沒有待送要求 | `422 validation_failed`，沒有副作用 |
+| S04.2 選「客戶基本資料」 | 沒有項目可選，直接送出 | 須先選 1 至 20 項 |
+
+- **項目來源**：M02 只透過 `RegistrationItemsPort` 取得代碼與名稱，M02 與前端都沒有寫死清單。M01 尚未提供讀取入口，所以正式組合目前一律是「未知」，**以客戶資料退回會被擋下**，其他退回原因不受影響。測試中的清單由注入點提供，不代表 M01 已接通。
+- **讀不到清單**：S04.2 顯示「可更正的項目未知」並停用送出，可重新讀取，草稿保留。伺服器回 `422 registration_items_unknown`。清單是空的也不能送出。
+- **保存**：決定與 `company_return_correction` 工作在同一交易寫入，工作帶原 `decision_id` 與決定時間。**目前沒有程式送出這項工作**，由第二段接到 M01。
+- **資料庫**：項目存於既有的 `contract.acceptance_decision.evidence_snapshot`（`jsonb`），沒有新增欄位或提案。
+- **重送**：同一命令以目前版本重送，回原結果，之後讀不到項目清單也一樣。以舊版本重送仍回 `412`，沿用既有斷言；[API 文件 §5.2](../../../docs/09-api-events.md) 對同鍵重送沒有這項例外，屬既有差異，本次未改。兩種情況都只有一筆決定與一筆要求。
+- **權限**：項目清單只回給公司承接人，契約營運讀同一份資料時沒有這個欄位。
+
+| 要求 | 案例 |
+| --- | --- |
+| 命令、儲存與讀回 | P `b_n01_a_customer_data_return_names_the_items_to_correct` |
+| 重送只有一筆；同鍵不同內容拒絕 | P `b_n01_sending_the_same_return_again_records_one_request` |
+| 未知、未帶、格式錯誤、不在清單內都拒絕且無副作用 | P `b_n01_a_return_without_checked_items_is_refused_without_a_trace` |
+| 過期版本與越權拒絕 | P `b_n01_a_return_is_refused_for_an_old_version_or_another_role` |
+| 其他退回原因不受影響 | P `b_n01_other_returns_do_not_need_the_items` |
+| S04.2 選擇、切換原因、伺服器拒絕、清單未知／缺漏／空白 | D，6 案 |
+
+G11 案例的退回步驟依新契約補上項目，斷言沒有更動，仍為 `strict xfail`。
+
 ### 8.5 契約變更
 
 | 項目 | 內容 | 相容性 |
@@ -374,6 +404,8 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 | `list_subscription_applications` | 新增，依下一處理人分類並分頁，限內部角色 | 新增 |
 | `get_company_acceptance_review` | 新增，限公司承接人與契約營運 | 新增 |
 | `CompanyAcceptanceRequest` | 新增 `correction_items`、`service_capacity`、`start_consent_evidence_id`。必填欄位改為與伺服器一致，不承接與補正不再要求三項審查引用 | **`request_changes` 必須帶 `correction_items`**，未帶回 `422` |
+| `CompanyAcceptanceRequest`、`CompanyAcceptance` | 新增 `requested_fields` | **`correction_items` 含 `customer_data` 時必填**，其他情況帶入則回 `422` |
+| `CompanyAcceptanceReview` | 新增 `registration_items`（`available`／`unknown`），只回給公司承接人 | 新增欄位，選填 |
 | `SubscriptionProgress` | 新增阻塞項、公司決定、服務期間、關係、方案名稱與其他有效契約。理由代碼只回內部人員 | 新增欄位 |
 | `SubscriptionProgress.as_of` | 只有 GET 回傳。命令重送必須得到相同內容 | 選填 |
 
@@ -454,9 +486,11 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 
 ### 8.7 尚未完成
 
-- G4，等待 PR #558 合併與寫入範圍。以 `strict xfail` 鎖定。
-- G11，M02 呼叫 M01 更正要求入口的接線，等待 PR #558 合併（8.4）。以 `strict xfail` 鎖定。`afe4604a` 的入口還缺兩項 M01 配合，見 8.4 的接線核對。
-- PR #558 合併後須再次同步 `origin/dev`。目前已含 `a52606bf`。
+- G4，PR #558 已合併，等待 M01 寫入範圍。以 `strict xfail` 鎖定。
+- G11，M02 端已備妥項目與待送工作（8.4.3），還缺 M01 的兩項配合與送出工作，等待 M01 寫入範圍。以 `strict xfail` 鎖定。
+- M01 測試 `c_e02_a_company_return_holds_every_later_application_until_a_new_version_is_checked` 目前失敗：它送出退回時沒有帶 `correction_items`，而本卡的契約要求必填。接上 M01 後，這個案例應改由 M02 命令帶出項目。
+- DEV-3 診斷 `ux5-acceptance-command-reentry.test.mjs` 有 21 案失敗，修改前後相同。它仍用 S04.2 改版前的按鈕文字，CI 不執行；防重行為由 D 與 `ux5-acceptance-host-patch.test.mjs` 驗證。
+- 送審前須再次同步 `origin/dev`。目前已含 `8bc15462`。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
 - 申辦綁定與開通同步仍在記憶體。SQL 提案已補齊現行狀態（8.7.1），服務尚未接上。
 - 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。

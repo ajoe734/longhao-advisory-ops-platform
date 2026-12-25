@@ -491,12 +491,11 @@ class ContractsEntitlementsService:
             for field_name in ("kyc_submission_id", "suitability_assessment_id", "business_clearance_id", "intended_effective_at", "payment_condition_version"):
                 if field_name not in body:
                     raise ValidationError(f"{field_name} is required when decision=accept", field_name=field_name)
+        # A replay is answered from its receipt, even when the items can no longer be read.
+        replay = self._existing_receipt(context, "decide_company_acceptance", idempotency_key) is not None
+        terms = {} if replay else self._decision_terms(context.tenant_id, application_id, body)
         application = self.applications.get(context.tenant_id, application_id)
-        terms: dict[str, Any] = {}
-        # A replay is answered from its receipt: the application and the items have moved on since.
-        if self._existing_receipt(context, "decide_company_acceptance", idempotency_key) is None:
-            terms = self._decision_terms(context.tenant_id, application_id, body)
-            self._cas(application.version, expected_version)
+        self._cas(application.version, expected_version)
         package = self._find_package(context.tenant_id, package_version_id)
         if package is None:
             raise NotFoundError("contract package was not found")

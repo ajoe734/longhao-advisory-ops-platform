@@ -1372,9 +1372,10 @@ def test_uc04_b_n01_sending_the_same_return_again_records_one_request(case):
     values = dict(correction_items=["customer_data"], requested_fields=["risk_tolerance"], etag=case.sheet().etag, key="ux5-return-once")
     first = case.send(**values)
     case.h.world.tick()
-    assert case.sheet().etag != values["etag"]
-    # The application moved on and M01 stopped answering. The recorded result is still the answer.
+    assert case.send(412, **values).body["code"] == "stale_version"
+    # M01 stopped answering since. The recorded result is still the answer for the version read again.
     case.publish(None)
+    values["etag"] = case.sheet().etag
     again = case.send(**values)
     assert again.body == first.body and again.headers["Idempotency-Replayed"] == "true"
     assert case.send(409, **{**values, "requested_fields": ["investment_horizon"]}).body["code"] == "idempotency_conflict"
