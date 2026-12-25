@@ -156,29 +156,27 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 
 ## 第二輪實跑結果
 
-產品程式與測試的最終內容在 `fb9d5359`，之後只改本檔。Node 與靜態檢查在 `f262bcda` 執行，其後只改了 `work_items.py` 的一個連結與對應的 Python 測試。
+2026-12-25 在 `b6173d51` 執行，已接入 `origin/dev@15473b76`，之後只改本檔。Python 命令都設 `PYTHONPATH=.:apps/api/src`，並加 `-p no:cacheprovider -q -rsx`，使用專案 venv。
 
 | 命令對象 | 退出碼 | 結果 |
 |---|---|---|
 | `tests/modules/matching/test_ux5_matching_subflow_behavior.py` | 0 | 34 通過、2 xfail（G16、G17） |
-| `qa/test_ux_v5_matching.py`、`qa/test_ux_v4_matching.py` | 0 | 17 通過 |
+| 同檔加 `--runxfail`，只選 G16、G17 | 1（預期） | 2 失敗，都停在 `SpecGap`，缺口仍可重現 |
 | `tests/modules/matching` 其餘 pytest（全目錄） | 0 | 281 通過、12 略過（PostgreSQL 多連線，只在 hosted 執行） |
+| `qa`（全目錄，與 CI 相同，含 shell、foundation、workbench_assignment、v4 與 v5 matching） | 0 | 312 通過 |
 | `tests/modules/kyc_suitability` | 0 | 34 通過 |
 | `tests/e2e/ux5_uat/test_matching.py` | 0 | 51 通過 |
 | `tests/modules/contracts_entitlements` | 0 | 42 通過 |
-| `tests/modules/ux5_subscription`、`qa/test_ux_v4_subscriptions.py` | 0 | 17 通過、10 xfail（既有） |
+| `tests/modules/ux5_subscription` | 0 | 12 通過、10 xfail（既有） |
 | `node --test tests/modules/matching/*.test.mjs` | 0 | 180 通過 |
-| `node --test apps/admin/tests/*.test.mjs`、客戶模組的 Node 測試 | 0 | 142 通過、1 略過；81 通過 |
-| `npx tsc -b`、`vite build` | 0 | 通過 |
+| `node --test apps/admin/tests/*.test.mjs`、客戶模組的 Node 測試 | 各 0 | 142 通過、1 略過；81 通過 |
+| `npx tsc -b --noEmit`、`npx vite build`（`apps/admin`） | 各 0 | 通過 |
 | 契約驗證、產生器 parity、文件檢查、公開檢查 | 各 0 | 244 操作、428 schema、64 事件 |
-| `qa/test_ux_v5_foundation.py`、`qa/test_ux_v4_shell.py` | **1** | 37 通過、**1 失敗**，見下 |
 
-**失敗的一項需要擴充範圍。** 兩份平台測試完整列舉「我的工作」的來源，新增 `portfolio_matching` 後必須同步，兩個檔案都不在本卡 `write_scopes`：
+`05b9d9d1` 的 hosted CI（run `51699115066`）有兩個 job 失敗，都已處理，結果以新候選的 CI 為準：
 
-- `qa/test_ux_v4_shell.py` 的 `test_normal_empty_response_and_unauthorized_staff_boundary`：預期來源加上 `"portfolio_matching"`。
-- `apps/api/src/longhao_platform/work_items.py` 的 `_UNSUPPORTED_ASSIGNMENTS`：加上 `"portfolio_matching": "適合度交接沒有接手或轉派命令，由對應角色處理原案件"`。缺這一行時 `qa/test_ux_v5_workbench_assignment.py` 的 `test_every_source_states_support_or_a_reason` 也會失敗。
-
-在 `fb9d5359` 的檔案副本套上這兩行後，`qa/test_ux_v5_workbench_assignment.py` 與 `qa/test_ux_v4_shell.py` 共 22 項通過。本分支沒有套用。
+- **`contracts-and-documentation`：** `qa/test_ux_v4_shell.py` 與 `qa/test_ux_v5_workbench_assignment.py` 各 1 項，因「我的工作」多了 `portfolio_matching` 來源而失敗。Supervisor 核定範圍後，`e917ae5e` 已同步預期來源與不能接手的原因。
+- **`ux5-uat`：** 403 畫面測試固定等待「重新整理」按鈕，但無權限畫面可能已先取代它。`b0befd93` 改為兩者皆可，並分開驗證頁面與抽屜。產品程式沒有修改。
 
 ## 首輪實跑結果
 
