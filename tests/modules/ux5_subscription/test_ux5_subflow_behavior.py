@@ -1317,6 +1317,57 @@ def test_uc04_b_n01_a_suitability_return_is_reassessed_and_accepted_on_the_same_
     assert accepted.body["contract_id"]
 
 
+@pytest.mark.parametrize("item, held", [
+    ("service_capacity", False),
+    pytest.param("customer_data", True, marks=pytest.mark.xfail(
+        strict=True,
+        raises=SpecGap,
+        reason="Gap G11: a customer_data return is only stored in M02. M01 records no correction request, so the question disappears with the withdrawn application and the next one is accepted.",
+    )),
+])
+def test_uc04_b_n01_customer_data_question_outlives_the_withdrawn_application(harness, item, held):
+    # No website registration here: UX5-PROFILE holds unchecked website data back on its own,
+    # which would hide whether the return itself is what blocks the next application.
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    customer_id, orig_contract_id = active["customer_id"], active["contract_id"]
+    orig_contract = harness.call("contract-operator", "GET", f"/contracts/{orig_contract_id}").body
+    orig_ents = harness.call("contract-operator", "GET", f"/customers/{customer_id}/entitlements").body["items"]
+
+    def apply(known, model):
+        created, _, _ = harness.start_model_subscription("member-a", known, (model,))
+        app_id = created["application_id"]
+        sig_id = harness.sign_application("member-a", customer_id, app_id, harness.model_package_id, harness.model_package_sha256)
+        return app_id, sig_id, harness.complete_reviews("member-a", customer_id, app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+
+    returned_id, sig_id, gates = apply(active, "model-a")
+    current = harness.call("cms-operator", "GET", f"/applications/{returned_id}")
+    harness.call("company-acceptor", "POST", f"/applications/{returned_id}/company-acceptance", {
+        "decision": "request_changes", "package_version_id": harness.model_package_id, "customer_signature_id": sig_id,
+        "reason_code": "returned", "correction_items": [item],
+    }, etag=current.etag)
+    harness.world.tick()
+    current = harness.call("cms-operator", "GET", f"/applications/{returned_id}")
+    withdrawn = harness.call("member-a", "POST", f"/applications/{returned_id}/withdrawal", {"reason_code": "start_over"}, etag=current.etag)
+    assert withdrawn.body["state"] == "withdrawn"
+    harness.world.tick()
+
+    next_id, sig_id, gates = apply({**active, **gates}, "model-b")
+    assert next_id != returned_id
+    decided = harness.accept_app(next_id, harness.model_package_id, sig_id, gates, expect=(200, 422))
+    harness.world.tick()
+
+    # Whatever happens to the new application, the contract already in force stays as it was.
+    assert harness.call("contract-operator", "GET", f"/contracts/{orig_contract_id}").body == orig_contract
+    ents = harness.call("contract-operator", "GET", f"/customers/{customer_id}/entitlements").body["items"]
+    assert [row for row in ents if row["contract_id"] == orig_contract_id] == orig_ents
+    contract_id = harness.m02_state().contract_by_application.get((harness.world.tenant_id, next_id))
+    if not held:
+        assert decided.status == 200 and contract_id == decided.body["contract_id"]
+        return
+    _require_spec(decided.status == 422 and contract_id is None, (decided.status, decided.body))
+    assert decided.body["code"] == "gate_not_satisfied"
+
+
 @pytest.mark.xfail(
     strict=True,
     raises=SpecGap,
