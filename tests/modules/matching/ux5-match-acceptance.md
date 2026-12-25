@@ -2,10 +2,10 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
-**結果：退修 F1、F2、F3、F5 已修。F4（G16、G17）仍缺，修正位置不在本卡寫入範圍，需要 Supervisor 安排，因此本卡驗收尚未滿足。**
+**結果：退修 F1、F2、F3、F5 已修。F4（G16、G17）仍缺，修正位置不在本卡寫入範圍。F2、F5 的待辦另需同步兩個範圍外檔案，目前有一項平台測試失敗，見[第二輪實跑結果](#第二輪實跑結果)。兩者都需要 Supervisor 安排，因此本卡尚未交審。**
 
 - 實作起點 `53c664e6`，其後以一般合併接入 `origin/dev@6ab5e3f1`，已含 DEV-21 的合併版（PR #553）。
-- 候選 SHA 記在 handoff 與 PR。
+- 目前沒有鎖定的候選。交審時 SHA 記在 handoff 與 PR。
 
 ## 需要先知道的事
 
@@ -131,7 +131,29 @@
 
 ## 第二輪實跑結果
 
-@@RESULTS@@
+產品程式與測試的最終內容在 `fb9d5359`，之後只改本檔。Node 與靜態檢查在 `f262bcda` 執行，其後只改了 `work_items.py` 的一個連結與對應的 Python 測試。
+
+| 命令對象 | 退出碼 | 結果 |
+|---|---|---|
+| `tests/modules/matching/test_ux5_matching_subflow_behavior.py` | 0 | 34 通過、2 xfail（G16、G17） |
+| `qa/test_ux_v5_matching.py`、`qa/test_ux_v4_matching.py` | 0 | 17 通過 |
+| `tests/modules/matching` 其餘 pytest（全目錄） | 0 | 281 通過、12 略過（PostgreSQL 多連線，只在 hosted 執行） |
+| `tests/modules/kyc_suitability` | 0 | 34 通過 |
+| `tests/e2e/ux5_uat/test_matching.py` | 0 | 51 通過 |
+| `tests/modules/contracts_entitlements` | 0 | 42 通過 |
+| `tests/modules/ux5_subscription`、`qa/test_ux_v4_subscriptions.py` | 0 | 17 通過、10 xfail（既有） |
+| `node --test tests/modules/matching/*.test.mjs` | 0 | 180 通過 |
+| `node --test apps/admin/tests/*.test.mjs`、客戶模組的 Node 測試 | 0 | 142 通過、1 略過；81 通過 |
+| `npx tsc -b`、`vite build` | 0 | 通過 |
+| 契約驗證、產生器 parity、文件檢查、公開檢查 | 各 0 | 244 操作、428 schema、64 事件 |
+| `qa/test_ux_v5_foundation.py`、`qa/test_ux_v4_shell.py` | **1** | 37 通過、**1 失敗**，見下 |
+
+**失敗的一項需要擴充範圍。** 兩份平台測試完整列舉「我的工作」的來源，新增 `portfolio_matching` 後必須同步，兩個檔案都不在本卡 `write_scopes`：
+
+- `qa/test_ux_v4_shell.py` 的 `test_normal_empty_response_and_unauthorized_staff_boundary`：預期來源加上 `"portfolio_matching"`。
+- `apps/api/src/longhao_platform/work_items.py` 的 `_UNSUPPORTED_ASSIGNMENTS`：加上 `"portfolio_matching": "適合度交接沒有接手或轉派命令，由對應角色處理原案件"`。缺這一行時 `qa/test_ux_v5_workbench_assignment.py` 的 `test_every_source_states_support_or_a_reason` 也會失敗。
+
+在 `fb9d5359` 的檔案副本套上這兩行後，`qa/test_ux_v5_workbench_assignment.py` 與 `qa/test_ux_v4_shell.py` 共 22 項通過。本分支沒有套用。
 
 ## 首輪實跑結果
 
