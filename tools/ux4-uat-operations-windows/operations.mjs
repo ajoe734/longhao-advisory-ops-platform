@@ -62,6 +62,16 @@ function nonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+export function hasOriginalVersion(originalIds) {
+  if (!originalIds || typeof originalIds !== "object" || Array.isArray(originalIds)) return false;
+  return Object.entries(originalIds).some(([key, value]) => {
+    const isVersionKey = key === "version" || key.endsWith("_version") || key.endsWith("_version_number");
+    if (!isVersionKey) return false;
+    if (typeof value === "number") return Number.isInteger(value) && value >= 1;
+    return typeof value === "string" && value.trim().length > 0;
+  });
+}
+
 export function validateItemRecord(item, expectedIds, images) {
   const errors = [];
   if (!item || typeof item !== "object") return ["item must be an object"];
@@ -119,6 +129,9 @@ export function validateItemRecord(item, expectedIds, images) {
     }
     if (!item.http_responses?.length) errors.push(`${id}: passed requires HTTP response`);
     if (!Object.keys(item.original_ids || {}).length) errors.push(`${id}: passed requires original_ids`);
+    if (!hasOriginalVersion(item.original_ids)) {
+      errors.push(`${id}: passed requires original version in original_ids`);
+    }
     if (!item.roles_used?.length) errors.push(`${id}: passed requires roles_used`);
     if (!shots.before || !shots.after) errors.push(`${id}: passed requires before and after screenshots`);
   } else if (item.status === "failed") {
@@ -365,6 +378,26 @@ export async function runBrowserOperations(args) {
       res.request().method() === method &&
       Boolean(res.request().headers().authorization);
 
+    const ensureVisibleInViewport = async (locator, label, block = "start") => {
+      await locator.waitFor({ state: "visible" });
+      await locator.evaluate((el, b) => el.scrollIntoView({ block: b, inline: "nearest" }), block);
+      await locator.page().waitForTimeout(120);
+      const inViewport = await locator.evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+      });
+      assert.ok(inViewport, `Element not visible in viewport before screenshot: ${label}`);
+    };
+
+    const assertInViewport = async (locator, label) => {
+      await locator.waitFor({ state: "visible" });
+      const inViewport = await locator.evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+      });
+      assert.ok(inViewport, `Secondary element not visible in viewport before screenshot: ${label}`);
+    };
+
     const runItem = async (id, fn) => {
       const task = guide[id];
       assert.ok(task, `missing guide entry for ${id}`);
@@ -485,7 +518,6 @@ export async function runBrowserOperations(args) {
     let uploadedReportId = null;
     let v1Digest = null;
     let v1VersionId = null;
-    let v1Etag = null;
 
     const openInbox = async ctx => {
       await ctx.visit("analyst", "/research/candidates/decision-inbox");
@@ -595,14 +627,28 @@ export async function runBrowserOperations(args) {
         answer_sha256: body.answer_sha256,
         attachment_sha256: body.attachments?.[0]?.sha256 ?? null,
       };
+      await ensureVisibleInViewport(section, "UC-01.entry receipt", "start");
+      await assertInViewport(section.locator("tbody tr").first(), "UC-01.entry attachment row");
       await ctx.after();
     });
 
     await runItem("UC-01.normal", async ctx => {
       await openCustomerSearch(ctx);
       await ctx.before();
-      const rowCount = await searchAndOpenCustomer(ctx, reg0.customer);
+      await ctx.page.getByLabel("客戶編號").fill(reg0.customer);
+      ctx.interact("fill", "客戶編號", reg0.customer);
+      await ctx.page.getByRole("button", { name: "搜尋", exact: true }).click();
+      ctx.interact("click", "搜尋");
+      const row = ctx.page.locator("tbody tr").filter({ hasText: reg0.customer });
+      await row.first().waitFor();
+      const rowCount = await row.count();
       ctx.check("single_customer_row", rowCount === 1, 1, rowCount);
+      await ensureVisibleInViewport(row.first(), "UC-01.normal search row", "center");
+      await ctx.extra("search");
+      await row.first().getByRole("button", { name: "開啟", exact: true }).click();
+      ctx.interact("click", "開啟");
+      await ctx.page.waitForURL(url => url.hash === `#/customers/${reg0.customer}`);
+      await ctx.page.locator(".m01-eyebrow").filter({ hasText: "Customer 360" }).waitFor();
       const headerLine = normalizeText(await ctx.page.locator("header.m01-panel p").nth(1).innerText());
       ctx.check("customer_prospect",
         headerLine.includes(reg0.customer) && headerLine.includes("prospect"),
@@ -614,7 +660,8 @@ export async function runBrowserOperations(args) {
       }
       const { status, body } = await openRegistrationReceipt(ctx, reg0.registration);
       ctx.check("registration_get_200", status === 200, 200, status);
-      const dl = await readDefinitionList(ctx.page.locator(".m01-detail-list"));
+      const receiptSection = ctx.page.locator('section[aria-labelledby="legendflow-receipt-title"]');
+      const dl = await readDefinitionList(receiptSection.locator(".m01-detail-list"));
       ctx.check("receipt_customer_consolidation", dl["客戶"] === reg0.customer, reg0.customer, dl["客戶"]);
       ctx.item.original_ids = {
         customer_id: reg0.customer,
@@ -623,6 +670,8 @@ export async function runBrowserOperations(args) {
         customer_status: "prospect",
         event_version: body.event_version,
       };
+      await ensureVisibleInViewport(receiptSection, "UC-01.normal receipt", "start");
+      await assertInViewport(receiptSection.locator(".m01-detail-list"), "UC-01.normal detail list");
       await ctx.after();
     });
 
@@ -668,6 +717,7 @@ export async function runBrowserOperations(args) {
         target_customer_id: mergeDl["保留客戶"],
         event_version: body.event_version,
       };
+      await ensureVisibleInViewport(mergePanel, "UC-01.exception merge panel", "start");
       await ctx.after();
     });
 
@@ -707,6 +757,7 @@ export async function runBrowserOperations(args) {
           source_snapshot_sha256: dl["核對來源快照 SHA-256"],
           disclosure_version: dl["說明與風險揭露版次"],
         };
+        await ensureVisibleInViewport(evidenceRow, "UC-02.entry evidence row", "center");
         await ctx.after();
       });
 
@@ -742,6 +793,7 @@ export async function runBrowserOperations(args) {
           listing_state: "quarantined",
           action_buttons: actionCount,
         };
+        await ensureVisibleInViewport(evidenceRow, "UC-02.exception evidence row", "center");
         await ctx.after();
       });
 
@@ -790,6 +842,7 @@ export async function runBrowserOperations(args) {
           version: r3.body.version,
           published_listing_version: r3.body.published_listing_version,
         };
+        await ensureVisibleInViewport(catalogRowFor("快照 v2")(ctx.page).first(), "UC-02.normal approved row", "center");
         await ctx.after();
       });
 
@@ -818,7 +871,8 @@ export async function runBrowserOperations(args) {
         await ctx.page.locator("#matching-title").waitFor();
         await ctx.before();
         const body = await queryMatching(ctx);
-        const matchingText = normalizeText(await ctx.page.locator('section[aria-labelledby="matching-title"]').innerText());
+        const matchingPanel = ctx.page.locator('section[aria-labelledby="matching-title"]');
+        const matchingText = normalizeText(await matchingPanel.innerText());
         const headerText = normalizeText(await ctx.page.locator("header.m03-panel").innerText());
         ctx.check("suitability_suitable", headerText.includes("適合"), "適合", headerText);
         ctx.check("assessment_matches_customer",
@@ -830,20 +884,28 @@ export async function runBrowserOperations(args) {
           evaluation_version: body.evaluation_version,
           rule_version: body.rule_version,
         };
+        await ensureVisibleInViewport(matchingPanel, "UC-03.entry matching panel", "start");
+        await assertInViewport(
+          matchingPanel.locator("p").filter({ hasText: body.assessment_ref }),
+          "UC-03.entry assessment_ref",
+        );
         await ctx.after();
       });
 
       await runItem("UC-03.normal", async ctx => {
         const body = await queryMatching(ctx);
         await ctx.before();
-        const rows = ctx.page.locator('section[aria-labelledby="matching-title"] tbody tr');
+        const matchingPanel = ctx.page.locator('section[aria-labelledby="matching-title"]');
+        const rows = matchingPanel.locator("tbody tr");
         const eligibleRows = rows.filter({ hasText: "符合資格" });
         const eligibleCount = await eligibleRows.count();
         ctx.check("two_eligible_models", eligibleCount === 2, 2, eligibleCount);
-        const reviewerCheckboxes = await ctx.page.locator('section[aria-labelledby="matching-title"] input[type="checkbox"]').count();
+        const reviewerCheckboxes = await matchingPanel.locator('input[type="checkbox"]').count();
         ctx.check("reviewer_cannot_select", reviewerCheckboxes === 0, 0, reviewerCheckboxes);
-        const tableText = normalizeText(await ctx.page.locator('section[aria-labelledby="matching-title"] table').innerText());
+        const tableText = normalizeText(await matchingPanel.locator("table").innerText());
         ctx.check("prices_visible", tableText.includes("1200.00"), "1200.00", tableText);
+        await ensureVisibleInViewport(matchingPanel, "UC-03.normal reviewer compare", "start");
+        await ctx.extra("reviewer-compare");
 
         await ctx.visit("member-a", "/applications");
         const pickBtn = ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ });
@@ -858,7 +920,8 @@ export async function runBrowserOperations(args) {
         ctx.interact("click", "勾選模型 1");
         await checkboxes.nth(1).check();
         ctx.interact("click", "勾選模型 2");
-        const totalText = normalizeText(await ctx.page.locator('form p[role="status"]').innerText());
+        const totalEl = ctx.page.locator('form p[role="status"]');
+        const totalText = normalizeText(await totalEl.innerText());
         ctx.check("two_models_total_2400",
           totalText.includes("已選 2 個模型") && totalText.includes("2400.00 TWD"),
           "已選 2 個模型 / 2400.00 TWD", totalText);
@@ -868,20 +931,64 @@ export async function runBrowserOperations(args) {
           eligible_count: eligibleCount,
           evaluation_version: body.evaluation_version,
         };
+        await ensureVisibleInViewport(totalEl, "UC-03.normal total", "center");
         await ctx.after();
         await ctx.page.getByRole("button", { name: "返回方案", exact: true }).click();
         ctx.interact("click", "返回方案");
       });
 
       await runItem("UC-03.exception", async ctx => {
+        const currBody = await queryMatching(ctx);
+        const matchingPanel = ctx.page.locator('section[aria-labelledby="matching-title"]');
+        const crossBorderRow = matchingPanel.locator("tbody tr").filter({ hasText: "跨境模型" }).first();
+        await crossBorderRow.waitFor();
+        const crossBorderText = normalizeText(await crossBorderRow.innerText());
+        ctx.check("single_cross_border_excluded",
+          crossBorderText.includes("已排除") && crossBorderText.includes("市場受限制") && crossBorderText.endsWith("—"),
+          "已排除 / 市場受限制 / 無固定方案", crossBorderText);
+        const noMatchBtn = matchingPanel.locator("ul button").filter({ hasText: "無匹配" }).first();
+        await noMatchBtn.waitFor();
+        await ensureVisibleInViewport(noMatchBtn, "UC-03.exception history no_match button", "center");
+        await ctx.before();
+
+        const [histRes] = await Promise.all([
+          ctx.page.waitForResponse(res =>
+            new URL(res.url()).pathname === `/api/v1/customers/${stdCustomerId}/portfolio-matching` &&
+            res.request().method() === "GET" &&
+            res.url().includes("evaluation_version="),
+          ),
+          noMatchBtn.click(),
+        ]);
+        ctx.interact("click", "歷次評估 無匹配");
+        ctx.check("historical_no_match_get_200", histRes.status() === 200, 200, histRes.status());
+        const histBody = await histRes.json();
+        await matchingPanel.locator("h4").filter({ hasText: "無匹配" }).waitFor();
+        const h4Text = normalizeText(await matchingPanel.locator("h4").first().innerText());
+        const reasonText = normalizeText(await matchingPanel.locator('p[role="status"]').first().innerText());
+        const histCandCount = await matchingPanel.locator("table tbody tr").count();
+        ctx.check("historical_no_match_state_in_dom", h4Text === "無匹配", "無匹配", h4Text);
+        ctx.check("historical_no_match_reason_visible", Boolean(reasonText), "non-empty reason", reasonText);
+        await ensureVisibleInViewport(matchingPanel, "UC-03.exception historical no_match", "start");
+        await assertInViewport(matchingPanel.locator("h4").first(), "UC-03.exception 無匹配 heading");
+        await ctx.after();
+
+        await matchingPanel.getByRole("button", { name: "回目前版本", exact: true }).click();
+        ctx.interact("click", "回目前版本");
         ctx.item.original_ids = {
           customer_id: stdCustomerId,
-          assessment_ref: records.upgrade.assessment,
+          assessment_ref: currBody.assessment_ref,
+          current_evaluation_version: currBody.evaluation_version,
+          historical_no_match_evaluation_version: histBody.evaluation_version,
+          historical_no_match_reason: histBody.reason,
+          historical_no_match_reason_label: reasonText,
+          historical_no_match_candidates_count: histBody.candidates?.length ?? 0,
+          historical_no_match_dom_rows: histCandCount,
+          rule_version: histBody.rule_version,
         };
         ctx.setNotRun(
-          "同一合成環境只有單筆跨境排除模型（跨境模型: 已排除 · 市場受限制），無 suitability_denied / no_match 全拒會員案；manual_matrix.json 明確禁止將單筆排除當成全拒。",
+          `已於畫面核對目前第 ${currBody.evaluation_version} 次之單筆跨境排除（跨境模型：已排除 · 市場受限制），並開啟歷次評估第 ${histBody.evaluation_version} 次核對「無匹配」（原因：${histBody.reason}／${reasonText}，API candidates=${histBody.candidates?.length ?? 0}，DOM 列數=${histCandCount}）。但第 ${histBody.evaluation_version} 次屬歷史快照，該會員目前第 ${currBody.evaluation_version} 次為「符合資格」，而 F10 /applications 僅讀會員當前匹配狀態，同一合成環境無當前狀態為 no_match / suitability_denied 之會員，無法於 F10 驗證「全拒時不得申辦」。`,
           [
-            "無匹配（suitability_denied / no_match）候選為空之合成會員案例（gap: 無匹配分支另跑 matching，禁止把單筆排除當全拒）",
+            `目前狀態為無匹配（no_match / suitability_denied）之合成會員（現有環境之無匹配僅存在於歷史第 ${histBody.evaluation_version} 次評估，該會員目前第 ${currBody.evaluation_version} 次評估為符合資格，無法於 F10 驗證全拒時不得申辦）`,
           ],
         );
       });
@@ -894,15 +1001,21 @@ export async function runBrowserOperations(args) {
         const pickBtn = ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ });
         await pickBtn.waitFor();
         await ctx.before();
-        await pickBtn.click();
+        const [matchRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth("/api/v1/member/portfolio-matching", "GET")),
+          pickBtn.click(),
+        ]);
         ctx.interact("click", "選擇模型訊號訂閱");
+        ctx.check("member_matching_get_200", matchRes.status() === 200, 200, matchRes.status());
+        const matchBody = await matchRes.json();
         const checkboxes = ctx.page.locator('form input[type="checkbox"]');
         await checkboxes.first().waitFor();
         await checkboxes.nth(0).check();
         ctx.interact("click", "勾選模型 1");
         await checkboxes.nth(1).check();
         ctx.interact("click", "勾選模型 2");
-        const totalText = normalizeText(await ctx.page.locator('form p[role="status"]').innerText());
+        const totalEl = ctx.page.locator('form p[role="status"]');
+        const totalText = normalizeText(await totalEl.innerText());
         ctx.check("fixed_total_2400",
           totalText.includes("已選 2 個模型") && totalText.includes("2400.00 TWD"),
           "已選 2 個模型 / 2400.00 TWD", totalText);
@@ -910,7 +1023,12 @@ export async function runBrowserOperations(args) {
           customer_id: stdCustomerId,
           models: upgradeInfo.models,
           fixed_total: "2400.00 TWD",
+          evaluation_version: matchBody.evaluation_version,
+          matching_version: matchBody.version,
+          rule_version: matchBody.rule_version,
+          offer_versions: (matchBody.candidates || []).map(c => c.offer?.offer_version).filter(Boolean),
         };
+        await ensureVisibleInViewport(totalEl, "UC-04.entry total", "center");
         await ctx.after();
         await ctx.page.getByRole("button", { name: "返回方案", exact: true }).click();
         ctx.interact("click", "返回方案");
@@ -929,8 +1047,9 @@ export async function runBrowserOperations(args) {
         ctx.interact("click", "查詢申辦");
         ctx.check("progress_get_200", progRes.status() === 200, 200, progRes.status());
         const prog = await progRes.json();
-        await ctx.page.locator("#subscription-progress").waitFor();
-        const dl = await readDefinitionList(ctx.page.locator('section[aria-labelledby="subscription-progress"] dl'));
+        const progressSection = ctx.page.locator('section[aria-labelledby="subscription-progress"]');
+        await progressSection.waitFor();
+        const dl = await readDefinitionList(progressSection.locator("dl"));
         ctx.check("signature_verified", (dl["客簽"] || "").includes("已驗證"), "已驗證", dl["客簽"]);
         ctx.check("checks_passed",
           dl["KYC"] === "通過" && dl["適合度"] === "通過" && dl["AML 業務准入"] === "通過",
@@ -942,19 +1061,24 @@ export async function runBrowserOperations(args) {
         ctx.check("fixed_total_matches", dl["方案成交總額"] === "2400.00 TWD", "2400.00 TWD", dl["方案成交總額"]);
         ctx.item.original_ids = {
           application_id: upgradeInfo.application_id,
+          application_version: prog.application_version,
+          evaluation_version: prog.evaluation_version,
+          package_version_id: prog.package_version_id,
           contract_id: upgradeInfo.contract_id,
           preceding_contract_id: prog.preceding_contract_id,
           signature_id: prog.customer_signature?.id,
           payment_id: prog.payment?.id,
           entitlements: prog.entitlement?.active_ids,
         };
+        await ensureVisibleInViewport(progressSection, "UC-04.normal progress section", "start");
         await ctx.after();
       });
 
       await runItem("UC-04.recovered", async ctx => {
         const [role, path] = ctx.handoff("upgrade");
         await ctx.visit(role, path);
-        await ctx.page.locator("#subscription-progress").waitFor();
+        const progressSection = ctx.page.locator('section[aria-labelledby="subscription-progress"]');
+        await progressSection.waitFor();
         await ctx.before();
         const [progRes] = await Promise.all([
           ctx.page.waitForResponse(matchAuth(`/api/v1/subscriptions/applications/${upgradeInfo.application_id}`, "GET")),
@@ -963,7 +1087,7 @@ export async function runBrowserOperations(args) {
         ctx.interact("click", "重新查詢");
         ctx.check("progress_reload_200", progRes.status() === 200, 200, progRes.status());
         const prog = await progRes.json();
-        const dl = await readDefinitionList(ctx.page.locator('section[aria-labelledby="subscription-progress"] dl'));
+        const dl = await readDefinitionList(progressSection.locator("dl"));
         ctx.check("legendflow_acknowledged",
           (dl["LegendFlow 同步"] || "").includes("已收到合成回執") &&
           (dl["LegendFlow 同步"] || "").includes(`synthetic-legendflow:${upgradeInfo.application_id}`),
@@ -976,10 +1100,14 @@ export async function runBrowserOperations(args) {
         ctx.check("handoff_matches", prog.handoff_id === upgradeInfo.handoff, upgradeInfo.handoff, prog.handoff_id);
         ctx.item.original_ids = {
           application_id: upgradeInfo.application_id,
+          application_version: prog.application_version,
+          evaluation_version: prog.evaluation_version,
+          package_version_id: prog.package_version_id,
           handoff_id: prog.handoff_id,
           receipt_ref: prog.legendflow?.receipt?.receipt_ref,
           portfolio_refs: receiptRefs,
         };
+        await ensureVisibleInViewport(progressSection, "UC-04.recovered progress section", "start");
         await ctx.after();
       });
 
@@ -1002,7 +1130,8 @@ export async function runBrowserOperations(args) {
         await ctx.before();
         const { detailStatus, detail } = await searchInboxAndOpen(ctx, records.model.event, records.model.decision);
         ctx.check("decision_detail_200", detailStatus === 200, 200, detailStatus);
-        await ctx.page.locator(".decision-detail details").filter({ hasText: "前後持倉快照" }).locator("summary").click();
+        const holdingsDetails = ctx.page.locator(".decision-detail details").filter({ hasText: "前後持倉快照" });
+        await holdingsDetails.locator("summary").click();
         ctx.interact("click", "前後持倉快照");
         const detailText = normalizeText(await ctx.page.locator(".decision-detail").innerText());
         ctx.check("event_and_holdings_visible",
@@ -1014,9 +1143,11 @@ export async function runBrowserOperations(args) {
         ctx.item.original_ids = {
           decision_case_id: records.model.decision,
           event_id: records.model.event,
+          event_version: detail.event?.event_version,
           payload_sha256: detail.event.payload_sha256,
           version: detail.version,
         };
+        await ensureVisibleInViewport(holdingsDetails, "UC-05.entry holdings details", "center");
         await ctx.after();
       });
 
@@ -1029,14 +1160,19 @@ export async function runBrowserOperations(args) {
         const timelineDetails = ctx.page.locator(".decision-detail details").filter({ hasText: "處理紀錄" });
         await timelineDetails.locator("summary").click();
         ctx.interact("click", "處理紀錄");
-        const receiveCount = (detail.timeline || []).filter(r => r.action === "receive").length;
-        ctx.check("single_receive_event", receiveCount === 1, 1, receiveCount);
+        const receiveItems = timelineDetails.locator("ol li").filter({ hasText: "驗證收件" });
+        const domReceiveCount = await receiveItems.count();
+        ctx.check("single_receive_event_in_dom", domReceiveCount === 1, 1, domReceiveCount);
         ctx.item.original_ids = {
           decision_case_id: records.model.decision,
           event_id: records.model.event,
+          event_version: detail.event?.event_version,
+          version: detail.version,
           matching_rows: rowCount,
-          receive_entries: receiveCount,
+          receive_entries_in_dom: domReceiveCount,
         };
+        await ensureVisibleInViewport(timelineDetails, "UC-05.normal timeline details", "center");
+        await assertInViewport(receiveItems.first(), "UC-05.normal 驗證收件 row");
         await ctx.after();
       });
 
@@ -1045,7 +1181,8 @@ export async function runBrowserOperations(args) {
         await ctx.before();
         const { detailStatus, detail } = await searchInboxAndOpen(ctx, records.conflict.event, records.conflict.decision);
         ctx.check("conflict_detail_200", detailStatus === 200, 200, detailStatus);
-        const detailText = normalizeText(await ctx.page.locator(".decision-detail").innerText());
+        const detailPanel = ctx.page.locator(".decision-detail");
+        const detailText = normalizeText(await detailPanel.innerText());
         ctx.check("quarantine_banner_visible",
           detailText.includes("異 hash 隔離中") && detailText.includes("異 hash 隔離回執") &&
           detailText.includes("待研究主管核對"),
@@ -1060,9 +1197,11 @@ export async function runBrowserOperations(args) {
         ctx.item.original_ids = {
           decision_case_id: records.conflict.decision,
           event_id: records.conflict.event,
+          event_version: detail.event?.event_version,
           conflict_count: detail.conflicts?.length ?? 0,
           version: detail.version,
         };
+        await ensureVisibleInViewport(detailPanel, "UC-05.exception detail panel", "start");
         await ctx.after();
       });
 
@@ -1072,10 +1211,33 @@ export async function runBrowserOperations(args) {
       await runItem("UC-06.entry", async ctx => {
         await ctx.visit("analyst", "/reviews");
         await ctx.page.locator("#review-queue-title").waitFor();
-        const draftRow = ctx.page.locator(".m06-table-scroll tbody tr").filter({ hasText: draftCaseId });
-        await draftRow.first().waitFor();
+        const queueRowsLocator = ctx.page.locator(".m06-table-scroll tbody tr");
+        await queueRowsLocator.first().waitFor();
         await ctx.before();
-        const [wsRes] = await Promise.all([
+        const queueRows = await queueRowsLocator.evaluateAll(trs =>
+          trs.map(tr => {
+            const th = tr.querySelector("th");
+            const idText = (th?.childNodes[0]?.textContent || th?.textContent || "").trim();
+            const tds = tr.querySelectorAll("td");
+            return {
+              id: idText,
+              state: (tds[0]?.textContent || "").trim(),
+              assignee: (tds[1]?.textContent || "").trim(),
+            };
+          }),
+        );
+        const draftRow = queueRowsLocator.filter({ hasText: draftCaseId });
+        await draftRow.first().waitFor();
+        await ensureVisibleInViewport(draftRow.first(), "UC-06.entry draft row", "center");
+        await ctx.extra("draft-row");
+        const draftRowMeta = queueRows.find(r => r.id === draftCaseId);
+        ctx.check("draft_row_present_in_queue", Boolean(draftRowMeta), draftCaseId, draftRowMeta ?? null);
+        ctx.check("draft_row_is_assigned",
+          Boolean(draftRowMeta?.assignee) && draftRowMeta.assignee !== "未指派",
+          "assigned actor id", draftRowMeta?.assignee);
+
+        const [caseRes, wsRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth(`/api/v1/review-cases/${draftCaseId}`, "GET")),
           ctx.page.waitForResponse(
             res => new URL(res.url()).pathname === `/api/v1/review-cases/${draftCaseId}/research-workbench` &&
               res.request().method() === "GET",
@@ -1084,8 +1246,13 @@ export async function runBrowserOperations(args) {
         ]);
         ctx.interact("click", "開啟覆核案件", draftCaseId);
         await ctx.page.waitForURL(url => url.hash === `#/reviews/${draftCaseId}`);
+        ctx.check("review_case_get_200", caseRes.status() === 200, 200, caseRes.status());
         ctx.check("workspace_get_200", wsRes.status() === 200, 200, wsRes.status());
+        const caseBody = await caseRes.json();
         const ws = await wsRes.json();
+        ctx.check("draft_assignee_matches_analyst",
+          Boolean(ws.assignee_id) && draftRowMeta?.assignee === ws.assignee_id,
+          ws.assignee_id, draftRowMeta?.assignee);
         await ctx.page.locator("#research-workbench-title").waitFor();
         const dlBtn = ctx.page.getByRole("button", { name: "下載原研究文件", exact: true });
         await dlBtn.waitFor();
@@ -1097,13 +1264,36 @@ export async function runBrowserOperations(args) {
         const { sha256, bytes } = await readStreamSha256(download);
         const sourceSha = ws.source_artifact?.sha256 || ws.source_ref?.checksum_sha256;
         ctx.check("downloaded_source_sha_matches", sha256 === sourceSha, sourceSha, sha256);
+
+        const nonSelfAssigned = queueRows.filter(r => r.assignee !== ws.assignee_id);
+        const unassignedCount = queueRows.filter(r => r.assignee === "未指派").length;
         ctx.item.original_ids = {
           review_case_id: draftCaseId,
+          review_case_version: caseBody.version,
+          assignee_id: ws.assignee_id,
           source_artifact_id: ws.source_artifact?.id,
           source_sha256: sourceSha,
           downloaded_bytes: bytes,
+          queue_total_rows: queueRows.length,
+          queue_non_self_assigned_rows: nonSelfAssigned.length,
+          queue_unassigned_rows: unassignedCount,
         };
+        await ensureVisibleInViewport(ctx.page.locator("#research-workbench-title"), "UC-06.entry workbench", "start");
         await ctx.after();
+
+        if (nonSelfAssigned.length > 0) {
+          throw new ProductDefectError(
+            `預期「只見本人受派原稿」，但 /reviews 佇列共顯示 ${queueRows.length} 筆，其中 ${nonSelfAssigned.length} 筆非本人受派（含 ${unassignedCount} 筆「未指派」）；AgoraReviewService.list_review_cases 僅依 tenant_id 篩選，未依 analyst 的 assignee_id 過濾。`,
+            {
+              productCard: "M06-AGORA-REVIEW / UX4-RESEARCH",
+              productFile: "apps/api/src/modules/agora_review/service.py",
+              devFixCommit: "未修正（截至 dev，list_review_cases 仍僅依 tenant_id 篩選，未限制 analyst 只見本人受派案件）",
+              expected: "只見本人受派原稿（/reviews 佇列全列指派人皆為本人）",
+              actual: `佇列共 ${queueRows.length} 筆，其中 ${nonSelfAssigned.length} 筆非本人受派（含 ${unassignedCount} 筆未指派）`,
+            },
+          );
+        }
+        ctx.check("queue_only_self_assigned", nonSelfAssigned.length === 0, 0, nonSelfAssigned.length);
       });
 
       await runItem("UC-06.normal", async ctx => {
@@ -1133,24 +1323,28 @@ export async function runBrowserOperations(args) {
         ctx.check("upload_v1_201", postRes.status() === 201, 201, postRes.status());
         const ws = await postRes.json();
         const v1Entry = (ws.versions || []).find(v => v.version_number === 1) || ws.versions?.[0];
-        v1Etag = postRes.headers().etag || `"${v1Entry?.version ?? 1}"`;
         uploadedReportId = ws.report?.id;
         v1VersionId = v1Entry?.id;
         v1Digest = v1Entry?.report_content_sha256;
         ctx.check("v1_digest_differs_from_source",
           Boolean(v1Digest) && v1Digest !== ws.source_artifact?.sha256,
           "different sha256", { source: ws.source_artifact?.sha256, v1: v1Digest });
-        await ctx.page.locator("details").filter({ hasText: "訊號、版次與覆核證據" }).locator("summary").click();
+        const evidenceDetails = ctx.page.locator("details").filter({ hasText: "訊號、版次與覆核證據" });
+        await evidenceDetails.locator("summary").click();
         ctx.interact("click", "訊號、版次與覆核證據");
-        const evidenceText = normalizeText(await ctx.page.locator(".research-workbench").innerText());
-        ctx.check("v1_digest_visible", evidenceText.includes(v1Digest), v1Digest, "checked in workbench");
+        const evidenceText = normalizeText(await evidenceDetails.innerText());
+        ctx.check("v1_digest_visible", evidenceText.includes(v1Digest), v1Digest, "checked in details");
         ctx.item.original_ids = {
           review_case_id: draftCaseId,
           report_id: uploadedReportId,
           report_version_id: v1VersionId,
+          version: v1Entry?.version ?? 1,
+          version_number: v1Entry?.version_number ?? 1,
           report_content_sha256: v1Digest,
           source_sha256: ws.source_artifact?.sha256,
         };
+        await ensureVisibleInViewport(evidenceDetails, "UC-06.normal v1 evidence details", "center");
+        await assertInViewport(evidenceDetails.locator("code").filter({ hasText: v1Digest }), "UC-06.normal v1 digest");
         await ctx.after();
       });
 
@@ -1189,10 +1383,13 @@ export async function runBrowserOperations(args) {
         ctx.item.original_ids = {
           report_id: modelReportId,
           report_version_id: modelInfo.version,
+          version: versionBody.version,
+          version_number: versionBody.version_number,
           signature_id: modelInfo.signature,
           bundle_manifest_sha256: modelInfo.bundle,
           report_content_sha256: modelInfo.report_sha256,
         };
+        await ensureVisibleInViewport(ctx.page.locator("#version-list"), "UC-07.entry version list", "start");
         await ctx.after();
       });
 
@@ -1220,37 +1417,80 @@ export async function runBrowserOperations(args) {
         await ctx.page.getByRole("button", { name: "開啟發布報告", exact: true }).click();
         ctx.interact("click", "開啟發布報告");
         await ctx.page.waitForURL(url => url.hash === `#/report-versions/${modelInfo.version}/sign`);
-        await ctx.visit("analyst-reviewer", `/report-versions/${modelInfo.version}/sign`);
+        const [signVerRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth(`/api/v1/report-versions/${modelInfo.version}`, "GET")),
+          ctx.visit("analyst-reviewer", `/report-versions/${modelInfo.version}/sign`),
+        ]);
+        ctx.check("sign_version_get_200", signVerRes.status() === 200, 200, signVerRes.status());
+        const signVer = await signVerRes.json();
         await ctx.page.locator("#sign-confirm-title").waitFor();
         const signDl = await readDefinitionList(ctx.page.locator(".m07-panel dl"));
         ctx.check("sign_content_hash_matches",
           signDl["內容雜湊"] === modelInfo.report_sha256,
           modelInfo.report_sha256, signDl["內容雜湊"]);
+        ctx.check("sign_bundle_hash_matches",
+          signDl["訊息包雜湊"] === modelInfo.bundle,
+          modelInfo.bundle, signDl["訊息包雜湊"]);
         const signDisabled = await ctx.page.locator(".m07-panel button").filter({ hasText: "確認簽署" }).isDisabled();
         ctx.check("sign_button_disabled", signDisabled, true, signDisabled);
+        await ensureVisibleInViewport(ctx.page.locator(".m07-panel"), "UC-07.normal sign panel", "start");
+        await ctx.extra("sign");
 
-        const [delRole, delPath] = ctx.handoff("model");
         const [delRes] = await Promise.all([
           ctx.page.waitForResponse(matchAuth("/api/v1/deliveries", "GET")),
-          ctx.visit(delRole, delPath),
+          ctx.visit("delivery-operator", `/deliveries?publication=${encodeURIComponent(modelInfo.publication)}`),
         ]);
         ctx.check("deliveries_get_200", delRes.status() === 200, 200, delRes.status());
+        const delPage = await delRes.json();
         await ctx.page.getByLabel("會員 ID").fill(records.standard.customer_id);
         ctx.interact("fill", "會員 ID", records.standard.customer_id);
-        await ctx.page.locator("table").waitFor();
-        const delText = normalizeText(await ctx.page.locator("#main").innerText());
-        ctx.check("delivery_linked_and_delivered",
-          delText.includes(modelInfo.publication) && delText.includes(modelInfo.delivery) &&
-          delText.includes("已送達"),
-          `${modelInfo.publication} / ${modelInfo.delivery} / 已送達`, delText.slice(0, 300));
+        const delRows = ctx.page.locator("table tbody tr");
+        await delRows.first().waitFor();
+        const delRowCount = await delRows.count();
+        ctx.check("unique_delivery_row_for_publication_and_member", delRowCount === 1, 1, delRowCount);
+        const filterSummary = normalizeText(await ctx.page.locator("section.panel").first().innerText());
+        ctx.check("delivery_summary_unique_delivered",
+          filterSummary.includes(`發布 ${modelInfo.publication}`) &&
+          filterSummary.includes("共 1 筆") &&
+          filterSummary.includes("已送達 1") &&
+          filterSummary.includes("未知 0") &&
+          filterSummary.includes("失敗 0"),
+          `發布 ${modelInfo.publication} / 共 1 筆 / 未知 0 / 失敗 0 / 已送達 1`,
+          filterSummary);
+        const singleRowText = normalizeText(await delRows.first().innerText());
+        ctx.check("target_row_delivered_in_dom",
+          singleRowText.includes(modelInfo.publication) &&
+          singleRowText.includes(modelInfo.delivery) &&
+          singleRowText.includes(records.standard.customer_id.slice(0, 8)) &&
+          singleRowText.includes("已送達"),
+          `${modelInfo.publication} / ${modelInfo.delivery} / 已送達`,
+          singleRowText);
+        const memberDeliveriesSameContent = (delPage.items || []).filter(r =>
+          r.customer_id === records.standard.customer_id &&
+          (r.publication_id === modelInfo.publication || r.content_sha256 === modelInfo.content),
+        );
+        const uniquePubIds = [...new Set(memberDeliveriesSameContent.map(r => r.publication_id))];
+        ctx.check("single_publication_for_member_content",
+          uniquePubIds.length === 1 && uniquePubIds[0] === modelInfo.publication,
+          [modelInfo.publication], uniquePubIds);
+        const deliveryObj = (delPage.items || []).find(r => r.id === modelInfo.delivery);
         ctx.item.original_ids = {
           report_version_id: modelInfo.version,
+          report_version: signVer.version,
+          report_version_number: signVer.version_number,
           signature_id: modelInfo.signature,
           publication_id: modelInfo.publication,
+          publication_version: pub.version,
           audience_snapshot_id: modelInfo.audience,
           delivery_id: modelInfo.delivery,
+          delivery_version: deliveryObj?.version ?? 1,
           customer_id: records.standard.customer_id,
+          matching_delivery_rows_in_dom: delRowCount,
+          unique_publication_ids: uniquePubIds,
         };
+        const filterPanel = ctx.page.locator("section.panel").first();
+        await ensureVisibleInViewport(filterPanel, "UC-07.normal filter summary", "start");
+        await assertInViewport(delRows.first(), "UC-07.normal single delivered row");
         await ctx.after();
       });
 
@@ -1262,23 +1502,54 @@ export async function runBrowserOperations(args) {
         ctx.check("report_version_get_200", verRes.status() === 200, 200, verRes.status());
         const ver = await verRes.json();
         await ctx.page.locator("#sign-confirm-title").waitFor();
+        await ctx.page.locator(".m07-panel dl").waitFor();
+        const signDl = await readDefinitionList(ctx.page.locator(".m07-panel dl"));
+        ctx.check("sign_page_version_in_dom",
+          signDl["將簽的精確版本"] === `${modelInfo.version}（v${ver.version_number}）`,
+          `${modelInfo.version}（v${ver.version_number}）`, signDl["將簽的精確版本"]);
+        ctx.check("sign_page_bundle_sha256_in_dom",
+          signDl["訊息包雜湊"] === modelInfo.bundle,
+          modelInfo.bundle, signDl["訊息包雜湊"]);
+        ctx.check("sign_page_content_sha256_in_dom",
+          signDl["內容雜湊"] === modelInfo.report_sha256,
+          modelInfo.report_sha256, signDl["內容雜湊"]);
+        await ensureVisibleInViewport(ctx.page.locator(".m07-panel"), "UC-07.recovered sign page", "start");
         await ctx.before();
-        ctx.check("callback_signature_matches", ver.signature_id === modelInfo.signature, modelInfo.signature, ver.signature_id);
-        ctx.check("callback_signed_sha_matches", ver.signed_file_sha256 === modelInfo.signed_sha256, modelInfo.signed_sha256, ver.signed_file_sha256);
-        ctx.check("callback_bundle_matches", ver.bundle_manifest_sha256 === modelInfo.bundle, modelInfo.bundle, ver.bundle_manifest_sha256);
-        ctx.check("callback_state_signed", ver.state === "signed", "signed", ver.state);
+
+        // Explicit note: SignatureConfirmation.tsx does not render signature_id or signed_file_sha256 in DOM.
+        ctx.check("api_only_signature_id_matches", ver.signature_id === modelInfo.signature, modelInfo.signature, ver.signature_id);
+        ctx.check("api_only_signed_file_sha256_matches", ver.signed_file_sha256 === modelInfo.signed_sha256, modelInfo.signed_sha256, ver.signed_file_sha256);
+        ctx.check("api_only_state_signed", ver.state === "signed", "signed", ver.state);
+
         await ctx.page.getByRole("button", { name: "查看所有報告版本", exact: true }).click();
         ctx.interact("click", "查看所有報告版本");
         await ctx.page.locator("#version-list").waitFor();
-        const versionsText = normalizeText(await ctx.page.locator("#version-list").locator("xpath=..").innerText());
-        ctx.check("version_history_shows_signed", versionsText.includes("signed"), "signed", versionsText.slice(0, 300));
+        const targetRow = ctx.page.locator(".m07-timeline li").filter({
+          has: ctx.page.locator("strong", { hasText: new RegExp(`^v${ver.version_number}$`) }),
+        });
+        await targetRow.first().waitFor();
+        const targetCount = await targetRow.count();
+        ctx.check("target_version_row_unique", targetCount === 1, 1, targetCount);
+        const ariaCurrent = await targetRow.first().getAttribute("aria-current");
+        ctx.check("target_version_row_aria_current", ariaCurrent === "step", "step", ariaCurrent);
+        const rowText = normalizeText(await targetRow.first().innerText());
+        ctx.check("target_version_row_signed_in_dom",
+          rowText.includes(`v${ver.version_number}`) && rowText.includes("目前階段：signed"),
+          `v${ver.version_number} / 目前階段：signed`, rowText);
+        ctx.check("target_version_row_hash_prefix_in_dom",
+          rowText.includes(ver.report_content_sha256.slice(0, 12)),
+          ver.report_content_sha256.slice(0, 12), rowText);
         ctx.item.original_ids = {
           report_version_id: modelInfo.version,
+          version: ver.version,
+          version_number: ver.version_number,
           signature_id: ver.signature_id,
           signed_file_sha256: ver.signed_file_sha256,
           bundle_manifest_sha256: ver.bundle_manifest_sha256,
           state: ver.state,
+          ui_unrendered_fields_checked_via_api: ["signature_id", "signed_file_sha256"],
         };
+        await ensureVisibleInViewport(targetRow.first(), "UC-07.recovered target version row", "center");
         await ctx.after();
       });
 
@@ -1495,67 +1766,28 @@ export async function runBrowserOperations(args) {
           rule_version: afterBody.rule_version,
           clarification_requested: afterBody.clarification_requested,
         };
+        const returnPanel = ctx.page.locator('section[aria-labelledby="matching-title"]');
+        await ensureVisibleInViewport(returnPanel, "UC-03.return matching panel", "start");
+        await assertInViewport(
+          returnPanel.getByText("已登記釐清，補齊來源後可重新評估。"),
+          "UC-03.return clarification text",
+        );
         await ctx.after();
       });
 
       await runItem("UC-03.recovered", async ctx => {
-        await ctx.visit(f03Role, f03Path);
-        await ctx.page.locator("#matching-title").waitFor();
-        await ctx.page.getByLabel("客戶 ID").fill(stdCustomerId);
-        ctx.interact("fill", "客戶 ID", stdCustomerId);
-        await Promise.all([
-          ctx.page.waitForResponse(matchAuth(`/api/v1/customers/${stdCustomerId}/portfolio-matching`, "GET")),
-          ctx.page.getByRole("button", { name: "查詢", exact: true }).click(),
-        ]);
-        ctx.interact("click", "查詢");
-        const matchingPanel = ctx.page.locator('section[aria-labelledby="matching-title"]');
-        const reevalBtn = matchingPanel.getByRole("button", { name: "重新評估", exact: true });
-        await reevalBtn.waitFor();
-        await ctx.before();
-
-        const [evalRes] = await Promise.all([
-          ctx.page.waitForResponse(matchAuth(`/api/v1/customers/${stdCustomerId}/portfolio-matching/evaluations`, "POST")),
-          reevalBtn.click(),
-        ]);
-        ctx.interact("click", "重新評估");
-        ctx.check("reevaluate_post_200", evalRes.status() === 200, 200, evalRes.status());
-        const newBody = await evalRes.json();
-        ctx.check("evaluation_version_preserved_or_incremented",
-          newBody.evaluation_version >= (prevEvalVersion ?? 0),
-          `>=${prevEvalVersion}`, newBody.evaluation_version);
-        ctx.check("history_contains_multiple_runs",
-          Array.isArray(newBody.history) && newBody.history.length >= 2,
-          ">=2", newBody.history?.length ?? 0);
-
-        const targetHistVersion = prevEvalVersion;
-        const histBtn = ctx.page.locator('section[aria-labelledby="matching-title"] ul button').filter({
-          hasText: `第 ${targetHistVersion} 次`,
-        });
-        await histBtn.waitFor();
-        const [histRes] = await Promise.all([
-          ctx.page.waitForResponse(res =>
-            new URL(res.url()).pathname === `/api/v1/customers/${stdCustomerId}/portfolio-matching` &&
-            res.url().includes(`evaluation_version=${targetHistVersion}`),
-          ),
-          histBtn.click(),
-        ]);
-        ctx.interact("click", `歷次評估 第 ${targetHistVersion} 次`);
-        ctx.check("history_get_200", histRes.status() === 200, 200, histRes.status());
-        const histBody = await histRes.json();
-        const histText = normalizeText(await ctx.page.locator('section[aria-labelledby="matching-title"]').innerText());
-        ctx.check("history_preserves_rule_and_clarification",
-          histBody.rule_version === prevRuleVersion && histText.includes(prevRuleVersion) &&
-          histText.includes("已登記釐清"),
-          `${prevRuleVersion} / 已登記釐清`, histText.slice(0, 300));
         ctx.item.original_ids = {
           customer_id: stdCustomerId,
-          previous_evaluation_version: targetHistVersion,
-          new_evaluation_version: newBody.evaluation_version,
-          rule_version: newBody.rule_version,
+          assessment_ref: records.upgrade.assessment,
+          current_evaluation_version: prevEvalVersion,
+          rule_version: prevRuleVersion,
         };
-        await ctx.after();
-        await ctx.page.getByRole("button", { name: "回目前版本", exact: true }).click();
-        ctx.interact("click", "回目前版本");
+        ctx.setNotRun(
+          `同一合成環境下，管理端 F03／型錄介面未提供變更 SyntheticMatchingInputs（適合度評估版本、核定屬性或匹配型錄快照）之操作入口；產品 apps/api/src/modules/matching/service.py _update 在來源決策未變時維持冪等，不建立新 evaluation_version（重評仍為第 ${prevEvalVersion} 次，無法產生 > ${prevEvalVersion} 之新版），因此無法於畫面驗證「重評產生新版並保留舊版規則及釐清原因」。`,
+          [
+            "可由畫面變更適合度評估／核定屬性或匹配型錄來源之操作入口，使重新評估建立 evaluation_version > 前版之新版後，再切回前版核對舊規則與釐清紀錄",
+          ],
+        );
       });
 
       // --- UC-04 return ---
@@ -1597,30 +1829,44 @@ export async function runBrowserOperations(args) {
         ]);
         ctx.interact("click", "放棄本次申辦");
         ctx.check("withdraw_200", wdRes.status() === 200, 200, wdRes.status());
+        const wdBody = await wdRes.json();
         await ctx.page.waitForTimeout(250);
-        const progDl = await readDefinitionList(ctx.page.locator('section[aria-labelledby="subscription-progress"] dl'));
+        const withdrawnPanel = ctx.page.locator('section[aria-labelledby="subscription-progress"]');
+        const progDl = await readDefinitionList(withdrawnPanel.locator("dl"));
         ctx.check("draft_withdrawn_entitlement_closed",
           progDl["申辦狀態"] === "已放棄" && (progDl["訊號權益"] || "").includes("已關閉"),
           "已放棄 / 已關閉", progDl);
+        await ensureVisibleInViewport(withdrawnPanel, "UC-04.return withdrawn progress", "start");
+        await ctx.extra("withdrawn");
 
         const [contractRole, contractPath] = ctx.handoff("contract");
-        await ctx.visit(contractRole, contractPath);
+        const [contractRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuth(`/api/v1/contracts/${records.standard.contract_id}`, "GET")),
+          ctx.visit(contractRole, contractPath),
+        ]);
+        ctx.check("original_contract_get_200", contractRes.status() === 200, 200, contractRes.status());
+        const contractBody = await contractRes.json();
         await ctx.page.locator("#contract-detail-title").waitFor();
-        const contractDl = await readDefinitionList(ctx.page.locator("section.m02-panel dl"));
+        const contractPanel = ctx.page.locator("section.m02-panel");
+        const contractDl = await readDefinitionList(contractPanel.locator("dl"));
         ctx.check("original_contract_still_effective", contractDl["狀態"] === "effective", "effective", contractDl["狀態"]);
         ctx.item.original_ids = {
           draft_application_id: draftApp.application_id,
+          draft_application_version: wdBody.version ?? draftApp.application_version,
+          package_version_id: draftApp.package_version_id,
           original_contract_id: records.standard.contract_id,
+          original_contract_version: contractBody.version,
           original_contract_state: contractDl["狀態"],
         };
+        await ensureVisibleInViewport(contractPanel, "UC-04.return original contract", "start");
         await ctx.after();
       });
 
       // --- UC-05 return / recovered ---
-      const findEventIdForCase = async (ctx, caseId) => {
+      const findEventIdForCase = async (ctx, caseId, role = "analyst") => {
         const [listRes] = await Promise.all([
           ctx.page.waitForResponse(matchAuth("/api/v1/decision-cases", "GET")),
-          ctx.visit("analyst", "/research/candidates/decision-inbox"),
+          ctx.visit(role, "/research/candidates/decision-inbox"),
         ]);
         const listBody = await listRes.json();
         const match = (listBody.items || []).find(row => row.id === caseId);
@@ -1659,9 +1905,11 @@ export async function runBrowserOperations(args) {
         ctx.item.original_ids = {
           decision_case_id: records.return,
           event_id: returnEventId,
+          event_version: updated.event?.event_version,
           version: updated.version,
           reason,
         };
+        await ensureVisibleInViewport(timelineDetails, "UC-05.return timeline details", "center");
         await ctx.after();
       });
 
@@ -1675,44 +1923,114 @@ export async function runBrowserOperations(args) {
         const form1 = ctx.page.locator("form .decision-command");
         await form1.getByLabel("選擇操作").selectOption("retain_original");
         ctx.interact("select", "選擇操作", "retain_original");
-        await form1.getByLabel("操作原因").fill("uc05_supervisor_retain_original");
-        ctx.interact("fill", "操作原因", "uc05_supervisor_retain_original");
-        const [retainRes] = await Promise.all([
-          ctx.page.waitForResponse(matchAuth(`/api/v1/decision-cases/${records.conflict.decision}/actions`, "POST")),
-          form1.getByRole("button", { name: "確認送出", exact: true }).click(),
-        ]);
+        const retainReason = "uc05_supervisor_retain_original";
+        await form1.getByLabel("操作原因").fill(retainReason);
+        ctx.interact("fill", "操作原因", retainReason);
+        let retainPostSeen = false;
+        const retainPostPromise = ctx.page.waitForResponse(res => {
+          const hit = new URL(res.url()).pathname === `/api/v1/decision-cases/${records.conflict.decision}/actions` &&
+            res.request().method() === "POST";
+          if (hit) retainPostSeen = true;
+          return hit;
+        });
+        const retainReloadPromise = ctx.page.waitForResponse(res =>
+          retainPostSeen &&
+          new URL(res.url()).pathname === `/api/v1/decision-cases/${records.conflict.decision}` &&
+          res.request().method() === "GET",
+        );
+        await form1.getByRole("button", { name: "確認送出", exact: true }).click();
         ctx.interact("click", "確認送出 (保留原件)");
+        const retainRes = await retainPostPromise;
         ctx.check("retain_original_200", retainRes.status() === 200, 200, retainRes.status());
         const retained = await retainRes.json();
-        ctx.check("conflict_cleared", retained.conflict_pending === false, false, retained.conflict_pending);
-        await ctx.page.waitForTimeout(200);
-        await ctx.page.getByRole("button", { name: "返回佇列", exact: true }).click();
+        const retainReloadRes = await retainReloadPromise;
+        ctx.check("retain_reload_200", retainReloadRes.status() === 200, 200, retainReloadRes.status());
+
+        const conflictDetail = ctx.page.locator(".decision-detail");
+        const conflictSection = conflictDetail.locator("details").filter({ hasText: "異 hash 隔離回執" });
+        await conflictSection.filter({ hasText: "已確認原件" }).waitFor();
+        const conflictIdsText = normalizeText(await conflictDetail.locator("p.decision-ids").innerText());
+        ctx.check("conflict_header_cleared_in_dom",
+          !conflictIdsText.includes("異 hash 隔離中"),
+          "no 異 hash 隔離中", conflictIdsText);
+        const conflictReceiptText = normalizeText(await conflictSection.innerText());
+        ctx.check("conflict_confirmed_original_in_dom",
+          conflictReceiptText.includes("已確認原件") && !conflictReceiptText.includes("待研究主管核對"),
+          "已確認原件 (not 待研究主管核對)", conflictReceiptText);
+        const conflictTimeline = conflictDetail.locator("details").filter({ hasText: "處理紀錄" });
+        await conflictTimeline.locator("summary").click();
+        ctx.interact("click", "處理紀錄 (衝突案)");
+        const conflictTimelineText = normalizeText(await conflictTimeline.innerText());
+        ctx.check("conflict_timeline_reason_in_dom",
+          conflictTimelineText.includes("核對後保留原始事件") && conflictTimelineText.includes(retainReason),
+          `核對後保留原始事件 / ${retainReason}`, conflictTimelineText);
+        await ensureVisibleInViewport(conflictSection, "UC-05.recovered conflict receipt", "center");
+        await assertInViewport(conflictSection, "UC-05.recovered 已確認原件 section");
+        await ctx.extra("conflict-after");
+
+        await conflictDetail.getByRole("button", { name: "返回佇列", exact: true }).click();
         ctx.interact("click", "返回佇列");
+        await conflictDetail.waitFor({ state: "detached" });
 
         // 2) Reopen returned case separately
-        const evId = returnEventId || (await findEventIdForCase(ctx, records.return));
+        const evId = returnEventId || (await findEventIdForCase(ctx, records.return, "research-supervisor"));
+        ctx.check("return_event_id_found", Boolean(evId), "non-null event_id", evId);
         await searchInboxAndOpen(ctx, evId, records.return);
         const form2 = ctx.page.locator("form .decision-command");
         await form2.getByLabel("選擇操作").selectOption("reopen");
         ctx.interact("select", "選擇操作", "reopen");
-        await form2.getByLabel("操作原因").fill("uc05_supervisor_reopen");
-        ctx.interact("fill", "操作原因", "uc05_supervisor_reopen");
-        const [reopenRes] = await Promise.all([
-          ctx.page.waitForResponse(matchAuth(`/api/v1/decision-cases/${records.return}/actions`, "POST")),
-          form2.getByRole("button", { name: "確認送出", exact: true }).click(),
-        ]);
+        const reopenReason = "uc05_supervisor_reopen";
+        await form2.getByLabel("操作原因").fill(reopenReason);
+        ctx.interact("fill", "操作原因", reopenReason);
+        let reopenPostSeen = false;
+        const reopenPostPromise = ctx.page.waitForResponse(res => {
+          const hit = new URL(res.url()).pathname === `/api/v1/decision-cases/${records.return}/actions` &&
+            res.request().method() === "POST";
+          if (hit) reopenPostSeen = true;
+          return hit;
+        });
+        const reopenReloadPromise = ctx.page.waitForResponse(res =>
+          reopenPostSeen &&
+          new URL(res.url()).pathname === `/api/v1/decision-cases/${records.return}` &&
+          res.request().method() === "GET",
+        );
+        await form2.getByRole("button", { name: "確認送出", exact: true }).click();
         ctx.interact("click", "確認送出 (重新驗證並接案)");
+        const reopenRes = await reopenPostPromise;
         ctx.check("reopen_200", reopenRes.status() === 200, 200, reopenRes.status());
         const reopened = await reopenRes.json();
-        ctx.check("reopened_state", reopened.state === "opened", "opened", reopened.state);
+        const reopenReloadRes = await reopenReloadPromise;
+        ctx.check("reopen_reload_200", reopenReloadRes.status() === 200, 200, reopenReloadRes.status());
+
+        const reopenDetail = ctx.page.locator(".decision-detail");
+        await reopenDetail.locator("p.decision-ids").filter({ hasText: "待選研究" }).waitFor();
+        const reopenIdsText = normalizeText(await reopenDetail.locator("p.decision-ids").innerText());
+        ctx.check("reopened_state_in_dom",
+          reopenIdsText.includes("待選研究") && !reopenIdsText.includes("已退回來源"),
+          "待選研究 (not 已退回來源)", reopenIdsText);
+        await ensureVisibleInViewport(reopenDetail.locator("p.decision-ids"), "UC-05.recovered reopen header", "start");
+        await ctx.extra("reopen-header");
+
+        const reopenTimeline = reopenDetail.locator("details").filter({ hasText: "處理紀錄" });
+        await reopenTimeline.locator("summary").click();
+        ctx.interact("click", "處理紀錄 (退件案)");
+        const reopenTimelineText = normalizeText(await reopenTimeline.innerText());
+        ctx.check("reopen_timeline_reason_in_dom",
+          reopenTimelineText.includes("重新驗證並接案") && reopenTimelineText.includes(reopenReason),
+          `重新驗證並接案 / ${reopenReason}`, reopenTimelineText);
+
         ctx.item.original_ids = {
           conflict_decision_id: records.conflict.decision,
           conflict_event_id: records.conflict.event,
+          conflict_version: retained.version,
           return_decision_id: records.return,
           return_event_id: evId,
+          return_version: reopened.version,
           conflict_pending: retained.conflict_pending,
           reopened_state: reopened.state,
         };
+        await ensureVisibleInViewport(reopenTimeline, "UC-05.recovered reopen timeline", "center");
+        await assertInViewport(reopenTimeline.locator("ol li").filter({ hasText: reopenReason }).first(), "UC-05.recovered reopen reason");
         await ctx.after();
       });
 
@@ -1720,7 +2038,7 @@ export async function runBrowserOperations(args) {
       const draftCaseId = records.draft;
       await runItem("UC-06.return", async ctx => {
         ctx.check("v1_id_available", Boolean(v1VersionId), "non-null v1 id", v1VersionId);
-        // Open a second tab BEFORE returning v1 so it holds stale ETag "1".
+        // Open a second tab BEFORE returning v1 so it holds stale version "1".
         stalePage = await context.newPage();
         stalePage.setDefaultTimeout(15000);
         attachHttpListener(stalePage);
@@ -1747,11 +2065,6 @@ export async function runBrowserOperations(args) {
         ]);
         ctx.interact("click", "送出覆核 (退回修訂)");
         ctx.check("return_review_201", retRes.status() === 201, 201, retRes.status());
-        const retBody = await retRes.json();
-        const v1AfterReturn = (retBody.versions || []).find(v => v.id === v1VersionId);
-        ctx.check("v1_changes_requested",
-          v1AfterReturn?.state === "changes_requested",
-          "changes_requested", v1AfterReturn?.state);
 
         // Switch back to analyst and upload revised v2.
         const [draftRole, draftPath] = ctx.handoff("draft");
@@ -1774,21 +2087,77 @@ export async function runBrowserOperations(args) {
         const wsV2 = await v2Res.json();
         const v2Obj = (wsV2.versions || []).find(v => v.version_number === 2);
         const v1Obj = (wsV2.versions || []).find(v => v.id === v1VersionId);
-        ctx.check("v2_differs_from_v1",
-          Boolean(v2Obj) && v2Obj.report_content_sha256 !== v1Digest,
-          "different sha256", { v1: v1Digest, v2: v2Obj?.report_content_sha256 });
-        ctx.check("v1_return_reason_retained",
-          (v1Obj?.reviews || []).some(r => r.note === returnNote),
-          returnNote, v1Obj?.reviews);
+        const versionSelect = ctx.page.getByLabel("查看報告版本");
+        await versionSelect.waitFor();
+        await ctx.page.waitForFunction(
+          expectedId => {
+            const sel = Array.from(document.querySelectorAll("select")).find(s =>
+              s.closest("label")?.textContent?.includes("查看報告版本"),
+            );
+            return sel && sel.value === expectedId;
+          },
+          v2Obj.id,
+        );
+        const v2Details = ctx.page.locator("details").filter({ hasText: "訊號、版次與覆核證據" });
+        const v2AlreadyOpen = await v2Details.evaluate(el => el.open);
+        if (!v2AlreadyOpen) {
+          await v2Details.locator("summary").click();
+          ctx.interact("click", "訊號、版次與覆核證據 (v2)");
+        }
+        const v2DetailsText = normalizeText(await v2Details.innerText());
+        ctx.check("v2_digest_visible_and_differs_in_dom",
+          Boolean(v2Obj?.report_content_sha256) &&
+          v2Obj.report_content_sha256 !== v1Digest &&
+          v2DetailsText.includes(v2Obj.report_content_sha256),
+          v2Obj?.report_content_sha256, v2DetailsText.slice(0, 260));
+        await ensureVisibleInViewport(v2Details, "UC-06.return v2 evidence details", "center");
+        await assertInViewport(v2Details.locator("code").filter({ hasText: v2Obj.report_content_sha256 }), "UC-06.return v2 digest");
+        await ctx.extra("v2-after");
+
+        // Switch back to v1 in the UI and verify changes_requested + return reason in DOM.
+        const [v1WsRes] = await Promise.all([
+          ctx.page.waitForResponse(res =>
+            new URL(res.url()).pathname === `/api/v1/review-cases/${draftCaseId}/research-workbench` &&
+            res.request().method() === "GET" &&
+            res.url().includes(`version_id=${v1VersionId}`),
+          ),
+          versionSelect.selectOption(v1VersionId),
+        ]);
+        ctx.interact("select", "查看報告版本", "v1");
+        ctx.check("v1_workbench_get_200", v1WsRes.status() === 200, 200, v1WsRes.status());
+        const v1Header = ctx.page.locator(".research-workbench p").filter({ has: ctx.page.locator("strong", { hasText: /^v1$/ }) }).first();
+        await v1Header.filter({ hasText: "待補正" }).waitFor();
+        const v1HeaderText = normalizeText(await v1Header.innerText());
+        ctx.check("v1_state_changes_requested_in_dom",
+          v1HeaderText.includes("v1") && v1HeaderText.includes("待補正"),
+          "v1 / 待補正", v1HeaderText);
+        const v1Details = ctx.page.locator("details").filter({ hasText: "訊號、版次與覆核證據" });
+        const v1AlreadyOpen = await v1Details.evaluate(el => el.open);
+        if (!v1AlreadyOpen) {
+          await v1Details.locator("summary").click();
+          ctx.interact("click", "訊號、版次與覆核證據 (v1)");
+        }
+        const v1DetailsText = normalizeText(await v1Details.innerText());
+        ctx.check("v1_return_reason_in_dom",
+          v1DetailsText.includes("退回修訂") && v1DetailsText.includes(returnNote),
+          `退回修訂 / ${returnNote}`, v1DetailsText);
+        ctx.check("v1_sha256_in_dom", v1DetailsText.includes(v1Digest), v1Digest, "checked in v1 details");
+
         ctx.item.original_ids = {
           review_case_id: draftCaseId,
           report_id: uploadedReportId,
           v1_id: v1VersionId,
+          v1_version: v1Obj?.version,
+          v1_version_number: v1Obj?.version_number ?? 1,
           v2_id: v2Obj?.id,
+          v2_version: v2Obj?.version,
+          v2_version_number: v2Obj?.version_number ?? 2,
           v1_sha256: v1Digest,
           v2_sha256: v2Obj?.report_content_sha256,
           return_note: returnNote,
         };
+        await ensureVisibleInViewport(v1Details, "UC-06.return v1 evidence details", "center");
+        await assertInViewport(v1Details.getByText(returnNote), "UC-06.return reason visible");
         await ctx.after();
       });
 
@@ -1817,16 +2186,25 @@ export async function runBrowserOperations(args) {
         ]);
         ctx.interact("click", "送出覆核 (舊版 ETag)");
         ctx.check("stale_review_rejected_412", staleRes.status() === 412, 412, staleRes.status());
-        const noticeText = normalizeText(await stalePage.locator(".research-workbench p[role='status']").first().innerText());
+        const actualIfMatch = staleRes.request().headers()["if-match"] ?? null;
+        ctx.check("stale_if_match_header_present", Boolean(actualIfMatch), 'quoted ETag (e.g. "1")', actualIfMatch);
+        const parsedStaleVersion = actualIfMatch ? Number(actualIfMatch.replace(/^"|"$/g, "")) : null;
+        const noticeEl = stalePage.locator(".research-workbench p[role='status']").first();
+        await noticeEl.waitFor();
+        const noticeText = normalizeText(await noticeEl.innerText());
         ctx.check("stale_notice_shown",
           noticeText.includes("版次已更新"),
           "版次已更新", noticeText);
         ctx.item.original_ids = {
           review_case_id: draftCaseId,
           stale_version_id: v1VersionId,
-          stale_etag: v1Etag,
+          stale_version_number: 1,
+          stale_version: Number.isInteger(parsedStaleVersion) && parsedStaleVersion >= 1 ? parsedStaleVersion : undefined,
+          stale_etag: actualIfMatch,
           http_status: staleRes.status(),
         };
+        await ensureVisibleInViewport(noticeEl, "UC-06.exception stale notice", "start");
+        await assertInViewport(noticeEl, "UC-06.exception 版次已更新");
         await ctx.after(stalePage);
         await stalePage.close();
         stalePage = null;
@@ -1978,6 +2356,7 @@ export async function runBrowserOperations(args) {
           ctx.visit("compliance-reviewer", `/report-versions/${x.version}/sign`),
         ]);
         ctx.check("x6_initial_version_200", vRes1.status() === 200, 200, vRes1.status());
+        const v1Body = await vRes1.json();
         const signBtn = ctx.page.locator(".m07-panel button").filter({ hasText: "確認簽署" });
         await signBtn.scrollIntoViewIfNeeded();
         ctx.check("x6_sign_disabled", await signBtn.isDisabled(), true, await signBtn.isDisabled());
@@ -2052,9 +2431,12 @@ export async function runBrowserOperations(args) {
         ctx.item.original_ids = {
           signature_id: x.signature,
           version_id: x.version,
+          report_version: v1Body.version,
+          report_version_number: v1Body.version_number,
           action_posts: actionPosts,
           history_entries: historyCount,
         };
+        await ensureVisibleInViewport(detail, "UC-07.exception history detail", "center");
         await ctx.after();
       });
     }

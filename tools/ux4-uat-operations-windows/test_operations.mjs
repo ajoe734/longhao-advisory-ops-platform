@@ -66,7 +66,7 @@ function makePassedItem(id, images, dir) {
     ui_interactions: [{ type: "click", target: "搜尋" }],
     assertions: [{ check: "dom_ok", passed: true, expected: "ok", actual: "ok" }],
     http_responses: [{ method: "GET", path: "/api/v1/customers", status: 200 }],
-    original_ids: { customer_id: "00000000-0000-0000-0000-000000000001" },
+    original_ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: 1 },
     screenshots: {
       before: { file: beforeName, sha256: beforeHash },
       after: { file: afterName, sha256: afterHash },
@@ -374,4 +374,28 @@ test("failed item fails strict verify, passes integrity verify with --allow-item
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /first_failure_assertion/);
   });
+});
+
+test("rejects passed item missing original version in original_ids", () => {
+  const invalidCases = [
+    { label: "no version key", ids: { customer_id: "00000000-0000-0000-0000-000000000001" } },
+    { label: "only *_version_id UUID", ids: { report_version_id: "00000000-0000-0000-0000-000000000002" } },
+    { label: "version is 0", ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: 0 } },
+    { label: "version is empty string", ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: "" } },
+    { label: "version is boolean true", ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: true } },
+  ];
+  for (const { label, ids } of invalidCases) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+        ops.items[0].original_ids = ids;
+      });
+      assert.ok(
+        validateEvidenceBundle(ops, "uc01").some(e => /original version/i.test(e)),
+        `JS validator should reject case: ${label}`,
+      );
+      const res = runVerify(dir, receiptHash, "uc01");
+      assert.notEqual(res.status, 0, `Python verifier should reject case: ${label}`);
+      assert.match(res.stderr, /original version/i, `stderr mismatch for case: ${label}`);
+    });
+  }
 });

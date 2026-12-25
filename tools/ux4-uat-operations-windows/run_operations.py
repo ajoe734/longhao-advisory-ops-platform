@@ -133,6 +133,22 @@ def _check_non_empty_str(value: object, label: str) -> str:
     return value
 
 
+def _has_original_version(original_ids: dict[str, object]) -> bool:
+    for key, value in original_ids.items():
+        is_version_key = (
+            key == "version"
+            or key.endswith("_version")
+            or key.endswith("_version_number")
+        )
+        if not is_version_key:
+            continue
+        if type(value) is int and value >= 1:
+            return True
+        if isinstance(value, str) and value.strip() != "":
+            return True
+    return False
+
+
 def _check_screenshot_ref(
     ref: object, label: str, images: dict[str, str], folder: Path | None
 ) -> str:
@@ -217,6 +233,10 @@ def _validate_item(
         require(all(a["passed"] is True for a in assertions), f"{item_id}: passed item has failing assertion")
         require(len(http_responses) >= 1, f"{item_id}: passed item requires observed HTTP status")
         require(len(original_ids) >= 1, f"{item_id}: passed item requires original_ids")
+        require(
+            _has_original_version(original_ids),
+            f"{item_id}: passed item original_ids requires a non-empty original version (version / *_version / *_version_number)",
+        )
         require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
