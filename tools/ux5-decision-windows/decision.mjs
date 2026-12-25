@@ -734,7 +734,7 @@ async function s05_1_reviewable(ctx, item) {
   item.screenshots.after = await captureFramed(ctx, item, "S05.1.reviewable-after.png", [
     { locator: statusNotice, label: "S05.1.reviewable status notice" },
     { locator: briefEl, label: "S05.1.reviewable brief" },
-  ], { scrollTarget: ctx.page.locator("section.decision-detail h3"), block: "start" });
+  ], { scrollTarget: ctx.page.locator("#decision-detail-title"), block: "start" });
   item.screenshots.extra.push(await captureFramed(ctx, item, "S05.1.reviewable-form.png", [
     { locator: formEl, label: "S05.1.reviewable v2 action form" },
   ]));
@@ -965,7 +965,7 @@ async function s05_1_event_updated(ctx, item) {
     { locator: topNotice, label: "S05.1.event_updated top notice" },
     { locator: topAlert, label: "S05.1.event_updated top 412 alert" },
     { locator: ctx.page.locator("dl.decision-brief"), label: "S05.1.event_updated v3 brief" },
-  ], { scrollTarget: ctx.page.locator("section.decision-detail h3"), block: "start" }));
+  ], { scrollTarget: ctx.page.locator("#decision-detail-title"), block: "start" }));
   ctx.shared.c1.version = 3;
   ctx.shared.c1.etag = '"3"';
   item.status = "passed";
@@ -1208,7 +1208,7 @@ async function s05_1_source_conflict(ctx, item) {
   item.screenshots.extra.push(await captureFramed(ctx, item, "S05.1.source_conflict-detail.png", [
     { locator: ctx.page.locator("dl.decision-brief"), label: "conflict detail brief" },
     { locator: anomalySection, label: "conflict anomaly class" },
-  ], { scrollTarget: ctx.page.locator("section.decision-detail h3"), block: "start" }));
+  ], { scrollTarget: ctx.page.locator("#decision-detail-title"), block: "start" }));
   item.screenshots.extra.push(await captureFramed(ctx, item, "S05.1.source_conflict-unavailable.png", [
     { locator: versionHistory, label: "conflict version history v2" },
     { locator: unavailableEl, label: "conflict unavailable message" },
@@ -1284,7 +1284,7 @@ async function s05_2_source_not_found(ctx, item) {
   item.screenshots.extra.push(await captureFramed(ctx, item, "S05.2.source_not_found-notice.png", [
     { locator: statusNotice, label: "query_source status notice" },
     { locator: ctx.page.locator("dl.decision-brief"), label: "C4 v3 brief" },
-  ], { scrollTarget: ctx.page.locator("section.decision-detail h3"), block: "start" }));
+  ], { scrollTarget: ctx.page.locator("#decision-detail-title"), block: "start" }));
   ctx.shared.c4.version = 3;
   ctx.shared.c4.etag = '"3"';
   item.status = "passed";
@@ -1365,7 +1365,7 @@ async function s05_2_conflict_resolved(ctx, item) {
   ]);
   item.screenshots.extra.push(await captureFramed(ctx, item, "S05.2.conflict_resolved-brief.png", [
     { locator: ctx.page.locator("dl.decision-brief"), label: "resolved brief" },
-  ], { scrollTarget: ctx.page.locator("section.decision-detail h3"), block: "start" }));
+  ], { scrollTarget: ctx.page.locator("#decision-detail-title"), block: "start" }));
   item.screenshots.extra.push(await captureFramed(ctx, item, "S05.2.conflict_resolved-queue.png", [
     { locator: row, label: "queue row returned to 待接案" },
   ]));
@@ -1451,7 +1451,7 @@ async function s05_2_awaiting_source(ctx, item) {
     try {
       await topAlert.waitFor({ state: "visible", timeout: 5000 });
       alertText = normalizeText(await topAlert.innerText());
-      await ctx.page.locator("section.decision-detail h3").evaluate(
+      await ctx.page.locator("#decision-detail-title").evaluate(
         el => el.scrollIntoView({ block: "start", inline: "nearest" }),
       );
       await waitPaint(ctx.page);
@@ -1502,7 +1502,7 @@ async function s05_2_awaiting_source(ctx, item) {
   await returnedPanel.waitFor({ state: "visible" });
   const briefMap = await readBriefMap(ctx.page);
   const returnedText = normalizeText(await returnedPanel.innerText());
-  const reqDetails = ctx.page.locator("details").filter({ hasText: "補充要求（1 筆）" });
+  const reqDetails = ctx.page.locator("details").filter({ hasText: "補充要求（1 次）" });
   const reqDetailsText = normalizeText(await reqDetails.innerText());
   const optionsAfter = await ctx.page.getByRole("combobox", { name: "選擇操作" })
     .locator("option").evaluateAll(opts => opts.map(o => o.value));
@@ -1517,17 +1517,17 @@ async function s05_2_awaiting_source(ctx, item) {
       && returnedText.includes("由來源重新提供附件或送出新版，平台不代填原始內容")
       && returnedText.includes("要求回覆時間")
       && !returnedText.includes("要求回覆時間 未提供"));
-  assertDom(item, "open evidence request section shows recorded fields", "補充要求（1 筆） / 2026-12 / EVD-SYN-S05-2",
-    reqDetailsText, reqDetailsText.includes("補充要求（1 筆）") && reqDetailsText.includes("2026-12") && reqDetailsText.includes("EVD-SYN-S05-2"));
+  assertDom(item, "open evidence request section shows recorded fields", "補充要求（1 次） / 2026-12 / EVD-SYN-S05-2",
+    reqDetailsText, reqDetailsText.includes("補充要求（1 次）") && reqDetailsText.includes("2026-12") && reqDetailsText.includes("EVD-SYN-S05-2"));
   assertDom(item, "supplement and link_research unavailable while awaiting source", "no supplement/link_research",
     JSON.stringify(optionsAfter), !optionsAfter.includes("supplement") && !optionsAfter.includes("link_research"));
 
   item.screenshots.after = await captureFramed(ctx, item, "S05.2.awaiting_source-after.png", [
     { locator: ctx.page.locator("dl.decision-brief"), label: "awaiting_source brief" },
     { locator: returnedPanel, label: "awaiting_source returned StatePanel" },
-  ], { scrollTarget: ctx.page.locator("section.decision-detail h3"), block: "start" });
+  ], { scrollTarget: ctx.page.locator("#decision-detail-title"), block: "start" });
   item.screenshots.extra.push(await captureFramed(ctx, item, "S05.2.awaiting_source-requests.png", [
-    { locator: reqDetails, label: "open 補充要求（1 筆）" },
+    { locator: reqDetails, label: "open 補充要求（1 次）" },
   ]));
   item.status = "passed";
 }
@@ -1747,7 +1747,7 @@ async function s05_2_source_withdrawn(ctx, item) {
     { locator: topAlert, label: "C6 409 withdrawal alert" },
     { locator: ctx.page.locator("dl.decision-brief"), label: "C6 brief showing 來源已撤銷" },
     { locator: terminalPanel, label: "C6 terminal StatePanel showing 已撤回" },
-  ], { scrollTarget: ctx.page.locator("section.decision-detail h3"), block: "start" });
+  ], { scrollTarget: ctx.page.locator("#decision-detail-title"), block: "start" });
   item.screenshots.extra.push(await captureFramed(ctx, item, "S05.2.source_withdrawn-block.png", [
     { locator: blockDetails, label: "C6 open 來源阻擋紀錄" },
   ]));
