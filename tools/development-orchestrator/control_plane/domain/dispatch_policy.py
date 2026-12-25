@@ -126,6 +126,35 @@ def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | No
     return request
 
 
+def _candidate_review_authority(task: Mapping[str, Any]) -> str | None:
+    """Resolve the independent reviewer bound to the current candidate."""
+    owner, reviewer = task.get("owner"), task.get("reviewer")
+    if (
+        not isinstance(owner, str) or not owner.strip()
+        or not isinstance(reviewer, str) or not reviewer.strip()
+        or owner.strip().casefold() == reviewer.strip().casefold()
+    ):
+        return None
+    if "candidate_review_handoff" not in task:
+        return reviewer
+    handoff = task["candidate_review_handoff"]
+    if not isinstance(handoff, Mapping):
+        return None
+    if any(
+        not isinstance(handoff.get(k), str) or not handoff[k].strip()
+        for k in ("owner", "reviewer", "candidate_sha", "candidate_generation", "candidate_branch")
+    ):
+        return None
+    if handoff["owner"].strip().casefold() == handoff["reviewer"].strip().casefold():
+        return None
+    if any(
+        not isinstance(task.get(k), str) or not task[k].strip() or handoff[k] != task[k]
+        for k in ("candidate_sha", "candidate_generation", "candidate_branch")
+    ):
+        return None
+    return handoff["reviewer"]
+
+
 def review_allows_current_merge(task: Mapping[str, Any]) -> bool:
     """A reopened source stays rejected; only a later independent merge clears it.
 
@@ -139,10 +168,12 @@ def review_allows_current_merge(task: Mapping[str, Any]) -> bool:
         return False
     if request.get("state") == "declined":
         return True
+    reviewer = _candidate_review_authority(task)
     return (
-        request.get("state") == "reopened"
+        reviewer is not None
+        and request.get("state") == "reopened"
         and request.get("task_id") == task.get("id")
-        and request.get("reviewer") == request.get("resolved_by") == task.get("reviewer")
+        and request.get("reviewer") == request.get("resolved_by") == reviewer
         and parse_timestamp(request.get("resolved_at")) is not None
         and all(isinstance(request.get(k), str) and request[k].strip()
                 for k in ("request_id", "resolution", "candidate_generation"))
