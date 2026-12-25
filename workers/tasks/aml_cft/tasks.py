@@ -328,40 +328,45 @@ class ScreeningDispatchWorker:
             screening.version += 1
             screening.updated_at = now
 
-            # A provider timeout must never leave a stale earlier "approved"
-            # clearance looking current: force a fresh pending/manual-required
-            # clearance and publish it, exactly as the synchronous error path
-            # in AmlCftService.receive_aml_screening does.
-            clearance = BusinessClearance(
-                id=new_id(), tenant_id=tenant_id,
-                version=1 + len(state.clearance_by_application.get((tenant_id, screening.application_id), [])),
-                created_at=now, updated_at=now, application_id=screening.application_id, customer_id=screening.customer_id,
-                decision="pending", policy_version=screening.policy_version, decided_by=SYSTEM_ACTOR_ID,
-                decided_at=now, valid_until=now + _PENDING_VALIDITY, safe_reason_code="manual_required", case_id=None,
-            )
-            state.clearances[(tenant_id, clearance.id)] = clearance
-            state.clearance_by_application.setdefault((tenant_id, screening.application_id), []).append(clearance.id)
-
-            payload = {
-                "clearance_id": clearance.id, "application_id": clearance.application_id,
-                "decision": clearance.decision, "expires_at": wire_time(clearance.valid_until),
-            }
             correlation_id = new_id()
-            sequence = 1 + max(
-                (
-                    event.sequence_no for (tenant, _), event in state.outbox.items()
-                    if tenant == tenant_id and event.aggregate_type == "business_clearance" and event.aggregate_id == clearance.id
-                ),
-                default=0,
-            )
-            event = OutboxEvent(
-                event_id=new_id(), event_type="business_clearance.changed", tenant_id=tenant_id,
-                aggregate_type="business_clearance", aggregate_id=clearance.id, aggregate_version=clearance.version,
-                sequence_no=sequence, correlation_id=correlation_id, causation_id=None,
-                idempotency_key=f"dispatch_timeout:{job_id}:business_clearance.changed:{clearance.id}",
-                classification="customer_confidential", payload=payload, occurred_at=now, emitted_at=now,
-            )
-            state.outbox[(tenant_id, event.event_id)] = event
+            history = state.clearance_by_application.get((tenant_id, screening.application_id), [])
+            # Only a new supervisor decision may change a denied relationship, as
+            # in AmlCftService.receive_aml_screening: the failed check above and
+            # the audit below are kept, without superseding that decision.
+            if not history or state.clearances[(tenant_id, history[-1])].decision != "denied":
+                # A provider timeout must never leave a stale earlier "approved"
+                # clearance looking current: force a fresh pending/manual-required
+                # clearance and publish it, exactly as the synchronous error path
+                # in AmlCftService.receive_aml_screening does.
+                clearance = BusinessClearance(
+                    id=new_id(), tenant_id=tenant_id,
+                    version=1 + len(history),
+                    created_at=now, updated_at=now, application_id=screening.application_id, customer_id=screening.customer_id,
+                    decision="pending", policy_version=screening.policy_version, decided_by=SYSTEM_ACTOR_ID,
+                    decided_at=now, valid_until=now + _PENDING_VALIDITY, safe_reason_code="manual_required", case_id=None,
+                )
+                state.clearances[(tenant_id, clearance.id)] = clearance
+                state.clearance_by_application.setdefault((tenant_id, screening.application_id), []).append(clearance.id)
+
+                payload = {
+                    "clearance_id": clearance.id, "application_id": clearance.application_id,
+                    "decision": clearance.decision, "expires_at": wire_time(clearance.valid_until),
+                }
+                sequence = 1 + max(
+                    (
+                        event.sequence_no for (tenant, _), event in state.outbox.items()
+                        if tenant == tenant_id and event.aggregate_type == "business_clearance" and event.aggregate_id == clearance.id
+                    ),
+                    default=0,
+                )
+                event = OutboxEvent(
+                    event_id=new_id(), event_type="business_clearance.changed", tenant_id=tenant_id,
+                    aggregate_type="business_clearance", aggregate_id=clearance.id, aggregate_version=clearance.version,
+                    sequence_no=sequence, correlation_id=correlation_id, causation_id=None,
+                    idempotency_key=f"dispatch_timeout:{job_id}:business_clearance.changed:{clearance.id}",
+                    classification="customer_confidential", payload=payload, occurred_at=now, emitted_at=now,
+                )
+                state.outbox[(tenant_id, event.event_id)] = event
 
             state.audit_events.append(AuditEvent(
                 id=new_id(), tenant_id=tenant_id, actor_id=SYSTEM_ACTOR_ID, purpose="automated_dispatch",
