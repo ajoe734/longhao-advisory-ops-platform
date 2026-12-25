@@ -15,6 +15,11 @@ M01,get_customer_360,GET,/customers/{customer_id}/360,cms_operator|cms_superviso
 M01,receive_legendflow_registration,POST,/webhooks/legendflow/registrations,legendflow_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M01,get_legendflow_registration,GET,/legendflow/registrations/{registration_id},cms_operator|cms_supervisor|kyc_reviewer|suitability_reviewer|internal_auditor|platform_admin,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M01,request_legendflow_correction,POST,/legendflow/registrations/{registration_id}/correction-requests,cms_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M01,list_legendflow_registrations,GET,/legendflow/registrations,cms_operator|cms_supervisor|kyc_reviewer|suitability_reviewer|internal_auditor|platform_admin,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M01,get_registration_review,GET,/legendflow/registrations/{registration_id}/review,cms_operator|cms_supervisor|kyc_reviewer|suitability_reviewer|internal_auditor|platform_admin,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M01,complete_registration_review,POST,/legendflow/registrations/{registration_id}/reviews,cms_operator|kyc_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M01,request_registration_sync_investigation,POST,/legendflow/registrations/{registration_id}/sync-investigations,cms_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M01,resolve_registration_sync_investigation,POST,/legendflow/sync-investigations/{investigation_id}/resolution,platform_admin,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,create_contract_package,POST,/contract-packages,contract_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,approve_contract_package,POST,/contract-packages/{package_version_id}/approval,compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,get_contract_package,GET,/contract-packages/{package_version_id},contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
