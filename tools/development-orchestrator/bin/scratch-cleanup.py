@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import atomic_write_text, config_path, load_config, utc_now  # noqa: E402
 from control_plane.infra.scratch_cleanup import (  # noqa: E402
     Sweep,
+    partition_status_documents,
     scratch_cleanup_settings,
     write_sweep_log,
 )
@@ -47,27 +48,58 @@ def main() -> int:
     lock = None
     if args.report_dir:
         args.report_dir.mkdir(parents=True, exist_ok=True)
-        lock = (args.report_dir / "sweep.lock").open("w")
+        lock = (args.report_dir / "sweep.lock").open("a+", encoding="utf-8")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0  # The previous sweep is still going.
     os.nice(10)
+    sweep: Sweep | None = None
     try:
         # An unreadable state would hide which runs are alive, so it is fatal.
         state_text = args.state_file.read_text(encoding="utf-8")
         status_text = args.status_file.read_text(encoding="utf-8")
+        open_documents, status_other_documents = partition_status_documents(status_text)
         sweep = Sweep(
             args.settings,
             repo_root=args.repo_root,
             state=json.loads(state_text),
-            documents=(state_text, status_text),
+            documents=(state_text, *status_other_documents),
+            open_documents=open_documents,
             apply=args.apply,
+            log_dir=args.report_dir,
+            report_dir=args.report_dir,
         )
         report = sweep.run()
     except Exception as exc:
-        report = {"finished_at": utc_now(), "applied": args.apply, "removed": 0, "bytes": 0,
-                  "errors": [f"{type(exc).__name__}: {exc}"[:240]]}
+        err_text = f"{type(exc).__name__}: {exc}"[:240]
+        if sweep is not None:
+            if args.report_dir:
+                try:
+                    write_sweep_log(args.report_dir, sweep, float(args.settings["log_retention_days"]))
+                except OSError:
+                    pass
+            report = {
+                "finished_at": utc_now(),
+                "applied": args.apply,
+                "removed": sweep.removed,
+                "archived": sweep.archived,
+                "bytes": sweep.bytes,
+                "kept": sweep.kept,
+                "truncated": sweep.truncated,
+                "error_count": len(sweep.errors) + 1,
+                "errors": [*sweep.errors[:9], err_text],
+            }
+        else:
+            report = {
+                "finished_at": utc_now(),
+                "applied": args.apply,
+                "removed": 0,
+                "archived": 0,
+                "bytes": 0,
+                "error_count": 1,
+                "errors": [err_text],
+            }
         if args.report_dir:
             atomic_write_text(args.report_dir / "last-report.json", json.dumps(report))
         print(json.dumps(report), file=sys.stderr)

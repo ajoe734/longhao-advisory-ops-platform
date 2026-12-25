@@ -30459,7 +30459,7 @@ components:
           $ref: '#/components/schemas/DecisionPortfolioRef'
         instrument:
           $ref: '#/components/schemas/DecisionInstrument'
-        state: &id133
+        state: &id132
           type: string
           enum:
           - received
@@ -30552,7 +30552,7 @@ components:
       properties:
         event_id: *id001
         payload_sha256: *id014
-        reason_code: &id132
+        reason_code:
           type: string
           enum:
           - DECISION_SOURCE_SCOPE
@@ -30565,6 +30565,12 @@ components:
           - DECISION_SOURCE_QUERY_UNKNOWN
           - DECISION_SOURCE_RESPONSE_INVALID
           - DECISION_MEMBER_BINDING_CHANGED
+          - DECISION_RATIONALE_REQUIRED
+          - DECISION_EVIDENCE_INVALID
+          - DECISION_TIME_ORDER
+          - DECISION_DIRECTION_MISMATCH
+          - DECISION_HOLDINGS_INVALID
+          - DECISION_SCHEMA_INVALID
         received_at: *id013
         resolved_at:
           anyOf:
@@ -30585,6 +30591,25 @@ components:
           items: *id131
           minItems: 0
           maxItems: 4
+        correction_fields:
+          type: array
+          items:
+            type: string
+            enum:
+            - schema_version
+            - portfolio
+            - instrument
+            - decision_type
+            - rationale
+            - data_at
+            - decided_at
+            - executed_at
+            - research_at
+            - before
+            - after
+            - evidence
+          minItems: 0
+          maxItems: 12
       required:
       - event_id
       - payload_sha256
@@ -30596,11 +30621,25 @@ components:
       - portfolio_kind
       - event_version
       - system_classes
+      - correction_fields
+      description: 建案前被拒的收件，每個內容摘要一筆。correction_fields 為來源須更正或補上的事件欄位，由來源身分或歸屬造成者為空。同一事件成功建案時全部解除，原因與收件時間保留。
     DecisionSourceBlock:
       type: object
       additionalProperties: false
       properties:
-        reason_code: *id132
+        reason_code: &id133
+          type: string
+          enum:
+          - DECISION_SOURCE_SCOPE
+          - DECISION_MEMBER_BINDING_MISSING
+          - DECISION_MEMBER_BINDING_MISMATCH
+          - DECISION_MEMBER_BINDING_INACTIVE
+          - DECISION_MEMBER_BINDING_EXPIRED
+          - DECISION_SOURCE_WITHDRAWN
+          - DECISION_SOURCE_EXPIRED
+          - DECISION_SOURCE_QUERY_UNKNOWN
+          - DECISION_SOURCE_RESPONSE_INVALID
+          - DECISION_MEMBER_BINDING_CHANGED
         event_version:
           anyOf:
           - *id015
@@ -30687,7 +30726,7 @@ components:
             $ref: '#/components/schemas/DecisionActionCode'
           minItems: 0
           maxItems: 13
-        state: *id133
+        state: *id132
         event:
           $ref: '#/components/schemas/DecisionEventInput'
         received_at: *id013
@@ -30831,7 +30870,7 @@ components:
               - unknown
             reason_code:
               anyOf:
-              - *id132
+              - *id133
               - type: 'null'
             source_time:
               anyOf:

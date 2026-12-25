@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { DecisionProblem } from "./api";
 import type {
-  AddedClass, AnomalyClass, CaseState, DecisionCase, Direction, EvidenceField, InboxAction, NextStep, Portfolio, SourceStatus,
+  AddedClass, AnomalyClass, CaseState, CorrectionField, DecisionCase, Direction, EvidenceField, InboxAction, NextStep, Portfolio, SourceStatus,
 } from "./api";
 
 // The legacy M05 detail route reserves this subpath for the Inbox. Candidate IDs are UUIDs.
@@ -31,6 +31,9 @@ export const evidenceFieldLabels: Record<EvidenceField, string> = {
   data_at: "資料時點", decided_at: "決策時點", executed_at: "模型執行時點", research_at: "來源研究時點",
   before: "變動前持倉", after: "變動後持倉", portfolio: "來源身分",
 };
+export const correctionFieldLabels: Record<CorrectionField, string> = {
+  ...evidenceFieldLabels, schema_version: "格式版本", instrument: "標的", decision_type: "決策方向",
+};
 export const sourceReasonLabels: Record<string, string> = {
   DECISION_SOURCE_SCOPE: "來源尚未上架或投資公司不符",
   DECISION_MEMBER_BINDING_MISSING: "查無權威會員投組",
@@ -42,6 +45,12 @@ export const sourceReasonLabels: Record<string, string> = {
   DECISION_SOURCE_WITHDRAWN: "決策來源已撤銷",
   DECISION_SOURCE_QUERY_UNKNOWN: "來源查詢未完成，結果未知",
   DECISION_SOURCE_RESPONSE_INVALID: "來源回執無法核對，結果未知",
+  DECISION_RATIONALE_REQUIRED: "缺少決策理由",
+  DECISION_EVIDENCE_INVALID: "來源附件缺漏、重複或無法核對",
+  DECISION_TIME_ORDER: "資料、決策、成交或研究時點順序矛盾",
+  DECISION_DIRECTION_MISMATCH: "決策方向與持倉變化矛盾",
+  DECISION_HOLDINGS_INVALID: "持倉標的重複或權重超出範圍",
+  DECISION_SCHEMA_INVALID: "缺少必填內容",
 };
 /** The source did not answer. This is never the same as "does not exist". */
 export const isUnanswered = (code: string | undefined) =>

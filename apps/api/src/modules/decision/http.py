@@ -1,14 +1,15 @@
 """FastAPI boundary for the synthetic Decision Inbox."""
 from __future__ import annotations
 
+from itertools import chain
 import json
 import re
-from typing import Any
+from typing import Any, Callable, Iterable
 from uuid import UUID
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 import yaml
 
 from longhao_platform.app import PlatformRuntime
@@ -18,7 +19,11 @@ from modules.pantheon_intake.adapter import resolve_pantheon_adapter_context
 from modules.pantheon_intake.domain import DomainError
 from modules.pantheon_intake.ports import WebhookSignaturePort
 
+from .intake import DecisionIntake
 from .service import DecisionInbox
+
+# More than every value an event of the largest allowed size can lack.
+_ABSENT_VALUE_LIMIT = 2_000
 
 
 def _key(request: Request) -> str:
@@ -53,6 +58,31 @@ def _versioned(body: dict[str, Any], replayed: bool | None = None) -> JSONRespon
     return JSONResponse(body, headers=headers)
 
 
+def _absent_fields(event: Any, problems: Iterable[ValidationError]) -> list[str]:
+    """The fields to send again, or none when more than absence is wrong or the event cannot be identified."""
+    fields: set[str] = set()
+    for count, problem in enumerate(problems):
+        path = list(problem.absolute_path)
+        if count >= _ABSENT_VALUE_LIMIT or not isinstance(event, dict):
+            return []
+        if problem.validator == "required":
+            fields.update(path[:1] or (name for name in problem.validator_value if name not in event))
+        elif path and isinstance(path[-1], str) and problem.instance in (None, "", []):
+            fields.add(path[0])
+        else:
+            return []
+    # Whatever is present is valid now. Only presence, spelling and the digest are left to check.
+    portfolio = event.get("portfolio")
+    if not (event.get("event_id") and event.get("event_version") and portfolio and portfolio.get("kind")
+            and event.get("payload_sha256") and str(UUID(event["event_id"])) == event["event_id"]):
+        return []
+    try:
+        DecisionIntake.verify_payload_hash(event)
+    except (PlatformError, UnicodeEncodeError):
+        return []
+    return sorted(fields)
+
+
 def create_router(
     runtime: PlatformRuntime, inbox: DecisionInbox, verifier: WebhookSignaturePort, tenant_id: str,
 ) -> APIRouter:
@@ -72,17 +102,23 @@ def create_router(
             PlatformRequest(request.method, request.url.path, dict(request.headers)),
         )
 
-    def payload(raw: bytes, schema: str) -> dict[str, Any]:
+    def payload(
+        raw: bytes, schema: str, keep: Callable[[Any, Iterable[ValidationError], PlatformError], None] | None = None,
+    ) -> dict[str, Any]:
         if len(raw) > 250_000:
             raise PlatformError(422, "DECISION_PAYLOAD_TOO_LARGE", "事件或操作超出允許容量。")
         try:
             body = json.loads(raw)
         except (ValueError, RecursionError) as exc:
             raise PlatformError(400, "DECISION_JSON_INVALID", "請提供有效 JSON。") from exc
-        problem = next(validators[schema].iter_errors(body), None)
+        problems = validators[schema].iter_errors(body)
+        problem = next(problems, None)
         if problem is not None:
             field = ".".join(str(part) for part in problem.absolute_path)
-            raise PlatformError(422, "DECISION_SCHEMA_INVALID", f"請核對必填欄位與格式。{field}")
+            refusal = PlatformError(422, "DECISION_SCHEMA_INVALID", f"請核對必填欄位與格式。{field}")
+            if keep is not None:
+                keep(body, chain([problem], problems), refusal)
+            raise refusal
         return body
 
     @router.post("/decision-events", operation_id="ingest_decision_event")
@@ -97,7 +133,14 @@ def create_router(
             )
         except DomainError as exc:
             raise PlatformError(401, "INTEGRATION_SIGNATURE_INVALID", "未接受 webhook 簽章。") from exc
-        event = payload(raw, "DecisionEventInput")
+
+        def keep(event: Any, problems: Iterable[ValidationError], refusal: PlatformError) -> None:
+            if fields := _absent_fields(event, problems):
+                inbox.keep_incomplete(
+                    context.tenant_id, context.actor_id, event, fields, refusal, request.state.correlation_id,
+                )
+
+        event = payload(raw, "DecisionEventInput", keep)
         if _uuid(event["event_id"]) != event["event_id"]:
             raise PlatformError(422, "DECISION_IDENTIFIER_INVALID", "事件 UUID 須使用標準小寫格式。")
         value, duplicate = inbox.ingest(context.tenant_id, context.actor_id, event, _key(request), request.state.correlation_id)

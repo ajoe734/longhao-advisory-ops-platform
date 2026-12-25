@@ -49,12 +49,37 @@ class ResourceAdmissionTests(unittest.TestCase):
         self.assertFalse(decide(_config(), state, {"resource_profile": "heavy"}).allowed)
 
     def test_blocks_dispatch_on_worker_pressure(self) -> None:
-        state = {"workers": {}, "resource_guard": {"worker_memory_current_bytes": 90, "memory_pressure_some_avg10": 75}}
+        state = {"workers": {}, "resource_guard": {"worker_memory_working_set_bytes": 90, "memory_pressure_some_avg10": 75}}
         self.assertEqual(decide(_config(), state).reason, "worker memory pressure admission threshold reached")
 
     def test_ignores_non_worker_service_memory(self) -> None:
-        state = {"workers": {}, "resource_guard": {"memory_current_bytes": 500, "worker_memory_current_bytes": 20}}
+        state = {"workers": {}, "resource_guard": {"memory_current_bytes": 500, "worker_memory_working_set_bytes": 20}}
         self.assertTrue(decide(_config(), state).allowed)
+
+    def test_blocks_dispatch_when_worker_working_set_reaches_threshold(self) -> None:
+        state = {"workers": {}, "resource_guard": {"worker_memory_working_set_bytes": 100}}
+        decision = decide(_config(), state)
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reason, "worker memory admission threshold reached")
+
+    def test_allows_dispatch_when_worker_working_set_below_threshold(self) -> None:
+        state = {"workers": {}, "resource_guard": {"worker_memory_working_set_bytes": 99}}
+        decision = decide(_config(), state)
+        self.assertTrue(decision.allowed)
+        self.assertEqual(decision.reason, "admitted")
+
+    def test_does_not_block_from_unrelated_memory_keys_when_working_set_missing(self) -> None:
+        state = {
+            "workers": {},
+            "resource_guard": {
+                "memory_current_bytes": 500,
+                "control_memory_current_bytes": 400,
+                "legacy_unrelated_bytes": 999,
+            },
+        }
+        decision = decide(_config(), state)
+        self.assertTrue(decision.allowed)
+        self.assertEqual(decision.reason, "admitted")
 
     def test_waiting_session_consumes_lane_capacity(self) -> None:
         config = _config()
