@@ -629,14 +629,24 @@ class SubscriptionHarness:
         self.call("cms-operator", "POST", f"/legendflow/registrations/{registration_id}/reviews", {"conclusion": "accepted"},
                   etag=f'"{version}"', expect=(201,))
 
-    def reassess(self, customer_id: str, application_id: str, kyc_submission_id: str, **options: Any) -> HttpResult:
+    def reassess(
+        self,
+        customer_id: str,
+        application_id: str,
+        kyc_submission_id: str,
+        *,
+        service_codes: tuple[str, ...] = (MODEL_SERVICE_CODE,),
+        decision: str = "suitable",
+        risk: str = "medium",
+        **options: Any,
+    ) -> HttpResult:
         """The reviewer assesses the version the application shows now, and matching reads that assessment."""
         current = self.call("cms-operator", "GET", f"/applications/{application_id}")
         assessed = self.call("suitability-reviewer", "POST", f"/applications/{application_id}/suitability-assessments", {
             "kyc_submission_id": kyc_submission_id, "questionnaire_version": "m03-suitability-questionnaire-v1",
-            "rule_version": "m03-suitability-rule-v1", "service_codes": [MODEL_SERVICE_CODE], "decision": "suitable",
+            "rule_version": "m03-suitability-rule-v1", "service_codes": list(service_codes), "decision": decision,
             "answers": [
-                {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["medium"]},
+                {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": [risk]},
                 {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "5"},
             ],
             "conditions": [], "reason_code": "reassessed", "next_review_due_at": _iso(self.now + timedelta(days=180)),
@@ -1358,6 +1368,48 @@ def test_uc04_b_n01_a_suitability_return_is_reassessed_and_accepted_on_the_same_
     assert accepted.body["contract_id"]
 
 
+# leveraged_fx is one of the services the M03 rule denies to a low risk tolerance.
+TWO_SERVICES = (STD_SERVICE_CODE, "leveraged_fx")
+needs_match = pytest.mark.xfail(strict=True, raises=SpecGap, reason="UX5-MATCH PR 588：關卡只看最近一次評估，未逐服務計算")
+
+
+@pytest.mark.parametrize("assessed, later, acceptable", [
+    pytest.param(TWO_SERVICES, [], True, id="both_suitable"),
+    pytest.param(TWO_SERVICES, [(TWO_SERVICES, "not_suitable")], False, id="one_denied"),
+    pytest.param(TWO_SERVICES, [(TWO_SERVICES, "not_suitable"), (TWO_SERVICES[:1], "suitable")], False,
+                 id="one_denied_then_the_other_reassessed", marks=needs_match),
+    pytest.param(TWO_SERVICES[:1], [], False, id="second_never_assessed", marks=needs_match),
+    pytest.param(TWO_SERVICES[1:], [], False, id="first_never_assessed", marks=needs_match),
+    pytest.param(TWO_SERVICES[:1], [(TWO_SERVICES[1:], "suitable")], True, id="assessed_one_after_the_other"),
+])
+def test_uc04_b_the_decision_sheet_agrees_with_acceptance_for_two_services(harness, assessed, later, acceptable):
+    """S04.2 enables acceptance from the sheet, so the sheet must never show a pass that the command refuses."""
+    h = harness
+    package_id, package_sha256 = h._create_approved_package("ADVISORY-DUAL", "2026.11", list(TWO_SERVICES))
+    customer = h.create_customer("member-a", "合成會員甲", "+886900000401")
+    app_id = h.call("cms-operator", "POST", "/applications", {
+        "customer_id": customer, "package_version_id": package_id, "intent": "new",
+        "service_selections": [{"service_code": code, "offer_version": "offer-2026.11", "quantity": 1, "billing_interval": "year",
+                                "quoted_price": {"amount": "36000.00", "currency": "TWD"}, "tax_mapping_version": TAX_MAPPING_VERSION}
+                               for code in TWO_SERVICES],
+    }).body["id"]
+    signature = h.sign_application("member-a", customer, app_id, package_id, package_sha256)
+    kyc_id = h.complete_reviews("member-a", customer, app_id, signature, service_codes=list(assessed))["kyc_submission_id"]
+    for services, decision in later:
+        h.reassess(customer, app_id, kyc_id, service_codes=services, decision=decision,
+                   risk="low" if decision == "not_suitable" else "medium")
+
+    sheet = h.call("company-acceptor", "GET", f"/applications/{app_id}/company-acceptance").body
+    shown = sheet["suitability_status"] in {"suitable", "conditional"}
+    reply = h.accept_app(app_id, package_id, signature, sheet, expect=(200, 422))
+    assert shown == (reply.status == 200), (sheet["suitability_status"], reply.body)
+    contracts = [row for row in h.m02_state().contracts.values() if row.application_id == app_id]
+    assert len(contracts) == (reply.status == 200)
+    _require_spec(shown == acceptable, sheet["suitability_status"])
+    if not acceptable:
+        assert reply.body["code"] == "gate_not_satisfied"
+
+
 # One website questionnaire. M01 publishes its questions as the items a return can name.
 ANSWERS = {"risk_tolerance": "中", "investment_horizon": "三年"}
 
@@ -1729,6 +1781,18 @@ def test_uc04_b_e01_revised_terms_are_assessed_signed_and_accepted_as_one_contra
     assert (done["entitlement"]["state"], done["legendflow"]["state"], done["waiting_on"]) == ("active", "acknowledged", None)
     assert done["legendflow"]["receipt"]["portfolio_refs"] == ["model-b", "model-c"]
     assert case.others() == kept and not harness.world.failures
+
+
+def test_uc04_b_e01_assessing_another_service_does_not_bring_back_the_earlier_assessment(harness):
+    """After a revision the service on sale has no assessment, whatever else is assessed on the same application."""
+    case = RevisionCase(harness)
+    case.revise(case.choose("model-b"))
+    case.sign()
+    harness.reassess(case.customer, case.id, case.gates["kyc_submission_id"], service_codes=(STD_SERVICE_CODE,))
+    sheet = case.sheet().body
+    assert (sheet["suitability_status"], sheet["suitability_assessment_id"]) == ("pending", None)
+    assert case.progress()["waiting_on"] == "suitability"
+    assert case.accept(422).body["code"] == "gate_not_satisfied" and case.contracts() == []
 
 
 @pytest.mark.parametrize("reviewed", [False, True])

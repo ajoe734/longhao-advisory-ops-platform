@@ -269,7 +269,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 | G4 | 以 `contract_terms` 退回後重簽：`409 application_not_signable` | `202`。原案可改選、重評、重簽並承接 |
 | G11 | 以 `customer_data` 退回、取消、另開申辦後承接：`200`，成立契約 | `422 gate_not_satisfied`，直到客戶送出資料並經人員核對 |
 
-兩項的 `xfail` 標記已移除，斷言沒有放寬，G11 另加上核對後承接成立。本套件已沒有 `xfail`。
+兩項的 `xfail` 標記已移除，斷言沒有放寬，G11 另加上核對後承接成立。`54554eb6` 時本套件已沒有 `xfail`；之後新增的三例屬 `UX5-MATCH`，見 8.4.4。
 
 #### 更正要求（G11）
 
@@ -372,6 +372,22 @@ M01 讀取入口只給契約服務身分。公司承接人經 S04.2 取得項目
 | S04.2 選擇、切換原因、伺服器拒絕、清單未知／缺漏／空白 | D，6 案 |
 
 
+#### 8.4.4 兩項服務的適合度與承接結果
+
+S04.1、S04.2 與承接命令讀同一個 M02 適合度關卡。S04.2 不會顯示通過、送出後才被拒絕。每例都比對畫面狀態、承接回應與契約數。
+
+| 評估情形（申辦含 `RESEARCH_ACCESS`、`leveraged_fx` 兩項） | S04.2 與承接一致 | 該不該承接 |
+| --- | --- | --- |
+| 兩項都適合 | 一致，承接 | 符合 |
+| 合評否決其中一項 | 一致，拒絕 | 符合 |
+| 先後分別評估，都適合 | 一致，承接 | 符合 |
+| 否決一項後，只重評另一項為適合 | 一致，**但會承接** | **不符合**，strict xfail |
+| 只評估第一項，或只評估第二項 | 一致，**但會承接** | **不符合**，strict xfail 兩例 |
+
+- **不符合的三例**屬 `UX5-MATCH` 退回項 R2 與「從未評估仍可承接」，由 PR #588（`868db241`）修正，本卡不重複修改。修正前，兩項服務的申辦只要最近一次評估適合就能承接。本卡販售的方案都只含一項服務，不受影響。
+- **與 PR #588 合併時須處理**：兩邊都改 `synthetic_projections.py` 的 `project_suitability_gate`，會有衝突。單獨採用 #588 的版本時，原案改版後的舊評估會重新生效：改選新方案後，只要有人評估任一其他服務，S04.2 就顯示前版的「適合」。解法是逐服務計算時略過改版前的評估（M01 `_assessed_before_revision`）。以暫時探針載入 #588 的兩個函式實測：上表六例都符合，但改版案例失敗；加上述處理後，六例、改版與遲到評估案例共 12 項全部通過。探針未提交。後合併的一方應移除三個 `needs_match` 標記，並確認 `b_e01_assessing_another_service_*` 仍通過。
+- **測試**：P `b_the_decision_sheet_agrees_with_acceptance_for_two_services`、`b_e01_assessing_another_service_does_not_bring_back_the_earlier_assessment`；D `a case whose suitability is *`。暫時讓 S04.2 忽略適合度時，D 的兩案都失敗。
+
 ### 8.5 契約變更
 
 | 項目 | 內容 | 相容性 |
@@ -427,6 +443,7 @@ M01 讀取入口只給契約服務身分。公司承接人經 S04.2 取得項目
 | [51747986570](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51747986570)（attempt 1）／`2dc88d3be7e7212da9de34f2ea5420adb55f23c2` | 六個 job 全部通過，含 `origin/dev@4a331bb4`。`ux5-uat` pytest 1182 passed；DOM 3465 passed、0 failed、0 skipped；`qa` 332 passed；PG16 共 1487 項、0 skipped。模組套件無失敗：`ux5_subscription` 35 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed；`customer_identity_application` 219 passed、22 xfailed |
 | [51769670150](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51769670150)（attempt 1）／`3d91f89f608aa4ae29fe0ca84f0a39b584dd0ed5` | 六個 job 全部通過，含 `origin/dev@0f73cebd` 與 8.4.2 的修正。`ux5-uat` pytest 1182 passed；DOM 3480 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900；`qa` 341 passed；PG16 共 1492 項、0 skipped。模組套件無失敗：`ux5_subscription` 37 passed、2 xfailed（G4、G11）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed；`kyc_suitability` 34 passed；`customer_identity_application` 219 passed、22 xfailed |
 | [51785787986](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51785787986)／`15bb8c3e363f7260f0a37e538518873ea9471c20` | 六個 job 全部通過，含 `origin/dev@a52606bf`。**案例數與略過數未讀取**：查詢時 GitHub REST 額度受限，log 無法下載。此版與 `3d91f89f` 之間本卡只改儲存提案、診斷測試與文件，其餘來自合併 `dev`；診斷測試不在此 run 內 |
+| [51829074479](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51829074479)／`54554eb6bbdf5468023551b8abed0ccf625c4bac` | 六個 job 全部通過，涵蓋 G4、G11 的修正，含 PR #558。**案例數與略過數未讀取** |
 
 `c34a937c` 的 3 項模組失敗，都已在 `22dd6d17` 消除：
 
@@ -482,7 +499,20 @@ M01 套件的兩項失敗：
 - `c_e02_a_company_return_holds_*`：可重現，由本分支的契約造成，見 8.7。
 - `c_e02_a_supplement_waits_until_the_original_request_is_confirmed`：單獨重跑通過。它的重試間隔以真實時鐘計，自 2 秒起；當時主機負載約 12。推定為時間敏感，沒有進一步證實。M01 檔案與 `origin/dev` 相同。
 
+**G4、G11 修正後，本機全套回歸**：`54554eb6bbdf5468023551b8abed0ccf625c4bac`，以 `PYTHONPATH=.:apps/api/src` 分目錄執行，退出碼都是 0。
+
+| 命令 | 結果 |
+| --- | --- |
+| `pytest tests/modules/ux5_subscription` | 59 passed，沒有 xfail |
+| `pytest tests/modules/customer_identity_application` | 291 passed（8.4.3 所列的兩項失敗都已消除） |
+| `pytest tests/modules/contracts_entitlements` | 42 passed |
+| `pytest tests/modules/kyc_suitability` | 34 passed |
+| `pytest tests/modules/refund` | 19 passed、21 xfailed（屬 `UX5-REFUND`） |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py qa/test_ux_v4_profile.py qa/test_synthetic_world.py qa/test_event_ordering.py` | 123 passed |
+
 ### 8.7 尚未完成
+
+- 兩項服務只有部分適合時仍可承接，屬 `UX5-MATCH`，由 PR #588 修正；兩邊合併時的處理見 8.4.4。
 
 - `customer.company_return.item_codes` 的資料庫限制，見 8.4「尚未涵蓋」。檔案為 `database/proposals/ux-v5/profile/registration-review.sql`，不在本卡範圍。
 - DEV-3 診斷 `ux5-acceptance-command-reentry.test.mjs` 有 21 案失敗，修改前後相同。它仍用 S04.2 改版前的按鈕文字，CI 不執行；防重行為由 D 與 `ux5-acceptance-host-patch.test.mjs` 驗證。

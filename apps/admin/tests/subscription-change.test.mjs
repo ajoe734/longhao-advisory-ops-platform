@@ -471,6 +471,25 @@ test("a signature returned for new terms cannot carry an acceptance, but the cas
   await until(() => !submitButton(free).disabled, "acceptance");
 });
 
+for (const [state, shown] of [["not_suitable", "不適合"], ["pending", "待處理"]])
+  test("a case whose suitability is " + state + " cannot be accepted, but can still be returned or refused", async t => {
+    // The assessment is named either way: it can be one that covers only part of what this case sells.
+    const ui = await open(t, { routes: { ["GET " + appUrl + "/company-acceptance"]: () =>
+      Response.json({ ...review, suitability_status: state }, { headers: { ETag: '"7"' } }) } });
+    const cells = [...ui.document.querySelectorAll("dialog tbody tr")].find(row => row.querySelector("th").textContent === "適合度").querySelectorAll("td");
+    assert.deepEqual([...cells].map(cell => cell.textContent), [shown, review.suitability_assessment_id]);
+    assert.match(ui.text(), /待決原因適合度尚未通過/);
+    ui.type("理由代碼", "CASE_CHECK");
+    ui.pick("確認承接");
+    await ui.waitFor("尚有必要審查未通過，無法承接；仍可退回補正或不承接");
+    ui.pick("已確認合資格人員與容量");
+    await delay(20);
+    assert.ok(submitButton(ui).disabled);
+    ui.pick("不承接");
+    await until(() => !submitButton(ui).disabled, "refusal stays possible");
+    assert.equal(ui.posts.length, 0);
+  });
+
 for (const [name, reply, message] of [
   ["a changed case", () => problem(412, "stale_version"), /申辦內容已改變（原版本 7）/],
   ["a lost response", () => { throw new TypeError("synthetic disconnect"); }, /決策結果未知，勿重送。原版本 7/],
