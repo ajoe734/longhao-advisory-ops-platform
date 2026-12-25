@@ -98,7 +98,8 @@ async function mount(t, respond, { as = "reviewer", hash = "/suitability/assessm
   await until(panel);
   fill(panel().querySelector("input"), customer);
   button(panel(), "查詢").click();
-  await until(() => button(panel(), "重新整理"));
+  // A refused record may already have replaced the result.
+  await until(() => button(panel(), "重新整理") || panel().querySelector('[data-state="denied"]'));
   ui.open = async () => {
     button(panel(), /^檢視(需釐清事項|評估依據)$/).click();
     await until(() => dialog() && !dialog().querySelector('[data-state="loading"]'));
@@ -291,12 +292,24 @@ test("an unavailable record hides nothing else, and stale data closes the form",
   assert.equal(drawer.querySelector("form"), null);
 });
 
-test("403 on the record removes the whole result", async t => {
-  const ui = await mount(t, ({ url }) => url.includes("/clarification") ? new Response(null, { status: 403 }) : Response.json(noMatch));
+test("403 on the record removes the whole result, on the page and in the drawer", async t => {
+  const gone = async ui => {
+    await until(() => ui.panel().querySelector('[data-state="denied"]'));
+    assert.equal(ui.dialog(), null);
+    assert.doesNotMatch(ui.document.body.textContent, /profile-6|合成模型甲/);
+  };
+  await gone(await mount(t, ({ url }) => url.includes("/clarification")
+    ? new Response(null, { status: 403 }) : Response.json(noMatch)));
+  let refused = false;
+  const ui = await mount(t, ({ url }) => !url.includes("/clarification") ? Response.json(noMatch)
+    : refused ? new Response(null, { status: 403 }) : Response.json(record));
+  await ui.open();
+  assert.match(ui.document.body.textContent, /profile-6/);
+  button(ui.dialog(), "關閉").click();
+  await until(() => !ui.dialog());
+  refused = true;
   button(ui.panel(), "檢視評估依據").click();
-  await until(() => ui.panel().querySelector('[data-state="denied"]'));
-  assert.equal(ui.dialog(), null);
-  assert.doesNotMatch(ui.document.body.textContent, /profile-6|合成模型甲/);
+  await gone(ui);
 });
 
 test("available services are filtered on request, and the member still decides", async t => {
