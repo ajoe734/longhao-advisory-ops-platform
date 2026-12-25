@@ -1037,13 +1037,36 @@ class ServiceWorld:
                 "channel": "web", "direction": "internal", "occurred_at": iso(datetime.now(UTC)),
                 "content_asset_id": seed.asset("Synthetic service note").asset_id, "summary": "核對合成契約期間",
             }, etag=opened.etag)
-            self.cases = [qa.detail(seed, key).body for key in (case_id, answered["case_id"])]
-            self.source = dict(customer=customer["customer_id"], contract=customer["contract_id"],
+            queue = seed.call(qa.AGENT, "GET", "/service-cases?limit=25&queue=support").body["items"]
+            self.cases = [next(row for row in queue if row["id"] == key) for key in (case_id, answered["case_id"])]
+            self.owners = {key: world.modules[key].repository for key in ("M02", "M14")}
+            self.source = dict(customer=customer["customer_id"], contract=customer["contract_id"], payment=customer["payment_id"],
                                note=note.body["id"], draft=answered["draft_id"], response=answered["response_id"])
             self.actors = {qa.auth(key)["Authorization"]: (key, seed.actor(key)) for key in (qa.AGENT, "sales")}
+        self.source["originals"] = self.originals()
         self.fixture = self.facts(self.repository.snapshot())
         self.before = None
         self.http = []
+
+    def originals(self):
+        """The records each owner stored for the two cases. No part is read from a case response."""
+        def pick(row, *names):
+            return {name: value.isoformat() if hasattr(value := getattr(row, name), "isoformat") else value for name in names}
+
+        case_ids = {row["id"] for row in self.cases}
+        state = self.repository.snapshot()
+        return dict(
+            cases=[pick(row, "id", "case_number", "customer_id", "contract_id", "payment_id", "publication_id", "delivery_id",
+                        "activity_id", "joined_to_case_id", "original_content_asset_id", "category", "status", "subject",
+                        "description", "intake_channel", "created_at") | dict(research=row.research_request is not None)
+                   for row in state.cases.values()],
+            events=[pick(row, "case_id", "action", "occurred_at", "actor_id", "reason_code", "target_queue", "restricted",
+                         "note", "next_step", "next_step_due_at")
+                    for row in state.sla_events.values() if row.case_id in case_ids],
+            contracts=[pick(row, "id", "customer_id", "status", "terminated_at")
+                       for row in self.owners["M02"].read(lambda owner: list(owner.contracts.values()))],
+            refunds=[pick(row, "id", "case_id", "customer_id", "contract_id", "original_payment_id", "status")
+                     for row in self.owners["M14"].read(lambda owner: list(owner.refunds.values()))])
 
     async def __call__(self, scope, receive, send):
         from starlette.datastructures import Headers
@@ -1075,7 +1098,8 @@ class ServiceWorld:
         if self.before is None:
             return dict(binding=binding, fixture=self.fixture, http=[])
         offset = len(self.before.audit_events)
-        unchanged = replace(after, audit_events=after.audit_events[:offset]) == self.before
+        unchanged = (replace(after, audit_events=after.audit_events[:offset]) == self.before
+                     and self.originals() == self.source["originals"])
         return dict(binding=binding, cases=self.cases, source=self.source, http=self.http, fixture=self.fixture,
                     before=self.facts(self.before), after=self.facts(after), unchanged=unchanged,
                     audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,

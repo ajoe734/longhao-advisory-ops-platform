@@ -20,7 +20,7 @@
 | B-3 查看引用報告 | 需修改（G5、G6） | 顯示有效、撤回、更正、過期，並保留客戶當時版本 | C `correction_keeps…`、`withdrawn_research…` |
 | B-4 準備適當回覆 | 需修改（G7、G17） | 指派顧問可引用正式研究撰寫；新建議送研究，發布前擋結案 | C `adviser_answers…`、`new_advice…`；U |
 | B-5 交付後確認結果與成本 | 已符合 | 沿用 | B `b_n01` |
-| C-1 辨識問題與原始物件 | 需修改（G19） | 連原交付、付款、契約，可補連原付款 | C `case_follows…` |
+| C-1 辨識問題與原始物件 | 需修改（G19） | 連原交付、付款、契約，可補連原契約與原付款 | C `case_follows…`、`refund_blocks_only…`；U |
 | C-2 查可見的實際狀態 | 需修改（G9、G14） | 同頁顯示契約、款項、退款、交付；讀不到與沒有分開 | C `contract_end…`；U |
 | C-3 轉交權責子任務 | 需修改（G4） | 保存並顯示交接與改派理由，客服保留主責 | C `reasons_for…` |
 | C-4 處理原筆結果 | 需修改（G12） | 付款查詢只等原付款，不再誤等退款 | C `payment_inquiry…`、`customer_refund…` |
