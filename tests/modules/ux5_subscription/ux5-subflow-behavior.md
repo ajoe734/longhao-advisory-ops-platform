@@ -393,6 +393,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 | [51700107168](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700107168)／`c34a937ce2b7021748e1cbd3d150af63263a6f12` | `ux5-uat`、PG16 與瀏覽器收證 job 通過。DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900 與 1280×800。`qa` 通過。模組套件 3 failed，見下 |
 | [51719362607](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51719362607)／`22dd6d1775d7247804d327b426f38e47473f7745` | 六個 job 全部通過，含 `origin/dev@d273b389`。`ux5-uat` pytest 1182 passed；DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900；`qa` 306 passed；PG16 共 1486 項、0 skipped。模組套件無失敗：`ux5_subscription` 32 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed（屬 `UX5-REFUND`）；`customer_identity_application` 219 passed、22 xfailed（屬 `UX5-PROFILE`） |
 | [51747986570](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51747986570)（attempt 1）／`2dc88d3be7e7212da9de34f2ea5420adb55f23c2` | 六個 job 全部通過，含 `origin/dev@4a331bb4`。`ux5-uat` pytest 1182 passed；DOM 3465 passed、0 failed、0 skipped；`qa` 332 passed；PG16 共 1487 項、0 skipped。模組套件無失敗：`ux5_subscription` 35 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed；`customer_identity_application` 219 passed、22 xfailed |
+| [51769670150](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51769670150)（attempt 1）／`3d91f89f608aa4ae29fe0ca84f0a39b584dd0ed5` | 六個 job 全部通過，含 `origin/dev@0f73cebd` 與 8.4.2 的修正。`ux5-uat` pytest 1182 passed；DOM 3480 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900；`qa` 341 passed；PG16 共 1492 項、0 skipped。模組套件無失敗：`ux5_subscription` 37 passed、2 xfailed（G4、G11）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed；`kyc_suitability` 34 passed；`customer_identity_application` 219 passed、22 xfailed |
 
 `c34a937c` 的 3 項模組失敗，都已在 `22dd6d17` 消除：
 
@@ -418,7 +419,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 
 合併時 `api/openapi.yaml`、`api/schema-index.json` 由產生器重建，`openapi.yaml` 與兩側逐項比對 690 個操作與元件，沒有遺失。`qa/test-catalog.json` 的模組案例數改為合併後實際的 214。
 
-**8.4.2 修正後，本機**：產品與測試為 `ef542f45`，其後只改本文件。以 `PYTHONPATH=.:apps/api/src` 執行，**尚未跑託管 CI**，51747986570 不涵蓋這項修正。
+**8.4.2 修正後，本機**：產品與測試為 `ef542f45`，其後只改本文件。以 `PYTHONPATH=.:apps/api/src` 執行，這項修正的託管結果見上表 51769670150。
 
 | 命令 | 退出碼 | 結果 |
 | --- | ---: | --- |
@@ -435,9 +436,22 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 
 - G4，等待 PR #558 合併與寫入範圍。以 `strict xfail` 鎖定。
 - G11，M02 呼叫 M01 更正要求入口的接線，等待 PR #558 合併（8.4）。以 `strict xfail` 鎖定。
-- 8.4.2 的修正尚未執行託管 CI，只有 8.6 所列的本機檢查。
-- PR #558 合併後須再次同步 `origin/dev`。目前已含 `0f73cebd`。
+- PR #558 合併後須再次同步 `origin/dev`。目前已含 `0f73cebd`，尚缺 `5c92bb0d`（#580）。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
-- 申辦綁定與開通同步仍在記憶體。DEV-5 提案尚無 `backfilled_at`、`next_check_at`、`escalation_required_at`、`retried_at` 欄位。
+- 申辦綁定與開通同步仍在記憶體。DEV-5 的 SQL 提案落後現行服務，見 8.7.1。
 - 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
 - `operational_acceptance_sha`、`ux_v5_acceptance_report` 兩項正式驗收證據為缺件。
+
+#### 8.7.1 DEV-5 儲存提案與現行服務的差異（未修改）
+
+以下依 `3d91f89f` 的 `subscriptions/service.py` 與 `subscription-persistence.sql` 靜態核對，沒有執行。接上資料庫前必須補齊，否則重啟後會遺失恢復紀錄。
+
+| 現行服務 | 提案現況 | 須補的內容 |
+| --- | --- | --- |
+| `next_check_at`、`escalation_required_at` | 沒有欄位 | 兩個時間欄。升級時間寫入後不可清除或改寫 |
+| `backfilled_at` | 沒有欄位，無法分辨回執是送出當下取得還是事後查回 | 一個時間欄，只能隨回執一起寫入 |
+| 先查到回執而從未送出：第一次就補登，沒有 `submitted_at` | 回執相符時可以保存（`submission_count = 0`）。回執內容不符時服務停在 `unknown` 且沒有送出時間，現有 `CHECK` 會拒絕 | 允許這種未送出的 `unknown`，並保留待查 |
+| `retry_activation`：來源提出未執行證據後，以原事件重送 | 沒有 `retried_at`、`not_executed_ref`。契約文件 2.2 也寫明不提供重送 | 兩欄同時有值或同時為空；沒有證據不得寫入重送。`sync_idempotency_key`、送出範圍與首次送出時間維持不可變 |
+| `sync_retries`：重送命令的防重紀錄 | 沒有對應資料表 | 以 `core.idempotency_record` 的 `retry_subscription_activation` 收據綁定申辦 |
+
+這一輪沒有直接改 SQL。該提案唯一的 PG16 測試是 `tests/diagnostics/test_ux5_subscription_persistence.py`，不在託管 CI 執行；要納入須登錄到 `.github/workflows/ci.yml`。兩個檔案都不在本卡寫入範圍，改了也無法用正式 schema 驗證。G4 的分版保存會改同一份提案，應一起處理。
