@@ -249,8 +249,8 @@ function taipeiParts(hoursAhead) {
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 }
 
-function taipeiIso(hoursAhead) {
-  return `${taipeiParts(hoursAhead)}:00+08:00`;
+function utcIso(hoursAhead) {
+  return new Date(Date.now() + hoursAhead * 3600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 async function fetchJson(origin, path, { method = "GET", identity, headers = {}, body } = {}) {
@@ -410,12 +410,22 @@ async function recordBrowserResponse(page, trigger, predicate) {
   const res = await responsePromise;
   const req = res.request();
   const url = new URL(res.url());
+  let requestBody = null;
+  const rawPost = req.postData();
+  if (rawPost) {
+    try {
+      requestBody = JSON.parse(rawPost);
+    } catch {
+      requestBody = null;
+    }
+  }
   return {
     method: req.method(),
     path: url.pathname + (url.search || ""),
     status: res.status(),
     if_match: req.headers()["if-match"] ?? null,
     etag: res.headers()["etag"] ?? null,
+    requestBody,
     body: await res.json().catch(() => null),
   };
 }
@@ -619,14 +629,18 @@ async function s05_1_reviewable(ctx, item) {
       && res.request().method() === "GET"
       && res.headers()["etag"] === '"2"',
   );
+  reloadPromise.catch(() => null);
   const actResp = await recordBrowserResponse(
     ctx.page,
     () => ctx.page.getByRole("button", { name: "確認送出" }).click(),
     res => new URL(res.url()).pathname === `${CASES_PATH}/${caseId}/actions` && res.request().method() === "POST",
   );
-  const reloadResp = await reloadPromise;
   item.ui_interactions.push({ type: "click", target: "button:確認送出" });
   recordHttp(item, actResp);
+  assertApi(item, "take sent actual If-Match \"1\" and returned 200 ETag \"2\" v2", "If-Match=\"1\" -> 200/\"2\"/v2",
+    `If-Match=${actResp.if_match} -> ${actResp.status}/${actResp.etag}/v${actResp.body?.version}`,
+    actResp.if_match === '"1"' && actResp.status === 200 && actResp.etag === '"2"' && actResp.body?.version === 2);
+  const reloadResp = await reloadPromise;
   recordHttp(item, {
     method: reloadResp.request().method(),
     path: new URL(reloadResp.url()).pathname,
@@ -634,9 +648,6 @@ async function s05_1_reviewable(ctx, item) {
     if_match: reloadResp.request().headers()["if-match"] ?? null,
     etag: reloadResp.headers()["etag"] ?? null,
   });
-  assertApi(item, "take sent actual If-Match \"1\" and returned 200 ETag \"2\" v2", "If-Match=\"1\" -> 200/\"2\"/v2",
-    `If-Match=${actResp.if_match} -> ${actResp.status}/${actResp.etag}/v${actResp.body?.version}`,
-    actResp.if_match === '"1"' && actResp.status === 200 && actResp.etag === '"2"' && actResp.body?.version === 2);
   item.original_ids.version = actResp.body.version;
 
   const statusNotice = ctx.page.locator('section.decision-detail > p[role="status"]').first();
@@ -819,7 +830,7 @@ async function s05_1_event_updated(ctx, item) {
     },
     body: {
       action: "set_deadline",
-      due_at: taipeiIso(48),
+      due_at: utcIso(48),
       reason: "S05.1 併發更新測試：研究主管先核定處理期限（合成）",
     },
   });
@@ -839,14 +850,19 @@ async function s05_1_event_updated(ctx, item) {
       && res.request().method() === "GET"
       && res.headers()["etag"] === '"3"',
   );
+  reloadPromise.catch(() => null);
   const staleResp = await recordBrowserResponse(
     ctx.page,
     () => ctx.page.getByRole("button", { name: "確認送出" }).click(),
     res => new URL(res.url()).pathname === `${CASES_PATH}/${caseId}/actions` && res.request().method() === "POST",
   );
-  const reloadResp = await reloadPromise;
   item.ui_interactions.push({ type: "click", target: "button:確認送出" });
   recordHttp(item, staleResp);
+  assertApi(item, "stale submit sends actual If-Match \"2\" and receives 412 DECISION_VERSION_STALE",
+    "If-Match=\"2\" -> 412/DECISION_VERSION_STALE",
+    `If-Match=${staleResp.if_match} -> ${staleResp.status}/${staleResp.body?.code}`,
+    staleResp.if_match === '"2"' && staleResp.status === 412 && staleResp.body?.code === "DECISION_VERSION_STALE");
+  const reloadResp = await reloadPromise;
   recordHttp(item, {
     method: reloadResp.request().method(),
     path: new URL(reloadResp.url()).pathname,
@@ -854,10 +870,6 @@ async function s05_1_event_updated(ctx, item) {
     if_match: reloadResp.request().headers()["if-match"] ?? null,
     etag: reloadResp.headers()["etag"] ?? null,
   });
-  assertApi(item, "stale submit sends actual If-Match \"2\" and receives 412 DECISION_VERSION_STALE",
-    "If-Match=\"2\" -> 412/DECISION_VERSION_STALE",
-    `If-Match=${staleResp.if_match} -> ${staleResp.status}/${staleResp.body?.code}`,
-    staleResp.if_match === '"2"' && staleResp.status === 412 && staleResp.body?.code === "DECISION_VERSION_STALE");
   item.original_ids.version = 3;
 
   const topAlert = ctx.page.locator('section.decision-detail > p[role="alert"]').first();
@@ -1136,8 +1148,9 @@ async function s05_1_source_conflict(ctx, item) {
     { locator: anomalySection, label: "conflict anomaly class" },
   ], { scrollTarget: ctx.page.locator("section.decision-detail h3"), block: "start" }));
   item.screenshots.extra.push(await captureFramed(ctx, item, "S05.1.source_conflict-unavailable.png", [
+    { locator: versionHistory, label: "conflict version history v2" },
     { locator: unavailableEl, label: "conflict unavailable message" },
-  ]));
+  ], { scrollTarget: versionHistory, block: "start" }));
 
   ctx.shared.c4 = { event, caseId, conflictEvent, conflictSha, version: 2, etag: '"2"' };
   item.status = "passed";
@@ -1163,14 +1176,19 @@ async function s05_2_source_not_found(ctx, item) {
       && res.request().method() === "GET"
       && res.headers()["etag"] === '"3"',
   );
+  reloadPromise.catch(() => null);
   const queryResp = await recordBrowserResponse(
     ctx.page,
     () => ctx.page.getByRole("button", { name: "查詢原事件" }).click(),
     res => new URL(res.url()).pathname === `${CASES_PATH}/${caseId}/actions` && res.request().method() === "POST",
   );
-  const reloadResp = await reloadPromise;
   item.ui_interactions.push({ type: "click", target: "button:查詢原事件" });
   recordHttp(item, queryResp);
+  assertApi(item, "query_source sends actual If-Match \"2\" and returns 200 ETag \"3\" v3",
+    "If-Match=\"2\" -> 200/\"3\"/v3",
+    `If-Match=${queryResp.if_match} -> ${queryResp.status}/${queryResp.etag}/v${queryResp.body?.version}`,
+    queryResp.if_match === '"2"' && queryResp.status === 200 && queryResp.etag === '"3"' && queryResp.body?.version === 3);
+  const reloadResp = await reloadPromise;
   recordHttp(item, {
     method: reloadResp.request().method(),
     path: new URL(reloadResp.url()).pathname,
@@ -1178,10 +1196,6 @@ async function s05_2_source_not_found(ctx, item) {
     if_match: reloadResp.request().headers()["if-match"] ?? null,
     etag: reloadResp.headers()["etag"] ?? null,
   });
-  assertApi(item, "query_source sends actual If-Match \"2\" and returns 200 ETag \"3\" v3",
-    "If-Match=\"2\" -> 200/\"3\"/v3",
-    `If-Match=${queryResp.if_match} -> ${queryResp.status}/${queryResp.etag}/v${queryResp.body?.version}`,
-    queryResp.if_match === '"2"' && queryResp.status === 200 && queryResp.etag === '"3"' && queryResp.body?.version === 3);
   item.original_ids.version = 3;
 
   const statusNotice = ctx.page.locator('section.decision-detail > p[role="status"]').first();
@@ -1243,14 +1257,20 @@ async function s05_2_conflict_resolved(ctx, item) {
       && res.request().method() === "GET"
       && res.headers()["etag"] === '"4"',
   );
+  reloadPromise.catch(() => null);
   const actResp = await recordBrowserResponse(
     ctx.page,
     () => ctx.page.getByRole("button", { name: "確認送出" }).click(),
     res => new URL(res.url()).pathname === `${CASES_PATH}/${caseId}/actions` && res.request().method() === "POST",
   );
-  const reloadResp = await reloadPromise;
   item.ui_interactions.push({ type: "click", target: "button:確認送出" });
   recordHttp(item, actResp);
+  assertApi(item, "retain_original sends actual If-Match \"3\" and returns 200 ETag \"4\" v4 conflict_pending=false",
+    "If-Match=\"3\" -> 200/\"4\"/v4/conflict_pending=false",
+    `If-Match=${actResp.if_match} -> ${actResp.status}/${actResp.etag}/v${actResp.body?.version}/conflict_pending=${actResp.body?.conflict_pending}`,
+    actResp.if_match === '"3"' && actResp.status === 200 && actResp.etag === '"4"'
+      && actResp.body?.version === 4 && actResp.body?.conflict_pending === false);
+  const reloadResp = await reloadPromise;
   recordHttp(item, {
     method: reloadResp.request().method(),
     path: new URL(reloadResp.url()).pathname,
@@ -1258,11 +1278,6 @@ async function s05_2_conflict_resolved(ctx, item) {
     if_match: reloadResp.request().headers()["if-match"] ?? null,
     etag: reloadResp.headers()["etag"] ?? null,
   });
-  assertApi(item, "retain_original sends actual If-Match \"3\" and returns 200 ETag \"4\" v4 conflict_pending=false",
-    "If-Match=\"3\" -> 200/\"4\"/v4/conflict_pending=false",
-    `If-Match=${actResp.if_match} -> ${actResp.status}/${actResp.etag}/v${actResp.body?.version}/conflict_pending=${actResp.body?.conflict_pending}`,
-    actResp.if_match === '"3"' && actResp.status === 200 && actResp.etag === '"4"'
-      && actResp.body?.version === 4 && actResp.body?.conflict_pending === false);
   item.original_ids.version = 4;
 
   const supActorId = ctx.identities.supervisor.actor_id;
@@ -1312,12 +1327,12 @@ async function s05_2_awaiting_source(ctx, item) {
       && res.request().method() === "GET"
       && res.headers()["etag"] === '"2"',
   );
+  takeReload.catch(() => null);
   const takeResp = await recordBrowserResponse(
     ctx.page,
     () => ctx.page.getByRole("button", { name: "確認送出" }).click(),
     res => new URL(res.url()).pathname === `${CASES_PATH}/${caseId}/actions` && res.request().method() === "POST",
   );
-  await takeReload;
   recordHttp(item, takeResp);
   item.ui_interactions.push(
     { type: "select", target: "combobox:選擇操作=take" },
@@ -1327,6 +1342,7 @@ async function s05_2_awaiting_source(ctx, item) {
   assertApi(item, "take C5 sends actual If-Match \"1\" and returns 200 ETag \"2\"", "If-Match=\"1\" -> 200/\"2\"",
     `If-Match=${takeResp.if_match} -> ${takeResp.status}/${takeResp.etag}`,
     takeResp.if_match === '"1"' && takeResp.status === 200 && takeResp.etag === '"2"');
+  await takeReload;
   item.original_ids.version = 2;
 
   const formEl = ctx.page.locator("fieldset.decision-command");
@@ -1359,14 +1375,58 @@ async function s05_2_awaiting_source(ctx, item) {
       && res.request().method() === "GET"
       && res.headers()["etag"] === '"3"',
   );
+  reqReload.catch(() => null);
   const reqResp = await recordBrowserResponse(
     ctx.page,
     () => ctx.page.getByRole("button", { name: "確認送出" }).click(),
     res => new URL(res.url()).pathname === `${CASES_PATH}/${caseId}/actions` && res.request().method() === "POST",
   );
-  const reqReloadResp = await reqReload;
   item.ui_interactions.push({ type: "click", target: "button:確認送出" });
   recordHttp(item, reqResp);
+  if (reqResp.status !== 200) {
+    const topAlert = ctx.page.locator('section.decision-detail > p[role="alert"]').first();
+    let alertText = "";
+    try {
+      await topAlert.waitFor({ state: "visible", timeout: 5000 });
+      alertText = normalizeText(await topAlert.innerText());
+      await ctx.page.locator("section.decision-detail h3").evaluate(
+        el => el.scrollIntoView({ block: "start", inline: "nearest" }),
+      );
+      await waitPaint(ctx.page);
+    } catch {
+      // Preserve actual HTTP response failure even if no alert rendered.
+    }
+    const sentDue = reqResp.requestBody?.due_at ?? null;
+    const code = reqResp.body?.code ?? "unknown";
+    const detail = reqResp.body?.detail ?? "";
+    const actualSummary = `If-Match=${reqResp.if_match} -> ${reqResp.status}/${code} (${detail}); sent_due_at=${sentDue}; ui_alert=${alertText}`;
+    item.assertions.push({
+      source: "api",
+      description: "request_evidence sends actual If-Match \"2\" and returns 200 ETag \"3\" needs_evidence",
+      expected: 'If-Match="2" -> 200/"3"/needs_evidence',
+      actual: actualSummary,
+      passed: false,
+    });
+    if (alertText) {
+      item.assertions.push({
+        source: "dom",
+        description: "request_evidence UI submission should not render error alert",
+        expected: "no error alert",
+        actual: alertText,
+        passed: false,
+      });
+    }
+    const err = new Error(
+      `${item.id}: request_evidence UI submit rejected (${actualSummary})`,
+    );
+    err.defectClassification = "product";
+    throw err;
+  }
+  assertApi(item, "request_evidence sends actual If-Match \"2\" and returns 200 ETag \"3\" needs_evidence",
+    "If-Match=\"2\" -> 200/\"3\"/needs_evidence",
+    `If-Match=${reqResp.if_match} -> ${reqResp.status}/${reqResp.etag}/${reqResp.body?.state}`,
+    reqResp.if_match === '"2"' && reqResp.status === 200 && reqResp.etag === '"3"' && reqResp.body?.state === "needs_evidence");
+  const reqReloadResp = await reqReload;
   recordHttp(item, {
     method: reqReloadResp.request().method(),
     path: new URL(reqReloadResp.url()).pathname,
@@ -1374,10 +1434,6 @@ async function s05_2_awaiting_source(ctx, item) {
     if_match: reqReloadResp.request().headers()["if-match"] ?? null,
     etag: reqReloadResp.headers()["etag"] ?? null,
   });
-  assertApi(item, "request_evidence sends actual If-Match \"2\" and returns 200 ETag \"3\" needs_evidence",
-    "If-Match=\"2\" -> 200/\"3\"/needs_evidence",
-    `If-Match=${reqResp.if_match} -> ${reqResp.status}/${reqResp.etag}/${reqResp.body?.state}`,
-    reqResp.if_match === '"2"' && reqResp.status === 200 && reqResp.etag === '"3"' && reqResp.body?.state === "needs_evidence");
   item.original_ids.version = 3;
 
   const returnedPanel = ctx.page.locator('section.decision-detail section[data-state="returned"]');

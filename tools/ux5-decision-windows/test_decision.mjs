@@ -189,11 +189,21 @@ test("rejects missing item, duplicate item, wrong product_sha, and invalid tool_
   badTool.tool_sha = "not-a-sha";
   assert.ok(validateEvidenceBundle(badTool, "s05-1-reviewable").some(e => e.includes("invalid tool_sha")));
 
-  const { dir, receiptSha } = writeEvidenceDir(missing);
-  try {
-    assert.notEqual(runPyVerify(dir, receiptSha, "full").code, 0);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+  for (const [bundle, scope, re, opts] of [
+    [missing, "full", /missing item ids/, {}],
+    [dup, "s05-1-reviewable", /duplicate item id/, {}],
+    [badProd, "s05-1-reviewable", /product_sha mismatch/, { productSha: badProd.product_sha }],
+    [badTool, "s05-1-reviewable", /invalid tool_sha/, { toolSha: badTool.tool_sha }],
+    [makeBundle("s05-1-reviewable"), "s05-1-reviewable", /receipt tool_sha mismatch/, { toolSha: "2".repeat(40) }],
+  ]) {
+    const { dir, receiptSha } = writeEvidenceDir(bundle);
+    try {
+      const res = runPyVerify(dir, receiptSha, scope, opts);
+      assert.notEqual(res.code, 0);
+      assert.match(res.stderr, re);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -202,6 +212,32 @@ test("rejects screenshot digest mismatch and extra unreferenced PNG (cross-run s
     items[0].screenshots.after.sha256 = "f".repeat(64);
   });
   assert.ok(validateEvidenceBundle(badDigest, "s05-1-reviewable").some(e => e.includes("digest mismatch")));
+
+  const badDigestWrite = writeEvidenceDir(badDigest);
+  try {
+    const res = runPyVerify(badDigestWrite.dir, badDigestWrite.receiptSha, "s05-1-reviewable");
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /digest mismatch/);
+  } finally {
+    rmSync(badDigestWrite.dir, { recursive: true, force: true });
+  }
+
+  const tamperedBundle = makeBundle("s05-1-reviewable");
+  const tamperedWrite = writeEvidenceDir(tamperedBundle);
+  try {
+    const targetName = tamperedBundle.items[0].screenshots.after.file;
+    const tamperedPng = Buffer.concat([
+      Buffer.from("89504e470d0a1a0a0000000d49484452000005a000000384", "hex"),
+      Buffer.from("0806000001", "hex"),
+      Buffer.from("0000000049454e44ae426082", "hex"),
+    ]);
+    writeFileSync(join(tamperedWrite.dir, targetName), tamperedPng);
+    const res = runPyVerify(tamperedWrite.dir, tamperedWrite.receiptSha, "s05-1-reviewable");
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /digest mismatch on disk/);
+  } finally {
+    rmSync(tamperedWrite.dir, { recursive: true, force: true });
+  }
 
   const bundle = makeBundle("s05-1-reviewable");
   const { dir, receiptSha } = writeEvidenceDir(bundle, [["spliced.png", PNG_1440_900]]);

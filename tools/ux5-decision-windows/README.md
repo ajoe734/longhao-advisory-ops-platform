@@ -15,8 +15,13 @@
 
 ## 範圍與階段
 
-- **Stage A（進行中）**：先完成 `S05.1.reviewable`（`scope=s05-1-reviewable`）並取得首次代管 Windows Edge 執行結果。
-- **Stage B**：擴展至全部 11 項（`scope=full`），於單一合成環境內依序執行，並將 `S05.2.source_withdrawn` 排在最後。
+- **Stage A（已完成）**：`S05.1.reviewable`（`scope=s05-1-reviewable`）首次代管 Windows Edge 執行已完成。
+- **Stage B（目前）**：涵蓋全部 11 項（`scope=full`），於單一合成環境內依序執行，並將 `S05.2.source_withdrawn` 排在最後。
+
+## 固定受測版 `5c92bb0d` 已觀察到的產品缺口與未跑項目（本卡不修改產品、不放寬斷言）
+
+- **`S05.2.awaiting_source`（`failed`、`defect_classification: "product"`）**：前端 `apps/admin/src/features/decision/DecisionDetails.tsx` 的 `dueTime` 以 `+08:00` 送出 `due_at`，但 `apps/api/src/modules/decision/http.py` 依 `api/openapi.yaml` `DecisionInboxAction.due_at`（`*id013`，僅接受 UTC `Z` 格式）驗證並回傳 HTTP `422 DECISION_SCHEMA_INVALID`（`請核對必填欄位與格式。due_at`）。依驗收規定保留 `failed`、工作回傳失敗，但仍完成收據驗證並上傳全部原件，交 `UX5-DECISION` 承接。
+- **`S05.2.source_withdrawn`（`not_run`）**：固定受測版 `5c92bb0d` 無正式 HTTP/webhook 入口可寫入來源撤銷通知或撤銷預置會員綁定，正式畫面僅提供人工「不採用並結案」（`declined`），與來源撤銷終態不同，不得混充通過。
 
 ## 後續另案（本卡不修改）
 
