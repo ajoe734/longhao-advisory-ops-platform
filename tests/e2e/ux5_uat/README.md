@@ -1164,3 +1164,26 @@ python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$pin"
 ### 取消舊檢查
 
 `concurrency` 對 PR 以編號分組並取消舊版。push main 與 workflow_dispatch 以 `run_id` 分組，每次各自一組，不會取消或排隊等候別次。
+
+### 修正前後的 GitHub 執行紀錄
+
+基準 [51785752648](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51785752648) 實際 checkout 的 merge tree 是 `a5499b31`，與 dev `8bc15462` 相同。後三次都是同一個 dev 加上本卡的改動，依序執行、都是第一次嘗試就成功。工作時間從開始執行算起，不含排隊。
+
+| 執行 | 候選 | 模組測試＋qa（秒） | contracts-and-documentation（分） | PG16 19 組（秒） | database-runtime-and-isolation（分） | 整次執行分鐘數 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 51785752648（修正前） | `afe4604a` | 3984＋685 | 80.0 | 680 | 12.0 | 112.3 |
+| [51813806895](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51813806895)（qa 仍單獨跑） | `b246f44e` | 1647＋733 | 42.1 | 359 | 6.5 | 63.8 |
+| [51822038508](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51822038508) | `5299d5d0` | 1381 | 24.7 | 510 | 9.1 | 48.4 |
+| [51828446318](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51828446318) | `027b2383` | 1283 | 23.3 | 546 | 9.7 | 49.2 |
+
+- 執行機有 4 顆核心、約 16 GB 記憶體，同時跑 4 組。qa 併入後，同一步驟由 2380 秒降為 1381 與 1283 秒，所以保留。
+- 逐組比對 job log 的 pytest 結尾：32 個模組加 qa 共 33 組，passed、xfailed 與 skipped 三次都和基準相同，skipped 為 0。PG16 的 56 行逐檔 JUnit 與總計（1502 例）三次都和基準逐字相同，19 組全部執行。
+- 筆數以外只有 warning 數不同：基準的 recovery 與後兩次的 PG16 compliance 各多一則 pydantic `UnsupportedFieldAttributeWarning`。修正前就會不定時出現。
+- 每次分到的執行機快慢不同，單次秒數不能直接換算成倍率。
+
+### 沒達成或沒量測
+
+- PG16 步驟只縮短 20% 到 47%，沒有接近 4 倍。各組同時跑時會互相拖慢，後兩次最長的 compliance 就要 337 與 358 秒。
+- 沒有記錄記憶體峰值，只有開始前的 `free -m`。三次都沒有程序被終止。
+- 基準那次沒有印核心數。
+- push main 的分組只以運算式與 `test_only_a_newer_push_to_the_same_pull_request_cancels_a_run` 核對，沒有為此推送 main。
