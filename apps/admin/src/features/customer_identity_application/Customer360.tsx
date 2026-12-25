@@ -49,6 +49,7 @@ function valueFor(source: string, name: string, value: unknown): string {
   if (value == null || value === "") return "—";
   if (typeof value === "boolean") return value ? "是" : "否";
   if (typeof value === "string" && name.endsWith("_at")) return localTime(value);
+  if (source === "profile" && value === "awaiting_registration") return "公司承接退回，等待客戶在網站提交資料";
   if (source === "profile" && name === "state") return reviewLabel[value as keyof typeof reviewLabel] ?? String(value);
   return String(value);
 }
@@ -117,7 +118,7 @@ export function Customer360({
       <p>{customer.id}・版本 {customer.version}・更新 {localTime(customer.updated_at)}</p>
       <p>原始來源 {customer.original_marketing_attribution_id ?? "未提供"}・維護人 {customer.maintenance_owner_id ?? "未提供"}</p>
       {customer.status === "blocked" ? <p role="status">限制處理中，請聯繫專責單位。</p> : <p>客戶狀態 {customer.status}</p>}
-      {website.map(item => <p key={String(item.registration_id)}>網站資料第 {String(item.registration_version)} 版・{valueFor("profile", "state", item.state)}</p>)}
+      {website.map(item => <p key={String(item.registration_id)}>網站資料{item.registration_id ? `第 ${item.registration_version} 版` : ""}・{valueFor("profile", "state", item.state)}</p>)}
       {stale.length > 0 && <p role="status"><strong>資料過期</strong>・{stale.length} 項投資資料結論已逾覆核日，或網站最新資料尚未核對。完成前不可用於新承接，請由原流程更新，勿手填。</p>}
       {effective.length > 1 && <p role="status">多契約並行・有效契約 {effective.length} 份，請分別核對期間及權益。</p>}
       {isAllowed(customer.allowed_actions, "update_customer") && <button onClick={onEdit}>更正白名單資料</button>}

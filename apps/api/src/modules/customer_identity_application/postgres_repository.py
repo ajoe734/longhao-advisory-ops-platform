@@ -16,7 +16,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .domain import (
-    Application, ConflictError, Consent, Customer, DependencyUnavailableError,
+    Application, CompanyReturn, ConflictError, Consent, Customer, DependencyUnavailableError,
     ExternalIdentity, ForbiddenError, Job, LegendFlowRegistration,
     MergeCase, MergeStatement, OutboxEvent, RegistrationAttachment, RegistrationCheck, RegistrationConflict,
     RegistrationConsentVersion, RegistrationCorrectionRequest, RegistrationReview,
@@ -100,6 +100,7 @@ class PostgresRepository:
             "customer.correction_request", "customer.m01_job", "customer.command_response",
             "customer.registration_review", "customer.registration_check",
             "customer.registration_conflict", "customer.sync_investigation", "customer.merge_case_statement",
+            "customer.company_return",
             "core.outbox", "core.inbox", "core.audit_event", "core.idempotency_record",
         ]
         row = db.execute("""
@@ -133,12 +134,13 @@ class PostgresRepository:
         """).fetchone()
         _require(privileges and privileges["ok"])
         db.execute("""SELECT r.event_version, c.original_registration_version, c.supplements_request_id,
-                             c.internal_note, p.withdrawal_note, j.correction_id, v.event_version, w.settled_correction_ids,
+                             c.internal_note, p.withdrawal_note, j.correction_id, v.event_version, w.ruleset_version, t.held_reason,
                              a.ordinal, e.ordinal, s.ciphertext
                       FROM customer.registration_version r, customer.correction_request c,
                            customer.application p, customer.m01_job j, customer.application_touch a,
                            customer.merge_case_evidence e, customer.command_response s,
-                           customer.registration_event v, customer.registration_review w LIMIT 0""")
+                           customer.registration_event v, customer.registration_review w,
+                           customer.company_return t LIMIT 0""")
 
     def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope | None) -> T:
         if scope is None:
@@ -265,6 +267,7 @@ class _UnitOfWork(StoreState):
                                         lambda r: (r["registration_id"], r["request_sha256"], r["event_version"]), "event_id")
         self.correction_requests = rows("SELECT * FROM customer.correction_request",
                                         lambda r: _model(RegistrationCorrectionRequest, r))
+        self.company_returns = rows("SELECT * FROM customer.company_return", lambda r: _model(CompanyReturn, r), "decision_id")
         self.registration_reviews = rows("SELECT * FROM customer.registration_review",
                                          lambda r: _model(RegistrationReview, r))
         self.registration_checks = rows("SELECT * FROM customer.registration_check",
@@ -501,7 +504,8 @@ class _UnitOfWork(StoreState):
                              _columns(request, "status provider_reference resolution resolution_ref resolved_by resolved_at"))
             else:
                 self._insert("customer.correction_request", asdict(request))
-        for table, rows in (("registration_review", self.registration_reviews), ("registration_check", self.registration_checks),
+        for table, rows in (("company_return", self.company_returns),
+                            ("registration_review", self.registration_reviews), ("registration_check", self.registration_checks),
                             ("registration_conflict", self.registration_conflicts)):
             for _, row in rows.additions():
                 self._insert("customer." + table, asdict(row))

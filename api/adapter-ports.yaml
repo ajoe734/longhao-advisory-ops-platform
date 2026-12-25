@@ -55,6 +55,17 @@ ports:
     outbound: correction_request_with_original_version_reference
     authentication: workload_identity_and_webhook_signature
     staging_evidence: [event_replay, unsubmitted_status, sync_failure, attachment_unreadable, content_mismatch, correction_round_trip, same_version_conflict, repaired_original_reverified, source_damage_confirmed]
+  company_return_correction:
+    owner: M01
+    operations: []
+    capabilities: [request_correction_for_company_return]
+    caller: M02_company_decision_request_changes
+    inbound: application_id_and_decision_id_decided_at_correction_items_requested_fields
+    outbound: correction_requested_or_held_or_not_applicable
+    authentication: service_principal_with_scope_m01_company_return
+    customer_content: item_codes_and_fixed_reason_only
+    pending_entrypoints: [UX5_SUBSCRIPTION_company_decision]
+    staging_evidence: [decision_replay, open_request_joined, cancelled_application_keeps_question, other_return_reasons_ignored]
   legendflow_member:
     owner: M09
     operations: [get_member_feed, request_member_report_access, bind_member_channel, set_communication_preference]

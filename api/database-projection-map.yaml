@@ -42,7 +42,7 @@ resources:
     owner: M01
     authority: [customer.registration_review]
     mappings: {reviewed_at: created_at}
-    write_rule: 只追加；結論綁定 registration_version，新版本不沿用。申辦撤回時未答覆的更正要求仍使本版不可承接，須由 settled_correction_ids 逐筆指明已釐清。
+    write_rule: 只追加；結論綁定 registration_version，新版本不沿用。申辦撤回時未答覆的更正要求與公司承接退回（customer.company_return）仍使本版不可承接，只有新版核對完成才解除。
   SyncInvestigation:
     owner: M01
     authority: [customer.sync_investigation]

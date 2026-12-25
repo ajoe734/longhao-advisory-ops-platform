@@ -724,9 +724,9 @@ def test_a_question_left_by_a_cancelled_application_is_persistent_until_it_is_an
         body = {**application_body(customer), "intent": intent}
         return pg.service().create_application(customer_context(customer), body, idempotency_key=key).data["id"]
 
-    def accept(key, **body):
+    def accept(key, version=1):
         return pg.service().complete_registration_review(
-            operator, RID, {"conclusion": "accepted", **body}, expected_version=1, idempotency_key=key)
+            operator, RID, {"conclusion": "accepted"}, expected_version=version, idempotency_key=key)
 
     first = apply("new", "doubt-application-1")
     _ingest(pg.service(), _body(1))
@@ -740,20 +740,87 @@ def test_a_question_left_by_a_cancelled_application_is_persistent_until_it_is_an
     assert pg.service().get_application(operator, second).data["kyc_status"] == "refresh_required"
     view = pg.service().get_registration_review(operator, RID).data
     assert (view["review_state"], [row["correction_request_id"] for row in view["doubts"]]) == ("doubt_unresolved", [asked["id"]])
-    with pytest.raises(ValidationError) as error:
+    with pytest.raises(ConflictError) as error:
         accept("doubt-accept-2")
-    assert error.value.code == "doubt_explanation_required"
-    assert accept("doubt-accept-3", reason_code="已確認").data["settled_correction_ids"] == [asked["id"]]
+    assert error.value.code == "correction_awaiting_new_version"
+    _ingest(pg.service(), dict(_body(2), answers_version="changed", answer_snapshot_asset_id=PROOF_B))
+    assert pg.service().get_application(operator, second).data["kyc_status"] == "refresh_required"
+    assert accept("doubt-accept-3", 2).status == 201
     assert pg.service().get_application(operator, second).data["kyc_status"] == "approved"
     assert pg.service().get_registration_review(operator, RID).data["review_state"] == "checked"
-    with pytest.raises(ConflictError) as error:
-        accept("doubt-accept-4", reason_code="已確認")
-    assert error.value.code == "review_already_recorded"
-    # The index still refuses a second acceptance that answers nothing.
+    # The index still refuses a second acceptance of one version.
     with pytest.raises(psycopg.errors.UniqueViolation):
         pg.db.execute("""INSERT INTO customer.registration_review
             SELECT tenant_id, gen_random_uuid(), registration_id, registration_version, reviewer_id, conclusion, item_codes,
-                   reason_code, ruleset_version, '[]', created_at FROM customer.registration_review LIMIT 1""")
+                   reason_code, ruleset_version, created_at FROM customer.registration_review LIMIT 1""")
+
+
+def test_a_company_return_is_persistent_and_asks_once(pg, operator):
+    customer = create_customer(pg.service(), operator, PROOF_A, "return-create").data["id"]
+    contracts = replace(ADAPTER, roles=frozenset(), scopes=frozenset({"m01:company_return"}))
+
+    def at(minutes):
+        service = pg.service()
+        service._clock = lambda: NOW + timedelta(minutes=minutes)
+        return service
+
+    def apply(intent):
+        body = {**application_body(customer), "intent": intent}
+        application = pg.service().create_application(customer_context(customer), body, idempotency_key="return-" + intent).data["id"]
+        pg.db.execute("UPDATE customer.application SET kyc_status='approved' WHERE id=%s", (application,))
+        return application
+
+    def back(minutes, application, *fields, decision=None):
+        return at(minutes).request_correction_for_company_return(contracts, application, {
+            "decision_id": decision or str(uuid4()), "decided_at": (NOW + timedelta(minutes=minutes)).isoformat(),
+            "correction_items": ["customer_data", "suitability"], "requested_fields": list(fields)})
+
+    def accept(version):
+        return at(version * 10).complete_registration_review(
+            operator, RID, {"conclusion": "accepted"}, expected_version=version, idempotency_key=f"return-accept-{version}")
+
+    def kyc(application):
+        return pg.service().get_application(operator, application).data["kyc_status"]
+
+    first = apply("new")
+    assert back(1, first, "phone").data["held_reason"] == "no_registration"
+    assert kyc(first) == "refresh_required"
+    _ingest(at(10), _body(1))
+    assert accept(1).status == 201 and kyc(first) == "approved"
+
+    decision = str(uuid4())
+    done = back(11, first, "answers_version", decision=decision)
+    assert (done.status, done.data["state"]) == (202, "correction_requested")
+    assert back(12, first, "answers_version", decision=decision).data == done.data
+    # The receipt can expire. The unique decision still finds the first result.
+    pg.db.execute("SET session_replication_role = replica")
+    pg.db.execute("DELETE FROM customer.command_response")
+    pg.db.execute("DELETE FROM core.idempotency_record")
+    pg.db.execute("SET session_replication_role = DEFAULT")
+    assert back(13, first, "answers_version", decision=decision).data == done.data
+    assert back(14, first, "answers_version").data["correction_request_id"] == done.data["correction_request_id"]
+    assert pg.db.execute("SELECT count(*), count(DISTINCT correction_id) FROM customer.m01_job").fetchone() == (1, 1)
+    assert pg.db.execute("SELECT payload->>'reason_code' FROM customer.m01_job").fetchone() == ("company_return_customer_data",)
+    assert kyc(first) == "refresh_required"
+
+    version = pg.service().get_application(operator, first).data["version"]
+    pg.service().withdraw_application(customer_context(customer), first, {"reason_code": "fixture"},
+                                      expected_version=version, idempotency_key="return-withdraw")
+    second = apply("renewal")
+    assert kyc(second) == "refresh_required"
+    with pytest.raises(ConflictError) as error:
+        accept(1)
+    assert error.value.code == "correction_awaiting_new_version"
+    _ingest(at(20), dict(_body(2), answers_version="changed", answer_snapshot_asset_id=PROOF_B))
+    assert accept(2).status == 201 and kyc(second) == "approved"
+
+    assert pg.db.execute("SELECT count(*) FROM customer.company_return").fetchone() == (3,)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        pg.db.execute("UPDATE customer.company_return SET item_codes='[\"lost\"]'")
+    with psycopg.connect(pg.dsn) as db:
+        db.execute("SET LOCAL ROLE longhao_m01")
+        db.execute("SELECT set_config('app.tenant_id', %s, true)", (OTHER,))
+        assert db.execute("SELECT * FROM customer.company_return").fetchall() == []
 
 
 def test_a_late_conflict_is_stored_with_the_version_it_contradicts(pg, operator):

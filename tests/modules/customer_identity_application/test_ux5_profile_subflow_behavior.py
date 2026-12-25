@@ -21,7 +21,7 @@ from longhao_platform.app import PlatformRuntime
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_seed import SeedError, Seeder, _consent, onboard_customer, seed_configuration
 from longhao_platform.synthetic_world import existing_world
-from modules.customer_identity_application.domain import ActorContext
+from modules.customer_identity_application.domain import ActorContext, DomainError
 from modules.customer_identity_application.ports import VerifiedIdentity
 from qa.test_ux_v4_profile import _asset, _create_linked_customer, _registration, auth
 
@@ -33,7 +33,7 @@ OPEN = {"X-Include-Open-Corrections": "true"}
 ROWS = {
     "M01": ("customers", "identities", "applications", "registrations", "correction_requests", "merge_cases",
             "aliases", "jobs", "outbox", "idempotency", "registration_reviews", "registration_checks",
-            "registration_conflicts", "sync_investigations"),
+            "registration_conflicts", "sync_investigations", "company_returns"),
     "M03": ("submissions", "documents", "assessments", "outbox", "idempotency"),
 }
 
@@ -177,6 +177,29 @@ class Desk:
     def correct(self, rid, version, *, actor=OPERATOR, fields=("answers_version",), reason="請回網站更正合成項目", key=None, **extra):
         return self.send(actor, f"/legendflow/registrations/{rid}/correction-requests",
                          {"requested_fields": list(fields), "reason_code": reason, **extra}, version=version, key=key)
+
+
+    def decided(self, application, decision="request_changes"):
+        """The acceptor's own M02 decision on an application whose conditions are all recorded."""
+        view = self.read(OPERATOR, f"/applications/{application}")
+        response = self.send("company-acceptor", f"/applications/{application}/company-acceptance", {
+            "decision": decision, "reason_code": "aml_internal_detail", "payment_condition_version": "payment-terms-2026.11",
+            "intended_effective_at": datetime.now(timezone.utc).isoformat(),
+            **{name: view[name] for name in ("package_version_id", "customer_signature_id", "kyc_submission_id",
+                                             "suitability_assessment_id", "business_clearance_id")},
+        }, version=view["version"])
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def returned(self, application, fields=("horizon",), *, scopes=("m01:company_return",), principal="service", **changes):
+        """What M02 hands to M01 after such a decision. UX5-SUBSCRIPTION connects this internal call."""
+        body = {"decision_id": str(uuid4()), "decided_at": datetime.now(timezone.utc).isoformat(),
+                "correction_items": ["customer_data"], "requested_fields": list(fields), **changes}
+        context = ActorContext(self.tenant, self.seeder.actor("entitlement-service"), frozenset(), frozenset(scopes), principal_type=principal)
+        result = self.world.service("M01", "service").request_correction_for_company_return(
+            context, application, {name: value for name, value in body.items() if value is not None})
+        self.world.tick()
+        return result
 
 
 class Interrupted(Seeder):
@@ -332,7 +355,8 @@ def test_a_n01_later_doubt_about_a_checked_version_becomes_a_correction(desk):
     # Without the application nobody waits for an answer, but the question itself is still open.
     assert desk.withdraw(application["id"]).status_code == 200
     view, [request] = desk.review(site.rid), desk.review(site.rid)["corrections"]
-    assert (view["review_state"], view["blockers"], request["resolution"]) == ("doubt_unresolved", [], "application_withdrawn")
+    assert (view["review_state"], view["blockers"], request["resolution"]) == (
+        "doubt_unresolved", ["correction_awaiting_new_version", "review_already_recorded"], "application_withdrawn")
     assert [(row["correction_request_id"], row["item_codes"], row["reason_code"]) for row in view["doubts"]] == [
         (request["id"], ["horizon"], request["reason_code"])]
     # Every reviewer sees the question. The others only learn that a check is due.
@@ -340,25 +364,24 @@ def test_a_n01_later_doubt_about_a_checked_version_becomes_a_correction(desk):
     other = desk.review(site.rid, SUPERVISOR)
     assert (other["review_state"], other["doubts"], other["corrections"]) == ("recheck_required", [], [])
     [item] = desk.work(site.rid)
-    assert "申辦已取消但疑點未釐清" in item["reason"]
+    assert "疑點未釐清" in item["reason"]
     listed = desk.read(OPERATOR, f"/legendflow/registrations?customer_id={site.customer}&review_state=doubt_unresolved")
     assert [row["id"] for row in listed["items"]] == [site.rid]
 
-    # The same version counts again only after someone writes down what answered the question.
-    with effects(desk, rejected=1):
-        refused(desk.conclude(site.rid, 1), 422, "doubt_explanation_required")
-    with effects(desk, registration_reviews=1, **DONE):
-        assert desk.conclude(site.rid, 1, "not_accepted", item_codes=["horizon"], reason_code="仍有疑點").status_code == 201
-    assert desk.review(site.rid)["review_state"] == "not_accepted"
-    with effects(desk, registration_reviews=1, **DONE):
-        done = desk.conclude(site.rid, 1, actor=REVIEWER, reason_code="已向客戶確認期限無誤").json()
-    assert done["settled_correction_ids"] == [request["id"]]
+    # The question was put to the customer, so nobody inside can answer it. Only a new version does.
+    with effects(desk, rejected=2):
+        refused(desk.conclude(site.rid, 1), 409, "correction_awaiting_new_version")
+        refused(desk.conclude(site.rid, 1, actor=REVIEWER, reason_code="已向客戶確認期限無誤"), 409, "correction_awaiting_new_version")
+    assert view["allowed_actions"] == ["request_legendflow_correction"]
+    assert desk.correct(site.rid, 1, fields=["horizon"]).status_code == 202
+    assert desk.review(site.rid)["review_state"] == "awaiting_correction"
+    desk.deliver(corrected(desk, site))
+    assert desk.review(site.rid)["review_state"] == "recheck_required" and desk.review(site.rid)["doubts"] == []
+    assert desk.conclude(site.rid, 2, actor=REVIEWER).status_code == 201
     view = desk.review(site.rid)
     assert (view["review_state"], view["doubts"], view["blockers"]) == ("checked", [], ["review_already_recorded"])
-    assert [row["conclusion"] for row in view["reviews"]] == ["accepted", "not_accepted", "accepted"]
+    assert [row["resolution"] for row in view["corrections"]] == ["application_withdrawn", "resolved"]
     assert desk.work(site.rid) == []
-    with effects(desk, rejected=1):
-        refused(desk.conclude(site.rid, 1, reason_code="再次核對"), 409, "review_already_recorded")
 
 
 def test_a_n01_the_customer_profile_cites_the_checked_version(desk):
@@ -625,8 +648,7 @@ def test_c_n01_only_the_checked_latest_version_reaches_company_acceptance(moment
     assert desk.read(OPERATOR, application) == signed and desk.read("contract-operator", contract) == before
 
 
-@pytest.mark.parametrize("recovery", ["same_version", "new_version"])
-def test_c_e02_a_cancelled_application_does_not_clear_the_doubt_for_the_next_one(recovery):
+def test_c_e02_a_cancelled_application_does_not_clear_the_doubt_for_the_next_one():
     desk = Desk()
     site = desk.signup(subject="synthetic:member-b")
     desk.deliver(contradictory(desk, site))
@@ -648,12 +670,12 @@ def test_c_e02_a_cancelled_application_does_not_clear_the_doubt_for_the_next_one
     assert desk.sources(site.customer)["contracts"] == [] and len(desk.work(site.rid)) == 1
     assert conclusions(desk, site.customer) == {"kyc": ("approved", True), "suitability": ("suitable", True)}
 
-    version = 1
-    if recovery == "new_version":
-        version = desk.deliver(corrected(desk, site))["version"]
-        assert desk.read(OPERATOR, application) == held
+    with effects(desk, rejected=1):
+        refused(desk.conclude(site.rid, 1, reason_code="已確認期限"), 409, "correction_awaiting_new_version")
+    desk.deliver(corrected(desk, site))
+    assert desk.read(OPERATOR, application) == held
     with effects(desk, registration_reviews=1, outbox=1, **DONE):
-        assert desk.conclude(site.rid, version, reason_code="已確認期限").status_code == 201
+        assert desk.conclude(site.rid, 2).status_code == 201
     free = desk.read(OPERATOR, application)
     assert free["kyc_status"] == "approved"
     accepted = desk.send("company-acceptor", path, body, version=free["version"])
@@ -1307,6 +1329,264 @@ def test_c_e02_a_request_that_was_not_sent_yet_is_not_sent_after_the_cancellatio
     [job] = [row for row in repo.snapshot().jobs.values() if row.kind == "legendflow_correction_request"]
     assert (job.status, job.last_error_code, job.attempt_count) == ("completed", "correction_closed", 0)
     assert desk.notices == {}
+
+
+@contextmanager
+def stopped(status, code):
+    """The same refusal for an internal call, which has no HTTP response."""
+    with pytest.raises(DomainError) as error:
+        yield
+    assert (error.value.status, error.value.code) == (status, code), error.value.detail
+
+
+def test_c_e02_a_company_return_holds_every_later_application_until_a_new_version_is_checked():
+    """Return, cancel, apply again: the question about the customer's data is still there."""
+    desk = Desk()
+    member = desk.onboard("member-b")
+    site = desk.signup(subject="synthetic:member-b")
+    desk.deliver(contradictory(desk, site))
+    assert desk.conclude(site.rid, 1).status_code == 201
+
+    def signed():
+        return (desk.read("contract-operator", f"/contracts/{member['contract_id']}"),
+                desk.read(OPERATOR, f"/applications/{member['application_id']}"), desk.sources(site.customer)["portfolios"])
+
+    def reach_acceptance():
+        """Apply with the published commands up to the company decision, and leave that one open."""
+        seeder = Interrupted(desk.client, desk.world)
+        seeder.moment = "/company-acceptance"
+
+        def stop():
+            raise SeedError("before the company decision")
+
+        seeder.happens = stop
+        known = {row["id"] for row in desk.read(OPERATOR, f"/applications?customer_id={site.customer}")["items"]}
+        with pytest.raises(SeedError):
+            desk.onboard("member-b", seeder=seeder)
+        [application] = [row["id"] for row in desk.read(OPERATOR, f"/applications?customer_id={site.customer}")["items"] if row["id"] not in known]
+        return application
+
+    before, first = signed(), reach_acceptance()
+    ready = desk.read(OPERATOR, f"/applications/{first}")
+    assert (ready["state"], ready["kyc_status"]) == ("customer_signed", "approved")
+    decision = desk.decided(first)
+    named = {"decision_id": decision["id"], "decided_at": decision["decided_at"]}
+    with effects(desk, company_returns=1, correction_requests=1, jobs=1, notices=1, outbox=1, **DONE):
+        done = desk.returned(first, **named)
+    assert (done.status, done.data["state"], done.data["application_id"]) == (202, "correction_requested", first)
+    view = desk.review(site.rid)
+    [asked] = view["corrections"]
+    assert view["company_returns"] == [{
+        "decision_id": decision["id"], "application_id": first, "item_codes": ["horizon"], "decided_at": decision["decided_at"],
+        "registration_id": site.rid, "registration_version": 1, "correction_request_id": asked["id"], "held_reason": None}]
+    # The customer reads which answer to change. Why the company decided stays inside.
+    notice = desk.notices[asked["id"]]
+    assert (notice["requested_fields"], notice["reason_code"]) == (["horizon"], "company_return_customer_data")
+    assert "aml" not in json.dumps(notice).lower()
+    assert view["review_state"] == "awaiting_correction"
+    assert desk.read(OPERATOR, f"/applications/{first}")["kyc_status"] == "refresh_required"
+
+    # The cancellation ends the follow-up of this application only.
+    assert desk.withdraw(first, desk.read(OPERATOR, f"/applications/{first}")["version"]).status_code == 200
+    view = desk.review(site.rid)
+    assert (view["review_state"], [row["correction_request_id"] for row in view["doubts"]]) == ("doubt_unresolved", [asked["id"]])
+    assert signed() == before and before[0]["state"] == "effective"
+
+    second = reach_acceptance()
+    held = desk.read(OPERATOR, f"/applications/{second}")
+    assert held["kyc_status"] == "refresh_required"
+    with pytest.raises(AssertionError, match="gate_not_satisfied"):
+        desk.decided(second, "accept")
+    refused(desk.conclude(site.rid, 1, reason_code="承辦自行釐清"), 409, "correction_awaiting_new_version")
+    assert desk.correct(site.rid, 1, fields=["horizon"]).status_code == 202
+    desk.deliver(corrected(desk, site))
+    assert desk.read(OPERATOR, f"/applications/{second}")["kyc_status"] == "refresh_required"
+    assert desk.conclude(site.rid, 2).status_code == 201
+    assert desk.read(OPERATOR, f"/applications/{second}")["kyc_status"] == "approved"
+    assert desk.decided(second, "accept")["contract_id"]
+    assert signed()[0] == before[0] and signed()[1] == before[1]
+    # The decision stays readable next to the version it was made on.
+    assert [row["decision_id"] for row in desk.review(site.rid)["company_returns"]] == [decision["id"]]
+
+
+def test_c_e02_the_same_company_return_asks_the_customer_once(desk):
+    site = desk.signup()
+    desk.deliver(contradictory(desk, site))
+    application = desk.apply(site.customer, "new").json()["id"]
+    named = {"decision_id": str(uuid4()), "decided_at": datetime.now(timezone.utc).isoformat()}
+    with effects(desk, company_returns=1, correction_requests=1, jobs=1, notices=1, **DONE):
+        done = desk.returned(application, **named)
+    with effects(desk):
+        again = desk.returned(application, **named)
+        assert (again.data, again.idempotency_replayed) == (done.data, True)
+    with effects(desk, rejected=1), stopped(409, "idempotency_conflict"):
+        desk.returned(application, ["purpose"], **named)
+    # Another service instance, or an expired receipt, still finds the decision.
+    receipts = desk.repo.snapshot()
+    receipts.idempotency.clear()
+    desk.repo.replace_for_test(receipts)
+    with effects(desk, **DONE):
+        assert desk.returned(application, **named).data == done.data
+    with effects(desk, rejected=1), stopped(409, "idempotency_conflict"):
+        desk.returned(desk.apply(site.customer, "upgrade").json()["id"], decision_id=named["decision_id"])
+
+
+def test_c_e02_a_company_return_joins_the_open_request(desk):
+    site = desk.signup()
+    desk.deliver(contradictory(desk, site))
+    application = desk.apply(site.customer, "new").json()["id"]
+    asked = desk.correct(site.rid, 1, fields=["horizon"], reason="請確認期限").json()
+    with effects(desk, company_returns=1, **DONE):
+        assert desk.returned(application).data["correction_request_id"] == asked["id"]
+    # Only the item nobody asked about yet reaches the customer, inside the same case.
+    with effects(desk, company_returns=1, correction_requests=1, jobs=1, notices=1, **DONE):
+        more = desk.returned(application, ["horizon", "purpose"]).data["correction_request_id"]
+    assert (desk.notices[more]["requested_fields"], desk.notices[more]["supplements_request_id"]) == (["purpose"], asked["id"])
+    with effects(desk, company_returns=1, **DONE):
+        desk.returned(application, ["horizon", "purpose"])
+    # A wrong new version is a new question, although the first request is still open.
+    desk.deliver(contradictory(desk, site, 2))
+    with effects(desk, company_returns=1, correction_requests=1, jobs=1, notices=1, **DONE):
+        third = desk.returned(application).data
+    assert third["registration_version"] == 2 and desk.notices[third["correction_request_id"]]["supplements_request_id"] == asked["id"]
+    refused(desk.conclude(site.rid, 2), 409, "correction_awaiting_new_version")
+    desk.deliver(corrected(desk, site, 3))
+    assert desk.conclude(site.rid, 3).status_code == 201
+    view = desk.review(site.rid)
+    assert (view["review_state"], {row["resolution"] for row in view["corrections"]}, view["doubts"]) == ("checked", {"resolved"}, [])
+
+
+def test_c_e02_a_supplement_waits_until_the_original_request_is_confirmed(desk):
+    site = desk.signup()
+    desk.deliver(contradictory(desk, site))
+    application = desk.apply(site.customer, "new").json()["id"]
+    adapter = desk.world.service("M01", "correction_adapter")
+    adapter.failure_mode = "timeout"
+    asked = desk.correct(site.rid, 1, fields=["horizon"]).json()
+    adapter.failure_mode = None
+    with effects(desk, company_returns=1, correction_requests=1, jobs=1, **DONE):  # Nothing is sent yet.
+        more = desk.returned(application, ["purpose"]).data["correction_request_id"]
+
+    def states():
+        return [row["state"] for row in sorted(desk.review(site.rid)["corrections"], key=lambda row: row["id"] == more)]
+
+    assert states() == ["retry", "queued"]
+    state = desk.repo.snapshot()
+    state.correction_requests[desk.tenant, asked["id"]].status = "sent"
+    desk.repo.replace_for_test(state)
+    desk.world.tick()
+    assert states() == ["sent", "sent"] and list(desk.notices).count(more) == 1
+
+
+@pytest.mark.parametrize("item", ["suitability", "contract_terms", "service_capacity", "customer_signature", "start_date"])
+def test_c_e02_other_company_returns_ask_the_customer_for_nothing(desk, item):
+    site = desk.signup()
+    desk.deliver(contradictory(desk, site))
+    assert desk.conclude(site.rid, 1).status_code == 201
+    application = desk.apply(site.customer, "new").json()["id"]
+    with effects(desk):
+        done = desk.returned(application, correction_items=[item], requested_fields=None)
+        assert (done.status, done.data["state"]) == (200, "not_applicable")
+        with stopped(422, "validation_failed"):
+            desk.returned(application, correction_items=[item])
+    assert desk.review(site.rid)["review_state"] == "checked"
+    if item == "suitability":  # A decision can name both. Only the customer's data is asked for.
+        with effects(desk, company_returns=1, correction_requests=1, jobs=1, notices=1, **DONE):
+            assert desk.returned(application, correction_items=[item, "customer_data"]).status == 202
+
+
+def test_c_e02_a_company_return_is_refused_without_a_trace(desk):
+    site = desk.signup()
+    desk.deliver(contradictory(desk, site))
+    application = desk.apply(site.customer, "new").json()["id"]
+    with effects(desk):
+        for caller in ({"principal": "staff"}, {"scopes": ()}, {"scopes": ("m01:create_customer",)}):
+            with stopped(403, "forbidden"):
+                desk.returned(application, **caller)
+        # Free text could repeat why the company decided, so the entry does not take any.
+        for body in ({"note": "疑似名單命中"}, {"reason_code": "aml_hit"}, {"requested_fields": None}, {"requested_fields": []},
+                     {"decision_id": "x"}, {"decided_at": "yesterday"}, {"correction_items": []}):
+            with stopped(422, "validation_failed"):
+                desk.returned(application, **body)
+    with effects(desk, rejected=2):
+        with stopped(422, "item_not_in_original"):
+            desk.returned(application, ["aml_watchlist"])
+        with stopped(404, "resource_not_found"):
+            desk.returned(str(uuid4()))
+    # Without published questions the codes cannot be compared, so only sections and files are sent.
+    plain = desk.signup()
+    desk.deliver(desk.event(plain))
+    other = desk.apply(plain.customer, "new").json()["id"]
+    with effects(desk, rejected=1), stopped(422, "item_not_in_original"):
+        desk.returned(other, ["aml_watchlist"])
+    with effects(desk, company_returns=1, correction_requests=1, jobs=1, notices=1, **DONE):
+        desk.returned(other, ["answers_version", plain.file["asset_id"]])
+
+
+def test_c_e02_a_company_return_is_kept_when_the_customer_cannot_be_asked(desk):
+    def held(site, application, reason, **changes):
+        with effects(desk, company_returns=1, **DONE):
+            done = desk.returned(application, **changes)
+        assert (done.status, done.data["state"], done.data["held_reason"], done.data["correction_request_id"]) == (200, "held", reason, None)
+        return desk.review(site.rid)
+
+    # The website may still hold a good original.
+    site = desk.signup()
+    ref, files = missing()
+    desk.deliver(desk.event(desk.questionnaire(site, horizon="三年"), **files))
+    application = desk.apply(site.customer, "new").json()["id"]
+    view = held(site, application, "source_check_required")
+    assert (view["review_state"], view["allowed_actions"]) == ("doubt_unresolved", ["request_registration_sync_investigation"])
+    assert [(row["decision_id"], row["correction_request_id"], row["reason_code"]) for row in view["doubts"]] == [
+        (view["company_returns"][0]["decision_id"], None, "company_return_customer_data")]
+    # The repaired file does not answer the question. The operator can ask as soon as the file is known.
+    desk.world.register_asset("合成原檔還原", asset_id=ref, content="合成原檔")
+    desk.deliver(desk.event(site, **files))
+    view = desk.review(site.rid)
+    assert (view["state"], view["blockers"]) == ("validated", ["correction_awaiting_new_version"])
+    assert desk.correct(site.rid, 1, fields=["horizon"]).status_code == 202
+    desk.deliver(corrected(desk, site))
+    assert desk.conclude(site.rid, 2).status_code == 201
+
+    # The customer reopened the questionnaire. What they send next is the new version.
+    desk.deliver(desk.event(site, 3, "unsubmitted"))
+    assert held(site, application, "registration_not_submitted", fields=["attachments"])["review_state"] == "doubt_unresolved"
+    desk.deliver(corrected(desk, site, 4))
+    # A decision made before version 4 arrived says nothing about version 4.
+    old = {"decided_at": desk.stored(site.rid)[3].created_at.isoformat(), "fields": ["attachments"]}
+    assert held(site, application, "newer_version_received", **old)["review_state"] == "recheck_required"
+    assert desk.conclude(site.rid, 4).status_code == 201
+    assert held(site, application, "newer_version_received", **old)["review_state"] == "checked"
+
+    # The customer cancelled before the decision reached M01.
+    assert desk.withdraw(application).status_code == 200
+    view = held(site, application, "application_closed")
+    assert (view["review_state"], view["corrections"][-1]["resolution"]) == ("doubt_unresolved", "resolved")
+    assert len(desk.work(site.rid)) == 1
+
+
+def test_c_e02_a_company_return_waits_for_the_first_registration():
+    """A customer entered by staff has nothing on the website to correct yet."""
+    desk = Desk()
+    member = desk.onboard("member-b", stop_after="screening")
+    path = f"/applications/{member['application_id']}"
+    assert desk.read(OPERATOR, path)["kyc_status"] == "approved"
+    with effects(desk, company_returns=1, outbox=1, **DONE):
+        done = desk.returned(member["application_id"], ["phone"])
+    assert (done.data["state"], done.data["held_reason"], done.data["registration_id"]) == ("held", "no_registration", None)
+
+    def shown():
+        rows = desk.sources(member["customer_id"])["profile"]
+        return desk.read(OPERATOR, path)["kyc_status"], [row["state"] for row in rows if row["kind"] == "registration"]
+
+    assert shown() == ("refresh_required", ["awaiting_registration"])
+    site = desk.signup(subject="synthetic:member-b")
+    desk.deliver(desk.event(site, 1, "unsubmitted"))
+    assert shown()[0] == "refresh_required"
+    desk.deliver(corrected(desk, site))
+    assert shown()[0] == "refresh_required"
+    assert desk.conclude(site.rid, 2).status_code == 201
+    assert shown() == ("approved", ["checked"])
 
 
 def test_c_e02_the_cancellation_reason_and_reply_can_be_read_back(desk):

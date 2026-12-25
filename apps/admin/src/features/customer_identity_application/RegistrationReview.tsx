@@ -2,7 +2,7 @@ import { type ReactNode, useContext, useEffect, useId, useRef, useState } from "
 import { Drafts, useDraft } from "../../shell/drafts";
 import { confirmImpact, StatePanel } from "../../shell/states";
 import type { M01Api } from "./api";
-import { answerText, blockerLabel, codeLabel, reviewLabel } from "./labels";
+import { answerText, blockerLabel, codeLabel, reviewLabel, heldLabel } from "./labels";
 import type { Application, LegendFlowRegistration, ReviewWorkspace, SyncInvestigation, ViewState } from "./types";
 import { type Attempt, useCommand } from "./useCommand";
 import { failedState, isAllowed, localTime } from "./viewState";
@@ -102,8 +102,6 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
   const accepts = decides && work.blockers.length === 0;
   const issue = !fields.length ? "不接受時請在原始答案或附件勾選至少一個項目。"
     : !reason.trim() ? "不接受時請填寫理由。" : null;
-  // Accepting a version that still carries a question answers it, so the answer has to be written down.
-  const unexplained = work.doubts.length > 0 && !reason.trim() ? blockerLabel.doubt_explanation_required! : null;
   const earlier = work.versions.filter(row => row.version < work.version).map(row => row.version).reverse()
     .find(version => drafts?.has(draftKey(receipt, version)));
   const old = earlier === undefined ? null : opinion(drafts?.get(draftKey(receipt, earlier)));
@@ -112,12 +110,11 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
     const returned = conclusion === "not_accepted";
     setAttempted(conclusion);
     if (returned && issue) return document.getElementById(fields.length ? reasonId : fieldsId)?.focus();
-    if (!returned && unexplained) return document.getElementById(reasonId)?.focus();
     if (!confirmImpact({
       subject: `客戶 ${work.customer_id}・收件 ${work.registration_id}`, version: work.version, amount: "不適用",
       effective: "送出後立即生效",
       consequence: returned ? `本版不接受 ${fields.join("、")}。原始資料不變，更正要求仍須另外送出。`
-        : `完成第 ${work.version} 版核對${work.doubts.length ? `，並記錄 ${work.doubts.length} 筆疑點已釐清（${reason.trim()}）` : ""}${waiting.length ? `，並結束 ${waiting.length} 筆更正要求` : ""}。進行中的申辦恢復適用既有 KYC 決定。不代表已簽約、付款或開通。`,
+        : `完成第 ${work.version} 版核對${waiting.length ? `，並結束 ${waiting.length} 筆更正要求` : ""}。進行中的申辦恢復適用既有 KYC 決定。不代表已簽約、付款或開通。`,
     })) return;
     const body = { conclusion, ...(returned ? { item_codes: fields } : {}), ...(reason.trim() ? { reason_code: reason.trim() } : {}) };
     void review.run(body, async key => {
@@ -133,13 +130,13 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
     const body = { reason_code: work.state === "sync_failed" ? "source_sync_failed" : "local_original_unverified" };
     void transfer.run(body, key => api.requestSyncInvestigation(work.registration_id, etag, body, key));
   };
-  const problem = attempted === "accepted" ? unexplained : attempted && issue;
+  const problem = attempted === "not_accepted" && issue;
   return <>
     <p role="status"><strong>{reviewLabel[work.review_state]}</strong>・固定核對第 {work.version} 版。
       {work.blockers.length > 0 && ` 目前不能完成核對：${work.blockers.map(code => blockerLabel[code] ?? code).join("；")}。`}</p>
     {work.doubts.length > 0 && <div className="m01-callout" role="status">
-      <p><strong>申辦取消時尚未釐清的疑點</strong>　釐清前本版不可用於新承接。請寫明依據後完成核對，或提出更正要求等待新版。</p>
-      <ul>{work.doubts.map(row => <li key={row.correction_request_id}>{row.item_codes.join("、")}　{row.reason_code}　{localTime(row.raised_at)}</li>)}</ul>
+      <p><strong>尚未釐清的疑點</strong>　本版不可用於新承接，目前也沒有向客戶追問。請提出更正要求，客戶送新版並完成核對後才解除。</p>
+      <ul>{work.doubts.map(row => <li key={row.correction_request_id ?? row.decision_id}>{row.decision_id ? "公司承接退回　" : "已取消申辦的更正要求　"}{row.item_codes.join("、")}　{row.decision_id ? "" : row.reason_code + "　"}{localTime(row.raised_at)}</li>)}</ul>
     </div>}
     <div className="m01-review-grid">
       <Checklist receipt={receipt} work={work} />
@@ -150,7 +147,7 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
         {decides && <fieldset id={fieldsId} tabIndex={-1} className="m01-opinion"><legend>審查意見與理由（可編輯判斷）</legend>
           {old && <p>第 {earlier} 版未送出的意見（僅供參考）　{old.fields.join("、")}　{old.reason}</p>}
           <p>已勾選疑點 {fields.length ? fields.join("、") : "無"}。自動檢核結果不代表人工結論。</p>
-          <label>{work.doubts.length ? "理由（必填）" : "理由（不接受時必填）"}<input id={reasonId} name="review_reason" maxLength={80} value={reason}
+          <label>理由（不接受時必填）<input id={reasonId} name="review_reason" maxLength={80} value={reason}
             aria-describedby={problem ? fieldsId + "-error" : undefined}
             onChange={event => save({ reason: event.target.value })} /></label>
           {problem && <p id={fieldsId + "-error"} role="alert">{problem}</p>}
@@ -171,6 +168,7 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
       <Context receipt={receipt} work={work} />
     </div>
     <Investigations api={api} rows={work.investigations} reload={reload} />
+    <CompanyReturns work={work} />
     <Corrections api={api} work={work} fields={fields} supplement={corrects} reload={reload} />
     <History work={work} />
   </>;
@@ -299,6 +297,18 @@ function Resolution({ api, row, reload }: { api: M01Api; row: SyncInvestigation;
     <AttemptState attempt={command.attempt} title="調查結果" query={reload} /></>;
 }
 
+/** Where a question came from. The company's own reason stays with the contract decision. */
+function CompanyReturns({ work }: { work: ReviewWorkspace }) {
+  if (!work.company_returns.length) return null;
+  return <section aria-label="公司承接退回"><h4>公司承接退回的客戶資料</h4>
+    <div className="m01-table-scroll"><table className="m01-data-table">
+      <thead><tr><th>決定</th><th>申辦</th><th>待更正項目</th><th>更正追蹤</th></tr></thead>
+      <tbody>{work.company_returns.map(row => <tr key={row.decision_id}><td>{row.decision_id}<br />第 {row.registration_version} 版・{localTime(row.decided_at)}</td>
+        <td>{row.application_id}</td><td>{row.item_codes.join("、")}</td>
+        <td>{row.correction_request_id ? `併入要求 ${row.correction_request_id}` : heldLabel[row.held_reason ?? ""] ?? row.held_reason}</td></tr>)}</tbody></table></div>
+  </section>;
+}
+
 function Corrections({ api, work, fields, supplement, reload }: {
   api: M01Api; work: ReviewWorkspace; fields: string[]; supplement: boolean; reload: () => void;
 }) {
@@ -377,7 +387,7 @@ function CancelApplication({ api, customerId, reload }: { api: M01Api; customerI
   const cancel = (close: () => void) => {
     const row = state?.kind === "ready" && state.value.find(item => item.id === chosen);
     if (!row || !reason.trim() || !confirmImpact({ subject: `申辦 ${row.id}`, version: row.version, amount: "已付款項由財務另行處理",
-      effective: "送出後立即生效", consequence: "只取消這一件申辦。客戶歷史、其他申辦與有效契約不受影響。未釐清的疑點會保留，釐清前不可用於新承接。" })) return;
+      effective: "送出後立即生效", consequence: "只取消這一件申辦。客戶歷史、其他申辦與有效契約不受影響。未釐清的疑點會保留，客戶送新版並完成核對前不可用於新承接。" })) return;
     const body = { reason_code: reason.trim(), ...(reply.trim() ? { note: reply.trim() } : {}) };
     close();
     void command.run({ id: row.id, ...body }, key => api.withdrawApplication(row.id, `"${row.version}"`, body, key));
@@ -402,7 +412,7 @@ function History({ work }: { work: ReviewWorkspace }) {
     ...work.checks.map(row => ({ at: row.checked_at, version: row.registration_version,
       text: `系統重新檢核・${row.inconsistency_codes.map(code => codeLabel[code] ?? code).join("、") || "通過"}` })),
     ...work.reviews.map(row => ({ at: row.reviewed_at, version: row.registration_version,
-      text: `${row.conclusion === "accepted" ? "人工核對完成" : `不接受 ${row.item_codes.join("、")}`}・${row.reviewer_id}・${row.reason_code ?? ""}${row.settled_correction_ids.length ? `・釐清 ${row.settled_correction_ids.length} 筆疑點` : ""}（${row.ruleset_version}）` })),
+      text: `${row.conclusion === "accepted" ? "人工核對完成" : `不接受 ${row.item_codes.join("、")}`}・${row.reviewer_id}・${row.reason_code ?? ""}（${row.ruleset_version}）` })),
   ].sort((a, b) => a.at.localeCompare(b.at));
   return <details><summary>版本與核對紀錄（{rows.length}）</summary><table className="m01-data-table"><thead><tr><th>時間</th><th>版本</th><th>紀錄</th></tr></thead>
     <tbody>{rows.map((row, index) => <tr key={index}><td>{localTime(row.at)}</td><td>第 {row.version} 版</td><td>{row.text}</td></tr>)}</tbody></table></details>;

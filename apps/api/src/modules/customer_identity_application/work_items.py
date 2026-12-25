@@ -37,7 +37,7 @@ def _project(page: Mapping[str, Any]) -> Iterable[WorkItem]:
         elif row["review_state"] == "recheck_required":
             reason, step = reason + "・須重新核對", "與前次核對內容比較後重新核對"
         elif row["review_state"] == "doubt_unresolved":
-            reason, step = reason + "・申辦已取消但疑點未釐清", "寫明依據重新核對，或提出更正要求"
+            reason, step = reason + "・疑點未釐清", "提出更正要求，等待客戶送新版"
         elif row["review_state"] == "not_accepted":
             reason, step = reason + "・本版不接受", "依不接受項目提出更正"
         if row.get("has_open_correction"):

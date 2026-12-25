@@ -212,7 +212,6 @@ export interface RegistrationReview {
   item_codes: string[];
   reason_code: string | null;
   ruleset_version: string;
-  settled_correction_ids: string[];
   reviewed_at: string;
 }
 
@@ -250,8 +249,10 @@ export interface ReviewWorkspace {
   conflicts: Array<{ id: string; kept_version: number | null; event_id: string; event_version: number; code: string;
     answers_version: string | null; answer_snapshot_asset_id: string | null; answer_sha256: string | null; received_at: string }>;
   investigations: SyncInvestigation[];
-  /** Questions a cancelled application left open on this version. Accepting it answers them. */
-  doubts: Array<{ correction_request_id: string; item_codes: string[]; reason_code: string; raised_at: string }>;
+  /** Open questions nobody is asking the customer about. Only a new version answers them. */
+  doubts: Array<{ correction_request_id: string | null; decision_id: string | null; item_codes: string[]; reason_code: string; raised_at: string }>;
+  company_returns: Array<{ decision_id: string; application_id: string; item_codes: string[]; decided_at: string;
+    registration_id: string; registration_version: number; correction_request_id: string | null; held_reason: string | null }>;
   corrections: Array<RegistrationCorrectionRequest & { original_registration_version: number | null; note: string | null }>;
   answers: AnswerSheet[];
   customer_messages: { status: "available" | "unavailable";

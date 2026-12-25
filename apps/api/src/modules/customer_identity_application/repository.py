@@ -12,6 +12,7 @@ from .domain import (
     ActorContext,
     Application,
     AuditEvent,
+    CompanyReturn,
     Consent,
     Customer,
     ExternalIdentity,
@@ -67,6 +68,8 @@ class StoreState:
     registration_events: MutableMapping[tuple[str, str], tuple[str, str, int]] = field(default_factory=dict)
     registration_latest_versions: MutableMapping[tuple[str, str], int] = field(default_factory=dict)
     correction_requests: MutableMapping[tuple[str, str], RegistrationCorrectionRequest] = field(default_factory=dict)
+    # By M02 decision.
+    company_returns: MutableMapping[tuple[str, str], CompanyReturn] = field(default_factory=dict)
     registration_reviews: MutableMapping[tuple[str, str], RegistrationReview] = field(default_factory=dict)
     registration_checks: MutableMapping[tuple[str, str], RegistrationCheck] = field(default_factory=dict)
     registration_conflicts: MutableMapping[tuple[str, str], RegistrationConflict] = field(default_factory=dict)
@@ -117,34 +120,53 @@ class StoreState:
             key=lambda row: row.created_at,
         )
 
-    def open_doubts(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
-        """Questions about this version that a cancelled application ended without an answer.
+    def open_doubts(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest | CompanyReturn]:
+        """Questions about this version that nobody is asking the customer about.
 
-        The customer is no longer asked, but the question stays until an
-        acceptance explains it or a new version arrives.
+        Cancelling an application ends the follow-up, and a company return can come
+        when nobody may be asked. Only a new version answers either of them.
         """
-        settled = {ref for row in self.of_registration(self.registration_reviews, registration) for ref in row.settled_correction_ids}
-        return [row for row in self.corrections(registration)
-                if row.resolution == "application_withdrawn" and row.id not in settled
-                and (row.original_registration_version or registration.version) >= registration.version]
+        return [
+            *(row for row in self.corrections(registration) if row.resolution == "application_withdrawn"
+              and (row.original_registration_version or registration.version) >= registration.version),
+            *(row for row in self.of_registration(self.company_returns, registration)
+              if row.correction_request_id is None and row.registration_version >= registration.version),
+        ]
+
+    def returns_without_receipt(self, tenant_id: str, customers: set[str]) -> list[CompanyReturn]:
+        """Company returns made before the website sent anything for this person.
+
+        They hold until a person accepts something the website sent afterwards.
+        """
+        waiting = [row for (tenant, _), row in self.company_returns.items()
+                   if tenant == tenant_id and row.customer_id in customers and row.registration_id is None]
+        if not waiting:
+            return []
+        accepted = [
+            self.registrations[(tenant_id, review.registration_id, review.registration_version)].created_at
+            for registration in self.latest_registrations(tenant_id, customers)
+            for review in self.of_registration(self.registration_reviews, registration) if review.conclusion == "accepted"
+        ]
+        return [row for row in waiting if not any(received > row.decided_at for received in accepted)]
 
     def version_accepted(self, registration: LegendFlowRegistration) -> bool:
-        """A person accepted exactly this version, and nothing raised since is still unanswered."""
+        """A person accepted exactly this version. That is not taken back, see ``open_doubts`` for what came later."""
         return any(row.conclusion == "accepted" and row.registration_version == registration.version
-                   for row in self.of_registration(self.registration_reviews, registration)) and not self.open_doubts(registration)
+                   for row in self.of_registration(self.registration_reviews, registration))
 
     def review_state(self, registration: LegendFlowRegistration, corrections: bool = True) -> str:
         """Where the latest version stands. Readers who may not see corrections must not infer one from this."""
         if corrections and any((row.original_registration_version or registration.version) >= registration.version
                                for row in self.open_corrections(registration)):
             return "awaiting_correction"
-        if self.version_accepted(registration):
+        doubted = bool(self.open_doubts(registration))
+        if corrections and doubted:
+            return "doubt_unresolved"
+        if self.version_accepted(registration) and not doubted:
             return "checked"
         reviews = self.of_registration(self.registration_reviews, registration)
         if [row.conclusion for row in reviews if row.registration_version == registration.version][-1:] == ["not_accepted"]:
             return "not_accepted"
-        if corrections and self.open_doubts(registration):
-            return "doubt_unresolved"
         return "recheck_required" if any(row.conclusion == "accepted" for row in reviews) else "awaiting_review"
 
     def latest_registrations(self, tenant_id: str, customers: set[str]) -> list[LegendFlowRegistration]:
@@ -157,11 +179,12 @@ class StoreState:
         return list(latest.values())
 
     def registration_unchecked(self, tenant_id: str, customers: set[str]) -> bool:
-        """The website sent something for this person that nobody has accepted in its latest version.
+        """The one rule for a new acceptance: nothing about this person's website data is still open.
 
-        An account that never got past registration on the website has sent nothing yet.
+        The latest version of everything the website sent must be accepted, without a later
+        question. An account that never got past registration on the website has sent nothing yet.
         """
-        return any(
+        return bool(self.returns_without_receipt(tenant_id, customers)) or any(
             self.review_state(latest) != "checked" and any(
                 row.submission_state != "unsubmitted" for (tenant, registration_id, _), row in self.registrations.items()
                 if tenant == tenant_id and registration_id == latest.id

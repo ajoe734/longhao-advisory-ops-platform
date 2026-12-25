@@ -452,8 +452,6 @@ class RegistrationReview:
     reason_code: str | None
     ruleset_version: str
     created_at: datetime
-    # Correction requests a cancelled application left unanswered, and this acceptance explains.
-    settled_correction_ids: list[str] = field(default_factory=list)
 
     def to_api(self) -> dict[str, Any]:
         return {
@@ -465,8 +463,43 @@ class RegistrationReview:
             "item_codes": list(self.item_codes),
             "reason_code": self.reason_code,
             "ruleset_version": self.ruleset_version,
-            "settled_correction_ids": list(self.settled_correction_ids),
             "reviewed_at": wire_time(self.created_at),
+        }
+
+
+@dataclass(frozen=True)
+class CompanyReturn:
+    """A company decision that sent an application back because of the customer's own data.
+
+    The decision stays in M02. This keeps which application and items it named, so the question
+    outlives the application. ``registration_version`` is the version the decision was made on.
+    """
+
+    decision_id: str
+    tenant_id: str
+    application_id: str
+    customer_id: str
+    item_codes: list[str]
+    decided_at: datetime
+    # None when the website had sent nothing for this person yet.
+    registration_id: str | None
+    registration_version: int | None
+    # The request that asks the customer. None while nobody is asked, and then held_reason says why.
+    correction_request_id: str | None
+    held_reason: str | None
+    recorded_by: str
+    created_at: datetime
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "decision_id": self.decision_id,
+            "application_id": self.application_id,
+            "item_codes": list(self.item_codes),
+            "decided_at": wire_time(self.decided_at),
+            "registration_id": self.registration_id,
+            "registration_version": self.registration_version,
+            "correction_request_id": self.correction_request_id,
+            "held_reason": self.held_reason,
         }
 
 

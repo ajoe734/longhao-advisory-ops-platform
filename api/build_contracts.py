@@ -260,9 +260,9 @@ INCONSISTENCIES=arr(string(maxlen=80),0,30)
 add('LegendFlowRegistrationSummary',{'id':U,'customer_id':U,'version':POS,'event_id':U,'event_version':POS,'answers_version':nullable(string(maxlen=80)),'submission_state':enum('unsubmitted','submitted','sync_failed'),'state':RECEIPT_STATE,'occurred_at':T,'created_at':T,'review_state':REVIEW_STATE,'has_source_conflict':B,'has_open_investigation':B,'identity_review_pending':B,'has_open_correction':B},
  ['id','customer_id','version','event_id','event_version','answers_version','submission_state','state','occurred_at','created_at','review_state','has_source_conflict','has_open_investigation','identity_review_pending'],'has_open_correction 只對 cms_operator 提供，其他讀者必須省略。')
 add('LegendFlowRegistrationSummaryPage',{'items':arr(ref('LegendFlowRegistrationSummary'),0,200),'next_cursor':nullable(string(maxlen=1024)),'as_of':T})
-add('RegistrationReviewRequest',{'conclusion':enum('accepted','not_accepted'),'item_codes':arr(string(maxlen=80),0,20),'reason_code':string(maxlen=80)},['conclusion'],'not_accepted 必須指定項目及理由。本版有未釐清疑點（doubts）時，accepted 也必須附理由。')
+add('RegistrationReviewRequest',{'conclusion':enum('accepted','not_accepted'),'item_codes':arr(string(maxlen=80),0,20),'reason_code':string(maxlen=80)},['conclusion'],'not_accepted 必須指定項目及理由。')
 S['RegistrationReviewRequest']['allOf']=[{'if':{'properties':{'conclusion':{'const':'not_accepted'}},'required':['conclusion']},'then':{'required':['item_codes','reason_code'],'properties':{'item_codes':{'minItems':1}}}}]
-add('RegistrationReview',{'id':U,'registration_id':U,'registration_version':POS,'reviewer_id':U,'conclusion':enum('accepted','not_accepted'),'item_codes':arr(string(maxlen=80),0,20),'reason_code':nullable(string(maxlen=80)),'ruleset_version':string(maxlen=80),'settled_correction_ids':arr(U,0,1000),'reviewed_at':T})
+add('RegistrationReview',{'id':U,'registration_id':U,'registration_version':POS,'reviewer_id':U,'conclusion':enum('accepted','not_accepted'),'item_codes':arr(string(maxlen=80),0,20),'reason_code':nullable(string(maxlen=80)),'ruleset_version':string(maxlen=80),'reviewed_at':T})
 add('SyncInvestigationRequest',{'reason_code':string(maxlen=80)})
 add('SyncInvestigationResolution',{'outcome':enum('repaired','source_damaged'),'reason_code':string(maxlen=80)})
 resource('SyncInvestigation',{'registration_id':U,'registration_version':POS,'source_event_id':U,'asset_ids':arr(U,0,31),'reason_code':string(maxlen=80),'requested_by':U,'state':enum('open','repaired','source_damaged','superseded'),'resolution_reason':nullable(string(maxlen=80)),'resolved_by':nullable(U),'resolved_at':nullable(T)})
@@ -273,11 +273,12 @@ add('RegistrationReviewWorkspace',{'registration_id':U,'tenant_id':U,'customer_i
  'checks':arr(obj({'id':U,'registration_version':POS,'state':RECEIPT_STATE,'inconsistency_codes':INCONSISTENCIES,'checked_at':T}),0,1000),
  'conflicts':arr(obj({'id':U,'kept_version':nullable(POS),'event_id':U,'event_version':POS,'code':enum('registration_event_payload_mismatch','registration_version_conflict'),'answers_version':nullable(string(maxlen=80)),'answer_snapshot_asset_id':nullable(U),'answer_sha256':nullable(SHA),'received_at':T}),0,1000),
  'investigations':arr(ref('SyncInvestigation'),0,1000),
- 'doubts':arr(obj({'correction_request_id':U,'item_codes':arr(string(maxlen=80),1,20),'reason_code':string(maxlen=80),'raised_at':T}),0,1000),
+ 'doubts':arr(obj({'correction_request_id':nullable(U),'decision_id':nullable(U),'item_codes':arr(string(maxlen=80),1,20),'reason_code':string(maxlen=80),'raised_at':T}),0,1000),
+ 'company_returns':arr(obj({'decision_id':U,'application_id':U,'item_codes':arr(string(maxlen=80),1,20),'decided_at':T,'registration_id':U,'registration_version':POS,'correction_request_id':nullable(U),'held_reason':nullable(enum('newer_version_received','registration_not_submitted','source_check_required','application_closed'))}),0,1000),
  'corrections':arr(ref('RegistrationCorrectionCase'),0,1000),
  'answers':arr(obj({'registration_version':POS,'answers_version':nullable(string(maxlen=80)),'status':enum('available','unstructured','unverified','restricted'),'items':arr(ref('QuestionAnswer'),0,150)}),0,2),
  'customer_messages':nullable(obj({'status':enum('available','unavailable'),'items':arr(obj({'case_id':U,'state':string(maxlen=40),'category':string(maxlen=80),'opened_at':T}),0,200)}))},
- d='answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。doubts 是申辦取消時未獲答覆的更正要求，只提供給可作結論的角色。conflicts 的 kept_version 是被牴觸的已收版本，未保存該版時為 null。')
+ d='answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。doubts 是本版尚未釐清、目前也沒有向客戶追問的疑點，來自已取消申辦的更正要求（correction_request_id）或公司承接退回（decision_id）。doubts 不為空時本版不能完成核對，只有新版核對完成才解除。company_returns 是承接人以客戶資料退回的決定。兩者只提供給可作結論的角色。conflicts 的 kept_version 是被牴觸的已收版本，未保存該版時為 null。')
 add('Customer360Source',{'source':enum('contracts','profile','portfolios','signals','opportunities','services','finance'),'source_status':enum('available','degraded','stale'),'last_success_at':nullable(T),'items':nullable(arr({'type':'object','additionalProperties':True},0,200)),'error_code':nullable(string(maxlen=100))})
 add('Customer360',{'customer':ref('Customer'),'sources':arr(ref('Customer360Source'),0,10),'identity_review':obj({'pending':B,'case_ids':arr(U,0,200)})})
 # M02

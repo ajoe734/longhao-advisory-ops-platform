@@ -4,7 +4,7 @@ export const reviewLabel: Record<ReviewState, string> = {
   awaiting_review: "待人工核對",
   recheck_required: "先前已核對，須重新核對",
   awaiting_correction: "等待客戶更正",
-  doubt_unresolved: "申辦已取消，疑點尚未釐清",
+  doubt_unresolved: "疑點尚未釐清，須由新版解除",
   not_accepted: "本版不接受",
   checked: "已完成核對",
 };
@@ -26,10 +26,9 @@ export const blockerLabel: Record<string, string> = {
   source_check_required: "來源原件尚未查明，請先轉同步調查",
   content_unresolved: "仍有未釐清的內容疑點，請提出更正",
   source_conflict_open: "同版內容衝突，等待來源送回可驗證版本",
-  correction_awaiting_new_version: "更正要求未結，等待客戶在網站提交新版",
+  correction_awaiting_new_version: "本版疑點未釐清，須等客戶在網站提交新版",
   identity_review_pending: "身分待釐清，完成覆核後再核對",
   review_already_recorded: "本版已完成核對",
-  doubt_explanation_required: "本版有未釐清的疑點，請寫明重新核對的依據",
   item_not_in_original: "所選項目不在客戶原始答案中",
   correction_not_open: "原更正要求已結案，請重新讀取",
   correction_notice_unconfirmed: "前一則通知結果待查，查明前不再送出",
@@ -47,6 +46,14 @@ export const blockerLabel: Record<string, string> = {
   merge_impact_unavailable: "契約或款項來源暫時無法取得，不能核准",
   merge_ownership_unresolved: "兩邊都有未了結的契約或款項，須先由契約與財務人員完成歸屬",
   merge_retention_blocked: "保存或法律保留政策禁止合併",
+};
+
+/** Why a company return did not ask the customer at once. */
+export const heldLabel: Record<string, string> = {
+  newer_version_received: "退回時客戶已送新版，核對新版即可",
+  registration_not_submitted: "客戶正在網站修改，尚未提交",
+  source_check_required: "來源原件尚未查明，查明後再提出更正",
+  application_closed: "申辦已結束，未向客戶追問",
 };
 
 export function answerText(row?: QuestionAnswer) {

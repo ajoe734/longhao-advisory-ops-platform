@@ -169,6 +169,13 @@ def test_reasons_and_open_questions_follow_the_contract(desk):
     view = valid("RegistrationReviewWorkspace", desk.review(site.rid))
     assert (view["review_state"], [row["correction_request_id"] for row in view["doubts"]]) == ("doubt_unresolved", [asked["id"]])
     valid("LegendFlowRegistrationSummaryPage", desk.read(OPERATOR, "/legendflow/registrations?review_state=doubt_unresolved"))
-    done = valid("RegistrationReview", desk.conclude(site.rid, 1, reason_code="已確認期限").json())
-    assert done["settled_correction_ids"] == [asked["id"]]
+    refused(desk.conclude(site.rid, 1, reason_code="已確認期限"), 409, "correction_awaiting_new_version")
+    # A company return is the same kind of question, and names the decision it came from.
+    again = desk.apply(site.customer, "new").json()
+    desk.returned(again["id"])
+    view = valid("RegistrationReviewWorkspace", desk.review(site.rid))
+    assert (view["review_state"], view["company_returns"][0]["application_id"]) == ("awaiting_correction", again["id"])
+    desk.questionnaire(site, horizon="十年")
+    desk.deliver(desk.event(site, 2))
+    valid("RegistrationReview", desk.conclude(site.rid, 2).json())
     assert desk.review(site.rid)["review_state"] == "checked"

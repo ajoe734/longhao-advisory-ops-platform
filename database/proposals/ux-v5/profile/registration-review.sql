@@ -40,9 +40,37 @@ CREATE TABLE customer.merge_case_statement (
     CHECK (role = 'review' OR jsonb_array_length(evidence_asset_ids) > 0)
 );
 
+-- A company decision in M02 that named the customer's own data. The question about
+-- registration_version stays until a later version is accepted, also when the application is
+-- cancelled. decision_id is M02's and may be recorded here first, so it is not a foreign key.
+CREATE TABLE customer.company_return (
+    tenant_id uuid NOT NULL,
+    decision_id uuid NOT NULL,
+    application_id uuid NOT NULL,
+    customer_id uuid NOT NULL,
+    item_codes jsonb NOT NULL CHECK (jsonb_typeof(item_codes) = 'array' AND jsonb_array_length(item_codes) BETWEEN 1 AND 20),
+    decided_at timestamptz NOT NULL,
+    -- NULL when the website had sent nothing for this person yet.
+    registration_id uuid,
+    registration_version bigint,
+    -- The request that asks the customer. Without one, held_reason says why nobody is asked.
+    correction_request_id uuid,
+    held_reason text CHECK (held_reason IN ('no_registration','newer_version_received','registration_not_submitted',
+                                            'source_check_required','application_closed')),
+    recorded_by uuid NOT NULL,
+    created_at timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id, decision_id),
+    FOREIGN KEY (tenant_id, application_id) REFERENCES customer.application(tenant_id, id),
+    FOREIGN KEY (tenant_id, customer_id) REFERENCES customer.customer(tenant_id, id),
+    FOREIGN KEY (tenant_id, registration_id, registration_version) REFERENCES customer.registration_version(tenant_id, id, event_version),
+    FOREIGN KEY (tenant_id, correction_request_id) REFERENCES customer.correction_request(tenant_id, id),
+    FOREIGN KEY (tenant_id, recorded_by) REFERENCES core.actor(tenant_id, id),
+    CHECK (num_nonnulls(correction_request_id, held_reason) = 1),
+    CHECK (num_nonnulls(registration_id, registration_version) = CASE WHEN held_reason = 'no_registration' THEN 0 ELSE 2 END)
+);
+
 -- One person's conclusion on one received version. A later version needs its own. A version is
--- accepted once. It is accepted again only to answer correction requests that a cancelled
--- application left open, and settled_correction_ids names them.
+-- accepted once, and a later question is answered by a new version only.
 CREATE TABLE customer.registration_review (
     tenant_id uuid NOT NULL,
     id uuid NOT NULL,
@@ -53,17 +81,14 @@ CREATE TABLE customer.registration_review (
     item_codes jsonb NOT NULL CHECK (jsonb_typeof(item_codes) = 'array'),
     reason_code text CHECK (length(reason_code) BETWEEN 1 AND 80),
     ruleset_version text NOT NULL,
-    settled_correction_ids jsonb NOT NULL CHECK (jsonb_typeof(settled_correction_ids) = 'array'),
     created_at timestamptz NOT NULL,
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, registration_id, registration_version) REFERENCES customer.registration_version(tenant_id, id, event_version),
     FOREIGN KEY (tenant_id, reviewer_id) REFERENCES core.actor(tenant_id, id),
-    CHECK (conclusion = 'accepted' OR (reason_code IS NOT NULL AND jsonb_array_length(item_codes) > 0)),
-    CHECK (settled_correction_ids = '[]' OR (conclusion = 'accepted' AND reason_code IS NOT NULL))
+    CHECK (conclusion = 'accepted' OR (reason_code IS NOT NULL AND jsonb_array_length(item_codes) > 0))
 );
 CREATE UNIQUE INDEX m01_accepted_version ON customer.registration_review
-    (tenant_id, registration_id, registration_version)
-    WHERE conclusion = 'accepted' AND settled_correction_ids = '[]';
+    (tenant_id, registration_id, registration_version) WHERE conclusion = 'accepted';
 
 -- A repeated automatic check of the same received version, for example after a file was repaired.
 CREATE TABLE customer.registration_check (
@@ -132,7 +157,7 @@ CREATE UNIQUE INDEX m01_open_investigation ON customer.sync_investigation(tenant
 DO $m01$
 DECLARE name text;
 BEGIN
-    FOREACH name IN ARRAY ARRAY['merge_case_statement','registration_review','registration_check','registration_conflict','sync_investigation'] LOOP
+    FOREACH name IN ARRAY ARRAY['merge_case_statement','company_return','registration_review','registration_check','registration_conflict','sync_investigation'] LOOP
         EXECUTE format('ALTER TABLE customer.%I ENABLE ROW LEVEL SECURITY', name);
         EXECUTE format('ALTER TABLE customer.%I FORCE ROW LEVEL SECURITY', name);
         EXECUTE format('CREATE POLICY tenant_isolation ON customer.%I USING (tenant_id = core.current_tenant_id()) WITH CHECK (tenant_id = core.current_tenant_id())', name);
@@ -145,8 +170,8 @@ BEGIN
 END
 $m01$;
 
-GRANT SELECT, INSERT ON customer.merge_case_statement, customer.registration_review, customer.registration_check,
-    customer.registration_conflict, customer.sync_investigation TO longhao_m01;
+GRANT SELECT, INSERT ON customer.merge_case_statement, customer.company_return, customer.registration_review,
+    customer.registration_check, customer.registration_conflict, customer.sync_investigation TO longhao_m01;
 GRANT UPDATE (resolution, resolution_ref, resolved_by, resolved_at) ON customer.correction_request TO longhao_m01;
 GRANT UPDATE (status, resolution_reason, resolved_by, resolved_at) ON customer.sync_investigation TO longhao_m01;
 COMMIT;

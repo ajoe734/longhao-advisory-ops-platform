@@ -17058,7 +17058,7 @@ components:
           maxLength: 80
       required:
       - conclusion
-      description: not_accepted 必須指定項目及理由。本版有未釐清疑點（doubts）時，accepted 也必須附理由。
+      description: not_accepted 必須指定項目及理由。
       allOf:
       - if:
           properties:
@@ -17101,11 +17101,6 @@ components:
         ruleset_version:
           type: string
           maxLength: 80
-        settled_correction_ids:
-          type: array
-          items: *id001
-          minItems: 0
-          maxItems: 1000
         reviewed_at: *id013
       required:
       - id
@@ -17116,7 +17111,6 @@ components:
       - item_codes
       - reason_code
       - ruleset_version
-      - settled_correction_ids
       - reviewed_at
     SyncInvestigationRequest:
       type: object
@@ -17333,7 +17327,14 @@ components:
             type: object
             additionalProperties: false
             properties:
-              correction_request_id: *id001
+              correction_request_id:
+                anyOf:
+                - *id001
+                - type: 'null'
+              decision_id:
+                anyOf:
+                - *id001
+                - type: 'null'
               item_codes:
                 type: array
                 items:
@@ -17347,9 +17348,52 @@ components:
               raised_at: *id013
             required:
             - correction_request_id
+            - decision_id
             - item_codes
             - reason_code
             - raised_at
+          minItems: 0
+          maxItems: 1000
+        company_returns:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              decision_id: *id001
+              application_id: *id001
+              item_codes:
+                type: array
+                items:
+                  type: string
+                  maxLength: 80
+                minItems: 1
+                maxItems: 20
+              decided_at: *id013
+              registration_id: *id001
+              registration_version: *id015
+              correction_request_id:
+                anyOf:
+                - *id001
+                - type: 'null'
+              held_reason:
+                anyOf:
+                - type: string
+                  enum:
+                  - newer_version_received
+                  - registration_not_submitted
+                  - source_check_required
+                  - application_closed
+                - type: 'null'
+            required:
+            - decision_id
+            - application_id
+            - item_codes
+            - decided_at
+            - registration_id
+            - registration_version
+            - correction_request_id
+            - held_reason
           minItems: 0
           maxItems: 1000
         corrections:
@@ -17441,11 +17485,12 @@ components:
       - conflicts
       - investigations
       - doubts
+      - company_returns
       - corrections
       - answers
       - customer_messages
-      description: answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。doubts 是申辦取消時未獲答覆的更正要求，只提供給可作結論的角色。conflicts
-        的 kept_version 是被牴觸的已收版本，未保存該版時為 null。
+      description: answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。doubts 是本版尚未釐清、目前也沒有向客戶追問的疑點，來自已取消申辦的更正要求（correction_request_id）或公司承接退回（decision_id）。doubts
+        不為空時本版不能完成核對，只有新版核對完成才解除。company_returns 是承接人以客戶資料退回的決定。兩者只提供給可作結論的角色。conflicts 的 kept_version 是被牴觸的已收版本，未保存該版時為 null。
     Customer360Source:
       type: object
       additionalProperties: false
