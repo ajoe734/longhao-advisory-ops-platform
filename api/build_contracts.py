@@ -1105,6 +1105,11 @@ DECISION_CODE = {'type':'string','pattern':r'^[A-Za-z0-9._:-]{1,100}$'}
 DECISION_SOURCE_REASON = enum('DECISION_SOURCE_SCOPE','DECISION_MEMBER_BINDING_MISSING','DECISION_MEMBER_BINDING_MISMATCH',
     'DECISION_MEMBER_BINDING_INACTIVE','DECISION_MEMBER_BINDING_EXPIRED','DECISION_SOURCE_WITHDRAWN',
     'DECISION_SOURCE_EXPIRED','DECISION_SOURCE_QUERY_UNKNOWN','DECISION_SOURCE_RESPONSE_INVALID','DECISION_MEMBER_BINDING_CHANGED')
+# A first receipt is also kept when its own content is refused. The last code covers absent required values only.
+DECISION_QUARANTINE_REASON = enum(*DECISION_SOURCE_REASON['enum'],'DECISION_RATIONALE_REQUIRED','DECISION_EVIDENCE_INVALID',
+    'DECISION_TIME_ORDER','DECISION_DIRECTION_MISMATCH','DECISION_HOLDINGS_INVALID','DECISION_SCHEMA_INVALID')
+DECISION_CORRECTION_FIELD = enum('schema_version','portfolio','instrument','decision_type','rationale','data_at','decided_at',
+    'executed_at','research_at','before','after','evidence')
 add('DecisionPortfolioRef',{'kind':DECISION_KIND,'portfolio_ref':DECISION_CODE,'agent_ref':DECISION_CODE,
     'owner_ref':DECISION_CODE,'pool_ref':nullable(DECISION_CODE),'agent_ref_version':DECISION_CODE},
     ['kind','portfolio_ref','agent_ref','owner_ref','pool_ref'])
@@ -1173,9 +1178,11 @@ add('DecisionCaseSummary',{'source_block':nullable(ref('DecisionSourceBlock')),'
     'next_step':ref('DecisionNextStep')})
 add('DecisionMemberBinding',{'member_id':U,'customer_id':U,'approved_agent_ref':DECISION_CODE,'approved_agent_version':DECISION_CODE,
     'authorization_id':U,'authorization_version':POS,'profile_id':U,'profile_version':POS,'entitlement_id':U,'entitlement_version':POS})
-add('DecisionSourceQuarantine',{'event_id':U,'payload_sha256':SHA,'reason_code':DECISION_SOURCE_REASON,
+add('DecisionSourceQuarantine',{'event_id':U,'payload_sha256':SHA,'reason_code':DECISION_QUARANTINE_REASON,
     'received_at':T,'resolved_at':nullable(T),'correlation_id':U,'source_time':nullable(T),
-    'portfolio_kind':DECISION_KIND,'event_version':nullable(POS),'system_classes':arr(DECISION_ANOMALY_CLASS,0,4)})
+    'portfolio_kind':DECISION_KIND,'event_version':nullable(POS),'system_classes':arr(DECISION_ANOMALY_CLASS,0,4),
+    'correction_fields':arr(DECISION_CORRECTION_FIELD,0,12)},
+    d='建案前被拒的收件，每個內容摘要一筆。correction_fields 為來源須更正或補上的事件欄位，由來源身分或歸屬造成者為空。同一事件成功建案時全部解除，原因與收件時間保留。')
 add('DecisionSourceBlock',{'reason_code':DECISION_SOURCE_REASON,'event_version':nullable(POS),
     'source_version':nullable(POS),'source_time':nullable(T),'blocked_at':T,'resolved_at':nullable(T)},
     d='既有案件在接案後才被來源權威判定過期或撤銷時的終態證據，獨立於新事件入件的 source_quarantine。')
