@@ -1919,6 +1919,32 @@ export async function runBrowserOperations(args) {
           v3Ready.getByRole("button", { name: "凍結此版本", exact: true }).click(),
         ]);
         ctx.interact("click", "凍結此版本 (v3)");
+        if (freezeRes.status() === 422) {
+          const errBanner = ctx.page.locator('[role="alert"]').first();
+          await errBanner.waitFor().catch(() => {});
+          await errBanner.scrollIntoViewIfNeeded().catch(() => {});
+          const errText = normalizeText(await errBanner.innerText().catch(() => ""));
+          const errBody = await freezeRes.json().catch(() => ({}));
+          ctx.item.original_ids = {
+            review_case_id: draftCaseId,
+            report_id: uploadedReportId,
+            v2_id: v2Id,
+            v3_id: v3Id,
+            freeze_http_status: 422,
+            error_code: errBody.code ?? null,
+          };
+          await ctx.after();
+          throw new ProductDefectError(
+            `v3 已獲專業與法遵雙覆核核准且「凍結此版本」按鈕已啟用，但按下後 POST /api/v1/report-versions/${v3Id}/freeze 回傳 422（ReportVersionsScreen.freeze 送出凍結前必為空陣列的 required_review_ids，後端要求 1–10 筆）。${errText ? " 畫面訊息：" + errText : ""}`,
+            {
+              productCard: "UX4-RESEARCH / M07",
+              productFile: "apps/admin/src/screens/research.tsx & apps/api/src/modules/report_signature/service.py",
+              devFixCommit: "未修正（截至 dev 0f73cebd，HEAD 之 research.tsx:287-295 與 service.py 仍相同）",
+              expected: "POST /api/v1/report-versions/{id}/freeze HTTP 200 且 state=ready_to_sign",
+              actual: `HTTP 422（code=${errBody.code ?? "validation_error"}；畫面顯示需求覆核 0 筆）`,
+            },
+          );
+        }
         ctx.check("freeze_v3_200", freezeRes.status() === 200, 200, freezeRes.status());
         const frozen = await freezeRes.json();
         ctx.check("v3_ready_to_sign", frozen.state === "ready_to_sign", "ready_to_sign", frozen.state);
