@@ -41,11 +41,11 @@ from modules.analytics.domain import CHAINS, CostInput, CostStatement, Evidence,
 from modules.analytics.mock_facts import MockFacts
 from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
-from modules.crm.synthetic_sources import SyntheticSourceInputs
+from modules.crm.synthetic_sources import WINDOWS, SyntheticSourceInputs
 from modules.finance_control.domain import canonical_hash
 from modules.subscriptions.service import PLANS
 from qa.test_ux_v4_analytics import PATH, QUERY, auth, index, live_period, read, response_contract
-from qa.test_ux_v4_crm import actor_for, case_path, generate
+from qa.test_ux_v4_crm import actor_for, case_path, generate, submit_sample
 from tests.modules.service_cases.test_ux5_crm_annual_lifecycle import diagnostic  # noqa: F401
 from tests.modules.service_cases.test_ux5_service_subflow_behavior import annual  # noqa: F401
 
@@ -1022,11 +1022,15 @@ def _build_s01_six_outcome_cohort(monkeypatch):
     # Opp 4: untouched (uncontacted)
     # Opp 5: contacted, no conversion
     c5 = s.call(actor_for(s, opp_contacted), "GET", case_path(opp_contacted))
+    contact = {"action": "record_outcome", "outcome": "contacted", "next_step": "追蹤評估"}
+    # S11.2: a contact without its time and channel is not a contact.
+    untimed = s.call(actor_for(s, opp_contacted), "POST", case_path(opp_contacted), contact, etag=c5.etag, expect=(422,))
+    assert [error["field"] for error in untimed.body["field_errors"]] == ["contacted_at"]
     s.call(
         actor_for(s, opp_contacted),
         "POST",
         case_path(opp_contacted),
-        {"action": "record_outcome", "outcome": "contacted", "next_step": "追蹤評估"},
+        {**contact, "contacted_at": iso(utc_now()), "channel": "phone"},
         etag=c5.etag,
     )
 
@@ -1184,13 +1188,17 @@ def test_gap_g5_n01_step1_metrics_query_filters_before_reading(monkeypatch, name
         {
             "action": "draft",
             "number": 2,
-            "settings": {"maturity_days": 7, "minimum_sample": 1, "minimum_signals": 1},
+            "settings": {"maturity_days": 7, "minimum_sample": 1, "minimum_signals": 1, **WINDOWS},
             "effective_from": iso(t0 + timedelta(days=1)),
         },
         etag='"1"',
     )
     simulated = s.call("sales-supervisor", "POST", rules, {"action": "simulate", "number": 2}, etag=draft.etag)
-    s.call("sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, etag=simulated.etag)
+    approve = {"action": "approve", "number": 2}
+    # S11.3: the maker checks a sample of the trial before another supervisor may approve.
+    unsampled = s.call("sales-supervisor-2", "POST", rules, approve, etag=simulated.etag, expect=(409,))
+    assert unsampled.body["code"] == "sample_review_required"
+    s.call("sales-supervisor-2", "POST", rules, approve, etag=submit_sample(s, "S01", simulated).etag)
     first = next(sig for sig in m10.source_inputs.signal_records.values() if sig.source == "S01")
     later = replace(first, id=str(uuid4()), customer_id=str(uuid4()), occurred_at=t1, consent_evidence_id=str(uuid4()))
     m10.source_inputs.signal_records[later.id] = later
