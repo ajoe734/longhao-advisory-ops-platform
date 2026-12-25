@@ -1,11 +1,11 @@
-import { type ReactNode, useContext, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Drafts, useDraft } from "../../shell/drafts";
 import { confirmImpact, StatePanel } from "../../shell/states";
 import type { M01Api } from "./api";
 import { answerText, blockerLabel, codeLabel, reviewLabel, heldLabel } from "./labels";
 import type { Application, LegendFlowRegistration, ReviewWorkspace, SyncInvestigation, ViewState } from "./types";
 import { type Attempt, useCommand } from "./useCommand";
-import { failedState, isAllowed, localTime } from "./viewState";
+import { failedState, isAllowed, KeepOpinion, localTime } from "./viewState";
 
 type Opinion = { fields: string[]; reason: string };
 
@@ -78,13 +78,22 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
     drafts?.delete(key);
     setEdit(JSON.stringify({ fields, reason, ...next }));
   };
-  // A reload unmounts this form. Move the opinion to the stored draft first, so
-  // it survives without a question and stays tied to the version it was written on.
-  const reload = () => {
+  // A reload or a correction request unmounts this form. Move the opinion to the stored draft
+  // first, so it survives without a question and stays tied to the version it was written on.
+  const keep = () => {
     if (drafts && draft) {
       drafts.set(key, draft);
       setEdit("");
     }
+  };
+  const keeper = useContext(KeepOpinion);
+  useLayoutEffect(() => {
+    if (!keeper) return;
+    keeper.current = keep;
+    return () => { keeper.current = null; };
+  });
+  const reload = () => {
+    keep();
     reread();
   };
   const toggle = (field: string) => save({ fields: fields.includes(field) ? fields.filter(item => item !== field) : [...fields, field] });

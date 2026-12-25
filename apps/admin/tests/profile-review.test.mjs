@@ -46,7 +46,7 @@ async function login(t, actor, path) {
   const find = selector => document.querySelector(selector);
   const button = label => [...document.querySelectorAll("button")].find(item => item.textContent.trim() === label);
   const text = () => find("main")?.textContent ?? "";
-  window.confirm = message => { confirmations.push(message); return true; };
+  window.confirm = message => { confirmations.push(message); return !hooks.refuse; };
   window.scrollTo = () => {};
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event("close")); };
@@ -54,6 +54,11 @@ async function login(t, actor, path) {
     const headers = Object.fromEntries(new Headers(init.headers));
     const method = init.method ?? "GET";
     if (method !== "GET") writes.push({ url, method, headers, body: JSON.parse(init.body) });
+    if (method !== "GET" && hooks.answer) {
+      const status = hooks.answer;
+      hooks.answer = 0;
+      return new Response(JSON.stringify({ status, code: "synthetic", detail: "合成回覆", correlation_id: "corr-1" }), { status });
+    }
     const reply = await ask({ method, path: String(url), headers, body: init.body });
     if (method !== "GET" && hooks.lose) { hooks.lose = false; throw new TypeError("connection lost"); }
     return new Response(JSON.stringify(reply.body), { status: reply.status, headers: reply.etag ? { ETag: reply.etag } : {} });
@@ -273,7 +278,10 @@ test("UC-01-C: marked questions become one request, which is supplemented and cl
   await ui.seen("網站通知已送出");
   const [sent] = ui.writes;
   assert.deepEqual(sent.body, { requested_fields: ["horizon"], reason_code: "請確認預計使用資金的時間，回網站修改原答案", note: "內部：與申辦說明矛盾" });
-  assert.ok(!ui.confirmations.at(-1).includes("內部："), "the internal note is not part of what the customer is told");
+  // One question for one command, and it is the impact that leaves the internal note out.
+  assert.equal(ui.confirmations.length, 1);
+  assert.match(ui.confirmations[0], /影響對象：[^]*向網站提出 horizon 更正要求。請確認預計使用資金的時間/);
+  assert.ok(!ui.confirmations[0].includes("內部："), "the internal note is not part of what the customer is told");
 
   await ui.seen("本版疑點未釐清，須等客戶在網站提交新版");
   assert.ok(ui.button("完成本次核對").disabled && ui.button("帶入更正要求").disabled);
@@ -290,6 +298,89 @@ test("UC-01-C: marked questions become one request, which is supplemented and cl
   await fresh.seen("已由核對結論結案");
   assert.match(fresh.confirmations.at(-1), /結束 2 筆更正要求/);
   assert.ok(!fresh.text().includes("已有未結要求"));
+});
+
+const marked = 'input[aria-label="標記疑點 horizon"]';
+async function question(t, name) {
+  const row = await website("submit", [name], { horizon: "三年" });
+  const ui = await review(t, "cms-operator", row);
+  await ui.check(marked);
+  await ui.press("帶入更正要求");
+  await ui.change('dialog[open] input[name="reason_code"]', "請確認期限");
+  await ui.change('dialog[open] input[name="internal_note"]', "內部：待主管確認");
+  return ui;
+}
+
+test("UC-01-C: refusing the impact question sends nothing and keeps both forms as they were", async t => {
+  const ui = await question(t, "refuse");
+  ui.hooks.refuse = true;
+  await ui.press("送出更正要求");
+  await delay(50);
+  assert.equal(ui.confirmations.length, 1);
+  assert.match(ui.confirmations[0], /影響對象：/);
+  assert.ok(!ui.confirmations[0].includes("內部："));
+  assert.deepEqual(ui.writes, []);
+  assert.ok(ui.find(marked).checked && ui.find('dialog[open] input[value="horizon"]').checked);
+  assert.equal(ui.find('dialog[open] input[name="reason_code"]').value, "請確認期限");
+  assert.equal(ui.find('dialog[open] input[name="internal_note"]').value, "內部：待主管確認");
+
+  ui.hooks.refuse = false;
+  await ui.press("送出更正要求");
+  await ui.seen("網站通知已送出");
+  assert.equal(ui.confirmations.length, 2);
+  assert.equal(ui.confirmations[1], ui.confirmations[0], "the second question is the same impact, not one about a draft");
+  assert.equal(ui.writes.length, 1);
+});
+
+test("UC-01-C: a refused correction request keeps the marked questions for another attempt", async t => {
+  const ui = await question(t, "refused");
+  ui.hooks.answer = 422;
+  await ui.press("送出更正要求");
+  await ui.seen("更正要求未送出");
+  await ui.press("重新載入");
+  await ui.until(() => ui.find(marked), "review after the refusal");
+  assert.ok(ui.find(marked).checked);
+  assert.equal(ui.confirmations.length, 1);
+  assert.match(ui.confirmations[0], /影響對象：/);
+  await ui.press("提出更正要求");
+  assert.equal(ui.find('dialog[open] input[name="reason_code"]').value, "請確認期限");
+  await ui.press("送出更正要求");
+  await ui.seen("網站通知已送出");
+  assert.deepEqual([ui.writes.length, ui.confirmations.length], [2, 2]);
+});
+
+test("UC-01-C: a correction request with a lost answer keeps the marked questions and is not sent again", async t => {
+  const ui = await question(t, "answer-lost");
+  ui.hooks.lose = true;
+  await ui.press("送出更正要求");
+  await ui.until(() => ui.writes.length === 1 && ui.find(marked) && ui.text().includes("已有未結要求"), "original request");
+  assert.ok(ui.find(marked).checked && ui.button("帶入更正要求").disabled);
+  assert.deepEqual([ui.writes.length, ui.confirmations.length], [1, 1]);
+});
+
+test("UC-01-C: an unknown result returns to the marked questions once the original is found", async t => {
+  const ui = await question(t, "unknown");
+  ui.hooks.answer = 503;
+  await ui.press("送出更正要求");
+  await ui.until(() => ui.find('[data-state="unknown"]'), "unknown result");
+  assert.ok(!ui.find(marked) && !ui.button("送出更正要求"), "nothing can be sent while the result is unknown");
+  // The request arrives late, as it was sent.
+  const [sent] = ui.writes;
+  assert.equal((await ask({ method: sent.method, path: sent.url, headers: sent.headers, body: JSON.stringify(sent.body) })).status, 202);
+  await ui.press("查詢原筆");
+  await ui.until(() => ui.find(marked) && ui.text().includes("已有未結要求"), "original request");
+  assert.ok(ui.find(marked).checked && ui.button("帶入更正要求").disabled);
+  assert.deepEqual([ui.writes.length, ui.confirmations.length], [1, 1]);
+});
+
+test("UC-01-C: leaving the page with a marked question still asks about the draft", async t => {
+  const row = await website("submit", ["leave"], { horizon: "三年" });
+  const ui = await review(t, "cms-operator", row);
+  await ui.check(marked);
+  ui.window.location.hash = "/work";
+  await ui.until(() => ui.confirmations.length, "draft question");
+  assert.deepEqual(ui.confirmations, ["尚有未送出內容。是否保留草稿以便返回？取消將捨棄草稿。"]);
+  assert.deepEqual(ui.writes, []);
 });
 
 test("UC-01-C: cancelling one application stops the follow-up and says so to the customer", async t => {
@@ -431,6 +522,26 @@ test("S00.2: one person's contract, outdated conclusions and related cases by ro
   await contracts.press("查看契約與權益");
   await contracts.until(() => contracts.window.location.hash === "#/contracts/" + member.contract_id, "contract page");
   assert.deepEqual([...ui.writes, ...contracts.writes], []);
+});
+
+test("S00.2: restricted handling follows the screening answer and says nothing about it", async t => {
+  const entry = await website("screening", ["member-b"]);
+  const path = "/customers/" + entry.customer_id;
+  const shown = async () => {
+    const ui = await login(t, "cms-operator", path);
+    await ui.seen("客戶狀態");
+    return ui;
+  };
+  assert.ok(!(await shown()).text().includes("限制處理中"), "a request without an answer is not a restriction");
+  await website("screened", [entry.screening_id, "possible_match"]);
+  const ui = await shown();
+  const notice = [...ui.document.querySelectorAll('[role="status"]')].filter(item => item.textContent.includes("限制處理中"));
+  assert.deepEqual(notice.map(item => item.textContent), ["限制處理中・部分申辦事項由專責處理，請聯繫專責單位。"]);
+  for (const secret of [entry.screening_id, "possible_match", "clearance", "AML", "洗錢", "命中"])
+    assert.ok(!ui.text().includes(secret), secret);
+  assert.equal(await website("released", [entry.application_id]), "approved");
+  assert.ok(!(await shown()).text().includes("限制處理中"));
+  assert.deepEqual(ui.writes, []);
 });
 
 test("the queue separates finished work from an outage", async t => {

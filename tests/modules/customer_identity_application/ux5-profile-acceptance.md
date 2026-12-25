@@ -4,6 +4,31 @@
 
 **DEV-11 列出的 24 項缺口都已修正，測試中沒有預期失敗。** 還不能視為正式驗收完成，見[未驗與限制](#未驗與限制)。
 
+## 合併後驗收退修對照（F1–F3）
+
+審查人對合併版 `8bc154624188388ec47adf48dc0da7a42c115e99` 裁定 reopen，退回 3 項。本節的 F1 至 F3 與[第一輪退修](#第一輪退修對照f1f4)的編號無關。
+
+| 項目 | 修正位置與做法 | `8bc15462` 的結果 | 修正版的證據 |
+| --- | --- | --- | --- |
+| F1 限制處理中沒有接上正式來源 | [repository.py](../../../apps/api/src/modules/customer_identity_application/repository.py) `StoreState.specialist_handling` 讀客戶與已併入主檔的申辦，`get_customer_360` 只回傳一個是否值。[Customer360.tsx](../../../apps/admin/src/features/customer_identity_application/Customer360.tsx) 顯示「限制處理中・部分申辦事項由專責處理，請聯繫專責單位。」客戶狀態不變 | 360 沒有這個值，畫面沒有提示 | `s00_2_only_an_unreleased_answer_shows_restricted_handling`（possible_match、edd_required、clear）、`s00_2_restricted_handling_ends_with_the_application_and_not_with_a_refusal`、`s00_2_restricted_handling_follows_a_merged_customer`；PG `restricted_handling_is_read_from_the_stored_clearance`；畫面「S00.2: restricted handling」 |
+| F2 送出更正要求時多跳草稿詢問 | [LegendFlowRegistrationReceipt.tsx](../../../apps/admin/src/features/customer_identity_application/LegendFlowRegistrationReceipt.tsx) `CorrectionForm.submit` 在影響確認之後、送出之前，經 `KeepOpinion` 請核對表單移存草稿，與 `Workspace.reload` 共用同一段程式。共用的 `useDraft` 沒有修改 | 出現兩個視窗 | 畫面「UC-01-C」：marked questions、refusing the impact question、refused、lost answer、unknown result、leaving the page |
+| F3 判定抽屜的依據表被壓扁 | [styles.css](../../../apps/admin/src/features/customer_identity_application/styles.css) `.m01-drawer[open]` 的列高改為 `max-content`，表格完整展開，由抽屜捲動 | Edge 截圖中影響清單自己出現直向捲軸 | [profile-layout.test.mjs](../../../apps/admin/tests/profile-layout.test.mjs)，只在 hosted CI 的 Chrome 執行。同案會放回舊的列高規則，確認它就是原因。**本機未執行** |
+
+F1 的後端案例都走正式的 AML 篩檢回呼、案件處理與主管核准路由。回呼前後的 360 只差這個是否值，內容不含結論、審查編號、案件編號與篩檢結果。
+
+原本檢查內部註記的案例用 `confirmations.at(-1)`，取到的是草稿詢問。現在先確認視窗恰好一個，再檢查它是影響確認且不含內部註記。
+
+舊版對照把新案例放進 `8bc15462` 的獨立匯出目錄執行：後端 6 案全部失敗，畫面的 F1、F2 共 6 案失敗，修正版全部通過。「一般離開頁面仍會詢問草稿」在兩版都通過，用來確認沒有改掉原有行為。
+
+「提出更正要求」與「開始核對」之間另加了間距，由同一個版面檢查核對。
+
+```bash
+M01=tests/modules/customer_identity_application
+python -m pytest -q -p no:cacheprovider $M01 -k "s00_2_only or s00_2_restricted or restricted_handling_is"     # F1
+node --test --test-name-pattern='UC-01-C|restricted handling' apps/admin/tests/profile-review.test.mjs           # F1、F2 畫面
+npm run build --prefix apps/admin && PROFILE_SCREENSHOTS=<目錄> node --test apps/admin/tests/profile-layout.test.mjs   # F3，限可開瀏覽器的環境
+```
+
 ## 第二輪退修對照（N1–N4）
 
 獨審 `7b637e399b290dc8271e38c4df8c9822657914e6` 確認 F1–F4 已消除，另退回 4 項並請一併判斷 1 項。修正在 `63849d703a0f402e223e125695ac1db8ac75613a`；其中 N2 原可寫明依據後重新核對同版，`e079ba40` 依 Supervisor 裁定改為只能由新版解除。新案例先放進 `7b637e39` 的獨立匯出目錄執行，確認因缺陷失敗，再於修正版執行。
@@ -153,7 +178,7 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 | 畫面與專屬狀態 | 原狀 | 本卡結果 |
 | --- | --- | --- |
 | S00.2 多契約並行 | 已符合 | 每列可依角色開啟原契約 |
-| S00.2 限制處理中 | 已符合 | 不變，只顯示中性狀態 |
+| S00.2 限制處理中 | 需修改（原誤判為已符合） | 原本只看客戶主檔狀態，而沒有任何流程會寫入該狀態。現在由申辦的權責單位結論帶出中性提示 |
 | S00.2 身份疑似重複 | 缺 | 顯示待釐清與覆核案，可直接開啟，不需先找收件編號 |
 | S00.2 資料過期 | 需修改 | 標示逾覆核日的結論；網站最新資料未核對時，標示不可用於新承接 |
 | S01.1 可核對 | 缺 | 核對工作區：檢核項目、逐題原答案、附件、授權、意見與三個操作的啟用條件 |
@@ -181,7 +206,7 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 
 ## 驗證
 
-下表是 `419cc219f46bbe4fc47be259e41d5a01f2fa107b` 的本機結果，已合併 `origin/dev` 的 `5c92bb0d`。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。候選只在其後改了本文件，hosted 結果記在 [PR 558](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/558)。
+下表是前一候選 `419cc219f46bbe4fc47be259e41d5a01f2fa107b` 的本機結果，已合併 `origin/dev` 的 `5c92bb0d`。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。候選只在其後改了本文件，hosted 結果記在 [PR 558](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/558)。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
@@ -207,6 +232,7 @@ node --test tests/modules/customer_identity_application/ux5-*.test.mjs
 - **核對結論由 `cms_operator` 或 `kyc_reviewer` 作成。** 這不取代 M03 的 KYC 決定。是否須第二人覆核，畫面標示待核定。
 - **「本人驗證依據」** 指系統提示以外、由覆核人以外的人員補入的證據編號。系統只確認檔案存在，不判斷它屬於哪位客戶，由覆核人核對。哪些文件合格待法遵核定。
 - **首次送件也須核對。** 進行中的申辦只要客戶有網站收件，最新版未核對就不能承接，不限於改版。
+- **權責單位已回覆但不是核准，就顯示限制處理中。** 包含待處理、拒絕與逾期，申辦撤回或被拒絕後不再顯示。尚未回覆時不顯示。這是審查人依設計與現有契約採用的假設，畫面不說明原因。
 - **核對新版後恢復適用既有 KYC 決定。** M01 只解除自己的暫停，不代替 M03 重評；M03 要求更新時仍須重做。改版後是否一律重做 KYC 待法遵核定，完成核對的確認視窗已寫明此影響。
 - **已核對的版本不能撤回。** 若制度要求可撤回，須另定撤回人員與影響範圍。
 - **承接退回時沒有可核對的網站收件**，仍保留疑點，客戶在網站送件並完成核對後才恢復承接。
@@ -217,7 +243,7 @@ node --test tests/modules/customer_identity_application/ux5-*.test.mjs
 
 | 項目 | 狀態 |
 | --- | --- |
-| 1440×900 實際版面 | 未驗。本 VM 不可啟動瀏覽器，jsdom 沒有版面計算。S00.2 由 hosted CI 執行；S01.1 工作區與 S01.2 抽屜待 Windows 驗收環境補跑 |
+| 1440×900 實際版面 | 未驗。本 VM 不可啟動瀏覽器，jsdom 沒有版面計算。S00.2 與 S01.2 判定抽屜由 hosted CI 執行；新合併版的 14 項瀏覽器收證由 UX5-PROFILE-DEV-14 重跑，舊收據只對應 `8bc15462` |
 | 正式環境的 M02 承接條件 | repo 尚無正式的 KYC 條件來源。接上時須採用 M01 申辦回應的 `kyc_status`。資料表欄位只保存 M03 的決定，直接讀取會漏掉未核對的收件 |
 | 承接退回的 M02 接線 | 未做，由 UX5-SUBSCRIPTION 在本卡合併後完成。接上前，M02 的退回不會建立更正要求 |
 | M03 自動建立重審案 | 未做。需在 `workers/tasks/kyc_suitability/consumer.py` 的 `_RISK_RELEVANT_FIELDS` 加入 `website_registration`，不在本卡範圍 |

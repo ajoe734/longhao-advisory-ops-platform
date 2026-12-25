@@ -42,9 +42,11 @@
   max-height: 100%;
   box-shadow: var(--shadow-overlay);
 }
-.m01-drawer[open] { display: grid; align-content: start; gap: var(--space-3); }
+/* Rows keep their full height and the drawer scrolls. Automatic rows shrink a scrollable table to fit the screen. */
+.m01-drawer[open] { display: grid; grid-auto-rows: max-content; align-content: start; gap: var(--space-3); }
 .m01-drawer fieldset { display: grid; gap: var(--space-2); min-width: 0; }
 .m01-drawer input { min-width: 0; }
+.m01-panel > .work-actions ~ .work-actions { margin-top: var(--space-3); }
 .m01-review { margin-top: var(--space-4); border-top: 1px solid var(--border); padding-top: var(--space-4); }
 .m01-review-grid { display: grid; gap: var(--space-4); grid-template-columns: minmax(12rem, 1fr) minmax(0, 3fr) minmax(12rem, 1fr); align-items: start; }
 .m01-review-grid > * { min-width: 0; }

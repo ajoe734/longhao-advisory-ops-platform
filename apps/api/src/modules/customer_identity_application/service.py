@@ -2141,7 +2141,7 @@ class CustomerIdentityApplicationService:
         # reader list (for example KYC and finance reviewers).  Reusing the
         # ordinary reader would silently turn every one of those legitimate
         # Customer 360 reads into a 403.
-        def customer_projection(state: StoreState) -> tuple[dict[str, Any], set[str], list[dict[str, Any]], bool, dict[str, Any]]:
+        def customer_projection(state: StoreState) -> tuple[dict[str, Any], set[str], list[dict[str, Any]], bool, dict[str, Any], bool]:
             customer = self._stored_customer(state, context.tenant_id, customer_id, resolve_alias=True)
             self._audit(
                 state,
@@ -2160,9 +2160,9 @@ class CustomerIdentityApplicationService:
             ), state.registration_unchecked(context.tenant_id, linked), {
                 "pending": customer.id in waiting,
                 "case_ids": self._duplicate_review_case_ids(state, customer.id, context),
-            }
+            }, state.specialist_handling(context.tenant_id, linked)
 
-        customer, linked, registrations, unchecked, identity_review = self.repository.atomic(customer_projection, scope=Scope.of(context))
+        customer, linked, registrations, unchecked, identity_review, specialist_handling = self.repository.atomic(customer_projection, scope=Scope.of(context))
         snapshots = self._customer_sources(context.tenant_id, linked, self._customer_360_sources(context))
         now = wire_time(self._clock())
         sources = []
@@ -2177,7 +2177,8 @@ class CustomerIdentityApplicationService:
                 "items": rows,
                 "error_code": item.error_code,
             })
-        return {"customer": customer, "sources": sources, "identity_review": identity_review}
+        return {"customer": customer, "sources": sources, "identity_review": identity_review,
+                "specialist_handling": specialist_handling}
 
     def _registration_rows(self, state: StoreState, context: ActorContext, customers: set[str]) -> list[dict[str, Any]]:
         """The conclusion that applies to each latest website version."""

@@ -677,6 +677,28 @@ def test_added_evidence_the_survivor_and_the_reply_are_persistent(pg, operator, 
     assert pg.service().get_application(actor, application).data["withdrawal_note"] == "已依您的要求取消"
 
 
+def test_restricted_handling_is_read_from_the_stored_clearance(pg, operator):
+    customer = create_customer(pg.service(), operator, PROOF_A, "create-one").data["id"]
+    application = pg.service().create_application(customer_context(customer), application_body(customer), idempotency_key="clearance-app").data["id"]
+    clearance = str(uuid4())
+    # M04 owns this row. M01 only keeps its reference and the decision it was told.
+    pg.db.execute("""INSERT INTO aml.business_clearance
+        (tenant_id,id,customer_id,application_id,decision,policy_version,decided_by,decided_at,valid_until,safe_reason_code)
+        VALUES (%s,%s,%s,%s,'pending','fixture',%s,now(),now()+interval '1 day','fixture')""",
+                  (TENANT, clearance, customer, application, SUPERVISOR))
+
+    def shown():
+        return pg.service().get_customer_360(operator, customer)["specialist_handling"]
+
+    seen = [shown()]
+    for sequence, decision in enumerate(("pending", "denied", "expired", "approved"), 1):
+        M01EventConsumer(pg.service().repository, scope=WORKER).consume(incoming(
+            "business_clearance.changed", "M04", "business_clearance", clearance, sequence, {
+                "clearance_id": clearance, "application_id": application, "decision": decision, "expires_at": None}))
+        seen.append(shown())
+    assert seen == [False, True, True, True, False]
+
+
 def test_a_shared_contact_needs_evidence_from_someone_other_than_the_reviewer(pg, operator, supervisor):
     old = create_customer(pg.service(), operator, PROOF_A, "create-old").data["id"]
     new = create_customer(pg.service(), operator, PROOF_B, "create-new").data["id"]

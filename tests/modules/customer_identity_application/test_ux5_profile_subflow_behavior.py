@@ -23,6 +23,7 @@ from longhao_platform.synthetic_seed import SeedError, Seeder, _consent, onboard
 from longhao_platform.synthetic_world import existing_world
 from modules.customer_identity_application.domain import ActorContext, DomainError
 from modules.customer_identity_application.ports import VerifiedIdentity
+from qa.test_ux_v4_aml import case_action, decision, post_callback
 from qa.test_ux_v4_profile import _asset, _create_linked_customer, _registration, auth
 
 
@@ -1924,3 +1925,86 @@ def test_d_e02_the_merged_contract_stays_visible_on_the_surviving_customer():
     rows = {row["source"]: row for row in desk.read("internal-auditor", f"/customers/{surviving}/360")["sources"]}
     assert (rows["contracts"]["source_status"], rows["contracts"]["items"]) == ("degraded", None)
     desk.world.modules["M02"] = binding
+
+
+# ---- S00.2 restricted handling ------------------------------------------------
+
+
+def handled(desk, customer, actor=OPERATOR):
+    return desk.read(actor, f"/customers/{customer}/360")["specialist_handling"]
+
+
+def settle_aml_case(desk, application, outcome):
+    """The AML officer and the supervisor conclude the case behind one application."""
+    s = desk.seeder
+    [case] = s.call("aml-officer", "GET", f"/aml/cases?reference={application}").body["items"]
+    note = s.asset(f"restricted note {uuid4()}", content="synthetic note", classification="aml_restricted").asset_id
+    opened = s.call("aml-officer", "GET", f"/aml/cases/{case['id']}")
+    ready = case_action(s, case["id"], opened.etag, "escalate", note)
+    return decision(s, case["id"], ready.etag, outcome, note).body["decision"]
+
+
+@pytest.mark.parametrize("result", ["possible_match", "edd_required", "clear"])
+def test_s00_2_only_an_unreleased_answer_shows_restricted_handling(result):
+    desk = Desk()
+    entry, other = desk.onboard("member-a", stop_after="screening"), desk.signup()
+    customer, application = entry["customer_id"], entry["application_id"]
+    # Requested and not answered: pending is only the default here.
+    view = desk.read(OPERATOR, f"/applications/{application}")
+    assert (view["business_clearance"], view["business_clearance_id"]) == ("pending", None)
+    before = desk.read(OPERATOR, f"/customers/{customer}/360")
+    assert before["specialist_handling"] is False
+
+    evidence = post_callback(desk.seeder, entry["screening_id"], result)
+    view = desk.read(OPERATOR, f"/applications/{application}")
+    assert view["business_clearance_id"]
+    after = desk.read(OPERATOR, f"/customers/{customer}/360")
+    if result == "clear":
+        assert (view["business_clearance"], after["specialist_handling"]) == ("approved", False)
+        return
+    assert (view["business_clearance"], after["specialist_handling"]) == ("pending", True)
+    # The flag is the whole difference. The customer is not restricted, and nothing explains why.
+    assert set(after) == {"customer", "sources", "identity_review", "specialist_handling"}
+    assert (after["customer"], after["identity_review"]) == (before["customer"], before["identity_review"])
+    assert [(row["source"], row["source_status"], row["items"]) for row in after["sources"]] == [
+        (row["source"], row["source_status"], row["items"]) for row in before["sources"]]
+    [case] = desk.seeder.call("aml-officer", "GET", f"/aml/cases?reference={application}").body["items"]
+    for secret in (view["business_clearance_id"], entry["screening_id"], case["id"], evidence.asset_id, result, "clearance", "aml"):
+        assert secret not in json.dumps(after), secret
+    # Every 360 reader gets the same neutral answer, and nobody else's page changes.
+    assert all(handled(desk, customer, actor) for actor in (REVIEWER, "finance-operator", "internal-auditor"))
+    assert handled(desk, other.customer) is False
+
+    assert settle_aml_case(desk, application, "approve") == "approved"
+    assert handled(desk, customer) is False
+
+
+def test_s00_2_restricted_handling_ends_with_the_application_and_not_with_a_refusal():
+    desk = Desk()
+    entry, second = (desk.onboard(member, stop_after="screening") for member in ("member-a", "member-b"))
+    for row in (entry, second):
+        post_callback(desk.seeder, row["screening_id"], "possible_match")
+    # The unit refuses the release. The application is still open, so the notice stays and says no more than before.
+    assert settle_aml_case(desk, second["application_id"], "deny") == "denied"
+    assert handled(desk, second["customer_id"]) is True
+    desk.decided(second["application_id"], "reject")
+    assert desk.read(OPERATOR, f"/applications/{second['application_id']}")["state"] == "rejected"
+    assert handled(desk, second["customer_id"]) is False
+
+    version = desk.read(OPERATOR, f"/applications/{entry['application_id']}")["version"]
+    assert desk.withdraw(entry["application_id"], version).status_code == 200
+    assert handled(desk, entry["customer_id"]) is False
+
+
+def test_s00_2_restricted_handling_follows_a_merged_customer():
+    desk = Desk()
+    entry, surviving = desk.onboard("member-a", stop_after="screening"), desk.signup().customer
+    post_callback(desk.seeder, entry["screening_id"], "edd_required")
+    assert (handled(desk, entry["customer_id"]), handled(desk, surviving)) == (True, False)
+    case = desk.merge(entry["customer_id"], surviving)
+    assert desk.decide(case["id"], "approve").status_code == 200
+    # The application keeps the customer it was made for. Either ID leads to the same person.
+    assert desk.read(OPERATOR, f"/applications/{entry['application_id']}")["customer_id"] == entry["customer_id"]
+    assert (handled(desk, entry["customer_id"]), handled(desk, surviving)) == (True, True)
+    assert settle_aml_case(desk, entry["application_id"], "approve") == "approved"
+    assert (handled(desk, entry["customer_id"]), handled(desk, surviving)) == (False, False)

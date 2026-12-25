@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/modules/customer_identity_application"))
 
-from test_ux5_profile_subflow_behavior import ADAPTER, INGRESS, Desk, _asset, missing  # noqa: E402
+from test_ux5_profile_subflow_behavior import ADAPTER, INGRESS, Desk, _asset, missing, post_callback, settle_aml_case  # noqa: E402
 
 
 class Website(Desk):
@@ -59,6 +59,18 @@ class Website(Desk):
         self.sites["member"] = site = self.signup(subject="synthetic:member-a")
         assert site.customer == member["customer_id"]
         return member
+
+    def screening(self, member):
+        """An application that waits for the screening provider."""
+        return self.onboard(member, stop_after="screening")
+
+    def screened(self, screening, result):
+        """The provider's signed callback, on the published route."""
+        post_callback(self.seeder, screening, result)
+        return {}
+
+    def released(self, application):
+        return settle_aml_case(self, application, "approve")
 
     def application(self, name):
         return self.apply(self.sites[name].customer).json()
