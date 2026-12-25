@@ -88,6 +88,39 @@ test("UC-02-A-E01 a return without its fee basis or trade evidence cannot be sub
   assert.equal(ui.server.posts().length, 0);
 });
 
+test("performance unavailable: the last reliable time is shown and never a zero return", async t => {
+  const ui = await mount(t, { prepare: 'approved("model-a")\nsource("model-a", 2, risk_level="high", perf_as_of="2026-12-19T08:30:00Z")' });
+  ui.server.after = async (call, response) => {
+    if (!call.url.pathname.endsWith("/portfolios")) return;
+    const page = await response.json();
+    page.items.find(row => row.snapshot_version === 2).performance_return_bps = null;
+    return Response.json(page);
+  };
+  await ui.reload();
+  await ui.open("model-a", 2);
+  const reliable = new Date("2026-12-19T08:00:00Z").toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+  assert.match(text(ui.state("performance-unavailable")), /來源資料載入失敗.*不以零報酬或零持倉代替/);
+  assert.ok(text(ui.state("performance-unavailable")).includes(`最後可靠時點 ${reliable}`));
+  assert.doesNotMatch(text(ui.details()), /來源報酬0%/);
+  assert.ok(ui.button("送出上架審查", ui.details()).disabled);
+});
+
+test("approvable: only the person whose turn it is may decide from the review summary", async t => {
+  const ui = await mount(t, { prepare: 'source("model-a")' });
+  await ui.open("model-a");
+  await ui.click("查看上架審查", ui.details);
+  await until(ui.review);
+  assert.match(text(ui.state("approvable")), /可審查.*核對差異與影響後決定/);
+  assert.ok(ui.button("選擇送出上架審查", ui.review()) && ui.button("選擇退回修正", ui.review()));
+  await ui.as("compliance");
+  await ui.open("model-a");
+  await ui.click("查看上架審查", ui.details);
+  await until(ui.review);
+  assert.ok(!ui.state("approvable") && !ui.button("選擇核定此版本", ui.review()));
+  assert.match(text(ui.state("denied")), /只顯示審查摘要.*產品營運/);
+  assert.equal(ui.server.posts().length, 0);
+});
+
 test("UC-02-A-E02 a returned description is corrected as a new version without rebuilding the pool", async t => {
   const ui = await mount(t, { prepare: 'source("model-a")' });
   await decide(ui, "model-a", "送出上架審查");
