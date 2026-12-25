@@ -103,39 +103,51 @@ node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflo
 | `foundation.test.mjs` | `bce3e920` | 108 | 0 | 1 | 略過項需 hosted Chrome |
 | `catalog-subflows.test.mjs` 原 13 項與模組 `ux5-*.test.mjs` 111 項 | `2620a21f` | 124 | 0 | 0 | 正式 App 接真實服務與路由 |
 | `catalog-subflows.test.mjs` 新增 2 項 | `bce3e920` | 2 | 0 | 0 | 資料暫不可得、可核定 |
-| `tests/e2e/ux5_uat/test_catalog.py` | `69dfa236` 加畫面修改 | 38 | 37 | 0 | 未解，原因見下節 `receipt.py` |
+| `tests/e2e/ux5_uat/test_catalog.py` | `69dfa236` 加畫面修改 | 38 | 37 | 0 | 當時未解；`27c0548f` 修正後全過，見本表末列與 `receipt.py` 一節 |
 | 接手後：`tests/modules/catalog` 全部，含 G15 兩項 | `e76ebb86` | 362 | 0 | 0 | 含本機 PG 案例 |
 | 接手後：QA5、QA4、子流程、恢復命令與恢復 HTTP 五檔 | `e76ebb86` 的同內容工作樹 | 218 | 0 | 0 | 與上列部分重疊 |
 | 接手後：上列兩個 DOM 檔與模組 `ux5-*.test.mjs` | `e76ebb86` | 234 | 0 | 1 | 略過項需 hosted Chrome |
 | 接手後：跨模組、事件順序、平台執行期與 V4 分析四檔 | `e76ebb86` | 46 | 0 | 0 | 契約 parity 與公開庫檢查另行通過 |
 | 文件、契約、SQL、公開庫檢查 | `2620a21f` | 4 | 0 | 0 | 四個 `scripts/` 檢查 |
+| 合併 `dev` 後：`tests/modules/catalog` 全部 | `5f5c3231` | 367 | 2 | 0 | 失敗為 `test_ux5_postgres_host.py` 兩個 `rebuilt_host` 案例，子行程超過 120 秒 |
+| 上列兩項單獨重跑 | `5f5c3231` | 2 | 0 | 0 | 第一次單獨重跑也逾時，當時負載約 20（4 核）；負載降到約 11 後通過 |
+| 合併 `dev` 後：QA5、QA4、事件順序、V5 foundation、V4 compliance、V5 decision 六檔 | `5f5c3231` | 97 | 0 | 0 | 共用 fixture 的使用者 |
+| 合併 `dev` 後：`tests/modules/decision` 全部 | `5f5c3231` | 168 | 0 | 0 | 含本機 PG 案例 |
+| 合併 `dev` 後：兩個 DOM 檔與模組 `ux5-*.test.mjs` | `5f5c3231` | 234 | 0 | 1 | 略過項需 hosted Chrome |
+| 合併 `dev` 後：`test_catalog.py` 與 `test_runner.py` | `5f5c3231` | 111 | 0 | 0 | 原 38 項失敗全部轉為通過 |
 
 ## Hosted CI 結果
 
-[PR #565](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/565) 的 `56fcfab356e2e0b6d432886e4e30cde4fea6c66d`，[執行紀錄 51694261753](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51694261753)：
+[PR #569](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/569) 的 `5f5c3231731278459160ce4db061766f1a41fd89`，[執行紀錄 51733749320](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51733749320)：
 
 | Job | 結果 | 內容 |
 | --- | --- | --- |
-| `contracts-and-documentation` | 通過 | 含 `qa`、`tests/e2e/ux4_uat`、各模組測試與建置 |
 | `database-runtime-and-isolation` | 通過 | PG16 |
 | `ux5-browser-evidence` 三項 | 通過 | 診斷與退款，不含目錄 |
-| `ux5-uat` | 失敗 | DOM 測試 3433 項全過；離線收據 1144 通過、38 失敗（`test_catalog.py` 37 項、`test_runner.py` 1 項） |
+| `ux5-uat` | 通過 | 離線收據 1182 項、DOM 3448 項全過，沒有略過；各探針的結束碼都是 0 |
+| `contracts-and-documentation` | 寫入本文時仍在執行 | 不列為通過 |
 
-`720e50ad` 只比 `56fcfab3` 多一份文件更新，[執行紀錄 51700799474](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700799474) 的各 job 結果相同：只有 `ux5-uat` 失敗，其餘都通過。
+本文更新後的候選 SHA 會重跑完整 CI。該次結果記在 PR 說明與 handoff，不以上表代替。
 
-`ux5-uat` 的 S02.1 Chrome 情境在 1280、1440、1600×900 三種寬度各 17 步，互動都通過並留有截圖。收據核對因 `different catalog intake` 回 `BLOCKED`，所以這份瀏覽器結果還不能當驗收證據。38 項離線失敗是同一原因，見下節 `receipt.py`。
+S02.1 的 Chrome 收據（SHA-256 `d7a8a1d94f2260c165dc75750efddbf4da5b1f5e56ff2d9f931de0719aa71192`，artifact `ux5-uat-51733749320-1`）：
+
+- `S02.1` 為 `PASS`，`BLOCKED` 0、略過 0。產品與工具 SHA 都是 `5f5c3231`。
+- Google Chrome 159、1280／1440／1600×900、zh-TW，各 17 步通過，沒有寫入或外部請求，留有 18 張截圖。
+- 兩筆原始收件的三個證據欄位都與回應一致。
+- 收據整體是 `PARTIAL`：355 個案例只選跑這一個，`acceptance` 為 `NOT_RUN`。它只證明 S02.1 的清單、切換、重新整理與無權限畫面，不是 `ux_v5_acceptance_report`。
+
+先前 `56fcfab3`（[51694261753](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51694261753)）、`720e50ad`（[51700799474](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700799474)）的 `ux5-uat` 都失敗：離線收據 38 項失敗，S02.1 收據因 `different catalog intake` 為 `BLOCKED`。這些舊結果只作修正前對照。
 
 ## 需要其他卡配合
 
 | 對象 | 內容 |
 | --- | --- |
-| UX5-DECISION：`apps/api/src/modules/pantheon_intake/plugin.py` | 供應 `catalog:service_impact:read` 給 staff 的 `product_operator`、`research_supervisor`、`compliance_reviewer`、`compliance_supervisor`。合成模式目前要求 `runtime.catalog_service_links` 為空，需改接 `ServiceLinkPort.read(ServiceImpactRequest) -> ServiceLinkSnapshot \| None`。`CatalogSyncPort.read(CatalogSyncRequest)` 也尚未注入 |
-| Supervisor：`tests/e2e/ux5_uat/receipt.py` | `catalog_originals()` 嚴格比對整份回應，須補 fixture 新增的三個欄位。此檔不在本卡 scope，本卡未改；修正與驗證見下節 |
-| UX5-PROFILE、UX5-SUBSCRIPTION、UX5-MATCH、UX5-DECISION | 試合併時只有產生檔 `api/schema-index.json` 衝突。後合併者先同步 `origin/dev` 再重跑 `api/build_contracts.py` |
+| UX5-DECISION：`apps/api/src/modules/pantheon_intake/plugin.py` | 仍未接線。UX5-DECISION 的 #563 已合併，但沒有改此檔，需由 Supervisor 指定承接的卡。內容：供應 `catalog:service_impact:read` 給 staff 的 `product_operator`、`research_supervisor`、`compliance_reviewer`、`compliance_supervisor`。合成模式目前要求 `runtime.catalog_service_links` 為空，需改接 `ServiceLinkPort.read(ServiceImpactRequest) -> ServiceLinkSnapshot \| None`。`CatalogSyncPort.read(CatalogSyncRequest)` 也尚未注入 |
+| UX5-PROFILE、UX5-SUBSCRIPTION、UX5-MATCH | 試合併時只有產生檔 `api/schema-index.json` 衝突。後合併者先同步 `origin/dev` 再重跑 `api/build_contracts.py` |
 
 ### `receipt.py` 的修正與驗證
 
-在拋棄式 clone 對 `815bdddd` 套用下列差異，未提交到本分支。仍是整份嚴格比對，三個欄位的預期值取自原始收件內容。
+`tests/e2e/ux5_uat/receipt.py` 已納入本卡 scope，`27c0548f` 提交下列差異。只改 `catalog_originals()`，仍是整份嚴格比對。三個欄位的預期值取自原始收件 `source`，不讀回應 `body`。
 
 ```diff
 @@ def catalog_originals(world):
@@ -147,16 +159,23 @@ node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflo
 +                            "fee_basis", "trade_evidence_ref")})
 ```
 
-| 範圍 | 未修正 | 套用後 |
+負例在 `tests/modules/catalog/test_ux5_receipt_evidence_fields.py`：三個欄位各自缺少、遭竄改共 6 項，另有 1 項正向。世界資料由 runner 的 `CatalogWorld` 經簽章收件產生，每個負例都先確認未改動的收件可通過，再分別改兩筆收件。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/catalog/test_ux5_receipt_evidence_fields.py
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat/test_catalog.py tests/e2e/ux5_uat/test_runner.py
+```
+
+| `receipt.py` 版本 | 新測試結果 | 說明 |
 | --- | --- | --- |
-| `test_catalog.py` | 38 通過、37 失敗 | 75 通過 |
-| `test_runner.py` | hosted CI 1 項失敗 | 36 通過 |
-| 臨時負例：三個欄位各自刪除、改值，另加一項正向 | 未執行 | 7 通過，6 個負例都以 `different catalog intake` 拒絕 |
+| 修正前（`f571c5af`） | 7 失敗 | 正常收件也被拒，原缺陷重現 |
+| 修正後（`27c0548f`） | 7 通過 | 6 個負例都以 `different catalog intake` 拒絕 |
+| 變異檢查：三欄預期值改抄 `body`，未提交 | 3 失敗、4 通過 | 三個竄改負例會漏放而失敗，所以這組測試能擋下抄回應的寫法 |
 
 ## 未驗與 TBD
 
-- 組裝後的端到端結果未驗。組裝應用目前對服務影響一律回 403，見 QA5 `composed_host_still_refuses_the_unassigned_scope`，需等 UX5-DECISION 接線。
-- 1440×900 真實瀏覽器只跑過 S02.1 的清單、詳情與無權限畫面，且收據尚未成立。S02.2 與三條子流程只有 DOM 行為測試，版面未驗，需由 Windows 驗收環境補跑。
+- 組裝後的端到端結果未驗。組裝應用目前對服務影響一律回 403，見 QA5 `composed_host_still_refuses_the_unassigned_scope`，需等上節 `plugin.py` 接線。
+- 1440×900 真實瀏覽器只跑過 S02.1 的清單、詳情與無權限畫面，收據已成立。S02.2 與三條子流程只有 DOM 行為測試，版面未驗，需由 Windows 驗收環境補跑。
 - 正式身分的 scope 發放對象、過期門檻、審查期限均為 TBD。
 - 真實 Pantheon 與 LegendFlow 目錄同步未驗，測試使用合成來源與合成回執。
 - `operational_acceptance_sha`、`ux_v5_acceptance_report` 仍缺件，需合併後補。
