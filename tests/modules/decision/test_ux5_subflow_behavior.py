@@ -4,8 +4,8 @@ Every case enters through ``POST /decision-events`` and moves on through the sta
 test writes a draft or a decision state into a store. Stores are only read, to count effects.
 The registry, member lookup, evidence and source authority are the synthetic adapters: a test
 changes what the *source* answers, never the platform record of it.
-Product gaps found while writing these cases are not asserted as correct here. They are
-listed with a runnable reproduction in ux5-subflow-behavior.md.
+The gaps first found here are recorded in ux5-subflow-behavior.md. What closed them, and what is
+still open, is in ux5-decision.md.
 """
 from __future__ import annotations
 
@@ -235,22 +235,20 @@ def test_a_e01_a_refused_source_creates_no_work_and_the_same_event_returns_once(
             source.setattr(SyntheticMemberPortfolioLookup, "lookup",
                            lambda self, *args: replace(lookup(self, *args), customer_id=str(uuid4())))
         status, code = (409, "DECISION_MEMBER_BINDING_MISMATCH") if kind == "member" else (403, "DECISION_SOURCE_SCOPE")
-        isolated = {"audits": 1, "intake_keys": 1, "quarantine": 1} if kind == "member" else {}
-        with effects(world, **isolated):
+        with effects(world, audits=1, intake_keys=1, quarantine=1):
             problem(post_event(client, event, key="a-e01-same-event"), status, code)
         # Nothing exists that anyone could take, review or sign.
         assert in_queue(client, event)["items"] == []
-        if kind == "member":
-            (row,) = in_queue(client, event, SUPERVISOR)["source_quarantine"]
-            assert (row["reason_code"], row["resolved_at"]) == (code, None)
-            assert in_queue(client, event)["source_quarantine"] == []
+        (row,) = in_queue(client, event, SUPERVISOR)["source_quarantine"]
+        assert (row["reason_code"], row["resolved_at"]) == (code, None)
+        assert (row["portfolio_kind"], row["event_version"]) == (kind, 1)
+        assert in_queue(client, event)["source_quarantine"] == []
 
     # The source is corrected. The original event, under its original key, opens one case.
-    with effects(world, cases=1, audits=1, events=1, **({} if kind == "member" else {"intake_keys": 1})):
+    with effects(world, cases=1, audits=1, events=1):
         accepted = post_event(client, event, key="a-e01-same-event")
     assert accepted.status_code == 202 and accepted.json()["status"] == "accepted", accepted.text
-    if kind == "member":
-        assert in_queue(client, event, SUPERVISOR)["source_quarantine"][0]["resolved_at"]
+    assert in_queue(client, event, SUPERVISOR)["source_quarantine"][0]["resolved_at"]
     taken = commit(client, world, read(client, accepted.json()["decision_case_id"]), "take")
     handed = commit(client, world, taken, "supplement", handoff=True)
     with effects(world, intake_keys=1):
@@ -491,9 +489,12 @@ def test_c_e01_a_withdrawn_source_stops_access_and_later_research_cannot_erase_i
     notice = notify(world, event, "withdrawn")
     seeder.call("member-a", "GET", access, expect=(403,))
 
-    # A resend that needs a decision makes the withdrawal part of the case.
-    problem(post_event(client, {**event, "event_version": 2, "rationale": "撤銷後補寫（合成）"}), 409, "DECISION_HASH_CONFLICT")
+    # The notice worker makes the withdrawal part of the case. A resend afterwards changes no outcome.
     with effects(world, audits=1, events=1):
+        world.tick()
+    assert read(client, case_id, SUPERVISOR).json()["state"] == "source_withdrawn"
+    problem(post_event(client, {**event, "event_version": 2, "rationale": "撤銷後補寫（合成）"}), 409, "DECISION_HASH_CONFLICT")
+    with effects(world):
         problem(action(client, read(client, case_id, SUPERVISOR), "retain_original", actor=SUPERVISOR),
                 409, "DECISION_SOURCE_WITHDRAWN")
     closed = read(client, case_id, SUPERVISOR)

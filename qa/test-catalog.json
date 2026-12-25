@@ -5078,6 +5078,53 @@
       ]
     },
     {
+      "id": "UAT-UX5-DECISION-001",
+      "requirement_id": "UC-05",
+      "module": "M05",
+      "title": "來源衝突採版、續查與不採用",
+      "given": "合成模型事件已收件，來源權威可回覆相符、不符、查無或逾時",
+      "when": "同編號送入不同內容，由研究主管續查原事件、採用經核驗新版、維持原版或不採用",
+      "expected": "未知不視為不存在；只有來源確認且不較舊的版本可採用；舊版完整保留；依舊版完成的研究須重新覆核；不採用者為終態",
+      "operation_ids": [
+        "ingest_decision_event",
+        "get_decision_case",
+        "act_on_decision_case"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_decision.py 執行結果",
+        "S05.2 真實瀏覽器驗收（1440×900）"
+      ]
+    },
+    {
+      "id": "UAT-UX5-DECISION-002",
+      "requirement_id": "UC-05",
+      "module": "M05",
+      "title": "來源撤銷或過期後的阻擋與對客影響",
+      "given": "決策已交研究，並有已發布或未發布的研究",
+      "when": "來源撤銷或過期後，查詢來源現況並嘗試續寫、簽署與發布",
+      "expected": "案件自動結案且不可重開；不可再簽署或發布；已對客者列出發布件與受眾，轉 UC-08 評估；查不到影響時標示未知",
+      "operation_ids": [
+        "get_decision_source_status",
+        "get_decision_case"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_decision.py 執行結果",
+        "S05.1 與 S05.2 真實瀏覽器驗收（1440×900）"
+      ]
+    },
+    {
       "id": "UAT-E2E-001",
       "requirement_id": "REQ-E2E-001",
       "module": "E2E",

@@ -320,6 +320,7 @@ def project_validated_candidate_to_m07(world: SyntheticWorld, envelope: dict[str
 
 def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     """Bind the tenant's exact verified package to one immutable subscription cut."""
+    from modules.decision.research_port import DecisionResearchPort
     from modules.publication.audience import resolve_signed_audience
     from modules.report_signature.domain import canonical_hash
 
@@ -340,6 +341,9 @@ def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]
     if candidate is None or (candidate.license_scope_ref in {"decision_member_review_only", "decision_model_review"}
                              and not report.decision_scope):
         return
+    inbox = world.service("M05", "delivery_decisions")
+    if report.decision_scope and inbox and DecisionResearchPort(inbox).lost(report.decision_scope["decision_case_id"]):
+        return  # The signature stays on record. A decision its source ended is not published.
     audience = resolve_signed_audience(world, report)
     if audience is None:
         return

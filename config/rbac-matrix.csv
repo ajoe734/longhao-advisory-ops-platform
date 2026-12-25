@@ -232,6 +232,7 @@ M14,get_compliance_service_gates,GET,/compliance/service-gates,entitlement_servi
 M05,ingest_decision_event,POST,/decision-events,pantheon_adapter,tenant_and_scope,signed integration + registered Portfolio owner and Evidence
 M05,list_decision_cases,GET,/decision-cases,analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
 M05,get_decision_case,GET,/decision-cases/{decision_case_id},analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
+M05,get_decision_source_status,GET,/decision-cases/{decision_case_id}/source-status,analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant; read only
 M05,act_on_decision_case,POST,/decision-cases/{decision_case_id}/actions,analyst|research_supervisor,tenant_and_scope,tenant + member Portfolio grant + case owner or supervisor + expected version
 M03,get_portfolio_matching,GET,/customers/{customer_id}/portfolio-matching,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + model_signal_subscription.customer_display
 M03,evaluate_portfolio_matching,POST,/customers/{customer_id}/portfolio-matching/evaluations,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + exact workspace version + model_signal_subscription.customer_display

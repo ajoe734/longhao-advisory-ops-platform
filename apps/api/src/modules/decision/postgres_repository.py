@@ -178,12 +178,12 @@ class PostgresDecisionRepository:
             value = row["state"]
             store.source_quarantine[(self.tenant_id, value["event_id"], value["payload_sha256"])] = value
         for row in db.execute(
-            "SELECT actor_id, idempotency_key, request_sha256, redacted_response FROM core.idempotency_record "
+            "SELECT actor_id, idempotency_key, request_sha256, redacted_response, completed_at FROM core.idempotency_record "
             "WHERE tenant_id=%s AND operation=%s",
             (self.tenant_id, _INGEST_OPERATION),
         ):
             store.ingest_keys[(self.tenant_id, str(row["actor_id"]), row["idempotency_key"])] = (
-                row["redacted_response"]["event_id"], row["request_sha256"],
+                row["redacted_response"]["event_id"], row["request_sha256"], wire_time(row["completed_at"]),
             )
         for row in db.execute(
             "SELECT r.actor_id, r.idempotency_key, r.request_sha256, r.redacted_response, a.response "
@@ -237,9 +237,10 @@ class PostgresDecisionRepository:
                 )
             elif case.version != old.version:
                 result = db.execute(
-                    "UPDATE research.decision_case SET state=%s, version=%s, updated_at=clock_timestamp() "
+                    "UPDATE research.decision_case SET state=%s, payload_sha256=%s, version=%s, updated_at=clock_timestamp() "
                     "WHERE tenant_id=%s AND id=%s AND version=%s",
-                    (Jsonb(_case_to_json(case)), case.version, self.tenant_id, case.id, old.version),
+                    (Jsonb(_case_to_json(case)), case.event["payload_sha256"], case.version, self.tenant_id, case.id,
+                     old.version),
                 )
                 _require(result.rowcount == 1)
         for key, row in store.source_quarantine.items():
@@ -262,7 +263,7 @@ class PostgresDecisionRepository:
             if key in baseline.ingest_keys:
                 continue
             tenant, actor, idempotency_key = key
-            event_id, digest = value
+            event_id, digest, _received_at = value
             db.execute(
                 "INSERT INTO core.idempotency_record "
                 "(tenant_id, actor_id, operation, idempotency_key, request_sha256, redacted_response, "
