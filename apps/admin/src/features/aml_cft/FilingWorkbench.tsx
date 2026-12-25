@@ -1,14 +1,10 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { idempotencyKey, type DevIdentity } from "../../shell/runtime";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { idempotencyKey, taipeiTime, type DevIdentity } from "../../shell/runtime";
 import { confirmImpact, StatePanel } from "../../shell/states";
 import { EvidenceSelection, canCite, evidenceCandidates } from "./EvidenceSelection";
+import { FILING_STATE_LABEL } from "./labels";
 import { filingId, M04ApiError, validSummary, type FetchM04Api, type Versioned } from "./api";
 import type { AmlCaseInvestigation, FilingCommand, FilingHistory, FilingRevision, FilingSummary } from "./types";
-
-const labels = {
-  draft: "待核決", returned: "核決退回", approved: "已核准，待申報",
-  pending: "等待外部結果", accepted: "已取得收件回執", correction_required: "通路要求補正",
-};
 
 export function filingReader(identity: DevIdentity | null) {
   return identity?.actor_type === "human" && filingId(identity.actor_id) && identity.authorization?.trim()
@@ -37,6 +33,7 @@ type Props = {
   noteVersion: (version: number) => void;
   refresh: () => void;
   leave: () => void;
+  settle?: ReactNode;
 };
 
 type Read = { kind: "loading" | "denied" | "failed" | "changed" | "unknown" }
@@ -113,7 +110,7 @@ function matches(props: Props, history: FilingHistory, request: Request, respons
 }
 
 export function FilingWorkbench(props: Props) {
-  const { item, identity, api, memory, refresh, leave, noteVersion } = props;
+  const { item, identity, api, memory, refresh, leave, noteVersion, settle } = props;
   const [read, setRead] = useState<Read>({ kind: "loading" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -220,6 +217,10 @@ export function FilingWorkbench(props: Props) {
     {busy && <p role="status">處理中，請勿重複操作。</p>}
     {error && <p role="alert">{error}</p>}
     {read.kind === "ready" && <FilingDetail {...props} history={read.history} busy={busy} send={send} />}
+    {read.kind === "ready" && settle && !memory.pending && <section className="panel m04-stack" aria-label="受限結案與後續覆核">
+      <h3>受限結案與後續覆核</h3>
+      {settle}
+    </section>}
   </section>;
 }
 
@@ -282,7 +283,7 @@ function FilingDetail(props: DetailProps) {
         {!rows.length && <p>尚未建稿</p>}
         {rows.slice().reverse().map(rev => <button key={rev.revision} aria-pressed={selected === rev.revision}
           disabled={busy} onClick={() => select(rev.revision)}>
-          第 {rev.revision} 版・{hiddenReceipt && pending.revision === rev.revision ? "原請求待查" : labels[rev.state]}
+          第 {rev.revision} 版・{hiddenReceipt && pending.revision === rev.revision ? "原請求待查" : FILING_STATE_LABEL[rev.state]}
         </button>)}
       </section>
       <section className="panel m04-stack" aria-label="申報內容與核決">
@@ -312,7 +313,7 @@ function FilingDetail(props: DetailProps) {
                 onChange={event => setContent(event.target.value)} />
             </label>
             <EvidenceSelection mode="multiple" legend="本稿引用受限附件" disabled={busy}
-              candidates={evidenceCandidates(item).filter(candidate => filingId(candidate.asset_id))}
+              candidates={evidenceCandidates(item).filter(({ asset_id, source }) => filingId(asset_id) && source !== "submission")}
               selected={ids} onChange={setIds} />
             <p>請填妥全文並依序選取附件。新稿須重新核決，原稿與回執保留。</p>
             <div className="m04-buttons">
@@ -328,7 +329,8 @@ function FilingDetail(props: DetailProps) {
         <p>案件 {item.id}・版本 {item.version}</p>
         <p>資料時點 {item.updated_at}</p>
         <p>法定時限、適用來源及保存政策待法遵核定。</p>
-        <p>下次覆核 {item.next_review_due_at ?? "未排定"}</p>
+        <p>下次覆核 {item.next_review_due_at ? taipeiTime(item.next_review_due_at) : "未排定"}</p>
+        {item.state === "closed" && <p role="status">已受限結案，核決、申報與回執仍受限保存。到覆核日會自動建立關聯複核，新證據到達時也可由專責建立。</p>}
         <p>限授權人員調閱。申報不會自動結案或解除限制。</p>
       </aside>
     </div>
@@ -338,7 +340,7 @@ function FilingDetail(props: DetailProps) {
 function Revision({ row, awaiting }: { row: FilingRevision; awaiting: boolean }) {
   const { document: doc, decision, intent, receipt } = row;
   return <>
-    <h3>第 {row.revision} 版・{awaiting ? "原請求待查" : labels[row.state]}</h3>
+    <h3>第 {row.revision} 版・{awaiting ? "原請求待查" : FILING_STATE_LABEL[row.state]}</h3>
     <p>建稿人 {doc.maker_id}・{doc.created_at}</p>
     {doc.correction_of && <p>補正第 {doc.correction_of} 版・原回執 {doc.original_receipt_id}</p>}
     <p className="m04-evidence-preview">{doc.content}</p>

@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { idempotencyKey, navigate, routeParam, useViewState } from "../../shell/runtime";
-import { AmlCaseDetail, AmlCaseList } from "./AmlWorkbench";
+import { AmlCaseDetail } from "./AmlWorkbench";
+import { OfficerActionForm } from "./CaseForms";
 import { CheckStatusPanel } from "./CheckStatusPanel";
 import { canCite } from "./EvidenceSelection";
 import { FilingWorkbench, filingReader, type FilingMemory } from "./FilingWorkbench";
+import { RestrictedLists, listMemory } from "./RestrictedLists";
 import { FetchM04Api, M04ApiError, type CaseSnapshot, type Versioned } from "./api";
-import type { AmlCase, AmlCaseInvestigation, BusinessClearance, InvestigationAction, Page, ReviewAction, ViewState } from "./types";
+import { REFUSAL_TEXT, RISK_LABEL } from "./labels";
+import type { ActionDetail, AmlCase, AmlCaseInvestigation, BusinessClearance, DecisionDetail, InvestigationAction, ReviewAction,
+  ViewState } from "./types";
 import { failedState, isAllowed, type Conflict } from "./viewState";
 import "./styles.css";
 
@@ -15,43 +19,8 @@ export function AmlQueueScreen({ fetcher, identity }: ScreenProps) {
   const roles = identity?.roles ?? [];
   const restricted = roles.includes("aml_officer") || roles.includes("aml_supervisor")
     || (roles.includes("internal_auditor") && !roles.includes("platform_admin"));
-  return restricted ? <RestrictedQueue api={api} /> : <CheckStatusPanel api={api} />;
-}
-
-function RestrictedQueue({ api }: { api: FetchM04Api }) {
-  const [reference, setReference] = useState("");
-  const [query, setQuery] = useState<{ reference?: string; cursor?: string; asOf?: string }>({});
-  const [state, setState] = useState<ViewState<Page<AmlCase>>>({ kind: "loading" });
-  const heading = useRef<HTMLHeadingElement>(null);
-
-  useEffect(() => {
-    let active = true;
-    setState({ kind: "loading" });
-    api.listCases({ ...query, limit: 25 }).then((page) => {
-      if (active) setState(page.items.length ? { kind: "ready", value: page }
-        : { kind: "empty", message: "目前沒有符合條件的受限案件。" });
-    }).catch((failure: unknown) => { if (active) setState(failedState(failure)); });
-    return () => { active = false; };
-  }, [api, query]);
-
-  const page = state.kind === "ready" ? state.value : null;
-  const renderSearch = state.kind !== "denied";
-  return <section className="m04-stack">
-    <h2 ref={heading} tabIndex={-1}>AML/CFT 受限工作區</h2>
-    {renderSearch && <form className="lookup" onSubmit={(event) => {
-      event.preventDefault();
-      heading.current?.focus();
-      setQuery({ reference: reference.trim() || undefined });
-    }}>
-      <label>案件、申請或原付款 ID<input value={reference} onChange={(event) => setReference(event.target.value)} /></label>
-      <button type="submit">搜尋受限案件</button>
-      <button type="button" onClick={() => { setReference(""); setQuery({}); }}>清除搜尋</button>
-    </form>}
-    <AmlCaseList state={state} onSelect={(id) => navigate(`/aml/cases/${id}`)} onReload={() => setQuery({ ...query })} />
-    {page?.next_cursor && <button onClick={() => setQuery({
-      reference: query.reference, cursor: page.next_cursor ?? undefined, asOf: page.as_of,
-    })}>下一頁</button>}
-  </section>;
+  return restricted ? <RestrictedLists key={identity?.key} api={api} identity={identity} session={identity ?? fetcher} />
+    : <CheckStatusPanel api={api} />;
 }
 
 type Comparison = Pick<AmlCase, "tenant_id" | "id" | "application_id" | "customer_id" | "version" | "risk_level">
@@ -62,7 +31,7 @@ type CaseCommand = {
   readonly evidenceIds: readonly string[];
   readonly send: () => Promise<Versioned<AmlCase | BusinessClearance>>;
 } & (
-  | { operation: "add_aml_case_action"; expectedState: AmlCase["state"] }
+  | { operation: "add_aml_case_action"; action: InvestigationAction; expectedState: AmlCase["state"] }
   | { operation: "decide_aml_case"; expectedDecision: BusinessClearance["decision"] }
 );
 
@@ -73,11 +42,22 @@ function matchesReceipt(command: CaseCommand, receipt: AmlCase | BusinessClearan
     || !Number.isSafeInteger(receipt.version) || receipt.version < 1) return false;
   if (command.operation === "add_aml_case_action") {
     // The service increments once under CAS and includes the note even without history.
-    return receipt.id === original.id && receipt.version === original.version + 1
+    // A linked review is a new case. The decided case it came from keeps its version.
+    const review = command.action === "open_related_review";
+    return (review ? receipt.id !== original.id && receipt.version === 1
+      : receipt.id === original.id && receipt.version === original.version + 1)
       && "state" in receipt && receipt.state === command.expectedState
       && Array.isArray(receipt.restricted_evidence_ids) && command.evidenceIds.every(id => receipt.restricted_evidence_ids.includes(id));
   }
   return "decision" in receipt && receipt.decision === command.expectedDecision;
+}
+
+const RESOLVED = ["cleared", "rejected", "closed"];
+const ACTIVE_ACTIONS: InvestigationAction[] = ["record_investigation", "request_edd", "request_information", "escalate"];
+
+function offered(item: AmlCaseInvestigation, command: CaseCommand) {
+  return command.operation === "add_aml_case_action" ? !!item.available_case_actions?.includes(command.action)
+    : isAllowed(item.allowed_actions, command.operation);
 }
 
 type CaseAuthority = Pick<AmlCase, "version" | "allowed_actions"> & { state?: AmlCase["state"]; evidenceAvailable: boolean };
@@ -90,8 +70,7 @@ function authorityFor(item: AmlCaseInvestigation, recovery?: Recovery): CaseAuth
 
 function canReplay(item: CaseAuthority, command: CaseCommand) {
   // Resolved cases offer no new actions. The server still authorizes receipt lookup.
-  return item.evidenceAvailable && (item.state === "cleared" || item.state === "rejected" || item.state === "closed"
-    || isAllowed(item.allowed_actions, command.operation));
+  return item.evidenceAvailable && (!!item.state && RESOLVED.includes(item.state) || isAllowed(item.allowed_actions, command.operation));
 }
 
 type CaseVersion = Pick<AmlCase, "tenant_id" | "version">;
@@ -129,11 +108,14 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
   const value: AmlCaseInvestigation = {
     ...snapshot, actions, screenings, third_party_payments, evidence_previews: previews,
     policy_status: snapshot.policy_status ?? "TBD",
+    // An older response names no actions. Withdrawn permission always wins over the list.
+    available_case_actions: RESOLVED.includes(snapshot.state) ? snapshot.available_case_actions ?? []
+      : isAllowed(snapshot.allowed_actions, "add_aml_case_action") ? snapshot.available_case_actions ?? ACTIVE_ACTIONS : [],
   };
   // A worklist summary without ownership can show the empty, read-only shell
   // only. It cannot authorize evidence, recovery, or an operation.
   if (!hasSubject(value) && (recovery || actions.length || screenings.length || third_party_payments.length
-    || previews.length || value.restricted_evidence_ids.length)) return { kind: "denied" };
+    || previews.length || value.restricted_evidence_ids.length || value.customer_submission)) return { kind: "denied" };
   // An authorized lookup of the original key remains possible on a lagging read.
   if (recovery?.kind === "unknown") {
     if (version < floor) return {
@@ -148,11 +130,10 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
       message: "重讀尚未取得最新版本，請稍後再試。" };
   }
   const before = recovery.value;
-  const risk = { low: "低", standard: "一般", high: "高" };
   return {
     kind: "stale", value,
     message: `原送出版本 ${before.version}，目前版本 ${value.version}。`
-      + `風險等級 ${risk[before.risk_level]} → ${risk[value.risk_level]}，`
+      + `風險等級 ${RISK_LABEL[before.risk_level]} → ${RISK_LABEL[value.risk_level]}，`
       + `處理紀錄 ${before.actionCount} → ${value.actions.length} 筆。請檢視新版內容後確認。`,
   };
 }
@@ -162,7 +143,8 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   const api = useMemo(() => new FetchM04Api("/api/v1", fetcher), [fetcher]);
   const session = identity ?? fetcher;
   const [memory] = useState<CaseMemory>(() => (id && sessions.get(session)?.get(id)) || { floor: 0, filing: {} });
-  const [filing, setFiling] = useState(false);
+  const lists = listMemory(session);
+  const [filing, setFiling] = useState(lists.opened?.id === id && !!lists.opened?.filing);
   const [recovery, setRecovery] = useState(memory.recovery);
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -275,7 +257,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   const submit = async (command: CaseCommand) => {
     if (!active.current || !id || pending) return;
     if (retry ? command !== retry || !replayAllowed
-      : state.kind !== "ready" || !isAllowed(state.value.allowed_actions, command.operation)) return;
+      : state.kind !== "ready" || !offered(state.value, command)) return;
     // A route change while POST is in flight also leaves its result unknown.
     remember({ kind: "unknown", command });
     setReadError("");
@@ -292,6 +274,9 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       noteVersion(etag);
       noteVersion(command.operation === "add_aml_case_action" ? receipt.value.version : command.original.version + 1);
       remember();
+      if (command.operation === "add_aml_case_action" && command.action === "open_related_review") {
+        return navigate(`/aml/cases/${receipt.value.id}`);
+      }
       setMessage("作業已記錄。");
       setState({ kind: "loading" });
       reload();
@@ -317,14 +302,14 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         setMessage("原請求待查，結果尚未確認。請查原案件核對處理紀錄。");
       } else {
         remember();
-        setError(describe(failure));
+        setError(REFUSAL_TEXT[failure.problem.code] ?? describe(failure));
       }
     } finally {
       setPending(false);
     }
   };
-  const act = async (...[scope, kind, reason, evidence]:
-    ["investigation", InvestigationAction, string, string] | ["review", ReviewAction, string, string[]]) => {
+  const act = async (...[scope, kind, reason, evidence, detail]:
+    ["investigation", InvestigationAction, string, string, ActionDetail] | ["review", ReviewAction, string, string[], DecisionDetail]) => {
     if (!id || pending || state.kind !== "ready" || missingSubject || memory.recovery || state.value.version < memory.floor) return;
     // The officer or supervisor must explicitly designate usable restricted
     // evidence for this exact command. No evidence selected means no command.
@@ -335,17 +320,20 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     const etag = `"${original.version}"`;
     const key = idempotencyKey("aml_case");
     if (scope === "investigation") {
-      const body = { action: kind, reason_code: reason, restricted_note_asset_id: evidence };
-      const expectedState = kind === "escalate" ? "escalated"
+      const body = { action: kind, reason_code: reason, restricted_note_asset_id: evidence, ...detail };
+      const expectedState = kind === "escalate" ? "escalated" : kind === "close_case" ? "closed"
+        : kind === "open_related_review" ? "open"
         : kind === "record_investigation" && state.value.state !== "open" ? state.value.state : "under_review";
-      await submit({ original, operation: "add_aml_case_action", expectedState, evidenceIds,
+      await submit({ original, operation: "add_aml_case_action", action: kind, expectedState, evidenceIds,
         send: () => api.addCaseAction(id, etag, body, key) });
     } else {
       const body = {
         decision: kind, risk_level: kind === "deny" ? "high" : original.risk_level,
-        reason_code: reason, restricted_evidence_ids: evidenceIds,
+        reason_code: reason, restricted_evidence_ids: evidenceIds, ...detail,
       };
-      const expectedDecision = { approve: "approved", deny: "denied", request_information: "pending" } as const;
+      // Sending a review back never lifts the restriction that already stands.
+      const returned = state.value.neutral_status?.decision === "denied" ? "denied" : "pending";
+      const expectedDecision = { approve: "approved", deny: "denied", request_information: returned } as const;
       await submit({ original, operation: "decide_aml_case", expectedDecision: expectedDecision[kind], evidenceIds,
         send: () => api.decideCase(id, etag, body, key) });
     }
@@ -358,14 +346,26 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       setState({ kind: "loading" });
       reload();
     };
-    return <FilingWorkbench item={state.value} api={api} identity={reader} memory={memory.filing}
-      noteVersion={noteVersion} refresh={refresh} leave={() => { setFiling(false); refresh(); }} />;
+    const leave = () => {
+      if (lists.opened) lists.opened.filing = false;
+      setFiling(false);
+      refresh();
+    };
+    return <div className="m04-stack">
+      {message && <p role="status">{message}</p>}
+      <ActionError error={error} />
+      <FilingWorkbench item={state.value} api={api} identity={reader} memory={memory.filing}
+        noteVersion={noteVersion} refresh={refresh} leave={leave}
+        settle={RESOLVED.includes(state.value.state) && !!state.value.available_case_actions?.length
+          && <OfficerActionForm key={state.value.version} state={{ kind: "ready", value: state.value }} busy={pending}
+            onSubmit={(kind, reason, note, detail) => act("investigation", kind, reason, note, detail)} />} />
+    </div>;
   }
   return <div className="m04-stack">
     <a href="#/aml/cases">返回工作佇列</a>
     {message && <p role="status">{message}</p>}
     <ActionError error={error} />
-    {missingSubject && <div role="alert">案件歸屬資料不完整，請重新讀取。<button onClick={reload}>重試</button></div>}
+    {missingSubject && <div role="alert">案件歸屬資料不完整，請重新讀取。<button onClick={reload}>重新載入</button></div>}
     {readError && <p role="alert">{readError}</p>}
     {recovery?.kind === "unknown" && (state.kind === "ready" || state.kind === "error") && !pending && !message && !readError
       && <p role="status">原請求結果仍未確認，請查原案件。</p>}
@@ -385,16 +385,16 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       </p>
     </section> : state.kind === "missingEvidence" ? <div role="alert">
       <p>所選證據已無法使用。{recovery ? "原請求仍待查，請查原案件。" : "請重新讀取案件並選取證據。"}</p>
-      <button disabled={pending} onClick={() => void reread()}>{recovery ? "查原案件" : "重試"}</button>
+      <button disabled={pending} onClick={() => void reread()}>{recovery ? "查原案件" : "重新載入"}</button>
     </div> : state.kind === "incomplete" ? <div role="alert">
       <p>案件明細不完整，請重新讀取。{recovery?.kind === "unknown" && "原請求仍待查。"}</p>
       {recovery?.kind === "conflict" && <p>原送出版本 {recovery.value.version}，目前版本：{Math.max(state.value.version, memory.floor)}</p>}
       <button disabled={pending} onClick={() => void reread()}>
-        {recovery?.kind === "unknown" ? "查原案件" : recovery?.kind === "conflict" ? "重載並檢視差異" : "重試"}
+        {recovery?.kind === "unknown" ? "查原案件" : recovery?.kind === "conflict" ? "重載並檢視差異" : "重新載入"}
       </button>
     </div> : state.kind === "waiting" ? <div role="alert">
       <p>尚未讀到最新案件版本，請稍後重試。</p>
-      <button onClick={reload}>重試</button>
+      <button onClick={reload}>重新載入</button>
     </div> : state.kind === "conflict" ? <section className="m04-panel m04-stack">
       <h1>案件 {id}</h1>
       <div role="alert">
@@ -403,7 +403,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       </div>
     </section> : <AmlCaseDetail key={recovery?.kind === "unknown" ? "unknown" : state.kind} state={state} busy={pending || !!recovery || missingSubject}
       onFiling={reader && !missingSubject && state.kind === "ready" && !recovery ? () => setFiling(true) : undefined}
-      onInvestigate={(kind, reason, note) => act("investigation", kind, reason, note)}
-      onReview={(kind, reason, ids) => act("review", kind, reason, ids)} onReload={reread} />}
+      onInvestigate={(kind, reason, note, detail) => act("investigation", kind, reason, note, detail)}
+      onReview={(kind, reason, ids, detail) => act("review", kind, reason, ids, detail)} onReload={reread} />}
   </div>;
 }

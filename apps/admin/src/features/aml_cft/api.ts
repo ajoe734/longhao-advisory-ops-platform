@@ -1,5 +1,6 @@
-import type { AmlCase, AmlCaseInvestigation, AmlDeclarationReceipt, AmlScreening, ApiProblem, BusinessClearance,
-  CheckStatusList, FilingCommand, FilingHistory, FilingRevision, FilingSummary, Page } from "./types";
+import type { AmlCase, AmlCaseInvestigation, AmlDeclarationReceipt, AmlScreening, ApiProblem, BusinessClearance, CaseListView,
+  CheckStatusList, CursorList, FilingCommand, FilingHistory, FilingListView, FilingRevision, FilingSummary, FilingWorkItem, Page,
+  ScreeningEntry } from "./types";
 
 export class M04ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -19,7 +20,9 @@ export type CaseSnapshot = AmlCase & Partial<AmlCaseInvestigation>;
 export interface M04Api {
   submitDeclaration(applicationId: string, body: Record<string, unknown>, key: string, etag?: string): Promise<Versioned<AmlDeclarationReceipt>>;
   startScreening(body: Record<string, unknown>, key: string): Promise<Versioned<AmlScreening>>;
-  listCases(params?: { state?: string; reference?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<AmlCase>>;
+  listScreenings(params?: { application_id?: string; cursor?: string; limit?: number }): Promise<CursorList<ScreeningEntry>>;
+  listFilings(params?: { view?: FilingListView; cursor?: string; limit?: number }): Promise<CursorList<FilingWorkItem>>;
+  listCases(params?: { state?: string; view?: CaseListView; reference?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<AmlCase>>;
   getCase(caseId: string): Promise<Versioned<CaseSnapshot>>;
   getFiling(item: AmlCase): Promise<Versioned<FilingHistory>>;
   commandFiling(caseId: string, etag: string, body: FilingCommand, key: string): Promise<Versioned<FilingSummary>>;
@@ -39,7 +42,13 @@ export class FetchM04Api implements M04Api {
   startScreening(body: Record<string, unknown>, key: string) {
     return this.command<AmlScreening>("POST", "/aml/screenings", body, key);
   }
-  listCases(params: { state?: string; reference?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
+  listScreenings(params: { application_id?: string; cursor?: string; limit?: number } = {}) {
+    return this.query<CursorList<ScreeningEntry>>("/aml/screenings", params);
+  }
+  listFilings(params: { view?: FilingListView; cursor?: string; limit?: number } = {}) {
+    return this.query<CursorList<FilingWorkItem>>("/aml/filings", params);
+  }
+  listCases(params: { state?: string; view?: CaseListView; reference?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
     return this.query<Page<AmlCase>>("/aml/cases", params);
   }
   getCase(caseId: string) {

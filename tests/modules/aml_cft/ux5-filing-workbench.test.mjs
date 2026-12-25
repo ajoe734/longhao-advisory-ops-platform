@@ -320,7 +320,7 @@ test("412 retains the original for comparison and blocks stale reads before fres
   await until(() => ui.text().includes("尚未讀到最新案件版本"));
   assert.equal(ui.button("確認差異並使用新版"), undefined);
   server.intercept = undefined;
-  await ui.click("重試");
+  await ui.click("重新載入");
   await ui.shows("您看的版本 1・目前版本 2");
   assert.equal(ui.button("送申報核決"), undefined);
   await ui.click("比較差異");
