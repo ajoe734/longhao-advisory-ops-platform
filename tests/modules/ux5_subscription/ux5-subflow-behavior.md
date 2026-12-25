@@ -377,6 +377,7 @@ N2（獨審 `7b637e39`）要求：取消申辦後，未解疑點不得用於新�
 | [51697309387](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51697309387)／`f43097741c7baad051e80372c0872d72468a440b` | DOM 3447 passed、2 failed：S04.3 抽屜在兩種寬度都橫向捲動。`qa` 305 passed、1 failed：`test_ui_registry.py` 的承接狀態介面。兩項都已修正 |
 | [51700107168](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700107168)／`c34a937ce2b7021748e1cbd3d150af63263a6f12` | `ux5-uat`、PG16 與瀏覽器收證 job 通過。DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900 與 1280×800。`qa` 通過。模組套件 3 failed，見下 |
 | [51719362607](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51719362607)／`22dd6d1775d7247804d327b426f38e47473f7745` | 六個 job 全部通過，含 `origin/dev@d273b389`。`ux5-uat` pytest 1182 passed；DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900；`qa` 306 passed；PG16 共 1486 項、0 skipped。模組套件無失敗：`ux5_subscription` 32 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed（屬 `UX5-REFUND`）；`customer_identity_application` 219 passed、22 xfailed（屬 `UX5-PROFILE`） |
+| [51747986570](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51747986570)（attempt 1）／`2dc88d3be7e7212da9de34f2ea5420adb55f23c2` | 六個 job 全部通過，含 `origin/dev@4a331bb4`。`ux5-uat` pytest 1182 passed；DOM 3465 passed、0 failed、0 skipped；`qa` 332 passed；PG16 共 1487 項、0 skipped。模組套件無失敗：`ux5_subscription` 35 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed；`customer_identity_application` 219 passed、22 xfailed |
 
 `c34a937c` 的 3 項模組失敗，都已在 `22dd6d17` 消除：
 
@@ -386,7 +387,7 @@ N2（獨審 `7b637e39`）要求：取消申辦後，未解疑點不得用於新�
 
 後兩項在寫入範圍補上後，由 `3be43fdb` 改為驗證正確終態，見[退款子流程文件的修復紀錄](../refund/ux5-refund-subflow-behavior.md#修復紀錄g1g6)。
 
-**同步 dev 與 8.4.1 修正後，本機**：`9ce3ca67`，已合併 `origin/dev@4a331bb4`（含 #563、#570）。以 `PYTHONPATH=.:apps/api/src` 執行，尚未跑託管 CI。
+**同步 dev 與 8.4.1 修正後，本機**：`9ce3ca67`，已合併 `origin/dev@4a331bb4`（含 #563、#570）。以 `PYTHONPATH=.:apps/api/src` 執行。同內容的託管結果見上表 51747986570。
 
 | 命令 | 退出碼 | 結果 |
 | --- | ---: | --- |
@@ -402,10 +403,25 @@ N2（獨審 `7b637e39`）要求：取消申辦後，未解疑點不得用於新�
 
 合併時 `api/openapi.yaml`、`api/schema-index.json` 由產生器重建，`openapi.yaml` 與兩側逐項比對 690 個操作與元件，沒有遺失。`qa/test-catalog.json` 的模組案例數改為合併後實際的 214。
 
+**8.4.2 修正後，本機**：產品與測試為 `ef542f45`，其後只改本文件。以 `PYTHONPATH=.:apps/api/src` 執行，**尚未跑託管 CI**，51747986570 不涵蓋這項修正。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| 修正前 `2dc88d3b` 放入新測試，`pytest tests/modules/ux5_subscription -k suitability_return` | 1 | 1 failed（重評回 `412 stale_version`） |
+| `pytest tests/modules/ux5_subscription` | 0 | 36 passed、1 xfailed（G4） |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest tests/modules/refund` | 0 | 19 passed、21 xfailed（屬 `UX5-REFUND`） |
+| `pytest tests/modules/kyc_suitability` | 0 | 34 passed |
+| `pytest tests/modules/customer_identity_application` | 0 | 219 passed、22 xfailed（屬 `UX5-PROFILE`） |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py qa/test_ux_v4_profile.py` | 0 | 69 passed |
+| `validate_contracts.py`、`validate_docs.py` | 0 | 通過 |
+
 ### 8.7 尚未完成
 
 - G4，等待 PR #558 合併與寫入範圍。本卡的測試中只剩這項以 `strict xfail` 鎖定。
-- 合併 `origin/dev@4a331bb4` 與 8.4.1 之後的版本尚未執行託管 CI，只有 8.6 所列的本機檢查。
+- `customer_data` 退回是否算 N2 的未解疑點，待 Supervisor 裁定（8.4）。
+- 8.4.2 的修正尚未執行託管 CI，只有 8.6 所列的本機檢查。
+- 尚未同步 `origin/dev@e50bd7db`（#561）。試合併只有 `api/openapi.yaml`、`api/schema-index.json` 兩個產生檔衝突，待 PR #558 合併後一起同步並重建。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
 - 申辦綁定與開通同步仍在記憶體。DEV-5 提案尚無 `backfilled_at`、`next_check_at`、`escalation_required_at`、`retried_at` 欄位。
 - 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
