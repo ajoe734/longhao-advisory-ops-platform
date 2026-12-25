@@ -6,18 +6,19 @@
 
 ## 1. 現行記憶體狀態與資料表逐欄對照
 
-對照 [service.py](../../../../apps/api/src/modules/subscriptions/service.py) 之 `Selection`（L55–L70）、`Subscriptions.__init__`（L107–L110）、`create`（L183–L228）、`progress`（L286–L336）與 `sync_active`（L370–L395），四個字典的鍵、值與不變條件映射如下。既有事實一律以複合外鍵參照，**不複製第二份事實**。
+對照 [service.py](../../../../apps/api/src/modules/subscriptions/service.py) 之 `Selection`、`Subscriptions.__init__`、`create`、`progress`、`sync_active`、`_confirm` 與 `retry_activation`（`d9f058cf`），五個字典的鍵、值與不變條件映射如下。程式位置以 symbol 標示，不寫行號。既有事實一律以複合外鍵參照，**不複製第二份事實**。
 
-### 1.1 四類狀態總覽
+### 1.1 五類狀態總覽
 
 | 現行字典（`service.py`） | 記憶體鍵 → 值 | 提案資料表 | 主鍵／唯一鍵 | 既有資料參照（不複製） |
 |---|---|---|---|---|
-| `self.records`（L107） | `(tenant_id, application_id) -> Selection` | `contract.subscription_application` | PK `(tenant_id, application_id)`；部分唯一 `(tenant_id, handoff_id) WHERE handoff_id IS NOT NULL` | `customer.application(tenant_id, id)` 提供 `customer_id`、`package_version_id`、`service_selections`、`preceding_contract_id`、`status`、`version` |
-| `self.handoffs`（L109） | `(tenant_id, customer_id, handoff_id) -> application_id` | `contract.subscription_handoff` | PK `(tenant_id, handoff_id)`；UNIQUE `(tenant_id, application_id)`；UNIQUE `(tenant_id, handoff_id, application_id)` | `customer.customer(tenant_id, id)`、`contract.subscription_application(tenant_id, application_id)`；`customer_id` 經觸發器核對與 `customer.application.customer_id` 一致 |
-| `self.requests`（L108） | `(tenant_id, actor_id, customer_id, key) -> ((plan_id, handoff_id, preceding_contract_id), application_id)` | `contract.subscription_request` | PK `(tenant_id, actor_id, customer_id, idempotency_key)`；UNIQUE `(tenant_id, receipt_id)`；UNIQUE `(tenant_id, actor_id, idempotency_key)` | `core.idempotency_record(tenant_id, id)`（`operation = 'create_subscription_application'`）、`core.actor(tenant_id, id)`、`customer.customer(tenant_id, id)`、`contract.subscription_application(tenant_id, application_id)` |
-| `self.sync`（L110） | `(tenant_id, application_id) -> {"state": "unknown"\|"acknowledged", "receipt"?: dict}` | `contract.subscription_activation_sync` | PK `(tenant_id, application_id)`；UNIQUE `(tenant_id, sync_idempotency_key)` | `contract.subscription_application(tenant_id, application_id)`；插入時觸發器核對 `contract.contract` 為 `effective` 且每個 `entitlement_id` 屬該契約且為 `active` |
+| `self.records` | `(tenant_id, application_id) -> Selection` | `contract.subscription_application` | PK `(tenant_id, application_id)`；部分唯一 `(tenant_id, handoff_id) WHERE handoff_id IS NOT NULL` | `customer.application(tenant_id, id)` 提供 `customer_id`、`package_version_id`、`service_selections`、`preceding_contract_id`、`status`、`version` |
+| `self.handoffs` | `(tenant_id, customer_id, handoff_id) -> application_id` | `contract.subscription_handoff` | PK `(tenant_id, handoff_id)`；UNIQUE `(tenant_id, application_id)`；UNIQUE `(tenant_id, handoff_id, application_id)` | `customer.customer(tenant_id, id)`、`contract.subscription_application(tenant_id, application_id)`；`customer_id` 經觸發器核對與 `customer.application.customer_id` 一致 |
+| `self.requests` | `(tenant_id, actor_id, customer_id, key) -> ((plan_id, handoff_id, preceding_contract_id), application_id)` | `contract.subscription_request` | PK `(tenant_id, actor_id, customer_id, idempotency_key)`；UNIQUE `(tenant_id, receipt_id)`；UNIQUE `(tenant_id, actor_id, idempotency_key)` | `core.idempotency_record(tenant_id, id)`（`operation = 'create_subscription_application'`）、`core.actor(tenant_id, id)`、`customer.customer(tenant_id, id)`、`contract.subscription_application(tenant_id, application_id)` |
+| `self.sync` | `(tenant_id, application_id) -> {"state", "command", "submitted_at"?, "last_checked_at", "next_check_at", "escalation_required_at"?, "receipt"?, "backfilled_at"?, "retried_at"?, "not_executed_ref"?}` | `contract.subscription_activation_sync`；其中 `retried_at`、`not_executed_ref` 取自 `contract.subscription_activation_retry` | PK `(tenant_id, application_id)`；UNIQUE `(tenant_id, sync_idempotency_key)` | `contract.subscription_application(tenant_id, application_id)`；插入時觸發器核對 `contract.contract` 為 `effective` 且每個 `entitlement_id` 屬該契約且為 `active` |
+| `self.sync_retries` | `(tenant_id, actor_id, key) -> application_id` | `contract.subscription_activation_retry` | PK `(tenant_id, actor_id, idempotency_key)`；UNIQUE `(tenant_id, receipt_id)`；UNIQUE `(tenant_id, application_id, not_executed_ref)` | `core.idempotency_record(tenant_id, id)`（`operation = 'retry_subscription_activation'`）、`core.actor(tenant_id, id)`、`contract.subscription_activation_sync(tenant_id, application_id)` |
 
-### 1.2 `Selection`（L55–L70）逐欄對照
+### 1.2 `Selection` 逐欄對照
 
 | `Selection` 欄位 | 型別／來源 | 儲存位置 | 不變條件／資料庫保護 |
 |---|---|---|---|
@@ -36,35 +37,43 @@
 
 > **`terms_sha256` 為何必要**：現行 `Selection` 保存一份凍結副本，`guard_terms` 才能在客戶簽署與公司承接前發現申辦條件已變。改為參照後，若 repository 直接以同一列比對自己，這項檢查會恆為真。因此 repository 組回 `Selection` 時必須先比對摘要，不符即拒絕，不得以現行列值當作原條件。M01 目前沒有修改 `service_selections` 的命令，但 `customer.application` 在資料庫層仍可更新。
 
-### 1.3 `sync` 與回執逐欄對照
+### 1.3 `sync`、回執與重送逐欄對照
 
 | 現行欄位 | 儲存欄位 | 不變條件／資料庫保護 |
 |---|---|---|
 | 鍵 `(tenant_id, application_id)` | PK `(tenant_id, application_id)` | 每筆申辦至多一列；兩個 worker 同時保留送出權時只有一筆成功 |
-| `state` | `state` | `unknown` 或 `acknowledged`；現行空值（`pending`）以沒有列表示 |
-| `active`（送出的權益） | `entitlement_ids` | 不重複、屬該生效契約且為 `active`，筆數等於 `service_selections`（同 `_active_ids`，部分啟用不得送出） |
-| `portfolios`（送出的組合） | `portfolio_refs` | `model_signal` 須等於綁定組合依碼位排序的結果；`standard_member` 恰一筆共用模型；`dedicated_member` 為 `[]` |
+| `state` | `state` | `unknown` 或 `acknowledged`；`pending` 以沒有列表示。`stopped` 是 `_activation` 依權益狀態算出的顯示值，不儲存 |
+| `command[0]`（送出的權益） | `entitlement_ids` | 不重複、屬該生效契約且為 `active`，筆數等於 `service_selections`（同 `_active_ids`，部分啟用不得送出）；寫入後不可變 |
+| `command[1]`（送出的組合） | `portfolio_refs` | `model_signal` 須等於綁定組合依碼位排序的結果；`standard_member` 恰一筆共用模型；`dedicated_member` 為 `[]`；寫入後不可變 |
+| `submitted_at` | `first_submitted_at`、`submission_count` | 首次送出時間，寫入後不可變，重送也不改。先查到回執、從未送出時為空，且 `submission_count = 0`；回執內容不符時停在 `unknown`，同樣保留這個狀態 |
+| `last_checked_at` | `last_checked_at` | 必填。來源最近一次有回應的時間；查詢失敗時不更新 |
+| `next_check_at` | `next_check_at` | 必填，不可往回。只有兩種情況可往後移：到期查詢（資料庫時鐘已過原定時間）並已升級，或同一交易內有重送列。提早查詢不得延後計畫 |
+| `escalation_required_at` | `escalation_required_at` | 首次到期仍未確認時寫入，不得早於原定查詢時間，並須同時排定下次查詢；寫入後不可清除或改寫，重送後仍保留 |
+| `backfilled_at` | `backfilled_at` | 只能隨回執轉為 `acknowledged` 時寫入，之後不可改寫。空值表示回執由送出或重送直接取得；從未送出的列必須有值 |
+| `retried_at`、`not_executed_ref` | `subscription_activation_retry` 最近一筆 `resent` 的同名欄位 | 兩者必同時存在。現行字典在第二次重送時覆蓋前一次，資料表每次新增一列，前一次證據不會遺失 |
+| `sync_retries` 的鍵與值 | `subscription_activation_retry` 的 `actor_id`、`idempotency_key`、`application_id` | 只能新增，不可更新或刪除；收據的 `operation`、`actor_id`、鍵與摘要須相符 |
+| `_audit_retry` 的 `result` | `subscription_activation_retry.result` | `resent` 必有 `not_executed_ref`；`receipt_backfilled` 不得有。原因碼與 `correlation_id` 只留在稽核事件，不重複保存 |
 | `receipt.application_id` | `receipt_payload` | 須等於本列 `application_id` |
 | `receipt.receipt_ref` | `receipt_ref`、`receipt_payload` | 兩者相等 |
 | `receipt.entitlement_ids`、`receipt.portfolio_refs` | `receipt_payload` | 與送出內容及順序完全相同 |
 | `receipt.received_at` | `receipt_received_at`、`receipt_payload` | 同一時刻且須帶時區 |
 | `receipt.adapter` | `adapter_name`、`receipt_payload` | 兩者相等 |
 
-回執缺任一鍵即拒絕；`unknown` 列不得帶任何回執欄位。`sync_idempotency_key`、`submission_count`、`lookup_count` 與各時間欄是持久化新增欄位，現行字典沒有對應值。
+回執缺任一鍵即拒絕；`unknown` 列不得帶任何回執欄位。`sync_idempotency_key`、`submission_count` 與 `lookup_count` 是持久化新增欄位，現行字典沒有對應值。查詢間隔 `RECHECK_INTERVAL`（合成值 15 分鐘）由服務計算後寫入，資料庫沒有預設值；正式間隔仍為 TBD。
 
 `_active_ids` 的其他條件仍由服務在寫入前判斷，資料庫不重複實作：付款條件為最新、權益在有效期間內、M02 各項把關通過，以及公司已核准該服務啟用。
 
 ### 1.4 `progress` 與 `sync_active` 其餘讀取參照
 
-`progress`（L286–L336）與 `sync_active`（L370–L395）除上述四表外，其餘狀態均讀自既有權威資料表：`contract.package_version`、`contract.customer_signature`、`contract.acceptance_decision`、`contract.company_acceptance`、`contract.contract`、`contract.contract_service`、`contract.entitlement`、`kyc.submission`、`kyc.suitability_assessment`、`aml.business_clearance`、`finance.payment`。`longhao_m02` 對這些表已有 `SELECT`：`contract` 為其自有 schema，其餘由 `0004_database_roles.sql` 授予。本提案未擴大任何跨域權限。
+`progress`、`applications` 與 `sync_active` 除上述五表外，其餘狀態均讀自既有權威資料表：`contract.package_version`、`contract.customer_signature`、`contract.acceptance_decision`、`contract.company_acceptance`、`contract.contract`、`contract.contract_service`、`contract.entitlement`、`kyc.submission`、`kyc.suitability_assessment`、`aml.business_clearance`、`finance.payment`。`longhao_m02` 對這些表已有 `SELECT`：`contract` 為其自有 schema，其餘由 `0004_database_roles.sql` 授予。本提案未擴大任何跨域權限。
 
-`matches_payment`（L397–L416）另需核對 `finance.invoice` 與 `finance.invoice_line`，但 `longhao_m02` 對這兩表**沒有** `SELECT`（`0004` 在 `finance` 只授 `finance.payment`）。現行程式經 M14 repository 讀取付款與發票；接回時須沿用此路徑，不得假設 `longhao_m02` 可直接查詢。本提案不新增這項授權。
+`matches_payment` 與 `renewed_periods_paid` 另需核對 `finance.invoice` 與 `finance.invoice_line`，`_refund` 與 `_payment` 另需 M14 退款紀錄，但 `longhao_m02` 對這些表**沒有** `SELECT`（`0004` 在 `finance` 只授 `finance.payment`）。現行程式經 M14 repository 讀取付款、發票與退款；接回時須沿用此路徑，不得假設 `longhao_m02` 可直接查詢。本提案不新增這項授權。
 
 ## 2. 交易界線、鎖序、冪等與重連恢復
 
 ### 2.1 建立申辦綁定（`create`）
 
-`request_sha256` 為正規化 `(plan_id, handoff_id, preceding_contract_id)`（與 `service.py:185` 之 `fingerprint` 一致）之 SHA-256 十六進位小寫摘要（不含 `correlation_id`）。
+`request_sha256` 為正規化 `(plan_id, handoff_id, preceding_contract_id)`（與 `create` 之 `fingerprint` 一致）之 SHA-256 十六進位小寫摘要（不含 `correlation_id`）。
 
 單一交易建議順序（`SET LOCAL search_path = pg_catalog`、`SET LOCAL ROLE longhao_m02`、`SELECT set_config('app.tenant_id', $tenant, true)`）：
 
@@ -74,48 +83,69 @@
      - 有請求列但 `request_sha256` 不同：回傳 `409 idempotency_conflict`，不得修改既有列。
      - 收據存在但該客戶沒有請求列：同樣回傳 `409 idempotency_conflict`，不論摘要是否相同，且不得回傳或提及他人的申辦。
    - **不得**只憑 `core.idempotency_record` 摘要相同，就以 `receipt_id` 或 `(tenant_id, actor_id, idempotency_key)` 讀回申辦。摘要不含 `customer_id`，而重播沒有 `INSERT`，唯一鍵與觸發器都不會攔截。
-   - 這比現行程式嚴格：現行鍵含 `customer_id`（`service.py:186`），同一 `actor_id` 可對不同客戶使用同一個鍵。`core.idempotency_record` 的唯一鍵 `(tenant_id, actor_id, operation, idempotency_key)` 不含客戶，因此持久化後不同客戶須使用不同的鍵；`UNIQUE (tenant_id, actor_id, idempotency_key)` 在寫入時維持同一規則。
+   - 這比現行程式嚴格：現行鍵含 `customer_id`（`create` 之 `request_key`），同一 `actor_id` 可對不同客戶使用同一個鍵。`core.idempotency_record` 的唯一鍵 `(tenant_id, actor_id, operation, idempotency_key)` 不含客戶，因此持久化後不同客戶須使用不同的鍵；`UNIQUE (tenant_id, actor_id, idempotency_key)` 在寫入時維持同一規則。
 2. 若本次帶 `handoff_id` 且 `contract.subscription_handoff` 已有 `(tenant_id, handoff_id)`：
-   - **先核對客戶**：`subscription_handoff.customer_id` 不等於本次客戶時，立即回傳 `409 match_handoff_unavailable`（與 `_terms` 對非本人交接的回覆相同，`service.py:167–168`），不再比對條件，也不得透露該交接已被使用。現行 `handoffs` 鍵含 `customer_id`，他人的交接本來就查不到。
+   - **先核對客戶**：`subscription_handoff.customer_id` 不等於本次客戶時，立即回傳 `409 match_handoff_unavailable`（與 `_terms` 對非本人交接的回覆相同），不再比對條件，也不得透露該交接已被使用。現行 `handoffs` 鍵含 `customer_id`，他人的交接本來就查不到。
    - 客戶相符後，再核對既有 `customer.application` 與 `contract.subscription_application` 之 `(plan_id, preceding_contract_id)`。
-   - 一致則依 `service.py:193–199` 寫入新的 `core.idempotency_record` 與 `contract.subscription_request` 並指向同一 `application_id`（`replayed = true`）。
+   - 一致則寫入新的 `core.idempotency_record` 與 `contract.subscription_request` 並指向同一 `application_id`（`replayed = true`）。
    - 不一致則拒絕（`409 match_handoff_already_used`）。
    - 若 repository 漏做客戶核對，寫請求列時觸發器仍以 `23514` 拒絕並回滾；這是最後防線，不能取代上述檢查與回覆碼。
 3. 透過 M01 既有命令建立或取回 `customer.application`（與本提案跨表時，須於同一資料庫交易完成，或以 `stable_key` 確保可重入）。`longhao_m02` 對該表只有讀取權，寫入仍由 M01 執行。
-   - M01 會取回同客戶、同契約包、同意圖的既有草稿。若該申辦已有 `subscription_application`，比對 `(plan_id, handoff_id, preceding_contract_id)`：一致則略過步驟 4、5，只寫請求列；不一致則回傳 `409 subscription_draft_in_progress`（`service.py:214–217`）。
-   - 若尚未綁定，寫入前仍須核對草稿的 `service_selections` 與 `preceding_contract_id` 等於本次條件（`service.py:219–221`），並核對每筆組合與服務選擇的 `offer_version` 相同（`_terms`，`service.py:175–180`）。資料庫只核對筆數。
+   - M01 會取回同客戶、同契約包、同意圖的既有草稿。若該申辦已有 `subscription_application`，比對 `(plan_id, handoff_id, preceding_contract_id)`：一致則略過步驟 4、5，只寫請求列；不一致則回傳 `409 subscription_draft_in_progress`。
+   - 若尚未綁定，寫入前仍須核對草稿的 `service_selections` 與 `preceding_contract_id` 等於本次條件，並核對每筆組合與服務選擇的 `offer_version` 相同（`_terms`）。資料庫只核對筆數。
 4. 寫入 `contract.subscription_application`。
    - **並行交接競爭**：兩條獨立連線同時以同一 `(tenant_id, handoff_id)` 綁定不同 `application_id` 時，`uq_subscription_application_handoff`（與 `subscription_handoff` PK）序列化並只允許一筆成功；另一筆收到 `23505`（`unique_violation`）並回滾整個交易。落敗者須另開交易，從步驟 1 重讀：同鍵走重播，同交接走步驟 2，不得直接當作失敗回覆。
 5. 若 `plan_id = 'model_signal'`，寫入 `contract.subscription_handoff`（`fk_subscription_application_handoff` 為 `DEFERRABLE INITIALLY DEFERRED`，若此步省略或失敗，於 `COMMIT` 觸發 `23503` 回滾整筆綁定）。
 6. 寫入 `contract.subscription_request`（觸發器核對 `core.idempotency_record` 之 `operation`、`actor_id`、`idempotency_key`、`request_sha256` 及 `customer.application.customer_id` 一致性）。
 7. **交易失敗不留部分綁定**：任一步驟拋錯或連線中斷，`core.idempotency_record`、`subscription_application`、`subscription_handoff` 與 `subscription_request` 一併回滾。
 
-### 2.2 開通同步（`sync_active`）兩階段與未知狀態重連
+### 2.2 開通同步（`sync_active`）、排程與未知狀態重連
 
 本表故意**不使用** `core.touch_version()`（該共用觸發器要求 `NEW.id`，本表以複合主鍵 `(tenant_id, application_id)` 識別），改用專屬 `contract.guard_subscription_activation_sync_update()`：
 
-1. **首次送出前（交易 A，commit 後才呼叫外部）**：
-   - 以 `state = 'unknown'`、`submission_count = 1`、`first_submitted_at = now` 與租戶內唯一且不可變之 `sync_idempotency_key` 寫入 `contract.subscription_activation_sync`。
+1. **第一次處理**：先以 `lookup()` 查原事件。來源沒有回應時不寫任何列，等下次處理，因為直接送出可能重複先前的請求。
+   - **已有相符回執**：以 `submission_count = 0`、`backfilled_at = now` 直接寫入 `acknowledged` 列，不送出。
+   - **已有回執但內容不符**：以 `submission_count = 0` 寫入 `unknown` 列並排定下次查詢，不送出，由到期升級交人員查明。
+   - **沒有回執**：在交易 A 以 `state = 'unknown'`、`submission_count = 1`、`first_submitted_at = now`、`next_check_at` 與租戶內唯一且不可變之 `sync_idempotency_key` 寫入，commit 成功後才呼叫外部 `submit()`。`INSERT` 收到 `23505` 的 worker 沒有送出權，只能查詢。
    - 插入觸發器核對 `contract.contract.status = 'effective'`，且每個 `entitlement_id` 為不重複 UUID、屬該契約且 `status = 'active'`。
-   - Commit 成功後才呼叫外部 LegendFlow `submit()`（避免外部已收到但本地未記錄）。`INSERT` 收到 `23505` 的 worker 沒有送出權，只能查詢。
-   - **保留後、送出前中斷**：該列仍為 `unknown`，外部可能從未收到。這與現行 `sync_active` 相同，系統只查詢、不自動重送；持續查無回執時須由人員與 LegendFlow 對帳，本提案不提供重送開關。
-2. **結果未知後重連恢復（`lookup` 階段）**：
-   - 服務重連後讀回 `state = 'unknown'` 列，取得原 `sync_idempotency_key` 與 `submission_count = 1`。
+   - **保留後、送出前中斷**：該列仍為 `unknown`，外部可能從未收到。系統只查詢、不自動重送；到期後升級，由人員依 2.3 取得來源證據後重送。
+2. **後續查詢**：讀回 `unknown` 列，以 CAS `WHERE version = $expected` 更新，只呼叫 `lookup()`。
+   - 來源有回應時更新 `last_checked_at` 並遞增 `lookup_count`（不可遞減）；來源失敗時兩者都不動。
+   - 未到 `next_check_at`：不動 `next_check_at`。
+   - 已到 `next_check_at` 仍未確認（含來源失敗）：同一次 `UPDATE` 寫入下次時間，`escalation_required_at` 為空時一併寫入。資料庫以自己的時鐘判斷是否到期；應用時鐘較快時會收到 `23514`，下一輪再處理即可。
    - 現行 port 的 `lookup(tenant_id, application_id)` 以這兩個值為鍵，尚無 `sync_idempotency_key` 參數。母卡接入時，該鍵須能對應同一 `(tenant_id, application_id)`；正式 adapter 接受哪一種鍵，待外部契約確認。
-   - **禁止第二次送出**：第二筆 `INSERT` 被 `PRIMARY KEY (tenant_id, application_id)` 與 `UNIQUE (tenant_id, sync_idempotency_key)`（`23505`）阻擋；對 `sync_idempotency_key`、`submission_count`、`entitlement_ids`、`portfolio_refs`、`first_submitted_at` 的 `UPDATE` 對 `longhao_m02` 由欄位級 `GRANT`（`42501`）阻擋，對具完整更新權限之主體亦由 `guard_subscription_activation_sync_update()`（`23514`）阻擋。
-   - Worker 只能以原鍵呼叫 `lookup()`，並以 CAS `WHERE version = $expected` 更新 `lookup_count`（不可遞減）與 `last_checked_at`。
+   - `sync_idempotency_key`、`submission_count`、`entitlement_ids`、`portfolio_refs`、`first_submitted_at` 不可變：`longhao_m02` 沒有欄位級 `UPDATE`（`42501`），具完整更新權限之主體亦由觸發器拒絕（`23514`）。
 3. **收到回執轉終態（交易 B）**：
-   - 核驗回執符合 `application_id`、`receipt_ref`、`adapter`、`entitlement_ids`、`portfolio_refs`、`received_at`（`CHECK` 與觸發器亦驗證鍵值與陣列順序完全一致，缺鍵即拒）後，以 CAS `WHERE version = $expected` 更新為 `state = 'acknowledged'`。
-   - 進入 `acknowledged` 後為終態不可變：任何再次 `UPDATE` 均由觸發器以 `23514` 拒絕；`DELETE` 由無權限（`42501`）與 `core.reject_evidence_mutation()`（`23514`）雙重拒絕。
+   - 核驗回執符合 `application_id`、`receipt_ref`、`adapter`、`entitlement_ids`、`portfolio_refs`、`received_at`（`CHECK` 與觸發器亦驗證鍵值與陣列順序完全一致，缺鍵即拒）後，以 CAS 更新為 `state = 'acknowledged'`。
+   - 回執由 `submit()` 直接回傳時 `backfilled_at` 留空；由 `lookup()` 查回時必須填入查回時間。資料庫只能在從未送出時強制這一點，已送出的列由 repository 負責填對。
+   - `acknowledged` 為終態：任何再次 `UPDATE` 均由觸發器以 `23514` 拒絕；`DELETE` 由無權限（`42501`）與 `core.reject_evidence_mutation()`（`23514`）雙重拒絕。
 
-### 2.3 租戶隔離與最小權限
+### 2.3 人員恢復開通（`retry_activation`）
+
+`request_sha256` 為 `{"application_id": "<uuid>"}` 緊湊 JSON 的 SHA-256。與現行程式相同，原因碼不在摘要內：同鍵、同申辦、不同原因仍是重播。
+
+1. 先以 `(tenant_id, actor_id, idempotency_key)` 查 `contract.subscription_activation_retry`。同一申辦回 `replayed = true`；不同申辦回 `409 idempotency_conflict`。
+2. 依現行順序檢查：沒有 `sync` 列回 `activation_not_submitted`、已確認回 `activation_already_confirmed`、契約或權益失效或內容已變更回 `activation_not_recoverable`。
+3. 在交易外呼叫 `lookup()` 與 `not_executed_ref()`。來源失敗回 `503`，不寫任何資料。
+   - 沒有回執也沒有證據：回 `409 activation_result_unknown`。只更新 `last_checked_at` 與 `lookup_count` 並先 commit，不留收據或重送列，原鍵之後仍可使用。
+   - **有證據**：在同一交易依序寫入 `core.idempotency_record`、`result = 'resent'` 的重送列、`sync` 列的 `last_checked_at` 與 `next_check_at`，以及稽核事件。commit 成功後才呼叫 `submit()`；其回執另以 2.2 步驟 3 保存，`backfilled_at` 留空。
+   - **已有回執**：在同一交易寫入收據、`result = 'receipt_backfilled'` 的列與稽核事件；回執相符時一併轉為 `acknowledged` 並填 `backfilled_at`。
+4. 資料庫保護：
+   - 重送列插入時鎖住 `sync` 列，因此會等待正在保存的回執或另一個重送；取得鎖後若已是 `acknowledged` 即拒絕（`23514`）。
+   - 原契約須仍為 `effective`，原送出的每項權益須仍為 `active`，否則拒絕（`23514`），重送不會恢復失效權益。
+   - 同鍵並行：收據唯一鍵只讓一筆成立。不同鍵並行：`UNIQUE (tenant_id, application_id, not_executed_ref)` 讓同一份證據只能重送一次。落敗者收到 `23505`，**不得**呼叫 `submit()`，應另開交易從步驟 1 重讀。
+   - `resent` 列若沒有在同一交易把 `next_check_at` 排到 `retried_at` 之後，`COMMIT` 時由延遲觸發器拒絕。否則下一輪查詢會以舊請求的到期時間誤升級。
+5. **重送保留後、送出前中斷**：與首次送出相同，重送列已成立但外部可能沒收到。原證據已用過，須取得來源新的未執行證據才能再送。
+6. **比現行程式嚴格之處**：現行合成來源可重複提出相同字串的證據；資料庫要求每次未執行的證據編號不同。正式來源是否提供逐次唯一的編號，待外部契約確認（TBD）；未確認前不得以固定字串代替。
+
+### 2.4 租戶隔離與最小權限
 
 比照 [decision/persistence.sql](../decision/persistence.sql) 與 [pricing/quote-lifecycle.sql](../pricing/quote-lifecycle.sql)：
 
-- 四張表皆啟用 `ENABLE ROW LEVEL SECURITY` 與 `FORCE ROW LEVEL SECURITY`，政策比對 `tenant_id = core.current_tenant_id()`（`USING` 與 `WITH CHECK`）。未設定 `app.tenant_id` 時 `SELECT` 固定 0 列、`INSERT` 固定遭 `42501` 拒絕。
+- 五張表皆啟用 `ENABLE ROW LEVEL SECURITY` 與 `FORCE ROW LEVEL SECURITY`，政策比對 `tenant_id = core.current_tenant_id()`（`USING` 與 `WITH CHECK`）。未設定 `app.tenant_id` 時 `SELECT` 固定 0 列、`INSERT` 固定遭 `42501` 拒絕。
 - `REVOKE ALL ... FROM PUBLIC`。
-- `longhao_m02`：三張綁定／請求／交接表僅 `SELECT, INSERT`；`subscription_activation_sync` 僅 `SELECT, INSERT` 與白名單欄位級 `UPDATE (version, state, lookup_count, last_checked_at, receipt_ref, receipt_received_at, adapter_name, receipt_payload, updated_at)`；四張表均**無 DELETE**。
-- `longhao_audit`：四張表僅 `SELECT`。
+- `longhao_m02`：綁定、交接、請求與重送四張表僅 `SELECT, INSERT`；`subscription_activation_sync` 僅 `SELECT, INSERT` 與白名單欄位級 `UPDATE (version, state, lookup_count, last_checked_at, next_check_at, escalation_required_at, backfilled_at, receipt_ref, receipt_received_at, adapter_name, receipt_payload, updated_at)`；五張表均**無 DELETE**。
+- `longhao_audit`：五張表僅 `SELECT`。
 
 ## 3. UX5-PRICING 報價接受與申辦的交接欄位及後續寫入順序
 
@@ -153,7 +183,7 @@
 為避免 `UX5-SUBSCRIPTION` 與 `UX5-PRICING` 同時改寫 `subscriptions` 聚合造成衝突，合併後請依下列嚴格順序執行：
 
 1. **Steward 正式化 migration**：確認 `quote-lifecycle.sql` 與 `subscription-persistence.sql` 無物件／索引衝突（本卡測試已於同一拋棄式 PG16 庫驗證並存套用），分配正式編號並補齊 `contract.subscription_quote_handoff` 連結表。
-2. **`UX5-SUBSCRIPTION` 實作 repository 替換四個字典**：先於 `apps/api/src/modules/subscriptions/` 實作 `PostgresSubscriptionRepository`（遵循本契約交易、鎖序、CAS 與 `unknown -> acknowledged` 兩階段送出），完整替換 `records`、`requests`、`handoffs`、`sync` 四個記憶體字典並補齊服務重啟復原整合測試。
+2. **`UX5-SUBSCRIPTION` 實作 repository 替換五個字典**：先於 `apps/api/src/modules/subscriptions/` 實作 `PostgresSubscriptionRepository`（遵循本契約交易、鎖序、CAS、兩階段送出與重送），完整替換 `records`、`requests`、`handoffs`、`sync`、`sync_retries` 五個記憶體字典並補齊服務重啟復原整合測試。
 3. **`UX5-SUBSCRIPTION` W05 + `UX5-PRICING` W05 接上報價接受消費**：在上述持久化 repository 上新增報價接受消費命令：
    - 交易內重新呼叫 `QuoteCommands.accepted_for_application` 核對最新狀態、政策與核決／回執證據；
    - 以 `(tenant_id, quote_id, quote_number)` 唯一綁定至單一 `customer.application`，重複消費重讀原申辦，錯版或已過期直接回 `409`；
@@ -163,7 +193,8 @@
 ## 4. 待定項目與回退界線
 
 - `subscription_application.plan_id` 只收現行三種方案。報價可帶其他 `service_code`、價格與 `one_time` 週期，`guard_terms` 也只認固定方案條件。報價申辦要對應既有方案，還是另設來源類型，須由母卡在 §3.2 步驟 3 前決定，再以增量調整約束。
-- `core.idempotency_record` 與 `contract.subscription_request` 之收據保存期與清理排程仍待公司政策核定（TBD）；核定前禁止刪除重用。
+- `core.idempotency_record`、`contract.subscription_request` 與 `contract.subscription_activation_retry` 之收據及證據保存期與清理排程仍待公司政策核定（TBD）；核定前禁止刪除重用。查詢間隔、升級後的處理期限與通知對象同為 TBD。
+- 原案改版與重簽（G4）會改變「一筆申辦一份固定條件」的前提，`subscription_application` 不可更新與 `terms_sha256` 都須隨之調整。本次不處理，待 PR #558 合併後與接線一起設計。
 - 正式環境之 LegendFlow 訂閱開通 adapter、認證與監控告警待外部契約測試通過後啟用；本提案測試僅使用合成資料與 `SyntheticLegendFlow`。
-- 若需回退本提案，**僅空白且未使用**之四張新表與相關索引／觸發器可依相反順序撤銷；已寫入申辦綁定、交接或未知同步列者，須保留原鍵與證據對帳後處置。
+- 若需回退本提案，**僅空白且未使用**之五張新表與相關索引／觸發器可依相反順序撤銷；已寫入申辦綁定、交接或未知同步列者，須保留原鍵與證據對帳後處置。
 - 本案未修改任何現役資料庫、未宣告服務已可重啟復原，亦未執行外部部署。

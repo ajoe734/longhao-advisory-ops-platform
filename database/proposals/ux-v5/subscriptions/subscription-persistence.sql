@@ -1,11 +1,13 @@
 -- UX5-SUBSCRIPTION-DEV-5 steward proposal only.
 -- Apply once after database/migrations/0001..0010 as migration owner.
 -- Compatible with database/proposals/ux-v5/pricing/quote-lifecycle.sql (no name collisions).
--- Covers the four in-memory dicts in apps/api/src/modules/subscriptions/service.py:
---   records  -> contract.subscription_application (references customer.application)
---   handoffs -> contract.subscription_handoff
---   requests -> contract.subscription_request (anchored to core.idempotency_record)
---   sync     -> contract.subscription_activation_sync
+-- Covers the five in-memory dicts in apps/api/src/modules/subscriptions/service.py:
+--   records      -> contract.subscription_application (references customer.application)
+--   handoffs     -> contract.subscription_handoff
+--   requests     -> contract.subscription_request (anchored to core.idempotency_record)
+--   sync         -> contract.subscription_activation_sync
+--   sync_retries -> contract.subscription_activation_retry (anchored to core.idempotency_record);
+--                   also keeps sync's retried_at and not_executed_ref, once per resend
 --
 -- Existing facts (customer_id, package_version_id, service_selections,
 -- preceding_contract_id, contract/entitlement status) are referenced, never duplicated.
@@ -310,7 +312,10 @@ CREATE TABLE contract.subscription_activation_sync (
     submission_count smallint NOT NULL DEFAULT 1 CHECK (submission_count IN (0, 1)),
     lookup_count integer NOT NULL DEFAULT 0 CHECK (lookup_count >= 0),
     first_submitted_at timestamptz,
-    last_checked_at timestamptz,
+    last_checked_at timestamptz NOT NULL,
+    next_check_at timestamptz NOT NULL,
+    escalation_required_at timestamptz,
+    backfilled_at timestamptz,
     receipt_ref text CHECK (receipt_ref IS NULL OR length(receipt_ref) BETWEEN 1 AND 256),
     receipt_received_at timestamptz,
     adapter_name text CHECK (adapter_name IS NULL OR length(adapter_name) BETWEEN 1 AND 80),
@@ -320,8 +325,10 @@ CREATE TABLE contract.subscription_activation_sync (
     PRIMARY KEY (tenant_id, application_id),
     UNIQUE (tenant_id, sync_idempotency_key),
     FOREIGN KEY (tenant_id, application_id) REFERENCES contract.subscription_application (tenant_id, application_id),
-    CHECK (state <> 'unknown' OR (submission_count = 1 AND first_submitted_at IS NOT NULL)),
+    -- submission_count = 0: a receipt already existed before anything was sent from here.
     CHECK ((submission_count = 1) = (first_submitted_at IS NOT NULL)),
+    CHECK (escalation_required_at < next_check_at),
+    CHECK (backfilled_at IS NULL OR state = 'acknowledged'),
     CHECK (num_nonnulls(receipt_ref, receipt_received_at, adapter_name, receipt_payload)
         = CASE state WHEN 'acknowledged' THEN 4 ELSE 0 END),
     -- COALESCE: a receipt missing any key compares to NULL, which CHECK would accept.
@@ -337,8 +344,33 @@ CREATE TABLE contract.subscription_activation_sync (
     ))
 );
 CREATE INDEX ix_subscription_activation_sync_unknown
-    ON contract.subscription_activation_sync (tenant_id, updated_at)
+    ON contract.subscription_activation_sync (tenant_id, next_check_at)
     WHERE state = 'unknown';
+
+-- 5. Subscriptions.sync_retries: one append-only row per accepted retry command.
+-- A second resend adds a row, so the evidence behind the first one is never overwritten.
+CREATE TABLE contract.subscription_activation_retry (
+    tenant_id uuid NOT NULL REFERENCES core.tenant(id),
+    actor_id uuid NOT NULL,
+    idempotency_key text NOT NULL CHECK (idempotency_key ~ '^[A-Za-z0-9._:-]{8,128}$'),
+    receipt_id uuid NOT NULL,
+    request_sha256 char(64) NOT NULL CHECK (request_sha256 ~ '^[0-9a-f]{64}$'),
+    application_id uuid NOT NULL,
+    result text NOT NULL CHECK (result IN ('resent', 'receipt_backfilled')),
+    not_executed_ref text CHECK (length(not_executed_ref) <= 256 AND btrim(not_executed_ref) <> ''),
+    retried_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id, actor_id, idempotency_key),
+    UNIQUE (tenant_id, receipt_id),
+    -- One statement that the request never ran allows one resend.
+    UNIQUE (tenant_id, application_id, not_executed_ref),
+    FOREIGN KEY (tenant_id, receipt_id) REFERENCES core.idempotency_record (tenant_id, id),
+    FOREIGN KEY (tenant_id, actor_id) REFERENCES core.actor (tenant_id, id),
+    FOREIGN KEY (tenant_id, application_id) REFERENCES contract.subscription_activation_sync (tenant_id, application_id),
+    CHECK ((result = 'resent') = (not_executed_ref IS NOT NULL))
+);
+CREATE INDEX ix_subscription_activation_retry_application
+    ON contract.subscription_activation_retry (tenant_id, application_id, retried_at DESC);
 
 CREATE FUNCTION contract.guard_subscription_activation_sync_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -442,9 +474,16 @@ BEGIN
     RETURN NEW;
 END $$;
 
--- A timestamptz cast is not immutable, so this comparison is a trigger, not a CHECK.
+-- A timestamptz cast is not immutable and a CHECK cannot read the retry table, so these are a trigger.
 CREATE FUNCTION contract.guard_subscription_activation_sync_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    IF NEW.state = 'acknowledged' AND NEW.submission_count = 0 AND NEW.backfilled_at IS NULL
+       AND NOT EXISTS (
+           SELECT 1 FROM contract.subscription_activation_retry r
+            WHERE r.tenant_id = NEW.tenant_id AND r.application_id = NEW.application_id AND r.result = 'resent') THEN
+        RAISE EXCEPTION 'a receipt for a request never sent from here requires backfilled_at'
+            USING ERRCODE = '23514';
+    END IF;
     IF (NEW.receipt_payload ->> 'received_at')::timestamptz IS DISTINCT FROM NEW.receipt_received_at THEN
         RAISE EXCEPTION 'receipt_received_at must equal receipt_payload.received_at'
             USING ERRCODE = '23514';
@@ -469,7 +508,7 @@ BEGIN
             USING ERRCODE = '23514';
     END IF;
     IF NEW.submission_count <> OLD.submission_count THEN
-        RAISE EXCEPTION 'submission_count cannot change after initial sync record; poll lookup with original key'
+        RAISE EXCEPTION 'submission_count records the first submission only; a resend is a subscription_activation_retry row'
             USING ERRCODE = '23514';
     END IF;
     IF NEW.entitlement_ids <> OLD.entitlement_ids
@@ -481,6 +520,25 @@ BEGIN
     END IF;
     IF NEW.lookup_count < OLD.lookup_count THEN
         RAISE EXCEPTION 'lookup_count cannot decrease'
+            USING ERRCODE = '23514';
+    END IF;
+    IF NEW.escalation_required_at IS DISTINCT FROM OLD.escalation_required_at
+       AND (OLD.escalation_required_at IS NOT NULL
+            OR NEW.escalation_required_at < OLD.next_check_at
+            OR NEW.next_check_at = OLD.next_check_at) THEN
+        RAISE EXCEPTION 'escalation_required_at is set once, by a due lookup that also plans the next one'
+            USING ERRCODE = '23514';
+    END IF;
+    -- Same rule as Subscriptions.sync_active: only a due lookup moves the plan, and it escalates.
+    -- A resend recorded in this transaction plans the lookup of its own result instead.
+    IF NEW.next_check_at < OLD.next_check_at
+       OR (NEW.next_check_at > OLD.next_check_at
+           AND (NEW.escalation_required_at IS NULL OR OLD.next_check_at > pg_catalog.clock_timestamp())
+           AND NOT EXISTS (
+               SELECT 1 FROM contract.subscription_activation_retry r
+                WHERE r.tenant_id = NEW.tenant_id AND r.application_id = NEW.application_id
+                  AND r.result = 'resent' AND r.created_at >= pg_catalog.transaction_timestamp())) THEN
+        RAISE EXCEPTION 'next_check_at moves forward only after a due lookup that escalates, or with a resend'
             USING ERRCODE = '23514';
     END IF;
 
@@ -502,12 +560,103 @@ CREATE TRIGGER guard_subscription_activation_sync_bd
     BEFORE DELETE ON contract.subscription_activation_sync
     FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
 
-COMMENT ON TABLE contract.subscription_activation_sync IS 'UC-04 LegendFlow 開通同步狀態與不可變回執；unknown 重連後保留原 sync_idempotency_key 且禁止第二次送出。';
-COMMENT ON COLUMN contract.subscription_activation_sync.sync_idempotency_key IS '租戶內唯一且不可變的外送冪等鍵。';
-COMMENT ON COLUMN contract.subscription_activation_sync.submission_count IS '初次建立後不可遞增（0 或 1）；unknown 狀態下固定為 1。';
-COMMENT ON COLUMN contract.subscription_activation_sync.receipt_payload IS '外部回執原件 JSON；須與 application_id、receipt_ref、adapter、entitlement_ids、portfolio_refs、received_at 精確一致，缺鍵即拒絕。';
+CREATE FUNCTION contract.guard_subscription_activation_retry_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    v_state text;
+    v_entitlement_ids jsonb;
+    v_in_force integer;
+BEGIN
+    IF NEW.tenant_id IS DISTINCT FROM core.current_tenant_id() THEN
+        RAISE EXCEPTION 'new row violates row-level security policy for table "%"', TG_TABLE_NAME
+            USING ERRCODE = '42501';
+    END IF;
+    -- Always derived here: the sync guard uses it to recognise a resend of its own transaction.
+    NEW.created_at := pg_catalog.clock_timestamp();
 
--- 5. Row-Level Security & least-privilege grants (mirrors decision/persistence.sql & pricing/quote-lifecycle.sql).
+    PERFORM 1 FROM core.idempotency_record r
+      WHERE r.tenant_id = NEW.tenant_id
+        AND r.id = NEW.receipt_id
+        AND r.operation = 'retry_subscription_activation'
+        AND r.actor_id = NEW.actor_id
+        AND r.idempotency_key = NEW.idempotency_key
+        AND r.request_sha256 = NEW.request_sha256;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'subscription_activation_retry must match core.idempotency_record operation, actor, key, and request_sha256'
+            USING ERRCODE = '23514';
+    END IF;
+
+    -- The lock orders a resend after any receipt or other resend still being saved.
+    SELECT s.state, s.entitlement_ids INTO v_state, v_entitlement_ids
+      FROM contract.subscription_activation_sync s
+     WHERE s.tenant_id = NEW.tenant_id
+       AND s.application_id = NEW.application_id
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'subscription_activation_retry requires an existing same-tenant subscription_activation_sync'
+            USING ERRCODE = '23503';
+    END IF;
+    IF v_state <> 'unknown' THEN
+        RAISE EXCEPTION 'only an unknown activation can be retried'
+            USING ERRCODE = '23514';
+    END IF;
+
+    SELECT pg_catalog.count(*)::integer INTO v_in_force
+      FROM pg_catalog.jsonb_array_elements_text(v_entitlement_ids) AS t(id)
+      JOIN contract.entitlement e ON e.tenant_id = NEW.tenant_id AND e.id = t.id::uuid
+      JOIN contract.contract_service cs ON (cs.tenant_id, cs.id) = (e.tenant_id, e.contract_service_id)
+      JOIN contract.contract c ON (c.tenant_id, c.id) = (cs.tenant_id, cs.contract_id)
+     WHERE c.application_id = NEW.application_id
+       AND c.status = 'effective'
+       AND e.status = 'active';
+    IF v_in_force <> pg_catalog.jsonb_array_length(v_entitlement_ids) THEN
+        RAISE EXCEPTION 'the contract or an entitlement of the original activation is no longer in force'
+            USING ERRCODE = '23514';
+    END IF;
+
+    RETURN NEW;
+END $$;
+
+-- Without a new plan, the next poll would escalate the resend for the age of the earlier request.
+CREATE FUNCTION contract.guard_subscription_activation_retry_plan() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM contract.subscription_activation_sync s
+         WHERE s.tenant_id = NEW.tenant_id AND s.application_id = NEW.application_id
+           AND s.next_check_at > NEW.retried_at) THEN
+        RAISE EXCEPTION 'a resend must plan next_check_at after retried_at in the same transaction'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER guard_subscription_activation_retry_bi
+    BEFORE INSERT ON contract.subscription_activation_retry
+    FOR EACH ROW EXECUTE FUNCTION contract.guard_subscription_activation_retry_insert();
+CREATE CONSTRAINT TRIGGER guard_subscription_activation_retry_plan_ai
+    AFTER INSERT ON contract.subscription_activation_retry
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW WHEN (NEW.result = 'resent')
+    EXECUTE FUNCTION contract.guard_subscription_activation_retry_plan();
+CREATE TRIGGER guard_row
+    BEFORE UPDATE OR DELETE ON contract.subscription_activation_retry
+    FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
+
+COMMENT ON TABLE contract.subscription_activation_sync IS 'UC-04 LegendFlow 開通同步狀態與不可變回執；unknown 重連後保留原 sync_idempotency_key，沒有 subscription_activation_retry 重送列不得再次送出。';
+COMMENT ON COLUMN contract.subscription_activation_sync.sync_idempotency_key IS '租戶內唯一且不可變的外送冪等鍵。';
+COMMENT ON COLUMN contract.subscription_activation_sync.submission_count IS '首次送出次數，建立後不可變更；0 表示送出前已查到回執，本系統從未送出。重送次數由 subscription_activation_retry 計算。';
+COMMENT ON COLUMN contract.subscription_activation_sync.last_checked_at IS '來源最近一次有回應的查詢時間；查詢失敗時不更新。';
+COMMENT ON COLUMN contract.subscription_activation_sync.next_check_at IS '下次計畫查詢時間，間隔由服務提供（正式值 TBD）；只有到期查詢或重送可往後移。';
+COMMENT ON COLUMN contract.subscription_activation_sync.escalation_required_at IS '首次到期仍未確認的時間；寫入後不可清除或改寫。';
+COMMENT ON COLUMN contract.subscription_activation_sync.backfilled_at IS '事後查回回執並補登的時間；空值表示回執由送出或重送直接取得。';
+COMMENT ON COLUMN contract.subscription_activation_sync.receipt_payload IS '外部回執原件 JSON；須與 application_id、receipt_ref、adapter、entitlement_ids、portfolio_refs、received_at 精確一致，缺鍵即拒絕。';
+COMMENT ON TABLE contract.subscription_activation_retry IS '人員恢復開通命令的防重紀錄與重送證據；每次一列，只能新增。';
+COMMENT ON COLUMN contract.subscription_activation_retry.receipt_id IS '指向同租戶 core.idempotency_record(tenant_id, id)，operation 須為 retry_subscription_activation。';
+COMMENT ON COLUMN contract.subscription_activation_retry.request_sha256 IS '正規化 application_id 之 SHA-256 十六進位小寫摘要。';
+COMMENT ON COLUMN contract.subscription_activation_retry.result IS 'resent：以原事件重送；receipt_backfilled：恢復時查到原回執，沒有重送。與稽核結果相同。';
+COMMENT ON COLUMN contract.subscription_activation_retry.not_executed_ref IS '來源確認原請求未執行的證據；僅 resent 必填，同一申辦的一份證據只能用於一次重送。';
+COMMENT ON COLUMN contract.subscription_activation_retry.retried_at IS '服務處理恢復命令的時間；對外的 retried_at 取最近一筆 resent。';
+
+-- 6. Row-Level Security & least-privilege grants (mirrors decision/persistence.sql & pricing/quote-lifecycle.sql).
 ALTER TABLE contract.subscription_application ENABLE ROW LEVEL SECURITY;
 ALTER TABLE contract.subscription_application FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON contract.subscription_application
@@ -532,15 +681,23 @@ CREATE POLICY tenant_isolation ON contract.subscription_activation_sync
     USING (tenant_id = core.current_tenant_id())
     WITH CHECK (tenant_id = core.current_tenant_id());
 
+ALTER TABLE contract.subscription_activation_retry ENABLE ROW LEVEL SECURITY;
+ALTER TABLE contract.subscription_activation_retry FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON contract.subscription_activation_retry
+    USING (tenant_id = core.current_tenant_id())
+    WITH CHECK (tenant_id = core.current_tenant_id());
+
 REVOKE ALL ON contract.subscription_application FROM PUBLIC;
 REVOKE ALL ON contract.subscription_handoff FROM PUBLIC;
 REVOKE ALL ON contract.subscription_request FROM PUBLIC;
 REVOKE ALL ON contract.subscription_activation_sync FROM PUBLIC;
+REVOKE ALL ON contract.subscription_activation_retry FROM PUBLIC;
 
 GRANT SELECT, INSERT ON
     contract.subscription_application,
     contract.subscription_handoff,
-    contract.subscription_request
+    contract.subscription_request,
+    contract.subscription_activation_retry
     TO longhao_m02;
 
 GRANT SELECT, INSERT, UPDATE (
@@ -548,6 +705,9 @@ GRANT SELECT, INSERT, UPDATE (
     state,
     lookup_count,
     last_checked_at,
+    next_check_at,
+    escalation_required_at,
+    backfilled_at,
     receipt_ref,
     receipt_received_at,
     adapter_name,
@@ -559,7 +719,8 @@ GRANT SELECT ON
     contract.subscription_application,
     contract.subscription_handoff,
     contract.subscription_request,
-    contract.subscription_activation_sync
+    contract.subscription_activation_sync,
+    contract.subscription_activation_retry
     TO longhao_audit;
 
 GRANT EXECUTE ON FUNCTION
@@ -568,7 +729,9 @@ GRANT EXECUTE ON FUNCTION
     contract.guard_subscription_request_insert(),
     contract.guard_subscription_activation_sync_insert(),
     contract.guard_subscription_activation_sync_update(),
-    contract.guard_subscription_activation_sync_receipt()
+    contract.guard_subscription_activation_sync_receipt(),
+    contract.guard_subscription_activation_retry_insert(),
+    contract.guard_subscription_activation_retry_plan()
     TO longhao_m02;
 
 GRANT EXECUTE ON FUNCTION contract.subscription_terms_sha256(uuid, jsonb, uuid)
