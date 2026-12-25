@@ -441,11 +441,20 @@ resources:
       uses: 固定版次雜湊、用途／受眾／通路及來源的合成使用證據
       metrics_by_source: 同一素材的使用回執依來源彙總，TWD 分及整數機會／轉換數
     invariant: 版本原件及稽核／使用證據持續可讀，內容異動須新增 revision。
+  ComplianceUsageReview:
+    owner: M14
+    authority: [compliance.aggregate, compliance.revision, compliance.transition, compliance.material_use, core.object_asset]
+    mappings:
+      uses: 全部使用事實、讀回比對、申報判斷及確認
+      deviations: 內容偏離或撤回核准後的逐通路止用案件
+      allowed_actions: 依讀取者角色、獨立性及案件狀態計算
+    invariant: 未取得可靠停止證據的通路維持未知；案件只追加結果，不改寫原使用。
   CompliancePolicyBoard:
     owner: M14
     authority: [compliance.aggregate, compliance.revision, compliance.transition, core.object_asset]
     mappings:
       lines: 每個服務的 v25、內控、契約及揭露版本分流
+      open_items: 最新改版尚缺的過渡規則、影響項目、訓練、回執或生效日
       service_gates: 正式核定待 TBD，對客顯示及服務啟用皆關閉
     invariant: 合成核准不作正式公司授權；任何新正式權威須經獨立驗證後另行接入。
 critical_event_mapping:

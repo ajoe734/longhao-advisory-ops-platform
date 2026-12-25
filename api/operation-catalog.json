@@ -3934,7 +3934,7 @@
     "operation_id": "record_compliance_material_use",
     "request": "ComplianceMaterialUseRequest",
     "response": "ComplianceMaterial",
-    "summary": "只允許依核准範圍使用的合成回執；關聯來源與成本",
+    "summary": "只允許依核准範圍使用的合成回執；關聯來源與成本。通路實際內容不符時仍回 201，並改列使用審查案件",
     "roles": [
       "marketing"
     ],
@@ -3946,11 +3946,11 @@
   {
     "module": "M14",
     "method": "get",
-    "path": "/compliance/policies",
-    "operation_id": "get_compliance_policies",
+    "path": "/compliance/materials/{material_id}/usage-review",
+    "operation_id": "get_compliance_usage_review",
     "request": null,
-    "response": "CompliancePolicyBoard",
-    "summary": "查看 v25、內控、契約與揭露差異、責任人及版本證據",
+    "response": "ComplianceUsageReview",
+    "summary": "查看實際使用、核准比對、申報與逐通路止用狀態",
     "roles": [
       "marketing",
       "compliance_reviewer",
@@ -3965,13 +3965,174 @@
   {
     "module": "M14",
     "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/takedowns",
+    "operation_id": "request_compliance_usage_takedown",
+    "request": "ComplianceUsageTakedownRequest",
+    "response": "ComplianceUsageReview",
+    "summary": "逐通路登記止用要求；不代表已通知或已停止",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/takedown-checks",
+    "operation_id": "recheck_compliance_usage_takedown",
+    "request": "ComplianceUsageTakedownTarget",
+    "response": "ComplianceUsageReview",
+    "summary": "依原止用要求查詢結果，不產生新要求",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/takedown-verifications",
+    "operation_id": "verify_compliance_usage_takedown",
+    "request": "ComplianceUsageTakedownVerification",
+    "response": "ComplianceUsageReview",
+    "summary": "查無回執時以人工核驗證據確認停止",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/escalations",
+    "operation_id": "escalate_compliance_usage_case",
+    "request": "ComplianceUsageEscalation",
+    "response": "ComplianceUsageReview",
+    "summary": "證據不足的止用案件轉 UC-21；本案維持未結",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/filings",
+    "operation_id": "record_compliance_usage_filing",
+    "request": "ComplianceUsageFilingRequest",
+    "response": "ComplianceUsageReview",
+    "summary": "記錄一筆使用或案件的申報判斷與回執",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/use-checks",
+    "operation_id": "recheck_compliance_material_use",
+    "request": "ComplianceUsageCheckRequest",
+    "response": "ComplianceUsageReview",
+    "summary": "重新讀取通路實際內容並與核准版比對",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/confirmations",
+    "operation_id": "confirm_compliance_material_use",
+    "request": "ComplianceUsageConfirmationRequest",
+    "response": "ComplianceUsageReview",
+    "summary": "內容相符且申報齊備後確認實際使用",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/closures",
+    "operation_id": "close_compliance_usage_deviation",
+    "request": "ComplianceUsageClosure",
+    "response": "ComplianceUsageReview",
+    "summary": "全部通路停止且申報齊備後由異人結案",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/policies",
+    "operation_id": "get_compliance_policies",
+    "request": null,
+    "response": "CompliancePolicyBoard",
+    "summary": "查看 v25、內控、契約與揭露差異、責任人及版本證據",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "internal_auditor",
+      "contract_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
     "path": "/compliance/policies/versions",
     "operation_id": "propose_compliance_policy",
     "request": "CompliancePolicyProposal",
     "response": "CompliancePolicyBoard",
-    "summary": "另立制度版本並送獨立覆核",
+    "summary": "責任人另立制度版本並送獨立覆核；非法遵審查員只能提交自己負責的文件",
     "roles": [
-      "compliance_reviewer"
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "contract_supervisor"
     ],
     "auth": "staff",
     "status": 201,
@@ -3985,8 +4146,43 @@
     "operation_id": "decide_compliance_policy",
     "request": "CompliancePolicyDecision",
     "response": "CompliancePolicyBoard",
-    "summary": "記錄合成制度覆核與補正要求",
+    "summary": "記錄合成制度覆核與補正要求；前置未齊的核定標為待生效",
     "roles": [
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.policy_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/policies/supplements",
+    "operation_id": "supplement_compliance_policy",
+    "request": "CompliancePolicySupplement",
+    "response": "CompliancePolicyBoard",
+    "summary": "補上待生效版本缺少的訓練或申報回執",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "contract_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.policy_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/policies/activations",
+    "operation_id": "activate_compliance_policy",
+    "request": "CompliancePolicyActivation",
+    "response": "CompliancePolicyBoard",
+    "summary": "由未參與準備的法遵查核前置後標為合成生效",
+    "roles": [
+      "compliance_reviewer",
       "compliance_supervisor"
     ],
     "auth": "staff",

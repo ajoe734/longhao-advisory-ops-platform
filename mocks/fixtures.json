@@ -6339,6 +6339,208 @@
       "metrics_by_source": []
     }
   },
+  "get_compliance_usage_review": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "material_id": "c9bc937f-955c-5354-9ae4-a3fb75d6e37f",
+      "version": 1,
+      "new_use_blocked": false,
+      "uses": [],
+      "deviations": [],
+      "policy_status": {
+        "filing_type": "TBD",
+        "retention_period": "TBD",
+        "validity_period": "TBD"
+      },
+      "matched_metrics_by_source": [],
+      "allowed_actions": []
+    }
+  },
+  "request_compliance_usage_takedown": {
+    "module": "M14",
+    "request": {
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "target_id": "f0abf054-acf7-50a7-9f00-a4be04865c87",
+      "reason": "synthetic_reason"
+    },
+    "response_status": 200,
+    "response": {
+      "material_id": "c9bc937f-955c-5354-9ae4-a3fb75d6e37f",
+      "version": 1,
+      "new_use_blocked": false,
+      "uses": [],
+      "deviations": [],
+      "policy_status": {
+        "filing_type": "TBD",
+        "retention_period": "TBD",
+        "validity_period": "TBD"
+      },
+      "matched_metrics_by_source": [],
+      "allowed_actions": []
+    }
+  },
+  "recheck_compliance_usage_takedown": {
+    "module": "M14",
+    "request": {
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "target_id": "f0abf054-acf7-50a7-9f00-a4be04865c87"
+    },
+    "response_status": 200,
+    "response": {
+      "material_id": "c9bc937f-955c-5354-9ae4-a3fb75d6e37f",
+      "version": 1,
+      "new_use_blocked": false,
+      "uses": [],
+      "deviations": [],
+      "policy_status": {
+        "filing_type": "TBD",
+        "retention_period": "TBD",
+        "validity_period": "TBD"
+      },
+      "matched_metrics_by_source": [],
+      "allowed_actions": []
+    }
+  },
+  "verify_compliance_usage_takedown": {
+    "module": "M14",
+    "request": {
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "target_id": "f0abf054-acf7-50a7-9f00-a4be04865c87",
+      "stopped_at": "2026-11-22T00:00:00Z",
+      "reason": "synthetic_reason",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "material_id": "c9bc937f-955c-5354-9ae4-a3fb75d6e37f",
+      "version": 1,
+      "new_use_blocked": false,
+      "uses": [],
+      "deviations": [],
+      "policy_status": {
+        "filing_type": "TBD",
+        "retention_period": "TBD",
+        "validity_period": "TBD"
+      },
+      "matched_metrics_by_source": [],
+      "allowed_actions": []
+    }
+  },
+  "escalate_compliance_usage_case": {
+    "module": "M14",
+    "request": {
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "reason": "synthetic_reason"
+    },
+    "response_status": 200,
+    "response": {
+      "material_id": "c9bc937f-955c-5354-9ae4-a3fb75d6e37f",
+      "version": 1,
+      "new_use_blocked": false,
+      "uses": [],
+      "deviations": [],
+      "policy_status": {
+        "filing_type": "TBD",
+        "retention_period": "TBD",
+        "validity_period": "TBD"
+      },
+      "matched_metrics_by_source": [],
+      "allowed_actions": []
+    }
+  },
+  "record_compliance_usage_filing": {
+    "module": "M14",
+    "request": {
+      "subject_id": "6a82bb8c-6e0d-566f-bcfc-c1ff4d748957",
+      "requirement": "required",
+      "basis": "synthetic_basis",
+      "receipt_asset_id": null
+    },
+    "response_status": 200,
+    "response": {
+      "material_id": "c9bc937f-955c-5354-9ae4-a3fb75d6e37f",
+      "version": 1,
+      "new_use_blocked": false,
+      "uses": [],
+      "deviations": [],
+      "policy_status": {
+        "filing_type": "TBD",
+        "retention_period": "TBD",
+        "validity_period": "TBD"
+      },
+      "matched_metrics_by_source": [],
+      "allowed_actions": []
+    }
+  },
+  "recheck_compliance_material_use": {
+    "module": "M14",
+    "request": {
+      "use_id": "16d52528-b024-52d8-a1ee-41e5ab0fdea2"
+    },
+    "response_status": 200,
+    "response": {
+      "material_id": "c9bc937f-955c-5354-9ae4-a3fb75d6e37f",
+      "version": 1,
+      "new_use_blocked": false,
+      "uses": [],
+      "deviations": [],
+      "policy_status": {
+        "filing_type": "TBD",
+        "retention_period": "TBD",
+        "validity_period": "TBD"
+      },
+      "matched_metrics_by_source": [],
+      "allowed_actions": []
+    }
+  },
+  "confirm_compliance_material_use": {
+    "module": "M14",
+    "request": {
+      "use_id": "16d52528-b024-52d8-a1ee-41e5ab0fdea2",
+      "reason": "synthetic_reason",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "material_id": "c9bc937f-955c-5354-9ae4-a3fb75d6e37f",
+      "version": 1,
+      "new_use_blocked": false,
+      "uses": [],
+      "deviations": [],
+      "policy_status": {
+        "filing_type": "TBD",
+        "retention_period": "TBD",
+        "validity_period": "TBD"
+      },
+      "matched_metrics_by_source": [],
+      "allowed_actions": []
+    }
+  },
+  "close_compliance_usage_deviation": {
+    "module": "M14",
+    "request": {
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "reason": "synthetic_reason",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "material_id": "c9bc937f-955c-5354-9ae4-a3fb75d6e37f",
+      "version": 1,
+      "new_use_blocked": false,
+      "uses": [],
+      "deviations": [],
+      "policy_status": {
+        "filing_type": "TBD",
+        "retention_period": "TBD",
+        "validity_period": "TBD"
+      },
+      "matched_metrics_by_source": [],
+      "allowed_actions": []
+    }
+  },
   "get_compliance_policies": {
     "module": "M14",
     "request": null,
@@ -6375,7 +6577,7 @@
       "system_impact": "synthetic_system_impact",
       "filing_note": "synthetic_filing_note",
       "document_asset_id": "b1d80b06-617c-5945-b7e5-b489c935fa6e",
-      "training_asset_id": "b1322389-1a37-5665-b4b0-3f46c8115d99",
+      "training_asset_id": null,
       "filing_receipt_asset_id": null
     },
     "response_status": 201,
@@ -6409,6 +6611,73 @@
       "revision": 1,
       "revision_sha256": "603156def38249315b46f3edda0962d6a2aae9a319f55621d1cdba4d3d5c3d73",
       "decision": "approve",
+      "reason": "synthetic_reason",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "lines": [],
+      "service_gates": {
+        "items": [
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          },
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          }
+        ]
+      },
+      "allowed_actions": []
+    }
+  },
+  "supplement_compliance_policy": {
+    "module": "M14",
+    "request": {
+      "service_scope": "model_signal_subscription",
+      "document": "business_plan_v25",
+      "revision": 1,
+      "revision_sha256": "603156def38249315b46f3edda0962d6a2aae9a319f55621d1cdba4d3d5c3d73",
+      "training_asset_id": null,
+      "filing_receipt_asset_id": null,
+      "note": "synthetic_note"
+    },
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "lines": [],
+      "service_gates": {
+        "items": [
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          },
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          }
+        ]
+      },
+      "allowed_actions": []
+    }
+  },
+  "activate_compliance_policy": {
+    "module": "M14",
+    "request": {
+      "service_scope": "model_signal_subscription",
+      "document": "business_plan_v25",
+      "revision": 1,
+      "revision_sha256": "603156def38249315b46f3edda0962d6a2aae9a319f55621d1cdba4d3d5c3d73",
       "reason": "synthetic_reason",
       "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
     },
