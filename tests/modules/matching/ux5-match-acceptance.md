@@ -2,16 +2,16 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
-**結果：退修 F1、F2、F3、F5 已修，範圍外的兩個檔案經 Supervisor 核定後已同步。F4 的 G16、G17 仍缺，已指定歸屬，見[F4 分工與接回](#f4-分工與接回)。**
+**結果：合併版 `e50bd7db` 驗收退回，本檔版本不是 review candidate。R2 已修。G16、Q1、R1 須改 M02，等寫入範圍核定。G17 仍缺。見[合併後驗收退回](#合併後驗收退回)。**
 
 **UC-03-C 步驟 5 與 UC-03-C-E01 未完成。兩項仍由 UX5-MATCH 驗收，在 G16、G17 交付並重跑通過前，不得登錄母卡正式驗收。**
 
-- 實作起點 `53c664e6`，目前已用一般合併接入 `origin/dev@15473b76`。
+- 實作起點 `53c664e6`，目前已用一般合併接入 `origin/dev@5c92bb0d`。
 - 候選 SHA 記在 handoff 與 PR。
 
 ## 需要先知道的事
 
-1. **G16 未修。** 原服務因適合度被暫停後，恢復適合也不會自動恢復。M02 `contracts_entitlements/service.py` 的 `_compute_target` 讓 `suspended` 永遠維持 `suspended`，由 UX5-SUBSCRIPTION 單獨修改，本卡不碰。
+1. **G16 未修。** 原服務因適合度被暫停後，恢復適合也不會自動恢復。M02 `contracts_entitlements/service.py` 的 `_compute_target` 讓 `suspended` 永遠維持 `suspended`，原定由 UX5-SUBSCRIPTION 修改，驗收裁決建議改由本卡修改，待核定。
 2. **G17 未修。** 資料逾期時沒有通知客戶。通知工程不在本候選內，合併後由 Supervisor 另派。只新增沒有訂閱者的事件不會真的送達，所以本卡沒有加。
 3. **「重新評估」仍可在沒有新資料時按下。** 設計只在有新資料、新規則或核定事件時啟用。`tests/e2e/ux5_uat/matching.mjs` 的第二個視窗會在沒有新資料時按這個按鈕，該檔不在本卡範圍。重按只留稽核，不會產生新評估。
 4. **瀏覽器畫面未實測。** 本機不得啟動瀏覽器。抽屜與表單的行為以 JSDOM 掛載正式 App 驗證，1440×900 的版面須由 hosted 或 Windows 驗收環境補跑。
@@ -20,6 +20,46 @@
 7. **無法歸屬的否決會停掉全部受評服務。** 核決人推翻規則結論時，評估只有一個總結論，沒有逐項服務的決定。系統採保守處理，畫面不會列出「不合適的服務」。要細分須由 M03 增加逐項核決。
 8. **同一收件只能提出一次更正。** M01 沒有結束更正案的命令，客戶回覆後再提會回 `correction_already_open`（`customer_identity_application/repository.py` 的 `open_corrections`）。待辦會提示先查原要求，但第二次更正須另有收件，或由 UC-01 補上結束方式。
 9. **處理建議沒有結案。** 契約作業員讀得到建議，契約變更仍走 UC-04 既有流程。UC-04 沒有接收或結案的命令，所以建議會一直列在待辦，直到同一契約有新建議取代。
+
+## 合併後驗收退回
+
+審查人在合併版 `e50bd7db` 退回 G16、Q1、R1、R2、G17。依據為 `.orchestrator/evidence/ux5-match-merge-e50bd7dbc2b8/acceptance-decision-8db92d9c/decision.md`。
+
+回歸在 [test_ux5_service_scope.py](test_ux5_service_scope.py)，契約含 `RESEARCH_ACCESS` 與 `leveraged_fx` 兩項服務，經 HTTP 簽署、評估、承接與付款。只有 AML 放行到期是在合成來源設定。
+
+| 項目 | 退回時的實際結果 | 現況 | 回歸（省去 `test_`） |
+|---|---|---|---|
+| R2 否決被蓋掉 | 合評否決 `leveraged_fx` 後只重評 `RESEARCH_ACCESS`，**公司承接成功並成立契約** | **已修。** `project_suitability_gate` 改由 M03 評估逐服務計算，未重評的服務保留原否決，承接回 422 | `r2_company_acceptance_still_refuses_after_only_the_other_service_is_reassessed` |
+| Q1 另一項被停 | 只否決 `leveraged_fx`，`RESEARCH_ACCESS` 也 `suspended` | **未修**，strict xfail | `q1_a_denial_of_one_service_leaves_the_other_one_active` |
+| G16 不恢復 | 重評適合後仍為 `suspended` | **未修**，strict xfail | `g16_a_service_resumes_only_once_every_other_condition_is_met`、`r2_reassessing_one_service_never_lifts_the_denial_of_the_other` |
+| R1 沒有留下原因 | 已因適合度暫停時再人工暫停，回 200 但沒有原因 | **未修**，strict xfail | `r1_a_manual_suspension_after_the_denial_keeps_its_reason_and_is_not_lifted` |
+| 不得恢復的情況 | 先人工後條件、契約終止、服務到期 | 通過，修 M02 後仍須通過 | `a_manual_suspension_before_the_denial`、`a_terminated_contract`、`an_ended_service_period` |
+| G17 沒有通知客戶 | 只有內部事件 | **仍缺**，待 Supervisor 另立任務 | 既有 strict xfail |
+
+**卡點：** M02 的 `contracts_entitlements/` 不在本卡 `write_scopes`。修正已在隔離副本驗證，存為 `.orchestrator/evidence/ux5-match-ad18eab1-m02-proposal/m02-per-service-suitability.patch`，沒有套用到本分支。做法如下：
+
+- `SuitabilityStatus` 增加被否決的服務清單，權益逐服務判斷。KYC 與 AML 仍以申辦為單位。
+- 條件造成的暫停記錄 `condition_not_met`。只有原因僅此一項時才會隨條件恢復，因此人工暫停與沒有來源的既有暫停都不恢復。
+- 已暫停的服務再人工暫停時，會保存原因、決定與新版本。人工暫停不能使用 `condition_not_met`。
+- 公司承接與 `subscriptions` 的 `_active_ids` 仍看整份申辦，後者不需修改。
+
+在 `ad18eab1`（已接入 `origin/dev@5c92bb0d`）實跑，之後只改本檔。Python 命令都設 `PYTHONPATH=.:apps/api/src`，各目錄分開執行：
+
+| 對象 | 本分支 | 隔離副本加修補檔 |
+|---|---|---|
+| `test_ux5_service_scope.py` | 4 通過、4 xfail | 8 通過 |
+| `tests/modules/matching` | 319 通過、12 略過、6 xfail（含上列 4 項、舊 G16 與 G17） | 行為、服務範圍、契約影響三檔與下列 qa 前三檔合跑：129 通過、1 xfail（G17）。其餘未跑 |
+| qa v4 matching、v5 matching、v4 subscriptions、v4 profile | 35 通過 | v4 profile 未跑 |
+| `tests/modules/kyc_suitability` | 34 通過 | 未跑 |
+| `tests/modules/contracts_entitlements` | 42 通過 | 45 通過，新增 3 項，`test_uat_m02_011` 未改 |
+| `tests/modules/ux5_subscription` | 12 通過、10 xfail（既有） | 相同 |
+| legendflow 報告資格、qa v4 delivery | 未跑 | 42 通過 |
+
+12 項略過是 PostgreSQL 多連線案例，只在 hosted 執行。R2 在修正前的失敗紀錄為同一證據目錄的 `before-r2-fix.log`。
+
+**新發現，未修：** 申辦賣兩項服務、只評估其中一項為適合時，公司承接仍會放行，另一項從未評估。這是既有行為，不在退回清單，須由 Supervisor 決定是否在本卡一併改為拒絕。
+
+**正式儲存：** `contract.entitlement.restriction_code` 是單一文字欄，API 則是清單。同時有條件與人工原因時，正式儲存須能保存兩者。
 
 ## 第二輪退修
 
@@ -39,7 +79,7 @@
 
 ## F4 分工與接回
 
-依 Supervisor 2026-12-25 的核定。兩項的重現都在 [test_ux5_matching_subflow_behavior.py](test_ux5_matching_subflow_behavior.py)，以 `--runxfail` 執行時必須失敗在 `SpecGap`：
+依 Supervisor 2026-12-25 的核定。之後的驗收裁決建議 G16 改由本卡修改，尚待核定，見[合併後驗收退回](#合併後驗收退回)。兩項的重現都在 [test_ux5_matching_subflow_behavior.py](test_ux5_matching_subflow_behavior.py)，以 `--runxfail` 執行時必須失敗在 `SpecGap`：
 
 ```bash
 PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
