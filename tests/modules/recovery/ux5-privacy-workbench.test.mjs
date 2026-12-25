@@ -67,10 +67,10 @@ async function mount(t, who, respond) {
   return { window, find, button, text, requests };
 }
 
-test("UI-34 opens S21.3 and returns to the filtered three-domain queue without preloading privacy data", async t => {
+test("UI-34 opens S21.3 and returns to the filtered four-domain queue without preloading privacy data", async t => {
   const { window, find, button, requests } = await mount(t, "mixed");
   const select = find(".recovery-filters select");
-  assert.deepEqual([...select.options].map(o => o.value), ["", "signature", "delivery", "refund"]);
+  assert.deepEqual([...select.options].map(o => o.value), ["", "signature", "delivery", "refund", "payment"]);
   change(select, "delivery");
   assert.ok(button("個資請求"), "missing privacy mode at OperationsScreen");
   button("個資請求").click();
