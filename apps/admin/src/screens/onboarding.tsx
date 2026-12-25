@@ -11,6 +11,7 @@ import type { AcceptanceReview, CompanyAcceptance, Contract, Entitlement, ViewSt
 import { acquire, reconcile, scopeOf, useAcceptanceHold } from "../features/contracts_entitlements/acceptanceCommand";
 import type { DecisionDraft, GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
 import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
+import { AvailableServices } from "../features/matching/AvailableServices";
 import type { KycSubmission, SuitabilityAssessment, ViewState as M03View } from "../features/kyc_suitability/types";
 import { MemberPortfolioScreen } from "../features/member_portfolio/MemberPortfolioScreen";
 export { AmlQueueScreen, AmlCaseScreen } from "../features/aml_cft/Screens";
@@ -87,7 +88,11 @@ export function Customer360Screen({ path, template, fetcher, identity, search }:
   // Customer360View mounts the panel only after the authorized customer GET.
   const registrationPanel = identity &&
     <RegistrationPanel api={api} customerId={id.toLowerCase()} identity={identity} fetcher={fetcher} search={search} />;
-  return <><ActionError error={error} /><Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel} /></>;
+  return <>
+    <ActionError error={error} />
+    <Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel} />
+    {identity?.roles.includes("sales") && <AvailableServices key={`${identity.key}:${id}`} fetcher={fetcher} customerId={id.toLowerCase()} />}
+  </>;
 }
 
 function RegistrationPanel({ api, customerId, identity, fetcher, search }: ReceiptScope & {

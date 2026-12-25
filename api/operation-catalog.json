@@ -3651,6 +3651,70 @@
     "emits": null
   },
   {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/portfolio-matching/clarification",
+    "operation_id": "get_portfolio_matching_clarification",
+    "request": null,
+    "response": "PortfolioMatchingClarification",
+    "summary": "讀取釐清抽屜的資料時點、網站更正案與專業判斷",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "post",
+    "path": "/customers/{customer_id}/portfolio-matching/clarification",
+    "operation_id": "record_portfolio_matching_judgement",
+    "request": "PortfolioMatchingJudgementRequest",
+    "response": "PortfolioMatchingClarification",
+    "summary": "保存附理由的專業判斷或處理建議，不改規則結果與契約",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "portfolio_matching.action_recorded"
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/portfolio-matching/contract-impact",
+    "operation_id": "get_portfolio_matching_contract_impact",
+    "request": null,
+    "response": "PortfolioMatchingContractImpact",
+    "summary": "比較兩次評估並列出受影響契約與升級申辦",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/available-services",
+    "operation_id": "get_customer_available_services",
+    "request": null,
+    "response": "CustomerAvailableServices",
+    "summary": "業務唯讀客戶可申辦的既有組合與中性狀態",
+    "roles": [
+      "sales"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
     "module": "M14",
     "method": "get",
     "path": "/finance/payments/{payment_id}/trace",
