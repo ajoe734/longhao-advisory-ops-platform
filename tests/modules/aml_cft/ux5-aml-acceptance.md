@@ -111,4 +111,4 @@ npm run build --prefix apps/admin
 node --test apps/admin/tests/aml-workspace.test.mjs
 ```
 
-P 需要 PostgreSQL 16，C 需要 Chrome。開發 VM 沒有這兩項，會列為略過，由 hosted CI 執行。候選 SHA、各 job 結果與連結記在 [PR #583](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/583)。
+P 需要本機的 PostgreSQL 16 執行檔，測試會自行建立並移除拋棄式資料庫。C 需要 Chrome，在開發 VM 列為略過，由 hosted CI 執行。候選 SHA、各 job 結果與連結記在 [PR #583](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/583)。
