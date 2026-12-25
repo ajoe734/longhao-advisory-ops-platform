@@ -108,7 +108,7 @@ function CaseDetails({ api, id, onChanged, onClose }: DetailsProps) {
         ...EMPTY_DRAFT, action: body.action, reason: body.reason,
         target: body.target_payload_sha256 ?? (body.action === "classify_anomaly" ? OWN_SOURCE : ""), anomaly: body.anomaly_class ?? "",
         report: body.report_version_id ?? "", analyst: body.analyst_id ?? "",
-        items: (body.items ?? []).map((item) => ({ ...BLANK_ITEM, ...item })), due: body.due_at?.slice(0, 16) ?? "",
+        items: (body.items ?? []).map((item) => ({ ...BLANK_ITEM, ...item })), due: dueInput(body.due_at),
       });
     } else if (opened.current !== slot) setDraft(EMPTY_DRAFT); // Another signed-in identity.
     opened.current = slot;
@@ -335,8 +335,22 @@ function DecisionFacts({ detail, status }: { detail: DecisionCase; status: Sourc
   </>;
 }
 
-// datetime-local carries no zone. These screens show and take Taipei wall time.
-const dueTime = (due: string) => due ? `${due}:00+08:00` : "";
+// datetime-local carries no zone. These screens show and take Taipei wall time, and the contract takes UTC.
+// Neither direction uses the browser's zone. A value that is not a real minute becomes "" and is never sent.
+const TAIPEI_OFFSET = 8 * 60 * 60 * 1000;
+
+function dueInput(dueAt?: string): string {
+  const at = dueAt ? Date.parse(dueAt) : NaN;
+  return Number.isNaN(at) ? "" : new Date(at + TAIPEI_OFFSET).toISOString().slice(0, 16);
+}
+
+function dueTime(due: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(due)) return "";
+  const at = Date.parse(`${due}:00+08:00`);
+  if (Number.isNaN(at)) return "";
+  const sent = new Date(at).toISOString();
+  return dueInput(sent) === due ? sent : ""; // Date rolls 30 February over to March.
+}
 
 function unavailable(detail: DecisionCase): string {
   if (detail.next_step === "closed") return "本案已結案。新事實請由來源建立新事件，不可在此重開。";

@@ -1,0 +1,759 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  EXPECTED_PRODUCT_SHA,
+  EXPECTED_TOOL_SHA,
+  EXPECTED_UAT_PR,
+  SCHEMA,
+  SCOPES,
+  compareReceiptModelsWithSelection,
+  extractPortfolioRefFromDomItem,
+  normalizeText,
+  parseAssessmentIdFromDom,
+  sanitizeHttpPath,
+  validateEvidenceBundle,
+  verifyDomAssessmentMatchesExpected,
+} from "./operations.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const RUN_OPERATIONS = join(HERE, "run_operations.py");
+
+const SETUP_COMMANDS = [
+  "node", "npm", "product", "archive", "venv",
+  "dependencies", "admin", "build", "fixture", "browser",
+];
+
+// Minimal valid 1440x900 PNG signature/IHDR/IEND satisfying strict receipt checks.
+const FAKE_PNG = Buffer.concat([
+  Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x05, 0xa0, 0x00, 0x00, 0x03, 0x84,
+  ]),
+  Buffer.alloc(96, 0x41),
+  Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]),
+]);
+
+function sha256(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function makePassedItem(id, images, dir) {
+  const beforeName = `${id}-before.png`;
+  const afterName = `${id}-after.png`;
+  const pngBefore = Buffer.concat([FAKE_PNG.subarray(0, 40), Buffer.from(id + "B"), FAKE_PNG.subarray(40 + id.length + 1)]);
+  const pngAfter = Buffer.concat([FAKE_PNG.subarray(0, 40), Buffer.from(id + "A"), FAKE_PNG.subarray(40 + id.length + 1)]);
+  const beforeHash = sha256(pngBefore);
+  const afterHash = sha256(pngAfter);
+  images[beforeName] = beforeHash;
+  images[afterName] = afterHash;
+  if (dir) {
+    writeFileSync(join(dir, beforeName), pngBefore);
+    writeFileSync(join(dir, afterName), pngAfter);
+  }
+  return {
+    id,
+    frame: "F13",
+    role: "cms-operator",
+    roles_used: ["cms-operator"],
+    action: "synthetic action",
+    expected: "synthetic expected",
+    start_ref: "registration.0.customer",
+    status: "passed",
+    ui_interactions: [{ type: "click", target: "搜尋" }],
+    assertions: [{ check: "dom_ok", passed: true, expected: "ok", actual: "ok" }],
+    http_responses: [{ method: "GET", path: "/api/v1/customers", status: 200 }],
+    original_ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: 1 },
+    screenshots: {
+      before: { file: beforeName, sha256: beforeHash },
+      after: { file: afterName, sha256: afterHash },
+      failure: null,
+      extra: [],
+    },
+    not_run_reason: null,
+    missing_prerequisites: [],
+    first_failure_assertion: null,
+    defect_classification: null,
+    product_card: null,
+    product_file: null,
+    dev_fix_commit: null,
+  };
+}
+
+function buildBundle(dir, scope, mutator) {
+  const images = {};
+  const ids = SCOPES[scope];
+  const items = ids.map(id => makePassedItem(id, images, dir));
+  const ops = {
+    schema: SCHEMA,
+    origin: "http://127.0.0.1:45678",
+    platform: "win32",
+    channel: "msedge",
+    edge: "159.0.4402.55",
+    viewport: [1440, 900],
+    ready: { environment: "test", provider_mode: "synthetic", loaded_modules: 14 },
+    product_sha: EXPECTED_PRODUCT_SHA,
+    tool_sha: EXPECTED_TOOL_SHA,
+    uat_pr: EXPECTED_UAT_PR,
+    scope,
+    records_sha256: "a".repeat(64),
+    outcome: "finished",
+    images,
+    items,
+  };
+  const statusMap = Object.fromEntries(items.map(i => [i.id, i.status]));
+  const receipt = {
+    schema: SCHEMA,
+    uat_pr: EXPECTED_UAT_PR,
+    product_sha: EXPECTED_PRODUCT_SHA,
+    tool_sha: EXPECTED_TOOL_SHA,
+    runner_sha: "b".repeat(40),
+    scope,
+    expected_ids: ids,
+    matrix_sha256: "c".repeat(64),
+    records_sha256: ops.records_sha256,
+    operations_sha256: "",
+    system: "Windows",
+    windows: "10.0.26100",
+    python: "3.12.10",
+    node: "v24.24.0",
+    edge: ops.edge,
+    origin: ops.origin,
+    started_utc: "2026-12-25T10:00:00+00:00",
+    ended_utc: "2026-12-25T10:05:00+00:00",
+    stage: "closed",
+    commands: Object.fromEntries(SETUP_COMMANDS.map(c => [c, 0])),
+    summary: {
+      total: ids.length,
+      passed: ids.length,
+      failed: 0,
+      not_run: 0,
+      remaining_manual_matrix_not_run: 159 - ids.length,
+      remaining_prototype_nav_not_run: 231,
+    },
+    item_statuses: statusMap,
+    visual_review_required: true,
+    acceptance: "pending",
+  };
+  if (mutator) mutator({ ops, receipt, dir });
+  const opsRaw = Buffer.from(JSON.stringify(ops, null, 2), "utf8");
+  writeFileSync(join(dir, "operations.json"), opsRaw);
+  if (!receipt.operations_sha256) receipt.operations_sha256 = sha256(opsRaw);
+  const receiptRaw = Buffer.from(JSON.stringify(receipt, null, 2), "utf8");
+  writeFileSync(join(dir, "operations-receipt.json"), receiptRaw);
+  return { ops, receipt, receiptHash: sha256(receiptRaw) };
+}
+
+function runVerify(dir, receiptHash, scope, extraArgs = []) {
+  return spawnSync(
+    "python3",
+    [
+      "-B", RUN_OPERATIONS,
+      "--verify", dir,
+      "--sha256", receiptHash,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", scope,
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+}
+
+function withTemp(fn) {
+  const dir = mkdtempSync(join(tmpdir(), "ux4-ops-test-"));
+  try {
+    fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("scope sizes match UC-01 (5) and UC-01..UC-07 (35)", () => {
+  assert.equal(SCOPES.uc01.length, 5);
+  assert.equal(SCOPES["uc01-uc07"].length, 35);
+  assert.equal(new Set(SCOPES["uc01-uc07"]).size, 35);
+  assert.equal(normalizeText("  a \n b\t c  "), "a b c");
+  assert.equal(sanitizeHttpPath("http://127.0.0.1:8080/api/v1/test?foo=bar#baz"), "/api/v1/test");
+});
+
+test("valid uc01 and uc01-uc07 bundles pass offline verification", () => {
+  for (const scope of ["uc01", "uc01-uc07"]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, scope);
+      assert.deepEqual(validateEvidenceBundle(ops, scope), []);
+      const res = runVerify(dir, receiptHash, scope);
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+      const out = JSON.parse(res.stdout);
+      assert.equal(out.schema, SCHEMA);
+      assert.equal(out.passed, SCOPES[scope].length);
+      assert.equal(out.acceptance, "pending");
+      assert.equal(out.visual_review_required, true);
+    });
+  }
+});
+
+test("rejects missing item ID", () => {
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+      const removed = ops.items.pop();
+      delete ops.images[removed.screenshots.before.file];
+      delete ops.images[removed.screenshots.after.file];
+      rmSync(join(dir, removed.screenshots.before.file));
+      rmSync(join(dir, removed.screenshots.after.file));
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc01-uc07").some(e => e.includes("missing id")));
+    const res = runVerify(dir, receiptHash, "uc01-uc07");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /missing item ids/);
+  });
+});
+
+test("rejects duplicate item ID", () => {
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+      ops.items.push({ ...ops.items[0] });
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc01").some(e => e.includes("duplicate id")));
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /duplicate item id/);
+  });
+});
+
+test("rejects wrong product SHA and wrong tool SHA", () => {
+  const wrongSha = "0".repeat(40);
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ ops, receipt }) => {
+      ops.product_sha = wrongSha;
+      receipt.product_sha = wrongSha;
+    });
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /product_sha mismatch/);
+  });
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ ops, receipt }) => {
+      ops.tool_sha = wrongSha;
+      receipt.tool_sha = wrongSha;
+    });
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /tool_sha mismatch/);
+  });
+});
+
+test("rejects tampered PNG bytes / screenshot digest mismatch", () => {
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01");
+    const targetPng = join(dir, ops.items[0].screenshots.after.file);
+    const bytes = Buffer.from(FAKE_PNG);
+    bytes[50] ^= 0xff;
+    writeFileSync(targetPng, bytes);
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /sha256 mismatch/);
+  });
+});
+
+test("rejects passed item with no UI interactions (API-only / page-open-only)", () => {
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+      ops.items[0].ui_interactions = [];
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc01").some(e => e.includes("UI interaction")));
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /real UI interaction/);
+  });
+});
+
+test("rejects passed item missing before or after screenshot", () => {
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+      ops.items[0].screenshots.after = null;
+    });
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /missing after screenshot/);
+  });
+});
+
+test("rejects not_run item missing reason or prerequisites", () => {
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ ops, receipt }) => {
+      ops.items[4].status = "not_run";
+      ops.items[4].not_run_reason = "";
+      ops.items[4].missing_prerequisites = [];
+      receipt.item_statuses[ops.items[4].id] = "not_run";
+      receipt.summary.passed -= 1;
+      receipt.summary.not_run += 1;
+    });
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /not_run_reason/);
+  });
+});
+
+test("rejects invalid status and impersonated Edge/2 schema or acceptance=passed", () => {
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ ops, receipt }) => {
+      ops.items[0].status = "captured";
+      receipt.item_statuses[ops.items[0].id] = "captured";
+    });
+    assert.notEqual(runVerify(dir, receiptHash, "uc01").status, 0);
+  });
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ receipt }) => {
+      receipt.schema = "UX4-UAT-Edge/2";
+    });
+    assert.notEqual(runVerify(dir, receiptHash, "uc01").status, 0);
+  });
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ receipt }) => {
+      receipt.acceptance = "passed";
+    });
+    assert.notEqual(runVerify(dir, receiptHash, "uc01").status, 0);
+  });
+});
+
+test("rejects unexpected extra file in sealed evidence folder", () => {
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01");
+    writeFileSync(join(dir, "stray.txt"), "unexpected");
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /unexpected or missing files/);
+  });
+});
+
+test("failed item fails strict verify, passes integrity verify with --allow-item-failures, and requires assertion", () => {
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ ops, receipt }) => {
+      const target = ops.items[3];
+      target.status = "failed";
+      target.first_failure_assertion = "receipt missing from DOM";
+      target.defect_classification = "product";
+      target.product_card = "UX4-PROFILE";
+      receipt.item_statuses[target.id] = "failed";
+      receipt.summary.passed -= 1;
+      receipt.summary.failed += 1;
+      receipt.commands.browser = 1;
+    });
+    const strict = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(strict.status, 0);
+    assert.match(strict.stderr, /1 failed item/);
+    const integrity = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures"]);
+    assert.equal(integrity.status, 0, integrity.stderr);
+    assert.equal(JSON.parse(integrity.stdout).failed, 1);
+  });
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ receipt }) => {
+      receipt.commands.browser = 1;
+    });
+    const res = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures"]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /without recording a failed item/);
+  });
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ ops, receipt }) => {
+      const target = ops.items[3];
+      target.status = "failed";
+      target.first_failure_assertion = "";
+      target.defect_classification = "product";
+      target.product_card = "UX4-PROFILE";
+      receipt.item_statuses[target.id] = "failed";
+      receipt.summary.passed -= 1;
+      receipt.summary.failed += 1;
+    });
+    const res = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures"]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /first_failure_assertion/);
+  });
+});
+
+test("rejects passed item missing original version in original_ids", () => {
+  const invalidCases = [
+    { label: "no version key", ids: { customer_id: "00000000-0000-0000-0000-000000000001" } },
+    { label: "only *_version_id UUID", ids: { report_version_id: "00000000-0000-0000-0000-000000000002" } },
+    { label: "version is 0", ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: 0 } },
+    { label: "version is empty string", ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: "" } },
+    { label: "version is boolean true", ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: true } },
+  ];
+  for (const { label, ids } of invalidCases) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+        ops.items[0].original_ids = ids;
+      });
+      assert.ok(
+        validateEvidenceBundle(ops, "uc01").some(e => /original version/i.test(e)),
+        `JS validator should reject case: ${label}`,
+      );
+      const res = runVerify(dir, receiptHash, "uc01");
+      assert.notEqual(res.status, 0, `Python verifier should reject case: ${label}`);
+      assert.match(res.stderr, /original version/i, `stderr mismatch for case: ${label}`);
+    });
+  }
+});
+
+const README_REL = "tools/ux4-uat-operations-windows/README.md";
+const WORKFLOW_REL = ".github/workflows/ux4-uat-operations-windows.yml";
+const OPS_MJS_REL = "tools/ux4-uat-operations-windows/operations.mjs";
+const RUN_PY_REL = "tools/ux4-uat-operations-windows/run_operations.py";
+
+function git(cwd, ...args) {
+  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(res.status, 0, `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+  return res.stdout.trim();
+}
+
+function makeReadmeFixture({
+  evidenceSha,
+  runId = 51788556931,
+  attempt = 1,
+  receiptSha = "4".repeat(64),
+  passed = 25,
+  failed = 4,
+  notRun = 6,
+  collectExit = 1,
+  includeCommitARow = true,
+  toolSha = EXPECTED_TOOL_SHA,
+  productSha = EXPECTED_PRODUCT_SHA,
+}) {
+  const failedMap = new Map([
+    ["UC-01.return", "UX4-PROFILE"],
+    ["UC-02.return", "UX4-CATALOG"],
+    ["UC-06.entry", "M06-AGORA-REVIEW / UX4-RESEARCH"],
+    ["UC-06.recovered", "UX4-RESEARCH / M07"],
+  ]);
+  const notRunSet = new Set([
+    "UC-01.recovered",
+    "UC-02.recovered",
+    "UC-03.exception",
+    "UC-03.recovered",
+    "UC-04.exception",
+    "UC-07.return",
+  ]);
+  const rows = SCOPES["uc01-uc07"].map(id => {
+    if (failedMap.has(id)) {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | **產品缺陷（\`${failedMap.get(id)}\`）**：詳見下節 |`;
+    }
+    if (notRunSet.has(id)) {
+      return `| \`${id}\` | \`not_run\` | \`tester\` | — | — | synthetic missing prerequisite |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  return [
+    "# Fixture README",
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${toolSha}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${productSha}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    ...(includeCommitARow ? [`| 收證提交（Commit A） | \`${evidenceSha}\` |`] : []),
+    `| Run／attempt | [${runId}](https://example.invalid/runs/${runId})／${attempt} |`,
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
+    `| 35 項結果統計 | **\`passed: ${passed}\`、\`failed: ${failed}\`、\`not_run: ${notRun}\`** |`,
+    `| \`collect\` 退出碼 | \`${collectExit}\`（synthetic status） |`,
+    "",
+    "## 35 項逐項結果",
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明／缺件／產品缺陷 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+function writeRepoFile(repoDir, relPath, content) {
+  const full = join(repoDir, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, "utf8");
+}
+
+function initSkipTestRepo(repoDir) {
+  git(repoDir, "init");
+  git(repoDir, "config", "user.name", "Test User");
+  git(repoDir, "config", "user.email", "test@example.invalid");
+  git(repoDir, "config", "core.autocrlf", "false");
+  writeRepoFile(repoDir, WORKFLOW_REL, "name: fixture\n");
+  writeRepoFile(repoDir, OPS_MJS_REL, "// ops v1\n");
+  writeRepoFile(repoDir, RUN_PY_REL, "# py v1\n");
+  writeRepoFile(repoDir, README_REL, "# initial\n");
+  git(repoDir, "add", ".");
+  git(repoDir, "commit", "-m", "Commit A");
+  const shaA = git(repoDir, "rev-parse", "HEAD");
+  return { shaA };
+}
+
+function runCheckSkip(repoDir, headSha, extraArgs = []) {
+  const res = spawnSync(
+    "python3",
+    [
+      "-B", RUN_OPERATIONS,
+      "--check-skip", repoDir,
+      "--head-sha", headSha,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", "uc01-uc07",
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return JSON.parse(res.stdout);
+}
+
+test("check-skip returns skip=true and writes failure-preserving summary for README-only Commit B", () => {
+  withTemp(repoDir => {
+    const { shaA } = initSkipTestRepo(repoDir);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit B README only");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    const summaryPath = join(repoDir, "summary.md");
+    const out = runCheckSkip(repoDir, shaB, ["--summary-file", summaryPath]);
+    assert.equal(out.skip, true, out.reason);
+    assert.equal(out.evidence_sha, shaA);
+    assert.deepEqual(out.changed_files, [README_REL]);
+    const summary = readFileSync(summaryPath, "utf8");
+    assert.ok(summary.includes(shaA));
+    assert.ok(summary.includes("51788556931"));
+    assert.ok(summary.includes("4".repeat(64)));
+    assert.ok(summary.includes("略過不算通過"));
+    assert.ok(summary.includes("失敗"));
+    for (const [id, card] of [
+      ["UC-01.return", "UX4-PROFILE"],
+      ["UC-02.return", "UX4-CATALOG"],
+      ["UC-06.entry", "M06-AGORA-REVIEW / UX4-RESEARCH"],
+      ["UC-06.recovered", "UX4-RESEARCH / M07"],
+    ]) {
+      assert.ok(summary.includes(id), `summary missing ${id}`);
+      assert.ok(summary.includes(card), `summary missing ${card}`);
+    }
+  });
+});
+
+test("check-skip rejects non-ancestor and missing Commit A SHAs", () => {
+  withTemp(repoDir => {
+    const { shaA } = initSkipTestRepo(repoDir);
+    git(repoDir, "checkout", "-b", "sibling");
+    writeRepoFile(repoDir, OPS_MJS_REL, "// sibling change\n");
+    git(repoDir, "add", OPS_MJS_REL);
+    git(repoDir, "commit", "-m", "Sibling commit");
+    const shaOther = git(repoDir, "rev-parse", "HEAD");
+    git(repoDir, "checkout", shaA);
+    git(repoDir, "checkout", "-b", "main-line");
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaOther }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit B citing sibling");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    const nonAncestor = runCheckSkip(repoDir, shaB);
+    assert.equal(nonAncestor.skip, false);
+    assert.match(nonAncestor.reason, /not an ancestor/i);
+
+    const missingSha = "f".repeat(40);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: missingSha }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit C citing missing SHA");
+    const shaC = git(repoDir, "rev-parse", "HEAD");
+    const missing = runCheckSkip(repoDir, shaC);
+    assert.equal(missing.skip, false);
+    assert.match(missing.reason, /not found/i);
+  });
+});
+
+test("check-skip rejects malformed SHAs and missing Commit A row", () => {
+  const badShas = [
+    { label: "short sha", value: "1234567890ab" },
+    { label: "uppercase sha", value: "A".repeat(40) },
+    { label: "non-hex sha", value: "g".repeat(40) },
+  ];
+  for (const { label, value } of badShas) {
+    withTemp(repoDir => {
+      initSkipTestRepo(repoDir);
+      writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: value }));
+      git(repoDir, "add", README_REL);
+      git(repoDir, "commit", "-m", `bad ${label}`);
+      const shaB = git(repoDir, "rev-parse", "HEAD");
+      const out = runCheckSkip(repoDir, shaB);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /invalid.*sha/i, label);
+    });
+  }
+  withTemp(repoDir => {
+    initSkipTestRepo(repoDir);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: "a".repeat(40), includeCommitARow: false }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "missing Commit A row");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    const out = runCheckSkip(repoDir, shaB);
+    assert.equal(out.skip, false);
+    assert.match(out.reason, /README/i);
+  });
+  withTemp(repoDir => {
+    initSkipTestRepo(repoDir);
+    const out = runCheckSkip(repoDir, "not-a-sha");
+    assert.equal(out.skip, false);
+    assert.match(out.reason, /invalid head_sha/i);
+  });
+});
+
+test("check-skip rejects README changes accompanied by tool, workflow, or other files", () => {
+  const extraFiles = [
+    { label: "operations.mjs", rel: OPS_MJS_REL, content: "// ops v2\n" },
+    { label: "run_operations.py", rel: RUN_PY_REL, content: "# py v2\n" },
+    { label: "workflow", rel: WORKFLOW_REL, content: "name: fixture v2\n" },
+    { label: "other doc", rel: "docs/note.md", content: "unrelated\n" },
+  ];
+  for (const { label, rel, content } of extraFiles) {
+    withTemp(repoDir => {
+      const { shaA } = initSkipTestRepo(repoDir);
+      writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
+      writeRepoFile(repoDir, rel, content);
+      git(repoDir, "add", README_REL, rel);
+      git(repoDir, "commit", "-m", `README plus ${label}`);
+      const shaB = git(repoDir, "rev-parse", "HEAD");
+      const out = runCheckSkip(repoDir, shaB);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /non-README changes/i, label);
+    });
+  }
+});
+
+test("check-skip enforces same-commit, event, scope, shallow history, and README consistency", () => {
+  withTemp(baseDir => {
+    const repoDir = join(baseDir, "repo");
+    mkdirSync(repoDir);
+    const { shaA } = initSkipTestRepo(repoDir);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit B");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+
+    const sameCommit = runCheckSkip(repoDir, shaB, ["--evidence-sha", shaB]);
+    assert.equal(sameCommit.skip, false);
+    assert.match(sameCommit.reason, /equals head_sha/i);
+
+    const dispatch = runCheckSkip(repoDir, shaB, ["--event-name", "workflow_dispatch"]);
+    assert.equal(dispatch.skip, false);
+    assert.match(dispatch.reason, /pull_request/i);
+
+    const partialScopeRes = spawnSync(
+      "python3",
+      [
+        "-B", RUN_OPERATIONS,
+        "--check-skip", repoDir,
+        "--head-sha", shaB,
+        "--candidate-sha", EXPECTED_TOOL_SHA,
+        "--product-sha", EXPECTED_PRODUCT_SHA,
+        "--uat-pr", String(EXPECTED_UAT_PR),
+        "--scope", "uc01",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(partialScopeRes.status, 0, partialScopeRes.stderr);
+    const partialScope = JSON.parse(partialScopeRes.stdout);
+    assert.equal(partialScope.skip, false);
+    assert.match(partialScope.reason, /uc01-uc07/i);
+
+    const shallowDir = join(baseDir, "shallow");
+    git(baseDir, "clone", "--depth", "1", pathToFileURL(repoDir).href, shallowDir);
+    const shallowHead = git(shallowDir, "rev-parse", "HEAD");
+    const shallowOut = runCheckSkip(shallowDir, shallowHead);
+    assert.equal(shallowOut.skip, false);
+    assert.match(shallowOut.reason, /shallow/i);
+
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA, collectExit: 0 }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Inconsistent README");
+    const shaInconsistent = git(repoDir, "rev-parse", "HEAD");
+    const inconsistentOut = runCheckSkip(repoDir, shaInconsistent);
+    assert.equal(inconsistentOut.skip, false);
+    assert.match(inconsistentOut.reason, /exit code mismatch/i);
+  });
+});
+
+test("G1: compareReceiptModelsWithSelection checks DOM selection against receipt models", () => {
+  assert.equal(
+    extractPortfolioRefFromDomItem("MODEL-SYN-01 · 上架 v1 · 方案 offer-v1"),
+    "MODEL-SYN-01",
+  );
+  assert.equal(extractPortfolioRefFromDomItem("   "), "");
+
+  const domTwo = [
+    "MODEL-SYN-01 · 上架 v1 · 方案 offer-v1",
+    "model-b · 上架 v1 · 方案 offer-v1",
+  ];
+  const valid = compareReceiptModelsWithSelection(domTwo, ["model-b", "MODEL-SYN-01"], 2);
+  assert.equal(valid.matches, true);
+  assert.equal(valid.domSelectionValid, true);
+  assert.equal(valid.domSelectionCount, 2);
+  assert.deepEqual(valid.domSelectionRefs, ["MODEL-SYN-01", "model-b"]);
+  assert.deepEqual(valid.receiptRefs, ["MODEL-SYN-01", "model-b"]);
+
+  // Exact minimal repro from review: different receipt model must fail.
+  const mismatch = compareReceiptModelsWithSelection(domTwo, ["MODEL-SYN-01", "model-x"], 2);
+  assert.equal(mismatch.matches, false);
+  assert.equal(mismatch.domSelectionValid, true);
+  assert.equal(mismatch.receiptValid, true);
+
+  // Count, duplicate, and empty-entry negative cases.
+  const oneDom = compareReceiptModelsWithSelection([domTwo[0]], ["MODEL-SYN-01"], 2);
+  assert.equal(oneDom.matches, false);
+  assert.equal(oneDom.domSelectionValid, false);
+
+  const threeDom = compareReceiptModelsWithSelection([...domTwo, "model-c · 上架 v1 · 方案 offer-v1"], ["MODEL-SYN-01", "model-b"], 2);
+  assert.equal(threeDom.matches, false);
+  assert.equal(threeDom.domSelectionValid, false);
+
+  const dupDom = compareReceiptModelsWithSelection([domTwo[0], domTwo[0]], ["MODEL-SYN-01", "MODEL-SYN-01"], 2);
+  assert.equal(dupDom.matches, false);
+  assert.equal(dupDom.domSelectionValid, false);
+
+  const missingReceipt = compareReceiptModelsWithSelection(domTwo, ["MODEL-SYN-01"], 2);
+  assert.equal(missingReceipt.matches, false);
+  assert.equal(missingReceipt.receiptValid, false);
+
+  const emptyReceipt = compareReceiptModelsWithSelection(domTwo, ["MODEL-SYN-01", "  "], 2);
+  assert.equal(emptyReceipt.matches, false);
+  assert.equal(emptyReceipt.receiptValid, false);
+});
+
+test("G2: verifyDomAssessmentMatchesExpected compares DOM assessment ID to expected start_ref", () => {
+  const expectedId = "aa5cf7eb-1111-2222-3333-444444444444";
+  const otherId = "bb6df8fc-0000-0000-0000-000000000000";
+  const lineOk = `適合度評估 ${expectedId} · Profile 版本 v1`;
+  const lineOther = `適合度評估 ${otherId} · Profile 版本 v1`;
+
+  assert.equal(parseAssessmentIdFromDom(lineOk), expectedId);
+  assert.equal(parseAssessmentIdFromDom("無效文字"), null);
+
+  const ok = verifyDomAssessmentMatchesExpected(lineOk, expectedId);
+  assert.equal(ok.matches, true);
+  assert.equal(ok.domAssessmentId, expectedId);
+
+  // Different assessment ID must fail.
+  const wrong = verifyDomAssessmentMatchesExpected(lineOther, expectedId);
+  assert.equal(wrong.matches, false);
+  assert.equal(wrong.domAssessmentId, otherId);
+
+  // Unparseable line, prefix-only mismatch, and empty expected ID must fail.
+  assert.equal(verifyDomAssessmentMatchesExpected("評估資訊遺失", expectedId).matches, false);
+  assert.equal(verifyDomAssessmentMatchesExpected(`適合度評估 ${expectedId.slice(0, 8)} · Profile 版本 v1`, expectedId).matches, false);
+  assert.equal(verifyDomAssessmentMatchesExpected(lineOk, "").matches, false);
+});
