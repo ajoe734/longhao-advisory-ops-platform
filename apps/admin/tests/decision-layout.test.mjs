@@ -53,7 +53,12 @@ function answer(path) {
     }] };
     case "/api/v1/decision-cases": return {
       items: [row(4, { conflict_pending: true, next_step: "resolve_conflict", assigned_analyst_id: uid(7), state: "handed_off", review_case_id: uid(8) }), row(5), row(6)],
-      next_after_id: null, counts: { pending: 2, needs_evidence: 0, returned: 0, quarantined: 1 }, source_quarantine: [],
+      next_after_id: null, counts: { pending: 2, needs_evidence: 0, returned: 0, quarantined: 2 },
+      source_quarantine: [{
+        event_id: uid(10), event_version: 1, portfolio_kind: "model", payload_sha256: "e".repeat(64), reason_code: "DECISION_TIME_ORDER",
+        received_at: at, resolved_at: null, source_time: null, correlation_id: uid(11), system_classes: ["time_reversed"],
+        correction_fields: ["data_at", "decided_at", "executed_at", "research_at"],
+      }],
     };
     case `/api/v1/decision-cases/${uid(4)}`: return detail;
     case `/api/v1/decision-cases/${uid(4)}/source-status`: return status;
@@ -97,6 +102,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
       assert.ok(size[0] <= size[1], `${name} must not scroll the page sideways: ${size}`);
     };
     assert.equal(await table.getByRole("columnheader").count(), 7);
+    await page.getByText("異常分類 時間倒置 · 須更正或補上 資料時點、決策時點、模型執行時點、來源研究時點").waitFor();
     await fits("S05.1");
     await image("S05.1");
 
