@@ -272,7 +272,7 @@ def test_new_advice_is_sent_to_research_and_blocks_closure_until_signed(scenario
     assert replay.headers["Idempotency-Replayed"] == "true" and replay.body["version"] == first.body["version"]
     pending = context(s, case_id)["research"]
     assert (pending["request"]["question"], pending["request"]["state"]) == (ask["question"], "pending")
-    assert detail(s, case_id, ANALYST).headers["X-Service-Closure-Block"] == "research_pending"
+    assert run(s, ANALYST, "get_service_case", case_id=case_id).headers["X-Service-Closure-Block"] == "research_pending"
     notice = phone_notice(s, case_id)
     refused(s, ANALYST, "POST", f"/service-cases/{case_id}/resolution", closing(notice), detail(s, case_id).etag, 409, "research_pending")
     # Research published before the question was asked cannot answer it.
@@ -530,7 +530,7 @@ def test_one_adviser_cannot_hold_two_reviews_at_the_same_time(annual):  # noqa: 
 
 
 def briefing(s, profile, research, **extra):
-    return {"title": "合成會員投資展望說明會", "scheduled_at": iso(s.now), "publication_id": research["publication_id"],
+    return {"title": "合成會員投資展望說明會", "scheduled_at": iso(current_time()), "publication_id": research["publication_id"],
             "budget": {"amount": "3000", "currency": "TWD"},
             "participants": [{"customer_id": profile["customer_id"], "contract_id": profile["contract_id"]}], **extra}
 

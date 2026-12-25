@@ -1,15 +1,18 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useDraft } from "../../shell/drafts";
-import { addDays, idempotencyKey } from "../../shell/runtime";
+import { addDays, idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { CaseDecision, getCaseWithClosure } from "../service_cases/CaseDetail";
 import { M13ApiError } from "../service_cases/api";
 import type { CaseState, InteractionDirection, ServiceResponse } from "../service_cases/types";
 import { ServiceWorkspaceApi, type PagePosition, type ServiceWorkspaceCase } from "./api";
+import { CaseContext, citable, type CaseAction } from "./CaseContext";
 import { CHANNELS, SERVICE_ORIGINS } from "./CaseIntake";
 import { ServiceCostEvidence } from "./ServiceCostEvidence";
 
 type Command =
   | { action: "add_case_interaction" | "escalate_service_case" | "assign_service_case" | "record_service_fulfillment" | "draft_service_response" }
+  | { action: CaseAction }
+  | { action: "correct_fulfillment_time"; fulfillmentId: string }
   | { action: "approve_service_response_draft"; draftId: string; draftVersion: number; text: string }
   | { action: "send_service_response"; approvalVersion: number };
 type Execute = (command: Command, body: Record<string, unknown>) => void;
@@ -41,6 +44,8 @@ const ACTIONS = {
   add_case_interaction: "附加互動", escalate_service_case: "交接原案件", assign_service_case: "指派承辦人",
   record_service_fulfillment: "記錄實際履約", draft_service_response: "建立草稿",
   approve_service_response_draft: "記錄覆核", send_service_response: "排程已核准回覆",
+  save_case_progress: "儲存處理", return_service_case: "退回處理", link_original_case: "併入原案",
+  request_case_research: "送研究確認", correct_fulfillment_time: "校正工時",
 };
 
 function workspaceFetch(fetcher: typeof fetch): typeof fetch {
@@ -63,6 +68,12 @@ function send(api: ServiceWorkspaceApi, request: Original) {
     case "draft_service_response": return api.cases.draftResponse(caseId, etag, body, key);
     case "approve_service_response_draft": return api.cases.approveDraft(request.draftId, `"${request.draftVersion}"`, body, key);
     case "send_service_response": return api.cases.sendResponse(caseId, etag, body, key);
+    case "save_case_progress": return api.caseCommand(caseId, "progress", etag, body, key);
+    case "return_service_case": return api.caseCommand(caseId, "returns", etag, body, key);
+    case "link_original_case": return api.caseCommand(caseId, "original-case", etag, body, key);
+    case "request_case_research": return api.caseCommand(caseId, "research-requests", etag, body, key);
+    case "correct_fulfillment_time":
+      return api.caseCommand(caseId, `fulfillments/${encodeURIComponent(request.fulfillmentId)}/corrections`, etag, body, key);
   }
 }
 
@@ -103,7 +114,8 @@ function replayBlock(pending: Pending, snapshot: Snapshot) {
   if (request.action === "approve_service_response_draft" || request.action === "send_service_response") {
     if (!(Date.parse(String(request.body.valid_until)) > Date.now()))
       return "原請求已逾有效期限，請核對覆核紀錄與回執，勿重送。";
-    const publications = item.linked_publication_id ? [item.linked_publication_id] : [];
+    const draftId = request.action === "approve_service_response_draft" ? request.draftId : request.body.draft_id;
+    const publications = citable(item, draftPublication(workflow, draftId));
     if (JSON.stringify(publications) !== JSON.stringify(request.body.publication_reference_ids))
       return "案件引用已變更，請核對原發布版本與覆核紀錄，勿重送。";
   }
@@ -111,6 +123,11 @@ function replayBlock(pending: Pending, snapshot: Snapshot) {
   if (pending.refused === 401 || pending.refused === 403 || pending.refused === 404)
     return "重送遭拒，請洽主管核對原筆紀錄與操作權限，勿重送。";
   return "";
+}
+
+function draftPublication(workflow: Snapshot["workflow"], id: unknown) {
+  const row = workflow.items.find(entry => entry.id === id);
+  return row && "record_type" in row && row.record_type === "draft" ? row.draft.publication_id : undefined;
 }
 
 const OUTCOME = {
@@ -318,6 +335,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
     }
   }
 
+  const act = (action: CaseAction, body: Record<string, unknown>) => run({ action }, body);
   const run: Execute = async (command, body) => {
     if (session.pending.has(caseId)) return;
     // From here the original request belongs exclusively to session.pending.
@@ -366,6 +384,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
       </div>
     </aside>}
     <fieldset ref={drafts.fieldset} onChange={drafts.onChange} className="ux-service-stack ux-service-fieldset" disabled={!!pending}>
+      <CaseContext item={item} edits={drafts.edits} run={act} />
       <section className="panel ux-service-stack">
         <h3>跨通路受理</h3>
         {contacts.items.length > 0 ? <ul className="ux-service-channels">
@@ -384,8 +403,13 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
         <h3>實際履約</h3>
         {fulfillments.items.length ? <ol>{fulfillments.items.map((row) => <li key={row.id}>
           <strong>{OUTCOME[row.outcome]}</strong>・{row.minutes_spent} 分鐘・{row.occurred_at}
+          {row.superseded_by && "・已由校正後紀錄取代，不計入成本"}
           <p>{row.outcome_summary}</p>
-          <p>契約服務 {row.contract_service_id}{row.report_version_id && `・研究版本 ${row.report_version_id}`}</p>
+          {row.source_minutes != null && <p>來源紀錄 {row.source_minutes} 分鐘{row.correction_reason && `・校正理由：${row.correction_reason}`}</p>}
+          {item.allowed_actions.includes("correct_fulfillment_time") && !row.superseded_by
+            && <CorrectionForm key={row.id} minutes={row.minutes_spent} id={row.id}
+              submit={(body) => run({ action: "correct_fulfillment_time", fulfillmentId: row.id }, body)} />}
+          <p>{row.contract_service_id ? `契約服務 ${row.contract_service_id}` : "行政客服工時，不使用契約服務次數"}{row.report_version_id && `・研究版本 ${row.report_version_id}`}</p>
         </li>)}</ol> : <p>尚無履約紀錄。</p>}
         <TimelinePaging label="履約分頁" next={fulfillments.next_cursor} asOf={fulfillments.as_of} pager={fulfillmentPager} />
         {item.allowed_actions.includes("record_service_fulfillment") && <FulfillmentForm item={item} initial={drafts.edits.record_service_fulfillment}
@@ -480,24 +504,58 @@ function FulfillmentForm({ item, initial, submit }: { initial?: Record<string, s
     return saved && Object.hasOwn(OUTCOME, saved) && saved !== "research_explained"
       ? saved as keyof typeof OUTCOME : defaultOutcome;
   });
+  const sessions = item.context?.work_sessions;
+  const [source, setSource] = useState(initial?.source ?? "");
+  // The input stays uncontrolled like every other draft field. This only decides whether a reason is needed.
+  const [typed, setTyped] = useState(initial?.minutes ?? "");
+  const session = sessions?.find((row) => row.source_id === source && !row.recorded);
+  const corrected = !!session && !!typed && Number(typed) !== session.minutes;
   return <form data-draft="record_service_fulfillment" className="ux-service-form" onSubmit={(event) => {
     const value = formReader(event);
     submit({
-      occurred_at: toUtc(value("occurred")), minutes_spent: Number(value("minutes")), outcome,
+      occurred_at: session ? session.occurred_at : toUtc(value("occurred")), minutes_spent: Number(value("minutes")), outcome,
       outcome_summary: value("summary"), publication_id: value("publication") || null, contract_service_id: value("service") || null,
+      ...(session ? { work_source_id: session.source_id, ...(corrected ? { time_correction_reason: value("correction") } : {}) } : {}),
     });
   }}>
-    <label>實際完成時間（本地）<input name="occurred" type="datetime-local" required /></label>
-    <label>實際分鐘數<input name="minutes" type="number" min={1} max={1440} step={1} required /></label>
+    {sessions === null && <p role="status">通話或會議工時來源暫時讀不到。可稍後重讀，或依實際投入填寫。</p>}
+    {!!sessions?.some((row) => !row.recorded) && <label>帶入通話或會議紀錄<select name="source" value={source} onChange={(event) => {
+      setSource(event.target.value);
+      setTyped("");
+    }}>
+      <option value="">不使用紀錄，自行填寫</option>
+      {sessions.filter((row) => !row.recorded).map((row) =>
+        <option key={row.source_id} value={row.source_id}>{taipeiTime(row.occurred_at)}・{row.minutes} 分鐘</option>)}
+    </select></label>}
+    {session ? <p>實際時間 {taipeiTime(session.occurred_at)}（來源紀錄）</p>
+      : <label>實際完成時間（本地）<input name="occurred" type="datetime-local" required /></label>}
+    <label>實際分鐘數<input key={source} name="minutes" type="number" min={1} max={1440} step={1} required
+      defaultValue={session?.minutes} onChange={(event) => setTyped(event.target.value)} /></label>
+    {corrected && <label>與來源不同的理由<input name="correction" maxLength={400} required /></label>}
     <label>服務成果<select name="outcome" data-initial={defaultOutcome} value={outcome} onChange={(event) => setOutcome(event.target.value as keyof typeof OUTCOME)}>
       {Object.entries(OUTCOME).filter(([key]) => key !== "research_explained" || item.category === "research_question")
+        .filter(([key]) => key !== "review_completed" || item.work_queue !== "support")
         .map(([key, label]) => <option key={key} value={key}>{label}</option>)}
     </select></label>
-    <label>契約服務列 ID（選填）<input name="service" defaultValue={item.contract_service_id ?? ""} /></label>
+    {item.work_queue === "support" ? <p>行政客服只計入本案實際投入，不扣契約服務次數。</p>
+      : <label>契約服務列 ID（選填）<input name="service" defaultValue={item.contract_service_id ?? ""} /></label>}
     <label>核准發布 ID<input name="publication" defaultValue={item.linked_publication_id ?? ""} required={outcome === "research_explained"} /></label>
     <label>成果摘要<textarea name="summary" maxLength={2000} required /></label>
     <button type="submit">記錄實際履約</button>
   </form>;
+}
+
+function CorrectionForm({ id, minutes, submit }: { id: string; minutes: number; submit: (body: Record<string, unknown>) => void }) {
+  return <details><summary>校正工時</summary>
+    <form data-draft={`correct:${id}`} className="ux-service-form" onSubmit={(event) => {
+      const value = formReader(event);
+      submit({ minutes_spent: Number(value("minutes")), reason: value("reason") });
+    }}>
+      <label>正確分鐘數（原 {minutes}）<input name="minutes" type="number" min={1} max={1440} step={1} required /></label>
+      <label>校正理由<input name="reason" maxLength={400} required /></label>
+      <button type="submit">送出校正，保留原值</button>
+    </form>
+  </details>;
 }
 
 function reviewKey(id: string, version: number) {
@@ -547,7 +605,9 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
   const drafts = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "draft" ? [entry.draft] : []);
   const approvals = approvedRows(workflow);
   const responses = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "response" ? [entry.response] : []);
-  const approvedPublications = Object.freeze(item.linked_publication_id ? [item.linked_publication_id] : []);
+  const cited = (draftId: string) => Object.freeze(citable(item, draftPublication(workflow, draftId)));
+  const specialist = item.category === "research_question" || item.category === "complaint";
+  const [advice, setAdvice] = useState(false);
   const canSend = item.allowed_actions.includes("send_service_response");
   return <section className="panel ux-service-stack">
     <h3>回覆草稿、覆核與回執</h3>
@@ -556,6 +616,10 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
       const body = {
         knowledge_version: value("kb_version"), approved_source_refs: Object.freeze(value("refs").split(/[\s,]+/).filter(Boolean)),
         intent: value("intent"), requested_tone: "professional", model_policy_version: "local-drafting-v1",
+        ...(value("text") ? {
+          text: value("text"), ...(value("publication") ? { publication_id: value("publication") } : {}),
+          ...(advice ? { contains_new_advice: true } : {}),
+        } : {}),
       };
       run({ action: "draft_service_response" }, body);
     }}>
@@ -565,11 +629,19 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
         <option value="status">案件狀態</option><option value="procedure">作業流程</option>
         <option value="billing_explanation">帳務說明</option><option value="approved_report_explanation">已核准研究說明</option>
       </select></label>
+      <label>自行撰寫的回覆（{specialist ? "限指派的合資格承辦" : "選填，未填時由核准知識起草"}）<textarea name="text" maxLength={8000} /></label>
+      {item.category === "research_question" && <>
+        <label>所依據的正式研究發布 ID<input name="publication" defaultValue={citable(item)[0] ?? ""} /></label>
+        <label><input type="checkbox" checked={advice} onChange={(event) => setAdvice(event.target.checked)} />內容包含新的個別投資建議</label>
+        {advice && <p role="status">新的個別建議不能直接送客戶。草稿只供留存，請另送研究確認。</p>}
+      </>}
       <button type="submit">建立草稿</button>
     </form>}
     {drafts.length > 0 && <ul>{drafts.map((draft) => <li key={draft.id}>
       <strong>草稿 {draft.id}</strong>
       <p>{draft.text ?? "需要合資格人工處理。"}</p>
+      {draft.contains_new_investment_judgment && draft.text && <p role="status">含新的個別建議，需研究確認，不能核准或送出。</p>}
+      {draft.publication_id && <p>引用研究 {draft.publication_id}</p>}
       {draft.allowed_actions.includes("approve_service_response_draft") && <form data-draft={reviewKey(draft.id, draft.version)} className="ux-service-form" onSubmit={(event) => {
         const value = formReader(event);
         const decision = value("decision");
@@ -580,7 +652,7 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
         run({ action: "approve_service_response_draft", draftId: draft.id, draftVersion: draft.version, text }, {
           decision,
           approval_mode: "human_reviewed", template_version: "manual", policy_version: "synthetic-m13-service-v1",
-          reason_code: reason, publication_reference_ids: approvedPublications, valid_until: expiry,
+          reason_code: reason, publication_reference_ids: cited(draft.id), valid_until: expiry,
         });
       }}>
         <label>覆核結果<select name="decision"><option value="approve">核准</option><option value="reject">退回</option></select></label>
@@ -596,7 +668,7 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
         draft_id: approval.draft_id, draft_content_sha256: approval.draft_content_sha256,
         approval_mode: approval.approval_mode, approval_id: approval.id, template_version: approval.template_version,
         channel_binding_id: value("binding"), channel: value("channel"),
-        publication_reference_ids: approvedPublications, valid_until: approval.valid_until,
+        publication_reference_ids: cited(approval.draft_id), valid_until: approval.valid_until,
       };
       run({ action: "send_service_response", approvalVersion: approval.version }, body);
     }}>

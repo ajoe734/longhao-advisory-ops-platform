@@ -39,9 +39,10 @@ export type ServiceCostGap =
 export interface ServiceCostItem {
   fulfillment_id: string;
   version: number;
-  contract_id: string;
-  contract_service_id: string;
-  entitlement_id: string;
+  /** Administrative work belongs to the case and uses no contract service. */
+  contract_id: string | null;
+  contract_service_id: string | null;
+  entitlement_id: string | null;
   performed_by: string;
   occurred_at: string;
   recorded_at: string;
@@ -61,6 +62,8 @@ export interface ServiceCostItem {
     policy_version: string;
     share_labor: boolean;
     amount: string | null;
+    budget?: string | null;
+    estimate?: string | null;
     weight: number;
     denominator: number;
     share: string | null;
@@ -74,8 +77,11 @@ export type ServiceCosts = {
   customer_id: string | null;
   method: "weighted_largest_remainder_v1";
   items: ServiceCostItem[];
+  budget?: string | null;
+  estimate?: string | null;
 } & (
   | { status: "actual"; total: string; gaps: []; revision: string; finance_version: number; currency: string }
+  | { status: "estimated"; total: null; gaps: ServiceCostGap[]; revision: string; finance_version: number; currency: string }
   | { status: "unknown"; total: null; gaps: ServiceCostGap[]; revision: string | null; finance_version: number | null; currency: string | null }
 );
 
@@ -119,6 +125,7 @@ export interface ResponseDraft {
   model_version: string;
   prompt_version: string;
   contains_new_investment_judgment: boolean;
+  publication_id?: string | null;
   send_authorized: false;
 }
 

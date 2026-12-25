@@ -66,6 +66,9 @@ function closureMessage(item: ServiceCase, closure: Closure) {
       ? "仍待退款結果，請財會查明已連結的原退款。"
       : "仍待退款結果，請財會核對並連結原退款。";
     case "technical_result_pending": return "仍待技術結果，請資訊人員確認原修復任務。";
+    case "payment_outcome_pending": return "仍待查明原付款結果，請財會查原筆，勿請客戶再付一次。";
+    case "research_pending": return "已送研究確認，正式研究發布並說明後才能結案。";
+    case "returned_work_pending": return "覆核者已退回，請先補正缺漏並儲存處理。";
     case "response_outcome_unknown": return "回覆結果未知，請查原筆發送紀錄，勿重送。";
     case "notice_required": return "尚無本輪通知證據，請查原筆回執或請客服核實電話、現場聯繫。";
   }
@@ -156,6 +159,9 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
             technical_result_pending: "請資訊人員核對原修復任務結果後重讀原案。",
             response_outcome_unknown: "回覆結果未知，請查原筆發送紀錄，勿重送。",
             refund_outcome_pending: "請財會查明原退款結果後重讀原案。",
+            payment_outcome_pending: "請財會查明原付款結果後重讀原案。",
+            research_pending: "正式研究尚未發布，請先完成研究確認。",
+            returned_work_pending: "請先補正覆核者指出的缺漏並儲存處理。",
             refund_ownership_mismatch: "請財會核對退款歸屬後重讀原案。",
           };
           setError(guidance[failure.problem.code] ?? failure.problem.detail);
