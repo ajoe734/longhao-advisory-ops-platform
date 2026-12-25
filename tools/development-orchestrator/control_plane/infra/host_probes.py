@@ -43,6 +43,52 @@ def _read_cgroup_number(path: Path | None, name: str) -> int | None:
         return None
 
 
+def _read_cgroup_memory_stat_inactive_file(path: Path | None) -> int | None:
+    if path is None:
+        return None
+    try:
+        text = (path / "memory.stat").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    inactive_file: int | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            return None
+        try:
+            value = int(parts[1])
+        except ValueError:
+            return None
+        if value < 0:
+            return None
+        if parts[0] == "inactive_file":
+            if inactive_file is not None:
+                return None
+            inactive_file = value
+    return inactive_file
+
+
+def read_cgroup_memory_working_set_bytes(
+    path: Path | None, *, current_bytes: int | None = None
+) -> int | None:
+    current = (
+        _read_cgroup_number(path, "memory.current")
+        if current_bytes is None
+        else current_bytes
+    )
+    if current is None:
+        return None
+    if current < 0:
+        return 0
+    inactive_file = _read_cgroup_memory_stat_inactive_file(path)
+    if inactive_file is None:
+        return current
+    return max(0, current - inactive_file)
+
+
 def _read_memory_pressure_avg10(path: Path | None) -> float | None:
     if path is None:
         return None

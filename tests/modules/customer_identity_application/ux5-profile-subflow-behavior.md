@@ -10,7 +10,7 @@
 
 本卡只新增測試與本文，未改產品程式、契約或 CI。
 
-**後續更新**：G19 已由 [UX5-PROFILE-DEV-12](ux5-recorded-gap-fix.md) 在 `3554d86a` 修正，G23 已由 [UX5-PROFILE-DEV-13](ux5-followup-gap-fix.md) 在 `89f7238e` 修正，**目前剩 22 項缺口**。本文的執行結果表是 DEV-11 當時的紀錄；現在 T 為 17 通過、22 預期失敗，R 為 219 通過、22 預期失敗，兩者皆退出 0、0 略過。
+**後續更新**：24 項缺口都已修正，其中 G19 由 [DEV-12](ux5-recorded-gap-fix.md)、G23 由 [DEV-13](ux5-followup-gap-fix.md)、其餘 22 項由 [UX5-PROFILE](ux5-profile-acceptance.md) 完成。測試檔已改為一般案例，名稱中的 `_gap_` 已移除，**現況與證據以 [UX5-PROFILE 驗收對照](ux5-profile-acceptance.md)為準**。以下是 DEV-11 當時的紀錄。
 
 ## 版本與執行結果
 
