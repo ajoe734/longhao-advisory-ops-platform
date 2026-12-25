@@ -9,6 +9,8 @@ from longhao_platform.types import PlatformError, Principal, Request as Platform
 from modules.matching.domain import MatchingInputs
 from modules.matching.http import router_for
 from modules.matching.service import MatchingService
+from modules.matching.service_impact import ContractLinkPort
+from modules.matching.work_items import MATCHING_SOURCE
 
 from .domain import ActorContext, ValidationError
 from .http import create_fastapi_router
@@ -40,6 +42,8 @@ class M03Host:
     customers: CustomerGatewayPort
     matching_inputs: MatchingInputs
     bindings: CustomerBindings
+    # Without it, contract impact stays unknown and no handling can be proposed.
+    contract_links: ContractLinkPort | None = None
 
     def validate(self, runtime):
         from longhao_platform.app import SyntheticAuthenticator
@@ -58,6 +62,8 @@ class M03Host:
         _trusted(self.matching_inputs, "read", "subscribed_portfolios")
         if isinstance(self.matching_inputs, SyntheticMatchingInputs):
             raise RuntimeError("M03 host requires configured matching inputs")
+        if self.contract_links is not None:
+            _trusted(self.contract_links, "read")
 
 
 def _context_resolver(runtime: Any, customer_for):
@@ -85,7 +91,7 @@ def _context_resolver(runtime: Any, customer_for):
 
 
 def _synthetic(runtime):
-    from modules.matching.synthetic import SyntheticMatchingInputs
+    from modules.matching.synthetic import SyntheticContractLinks, SyntheticMatchingInputs
     from workers.tasks.kyc_suitability.consumer import M03EventConsumer
     from workers.tasks.kyc_suitability.tasks import DocumentScanWorker, DueDiligenceWorker
 
@@ -100,7 +106,10 @@ def _synthetic(runtime):
     customers = FakeCustomerGateway()
     service = KycSuitabilityService(repository, applications, customers, environment=runtime.config.environment)
     inputs = SyntheticMatchingInputs(world, repository)
-    matching = MatchingService(repository, inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog)
+    matching = MatchingService(
+        repository, inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog,
+        contract_links=SyntheticContractLinks(world),
+    )
     world.bind(
         MODULE_ID, repository, consumer=M03EventConsumer(repository), service=service,
         applications=applications, customers=customers, matching_inputs=inputs, matching=matching,
@@ -131,6 +140,7 @@ def register(runtime: Any) -> None:
         service = KycSuitabilityService(host.repository, host.applications, host.customers, environment=env)
         matching = MatchingService(
             host.repository, host.matching_inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog,
+            contract_links=host.contract_links,
         )
         customer_for = host.bindings.customer_for
     else:
@@ -140,5 +150,6 @@ def register(runtime: Any) -> None:
     kyc_router = create_fastapi_router(service, resolve)
     runtime.include_router(router_for(matching, resolve))
     runtime.include_router(kyc_router)
+    runtime.register_work_item_source(MATCHING_SOURCE)
     # Same service for the scheduler and UC04's server-side handoff recheck.
     runtime.m03_matching = matching

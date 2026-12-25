@@ -4,6 +4,7 @@ import { StatePanel } from "../../shell/states";
 import { instantMicros } from "../analytics/AnalyticsTime";
 import { reasonText, timestamp } from "./ClarificationDrawer";
 import { denied, isRecord, positiveInteger, reference, requestScope, type MatchingView } from "./MatchingScreen";
+import { handlingLabels, type Handling, type Judgement } from "./judgements";
 
 const conclusions = { supported: "支持", not_supported: "不支持", undetermined: "無法判斷" };
 const followUps = {
@@ -31,6 +32,7 @@ interface Basis {
   evaluation_version: number; evaluated_at: string; rule_version: string; profile_version: string | null;
 }
 interface Contract { id: string; version: number; status: keyof typeof inForce; portfolios: LinkedModel[] }
+interface OtherContract { id: string; version: number; status: keyof typeof inForce; service_codes: string[] }
 interface EndedContract { id: string; version: number; status: keyof typeof ended; portfolio_refs: string[] }
 interface Upgrade { id: string; version: number; preceding_contract_id: string; portfolios: LinkedModel[] }
 interface Group<T> { items: T[]; count: number }
@@ -41,7 +43,7 @@ interface Known {
   status: "known";
   association_snapshot: { source_version: number; observed_at: string; valid_until: string };
   affected_contracts: Group<Contract>; unaffected_contracts: Group<Contract>;
-  ended_contracts: Group<EndedContract>; upgrade_requests: Group<Upgrade>;
+  other_contracts: Group<OtherContract>; ended_contracts: Group<EndedContract>; upgrade_requests: Group<Upgrade>;
 }
 type Impact = Comparison & (Known | { status: "unknown"; reason: keyof typeof unknownReasons });
 type Result = { kind: "idle" | "loading" } | { kind: "denied" | "failed"; reference: string }
@@ -99,9 +101,12 @@ function validLinks(data: Record<string, unknown>) {
   const affected = group(data.affected_contracts, row => oneOf(inForce, row.status) && linkedModels(row) && reaches(row));
   const unaffected = group(data.unaffected_contracts, row => oneOf(inForce, row.status) && linkedModels(row) && !reaches(row));
   const closed = group(data.ended_contracts, row => oneOf(ended, row.status)
-    && Array.isArray(row.portfolio_refs) && row.portfolio_refs.length > 0 && row.portfolio_refs.every(text));
-  if (!affected || !unaffected || !closed) return false;
-  const rows = [...affected, ...unaffected, ...closed];
+    && Array.isArray(row.portfolio_refs) && row.portfolio_refs.every(text));
+  // A contract without a model is neither affected nor cleared by these evaluations.
+  const other = group(data.other_contracts, row => oneOf(inForce, row.status) && row.follow_up === "own_terms_review"
+    && Array.isArray(row.service_codes) && row.service_codes.length > 0 && row.service_codes.every(text));
+  if (!affected || !unaffected || !other || !closed) return false;
+  const rows = [...affected, ...unaffected, ...other, ...closed];
   const contracts = new Set(rows.map(row => row.id));
   const upgrades = group(data.upgrade_requests, row => linkedModels(row) && contracts.has(row.preceding_contract_id));
   return contracts.size === rows.length && !!upgrades && new Set(upgrades.map(row => row.id)).size === upgrades.length;
@@ -113,7 +118,7 @@ function validImpact(data: unknown, subject: string, previous: number, current: 
     || !Array.isArray(data.portfolios) || !data.portfolios.every(validModel)) return false;
   if (data.status === "known") return validLinks(data);
   return data.status === "unknown" && oneOf(unknownReasons, data.reason)
-    && [data.association_snapshot, data.affected_contracts, data.unaffected_contracts, data.ended_contracts,
+    && [data.association_snapshot, data.affected_contracts, data.unaffected_contracts, data.other_contracts, data.ended_contracts,
       data.upgrade_requests].every(value => value === null);
 }
 
@@ -126,7 +131,12 @@ interface PanelProps {
   view: MatchingView;
   historical: boolean;
   onDenied: (reference: string) => void;
+  draft: HandlingDraft;
+  onDraft: (draft: HandlingDraft) => void;
+  onPropose?: (judgement: Judgement) => void;
 }
+
+export interface HandlingDraft { contract_id: string; handling: string; reason: string }
 
 // Contract links describe today only. A historical evaluation never reads them.
 export function ContractImpactPanel({ view, historical, ...request }: PanelProps) {
@@ -141,7 +151,7 @@ export function ContractImpactPanel({ view, historical, ...request }: PanelProps
   </section>;
 }
 
-function CurrentImpact({ fetcher, identity, scope, endpoint, subject, view, previous, current, onDenied }:
+function CurrentImpact({ fetcher, identity, scope, endpoint, subject, view, previous, current, onDenied, draft, onDraft, onPropose }:
   Omit<PanelProps, "historical"> & { previous: number; current: number }) {
   const [result, setResult] = useState<Result>({ kind: "idle" });
   const [reads, setReads] = useState(0);
@@ -216,6 +226,8 @@ function CurrentImpact({ fetcher, identity, scope, endpoint, subject, view, prev
     case "failed": return <StatePanel kind="failed" title="契約影響未知" reference={result.reference} retry={read} />;
     case "ready": return <>
       <ImpactDetails data={result.data} view={view} />
+      {result.data.status === "known" && result.data.is_latest && !result.data.stale && onPropose
+        && <HandlingForm data={result.data} draft={draft} onDraft={onDraft} onPropose={onPropose} />}
       <button type="button" className="worklist-reload" onClick={read}>重新查詢受影響契約</button>
     </>;
   }
@@ -245,16 +257,23 @@ function ImpactDetails({ data, view }: { data: Impact; view: MatchingView }) {
         ? `${source.source_version} · ${timestamp(source.valid_until)}` : "尚未取得"}</dd></div>
     </dl>
     {known && <>
+      {known.affected_contracts.count > 0 && <p role="status"><strong>既有服務待決</strong> · 受影響契約 {
+        known.affected_contracts.count} 件，請逐件提出處理建議。其餘服務照常，重評不會終止契約或下單賣出。</p>}
       <Links title="受影響契約" rows={known.affected_contracts.items} model={model}
         describe={row => inForce[row.status]} />
       <Links title="不受影響服務" rows={known.unaffected_contracts.items} model={model}
         describe={row => inForce[row.status]} />
+      {known.other_contracts.count > 0 && <>
+        <p>未使用模型的契約 {known.other_contracts.count} 件，依原契約條件另行判斷。</p>
+        <ul>{known.other_contracts.items.map(row => <li key={row.id}>
+          {row.id} · 版本 {row.version} · {inForce[row.status]} · {row.service_codes.join("、")}</li>)}</ul>
+      </>}
       <Links title="升級申辦" rows={known.upgrade_requests.items} model={model}
         describe={row => `原契約 ${row.preceding_contract_id}`} />
       {known.ended_contracts.count > 0 && <>
         <p>已結束契約 {known.ended_contracts.count} 件，重評不會恢復其效力。</p>
         <ul>{known.ended_contracts.items.map(row => <li key={row.id}>
-          {row.id} · 版本 {row.version} · {ended[row.status]} · {row.portfolio_refs.map(model).join("、")}</li>)}</ul>
+          {row.id} · 版本 {row.version} · {ended[row.status]} · {row.portfolio_refs.map(model).join("、") || "未使用模型"}</li>)}</ul>
       </>}
     </>}
     {changed.length === 0 ? <p>兩次評估的模型條件相同。</p> : <table className="data">
@@ -268,6 +287,34 @@ function ImpactDetails({ data, view }: { data: Impact; view: MatchingView }) {
       </tr>)}</tbody>
     </table>}
   </>;
+}
+
+// A proposal only. The contract owner decides, and nothing here changes a contract or an entitlement.
+function HandlingForm({ data, draft, onDraft, onPropose }: {
+  data: Known; draft: HandlingDraft; onDraft: (draft: HandlingDraft) => void; onPropose: (judgement: Judgement) => void;
+}) {
+  const contracts = [...data.affected_contracts.items, ...data.unaffected_contracts.items, ...data.other_contracts.items];
+  if (contracts.length === 0) return null;
+  const contract = contracts.find(row => row.id === draft.contract_id);
+  const ready = contract && Object.hasOwn(handlingLabels, draft.handling) && draft.reason.trim();
+  return <form aria-label="既有服務處理建議" onSubmit={event => {
+    event.preventDefault();
+    if (ready) onPropose({ action: "propose_service_handling", reason: draft.reason.trim(), contract_id: contract.id,
+      handling: draft.handling as Handling });
+  }}>
+    <label>契約<select required value={contract?.id ?? ""} onChange={event => onDraft({ ...draft, contract_id: event.target.value })}>
+      <option value="">請選擇</option>
+      {contracts.map(row => <option key={row.id} value={row.id}>{row.id}（{inForce[row.status]}）</option>)}
+    </select></label>
+    <label>建議處理<select required value={draft.handling} onChange={event => onDraft({ ...draft, handling: event.target.value })}>
+      <option value="">請選擇</option>
+      {Object.entries(handlingLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+    </select></label>
+    <label>建議理由<textarea required maxLength={1000} value={draft.reason}
+      onChange={event => onDraft({ ...draft, reason: event.target.value })} /></label>
+    <p>送出後，契約作業員的「我的工作」會列出此建議與理由，由對方依契約核定。建議本身不會變更契約。</p>
+    <button type="submit" disabled={!ready}>提出處理建議</button>
+  </form>;
 }
 
 function conclusionText({ conclusion, reason }: Conclusion) {

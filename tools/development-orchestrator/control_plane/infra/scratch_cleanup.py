@@ -30,10 +30,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
@@ -70,7 +71,21 @@ DEFAULTS: dict[str, Any] = {
     "pytest_keep_runs": 3,
     "max_runtime_seconds": 1800.0,
     "log_retention_days": 14.0,
+    "archive_min_free_bytes": 64 * 1024 * 1024,
 }
+
+CLOSED_TASK_STATUSES: frozenset[str] = frozenset({"done"})
+CLOSED_HANDOFF_STATUSES: frozenset[str] = frozenset({"done"})
+CLOSED_BLOCKER_STATUSES: frozenset[str] = frozenset({"resolved", "done"})
+ARCHIVE_DIR_NAME = "unsaved-git-archives"
+_GIT_ENV_STRIP: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+)
 
 LAUNCHER = Path(__file__).resolve().parents[2] / "bin" / "scratch-cleanup.py"
 
@@ -174,6 +189,7 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
                     f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
                 ),
                 "removed": report.get("removed"),
+                "archived": report.get("archived", 0),
                 "bytes": report.get("bytes"),
                 "kept": report.get("kept"),
                 "errors": report.get("errors"),
@@ -230,6 +246,344 @@ def _start_sweep(config: dict[str, Any], settings: dict[str, Any]) -> None:
 # --- sweep (child process) -------------------------------------------------
 
 
+def partition_status_documents(status_text: str) -> tuple[list[str], list[str]]:
+    """Split board status JSON into (open_documents, other_documents).
+
+    References from open tasks, open handoffs (not done and not tied to a done
+    task) and open blockers never expire; references from closed items and
+    other top-level metadata keep the normal protected_idle_hours window.
+    """
+    data = json.loads(status_text)
+    if not isinstance(data, dict):
+        raise ValueError("status file root must be a JSON object")
+    open_docs: list[str] = []
+    other_docs: list[str] = []
+    done_task_ids: set[str] = set()
+
+    tasks = data.get("tasks")
+    if isinstance(tasks, list):
+        for task in tasks:
+            serialized = json.dumps(task, ensure_ascii=False)
+            if (
+                isinstance(task, dict)
+                and str(task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES
+            ):
+                other_docs.append(serialized)
+                task_id = task.get("id")
+                if task_id is not None:
+                    done_task_ids.add(str(task_id))
+            else:
+                open_docs.append(serialized)
+    elif tasks is not None:
+        open_docs.append(json.dumps(tasks, ensure_ascii=False))
+
+    handoffs = data.get("handoffs")
+    if isinstance(handoffs, list):
+        for handoff in handoffs:
+            serialized = json.dumps(handoff, ensure_ascii=False)
+            if isinstance(handoff, dict):
+                status = str(handoff.get("status") or "").strip().lower()
+                task_id = handoff.get("task_id")
+                if status in CLOSED_HANDOFF_STATUSES or (
+                    task_id is not None and str(task_id) in done_task_ids
+                ):
+                    other_docs.append(serialized)
+                else:
+                    open_docs.append(serialized)
+            else:
+                open_docs.append(serialized)
+    elif handoffs is not None:
+        open_docs.append(json.dumps(handoffs, ensure_ascii=False))
+
+    blockers = data.get("blockers")
+    if isinstance(blockers, list):
+        for blocker in blockers:
+            serialized = json.dumps(blocker, ensure_ascii=False)
+            if (
+                isinstance(blocker, dict)
+                and str(blocker.get("status") or "").strip().lower() in CLOSED_BLOCKER_STATUSES
+            ):
+                other_docs.append(serialized)
+            else:
+                open_docs.append(serialized)
+    elif blockers is not None:
+        open_docs.append(json.dumps(blockers, ensure_ascii=False))
+
+    rest = {k: v for k, v in data.items() if k not in {"tasks", "handoffs", "blockers"}}
+    if rest:
+        other_docs.append(json.dumps(rest, ensure_ascii=False))
+    return open_docs, other_docs
+
+
+def _clean_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+
+
+def _run_git(checkout: Path, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", str(checkout), *args],
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+        env=_clean_git_env(),
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _hash_path_tree(root: Path, rel_posix: str) -> list[Any]:
+    target = root / rel_posix
+    if not os.path.lexists(target):
+        return [["missing", rel_posix]]
+    info = target.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        return [["symlink", rel_posix, os.readlink(target)]]
+    if stat.S_ISREG(info.st_mode):
+        return [["file", rel_posix, _sha256_file(target), info.st_mode & 0o777]]
+    if not stat.S_ISDIR(info.st_mode):
+        return [["other", rel_posix, stat.S_IFMT(info.st_mode)]]
+    records: list[Any] = [["dir", rel_posix]]
+    with os.scandir(target) as it:
+        children = sorted(it, key=lambda entry: entry.name)
+    for child in children:
+        child_rel = f"{rel_posix.rstrip('/')}/{child.name}" if rel_posix else child.name
+        records.extend(_hash_path_tree(root, child_rel))
+    return records
+
+
+def _untracked_manifest(checkout: Path) -> list[Any]:
+    res = _run_git(checkout, "ls-files", "--others", "--exclude-standard", "-z")
+    if res.returncode != 0:
+        raise RuntimeError(f"git ls-files failed: {res.stderr.decode('utf-8', 'replace').strip()[:160]}")
+    raw_items = [os.fsdecode(part) for part in res.stdout.split(b"\x00") if part]
+    manifest: list[Any] = []
+    for rel in sorted(raw_items):
+        manifest.extend(_hash_path_tree(checkout, rel))
+    return manifest
+
+
+def _git_snapshot(checkout: Path, *, expected_root: Path | None = None) -> dict[str, Any]:
+    git_dir_res = _run_git(checkout, "rev-parse", "--absolute-git-dir")
+    if git_dir_res.returncode != 0:
+        raise RuntimeError(
+            f"cannot resolve git dir: {git_dir_res.stderr.decode('utf-8', 'replace').strip()[:160]}"
+        )
+    git_dir = Path(os.fsdecode(git_dir_res.stdout.rstrip(b"\n"))).resolve(strict=False)
+    if expected_root is not None:
+        resolved_root = expected_root.resolve(strict=False)
+        if git_dir != resolved_root and resolved_root not in git_dir.parents:
+            raise RuntimeError(f"restored git dir escapes verification root: {git_dir}")
+    if (git_dir / "objects" / "info" / "alternates").exists():
+        raise RuntimeError("repository uses git alternates")
+
+    head_res = _run_git(checkout, "rev-parse", "--verify", "--quiet", "HEAD")
+    head = head_res.stdout.decode("utf-8", "replace").strip() if head_res.returncode == 0 else None
+    sym_res = _run_git(checkout, "symbolic-ref", "--quiet", "HEAD")
+    symbolic_head = sym_res.stdout.decode("utf-8", "replace").strip() if sym_res.returncode == 0 else None
+    if head is None and symbolic_head is None:
+        raise RuntimeError("unreadable or corrupt HEAD")
+
+    refs_res = _run_git(checkout, "for-each-ref", "--format=%(refname) %(objectname)")
+    if refs_res.returncode != 0:
+        raise RuntimeError(
+            f"git for-each-ref failed: {refs_res.stderr.decode('utf-8', 'replace').strip()[:160]}"
+        )
+    refs = sorted(line for line in refs_res.stdout.decode("utf-8", "replace").splitlines() if line)
+
+    local_args = ("rev-list", "HEAD", "--branches", "--not", "--remotes") if head else (
+        "rev-list", "--branches", "--not", "--remotes"
+    )
+    local_res = _run_git(checkout, *local_args)
+    if local_res.returncode != 0:
+        raise RuntimeError(
+            f"git rev-list failed: {local_res.stderr.decode('utf-8', 'replace').strip()[:160]}"
+        )
+    local_commits = [line.strip() for line in local_res.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+
+    stash_res = _run_git(checkout, "stash", "list", "--format=%gd:%H:%P")
+    if stash_res.returncode != 0:
+        raise RuntimeError(
+            f"git stash list failed: {stash_res.stderr.decode('utf-8', 'replace').strip()[:160]}"
+        )
+    stashes = [line.strip() for line in stash_res.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+
+    commits_to_verify: list[str] = []
+    if head is not None:
+        commits_to_verify.append(head)
+    commits_to_verify.extend(local_commits)
+    for line in stashes:
+        parts = line.split(":", 2)
+        if len(parts) != 3 or not parts[1]:
+            raise RuntimeError(f"malformed stash entry: {line[:120]}")
+        stash_ref, stash_sha, parents = parts
+        commits_to_verify.append(stash_sha)
+        tree_res = _run_git(checkout, "rev-parse", "--verify", f"{stash_ref}^{{tree}}")
+        if tree_res.returncode != 0:
+            raise RuntimeError(f"missing stash tree for {stash_ref}")
+        parent_shas = [p for p in parents.split() if p]
+        if len(parent_shas) >= 3:
+            untracked_tree_res = _run_git(checkout, "rev-parse", "--verify", f"{parent_shas[2]}^{{tree}}")
+            if untracked_tree_res.returncode != 0:
+                raise RuntimeError(f"missing untracked stash tree for {stash_ref}")
+
+    for sha in dict.fromkeys(commits_to_verify):
+        cat_res = _run_git(checkout, "cat-file", "-t", sha)
+        if cat_res.returncode != 0 or cat_res.stdout.decode("utf-8", "replace").strip() != "commit":
+            raise RuntimeError(f"missing or invalid commit object {sha}")
+
+    staged_res = _run_git(checkout, "diff", "--cached", "--no-ext-diff", "--binary", "--full-index")
+    if staged_res.returncode != 0:
+        raise RuntimeError(
+            f"git diff --cached failed: {staged_res.stderr.decode('utf-8', 'replace').strip()[:160]}"
+        )
+    unstaged_res = _run_git(checkout, "diff", "--no-ext-diff", "--binary", "--full-index")
+    if unstaged_res.returncode != 0:
+        raise RuntimeError(
+            f"git diff failed: {unstaged_res.stderr.decode('utf-8', 'replace').strip()[:160]}"
+        )
+    status_res = _run_git(checkout, "status", "--porcelain=v1", "-z", "-uall")
+    if status_res.returncode != 0:
+        raise RuntimeError(
+            f"git status failed: {status_res.stderr.decode('utf-8', 'replace').strip()[:160]}"
+        )
+
+    return {
+        "head": head,
+        "symbolic_head": symbolic_head,
+        "refs": refs,
+        "local_commits": local_commits,
+        "stashes": stashes,
+        "staged_diff_sha256": hashlib.sha256(staged_res.stdout).hexdigest(),
+        "unstaged_diff_sha256": hashlib.sha256(unstaged_res.stdout).hexdigest(),
+        "status_sha256": hashlib.sha256(status_res.stdout).hexdigest(),
+        "untracked_manifest": _untracked_manifest(checkout),
+    }
+
+
+def _estimate_tree_bytes(roots: Iterable[Path]) -> int:
+    total = 0
+    for root in roots:
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            with os.scandir(current) as it:
+                for child in it:
+                    cinfo = child.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(cinfo.st_mode):
+                        continue
+                    if stat.S_ISREG(cinfo.st_mode):
+                        total += cinfo.st_size
+                    elif stat.S_ISDIR(cinfo.st_mode):
+                        stack.append(Path(child.path))
+    return total
+
+
+def _write_repo_tarball(checkout: Path, archive_path: Path) -> str:
+    base_dev = checkout.lstat().st_dev
+    entries: list[tuple[Path, str]] = []
+    stack = [checkout]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as it:
+            children = sorted(it, key=lambda item: item.name)
+        for child in children:
+            cpath = Path(child.path)
+            cinfo = child.stat(follow_symlinks=False)
+            if cinfo.st_dev != base_dev:
+                raise RuntimeError(f"entry crosses mount boundary: {cpath}")
+            if not (stat.S_ISDIR(cinfo.st_mode) or stat.S_ISREG(cinfo.st_mode) or stat.S_ISLNK(cinfo.st_mode)):
+                raise RuntimeError(f"unsupported special file: {cpath}")
+            rel = PurePosixPath(*cpath.relative_to(checkout).parts).as_posix()
+            entries.append((cpath, rel))
+            if stat.S_ISDIR(cinfo.st_mode):
+                stack.append(cpath)
+    entries.sort(key=lambda item: item[1])
+    with tarfile.open(archive_path, mode="w:gz") as tar:
+        for entry_path, rel_posix in entries:
+            tar.add(entry_path, arcname=rel_posix, recursive=False)
+    return _sha256_file(archive_path)
+
+
+def _safe_rel_posix(raw: str) -> PurePosixPath:
+    if raw == ".":
+        return PurePosixPath(".")
+    parsed = PurePosixPath(raw)
+    if not raw or parsed.is_absolute() or ".." in parsed.parts:
+        raise RuntimeError(f"unsafe relative path in archive manifest: {raw!r}")
+    return parsed
+
+
+def _validate_tar_members(members: list[tarfile.TarInfo]) -> None:
+    symlink_paths: set[PurePosixPath] = set()
+    for member in members:
+        raw_name = member.name
+        if raw_name in ("", "."):
+            raise RuntimeError(f"unsafe archive member name: {raw_name!r}")
+        parsed = PurePosixPath(raw_name)
+        if parsed.is_absolute() or ".." in parsed.parts:
+            raise RuntimeError(f"unsafe archive member path: {raw_name!r}")
+        if not (member.isdir() or member.isreg() or member.issym() or member.islnk()):
+            raise RuntimeError(f"unsupported archive member type: {raw_name!r}")
+        if member.islnk():
+            link_parsed = PurePosixPath(member.linkname)
+            if not member.linkname or link_parsed.is_absolute() or ".." in link_parsed.parts:
+                raise RuntimeError(f"unsafe hardlink target in archive: {member.linkname!r}")
+        if member.issym():
+            symlink_paths.add(parsed)
+    for member in members:
+        parsed = PurePosixPath(member.name)
+        for parent in parsed.parents:
+            if parent in symlink_paths:
+                raise RuntimeError(f"archive member traverses symlink parent: {member.name!r}")
+
+
+def restore_git_archive(archive_dir: Path, destination: Path) -> list[Path]:
+    """Restore an archive produced by Sweep into `destination` and return unsaved repo paths."""
+    manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("archives"), list):
+        raise RuntimeError("invalid archive manifest")
+    destination.mkdir(parents=True, exist_ok=True)
+    for item in manifest["archives"]:
+        if not isinstance(item, dict):
+            raise RuntimeError("invalid archive entry in manifest")
+        rel_path = _safe_rel_posix(str(item["relative_path"]))
+        archive_file = str(item["archive_file"])
+        if PurePosixPath(archive_file).name != archive_file or not archive_file:
+            raise RuntimeError(f"unsafe archive filename: {archive_file!r}")
+        tarball = archive_dir / archive_file
+        if not tarball.is_file():
+            raise RuntimeError(f"missing archive tarball: {archive_file}")
+        expected_sha = str(item["archive_sha256"])
+        actual_sha = _sha256_file(tarball)
+        if actual_sha != expected_sha:
+            raise RuntimeError(f"archive sha256 mismatch for {archive_file}")
+        target_dir = destination if rel_path == PurePosixPath(".") else destination / Path(*rel_path.parts)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tarball, mode="r:gz") as tar:
+            members = tar.getmembers()
+            _validate_tar_members(members)
+            tar.extractall(path=target_dir, members=members, filter=tarfile.fully_trusted_filter)
+    restored: list[Path] = []
+    for repo_meta in manifest.get("unsaved_repos") or []:
+        rel = _safe_rel_posix(str(repo_meta["relative_path"]))
+        restored.append(destination if rel == PurePosixPath(".") else destination / Path(*rel.parts))
+    return restored
+
+
 def _unsafe_root(root: Path, protected: Iterable[Path]) -> str | None:
     """The sweep deletes top-level entries, so the root must be a temp directory."""
     if not root.is_absolute() or root == Path(root.anchor) or not root.is_dir():
@@ -249,9 +603,11 @@ class Sweep:
         repo_root: Path,
         state: dict[str, Any],
         documents: Iterable[str] = (),
+        open_documents: Iterable[str] = (),
         apply: bool = False,
         proc: Path = Path("/proc"),
         log_dir: Path | None = None,
+        report_dir: Path | None = None,
     ) -> None:
         self.settings = settings
         self.root = Path(settings["root"]).resolve()
@@ -259,16 +615,30 @@ class Sweep:
         self.apply = apply
         self.proc = proc
         self.log_dir = log_dir
+        self.report_dir = report_dir if report_dir is not None else log_dir
         self._logged_count = 0
+        self._logged_failure_count = 0
         self._mounts: tuple[Path, ...] | None = None
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
+        self._raw_name = re.compile(
+            re.escape(str(self.root)) + r"/([^/\s\"'`:,;\\\x00]+)"
+        )
         self._name = re.compile(
             re.escape(str(self.root))
             + r"/([^/\s\"'`:,;(\[\{<)\]}>\\\x00\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+)"
         )
         self._run_name = re.compile(re.escape(str(self.root)) + r"/(pytest-of-[^/\s]+/pytest-\d+)")
-        self.mentioned = {name for text in documents for name in self._extract_names(text)}
+        self.open_mentioned = {
+            name
+            for text in open_documents
+            for name in (*self._extract_names(text), *self._run_name.findall(text))
+        }
+        self.mentioned = {
+            name
+            for text in documents
+            for name in (*self._extract_names(text), *self._run_name.findall(text))
+        }
         self.active_runs = {
             run_scratch_dir(self.root, run_id).name
             for run_id, worker in (state.get("workers") or {}).items()
@@ -279,17 +649,20 @@ class Sweep:
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
+        self.archive_failures: list[dict[str, Any]] = []
         self.removed = 0
+        self.archived = 0
         self.bytes = 0
         self.truncated = False
 
     def _extract_names(self, text: str) -> set[str]:
         found: set[str] = set()
-        for token in self._name.findall(text):
-            found.add(token)
-            trimmed = token.rstrip(".")
-            if trimmed:
-                found.add(trimmed)
+        for pattern in (self._raw_name, self._name):
+            for token in pattern.findall(text):
+                found.add(token)
+                trimmed = token.rstrip(".")
+                if trimmed:
+                    found.add(trimmed)
         return found
 
     @staticmethod
@@ -456,10 +829,148 @@ class Sweep:
                 return True
         return False
 
+    def _archive_unsaved_git(
+        self,
+        path: Path,
+        name: str,
+        unsaved_repos: list[Path],
+    ) -> tuple[Path | None, str | None]:
+        """Archive unsaved git repos under report_dir and verify full restoration."""
+        if self.report_dir is None:
+            return None, "archive failed: report_dir is not configured"
+        archive_root = self.report_dir / ARCHIVE_DIR_NAME
+        try:
+            archive_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return None, f"archive failed: cannot create archive dir: {exc}"
+
+        sorted_repos = sorted(
+            dict.fromkeys(unsaved_repos),
+            key=lambda repo: (len(repo.parts), str(repo)),
+        )
+        archive_roots: list[Path] = []
+        for repo in sorted_repos:
+            if any(existing == repo or existing in repo.parents for existing in archive_roots):
+                continue
+            archive_roots.append(repo)
+
+        try:
+            estimated_bytes = _estimate_tree_bytes(archive_roots)
+            free_bytes = shutil.disk_usage(archive_root).free
+        except OSError as exc:
+            return None, f"archive failed: cannot inspect disk space: {exc}"
+        required_bytes = estimated_bytes * 2 + int(self.settings["archive_min_free_bytes"])
+        if free_bytes < required_bytes:
+            return (
+                None,
+                f"insufficient disk space for archive (free={free_bytes}, required={required_bytes})",
+            )
+
+        staging: Path | None = None
+        verify_dir: Path | None = None
+        try:
+            source_snapshots: dict[str, dict[str, Any]] = {}
+            for repo in sorted_repos:
+                rel_posix = "." if repo == path else PurePosixPath(*repo.relative_to(path).parts).as_posix()
+                source_snapshots[rel_posix] = _git_snapshot(repo)
+
+            staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=archive_root))
+            archives_meta: list[dict[str, Any]] = []
+            for idx, repo in enumerate(archive_roots):
+                rel_posix = "." if repo == path else PurePosixPath(*repo.relative_to(path).parts).as_posix()
+                archive_file = f"repo-{idx}.tar.gz"
+                archive_sha = _write_repo_tarball(repo, staging / archive_file)
+                archives_meta.append(
+                    {
+                        "index": idx,
+                        "relative_path": rel_posix,
+                        "archive_file": archive_file,
+                        "archive_sha256": archive_sha,
+                    }
+                )
+
+            unsaved_meta = [
+                {
+                    "relative_path": rel_posix,
+                    "head": snap["head"],
+                    "symbolic_head": snap["symbolic_head"],
+                    "local_commits": snap["local_commits"],
+                    "stashes": snap["stashes"],
+                    "status_sha256": snap["status_sha256"],
+                    "staged_diff_sha256": snap["staged_diff_sha256"],
+                    "unstaged_diff_sha256": snap["unstaged_diff_sha256"],
+                    "untracked_count": len(snap["untracked_manifest"]),
+                }
+                for rel_posix, snap in source_snapshots.items()
+            ]
+            manifest = {
+                "source_name": name,
+                "source_path": str(path),
+                "archived_at": utc_now(),
+                "archives": archives_meta,
+                "unsaved_repos": unsaved_meta,
+            }
+            (staging / "manifest.json").write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            verify_dir = Path(tempfile.mkdtemp(prefix=".verify-", dir=archive_root))
+            restore_git_archive(staging, verify_dir)
+            for rel_posix, expected_snap in source_snapshots.items():
+                restored_repo = (
+                    verify_dir
+                    if rel_posix == "."
+                    else verify_dir / Path(*PurePosixPath(rel_posix).parts)
+                )
+                actual_snap = _git_snapshot(restored_repo, expected_root=verify_dir)
+                diff_keys = sorted(
+                    key
+                    for key in expected_snap
+                    if actual_snap.get(key) != expected_snap.get(key)
+                )
+                if diff_keys:
+                    raise RuntimeError(
+                        f"verification mismatch for {rel_posix}: {', '.join(diff_keys)}"
+                    )
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-") or "entry"
+            digest = hashlib.sha256(f"{name}:{time.time_ns()}".encode("utf-8")).hexdigest()[:12]
+            final_dir = archive_root / f"{stamp}-{safe_name}-{digest}"
+            os.replace(staging, final_dir)
+            staging = None
+            return final_dir, None
+        except Exception as exc:
+            if staging is not None and os.path.lexists(staging):
+                self._remove(staging)
+            return None, f"archive failed: {type(exc).__name__}: {exc}"
+        finally:
+            if verify_dir is not None and os.path.lexists(verify_dir):
+                self._remove(verify_dir)
+
     # -- decisions
 
     def keep(self, reason: str) -> None:
         self.kept[reason] = self.kept.get(reason, 0) + 1
+
+    def _record_archive_failure(self, name: str, reason: str) -> None:
+        self.errors.append(f"{name}: {reason}")
+        failure_entry: dict[str, Any] = {
+            "event": "archive_failed",
+            "name": name,
+            "kept": "archive_failed",
+            "reason": reason,
+        }
+        self.archive_failures.append(failure_entry)
+        log_target = self.log_dir if self.log_dir is not None else self.report_dir
+        if log_target is not None:
+            try:
+                log_target.mkdir(parents=True, exist_ok=True)
+                _append_sweep_entries(log_target, [failure_entry], applied=self.apply)
+                self._logged_failure_count = len(self.archive_failures)
+            except OSError:
+                pass
 
     def consider(self, path: Path, name: str, idle_hours: float) -> None:
         """Remove `path` when nothing needs it. `name` is relative to the root."""
@@ -474,15 +985,47 @@ class Sweep:
             return self.keep("mount")
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
-        if newest > now - float(self.settings["protected_idle_hours"]) * 3600.0:
-            if name in self.mentioned:
-                return self.keep("mentioned")
-            if any(self.unsaved_git(repo.parent) for repo in repos):
-                return self.keep("unsaved_git")
+        if name in self.open_mentioned:
+            return self.keep("open_task")
+        protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
+        if protected and name in self.mentioned:
+            return self.keep("mentioned")
+        unsaved_repos = [repo.parent for repo in repos if self.unsaved_git(repo.parent)]
+        if protected and unsaved_repos:
+            return self.keep("unsaved_git")
         if name in self.busy(refresh=True):
             return self.keep("in_use")
         if self._holds_mount(path):
             return self.keep("mount")
+        archived_to: Path | None = None
+        if unsaved_repos and self.apply:
+            archived_to, error = self._archive_unsaved_git(path, name, unsaved_repos)
+            if error is not None or archived_to is None:
+                self._record_archive_failure(name, error or "archive failed")
+                return self.keep("archive_failed")
+            try:
+                if name in self.busy(refresh=True):
+                    self._remove(archived_to)
+                    return self.keep("in_use")
+                if self._holds_mount(path):
+                    self._remove(archived_to)
+                    return self.keep("mount")
+                # Re-inspect as the last step before removal so any write or mount
+                # that occurred during archiving invalidates the archive snapshot.
+                # Comparing against both `newest` and `cutoff` catches late writes
+                # under both real wall clocks and simulated-clock tests.
+                recheck_newest, _, _, recheck_mounted = self.inspect(path, newest)
+                if recheck_mounted:
+                    self._remove(archived_to)
+                    return self.keep("mount")
+                if recheck_newest > newest or recheck_newest > cutoff:
+                    self._remove(archived_to)
+                    return self.keep("recent")
+            except BaseException:
+                if os.path.lexists(archived_to):
+                    self._remove(archived_to)
+                raise
+            self.archived += 1
         if self.apply:
             self._remove(path)
             if os.path.lexists(path):
@@ -490,7 +1033,16 @@ class Sweep:
                 return self.keep("failed")
         self.removed += 1
         self.bytes += size
-        self.entries.append({"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)})
+        entry: dict[str, Any] = {
+            "name": name,
+            "bytes": size,
+            "idle_hours": round((now - newest) / 3600, 1),
+        }
+        if archived_to is not None:
+            entry["archived_to"] = str(archived_to)
+        elif unsaved_repos and not self.apply:
+            entry["requires_git_archive"] = True
+        self.entries.append(entry)
         if self.log_dir is not None:
             _append_sweep_entries(self.log_dir, [self.entries[-1]], applied=self.apply)
             self._logged_count = len(self.entries)
@@ -592,6 +1144,7 @@ class Sweep:
             "finished_at": utc_now(),
             "applied": self.apply,
             "removed": self.removed,
+            "archived": self.archived,
             "bytes": self.bytes,
             "kept": self.kept,
             "truncated": self.truncated,
@@ -604,15 +1157,19 @@ def _append_sweep_entries(report_dir: Path, entries: Iterable[dict[str, Any]], *
     log = report_dir / f"{datetime.now(timezone.utc):%Y%m%d}.jsonl"
     with log.open("a", encoding="utf-8") as handle:
         for entry in entries:
-            handle.write(json.dumps({"ts": utc_now(), "applied": applied, **entry}) + "\n")
+            handle.write(json.dumps({"ts": utc_now(), "applied": applied, **entry}, ensure_ascii=False) + "\n")
 
 
 def write_sweep_log(report_dir: Path, sweep: Sweep, retention_days: float) -> None:
-    """One JSON line per removed entry, so a missing file can be explained later."""
+    """One JSON line per removed entry and archive failure for later audit."""
     pending = sweep.entries[sweep._logged_count:]
     if pending:
         _append_sweep_entries(report_dir, pending, applied=sweep.apply)
         sweep._logged_count = len(sweep.entries)
+    pending_failures = sweep.archive_failures[sweep._logged_failure_count:]
+    if pending_failures:
+        _append_sweep_entries(report_dir, pending_failures, applied=sweep.apply)
+        sweep._logged_failure_count = len(sweep.archive_failures)
     cutoff = time.time() - retention_days * 86400.0
     for old in report_dir.glob("[0-9]*.jsonl"):
         if old.stat().st_mtime < cutoff:
