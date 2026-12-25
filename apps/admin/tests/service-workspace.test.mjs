@@ -236,6 +236,24 @@ test("S14.2 saving progress sends only what changed and never a closing", async 
   assert.deepEqual(ui.posts[0].body, { note: "已核對原帳單與付款編號", next_step: "等待財會回覆", category: "complaint" });
 });
 
+test("S14.2 a case opened without its contract can be given the original contract and payment", async t => {
+  const bare = serviceCase({ linked_contract_id: null }, { contract: null });
+  const ui = caseScreen(bare, { get: {
+    [`/service-cases/${CASE}`]: () => Response.json(bare, { headers: { ETag: '"3"', "X-Service-Closure-Block": "refund_ownership_mismatch" } }) } });
+  const host = await mount(t, ui.element);
+  assert.match(host.textContent, /請先在「儲存處理」補連原契約與原付款/);
+  const form = host.querySelector('[data-draft="save_case_progress"]');
+  await put(form, "contract", CONTRACT);
+  await put(form, "payment", id(12));
+  await put(form, "note", "已核對客戶的契約與原付款");
+  await put(form, "next", "說明退款結果");
+  await click(form, "儲存處理");
+  assert.deepEqual(ui.posts[0].body, {
+    note: "已核對客戶的契約與原付款", next_step: "說明退款結果", contract_id: CONTRACT, payment_id: id(12) });
+  const linked = await mount(t, caseScreen(serviceCase()).element);
+  assert.equal(linked.querySelector('[data-draft="save_case_progress"] [name="contract"]'), null);
+});
+
 test("S14.2 withdrawn research is named and never cited, and new advice goes to research", async t => {
   const item = serviceCase({
     category: "research_question", work_queue: "advisory", linked_publication_id: PUBLICATION,

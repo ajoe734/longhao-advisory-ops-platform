@@ -188,6 +188,7 @@ function ProgressForm({ item, context, run, saved }: {
       ...(value("due") ? { next_step_due_at: new Date(value("due")).toISOString() } : {}),
       ...(category !== item.category ? { category } : {}),
       ...(value("priority") !== item.priority ? { priority: value("priority") } : {}),
+      ...(value("contract") ? { contract_id: value("contract") } : {}),
       ...(value("payment") ? { payment_id: value("payment") } : {}),
     });
   }}>
@@ -197,6 +198,7 @@ function ProgressForm({ item, context, run, saved }: {
       {Object.entries(CATEGORY).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
     <label>優先層級<select name="priority" data-initial={item.priority} defaultValue={item.priority}>
       <option value="normal">一般</option><option value="high">高</option><option value="urgent">緊急</option></select></label>
+    {!context.contract && item.customer_id && <label>補連原契約 ID（選填）<input name="contract" /></label>}
     {!context.payment && item.customer_id && <label>補連原付款 ID（選填）<input name="payment" /></label>}
     <label>已查明的事實<textarea name="note" maxLength={4000} required /></label>
     <label>約定下一步<input name="next" maxLength={400} required /></label>

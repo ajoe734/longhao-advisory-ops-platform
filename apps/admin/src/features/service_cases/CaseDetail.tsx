@@ -61,7 +61,9 @@ export async function getCaseWithClosure(fetcher: typeof fetch, id: string) {
 function closureMessage(item: ServiceCase, closure: Closure) {
   if (item.state === "resolved" || item.state === "closed") return "本案已結案。";
   switch (closure.block) {
-    case "refund_ownership_mismatch": return "退款歸屬待查，請財會核對原案、客戶、契約與原款。";
+    case "refund_ownership_mismatch": return item.linked_contract_id
+      ? "退款歸屬待查，請財會核對原案、客戶、契約與原款。"
+      : "退款歸屬待查，本案尚未連結原契約。請先在「儲存處理」補連原契約與原付款。";
     case "refund_outcome_pending": return item.linked_refund_id
       ? "仍待退款結果，請財會查明已連結的原退款。"
       : "仍待退款結果，請財會核對並連結原退款。";
@@ -162,7 +164,7 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
             payment_outcome_pending: "請財會查明原付款結果後重讀原案。",
             research_pending: "正式研究尚未發布，請先完成研究確認。",
             returned_work_pending: "請先補正覆核者指出的缺漏並儲存處理。",
-            refund_ownership_mismatch: "請財會核對退款歸屬後重讀原案。",
+            refund_ownership_mismatch: "請先補連原契約與原付款；仍不符時請財會核對退款歸屬。",
           };
           setError(guidance[failure.problem.code] ?? failure.problem.detail);
         }

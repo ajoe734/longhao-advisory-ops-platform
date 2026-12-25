@@ -26,6 +26,8 @@ const REFUSED: Record<string, string> = {
   activity_cancelled: "活動已取消。",
   publication_not_usable: "研究已撤回、更正、過期或未發布給名單上的會員。",
   service_contact_consent_required: "缺少這位會員目前有效的聯絡同意。",
+  contract_reference_mismatch: "這份契約不屬於本案客戶，或本案已連結其他契約。",
+  payment_reference_mismatch: "這筆付款不屬於本案客戶，或本案已連結其他付款。",
   evidence_not_found: "找不到這份證據，請核對證據 ID。",
 };
 

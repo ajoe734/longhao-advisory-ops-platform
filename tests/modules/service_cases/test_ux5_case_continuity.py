@@ -191,6 +191,39 @@ def test_confirmed_refund_reaches_the_case_without_manual_wiring(scenario):  # n
     assert submissions() == 1 and not s.world.failures
 
 
+def test_refund_blocks_only_the_case_it_was_requested_for(scenario):  # noqa: F811
+    """The member did not name a contract or payment. Staff can add them, so the case never gets stuck."""
+    s, profile = scenario
+    customer, contract, payment = (profile[key] for key in ("customer_id", "contract_id", "payment_id"))
+    case_id = open_case(s, customer, "billing", persona=MEMBER).body["id"]
+    other_id = open_case(s, customer, "billing", contract_id=contract).body["id"]
+    refund_id, submissions = refund_in_doubt(s, profile, case_id)
+
+    # Same customer and contract, but finance has no refund for this one.
+    assert context(s, other_id)["refund"] is None
+    resolve(s, other_id, delivery_receipt(s, send_reply(s, other_id, "billing_explanation")))
+
+    proof = delivery_receipt(s, send_reply(s, case_id, "billing_explanation"))
+    path = f"/service-cases/{case_id}"
+    assert context(s, case_id)["refund"] == {"id": refund_id, "state": "reconciliation_required"}
+    refused(s, AGENT, "POST", path + "/resolution", closing(proof), detail(s, case_id).etag, 409, "refund_outcome_pending")
+    callback, _receipt = confirmed_callback(s, refund_id, "36000.00")
+    assert send_callback(s, callback)["status"] == "accepted"
+    s.world.tick()
+    refused(s, AGENT, "POST", path + "/resolution", closing(proof), detail(s, case_id).etag, 409, "refund_ownership_mismatch")
+
+    step = {"note": "已核對客戶的契約與原付款", "next_step": "說明退款結果"}
+    denied(s, AGENT, "save_case_progress", 409, "contract_reference_mismatch", case_id=case_id,
+           etag=detail(s, case_id).etag, contract_id=str(uuid4()), payment_id=payment, **step)
+    s.call(AGENT, "POST", path + "/progress", {**step, "contract_id": contract, "payment_id": payment}, etag=detail(s, case_id).etag)
+    assert detail(s, case_id).body["linked_contract_id"] == contract
+    denied(s, AGENT, "save_case_progress", 409, "contract_reference_mismatch", case_id=case_id,
+           etag=detail(s, case_id).etag, contract_id=str(uuid4()), **step)
+    resolve(s, case_id, proof, code="refund_completed")
+    assert detail(s, case_id).body["linked_refund_id"] == refund_id
+    assert stored(s, other_id).linked_refund_id is None and submissions() == 1
+
+
 def test_payment_inquiry_waits_for_the_original_payment_not_for_a_refund(scenario):  # noqa: F811
     s, profile = scenario
     case_id = open_case(s, profile["customer_id"], "billing", contract_id=profile["contract_id"],

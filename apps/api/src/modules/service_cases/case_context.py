@@ -54,7 +54,8 @@ class CaseContinuityCommands:
         self._check_access(context, "save_case_progress", correlation_id,
                            lambda: self._authorize_case_staff_principal(context), aggregate_id=self._safe_uuid(case_id))
         case_id = require_uuid(case_id, "case_id")
-        self._body(body, {"note", "next_step", "next_step_due_at", "category", "priority", "payment_id"}, {"note", "next_step"})
+        self._body(body, {"note", "next_step", "next_step_due_at", "category", "priority", "contract_id", "payment_id"},
+                   {"note", "next_step"})
         note, next_step = require_text(body["note"], "note", 4000), require_text(body["next_step"], "next_step", 400)
         due_at = self._parse_time(body["next_step_due_at"], "next_step_due_at") if body.get("next_step_due_at") else None
         category, priority = body.get("category"), body.get("priority")
@@ -62,6 +63,7 @@ class CaseContinuityCommands:
             raise ValidationError("category is not supported", field_name="category")
         if priority is not None and (not isinstance(priority, str) or priority not in CASE_PRIORITIES):
             raise ValidationError("priority is not supported", field_name="priority")
+        contract_id = require_uuid(body["contract_id"], "contract_id") if body.get("contract_id") else None
         payment_id = require_uuid(body["payment_id"], "payment_id") if body.get("payment_id") else None
 
         def authorize(state: StoreState) -> None:
@@ -72,11 +74,8 @@ class CaseContinuityCommands:
         def mutate(state: StoreState) -> Outcome:
             now = self._clock()
             case = self._open_case_at(state, context, case_id, expected_version)
-            if payment_id and payment_id != case.payment_id:
-                fact = self._owner_fact(lambda: self.sources and self.sources.payment(case.tenant_id, payment_id))
-                if case.payment_id or not case.customer_id or not fact or fact.customer_id != case.customer_id:
-                    raise ConflictError("the original payment does not belong to this case", code="payment_reference_mismatch")
-                case.payment_id = payment_id
+            self._add_original(case, "contract", contract_id)
+            self._add_original(case, "payment", payment_id)
             if category and category != case.category:
                 self._reclassify(state, context, case, category)
             if priority:
@@ -223,6 +222,16 @@ class CaseContinuityCommands:
                                  authorize=authorize, aggregate_id=case_id)
 
     # ---- rules shared with the other commands -------------------------------
+
+    def _add_original(self, case: ServiceCase, kind: str, reference: str | None) -> None:
+        """Add the contract or payment the customer did not name. One already on the case never changes."""
+        recorded = getattr(case, f"{kind}_id")
+        if not reference or reference == recorded:
+            return
+        fact = self._owner_fact(lambda: self.sources and getattr(self.sources, kind)(case.tenant_id, reference))
+        if recorded or not case.customer_id or not fact or fact.customer_id != case.customer_id:
+            raise ConflictError(f"the original {kind} does not belong to this case", code=f"{kind}_reference_mismatch")
+        setattr(case, f"{kind}_id", reference)
 
     def _open_case_at(self, state: StoreState, context: ActorContext, case_id: str, expected_version: int | None) -> ServiceCase:
         case = self._stored_case(state, context.tenant_id, case_id)

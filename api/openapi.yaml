@@ -23471,6 +23471,10 @@ components:
           anyOf:
           - *id027
           - type: 'null'
+        contract_id:
+          anyOf:
+          - *id001
+          - type: 'null'
         payment_id:
           anyOf:
           - *id001

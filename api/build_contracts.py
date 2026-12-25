@@ -472,7 +472,7 @@ add('ServiceCaseContext',{'description':string(maxlen=12000),'original_content_a
     d='只在員工讀取單一案件時提供，會員介面不含此欄位。')
 S['ServiceCase']['properties']['context']=ref('ServiceCaseContext')
 add('CaseProgressRequest',{'note':string(maxlen=4000),'next_step':string(maxlen=400),'next_step_due_at':nullable(T),'category':nullable(CASE_CATEGORY),
-    'priority':nullable(CASE_PRIORITY),'payment_id':nullable(U)},['note','next_step'])
+    'priority':nullable(CASE_PRIORITY),'contract_id':nullable(U),'payment_id':nullable(U)},['note','next_step'])
 add('CaseReturnRequest',{'reason_code':string(maxlen=80),'note':string(maxlen=4000)})
 add('CaseOriginalRequest',{'original_case_id':U,'reason_code':string(maxlen=80)})
 add('CaseResearchRequest',{'question':string(maxlen=2000),'scope':string(maxlen=1000)})
