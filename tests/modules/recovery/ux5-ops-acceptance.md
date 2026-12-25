@@ -2,7 +2,7 @@
 
 接回 [UX5-OPS 工作包](../../../project/ux-v5-workpackets/UX5-OPS.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-21、S21.2 與 S21.3。對照基準是已合併的 UX4-OPS 與 DEV-4 至 DEV-27。
 
-**結論：UC-21-C 至 G 都能從正式產品入口用合成案件走完，但本卡還不能算完成。** 五項缺口仍在，其中三項的根因在本卡 `write_scopes` 之外，需要 Supervisor 安排（見「仍缺」）。1440×900 真實瀏覽器驗收也還沒做。
+**結論：UC-21-C 至 G 都能從正式產品入口用合成案件走完，但本卡還不能算完成。** 五項缺口仍未完成，不在本卡改碼（見「仍缺」）。1440×900 真實瀏覽器驗收也還沒做。
 
 本次之前，資安、個資與供應商三個工作頁雖然存在，但正式入口沒有案件來源，一律回 403。接上來源後，命令也會因事件未登錄而回 500，而且只能輸入 UUID 查單筆。
 
@@ -53,11 +53,27 @@
 
 | 缺口 | 現況與需要的條件 |
 | --- | --- |
-| **G18** 由較早備份還原後，已送出的交付會再送一次 | **需 Supervisor 安排**。修正位置是 `legendflow_delivery/service.py` 的 `process_job`，不在本卡範圍，屬於 UX5-DELIVERY 的模組。未修前，實際還原不能視為安全 |
-| **G17** 財務資料的持久化備份與還原 | **需 Supervisor 安排**。M14 財務仍只有記憶體儲存，與 UX5-LEDGER 相關，演練入口在 `scripts/` |
-| **G3 其餘** 發布與 LegendFlow 同步的結果未知 | **需 Supervisor 安排**。M08 與會員同步沒有保存「未知」結果，也沒有查詢介面 |
-| **G9** 保存期滿後再處理保留資料 | 待 OPS-02 核定保存期限 |
+| **G18** 由較早備份還原後，已送出的交付會再送一次 | **未完成，待 Supervisor 安排**。重現結果是查詢 0 次、送出 2 次，兩次使用同一冪等鍵。未修前，實際還原不能視為安全 |
+| **G17** 財務資料的持久化備份與還原 | **未完成**。M14 持久化由 UX5-LEDGER 的 `778e4c39` 承接，尚未合併進 `dev`。合併後補驗還原與出款不重複 |
+| **G3 其餘** 發布與 LegendFlow 同步的結果未知 | **未完成，待 Supervisor 安排**。恢復清單對兩者都回 422 `RECOVERY_KIND_INVALID` |
+| **G9** 保存期滿後再處理保留資料 | **未完成**，待 OPS-02 核定保存期限 |
 | 演練紀錄持久化 | 需新增編號 migration，內容見[登錄紀錄](../../../database/proposals/ux-v5/ops/governance-registration.md) |
+
+### G18 與 G3 的最小重現
+
+程式是 [probe_ux5_open_gaps.py](probe_ux5_open_gaps.py)，不會被測試套件自動收集。在 `5eac6e57` 的結果是 3 例失敗、1 例通過。失敗的 3 例就是缺口，修好後應轉為通過。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules/recovery/probe_ux5_open_gaps.py
+```
+
+| 缺口 | 需要修改的檔案 |
+| --- | --- |
+| G18 | `apps/api/src/modules/legendflow_delivery/service.py` 的 `process_job`。它只在訊息為 `unknown` 或留有 `provider_pending` 時先查通路，還原後的訊息是 `queued`，因此直接送出。還原後需先標記待核對，再由 worker 查原結果 |
+| G3 發布 | M08 的 outbox 已保存 `publisher_unknown`（`workers/tasks/publication/tasks.py` 的 `_fail`），也能查詢，缺的是讀取介面。需改 `apps/api/src/modules/publication/service.py`，再接到 `recovery/sources.py` 與 `api/build_contracts.py` 的 `RECOVERY_KIND` |
+| G3 同步 | 資料更正請求已保存 `legendflow_correction_unknown`，重試時只查不重送（`workers/tasks/customer_identity_application/tasks.py`）。需在 `apps/api/src/modules/customer_identity_application/service.py` 提供讀取介面，再接到同兩處 |
+
+`publication` 與 `legendflow_sync` 是示意名稱，正式列舉值與可讀職務由契約負責人決定。
 
 另外待核定：權限矩陣、OPS-01 復原目標、適用通報期限。目前的職務對應只用於合成環境，定義在 [synthetic.py](../../../apps/api/src/modules/recovery/synthetic.py)。付款沒有查詢供應商的介面，查詢一律回「無法查詢」，由驗證過的回呼決定結果。非合成環境的四個治理工作台維持關閉。
 
