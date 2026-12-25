@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from longhao_platform.event_ordering import is_sequence_gap
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
@@ -38,6 +38,8 @@ from .domain import (
     OutboxEvent,
     PAYMENT_ADAPTER,
     Payment,
+    PeriodClose,
+    PeriodCorrection,
     PreconditionRequiredError,
     ReconciliationItem,
     REFUND_SERVICE,
@@ -64,16 +66,21 @@ from .domain import (
     wire_date,
     wire_time,
 )
-from .ports import EvidenceAssetPort, ExportFilePort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
+from . import closing, recognition as recognizing
+from .ports import (
+    EvidenceAssetPort, ExportFilePort, FakeRecognitionPolicies, LedgerSourcePort, PayerCheckPort, RecognitionPolicyPort,
+    RefundProviderPort, SettlementStatementPort, TaxMappingPort,
+)
 from .repository import ContractSnapshot, Repository, StoreState
 from .traceability import (
-    journal_view, payment_trace, prepaid_after_refund_hold, refunded_on_payment, settlement_source, validate_refund_allocations,
+    journal_view, payment_trace, prepaid_after_refund_hold, prepaid_remaining, refunded_on_payment, settlement_source,
+    validate_refund_allocations,
 )
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _SHA_RE = re.compile(r"^[a-f0-9]{64}$")
-_RECOGNITION_POLICY_VERSION = "service_period_straight_line_v1"
+_RECOGNITION_POLICY_VERSION = recognizing.STRAIGHT_LINE
 _EXPORT_DESTINATION = "generic_erp_v1"
 _INVOICE_TYPES = {"service", "prepayment", "adjustment"}
 _PAYMENT_METHODS = {"card", "bank_transfer", "approved_wallet"}
@@ -94,7 +101,9 @@ _RECON_STATES = {"open", "investigating", "resolved", "escalated"}
 _EXPORT_ACK_STATUS = {"accepted", "partial", "rejected"}
 _EXPORT_STATES = {"prepared", "approved", "exported", "partially_acknowledged", "acknowledged", "failed"}
 _REVENUE_RUN_STATES = {"queued", "calculated", "review_pending", "approved", "posted", "failed"}
-_PERIOD_CLOSE_STATES = {"blocked", "revenue_pending", "ready_for_export", "export_pending", "closed"}
+_CORRECTION_STATES = {"review_pending", "posted", "rejected"}
+# Sub-ledgers that belong in a close but have no source connected to this service.
+_CLOSE_LEDGERS = ("payables", "commission_payouts", "accruals")
 _CONTROL_ACTIONS = {"add_remediation_evidence", "request_closure", "approve_closure", "reject_closure", "reopen"}
 
 
@@ -137,12 +146,16 @@ class FinanceControlService:
         tax_mappings: TaxMappingPort,
         *,
         export_files: ExportFilePort | None = None,
+        recognition_policies: RecognitionPolicyPort | None = None,
+        payer_checks: PayerCheckPort | None = None,
+        ledger_sources: LedgerSourcePort | None = None,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
         if environment == "production" and any(
             getattr(adapter, "is_fake", False)
-            for adapter in (repository, refund_provider, settlement_statements, evidence, tax_mappings, export_files)
+            for adapter in (repository, refund_provider, settlement_statements, evidence, tax_mappings, export_files,
+                            recognition_policies, payer_checks, ledger_sources)
         ):
             raise RuntimeError("fake M14 adapters are forbidden in production")
         self.repository = repository
@@ -151,6 +164,11 @@ class FinanceControlService:
         self.evidence = evidence
         self.tax_mappings = tax_mappings
         self.export_files = export_files
+        # Without a policy source nothing is approved. Only the synthetic composition assumes its own policy is.
+        self.recognition_policies = recognition_policies or FakeRecognitionPolicies(
+            *([_RECOGNITION_POLICY_VERSION] if repository.is_fake else []))
+        self.payer_checks = payer_checks
+        self.ledger_sources = ledger_sources
         self._clock = clock
 
     # ======================================================================
@@ -329,7 +347,11 @@ class FinanceControlService:
 
     def receive_payment_webhook(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {PAYMENT_ADAPTER}, require_service=True)
-        self._body(body, {"event_id", "provider_transaction_ref", "payment_intent_id", "status", "amount", "provider_occurred_at", "evidence_asset_id"}, {"event_id", "provider_transaction_ref", "payment_intent_id", "status", "amount", "provider_occurred_at", "evidence_asset_id"})
+        self._body(body, {"event_id", "provider_transaction_ref", "payment_intent_id", "status", "amount", "provider_occurred_at", "evidence_asset_id", "payer_ref"}, {"event_id", "provider_transaction_ref", "payment_intent_id", "status", "amount", "provider_occurred_at", "evidence_asset_id"})
+        # Sent only when the provider sees that somebody other than the contracting customer paid.
+        payer_ref = body.get("payer_ref")
+        if payer_ref is not None and (not isinstance(payer_ref, str) or not 1 <= len(payer_ref) <= 160):
+            raise ValidationError("payer_ref must be an opaque provider reference", field_name="payer_ref")
         event_id = require_uuid(body["event_id"], "event_id")
         payment_intent_id = require_uuid(body["payment_intent_id"], "payment_intent_id")
         evidence_asset_id = require_uuid(body["evidence_asset_id"], "evidence_asset_id")
@@ -380,6 +402,7 @@ class FinanceControlService:
                         expected_amount=payment.amount,
                         actual_amount=amount,
                         currency=currency,
+                        business_date=provider_occurred_at.date(),
                         created_at=now,
                         updated_at=now,
                     )
@@ -389,40 +412,17 @@ class FinanceControlService:
                     state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "accepted", "payment_id": payment.id}
                     receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "duplicate", "received_at": now, "correlation_id": correlation_id}
                     return _Outcome(self._callback_receipt_api(receipt), 202, "payment", payment.id, payment.version, classification="customer_confidential")
-                payment.version += 1
-                payment.updated_at = now
-                payment.status = "paid"
-                payment.paid_at = provider_occurred_at
-                payment.capture_evidence_asset_id = evidence_asset_id
-                if payment.provider_transaction_id != body["provider_transaction_ref"]:
-                    payment.provider_transaction_id = body["provider_transaction_ref"]
-                    state.payment_provider_index[(context.tenant_id, payment.provider, payment.provider_transaction_id)] = payment.id
-                if payment.invoice_id:
-                    invoice = state.invoices.get((context.tenant_id, payment.invoice_id))
-                    if invoice:
-                        invoice.paid_amount += amount
-                        invoice.updated_at = now
-                        if invoice.status == "issued" and invoice.paid_amount >= invoice.total_amount:
-                            invoice.status = "paid"
-                self._emit(
-                    state,
-                    event_type="finance.payment_confirmed",
-                    tenant_id=context.tenant_id,
-                    aggregate_type="payment",
-                    aggregate_id=payment.id,
-                    aggregate_version=payment.version,
-                    correlation_id=correlation_id,
-                    idempotency_key=f"{idempotency_key}:payment-confirmed",
-                    classification="customer_confidential",
-                    payload={
-                        "payment_id": payment.id,
-                        "application_id": payment.application_id or self._placeholder_application_id(payment.id),
-                        "invoice_id": payment.invoice_id,
-                        "confirmed_at": wire_time(provider_occurred_at),
-                        "evidence_snapshot_id": evidence_asset_id,
-                    },
-                    now=now,
-                )
+                held = {"provider_transaction_ref": body["provider_transaction_ref"], "evidence_asset_id": evidence_asset_id,
+                        "provider_occurred_at": wire_time(provider_occurred_at), "payer_ref": payer_ref}
+                if payer_ref is not None:
+                    item_id = new_id()
+                    state.reconciliation_items[(context.tenant_id, item_id)] = ReconciliationItem(
+                        id=item_id, tenant_id=context.tenant_id, settlement_id=new_id(), payment_id=payment.id,
+                        difference_type="third_party_payer", expected_amount=payment.amount, actual_amount=amount, currency=currency,
+                        business_date=provider_occurred_at.date(), held_receipt=held, created_at=now, updated_at=now,
+                    )
+                    return quarantine()
+                self._confirm_payment(state, payment, held, correlation_id, idempotency_key, now)
             elif incoming_status == "failed":
                 if payment.status == "failed":
                     # the same business fact redelivered under a new event_id; already
@@ -467,6 +467,44 @@ class FinanceControlService:
 
         return self._run_command(context, "receive_payment_webhook", idempotency_key, body, correlation_id, mutate)
 
+    def _confirm_payment(self, state: StoreState, payment: Payment, receipt: dict[str, Any], correlation_id: str,
+                         idempotency_key: str, now: datetime) -> None:
+        paid_at = parse_time(receipt["provider_occurred_at"], "provider_occurred_at")
+        payment.version += 1
+        payment.updated_at = now
+        payment.status = "paid"
+        payment.paid_at = paid_at
+        payment.capture_evidence_asset_id = receipt["evidence_asset_id"]
+        if payment.provider_transaction_id != receipt["provider_transaction_ref"]:
+            payment.provider_transaction_id = receipt["provider_transaction_ref"]
+            state.payment_provider_index[(payment.tenant_id, payment.provider, payment.provider_transaction_id)] = payment.id
+        if payment.invoice_id:
+            invoice = state.invoices.get((payment.tenant_id, payment.invoice_id))
+            if invoice:
+                invoice.paid_amount += payment.amount
+                invoice.updated_at = now
+                if invoice.status == "issued" and invoice.paid_amount >= invoice.total_amount:
+                    invoice.status = "paid"
+        self._emit(
+            state,
+            event_type="finance.payment_confirmed",
+            tenant_id=payment.tenant_id,
+            aggregate_type="payment",
+            aggregate_id=payment.id,
+            aggregate_version=payment.version,
+            correlation_id=correlation_id,
+            idempotency_key=f"{idempotency_key}:payment-confirmed",
+            classification="customer_confidential",
+            payload={
+                "payment_id": payment.id,
+                "application_id": payment.application_id or self._placeholder_application_id(payment.id),
+                "invoice_id": payment.invoice_id,
+                "confirmed_at": wire_time(paid_at),
+                "evidence_snapshot_id": receipt["evidence_asset_id"],
+            },
+            now=now,
+        )
+
     def import_settlement(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {FINANCE_OPERATOR})
         self._body(
@@ -496,6 +534,14 @@ class FinanceControlService:
         lines = self.settlement_statements.parse(context.tenant_id, statement_asset_id, statement_sha256)
 
         def mutate(state: StoreState) -> _Outcome:
+            for (tenant, _), prior in state.settlement_imports.items():
+                if (tenant == context.tenant_id and prior.status != "rejected"
+                        and (prior.provider, prior.batch_ref, prior.statement_sha256) == (provider, batch_ref, statement_sha256)):
+                    # The same file again is the same import, not a set of duplicate receipts.
+                    if (prior.declared_gross, prior.declared_fee, prior.declared_net, prior.declared_count, prior.currency) != (
+                            declared_gross, declared_fee, declared_net, declared_count, currency):
+                        raise ConflictError("this file was already imported with other control totals", code="settlement_import_conflict")
+                    return _Outcome(prior.to_api([]), 202, "settlement_import", prior.id, prior.version)
             import_id = new_id()
             record = SettlementImport(
                 id=import_id,
@@ -545,6 +591,9 @@ class FinanceControlService:
                         actual_amount=line.gross_amount,
                         currency=line.currency,
                         source_line=source_line,
+                        business_date=settlement_date,
+                        owner_id=context.actor_id,
+                        created_by=context.actor_id,
                         created_at=now,
                         updated_at=now,
                     )
@@ -562,6 +611,9 @@ class FinanceControlService:
                         actual_amount=line.gross_amount,
                         currency=line.currency,
                         source_line=source_line,
+                        business_date=settlement_date,
+                        owner_id=context.actor_id,
+                        created_by=context.actor_id,
                         created_at=now,
                         updated_at=now,
                     )
@@ -601,6 +653,9 @@ class FinanceControlService:
                         actual_amount=line.gross_amount,
                         currency=line.currency,
                         source_line=source_line,
+                        business_date=settlement_date,
+                        owner_id=context.actor_id,
+                        created_by=context.actor_id,
                         created_at=now,
                         updated_at=now,
                     )
@@ -694,8 +749,15 @@ class FinanceControlService:
         def mutate(state: StoreState) -> _Outcome:
             item = self._stored_reconciliation(state, context.tenant_id, item_id)
             self._cas(item.version, expected_version)
+            if item.created_by == context.actor_id:
+                raise ForbiddenError("the reviewer must differ from the person who imported the statement",
+                                     code="maker_checker_violation")
+            if item.status == "resolved":
+                raise ConflictError("this difference was already decided; its evidence is kept", code="reconciliation_item_resolved")
             decision = body["decision"]
-            if decision == "match":
+            if item.difference_type == "third_party_payer":
+                self._decide_third_party(state, item, decision, payment_id, correlation_id, idempotency_key, now)
+            elif decision == "match":
                 payment = state.payments.get((context.tenant_id, payment_id))
                 if payment is None:
                     raise NotFoundError("original payment was not found")
@@ -721,6 +783,22 @@ class FinanceControlService:
             return _Outcome(item.to_api(self._reconciliation_actions(item, context)), 200, "reconciliation_item", item.id, item.version)
 
         return self._run_command(context, "resolve_reconciliation_item", idempotency_key, {"item_id": item_id, **body}, correlation_id, mutate)
+
+    def _decide_third_party(self, state: StoreState, item: ReconciliationItem, decision: str, payment_id: str | None,
+                            correlation_id: str, idempotency_key: str, now: datetime) -> None:
+        """The held receipt is booked only after the restricted check cleared the payer. The answer stays neutral."""
+        if decision in {"reject", "escalate"}:
+            return
+        if decision != "match" or payment_id != item.payment_id or item.held_receipt is None:
+            raise ConflictError("a third-party receipt can only be matched to its own payment", code="reconciliation_payment_mismatch")
+        if self.payer_checks is None:
+            raise DependencyUnavailableError("the payer check is not available", code="payer_check_unavailable")
+        if not self.payer_checks.cleared(item.tenant_id, item.payment_id):
+            raise ConflictError("the payer check has not been completed", code="payer_check_pending")
+        payment = state.payments[(item.tenant_id, item.payment_id)]
+        if payment.status not in {"pending", "authorized"}:
+            raise ConflictError("the payment already has another result", code="reconciliation_payment_mismatch")
+        self._confirm_payment(state, payment, item.held_receipt, correlation_id, idempotency_key, now)
 
     @staticmethod
     def _link_reconciled_settlement(state: StoreState, item: ReconciliationItem, payment: Payment, now: datetime) -> None:
@@ -770,7 +848,7 @@ class FinanceControlService:
 
     def run_revenue_recognition(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {FINANCE_OPERATOR})
-        self._body(body, {"period_start", "period_end", "recognition_policy_version", "cutoff_at", "dry_run"}, {"period_start", "period_end", "recognition_policy_version", "cutoff_at", "dry_run"})
+        self._body(body, {"period_start", "period_end", "recognition_policy_version", "cutoff_at", "dry_run", "adjustment"}, {"period_start", "period_end", "recognition_policy_version", "cutoff_at", "dry_run"})
         period_start = parse_date(body["period_start"], "period_start")
         period_end = parse_date(body["period_end"], "period_end")
         if period_end <= period_start:
@@ -780,83 +858,51 @@ class FinanceControlService:
         if not isinstance(dry_run, bool):
             raise ValidationError("dry_run must be a boolean", field_name="dry_run")
         policy_version = str(body["recognition_policy_version"])[:80]
-        run_key = canonical_hash({"period_start": wire_date(period_start), "period_end": wire_date(period_end), "policy": policy_version, "cutoff_at": wire_time(cutoff_at), "dry_run": dry_run})
+        if policy_version != _RECOGNITION_POLICY_VERSION or not (dry_run or self.recognition_policies.approved(
+                context.tenant_id, policy_version)):
+            # A trial of the known method may be kept, but nothing is prepared for posting without an approved policy.
+            raise ConflictError("this recognition policy has no approved version; ask the accounting owner to approve it first",
+                                code="recognition_policy_not_approved")
+        adjustment = body.get("adjustment")
+        if adjustment is not None:
+            self._body(adjustment, {"reason_code", "evidence_asset_id"}, {"reason_code", "evidence_asset_id"})
+            evidence_id = require_uuid(adjustment["evidence_asset_id"], "adjustment.evidence_asset_id")
+            if not self.evidence.exists(context.tenant_id, evidence_id):
+                raise ValidationError("evidence_asset_id does not exist", code="evidence_not_found", field_name="adjustment.evidence_asset_id")
+            adjustment = {"reason_code": str(adjustment["reason_code"])[:80], "evidence_asset_id": evidence_id}
+        base_key = {"period_start": wire_date(period_start), "period_end": wire_date(period_end), "policy": policy_version, "cutoff_at": wire_time(cutoff_at), "dry_run": dry_run,
+                    **({"adjustment": adjustment} if adjustment else {})}
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
-            existing_id = state.revenue_run_key_index.get((context.tenant_id, run_key))
-            if existing_id:
-                run = state.revenue_runs[(context.tenant_id, existing_id)]
-                self._revenue_currency(state, context.tenant_id, run.included_schedule_ids, expected=run.currency)
-                return _Outcome(run.to_api(self._revenue_run_actions(run, context)), 202, "revenue_run", run.id, run.version)
+            lock = closing.locked_period(state, context.tenant_id, period_start, period_end)
+            if lock is not None and adjustment is None and not dry_run:
+                raise ConflictError("this period is closed; raise a correction of the original period instead", code="period_closed")
+            if adjustment is not None and lock is None:
+                raise ConflictError("this period is still open; recognize it without a correction", code="period_not_closed")
 
-            included: list[str] = []
-            excluded: list[str] = []
-            touched_invoices: set[str] = set()
-            available_after_refund: dict[str, Decimal | None] = {}
-            for (tenant, schedule_id), schedule in state.service_schedules.items():
-                if tenant != context.tenant_id:
-                    continue
-                if schedule.recognition_policy_version != policy_version:
-                    continue
-                if not (period_start <= schedule.period_start < period_end):
-                    continue
-                if schedule.period_start > cutoff_at.date():
-                    continue
-                if (context.tenant_id, schedule_id) in state.recognition_key_index:
-                    continue
-                invoice = state.invoices.get((context.tenant_id, schedule.invoice_id))
-                if invoice is None or invoice.paid_amount <= 0:
-                    continue
-                snapshot = state.contracts.get((context.tenant_id, invoice.contract_id))
-                if snapshot and snapshot.terminated_at and snapshot.terminated_at.date() < schedule.period_end:
-                    excluded.append(schedule_id)
-                    continue
-                if not (
-                    snapshot
-                    and snapshot.accepted
-                    and snapshot.effective_at
-                    and snapshot.effective_at <= cutoff_at
-                    and snapshot.service_starts_at
-                    and snapshot.service_starts_at.date() <= schedule.period_start
-                ):
-                    # the contract was never confirmed accepted/effective (or service has not started yet)
-                    # for this service period; recognizing revenue here would run ahead of the deal itself.
-                    excluded.append(schedule_id)
-                    continue
-                if invoice.id not in available_after_refund:
-                    available_after_refund[invoice.id] = prepaid_after_refund_hold(state, invoice)
-                available = available_after_refund[invoice.id]
-                if available is not None:
-                    if schedule.untaxed_amount > available:
-                        excluded.append(schedule_id)
-                        continue
-                    available_after_refund[invoice.id] = available - schedule.untaxed_amount
-                included.append(schedule_id)
-                touched_invoices.add(invoice.id)
+            def calculate() -> recognizing.Selection:
+                return recognizing.select(state, context.tenant_id, period_start=period_start, period_end=period_end,
+                                          policy_version=policy_version, cutoff_at=cutoff_at)
 
-            currency = self._revenue_currency(state, context.tenant_id, included)
-            recognized_total = sum(
-                (state.service_schedules[(context.tenant_id, sid)].untaxed_amount for sid in included),
-                Decimal("0"),
-            )
-            deferred_remaining = Decimal("0")
-            for invoice_id in touched_invoices:
-                invoice = state.invoices[(context.tenant_id, invoice_id)]
-                already = self._invoice_recognized_total(state, context.tenant_id, invoice_id)
-                newly = sum(
-                    (
-                        state.service_schedules[(context.tenant_id, sid)].untaxed_amount
-                        for sid in included
-                        if state.service_schedules[(context.tenant_id, sid)].invoice_id == invoice_id
-                    ),
-                    Decimal("0"),
-                )
-                limited = available_after_refund[invoice_id]
-                deferred_remaining += limited if limited is not None else max(invoice.paid_amount - already - newly, Decimal("0"))
+            run_key, attempt, prior = canonical_hash(base_key), 0, None
+            while (existing_id := state.revenue_run_key_index.get((context.tenant_id, run_key))) is not None:
+                prior, attempt = state.revenue_runs[(context.tenant_id, existing_id)], attempt + 1
+                run_key = canonical_hash({**base_key, "attempt": attempt})
+            selection = None
+            if prior is not None:
+                if prior.status not in {"failed", "posted"} and prior.exceptions:
+                    # New evidence for something this batch left out means the batch is calculated again.
+                    selection = calculate()
+                    freed = {item["schedule_id"] for item in prior.exceptions} & set(selection.included)
+                    selection = selection if freed else None
+                if prior.status != "failed" and selection is None:
+                    self._revenue_currency(state, context.tenant_id, prior.included_schedule_ids, expected=prior.currency)
+                    return _Outcome(prior.to_api(self._revenue_run_actions(prior, context)), 202, "revenue_run", prior.id, prior.version)
 
-            manifest = canonical_hash({"included": sorted(included), "excluded": sorted(excluded), "total": str(recognized_total), "run_key": run_key})
+            selection = selection or calculate()
+            currency = self._revenue_currency(state, context.tenant_id, selection.included)
             run_id = new_id()
             run = RevenueRun(
                 id=run_id,
@@ -869,14 +915,19 @@ class FinanceControlService:
                 dry_run=dry_run,
                 prepared_by=context.actor_id,
                 currency=currency,
-                status="calculated" if dry_run else ("review_pending" if included or excluded else "calculated"),
-                recognized_untaxed_total=recognized_total,
-                deferred_remaining=deferred_remaining,
-                entry_count=len(included),
-                exception_count=len(excluded),
-                calculation_manifest_sha256=manifest,
-                included_schedule_ids=included,
-                exception_schedule_ids=excluded,
+                status="calculated" if dry_run or not (selection.entries or selection.exceptions) else "review_pending",
+                recognized_untaxed_total=selection.total,
+                deferred_remaining=selection.deferred,
+                entry_count=len(selection.included),
+                exception_count=len(selection.exceptions),
+                calculation_manifest_sha256=selection.manifest(run_key),
+                included_schedule_ids=selection.included,
+                exception_schedule_ids=[schedule_id for schedule_id, _ in selection.exceptions],
+                entries=[entry.stored() for entry in selection.entries],
+                exceptions=[{"schedule_id": schedule_id, "reason_code": reason} for schedule_id, reason in selection.exceptions],
+                adjusts_close_id=lock.id if lock and adjustment else None,
+                adjustment_reason_code=adjustment and adjustment["reason_code"],
+                adjustment_evidence_id=adjustment and adjustment["evidence_asset_id"],
                 created_at=now,
                 updated_at=now,
             )
@@ -928,6 +979,25 @@ class FinanceControlService:
 
         return self.repository.for_tenant(context.tenant_id).atomic(query)
 
+    def _run_detail(self, state: StoreState, run: RevenueRun, context: ActorContext) -> dict[str, Any]:
+        """One batch with the original receipt, period and amount behind every line it recognizes."""
+        lines = []
+        for entry in run.entries:
+            schedule = state.service_schedules[(run.tenant_id, entry["schedule_id"])]
+            invoice = state.invoices[(run.tenant_id, schedule.invoice_id)]
+            lines.append({
+                "schedule_id": schedule.id, "contract_id": invoice.contract_id, "contract_service_id": schedule.contract_service_id,
+                "invoice_id": invoice.id, "service_period_start": wire_date(schedule.period_start),
+                "service_period_end": wire_date(schedule.period_end), "recognized_from": entry["period_start"],
+                "recognized_to": entry["period_end"], "billed_untaxed": money_to_api(schedule.untaxed_amount, schedule.currency),
+                "amount": money_to_api(Decimal(entry["amount"]), schedule.currency),
+                "collected": money_to_api(invoice.paid_amount, invoice.currency),
+                "prepayment_remaining": money_to_api(prepaid_remaining(state, invoice), invoice.currency),
+            })
+        return {**run.to_api(self._revenue_run_actions(run, context)), "entries": lines,
+                "exceptions": recognizing.exception_rows(state, run.tenant_id, run.exceptions),
+                "superseded": closing.superseded(state, run)}
+
     def get_revenue_run(self, context: ActorContext, run_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         run_id = require_uuid(run_id, "run_id")
         self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
@@ -936,17 +1006,18 @@ class FinanceControlService:
         def query(state: StoreState) -> ServiceResponse:
             run = self._stored_revenue_run(state, context.tenant_id, run_id)
             self._audit(state, context, "get_revenue_run", "revenue_run", run.id, correlation_id, "success", "internal")
-            return ServiceResponse(run.to_api(self._revenue_run_actions(run, context)), etag=self._etag(run.version))
+            return ServiceResponse(self._run_detail(state, run, context), etag=self._etag(run.version))
 
         return self.repository.for_tenant(context.tenant_id).atomic(query)
 
     def approve_revenue_run(self, context: ActorContext, run_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         run_id = require_uuid(run_id, "run_id")
         self._authorize(context, {FINANCE_CHECKER})
-        self._body(body, {"decision", "calculation_manifest_sha256", "reason_code", "review_evidence_id"}, {"decision", "calculation_manifest_sha256", "reason_code", "review_evidence_id"})
+        self._body(body, {"decision", "calculation_manifest_sha256", "reason_code", "review_evidence_id", "accounting_date"}, {"decision", "calculation_manifest_sha256", "reason_code", "review_evidence_id"})
         if body["decision"] not in {"approve", "reject"}:
             raise ValidationError("decision is not supported", field_name="decision")
         review_evidence_id = require_uuid(body["review_evidence_id"], "review_evidence_id")
+        accounting_date = parse_date(body["accounting_date"], "accounting_date") if body.get("accounting_date") else None
         if not self.evidence.exists(context.tenant_id, review_evidence_id):
             raise ValidationError("review_evidence_id does not exist", code="evidence_not_found", field_name="review_evidence_id")
         correlation_id = self._correlation(correlation_id)
@@ -968,24 +1039,34 @@ class FinanceControlService:
                 return _Outcome(run.to_api(self._revenue_run_actions(run, context)), 200, "revenue_run", run.id, run.version)
             if body["calculation_manifest_sha256"] != run.calculation_manifest_sha256:
                 raise ConflictError("calculation manifest no longer matches the run", code="calculation_manifest_mismatch")
-            if run.exception_count:
+            if run.exceptions and not run.entries:
                 raise ConflictError("revenue run has unresolved exceptions", code="run_has_unresolved_exceptions")
+            if closing.superseded(state, run):
+                raise ConflictError("a newer calculation replaced this batch", code="revenue_run_superseded")
+            if not self.recognition_policies.approved(context.tenant_id, run.recognition_policy_version):
+                raise ConflictError("this recognition policy has no approved version", code="recognition_policy_not_approved")
+            run.accounting_date = self._run_accounting_date(state, run, accounting_date)
             self._revenue_currency(state, context.tenant_id, run.included_schedule_ids, expected=run.currency)
             lines: list[JournalLine] = []
             recognitions: list[RevenueRecognition] = []
             fresh_prepayment: dict[str, Decimal | None] = {}
-            for schedule_id in run.included_schedule_ids:
-                if (context.tenant_id, schedule_id) in state.recognition_key_index:
+            covered = recognizing.recognized_windows(state, context.tenant_id)
+            for entry in map(recognizing.Entry.load, run.entries):
+                schedule_id = entry.schedule_id
+                window = [(entry.period_start, entry.period_end)]
+                if recognizing.open_windows(entry.period_start, entry.period_end, covered.get(schedule_id, [])) != window:
                     raise ConflictError("a schedule was already recognized by another run", code="schedule_already_recognized")
                 schedule = state.service_schedules[(context.tenant_id, schedule_id)]
+                if entry.period_end > recognizing.service_end(state, schedule):
+                    raise ConflictError("the service ended before this batch was approved; calculate it again", code="revenue_run_basis_changed")
                 invoice = state.invoices[(context.tenant_id, schedule.invoice_id)]
                 if invoice.id not in fresh_prepayment:
                     fresh_prepayment[invoice.id] = prepaid_after_refund_hold(state, invoice)
                 current_balance = fresh_prepayment[invoice.id]
                 if current_balance is not None:
-                    if schedule.untaxed_amount > current_balance:
+                    if entry.amount > current_balance:
                         raise ConflictError("refund changed the available deferred balance", code="revenue_refund_balance_stale")
-                    fresh_prepayment[invoice.id] = current_balance - schedule.untaxed_amount
+                    fresh_prepayment[invoice.id] = current_balance - entry.amount
                 recognition_id = new_id()
                 recognitions.append(
                     RevenueRecognition(
@@ -993,14 +1074,16 @@ class FinanceControlService:
                         tenant_id=context.tenant_id,
                         run_id=run.id,
                         schedule_id=schedule_id,
-                        recognition_key=schedule_id,
+                        recognition_key=entry.key,
                         recognized_at=now,
-                        untaxed_amount=schedule.untaxed_amount,
+                        untaxed_amount=entry.amount,
                         currency=schedule.currency,
                         confirmed_by=context.actor_id,
                         policy_version=run.recognition_policy_version,
                         contract_id=invoice.contract_id,
                         contract_service_id=schedule.contract_service_id,
+                        period_start=entry.period_start,
+                        period_end=entry.period_end,
                     )
                 )
             if run.recognized_untaxed_total > 0:
@@ -1015,7 +1098,7 @@ class FinanceControlService:
                     lines=lines,
                     prepared_by=run.prepared_by,
                     approved_by=context.actor_id,
-                    accounting_date=run.period_end,
+                    accounting_date=run.accounting_date,
                     currency=run.currency,
                     now=now,
                 )
@@ -1023,7 +1106,6 @@ class FinanceControlService:
             for recognition in recognitions:
                 state.revenue_recognitions[(context.tenant_id, recognition.id)] = recognition
                 state.recognition_key_index[(context.tenant_id, recognition.recognition_key)] = recognition.id
-                schedule = state.service_schedules[(context.tenant_id, recognition.schedule_id)]
                 self._emit(
                     state,
                     event_type="finance.revenue_recognized",
@@ -1039,8 +1121,8 @@ class FinanceControlService:
                         "contract_id": recognition.contract_id,
                         "contract_service_id": recognition.contract_service_id,
                         "policy_version": recognition.policy_version,
-                        "service_period_start": wire_date(schedule.period_start),
-                        "service_period_end": wire_date(schedule.period_end),
+                        "service_period_start": wire_date(recognition.period_start),
+                        "service_period_end": wire_date(recognition.period_end),
                         "posted_journal_id": journal_ids[0] if journal_ids else recognition.id,
                     },
                     now=now,
@@ -1050,9 +1132,35 @@ class FinanceControlService:
             run.approved_at = now
             run.posted_at = now
             run.journal_ids = journal_ids
+            if run.adjusts_close_id:
+                self._append_close_version(state, context, state.period_closes[(context.tenant_id, run.adjusts_close_id)], {
+                    "type": "revenue_run", "id": run.id, "journal_id": journal_ids[0] if journal_ids else None,
+                    "accounting_date": wire_date(run.accounting_date), "amount": money_to_api(run.recognized_untaxed_total, run.currency),
+                }, str(body["reason_code"])[:80], review_evidence_id, now)
             return _Outcome(run.to_api(self._revenue_run_actions(run, context)), 200, "revenue_run", run.id, run.version, classification="internal")
 
         return self._run_command(context, "approve_revenue_run", idempotency_key, {"run_id": run_id, **body}, correlation_id, mutate)
+
+    @staticmethod
+    def _run_accounting_date(state: StoreState, run: RevenueRun, chosen: date | None) -> date:
+        if run.adjusts_close_id is None:
+            if closing.locked_period(state, run.tenant_id, run.period_start, run.period_end):
+                raise ConflictError("this period is closed; raise a correction of the original period instead", code="period_closed")
+            if chosen is not None:
+                raise ValidationError("accounting_date is only for a correction of a closed period", field_name="accounting_date")
+            return run.period_end - timedelta(days=1)
+        return FinanceControlService._adjustment_date(state, run.tenant_id, chosen, run.period_end)
+
+    @staticmethod
+    def _adjustment_date(state: StoreState, tenant_id: str, chosen: date | None, after: date) -> date:
+        """The reviewer picks the open period that carries a correction. The closed period is never reopened."""
+        if chosen is None:
+            raise ValidationError("choose the accounting date that carries this correction", field_name="accounting_date")
+        if chosen < after:
+            raise ValidationError("a correction is dated after the period it corrects", field_name="accounting_date")
+        if closing.locked_period(state, tenant_id, chosen, chosen + timedelta(days=1)):
+            raise ConflictError("the chosen accounting period is closed", code="period_closed")
+        return chosen
 
     # ======================================================================
     # UC-M14-C: refunds and accounting integration
@@ -1619,7 +1727,7 @@ class FinanceControlService:
                 lines=lines,
                 prepared_by=refund.prepared_by,
                 approved_by=refund.approved_by or refund.prepared_by,
-                accounting_date=now.date(),
+                accounting_date=closing.open_accounting_date(state, refund.tenant_id, now.date()),
                 currency=refund.currency,
                 now=now,
             )
@@ -1672,6 +1780,7 @@ class FinanceControlService:
 
         def select(state: StoreState) -> tuple[list[Journal], str, AccountingExport | None]:
             journals: list[Journal] = []
+            returned: AccountingExport | None = None
             for journal_id in journal_ids:
                 journal = state.journals.get((context.tenant_id, journal_id))
                 if journal is None:
@@ -1683,22 +1792,24 @@ class FinanceControlService:
                 existing_export = state.exported_journal_index.get((context.tenant_id, journal_id))
                 if existing_export is not None:
                     prior = state.accounting_exports.get((context.tenant_id, existing_export))
-                    if prior is not None and prior.status != "failed":
+                    if prior is not None and closing.journal_receipt(state, journal) != "rejected":
                         raise ConflictError("journal was already included in another export", code="journal_already_exported")
+                    returned = prior or returned
                 journals.append(journal)
             currency = journals[0].currency
             if any(journal.currency != currency for journal in journals):
                 raise ValidationError("all exported journals must share one currency", field_name="journal_ids")
-            manifest = canonical_hash({"journals": [{"id": j.id, "lines": [(l.account_code, str(l.debit), str(l.credit)) for l in j.lines]} for j in sorted(journals, key=lambda j: j.id)]})
-            existing_id = state.export_hash_index.get((context.tenant_id, _EXPORT_DESTINATION, manifest))
-            return journals, manifest, state.accounting_exports[(context.tenant_id, existing_id)] if existing_id else None
+            closing.require_export_allowed(state, context.tenant_id, period_start, period_end)
+            content = {"journals": [{"id": j.id, "lines": [(l.account_code, str(l.debit), str(l.credit)) for l in j.lines]} for j in sorted(journals, key=lambda j: j.id)]}
+            if returned is not None:
+                # The accounting system said no, so this is a new batch that names the one it replaces.
+                content["replaces"] = returned.id
+            return journals, canonical_hash(content), returned
 
         export_asset_id = self._store_export_file(context, idempotency_key, body["export_format"], select)
 
         def mutate(state: StoreState) -> _Outcome:
-            journals, manifest, export = select(state)
-            if export is not None:
-                return _Outcome(export.to_api(self._export_actions(export, context)), 202, "accounting_export", export.id, export.version)
+            journals, manifest, returned = select(state)
             if export_asset_id is None:
                 raise DependencyUnavailableError("the accounting file is not stored yet", code="export_file_unavailable")
 
@@ -1720,6 +1831,7 @@ class FinanceControlService:
                 entry_count=sum(len(j.lines) for j in journals),
                 export_asset_id=export_asset_id,
                 export_sha256=manifest,
+                replaces_export_id=returned.id if returned else None,
                 created_at=now,
                 updated_at=now,
             )
@@ -1745,10 +1857,10 @@ class FinanceControlService:
             if (context.tenant_id, context.actor_id, "create_accounting_export", key) in state.idempotency:
                 return None
             try:
-                journals, manifest, existing = select(state)
+                journals, manifest, _ = select(state)
             except DomainError:
                 return None  # The command repeats this check and records the refusal.
-            return None if existing else (manifest, [{**journal_view(row), "currency": row.currency} for row in journals])
+            return (manifest, [{**journal_view(row), "currency": row.currency} for row in journals])
 
         found = self.repository.for_tenant(context.tenant_id).read(pending)
         return self.export_files.store(context.tenant_id, found[0], export_format, found[1]) if found else None
@@ -1807,60 +1919,20 @@ class FinanceControlService:
         as_of: datetime | None = None,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
-        """Return a read-only close-readiness projection; it never closes a period."""
+        """Return the close state of every period that has a revenue batch or an export."""
         self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
-        self._validate_finance_list_filters(state_filter, _PERIOD_CLOSE_STATES, period_start, period_end, limit)
+        self._validate_finance_list_filters(state_filter, closing.STATES, period_start, period_end, limit)
         correlation_id = self._correlation(correlation_id)
         snapshot_at = as_of or self._clock()
 
         def query(state: StoreState) -> ServiceResponse:
-            runs = [
-                run for (tenant, _), run in state.revenue_runs.items()
-                if tenant == context.tenant_id and run.created_at <= snapshot_at
-            ]
-            exports = [
-                export for (tenant, _), export in state.accounting_exports.items()
-                if tenant == context.tenant_id and export.created_at <= snapshot_at
-            ]
-            unresolved_reconciliation_count = sum(
-                1
-                for (tenant, _), item in state.reconciliation_items.items()
-                if tenant == context.tenant_id and item.created_at <= snapshot_at and item.status != "resolved"
-            )
-            periods = sorted({(run.period_start, run.period_end) for run in runs} | {(export.period_start, export.period_end) for export in exports})
             rows: list[dict[str, Any]] = []
-            for item_start, item_end in periods:
-                if not self._period_overlaps(item_start, item_end, period_start, period_end):
+            for start, end in closing.periods(state, context.tenant_id):
+                if not self._period_overlaps(start, end, period_start, period_end) or (cursor is not None and closing.close_key(start, end) <= cursor):
                     continue
-                period_runs = [run for run in runs if (run.period_start, run.period_end) == (item_start, item_end)]
-                period_exports = [export for export in exports if (export.period_start, export.period_end) == (item_start, item_end)]
-                if unresolved_reconciliation_count:
-                    close_state = "blocked"
-                elif any(export.status == "failed" for export in period_exports) or any(run.status == "failed" for run in period_runs):
-                    close_state = "blocked"
-                elif any(not run.dry_run and run.status != "posted" for run in period_runs):
-                    close_state = "revenue_pending"
-                elif period_exports and all(export.status == "acknowledged" for export in period_exports):
-                    close_state = "closed"
-                elif period_exports:
-                    close_state = "export_pending"
-                elif period_runs and all(run.status == "posted" for run in period_runs):
-                    close_state = "ready_for_export"
-                else:
-                    close_state = "revenue_pending"
-                close_key = f"{wire_date(item_start)}:{wire_date(item_end)}"
-                if (state_filter is None or close_state == state_filter) and (cursor is None or close_key > cursor):
-                    rows.append(
-                        {
-                            "close_key": close_key,
-                            "period_start": wire_date(item_start),
-                            "period_end": wire_date(item_end),
-                            "state": close_state,
-                            "revenue_run_ids": [run.id for run in sorted(period_runs, key=lambda run: run.id)],
-                            "accounting_export_ids": [export.id for export in sorted(period_exports, key=lambda export: export.id)],
-                            "unresolved_reconciliation_count": unresolved_reconciliation_count,
-                        }
-                    )
+                view = closing.evaluate(state, context.tenant_id, start, end)
+                if state_filter is None or view.state == state_filter:
+                    rows.append(self._close_summary(view))
             page = rows[:limit]
             self._audit(state, context, "list_period_closes", "period_close", None, correlation_id, "success", "internal")
             return ServiceResponse(
@@ -1873,6 +1945,282 @@ class FinanceControlService:
             )
 
         return self.repository.for_tenant(context.tenant_id).atomic(query)
+
+    @staticmethod
+    def _close_summary(view: closing.CloseView) -> dict[str, Any]:
+        return {
+            "close_key": view.key,
+            "period_start": wire_date(view.period_start),
+            "period_end": wire_date(view.period_end),
+            "state": view.state,
+            "revenue_run_ids": sorted(run.id for run in view.runs),
+            "accounting_export_ids": sorted(export.id for export in view.exports),
+            "unresolved_reconciliation_count": len(view.differences),
+            "locked": view.current is not None,
+            "close_version": view.current.close_version if view.current else 0,
+            "restated": view.current is not None and view.current.kind == "correction",
+        }
+
+    def _close_view(self, state: StoreState, tenant_id: str, start: date, end: date,
+                    others: list[closing.OpenLedger]) -> closing.CloseView:
+        if (start, end) not in closing.periods(state, tenant_id):
+            raise NotFoundError("no revenue batch or export exists for this period")
+        return closing.evaluate(state, tenant_id, start, end, others=others)
+
+    def _other_ledgers(self, tenant_id: str, start: date, end: date) -> list[closing.OpenLedger]:
+        """Read before the transaction. A source that fails is shown as unavailable, never as clear."""
+        if self.ledger_sources is None:
+            return []
+        try:
+            return self.ledger_sources.open_items(tenant_id, start, end)
+        except (DependencyUnavailableError, OSError):
+            return [closing.OpenLedger(name, None) for name in _CLOSE_LEDGERS]
+
+    @staticmethod
+    def _close_period(value: str) -> tuple[date, date]:
+        start, separator, end = str(value).partition(":")
+        if not separator:
+            raise ValidationError("close_key must be period_start:period_end", field_name="close_key")
+        period = parse_date(start, "close_key"), parse_date(end, "close_key")
+        if period[1] <= period[0]:
+            raise ValidationError("close_key must be period_start:period_end", field_name="close_key")
+        return period
+
+    def _close_detail(self, view: closing.CloseView, context: ActorContext) -> dict[str, Any]:
+        reported = {row["ledger"] for row in view.ledgers}
+        return {
+            **self._close_summary(view),
+            "blockers": view.blockers,
+            "ledgers": view.ledgers,
+            "ledgers_not_connected": [name for name in _CLOSE_LEDGERS if name not in reported],
+            "totals": view.control()["totals"],
+            "journals": [{"id": row.id, "source_type": row.source_type, "source_id": row.source_id,
+                          "accounting_date": wire_date(row.accounting_date), "receipt": receipt}
+                         for row, receipt in view.receipts],
+            "control_sha256": view.control_sha256,
+            "versions": [row.to_api() for row in view.versions],
+            "allowed_actions": self._close_actions(view, context),
+        }
+
+    @staticmethod
+    def _close_actions(view: closing.CloseView, context: ActorContext) -> list[str]:
+        ready = view.state in {"open_items", "ready_for_export", "export_pending", "approval_pending"} and view.current is None
+        return ["approve_period_close"] if ready and FINANCE_CHECKER in context.roles and context.actor_id not in view.preparers else []
+
+    def get_period_close(self, context: ActorContext, key: str, *, correlation_id: str | None = None) -> ServiceResponse:
+        self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
+        start, end = self._close_period(key)
+        correlation_id = self._correlation(correlation_id)
+        others = self._other_ledgers(context.tenant_id, start, end)
+
+        def query(state: StoreState) -> ServiceResponse:
+            view = self._close_view(state, context.tenant_id, start, end, others)
+            self._audit(state, context, "get_period_close", "period_close", view.current.id if view.current else None,
+                        correlation_id, "success", "internal")
+            return ServiceResponse(self._close_detail(view, context))
+
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
+
+    def approve_period_close(self, context: ActorContext, key: str, body: dict[str, Any], *, idempotency_key: str,
+                             correlation_id: str | None = None) -> ServiceResponse:
+        """Lock one version of the period. Open items stay open; the checker has to say why each one may wait."""
+        self._authorize(context, {FINANCE_CHECKER})
+        self._body(body, {"control_sha256", "disclosures", "reason_code", "review_evidence_id"},
+                   {"control_sha256", "disclosures", "reason_code", "review_evidence_id"})
+        start, end = self._close_period(key)
+        review_evidence_id = require_uuid(body["review_evidence_id"], "review_evidence_id")
+        if not self.evidence.exists(context.tenant_id, review_evidence_id):
+            raise ValidationError("review_evidence_id does not exist", code="evidence_not_found", field_name="review_evidence_id")
+        if not isinstance(body["disclosures"], list) or len(body["disclosures"]) > 20:
+            raise ValidationError("disclosures must be a list", field_name="disclosures")
+        disclosures: dict[str, dict[str, Any]] = {}
+        for index, row in enumerate(body["disclosures"]):
+            self._body(row, {"ledger", "treatment", "reason_code"}, {"ledger", "treatment", "reason_code"})
+            if row["treatment"] not in {"disclosed_open", "accrual_required"} or row["ledger"] in disclosures:
+                raise ValidationError("one treatment per open ledger is required", field_name=f"disclosures.{index}")
+            disclosures[str(row["ledger"])] = {name: str(row[name])[:80] for name in ("ledger", "treatment", "reason_code")}
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+        others = self._other_ledgers(context.tenant_id, start, end)
+
+        def mutate(state: StoreState) -> _Outcome:
+            view = self._close_view(state, context.tenant_id, start, end, others)
+            if context.actor_id in view.preparers:
+                raise ForbiddenError("the approver must differ from the people who prepared this period", code="maker_checker_violation")
+            if closing.locked_period(state, context.tenant_id, start, end):
+                raise ConflictError("this period already has an approved close", code="period_closed")
+            if view.blockers:
+                raise ConflictError("this period has unresolved differences: " + ", ".join(view.blockers), code="period_close_blocked")
+            if view.state == "revenue_pending":
+                raise ConflictError("revenue for this period is not posted yet", code="period_revenue_pending")
+            if view.control_sha256 != body["control_sha256"]:
+                raise ConflictError("the figures changed; review the period again", code="period_close_stale")
+            if set(disclosures) != set(view.open_ledgers):
+                raise ConflictError("every open ledger needs a decision: " + ", ".join(view.open_ledgers), code="period_close_disclosure_required")
+            self._add_close(state, PeriodClose(
+                id=new_id(), tenant_id=context.tenant_id, period_start=start, period_end=end, close_version=1, kind="close",
+                control=view.control(), control_sha256=view.control_sha256, disclosures=list(disclosures.values()), adjustments=[],
+                reason_code=str(body["reason_code"])[:80], review_evidence_id=review_evidence_id, approved_by=context.actor_id,
+                created_at=now,
+            ))
+            view = closing.evaluate(state, context.tenant_id, start, end, others=others)
+            return _Outcome(self._close_detail(view, context), 200, "period_close", view.current.id, None)
+
+        return self._run_command(context, "approve_period_close", idempotency_key, {"close_key": key, **body}, correlation_id, mutate)
+
+    @staticmethod
+    def _add_close(state: StoreState, row: PeriodClose) -> None:
+        state.period_closes[(row.tenant_id, row.id)] = row
+
+    def _append_close_version(self, state: StoreState, context: ActorContext, close: PeriodClose, adjustment: dict[str, Any],
+                              reason_code: str, evidence_id: str, now: datetime) -> None:
+        """The locked figures stay as approved. The new version adds what was corrected later and where it was booked."""
+        latest = max((row for (tenant, _), row in state.period_closes.items() if tenant == context.tenant_id
+                      and (row.period_start, row.period_end) == (close.period_start, close.period_end)), key=lambda row: row.close_version)
+        self._add_close(state, replace(
+            latest, id=new_id(), close_version=latest.close_version + 1, kind="correction", previous_id=latest.id,
+            adjustments=[*latest.adjustments, adjustment], reason_code=reason_code, review_evidence_id=evidence_id,
+            approved_by=context.actor_id, created_at=now,
+        ))
+
+    # ---- corrections of a closed period --------------------------------------
+
+    def list_period_corrections(self, context: ActorContext, *, state_filter: str | None = None, cursor: str | None = None,
+                                limit: int = 50, as_of: datetime | None = None, correlation_id: str | None = None) -> ServiceResponse:
+        self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
+        self._validate_finance_list_filters(state_filter, _CORRECTION_STATES, None, None, limit)
+        correlation_id = self._correlation(correlation_id)
+        snapshot_at = as_of or self._clock()
+
+        def query(state: StoreState) -> ServiceResponse:
+            rows = sorted((row for (tenant, _), row in state.period_corrections.items()
+                           if tenant == context.tenant_id and row.created_at <= snapshot_at
+                           and (state_filter is None or row.status == state_filter)
+                           and (cursor is None or row.id > cursor)), key=lambda row: row.id)
+            page = rows[:limit]
+            self._audit(state, context, "list_period_corrections", "period_correction", None, correlation_id, "success", "internal")
+            return ServiceResponse({
+                "items": [row.to_api(self._correction_actions(row, context)) for row in page],
+                "next_cursor": page[-1].id if len(rows) > limit else None,
+                "as_of": wire_time(snapshot_at),
+                "total_estimate": len(rows),
+            })
+
+        return self.repository.for_tenant(context.tenant_id).atomic(query)
+
+    def request_period_correction(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str,
+                                  correlation_id: str | None = None) -> ServiceResponse:
+        """Take back revenue that a closed period recognized by mistake, citing the original entry and new evidence."""
+        self._authorize(context, {FINANCE_OPERATOR})
+        fields = {"recognition_id", "amount", "reason_code", "evidence_asset_id"}
+        self._body(body, fields, fields)
+        recognition_id = require_uuid(body["recognition_id"], "recognition_id")
+        evidence_id = require_uuid(body["evidence_asset_id"], "evidence_asset_id")
+        amount, currency = parse_money(body["amount"], "amount")
+        if amount <= 0:
+            raise ValidationError("amount must be positive", field_name="amount")
+        if not self.evidence.exists(context.tenant_id, evidence_id):
+            raise ValidationError("evidence_asset_id does not exist", code="evidence_not_found", field_name="evidence_asset_id")
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+
+        def mutate(state: StoreState) -> _Outcome:
+            original = state.revenue_recognitions.get((context.tenant_id, recognition_id))
+            if original is None or original.reverses_id is not None:
+                raise NotFoundError("original recognition was not found")
+            if original.currency != currency:
+                raise ValidationError("amount currency must match the original entry", field_name="amount")
+            journal = state.journals[(context.tenant_id, state.journal_source_index[(context.tenant_id, "revenue", original.run_id)])]
+            lock = closing.locked_period(state, context.tenant_id, journal.accounting_date, journal.accounting_date + timedelta(days=1))
+            if lock is None:
+                raise ConflictError("the original period is still open", code="period_not_closed")
+            if amount > self._correctable(state, original):
+                raise ConflictError("the correction exceeds what is left of the original entry", code="correction_exceeds_original")
+            row = PeriodCorrection(
+                id=new_id(), tenant_id=context.tenant_id, recognition_id=recognition_id, original_journal_id=journal.id, close_id=lock.id,
+                amount=amount, currency=currency, reason_code=str(body["reason_code"])[:80], evidence_asset_id=evidence_id,
+                prepared_by=context.actor_id, created_at=now, updated_at=now,
+            )
+            state.period_corrections[(context.tenant_id, row.id)] = row
+            return _Outcome(row.to_api(self._correction_actions(row, context)), 201, "period_correction", row.id, row.version)
+
+        return self._run_command(context, "request_period_correction", idempotency_key, body, correlation_id, mutate)
+
+    def approve_period_correction(self, context: ActorContext, correction_id: str, body: dict[str, Any], *, expected_version: int | None,
+                                  idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
+        correction_id = require_uuid(correction_id, "correction_id")
+        self._authorize(context, {FINANCE_CHECKER})
+        self._body(body, {"decision", "reason_code", "review_evidence_id", "accounting_date"}, {"decision", "reason_code", "review_evidence_id"})
+        if body["decision"] not in {"approve", "reject"}:
+            raise ValidationError("decision is not supported", field_name="decision")
+        evidence_id = require_uuid(body["review_evidence_id"], "review_evidence_id")
+        if not self.evidence.exists(context.tenant_id, evidence_id):
+            raise ValidationError("review_evidence_id does not exist", code="evidence_not_found", field_name="review_evidence_id")
+        chosen = parse_date(body["accounting_date"], "accounting_date") if body.get("accounting_date") else None
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+
+        def mutate(state: StoreState) -> _Outcome:
+            row = state.period_corrections.get((context.tenant_id, correction_id))
+            if row is None:
+                raise NotFoundError("period correction was not found")
+            self._cas(row.version, expected_version)
+            if row.prepared_by == context.actor_id:
+                raise ForbiddenError("the approver must differ from the preparer", code="maker_checker_violation")
+            if row.status != "review_pending":
+                raise ConflictError("this correction was already decided", code="correction_not_pending")
+            row.version += 1
+            row.updated_at = now
+            row.approved_by = context.actor_id
+            if body["decision"] == "reject":
+                row.status = "rejected"
+                return _Outcome(row.to_api([]), 200, "period_correction", row.id, row.version)
+            original = state.revenue_recognitions[(context.tenant_id, row.recognition_id)]
+            if row.amount > self._correctable(state, original, ignoring=row.id):
+                raise ConflictError("the correction exceeds what is left of the original entry", code="correction_exceeds_original")
+            close = state.period_closes[(context.tenant_id, row.close_id)]
+            row.accounting_date = self._adjustment_date(state, context.tenant_id, chosen, close.period_end)
+            journal = self._post_journal(
+                state, source_type="correction", source_id=row.id, prepared_by=row.prepared_by, approved_by=context.actor_id,
+                lines=[JournalLine(1, "service_revenue", row.amount, Decimal("0")),
+                       JournalLine(2, "deferred_revenue_liability", Decimal("0"), row.amount)],
+                accounting_date=row.accounting_date, currency=row.currency, now=now, reverses_id=row.original_journal_id,
+            )
+            reversal = replace(
+                original, id=new_id(), recognition_key=f"correction:{row.id}", recognized_at=now, untaxed_amount=-row.amount,
+                confirmed_by=context.actor_id, commission_eligible=False, reverses_id=original.id,
+            )
+            state.revenue_recognitions[(context.tenant_id, reversal.id)] = reversal
+            state.recognition_key_index[(context.tenant_id, reversal.recognition_key)] = reversal.id
+            row.journal_id = journal.id
+            row.status = "posted"
+            self._append_close_version(state, context, close, {
+                "type": "period_correction", "id": row.id, "journal_id": journal.id, "accounting_date": wire_date(row.accounting_date),
+                "amount": money_to_api(-row.amount, row.currency),
+            }, str(body["reason_code"])[:80], evidence_id, now)
+            return _Outcome(row.to_api([]), 200, "period_correction", row.id, row.version)
+
+        return self._run_command(context, "approve_period_correction", idempotency_key, {"correction_id": correction_id, **body}, correlation_id, mutate)
+
+    @staticmethod
+    def _correctable(state: StoreState, original: RevenueRecognition, *, ignoring: str | None = None) -> Decimal:
+        """What neither a refund nor another correction has taken back yet."""
+        tenant = original.tenant_id
+        taken = -sum((row.untaxed_amount for (owner, _), row in state.revenue_recognitions.items()
+                      if owner == tenant and row.reverses_id == original.id), Decimal("0"))
+        pending = sum((row.amount for (owner, _), row in state.period_corrections.items()
+                       if owner == tenant and row.recognition_id == original.id and row.status == "review_pending" and row.id != ignoring),
+                      Decimal("0"))
+        refunded = sum((item.earned_reversal_amount for (owner, _), refund in state.refunds.items()
+                        if owner == tenant and refund.status != "rejected" for item in refund.allocations
+                        if item.recognition_id == original.id), Decimal("0"))
+        return original.untaxed_amount - taken - pending - refunded
+
+    @staticmethod
+    def _correction_actions(row: PeriodCorrection, context: ActorContext) -> list[str]:
+        if row.status == "review_pending" and FINANCE_CHECKER in context.roles and context.actor_id != row.prepared_by:
+            return ["approve_period_correction"]
+        return []
 
     def get_accounting_export(self, context: ActorContext, export_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         export_id = require_uuid(export_id, "export_id")
@@ -2512,17 +2860,9 @@ class FinanceControlService:
         if source_type == "refund":
             refund = next((r for (_, rid), r in state.refunds.items() if rid == source_id), None)
             return refund.tenant_id if refund else None
+        if source_type == "correction":
+            return next((row.tenant_id for (_, uid), row in state.period_corrections.items() if uid == source_id), None)
         return None
-
-    def _invoice_recognized_total(self, state: StoreState, tenant_id: str, invoice_id: str) -> Decimal:
-        total = Decimal("0")
-        for (tenant, _), recognition in state.revenue_recognitions.items():
-            if tenant != tenant_id:
-                continue
-            schedule = state.service_schedules.get((tenant_id, recognition.schedule_id))
-            if schedule and schedule.invoice_id == invoice_id:
-                total += recognition.untaxed_amount
-        return total
 
     def _collect_evidence_refs(self, state: StoreState, tenant_id: str, scope: str, subject_id: str) -> list[EvidenceExportManifestEntry]:
         entries: list[EvidenceExportManifestEntry] = []
@@ -2636,7 +2976,7 @@ class FinanceControlService:
 
     @staticmethod
     def _reconciliation_actions(item: ReconciliationItem, context: ActorContext) -> list[str]:
-        if item.status in {"open", "investigating"} and FINANCE_CHECKER in context.roles:
+        if item.status != "resolved" and FINANCE_CHECKER in context.roles and context.actor_id != item.created_by:
             return ["resolve_reconciliation_item"]
         return []
 

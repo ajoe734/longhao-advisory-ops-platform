@@ -19,6 +19,8 @@ from .domain import (
     ModuleAuditEvent,
     OutboxEvent,
     Payment,
+    PeriodClose,
+    PeriodCorrection,
     ReconciliationItem,
     Refund,
     RefundIntent,
@@ -56,6 +58,8 @@ class StoreState:
     reconciliation_items: dict[tuple[str, str], ReconciliationItem] = field(default_factory=dict)
     service_schedules: dict[tuple[str, str], ServiceSchedule] = field(default_factory=dict)
     revenue_runs: dict[tuple[str, str], RevenueRun] = field(default_factory=dict)
+    period_closes: dict[tuple[str, str], PeriodClose] = field(default_factory=dict)
+    period_corrections: dict[tuple[str, str], PeriodCorrection] = field(default_factory=dict)
     revenue_run_key_index: dict[tuple[str, str], str] = field(default_factory=dict)
     revenue_recognitions: dict[tuple[str, str], RevenueRecognition] = field(default_factory=dict)
     recognition_key_index: dict[tuple[str, str], str] = field(default_factory=dict)

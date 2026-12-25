@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .domain import DependencyUnavailableError
+
+if TYPE_CHECKING:
+    from .closing import OpenLedger
 
 
 @dataclass(frozen=True)
@@ -147,3 +150,37 @@ class ExportFilePort(Protocol):
     is_fake: bool
 
     def store(self, tenant_id: str, export_sha256: str, export_format: str, journals: list[dict[str, Any]]) -> str: ...
+
+
+class RecognitionPolicyPort(Protocol):
+    is_fake: bool
+
+    def approved(self, tenant_id: str, policy_version: str) -> bool: ...
+
+
+class FakeRecognitionPolicies:
+    """The synthetic world treats its one policy as approved. That is not a company decision."""
+
+    is_fake = True
+
+    def __init__(self, *versions: str) -> None:
+        self._approved = set(versions)
+
+    def approved(self, tenant_id: str, policy_version: str) -> bool:
+        return policy_version in self._approved
+
+
+class PayerCheckPort(Protocol):
+    """Answers only whether the restricted check on this payment ended with clearance, never why."""
+
+    is_fake: bool
+
+    def cleared(self, tenant_id: str, payment_id: str) -> bool: ...
+
+
+class LedgerSourcePort(Protocol):
+    """Open items of the sub-ledgers other modules own, such as payables and commission payouts."""
+
+    is_fake: bool
+
+    def open_items(self, tenant_id: str, period_start: date, period_end: date) -> list[OpenLedger]: ...
