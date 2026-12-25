@@ -36,6 +36,8 @@ const rpc = message => queue = queue.then(async () => {
 });
 
 const people = {};
+const routes = { FinanceExpenditureScreen: "/finance/expenditure", FinanceCloseScreen: "/finance/close",
+  FinanceReconciliationScreen: "/finance/reconciliation" };
 async function mount(t) {
   const world = await rpc({ start: true });
   const { body } = await rpc({ method: "GET", path: "/internal/platform/dev-identities", headers: {} });
@@ -58,10 +60,10 @@ async function mount(t) {
   const ui = {
     main, calls, prompts, world, settle, text: () => main.textContent, drop: test => { drop = test; },
     posts: () => calls.filter(call => call.method === "POST" && call.path.startsWith("/api/v1")),
-    async open(who, search = "view=expenditure", screen = "FinanceCloseScreen") {
+    async open(who, search = "", screen = "FinanceExpenditureScreen") {
       const fetcher = as(who);
       await act(async () => root.render(createElement(screens[screen], {
-        key: who + search + Math.random(), path: "/finance/close", template: "/finance/close", search, fetcher, identity: people[who] })));
+        key: who + search + Math.random(), path: routes[screen], template: routes[screen], search, fetcher, identity: people[who] })));
       await settle();
     },
     button: (label, scope = main) => [...scope.querySelectorAll("button")].find(row => row.textContent === label),
@@ -122,7 +124,7 @@ test("a received voucher becomes a claim whose detail opens for its maker", asyn
   const [row] = await ui.list("payables");
   assert.equal(row.purpose, "合成資料授權");
   assert.equal(ui.main.querySelectorAll("article").length, 2, "a claimed voucher leaves the inbox");
-  await ui.open("finance-operator", "view=expenditure&item=" + row.payable_id);
+  await ui.open("finance-operator", "item=" + row.payable_id);
   assert.match(ui.text(), /待補憑證或驗收.*待歸集/);
   assert.ok(ui.button("核對憑證與驗收"));
 });
@@ -130,12 +132,12 @@ test("a received voucher becomes a claim whose detail opens for its maker", asyn
 test("payment: the maker cannot release, an unknown result can only be looked up, then the bank line is shown", async t => {
   const ui = await mount(t);
   const payable = await ui.approved(2);
-  await ui.open("finance-operator", "view=expenditure&tab=batches");
+  await ui.open("finance-operator", "tab=batches");
   await ui.fill({ ["pay:" + payable.payable_id]: true, date: "2026-12-31" });
   await ui.click("建立付款批次並送覆核");
   const [batch] = await ui.list("payment-batches");
-  assert.equal(window.location.hash, "#/finance/close?view=expenditure&tab=batches&item=" + batch.id);
-  const search = "view=expenditure&tab=batches&item=" + batch.id;
+  assert.equal(window.location.hash, "#/finance/expenditure?tab=batches&item=" + batch.id);
+  const search = "tab=batches&item=" + batch.id;
   await ui.open("finance-operator", search);
   assert.match(ui.text(), /\*\*\*\*1003.*等待非製單人/);
   assert.ok(!ui.button("送出批次決定"));
@@ -161,7 +163,7 @@ test("a payment the rail never ran is resent only by the checker, with proof", a
   const made = await ui.send("finance-operator", "payment-batches", 0, { payable_ids: [payable.payable_id], planned_payment_date: "2026-12-31" });
   await ui.send("finance-checker", `payment-batches/${made.id}/approval`, 1, { decision: "approve", reason_code: "ok" });
   await rpc({ rail: { status: "not_executed" } });
-  const search = "view=expenditure&tab=batches&item=" + made.id;
+  const search = "tab=batches&item=" + made.id;
   await ui.open("finance-operator", search);
   await ui.click("查原出款");
   assert.match(ui.text(), /確認未執行.*等待覆核員核准重送/);
@@ -178,7 +180,7 @@ test("a payment the rail never ran is resent only by the checker, with proof", a
 test("a lost answer locks the form and the original key brings the same batch back", async t => {
   const ui = await mount(t);
   const payable = await ui.approved(0);
-  await ui.open("finance-operator", "view=expenditure&tab=batches");
+  await ui.open("finance-operator", "tab=batches");
   await ui.fill({ ["pay:" + payable.payable_id]: true, date: "2026-12-31" });
   ui.drop((path, init) => init.method === "POST");
   await ui.click("建立付款批次並送覆核");
@@ -195,7 +197,7 @@ test("a lost answer locks the form and the original key brings the same batch ba
 test("a refused command says what to do and keeps the form open", async t => {
   const ui = await mount(t);
   const payable = await ui.approved(0);
-  await ui.open("finance-operator", "view=expenditure&tab=batches");
+  await ui.open("finance-operator", "tab=batches");
   await ui.send("finance-operator", "payment-batches", 0, { payable_ids: [payable.payable_id], planned_payment_date: "2026-12-31" });
   await ui.fill({ ["pay:" + payable.payable_id]: true, date: "2026-12-31" });
   await ui.click("建立付款批次並送覆核");
@@ -206,7 +208,7 @@ test("a refused command says what to do and keeps the form open", async t => {
 test("cost: missing usage stays unallocated, then a new version is approved by someone else", async t => {
   const ui = await mount(t);
   const payable = await ui.approved(0);
-  await ui.open("finance-operator", "view=expenditure&tab=costs");
+  await ui.open("finance-operator", "tab=costs");
   await act(async () => {
     const select = [...ui.main.querySelectorAll("select")].at(-1);
     Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set.call(select, payable.payable_id);
@@ -221,7 +223,7 @@ test("cost: missing usage stays unallocated, then a new version is approved by s
   await ui.click("另立方法版本", card);
   assert.match(ui.text(), /待異人覆核.*第 2 版.*8000\.00 TWD.*4000\.00 TWD/);
   assert.ok(!ui.button("送出分攤決定"));
-  await ui.open("finance-checker", "view=expenditure&tab=costs");
+  await ui.open("finance-checker", "tab=costs");
   await ui.fill({ reason: "basis_checked" });
   await ui.click("送出分攤決定");
   assert.match(ui.text(), /12000\.00 TWD · 已核准.*歷次方法 1/);
@@ -233,13 +235,13 @@ test("a deposit refund stays a request until the checker adds outside proof", as
   const made = await ui.send("finance-operator", "deposits", 0, { payable_id: payable.payable_id, name: "合成保證金",
     custodian_id: people["finance-operator"].actor_id, maturity_date: "2027-01-31", reason_code: "register", evidence_asset_id: await ui.proof() });
   await ui.send("finance-checker", `deposits/${made.id}/approval`, 1, { decision: "approve", reason_code: "ok" });
-  await ui.open("finance-operator", "view=expenditure&tab=deposits");
+  await ui.open("finance-operator", "tab=deposits");
   const card = ui.main.querySelector("article");
   await ui.fill({ amount: "52500.00", reason: "lease_end" }, card);
   await ui.click("登錄合成附件", card);
   await ui.click("送核異動", card);
   assert.match(ui.text(), /異動待核.*帳面餘額52500\.00 TWD.*待核異動：保證金退回 52500\.00 TWD.*核准前不生效/);
-  await ui.open("finance-checker", "view=expenditure&tab=deposits");
+  await ui.open("finance-checker", "tab=deposits");
   await ui.fill({ reason: "checked" });
   await ui.click("送出覆核決定");
   assert.match(ui.text(), /核准處分或退回須附外部證明/);
@@ -259,7 +261,7 @@ test("someone without a finance role sees no finance data and sends nothing", as
 test("a failed list is never shown as an empty one", async t => {
   const ui = await mount(t);
   ui.drop(path => path.startsWith(root + "budgets"));
-  await ui.open("finance-operator", "view=expenditure&tab=budgets");
+  await ui.open("finance-operator", "tab=budgets");
   assert.match(ui.main.querySelector('[role="alert"]').textContent, /操作失敗/);
   assert.doesNotMatch(ui.text(), /尚無預算/);
   await ui.click("重新整理");
@@ -269,7 +271,7 @@ test("a failed list is never shown as an empty one", async t => {
 test("close: a batch is posted by the checker, and open payables must be explained before sign-off", async t => {
   const ui = await mount(t);
   await ui.approved(0);
-  await ui.open("finance-operator", "");
+  await ui.open("finance-operator", "", "FinanceCloseScreen");
   const now = new Date(), start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString().slice(0, 10);
   const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString().slice(0, 10);
   await ui.fill({ start, end, policy: "not-approved" });
@@ -281,7 +283,7 @@ test("close: a batch is posted by the checker, and open payables must be explain
   assert.match(ui.text(), /已試算 0 筆/);
 
   const search = "period=" + encodeURIComponent(start + ":" + end);
-  await ui.open("finance-checker", search);
+  await ui.open("finance-checker", search, "FinanceCloseScreen");
   assert.match(ui.text(), /待認列過帳.*應付、出款未知或成本待歸集未決 1 筆.*尚無來源可查：獎金批次未決。不代表沒有未決項目/);
   assert.ok(!ui.button("核准並鎖定關帳版本"));
   const run = ui.main.querySelector("article");
@@ -298,20 +300,19 @@ test("close: a batch is posted by the checker, and open payables must be explain
   assert.ok(!ui.button("核准並鎖定關帳版本"));
 });
 
-const differences = "view=differences&item=";
 const s151 = "FinanceReconciliationScreen";
 
 test("differences: three sources side by side, and only the checker decides", async t => {
   const ui = await mount(t);
   const { payment } = await rpc({ receipt: "1000" });
   const [row] = await ui.list("reconciliation-items");
-  await ui.open("finance-operator", differences + row.id, s151);
+  await ui.open("finance-operator", "item=" + row.id, s151);
   assert.match(ui.text(), /短收或溢收1050 TWD1000 TWD-50 TWD/);
   assert.match(ui.text(), /契約應收金流交易銀行結算.*待銀行結算，不能視為已入帳/);
   assert.ok(ui.text().includes(payment));
   assert.match(ui.text(), /須由匯入人以外的財務覆核員決定/);
   assert.ok(!ui.button("提交處理決定"));
-  await ui.open("finance-checker", differences + row.id, s151);
+  await ui.open("finance-checker", "item=" + row.id, s151);
   await ui.fill({ decision: "match", reason: "try_match" });
   await ui.click("登錄合成附件");
   await ui.click("提交處理決定");
@@ -323,7 +324,7 @@ test("differences: a competing decision keeps the draft and must be compared fir
   const ui = await mount(t);
   await rpc({ receipt: "1100" });
   const [row] = await ui.list("reconciliation-items");
-  await ui.open("finance-checker", differences + row.id, s151);
+  await ui.open("finance-checker", "item=" + row.id, s151);
   await ui.fill({ decision: "reject", reason: "my_draft" });
   await ui.click("登錄合成附件");
   await rpc({ decide: "reject" });
@@ -343,7 +344,7 @@ test("differences: another payer is sent to the restricted check without showing
   const ui = await mount(t);
   await rpc({ receipt: "1050", payer: true });
   const [row] = await ui.list("reconciliation-items");
-  await ui.open("finance-checker", differences + row.id, s151);
+  await ui.open("finance-checker", "item=" + row.id, s151);
   assert.match(ui.text(), /付款人待核對.*核實前不入帳。此頁不顯示檢核內容/);
   assert.ok(ui.button("轉受限檢核"));
   assert.doesNotMatch(ui.text(), /synthetic-other-payer/);
@@ -352,7 +353,7 @@ test("differences: another payer is sent to the restricted check without showing
 test("differences: an outage is not shown as zero", async t => {
   const ui = await mount(t);
   ui.drop(path => path.startsWith(root + "reconciliation-items"));
-  await ui.open("finance-operator", "view=differences", s151);
+  await ui.open("finance-operator", "", s151);
   assert.match(ui.main.querySelector('[role="alert"]').textContent, /操作失敗/);
   assert.doesNotMatch(ui.text(), /沒有差異/);
   await ui.click("重新整理");

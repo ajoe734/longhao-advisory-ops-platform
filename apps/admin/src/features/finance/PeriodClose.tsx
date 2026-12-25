@@ -42,11 +42,11 @@ const runStates: Record<string, string> = {
   queued: "排程中", calculated: "可覆核", review_pending: "待覆核", approved: "已核准", posted: "已入帳", failed: "已退回",
 };
 const ledgers: Record<string, [string, string]> = {
-  reconciliation: ["收款差異", "#/finance/reconciliation?view=differences"],
-  unsettled_receipts: ["收款待銀行結算", "#/finance/reconciliation?view=differences"],
+  reconciliation: ["收款差異", "#/finance/reconciliation"],
+  unsettled_receipts: ["收款待銀行結算", "#/finance/reconciliation"],
   revenue_basis: ["認列依據不足", "#/finance/revenue"], refunds: ["退款未決", "#/finance/refunds"],
-  payables: ["應付、出款未知或成本待歸集", "#/finance/close?view=expenditure"],
-  accruals: ["已核准未付款，須判斷估列", "#/finance/close?view=expenditure&tab=batches"], commission_payouts: ["獎金批次未決", "#/commissions"],
+  payables: ["應付、出款未知或成本待歸集", "#/finance/expenditure"],
+  accruals: ["已核准未付款，須判斷估列", "#/finance/expenditure?tab=batches"], commission_payouts: ["獎金批次未決", "#/commissions"],
 };
 const blockers: Record<string, string> = {
   reconciliation_open: "收款差異未解", journal_unbalanced: "分錄借貸不平", revenue_run_returned: "認列批次遭退回，須重算",
@@ -79,7 +79,7 @@ export function CloseWorkspace({ fetcher, identity, period }: Props & { period: 
           <tbody>{items.map(row => <tr key={row.close_key} aria-selected={row.close_key === period}>
             <td><a href={"#/finance/close?period=" + encodeURIComponent(row.close_key)}>{row.period_start} 至 {row.period_end}</a></td>
             <td>{states[row.state] ?? row.state}</td>
-            <td><a href="#/finance/reconciliation?view=differences">{row.unresolved_reconciliation_count}</a></td>
+            <td><a href="#/finance/reconciliation">{row.unresolved_reconciliation_count}</a></td>
             <td>{row.revenue_run_ids.length}</td><td>{row.accounting_export_ids.length}</td>
           </tr>)}</tbody>
         </table>}

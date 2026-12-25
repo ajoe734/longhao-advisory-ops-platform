@@ -1,5 +1,5 @@
 /** Parts every finance work page shares: one record, one paged list and one command form. */
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { ActionError, describe } from "../../screens/common";
 import { useDraft } from "../../shell/drafts";
 import { attachSyntheticEvidence, idempotencyKey } from "../../shell/runtime";
@@ -76,6 +76,9 @@ function explain(failure: unknown) {
   return (Object.hasOwn(guidance, code) ? guidance[code] : "") + describe(failure);
 }
 
+/** Values a kept draft gives back to fields that hold their own state, and how such a field reports a new value. */
+const DraftFields = createContext<{ saved: Record<string, string>; keep: (name: string, value: string) => void } | null>(null);
+
 export function FinanceCommandForm({ children, label, run, draftKey, impact }: {
   draftKey?: string;
   impact?: Parameters<typeof confirmImpact>[0] | ((body: FormData) => Parameters<typeof confirmImpact>[0]);
@@ -106,11 +109,11 @@ export function FinanceCommandForm({ children, label, run, draftKey, impact }: {
     if (busy || unknown || (impact && !confirmImpact(typeof impact === "function" ? impact(body) : impact))) return;
     void send(body, idempotencyKey("finance"), new Date().toISOString());
   };
+  const saved: Record<string, string> = draftKey && draft ? JSON.parse(draft) : {};
   return <form onSubmit={submit} onChange={event => {
     if (draftKey) saveDraft(JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))));
   }} ref={form => {
     if (!form || !draftKey || !draft || busy) return;
-    const saved: Record<string, string> = JSON.parse(draft);
     for (const field of form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input[name], select[name]")) {
       const value = saved[field.name];
       if (typeof value === "string") field.value = value;
@@ -120,7 +123,9 @@ export function FinanceCommandForm({ children, label, run, draftKey, impact }: {
     {unknown && <StatePanel kind="unknown" request={unknown.key} owner="財會" sent={unknown.sent} last={unknown.last}
       guidance="查詢會以同一編號取回原結果，不會重複執行。"
       query={busy ? undefined : () => void send(unknown.body, unknown.key, unknown.sent)} />}
-    <fieldset disabled={busy || !!unknown}>{children}<button type="submit">{label}</button></fieldset>
+    <DraftFields.Provider value={{ saved, keep: (name, value) => { if (draftKey) saveDraft(JSON.stringify({ ...saved, [name]: value })); } }}>
+      <fieldset disabled={busy || !!unknown}>{children}<button type="submit">{label}</button></fieldset>
+    </DraftFields.Provider>
   </form>;
 }
 
@@ -128,11 +133,12 @@ export function FinanceCommandForm({ children, label, run, draftKey, impact }: {
 export function EvidenceField({ fetcher, name, label, required = true }: {
   fetcher: typeof fetch; name: string; label: string; required?: boolean;
 }) {
-  const [value, setValue] = useState("");
+  const draft = useContext(DraftFields);
+  const [value, setValue] = useState(() => draft?.saved[name] ?? "");
   const [error, setError] = useState<string | null>(null);
   return <div>
     <label>{label} <input name={name} value={value} required={required} onChange={event => setValue(event.target.value)} /></label>
-    <button type="button" onClick={() => attachSyntheticEvidence(fetcher, label).then(id => { setValue(id); setError(null); },
+    <button type="button" onClick={() => attachSyntheticEvidence(fetcher, label).then(id => { setValue(id); draft?.keep(name, id); setError(null); },
       failure => setError(describe(failure)))}>登錄合成附件</button>
     <ActionError error={error} />
   </div>;

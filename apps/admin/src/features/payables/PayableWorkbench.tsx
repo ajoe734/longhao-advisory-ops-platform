@@ -73,13 +73,13 @@ function Details({ row }: { row: Payable }) {
       <div><dt>應付案件</dt><dd>{row.payable_id}</dd></div>
       <div><dt>案件版本</dt><dd>{row.version}（ETag {row.etag}）</dd></div>
       <div><dt>付款</dt><dd>{payments[row.payment_status]}{row.payment_batch_id && <> · <a
-        href={"#/finance/close?view=expenditure&tab=batches&item=" + row.payment_batch_id}>原付款批次</a></>}</dd></div>
+        href={"#/finance/expenditure?tab=batches&item=" + row.payment_batch_id}>原付款批次</a></>}</dd></div>
       <div><dt>成本歸集</dt><dd>{costs[row.cost_status]}</dd></div>
       <div><dt>製單人</dt><dd>{row.created_by}</dd></div>
       <div><dt>核准人</dt><dd>{row.approved_by ?? "尚未核准"}</dd></div>
     </dl>
     {row.similar_payable_ids.length > 0 && <p role="alert">疑似重複憑證，請先比對既有應付：{row.similar_payable_ids.map(other =>
-      <a key={other} href={"#/finance/close?view=expenditure&item=" + other}>{other} </a>)}</p>}
+      <a key={other} href={"#/finance/expenditure?item=" + other}>{other} </a>)}</p>}
     <Evidence row={row} />
     <details><summary>歷次核對前的覆核紀錄（{row.previous_reviews.length}）</summary>
       {row.previous_reviews.map(prior => <section key={prior.version}>

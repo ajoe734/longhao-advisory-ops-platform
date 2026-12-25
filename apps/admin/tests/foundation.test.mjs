@@ -387,12 +387,14 @@ async function reconciliationPage(t, path) {
   const sources = [];
   const rows = ["first", "second", "third"].map(id => ({ id, version: 1, state: "open",
     difference_type: "amount_mismatch", expected_amount: amount, actual_amount: amount,
+    difference_amount: { amount: { first: "1", second: "2", third: "3" }[id], currency: "TWD" },
     allowed_actions: ["resolve_reconciliation_item"] }));
   await mount(t, ["finance_checker"], path, async url => {
     if (url === "/work-items") return Response.json({ items: rows.map(({ id }) => ({
       ...item, work_item_id: "finance-reconciliation:" + id, title: id, status: "in_progress",
       assigned_to_other: false, open_path: "/finance/reconciliation?item=" + id,
     })) });
+    if (url === "/internal/platform/world/assets") return Response.json({ asset_id: "synthetic-asset" }, { status: 201 });
     if (url.includes("?limit=30")) return Response.json(url.includes("cursor=next")
       ? { items: rows.slice(2) } : { items: rows.slice(0, 2), next_cursor: "next" });
     const id = url.match(/^\/finance\/reconciliation-items\/([^/]+)\/source$/)?.[1];
@@ -412,21 +414,22 @@ test("work opens the selected source beyond page one and returns to the exact ro
   await until(() => button("下一頁"));
   await until(() => find(reason));
   assert.deepEqual(sources, ["third"]);
-  assert.equal(find(".screen h3").textContent, "差異 third");
+  const opened = () => find('[aria-label="收款差異明細"] strong').textContent;
+  assert.equal(opened(), "差額 3 TWD");
   button("下一頁").click();
-  await until(() => document.querySelectorAll("tbody tr").length === 1);
-  assert.equal(find(".screen h3").textContent, "差異 third");
+  await until(() => find("tbody").rows.length === 1);
+  assert.equal(opened(), "差額 3 TWD");
   find(".return-worklist").click();
   await until(() => document.activeElement.id === "finance-reconciliation:third");
   for (const code of [403, 404]) {
     window.location.hash = "/finance/reconciliation?item=" + code;
     await until(() => find(".action-error")?.textContent.includes("case-" + code));
-    assert.equal(find('[aria-label="差異原始證據"]'), null);
+    assert.equal(find('[aria-label="收款差異明細"]'), null);
     assert.equal(find(reason), null);
   }
 });
 
-test("legacy reconciliation route, same-row refresh and switching rows preserve only chosen drafts", async t => {
+test("the reconciliation queue, same-row refresh and switching rows preserve only chosen drafts", async t => {
   const { sources, rows } = await reconciliationPage(t, "/finance/reconciliation");
   await until(() => button("查看來源"));
   assert.deepEqual(sources, []);
@@ -440,9 +443,12 @@ test("legacy reconciliation route, same-row refresh and switching rows preserve 
   };
   await select(0);
   change(reason, "first draft");
+  button("登錄合成附件").click();
+  await until(() => find('[name="evidence"]').value === "synthetic-asset");
   await select(0);
   assert.equal(prompts.length, 1);
   assert.equal(find(reason).value, "first draft");
+  assert.equal(find('[name="evidence"]').value, "synthetic-asset");
   await select(1);
   assert.equal(find(reason).value, "");
   change(reason, "second draft");

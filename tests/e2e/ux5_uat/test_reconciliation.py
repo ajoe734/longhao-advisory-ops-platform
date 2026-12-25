@@ -36,7 +36,7 @@ def exercise(client, actors, world, width):
     before = counters()
     started = datetime.now(UTC).isoformat()
     steps = []
-    queue = "/api/v1/finance/reconciliation-items?limit=30"
+    queue = "/api/v1/finance/reconciliation-items?limit=30&state=open"
     source = world.originals["source"]
     detail = f"/api/v1/finance/reconciliation-items/{world.identifier}/source"
     linked = ENTRY + "?item=" + world.identifier
@@ -208,7 +208,7 @@ for (const phases of [[list, source, linked], [reload, denied]]) {
         assert.deepEqual(errors, []);
         const mounted = screen() && (step === source || previous !== screen());
         const loaded = step === denied ? screen()?.querySelectorAll('[role="alert"]').length === 2 :
-          screen()?.querySelector("tbody tr") && (step === list || screen().querySelector("dl"));
+          screen()?.querySelector("tbody tr") && (step === list || screen().querySelector('[aria-label="收款差異明細"] table'));
         if (mounted && loaded && !pending.length) break;
         await delay(10);
       }
@@ -293,10 +293,10 @@ def test_reject_mixed_or_changed_world(tmp_path, observations, field, value):
     ("reload.http.1.body.item.id", receipt.TENANT), ("list.http.0.body.items", []),
     ("list.http.0.body.as_of", "2000-01-01T00:00:00Z"), ("list.http.0.body.items.0.version", 2),
     ("reload.http.1.body.statement_line.provider_transaction_ref", "other"),
-    ("reload.http.1.body.statement_line.fee.amount", "0"), ("source.view.fields.0.1", "other"),
-    ("source.view.fields.3.1", "1200 TWD ／ 24 TWD ／ 1200 TWD"), ("source.view.sha256", []),
+    ("reload.http.1.body.statement_line.fee.amount", "0"), ("source.view.fields.0.3", "other"),
+    ("source.view.fields.1.3", "總額 1200 TWD費用 24 TWD ／ 淨額 1200 TWD"), ("source.view.sha256", []),
     ("source.view.fields", None), ("source.view.hidden", 1), ("list.view.rows.0.1", "1200 TWD"),
-    ("list.view.rows.0.2", "1176 TWD"), ("denied.http.1.status", 200),
+    ("list.view.rows.0.2", "1176 TWD"), ("list.view.rows.0.3", "0 TWD"), ("list.view.rows.0.6", "財務覆核員"), ("denied.http.1.status", 200),
     ("denied.view.alerts", []), ("denied.view.deniedText", "ptx-unknown01"),
     ("read_requests", 9), ("write_requests", 1), ("external_requests", 1), ("after.assets", 0),
     ("no checks", None), ("replay", None), ("resolution", None), ("version", None), ("extra row", None),
@@ -320,7 +320,7 @@ def test_reject_even_rehashed_exchange(tmp_path, observations, field, value):
     elif field == "extra row":
         steps["list"]["http"][0]["body"]["items"].append(http["body"]["item"])
     elif field == "action":
-        steps["source"]["view"]["buttons"].append(["儲存差異覆核", False])
+        steps["source"]["view"]["buttons"].append(["提交處理決定", False])
     elif field == "provider":
         world["before"]["submit_calls"] = world["after"]["submit_calls"] = 1
     elif field == "reused picture":

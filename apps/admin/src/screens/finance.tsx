@@ -4,16 +4,16 @@ import { useState } from "react";
 import { ActionError, IdLookup, type ScreenProps } from "./common";
 import { CommissionsScreen } from "./operations";
 import { routeParam } from "../shell/runtime";
-import type { ReconciliationItem, Refund, RevenueRun } from "../features/finance_control/types";
+import type { Refund, RevenueRun } from "../features/finance_control/types";
 import {
-  financeRequest, type CommissionRefundTrace, type PaymentTrace, type ReconciliationSource, type RefundImpact,
+  financeRequest, type CommissionRefundTrace, type PaymentTrace, type RefundImpact,
 } from "../features/finance/api";
 import { Differences } from "../features/finance/Differences";
 import { ExpenditureWorkspace } from "../features/finance/Expenditure";
 import { CloseWorkspace } from "../features/finance/PeriodClose";
 import { FinanceCommandForm, List, Lookup, useFinanceRecord } from "../features/finance/workspace";
 import { RefundDraft } from "../features/finance/RefundDraft";
-import { AllocationTable, money, PaymentDetails, StatementDetails } from "../features/finance/TraceDetails";
+import { AllocationTable, money, PaymentDetails } from "../features/finance/TraceDetails";
 
 function PaymentLookup({ fetcher, draft }: { fetcher: typeof fetch; draft?: boolean }) {
   const [id, setId] = useState("");
@@ -27,12 +27,13 @@ function PaymentLookup({ fetcher, draft }: { fetcher: typeof fetch; draft?: bool
   </section>;
 }
 
-function FinanceWorkspaceNavigation({ current }: { current: "reconciliation" | "refunds" | "revenue" | "close" }) {
+function FinanceWorkspaceNavigation({ current }: { current: "reconciliation" | "refunds" | "revenue" | "close" | "expenditure" }) {
   const entries = [
     { key: "reconciliation", href: "#/finance/reconciliation", label: "收款與對帳" },
     { key: "refunds", href: "#/finance/refunds", label: "退款案件" },
     { key: "revenue", href: "#/finance/revenue", label: "收入認列" },
     { key: "close", href: "#/finance/close", label: "月結與匯出" },
+    { key: "expenditure", href: "#/finance/expenditure", label: "支出與應付" },
     { key: "commissions", href: "#/commissions", label: "獎金調整" },
   ] as const;
   return <nav className="finance-workspace-nav" aria-label="財會工作台">
@@ -40,67 +41,11 @@ function FinanceWorkspaceNavigation({ current }: { current: "reconciliation" | "
   </nav>;
 }
 
-export function FinanceReconciliationScreen(props: ScreenProps) {
-  const query = new URLSearchParams(props.search);
-  // The Windows and Chrome probes pin the plain route word by word, so the full S15.1 page opens beside it.
-  if (query.get("view") === "differences") {
-    return <>
-      <FinanceWorkspaceNavigation current="reconciliation" />
-      <Differences fetcher={props.fetcher} item={query.get("item")} />
-      <PaymentLookup fetcher={props.fetcher} />
-    </>;
-  }
-  return <ReconciliationQueue {...props} />;
-}
-
-function ReconciliationQueue({ fetcher, search }: ScreenProps) {
-  const [id, setId] = useState(() => new URLSearchParams(search).get("item") ?? "");
-  const path = "/finance/reconciliation-items/" + encodeURIComponent(id);
-  const { record, error, reload } = useFinanceRecord<ReconciliationSource>(fetcher, id ? path + "/source" : null);
-  const source = record?.value.item.id === id ? record.value : null;
+export function FinanceReconciliationScreen({ fetcher, search }: ScreenProps) {
   return <>
     <FinanceWorkspaceNavigation current="reconciliation" />
+    <Differences fetcher={fetcher} item={new URLSearchParams(search).get("item")} />
     <PaymentLookup fetcher={fetcher} />
-    <section className="panel">
-      <h2>PSP 與銀行差異</h2>
-      <List<ReconciliationItem> fetcher={fetcher} path="/finance/reconciliation-items">{items =>
-        <table className="m14-table-scroll">
-          <thead><tr><th>差異</th><th>應收</th><th>實收</th><th>狀態</th><th>明細</th></tr></thead>
-          <tbody>{items.map(row => <tr key={row.id}>
-            <td>{row.difference_type}</td><td>{money(row.expected_amount)}</td><td>{money(row.actual_amount)}</td>
-            <td>{row.state}</td><td><button onClick={() => row.id === id ? reload() : setId(row.id)}>查看來源</button></td>
-          </tr>)}</tbody>
-        </table>}
-      </List>
-      <ActionError error={error} />
-      {id && !record && !error && <StatePanel kind="loading" title="查詢差異原始證據中…" />}
-      {source && record && <section aria-label="差異原始證據">
-        <h3>差異 {source.item.id}</h3>
-        <p>狀態 {source.item.state} · 覆核人 {source.item.resolved_by ?? "尚未覆核"}</p>
-        {source.resolution_evidence_asset_id && <p>覆核證據 {source.resolution_evidence_asset_id}</p>}
-        {source.statement_line ? <StatementDetails line={source.statement_line} /> : <p>無清算來源索引。</p>}
-        {source.original_payment && <PaymentDetails trace={source.original_payment} />}
-        {source.item.allowed_actions.includes("resolve_reconciliation_item") &&
-          <FinanceCommandForm key={`${source.item.id}:${source.item.version}`} draftKey={`resolution:${source.item.id}:${source.item.version}:${record.etag}`} label="儲存差異覆核" run={async (form, key) => {
-            const paymentId = String(form.get("payment")).trim();
-            await financeRequest(fetcher, path + "/resolution", {
-              etag: record.etag, key,
-              body: { decision: form.get("decision"), payment_id: paymentId || null, reason_code: form.get("reason"),
-                evidence_asset_id: form.get("evidence") },
-            });
-            reload();
-          }}>
-            <label>處理方式 <select name="decision">
-              <option value="match">配對原付款</option><option value="correct_mapping">修正映射</option>
-              <option value="accept_timing">確認期間差</option><option value="reject">拒絕</option>
-              <option value="escalate">升級處理</option>
-            </select></label>
-            <label>原付款 ID（配對時必填） <input name="payment" defaultValue={source.item.payment_id ?? ""} /></label>
-            <label>理由代碼 <input name="reason" maxLength={80} required /></label>
-            <label>覆核證據 ID <input name="evidence" required /></label>
-          </FinanceCommandForm>}
-      </section>}
-    </section>
   </>;
 }
 
@@ -278,14 +223,16 @@ export function FinanceRevenueScreen({ fetcher }: ScreenProps) {
 }
 
 export function FinanceCloseScreen({ fetcher, identity, search }: ScreenProps) {
-  const query = new URLSearchParams(search);
-  // S15.3 shares this route until the registry has one of its own.
-  if (query.get("view") === "expenditure") {
-    return <ExpenditureWorkspace fetcher={fetcher} identity={identity} tab={query.get("tab")} item={query.get("item")} />;
-  }
   return <>
     <FinanceWorkspaceNavigation current="close" />
-    <p><a href="#/finance/close?view=expenditure">支出、應付、預算與資產</a></p>
-    <CloseWorkspace fetcher={fetcher} identity={identity} period={query.get("period")} />
+    <CloseWorkspace fetcher={fetcher} identity={identity} period={new URLSearchParams(search).get("period")} />
+  </>;
+}
+
+export function FinanceExpenditureScreen({ fetcher, identity, search }: ScreenProps) {
+  const query = new URLSearchParams(search);
+  return <>
+    <FinanceWorkspaceNavigation current="expenditure" />
+    <ExpenditureWorkspace fetcher={fetcher} identity={identity} tab={query.get("tab")} item={query.get("item")} />
   </>;
 }

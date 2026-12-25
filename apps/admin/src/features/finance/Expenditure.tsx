@@ -66,7 +66,7 @@ const actions: Record<string, string> = {
   register: "登錄", adjust: "調整預算", transfer: "移轉保管人", dispose: "資產處分", return: "保證金退回",
   submit: "送出", inquiry: "查詢原筆", resend: "核准重送",
 };
-const root = "#/finance/close?view=expenditure";
+const root = "#/finance/expenditure";
 const tabs = [["payables", "請款與應付"], ["batches", "付款批次"], ["costs", "成本分攤"], ["budgets", "預算"],
   ["assets", "資產"], ["deposits", "營業保證金"]] as const;
 type Tab = typeof tabs[number][0];
@@ -88,9 +88,8 @@ export function ExpenditureWorkspace({ fetcher, identity, tab, item }: Props & {
     return <StatePanel kind="denied" title="支出與應付僅限財會角色" reference="PAYABLE_ACCESS_DENIED" />;
   }
   return <>
-    <p><a href="#/finance/close">返回月結與匯出</a></p>
     <nav className="finance-workspace-nav" aria-label="支出工作檢視">
-      {tabs.map(([key, label]) => <a key={key} href={root + "&tab=" + key} aria-current={key === current ? "page" : undefined}>{label}</a>)}
+      {tabs.map(([key, label]) => <a key={key} href={root + "?tab=" + key} aria-current={key === current ? "page" : undefined}>{label}</a>)}
     </nav>
     <p className="team-summary">合成演練，不連銀行。付款日程、分攤、資產化門檻、折舊與核決金額待公司核定（TBD）。</p>
     {current === "payables" ? <Payables {...actor} item={item} />
@@ -118,11 +117,11 @@ function Payables({ item, ...actor }: Actor & { item: string | null }) {
         <table className="m14-table-scroll">
           <thead><tr><th>用途</th><th>供應商／期間</th><th>總額</th><th>狀態</th><th>付款</th><th>成本歸集</th><th>阻擋與提示</th></tr></thead>
           <tbody>{rows.map(row => <tr key={row.payable_id} aria-selected={row.payable_id === item}>
-            <td><a href={root + "&item=" + row.payable_id}>{row.purpose}</a><br />{row.expense_category} · {row.cost_center}</td>
+            <td><a href={root + "?item=" + row.payable_id}>{row.purpose}</a><br />{row.expense_category} · {row.cost_center}</td>
             <td>{row.supplier_id}<br />{row.period_start} 至 {row.period_end}</td>
             <td>{money(row.gross)}</td><td>{statuses[row.status]}</td>
             <td>{payments[row.payment_status]}{row.payment_batch_id &&
-              <><br /><a href={root + "&tab=batches&item=" + row.payment_batch_id}>原批次</a></>}</td>
+              <><br /><a href={root + "?tab=batches&item=" + row.payment_batch_id}>原批次</a></>}</td>
             <td>{costs[row.cost_status]}</td>
             <td>{[!row.budget_cleared && "預算未通過", !row.account_verified && "帳戶未核實",
               row.similar_payable_ids.length > 0 && "疑似重複憑證"].filter(Boolean).join("、") || "—"}</td>
@@ -169,7 +168,7 @@ function Batches({ item, ...actor }: Actor & { item: string | null }) {
         <table className="m14-table-scroll">
           <thead><tr><th>批次</th><th>預定付款日</th><th>筆數</th><th>總額</th><th>狀態</th></tr></thead>
           <tbody>{rows.map(row => <tr key={row.id} aria-selected={row.id === item}>
-            <td><a href={root + "&tab=batches&item=" + row.id}>{row.id}</a></td><td>{row.planned_payment_date}</td>
+            <td><a href={root + "?tab=batches&item=" + row.id}>{row.id}</a></td><td>{row.planned_payment_date}</td>
             <td>{row.item_count}</td><td>{money(row.total)}</td><td>{statuses[row.status]}</td>
           </tr>)}</tbody>
         </table>}</List>
@@ -194,7 +193,7 @@ function NewBatch({ fetcher }: { fetcher: Fetcher }) {
           payable_ids: chosen.map(row => row.payable_id), planned_payment_date: value(form, "date"),
           distinct_from: [...new Set(chosen.filter(row => form.get("distinct:" + row.payable_id)).flatMap(row => row.similar_payable_ids))],
         } });
-        window.location.hash = root.slice(1) + "&tab=batches&item=" + batch.id;
+        window.location.hash = root.slice(1) + "?tab=batches&item=" + batch.id;
       }}>
         <table className="m14-table-scroll">
           <thead><tr><th>選取</th><th>用途</th><th>供應商</th><th>總額</th><th>重複憑證</th></tr></thead>
@@ -302,7 +301,7 @@ function Costs({ item, ...actor }: Actor & { item: string | null }) {
       <List<Allocation> key={revision} fetcher={fetcher} path="/finance/cost-allocations" empty="尚無分攤紀錄。">{rows => rows.map(row =>
         <article className="work-item" key={row.id} aria-current={row.id === item || undefined}>
           <h3>{money(row.total)} · {statuses[row.status]}</h3>
-          <p><a href={root + "&item=" + row.payable_id}>原應付 {row.payable_id}</a> · {row.period_start} 至 {row.period_end}</p>
+          <p><a href={root + "?item=" + row.payable_id}>原應付 {row.payable_id}</a> · {row.period_start} 至 {row.period_end}</p>
           <MethodTable method={row.method} currency={row.total.currency} />
           {row.effective && row.effective.method_version !== row.method.method_version &&
             <p>現行有效為第 {row.effective.method_version} 版，重算核准前不變。</p>}
@@ -443,7 +442,7 @@ function RegisterCard({ kind, row, changed, ...actor }: Actor & { kind: Kind; ro
       {row.custodian_id && <div><dt>保管責任人</dt><dd>{row.custodian_id}</dd></div>}
       {kind === "assets" && <div><dt>耐用月數／折舊</dt><dd>{row.useful_life_months ?? "未定"} ／ 政策待核定</dd></div>}
       {kind === "deposits" && <div><dt>到期日</dt><dd>{row.maturity_date ?? "未約定"}</dd></div>}
-      {row.payable_id && <div><dt>來源支出</dt><dd><a href={root + "&item=" + row.payable_id}>{row.payable_id}</a></dd></div>}
+      {row.payable_id && <div><dt>來源支出</dt><dd><a href={root + "?item=" + row.payable_id}>{row.payable_id}</a></dd></div>}
     </dl>
     {row.position?.over_budget && <p role="alert">超出核定預算。獨立核准調整前，相關應付不能出款。</p>}
     {request && <p role="status">待核異動：{actions[request.change]}{request.amount && ` ${amount(request.amount)}`}
