@@ -275,7 +275,7 @@ test("UC-01-C: marked questions become one request, which is supplemented and cl
   assert.deepEqual(sent.body, { requested_fields: ["horizon"], reason_code: "請確認預計使用資金的時間，回網站修改原答案", note: "內部：與申辦說明矛盾" });
   assert.ok(!ui.confirmations.at(-1).includes("內部："), "the internal note is not part of what the customer is told");
 
-  await ui.seen("更正要求未結，等待客戶在網站提交新版");
+  await ui.seen("本版疑點未釐清，須等客戶在網站提交新版");
   assert.ok(ui.button("完成本次核對").disabled && ui.button("帶入更正要求").disabled);
   await ui.press("補充原更正要求");
   await ui.change('dialog[open] input[name="supplement_reason"]', "請改第三題，不是文件日期");
@@ -311,26 +311,55 @@ test("UC-01-C: cancelling one application stops the follow-up and says so to the
   assert.equal(ui.writes.at(-1).url, `/api/v1/applications/${application.id}/withdrawal`);
   assert.deepEqual(ui.writes.at(-1).body, { reason_code: "customer_cancelled", note: "已依您的要求取消本次申辦" });
   await ui.seen("申辦已取消，停止追蹤");
-  assert.match(ui.confirmations.at(-1), /未釐清的疑點會保留，釐清前不可用於新承接/);
+  assert.match(ui.confirmations.at(-1), /未釐清的疑點會保留，客戶送新版並完成核對前不可用於新承接/);
 
-  // The question outlives the application. It stays in My Work, and only a written answer closes it.
-  assert.match(ui.text(), /申辦已取消，停止追蹤・疑點未釐清/);
-  assert.match(ui.text(), /申辦取消時尚未釐清的疑點[^]*horizon　請確認期限/);
+  // The question outlives the application. It stays in My Work until a new version is checked.
+  assert.match(ui.text(), /疑點尚未釐清，須由新版解除・固定核對第 1 版[^]*申辦已取消，停止追蹤・疑點未釐清/);
+  assert.match(ui.text(), /尚未釐清的疑點[^]*目前也沒有向客戶追問[^]*已取消申辦的更正要求　horizon　請確認期限/);
   const work = await login(t, "cms-operator", "/work");
   const item = await work.until(() => work.find(`[id="registration:${row.rid}"]`), "registration in My Work");
-  assert.match(item.textContent, /申辦已取消但疑點未釐清/);
-  const reviews = await website("rows", ["registration_reviews"]);
+  assert.match(item.textContent, /疑點未釐清[^]*提出更正要求，等待客戶送新版/);
   const peer = await review(t, "kyc-reviewer", row);
-  await peer.press("完成本次核對");
-  await peer.seen("本版有未釐清的疑點，請寫明重新核對的依據");
-  assert.equal(peer.writes.length, 0);
-  await peer.change(opinion, "已向客戶確認期限無誤");
-  await peer.press("完成本次核對");
-  await peer.seen("已完成核對・固定核對第 1 版");
-  assert.match(peer.confirmations.at(-1), /記錄 1 筆疑點已釐清（已向客戶確認期限無誤）/);
-  assert.deepEqual(peer.writes[0].body, { conclusion: "accepted", reason_code: "已向客戶確認期限無誤" });
-  assert.ok(!peer.text().includes("申辦取消時尚未釐清的疑點") && peer.text().includes("釐清 1 筆疑點"));
-  assert.equal(await website("rows", ["registration_reviews"]), reviews + 1);
+  assert.match(peer.text(), /horizon　請確認期限/);
+  assert.ok(peer.button("完成本次核對").disabled, "nobody inside can answer a question put to the customer");
+  await ui.check('input[aria-label="標記疑點 horizon"]');
+  await ui.press("帶入更正要求");
+  await ui.change('dialog[open] input[name="reason_code"]', "請再次確認期限");
+  await ui.press("送出更正要求");
+  await ui.seen("等待客戶更正・固定核對第 1 版");
+  await website("submit", ["cancel", 2], { horizon: "五年" });
+  const fresh = await review(t, "kyc-reviewer", { ...row, version: 2 });
+  assert.ok(!fresh.text().includes("尚未釐清的疑點"));
+  await fresh.press("完成本次核對");
+  await fresh.seen("已完成核對・固定核對第 2 版");
+});
+
+test("UC-01-C: a company return shows its source, asks once and outlives the application", async t => {
+  const row = await website("submit", ["returned"], { horizon: "三年", purpose: "退休" });
+  const application = await website("application", ["returned"]);
+  const asked = await website("send_back", [application.id, ["horizon"]]);
+  const ui = await review(t, "cms-operator", row);
+  assert.match(ui.text(), /等待客戶更正・固定核對第 1 版/);
+  const source = () => ui.find('section[aria-label="公司承接退回"]').textContent;
+  for (const shown of [asked.decision_id, application.id, "horizon", "併入要求 " + asked.correction_request_id])
+    assert.ok(source().includes(shown), shown);
+  assert.ok(ui.button("完成本次核對").disabled);
+  // The same items again join the request the customer already has.
+  const again = await website("send_back", [application.id, ["horizon"]]);
+  assert.equal(again.correction_request_id, asked.correction_request_id);
+
+  await website("withdrawn", [application.id]);
+  const late = await website("send_back", [application.id, ["purpose"]]);
+  assert.deepEqual([late.state, late.held_reason], ["held", "application_closed"]);
+  const held = await review(t, "cms-operator", row);
+  assert.match(held.text(), /尚未釐清的疑點[^]*已取消申辦的更正要求　horizon[^]*公司承接退回　purpose/);
+  assert.match(held.text(), /申辦已結束，未向客戶追問/);
+  assert.ok(held.button("完成本次核對").disabled);
+  await website("submit", ["returned", 2], { horizon: "五年", purpose: "退休" });
+  const fresh = await review(t, "cms-operator", { ...row, version: 2 });
+  assert.ok(!fresh.text().includes("尚未釐清的疑點") && fresh.text().includes(late.decision_id));
+  await fresh.press("完成本次核對");
+  await fresh.seen("已完成核對・固定核對第 2 版");
 });
 
 test("UC-01-A: a late conflict about an old version is shown without holding the new one", async t => {

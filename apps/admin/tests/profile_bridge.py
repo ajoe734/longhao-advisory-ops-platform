@@ -63,6 +63,15 @@ class Website(Desk):
     def application(self, name):
         return self.apply(self.sites[name].customer).json()
 
+    def send_back(self, application, fields):
+        """The company returns the application because of the customer's own data."""
+        return self.returned(application, fields).data
+
+    def withdrawn(self, application):
+        response = self.withdraw(application, self.read("cms-operator", f"/applications/{application}")["version"])
+        assert response.status_code == 200, response.text
+        return response.json()
+
     def rows(self, name):
         return len(getattr(self.repo.snapshot(), name))
 

@@ -178,7 +178,6 @@ class Desk:
         return self.send(actor, f"/legendflow/registrations/{rid}/correction-requests",
                          {"requested_fields": list(fields), "reason_code": reason, **extra}, version=version, key=key)
 
-
     def decided(self, application, decision="request_changes"):
         """The acceptor's own M02 decision on an application whose conditions are all recorded."""
         view = self.read(OPERATOR, f"/applications/{application}")
@@ -1427,8 +1426,9 @@ def test_c_e02_the_same_company_return_asks_the_customer_once(desk):
     desk.repo.replace_for_test(receipts)
     with effects(desk, **DONE):
         assert desk.returned(application, **named).data == done.data
+    another = desk.apply(site.customer, "upgrade").json()["id"]
     with effects(desk, rejected=1), stopped(409, "idempotency_conflict"):
-        desk.returned(desk.apply(site.customer, "upgrade").json()["id"], decision_id=named["decision_id"])
+        desk.returned(another, decision_id=named["decision_id"])
 
 
 def test_c_e02_a_company_return_joins_the_open_request(desk):
