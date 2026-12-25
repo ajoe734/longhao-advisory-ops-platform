@@ -25,7 +25,7 @@ from modules.aml_cft.domain import (
 )
 from modules.aml_cft.ports import FakeApplicationAccess, FakeEvidenceStore, FakeScreeningProvider, OriginalPayment
 from modules.aml_cft.postgres_repository import PostgresRepository
-from modules.aml_cft.repository import AssetLocation, Scope
+from modules.aml_cft.repository import AssetLocation, InMemoryRepository, Scope
 from modules.aml_cft.service import AmlCftService
 from workers.tasks.aml_cft.consumer import AmlEventConsumer
 from workers.tasks.aml_cft.tasks import LocalEventBus, OutboxPublisher, RetentionSweeper, ScreeningDispatchWorker
@@ -38,6 +38,9 @@ APP = "407712d5-8af7-51bc-a226-b5f37c38887e"
 CUSTOMER = "37c81365-3290-5667-8091-8e32df231885"
 KYC = "e2e1a8b7-5dc5-5cdc-8664-aba3f4ebd99e"
 POLICY = "141426a2-b610-51ae-b9c0-7743d8ade4f6"
+# A second synthetic application that has never had a clearance (added by the ``either`` fixture).
+NEW_APP = "70000000-0000-0000-0000-000000000001"
+NEW_KYC = "70000000-0000-0000-0000-000000000002"
 PAYMENT = "2d7c5072-4306-58e5-86ab-78610ff98178"
 OFFICER = ActorContext(T, "20000000-0000-0000-0000-000000000001", frozenset({"aml_officer"}))
 REVIEWER = ActorContext(T, "20000000-0000-0000-0000-000000000002", frozenset({"aml_supervisor"}))
@@ -141,13 +144,14 @@ class Channel:
         return FilingReceipt(**json.loads(path.read_bytes())) if path.exists() else None
 
 
-def _service(dsn, folder, crash=None):
-    store = PostgresRepository(dsn, Archive(folder))
+def _service(dsn, folder, crash=None, store=None):
+    store = store or PostgresRepository(dsn, Archive(folder))
     evidence = FakeEvidenceStore()
     for asset in (HIT, NOTE):
         evidence.add(T, asset, restricted_preview=asset)
     applications = FakeApplicationAccess()
     applications.register(T, APP, CUSTOMER)
+    applications.register(T, NEW_APP, CUSTOMER)
     return AmlCftService(store, FakeScreeningProvider(), evidence, applications,
                          filing_provider=Channel(folder, crash), environment="test")
 
@@ -494,3 +498,144 @@ def test_declaration_has_its_own_cas_and_receipt(pg):
                                                idempotency_key="declare-1").data == first.data
     with pytest.raises(StaleVersionError):
         pg.service().submit_aml_declaration(OFFICER, APP, body, expected_version=1, idempotency_key="declare-3")
+
+
+# UC-17-D-E01 (G3): a provider timeout after a supervisor decision, on both stores.
+
+
+@pytest.fixture(params=["memory", "postgres"])
+def either(request, tmp_path):
+    if request.param == "postgres":
+        pg = request.getfixturevalue("pg")
+        pg.db.execute("""INSERT INTO customer.application(tenant_id,id,customer_id,service_code,status,package_version_id,
+                           service_selections,intent)
+                         SELECT tenant_id,%s,customer_id,service_code,'draft',package_version_id,service_selections,intent
+                         FROM customer.application WHERE id=%s""", (NEW_APP, APP))
+        pg.db.execute("""INSERT INTO kyc.submission(tenant_id,id,application_id,customer_id,submission_version,status,submitted_at)
+                         SELECT tenant_id,%s,%s,customer_id,1,'submitted',submitted_at
+                         FROM kyc.submission WHERE id=%s""", (NEW_KYC, NEW_APP, KYC))
+        return SimpleNamespace(
+            service=pg.service,
+            audits=lambda screening: pg.db.execute(
+                """SELECT action, redacted_changes->>'result', redacted_changes->>'reason_code'
+                   FROM core.audit_event WHERE resource_id=%s AND action='m04.screening_provider_timeout'""",
+                (screening,)).fetchall(),
+        )
+    store = InMemoryRepository()
+    return SimpleNamespace(
+        service=lambda: _service(None, tmp_path, store=store),
+        audits=lambda screening: [
+            (e.action, e.result, e.reason_code) for e in store.snapshot().audit_events
+            if e.aggregate_id == screening and e.action == "m04.screening_provider_timeout"
+        ],
+    )
+
+
+def _start(either, app=APP, kyc=KYC):
+    request = dict(application_id=app, customer_id=CUSTOMER, kyc_submission_id=kyc, screening_policy_version="test-v1",
+                   scope=["sanctions"], restricted_identity_asset_id=HIT, reason_code="test")
+    return either.service().start_aml_screening(OFFICER, request, idempotency_key=str(uuid4())).data["id"]
+
+
+def _report(either, screening, result):
+    now = utc_now()
+    either.service().receive_aml_screening(ADAPTER, dict(
+        screening_id=screening, event_id=str(uuid4()), provider_ref="test", list_version="list-1",
+        screened_at=(now - timedelta(minutes=1)).isoformat(), result=result, restricted_result_asset_id=HIT,
+        result_sha256=sha256(HIT.encode()).hexdigest()), webhook_timestamp=str(int(now.timestamp())),
+        webhook_nonce=uuid4().hex, integration_key_id="synthetic", idempotency_key=str(uuid4()))
+
+
+def _dispatch(either, failure_mode=None):
+    provider = FakeScreeningProvider()
+    provider.failure_mode = failure_mode
+    return ScreeningDispatchWorker(either.service().repository, provider).run_once("test-worker", tenant_id=T)
+
+
+def _decide(either, decision):
+    case, = either.service().list_aml_cases(OFFICER, state_filter="open").data["items"]
+    either.service().decide_aml_case(REVIEWER, case["id"], dict(
+        decision=decision, risk_level="high", reason_code="test", restricted_evidence_ids=[NOTE]),
+        expected_version=case["version"], idempotency_key=str(uuid4()))
+
+
+def _clearances(either, app=APP):
+    """Every stored clearance in order, and the ids already announced to other modules."""
+    store = either.service().repository
+    rows = store.read(lambda state: [state.clearances[T, ref] for ref in state.clearance_by_application.get((T, app), [])],
+                      scope=Scope(T, "clearance"))
+    events = store.read(lambda state: sorted(e.aggregate_id for e in state.outbox.values()
+                                             if e.event_type == "business_clearance.changed"
+                                             and e.payload["application_id"] == app), scope=Scope(T, "outbox"))
+    return rows, events
+
+
+def _check(either, screening):
+    screening, job = either.service().repository.read(lambda state: (
+        state.screenings[T, screening], next(j for j in state.jobs.values() if j.payload["screening_id"] == screening),
+    ), scope=Scope(T, "dispatch"))
+    return (screening.state, screening.manual_required), (job.status, job.last_error_code)
+
+
+TIMED_OUT = ("error", True), ("dead_letter", "screening_provider_timeout")
+TIMEOUT_AUDIT = [("m04.screening_provider_timeout", "manual_required", "screening_provider_timeout")]
+
+
+def test_timeout_keeps_a_denial_until_a_new_decision(either):
+    hit = _start(either)
+    _dispatch(either)
+    _report(either, hit, "possible_match")
+    _decide(either, "deny")
+    denied = _clearances(either)
+    assert denied[0][-1].decision == "denied"
+
+    for _ in range(2):  # a second timeout does not wear the denial down either
+        checked = _start(either)
+        assert _dispatch(either, "timeout").manual_required == 1
+        assert _clearances(either)[0][-1].decision == "denied"
+        assert _clearances(either) == denied
+        assert _check(either, checked) == TIMED_OUT
+        assert either.audits(checked) == TIMEOUT_AUDIT
+
+    # Only a new review and decision releases it, and an approval is again open to timeouts.
+    review = _start(either)
+    _dispatch(either)
+    _report(either, review, "edd_required")
+    _decide(either, "approve")
+    rows, events = _clearances(either)
+    assert rows[:len(denied[0])] == denied[0] and rows[-1].decision == "approved"
+    _start(either)
+    _dispatch(either, "timeout")
+    after, announced = _clearances(either)
+    assert after[:-1] == rows and after[-1].decision == "pending" and len(announced) == len(events) + 1
+
+
+@pytest.mark.parametrize(("app", "kyc", "prior"), [(APP, KYC, "approved"), (NEW_APP, NEW_KYC, None)])
+def test_timeout_without_a_denial_still_asks_for_a_manual_check(either, app, kyc, prior):
+    if prior:
+        clear = _start(either)
+        _dispatch(either)
+        _report(either, clear, "clear")
+    before, announced = _clearances(either, app)
+    assert (before[-1].decision if before else None) == prior
+
+    checked = _start(either, app, kyc)
+    assert _dispatch(either, "timeout").manual_required == 1
+    rows, events = _clearances(either, app)
+    assert rows[:-1] == before
+    assert (rows[-1].decision, rows[-1].safe_reason_code, rows[-1].version) == ("pending", "manual_required", len(before) + 1)
+    assert events == sorted([*announced, rows[-1].id])
+    assert _check(either, checked) == TIMED_OUT and either.audits(checked) == TIMEOUT_AUDIT
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_timeout_never_rewrites_a_check_that_was_already_answered(either, decision):
+    # The callback overtakes the dispatch job, so the job times out on an answered check.
+    answered = _start(either)
+    _report(either, answered, "possible_match")
+    _decide(either, decision)
+    before = _clearances(either)
+    assert _dispatch(either, "timeout").manual_required == 1
+    assert _clearances(either) == before
+    assert _check(either, answered) == (("possible_match", False), ("dead_letter", "screening_provider_timeout"))
+    assert either.audits(answered) == []

@@ -59,6 +59,30 @@ def test_g3_denied_relationship_stays_denied_until_a_new_decision(scenario, resu
     assert not s.world.failures
 
 
+def test_g3_provider_timeout_keeps_the_denial_until_a_new_decision(scenario):
+    """UX5-AML: the worker's timeout path, which DEV-13 left open. Both stores: test_ux5_persistence_recovery.py."""
+    s, config = scenario
+    entry, original_id = denied_payment_case(s, config)
+    application = entry["application_id"]
+    original, history = read_case(s, original_id), clearances(s, application)
+    published = clearance_events(s, application)
+
+    provider = s.service("M04", "screening")
+    provider.failure_mode = "timeout"
+    checked = screen(s, entry, policy="policy-review")["id"]
+    provider.failure_mode = None
+    assert check_status(s, "sales", application) == "denied"
+    stored = state_of(s).screenings[(s.world.tenant_id, checked)]
+    assert (stored.state, stored.manual_required) == ("error", True)
+    assert clearances(s, application) == history and clearance_events(s, application) == published
+    assert s.service("M02", "gates").clearance_port().current(s.world.tenant_id, application).decision == "denied"
+    after = read_case(s, original_id)
+    assert after.body == original.body and after.etag == original.etag
+
+    release(s, entry, original_id, list_version="list-v19")
+    assert clearances(s, application)[:len(history)] == history
+
+
 # ---- G4: UC-17-D-N01 ----------------------------------------------------------
 
 
