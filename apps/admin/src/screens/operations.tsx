@@ -136,7 +136,7 @@ export function FunnelScreen(props: ScreenProps) {
   return <SalesFunnel {...props} />;
 }
 
-function SalesFunnel({ fetcher, identity }: ScreenProps) {
+function SalesFunnel({ fetcher, identity, search }: ScreenProps) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
   const [state, reload] = useViewState<M10View<FunnelMetrics>>(
     () => api.getFunnelMetrics().then((value) => ({ kind: "ready" as const, value })).catch((failure) => m10Failed<FunnelMetrics>(failure)),
@@ -144,7 +144,7 @@ function SalesFunnel({ fetcher, identity }: ScreenProps) {
   );
   const canDrill = Boolean(identity?.roles.includes("sales_supervisor"));
   const showSource = canDrill || identity?.roles.includes("marketing");
-  return <><AnalyticsWorkbench fetcher={fetcher} />{showSource && <SourcePerformance fetcher={fetcher} canDrill={canDrill} />}
+  return <><AnalyticsWorkbench fetcher={fetcher} />{showSource && <SourcePerformance fetcher={fetcher} canDrill={canDrill} search={search} />}
     <FunnelDashboard state={state} onReload={reload} /></>;
 }
 

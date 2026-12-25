@@ -27,7 +27,7 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import Seeder, iso, onboard_customer, seed_business_configuration, seed_configuration
 from longhao_platform.synthetic_world import existing_world
-from modules.crm.synthetic_sources import OFFERS, synthetic_id
+from modules.crm.synthetic_sources import OFFERS, WINDOWS, synthetic_id
 from modules.customer_identity_application.ports import VerifiedIdentity
 from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
 from tests.modules.ownership_pool.conftest import contract_effective_envelope
@@ -394,17 +394,23 @@ def test_b_n01_every_contact_result_stays_in_the_original_batch(desk, clock):
     desk.refused(seller, paths[0] + "/source-case", result, cases[0].etag, 412, "stale_version")
     wanted = desk.done("M10", seller, paths[0] + "/source-case", {"action": "recommend"}, reached.etag, events=[CHANGED])
     assert wanted.body["opportunity"]["state"] == "proposal"
-    deferred = desk.done("M10", seller, paths[1] + "/source-case", {
-        "action": "record_outcome", "outcome": "deferred", "next_step": "客戶約定年後再談"}, cases[1].etag, events=[CHANGED])
+    later = {"action": "record_outcome", "outcome": "deferred", "next_step": "客戶約定年後再談"}
+    desk.refused(seller, paths[1] + "/source-case", later, cases[1].etag, 422, "validation_failed")  # No agreed date.
+    agreed = iso(clock.now + timedelta(days=30))
+    deferred = desk.done("M10", seller, paths[1] + "/source-case", {**later, "next_step_due_at": agreed}, cases[1].etag,
+                         events=[CHANGED])
     assert (deferred.body["outcome"], deferred.body["opportunity"]["state"]) == ("deferred", "open")
     declined = desk.done("M10", seller, paths[2] + "/source-case", {
         "action": "close_failed", "outcome": "declined"}, cases[2].etag, events=[CHANGED])
     assert (declined.body["opportunity"]["state"], declined.body["allowed_actions"]) == ("lost", [])
     desk.refused(seller, paths[2] + "/source-case", result, declined.etag, 409, "opportunity_terminal")
 
-    # Only the recorded follow-up is work. Nobody gets a reminder for the untouched cases.
-    work, = desk.read(SUPERVISOR, "/crm/worklists")["items"]
-    assert (work["opportunity_id"], work["action_type"]) == (mine[0]["opportunity_id"], "追蹤申辦")
+    # Only the recorded follow-up and the agreed date are work. Nobody gets a reminder for the untouched cases.
+    work = {row["opportunity_id"]: row for row in desk.read(SUPERVISOR, "/crm/worklists")["items"]}
+    assert {key: row["action_type"] for key, row in work.items()} == {
+        mine[0]["opportunity_id"]: "追蹤申辦", mine[1]["opportunity_id"]: "客戶約定年後再談"}
+    due = datetime.fromisoformat(work[mine[1]["opportunity_id"]]["due_at"])
+    assert due == datetime.fromisoformat(agreed) and work[mine[1]["opportunity_id"]]["owner_id"] == desk.actor(seller)
     clock.advance(days=8)
     batch, = desk.cohorts()
     assert (batch["assigned"], batch["denominator"], batch["valid_demand"], batch["successes"]) == (6, 6, 1, 0)
@@ -639,19 +645,30 @@ def test_d_e03_a_small_or_different_group_is_not_ranked_until_it_has_enough(desk
 def rule(desk, clock, number, etag, *, signals=1, after=timedelta(hours=1)):
     return desk.done("M10", SUPERVISOR, S01 + "/rules", {
         "action": "draft", "number": number, "effective_from": iso(clock.now + after),
-        "settings": {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": signals},
+        "settings": {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": signals, **WINDOWS},
     }, etag, events=["crm.source_rule_changed"])
 
 
-def rule_step(desk, actor, action, number, etag):
-    return desk.done("M10", actor, S01 + "/rules", {"action": action, "number": number}, etag, events=["crm.source_rule_changed"])
+def rule_step(desk, actor, action, number, etag, **fields):
+    return desk.done("M10", actor, S01 + "/rules", {"action": action, "number": number, **fields}, etag,
+                     events=["crm.source_rule_changed"])
+
+
+def submit(desk, simulated):
+    """The maker checks every candidate of the trial by hand, then sends the version to review."""
+    sample = [{"signal_id": row["signal_id"], "finding": "valid"} for row in simulated.body["simulation"]["candidates"]]
+    number = simulated.body["number"]
+    desk.refused(CHECKER, S01 + "/rules", {"action": "approve", "number": number}, simulated.etag, 409, "sample_review_required")
+    return rule_step(desk, SUPERVISOR, "submit", number, simulated.etag, note="合成逐筆人工核對", sample=sample)
 
 
 def enact(desk, clock, number, etag, **fields):
     desk.leads(1, clock.now)  # A simulation needs candidate evidence.
     draft = rule(desk, clock, number, etag, **fields)
     simulated = rule_step(desk, SUPERVISOR, "simulate", number, draft.etag)
-    approved = rule_step(desk, CHECKER, "approve", number, simulated.etag)
+    submitted = submit(desk, simulated)
+    desk.refused(SUPERVISOR, S01 + "/rules", {"action": "approve", "number": number}, submitted.etag, 403, "maker_checker_violation")
+    approved = rule_step(desk, CHECKER, "approve", number, submitted.etag)
     clock.advance(hours=2)
     return approved
 
@@ -687,8 +704,11 @@ def test_e_e02_a_returned_draft_never_replaces_the_rule_in_force(desk, clock):
     simulated = rule_step(desk, SUPERVISOR, "simulate", 2, draft.etag)
     assert simulated.body["simulation"]["baseline"] == [{"reason": "eligible", "count": 6}]
     assert simulated.body["simulation"]["draft"] == [{"reason": "threshold_not_met", "count": 6}]
-    desk.refused(SUPERVISOR, S01 + "/rules", {"action": "return", "number": 2}, simulated.etag, 403, "maker_checker_violation")
-    returned = rule_step(desk, CHECKER, "return", 2, simulated.etag)
+    submitted = submit(desk, simulated)
+    turned_down = {"action": "return", "number": 2, "reason": "合成退回：門檻過高"}
+    desk.refused(SUPERVISOR, S01 + "/rules", turned_down, submitted.etag, 403, "maker_checker_violation")
+    returned = rule_step(desk, CHECKER, "return", 2, submitted.etag, reason=turned_down["reason"])
+    assert returned.body["return_reason"] == turned_down["reason"]
     desk.refused(CHECKER, S01 + "/rules", {"action": "approve", "number": 2}, returned.etag, 409, "rule_frozen")
 
     corrected = rule(desk, clock, 3, returned.etag, after=timedelta(hours=2))

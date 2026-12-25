@@ -103,8 +103,8 @@ function SampleForm({ rule, busy, send }: { rule: Rule; busy: boolean; send: Sen
   </form>;
 }
 
-function RuleDetail({ rule, config, source, actorId, busy, send, showHistory }: {
-  rule: Rule; config: SourceView; source: Source; actorId: string; busy: boolean; send: Send; showHistory: (version: number) => void;
+function RuleDetail({ rule, config, source, actorId, busy, send }: {
+  rule: Rule; config: SourceView; source: Source; actorId: string; busy: boolean; send: Send;
 }) {
   const [editing, setEditing] = useState(false);
   const [reason, setReason] = useState("");
@@ -151,7 +151,7 @@ function RuleDetail({ rule, config, source, actorId, busy, send, showHistory }: 
       {maker && open && rule.status !== "submitted" && <>
         <button type="button" disabled={busy || denied.length > 0} onClick={() => act({ action: "simulate", number: rule.number }, "試算這個版本")}>試算這個版本</button>
         <button type="button" disabled={busy} aria-expanded={editing} onClick={() => setEditing(!editing)}>修改草稿</button></>}
-      <button type="button" onClick={() => showHistory(rule.number)}>查看歷史結果</button>
+      {supervisor && <a href={`#/crm/funnel?source=${source}&rule=${rule.number}`}>查看歷史結果</a>}
     </div>
     {maker && editing && <DraftForm source={source} config={config} base={rule} editing busy={busy} send={send} done={() => setEditing(false)} />}
     {maker && rule.status === "simulated" && <SampleForm key={rule.revision} rule={rule} busy={busy} send={send} />}
@@ -167,8 +167,8 @@ function RuleDetail({ rule, config, source, actorId, busy, send, showHistory }: 
 }
 
 /** S11.3: what each version checks, its trial, the human sample and its review. */
-export function SourceRules({ config, source, actorId, busy, send, showHistory }: {
-  config: SourceView; source: Source; actorId: string; busy: boolean; send: Send; showHistory: (version: number) => void;
+export function SourceRules({ config, source, actorId, busy, send }: {
+  config: SourceView; source: Source; actorId: string; busy: boolean; send: Send;
 }) {
   const latest = config.rules.at(-1);
   const [filter, setFilter] = useState<RuleFilter>("all");
@@ -190,7 +190,7 @@ export function SourceRules({ config, source, actorId, busy, send, showHistory }
       <div>
         {drafting && canDraft && <DraftForm source={source} config={config} base={latest} editing={false} busy={busy} send={send}
           done={() => { setDrafting(false); setSelected(null); setFilter("all"); }} />}
-        {shown ? <RuleDetail key={shown.number} rule={shown} config={config} source={source} actorId={actorId} busy={busy} send={send} showHistory={showHistory} />
+        {shown ? <RuleDetail key={shown.number} rule={shown} config={config} source={source} actorId={actorId} busy={busy} send={send} />
           : <StatePanel kind="empty" scope={`${source} ${FILTERS[filter]}規則`} updated={time(config.as_of)} clear={() => setFilter("all")} />}
       </div>
     </div>

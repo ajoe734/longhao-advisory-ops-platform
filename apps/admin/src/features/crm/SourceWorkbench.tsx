@@ -11,9 +11,9 @@ import { CommandStatus, SourceError } from "./SourceStatus";
 export { SourceError } from "./SourceStatus";
 const STORAGE_KEY = "longhao.crm.source";
 
-export function useSourceSelection() {
+export function useSourceSelection(asked: string | null = null) {
   const [source, setSource] = useState<Source>(() => {
-    const stored = window.sessionStorage.getItem(STORAGE_KEY) as Source | null;
+    const stored = (asked ?? window.sessionStorage.getItem(STORAGE_KEY)) as Source | null;
     return stored && SOURCES.includes(stored) ? stored : "S01";
   });
   const select = (value: Source) => {
@@ -148,8 +148,7 @@ function SourceBoard({ fetcher, source, actorId }: { fetcher: typeof fetch; sour
     </section>
     {config.rules.length > 0 || canManage
       ? <SourceRules config={config} source={source} actorId={actorId} busy={command.busy || result.state === "error"}
-        send={(rule, body, title) => submit("rules", rule?.revision ?? 1, body, title)}
-        showHistory={(version) => setFilter({ view: "all", version })} />
+        send={(rule, body, title) => submit("rules", rule?.revision ?? 1, body, title)} />
       : <p>此來源尚無規則版本。</p>}
     {drawer && <ScreeningDrawer config={config} rows={rows} selected={drawer.selected} onClose={() => setDrawer(null)} />}
   </>;
