@@ -139,10 +139,6 @@ class ApplicationSnapshot:
     # The one signature M01 holds for these terms. None again once the customer changed them.
     customer_signature_id: str | None = None
 
-    @property
-    def terms_sha256(self) -> str:
-        return canonical_hash([self.package_version_id, list(self.service_selections)])
-
 
 @dataclass(frozen=True)
 class KycStatus:
@@ -220,13 +216,21 @@ class SignatureSession:
     provider_session_ref: str
     redirect_url: str
     expires_at: datetime
-    # The terms shown to the customer. A result for other terms than the current ones is evidence only.
-    terms_sha256: str
+    # Opened to sign returned terms again, not for a draft.
+    signs_again: bool = False
     version: int = 1
     purpose: str = "customer_application"
     status: str = "pending"
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+
+    def replaced_in(self, application: ApplicationSnapshot) -> bool:
+        """The customer chose other terms after this page was opened. Its result is evidence only.
+
+        Only a change of terms turns a returned application into a draft. The service selections cannot
+        tell the two apart, because two models can have the same service and price.
+        """
+        return self.signs_again and application.state == "draft"
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {

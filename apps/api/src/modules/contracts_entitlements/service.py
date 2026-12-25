@@ -271,7 +271,7 @@ class ContractsEntitlementsService:
                 id=new_id(), tenant_id=context.tenant_id, application_id=application_id, package_version_id=package_version_id,
                 customer_id=application.customer_id, package_sha256=package_sha256, electronic_signing_consent_id=consent_id,
                 return_route=body["return_route"], provider_session_ref=draft.provider_session_ref, redirect_url=draft.redirect_url,
-                expires_at=draft.expires_at, terms_sha256=application.terms_sha256, created_at=now, updated_at=now,
+                expires_at=draft.expires_at, signs_again=application.state != "draft", created_at=now, updated_at=now,
             )
             state.sessions[(context.tenant_id, session.id)] = session
             state.session_by_ref[draft.provider_session_ref] = (context.tenant_id, session.id)
@@ -296,7 +296,7 @@ class ContractsEntitlementsService:
 
         One the company returned, or that only signed terms the customer has since replaced, no longer counts.
         """
-        terms = self.applications.get(tenant_id, application_id).terms_sha256
+        application = self.applications.get(tenant_id, application_id)
 
         def latest(state: StoreState) -> SignatureSession | None:
             rows = [row for (tenant, _), row in state.sessions.items() if tenant == tenant_id and row.application_id == application_id]
@@ -304,7 +304,7 @@ class ContractsEntitlementsService:
             since = max((row.created_at for row in rows if row.id in returned), default=None)
             effective = state.signatures.get((tenant_id, state.signatures_by_application.get((tenant_id, application_id), "")))
             return max((row for row in rows if row.status == "pending" or (
-                row.terms_sha256 == terms and (since is None or row.created_at > since)
+                not row.replaced_in(application) and (since is None or row.created_at > since)
                 and (row.status != "verified" or (effective is not None and row.id == effective.session_id))
             )), key=lambda row: (row.created_at, row.id), default=None)
 
@@ -431,7 +431,7 @@ class ContractsEntitlementsService:
             session.status = "verified"
             session.version += 1
             session.updated_at = now
-            if session.terms_sha256 != self.applications.get(context.tenant_id, application_id).terms_sha256:
+            if session.replaced_in(self.applications.get(context.tenant_id, application_id)):
                 # The customer chose other terms meanwhile. This stays as evidence and signs nothing.
                 self._audit(state, context, "receive_customer_signature", "customer_signature", signature.id, 1, correlation_id,
                             "succeeded", "earlier_terms_signed")

@@ -204,7 +204,7 @@
 
 - `subscription_application.plan_id` 只收現行三種方案。報價可帶其他 `service_code`、價格與 `one_time` 週期，`guard_terms` 也只認固定方案條件。報價申辦要對應既有方案，還是另設來源類型，須由母卡在 §3.2 步驟 3 前決定，再以增量調整約束。
 - `core.idempotency_record`、`contract.subscription_request` 與 `contract.subscription_activation_retry` 之收據及證據保存期與清理排程仍待公司政策核定（TBD）；核定前禁止刪除重用。查詢間隔、升級後的處理期限與通知對象同為 TBD。
-- 簽署工作階段的條件摘要（`SignatureSession.terms_sha256`）與客戶資料退回工作（`company_return_correction`）屬 M02 契約模組既有資料，尚無 PostgreSQL repository，不在本提案內。
+- 簽署工作階段的重簽標記（`SignatureSession.signs_again`）與客戶資料退回工作（`company_return_correction`）屬 M02 契約模組既有資料，尚無 PostgreSQL repository，不在本提案內。
 - 正式環境之 LegendFlow 訂閱開通 adapter、認證與監控告警待外部契約測試通過後啟用；本提案測試僅使用合成資料與 `SyntheticLegendFlow`。
 - 若需回退本提案，**僅空白且未使用**之六張新表與相關索引／觸發器可依相反順序撤銷；已寫入申辦綁定、交接或未知同步列者，須保留原鍵與證據對帳後處置。
 - 本案未修改任何現役資料庫、未宣告服務已可重啟復原，亦未執行外部部署。
