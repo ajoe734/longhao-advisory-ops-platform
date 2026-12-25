@@ -20,10 +20,10 @@ from modules.finance_control.ports import RefundProviderResult
 from modules.legendflow_delivery.ports import IntegrationKey, SendOutcome
 from modules.recovery.service import RECOVERY_AGGREGATE
 from qa.test_ux_v4_recovery import QUEUE, auth
-from test_ux5_ops_subflow_behavior import Refund
 from test_ux5_remaining_gap_fix import (
     Case, HANDOFF, OUTSIDER, SUPERSEDED, delivery, platform, refund, signature,
 )
+from ux5_refund_case import Refund
 
 UNAVAILABLE, NO_PLAN = "RECOVERY_ACTION_UNAVAILABLE", "RECOVERY_PLAN_UNAVAILABLE"
 ATTACH = {"action": "propose_plan", "plan": "attach_receipt"}
