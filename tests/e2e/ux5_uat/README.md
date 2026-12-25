@@ -1187,3 +1187,16 @@ python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$pin"
 - 沒有記錄記憶體峰值，只有開始前的 `free -m`。三次都沒有程序被終止。
 - 基準那次沒有印核心數。
 - push main 的分組只以運算式與 `test_only_a_newer_push_to_the_same_pull_request_cancels_a_run` 核對，沒有為此推送 main。
+
+### 驗收對照
+
+| 驗收項 | 修改位置 | 舊版 → 修正版 | 證據 | 限制 |
+| --- | --- | --- | --- | --- |
+| 兩個工作的總時間與執行分鐘數下降、連續三次成功 | `ci.yml` 兩個測試步驟、`run_module_tests.py` | 80.0＋12.0 分 → 33.0 至 48.6 分 | 上方三次執行，皆 pass | PG16 縮短較少 |
+| 逐組筆數相同，沒有新增略過或重試 | `run_groups`、`counts` | 33 組與 19 組筆數全部相同 | 同上三次的 job log | warning 數不固定 |
+| 失敗、當掉或沒有結果都會擋下並列名 | `main`、`pg16-module-storage` | 不適用（新增） | `test_a_bad_group_fails_the_run_and_is_named` 六種、`test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips` 七種，hosted pass | 以小型合成測試驗證 |
+| 新目錄自動納入 | `main` | shell 迴圈 → `iterdir` | `test_every_directory_runs_and_counts_are_reported`，hosted pass | `SECONDS` 只影響先後 |
+| PG16 逐檔 JUnit 與零略過不變 | `pg16-module-storage` | 56 檔、1502 例、19 組 → 相同 | 同上三次的 job log | 無 |
+| 同一 PR 取消舊檢查，派工器不誤判 | `ci.yml` 的 `concurrency` | 舊檢查跑到底 → 取消 | 執行編號與派工器判定記在 [PR #586](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/586) 說明 | push main 未實跑 |
+| `dist` 與共用角色的競爭 | `AFTER`、`after` | 依序跑無競爭 → 平行但排先後 | 上方「共用資源的結論」 | 無 |
+| 同一 SHA 經審查與 CI 後合併 | 不適用 | 不適用 | 交審後由候選流程記錄 | 待審 |
