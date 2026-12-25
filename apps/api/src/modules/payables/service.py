@@ -17,7 +17,7 @@ from .domain import (
     check_acceptance, check_policy, check_voucher, cost_status, payable_id, similar,
 )
 from .ports import Originals, PayableSource
-from .repository import rows
+from .repository import rows, snapshot
 
 
 _INPUTS = {CREATE: Claim, VERIFY: Verification, SUBMIT: Empty, APPROVE: Empty}
@@ -67,16 +67,21 @@ class Payables:
     def read(self, actor: Principal, uid: UUID) -> dict:
         check_identity(actor)
         authorize(actor, _READERS)
-        row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
-        if row is None:
-            raise PlatformError(404, "PAYABLE_NOT_FOUND")
-        return {**self._view(actor.tenant_id, uid, row.state), **self.follow_up(actor.tenant_id, uid),
-                "payable_id": str(uid), "version": row.version}
+        with snapshot(self.bus.store, actor.tenant_id):
+            row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+            if row is None:
+                raise PlatformError(404, "PAYABLE_NOT_FOUND")
+            return {**self._view(actor.tenant_id, uid, row.state), **self.follow_up(actor.tenant_id, uid),
+                    "payable_id": str(uid), "version": row.version}
 
     def list(self, actor: Principal) -> list[dict]:
         """Work queue rows, newest first."""
         check_identity(actor)
         authorize(actor, _READERS)
+        with snapshot(self.bus.store, actor.tenant_id):
+            return self._list(actor)
+
+    def _list(self, actor: Principal) -> list[dict]:
         found = rows(self.bus.store, actor.tenant_id, AGGREGATE)
         return [{
             "payable_id": str(row.aggregate_id), "tenant_id": str(row.tenant_id), "version": row.version, "status": row.state["status"],

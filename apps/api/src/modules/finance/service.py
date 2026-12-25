@@ -17,7 +17,7 @@ from longhao_platform.types import Command, CommandResult, HandlerResult, Pendin
 from modules.finance_control.domain import FINANCE_CHECKER, FINANCE_OPERATOR
 from modules.payables.domain import AGGREGATE as PAYABLE, Empty
 from modules.payables.ports import Money
-from modules.payables.repository import rows
+from modules.payables.repository import rows, snapshot
 from modules.payables.service import Payables, authorize, check_identity
 
 from .domain import (
@@ -66,17 +66,19 @@ class Spending:
     def list(self, actor: Principal, kind: str) -> list[dict]:
         check_identity(actor)
         authorize(actor, READERS)
-        spending = self._spending(actor.tenant_id) if kind == BUDGET else []
-        return [self._view(kind, row.aggregate_id, row.version, row.state, spending)
-                for row in reversed(rows(self.bus.store, actor.tenant_id, kind))]
+        with snapshot(self.bus.store, actor.tenant_id):
+            spending = self._spending(actor.tenant_id) if kind == BUDGET else []
+            return [self._view(kind, row.aggregate_id, row.version, row.state, spending)
+                    for row in reversed(rows(self.bus.store, actor.tenant_id, kind))]
 
     def read(self, actor: Principal, kind: str, uid: UUID) -> dict:
         check_identity(actor)
         authorize(actor, READERS)
-        row = self.bus.store.aggregate(actor.tenant_id, kind, uid)
-        if row is None:
-            raise PlatformError(404, "SPENDING_NOT_FOUND")
-        return self._view(kind, uid, row.version, row.state, self._spending(actor.tenant_id) if kind == BUDGET else [])
+        with snapshot(self.bus.store, actor.tenant_id):
+            row = self.bus.store.aggregate(actor.tenant_id, kind, uid)
+            if row is None:
+                raise PlatformError(404, "SPENDING_NOT_FOUND")
+            return self._view(kind, uid, row.version, row.state, self._spending(actor.tenant_id) if kind == BUDGET else [])
 
     def _view(self, kind: str, uid: UUID, version: int, state: dict, spending: list[dict] = ()) -> dict:
         extra = ({"status": batch_status(state)} if kind == BATCH else
@@ -115,6 +117,10 @@ class Spending:
 
     def open_items(self, tenant: UUID, start: str, end: str) -> dict[str, list[str]]:
         """What a month close still has to explain. ``end`` is exclusive."""
+        with snapshot(self.bus.store, tenant):
+            return self._open_items(tenant, start, end)
+
+    def _open_items(self, tenant: UUID, start: str, end: str) -> dict[str, list[str]]:
         found: dict[str, list[str]] = {"payables": [], "accruals": []}
         for row in self._spending(tenant):
             if not (row["period_start"] < end and start <= row["period_end"]):
@@ -360,7 +366,9 @@ class Spending:
         before = {**state, "items": [dict(row) for row in state["items"]]}
         for item in state["items"]:
             answer = command.payload["answers"].get(item["payable_id"])
-            if answer is None or item["status"] not in {"submitted", "unknown"}:
+            # An inquiry that overtakes the submission reads "not executed". The submission's own answer is later news.
+            waiting = {"submitted", "unknown"} | ({"not_executed"} if command.payload["action"] == "submit" else set())
+            if answer is None or item["status"] not in waiting:
                 continue
             status = answer["status"]
             # Paid means the bank line is known. An accepted instruction alone is still unknown.

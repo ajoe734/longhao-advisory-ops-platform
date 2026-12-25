@@ -7,6 +7,7 @@ wires in instead, without any second command path or dual write.
 """
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from typing import Protocol
 from uuid import UUID
@@ -42,3 +43,9 @@ def rows(store: PayablesRepository, tenant_id: UUID, kind: str) -> list[Aggregat
         return listed(tenant_id, kind)
     with store._lock:
         return [deepcopy(row) for (tenant, name, _), row in store._aggregates.items() if (tenant, name) == (tenant_id, kind)]
+
+
+def snapshot(store: PayablesRepository, tenant_id: UUID) -> AbstractContextManager[None]:
+    """One consistent view for a page that reads several records. The in-process store needs none."""
+    taken = getattr(store, "snapshot", None)
+    return nullcontext() if taken is None else taken(tenant_id)

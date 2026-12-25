@@ -85,6 +85,9 @@ class Desk:
         store = self.runtime.store
         return deepcopy((store._aggregates, store._receipts, store.outbox()))
 
+    def last_outcome(self):
+        return self.runtime.store.audits()[-1].outcome
+
     def voucher(self, untaxed="1000.00", *, supplier=None, month=1, **fields):
         amount = Decimal(untaxed)
         row = Voucher(tenant_id=self.tenant, voucher_id=uuid4(), version=1, supplier_id=supplier or uuid4(), supplier_version=1,
@@ -201,7 +204,7 @@ def test_c_n01_the_preparer_never_releases_money(desk, dual_role):
     before = desk.snapshot()
     refused(desk.decide("payment-batches", batch, actor=MAKER), 403, "SPENDING_SELF_APPROVAL")
     assert desk.snapshot() == before and not desk.rail.submissions
-    assert desk.runtime.store.audits()[-1].outcome == "denied"
+    assert desk.last_outcome() == "denied"
 
 
 def test_c_roles_versions_and_tenants_are_checked_on_the_server(desk, monkeypatch):
@@ -275,6 +278,26 @@ def test_c_e02_a_crash_after_authorization_leaves_an_instruction_to_look_up(desk
     refused(desk.batch(payable), 409, "PAYMENT_ALREADY_INSTRUCTED")
     looked = ok(desk.step("payment-batches", held, "inquiry"))
     assert looked["items"][0]["status"] == "not_executed" and not desk.rail.submissions
+
+
+def test_c_e02_an_inquiry_that_overtakes_the_submission_does_not_hide_its_result(desk, monkeypatch):
+    payable = desk.approved()
+    batch = ok(desk.batch(payable), 201)
+    submit, service = desk.rail.submit, desk.world.modules["M14"].services["spending"]
+    operator = PERSONAS_BY_KEY[MAKER].principal()
+
+    def overtaken(*args):
+        # The rail has not received the instruction yet, so it truthfully answers "not executed".
+        # Asked through the service, because this runs inside the release request.
+        early = service.execute(operator, "query_payment_batch", {}, uid=UUID(batch["id"]), expected_version=batch["version"] + 1,
+                                key=str(uuid4()))
+        assert early.response["items"][0]["status"] == "not_executed"
+        desk.answers(payable, PAID)
+        return submit(*args)
+
+    monkeypatch.setattr(desk.rail, "submit", overtaken)
+    done = ok(desk.decide("payment-batches", batch))
+    assert (done["status"], done["items"][0]["bank_line_ref"]) == ("paid", "bank-1") and len(desk.rail.submissions) == 1
 
 
 def test_c_e02_a_changed_account_stops_the_release_until_it_is_verified(desk):

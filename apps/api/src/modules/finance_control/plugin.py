@@ -10,6 +10,9 @@ serving through synthetic adapters.
 host vouches for. It is refused together with synthetic providers, because the
 ``SyntheticWorld`` delivers events that no producer has stored.
 
+Payables, payment batches and cost records run only with synthetic providers until the company
+approves their policies. ``runtime.m14_spending_storage`` keeps those records in PostgreSQL.
+
 With synthetic providers the module also joins the development
 ``SyntheticWorld``: its consumer receives the events it subscribes to, its fake
 evidence store learns every registered synthetic asset, and its fakes are
@@ -169,6 +172,7 @@ def register(runtime: Any) -> None:
             vouchers=vouchers,
             supplier_accounts=supplier_accounts,
             payment_rail=payment_rail,
-            spending=compose_spending(runtime, source=vouchers, accounts=supplier_accounts, rail=payment_rail, evidence=evidence),
+            spending=compose_spending(runtime, source=vouchers, accounts=supplier_accounts, rail=payment_rail, evidence=evidence,
+                                      persistence=getattr(runtime, "m14_spending_storage", None)),
         )
     runtime.include_router(router)
