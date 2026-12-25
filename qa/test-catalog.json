@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 218,
+  "module_case_count": 219,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -1706,7 +1706,7 @@
       "title": "受限申報工作清單、回執未明與受限結案",
       "given": "案件已有核准申報版本",
       "when": "專責提交後未取得回執，查原，取得回執後登錄下次複核日結案，複核日到期",
-      "expected": "未明回執不標成功且不重複提交；未取得收件回執不得結案；到期自動開立關聯複核，不改變業務狀態",
+      "expected": "未明回執不標成功且不重複提交；未取得收件回執不得結案；到期只就最新主管核決案開立一次關聯複核，不改變業務狀態",
       "operation_ids": [
         "command_aml_filing",
         "get_aml_filing",
@@ -1730,6 +1730,38 @@
       "required_evidence": [
         "提交次數及原回執識別",
         "結案前後狀態與到期複核"
+      ]
+    },
+    {
+      "id": "UAT-M04-018",
+      "requirement_id": "UX5-AML",
+      "module": "M04",
+      "title": "主管決定不申報後受限結案",
+      "given": "關係已核決，案內沒有申報判斷",
+      "when": "專責嘗試結案，未經手主管記錄不申報的理由與依據，之後專責新增申報稿",
+      "expected": "沒有申報判斷不得結案；經手人及承辦不得決定；新增稿件後須重新判斷；業務端及一般案件明細看不到此決定",
+      "operation_ids": [
+        "command_aml_filing",
+        "get_aml_filing",
+        "list_aml_filings",
+        "add_aml_case_action"
+      ],
+      "tables": [
+        "aml.case_action",
+        "aml.filing_revision",
+        "aml.case_file"
+      ],
+      "event_types": [
+        "aml.case_changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "決定前後的結案回應",
+        "經手人、承辦及業務角色拒絕回應"
       ]
     },
     {
