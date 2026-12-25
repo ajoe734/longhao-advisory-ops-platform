@@ -107,7 +107,7 @@ function SourceBoard({ fetcher, source, actorId }: { fetcher: typeof fetch; sour
   const views = (Object.keys(VIEWS) as View[]).filter((view) => canManage || (view !== "ready" && view !== "excluded"));
   const available = config.feed_state !== "unavailable";
   const ready = rows.filter((row) => viewOf(row) === "ready").length;
-  const duplicated = config.preview?.filter((row) => row.reason === "duplicate_open_opportunity").length ?? 0;
+  const duplicated = config.preview?.filter((row) => row.linked_opportunity_id).length ?? 0;
 
   return <>
     {result.state === "error" && <SourceError error={result.error} reload={reload} />}
@@ -150,7 +150,7 @@ function SourceBoard({ fetcher, source, actorId }: { fetcher: typeof fetch; sour
       ? <SourceRules config={config} source={source} actorId={actorId} busy={command.busy || result.state === "error"}
         send={(rule, body, title) => submit("rules", rule?.revision ?? 1, body, title)} />
       : <p>此來源尚無規則版本。</p>}
-    {drawer && <ScreeningDrawer config={config} rows={rows} selected={drawer.selected} onClose={() => setDrawer(null)} />}
+    {drawer && <ScreeningDrawer config={config} rows={rows} selected={drawer.selected} actorId={actorId} onClose={() => setDrawer(null)} />}
   </>;
 }
 

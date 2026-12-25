@@ -287,6 +287,7 @@ resources:
       decision_reason: source_decision.decision_reason
       opportunity_id: source_decision.opportunity_id
       linked_opportunity_id: source_decision.linked_opportunity_id
+      prior_opportunity: source_decision.prior_opportunity_id加該機會的結束原因與結束時間
       checks: source_decision.checks
       history: source_decision.history
       owner_id: source_assignment.owner_actor_id

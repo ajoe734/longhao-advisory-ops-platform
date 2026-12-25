@@ -173,6 +173,129 @@ def test_d_n01_the_annual_review_and_the_renewal_end_separately(s, contract, mon
     assert not m10(s).repository.snapshot().conversions
 
 
+def closed(s, contract, row, outcome="declined"):
+    seller, path, current = opened(s, row)
+    return act(s, contract, seller, path, current.etag, "close_failed", outcome=outcome)
+
+
+def follow_on(s, member, **changes):
+    """A contract that names this one as its predecessor, written to M02 directly. Signing one belongs to UX5-SUBSCRIPTION."""
+    def sign(state):
+        old = state.contracts[s.world.tenant_id, member["contract_id"]]
+        added = replace(old, id=str(uuid4()), preceding_contract_id=old.id, **changes)
+        state.contracts[s.world.tenant_id, added.id] = added
+        return added.id
+
+    return s.world.modules["M02"].repository.atomic(sign)
+
+
+@pytest.mark.parametrize("renewed", [False, True])
+def test_d_step1_a_period_with_an_answer_or_a_new_contract_opens_no_second_case(s, contract, monkeypatch, renewed):
+    member = enrol(s, monkeypatch, "standard")
+    customer, before = member["customer_id"], originals(s, member)
+    ends = ends_at(before[1])
+    at(s, ends - timedelta(days=40))
+    signal, = native(s, "S05", customer)
+    feed(s, monkeypatch, signal)
+    # An upgrade names the same predecessor, but it does not renew this service.
+    follow_on(s, member, service_selections=[{"service_code": OFFERS["guided"].service_code}])
+    row = one(s, contract, "S05", customer)
+    assert row["reason"] == "assigned" and row["renewal"]["successor_contract_id"] is None
+    done = closed(s, contract, row)
+    successor = follow_on(s, member) if renewed else None
+    at(s, ends - timedelta(days=30))
+    feed(s, monkeypatch, signal, replace(signal, id=str(uuid4()), occurred_at=m10(s)._clock()))
+    again = one(s, contract, "S05", customer)
+    assert again["reason"] == ("already_renewed" if renewed else "renewal_period_closed")
+    assert (again["opportunity_id"], again["linked_opportunity_id"], again["waiting"]) == (None, row["opportunity_id"], False)
+    assert again["renewal"]["successor_contract_id"] == successor
+    # Read by the same salesperson, the finished case is field for field what it was. Only its list of sources grew.
+    case = contract("CrmSourceCase", opened(s, row)[2].body)
+    assert case["opportunity"] == done.body["opportunity"] and case["contacts"] == done.body["contacts"]
+    assert {item["signal_id"] for item in case["sources"]} == {signal.id, again["signal_id"]}
+    assert [item.status for item in opportunities(s, customer)] == ["lost"]
+
+
+def test_d_step1_a_terminated_contract_opens_no_renewal(s, contract, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    customer, before = member["customer_id"], originals(s, member)
+    ends = ends_at(before[1])
+    signal, = native(s, "S05", customer)
+    current = call(s, "contract-operator", "GET", f"/contracts/{member['contract_id']}")
+    call(s, "contract-operator", "POST", f"/contracts/{member['contract_id']}/termination", {
+        "requested_at": iso(s.now), "effective_at": iso(s.now), "reason_code": "customer_request",
+        "customer_request_evidence_id": s.asset("合成終止要求").asset_id, "refund_evaluation_required": False}, current.etag)
+    at(s, ends - timedelta(days=30))
+    feed(s, monkeypatch, signal)
+    row = one(s, contract, "S05", customer)
+    assert (row["reason"], row["opportunity_id"]) == ("prior_service_inactive", None) and not opportunities(s, customer)
+
+
+@pytest.mark.parametrize("level, source", [("online", "S03"), ("standard", "S04")])
+def test_b_e03_only_a_new_question_reopens_the_goal_and_it_names_the_refused_case(s, contract, monkeypatch, level, source):
+    member = enrol(s, monkeypatch, level)
+    customer = member["customer_id"]
+    signal, = native(s, source, customer)
+    feed(s, monkeypatch, signal)
+    first = one(s, contract, source, customer)
+    assert first["prior_opportunity"] is None
+    closed(s, contract, first)
+    now = datetime.now(timezone.utc)
+    feed(s, monkeypatch, signal, replace(signal, id=str(uuid4()), occurred_at=now))
+    old = one(s, contract, source, customer)
+    assert old["demand"] == first["demand"] and old["reason"] == "need_already_answered"
+    assert (old["opportunity_id"], old["linked_opportunity_id"]) == (None, first["opportunity_id"])
+    at(s, now + timedelta(days=30))  # Long after any cooldown the answer is the same, and nothing waits.
+    assert generate(s, source).body["decisions"] == []
+    asked = m10(s)._clock()
+    feed(s, monkeypatch, replace(signal, id=str(uuid4()), occurred_at=asked, demand=DemandEvidence(
+        str(uuid4()), "request", "合成新要求", asked)))
+    again = one(s, contract, source, customer)
+    assert again["reason"] == "assigned"
+    seller, _, case = opened(s, again)
+    prior = contract("CrmSourceCase", case.body)["prior_opportunity"]
+    assert prior == again["prior_opportunity"]
+    assert (prior["opportunity_id"], prior["source"], prior["outcome"]) == (first["opportunity_id"], source, "declined")
+    # Naming the case does not open it to everybody.
+    path = f"/crm/opportunities/{prior['opportunity_id']}/source-case"
+    call(s, SUPERVISOR, "GET", path)
+    for actor in ("sales", "sales-2"):
+        call(s, actor, "GET", path, expect=(200,) if s.actor(actor) == prior["owner_id"] else (403,))
+
+
+def test_s11_2_a_right_gained_after_the_assignment_stops_the_assessment(s, contract, monkeypatch):
+    member = enrol(s, monkeypatch, "online")
+    customer = member["customer_id"]
+    seller, path, current = opened(s, one(s, contract, "S03", customer))
+    ready = confirm_need(s, seller, path, current.etag)
+    assert "request_assessment" in ready.body["allowed_actions"]
+
+    # M02 receives the target right by another way. Issuing it belongs to UX5-SUBSCRIPTION.
+    def grant(state):
+        row, = [item for item in state.entitlements.values() if item.customer_id == customer]
+        added = replace(row, id=str(uuid4()), feature_code=OFFERS["standard"].service_code)
+        state.entitlements[s.world.tenant_id, added.id] = added
+        return added.id
+    held = s.world.modules["M02"].repository.atomic(grant)
+    books = m10(s).repository.snapshot()
+    for action in ("request_assessment", "recommend"):
+        assert act(s, contract, seller, path, ready.etag, action, expect=(409,)).body["code"] == "already_entitled"
+    after = m10(s).repository.snapshot()
+    assert (after.opportunities, after.source_assignments, after.outbox) == (books.opportunities, books.source_assignments, books.outbox)
+    case = contract("CrmSourceCase", call(s, seller, "GET", path).body)
+    assert case["existing_entitlement_id"] == held and case["assessment_blockers"] == ["already_entitled"]
+    assert not {"request_assessment", "recommend"} & set(case["allowed_actions"])
+
+
+def test_a_step5_a_lead_is_not_quoted_before_its_need_is_recorded(s, contract):
+    seller, path, current = opened(s, generate(s, "S01").body["decisions"][0])
+    assert (current.body["demand"], current.body["need_summary"], current.body["need_confirmed"]) == (None, None, False)
+    for action in ("request_assessment", "recommend"):
+        assert act(s, contract, seller, path, current.etag, action, expect=(409,)).body["code"] == "need_confirmation_required"
+    ready = confirm_need(s, seller, path, current.etag)
+    assert act(s, contract, seller, path, ready.etag, "recommend").body["recommended_at"]
+
+
 def test_e_n01_one_request_through_two_channels_is_one_case(s, contract, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer = member["customer_id"]
@@ -330,5 +453,6 @@ def test_the_offer_stays_the_approved_one(s, contract):
     row = next(row for row in generate(s, "S01").body["decisions"])
     seller, path, current = opened(s, row)
     act(s, contract, seller, path, current.etag, "recommend", expect=(422,), amount="1.00")
-    offered = act(s, contract, seller, path, current.etag, "recommend")
+    ready = confirm_need(s, seller, path, current.etag)
+    offered = act(s, contract, seller, path, ready.etag, "recommend")
     assert offered.body["offer"] == OFFERS["online"].wire() == row["offer"]

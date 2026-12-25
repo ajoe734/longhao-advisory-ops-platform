@@ -66,9 +66,11 @@ export interface DataUse { field: string; purpose: string; approved: boolean; ve
 export interface Facts {
   data_items: { item: string; purpose: string; status: "valid" | "missing" | "expired" | "unsuitable"; required: boolean; version: string | null }[];
   capacity: { status: "available" | "full" | "unknown"; next_available_on: string | null } | null;
-  renewal: { ends_at: string; mode: "manual" | "automatic"; payment: "none" | "unknown" | "failed" | "settled"; payment_id: string | null } | null;
+  renewal: { ends_at: string; mode: "manual" | "automatic"; payment: "none" | "unknown" | "failed" | "settled"; payment_id: string | null; successor_contract_id: string | null } | null;
   existing_entitlement_id: string | null;
 }
+/** The latest finished case for the same customer and service. */
+export interface PriorOpportunity { opportunity_id: string; source: Source | null; owner_id: string | null; outcome: string; closed_at: string }
 export interface Candidate extends Facts {
   signal_id: string;
   customer_id: string;
@@ -86,6 +88,7 @@ export interface Candidate extends Facts {
   opportunity_id: string | null;
   opportunity_state: string | null;
   linked_opportunity_id: string | null;
+  prior_opportunity: PriorOpportunity | null;
   owner_id: string | null;
   assigned_at: string | null;
   mature_at: string | null;
@@ -155,6 +158,7 @@ export interface SourceCase extends Facts {
   activities: SalesActivity[];
   conversion_progress: { accepted: boolean; paid: boolean; active: boolean };
   sources: { signal_id: string; source: Source; condition: string; occurred_at: string; recorded_at: string; campaign: string; consent_purpose: string; original: boolean }[];
+  prior_opportunity: PriorOpportunity | null;
   demand: Demand | null;
   need_summary: string | null;
   need_confirmed: boolean;

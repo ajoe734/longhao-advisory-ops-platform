@@ -30,8 +30,9 @@ UPGRADE_SOURCES = frozenset({"S03", "S04"})
 GUIDED_SERVICE = "GUIDED_ADVISORY"
 # A member's assessment for the offered service. It may follow the assignment, never the quote.
 TARGET_ASSESSMENT = "target_service_assessment"
-# The customer asked for this service in the event itself.
-REQUEST_SOURCES = frozenset({"S01", "S07"})
+# The event is the customer's own identified request for this service. A lead (S01) is not: it leaves
+# contact details, so its need still has to be in the customer's words or recorded by sales.
+REQUEST_SOURCES = frozenset({"S07"})
 DEMAND_KINDS = frozenset({"question", "request"})
 RETENTION_KINDS = frozenset({"dissatisfaction", "cancellation"})
 
@@ -49,13 +50,18 @@ SOURCE_FIELDS = {
 # These outcomes wait for a fact owned elsewhere. The same event is evaluated again.
 WAITING_REASONS = frozenset({
     "data_required", "contract_dates_conflict", "payment_result_unknown", "payment_obstacle",
-    "capacity_insufficient", "capacity_unknown", "contact_cooldown",
-    "policy_parameters_pending", "data_use_not_approved",
+    "capacity_insufficient", "capacity_unknown", "contact_cooldown", "data_use_not_approved",
+})
+# The event belongs to a case already on file, open or finished. It opens nothing and is listed there.
+JOINING_REASONS = frozenset({
+    "duplicate_open_opportunity", "need_already_answered", "renewal_period_closed", "already_renewed",
+    "renewal_closed_service_issue",
 })
 
 # Who has to act before the candidate can move. Roles, not people.
 REASON_HANDLERS = {
     "source_condition_missing": "service", "service_restricted": "service", "already_entitled": "service",
+    "renewal_closed_service_issue": "service",
     "contact_consent_required": "marketing", "contact_consent_revoked": "marketing", "outreach_suppressed": "marketing",
     "demand_confirmation_required": "marketing", "threshold_not_met": "marketing",
     "need_reconfirmation_required": "sales", "duplicate_open_opportunity": "sales",
@@ -65,7 +71,7 @@ REASON_HANDLERS = {
     "payment_result_unknown": "finance", "payment_obstacle": "finance",
     "capacity_insufficient": "service_supervisor", "capacity_unknown": "service_supervisor",
     "offer_unavailable": "sales_supervisor",
-    "policy_parameters_pending": "sales_supervisor", "data_use_not_approved": "sales_supervisor",
+    "data_use_not_approved": "sales_supervisor",
 }
 
 
@@ -143,9 +149,12 @@ class RenewalFacts:
     mode: str  # manual or automatic
     payment: str = "none"  # none, unknown, failed or settled
     payment_id: str | None = None
+    # The accepted contract that already continues this service.
+    successor_contract_id: str | None = None
 
     def wire(self) -> dict:
-        return {"ends_at": wire_time(self.ends_at), "mode": self.mode, "payment": self.payment, "payment_id": self.payment_id}
+        return {"ends_at": wire_time(self.ends_at), "mode": self.mode, "payment": self.payment, "payment_id": self.payment_id,
+                "successor_contract_id": self.successor_contract_id}
 
 
 @dataclass(frozen=True)
@@ -185,6 +194,11 @@ class SourceSignal:
     # Optional trusted lineage for a separate, independently qualified demand.
     annual_event_id: str | None = None
     demand: DemandEvidence | None = None
+
+    @property
+    def said_at(self) -> datetime:
+        """When the customer expressed this, not when the event reached us."""
+        return self.demand.recorded_at if self.demand else self.occurred_at
 
 
 @dataclass(frozen=True)
@@ -252,8 +266,10 @@ class SourceDecision:
     # Every condition of the rule with its own result, and the facts read for it.
     checks: tuple[tuple[str, str | None], ...] = ()
     facts: dict | None = None
-    # The open case that already covers this customer and service.
+    # The case on file this event belongs to instead of opening another.
     linked_opportunity_id: str | None = None
+    # The latest finished case for the same customer and service. A new cycle continues from it.
+    prior_opportunity_id: str | None = None
     # Earlier results of the same event, oldest first.
     history: tuple[tuple[datetime, int, str], ...] = ()
 

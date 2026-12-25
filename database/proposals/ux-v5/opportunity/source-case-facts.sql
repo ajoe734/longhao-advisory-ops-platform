@@ -18,15 +18,23 @@ COMMENT ON COLUMN crm.source_rule_version.settings IS 'maturity_days/minimum_sam
 
 ALTER TABLE crm.source_decision
   ADD COLUMN IF NOT EXISTS linked_opportunity_id uuid,
+  ADD COLUMN IF NOT EXISTS prior_opportunity_id uuid,
   ADD COLUMN IF NOT EXISTS checks jsonb NOT NULL DEFAULT '[]'::jsonb,
   ADD COLUMN IF NOT EXISTS facts jsonb,
   ADD COLUMN IF NOT EXISTS history jsonb NOT NULL DEFAULT '[]'::jsonb,
   ADD CONSTRAINT fk_m10_decision_linked_opportunity
     FOREIGN KEY (tenant_id, linked_opportunity_id) REFERENCES crm.opportunity(tenant_id, id),
+  ADD CONSTRAINT fk_m10_decision_prior_opportunity
+    FOREIGN KEY (tenant_id, prior_opportunity_id) REFERENCES crm.opportunity(tenant_id, id),
+  -- A new cycle continues from a finished case. It never continues from itself.
+  ADD CONSTRAINT ck_m10_decision_prior CHECK (prior_opportunity_id IS NULL OR opportunity_id IS NULL OR prior_opportunity_id <> opportunity_id),
   -- An event either opened a case or joined one, never both.
   ADD CONSTRAINT ck_m10_decision_one_case CHECK (opportunity_id IS NULL OR linked_opportunity_id IS NULL),
   ADD CONSTRAINT ck_m10_decision_json CHECK (jsonb_typeof(checks) = 'array' AND jsonb_typeof(history) = 'array');
 COMMENT ON TABLE crm.source_decision IS '每個來源事件的目前結果。等待資料、契約、付款或容量者以原事件重評，前次結果依序保留在 history；其餘結果不改寫。';
+
+COMMENT ON COLUMN crm.source_decision.linked_opportunity_id IS '事件接回的既有機會，可為未結或已結束。接回已結束的機會不改變其狀態與版本。';
+COMMENT ON COLUMN crm.source_decision.prior_opportunity_id IS '同客戶、同目標服務最近一次已結束的機會。結束原因讀 crm.opportunity.loss_reason_code，結束時間讀 source_assignment 的 withdrawn_at 或 failed_at，成交讀 converted_at。';
 
 ALTER TABLE crm.source_assignment
   ADD COLUMN IF NOT EXISTS next_step_due_at timestamptz,

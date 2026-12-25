@@ -347,11 +347,12 @@ def test_b_e03_a_refusal_ends_this_case_and_a_new_question_starts_another(desk):
 
 
 def test_cooldown_holds_a_push_but_not_the_customers_own_new_question(desk):
-    signal, opportunity = desk.opened("S03", offer_code="standard")
+    # The call was about another service, so it answers nothing the customer asked about this one.
+    other, opportunity = desk.opened("S07", offer_code="guided")
     desk.contact(opportunity, "contacted")
-    desk.act(opportunity, "close_failed", outcome="declined")
     desk.now += timedelta(days=2)
-    held = desk.signal("S03", signal.customer_id, demand=replace(signal.demand, recorded_at=NOW - timedelta(days=1)))
+    asked = DemandEvidence(new_id(), "question", "合成提問", NOW - timedelta(days=1))
+    held = desk.signal("S03", other.customer_id, demand=asked)
     row, = desk.generate("S03")
     assert (row["reason"], row["waiting"]) == ("contact_cooldown", True)
     assert desk.generate("S03") == []  # Nothing changed, so nothing is written again.
@@ -359,6 +360,117 @@ def test_cooldown_holds_a_push_but_not_the_customers_own_new_question(desk):
     later, = desk.generate("S03")
     assert (later["signal_id"], later["reason"]) == (held.id, "assigned")
     assert [entry["reason"] for entry in later["history"]] == ["contact_cooldown"]
+    # Asked again right after a contact, it does not wait.
+    contacted = desk.opened("S07", offer_code="guided")
+    desk.contact(contacted[1], "contacted")
+    desk.now += timedelta(hours=1)
+    desk.signal("S03", contacted[0].customer_id)
+    assert desk.generate("S03")[0]["reason"] == "assigned"
+
+
+@pytest.mark.parametrize("source", ["S03", "S04", "S07"])
+@pytest.mark.parametrize("outcome", ["declined", "unsuitable", "no_new_service_need"])
+def test_b_e03_what_was_said_before_the_refusal_never_opens_another_case(desk, source, outcome):
+    signal, opportunity = desk.opened(source)
+    desk.act(opportunity, "close_failed", outcome=outcome)
+    version = desk.state.opportunities[desk.actors.tenant_id, opportunity].version
+    for days in (1, 40):  # Within the cooldown and long after it.
+        desk.now = NOW + timedelta(days=days)
+        desk.signal(source, signal.customer_id, demand=signal.demand, occurred_at=desk.now if signal.demand else NOW)
+        row, = desk.generate(source)
+        assert (row["reason"], row["waiting"], row["opportunity_id"]) == ("need_already_answered", False, None)
+        assert row["linked_opportunity_id"] == row["prior_opportunity"]["opportunity_id"] == opportunity
+        assert row["prior_opportunity"]["outcome"] == outcome
+    # A feed that repeats the same record with a newer time is still the same question.
+    if signal.demand:
+        desk.signal(source, signal.customer_id, demand=replace(signal.demand, recorded_at=desk.now))
+        assert desk.generate(source)[0]["reason"] == "need_already_answered"
+    assert len(desk.state.opportunities) == 1
+    assert desk.state.opportunities[desk.actors.tenant_id, opportunity].version == version  # The finished case is not republished.
+    assert len(desk.case(opportunity)["sources"]) == (4 if signal.demand else 3)
+
+
+def test_b_e03_a_wait_does_not_outlive_the_refusal(desk):
+    signal, opportunity = desk.opened("S04")
+    desk.act(opportunity, "close_failed", outcome="declined")
+    desk.now += timedelta(days=1)
+    desk.feed.readings["GUIDED_ADVISORY"] = Capacity("unknown")
+    desk.feed.items[signal.customer_id] = (DataItem("suitability_assessment", "確認投資屬性", "missing"),)
+    desk.signal("S04", signal.customer_id, demand=signal.demand)
+    row, = desk.generate("S04")
+    assert (row["reason"], row["waiting"]) == ("need_already_answered", False)  # Nobody is asked for data or capacity.
+
+
+def test_s11_2_a_new_request_after_the_refusal_names_the_case_it_continues(desk):
+    signal, first = desk.opened("S03")
+    assert desk.case(first)["prior_opportunity"] is None
+    desk.now += timedelta(hours=1)
+    desk.act(first, "close_failed", outcome="declined")
+    closed = {"opportunity_id": first, "source": "S03", "owner_id": desk.actors.sales_id, "outcome": "declined",
+              "closed_at": wire_time(desk.now)}
+    desk.now += timedelta(days=1)
+    desk.signal("S03", signal.customer_id)
+    preview, = desk.service.list_source(desk.actors.supervisor(), "S03", correlation_id=new_id()).data["preview"]
+    assert (preview["reason"], preview["prior_opportunity"]) == ("eligible", closed)
+    row, = desk.generate("S03")
+    assert (row["reason"], row["prior_opportunity"], row["linked_opportunity_id"]) == ("assigned", closed, None)
+    second = row["opportunity_id"]
+    assert desk.case(second)["prior_opportunity"] == closed
+    # A third cycle continues from the second one, whatever source brings it.
+    withdrawn = desk.now + timedelta(hours=1)
+    desk.now += timedelta(hours=3)
+    desk.act(second, "close_failed", outcome="withdrawn", withdrawn_at=wire_time(withdrawn))
+    desk.signal("S07", signal.customer_id, occurred_at=withdrawn + timedelta(hours=1))  # Asked again before it was filed.
+    third, = desk.generate("S07")
+    assert third["reason"] == "assigned"
+    assert (third["prior_opportunity"]["opportunity_id"], third["prior_opportunity"]["outcome"],
+            third["prior_opportunity"]["closed_at"]) == (second, "withdrawn", wire_time(withdrawn))
+
+
+@pytest.mark.parametrize("classification, reason", [("service_request", "need_already_answered"), ("source_corrected", "assigned")])
+def test_e_e02_a_misfiled_question_stays_with_service_and_a_corrected_source_may_return(desk, classification, reason):
+    signal, opportunity = desk.opened("S03")
+    desk.act(opportunity, "reclassify", actor=desk.actors.supervisor(), classification=classification, reason="合成更正")
+    desk.now += timedelta(days=1)
+    desk.signal("S03", signal.customer_id, demand=signal.demand)
+    row, = desk.generate("S03")
+    assert (row["reason"], row["prior_opportunity"]["opportunity_id"], row["prior_opportunity"]["outcome"]) == (
+        reason, opportunity, "misclassified")
+
+
+@pytest.mark.parametrize("source", ["S01", "S02", "S03", "S04", "S07"])
+def test_s11_2_a_right_gained_after_the_assignment_stops_the_assessment_too(desk, source):
+    signal, opportunity = desk.opened(source)
+    desk.contact(opportunity)
+    assert "request_assessment" in desk.case(opportunity)["allowed_actions"]
+    desk.feed.held[signal.customer_id, OFFERS[OFFER[source]].service_code] = new_id()
+    case = desk.case(opportunity)
+    assert case["assessment_blockers"] == ["already_entitled"] and case["offer_blockers"][0] == "already_entitled"
+    assert not {"request_assessment", "recommend"} & set(case["allowed_actions"])
+    desk.refused("already_entitled", opportunity, "request_assessment")
+    desk.refused("already_entitled", opportunity, "recommend")
+    desk.feed.held.clear()
+    assert desk.act(opportunity, "request_assessment").data["opportunity"]["state"] == "qualified"
+
+
+def test_a_step5_a_lead_needs_the_customers_words_or_a_recorded_need(desk):
+    _, opportunity = desk.opened("S01")
+    fresh = desk.case(opportunity)
+    assert (fresh["need_confirmed"], fresh["demand"], fresh["need_summary"], fresh["contacts"]) == (False, None, None, [])
+    assert not {"request_assessment", "recommend"} & set(fresh["allowed_actions"])
+    for action in ("request_assessment", "recommend"):
+        desk.refused("need_confirmation_required", opportunity, action)
+    assert "recommend" not in desk.contact(opportunity, "contacted")["allowed_actions"]  # A call alone is not a need.
+    assert desk.contact(opportunity)["need_confirmed"] is True
+    assert desk.act(opportunity, "recommend").data["recommended_at"]
+    # A lead that quotes the customer already says what is needed. An unhappy remark does not.
+    _, quoted = desk.opened("S01", demand=DemandEvidence(new_id(), "request", "合成留言：想訂閱線上研究", NOW))
+    assert desk.case(quoted)["need_confirmed"] is True and desk.act(quoted, "recommend").data["recommended_at"]
+    _, unhappy = desk.opened("S01", demand=DemandEvidence(new_id(), "dissatisfaction", "合成留言：等太久", NOW))
+    desk.refused("need_confirmation_required", unhappy, "recommend")
+    # S07 is the customer's own identified request, so it opens confirmed.
+    _, asked = desk.opened("S07")
+    assert desk.case(asked)["need_confirmed"] is True
 
 
 # ---- UC-11-C -----------------------------------------------------------------
@@ -550,7 +662,170 @@ def test_d_n01_an_open_renewal_case_replaces_the_unowned_reminder(desk):
     assert [row["state"] for row in desk.todos(signal.customer_id)] == ["completed"]
 
 
+def again(desk, signal, **changes):
+    """Another S05 event for the same contract."""
+    same = {name: getattr(signal, name) for name in ("current_contract_id", "current_entitlement_id", "service_ends_at")}
+    event = desk.signal("S05", signal.customer_id, **{**same, **changes})
+    row, = [row for row in desk.generate("S05") if row["signal_id"] == event.id]
+    return row
+
+
+def settle(desk, opportunity, outcome):
+    if outcome == "converted":  # The approved claim itself is covered by test_crm_uat.py.
+        desk.service.repository.atomic(lambda state: vars(state.opportunities[desk.actors.tenant_id, opportunity]).update(
+            status="converted", converted_at=desk.now))
+    else:
+        desk.act(opportunity, "close_failed", outcome=outcome, **({"withdrawn_at": wire_time(desk.now)} if outcome == "withdrawn" else {}))
+
+
+@pytest.mark.parametrize("outcome, reason", [
+    ("declined", "renewal_period_closed"), ("unsuitable", "renewal_period_closed"), ("no_new_service_need", "renewal_period_closed"),
+    ("withdrawn", "renewal_period_closed"), ("application_failed", "renewal_period_closed"), ("converted", "already_renewed")])
+def test_d_step1_a_settled_period_opens_no_second_case(desk, outcome, reason):
+    signal, opportunity = desk.opened("S05")
+    settle(desk, opportunity, outcome)
+    before = desk.state
+    desk.now += timedelta(days=1)
+    row = again(desk, signal)
+    assert (row["reason"], row["waiting"], row["handler"], row["opportunity_id"]) == (reason, False, None, None)
+    assert row["linked_opportunity_id"] == opportunity and row["prior_opportunity"]["outcome"] == outcome
+    assert desk.state.opportunities == before.opportunities  # Neither reopened nor given a new version.
+    assert {item["signal_id"] for item in desk.case(opportunity)["sources"]} == {signal.id, row["signal_id"]}
+
+
+def test_d_step1_a_refusal_during_the_payment_lookup_still_counts(desk):
+    signal, opportunity = desk.opened("S05")
+    known = desk.feed.renewals[signal.current_contract_id]
+    desk.feed.renewals[signal.current_contract_id] = replace(known, payment="unknown", payment_id=new_id())
+    waiting = again(desk, signal)
+    assert (waiting["reason"], waiting["waiting"]) == ("payment_result_unknown", True)
+    desk.act(opportunity, "close_failed", outcome="declined")
+    desk.feed.renewals[signal.current_contract_id] = replace(known, payment="settled")
+    row, = desk.generate("S05")
+    assert (row["signal_id"], row["reason"], row["linked_opportunity_id"]) == (waiting["signal_id"], "renewal_period_closed", opportunity)
+    assert len(desk.state.opportunities) == 1
+
+
+@pytest.mark.parametrize("kind", ["dissatisfaction", "cancellation"])
+@pytest.mark.parametrize("mode", ["manual", "automatic"])
+def test_d_step1_a_complaint_after_the_refusal_goes_to_service(desk, kind, mode):
+    signal, opportunity = desk.opened("S05")
+    desk.act(opportunity, "close_failed", outcome="declined")
+    desk.feed.renewals[signal.current_contract_id] = replace(desk.feed.renewals[signal.current_contract_id], mode=mode)
+    desk.now += timedelta(days=1)
+    said = DemandEvidence(new_id(), kind, "合成客戶表示", desk.now)
+    row = again(desk, signal, demand=said)
+    assert (row["reason"], row["handler"], row["linked_opportunity_id"]) == ("renewal_closed_service_issue", "service", opportunity)
+    # One said before the refusal was part of that answer.
+    earlier = again(desk, signal, demand=replace(said, id=new_id(), recorded_at=NOW - timedelta(hours=1)))
+    assert (earlier["reason"], earlier["handler"]) == ("renewal_period_closed", None)
+    assert len(desk.state.opportunities) == 1
+
+
+def test_d_step1_only_the_customers_own_later_request_starts_a_new_cycle(desk):
+    signal, opportunity = desk.opened("S05")
+    desk.now += timedelta(hours=1)
+    desk.act(opportunity, "close_failed", outcome="declined")
+    said = DemandEvidence(new_id(), "request", "合成客戶改變主意，想續約", NOW)
+    assert again(desk, signal, demand=said)["reason"] == "renewal_period_closed"  # Said before the refusal.
+    desk.now += timedelta(days=1)
+    row = again(desk, signal, demand=replace(said, id=new_id(), recorded_at=desk.now))
+    assert (row["reason"], row["prior_opportunity"]["opportunity_id"]) == ("assigned", opportunity)
+    # The new cycle now holds the period, and once it is renewed nothing reopens it.
+    assert again(desk, signal)["linked_opportunity_id"] == row["opportunity_id"]
+    settle(desk, row["opportunity_id"], "converted")
+    desk.now += timedelta(days=1)
+    last = again(desk, signal, demand=replace(said, id=new_id(), recorded_at=desk.now))
+    assert (last["reason"], last["linked_opportunity_id"]) == ("already_renewed", row["opportunity_id"])
+
+
+@pytest.mark.parametrize("classification", ["service_request", "source_corrected"])
+def test_d_step1_a_misfiled_case_leaves_the_period_unanswered(desk, classification):
+    said = DemandEvidence(new_id(), "dissatisfaction", "合成客戶表示不滿", NOW)
+    signal, opportunity = desk.opened("S05", demand=said)
+    desk.act(opportunity, "reclassify", actor=desk.actors.supervisor(), classification=classification, reason="合成更正")
+    desk.now += timedelta(days=1)
+    known = desk.feed.renewals[signal.current_contract_id]
+    desk.feed.renewals[signal.current_contract_id] = replace(known, mode="automatic")
+    repeated = again(desk, signal, demand=said)
+    # Service has the remark already. A case that rested on wrong data answered nobody.
+    assert repeated["reason"] == ("automatic_renewal" if classification == "service_request" else "assigned")
+    if classification == "service_request":
+        desk.feed.renewals[signal.current_contract_id] = known
+        row = again(desk, signal)
+        assert (row["reason"], row["prior_opportunity"]["outcome"]) == ("assigned", "misclassified")
+
+
+def test_d_step1_a_corrected_date_is_the_same_period_and_the_next_one_is_not(desk):
+    signal, opportunity = desk.opened("S05")
+    desk.act(opportunity, "close_failed", outcome="declined")
+    desk.now += timedelta(days=1)
+    moved = signal.service_ends_at + timedelta(days=5)
+    desk.feed.renewals[signal.current_contract_id] = RenewalFacts(moved, "manual")
+    row = again(desk, signal, service_ends_at=moved)
+    assert (row["reason"], row["linked_opportunity_id"]) == ("renewal_period_closed", opportunity)
+    following = signal.service_ends_at + timedelta(days=365)
+    desk.now = following - timedelta(days=20)
+    desk.feed.renewals[signal.current_contract_id] = RenewalFacts(following, "manual")
+    row = again(desk, signal, service_ends_at=following)
+    assert (row["reason"], row["prior_opportunity"]["opportunity_id"]) == ("assigned", opportunity)
+
+
+def test_d_step1_refusing_one_service_leaves_the_others_of_the_contract(desk):
+    signal, opportunity = desk.opened("S05")
+    desk.act(opportunity, "close_failed", outcome="declined")
+    row = again(desk, signal, offer_code="online", current_service="online", current_entitlement_id=new_id())
+    assert (row["reason"], row["prior_opportunity"]) == ("assigned", None)
+
+
+def test_d_step1_a_contract_already_renewed_opens_nothing_and_needs_no_offer(desk):
+    signal, opportunity = desk.opened("S05")
+    known = desk.feed.renewals[signal.current_contract_id]
+    successor = new_id()
+    desk.feed.renewals[signal.current_contract_id] = replace(known, successor_contract_id=successor)
+    case = desk.case(opportunity)
+    assert case["renewal"]["successor_contract_id"] == successor
+    assert case["assessment_blockers"] == ["already_renewed", "need_confirmation_required"]
+    desk.contact(opportunity)
+    desk.refused("already_renewed", opportunity, "recommend")
+    # Nobody had opened a case for this one.
+    fresh = desk.signal("S05", service_ends_at=NOW + timedelta(days=20))
+    contracted(desk, fresh)
+    desk.feed.renewals[fresh.current_contract_id] = RenewalFacts(fresh.service_ends_at, "manual", successor_contract_id=successor)
+    row, = desk.generate("S05")
+    assert (row["reason"], row["handler"], row["opportunity_id"], row["linked_opportunity_id"]) == ("already_renewed", None, None, None)
+    desk.service.sweep_worklists(desk.actors.tenant_id)
+    assert not desk.todos(fresh.customer_id)
+    unhappy = again(desk, fresh, demand=DemandEvidence(new_id(), "dissatisfaction", "合成客戶表示不滿", desk.now))
+    assert (unhappy["reason"], unhappy["handler"]) == ("renewal_closed_service_issue", "service")
+
+
+def test_d_e01_a_corrected_event_stays_on_its_case_when_it_is_evaluated_again(desk):
+    signal, opportunity = desk.opened("S05")
+    real = NOW + timedelta(days=35)
+    known = RenewalFacts(real, "manual", "unknown", new_id())
+    desk.feed.renewals[signal.current_contract_id] = known
+    first = again(desk, signal, service_ends_at=real)
+    joined = desk.case(opportunity)
+    assert (first["reason"], first["linked_opportunity_id"], len(joined["sources"])) == ("payment_result_unknown", opportunity, 2)
+    desk.feed.renewals[signal.current_contract_id] = replace(known, payment="failed")
+    row, = desk.generate("S05")
+    assert (row["signal_id"], row["reason"], row["linked_opportunity_id"]) == (first["signal_id"], "payment_obstacle", opportunity)
+    kept = desk.case(opportunity)
+    assert len(kept["sources"]) == 2 and len(kept["date_corrections"]) == 1
+    assert kept["opportunity"]["version"] == joined["opportunity"]["version"]  # It was already there.
+
+
 # ---- UC-11-E -----------------------------------------------------------------
+
+
+def test_e_e02_a_supervisor_who_owns_the_case_cannot_reclassify_it(desk):
+    _, opportunity = desk.opened("S07")
+    both = replace(desk.actors.sales(), roles=frozenset({"sales", "sales_supervisor"}))
+    assert "reclassify" not in desk.case(opportunity, both)["allowed_actions"]
+    body = {"classification": "source_corrected", "reason": "合成更正"}
+    desk.refused("forbidden", opportunity, "reclassify", ForbiddenError, actor=both, **body)
+    assert desk.act(opportunity, "reclassify", actor=desk.actors.supervisor(), **body).data["reclassified"]
 
 
 def test_e_e01_a_right_already_held_goes_to_service(desk):
@@ -739,7 +1014,7 @@ def test_undecided_parameters_can_be_tried_out_but_never_dispatch(desk, actors, 
     assert not desk.state.opportunities
 
 
-def test_an_event_of_an_undecided_version_still_waits_after_a_later_approval(desk, actors, monkeypatch):
+def test_an_event_of_an_undecided_version_ends_there_after_a_later_approval(desk, actors, monkeypatch):
     initial = desk.feed.initial_rule
     monkeypatch.setattr(desk.feed, "initial_rule", lambda tenant, source: replace(
         initial(tenant, source), settings=replace(initial(tenant, source).settings, observation_window_days=None)))
@@ -752,15 +1027,20 @@ def test_an_event_of_an_undecided_version_still_waits_after_a_later_approval(des
     desk.now = effective + timedelta(days=1)
     late = desk.signal("S01")
     view = desk.service.list_source(actors.supervisor(), "S01", correlation_id=new_id()).data
-    expected = {early.id: (1, "policy_parameters_pending"), unfit.id: (1, "contact_consent_required")}
+    expected = {early.id: (1, "rule_version_undecided"), unfit.id: (1, "contact_consent_required")}
     assert view["assignable"] is True
     assert {row["signal_id"]: (row["rule_number"], row["reason"]) for row in view["preview"]} == {**expected, late.id: (2, "eligible")}
     rows = {row["signal_id"]: row for row in desk.generate("S01", number=2, version=4)}
     assert {key: (row["rule_number"], row["reason"]) for key, row in rows.items()} == {**expected, late.id: (2, "assigned")}
     held = rows[early.id]
-    assert (held["waiting"], held["handler"], held["opportunity_id"]) == (True, "sales_supervisor", None)
+    # Nobody can complete the old version any more, so the event waits for no one.
+    assert (held["waiting"], held["handler"], held["opportunity_id"]) == (False, None, None)
     assert [row.customer_id for row in desk.state.opportunities.values()] == [late.customer_id]
     assert desk.generate("S01", number=2, version=4) == []
+    # The way on is the customer's next event, which the approved version judges.
+    returned = desk.signal("S01", early.customer_id)
+    row, = desk.generate("S01", number=2, version=4)
+    assert (row["signal_id"], row["rule_number"], row["reason"]) == (returned.id, 2, "assigned")
 
 
 def test_a_field_without_approved_use_stops_the_trial_until_it_is_removed(desk, actors):

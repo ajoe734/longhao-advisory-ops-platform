@@ -14,7 +14,7 @@ from .domain import (
 from .repository import StoreState
 from .service import CrmService, ServiceResponse, _Outcome
 from .source_policy import (
-    DEMAND_KINDS, GUIDED_SERVICE, REASON_HANDLERS, REQUEST_SOURCES, RETENTION_KINDS, SOURCE_CONDITIONS, SOURCE_FIELDS,
+    DEMAND_KINDS, GUIDED_SERVICE, JOINING_REASONS, REASON_HANDLERS, REQUEST_SOURCES, RETENTION_KINDS, SOURCE_CONDITIONS, SOURCE_FIELDS,
     TARGET_ASSESSMENT, UPGRADE_SOURCES,
     ContactRecord, DateCorrection, Reclassification, RuleSettings, SourceAssignment, SourceDecision, SourceGeneration,
     SourceInputs, SourceRule, SourceSignal, cohort_key, cohort_month, same_day,
@@ -85,7 +85,12 @@ class SourceCrmService(CrmService):
         return blockers
 
     def _rule_hold(self, tenant, rule, now) -> str | None:
-        """An event keeps the version of its own time. A later approved version does not clear an earlier one."""
+        """An event keeps the version of its own time. A later approved version does not clear an earlier one.
+
+        An earlier version never gets its missing values, so its events end here. A data use can still be approved.
+        """
+        if rule.settings.undecided:
+            return "rule_version_undecided"
         return next(iter(self._rule_blockers(tenant, rule, now)), None)
 
     def _first_batch_at(self, state, tenant, rule):
@@ -320,7 +325,7 @@ class SourceCrmService(CrmService):
                     assigned_count += 1
                 else:
                     decision = replace(decision, generation_id=generation_id)
-                    decision = self._attach_source(state, tenant, decision, now, correlation_id)
+                    decision = self._attach_source(state, tenant, decision, existing, now, correlation_id)
                 if existing and source != "S06":
                     decision = replace(decision, history=(
                         *existing.history, (existing.evaluated_at, existing.rule_number, existing.reason)))
@@ -365,6 +370,8 @@ class SourceCrmService(CrmService):
 
         def mutate(state: StoreState) -> _Outcome:
             opportunity, assignment = self._case(state, context, opportunity_id)
+            if action == "reclassify" and context.actor_id in {assignment.owner_id, opportunity.owner_actor_id}:
+                raise ForbiddenError("another supervisor must reclassify this case")
             self._cas(opportunity.version, expected_version)
             if assignment.source == "S06":
                 raise ConflictError("classify the original annual review", code="annual_review_unclassified")
@@ -504,7 +511,9 @@ class SourceCrmService(CrmService):
                 self._complete_work_item(item, now)
 
     def _need_confirmed(self, state, opportunity, assignment):
-        return (assignment.source in REQUEST_SOURCES or assignment.need_confirmed_at is not None or any(
+        demand = assignment.signal.demand
+        written = assignment.source == "S01" and demand is not None and demand.kind in DEMAND_KINDS
+        return (assignment.source in REQUEST_SOURCES or written or assignment.need_confirmed_at is not None or any(
             row.tenant_id == opportunity.tenant_id and row.opportunity_id == opportunity.id and row.two_way
             and row.outcome_code in {"needs_identified", "proposal_requested"} for row in state.activities.values()))
 
@@ -512,13 +521,18 @@ class SourceCrmService(CrmService):
         """What still stands between this case and an assessment request or the fixed offer."""
         tenant, signal, offer = opportunity.tenant_id, assignment.signal, assignment.offer
         provider = self._source_provider()
-        blockers = [self._outreach_exclusion(state, tenant, signal, now, assignment),
-                    None if self._need_confirmed(state, opportunity, assignment) else "need_confirmation_required"]
+        blockers = [self._outreach_exclusion(state, tenant, signal, now, assignment)]
+        # A service the customer already has is delivered, not assessed or quoted again. Only a renewal is about that service.
+        if signal.source != "S05":
+            blockers.append("already_entitled" if provider.held_entitlement(
+                tenant, signal.customer_id, offer.service_code, now) else None)
+        else:
+            facts = provider.renewal(tenant, signal.current_contract_id, signal.current_entitlement_id, now)
+            blockers.append("already_renewed" if facts and facts.successor_contract_id else None)
+        blockers.append(None if self._need_confirmed(state, opportunity, assignment) else "need_confirmation_required")
         if action == "recommend":
             blockers.append(None if provider.offer(tenant, offer.code, now) == offer else "offer_unavailable")
             if signal.source != "S05":
-                blockers.append("already_entitled" if provider.held_entitlement(
-                    tenant, signal.customer_id, offer.service_code, now) else None)
                 items = self._data_items(tenant, signal, offer, now)
                 blockers.append(self._data_reason(items))
                 if items is not None and not any(row.item == TARGET_ASSESSMENT and row.status == "valid" for row in items):
@@ -670,7 +684,7 @@ class SourceCrmService(CrmService):
                 actions.append("request_assessment")
             if not blockers["recommend"] and not assignment.recommended_at:
                 actions.append("recommend")
-        if is_open and "sales_supervisor" in context.roles:
+        if is_open and "sales_supervisor" in context.roles and context.actor_id not in {assignment.owner_id, opportunity.owner_actor_id}:
             actions.append("reclassify")
         related = [row for row in state.conversions.values()
                    if row.tenant_id == tenant and row.opportunity_id == opportunity.id]
@@ -687,6 +701,7 @@ class SourceCrmService(CrmService):
         if blocked:
             legacy_actions = [item for item in legacy_actions if item != "record_sales_activity"]
         ownership = state.ownership.get((tenant, opportunity.customer_id))
+        opened_by = state.source_decisions.get((tenant, signal.id))
         return {
             "opportunity": opportunity.to_api(legacy_actions),
             "source": assignment.source, "rule_number": assignment.rule_number,
@@ -705,6 +720,7 @@ class SourceCrmService(CrmService):
             "conversion": self._conversion_outcome(conversion, context, 200).value if conversion else None,
             "activities": [row.to_api([]) for row in activities],
             "sources": self._case_sources(state, tenant, opportunity.id, assignment),
+            "prior_opportunity": self._prior_wire(state, tenant, opened_by.prior_opportunity_id if opened_by else None),
             "demand": signal.demand.wire() if signal.demand else None,
             "need_summary": assignment.need_summary,
             "need_confirmed": self._need_confirmed(state, opportunity, assignment),
@@ -909,28 +925,34 @@ class SourceCrmService(CrmService):
         if source in UPGRADE_SOURCES:
             check("demand", not self._demand_usable(signal, settings), "demand_confirmation_required")
         check("signal_count", signal.signals < settings.minimum_signals, "threshold_not_met")
+        omitted = source if replay else None
+        prior, answered = self._finished_target(state, tenant, signal, offer.service_code, omit_source=omitted) if offer else (None, None)
+        linked = answered
         if source == "S05":
-            self._renewal_checks(check, signal, settings, facts["renewal"], now)
+            linked, ended = self._renewal_ended(state, tenant, signal, offer, facts["renewal"], now, replay)
+            self._renewal_checks(check, signal, settings, facts["renewal"], ended, answered, now)
         check("offer", not offer or offer.status != "approved", "offer_unavailable")
-        linked = None
         if offer:
             if source != "S05":
                 check("existing_entitlement", facts["existing_entitlement_id"] is not None, "already_entitled")
+                check("new_need", answered is not None, "need_already_answered")
             if source in UPGRADE_SOURCES:
                 checks.append(("customer_data", self._data_reason(self._data_items(tenant, signal, offer, now))))
                 checks.append(("capacity", self._capacity_reason(tenant, offer, now)))
             if source in {"S01", "S02", "S03", "S04"} and settings.contact_cooldown_days is not None:
                 check("contact_cooldown", self._cooling_down(state, tenant, signal, settings, now), "contact_cooldown")
-            linked = self._unclosed_target(state, tenant, signal.customer_id, offer.service_code, omit_source=source if replay else None)
+            unclosed = self._unclosed_target(state, tenant, signal.customer_id, offer.service_code, omit_source=omitted)
             target = (signal.customer_id, offer.service_code)
-            check("duplicate", linked is not None or (selected is not None and target in selected), "duplicate_open_opportunity")
+            check("duplicate", unclosed is not None or (selected is not None and target in selected), "duplicate_open_opportunity")
         if hold:
             check("rule_approval", True, hold)
         reason = next((failed for _, failed in checks if failed), "eligible")
         if reason == "eligible" and selected is not None:
             selected.add((signal.customer_id, offer.service_code))
+        if reason == "duplicate_open_opportunity":
+            linked = unclosed
         return SourceDecision(signal, rule.number, now, reason, offer, checks=tuple(checks), facts=facts,
-                              linked_opportunity_id=linked if reason == "duplicate_open_opportunity" else None)
+                              linked_opportunity_id=linked if reason in JOINING_REASONS else None, prior_opportunity_id=prior)
 
     @staticmethod
     def _annual_reference(state, tenant, signal):
@@ -959,11 +981,81 @@ class SourceCrmService(CrmService):
               "payment_result_unknown" if payment == "unknown" else "payment_obstacle")
 
     @staticmethod
-    def _renewal_checks(check, signal, settings, facts, now):
+    def _renewal_checks(check, signal, settings, facts, ended, answered, now):
         check("renewal_window", not signal.service_ends_at or not
               now < signal.service_ends_at <= now + timedelta(days=settings.renewal_window_days), "outside_renewal_window")
-        leaving = signal.demand is not None and signal.demand.kind in RETENTION_KINDS
+        check("renewal_period", ended is not None, ended)
+        # A complaint already taken up by a finished case is not a new wish to leave.
+        leaving = signal.demand is not None and signal.demand.kind in RETENTION_KINDS and answered is None
         check("renewal_mode", facts is not None and facts["mode"] == "automatic" and not leaving, "automatic_renewal")
+
+    def _renewal_ended(self, state, tenant, signal, offer, facts, now, replay):
+        """The S05 case of this contract period, and why the period opens no further one.
+
+        Only the customer's own later request to talk about the renewal starts another cycle. A later complaint
+        or cancellation goes to service: the sales question of this period is already settled.
+        """
+        case = None if replay else self._renewal_case(
+            state, tenant, signal.current_contract_id, signal.service_ends_at, now, offer.service_code if offer else None)
+        opportunity = state.opportunities[tenant, case] if case else None
+        if opportunity and opportunity.status in OPPORTUNITY_OPEN_STATES:
+            return case, None  # The open case takes the event.
+        renewed = facts is not None and facts["successor_contract_id"] is not None
+        if not opportunity and not renewed:
+            return None, None
+        kind = signal.demand.kind if signal.demand and not (
+            opportunity and self._answered_by(state, tenant, signal, opportunity)) else None
+        if kind in RETENTION_KINDS:
+            return case, "renewal_closed_service_issue"
+        if renewed or opportunity.status == "converted":
+            return case, "already_renewed"
+        return case, None if kind in DEMAND_KINDS else "renewal_period_closed"
+
+    @staticmethod
+    def _closed_at(state, opportunity) -> datetime:
+        """When this goal ended. A withdrawal counts from the time the customer withdrew."""
+        assignment = state.source_assignments.get((opportunity.tenant_id, opportunity.id))
+        if opportunity.status == "converted" or assignment is None:
+            return opportunity.converted_at or opportunity.updated_at
+        return assignment.withdrawn_at or assignment.failed_at or opportunity.updated_at
+
+    def _answered_by(self, state, tenant, signal, opportunity) -> bool:
+        """Whether this finished case already dealt with what the customer said in this event."""
+        assignment = state.source_assignments.get((tenant, opportunity.id))
+        if assignment and assignment.reclassified and assignment.reclassified.classification == "source_corrected":
+            return False  # The case rested on wrong data, so nobody answered the customer.
+        ended = self._closed_at(state, opportunity)
+        if signal.said_at <= (max(ended, assignment.signal.said_at) if assignment else ended):
+            return True
+        return signal.demand is not None and any(
+            owner == tenant and opportunity.id in (row.opportunity_id, row.linked_opportunity_id)
+            and row.signal.demand and row.signal.demand.id == signal.demand.id
+            for (owner, _), row in state.source_decisions.items())
+
+    def _finished_target(self, state, tenant, signal, service_code, *, omit_source=None):
+        """The latest finished case for this customer and service, and the one that already answered this event."""
+        rows = []
+        for item in state.opportunities.values():
+            assignment = state.source_assignments.get((tenant, item.id))
+            if (item.tenant_id == tenant and item.customer_id == signal.customer_id and item.target_service_code == service_code
+                    and item.status in {"lost", "converted"}
+                    and not (assignment and assignment.source in {"S06", omit_source})):
+                rows.append(item)
+        rows.sort(key=lambda item: (self._closed_at(state, item), item.id), reverse=True)
+        return (rows[0].id if rows else None,
+                next((item.id for item in rows if self._answered_by(state, tenant, signal, item)), None))
+
+    def _prior_wire(self, state, tenant, identifier):
+        """The finished case a new cycle continues from. Reading it in full keeps its own permission."""
+        if identifier is None:
+            return None
+        opportunity = state.opportunities[tenant, identifier]
+        assignment = state.source_assignments.get((tenant, identifier))
+        return {
+            "opportunity_id": identifier, "source": assignment.source if assignment else None, "owner_id": opportunity.owner_actor_id,
+            "outcome": "converted" if opportunity.status == "converted" else opportunity.loss_reason_code or "lost",
+            "closed_at": wire_time(self._closed_at(state, opportunity)),
+        }
 
     @staticmethod
     def _cooling_down(state, tenant, signal, settings, now):
@@ -988,10 +1080,15 @@ class SourceCrmService(CrmService):
                 return item.id
         return None
 
-    def _attach_source(self, state, tenant, decision, now, correlation_id):
-        """Add this event to the open case it belongs to. The case keeps its owner and its first source."""
+    def _attach_source(self, state, tenant, decision, existing, now, correlation_id):
+        """Add this event to the case it belongs to. The case keeps its owner and its first source.
+
+        An event evaluated again stays on the case it was added to. A finished case is not reopened or republished.
+        """
         signal = decision.signal
-        identifier = decision.linked_opportunity_id
+        kept = existing.linked_opportunity_id if existing else None
+        identifier = decision.linked_opportunity_id or kept
+        changed = identifier != kept
         # A different end date corrects the open S05 case, once the contract itself agrees with it.
         agreed = bool((decision.facts or {}).get("renewal")) and ("contract_dates", None) in decision.checks
         if signal.source == "S05" and agreed and signal.service_ends_at:
@@ -1001,9 +1098,9 @@ class SourceCrmService(CrmService):
                         and not same_day(row.service_ends_at, signal.service_ends_at)):
                     row.corrections = (*row.corrections, DateCorrection(
                         signal.id, row.service_ends_at, signal.service_ends_at, decision.reason, now))
-                    identifier = key
-        if identifier:
-            opportunity = state.opportunities[(tenant, identifier)]
+                    identifier, changed = key, True
+        opportunity = state.opportunities[(tenant, identifier)] if changed else None
+        if opportunity and opportunity.status in OPPORTUNITY_OPEN_STATES:
             opportunity.version += 1
             opportunity.updated_at = now
             self._emit_opportunity_changed(state, opportunity, correlation_id)
@@ -1035,8 +1132,7 @@ class SourceCrmService(CrmService):
         self._authorize_opportunity_owner(context, opportunity)
         return opportunity, assignment
 
-    @staticmethod
-    def _decision_wire(state, tenant, row):
+    def _decision_wire(self, state, tenant, row):
         assignment = state.source_assignments.get((tenant, row.opportunity_id))
         opportunity = state.opportunities.get((tenant, row.opportunity_id))
         signal, facts = row.signal, row.facts or {}
@@ -1058,6 +1154,7 @@ class SourceCrmService(CrmService):
             "checks": [{"code": code, "passed": failed is None, "reason": failed} for code, failed in row.checks],
             "waiting": row.waiting, "handler": REASON_HANDLERS.get(row.reason),
             "linked_opportunity_id": row.linked_opportunity_id,
+            "prior_opportunity": self._prior_wire(state, tenant, row.prior_opportunity_id),
             "data_items": facts.get("data_items", []), "capacity": facts.get("capacity"), "renewal": facts.get("renewal"),
             "existing_entitlement_id": facts.get("existing_entitlement_id"),
             "history": [{"evaluated_at": wire_time(at), "rule_number": number, "reason": reason} for at, number, reason in row.history],

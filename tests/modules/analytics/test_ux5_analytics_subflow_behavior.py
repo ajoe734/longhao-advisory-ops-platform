@@ -946,7 +946,14 @@ def _build_s01_six_outcome_cohort(monkeypatch):
     seller = actor_for(s, opp_success)
     path0 = case_path(opp_success)
     opp0_url = path0.removesuffix("/source-case")
-    recommended = s.call(seller, "POST", path0, {"action": "recommend"}, etag=s.call(seller, "GET", path0).etag)
+    # A lead carries no stated need. Nothing is offered until sales records what the customer said.
+    fresh = s.call(seller, "GET", path0)
+    unasked = s.call(seller, "POST", path0, {"action": "recommend"}, etag=fresh.etag, expect=(409,))
+    assert unasked.body["code"] == "need_confirmation_required"
+    needed = s.call(seller, "POST", path0, {
+        "action": "record_outcome", "outcome": "interested", "need_summary": "合成研究訂閱需求", "next_step": "提出固定報價",
+        "contacted_at": iso(utc_now()), "channel": "phone"}, etag=fresh.etag)
+    recommended = s.call(seller, "POST", path0, {"action": "recommend"}, etag=needed.etag)
     activity_at = utc_now()
     activity = s.call(
         seller,

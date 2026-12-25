@@ -899,17 +899,31 @@ class CrmService:
         return f"{contract_id}:{wire_time(ends_at)}"
 
     def _renewal_needs_no_offer(self, state: StoreState, contract: ContractProjection, now: datetime) -> bool:
-        """This contract period already has its S05 case, open or answered, or renews by itself."""
-        if any(
-            tenant == contract.tenant_id and row.source == "S05" and row.reclassified is None
-            and row.signal.current_contract_id == contract.contract_id and same_day(row.service_ends_at, contract.service_ends_at)
-            for (tenant, _), row in state.source_assignments.items()
-        ):
+        """This contract period already has its S05 case, open or answered, is renewed, or renews by itself."""
+        if self._renewal_case(state, contract.tenant_id, contract.contract_id, contract.service_ends_at, now):
             return True
         if self.source_inputs is None:
             return False
         facts = self.source_inputs.renewal(contract.tenant_id, contract.contract_id, None, now)
-        return facts is not None and facts.mode == "automatic"
+        return facts is not None and (facts.mode == "automatic" or facts.successor_contract_id is not None)
+
+    @staticmethod
+    def _renewal_case(
+        state: StoreState, tenant: str, contract_id: str | None, ends_at: datetime | None, now: datetime, service_code: str | None = None,
+    ) -> str | None:
+        """The S05 case of this contract period, the open one first. A misfiled case answers nothing.
+
+        Until the end date a case was opened with has passed, another date corrects that period. It is not the next one.
+        """
+        rows = [
+            (state.opportunities[tenant, key].status in OPPORTUNITY_OPEN_STATES, row.assigned_at, key)
+            for (owner, key), row in state.source_assignments.items()
+            if owner == tenant and row.source == "S05" and row.reclassified is None and row.service_ends_at
+            and contract_id is not None and row.signal.current_contract_id == contract_id
+            and service_code in (None, row.offer.service_code)
+            and (same_day(row.service_ends_at, ends_at) or now < row.service_ends_at)
+        ]
+        return max(rows)[2] if rows else None
 
     # ---- upstream projection updates (worker/consumer entry points) -------
 
@@ -1234,7 +1248,7 @@ class CrmService:
         if signal.service_restricted or any(case.open for case in complaints):
             return "service_restricted"
         # A solved complaint does not revive the sale. The customer has to say the need is still there.
-        said_at = signal.demand.recorded_at if signal.demand else signal.occurred_at
+        said_at = signal.said_at
         if assignment and assignment.need_confirmed_at:
             said_at = max(said_at, assignment.need_confirmed_at)
         if any(case.resolved_at and case.resolved_at > said_at for case in complaints):

@@ -31,6 +31,7 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_seed import Seeder, iso
 from longhao_platform.synthetic_world import existing_world
+from modules.crm.source_policy import DemandEvidence
 from modules.crm.synthetic_sources import OFFERS
 from qa.test_ux_v4_crm import actor_for, call, case_path, confirm_need, generate, reassess
 from qa.test_ux_v4_service import handoff, open_case, verified_call
@@ -229,11 +230,21 @@ def test_ok_b_e03_declined_upgrade_keeps_service_and_denominator(s, monkeypatch)
     s.world.tick()
     assert generate(s, "S03").body["decisions"] == [] and len(opportunities(s, customer)) == 1
     assert originals(s, member) == before
-    # A new need is a new event and a new cycle. The declined case stays closed.
+    # The question the customer already refused an offer for opens nothing, however often it is delivered.
     later = datetime.now(timezone.utc)
-    feed(s, monkeypatch, signal, replace(signal, id=str(uuid4()), occurred_at=later))
+    repeated = replace(signal, id=str(uuid4()), occurred_at=later)
+    feed(s, monkeypatch, signal, repeated)
+    old, = generate(s, "S03").body["decisions"]
+    assert (old["reason"], old["linked_opportunity_id"], old["opportunity_id"]) == ("need_already_answered", row["opportunity_id"], None)
+    assert len(opportunities(s, customer)) == 1
+    # A new need is a new question and a new cycle. The declined case stays closed and is named on the new one.
+    later = datetime.now(timezone.utc)
+    feed(s, monkeypatch, signal, repeated, replace(
+        signal, id=str(uuid4()), occurred_at=later, demand=DemandEvidence(str(uuid4()), "request", "合成新要求：希望每月說明", later)))
     again, = generate(s, "S03").body["decisions"]
     assert again["reason"] == "assigned" and again["opportunity_id"] != row["opportunity_id"]
+    prior = opened(s, again)[2].body["prior_opportunity"]
+    assert (prior["opportunity_id"], prior["outcome"]) == (row["opportunity_id"], "declined") and prior == again["prior_opportunity"]
     assert sorted(o.status for o in opportunities(s, customer)) == ["lost", "open"]
     at(s, later + timedelta(days=15))
     cohort, = call(s, "sales-supervisor", "GET", "/crm/sources/S03/cohorts").body["cohorts"]

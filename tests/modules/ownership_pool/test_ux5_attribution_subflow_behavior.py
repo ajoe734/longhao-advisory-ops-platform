@@ -243,6 +243,14 @@ def clock(desk):
     return value
 
 
+def confirmed(desk, seller, path, case):
+    """A lead carries no stated need, so nothing is offered until sales records what the customer said."""
+    desk.refused(seller, path, {"action": "recommend"}, case.etag, 409, "need_confirmation_required")
+    return desk.done("M10", seller, path, {
+        "action": "record_outcome", "outcome": "interested", "need_summary": "合成客戶希望訂閱研究", "next_step": "提出固定報價",
+        "contacted_at": iso(datetime.now(timezone.utc)), "channel": "phone"}, case.etag, events=[CHANGED])
+
+
 def source_deal(desk, *, hold_payment=False):
     """A recommended S01 case with two-way evidence, then the customer's own application."""
     configuration, business = seed_configuration(desk), seed_business_configuration(desk)
@@ -251,7 +259,7 @@ def source_deal(desk, *, hold_payment=False):
     row = next(row for row in desk.generate() if row["customer_id"] == customer)
     seller = desk.seller(row)
     opportunity = f"/crm/opportunities/{row['opportunity_id']}"
-    case = desk.call(seller, "GET", opportunity + "/source-case")
+    case = confirmed(desk, seller, opportunity + "/source-case", desk.call(seller, "GET", opportunity + "/source-case"))
     case = desk.done("M10", seller, opportunity + "/source-case", {"action": "recommend"}, case.etag, events=[CHANGED])
     activity = desk.activity(seller, opportunity, case.etag)
     desk.now = datetime.now(timezone.utc)
@@ -448,13 +456,14 @@ def test_b_e01_a_customer_stop_is_lifted_only_by_the_customers_own_consent(desk)
     assert original.valid_until is None and lifted.valid_until is not None
     resumed = desk.call(seller, "GET", path + "/source-case")
     assert resumed.body["outreach_exclusion"] is None and resumed.body["assigned_at"] == row["assigned_at"]
+    resumed = confirmed(desk, seller, path + "/source-case", resumed)
     desk.done("M10", seller, path + "/source-case", {"action": "recommend"}, resumed.etag, events=[CHANGED])
 
 
 def test_b_e02_only_the_approved_offer_can_be_recommended(desk, clock, monkeypatch):
     row = desk.generate()[0]
     seller, path = desk.seller(row), f"/crm/opportunities/{row['opportunity_id']}/source-case"
-    case = desk.call(seller, "GET", path)
+    case = confirmed(desk, seller, path, desk.call(seller, "GET", path))
     desk.refused(seller, path, {"action": "recommend", "terms": "加送專屬投組"}, case.etag, 422, "validation_failed")
     with monkeypatch.context() as patch:
         patch.setitem(OFFERS, "online", replace(OFFERS["online"], version="offer-unapproved", terms="加送專屬投組"))

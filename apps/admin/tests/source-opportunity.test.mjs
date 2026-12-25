@@ -373,6 +373,85 @@ test("S11.2 records contacts, waits for the customer and offers only after a con
   assert.equal((await read()).original_service_active, true);
 });
 
+const isSeller = async (server, path) => (await server.api("sales", path)).status === 200 ? "sales" : "sales-2";
+
+/** Records on the contact form what the customer asked for. */
+async function recordNeed(ui, contact, need) {
+  ui.fill(ui.field("聯絡結果", contact()), "interested");
+  ui.fill(ui.field("聯絡時間", contact()), taipei(-1));
+  ui.fill(ui.field("通路", contact()), "phone");
+  ui.fill(ui.field("主要需求", contact()), need);
+  ui.fill(ui.field("下一步", contact()), "送需求評估");
+  await ui.click("儲存聯絡結果", contact);
+}
+
+test("S11.2 a refusal takes a new question to reopen, and the new case names the refused one", async t => {
+  const { server, customer, seller, path, ui, read } = await upgradeCase(t);
+  assert.ok(![...ui.document.querySelectorAll("dt")].some(node => node.textContent === "原案"), "the first case continues nothing");
+  const first = path.split("/")[3];
+  const closed = await server.api(seller, path, { action: "close_failed", outcome: "declined" }, (await read()).opportunity.version);
+  assert.equal(closed.status, 200);
+
+  // The same question delivered again joins the finished case.
+  await server.control("ask", "S03", customer, false);
+  const board = await open(t, server, "sales-supervisor", "/crm/worklists");
+  await board.click("S03 線上升標準");
+  await board.click("預覽可分派名單", list(board));
+  await board.see(/可分派 0 筆、排除或暫緩 1 筆，其中 1 筆接回原案/, list(board));
+  await board.click("查看排除原因", list(board));
+  const drawer = () => board.document.querySelector("dialog[open]");
+  await board.click(/上次機會已處理同一需求，須有客戶新的要求/, drawer);
+  await board.see(/排除條件.*未通過　不是上次機會已處理的需求/s, drawer);
+  await board.see(/上次同目的機會S03・因「客戶拒絕」結束・/, drawer);
+  assert.ok(drawer().querySelector(`a[href="#/crm/opportunities/${first}"]`));
+  const [old] = await server.generate("S03");
+  assert.deepEqual([old.reason, old.linked_opportunity_id], ["need_already_answered", first]);
+
+  await server.control("ask", "S03", customer, true);
+  const [row] = await server.generate("S03");
+  assert.equal(row.reason, "assigned");
+  const owner = await isSeller(server, `/crm/opportunities/${row.opportunity_id}/source-case`);
+  for (const actor of [owner, "sales-supervisor"]) {
+    const next = await open(t, server, actor, `/crm/opportunities/${row.opportunity_id}`);
+    await next.see(/原案S03・因「客戶拒絕」結束・/);
+    // Naming the case gives nobody a page they may not open.
+    const link = next.document.querySelector(`a[href="#/crm/opportunities/${first}"]`);
+    if (actor === "sales-supervisor" || owner === seller) {
+      next.window.location.hash = link.getAttribute("href");
+      await next.see(/本次目標因「客戶拒絕」結束/);
+    } else {
+      assert.equal(link, null);
+      await next.see(/由其他承辦負責，請洽業務主管/);
+    }
+  }
+});
+
+test("S11.2 stops the assessment and the offer once the customer already has the service", async t => {
+  const { server, customer, ui, contact, reopen } = await upgradeCase(t);
+  await recordNeed(ui, contact, "客戶希望每月說明研究");
+  await until(() => !ui.button("送需求評估").disabled);
+  await server.control("hold", customer, "standard");
+  await reopen();
+  await ui.see(/需求與服務差距原方案已包含，先依原案履約/);
+  await ui.see(/提出報價前須排除：原方案已包含此服務/);
+  assert.ok(ui.button("送需求評估").disabled && ui.button("提出固定報價").disabled);
+});
+
+test("S11.2 quotes a lead only after its need is recorded", async t => {
+  const server = await backend(t);
+  const [row] = await server.generate("S01");
+  const seller = await isSeller(server, `/crm/opportunities/${row.opportunity_id}/source-case`);
+  const ui = await open(t, server, seller, `/crm/opportunities/${row.opportunity_id}`);
+  const contact = () => ui.region("聯絡結果");
+  await until(contact);
+  await ui.see(/已確認需求尚未確認/);
+  await ui.see(/提出報價前須排除：尚未確認客戶需求/);
+  assert.ok(ui.button("送需求評估").disabled && ui.button("提出固定報價").disabled);
+  await recordNeed(ui, contact, "客戶想訂閱線上研究");
+  await ui.see(/已確認需求客戶想訂閱線上研究/);
+  await until(() => !ui.button("提出固定報價").disabled && !ui.button("送需求評估").disabled);
+});
+
 test("S11.2 pauses for an unsolved service problem and for missing capacity", async t => {
   const { server, customer, ui, contact, reopen } = await upgradeCase(t);
   await server.control("reassess", "online", "standard");

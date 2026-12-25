@@ -4,8 +4,10 @@ Requests run through the composed FastAPI app. ``control`` lines stand in for wh
 systems do: the upstream feed, plan capacity, undecided policy values and the service desk.
 """
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 import sys
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
@@ -14,7 +16,7 @@ from longhao_platform.app import PlatformRuntime
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_world import existing_world
 from modules.crm.domain import DependencyUnavailableError
-from modules.crm.source_policy import Capacity
+from modules.crm.source_policy import Capacity, DemandEvidence
 from modules.crm.synthetic_sources import OFFERS
 from qa.test_ux_v4_crm import reassess
 from qa.test_ux_v4_service import handoff, open_case, verified_call
@@ -46,6 +48,24 @@ class Controls:
             raise DependencyUnavailableError("synthetic feed outage")
 
         self.inputs.signals = unavailable if down else self.original["signals"]
+
+    def ask(self, source, customer, new):
+        """The same customer again, as a new event: with a new question, or with the one already on file."""
+        first, = [row for row in self.original["signals"](self.s.world.tenant_id, source) if row.customer_id == customer]
+        now = datetime.now(timezone.utc)
+        demand = DemandEvidence(str(uuid4()), "request", "合成新要求：希望每月說明研究", now) if new else first.demand
+        event = replace(first, id=str(uuid4()), occurred_at=now, demand=demand)
+        self.inputs.signals = lambda tenant, wanted: (event,) if wanted == source else ()
+        return event.id
+
+    def hold(self, customer, level):
+        """M02 already gives this customer the service of this level."""
+        def grant(state):
+            row, = [item for item in state.entitlements.values() if item.customer_id == customer]
+            added = replace(row, id=str(uuid4()), feature_code=OFFERS[level].service_code)
+            state.entitlements[added.tenant_id, added.id] = added
+            return added.id
+        return self.s.world.modules["M02"].repository.atomic(grant)
 
     def undecided(self, source):
         def initial(tenant, wanted):

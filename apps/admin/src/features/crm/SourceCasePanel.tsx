@@ -3,7 +3,7 @@ import { useDraft } from "../../shell/drafts";
 import { StatePanel } from "../../shell/states";
 import { SOURCE_NAMES, sourceRequest, useSourceCommand, type CaseCommand, type SourceCase } from "./sourceApi";
 import { fromTaipei, label, serviceNames, short, time } from "./sourceLabels";
-import { FactList } from "./ScreeningDrawer";
+import { FactList, PriorCase } from "./ScreeningDrawer";
 import { CommandStatus, SourceError } from "./SourceStatus";
 
 const CONTACTS = ["contacted", "unreachable", "interested", "deferred", "applying", "waitlisted"];
@@ -50,7 +50,9 @@ const compared: [string, (entry: SourceCase) => string][] = [
   ["聯絡限制", (entry) => entry.outreach_exclusion ? label(entry.outreach_exclusion) : "無"], ["來源事件", (entry) => String(entry.sources.length)],
 ];
 
-export function SourceCasePanel({ entry, fetcher, replace }: { entry: SourceCase; fetcher: typeof fetch; replace: (entry: SourceCase) => void }) {
+export function SourceCasePanel({ entry, fetcher, replace, mayOpen }: {
+  entry: SourceCase; fetcher: typeof fetch; replace: (entry: SourceCase) => void; mayOpen: (owner: string | null) => boolean;
+}) {
   const { opportunity } = entry;
   const path = `/crm/opportunities/${opportunity.id}/source-case`;
   const command = useSourceCommand<SourceCase>(fetcher, path);
@@ -153,6 +155,7 @@ export function SourceCasePanel({ entry, fetcher, replace }: { entry: SourceCase
         <section className="m10-panel" aria-label="入選依據">
           <h4>入選依據</h4>
           <dl className="m10-source-facts">
+            {entry.prior_opportunity && <><dt>原案</dt><dd><PriorCase prior={entry.prior_opportunity} mayOpen={mayOpen(entry.prior_opportunity.owner_id)} /></dd></>}
             <dt>原始提問</dt><dd>{entry.demand ? `${entry.demand.summary}（${time(entry.demand.recorded_at)}）` : label(entry.condition)}</dd>
             <dt>已確認需求</dt><dd>{entry.need_summary ?? (entry.need_confirmed ? "客戶已提出要求" : "尚未確認")}{entry.need_confirmed_at && `・${time(entry.need_confirmed_at)}`}</dd>
             {entry.source !== "S05" && <><dt>需求與服務差距</dt><dd>{entry.existing_entitlement_id ? "原方案已包含，先依原案履約" : `原方案未包含${entry.offer.title}`}</dd></>}

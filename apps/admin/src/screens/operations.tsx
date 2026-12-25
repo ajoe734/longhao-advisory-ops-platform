@@ -76,13 +76,13 @@ export function WorklistScreen({ fetcher, identity, search }: ScreenProps) {
     <ActionError error={error} /><SalesWorkbench state={state} currentActorId={identity?.actor_id ?? ""} onReload={reload} onAssign={assign} /></>;
 }
 
-export function OpportunityScreen({ path, template, fetcher }: ScreenProps) {
+export function OpportunityScreen({ path, template, fetcher, identity }: ScreenProps) {
   const id = routeParam(path, template);
   if (!id) return <IdLookup label="業務機會 ID" base="/crm/opportunities" hint="也可以從業務機會中心開啟。" />;
-  return <OpportunityRoute id={id} fetcher={fetcher} />;
+  return <OpportunityRoute id={id} fetcher={fetcher} identity={identity} />;
 }
 
-function OpportunityRoute({ id, fetcher }: { id: string; fetcher: typeof fetch }) {
+function OpportunityRoute({ id, fetcher, identity }: { id: string } & Pick<ScreenProps, "fetcher" | "identity">) {
   const path = `/crm/opportunities/${encodeURIComponent(id)}/source-case`;
   const { result, reload, replace } = useSourceQuery<SourceCase>(fetcher, path);
   if (result.state === "loading") return <p role="status">載入業務機會中…</p>;
@@ -92,7 +92,8 @@ function OpportunityRoute({ id, fetcher }: { id: string; fetcher: typeof fetch }
   }
   const entry = result.state === "ready" ? result.data : result.previous!;
   return <>{result.state === "error" && <SourceError error={result.error} reload={reload} />}
-    <SourceCasePanel key={id} entry={entry} fetcher={fetcher} replace={replace} />
+    <SourceCasePanel key={id} entry={entry} fetcher={fetcher} replace={replace}
+      mayOpen={(owner) => owner === identity?.actor_id || Boolean(identity?.roles.includes("sales_supervisor"))} />
     <OpportunityForms id={id} fetcher={fetcher} source={entry} refreshSource={reload} /></>;
 }
 

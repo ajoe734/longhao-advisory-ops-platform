@@ -11,6 +11,8 @@ export const labels: Record<string, string> = {
   threshold_not_met: "未達合成篩選門檻", prior_service_mismatch: "原服務類別不符", prior_service_inactive: "原服務未有效",
   outside_renewal_window: "尚未進入續約窗口或已到期", offer_unavailable: "方案目前無法推薦",
   duplicate_open_opportunity: "已有未結商機，來源已接回原案",
+  need_already_answered: "上次機會已處理同一需求，須有客戶新的要求", renewal_period_closed: "本期續約已有結果，不再派案",
+  already_renewed: "已續新約，不再派案", renewal_closed_service_issue: "本期續約已有結果，客戶另表示不滿或取消，交客服處理",
   demand_confirmation_required: "需求待確認，沒有具體提問或要求", data_required: "等待客戶補充必要資料",
   target_assessment_required: "尚未完成目標服務再評估，不能報價",
   need_reconfirmation_required: "原問題已處理，待客戶確認仍有需求", need_confirmation_required: "尚未確認客戶需求",
@@ -26,6 +28,7 @@ export const labels: Record<string, string> = {
   draft: "草稿", simulated: "已試算，待抽樣", sample_failed: "抽樣不合格", submitted: "待核定", approved: "已核准", returned: "已退回",
   month: "月", year: "年", one_time: "一次",
   policy_parameters_pending: "政策參數待公司核定，只可試算", data_use_not_approved: "有資料欄位未核准用於此目的",
+  rule_version_undecided: "事件當時的規則參數未核定，本事件不派案",
   rule_not_approved: "規則尚未核定，只可試算", simulation_required: "請先試算這個版本", sample_review_required: "請先完成抽樣並送覆核",
   required_field_missing: "缺少此來源必要的資料欄位", rule_under_review: "此版本覆核中，不能修改",
   maker_checker_violation: "提出人不能覆核自己的版本", rule_effective_time_passed: "生效時間已過，請修訂後重新送審",
@@ -50,18 +53,20 @@ export const checkLabels: Record<string, string> = {
   contract_dates: "到期日與契約一致", renewal_window: "在續約窗口內", renewal_payment: "沒有待查或未成立的付款",
   renewal_mode: "需要人工續約", offer: "固定方案已核准", existing_entitlement: "原方案未包含此服務",
   customer_data: "必要資料有效", capacity: "有服務容量", contact_cooldown: "不在聯絡冷卻期", duplicate: "沒有同目的未結機會",
+  new_need: "不是上次機會已處理的需求", renewal_period: "本期續約尚無結果",
   rule_approval: "事件適用的規則版本可派案",
 };
 /** Conditions that stop a candidate even when every requirement is met. */
-export const EXCLUSIONS = new Set(["contact_limits", "existing_entitlement", "capacity", "contact_cooldown", "duplicate", "renewal_payment", "renewal_mode"]);
+export const EXCLUSIONS = new Set(["contact_limits", "existing_entitlement", "capacity", "contact_cooldown", "duplicate", "renewal_payment", "renewal_mode", "new_need", "renewal_period"]);
 
 const COMMON = ["source_condition", "contact_basis", "contact_limits", "suitability", "signal_count", "offer", "duplicate"];
-const UPGRADE = ["prior_service", "prior_service_active", "demand", "existing_entitlement", "customer_data", "capacity", "contact_cooldown"];
+const NEW_SERVICE = ["existing_entitlement", "new_need"];
+const UPGRADE = [...NEW_SERVICE, "prior_service", "prior_service_active", "demand", "customer_data", "capacity", "contact_cooldown"];
 export const SOURCE_CHECKS: Record<Source, string[]> = {
-  S01: [...COMMON, "existing_entitlement", "contact_cooldown"], S02: [...COMMON, "existing_entitlement", "contact_cooldown"],
+  S01: [...COMMON, ...NEW_SERVICE, "contact_cooldown"], S02: [...COMMON, ...NEW_SERVICE, "contact_cooldown"],
   S03: [...COMMON, ...UPGRADE], S04: [...COMMON, ...UPGRADE],
-  S05: [...COMMON, "prior_service_active", "contract_dates", "renewal_window", "renewal_payment", "renewal_mode"],
-  S06: [], S07: [...COMMON, "existing_entitlement"],
+  S05: [...COMMON, "prior_service_active", "contract_dates", "renewal_window", "renewal_period", "renewal_payment", "renewal_mode"],
+  S06: [], S07: [...COMMON, ...NEW_SERVICE],
 };
 
 const handlers: Record<string, string> = {

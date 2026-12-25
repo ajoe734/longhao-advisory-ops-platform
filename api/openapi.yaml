@@ -29092,11 +29092,38 @@ components:
           anyOf:
           - *id001
           - type: 'null'
+        successor_contract_id:
+          anyOf:
+          - *id001
+          - type: 'null'
       required:
       - ends_at
       - mode
       - payment
       - payment_id
+      - successor_contract_id
+    CrmPriorOpportunity:
+      type: object
+      additionalProperties: false
+      properties:
+        opportunity_id: *id001
+        source:
+          anyOf:
+          - *id003
+          - type: 'null'
+        owner_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        outcome: *id101
+        closed_at: *id013
+      required:
+      - opportunity_id
+      - source
+      - owner_id
+      - outcome
+      - closed_at
+      description: 同客戶、同目標服務最近一次已結束的機會。新週期由此接續；開啟原案仍依原案權限。
     CrmSourceRule:
       type: object
       additionalProperties: false
@@ -29359,6 +29386,10 @@ components:
           anyOf:
           - *id001
           - type: 'null'
+        prior_opportunity:
+          anyOf:
+          - $ref: '#/components/schemas/CrmPriorOpportunity'
+          - type: 'null'
         data_items: &id106
           type: array
           items:
@@ -29420,6 +29451,7 @@ components:
       - waiting
       - handler
       - linked_opportunity_id
+      - prior_opportunity
       - data_items
       - capacity
       - renewal
@@ -29736,6 +29768,10 @@ components:
             - original
           minItems: 0
           maxItems: 1000
+        prior_opportunity:
+          anyOf:
+          - $ref: '#/components/schemas/CrmPriorOpportunity'
+          - type: 'null'
         demand:
           anyOf:
           - $ref: '#/components/schemas/CrmDemand'
@@ -29933,6 +29969,7 @@ components:
       - conversion
       - activities
       - sources
+      - prior_opportunity
       - demand
       - need_summary
       - need_confirmed

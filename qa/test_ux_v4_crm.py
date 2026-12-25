@@ -382,7 +382,11 @@ def test_verified_conversion_uses_the_fixed_offer_and_existing_m10_m12_path(crm)
     path = case_path(decision)
     opportunity = path.removesuffix("/source-case")
     before = call(s, seller, "GET", path)
-    recommended = call(s, seller, "POST", path, {"action": "recommend"}, before.etag)
+    # The lead left contact details only. The need is recorded before anything is offered.
+    unasked = call(s, seller, "POST", path, {"action": "recommend"}, before.etag, expect=(409,))
+    assert unasked.body["code"] == "need_confirmation_required"
+    needed = confirm_need(s, seller, path, before.etag)
+    recommended = call(s, seller, "POST", path, {"action": "recommend"}, needed.etag)
     now = datetime.now(timezone.utc)
     activity = call(s, seller, "POST", opportunity + "/activities", {
         "activity_type": "meeting", "occurred_at": iso(now), "activity_evidence_asset_id": s.asset("CRM meeting").asset_id,

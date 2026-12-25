@@ -221,12 +221,17 @@ class SyntheticSourceInputs:
                 return None
             row = max(rows, key=lambda item: item.valid_until)
             service = state.contract_services.get((tenant_id, row.contract_service_id))
-            return row, bool(service and service.auto_renew)
+            # An upgrade also names the contract before it. Only the same service continues this one.
+            successor = next((key for (tenant, key), later in sorted(state.contracts.items())
+                              if tenant == tenant_id and later.preceding_contract_id == contract_id
+                              and later.customer_id == row.customer_id and later.status in {"accepted", "effective"}
+                              and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
+            return row, bool(service and service.auto_renew), successor
 
         found = self._read("M02", read)
         if not found:
             return None
-        entitlement, automatic = found
+        entitlement, automatic, successor = found
 
         def payments(state):
             rows = []
@@ -243,7 +248,8 @@ class SyntheticSourceInputs:
         open_rows = [row for row in rows if row[2] in {"pending", "authorized", "unknown"}]
         latest = (open_rows or rows or [None])[-1]
         status = "none" if latest is None else "unknown" if open_rows else "settled" if latest[2] == "paid" else "failed"
-        return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual", status, latest[1] if latest else None)
+        return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual", status, latest[1] if latest else None,
+                            successor)
 
     def held_entitlement(self, tenant_id, customer_id, service_code, at):
         if tenant_id != self.world.tenant_id:

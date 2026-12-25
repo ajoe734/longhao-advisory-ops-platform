@@ -950,7 +950,10 @@ add('CrmDemand',{'evidence_id':U,'kind':enum('question','request','dissatisfacti
 add('CrmDataItem',{'item':string(maxlen=80),'purpose':string(maxlen=200),'status':enum('valid','missing','expired','unsuitable'),
     'required':B,'version':nullable(string(maxlen=80))})
 add('CrmCapacity',{'status':enum('available','full','unknown'),'next_available_on':nullable(D)})
-add('CrmRenewal',{'ends_at':T,'mode':enum('manual','automatic'),'payment':enum('none','unknown','failed','settled'),'payment_id':nullable(U)})
+add('CrmRenewal',{'ends_at':T,'mode':enum('manual','automatic'),'payment':enum('none','unknown','failed','settled'),'payment_id':nullable(U),
+    'successor_contract_id':nullable(U)})
+add('CrmPriorOpportunity',{'opportunity_id':U,'source':nullable(CRM_SOURCE),'owner_id':nullable(U),'outcome':CRM_REASON,'closed_at':T},
+    d='同客戶、同目標服務最近一次已結束的機會。新週期由此接續；開啟原案仍依原案權限。')
 crm_facts={'data_items':arr(ref('CrmDataItem'),0,20),'capacity':nullable(ref('CrmCapacity')),
     'renewal':nullable(ref('CrmRenewal')),'existing_entitlement_id':nullable(U)}
 add('CrmSourceRule',{'number':POS,'revision':POS,'status':CRM_RULE_STATUS,
@@ -976,7 +979,7 @@ add('CrmSourceCandidate',{'signal_id':U,'customer_id':U,'segment':string(maxlen=
     'opportunity_state':nullable(CRM_REASON),'next_step_due_at':nullable(T),'occurred_at':T,'campaign':string(maxlen=160),
     'current_service':nullable(string(maxlen=80)),'current_contract_id':nullable(U),'demand':nullable(ref('CrmDemand')),
     'checks':arr(obj({'code':CRM_REASON,'passed':B,'reason':nullable(CRM_REASON)}),0,40),'waiting':B,'handler':nullable(CRM_REASON),
-    'linked_opportunity_id':nullable(U),**crm_facts,
+    'linked_opportunity_id':nullable(U),'prior_opportunity':nullable(ref('CrmPriorOpportunity')),**crm_facts,
     'history':arr(obj({'evaluated_at':T,'rule_number':POS,'reason':CRM_REASON}),0,1000)})
 add('CrmSourceGeneration',{'decisions':arr(ref('CrmSourceCandidate'),0,100000)})
 add('CrmSourceView',{'source':CRM_SOURCE,'as_of':T,'policy_state':enum('TBD'),'configuration':enum('synthetic','configured'),
@@ -1001,6 +1004,7 @@ add('CrmSourceCase',{'opportunity':ref('Opportunity'),'source':CRM_SOURCE,'rule_
     'commission_recipient_id':nullable(U),'conversion':nullable(ref('Conversion')),'activities':arr(ref('SalesActivity'),0,100000),
     'sources':arr(obj({'signal_id':U,'source':CRM_SOURCE,'condition':CRM_REASON,'occurred_at':T,'recorded_at':T,
         'campaign':string(maxlen=160),'consent_purpose':CRM_REASON,'original':B}),0,1000),
+    'prior_opportunity':nullable(ref('CrmPriorOpportunity')),
     'demand':nullable(ref('CrmDemand')),'need_summary':nullable(string(maxlen=500)),'need_confirmed':B,'need_confirmed_at':nullable(T),
     'contacts':arr(obj({'recorded_at':T,'actor_id':U,'outcome':CRM_CONTACT,'next_step':string(maxlen=500),'contacted_at':nullable(T),
         'channel':nullable(CRM_CHANNEL),'need_summary':nullable(string(maxlen=500)),'next_step_due_at':nullable(T)}),0,1000),
