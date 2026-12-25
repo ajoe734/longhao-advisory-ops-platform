@@ -675,11 +675,12 @@ class AmlCftService:
         def query(state: StoreState) -> ServiceResponse:
             case = self._stored_case(state, context.tenant_id, case_id)
             history = state.filings.get((context.tenant_id, case_id), [])
+            decisions = [filing.no_filing_summary(row) for row in _no_filing_decisions(state, case)]
             self._audit(state, context, operation, "aml_case", case_id, case.version, correlation_id, "succeeded")
             return ServiceResponse(
                 {
                     "version": case.version, "revisions": [filing.detail(row) for row in history],
-                    "no_filing_decisions": [filing.no_filing_summary(row) for row in _no_filing_decisions(state, case)],
+                    **({"no_filing_decisions": decisions} if decisions else {}),
                 },
                 etag=self._etag(case.version),
             )

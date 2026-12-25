@@ -260,5 +260,5 @@ export interface NoFilingDecision {
 export interface FilingHistory {
   version: number;
   revisions: FilingRevision[];
-  no_filing_decisions: NoFilingDecision[];
+  no_filing_decisions?: NoFilingDecision[];
 }

@@ -60,7 +60,7 @@ const settledStates = ["cleared", "rejected", "closed"];
 
 // As in the service, a decision not to file holds until a draft is added after it.
 const standingNoFiling = (history: FilingHistory) =>
-  history.no_filing_decisions.find(row => (row.revision ?? 0) === history.revisions.length);
+  history.no_filing_decisions?.find(row => (row.revision ?? 0) === history.revisions.length);
 
 // A sent filing without an accepted receipt cannot be declared unnecessary, not even behind a later draft.
 function canDecline(item: AmlCaseInvestigation, history: FilingHistory) {
@@ -333,7 +333,7 @@ function FilingDetail(props: DetailProps) {
       <section className="panel m04-stack" aria-label="申報內容與核決">
         {row && <Revision row={row} awaiting={!!hiddenReceipt && pending.revision === row.revision} />}
         {!current && <p>歷史版本僅供核對。請選擇最新稿版辦理。</p>}
-        {history.no_filing_decisions.map(decision => <NoFiling key={decision.version} decision={decision} standing={decision === declined} />)}
+        {history.no_filing_decisions?.map(decision => <NoFiling key={decision.version} decision={decision} standing={decision === declined} />)}
         {available && stale && !declined && <p role="alert">案件已異動，須重建稿件並重新核決。</p>}
         {available && !officer && !reviewer && <p>目前無可確認的申報操作權限，僅供調閱。</p>}
         {available && reviewer && !stale && row?.state === "draft" && decision && <>

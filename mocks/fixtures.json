@@ -1283,8 +1283,7 @@
     "response_status": 200,
     "response": {
       "version": 1,
-      "revisions": [],
-      "no_filing_decisions": []
+      "revisions": []
     }
   },
   "command_aml_filing": {

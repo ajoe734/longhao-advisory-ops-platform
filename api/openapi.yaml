@@ -20331,10 +20331,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AmlNoFilingDecision'
+          description: 由舊到新。主管沒有作過不申報決定時省略
       required:
       - version
       - revisions
-      - no_filing_decisions
     AmlFilingWorkItem:
       type: object
       additionalProperties: false

@@ -60,8 +60,8 @@ export class FetchM04Api implements M04Api {
     const value = await this.read<FilingHistory>(response);
     const etag = response.headers.get("ETag");
     if (response.status !== 200 || !positive(value.version) || etag !== `"${value.version}"`
-      || !Array.isArray(value.revisions) || !Array.isArray(value.no_filing_decisions)
-      || !value.no_filing_decisions.every(row => validNoFiling(row) && row.version <= value.version
+      || !Array.isArray(value.revisions)
+      || !(value.no_filing_decisions ?? []).every(row => validNoFiling(row) && row.version <= value.version
         && (row.revision ?? 0) <= value.revisions.length)) throw new Error("Invalid filing history");
     await Promise.all(value.revisions.map((row, index) => verifyRevision(item, value, row, index)));
     return { value, etag, replayed: false };

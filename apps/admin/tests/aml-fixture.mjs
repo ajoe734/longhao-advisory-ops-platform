@@ -178,7 +178,7 @@ export function answer(role, path, query = new URLSearchParams()) {
   if (!filing) return ok("AmlCase", caseFor(row, role), 4);
   const state = filings.get(id);
   return ok("AmlFilingHistory", { version: 4, revisions: state && !NO_DRAFT.includes(state) ? [revision(row.body, state)] : [],
-    no_filing_decisions: state === "no_filing" ? [declined] : [] }, 4);
+    ...(state === "no_filing" && { no_filing_decisions: [declined] }) }, 4);
 }
 
 export const PATHS = [
