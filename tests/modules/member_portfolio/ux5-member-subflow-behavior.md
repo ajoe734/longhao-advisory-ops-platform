@@ -4,7 +4,7 @@
 
 **結果：二十案都有實際測試，17 案由本卡新增，3 案引用既有測試，這些測試全數通過。對照設計，2 案已符合，18 案仍有產品缺口。缺口共 23 項，其中 7 項需修改、16 項為缺，以 strict xfail 重現，不算通過。**
 
-**後續更新：G5 已由 [UX5-MEMBER-DEV-11](ux5-recorded-gap-fix.md) 修正，其測試改為一般通過案例，斷言不變。剩餘 22 項缺口（23 例 xfail），其中 6 項需修改、16 項為缺。除另行標示 DEV-11 者外，本檔內容是 DEV-10 交審時的紀錄。**
+**後續更新：G5 已由 [UX5-MEMBER-DEV-11](ux5-recorded-gap-fix.md) 修正，G4 已由 [UX5-MEMBER-DEV-12](ux5-recorded-gap-fix.md#ux5-member-dev-12修正-g4資料過期後負責顧問仍可查看受限的工作區) 修正，兩者的測試都改為一般通過案例，斷言不變。剩餘 21 項缺口（22 例 xfail），其中 5 項需修改、16 項為缺。除另行標示 DEV-11 或 DEV-12 者外，本檔內容是 DEV-10 交審時的紀錄。**
 
 判定標準：設計要求的行為或畫面資訊只要有一項不存在，該案就列為缺或需修改，即使其餘行為已經通過測試。
 
@@ -36,7 +36,7 @@
 | UX5-UC-09-A-N01 | 需修改、缺 | `uc09_a_n01_one_reference_receives_decisions_and_an_analyst_still_has_to_act` | 授權與綁定各留一筆稽核與事件，只產生一個參照。參照屬於本人、本契約與指定顧問。新決策只開案，不自動簽署或發送 | G1、G2、G21（步驟 3） |
 | UX5-UC-09-A-E01 | 缺 | `uc09_a_e01_without_consent_nothing_starts_and_the_same_contract_continues_after_it` | 未授權時綁定與決策都被拒，資料零增加。主管與其他會員不能代為授權。補齊後同一契約續行 | G3 |
 | UX5-UC-09-A-E02 | 缺 | `uc09_a_e02_a_lost_reply_is_settled_by_the_original_request`（已建立、未送達兩種） | 只驗本系統的綁定請求：回應遺失後，以原請求取得結果。換鍵重試、同鍵改內容或換角色都不會產生第二個參照 | G21 |
-| UX5-UC-09-B-N01 | 需修改、缺 | `uc09_b_n01_stale_data_stops_only_the_private_advice_and_nothing_old_returns` | 過期後只停專屬建議，會員仍看到原快照與時點。獨立契約與共用研究照常。更新後只收新決策，舊決策不補發 | G4、G6、G7（G5 已由 DEV-11 修正） |
+| UX5-UC-09-B-N01 | 需修改、缺 | `uc09_b_n01_stale_data_stops_only_the_private_advice_and_nothing_old_returns` | 過期後只停專屬建議，會員仍看到原快照與時點。獨立契約與共用研究照常。更新後只收新決策，舊決策不補發 | G6、G7（G5 已由 DEV-11、G4 已由 DEV-12 修正） |
 | UX5-UC-09-B-E01 | 缺 | `uc09_b_e01_both_sources_stay_on_record_and_no_older_or_pool_source_replaces_them` | 兩份來源與時點都保留。較舊資料、投資公司 pool 與他人資料都不能取代 | G8 |
 | UX5-UC-09-B-E02 | 需修改 | `uc09_b_e02_fresh_data_without_a_valid_consent_stays_restricted` | 新資料不能取代授權，新授權也不能省略資料確認。兩者齊備才恢復 | G22 |
 | UX5-UC-09-C-N01 | 缺 | `uc09_c_n01_withdrawal_stops_every_private_use_and_nothing_else` | 撤回後停止綁定、顧問檢視、新舊決策、待發訊息與私人報告。獨立契約、共用報告與歷史證據不變。重新授權不回溯 | G9 |
@@ -88,7 +88,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | G1 | `uc09_a_n01_gap_the_contract_operator_sees_the_activation_status` | 缺 | 403 `MEMBER_WORKSPACE_FORBIDDEN` | 09-A 步驟 1：契約營運開啟啟用案 | `service.py` `_authorize_reader`、`_visible`。只給啟用狀態，不給持倉。**C** |
 | G2 | `uc09_a_n01_gap_an_external_reference_belongs_to_one_member` | 需修改 | 200，兩位會員共用 `synthetic-member-agent-01` | S09.2：不可共享其他客戶的專屬 reference | `service.py` `_bind_source` 只核對來源的客戶，沒有查參照是否已被使用。正式儲存需唯一限制 |
 | G3 | `uc09_a_e01_gap_a_member_can_decline_and_the_choice_is_kept` | 缺 | 409 `AUTHORIZATION_NOT_FOUND` | 09-A 例外 1：客戶可選擇不提供，由契約承接人評估 | `service.py` `_set_authorization` 的空用途分支 |
-| G4 | `uc09_b_n01_gap_the_advisor_still_sees_the_restricted_workspace` | 需修改 | 404 `MEMBER_WORKSPACE_NOT_FOUND` | 09-B 步驟 2：分析師確認受影響的建議 | `service.py` `_visible` 要求綁定仍有效。須與撤回分開，撤回後仍不可見 |
+| G4 | `uc09_b_n01_gap_the_advisor_still_sees_the_restricted_workspace` | **已由 DEV-12 修正** | 修正前 404 `MEMBER_WORKSPACE_NOT_FOUND`。修正後 200、`source_stale`，撤回後仍為 404 | 09-B 步驟 2：分析師確認受影響的建議 | `service.py` `_visible_status`，見 [DEV-12 說明](ux5-recorded-gap-fix.md#ux5-member-dev-12修正-g4資料過期後負責顧問仍可查看受限的工作區) |
 | G5 | `uc09_b_n01_gap_staff_see_which_source_expired_and_when` | **已由 DEV-11 修正** | 修正前 `source_stale`，`portfolio` 與 `source_history` 為空。修正後兩者都有來源與時點 | 09-B 步驟 1：標明過期資料 | `service.py` `_status`、`detail`，見 [DEV-11 說明](ux5-recorded-gap-fix.md) |
 | G6 | `uc09_b_n01_gap_staff_can_ask_the_member_to_update_the_data` | 缺 | 404，可用操作只有 `bind_member_portfolio_source` | S09.1：請求資料更新 | `http.py`、`service.py` 新命令與通知。**C** |
 | G7 | `uc09_b_n01_gap_affected_decisions_are_marked_without_an_action`（過期、資料變更兩種） | 需修改 | `source_block` 為空。過期時案件仍為 `opened`，可用操作仍含 `supplement` | 09-B 步驟 1 標明受影響建議，10-A 例外 2 由分析師重新判斷 | `decision/service.py` `_view` 沒有核對來源，要等有人操作才標示 |
@@ -132,7 +132,7 @@ Python 3.12.3、pytest 9.2.0。命令都先設 `PYTHONPATH=.:apps/api/src`，並
 | `qa/test_ux_v4_member_portfolio.py` 與 `qa/test_ux_v4_member_research.py` | 0 | 10 通過、0 略過 |
 | `tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` | 0 | 1 通過，未登錄清單沒有本卡檔案 |
 
-DEV-11 修正 G5 後，第一列改為 19 通過、23 xfail、0 略過，退出碼仍為 0。各檔的重跑結果見 [DEV-11 說明](ux5-recorded-gap-fix.md#實跑結果)。
+DEV-11 修正 G5 後，第一列改為 19 通過、23 xfail、0 略過，退出碼仍為 0。各檔的重跑結果見 [DEV-11 說明](ux5-recorded-gap-fix.md#實跑結果)。DEV-12 修正 G4 後為 20 通過、22 xfail、0 略過，退出碼 0。
 
 模組全套單次執行超過十分鐘的前景上限，因此逐檔執行。單次完整執行以同版 CI 為準。
 
@@ -142,5 +142,5 @@ DEV-11 修正 G5 後，第一列改為 19 通過、23 xfail、0 略過，退出�
 - 外部參照目前由合成快照直接帶入（G21），所以外部端回執遺失與回補映射都未驗。
 - 未讀提醒的核定政策、資料更新門檻與計費規則都未定，本卡沒有自訂數值。
 - `execution-outcome` 路由沒有列在 `api/openapi.yaml`，修正 G16 時一併處理。
-- 缺口表接回 UX5-MEMBER：G1 至 G3、G21 屬 W01，G4 至 G10、G22 屬 W02（G5 已由 DEV-11 修正），G11、G23 屬 W03，G12 至 G15、G17 至 G19 屬 W04，G16、G20 屬 W05。
+- 缺口表接回 UX5-MEMBER：G1 至 G3、G21 屬 W01，G4 至 G10、G22 屬 W02（G5 已由 DEV-11、G4 已由 DEV-12 修正），G11、G23 屬 W03，G12 至 G15、G17 至 G19 屬 W04，G16、G20 屬 W05。
 - 母卡對 UX5-FOUNDATION、UX5-RESEARCH 的相依與正式驗收都保留。
