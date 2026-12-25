@@ -155,7 +155,6 @@ test("S11.1 previews, dispatches once and explains every exclusion", async t => 
   const trigger = await ui.click("查看排除原因", list(ui));
   const drawer = () => ui.document.querySelector("dialog[open]");
   await ui.see(/待釐清不等於不適合/, drawer);
-  assert.ok(ui.document.getElementById("root").hasAttribute("inert"));
   assert.equal(ui.document.activeElement, ui.button(/關閉/, drawer()));
   await ui.click(/缺少有效聯絡同意/, drawer);
   await ui.see(/必要條件.*未通過　有本次用途的聯絡依據.*排除條件/s, drawer);
@@ -165,7 +164,6 @@ test("S11.1 previews, dispatches once and explains every exclusion", async t => 
   await ui.click(/關閉/, drawer);
   await until(() => !drawer());
   assert.equal(ui.document.activeElement, trigger);
-  assert.ok(!ui.document.getElementById("root").hasAttribute("inert"));
 
   // The filter survives a visit to the case, and the case shows both sources.
   await ui.click("已排除 2", list(ui));

@@ -195,12 +195,6 @@
   background: var(--surface);
 }
 
-/* The drawer renders outside .app-shell, where the shared focus ring does not reach. */
-.m10-drawer :focus-visible {
-  outline: var(--focus-width) solid var(--focus-color);
-  outline-offset: 2px;
-}
-
 @media (max-width: 68.75rem) {
   .m10-rule-layout, .m10-case-layout {
     grid-template-columns: minmax(0, 1fr);
