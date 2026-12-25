@@ -196,6 +196,7 @@ M14,list_analytics_metric_records,GET,/analytics/metrics/{metric_id}/records,fin
 M14,get_analytics_service_economics,GET,/analytics/service-economics,finance_operator|finance_checker,tenant_and_scope,verified tenant + finance role
 M02,list_subscription_plans,GET,/subscriptions/plans,contract_operator|company_acceptor|cms_operator|sales,self_or_authorized_staff,tenant + effective_role + member identity + company display authority
 M02,create_subscription_application,POST,/subscriptions/applications,member,self_or_authorized_staff,tenant + linked customer + fixed plan + company authority
+M02,revise_subscription_application,POST,/subscriptions/applications/{application_id}/revision,member,self,tenant + linked customer + own application returned for a new signature + If-Match
 M02,list_subscription_applications,GET,/subscriptions/applications,contract_operator|company_acceptor|cms_operator,tenant_and_scope,tenant + authorized contract operations; read-only
 M02,get_subscription_progress,GET,/subscriptions/applications/{application_id},contract_operator|company_acceptor|cms_operator,self_or_authorized_staff,tenant + member owner or authorized contract operations
 M02,retry_subscription_activation,POST,/subscriptions/applications/{application_id}/activation-sync/retry,contract_operator,tenant_and_scope,tenant + active contract and entitlement + provider confirms original request never ran

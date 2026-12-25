@@ -1,8 +1,10 @@
 -- UX5-SUBSCRIPTION-DEV-5 steward proposal only.
 -- Apply once after database/migrations/0001..0010 as migration owner.
 -- Compatible with database/proposals/ux-v5/pricing/quote-lifecycle.sql (no name collisions).
--- Covers the five in-memory dicts in apps/api/src/modules/subscriptions/service.py:
---   records      -> contract.subscription_application (references customer.application)
+-- Covers the in-memory dicts in apps/api/src/modules/subscriptions/service.py:
+--   records      -> contract.subscription_application (references customer.application), and the
+--                   latest contract.subscription_revision once the customer changed the terms
+--   replaced     -> the earlier versions in the same two tables
 --   handoffs     -> contract.subscription_handoff
 --   requests     -> contract.subscription_request (anchored to core.idempotency_record)
 --   sync         -> contract.subscription_activation_sync
@@ -131,6 +133,90 @@ CREATE TRIGGER guard_row
     BEFORE UPDATE OR DELETE ON contract.subscription_application
     FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
 
+-- 1b. Subscriptions.revise: one append-only row per change of terms on the same application.
+-- customer.application only keeps the current terms, so each row also keeps the ones it replaced.
+CREATE TABLE contract.subscription_revision (
+    tenant_id uuid NOT NULL REFERENCES core.tenant(id),
+    application_id uuid NOT NULL,
+    revision integer NOT NULL CHECK (revision > 1),
+    plan_id text NOT NULL CHECK (plan_id IN ('model_signal', 'standard_member', 'dedicated_member')),
+    portfolios jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(portfolios) = 'array'),
+    handoff_id uuid,
+    evaluation_version integer CHECK (evaluation_version IS NULL OR evaluation_version > 0),
+    terms_sha256 char(64) NOT NULL,
+    replaced_package_version_id uuid NOT NULL,
+    replaced_service_selections jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id, application_id, revision),
+    FOREIGN KEY (tenant_id, application_id) REFERENCES contract.subscription_application (tenant_id, application_id),
+    FOREIGN KEY (tenant_id, replaced_package_version_id) REFERENCES contract.package_version (tenant_id, id),
+    CHECK ((plan_id = 'model_signal') = (handoff_id IS NOT NULL)),
+    CHECK ((handoff_id IS NOT NULL) = (evaluation_version IS NOT NULL)),
+    CHECK (
+        (plan_id = 'model_signal' AND jsonb_array_length(portfolios) BETWEEN 1 AND 10)
+        OR (plan_id <> 'model_signal' AND portfolios = '[]'::jsonb)
+    )
+);
+
+-- Every version of the terms. The highest revision is the current one.
+CREATE VIEW contract.subscription_terms WITH (security_invoker = true) AS
+    SELECT tenant_id, application_id, 1 AS revision, plan_id, portfolios, handoff_id, evaluation_version, terms_sha256
+      FROM contract.subscription_application
+    UNION ALL
+    SELECT tenant_id, application_id, revision, plan_id, portfolios, handoff_id, evaluation_version, terms_sha256
+      FROM contract.subscription_revision;
+
+CREATE FUNCTION contract.guard_subscription_revision_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    v_status text;
+    v_preceding uuid;
+    v_last integer;
+    v_last_terms char(64);
+BEGIN
+    SELECT a.status, a.preceding_contract_id INTO v_status, v_preceding
+      FROM customer.application a
+     WHERE a.tenant_id = NEW.tenant_id
+       AND a.id = NEW.application_id;
+    IF v_status IS DISTINCT FROM 'draft' THEN
+        RAISE EXCEPTION 'subscription_revision requires customer.application to wait for a new signature'
+            USING ERRCODE = '23514';
+    END IF;
+    SELECT t.revision, t.terms_sha256 INTO v_last, v_last_terms
+      FROM contract.subscription_terms t
+     WHERE t.tenant_id = NEW.tenant_id
+       AND t.application_id = NEW.application_id
+     ORDER BY t.revision DESC
+     LIMIT 1;
+    IF NEW.revision IS DISTINCT FROM v_last + 1 THEN
+        RAISE EXCEPTION 'subscription_revision must follow the latest version'
+            USING ERRCODE = '23514';
+    END IF;
+    IF contract.subscription_terms_sha256(NEW.replaced_package_version_id, NEW.replaced_service_selections, v_preceding)
+       IS DISTINCT FROM v_last_terms THEN
+        RAISE EXCEPTION 'subscription_revision must keep the exact terms it replaces'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END $$;
+
+-- The first trigger checks the new terms and derives their digest, exactly as for the first version.
+CREATE TRIGGER guard_subscription_revision_1_terms_bi
+    BEFORE INSERT ON contract.subscription_revision
+    FOR EACH ROW EXECUTE FUNCTION contract.guard_subscription_application_insert();
+CREATE TRIGGER guard_subscription_revision_2_history_bi
+    BEFORE INSERT ON contract.subscription_revision
+    FOR EACH ROW EXECUTE FUNCTION contract.guard_subscription_revision_insert();
+CREATE TRIGGER guard_row
+    BEFORE UPDATE OR DELETE ON contract.subscription_revision
+    FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
+
+COMMENT ON TABLE contract.subscription_revision IS '公司退回後，會員在同一申辦改選條件的版本；只能新增，最大 revision 為目前版本。';
+COMMENT ON COLUMN contract.subscription_revision.revision IS '申辦條件版本，自 2 起連續；第 1 版為 subscription_application。';
+COMMENT ON COLUMN contract.subscription_revision.terms_sha256 IS '本版 customer.application 條件摘要；由觸發器計算。';
+COMMENT ON COLUMN contract.subscription_revision.replaced_package_version_id IS '被取代版本的契約包；與下一欄合算的摘要須等於前一版 terms_sha256。';
+COMMENT ON COLUMN contract.subscription_revision.replaced_service_selections IS '被取代版本的服務、報價與稅類內容；customer.application 只保留目前版本。';
+COMMENT ON VIEW contract.subscription_terms IS '每件申辦的所有條件版本；最大 revision 為目前版本。';
+
 COMMENT ON TABLE contract.subscription_application IS 'UC-04 訂閱申辦與 M01 customer.application 的專屬綁定延伸；不複製既有方案/客戶/前約事實。';
 COMMENT ON COLUMN contract.subscription_application.application_id IS '指向同租戶 customer.application(tenant_id, id)。';
 COMMENT ON COLUMN contract.subscription_application.plan_id IS '現行方案代碼：model_signal / standard_member / dedicated_member。';
@@ -139,7 +225,7 @@ COMMENT ON COLUMN contract.subscription_application.handoff_id IS '模型匹配�
 COMMENT ON COLUMN contract.subscription_application.evaluation_version IS '模型匹配評估版本；與 handoff_id 同為空或同為正整數。';
 COMMENT ON COLUMN contract.subscription_application.terms_sha256 IS '綁定當下 customer.application 契約包、服務選擇與前約的摘要；由觸發器計算，供簽署與承接前核對條件未變。';
 
--- 2. Subscriptions.handoffs: one-to-one binding per (tenant_id, handoff_id).
+-- 2. Subscriptions.handoffs: each (tenant_id, handoff_id) belongs to one application.
 CREATE TABLE contract.subscription_handoff (
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),
     handoff_id uuid NOT NULL,
@@ -148,7 +234,7 @@ CREATE TABLE contract.subscription_handoff (
     evaluation_version integer NOT NULL CHECK (evaluation_version > 0),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, handoff_id),
-    UNIQUE (tenant_id, application_id),
+    -- Not unique by application: each version of the terms has its own handoff.
     UNIQUE (tenant_id, handoff_id, application_id),
     FOREIGN KEY (tenant_id, customer_id) REFERENCES customer.customer (tenant_id, id),
     FOREIGN KEY (tenant_id, application_id) REFERENCES contract.subscription_application (tenant_id, application_id)
@@ -160,6 +246,11 @@ CREATE INDEX ix_subscription_handoff_customer
 -- NULL handoff_id skips validation under MATCH SIMPLE.
 ALTER TABLE contract.subscription_application
     ADD CONSTRAINT fk_subscription_application_handoff
+    FOREIGN KEY (tenant_id, handoff_id, application_id)
+    REFERENCES contract.subscription_handoff (tenant_id, handoff_id, application_id)
+    DEFERRABLE INITIALLY DEFERRED;
+ALTER TABLE contract.subscription_revision
+    ADD CONSTRAINT fk_subscription_revision_handoff
     FOREIGN KEY (tenant_id, handoff_id, application_id)
     REFERENCES contract.subscription_handoff (tenant_id, handoff_id, application_id)
     DEFERRABLE INITIALLY DEFERRED;
@@ -190,9 +281,11 @@ BEGIN
 
     SELECT s.plan_id, s.handoff_id, s.evaluation_version
       INTO v_plan_id, v_handoff_id, v_eval_version
-      FROM contract.subscription_application s
+      FROM contract.subscription_terms s
      WHERE s.tenant_id = NEW.tenant_id
-       AND s.application_id = NEW.application_id;
+       AND s.application_id = NEW.application_id
+     ORDER BY s.revision DESC
+     LIMIT 1;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'subscription_handoff requires an existing same-tenant subscription_application'
             USING ERRCODE = '23503';
@@ -263,7 +356,7 @@ BEGIN
         RAISE EXCEPTION 'subscription_request requires an existing same-tenant core.idempotency_record'
             USING ERRCODE = '23503';
     END IF;
-    IF v_op <> 'create_subscription_application'
+    IF v_op NOT IN ('create_subscription_application', 'revise_subscription_application')
        OR v_rec_actor <> NEW.actor_id
        OR v_rec_key <> NEW.idempotency_key
        OR v_rec_hash <> NEW.request_sha256 THEN
@@ -294,9 +387,9 @@ CREATE TRIGGER guard_row
     BEFORE UPDATE OR DELETE ON contract.subscription_request
     FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
 
-COMMENT ON TABLE contract.subscription_request IS 'UC-04 建立申辦的請求冪等索引；指紋與收據錨定於 core.idempotency_record。';
-COMMENT ON COLUMN contract.subscription_request.receipt_id IS '指向同租戶 core.idempotency_record(tenant_id, id)，operation 須為 create_subscription_application。';
-COMMENT ON COLUMN contract.subscription_request.request_sha256 IS '正規化 (plan_id, handoff_id, preceding_contract_id) 之 SHA-256 十六進位小寫摘要。';
+COMMENT ON TABLE contract.subscription_request IS 'UC-04 建立申辦與改版的請求冪等索引；指紋與收據錨定於 core.idempotency_record。';
+COMMENT ON COLUMN contract.subscription_request.receipt_id IS '指向同租戶 core.idempotency_record(tenant_id, id)，operation 須為 create_subscription_application 或 revise_subscription_application。';
+COMMENT ON COLUMN contract.subscription_request.request_sha256 IS '正規化 (plan_id, handoff_id, preceding_contract_id) 之 SHA-256 十六進位小寫摘要；改版為 (application_id, plan_id, handoff_id)。';
 
 -- 4. Subscriptions.sync: outbound LegendFlow activation sync state & receipt.
 CREATE TABLE contract.subscription_activation_sync (
@@ -394,10 +487,12 @@ BEGIN
     END IF;
     SELECT s.plan_id, s.portfolios, pg_catalog.jsonb_array_length(a.service_selections)
       INTO v_plan_id, v_portfolios, v_selection_count
-      FROM contract.subscription_application s
+      FROM contract.subscription_terms s
       JOIN customer.application a ON (a.tenant_id, a.id) = (s.tenant_id, s.application_id)
      WHERE s.tenant_id = NEW.tenant_id
-       AND s.application_id = NEW.application_id;
+       AND s.application_id = NEW.application_id
+     ORDER BY s.revision DESC
+     LIMIT 1;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'subscription_activation_sync requires an existing same-tenant subscription_application'
             USING ERRCODE = '23503';
@@ -663,6 +758,12 @@ CREATE POLICY tenant_isolation ON contract.subscription_application
     USING (tenant_id = core.current_tenant_id())
     WITH CHECK (tenant_id = core.current_tenant_id());
 
+ALTER TABLE contract.subscription_revision ENABLE ROW LEVEL SECURITY;
+ALTER TABLE contract.subscription_revision FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON contract.subscription_revision
+    USING (tenant_id = core.current_tenant_id())
+    WITH CHECK (tenant_id = core.current_tenant_id());
+
 ALTER TABLE contract.subscription_handoff ENABLE ROW LEVEL SECURITY;
 ALTER TABLE contract.subscription_handoff FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON contract.subscription_handoff
@@ -688,6 +789,8 @@ CREATE POLICY tenant_isolation ON contract.subscription_activation_retry
     WITH CHECK (tenant_id = core.current_tenant_id());
 
 REVOKE ALL ON contract.subscription_application FROM PUBLIC;
+REVOKE ALL ON contract.subscription_revision FROM PUBLIC;
+REVOKE ALL ON contract.subscription_terms FROM PUBLIC;
 REVOKE ALL ON contract.subscription_handoff FROM PUBLIC;
 REVOKE ALL ON contract.subscription_request FROM PUBLIC;
 REVOKE ALL ON contract.subscription_activation_sync FROM PUBLIC;
@@ -695,6 +798,7 @@ REVOKE ALL ON contract.subscription_activation_retry FROM PUBLIC;
 
 GRANT SELECT, INSERT ON
     contract.subscription_application,
+    contract.subscription_revision,
     contract.subscription_handoff,
     contract.subscription_request,
     contract.subscription_activation_retry
@@ -715,8 +819,11 @@ GRANT SELECT, INSERT, UPDATE (
     updated_at
 ) ON contract.subscription_activation_sync TO longhao_m02;
 
+GRANT SELECT ON contract.subscription_terms TO longhao_m02, longhao_audit;
+
 GRANT SELECT ON
     contract.subscription_application,
+    contract.subscription_revision,
     contract.subscription_handoff,
     contract.subscription_request,
     contract.subscription_activation_sync,
@@ -725,6 +832,7 @@ GRANT SELECT ON
 
 GRANT EXECUTE ON FUNCTION
     contract.guard_subscription_application_insert(),
+    contract.guard_subscription_revision_insert(),
     contract.guard_subscription_handoff_insert(),
     contract.guard_subscription_request_insert(),
     contract.guard_subscription_activation_sync_insert(),

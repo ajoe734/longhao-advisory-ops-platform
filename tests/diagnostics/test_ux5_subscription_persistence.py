@@ -54,6 +54,7 @@ TENANT_B = uuid4()
 
 TABLES = (
     "contract.subscription_application",
+    "contract.subscription_revision",
     "contract.subscription_handoff",
     "contract.subscription_request",
     "contract.subscription_activation_sync",
@@ -575,14 +576,14 @@ def test_sql_syntax_rls_grants_and_pricing_proposal_compatibility(pg_env):
                  WHERE n.nspname = 'contract'
                    AND c.relname IN (
                        'quote', 'quote_history', 'quote_evidence_binding',
-                       'subscription_application', 'subscription_handoff',
+                       'subscription_application', 'subscription_revision', 'subscription_handoff',
                        'subscription_request', 'subscription_activation_sync',
                        'subscription_activation_retry'
                    )
                 """
             ).fetchall()
         }
-        assert len(present) == 8
+        assert len(present) == 9
 
     with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as db:
         rows = db.execute(
@@ -601,7 +602,7 @@ def test_sql_syntax_rls_grants_and_pricing_proposal_compatibility(pg_env):
              ORDER BY c.relname
             """
         ).fetchall()
-        assert len(rows) == 5
+        assert len(rows) == 6
         for name, rls, force_rls, m02_del, audit_sel, audit_ins, m02_sel, m02_ins in rows:
             assert rls and force_rls, f"{name} must enable and force RLS"
             assert not m02_del, f"longhao_m02 must not have DELETE on {name}"
@@ -2290,3 +2291,98 @@ def test_interrupted_resend_leaves_no_partial_state_and_the_key_can_retry(pg_env
         with _worker_tx(pg_env["worker_dsn"], tenant) as db:
             _replan(db, tenant, app_id, at + timedelta(minutes=1))
     assert _load(pg_env, tenant, app_id) == after
+
+
+def test_revised_terms_keep_every_version_and_only_the_latest_is_sent(pg_env):
+    """Subscriptions.revise: the application keeps its ID, and customer.application only keeps the newest terms."""
+    fa, fb = pg_env["a"], pg_env["b"]
+    tenant, actor, customer = fa["tenant_id"], fa["actor_id"], fa["customer_1"]
+    second = {**MODEL_SELECTION_1, "offer_version": "offer-v2"}
+    with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+        app_id = _create_application(admin, fa, selections=[MODEL_SELECTION_1])
+    first_handoff, new_handoff = uuid4(), uuid4()
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _bind_subscription(
+            db, tenant_id=tenant, actor_id=actor, customer_id=customer, application_id=app_id, plan_id="model_signal",
+            portfolios=[MODEL_PORTFOLIO_1], handoff_id=first_handoff, evaluation_version=1, idempotency_key=f"first-{uuid4().hex}")
+
+    def revise(db, *, revision=2, replaced=(MODEL_SELECTION_1,), portfolios=(MODEL_PORTFOLIO_1, MODEL_PORTFOLIO_2), handoff=new_handoff, scope=tenant):
+        db.execute(
+            """
+            INSERT INTO contract.subscription_revision
+              (tenant_id, application_id, revision, plan_id, portfolios, handoff_id, evaluation_version,
+               replaced_package_version_id, replaced_service_selections)
+            VALUES (%s, %s, %s, 'model_signal', %s::jsonb, %s, 2, %s, %s::jsonb)
+            """,
+            (scope, app_id, revision, json.dumps(portfolios), handoff, fa["package_id"], json.dumps(replaced)))
+
+    def bind_handoff(db, handoff=new_handoff, evaluation=2):
+        db.execute("INSERT INTO contract.subscription_handoff (tenant_id, handoff_id, customer_id, application_id, evaluation_version) VALUES (%s, %s, %s, %s, %s)",
+                   (tenant, handoff, customer, app_id, evaluation))
+
+    def refused(error, *, worker=tenant, complete=True, **values):
+        with pytest.raises(error):
+            with _worker_tx(pg_env["worker_dsn"], worker) as db:
+                revise(db, **values)
+                if complete:
+                    bind_handoff(db)
+
+    def set_application(**values):
+        with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+            admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+            for column, value in values.items():
+                admin.execute(f"UPDATE customer.application SET {column} = %s WHERE tenant_id = %s AND id = %s", (value, tenant, app_id))
+
+    set_application(service_selections=json.dumps([second, second]), status="customer_signed")
+    refused(CheckViolation)  # Already signed again: the terms may no longer change.
+    set_application(status="draft")
+    refused(CheckViolation, revision=3)
+    refused(CheckViolation, replaced=(second,))  # Not the terms the first version was bound to.
+    refused(CheckViolation, portfolios=(MODEL_PORTFOLIO_1,))  # Two services need two models.
+    refused(ForeignKeyViolation, complete=False)  # Without its handoff the version is incomplete.
+    refused(InsufficientPrivilege, worker=fb["tenant_id"])
+
+    key, digest = f"revise-{uuid4().hex}", sha256(json.dumps([str(app_id), "model_signal", str(new_handoff)]).encode()).hexdigest()
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        revise(db)
+        bind_handoff(db)
+        receipt = _insert_idempotency(db, tenant, actor, key, digest, operation="revise_subscription_application")
+        db.execute(
+            """
+            INSERT INTO contract.subscription_request
+              (tenant_id, actor_id, customer_id, idempotency_key, receipt_id, request_sha256, application_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """, (tenant, actor, customer, key, receipt, digest, app_id))
+
+    # A new connection reads both versions, what the first one contained, and the same application for both handoffs.
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        assert db.execute(
+            "SELECT revision, handoff_id, portfolios FROM contract.subscription_terms WHERE application_id = %s ORDER BY revision", (app_id,),
+        ).fetchall() == [(1, first_handoff, [MODEL_PORTFOLIO_1]), (2, new_handoff, [MODEL_PORTFOLIO_1, MODEL_PORTFOLIO_2])]
+        assert db.execute(
+            "SELECT replaced_package_version_id, replaced_service_selections FROM contract.subscription_revision WHERE application_id = %s", (app_id,),
+        ).fetchall() == [(fa["package_id"], [MODEL_SELECTION_1])]
+        assert {row[0] for row in db.execute(
+            "SELECT handoff_id FROM contract.subscription_handoff WHERE application_id = %s", (app_id,))} == {first_handoff, new_handoff}
+    with _worker_tx(pg_env["worker_dsn"], fb["tenant_id"]) as db:
+        assert db.execute("SELECT count(*) FROM contract.subscription_terms WHERE application_id = %s", (app_id,)).fetchone()[0] == 0
+    for statement in ("UPDATE contract.subscription_revision SET plan_id = 'standard_member' WHERE application_id = %s",
+                      "DELETE FROM contract.subscription_revision WHERE application_id = %s"):
+        with pytest.raises(InsufficientPrivilege):
+            with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+                db.execute(statement, (app_id,))
+        with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin, pytest.raises(psycopg.DatabaseError):
+            admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+            admin.execute(statement, (app_id,))
+
+    # The website is sent the current version, never the one it replaced.
+    with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+        made = _make_effective_contract_and_entitlement(admin, fa, app_id, services=2)
+    refs = [MODEL_PORTFOLIO_1["portfolio_ref"], MODEL_PORTFOLIO_2["portfolio_ref"]]
+    with pytest.raises(CheckViolation):
+        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            _insert_sync(db, tenant, app_id, made["entitlement_ids"], refs[:1])
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _insert_sync(db, tenant, app_id, made["entitlement_ids"], refs)
