@@ -33,6 +33,15 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 - `service.mjs`：逐案核對阻擋值、原話、退款狀態。明細只准比佇列列多出 `context`。
 - `test_service.py`：逐案預期，並核對退款所屬的案件、客戶、契約與原付款。
 
+## 合跑時的誤判（已修正）
+
+`b2dd1af3` 的 hosted `ux5-uat`（run 51734915963）有 14 項失敗。其中 13 項在 `test_service.py`，原因是下節的 `receipt.py` 差異尚未套用。另一項 `test_runner.py::test_all_selected_share_member_fixture` 是 `run.py` 的缺陷，與 `receipt.py` 無關。
+
+- 原因：`--all` 合跑時，S16.2 會為同一客戶新增一筆退款，`case_id` 為空。S14.2 的前後比對納入全部退款，因此誤判服務資料有變動，回 `service business effects`。
+- 修正（`10904ed9`）：只比對有 `case_id` 的退款，以及本案的契約。
+- 回歸：`test_service.py::test_refund_changes_that_concern_the_cases`。無案件的退款不算變動；任一案多出退款，或原退款狀態改變，都必須判為變動。
+- 負向對照：同一組測試配上修正前的 `run.py`，無案件退款一例失敗，其餘三例通過。
+
 ## `receipt.py` 需要的差異（尚未套用）
 
 `receipt.py` 目前由 PR 569 修改，本卡不寫入。**套用前，S14.2 的收據驗證會失敗**，因為現行程式要求明細與佇列列完全相同，且兩案都是 `notice_required`。
