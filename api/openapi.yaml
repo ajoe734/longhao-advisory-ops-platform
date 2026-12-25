@@ -15574,7 +15574,7 @@ paths:
       x-resource-ownership: tenant_and_scope
       x-audit-action: m14.act_on_recovery_drill
       x-idempotency-required: true
-      description: 申請、異人核定、隔離還原與獨立驗證。request 需 point_id，approve 需 attempt、digest，return 另需 reason，verify 需 accepted。不對外送出、付款或通知。目標未核定時不標達標。
+      description: 申請、異人核定、隔離還原與獨立驗證。request 需 point_id，approve 需 attempt、digest，return 另需 reason，verify 需 accepted。核定後批次或復原目標變更時不可執行，可在原案退回或重新送核。不對外送出、付款或通知。目標未核定時不標達標。
       responses:
         '200':
           description: 成功
@@ -31843,6 +31843,7 @@ components:
         domain_state:
           type: string
           maxLength: 80
+        current: *id002
       required:
       - root_cause
       - follow_up
@@ -31851,6 +31852,7 @@ components:
       - at
       - effects
       - domain_state
+      - current
     RecoveryResolution:
       type: object
       additionalProperties: false
@@ -33238,6 +33240,7 @@ components:
                 - scope_unclear
                 - isolation_unconfirmed
                 - point_unsuitable
+                - plan_changed
             required:
             - actor_id
             - at
@@ -33318,6 +33321,13 @@ components:
             $ref: '#/components/schemas/DrillAttempt'
           minItems: 1
           maxItems: 1000
+        plan_change:
+          anyOf:
+          - type: string
+            enum:
+            - point
+            - targets
+          - type: 'null'
         allowed_actions:
           type: array
           items: &id165
@@ -33335,6 +33345,7 @@ components:
       - version
       - status
       - attempts
+      - plan_change
       - allowed_actions
     RecoveryDrillBoard:
       type: object

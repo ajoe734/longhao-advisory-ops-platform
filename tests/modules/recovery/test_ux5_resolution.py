@@ -3,17 +3,24 @@
 Synthetic data and providers only. A plan records a decision. The original transaction still
 changes only in its own module, so every case also counts provider submissions and results.
 """
+import hmac
+import json
 from datetime import timedelta
+from decimal import Decimal
+from hashlib import sha256
+from secrets import token_bytes
 from uuid import UUID, uuid4
 
 import pytest
 
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID as TENANT
-from longhao_platform.synthetic_seed import Seeder, iso
+from longhao_platform.synthetic_seed import TAX_CODE, TAX_MAPPING_VERSION, Seeder, iso
 from longhao_platform.types import utc_now
 from modules.finance_control.ports import RefundProviderResult
+from modules.legendflow_delivery.ports import IntegrationKey, SendOutcome
 from modules.recovery.service import RECOVERY_AGGREGATE
 from qa.test_ux_v4_recovery import QUEUE, auth
+from test_ux5_ops_subflow_behavior import Refund
 from test_ux5_remaining_gap_fix import (
     Case, HANDOFF, OUTSIDER, SUPERSEDED, delivery, platform, refund, signature,
 )
@@ -205,6 +212,7 @@ def payment(platform):
 
     case = Case("payment", client, world, intent["id"], "finance-operator", lookups, paid, lambda: callback("failed"))
     case.confirm = lambda: callback("paid")
+    case.dispute = lambda: callback("disputed")
     return case
 
 
@@ -231,3 +239,232 @@ def test_an_expired_checkout_is_unknown_and_an_unavailable_provider_is_not_a_fai
     closed = payment.act(payment.read(CHECKER), CHECKER, **CLOSE)
     assert (closed.json()["state"], resolution(closed)["closure"]["effects"]) == ("succeeded", 1)
     payment.refuse(payment.read(), 403, "RECOVERY_ACCESS_DENIED", who="delivery-operator")
+
+
+# ---- A known result is never listed as unknown -----------------------------
+
+
+def payments(client):
+    page = client.get(QUEUE, params={"kind": "payment"}, headers=auth("finance-operator")).json()
+    return [(row["id"], row["state"], row["domain_state"]) for row in page["items"]], page["counts"]["unknown"]
+
+
+class Bill:
+    """A second invoice for the seeded customer, with payments and refunds through the finance routes."""
+
+    def __init__(self, client, world):
+        self.refund = Refund(client, world)
+        self.refund.confirm()
+        self.client, self.world, self.seed = client, world, self.refund.seed
+        self.customer = self.refund.summary["customers"][0]
+        service, = self.seed.call("contract-operator", "GET", f"/contracts/{self.customer['contract_id']}").body["services"]
+        self.invoice = self.seed.call("finance-operator", "POST", "/finance/invoices", {
+            "customer_id": self.customer["customer_id"], "contract_id": self.customer["contract_id"],
+            "invoice_date": utc_now().date().isoformat(), "due_date": (utc_now() + timedelta(days=14)).date().isoformat(),
+            "invoice_type": "service", "lines": [{
+                "contract_service_id": service["contract_service_id"], "service_code": service["service_code"],
+                "service_period_start": service["service_period_start"][:10],
+                "service_period_end": service["service_period_end"][:10], "quantity": 1,
+                "untaxed_service_amount": {"amount": "1000.00", "currency": "TWD"},
+                "tax_amount": {"amount": "50.00", "currency": "TWD"}, "tax_code": TAX_CODE,
+                "tax_mapping_version": TAX_MAPPING_VERSION}],
+        }).body
+
+    def intent(self):
+        return self.seed.call("finance-operator", "POST", "/finance/payment-intents", {
+            "application_id": self.customer["application_id"], "invoice_id": self.invoice["id"],
+            "amount": self.invoice["total_amount"], "method": "card", "return_route": "application_progress",
+        }, expect=(201,)).body["id"]
+
+    def callback(self, uid, status):
+        self.seed.call("payment-adapter", "POST", "/webhooks/payments", {
+            "event_id": str(uuid4()), "provider_transaction_ref": f"synthetic-{uid}", "payment_intent_id": uid,
+            "status": status, "amount": self.invoice["total_amount"], "provider_occurred_at": iso(utc_now()),
+            "evidence_asset_id": self.seed.asset("synthetic payment callback").asset_id,
+        }, headers=self.seed.webhook_headers("payment-provider-01"), expect=(202,))
+
+    def refund_in_full(self, uid, line, amount):
+        """Request, approve, execute and confirm a refund of everything still held on the payment."""
+        refund = self.refund
+        refund.payment, refund.summary["customers"][0]["invoice_line_id"] = uid, line
+        created = refund.request_again(amount)
+        assert created.status_code == 201, created.text
+        refund.uid = created.json()["id"]
+        refund.path, refund.key = f"/finance/refunds/{refund.uid}", f"synthetic-refund:{refund.uid}"
+        refund.provider.register(refund.key, "timeout")
+        refund.amount = self.seed.call(CHECKER, "POST", refund.path + "/approval", {
+            "decision": "approve", "reason_code": "synthetic_approval",
+        }, etag=self.seed.call("finance-operator", "GET", refund.path).etag).body["approved_amount"]
+        refund.execute("not_submitted")
+        refund.confirm()
+        assert self.status(uid) == "refunded"
+
+    def status(self, uid):
+        return self.world.modules["M14"].repository.snapshot().payments[str(TENANT), uid].status
+
+    def case(self, uid):
+        """The checkout was looked up while its result was still unknown."""
+        case = Case("payment", self.client, self.world, uid, "finance-operator", [], lambda: self.status(uid),
+                    lambda: self.callback(uid, "failed"))
+        # The payment port has no provider lookup to count, so send this first command directly.
+        assert case.send(case.read()).json()["last_lookup"]["unavailable"] is True
+        return case
+
+
+@pytest.fixture
+def bill(platform):
+    return Bill(*platform)
+
+
+def close(case, who, **command):
+    """Close the case and check that nothing in the original changed."""
+    case.submitted = case.effects()
+    return resolution(case.act(case.read(who), who, **{**CLOSE, **command}))["closure"]
+
+
+def test_a_payment_refunded_in_full_is_a_known_result(bill):
+    uid = bill.refund.payment  # Partly refunded so far.
+    assert bill.status(uid) == "paid" and payments(bill.client) == ([], 0)
+    left = bill.world.modules["M14"].repository.snapshot().payments[str(TENANT), uid].amount - Decimal(bill.refund.amount["amount"])
+    bill.refund_in_full(uid, bill.customer["invoice_line_id"], f"{left:.2f}")
+    assert payments(bill.client) == ([], 0)
+    shown = bill.client.get(f"{QUEUE}/{uid}", params={"kind": "payment"}, headers=auth("finance-operator")).json()
+    assert (shown["state"], shown["domain_state"], shown["allowed_actions"]) == ("succeeded", "refunded", [])
+
+
+def test_a_disputed_payment_is_a_known_result(payment):
+    payment.confirm()
+    payment.dispute()
+    assert payments(payment.client) == ([], 0)
+    payment.refuse(payment.read(), 409, UNAVAILABLE)  # There is no unknown result left to look up.
+
+
+def test_a_payment_disputed_during_its_investigation_closes_with_one_effect(payment):
+    assert payment.send(payment.read()).status_code == 200
+    payment.confirm()
+    payment.dispute()
+    row, = payments(payment.client)[0]
+    assert row == (payment.uid, "succeeded", "disputed")
+    closure = close(payment, CHECKER)
+    assert (closure["effects"], closure["domain_state"], closure["current"]) == (1, "disputed", True)
+
+
+def test_a_closed_payment_keeps_its_closure_when_it_is_refunded(bill):
+    uid = bill.intent()
+    case = bill.case(uid)
+    bill.callback(uid, "paid")
+    closure = close(case, CHECKER)
+    assert (closure["effects"], closure["domain_state"]) == (1, "paid")
+    bill.refund_in_full(uid, bill.invoice["lines"][0]["invoice_line_id"], bill.invoice["total_amount"]["amount"])
+    after = case.read(CHECKER)
+    assert (after.json()["state"], after.json()["domain_state"]) == ("succeeded", "refunded")
+    assert resolution(after)["closure"] == closure and resolution(after)["allowed_actions"] == []
+    assert closure["current"] is True
+
+
+def test_two_collections_on_one_invoice_block_closure_until_one_is_refunded(bill):
+    first, second = bill.intent(), bill.intent()
+    case = bill.case(first)
+    for uid in (first, second):
+        bill.callback(uid, "paid")
+    case.refuse(case.read(CHECKER), 409, "RECOVERY_DUPLICATE_EFFECT", who=CHECKER, **CLOSE)
+    bill.refund_in_full(second, bill.invoice["lines"][0]["invoice_line_id"], bill.invoice["total_amount"]["amount"])
+    assert close(case, CHECKER)["effects"] == 1
+
+
+# ---- A delivery confirmed by its callback ----------------------------------
+
+
+def receipts(case):
+    """Send the provider's signed delivery callbacks for this message."""
+    path = "/api/v1/webhooks/message-receipts"
+    key = IntegrationKey(f"receipt-{uuid4()}", case.world.tenant_id, token_bytes(32), "legendflow")
+    case.world.service("M09", "integration_keys").register(key)
+
+    def receive(status):
+        body = json.dumps({
+            "event_id": str(uuid4()), "delivery_id": case.uid, "provider_status": status,
+            "provider_message_ref": "synthetic-original-message", "provider_occurred_at": iso(utc_now()),
+            "provider_receipt_asset_id": str(uuid4()),
+        }).encode()
+        sent, nonce = str(int(utc_now().timestamp())), uuid4().hex
+        signed = f"{sent}\n{nonce}\nPOST\n{path}\n{sha256(body).hexdigest()}".encode()
+        response = case.client.post(path, content=body, headers={
+            "X-Integration-Key-Id": key.key_id, "X-Webhook-Timestamp": sent, "X-Webhook-Nonce": nonce,
+            "X-Webhook-Signature": hmac.new(key.secret, signed, sha256).hexdigest(),
+            "Idempotency-Key": f"receipt:{uuid4()}", "Content-Type": "application/json"})
+        assert response.status_code == 202, response.text
+
+    return receive
+
+
+@pytest.fixture
+def message(platform, monkeypatch):
+    case = delivery(*platform, monkeypatch)
+    case.act(case.read())  # The provider still has no result.
+    case.receive = receipts(case)
+    return case
+
+
+SUPERVISOR = "delivery-supervisor"
+
+
+def test_a_delivery_confirmed_only_by_its_callback_took_effect_once(message, monkeypatch):
+    message.receive("accepted")
+    assert message.read(SUPERVISOR).json()["state"] == "succeeded"
+    sources = message.client.app.state.runtime._recovery_workbench.sources
+    with monkeypatch.context() as patch:
+        patch.setattr(sources, "effects", lambda *args: 0)  # No record that it took effect.
+        message.refuse(message.read(SUPERVISOR), 409, "RECOVERY_EFFECT_UNCONFIRMED", who=SUPERVISOR, **CLOSE)
+    closure = close(message, SUPERVISOR)
+    assert (closure["effects"], closure["domain_state"]) == (1, "accepted")
+
+
+def test_looking_up_an_accepted_delivery_again_is_not_another_delivery(message, monkeypatch):
+    adapter, seed = message.world.service("M09", "channel_send"), Seeder(message.client, message.world)
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "lookup", lambda *args: SendOutcome("accepted", "synthetic-original-message"))
+        for _ in range(2):
+            row = message.world.modules["M09"].repository.snapshot().deliveries[str(TENANT), message.uid]
+            seed.call("delivery-operator", "POST", f"/deliveries/{message.uid}/reconciliation",
+                      {"reason_code": "provider_confirmation"}, etag=f'"{row.version}"')
+    attempts = message.world.modules["M09"].repository.snapshot().attempts.values()
+    assert sum(row.outcome == "accepted" for row in attempts) == 2
+    assert close(message, SUPERVISOR)["effects"] == 1
+
+
+def test_progress_keeps_a_closure_and_never_reopens_the_case(message):
+    message.receive("accepted")
+    closure = close(message, SUPERVISOR)
+    for status, domain_state in (("sent", "sent"), ("delivered", "delivered"), ("read", "delivered")):
+        held = message.read(SUPERVISOR)
+        message.receive(status)
+        now = message.read(SUPERVISOR)
+        assert (now.json()["state"], now.json()["domain_state"]) == ("succeeded", domain_state)
+        assert now.json()["version"] > held.json()["version"]
+        assert resolution(now)["closure"] == closure and closure["current"] is True
+        assert resolution(now)["allowed_actions"] == []
+        message.refuse(now, 409, UNAVAILABLE, who=SUPERVISOR, **CLOSE)
+
+
+def test_another_result_reopens_the_case_and_still_shows_who_closed_it(message):
+    message.receive("accepted")
+    closure = close(message, SUPERVISOR)
+    message.receive("failed")
+    reopened = message.read(SUPERVISOR)
+    assert reopened.json()["state"] == "failed"
+    assert resolution(reopened)["closure"] == {**closure, "current": False}
+    # The failure needs its own approved decision before the case can be closed again.
+    message.refuse(reopened, 409, UNAVAILABLE, who=SUPERVISOR, **CLOSE)
+    message.act(message.act(message.act(message.read()), **HANDOFF), **MANUAL)
+    message.act(message.read(SUPERVISOR), SUPERVISOR, **APPROVE)
+
+    # A return to the earlier result is another change. It never revives the earlier closure.
+    message.receive("delivered")
+    back = message.read(SUPERVISOR)
+    assert back.json()["state"] == "succeeded" and resolution(back)["plan"]["current"] is False
+    assert resolution(back)["closure"]["current"] is False and resolution(back)["allowed_actions"] == ["close"]
+    again = close(message, SUPERVISOR, root_cause="provider_timeout")
+    assert (again["root_cause"], again["current"], again["effects"]) == ("provider_timeout", True, 1)
+    assert [row["root_cause"] for row in message.read().json()["timeline"] if row["action"] == "close"] == [
+        "callback_lost", "provider_timeout"]

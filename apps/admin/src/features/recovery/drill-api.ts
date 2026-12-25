@@ -10,6 +10,10 @@ export const stages = {
 };
 export const returnReasons = {
   scope_unclear: "範圍或目的不清", isolation_unconfirmed: "隔離或外部封鎖未確認", point_unsuitable: "復原點不適用",
+  plan_changed: "送核後批次或復原目標已變更",
+};
+export const planChanges = {
+  point: "備份批次已變更或不在核定清單", targets: "復原目標已變更",
 };
 export const targetResults = {
   target_not_approved: "目標未核定，不判定達標", not_measured: "尚無可比較的實測",
@@ -37,6 +41,7 @@ export type Attempt = {
 };
 export type Drill = {
   drill_id: string; version: number; status: keyof typeof stages; attempts: Attempt[]; allowed_actions: Action[];
+  plan_change: keyof typeof planChanges | null;
 };
 export type Board = { items: Drill[]; points: Point[]; targets: Attempt["targets"]; allowed_actions: Action[] };
 export type Input = { action: "request"; point_id: string } | { action: "approve"; attempt: number; digest: string }
@@ -49,6 +54,7 @@ const known = (labels: object, code: unknown) => typeof code === "string" && Obj
 function validDrill(drill: Drill) {
   const last = drill?.attempts?.at(-1);
   if (!last || !Number.isSafeInteger(drill.version) || drill.version < 1 || !known(stages, drill.status)
+    || (drill.plan_change !== null && !known(planChanges, drill.plan_change))
     || !Array.isArray(drill.allowed_actions) || !drill.attempts.every((row, i) => row.attempt === i + 1
       && known(targetResults, row.target_result) && !!row.point?.point_id)) return false;
   // Never show a scope as recoverable without its own passed report, no external effect and a separate verifier.

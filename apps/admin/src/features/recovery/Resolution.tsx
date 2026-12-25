@@ -69,11 +69,12 @@ export function Resolution({ api, current, done }: { api: RecoveryApi; current: 
 
   return <section aria-labelledby="recovery-resolution">
     <h4 id="recovery-resolution">恢復方案與結案</h4>
-    {closure ? <>
+    {closure && !closure.current && <p role="status">原筆結果在結案後改變，本案已重開。原結案保留如下。</p>}
+    {closure && <p role={closure.current ? "status" : undefined}>已由{roleLabel[closure.actor_role]} {closure.actor_id} 於 {time(closure.at)} 結案。根因 {rootCauses[closure.root_cause]}，後續工作 {followUps[closure.follow_up]}，
+      原業務成立 {closure.effects} 次，結案時狀態 {closure.domain_state}{closure.domain_state !== value.domain_state && `，目前狀態 ${value.domain_state}`}。</p>}
+    {closure?.current ? <>
       {value.state === "succeeded" && <StatePanel kind="recovered" restored={kindLabel[value.kind] + " " + value.id}
         stopped="原筆以外的重送" failedAt={time(value.started_at)} recoveredAt={time(closure.at)} />}
-      <p role="status">已由{roleLabel[closure.actor_role]} {closure.actor_id} 結案。根因 {rootCauses[closure.root_cause]}，後續工作 {followUps[closure.follow_up]}，
-        原業務成立 {closure.effects} 次，狀態 {closure.domain_state}。</p>
     </> : <>
       {plan ? <dl className="recovery-facts">
         <dt>方案</dt><dd>{planLabel[plan.plan]}{!plan.current && "（原筆已更新，須重新提案）"}</dd>

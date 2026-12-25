@@ -311,9 +311,14 @@ class RecoveryWorkbench:
         """A plan stops applying as soon as the original has another result."""
         return info.plan if info.plan and info.plan["source_revision"] == original.revision else None
 
+    @staticmethod
+    def _closed(original: Original, info: Investigation) -> bool:
+        """A closure outlives later progress of the same result. Another result reopens the case."""
+        return info.closure is not None and info.closure["result_revision"] == original.result_revision
+
     def _resolutions(self, principal: Principal, original: Original, info: Investigation,
                      role: str | None, reviewer: str | None) -> list[str]:
-        if info.closure and info.closure["source_revision"] == original.revision:
+        if self._closed(original, info):
             return []
         actor, plan, actions = str(principal.actor_id), self._live_plan(original, info), []
         finished = original.state in {"succeeded", "closed"}
@@ -342,9 +347,11 @@ class RecoveryWorkbench:
             effects = self.sources.effects(principal, original)
             if effects > 1:
                 raise PlatformError(409, "RECOVERY_DUPLICATE_EFFECT", "原業務有重複結果，影響解除前不可結案。")
+            if original.state == "succeeded" and effects != 1:
+                raise PlatformError(409, "RECOVERY_EFFECT_UNCONFIRMED", "查無原業務成立紀錄，核對前不可結案。")
             info.closure = {"root_cause": payload["root_cause"], "follow_up": payload["follow_up"],
                             "actor_id": actor, "actor_role": role, "at": at, "effects": effects, "domain_state": original.domain_state,
-                            "source_revision": original.revision}
+                            "result_revision": original.result_revision}
 
     def _resolution(self, principal: Principal, original: Original, info: Investigation, role: str | None,
                     reviewer: str | None) -> dict[str, Any]:
@@ -353,8 +360,8 @@ class RecoveryWorkbench:
             "plans": self._plans(original, info),
             "plan": {**{key: item for key, item in plan.items() if key != "source_revision"},
                      "current": self._live_plan(original, info) is not None} if plan else None,
-            "closure": {key: item for key, item in closure.items() if key != "source_revision"}
-            if closure and closure["source_revision"] == original.revision else None,
+            "closure": {**{key: item for key, item in closure.items() if key != "result_revision"},
+                        "current": self._closed(original, info)} if closure else None,
             "allowed_actions": self._resolutions(principal, original, info, role, reviewer),
         }
 

@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { ActionBar, StatePanel, confirmImpact } from "../../shell/states";
 import { RecoveryProblem } from "./api";
 import {
-  checks, command, getBoard, returnReasons, sendDrill, stages, targetResults,
+  checks, command, getBoard, planChanges, returnReasons, sendDrill, stages, targetResults,
   type Action, type Attempt, type Board, type Command, type Drill, type Input,
 } from "./drill-api";
 import { duration, time, useRecoveryData } from "./view";
@@ -176,6 +176,9 @@ function Detail({ drill, busy, point, reason, setReason, send }: {
   return <div className="work-detail">
     <article className="work-item" aria-labelledby="drill-detail">
       <h3 id="drill-detail" role="status">{stages[drill.status]} · v{drill.version}</h3>
+      {drill.plan_change && <StatePanel kind="returned" issue={`${planChanges[drill.plan_change]}，不能依原內容${drill.status === "approved" ? "執行" : "核定"}`}
+        owner={drill.status === "approved" ? "申請維運人員或核定人員" : "核定人員"} method={drill.status === "approved" ? "選擇復原點重新送核，或由核定人員退回" : "退回申請人"}
+        release="依目前批次與目標重新核定" reviewPoint="隔離演練核定" />}
       {drill.status === "returned" && last.returned && <StatePanel kind="returned" issue={returnReasons[last.returned.reason]}
         owner="申請維運人員" method="補件或改選其他復原點" release="重新送核" reviewPoint="隔離演練核定" />}
       {drill.status === "failed" && <StatePanel kind="returned" issue="還原核對或獨立驗證未通過" owner="維運人員"
@@ -194,7 +197,7 @@ function Detail({ drill, busy, point, reason, setReason, send }: {
         <label>退回原因
           <select required value={reason} onChange={event => setReason(event.target.value as keyof typeof returnReasons | "")}>
             <option value="">選擇原因</option>
-            {Object.entries(returnReasons).map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+            {Object.entries(returnReasons).filter(([code]) => code !== "plan_changed" || drill.plan_change).map(([code, label]) => <option key={code} value={code}>{label}</option>)}
           </select>
         </label>
         <button type="submit" disabled={!reason}>{labels.return}</button>
@@ -210,7 +213,7 @@ function AttemptDetail({ row, latest }: { row: Attempt; latest: boolean }) {
   const { report } = row;
   const content = <>
     <p>{row.point.label} · 復原點 {time(row.point.taken_at)}</p>
-    <p>申請 {time(row.requested_at)}{row.returned && " · 退回 " + returnReasons[row.returned.reason]}</p>
+    <p>申請 {time(row.requested_at)}{row.approval && ` · 核定 ${time(row.approval.at)} ${row.approval.actor_id}`}{row.returned && " · 退回 " + returnReasons[row.returned.reason]}</p>
     {!report ? <p>尚無還原結果。</p> : <>
       <dl>
         <div><dt>實測恢復時間</dt><dd>{report.recovery_ms} 毫秒</dd></div>

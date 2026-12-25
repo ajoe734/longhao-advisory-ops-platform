@@ -1082,7 +1082,7 @@ add('RecoveryTimelineEntry',{'id':U,'action':RECOVERY_STEP,'actor_id':U,'actor_r
 add('RecoveryPlan',{'plan':RECOVERY_PLAN,'proposed_by':U,'proposed_role':RECOVERY_ROLE,'proposed_at':T,'evidence':nullable(ref('RecoveryLookup')),
     'approval':nullable(obj({'actor_id':U,'actor_role':RECOVERY_ROLE,'at':T})),'current':B})
 add('RecoveryClosure',{'root_cause':RECOVERY_ROOT_CAUSE,'follow_up':RECOVERY_FOLLOW_UP,'actor_id':U,'actor_role':RECOVERY_ROLE,'at':T,
-    'effects':{'type':'integer','minimum':0},'domain_state':string(maxlen=80)})
+    'effects':{'type':'integer','minimum':0},'domain_state':string(maxlen=80),'current':B})
 add('RecoveryResolution',{'plans':arr(RECOVERY_PLAN,0,4),'plan':nullable(ref('RecoveryPlan')),'closure':nullable(ref('RecoveryClosure')),
     'allowed_actions':arr(enum('propose_plan','approve_plan','close'),0,3)})
 RECOVERY_SUMMARY = {'id':U,'kind':RECOVERY_KIND,'related_id':U,'state':RECOVERY_STATE,
@@ -1221,7 +1221,7 @@ op('M14','get','/operations/vendor-engagements/{engagement_id}/eligible','get_ve
     {'name':'digest','in':'query','required':True,'schema':SHA}],description='只適用查詢當下的精確版本，不是可重用的許可。')
 DRILL_STATUS = enum('review','returned','approved','verifying','failed','verified')
 DRILL_COMMAND = enum('request','approve','return','run','verify')
-DRILL_REASON = enum('scope_unclear','isolation_unconfirmed','point_unsuitable')
+DRILL_REASON = enum('scope_unclear','isolation_unconfirmed','point_unsuitable','plan_changed')
 add('RecoveryPoint',{'point_id':U,'label':string(maxlen=160),'datasets':arr(string(maxlen=80),1,50),'batch_sha256':SHA,'taken_at':T})
 add('RecoveryTargets',{'policy_version':string(maxlen=80),'recovery_time_seconds':POS,'recovery_point_seconds':POS})
 add('DrillCheck',{'code':string(maxlen=80),'passed':B,'expected':string(maxlen=2000),'actual':string(maxlen=2000)})
@@ -1232,14 +1232,15 @@ add('DrillAttempt',{'attempt':POS,'point':ref('RecoveryPoint'),'targets':nullabl
     'returned':nullable(obj({'actor_id':U,'at':T,'reason':DRILL_REASON})),'approval':nullable(obj({'actor_id':U,'at':T})),'run_by':nullable(U),
     'report':nullable(ref('DrillReport')),'verification':nullable(obj({'actor_id':U,'at':T,'accepted':B,'target_result':DRILL_TARGET_RESULT})),
     'target_result':DRILL_TARGET_RESULT})
-add('RecoveryDrill',{'drill_id':U,'version':POS,'status':DRILL_STATUS,'attempts':arr(ref('DrillAttempt'),1,1000),'allowed_actions':arr(DRILL_COMMAND,0,5)})
+add('RecoveryDrill',{'drill_id':U,'version':POS,'status':DRILL_STATUS,'attempts':arr(ref('DrillAttempt'),1,1000),
+    'plan_change':nullable(enum('point','targets')),'allowed_actions':arr(DRILL_COMMAND,0,5)})
 add('RecoveryDrillBoard',{'items':arr(ref('RecoveryDrill'),0,1000),'points':arr(ref('RecoveryPoint'),0,1000),'targets':nullable(ref('RecoveryTargets')),
     'allowed_actions':arr(DRILL_COMMAND,0,1)})
 add('RecoveryDrillAction',{'action':DRILL_COMMAND,'point_id':U,'attempt':POS,'digest':SHA,'reason':DRILL_REASON,'accepted':B},['action'])
 add('RecoveryDrillReceipt',{'drill_id':U,'version':POS,'action':DRILL_COMMAND,'status':DRILL_STATUS})
 gov_ops('recovery_drill','/operations/recovery-drills','drill_id','RecoveryDrillBoard','RecoveryDrill','RecoveryDrillAction','RecoveryDrillReceipt',
     'platform_admin,compliance_supervisor,finance_checker','platform_admin,compliance_supervisor,finance_checker,internal_auditor','隔離復原演練',
-    '申請、異人核定、隔離還原與獨立驗證。request 需 point_id，approve 需 attempt、digest，return 另需 reason，verify 需 accepted。不對外送出、付款或通知。目標未核定時不標達標。')
+    '申請、異人核定、隔離還原與獨立驗證。request 需 point_id，approve 需 attempt、digest，return 另需 reason，verify 需 accepted。核定後批次或復原目標變更時不可執行，可在原案退回或重新送核。不對外送出、付款或通知。目標未核定時不標達標。')
 # UX4-DECISION local Pantheon bridge, separate from existing candidate input.
 DECISION_KIND = enum('model','member')
 DECISION_STATE = enum('received','opened','needs_evidence','returned','handed_off','declined','source_expired','source_withdrawn')

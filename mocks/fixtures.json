@@ -6765,6 +6765,7 @@
           "target_result": "target_not_approved"
         }
       ],
+      "plan_change": null,
       "allowed_actions": []
     }
   },

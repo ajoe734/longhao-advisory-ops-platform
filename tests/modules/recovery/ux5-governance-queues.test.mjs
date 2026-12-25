@@ -24,8 +24,9 @@ from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_world import existing_world
-from test_ux5_remaining_gap_fix import refund
-from test_ux5_resolution import provider_says
+from modules.recovery.drill_ports import Targets
+from test_ux5_remaining_gap_fix import delivery, refund
+from test_ux5_resolution import provider_says, receipts
 
 client = original = None
 for line in sys.stdin:
@@ -35,6 +36,16 @@ for line in sys.stdin:
         if r.get("refund"):
             original = refund(client, existing_world(client.app.state.runtime), pytest.MonkeyPatch())
             provider_says(original, "confirmed")
+        if r.get("delivery"):
+            original = delivery(client, existing_world(client.app.state.runtime), pytest.MonkeyPatch())
+            receive = receipts(original)
+        result = {}
+    elif r.get("receipt"):
+        receive(r["receipt"])
+        result = {}
+    elif r.get("targets"):
+        # Test values only. OPS-01 has not approved a target.
+        client.app.state.runtime._recovery_services.drills.source._approved_targets = Targets("TEST-ONLY", 3600, 3600)
         result = {}
     elif r.get("confirm"):
         original.confirm()
@@ -215,6 +226,35 @@ test("a failed drill keeps its result, another point passes, and no target is cl
   await ui.see("本範圍已驗證可恢復 · v7");
 });
 
+test("an approved drill whose targets changed says why and is requested again in the same case", async t => {
+  await call({ reset: true });
+  const ui = await mount(t, "platform-admin");
+  await ui.click("備份與復原演練");
+  await ui.see("備份批次與復原點");
+  ui.document.querySelectorAll("[name=drill-point]")[1].click();
+  await ui.click("送核隔離復原演練");
+  await ui.see("待異人核定");
+  await ui.as("compliance-supervisor");
+  await ui.click("備份與復原演練");
+  await ui.click("待異人核定");
+  assert.doesNotMatch(ui.text(), /送核後批次或復原目標已變更/);
+  await ui.click("核定隔離演練");
+  await ui.see("已核定，待隔離執行 · v");
+  await call({ targets: true });
+
+  await ui.as("platform-admin");
+  await ui.click("備份與復原演練");
+  await ui.click("已核定，待隔離執行");
+  await ui.see("復原目標已變更，不能依原內容執行");
+  assert.equal(ui.button("執行核准演練"), undefined);
+  await ui.see("請先在左側選擇要重驗的復原點");
+  ui.document.querySelectorAll("[name=drill-point]")[1].click();
+  await ui.click("送核隔離復原演練");
+  await ui.see("待異人核定 · v3");
+  assert.match(ui.text(), /第 1 次（保留原結果）.*· 核定 /);
+  assert.doesNotMatch(ui.text(), /不能依原內容/);
+});
+
 test("a lost drill reply keeps its key, and the receipt check never runs the restore twice", async t => {
   await call({ reset: true });
   let lose = false;
@@ -293,4 +333,41 @@ test("a refund plan is proposed, approved and closed by two people around the or
   await ui.see("根因 回呼遺失，後續工作 要求供應商改善");
   assert.match(ui.text(), /原業務成立 1 次/);
   assert.equal(ui.posts.length, 4);
+});
+
+test("delivery progress keeps the closure, and a later failure reopens the case beside it", async t => {
+  await call({ reset: true, delivery: true });
+  const ui = await mount(t, "delivery-operator");
+  const pick = (label, value) => {
+    const select = [...ui.document.querySelectorAll(".recovery-detail label")].find(node => node.textContent.startsWith(label)).querySelector("select");
+    Object.getOwnPropertyDescriptor(ui.window.HTMLSelectElement.prototype, "value").set.call(select, value);
+    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+  };
+  const reopen = async receipt => {
+    await call({ receipt });
+    await ui.click("重新載入");
+    await ui.click("訊號投遞 ");
+  };
+  await ui.click("訊號投遞 ");
+  await ui.click("查詢原始結果");
+  await ui.see("恢復方案與結案");
+  await call({ receipt: "accepted" });
+  await ui.as("delivery-supervisor");
+  await ui.click("訊號投遞 ");
+  await until(() => ui.button("驗證結果並結案"), "closure");
+  pick("根因", "callback_lost");
+  pick("後續工作", "provider_improvement");
+  await until(() => !ui.button("驗證結果並結案").disabled, "a complete closure");
+  await ui.click("驗證結果並結案");
+  await ui.see("原業務成立 1 次，結案時狀態 accepted。");
+
+  await reopen("sent");
+  await ui.see("結案時狀態 accepted，目前狀態 sent");
+  assert.doesNotMatch(ui.text(), /本案已重開/);
+  assert.equal(ui.button("驗證結果並結案"), undefined);
+
+  await reopen("failed");
+  await ui.see("本案已重開");
+  assert.match(ui.text(), /已由交付主管 .* 結案。根因 回呼遺失，後續工作 要求供應商改善/);
+  assert.doesNotMatch(ui.text(), /恢復完成/);
 });

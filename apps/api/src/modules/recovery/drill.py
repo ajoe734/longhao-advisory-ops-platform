@@ -18,7 +18,7 @@ from .drill_ports import Check, DrillAccess, DrillSource, RecoveryPoint, Report,
 AGGREGATE = "recovery_drill"
 COMMAND = "m14.recovery_drill"
 EVENT = "operations.recovery_drill_changed"
-RETURN_REASONS = ("scope_unclear", "isolation_unconfirmed", "point_unsuitable")
+RETURN_REASONS = ("scope_unclear", "isolation_unconfirmed", "point_unsuitable", "plan_changed")
 _FIELDS = {
     "request": {"action", "point_id"}, "approve": {"action", "attempt", "digest"},
     "return": {"action", "attempt", "digest", "reason"}, "run": {"action"}, "verify": {"action", "accepted"},
@@ -28,6 +28,8 @@ _FROM = {
     "request": ("new", "returned", "failed"), "approve": ("review",), "return": ("review",),
     "run": ("approved",), "verify": ("verifying",),
 }
+# An approved drill cannot run once its batch or targets change. It goes back or is requested again.
+_REVISE = ("request", "return")
 
 
 def _hash(value: object) -> bool:
@@ -160,6 +162,27 @@ class RecoveryDrills:
             raise PlatformError(412, "DRILL_PLAN_CHANGED")
         return point
 
+    def _change(self, tenant: UUID, state: dict | None) -> str | None:
+        """The part of a plan still to run that no longer matches the inventory."""
+        if state is None or state["status"] not in ("review", "approved"):
+            return None
+        attempt = state["attempts"][-1]
+        readers = {"point": lambda: _point(self._find(tenant, attempt["point"]["point_id"])),
+                   "targets": lambda: self._targets(tenant)}
+        for part, read in readers.items():
+            try:
+                if read() != attempt[part]:
+                    return part
+            except PlatformError as exc:
+                if exc.status not in (404, 409):
+                    raise
+                return part  # Withdrawn or no longer valid.
+        return None
+
+    @staticmethod
+    def _accepts(action: str, status: str, change: str | None) -> bool:
+        return status in _FROM[action] or (status == "approved" and change is not None and action in _REVISE)
+
     @staticmethod
     def _separate(attempt: dict, actor_id: str, action: str) -> None:
         if action in ("approve", "return") and actor_id == attempt["requested_by"]:
@@ -195,7 +218,8 @@ class RecoveryDrills:
             if action != "request":
                 raise PlatformError(404, "DRILL_NOT_FOUND")
             state = {"status": "new", "attempts": [], "history": []}
-        if state["status"] not in _FROM[action]:
+        change = self._change(tenant, state)
+        if not self._accepts(action, state["status"], change):
             raise PlatformError(409, "DRILL_ACTION_UNAVAILABLE")
 
         if action == "request":
@@ -214,6 +238,8 @@ class RecoveryDrills:
                     fields["attempt"], fields["digest"]) != (attempt["attempt"], attempt["digest"]):
                 raise PlatformError(409, "DRILL_TARGET_MISMATCH")
             if action == "return":
+                if fields["reason"] == "plan_changed" and change is None:
+                    raise PlatformError(409, "DRILL_PLAN_UNCHANGED")
                 attempt["returned"] = {"actor_id": actor_id, "at": now, "reason": fields["reason"]}
                 state["status"] = "returned"
             elif action == "approve":
@@ -235,11 +261,11 @@ class RecoveryDrills:
                                  "correlation_id": str(command.correlation_id)})
         return HandlerResult(state, (PendingEvent(EVENT, summary),), summary, changed_fields=(action, "status"))
 
-    def _allowed_actions(self, actor: Principal, uid: UUID, state: dict | None) -> list[str]:
+    def _allowed_actions(self, actor: Principal, uid: UUID, state: dict | None, change: str | None = None) -> list[str]:
         status = state["status"] if state else "new"
         allowed = []
-        for action, statuses in _FROM.items():
-            if status not in statuses:
+        for action in _FROM:
+            if not self._accepts(action, status, change):
                 continue
             try:
                 self._authorize(actor, uid, action)
@@ -255,9 +281,10 @@ class RecoveryDrills:
         return allowed
 
     def _view(self, actor: Principal, uid: UUID, version: int, state: dict) -> dict:
+        change = self._change(actor.tenant_id, state)
         attempts = [{**row, "target_result": _target_result(row)} for row in state["attempts"]]
         return {"drill_id": str(uid), "version": version, "status": state["status"], "attempts": attempts,
-                "allowed_actions": self._allowed_actions(actor, uid, state)}
+                "plan_change": change, "allowed_actions": self._allowed_actions(actor, uid, state, change)}
 
     def view(self, actor: Principal, uid: UUID) -> dict:
         self._authorize(actor, uid, "view")

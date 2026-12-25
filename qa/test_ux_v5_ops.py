@@ -456,6 +456,63 @@ def test_an_approved_target_is_compared_with_the_measured_time(desk, monkeypatch
     assert rehearse(case, point)["attempts"][0]["target_result"] == result
 
 
+@pytest.mark.parametrize("change", ["targets", "point"])
+@pytest.mark.parametrize("step", ["return", "request"])
+def test_an_approved_drill_whose_plan_changed_continues_in_the_same_case(desk, change, step):
+    case = Item(desk, "recovery-drills", uuid4(), "recovery_drill", HANDLER)
+    source = desk.runtime._recovery_services.drills.source
+    other, point = desk.get("recovery-drills", HANDLER).json()["points"]
+    case.act(HANDLER, "request", point_id=point["point_id"])
+    target = {"attempt": 1, "digest": case.view()["attempts"][0]["digest"]}
+    approved = case.act(SUPERVISOR, "approve", **target)
+    assert approved["allowed_actions"] == ["run"]
+    # An unchanged approval still leaves only the approved drill to run.
+    case.refuse(HANDLER, "request", 409, "DRILL_ACTION_UNAVAILABLE", point_id=point["point_id"])
+    case.refuse(SUPERVISOR, "return", 409, "DRILL_ACTION_UNAVAILABLE", reason="scope_unclear", **target)
+
+    if change == "targets":
+        source._approved_targets = Targets("TEST-ONLY", 3600, 3600)  # OPS-01 has not approved a target.
+    else:
+        del source._batches[UUID(point["point_id"])]
+        point = other
+    stale = case.view()
+    assert (stale["status"], stale["allowed_actions"]) == ("approved", ["request"])
+    assert case.view(SUPERVISOR)["allowed_actions"] == ["return"]
+    assert (approved["plan_change"], stale["plan_change"]) == (None, change)
+    assert case.view(VERIFIER)["allowed_actions"] == []
+    case.refuse(HANDLER, "run", *((412, "DRILL_PLAN_CHANGED") if change == "targets" else (404, "DRILL_POINT_NOT_FOUND")))
+    case.refuse(HANDLER, "return", 403, "DRILL_ACCESS_DENIED", reason="plan_changed", **target)
+
+    if step == "return":
+        returned = case.act(SUPERVISOR, "return", reason="plan_changed", **target)
+        assert (returned["status"], returned["plan_change"]) == ("returned", None)
+    view = case.act(HANDLER, "request", point_id=point["point_id"])
+    first, second = view["attempts"]
+    assert (view["status"], view["plan_change"]) == ("review", None)
+    # The first approval stays on record and does not approve the new request.
+    assert first["approval"] == approved["attempts"][0]["approval"] and first["report"] is None
+    assert (first["returned"] or {}).get("reason") == ("plan_changed" if step == "return" else None)
+    assert second["approval"] is None and second["digest"] != first["digest"]
+    case.refuse(HANDLER, "run", 409, "DRILL_ACTION_UNAVAILABLE")
+    if change == "targets":
+        case.refuse(SUPERVISOR, "return", 409, "DRILL_PLAN_UNCHANGED", reason="plan_changed", attempt=2, digest=second["digest"])
+        case.act(SUPERVISOR, "approve", attempt=2, digest=second["digest"])
+        assert case.act(HANDLER, "run")["attempts"][-1]["target_result"] == "met"
+        assert case.act(VERIFIER, "verify", accepted=True)["status"] == "verified"
+
+
+def test_a_plan_that_changes_before_approval_says_why_it_cannot_be_approved(desk):
+    case = Item(desk, "recovery-drills", uuid4(), "recovery_drill", HANDLER)
+    point = desk.get("recovery-drills", HANDLER).json()["points"][1]
+    case.act(HANDLER, "request", point_id=point["point_id"])
+    target = {"attempt": 1, "digest": case.view()["attempts"][0]["digest"]}
+    desk.runtime._recovery_services.drills.source._approved_targets = Targets("TEST-ONLY", 60, 60)
+    assert case.view(SUPERVISOR)["plan_change"] == "targets"
+    assert case.view(SUPERVISOR)["allowed_actions"] == ["return"]
+    case.refuse(SUPERVISOR, "approve", 412, "DRILL_PLAN_CHANGED", **target)
+    assert case.act(SUPERVISOR, "return", reason="plan_changed", **target)["allowed_actions"] == ["request"]
+
+
 def test_a_non_synthetic_runtime_keeps_every_workbench_closed():
     from modules.recovery.http import create_router
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=False))

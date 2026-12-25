@@ -26,7 +26,7 @@ export type CaseResolution = {
     plan: Plan; proposed_by: string; proposed_role: string; proposed_at: string; evidence: Lookup | null; current: boolean;
     approval: { actor_id: string; actor_role: string; at: string } | null;
   } | null;
-  closure: { root_cause: RootCause; follow_up: FollowUp; actor_id: string; actor_role: string; at: string; effects: number; domain_state: string } | null;
+  closure: { root_cause: RootCause; follow_up: FollowUp; actor_id: string; actor_role: string; at: string; effects: number; domain_state: string; current: boolean } | null;
 };
 
 export type CaseDetail = Summary & { timeline: Array<{
