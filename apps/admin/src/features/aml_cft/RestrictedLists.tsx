@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ActionError, describe } from "../../screens/common";
 import { useDraft } from "../../shell/drafts";
 import { StatePanel } from "../../shell/states";
@@ -67,8 +67,9 @@ export function RestrictedLists({ api, identity, session }: { api: FetchM04Api; 
 type ListProps = { api: FetchM04Api; memory: ListMemory; open: (id: string, filing: boolean) => void; toHeading: () => void };
 
 // Returning from a case puts the operator back on the row they opened.
+// It runs with the commit: a late effect would forget the row that was opened in the meantime.
 function useReturnFocus(memory: ListMemory, ready: boolean) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!ready || !memory.opened) return;
     const { id } = memory.opened;
     memory.opened = undefined;
