@@ -77,7 +77,9 @@ UC-01-C 的案例改用可讀、雜湊相符但答案互相矛盾的原件。
 
 ## 驗證
 
-測試版本 `1a448f0af4bddbeb32f112d428f0711e09ee6423`，已含 `origin/dev@f4c04e1e`。其後只修改本文與一個測試檔的檔尾空行。候選完整 SHA 以 PR head 與 handoff 為準。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。
+產品碼與本卡測試的版本是 `f3756deb004c5979e70810485852f07788eed4b0`。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。Hosted 結果取自 [run 51682130447](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51682130447)。
+
+**這一版還不能交審：[UX4 回歸案例](../../../qa/test_ux_v4_profile.py) 有 1 案失敗。** 該案對雜湊不符的收件直接索件並預期 202，與 F3 的規則衝突。檔案不在本卡寫入範圍，已請 Supervisor 核定。擬改為先斷言 409，經調查確認源檔損壞後再斷言 202，其餘斷言保留。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
@@ -86,21 +88,19 @@ python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py
 node --test apps/admin/tests/profile-review.test.mjs
 ```
 
-| 範圍 | 通過 | 失敗 | 略過 | 預期失敗 |
-| --- | ---: | ---: | ---: | ---: |
-| M01 模組全套，含 PostgreSQL 14 案 | 250 | 0 | 0 | 0 |
-| `qa` 全套，含本卡新增 4 案 | 307 | 0 | 0 | 0 |
-| Node：M01 與 `apps/admin/tests` 的 DOM 案例，含本卡新增 10 案 | 233 | 0 | 1 | 0 |
-| `tests/e2e/ux5_uat`，含 S00.2 離線比對 | 1181 | 1 | 0 | 0 |
-| `tests/e2e/ux4_uat` | 42 | 0 | 0 | 0 |
-| `tests/diagnostics` | 122 | 0 | 0 | 0 |
-| matching、kyc、contracts、service_cases、recovery、crm、aml、subscription、member_portfolio、delivery、shell | 2215 | 0 | 30 | 51 |
-| compliance | 114 | 1 | 7 | 0 |
+| 範圍 | 執行位置 | 通過 | 失敗 | 略過 |
+| --- | --- | ---: | ---: | ---: |
+| M01 模組全套，含 PostgreSQL | 本機 | 261 | 0 | 0 |
+| `qa` 全套 | hosted | 306 | 1 | 0 |
+| `qa/test_ux_v4_profile.py`，套用擬改內容的匯出副本 | 本機 | 13 | 0 | 0 |
+| Node：M01 與 `apps/admin/tests` 的 DOM 案例 | 本機 | 238 | 0 | 1 |
+| `tests/e2e/ux5_uat` | hosted | 1182 | 0 | 0 |
+| `tests/e2e/ux4_uat` | hosted、本機 | 42 | 0 | 0 |
+| service_cases | 本機 | 325 | 0 | 0 |
 
-- **`ux5_uat` 的 1 個失敗**：該案另開的程序使用系統 `python3`，本機沒有安裝 pytest。由同版 CI 執行。
-- **compliance 的 1 個失敗**：`test_two_processes_on_one_case_have_a_single_winner` 等不到兩個互鎖的 PostgreSQL 連線。未含本卡變更的 `origin/dev@6ab5e3f1` 在本機同樣失敗。
-- 略過的是須在 hosted 環境執行的 PostgreSQL 或 Chrome 案例；預期失敗屬其他任務的既有缺口。
-- `npm run build`、契約、文件、SQL 與公開倉庫檢查都通過。
+- **尚無同版結果**：其餘模組套件與 `tests/diagnostics`。Hosted 在 `qa` 失敗後略過模組套件，須待新版 CI 執行。前一候選的結果不代表本版。
+- `ux5_uat` 在本機有 1 案失敗，因該案另開的程序使用系統 `python3`，沒有安裝 pytest；同版 hosted 全數通過。
+- `npm run build`、契約、產生器一致性、文件、SQL 與公開倉庫檢查都通過。
 
 ## 採用的假設
 
