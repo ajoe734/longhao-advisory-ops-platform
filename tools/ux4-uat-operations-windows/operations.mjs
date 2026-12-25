@@ -570,8 +570,12 @@ export async function runBrowserOperations(args) {
     const searchAndOpenCustomer = async (ctx, customerId) => {
       await ctx.page.getByLabel("客戶編號").fill(customerId);
       ctx.interact("fill", "客戶編號", customerId);
-      await ctx.page.getByRole("button", { name: "搜尋", exact: true }).click();
+      await Promise.all([
+        ctx.page.waitForResponse(matchAuth("/api/v1/customers", "GET")),
+        ctx.page.getByRole("button", { name: "搜尋", exact: true }).click(),
+      ]);
       ctx.interact("click", "搜尋");
+      await ctx.page.locator("table caption").filter({ hasText: "授權範圍內的客戶" }).waitFor();
       const row = ctx.page.locator("tbody tr").filter({ hasText: customerId });
       await row.first().waitFor();
       const rowCount = await row.count();
@@ -642,8 +646,12 @@ export async function runBrowserOperations(args) {
       await ctx.before();
       await ctx.page.getByLabel("客戶編號").fill(reg0.customer);
       ctx.interact("fill", "客戶編號", reg0.customer);
-      await ctx.page.getByRole("button", { name: "搜尋", exact: true }).click();
+      await Promise.all([
+        ctx.page.waitForResponse(matchAuth("/api/v1/customers", "GET")),
+        ctx.page.getByRole("button", { name: "搜尋", exact: true }).click(),
+      ]);
       ctx.interact("click", "搜尋");
+      await ctx.page.locator("table caption").filter({ hasText: "授權範圍內的客戶" }).waitFor();
       const row = ctx.page.locator("tbody tr").filter({ hasText: reg0.customer });
       await row.first().waitFor();
       const rowCount = await row.count();
