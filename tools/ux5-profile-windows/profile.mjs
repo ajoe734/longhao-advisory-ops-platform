@@ -578,7 +578,12 @@ async function setCorrectionAdapterMode(controlDir, failureMode) {
 
 async function switchIdentity(page, origin, actorKey, hashPath) {
   const cleanHash = hashPath.startsWith("#") ? hashPath : `#${hashPath}`;
-  await page.goto(`${origin}/admin/?as=${encodeURIComponent(actorKey)}${cleanHash}`);
+  const target = `${origin}/admin/?as=${encodeURIComponent(actorKey)}${cleanHash}`;
+  if (page.url() === target) {
+    await page.reload();
+  } else {
+    await page.goto(target);
+  }
   await page.waitForFunction(
     key => document.querySelector(".identity select")?.value === key,
     actorKey,
@@ -597,6 +602,7 @@ async function scrollAndCheck(page, locator, label, screenshotName, viewportChec
     box.y >= -1 &&
     box.x + box.width <= VIEWPORT.width + 1 &&
     box.y + box.height <= VIEWPORT.height + 1;
+  assert.ok(inViewport, `element outside 1440x900 viewport (${label}): ${JSON.stringify(box)}`);
   viewportChecks.push({
     label,
     screenshot: screenshotName,
@@ -609,7 +615,6 @@ async function scrollAndCheck(page, locator, label, screenshotName, viewportChec
       height: Math.round(box.height * 100) / 100,
     },
   });
-  assert.ok(inViewport, `element outside 1440x900 viewport (${label}): ${JSON.stringify(box)}`);
 }
 
 async function takeShot(page, outputDir, filename, images) {
@@ -746,6 +751,7 @@ async function runItem(ctx, id, roles, fn) {
     item.status = "failed";
     item.first_failure_assertion = String(error?.message || error).slice(0, 500);
     item.defect_classification = error?.defectClass ?? "product";
+    console.error(`[${id}] FAILED: ${item.first_failure_assertion}`);
     const failFile = `${id}-failure.png`;
     try {
       item.screenshots.failure = await takeShot(ctx.page, ctx.output, failFile, ctx.images);
@@ -1037,8 +1043,8 @@ async function s01_1_reviewable(ctx, item, confirmDialogs) {
   recordApi(item, "POST /reviews body conclusion=accepted", '{"conclusion":"accepted"}', JSON.stringify(sentBody), sentBody.conclusion === "accepted" && Object.keys(sentBody).length === 1);
   recordDialog(item, "confirmImpact 說明版本與不代表簽約付款開通", "版本：1 + 不代表已簽約、付款或開通", confirmDialogs.at(-1) ?? "", (confirmDialogs.at(-1) ?? "").includes("版本：1") && (confirmDialogs.at(-1) ?? "").includes("不代表已簽約、付款或開通"));
 
-  await reviewSection.getByText("已完成核對", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
-  await ctx.page.getByText("網站資料第 1 版・已完成核對", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
+  await reviewSection.getByText("已完成核對・固定核對第 1 版", { exact: false }).first().waitFor({ state: "visible", timeout: 15000 });
+  await ctx.page.getByText("網站資料第 1 版・已完成核對", { exact: false }).first().waitFor({ state: "visible", timeout: 15000 });
   const afterMain = await ctx.page.locator("main").innerText();
   recordDom(item, "核對後顯示已完成核對・固定核對第 1 版", "已完成核對・固定核對第 1 版", afterMain.includes("已完成核對・固定核對第 1 版") ? "matched" : "missing", afterMain.includes("已完成核對・固定核對第 1 版"));
   recordDom(item, "客戶 360 標頭更新為網站資料第 1 版・已完成核對", "網站資料第 1 版・已完成核對", afterMain.includes("網站資料第 1 版・已完成核對") ? "matched" : "missing", afterMain.includes("網站資料第 1 版・已完成核對"));
@@ -1359,8 +1365,8 @@ async function s01_2_pending_submit(ctx, item, confirmDialogs) {
   recordApi(item, "POST /correction-requests body 分離對客理由與內部註記", "requested_fields=[horizon], reason_code, note", JSON.stringify(sentBody), Array.isArray(sentBody.requested_fields) && sentBody.requested_fields[0] === "horizon" && sentBody.reason_code === publicReason && sentBody.note === internalNote);
   recordDialog(item, "對客確認視窗不含內部註記", "absent:內部：", (confirmDialogs.at(-1) ?? "").includes("內部：") ? "leaked" : "absent", !(confirmDialogs.at(-1) ?? "").includes("內部："));
 
-  const openSection = ctx.page.locator("section").filter({ has: ctx.page.locator("h3", { hasText: `已有未結要求・${reqId}` }) }).first();
-  await openSection.getByText("網站通知已送出", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
+  const openSection = ctx.page.locator('section[aria-labelledby="legendflow-receipt-title"] > section').filter({ hasText: `已有未結要求・${reqId}` }).first();
+  await openSection.getByText("網站通知已送出", { exact: false }).first().waitFor({ state: "visible", timeout: 15000 });
   const openText = await openSection.innerText();
   recordDom(item, "送出後顯示已有未結要求與網站通知已送出", `已有未結要求・${reqId} / 網站通知已送出`, openText.slice(0, 180), openText.includes(`已有未結要求・${reqId}`) && openText.includes("網站通知已送出"));
 
