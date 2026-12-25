@@ -755,6 +755,23 @@
   },
   {
     "module": "M04",
+    "method": "get",
+    "path": "/aml/screenings",
+    "operation_id": "list_aml_screenings",
+    "request": null,
+    "response": "AmlScreeningList",
+    "summary": "查詢未完成的檢核，或指定申請的完整檢核歷程",
+    "roles": [
+      "aml_officer",
+      "aml_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M04",
     "method": "post",
     "path": "/webhooks/aml-screenings",
     "operation_id": "receive_aml_screening",
@@ -866,9 +883,60 @@
     "operation_id": "add_aml_case_action",
     "request": "AmlActionRequest",
     "response": "AmlCase",
-    "summary": "要求 EDD、補件或向主管升級",
+    "summary": "要求 EDD、補件、向主管升級、建立關聯複核或受限結案",
     "roles": [
       "aml_officer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M04",
+    "method": "get",
+    "path": "/aml/filings",
+    "operation_id": "list_aml_filings",
+    "request": null,
+    "response": "AmlFilingWorkList",
+    "summary": "受限申報跨案工作清單",
+    "roles": [
+      "aml_officer",
+      "aml_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M04",
+    "method": "get",
+    "path": "/aml/cases/{aml_case_id}/filing",
+    "operation_id": "get_aml_filing",
+    "request": null,
+    "response": "AmlFilingHistory",
+    "summary": "讀取受限申報版本、核決與原回執",
+    "roles": [
+      "aml_officer",
+      "aml_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M04",
+    "method": "post",
+    "path": "/aml/cases/{aml_case_id}/filing",
+    "operation_id": "command_aml_filing",
+    "request": "AmlFilingCommand",
+    "response": "AmlFilingResult",
+    "summary": "受限申報建稿、核決、提交與補正，或決定不申報",
+    "roles": [
+      "aml_officer",
+      "aml_supervisor"
     ],
     "auth": "staff",
     "status": 200,
