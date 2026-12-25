@@ -6,7 +6,7 @@
 
 ## 第二輪退修對照（N1–N4）
 
-獨審 `7b637e399b290dc8271e38c4df8c9822657914e6` 確認 F1–F4 已消除，另退回 4 項並請一併判斷 1 項。修正在 `63849d703a0f402e223e125695ac1db8ac75613a`。新案例先放進 `7b637e39` 的獨立匯出目錄執行，確認因缺陷失敗，再於修正版執行。
+獨審 `7b637e399b290dc8271e38c4df8c9822657914e6` 確認 F1–F4 已消除，另退回 4 項並請一併判斷 1 項。修正在 `63849d703a0f402e223e125695ac1db8ac75613a`；其中 N2 原可寫明依據後重新核對同版，`e079ba40` 依 Supervisor 裁定改為只能由新版解除。新案例先放進 `7b637e39` 的獨立匯出目錄執行，確認因缺陷失敗，再於修正版執行。
 
 | 項目 | 修正位置與做法 | `7b637e39` 的結果 | 修正版的證據 |
 | --- | --- | --- | --- |
@@ -25,7 +25,11 @@ python -m pytest -q -p no:cacheprovider $M01 -k "every_reason or needs_evidence_
 python -m pytest -q -p no:cacheprovider $M01 -k "damage_finding"                                                                 # 附帶
 ```
 
-以上 16 案在 `7b637e39` 全部失敗，在修正版全部通過，都沒有略過。畫面 16 案在 `7b637e39` 失敗 3 案（12、13、14），在修正版全部通過；其中畫面 13 是新案。
+以上 15 案在 `7b637e39` 全部失敗，在修正版全部通過，都沒有略過。N2 的同版恢復案例隨裁定移除，所以比前次的 16 案少一案。
+
+畫面共 17 案，在修正版全部通過。畫面 13 驗證 `7b637e39` 沒有的承接退回入口，不列入比較。其餘 16 案在 `7b637e39` 失敗 4 案：12、14、15 是上述缺陷，11 只是狀態文字改變。
+
+為了在舊版執行，匯出目錄的案例只拿掉 `company_returns` 計數欄位與畫面 13，其他不變。
 
 **原本把缺陷當成通過的案例已改寫**：`d_e01_an_approval_needs_identity_evidence` 末段、`a_n01_later_doubt_*` 末段。[test_ux5_recorded_gap_fix.py](test_ux5_recorded_gap_fix.py) 與 PG 的 `applications_touches_withdrawal_consent_and_alias` 原以覆核人自附依據完成合併，現在先由承辦補入依據。
 
@@ -42,6 +46,8 @@ Supervisor 裁定由本卡提供 M01 端入口，M02 的呼叫由 UX5-SUBSCRIPTI
 | 3 取消只停止追蹤，疑點保留到新版完成核對 | 與 N2 共用 `StoreState.open_doubts`，同版不能再以說明解除 | 同裁定 1；`c_e02_a_company_return_is_kept_when_the_customer_cannot_be_asked`、`c_e02_a_company_return_waits_for_the_first_registration` |
 | 4 其他原因不建立要求，對客不帶 AML 細節 | 只處理 `customer_data`。入口拒收任何說明文字，客戶只收到項目代碼與固定理由 | `c_e02_other_company_returns_ask_the_customer_for_nothing`（五種原因）、`c_e02_a_company_return_is_refused_without_a_trace` |
 | 5 與 N2 共用承接判斷 | 都由 `StoreState.registration_unchecked` 決定 | 同裁定 1，退回、取消、再申辦，走到公司承接 |
+
+併入時若原通知尚未確認送達，補充會排隊等待，不會先寄。畫面顯示「通知結果待查」，與承辦手動補充的規則相同。
 
 ### 給 UX5-SUBSCRIPTION 的介面
 
@@ -175,21 +181,21 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 
 ## 驗證
 
-下表是修正版 `63849d703a0f402e223e125695ac1db8ac75613a` 的本機結果。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。候選只在其後改了本文件，hosted 結果記在 [PR 558](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/558)。
+下表是 `419cc219f46bbe4fc47be259e41d5a01f2fa107b` 的本機結果，已合併 `origin/dev` 的 `5c92bb0d`。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。候選只在其後改了本文件，hosted 結果記在 [PR 558](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/558)。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
 python -m pytest -q -p no:cacheprovider tests/modules/customer_identity_application
-python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py qa/test_ux_v4_profile.py
+python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py qa/test_ux_v4_profile.py qa/test_ux_v5_decision.py
 node --test apps/admin/tests/profile-review.test.mjs
+node --test tests/modules/customer_identity_application/ux5-*.test.mjs
 ```
 
 | 範圍 | 通過 | 失敗 | 略過 |
 | --- | ---: | ---: | ---: |
-| M01 模組全套，含 PostgreSQL | 275 | 0 | 0 |
-| `qa/test_ux_v5_profile.py` | 5 | 0 | 0 |
-| `qa/test_ux_v4_profile.py` | 13 | 0 | 0 |
-| `profile-review.test.mjs` | 16 | 0 | 0 |
+| M01 模組全套，含 PostgreSQL | 287 | 0 | 0 |
+| `qa` 的 v5 profile、v4 profile 與本次合入的 v5 decision | 71 | 0 | 0 |
+| `profile-review.test.mjs` | 17 | 0 | 0 |
 | M01 的 Node 案例 | 81 | 0 | 0 |
 
 契約、契約產生器一致性、SQL 語法與 TypeScript 建置檢查都通過。`qa` 全套、其他模組與瀏覽器案例未在本機執行，由 hosted CI 核對。
