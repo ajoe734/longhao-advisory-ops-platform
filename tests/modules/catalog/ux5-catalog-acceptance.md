@@ -75,6 +75,29 @@
 
 G04、G14 只有一套規則：收件時缺漏即隔離，完整性代碼為 `missing_display_rights`、`missing_performance_fee_basis`、`missing_performance_trade_evidence_ref`。往前審查的三個動作會再核對一次，處理規則之前存入的資料。沒有可關閉的參數。
 
+## 本機執行結果
+
+環境為 Python 3.12.3 與合成資料，PG 案例用本機 `pgserver` 16.2。候選 SHA 以 handoff 的 `CANDIDATE_SHA` 為準。DOM 測試須先建置，且 `python3` 要能載入 `requirements-dev.txt` 的套件。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+python3 -m pytest -q -p no:cacheprovider qa/test_ux_v5_catalog.py qa/test_ux_v4_catalog.py tests/modules/catalog
+npm run build --prefix apps/admin
+node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
+```
+
+| 範圍 | 執行 SHA | 通過 | 失敗 | 略過 | 說明 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `qa/test_ux_v5_catalog.py` | `2620a21f` | 9 | 0 | 0 | 注入 resolver，另含組裝應用 403 負例 |
+| `tests/modules/catalog` | `69dfa236` | 359 | 1 | 0 | 失敗為 PG 雜湊約束測試的手寫 INSERT 未帶 `display_rights`，先撞到另一條約束 |
+| 同上，修正後重跑 PG 復原與子流程兩檔，連同 `tests/e2e/ux4_uat` | `2620a21f` | 96 | 0 | 0 | 另有 77 個 subtest 通過；上列失敗已消除 |
+| `qa/test_ux_v5_foundation.py`、`qa/test_ux_v4_compliance.py`、M05 `test_ux5_host_registration.py`、`test_ux5_postgres_composition.py` | `69dfa236` | 85 | 0 | 0 | 共用 fixture 的使用者 |
+| `foundation.test.mjs` | `bce3e920` | 108 | 0 | 1 | 略過項需 hosted Chrome |
+| `catalog-subflows.test.mjs` 原 13 項與模組 `ux5-*.test.mjs` 111 項 | `2620a21f` | 124 | 0 | 0 | 正式 App 接真實服務與路由 |
+| `catalog-subflows.test.mjs` 新增 2 項 | `bce3e920` | 2 | 0 | 0 | 資料暫不可得、可核定 |
+| `tests/e2e/ux5_uat/test_catalog.py` | `69dfa236` 加畫面修改 | 38 | 37 | 0 | 未解，原因見下節 `receipt.py` |
+| 文件、契約、SQL、公開庫檢查 | `2620a21f` | 4 | 0 | 0 | 四個 `scripts/` 檢查 |
+
 ## 需要其他卡配合
 
 | 對象 | 內容 |
