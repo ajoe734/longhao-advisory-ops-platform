@@ -10,6 +10,8 @@
 
 本卡只新增測試與本文，未改產品程式、契約或 CI。
 
+> 後續：G1 至 G11 已由母卡 UX5-DECISION 處理，結果與仍保留的限制見 [ux5-decision.md](ux5-decision.md)。以下保留 DEV-10 當時的紀錄，末段的重現程式使用示意欄位，不適用於現行契約。
+
 ## 版本與執行結果
 
 - 分支 `claude/ux5-decision-dev-10`，PR #492。上一個候選 `dcc83f75ca1037bc6d7803ad7f16412f9778f549` 的基底是 `origin/dev@7e06ced1`。

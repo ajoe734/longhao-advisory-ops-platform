@@ -564,7 +564,7 @@ for (const roles of [["research_supervisor"], ["research_supervisor", "sales"]])
     assert.equal(find(".decision-detail"), null);
     assert.equal(find('.decision-inbox a[href="#/research/candidates"]'), null);
     button("event-second").click();
-    await until(() => find(".decision-detail")?.textContent.includes("接手開案"));
+    await until(() => find(".decision-detail")?.textContent.includes("接手並檢視研究"));
     assert.ok(!find('.decision-inbox header a[href="#/research/candidates"]'));
     assert.match(find(".decision-inbox header").textContent, /候選佇列.*權限/);
     assert.deepEqual(requests.filter(url => url !== "/work-items"), ["/decision-cases?", "/decision-cases/second"]);

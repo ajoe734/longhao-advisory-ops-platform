@@ -142,7 +142,9 @@ def test_every_timeout_is_atomic_and_resolved_replay_keeps_conclusion(platform, 
     with monkeypatch.context() as patch:
         patch.setattr(SyntheticMemberPortfolioLookup, "lookup", lambda *args: pytest.fail("re-queried resolved row"))
         assert post_event(client, event).status_code == 409
-        assert sample_case(client, "member").json() == resolved.json()
+        # The commands on offer depend on who reads. Everything recorded is the same.
+        analyst_view = sample_case(client, "member").json()
+        assert {**analyst_view, "allowed_actions": []} == {**resolved.json(), "allowed_actions": []}
 
 
 @pytest.mark.parametrize("condition", ["expired", "withdrawn"])
