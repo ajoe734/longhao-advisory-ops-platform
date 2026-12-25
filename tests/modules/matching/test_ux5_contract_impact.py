@@ -27,7 +27,7 @@ NOW = datetime(2026, 12, 23, 1, 0, 0, 123456, tzinfo=timezone.utc)
 TENANT, OTHER, CUSTOMER, PACKAGE = (str(UUID(int=i)) for i in (601, 602, 603, 604))
 STAFF = ActorContext(TENANT, str(UUID(int=605)), frozenset({"suitability_reviewer"}), purpose="suitability_review")
 CONTRACT_A, CONTRACT_B, UPGRADE = UUID(int=701), UUID(int=702), UUID(int=703)
-LISTS = ("affected_contracts", "unaffected_contracts", "ended_contracts", "upgrade_requests")
+LISTS = ("affected_contracts", "unaffected_contracts", "other_contracts", "ended_contracts", "upgrade_requests")
 
 
 class Sources:
@@ -197,6 +197,25 @@ def test_denial_applies_to_every_contract_in_force(matching, state):
         assert row["portfolios"][0]["current"] == {"conclusion": "not_supported", "reason": "suitability_denied"}
 
 
+@pytest.mark.parametrize("services, denied, expected", [
+    (("RESEARCH_ACCESS",), {"leveraged_fx"}, ("undetermined", "service_not_denied", "own_terms_review")),
+    (("RESEARCH_ACCESS", " Leveraged_FX "), {"leveraged_fx"}, ("not_supported", "suitability_denied", "contract_adjustment_review")),
+    # Nothing ties the denial to a service, or nothing says what the contract covers. Neither may clear a contract.
+    (("RESEARCH_ACCESS",), None, ("not_supported", "suitability_denied", "contract_adjustment_review")),
+    ((), {"leveraged_fx"}, ("not_supported", "suitability_denied", "contract_adjustment_review")),
+])
+def test_a_denied_upgrade_service_leaves_the_original_contract_on_its_own_terms(matching, services, denied, expected):
+    matching.links.contracts = (replace(contract(CONTRACT_A, "model-a"), service_codes=services),)
+    matching.links.upgrades = (upgrade("model-b"),)
+    matching.sources.correct(state="not_suitable", denied_services=None if denied is None else frozenset(denied))
+    evaluate(matching.service)
+    data = impact(matching.service)
+    original = only_portfolio(data, "affected_contracts")
+    assert (original["current"]["conclusion"], original["current"]["reason"], original["follow_up"]) == expected
+    # The same denial still refuses the upgrade.
+    assert only_portfolio(data, "upgrade_requests")["follow_up"] == "upgrade_not_supported"
+
+
 def test_failed_upgrade_leaves_the_original_contract_on_its_own_conclusion(matching):
     matching.links.contracts = (contract(CONTRACT_A, "model-a"),)
     matching.links.upgrades = (upgrade("model-b"),)
@@ -247,6 +266,24 @@ def test_recovered_conclusion_never_revives_an_ended_contract(matching, ended):
     row, = recovered["unaffected_contracts"]["items"]
     assert (row["id"], row["status"]) == (str(CONTRACT_B), "suspended")
     assert row["portfolios"][0]["previous"]["conclusion"] == "not_supported"
+
+
+def test_contract_without_a_model_is_neither_affected_nor_cleared(matching):
+    research = replace(contract(CONTRACT_A), service_codes=("RESEARCH_ACCESS",))
+    matching.links.contracts = (research, contract(CONTRACT_B, "model-b"))
+    matching.sources.correct(state="not_suitable")
+    evaluate(matching.service)
+    data = impact(matching.service)
+    assert data["other_contracts"]["items"] == [{
+        "id": str(CONTRACT_A), "version": 3, "status": "effective", "service_codes": ["RESEARCH_ACCESS"],
+        "follow_up": "own_terms_review"}]
+    assert ids(data, "affected_contracts") == [str(CONTRACT_B)] and ids(data, "unaffected_contracts") == []
+    matching.links.contracts = (replace(research, status="terminated"),)
+    ended, = impact(matching.service)["ended_contracts"]["items"]
+    assert (ended["id"], ended["portfolio_refs"]) == (str(CONTRACT_A), [])
+    for bad in (("",), ["RESEARCH_ACCESS"], ("A", "A"), ()):
+        matching.links.contracts = (replace(research, service_codes=bad),)
+        assert_unknown(impact(matching.service), "unverified")
 
 
 def test_unconnected_source_is_unknown_but_the_comparison_remains(matching):
