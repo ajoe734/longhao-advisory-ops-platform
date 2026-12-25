@@ -1,0 +1,41 @@
+{
+  "event_id": "1d2bdb32-0260-51cd-876b-1864c259aeec",
+  "event_type": "portfolio.catalog_resumed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M05",
+  "aggregate_type": "portfolio_catalog",
+  "aggregate_id": "ac872906-2337-5263-b62d-9c7d7bc17c05",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "portfolio.catalog_resumed:synthetic-1",
+  "classification": "research_confidential",
+  "payload_sha256": "f138fd7d28decc7275d15ebdc297ad2b5d9c3c0a57c3dca77b53499976cc2887",
+  "payload": {
+    "portfolio_catalog_id": "ac872906-2337-5263-b62d-9c7d7bc17c05",
+    "portfolio_ref": "synthetic_portfolio_ref",
+    "snapshot_version": 1,
+    "listing_state": "approved",
+    "reason_code": "synthetic_reason_code",
+    "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+    "resume_review_id": "cb1f2259-aac5-52dd-88fd-c415189c35cd",
+    "pause_review_id": "f1687dc7-564d-5f95-8818-ccc867777ff1",
+    "research_review_id": "33b11745-081e-5722-ad2a-fcdaa34db93f",
+    "service_impact_sha256": null,
+    "resume_scope": {
+      "new_subscriptions": "resume",
+      "existing_services": "resume_verified",
+      "replay_stale_signals": false
+    },
+    "resumed_service_refs": [],
+    "non_resumable_services": [],
+    "deferred_application_refs": [],
+    "withheld_delivery_refs": [],
+    "replay_stale_signals": false,
+    "retained_existing_services": "keep_active"
+  }
+}

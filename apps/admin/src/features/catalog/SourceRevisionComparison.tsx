@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { revisionLabel } from "./modelStatus";
 import type { PortfolioCatalogRecord as Snapshot, SourceRef } from "./types";
 
 const riskLabels: Record<string, string> = { low: "低", moderate: "中", high: "高", very_high: "極高" };
@@ -56,9 +57,10 @@ function blocked(base?: Snapshot, current?: Snapshot) {
   if (currentIssue) return "比較快照的" + currentIssue + "請補齊後重新載入。";
   if (!base || !current) return;
   if (!sameSource(base, current)) return "來源不同，請選擇同一模型、法人、Pool 與 Agent 的快照。";
-  if (base.id === current.id || base.snapshot_version >= current.snapshot_version) {
-    return "請選擇兩筆不同快照，比較快照的版本須高於基準。";
-  }
+  // A corrected description keeps its source snapshot, so it is ordered by its own revision.
+  const newer = current.snapshot_version - base.snapshot_version ||
+    (current.description_revision ?? 1) - (base.description_revision ?? 1);
+  if (base.id === current.id || newer <= 0) return "請選擇兩筆不同快照，比較快照的版本須高於基準。";
 }
 
 function summary(base: Snapshot, current: Snapshot) {
@@ -70,6 +72,10 @@ function summary(base: Snapshot, current: Snapshot) {
       "performance_period_start", "performance_period_end", "performance_as_of",
       "performance_return_bps", "performance_verified")) {
     return "模型、風險時點或績效資料有更新，請逐項核對。";
+  }
+  if (changed("performance_fee_basis", "performance_trade_evidence_ref") ||
+      base.display_rights?.evidence_ref !== current.display_rights?.evidence_ref) {
+    return "績效依據或展示權利有更新，請逐項核對。";
   }
   if (changed("description_version", "client_description", "portfolio_name")) {
     return "僅說明變更，風險等級與揭露版本相同。";
@@ -106,6 +112,9 @@ const fields: Field[] = [
   ["績效時間", row => row.performance_as_of],
   ["來源報酬", row => row.performance_return_bps == null ? undefined : percent.format(row.performance_return_bps / 10_000)],
   ["績效驗證", row => row.performance_verified ? "已驗證" : "未驗證"],
+  ["費用口徑", row => row.performance_fee_basis],
+  ["交易證據", row => row.performance_trade_evidence_ref],
+  ["展示權利依據", row => row.display_rights?.evidence_ref],
   ...Object.entries(sourceLabels).map<Field>(([name, label]) =>
     [`${label}來源引用`, row => reference(row.source_refs?.[name])]),
 ];
@@ -151,7 +160,7 @@ export function SourceRevisionComparison({ records }: { records: Snapshot[] }) {
         onChange={event => setSelection({ ...selection, [side]: event.target.value, compared: false })}>
         <option value="">請選擇快照</option>
         {records.map(row => <option key={row.id} value={row.id}>
-          {version(row.snapshot_version) ?? "版本缺漏"} · {row.portfolio_ref} · {row.portfolio_name}
+          {version(row.snapshot_version) ? revisionLabel(row) : "版本缺漏"} · {row.portfolio_ref} · {row.portfolio_name}
         </option>)}
       </select>
     </label>;
