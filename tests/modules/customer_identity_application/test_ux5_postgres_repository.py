@@ -672,3 +672,101 @@ def test_added_evidence_the_survivor_and_the_reply_are_persistent(pg, operator, 
     service.withdraw_application(actor, application, {"reason_code": "fixture", "note": "已依您的要求取消"},
                                  expected_version=1, idempotency_key="reply-withdraw")
     assert pg.service().get_application(actor, application).data["withdrawal_note"] == "已依您的要求取消"
+
+
+def test_a_shared_contact_needs_evidence_from_someone_other_than_the_reviewer(pg, operator, supervisor):
+    old = create_customer(pg.service(), operator, PROOF_A, "create-old").data["id"]
+    new = create_customer(pg.service(), operator, PROOF_B, "create-new").data["id"]
+    [case] = pg.service().list_customer_merges(supervisor).data["items"]
+    approve = {"decision": "approve", "reason_code": "本人驗證相符", "note": "兩人核對"}
+
+    def deciding():
+        """Both customers are free of contracts and money, so only the identity evidence is in question."""
+        service = pg.service()
+        for customer in (old, new):
+            service.customer_sources.set(TENANT, customer, [
+                SourceSnapshot(name, "available", None, []) for name in ("contracts", "finance")])
+        return service
+
+    with pytest.raises(ValidationError) as error:
+        deciding().decide_customer_merge(supervisor, case["id"], {**approve, "evidence_asset_ids": [PROOF_A]},
+                                         expected_version=1, idempotency_key="approve-alone")
+    assert error.value.code == "identity_evidence_required"
+    assert pg.db.execute("SELECT count(*) FROM customer.customer_alias").fetchone() == (0,)
+    assert pg.db.execute("SELECT status, version FROM customer.merge_case").fetchall() == [("proposed", 1)]
+
+    added = pg.service().propose_customer_merge(operator, {
+        "source_customer_id": new, "target_customer_id": old, "evidence_asset_ids": [PROOF_A], "reason_code": "網站身分驗證完成",
+    }, idempotency_key="add-evidence").data
+    assert (added["id"], added["version"]) == (case["id"], 2)
+    view = pg.service().get_customer_merge(supervisor, case["id"]).data
+    assert view["identity_evidence_required"] is False and [row["reason_code"] for row in view["statements"]] == ["網站身分驗證完成"]
+    done = deciding().decide_customer_merge(supervisor, case["id"], approve, expected_version=2, idempotency_key="approve-second")
+    assert done.data["status"] == "applied"
+    assert [(row["role"], row["actor_id"], row["reason_code"], row["note"], row["evidence_asset_ids"])
+            for row in pg.service().get_customer_merge(operator, case["id"]).data["statements"]] == [
+        ("proposal", OPERATOR, "網站身分驗證完成", None, [PROOF_A]), ("review", SUPERVISOR, "本人驗證相符", "兩人核對", [])]
+    with pytest.raises(psycopg.errors.CheckViolation):
+        pg.db.execute("UPDATE customer.merge_case_statement SET reason_code='lost'")
+    with psycopg.connect(pg.dsn) as db:
+        db.execute("SET LOCAL ROLE longhao_m01")
+        db.execute("SELECT set_config('app.tenant_id', %s, true)", (OTHER,))
+        assert db.execute("SELECT * FROM customer.merge_case_statement").fetchall() == []
+
+
+def test_a_question_left_by_a_cancelled_application_is_persistent_until_it_is_answered(pg, operator):
+    customer = create_customer(pg.service(), operator, PROOF_A, "doubt-create").data["id"]
+
+    def apply(intent, key):
+        body = {**application_body(customer), "intent": intent}
+        return pg.service().create_application(customer_context(customer), body, idempotency_key=key).data["id"]
+
+    def accept(key, **body):
+        return pg.service().complete_registration_review(
+            operator, RID, {"conclusion": "accepted", **body}, expected_version=1, idempotency_key=key)
+
+    first = apply("new", "doubt-application-1")
+    _ingest(pg.service(), _body(1))
+    assert accept("doubt-accept-1").status == 201
+    asked = pg.service().request_legendflow_correction(
+        operator, RID, dict(requested_fields=["answers_version"], reason_code="fixture"), expected_version=1, idempotency_key="doubt-ask").data
+    pg.service().withdraw_application(customer_context(customer), first, {"reason_code": "fixture"},
+                                      expected_version=1, idempotency_key="doubt-withdraw")
+    second = apply("renewal", "doubt-application-2")
+    pg.db.execute("UPDATE customer.application SET kyc_status='approved' WHERE id=%s", (second,))
+    assert pg.service().get_application(operator, second).data["kyc_status"] == "refresh_required"
+    view = pg.service().get_registration_review(operator, RID).data
+    assert (view["review_state"], [row["correction_request_id"] for row in view["doubts"]]) == ("doubt_unresolved", [asked["id"]])
+    with pytest.raises(ValidationError) as error:
+        accept("doubt-accept-2")
+    assert error.value.code == "doubt_explanation_required"
+    assert accept("doubt-accept-3", reason_code="已確認").data["settled_correction_ids"] == [asked["id"]]
+    assert pg.service().get_application(operator, second).data["kyc_status"] == "approved"
+    assert pg.service().get_registration_review(operator, RID).data["review_state"] == "checked"
+    with pytest.raises(ConflictError) as error:
+        accept("doubt-accept-4", reason_code="已確認")
+    assert error.value.code == "review_already_recorded"
+    # The index still refuses a second acceptance that answers nothing.
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        pg.db.execute("""INSERT INTO customer.registration_review
+            SELECT tenant_id, gen_random_uuid(), registration_id, registration_version, reviewer_id, conclusion, item_codes,
+                   reason_code, ruleset_version, '[]', created_at FROM customer.registration_review LIMIT 1""")
+
+
+def test_a_late_conflict_is_stored_with_the_version_it_contradicts(pg, operator):
+    first, second = _body(1), _body(2)
+    repeated = dict(first, event_id=str(uuid4()))
+    for body in (first, repeated, second):
+        _ingest(pg.service(), body)
+    for late in (dict(first, answers_version="changed"), dict(repeated, answers_version="changed", event_version=3),
+                 dict(first, answers_version="other", event_id=str(uuid4()))):
+        with pytest.raises(ConflictError):
+            _ingest(pg.service(), late)
+    assert pg.db.execute("SELECT kept_version FROM customer.registration_conflict").fetchall() == [(1,)] * 3
+    assert pg.service().get_registration_review(operator, RID).data["blockers"] == []
+    assert pg.service().complete_registration_review(
+        operator, RID, {"conclusion": "accepted"}, expected_version=2, idempotency_key="late-accept").status == 201
+    with pytest.raises(ConflictError):
+        _ingest(pg.service(), dict(first, event_version=2))  # Version 2 with the content of version 1.
+    assert pg.db.execute("SELECT max(kept_version) FROM customer.registration_conflict").fetchone() == (2,)
+    assert pg.db.execute("SELECT event_version FROM customer.registration_event ORDER BY 1").fetchall() == [(1,), (1,), (2,)]

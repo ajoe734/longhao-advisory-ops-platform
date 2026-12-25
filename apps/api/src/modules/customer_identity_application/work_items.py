@@ -35,7 +35,9 @@ def _project(page: Mapping[str, Any]) -> Iterable[WorkItem]:
                 continue  # Concluded by a person. The queue still lists it as completed.
             reason, step = "資料已核對", "查身分覆核案件"
         elif row["review_state"] == "recheck_required":
-            reason, step = reason + "・新版須重新核對", "比較新舊版本後重新核對"
+            reason, step = reason + "・須重新核對", "與前次核對內容比較後重新核對"
+        elif row["review_state"] == "doubt_unresolved":
+            reason, step = reason + "・申辦已取消但疑點未釐清", "寫明依據重新核對，或提出更正要求"
         elif row["review_state"] == "not_accepted":
             reason, step = reason + "・本版不接受", "依不接受項目提出更正"
         if row.get("has_open_correction"):

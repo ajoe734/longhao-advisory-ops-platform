@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from .domain import (
     Application, ConflictError, Consent, Customer, DependencyUnavailableError,
     ExternalIdentity, ForbiddenError, Job, LegendFlowRegistration,
-    MergeCase, OutboxEvent, RegistrationAttachment, RegistrationCheck, RegistrationConflict,
+    MergeCase, MergeStatement, OutboxEvent, RegistrationAttachment, RegistrationCheck, RegistrationConflict,
     RegistrationConsentVersion, RegistrationCorrectionRequest, RegistrationReview,
     StaleVersionError, SyncInvestigation, canonical_hash, new_id, require_uuid, utc_now,
 )
@@ -99,7 +99,7 @@ class PostgresRepository:
             "customer.registration", "customer.registration_event", "customer.registration_version",
             "customer.correction_request", "customer.m01_job", "customer.command_response",
             "customer.registration_review", "customer.registration_check",
-            "customer.registration_conflict", "customer.sync_investigation",
+            "customer.registration_conflict", "customer.sync_investigation", "customer.merge_case_statement",
             "core.outbox", "core.inbox", "core.audit_event", "core.idempotency_record",
         ]
         row = db.execute("""
@@ -133,11 +133,12 @@ class PostgresRepository:
         """).fetchone()
         _require(privileges and privileges["ok"])
         db.execute("""SELECT r.event_version, c.original_registration_version, c.supplements_request_id,
-                             c.internal_note, p.withdrawal_note, j.correction_id,
+                             c.internal_note, p.withdrawal_note, j.correction_id, v.event_version, w.settled_correction_ids,
                              a.ordinal, e.ordinal, s.ciphertext
                       FROM customer.registration_version r, customer.correction_request c,
                            customer.application p, customer.m01_job j, customer.application_touch a,
-                           customer.merge_case_evidence e, customer.command_response s LIMIT 0""")
+                           customer.merge_case_evidence e, customer.command_response s,
+                           customer.registration_event v, customer.registration_review w LIMIT 0""")
 
     def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope | None) -> T:
         if scope is None:
@@ -261,7 +262,7 @@ class _UnitOfWork(StoreState):
             LEFT JOIN customer.registration_version v USING (tenant_id,id) GROUP BY r.tenant_id,r.id
         """, self._latest)
         self.registration_events = rows("SELECT * FROM customer.registration_event",
-                                        lambda r: (r["registration_id"], r["request_sha256"]), "event_id")
+                                        lambda r: (r["registration_id"], r["request_sha256"], r["event_version"]), "event_id")
         self.correction_requests = rows("SELECT * FROM customer.correction_request",
                                         lambda r: _model(RegistrationCorrectionRequest, r))
         self.registration_reviews = rows("SELECT * FROM customer.registration_review",
@@ -314,13 +315,16 @@ class _UnitOfWork(StoreState):
         return _model(Application, row, acquisition_touches=[r["source_ref"] for r in touches])
 
     def _merge(self, row):
-        assets = self.db.execute("""SELECT evidence_role, evidence_asset_id::text, added_by::text FROM customer.merge_case_evidence
+        assets = self.db.execute("""SELECT evidence_role, evidence_asset_id::text FROM customer.merge_case_evidence
                                     WHERE tenant_id=%s AND merge_case_id=%s ORDER BY ordinal,created_at,id""",
                                  (self.tenant, row["id"])).fetchall()
+        statements = self.db.execute("""SELECT role, actor_id::text, reason_code, note, evidence_asset_ids, created_at
+                                        FROM customer.merge_case_statement
+                                        WHERE tenant_id=%s AND merge_case_id=%s ORDER BY ordinal""", (self.tenant, row["id"]))
         return _model(MergeCase, row,
                       evidence_asset_ids=[r["evidence_asset_id"] for r in assets if r["evidence_role"] == "proposal"]
                       or [row["evidence_asset_id"]],
-                      contributor_ids=list(dict.fromkeys(r["added_by"] for r in assets if r["evidence_role"] == "proposal")),
+                      statements=[MergeStatement(**r) for r in statements],
                       reviewer_evidence_asset_ids=[r["evidence_asset_id"] for r in assets if r["evidence_role"] == "review"])
 
     @staticmethod
@@ -469,6 +473,9 @@ class _UnitOfWork(StoreState):
                 self._insert("customer.merge_case_evidence", dict(
                     merge_case_id=case.id, ordinal=position, evidence_role=role, evidence_asset_id=asset, added_by=actor,
                 ))
+            known = len(old.statements) if old else 0
+            for ordinal, statement in enumerate(case.statements[known:], known):
+                self._insert("customer.merge_case_statement", dict(merge_case_id=case.id, ordinal=ordinal, **asdict(statement)))
             if case.status == "executed":
                 self._insert("customer.customer_alias", dict(
                     alias_customer_id=case.source_customer_id, surviving_customer_id=case.target_customer_id,
@@ -479,9 +486,9 @@ class _UnitOfWork(StoreState):
         for _, row in self.registrations.additions():
             if (self.tenant, row.id) not in self.registration_latest_versions.original:
                 self._insert("customer.registration", dict(id=row.id, customer_id=row.customer_id))
-        for (_, event_id), (registration, digest) in self.registration_events.additions():
+        for (_, event_id), (registration, digest, version) in self.registration_events.additions():
             self._insert("customer.registration_event", dict(
-                event_id=event_id, registration_id=registration, request_sha256=digest,
+                event_id=event_id, registration_id=registration, request_sha256=digest, event_version=version,
             ))
         for _, row in self.registrations.additions():
             values = asdict(row)

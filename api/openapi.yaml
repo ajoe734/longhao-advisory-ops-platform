@@ -1126,13 +1126,14 @@ paths:
       - in: query
         name: review_state
         required: false
-        description: 人工核對進度。awaiting_correction 僅對 cms_operator 出現
+        description: 人工核對進度。awaiting_correction 與 doubt_unresolved 僅對 cms_operator 出現
         schema:
           type: string
           enum:
           - awaiting_review
           - recheck_required
           - awaiting_correction
+          - doubt_unresolved
           - not_accepted
           - checked
       - in: query
@@ -15892,6 +15893,12 @@ components:
           minItems: 0
           maxItems: 30
         identity_evidence_required: *id002
+        statements:
+          type: array
+          items:
+            $ref: '#/components/schemas/MergeStatement'
+          minItems: 0
+          maxItems: 22
         impact:
           anyOf:
           - $ref: '#/components/schemas/MergeImpact'
@@ -15908,6 +15915,38 @@ components:
       - status
       - proposer_id
       - reviewer_id
+    MergeStatement:
+      type: object
+      additionalProperties: false
+      properties:
+        role:
+          type: string
+          enum:
+          - proposal
+          - review
+        actor_id: *id001
+        reason_code:
+          type: string
+          maxLength: 80
+        note:
+          anyOf:
+          - type: string
+            maxLength: 4000
+          - type: 'null'
+        evidence_asset_ids:
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 30
+        recorded_at: *id013
+      required:
+      - role
+      - actor_id
+      - reason_code
+      - note
+      - evidence_asset_ids
+      - recorded_at
+      description: 每位人員提出或覆核時所寫的理由與依據，只追加不改寫。
     MergeImpactSide:
       type: object
       additionalProperties: false
@@ -16716,6 +16755,7 @@ components:
           - awaiting_review
           - recheck_required
           - awaiting_correction
+          - doubt_unresolved
           - not_accepted
           - checked
         has_source_conflict: *id002
@@ -16779,7 +16819,7 @@ components:
           maxLength: 80
       required:
       - conclusion
-      description: not_accepted 必須指定項目及理由。
+      description: not_accepted 必須指定項目及理由。本版有未釐清疑點（doubts）時，accepted 也必須附理由。
       allOf:
       - if:
           properties:
@@ -16822,6 +16862,11 @@ components:
         ruleset_version:
           type: string
           maxLength: 80
+        settled_correction_ids:
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 1000
         reviewed_at: *id013
       required:
       - id
@@ -16832,6 +16877,7 @@ components:
       - item_codes
       - reason_code
       - ruleset_version
+      - settled_correction_ids
       - reviewed_at
     SyncInvestigationRequest:
       type: object
@@ -16999,7 +17045,10 @@ components:
             additionalProperties: false
             properties:
               id: *id001
-              kept_version: *id015
+              kept_version:
+                anyOf:
+                - *id015
+                - type: 'null'
               event_id: *id001
               event_version: *id015
               code:
@@ -17037,6 +17086,31 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SyncInvestigation'
+          minItems: 0
+          maxItems: 1000
+        doubts:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              correction_request_id: *id001
+              item_codes:
+                type: array
+                items:
+                  type: string
+                  maxLength: 80
+                minItems: 1
+                maxItems: 20
+              reason_code:
+                type: string
+                maxLength: 80
+              raised_at: *id013
+            required:
+            - correction_request_id
+            - item_codes
+            - reason_code
+            - raised_at
           minItems: 0
           maxItems: 1000
         corrections:
@@ -17127,10 +17201,12 @@ components:
       - checks
       - conflicts
       - investigations
+      - doubts
       - corrections
       - answers
       - customer_messages
-      description: answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。
+      description: answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。doubts 是申辦取消時未獲答覆的更正要求，只提供給可作結論的角色。conflicts
+        的 kept_version 是被牴觸的已收版本，未保存該版時為 null。
     Customer360Source:
       type: object
       additionalProperties: false

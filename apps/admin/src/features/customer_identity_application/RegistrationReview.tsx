@@ -91,7 +91,7 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
   const done = useRef(false);
   const review = useCommand("complete_registration_review", () => done.current ? reread() : reload());
   const transfer = useCommand("request_registration_sync_investigation", reload);
-  const [attempted, setAttempted] = useState(false);
+  const [attempted, setAttempted] = useState<"accepted" | "not_accepted">();
   const fieldsId = useId();
   const reasonId = useId();
   const etag = `"${work.version}"`;
@@ -102,19 +102,22 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
   const accepts = decides && work.blockers.length === 0;
   const issue = !fields.length ? "不接受時請在原始答案或附件勾選至少一個項目。"
     : !reason.trim() ? "不接受時請填寫理由。" : null;
+  // Accepting a version that still carries a question answers it, so the answer has to be written down.
+  const unexplained = work.doubts.length > 0 && !reason.trim() ? blockerLabel.doubt_explanation_required! : null;
   const earlier = work.versions.filter(row => row.version < work.version).map(row => row.version).reverse()
     .find(version => drafts?.has(draftKey(receipt, version)));
   const old = earlier === undefined ? null : opinion(drafts?.get(draftKey(receipt, earlier)));
 
   const conclude = (conclusion: "accepted" | "not_accepted") => {
     const returned = conclusion === "not_accepted";
-    setAttempted(returned);
+    setAttempted(conclusion);
     if (returned && issue) return document.getElementById(fields.length ? reasonId : fieldsId)?.focus();
+    if (!returned && unexplained) return document.getElementById(reasonId)?.focus();
     if (!confirmImpact({
       subject: `客戶 ${work.customer_id}・收件 ${work.registration_id}`, version: work.version, amount: "不適用",
       effective: "送出後立即生效",
       consequence: returned ? `本版不接受 ${fields.join("、")}。原始資料不變，更正要求仍須另外送出。`
-        : `完成第 ${work.version} 版核對${waiting.length ? `，並結束 ${waiting.length} 筆更正要求` : ""}。進行中的申辦恢復適用既有 KYC 決定。不代表已簽約、付款或開通。`,
+        : `完成第 ${work.version} 版核對${work.doubts.length ? `，並記錄 ${work.doubts.length} 筆疑點已釐清（${reason.trim()}）` : ""}${waiting.length ? `，並結束 ${waiting.length} 筆更正要求` : ""}。進行中的申辦恢復適用既有 KYC 決定。不代表已簽約、付款或開通。`,
     })) return;
     const body = { conclusion, ...(returned ? { item_codes: fields } : {}), ...(reason.trim() ? { reason_code: reason.trim() } : {}) };
     void review.run(body, async key => {
@@ -130,9 +133,14 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
     const body = { reason_code: work.state === "sync_failed" ? "source_sync_failed" : "local_original_unverified" };
     void transfer.run(body, key => api.requestSyncInvestigation(work.registration_id, etag, body, key));
   };
+  const problem = attempted === "accepted" ? unexplained : attempted && issue;
   return <>
     <p role="status"><strong>{reviewLabel[work.review_state]}</strong>・固定核對第 {work.version} 版。
       {work.blockers.length > 0 && ` 目前不能完成核對：${work.blockers.map(code => blockerLabel[code] ?? code).join("；")}。`}</p>
+    {work.doubts.length > 0 && <div className="m01-callout" role="status">
+      <p><strong>申辦取消時尚未釐清的疑點</strong>　釐清前本版不可用於新承接。請寫明依據後完成核對，或提出更正要求等待新版。</p>
+      <ul>{work.doubts.map(row => <li key={row.correction_request_id}>{row.item_codes.join("、")}　{row.reason_code}　{localTime(row.raised_at)}</li>)}</ul>
+    </div>}
     <div className="m01-review-grid">
       <Checklist receipt={receipt} work={work} />
       <div className="m01-stack">
@@ -142,10 +150,10 @@ function Workspace({ api, receipt, work, reload: reread, onQuestion }: {
         {decides && <fieldset id={fieldsId} tabIndex={-1} className="m01-opinion"><legend>審查意見與理由（可編輯判斷）</legend>
           {old && <p>第 {earlier} 版未送出的意見（僅供參考）　{old.fields.join("、")}　{old.reason}</p>}
           <p>已勾選疑點 {fields.length ? fields.join("、") : "無"}。自動檢核結果不代表人工結論。</p>
-          <label>理由（不接受時必填）<input id={reasonId} name="review_reason" maxLength={80} value={reason}
-            aria-describedby={attempted && issue ? fieldsId + "-error" : undefined}
+          <label>{work.doubts.length ? "理由（必填）" : "理由（不接受時必填）"}<input id={reasonId} name="review_reason" maxLength={80} value={reason}
+            aria-describedby={problem ? fieldsId + "-error" : undefined}
             onChange={event => save({ reason: event.target.value })} /></label>
-          {attempted && issue && <p id={fieldsId + "-error"} role="alert">{issue}</p>}
+          {problem && <p id={fieldsId + "-error"} role="alert">{problem}</p>}
         </fieldset>}
         <AttemptState attempt={review.attempt} title="核對結論" query={reload} />
         <AttemptState attempt={transfer.attempt} title="同步調查" query={reload} />
@@ -246,7 +254,8 @@ function Conflicts({ work }: { work: ReviewWorkspace }) {
   return <div className="m01-table-scroll"><table className="m01-data-table"><caption>來源衝突原件（未覆蓋已收版本）</caption>
     <thead><tr><th>收到時間</th><th>來源事件</th><th>宣稱版本</th><th>問卷雜湊</th><th>狀態</th></tr></thead>
     <tbody>{work.conflicts.map(row => <tr key={row.id}><td>{localTime(row.received_at)}</td><td>{row.event_id}</td><td>{row.event_version}</td>
-      <td>{row.answer_sha256 ?? "未提供"}</td><td>{row.kept_version === work.version ? "待來源釐清" : "已由後續版本取代"}</td></tr>)}</tbody></table></div>;
+      <td>{row.answer_sha256 ?? "未提供"}</td><td>{row.kept_version === work.version ? "待來源釐清"
+        : row.kept_version === null ? "所指版本未保存，不影響本版" : `牴觸第 ${row.kept_version} 版，已由後續版本取代`}</td></tr>)}</tbody></table></div>;
 }
 
 function Context({ receipt, work }: { receipt: LegendFlowRegistration; work: ReviewWorkspace }) {
@@ -303,7 +312,8 @@ function Corrections({ api, work, fields, supplement, reload }: {
       <thead><tr><th>要求</th><th>項目</th><th>原因與修正方式（對客）</th><th>內部註記</th><th>通知</th><th>結果</th></tr></thead>
       <tbody>{work.corrections.map(row => <tr key={row.id}><td>{row.id}<br />第 {row.original_registration_version ?? "—"} 版{row.supplements_request_id && "・補充原要求"}</td>
         <td>{row.requested_fields.join("、")}</td><td>{row.reason_code}</td><td>{row.note ?? "—"}</td><td>{notice[row.state]}</td>
-        <td>{row.resolution === "resolved" ? "已由核對結論結案" : row.resolution ? "申辦已取消，停止追蹤" : "未結"}</td></tr>)}</tbody></table></div>
+        <td>{row.resolution === "resolved" ? "已由核對結論結案" : row.resolution
+          ? `申辦已取消，停止追蹤${work.doubts.some(item => item.correction_request_id === row.id) ? "・疑點未釐清" : ""}` : "未結"}</td></tr>)}</tbody></table></div>
     {messages?.status === "unavailable" && <p role="status">客服來源暫時無法取得，不代表客戶沒有回覆。</p>}
     {messages?.status === "available" && (messages.items.length ? <div role="status">
       <p><strong>已收到客戶訊息，但網站原欄位尚未更正。</strong>客服不可代客修改，請以下列案件為背景補充指引。</p>
@@ -367,7 +377,7 @@ function CancelApplication({ api, customerId, reload }: { api: M01Api; customerI
   const cancel = (close: () => void) => {
     const row = state?.kind === "ready" && state.value.find(item => item.id === chosen);
     if (!row || !reason.trim() || !confirmImpact({ subject: `申辦 ${row.id}`, version: row.version, amount: "已付款項由財務另行處理",
-      effective: "送出後立即生效", consequence: "只取消這一件申辦。客戶歷史、其他申辦與有效契約不受影響。" })) return;
+      effective: "送出後立即生效", consequence: "只取消這一件申辦。客戶歷史、其他申辦與有效契約不受影響。未釐清的疑點會保留，釐清前不可用於新承接。" })) return;
     const body = { reason_code: reason.trim(), ...(reply.trim() ? { note: reply.trim() } : {}) };
     close();
     void command.run({ id: row.id, ...body }, key => api.withdrawApplication(row.id, `"${row.version}"`, body, key));
@@ -392,7 +402,7 @@ function History({ work }: { work: ReviewWorkspace }) {
     ...work.checks.map(row => ({ at: row.checked_at, version: row.registration_version,
       text: `系統重新檢核・${row.inconsistency_codes.map(code => codeLabel[code] ?? code).join("、") || "通過"}` })),
     ...work.reviews.map(row => ({ at: row.reviewed_at, version: row.registration_version,
-      text: `${row.conclusion === "accepted" ? "人工核對完成" : `不接受 ${row.item_codes.join("、")}`}・${row.reviewer_id}・${row.reason_code ?? ""}（${row.ruleset_version}）` })),
+      text: `${row.conclusion === "accepted" ? "人工核對完成" : `不接受 ${row.item_codes.join("、")}`}・${row.reviewer_id}・${row.reason_code ?? ""}${row.settled_correction_ids.length ? `・釐清 ${row.settled_correction_ids.length} 筆疑點` : ""}（${row.ruleset_version}）` })),
   ].sort((a, b) => a.at.localeCompare(b.at));
   return <details><summary>版本與核對紀錄（{rows.length}）</summary><table className="m01-data-table"><thead><tr><th>時間</th><th>版本</th><th>紀錄</th></tr></thead>
     <tbody>{rows.map((row, index) => <tr key={index}><td>{localTime(row.at)}</td><td>第 {row.version} 版</td><td>{row.text}</td></tr>)}</tbody></table></details>;

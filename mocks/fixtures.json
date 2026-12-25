@@ -376,6 +376,7 @@
       "checks": [],
       "conflicts": [],
       "investigations": [],
+      "doubts": [],
       "corrections": [],
       "answers": [],
       "customer_messages": null
@@ -396,6 +397,7 @@
       "item_codes": [],
       "reason_code": null,
       "ruleset_version": "synthetic_ruleset_version",
+      "settled_correction_ids": [],
       "reviewed_at": "2026-11-22T00:00:00Z"
     }
   },

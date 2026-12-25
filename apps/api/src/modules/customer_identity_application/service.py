@@ -27,6 +27,7 @@ from .domain import (
     Job,
     LegendFlowRegistration,
     MergeCase,
+    MergeStatement,
     NotFoundError,
     OutboxEvent,
     PreconditionRequiredError,
@@ -58,7 +59,7 @@ _REGISTRATION_SUBMISSION_STATES = {"unsubmitted", "submitted", "sync_failed"}
 _REGISTRATION_STATES = {"unsubmitted", "sync_failed", "attachment_unreadable", "data_inconsistent", "validated"}
 _REGISTRATION_ATTACHMENT_MEDIA_TYPES = {"application/pdf", "application/json", "text/plain", "image/jpeg", "image/png"}
 _REGISTRATION_CONSENT_PURPOSES = {"privacy", "electronic_signing", "suitability_declaration"}
-_REVIEW_STATES = {"awaiting_review", "recheck_required", "awaiting_correction", "not_accepted", "checked"}
+_REVIEW_STATES = {"awaiting_review", "recheck_required", "awaiting_correction", "doubt_unresolved", "not_accepted", "checked"}
 # The automatic checks a reviewer relied on. Change it together with ``_verify``.
 _RULESET = "m01-registration-checks-v1"
 # The local copy is missing.
@@ -425,6 +426,7 @@ class CustomerIdentityApplicationService:
             raise ValidationError("reason_code is reserved for merge reviews", field_name="reason_code")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
+        statement = MergeStatement("proposal", context.actor_id, reason, None, evidence_ids, now)
 
         def mutate(state: StoreState) -> _Outcome:
             self._stored_customer(state, context.tenant_id, source_id)
@@ -437,17 +439,16 @@ class CustomerIdentityApplicationService:
                     and {case.source_customer_id, case.target_customer_id} == {source_id, target_id}
                 )
                 fresh = [value for value in evidence_ids if value not in existing.evidence_asset_ids]
-                known = context.actor_id in {existing.proposer_id, *existing.contributor_ids}
-                if not fresh and not known:
+                if not fresh:
+                    if any(replace(row, created_at=now) == statement for row in existing.statements):
+                        return self._merge_outcome(existing, context, 201)
                     raise ConflictError("this evidence is already on the open case", code="evidence_already_recorded")
                 if len(existing.evidence_asset_ids) + len(fresh) > 20:
                     raise ValidationError("a merge case holds up to 20 evidence items", field_name="evidence_asset_ids")
-                if fresh:
-                    existing.evidence_asset_ids = [*existing.evidence_asset_ids, *fresh]
-                    if not known:
-                        existing.contributor_ids = [*existing.contributor_ids, context.actor_id]
-                    existing.version += 1
-                    existing.updated_at = now
+                existing.evidence_asset_ids = [*existing.evidence_asset_ids, *fresh]
+                existing.statements = [*existing.statements, statement]
+                existing.version += 1
+                existing.updated_at = now
                 return self._merge_outcome(existing, context, 201)
             case = MergeCase(
                 id=new_id(),
@@ -457,6 +458,7 @@ class CustomerIdentityApplicationService:
                 proposer_id=context.actor_id,
                 evidence_asset_ids=evidence_ids,
                 reason_code=reason,
+                statements=[statement],
                 created_at=now,
                 updated_at=now,
             )
@@ -486,6 +488,7 @@ class CustomerIdentityApplicationService:
         reviewer_evidence = [require_uuid(value, "evidence_asset_ids") for value in reviewer_evidence]
         if any(not self.evidence.exists(context.tenant_id, value) for value in reviewer_evidence):
             raise ValidationError("review evidence does not exist", code="evidence_not_found", field_name="evidence_asset_ids")
+        reason, note = self._reason(body), self._note(body)
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
         # M02 and M14 are read before the transaction, so a slow source never holds the M01 tenant lock.
@@ -496,17 +499,18 @@ class CustomerIdentityApplicationService:
             self._cas(case.version, expected_version)
             if case.status != "proposed":
                 raise ConflictError("merge case is already decided", code="merge_case_already_decided")
-            if context.actor_id in {case.proposer_id, *case.contributor_ids}:
+            if context.actor_id in case.makers:
                 raise ForbiddenError("maker cannot review the same merge case", code="maker_checker_violation")
-            if body["decision"] == "approve" and case.contact_hint_only and not reviewer_evidence:
+            if body["decision"] == "approve" and case.contact_hint_only:
+                # The reviewer's own attachment does not count, or one person would decide alone.
                 raise ValidationError(
-                    "聯絡資料相同不足以認定本人，請附本人驗證依據", code="identity_evidence_required",
-                    field_name="evidence_asset_ids",
+                    "聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據", code="identity_evidence_required",
                 )
             if not self.evidence.merge_allowed(context.tenant_id, (case.source_customer_id, case.target_customer_id)):
                 raise ConflictError("retention or legal hold policy blocks this merge", code="merge_retention_blocked")
             case.reviewer_id = context.actor_id
             case.reviewer_evidence_asset_ids = reviewer_evidence
+            case.statements = [*case.statements, MergeStatement("review", context.actor_id, reason, note, reviewer_evidence, now)]
             case.decided_at = now
             case.updated_at = now
             case.version += 1
@@ -535,7 +539,7 @@ class CustomerIdentityApplicationService:
             else:
                 case.status = "rejected"
                 if body["decision"] == "request_changes":
-                    case.reason_code = f"{EVIDENCE_REQUESTED}{body['reason_code']}"[:80]
+                    case.reason_code = f"{EVIDENCE_REQUESTED}{reason}"[:80]
             return self._merge_outcome(case, context, 200)
 
         return self._run_command(context, "decide_customer_merge", idempotency_key, {"merge_case_id": merge_case_id, **body}, correlation_id, mutate)
@@ -695,6 +699,7 @@ class CustomerIdentityApplicationService:
                 )
                 state.jobs[(context.tenant_id, job.id)] = job
             # A correction only serves the applications in progress. Another one still needs the answers.
+            # Closing it stops the follow-up, not the question: see ``StoreState.open_doubts``.
             owners = state.linked_customers(context.tenant_id, app.customer_id)
             if not any(
                 row.state not in CLOSED_APPLICATIONS for (tenant, _), row in state.applications.items()
@@ -883,11 +888,31 @@ class CustomerIdentityApplicationService:
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
         request_hash = canonical_hash(body)
+        received = LegendFlowRegistration(
+            id=registration_id,
+            tenant_id=context.tenant_id,
+            customer_id="",  # Known once the verified identity is resolved.
+            event_id=event_id,
+            event_version=body["event_version"],
+            submission_state=body["submission_state"],
+            status=body["submission_state"],
+            occurred_at=occurred_at,
+            source_reason_code=reason_code,
+            answers_version=answer_values[0],
+            answer_snapshot_asset_id=answer_values[1],
+            answer_sha256=answer_values[2],
+            attachments=attachments,
+            consent_versions=consents,
+            version=body["event_version"],
+            created_at=now,
+            updated_at=now,
+        )
+
         def mutate(state: StoreState) -> _Outcome:
             event_key = (context.tenant_id, event_id)
             seen = state.registration_events.get(event_key)
             if seen:
-                prior_id, prior_hash = seen
+                prior_id, prior_hash, _ = seen
                 if prior_hash != request_hash:
                     raise ConflictError("registration event_id was replayed with a different payload", code="registration_event_payload_mismatch")
                 return self._receipt_again(state, context, prior_id, now)
@@ -910,35 +935,18 @@ class CustomerIdentityApplicationService:
                 owner_id = state.registrations[(*latest_key, latest_version)].customer_id
                 if state.survivor(context.tenant_id, owner_id) != customer.id:
                     raise ConflictError("registration belongs to a different customer", code="registration_customer_conflict")
-            registration = LegendFlowRegistration(
-                id=registration_id,
-                tenant_id=context.tenant_id,
-                customer_id=owner_id,
-                event_id=event_id,
-                event_version=body["event_version"],
-                submission_state=body["submission_state"],
-                status=body["submission_state"],
-                occurred_at=occurred_at,
-                source_reason_code=reason_code,
-                answers_version=answer_values[0],
-                answer_snapshot_asset_id=answer_values[1],
-                answer_sha256=answer_values[2],
-                attachments=attachments,
-                consent_versions=consents,
-                version=body["event_version"],
-                created_at=now,
-                updated_at=now,
-            )
+            registration = replace(received, customer_id=owner_id)
+            event_record = (registration_id, request_hash, received.version)
             same_version = state.registrations.get((context.tenant_id, registration_id, body["event_version"]))
             if same_version is not None:
                 if self._registration_source_fingerprint(same_version) != self._registration_source_fingerprint(registration):
                     raise ConflictError("registration version was replayed with different source evidence", code="registration_version_conflict")
-                state.registration_events[event_key] = (registration_id, request_hash)
+                state.registration_events[event_key] = event_record
                 if same_version.version < latest_version:
                     return _Outcome(self._as_checked(state, same_version).to_api(), 202, "legendflow_registration", same_version.id, same_version.version)
                 return self._receipt_again(state, context, registration_id, now)
             if body["event_version"] < latest_version:
-                state.registration_events[event_key] = (registration_id, request_hash)
+                state.registration_events[event_key] = event_record
                 return self._receipt_again(state, context, registration_id, now)
             if latest_version and body["event_version"] > latest_version + 1:
                 raise ConflictError("registration source version has a gap", code="registration_version_gap")
@@ -953,7 +961,7 @@ class CustomerIdentityApplicationService:
                                        correlation_id, idempotency_key, replaced=replaced):
                 state.registrations[(context.tenant_id, registration_id, registration.event_version)] = registration
                 state.registration_latest_versions[latest_key] = registration.event_version
-            state.registration_events[event_key] = (registration_id, request_hash)
+            state.registration_events[event_key] = event_record
             self._close_if_verified(state, registration, registration, context, now)
             self._hand_over_investigation(state, registration, context, now)
             return _Outcome(self._as_checked(state, registration).to_api(), 202, "legendflow_registration", registration.id, registration.version)
@@ -963,7 +971,7 @@ class CustomerIdentityApplicationService:
         except ConflictError as exc:
             # A sender that reuses the key with the event is stopped earlier, for the same reason.
             if exc.code in _CONFLICTS | {"idempotency_conflict"}:
-                self._keep_conflict(context, exc.code, registration_id, event_id, body, answer_values, request_hash, now)
+                self._keep_conflict(context, exc.code, received, request_hash)
             raise
 
     # ---- registration checks and conclusions ------------------------------
@@ -1133,23 +1141,32 @@ class CustomerIdentityApplicationService:
         return registration.answer_snapshot_asset_id or (earlier and earlier.answer_snapshot_asset_id) or registration.id
 
     def _keep_conflict(
-        self, context: ActorContext, code: str, registration_id: str, event_id: str, body: dict[str, Any],
-        answers: tuple[str | None, str | None, str | None], request_hash: str, now: datetime,
+        self, context: ActorContext, code: str, received: LegendFlowRegistration, request_hash: str,
     ) -> None:
         """Keep what was refused, once, so the source can say which content is right."""
         def keep(state: StoreState) -> None:
-            known = state.registration_events.get((context.tenant_id, event_id))
+            known = state.registration_events.get((context.tenant_id, received.event_id))
             if code not in _CONFLICTS and (known is None or known[1] == request_hash):
                 return  # The key was reused for something else. This event itself has no conflict.
-            registration = self._latest_registration(state, context.tenant_id, known[0] if known else registration_id)
+            registration = self._latest_registration(state, context.tenant_id, known[0] if known else received.id)
             rows = state.of_registration(state.registration_conflicts, registration)
-            if any((row.event_id, row.request_sha256) == (event_id, request_hash) for row in rows):
+            if any((row.event_id, row.request_sha256) == (received.event_id, request_hash) for row in rows):
                 return
+            # It contradicts the version its event was first sent for, and the one it now claims to be.
+            contradicted = {known[2]} if known else set()
+            claimed = state.registrations.get((context.tenant_id, registration.id, received.version))
+            if claimed and received.id == registration.id and self._registration_source_fingerprint(claimed) != (
+                self._registration_source_fingerprint(replace(received, customer_id=claimed.customer_id))
+            ):
+                contradicted.add(claimed.version)
             conflict = RegistrationConflict(
-                id=new_id(), tenant_id=context.tenant_id, registration_id=registration.id, kept_version=registration.version,
-                event_id=event_id, event_version=body["event_version"],
+                id=new_id(), tenant_id=context.tenant_id, registration_id=registration.id,
+                kept_version=max((version for version in contradicted
+                                  if (context.tenant_id, registration.id, version) in state.registrations), default=None),
+                event_id=received.event_id, event_version=received.version,
                 code=code if code in _CONFLICTS else "registration_event_payload_mismatch", request_sha256=request_hash,
-                answers_version=answers[0], answer_snapshot_asset_id=answers[1], answer_sha256=answers[2], created_at=now,
+                answers_version=received.answers_version, answer_snapshot_asset_id=received.answer_snapshot_asset_id,
+                answer_sha256=received.answer_sha256, created_at=received.created_at,
             )
             state.registration_conflicts[(context.tenant_id, conflict.id)] = conflict
 
@@ -1157,14 +1174,19 @@ class CustomerIdentityApplicationService:
 
     @staticmethod
     def _open_conflict(state: StoreState, registration: LegendFlowRegistration) -> bool:
-        """A later verifiable version settles which content is right. The refused one stays on record."""
+        """Only a contradiction of the latest version holds it. A later version settles which content
+        is right, even when the refused one arrives after it. Everything refused stays on record."""
         return any(row.kept_version == registration.version
                    for row in state.of_registration(state.registration_conflicts, registration))
 
     @staticmethod
-    def _source_damage_confirmed(state: StoreState, registration: LegendFlowRegistration) -> bool:
-        return any(row.status == "source_damaged" and row.registration_version == registration.version
-                   for row in state.of_registration(state.sync_investigations, registration))
+    def _source_damage_confirmed(state: StoreState, view: LegendFlowRegistration) -> bool:
+        """The finding counts while the files still fail. The website's own original, arriving later
+        and passing every check, answers it without asking the customer again."""
+        return bool(_SOURCE_CODES & set(view.inconsistency_codes)) and any(
+            row.status == "source_damaged" and row.registration_version == view.version
+            for row in state.of_registration(state.sync_investigations, view)
+        )
 
     def _in_question(self, state: StoreState, view: LegendFlowRegistration) -> bool:
         """The website may still hold a good original, so the customer must not be asked for it.
@@ -1288,10 +1310,16 @@ class CustomerIdentityApplicationService:
                 self._check_items(registration, items, "item_codes")
             if blockers:
                 raise ConflictError("this version cannot be concluded yet", code=blockers[0])
+            doubts = state.open_doubts(registration) if accepted else []
+            if doubts and reason is None:
+                raise ValidationError(
+                    "本版有未釐清的疑點，請寫明重新核對的依據", code="doubt_explanation_required", field_name="reason_code",
+                )
             review = RegistrationReview(
                 id=new_id(), tenant_id=context.tenant_id, registration_id=registration.id,
                 registration_version=registration.version, reviewer_id=context.actor_id, conclusion=body["conclusion"],
                 item_codes=items, reason_code=reason, ruleset_version=_RULESET, created_at=now,
+                settled_correction_ids=[row.id for row in doubts],
             )
             with self._following_check(state, context.tenant_id, state.linked_customers(context.tenant_id, view.customer_id),
                                        self._evidence_ref(state, registration), now, correlation_id, idempotency_key):
@@ -1320,7 +1348,7 @@ class CustomerIdentityApplicationService:
             view = self._as_checked(state, registration)
             if view.status != "sync_failed" and not _SOURCE_CODES & set(view.inconsistency_codes):
                 raise ConflictError("the received version has no transfer problem", code="source_verified")
-            if self._source_damage_confirmed(state, registration):
+            if self._source_damage_confirmed(state, view):
                 raise ConflictError("the source file is confirmed damaged", code="source_damage_confirmed")
             if any(row.status == "open" for row in state.of_registration(state.sync_investigations, registration)):
                 raise ConflictError("a sync investigation is already open", code="investigation_already_open")
@@ -1421,6 +1449,10 @@ class CustomerIdentityApplicationService:
                 "review_state": state.review_state(registration, corrections=decides),
                 "blockers": blockers,
                 "allowed_actions": self._review_actions(state, registration, view, blockers, context),
+                # Whoever accepts this version answers these, so every reviewer sees them.
+                "doubts": [{"correction_request_id": row.id, "item_codes": list(row.requested_fields),
+                            "reason_code": row.reason_code, "raised_at": wire_time(row.created_at)}
+                           for row in state.open_doubts(registration)] if decides else [],
                 "versions": [self._as_checked(state, row).to_api() for row in versions],
                 # A conclusion quotes the answers, so it follows the same access.
                 "reviews": [row.to_api() for row in state.of_registration(state.registration_reviews, registration)] if reads_answers else [],
@@ -1882,6 +1914,7 @@ class CustomerIdentityApplicationService:
                 "evidence_asset_ids": list(case.evidence_asset_ids),
                 "reviewer_evidence_asset_ids": list(case.reviewer_evidence_asset_ids),
                 "identity_evidence_required": case.contact_hint_only,
+                "statements": [row.to_api() for row in case.statements],
             }
             sides = [(side, customer_id, state.linked_customers(context.tenant_id, customer_id)) for side, customer_id in (
                 ("source", case.source_customer_id), ("target", case.target_customer_id),
@@ -2525,8 +2558,7 @@ class CustomerIdentityApplicationService:
         return ["withdraw_application"] if app.state not in {"accepted", "rejected", "withdrawn"} else []
 
     def _merge_actions(self, case: MergeCase, context: ActorContext) -> list[str]:
-        makers = {case.proposer_id, *case.contributor_ids}
-        if case.status == "proposed" and self._staff(context, {"cms_supervisor"}) and context.actor_id not in makers:
+        if case.status == "proposed" and self._staff(context, {"cms_supervisor"}) and context.actor_id not in case.makers:
             return ["decide_customer_merge"]
         return []
 

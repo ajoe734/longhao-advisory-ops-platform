@@ -3,7 +3,7 @@ import { Drafts, useDraft } from "../../shell/drafts";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import type { Review } from "./api";
 import { blockerLabel } from "./labels";
-import type { MergeCase, MergeImpactSide, ViewState } from "./types";
+import type { MergeCase, MergeImpactSide, MergeStatement, ViewState } from "./types";
 import { useCommand } from "./useCommand";
 import { isAllowed, localTime, ReceiptContext, type ReviewSubject, useReview } from "./viewState";
 
@@ -99,6 +99,17 @@ function Impact({ sides }: { sides: MergeImpactSide[] }) {
   return <div className="m01-table-scroll"><table className="m01-data-table"><caption>影響清單（唯讀，授權與檢核結論不移轉）</caption>
     <thead><tr><th>項目</th>{sides.map(side => <th key={side.side}>{side.side === "source" ? "來源客戶" : "保留客戶"}</th>)}</tr></thead>
     <tbody>{rows.map(([name, show]) => <tr key={name}><th scope="row">{name}</th>{sides.map(side => <td key={side.side}>{show(side)}</td>)}</tr>)}</tbody>
+  </table></div>;
+}
+
+/** The first proposal, every added explanation and the decision, in the words of the person who wrote them. */
+function Statements({ rows }: { rows: MergeStatement[] }) {
+  if (!rows.length) return null;
+  return <div className="m01-table-scroll"><table className="m01-data-table"><caption>判定理由紀錄（唯讀）</caption>
+    <thead><tr><th>時間</th><th>人員</th><th>說明</th><th>依據</th></tr></thead>
+    <tbody>{rows.map((row, index) => <tr key={index}><td>{localTime(row.recorded_at)}</td>
+      <td>{row.role === "proposal" ? "提出依據" : "獨立覆核"}・{row.actor_id}</td>
+      <td>{row.reason_code}{row.note && `・${row.note}`}</td><td>{row.evidence_asset_ids.join("、") || "未另附"}</td></tr>)}</tbody>
   </table></div>;
 }
 
@@ -210,6 +221,7 @@ export function MergeReview({ state, onDecision, onReload, onPropose }: {
       <dt>案件版本</dt><dd>{merge.version}</dd><dt>狀態</dt><dd>{statusLabel[merge.status]}</dd>
       <dt>本人驗證依據</dt><dd>{merge.identity_evidence_required || !merge.evidence_asset_ids?.length ? "尚未提供，目前只有聯絡資料相同的提示" : merge.evidence_asset_ids.join("、")}</dd>
     </dl>
+    <Statements rows={merge.statements ?? []} />
     <p>相同電話或信箱僅是線索。身分待釐清或歸屬有衝突時請勿核准合併。</p>
     {merge.impact ? <Impact sides={merge.impact.customers} /> : merge.status === "proposed" && <p role="status">影響清單尚未取得，請重新讀取後再決定。</p>}
     {!previous && onPropose && (merge.status === "evidence_requested" || (merge.status === "proposed" && merge.identity_evidence_required)) &&

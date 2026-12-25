@@ -25,7 +25,7 @@ op('M01','get','/legendflow/registrations','list_legendflow_registrations',None,
    codes=[400,401,403,409,422,429,503],skip_auto_page=True,etag=False,
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},
     {'in':'query','name':'state','required':False,'schema':{'type':'string','enum':['unsubmitted','sync_failed','attachment_unreadable','data_inconsistent','validated']}},
-    {'in':'query','name':'review_state','required':False,'description':'人工核對進度。awaiting_correction 僅對 cms_operator 出現','schema':{'type':'string','enum':['awaiting_review','recheck_required','awaiting_correction','not_accepted','checked']}},
+    {'in':'query','name':'review_state','required':False,'description':'人工核對進度。awaiting_correction 與 doubt_unresolved 僅對 cms_operator 出現','schema':{'type':'string','enum':['awaiting_review','recheck_required','awaiting_correction','doubt_unresolved','not_accepted','checked']}},
     {'in':'query','name':'customer_id','required':False,'schema':{'type':'string','format':'uuid'}},
     {'in':'query','name':'has_open_correction','required':False,'description':'僅 cms_operator 可用','schema':{'type':'boolean'}}])
 op('M01','get','/legendflow/registrations/{registration_id}/review','get_registration_review',None,'RegistrationReviewWorkspace','取得單一收件的原答案、各版本、檢核、衝突與核對結論；每次讀取另留稽核','cms_operator,cms_supervisor,kyc_reviewer,suitability_reviewer,internal_auditor,platform_admin')
@@ -231,8 +231,9 @@ add('IdentityLinkRequest',{'provider':enum('legendflow','line','email','phone'),
 resource('ExternalIdentity',{'customer_id':U,'provider':enum('legendflow','line','email','phone'),'subject_hash':SHA,'verified_at':T,'status':enum('verified','revoked')})
 add('CustomerMergeRequest',{'source_customer_id':U,'target_customer_id':U,'evidence_asset_ids':arr(U,1,20),'reason_code':string(maxlen=80)})
 resource('MergeCase',{'source_customer_id':U,'target_customer_id':U,'status':enum('proposed','approved','rejected','applied','evidence_requested'),'proposer_id':U,'reviewer_id':nullable(U),
- 'reason_code':string(maxlen=80),'evidence_asset_ids':arr(U,1,20),'reviewer_evidence_asset_ids':arr(U,0,30),'identity_evidence_required':B,'impact':nullable(ref('MergeImpact'))},
+ 'reason_code':string(maxlen=80),'evidence_asset_ids':arr(U,1,20),'reviewer_evidence_asset_ids':arr(U,0,30),'identity_evidence_required':B,'statements':arr(ref('MergeStatement'),0,22),'impact':nullable(ref('MergeImpact'))},
  ['source_customer_id','target_customer_id','status','proposer_id','reviewer_id'])
+add('MergeStatement',{'role':enum('proposal','review'),'actor_id':U,'reason_code':string(maxlen=80),'note':nullable(string(maxlen=4000)),'evidence_asset_ids':arr(U,0,30),'recorded_at':T},d='每位人員提出或覆核時所寫的理由與依據，只追加不改寫。')
 add('MergeImpactSide',{'side':enum('source','target'),'customer_id':U,'linked_customer_ids':arr(U,0,200),
  'applications':arr(obj({'application_id':U,'state':string(maxlen=40)}),0,200),
  'consents':arr(obj({'consent_id':U,'purpose':string(maxlen=80),'document_version':string(maxlen=80),'granted':B,'recorded_at':T}),0,200),
@@ -254,14 +255,14 @@ add('LegendFlowCorrectionRequest',{'requested_fields':arr(string(maxlen=80),1,20
 resource('RegistrationCorrectionRequest',{'registration_id':U,'customer_id':U,'original_answers_version':nullable(string(maxlen=80)),'requested_fields':arr(string(maxlen=80),1,20),'reason_code':string(maxlen=80),'state':enum('queued','sent','retry','manual_recovery'),'provider_reference':nullable(string(maxlen=256)),'supplements_request_id':nullable(U),'resolution':nullable(enum('resolved','application_withdrawn')),'resolved_at':nullable(T)},['registration_id','customer_id','original_answers_version','requested_fields','reason_code','state','provider_reference'])
 add('RegistrationCorrectionCase',{**S['RegistrationCorrectionRequest']['properties'],'original_registration_version':nullable(POS),'note':nullable(string('內部註記，不送往網站',4000))})
 RECEIPT_STATE=enum('unsubmitted','sync_failed','attachment_unreadable','data_inconsistent','validated')
-REVIEW_STATE=enum('awaiting_review','recheck_required','awaiting_correction','not_accepted','checked')
+REVIEW_STATE=enum('awaiting_review','recheck_required','awaiting_correction','doubt_unresolved','not_accepted','checked')
 INCONSISTENCIES=arr(string(maxlen=80),0,30)
 add('LegendFlowRegistrationSummary',{'id':U,'customer_id':U,'version':POS,'event_id':U,'event_version':POS,'answers_version':nullable(string(maxlen=80)),'submission_state':enum('unsubmitted','submitted','sync_failed'),'state':RECEIPT_STATE,'occurred_at':T,'created_at':T,'review_state':REVIEW_STATE,'has_source_conflict':B,'has_open_investigation':B,'identity_review_pending':B,'has_open_correction':B},
  ['id','customer_id','version','event_id','event_version','answers_version','submission_state','state','occurred_at','created_at','review_state','has_source_conflict','has_open_investigation','identity_review_pending'],'has_open_correction 只對 cms_operator 提供，其他讀者必須省略。')
 add('LegendFlowRegistrationSummaryPage',{'items':arr(ref('LegendFlowRegistrationSummary'),0,200),'next_cursor':nullable(string(maxlen=1024)),'as_of':T})
-add('RegistrationReviewRequest',{'conclusion':enum('accepted','not_accepted'),'item_codes':arr(string(maxlen=80),0,20),'reason_code':string(maxlen=80)},['conclusion'],'not_accepted 必須指定項目及理由。')
+add('RegistrationReviewRequest',{'conclusion':enum('accepted','not_accepted'),'item_codes':arr(string(maxlen=80),0,20),'reason_code':string(maxlen=80)},['conclusion'],'not_accepted 必須指定項目及理由。本版有未釐清疑點（doubts）時，accepted 也必須附理由。')
 S['RegistrationReviewRequest']['allOf']=[{'if':{'properties':{'conclusion':{'const':'not_accepted'}},'required':['conclusion']},'then':{'required':['item_codes','reason_code'],'properties':{'item_codes':{'minItems':1}}}}]
-add('RegistrationReview',{'id':U,'registration_id':U,'registration_version':POS,'reviewer_id':U,'conclusion':enum('accepted','not_accepted'),'item_codes':arr(string(maxlen=80),0,20),'reason_code':nullable(string(maxlen=80)),'ruleset_version':string(maxlen=80),'reviewed_at':T})
+add('RegistrationReview',{'id':U,'registration_id':U,'registration_version':POS,'reviewer_id':U,'conclusion':enum('accepted','not_accepted'),'item_codes':arr(string(maxlen=80),0,20),'reason_code':nullable(string(maxlen=80)),'ruleset_version':string(maxlen=80),'settled_correction_ids':arr(U,0,1000),'reviewed_at':T})
 add('SyncInvestigationRequest',{'reason_code':string(maxlen=80)})
 add('SyncInvestigationResolution',{'outcome':enum('repaired','source_damaged'),'reason_code':string(maxlen=80)})
 resource('SyncInvestigation',{'registration_id':U,'registration_version':POS,'source_event_id':U,'asset_ids':arr(U,0,31),'reason_code':string(maxlen=80),'requested_by':U,'state':enum('open','repaired','source_damaged','superseded'),'resolution_reason':nullable(string(maxlen=80)),'resolved_by':nullable(U),'resolved_at':nullable(T)})
@@ -270,12 +271,13 @@ add('RegistrationReviewWorkspace',{'registration_id':U,'tenant_id':U,'customer_i
  'allowed_actions':arr(string(maxlen=100),0,40),
  'versions':arr(ref('LegendFlowRegistration'),1,1000),'reviews':arr(ref('RegistrationReview'),0,1000),
  'checks':arr(obj({'id':U,'registration_version':POS,'state':RECEIPT_STATE,'inconsistency_codes':INCONSISTENCIES,'checked_at':T}),0,1000),
- 'conflicts':arr(obj({'id':U,'kept_version':POS,'event_id':U,'event_version':POS,'code':enum('registration_event_payload_mismatch','registration_version_conflict'),'answers_version':nullable(string(maxlen=80)),'answer_snapshot_asset_id':nullable(U),'answer_sha256':nullable(SHA),'received_at':T}),0,1000),
+ 'conflicts':arr(obj({'id':U,'kept_version':nullable(POS),'event_id':U,'event_version':POS,'code':enum('registration_event_payload_mismatch','registration_version_conflict'),'answers_version':nullable(string(maxlen=80)),'answer_snapshot_asset_id':nullable(U),'answer_sha256':nullable(SHA),'received_at':T}),0,1000),
  'investigations':arr(ref('SyncInvestigation'),0,1000),
+ 'doubts':arr(obj({'correction_request_id':U,'item_codes':arr(string(maxlen=80),1,20),'reason_code':string(maxlen=80),'raised_at':T}),0,1000),
  'corrections':arr(ref('RegistrationCorrectionCase'),0,1000),
  'answers':arr(obj({'registration_version':POS,'answers_version':nullable(string(maxlen=80)),'status':enum('available','unstructured','unverified','restricted'),'items':arr(ref('QuestionAnswer'),0,150)}),0,2),
  'customer_messages':nullable(obj({'status':enum('available','unavailable'),'items':arr(obj({'case_id':U,'state':string(maxlen=40),'category':string(maxlen=80),'opened_at':T}),0,200)}))},
- d='answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。')
+ d='answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。doubts 是申辦取消時未獲答覆的更正要求，只提供給可作結論的角色。conflicts 的 kept_version 是被牴觸的已收版本，未保存該版時為 null。')
 add('Customer360Source',{'source':enum('contracts','profile','portfolios','signals','opportunities','services','finance'),'source_status':enum('available','degraded','stale'),'last_success_at':nullable(T),'items':nullable(arr({'type':'object','additionalProperties':True},0,200)),'error_code':nullable(string(maxlen=100))})
 add('Customer360',{'customer':ref('Customer'),'sources':arr(ref('Customer360Source'),0,10),'identity_review':obj({'pending':B,'case_ids':arr(U,0,200)})})
 # M02

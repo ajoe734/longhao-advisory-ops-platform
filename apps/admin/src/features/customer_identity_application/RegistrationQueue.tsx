@@ -93,7 +93,7 @@ function Queue({ api, identityKey, customerId, session, allowCorrectionFilter = 
         <select name="review_state" value={filters.reviewState ?? ""} onChange={event =>
           first({ ...filters, reviewState: (event.target.value || undefined) as RegistrationQuery["reviewState"] })}>
           <option value="">全部進度</option>
-          {Object.entries(reviewLabel).filter(([value]) => allowCorrectionFilter || value !== "awaiting_correction")
+          {Object.entries(reviewLabel).filter(([value]) => allowCorrectionFilter || !["awaiting_correction", "doubt_unresolved"].includes(value))
             .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>

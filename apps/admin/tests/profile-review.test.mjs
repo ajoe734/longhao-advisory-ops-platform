@@ -311,6 +311,39 @@ test("UC-01-C: cancelling one application stops the follow-up and says so to the
   assert.equal(ui.writes.at(-1).url, `/api/v1/applications/${application.id}/withdrawal`);
   assert.deepEqual(ui.writes.at(-1).body, { reason_code: "customer_cancelled", note: "已依您的要求取消本次申辦" });
   await ui.seen("申辦已取消，停止追蹤");
+  assert.match(ui.confirmations.at(-1), /未釐清的疑點會保留，釐清前不可用於新承接/);
+
+  // The question outlives the application. It stays in My Work, and only a written answer closes it.
+  assert.match(ui.text(), /申辦已取消，停止追蹤・疑點未釐清/);
+  assert.match(ui.text(), /申辦取消時尚未釐清的疑點[^]*horizon　請確認期限/);
+  const work = await login(t, "cms-operator", "/work");
+  const item = await work.until(() => work.find(`[id="registration:${row.rid}"]`), "registration in My Work");
+  assert.match(item.textContent, /申辦已取消但疑點未釐清/);
+  const reviews = await website("rows", ["registration_reviews"]);
+  const peer = await review(t, "kyc-reviewer", row);
+  await peer.press("完成本次核對");
+  await peer.seen("本版有未釐清的疑點，請寫明重新核對的依據");
+  assert.equal(peer.writes.length, 0);
+  await peer.change(opinion, "已向客戶確認期限無誤");
+  await peer.press("完成本次核對");
+  await peer.seen("已完成核對・固定核對第 1 版");
+  assert.match(peer.confirmations.at(-1), /記錄 1 筆疑點已釐清（已向客戶確認期限無誤）/);
+  assert.deepEqual(peer.writes[0].body, { conclusion: "accepted", reason_code: "已向客戶確認期限無誤" });
+  assert.ok(!peer.text().includes("申辦取消時尚未釐清的疑點") && peer.text().includes("釐清 1 筆疑點"));
+  assert.equal(await website("rows", ["registration_reviews"]), reviews + 1);
+});
+
+test("UC-01-A: a late conflict about an old version is shown without holding the new one", async t => {
+  const row = await website("submit", ["late"], { horizon: "三年" });
+  await website("submit", ["late", 2], { horizon: "五年" });
+  assert.equal(await website("contradict", ["late", 1]), 409);
+  const ui = await review(t, "cms-operator", { ...row, version: 2 });
+  assert.match(ui.text(), /來源衝突原件（未覆蓋已收版本）[^]*牴觸第 1 版，已由後續版本取代/);
+  assert.ok(!ui.button("完成本次核對").disabled && !ui.text().includes("同版內容衝突"));
+  assert.equal(await website("contradict", ["late", 2]), 409);
+  const held = await review(t, "cms-operator", { ...row, version: 2 });
+  assert.match(held.text(), /待來源釐清/);
+  assert.ok(held.button("完成本次核對").disabled);
 });
 
 test("UC-01-D: a shared phone needs the person's own evidence and another reviewer", async t => {
@@ -323,7 +356,7 @@ test("UC-01-D: a shared phone needs the person's own evidence and another review
   const caseId = open.textContent.replace("核對身分案 ", "");
   open.click();
   await supervisor.seen("影響清單");
-  assert.match(supervisor.text(), /聯絡資料相同不足以認定本人，須先補入本人驗證依據/);
+  assert.match(supervisor.text(), /聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據/);
   assert.ok(supervisor.find('input[value="approve"]').disabled && !supervisor.find('input[name="identity_evidence"]'));
   await supervisor.check('input[value="request_changes"]');
   await supervisor.change('input[name="merge_reason"]', "仍無法確認本人");
@@ -346,6 +379,7 @@ test("UC-01-D: a shared phone needs the person's own evidence and another review
   const reviewer = await login(t, "cms-supervisor", "/customers/" + row.customer);
   await reviewer.press("核對身分案 " + nextId);
   await reviewer.seen(proof.asset_id);
+  assert.match(reviewer.text(), /判定理由紀錄（唯讀）[^]*提出依據・\S*?網站身分驗證完成/);
   await reviewer.check('input[value="approve"]');
   await reviewer.change('input[name="merge_reason"]', "本人驗證相符");
   await reviewer.press("送出身分判定");

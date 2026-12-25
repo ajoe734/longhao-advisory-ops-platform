@@ -63,7 +63,8 @@ class StoreState:
     applications: MutableMapping[tuple[str, str], Application] = field(default_factory=dict)
     consents: MutableMapping[tuple[str, str], Consent] = field(default_factory=dict)
     registrations: MutableMapping[tuple[str, str, int], LegendFlowRegistration] = field(default_factory=dict)
-    registration_events: MutableMapping[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    # Registration, request hash and the source version the event was first sent for.
+    registration_events: MutableMapping[tuple[str, str], tuple[str, str, int]] = field(default_factory=dict)
     registration_latest_versions: MutableMapping[tuple[str, str], int] = field(default_factory=dict)
     correction_requests: MutableMapping[tuple[str, str], RegistrationCorrectionRequest] = field(default_factory=dict)
     registration_reviews: MutableMapping[tuple[str, str], RegistrationReview] = field(default_factory=dict)
@@ -116,10 +117,21 @@ class StoreState:
             key=lambda row: row.created_at,
         )
 
+    def open_doubts(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
+        """Questions about this version that a cancelled application ended without an answer.
+
+        The customer is no longer asked, but the question stays until an
+        acceptance explains it or a new version arrives.
+        """
+        settled = {ref for row in self.of_registration(self.registration_reviews, registration) for ref in row.settled_correction_ids}
+        return [row for row in self.corrections(registration)
+                if row.resolution == "application_withdrawn" and row.id not in settled
+                and (row.original_registration_version or registration.version) >= registration.version]
+
     def version_accepted(self, registration: LegendFlowRegistration) -> bool:
-        """A person accepted exactly this version. That is final: later doubt becomes a correction request."""
+        """A person accepted exactly this version, and nothing raised since is still unanswered."""
         return any(row.conclusion == "accepted" and row.registration_version == registration.version
-                   for row in self.of_registration(self.registration_reviews, registration))
+                   for row in self.of_registration(self.registration_reviews, registration)) and not self.open_doubts(registration)
 
     def review_state(self, registration: LegendFlowRegistration, corrections: bool = True) -> str:
         """Where the latest version stands. Readers who may not see corrections must not infer one from this."""
@@ -129,8 +141,10 @@ class StoreState:
         if self.version_accepted(registration):
             return "checked"
         reviews = self.of_registration(self.registration_reviews, registration)
-        if any(row.registration_version == registration.version for row in reviews):
+        if [row.conclusion for row in reviews if row.registration_version == registration.version][-1:] == ["not_accepted"]:
             return "not_accepted"
+        if corrections and self.open_doubts(registration):
+            return "doubt_unresolved"
         return "recheck_required" if any(row.conclusion == "accepted" for row in reviews) else "awaiting_review"
 
     def latest_registrations(self, tenant_id: str, customers: set[str]) -> list[LegendFlowRegistration]:

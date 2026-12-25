@@ -59,6 +59,15 @@ export interface MergeImpactSide {
 
 export type MergeBlocker = "merge_impact_unavailable" | "merge_ownership_unresolved" | "merge_retention_blocked";
 
+export interface MergeStatement {
+  role: "proposal" | "review";
+  actor_id: string;
+  reason_code: string;
+  note: string | null;
+  evidence_asset_ids: string[];
+  recorded_at: string;
+}
+
 export interface MergeCase {
   id: string;
   tenant_id: string;
@@ -75,6 +84,7 @@ export interface MergeCase {
   evidence_asset_ids?: string[];
   reviewer_evidence_asset_ids?: string[];
   identity_evidence_required?: boolean;
+  statements?: MergeStatement[];
   impact?: { blockers: MergeBlocker[]; customers: MergeImpactSide[] } | null;
 }
 
@@ -138,7 +148,7 @@ export type LegendFlowRegistrationSummary = Pick<LegendFlowRegistration,
   identity_review_pending: boolean;
 };
 
-export type ReviewState = "awaiting_review" | "recheck_required" | "awaiting_correction" | "not_accepted" | "checked";
+export type ReviewState = "awaiting_review" | "recheck_required" | "awaiting_correction" | "doubt_unresolved" | "not_accepted" | "checked";
 
 export interface RegistrationQuery {
   state?: LegendFlowRegistrationState;
@@ -202,6 +212,7 @@ export interface RegistrationReview {
   item_codes: string[];
   reason_code: string | null;
   ruleset_version: string;
+  settled_correction_ids: string[];
   reviewed_at: string;
 }
 
@@ -236,9 +247,11 @@ export interface ReviewWorkspace {
   versions: LegendFlowRegistration[];
   reviews: RegistrationReview[];
   checks: Array<{ id: string; registration_version: number; state: string; inconsistency_codes: string[]; checked_at: string }>;
-  conflicts: Array<{ id: string; kept_version: number; event_id: string; event_version: number; code: string;
+  conflicts: Array<{ id: string; kept_version: number | null; event_id: string; event_version: number; code: string;
     answers_version: string | null; answer_snapshot_asset_id: string | null; answer_sha256: string | null; received_at: string }>;
   investigations: SyncInvestigation[];
+  /** Questions a cancelled application left open on this version. Accepting it answers them. */
+  doubts: Array<{ correction_request_id: string; item_codes: string[]; reason_code: string; raised_at: string }>;
   corrections: Array<RegistrationCorrectionRequest & { original_registration_version: number | null; note: string | null }>;
   answers: AnswerSheet[];
   customer_messages: { status: "available" | "unavailable";

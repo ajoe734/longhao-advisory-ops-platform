@@ -452,6 +452,8 @@ class RegistrationReview:
     reason_code: str | None
     ruleset_version: str
     created_at: datetime
+    # Correction requests a cancelled application left unanswered, and this acceptance explains.
+    settled_correction_ids: list[str] = field(default_factory=list)
 
     def to_api(self) -> dict[str, Any]:
         return {
@@ -463,6 +465,7 @@ class RegistrationReview:
             "item_codes": list(self.item_codes),
             "reason_code": self.reason_code,
             "ruleset_version": self.ruleset_version,
+            "settled_correction_ids": list(self.settled_correction_ids),
             "reviewed_at": wire_time(self.created_at),
         }
 
@@ -498,7 +501,8 @@ class RegistrationConflict:
     id: str
     tenant_id: str
     registration_id: str
-    kept_version: int
+    # The kept version it contradicts. None when it only differs from a late notification that was not kept.
+    kept_version: int | None
     event_id: str
     event_version: int
     code: str
@@ -571,6 +575,28 @@ CONTACT_MATCH = "verified_contact_match_requires_review"
 EVIDENCE_REQUESTED = "request_changes:"
 
 
+@dataclass(frozen=True)
+class MergeStatement:
+    """What one person said about a proposed pair, with the evidence they gave. It is never rewritten."""
+
+    role: str  # proposal or review
+    actor_id: str
+    reason_code: str
+    note: str | None
+    evidence_asset_ids: list[str]
+    created_at: datetime
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "actor_id": self.actor_id,
+            "reason_code": self.reason_code,
+            "note": self.note,
+            "evidence_asset_ids": list(self.evidence_asset_ids),
+            "recorded_at": wire_time(self.created_at),
+        }
+
+
 @dataclass
 class MergeCase:
     id: str
@@ -584,8 +610,7 @@ class MergeCase:
     status: str = "proposed"
     reviewer_id: str | None = None
     reviewer_evidence_asset_ids: list[str] = field(default_factory=list)
-    # Everyone who submitted evidence for the proposal, not only the first proposer.
-    contributor_ids: list[str] = field(default_factory=list)
+    statements: list[MergeStatement] = field(default_factory=list)
     decided_at: datetime | None = None
     executed_at: datetime | None = None
     created_at: datetime = field(default_factory=utc_now)
@@ -597,9 +622,14 @@ class MergeCase:
         return self.status == "rejected" and self.reason_code.startswith(EVIDENCE_REQUESTED)
 
     @property
+    def makers(self) -> set[str]:
+        """Everyone who submitted evidence for the proposal, not only the first proposer."""
+        return {self.proposer_id, *(row.actor_id for row in self.statements if row.role == "proposal")}
+
+    @property
     def contact_hint_only(self) -> bool:
         """Nobody has added identity evidence to the case M01 opened for a shared contact."""
-        return self.reason_code == CONTACT_MATCH and not set(self.contributor_ids) - {self.proposer_id}
+        return self.reason_code == CONTACT_MATCH and not any(row.role == "proposal" for row in self.statements)
 
     @property
     def api_status(self) -> str:

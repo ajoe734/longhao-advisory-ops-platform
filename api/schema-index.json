@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 426,
+  "schema_count": 427,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -281,6 +281,7 @@
     "MergeCasePage",
     "MergeImpact",
     "MergeImpactSide",
+    "MergeStatement",
     "Money",
     "NextActionRequest",
     "Opportunity",

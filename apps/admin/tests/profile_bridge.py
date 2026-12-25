@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/modules/customer_identity_application"))
 
-from test_ux5_profile_subflow_behavior import Desk, _asset, missing  # noqa: E402
+from test_ux5_profile_subflow_behavior import ADAPTER, INGRESS, Desk, _asset, missing  # noqa: E402
 
 
 class Website(Desk):
@@ -34,7 +34,13 @@ class Website(Desk):
             site.sent["answer_sha256"] = "c" * 64
         elif differs:
             site.sent["attachments"][0].update({"sha256": "c" * 64} if differs == "file" else {"size_bytes": 1})
+        site.events = {**getattr(site, "events", {}), version: site.sent}
         return {**self.deliver(site.sent), "customer": site.customer, "rid": site.rid}
+
+    def contradict(self, name, version):
+        """The website repeats an earlier event with other content. Returns how that was answered."""
+        event = {**self.sites[name].events[version], "answer_sha256": "d" * 64}
+        return self.send(ADAPTER, INGRESS, event).status_code
 
     def resend(self, name):
         """The website repeats its last event, as after a repaired transfer."""
