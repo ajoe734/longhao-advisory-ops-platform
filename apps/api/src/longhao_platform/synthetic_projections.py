@@ -138,9 +138,11 @@ def project_m01_application_version_to_m02_m03(world: SyntheticWorld, envelope: 
 
 
 def project_company_decision_to_m03(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
-    """Accepting a signed application also bumps customer.version in M01
-    (prospect/applicant -> active); M03's cached customer version must follow.
+    """Every company decision bumps application.version in M01, so a case returned
+    for correction can only be reassessed once M03 holds that version. Accepting
+    also bumps customer.version (prospect/applicant -> active).
     """
+    project_signed_application_to_m03(world, envelope)
     application_id = envelope["payload"].get("application_id")
     application = _m01_application(world, application_id) if application_id else None
     if application is None or not application.customer_id:

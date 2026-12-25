@@ -1278,6 +1278,45 @@ def test_uc04_b_n01_a_return_that_needs_no_new_signature_is_accepted_on_the_orig
     assert harness.accept_app(app_id, harness.model_package_id, sig_id, gates).body["contract_id"]
 
 
+def test_uc04_b_n01_a_suitability_return_is_reassessed_and_accepted_on_the_same_application(harness):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    sig_id = harness.sign_application("member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256)
+    gates = harness.complete_reviews("member-a", active["customer_id"], app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    harness.call("company-acceptor", "POST", f"/applications/{app_id}/company-acceptance", {
+        "decision": "request_changes", "package_version_id": harness.model_package_id, "customer_signature_id": sig_id,
+        "reason_code": "reassess", "correction_items": ["suitability"],
+    }, etag=current.etag)
+    harness.world.tick()
+
+    # The reviewer works from the version the application shows after the return.
+    current = harness.call("cms-operator", "GET", f"/applications/{app_id}")
+    reassessed = harness.call("suitability-reviewer", "POST", f"/applications/{app_id}/suitability-assessments", {
+        "kyc_submission_id": gates["kyc_submission_id"],
+        "questionnaire_version": "m03-suitability-questionnaire-v1",
+        "rule_version": "m03-suitability-rule-v1",
+        "service_codes": [MODEL_SERVICE_CODE],
+        "decision": "suitable",
+        "answers": [
+            {"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["medium"]},
+            {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "5"},
+        ],
+        "conditions": [],
+        "reason_code": "reassessed",
+        "next_review_due_at": _iso(harness.now + timedelta(days=180)),
+    }, etag=current.etag).body
+    harness.service("M03", "matching_inputs").set_profile_facts(
+        active["customer_id"], reassessed["id"], reassessed["version"], allowed_risks={"low", "moderate"}, restricted_markets=()
+    )
+    harness.world.tick()
+
+    assert harness.accept_app(app_id, harness.model_package_id, sig_id, gates, expect=(412,)).body["code"] == "stale_assessment"
+    accepted = harness.accept_app(app_id, harness.model_package_id, sig_id, {**gates, "suitability_assessment_id": reassessed["id"]})
+    assert accepted.body["contract_id"]
+
+
 @pytest.mark.xfail(
     strict=True,
     raises=SpecGap,
