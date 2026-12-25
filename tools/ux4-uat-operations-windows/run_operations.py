@@ -27,6 +27,7 @@ EXPECTED_TOOL_SHA = "6d0f8743eeb086827dec7559f3f8f829a19edeec"
 EXPECTED_UAT_PR = 120
 TOTAL_MANUAL_MATRIX_ITEMS = 159
 TOTAL_PROTOTYPE_NAV_ITEMS = 231
+README_REL_PATH = "tools/ux4-uat-operations-windows/README.md"
 
 STATES = ("entry", "normal", "exception", "return", "recovered")
 SCOPES: dict[str, tuple[str, ...]] = {
@@ -814,11 +815,331 @@ def collect(
     return exit_code
 
 
+def _run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=60,
+    )
+
+
+def _extract_single_match(pattern: str, text: str, label: str) -> re.Match[str]:
+    matches = list(re.finditer(pattern, text, flags=re.MULTILINE))
+    require(len(matches) == 1, f"expected exactly 1 {label} row in README, found {len(matches)}")
+    return matches[0]
+
+
+def parse_readme_evidence_record(readme_text: str) -> dict[str, object]:
+    tool_match = _extract_single_match(
+        r"^\|\s*工具基準／PR #120 候選 `C`\s*\|\s*`([0-9a-fA-F]+)`",
+        readme_text,
+        "pinned tool SHA",
+    )
+    tool_sha = tool_match.group(1)
+    require(
+        tool_sha == EXPECTED_TOOL_SHA,
+        f"README tool SHA mismatch: expected {EXPECTED_TOOL_SHA}, got {tool_sha}",
+    )
+
+    product_match = _extract_single_match(
+        r"^\|\s*受測產品合併版 `M`\s*\|\s*`([0-9a-fA-F]+)`",
+        readme_text,
+        "pinned product SHA",
+    )
+    product_sha = product_match.group(1)
+    require(
+        product_sha == EXPECTED_PRODUCT_SHA,
+        f"README product SHA mismatch: expected {EXPECTED_PRODUCT_SHA}, got {product_sha}",
+    )
+
+    commit_a_match = _extract_single_match(
+        r"^\|\s*收證提交（Commit A）\s*\|\s*`([^`]+)`\s*\|$",
+        readme_text,
+        "Commit A SHA",
+    )
+    evidence_sha = commit_a_match.group(1)
+
+    run_match = _extract_single_match(
+        r"^\|\s*Run／attempt\s*\|\s*\[(\d+)\]\([^)]+\)／(\d+)\s*\|$",
+        readme_text,
+        "Run/attempt",
+    )
+    run_id = int(run_match.group(1))
+    attempt = int(run_match.group(2))
+    require(run_id > 0 and attempt > 0, "README run_id and attempt must be positive integers")
+
+    receipt_match = _extract_single_match(
+        r"^\|\s*主控台 Operations Receipt SHA-256\s*\|\s*`([0-9a-f]{64})`\s*\|$",
+        readme_text,
+        "receipt SHA-256",
+    )
+    receipt_sha256 = receipt_match.group(1)
+
+    summary_match = _extract_single_match(
+        r"^\|\s*35 項結果統計\s*\|\s*\*\*`passed: (\d+)`、`failed: (\d+)`、`not_run: (\d+)`\*\*\s*\|$",
+        readme_text,
+        "35-item summary",
+    )
+    passed = int(summary_match.group(1))
+    failed = int(summary_match.group(2))
+    not_run = int(summary_match.group(3))
+    expected_ids = SCOPES["uc01-uc07"]
+    require(
+        passed + failed + not_run == len(expected_ids),
+        f"README summary total mismatch: {passed}+{failed}+{not_run} != {len(expected_ids)}",
+    )
+
+    exit_match = _extract_single_match(
+        r"^\|\s*`collect` 退出碼\s*\|\s*`([01])`（[^）]+）\s*\|$",
+        readme_text,
+        "collect exit code",
+    )
+    collect_exit_code = int(exit_match.group(1))
+    expected_exit = 1 if failed > 0 else 0
+    require(
+        collect_exit_code == expected_exit,
+        f"README collect exit code mismatch: failed={failed} requires exit {expected_exit}, got {collect_exit_code}",
+    )
+
+    row_pattern = re.compile(
+        r"^\|[ \t]*`(UC-0[1-7]\.(?:entry|normal|exception|return|recovered))`[ \t]*\|[ \t]*`(passed|failed|not_run)`[ \t]*\|[^\r\n]*\|[ \t]*([^|\r\n]+?)[ \t]*\|$"
+    )
+    item_statuses: dict[str, str] = {}
+    failed_items: list[dict[str, str]] = []
+    for line in readme_text.splitlines():
+        match = row_pattern.match(line)
+        if match is None:
+            continue
+        item_id, status, notes = match.group(1), match.group(2), match.group(3)
+        require(item_id not in item_statuses, f"duplicate item ID in README table: {item_id}")
+        item_statuses[item_id] = status
+        if status == "failed":
+            card_match = re.search(r"產品缺陷（`([^`]+)`）", notes)
+            require(
+                card_match is not None and card_match.group(1).strip() != "",
+                f"README failed item missing product card: {item_id}",
+            )
+            failed_items.append({"id": item_id, "product_card": card_match.group(1).strip()})
+
+    expected_set = set(expected_ids)
+    actual_set = set(item_statuses)
+    require(
+        actual_set == expected_set,
+        f"README 35-item table mismatch: missing={sorted(expected_set - actual_set)}, extra={sorted(actual_set - expected_set)}",
+    )
+    table_passed = sum(1 for s in item_statuses.values() if s == "passed")
+    table_failed = sum(1 for s in item_statuses.values() if s == "failed")
+    table_not_run = sum(1 for s in item_statuses.values() if s == "not_run")
+    require(
+        (table_passed, table_failed, table_not_run) == (passed, failed, not_run),
+        (
+            f"README summary ({passed}/{failed}/{not_run}) disagrees with item table "
+            f"({table_passed}/{table_failed}/{table_not_run})"
+        ),
+    )
+
+    return {
+        "evidence_sha": evidence_sha,
+        "tool_sha": tool_sha,
+        "product_sha": product_sha,
+        "run_id": run_id,
+        "attempt": attempt,
+        "receipt_sha256": receipt_sha256,
+        "collect_exit_code": collect_exit_code,
+        "summary": {
+            "total": len(expected_ids),
+            "passed": passed,
+            "failed": failed,
+            "not_run": not_run,
+            "remaining_manual_matrix_not_run": TOTAL_MANUAL_MATRIX_ITEMS - len(expected_ids),
+            "remaining_prototype_nav_not_run": TOTAL_PROTOTYPE_NAV_ITEMS,
+        },
+        "failed_items": failed_items,
+    }
+
+
+def evaluate_readme_only_skip(
+    repo_root: Path,
+    *,
+    head_sha: str,
+    candidate_sha: str,
+    product_sha: str,
+    uat_pr: int,
+    scope: str = "uc01-uc07",
+    event_name: str = "pull_request",
+    readme_rel_path: str = README_REL_PATH,
+    evidence_sha: str | None = None,
+) -> dict[str, object]:
+    check_sha_binding(candidate_sha, product_sha, uat_pr)
+    require(scope in SCOPES, f"unknown scope: {scope}")
+
+    def _no_skip(
+        reason: str,
+        *,
+        ev_sha: str | None = None,
+        changed: list[str] | None = None,
+        record: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "skip": False,
+            "reason": reason,
+            "head_sha": head_sha,
+            "evidence_sha": ev_sha,
+            "changed_files": changed if changed is not None else [],
+            "record": record,
+        }
+
+    if event_name != "pull_request":
+        return _no_skip(f"event_name {event_name!r} is not pull_request; never skip")
+    if scope != "uc01-uc07":
+        return _no_skip(f"scope {scope!r} is not uc01-uc07; never skip")
+    if HEX40.fullmatch(head_sha) is None:
+        return _no_skip(f"invalid head_sha format: {head_sha!r}")
+
+    shallow_proc = _run_git(repo_root, "rev-parse", "--is-shallow-repository")
+    if shallow_proc.returncode != 0 or shallow_proc.stdout.strip() != b"false":
+        return _no_skip("repository is shallow; full PR head history required")
+
+    current_head_proc = _run_git(repo_root, "rev-parse", "HEAD")
+    if current_head_proc.returncode != 0:
+        return _no_skip(f"failed to resolve HEAD: {current_head_proc.stderr.decode('utf-8', 'replace').strip()}")
+    current_head = current_head_proc.stdout.decode("utf-8", "replace").strip()
+    if current_head != head_sha:
+        return _no_skip(f"checked-out HEAD {current_head} does not match head_sha {head_sha}")
+
+    head_type_proc = _run_git(repo_root, "cat-file", "-t", head_sha)
+    if head_type_proc.returncode != 0 or head_type_proc.stdout.strip() != b"commit":
+        return _no_skip(f"head_sha is not a commit object: {head_sha}")
+
+    if evidence_sha is not None and HEX40.fullmatch(evidence_sha) is None:
+        return _no_skip(f"invalid evidence_sha format: {evidence_sha!r}", ev_sha=evidence_sha)
+
+    show_proc = _run_git(repo_root, "show", f"{head_sha}:{readme_rel_path}")
+    if show_proc.returncode != 0:
+        return _no_skip(f"unable to read {readme_rel_path} at {head_sha}")
+    try:
+        readme_text = show_proc.stdout.decode("utf-8")
+        record = parse_readme_evidence_record(readme_text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        return _no_skip(f"invalid README evidence record: {exc}", ev_sha=evidence_sha)
+
+    target_evidence_sha = evidence_sha if evidence_sha is not None else str(record["evidence_sha"])
+    if HEX40.fullmatch(target_evidence_sha) is None:
+        return _no_skip(
+            f"invalid evidence_sha format: {target_evidence_sha!r}",
+            ev_sha=target_evidence_sha,
+            record=record,
+        )
+    if target_evidence_sha == head_sha:
+        return _no_skip(
+            "evidence_sha equals head_sha; must be strict ancestor",
+            ev_sha=target_evidence_sha,
+            record=record,
+        )
+
+    ev_type_proc = _run_git(repo_root, "cat-file", "-t", target_evidence_sha)
+    if ev_type_proc.returncode != 0 or ev_type_proc.stdout.strip() != b"commit":
+        return _no_skip(
+            f"evidence_sha not found as commit: {target_evidence_sha}",
+            ev_sha=target_evidence_sha,
+            record=record,
+        )
+
+    anc_proc = _run_git(repo_root, "merge-base", "--is-ancestor", target_evidence_sha, head_sha)
+    if anc_proc.returncode != 0:
+        return _no_skip(
+            f"evidence_sha {target_evidence_sha} is not an ancestor of head_sha {head_sha}",
+            ev_sha=target_evidence_sha,
+            record=record,
+        )
+
+    diff_proc = _run_git(repo_root, "diff", "--name-only", "--no-renames", "-z", target_evidence_sha, head_sha)
+    if diff_proc.returncode != 0:
+        return _no_skip(
+            f"git diff failed between {target_evidence_sha} and {head_sha}",
+            ev_sha=target_evidence_sha,
+            record=record,
+        )
+    changed_files = [p for p in diff_proc.stdout.decode("utf-8").split("\x00") if p]
+    if changed_files != [readme_rel_path]:
+        if not changed_files:
+            return _no_skip(
+                "no changed files between evidence_sha and head_sha",
+                ev_sha=target_evidence_sha,
+                changed=changed_files,
+                record=record,
+            )
+        non_readme = [p for p in changed_files if p != readme_rel_path]
+        return _no_skip(
+            f"non-README changes between evidence_sha and head_sha: {non_readme}",
+            ev_sha=target_evidence_sha,
+            changed=changed_files,
+            record=record,
+        )
+
+    return {
+        "skip": True,
+        "reason": f"evidence_sha {target_evidence_sha} is an ancestor of head_sha {head_sha} and diff contains only {readme_rel_path}",
+        "head_sha": head_sha,
+        "evidence_sha": target_evidence_sha,
+        "changed_files": changed_files,
+        "record": record,
+    }
+
+
+def format_skip_summary(
+    decision: dict[str, object],
+    *,
+    scope: str,
+    uat_pr: int,
+    candidate_sha: str,
+    product_sha: str,
+) -> str:
+    record = decision["record"]
+    require(isinstance(record, dict), "missing README evidence record for skip summary")
+    summary = record["summary"]
+    require(isinstance(summary, dict), "missing summary in README evidence record")
+    failed_items = record["failed_items"]
+    require(isinstance(failed_items, list), "missing failed_items in README evidence record")
+    collect_exit = record["collect_exit_code"]
+    status_label = "失敗／紅燈" if collect_exit != 0 else "無失敗項"
+
+    lines = [
+        f"### UX4-UAT-DEV-7 operations on hosted Windows Edge ({scope}) — 已略過重複收證",
+        "",
+        "> **本次為略過重複收證（README-only 結果紀錄提交），略過不算通過。**",
+        "",
+        f"- PR head（Commit B）：`{decision['head_sha']}`",
+        f"- 依據收證提交（Commit A）：`{decision['evidence_sha']}`",
+        f"- 完整歷史核對：Commit A 為 PR head 祖先，且 `A..head` 差異僅含 `{README_REL_PATH}`",
+        f"- Commit A Run／attempt：`{record['run_id']}`／`{record['attempt']}`",
+        f"- Commit A Operations Receipt SHA-256：`{record['receipt_sha256']}`",
+        f"- Tool / PR 120 candidate C：`{candidate_sha}`",
+        f"- Product M：`{product_sha}`",
+        f"- UAT PR：#{uat_pr}",
+        f"- Commit A 實際 `collect` 退出碼：`{collect_exit}`（**收證工作{status_label}**）",
+        (
+            f"- Commit A 35 項統計：`passed: {summary['passed']}`、`failed: {summary['failed']}`、"
+            f"`not_run: {summary['not_run']}`（其餘 `{summary['remaining_manual_matrix_not_run']}` 項人工矩陣與 "
+            f"`{summary['remaining_prototype_nav_not_run']}` 項原型導覽仍為 `not_run`）"
+        ),
+    ]
+    if failed_items:
+        lines.append("- Commit A 失敗項目與對應原產品卡：")
+        for item in failed_items:
+            lines.append(f"  - `{item['id']}` — `{item['product_card']}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--verify", type=Path, help="verify an operations evidence folder offline")
     mode.add_argument("--output", type=Path, help="new output folder outside checkouts for capture")
+    mode.add_argument("--check-skip", type=Path, metavar="REPO_ROOT", help="check whether PR head is a README-only follow-up commit")
 
     parser.add_argument("--tool-root", type=Path, help="path to pinned tool checkout (capture mode)")
     parser.add_argument("--candidate-sha", required=True, help="pinned tool commit SHA")
@@ -832,7 +1153,41 @@ def main() -> int:
         action="store_true",
         help="verify integrity even when one or more items are recorded as failed",
     )
+    parser.add_argument("--head-sha", help="PR head commit SHA (--check-skip mode)")
+    parser.add_argument("--event-name", default="pull_request", help="GitHub event name (--check-skip mode)")
+    parser.add_argument("--evidence-sha", help="optional explicit Commit A SHA override (--check-skip mode)")
+    parser.add_argument("--summary-file", type=Path, help="append Markdown skip summary when skipping (--check-skip mode)")
     args = parser.parse_args()
+
+    if args.check_skip is not None:
+        if not args.head_sha:
+            parser.error("--check-skip requires --head-sha")
+        try:
+            decision = evaluate_readme_only_skip(
+                args.check_skip.resolve(),
+                head_sha=args.head_sha,
+                candidate_sha=args.candidate_sha,
+                product_sha=args.product_sha,
+                uat_pr=args.uat_pr,
+                scope=args.scope,
+                event_name=args.event_name,
+                evidence_sha=args.evidence_sha,
+            )
+            if decision["skip"] is True and args.summary_file is not None:
+                summary_md = format_skip_summary(
+                    decision,
+                    scope=args.scope,
+                    uat_pr=args.uat_pr,
+                    candidate_sha=args.candidate_sha,
+                    product_sha=args.product_sha,
+                )
+                with args.summary_file.open("a", encoding="utf-8") as fh:
+                    fh.write(summary_md)
+            print(json.dumps(decision, ensure_ascii=False))
+            return 0
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+            print(f"Rejected: {exc}", file=sys.stderr)
+            return 1
 
     if args.verify is not None:
         if not args.sha256:

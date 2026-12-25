@@ -34,6 +34,7 @@ jobs:
       PRODUCT_SHA: 7253c90065bbc2c5591360c4e25bb14255fe3efa
       UAT_PR: "120"
       SCOPE: ${{ inputs.scope || 'uc01-uc07' }}
+      RUNNER_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       PYTHONUTF8: "1"
     steps:
       # inspect_receipt.tool_revision() compares raw working-tree bytes with Git blobs.
@@ -42,33 +43,13 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.longpaths true
 
-      - name: Check out operations runner (PR head)
+      - name: Check out operations runner (PR head with full history)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           path: runner
-          persist-credentials: false
-
-      - name: Check out repository with full history for pinned tool
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: dev
-          path: tool
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Fetch dev and PR 120 head and pin tool worktree to C
-        working-directory: tool
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev
-          git fetch --no-tags origin refs/pull/120/head
-          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE_SHA"
-          git switch --detach "$CANDIDATE_SHA"
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-          test "$(git rev-parse --is-shallow-repository)" = false
-          test -z "$(git status --porcelain)"
-          git merge-base --is-ancestor "$PRODUCT_SHA" refs/remotes/origin/dev
-          test "$(git rev-parse "${CANDIDATE_SHA}^{tree}")" = "$(git rev-parse "${PRODUCT_SHA}^{tree}")"
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -82,7 +63,56 @@ jobs:
           node-version: "24.24.0"
           package-manager-cache: false
 
+      - name: Run offline negative and helper tests
+        run: |
+          set -euo pipefail
+          node --check runner/tools/ux4-uat-operations-windows/operations.mjs
+          python -X utf8 -B -m py_compile runner/tools/ux4-uat-operations-windows/run_operations.py
+          node --test runner/tools/ux4-uat-operations-windows/test_operations.mjs
+
+      - name: Check whether PR head is README-only follow-up to recorded evidence commit
+        id: skip_check
+        run: |
+          set -euo pipefail
+          python -X utf8 -B runner/tools/ux4-uat-operations-windows/run_operations.py \
+            --check-skip runner \
+            --head-sha "$RUNNER_HEAD_SHA" \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --product-sha "$PRODUCT_SHA" \
+            --uat-pr "$UAT_PR" \
+            --scope "$SCOPE" \
+            --summary-file "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/skip-decision.json"
+          cat "$RUNNER_TEMP/skip-decision.json"
+          skip=$(python -X utf8 -B -c 'import json, pathlib, sys; data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print("true" if data.get("skip") is True else "false")' "$RUNNER_TEMP/skip-decision.json")
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
+      - name: Check out repository with full history for pinned tool
+        if: steps.skip_check.outputs.skip != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: dev
+          path: tool
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch dev and PR 120 head and pin tool worktree to C
+        if: steps.skip_check.outputs.skip != 'true'
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev
+          git fetch --no-tags origin refs/pull/120/head
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE_SHA"
+          git switch --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain)"
+          git merge-base --is-ancestor "$PRODUCT_SHA" refs/remotes/origin/dev
+          test "$(git rev-parse "${CANDIDATE_SHA}^{tree}")" = "$(git rev-parse "${PRODUCT_SHA}^{tree}")"
+
       - name: Check environment and normalize long paths
+        if: steps.skip_check.outputs.skip != 'true'
         working-directory: tool
         run: |
           set -euo pipefail
@@ -113,15 +143,9 @@ jobs:
           echo "Node: $(node --version)"
           echo "npm: $(npm.cmd --version)"
 
-      - name: Run offline negative and helper tests
-        run: |
-          set -euo pipefail
-          node --check runner/tools/ux4-uat-operations-windows/operations.mjs
-          python -X utf8 -B -m py_compile runner/tools/ux4-uat-operations-windows/run_operations.py
-          node --test runner/tools/ux4-uat-operations-windows/test_operations.mjs
-
       - name: Collect UC operations evidence in headed Edge
         id: collect
+        if: steps.skip_check.outputs.skip != 'true'
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -135,7 +159,7 @@ jobs:
             --product-sha "$PRODUCT_SHA" \
             --uat-pr "$UAT_PR" \
             --scope "$SCOPE" \
-            --runner-sha "$GITHUB_SHA" \
+            --runner-sha "$RUNNER_HEAD_SHA" \
             --output "$RUNNER_TEMP/ux4-uat-operations/evidence" 2>&1 | tee "$RUNNER_TEMP/console.txt" || status=$?
           digest=$(sed -n 's/^Operations Receipt SHA-256 \([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$RUNNER_TEMP/console.txt" | head -n 1)
           echo "receipt=$digest" >> "$GITHUB_OUTPUT"
@@ -146,7 +170,7 @@ jobs:
             echo "- Tool / PR 120 candidate C: \`$CANDIDATE_SHA\`"
             echo "- Product M: \`$PRODUCT_SHA\`"
             echo "- UAT PR: #$UAT_PR"
-            echo "- Runner SHA: \`$GITHUB_SHA\`"
+            echo "- Runner PR head SHA: \`$RUNNER_HEAD_SHA\`"
             echo "- Scope: \`$SCOPE\`"
             echo "- \`run_operations.py\` exit code: $status"
             echo "- Operations Receipt SHA-256 (console): \`${digest:-missing}\`"
@@ -159,7 +183,7 @@ jobs:
 
       - name: Verify evidence bundle integrity with console digest
         id: verify
-        if: always() && steps.collect.outputs.receipt != ''
+        if: always() && steps.skip_check.outputs.skip != 'true' && steps.collect.outputs.receipt != ''
         env:
           RECEIPT_SHA: ${{ steps.collect.outputs.receipt }}
         run: |
@@ -181,7 +205,7 @@ jobs:
           exit "$status"
 
       - name: Record a failure outside the evidence
-        if: failure() || cancelled()
+        if: (failure() || cancelled()) && steps.skip_check.outputs.skip != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/ux4-uat-operations"
           {
@@ -196,7 +220,7 @@ jobs:
           cp -r "$LOCALAPPDATA/npm-cache/_logs" "$RUNNER_TEMP/ux4-uat-operations/npm-logs" || true
 
       - name: Upload the original evidence
-        if: always()
+        if: always() && steps.skip_check.outputs.skip != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ux4-uat-operations-windows-${{ github.run_id }}-${{ github.run_attempt }}

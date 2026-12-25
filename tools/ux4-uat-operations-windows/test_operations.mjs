@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   EXPECTED_PRODUCT_SHA,
@@ -398,4 +398,288 @@ test("rejects passed item missing original version in original_ids", () => {
       assert.match(res.stderr, /original version/i, `stderr mismatch for case: ${label}`);
     });
   }
+});
+
+const README_REL = "tools/ux4-uat-operations-windows/README.md";
+const WORKFLOW_REL = ".github/workflows/ux4-uat-operations-windows.yml";
+const OPS_MJS_REL = "tools/ux4-uat-operations-windows/operations.mjs";
+const RUN_PY_REL = "tools/ux4-uat-operations-windows/run_operations.py";
+
+function git(cwd, ...args) {
+  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(res.status, 0, `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+  return res.stdout.trim();
+}
+
+function makeReadmeFixture({
+  evidenceSha,
+  runId = 51788556931,
+  attempt = 1,
+  receiptSha = "4".repeat(64),
+  passed = 25,
+  failed = 4,
+  notRun = 6,
+  collectExit = 1,
+  includeCommitARow = true,
+  toolSha = EXPECTED_TOOL_SHA,
+  productSha = EXPECTED_PRODUCT_SHA,
+}) {
+  const failedMap = new Map([
+    ["UC-01.return", "UX4-PROFILE"],
+    ["UC-02.return", "UX4-CATALOG"],
+    ["UC-06.entry", "M06-AGORA-REVIEW / UX4-RESEARCH"],
+    ["UC-06.recovered", "UX4-RESEARCH / M07"],
+  ]);
+  const notRunSet = new Set([
+    "UC-01.recovered",
+    "UC-02.recovered",
+    "UC-03.exception",
+    "UC-03.recovered",
+    "UC-04.exception",
+    "UC-07.return",
+  ]);
+  const rows = SCOPES["uc01-uc07"].map(id => {
+    if (failedMap.has(id)) {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | **產品缺陷（\`${failedMap.get(id)}\`）**：詳見下節 |`;
+    }
+    if (notRunSet.has(id)) {
+      return `| \`${id}\` | \`not_run\` | \`tester\` | — | — | synthetic missing prerequisite |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  return [
+    "# Fixture README",
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${toolSha}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${productSha}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    ...(includeCommitARow ? [`| 收證提交（Commit A） | \`${evidenceSha}\` |`] : []),
+    `| Run／attempt | [${runId}](https://example.invalid/runs/${runId})／${attempt} |`,
+    `| 主控台 Operations Receipt SHA-256 | \`${receiptSha}\` |`,
+    `| 35 項結果統計 | **\`passed: ${passed}\`、\`failed: ${failed}\`、\`not_run: ${notRun}\`** |`,
+    `| \`collect\` 退出碼 | \`${collectExit}\`（synthetic status） |`,
+    "",
+    "## 35 項逐項結果",
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明／缺件／產品缺陷 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+function writeRepoFile(repoDir, relPath, content) {
+  const full = join(repoDir, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, "utf8");
+}
+
+function initSkipTestRepo(repoDir) {
+  git(repoDir, "init");
+  git(repoDir, "config", "user.name", "Test User");
+  git(repoDir, "config", "user.email", "test@example.invalid");
+  git(repoDir, "config", "core.autocrlf", "false");
+  writeRepoFile(repoDir, WORKFLOW_REL, "name: fixture\n");
+  writeRepoFile(repoDir, OPS_MJS_REL, "// ops v1\n");
+  writeRepoFile(repoDir, RUN_PY_REL, "# py v1\n");
+  writeRepoFile(repoDir, README_REL, "# initial\n");
+  git(repoDir, "add", ".");
+  git(repoDir, "commit", "-m", "Commit A");
+  const shaA = git(repoDir, "rev-parse", "HEAD");
+  return { shaA };
+}
+
+function runCheckSkip(repoDir, headSha, extraArgs = []) {
+  const res = spawnSync(
+    "python3",
+    [
+      "-B", RUN_OPERATIONS,
+      "--check-skip", repoDir,
+      "--head-sha", headSha,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", "uc01-uc07",
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return JSON.parse(res.stdout);
+}
+
+test("check-skip returns skip=true and writes failure-preserving summary for README-only Commit B", () => {
+  withTemp(repoDir => {
+    const { shaA } = initSkipTestRepo(repoDir);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit B README only");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    const summaryPath = join(repoDir, "summary.md");
+    const out = runCheckSkip(repoDir, shaB, ["--summary-file", summaryPath]);
+    assert.equal(out.skip, true, out.reason);
+    assert.equal(out.evidence_sha, shaA);
+    assert.deepEqual(out.changed_files, [README_REL]);
+    const summary = readFileSync(summaryPath, "utf8");
+    assert.ok(summary.includes(shaA));
+    assert.ok(summary.includes("51788556931"));
+    assert.ok(summary.includes("4".repeat(64)));
+    assert.ok(summary.includes("略過不算通過"));
+    assert.ok(summary.includes("失敗"));
+    for (const [id, card] of [
+      ["UC-01.return", "UX4-PROFILE"],
+      ["UC-02.return", "UX4-CATALOG"],
+      ["UC-06.entry", "M06-AGORA-REVIEW / UX4-RESEARCH"],
+      ["UC-06.recovered", "UX4-RESEARCH / M07"],
+    ]) {
+      assert.ok(summary.includes(id), `summary missing ${id}`);
+      assert.ok(summary.includes(card), `summary missing ${card}`);
+    }
+  });
+});
+
+test("check-skip rejects non-ancestor and missing Commit A SHAs", () => {
+  withTemp(repoDir => {
+    const { shaA } = initSkipTestRepo(repoDir);
+    git(repoDir, "checkout", "-b", "sibling");
+    writeRepoFile(repoDir, OPS_MJS_REL, "// sibling change\n");
+    git(repoDir, "add", OPS_MJS_REL);
+    git(repoDir, "commit", "-m", "Sibling commit");
+    const shaOther = git(repoDir, "rev-parse", "HEAD");
+    git(repoDir, "checkout", shaA);
+    git(repoDir, "checkout", "-b", "main-line");
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaOther }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit B citing sibling");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    const nonAncestor = runCheckSkip(repoDir, shaB);
+    assert.equal(nonAncestor.skip, false);
+    assert.match(nonAncestor.reason, /not an ancestor/i);
+
+    const missingSha = "f".repeat(40);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: missingSha }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit C citing missing SHA");
+    const shaC = git(repoDir, "rev-parse", "HEAD");
+    const missing = runCheckSkip(repoDir, shaC);
+    assert.equal(missing.skip, false);
+    assert.match(missing.reason, /not found/i);
+  });
+});
+
+test("check-skip rejects malformed SHAs and missing Commit A row", () => {
+  const badShas = [
+    { label: "short sha", value: "1234567890ab" },
+    { label: "uppercase sha", value: "A".repeat(40) },
+    { label: "non-hex sha", value: "g".repeat(40) },
+  ];
+  for (const { label, value } of badShas) {
+    withTemp(repoDir => {
+      initSkipTestRepo(repoDir);
+      writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: value }));
+      git(repoDir, "add", README_REL);
+      git(repoDir, "commit", "-m", `bad ${label}`);
+      const shaB = git(repoDir, "rev-parse", "HEAD");
+      const out = runCheckSkip(repoDir, shaB);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /invalid.*sha/i, label);
+    });
+  }
+  withTemp(repoDir => {
+    initSkipTestRepo(repoDir);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: "a".repeat(40), includeCommitARow: false }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "missing Commit A row");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+    const out = runCheckSkip(repoDir, shaB);
+    assert.equal(out.skip, false);
+    assert.match(out.reason, /README/i);
+  });
+  withTemp(repoDir => {
+    initSkipTestRepo(repoDir);
+    const out = runCheckSkip(repoDir, "not-a-sha");
+    assert.equal(out.skip, false);
+    assert.match(out.reason, /invalid head_sha/i);
+  });
+});
+
+test("check-skip rejects README changes accompanied by tool, workflow, or other files", () => {
+  const extraFiles = [
+    { label: "operations.mjs", rel: OPS_MJS_REL, content: "// ops v2\n" },
+    { label: "run_operations.py", rel: RUN_PY_REL, content: "# py v2\n" },
+    { label: "workflow", rel: WORKFLOW_REL, content: "name: fixture v2\n" },
+    { label: "other doc", rel: "docs/note.md", content: "unrelated\n" },
+  ];
+  for (const { label, rel, content } of extraFiles) {
+    withTemp(repoDir => {
+      const { shaA } = initSkipTestRepo(repoDir);
+      writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
+      writeRepoFile(repoDir, rel, content);
+      git(repoDir, "add", README_REL, rel);
+      git(repoDir, "commit", "-m", `README plus ${label}`);
+      const shaB = git(repoDir, "rev-parse", "HEAD");
+      const out = runCheckSkip(repoDir, shaB);
+      assert.equal(out.skip, false, label);
+      assert.match(out.reason, /non-README changes/i, label);
+    });
+  }
+});
+
+test("check-skip enforces same-commit, event, scope, shallow history, and README consistency", () => {
+  withTemp(baseDir => {
+    const repoDir = join(baseDir, "repo");
+    mkdirSync(repoDir);
+    const { shaA } = initSkipTestRepo(repoDir);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit B");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+
+    const sameCommit = runCheckSkip(repoDir, shaB, ["--evidence-sha", shaB]);
+    assert.equal(sameCommit.skip, false);
+    assert.match(sameCommit.reason, /equals head_sha/i);
+
+    const dispatch = runCheckSkip(repoDir, shaB, ["--event-name", "workflow_dispatch"]);
+    assert.equal(dispatch.skip, false);
+    assert.match(dispatch.reason, /pull_request/i);
+
+    const partialScopeRes = spawnSync(
+      "python3",
+      [
+        "-B", RUN_OPERATIONS,
+        "--check-skip", repoDir,
+        "--head-sha", shaB,
+        "--candidate-sha", EXPECTED_TOOL_SHA,
+        "--product-sha", EXPECTED_PRODUCT_SHA,
+        "--uat-pr", String(EXPECTED_UAT_PR),
+        "--scope", "uc01",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(partialScopeRes.status, 0, partialScopeRes.stderr);
+    const partialScope = JSON.parse(partialScopeRes.stdout);
+    assert.equal(partialScope.skip, false);
+    assert.match(partialScope.reason, /uc01-uc07/i);
+
+    const shallowDir = join(baseDir, "shallow");
+    git(baseDir, "clone", "--depth", "1", pathToFileURL(repoDir).href, shallowDir);
+    const shallowHead = git(shallowDir, "rev-parse", "HEAD");
+    const shallowOut = runCheckSkip(shallowDir, shallowHead);
+    assert.equal(shallowOut.skip, false);
+    assert.match(shallowOut.reason, /shallow/i);
+
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA, collectExit: 0 }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Inconsistent README");
+    const shaInconsistent = git(repoDir, "rev-parse", "HEAD");
+    const inconsistentOut = runCheckSkip(repoDir, shaInconsistent);
+    assert.equal(inconsistentOut.skip, false);
+    assert.match(inconsistentOut.reason, /exit code mismatch/i);
+  });
 });
