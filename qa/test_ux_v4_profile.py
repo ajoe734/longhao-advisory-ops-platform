@@ -199,15 +199,43 @@ def test_legendflow_registration_replay_distinguishes_all_exception_states_and_r
     assert latest.json()["state"] == "data_inconsistent"
     assert latest.json()["answer_sha256"] == "a" * 64
 
-    correction = client.post(
-        f"/api/v1/legendflow/registrations/{registration_id}/correction-requests",
-        json={"requested_fields": ["risk_tolerance"], "reason_code": "answer_hash_mismatch"},
-        headers={**auth("cms-operator"), "Idempotency-Key": "ux4-correction-001", "If-Match": '"4"'},
+    def request_correction(key: str, etag: str):
+        return client.post(
+            f"/api/v1/legendflow/registrations/{registration_id}/correction-requests",
+            json={"requested_fields": ["risk_tolerance"], "reason_code": "answer_hash_mismatch"},
+            headers={**auth("cms-operator"), "Idempotency-Key": key, "If-Match": etag},
+        )
+
+    # UC-01-B: a hash mismatch may be a sync fault, so the customer is not asked until the source is known to be damaged.
+    world = existing_world(runtime)
+    before = world.modules["M01"].repository.snapshot()
+    notices = dict(world.service("M01", "correction_adapter").requests)
+    refused = request_correction("ux4-correction-early", latest.headers["etag"])
+    assert (refused.status_code, refused.json()["code"]) == (409, "source_check_required")
+    after = world.modules["M01"].repository.snapshot()
+    assert after.correction_requests == before.correction_requests
+    assert not [row for row in after.correction_requests.values() if row.registration_id == registration_id]
+    assert after.jobs == before.jobs
+    assert world.service("M01", "correction_adapter").requests == notices
+
+    investigation = client.post(
+        f"/api/v1/legendflow/registrations/{registration_id}/sync-investigations",
+        json={"reason_code": "answer_hash_mismatch"},
+        headers={**auth("cms-operator"), "Idempotency-Key": "ux4-investigation-001", "If-Match": latest.headers["etag"]},
     )
+    assert investigation.status_code == 201
+    resolved = client.post(
+        f"/api/v1/legendflow/sync-investigations/{investigation.json()['id']}/resolution",
+        json={"outcome": "source_damaged", "reason_code": "source_confirmed_damaged"},
+        headers={**auth("platform-admin"), "Idempotency-Key": "ux4-investigation-002", "If-Match": investigation.headers["etag"]},
+    )
+    assert resolved.status_code == 200
+
+    current = client.get(f"/api/v1/legendflow/registrations/{registration_id}", headers=auth("cms-operator"))
+    correction = request_correction("ux4-correction-001", current.headers["etag"])
     assert correction.status_code == 202
     correction_id = correction.json()["id"]
 
-    world = existing_world(runtime)
     state = world.modules["M01"].repository.snapshot()
     originals = state.registrations[(world.tenant_id, registration_id, 3)]
     assert originals.answer_sha256 == answer["sha256"]
