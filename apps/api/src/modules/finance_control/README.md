@@ -17,7 +17,7 @@
 ## 外部狀態（NOT_CONNECTED）
 
 - 真實金流／退款 provider、銀行對帳檔解析、會計 ERP 接口均為 `NOT_CONNECTED`；本模組只提供 `RefundProviderPort`/`SettlementStatementPort` 與 local fake，沒有呼叫或修改任何外部系統。
-- `create_payment_intent` 在沒有 `invoice_id` 時，`customer_id` 由 `application_id` 以 deterministic uuid5 占位推導（`_placeholder_customer_id`），待 M01/M02 的 application→customer 解析 adapter 到位後需改為權威查詢，目前以 `NOT_CONNECTED` 標記。
+- `create_payment_intent` 在沒有 `invoice_id` 時，`customer_id` 由 `application_id` 以 deterministic uuid5 占位推導（`_placeholder_customer_id`）。這只用於記憶體組裝，PostgreSQL 組裝改查 `customer.application`，查無申請則回 422。
 - `finance.payment_intent` 不是資料字典中的獨立表；本實作把 intent 階段直接映射為 `finance.payment` 的 `pending` 狀態列，`checkout_url`/`expires_at`/`method`/`return_route` 屬本模組新增的操作型欄位（非資料字典列舉值變更），詳見 `database/proposals/M14/contract-changes.md`。
 - `Refund.state == "closed"` 目前沒有對應的公開 API 可達；24 個 operationId 中沒有 `close_refund`，`accounting_adjusted` 是本模組目前的終態，`closed` 保留給未來的歸檔批次工作（如實作則需契約變更）。
 - `run_revenue_recognition` 的例外偵測目前只覆蓋「契約已終止但服務期跨過終止日」一種情境；settlement 對帳只偵測 `unmatched_settlement`/`duplicate`/`amount_mismatch`，`fee_mismatch`/`timing` 尚未有可靠輸入來源，保留於 `automation.py` 的提示詞彙但判定邏輯待後續資料來源到位。
@@ -28,4 +28,6 @@
 
 ## 整合者需提供
 
-shared PostgreSQL repository/UoW、FastAPI auth context resolver、真實 payment/refund provider adapter、銀行結算檔解析服務、會計 ERP adapter、object evidence adapter、metrics exporter，以及套用 `database/proposals/M14` 後的 migration 編號。
+PostgreSQL 儲存已由 `postgres_repository.py` 提供。宿主在模組探索前設定 `runtime.m14_host = M14Host(PostgresRepository(dsn), ...)`，DSN 登入須為 `longhao_m14` 成員、非 superuser 且受 RLS 限制。組裝後的服務在 `runtime.m14_finance_control`，供 worker 使用。沒有設定時沿用記憶體組裝，production 會把 M14 標為 `broken`。
+
+其餘仍待提供：真實 payment/refund provider adapter、銀行結算檔解析服務、會計 ERP adapter、object evidence adapter、metrics exporter，會計匯出檔儲存（`ExportFilePort`）、稽核讀取角色，以及 `database/proposals/M14` 與[補充 SQL](../../../../../database/proposals/ux-v5/ledger/finance-control-persistence.sql) 的正式 migration 編號。

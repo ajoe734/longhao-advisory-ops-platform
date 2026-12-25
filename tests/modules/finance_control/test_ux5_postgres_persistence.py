@@ -452,6 +452,23 @@ def test_two_reviewers_post_one_batch(desk):
     assert len(desk.state.journals) == len(desk.state.revenue_recognitions) == 1
 
 
+def test_a_row_changed_outside_the_tenant_lock_is_not_overwritten(desk):
+    """Maintenance SQL does not take the module's lock, so the version in the UPDATE is the last guard."""
+    desk.activate()
+    desk.paid([(1, "100", "5")], "TWD", "psp-1")
+    run = desk.calculate()
+
+    def reject(state):
+        assert desk.pg.admin("UPDATE finance.revenue_run SET updated_at = now() WHERE id = %s RETURNING version", (run["id"],)) == [(2,)]
+        row = state.revenue_runs[TENANT, run["id"]]
+        row.status, row.version = "failed", 2
+
+    with pytest.raises(StaleVersionError):
+        desk.tenant.atomic(reject)
+    kept = desk.state.revenue_runs[TENANT, run["id"]]
+    assert (kept.status, kept.version) == ("review_pending", 2)
+
+
 @pytest.mark.parametrize("step", ["_flush_billing", "_flush_messages", "_flush_receipts"])
 def test_a_failure_while_writing_leaves_nothing_and_the_same_command_succeeds_later(desk, monkeypatch, step):
     invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-1")
