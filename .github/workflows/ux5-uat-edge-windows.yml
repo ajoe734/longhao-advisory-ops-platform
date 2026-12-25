@@ -132,7 +132,7 @@ jobs:
           missing=()
           [ -s "$out/evidence/receipt.json" ] || missing+=(receipt.json)
           for width in 1280 1440 1600; do
-            compgen -G "$out/evidence/*-$width.png" > /dev/null || missing+=("$width.png")
+            [ -n "$(find "$out/evidence" -name "*-$width.png" -size +0c)" ] || missing+=("$width.png")
           done
           log "missing originals: ${missing[*]:-none}"
 
