@@ -860,6 +860,7 @@ class AmlCftService:
         related = {} if self._is_scoped_auditor(context) else {
             "original_decision": reviews.original_decision(state, case),
             "neutral_status": self._neutral_status(state, case),
+            "customer_submission": self._customer_submission(state, case),
         }
         return {
             **case.to_api(self._case_actions(case, context)),
@@ -900,6 +901,20 @@ class AmlCftService:
 
     def _preview(self, tenant_id: str, asset_id: str | None) -> str | None:
         return self.evidence.restricted_preview(tenant_id, asset_id) if asset_id else None
+
+    def _customer_submission(self, state: StoreState, case: AmlCaseFile) -> dict[str, Any] | None:
+        """The customer's latest own filing, to check against the open request. Showing it adopts nothing."""
+        ref = state.declaration_by_application.get((case.tenant_id, case.application_id))
+        if ref is None:
+            return None
+        row = state.declarations[(case.tenant_id, ref)]
+        return {
+            "version": row.version, "state": row.state, "received_at": wire_time(row.received_at),
+            "documents": [
+                {"asset_id": asset_id, "text": self._preview(case.tenant_id, asset_id)}
+                for asset_id in dict.fromkeys([row.restricted_answer_asset_id, *row.restricted_document_ids])
+            ],
+        }
 
     def _neutral_status(self, state: StoreState, case: AmlCaseFile) -> dict[str, Any] | None:
         """What the business sees, and whether that decision has left this module yet."""

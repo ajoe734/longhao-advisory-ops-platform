@@ -215,6 +215,35 @@ def test_s17_2_request_restrict_and_leave_other_services_alone(scenario, respons
     assert not s.world.failures
 
 
+def test_s17_2_customer_supplement_reaches_the_case_without_being_adopted(scenario, response_validator):
+    s, config = scenario
+    entry, case_id = restricted_case(s, config)
+    application = entry["application_id"]
+    act(s, case_id, "request_edd", requested_items=["source_of_funds"], due_at=iso(s.now + timedelta(days=3)))
+    requested = read_case(s, case_id)
+    filed = state_of(s).declarations[(s.world.tenant_id, state_of(s).declaration_by_application[(s.world.tenant_id, application)])]
+    supplement = restricted(s, "合成客戶補件：資金來源說明")
+    s.call("member-a", "POST", f"/applications/{application}/aml-declarations", {
+        "form_version": filed.form_version, "declaration_consent_id": filed.declaration_consent_id,
+        "restricted_answer_asset_id": filed.restricted_answer_asset_id, "restricted_document_ids": [supplement],
+        "customer_signature_id": filed.customer_signature_id,
+    }, etag=f'"{filed.version}"')
+
+    current = read_case(s, case_id)
+    validate_response(response_validator, "AmlCase", current.body)
+    submission = current.body["customer_submission"]
+    assert (submission["version"], submission["state"]) == (filed.version + 1, "received")
+    assert submission["received_at"] > requested.body["actions"][-1]["occurred_at"]
+    assert submission["documents"][-1] == {"asset_id": supplement, "text": "合成客戶補件：資金來源說明"}
+    # Arriving is not adopting: an officer still has to cite it, and nothing was decided.
+    assert current.etag == requested.etag and supplement not in current.body["restricted_evidence_ids"]
+    assert check_status(s, "sales", application) == "pending"
+    act(s, case_id, "record_investigation", note=supplement)
+    assert supplement in read_case(s, case_id).body["restricted_evidence_ids"]
+    for persona in ("sales", "service-agent", "finance-operator"):
+        s.call(persona, "GET", f"/aml/cases/{case_id}", expect=(403,))
+
+
 @pytest.mark.parametrize(("command", "body", "field"), [
     ("action", {"action": "record_investigation", "requested_items": ["source_of_funds"]}, "requested_items"),
     ("action", {"action": "request_edd", "requested_items": ["suspicious_transaction"]}, "requested_items"),

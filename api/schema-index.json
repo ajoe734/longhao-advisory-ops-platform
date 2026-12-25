@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 446,
+  "schema_count": 447,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -17,6 +17,7 @@
     "AmlCaseScreening",
     "AmlCheckStatus",
     "AmlCheckStatusList",
+    "AmlCustomerSubmission",
     "AmlDecisionRequest",
     "AmlDeclarationReceipt",
     "AmlDeclarationRequest",

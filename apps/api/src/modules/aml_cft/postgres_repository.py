@@ -205,10 +205,7 @@ class _Unit:
                 self.check_run(state, run)
                 state.automation_runs[self.tenant, run.id] = run
         if area == "declarations":
-            for row in self.rows("SELECT * FROM aml.declaration_receipt WHERE tenant_id=%s"):
-                d = AmlDeclaration(**row)
-                state.declarations[self.tenant, d.id] = d
-                state.declaration_by_application[self.tenant, d.application_id] = d.id
+            self.load_declarations(state, "SELECT * FROM aml.declaration_receipt WHERE tenant_id=%s")
         if area == "inbox":
             for row in self.rows("SELECT * FROM core.inbox WHERE tenant_id=%s AND consumer='M04'"):
                 i = InboxReceipt(**_values(InboxReceipt, row))
@@ -326,11 +323,19 @@ class _Unit:
         """):
             state.filing_states[self.tenant, r["case_id"]] = (r["revision"], r["state"])
 
+    def load_declarations(self, state, query, *params):
+        for row in self.rows(query, *params):
+            d = AmlDeclaration(**row)
+            state.declarations[self.tenant, d.id] = d
+            state.declaration_by_application[self.tenant, d.application_id] = d.id
+
     def load_related(self, state):
-        """The application's decisions, for the original restriction and its delivery."""
+        """The application's decisions, their delivery and the customer's own latest filing."""
         case = state.cases.get((self.tenant, self.scope.case_id))
         if not case:
             return
+        self.load_declarations(state, "SELECT * FROM aml.declaration_receipt WHERE tenant_id=%s AND application_id=%s",
+                               case.application_id)
         for row in self.rows("""SELECT * FROM aml.business_clearance WHERE tenant_id=%s AND application_id=%s
                                 ORDER BY version,created_at,id""", case.application_id):
             c = BusinessClearance(**row)

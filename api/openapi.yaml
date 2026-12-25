@@ -18474,6 +18474,10 @@ components:
           anyOf:
           - $ref: '#/components/schemas/AmlNeutralStatus'
           - type: 'null'
+        customer_submission:
+          anyOf:
+          - $ref: '#/components/schemas/AmlCustomerSubmission'
+          - type: 'null'
       required:
       - id
       - tenant_id
@@ -18689,6 +18693,39 @@ components:
       - decided_at
       - expires_at
       - delivery
+    AmlCustomerSubmission:
+      type: object
+      additionalProperties: false
+      properties:
+        version: *id017
+        state:
+          type: string
+          enum:
+          - received
+          - requires_information
+        received_at: *id015
+        documents:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              asset_id: *id001
+              text:
+                anyOf:
+                - type: string
+                  maxLength: 4000
+                - type: 'null'
+            required:
+            - asset_id
+            - text
+          minItems: 1
+          maxItems: 31
+      required:
+      - version
+      - state
+      - received_at
+      - documents
     AmlThirdPartyPaymentReference:
       type: object
       additionalProperties: false

@@ -499,6 +499,20 @@ def test_declaration_has_its_own_cas_and_receipt(pg):
     with pytest.raises(StaleVersionError):
         pg.service().submit_aml_declaration(OFFICER, APP, body, expected_version=1, idempotency_key="declare-3")
 
+    # UX5-AML: the open case shows that latest filing. An audit grant for the case does not include it.
+    either = SimpleNamespace(service=pg.service, provider=FakeScreeningProvider())
+    hit = _start(either)
+    _dispatch(either)
+    _report(either, hit, "possible_match")
+    case, = pg.service().list_aml_cases(OFFICER, view="new_match").data["items"]
+    shown = pg.service().get_aml_case(OFFICER, case["id"]).data["customer_submission"]
+    assert (shown["version"], shown["state"]) == (2, "received")
+    assert [row["asset_id"] for row in shown["documents"]] == [HIT, NOTE]
+    auditor = replace(OFFICER, roles=frozenset({"internal_auditor"}))
+    pg.service().grant_case_read(REVIEWER, case["id"], auditor.actor_id, reason_code="fixture",
+                                 expires_at=utc_now() + timedelta(hours=1))
+    assert "customer_submission" not in pg.service().get_aml_case(auditor, case["id"]).data
+
 
 # UC-17-D-E01 (G3): a provider timeout after a supervisor decision, on both stores.
 
