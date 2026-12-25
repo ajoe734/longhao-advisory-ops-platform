@@ -310,19 +310,20 @@ S04.1 的 KYC、適合度阻塞項只顯示負責人。這兩項原工作的讀�
 | --- | --- |
 | [51697309387](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51697309387)／`f43097741c7baad051e80372c0872d72468a440b` | DOM 3447 passed、2 failed：S04.3 抽屜在兩種寬度都橫向捲動。`qa` 305 passed、1 failed：`test_ui_registry.py` 的承接狀態介面。兩項都已修正 |
 | [51700107168](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700107168)／`c34a937ce2b7021748e1cbd3d150af63263a6f12` | `ux5-uat`、PG16 與瀏覽器收證 job 通過。DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900 與 1280×800。`qa` 通過。模組套件 3 failed，見下 |
+| [51719362607](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51719362607)／`22dd6d1775d7247804d327b426f38e47473f7745` | 六個 job 全部通過，含 `origin/dev@d273b389`。`ux5-uat` pytest 1182 passed；DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900；`qa` 306 passed；PG16 共 1486 項、0 skipped。模組套件無失敗：`ux5_subscription` 32 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed（屬 `UX5-REFUND`）；`customer_identity_application` 219 passed、22 xfailed（屬 `UX5-PROFILE`） |
 
-`c34a937c` 的 3 項模組失敗：
+`c34a937c` 的 3 項模組失敗，都已在 `22dd6d17` 消除：
 
 - `customer_identity_application/test_ui_contract.py::test_application_queue_failure_retry_and_customer_context`：客戶作業員同時看到 M01 佇列與新清單。已改為只給契約營運與承接人，本機重跑 20 passed。
 - `refund/test_ux5_refund_subflow_behavior.py::test_gap_a_e02_the_original_request_time_is_kept`：缺口 G6 已由本卡修復，`strict xfail` 因此回報 XPASS。
 - `refund/test_ux5_refund_subflow_behavior.py::test_gap_a_n01_a_future_end_date_keeps_the_service_until_then`：缺口 G1 已由本卡修復，但前置斷言仍要求登記當下 `terminated_at` 等於未來日期。正確值在 `termination_effective_at`，到期後才寫入 `terminated_at`。
 
-後兩項須更新 `tests/modules/refund/` 的測試與缺口文件。該目錄不在本卡寫入範圍，本卡未修改。更新前模組套件不會全綠，因此不送審。
+後兩項在寫入範圍補上後，由 `3be43fdb` 改為驗證正確終態，見[退款子流程文件的修復紀錄](../refund/ux5-refund-subflow-behavior.md#修復紀錄g1g6)。
 
 ### 8.7 尚未完成
 
-- G4，等待 PR #558 合併與寫入範圍。
-- `tests/modules/refund/` 兩項測試更新（見 8.6），等待寫入範圍。
+- G4，等待 PR #558 合併與寫入範圍。本卡的測試中只剩這項以 `strict xfail` 鎖定。
+- 與 `origin/dev@9c8f22a1`（#570，公開檢查改為拒絕外部、絕對與失效的符號連結）合併後的檢查尚未執行。本分支沒有追蹤任何符號連結；G4 開工時同步 dev 再跑。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
 - 申辦綁定與開通同步仍在記憶體。DEV-5 提案尚無 `backfilled_at`、`next_check_at`、`escalation_required_at`、`retried_at` 欄位。
 - 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
