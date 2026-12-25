@@ -2,7 +2,7 @@
 
 接回母卡 [UX5-SUBSCRIPTION](../../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 第 4 節的 UC-04-A 至 UC-04-D（對應 W01 至 W04）及差異表；規格另據 [UC_04.txt](../../../docs/ux-v5/text/UC_04.txt)。本卡只新增兩個指定檔案（本文件與 [test_ux5_subflow_behavior.py](test_ux5_subflow_behavior.py)），未修改任何產品程式、既有測試、`qa/`、`tests/modules/subscriptions/`、`tests/modules/contracts_entitlements/` 或 CI。
 
-**本文件第 1 至 6 節保留 DEV-6 當時的基準、命令與結果。G3、G6a、G7、G8 之後已由母卡修復，修復紀錄見[第 7 節](#7-母卡修復紀錄g3g6ag7g8-與-checkout-一般錯誤)，現況與差異表見[第 8 節](#8-差異表uc-04-與-s041-至-s043)。**
+**本文件第 1 至 6 節保留 DEV-6 當時的基準、命令與結果。G3、G6a、G7、G8 之後已由母卡修復，修復紀錄見[第 7 節](#7-母卡修復紀錄g3g6ag7g8-與-checkout-一般錯誤)，現況與差異表見[第 8 節](#8-差異表uc-04-與-s041-至-s043)。原 G4 案例 `gap_g4_cannot_revise_*` 修復後改名為 `b_e01_a_returned_signature_can_be_signed_again_*`。**
 
 **13 個案例（4 個正常、9 個例外）均有具名實跑測試，對照規格仍有 9 項產品缺口（G1 至 G9，其中 G6 拆為 G6a、G6b，共 10 個 `strict xfail`，另計且不算作通過）。`B-E02` 的通過測試只涵蓋注入付款條件後的 M02 反應，原款項關聯與退款完成未驗證（見第 3 節與 5.1）。** 原卡 `UX5-SUBSCRIPTION` 的狀態、候選、瀏覽器畫面證據、`UX5-FOUNDATION` 前置及外部驗收全部保留；專用工作區的 `ProgressPanel` 草稿不屬本次交付，未重套。
 
@@ -207,7 +207,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | B-1 定位阻塞項，一般角色只見中性限制 | 需修改：只有分欄，沒有阻塞項與清單，須自行輸入申辦 ID | 已補：`waiting_on`、案件摘要與依下一處理人分類的清單。清單給契約營運與承接人，客戶作業員沿用 M01 申請佇列 | Q；D 案件摘要、清單 |
 | B-2 判斷補正或不承接，列明修正項 | 缺：只有理由代碼 | 已補：退回必須列補正項目，每項有負責人 | Q；D `a return names *` |
 | B-3 確認對客內容與已收款處理 | 缺 | 已補：對客說明預覽、原款項編號與處理原則 | D |
-| B-4 補正後回原案重評，或結束並連原款項 | 需修改（G4、G5） | G5 已補 M02 部分。退回適合度後可在原案重評（8.4.2）。**G4 未修**，見 8.4 | P `b_n01_a_suitability_return_*`、`b_e02_*`；G4 為 `strict xfail` |
+| B-4 補正後回原案重評，或結束並連原款項 | 需修改（G4、G5、G11） | 已補：更正要求由 M01 向客戶提出，新版核對後在原案承接；條款或簽署退回後可在原案改選、重評並重簽（8.4）。G5 已補 M02 部分 | P `b_n01_*`、`b_e01_*`、`b_e02_*`；D |
 | B-5 回覆結果與未受影響服務 | 缺 | 已補：會員進度頁顯示公司回覆與其他有效契約。**尚無主動通知** | Q；D |
 | C-1 內部權益與前台分欄 | 已符合 | 沿用 | P `c_n01`；S |
 | C-2 查原開通事件 | 需修改（G7） | 已補原事件識別與自動查詢計畫。人工只能經「恢復原開通事件」查來源：有回執就回補，未確認未執行就拒絕重送 | P `c_e01_*`；S |
@@ -226,7 +226,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | --- | --- | --- |
 | A-E01 簽署缺失或版本錯誤 | 已符合：區分待簽、待查、未成立，可查原簽署 | P `a_e01_*`；D |
 | A-E02 起始日未到 | 已符合：到期自動重驗後啟用一次 | P `a_e02_*`；S |
-| B-E01 補正期間改服務 | **部分符合**：舊版不可承接；因條款或簽署退回的原簽署也不可承接（8.4.1）。原案改版與重簽受 G4 阻擋 | P `b_e01_*`；D `a signature returned *` |
+| B-E01 補正期間改服務 | 已符合：原案改版後須重評適合度並重簽；前版簽署、評估、版本與遲到結果都不能用於新版（8.4） | P `b_e01_*`；D `a member chooses other terms *` |
 | B-E02 已付款但不承接 | 已符合 M02 範圍：保留原款項並建立一筆退款評估。無契約款項的 M14 退款仍受 `payment_invoice_not_found` 阻擋，須由 `UX5-REFUND` 處理 | P `b_e02_*`；D |
 | C-E01 查原結果仍未知 | 已符合：查明前不重送。升級故障只標示，未接 `UX5-OPS` | P `c_e01_*`；S；L |
 | C-E02 恢復前契約已終止 | 已符合 | P `c_e02_*`；S |
@@ -244,7 +244,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | S04.1 前台未開通 | 已符合 | S；L |
 | S04.1 資料載入錯誤 | 已符合：保留最後成功時點，不顯示為待簽或未付款。清單失敗也不顯示為無案件 | [ux5-progress-load-recovery.test.mjs](../contracts_entitlements/ux5-progress-load-recovery.test.mjs)；D |
 | S04.2 待決定 | 已符合：決定對象、待決原因、條件與依據紀錄 | D；L |
-| S04.2 客戶更新條件 | 已符合：版本衝突保留草稿，重看新版後再決定 | D |
+| S04.2 客戶更新條件 | 已符合：版本衝突保留草稿，重看新版後再決定。客戶改版後，原簽署不再可選，待重簽 | P `b_e01_revised_*`；D |
 | S04.2 暫無合格容量 | 已補：沒有可行安排時不可承接。延後起始須附客戶同意證據，由伺服器核對。**容量來源與最早可承接日期未核定（TBD）**，由承接人判斷 | P `b_n01_without_capacity_*`；Q；D |
 | S04.2 無權限 | **部分符合**：顯示待授權承接人處理，財會收款不能替代。現有工作項目沒有承接的轉派命令，其他承接人可由「待公司決定」視圖接手 | Q；D |
 | S04.3 等待客戶同意 | 已符合 | D |
@@ -254,102 +254,76 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 
 S04.1 的 KYC、適合度阻塞項只顯示負責人。這兩項原工作的讀取權限不含可看申辦進度的角色，因此不提供連結。處理期限未核定，一律標示待核定。
 
-### 8.4 G4：原案改版與重簽（等待 PR #558）
+### 8.4 G4 與 G11：原案改版、重簽與更正要求（已修）
 
-維持 `strict xfail`，斷言未放寬。M01 的 `customer_identity_application/` 與其 consumer 目前只由 `UX5-PROFILE` 寫入，本分支未修改。以下是接手時的完整修改規格，行號以 `2dc88d3b` 為準。
-
-**最小重現**
+**修正前重現**，版本 `bb5b18daee5376c152ab99b2c2015006669f40f9`：
 
 ```bash
-PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g4
+PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k "gap_g4 or customer_data_question"
 ```
 
-申辦簽署後由承接人以 `contract_terms` 退回，客戶再簽署。實際：`409 application_not_signable`，1 failed（`SpecGap`）。不加 `--runxfail` 時為 1 xfailed。
+退出碼 1，2 failed、1 passed，兩項都停在 `SpecGap`：
 
-**現有 xfail 不足以驗收 G4**：它只檢查第二次簽署請求回 `202`，沒有修訂方案，也沒有走到承接。只拿掉 M02 的 `draft` 檢查，它就會轉為通過，但問題仍在。以拋棄式 probe 只替換 M02 讀到的申辦狀態後，實際結果如下（模擬前提，不算產品驗收）：
-
-| 情境 | 實際結果 | 含意 |
+| 缺口 | 修正前 | 修正後 |
 | --- | --- | --- |
-| 尚未審查就退回，重簽 | M02 存下第二份簽署並回成功；M01 以 `customer_signature_conflict` 拒收事件，仍指向舊簽署，狀態停在 `review_in_progress` | M01 consumer 必須一起改，否則兩邊簽署不一致 |
-| 審查完成後退回，重簽 | `409 subscription_terms_unavailable` | 新的適合度評估已使原模型交接失效，必須換用新交接 |
-| 審查完成後，同一申辦重新送 KYC | `409 submission_already_approved` | 改版不可清除已核准的 KYC，否則客戶無法再送，案件卡死 |
+| G4 | 以 `contract_terms` 退回後重簽：`409 application_not_signable` | `202`。原案可改選、重評、重簽並承接 |
+| G11 | 以 `customer_data` 退回、取消、另開申辦後承接：`200`，成立契約 | `422 gate_not_satisfied`，直到客戶送出資料並經人員核對 |
 
-#### 需要修改的函式
+兩項的 `xfail` 標記已移除，斷言沒有放寬，G11 另加上核對後承接成立。本套件已沒有 `xfail`。
 
-| 函式 | 輸入 | 預期結果 |
+#### 更正要求（G11）
+
+| 步驟 | 位置 | 行為 |
 | --- | --- | --- |
-| M01 `service.py`：新增修訂命令（下稱 `revise_application`，名稱待定） | 會員本人；`If-Match` 申辦版本；`Idempotency-Key`；`package_version_id`、`service_selections`。不可改客戶、`intent`、前約 | 只接受 `review_in_progress`，且最近一次公司決定為要求重簽的退回。成功後申辦 ID 不變、版本加一、保留前版內容與稽核，回到待簽署。清除目前簽署與適合度引用，**保留 KYC 與 AML 引用**。其他狀態 `409`，舊版本 `412`，非本人 `404` 或 `403`，重送回相同結果 |
-| M01 `service.py` `create_application`(L529)、`withdraw_application`(L617) | 不變 | 改版後的原案回到 `draft`，會被 `create_application` 的同方案草稿比對找到。須確認不會把另一件申辦併入原案 |
-| M01 `consumer.py` `_apply`(L170) 的 `application.customer_signed` | 新簽署編號、契約包版本、簽署時間 | 待簽署的新版收下新簽署並轉 `customer_signed`。前版簽署的重送或遲到事件不得覆寫新版，也不得使事件失敗 |
-| M01 `consumer.py` `_apply` 的 `application.company_decided` | `request_changes`。事件目前沒有補正項目 | M01 要能分辨是否需重簽：由 M02 提供查詢，或在事件加選填欄位。改事件須同步 registry、schema、example 與所有消費端 |
-| M01 `consumer.py` `_apply` 的 `suitability.assessed` | 前版的評估事件 | 不得套用到新版 |
-| M02 `create_customer_signature`(L220) | 不變 | `draft` 或已退回重簽的原案可簽。其餘仍為 `409 application_not_signable`。開啟中或結果未知的簽署仍不可重開 |
-| M02 `receive_customer_signature`(L339) | 前版簽署工作階段的遲到回呼 | 保留為證據，但不得成為新版的有效簽署 |
-| M02 `decide_company_acceptance`(L463)、`get_company_acceptance_review`(L420) | 不變 | 只認目前版本的簽署，以及改版後完成的適合度評估。現行 `409 customer_signature_superseded` 保留 |
-| `subscriptions/service.py` `Selection`(L65)、`guard_terms`(L271)、`progress`(L302)，另加修訂入口 | 方案、新的 `handoff_id`、申辦版本 | 價格與模型由 `_terms` 重新核對，不收客戶自填價格。各版 `Selection` 都保留，舊交接仍指向原案，`guard_terms` 只核對目前版本。客戶在原案看到要重簽的新條款 |
-| `synthetic_projections.py` `project_application_to_m02`(L37)、`project_suitability_gate` | 修訂事件 | M02 取得新方案與版本，並移除前版適合度閘門 |
-| `subscription-persistence.sql`（提案） | 每次修訂 | `contract.subscription_application` 目前每件申辦只能有一列，須能保存各版 |
+| 讀項目 | M01 `get_company_return_items`；M02 `customer_data.py` `M01CustomerData.at` | 只回代碼與名稱，不含答案。以決定當下的收件版本計算，承接命令與 M01 用同一時點，不會因途中收到新版而對不上 |
+| 分辨三種結果 | `RegistrationItems.state` | `available`、`no_registration`（網站尚無收件）、`unknown`（讀不到）。讀不到一律擋下送出 |
+| 作成決定 | `_check_requested_fields` | 有收件而未選項目回 `422`。沒有收件時送空清單，決定保留 `no_items_reason: no_registration` |
+| 送達 | `CompanyReturnWorker` | 每次先以決定編號查 M01（`get_company_return`），查無才送出，因此回覆遺失或租約逾期都不會重複要求。M01 明確拒絕時停下等人處理 |
+| 送達前 | `_kyc_held` | M01 確認前，同一人（含已合併的客戶紀錄）的新承接視為 KYC 待更新。只影響新承接，不改變已生效的契約 |
+| 顯示 | S04.2「客戶資料更正」 | 待確認、已提出、保留疑點及原因、未被接受 |
 
-另需更新 `api/build_contracts.py`、RBAC、事件與 fixtures 的產生結果，以及會員端與 S04.2 畫面。
+M01 讀取入口只給契約服務身分。公司承接人經 S04.2 取得項目，仍讀不到收件內容。
 
-**完成時須新增的案例**，除了移除 xfail 標記外：
+#### 原案改版與重簽（G4）
 
-1. 退回、改選模型、重驗適合度與價格、重簽、承接。只成立一份契約，內容為新版，申辦 ID 不變。
-2. 條款不變、只需重簽時，M01、M02 的目前簽署一致。
-3. 舊簽署、舊適合度、舊版 `If-Match` 與遲到的舊回呼都不能用於新版承接。
-4. 改版期間取消，或已承接、已不承接、非本人時，修訂被拒且沒有副作用。
-5. 改版全程，既有有效契約的狀態、期間與權益不變。
+| 步驟 | 位置 | 行為 |
+| --- | --- | --- |
+| 判斷可否改版或重簽 | M02 `signature_returned` | 只有目前簽署因契約條款或簽署被退回時可以。重簽、改版與承接共用這一條規則 |
+| 會員改選 | `POST /subscriptions/applications/{id}/revision`；`Subscriptions.revise` | 限本人，須帶 `If-Match`。價格與模型由 `_terms` 取自公司目前條款，客戶不能自填價格或改前約。前一版保留於 `replaced` |
+| 原案換新條件 | M01 `revise_application` | 申辦編號、客戶、用途與前約不變，版本加一並回到待簽署。清除簽署與適合度，**保留 KYC 與 AML** |
+| 通知 | 新事件 `application.revised` | M02 更新條件並移除舊適合度 |
+| 內容不變只重簽 | M01 consumer | 新簽署取代被退回的簽署，審查結果沿用 |
+| 前版遲到的評估 | M01 consumer | 不套用，事件不失敗 |
+| 前版簽署頁的遲到回呼 | `SignatureSession.replaced_in` | 保留簽署證據，不成為有效簽署 |
+| 承接 | `decide_company_acceptance` | 只認 M01 記錄的目前簽署，其他回 `409 customer_signature_superseded` |
+
+實作中另發現一項問題並已修正：兩個模型的服務與價格可以完全相同，只比對條件內容會把舊模型的簽署當成新版有效。因此改以「簽署頁於退回後開啟，而申辦已回到待簽署」判斷。
+
+#### 原訂五類案例
+
+| 案例 | 測試（P） |
+| --- | --- |
+| 退回、改選、重評、重簽、承接，只成立一份契約，並走到收款與網站開通 | `b_e01_revised_terms_are_assessed_signed_and_accepted_as_one_contract` |
+| 內容不變只重簽，M01 與 M02 目前簽署一致（已審查與未審查） | `b_e01_unchanged_terms_can_be_signed_again_and_accepted` |
+| 舊簽署、舊評估、舊版本與遲到回呼 | 上述第一案、`b_e01_late_results_of_the_earlier_version_*` |
+| 未退回、已承接、已不承接、已取消、非本人、其他角色 | `b_e01_a_revision_is_refused_without_a_trace`、`b_e01_a_decided_application_cannot_be_revised` |
+| 既有有效契約與權益不變 | 上述第一案逐欄比對 |
+
+更正要求另有：`b_n01_a_corrected_and_checked_version_*`、`b_n01_an_unknown_result_*`（M01 已記錄與未記錄兩種）、`b_n01_a_return_m01_refuses_*`、`b_n01_without_a_website_receipt_*`。M01 端為 `c_e02_the_contract_service_reads_item_names_but_no_answers`、`c_e02_a_return_before_the_first_receipt_needs_no_item`，以及 PostgreSQL 的 `test_revised_terms_and_the_next_signature_are_persistent`。
 
 #### 對照 UX5-PROFILE 退修項 N2
 
-N2（獨審 `7b637e39`）要求：取消申辦後，未解疑點不得用於新承接，並有可操作的恢復路徑；既有有效契約不受影響。以下依 `7b637e39` 原始碼與獨審紀錄靜態對照，沒有與該候選合併執行。新候選出來後須重新核對。
+| 案例 | 結果 | 測試 |
+| --- | --- | --- |
+| 更正未結，客戶在原案改版 | 可以改版與重簽，但疑點不解除，承接仍被擋 | `b_e01_a_customer_question_stays_open_while_the_terms_are_revised` |
+| 更正未結，取消後另開申辦 | 新申辦不可承接，核對新版後才可 | `b_n01_customer_data_question_outlives_the_withdrawn_application[customer_data]` |
+| 其他退回原因 | 不擋下一件申辦 | 同上 `[service_capacity]` |
+| 已有有效契約 | 不受影響 | 同上，以及 M01 `c_e02_a_company_return_holds_*` |
 
-| 案例 | G4 預期 | N2 預期 | 結論 |
-| --- | --- | --- | --- |
-| 更正未結，客戶在原案改版 | 可以改版與重簽，不視為解除疑點 | 疑點未解不得承接 | 一致。承接仍被擋，核對新版資料後才恢復 |
-| 更正未結，取消後另開申辦 | 不適用，G4 不經過取消 | 新申辦不得承接 | 一致。8.4.1 所列「放棄後重新申辦」在 N2 修正後同樣會被擋，直到疑點解除 |
-| 已有有效契約，新申辦改版或取消 | 不變更原契約 | 不受影響 | 一致 |
-| 改版時清除全部評估引用 | 本節舊稿如此要求 | `7b637e39` 的 `project_registration_recheck` 只追蹤 KYC 為 `approved` 或 `refresh_required` 的申辦 | **原有衝突，已由 G4 讓步**：若 M01 清成 `not_started` 而 M02 仍留有舊核准，疑點就擋不住承接。上表改為保留 KYC、AML 引用，只重驗適合度與價格，也符合 UC-04-B 例外 1 |
-| 承接人以 `customer_data` 退回，客戶取消後另開申辦 | 補正由原案處理，未定義取消後如何處理 | 此退回算未解疑點，新申辦應被擋 | **已裁定**，尚未實作，見 G11 |
+#### 尚未涵蓋
 
-#### G11：`customer_data` 退回隨取消而消失（未修，`strict xfail`）
-
-**Supervisor 裁定（2026-12-25）**：承接人以 `customer_data` 退回，算 N2 的未解疑點，須在 M01 建立更正要求。適合度、價格、容量等其他退回原因不建立。依據是 UC-04 的「內容更正交 UC-01」與 UC-01 的「只有經核對的最新版本影響後續承接」。
-
-| 分工 | 內容 |
-| --- | --- |
-| `UX5-PROFILE`（PR #558） | M01 入口：由退回決定建立更正要求，同一決定重送不重複建立。承接判斷與 N2 共用 |
-| 本卡，PR #558 合併後 | M02 記錄 `customer_data` 退回時呼叫該入口。不另設第二套判斷 |
-
-```bash
-PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k customer_data_question
-```
-
-- **情境**：原契約有效 → 模型訂閱完成簽署與審查 → 承接人退回 → 客戶取消 → 另開申辦並完成簽署與審查 → 承接。
-- **預期**：`customer_data` 退回後，新版資料核對完成前，新申辦的承接回 `422 gate_not_satisfied`，不成立契約。原契約與權益不變。
-- **實際**（`82042ce7` 加上本案例）：1 failed、1 passed。`customer_data` 停在 `SpecGap`，承接回 `200`、`decision` 為 `accept`，並帶有新的 `contract_id`。原契約與權益不變。
-- **對照案例**：同樣流程改以 `service_capacity` 退回，新申辦仍可承接，已通過。修正後也必須通過，避免所有退回都擋住下一件申辦。
-- **測試客戶沒有網站收件**：PR #558 本來就會擋下未核對的網站收件。若帶收件，案例會因別的原因轉為通過，看不出接線是否完成。
-- **接線時須補的案例**：有網站收件的客戶，在新版核對完成後可以承接；沒有網站收件的客戶如何解除疑點，依 `UX5-PROFILE` 交接的入口定義補上。
-
-##### G11 與 `afe4604a` 的接線核對（靜態）
-
-2026-12-25 依 PR #558 候選 `afe4604ae5679bf6bb6ea3f7916b7afd33822ea1` 與本分支 `15bb8c3e` 的原始碼核對。兩個版本**沒有合併執行**，以下不是測試結果。
-
-**已對上**：`request_correction_for_company_return` 以決定編號去重，取消後仍保留疑點。沒有網站收件時由 `returns_without_receipt` 擋住新申辦，`project_kyc_gate` 會把 M02 的 KYC 條件設為 `refresh_required`。其他退回原因回 `not_applicable`。這些都符合本節預期，N2 對照表的結論也不變。
-
-**接線前須先補**：
-
-| 缺口 | 依據 | 影響 | 建議分工 |
-| --- | --- | --- | --- |
-| 承接人沒有指明要更正哪些項目（**M02 與 S04.2 已補，見 8.4.3**） | M01 規定 `customer_data` 必須帶 1 至 20 個 `requested_fields`。`CompanyAcceptanceRequest` 與 S04.2 沒有這個欄位 | 直接接線一律得到 `422 validation_failed`，疑點不會保存 | 本卡：命令新增 `requested_fields`，只在含 `customer_data` 時必填；S04.2 新增選擇項目 |
-| 承接人看不到可選項目 | `_authorize_registration_reader` 與 `_ANSWER_READERS` 都沒有 `company_acceptor` | S04.2 無法列出題號、檔案或區段，只能手填代碼 | `UX5-PROFILE`：提供只含項目代碼與名稱、不含答案的讀取入口 |
-| 沒有網站收件時仍要求項目 | `_codes(..., 1)` 在查收件之前執行 | 這正是 G11 現有案例的情境。沒有原件可選，卻必須填一項 | `UX5-PROFILE`：沒有收件時允許空清單，仍記為 `held`／`no_registration` |
-| 決定與更正要求分兩次寫入 | M01 可能回 `422 item_not_in_original` 或暫時失敗，此時 M02 決定已成立 | 決定已記錄，疑點卻沒有保存，後續申辦不受阻擋 | 本卡：決定成立前先核對項目；同一交易寫入待送工作，以原 `decision_id` 重試。未確認前，同一客戶的新承接一併擋下 |
-
-**須增加的案例**：未選項目時拒絕且沒有副作用；M01 暫時失敗後以原決定重試，只有一筆要求；重試完成前，新申辦不得承接。
-
-**試合併**（`git merge-tree`，未寫入工作樹）：只有 `api/openapi.yaml`、`api/schema-index.json`、`qa/test-catalog.json` 衝突。前兩個由產生器重建，第三個重算案例數；產品碼沒有文字衝突。
+- **資料庫限制須由 UX5-PROFILE 的提案放寬**：`database/proposals/ux-v5/profile/registration-review.sql` 的 `customer.company_return.item_codes` 要求 1 至 20 項，與「沒有收件時可留空」不符。該檔不在本卡範圍，未修改。使用 PostgreSQL 時，空清單的退回會被資料庫拒絕，工作重試後停在待處理，新承接維持被擋；記憶體組合不受影響。須改為：只有 `held_reason = 'no_registration'` 時允許 0 項。
+- 改版各版的 PostgreSQL 保存已寫入儲存提案並實跑（[儲存驗證 §7](../../diagnostics/ux5-subscription-persistence.md#7-原案改版)），服務尚未接上。
 
 #### 8.4.1 已退回重簽的原簽署仍可承接（已修）
 
@@ -357,7 +331,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 - **原因**：`decide_company_acceptance` 只核對簽署屬於本申辦與契約包版本，沒有核對先前的退回決定。原有 `b_e01` 測試同時更換了報價，因此只驗到條款不符。
 - **修正**：`contracts_entitlements/service.py` 對這兩種退回所指的簽署回 `409 customer_signature_superseded`，之後再以其他項目退回也不會解除。S04.2 顯示「已退回，待重新簽署」並停用承接，退回補正與不承接仍可用。契約檔未變更，`409` 原已列在此命令的回應中。
 - **不受影響**：退回項目不需重簽時（例如服務容量），仍可用原簽署承接。適合度與客戶資料退回後，由承接人依目前審查結果重新判斷。
-- **限制**：G4 完成前，客戶無法在原案重簽，這類申辦只能不承接，或由客戶放棄後重新申辦。
+- **後續**：客戶可在原案改版或重簽，見 8.4。
 
 #### 8.4.2 公司退回後無法重評適合度（已修）
 
@@ -367,7 +341,9 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 - **測試**：P `b_n01_a_suitability_return_is_reassessed_*` 走完退回、重評、拒絕舊評估、以新評估承接並成立契約。
 - **與 G4 的關係**：改版後的重驗適合度也依賴這項修正。
 
-#### 8.4.3 客戶資料退回時帶出更正項目（M02 與 S04.2 已補）
+#### 8.4.3 客戶資料退回時帶出更正項目（第一段紀錄）
+
+以下為第一段當時的紀錄。其中「M01 尚未提供讀取入口」與「沒有程式送出這項工作」已由 8.4 取代。
 
 第一段修正，產品碼版本 `2a5772077ecc88ead9d21596d686fa4741251e19`，已合併含 PR #558 的 `origin/dev@8bc15462`。沒有修改 M01。
 
@@ -395,7 +371,6 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail te
 | 其他退回原因不受影響 | P `b_n01_other_returns_do_not_need_the_items` |
 | S04.2 選擇、切換原因、伺服器拒絕、清單未知／缺漏／空白 | D，6 案 |
 
-G11 案例的退回步驟依新契約補上項目，斷言沒有更動，仍為 `strict xfail`。
 
 ### 8.5 契約變更
 
@@ -407,6 +382,12 @@ G11 案例的退回步驟依新契約補上項目，斷言沒有更動，仍為 
 | `CompanyAcceptanceRequest`、`CompanyAcceptance` | 新增 `requested_fields` | **`correction_items` 含 `customer_data` 時必填**，其他情況帶入則回 `422` |
 | `CompanyAcceptanceReview` | 新增 `registration_items`（`available`／`unknown`），只回給公司承接人 | 新增欄位，選填 |
 | `SubscriptionProgress` | 新增阻塞項、公司決定、服務期間、關係、方案名稱與其他有效契約。理由代碼只回內部人員 | 新增欄位 |
+| `revise_subscription_application`、`SubscriptionRevision` | 新增，限會員本人，須帶 `If-Match` | 新增 |
+| `application.revised` | 新增事件，M01 發出、M02 接收 | 新增。M10 原本訂閱 M01 申辦事件的全部，現在是部分訂閱，不要求序號連續 |
+| `RegistrationItems.state` | 新增 `no_registration` | 新增列舉值 |
+| `requested_fields` | 可為空清單，但只限網站尚無收件 | 有收件時仍須 1 至 20 項 |
+| `CompanyAcceptance.no_items_reason`、`CompanyAcceptanceReview.customer_data_return` | 新增 | 新增欄位 |
+| `SubscriptionProgress.can_revise` | 新增，只對會員為真 | 新增欄位 |
 | `SubscriptionProgress.as_of` | 只有 GET 回傳。命令重送必須得到相同內容 | 選填 |
 
 ### 8.6 實跑結果
@@ -503,11 +484,8 @@ M01 套件的兩項失敗：
 
 ### 8.7 尚未完成
 
-- G4，PR #558 已合併，等待 M01 寫入範圍。以 `strict xfail` 鎖定。
-- G11，M02 端已備妥項目與待送工作（8.4.3），還缺 M01 的兩項配合與送出工作，等待 M01 寫入範圍。以 `strict xfail` 鎖定。
-- M01 測試 `c_e02_a_company_return_holds_every_later_application_until_a_new_version_is_checked` 目前失敗：它送出退回時沒有帶 `correction_items`，而本卡的契約要求必填。接上 M01 後，這個案例應改由 M02 命令帶出項目。
+- `customer.company_return.item_codes` 的資料庫限制，見 8.4「尚未涵蓋」。檔案為 `database/proposals/ux-v5/profile/registration-review.sql`，不在本卡範圍。
 - DEV-3 診斷 `ux5-acceptance-command-reentry.test.mjs` 有 21 案失敗，修改前後相同。它仍用 S04.2 改版前的按鈕文字，CI 不執行；防重行為由 D 與 `ux5-acceptance-host-patch.test.mjs` 驗證。
-- 送審前須再次同步 `origin/dev`。目前已含 `8bc15462`。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
 - 申辦綁定與開通同步仍在記憶體。SQL 提案已補齊現行狀態（8.7.1），服務尚未接上。
 - 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
@@ -525,4 +503,4 @@ M01 套件的兩項失敗：
 | `retry_activation`：來源提出未執行證據後，以原事件重送 | 沒有 `retried_at`、`not_executed_ref`。契約文件 2.2 也寫明不提供重送 | 兩欄同時有值或同時為空；沒有證據不得寫入重送。`sync_idempotency_key`、送出範圍與首次送出時間維持不可變 |
 | `sync_retries`：重送命令的防重紀錄 | 沒有對應資料表 | 以 `core.idempotency_record` 的 `retry_subscription_activation` 收據綁定申辦 |
 
-實作與上表有一處不同：`retried_at`、`not_executed_ref` 沒有加在同步列，而是與防重紀錄一起放在只能新增的 `contract.subscription_activation_retry`，避免第二次重送覆蓋第一次的證據。`ci.yml` 不執行這份測試，須由 Claude2 在同一 SHA 重跑。G4 的分版保存會再改同一份提案，待 PR #558 合併後處理。
+實作與上表有一處不同：`retried_at`、`not_executed_ref` 沒有加在同步列，而是與防重紀錄一起放在只能新增的 `contract.subscription_activation_retry`，避免第二次重送覆蓋第一次的證據。`ci.yml` 不執行這份測試，須由 Claude2 在同一 SHA 重跑。G4 的分版保存已加入同一份提案，見[儲存驗證 §7](../../diagnostics/ux5-subscription-persistence.md#7-原案改版)。

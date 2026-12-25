@@ -8,6 +8,7 @@
 - `m02_gate_port_unavailable`：KYC/適合度/AML/付款 port 回 503/retryable 時，`decide_company_acceptance`／`evaluate_entitlements` 必須保持原狀態，不得以逾時推定通過或失敗。
 - `m02_inbox_sequence_gap`：保留 retry receipt，待補齊前序事件或由權威來源重建；不可直接把 sequence 標成 applied。
 - `m02_entitlement_recheck_dead_letter`：`EntitlementRecheckWorker` 的 job 進 dead_letter 時，人工重驅必填非空原因，並先確認對應 contract 目前狀態與 gate port 快照，避免對已終止或已暫停的 entitlement 盲目重算。
+- `company_return_correction` 停在 `dead_letter`：M01 明確拒絕（`last_error_code` 為 M01 代碼），或連續五次結果未知（`company_return_unknown`）。在 M01 確認前，同一客戶的新承接一律被擋。先排除原因，再以 `TaskRunner.redrive` 附原因重驅；`CompanyReturnWorker` 會先以決定編號查 M01 原筆，不會重複要求客戶。不得直接把工作改成 `done`。
 - dead letter 一般原則：人工重驅必填非空原因，並確認 provider lookup 顯示先前效果不存在。
 
 ## 事件消費邊界
@@ -17,6 +18,10 @@
 ## 服務起始日到期重驗
 
 `DueStartWorker` 找出已付款、權益為 `eligible` 且到達服務起始日的契約，以 `worker-due-start:{entitlement_id}:{version}` 呼叫 `evaluate_entitlements`。KYC、適合度、AML 與公司核定都在當下重查，失效者轉 `suspended` 或維持 `locked`，不會啟用。單筆失敗不影響其他契約，下次執行再試。續約期間不在範圍內：續約的付款條件尚未定案，不得以原付款自動啟用。
+
+## 客戶資料退回送達 M01
+
+公司以 `customer_data` 退回時，決定與 `company_return_correction` 工作在同一交易寫入。`CompanyReturnWorker` 把它交給 M01，由 M01 向客戶提出更正並保留疑點。既有契約與權益不受影響。
 
 ## 合成故障恢復演練
 

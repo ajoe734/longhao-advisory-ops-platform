@@ -170,4 +170,25 @@ PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 \
 - 資料庫無法分辨「已送出、事後查回」卻漏填 `backfilled_at` 的情形，由 repository 負責。
 - 同一申辦的每份未執行證據須有不同編號，正式 LegendFlow 是否提供仍待外部契約確認（TBD）。
 - 查詢間隔、升級處理期限、收據與證據保存期限均為 TBD。
-- 原案改版與重簽（G4）會改變一筆申辦一份條件的前提，待 PR #558 合併後處理。
+- 原案改版與重簽（G4）已於第 7 節處理。
+
+## 7. 原案改版
+
+公司退回後，會員可在同一申辦改選方案或模型。`customer.application` 只保留目前條件，因此新增 `contract.subscription_revision` 保存每次改版，並以檢視 `contract.subscription_terms` 讀取所有版本。第 6 節的檔案雜湊屬當時版本，本節為目前版本。
+
+| 檔案 | SHA-256 |
+|---|---|
+| `subscription-persistence.sql` | `68ec7dd2043f07de7b6857a4952cc589447a1af2f2eca5fdbde2e13dcb3d203d` |
+| `subscription-persistence-contract.md` | `a3199762c35bbed0d00a5de62d675cf06e0a3a41fa2aa41edfadc81aa4b44e7b` |
+| `test_ux5_subscription_persistence.py` | `61328d529b00e5ab8656b3f78ecd7afc15819813b4e3a152b2a49fc45b64a3bf` |
+
+命令與 6.2 相同。本機 PostgreSQL 16.2 實跑：退出碼 0，23 passed、0 failed、0 skipped。**這不是 CI 結果**，`ci.yml` 不執行本檔，請 Claude2 在同一 SHA 重跑。
+
+新增案例 `test_revised_terms_keep_every_version_and_only_the_latest_is_sent` 驗證：
+
+- 重新連線後讀回兩版條件、兩份交接，以及第一版當時的服務內容。
+- 已重新簽署、版本跳號、前版內容不符、模型數與服務數不符、缺少交接，以及跨租戶寫入都遭拒。
+- 改版列不可更新或刪除，一般角色與管理者都一樣。
+- 開通同步只接受目前版本的模型，送前一版遭拒。
+
+既有案例只更動資料表數量（5 改 6、並存 8 改 9）。同一申辦可有多份交接，因此移除交接表以申辦唯一的限制；同一交接仍只屬於一件申辦。
